@@ -160,7 +160,7 @@ def create_app() -> Flask:
     def login():
         err = ""
         if request.method == "POST":
-            ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
+            ip = request.remote_addr or "?"   # nie X-Forwarded-For – ten si vie ktokoľvek podvrhnúť
             if _locked(ip):
                 err = "Priveľa pokusov. Skús o 10 minút."
             elif check_password(request.form.get("password", ""), envfile.read().get("WEB_PASSWORD_HASH", "")):
@@ -195,13 +195,13 @@ def create_app() -> Flask:
 
     @app.get("/api/log")
     def get_log():
-        n = min(int(request.args.get("n", 200)), 2000)
+        n = min(request.args.get("n", 200, type=int) or 200, 2000)
         _, out = _run(["journalctl", "-u", SERVICE, "-n", str(n), "--no-pager", "-o", "short-iso"])
         return jsonify(lines=out.splitlines())
 
     @app.get("/api/history")
     def history():
-        limit = min(int(request.args.get("limit", 300)), 5000)
+        limit = min(request.args.get("limit", 300, type=int) or 300, 5000)
         path = Path("surebets_history.jsonl")
         rows = []
         if path.exists():

@@ -211,6 +211,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     first_seen = first_seen if first_seen is not None else {}
     sources = feed.fetch_all() if feed else fetch_all(providers)
     events = merge_sources(sources)
+    if not live:
+        # zápas už začal, ale zdroj ho ešte má v prematch (staré dáta) -> kurzy neplatia
+        now_dt = datetime.now(timezone.utc)
+        events = [e for e in events if e.start > now_dt]
     if live:
         surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.MAX_PROFIT,
                                  max_age_sec=config.LIVE_MAX_AGE_SEC or None)

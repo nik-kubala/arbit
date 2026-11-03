@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import replace
 from datetime import timedelta
 from difflib import SequenceMatcher
 
@@ -21,6 +22,17 @@ from .models import Event
 STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk", "ofk", "tj", "sc",
              "sv", "ssc", "us", "ud", "cd", "sd", "ca", "rc", "rcd", "calcio", "club", "esports", "team",
              "de", "la", "1"}
+# Slová, ktoré odlišujú iný tím toho istého klubu (B-tím, juniori, ženy) – musia sedieť presne
+MARKERS = {"b", "c", "ii", "iii", "u17", "u18", "u19", "u20", "u21", "u23", "w", "women", "woman", "zeny",
+           "fem", "feminino", "femenino", "ladies", "res", "reserves", "youth", "academy", "juniors", "dorost"}
+
+
+_SAME = {"w": "women", "woman": "women", "zeny": "women", "fem": "women", "feminino": "women",
+         "femenino": "women", "ladies": "women", "res": "reserves", "ii": "b", "juniors": "youth"}
+
+
+def _markers(tokens: list[str]) -> set[str]:
+    return {_SAME.get(t, t) for t in tokens if t in MARKERS}
 
 
 def normalize(name: str) -> str:
@@ -55,11 +67,18 @@ def similarity(a: str, b: str) -> float:
     if na == nb:
         return 1.0
     ta, tb = na.split(), nb.split()
-    if _initials_match(ta, tb) or _initials_match(tb, ta):
+    if _initials_match(ta, tb) or _initials_match(tb, ta):    # 'Haddad Maia B' = 'Beatriz Haddad Maia'
         return 0.97
+    if _markers(ta) != _markers(tb):     # 'Sparta Praha' vs 'Sparta Praha B'
+        return 0.0
     if _contained(ta, tb) or _contained(tb, ta):
         return 0.9
     return SequenceMatcher(None, na, nb).ratio()
+
+
+def _copy(ev: Event) -> Event:
+    """Kópia so samostatnými zoznamami kurzov – zdroje si dáta cachujú, nesmú sa meniť."""
+    return replace(ev, markets={m: {o: list(q) for o, q in out.items()} for m, out in ev.markets.items()})
 
 
 def _swap_sides(ev: Event) -> None:
@@ -101,10 +120,13 @@ def merge_sources(
 ) -> list[Event]:
     """Zlúči zápasy z viacerých zdrojov do jedného zoznamu."""
     merged: list[Event] = []
-    for events in sources:
+    used: dict[int, set[int]] = {}        # id(zlúčený zápas) -> z ktorých zdrojov už má zápas
+    for si, events in enumerate(sources):
         for ev in events:
             target = None
             for m in merged:
+                if si in used[id(m)]:      # dva zápasy z jedného zdroja nie sú ten istý zápas
+                    continue
                 rel = same_event(m, ev, threshold, time_tol)
                 if rel == "score_mismatch":
                     # rovnaký zápas, ale iné skóre = jedna stávkovka má staré dáta -> nespájať
@@ -112,14 +134,18 @@ def merge_sources(
                     break
                 if rel:
                     if rel == "swapped":
+                        ev = _copy(ev)
                         _swap_sides(ev)
                     target = m
                     break
             if target == "skip":
                 continue
             if target is None:
+                ev = _copy(ev)
                 merged.append(ev)
+                used[id(ev)] = {si}
                 continue
+            used[id(target)].add(si)
             for market, outcomes in ev.markets.items():
                 for outcome, quotes in outcomes.items():
                     for q in quotes:

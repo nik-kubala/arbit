@@ -3,9 +3,7 @@
     ./venv/bin/python -m surebet.preset server   # server: Tipsport CZ + Bet365 cez PulseScore, bez Fortuny
     ./venv/bin/python -m surebet.preset mac      # Mac: to isté + Fortuna (funguje zo slovenskej IP)
 """
-import re
 import sys
-from pathlib import Path
 
 BET365_DETAIL = ("United Kingdom||England Premier League,United Kingdom||England Championship,"
                  "United Kingdom||England FA Cup,Spain||Spain La Liga,Spain||Spain Segunda,Italy||Italy Serie A,"
@@ -66,14 +64,8 @@ def main():
     name = sys.argv[1] if len(sys.argv) > 1 else ""
     if name not in PRESETS:
         raise SystemExit(__doc__)
-    env = Path(".env")
-    text = env.read_text(encoding="utf-8") if env.exists() else ""
-    for k, v in PRESETS[name].items():
-        if re.search(rf"^{k}=.*$", text, flags=re.M):
-            text = re.sub(rf"^{k}=.*$", lambda _m: f"{k}={v}", text, flags=re.M)
-        else:
-            text += f"\n{k}={v}"
-    env.write_text(text.rstrip("\n") + "\n", encoding="utf-8")
+    from . import envfile
+    envfile.write(PRESETS[name])        # .env s právami 600 (kľúče číta len vlastník)
     print(f"Nastavenie '{name}' zapísané do .env. Zdroje: {PRESETS[name]['PROVIDERS']}")
 
 

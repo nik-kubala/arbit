@@ -133,8 +133,8 @@ class PulseScoreTipsport:
                 by = {OUTCOME[x["canonicalOutcome"]]: x for x in sels}
                 if "draw" in by:
                     key = "h2h" if sport == "soccer" else "h2h_regtime"
-                elif set(by) == {"home", "away"}:
-                    key = "h2h"
+                elif set(by) == {"home", "away"} and sport != "soccer":
+                    key = "h2h"        # futbal bez remízy = postup / s predĺžením, nie 1X2
                 else:
                     continue
                 if key in ev.markets:

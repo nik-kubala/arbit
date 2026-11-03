@@ -41,6 +41,8 @@ def _start(bc: str) -> datetime:
 
 
 def _price(p: dict) -> float | None:
+    if str(p.get("SU", "0")) == "1":       # pozastavený kurz
+        return None
     try:
         v = float(p.get("decimal") or 0)
     except ValueError:

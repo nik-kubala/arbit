@@ -25,7 +25,12 @@ class Throttled:
 
     def fetch(self):
         if time.time() - self._last >= self.interval:
-            self._cache = self.provider.fetch()
+            try:
+                self._cache = self.provider.fetch()
+            except Exception:  # noqa: BLE001
+                log.exception("%s zlyhal – skúsim znova o 60 s", self.name)
+                self._last = time.time() - self.interval + 60
+                return self._cache
             # Keď nič neprišlo (chyba), skús znova o 5 min namiesto čakania na celý interval
             wait = self.interval if self._cache else min(self.interval, 300)
             self._last = time.time() - (self.interval - wait)

@@ -26,6 +26,27 @@ def run():
     assert similarity("Borussia Monchengladbach", "Mönchengladbach") >= 0.9
     assert similarity("Manchester United", "Manchester City") < 0.8
     assert similarity("Boston Celtics", "Atlanta Hawks") < 0.6
+    # B-tím, juniori a ženy nie sú hlavný tím
+    assert similarity("Sparta Praha", "Sparta Praha B") == 0
+    assert similarity("Slavia Praha", "Slavia Praha U19") == 0
+    assert similarity("Arsenal", "Arsenal Women") == 0
+    assert similarity("Haddad Maia B.", "Beatriz Haddad Maia") > 0.9
+    # Zlučovanie nesmie meniť dáta zdrojov (cachujú sa medzi skenmi)
+    from datetime import datetime, timezone
+    from .matcher import merge_sources
+    from .models import Event, Quote
+    t = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    a = Event("a", "soccer", "L", "Plzen", "Sparta", t)
+    a.add_quote("h2h", "home", Quote("A", 2.0))
+    b = Event("b", "soccer", "L", "Sparta", "Plzen", t)
+    b.add_quote("h2h", "home", Quote("B", 2.1))
+    for _ in range(3):
+        m = merge_sources([[a], [b]])
+        assert len(m) == 1 and len(m[0].markets["h2h"]["home"]) == 1 and len(m[0].markets["h2h"]["away"]) == 1
+    assert len(a.markets["h2h"]["home"]) == 1 and b.home == "Sparta"
+    # dva zápasy z jedného zdroja sa nezlúčia
+    a2 = Event("a2", "soccer", "L", "Plzen", "Sparta", t)
+    assert len(merge_sources([[a, a2]])) == 2
     print("Všetky testy prešli ✅")
 
 
