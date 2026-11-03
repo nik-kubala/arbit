@@ -1,0 +1,165 @@
+"""Bet365 cez PulseScore (API v2) – rovnaký kľúč ako pre Tipsport.
+
+Zmapované 3. 11. 2026:
+  base:  https://api.pulsescore.net/api/v2/bet365        auth: hlavička X-Secret
+  GET /leagues                 -> futbal: všetky ligy (~220) so zápasmi a 1X2, 1 request
+  GET /tennis/leagues          -> tenis: všetky turnaje s víťazom zápasu, 1 request
+  GET /events?league=<kľúč>    -> všetky trhy zápasov ligy (veľké: ~1 MB na zápas)
+        tabs[].mg[] (skupina trhov) -> ma[] (stĺpce) -> pa[] (riadky)
+        "Goals Over/Under", "Alternative Total Goals": ma[0].pa[i].NA = čiara, ma "Over"/"Under" = kurzy
+        "Asian Handicap", "Alternative Asian Handicap": ma[0] = domáci, ma[1] = hostia, pa.HD = čiara
+  čas začiatku: bc = "YYYYMMDDHHMMSS" v UTC
+"""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import datetime, timezone
+
+import requests
+
+from ..markets import ah_key, totals_key
+from ..models import Event, Quote
+
+log = logging.getLogger(__name__)
+BASE = "https://api.pulsescore.net/api/v2/bet365"
+BOOK = "Bet365"
+SPORT_PATH = {"soccer": "/leagues", "tennis": "/tennis/leagues", "table-tennis": "/table-tennis/leagues"}
+SPORT_NAME = {"soccer": "soccer", "tennis": "tennis", "table-tennis": "tabletennis"}
+H2H = {"1": "home", "X": "draw", "2": "away"}
+TOTALS_MG = {"Goals Over/Under", "Alternative Total Goals"}
+AH_MG = {"Asian Handicap", "Alternative Asian Handicap"}
+
+
+def _start(bc: str) -> datetime:
+    return datetime.strptime(bc[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+
+
+def _price(p: dict) -> float | None:
+    try:
+        v = float(p.get("decimal") or 0)
+    except ValueError:
+        return None
+    return v if v > 1 else None
+
+
+class _Base:
+    def __init__(self, api_key: str):
+        self.session = requests.Session()
+        self.session.headers.update({"X-Secret": api_key, "Accept": "application/json"})
+
+    def _get(self, path: str, **params):
+        for attempt in range(4):
+            time.sleep(1.2 if attempt == 0 else 2.5 * attempt)   # 1 request/s na stávkovku
+            try:
+                r = self.session.get(BASE + path, params=params, timeout=120)
+            except requests.RequestException as e:
+                log.warning("Bet365 %s: %s", path, e)
+                return None
+            if r.status_code == 429:      # limit – počkaj a skús znova
+                continue
+            if r.status_code != 200:
+                log.warning("Bet365 %s: %s %s", path, r.status_code, r.text[:200])
+                return None
+            return r.json()
+        log.warning("Bet365 %s: opakovane 429 (iný scanner na rovnakom kľúči?)", path)
+        return None
+
+    @staticmethod
+    def _event(raw: dict, sport: str, league: str) -> Event | None:
+        if raw.get("live") or not raw.get("home") or not raw.get("away") or not raw.get("bc"):
+            return None
+        return Event(id=f"b365:{raw.get('fi')}", sport=sport, league=league,
+                     home=raw["home"], away=raw["away"], start=_start(raw["bc"]))
+
+
+class Bet365Main(_Base):
+    """Hlavné trhy (1X2 / víťaz) zo všetkých líg – pár requestov."""
+
+    def __init__(self, api_key: str, sports: list[str]):
+        super().__init__(api_key)
+        self.sports = [s for s in sports if s in SPORT_PATH]
+
+    def fetch(self) -> list[Event]:
+        events = []
+        for sport in self.sports:
+            data = self._get(SPORT_PATH[sport]) or {}
+            n = 0
+            for league in data.get("leagues", []):
+                if league.get("league", "").startswith("Esoccer"):
+                    continue
+                for raw in league.get("events", []):
+                    ev = self._event(raw, SPORT_NAME[sport], league.get("leagueName") or league.get("league", ""))
+                    if not ev:
+                        continue
+                    outs = {H2H[o["name"]]: _price(o) for o in raw.get("outcomes", []) if o.get("name") in H2H}
+                    outs = {k: v for k, v in outs.items() if v}
+                    if sport != "soccer" and set(outs) != {"home", "away"}:
+                        continue
+                    if sport == "soccer" and set(outs) != {"home", "draw", "away"}:
+                        continue
+                    for side, price in outs.items():
+                        ev.add_quote("h2h", side, Quote(BOOK, price))
+                    events.append(ev)
+                    n += 1
+            log.info("Bet365 %s: %d zápasov", sport, n)
+        return events
+
+
+class Bet365Detail(_Base):
+    """Over/under a ázijský handicap pre vybrané futbalové ligy (veľké odpovede)."""
+
+    def __init__(self, api_key: str, leagues: list[str]):
+        super().__init__(api_key)
+        self.leagues = leagues
+
+    def fetch(self) -> list[Event]:
+        events = []
+        for league in self.leagues:
+            data = self._get("/events", league=league)
+            rows = data if isinstance(data, list) else (data or {}).get("events", [])
+            n = 0
+            for raw in rows:
+                ev = self._event(raw, "soccer", league.split("||")[-1])
+                if ev and self._parse_markets(ev, raw):
+                    events.append(ev)
+                    n += 1
+            log.info("Bet365 detail '%s': %d zápasov", league, n)
+        return events
+
+    @staticmethod
+    def _parse_markets(ev: Event, raw: dict) -> bool:
+        seen = set()
+        for tab in raw.get("tabs", []):
+            for mg in tab.get("mg", []):
+                name = mg.get("name")
+                if name in seen or name not in TOTALS_MG | AH_MG:
+                    continue
+                seen.add(name)
+                ma = mg.get("ma", [])
+                if name in TOTALS_MG:
+                    lines = next((m["pa"] for m in ma if m.get("name") == ""), [])
+                    cols = {m.get("name"): m.get("pa", []) for m in ma if m.get("name") in ("Over", "Under")}
+                    for i, head in enumerate(lines):
+                        key = totals_key(head.get("NA"))
+                        if not key:
+                            continue
+                        for col, side in (("Over", "over"), ("Under", "under")):
+                            pa = cols.get(col, [])
+                            price = _price(pa[i]) if i < len(pa) else None
+                            if price:
+                                ev.add_quote(key, side, Quote(BOOK, price))
+                else:
+                    if len(ma) < 2:
+                        continue
+                    home_pa, away_pa = ma[0].get("pa", []), ma[1].get("pa", [])
+                    for hp, ap in zip(home_pa, away_pa):
+                        hd = str(hp.get("HD", ""))
+                        if "," in hd:          # rozdelená (štvrtinová) čiara
+                            continue
+                        key = ah_key(hd)
+                        hpr, apr = _price(hp), _price(ap)
+                        if key and hpr and apr:
+                            ev.add_quote(key, "home", Quote(BOOK, hpr))
+                            ev.add_quote(key, "away", Quote(BOOK, apr))
+        return bool(ev.markets)

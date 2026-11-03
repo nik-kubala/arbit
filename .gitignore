@@ -1,0 +1,20 @@
+# tajné kľúče a lokálne nastavenia – NIKDY necommitovať
+.env
+.env.*
+!.env.example
+
+# prostredie a cache
+venv/
+__pycache__/
+*.pyc
+*.tmp
+
+# dáta za behu
+state.json
+surebets_history.jsonl
+oddspapi_cache.json
+*_sample*.json
+
+# balíky
+*.zip
+*.tar.gz

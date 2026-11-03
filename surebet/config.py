@@ -1,0 +1,63 @@
+"""Nastavenia – čítajú sa z premenných prostredia alebo zo súboru .env."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+
+def load_env(path: str = ".env") -> None:
+    p = Path(path)
+    if not p.exists():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
+
+
+load_env()
+
+def _list(name: str, default: str = "") -> list[str]:
+    return [s.strip() for s in os.getenv(name, default).split(",") if s.strip()]
+
+
+PROVIDERS = _list("PROVIDERS", "fortuna,oddspapi,pulsescore")
+FORTUNA_TOURNAMENTS = _list("FORTUNA_TOURNAMENTS")    # napr. ufo:tour:0x-0p1
+ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
+ODDSPAPI_TOURNAMENTS = [int(x) for x in _list("ODDSPAPI_TOURNAMENTS")]
+ODDSPAPI_BOOKMAKERS = _list("ODDSPAPI_BOOKMAKERS", "bet365")
+PULSESCORE_KEY = os.getenv("PULSESCORE_KEY", "")
+PULSESCORE_SPORTS = _list("PULSESCORE_SPORTS", "soccer,tennis,basketball,table-tennis")
+PULSESCORE_MAX_PAGES = int(os.getenv("PULSESCORE_MAX_PAGES", "4"))
+# Ligy (názvy z Tipsport.cz), pre ktoré sa sťahujú aj over/under a handicapy – 1 request na ligu
+PULSESCORE_DETAIL_LEAGUES = _list("PULSESCORE_DETAIL_LEAGUES",
+    "1. anglická liga,1. španělská liga,1. italská liga,1. německá liga,2. španělská liga,2. italská liga")
+# Ako často sa pýtať API s limitom (sekundy). Prepočet podľa limitu a počtu dní je v README.
+ODDSPAPI_INTERVAL_SEC = int(os.getenv("ODDSPAPI_INTERVAL_SEC", "3600"))     # 60 min
+PULSESCORE_INTERVAL_SEC = int(os.getenv("PULSESCORE_INTERVAL_SEC", "10800"))  # 3 h
+FORTUNA_DELAY = float(os.getenv("FORTUNA_DELAY", "0.1"))   # pauza medzi requestmi na Fortunu
+
+# Bet365 cez PulseScore (rovnaký PULSESCORE_KEY)
+BET365_SPORTS = _list("BET365_SPORTS", "soccer,tennis")
+BET365_INTERVAL_SEC = int(os.getenv("BET365_INTERVAL_SEC", "600"))
+BET365_DETAIL_LEAGUES = _list("BET365_DETAIL_LEAGUES")      # kľúče typu 'Europe||Portugal Primeira Liga'
+BET365_DETAIL_INTERVAL_SEC = int(os.getenv("BET365_DETAIL_INTERVAL_SEC", "1800"))
+
+ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
+SPORTS = [s.strip() for s in os.getenv(
+    "SPORTS", "soccer_epl,soccer_germany_bundesliga,basketball_euroleague,tennis_atp_paris"
+).split(",") if s.strip()]
+REGIONS = os.getenv("REGIONS", "eu,uk")
+MARKETS = os.getenv("MARKETS", "h2h")          # "h2h,totals" stojí 2x viac kreditov
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+
+TOTAL_STAKE = float(os.getenv("TOTAL_STAKE", "100"))
+CURRENCY = os.getenv("CURRENCY", "€")
+MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
+MAX_PROFIT = float(os.getenv("MAX_PROFIT", "30.0"))   # nad tým zahodiť úplne
+WARN_ABOVE = float(os.getenv("WARN_ABOVE", "10.0"))   # nad tým poslať s varovaním
+INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet
+RESEND_DELTA = float(os.getenv("RESEND_DELTA", "0.5"))  # znova poslať, ak sa zisk zmení o 0.5 p.b.

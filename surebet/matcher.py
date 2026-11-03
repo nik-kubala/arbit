@@ -1,0 +1,113 @@
+"""Párovanie zápasov medzi rôznymi zdrojmi dát.
+
+Rôzne stávkovky píšu mená rôzne: "Sardo, Gabriel" vs "Gabriel Sardo",
+"Boston Celtics" vs "Celtics Boston", diakritika, skratky... Táto časť
+je v reálnom scanneri najviac práce. Tu je rozumný základ:
+  - normalizácia (malé písmená, bez diakritiky, bez interpunkcie)
+  - porovnanie zoradených slov (poradie slov nevadí)
+  - zhoda času začiatku (tolerancia)
+  - detekcia prehodených domácich/hostí
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+from datetime import timedelta
+from difflib import SequenceMatcher
+
+from .markets import swapped_key
+from .models import Event
+
+STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk", "ofk", "tj", "sc",
+             "sv", "ssc", "us", "ud", "cd", "sd", "ca", "rc", "rcd", "calcio", "club", "esports", "team",
+             "de", "la", "1"}
+
+
+def normalize(name: str) -> str:
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    name = re.sub(r"[^a-z0-9 ]", " ", name.lower())
+    tokens = [t for t in name.split() if t not in STOPWORDS]
+    return " ".join(sorted(tokens))
+
+
+def _initials_match(short: list[str], full: list[str]) -> bool:
+    """'fils a' vs 'arthur fils': priezviská sa zhodujú a iniciály sedia na krstné mená."""
+    longs = [t for t in short if len(t) > 1]
+    inits = [t for t in short if len(t) == 1]
+    if not longs or not inits or not set(longs) <= set(full):
+        return False
+    rest = [t for t in full if t not in longs]
+    return all(any(r.startswith(i) for r in rest) for i in inits)
+
+
+def _contained(short: list[str], full: list[str]) -> bool:
+    """'leeds' v 'leeds united', 'hamburg' v 'hamburger' – každé slovo kratšieho názvu
+    je začiatkom niektorého slova dlhšieho (min. 4 znaky)."""
+    if not short or len(short) > len(full) or max(len(t) for t in short) < 4:
+        return False
+    return all(any(f.startswith(t) or (len(f) >= 4 and t.startswith(f)) for f in full) for t in short)
+
+
+def similarity(a: str, b: str) -> float:
+    na, nb = normalize(a), normalize(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    ta, tb = na.split(), nb.split()
+    if _initials_match(ta, tb) or _initials_match(tb, ta):
+        return 0.97
+    if _contained(ta, tb) or _contained(tb, ta):
+        return 0.9
+    return SequenceMatcher(None, na, nb).ratio()
+
+
+def _swap_sides(ev: Event) -> None:
+    """Prehodí domácich a hostí vrátane kurzov (pre prípad, že zdroj ich má naopak)."""
+    ev.home, ev.away = ev.away, ev.home
+    new = {}
+    for key, out in ev.markets.items():
+        if "home" in out or "away" in out:
+            out = {**out, "home": out.get("away", []), "away": out.get("home", [])}
+        new[swapped_key(key)] = out
+    ev.markets = new
+
+
+def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str | None:
+    """Vráti 'same', 'swapped' alebo None."""
+    if a.sport != b.sport or abs(a.start - b.start) > time_tol:
+        return None
+    for rel, (h, w) in (("same", (b.home, b.away)), ("swapped", (b.away, b.home))):
+        s1, s2 = similarity(a.home, h), similarity(a.away, w)
+        # obe mená sedia, alebo jedno sedí takmer presne a druhé aspoň čiastočne
+        # (napr. 'Bayern Munich' vs 'Bayern München') – v rovnakom čase a športe
+        if (s1 >= threshold and s2 >= threshold) or (max(s1, s2) >= 0.95 and min(s1, s2) >= 0.5):
+            return rel
+    return None
+
+
+def merge_sources(
+    sources: list[list[Event]],
+    threshold: float = 0.8,
+    time_tol: timedelta = timedelta(minutes=15),
+) -> list[Event]:
+    """Zlúči zápasy z viacerých zdrojov do jedného zoznamu."""
+    merged: list[Event] = []
+    for events in sources:
+        for ev in events:
+            target = None
+            for m in merged:
+                rel = same_event(m, ev, threshold, time_tol)
+                if rel:
+                    if rel == "swapped":
+                        _swap_sides(ev)
+                    target = m
+                    break
+            if target is None:
+                merged.append(ev)
+                continue
+            for market, outcomes in ev.markets.items():
+                for outcome, quotes in outcomes.items():
+                    for q in quotes:
+                        target.add_quote(market, outcome, q)
+    return merged

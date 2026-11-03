@@ -1,0 +1,148 @@
+"""PulseScore (https://www.pulsescore.net) – zdroj pre Tipsport (česká verzia!).
+
+Podľa ich dokumentácie (11/2026):
+  base:  https://api.pulsescore.net/api/tipsport     auth: hlavička X-Secret
+  GET /{sport}/leagues?page=1&limit=30  -> {leagues: [{name, events: [...]}], hasNextPage, ...}
+      (max 30 líg na stranu; futbal ≈ 4 strany = všetky zápasy)
+  event:     eventId, home, away, league, live, startTime, markets[]
+  market:    canonicalMarket (napr. MATCH_RESULT), period (FULL_TIME), isActive, selections[]
+  selection: canonicalOutcome (HOME/DRAW/AWAY), odds, isActive
+
+POZOR: sú to kurzy Tipsport.cz. Na Tipsport.sk sa môžu líšiť – pred stávkou vždy over.
+  GET /{sport}/leagues/{liga}/events   -> všetky trhy zápasov ligy (over/under, handicap…), 1 request
+
+Šetrenie free limitu: PULSESCORE_MAX_PAGES strán na šport (1 strana = 1 request) + 1 request
+na každú ligu v PULSESCORE_DETAIL_LEAGUES (tam sa berú aj over/under a handicapy).
+"""
+from __future__ import annotations
+
+import logging
+import time
+import urllib.parse
+from datetime import datetime, timezone
+
+import requests
+
+from ..markets import ah_key, totals_key
+from ..models import Event, Quote
+
+log = logging.getLogger(__name__)
+BASE = "https://api.pulsescore.net/api/tipsport"
+
+SPORTS = {"soccer": "soccer", "tennis": "tennis", "basketball": "basketball",
+          "table-tennis": "tabletennis"}
+OUTCOME = {"HOME": "home", "DRAW": "draw", "AWAY": "away", "OVER": "over", "UNDER": "under"}
+WHOLE_MATCH = {"FULL_TIME", "MATCH", "FULL_MATCH", "FULL_TIME_INCL_OT", "INCLUDING_OVERTIME"}
+
+
+def _parse_time(v) -> datetime:
+    if isinstance(v, (int, float)):
+        return datetime.fromtimestamp(v / 1000 if v > 1e11 else v, tz=timezone.utc)
+    return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+
+
+class PulseScoreTipsport:
+    def __init__(self, api_key: str, sports: list[str] | None = None,
+                 page_limit: int = 30, max_pages: int = 4, detail_leagues: list[str] | None = None):
+        self.sports = sports or list(SPORTS)
+        self.detail_leagues = detail_leagues or []
+        self.page_limit = page_limit
+        self.max_pages = max_pages
+        self.session = requests.Session()
+        self.session.headers.update({"X-Secret": api_key, "Accept": "application/json"})
+
+    def _get(self, path: str, **params):
+        for attempt in range(4):
+            time.sleep(1.2 if attempt == 0 else 2.5 * attempt)   # max 1 request/s na stávkovku
+            try:
+                r = self.session.get(BASE + path, params=params, timeout=60)
+            except requests.RequestException as e:
+                log.warning("PulseScore %s: %s", path, e)
+                return None
+            if r.status_code == 429:
+                continue
+            if r.status_code != 200:
+                log.warning("PulseScore %s: %s %s", path, r.status_code, r.text[:200])
+                return None
+            return r.json()
+        log.warning("PulseScore %s: opakovane 429 (iný scanner na rovnakom kľúči?)", path)
+        return None
+
+    def fetch(self) -> list[Event]:
+        by_id = {ev.id: ev for ev in self._fetch_main()}
+        # Detail vybraných futbalových líg: rovnaké zápasy, ale so všetkými trhmi -> prepíše hlavné
+        for league in self.detail_leagues:
+            data = self._get(f"/soccer/leagues/{urllib.parse.quote(league, safe='')}/events")
+            n = 0
+            for raw in (data or {}).get("events", []):
+                ev = self._parse(raw, "soccer")
+                if ev:
+                    by_id[ev.id] = ev
+                    n += 1
+            log.info("PulseScore detail '%s': %d zápasov", league, n)
+        return list(by_id.values())
+
+    def _fetch_main(self) -> list[Event]:
+        """/{sport}/leagues vracia ligy aj s ich zápasmi a hlavnými kurzami: 30 líg na 1 request."""
+        events: list[Event] = []
+        for sport in self.sports:
+            usable = total = 0
+            for page in range(1, self.max_pages + 1):
+                data = self._get(f"/{sport}/leagues", page=page, limit=30)
+                if not data:
+                    break
+                for league in data.get("leagues", []):
+                    for raw in league.get("events", []):
+                        total += 1
+                        ev = self._parse(raw, SPORTS.get(sport, sport))
+                        if ev:
+                            events.append(ev)
+                            usable += 1
+                if not data.get("hasNextPage"):
+                    break
+            log.info("PulseScore %s: %d zápasov, použiteľných %d", sport, total, usable)
+        return events
+
+    @staticmethod
+    def _parse(raw: dict, sport: str) -> Event | None:
+        if raw.get("live") or not raw.get("home") or not raw.get("away"):
+            return None
+        ev = Event(id=f"pulsescore:{raw.get('eventId')}", sport=sport,
+                   league=raw.get("league", ""), home=raw["home"], away=raw["away"],
+                   start=_parse_time(raw["startTime"]))
+        for m in raw.get("markets", []):
+            if not m.get("isActive", True):
+                continue
+            canon = (m.get("canonicalMarket") or "").upper()
+            period = (m.get("period") or "").upper()
+            if period not in WHOLE_MATCH:
+                continue
+            sels = [x for x in m.get("selections", [])
+                    if x.get("canonicalOutcome") in OUTCOME and x.get("isActive", True) and x.get("odds")]
+            if canon in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
+                by = {OUTCOME[x["canonicalOutcome"]]: x for x in sels}
+                if "draw" in by:
+                    key = "h2h" if sport == "soccer" else "h2h_regtime"
+                elif set(by) == {"home", "away"}:
+                    key = "h2h"
+                else:
+                    continue
+                if key in ev.markets:
+                    continue
+                for outcome, x in by.items():
+                    ev.add_quote(key, outcome, Quote("TipsportCZ", float(x["odds"])))
+            elif sport == "soccer" and canon == "OVER_UNDER":
+                for x in sels:
+                    key = totals_key(x.get("line"))
+                    if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
+                        ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], Quote("TipsportCZ", float(x["odds"])))
+            elif sport == "soccer" and canon == "ASIAN_HANDICAP":
+                for x in sels:
+                    side = OUTCOME[x["canonicalOutcome"]]
+                    if side not in ("home", "away") or x.get("line") is None:
+                        continue
+                    home_line = float(x["line"]) if side == "home" else -float(x["line"])
+                    key = ah_key(home_line)
+                    if key:
+                        ev.add_quote(key, side, Quote("TipsportCZ", float(x["odds"])))
+        return ev if ev.markets else None

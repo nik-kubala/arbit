@@ -1,0 +1,482 @@
+"""Webový ovládací panel scannera (chránený heslom).
+
+    ./venv/bin/python -m surebet.web_setup     # jednorazovo: heslo + služba surebet-web
+    ./venv/bin/python -m surebet.web           # ručné spustenie (normálne beží ako služba)
+
+Zámerne NEobsahuje webový terminál – len pevné akcie (štart/stop, nastavenia, aktualizácia).
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+from flask import Flask, Response, jsonify, redirect, request, session
+
+from . import envfile
+
+ROOT = Path(__file__).resolve().parent.parent
+os.chdir(ROOT)
+log = logging.getLogger("surebet.web")
+
+SERVICE = "surebet"
+WEB_SERVICE = "surebet-web"
+
+# Nastavenia, ktoré sa dajú meniť z panelu (bez tajných kľúčov)
+SETTINGS = {
+    "MIN_PROFIT": ("Min. zisk na notifikáciu (%)", "number"),
+    "MAX_PROFIT": ("Max. zisk – nad tým zahodiť ako chybu (%)", "number"),
+    "WARN_ABOVE": ("Varovanie nad (%)", "number"),
+    "TOTAL_STAKE": ("Celkový vklad na surebet", "number"),
+    "CURRENCY": ("Mena", "text"),
+    "RESEND_DELTA": ("Znova poslať pri zmene zisku o (p. b.)", "number"),
+    "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
+    "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
+    "BET365_INTERVAL_SEC": ("Bet365 hlavné kurzy – interval (s)", "number"),
+    "BET365_DETAIL_INTERVAL_SEC": ("Bet365 over/under + handicap – interval (s)", "number"),
+    "PROVIDERS": ("Zdroje", "providers"),
+    "PULSESCORE_SPORTS": ("Tipsport – športy", "text"),
+    "BET365_SPORTS": ("Bet365 – športy", "text"),
+    "PULSESCORE_DETAIL_LEAGUES": ("Tipsport – ligy s over/under a handicapom (1 na riadok)", "list"),
+    "BET365_DETAIL_LEAGUES": ("Bet365 – ligy s over/under a handicapom (1 na riadok)", "list"),
+}
+SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegram token",
+           "TELEGRAM_CHAT_ID": "Telegram chat ID"}
+PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "fortuna", "oddspapi"]
+UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt"}
+
+# ---------------------------------------------------------------- heslo a prihlásenie
+
+def hash_password(pw: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 300_000)
+    return f"pbkdf2${300_000}${salt.hex()}${dk.hex()}"
+
+
+def check_password(pw: str, stored: str) -> bool:
+    try:
+        _, it, salt, h = stored.split("$")
+        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(it))
+        return hmac.compare_digest(dk.hex(), h)
+    except (ValueError, AttributeError):
+        return False
+
+
+_fails: dict[str, list[float]] = {}
+
+
+def _locked(ip: str) -> bool:
+    now = time.time()
+    _fails[ip] = [t for t in _fails.get(ip, []) if now - t < 600]
+    return len(_fails[ip]) >= 5
+
+
+# ---------------------------------------------------------------- systém
+
+def _run(cmd: list[str], timeout: int = 20) -> tuple[int, str]:
+    if not shutil.which(cmd[0]):
+        return 127, f"{cmd[0]} nie je dostupný (beží panel na Linuxe so systemd?)"
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, "časový limit"
+
+
+def service_state() -> str:
+    code, out = _run(["systemctl", "is-active", SERVICE])
+    first = out.splitlines()[0].strip() if out else ""
+    known = {"active", "inactive", "failed", "activating", "deactivating", "reloading"}
+    return first if first in known else "nedostupné"
+
+
+def _restart_later(*units: str) -> None:
+    def go():
+        time.sleep(1.5)
+        for u in units:
+            _run(["systemctl", "restart", u], timeout=60)
+    threading.Thread(target=go, daemon=True).start()
+
+
+def _mask(v: str) -> str:
+    return "" if not v else ("••••" + v[-4:] if len(v) > 6 else "••••")
+
+
+# ---------------------------------------------------------------- aplikácia
+
+def create_app() -> Flask:
+    env = envfile.read()
+    if not env.get("WEB_PASSWORD_HASH"):
+        raise SystemExit("Panel nemá heslo. Spusti: ./venv/bin/python -m surebet.web_setup")
+    app = Flask(__name__)
+    app.secret_key = env.get("WEB_SECRET") or secrets.token_hex(32)
+    app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict",
+                      SESSION_COOKIE_SECURE=env.get("WEB_HTTPS") == "1",
+                      PERMANENT_SESSION_LIFETIME=7 * 24 * 3600,
+                      MAX_CONTENT_LENGTH=25 * 1024 * 1024)
+
+    @app.before_request
+    def guard():
+        if request.path in ("/login",):
+            return None
+        if not session.get("ok"):
+            if request.path.startswith("/api/"):
+                return jsonify(error="Neprihlásený"), 401
+            return redirect("/login")
+        # ochrana proti CSRF: POST musí mať vlastnú hlavičku (cudzí web ju poslať nevie)
+        if request.method == "POST" and request.headers.get("X-Panel") != "1":
+            return jsonify(error="Chýba hlavička"), 403
+        return None
+
+    @app.after_request
+    def headers(resp):
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        err = ""
+        if request.method == "POST":
+            ip = request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip()
+            if _locked(ip):
+                err = "Priveľa pokusov. Skús o 10 minút."
+            elif check_password(request.form.get("password", ""), envfile.read().get("WEB_PASSWORD_HASH", "")):
+                session.clear()
+                session["ok"] = True
+                session.permanent = True
+                return redirect("/")
+            else:
+                _fails.setdefault(ip, []).append(time.time())
+                time.sleep(1)
+                err = "Nesprávne heslo."
+        return Response(LOGIN_HTML.replace("{{ERR}}", err), mimetype="text/html")
+
+    @app.post("/api/logout")
+    def logout():
+        session.clear()
+        return jsonify(ok=True)
+
+    @app.get("/")
+    def index():
+        return Response(APP_HTML, mimetype="text/html")
+
+    @app.get("/api/status")
+    def status():
+        state = {}
+        try:
+            state = json.loads(Path("state.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
+        return jsonify(service=service_state(), state=state, now=time.time())
+
+    @app.get("/api/log")
+    def get_log():
+        n = min(int(request.args.get("n", 200)), 2000)
+        _, out = _run(["journalctl", "-u", SERVICE, "-n", str(n), "--no-pager", "-o", "short-iso"])
+        return jsonify(lines=out.splitlines())
+
+    @app.get("/api/history")
+    def history():
+        limit = min(int(request.args.get("limit", 300)), 5000)
+        path = Path("surebets_history.jsonl")
+        rows = []
+        if path.exists():
+            with path.open(encoding="utf-8") as fh:
+                lines = fh.readlines()[-limit:]
+            for line in reversed(lines):
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+        return jsonify(rows=rows)
+
+    @app.post("/api/service/<action>")
+    def service(action):
+        if action not in ("start", "stop", "restart"):
+            return jsonify(error="Neznáma akcia"), 400
+        code, out = _run(["systemctl", action, SERVICE], timeout=60)
+        return jsonify(ok=code == 0, output=out, service=service_state())
+
+    def _default(k: str) -> str:
+        from . import config
+        v = getattr(config, k, "")
+        return ",".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
+
+    @app.get("/api/settings")
+    def get_settings():
+        env = envfile.read()
+        return jsonify(
+            settings=[{"key": k, "label": l, "type": t, "value": env.get(k) or _default(k)}
+                      for k, (l, t) in SETTINGS.items()],
+            secrets=[{"key": k, "label": l, "masked": _mask(env.get(k, ""))} for k, l in SECRETS.items()],
+            providers=PROVIDER_CHOICES)
+
+    @app.post("/api/settings")
+    def save_settings():
+        data = request.get_json(force=True) or {}
+        values = {}
+        for k, v in (data.get("settings") or {}).items():
+            if k not in SETTINGS:
+                return jsonify(error=f"Nepovolené: {k}"), 400
+            kind = SETTINGS[k][1]
+            v = str(v).strip()
+            if kind == "number":
+                if not v:
+                    continue          # prázdne pole = nemeniť
+                try:
+                    float(v)
+                except ValueError:
+                    return jsonify(error=f"{SETTINGS[k][0]}: musí byť číslo"), 400
+            if kind == "list":
+                v = ",".join(x.strip() for x in v.replace("\r", "").split("\n") if x.strip())
+            values[k] = v
+        for k, v in (data.get("secrets") or {}).items():
+            if k in SECRETS and str(v).strip():
+                values[k] = str(v).strip()
+        envfile.write(values)
+        if data.get("restart", True):
+            _run(["systemctl", "restart", SERVICE], timeout=60)
+        return jsonify(ok=True, changed=sorted(values), service=service_state())
+
+    @app.post("/api/preset/<name>")
+    def preset(name):
+        code, out = _run([sys.executable, "-m", "surebet.preset", name])
+        if code == 0:
+            _run(["systemctl", "restart", SERVICE], timeout=60)
+        return jsonify(ok=code == 0, output=out)
+
+    @app.post("/api/telegram-test")
+    def telegram_test():
+        env = envfile.read()
+        tok, chat = env.get("TELEGRAM_TOKEN"), env.get("TELEGRAM_CHAT_ID")
+        if not tok or not chat:
+            return jsonify(ok=False, output="Telegram nie je nastavený.")
+        import requests
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage", timeout=15,
+                              json={"chat_id": chat, "text": "✅ Test z ovládacieho panelu – notifikácie fungujú."})
+            ok = r.ok and r.json().get("ok")
+            return jsonify(ok=bool(ok), output="Odoslané." if ok else r.text[:200])
+        except requests.RequestException as e:
+            return jsonify(ok=False, output=str(e))
+
+    @app.post("/api/update")
+    def update():
+        f = request.files.get("file")
+        if not f or not f.filename.lower().endswith(".zip"):
+            return jsonify(error="Nahraj súbor .zip"), 400
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(f.read()))
+        except zipfile.BadZipFile:
+            return jsonify(error="Poškodený zip"), 400
+        written, skipped = [], []
+        old_req = Path("requirements.txt").read_text() if Path("requirements.txt").exists() else ""
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            parts = [p for p in name.split("/") if p]
+            if (not parts or name.startswith("/") or ".." in parts or parts[0] not in UPDATE_ALLOWED_TOP
+                    or parts[-1] == ".env" or "__pycache__" in parts):
+                skipped.append(name)
+                continue
+            target = ROOT.joinpath(*parts)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            written.append(name)
+        if not any(w.startswith("surebet/") for w in written):
+            return jsonify(error="Zip neobsahuje priečinok surebet/ – je to správny súbor?"), 400
+        msg = [f"Aktualizovaných súborov: {len(written)}"]
+        if Path("requirements.txt").exists() and Path("requirements.txt").read_text() != old_req:
+            code, out = _run([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], timeout=300)
+            msg.append("Knižnice doinštalované." if code == 0 else f"Chyba pip: {out[-300:]}")
+        _restart_later(SERVICE, WEB_SERVICE)
+        msg.append("Scanner aj panel sa reštartujú – obnov stránku o pár sekúnd.")
+        return jsonify(ok=True, output="\n".join(msg), skipped=skipped[:20])
+
+    return app
+
+
+# ---------------------------------------------------------------- HTML
+
+BASE_CSS = """
+:root{--bg:#f6f7f9;--card:#fff;--text:#16181d;--muted:#667085;--line:#e4e7ec;--accent:#2563eb;
+--ok:#15803d;--okbg:#dcfce7;--bad:#b42318;--badbg:#fee4e2;--warn:#b54708;--warnbg:#fef0c7}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--text:#e6e8ec;--muted:#98a2b3;
+--line:#2a2f3a;--accent:#5b8def;--ok:#4ade80;--okbg:#12301c;--bad:#f97066;--badbg:#3a1614;--warn:#fdb022;--warnbg:#3a2a0b}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);
+font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+button,input,textarea,select{font:inherit}
+.btn{border:1px solid var(--line);background:var(--card);color:var(--text);padding:8px 14px;border-radius:8px;cursor:pointer}
+.btn:hover{border-color:var(--accent)}.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.danger{color:var(--bad)}.btn:disabled{opacity:.5;cursor:wait}
+input,textarea,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text)}
+"""
+
+LOGIN_HTML = """<!doctype html><html lang="sk"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Surebet panel</title>
+<style>""" + BASE_CSS + """
+.box{max-width:340px;margin:18vh auto;padding:28px;background:var(--card);border:1px solid var(--line);border-radius:14px}
+h1{font-size:20px;margin:0 0 18px}.err{color:var(--bad);margin:10px 0 0;min-height:1em}</style></head>
+<body><form class="box" method="post"><h1>💰 Surebet panel</h1>
+<input type="password" name="password" placeholder="Heslo" autofocus autocomplete="current-password">
+<p class="err">{{ERR}}</p><button class="btn primary" style="width:100%">Prihlásiť</button></form></body></html>"""
+
+APP_HTML = """<!doctype html><html lang="sk"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Surebet panel</title>
+<style>""" + BASE_CSS + """
+header{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line)}
+.bar{max-width:1100px;margin:0 auto;padding:10px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.bar h1{font-size:17px;margin:0 8px 0 0}
+nav{display:flex;gap:4px;overflow-x:auto}nav button{border:0;background:none;color:var(--muted);padding:8px 10px;border-radius:8px;cursor:pointer;white-space:nowrap}
+nav button.on{background:var(--bg);color:var(--text);font-weight:600}
+main{max-width:1100px;margin:0 auto;padding:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.k{color:var(--muted);font-size:13px}.v{font-size:24px;font-weight:650;margin-top:4px}
+.pill{display:inline-block;padding:3px 10px;border-radius:99px;font-size:13px;font-weight:600}
+.pill.ok{background:var(--okbg);color:var(--ok)}.pill.bad{background:var(--badbg);color:var(--bad)}.pill.warn{background:var(--warnbg);color:var(--warn)}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+h2{font-size:16px;margin:22px 0 10px}
+.sb{display:grid;gap:10px}.sbc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.sbh{display:flex;justify-content:space-between;gap:10px;align-items:baseline;flex-wrap:wrap}
+.sbh b{font-size:15px}.profit{font-weight:700;font-size:18px;color:var(--ok)}.profit.hi{color:var(--warn)}
+.meta{color:var(--muted);font-size:13px}
+.legs{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-top:8px}
+.leg{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:14px}
+.leg .bk{font-weight:600}.leg .px{font-variant-numeric:tabular-nums}
+pre{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;overflow:auto;
+font:12px/1.5 ui-monospace,Menlo,monospace;max-height:70vh;white-space:pre-wrap;word-break:break-word}
+.form{display:grid;gap:14px}.form label{display:grid;gap:5px;font-size:14px}.form .lbl{color:var(--muted)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+textarea{min-height:140px;font:13px/1.4 ui-monospace,Menlo,monospace}
+.chk{display:flex;gap:14px;flex-wrap:wrap}.chk label{display:flex;gap:6px;align-items:center}.chk input{width:auto}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--text);color:var(--bg);
+padding:10px 16px;border-radius:10px;font-size:14px;display:none;max-width:90vw;white-space:pre-wrap;z-index:9}
+.empty{color:var(--muted);padding:20px;text-align:center}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:8px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numeric:tabular-nums}
+.tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
+</style></head><body>
+<header><div class="bar"><h1>💰 Surebet</h1><span id="svc" class="pill">…</span>
+<nav id="nav"></nav><span style="flex:1"></span><button class="btn" onclick="logout()">Odhlásiť</button></div></header>
+<main id="main"></main><div id="toast"></div>
+<script>
+const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];
+let tab=location.hash.slice(1)||"prehlad",timer=null,lastStatus=null;
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function toast(t){const e=$("#toast");e.textContent=t;e.style.display="block";clearTimeout(e._t);e._t=setTimeout(()=>e.style.display="none",4500)}
+async function api(path,opt={}){opt.headers=Object.assign({"X-Panel":"1"},opt.headers||{});
+ const r=await fetch(path,opt);if(r.status===401){location.href="/login";return{}}
+ const j=await r.json().catch(()=>({error:"Neplatná odpoveď"}));if(!r.ok&&j.error)toast(j.error);return j}
+const post=(p,body)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
+function ago(ts){if(!ts)return"–";const s=Math.round(Date.now()/1000-ts);if(s<60)return s+" s";if(s<3600)return Math.round(s/60)+" min";if(s<86400)return Math.round(s/3600)+" h";return Math.round(s/86400)+" d"}
+function fmtStart(iso){const d=new Date(iso);return d.toLocaleString("sk-SK",{weekday:"short",day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}
+const OUT={home:"Domáci",away:"Hostia",draw:"Remíza",over:"Over",under:"Under"};
+function nav(){ $("#nav").innerHTML=TABS.map(([k,l])=>`<button class="${k===tab?"on":""}" onclick="go('${k}')">${l}</button>`).join("") }
+function go(k){tab=k;location.hash=k;nav();render()}
+function svcPill(s){const e=$("#svc");const m={active:["ok","beží"],inactive:["bad","zastavený"],failed:["bad","chyba"],activating:["warn","štartuje"]}[s]||["warn",s];
+ e.className="pill "+m[0];e.textContent="Scanner: "+m[1]}
+async function status(){const j=await api("/api/status");if(!j.state&&!j.service)return;lastStatus=j;svcPill(j.service);return j}
+function sbCard(sb,cur){const hi=sb.profit>10;
+ return `<div class="sbc"><div class="sbh"><div><b>${esc(sb.home)} – ${esc(sb.away)}</b>
+ <div class="meta">${esc(sb.sport)} · ${esc(sb.league)} · ${fmtStart(sb.start)} · <b>${esc(sb.market)}</b>${sb.first_seen?" · nájdené pred "+ago(sb.first_seen):""}</div></div>
+ <div class="profit ${hi?"hi":""}">${sb.profit.toFixed(2)} %${hi?" ⚠️":""}</div></div>
+ <div class="legs">${sb.legs.map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker)}</div>
+ <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
+ <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}</div></div>`).join("")}</div></div>`}
+async function render(){clearInterval(timer);const m=$("#main");
+ if(tab==="prehlad"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
+   const src=(s.sources||[]).map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");
+   m.innerHTML=`<div class="grid">
+   <div class="card"><div class="k">Posledný sken</div><div class="v">${s.updated?"pred "+ago(s.updated):"–"}</div><div class="k">trval ${s.scan_seconds??"–"} s</div></div>
+   <div class="card"><div class="k">Spárované zápasy</div><div class="v">${s.events??"–"}</div></div>
+   <div class="card"><div class="k">Aktuálne surebety</div><div class="v">${s.surebets_count??"–"}</div><div class="k">min. ${s.settings?.min_profit??"?"} %</div></div></div>
+   <h2>Zdroje</h2><div class="grid">${src||'<div class="empty">Zatiaľ žiadny sken</div>'}</div>
+   <h2>Ovládanie</h2><div class="row">
+   <button class="btn primary" onclick="svc('restart')">Reštartovať scanner</button>
+   <button class="btn" onclick="svc('start')">Spustiť</button><button class="btn danger" onclick="svc('stop')">Zastaviť</button>
+   <button class="btn" onclick="tg()">Test Telegramu</button></div>
+   <h2>Top surebety</h2><div class="sb">${(s.surebets||[]).slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
+  await draw();timer=setInterval(draw,10000)}
+ if(tab==="surebety"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
+   m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Aktuálne surebety (${s.surebets_count??0})</h2>
+   <span class="meta">obnovené pred ${ago(s.updated)}</span></div><div class="sb" style="margin-top:12px">
+   ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
+  await draw();timer=setInterval(draw,10000)}
+ if(tab==="historia"){const j=await api("/api/history?limit=500");const rows=j.rows||[];
+  m.innerHTML=`<h2>Odoslané notifikácie (${rows.length})</h2>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th></tr>
+  ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
+  <td>${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
+  <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
+ if(tab==="log"){const draw=async()=>{const j=await api("/api/log?n=300");const el=$("#logpre");const atEnd=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-30;
+   m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Log scannera</h2><span class="meta">obnovuje sa každých 5 s</span></div>
+   <pre id="logpre" style="margin-top:12px">${esc((j.lines||[]).join("\\n"))}</pre>`;const p=$("#logpre");if(atEnd)p.scrollTop=p.scrollHeight};
+  await draw();timer=setInterval(draw,5000)}
+ if(tab==="nastavenia"){const j=await api("/api/settings");if(!j.settings)return;
+  const f=s=>{if(s.type==="providers"){const on=s.value.split(",").map(x=>x.trim());
+     return `<label><span class="lbl">${esc(s.label)}</span><div class="chk">${j.providers.map(p=>`<label><input type="checkbox" data-prov value="${p}" ${on.includes(p)?"checked":""}>${p}</label>`).join("")}</div></label>`}
+   if(s.type==="list")return `<label><span class="lbl">${esc(s.label)}</span><textarea data-k="${s.key}">${esc(s.value.split(",").map(x=>x.trim()).filter(Boolean).join("\\n"))}</textarea></label>`;
+   return `<label><span class="lbl">${esc(s.label)}</span><input data-k="${s.key}" value="${esc(s.value)}" ${s.type==="number"?'inputmode="decimal"':""}></label>`};
+  const simple=j.settings.filter(s=>!["list","providers"].includes(s.type));
+  m.innerHTML=`<h2>Rýchle nastavenie</h2><div class="row"><button class="btn" onclick="preset('server')">Preset: server (bez Fortuny)</button>
+  <button class="btn" onclick="preset('mac')">Preset: s Fortunou</button></div>
+  <h2>Nastavenia</h2><div class="form card"><div class="two">${simple.map(f).join("")}</div>
+  ${j.settings.filter(s=>s.type==="providers").map(f).join("")}<div class="two">${j.settings.filter(s=>s.type==="list").map(f).join("")}</div></div>
+  <h2>Kľúče</h2><div class="form card"><p class="meta" style="margin:0">Zobrazujú sa len posledné 4 znaky. Vyplň len to, čo chceš zmeniť.</p>
+  <div class="two">${j.secrets.map(s=>`<label><span class="lbl">${esc(s.label)} ${s.masked?`<span class="meta">(${esc(s.masked)})</span>`:'<span class="pill bad">nenastavené</span>'}</span>
+  <input type="password" data-secret="${s.key}" autocomplete="off" placeholder="nová hodnota"></label>`).join("")}</div></div>
+  <div class="row" style="margin-top:16px"><button class="btn primary" id="savebtn" onclick="save()">Uložiť a reštartovať scanner</button></div>`}
+ if(tab==="aktualizacia"){m.innerHTML=`<h2>Aktualizácia scannera</h2><div class="card form">
+  <p style="margin:0">Nahraj nový <b>surebet-scanner.zip</b>, ktorý ti pošle Claude. Tvoje nastavenia a kľúče (.env) ostanú nedotknuté.</p>
+  <input type="file" id="zip" accept=".zip"><div class="row"><button class="btn primary" id="upbtn" onclick="upload()">Nahrať a reštartovať</button></div>
+  <pre id="upout" style="display:none"></pre></div>`}}
+async function svc(a){if(a==="stop"&&!confirm("Naozaj zastaviť scanner?"))return;const j=await post("/api/service/"+a);svcPill(j.service);toast(j.ok?"Hotovo":"Chyba: "+(j.output||""))}
+async function tg(){const j=await post("/api/telegram-test");toast(j.output||"")}
+async function preset(n){if(!confirm("Prepíše zdroje, ligy a intervaly nastavením '"+n+"'. Pokračovať?"))return;const j=await post("/api/preset/"+n);toast(j.output||"");render()}
+async function save(){const b=$("#savebtn");b.disabled=true;const settings={},secrets={};
+ document.querySelectorAll("[data-k]").forEach(e=>settings[e.dataset.k]=e.value);
+ const prov=[...document.querySelectorAll("[data-prov]")].filter(e=>e.checked).map(e=>e.value);if(prov.length)settings.PROVIDERS=prov.join(",");
+ document.querySelectorAll("[data-secret]").forEach(e=>{if(e.value.trim())secrets[e.dataset.secret]=e.value.trim()});
+ const j=await post("/api/settings",{settings,secrets,restart:true});b.disabled=false;if(j.ok){toast("Uložené, scanner sa reštartuje.");svcPill(j.service);render()}}
+async function upload(){const f=$("#zip").files[0];if(!f)return toast("Vyber zip súbor");const b=$("#upbtn");b.disabled=true;
+ const fd=new FormData();fd.append("file",f);const j=await api("/api/update",{method:"POST",body:fd});b.disabled=false;
+ const o=$("#upout");o.style.display="block";o.textContent=j.output||j.error||"";if(j.ok)setTimeout(()=>location.reload(),6000)}
+async function logout(){await post("/api/logout");location.href="/login"}
+nav();render();status();setInterval(()=>{if(!["prehlad","surebety"].includes(tab))status()},15000);
+</script></body></html>"""
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    env = envfile.read()
+    host = env.get("WEB_HOST", "0.0.0.0")
+    port = int(env.get("WEB_PORT", "8090"))
+    app = create_app()
+    try:
+        from waitress import serve
+        log.info("Panel beží na http://%s:%d", host, port)
+        serve(app, host=host, port=port, threads=4)
+    except ImportError:
+        app.run(host=host, port=port)
+
+
+if __name__ == "__main__":
+    main()
