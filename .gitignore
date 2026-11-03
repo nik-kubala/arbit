@@ -19,3 +19,4 @@ oddspapi_cache.json
 *.zip
 *.tar.gz
 VERSION.json
+sent.json

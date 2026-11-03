@@ -22,6 +22,27 @@ from .notifier import ConsoleNotifier, TelegramNotifier, format_message, market_
 log = logging.getLogger("surebet")
 STATE_FILE = Path("state.json")            # posledný sken – číta ho webový panel
 HISTORY_FILE = Path("surebets_history.jsonl")  # každý odoslaný surebet (1 riadok = 1 JSON)
+SENT_FILE = Path("sent.json")              # čo už bolo odoslané – prežije reštart
+
+
+def load_sent() -> dict[str, dict]:
+    try:
+        data = json.loads(SENT_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_sent(sent: dict[str, dict]) -> None:
+    now = time.time()
+    # zápasy, ktoré už začali (s rezervou 3 h), zabudni
+    keep = {k: v for k, v in sent.items() if isinstance(v, dict) and v.get("start", now) > now - 3 * 3600}
+    sent.clear()
+    sent.update(keep)
+    try:
+        _write_json_atomic(SENT_FILE, sent)
+    except OSError:
+        log.exception("Zápis sent.json zlyhal")
 
 
 def _sb_dict(sb, first_seen: float | None = None) -> dict:
@@ -117,7 +138,7 @@ def fetch_all(providers) -> list:
     return results
 
 
-def scan_once(providers, notifier, sent: dict[str, float],
+def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None) -> int:
     started = time.time()
     first_seen = first_seen if first_seen is not None else {}
@@ -134,15 +155,17 @@ def scan_once(providers, notifier, sent: dict[str, float],
     for group in by_event.values():
         group.sort(key=lambda x: x.profit_pct, reverse=True)
         best = group[0]
-        prev = sent.get(best.key)
-        if prev is not None and abs(prev - best.profit_pct) < config.RESEND_DELTA:
-            continue  # už odoslané a nezmenilo sa
+        # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA
+        ekey = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
+        prev = sent.get(ekey)
+        if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
+            continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         if len(group) > 1:
             others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])
             text += f"\n\n➕ Ďalšie na tomto zápase: {others}"
         notifier.send(text)
-        sent[best.key] = best.profit_pct
+        sent[ekey] = {"profit": best.profit_pct, "start": best.event.start.timestamp(), "at": time.time()}
         new += 1
         try:
             with HISTORY_FILE.open("a", encoding="utf-8") as fh:
@@ -153,6 +176,8 @@ def scan_once(providers, notifier, sent: dict[str, float],
         except OSError:
             log.exception("Zápis histórie zlyhal")
     log.info("Zápasov: %d, surebetov: %d, nových správ: %d", len(events), len(surebets), new)
+    if new:
+        save_sent(sent)
 
     now = time.time()
     for sb in surebets:
@@ -181,7 +206,8 @@ def main():
 
     providers = build_providers(args.demo)
     notifier = build_notifier()
-    sent: dict[str, float] = {}
+    sent = {} if args.demo else load_sent()
+    log.info("Načítaných %d už odoslaných zápasov (neposielajú sa znova)", len(sent))
     first_seen: dict[str, float] = {}
 
     while True:
