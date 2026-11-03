@@ -8,6 +8,8 @@ Tým pádom je výplata rovnaká nech skončí zápas akokoľvek.
 """
 from __future__ import annotations
 
+import math
+
 from .models import Event, Leg, Quote, Surebet
 
 # Ktoré výsledky musí trh mať, aby pokrýval všetky možnosti
@@ -38,9 +40,20 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
     round_to = zaokrúhliť vklady (napr. na celé eurá – nenápadnejšie pre stávkovku)."""
     inv_sum = sum(1 / p for p in prices)
     profit_pct = (1 / inv_sum - 1) * 100
-    stakes = [total_stake * (1 / p) / inv_sum for p in prices]
-    if round_to and all(s >= round_to for s in stakes):
-        stakes = [round(s / round_to) * round_to for s in stakes]
+    exact = [total_stake * (1 / p) / inv_sum for p in prices]
+    stakes = exact
+    if round_to and all(s >= round_to for s in exact):
+        # vyskúšaj zaokrúhliť každý vklad nahor/nadol a vyber kombináciu s najvyšším istým ziskom
+        import itertools
+        best = None
+        for ups in itertools.product((0, 1), repeat=len(exact)):
+            cand = [(math.floor(s / round_to) + u) * round_to for s, u in zip(exact, ups)]
+            sure = min(c * p for c, p in zip(cand, prices)) / sum(cand) - 1
+            if best is None or sure > best[0]:
+                best = (sure, cand)
+        # zaokrúhlené použi, len ak garantovaný zisk ostane aspoň polovica pôvodného
+        if best[0] * 100 >= profit_pct / 2:
+            stakes = best[1]
     return profit_pct, [round(s, 2) for s in stakes]
 
 

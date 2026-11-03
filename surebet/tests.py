@@ -14,6 +14,9 @@ def run():
     # Zaokrúhlenie vkladov na celé eurá
     p, s = calc_stakes([2.375, 1.86], 100, round_to=1)
     assert s == [44, 56], s
+    # Malý zisk: zaokrúhlenie nesmie zmazať garantovaný zisk (inak ostanú centy)
+    p, s = calc_stakes([2.03, 1.99], 100, round_to=1)
+    assert min(a * b for a, b in zip(s, [2.03, 1.99])) > sum(s), s
     # Žiadna arbitráž
     p, _ = calc_stakes([1.9, 1.9], 100)
     assert p < 0
