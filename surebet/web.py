@@ -47,6 +47,7 @@ SETTINGS = {
     "LIVE_MIN_PROFIT": ("LIVE – min. zisk (%)", "number"),
     "LIVE_MAX_AGE_SEC": ("LIVE – ignorovať kurzy staršie ako (s)", "number"),
     "LIVE_SPORTS": ("LIVE – športy", "text"),
+    "LIVE_TEST_MAX_AGE_SEC": ("🧪 TEST – live surebety aj s kurzom do (s), 0 = vypnuté", "number"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
     "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
     "BET365_INTERVAL_SEC": ("Bet365 hlavné kurzy – interval (s)", "number"),
@@ -481,6 +482,8 @@ async function render(){clearInterval(timer);const m=$("#main");
    m.innerHTML=`${L.updated?`<div class="row" style="justify-content:space-between"><h2 style="margin:0">🔴 LIVE surebety (${L.surebets_count??0})</h2>
    <span class="meta">obnovené pred ${ago(L.updated)}</span></div><div class="sb" style="margin:12px 0 22px">
    ${(L.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Teraz žiadne live surebety</div>'}</div>`:""}
+   ${L.test_max_age?`<h2>🧪 TEST – live s kurzom ${esc(L.settings?.live_max_age??30)}–${esc(L.test_max_age)} s (${(L.test_surebets||[]).length})</h2><div class="sb" style="margin:12px 0 22px">
+   ${(L.test_surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Teraz žiadne testovacie live surebety</div>'}</div>`:""}
    <div class="row" style="justify-content:space-between"><h2 style="margin:0">Prematch surebety (${s.surebets_count??0})</h2>
    <span class="meta">obnovené pred ${ago(s.updated)}</span></div><div class="sb" style="margin-top:12px">
    ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
@@ -488,7 +491,7 @@ async function render(){clearInterval(timer);const m=$("#main");
  if(tab==="historia"){const j=await api("/api/history?limit=500");const rows=j.rows||[];
   m.innerHTML=`<h2>Odoslané notifikácie (${rows.length})</h2>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
-  <td>${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
+  <td>${r.test?'<span class="pill">🧪 TEST</span> ':''}${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
   <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
  if(tab==="log"){const draw=async()=>{const j=await api("/api/log?n=300");const el=$("#logpre");const atEnd=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-30;
    m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Log scannera</h2><span class="meta">obnovuje sa každých 5 s</span></div>
