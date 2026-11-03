@@ -218,16 +218,19 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     test: list = []
     if live:
         surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.MAX_PROFIT,
-                                 max_age_sec=config.LIVE_MAX_AGE_SEC or None)
+                                 max_age_sec=config.LIVE_MAX_AGE_SEC or None,
+                                 round_to=config.STAKE_ROUND)
         # 🧪 TEST: surebety, ktoré prejdú len s miernejším limitom veku kurzu (bežné sa nemenia)
         if config.LIVE_TEST_MAX_AGE_SEC > (config.LIVE_MAX_AGE_SEC or 0):
             normal = {sb.key for sb in surebets}
             test = [sb for sb in find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT,
-                                               config.MAX_PROFIT, max_age_sec=config.LIVE_TEST_MAX_AGE_SEC)
+                                               config.MAX_PROFIT, max_age_sec=config.LIVE_TEST_MAX_AGE_SEC,
+                                               round_to=config.STAKE_ROUND)
                     if sb.key not in normal]
     else:
         surebets = find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
-                                 max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None)
+                                 max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None,
+                                 round_to=config.STAKE_ROUND)
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[tuple, list] = {}
@@ -281,6 +284,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             save_sent(sent)
 
     now = time.time()
+    current = {sb.key for sb in surebets + test}
+    for k in [k for k in first_seen if k not in current]:   # zmiznuté surebety zabudni (pamäť)
+        del first_seen[k]
     for sb in surebets + test:
         first_seen.setdefault(sb.key, now)
     try:

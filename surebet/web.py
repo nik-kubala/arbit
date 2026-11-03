@@ -39,6 +39,7 @@ SETTINGS = {
     "MAX_PROFIT": ("Max. zisk – nad tým zahodiť ako chybu (%)", "number"),
     "WARN_ABOVE": ("Varovanie nad (%)", "number"),
     "TOTAL_STAKE": ("Celkový vklad na surebet", "number"),
+    "STAKE_ROUND": ("Zaokrúhliť vklady na (napr. 1 = celé eurá, 0 = centy)", "number"),
     "CURRENCY": ("Mena", "text"),
     "RESEND_DELTA": ("Znova poslať pri zmene zisku o (p. b.)", "number"),
     "MAX_ODDS_AGE_MIN": ("Ignorovať kurzy staršie ako (min, 0 = nie)", "number"),

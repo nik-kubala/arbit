@@ -11,6 +11,9 @@ def run():
     assert round(p, 2) == 8.43 and s == [41.39, 58.61], (p, s)
     p, s = calc_stakes([2.2, 2.73], 100)
     assert round(p, 2) == 21.83 and s == [55.38, 44.62], (p, s)
+    # Zaokrúhlenie vkladov na celé eurá
+    p, s = calc_stakes([2.375, 1.86], 100, round_to=1)
+    assert s == [44, 56], s
     # Žiadna arbitráž
     p, _ = calc_stakes([1.9, 1.9], 100)
     assert p < 0

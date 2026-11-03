@@ -24,6 +24,8 @@ def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[st
         return TWO_WAY_TOTALS
     if market.startswith("ah_"):
         return ("home", "away")
+    if market == "btts":          # oba tímy dajú gól: áno / nie
+        return ("yes", "no")
     return None  # neznámy trh -> preskočiť
 
 
@@ -31,12 +33,15 @@ def best_quote(quotes: list[Quote]) -> Quote:
     return max(quotes, key=lambda q: q.price)
 
 
-def calc_stakes(prices: list[float], total_stake: float) -> tuple[float, list[float]]:
-    """Vráti (zisk v %, vklady). Funguje pre 2 aj 3 výsledky."""
+def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) -> tuple[float, list[float]]:
+    """Vráti (zisk v %, vklady). Funguje pre 2 aj 3 výsledky.
+    round_to = zaokrúhliť vklady (napr. na celé eurá – nenápadnejšie pre stávkovku)."""
     inv_sum = sum(1 / p for p in prices)
     profit_pct = (1 / inv_sum - 1) * 100
-    stakes = [round(total_stake * (1 / p) / inv_sum, 2) for p in prices]
-    return profit_pct, stakes
+    stakes = [total_stake * (1 / p) / inv_sum for p in prices]
+    if round_to and all(s >= round_to for s in stakes):
+        stakes = [round(s / round_to) * round_to for s in stakes]
+    return profit_pct, [round(s, 2) for s in stakes]
 
 
 # Krížové 2-cestné kombinácie: výsledok z 1X2 + opačná dvojitá šanca pokryjú všetky možnosti
@@ -50,7 +55,7 @@ def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float) -> list[Q
     return [q for q in quotes if q.updated is None or now - q.updated <= max_age_sec]
 
 
-def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profit, max_profit):
+def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profit, max_profit, round_to=0):
     if not a_quotes or not b_quotes:
         return None
     # najlepšia dvojica z RÔZNYCH stávkoviek (nie len najlepší kurz z každej strany)
@@ -58,12 +63,12 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     if not pairs:
         return None
     qa, qb = min(pairs, key=lambda p: 1 / p[0].price + 1 / p[1].price)
-    profit, stakes = calc_stakes([qa.price, qb.price], total_stake)
+    profit, stakes = calc_stakes([qa.price, qb.price], total_stake, round_to)
     if not (min_profit <= profit <= max_profit):
         return None
     legs = [Leg(a_name, qa.bookmaker, qa.price, stakes[0], qa.link, qa.updated),
             Leg(b_name, qb.bookmaker, qb.price, stakes[1], qb.link, qb.updated)]
-    return Surebet(ev, market, round(profit, 2), total_stake, legs)
+    return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
 
 def find_surebets(
@@ -72,6 +77,7 @@ def find_surebets(
     min_profit: float = 1.0,
     max_profit: float = 30.0,
     max_age_sec: float | None = None,
+    round_to: float = 0,
 ) -> list[Surebet]:
     import time
     now = time.time()
@@ -82,7 +88,7 @@ def find_surebets(
         if ev.sport == "soccer" and h2h and dc:
             for single, double, label in CROSS_DC:
                 sb = _pair(ev, f"cross_{single}", single, h2h.get(single), double, dc.get(double),
-                           total_stake, min_profit, max_profit)
+                           total_stake, min_profit, max_profit, round_to)
                 if sb:
                     found.append(sb)
         for market, outcomes in markets.items():
@@ -98,7 +104,7 @@ def find_surebets(
             if len({q.bookmaker for q in best.values()}) < 2:
                 continue
 
-            profit, stakes = calc_stakes([best[o].price for o in needed], total_stake)
+            profit, stakes = calc_stakes([best[o].price for o in needed], total_stake, round_to)
             if not (min_profit <= profit <= max_profit):
                 continue
 
@@ -106,7 +112,7 @@ def find_surebets(
                 Leg(o, best[o].bookmaker, best[o].price, s, best[o].link, best[o].updated)
                 for o, s in zip(needed, stakes)
             ]
-            found.append(Surebet(ev, market, round(profit, 2), total_stake, legs))
+            found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))
 
     found.sort(key=lambda s: s.profit_pct, reverse=True)
     return found

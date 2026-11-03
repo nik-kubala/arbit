@@ -15,6 +15,7 @@ import unicodedata
 from dataclasses import replace
 from datetime import timedelta
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from .markets import swapped_key
 from .models import Event
@@ -35,6 +36,7 @@ def _markers(tokens: list[str]) -> set[str]:
     return {_SAME.get(t, t) for t in tokens if t in MARKERS}
 
 
+@lru_cache(maxsize=50_000)
 def normalize(name: str) -> str:
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     name = re.sub(r"[^a-z0-9 ]", " ", name.lower())
@@ -60,6 +62,7 @@ def _contained(short: list[str], full: list[str]) -> bool:
     return all(any(f.startswith(t) or (len(f) >= 4 and t.startswith(f)) for f in full) for t in short)
 
 
+@lru_cache(maxsize=200_000)
 def similarity(a: str, b: str) -> float:
     na, nb = normalize(a), normalize(b)
     if not na or not nb:
@@ -113,18 +116,34 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
     return None
 
 
+def _bucket(ev: Event, size: int) -> int:
+    return int(ev.start.timestamp() // size)
+
+
 def merge_sources(
     sources: list[list[Event]],
     threshold: float = 0.8,
     time_tol: timedelta = timedelta(minutes=15),
 ) -> list[Event]:
-    """Zlúči zápasy z viacerých zdrojov do jedného zoznamu."""
+    """Zlúči zápasy z viacerých zdrojov do jedného zoznamu.
+
+    Kandidáti sa hľadajú len v rovnakom športe a (prematch) v blízkom čase – index namiesto
+    porovnávania každého s každým, takže aj tisíce zápasov sa spárujú za zlomok sekundy."""
+    size = max(60, int(time_tol.total_seconds()))
     merged: list[Event] = []
     used: dict[int, set[int]] = {}        # id(zlúčený zápas) -> z ktorých zdrojov už má zápas
+    order: dict[int, int] = {}            # id(zlúčený zápas) -> poradie (prvý nájdený vyhráva)
+    index: dict[tuple, list[Event]] = {}
     for si, events in enumerate(sources):
         for ev in events:
+            if ev.live:
+                cands = index.get((ev.sport, True, 0), [])
+            else:
+                b = _bucket(ev, size)
+                cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, False, b + d), [])]
+                cands.sort(key=lambda m: order[id(m)])
             target = None
-            for m in merged:
+            for m in cands:
                 if si in used[id(m)]:      # dva zápasy z jedného zdroja nie sú ten istý zápas
                     continue
                 rel = same_event(m, ev, threshold, time_tol)
@@ -144,6 +163,9 @@ def merge_sources(
                 ev = _copy(ev)
                 merged.append(ev)
                 used[id(ev)] = {si}
+                order[id(ev)] = len(merged)
+                key = (ev.sport, True, 0) if ev.live else (ev.sport, False, _bucket(ev, size))
+                index.setdefault(key, []).append(ev)
                 continue
             used[id(target)].add(si)
             for market, outcomes in ev.markets.items():

@@ -145,6 +145,12 @@ class PulseScoreTipsport:
                 for x in m.get("selections", []):
                     if x.get("canonicalOutcome") in DC and x.get("isActive", True) and x.get("odds"):
                         ev.add_quote("dc", DC[x["canonicalOutcome"]], q(x["odds"]))
+            elif sport == "soccer" and canon == "BOTH_TEAMS_TO_SCORE" and m.get("line") in (1, None) \
+                    and period == "FULL_TIME":
+                for x in m.get("selections", []):
+                    side = {"YES": "yes", "NO": "no"}.get(x.get("canonicalOutcome"))
+                    if side and x.get("isActive", True) and x.get("odds"):
+                        ev.add_quote("btts", side, q(x["odds"]))
             elif sport == "soccer" and canon == "OVER_UNDER":
                 for x in sels:
                     key = totals_key(x.get("line"))

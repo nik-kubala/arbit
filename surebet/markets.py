@@ -4,6 +4,8 @@
   h2h_regtime    1X2 v riadnom čase (basketbal, hokej…)
   totals_2.5     počet gólov over/under na čiare 2.5          výsledky: over / under
   ah_-1.5        handicap domácich -1.5 (hostia +1.5)         výsledky: home / away
+  dc             dvojitá šanca (len krížovo s 1X2)             výsledky: 1X / X2 / 12
+  btts           oba tímy dajú gól (celý zápas)               výsledky: yes / no
 
 Povolené sú len čiary končiace na .5. Pri celých (2.0) a štvrtinových (2.25) čiarach
 sa stávka môže vrátiť celá alebo z polovice a stávkovky to riešia rôzne

@@ -56,6 +56,8 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 TOTAL_STAKE = float(os.getenv("TOTAL_STAKE", "100"))
 CURRENCY = os.getenv("CURRENCY", "€")
+STAKE_ROUND = float(os.getenv("STAKE_ROUND", "1"))   # vklady zaokrúhliť na celé eurá (0 = na centy)
+TIMEZONE = os.getenv("TIMEZONE", "Europe/Bratislava")
 MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
 MAX_PROFIT = float(os.getenv("MAX_PROFIT", "30.0"))   # nad tým zahodiť úplne
 WARN_ABOVE = float(os.getenv("WARN_ABOVE", "10.0"))   # nad tým poslať s varovaním

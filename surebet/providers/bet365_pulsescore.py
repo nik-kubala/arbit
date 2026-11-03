@@ -34,6 +34,13 @@ WINNER_NAMES = ("Money Line", "Winner", "To Win", "Match Winner")
 H2H = {"1": "home", "X": "draw", "2": "away"}
 TOTALS_MG = {"Goals Over/Under", "Alternative Total Goals"}
 AH_MG = {"Asian Handicap", "Alternative Asian Handicap"}
+DC_MG, BTTS_MG = "Double Chance", "Both Teams to Score"
+
+
+def link(raw: dict) -> str | None:
+    """Odkaz na zápas na bet365.com (slug typu '/#/AC/B1/C1/D8/E202817290/F3/I1/')."""
+    slug = raw.get("slug") or ""
+    return f"https://www.bet365.com{slug}" if slug.startswith("/#/") else None
 
 
 def _start(bc: str) -> datetime:
@@ -115,8 +122,9 @@ class Bet365Main(_Base):
                         continue
                     if sport == "soccer" and set(outs) != {"home", "draw", "away"}:
                         continue
+                    upd = (raw.get("updatedAtUTC") or 0) / 1000 or None
                     for side, price in outs.items():
-                        ev.add_quote("h2h", side, Quote(BOOK, price))
+                        ev.add_quote("h2h", side, Quote(BOOK, price, link(raw), upd))
                     events.append(ev)
                     n += 1
             log.info("Bet365 %s: %d zápasov", sport, n)
@@ -148,14 +156,31 @@ class Bet365Detail(_Base):
     def _parse_markets(ev: Event, raw: dict) -> bool:
         seen = set()
         upd = (raw.get("updatedAtUTC") or 0) / 1000 or None
+        url = link(raw)
         for tab in raw.get("tabs", []):
             for mg in tab.get("mg", []):
                 name = mg.get("name")
-                if name in seen or name not in TOTALS_MG | AH_MG:
+                if name in seen or name not in TOTALS_MG | AH_MG | {DC_MG, BTTS_MG}:
                     continue
                 seen.add(name)
                 ma = mg.get("ma", [])
-                if name in TOTALS_MG:
+                if name == DC_MG:
+                    # S2 = "Domáci or Draw" / "Draw or Hostia" / "Domáci or Hostia"
+                    for p in (ma[0].get("pa", []) if ma else []):
+                        parts = [x.strip().lower() for x in (p.get("S2") or "").split(" or ")]
+                        price = _price(p)
+                        if len(parts) != 2 or not price:
+                            continue
+                        code = ("1X" if parts[1] == "draw" else "X2" if parts[0] == "draw" else "12")
+                        ev.add_quote("dc", code, Quote(BOOK, price, url, upd))
+                elif name == BTTS_MG:
+                    for m in ma:
+                        for p in m.get("pa", []):
+                            side = {"yes": "yes", "no": "no"}.get((p.get("NA") or "").lower())
+                            price = _price(p)
+                            if side and price:
+                                ev.add_quote("btts", side, Quote(BOOK, price, url, upd))
+                elif name in TOTALS_MG:
                     lines = next((m["pa"] for m in ma if m.get("name") == ""), [])
                     cols = {m.get("name"): m.get("pa", []) for m in ma if m.get("name") in ("Over", "Under")}
                     for i, head in enumerate(lines):
@@ -166,7 +191,7 @@ class Bet365Detail(_Base):
                             pa = cols.get(col, [])
                             price = _price(pa[i]) if i < len(pa) else None
                             if price:
-                                ev.add_quote(key, side, Quote(BOOK, price, None, upd))
+                                ev.add_quote(key, side, Quote(BOOK, price, url, upd))
                 else:
                     if len(ma) < 2:
                         continue
@@ -178,6 +203,6 @@ class Bet365Detail(_Base):
                         key = ah_key(hd)
                         hpr, apr = _price(hp), _price(ap)
                         if key and hpr and apr:
-                            ev.add_quote(key, "home", Quote(BOOK, hpr, None, upd))
-                            ev.add_quote(key, "away", Quote(BOOK, apr, None, upd))
+                            ev.add_quote(key, "home", Quote(BOOK, hpr, url, upd))
+                            ev.add_quote(key, "away", Quote(BOOK, apr, url, upd))
         return bool(ev.markets)

@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 from ..models import Event, Quote
 from .live import SCORE_SPORTS, TipsportLive
+from .bet365_pulsescore import link as b365_link
 from .matcher_names import norm_name
 
 log = logging.getLogger(__name__)
@@ -177,6 +178,7 @@ class Bet365LiveWS:
         ev = Event(id=f"b365ws:{raw.get('fi')}", sport=sport, league=raw.get("league") or raw.get("CT") or "",
                    home=home, away=away, start=datetime.now(timezone.utc), live=True,
                    score=ss if sport in SCORE_SPORTS and "-" in ss and "," not in ss else None)
+        url = b365_link(raw)
         mgs = {m.get("name"): m for m in raw.get("mg", [])}
         if sport == "soccer":
             mg = next((mgs[n] for n in RESULT_MG if n in mgs), None)
@@ -185,11 +187,11 @@ class Bet365LiveWS:
             n2 = _by_n2(mg)
             if {"1", "X", "2"} <= set(n2):
                 for side, code in (("home", "1"), ("draw", "X"), ("away", "2")):
-                    ev.add_quote("h2h", side, Quote("Bet365", n2[code], None, upd))
+                    ev.add_quote("h2h", side, Quote("Bet365", n2[code], url, upd))
                 dcm = _by_n2(mgs.get("Double Chance", {}))
                 for code in ("1X", "X2", "12"):
                     if code in dcm:
-                        ev.add_quote("dc", code, Quote("Bet365", dcm[code], None, upd))
+                        ev.add_quote("dc", code, Quote("Bet365", dcm[code], url, upd))
                 return ev
             col = _match_col(mg)
             got = {}
@@ -207,8 +209,8 @@ class Bet365LiveWS:
                 return None
             n2 = _by_n2(mg)
             if {"1", "2"} <= set(n2) and "X" not in n2:
-                ev.add_quote("h2h", "home", Quote("Bet365", n2["1"], None, upd))
-                ev.add_quote("h2h", "away", Quote("Bet365", n2["2"], None, upd))
+                ev.add_quote("h2h", "home", Quote("Bet365", n2["1"], url, upd))
+                ev.add_quote("h2h", "away", Quote("Bet365", n2["2"], url, upd))
                 return ev
             col = _match_col(mg)
             rows = _rows(mg)
@@ -222,5 +224,5 @@ class Bet365LiveWS:
             if set(k for k, v in got.items() if v) != {"home", "away"}:
                 return None
         for side, price in got.items():
-            ev.add_quote("h2h", side, Quote("Bet365", price, None, upd))
+            ev.add_quote("h2h", side, Quote("Bet365", price, url, upd))
         return ev

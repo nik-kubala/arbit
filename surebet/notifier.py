@@ -12,7 +12,7 @@ from .models import Surebet
 log = logging.getLogger(__name__)
 
 OUTCOME_LABELS = {"home": "Team1 Win", "away": "Team2 Win", "draw": "Draw",
-                  "over": "TO", "under": "TU"}
+                  "over": "TO", "under": "TU", "yes": "Oba dajú gól: ÁNO", "no": "Oba dajú gól: NIE"}
 
 
 def _label(market: str, outcome: str) -> str:
@@ -40,7 +40,21 @@ def market_label(market: str) -> str:
         return f"O/U {market[7:]}"
     if market.startswith("ah_"):
         return f"AH {float(market[3:]):+.1f}"
-    return {"h2h": "1X2/víťaz", "h2h_regtime": "1X2 riadny čas"}.get(market, market)
+    return {"h2h": "1X2/víťaz", "h2h_regtime": "1X2 riadny čas", "btts": "Oba tímy dajú gól"}.get(market, market)
+
+
+DAYS = ("po", "ut", "st", "št", "pi", "so", "ne")
+
+
+def _local(dt) -> str:
+    """Čas začiatku v našom časovom pásme, napr. 'so 8. 11. 18:00'."""
+    from . import config
+    try:
+        from zoneinfo import ZoneInfo
+        dt = dt.astimezone(ZoneInfo(config.TIMEZONE))
+        return f"{DAYS[dt.weekday()]} {dt.day}. {dt.month}. {dt:%H:%M}"
+    except Exception:  # noqa: BLE001 – chýbajúce pásmo v systéme
+        return f"{dt:%d. %m. %H:%M} UTC"
 
 
 def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0) -> str:
@@ -58,7 +72,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
         f"<b>Sport:</b> {e(ev.sport.title())}",
         f"<b>League:</b> {e(ev.league)}",
         f"<b>Event:</b> {e(ev.home)} - {e(ev.away)}",
-        (f"<b>Stav:</b> LIVE" if ev.live else f"<b>Start at:</b> {ev.start:%d %b %H:%M} UTC"),
+        ("<b>Stav:</b> LIVE" if ev.live else f"<b>Začiatok:</b> {_local(ev.start)}"),
         "",
     ]
     for leg in sb.legs:
@@ -76,8 +90,9 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
             f"▪️ {_label(sb.market, leg.outcome)} → {leg.price}",
             f"▪️ Stake: {leg.stake:.2f} {currency}{place}",
         ]
-    payout = sb.legs[0].stake * sb.legs[0].price
-    lines += ["", f"Vklad spolu: {sb.total_stake:.2f} {currency} → výplata ≈ {payout:.2f} {currency}"]
+    payout = min(l.stake * l.price for l in sb.legs)     # garantovaná výplata (aj po zaokrúhlení)
+    lines += ["", f"Vklad spolu: {sb.total_stake:.2f} {currency} → výplata min. {payout:.2f} {currency}"
+                  f" (zisk {payout - sb.total_stake:+.2f} {currency})"]
     return "\n".join(lines)
 
 
