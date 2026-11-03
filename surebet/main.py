@@ -169,14 +169,47 @@ def fetch_all(providers) -> list:
     return results
 
 
+class BackgroundFeed:
+    """Prematch zdroje sa sťahujú na pozadí (každá stávkovka vo vlastnom vlákne, limity ostávajú).
+    Sken potom len zoberie najnovšie dáta, takže nečaká 2–3 min na najpomalší zdroj a beží každú minútu."""
+
+    def __init__(self, providers):
+        self.providers = providers
+        self.results: list = [[] for _ in providers]
+        groups: dict[str, list[int]] = {}
+        for i, p in enumerate(providers):
+            groups.setdefault(getattr(p, "group", str(i)), []).append(i)
+        self._done = {g: threading.Event() for g in groups}
+        for g, idx in groups.items():
+            threading.Thread(target=self._run, args=(g, idx), daemon=True, name=f"feed-{g}").start()
+
+    def _run(self, g, indices):
+        while True:
+            started = time.time()
+            for i in indices:
+                try:
+                    self.results[i] = self.providers[i].fetch()
+                except Exception:
+                    log.exception("Zdroj %s zlyhal", getattr(self.providers[i], "name", i))
+            self._done[g].set()
+            # Throttled si interval stráži sám; ostatné zdroje max. raz za INTERVAL_SEC
+            throttled = all(type(self.providers[i]).__name__ == "Throttled" for i in indices)
+            time.sleep(5 if throttled else max(5, config.INTERVAL_SEC - (time.time() - started)))
+
+    def fetch_all(self) -> list:
+        for ev in self._done.values():     # prvý sken počká, kým každý zdroj raz dobehne
+            ev.wait(timeout=900)
+        return list(self.results)
+
+
 _sent_lock = threading.Lock()
 
 
 def scan_once(providers, notifier, sent: dict[str, dict],
-              first_seen: dict[str, float] | None = None, live: bool = False) -> int:
+              first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
     started = time.time()
     first_seen = first_seen if first_seen is not None else {}
-    sources = fetch_all(providers)
+    sources = feed.fetch_all() if feed else fetch_all(providers)
     events = merge_sources(sources)
     if live:
         surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.MAX_PROFIT,
@@ -269,10 +302,11 @@ def main():
     if live:
         threading.Thread(target=live_loop, args=(live, notifier, sent), daemon=True, name="live").start()
 
+    feed = None if args.once else BackgroundFeed(providers)
     while True:
         started = time.time()
         try:
-            scan_once(providers, notifier, sent, first_seen)
+            scan_once(providers, notifier, sent, first_seen, feed=feed)
         except Exception:
             log.exception("Skenovanie zlyhalo")
         if args.once:
