@@ -90,6 +90,14 @@ Prehľad, surebety, história, log, štart/stop, nastavenia a aktualizácia cez 
 Panel beží na `http://IP_SERVERA:8090`. Nové verzie nahráš v záložke **Aktualizácia**
 (súbor `.env` s kľúčmi sa pri tom neprepíše). Panel zámerne nemá webový terminál.
 
+## Spolupráca cez GitHub
+
+1. Pred úpravou si stiahni najnovšiu verziu (`git pull`), aby ste si neprepisovali zmeny.
+2. Zmeny commitni a pushni na `main` (alebo cez pull request, ak chcete kontrolu).
+3. Na server ich dostaneš v paneli: **Aktualizácia → Aktualizovať z GitHubu**.
+   Raz nastav v **Nastaveniach**: repozitár `miroslavmacko9-dev/surebet-scanner`, vetvu `main`
+   a GitHub token len na čítanie (fine-grained token, prístup k tomuto repozitáru, Contents: Read-only).
+
 ## Rýchle nastavenie (odporúčané)
 
 ```

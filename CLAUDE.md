@@ -1,0 +1,29 @@
+# Surebet scanner – pokyny pre Claude
+
+Komunikuj po slovensky. Používatelia nie sú programátori – príkazy dávaj kompletné a po jednom kroku.
+
+## Čo projekt robí
+Sťahuje kurzy (Bet365 a Tipsport CZ cez PulseScore API, Fortuna SK z verejného webu), páruje
+zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Telegramu. Webový panel
+(`surebet/web.py`) beží na serveri a umožňuje ovládanie bez terminálu.
+
+## Štruktúra
+- `surebet/main.py` – hlavná slučka, zápis `state.json` a `surebets_history.jsonl`
+- `surebet/arbitrage.py` – výpočet surebetov a vkladov
+- `surebet/matcher.py` – párovanie zápasov (mená, čas, prehodené strany)
+- `surebet/markets.py` – spoločné kľúče trhov (`h2h`, `h2h_regtime`, `totals_2.5`, `ah_-1.5`)
+- `surebet/providers/` – zdroje kurzov, každý má `fetch() -> list[Event]`
+- `surebet/web.py`, `web_setup.py` – panel; `preset.py` – hotové nastavenia; `envfile.py` – zápis .env
+- Testy: `python -m surebet.tests`, ukážka bez API: `python -m surebet.main --demo --once`
+
+## Pravidlá
+- **Nikdy necommituj `.env`** ani API kľúče, tokeny, chat ID či heslá. Tajné hodnoty patria len do `.env`.
+- Neobchádzaj ochranu stávkoviek (CAPTCHA, anti-bot, geoblokácia, rotovanie proxy) – len oficiálne API
+  alebo verejné dáta v šetrnom tempe. PulseScore povoľuje max. 1 request/s na stávkovku.
+- Len čiary končiace na .5 (bez vrátenia stávky). Nový trh pridaj cez `markets.py` a over, že všetky
+  zdroje ho myslia rovnako (napr. 90 min vs. s predĺžením).
+- Po zmene spusti `python -m surebet.tests` a demo sken.
+
+## Nasadenie na server
+Server (Contabo) beží ako systemd služby `surebet` a `surebet-web`. Po pushnutí na `main` stačí v paneli
+kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pri tom neprepisuje.

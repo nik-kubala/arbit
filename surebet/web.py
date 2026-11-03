@@ -50,11 +50,14 @@ SETTINGS = {
     "BET365_SPORTS": ("Bet365 – športy", "text"),
     "PULSESCORE_DETAIL_LEAGUES": ("Tipsport – ligy s over/under a handicapom (1 na riadok)", "list"),
     "BET365_DETAIL_LEAGUES": ("Bet365 – ligy s over/under a handicapom (1 na riadok)", "list"),
+    "GITHUB_REPO": ("GitHub repozitár (vlastník/názov)", "text"),
+    "GITHUB_BRANCH": ("GitHub vetva", "text"),
 }
 SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegram token",
-           "TELEGRAM_CHAT_ID": "Telegram chat ID"}
+           "TELEGRAM_CHAT_ID": "Telegram chat ID", "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
 PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "fortuna", "oddspapi"]
-UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt"}
+UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt",
+                      ".gitignore", "CLAUDE.md"}
 
 # ---------------------------------------------------------------- heslo a prihlásenie
 
@@ -214,6 +217,8 @@ def create_app() -> Flask:
     def _default(k: str) -> str:
         from . import config
         v = getattr(config, k, "")
+        if k == "GITHUB_BRANCH":
+            return "main"
         return ",".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
 
     @app.get("/api/settings")
@@ -279,18 +284,59 @@ def create_app() -> Flask:
         f = request.files.get("file")
         if not f or not f.filename.lower().endswith(".zip"):
             return jsonify(error="Nahraj súbor .zip"), 400
+        return apply_zip(f.read(), version_label=f"zip {f.filename}")
+
+    @app.post("/api/update-github")
+    def update_github():
+        env = envfile.read()
+        repo, token = env.get("GITHUB_REPO", ""), env.get("GITHUB_TOKEN", "")
+        branch = env.get("GITHUB_BRANCH") or "main"
+        if not repo or not token:
+            return jsonify(error="Vyplň v Nastaveniach GitHub repozitár a GitHub token."), 400
+        import requests
         try:
-            zf = zipfile.ZipFile(io.BytesIO(f.read()))
+            r = requests.get(f"https://api.github.com/repos/{repo}/zipball/{branch}", timeout=60,
+                             headers={"Authorization": f"Bearer {token}",
+                                      "Accept": "application/vnd.github+json"})
+        except requests.RequestException as e:
+            return jsonify(error=f"GitHub nedostupný: {e}"), 502
+        if r.status_code != 200:
+            hint = {401: "neplatný token", 403: "token nemá prístup", 404: "repozitár/vetva neexistuje alebo token nemá prístup"}
+            return jsonify(error=f"GitHub {r.status_code}: {hint.get(r.status_code, r.text[:150])}"), 502
+        return apply_zip(r.content, version_label=f"{repo}@{branch}")
+
+    @app.get("/api/version")
+    def version():
+        try:
+            return jsonify(json.loads(Path("VERSION.json").read_text(encoding="utf-8")))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return jsonify({})
+
+    def apply_zip(data: bytes, version_label: str):
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(data))
         except zipfile.BadZipFile:
             return jsonify(error="Poškodený zip"), 400
+        names = [i.filename.replace("\\", "/") for i in zf.infolist()]
+        # GitHub zip má všetko v jednom priečinku (napr. owner-repo-abc123/) -> odstrániť
+        prefix = ""
+        tops = {n.split("/", 1)[0] for n in names if n}
+        if len(tops) == 1 and next(iter(tops)) not in UPDATE_ALLOWED_TOP:
+            prefix = next(iter(tops)) + "/"
+        commit = prefix.rstrip("/").rsplit("-", 1)[-1] if prefix else ""
         written, skipped = [], []
         old_req = Path("requirements.txt").read_text() if Path("requirements.txt").exists() else ""
-        for info in zf.infolist():
-            name = info.filename.replace("\\", "/")
+        for info, name in zip(zf.infolist(), names):
+            if prefix:
+                if not name.startswith(prefix):
+                    skipped.append(name)
+                    continue
+                name = name[len(prefix):]
             parts = [p for p in name.split("/") if p]
             if (not parts or name.startswith("/") or ".." in parts or parts[0] not in UPDATE_ALLOWED_TOP
                     or parts[-1] == ".env" or "__pycache__" in parts):
-                skipped.append(name)
+                if parts:
+                    skipped.append(name)
                 continue
             target = ROOT.joinpath(*parts)
             if info.is_dir():
@@ -302,7 +348,9 @@ def create_app() -> Flask:
             written.append(name)
         if not any(w.startswith("surebet/") for w in written):
             return jsonify(error="Zip neobsahuje priečinok surebet/ – je to správny súbor?"), 400
-        msg = [f"Aktualizovaných súborov: {len(written)}"]
+        Path("VERSION.json").write_text(json.dumps({"source": version_label, "commit": commit,
+                                                    "updated": time.time()}), encoding="utf-8")
+        msg = [f"Aktualizovaných súborov: {len(written)}" + (f" (commit {commit[:7]})" if commit else "")]
         if Path("requirements.txt").exists() and Path("requirements.txt").read_text() != old_req:
             code, out = _run([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"], timeout=300)
             msg.append("Knižnice doinštalované." if code == 0 else f"Chyba pip: {out[-300:]}")
@@ -444,10 +492,14 @@ async function render(){clearInterval(timer);const m=$("#main");
   <div class="two">${j.secrets.map(s=>`<label><span class="lbl">${esc(s.label)} ${s.masked?`<span class="meta">(${esc(s.masked)})</span>`:'<span class="pill bad">nenastavené</span>'}</span>
   <input type="password" data-secret="${s.key}" autocomplete="off" placeholder="nová hodnota"></label>`).join("")}</div></div>
   <div class="row" style="margin-top:16px"><button class="btn primary" id="savebtn" onclick="save()">Uložiť a reštartovať scanner</button></div>`}
- if(tab==="aktualizacia"){m.innerHTML=`<h2>Aktualizácia scannera</h2><div class="card form">
-  <p style="margin:0">Nahraj nový <b>surebet-scanner.zip</b>, ktorý ti pošle Claude. Tvoje nastavenia a kľúče (.env) ostanú nedotknuté.</p>
-  <input type="file" id="zip" accept=".zip"><div class="row"><button class="btn primary" id="upbtn" onclick="upload()">Nahrať a reštartovať</button></div>
-  <pre id="upout" style="display:none"></pre></div>`}}
+ if(tab==="aktualizacia"){const v=await api("/api/version");
+  m.innerHTML=`<h2>Aktualizácia scannera</h2>
+  <p class="meta">Aktuálna verzia: ${v.source?esc(v.source)+(v.commit?" · commit "+esc(v.commit.slice(0,7)):"")+" · pred "+ago(v.updated):"pôvodná inštalácia"}</p>
+  <div class="card form"><b>Z GitHubu</b><p style="margin:0" class="meta">Stiahne najnovšiu verziu z repozitára (nastav repozitár a token v Nastaveniach).</p>
+  <div class="row"><button class="btn primary" id="ghbtn" onclick="ghUpdate()">Aktualizovať z GitHubu</button></div></div>
+  <div class="card form" style="margin-top:12px"><b>Zo súboru</b><p style="margin:0" class="meta">Nahraj zip (od Clauda alebo „Download ZIP“ z GitHubu). Nastavenia a kľúče (.env) ostanú nedotknuté.</p>
+  <input type="file" id="zip" accept=".zip"><div class="row"><button class="btn" id="upbtn" onclick="upload()">Nahrať a reštartovať</button></div></div>
+  <pre id="upout" style="display:none;margin-top:12px"></pre>`}}
 async function svc(a){if(a==="stop"&&!confirm("Naozaj zastaviť scanner?"))return;const j=await post("/api/service/"+a);svcPill(j.service);toast(j.ok?"Hotovo":"Chyba: "+(j.output||""))}
 async function tg(){const j=await post("/api/telegram-test");toast(j.output||"")}
 async function preset(n){if(!confirm("Prepíše zdroje, ligy a intervaly nastavením '"+n+"'. Pokračovať?"))return;const j=await post("/api/preset/"+n);toast(j.output||"");render()}
@@ -459,6 +511,9 @@ async function save(){const b=$("#savebtn");b.disabled=true;const settings={},se
 async function upload(){const f=$("#zip").files[0];if(!f)return toast("Vyber zip súbor");const b=$("#upbtn");b.disabled=true;
  const fd=new FormData();fd.append("file",f);const j=await api("/api/update",{method:"POST",body:fd});b.disabled=false;
  const o=$("#upout");o.style.display="block";o.textContent=j.output||j.error||"";if(j.ok)setTimeout(()=>location.reload(),6000)}
+async function ghUpdate(){if(!confirm("Stiahnuť najnovšiu verziu z GitHubu a reštartovať?"))return;const b=$("#ghbtn");b.disabled=true;
+ const j=await post("/api/update-github");b.disabled=false;const o=$("#upout");o.style.display="block";o.textContent=j.output||j.error||"";
+ if(j.ok)setTimeout(()=>location.reload(),6000)}
 async function logout(){await post("/api/logout");location.href="/login"}
 nav();render();status();setInterval(()=>{if(!["prehlad","surebety"].includes(tab))status()},15000);
 </script></body></html>"""

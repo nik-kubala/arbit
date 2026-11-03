@@ -18,3 +18,4 @@ oddspapi_cache.json
 # balíky
 *.zip
 *.tar.gz
+VERSION.json
