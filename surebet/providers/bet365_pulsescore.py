@@ -24,8 +24,12 @@ from ..models import Event, Quote
 log = logging.getLogger(__name__)
 BASE = "https://api.pulsescore.net/api/v2/bet365"
 BOOK = "Bet365"
-SPORT_PATH = {"soccer": "/leagues", "tennis": "/tennis/leagues", "table-tennis": "/table-tennis/leagues"}
-SPORT_NAME = {"soccer": "soccer", "tennis": "tennis", "table-tennis": "tabletennis"}
+SPORT_PATH = {"soccer": "/leagues", "tennis": "/tennis/leagues", "table-tennis": "/table-tennis/leagues",
+              "volleyball": "/volleyball/leagues", "esports": "/esports/leagues"}
+SPORT_NAME = {"soccer": "soccer", "tennis": "tennis", "table-tennis": "tabletennis",
+              "volleyball": "volleyball", "esports": "esports"}
+# Názov 2-cestného trhu "víťaz" v hlavnom výpise (tenis má "1"/"2", ostatné pomenované)
+WINNER_NAMES = ("Money Line", "Winner", "To Win", "Match Winner")
 H2H = {"1": "home", "X": "draw", "2": "away"}
 TOTALS_MG = {"Goals Over/Under", "Alternative Total Goals"}
 AH_MG = {"Asian Handicap", "Alternative Asian Handicap"}
@@ -92,7 +96,15 @@ class Bet365Main(_Base):
                     ev = self._event(raw, SPORT_NAME[sport], league.get("leagueName") or league.get("league", ""))
                     if not ev:
                         continue
-                    outs = {H2H[o["name"]]: _price(o) for o in raw.get("outcomes", []) if o.get("name") in H2H}
+                    raw_outs = raw.get("outcomes", [])
+                    outs = {H2H[o["name"]]: _price(o) for o in raw_outs if o.get("name") in H2H}
+                    if not outs and sport != "soccer":
+                        # pomenovaný trh: prvý výskyt = domáci, druhý = hostia
+                        for name in WINNER_NAMES:
+                            pair = [o for o in raw_outs if o.get("name") == name]
+                            if len(pair) == 2:
+                                outs = {"home": _price(pair[0]), "away": _price(pair[1])}
+                                break
                     outs = {k: v for k, v in outs.items() if v}
                     if sport != "soccer" and set(outs) != {"home", "away"}:
                         continue
@@ -130,6 +142,7 @@ class Bet365Detail(_Base):
     @staticmethod
     def _parse_markets(ev: Event, raw: dict) -> bool:
         seen = set()
+        upd = (raw.get("updatedAtUTC") or 0) / 1000 or None
         for tab in raw.get("tabs", []):
             for mg in tab.get("mg", []):
                 name = mg.get("name")
@@ -148,7 +161,7 @@ class Bet365Detail(_Base):
                             pa = cols.get(col, [])
                             price = _price(pa[i]) if i < len(pa) else None
                             if price:
-                                ev.add_quote(key, side, Quote(BOOK, price))
+                                ev.add_quote(key, side, Quote(BOOK, price, None, upd))
                 else:
                     if len(ma) < 2:
                         continue
@@ -160,6 +173,6 @@ class Bet365Detail(_Base):
                         key = ah_key(hd)
                         hpr, apr = _price(hp), _price(ap)
                         if key and hpr and apr:
-                            ev.add_quote(key, "home", Quote(BOOK, hpr))
-                            ev.add_quote(key, "away", Quote(BOOK, apr))
+                            ev.add_quote(key, "home", Quote(BOOK, hpr, None, upd))
+                            ev.add_quote(key, "away", Quote(BOOK, apr, None, upd))
         return bool(ev.markets)

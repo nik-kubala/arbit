@@ -114,6 +114,8 @@ Bet365 aj Tipsport idú cez jeden PulseScore kľúč (`PULSESCORE_KEY`). OddsPap
 | Víťaz / 1X2 | áno | áno (všetky ligy) | áno (všetky ligy) |
 | Over/under góly (futbal, 90 min) | zatiaľ nie* | áno (`BET365_DETAIL_LEAGUES`) | áno (`PULSESCORE_DETAIL_LEAGUES`) |
 | Ázijský handicap (futbal, 90 min) | nie | áno (detail) | áno (detail) |
+| Krížovo 1X2 × dvojitá šanca (1 vs X2, 2 vs 1X, X vs 12) | – | 1X2 | dvojitá šanca |
+| Volejbal, esporty (víťaz) | – | áno | áno |
 
 Len čiary končiace na .5 (bez vrátenia stávky). *Fortuna posiela plnú ponuku trhov cez
 websocket, nie cez bežné API – zatiaľ nepodporované.

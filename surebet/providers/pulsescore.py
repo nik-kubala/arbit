@@ -30,7 +30,9 @@ log = logging.getLogger(__name__)
 BASE = "https://api.pulsescore.net/api/tipsport"
 
 SPORTS = {"soccer": "soccer", "tennis": "tennis", "basketball": "basketball",
-          "table-tennis": "tabletennis"}
+          "table-tennis": "tabletennis", "volleyball": "volleyball", "esports": "esports",
+          "ice-hockey": "icehockey", "handball": "handball"}
+DC = {"HOME_DRAW": "1X", "DRAW_AWAY": "X2", "HOME_AWAY": "12"}
 OUTCOME = {"HOME": "home", "DRAW": "draw", "AWAY": "away", "OVER": "over", "UNDER": "under"}
 WHOLE_MATCH = {"FULL_TIME", "MATCH", "FULL_MATCH", "FULL_TIME_INCL_OT", "INCLUDING_OVERTIME"}
 
@@ -110,6 +112,11 @@ class PulseScoreTipsport:
         ev = Event(id=f"pulsescore:{raw.get('eventId')}", sport=sport,
                    league=raw.get("league", ""), home=raw["home"], away=raw["away"],
                    start=_parse_time(raw["startTime"]))
+        upd = _parse_time(raw["updatedAt"]).timestamp() if raw.get("updatedAt") else None
+        link = f"https://www.tipsport.cz{raw['slug']}" if raw.get("slug") else None
+
+        def q(price):
+            return Quote("TipsportCZ", float(price), link, upd)
         for m in raw.get("markets", []):
             if not m.get("isActive", True):
                 continue
@@ -130,12 +137,16 @@ class PulseScoreTipsport:
                 if key in ev.markets:
                     continue
                 for outcome, x in by.items():
-                    ev.add_quote(key, outcome, Quote("TipsportCZ", float(x["odds"])))
+                    ev.add_quote(key, outcome, q(x["odds"]))
+            elif sport == "soccer" and canon == "DOUBLE_CHANCE":
+                for x in m.get("selections", []):
+                    if x.get("canonicalOutcome") in DC and x.get("isActive", True) and x.get("odds"):
+                        ev.add_quote("dc", DC[x["canonicalOutcome"]], q(x["odds"]))
             elif sport == "soccer" and canon == "OVER_UNDER":
                 for x in sels:
                     key = totals_key(x.get("line"))
                     if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
-                        ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], Quote("TipsportCZ", float(x["odds"])))
+                        ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
             elif sport == "soccer" and canon == "ASIAN_HANDICAP":
                 for x in sels:
                     side = OUTCOME[x["canonicalOutcome"]]
@@ -144,5 +155,5 @@ class PulseScoreTipsport:
                     home_line = float(x["line"]) if side == "home" else -float(x["line"])
                     key = ah_key(home_line)
                     if key:
-                        ev.add_quote(key, side, Quote("TipsportCZ", float(x["odds"])))
+                        ev.add_quote(key, side, q(x["odds"]))
         return ev if ev.markets else None

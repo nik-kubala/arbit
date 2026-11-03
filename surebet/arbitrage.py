@@ -39,20 +39,58 @@ def calc_stakes(prices: list[float], total_stake: float) -> tuple[float, list[fl
     return profit_pct, stakes
 
 
+# Krížové 2-cestné kombinácie: výsledok z 1X2 + opačná dvojitá šanca pokryjú všetky možnosti
+#   domáci (1)  + X2  |  hostia (2) + 1X  |  remíza (X) + 12
+CROSS_DC = (("home", "X2", "1 vs X2"), ("away", "1X", "2 vs 1X"), ("draw", "12", "X vs 12"))
+
+
+def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float) -> list[Quote]:
+    if not max_age_sec:
+        return quotes
+    return [q for q in quotes if q.updated is None or now - q.updated <= max_age_sec]
+
+
+def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profit, max_profit):
+    if not a_quotes or not b_quotes:
+        return None
+    qa, qb = best_quote(a_quotes), best_quote(b_quotes)
+    if qa.bookmaker == qb.bookmaker:
+        return None
+    profit, stakes = calc_stakes([qa.price, qb.price], total_stake)
+    if not (min_profit <= profit <= max_profit):
+        return None
+    legs = [Leg(a_name, qa.bookmaker, qa.price, stakes[0], qa.link, qa.updated),
+            Leg(b_name, qb.bookmaker, qb.price, stakes[1], qb.link, qb.updated)]
+    return Surebet(ev, market, round(profit, 2), total_stake, legs)
+
+
 def find_surebets(
     events: list[Event],
     total_stake: float = 100.0,
     min_profit: float = 1.0,
     max_profit: float = 30.0,
+    max_age_sec: float | None = None,
 ) -> list[Surebet]:
+    import time
+    now = time.time()
     found: list[Surebet] = []
     for ev in events:
-        for market, outcomes in ev.markets.items():
+        markets = {m: {o: _fresh(q, max_age_sec, now) for o, q in out.items()} for m, out in ev.markets.items()}
+        h2h, dc = markets.get("h2h", {}), markets.get("dc", {})
+        if ev.sport == "soccer" and h2h and dc:
+            for single, double, label in CROSS_DC:
+                sb = _pair(ev, f"cross_{single}", single, h2h.get(single), double, dc.get(double),
+                           total_stake, min_profit, max_profit)
+                if sb:
+                    found.append(sb)
+        for market, outcomes in markets.items():
             needed = required_outcomes(market, outcomes)
             if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
                 continue
 
             best = {o: best_quote(outcomes[o]) for o in needed}
+            if any(q is None for q in best.values()):
+                continue
 
             # Všetky nohy u jednej stávkovky = takmer určite chyba v dátach
             if len({q.bookmaker for q in best.values()}) < 2:
@@ -63,7 +101,7 @@ def find_surebets(
                 continue
 
             legs = [
-                Leg(o, best[o].bookmaker, best[o].price, s, best[o].link)
+                Leg(o, best[o].bookmaker, best[o].price, s, best[o].link, best[o].updated)
                 for o, s in zip(needed, stakes)
             ]
             found.append(Surebet(ev, market, round(profit, 2), total_stake, legs))

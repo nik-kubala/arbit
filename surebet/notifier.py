@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import time
 import logging
 
 import requests
@@ -15,6 +16,8 @@ OUTCOME_LABELS = {"home": "Team1 Win", "away": "Team2 Win", "draw": "Draw",
 
 
 def _label(market: str, outcome: str) -> str:
+    if outcome in DC_LABELS:
+        return DC_LABELS[outcome]
     if market.startswith("ah_"):
         line = float(market[3:])
         line = line if outcome == "home" else -line
@@ -27,7 +30,12 @@ def _label(market: str, outcome: str) -> str:
     return label
 
 
+DC_LABELS = {"1X": "1X (domáci/remíza)", "X2": "X2 (remíza/hostia)", "12": "12 (bez remízy)"}
+
+
 def market_label(market: str) -> str:
+    if market.startswith("cross_"):
+        return {"cross_home": "1 vs X2", "cross_away": "2 vs 1X", "cross_draw": "X vs 12"}[market]
     if market.startswith("totals_"):
         return f"O/U {market[7:]}"
     if market.startswith("ah_"):
@@ -52,8 +60,12 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
     ]
     for leg in sb.legs:
         place = f' <a href="{e(leg.link)}">Place Bet</a>' if leg.link else ""
+        age = ""
+        if leg.updated:
+            mins = max(0, int((time.time() - leg.updated) // 60))
+            age = f" <i>(kurz starý {mins} min{' ⚠️' if mins >= 15 else ''})</i>"
         lines += [
-            f"<b>{e(leg.bookmaker)}:</b>",
+            f"<b>{e(leg.bookmaker)}:</b>{age}",
             f"▪️ {_label(sb.market, leg.outcome)} → {leg.price}",
             f"▪️ Stake: {leg.stake:.2f} {currency}{place}",
         ]

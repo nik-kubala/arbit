@@ -41,6 +41,7 @@ SETTINGS = {
     "TOTAL_STAKE": ("Celkový vklad na surebet", "number"),
     "CURRENCY": ("Mena", "text"),
     "RESEND_DELTA": ("Znova poslať pri zmene zisku o (p. b.)", "number"),
+    "MAX_ODDS_AGE_MIN": ("Ignorovať kurzy staršie ako (min, 0 = nie)", "number"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
     "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
     "BET365_INTERVAL_SEC": ("Bet365 hlavné kurzy – interval (s)", "number"),
@@ -437,7 +438,7 @@ async function api(path,opt={}){opt.headers=Object.assign({"X-Panel":"1"},opt.he
 const post=(p,body)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
 function ago(ts){if(!ts)return"–";const s=Math.round(Date.now()/1000-ts);if(s<60)return s+" s";if(s<3600)return Math.round(s/60)+" min";if(s<86400)return Math.round(s/3600)+" h";return Math.round(s/86400)+" d"}
 function fmtStart(iso){const d=new Date(iso);return d.toLocaleString("sk-SK",{weekday:"short",day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}
-const OUT={home:"Domáci",away:"Hostia",draw:"Remíza",over:"Over",under:"Under"};
+const OUT={home:"Domáci",away:"Hostia",draw:"Remíza",over:"Over",under:"Under","1X":"1X","X2":"X2","12":"12"};
 function nav(){ $("#nav").innerHTML=TABS.map(([k,l])=>`<button class="${k===tab?"on":""}" onclick="go('${k}')">${l}</button>`).join("") }
 function go(k){tab=k;location.hash=k;nav();render()}
 function svcPill(s){const e=$("#svc");const m={active:["ok","beží"],inactive:["bad","zastavený"],failed:["bad","chyba"],activating:["warn","štartuje"]}[s]||["warn",s];
@@ -449,7 +450,7 @@ function sbCard(sb,cur){const hi=sb.profit>10;
  <div class="profit ${hi?"hi":""}">${sb.profit.toFixed(2)} %${hi?" ⚠️":""}</div></div>
  <div class="legs">${sb.legs.map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker)}</div>
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
- <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}</div></div>`).join("")}</div></div>`}
+ <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div></div>`).join("")}</div></div>`}
 async function render(){clearInterval(timer);const m=$("#main");
  if(tab==="prehlad"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
    const src=(s.sources||[]).map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");

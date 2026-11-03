@@ -52,7 +52,7 @@ def _sb_dict(sb, first_seen: float | None = None) -> dict:
         "home": ev.home, "away": ev.away, "start": ev.start.isoformat(),
         "market": market_label(sb.market), "total_stake": sb.total_stake,
         "legs": [{"bookmaker": l.bookmaker, "outcome": l.outcome, "price": l.price,
-                  "stake": l.stake, "link": l.link} for l in sb.legs],
+                  "stake": l.stake, "link": l.link, "updated": l.updated} for l in sb.legs],
         "first_seen": first_seen,
     }
 
@@ -144,7 +144,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     first_seen = first_seen if first_seen is not None else {}
     sources = fetch_all(providers)
     events = merge_sources(sources)
-    surebets = find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT)
+    surebets = find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
+                             max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None)
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}

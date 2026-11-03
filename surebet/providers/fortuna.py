@@ -60,9 +60,13 @@ class Fortuna:
         r = self.session.get(BASE + path, params=params, timeout=20)
         if r.status_code == 404:          # turnaj už skončil / zmizol z ponuky
             return None
-        if r.status_code != 200 or "json" not in r.headers.get("content-type", ""):
-            log.warning("Fortuna %s: odpoveď %s – možno blokované, preskakujem", path, r.status_code)
+        if r.status_code in (401, 403):
+            self._blocked = getattr(self, "_blocked", 0) + 1
             return None
+        if r.status_code != 200 or "json" not in r.headers.get("content-type", ""):
+            log.warning("Fortuna %s: odpoveď %s – preskakujem", path, r.status_code)
+            return None
+        self._blocked = 0
         return r.json()
 
     def fetch(self) -> list[Event]:
@@ -71,7 +75,12 @@ class Fortuna:
             return []
         events: list[Event] = []
         total = len(self.tournament_ids)
+        self._blocked = 0
         for n, tid in enumerate(self.tournament_ids, 1):
+            if self._blocked >= 5:
+                log.warning("Fortuna blokuje toto pripojenie (403) – sken Fortuny preskočený. "
+                            "Na serveri mimo SK ju vypni v Nastaveniach (zdroje).")
+                break
             if n % 50 == 0:
                 log.info("Fortuna: %d/%d turnajov, zatiaľ %d zápasov", n, total, len(events))
             try:

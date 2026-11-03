@@ -11,6 +11,7 @@ class Quote:
     bookmaker: str
     price: float
     link: str | None = None
+    updated: float | None = None   # kedy zdroj kurz naposledy obnovil (unix čas), ak to vie
 
 
 @dataclass
@@ -41,6 +42,7 @@ class Leg:
     price: float
     stake: float
     link: str | None = None
+    updated: float | None = None
 
 
 @dataclass

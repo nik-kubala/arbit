@@ -41,11 +41,11 @@ TIPSPORT_DETAIL = ("1. anglická liga,2. anglická liga,Anglický FA Cup,1. špa
                    "1. japonská liga,2. japonská liga,1. čínská liga,1. australská liga")
 
 COMMON = {
-    "PULSESCORE_SPORTS": "soccer,tennis,table-tennis",
+    "PULSESCORE_SPORTS": "soccer,tennis,table-tennis,volleyball,esports",
     "PULSESCORE_MAX_PAGES": "4",
     "PULSESCORE_INTERVAL_SEC": "60",
     "PULSESCORE_DETAIL_LEAGUES": TIPSPORT_DETAIL,
-    "BET365_SPORTS": "soccer,tennis,table-tennis",
+    "BET365_SPORTS": "soccer,tennis,table-tennis,volleyball,esports",
     "BET365_INTERVAL_SEC": "60",
     "BET365_DETAIL_LEAGUES": BET365_DETAIL,
     "BET365_DETAIL_INTERVAL_SEC": "60",

@@ -69,6 +69,8 @@ def _swap_sides(ev: Event) -> None:
     for key, out in ev.markets.items():
         if "home" in out or "away" in out:
             out = {**out, "home": out.get("away", []), "away": out.get("home", [])}
+        if "1X" in out or "X2" in out:
+            out = {**out, "1X": out.get("X2", []), "X2": out.get("1X", [])}
         new[swapped_key(key)] = out
     ev.markets = new
 
