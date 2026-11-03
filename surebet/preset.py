@@ -24,7 +24,12 @@ BET365_DETAIL = ("United Kingdom||England Premier League,United Kingdom||England
                  "The Americas||USA USL Championship,The Americas||Mexico Liga MX,The Americas||Chile Liga de Primera,"
                  "The Americas||Colombia Primera A,The Americas||Paraguay Division Profesional,The Americas||Peru Liga 1,"
                  "The Americas||Costa Rica Primera Division,Rest of the World||Japan J-League,"
-                 "Rest of the World||Japan J2-League,Rest of the World||China Super League,Australia||Australia A-League")
+                 "Rest of the World||Japan J2-League,Rest of the World||China Super League,Australia||Australia A-League,"
+                 "Internationals||UEFA Nations League A,Internationals||UEFA Nations League B,"
+                 "UEFA Competitions||UEFA Youth League,UEFA Competitions||UEFA Youth League Domestic Path,"
+                 "Europe||Netherlands Eerste Divisie,Europe||Bulgaria First League,Europe||Hungary NB II,"
+                 "Rest of the World||AFC Champions League Elite,Rest of the World||AFC Champions League Two,"
+                 "Europe||Slovakia Cup")
 TIPSPORT_DETAIL = ("1. anglická liga,2. anglická liga,Anglický FA Cup,1. španělská liga,2. španělská liga,"
                    "1. italská liga,2. italská liga,1. německá liga,2. německá liga,3. německá liga,"
                    "1. francouzská liga,2. francouzská liga,1. nizozemská liga,1. portugalská liga,"
@@ -36,7 +41,10 @@ TIPSPORT_DETAIL = ("1. anglická liga,2. anglická liga,Anglický FA Cup,1. špa
                    "1. chorvatská liga,1. maďarská liga,1. slovinská liga,1. finská liga,1. brazilská liga,"
                    "2. brazilská liga,MLS,USA - USL Championship,1. mexická liga,1. chilská liga,"
                    "1. kolumbijská liga,1. paraguayská liga,1. peruánská liga,1. kostarická liga,"
-                   "1. japonská liga,2. japonská liga,1. čínská liga,1. australská liga")
+                   "1. japonská liga,2. japonská liga,1. čínská liga,1. australská liga,"
+                   "UEFA - Liga národů,UEFA Youth League,2. nizozemská liga,1. bulharská liga,2. maďarská liga,"
+                   "AFC - Liga mistrů Elite,AFC - Liga mistrů Two,Slovenský pohár,2. slovenská liga,"
+                   "1. rumunská liga,2. rumunská liga,1. jihokorejská liga,2. jihokorejská liga")
 
 COMMON = {
     "PULSESCORE_SPORTS": "soccer,tennis,table-tennis,volleyball,esports",
