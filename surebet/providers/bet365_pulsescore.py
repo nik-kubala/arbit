@@ -138,19 +138,29 @@ class Bet365Detail(_Base):
         super().__init__(api_key)
         self.leagues = leagues
 
+    on_partial = None      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
+
+    def _all(self) -> list[Event]:
+        return [ev for evs in self._by_league.values() for ev in evs]
+
     def fetch(self) -> list[Event]:
-        events = []
-        for league in self.leagues:
+        if not hasattr(self, "_by_league"):
+            self._by_league: dict[str, list[Event]] = {}
+        for n_league, league in enumerate(self.leagues, 1):
             data = self._get("/events", league=league)
-            rows = data if isinstance(data, list) else (data or {}).get("events", [])
-            n = 0
-            for raw in rows:
-                ev = self._event(raw, "soccer", league.split("||")[-1])
-                if ev and self._parse_markets(ev, raw):
-                    events.append(ev)
-                    n += 1
-            log.info("Bet365 detail '%s': %d zápasov", league, n)
-        return events
+            if data is not None:       # pri chybe ostanú posledné známe dáta ligy
+                rows = data if isinstance(data, list) else data.get("events", [])
+                evs = []
+                for raw in rows:
+                    ev = self._event(raw, "soccer", league.split("||")[-1])
+                    if ev and self._parse_markets(ev, raw):
+                        evs.append(ev)
+                self._by_league[league] = evs
+            log.debug("Bet365 detail '%s': %d zápasov", league, len(self._by_league.get(league, [])))
+            if self.on_partial and n_league % 10 == 0:
+                self.on_partial(self._all())
+        log.info("Bet365 detail: %d líg, %d zápasov", len(self.leagues), len(self._all()))
+        return self._all()
 
     @staticmethod
     def _parse_markets(ev: Event, raw: dict) -> bool:

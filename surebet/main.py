@@ -171,35 +171,49 @@ def fetch_all(providers) -> list:
 
 class BackgroundFeed:
     """Prematch zdroje sa sťahujú na pozadí (každá stávkovka vo vlastnom vlákne, limity ostávajú).
-    Sken potom len zoberie najnovšie dáta, takže nečaká 2–3 min na najpomalší zdroj a beží každú minútu."""
+    Keď príde čokoľvek nové (aj priebežne po ligách), sken sa spustí hneď – nečaká sa na celú minútu."""
 
     def __init__(self, providers):
         self.providers = providers
         self.results: list = [[] for _ in providers]
+        self.changed = threading.Event()
         groups: dict[str, list[int]] = {}
         for i, p in enumerate(providers):
             groups.setdefault(getattr(p, "group", str(i)), []).append(i)
+            inner = getattr(p, "provider", p)          # Throttled obaľuje skutočný zdroj
+            if hasattr(inner, "on_partial"):
+                inner.on_partial = lambda evs, i=i: self._publish(i, evs)
         self._done = {g: threading.Event() for g in groups}
         for g, idx in groups.items():
             threading.Thread(target=self._run, args=(g, idx), daemon=True, name=f"feed-{g}").start()
+
+    def _publish(self, i, events):
+        if events is not self.results[i]:
+            self.results[i] = events
+            self.changed.set()
 
     def _run(self, g, indices):
         while True:
             started = time.time()
             for i in indices:
                 try:
-                    self.results[i] = self.providers[i].fetch()
+                    self._publish(i, self.providers[i].fetch())
                 except Exception:
                     log.exception("Zdroj %s zlyhal", getattr(self.providers[i], "name", i))
             self._done[g].set()
             # Throttled si interval stráži sám; ostatné zdroje max. raz za INTERVAL_SEC
             throttled = all(type(self.providers[i]).__name__ == "Throttled" for i in indices)
-            time.sleep(5 if throttled else max(5, config.INTERVAL_SEC - (time.time() - started)))
+            time.sleep(2 if throttled else max(5, config.INTERVAL_SEC - (time.time() - started)))
 
     def fetch_all(self) -> list:
         for ev in self._done.values():     # prvý sken počká, kým každý zdroj raz dobehne
             ev.wait(timeout=900)
+        self.changed.clear()
         return list(self.results)
+
+    def wait(self, timeout: float) -> None:
+        """Počká na nové dáta (najviac timeout sekúnd)."""
+        self.changed.wait(timeout)
 
 
 _sent_lock = threading.Lock()
@@ -340,8 +354,9 @@ def main():
         if args.once:
             break
         elapsed = time.time() - started
-        log.info("Sken trval %.0f s", elapsed)
-        time.sleep(max(0, config.INTERVAL_SEC - elapsed))
+        log.debug("Sken trval %.1f s", elapsed)
+        time.sleep(max(0, 3 - elapsed))           # najviac 1 sken za 3 s
+        feed.wait(max(0, config.INTERVAL_SEC - (time.time() - started)))   # nové dáta = sken hneď
 
 
 if __name__ == "__main__":

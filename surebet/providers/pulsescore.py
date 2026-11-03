@@ -73,19 +73,31 @@ class PulseScoreTipsport:
         log.warning("PulseScore %s: opakovane 429 (iný scanner na rovnakom kľúči?)", path)
         return None
 
-    def fetch(self) -> list[Event]:
-        by_id = {ev.id: ev for ev in self._fetch_main()}
-        # Detail vybraných futbalových líg: rovnaké zápasy, ale so všetkými trhmi -> prepíše hlavné
-        for league in self.detail_leagues:
-            data = self._get(f"/soccer/leagues/{urllib.parse.quote(league, safe='')}/events")
-            n = 0
-            for raw in (data or {}).get("events", []):
-                ev = self._parse(raw, "soccer")
-                if ev:
-                    by_id[ev.id] = ev
-                    n += 1
-            log.info("PulseScore detail '%s': %d zápasov", league, n)
+    on_partial = None      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
+
+    def _combined(self, main: list[Event]) -> list[Event]:
+        by_id = {ev.id: ev for ev in main}
+        for evs in self._detail.values():      # detail ligy prepíše hlavné kurzy (má viac trhov)
+            for ev in evs:
+                by_id[ev.id] = ev
         return list(by_id.values())
+
+    def fetch(self) -> list[Event]:
+        if not hasattr(self, "_detail"):
+            self._detail: dict[str, list[Event]] = {}
+        main = self._fetch_main()
+        if self.on_partial:
+            self.on_partial(self._combined(main))
+        # Detail vybraných futbalových líg: rovnaké zápasy, ale so všetkými trhmi -> prepíše hlavné
+        for n_league, league in enumerate(self.detail_leagues, 1):
+            data = self._get(f"/soccer/leagues/{urllib.parse.quote(league, safe='')}/events")
+            if data is not None:
+                self._detail[league] = [ev for ev in (self._parse(r, "soccer") for r in data.get("events", [])) if ev]
+            log.debug("PulseScore detail '%s': %d zápasov", league, len(self._detail.get(league, [])))
+            if self.on_partial and n_league % 10 == 0:
+                self.on_partial(self._combined(main))
+        log.info("PulseScore: %d hlavných zápasov, detail %d líg", len(main), len(self.detail_leagues))
+        return self._combined(main)
 
     def _fetch_main(self) -> list[Event]:
         """/{sport}/leagues vracia ligy aj s ich zápasmi a hlavnými kurzami: 30 líg na 1 request."""
