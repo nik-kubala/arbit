@@ -49,21 +49,28 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
     lines = []
     if sb.profit_pct > warn_above:
         lines.append("⚠️ <b>Podozrivo vysoký zisk – over kurzy ručne, môže ísť o chybu!</b>")
+    if ev.live:
+        info = " · ".join(x for x in (ev.score, ev.clock) if x)
+        lines += ["🔴 <b>LIVE surebet</b>" + (f" ({e(info)})" if info else "") + " – kurzy sa menia rýchlo, over pred stávkou!"]
     lines += [
         "💰 <b>New surebet found!</b>",
         f"<b>Profit:</b> {sb.profit_pct:.2f}%",
         f"<b>Sport:</b> {e(ev.sport.title())}",
         f"<b>League:</b> {e(ev.league)}",
         f"<b>Event:</b> {e(ev.home)} - {e(ev.away)}",
-        f"<b>Start at:</b> {ev.start:%d %b %H:%M} UTC",
+        (f"<b>Stav:</b> LIVE" if ev.live else f"<b>Start at:</b> {ev.start:%d %b %H:%M} UTC"),
         "",
     ]
     for leg in sb.legs:
         place = f' <a href="{e(leg.link)}">Place Bet</a>' if leg.link else ""
         age = ""
         if leg.updated:
-            mins = max(0, int((time.time() - leg.updated) // 60))
-            age = f" <i>(kurz starý {mins} min{' ⚠️' if mins >= 15 else ''})</i>"
+            secs = max(0, int(time.time() - leg.updated))
+            if ev.live:
+                age = f" <i>(kurz starý {secs} s)</i>"
+            else:
+                mins = secs // 60
+                age = f" <i>(kurz starý {mins} min{' ⚠️' if mins >= 15 else ''})</i>"
         lines += [
             f"<b>{e(leg.bookmaker)}:</b>{age}",
             f"▪️ {_label(sb.market, leg.outcome)} → {leg.price}",
@@ -79,19 +86,33 @@ class TelegramNotifier:
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
         self.chat_id = chat_id
 
-    def send(self, text: str) -> None:
-        try:
-            r = requests.post(self.url, json={
-                "chat_id": self.chat_id, "text": text,
-                "parse_mode": "HTML", "disable_web_page_preview": True,
-            }, timeout=15)
-            r.raise_for_status()
-        except requests.RequestException as ex:
-            log.error("Telegram chyba: %s", ex)
+    def send(self, text: str) -> bool:
+        """Pošle správu; pri chybe formátovania skúsi obyčajný text. Vráti True, ak Telegram správu prijal."""
+        import re
+        for payload in ({"text": text, "parse_mode": "HTML"},
+                        {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
+            for attempt in range(3):
+                try:
+                    r = requests.post(self.url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
+                                                      **payload}, timeout=15)
+                except requests.RequestException as ex:
+                    log.error("Telegram nedostupný: %s", ex)
+                    time.sleep(2)
+                    continue
+                if r.ok:
+                    return True
+                if r.status_code == 429:               # Telegram limit – počkaj, koľko povie
+                    wait = (r.json().get("parameters") or {}).get("retry_after", 3)
+                    time.sleep(min(int(wait), 30))
+                    continue
+                log.error("Telegram odmietol správu (%s): %s", r.status_code, r.text[:300])
+                break                                   # skús jednoduchý text
+        return False
 
 
 class ConsoleNotifier:
-    def send(self, text: str) -> None:
+    def send(self, text: str) -> bool:
         import re
         print(re.sub(r"<[^>]+>", "", html.unescape(text)))
         print("-" * 50)
+        return True

@@ -20,3 +20,4 @@ oddspapi_cache.json
 *.tar.gz
 VERSION.json
 sent.json
+live_state.json

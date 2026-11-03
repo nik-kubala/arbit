@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ from .notifier import ConsoleNotifier, TelegramNotifier, format_message, market_
 
 log = logging.getLogger("surebet")
 STATE_FILE = Path("state.json")            # posledný sken – číta ho webový panel
+LIVE_STATE_FILE = Path("live_state.json")  # posledný live sken
 HISTORY_FILE = Path("surebets_history.jsonl")  # každý odoslaný surebet (1 riadok = 1 JSON)
 SENT_FILE = Path("sent.json")              # čo už bolo odoslané – prežije reštart
 
@@ -49,6 +51,7 @@ def _sb_dict(sb, first_seen: float | None = None) -> dict:
     ev = sb.event
     return {
         "key": sb.key, "profit": sb.profit_pct, "sport": ev.sport, "league": ev.league,
+        "live": ev.live, "score": ev.score, "clock": ev.clock,
         "home": ev.home, "away": ev.away, "start": ev.start.isoformat(),
         "market": market_label(sb.market), "total_stake": sb.total_stake,
         "legs": [{"bookmaker": l.bookmaker, "outcome": l.outcome, "price": l.price,
@@ -110,6 +113,34 @@ def build_providers(demo: bool):
     return providers
 
 
+def build_live_providers():
+    if not (config.LIVE_ENABLED and config.PULSESCORE_KEY):
+        return []
+    try:
+        import websocket  # noqa: F401 – WebSocket = čerstvé dáta každú sekundu
+        from .providers.live_ws import Bet365LiveWS, TipsportLiveWS
+        log.info("LIVE cez WebSocket")
+        return [TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS),
+                Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS)]
+    except ImportError:
+        log.warning("Chýba balík websocket-client – LIVE ide cez pomalšie REST API")
+        from .providers.live import Bet365Live, TipsportLive
+        return [TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS),
+                Bet365Live(config.PULSESCORE_KEY, config.LIVE_SPORTS)]
+
+
+def live_loop(providers, notifier, sent) -> None:
+    first_seen: dict[str, float] = {}
+    log.info("LIVE scanner spustený (každých %d s): %s", config.LIVE_INTERVAL_SEC, ", ".join(config.LIVE_SPORTS))
+    while True:
+        started = time.time()
+        try:
+            scan_once(providers, notifier, sent, first_seen, live=True)
+        except Exception:
+            log.exception("LIVE skenovanie zlyhalo")
+        time.sleep(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
+
+
 def build_notifier():
     if config.TELEGRAM_TOKEN and config.TELEGRAM_CHAT_ID:
         return TelegramNotifier(config.TELEGRAM_TOKEN, config.TELEGRAM_CHAT_ID)
@@ -138,14 +169,21 @@ def fetch_all(providers) -> list:
     return results
 
 
+_sent_lock = threading.Lock()
+
+
 def scan_once(providers, notifier, sent: dict[str, dict],
-              first_seen: dict[str, float] | None = None) -> int:
+              first_seen: dict[str, float] | None = None, live: bool = False) -> int:
     started = time.time()
     first_seen = first_seen if first_seen is not None else {}
     sources = fetch_all(providers)
     events = merge_sources(sources)
-    surebets = find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
-                             max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None)
+    if live:
+        surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.MAX_PROFIT,
+                                 max_age_sec=config.LIVE_MAX_AGE_SEC or None)
+    else:
+        surebets = find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
+                                 max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None)
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
@@ -157,16 +195,25 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         group.sort(key=lambda x: x.profit_pct, reverse=True)
         best = group[0]
         # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA
-        ekey = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
-        prev = sent.get(ekey)
+        if live:
+            ekey = f"live|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.date()}"
+        else:
+            ekey = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
+        with _sent_lock:
+            prev = sent.get(ekey)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
             continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         if len(group) > 1:
             others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])
             text += f"\n\n➕ Ďalšie na tomto zápase: {others}"
-        notifier.send(text)
-        sent[ekey] = {"profit": best.profit_pct, "start": best.event.start.timestamp(), "at": time.time()}
+        ok = notifier.send(text) is not False
+        if not ok:
+            log.error("Notifikácia sa NEodoslala: %s – %s", best.event.home, best.event.away)
+            continue               # nezapísať ako odoslané – skúsi sa znova v ďalšom skene
+        with _sent_lock:
+            sent[ekey] = {"profit": best.profit_pct, "at": time.time(),
+                          "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp()}
         new += 1
         try:
             with HISTORY_FILE.open("a", encoding="utf-8") as fh:
@@ -176,21 +223,24 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             log.exception("Zápis histórie zlyhal")
-    log.info("Zápasov: %d, surebetov: %d, nových správ: %d", len(events), len(surebets), new)
+    log.info("%sZápasov: %d, surebetov: %d, nových správ: %d", "LIVE " if live else "",
+             len(events), len(surebets), new)
     if new:
-        save_sent(sent)
+        with _sent_lock:
+            save_sent(sent)
 
     now = time.time()
     for sb in surebets:
         first_seen.setdefault(sb.key, now)
     try:
-        _write_json_atomic(STATE_FILE, {
+        _write_json_atomic(LIVE_STATE_FILE if live else STATE_FILE, {
             "updated": now, "scan_seconds": round(now - started, 1),
             "events": len(events), "surebets_count": len(surebets), "new_messages": new,
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
                         for p, src in zip(providers, sources)],
             "surebets": [_sb_dict(sb, first_seen.get(sb.key)) for sb in surebets[:200]],
-            "settings": {"min_profit": config.MIN_PROFIT, "max_profit": config.MAX_PROFIT,
+            "settings": {"min_profit": config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT,
+                         "max_profit": config.MAX_PROFIT,
                          "total_stake": config.TOTAL_STAKE, "currency": config.CURRENCY},
         })
     except OSError:
@@ -202,14 +252,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--demo", action="store_true", help="ukážkové dáta, bez API")
     ap.add_argument("--once", action="store_true", help="jedno skenovanie a koniec")
+    ap.add_argument("--live-once", action="store_true", help="jeden LIVE sken a koniec")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-    providers = build_providers(args.demo)
     notifier = build_notifier()
+    if args.live_once:
+        scan_once(build_live_providers(), notifier, load_sent(), live=True)
+        return
+    providers = build_providers(args.demo)
     sent = {} if args.demo else load_sent()
     log.info("Načítaných %d už odoslaných zápasov (neposielajú sa znova)", len(sent))
     first_seen: dict[str, float] = {}
+
+    live = [] if (args.demo or args.once) else build_live_providers()
+    if live:
+        threading.Thread(target=live_loop, args=(live, notifier, sent), daemon=True, name="live").start()
 
     while True:
         started = time.time()

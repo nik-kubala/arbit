@@ -77,13 +77,19 @@ def _swap_sides(ev: Event) -> None:
 
 def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str | None:
     """Vráti 'same', 'swapped' alebo None."""
-    if a.sport != b.sport or abs(a.start - b.start) > time_tol:
+    if a.sport != b.sport or a.live != b.live:
+        return None
+    if not a.live and abs(a.start - b.start) > time_tol:
         return None
     for rel, (h, w) in (("same", (b.home, b.away)), ("swapped", (b.away, b.home))):
         s1, s2 = similarity(a.home, h), similarity(a.away, w)
         # obe mená sedia, alebo jedno sedí takmer presne a druhé aspoň čiastočne
         # (napr. 'Bayern Munich' vs 'Bayern München') – v rovnakom čase a športe
         if (s1 >= threshold and s2 >= threshold) or (max(s1, s2) >= 0.95 and min(s1, s2) >= 0.5):
+            if a.live and a.score and b.score:
+                sb = b.score if rel == "same" else "-".join(reversed(b.score.split("-")))
+                if sb != a.score:
+                    return "score_mismatch"
             return rel
     return None
 
@@ -100,11 +106,17 @@ def merge_sources(
             target = None
             for m in merged:
                 rel = same_event(m, ev, threshold, time_tol)
+                if rel == "score_mismatch":
+                    # rovnaký zápas, ale iné skóre = jedna stávkovka má staré dáta -> nespájať
+                    target = "skip"
+                    break
                 if rel:
                     if rel == "swapped":
                         _swap_sides(ev)
                     target = m
                     break
+            if target == "skip":
+                continue
             if target is None:
                 merged.append(ev)
                 continue

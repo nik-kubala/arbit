@@ -30,6 +30,9 @@ class Event:
     away: str
     start: datetime
     markets: dict[str, dict[str, list[Quote]]] = field(default_factory=dict)
+    live: bool = False
+    score: str | None = None      # "1-0" (futbal, esporty) – kontrola, že obe stávkovky majú rovnaký stav
+    clock: str | None = None      # napr. "67'" alebo "3. mapa"
 
     def add_quote(self, market: str, outcome: str, quote: Quote) -> None:
         self.markets.setdefault(market, {}).setdefault(outcome, []).append(quote)

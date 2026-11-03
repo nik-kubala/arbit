@@ -42,6 +42,11 @@ SETTINGS = {
     "CURRENCY": ("Mena", "text"),
     "RESEND_DELTA": ("Znova poslať pri zmene zisku o (p. b.)", "number"),
     "MAX_ODDS_AGE_MIN": ("Ignorovať kurzy staršie ako (min, 0 = nie)", "number"),
+    "LIVE_ENABLED": ("LIVE surebety zapnuté (1 = áno, 0 = nie)", "number"),
+    "LIVE_INTERVAL_SEC": ("LIVE – interval (s)", "number"),
+    "LIVE_MIN_PROFIT": ("LIVE – min. zisk (%)", "number"),
+    "LIVE_MAX_AGE_SEC": ("LIVE – ignorovať kurzy staršie ako (s)", "number"),
+    "LIVE_SPORTS": ("LIVE – športy", "text"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
     "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
     "BET365_INTERVAL_SEC": ("Bet365 hlavné kurzy – interval (s)", "number"),
@@ -180,12 +185,13 @@ def create_app() -> Flask:
 
     @app.get("/api/status")
     def status():
-        state = {}
-        try:
-            state = json.loads(Path("state.json").read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            pass
-        return jsonify(service=service_state(), state=state, now=time.time())
+        def load(name):
+            try:
+                return json.loads(Path(name).read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                return {}
+        return jsonify(service=service_state(), state=load("state.json"), live=load("live_state.json"),
+                       now=time.time())
 
     @app.get("/api/log")
     def get_log():
@@ -220,6 +226,8 @@ def create_app() -> Flask:
         v = getattr(config, k, "")
         if k == "GITHUB_BRANCH":
             return "main"
+        if k == "LIVE_ENABLED":
+            return "1" if getattr(config, k, True) else "0"
         return ",".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
 
     @app.get("/api/settings")
@@ -446,34 +454,41 @@ function svcPill(s){const e=$("#svc");const m={active:["ok","beží"],inactive:[
 async function status(){const j=await api("/api/status");if(!j.state&&!j.service)return;lastStatus=j;svcPill(j.service);return j}
 function sbCard(sb,cur){const hi=sb.profit>10;
  return `<div class="sbc"><div class="sbh"><div><b>${esc(sb.home)} – ${esc(sb.away)}</b>
- <div class="meta">${esc(sb.sport)} · ${esc(sb.league)} · ${fmtStart(sb.start)} · <b>${esc(sb.market)}</b>${sb.first_seen?" · nájdené pred "+ago(sb.first_seen):""}</div></div>
+ <div class="meta">${sb.live?'<span class="pill bad">LIVE</span> ':''}${esc(sb.sport)} · ${esc(sb.league)} · ${sb.live?esc([sb.score,sb.clock].filter(Boolean).join(" · ")||"prebieha"):fmtStart(sb.start)} · <b>${esc(sb.market)}</b>${sb.first_seen?" · nájdené pred "+ago(sb.first_seen):""}</div></div>
  <div class="profit ${hi?"hi":""}">${sb.profit.toFixed(2)} %${hi?" ⚠️":""}</div></div>
  <div class="legs">${sb.legs.map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker)}</div>
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
  <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div></div>`).join("")}</div></div>`}
 async function render(){clearInterval(timer);const m=$("#main");
  if(tab==="prehlad"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
-   const src=(s.sources||[]).map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");
+   const src=[...(s.sources||[]),...((j.live||{}).sources||[])].map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");
+   const L=j.live||{};
    m.innerHTML=`<div class="grid">
    <div class="card"><div class="k">Posledný sken</div><div class="v">${s.updated?"pred "+ago(s.updated):"–"}</div><div class="k">trval ${s.scan_seconds??"–"} s</div></div>
    <div class="card"><div class="k">Spárované zápasy</div><div class="v">${s.events??"–"}</div></div>
-   <div class="card"><div class="k">Aktuálne surebety</div><div class="v">${s.surebets_count??"–"}</div><div class="k">min. ${s.settings?.min_profit??"?"} %</div></div></div>
+   <div class="card"><div class="k">Aktuálne surebety</div><div class="v">${s.surebets_count??"–"}</div><div class="k">min. ${s.settings?.min_profit??"?"} %</div></div>
+   <div class="card"><div class="k">🔴 LIVE</div><div class="v">${L.surebets_count??"–"}</div><div class="k">${L.updated?"live zápasov "+L.events+" · pred "+ago(L.updated):"live vypnuté"}</div></div></div>
    <h2>Zdroje</h2><div class="grid">${src||'<div class="empty">Zatiaľ žiadny sken</div>'}</div>
    <h2>Ovládanie</h2><div class="row">
    <button class="btn primary" onclick="svc('restart')">Reštartovať scanner</button>
    <button class="btn" onclick="svc('start')">Spustiť</button><button class="btn danger" onclick="svc('stop')">Zastaviť</button>
    <button class="btn" onclick="tg()">Test Telegramu</button></div>
+   ${((j.live||{}).surebets||[]).length?`<h2>🔴 LIVE surebety</h2><div class="sb">${j.live.surebets.slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")}</div>`:""}
    <h2>Top surebety</h2><div class="sb">${(s.surebets||[]).slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
   await draw();timer=setInterval(draw,10000)}
  if(tab==="surebety"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
-   m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Aktuálne surebety (${s.surebets_count??0})</h2>
+   const L=j.live||{};
+   m.innerHTML=`${L.updated?`<div class="row" style="justify-content:space-between"><h2 style="margin:0">🔴 LIVE surebety (${L.surebets_count??0})</h2>
+   <span class="meta">obnovené pred ${ago(L.updated)}</span></div><div class="sb" style="margin:12px 0 22px">
+   ${(L.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Teraz žiadne live surebety</div>'}</div>`:""}
+   <div class="row" style="justify-content:space-between"><h2 style="margin:0">Prematch surebety (${s.surebets_count??0})</h2>
    <span class="meta">obnovené pred ${ago(s.updated)}</span></div><div class="sb" style="margin-top:12px">
    ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
-  await draw();timer=setInterval(draw,10000)}
+  await draw();timer=setInterval(draw,5000)}
  if(tab==="historia"){const j=await api("/api/history?limit=500");const rows=j.rows||[];
   m.innerHTML=`<h2>Odoslané notifikácie (${rows.length})</h2>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
-  <td>${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
+  <td>${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
   <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
  if(tab==="log"){const draw=async()=>{const j=await api("/api/log?n=300");const el=$("#logpre");const atEnd=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-30;
    m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Log scannera</h2><span class="meta">obnovuje sa každých 5 s</span></div>

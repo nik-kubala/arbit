@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 import requests
 
 from ..markets import ah_key, totals_key
+from . import RateLimiter
 from ..models import Event, Quote
 
 log = logging.getLogger(__name__)
@@ -55,7 +56,9 @@ class PulseScoreTipsport:
 
     def _get(self, path: str, **params):
         for attempt in range(4):
-            time.sleep(1.2 if attempt == 0 else 2.5 * attempt)   # max 1 request/s na stávkovku
+            if attempt:
+                time.sleep(2.5 * attempt)
+            RateLimiter.wait("tipsport")   # max 1 request/s na stávkovku (spoločné s live)
             try:
                 r = self.session.get(BASE + path, params=params, timeout=60)
             except requests.RequestException as e:

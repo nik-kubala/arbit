@@ -6,6 +6,7 @@ a zaregistruješ ju v build_providers() v main.py.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 log = logging.getLogger(__name__)
@@ -30,3 +31,21 @@ class Throttled:
             self._last = time.time() - (self.interval - wait)
             log.info("%s: stiahnuté %d zápasov (ďalšie o %d s)", self.name, len(self._cache), wait)
         return self._cache
+
+
+class RateLimiter:
+    """Zdieľaný limit requestov na stávkovku (PulseScore: 1 request/s na stávkovku).
+    Používajú ho prematch aj live sťahovanie naraz, takže sa navzájom nepredbiehajú."""
+    _locks: dict[str, threading.Lock] = {}
+    _last: dict[str, float] = {}
+    _guard = threading.Lock()
+
+    @classmethod
+    def wait(cls, key: str, min_interval: float = 1.05) -> None:
+        with cls._guard:
+            lock = cls._locks.setdefault(key, threading.Lock())
+        with lock:
+            delay = cls._last.get(key, 0) + min_interval - time.time()
+            if delay > 0:
+                time.sleep(delay)
+            cls._last[key] = time.time()

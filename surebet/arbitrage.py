@@ -53,9 +53,11 @@ def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float) -> list[Q
 def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profit, max_profit):
     if not a_quotes or not b_quotes:
         return None
-    qa, qb = best_quote(a_quotes), best_quote(b_quotes)
-    if qa.bookmaker == qb.bookmaker:
+    # najlepšia dvojica z RÔZNYCH stávkoviek (nie len najlepší kurz z každej strany)
+    pairs = [(qa, qb) for qa in a_quotes for qb in b_quotes if qa.bookmaker != qb.bookmaker]
+    if not pairs:
         return None
+    qa, qb = min(pairs, key=lambda p: 1 / p[0].price + 1 / p[1].price)
     profit, stakes = calc_stakes([qa.price, qb.price], total_stake)
     if not (min_profit <= profit <= max_profit):
         return None

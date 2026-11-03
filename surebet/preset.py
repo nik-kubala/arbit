@@ -50,6 +50,11 @@ COMMON = {
     "BET365_DETAIL_LEAGUES": BET365_DETAIL,
     "BET365_DETAIL_INTERVAL_SEC": "60",
     "INTERVAL_SEC": "60",
+    "LIVE_ENABLED": "1",
+    "LIVE_INTERVAL_SEC": "3",
+    "LIVE_SPORTS": "soccer,tennis,volleyball,esports,table-tennis",
+    "LIVE_MIN_PROFIT": "1.5",
+    "LIVE_MAX_AGE_SEC": "30",
 }
 PRESETS = {
     "server": {**COMMON, "PROVIDERS": "pulsescore,bet365,bet365detail"},

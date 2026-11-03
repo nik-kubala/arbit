@@ -120,6 +120,17 @@ Bet365 aj Tipsport idú cez jeden PulseScore kľúč (`PULSESCORE_KEY`). OddsPap
 Len čiary končiace na .5 (bez vrátenia stávky). *Fortuna posiela plnú ponuku trhov cez
 websocket, nie cez bežné API – zatiaľ nepodporované.
 
+## LIVE surebety
+
+Beží v samostatnom vlákne každé ~3 s cez WebSocket PulseScore (PRO plán).
+PulseScore povolí **len 1 WebSocket spojenie na stávkovku**, preto sa športy v ňom striedajú
+(každý šport sa obnoví ~každých 5–8 s). Nespúšťaj preto scanner na dvoch miestach naraz.
+
+- Trhy: futbal 1X2 + krížovo s dvojitou šancou, víťaz (tenis, volejbal, esporty, stolný tenis)
+- Poistky: kurz starší ako `LIVE_MAX_AGE_SEC` (30 s) sa ignoruje; ak sa skóre medzi stávkovkami líši,
+  zápas sa nespojí (jedna má staré dáta); live handicap sa neporovnáva (iné pravidlá).
+- Nastavenia: `LIVE_ENABLED`, `LIVE_INTERVAL_SEC`, `LIVE_MIN_PROFIT` (1,5 %), `LIVE_SPORTS`.
+
 ## Zdroj kurzov – dôležité
 
 The Odds API je dobré na začiatok, ale **nemá Tipsport ani Fortunu SK**.

@@ -63,3 +63,10 @@ INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet
 RESEND_DELTA = float(os.getenv("RESEND_DELTA", "0.5"))  # znova poslať, ak sa zisk zmení o 0.5 p.b.
 # Ignorovať kurzy staršie ako X minút (0 = vypnuté, len sa zobrazí vek kurzu)
 MAX_ODDS_AGE_MIN = float(os.getenv("MAX_ODDS_AGE_MIN", "0"))
+
+# LIVE surebety (Tipsport + Bet365 cez PulseScore)
+LIVE_ENABLED = os.getenv("LIVE_ENABLED", "1") == "1"
+LIVE_INTERVAL_SEC = int(os.getenv("LIVE_INTERVAL_SEC", "3"))
+LIVE_SPORTS = _list("LIVE_SPORTS", "soccer,tennis,volleyball,esports,table-tennis")
+LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "1.5"))
+LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = ignorovať

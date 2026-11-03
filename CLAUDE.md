@@ -12,7 +12,8 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
 - `surebet/arbitrage.py` – výpočet surebetov a vkladov
 - `surebet/matcher.py` – párovanie zápasov (mená, čas, prehodené strany)
 - `surebet/markets.py` – spoločné kľúče trhov (`h2h`, `h2h_regtime`, `totals_2.5`, `ah_-1.5`)
-- `surebet/providers/` – zdroje kurzov, každý má `fetch() -> list[Event]`
+- `surebet/providers/` – zdroje kurzov, každý má `fetch() -> list[Event]`; live: `live_ws.py` (WebSocket), `live.py` (REST záloha)
+- PulseScore: max 1 request/s a max 1 WebSocket spojenie na stávkovku – používaj `RateLimiter` a `WSRotator`
 - `surebet/web.py`, `web_setup.py` – panel; `preset.py` – hotové nastavenia; `envfile.py` – zápis .env
 - Testy: `python -m surebet.tests`, ukážka bez API: `python -m surebet.main --demo --once`
 
