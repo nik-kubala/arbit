@@ -15,7 +15,7 @@ OUTCOME_LABELS = {"home": "Team1 Win", "away": "Team2 Win", "draw": "Draw",
                   "over": "TO", "under": "TU", "yes": "Oba dajú gól: ÁNO", "no": "Oba dajú gól: NIE"}
 
 
-def _label(market: str, outcome: str, sport: str = "") -> str:
+def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
     if outcome in DC_LABELS:
         return DC_LABELS[outcome] + (" – riadny čas" if market.startswith("crossot_") else "")
     if market.startswith("crossot_"):
@@ -23,7 +23,8 @@ def _label(market: str, outcome: str, sport: str = "") -> str:
     if market.startswith("ah_"):
         line = float(market[3:])
         line = line if outcome == "home" else -line
-        return f"{'Team1' if outcome == 'home' else 'Team2'} AH({line:+.1f})"
+        team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+        return f"Handicap v zápase: {team} {line:+.1f}"
     if market.startswith("totals_"):
         line = market.split("_", 1)[1]
         label = f"Počet gólov: {'Viac' if outcome == 'over' else 'Menej'} ako {line}"
@@ -103,7 +104,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
         name = "Tipsport" if leg.bookmaker == "TipsportCZ" else leg.bookmaker   # kurzy .cz = .sk (overené)
         lines += [
             f"<b>{e(name)}:</b>{age}",
-            f"▪️ {_label(sb.market, leg.outcome, ev.sport)} → {leg.price}",
+            f"▪️ {_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away)} → {leg.price}",
             f"▪️ Stake: {leg.stake:.2f} {currency}{place}",
         ]
     payout = min(l.stake * l.price for l in sb.legs)     # garantovaná výplata (aj po zaokrúhlení)
