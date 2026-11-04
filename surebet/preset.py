@@ -67,6 +67,9 @@ COMMON = {
     "LIVE_MIN_PROFIT": "1.5",
     "LIVE_MAX_PROFIT": "8",
     "LIVE_MAX_AGE_SEC": "30",
+    "LIVE_TIPSPORT_MAX_AGE_SEC": "20",
+    "LIVE_GOAL_COOLDOWN_SEC": "60",
+    "LIVE_CONFIRM_SEC": "5",
 }
 PRESETS = {
     "server": {**COMMON, "PROVIDERS": "pulsescore,bet365,bet365detail"},

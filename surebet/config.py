@@ -75,6 +75,9 @@ LIVE_SPORTS = _list("LIVE_SPORTS", "soccer,esports")   # bodové športy (tenis�
 LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "1.5"))
 LIVE_MAX_PROFIT = float(os.getenv("LIVE_MAX_PROFIT", "8"))    # na live vyšší zisk = takmer vždy kurz pred zmenou
 LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = ignorovať
+LIVE_TIPSPORT_MAX_AGE_SEC = int(os.getenv("LIVE_TIPSPORT_MAX_AGE_SEC", "20"))   # Tipsport live mešká 10–25 s
+LIVE_GOAL_COOLDOWN_SEC = int(os.getenv("LIVE_GOAL_COOLDOWN_SEC", "60"))         # po zmene skóre pauza
+LIVE_CONFIRM_SEC = float(os.getenv("LIVE_CONFIRM_SEC", "5"))                    # surebet musí vydržať
 # Polymarket (len čítanie kurzov, bez účtu) – zapni pridaním "polymarket" do PROVIDERS
 POLYMARKET_DAYS = int(os.getenv("POLYMARKET_DAYS", "7"))              # zápasy na X dní dopredu
 POLYMARKET_MIN_USD = float(os.getenv("POLYMARKET_MIN_USD", "20"))     # min. objem na najlepšej cene

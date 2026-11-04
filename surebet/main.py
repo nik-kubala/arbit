@@ -221,6 +221,35 @@ class BackgroundFeed:
 
 
 _sent_lock = threading.Lock()
+_live_scores: dict[str, tuple[str, float]] = {}   # live zápas -> (posledné skóre, kedy sa zmenilo)
+
+
+def _live_filter(events: list) -> list:
+    """LIVE ochrany: (1) po zmene skóre chvíľu nič neposielať – jedna stávkovka má ešte kurz spred gólu,
+    (2) kurz Tipsportu starší ako LIVE_TIPSPORT_MAX_AGE_SEC vyhodiť (Tipsport live mešká 10–25 s)."""
+    now = time.time()
+    out = []
+    for ev in events:
+        key = f"{ev.sport}|{ev.home}|{ev.away}"
+        if ev.score:
+            last = _live_scores.get(key)
+            if last is None:
+                # zápas vidíme prvýkrát – nevieme, kedy padol posledný gól, tak radšej počkať
+                _live_scores[key] = (ev.score, now)
+            elif last[0] != ev.score:
+                _live_scores[key] = (ev.score, now)
+            if now - _live_scores[key][1] < config.LIVE_GOAL_COOLDOWN_SEC:
+                continue
+        if config.LIVE_TIPSPORT_MAX_AGE_SEC:
+            for outcomes in ev.markets.values():
+                for o, quotes in outcomes.items():
+                    outcomes[o] = [q for q in quotes if q.bookmaker != "TipsportCZ" or q.updated is None
+                                   or now - q.updated <= config.LIVE_TIPSPORT_MAX_AGE_SEC]
+        out.append(ev)
+    if len(_live_scores) > 5000:          # staré zápasy zabudni
+        for k in [k for k, (_, t) in _live_scores.items() if now - t > 4 * 3600]:
+            del _live_scores[k]
+    return out
 
 
 def scan_once(providers, notifier, sent: dict[str, dict],
@@ -234,6 +263,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         now_dt = datetime.now(timezone.utc)
         events = [e for e in events if e.start > now_dt]
     if live:
+        events = _live_filter(events)
         surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
                                  max_age_sec=config.LIVE_MAX_AGE_SEC or None,
                                  round_to=config.STAKE_ROUND)
@@ -259,6 +289,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         with _sent_lock:
             prev = sent.get(ekey)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
+            continue
+        # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
+        if live and time.time() - first_seen.get(best.key, time.time()) < config.LIVE_CONFIRM_SEC:
             continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         if len(group) > 1:
