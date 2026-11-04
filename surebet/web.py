@@ -299,34 +299,6 @@ def create_app() -> Flask:
             _run(["systemctl", "restart", SERVICE], timeout=60)
         return jsonify(ok=code == 0, output=out)
 
-    @app.post("/api/telegram-chats")
-    def telegram_chats():
-        """Zistí ID kanálov/skupín, kde sú boti (z posledných správ, ktoré videli)."""
-        import requests
-        env = envfile.read()
-        found = []
-        for name, tok in (("prematch bot", env.get("TELEGRAM_TOKEN")), ("LIVE bot", env.get("TELEGRAM_LIVE_TOKEN"))):
-            if not tok:
-                continue
-            try:
-                r = requests.get(f"https://api.telegram.org/bot{tok}/getUpdates", timeout=15,
-                                 params={"allowed_updates": '["message","channel_post","my_chat_member"]'})
-                for u in r.json().get("result", []):
-                    for key in ("channel_post", "message", "my_chat_member"):
-                        chat = (u.get(key) or {}).get("chat")
-                        if chat and chat.get("type") in ("channel", "supergroup", "group", "private"):
-                            label = (f"skupina/kanál „{chat.get('title')}“" if chat.get("type") != "private"
-                                     else f"súkromný chat ({chat.get('first_name') or chat.get('username') or 'ty'})")
-                            item = f"{name}: {label} → {chat['id']}"
-                            if item not in found:
-                                found.append(item)
-            except requests.RequestException as e:
-                found.append(f"{name}: {e}")
-        if not found:
-            return jsonify(output="Žiadny kanál nenájdený. Pridaj bota do kanála ako administrátora, "
-                                  "napíš do kanála správu a skús znova.")
-        return jsonify(output=" · ".join(found))
-
     @app.post("/api/telegram-test")
     def telegram_test():
         env = envfile.read()
@@ -537,8 +509,7 @@ async function render(){clearInterval(timer);const m=$("#main");
    <h2>Ovládanie</h2><div class="row">
    <button class="btn primary" onclick="svc('restart')">Reštartovať scanner</button>
    <button class="btn" onclick="svc('start')">Spustiť</button><button class="btn danger" onclick="svc('stop')">Zastaviť</button>
-   <button class="btn" onclick="tg()">Test Telegramu</button>
-   <button class="btn" onclick="tgChats()">Zistiť ID kanála</button></div>
+   <button class="btn" onclick="tg()">Test Telegramu</button></div>
    ${((j.live||{}).surebets||[]).length?`<h2>🔴 LIVE surebety</h2><div class="sb">${j.live.surebets.slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")}</div>`:""}
    <h2>Top surebety</h2><div class="sb">${(s.surebets||[]).slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
   await draw();timer=setInterval(draw,10000)}
@@ -586,8 +557,6 @@ async function render(){clearInterval(timer);const m=$("#main");
   <pre id="upout" style="display:none;margin-top:12px"></pre>`}}
 async function svc(a){if(a==="stop"&&!confirm("Naozaj zastaviť scanner?"))return;const j=await post("/api/service/"+a);svcPill(j.service);toast(j.ok?"Hotovo":"Chyba: "+(j.output||""))}
 async function tg(){const j=await post("/api/telegram-test");toast(j.output||"")}
-async function tgChats(){const j=await post("/api/telegram-chats");alert2(j.output||"")}
-function alert2(t){const d=document.createElement("div");d.className="card";d.style.cssText="position:fixed;left:50%;top:20%;transform:translateX(-50%);z-index:99;max-width:90vw;white-space:pre-wrap;user-select:all";d.textContent=t.split(" · ").join("\\n")+"\\n\\n(ťukni sem pre zavretie)";d.onclick=()=>d.remove();document.body.appendChild(d)}
 async function preset(n){if(!confirm("Prepíše zdroje, ligy a intervaly nastavením '"+n+"'. Pokračovať?"))return;const j=await post("/api/preset/"+n);toast(j.output||"");render()}
 async function save(){const b=$("#savebtn");b.disabled=true;const settings={},secrets={};
  document.querySelectorAll("[data-k]").forEach(e=>settings[e.dataset.k]=e.value);
