@@ -105,7 +105,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
         lines += [
             f"<b>{e(name)}:</b>{age}",
             f"▪️ {_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away)} → {leg.price}",
-            f"▪️ Stake: {leg.stake:.2f} {currency}{place}",
+            f"▪️ Stake: <code>{leg.stake:.2f}</code> {currency}{place}",
         ]
     payout = min(l.stake * l.price for l in sb.legs)     # garantovaná výplata (aj po zaokrúhlení)
     lines += ["", f"Vklad spolu: {sb.total_stake:.2f} {currency} → výplata min. {payout:.2f} {currency}"
