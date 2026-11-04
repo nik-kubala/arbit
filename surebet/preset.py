@@ -56,6 +56,7 @@ COMMON = {
     "BET365_DETAIL_LEAGUES": BET365_DETAIL,
     "BET365_DETAIL_INTERVAL_SEC": "60",
     "INTERVAL_SEC": "60",
+    "STAKE_ROUND": "0",              # presné vklady na centy = maximálny zisk
     "LIVE_ENABLED": "1",
     "LIVE_INTERVAL_SEC": "3",
     "LIVE_SPORTS": "soccer,tennis,volleyball,esports,table-tennis",
