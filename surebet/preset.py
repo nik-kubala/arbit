@@ -63,7 +63,7 @@ COMMON = {
     "STAKE_ROUND": "0",              # presné vklady na centy = maximálny zisk
     "LIVE_ENABLED": "1",
     "LIVE_INTERVAL_SEC": "3",
-    "LIVE_SPORTS": "soccer",   # tenis, esporty…: kurz sa mení po každom bode/kole – ručne sa to nedá stihnúť
+    "LIVE_SPORTS": "soccer,esports",   # tenis/stolný tenis: kurz sa mení po každom bode; esporty vyhodnotí live výskum
     "LIVE_MIN_PROFIT": "1.5",
     "LIVE_MAX_PROFIT": "8",
     "LIVE_MAX_AGE_SEC": "30",
