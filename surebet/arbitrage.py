@@ -79,8 +79,8 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     profit, stakes = calc_stakes([qa.price, qb.price], total_stake, round_to)
     if not (min_profit <= profit <= max_profit):
         return None
-    legs = [Leg(a_name, qa.bookmaker, qa.price, stakes[0], qa.link, qa.updated),
-            Leg(b_name, qb.bookmaker, qb.price, stakes[1], qb.link, qb.updated)]
+    legs = [Leg(a_name, qa.bookmaker, qa.price, stakes[0], qa.link, qa.updated, qa.slip),
+            Leg(b_name, qb.bookmaker, qb.price, stakes[1], qb.link, qb.updated, qb.slip)]
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
 
@@ -122,7 +122,7 @@ def find_surebets(
                 continue
 
             legs = [
-                Leg(o, best[o].bookmaker, best[o].price, s, best[o].link, best[o].updated)
+                Leg(o, best[o].bookmaker, best[o].price, s, best[o].link, best[o].updated, best[o].slip)
                 for o, s in zip(needed, stakes)
             ]
             found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))

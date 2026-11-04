@@ -12,6 +12,7 @@ class Quote:
     price: float
     link: str | None = None
     updated: float | None = None   # kedy zdroj kurz naposledy obnovil (unix čas), ak to vie
+    slip: str | None = None        # odkaz, ktorý otvorí tiket s týmto tipom (ak ho stávkovka podporuje)
 
 
 @dataclass
@@ -46,6 +47,7 @@ class Leg:
     stake: float
     link: str | None = None
     updated: float | None = None
+    slip: str | None = None
 
 
 @dataclass

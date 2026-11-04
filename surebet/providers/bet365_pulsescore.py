@@ -43,6 +43,14 @@ def link(raw: dict) -> str | None:
     return f"https://www.bet365.com{slug}" if slug.startswith("/#/") else None
 
 
+def slip(fi, sel_id, od) -> str | None:
+    """Odkaz na tiket Bet365 s pridaným tipom (formát, ktorý používajú porovnávače kurzov):
+    https://www.bet365.com/dl/sportsbookredirect?bs=<FI>-<ID tipu>~<kurz zlomkom>&bet=1"""
+    if not fi or not sel_id or not od or "/" not in str(od):
+        return None
+    return f"https://www.bet365.com/dl/sportsbookredirect?bs={fi}-{sel_id}~{od}&bet=1"
+
+
 def _start(bc: str) -> datetime:
     return datetime.strptime(bc[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
 
@@ -110,12 +118,16 @@ class Bet365Main(_Base):
                         continue
                     raw_outs = raw.get("outcomes", [])
                     outs = {H2H[o["name"]]: _price(o) for o in raw_outs if o.get("name") in H2H}
+                    slips = {H2H[o["name"]]: slip(raw.get("fi"), o.get("id") or o.get("ID"), o.get("od") or o.get("OD"))
+                             for o in raw_outs if o.get("name") in H2H}
                     if not outs and sport != "soccer":
                         # pomenovaný trh: prvý výskyt = domáci, druhý = hostia
                         for name in WINNER_NAMES:
                             pair = [o for o in raw_outs if o.get("name") == name]
                             if len(pair) == 2:
                                 outs = {"home": _price(pair[0]), "away": _price(pair[1])}
+                                slips = {side: slip(raw.get("fi"), o.get("id") or o.get("ID"), o.get("od") or o.get("OD"))
+                                         for side, o in zip(("home", "away"), pair)}
                                 break
                     outs = {k: v for k, v in outs.items() if v}
                     if sport != "soccer" and set(outs) != {"home", "away"}:
@@ -124,7 +136,7 @@ class Bet365Main(_Base):
                         continue
                     upd = (raw.get("updatedAtUTC") or 0) / 1000 or None
                     for side, price in outs.items():
-                        ev.add_quote("h2h", side, Quote(BOOK, price, link(raw), upd))
+                        ev.add_quote("h2h", side, Quote(BOOK, price, link(raw), upd, slips.get(side)))
                     events.append(ev)
                     n += 1
             log.info("Bet365 %s: %d zápasov", sport, n)
@@ -167,6 +179,10 @@ class Bet365Detail(_Base):
         seen = set()
         upd = (raw.get("updatedAtUTC") or 0) / 1000 or None
         url = link(raw)
+        fi = raw.get("fi")
+
+        def q(price, p):
+            return Quote(BOOK, price, url, upd, slip(fi, p.get("ID"), p.get("OD")))
         for tab in raw.get("tabs", []):
             for mg in tab.get("mg", []):
                 name = mg.get("name")
@@ -182,14 +198,14 @@ class Bet365Detail(_Base):
                         if len(parts) != 2 or not price:
                             continue
                         code = ("1X" if parts[1] == "draw" else "X2" if parts[0] == "draw" else "12")
-                        ev.add_quote("dc", code, Quote(BOOK, price, url, upd))
+                        ev.add_quote("dc", code, q(price, p))
                 elif name == BTTS_MG:
                     for m in ma:
                         for p in m.get("pa", []):
                             side = {"yes": "yes", "no": "no"}.get((p.get("NA") or "").lower())
                             price = _price(p)
                             if side and price:
-                                ev.add_quote("btts", side, Quote(BOOK, price, url, upd))
+                                ev.add_quote("btts", side, q(price, p))
                 elif name in TOTALS_MG:
                     lines = next((m["pa"] for m in ma if m.get("name") == ""), [])
                     cols = {m.get("name"): m.get("pa", []) for m in ma if m.get("name") in ("Over", "Under")}
@@ -201,7 +217,7 @@ class Bet365Detail(_Base):
                             pa = cols.get(col, [])
                             price = _price(pa[i]) if i < len(pa) else None
                             if price:
-                                ev.add_quote(key, side, Quote(BOOK, price, url, upd))
+                                ev.add_quote(key, side, q(price, pa[i]))
                 else:
                     if len(ma) < 2:
                         continue
@@ -213,6 +229,6 @@ class Bet365Detail(_Base):
                         key = ah_key(hd)
                         hpr, apr = _price(hp), _price(ap)
                         if key and hpr and apr:
-                            ev.add_quote(key, "home", Quote(BOOK, hpr, url, upd))
-                            ev.add_quote(key, "away", Quote(BOOK, apr, url, upd))
+                            ev.add_quote(key, "home", q(hpr, hp))
+                            ev.add_quote(key, "away", q(apr, ap))
         return bool(ev.markets)

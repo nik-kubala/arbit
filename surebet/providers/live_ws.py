@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 from ..models import Event, Quote
 from .live import SCORE_SPORTS, TipsportLive
-from .bet365_pulsescore import link as b365_link
+from .bet365_pulsescore import link as b365_link, slip as b365_slip
 from .matcher_names import norm_name
 
 log = logging.getLogger(__name__)
@@ -130,8 +130,9 @@ def _rows(mg: dict) -> list[tuple[str, list[dict]]]:
     return []
 
 
-def _by_n2(mg: dict) -> dict[str, float]:
-    """Kurzy podľa kódu výsledku N2 ("1", "X", "2", "1X", "X2", "12"), ak ho Bet365 uvádza."""
+def _by_n2(mg: dict, pas: dict | None = None) -> dict[str, float]:
+    """Kurzy podľa kódu výsledku N2 ("1", "X", "2", "1X", "X2", "12"), ak ho Bet365 uvádza.
+    Do `pas` (ak je zadané) uloží aj samotné riadky – kvôli odkazu na tiket."""
     out = {}
     for m in mg.get("ma", []):
         for p in m.get("pa", []):
@@ -139,6 +140,8 @@ def _by_n2(mg: dict) -> dict[str, float]:
             price = _price(p)
             if code and price and code not in out:
                 out[code] = price
+                if pas is not None:
+                    pas[code] = p
     return out
 
 
@@ -179,19 +182,25 @@ class Bet365LiveWS:
                    home=home, away=away, start=datetime.now(timezone.utc), live=True,
                    score=ss if sport in SCORE_SPORTS and "-" in ss and "," not in ss else None)
         url = b365_link(raw)
+        fi = raw.get("fi")
+        pas: dict = {}
+
+        def q(price, code=None, p=None):
+            p = p if p is not None else pas.get(code, {})
+            return Quote("Bet365", price, url, upd, b365_slip(fi, p.get("ID"), p.get("OD")))
         mgs = {m.get("name"): m for m in raw.get("mg", [])}
         if sport == "soccer":
             mg = next((mgs[n] for n in RESULT_MG if n in mgs), None)
             if not mg:
                 return None
-            n2 = _by_n2(mg)
+            n2 = _by_n2(mg, pas)
             if {"1", "X", "2"} <= set(n2):
                 for side, code in (("home", "1"), ("draw", "X"), ("away", "2")):
-                    ev.add_quote("h2h", side, Quote("Bet365", n2[code], url, upd))
-                dcm = _by_n2(mgs.get("Double Chance", {}))
+                    ev.add_quote("h2h", side, q(n2[code], code))
+                dcm = _by_n2(mgs.get("Double Chance", {}), pas)
                 for code in ("1X", "X2", "12"):
                     if code in dcm:
-                        ev.add_quote("dc", code, Quote("Bet365", dcm[code], url, upd))
+                        ev.add_quote("dc", code, q(dcm[code], code))
                 return ev
             col = _match_col(mg)
             got = {}
@@ -201,16 +210,17 @@ class Bet365LiveWS:
                         else "draw" if n in ("draw", "tie", "x") else None)
                 if side and col < len(pa):
                     got[side] = _price(pa[col])
+                    pas[side] = pa[col]
             if set(k for k, v in got.items() if v) != {"home", "draw", "away"}:
                 return None
         else:
             mg = next((mgs[n] for n in WINNER_MG if n in mgs), None)
             if not mg:
                 return None
-            n2 = _by_n2(mg)
+            n2 = _by_n2(mg, pas)
             if {"1", "2"} <= set(n2) and "X" not in n2:
-                ev.add_quote("h2h", "home", Quote("Bet365", n2["1"], url, upd))
-                ev.add_quote("h2h", "away", Quote("Bet365", n2["2"], url, upd))
+                ev.add_quote("h2h", "home", q(n2["1"], "1"))
+                ev.add_quote("h2h", "away", q(n2["2"], "2"))
                 return ev
             col = _match_col(mg)
             rows = _rows(mg)
@@ -221,8 +231,11 @@ class Bet365LiveWS:
                 n = norm_name(name)
                 side = "home" if n == norm_name(home) else "away" if n == norm_name(away) else default
                 got[side] = _price(pa[col]) if col < len(pa) else None
+                if col < len(pa):
+                    pas[side] = pa[col]
             if set(k for k, v in got.items() if v) != {"home", "away"}:
                 return None
         for side, price in got.items():
-            ev.add_quote("h2h", side, Quote("Bet365", price, url, upd))
+            if price:
+                ev.add_quote("h2h", side, q(price, side))
         return ev

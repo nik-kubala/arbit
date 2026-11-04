@@ -454,13 +454,15 @@ function go(k){tab=k;location.hash=k;nav();render()}
 function svcPill(s){const e=$("#svc");const m={active:["ok","beží"],inactive:["bad","zastavený"],failed:["bad","chyba"],activating:["warn","štartuje"]}[s]||["warn",s];
  e.className="pill "+m[0];e.textContent="Scanner: "+m[1]}
 async function status(){const j=await api("/api/status");if(!j.state&&!j.service)return;lastStatus=j;svcPill(j.service);return j}
+function safeUrl(u){return typeof u==="string"&&u.startsWith("https://")}
 function sbCard(sb,cur){const hi=sb.profit>10;
  return `<div class="sbc"><div class="sbh"><div><b>${esc(sb.home)} – ${esc(sb.away)}</b>
  <div class="meta">${sb.live?'<span class="pill bad">LIVE</span> ':''}${esc(sb.sport)} · ${esc(sb.league)} · ${sb.live?esc([sb.score,sb.clock].filter(Boolean).join(" · ")||"prebieha"):fmtStart(sb.start)} · <b>${esc(sb.market)}</b>${sb.first_seen?" · nájdené pred "+ago(sb.first_seen):""}</div></div>
  <div class="profit ${hi?"hi":""}">${sb.profit.toFixed(2)} %${hi?" ⚠️":""}</div></div>
  <div class="legs">${sb.legs.map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker)}</div>
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
- <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div></div>`).join("")}</div></div>`}
+ <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div>
+ <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?` · <a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
 async function render(){clearInterval(timer);const m=$("#main");
  if(tab==="prehlad"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
    const src=[...(s.sources||[]),...((j.live||{}).sources||[])].map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");

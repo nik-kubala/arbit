@@ -76,7 +76,10 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
         "",
     ]
     for leg in sb.legs:
-        place = f' <a href="{e(leg.link)}">Place Bet</a>' if leg.link else ""
+        place = f' <a href="{e(leg.link)}">Zápas</a>' if leg.link else ""
+        if leg.slip:
+            place += f' · <a href="{e(leg.slip)}">🎫 Tiket</a>'
+
         age = ""
         if leg.updated:
             secs = max(0, int(time.time() - leg.updated))
