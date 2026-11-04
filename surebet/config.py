@@ -72,8 +72,6 @@ LIVE_INTERVAL_SEC = int(os.getenv("LIVE_INTERVAL_SEC", "3"))
 LIVE_SPORTS = _list("LIVE_SPORTS", "soccer,tennis,volleyball,esports,table-tennis")
 LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "1.5"))
 LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = ignorovať
-# 🧪 TEST: navyše hľadať live surebety s kurzom starým až X s (označené TEST, 0 = vypnuté)
-LIVE_TEST_MAX_AGE_SEC = int(os.getenv("LIVE_TEST_MAX_AGE_SEC", "60"))
 # Polymarket (len čítanie kurzov, bez účtu) – zapni pridaním "polymarket" do PROVIDERS
 POLYMARKET_DAYS = int(os.getenv("POLYMARKET_DAYS", "7"))              # zápasy na X dní dopredu
 POLYMARKET_MIN_USD = float(os.getenv("POLYMARKET_MIN_USD", "20"))     # min. objem na najlepšej cene

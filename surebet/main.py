@@ -233,38 +233,27 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         # zápas už začal, ale zdroj ho ešte má v prematch (staré dáta) -> kurzy neplatia
         now_dt = datetime.now(timezone.utc)
         events = [e for e in events if e.start > now_dt]
-    test: list = []
     if live:
         surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.MAX_PROFIT,
                                  max_age_sec=config.LIVE_MAX_AGE_SEC or None,
                                  round_to=config.STAKE_ROUND)
-        # 🧪 TEST: surebety, ktoré prejdú len s miernejším limitom veku kurzu (bežné sa nemenia)
-        if config.LIVE_TEST_MAX_AGE_SEC > (config.LIVE_MAX_AGE_SEC or 0):
-            normal = {sb.key for sb in surebets}
-            test = [sb for sb in find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT,
-                                               config.MAX_PROFIT, max_age_sec=config.LIVE_TEST_MAX_AGE_SEC,
-                                               round_to=config.STAKE_ROUND)
-                    if sb.key not in normal]
     else:
         surebets = find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
                                  max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None,
                                  round_to=config.STAKE_ROUND)
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
-    by_event: dict[tuple, list] = {}
+    by_event: dict[str, list] = {}
     for sb in surebets:
-        by_event.setdefault((sb.event.id, False), []).append(sb)
-    for sb in test:
-        by_event.setdefault((sb.event.id, True), []).append(sb)
+        by_event.setdefault(sb.event.id, []).append(sb)
 
     new = 0
-    for (_, is_test), group in by_event.items():
+    for group in by_event.values():
         group.sort(key=lambda x: x.profit_pct, reverse=True)
         best = group[0]
         # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA
         if live:
-            ekey = (f"{'livetest' if is_test else 'live'}|{best.event.sport}|{best.event.home}|"
-                    f"{best.event.away}|{best.event.start.date()}")
+            ekey = f"live|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.date()}"
         else:
             ekey = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
         with _sent_lock:
@@ -272,9 +261,6 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
             continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
-        if is_test:
-            text = (f"🧪 <b>TEST – kurz starý {config.LIVE_MAX_AGE_SEC}–{config.LIVE_TEST_MAX_AGE_SEC} s</b>"
-                    " (bežný filter by ho zahodil, over kurzy!)\n" + text)
         if len(group) > 1:
             others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])
             text += f"\n\n➕ Ďalšie na tomto zápase: {others}"
@@ -290,7 +276,6 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             with HISTORY_FILE.open("a", encoding="utf-8") as fh:
                 rec = _sb_dict(best, first_seen.get(best.key) or time.time())
                 rec["sent_at"] = time.time()
-                rec["test"] = is_test
                 rec["others"] = [{"market": market_label(x.market), "profit": x.profit_pct} for x in group[1:]]
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
@@ -302,10 +287,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             save_sent(sent)
 
     now = time.time()
-    current = {sb.key for sb in surebets + test}
+    current = {sb.key for sb in surebets}
     for k in [k for k in first_seen if k not in current]:   # zmiznuté surebety zabudni (pamäť)
         del first_seen[k]
-    for sb in surebets + test:
+    for sb in surebets:
         first_seen.setdefault(sb.key, now)
     try:
         _write_json_atomic(LIVE_STATE_FILE if live else STATE_FILE, {
@@ -314,9 +299,6 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
                         for p, src in zip(providers, sources)],
             "surebets": [_sb_dict(sb, first_seen.get(sb.key)) for sb in surebets[:200]],
-            "test_surebets": [_sb_dict(sb, first_seen.get(sb.key)) for sb in test[:50]],
-            "test_max_age": config.LIVE_TEST_MAX_AGE_SEC
-            if live and config.LIVE_TEST_MAX_AGE_SEC > (config.LIVE_MAX_AGE_SEC or 0) else 0,
             "settings": {"min_profit": config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT,
                          "max_profit": config.MAX_PROFIT,
                          "total_stake": config.TOTAL_STAKE, "currency": config.CURRENCY,

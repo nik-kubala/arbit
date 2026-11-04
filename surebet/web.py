@@ -48,7 +48,6 @@ SETTINGS = {
     "LIVE_MIN_PROFIT": ("LIVE – min. zisk (%)", "number"),
     "LIVE_MAX_AGE_SEC": ("LIVE – ignorovať kurzy staršie ako (s)", "number"),
     "LIVE_SPORTS": ("LIVE – športy", "text"),
-    "LIVE_TEST_MAX_AGE_SEC": ("🧪 TEST – live surebety aj s kurzom do (s), 0 = vypnuté", "number"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
     "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
     "BET365_INTERVAL_SEC": ("Bet365 hlavné kurzy – interval (s)", "number"),
@@ -483,8 +482,6 @@ async function render(){clearInterval(timer);const m=$("#main");
    m.innerHTML=`${L.updated?`<div class="row" style="justify-content:space-between"><h2 style="margin:0">🔴 LIVE surebety (${L.surebets_count??0})</h2>
    <span class="meta">obnovené pred ${ago(L.updated)}</span></div><div class="sb" style="margin:12px 0 22px">
    ${(L.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Teraz žiadne live surebety</div>'}</div>`:""}
-   ${L.test_max_age?`<h2>🧪 TEST – live s kurzom ${esc(L.settings?.live_max_age??30)}–${esc(L.test_max_age)} s (${(L.test_surebets||[]).length})</h2><div class="sb" style="margin:12px 0 22px">
-   ${(L.test_surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Teraz žiadne testovacie live surebety</div>'}</div>`:""}
    <div class="row" style="justify-content:space-between"><h2 style="margin:0">Prematch surebety (${s.surebets_count??0})</h2>
    <span class="meta">obnovené pred ${ago(s.updated)}</span></div><div class="sb" style="margin-top:12px">
    ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
