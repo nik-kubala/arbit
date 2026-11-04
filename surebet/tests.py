@@ -53,6 +53,16 @@ def run():
     # dva zápasy z jedného zdroja sa nezlúčia
     a2 = Event("a2", "soccer", "L", "Plzen", "Sparta", t)
     assert len(merge_sources([[a, a2]])) == 2
+    # Polymarket: trh "vyhrá domáci?" -> 1 (áno) a X2 (nie); spread hostí -> handicap domácich
+    from .providers.polymarket import Polymarket
+    g = {"home": "Everton FC", "away": "Coventry City FC"}
+    leg = Polymarket._leg({"sportsMarketType": "moneyline", "question": "Will Everton FC win on 2026-11-06?",
+                           "clobTokenIds": '["1","2"]', "outcomes": '["Yes","No"]'}, g)
+    assert leg[2:] == (("h2h", "home"), ("dc", "X2")), leg
+    leg = Polymarket._leg({"sportsMarketType": "spreads", "line": -1.5, "question": "Spread: Coventry City FC (-1.5)",
+                           "clobTokenIds": '["1","2"]', "outcomes": '["Coventry City FC","Everton FC"]'}, g)
+    assert leg[2:] == (("ah_+1.5", "away"), ("ah_+1.5", "home")), leg
+    assert round(Polymarket()._odds(0.5), 3) == round(1 / 0.5125, 3)
     print("Všetky testy prešli ✅")
 
 

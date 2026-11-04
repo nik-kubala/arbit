@@ -103,6 +103,10 @@ def build_providers(demo: bool):
         if "bet365detail" in config.PROVIDERS and config.BET365_DETAIL_LEAGUES:
             providers.append(Throttled(Bet365Detail(config.PULSESCORE_KEY, config.BET365_DETAIL_LEAGUES),
                                        config.BET365_DETAIL_INTERVAL_SEC, "Bet365 detail", group="bet365"))
+    if "polymarket" in config.PROVIDERS:
+        from .providers.polymarket import Polymarket
+        providers.append(Throttled(Polymarket(days=config.POLYMARKET_DAYS, min_usd=config.POLYMARKET_MIN_USD),
+                                   config.POLYMARKET_INTERVAL_SEC, "Polymarket"))
     if "theoddsapi" in config.PROVIDERS:
         if not config.ODDS_API_KEY:
             raise SystemExit("Chýba ODDS_API_KEY v .env.")

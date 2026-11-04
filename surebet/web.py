@@ -63,7 +63,7 @@ SETTINGS = {
 }
 SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegram token",
            "TELEGRAM_CHAT_ID": "Telegram chat ID", "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
-PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "fortuna", "oddspapi"]
+PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "polymarket", "fortuna", "oddspapi"]
 UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt",
                       ".gitignore", "CLAUDE.md"}
 
