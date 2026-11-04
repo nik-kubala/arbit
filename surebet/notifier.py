@@ -15,7 +15,7 @@ OUTCOME_LABELS = {"home": "Team1 Win", "away": "Team2 Win", "draw": "Draw",
                   "over": "TO", "under": "TU", "yes": "Oba dajú gól: ÁNO", "no": "Oba dajú gól: NIE"}
 
 
-def _label(market: str, outcome: str) -> str:
+def _label(market: str, outcome: str, sport: str = "") -> str:
     if outcome in DC_LABELS:
         return DC_LABELS[outcome] + (" – riadny čas" if market.startswith("crossot_") else "")
     if market.startswith("crossot_"):
@@ -25,6 +25,8 @@ def _label(market: str, outcome: str) -> str:
         line = line if outcome == "home" else -line
         return f"{'Team1' if outcome == 'home' else 'Team2'} AH({line:+.1f})"
     label = OUTCOME_LABELS.get(outcome, outcome)
+    if sport == "icehockey" and (market == "h2h" or market.startswith("totals_")):
+        label += " – do rozhodnutia (vrátane predĺženia a nájazdov)"
     if market.startswith("totals_"):
         label += f"({market.split('_', 1)[1]})"
     if market == "h2h_regtime":
@@ -32,6 +34,8 @@ def _label(market: str, outcome: str) -> str:
     return label
 
 
+SPORT_NAMES = {"soccer": "Futbal", "tennis": "Tenis", "icehockey": "Hokej", "tabletennis": "Stolný tenis",
+               "volleyball": "Volejbal", "esports": "Esporty", "basketball": "Basketbal"}
 DC_LABELS = {"1X": "1X (domáci/remíza)", "X2": "X2 (remíza/hostia)", "12": "12 (bez remízy)"}
 
 
@@ -73,7 +77,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
     lines += [
         "💰 <b>New surebet found!</b>",
         f"<b>Profit:</b> {sb.profit_pct:.2f}%",
-        f"<b>Sport:</b> {e(ev.sport.title())}",
+        f"<b>Sport:</b> {e(SPORT_NAMES.get(ev.sport, ev.sport.title()))}",
         f"<b>League:</b> {e(ev.league)}",
         f"<b>Event:</b> {e(ev.home)} - {e(ev.away)}",
         ("<b>Stav:</b> LIVE" if ev.live else f"<b>Začiatok:</b> {_local(ev.start)}"),
@@ -95,7 +99,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
         name = "Tipsport" if leg.bookmaker == "TipsportCZ" else leg.bookmaker   # kurzy .cz = .sk (overené)
         lines += [
             f"<b>{e(name)}:</b>{age}",
-            f"▪️ {_label(sb.market, leg.outcome)} → {leg.price}",
+            f"▪️ {_label(sb.market, leg.outcome, ev.sport)} → {leg.price}",
             f"▪️ Stake: {leg.stake:.2f} {currency}{place}",
         ]
     payout = min(l.stake * l.price for l in sb.legs)     # garantovaná výplata (aj po zaokrúhlení)
