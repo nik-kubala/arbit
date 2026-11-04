@@ -23,7 +23,7 @@ import requests
 
 from . import RateLimiter
 from ..models import Event, Quote
-from .pulsescore import DC, OUTCOME, _parse_time
+from .pulsescore import DC, OUTCOME, _parse_time, tipsport_link
 
 log = logging.getLogger(__name__)
 TIP = "https://api.pulsescore.net/api/tipsport"
@@ -102,7 +102,7 @@ class TipsportLive(_Http):
                    score=f"{sc.get('home')}-{sc.get('away')}" if sport in SCORE_SPORTS and sc.get("home") is not None else None,
                    clock=(f"{clock['minute']}'" if clock.get("minute") else clock.get("period") or sc.get("info")))
         upd = _parse_time(raw["updatedAt"]).timestamp() if raw.get("updatedAt") else time.time()
-        link = f"https://www.tipsport.cz{raw['slug']}" if raw.get("slug") else None
+        link = tipsport_link(raw.get("slug"))
         for m in raw.get("markets", []):
             if not m.get("isActive", True) or (m.get("period") or "").upper() != "FULL_TIME":
                 continue

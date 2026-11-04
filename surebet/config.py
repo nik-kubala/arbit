@@ -28,6 +28,8 @@ ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
 ODDSPAPI_TOURNAMENTS = [int(x) for x in _list("ODDSPAPI_TOURNAMENTS")]
 ODDSPAPI_BOOKMAKERS = _list("ODDSPAPI_BOOKMAKERS", "bet365")
 PULSESCORE_KEY = os.getenv("PULSESCORE_KEY", "")
+# Kam vedú odkazy na Tipsport (kurzy sú z .cz, vsádza sa na .sk) – https://www.tipsport.cz pre českú verziu
+TIPSPORT_LINK_DOMAIN = os.getenv("TIPSPORT_LINK_DOMAIN", "https://www.tipsport.sk")
 PULSESCORE_SPORTS = _list("PULSESCORE_SPORTS", "soccer,tennis,basketball,table-tennis")
 PULSESCORE_MAX_PAGES = int(os.getenv("PULSESCORE_MAX_PAGES", "4"))
 # Ligy (názvy z Tipsport.cz), pre ktoré sa sťahujú aj over/under a handicapy – 1 request na ligu

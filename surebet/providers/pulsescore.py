@@ -38,6 +38,24 @@ OUTCOME = {"HOME": "home", "DRAW": "draw", "AWAY": "away", "OVER": "over", "UNDE
 WHOLE_MATCH = {"FULL_TIME", "MATCH", "FULL_MATCH", "FULL_TIME_INCL_OT", "INCLUDING_OVERTIME"}
 
 
+# Slovenské názvy športov v adrese Tipsport.sk (Tipsport.cz má české: fotbal, stolni-tenis…)
+SK_SLUG = (("fotbal-", "futbal-"), ("stolni-tenis-", "stolny-tenis-"), ("lední-hokej-", "hokej-"),
+           ("ledni-hokej-", "hokej-"), ("hazena-", "hadzana-"))
+
+
+def tipsport_link(slug: str | None) -> str | None:
+    """Odkaz na zápas na Tipsporte. Kurzy sú z Tipsport.cz, odkaz ide na doménu z TIPSPORT_LINK_DOMAIN
+    (predvolene tipsport.sk) – rovnaké číslo zápasu, slovenský názov športu."""
+    if not slug:
+        return None
+    from .. import config
+    domain = config.TIPSPORT_LINK_DOMAIN.rstrip("/")
+    if domain.endswith(".sk"):
+        for cz, sk in SK_SLUG:
+            slug = slug.replace("/" + cz, "/" + sk, 1)
+    return f"{domain}{slug}"
+
+
 def _parse_time(v) -> datetime:
     if isinstance(v, (int, float)):
         return datetime.fromtimestamp(v / 1000 if v > 1e11 else v, tz=timezone.utc)
@@ -128,7 +146,7 @@ class PulseScoreTipsport:
                    league=raw.get("league", ""), home=raw["home"], away=raw["away"],
                    start=_parse_time(raw["startTime"]))
         upd = _parse_time(raw["updatedAt"]).timestamp() if raw.get("updatedAt") else None
-        link = f"https://www.tipsport.cz{raw['slug']}" if raw.get("slug") else None
+        link = tipsport_link(raw.get("slug"))
 
         def q(price):
             return Quote("TipsportCZ", float(price), link, upd)

@@ -58,6 +58,7 @@ SETTINGS = {
     "BET365_SPORTS": ("Bet365 – športy", "text"),
     "PULSESCORE_DETAIL_LEAGUES": ("Tipsport – ligy s over/under a handicapom (1 na riadok)", "list"),
     "BET365_DETAIL_LEAGUES": ("Bet365 – ligy s over/under a handicapom (1 na riadok)", "list"),
+    "TIPSPORT_LINK_DOMAIN": ("Tipsport – odkazy vedú na (https://www.tipsport.sk alebo .cz)", "text"),
     "GITHUB_REPO": ("GitHub repozitár (vlastník/názov)", "text"),
     "GITHUB_BRANCH": ("GitHub vetva", "text"),
 }
