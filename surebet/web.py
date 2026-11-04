@@ -66,7 +66,10 @@ SETTINGS = {
     "GITHUB_BRANCH": ("GitHub vetva", "text"),
 }
 SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegram token",
-           "TELEGRAM_CHAT_ID": "Telegram chat ID", "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
+           "TELEGRAM_CHAT_ID": "Telegram chat ID",
+           "TELEGRAM_LIVE_TOKEN": "Telegram token pre LIVE bota (prázdne = rovnaký bot)",
+           "TELEGRAM_LIVE_CHAT_ID": "Telegram chat ID pre LIVE (prázdne = rovnaké)",
+           "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
 PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "polymarket", "fortuna", "oddspapi"]
 UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt",
                       ".gitignore", "CLAUDE.md"}
@@ -301,13 +304,22 @@ def create_app() -> Flask:
         if not tok or not chat:
             return jsonify(ok=False, output="Telegram nie je nastavený.")
         import requests
-        try:
-            r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage", timeout=15,
-                              json={"chat_id": chat, "text": "✅ Test z ovládacieho panelu – notifikácie fungujú."})
-            ok = r.ok and r.json().get("ok")
-            return jsonify(ok=bool(ok), output="Odoslané." if ok else r.text[:200])
-        except requests.RequestException as e:
-            return jsonify(ok=False, output=str(e))
+        bots = [("prematch", tok, chat)]
+        if env.get("TELEGRAM_LIVE_TOKEN"):
+            bots.append(("LIVE", env["TELEGRAM_LIVE_TOKEN"], env.get("TELEGRAM_LIVE_CHAT_ID") or chat))
+        out, all_ok = [], True
+        for name, t, c in bots:
+            try:
+                r = requests.post(f"https://api.telegram.org/bot{t}/sendMessage", timeout=15,
+                                  json={"chat_id": c, "text": f"✅ Test z ovládacieho panelu – {name} notifikácie fungujú."})
+                ok = bool(r.ok and r.json().get("ok"))
+                hint = " (napíš najprv tomuto botovi /start)" if not ok and "chat not found" in r.text else ""
+                out.append(f"{name}: " + ("odoslané" if ok else r.text[:150] + hint))
+            except requests.RequestException as e:
+                ok = False
+                out.append(f"{name}: {e}")
+            all_ok = all_ok and ok
+        return jsonify(ok=all_ok, output=" · ".join(out))
 
     @app.post("/api/update")
     def update():

@@ -145,7 +145,10 @@ def live_loop(providers, notifier, sent) -> None:
         time.sleep(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
 
 
-def build_notifier():
+def build_notifier(live: bool = False):
+    if live and config.TELEGRAM_LIVE_TOKEN:
+        log.info("LIVE surebety idú samostatnému Telegram botovi")
+        return TelegramNotifier(config.TELEGRAM_LIVE_TOKEN, config.TELEGRAM_LIVE_CHAT_ID or config.TELEGRAM_CHAT_ID)
     if config.TELEGRAM_TOKEN and config.TELEGRAM_CHAT_ID:
         return TelegramNotifier(config.TELEGRAM_TOKEN, config.TELEGRAM_CHAT_ID)
     log.info("Telegram nie je nastavený – výpis do konzoly.")
@@ -466,7 +469,8 @@ def main():
 
     live = [] if (args.demo or args.once) else build_live_providers()
     if live:
-        threading.Thread(target=live_loop, args=(live, notifier, sent), daemon=True, name="live").start()
+        threading.Thread(target=live_loop, args=(live, build_notifier(live=True), sent), daemon=True,
+                         name="live").start()
 
     feed = None if args.once else BackgroundFeed(providers)
     while True:

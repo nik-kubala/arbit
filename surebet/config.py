@@ -59,6 +59,9 @@ MARKETS = os.getenv("MARKETS", "h2h")          # "h2h,totals" stojí 2x viac kre
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# LIVE surebety inému botovi/chatu (prázdne = rovnaký ako prematch). Chat ID býva pri všetkých botoch rovnaké.
+TELEGRAM_LIVE_TOKEN = os.getenv("TELEGRAM_LIVE_TOKEN", "")
+TELEGRAM_LIVE_CHAT_ID = os.getenv("TELEGRAM_LIVE_CHAT_ID", "")
 
 TOTAL_STAKE = float(os.getenv("TOTAL_STAKE", "100"))
 CURRENCY = os.getenv("CURRENCY", "€")
