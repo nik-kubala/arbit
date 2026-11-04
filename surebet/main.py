@@ -254,8 +254,12 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     if not todo:
         return surebets
     changed = 0
-    for ev, fi, sport in todo:
-        fresh = _b365_verifier.get(fi, sport)
+    t0 = time.time()
+    # súbežne: limit 1 request/s platí pre začiatky requestov, sťahovanie (0,5–8 s) sa môže prekrývať
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(todo)) as pool:
+        fresh_list = list(pool.map(lambda t: _b365_verifier.get(t[1], t[2]), todo))
+    for (ev, fi, sport), fresh in zip(todo, fresh_list):
         if fresh is None:
             continue
         fresh = _copy(fresh)
@@ -269,7 +273,7 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
                 for q in qs:
                     ev.add_quote(market, o, q)
         changed += 1
-    log.info("Bet365 overenie: %d/%d zápasov s čerstvým detailom", changed, len(todo))
+    log.info("Bet365 overenie: %d/%d zápasov s čerstvým detailom za %.1f s", changed, len(todo), time.time() - t0)
     return recompute() if changed else surebets
 
 
