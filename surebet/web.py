@@ -59,6 +59,8 @@ SETTINGS = {
     "PROVIDERS": ("Zdroje", "providers"),
     "PULSESCORE_SPORTS": ("Tipsport – športy", "text"),
     "BET365_SPORTS": ("Bet365 – športy", "text"),
+    "PULSESCORE_BOOKS": ("Ďalšie stávkovky z PulseScore (napr. ps3838,stake,bcgame,melbet,thunderpick)", "text"),
+    "PULSESCORE_BOOKS_SPORTS": ("Ďalšie stávkovky – športy", "text"),
     "PULSESCORE_DETAIL_LEAGUES": ("Tipsport – ligy s over/under a handicapom (1 na riadok)", "list"),
     "BET365_DETAIL_LEAGUES": ("Bet365 – ligy s over/under a handicapom (1 na riadok)", "list"),
     "TIPSPORT_LINK_DOMAIN": ("Tipsport – odkazy vedú na (https://www.tipsport.sk alebo .cz)", "text"),

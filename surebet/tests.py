@@ -71,6 +71,14 @@ def run():
     h.add_quote("dc", "X2", Quote("TipsportCZ", 2.40))
     sbs = find_surebets([h], 100, 1, 30)
     assert [x.market for x in sbs] == ["crossot_home"] and round(sbs[0].profit_pct, 2) == 2.86, sbs
+    # Handicap: obe konvencie zápisu (vlastná čiara hostí / čiara domácich pri oboch – BC.Game)
+    from .providers.pulsescore import PulseScoreTipsport as PT
+    base = {"eventId": "1", "home": "A", "away": "B", "startTime": "2030-01-01T00:00:00Z"}
+    for sels in ([("HOME", -1.5, 2.8), ("AWAY", 1.5, 1.4)], [("HOME", -1.5, 2.8), ("AWAY", -1.5, 1.4)]):
+        raw = dict(base, markets=[{"canonicalMarket": "ASIAN_HANDICAP", "period": "FULL_TIME", "selections":
+               [{"canonicalOutcome": o, "line": li, "odds": od} for o, li, od in sels]}])
+        e = PT._parse(raw, "soccer")
+        assert set(e.markets) == {"ah_-1.5"} and set(e.markets["ah_-1.5"]) == {"home", "away"}, e.markets
     print("Všetky testy prešli ✅")
 
 

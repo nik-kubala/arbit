@@ -103,6 +103,11 @@ def build_providers(demo: bool):
         if "bet365detail" in config.PROVIDERS and config.BET365_DETAIL_LEAGUES:
             providers.append(Throttled(Bet365Detail(config.PULSESCORE_KEY, config.BET365_DETAIL_LEAGUES),
                                        config.BET365_DETAIL_INTERVAL_SEC, "Bet365 detail", group="bet365"))
+    if config.PULSESCORE_BOOKS and config.PULSESCORE_KEY:
+        from .providers.pulsescore import PulseScoreBook
+        for book in config.PULSESCORE_BOOKS:
+            p = PulseScoreBook(config.PULSESCORE_KEY, book, config.PULSESCORE_BOOKS_SPORTS)
+            providers.append(Throttled(p, config.PULSESCORE_BOOKS_INTERVAL_SEC, p.name, group=p.group))
     if "polymarket" in config.PROVIDERS:
         from .providers.polymarket import Polymarket
         providers.append(Throttled(Polymarket(days=config.POLYMARKET_DAYS, min_usd=config.POLYMARKET_MIN_USD),

@@ -91,3 +91,7 @@ LIVE_RESEARCH = os.getenv("LIVE_RESEARCH", "1") == "1"    # zbierať live dáta 
 POLYMARKET_DAYS = int(os.getenv("POLYMARKET_DAYS", "7"))              # zápasy na X dní dopredu
 POLYMARKET_MIN_USD = float(os.getenv("POLYMARKET_MIN_USD", "20"))     # min. objem na najlepšej cene
 POLYMARKET_INTERVAL_SEC = int(os.getenv("POLYMARKET_INTERVAL_SEC", "60"))
+# Ďalšie stávkovky z PulseScore (rovnaký kľúč), napr. "ps3838,stake,bcgame,melbet,thunderpick"
+PULSESCORE_BOOKS = _list("PULSESCORE_BOOKS")
+PULSESCORE_BOOKS_SPORTS = _list("PULSESCORE_BOOKS_SPORTS", "soccer,tennis,ice-hockey,esports")
+PULSESCORE_BOOKS_INTERVAL_SEC = int(os.getenv("PULSESCORE_BOOKS_INTERVAL_SEC", "60"))

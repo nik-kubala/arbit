@@ -17,6 +17,7 @@ na každú ligu v PULSESCORE_DETAIL_LEAGUES (tam sa berú aj over/under a handic
 from __future__ import annotations
 
 import logging
+import re
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -142,17 +143,17 @@ class PulseScoreTipsport:
         return events
 
     @staticmethod
-    def _parse(raw: dict, sport: str) -> Event | None:
+    def _parse(raw: dict, sport: str, book: str = "TipsportCZ", prefix: str = "pulsescore") -> Event | None:
         if raw.get("live") or not raw.get("home") or not raw.get("away"):
             return None
-        ev = Event(id=f"pulsescore:{raw.get('eventId')}", sport=sport,
+        ev = Event(id=f"{prefix}:{raw.get('eventId')}", sport=sport,
                    league=raw.get("league", ""), home=raw["home"], away=raw["away"],
                    start=_parse_time(raw["startTime"]))
         upd = _parse_time(raw["updatedAt"]).timestamp() if raw.get("updatedAt") else None
-        link = tipsport_link(raw.get("slug"))
+        link = tipsport_link(raw.get("slug")) if book == "TipsportCZ" else BOOK_LINK.get(book, lambda r: None)(raw)
 
         def q(price):
-            return Quote("TipsportCZ", float(price), link, upd)
+            return Quote(book, float(price), link, upd)
         for m in raw.get("markets", []):
             if not m.get("isActive", True):
                 continue
@@ -201,12 +202,77 @@ class PulseScoreTipsport:
                     if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
                         ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
             elif sport == "soccer" and canon == "ASIAN_HANDICAP":
+                lines = {OUTCOME[x["canonicalOutcome"]]: float(x["line"]) for x in sels
+                         if x.get("line") is not None and OUTCOME[x["canonicalOutcome"]] in ("home", "away")}
+                # Väčšina stávkoviek: hostia majú vlastnú čiaru (domáci -1.5 / hostia +1.5).
+                # Niektoré (BC.Game): obe strany majú čiaru domácich (-1 / -1, popis "Hostia (+1)").
+                home_view = len(lines) == 2 and lines["home"] != 0 and abs(lines["home"] - lines["away"]) < 1e-9
+                if home_view is False and len(lines) == 1 and "away" in lines:
+                    m_raw = re.search(r"\(([+-]?\d+(?:\.\d+)?)\)", next((x.get("rawName") or "") for x in sels))
+                    home_view = bool(m_raw) and abs(float(m_raw.group(1)) + lines["away"]) < 1e-9
                 for x in sels:
                     side = OUTCOME[x["canonicalOutcome"]]
-                    if side not in ("home", "away") or x.get("line") is None:
+                    if side not in lines:
                         continue
-                    home_line = float(x["line"]) if side == "home" else -float(x["line"])
+                    home_line = lines[side] if side == "home" or home_view else -lines[side]
                     key = ah_key(home_line)
                     if key:
                         ev.add_quote(key, side, q(x["odds"]))
         return ev if ev.markets else None
+
+
+# Ďalšie stávkovky z PulseScore v rovnakom formáte ako Tipsport: GET /api/{book}/{sport}/events?page=N&limit=30
+# (všetky zápasy so všetkými trhmi). Overené 4. 11. 2026 – vek kurzov: ps3838 ~0,5 min, melbet ~0,5,
+# thunderpick ~0,4, bcgame ~1,5, stake ~7, cloudbet ~56 min (!).
+BOOK_NAMES = {"ps3838": "PS3838", "stake": "Stake", "cloudbet": "Cloudbet", "bcgame": "BC.Game",
+              "melbet": "Melbet", "thunderpick": "Thunderpick", "fanduel": "FanDuel", "draftkings": "DraftKings",
+              "kalshi": "Kalshi", "polymarket": "Polymarket (PS)"}
+BOOK_LINK: dict = {}          # odkazy na zápas zatiaľ nepoznáme (slug nie je pri všetkých)
+
+
+class PulseScoreBook:
+    """Ľubovoľná stávkovka z PulseScore (okrem Tipsportu a Bet365, ktoré majú vlastné zdroje)."""
+
+    def __init__(self, api_key: str, book: str, sports: list[str], max_pages: int = 60):
+        self.book, self.max_pages = book, max_pages
+        self.name = BOOK_NAMES.get(book, book)
+        self.group = f"ps-{book}"          # vlastný limit 1 request/s – sťahuje sa súbežne s ostatnými
+        self.sports = [x for x in sports if x in SPORTS]
+        self.session = requests.Session()
+        self.session.headers.update({"X-Secret": api_key, "Accept": "application/json"})
+
+    def _get(self, path: str, **params):
+        for attempt in range(4):
+            if attempt:
+                time.sleep(2.5 * attempt)
+            RateLimiter.wait(self.book)
+            try:
+                r = self.session.get(f"https://api.pulsescore.net/api/{self.book}{path}", params=params, timeout=90)
+            except requests.RequestException as e:
+                log.warning("%s %s: %s", self.name, path, e)
+                return None
+            if r.status_code == 429:
+                continue
+            if r.status_code != 200:
+                log.warning("%s %s: %s %s", self.name, path, r.status_code, r.text[:150])
+                return None
+            return r.json()
+        return None
+
+    def fetch(self) -> list[Event]:
+        events: list[Event] = []
+        for sport in self.sports:
+            n = 0
+            for page in range(1, self.max_pages + 1):
+                data = self._get(f"/{sport}/events", page=page, limit=30)
+                if not data:
+                    break
+                for raw in data.get("events", []):
+                    ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
+                    if ev:
+                        events.append(ev)
+                        n += 1
+                if not data.get("hasNextPage"):
+                    break
+            log.info("%s %s: %d zápasov", self.name, sport, n)
+        return events
