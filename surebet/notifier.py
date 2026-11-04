@@ -24,11 +24,15 @@ def _label(market: str, outcome: str, sport: str = "") -> str:
         line = float(market[3:])
         line = line if outcome == "home" else -line
         return f"{'Team1' if outcome == 'home' else 'Team2'} AH({line:+.1f})"
-    label = OUTCOME_LABELS.get(outcome, outcome)
-    if sport == "icehockey" and (market == "h2h" or market.startswith("totals_")):
-        label += " – do rozhodnutia (vrátane predĺženia a nájazdov)"
     if market.startswith("totals_"):
-        label += f"({market.split('_', 1)[1]})"
+        line = market.split("_", 1)[1]
+        label = f"Počet gólov: {'Viac' if outcome == 'over' else 'Menej'} ako {line}"
+        if sport == "icehockey":
+            label += " – do rozhodnutia (vrátane predĺženia)"
+        return label
+    label = OUTCOME_LABELS.get(outcome, outcome)
+    if sport == "icehockey" and market == "h2h":
+        label += " – do rozhodnutia (vrátane predĺženia a nájazdov)"
     if market == "h2h_regtime":
         label += " (riadny čas)"
     return label
