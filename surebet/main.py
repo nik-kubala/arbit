@@ -234,7 +234,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         now_dt = datetime.now(timezone.utc)
         events = [e for e in events if e.start > now_dt]
     if live:
-        surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.MAX_PROFIT,
+        surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
                                  max_age_sec=config.LIVE_MAX_AGE_SEC or None,
                                  round_to=config.STAKE_ROUND)
     else:
@@ -300,7 +300,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                         for p, src in zip(providers, sources)],
             "surebets": [_sb_dict(sb, first_seen.get(sb.key)) for sb in surebets[:200]],
             "settings": {"min_profit": config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT,
-                         "max_profit": config.MAX_PROFIT,
+                         "max_profit": config.LIVE_MAX_PROFIT if live else config.MAX_PROFIT,
                          "total_stake": config.TOTAL_STAKE, "currency": config.CURRENCY,
                          "live_max_age": config.LIVE_MAX_AGE_SEC},
         })

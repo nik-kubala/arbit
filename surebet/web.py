@@ -46,6 +46,7 @@ SETTINGS = {
     "LIVE_ENABLED": ("LIVE surebety zapnuté (1 = áno, 0 = nie)", "number"),
     "LIVE_INTERVAL_SEC": ("LIVE – interval (s)", "number"),
     "LIVE_MIN_PROFIT": ("LIVE – min. zisk (%)", "number"),
+    "LIVE_MAX_PROFIT": ("LIVE – max. zisk (%), vyšší = kurz pred zmenou, zahodiť", "number"),
     "LIVE_MAX_AGE_SEC": ("LIVE – ignorovať kurzy staršie ako (s)", "number"),
     "LIVE_SPORTS": ("LIVE – športy", "text"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),

@@ -61,6 +61,7 @@ COMMON = {
     "LIVE_INTERVAL_SEC": "3",
     "LIVE_SPORTS": "soccer,tennis,volleyball,esports,table-tennis",
     "LIVE_MIN_PROFIT": "1.5",
+    "LIVE_MAX_PROFIT": "8",
     "LIVE_MAX_AGE_SEC": "30",
 }
 PRESETS = {

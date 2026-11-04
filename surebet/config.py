@@ -71,6 +71,7 @@ LIVE_ENABLED = os.getenv("LIVE_ENABLED", "1") == "1"
 LIVE_INTERVAL_SEC = int(os.getenv("LIVE_INTERVAL_SEC", "3"))
 LIVE_SPORTS = _list("LIVE_SPORTS", "soccer,tennis,volleyball,esports,table-tennis")
 LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "1.5"))
+LIVE_MAX_PROFIT = float(os.getenv("LIVE_MAX_PROFIT", "8"))    # na live vyšší zisk = takmer vždy kurz pred zmenou
 LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = ignorovať
 # Polymarket (len čítanie kurzov, bez účtu) – zapni pridaním "polymarket" do PROVIDERS
 POLYMARKET_DAYS = int(os.getenv("POLYMARKET_DAYS", "7"))              # zápasy na X dní dopredu
