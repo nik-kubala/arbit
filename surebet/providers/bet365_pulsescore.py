@@ -259,19 +259,23 @@ class Bet365Detail(_Base):
 
 
 class Bet365Event(_Base):
-    """Čerstvý detail JEDNÉHO zápasu: GET /events/{fi} – PulseScore ho má obnovený pár minút,
-    kým výpis celej ligy býva starý až 30–45 min. Používa sa na overenie surebetu pred odoslaním."""
+    """Čerstvý detail JEDNÉHO zápasu – PulseScore ho má obnovený pár minút, kým výpis ligy býva starý
+    20–45 min. Používa sa na overenie surebetu pred odoslaním.
+      futbal: GET /events/{fi}   tenis: GET /tennis/events/{fi}   hokej: GET /ice-hockey/events/{fi}"""
+    PATHS = {"soccer": "/events/", "tennis": "/tennis/events/", "icehockey": "/ice-hockey/events/"}
 
     def __init__(self, api_key: str, cache_sec: int = 60):
         super().__init__(api_key)
         self.cache_sec = cache_sec
-        self._cache: dict[str, tuple[float, Event | None]] = {}
+        self._cache: dict[tuple, tuple[float, Event | None]] = {}
 
-    def get(self, fi: str) -> Event | None:
-        hit = self._cache.get(fi)
+    def get(self, fi: str, sport: str = "soccer") -> Event | None:
+        if sport not in self.PATHS:
+            return None
+        hit = self._cache.get((sport, fi))
         if hit and time.time() - hit[0] < self.cache_sec:
             return hit[1]
-        data = self._get(f"/events/{fi}")
+        data = self._get(self.PATHS[sport] + str(fi))
         rows = (data or {}).get("data") if isinstance(data, dict) else data
         ev = None
         if rows:
@@ -279,10 +283,48 @@ class Bet365Event(_Base):
             raw = {"fi": fi, "home": first.get("home"), "away": first.get("away"), "bc": first.get("bc"),
                    "live": first.get("live"), "slug": first.get("slug"), "pd": first.get("pd"),
                    "updatedAtUTC": max((r.get("updatedAtUTC") or 0) for r in rows), "tabs": rows}
-            ev = self._event(raw, "soccer", first.get("league", "").split("||")[-1])
-            if ev and not Bet365Detail._parse_markets(ev, raw):
+            ev = self._event(raw, sport, first.get("league", "").split("||")[-1])
+            ok = ev and (Bet365Detail._parse_markets(ev, raw) if sport == "soccer" else self._parse_other(ev, raw))
+            if not ok:
                 ev = None
-        self._cache[fi] = (time.time(), ev)
+        self._cache[(sport, fi)] = (time.time(), ev)
         if len(self._cache) > 500:
             self._cache = {k: v for k, v in self._cache.items() if time.time() - v[0] < self.cache_sec}
         return ev
+
+    @staticmethod
+    def _parse_other(ev: Event, raw: dict) -> bool:
+        """Tenis: "To Win Match" (víťaz). Hokej: "Game Lines" – stĺpce Money Line (s predĺžením) a Total."""
+        upd = (raw.get("updatedAtUTC") or 0) / 1000 or None
+        url, fi = link(raw), raw.get("fi")
+
+        def q(price, p):
+            return Quote(BOOK, price, url, upd, slip(fi, p.get("ID"), p.get("OD")), fi)
+        mgs = {}
+        for tab in raw.get("tabs", []):
+            for mg in tab.get("mg", []):
+                mgs.setdefault(mg.get("name"), mg)
+        if ev.sport == "tennis" and "To Win Match" in mgs:
+            pas = [p for m in mgs["To Win Match"].get("ma", []) for p in m.get("pa", [])]
+            if len(pas) == 2:
+                from .matcher_names import norm_name
+                first_home = norm_name(pas[0].get("NA") or "") != norm_name(ev.away)
+                for p, side in zip(pas, ("home", "away") if first_home else ("away", "home")):
+                    price = _price(p)
+                    if price:
+                        ev.add_quote("h2h", side, q(price, p))
+        if ev.sport == "icehockey" and "Game Lines" in mgs:
+            cols = {m.get("name"): m.get("pa", []) for m in mgs["Game Lines"].get("ma", [])}
+            ml = cols.get("Money Line", [])
+            if len(ml) == 2:
+                for p, side in zip(ml, ("home", "away")):
+                    price = _price(p)
+                    if price:
+                        ev.add_quote("h2h", side, q(price, p))
+            for p in cols.get("Total", []):
+                hd = str(p.get("HD") or "").split()
+                if len(hd) == 2 and hd[0] in ("O", "U"):
+                    key, price = totals_key(hd[1]), _price(p)
+                    if key and price:
+                        ev.add_quote(key, "over" if hd[0] == "O" else "under", q(price, p))
+        return bool(ev.markets)

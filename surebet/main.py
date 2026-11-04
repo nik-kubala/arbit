@@ -241,21 +241,21 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     todo, seen = [], set()
     for sb in sorted(surebets, key=lambda x: -x.profit_pct):
         leg = next((l for l in sb.legs if l.bookmaker == "Bet365"), None)
-        if (sb.event.sport != "soccer" or not leg or sb.event.id in seen
+        if (sb.event.sport not in ("soccer", "tennis", "icehockey") or not leg or sb.event.id in seen
                 or (leg.updated and now - leg.updated < config.BET365_VERIFY_AGE_SEC)):
             continue
         fi = next((q.ref for outs in sb.event.markets.values() for qs in outs.values() for q in qs
                    if q.bookmaker == "Bet365" and q.ref), None)
         if fi:
             seen.add(sb.event.id)
-            todo.append((sb.event, fi))
+            todo.append((sb.event, fi, sb.event.sport))
         if len(todo) >= config.BET365_VERIFY_MAX:
             break
     if not todo:
         return surebets
     changed = 0
-    for ev, fi in todo:
-        fresh = _b365_verifier.get(fi)
+    for ev, fi, sport in todo:
+        fresh = _b365_verifier.get(fi, sport)
         if fresh is None:
             continue
         fresh = _copy(fresh)
