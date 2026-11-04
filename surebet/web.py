@@ -460,7 +460,7 @@ function sbCard(sb,cur){const hi=sb.profit>10;
  return `<div class="sbc"><div class="sbh"><div><b>${esc(sb.home)} – ${esc(sb.away)}</b>
  <div class="meta">${sb.live?'<span class="pill bad">LIVE</span> ':''}${esc(sb.sport)} · ${esc(sb.league)} · ${sb.live?esc([sb.score,sb.clock].filter(Boolean).join(" · ")||"prebieha"):fmtStart(sb.start)} · <b>${esc(sb.market)}</b>${sb.first_seen?" · nájdené pred "+ago(sb.first_seen):""}</div></div>
  <div class="profit ${hi?"hi":""}">${sb.profit.toFixed(2)} %${hi?" ⚠️":""}</div></div>
- <div class="legs">${sb.legs.map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker)}</div>
+ <div class="legs">${sb.legs.map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker==="TipsportCZ"?"Tipsport":l.bookmaker)}</div>
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
  <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div>
  <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?` · <a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
