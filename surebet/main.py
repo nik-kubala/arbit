@@ -224,6 +224,55 @@ _sent_lock = threading.Lock()
 _live_scores: dict[str, tuple[str, float]] = {}   # live zápas -> (posledné skóre, kedy sa zmenilo)
 
 
+_b365_verifier = None
+
+
+def _verify_bet365(events: list, surebets: list, recompute) -> list:
+    """Prematch: výpis ligy Bet365 v PulseScore býva starý 20–45 min. Pred odoslaním surebetu stiahni
+    čerstvý detail daného zápasu (/events/{fi}, pár minút starý), vymeň kurzy Bet365 a prepočítaj."""
+    global _b365_verifier
+    if not config.BET365_VERIFY or not config.PULSESCORE_KEY:
+        return surebets
+    if _b365_verifier is None:
+        from .providers.bet365_pulsescore import Bet365Event
+        _b365_verifier = Bet365Event(config.PULSESCORE_KEY)
+    from .matcher import _copy, _swap_sides, similarity
+    now = time.time()
+    todo, seen = [], set()
+    for sb in sorted(surebets, key=lambda x: -x.profit_pct):
+        leg = next((l for l in sb.legs if l.bookmaker == "Bet365"), None)
+        if (sb.event.sport != "soccer" or not leg or sb.event.id in seen
+                or (leg.updated and now - leg.updated < config.BET365_VERIFY_AGE_SEC)):
+            continue
+        fi = next((q.ref for outs in sb.event.markets.values() for qs in outs.values() for q in qs
+                   if q.bookmaker == "Bet365" and q.ref), None)
+        if fi:
+            seen.add(sb.event.id)
+            todo.append((sb.event, fi))
+        if len(todo) >= config.BET365_VERIFY_MAX:
+            break
+    if not todo:
+        return surebets
+    changed = 0
+    for ev, fi in todo:
+        fresh = _b365_verifier.get(fi)
+        if fresh is None:
+            continue
+        fresh = _copy(fresh)
+        if similarity(fresh.home, ev.away) > similarity(fresh.home, ev.home):
+            _swap_sides(fresh)
+        for outs in ev.markets.values():
+            for o in list(outs):
+                outs[o] = [q for q in outs[o] if q.bookmaker != "Bet365"]
+        for market, outs in fresh.markets.items():
+            for o, qs in outs.items():
+                for q in qs:
+                    ev.add_quote(market, o, q)
+        changed += 1
+    log.info("Bet365 overenie: %d/%d zápasov s čerstvým detailom", changed, len(todo))
+    return recompute() if changed else surebets
+
+
 RESEARCH_FILE = Path("live_research.jsonl")   # všetci live kandidáti (aj zahodení) – na vyhodnotenie nastavení
 
 
@@ -306,9 +355,13 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                                  max_age_sec=config.LIVE_MAX_AGE_SEC or None,
                                  round_to=config.STAKE_ROUND)
     else:
-        surebets = find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
+        def compute():
+            return find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
                                  max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None,
                                  round_to=config.STAKE_ROUND)
+        surebets = compute()
+        if feed is not None:                   # bežiaci scanner (nie --once/demo): over kurzy Bet365
+            surebets = _verify_bet365(events, surebets, compute)
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}

@@ -13,6 +13,7 @@ class Quote:
     link: str | None = None
     updated: float | None = None   # kedy zdroj kurz naposledy obnovil (unix čas), ak to vie
     slip: str | None = None        # odkaz, ktorý otvorí tiket s týmto tipom (ak ho stávkovka podporuje)
+    ref: str | None = None         # ID zápasu u zdroja (Bet365 FI) – na dodatočné overenie kurzu
 
 
 @dataclass

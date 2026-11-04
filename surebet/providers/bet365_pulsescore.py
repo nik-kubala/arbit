@@ -35,7 +35,7 @@ WINNER_NAMES = ("Money Line", "Winner", "To Win", "Match Winner")
 H2H = {"1": "home", "X": "draw", "2": "away"}
 TOTALS_MG = {"Goals Over/Under", "Alternative Total Goals"}
 AH_MG = {"Asian Handicap", "Alternative Asian Handicap"}
-DC_MG, BTTS_MG = "Double Chance", "Both Teams to Score"
+DC_MG, BTTS_MG, FT_MG = "Double Chance", "Both Teams to Score", "Full Time Result"
 
 
 def link(raw: dict) -> str | None:
@@ -143,7 +143,7 @@ class Bet365Main(_Base):
                         continue
                     upd = (raw.get("updatedAtUTC") or 0) / 1000 or None
                     for side, price in outs.items():
-                        ev.add_quote("h2h", side, Quote(BOOK, price, link(raw), upd, slips.get(side)))
+                        ev.add_quote("h2h", side, Quote(BOOK, price, link(raw), upd, slips.get(side), raw.get("fi")))
                     if sport == "ice-hockey":
                         # Total = góly vrátane predĺženia (hd "O 5.5" / "U 5.5")
                         for o in raw_outs:
@@ -153,7 +153,7 @@ class Bet365Main(_Base):
                                 if key and price:
                                     ev.add_quote(key, "over" if hd[0] == "O" else "under",
                                                  Quote(BOOK, price, link(raw), upd,
-                                                       slip(raw.get("fi"), o.get("id"), o.get("od"))))
+                                                       slip(raw.get("fi"), o.get("id"), o.get("od")), raw.get("fi")))
                     events.append(ev)
                     n += 1
             log.info("Bet365 %s: %d zápasov", sport, n)
@@ -199,15 +199,22 @@ class Bet365Detail(_Base):
         fi = raw.get("fi")
 
         def q(price, p):
-            return Quote(BOOK, price, url, upd, slip(fi, p.get("ID"), p.get("OD")))
+            return Quote(BOOK, price, url, upd, slip(fi, p.get("ID"), p.get("OD")), fi)
         for tab in raw.get("tabs", []):
             for mg in tab.get("mg", []):
                 name = mg.get("name")
-                if name in seen or name not in TOTALS_MG | AH_MG | {DC_MG, BTTS_MG}:
+                if name in seen or name not in TOTALS_MG | AH_MG | {DC_MG, BTTS_MG, FT_MG}:
                     continue
                 seen.add(name)
                 ma = mg.get("ma", [])
-                if name == DC_MG:
+                if name == FT_MG:          # 1X2 podľa kódu N2 (1 / X / 2)
+                    for m in ma:
+                        for p in m.get("pa", []):
+                            side = H2H.get(str(p.get("N2") or ""))
+                            price = _price(p)
+                            if side and price:
+                                ev.add_quote("h2h", side, q(price, p))
+                elif name == DC_MG:
                     # S2 = "Domáci or Draw" / "Draw or Hostia" / "Domáci or Hostia"
                     for p in (ma[0].get("pa", []) if ma else []):
                         parts = [x.strip().lower() for x in (p.get("S2") or "").split(" or ")]
@@ -249,3 +256,33 @@ class Bet365Detail(_Base):
                             ev.add_quote(key, "home", q(hpr, hp))
                             ev.add_quote(key, "away", q(apr, ap))
         return bool(ev.markets)
+
+
+class Bet365Event(_Base):
+    """Čerstvý detail JEDNÉHO zápasu: GET /events/{fi} – PulseScore ho má obnovený pár minút,
+    kým výpis celej ligy býva starý až 30–45 min. Používa sa na overenie surebetu pred odoslaním."""
+
+    def __init__(self, api_key: str, cache_sec: int = 60):
+        super().__init__(api_key)
+        self.cache_sec = cache_sec
+        self._cache: dict[str, tuple[float, Event | None]] = {}
+
+    def get(self, fi: str) -> Event | None:
+        hit = self._cache.get(fi)
+        if hit and time.time() - hit[0] < self.cache_sec:
+            return hit[1]
+        data = self._get(f"/events/{fi}")
+        rows = (data or {}).get("data") if isinstance(data, dict) else data
+        ev = None
+        if rows:
+            first = rows[0]
+            raw = {"fi": fi, "home": first.get("home"), "away": first.get("away"), "bc": first.get("bc"),
+                   "live": first.get("live"), "slug": first.get("slug"), "pd": first.get("pd"),
+                   "updatedAtUTC": max((r.get("updatedAtUTC") or 0) for r in rows), "tabs": rows}
+            ev = self._event(raw, "soccer", first.get("league", "").split("||")[-1])
+            if ev and not Bet365Detail._parse_markets(ev, raw):
+                ev = None
+        self._cache[fi] = (time.time(), ev)
+        if len(self._cache) > 500:
+            self._cache = {k: v for k, v in self._cache.items() if time.time() - v[0] < self.cache_sec}
+        return ev

@@ -45,6 +45,10 @@ BET365_SPORTS = _list("BET365_SPORTS", "soccer,tennis")
 BET365_INTERVAL_SEC = int(os.getenv("BET365_INTERVAL_SEC", "600"))
 BET365_DETAIL_LEAGUES = _list("BET365_DETAIL_LEAGUES")      # kľúče typu 'Europe||Portugal Primeira Liga'
 BET365_DETAIL_INTERVAL_SEC = int(os.getenv("BET365_DETAIL_INTERVAL_SEC", "1800"))
+# Pred odoslaním prematch surebetu stiahnuť čerstvý detail zápasu z Bet365 (výpis ligy býva starý 20–45 min)
+BET365_VERIFY = os.getenv("BET365_VERIFY", "1") == "1"
+BET365_VERIFY_AGE_SEC = int(os.getenv("BET365_VERIFY_AGE_SEC", "180"))   # overiť, ak je kurz starší
+BET365_VERIFY_MAX = int(os.getenv("BET365_VERIFY_MAX", "6"))             # max. zápasov za jeden sken
 
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 SPORTS = [s.strip() for s in os.getenv(
