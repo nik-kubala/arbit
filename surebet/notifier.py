@@ -118,21 +118,33 @@ class TelegramNotifier:
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
         self.chat_id = chat_id
 
-    def send(self, text: str) -> bool:
-        """Pošle správu; pri chybe formátovania skúsi obyčajný text. Vráti True, ak Telegram správu prijal."""
+    def edit(self, message_id: int, text: str) -> bool:
+        """Prepíše už odoslanú správu (bez nového upozornenia na mobile)."""
+        return bool(self.send(text, message_id=message_id))
+
+    def send(self, text: str, message_id: int | None = None):
+        """Pošle (alebo s message_id prepíše) správu; pri chybe formátovania skúsi obyčajný text.
+        Vráti ID správy (číslo), ak ju Telegram prijal, inak False."""
         import re
+        url = self.url.replace("/sendMessage", "/editMessageText") if message_id else self.url
+        extra = {"message_id": message_id} if message_id else {}
         for payload in ({"text": text, "parse_mode": "HTML"},
                         {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
             for attempt in range(3):
                 try:
-                    r = requests.post(self.url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
-                                                      **payload}, timeout=15)
+                    r = requests.post(url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
+                                                 **extra, **payload}, timeout=15)
                 except requests.RequestException as ex:
                     log.error("Telegram nedostupný: %s", ex)
                     time.sleep(2)
                     continue
                 if r.ok:
-                    return True
+                    try:
+                        return (r.json().get("result") or {}).get("message_id") or True
+                    except ValueError:
+                        return True
+                if message_id and "not modified" in r.text:
+                    return True                         # rovnaký text – nič sa nezmenilo
                 if r.status_code == 429:               # Telegram limit – počkaj, koľko povie
                     wait = (r.json().get("parameters") or {}).get("retry_after", 3)
                     time.sleep(min(int(wait), 30))
@@ -143,7 +155,11 @@ class TelegramNotifier:
 
 
 class ConsoleNotifier:
-    def send(self, text: str) -> bool:
+    def edit(self, message_id, text: str) -> bool:
+        print("[ÚPRAVA správy]")
+        return self.send(text)
+
+    def send(self, text: str, message_id=None) -> bool:
         import re
         print(re.sub(r"<[^>]+>", "", html.unescape(text)))
         print("-" * 50)

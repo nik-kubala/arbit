@@ -385,6 +385,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             prev = sent.get(ekey)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
             continue
+        # Zlepšenie už odoslaného: malé -> prepísať pôvodnú správu, veľké (RESEND_BIG) -> nová správa
+        edit_mid = None
+        if prev is not None and prev.get("mid") and best.profit_pct < prev.get("profit", 0) + config.RESEND_BIG:
+            edit_mid = prev["mid"]
         # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
         if live and time.time() - first_seen.get(best.key, time.time()) < config.LIVE_CONFIRM_SEC:
             continue
@@ -392,13 +396,19 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if len(group) > 1:
             others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])
             text += f"\n\n➕ Ďalšie na tomto zápase: {others}"
-        ok = notifier.send(text) is not False
+        if edit_mid and hasattr(notifier, "edit"):
+            text = f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n" + text
+            res = notifier.edit(edit_mid, text) and edit_mid
+        else:
+            res = notifier.send(text)
+        ok = res is not False and res is not None
         if not ok:
             log.error("Notifikácia sa NEodoslala: %s – %s", best.event.home, best.event.away)
             continue               # nezapísať ako odoslané – skúsi sa znova v ďalšom skene
         with _sent_lock:
             sent[ekey] = {"profit": best.profit_pct, "at": time.time(),
-                          "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp()}
+                          "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp(),
+                          "mid": res if isinstance(res, int) and not isinstance(res, bool) else None}
         new += 1
         try:
             with HISTORY_FILE.open("a", encoding="utf-8") as fh:
