@@ -21,3 +21,4 @@ oddspapi_cache.json
 VERSION.json
 sent.json
 live_state.json
+live_research*.jsonl

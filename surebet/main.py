@@ -224,6 +224,41 @@ _sent_lock = threading.Lock()
 _live_scores: dict[str, tuple[str, float]] = {}   # live zápas -> (posledné skóre, kedy sa zmenilo)
 
 
+RESEARCH_FILE = Path("live_research.jsonl")   # všetci live kandidáti (aj zahodení) – na vyhodnotenie nastavení
+
+
+def _research(events: list) -> None:
+    """Zapíše každého live kandidáta na surebet (zisk ≥ −1 %, kurzy do 90 s) s vekom kurzov a časom
+    od zmeny skóre. Z toho sa dá zistiť, ako dlho surebety vydržia a aké nastavenia sú optimálne."""
+    if not config.LIVE_RESEARCH:
+        return
+    now = time.time()
+    try:
+        cands = find_surebets(events, 100, -1.0, 30, max_age_sec=90)
+        if not cands:
+            return
+        if RESEARCH_FILE.exists() and RESEARCH_FILE.stat().st_size > 80_000_000:
+            os.replace(RESEARCH_FILE, RESEARCH_FILE.with_suffix(".old.jsonl"))
+        with RESEARCH_FILE.open("a", encoding="utf-8") as fh:
+            for sb in cands:
+                ev = sb.event
+                last = _live_scores.get(f"{ev.sport}|{ev.home}|{ev.away}")
+                since = None
+                if last and last[0] == ev.score and last[1] > _first_match_seen.get(f"{ev.sport}|{ev.home}|{ev.away}", 0):
+                    since = round(now - last[1])          # skutočná zmena skóre, ktorú sme videli
+                fh.write(json.dumps({
+                    "t": round(now, 1), "k": sb.key, "ev": f"{ev.home} – {ev.away}", "sp": ev.sport,
+                    "lg": ev.league, "mk": sb.market, "p": sb.profit_pct, "sc": ev.score, "clk": ev.clock,
+                    "since": since,
+                    "legs": [[l.bookmaker, l.outcome, l.price, round(now - l.updated, 1) if l.updated else None]
+                             for l in sb.legs]}, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001 – výskum nesmie zhodiť scanner
+        log.exception("Zápis live výskumu zlyhal")
+
+
+_first_match_seen: dict[str, float] = {}
+
+
 def _live_filter(events: list) -> list:
     """LIVE ochrany: (1) po zmene skóre chvíľu nič neposielať – jedna stávkovka má ešte kurz spred gólu,
     (2) kurz Tipsportu starší ako LIVE_TIPSPORT_MAX_AGE_SEC vyhodiť (Tipsport live mešká 10–25 s)."""
@@ -236,6 +271,7 @@ def _live_filter(events: list) -> list:
             if last is None:
                 # zápas vidíme prvýkrát – nevieme, kedy padol posledný gól, tak radšej počkať
                 _live_scores[key] = (ev.score, now)
+                _first_match_seen[key] = now
             elif last[0] != ev.score:
                 _live_scores[key] = (ev.score, now)
             if now - _live_scores[key][1] < config.LIVE_GOAL_COOLDOWN_SEC:
@@ -249,6 +285,7 @@ def _live_filter(events: list) -> list:
     if len(_live_scores) > 5000:          # staré zápasy zabudni
         for k in [k for k, (_, t) in _live_scores.items() if now - t > 4 * 3600]:
             del _live_scores[k]
+            _first_match_seen.pop(k, None)
     return out
 
 
@@ -263,6 +300,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         now_dt = datetime.now(timezone.utc)
         events = [e for e in events if e.start > now_dt]
     if live:
+        _research(events)                      # pred filtrom: zapíše aj kandidátov, ktorých ochrany zahodia
         events = _live_filter(events)
         surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
                                  max_age_sec=config.LIVE_MAX_AGE_SEC or None,

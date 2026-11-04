@@ -22,7 +22,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from flask import Flask, Response, jsonify, redirect, request, session
+from flask import Flask, Response, jsonify, redirect, request, send_file, session
 
 from . import envfile
 
@@ -204,6 +204,13 @@ def create_app() -> Flask:
         n = min(request.args.get("n", 200, type=int) or 200, 2000)
         _, out = _run(["journalctl", "-u", SERVICE, "-n", str(n), "--no-pager", "-o", "short-iso"])
         return jsonify(lines=out.splitlines())
+
+    @app.get("/api/research")
+    def research():
+        path = Path("live_research.jsonl").resolve()
+        if not path.exists():
+            return jsonify(error="Zatiaľ žiadne live dáta – počkaj, kým budú bežať live zápasy."), 404
+        return send_file(path, as_attachment=True, download_name="live_research.jsonl", mimetype="text/plain")
 
     @app.get("/api/history")
     def history():
@@ -494,7 +501,8 @@ async function render(){clearInterval(timer);const m=$("#main");
    ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
   await draw();timer=setInterval(draw,5000)}
  if(tab==="historia"){const j=await api("/api/history?limit=500");const rows=j.rows||[];
-  m.innerHTML=`<h2>Odoslané notifikácie (${rows.length})</h2>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th></tr>
+  m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Odoslané notifikácie (${rows.length})</h2>
+  <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
   <td>${r.test?'<span class="pill">🧪 TEST</span> ':''}${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
   <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
