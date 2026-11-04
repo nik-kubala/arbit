@@ -481,7 +481,7 @@ function sbCard(sb,cur){const hi=sb.profit>10;
  <div class="legs">${sb.legs.map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker==="TipsportCZ"?"Tipsport":l.bookmaker)}</div>
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
  <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div>
- <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?` · <a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
+ <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?`${safeUrl(l.link)?" · ":""}<a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
 async function render(){clearInterval(timer);const m=$("#main");
  if(tab==="prehlad"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
    const src=[...(s.sources||[]),...((j.live||{}).sources||[])].map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");

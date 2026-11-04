@@ -41,7 +41,12 @@ DC_MG, BTTS_MG = "Double Chance", "Both Teams to Score"
 def link(raw: dict) -> str | None:
     """Odkaz na zápas na bet365.com (slug typu '/#/AC/B1/C1/D8/E202817290/F3/I1/')."""
     slug = raw.get("slug") or ""
-    return f"https://www.bet365.com{slug}" if slug.startswith("/#/") else None
+    if slug.startswith("/#/"):
+        return f"https://www.bet365.com{slug}"
+    pd = raw.get("pd") or raw.get("PD") or ""          # hlavný výpis: "#AC#B13#C21181429#D8#E203857517#F8#I0#"
+    if pd.startswith("#AC#"):
+        return "https://www.bet365.com/#/" + "/".join(x for x in pd.split("#") if x) + "/"
+    return None
 
 
 def slip(fi, sel_id, od) -> str | None:
