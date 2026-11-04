@@ -26,9 +26,10 @@ log = logging.getLogger(__name__)
 BASE = "https://api.pulsescore.net/api/v2/bet365"
 BOOK = "Bet365"
 SPORT_PATH = {"soccer": "/leagues", "tennis": "/tennis/leagues", "table-tennis": "/table-tennis/leagues",
-              "volleyball": "/volleyball/leagues", "esports": "/esports/leagues"}
+              "volleyball": "/volleyball/leagues", "esports": "/esports/leagues",
+              "ice-hockey": "/ice-hockey/leagues"}
 SPORT_NAME = {"soccer": "soccer", "tennis": "tennis", "table-tennis": "tabletennis",
-              "volleyball": "volleyball", "esports": "esports"}
+              "volleyball": "volleyball", "esports": "esports", "ice-hockey": "icehockey"}
 # Názov 2-cestného trhu "víťaz" v hlavnom výpise (tenis má "1"/"2", ostatné pomenované)
 WINNER_NAMES = ("Money Line", "Winner", "To Win", "Match Winner")
 H2H = {"1": "home", "X": "draw", "2": "away"}
@@ -122,7 +123,8 @@ class Bet365Main(_Base):
                              for o in raw_outs if o.get("name") in H2H}
                     if not outs and sport != "soccer":
                         # pomenovaný trh: prvý výskyt = domáci, druhý = hostia
-                        for name in WINNER_NAMES:
+                        # hokej: len "Money Line" = víťaz vrátane predĺženia a nájazdov (nie Line/Total)
+                        for name in (("Money Line",) if sport == "ice-hockey" else WINNER_NAMES):
                             pair = [o for o in raw_outs if o.get("name") == name]
                             if len(pair) == 2:
                                 outs = {"home": _price(pair[0]), "away": _price(pair[1])}
@@ -137,6 +139,16 @@ class Bet365Main(_Base):
                     upd = (raw.get("updatedAtUTC") or 0) / 1000 or None
                     for side, price in outs.items():
                         ev.add_quote("h2h", side, Quote(BOOK, price, link(raw), upd, slips.get(side)))
+                    if sport == "ice-hockey":
+                        # Total = góly vrátane predĺženia (hd "O 5.5" / "U 5.5")
+                        for o in raw_outs:
+                            hd = str(o.get("hd") or "").split()
+                            if o.get("name") == "Total" and len(hd) == 2 and hd[0] in ("O", "U"):
+                                key, price = totals_key(hd[1]), _price(o)
+                                if key and price:
+                                    ev.add_quote(key, "over" if hd[0] == "O" else "under",
+                                                 Quote(BOOK, price, link(raw), upd,
+                                                       slip(raw.get("fi"), o.get("id"), o.get("od"))))
                     events.append(ev)
                     n += 1
             log.info("Bet365 %s: %d zápasov", sport, n)

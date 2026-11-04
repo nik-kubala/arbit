@@ -60,6 +60,9 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
 # Krížové 2-cestné kombinácie: výsledok z 1X2 + opačná dvojitá šanca pokryjú všetky možnosti
 #   domáci (1)  + X2  |  hostia (2) + 1X  |  remíza (X) + 12
 CROSS_DC = (("home", "X2", "1 vs X2"), ("away", "1X", "2 vs 1X"), ("draw", "12", "X vs 12"))
+# Hokej: víťaz vrátane predĺženia (h2h, Bet365 Money Line) + opačná dvojitá šanca v riadnom čase (Tipsport).
+# Pokryje každý výsledok: domáci v 60 min -> h2h; remíza po 60 min -> X2 (a možno aj h2h); hostia -> X2.
+CROSS_OT = (("home", "X2"), ("away", "1X"))
 
 
 def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float) -> list[Quote]:
@@ -101,6 +104,12 @@ def find_surebets(
         if ev.sport == "soccer" and h2h and dc:
             for single, double, label in CROSS_DC:
                 sb = _pair(ev, f"cross_{single}", single, h2h.get(single), double, dc.get(double),
+                           total_stake, min_profit, max_profit, round_to)
+                if sb:
+                    found.append(sb)
+        if ev.sport == "icehockey" and h2h and dc and "draw" not in h2h:
+            for single, double in CROSS_OT:
+                sb = _pair(ev, f"crossot_{single}", single, h2h.get(single), double, dc.get(double),
                            total_stake, min_profit, max_profit, round_to)
                 if sb:
                     found.append(sb)

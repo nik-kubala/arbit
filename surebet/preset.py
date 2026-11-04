@@ -44,14 +44,18 @@ TIPSPORT_DETAIL = ("1. anglická liga,2. anglická liga,Anglický FA Cup,1. špa
                    "1. japonská liga,2. japonská liga,1. čínská liga,1. australská liga,"
                    "UEFA - Liga národů,UEFA Youth League,2. nizozemská liga,1. bulharská liga,2. maďarská liga,"
                    "AFC - Liga mistrů Elite,AFC - Liga mistrů Two,Slovenský pohár,2. slovenská liga,"
-                   "1. rumunská liga,2. rumunská liga,1. jihokorejská liga,2. jihokorejská liga")
+                   "1. rumunská liga,2. rumunská liga,1. jihokorejská liga,2. jihokorejská liga,"
+                   # hokej: víťaz a góly "do rozhodnutí" (s predĺžením) = rovnaké ako Money Line/Total na Bet365
+                   "ice-hockey:Česká Tipsport extraliga,ice-hockey:Slovenská Tipsport liga,ice-hockey:NHL,"
+                   "ice-hockey:Švédská liga,ice-hockey:Finská liga,ice-hockey:Švýcarská liga,"
+                   "ice-hockey:Německá liga,ice-hockey:AHL,ice-hockey:Liga mistrů,ice-hockey:Česká Maxa liga")
 
 COMMON = {
-    "PULSESCORE_SPORTS": "soccer,tennis,table-tennis,volleyball,esports",
+    "PULSESCORE_SPORTS": "soccer,tennis,table-tennis,volleyball,esports,ice-hockey",
     "PULSESCORE_MAX_PAGES": "10",
     "PULSESCORE_INTERVAL_SEC": "60",
     "PULSESCORE_DETAIL_LEAGUES": TIPSPORT_DETAIL,
-    "BET365_SPORTS": "soccer,tennis,table-tennis,volleyball,esports",
+    "BET365_SPORTS": "soccer,tennis,table-tennis,volleyball,esports,ice-hockey",
     "BET365_INTERVAL_SEC": "60",
     "BET365_DETAIL_LEAGUES": BET365_DETAIL,
     "BET365_DETAIL_INTERVAL_SEC": "60",

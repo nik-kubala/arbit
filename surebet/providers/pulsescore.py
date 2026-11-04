@@ -107,10 +107,13 @@ class PulseScoreTipsport:
         if self.on_partial:
             self.on_partial(self._combined(main))
         # Detail vybraných futbalových líg: rovnaké zápasy, ale so všetkými trhmi -> prepíše hlavné
+        # Liga môže mať predponu športu, napr. "ice-hockey:Česká Tipsport extraliga" (bez predpony = futbal)
         for n_league, league in enumerate(self.detail_leagues, 1):
-            data = self._get(f"/soccer/leagues/{urllib.parse.quote(league, safe='')}/events")
+            sport, _, name = league.rpartition(":") if ":" in league else ("soccer", "", league)
+            data = self._get(f"/{sport}/leagues/{urllib.parse.quote(name, safe='')}/events")
             if data is not None:
-                self._detail[league] = [ev for ev in (self._parse(r, "soccer") for r in data.get("events", [])) if ev]
+                self._detail[league] = [ev for ev in (self._parse(r, SPORTS.get(sport, sport))
+                                                      for r in data.get("events", [])) if ev]
             log.debug("PulseScore detail '%s': %d zápasov", league, len(self._detail.get(league, [])))
             if self.on_partial and n_league % 10 == 0:
                 self.on_partial(self._combined(main))
@@ -159,6 +162,17 @@ class PulseScoreTipsport:
                 continue
             sels = [x for x in m.get("selections", [])
                     if x.get("canonicalOutcome") in OUTCOME and x.get("isActive", True) and x.get("odds")]
+            if sport == "icehockey" and "do rozhodnut" in (m.get("rawName") or "").lower():
+                # "do rozhodnutí" = vrátane predĺženia a nájazdov (ako Money Line / Total na Bet365)
+                if canon == "OVER_UNDER":
+                    for x in sels:
+                        key = totals_key(x.get("line"))
+                        if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
+                            ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
+                elif {x["canonicalOutcome"] for x in sels} == {"HOME", "AWAY"} and "h2h" not in ev.markets:
+                    for x in sels:
+                        ev.add_quote("h2h", OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
+                continue
             if canon in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
                 by = {OUTCOME[x["canonicalOutcome"]]: x for x in sels}
                 if "draw" in by:
@@ -171,7 +185,7 @@ class PulseScoreTipsport:
                     continue
                 for outcome, x in by.items():
                     ev.add_quote(key, outcome, q(x["odds"]))
-            elif sport == "soccer" and canon == "DOUBLE_CHANCE":
+            elif sport in ("soccer", "icehockey") and canon == "DOUBLE_CHANCE":   # hokej: riadny čas
                 for x in m.get("selections", []):
                     if x.get("canonicalOutcome") in DC and x.get("isActive", True) and x.get("odds"):
                         ev.add_quote("dc", DC[x["canonicalOutcome"]], q(x["odds"]))

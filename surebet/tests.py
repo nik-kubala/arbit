@@ -63,6 +63,14 @@ def run():
                            "clobTokenIds": '["1","2"]', "outcomes": '["Coventry City FC","Everton FC"]'}, g)
     assert leg[2:] == (("ah_+1.5", "away"), ("ah_+1.5", "home")), leg
     assert round(Polymarket()._odds(0.5), 3) == round(1 / 0.5125, 3)
+    # Hokej: víťaz s predĺžením (Bet365) + opačná dvojitá šanca v riadnom čase (Tipsport)
+    from .arbitrage import find_surebets
+    h = Event("h", "icehockey", "L", "Trinec", "Liberec", t)
+    h.add_quote("h2h", "home", Quote("Bet365", 1.80))
+    h.add_quote("h2h", "away", Quote("Bet365", 2.10))
+    h.add_quote("dc", "X2", Quote("TipsportCZ", 2.40))
+    sbs = find_surebets([h], 100, 1, 30)
+    assert [x.market for x in sbs] == ["crossot_home"] and round(sbs[0].profit_pct, 2) == 2.86, sbs
     print("Všetky testy prešli ✅")
 
 
