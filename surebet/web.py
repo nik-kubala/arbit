@@ -314,8 +314,10 @@ def create_app() -> Flask:
                 for u in r.json().get("result", []):
                     for key in ("channel_post", "message", "my_chat_member"):
                         chat = (u.get(key) or {}).get("chat")
-                        if chat and chat.get("type") in ("channel", "supergroup", "group"):
-                            item = f"{name}: „{chat.get('title')}“ → {chat['id']}"
+                        if chat and chat.get("type") in ("channel", "supergroup", "group", "private"):
+                            label = (f"skupina/kanál „{chat.get('title')}“" if chat.get("type") != "private"
+                                     else f"súkromný chat ({chat.get('first_name') or chat.get('username') or 'ty'})")
+                            item = f"{name}: {label} → {chat['id']}"
                             if item not in found:
                                 found.append(item)
             except requests.RequestException as e:
