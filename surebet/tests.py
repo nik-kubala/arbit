@@ -85,6 +85,9 @@ def run():
         {"canonicalOutcome": "AWAY", "line": 0.5, "odds": 1.68}, {"canonicalOutcome": "AWAY", "line": -0.5, "odds": 3.1}]}])
     e = PT._parse(raw, "soccer")
     assert e.markets["ah_-0.5"]["away"][0].price == 1.68 and e.markets["ah_+0.5"]["away"][0].price == 3.1, e.markets
+    # Tipsport live parser (LE/LMEG, JSON Patch, verzie) nad zaznamenanými dátami
+    from .tipsport_feed.tests import run as run_tipsport_feed
+    run_tipsport_feed()
     print("Všetky testy prešli ✅")
 
 

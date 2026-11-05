@@ -33,6 +33,7 @@ S reálnymi dátami:
 | `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
 | `surebet/providers/fortuna.py` | iFortuna.sk – vlastný scraper verejných kurzov |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |
+| `surebet/tipsport_feed/` | Tipsport.sk LIVE – offline parser REST snapshotov a Socket.IO `LE`/`LMEG` (zatiaľ bez živého zdroja) |
 | `surebet/providers/oddspapi.py` | Bet365 cez OddsPapi |
 | `surebet/providers/pulsescore.py` | Tipsport CZ cez PulseScore |
 | `surebet/providers/the_odds_api.py` | Zdroj kurzov – The Odds API |
@@ -52,6 +53,14 @@ Fortuna turnaje sú v `fortuna_tournaments.txt` (246 ks, stav 3. 11. 2026). Nov�
 pribúdajú – zoznam treba raz za čas obnoviť (Claude ho vie zozbierať z ich stránky znova).
 Pri všetkých 246 turnajoch trvá jeden sken Fortuny 1–2 minúty. Pre rýchlejší sken daj do
 `FORTUNA_TOURNAMENTS` len ligy, ktoré sleduješ aj na Bet365.
+
+### Tipsport LIVE – offline parser
+
+`surebet/tipsport_feed` rekonštruuje stav live kurzov zo zachytených dát v `surebet/tipsport_feed/fixtures`
+(REST snapshot + verzionované JSON Patch udalosti `LE`/`LMEG`). Nepotrebuje sieť, prihlásenie
+ani Playwright. `python -m surebet.tipsport_feed` prehrá záznam a vypíše súhrn. Protokol, neisté
+časti a rozhranie pre budúci oprávnený live zdroj sú v `surebet/tipsport_feed/README.md`.
+Surové HAR záznamy (`assets/`) obsahujú cookies a session, preto ich git ignoruje.
 
 ## Bet365 cez OddsPapi a Tipsport CZ cez PulseScore (free)
 
