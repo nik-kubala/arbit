@@ -63,7 +63,7 @@ COMMON = {
     "STAKE_ROUND": "0",              # presné vklady na centy = maximálny zisk
     "LIVE_ENABLED": "1",
     "LIVE_INTERVAL_SEC": "3",
-    "PULSESCORE_BOOKS": "ps3838,orbitxch",   # Pinnacle (Pinbet88) a burza Orbit – obe cez Bet-Football
+    "PULSESCORE_BOOKS": "ps3838,orbitxch,stake",   # Pinnacle (Pinbet88) a burza Orbit cez Bet-Football + Stake
     "LIVE_BOOKS": "ps3838,orbitxch",
     "LIVE_SPORTS": "soccer,esports",   # tenis/stolný tenis: kurz sa mení po každom bode; esporty vyhodnotí live výskum
     "LIVE_MIN_PROFIT": "1.0",
