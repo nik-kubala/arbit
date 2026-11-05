@@ -9,7 +9,20 @@ medzi stávkovkami, nájde surebety, vypočíta vklady a pošle správu do Teleg
 pip install -r requirements.txt
 
 python -m surebet.tests              # testy (výpočty overené na screenshotoch)
-python -m surebet.main --demo --once # ukážka bez API kľúča
+```
+
+Demo načíta aj `.env` a zapisuje stav do pracovného adresára. Spúšťaj ho izolovane a bez Telegramu:
+
+```bash
+REPO="$PWD"
+DEMO_DIR="$(mktemp -d)"
+(
+  cd "$DEMO_DIR" &&
+  PYTHONPATH="$REPO" TELEGRAM_TOKEN= TELEGRAM_CHAT_ID= \
+    TELEGRAM_LIVE_TOKEN= TELEGRAM_LIVE_CHAT_ID= \
+    "$REPO/venv/bin/python" -m surebet.main --demo --once
+)
+rm -r "$DEMO_DIR"
 ```
 
 S reálnymi dátami:
@@ -33,7 +46,8 @@ S reálnymi dátami:
 | `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
 | `surebet/providers/fortuna.py` | iFortuna.sk – vlastný scraper verejných kurzov |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |
-| `surebet/tipsport_feed/` | Tipsport.sk LIVE – offline parser REST snapshotov a Socket.IO `LE`/`LMEG` (zatiaľ bez živého zdroja) |
+| `surebet/tipsport_feed/` | Tipsport.sk LIVE – parser `LE`/`LMEG`, Chrome rozšírenie a lokálny receiver |
+| `surebet/providers/tipsport_sk_live.py` | Tipsport.sk LIVE pre scanner (z receivera, len stav CONNECTED) |
 | `surebet/providers/oddspapi.py` | Bet365 cez OddsPapi |
 | `surebet/providers/pulsescore.py` | Tipsport CZ cez PulseScore |
 | `surebet/providers/the_odds_api.py` | Zdroj kurzov – The Odds API |
@@ -54,13 +68,14 @@ pribúdajú – zoznam treba raz za čas obnoviť (Claude ho vie zozbierať z ic
 Pri všetkých 246 turnajoch trvá jeden sken Fortuny 1–2 minúty. Pre rýchlejší sken daj do
 `FORTUNA_TOURNAMENTS` len ligy, ktoré sleduješ aj na Bet365.
 
-### Tipsport LIVE – offline parser
+### Tipsport.sk LIVE z bežného Chrome
 
-`surebet/tipsport_feed` rekonštruuje stav live kurzov zo zachytených dát v `surebet/tipsport_feed/fixtures`
-(REST snapshot + verzionované JSON Patch udalosti `LE`/`LMEG`). Nepotrebuje sieť, prihlásenie
-ani Playwright. `python -m surebet.tipsport_feed` prehrá záznam a vypíše súhrn. Protokol, neisté
-časti a rozhranie pre budúci oprávnený live zdroj sú v `surebet/tipsport_feed/README.md`.
-Surové HAR záznamy (`assets/`) obsahujú cookies a session, preto ich git ignoruje.
+`surebet/tipsport_feed` rekonštruuje stav live kurzov Tipsport.sk (REST snapshot + verzionované JSON
+Patch udalosti `LE`/`LMEG`). Živé dáta číta Chrome rozšírenie z otvorenej karty Tipsportu (iba čítanie)
+a posiela ich lokálnemu receiveru (`python -m surebet.tipsport_feed.receiver`, stav na
+http://127.0.0.1:8765/). Scanner ich použije s `TIPSPORT_SK_LIVE=1` a len pri stave CONNECTED.
+Návod na spustenie je v `surebet/tipsport_feed/README.md`. Architektúra, zistenia a známe problémy sú
+v `docs/tipsport-*.md`. Surové HAR záznamy (`assets/`) obsahujú cookies a session, preto ich git ignoruje.
 
 ## Bet365 cez OddsPapi a Tipsport CZ cez PulseScore (free)
 

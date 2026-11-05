@@ -85,9 +85,26 @@ def run():
         {"canonicalOutcome": "AWAY", "line": 0.5, "odds": 1.68}, {"canonicalOutcome": "AWAY", "line": -0.5, "odds": 3.1}]}])
     e = PT._parse(raw, "soccer")
     assert e.markets["ah_-0.5"]["away"][0].price == 1.68 and e.markets["ah_+0.5"]["away"][0].price == 3.1, e.markets
-    # Tipsport live parser (LE/LMEG, JSON Patch, verzie) nad zaznamenanými dátami
+    # Tipsport .cz (PulseScore) a .sk (priamo z receivera) sú tá istá stávkovka – nie surebet medzi sebou
+    tp = Event("tp", "tennis", "L", "A", "B", t, live=True)
+    tp.add_quote("h2h", "home", Quote("TipsportCZ", 2.3))
+    tp.add_quote("h2h", "away", Quote("TipsportSK", 2.3))
+    assert find_surebets([tp], 100, 1, 30) == []
+    # LIVE: kde je potvrdený kurz Tipsport SK, oneskorený Tipsport CZ z PulseScore sa zahodí
+    import time
+    from .main import _live_filter
+    lv = Event("lv", "tennis", "L", "A", "B", t, live=True)
+    lv.add_quote("h2h", "home", Quote("TipsportCZ", 2.5, updated=time.time()))
+    lv.add_quote("h2h", "home", Quote("TipsportSK", 2.2, updated=time.time()))
+    lv.add_quote("h2h", "away", Quote("TipsportCZ", 1.7, updated=time.time()))
+    out = _live_filter([lv])
+    assert [q.bookmaker for q in out[0].markets["h2h"]["home"]] == ["TipsportSK"], out[0].markets
+    assert [q.bookmaker for q in out[0].markets["h2h"]["away"]] == ["TipsportCZ"], out[0].markets
+    # Tipsport live parser (LE/LMEG, JSON Patch, verzie) nad zaznamenanými dátami + živý receiver a provider
     from .tipsport_feed.tests import run as run_tipsport_feed
+    from .tipsport_feed.tests_live import run as run_tipsport_live
     run_tipsport_feed()
+    run_tipsport_live()
     print("Všetky testy prešli ✅")
 
 

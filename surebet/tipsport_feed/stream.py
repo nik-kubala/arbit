@@ -15,7 +15,7 @@ from typing import Any, Iterator
 from .jsonpatch import PatchError, apply_patch
 from .models import StreamStatus, UpdateResult
 
-APPLIED, OUTDATED, BUFFERED, GAP, INVALID = "applied", "outdated", "buffered", "gap", "invalid"
+APPLIED, OUTDATED, BUFFERED, GAP, INVALID, SNAPSHOT = "applied", "outdated", "buffered", "gap", "invalid", "snapshot"
 
 
 def _is_version(v: Any) -> bool:
@@ -32,6 +32,7 @@ class VersionedStream:
         self.stale_reason: str | None = "čaká na snapshot"
         self.gaps: list[tuple[int, int]] = []
         self._buffer: dict[int, tuple[list, float | None]] = {}
+        self._min_snapshot_version: int | None = None   # verzia zmeny, ktorú nemožno znovu prehrať
 
     @property
     def stale(self) -> bool:
@@ -45,8 +46,12 @@ class VersionedStream:
         if self.stale_reason is None:
             self.stale_reason = reason
 
-    def load_snapshot(self, body: Any, received_at: float | None) -> None:
-        """Nahrá úplný stav z REST odpovede. Odložené správy treba potom spracovať cez drain()."""
+    def load_snapshot(self, body: Any, received_at: float | None) -> UpdateResult:
+        """Nahrá úplný stav z REST odpovede. Odložené správy treba potom spracovať cez drain().
+
+        Stav sa nikdy nevráti pod poslednú aplikovanú verziu ani pod verziu neplatnej aktualizácie.
+        Zdravý stav ignoruje aj rovnakú verziu; stale stav môže opraviť rovnaká, ale čerstvá snímka.
+        """
         patches = body.get("patches") if isinstance(body, dict) else None
         if not isinstance(patches, list) or len(patches) != 1 or not isinstance(patches[0], dict):
             # V zázname je vždy práve jedna položka s úplným stavom; iný tvar nevieme vyložiť.
@@ -54,8 +59,15 @@ class VersionedStream:
         version, value = patches[0].get("version"), patches[0].get("value")
         if not _is_version(version) or not isinstance(value, dict):
             raise ValueError(f"{self.name}: snapshot bez celočíselnej version alebo objektu value")
+        floor = self.version
+        if self._min_snapshot_version is not None and (floor is None or self._min_snapshot_version > floor):
+            floor = self._min_snapshot_version
+        if floor is not None and (version < floor or (not self.stale and version == self.version)):
+            return UpdateResult(self.name, version, OUTDATED, f"snapshot v{version} nestačí na obnovu (minimum v{floor})")
         self.doc = copy.deepcopy(value)
         self.version, self.updated_at, self.stale_reason = version, received_at, None
+        self._min_snapshot_version = None
+        return UpdateResult(self.name, version, SNAPSHOT)
 
     def drain(self) -> Iterator[UpdateResult]:
         """Po snapshote postupne spracuje odložené správy (staršie zahodí, novšie aplikuje)."""
@@ -66,6 +78,8 @@ class VersionedStream:
 
     def offer(self, version: Any, patch: Any, received_at: float | None) -> UpdateResult:
         if not _is_version(version) or not isinstance(patch, list):
+            if _is_version(version):
+                self._min_snapshot_version = max(version, self._min_snapshot_version if self._min_snapshot_version is not None else version)
             self.invalidate(f"neplatná správa {self.name} (version={version!r}, patch {type(patch).__name__})")
             return UpdateResult(self.name, version if _is_version(version) else None, INVALID, self.stale_reason)
         if self.version is not None and version <= self.version:
@@ -83,6 +97,7 @@ class VersionedStream:
         try:
             self.doc = apply_patch(self.doc, patch)
         except PatchError as e:
+            self._min_snapshot_version = max(version, self._min_snapshot_version if self._min_snapshot_version is not None else version)
             self.invalidate(f"patch {self.name} v{version} sa nedá aplikovať: {e}")
             return UpdateResult(self.name, version, INVALID, self.stale_reason)
         self.version, self.updated_at = version, received_at

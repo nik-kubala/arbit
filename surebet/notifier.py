@@ -105,7 +105,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
             else:
                 mins = secs // 60
                 age = f" <i>(kurz starý {mins} min{' ⚠️' if mins >= 15 else ''})</i>"
-        name = "Tipsport" if leg.bookmaker == "TipsportCZ" else leg.bookmaker   # kurzy .cz = .sk (overené)
+        name = "Tipsport" if leg.bookmaker in ("TipsportCZ", "TipsportSK") else leg.bookmaker   # .cz = .sk (overené)
         lines += [
             f"<b>{e(name)}:</b>{age}",
             f"▪️ {_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away)} → {leg.price}",

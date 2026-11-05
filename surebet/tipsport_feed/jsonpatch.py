@@ -1,8 +1,9 @@
-"""JSON Pointer (RFC 6901) a JSON Patch (RFC 6902): operácie add, remove, replace, move.
+"""JSON Pointer (RFC 6901) a JSON Patch (RFC 6902): operácie add, remove, replace, move, copy.
 
 Tipsport posiela v udalostiach LE/LMEG patch nad JSON stromom snapshotu. Číselné segmenty
-cesty sú pozície v poli (menia sa pri add/remove/move), nie identifikátory zápasov či kurzov.
-Operácie copy a test sa v zázname nevyskytli – zámerne sa odmietnu, nehádame ich použitie.
+cesty sú pozície v poli (menia sa pri add/remove/move/copy), nie identifikátory zápasov či kurzov.
+copy sa v zázname z HAR nevyskytol, prišiel až v živom prúde (LE v16235, LMEG v16585, 5. 11. 2026).
+Operácia test sa nevyskytla – zámerne sa odmietne, nehádame jej použitie.
 """
 from __future__ import annotations
 
@@ -106,6 +107,20 @@ def _value(op: dict) -> Any:
     return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
 
 
+def _get(doc: Any, tokens: list[str]) -> Any:
+    """Hodnota na ceste (zdroj pre copy); chýbajúci kľúč alebo index je chyba."""
+    if not tokens:
+        return doc
+    parent, key = _parent(doc, tokens), tokens[-1]
+    if isinstance(parent, dict):
+        if key not in parent:
+            raise PatchError(f"kľúč {key!r} neexistuje")
+        return parent[key]
+    if isinstance(parent, list):
+        return parent[_index(key, len(parent), insert=False)]
+    raise PatchError("zdroj nie je objekt ani pole")
+
+
 def apply_patch(doc: Any, ops: Any) -> Any:
     """Aplikuje operácie postupne na `doc` (mení ho na mieste) a vráti výsledný dokument.
 
@@ -132,6 +147,9 @@ def apply_patch(doc: Any, ops: Any) -> Any:
                     raise PatchError("nemožno presunúť hodnotu do vlastného potomka")
                 if src != path:
                     doc = _add(doc, path, _remove(doc, src))
+            elif kind == "copy":
+                src = parse_pointer(op.get("from"))
+                doc = _add(doc, path, copy.deepcopy(_get(doc, src)))
             else:
                 raise PatchError(f"nepodporovaná operácia {kind!r}")
         except PatchError as e:

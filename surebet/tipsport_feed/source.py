@@ -1,18 +1,20 @@
-"""Zdroje dát pre TipsportFeed: rozhranie pre budúci oprávnený live zdroj a offline záznam.
+"""Zdroje dát pre TipsportFeed: rozhranie zdroja, offline záznam a generický živý cyklus follow().
 
 Parser nevie nič o sieti. Zdroj dodá REST snapshoty a udalosti v poradí prijatia; TipsportFeed
-z nich drží stav. Tento modul neobsahuje prihlasovanie, prehliadač ani obchádzanie ochrany.
+z nich drží stav. Živý zdroj z Chrome rozšírenia je v receiver.py.
 """
 from __future__ import annotations
 
 import json
 import re
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Protocol
+from typing import Any, Callable, Iterable, Iterator, Protocol
 
 from .feed import TipsportFeed
-from .models import FeedMessage, FeedSnapshot, OddsChange, SnapshotBundle, UpdateResult
+from .models import (FeedMessage, FeedSnapshot, OddsChange, SnapshotBundle, SnapshotMessage, TransportEvent,
+                     UpdateResult)
 
 # Očistený záznam z 5. 11. 2026; je v balíku, aby ho nasadila aj aktualizácia z panela (UPDATE_ALLOWED_TOP).
 RECORDED_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -22,20 +24,21 @@ _EVENT_FRAME = re.compile(r"42(?:/([^,]*),)?(\d*)(\[.*)\Z", re.S)
 
 
 class TipsportFeedSource(Protocol):
-    """Rozhranie zdroja dát. Budúci live zdroj musí byť oprávnený (licencovaný feed, partner API…).
+    """Rozhranie zdroja dát. Zdroj nesmie automatizovať prihlásenie ani obchádzať ochranu stránky.
 
     Zmluva:
     - snapshots(): aktuálne úplné REST stavy entít a kurzov (+ voliteľne katalóg trhov) s časom prijatia.
-      Volá sa na začiatku a znova vždy, keď TipsportFeed.needs_resync (medzera vo verziách, chyba patchu).
-    - messages(): udalosti v poradí prijatia s časom prijatia. Socket.IO zdroj dekóduje rámce cez
-      parse_socketio_frame(). Správy prijaté počas sťahovania snapshotu netreba zahadzovať – feed si
-      ich odloží a po snapshote doplní podľa verzie.
-    - Zdroj rieši pripojenie, limity požiadaviek a odpojenie; parser nikdy nesieťuje.
+      Offline záznam ich má vždy; živý zdroj vráti posledné zachytené (LookupError, ak ešte nie sú).
+    - messages(): položky v poradí prijatia s časom prijatia – FeedMessage (LE/LMEG…), pri živom zdroji
+      aj SnapshotMessage (stránka stiahla nový snapshot, napr. po obnovení) a TransportEvent (stav
+      spojenia). Socket.IO rámce dekóduje parse_socketio_frame(). Správy pred snapshotom netreba
+      zahadzovať – feed si ich odloží a po snapshote doplní podľa verzie.
+    - Pri needs_resync živý zdroj čaká na nový snapshot zo stránky; parser nikdy nesieťuje.
     """
 
     def snapshots(self) -> SnapshotBundle: ...
 
-    def messages(self) -> Iterable[FeedMessage]: ...
+    def messages(self) -> Iterable[FeedMessage | SnapshotMessage | TransportEvent]: ...
 
 
 def parse_socketio_frame(frame: str, received_at: float | None = None) -> FeedMessage | None:
@@ -104,5 +107,24 @@ def replay(source: TipsportFeedSource, feed: TipsportFeed | None = None) -> Repl
     """Nahrá snapshoty a prehrá všetky správy zdroja (bez resyncu – záznam nový snapshot nemá)."""
     feed = feed or TipsportFeed()
     feed.load(source.snapshots())
-    results = [feed.handle(m) for m in source.messages()]
+    results = [r for m in source.messages() for r in feed.ingest(m)]
     return ReplayReport(feed, results, feed.snapshot())
+
+
+def follow(source: TipsportFeedSource, feed: TipsportFeed,
+           on_item: Callable[[Any, list[UpdateResult]], None] | None = None,
+           lock: AbstractContextManager | None = None,
+           accept_item: Callable[[Any], bool] | None = None) -> None:
+    """Priebežne spracúva messages() živého zdroja, kým sa prúd neskončí.
+
+    Živý zdroj posiela v prúde aj SnapshotMessage (stránka stiahla nový snapshot) a TransportEvent
+    (stav spojenia); feed spracuje prvé dva typy, on_item dostane všetko aj s výsledkami.
+    accept_item môže pod tým istým zámkom odmietnuť položku starého transportu ešte pred parserom.
+    """
+    for item in source.messages():
+        with lock or nullcontext():
+            if accept_item is not None and not accept_item(item):
+                continue
+            results = [] if isinstance(item, TransportEvent) else feed.ingest(item)
+            if on_item is not None:
+                on_item(item, results)

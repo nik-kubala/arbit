@@ -1,129 +1,100 @@
-# Tipsport LIVE – offline parser
+# Tipsport.sk LIVE – parser a živý feed
 
-Rekonštruuje stav live kurzov Tipsport.sk z REST snapshotov a Socket.IO udalostí `LE` a `LMEG`.
-Nesieťuje, nepotrebuje Playwright ani prihlásenie. Do scannera (`main.build_providers()`) zatiaľ
-zapojený nie je, lebo chýba oprávnený živý zdroj.
+Rekonštruuje stav live kurzov Tipsport.sk z REST snapshotov a Socket.IO udalostí `LE` (zápasy) a
+`LMEG` (kurzy) s verzionovanými JSON Patch zmenami. Dáta prichádzajú dvoma cestami:
 
-## Spustenie
+- **offline:** zachytené záznamy v `fixtures/` (testy, analýza),
+- **živo:** Chrome rozšírenie číta otvorenú kartu Tipsportu v bežnom Chrome a posiela dáta lokálnemu
+  receiveru. Receiver ich spracuje rovnakým parserom a sprístupní scanneru len potvrdene aktuálne kurzy.
+
+Dokumentácia: [architektúra a protokol](../../docs/tipsport-live-feed.md) ·
+[zistenia](../../docs/tipsport-observations.md) · [známe problémy](../../docs/tipsport-known-issues.md).
+
+## Čo je overené
+
+| Oblasť | Overenie |
+|---|---|
+| Parser, verzie, JSON Patch (vrátane `copy`), resync | offline testy + prehratie záznamov |
+| Receiver: stav, kontinuita, bezpečnosť HTTP, provider | `tests_live.py` (simulované rozšírenie) + výrez skutočného živého prúdu |
+| Rozšírenie end-to-end (12 scenárov) | `e2e.py` v Chrome for Testing proti napodobenine, bez Tipsportu; aj odhlásenie namespace a nepodporovaná binárna udalosť |
+| Skutočný Tipsport v bežnom Chrome 156 | snapshoty a aktualizácie aj s rozšírením 0.1.2; F5, zatvorenie karty, strata verzií + resync, reštart receivera, vizuálna zhoda kurzov s 0.1.0 (5. 11. 2026) |
+| Neoverené na Tipsporte | sieťový výpadok WebSocketu, auto-resync, konkrétne SPA odhlásenie namespace a binárna udalosť – pozri known-issues |
+
+## Spustenie na Macu (bežný Google Chrome)
+
+**1. Receiver** (v koreni projektu, nechaj bežať v samostatnom okne Terminálu):
 
 ```bash
-python -m surebet.tipsport_feed.tests   # testy parsera (spúšťa ich aj python -m surebet.tests)
-python -m surebet.tipsport_feed         # prehrá fixtures/updates_tezt.jsonl a vypíše súhrn
-python -m surebet.tipsport_feed --updates updates_asi_separate_session.jsonl   # iná relácia: všetko „outdated“
+cd ~/Projekty/surebet-scanner
+source venv/bin/activate
+python -m surebet.tipsport_feed.receiver
 ```
 
-Exit kód 1 znamená, že stav nie je platný (medzera vo verziách alebo chyba patchu).
+Stav: http://127.0.0.1:8765/ · kurzy naživo: http://127.0.0.1:8765/odds · JSON: `/status`, `/snapshot`.
 
-## Tok dát
+**2. Rozšírenie** (raz):
 
-```mermaid
-flowchart LR
-    SRC[TipsportFeedSource] -->|SnapshotBundle| FEED[TipsportFeed]
-    SRC -->|FeedMessage LE / LMEG| FEED
-    FEED --> LE[VersionedStream LE]
-    FEED --> LMEG[VersionedStream LMEG]
-    LE -->|JSON Patch| IDX[index podľa ID]
-    LMEG -->|JSON Patch| IDX
-    IDX --> SNAP[FeedSnapshot]
-    IDX --> CHG[OddsChange]
+1. V Chrome otvor `chrome://extensions` a vpravo hore zapni **Režim pre vývojárov**.
+2. **Načítať rozbalené** → vyber priečinok `surebet/tipsport_feed/chrome_extension` v projekte.
+3. Pri rozšírení „Surebet – Tipsport LIVE“ si skopíruj **ID** (32 písmen). Odporúčané: receiver spúšťaj
+   s `--extension-id TO_ID`, potom prijme dáta len z tohto rozšírenia.
+4. Po zmene kódu rozšírenia klikni pri ňom na šípku **obnovenia**.
+
+**3. Tipsport:** otvor https://www.tipsport.sk/live a obnov stránku cez **Cmd+R** (alebo F5).
+Lištu „…začal ladiť tento prehliadač“ nezatváraj. Kartu nechaj otvorenú, ideálne samostatnú
+(nie tú, kde vypĺňaš tiket).
+
+**4. Kontrola:** http://127.0.0.1:8765/odds má zelený pruh **CONNECTED** a kurzy sa pri zmene žlto
+zvýraznia. Na http://127.0.0.1:8765/status musí byť `usable: true`, `streams.LE.stale: false` aj
+`streams.LMEG.stale: false`. Sleduj rast `updates_received` a verzií oboch streamov; `socket.data_age`
+je vek posledného rámca zo stránky, nie vek poslednej zmeny ceny.
+Pri **STALE** obnov kartu Tipsportu cez Cmd+R alebo v popupe rozšírenia **Obnoviť kartu**.
+Pri **DISCONNECTED** skontroluj, či je karta otvorená a lišta ladenia nezrušená.
+
+**5. Scanner** (na tom istom Macu) – do `.env`:
+
 ```
+TIPSPORT_SK_LIVE=1
+TIPSPORT_SK_LIVE_URL=http://127.0.0.1:8765
+```
+
+Scanner použije Tipsport SK kurzy len pri stave CONNECTED (`python -m surebet.main`; LIVE musí byť
+zapnuté, `LIVE_ENABLED=1`). Server s Linuxom sa na receiver Macu nepripojí (len 127.0.0.1).
+
+Mapujú sa iba hlavné winner trhy (`h2h`, `h2h_regtime`). Ostatné kurzy ostávajú v parseri a na `/odds`,
+ale nepoužívajú sa na arbitráž, kým nie sú potvrdené pravidlá ich vyhodnotenia.
+
+## Príkazy pre vývoj
+
+```bash
+python -m surebet.tests                          # všetky testy (aj tipsport_feed.tests a tests_live)
+python -m surebet.tipsport_feed                  # offline prehratie fixtures/updates_tezt.jsonl
+python -m surebet.tipsport_feed.receiver --record /tmp/tipsport-capture.jsonl   # živý záznam na analýzu
+python -m surebet.tipsport_feed.e2e              # E2E rozšírenia proti napodobenine (Chrome for Testing)
+python -m surebet.tipsport_feed.devmock          # samotná napodobenina na http://127.0.0.1:8790/live
+```
+
+E2E potrebuje Chrome for Testing (bežný Chrome nevie `--load-extension`). Ak chýba:
+`npx @puppeteer/browsers install chrome@stable` alebo `--chrome CESTA`. Proti skutočnému Tipsportu sa
+nespúšťa žiadny automatizovaný prehliadač.
+
+## Moduly
 
 | Modul | Úloha |
 |---|---|
-| `jsonpatch.py` | JSON Pointer a JSON Patch: `add`, `remove`, `replace`, `move` |
-| `stream.py` | verzia, medzery, stale stav, odkladanie správ pred snapshotom |
-| `feed.py` | spojenie LE a LMEG cez ID, normalizácia, zmeny kurzov, katalóg názvov trhov |
-| `models.py` | normalizované dataclasses a správy |
-| `source.py` | rozhranie zdroja, offline záznam, dekódovanie Socket.IO rámcov, `replay()` |
+| `jsonpatch.py` | JSON Pointer a JSON Patch: `add`, `remove`, `replace`, `move`, `copy` |
+| `stream.py` | verzia, medzery, stale stav, odkladanie správ pred snapshotom, ignorovanie starších snapshotov |
+| `feed.py` | spojenie LE a LMEG cez ID, normalizácia, zmeny kurzov, katalóg názvov trhov, `ingest()` |
+| `models.py` | normalizované dataclasses, `FeedMessage`, `SnapshotMessage`, `TransportEvent` |
+| `source.py` | rozhranie `TipsportFeedSource`, `follow()`, `replay()`, `parse_socketio_frame()`, offline záznam |
+| `receiver.py` | živý zdroj z rozšírenia (`ExtensionFeedSource`), stav, HTTP server, CLI |
+| `chrome_extension/` | MV3 rozšírenie (iba čítanie, `chrome.debugger` + CDP Network) |
+| `devmock.py`, `e2e.py` | napodobenina Tipsportu a E2E test rozšírenia |
+| `../providers/tipsport_sk_live.py` | LIVE provider scannera (`TIPSPORT_SK_LIVE=1`) |
 
-## Pozorovaný protokol (záznam `tezt`, 5. 11. 2026)
+## Rozhranie zdroja
 
-- REST snapshot má tvar `{"patches": [{"version": V, "value": {...}}]}` s jednou položkou.
-  Entity: `superSports`, `sports`, `competitions`, `matches` vo verzii 10365. Kurzy: `matchEventGroups`
-  vo verzii 10655.
-- WebSocket rámce sú `42/LEIsk,["LE",{"version","patch"}]` a `42/LMEGIsk,["LMEG",{...}]`.
-  JSONL vo fixtures obsahuje presne tieto payloady a čas prijatia. Zhodu sme overili voči HAR.
-- Verzie každého streamu idú súvisle po 1: LE 10366–10398 (33 správ), LMEG 10656–10687 (32 správ).
-- Operácie: LMEG 2036 (`replace` 1012, `add` 516, `remove` 505, `move` 3), LE 206 (`replace` 190,
-  `remove` 8, `add` 6, `move` 2). Spolu 2242. Údaj 2036 z architektúrneho zhrnutia zodpovedá iba LMEG.
-- Cesty obsahujú pozície v poliach. Server bunky recykluje (`replace …/info/oppId` a `eventId`
-  85-krát) a mení aj `id` zápasu na pozícii (`replace /matches/91/id`, LE v10389). Identitu preto
-  berieme len z hodnôt: `matches[].id` = `matchEventGroups[].matchId`, trh = `eventId`, príležitosť = `oppId`.
-- `{}` je prázdna bunka a `{"otherLabel": "+ĎALŠIE"}` je odkaz. `remove …/cells/N/info` bunku vyprázdni.
-- LE a LMEG prichádzajú nezávisle, takže poradie zápasov sa medzi nimi dočasne líši. Kurzy k zápasu,
-  ktorý LE ešte nemá, sú vo `FeedSnapshot.orphan_markets`.
-- Klient sa pripája na namespace (`40/LEIsk`) súčasne s REST požiadavkami. Správy, ktoré prídu pred
-  snapshotom, preto feed odloží a po snapshote ich doplní podľa verzie.
-
-## Kontrola verzií
-
-| Status | Kedy | Účinok |
-|---|---|---|
-| `snapshot` | načítaný REST snapshot | nový stav, pri opakovanom načítaní aj `changes` oproti predošlému |
-| `applied` | verzia = aktuálna + 1 | patch aplikovaný, `changes` obsahuje zmeny kurzov |
-| `outdated` | verzia ≤ aktuálna | ignorované (duplicita alebo iná, staršia relácia) |
-| `gap` | verzia > aktuálna + 1 | stream stale, správa odložená, záznam v `gaps` |
-| `buffered` | stream nemá snapshot alebo je stale | odložené pre `drain()` po novom snapshote |
-| `invalid` | chyba patchu, chýbajúce pole alebo zlý tvar správy | stream stale |
-| `ignored` | iná udalosť (`LEDC`, `LM`…) | bez zmeny |
-
-Keď je stream stale, ostáva viditeľný posledný platný stav, ale všetky príležitosti majú
-`available=False`. Nič sa nedopočítava. Obnoví ho iba nový snapshot.
-
-## Normalizovaný model
-
-- `TipsportMatch`: id, názov, súťaž, šport, začiatok, skóre (`scoreOffer`), stav (`statusOffer`),
-  `not_started`, `ended`, `url`, trhy.
-- `TipsportMarket`: `event_id`, `event_group_id` (typ trhu), `name` z katalógu `event-groups/matches`,
-  `label` a `long_label` (napr. `1.s`, `Víťaz 1. setu`).
-- `TipsportSelection`: `opp_id`, `label`, `name`, `odd`, `betting_enabled`, `available`, `odd_change`
-  (`UP`/`DOWN`), `updated_at` a `version` poslednej zmeny kurzu alebo dostupnosti.
-- `OddsChange`: `added`, `changed` alebo `removed` so starou a novou hodnotou, verziou a časom prijatia.
-  Udalosti idú v chronologickom poradí.
-
-Časy sú unix sekundy podľa hodín klienta. Server čas zmeny neposiela. Časy snapshotov vo fixtures
-(`snapshot_times.json`) sú `startedDateTime + time` príslušnej požiadavky z HAR.
-
-## Neisté časti protokolu (nevymýšľame ich)
-
-- **`patches[]` s viac ako jednou položkou** sa nevyskytol. Snapshot v takom tvare sa odmietne (`ValueError`).
-- **Reset verzií** (napr. reštart servera) sa nevyskytol. Staršie verzie sa ignorujú ako `outdated`.
-  Ak stream dlho nenapreduje, živý zdroj má urobiť resync.
-- **`dateClosed`** sa pri live rovná začiatku zápasu, hoci sa na zápas ešte dá staviť. Nepoužíva sa
-  preto na dostupnosť a ostáva len ako surová hodnota.
-- **`oddChange.id`** má neznámy význam, používa sa len `direction`.
-- **`expectedOppCount`** v katalógu nesedí (2 pri trojcestnom `WINNER_3W_2W_2W_3U`), preto sa nepoužíva.
-  Zhoda `id` skupiny katalógu so `superSportId` je pozorovaná, nie zdokumentovaná.
-- **Nenormalizované polia:** `score.labelHome`/`labelAway`, `redCardCounts`, `icons`, `tracker`,
-  `streamType`, `countEventTables`, `tipbank`, `voiceChannel`.
-- **`LEDC`** (`entityAddedOrRemoved`, `filterDataChanged`) prišlo hneď po LE správach, ktoré pridávali
-  alebo odoberali zápasy. Jeho účel pre klienta nie je potvrdený, preto sa ignoruje.
-- **`LM`** (detail zápasu `/rest/offer/v3/live/matches/{id}/patches`, namespace `LMJPID<id>sk`),
-  `LSCBE` a `JOIN_ROOM` vo fixtures nie sú, preto nie sú podporované.
-- **Prípona namespace** `Isk` má neznámy význam. Smeruje sa podľa názvu udalosti, nie podľa namespace.
-- **Binárne Socket.IO udalosti** a udalosti s viacerými argumentmi sa nevyskytli. Dekóder ich odmietne
-  a feed označí takú LE/LMEG správu ako `invalid`.
-- **Rozsah:** potvrdená je len sekcia LIVE / IN_PLAY. Prematch ponuka môže mať inú schému.
-
-## Rozhranie pre budúci oprávnený live zdroj
-
-`TipsportFeedSource` (`source.py`) oddeľuje transport od stavu:
-
-- `snapshots() -> SnapshotBundle`: aktuálne REST telá entít a kurzov, voliteľne katalóg, s časom prijatia.
-- `messages() -> Iterable[FeedMessage]`: udalosti v poradí prijatia. Socket.IO rámce dekóduje
-  `parse_socketio_frame()`.
-
-```python
-feed = TipsportFeed()
-feed.load(source.snapshots())
-for message in source.messages():
-    result = feed.handle(message)          # result.changes: OddsChange
-    if feed.needs_resync:                  # medzera alebo chyba: nový snapshot (s odstupom, nie v slučke)
-        feed.load(source.snapshots())
-```
-
-Podmienky pre živý zdroj: musí mať oprávnený prístup (licencovaný feed alebo partnerské API).
-Nesmie automatizovať prihlasovanie, obchádzať anti-bot ochranu, CAPTCHA ani geoblokáciu a nesmie
-opakovať zablokované požiadavky. Limity požiadaviek a počet spojení rieši zdroj, parser nikdy nesieťuje.
-`RecordedTipsportSource` je offline implementácia toho istého rozhrania nad `fixtures/` v tomto adresári
-(`RECORDED_DIR`). Fixtures sú v balíku zámerne: aktualizácia z panela zapisuje len cesty z `UPDATE_ALLOWED_TOP`.
+`TipsportFeedSource` (`source.py`) oddeľuje transport od stavu: `snapshots()` vráti REST stavy,
+`messages()` udalosti v poradí prijatia. Živý zdroj v prúde posiela aj `SnapshotMessage` (stránka
+stiahla nový snapshot) a `TransportEvent` (stav spojenia). `follow(source, feed)` ich spracuje.
+Oprávnený zdroj (oficiálne alebo partnerské API) sa dá napojiť tým istým rozhraním bez zmeny parsera.

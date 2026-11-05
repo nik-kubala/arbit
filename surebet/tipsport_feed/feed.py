@@ -10,11 +10,11 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
-from .models import (FeedMessage, FeedSnapshot, OddsChange, SnapshotBundle, TipsportMarket, TipsportMatch,
-                     TipsportSelection, UpdateResult)
-from .stream import APPLIED, INVALID, VersionedStream
+from .models import (FeedMessage, FeedSnapshot, OddsChange, SnapshotBundle, SnapshotMessage, TipsportMarket,
+                     TipsportMatch, TipsportSelection, UpdateResult)
+from .stream import APPLIED, INVALID, SNAPSHOT, VersionedStream
 
-SNAPSHOT, IGNORED = "snapshot", "ignored"
+IGNORED = "ignored"
 
 
 class MarketCatalog:
@@ -105,6 +105,29 @@ class TipsportFeed:
         """Nahrá (aj opakovane pri resyncu) snapshot kurzov; zmeny oproti predošlému stavu sú v changes."""
         return self._load(self.odds, body, received_at)
 
+    def invalidate(self, reason: str) -> None:
+        """Zneplatní celý stav (napr. stratené správy v transporte); obnoví ho len nový snapshot."""
+        self.entities.invalidate(reason)
+        self.odds.invalidate(reason)
+
+    def ingest(self, item: FeedMessage | SnapshotMessage) -> list[UpdateResult]:
+        """Spracuje udalosť alebo snapshot zachytený uprostred prúdu (napr. po obnovení stránky)."""
+        if isinstance(item, FeedMessage):
+            return [self.handle(item)]
+        if item.kind == "catalog":
+            try:
+                self.catalog = MarketCatalog.from_response(item.body)
+            except (KeyError, TypeError, AttributeError) as e:
+                return [UpdateResult(None, None, INVALID, f"neočakávaná štruktúra katalógu trhov: {e!r}")]
+            return [UpdateResult(None, None, SNAPSHOT, "katalóg trhov")]
+        stream = {"entities": self.entities, "odds": self.odds}.get(item.kind)
+        if stream is None:
+            return [UpdateResult(None, None, IGNORED, f"snapshot {item.kind!r} parser nespracúva")]
+        try:
+            return self._load(stream, item.body, item.received_at)
+        except ValueError as e:              # neznámy tvar REST odpovede; WS-potvrdený stav ostáva platný
+            return [UpdateResult(stream.name, None, INVALID, str(e))]
+
     def handle(self, message: FeedMessage) -> UpdateResult:
         stream = self._streams.get(message.event)
         if stream is None:
@@ -113,8 +136,10 @@ class TipsportFeed:
         return self._reindex(stream, stream.offer(payload.get("version"), payload.get("patch"), message.received_at))
 
     def _load(self, stream: VersionedStream, body: dict, received_at: float | None) -> list[UpdateResult]:
-        stream.load_snapshot(body, received_at)
-        results = [self._reindex(stream, UpdateResult(stream.name, stream.version, SNAPSHOT))]
+        loaded = stream.load_snapshot(body, received_at)
+        if loaded.status != SNAPSHOT:
+            return [loaded]
+        results = [self._reindex(stream, loaded)]
         results += [self._reindex(stream, r) for r in stream.drain()]
         return results
 
@@ -189,7 +214,8 @@ class TipsportFeed:
         return changes
 
     def snapshot(self) -> FeedSnapshot:
-        stale = self.odds.stale
+        # Celý stav naraz: chyba ktoréhokoľvek streamu znamená, že kurzy nie sú potvrdené ako aktuálne.
+        stale = self.needs_resync
         by_match: dict[int, list[TipsportMarket]] = {}
         for market in self._markets.values():
             if stale:

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Surebet – Tipsport LIVE (iba čítanie)",
+  "description": "Číta LIVE kurzy z otvorenej karty Tipsport.sk cez chrome.debugger a posiela ich len lokálnemu receiveru na 127.0.0.1. Nemení požiadavky, neprihlasuje, nestavia.",
+  "version": "0.1.2",
+  "minimum_chrome_version": "118",
+  "permissions": ["debugger", "storage", "alarms"],
+  "host_permissions": ["https://www.tipsport.sk/*", "http://127.0.0.1/*", "http://localhost/*"],
+  "background": {"service_worker": "background.js", "type": "module"},
+  "action": {"default_title": "Surebet – Tipsport LIVE", "default_popup": "popup.html"}
+}

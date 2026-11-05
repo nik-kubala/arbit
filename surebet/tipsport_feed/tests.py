@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 from .feed import TipsportFeed
 from .jsonpatch import PatchError, apply_patch
-from .models import FeedMessage
+from .models import FeedMessage, SnapshotMessage
 from .source import RECORDED_DIR as FIXTURES
 from .source import RecordedTipsportSource, parse_socketio_frame, replay
 from .stream import VersionedStream
@@ -53,13 +53,23 @@ def _test_json_patch() -> None:
     apply_patch(doc, [{"op": "move", "from": "/a/3", "path": "/a/0"},
                       {"op": "move", "from": "/o/x", "path": "/o/y"}])
     assert doc == {"a": ["m1", "m0", "m2", "m3"], "o": {"y": 1}}, doc
-    # Chyby nesmú prejsť potichu: chýbajúci cieľ, index mimo poľa, úvodná nula, nepodporovaná
-    # operácia (copy/test v zázname nie sú) a presun do vlastného potomka.
+    # copy (živý Tipsport, LE v16235 / LMEG v16585): hlboká kópia zo zdroja, cieľ ako pri add –
+    # kľúč objektu sa nastaví/prepíše, do poľa sa vkladá. Kópia nezdieľa objekt so zdrojom.
+    doc = {"m": [{"streamType": {"t": "VIDEO"}}, {}], "g": [{"label": "1.s"}, {"label": "x"}]}
+    apply_patch(doc, [{"op": "copy", "from": "/m/0/streamType", "path": "/m/1/streamType"},
+                      {"op": "copy", "from": "/g/0/label", "path": "/g/1/label"},
+                      {"op": "copy", "from": "/g/0", "path": "/g/1"}])
+    doc["m"][0]["streamType"]["t"] = "AUDIO"
+    assert doc == {"m": [{"streamType": {"t": "AUDIO"}}, {"streamType": {"t": "VIDEO"}}],
+                   "g": [{"label": "1.s"}, {"label": "1.s"}, {"label": "1.s"}]}, doc
+    # Chyby nesmú prejsť potichu: chýbajúci cieľ či zdroj, index mimo poľa, úvodná nula, nepodporovaná
+    # operácia (test sa nevyskytol) a presun do vlastného potomka.
     for ops in ([{"op": "replace", "path": "/missing", "value": 1}],
                 [{"op": "remove", "path": "/a/1"}],
                 [{"op": "add", "path": "/a/2", "value": 1}],
                 [{"op": "add", "path": "/a/01", "value": 1}],
-                [{"op": "copy", "from": "/a/0", "path": "/b"}],
+                [{"op": "copy", "from": "/missing", "path": "/b"}],
+                [{"op": "test", "path": "/a/0", "value": 1}],
                 [{"op": "move", "from": "/a", "path": "/a/0"}],
                 [{"op": "replace", "path": "a", "value": 1}]):
         assert _raises(PatchError, apply_patch, {"a": [1]}, ops), ops
@@ -93,6 +103,18 @@ def _test_versions() -> None:
     # Patch, ktorý sa nedá aplikovať, stav zneplatní.
     r = s.offer(10, [{"op": "replace", "path": "/missing", "value": 1}], 7.0)
     assert r.status == "invalid" and s.stale and "10" in s.stale_reason, (r, s.stale_reason)
+    # Oneskorený snapshot nesmie zmazať chybu novšej verzie ani v stale stave.
+    for version in (8, 9):
+        assert s.load_snapshot(_snapshot(version, {"n": -1}), 8.0).status == "outdated"
+        assert s.stale and s.version == 9 and s.doc == {"n": 9}
+    assert s.load_snapshot(_snapshot(10, {"n": 10}), 9.0).status == "snapshot"
+    assert not s.stale and s.doc == {"n": 10}
+    # Aj správa so známou verziou, ale nečitateľným patchom, stanoví minimum pre obnovu.
+    assert s.offer(12, "neplatný patch", 10.0).status == "invalid"
+    assert s.load_snapshot(_snapshot(11, {"n": 11}), 11.0).status == "outdated"
+    assert s.stale and s.version == 10
+    assert s.load_snapshot(_snapshot(12, {"n": 12}), 12.0).status == "snapshot"
+    assert not s.stale and s.doc == {"n": 12}
     # Neznámy tvar REST snapshotu (iný počet položiek v patches) sa odmietne, nehádame význam.
     assert _raises(ValueError, s.load_snapshot, {"patches": []}, None)
     assert _raises(ValueError, s.load_snapshot, {"patches": [{"version": 1, "value": {}}] * 2}, None)
@@ -208,6 +230,21 @@ def _test_gap_and_resync() -> None:
     assert sorted(map(key, results[0].changes)) == sorted(key(c) for c in full_changes if c.version == 10670)
     state = {s.opp_id: (s.odd, s.betting_enabled, s.available) for s in feed.snapshot().selections()}
     assert state == {s.opp_id: (s.odd, s.betting_enabled, s.available) for s in full.snapshot().selections()}
+    # Snapshot, ktorý nie je novší ako zdravý stav (pomalé getResponseBody v prehliadači), sa ignoruje –
+    # inak by stav cúvol a ďalšia udalosť by vyzerala ako medzera.
+    before = feed.snapshot()
+    assert [(r.stream, r.version, r.status) for r in feed.load_odds(bundle.odds, 1.0)] == [("LMEG", 10655, "outdated")]
+    assert feed.snapshot() == before
+    # Snapshot zachytený uprostred prúdu (obnovenie stránky) ide cez ingest() ako SnapshotMessage.
+    fresh_feed = TipsportFeed()
+    statuses = [r.status for item in (SnapshotMessage("catalog", bundle.catalog, 1.0), msgs[0],
+                                      SnapshotMessage("entities", bundle.entities, 2.0),
+                                      SnapshotMessage("odds", bundle.odds, 3.0)) for r in fresh_feed.ingest(item)]
+    assert statuses == ["snapshot", "buffered", "snapshot", "applied", "snapshot"], statuses
+    assert not fresh_feed.needs_resync and fresh_feed.snapshot().entities.version == 10366
+    # Neznámy tvar REST odpovede sa nahlási, ale zdravý stav potvrdený cez WebSocket nezhodí.
+    assert fresh_feed.ingest(SnapshotMessage("odds", {"patches": []}, 4.0))[0].status == "invalid"
+    assert not fresh_feed.needs_resync
 
 
 def _test_other_session_and_errors() -> None:
@@ -231,8 +268,12 @@ def _test_other_session_and_errors() -> None:
     r = feed.handle(FeedMessage("LMEG", {"version": 10656, "patch": [
         {"op": "replace", "path": "/matchEventGroups/0/eventGroups/0/cells/0/info", "value": {"odd": 2.0}}]}, 9.0))
     assert r.status == "invalid" and feed.snapshot().odds.stale and "oppId" in feed.snapshot().odds.stale_reason
-    # Správa bez verzie alebo patchu je neplatná.
+    # Správa bez verzie alebo patchu je neplatná. Neplatné entity zneplatnia celý stav:
+    # kurzy sú síce v poriadku, ale bez potvrdeného zápasu ich nesmie nikto považovať za aktuálne.
+    feed = TipsportFeed()
+    feed.load(src.snapshots())
     assert feed.handle(FeedMessage("LE", {"patch": []}, 9.0)).status == "invalid" and feed.snapshot().entities.stale
+    assert not feed.snapshot().odds.stale and not any(s.available for s in feed.snapshot().selections())
 
 
 def _test_socketio_frames() -> None:

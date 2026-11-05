@@ -128,20 +128,26 @@ def build_providers(demo: bool):
 
 
 def build_live_providers():
-    if not (config.LIVE_ENABLED and config.PULSESCORE_KEY):
+    if not config.LIVE_ENABLED:
         return []
+    providers = []
+    if config.TIPSPORT_SK_LIVE:
+        from .providers.tipsport_sk_live import TipsportSKLive
+        providers.append(TipsportSKLive(config.TIPSPORT_SK_LIVE_URL, config.LIVE_SPORTS))
+    if not config.PULSESCORE_KEY:
+        return providers
     try:
         import websocket  # noqa: F401 – WebSocket = čerstvé dáta každú sekundu
         from .providers.live_ws import Bet365LiveWS, BookLiveWS, TipsportLiveWS
         log.info("LIVE cez WebSocket")
-        return [TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS),
-                Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS)] + \
+        return providers + [TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS),
+                            Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS)] + \
             [BookLiveWS(config.PULSESCORE_KEY, b, config.LIVE_SPORTS) for b in config.LIVE_BOOKS]
     except ImportError:
         log.warning("Chýba balík websocket-client – LIVE ide cez pomalšie REST API")
         from .providers.live import Bet365Live, TipsportLive
-        return [TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS),
-                Bet365Live(config.PULSESCORE_KEY, config.LIVE_SPORTS)]
+        return providers + [TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS),
+                            Bet365Live(config.PULSESCORE_KEY, config.LIVE_SPORTS)]
 
 
 def live_loop(providers, notifier, sent) -> None:
@@ -333,7 +339,8 @@ _first_match_seen: dict[str, float] = {}
 
 def _live_filter(events: list) -> list:
     """LIVE ochrany: (1) po zmene skóre chvíľu nič neposielať – jedna stávkovka má ešte kurz spred gólu,
-    (2) kurz Tipsportu starší ako LIVE_TIPSPORT_MAX_AGE_SEC vyhodiť (Tipsport live mešká 10–25 s)."""
+    (2) kurz Tipsportu starší ako LIVE_TIPSPORT_MAX_AGE_SEC vyhodiť (Tipsport live mešká 10–25 s),
+    (3) kde je potvrdený kurz Tipsport SK priamo z prehliadača, oneskorený Tipsport CZ sa nepoužije."""
     now = time.time()
     out = []
     for ev in events:
@@ -348,6 +355,10 @@ def _live_filter(events: list) -> list:
                 _live_scores[key] = (ev.score, now)
             if now - _live_scores[key][1] < config.LIVE_GOAL_COOLDOWN_SEC:
                 continue
+        for outcomes in ev.markets.values():
+            for o, quotes in outcomes.items():
+                if any(q.bookmaker == "TipsportSK" for q in quotes):
+                    outcomes[o] = [q for q in quotes if q.bookmaker != "TipsportCZ"]
         if config.LIVE_TIPSPORT_MAX_AGE_SEC:
             for outcomes in ev.markets.values():
                 for o, quotes in outcomes.items():

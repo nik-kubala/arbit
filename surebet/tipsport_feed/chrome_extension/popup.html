@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <title>Surebet – Tipsport LIVE</title>
+  <style>
+    body { font: 13px system-ui, sans-serif; width: 340px; margin: 12px; }
+    h1 { font-size: 15px; margin: 0 0 8px; }
+    table { border-collapse: collapse; width: 100%; }
+    th { text-align: left; font-weight: 500; color: #555; padding: 2px 8px 2px 0; vertical-align: top; }
+    td { padding: 2px 0; word-break: break-word; }
+    .CONNECTED { color: #1a7f37; font-weight: 700; }
+    .STALE { color: #b26a00; font-weight: 700; }
+    .DISCONNECTED, .error { color: #c62828; font-weight: 700; }
+    label { display: block; margin: 6px 0; }
+    button { margin: 8px 6px 0 0; }
+    .note { color: #666; font-size: 12px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <h1>Tipsport LIVE → receiver</h1>
+  <table id="info"></table>
+  <label><input type="checkbox" id="enabled"> Sledovať kartu Tipsportu</label>
+  <label><input type="checkbox" id="autoResync"> Pri STALE obnoviť kartu automaticky (max. 1× za 90 s)</label>
+  <button id="watch">Sledovať aktívnu kartu</button>
+  <button id="reload">Obnoviť kartu (nový snapshot)</button>
+  <button id="open">Stav receivera</button>
+  <p class="note">Iba čítanie: dáta idú len na 127.0.0.1. Lištu „ladí tento prehliadač“ nezatváraj – zrušením
+    sa sledovanie vypne.</p>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

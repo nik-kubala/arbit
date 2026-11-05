@@ -52,6 +52,8 @@ SETTINGS = {
     "LIVE_GOAL_COOLDOWN_SEC": ("LIVE – pauza po zmene skóre (s)", "number"),
     "LIVE_CONFIRM_SEC": ("LIVE – surebet musí vydržať aspoň (s)", "number"),
     "LIVE_SPORTS": ("LIVE – športy", "text"),
+    "TIPSPORT_SK_LIVE": ("LIVE – Tipsport.sk z Chrome rozšírenia cez lokálny receiver (1 = áno, 0 = nie)", "number"),
+    "TIPSPORT_SK_LIVE_URL": ("LIVE – adresa Tipsport receivera (len tento počítač)", "text"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
     "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
     "BET365_INTERVAL_SEC": ("Bet365 hlavné kurzy – interval (s)", "number"),
@@ -255,7 +257,7 @@ def create_app() -> Flask:
         v = getattr(config, k, "")
         if k == "GITHUB_BRANCH":
             return "main"
-        if k == "LIVE_ENABLED":
+        if k in ("LIVE_ENABLED", "TIPSPORT_SK_LIVE"):
             return "1" if getattr(config, k, True) else "0"
         return ",".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
 

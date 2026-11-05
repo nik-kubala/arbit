@@ -5,7 +5,7 @@ Identita je vždy zo stabilných ID v hodnotách (matchId, eventId, oppId), nikd
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterator
 
@@ -17,6 +17,7 @@ class FeedMessage:
     payload: Any
     received_at: float | None = None
     namespace: str | None = None      # v zázname "LEIsk"/"LMEGIsk"; parser podľa neho nesmeruje
+    socket_id: str | None = None      # transportná identita; parser ju nemení ani nevyhodnocuje
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,22 @@ class SnapshotBundle:
     catalog: dict | None = None       # POST /rest/offer/v1/live/event-groups/matches (názvy trhov)
     entities_received_at: float | None = None
     odds_received_at: float | None = None
+
+
+@dataclass(frozen=True)
+class SnapshotMessage:
+    """REST snapshot zachytený uprostred prúdu udalostí (napr. po obnovení stránky v prehliadači)."""
+    kind: str                         # "entities" | "odds" | "catalog"
+    body: Any
+    received_at: float | None = None
+
+
+@dataclass(frozen=True)
+class TransportEvent:
+    """Stav transportu živého zdroja (spojenie, ping, karta…); parser ho nespracúva, len receiver."""
+    kind: str
+    received_at: float | None = None
+    detail: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
