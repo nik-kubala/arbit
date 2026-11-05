@@ -502,7 +502,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 <main id="main"></main><div id="toast"></div>
 <script>
 const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];
-let tab=location.hash.slice(1)||"prehlad",timer=null,lastStatus=null;
+let tab=location.hash.slice(1)||"prehlad",timer=null,lastStatus=null,gen=0;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function toast(t){const e=$("#toast");e.textContent=t;e.style.display="block";clearTimeout(e._t);e._t=setTimeout(()=>e.style.display="none",4500)}
@@ -527,8 +527,8 @@ function sbCard(sb,cur){const hi=sb.profit>10;
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
  <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div>
  <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?`${safeUrl(l.link)?" · ":""}<a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
-async function render(){clearInterval(timer);const m=$("#main");
- if(tab==="prehlad"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
+async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main");
+ if(tab==="prehlad"){const draw=async()=>{const j=await status();if(g!==gen||!j)return;const s=j.state||{};
    const src=[...(s.sources||[]),...((j.live||{}).sources||[])].map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");
    const L=j.live||{};
    m.innerHTML=`<div class="grid">
@@ -544,8 +544,8 @@ async function render(){clearInterval(timer);const m=$("#main");
    <button class="btn" onclick="tgChats()">Zistiť ID kanála</button></div>
    ${((j.live||{}).surebets||[]).length?`<h2>🔴 LIVE surebety</h2><div class="sb">${j.live.surebets.slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")}</div>`:""}
    <h2>Top surebety</h2><div class="sb">${(s.surebets||[]).slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
-  await draw();timer=setInterval(draw,10000)}
- if(tab==="surebety"){const draw=async()=>{const j=await status();if(!j)return;const s=j.state||{};
+  await draw();if(g===gen)timer=setInterval(draw,10000)}
+ if(tab==="surebety"){const draw=async()=>{const j=await status();if(g!==gen||!j)return;const s=j.state||{};
    const L=j.live||{};
    m.innerHTML=`${L.updated?`<div class="row" style="justify-content:space-between"><h2 style="margin:0">🔴 LIVE surebety (${L.surebets_count??0})</h2>
    <span class="meta">obnovené pred ${ago(L.updated)}</span></div><div class="sb" style="margin:12px 0 22px">
@@ -553,19 +553,19 @@ async function render(){clearInterval(timer);const m=$("#main");
    <div class="row" style="justify-content:space-between"><h2 style="margin:0">Prematch surebety (${s.surebets_count??0})</h2>
    <span class="meta">obnovené pred ${ago(s.updated)}</span></div><div class="sb" style="margin-top:12px">
    ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
-  await draw();timer=setInterval(draw,5000)}
- if(tab==="historia"){const j=await api("/api/history?limit=500");const rows=j.rows||[];
+  await draw();if(g===gen)timer=setInterval(draw,5000)}
+ if(tab==="historia"){const j=await api("/api/history?limit=500");if(g!==gen)return;const rows=j.rows||[];
   m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Odoslané notifikácie (${rows.length})</h2>
   <div class="row"><button class="btn" onclick="liveReport()">📊 Live analýza</button>
   <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div></div><pre id="lrep" style="white-space:pre-wrap;font-size:13px"></pre>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
   <td>${r.test?'<span class="pill">🧪 TEST</span> ':''}${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
   <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
- if(tab==="log"){const draw=async()=>{const j=await api("/api/log?n=300");const el=$("#logpre");const atEnd=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-30;
+ if(tab==="log"){const draw=async()=>{const j=await api("/api/log?n=300");if(g!==gen)return;const el=$("#logpre");const atEnd=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-30;
    m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Log scannera</h2><span class="meta">obnovuje sa každých 5 s</span></div>
    <pre id="logpre" style="margin-top:12px">${esc((j.lines||[]).join("\\n"))}</pre>`;const p=$("#logpre");if(atEnd)p.scrollTop=p.scrollHeight};
-  await draw();timer=setInterval(draw,5000)}
- if(tab==="nastavenia"){const j=await api("/api/settings");if(!j.settings)return;
+  await draw();if(g===gen)timer=setInterval(draw,5000)}
+ if(tab==="nastavenia"){const j=await api("/api/settings");if(g!==gen||!j.settings)return;
   const f=s=>{if(s.type==="providers"){const on=s.value.split(",").map(x=>x.trim());
      return `<label><span class="lbl">${esc(s.label)}</span><div class="chk">${j.providers.map(p=>`<label><input type="checkbox" data-prov value="${p}" ${on.includes(p)?"checked":""}>${p}</label>`).join("")}</div></label>`}
    if(s.type==="list")return `<label><span class="lbl">${esc(s.label)}</span><textarea data-k="${s.key}">${esc(s.value.split(",").map(x=>x.trim()).filter(Boolean).join("\\n"))}</textarea></label>`;
@@ -579,7 +579,7 @@ async function render(){clearInterval(timer);const m=$("#main");
   <div class="two">${j.secrets.map(s=>`<label><span class="lbl">${esc(s.label)} ${s.masked?`<span class="meta">(${esc(s.masked)})</span>`:'<span class="pill bad">nenastavené</span>'}</span>
   <input type="password" data-secret="${s.key}" autocomplete="off" placeholder="nová hodnota"></label>`).join("")}</div></div>
   <div class="row" style="margin-top:16px"><button class="btn primary" id="savebtn" onclick="save()">Uložiť a reštartovať scanner</button></div>`}
- if(tab==="aktualizacia"){const v=await api("/api/version");
+ if(tab==="aktualizacia"){const v=await api("/api/version");if(g!==gen)return;
   m.innerHTML=`<h2>Aktualizácia scannera</h2>
   <p class="meta">Aktuálna verzia: ${v.source?esc(v.source)+(v.commit?" · commit "+esc(v.commit.slice(0,7)):"")+" · pred "+ago(v.updated):"pôvodná inštalácia"}</p>
   <div class="card form"><b>Z GitHubu</b><p style="margin:0" class="meta">Stiahne najnovšiu verziu z repozitára (nastav repozitár a token v Nastaveniach).</p>
