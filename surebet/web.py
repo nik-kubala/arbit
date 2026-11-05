@@ -256,6 +256,17 @@ def create_app() -> Flask:
                     rows.append(json.loads(line))
                 except json.JSONDecodeError:
                     pass
+        # ako dlho tip po odoslaní platil (tips_tracking.jsonl) – priradiť podľa zápasu a času odoslania
+        from .tracker import load as load_tips
+        tips: dict[tuple, list] = {}
+        for t in load_tips("tips_tracking.jsonl"):
+            tips.setdefault((t.get("home"), t.get("away"), bool(t.get("live"))), []).append(t)
+        for r in rows:
+            cands = [t for t in tips.get((r.get("home"), r.get("away"), bool(r.get("live"))), [])
+                     if abs(t["sent_at"] - r.get("sent_at", 0)) < 15]
+            if cands:
+                t = min(cands, key=lambda t: abs(t["sent_at"] - r.get("sent_at", 0)))
+                r["life"], r["life_reason"], r["life_alive"] = t["life"], t["reason"], t.get("alive_end")
         return jsonify(rows=rows)
 
     @app.post("/api/service/<action>")
@@ -573,10 +584,10 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
   m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Odoslané notifikácie (${rows.length})</h2>
   <div class="row"><button class="btn primary" onclick="tipsReport()">⏱️ Ako dlho tipy platili</button>
   <a class="btn" href="/api/tips">⬇️ Dáta tipov</a><button class="btn" onclick="liveReport()">📊 Live analýza</button>
-  <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div></div><pre id="lrep" style="white-space:pre-wrap;font-size:13px"></pre>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th></tr>
+  <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div></div><pre id="lrep" style="white-space:pre-wrap;font-size:13px"></pre>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th><th>Vydržal</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
   <td>${r.test?'<span class="pill">🧪 TEST</span> ':''}${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
-  <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
+  <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td><td>${lifeCell(r)}</td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
  if(tab==="log"){const draw=async()=>{const j=await api("/api/log?n=300");if(g!==gen)return;const el=$("#logpre");const atEnd=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-30;
    m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Log scannera</h2><span class="meta">obnovuje sa každých 5 s</span></div>
    <pre id="logpre" style="margin-top:12px">${esc((j.lines||[]).join("\\n"))}</pre>`;const p=$("#logpre");if(atEnd)p.scrollTop=p.scrollHeight};
@@ -613,6 +624,9 @@ async function save(){const b=$("#savebtn");b.disabled=true;const settings={},se
  const prov=[...document.querySelectorAll("[data-prov]")].filter(e=>e.checked).map(e=>e.value);if(prov.length)settings.PROVIDERS=prov.join(",");
  document.querySelectorAll("[data-secret]").forEach(e=>{if(e.value.trim())secrets[e.dataset.secret]=e.value.trim()});
  const j=await post("/api/settings",{settings,secrets,restart:true});b.disabled=false;if(j.ok){toast("Uložené, scanner sa reštartuje.");svcPill(j.service);render()}}
+function dur(s){s=Math.round(s);return s<60?s+" s":s<3600?Math.floor(s/60)+" min "+String(s%60).padStart(2,"0")+" s":Math.floor(s/3600)+" h "+String(Math.floor(s%3600/60)).padStart(2,"0")+" min"}
+function lifeCell(r){if(r.life!=null)return `<b>${r.life_alive?"✅ ":"⏱️ "}${r.life_alive?"> ":""}${dur(r.life)}</b><div class="meta">${esc(r.life_reason)}</div>`;
+ const age=Date.now()/1000-(r.sent_at||0);return age<(r.live?900:6*3600)?'<span class="meta">sleduje sa…</span>':'<span class="meta">–</span>'}
 async function tipsReport(){const el=$("#lrep");el.textContent="Počítam…";const j=await api("/api/tips-report");el.textContent=(j&&j.text)||"Chyba"}
 async function liveReport(){const el=$("#lrep");el.textContent="Počítam…";const j=await api("/api/research-report");el.textContent=(j&&j.text)||"Chyba"}
 async function upload(){const f=$("#zip").files[0];if(!f)return toast("Vyber zip súbor");const b=$("#upbtn");b.disabled=true;
