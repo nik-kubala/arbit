@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging
 import time
+import os
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from datetime import datetime, timezone
 
 import requests
@@ -38,23 +40,43 @@ AH_MG = {"Asian Handicap", "Alternative Asian Handicap"}
 DC_MG, BTTS_MG, FT_MG = "Double Chance", "Both Teams to Score", "Full Time Result"
 
 
+# Partnerský vstupný odkaz. Možno ho prepísať cez BET365_AFFILIATE_URL v .env.
+# fbclid zámerne neukladáme – je to individuálny tracking identifikátor zdieľaného kliku.
+DEFAULT_AFFILIATE_URL = "https://www.365365104.com/?affiliate=365_00930468&utm_source=61833&utm_medium=affiliate&utm_campaign=365_00930468#/ME/X6500"
+
+
+def _affiliate_parts():
+    parts = urlsplit(os.getenv("BET365_AFFILIATE_URL", DEFAULT_AFFILIATE_URL))
+    if not parts.scheme or not parts.netloc:
+        raise ValueError("BET365_AFFILIATE_URL musí byť úplný http(s) URL")
+    return parts
+
+
+def _affiliate_url(path: str = "", query: dict | None = None, fragment: str = "") -> str:
+    base = _affiliate_parts()
+    params = dict(parse_qsl(base.query, keep_blank_values=True))
+    if query:
+        params.update({k: str(v) for k, v in query.items()})
+    return urlunsplit((base.scheme, base.netloc, path or base.path or "/", urlencode(params), fragment))
+
+
 def link(raw: dict) -> str | None:
-    """Odkaz na zápas na bet365.com (slug typu '/#/AC/B1/C1/D8/E202817290/F3/I1/')."""
+    """Partnerský odkaz na konkrétny zápas na novej doméne."""
     slug = raw.get("slug") or ""
     if slug.startswith("/#/"):
-        return f"https://www.bet365.com{slug}"
-    pd = raw.get("pd") or raw.get("PD") or ""          # hlavný výpis: "#AC#B13#C21181429#D8#E203857517#F8#I0#"
+        return _affiliate_url(fragment="/" + slug[3:])
+    pd = raw.get("pd") or raw.get("PD") or ""  # napr. '#AC#B13#C21181429#D8#E203857517#F8#I0#'
     if pd.startswith("#AC#"):
-        return "https://www.bet365.com/#/" + "/".join(x for x in pd.split("#") if x) + "/"
+        route = "/" + "/".join(x for x in pd.split("#") if x) + "/"
+        return _affiliate_url(fragment=route)
     return None
 
 
 def slip(fi, sel_id, od) -> str | None:
-    """Odkaz na tiket Bet365 s pridaným tipom (formát, ktorý používajú porovnávače kurzov):
-    https://www.bet365.com/dl/sportsbookredirect?bs=<FI>-<ID tipu>~<kurz zlomkom>&bet=1"""
+    """Partnerský odkaz na tiket s vybraným tipom."""
     if not fi or not sel_id or not od or "/" not in str(od):
         return None
-    return f"https://www.bet365.com/dl/sportsbookredirect?bs={fi}-{sel_id}~{od}&bet=1"
+    return _affiliate_url("/dl/sportsbookredirect", {"bs": f"{fi}-{sel_id}~{od}", "bet": "1"})
 
 
 def _start(bc: str) -> datetime:
