@@ -1,0 +1,109 @@
+"""Nastavenia – čítajú sa z premenných prostredia alebo zo súboru .env."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+
+def load_env(path: str = ".env") -> None:
+    p = Path(path)
+    if not p.exists():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
+
+
+load_env()
+
+def _list(name: str, default: str = "") -> list[str]:
+    return [s.strip() for s in os.getenv(name, default).split(",") if s.strip()]
+
+
+PROVIDERS = _list("PROVIDERS", "fortuna,oddspapi,pulsescore")
+FORTUNA_TOURNAMENTS = _list("FORTUNA_TOURNAMENTS")    # napr. ufo:tour:0x-0p1
+ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
+ODDSPAPI_TOURNAMENTS = [int(x) for x in _list("ODDSPAPI_TOURNAMENTS")]
+ODDSPAPI_BOOKMAKERS = _list("ODDSPAPI_BOOKMAKERS", "bet365")
+PULSESCORE_KEY = os.getenv("PULSESCORE_KEY", "")
+# Kam vedú odkazy na Tipsport (kurzy sú z .cz, vsádza sa na .sk) – https://www.tipsport.cz pre českú verziu
+TIPSPORT_LINK_DOMAIN = os.getenv("TIPSPORT_LINK_DOMAIN", "https://www.tipsport.sk")
+PULSESCORE_SPORTS = _list("PULSESCORE_SPORTS", "soccer,tennis,basketball,table-tennis")
+PULSESCORE_MAX_PAGES = int(os.getenv("PULSESCORE_MAX_PAGES", "4"))
+# Ligy (názvy z Tipsport.cz), pre ktoré sa sťahujú aj over/under a handicapy – 1 request na ligu
+PULSESCORE_DETAIL_LEAGUES = _list("PULSESCORE_DETAIL_LEAGUES",
+    "1. anglická liga,1. španělská liga,1. italská liga,1. německá liga,2. španělská liga,2. italská liga")
+# Ako často sa pýtať API s limitom (sekundy). Prepočet podľa limitu a počtu dní je v README.
+ODDSPAPI_INTERVAL_SEC = int(os.getenv("ODDSPAPI_INTERVAL_SEC", "3600"))     # 60 min
+PULSESCORE_INTERVAL_SEC = int(os.getenv("PULSESCORE_INTERVAL_SEC", "10800"))  # 3 h
+FORTUNA_DELAY = float(os.getenv("FORTUNA_DELAY", "0.1"))   # pauza medzi requestmi na Fortunu
+
+# Bet365 cez PulseScore (rovnaký PULSESCORE_KEY)
+BET365_AFFILIATE_URL = os.getenv("BET365_AFFILIATE_URL", "https://www.365365104.com/?affiliate=365_00930468&utm_source=61833&utm_medium=affiliate&utm_campaign=365_00930468#/ME/X6500")
+BET365_SPORTS = _list("BET365_SPORTS", "soccer,tennis")
+BET365_INTERVAL_SEC = int(os.getenv("BET365_INTERVAL_SEC", "600"))
+BET365_DETAIL_LEAGUES = _list("BET365_DETAIL_LEAGUES")      # kľúče typu 'Europe||Portugal Primeira Liga'
+BET365_DETAIL_INTERVAL_SEC = int(os.getenv("BET365_DETAIL_INTERVAL_SEC", "1800"))
+# Pred odoslaním prematch surebetu stiahnuť čerstvý detail zápasu z Bet365 (výpis ligy býva starý 20–45 min)
+BET365_VERIFY = os.getenv("BET365_VERIFY", "1") == "1"
+BET365_VERIFY_AGE_SEC = int(os.getenv("BET365_VERIFY_AGE_SEC", "180"))   # overiť, ak je kurz starší
+BET365_VERIFY_MAX = int(os.getenv("BET365_VERIFY_MAX", "6"))             # max. zápasov za jeden sken
+BET365_TRACK_SEC = int(os.getenv("BET365_TRACK_SEC", "0"))      # >0 = odoslaný tip: čerstvý Bet365 každých X s s prednosťou (0 = vypnuté)
+BET365_VERIFY_PER_MIN = int(os.getenv("BET365_VERIFY_PER_MIN", "20"))   # max. overení za minútu (limit Bet365)
+BET365_MAX_SEND_AGE_MIN = int(os.getenv("BET365_MAX_SEND_AGE_MIN", "15"))  # starší kurz Bet365 = neposlať
+BET365_VERIFY_NEAR = float(os.getenv("BET365_VERIFY_NEAR", "-1.5"))      # overiť aj takmer surebety od X %
+
+ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
+SPORTS = [s.strip() for s in os.getenv(
+    "SPORTS", "soccer_epl,soccer_germany_bundesliga,basketball_euroleague,tennis_atp_paris"
+).split(",") if s.strip()]
+REGIONS = os.getenv("REGIONS", "eu,uk")
+MARKETS = os.getenv("MARKETS", "h2h")          # "h2h,totals" stojí 2x viac kreditov
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# LIVE surebety inému botovi/chatu (prázdne = rovnaký ako prematch). Chat ID býva pri všetkých botoch rovnaké.
+TELEGRAM_LIVE_TOKEN = os.getenv("TELEGRAM_LIVE_TOKEN", "")
+TELEGRAM_LIVE_CHAT_ID = os.getenv("TELEGRAM_LIVE_CHAT_ID", "")
+
+TOTAL_STAKE = float(os.getenv("TOTAL_STAKE", "100"))
+CURRENCY = os.getenv("CURRENCY", "€")
+STAKE_ROUND = float(os.getenv("STAKE_ROUND", "0"))   # 0 = presné vklady na centy (max. zisk), 1 = celé eurá
+TIMEZONE = os.getenv("TIMEZONE", "Europe/Bratislava")
+MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
+MAX_PROFIT = float(os.getenv("MAX_PROFIT", "30.0"))   # nad tým zahodiť úplne
+WARN_ABOVE = float(os.getenv("WARN_ABOVE", "10.0"))   # nad tým poslať s varovaním
+INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet
+RESEND_DELTA = float(os.getenv("RESEND_DELTA", "0.5"))
+RESEND_BIG = float(os.getenv("RESEND_BIG", "2.0"))   # zlepšenie o 2 p.b.+ = nová správa, menšie = úprava pôvodnej
+# Ignorovať kurzy staršie ako X minút (0 = vypnuté, len sa zobrazí vek kurzu)
+MAX_ODDS_AGE_MIN = float(os.getenv("MAX_ODDS_AGE_MIN", "0"))
+
+# LIVE surebety (Tipsport + Bet365 cez PulseScore)
+LIVE_ENABLED = os.getenv("LIVE_ENABLED", "1") == "1"
+LIVE_INTERVAL_SEC = int(os.getenv("LIVE_INTERVAL_SEC", "3"))
+LIVE_SPORTS = _list("LIVE_SPORTS", "soccer,esports")   # tenis: kurz sa mení po každom bode
+LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "1.0"))
+LIVE_MAX_PROFIT = float(os.getenv("LIVE_MAX_PROFIT", "8"))    # na live vyšší zisk = takmer vždy kurz pred zmenou
+LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = ignorovať
+LIVE_TIPSPORT_MAX_AGE_SEC = int(os.getenv("LIVE_TIPSPORT_MAX_AGE_SEC", "15"))   # Tipsport live mešká 10–25 s
+LIVE_GOAL_COOLDOWN_SEC = int(os.getenv("LIVE_GOAL_COOLDOWN_SEC", "30"))         # po zmene skóre pauza
+LIVE_CONFIRM_SEC = float(os.getenv("LIVE_CONFIRM_SEC", "10"))                    # surebet musí vydržať
+LIVE_RESEARCH = os.getenv("LIVE_RESEARCH", "1") == "1"    # zbierať live dáta na vyhodnotenie (live_research.jsonl)
+# Polymarket (len čítanie kurzov, bez účtu) – zapni pridaním "polymarket" do PROVIDERS
+POLYMARKET_DAYS = int(os.getenv("POLYMARKET_DAYS", "7"))              # zápasy na X dní dopredu
+POLYMARKET_MIN_USD = float(os.getenv("POLYMARKET_MIN_USD", "20"))     # min. objem na najlepšej cene
+POLYMARKET_INTERVAL_SEC = int(os.getenv("POLYMARKET_INTERVAL_SEC", "60"))
+# Ďalšie stávkovky z PulseScore (rovnaký kľúč), napr. "ps3838,stake,bcgame,melbet,thunderpick"
+PULSESCORE_BOOKS = _list("PULSESCORE_BOOKS")
+PULSESCORE_BOOKS_SPORTS = _list("PULSESCORE_BOOKS_SPORTS", "soccer,tennis,ice-hockey,esports")
+PULSESCORE_BOOKS_INTERVAL_SEC = int(os.getenv("PULSESCORE_BOOKS_INTERVAL_SEC", "15"))   # hneď znova
+# LIVE aj z ďalších stávkoviek PulseScore (WebSocket), napr. "ps3838" = Pinnacle (kurzy ~0 s staré)
+LIVE_BOOKS = _list("LIVE_BOOKS")
+# Burza (Orbit/Betfair): provízia z výhry a minimálny objem peňazí na najlepšej cene (GBP/USD)
+EXCHANGE_COMMISSION = float(os.getenv("EXCHANGE_COMMISSION", "0.03"))
+EXCHANGE_MIN_LIQUIDITY = float(os.getenv("EXCHANGE_MIN_LIQUIDITY", "50"))
+# Tipsport cez /{sport}/events (všetky ligy so všetkými trhmi). 0 = starý spôsob (ligy + detaily líg)
+TIPSPORT_EVENTS_API = os.getenv("TIPSPORT_EVENTS_API", "1") == "1"
