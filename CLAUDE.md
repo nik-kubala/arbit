@@ -34,3 +34,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   odoslané tipy bez prednosti (`BET365_TRACK_SEC=0`). Od e356078: 60 / 30 / 30 s.
   Návrat bez zmeny kódu: tieto 3 hodnoty zapísať do `.env` na serveri a reštartovať scanner.
   Porovnať podľa `tips_tracking.jsonl` (ako dlho tipy platili) a počtu tipov v `surebets_history.jsonl`.
+  **5. 11. 2026 používateľ zmenu odmietol – vrátené na 180 / 20 / 0** (prematch Bet365 nájdenie surebetov
+  nesmie byť pomalšie). Nemeniť bez jeho súhlasu.
