@@ -256,7 +256,7 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     now = time.time()
     todo, seen = [], set()
     # odoslané tipy, ktoré sa práve sledujú, majú prednosť a overujú sa častejšie (BET365_TRACK_SEC)
-    tracked = TRACKER.tracked(False)
+    tracked = TRACKER.tracked(False) if config.BET365_TRACK_SEC else set()   # 0 = bez prednosti (ako pred 5. 11.)
     is_tracked = lambda sb: f"{sb.event.sport}|{sb.event.home}|{sb.event.away}" in tracked  # noqa: E731
     for sb in sorted(surebets, key=lambda x: (not is_tracked(x), -x.profit_pct)):
         leg = next((l for l in sb.legs if l.bookmaker == "Bet365"), None)
