@@ -272,15 +272,15 @@ class Bet365Event(_Base):
     def fetched_last_minute(self) -> int:
         return sum(1 for t, _ in self._cache.values() if time.time() - t < 60)
 
-    def is_cached(self, fi: str, sport: str = "soccer") -> bool:
+    def is_cached(self, fi: str, sport: str = "soccer", max_age: float | None = None) -> bool:
         hit = self._cache.get((sport, fi))
-        return bool(hit and time.time() - hit[0] < self.cache_sec)
+        return bool(hit and time.time() - hit[0] < (max_age or self.cache_sec))
 
-    def get(self, fi: str, sport: str = "soccer") -> Event | None:
+    def get(self, fi: str, sport: str = "soccer", max_age: float | None = None) -> Event | None:
         if sport not in self.PATHS:
             return None
         hit = self._cache.get((sport, fi))
-        if hit and time.time() - hit[0] < self.cache_sec:
+        if hit and time.time() - hit[0] < (max_age or self.cache_sec):
             return hit[1]
         data = self._get(self.PATHS[sport] + str(fi))
         rows = (data or {}).get("data") if isinstance(data, dict) else data

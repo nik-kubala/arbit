@@ -63,6 +63,11 @@ class TipTracker:
             if rec["id"] not in self.active:       # opätovná správa o tom istom = sledujeme pôvodný
                 self.active[rec["id"]] = rec
 
+    def tracked(self, live: bool) -> set[str]:
+        """Zápasy (šport|domáci|hostia) s práve sledovaným tipom."""
+        with self._lock:
+            return {r["_ek"] for r in self.active.values() if r["live"] == live}
+
     def update(self, events: list, live: bool) -> None:
         now = time.time()
         index = {_ev_key(e): e for e in events}

@@ -255,7 +255,10 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     from .matcher import _copy, _swap_sides, similarity
     now = time.time()
     todo, seen = [], set()
-    for sb in sorted(surebets, key=lambda x: -x.profit_pct):
+    # odoslané tipy, ktoré sa práve sledujú, majú prednosť a overujú sa častejšie (BET365_TRACK_SEC)
+    tracked = TRACKER.tracked(False)
+    is_tracked = lambda sb: f"{sb.event.sport}|{sb.event.home}|{sb.event.away}" in tracked  # noqa: E731
+    for sb in sorted(surebets, key=lambda x: (not is_tracked(x), -x.profit_pct)):
         leg = next((l for l in sb.legs if l.bookmaker == "Bet365"), None)
         if (sb.event.sport not in ("soccer", "tennis", "icehockey") or not leg or sb.event.id in seen
                 or (leg.updated and now - leg.updated < config.BET365_VERIFY_AGE_SEC)):
@@ -264,12 +267,13 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
                    if q.bookmaker == "Bet365" and q.ref), None)
         if fi:
             seen.add(sb.event.id)
-            cached = _b365_verifier.is_cached(fi, sb.event.sport)
+            max_age = config.BET365_TRACK_SEC if is_tracked(sb) else None
+            cached = _b365_verifier.is_cached(fi, sb.event.sport, max_age)
             # z pamäte (overené za poslednú minútu) zadarmo; nové sťahovania max. BET365_VERIFY_MAX
             budget = min(config.BET365_VERIFY_MAX,
                          config.BET365_VERIFY_PER_MIN - _b365_verifier.fetched_last_minute())
             if cached or sum(1 for t in todo if not t[3]) < budget:
-                todo.append((sb.event, fi, sb.event.sport, cached))
+                todo.append((sb.event, fi, sb.event.sport, cached, max_age))
         if len(todo) >= 60:
             break
     if not todo:
@@ -279,8 +283,8 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     # súbežne: limit 1 request/s platí pre začiatky requestov, sťahovanie (0,5–8 s) sa môže prekrývať
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=min(len(todo), 8)) as pool:
-        fresh_list = list(pool.map(lambda t: _b365_verifier.get(t[1], t[2]), todo))
-    for (ev, fi, sport, _c), fresh in zip(todo, fresh_list):
+        fresh_list = list(pool.map(lambda t: _b365_verifier.get(t[1], t[2], t[4]), todo))
+    for (ev, fi, sport, _c, _m), fresh in zip(todo, fresh_list):
         if fresh is None:
             continue
         fresh = _copy(fresh)
