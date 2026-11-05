@@ -415,6 +415,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
         if live and time.time() - first_seen.get(best.key, time.time()) < config.LIVE_CONFIRM_SEC:
             continue
+        # PREMATCH: kurz Bet365 starší ako BET365_MAX_SEND_AGE_MIN neposielať – počkať na overenie čerstvým
+        # detailom v ďalšom skene (overuje sa max. pár zápasov za sken, tento sa dostane na rad)
+        if not live and feed is not None and config.BET365_VERIFY and config.BET365_MAX_SEND_AGE_MIN and any(
+                l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > config.BET365_MAX_SEND_AGE_MIN * 60
+                for l in best.legs):
+            continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         if len(group) > 1:
             others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])

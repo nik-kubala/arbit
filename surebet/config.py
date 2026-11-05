@@ -50,6 +50,7 @@ BET365_VERIFY = os.getenv("BET365_VERIFY", "1") == "1"
 BET365_VERIFY_AGE_SEC = int(os.getenv("BET365_VERIFY_AGE_SEC", "180"))   # overiť, ak je kurz starší
 BET365_VERIFY_MAX = int(os.getenv("BET365_VERIFY_MAX", "6"))             # max. zápasov za jeden sken
 BET365_VERIFY_PER_MIN = int(os.getenv("BET365_VERIFY_PER_MIN", "20"))   # max. overení za minútu (limit Bet365)
+BET365_MAX_SEND_AGE_MIN = int(os.getenv("BET365_MAX_SEND_AGE_MIN", "15"))  # starší kurz Bet365 = neposlať
 BET365_VERIFY_NEAR = float(os.getenv("BET365_VERIFY_NEAR", "-1.5"))      # overiť aj takmer surebety od X %
 
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
