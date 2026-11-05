@@ -41,6 +41,7 @@ PULSESCORE_INTERVAL_SEC = int(os.getenv("PULSESCORE_INTERVAL_SEC", "10800"))  # 
 FORTUNA_DELAY = float(os.getenv("FORTUNA_DELAY", "0.1"))   # pauza medzi requestmi na Fortunu
 
 # Bet365 cez PulseScore (rovnaký PULSESCORE_KEY)
+BET365_AFFILIATE_URL = os.getenv("BET365_AFFILIATE_URL", "https://www.365365104.com/?affiliate=365_00930468&utm_source=61833&utm_medium=affiliate&utm_campaign=365_00930468#/ME/X6500")
 BET365_SPORTS = _list("BET365_SPORTS", "soccer,tennis")
 BET365_INTERVAL_SEC = int(os.getenv("BET365_INTERVAL_SEC", "600"))
 BET365_DETAIL_LEAGUES = _list("BET365_DETAIL_LEAGUES")      # kľúče typu 'Europe||Portugal Primeira Liga'
