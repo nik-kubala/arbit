@@ -22,3 +22,4 @@ VERSION.json
 sent.json
 live_state.json
 live_research*.jsonl
+tips_tracking.jsonl

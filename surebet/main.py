@@ -19,12 +19,14 @@ from . import config
 from .arbitrage import find_surebets
 from .matcher import merge_sources
 from .notifier import ConsoleNotifier, TelegramNotifier, format_message, market_label
+from .tracker import TipTracker
 
 log = logging.getLogger("surebet")
 STATE_FILE = Path("state.json")            # posledný sken – číta ho webový panel
 LIVE_STATE_FILE = Path("live_state.json")  # posledný live sken
 HISTORY_FILE = Path("surebets_history.jsonl")  # každý odoslaný surebet (1 riadok = 1 JSON)
 SENT_FILE = Path("sent.json")              # čo už bolo odoslané – prežije reštart
+TRACKER = TipTracker()                     # ako dlho odoslané tipy ešte platia (tips_tracking.jsonl)
 
 
 def load_sent() -> dict[str, dict]:
@@ -331,6 +333,13 @@ def _research(events: list) -> None:
 _first_match_seen: dict[str, float] = {}
 
 
+def _track(events: list, live: bool) -> None:
+    try:
+        TRACKER.update(events, live)
+    except Exception:  # noqa: BLE001 – sledovanie nesmie zhodiť scanner
+        log.exception("Sledovanie tipov zlyhalo")
+
+
 def _live_filter(events: list) -> list:
     """LIVE ochrany: (1) po zmene skóre chvíľu nič neposielať – jedna stávkovka má ešte kurz spred gólu,
     (2) kurz Tipsportu starší ako LIVE_TIPSPORT_MAX_AGE_SEC vyhodiť (Tipsport live mešká 10–25 s)."""
@@ -373,6 +382,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         events = [e for e in events if e.start > now_dt]
     if live:
         _research(events)                      # pred filtrom: zapíše aj kandidátov, ktorých ochrany zahodia
+        _track(events, True)
         events = _live_filter(events)
         surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
                                  max_age_sec=config.LIVE_MAX_AGE_SEC or None,
@@ -389,6 +399,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                                  max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None)
             surebets = _verify_bet365(events, surebets + [x for x in near if x.profit_pct < config.MIN_PROFIT],
                                       compute) if near else surebets
+        _track(events, False)                  # po overení Bet365 = najčerstvejšie kurzy
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
@@ -439,6 +450,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp(),
                           "mid": res if isinstance(res, int) and not isinstance(res, bool) else None}
         new += 1
+        TRACKER.add(best, live)                # rovnaký tip 2× = sleduje sa ten prvý
         try:
             with HISTORY_FILE.open("a", encoding="utf-8") as fh:
                 rec = _sb_dict(best, first_seen.get(best.key) or time.time())

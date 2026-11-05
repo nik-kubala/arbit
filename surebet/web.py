@@ -228,6 +228,21 @@ def create_app() -> Flask:
         except Exception as e:  # noqa: BLE001
             return jsonify(text=f"Analýza zlyhala: {e}")
 
+    @app.get("/api/tips-report")
+    def tips_report():
+        from .tracker import report
+        try:
+            return jsonify(text=report("tips_tracking.jsonl"))
+        except Exception as e:  # noqa: BLE001
+            return jsonify(text=f"Vyhodnotenie zlyhalo: {e}")
+
+    @app.get("/api/tips")
+    def tips_file():
+        path = Path("tips_tracking.jsonl").resolve()
+        if not path.exists():
+            return jsonify(error="Zatiaľ žiadne vyhodnotené tipy."), 404
+        return send_file(path, as_attachment=True, download_name="tips_tracking.jsonl", mimetype="text/plain")
+
     @app.get("/api/history")
     def history():
         limit = min(request.args.get("limit", 300, type=int) or 300, 5000)
@@ -556,7 +571,8 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
   await draw();if(g===gen)timer=setInterval(draw,5000)}
  if(tab==="historia"){const j=await api("/api/history?limit=500");if(g!==gen)return;const rows=j.rows||[];
   m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Odoslané notifikácie (${rows.length})</h2>
-  <div class="row"><button class="btn" onclick="liveReport()">📊 Live analýza</button>
+  <div class="row"><button class="btn primary" onclick="tipsReport()">⏱️ Ako dlho tipy platili</button>
+  <a class="btn" href="/api/tips">⬇️ Dáta tipov</a><button class="btn" onclick="liveReport()">📊 Live analýza</button>
   <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div></div><pre id="lrep" style="white-space:pre-wrap;font-size:13px"></pre>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
   <td>${r.test?'<span class="pill">🧪 TEST</span> ':''}${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
@@ -597,6 +613,7 @@ async function save(){const b=$("#savebtn");b.disabled=true;const settings={},se
  const prov=[...document.querySelectorAll("[data-prov]")].filter(e=>e.checked).map(e=>e.value);if(prov.length)settings.PROVIDERS=prov.join(",");
  document.querySelectorAll("[data-secret]").forEach(e=>{if(e.value.trim())secrets[e.dataset.secret]=e.value.trim()});
  const j=await post("/api/settings",{settings,secrets,restart:true});b.disabled=false;if(j.ok){toast("Uložené, scanner sa reštartuje.");svcPill(j.service);render()}}
+async function tipsReport(){const el=$("#lrep");el.textContent="Počítam…";const j=await api("/api/tips-report");el.textContent=(j&&j.text)||"Chyba"}
 async function liveReport(){const el=$("#lrep");el.textContent="Počítam…";const j=await api("/api/research-report");el.textContent=(j&&j.text)||"Chyba"}
 async function upload(){const f=$("#zip").files[0];if(!f)return toast("Vyber zip súbor");const b=$("#upbtn");b.disabled=true;
  const fd=new FormData();fd.append("file",f);const j=await api("/api/update",{method:"POST",body:fd});b.disabled=false;

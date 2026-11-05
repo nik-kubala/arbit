@@ -38,7 +38,7 @@ def run():
     assert similarity("Arsenal", "Arsenal Women") == 0
     assert similarity("Haddad Maia B.", "Beatriz Haddad Maia") > 0.9
     # Zlučovanie nesmie meniť dáta zdrojov (cachujú sa medzi skenmi)
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     from .matcher import merge_sources
     from .models import Event, Quote
     t = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -85,6 +85,29 @@ def run():
         {"canonicalOutcome": "AWAY", "line": 0.5, "odds": 1.68}, {"canonicalOutcome": "AWAY", "line": -0.5, "odds": 3.1}]}])
     e = PT._parse(raw, "soccer")
     assert e.markets["ah_-0.5"]["away"][0].price == 1.68 and e.markets["ah_+0.5"]["away"][0].price == 3.1, e.markets
+    # Sledovanie tipov: platí, kým zisk s tými istými kurzmi ≥ 0; starší kurz (starý výpis) nie je zmena
+    import tempfile, time as _t
+    from pathlib import Path as _P
+    from .tracker import TipTracker, load as tload, report as treport
+    tmp = _P(tempfile.mkdtemp()) / "t.jsonl"
+    now = _t.time()
+    def tev(p_home, p_away, ts):
+        e = Event("x", "soccer", "L", "A", "B", datetime.now(timezone.utc) + timedelta(hours=2))
+        e.add_quote("ah_-0.5", "home", Quote("Bet365", p_home, updated=ts))
+        e.add_quote("ah_-0.5", "away", Quote("Pinnacle (PS3838)", p_away, updated=ts))
+        return e
+    e0 = tev(2.10, 2.05, now)
+    sb = find_surebets([e0], 100, 0, 30)[0]
+    tr = TipTracker(tmp)
+    tr.add(sb, live=False, sent_at=now - 40)
+    tr.update([tev(2.10, 2.05, now)], False)                  # 40 s: stále platí
+    tr.update([tev(1.80, 2.05, now - 900)], False)            # starý výpis Bet365 – ignorovať
+    assert tr.active and not tmp.exists()
+    tr.update([tev(1.90, 2.05, now + 5)], False)              # čerstvý pokles -> koniec
+    rows = tload(tmp)
+    assert not tr.active and len(rows) == 1 and rows[0]["checks"]["30"] is not None, rows
+    assert rows[0]["checks"]["60"] is None and "Bet365" in rows[0]["reason"], rows
+    assert "PREMATCH" in treport(tmp)
     print("Všetky testy prešli ✅")
 
 
