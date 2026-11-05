@@ -66,12 +66,12 @@ COMMON = {
     "PULSESCORE_BOOKS": "ps3838,orbitxch",   # Pinnacle (Pinbet88) a burza Orbit – obe cez Bet-Football
     "LIVE_BOOKS": "ps3838,orbitxch",
     "LIVE_SPORTS": "soccer,esports",   # tenis/stolný tenis: kurz sa mení po každom bode; esporty vyhodnotí live výskum
-    "LIVE_MIN_PROFIT": "1.5",
+    "LIVE_MIN_PROFIT": "1.0",
     "LIVE_MAX_PROFIT": "8",
     "LIVE_MAX_AGE_SEC": "30",
-    "LIVE_TIPSPORT_MAX_AGE_SEC": "20",
-    "LIVE_GOAL_COOLDOWN_SEC": "60",
-    "LIVE_CONFIRM_SEC": "5",
+    "LIVE_TIPSPORT_MAX_AGE_SEC": "15",
+    "LIVE_GOAL_COOLDOWN_SEC": "30",
+    "LIVE_CONFIRM_SEC": "10",          # live výskum 4.–5. 11.: futbal 8/8 vsaditeľných (predtým 3/5)
 }
 PRESETS = {
     "server": {**COMMON, "PROVIDERS": "pulsescore,bet365,bet365detail"},
