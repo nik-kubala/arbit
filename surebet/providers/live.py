@@ -90,19 +90,19 @@ class TipsportLive(_Http):
         return events
 
     @staticmethod
-    def _parse(raw: dict, sport: str) -> Event | None:
+    def _parse(raw: dict, sport: str, book: str = "TipsportCZ", prefix: str = "tiplive") -> Event | None:
         if not raw.get("home") or not raw.get("away"):
             return None
         sc = raw.get("score") or {}
         clock = raw.get("matchClock") or {}
-        ev = Event(id=f"tiplive:{raw.get('eventId')}", sport=sport, league=raw.get("league", ""),
+        ev = Event(id=f"{prefix}:{raw.get('eventId')}", sport=sport, league=raw.get("league", ""),
                    home=raw["home"], away=raw["away"],
                    start=_parse_time(raw["startTime"]) if raw.get("startTime") else datetime.now(timezone.utc),
                    live=True,
                    score=f"{sc.get('home')}-{sc.get('away')}" if sport in SCORE_SPORTS and sc.get("home") is not None else None,
                    clock=(f"{clock['minute']}'" if clock.get("minute") else clock.get("period") or sc.get("info")))
         upd = _parse_time(raw["updatedAt"]).timestamp() if raw.get("updatedAt") else time.time()
-        link = tipsport_link(raw.get("slug"))
+        link = tipsport_link(raw.get("slug")) if book == "TipsportCZ" else None
         for m in raw.get("markets", []):
             if not m.get("isActive", True) or (m.get("period") or "").upper() != "FULL_TIME":
                 continue
@@ -117,11 +117,11 @@ class TipsportLive(_Http):
                 if "h2h" in ev.markets:
                     continue
                 for side, x in by.items():
-                    ev.add_quote("h2h", side, Quote("TipsportCZ", float(x["odds"]), link, upd))
+                    ev.add_quote("h2h", side, Quote(book, float(x["odds"]), link, upd))
             elif sport == "soccer" and canon == "DOUBLE_CHANCE" and "dc" not in ev.markets:
                 for x in sels:
                     if x.get("canonicalOutcome") in DC:
-                        ev.add_quote("dc", DC[x["canonicalOutcome"]], Quote("TipsportCZ", float(x["odds"]), link, upd))
+                        ev.add_quote("dc", DC[x["canonicalOutcome"]], Quote(book, float(x["odds"]), link, upd))
         return ev if ev.markets else None
 
 

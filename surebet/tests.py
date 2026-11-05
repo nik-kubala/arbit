@@ -79,6 +79,12 @@ def run():
                [{"canonicalOutcome": o, "line": li, "odds": od} for o, li, od in sels]}])
         e = PT._parse(raw, "soccer")
         assert set(e.markets) == {"ah_-1.5"} and set(e.markets["ah_-1.5"]) == {"home", "away"}, e.markets
+    # Orbit: rebrík čiar v jednom trhu, hostia s vlastnou čiarou
+    raw = dict(base, markets=[{"canonicalMarket": "ASIAN_HANDICAP", "period": "FULL_TIME", "selections": [
+        {"canonicalOutcome": "HOME", "line": -0.5, "odds": 2.26}, {"canonicalOutcome": "HOME", "line": 0.5, "odds": 1.38},
+        {"canonicalOutcome": "AWAY", "line": 0.5, "odds": 1.68}, {"canonicalOutcome": "AWAY", "line": -0.5, "odds": 3.1}]}])
+    e = PT._parse(raw, "soccer")
+    assert e.markets["ah_-0.5"]["away"][0].price == 1.68 and e.markets["ah_+0.5"]["away"][0].price == 3.1, e.markets
     print("Všetky testy prešli ✅")
 
 

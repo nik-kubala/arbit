@@ -210,11 +210,16 @@ class PulseScoreTipsport:
                 if home_view is False and len(lines) == 1 and "away" in lines:
                     m_raw = re.search(r"\(([+-]?\d+(?:\.\d+)?)\)", next((x.get("rawName") or "") for x in sels))
                     home_view = bool(m_raw) and abs(float(m_raw.group(1)) + lines["away"]) < 1e-9
+                # Burza (Orbit): celý rebrík čiar v jednom trhu (viac výberov na stranu) = vždy vlastná čiara
+                per_side = [OUTCOME[x["canonicalOutcome"]] for x in sels if x.get("line") is not None]
+                if max((per_side.count(sd) for sd in ("home", "away")), default=0) > 1:
+                    home_view = False
                 for x in sels:
                     side = OUTCOME[x["canonicalOutcome"]]
-                    if side not in lines:
+                    if side not in lines or x.get("line") is None:
                         continue
-                    home_line = lines[side] if side == "home" or home_view else -lines[side]
+                    own = float(x["line"])
+                    home_line = own if side == "home" or home_view else -own
                     key = ah_key(home_line)
                     if key:
                         ev.add_quote(key, side, q(x["odds"]))
@@ -224,10 +229,27 @@ class PulseScoreTipsport:
 # Ďalšie stávkovky z PulseScore v rovnakom formáte ako Tipsport: GET /api/{book}/{sport}/events?page=N&limit=30
 # (všetky zápasy so všetkými trhmi). Overené 4. 11. 2026 – vek kurzov: ps3838 ~0,5 min, melbet ~0,5,
 # thunderpick ~0,4, bcgame ~1,5, stake ~7, cloudbet ~56 min (!).
-BOOK_NAMES = {"ps3838": "PS3838", "stake": "Stake", "cloudbet": "Cloudbet", "bcgame": "BC.Game",
+BOOK_NAMES = {"ps3838": "Pinnacle (PS3838)", "stake": "Stake", "cloudbet": "Cloudbet", "bcgame": "BC.Game",
               "melbet": "Melbet", "thunderpick": "Thunderpick", "fanduel": "FanDuel", "draftkings": "DraftKings",
               "kalshi": "Kalshi", "polymarket": "Polymarket (PS)"}
+BOOK_NAMES.update({"orbitxch": "Orbit (Betfair)", "bfb247": "BFB247 (Betfair)"})
 BOOK_LINK: dict = {}          # odkazy na zápas zatiaľ nepoznáme (slug nie je pri všetkých)
+EXCHANGES = {"orbitxch", "bfb247"}
+
+
+def exchange_prices(raw: dict, commission: float, min_liquidity: float) -> dict:
+    """Burza (back/lay): kurz = najlepší BACK s dostatočnou likviditou, po odpočítaní provízie z výhry:
+    efektívny kurz = 1 + (kurz − 1) · (1 − provízia). Ceny s malým objemom a pozastavené sa vyhodia."""
+    for m in raw.get("markets", []):
+        keep = []
+        for x in m.get("selections", []):
+            back = (x.get("back") or [{}])[0]
+            price, liq = float(back.get("price") or 0), float(back.get("liquidity") or 0)
+            if x.get("suspended") or price <= 1.01 or liq < min_liquidity:
+                continue
+            keep.append(dict(x, odds=round(1 + (price - 1) * (1 - commission), 4)))
+        m["selections"] = keep
+    return raw
 
 
 class PulseScoreBook:
@@ -268,6 +290,9 @@ class PulseScoreBook:
                 if not data:
                     break
                 for raw in data.get("events", []):
+                    if self.book in EXCHANGES:
+                        from .. import config
+                        raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
                     ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
                     if ev:
                         events.append(ev)

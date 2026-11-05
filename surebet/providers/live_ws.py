@@ -108,6 +108,33 @@ class TipsportLiveWS:
         return out
 
 
+class BookLiveWS:
+    """Live kurzy ďalšej stávkovky z PulseScore (napr. ps3838 = Pinnacle) – rovnaký formát ako Tipsport.
+    wss://api.pulsescore.net/api/{book}/ws/live?key=..&sport=..  (overené 5. 11. 2026, vek kurzov ~0 s)"""
+
+    def __init__(self, api_key: str, book: str, sports: list[str]):
+        from .pulsescore import BOOK_NAMES
+        self.book = book
+        self.name = f"{BOOK_NAMES.get(book, book)} LIVE"
+        self.group = f"{book}-ws"
+        self.label = BOOK_NAMES.get(book, book)
+        self.feed = WSRotator(f"wss://api.pulsescore.net/api/{book}/ws/live", api_key, sports, book)
+
+    def fetch(self) -> list[Event]:
+        out = []
+        for sport in self.feed.data:
+            for raw in self.feed.snapshot(sport):
+                from .pulsescore import EXCHANGES, exchange_prices
+                if self.book in EXCHANGES:
+                    from .. import config
+                    raw = exchange_prices(json.loads(json.dumps(raw)), config.EXCHANGE_COMMISSION,
+                                          config.EXCHANGE_MIN_LIQUIDITY)
+                ev = TipsportLive._parse(raw, sport, self.label, f"{self.book}ws")
+                if ev:
+                    out.append(ev)
+        return out
+
+
 def _price(p: dict) -> float | None:
     if str(p.get("SU", "0")) == "1":
         return None

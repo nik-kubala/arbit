@@ -127,10 +127,11 @@ def build_live_providers():
         return []
     try:
         import websocket  # noqa: F401 – WebSocket = čerstvé dáta každú sekundu
-        from .providers.live_ws import Bet365LiveWS, TipsportLiveWS
+        from .providers.live_ws import Bet365LiveWS, BookLiveWS, TipsportLiveWS
         log.info("LIVE cez WebSocket")
         return [TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS),
-                Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS)]
+                Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS)] + \
+            [BookLiveWS(config.PULSESCORE_KEY, b, config.LIVE_SPORTS) for b in config.LIVE_BOOKS]
     except ImportError:
         log.warning("Chýba balík websocket-client – LIVE ide cez pomalšie REST API")
         from .providers.live import Bet365Live, TipsportLive
