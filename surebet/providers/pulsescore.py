@@ -229,12 +229,13 @@ class PulseScoreTipsport:
 # Ďalšie stávkovky z PulseScore v rovnakom formáte ako Tipsport: GET /api/{book}/{sport}/events?page=N&limit=30
 # (všetky zápasy so všetkými trhmi). Overené 4. 11. 2026 – vek kurzov: ps3838 ~0,5 min, melbet ~0,5,
 # thunderpick ~0,4, bcgame ~1,5, stake ~7, cloudbet ~56 min (!).
-BOOK_NAMES = {"ps3838": "Pinnacle (PS3838)", "stake": "Stake", "cloudbet": "Cloudbet", "bcgame": "BC.Game",
+BOOK_NAMES = {"tipsport": "TipsportCZ", "ps3838": "Pinnacle (PS3838)", "stake": "Stake", "cloudbet": "Cloudbet", "bcgame": "BC.Game",
               "melbet": "Melbet", "thunderpick": "Thunderpick", "fanduel": "FanDuel", "draftkings": "DraftKings",
               "kalshi": "Kalshi", "polymarket": "Polymarket (PS)"}
 BOOK_NAMES.update({"orbitxch": "Orbit (Betfair)", "bfb247": "BFB247 (Betfair)"})
 BOOK_LINK: dict = {}          # odkazy na zápas zatiaľ nepoznáme (slug nie je pri všetkých)
 EXCHANGES = {"orbitxch", "bfb247"}
+RATE = {"ps3838": 0.36}       # PS3838 povoľuje 3 requesty/s, ostatné 1/s
 
 
 def exchange_prices(raw: dict, commission: float, min_liquidity: float) -> dict:
@@ -253,12 +254,15 @@ def exchange_prices(raw: dict, commission: float, min_liquidity: float) -> dict:
 
 
 class PulseScoreBook:
-    """Ľubovoľná stávkovka z PulseScore (okrem Tipsportu a Bet365, ktoré majú vlastné zdroje)."""
+    """Ľubovoľná stávkovka z PulseScore cez /{sport}/events – všetky zápasy so všetkými trhmi.
+    Používa sa aj pre Tipsport (rýchlejšie a úplnejšie ako ligy + detaily líg)."""
+    on_partial = None      # nastaví BackgroundFeed – priebežné zverejnenie po stranách
 
     def __init__(self, api_key: str, book: str, sports: list[str], max_pages: int = 60):
         self.book, self.max_pages = book, max_pages
         self.name = BOOK_NAMES.get(book, book)
-        self.group = f"ps-{book}"          # vlastný limit 1 request/s – sťahuje sa súbežne s ostatnými
+        self.group = f"ps-{book}"          # vlastný limit requestov – sťahuje sa súbežne s ostatnými
+        self._known: dict[str, Event] = {}  # posledné známe zápasy (počas sťahovania ostávajú platné)
         self.sports = [x for x in sports if x in SPORTS]
         self.session = requests.Session()
         self.session.headers.update({"X-Secret": api_key, "Accept": "application/json"})
@@ -267,7 +271,7 @@ class PulseScoreBook:
         for attempt in range(4):
             if attempt:
                 time.sleep(2.5 * attempt)
-            RateLimiter.wait(self.book)
+            RateLimiter.wait(self.book, RATE.get(self.book, 1.05))
             try:
                 r = self.session.get(f"https://api.pulsescore.net/api/{self.book}{path}", params=params, timeout=90)
             except requests.RequestException as e:
@@ -282,22 +286,33 @@ class PulseScoreBook:
         return None
 
     def fetch(self) -> list[Event]:
-        events: list[Event] = []
+        fresh: dict[str, Event] = {}
+        pages, complete = 0, True
         for sport in self.sports:
             n = 0
             for page in range(1, self.max_pages + 1):
                 data = self._get(f"/{sport}/events", page=page, limit=30)
                 if not data:
+                    complete = False      # strana zlyhala – zvyšok športu ostane z minulého cyklu
                     break
                 for raw in data.get("events", []):
                     if self.book in EXCHANGES:
                         from .. import config
                         raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
                     ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
-                    if ev:
-                        events.append(ev)
+                    if ev and not raw.get("live"):
+                        fresh[ev.id] = ev
                         n += 1
+                pages += 1
+                if self.on_partial and pages % 5 == 0:
+                    # priebežne: nové strany + zatiaľ neobnovené zápasy z minulého cyklu
+                    self.on_partial(list({**self._known, **fresh}.values()))
                 if not data.get("hasNextPage"):
                     break
             log.info("%s %s: %d zápasov", self.name, sport, n)
-        return events
+        if complete:
+            self._known = fresh               # úplný cyklus: skončené zápasy vypadnú
+        else:
+            self._known = {**self._known, **fresh}
+            log.warning("%s: niektoré strany zlyhali – nechávam posledné známe zápasy", self.name)
+        return list(self._known.values())

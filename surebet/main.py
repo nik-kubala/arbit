@@ -88,11 +88,16 @@ def build_providers(demo: bool):
     if "pulsescore" in config.PROVIDERS:
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env.")
-        from .providers.pulsescore import PulseScoreTipsport
-        providers.append(Throttled(PulseScoreTipsport(config.PULSESCORE_KEY, config.PULSESCORE_SPORTS,
-                                                      max_pages=config.PULSESCORE_MAX_PAGES,
-                                                      detail_leagues=config.PULSESCORE_DETAIL_LEAGUES),
-                                   config.PULSESCORE_INTERVAL_SEC, "PulseScore"))
+        from .providers.pulsescore import PulseScoreBook, PulseScoreTipsport
+        if config.TIPSPORT_EVENTS_API:
+            # /events: všetky zápasy so všetkými trhmi (~50 s na všetky športy), nie ligy + 70 detailov
+            p = PulseScoreBook(config.PULSESCORE_KEY, "tipsport", config.PULSESCORE_SPORTS)
+            providers.append(Throttled(p, config.PULSESCORE_INTERVAL_SEC, "PulseScore", group="pulsescore"))
+        else:
+            providers.append(Throttled(PulseScoreTipsport(config.PULSESCORE_KEY, config.PULSESCORE_SPORTS,
+                                                          max_pages=config.PULSESCORE_MAX_PAGES,
+                                                          detail_leagues=config.PULSESCORE_DETAIL_LEAGUES),
+                                       config.PULSESCORE_INTERVAL_SEC, "PulseScore"))
     if "bet365" in config.PROVIDERS or "bet365detail" in config.PROVIDERS:
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env (Bet365 ide cez PulseScore).")
