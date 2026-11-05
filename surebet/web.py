@@ -36,6 +36,8 @@ WEB_SERVICE = "surebet-web"
 # Nastavenia, ktoré sa dajú meniť z panelu (bez tajných kľúčov)
 SETTINGS = {
     "MIN_PROFIT": ("Min. zisk na notifikáciu (%)", "number"),
+    "SHOW_BACKUP": ("Záložná kombinácia v správe (1 = áno, 0 = nie)", "number"),
+    "MY_BOOKS": ("Moje stávkovky – tip len z nich (1 na riadok, napr. bet365, tipsport, pinnacle, orbit; prázdne = všetky)", "list"),
     "MAX_PROFIT": ("Max. zisk – nad tým zahodiť ako chybu (%)", "number"),
     "WARN_ABOVE": ("Varovanie nad (%)", "number"),
     "TOTAL_STAKE": ("Celkový vklad na surebet", "number"),

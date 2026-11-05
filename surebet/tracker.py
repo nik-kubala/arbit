@@ -19,7 +19,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from .arbitrage import calc_stakes
+from .arbitrage import calc_stakes, leg_market as _leg_market
 
 log = logging.getLogger(__name__)
 TRACK_FILE = Path("tips_tracking.jsonl")
@@ -29,11 +29,6 @@ MISSING_SCANS = 2                              # kurz chýba v toľkých skenoch
 EVENT_MISSING_SEC = 300                        # celý zápas chýba v dátach (výpadok zdroja)
 
 
-def _leg_market(market: str, outcome: str) -> str:
-    """Kombinované trhy (víťaz vs. dvojitá šanca) majú nohy v dvoch rôznych trhoch."""
-    if market.startswith(("cross_", "crossot_")):
-        return "h2h" if outcome in ("home", "away", "draw") else "dc"
-    return market
 
 
 def _ev_key(ev) -> str:

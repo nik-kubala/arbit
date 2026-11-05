@@ -73,6 +73,9 @@ CURRENCY = os.getenv("CURRENCY", "€")
 STAKE_ROUND = float(os.getenv("STAKE_ROUND", "0"))   # 0 = presné vklady na centy (max. zisk), 1 = celé eurá
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Bratislava")
 MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
+# Moje stávkovky: hlavný tip len z nich (časti názvov, napr. "bet365,tipsport,pinnacle,orbit"); prázdne = všetky
+MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
+SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 MAX_PROFIT = float(os.getenv("MAX_PROFIT", "30.0"))   # nad tým zahodiť úplne
 WARN_ABOVE = float(os.getenv("WARN_ABOVE", "10.0"))   # nad tým poslať s varovaním
 INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet

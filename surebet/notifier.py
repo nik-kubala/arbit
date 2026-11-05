@@ -175,3 +175,16 @@ class ConsoleNotifier:
         print(re.sub(r"<[^>]+>", "", html.unescape(text)))
         print("-" * 50)
         return True
+
+
+def format_alt(sb: Surebet, title: str, currency: str = "€") -> str:
+    """Krátky riadok s inou kombináciou stávkoviek (záloha / lepšia mimo mojich stávkoviek)."""
+    e = html.escape
+    ev = sb.event
+    legs = []
+    for l in sb.legs:
+        name = "Tipsport" if l.bookmaker == "TipsportCZ" else l.bookmaker
+        link = f' <a href="{e(l.link)}">↗</a>' if l.link else ""
+        legs.append(f"▪️ {e(name)}: {_book_label(_label(sb.market, l.outcome, ev.sport, ev.home, ev.away), l.bookmaker)}"
+                    f" → {l.price} · <code>{l.stake:.2f}</code> {currency}{link}")
+    return f"<b>{title}: {sb.profit_pct:.2f}%</b>\n" + "\n".join(legs)

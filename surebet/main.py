@@ -16,9 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config
-from .arbitrage import find_surebets
+from .arbitrage import alternative, book_ok, find_surebets
 from .matcher import merge_sources
-from .notifier import ConsoleNotifier, TelegramNotifier, format_message, market_label
+from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, market_label
 from .tracker import TipTracker
 
 log = logging.getLogger("surebet")
@@ -374,6 +374,27 @@ def _live_filter(events: list) -> list:
     return out
 
 
+def _extras(best, live: bool) -> str:
+    """Záložná kombinácia a lepší surebet mimo mojich stávkoviek (MY_BOOKS) – doplnok k správe."""
+    out = ""
+    age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
+    my = config.MY_BOOKS or None
+    try:
+        if config.SHOW_BACKUP:
+            alt = alternative(best, config.TOTAL_STAKE, age, config.STAKE_ROUND, my)
+            if alt:
+                out += "\n\n" + format_alt(alt, "🔁 Záloha", config.CURRENCY)
+        if my:
+            better = [x for x in find_surebets([best.event], config.TOTAL_STAKE, best.profit_pct + 0.2,
+                                               config.MAX_PROFIT, age, config.STAKE_ROUND)
+                      if any(not book_ok(l.bookmaker, my) for l in x.legs)]
+            if better:
+                out += "\n\n" + format_alt(better[0], "💡 Mimo tvojich stávkoviek", config.CURRENCY)
+    except Exception:  # noqa: BLE001 – doplnok nesmie zastaviť odoslanie tipu
+        log.exception("Záloha/porovnanie zlyhalo")
+    return out
+
+
 def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
     started = time.time()
@@ -390,17 +411,17 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         events = _live_filter(events)
         surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
                                  max_age_sec=config.LIVE_MAX_AGE_SEC or None,
-                                 round_to=config.STAKE_ROUND)
+                                 round_to=config.STAKE_ROUND, books=config.MY_BOOKS or None)
     else:
         def compute():
             return find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
                                  max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None,
-                                 round_to=config.STAKE_ROUND)
+                                 round_to=config.STAKE_ROUND, books=config.MY_BOOKS or None)
         surebets = compute()
         if feed is not None:                   # bežiaci scanner (nie --once/demo): over kurzy Bet365
             # aj "takmer surebety": starý kurz Bet365 môže skrývať surebet, ktorý čerstvý kurz odhalí
             near = find_surebets(events, config.TOTAL_STAKE, config.BET365_VERIFY_NEAR, config.MAX_PROFIT,
-                                 max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None)
+                                 max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, books=config.MY_BOOKS or None)
             surebets = _verify_bet365(events, surebets + [x for x in near if x.profit_pct < config.MIN_PROFIT],
                                       compute) if near else surebets
         _track(events, False)                  # po overení Bet365 = najčerstvejšie kurzy
@@ -437,6 +458,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 for l in best.legs):
             continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
+        text += _extras(best, live)
         if len(group) > 1:
             others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])
             text += f"\n\n➕ Ďalšie na tomto zápase: {others}"

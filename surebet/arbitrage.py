@@ -67,10 +67,26 @@ CROSS_DC = (("home", "X2", "1 vs X2"), ("away", "1X", "2 vs 1X"), ("draw", "12",
 CROSS_OT = (("home", "X2"), ("away", "1X"))
 
 
-def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float) -> list[Quote]:
+def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
+           books: list[str] | None = None) -> list[Quote]:
+    if books:
+        quotes = [q for q in quotes if book_ok(q.bookmaker, books)]
     if not max_age_sec:
         return quotes
     return [q for q in quotes if q.updated is None or now - q.updated <= max_age_sec]
+
+
+def book_ok(bookmaker: str, books: list[str] | None) -> bool:
+    """books = časti názvov ("bet365", "tipsport", "pinnacle"…); prázdne = všetky stávkovky."""
+    name = bookmaker.lower()
+    return not books or any(b in name for b in books)
+
+
+def leg_market(market: str, outcome: str) -> str:
+    """Kombinované trhy (víťaz vs. dvojitá šanca) majú nohy v dvoch rôznych trhoch."""
+    if market.startswith(("cross_", "crossot_")):
+        return "h2h" if outcome in ("home", "away", "draw") else "dc"
+    return market
 
 
 def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profit, max_profit, round_to=0):
@@ -96,12 +112,13 @@ def find_surebets(
     max_profit: float = 30.0,
     max_age_sec: float | None = None,
     round_to: float = 0,
+    books: list[str] | None = None,
 ) -> list[Surebet]:
     import time
     now = time.time()
     found: list[Surebet] = []
     for ev in events:
-        markets = {m: {o: _fresh(q, max_age_sec, now) for o, q in out.items()} for m, out in ev.markets.items()}
+        markets = {m: {o: _fresh(q, max_age_sec, now, books) for o, q in out.items()} for m, out in ev.markets.items()}
         h2h, dc = markets.get("h2h", {}), markets.get("dc", {})
         if ev.sport == "soccer" and h2h and dc:
             for single, double, label in CROSS_DC:
@@ -140,3 +157,25 @@ def find_surebets(
 
     found.sort(key=lambda s: s.profit_pct, reverse=True)
     return found
+
+
+def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | None = None,
+                round_to: float = 0, books: list[str] | None = None) -> Surebet | None:
+    """Záložná kombinácia na ten istý trh: najlepší surebet, ktorý aspoň v jednej nohe použije
+    inú stávkovku (keď hlavný tip nevyjde – kurz sa zmenil, stávku neprijali, nemáš tam účet)."""
+    ev = sb.event
+    mks = {leg_market(sb.market, l.outcome) for l in sb.legs}
+    best = None
+    for leg in sb.legs:
+        lm = leg_market(sb.market, leg.outcome)
+        e2 = Event(ev.id, ev.sport, ev.league, ev.home, ev.away, ev.start, live=ev.live, score=ev.score,
+                   clock=ev.clock)
+        for mk in mks:
+            for o, qs in ev.markets.get(mk, {}).items():
+                for q in qs:
+                    if not (mk == lm and o == leg.outcome and q.bookmaker == leg.bookmaker):
+                        e2.add_quote(mk, o, q)
+        for alt in find_surebets([e2], total_stake, 0, 1000, max_age_sec, round_to, books):
+            if alt.market == sb.market and alt.key != sb.key and (best is None or alt.profit_pct > best.profit_pct):
+                best = alt
+    return best

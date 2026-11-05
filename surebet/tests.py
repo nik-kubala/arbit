@@ -108,6 +108,21 @@ def run():
     assert not tr.active and len(rows) == 1 and rows[0]["checks"]["30"] is not None, rows
     assert rows[0]["checks"]["60"] is None and "Bet365" in rows[0]["reason"], rows
     assert "PREMATCH" in treport(tmp)
+    # Moje stávkovky + záloha: hlavný tip len z mojich, záloha s inou stávkovkou v jednej nohe
+    from .arbitrage import alternative
+    from .notifier import format_alt
+    m = Event("m", "soccer", "L", "A", "B", t)
+    m.add_quote("ah_-0.5", "home", Quote("Bet365", 2.10))
+    m.add_quote("ah_-0.5", "away", Quote("TipsportCZ", 2.00))
+    m.add_quote("ah_-0.5", "away", Quote("Pinnacle (PS3838)", 2.05))
+    m.add_quote("ah_-0.5", "away", Quote("Stake", 2.20))
+    my = ["bet365", "tipsport", "pinnacle"]
+    main_sb = find_surebets([m], 100, 0, 30, books=my)[0]
+    assert {l.bookmaker for l in main_sb.legs} == {"Bet365", "Pinnacle (PS3838)"}, main_sb
+    alt = alternative(main_sb, 100, books=my)
+    assert alt and {l.bookmaker for l in alt.legs} == {"Bet365", "TipsportCZ"}, alt
+    assert find_surebets([m], 100, 0, 30)[0].legs[1].bookmaker == "Stake"
+    assert "Záloha" in format_alt(alt, "🔁 Záloha")
     print("Všetky testy prešli ✅")
 
 
