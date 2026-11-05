@@ -131,6 +131,8 @@ snapshotu aspoň 20 s. Najviac raz za 90 s a najviac 5-krát za sebou.
   Identita účastníkov uprednostní celé mená z `nameFull`; skrátené `oppName` sú len fallback.
 - `TipsportSKLive.fetch()` vráti `[]`, ak receiver nie je CONNECTED. `Quote.updated` = `confirmed_at`
   (posledný rámec, ktorý stav potvrdil), takže platí aj `LIVE_MAX_AGE_SEC`.
+- Sekcia LIVE obsahuje aj zápasy pred začiatkom. Provider prijme iba `not_started: false` a neukončené
+  zápasy; `true` aj neznámy stav vynechá. `bettingEnabled` potvrdzuje dostupnosť ponuky, nie začiatok zápasu.
 - Stávkovka `TipsportSK` patrí do rodiny `Tipsport` spolu s `TipsportCZ` (`arbitrage.book_family`), takže
   medzi sebou netvoria surebet. V LIVE sa CZ kurz zahodí, kde je potvrdený SK kurz (`main._live_filter`).
 

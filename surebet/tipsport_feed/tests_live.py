@@ -340,6 +340,17 @@ def _test_provider_mapping() -> None:
     rx.wait_idle()
     data = rx.snapshot_json()
     assert data["usable"], rx.status()
+    # LIVE sekcia obsahuje aj zápasy „Za okamih“: do živého scannera patria až po začatí.
+    waiting = {e.id for e in parse_snapshot(data, {"soccer", "tennis"})}
+    assert "tipsk:8659543" not in waiting and "tipsk:8736531" not in waiting, waiting
+    # Potvrdená LE zmena začiatku ich sprístupní bez zmeny zachytených kurzov.
+    patch = [{"op": "replace", "path": f"/matches/{i}/notStarted", "value": False}
+             for i, m in enumerate(rx.feed.entities.doc["matches"]) if m["id"] in (8659543, 8736531)]
+    clock.t += 1
+    rx.accept(ext.batch([ext.msg("ws_event", clock.t, socket="s1",
+                                frame='42/LEIsk,' + json.dumps(["LE", {"version": 10366, "patch": patch}]))]))
+    rx.wait_idle()
+    data = rx.snapshot_json()
     events = {e.id: e for e in parse_snapshot(data, {"soccer", "tennis", "basketball"})}
     sydney = events["tipsk:8659543"]
     assert (sydney.sport, sydney.home, sydney.away, sydney.live, sydney.score) == (

@@ -77,7 +77,7 @@ def parse_snapshot(data: dict, sports: set[str] | list[str]) -> list[Event]:
     for match in data.get("matches", []):
         sport = SUPER_SPORTS.get(match.get("super_sport_id"))
         teams = _teams(match)
-        if sport not in sports or match.get("ended") or teams is None:
+        if sport not in sports or match.get("ended") or match.get("not_started") is not False or teams is None:
             continue
         score = _SCORE.match(match.get("score") or "")
         ev = Event(id=f"tipsk:{match['match_id']}", sport=sport, league=match.get("competition") or "",

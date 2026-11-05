@@ -246,3 +246,15 @@ Zdroje:
 - **Zmena:** snapshoty, priebežné dáta a provider sú overené aj po bezpečnostných opravách 0.1.2.
 - **Dopad:** funkčnosť živého feedu nie je odvodená len z replay/E2E. Výpadok Wi-Fi, konkrétne SPA
   odhlásenie, binárny rámec a auto-resync na reálnej stránke zostávajú neoverené.
+
+### 27. Sekcia LIVE zahŕňa aj ešte nezačaté zápasy
+- **Zistenie:** napríklad 8659543 (Sydney Olympic FC – Oakleigh Cannons) a 8736531 majú v počiatočnej
+  fixture `notStarted: true` a stav „Za okamih“. Provider ich napriek tomu pôvodne vytvoril ako `live=True`.
+- **Zdroj:** `entities_snapshot.json`; red → green regresia `_test_provider_mapping` overuje vylúčenie
+  pred začiatkom a sprístupnenie po LE zmene `notStarted` na false. Smoke na reálnom receiveri našiel
+  29 ešte nezačatých zápasov v normalizovanom feede a 0 z nich v scanneri; provider vrátil 82 začatých udalostí.
+- **Typ:** prítomnosť ešte nezačatých zápasov a ich pôvodné chybné zaradenie sú potvrdené fakty.
+  Skutočný falošný surebet z pomiešania fáz zápasu nebol pozorovaný.
+- **Zmena:** provider vyžaduje explicitné `not_started: false`; nezačaté, neznáme a ukončené zápasy vynechá.
+- **Dopad:** dostupný predzápasový kurz zo sekcie LIVE sa nepovažuje za už živý. Parser a `/odds`
+  pôvodné dáta zachovávajú; rozšírenie, receiver a návod na spustenie sa nemenia.
