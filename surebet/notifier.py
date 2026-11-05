@@ -15,6 +15,13 @@ OUTCOME_LABELS = {"home": "Team1 Win", "away": "Team2 Win", "draw": "Draw",
                   "over": "TO", "under": "TU", "yes": "Oba dajú gól: ÁNO", "no": "Oba dajú gól: NIE"}
 
 
+def _book_label(label: str, bookmaker: str) -> str:
+    """Názov trhu tak, ako ho nájdeš na stránke danej stávkovky (Bet365 má dva rôzne handicapy)."""
+    if bookmaker == "Bet365":
+        return label.replace("Handicap v zápase:", "Ázijský hendikep (Asian Handicap):")
+    return label
+
+
 def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
     if market.startswith("1h_"):
         return "1. polčas – " + _label(market[3:], outcome, sport, home, away)
@@ -108,7 +115,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
         name = "Tipsport" if leg.bookmaker == "TipsportCZ" else leg.bookmaker   # kurzy .cz = .sk (overené)
         lines += [
             f"<b>{e(name)}:</b>{age}",
-            f"▪️ {_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away)} → {leg.price}",
+            f"▪️ {_book_label(_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away), leg.bookmaker)} → {leg.price}",
             f"▪️ Stake: <code>{leg.stake:.2f}</code> {currency}{place}",
         ]
     payout = min(l.stake * l.price for l in sb.legs)     # garantovaná výplata (aj po zaokrúhlení)
