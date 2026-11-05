@@ -159,6 +159,21 @@ class PulseScoreTipsport:
                 continue
             canon = (m.get("canonicalMarket") or "").upper()
             period = (m.get("period") or "").upper()
+            if sport == "soccer" and period == "FIRST_HALF" and m.get("isActive", True):
+                # 1. polčas: 1X2 a góly – rovnaké pravidlá vo všetkých stávkovkách (len polčas)
+                hs = [x for x in m.get("selections", [])
+                      if x.get("canonicalOutcome") in OUTCOME and x.get("isActive", True) and x.get("odds")]
+                if canon in ("MATCH_RESULT",) and "1h_h2h" not in ev.markets:
+                    by = {OUTCOME[x["canonicalOutcome"]]: x for x in hs}
+                    if set(by) == {"home", "draw", "away"}:
+                        for outcome, x in by.items():
+                            ev.add_quote("1h_h2h", outcome, q(x["odds"]))
+                elif canon == "OVER_UNDER":
+                    for x in hs:
+                        key = totals_key(x.get("line"))
+                        if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
+                            ev.add_quote("1h_" + key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
+                continue
             if period not in WHOLE_MATCH:
                 continue
             sels = [x for x in m.get("selections", [])

@@ -269,6 +269,13 @@ class Bet365Event(_Base):
         self.cache_sec = cache_sec
         self._cache: dict[tuple, tuple[float, Event | None]] = {}
 
+    def fetched_last_minute(self) -> int:
+        return sum(1 for t, _ in self._cache.values() if time.time() - t < 60)
+
+    def is_cached(self, fi: str, sport: str = "soccer") -> bool:
+        hit = self._cache.get((sport, fi))
+        return bool(hit and time.time() - hit[0] < self.cache_sec)
+
     def get(self, fi: str, sport: str = "soccer") -> Event | None:
         if sport not in self.PATHS:
             return None

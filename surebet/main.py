@@ -262,18 +262,23 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
                    if q.bookmaker == "Bet365" and q.ref), None)
         if fi:
             seen.add(sb.event.id)
-            todo.append((sb.event, fi, sb.event.sport))
-        if len(todo) >= config.BET365_VERIFY_MAX:
+            cached = _b365_verifier.is_cached(fi, sb.event.sport)
+            # z pamäte (overené za poslednú minútu) zadarmo; nové sťahovania max. BET365_VERIFY_MAX
+            budget = min(config.BET365_VERIFY_MAX,
+                         config.BET365_VERIFY_PER_MIN - _b365_verifier.fetched_last_minute())
+            if cached or sum(1 for t in todo if not t[3]) < budget:
+                todo.append((sb.event, fi, sb.event.sport, cached))
+        if len(todo) >= 60:
             break
     if not todo:
-        return surebets
+        return [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
     changed = 0
     t0 = time.time()
     # súbežne: limit 1 request/s platí pre začiatky requestov, sťahovanie (0,5–8 s) sa môže prekrývať
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=len(todo)) as pool:
+    with ThreadPoolExecutor(max_workers=min(len(todo), 8)) as pool:
         fresh_list = list(pool.map(lambda t: _b365_verifier.get(t[1], t[2]), todo))
-    for (ev, fi, sport), fresh in zip(todo, fresh_list):
+    for (ev, fi, sport, _c), fresh in zip(todo, fresh_list):
         if fresh is None:
             continue
         fresh = _copy(fresh)
@@ -288,7 +293,7 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
                     ev.add_quote(market, o, q)
         changed += 1
     log.info("Bet365 overenie: %d/%d zápasov s čerstvým detailom za %.1f s", changed, len(todo), time.time() - t0)
-    return recompute() if changed else surebets
+    return recompute() if changed else [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
 
 
 RESEARCH_FILE = Path("live_research.jsonl")   # všetci live kandidáti (aj zahodení) – na vyhodnotenie nastavení
@@ -379,7 +384,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                                  round_to=config.STAKE_ROUND)
         surebets = compute()
         if feed is not None:                   # bežiaci scanner (nie --once/demo): over kurzy Bet365
-            surebets = _verify_bet365(events, surebets, compute)
+            # aj "takmer surebety": starý kurz Bet365 môže skrývať surebet, ktorý čerstvý kurz odhalí
+            near = find_surebets(events, config.TOTAL_STAKE, config.BET365_VERIFY_NEAR, config.MAX_PROFIT,
+                                 max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None)
+            surebets = _verify_bet365(events, surebets + [x for x in near if x.profit_pct < config.MIN_PROFIT],
+                                      compute) if near else surebets
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}

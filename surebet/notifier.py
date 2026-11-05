@@ -16,6 +16,8 @@ OUTCOME_LABELS = {"home": "Team1 Win", "away": "Team2 Win", "draw": "Draw",
 
 
 def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
+    if market.startswith("1h_"):
+        return "1. polčas – " + _label(market[3:], outcome, sport, home, away)
     if outcome in DC_LABELS:
         return DC_LABELS[outcome] + (" – riadny čas" if market.startswith("crossot_") else "")
     if market.startswith("crossot_"):
@@ -45,6 +47,8 @@ DC_LABELS = {"1X": "1X (domáci/remíza)", "X2": "X2 (remíza/hostia)", "12": "1
 
 
 def market_label(market: str) -> str:
+    if market.startswith("1h_"):
+        return "1. polčas " + market_label(market[3:])
     if market.startswith("crossot_"):
         return {"crossot_home": "1 (s predĺž.) vs X2", "crossot_away": "2 (s predĺž.) vs 1X"}[market]
     if market.startswith("cross_"):
