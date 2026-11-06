@@ -53,9 +53,20 @@ COUNTRIES_CS = {
     "tunisko": "tunisia", "alzirsko": "algeria", "nigerie": "nigeria", "kamerun": "cameroon",
     "kolumbie": "colombia", "ekvador": "ecuador", "egypt": "egypt", "slovakia": "slovakia",
 }
-STOPWORDS |= {"republic", "bk", "nk", "hk", "if", "ik"}   # "Czech Republic" = "Česko", "BK Hacken" = "Häcken"
+STOPWORDS |= {"republic", "bk", "nk", "hk", "if", "ik", "zbrojovka"}   # "Czech Republic" = "Česko", "BK Hacken" = "Häcken"
 CITY = {"munich": "munchen", "prague": "praha", "vienna": "wien", "cologne": "koln", "turin": "torino",
         "milan": "milano", "rome": "roma", "lisbon": "lisboa", "belgrade": "beograd", "warsaw": "warszawa"}
+
+
+# Kluby, ktoré stávkovky volajú úplne inak (doplniť podľa auditu párovania): názov -> spoločný názov
+CLUB_ALIASES = {
+    "nac": "breda", "nac breda": "breda", "roda jc": "roda kerkrade", "roda jc kerkrade": "roda kerkrade",
+    "young violets wien": "austria wien am", "young violets": "austria wien am",
+    "sfk vrchovina": "nove mesto na morave", "vrchovina": "nove mesto na morave",
+    "ofk banik lehota": "lehota pod vtacnikom", "banik lehota": "lehota pod vtacnikom",
+    "wests apia": "apia leichhardt", "wests apia fc": "apia leichhardt",
+    "the new saints": "tns", "psv eindhoven": "psv", "jong psv eindhoven": "jong psv",
+}
 
 
 @lru_cache(maxsize=50_000)
@@ -64,9 +75,17 @@ def normalize(name: str) -> str:
     name = re.sub(r"\s+Ž$", " women", name.strip())   # Tipsport: "Chemik Police Ž" = ženy
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     name = re.sub(r"[^a-z0-9 ]", " ", name.lower())
+    plain = " ".join(name.split())
+    for alias, canon in CLUB_ALIASES.items():          # celý názov alebo názov + marker (ženy, B…)
+        if plain == alias or plain.startswith(alias + " "):
+            name = canon + plain[len(alias):]
+            break
     # "Koege" = "Köge" (ö -> o) = "Koge": zjednotiť prepis prehlások
     tokens = [re.sub(r"([aou])e", r"\1", t) if len(t) > 3 else t for t in name.split() if t not in STOPWORDS]
     tokens = [CITY.get(t, COUNTRIES_CS.get(t, t)) for t in tokens]
+    tokens = [_SAME.get(t, t) for t in tokens]      # "(W)" = "Women" = "Ž" – rovnaké slovo pre porovnanie
+    # prepis z azbuky/češtiny: "Pjunik Jerevan" = "Pyunik Yerevan", "Chabarovsk" = "Khabarovsk"
+    tokens = [t.replace("j", "y").replace("kh", "ch") for t in tokens]
     if doubles:                                     # štvorhra: "A.S.Sanchez/Zaytseva" = "Sanchez/Zaytseva"
         tokens = [t for t in tokens if len(t) > 1] or tokens
     return " ".join(sorted(tokens))
@@ -104,7 +123,32 @@ def similarity(a: str, b: str) -> float:
         return 0.0
     if _contained(ta, tb) or _contained(tb, ta):
         return 0.9
+    for x, y in ((ta, tb), (tb, ta)):               # 'RW Essen' = 'Rot-Weiss Essen'
+        ex = _expand_abbr(x, y)
+        if ex != x and (sorted(ex) == sorted(y) or _contained(ex, y)):
+            return 0.9
     return SequenceMatcher(None, na, nb).ratio()
+
+
+def _expand_abbr(short: list[str], full: list[str]) -> list[str]:
+    """Skratku (2–3 písmená, ktorá v druhom názve nie je) nahradí slovami druhého názvu, ktorých
+    začiatočné písmená ju tvoria: 'rw' + ['essen', 'rot', 'weiss'] -> ['rot', 'weiss']."""
+    out, used = [], set(short)
+    for t in short:
+        if 2 <= len(t) <= 3 and t.isalpha() and t not in full:
+            pick = []
+            for ch in t:
+                w = next((f for f in full if f[0] == ch and f not in used and f not in pick), None)
+                if w is None:
+                    pick = None
+                    break
+                pick.append(w)
+            if pick:
+                out += pick
+                used.update(pick)
+                continue
+        out.append(t)
+    return out
 
 
 def _copy(ev: Event) -> Event:

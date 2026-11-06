@@ -131,11 +131,18 @@ class Bet365Main(_Base):
     def __init__(self, api_key: str, sports: list[str]):
         super().__init__(api_key)
         self.sports = [s for s in sports if s in SPORT_PATH]
+        self._last: dict[str, list[Event]] = {}   # posledné známe zápasy športu (pri výpadku requestu)
 
     def fetch(self) -> list[Event]:
         events = []
         for sport in self.sports:
-            data = self._get(SPORT_PATH[sport]) or {}
+            data = self._get(SPORT_PATH[sport])
+            if data is None:                   # request zlyhal – nechaj posledné známe, nezmiznú celé ligy
+                events += self._last.get(sport, [])
+                log.warning("Bet365 %s: výpis zlyhal – ponechávam %d posledných zápasov",
+                            sport, len(self._last.get(sport, [])))
+                continue
+            start_n = len(events)
             n = 0
             for league in data.get("leagues", []):
                 if league.get("league", "").startswith("Esoccer"):
@@ -178,6 +185,7 @@ class Bet365Main(_Base):
                                                        slip(raw.get("fi"), o.get("id"), o.get("od")), raw.get("fi")))
                     events.append(ev)
                     n += 1
+            self._last[sport] = events[start_n:]
             log.info("Bet365 %s: %d zápasov", sport, n)
         return events
 

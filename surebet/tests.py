@@ -158,6 +158,8 @@ def run():
     assert len(m2) == 2
     assert _sim("M.Guo/H.Shi", "Guo/Shi") == 1 and _sim("Köge", "HB Koege") > 0.85
     assert _sim("Bayern München Ž", "Bayern Munich (W)") > 0.9
+    assert _sim("RW Essen", "Rot-Weiss Essen") >= 0.9 and _sim("Pjunik Jerevan", "Pyunik Yerevan") == 1
+    assert _sim("Breda", "NAC") == 1 and _sim("Llandudno", "The New Saints") < 0.5
     print("Všetky testy prešli ✅")
 
 
