@@ -11,5 +11,5 @@ na tvoj server. Nič neklikne, nič nepodáva, nerieši CAPTCHA.
 6. Klikni na ikonu rozšírenia (puzzle vpravo hore → Surebet zber kurzov), vlož adresu servera
    `http://161.97.76.215:8090` a token, klikni **Uložiť**.
 7. Otvor v Chrome stránky ifortuna.sk, nike.sk a doxxbet.sk (ponuka futbalu / hokeja / tenisu)
-   a nechaj ich otvorené. Rozšírenie ich každé 2 min obnoví (dá sa zmeniť, 0 = vypnuté).
+   a nechaj ich otvorené. Rozšírenie ich každých 30 s obnoví (dá sa zmeniť, 0 = vypnuté, menej ako 30 s Chrome nedovolí).
 8. V paneli → 🧩 Rozšírenie uvidíš, koľko odpovedí už prišlo.
