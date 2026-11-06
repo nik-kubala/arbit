@@ -13,6 +13,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -347,6 +348,32 @@ def create_app() -> Flask:
             if isinstance(it, dict) and save_capture(it):
                 saved += 1
         return jsonify(ok=True, saved=saved)
+
+    @app.get("/api/ingest-files")
+    def ingest_files():
+        """Rozbor zachytených odpovedí: zoznam (bez key) alebo obsah jednej (key=)."""
+        from .providers.extension import BOOKS, ROOT
+        book, key = request.args.get("book", ""), request.args.get("key", "")
+        if book not in BOOKS:
+            return jsonify(error="book?"), 400
+        d = ROOT / book
+        if key:
+            f = d / f"{key}.json"
+            if not re.fullmatch(r"[0-9a-f]{20}", key) or not f.exists():
+                return jsonify(error="nie je"), 404
+            return Response(f.read_text(encoding="utf-8"), mimetype="application/json")
+        out = []
+        for f in sorted(d.glob("*.json"), key=lambda p: -p.stat().st_mtime):
+            try:
+                j = json.loads(f.read_text(encoding="utf-8"))
+            except ValueError:
+                continue
+            data = j.get("data")
+            summ = {k: (len(v) if isinstance(v, (list, dict)) else v) for k, v in data.items()} \
+                if isinstance(data, dict) else {"list": len(data) if isinstance(data, list) else None}
+            out.append({"key": f.stem, "url": j.get("url"), "body": j.get("body"), "ts": j.get("ts"),
+                        "bytes": f.stat().st_size, "summary": {k: v for k, v in list(summ.items())[:15]}})
+        return jsonify(files=out)
 
     @app.get("/api/ingest-ws")
     def ingest_ws():
