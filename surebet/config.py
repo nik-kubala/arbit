@@ -76,7 +76,7 @@ MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
 # Moje stávkovky: hlavný tip len z nich (časti názvov, napr. "bet365,tipsport,pinnacle,orbit"); prázdne = všetky
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
 # Surebety s týmito stávkovkami neposielať do Telegramu, len uložiť do histórie (skúšobné obdobie)
-SILENT_BOOKS = [b.lower() for b in _list("SILENT_BOOKS", "pinnacle,orbit")]
+SILENT_BOOKS = [b.lower() for b in _list("SILENT_BOOKS", "pinnacle,orbit,stake")]
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 # Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
 # Prematch: len zápasy, ktoré začínajú do X hodín (vzdialenejšie majú staré kurzy a zbytočne berú requesty)
