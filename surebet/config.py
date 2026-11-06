@@ -70,7 +70,7 @@ TELEGRAM_LIVE_CHAT_ID = os.getenv("TELEGRAM_LIVE_CHAT_ID", "")
 
 TOTAL_STAKE = float(os.getenv("TOTAL_STAKE", "100"))
 CURRENCY = os.getenv("CURRENCY", "€")
-STAKE_ROUND = float(os.getenv("STAKE_ROUND", "1"))   # 1 = celé eurá (60,83 -> 61), 0 = presné vklady na centy
+STAKE_ROUND = 1.0   # vklady vždy na celé eurá (60,83 -> 61) – pevne, nie je v nastaveniach (6. 11. 2026)
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Bratislava")
 MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
 # Moje stávkovky: hlavný tip len z nich (časti názvov, napr. "bet365,tipsport,pinnacle,orbit"); prázdne = všetky

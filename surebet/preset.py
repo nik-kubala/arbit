@@ -60,7 +60,6 @@ COMMON = {
     "BET365_DETAIL_LEAGUES": BET365_DETAIL,
     "BET365_DETAIL_INTERVAL_SEC": "60",
     "INTERVAL_SEC": "60",
-    "STAKE_ROUND": "1",              # celé eurá (60,83 -> 61) – nenápadnejšie pre stávkovku
     "LIVE_ENABLED": "1",
     "LIVE_INTERVAL_SEC": "3",
     "PULSESCORE_BOOKS": "ps3838,orbitxch,stake",   # Pinnacle (Pinbet88) a burza Orbit cez Bet-Football + Stake
