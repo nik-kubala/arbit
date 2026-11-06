@@ -152,8 +152,10 @@ class PulseScoreTipsport:
         upd = _parse_time(raw["updatedAt"]).timestamp() if raw.get("updatedAt") else None
         link = tipsport_link(raw.get("slug")) if book == "TipsportCZ" else BOOK_LINK.get(book, lambda r: None)(raw)
 
+        ref = str(raw.get("eventId") or "") or None   # ID zápasu u PulseScore – na čerstvé overenie
+
         def q(price):
-            return Quote(book, float(price), link, upd)
+            return Quote(book, float(price), link, upd, ref=ref)
         for m in raw.get("markets", []):
             if not m.get("isActive", True):
                 continue
@@ -331,3 +333,43 @@ class PulseScoreBook:
             self._known = {**self._known, **fresh}
             log.warning("%s: niektoré strany zlyhali – nechávam posledné známe zápasy", self.name)
         return list(self._known.values())
+
+
+API_SPORT = {v: k for k, v in SPORTS.items()}      # náš šport -> cesta v API ("icehockey" -> "ice-hockey")
+BOOK_KEYS = {v: k for k, v in BOOK_NAMES.items()}  # "TipsportCZ" -> "tipsport"
+
+
+class PulseScoreEventDetail:
+    """Čerstvý kurz jedného zápasu: GET /api/{book}/{sport}/events/{id} (1 request, rovnaký limit 1/s
+    ako sťahovanie strán – ide cez spoločný RateLimiter). Krátka pamäť, aby sa ten istý zápas
+    nesťahoval v každom skene."""
+
+    def __init__(self, api_key: str, cache_sec: float = 20):
+        self.api_key, self.cache_sec = api_key, cache_sec
+        self._books: dict[str, PulseScoreBook] = {}
+        self._cache: dict[tuple, tuple[float, Event | None]] = {}
+
+    def get(self, bookmaker: str, sport: str, eid: str):
+        """Event = čerstvé kurzy · None = zápas už nie je v ponuke (začal/zrušený) · False = request zlyhal."""
+        book, path_sport = BOOK_KEYS.get(bookmaker), API_SPORT.get(sport)
+        if not book or not path_sport or not eid:
+            return False
+        key = (book, eid)
+        hit = self._cache.get(key)
+        if hit and time.time() - hit[0] < self.cache_sec:
+            return hit[1]
+        client = self._books.get(book) or self._books.setdefault(book, PulseScoreBook(self.api_key, book, []))
+        data = client._get(f"/{path_sport}/events/{eid}")
+        if data is None:
+            return False                       # chyba siete / limit – nechaj pôvodné kurzy
+        raw = data.get("data")
+        ev = None
+        if raw:
+            if book in EXCHANGES:
+                from .. import config
+                raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
+            ev = PulseScoreTipsport._parse(raw, sport, bookmaker, f"ps-{book}")
+        self._cache[key] = (time.time(), ev)
+        if len(self._cache) > 2000:
+            self._cache = {k: v for k, v in self._cache.items() if time.time() - v[0] < self.cache_sec}
+        return ev

@@ -76,6 +76,10 @@ MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
 # Moje stávkovky: hlavný tip len z nich (časti názvov, napr. "bet365,tipsport,pinnacle,orbit"); prázdne = všetky
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
+# Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
+VERIFY_BOOKS = [b.lower() for b in _list("VERIFY_BOOKS", "tipsport")]
+VERIFY_BOOKS_AGE_SEC = int(os.getenv("VERIFY_BOOKS_AGE_SEC", "30"))   # kurz mladší netreba overovať
+VERIFY_BOOKS_MAX = int(os.getenv("VERIFY_BOOKS_MAX", "4"))            # max. zápasov za jeden sken
 MAX_PROFIT = float(os.getenv("MAX_PROFIT", "30.0"))   # nad tým zahodiť úplne
 WARN_ABOVE = float(os.getenv("WARN_ABOVE", "10.0"))   # nad tým poslať s varovaním
 INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet
