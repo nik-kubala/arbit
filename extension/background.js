@@ -31,3 +31,25 @@ async function flush() {
 setInterval(flush, 2000);
 
 // Obnovovanie kariet rieši content.js (každá karta sama, X sekúnd po úplnom načítaní).
+
+// Samoaktualizácia: keď Claude nahrá do priečinka rozšírenia novú verziu, rozšírenie sa samo znovu načíta
+// (nemusíš klikať ↻) a obnoví otvorené karty stávkoviek, aby bežala nová verzia.
+const OWN_FILES = ["manifest.json", "inject.js", "content.js", "background.js", "popup.html", "popup.js"];
+let ownSig = null;
+async function checkSelfUpdate() {
+  try {
+    let sig = "";
+    for (const f of OWN_FILES) sig += (await (await fetch(chrome.runtime.getURL(f), { cache: "no-store" })).text()).length + ":" ;
+    const txt = await (await fetch(chrome.runtime.getURL("background.js"), { cache: "no-store" })).text();
+    sig += txt.length + txt.slice(-200);
+    if (ownSig === null) ownSig = sig;
+    else if (sig !== ownSig) { await flush(); chrome.runtime.reload(); }
+  } catch (e) {}
+}
+setInterval(checkSelfUpdate, 10000);
+checkSelfUpdate();
+chrome.runtime.onInstalled.addListener(async (d) => {
+  if (d.reason !== "update") return;
+  const tabs = await chrome.tabs.query({ url: ["https://*.ifortuna.sk/*", "https://*.nike.sk/*", "https://*.doxxbet.sk/*"] });
+  for (const t of tabs) chrome.tabs.reload(t.id);
+});
