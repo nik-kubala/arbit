@@ -145,6 +145,19 @@ def run():
     assert _sim("Česko", "Czech Republic") == 1 and _sim("Španělsko", "Spain") == 1
     assert _sim("Slovensko U20", "Slovakia U20") == 1 and _sim("Slovensko U20", "Slovakia") == 0
     assert _sim("Chemik Police Ž", "Chemik Police") == 0 and _sim("Chemik Police Ž", "Chemik Police (W)") > 0.9
+    # Tenis: Tipsport má iný (odhadovaný) čas – rovnaké mená do 3 h sa spárujú, podobné nie
+    from .matcher import merge_sources as _ms
+    t0 = datetime(2026, 11, 6, 10, 0, tzinfo=timezone.utc)
+    def te(bk, h, a, mins):
+        e = Event(bk + h, "tennis", "L", h, a, t0 + timedelta(minutes=mins))
+        e.add_quote("h2h", "home", Quote(bk, 2.0)); e.add_quote("h2h", "away", Quote(bk, 1.9))
+        return e
+    m2 = _ms([[te("TipsportCZ", "Gill Felix", "Clarke Jay", 0)], [te("Bet365", "Felix Gill", "Jay Clarke", 40)]])
+    assert len(m2) == 1, m2
+    m2 = _ms([[te("TipsportCZ", "Gill Felix", "Clarke Jay", 0)], [te("Bet365", "Felix Gill", "Jay Clarkson", 40)]])
+    assert len(m2) == 2
+    assert _sim("M.Guo/H.Shi", "Guo/Shi") == 1 and _sim("Köge", "HB Koege") > 0.85
+    assert _sim("Bayern München Ž", "Bayern Munich (W)") > 0.9
     print("Všetky testy prešli ✅")
 
 

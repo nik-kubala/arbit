@@ -53,15 +53,22 @@ COUNTRIES_CS = {
     "tunisko": "tunisia", "alzirsko": "algeria", "nigerie": "nigeria", "kamerun": "cameroon",
     "kolumbie": "colombia", "ekvador": "ecuador", "egypt": "egypt", "slovakia": "slovakia",
 }
-STOPWORDS |= {"republic"}                       # "Czech Republic" = "Česko"
+STOPWORDS |= {"republic", "bk", "nk", "hk", "if", "ik"}   # "Czech Republic" = "Česko", "BK Hacken" = "Häcken"
+CITY = {"munich": "munchen", "prague": "praha", "vienna": "wien", "cologne": "koln", "turin": "torino",
+        "milan": "milano", "rome": "roma", "lisbon": "lisboa", "belgrade": "beograd", "warsaw": "warszawa"}
 
 
 @lru_cache(maxsize=50_000)
 def normalize(name: str) -> str:
+    doubles = "/" in name
     name = re.sub(r"\s+Ž$", " women", name.strip())   # Tipsport: "Chemik Police Ž" = ženy
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     name = re.sub(r"[^a-z0-9 ]", " ", name.lower())
-    tokens = [COUNTRIES_CS.get(t, t) for t in name.split() if t not in STOPWORDS]
+    # "Koege" = "Köge" (ö -> o) = "Koge": zjednotiť prepis prehlások
+    tokens = [re.sub(r"([aou])e", r"\1", t) if len(t) > 3 else t for t in name.split() if t not in STOPWORDS]
+    tokens = [CITY.get(t, COUNTRIES_CS.get(t, t)) for t in tokens]
+    if doubles:                                     # štvorhra: "A.S.Sanchez/Zaytseva" = "Sanchez/Zaytseva"
+        tokens = [t for t in tokens if len(t) > 1] or tokens
     return " ".join(sorted(tokens))
 
 
@@ -118,14 +125,26 @@ def _swap_sides(ev: Event) -> None:
     ev.markets = new
 
 
+# Tenis: Tipsport má odhadovaný čas podľa poradia na kurte (často ±30–60 min od ostatných);
+# futbal: občas posun o hodinu (časové pásmo u jedného zdroja). Pri väčšom rozdiele musia obe mená sedieť.
+LOOSE_TIME = {"tennis": timedelta(hours=3), "soccer": timedelta(minutes=65), "icehockey": timedelta(minutes=65),
+              "volleyball": timedelta(hours=2), "esports": timedelta(minutes=90)}
+
+
 def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str | None:
     """Vráti 'same', 'swapped' alebo None."""
     if a.sport != b.sport or a.live != b.live:
         return None
-    if not a.live and abs(a.start - b.start) > time_tol:
+    diff = abs(a.start - b.start) if not a.live else timedelta(0)
+    if diff > LOOSE_TIME.get(a.sport, time_tol):
         return None
+    loose = diff > time_tol            # čas nesedí presne -> mená musia sedieť takmer presne
     for rel, (h, w) in (("same", (b.home, b.away)), ("swapped", (b.away, b.home))):
         s1, s2 = similarity(a.home, h), similarity(a.away, w)
+        if loose:
+            if s1 >= 0.95 and s2 >= 0.95:
+                return rel
+            continue
         # obe mená sedia, alebo jedno sedí takmer presne a druhé aspoň čiastočne
         # (napr. 'Bayern Munich' vs 'Bayern München') – v rovnakom čase a športe
         if (s1 >= threshold and s2 >= threshold) or (max(s1, s2) >= 0.95 and min(s1, s2) >= 0.5):
@@ -161,8 +180,10 @@ def merge_sources(
                 cands = index.get((ev.sport, True, 0), [])
             else:
                 b = _bucket(ev, size)
-                cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, False, b + d), [])]
-                cands.sort(key=lambda m: order[id(m)])
+                span = max(1, -(-int(LOOSE_TIME.get(ev.sport, time_tol).total_seconds()) // size))
+                cands = [m for d in range(-span, span + 1) for m in index.get((ev.sport, False, b + d), [])]
+                cands.sort(key=lambda m: (abs((m.start - ev.start).total_seconds()) > time_tol.total_seconds(),
+                                          order[id(m)]))
             target = None
             for m in cands:
                 if si in used[id(m)]:      # dva zápasy z jedného zdroja nie sú ten istý zápas
