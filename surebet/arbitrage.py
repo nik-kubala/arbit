@@ -71,9 +71,11 @@ CROSS_OT = (("home", "X2"), ("away", "1X"))
 
 
 def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
-           books: list[str] | None = None) -> list[Quote]:
+           books: list[str] | None = None, exclude: list[str] | None = None) -> list[Quote]:
     if books:
         quotes = [q for q in quotes if book_ok(q.bookmaker, books)]
+    if exclude:
+        quotes = [q for q in quotes if not book_ok(q.bookmaker, exclude)]
     if not max_age_sec:
         return quotes
     return [q for q in quotes if q.updated is None or now - q.updated <= max_age_sec]
@@ -116,12 +118,13 @@ def find_surebets(
     max_age_sec: float | None = None,
     round_to: float = 0,
     books: list[str] | None = None,
+    exclude: list[str] | None = None,
 ) -> list[Surebet]:
     import time
     now = time.time()
     found: list[Surebet] = []
     for ev in events:
-        markets = {m: {o: _fresh(q, max_age_sec, now, books) for o, q in out.items()} for m, out in ev.markets.items()}
+        markets = {m: {o: _fresh(q, max_age_sec, now, books, exclude) for o, q in out.items()} for m, out in ev.markets.items()}
         h2h, dc = markets.get("h2h", {}), markets.get("dc", {})
         if ev.sport == "soccer" and h2h and dc:
             for single, double, label in CROSS_DC:

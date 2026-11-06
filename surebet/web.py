@@ -36,6 +36,7 @@ WEB_SERVICE = "surebet-web"
 # Nastavenia, ktoré sa dajú meniť z panelu (bez tajných kľúčov)
 SETTINGS = {
     "MIN_PROFIT": ("Min. zisk na notifikáciu (%)", "number"),
+    "SILENT_BOOKS": ("Len do histórie, nie do Telegramu – tipy s týmito stávkovkami (1 na riadok, napr. pinnacle, orbit; prázdne = posielať všetko)", "list"),
     "SHOW_BACKUP": ("Záložná kombinácia v správe (1 = áno, 0 = nie)", "number"),
     "MAX_HOURS_AHEAD": ("Prematch: len zápasy do X hodín od teraz (napr. 48 = 2 dni; 0 = všetky)", "number"),
     "TIPSPORT_NEAR_HOURS": ("Tipsport: zápasy do X hodín sťahovať každé kolo (0 = vždy všetko)", "number"),
@@ -592,7 +593,7 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
   <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div></div><pre id="lrep" style="white-space:pre-wrap;font-size:13px"></pre>${histStats(all)}${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th><th>Vydržal</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
   <td>${r.test?'<span class="pill">🧪 TEST</span> ':''}${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
-  <td>${ordLegs(r.legs).map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td><td>${lifeCell(r)}</td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
+  <td>${ordLegs(r.legs).map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}${r.silent?'<div class="meta">🔇 len server</div>':""}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td><td>${lifeCell(r)}</td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
  if(tab==="log"){const draw=async()=>{const j=await api("/api/log?n=300");if(g!==gen)return;const el=$("#logpre");const atEnd=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-30;
    m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Log scannera</h2><span class="meta">obnovuje sa každých 5 s</span></div>
    <pre id="logpre" style="margin-top:12px">${esc((j.lines||[]).join("\\n"))}</pre>`;const p=$("#logpre");if(atEnd)p.scrollTop=p.scrollHeight};
@@ -638,7 +639,8 @@ function histStats(rows){if(!rows.length)return"";const by={},pairs={};
  const first=Math.min(...rows.map(r=>r.sent_at||Infinity));
  const sp=Object.entries(by).sort((a,b)=>b[1].n-a[1].n).map(([k,b])=>`<tr><td>${esc(SPORT_SK[k]||k)}</td><td class="num"><b>${b.n}</b></td><td class="num">${b.n-b.live}</td><td class="num">${b.live}</td><td class="num">${(b.p/b.n).toFixed(2)} %</td></tr>`).join("");
  const pp=Object.entries(pairs).sort((a,b)=>b[1]-a[1]).slice(0,10).map(([k,n])=>`<tr><td>${esc(k)}</td><td class="num"><b>${n}</b></td></tr>`).join("");
- return `<h3>Štatistika – ${rows.length} tipov od ${new Date(first*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</h3>
+ const nSil=rows.filter(r=>r.silent).length;
+ return `<h3>Štatistika – ${rows.length} tipov${nSil?` (z toho 🔇 len server: ${nSil})`:""} od ${new Date(first*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</h3>
  <div class="two"><div class="tw"><table><tr><th>Šport</th><th class="num">Tipov</th><th class="num">Prematch</th><th class="num">Live</th><th class="num">Ø zisk</th></tr>${sp}</table></div>
  <div class="tw"><table><tr><th>Stávkovky</th><th class="num">Tipov</th></tr>${pp}</table></div></div>
  ${aheadStats(rows)}`}

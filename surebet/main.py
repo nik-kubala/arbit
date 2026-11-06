@@ -435,6 +435,18 @@ def _live_filter(events: list) -> list:
     return out
 
 
+def _is_silent(sb) -> bool:
+    return bool(config.SILENT_BOOKS) and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in sb.legs)
+
+
+def _with_silent(find) -> list:
+    """Surebety bez SILENT_BOOKS (idú do Telegramu) + navyše tie so SILENT_BOOKS (len história).
+    Dva výpočty, aby "tichá" stávkovka s lepším kurzom nezakryla surebet medzi ostatnými."""
+    if not config.SILENT_BOOKS:
+        return find()
+    return find(exclude=config.SILENT_BOOKS) + [x for x in find() if _is_silent(x)]
+
+
 def _extras(best, live: bool) -> str:
     """Záložná kombinácia a lepší surebet mimo mojich stávkoviek (MY_BOOKS) – doplnok k správe."""
     out = ""
@@ -443,12 +455,15 @@ def _extras(best, live: bool) -> str:
     try:
         if config.SHOW_BACKUP:
             alt = alternative(best, config.TOTAL_STAKE, age, config.STAKE_ROUND, my)
+            if alt and config.SILENT_BOOKS and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in alt.legs):
+                alt = None                     # záloha so "silent" stávkovkou nejde do Telegramu
             if alt:
                 out += "\n\n" + format_alt(alt, "🔁 Záloha", config.CURRENCY)
         if my:
             better = [x for x in find_surebets([best.event], config.TOTAL_STAKE, best.profit_pct + 0.2,
                                                config.MAX_PROFIT, age, config.STAKE_ROUND)
-                      if any(not book_ok(l.bookmaker, my) for l in x.legs)]
+                      if any(not book_ok(l.bookmaker, my) for l in x.legs)
+                      and not (config.SILENT_BOOKS and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in x.legs))]
             if better:
                 out += "\n\n" + format_alt(better[0], "💡 Mimo tvojich stávkoviek", config.CURRENCY)
     except Exception:  # noqa: BLE001 – doplnok nesmie zastaviť odoslanie tipu
@@ -471,14 +486,16 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         _research(events)                      # pred filtrom: zapíše aj kandidátov, ktorých ochrany zahodia
         _track(events, True)
         events = _live_filter(events)
-        surebets = find_surebets(events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
-                                 max_age_sec=config.LIVE_MAX_AGE_SEC or None,
-                                 round_to=config.STAKE_ROUND, books=config.MY_BOOKS or None)
+        surebets = _with_silent(lambda **kw: find_surebets(
+            events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
+            max_age_sec=config.LIVE_MAX_AGE_SEC or None, round_to=config.STAKE_ROUND,
+            books=config.MY_BOOKS or None, **kw))
     else:
         def compute():
-            return find_surebets(events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
-                                 max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None,
-                                 round_to=config.STAKE_ROUND, books=config.MY_BOOKS or None)
+            return _with_silent(lambda **kw: find_surebets(
+                events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
+                max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
+                books=config.MY_BOOKS or None, **kw))
         surebets = compute()
         if feed is not None:                   # bežiaci scanner (nie --once/demo): over kurzy Bet365
             # aj "takmer surebety": starý kurz Bet365 môže skrývať surebet, ktorý čerstvý kurz odhalí
@@ -495,8 +512,19 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     for sb in surebets:
         by_event.setdefault(sb.event.id, []).append(sb)
 
+    # SILENT_BOOKS (napr. Pinnacle, Orbit): surebety s nimi sa do Telegramu neposielajú, len sa zapíšu
+    # do histórie a sledujú (ako dlho platili) – na vyhodnotenie predtým, než ich pustíme ľuďom
+    groups = []
+    for g in by_event.values():
+        loud = [x for x in g if not _is_silent(x)]
+        quiet = [x for x in g if _is_silent(x)]
+        if loud:
+            groups.append((loud, False))
+        if quiet:
+            groups.append((quiet, True))
+
     new = 0
-    for group in by_event.values():
+    for group, silent in groups:
         group.sort(key=lambda x: x.profit_pct, reverse=True)
         best = group[0]
         # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA
@@ -504,6 +532,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             ekey = f"live|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.date()}"
         else:
             ekey = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
+        if silent:
+            ekey = "silent|" + ekey
         with _sent_lock:
             prev = sent.get(ekey)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
@@ -526,7 +556,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if len(group) > 1:
             others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])
             text += f"\n\n➕ Ďalšie na tomto zápase: {others}"
-        if edit_mid and hasattr(notifier, "edit"):
+        if silent:
+            res = True                 # len história a sledovanie, bez Telegramu
+        elif edit_mid and hasattr(notifier, "edit"):
             text = f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n" + text
             res = notifier.edit(edit_mid, text) and edit_mid
         else:
@@ -546,6 +578,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 rec = _sb_dict(best, first_seen.get(best.key) or time.time())
                 rec["sent_at"] = time.time()
                 rec["others"] = [{"market": market_label(x.market), "profit": x.profit_pct} for x in group[1:]]
+                if silent:
+                    rec["silent"] = True
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             log.exception("Zápis histórie zlyhal")
