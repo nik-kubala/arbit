@@ -45,3 +45,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (kolo líg ~1,9 -> ~2,6 min). Zapnúť len na čas merania a len s jeho súhlasom.
 - **Chrome rozšírenie (`extension/`, 7. 11. 2026):** používateľ výslovne chce obnovovanie kariet stávkoviek každých 5 s
   (beží v jeho vlastnom Chrome, riziko blokovania IP/účtu pozná). Predvolené `reloadSec=5`, 0 = vypnuté.
+- **7. 11. 2026: nové stávkovky (rozšírenie Fortuna/Niké/DOXXbet) len PREMATCH.** Live z nich nezbierať ani nerozvíjať
+  (parsery v `providers/extension.py` live zápasy a začaté zápasy zahadzujú).
