@@ -62,6 +62,7 @@ class Fortuna:
         self.session.headers.update({"Accept": "application/json"})
         self._detail: dict[str, tuple[float, list]] = {}    # fixtureId -> (kedy, všetky trhy)
         self._blocked = 0
+        self._blocked_at = 0.0
 
     def _get(self, path: str, **params):
         RateLimiter.wait("fortuna", self.min_interval)        # šetrne: max. 1 request/s
@@ -87,8 +88,12 @@ class Fortuna:
         for sid in self.sports:
             for page in range(0, 30):
                 if self._blocked >= 3:
-                    log.warning("Fortuna blokuje toto pripojenie – sken Fortuny preskočený")
-                    return []
+                    if not self._blocked_at:
+                        self._blocked_at = time.time()
+                        log.warning("Fortuna blokuje toto pripojenie (403) – skúsim znova o 30 min")
+                    if time.time() - self._blocked_at < 1800:
+                        return []
+                    self._blocked, self._blocked_at = 0, 0.0
                 data = self._get(f"/structure/api/v1_0/sport/{sid}/matches", timeFilter="all", pageSize=200,
                                  page=page)
                 if not data:
