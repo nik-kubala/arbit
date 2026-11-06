@@ -154,11 +154,18 @@ class PulseScoreTipsport:
 
         ref = str(raw.get("eventId") or "") or None   # ID zápasu u PulseScore – na čerstvé overenie
 
+        # Orbit (burza): odkaz priamo na konkrétny trh, nech netreba hľadať (slug "/customer/sport/1/event/ID")
+        orbit = re.match(r"/customer/sport/(\d+)/event/", raw.get("slug") or "") if book.startswith("Orbit") else None
+        cur = {"link": link}
+
         def q(price):
-            return Quote(book, float(price), link, upd, ref=ref)
+            return Quote(book, float(price), cur["link"], upd, ref=ref)
         for m in raw.get("markets", []):
             if not m.get("isActive", True):
                 continue
+            if orbit:
+                cur["link"] = (f"https://www.orbitxch.com/customer/sport/{orbit.group(1)}/market/{m['marketId']}"
+                               if m.get("marketId") else f"https://www.orbitxch.com{raw['slug']}")
             canon = (m.get("canonicalMarket") or "").upper()
             period = (m.get("period") or "").upper()
             if sport == "soccer" and period == "FIRST_HALF" and m.get("isActive", True):
