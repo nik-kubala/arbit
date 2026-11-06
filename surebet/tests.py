@@ -140,6 +140,11 @@ def run():
     calls.clear(); pages[1] = [_raw(1, 2)]                       # zápas 2 zmizol
     got = {e.home for e in pb.fetch()}
     assert calls == [1, 2] and got == {"H1", "H3", "H4", "H5"}, (calls, got)   # 2. kolo: len blízke
+    # Tipsport: české názvy krajín a "Ž" = ženy
+    from .matcher import similarity as _sim
+    assert _sim("Česko", "Czech Republic") == 1 and _sim("Španělsko", "Spain") == 1
+    assert _sim("Slovensko U20", "Slovakia U20") == 1 and _sim("Slovensko U20", "Slovakia") == 0
+    assert _sim("Chemik Police Ž", "Chemik Police") == 0 and _sim("Chemik Police Ž", "Chemik Police (W)") > 0.9
     print("Všetky testy prešli ✅")
 
 

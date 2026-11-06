@@ -36,11 +36,32 @@ def _markers(tokens: list[str]) -> set[str]:
     return {_SAME.get(t, t) for t in tokens if t in MARKERS}
 
 
+# Tipsport píše krajiny po česky ("Španělsko", "Česko Ž") – preklad na angličtinu ako u ostatných
+COUNTRIES_CS = {
+    "cesko": "czech", "czechia": "czech", "slovensko": "slovakia", "spanelsko": "spain", "litva": "lithuania",
+    "rakousko": "austria", "svedsko": "sweden", "kanada": "canada", "svycarsko": "switzerland",
+    "nemecko": "germany", "francie": "france", "italie": "italy", "anglie": "england", "skotsko": "scotland",
+    "irsko": "ireland", "polsko": "poland", "madarsko": "hungary", "slovinsko": "slovenia",
+    "chorvatsko": "croatia", "srbsko": "serbia", "rumunsko": "romania", "bulharsko": "bulgaria",
+    "recko": "greece", "turecko": "turkey", "turkiye": "turkey", "ukrajina": "ukraine", "rusko": "russia",
+    "belorusko": "belarus", "lotyssko": "latvia", "estonsko": "estonia", "finsko": "finland",
+    "norsko": "norway", "dansko": "denmark", "nizozemsko": "netherlands", "holandsko": "netherlands",
+    "belgie": "belgium", "portugalsko": "portugal", "japonsko": "japan", "cina": "china",
+    "kazachstan": "kazakhstan", "brazilie": "brazil", "mexiko": "mexico", "australie": "australia",
+    "gruzie": "georgia", "armenie": "armenia", "albanie": "albania", "izrael": "israel", "kypr": "cyprus",
+    "lucembursko": "luxembourg", "moldavsko": "moldova", "azerbajdzan": "azerbaijan", "maroko": "morocco",
+    "tunisko": "tunisia", "alzirsko": "algeria", "nigerie": "nigeria", "kamerun": "cameroon",
+    "kolumbie": "colombia", "ekvador": "ecuador", "egypt": "egypt", "slovakia": "slovakia",
+}
+STOPWORDS |= {"republic"}                       # "Czech Republic" = "Česko"
+
+
 @lru_cache(maxsize=50_000)
 def normalize(name: str) -> str:
+    name = re.sub(r"\s+Ž$", " women", name.strip())   # Tipsport: "Chemik Police Ž" = ženy
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     name = re.sub(r"[^a-z0-9 ]", " ", name.lower())
-    tokens = [t for t in name.split() if t not in STOPWORDS]
+    tokens = [COUNTRIES_CS.get(t, t) for t in name.split() if t not in STOPWORDS]
     return " ".join(sorted(tokens))
 
 
