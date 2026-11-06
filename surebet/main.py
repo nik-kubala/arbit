@@ -286,15 +286,23 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
                 todo.append((sb.event, fi, sb.event.sport, cached, max_age))
         if len(todo) >= 60:
             break
-    if not todo:
-        return [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
+    # Sťahovanie čerstvých detailov beží NA POZADÍ (nebrzdí sken): čo je už v pamäti, použije sa hneď;
+    # ostatné sa zaradia do fronty a surebet sa pošle v ďalšom skene, keď detail dorazí.
+    _start_b365_workers()
+    waiting, cached_todo = set(), []
+    for ev, fi, sport, cached, max_age in todo:
+        if cached:
+            cached_todo.append((ev, fi, sport, max_age))
+            continue
+        key = (sport, fi)
+        with _b365_lock:
+            if key not in _b365_pending:
+                _b365_pending.add(key)
+                _b365_queue.put((fi, sport, max_age))
+        waiting.add(ev.id)
     changed = 0
-    t0 = time.time()
-    # súbežne: limit 1 request/s platí pre začiatky requestov, sťahovanie (0,5–8 s) sa môže prekrývať
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(len(todo), 8)) as pool:
-        fresh_list = list(pool.map(lambda t: _b365_verifier.get(t[1], t[2], t[4]), todo))
-    for (ev, fi, sport, _c, _m), fresh in zip(todo, fresh_list):
+    for ev, fi, sport, max_age in cached_todo:
+        fresh = _b365_verifier.get(fi, sport, max_age)     # z pamäte – bez requestu
         if fresh is None:
             continue
         fresh = _copy(fresh)
@@ -308,8 +316,42 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
                 for q in qs:
                     ev.add_quote(market, o, q)
         changed += 1
-    log.info("Bet365 overenie: %d/%d zápasov s čerstvým detailom za %.1f s", changed, len(todo), time.time() - t0)
-    return recompute() if changed else [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
+    if waiting or changed:
+        log.info("Bet365 overenie: %d z pamäte, %d čaká na čerstvý detail (na pozadí)", changed, len(waiting))
+    out = recompute() if changed else [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
+    # zápas, ktorého Bet365 kurz sa práve overuje, počká na ďalší sken (s čerstvým kurzom)
+    return [sb for sb in out if sb.event.id not in waiting]
+
+
+_b365_queue: "queue.Queue" = None
+_b365_pending: set = set()
+_b365_lock = threading.Lock()
+_FEED = None
+
+
+def _start_b365_workers(n: int = 2) -> None:
+    global _b365_queue
+    if _b365_queue is not None:
+        return
+    import queue
+    _b365_queue = queue.Queue()
+
+    def work():
+        while True:
+            fi, sport, max_age = _b365_queue.get()
+            try:
+                while _b365_verifier.fetched_last_minute() >= config.BET365_VERIFY_PER_MIN:
+                    time.sleep(2)              # limit overení za minútu
+                _b365_verifier.get(fi, sport, max_age)
+            except Exception:  # noqa: BLE001
+                log.exception("Overenie Bet365 %s zlyhalo", fi)
+            finally:
+                with _b365_lock:
+                    _b365_pending.discard((sport, fi))
+                if _FEED is not None:
+                    _FEED.changed.set()        # nový čerstvý kurz -> sken hneď
+    for i in range(n):
+        threading.Thread(target=work, daemon=True, name=f"b365-verify-{i}").start()
 
 
 _ps_verifier = None
@@ -676,7 +718,9 @@ def main():
         threading.Thread(target=live_loop, args=(live, build_notifier(live=True), sent), daemon=True,
                          name="live").start()
 
+    global _FEED
     feed = None if args.once else BackgroundFeed(providers)
+    _FEED = feed
     while True:
         started = time.time()
         try:
