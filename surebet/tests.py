@@ -167,6 +167,18 @@ def run():
     assert _sim("Bayern München Ž", "Bayern Munich (W)") > 0.9
     assert _sim("RW Essen", "Rot-Weiss Essen") >= 0.9 and _sim("Pjunik Jerevan", "Pyunik Yerevan") == 1
     assert _sim("Breda", "NAC") == 1 and _sim("Llandudno", "The New Saints") < 0.5
+    # Bet365 detail: liga bez zápasu do max_hours sa ďalšie kolo nesťahuje (do idle_recheck_sec)
+    from .providers.bet365_pulsescore import Bet365Detail
+    bd = Bet365Detail("k", ["A||near", "B||far"], max_hours=32)
+    got = []
+    def _fake(path, league):
+        got.append(league)
+        h = 2 if "near" in league else 200
+        return [{"fi": league, "home": "H" + league, "away": "A", "bc": (datetime.now(timezone.utc) + timedelta(hours=h)).strftime("%Y%m%d%H%M%S"), "tabs": []}]
+    bd._get = _fake
+    bd._parse_markets = lambda ev, raw: True
+    bd.fetch(); got.clear(); bd.fetch()
+    assert got == ["A||near"], got
     print("Všetky testy prešli ✅")
 
 

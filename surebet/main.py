@@ -110,7 +110,8 @@ def build_providers(demo: bool):
             providers.append(Throttled(Bet365Main(config.PULSESCORE_KEY, config.BET365_SPORTS),
                                        config.BET365_INTERVAL_SEC, "Bet365", group="bet365"))
         if "bet365detail" in config.PROVIDERS and config.BET365_DETAIL_LEAGUES:
-            providers.append(Throttled(Bet365Detail(config.PULSESCORE_KEY, config.BET365_DETAIL_LEAGUES),
+            providers.append(Throttled(Bet365Detail(config.PULSESCORE_KEY, config.BET365_DETAIL_LEAGUES,
+                                                    max_hours=config.MAX_HOURS_AHEAD),
                                        config.BET365_DETAIL_INTERVAL_SEC, "Bet365 detail", group="bet365"))
     if config.PULSESCORE_BOOKS and config.PULSESCORE_KEY:
         from .providers.pulsescore import PulseScoreBook

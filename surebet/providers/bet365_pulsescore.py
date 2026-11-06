@@ -193,11 +193,23 @@ class Bet365Main(_Base):
 class Bet365Detail(_Base):
     """Over/under a ázijský handicap pre vybrané futbalové ligy (veľké odpovede)."""
 
-    def __init__(self, api_key: str, leagues: list[str]):
+    def __init__(self, api_key: str, leagues: list[str], max_hours: float = 0, idle_recheck_sec: int = 900):
         super().__init__(api_key)
         self.leagues = leagues
+        # Liga bez zápasu do max_hours (napr. Liga majstrov medzi kolami) sa sťahuje len raz za
+        # idle_recheck_sec – ušetrené requesty idú na ostatné ligy a overovanie tipov.
+        self.max_hours, self.idle_recheck_sec = max_hours, idle_recheck_sec
+        self._fetched: dict[str, float] = {}
 
-    on_partial = None      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
+    on_partial = None
+
+    def _idle(self, league: str, now: float) -> bool:
+        if not self.max_hours or league not in self._fetched:
+            return False
+        if now - self._fetched[league] >= self.idle_recheck_sec:
+            return False
+        horizon = now + self.max_hours * 3600
+        return not any(ev.start.timestamp() <= horizon for ev in self._by_league.get(league, []))      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
 
     def _all(self) -> list[Event]:
         return [ev for evs in self._by_league.values() for ev in evs]
@@ -205,9 +217,14 @@ class Bet365Detail(_Base):
     def fetch(self) -> list[Event]:
         if not hasattr(self, "_by_league"):
             self._by_league: dict[str, list[Event]] = {}
+        skipped = 0
         for n_league, league in enumerate(self.leagues, 1):
+            if self._idle(league, time.time()):
+                skipped += 1
+                continue
             data = self._get("/events", league=league)
             if data is not None:       # pri chybe ostanú posledné známe dáta ligy
+                self._fetched[league] = time.time()
                 rows = data if isinstance(data, list) else data.get("events", [])
                 evs = []
                 for raw in rows:
@@ -218,7 +235,8 @@ class Bet365Detail(_Base):
             log.debug("Bet365 detail '%s': %d zápasov", league, len(self._by_league.get(league, [])))
             if self.on_partial and n_league % 10 == 0:
                 self.on_partial(self._all())
-        log.info("Bet365 detail: %d líg, %d zápasov", len(self.leagues), len(self._all()))
+        log.info("Bet365 detail: %d líg (%d bez blízkych zápasov vynechaných), %d zápasov",
+                 len(self.leagues), skipped, len(self._all()))
         return self._all()
 
     @staticmethod
