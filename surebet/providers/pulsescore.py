@@ -275,8 +275,12 @@ class PulseScoreBook:
     Používa sa aj pre Tipsport (rýchlejšie a úplnejšie ako ligy + detaily líg)."""
     on_partial = None      # nastaví BackgroundFeed – priebežné zverejnenie po stranách
 
-    def __init__(self, api_key: str, book: str, sports: list[str], max_pages: int = 60):
+    def __init__(self, api_key: str, book: str, sports: list[str], max_pages: int = 60,
+                 near_hours: float = 0, far_every: int = 1):
         self.book, self.max_pages = book, max_pages
+        # Priorita blízkych zápasov: strany sú zoradené podľa začiatku. Zápasy do near_hours sa sťahujú
+        # každé kolo, vzdialenejšie len každé far_every-té kolo (0 / 1 = vždy všetko).
+        self.near_hours, self.far_every, self._cycle = near_hours, max(1, far_every), 0
         self.name = BOOK_NAMES.get(book, book)
         self.group = f"ps-{book}"          # vlastný limit requestov – sťahuje sa súbežne s ostatnými
         self._known: dict[str, Event] = {}  # posledné známe zápasy (počas sťahovania ostávajú platné)
@@ -305,6 +309,10 @@ class PulseScoreBook:
     def fetch(self) -> list[Event]:
         fresh: dict[str, Event] = {}
         pages, complete = 0, True
+        self._cycle += 1
+        full = not self.near_hours or self.far_every <= 1 or self._cycle % self.far_every == 1
+        cutoff = time.time() + self.near_hours * 3600
+        reached: dict[str, float] = {}          # šport -> začiatok posledného stiahnutého zápasu (blízke kolo)
         for sport in self.sports:
             n = 0
             for page in range(1, self.max_pages + 1):
@@ -325,10 +333,21 @@ class PulseScoreBook:
                     # priebežne: nové strany + zatiaľ neobnovené zápasy z minulého cyklu
                     self.on_partial(list({**self._known, **fresh}.values()))
                 if not data.get("hasNextPage"):
+                    reached[SPORTS[sport]] = float("inf")
                     break
-            log.info("%s %s: %d zápasov", self.name, sport, n)
-        if complete:
+                if not full:
+                    last = max((_parse_time(r["startTime"]).timestamp() for r in data.get("events", [])
+                                if r.get("startTime")), default=0)
+                    reached[SPORTS[sport]] = last
+                    if last > cutoff:
+                        break                 # ďalej sú vzdialené zápasy – tie v tomto kole nie
+            log.info("%s %s: %d zápasov%s", self.name, sport, n, "" if full else " (blízke)")
+        if complete and full:
             self._known = fresh               # úplný cyklus: skončené zápasy vypadnú
+        elif complete:
+            # blízke kolo: vzdialené zápasy (za poslednou stiahnutou stranou) ostávajú z minula
+            keep = {k: e for k, e in self._known.items() if e.start.timestamp() >= reached.get(e.sport, 0)}
+            self._known = {**keep, **fresh}
         else:
             self._known = {**self._known, **fresh}
             log.warning("%s: niektoré strany zlyhali – nechávam posledné známe zápasy", self.name)

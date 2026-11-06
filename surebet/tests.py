@@ -123,6 +123,23 @@ def run():
     assert alt and {l.bookmaker for l in alt.legs} == {"Bet365", "TipsportCZ"}, alt
     assert find_surebets([m], 100, 0, 30)[0].legs[1].bookmaker == "Stake"
     assert "Záloha" in format_alt(alt, "🔁 Záloha")
+    # Tipsport priorita: blízke kolo stiahne len strany do near_hours, vzdialené zápasy ostanú z minula
+    from .providers.pulsescore import PulseScoreBook
+    import time as _tm
+    def _raw(i, h):
+        return {"eventId": str(i), "home": f"H{i}", "away": f"A{i}", "league": "L", "live": False,
+                "startTime": datetime.fromtimestamp(_tm.time() + h * 3600, timezone.utc).isoformat(),
+                "markets": [{"canonicalMarket": "MATCH_RESULT", "period": "FULL_TIME", "selections": [
+                    {"canonicalOutcome": c, "odds": 2.9} for c in ("HOME", "DRAW", "AWAY")]}]}
+    pages = {1: [_raw(1, 2), _raw(2, 5)], 2: [_raw(3, 30), _raw(4, 40)], 3: [_raw(5, 60)]}
+    calls = []
+    pb = PulseScoreBook("k", "tipsport", ["soccer"], near_hours=24, far_every=3)
+    pb._get = lambda path, page, limit: (calls.append(page) or
+                                         {"events": pages[page], "hasNextPage": page < 3})
+    assert len(pb.fetch()) == 5 and calls == [1, 2, 3]          # 1. kolo: všetko
+    calls.clear(); pages[1] = [_raw(1, 2)]                       # zápas 2 zmizol
+    got = {e.home for e in pb.fetch()}
+    assert calls == [1, 2] and got == {"H1", "H3", "H4", "H5"}, (calls, got)   # 2. kolo: len blízke
     print("Všetky testy prešli ✅")
 
 

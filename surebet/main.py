@@ -93,7 +93,8 @@ def build_providers(demo: bool):
         from .providers.pulsescore import PulseScoreBook, PulseScoreTipsport
         if config.TIPSPORT_EVENTS_API:
             # /events: všetky zápasy so všetkými trhmi (~50 s na všetky športy), nie ligy + 70 detailov
-            p = PulseScoreBook(config.PULSESCORE_KEY, "tipsport", config.PULSESCORE_SPORTS)
+            p = PulseScoreBook(config.PULSESCORE_KEY, "tipsport", config.PULSESCORE_SPORTS,
+                               near_hours=config.TIPSPORT_NEAR_HOURS, far_every=config.TIPSPORT_FAR_EVERY)
             providers.append(Throttled(p, config.PULSESCORE_INTERVAL_SEC, "PulseScore", group="pulsescore"))
         else:
             providers.append(Throttled(PulseScoreTipsport(config.PULSESCORE_KEY, config.PULSESCORE_SPORTS,
