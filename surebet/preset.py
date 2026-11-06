@@ -53,7 +53,8 @@ TIPSPORT_DETAIL = ("1. anglická liga,2. anglická liga,Anglický FA Cup,1. špa
 COMMON = {
     "PULSESCORE_SPORTS": "soccer,tennis,volleyball,esports,ice-hockey",   # bez stolného tenisu (Bet365 v PulseScore ho nemá)
     "PULSESCORE_MAX_PAGES": "10",
-    "PULSESCORE_INTERVAL_SEC": "15",   # Tipsport /events: celý cyklus ~50 s, hneď znova
+    "PULSESCORE_BOOKS_INTERVAL_SEC": "2",   # Pinnacle/Orbit/Stake: hneď ďalšie kolo
+    "PULSESCORE_INTERVAL_SEC": "2",    # Tipsport /events: po kole hneď ďalšie (limit 1 req/s stráži RateLimiter)
     "PULSESCORE_DETAIL_LEAGUES": TIPSPORT_DETAIL,
     "BET365_SPORTS": "soccer,tennis,volleyball,esports,ice-hockey",
     "BET365_INTERVAL_SEC": "60",

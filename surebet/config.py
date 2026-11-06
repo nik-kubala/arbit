@@ -109,7 +109,7 @@ POLYMARKET_INTERVAL_SEC = int(os.getenv("POLYMARKET_INTERVAL_SEC", "60"))
 # Ďalšie stávkovky z PulseScore (rovnaký kľúč), napr. "ps3838,stake,bcgame,melbet,thunderpick"
 PULSESCORE_BOOKS = _list("PULSESCORE_BOOKS")
 PULSESCORE_BOOKS_SPORTS = _list("PULSESCORE_BOOKS_SPORTS", "soccer,tennis,ice-hockey,esports")
-PULSESCORE_BOOKS_INTERVAL_SEC = int(os.getenv("PULSESCORE_BOOKS_INTERVAL_SEC", "15"))   # hneď znova
+PULSESCORE_BOOKS_INTERVAL_SEC = int(os.getenv("PULSESCORE_BOOKS_INTERVAL_SEC", "2"))   # hneď znova
 # LIVE aj z ďalších stávkoviek PulseScore (WebSocket), napr. "ps3838" = Pinnacle (kurzy ~0 s staré)
 LIVE_BOOKS = _list("LIVE_BOOKS")
 # Burza (Orbit/Betfair): provízia z výhry a minimálny objem peňazí na najlepšej cene (GBP/USD)
