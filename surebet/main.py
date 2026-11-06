@@ -435,6 +435,24 @@ def _live_filter(events: list) -> list:
     return out
 
 
+def _book_stats(events: list) -> dict:
+    """Počet kurzov a vek (medián, 90 %) podľa stávkovky – na kontrolu, či zdroje idú a sú čerstvé."""
+    now, ages, cnt = time.time(), {}, {}
+    for ev in events:
+        for outs in ev.markets.values():
+            for qs in outs.values():
+                for q in qs:
+                    cnt[q.bookmaker] = cnt.get(q.bookmaker, 0) + 1
+                    if q.updated:
+                        ages.setdefault(q.bookmaker, []).append(now - q.updated)
+    out = {}
+    for b, n in cnt.items():
+        a = sorted(ages.get(b, []))
+        out[b] = {"quotes": n, "age_med": round(a[len(a) // 2]) if a else None,
+                  "age_p90": round(a[int(len(a) * 0.9)]) if a else None}
+    return out
+
+
 def _is_silent(sb) -> bool:
     return bool(config.SILENT_BOOKS) and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in sb.legs)
 
@@ -606,6 +624,13 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                          "max_profit": config.LIVE_MAX_PROFIT if live else config.MAX_PROFIT,
                          "total_stake": config.TOTAL_STAKE, "currency": config.CURRENCY,
                          "live_max_age": config.LIVE_MAX_AGE_SEC},
+            # pre kontrolu v paneli: čo scanner naozaj používa a aké čerstvé má kurzy jednotlivých stávkoviek
+            "effective": {"silent_books": config.SILENT_BOOKS, "my_books": config.MY_BOOKS,
+                          "max_hours_ahead": config.MAX_HOURS_AHEAD, "stake_round": config.STAKE_ROUND,
+                          "pulsescore_books": config.PULSESCORE_BOOKS, "tipsport_sports": config.PULSESCORE_SPORTS,
+                          "pulsescore_interval": config.PULSESCORE_INTERVAL_SEC,
+                          "books_interval": config.PULSESCORE_BOOKS_INTERVAL_SEC},
+            "books": _book_stats(events),
         })
     except OSError:
         log.exception("Zápis stavu zlyhal")

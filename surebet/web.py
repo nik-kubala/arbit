@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 from flask import Flask, Response, jsonify, redirect, request, send_file, session
@@ -212,6 +213,118 @@ def create_app() -> Flask:
                 return {}
         return jsonify(service=service_state(), state=load("state.json"), live=load("live_state.json"),
                        now=time.time())
+
+    @app.get("/api/health")
+    def health():
+        """Kontrola, či všetko ide ako má: scanner, zdroje a ich čerstvosť, nastavenia, odoslané tipy, chyby."""
+        def load(name):
+            try:
+                return json.loads(Path(name).read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                return {}
+        checks = []
+
+        def add(level, title, detail=""):
+            checks.append({"level": level, "title": title, "detail": detail})
+        now = time.time()
+        st, lv = load("state.json"), load("live_state.json")
+        svc = service_state()
+        add("ok" if svc == "active" else "bad", f"Scanner: {svc}",
+            "" if svc == "active" else "Služba nebeží – klikni Reštartovať alebo pozri Log.")
+        if st.get("updated"):
+            age = now - st["updated"]
+            add("ok" if age < 180 else "warn" if age < 600 else "bad", f"Posledný prematch sken pred {age:.0f} s",
+                "" if age < 180 else "Sken by mal byť aspoň raz za 1–2 min.")
+        else:
+            add("bad", "Prematch sken ešte nezapísal stav")
+        if lv.get("updated"):
+            age = now - lv["updated"]
+            add("ok" if age < 60 else "warn", f"Posledný live sken pred {age:.0f} s")
+        try:
+            ver = json.loads(Path("VERSION.json").read_text(encoding="utf-8")).get("commit", "")[:7]
+        except (OSError, ValueError, NameError):
+            ver = ""
+        add("ok", f"Verzia: {ver or 'neznáma'}", "Porovnaj s najnovšou na GitHube (záložka Aktualizácia).")
+        eff = st.get("effective") or {}
+        if not eff:
+            add("warn", "Scanner beží na staršej verzii (bez kontroly nastavení)", "Aktualizuj z GitHubu.")
+        else:
+            silent = eff.get("silent_books") or []
+            add("ok" if {"pinnacle", "orbit", "stake"} <= set(silent) else "warn",
+                "Do Telegramu len Tipsport + Bet365" if {"pinnacle", "orbit", "stake"} <= set(silent)
+                else "Do Telegramu chodia aj iné stávkovky", "Len do histórie: " + (", ".join(silent) or "nič"))
+            books = eff.get("pulsescore_books") or []
+            miss = [b for b in ("ps3838", "orbitxch", "stake") if b not in books]
+            add("ok" if not miss else "bad", "Pinnacle, Orbit a Stake sa sťahujú" if not miss
+                else "Nesťahuje sa: " + ", ".join(miss), "" if not miss else "Nastavenia → Preset: server.")
+            mh = eff.get("max_hours_ahead") or 0
+            add("ok" if 0 < mh <= 48 else "warn", f"Prematch len zápasy do {mh:g} h" if mh else "Prematch bez časového limitu")
+            iv = eff.get("pulsescore_interval")
+            add("ok" if iv is not None and iv <= 5 else "warn", f"Tipsport: pauza medzi kolami {iv} s",
+                "" if iv is not None and iv <= 5 else "Má byť 2 s – Nastavenia → Preset: server.")
+            if "table-tennis" in (eff.get("tipsport_sports") or []):
+                add("warn", "Stolný tenis sa stále sťahuje", "Bet365 ho v PulseScore nemá – Preset: server.")
+            add("ok" if eff.get("stake_round") == 1 else "warn", f"Vklady zaokrúhlené na {eff.get('stake_round') or 0:g} €")
+        # čerstvosť kurzov podľa stávkovky (z posledného skenu)
+        limits = {"TipsportCZ": 180, "Pinnacle (PS3838)": 300, "Orbit (Betfair)": 300, "Stake": 900, "Bet365": None}
+        bk = st.get("books") or {}
+        for b, lim in limits.items():
+            x = bk.get(b)
+            name = "Tipsport" if b == "TipsportCZ" else b
+            if not x:
+                if st.get("books") is not None:
+                    add("bad" if b in ("TipsportCZ", "Bet365") else "warn", f"{name}: žiadne kurzy v poslednom skene")
+                continue
+            med = x.get("age_med")
+            if lim is None or med is None:
+                add("ok", f"{name}: {x['quotes']} kurzov")
+            else:
+                add("ok" if med <= lim else "warn", f"{name}: {x['quotes']} kurzov, vek medián {med / 60:.1f} min",
+                    "" if med <= lim else f"Čakal by som do {lim / 60:.0f} min – zdroj zaostáva.")
+        # odoslané tipy za 24 h
+        rows = []
+        try:
+            with Path("surebets_history.jsonl").open(encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if r.get("sent_at", 0) > now - 86400:
+                        rows.append(r)
+        except FileNotFoundError:
+            pass
+        loud = [r for r in rows if not r.get("silent")]
+        add("ok" if loud else "warn", f"Tipov do Telegramu za 24 h: {len(loud)} (len server: {len(rows) - len(loud)})")
+        silent = set(eff.get("silent_books") or [])
+        bad_books = [r for r in loud if r.get("sent_at", 0) > now - 3600 and silent and any(
+            any(b in l["bookmaker"].lower() for b in silent) for l in r.get("legs", []))]
+        if bad_books:
+            add("bad", f"Za hodinu {len(bad_books)} tipov do Telegramu so stávkovkou, ktorá má byť len v histórii",
+                f"{bad_books[-1]['home']} – {bad_books[-1]['away']}")
+        old365 = [r for r in loud if r.get("sent_at", 0) > now - 3600 and any(
+            l["bookmaker"] == "Bet365" and l.get("updated") and r["sent_at"] - l["updated"] > 900 for l in r.get("legs", []))]
+        if old365:
+            add("bad", f"Za hodinu {len(old365)} tipov so starým Bet365 (> 15 min)")
+        far = [r for r in loud if not r.get("live") and eff.get("max_hours_ahead") and r.get("start") and
+               datetime.fromisoformat(r["start"]).timestamp() - r["sent_at"] > eff["max_hours_ahead"] * 3600 + 600
+               and r["sent_at"] > now - 3600]
+        if far:
+            add("bad", f"Za hodinu {len(far)} tipov na zápasy ďalej ako {eff['max_hours_ahead']:g} h")
+        sums = [r for r in loud[-50:] if r.get("legs") and abs(sum(l.get("stake", 0) for l in r["legs"]) - 100) > 1.5]
+        if sums:
+            add("warn", f"{len(sums)} z posledných tipov nemá súčet vkladov 100 €", "Pri veľmi malom zisku je to v poriadku.")
+        # chyby v logu
+        _, out = _run(["journalctl", "-u", SERVICE, "-n", "800", "--no-pager", "-o", "short-iso"])
+        lines = out.splitlines()
+        errs = [l for l in lines if " ERROR " in l or "Traceback" in l]
+        tg = [l for l in lines if "NEodoslala" in l]
+        add("ok" if not tg else "bad", "Telegram: správy odchádzajú" if not tg else f"Telegram: {len(tg)} neodoslaných správ")
+        add("ok" if len(errs) <= 2 else "warn", f"Chyby v logu (posledných 800 riadkov): {len(errs)}",
+            errs[-1][-160:] if errs else "")
+        order = {"bad": 0, "warn": 1, "ok": 2}
+        return jsonify(checks=sorted(checks, key=lambda c: order[c["level"]]),
+                       summary={k: sum(1 for c in checks if c["level"] == k) for k in order})
 
     @app.get("/api/log")
     def get_log():
@@ -561,9 +674,11 @@ function sbCard(sb,cur){const hi=sb.profit>10;
  <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?`${safeUrl(l.link)?" · ":""}<a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
 async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main");
  if(tab==="prehlad"){const draw=async()=>{const j=await status();if(g!==gen||!j)return;const s=j.state||{};
+   if(!$("#hc"))healthCheck(false);
    const src=[...(s.sources||[]),...((j.live||{}).sources||[])].map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");
    const L=j.live||{};
-   m.innerHTML=`<div class="grid">
+   const hc=($("#hc")||{}).innerHTML||"";
+   m.innerHTML=`<div class="row" style="margin-bottom:8px"><button class="btn primary" onclick="healthCheck(true)">🩺 Kontrola</button></div><div id="hc">${hc}</div><div class="grid">
    <div class="card"><div class="k">Posledný sken</div><div class="v">${s.updated?"pred "+ago(s.updated):"–"}</div><div class="k">trval ${s.scan_seconds??"–"} s</div></div>
    <div class="card"><div class="k">Spárované zápasy</div><div class="v">${s.events??"–"}</div></div>
    <div class="card"><div class="k">Aktuálne surebety</div><div class="v">${s.surebets_count??"–"}</div><div class="k">min. ${s.settings?.min_profit??"?"} %</div></div>
@@ -655,6 +770,10 @@ function aheadStats(rows){const pre=rows.filter(r=>!r.live&&r.start&&r.sent_at);
  return `<h3>Prematch podľa času do začiatku zápasu</h3><div class="tw"><table><tr><th>Do zápasu</th><th class="num">Tipov</th><th class="num">Ø zisk</th>
  <th class="num">Medián „Vydržal“</th><th class="num">Platil ≥ 1 min</th><th class="num">Zmeraných</th></tr>${tr}</table></div>
  <div class="meta">„Vydržal“ sa meria od 5. 11. večer – staršie tipy ho nemajú.</div>`}
+async function healthCheck(manual){const el=$("#hc");if(el&&manual)el.innerHTML='<div class="meta">Kontrolujem…</div>';
+ const j=await api("/api/health");const box=$("#hc");if(!box||!j||!j.checks)return;const ic={ok:"✅",warn:"⚠️",bad:"❌"};
+ const head=j.summary.bad?`❌ ${j.summary.bad} problém(y)`:j.summary.warn?`⚠️ ${j.summary.warn} upozornenie(a)`:"✅ Všetko ide správne";
+ box.innerHTML=`<div class="card" style="margin-bottom:10px"><b>${head}</b>${j.checks.filter(c=>manual||c.level!=="ok").map(c=>`<div style="margin-top:6px">${ic[c.level]} ${esc(c.title)}${c.detail?`<div class="meta">${esc(c.detail)}</div>`:""}</div>`).join("")}</div>`}
 function dur(s){s=Math.round(s);return s<60?s+" s":s<3600?Math.floor(s/60)+" min "+String(s%60).padStart(2,"0")+" s":Math.floor(s/3600)+" h "+String(Math.floor(s%3600/60)).padStart(2,"0")+" min"}
 function lifeCell(r){if(r.life!=null)return `<b>${r.life_alive?"✅ ":"⏱️ "}${r.life_alive?"> ":""}${dur(r.life)}</b><div class="meta">${esc(r.life_reason)}</div>`;
  const age=Date.now()/1000-(r.sent_at||0);return age<(r.live?900:6*3600)?'<span class="meta">sleduje sa…</span>':'<span class="meta">–</span>'}
