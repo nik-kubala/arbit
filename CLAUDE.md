@@ -36,7 +36,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Porovnať podľa `tips_tracking.jsonl` (ako dlho tipy platili) a počtu tipov v `surebets_history.jsonl`.
   **5. 11. 2026 používateľ zmenu odmietol – vrátené na 180 / 20 / 0** (prematch Bet365 nájdenie surebetov
   nesmie byť pomalšie). Nemeniť bez jeho súhlasu.
-  **6. 11. 2026 22:44 používateľ súhlasil s 60 s / 30 za min** (cez .env na serveri), lebo detail líg Bet365 ide
+  **6. 11. 2026 22:44 používateľ súhlasil s 60 s / 30 za min** (predvolené v config.py), lebo detail líg Bet365 ide
   už len každé 3 min (`BET365_DETAIL_INTERVAL_SEC=180`) a overovanie beží na pozadí – ligy sa tým nespomalia.
 - **Presnosť „Vydržal“ (sledovanie tipov, `tracker.py`):** s pôvodným nastavením je údaj len horná hranica –
   Bet365 prematch ±3 min, Pinnacle/Orbit/Tipsport ±1 min, live ±3 s. Používateľ chce: keď budeme raz potrebovať
