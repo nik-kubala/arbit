@@ -77,7 +77,7 @@ MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 # Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
-VERIFY_BOOKS = [b.lower() for b in _list("VERIFY_BOOKS", "tipsport")]
+VERIFY_BOOKS = [b.lower() for b in _list("VERIFY_BOOKS", "")]          # prázdne = vypnuté (používateľ 6. 11. nechcel)
 VERIFY_BOOKS_AGE_SEC = int(os.getenv("VERIFY_BOOKS_AGE_SEC", "30"))   # kurz mladší netreba overovať
 VERIFY_BOOKS_MAX = int(os.getenv("VERIFY_BOOKS_MAX", "4"))            # max. zápasov za jeden sken
 MAX_PROFIT = float(os.getenv("MAX_PROFIT", "30.0"))   # nad tým zahodiť úplne
