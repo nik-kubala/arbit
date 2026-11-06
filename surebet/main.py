@@ -500,7 +500,14 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     started = time.time()
     first_seen = first_seen if first_seen is not None else {}
     sources = feed.fetch_all() if feed else fetch_all(providers)
-    events = merge_sources(sources)
+    t_fetch = time.time()
+    if not live and config.MAX_HOURS_AHEAD:      # vzdialené zápasy (Bet365 ligy) vyhodiť ešte pred párovaním
+        lim = datetime.now(timezone.utc) + timedelta(hours=config.MAX_HOURS_AHEAD)
+        pair_sources = [[e for e in src if e.start <= lim] for src in sources]
+    else:
+        pair_sources = sources
+    events = merge_sources(pair_sources)
+    t_merge = time.time()
     if not live:
         # zápas už začal, ale zdroj ho ešte má v prematch (staré dáta) -> kurzy neplatia
         now_dt = datetime.now(timezone.utc)
@@ -609,6 +616,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             log.exception("Zápis histórie zlyhal")
     log.info("%sZápasov: %d, surebetov: %d, nových správ: %d", "LIVE " if live else "",
              len(events), len(surebets), new)
+    if time.time() - started > 30:
+        log.warning("%sPomalý sken %.0f s: čakanie na dáta %.0f s, párovanie %.0f s, výpočet+overenie+odoslanie %.0f s",
+                    "LIVE " if live else "", time.time() - started, t_fetch - started, t_merge - t_fetch,
+                    time.time() - t_merge)
     if new:
         with _sent_lock:
             save_sent(sent)

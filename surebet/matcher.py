@@ -109,7 +109,7 @@ def _contained(short: list[str], full: list[str]) -> bool:
     return all(any(f.startswith(t) or (len(f) >= 4 and t.startswith(f)) for f in full) for t in short)
 
 
-@lru_cache(maxsize=200_000)
+@lru_cache(maxsize=1_000_000)
 def similarity(a: str, b: str) -> float:
     na, nb = normalize(a), normalize(b)
     if not na or not nb:
@@ -218,16 +218,20 @@ def merge_sources(
     used: dict[int, set[int]] = {}        # id(zlúčený zápas) -> z ktorých zdrojov už má zápas
     order: dict[int, int] = {}            # id(zlúčený zápas) -> poradie (prvý nájdený vyhráva)
     index: dict[tuple, list[Event]] = {}
+    names: dict[tuple, list[Event]] = {}  # (šport, meno domácich, meno hostí) – pre zápasy s iným časom
     for si, events in enumerate(sources):
         for ev in events:
             if ev.live:
                 cands = index.get((ev.sport, True, 0), [])
             else:
+                # 1) bežné okno ±1 interval (rýchle); 2) až keď nič, zápasy s ROVNAKÝMI menami (po normalizácii)
+                #    v širšom okne LOOSE_TIME – cez slovník mien, nie porovnávaním všetkého so všetkým
                 b = _bucket(ev, size)
-                span = max(1, -(-int(LOOSE_TIME.get(ev.sport, time_tol).total_seconds()) // size))
-                cands = [m for d in range(-span, span + 1) for m in index.get((ev.sport, False, b + d), [])]
-                cands.sort(key=lambda m: (abs((m.start - ev.start).total_seconds()) > time_tol.total_seconds(),
-                                          order[id(m)]))
+                cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, False, b + d), [])]
+                cands.sort(key=lambda m: order[id(m)])
+                nh, na = normalize(ev.home), normalize(ev.away)
+                cands += [m for m in names.get((ev.sport, nh, na), []) + names.get((ev.sport, na, nh), [])
+                          if m not in cands]
             target = None
             for m in cands:
                 if si in used[id(m)]:      # dva zápasy z jedného zdroja nie sú ten istý zápas
@@ -252,6 +256,8 @@ def merge_sources(
                 order[id(ev)] = len(merged)
                 key = (ev.sport, True, 0) if ev.live else (ev.sport, False, _bucket(ev, size))
                 index.setdefault(key, []).append(ev)
+                if not ev.live:
+                    names.setdefault((ev.sport, normalize(ev.home), normalize(ev.away)), []).append(ev)
                 continue
             used[id(target)].add(si)
             for market, outcomes in ev.markets.items():
