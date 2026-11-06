@@ -37,6 +37,10 @@ def best_quote(quotes: list[Quote]) -> Quote:
     return max(quotes, key=lambda q: q.price)
 
 
+def _quick_profit(prices: list[float]) -> float:
+    return (1 / sum(1 / p for p in prices) - 1) * 100 + 1e-9
+
+
 def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) -> tuple[float, list[float]]:
     """Vráti (zisk v %, vklady). Funguje pre 2 aj 3 výsledky.
     round_to = zaokrúhliť vklady (napr. na celé eurá – nenápadnejšie pre stávkovku)."""
@@ -102,6 +106,8 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     if not pairs:
         return None
     qa, qb = min(pairs, key=lambda p: 1 / p[0].price + 1 / p[1].price)
+    if not (min_profit <= _quick_profit([qa.price, qb.price]) <= max_profit):
+        return None                    # rýchla kontrola pred výpočtom vkladov (zaokrúhľovanie je drahšie)
     profit, stakes = calc_stakes([qa.price, qb.price], total_stake, round_to)
     if not (min_profit <= profit <= max_profit):
         return None
@@ -151,7 +157,10 @@ def find_surebets(
             if len({q.bookmaker for q in best.values()}) < 2:
                 continue
 
-            profit, stakes = calc_stakes([best[o].price for o in needed], total_stake, round_to)
+            prices = [best[o].price for o in needed]
+            if not (min_profit <= _quick_profit(prices) <= max_profit):
+                continue
+            profit, stakes = calc_stakes(prices, total_stake, round_to)
             if not (min_profit <= profit <= max_profit):
                 continue
 
