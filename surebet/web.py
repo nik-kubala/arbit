@@ -585,11 +585,11 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    <span class="meta">obnovené pred ${ago(s.updated)}</span></div><div class="sb" style="margin-top:12px">
    ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
   await draw();if(g===gen)timer=setInterval(draw,5000)}
- if(tab==="historia"){const j=await api("/api/history?limit=500");if(g!==gen)return;const rows=j.rows||[];
-  m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Odoslané notifikácie (${rows.length})</h2>
+ if(tab==="historia"){const j=await api("/api/history?limit=5000");if(g!==gen)return;const all=j.rows||[],rows=all.slice(0,500);
+  m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Odoslané notifikácie (${all.length})</h2>
   <div class="row"><button class="btn primary" onclick="tipsReport()">⏱️ Ako dlho tipy platili</button>
   <a class="btn" href="/api/tips">⬇️ Dáta tipov</a><button class="btn" onclick="liveReport()">📊 Live analýza</button>
-  <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div></div><pre id="lrep" style="white-space:pre-wrap;font-size:13px"></pre>${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th><th>Vydržal</th></tr>
+  <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div></div><pre id="lrep" style="white-space:pre-wrap;font-size:13px"></pre>${histStats(all)}${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th><th>Vydržal</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
   <td>${r.test?'<span class="pill">🧪 TEST</span> ':''}${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
   <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td><td>${lifeCell(r)}</td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
@@ -629,6 +629,16 @@ async function save(){const b=$("#savebtn");b.disabled=true;const settings={},se
  const prov=[...document.querySelectorAll("[data-prov]")].filter(e=>e.checked).map(e=>e.value);if(prov.length)settings.PROVIDERS=prov.join(",");
  document.querySelectorAll("[data-secret]").forEach(e=>{if(e.value.trim())secrets[e.dataset.secret]=e.value.trim()});
  const j=await post("/api/settings",{settings,secrets,restart:true});b.disabled=false;if(j.ok){toast("Uložené, scanner sa reštartuje.");svcPill(j.service);render()}}
+const SPORT_SK={soccer:"Futbal",tennis:"Tenis",tabletennis:"Stolný tenis",icehockey:"Hokej",esports:"Esporty",volleyball:"Volejbal",basketball:"Basketbal",handball:"Hádzaná"};
+function histStats(rows){if(!rows.length)return"";const by={},pairs={};
+ for(const r of rows){const k=r.sport||"?";const b=by[k]||(by[k]={n:0,live:0,p:0});b.n++;if(r.live)b.live++;b.p+=r.profit||0;
+  const pr=[...new Set(r.legs.map(l=>l.bookmaker==="TipsportCZ"?"Tipsport":l.bookmaker))].sort().join(" + ");pairs[pr]=(pairs[pr]||0)+1}
+ const first=Math.min(...rows.map(r=>r.sent_at||Infinity));
+ const sp=Object.entries(by).sort((a,b)=>b[1].n-a[1].n).map(([k,b])=>`<tr><td>${esc(SPORT_SK[k]||k)}</td><td class="num"><b>${b.n}</b></td><td class="num">${b.n-b.live}</td><td class="num">${b.live}</td><td class="num">${(b.p/b.n).toFixed(2)} %</td></tr>`).join("");
+ const pp=Object.entries(pairs).sort((a,b)=>b[1]-a[1]).slice(0,10).map(([k,n])=>`<tr><td>${esc(k)}</td><td class="num"><b>${n}</b></td></tr>`).join("");
+ return `<h3>Štatistika – ${rows.length} tipov od ${new Date(first*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</h3>
+ <div class="two"><div class="tw"><table><tr><th>Šport</th><th class="num">Tipov</th><th class="num">Prematch</th><th class="num">Live</th><th class="num">Ø zisk</th></tr>${sp}</table></div>
+ <div class="tw"><table><tr><th>Stávkovky</th><th class="num">Tipov</th></tr>${pp}</table></div></div>`}
 function dur(s){s=Math.round(s);return s<60?s+" s":s<3600?Math.floor(s/60)+" min "+String(s%60).padStart(2,"0")+" s":Math.floor(s/3600)+" h "+String(Math.floor(s%3600/60)).padStart(2,"0")+" min"}
 function lifeCell(r){if(r.life!=null)return `<b>${r.life_alive?"✅ ":"⏱️ "}${r.life_alive?"> ":""}${dur(r.life)}</b><div class="meta">${esc(r.life_reason)}</div>`;
  const age=Date.now()/1000-(r.sent_at||0);return age<(r.live?900:6*3600)?'<span class="meta">sleduje sa…</span>':'<span class="meta">–</span>'}
