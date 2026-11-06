@@ -179,6 +179,22 @@ def run():
     bd._parse_markets = lambda ev, raw: True
     bd.fetch(); got.clear(); bd.fetch()
     assert got == ["A||near"], got
+    # Fortuna: 1X2, dvojtip, góly X.5, hendikep (vlastná čiara tímu -> kľúč podľa domácich)
+    from .providers.fortuna import Fortuna as _F
+    fx = {"id": "f1", "_sport": "soccer", "_start": t, "participants": [
+        {"name": "Banská Bystrica", "type": "HOME"}, {"name": "Trnava", "type": "AWAY"}]}
+    mk = [{"marketTypeName": "Výsledok zápasu", "name": "Výsledok zápasu", "outcomes": [
+              {"name": "1", "odds": 4.5}, {"name": "0", "odds": 3.6}, {"name": "2", "odds": 1.71}]},
+          {"marketTypeName": "Počet gólov", "name": "Počet gólov 2.5", "outcomes": [
+              {"name": "Menej ako 2.5", "odds": 2.12}, {"name": "Viac ako 2.5", "odds": 1.68}]},
+          {"marketTypeName": "Počet gólov", "name": "Počet gólov 2", "outcomes": [
+              {"name": "Viac ako 2", "odds": 1.31}, {"name": "Menej ako 2", "odds": 3.3}]},
+          {"marketTypeName": "Handicap", "name": "Handicap\xa0+1.5", "outcomes": [
+              {"name": "Trnava\xa0(-1.5)", "odds": 2.85}, {"name": "Banská Bystrica\xa0(+1.5)", "odds": 1.41}]}]
+    fe = _F._parse(fx, mk)
+    assert fe.markets["h2h"]["away"][0].price == 1.71 and "totals_2.0" not in fe.markets
+    assert fe.markets["totals_2.5"]["over"][0].price == 1.68
+    assert fe.markets["ah_+1.5"]["home"][0].price == 1.41 and fe.markets["ah_+1.5"]["away"][0].price == 2.85
     print("Všetky testy prešli ✅")
 
 

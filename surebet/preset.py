@@ -74,7 +74,7 @@ COMMON = {
     "LIVE_CONFIRM_SEC": "10",          # live výskum 4.–5. 11.: futbal 8/8 vsaditeľných (predtým 3/5)
 }
 PRESETS = {
-    "server": {**COMMON, "PROVIDERS": "pulsescore,bet365,bet365detail"},
+    "server": {**COMMON, "PROVIDERS": "pulsescore,bet365,bet365detail,fortuna"},
     "mac": {**COMMON, "PROVIDERS": "fortuna,pulsescore,bet365,bet365detail"},
 }
 

@@ -1,139 +1,219 @@
-"""iFortuna.sk – verejné kurzy (prematch), rovnaké endpointy, aké používa ich web.
+"""iFortuna.sk – verejné kurzy (prematch), rovnaké endpointy, aké používa ich web. Bez prihlásenia,
+max. 1 request/s (RateLimiter "fortuna"). Ak server blokuje (403, CAPTCHA, ne-JSON), len sa to zaloguje –
+ochrana sa NEobchádza.
 
-Zmapované 3. 11. 2026 (base https://api.ifortuna.sk/offer):
-  GET /structure/api/v1_0/sports?timeFilter=all
-      -> zoznam športov (id napr. "ufo:sprt:0x" = Tenis, "ufo:sprt:00" = Futbal)
-  GET /structure/api/v1_0/tournament/{tournamentId}/matches?timeFilter=all
-      -> fixtures[]: id, name, participants[{name, type: HOME|AWAY}], startDatetime (ms), kind
-  GET /markets/api/v1_0/fixtures/markets/overview?fixtureIds=id1,id2
-      -> {fixtureId: [market{name, specifiers, outcomes[{name: "1"/"2"/..., odds}]}]}
+Zmapované 7. 11. 2026 (base https://api.ifortuna.sk/offer):
+  GET /structure/api/v1_0/sport/{sportId}/matches?timeFilter=all&pageSize=200&page=N
+      -> fixtures[]: id, kind PREMATCH/LIVE, participants[{name, type HOME|AWAY}], startDatetime (ms),
+         sportSeoName, categorySeoName, tournamentSeoName, seoName; tournaments[]; pagingInfo.hasNext
+  GET /markets/api/v1_0/fixtures/markets/overview?fixtureIds=id1,id2,…   (hlavné trhy, po 20 zápasov)
+  GET /markets/api/v1_0/fixture/{fixtureId}/markets                      (všetky trhy zápasu, ~260 kB)
 
-Zoznam turnajov web nenačítava cez REST, preto ho berieme zo súboru
-fortuna_tournaments.txt (zozbierané z ich stránky) alebo z FORTUNA_TOURNAMENTS v .env.
-
-Názvy hlavných trhov (overené 3. 11. 2026):
-  futbal:      "Výsledok zápasu" [1/0/2]                 -> h2h (1X2)
-  basketbal:   "Výsledok zápasu" [1/0/2] = riadny čas    -> h2h_regtime
-               "Víťaz zápasu (vrátane predĺženia)" [1/2] -> h2h
-  tenis, st.t: "Víťaz zápasu" [1/2]                      -> h2h
-
-Ak server odpovie blokovaním (403, CAPTCHA, ne-JSON), adaptér to len zaloguje.
-Ochranu proti botom zámerne neobchádza.
+Trhy (overené 7. 11. 2026, len čiary .5 – bez vrátenia stávky):
+  futbal  "Výsledok zápasu" [1/0/2] -> h2h · "Výsledok zápasu - dvojtip" [10/02/12] -> dc
+          "Počet gólov X.5" [Viac ako / Menej ako] -> totals_X.5
+          "Počet gólov v 1. polčase X.5" [+ X.5 / - X.5] -> 1h_totals_X.5
+          "Handicap ±X.5" [Tím (±X.5)] -> ah (vlastná čiara každého tímu)
+  tenis, volejbal "Víťaz zápasu" [1/2] -> h2h
+  hokej   "Výsledok zápasu" [1/0/2] (riadny čas) -> h2h_regtime · "Víťaz zápasu (vrátane predĺženia)" -> h2h
 """
 from __future__ import annotations
 
 import logging
+import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
+from ..markets import ah_key, totals_key
 from ..models import Event, Quote
+from . import RateLimiter
 
 log = logging.getLogger(__name__)
 BASE = "https://api.ifortuna.sk/offer"
+BOOK = "FortunaSK"
 
-SPORTS = {"ufo:sprt:00": "soccer", "ufo:sprt:0x": "tennis",
-          "ufo:sprt:0i": "basketball", "ufo:sprt:0j": "tabletennis"}
+SPORTS = {"ufo:sprt:00": "soccer", "ufo:sprt:0x": "tennis", "ufo:sprt:0w": "icehockey",
+          "ufo:sprt:0m": "volleyball"}
 OUTCOME = {"1": "home", "0": "draw", "X": "draw", "2": "away"}
-H2H_NAMES = {"Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)"}
-RESULT_NAME = "Výsledok zápasu"
+DC = {"10": "1X", "1X": "1X", "02": "X2", "X2": "X2", "12": "12"}
+WINNER = {"Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)"}
 
 
-def load_tournaments(path: str = "fortuna_tournaments.txt") -> list[str]:
+def _line(text: str) -> float | None:
+    m = re.search(r"([+-]?\s*\d+(?:[.,]\d+)?)\s*\)?\s*$", text or "")
     try:
-        with open(path, encoding="utf-8") as fh:
-            return [l.strip() for l in fh if l.strip().startswith("ufo:tour:")]
-    except FileNotFoundError:
-        return []
+        return float(m.group(1).replace(" ", "").replace(",", ".")) if m else None
+    except ValueError:
+        return None
 
 
 class Fortuna:
-    def __init__(self, tournament_ids: list[str], delay: float = 0.1):
-        self.tournament_ids = tournament_ids
-        self.delay = delay
+    name = "Fortuna"
+    group = "fortuna"
+
+    def __init__(self, sports: list[str] | None = None, max_hours: float = 32, detail_hours: float = 12,
+                 detail_max: int = 40, detail_cache_sec: int = 240, min_interval: float = 1.0):
+        self.sports = [s for s in (sports or SPORTS) if s in SPORTS]
+        self.max_hours, self.detail_hours = max_hours, detail_hours
+        self.detail_max, self.detail_cache_sec, self.min_interval = detail_max, detail_cache_sec, min_interval
         self.session = requests.Session()
         self.session.headers.update({"Accept": "application/json"})
+        self._detail: dict[str, tuple[float, list]] = {}    # fixtureId -> (kedy, všetky trhy)
+        self._blocked = 0
 
     def _get(self, path: str, **params):
-        time.sleep(self.delay)   # šetrne k serveru
-        r = self.session.get(BASE + path, params=params, timeout=20)
-        if r.status_code == 404:          # turnaj už skončil / zmizol z ponuky
+        RateLimiter.wait("fortuna", self.min_interval)        # šetrne: max. 1 request/s
+        try:
+            r = self.session.get(BASE + path, params=params, timeout=30)
+        except requests.RequestException as e:
+            log.warning("Fortuna %s: %s", path, e.__class__.__name__)
             return None
-        if r.status_code in (401, 403):
-            self._blocked = getattr(self, "_blocked", 0) + 1
+        if r.status_code == 404:
             return None
-        if r.status_code != 200 or "json" not in r.headers.get("content-type", ""):
-            log.warning("Fortuna %s: odpoveď %s – preskakujem", path, r.status_code)
+        if r.status_code in (401, 403, 429) or "json" not in r.headers.get("content-type", ""):
+            self._blocked += 1
+            log.warning("Fortuna %s: odpoveď %s – neobchádzam, preskakujem", path, r.status_code)
             return None
         self._blocked = 0
         return r.json()
 
-    def fetch(self) -> list[Event]:
-        if not self.tournament_ids:
-            log.info("Fortuna: nie sú zadané FORTUNA_TOURNAMENTS, preskakujem")
-            return []
-        events: list[Event] = []
-        total = len(self.tournament_ids)
-        self._blocked = 0
-        for n, tid in enumerate(self.tournament_ids, 1):
-            if self._blocked >= 5:
-                log.warning("Fortuna blokuje toto pripojenie (403) – sken Fortuny preskočený. "
-                            "Na serveri mimo SK ju vypni v Nastaveniach (zdroje).")
-                break
-            if n % 50 == 0:
-                log.info("Fortuna: %d/%d turnajov, zatiaľ %d zápasov", n, total, len(events))
-            try:
-                events.extend(self._fetch_tournament(tid))
-            except requests.ConnectionError as e:
-                log.warning("Fortuna nedostupná (%s) – tento sken ju preskakujem", e.__class__.__name__)
-                break
-            except requests.RequestException as e:
-                log.warning("Fortuna %s: %s", tid, e)
-        log.info("Fortuna: hotovo, %d zápasov", len(events))
-        return events
+    # ------------------------------------------------------------------ sťahovanie
 
-    def _fetch_tournament(self, tid: str) -> list[Event]:
-        data = self._get(f"/structure/api/v1_0/tournament/{tid}/matches", timeFilter="all")
-        if not data:
-            return []
-        league = data.get("tournament", {}).get("name", tid)
-        fixtures = [f for f in data.get("fixtures", []) if f.get("kind") == "PREMATCH"]
-        events = []
+    def fetch(self) -> list[Event]:
+        horizon = datetime.now(timezone.utc) + timedelta(hours=self.max_hours) if self.max_hours else None
+        fixtures = []
+        for sid in self.sports:
+            for page in range(0, 30):
+                if self._blocked >= 3:
+                    log.warning("Fortuna blokuje toto pripojenie – sken Fortuny preskočený")
+                    return []
+                data = self._get(f"/structure/api/v1_0/sport/{sid}/matches", timeFilter="all", pageSize=200,
+                                 page=page)
+                if not data:
+                    break
+                tours = {t.get("id"): t.get("name") for t in data.get("tournaments", [])}
+                for f in data.get("fixtures", []):
+                    f.setdefault("tournamentName", tours.get(f.get("tournamentId"), ""))
+                    if f.get("kind") != "PREMATCH" or not f.get("startDatetime"):
+                        continue
+                    start = datetime.fromtimestamp(f["startDatetime"] / 1000, tz=timezone.utc)
+                    if start <= datetime.now(timezone.utc) or (horizon and start > horizon):
+                        continue
+                    f["_sport"], f["_start"] = SPORTS[sid], start
+                    fixtures.append(f)
+                if not (data.get("pagingInfo") or {}).get("hasNext"):
+                    break
+        overview: dict[str, list] = {}
         for i in range(0, len(fixtures), 20):
             chunk = fixtures[i:i + 20]
-            markets = self._get("/markets/api/v1_0/fixtures/markets/overview",
-                                fixtureIds=",".join(f["id"] for f in chunk)) or {}
-            for f in chunk:
-                ev = self._parse(f, markets.get(f["id"], []), league)
-                if ev:
-                    events.append(ev)
+            overview.update(self._get("/markets/api/v1_0/fixtures/markets/overview",
+                                      fixtureIds=",".join(f["id"] for f in chunk)) or {})
+        self._refresh_details(fixtures)
+        events = []
+        for f in fixtures:
+            markets = self._detail.get(f["id"], (0, None))[1] or overview.get(f["id"], [])
+            ev = self._parse(f, markets)
+            if ev:
+                events.append(ev)
+        log.info("Fortuna: %d zápasov (%d s detailom všetkých trhov)", len(events),
+                 sum(1 for f in fixtures if f["id"] in self._detail))
         return events
 
+    def _refresh_details(self, fixtures: list[dict]) -> None:
+        """Všetky trhy (góly, hendikepy…) len pre futbal do detail_hours – najstaršie stiahnuté prvé,
+        max. detail_max za kolo (1 request = 1 zápas)."""
+        now = time.time()
+        soon = datetime.now(timezone.utc) + timedelta(hours=self.detail_hours)
+        cand = [f for f in fixtures if f["_sport"] == "soccer" and f["_start"] <= soon]
+        cand.sort(key=lambda f: self._detail.get(f["id"], (0, None))[0])
+        n = 0
+        for f in cand:
+            if n >= self.detail_max:
+                break
+            if now - self._detail.get(f["id"], (0, None))[0] < self.detail_cache_sec:
+                continue
+            data = self._get(f"/markets/api/v1_0/fixture/{f['id']}/markets")
+            if isinstance(data, list):
+                self._detail[f["id"]] = (time.time(), data)
+            n += 1
+        alive = {f["id"] for f in fixtures}
+        self._detail = {k: v for k, v in self._detail.items() if k in alive}
+
+    # ------------------------------------------------------------------ parsovanie
+
     @staticmethod
-    def _parse(f: dict, markets: list, league: str) -> Event | None:
+    def _parse(f: dict, markets: list) -> Event | None:
         parts = {p["type"]: p["name"] for p in f.get("participants", [])}
         if "HOME" not in parts or "AWAY" not in parts:
             return None
-        ev = Event(
-            id=f"fortuna:{f['id']}", sport=SPORTS.get(f.get("sportId"), f.get("sportId", "")),
-            league=league, home=parts["HOME"], away=parts["AWAY"],
-            start=datetime.fromtimestamp(f["startDatetime"] / 1000, tz=timezone.utc),
-        )
-        link = f"https://www.ifortuna.sk/stavkovanie/{f.get('sportSeoName', '')}"
+        sport = f["_sport"]
+        ev = Event(id=f"fortuna:{f['id']}", sport=sport, league=f.get("tournamentName") or "",
+                   home=parts["HOME"], away=parts["AWAY"], start=f["_start"])
+        link = "https://www.ifortuna.sk/stavkovanie/" + "/".join(
+            x for x in (f.get("sportSeoName"), f.get("categorySeoName"), f.get("tournamentSeoName")) if x)
+
+        def q(price):
+            return Quote(BOOK, float(price), link)
+        home_n, away_n = _norm(parts["HOME"]), _norm(parts["AWAY"])
         for m in markets:
-            name = m.get("name")
-            if m.get("specifiers"):
+            mtype = (m.get("marketTypeName") or m.get("name") or "").strip()
+            name = (m.get("name") or "").replace("\xa0", " ").strip()
+            outs = [o for o in m.get("outcomes", []) if o.get("odds")]
+            if not outs:
                 continue
-            if name in H2H_NAMES:
-                key = "h2h"
-            elif name == RESULT_NAME:
-                key = "h2h" if ev.sport == "soccer" else "h2h_regtime"
-            else:
-                continue
-            if key in ev.markets:      # už máme z iného trhu s rovnakým významom
-                continue
-            for o in m.get("outcomes", []):
-                if o.get("name") in OUTCOME and o.get("odds"):
-                    ev.add_quote(key, OUTCOME[o["name"]], Quote("FortunaSK", float(o["odds"]), link))
+            if sport == "soccer" and mtype == "Výsledok zápasu":
+                Fortuna._add(ev, "h2h", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q,
+                             {"home", "draw", "away"})
+            elif sport == "soccer" and mtype == "Výsledok zápasu - dvojtip":
+                Fortuna._add(ev, "dc", {DC.get(o["name"].strip()): o["odds"] for o in outs}, q, {"1X", "X2", "12"})
+            elif sport == "icehockey" and mtype == "Výsledok zápasu":
+                Fortuna._add(ev, "h2h_regtime", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q,
+                             {"home", "draw", "away"})
+            elif sport in ("tennis", "volleyball", "icehockey") and mtype in WINNER and len(outs) == 2:
+                if sport == "icehockey" and mtype != "Víťaz zápasu (vrátane predĺženia)":
+                    continue
+                Fortuna._add(ev, "h2h", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q,
+                             {"home", "away"})
+            elif sport == "soccer" and mtype in ("Počet gólov", "Počet gólov v 1. polčase") and len(outs) == 2:
+                key = totals_key(_line(name))
+                if not key:
+                    continue
+                if mtype != "Počet gólov":
+                    key = "1h_" + key
+                side = {}
+                for o in outs:
+                    t = o["name"].strip()
+                    side["over" if t.startswith(("Viac", "+")) else "under" if t.startswith(("Menej", "-"))
+                         else None] = o["odds"]
+                Fortuna._add(ev, key, side, q, {"over", "under"})
+            elif sport == "soccer" and mtype == "Handicap" and len(outs) == 2:
+                home_line, prices = None, {}
+                for o in outs:
+                    t = o["name"].replace("\xa0", " ")
+                    team, line = _norm(t.split("(")[0]), _line(t)
+                    if line is None:
+                        continue
+                    who = "home" if team == home_n else "away" if team == away_n else None
+                    if who is None:
+                        break
+                    prices[who] = o["odds"]
+                    if who == "home":
+                        home_line = line
+                key = ah_key(home_line) if home_line is not None else None
+                if key and len(prices) == 2:
+                    Fortuna._add(ev, key, prices, q, {"home", "away"})
         return ev if ev.markets else None
+
+    @staticmethod
+    def _add(ev: Event, key: str, prices: dict, q, need: set) -> None:
+        prices = {k: v for k, v in prices.items() if k}
+        if set(prices) != need or key in ev.markets:
+            return
+        for outcome, price in prices.items():
+            ev.add_quote(key, outcome, q(price))
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").replace("\xa0", " ")).strip().lower()

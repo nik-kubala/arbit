@@ -83,7 +83,7 @@ def _local(dt) -> str:
 
 # Poradie stávkoviek v správe – vždy rovnaké. Tipsport prvý: jediný sa dá do 1 min stornovať,
 # takže sa podáva ako prvý (keď druhá strana nevyjde, Tipsport zrušíš).
-BOOK_ORDER = ("TipsportCZ", "Bet365", "Pinnacle", "Orbit", "Stake")
+BOOK_ORDER = ("TipsportCZ", "Bet365", "FortunaSK", "Pinnacle", "Orbit", "Stake")
 
 
 def _ordered(legs):

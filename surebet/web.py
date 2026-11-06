@@ -750,7 +750,7 @@ async function save(){const b=$("#savebtn");b.disabled=true;const settings={},se
  const prov=[...document.querySelectorAll("[data-prov]")].filter(e=>e.checked).map(e=>e.value);if(prov.length)settings.PROVIDERS=prov.join(",");
  document.querySelectorAll("[data-secret]").forEach(e=>{if(e.value.trim())secrets[e.dataset.secret]=e.value.trim()});
  const j=await post("/api/settings",{settings,secrets,restart:true});b.disabled=false;if(j.ok){toast("Uložené, scanner sa reštartuje.");svcPill(j.service);render()}}
-const BOOK_ORDER=["TipsportCZ","Bet365","Pinnacle","Orbit","Stake"];
+const BOOK_ORDER=["TipsportCZ","Bet365","FortunaSK","Pinnacle","Orbit","Stake"];
 function ordLegs(legs){const rk=l=>{const i=BOOK_ORDER.findIndex(b=>l.bookmaker.startsWith(b));return i<0?99:i};return [...legs].sort((a,b)=>rk(a)-rk(b)||a.bookmaker.localeCompare(b.bookmaker))}
 const SPORT_SK={soccer:"Futbal",tennis:"Tenis",tabletennis:"Stolný tenis",icehockey:"Hokej",esports:"Esporty",volleyball:"Volejbal",basketball:"Basketbal",handball:"Hádzaná"};
 function histStats(rows){if(!rows.length)return"";const by={},pairs={};

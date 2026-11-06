@@ -77,8 +77,10 @@ def build_providers(demo: bool):
         from .providers.tipsport import Tipsport
         providers.append(Tipsport())
     if "fortuna" in config.PROVIDERS:
-        from .providers.fortuna import Fortuna, load_tournaments
-        providers.append(Fortuna(config.FORTUNA_TOURNAMENTS or load_tournaments(), config.FORTUNA_DELAY))
+        from .providers import Throttled
+        from .providers.fortuna import Fortuna
+        providers.append(Throttled(Fortuna(max_hours=config.MAX_HOURS_AHEAD, detail_max=config.FORTUNA_DETAIL_MAX),
+                                   config.FORTUNA_INTERVAL_SEC, "Fortuna", group="fortuna"))
     from .providers import Throttled
     if "oddspapi" in config.PROVIDERS:
         if not config.ODDSPAPI_KEY:
