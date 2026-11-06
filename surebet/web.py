@@ -237,6 +237,10 @@ def create_app() -> Flask:
                 "" if age < 180 else "Sken by mal byť aspoň raz za 1–2 min.")
         else:
             add("bad", "Prematch sken ešte nezapísal stav")
+        if st.get("scan_seconds") is not None:
+            sd = st["scan_seconds"]
+            add("ok" if sd < 60 else "warn", f"Prematch sken trval {sd:.0f} s",
+                "" if sd < 60 else "Po reštarte je prvý sken dlhší (čaká na zdroje, max. ~1,5 min). Ak sa to opakuje, pošli Log.")
         if lv.get("updated"):
             age = now - lv["updated"]
             add("ok" if age < 60 else "warn", f"Posledný live sken pred {age:.0f} s")

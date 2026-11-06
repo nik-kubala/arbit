@@ -193,6 +193,9 @@ def fetch_all(providers) -> list:
     return results
 
 
+FIRST_SCAN_WAIT = 90
+
+
 class BackgroundFeed:
     """Prematch zdroje sa sťahujú na pozadí (každá stávkovka vo vlastnom vlákne, limity ostávajú).
     Keď príde čokoľvek nové (aj priebežne po ligách), sken sa spustí hneď – nečaká sa na celú minútu."""
@@ -208,6 +211,7 @@ class BackgroundFeed:
             if hasattr(inner, "on_partial"):
                 inner.on_partial = lambda evs, i=i: self._publish(i, evs)
         self._done = {g: threading.Event() for g in groups}
+        self._born = time.time()
         for g, idx in groups.items():
             threading.Thread(target=self._run, args=(g, idx), daemon=True, name=f"feed-{g}").start()
 
@@ -230,8 +234,10 @@ class BackgroundFeed:
             time.sleep(2 if throttled else max(5, config.INTERVAL_SEC - (time.time() - started)))
 
     def fetch_all(self) -> list:
-        for ev in self._done.values():     # prvý sken počká, kým každý zdroj raz dobehne
-            ev.wait(timeout=900)
+        # prvý sken po štarte počká, kým každý zdroj raz dobehne – najviac FIRST_SCAN_WAIT s; pomalé
+        # zdroje (Bet365 detail ~67 líg = niekoľko minút) sa doplnia v ďalších skenoch priebežne
+        for ev in self._done.values():
+            ev.wait(timeout=max(0, self._born + FIRST_SCAN_WAIT - time.time()))
         self.changed.clear()
         return list(self.results)
 
@@ -669,7 +675,7 @@ def main():
         if args.once:
             break
         elapsed = time.time() - started
-        log.debug("Sken trval %.1f s", elapsed)
+        (log.warning if elapsed > 60 else log.debug)("Sken trval %.1f s", elapsed)
         time.sleep(max(0, 3 - elapsed))           # najviac 1 sken za 3 s
         feed.wait(max(0, config.INTERVAL_SEC - (time.time() - started)))   # nové dáta = sken hneď
 
