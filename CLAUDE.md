@@ -47,3 +47,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (beží v jeho vlastnom Chrome, riziko blokovania IP/účtu pozná). Predvolené `reloadSec=5`, 0 = vypnuté.
 - **7. 11. 2026: nové stávkovky (rozšírenie Fortuna/Niké/DOXXbet) len PREMATCH.** Live z nich nezbierať ani nerozvíjať
   (parsery v `providers/extension.py` live zápasy a začaté zápasy zahadzujú).
+- **7. 11. 2026 00:51: LIVE úplne vypnuté (`LIVE_ENABLED=0` v .env na serveri)** – používateľ sa zameriava len na prematch,
+  aj pri PulseScore. Live nerozvíjať; zapnúť späť len na jeho žiadosť (Nastavenia → LIVE_ENABLED=1).
