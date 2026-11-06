@@ -270,7 +270,8 @@ def create_app() -> Flask:
                 add("warn", "Stolný tenis sa stále sťahuje", "Bet365 ho v PulseScore nemá – Preset: server.")
             add("ok" if eff.get("stake_round") == 1 else "warn", f"Vklady zaokrúhlené na {eff.get('stake_round') or 0:g} €")
         # čerstvosť kurzov podľa stávkovky (z posledného skenu)
-        limits = {"TipsportCZ": 180, "Pinnacle (PS3838)": 300, "Orbit (Betfair)": 300, "Stake": 900, "Bet365": None}
+        # Pinnacle a Stake posielajú čas poslednej ZMENY kurzu (nie stiahnutia) – vyšší vek je u nich normálny
+        limits = {"TipsportCZ": 180, "Pinnacle (PS3838)": 1200, "Orbit (Betfair)": 300, "Stake": 1200, "Bet365": None}
         bk = st.get("books") or {}
         for b, lim in limits.items():
             x = bk.get(b)
