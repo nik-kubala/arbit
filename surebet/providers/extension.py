@@ -41,8 +41,49 @@ def book_of(url: str) -> str | None:
     return next((b for b, rx in URL_RULES.items() if rx.search(url or "")), None)
 
 
+WS_ROOT = ROOT / "ws"
+WS_MAX_DIR = 200_000_000                     # max. 200 MB živých správ na stávkovku (najstaršie sa mažú)
+_WS_BOOK = {"nike.sk": "nike", "doxxbet.sk": "doxxbet", "ifortuna.sk": "fortuna"}
+
+
+def save_ws(item: dict) -> int:
+    """Živé správy (WebSocket) – zatiaľ len ukladanie na rozbor: ingest/ws/<kniha>/<RRRRMMDDHH>.jsonl."""
+    url = item.get("url") or ""
+    book = next((b for h, b in _WS_BOOK.items() if h in url), None)
+    frames = (item.get("data") or {}).get("frames")
+    if not book or not isinstance(frames, list):
+        return 0
+    d = WS_ROOT / book
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / (datetime.now().strftime("%Y%m%d%H") + ".jsonl")
+    n = 0
+    with path.open("a", encoding="utf-8") as fh:
+        for f in frames[:5000]:
+            if isinstance(f, dict) and isinstance(f.get("d"), str):
+                fh.write(json.dumps({"u": url, "t": f.get("t"), "o": f.get("o"), "d": f["d"][:2_000_000]},
+                                    ensure_ascii=False) + "\n")
+                n += 1
+    files = sorted(d.glob("*.jsonl"))
+    while files and sum(x.stat().st_size for x in files) > WS_MAX_DIR:
+        files.pop(0).unlink(missing_ok=True)
+    return n
+
+
+def ws_sample(book: str, n: int = 200) -> list[dict]:
+    files = sorted((WS_ROOT / book).glob("*.jsonl"))
+    out: list[dict] = []
+    for f in reversed(files):
+        lines = f.read_text(encoding="utf-8").splitlines()
+        out = [json.loads(x) for x in lines[-(n - len(out)):]] + out
+        if len(out) >= n:
+            break
+    return out
+
+
 def save_capture(item: dict) -> bool:
     """Uloží jednu zachytenú odpoveď (volá panel). Vráti True, ak bola relevantná."""
+    if item.get("ws"):
+        return save_ws(item) > 0
     url, data = item.get("url") or "", item.get("data")
     book = book_of(url)
     if not book or data is None:
@@ -64,7 +105,9 @@ def status() -> dict:
     for book in BOOKS:
         files = list((ROOT / book).glob("*.json"))
         newest = max((f.stat().st_mtime for f in files), default=0)
-        out[book] = {"files": len(files), "last": newest}
+        ws = list((WS_ROOT / book).glob("*.jsonl"))
+        out[book] = {"files": len(files), "last": newest, "ws_bytes": sum(f.stat().st_size for f in ws),
+                     "ws_last": max((f.stat().st_mtime for f in ws), default=0)}
     return out
 
 

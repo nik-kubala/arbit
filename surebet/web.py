@@ -348,6 +348,15 @@ def create_app() -> Flask:
                 saved += 1
         return jsonify(ok=True, saved=saved)
 
+    @app.get("/api/ingest-ws")
+    def ingest_ws():
+        """Posledné zachytené živé správy (na rozbor formátu)."""
+        from .providers.extension import BOOKS, ws_sample
+        book = request.args.get("book", "")
+        if book not in BOOKS:
+            return jsonify(error="book?"), 400
+        return jsonify(frames=ws_sample(book, min(request.args.get("n", 200, type=int) or 200, 2000)))
+
     @app.get("/api/ingest-info")
     def ingest_info():
         """Token a adresa pre nastavenie rozšírenia; token sa vytvorí pri prvom otvorení."""
@@ -803,7 +812,7 @@ function aheadStats(rows){const pre=rows.filter(r=>!r.live&&r.start&&r.sent_at);
  <th class="num">Medián „Vydržal“</th><th class="num">Platil ≥ 1 min</th><th class="num">Zmeraných</th></tr>${tr}</table></div>
  <div class="meta">„Vydržal“ sa meria od 5. 11. večer – staršie tipy ho nemajú.</div>`}
 async function extInfo(){const el=$("#hc");const j=await api("/api/ingest-info");if(!j||!el)return;
- const b=Object.entries(j.status||{}).map(([k,v])=>`<div class="meta">${esc(k)}: ${v.files} uložených odpovedí${v.last?" · posledná pred "+ago(v.last):" · zatiaľ nič neprišlo"}</div>`).join("");
+ const b=Object.entries(j.status||{}).map(([k,v])=>`<div class="meta">${esc(k)}: ${v.files} uložených odpovedí${v.last?" · posledná pred "+ago(v.last):" · zatiaľ nič neprišlo"} · živé správy ${(v.ws_bytes/1e6).toFixed(1)} MB${v.ws_last?" · pred "+ago(v.ws_last):""}</div>`).join("");
  el.innerHTML=`<div class="card"><div class="k">Chrome rozšírenie – nastavenie</div><div class="meta">Adresa servera: <b>${esc(j.server)}</b></div><div class="meta">Token: <code style="user-select:all">${esc(j.token)}</code></div>${b}</div>`}
 async function healthCheck(manual){const el=$("#hc");if(el&&manual)el.innerHTML='<div class="meta">Kontrolujem…</div>';
  const j=await api("/api/health");const box=$("#hc");if(!box||!j||!j.checks)return;const ic={ok:"✅",warn:"⚠️",bad:"❌"};

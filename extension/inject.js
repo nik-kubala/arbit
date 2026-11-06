@@ -36,4 +36,39 @@
     }
     return sendX.apply(this, arguments);
   };
+
+  // Živé správy (WebSocket): stránka ich dostáva pri každej zmene kurzu. Len ich čítame (aj čo stránka
+  // sama odoslala – prihlásenie na odber), posielame dávkovo na server. Nič neposielame za stránku.
+  const WS_HOSTS = /(nike\.sk|doxxbet\.sk|ifortuna\.sk)/;
+  const OrigWS = window.WebSocket;
+  let wsBuf = [];
+  const flushWs = () => {
+    if (!wsBuf.length) return;
+    const frames = wsBuf; wsBuf = [];
+    const byUrl = {};
+    for (const f of frames) (byUrl[f.u] = byUrl[f.u] || []).push({ t: f.t, d: f.d, o: f.o });
+    for (const u in byUrl) window.postMessage({ __surebet: 1, url: u, ws: 1, data: { frames: byUrl[u] } }, "*");
+  };
+  setInterval(flushWs, 1000);
+  const textOf = (d) => (typeof d === "string" ? d : null);
+  function WrappedWS(url, protocols) {
+    const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+    try {
+      const u = String(url);
+      if (WS_HOSTS.test(u)) {
+        ws.addEventListener("message", (e) => {
+          const t = textOf(e.data);
+          if (t && t.length < 2e6) wsBuf.push({ u, t: Date.now(), d: t });
+          else if (e.data instanceof Blob && e.data.size < 2e6) e.data.text().then((x) => wsBuf.push({ u, t: Date.now(), d: x })).catch(() => {});
+        });
+        const origSend = ws.send;
+        ws.send = function (d) { const t = textOf(d); if (t && t.length < 1e5) wsBuf.push({ u, t: Date.now(), d: t, o: 1 }); return origSend.apply(this, arguments); };
+        if (wsBuf.length > 5000) wsBuf = wsBuf.slice(-5000);
+      }
+    } catch (e) {}
+    return ws;
+  }
+  WrappedWS.prototype = OrigWS.prototype;
+  for (const k of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) WrappedWS[k] = OrigWS[k];
+  window.WebSocket = WrappedWS;
 })();

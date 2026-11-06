@@ -1,7 +1,7 @@
 // Most medzi stránkou a rozšírením: prijme zachytené odpovede a pošle ich background skriptu.
 window.addEventListener("message", (e) => {
   if (e.source !== window || !e.data || e.data.__surebet !== 1) return;
-  try { chrome.runtime.sendMessage({ type: "capture", url: e.data.url, body: e.data.body, data: e.data.data }); } catch (err) {}
+  try { chrome.runtime.sendMessage({ type: "capture", url: e.data.url, body: e.data.body, data: e.data.data, ws: e.data.ws ? 1 : 0 }); } catch (err) {}
 });
 
 // Obnovenie karty X sekúnd po tom, čo sa úplne načítala (0 = vypnuté). Kartu, na ktorú sa práve pozeráš,

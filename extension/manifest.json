@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Surebet zber kurzov",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Pasívne číta kurzy, ktoré si stránky Fortuna, Niké a DOXXbet samy načítajú, a posiela ich na tvoj surebet server.",
   "permissions": ["storage"],
   "host_permissions": [
