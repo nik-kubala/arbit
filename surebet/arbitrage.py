@@ -47,18 +47,18 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
     if round_to and all(s >= round_to for s in exact):
         def sure(c):
             return min(x * p for x, p in zip(c, prices)) - sum(c)
-        # bežné zaokrúhlenie (60,83 -> 61, 39,17 -> 39); ak by zmazalo istý zisk, najlepšia kombinácia
-        # nahor/nadol; ak ani tá nedá zisk ≥ 0 (veľmi malý surebet), ostanú centy
-        nearest = [math.floor(s / round_to + 0.5) * round_to for s in exact]
-        if sure(nearest) >= 0:
-            stakes = nearest
-        else:
-            import itertools
-            cands = [[(math.floor(s / round_to) + u) * round_to for s, u in zip(exact, ups)]
-                     for ups in itertools.product((0, 1), repeat=len(exact))]
+        # Celé eurá so súčtom presne total_stake: každý vklad nahor alebo nadol (61 + 39 alebo 60 + 40;
+        # pri 3 stávkach 3 možnosti), vyber kombináciu s najväčším istým ziskom. Ak žiadna nedá zisk ≥ 0
+        # (veľmi malý surebet), vezmi najlepšiu bez ohľadu na súčet; ak ani tá, ostanú centy.
+        import itertools
+        cands = [[(math.floor(s / round_to) + u) * round_to for s, u in zip(exact, ups)]
+                 for ups in itertools.product((0, 1), repeat=len(exact))]
+        exact_sum = [c for c in cands if abs(sum(c) - total_stake) < 1e-9]
+        best = max(exact_sum or cands, key=sure)
+        if sure(best) < 0 and exact_sum:
             best = max(cands, key=sure)
-            if sure(best) >= 0:
-                stakes = best
+        if sure(best) >= 0:
+            stakes = best
     return profit_pct, [round(s, 2) for s in stakes]
 
 
