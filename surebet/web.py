@@ -640,7 +640,19 @@ function histStats(rows){if(!rows.length)return"";const by={},pairs={};
  const pp=Object.entries(pairs).sort((a,b)=>b[1]-a[1]).slice(0,10).map(([k,n])=>`<tr><td>${esc(k)}</td><td class="num"><b>${n}</b></td></tr>`).join("");
  return `<h3>Štatistika – ${rows.length} tipov od ${new Date(first*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</h3>
  <div class="two"><div class="tw"><table><tr><th>Šport</th><th class="num">Tipov</th><th class="num">Prematch</th><th class="num">Live</th><th class="num">Ø zisk</th></tr>${sp}</table></div>
- <div class="tw"><table><tr><th>Stávkovky</th><th class="num">Tipov</th></tr>${pp}</table></div></div>`}
+ <div class="tw"><table><tr><th>Stávkovky</th><th class="num">Tipov</th></tr>${pp}</table></div></div>
+ ${aheadStats(rows)}`}
+function aheadStats(rows){const pre=rows.filter(r=>!r.live&&r.start&&r.sent_at);if(!pre.length)return"";
+ const B=[[0,3],[3,6],[6,12],[12,24],[24,36],[36,48],[48,1e9]],g=B.map(()=>[]);
+ for(const r of pre){const h=(Date.parse(r.start)/1000-r.sent_at)/3600;const i=B.findIndex(([a,b])=>h>=a&&h<b);if(i>=0)g[i].push(r)}
+ const med=a=>{if(!a.length)return null;const s=[...a].sort((x,y)=>x-y);return s[Math.floor(s.length/2)]};
+ const tr=B.map(([a,b],i)=>{const rs=g[i];if(!rs.length)return"";const lf=rs.filter(r=>r.life!=null);
+  const m=med(lf.map(r=>r.life)),ok=lf.length?Math.round(lf.filter(r=>r.life>=60||r.life_alive).length/lf.length*100):null;
+  return `<tr><td>${b>1e8?a+"+ h":a+"–"+b+" h"}</td><td class="num"><b>${rs.length}</b></td><td class="num">${(rs.reduce((x,r)=>x+r.profit,0)/rs.length).toFixed(2)} %</td>
+  <td class="num">${m==null?"–":dur(m)}</td><td class="num">${ok==null?"–":ok+" %"}</td><td class="num">${lf.length}</td></tr>`}).join("");
+ return `<h3>Prematch podľa času do začiatku zápasu</h3><div class="tw"><table><tr><th>Do zápasu</th><th class="num">Tipov</th><th class="num">Ø zisk</th>
+ <th class="num">Medián „Vydržal“</th><th class="num">Platil ≥ 1 min</th><th class="num">Zmeraných</th></tr>${tr}</table></div>
+ <div class="meta">„Vydržal“ sa meria od 5. 11. večer – staršie tipy ho nemajú.</div>`}
 function dur(s){s=Math.round(s);return s<60?s+" s":s<3600?Math.floor(s/60)+" min "+String(s%60).padStart(2,"0")+" s":Math.floor(s/3600)+" h "+String(Math.floor(s%3600/60)).padStart(2,"0")+" min"}
 function lifeCell(r){if(r.life!=null)return `<b>${r.life_alive?"✅ ":"⏱️ "}${r.life_alive?"> ":""}${dur(r.life)}</b><div class="meta">${esc(r.life_reason)}</div>`;
  const age=Date.now()/1000-(r.sent_at||0);return age<(r.live?900:6*3600)?'<span class="meta">sleduje sa…</span>':'<span class="meta">–</span>'}
