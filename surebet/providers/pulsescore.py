@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 import requests
 
 from ..markets import ah_key, totals_key
-from . import RateLimiter
+from . import RateLimiter, fast_json
 from ..models import Event, Quote
 
 log = logging.getLogger(__name__)
@@ -88,7 +88,7 @@ class PulseScoreTipsport:
             if r.status_code != 200:
                 log.warning("PulseScore %s: %s %s", path, r.status_code, r.text[:200])
                 return None
-            return r.json()
+            return fast_json(r)
         log.warning("PulseScore %s: opakovane 429 (iný scanner na rovnakom kľúči?)", path)
         return None
 
@@ -311,7 +311,7 @@ class PulseScoreBook:
             if r.status_code != 200:
                 log.warning("%s %s: %s %s", self.name, path, r.status_code, r.text[:150])
                 return None
-            return r.json()
+            return fast_json(r)
         return None
 
     def fetch(self) -> list[Event]:

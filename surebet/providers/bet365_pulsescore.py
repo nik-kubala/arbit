@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 import requests
 
 from ..markets import ah_key, totals_key
-from . import RateLimiter
+from . import RateLimiter, fast_json
 from ..models import Event, Quote
 
 log = logging.getLogger(__name__)
@@ -113,7 +113,7 @@ class _Base:
             if r.status_code != 200:
                 log.warning("Bet365 %s: %s %s", path, r.status_code, r.text[:200])
                 return None
-            return r.json()
+            return fast_json(r)
         log.warning("Bet365 %s: opakovane 429 (iný scanner na rovnakom kľúči?)", path)
         return None
 

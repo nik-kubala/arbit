@@ -54,3 +54,13 @@ class RateLimiter:
             if delay > 0:
                 time.sleep(delay)
             cls._last[key] = time.time()
+
+
+try:                                    # orjson je 3–5× rýchlejší – veľké odpovede (Bet365 ligy 8–15 MB)
+    import orjson as _orjson
+
+    def fast_json(resp):
+        return _orjson.loads(resp.content)
+except ImportError:                     # bez knižnice obyčajný json
+    def fast_json(resp):
+        return resp.json()
