@@ -77,6 +77,8 @@ MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 # Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
+# Prematch: len zápasy, ktoré začínajú do X hodín (vzdialenejšie majú staré kurzy a zbytočne berú requesty)
+MAX_HOURS_AHEAD = float(os.getenv("MAX_HOURS_AHEAD", "48"))
 # Tipsport: zápasy do X hodín sťahovať každé kolo, vzdialenejšie len každé N-té kolo (0 = vždy všetko)
 TIPSPORT_NEAR_HOURS = float(os.getenv("TIPSPORT_NEAR_HOURS", "24"))
 TIPSPORT_FAR_EVERY = int(os.getenv("TIPSPORT_FAR_EVERY", "3"))

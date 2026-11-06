@@ -12,7 +12,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config
@@ -94,7 +94,8 @@ def build_providers(demo: bool):
         if config.TIPSPORT_EVENTS_API:
             # /events: všetky zápasy so všetkými trhmi (~50 s na všetky športy), nie ligy + 70 detailov
             p = PulseScoreBook(config.PULSESCORE_KEY, "tipsport", config.PULSESCORE_SPORTS,
-                               near_hours=config.TIPSPORT_NEAR_HOURS, far_every=config.TIPSPORT_FAR_EVERY)
+                               near_hours=config.TIPSPORT_NEAR_HOURS, far_every=config.TIPSPORT_FAR_EVERY,
+                               max_hours=config.MAX_HOURS_AHEAD)
             providers.append(Throttled(p, config.PULSESCORE_INTERVAL_SEC, "PulseScore", group="pulsescore"))
         else:
             providers.append(Throttled(PulseScoreTipsport(config.PULSESCORE_KEY, config.PULSESCORE_SPORTS,
@@ -114,7 +115,8 @@ def build_providers(demo: bool):
     if config.PULSESCORE_BOOKS and config.PULSESCORE_KEY:
         from .providers.pulsescore import PulseScoreBook
         for book in config.PULSESCORE_BOOKS:
-            p = PulseScoreBook(config.PULSESCORE_KEY, book, config.PULSESCORE_BOOKS_SPORTS)
+            p = PulseScoreBook(config.PULSESCORE_KEY, book, config.PULSESCORE_BOOKS_SPORTS,
+                               max_hours=config.MAX_HOURS_AHEAD)
             providers.append(Throttled(p, config.PULSESCORE_BOOKS_INTERVAL_SEC, p.name, group=p.group))
     if "polymarket" in config.PROVIDERS:
         from .providers.polymarket import Polymarket
@@ -462,7 +464,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     if not live:
         # zápas už začal, ale zdroj ho ešte má v prematch (staré dáta) -> kurzy neplatia
         now_dt = datetime.now(timezone.utc)
-        events = [e for e in events if e.start > now_dt]
+        horizon = now_dt + timedelta(hours=config.MAX_HOURS_AHEAD) if config.MAX_HOURS_AHEAD else None
+        events = [e for e in events if e.start > now_dt and (horizon is None or e.start <= horizon)]
     if live:
         _research(events)                      # pred filtrom: zapíše aj kandidátov, ktorých ochrany zahodia
         _track(events, True)

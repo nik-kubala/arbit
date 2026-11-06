@@ -37,6 +37,7 @@ WEB_SERVICE = "surebet-web"
 SETTINGS = {
     "MIN_PROFIT": ("Min. zisk na notifikáciu (%)", "number"),
     "SHOW_BACKUP": ("Záložná kombinácia v správe (1 = áno, 0 = nie)", "number"),
+    "MAX_HOURS_AHEAD": ("Prematch: len zápasy do X hodín od teraz (napr. 48 = 2 dni; 0 = všetky)", "number"),
     "TIPSPORT_NEAR_HOURS": ("Tipsport: zápasy do X hodín sťahovať každé kolo (0 = vždy všetko)", "number"),
     "TIPSPORT_FAR_EVERY": ("Tipsport: vzdialenejšie zápasy len každé N-té kolo", "number"),
     "VERIFY_BOOKS": ("Pred odoslaním overiť čerstvý kurz (1 na riadok, napr. tipsport, stake; prázdne = vypnuté)", "list"),

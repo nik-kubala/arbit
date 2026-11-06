@@ -276,8 +276,9 @@ class PulseScoreBook:
     on_partial = None      # nastaví BackgroundFeed – priebežné zverejnenie po stranách
 
     def __init__(self, api_key: str, book: str, sports: list[str], max_pages: int = 60,
-                 near_hours: float = 0, far_every: int = 1):
+                 near_hours: float = 0, far_every: int = 1, max_hours: float = 0):
         self.book, self.max_pages = book, max_pages
+        self.max_hours = max_hours        # zápasy ďalej ako X hodín vôbec nesťahovať (0 = všetky)
         # Priorita blízkych zápasov: strany sú zoradené podľa začiatku. Zápasy do near_hours sa sťahujú
         # každé kolo, vzdialenejšie len každé far_every-té kolo (0 / 1 = vždy všetko).
         self.near_hours, self.far_every, self._cycle = near_hours, max(1, far_every), 0
@@ -312,6 +313,7 @@ class PulseScoreBook:
         self._cycle += 1
         full = not self.near_hours or self.far_every <= 1 or self._cycle % self.far_every == 1
         cutoff = time.time() + self.near_hours * 3600
+        horizon = time.time() + self.max_hours * 3600 if self.max_hours else float("inf")
         reached: dict[str, float] = {}          # šport -> začiatok posledného stiahnutého zápasu (blízke kolo)
         for sport in self.sports:
             n = 0
@@ -325,7 +327,7 @@ class PulseScoreBook:
                         from .. import config
                         raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
                     ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
-                    if ev and not raw.get("live"):
+                    if ev and not raw.get("live") and ev.start.timestamp() <= horizon:
                         fresh[ev.id] = ev
                         n += 1
                 pages += 1
@@ -333,6 +335,10 @@ class PulseScoreBook:
                     # priebežne: nové strany + zatiaľ neobnovené zápasy z minulého cyklu
                     self.on_partial(list({**self._known, **fresh}.values()))
                 if not data.get("hasNextPage"):
+                    reached[SPORTS[sport]] = float("inf")
+                    break
+                starts = [_parse_time(r["startTime"]).timestamp() for r in data.get("events", []) if r.get("startTime")]
+                if starts and min(starts) > horizon:   # strany sú podľa začiatku – ďalej už len vzdialené
                     reached[SPORTS[sport]] = float("inf")
                     break
                 if not full:
