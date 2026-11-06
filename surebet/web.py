@@ -554,7 +554,7 @@ function sbCard(sb,cur){const hi=sb.profit>10;
  return `<div class="sbc"><div class="sbh"><div><b>${esc(sb.home)} – ${esc(sb.away)}</b>
  <div class="meta">${sb.live?'<span class="pill bad">LIVE</span> ':''}${esc(sb.sport)} · ${esc(sb.league)} · ${sb.live?esc([sb.score,sb.clock].filter(Boolean).join(" · ")||"prebieha"):fmtStart(sb.start)} · <b>${esc(sb.market)}</b>${sb.first_seen?" · nájdené pred "+ago(sb.first_seen):""}</div></div>
  <div class="profit ${hi?"hi":""}">${sb.profit.toFixed(2)} %${hi?" ⚠️":""}</div></div>
- <div class="legs">${sb.legs.map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker==="TipsportCZ"?"Tipsport":l.bookmaker)}</div>
+ <div class="legs">${ordLegs(sb.legs).map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker==="TipsportCZ"?"Tipsport":l.bookmaker)}</div>
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
  <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div>
  <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?`${safeUrl(l.link)?" · ":""}<a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
@@ -592,7 +592,7 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
   <a class="btn" href="/api/research">⬇️ Stiahnuť live dáta (výskum)</a></div></div><pre id="lrep" style="white-space:pre-wrap;font-size:13px"></pre>${histStats(all)}${rows.length?`<div class="tw"><table><tr><th>Odoslané</th><th>Zápas</th><th>Trh</th><th>Stávkovky</th><th class="num">Zisk</th><th>Vydržal</th></tr>
   ${rows.map(r=>`<tr><td>${new Date(r.sent_at*1000).toLocaleString("sk-SK",{day:"numeric",month:"numeric",hour:"2-digit",minute:"2-digit"})}</td>
   <td>${r.test?'<span class="pill">🧪 TEST</span> ':''}${r.live?'<span class="pill bad">LIVE</span> ':''}${esc(r.home)} – ${esc(r.away)}<div class="meta">${esc(r.league)} · ${r.live?esc([r.score,r.clock].filter(Boolean).join(" · ")):fmtStart(r.start)}</div></td><td>${esc(r.market)}</td>
-  <td>${r.legs.map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td><td>${lifeCell(r)}</td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
+  <td>${ordLegs(r.legs).map(l=>esc(l.bookmaker)+" "+l.price).join("<br>")}</td><td class="num"><b>${r.profit.toFixed(2)} %</b></td><td>${lifeCell(r)}</td></tr>`).join("")}</table></div>`:'<div class="empty">Zatiaľ nič</div>'}`}
  if(tab==="log"){const draw=async()=>{const j=await api("/api/log?n=300");if(g!==gen)return;const el=$("#logpre");const atEnd=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-30;
    m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Log scannera</h2><span class="meta">obnovuje sa každých 5 s</span></div>
    <pre id="logpre" style="margin-top:12px">${esc((j.lines||[]).join("\\n"))}</pre>`;const p=$("#logpre");if(atEnd)p.scrollTop=p.scrollHeight};
@@ -629,6 +629,8 @@ async function save(){const b=$("#savebtn");b.disabled=true;const settings={},se
  const prov=[...document.querySelectorAll("[data-prov]")].filter(e=>e.checked).map(e=>e.value);if(prov.length)settings.PROVIDERS=prov.join(",");
  document.querySelectorAll("[data-secret]").forEach(e=>{if(e.value.trim())secrets[e.dataset.secret]=e.value.trim()});
  const j=await post("/api/settings",{settings,secrets,restart:true});b.disabled=false;if(j.ok){toast("Uložené, scanner sa reštartuje.");svcPill(j.service);render()}}
+const BOOK_ORDER=["TipsportCZ","Bet365","Pinnacle","Orbit","Stake"];
+function ordLegs(legs){const rk=l=>{const i=BOOK_ORDER.findIndex(b=>l.bookmaker.startsWith(b));return i<0?99:i};return [...legs].sort((a,b)=>rk(a)-rk(b)||a.bookmaker.localeCompare(b.bookmaker))}
 const SPORT_SK={soccer:"Futbal",tennis:"Tenis",tabletennis:"Stolný tenis",icehockey:"Hokej",esports:"Esporty",volleyball:"Volejbal",basketball:"Basketbal",handball:"Hádzaná"};
 function histStats(rows){if(!rows.length)return"";const by={},pairs={};
  for(const r of rows){const k=r.sport||"?";const b=by[k]||(by[k]={n:0,live:0,p:0});b.n++;if(r.live)b.live++;b.p+=r.profit||0;

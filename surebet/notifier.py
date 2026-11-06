@@ -81,6 +81,17 @@ def _local(dt) -> str:
         return f"{dt:%d. %m. %H:%M} UTC"
 
 
+# Poradie stávkoviek v správe – vždy rovnaké. Tipsport prvý: jediný sa dá do 1 min stornovať,
+# takže sa podáva ako prvý (keď druhá strana nevyjde, Tipsport zrušíš).
+BOOK_ORDER = ("TipsportCZ", "Bet365", "Pinnacle", "Orbit", "Stake")
+
+
+def _ordered(legs):
+    def rank(l):
+        return next((i for i, b in enumerate(BOOK_ORDER) if l.bookmaker.startswith(b)), len(BOOK_ORDER))
+    return sorted(legs, key=lambda l: (rank(l), l.bookmaker))
+
+
 def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0) -> str:
     e = html.escape
     ev = sb.event
@@ -99,7 +110,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
         ("<b>Stav:</b> LIVE" if ev.live else f"<b>Začiatok:</b> {_local(ev.start)}"),
         "",
     ]
-    for leg in sb.legs:
+    for leg in _ordered(sb.legs):
         place = f' <a href="{e(leg.link)}">Zápas</a>' if leg.link else ""
         if leg.slip:
             place += (" ·" if place else "") + f' <a href="{e(leg.slip)}">🎫 Tiket</a>'
@@ -182,7 +193,7 @@ def format_alt(sb: Surebet, title: str, currency: str = "€") -> str:
     e = html.escape
     ev = sb.event
     legs = []
-    for l in sb.legs:
+    for l in _ordered(sb.legs):
         name = "Tipsport" if l.bookmaker == "TipsportCZ" else l.bookmaker
         link = f' <a href="{e(l.link)}">↗</a>' if l.link else ""
         legs.append(f"▪️ {e(name)}: {_book_label(_label(sb.market, l.outcome, ev.sport, ev.home, ev.away), l.bookmaker)}"
