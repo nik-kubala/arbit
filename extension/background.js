@@ -30,15 +30,4 @@ async function flush() {
 }
 setInterval(flush, 2000);
 
-// Automatické obnovenie kariet stávkoviek v sekundách (0 = vypnuté). Chrome dovolí najčastejšie raz za 30 s,
-// čo je zároveň šetrné tempo voči stránke stávkovky.
-const MIN_SEC = 30;
-chrome.alarms.create("reload", { periodInMinutes: MIN_SEC / 60 });
-chrome.alarms.onAlarm.addListener(async (a) => {
-  if (a.name !== "reload") return;
-  const { reloadSec = 30, lastReload = 0 } = await chrome.storage.local.get(["reloadSec", "lastReload"]);
-  if (!reloadSec || Date.now() - lastReload < Math.max(reloadSec, MIN_SEC) * 1000 - 3000) return;
-  const tabs = await chrome.tabs.query({ url: ["https://*.ifortuna.sk/*", "https://*.nike.sk/*", "https://*.doxxbet.sk/*"] });
-  for (const t of tabs) { if (!t.active || !t.highlighted) chrome.tabs.reload(t.id); }
-  chrome.storage.local.set({ lastReload: Date.now() });
-});
+// Obnovovanie kariet rieši content.js (každá karta sama, X sekúnd po úplnom načítaní).

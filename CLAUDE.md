@@ -43,3 +43,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   PRESNÉ výsledky, vrátiť sa k tomuto bodu. Možnosť: `BET365_TRACK_SEC=30` (+ prípadne `BET365_VERIFY_AGE_SEC=60`,
   `BET365_VERIFY_PER_MIN=30`) – Bet365 ±30 s, ale vo večernej špičke nové Bet365 surebety až o ~20–40 s neskôr
   (kolo líg ~1,9 -> ~2,6 min). Zapnúť len na čas merania a len s jeho súhlasom.
+- **Chrome rozšírenie (`extension/`, 7. 11. 2026):** používateľ výslovne chce obnovovanie kariet stávkoviek každých 5 s
+  (beží v jeho vlastnom Chrome, riziko blokovania IP/účtu pozná). Predvolené `reloadSec=5`, 0 = vypnuté.

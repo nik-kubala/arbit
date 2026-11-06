@@ -3,7 +3,7 @@
   "name": "Surebet zber kurzov",
   "version": "1.0.0",
   "description": "Pasívne číta kurzy, ktoré si stránky Fortuna, Niké a DOXXbet samy načítajú, a posiela ich na tvoj surebet server.",
-  "permissions": ["storage", "tabs", "alarms"],
+  "permissions": ["storage"],
   "host_permissions": [
     "https://*.ifortuna.sk/*", "https://*.nike.sk/*", "https://*.doxxbet.sk/*",
     "http://*/*", "https://*/*"
