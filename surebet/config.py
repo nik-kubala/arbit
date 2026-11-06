@@ -38,6 +38,8 @@ PULSESCORE_DETAIL_LEAGUES = _list("PULSESCORE_DETAIL_LEAGUES",
 # Ako často sa pýtať API s limitom (sekundy). Prepočet podľa limitu a počtu dní je v README.
 ODDSPAPI_INTERVAL_SEC = int(os.getenv("ODDSPAPI_INTERVAL_SEC", "3600"))     # 60 min
 PULSESCORE_INTERVAL_SEC = int(os.getenv("PULSESCORE_INTERVAL_SEC", "10800"))  # 3 h
+EXTENSION_BOOKS = _list("EXTENSION_BOOKS", "fortuna,nike,doxxbet")   # z Chrome rozšírenia
+INGEST_MAX_AGE_MIN = float(os.getenv("INGEST_MAX_AGE_MIN", "10"))     # staršie zachytené kurzy ignorovať
 FORTUNA_INTERVAL_SEC = int(os.getenv("FORTUNA_INTERVAL_SEC", "5"))   # pauza medzi kolami Fortuny
 FORTUNA_DETAIL_MAX = int(os.getenv("FORTUNA_DETAIL_MAX", "40"))    # všetky trhy: max. zápasov za kolo
 
@@ -77,7 +79,7 @@ MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
 # Moje stávkovky: hlavný tip len z nich (časti názvov, napr. "bet365,tipsport,pinnacle,orbit"); prázdne = všetky
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
 # Surebety s týmito stávkovkami neposielať do Telegramu, len uložiť do histórie (skúšobné obdobie)
-SILENT_BOOKS = [b.lower() for b in _list("SILENT_BOOKS", "pinnacle,orbit,stake,fortuna")]
+SILENT_BOOKS = [b.lower() for b in _list("SILENT_BOOKS", "pinnacle,orbit,stake,fortuna,nikesk,doxxbet")]
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 # Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
 # Prematch: len zápasy, ktoré začínajú do X hodín (vzdialenejšie majú staré kurzy a zbytočne berú requesty)

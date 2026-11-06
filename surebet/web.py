@@ -82,7 +82,7 @@ SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegr
            "TELEGRAM_LIVE_TOKEN": "Telegram token pre LIVE bota (prázdne = rovnaký bot)",
            "TELEGRAM_LIVE_CHAT_ID": "Telegram chat ID pre LIVE (prázdne = rovnaké)",
            "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
-PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "polymarket", "fortuna", "oddspapi"]
+PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "extension", "polymarket", "fortuna", "oddspapi"]
 UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt",
                       ".gitignore", "CLAUDE.md"}
 
@@ -159,6 +159,11 @@ def create_app() -> Flask:
     @app.before_request
     def guard():
         if request.path in ("/login",):
+            return None
+        if request.path == "/api/ingest":       # Chrome rozšírenie: overenie tokenom, nie prihlásením
+            tok = envfile.read().get("INGEST_TOKEN", "")
+            if not tok or not hmac.compare_digest(request.headers.get("X-Ingest-Token", ""), tok):
+                return jsonify(error="Zlý token"), 403
             return None
         if not session.get("ok"):
             if request.path.startswith("/api/"):
@@ -330,6 +335,28 @@ def create_app() -> Flask:
         order = {"bad": 0, "warn": 1, "ok": 2}
         return jsonify(checks=sorted(checks, key=lambda c: order[c["level"]]),
                        summary={k: sum(1 for c in checks if c["level"] == k) for k in order})
+
+    @app.post("/api/ingest")
+    def ingest():
+        """Prijme kurzy zachytené Chrome rozšírením (pasívne – to, čo stránka stávkovky sama načítala)."""
+        from .providers.extension import save_capture
+        body = request.get_json(silent=True) or {}
+        items = body.get("items") if isinstance(body.get("items"), list) else [body]
+        saved = 0
+        for it in items[:200]:
+            if isinstance(it, dict) and save_capture(it):
+                saved += 1
+        return jsonify(ok=True, saved=saved)
+
+    @app.get("/api/ingest-info")
+    def ingest_info():
+        """Token a adresa pre nastavenie rozšírenia; token sa vytvorí pri prvom otvorení."""
+        from .providers.extension import status as ext_status
+        tok = envfile.read().get("INGEST_TOKEN")
+        if not tok:
+            tok = secrets.token_urlsafe(24)
+            envfile.write({"INGEST_TOKEN": tok})
+        return jsonify(token=tok, server=request.host_url.rstrip("/"), status=ext_status())
 
     @app.get("/api/log")
     def get_log():
@@ -683,7 +710,7 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    const src=[...(s.sources||[]),...((j.live||{}).sources||[])].map(x=>`<div class="card"><div class="k">${esc(x.name)}</div><div class="v">${x.events}</div><div class="k">zápasov</div></div>`).join("");
    const L=j.live||{};
    const hc=($("#hc")||{}).innerHTML||"";
-   m.innerHTML=`<div class="row" style="margin-bottom:8px"><button class="btn primary" onclick="healthCheck(true)">🩺 Kontrola</button></div><div id="hc">${hc}</div><div class="grid">
+   m.innerHTML=`<div class="row" style="margin-bottom:8px"><button class="btn primary" onclick="healthCheck(true)">🩺 Kontrola</button><button class="btn" onclick="extInfo()">🧩 Rozšírenie</button></div><div id="hc">${hc}</div><div class="grid">
    <div class="card"><div class="k">Posledný sken</div><div class="v">${s.updated?"pred "+ago(s.updated):"–"}</div><div class="k">trval ${s.scan_seconds??"–"} s</div></div>
    <div class="card"><div class="k">Spárované zápasy</div><div class="v">${s.events??"–"}</div></div>
    <div class="card"><div class="k">Aktuálne surebety</div><div class="v">${s.surebets_count??"–"}</div><div class="k">min. ${s.settings?.min_profit??"?"} %</div></div>
@@ -775,6 +802,9 @@ function aheadStats(rows){const pre=rows.filter(r=>!r.live&&r.start&&r.sent_at);
  return `<h3>Prematch podľa času do začiatku zápasu</h3><div class="tw"><table><tr><th>Do zápasu</th><th class="num">Tipov</th><th class="num">Ø zisk</th>
  <th class="num">Medián „Vydržal“</th><th class="num">Platil ≥ 1 min</th><th class="num">Zmeraných</th></tr>${tr}</table></div>
  <div class="meta">„Vydržal“ sa meria od 5. 11. večer – staršie tipy ho nemajú.</div>`}
+async function extInfo(){const el=$("#hc");const j=await api("/api/ingest-info");if(!j||!el)return;
+ const b=Object.entries(j.status||{}).map(([k,v])=>`<div class="meta">${esc(k)}: ${v.files} uložených odpovedí${v.last?" · posledná pred "+ago(v.last):" · zatiaľ nič neprišlo"}</div>`).join("");
+ el.innerHTML=`<div class="card"><div class="k">Chrome rozšírenie – nastavenie</div><div class="meta">Adresa servera: <b>${esc(j.server)}</b></div><div class="meta">Token: <code style="user-select:all">${esc(j.token)}</code></div>${b}</div>`}
 async function healthCheck(manual){const el=$("#hc");if(el&&manual)el.innerHTML='<div class="meta">Kontrolujem…</div>';
  const j=await api("/api/health");const box=$("#hc");if(!box||!j||!j.checks)return;const ic={ok:"✅",warn:"⚠️",bad:"❌"};
  const head=j.summary.bad?`❌ ${j.summary.bad} problém(y)`:j.summary.warn?`⚠️ ${j.summary.warn} upozornenie(a)`:"✅ Všetko ide správne";

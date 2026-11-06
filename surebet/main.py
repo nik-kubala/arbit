@@ -76,6 +76,12 @@ def build_providers(demo: bool):
     if "tipsport" in config.PROVIDERS:
         from .providers.tipsport import Tipsport
         providers.append(Tipsport())
+    if "extension" in config.PROVIDERS:          # kurzy z Chrome rozšírenia (Fortuna, Niké, DOXXbet)
+        from .providers import Throttled
+        from .providers.extension import ExtensionFeed
+        for book in config.EXTENSION_BOOKS:
+            f = ExtensionFeed(book, config.INGEST_MAX_AGE_MIN, config.MAX_HOURS_AHEAD)
+            providers.append(Throttled(f, 5, f.name, group=f.group))
     if "fortuna" in config.PROVIDERS:
         from .providers import Throttled
         from .providers.fortuna import Fortuna
