@@ -73,4 +73,4 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Po 403/429 karta stojí 30 min a jej strop klesne na 75 % (používateľ). Cielené „skúšanie, kedy zablokujú“ nerobiť.
 - **7. 11. 2026 18:20: Bet365 detail líg kratšie kolo** (používateľ: „aby to nebolo 7 min“) – pauza `BET365_DETAIL_INTERVAL_SEC=30`,
   ligy so zápasom do 12 h každé kolo (`BET365_DETAIL_HOT_HOURS`), ostatné raz za 10 min (`BET365_DETAIL_WARM_SEC`),
-  poradie od najbližšieho zápasu. 2 ligy naraz (`BET365_DETAIL_WORKERS=2`) skúšané 18:23 – PulseScore hneď vracal 429 (ráta aj súbežné requesty) -> späť 1, nemeniť. Overovanie Bet365: najprv tipy do Telegramu, tiché (Pinnacle, Fortuna…) len zo zvyšku limitu.
+  poradie od najbližšieho zápasu. 2 ligy naraz (`BET365_DETAIL_WORKERS=2`) skúšané 18:23 – PulseScore hneď vracal 429 (ráta aj súbežné requesty) -> späť 1, nemeniť. Výsledok: horúce kolo ~37 líg za ~2 min (+30 s pauza) namiesto ~7 min. Pozor: viac reštartov scannera za pár minút = 429 ~1 min. Overovanie Bet365: najprv tipy do Telegramu, tiché (Pinnacle, Fortuna…) len zo zvyšku limitu.
