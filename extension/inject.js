@@ -86,20 +86,33 @@
   // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
   // po 30 s, ostatné po 60 s), max. 25 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
   const lastDetail = {};
+  // Súbežne max. k požiadaviek naraz (tempo začiatkov stráži pace) – odpovede trvajú 0,1–1 s, takže
+  // bez súbežnosti by sme tempo nikdy nevyužili.
+  async function pool(items, fn, k) {
+    const q = items.slice();
+    const worker = async () => { while (q.length) { const it = q.shift(); try { await fn(it); } catch (e) {} } };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(k, q.length)) }, worker));
+  }
+  const K = () => Math.max(1, Math.min(5, Math.ceil(Number(CFG.rps) || 1)));
+  const lists = {};      // kedy naposledy stiahnutý zoznam ponuky (stačí raz za 30 s / Fortuna 5 min)
+  const due = (name, ms) => { if (Date.now() - (lists[name] || 0) < ms) return false; lists[name] = Date.now(); return true; };
   async function details(fetchOne) {
     const now = Date.now();
     const todo = WANTED.map((id, i) => [id, now - (lastDetail[id] || 0), i])
       .filter(([, age, i]) => age > (i < 60 ? 30000 : 60000))
       .sort((a, b) => b[1] - a[1]).slice(0, 25);
-    for (const [id] of todo) {
-      lastDetail[id] = Date.now();
-      try { await fetchOne(id); } catch (e) {}
-    }
+    todo.forEach(([id]) => { lastDetail[id] = Date.now(); });
+    await pool(todo.map(([id]) => id), fetchOne, K());
     return todo.length;
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let last = 0;
-  const pace = async () => { const w = 1100 / Math.min(5, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last); if (w > 0) await sleep(w); last = Date.now(); };
+  let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
+  const pace = () => (paceChain = paceChain.then(async () => {
+    const w = 1100 / Math.min(5, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
+    if (w > 0) await sleep(w);
+    last = Date.now();
+  }));
   const getJ = async (url, init) => { await pace(); const r = await window.fetch(url, init); return r.ok ? r.json() : null; };
   const site = /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike"
     : /doxxbet\.sk$/.test(location.hostname) ? "doxxbet" : null;
@@ -115,42 +128,44 @@
   const ymd = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 
   const fDetail = {};   // Fortuna: fixtureId -> kedy naposledy stiahnuté všetky trhy
+  let fFx = [];
   async function roundFortuna() {
     const B = "https://api.ifortuna.sk/offer", H = { headers: { Accept: "application/json" } };
     const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 12 * 3600e3;
-    const fx = [];
-    // futbal všetky strany (do 32 h), tenis a volejbal prvá strana; hokej je vypnutý
-    for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 1], ["ufo:sprt:0m", 1]]) {
-      for (let page = 0; page < pages; page++) {
-        const d = await getJ(`${B}/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`, H);
-        if (!d) break;
-        let inWindow = 0;
-        for (const f of d.fixtures || []) {
-          if (f.startDatetime > lim) continue;            // dlhodobé / ďaleké zápasy môžu byť aj na prvej strane
-          inWindow++;
-          if (f.kind === "PREMATCH" && f.startDatetime > Date.now()) fx.push({ id: f.id, s: f.startDatetime, soccer: sid === "ufo:sprt:00" });
+    if (due("fortuna-matches", 300000) || !fFx.length) {      // zoznam zápasov sa mení zriedka: raz za 5 min
+      const fx = [];
+      // futbal všetky strany (do 32 h), tenis a volejbal prvá strana; hokej je vypnutý
+      for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 1], ["ufo:sprt:0m", 1]]) {
+        for (let page = 0; page < pages; page++) {
+          const d = await getJ(`${B}/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`, H);
+          if (!d) break;
+          let inWindow = 0;
+          for (const f of d.fixtures || []) {
+            if (f.startDatetime > lim) continue;            // dlhodobé / ďaleké zápasy môžu byť aj na prvej strane
+            inWindow++;
+            if (f.kind === "PREMATCH" && f.startDatetime > Date.now()) fx.push({ id: f.id, s: f.startDatetime, soccer: sid === "ufo:sprt:00" });
+          }
+          if (!inWindow || !(d.pagingInfo || {}).hasNext) break;
         }
-        if (!inWindow || !(d.pagingInfo || {}).hasNext) break;
       }
+      fFx = fx;
     }
-    for (let i = 0; i < fx.length; i += 20)
-      await getJ(`${B}/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(fx.slice(i, i + 20).map((f) => f.id).join(","))}`, H);
+    const fx = fFx.filter((f) => f.s > Date.now());
+    const chunks = [];
+    for (let i = 0; i < fx.length; i += 60) chunks.push(fx.slice(i, i + 60).map((f) => f.id).join(","));
+    await pool(chunks, (ids) => getJ(`${B}/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(ids)}`, H), K());
     if (WANTED.length) {
       await details((id) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, H));
     } else {
-      const cand = fx.filter((f) => f.soccer && f.s <= soon).sort((a, b) => (fDetail[a.id] || 0) - (fDetail[b.id] || 0));
-      let n = 0;
-      for (const f of cand) {
-        if (n >= 40 || Date.now() - (fDetail[f.id] || 0) < 240000) break;
-        await getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H);
-        fDetail[f.id] = Date.now(); n++;
-      }
+      const cand = fx.filter((f) => f.soccer && f.s <= soon && Date.now() - (fDetail[f.id] || 0) > 240000).slice(0, 40);
+      cand.forEach((f) => { fDetail[f.id] = Date.now(); });
+      await pool(cand, (f) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H), K());
     }
   }
   async function roundNike() {
     const days = [], mid = new Date(); mid.setHours(0, 0, 0, 0);
     for (let k = 0; k < 3; k++) { const d = new Date(mid.getTime() + k * 86400e3); if (d.getTime() <= Date.now() + CFG.hours * 3600e3) days.push(ymd(d)); }
-    for (const day of days) {
+    if (due("nike-lists", 30000)) for (const day of days) {
       let order = "";
       for (let page = 0; page < 20; page++) {
         const d = await getJ(`/api-gw/nikeone/v1/boxes/search/portal?date=${day}&limit=50&live=false&menu=%2Ffutbal&minutes&order=${order}&prematch=true&results=false`);
@@ -162,7 +177,7 @@
   }
 
   async function roundDoxx() {
-    for (const date of ["TD", "TM"])
+    if (due("doxx-lists", 30000)) for (const date of ["TD", "TM"])
       await getJ("/offer/GetOfferList", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sportEvent: -1, sport: -1, region: -1, leaugeCup: -1, live: 0, date, top: 0 }) });
     await details((id) => getJ("/offer/GetOfferEventDetail", { method: "POST", headers: { "Content-Type": "application/json" },
