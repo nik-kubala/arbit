@@ -62,6 +62,7 @@ SETTINGS = {
     "LIVE_SPORTS": ("LIVE – športy", "text"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
     "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
+    "TIPSPORT_NEAR_PER_MIN": ("Tipsport – koľko takmer-surebetov za minútu dotiahnuť z tipsport.sk (cez Chrome)", "number"),
     "PULSESCORE_RPS": ("PulseScore – povolené requesty za sekundu na stávkovku (podľa plánu, Pro = 1)", "number"),
     "BET365_INTERVAL_SEC": ("Bet365 hlavné kurzy – interval (s)", "number"),
     "BET365_DETAIL_INTERVAL_SEC": ("Bet365 over/under + handicap – interval (s)", "number"),
