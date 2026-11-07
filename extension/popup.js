@@ -13,5 +13,5 @@ $("save").onclick = async () => {
   await chrome.storage.local.set({ server: $("server").value.trim(), token: $("token").value.trim(),
     reloadSec: Number($("reloadSec").value) || 0, collect: $("collect").checked,
     rps: Math.min(5, Math.max(0.2, Number($("rps").value) || 1)), roundSec: Math.max(5, Number($("roundSec").value) || 120) });
-  $("st").textContent = "Uložené ✅ (nový interval platí od ďalšieho obnovenia karty)";
+  $("st").textContent = "Uložené ✅ (tempo platí hneď)";
 };

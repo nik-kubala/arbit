@@ -4,6 +4,14 @@ window.addEventListener("message", (e) => {
   try { chrome.runtime.sendMessage({ type: "capture", url: e.data.url, body: e.data.body, data: e.data.data, ws: e.data.ws ? 1 : 0 }); } catch (err) {}
 });
 
+// Zmena nastavení v okienku S platí hneď (bez obnovenia karty)
+chrome.storage.onChanged.addListener((ch, area) => {
+  if (area !== "local" || !(ch.rps || ch.roundSec || ch.collect)) return;
+  chrome.storage.local.get(["collect", "rps", "roundSec"]).then(({ collect = true, rps = 1, roundSec = 120 }) => {
+    window.postMessage({ __surebetCfg: { collect: !!collect, rps: Number(rps) || 1, roundSec: Number(roundSec) || 120 } }, "*");
+  });
+});
+
 // Obnovenie karty X sekúnd po tom, čo sa úplne načítala (0 = vypnuté). Kartu, na ktorú sa práve pozeráš,
 // neobnovuje. Ak sa stránka zasekne a nenačíta, obnoví ju najneskôr po 30 s.
 chrome.storage.local.get(["reloadSec", "collect", "rps", "roundSec"]).then(({ reloadSec = 5, collect = true, rps = 1, roundSec = 120 }) => {
