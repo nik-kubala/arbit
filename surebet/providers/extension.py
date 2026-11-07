@@ -83,7 +83,7 @@ def ws_sample(book: str, n: int = 200) -> list[dict]:
 
 _NIKE_KEEP = {"Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól"}
 _FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase",
-                 "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)")
+                 "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Každý z tímov dá gól")
 
 
 def _trim(url: str, data):

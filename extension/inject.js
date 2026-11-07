@@ -11,7 +11,7 @@
   // Orezanie odpovede na to, čo server porovnáva (menej dát na upload; server oreže ešte raz)
   const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
   const NIKE_KEEP = new Set(["Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól"]);
-  const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu"];
+  const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu", "Každý z tímov dá gól"];
   const DOXX_SP = new Set([1, 4, 5, 23]);
   const CT_F = ["EventID", "EventName", "EventDate", "BetradarSportID", "EventChanceTypeID", "ChanceTypeID", "ChanceTypeName",
     "EventChanceTypeStatus", "LiveBetting", "ParamLimit"];

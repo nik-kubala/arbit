@@ -264,6 +264,12 @@ def run():
     assert (th, ta) == ("Viettel FC", "Thanh Hoa") and tm["h2h"]["home"] == 1.93 and tm["dc"]["X2"] == 1.76
     assert tm["totals_2.5"] == {"under": 1.74, "over": 1.98} and tm["ah_-1.5"] == {"home": 2.9, "away": 1.38}
     assert tm["btts"] == {"yes": 1.79, "no": 1.92} and len([k for k in tm if k.startswith("totals")]) == 1
+    from .providers.fortuna import Fortuna as _F
+    _fx = {"id": "f1", "participants": [{"type": "HOME", "name": "A"}, {"type": "AWAY", "name": "B"}], "_sport": "soccer",
+           "_start": datetime(2099, 1, 1, tzinfo=timezone.utc)}
+    _fe = _F._parse(_fx, [{"marketTypeName": "Každý z tímov dá gól", "name": "Každý z tímov dá gól",
+                           "outcomes": [{"name": "Áno", "odds": 1.59}, {"name": "Nie", "odds": 2.26}]}])
+    assert _fe.markets["btts"]["yes"][0].price == 1.59 and _fe.markets["btts"]["no"][0].price == 2.26
     print("Všetky testy prešli ✅")
 
 

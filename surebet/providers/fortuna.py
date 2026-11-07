@@ -193,6 +193,9 @@ class Fortuna:
                     side["over" if t.startswith(("Viac", "+")) else "under" if t.startswith(("Menej", "-"))
                          else None] = o["odds"]
                 Fortuna._add(ev, key, side, q, {"over", "under"})
+            elif sport == "soccer" and mtype == "Každý z tímov dá gól" and len(outs) == 2:
+                Fortuna._add(ev, "btts", {{"Áno": "yes", "Ano": "yes", "Nie": "no"}.get(o["name"].strip()): o["odds"]
+                                          for o in outs}, q, {"yes", "no"})
             elif sport == "soccer" and mtype == "Handicap" and len(outs) == 2:
                 home_line, prices = None, {}
                 for o in outs:
