@@ -71,3 +71,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (`_tipsport_overlay`) a pri „takmer surebetoch“ s Tipsportom sa zápas dotiahne vopred (`_tipsport_near`, `TIPSPORT_NEAR_PER_MIN` – 7. 11. 17:37 používateľ súhlasil so zvýšením na 15/min; nastaviteľné v paneli).
 - **7. 11. 2026 17:44: tempo rozšírenia až 10 req/s (Fortuna, Niké)** – výslovná požiadavka používateľa. DOXXbet strop 3/s.
   Po 403/429 karta stojí 30 min a jej strop klesne na 75 % (používateľ). Cielené „skúšanie, kedy zablokujú“ nerobiť.
+- **7. 11. 2026 18:20: Bet365 detail líg kratšie kolo** (používateľ: „aby to nebolo 7 min“) – pauza `BET365_DETAIL_INTERVAL_SEC=30`,
+  ligy so zápasom do 12 h každé kolo (`BET365_DETAIL_HOT_HOURS`), ostatné raz za 10 min (`BET365_DETAIL_WARM_SEC`),
+  poradie od najbližšieho zápasu. Overovanie Bet365: najprv tipy do Telegramu, tiché (Pinnacle, Fortuna…) len zo zvyšku limitu.

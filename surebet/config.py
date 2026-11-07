@@ -69,6 +69,8 @@ BET365_HOCKEY_DETAIL = os.getenv("BET365_HOCKEY_DETAIL", "0") == "1"   # vypnut�
 BET365_INTERVAL_SEC = int(os.getenv("BET365_INTERVAL_SEC", "600"))
 BET365_DETAIL_LEAGUES = _list("BET365_DETAIL_LEAGUES")      # kľúče typu 'Europe||Portugal Primeira Liga'
 BET365_DETAIL_INTERVAL_SEC = int(os.getenv("BET365_DETAIL_INTERVAL_SEC", "1800"))
+BET365_DETAIL_HOT_HOURS = float(os.getenv("BET365_DETAIL_HOT_HOURS", "12"))   # ligy so zápasom do X h každé kolo
+BET365_DETAIL_WARM_SEC = int(os.getenv("BET365_DETAIL_WARM_SEC", "600"))     # ostatné ligy raz za X s
 # Pred odoslaním prematch surebetu stiahnuť čerstvý detail zápasu z Bet365 (výpis ligy býva starý 20–45 min)
 BET365_VERIFY = os.getenv("BET365_VERIFY", "1") == "1"
 BET365_VERIFY_AGE_SEC = int(os.getenv("BET365_VERIFY_AGE_SEC", "60"))   # overiť, ak je kurz starší

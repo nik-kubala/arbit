@@ -199,23 +199,33 @@ class Bet365Main(_Base):
 class Bet365Detail(_Base):
     """Over/under a ázijský handicap pre vybrané futbalové ligy (veľké odpovede)."""
 
-    def __init__(self, api_key: str, leagues: list[str], max_hours: float = 0, idle_recheck_sec: int = 900):
+    def __init__(self, api_key: str, leagues: list[str], max_hours: float = 0, idle_recheck_sec: int = 900,
+                 hot_hours: float = 0, warm_recheck_sec: int = 600):
         super().__init__(api_key)
         self.leagues = leagues
         # Liga bez zápasu do max_hours (napr. Liga majstrov medzi kolami) sa sťahuje len raz za
         # idle_recheck_sec – ušetrené requesty idú na ostatné ligy a overovanie tipov.
         self.max_hours, self.idle_recheck_sec = max_hours, idle_recheck_sec
+        # "Horúce" ligy (zápas do hot_hours) idú každé kolo; ligy s najbližším zápasom neskôr
+        # (zajtra a ďalej – kurzy sa menia pomalšie) len raz za warm_recheck_sec -> kratšie kolo.
+        self.hot_hours, self.warm_recheck_sec = hot_hours, warm_recheck_sec
         self._fetched: dict[str, float] = {}
+        self.last_round_sec = 0.0
 
     on_partial = None
 
+    def _next_start(self, league: str, now: float) -> float:
+        """Začiatok najbližšieho ešte nezačatého zápasu ligy (inf, keď žiadny nepoznáme)."""
+        starts = [ev.start.timestamp() for ev in self._by_league.get(league, [])]
+        return min((t for t in starts if t > now - 3 * 3600), default=float("inf"))
+
     def _idle(self, league: str, now: float) -> bool:
-        if not self.max_hours or league not in self._fetched:
+        if league not in self._fetched:
             return False
-        if now - self._fetched[league] >= self.idle_recheck_sec:
-            return False
-        horizon = now + self.max_hours * 3600
-        return not any(ev.start.timestamp() <= horizon for ev in self._by_league.get(league, []))      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
+        age, nxt = now - self._fetched[league], self._next_start(league, now)
+        if self.max_hours and age < self.idle_recheck_sec and nxt > now + self.max_hours * 3600:
+            return True
+        return bool(self.hot_hours) and age < self.warm_recheck_sec and nxt > now + self.hot_hours * 3600      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
 
     def _all(self) -> list[Event]:
         return [ev for evs in self._by_league.values() for ev in evs]
@@ -223,8 +233,10 @@ class Bet365Detail(_Base):
     def fetch(self) -> list[Event]:
         if not hasattr(self, "_by_league"):
             self._by_league: dict[str, list[Event]] = {}
-        skipped = 0
-        for n_league, league in enumerate(self.leagues, 1):
+        skipped, t0 = 0, time.time()
+        # najprv ligy, ktoré sme ešte nemali, potom podľa najbližšieho zápasu (čo sa hrá skôr, je čerstvejšie)
+        order = sorted(self.leagues, key=lambda lg: (lg in self._fetched, self._next_start(lg, t0)))
+        for n_league, league in enumerate(order, 1):
             if self._idle(league, time.time()):
                 skipped += 1
                 continue
@@ -241,8 +253,9 @@ class Bet365Detail(_Base):
             log.debug("Bet365 detail '%s': %d zápasov", league, len(self._by_league.get(league, [])))
             if self.on_partial and n_league % 10 == 0:
                 self.on_partial(self._all())
-        log.info("Bet365 detail: %d líg (%d bez blízkych zápasov vynechaných), %d zápasov",
-                 len(self.leagues), skipped, len(self._all()))
+        self.last_round_sec = time.time() - t0
+        log.info("Bet365 detail: %d líg (%d vzdialených vynechaných), %d zápasov, kolo %.0f s",
+                 len(self.leagues), skipped, len(self._all()), self.last_round_sec)
         return self._all()
 
     @staticmethod

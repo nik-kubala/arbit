@@ -124,7 +124,9 @@ def build_providers(demo: bool):
                                        60, "Bet365 hokej detail", group="bet365-hockey"))
         if "bet365detail" in config.PROVIDERS and config.BET365_DETAIL_LEAGUES:
             providers.append(Throttled(Bet365Detail(config.PULSESCORE_KEY, config.BET365_DETAIL_LEAGUES,
-                                                    max_hours=config.MAX_HOURS_AHEAD),
+                                                    max_hours=config.MAX_HOURS_AHEAD,
+                                                    hot_hours=config.BET365_DETAIL_HOT_HOURS,
+                                                    warm_recheck_sec=config.BET365_DETAIL_WARM_SEC),
                                        config.BET365_DETAIL_INTERVAL_SEC, "Bet365 detail", group="bet365"))
     if config.PULSESCORE_BOOKS and config.PULSESCORE_KEY:
         from .providers.pulsescore import PulseScoreBook
@@ -281,7 +283,11 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     # odoslané tipy, ktoré sa práve sledujú, majú prednosť a overujú sa častejšie (BET365_TRACK_SEC)
     tracked = TRACKER.tracked(False) if config.BET365_TRACK_SEC else set()   # 0 = bez prednosti (ako pred 5. 11.)
     is_tracked = lambda sb: f"{sb.event.sport}|{sb.event.home}|{sb.event.away}" in tracked  # noqa: E731
-    for sb in sorted(surebets, key=lambda x: (not is_tracked(x), -x.profit_pct)):
+    # Poradie: sledované tipy -> tipy do Telegramu (Tipsport/Bet365) -> tiché (Pinnacle, Fortuna…);
+    # v rámci skupiny najprv skutočné surebety, potom takmer surebety, od najvyššieho zisku.
+    # Tiché dostanú len zvyšok minútového limitu.
+    for sb in sorted(surebets, key=lambda x: (not is_tracked(x), _is_silent(x),
+                                              x.profit_pct < config.MIN_PROFIT, -x.profit_pct)):
         leg = next((l for l in sb.legs if l.bookmaker == "Bet365"), None)
         if (sb.event.sport not in ("soccer", "tennis", "icehockey") or not leg or sb.event.id in seen
                 or (leg.updated and now - leg.updated < config.BET365_VERIFY_AGE_SEC)):

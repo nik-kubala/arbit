@@ -183,6 +183,17 @@ def run():
     bd._parse_markets = lambda ev, raw: True
     bd.fetch(); got.clear(); bd.fetch()
     assert got == ["A||near"], got
+    # horúce ligy (zápas do hot_hours) každé kolo, neskoršie len raz za warm_recheck_sec; poradie od najbližšieho
+    bd = Bet365Detail("k", ["C||mid", "A||near"], max_hours=48, hot_hours=12)
+    def _fake2(path, league):
+        got.append(league)
+        h = 2 if "near" in league else 20
+        return [{"fi": league, "home": "H" + league, "away": "A", "bc": (datetime.now(timezone.utc) + timedelta(hours=h)).strftime("%Y%m%d%H%M%S"), "tabs": []}]
+    bd._get, bd._parse_markets = _fake2, (lambda ev, raw: True)
+    bd.fetch(); got.clear(); bd.fetch()
+    assert got == ["A||near"], got
+    bd._fetched["C||mid"] -= 601; got.clear(); bd.fetch()
+    assert got == ["A||near", "C||mid"], got
     # Fortuna: 1X2, dvojtip, góly X.5, hendikep (vlastná čiara tímu -> kľúč podľa domácich)
     from .providers.fortuna import Fortuna as _F
     fx = {"id": "f1", "_sport": "soccer", "_start": t, "participants": [

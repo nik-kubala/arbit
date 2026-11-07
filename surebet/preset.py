@@ -59,7 +59,7 @@ COMMON = {
     "BET365_SPORTS": "soccer,tennis,volleyball,esports,ice-hockey",
     "BET365_INTERVAL_SEC": "60",
     "BET365_DETAIL_LEAGUES": BET365_DETAIL,
-    "BET365_DETAIL_INTERVAL_SEC": "180",   # ligy 8–15 MB, u PulseScore aj tak 10–30 min staré
+    "BET365_DETAIL_INTERVAL_SEC": "30",    # pauza po kole; vzdialené ligy idú len raz za 10 min (BET365_DETAIL_WARM_SEC)
     "INTERVAL_SEC": "60",
     "LIVE_ENABLED": "1",
     "LIVE_INTERVAL_SEC": "3",
