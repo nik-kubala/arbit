@@ -113,6 +113,6 @@ setInterval(checkSelfUpdate, 10000);
 checkSelfUpdate();
 chrome.runtime.onInstalled.addListener(async (d) => {
   if (d.reason !== "update") return;
-  const tabs = await chrome.tabs.query({ url: ["https://*.ifortuna.sk/*", "https://*.nike.sk/*", "https://*.doxxbet.sk/*"] });
+  const tabs = await chrome.tabs.query({ url: ["https://*.ifortuna.sk/*", "https://*.nike.sk/*", "https://*.doxxbet.sk/*", "https://*.tipsport.sk/*"] });
   for (const t of tabs) chrome.tabs.reload(t.id);
 });
