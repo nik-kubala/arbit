@@ -117,16 +117,18 @@
     const B = "https://api.ifortuna.sk/offer", H = { headers: { Accept: "application/json" } };
     const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 12 * 3600e3;
     const fx = [];
-    for (const sid of ["ufo:sprt:00", "ufo:sprt:0x", "ufo:sprt:0w", "ufo:sprt:0m"]) {
-      for (let page = 0; page < 10; page++) {
+    // futbal všetky strany (do 32 h), tenis a volejbal prvá strana; hokej je vypnutý
+    for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 1], ["ufo:sprt:0m", 1]]) {
+      for (let page = 0; page < pages; page++) {
         const d = await getJ(`${B}/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`, H);
         if (!d) break;
-        let past = false;
+        let inWindow = 0;
         for (const f of d.fixtures || []) {
-          if (f.startDatetime > lim) { past = true; continue; }
+          if (f.startDatetime > lim) continue;            // dlhodobé / ďaleké zápasy môžu byť aj na prvej strane
+          inWindow++;
           if (f.kind === "PREMATCH" && f.startDatetime > Date.now()) fx.push({ id: f.id, s: f.startDatetime, soccer: sid === "ufo:sprt:00" });
         }
-        if (past || !(d.pagingInfo || {}).hasNext) break;
+        if (!inWindow || !(d.pagingInfo || {}).hasNext) break;
       }
     }
     for (let i = 0; i < fx.length; i += 20)
