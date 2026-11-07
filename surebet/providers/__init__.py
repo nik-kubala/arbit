@@ -55,6 +55,12 @@ class RateLimiter:
                 time.sleep(delay)
             cls._last[key] = time.time()
 
+    @classmethod
+    def backoff(cls, key: str, sec: float) -> None:
+        """Po 429 (limit) pribrzdí VŠETKY vlákna danej stávkovky, nielen to, ktoré 429 dostalo."""
+        with cls._guard:
+            cls._last[key] = max(cls._last.get(key, 0), time.time() + sec)
+
 
 try:                                    # orjson je 3–5× rýchlejší – veľké odpovede (Bet365 ligy 8–15 MB)
     import orjson as _orjson

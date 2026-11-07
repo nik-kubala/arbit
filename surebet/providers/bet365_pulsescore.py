@@ -113,6 +113,7 @@ class _Base:
                 return None
             if r.status_code == 429:      # limit – počkaj a skús znova
                 _Base.n429 += 1
+                RateLimiter.backoff("bet365", 2.0 * (attempt + 1))
                 continue
             if r.status_code != 200:
                 log.warning("Bet365 %s: %s %s", path, r.status_code, r.text[:200])
