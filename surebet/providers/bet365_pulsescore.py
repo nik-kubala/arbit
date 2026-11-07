@@ -313,7 +313,7 @@ class Bet365HockeyDetail(_Base):
     name = "Bet365 hokej detail"
     group = "bet365"
 
-    def __init__(self, api_key: str, max_hours: float = 32, per_round: int = 25,
+    def __init__(self, api_key: str, max_hours: float = 32, per_round: int = 8,
                  near_sec: int = 180, far_sec: int = 600):
         super().__init__(api_key)
         self.max_hours, self.per_round, self.near_sec, self.far_sec = max_hours, per_round, near_sec, far_sec
