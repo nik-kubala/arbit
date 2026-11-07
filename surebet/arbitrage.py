@@ -9,6 +9,7 @@ Tým pádom je výplata rovnaká nech skončí zápas akokoľvek.
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 from .models import Event, Leg, Quote, Surebet
 
@@ -87,8 +88,13 @@ def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
 
 def book_ok(bookmaker: str, books: list[str] | None) -> bool:
     """books = časti názvov ("bet365", "tipsport", "pinnacle"…); prázdne = všetky stávkovky."""
+    return not books or _book_ok(bookmaker, tuple(books))
+
+
+@lru_cache(maxsize=4096)
+def _book_ok(bookmaker: str, books: tuple) -> bool:
     name = bookmaker.lower()
-    return not books or any(b in name for b in books)
+    return any(b in name for b in books)
 
 
 def leg_market(market: str, outcome: str) -> str:
@@ -130,8 +136,13 @@ def find_surebets(
     now = time.time()
     found: list[Surebet] = []
     for ev in events:
-        markets = {m: {o: _fresh(q, max_age_sec, now, books, exclude) for o, q in out.items()} for m, out in ev.markets.items()}
-        h2h, dc = markets.get("h2h", {}), markets.get("dc", {})
+        cache: dict[str, dict] = {}
+
+        def filt(m, ev=ev, cache=cache):
+            if m not in cache:
+                cache[m] = {o: _fresh(q, max_age_sec, now, books, exclude) for o, q in ev.markets.get(m, {}).items()}
+            return cache[m]
+        h2h, dc = (filt("h2h"), filt("dc")) if "h2h" in ev.markets and "dc" in ev.markets else ({}, {})
         if ev.sport == "soccer" and h2h and dc:
             for single, double, label in CROSS_DC:
                 sb = _pair(ev, f"cross_{single}", single, h2h.get(single), double, dc.get(double),
@@ -144,7 +155,15 @@ def find_surebets(
                            total_stake, min_profit, max_profit, round_to)
                 if sb:
                     found.append(sb)
-        for market, outcomes in markets.items():
+        for market, raw in ev.markets.items():
+            needed = required_outcomes(market, raw)
+            if not needed or any(o not in raw or not raw[o] for o in needed):
+                continue
+            # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
+            # najlepšie kurzy nedajú min. zisk, trh netreba filtrovať ani počítať (99 % trhov)
+            if _quick_profit([max(q.price for q in raw[o]) for o in needed]) < min_profit:
+                continue
+            outcomes = filt(market)
             needed = required_outcomes(market, outcomes)
             if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
                 continue
