@@ -19,7 +19,7 @@ from pathlib import Path
 from . import config
 from .arbitrage import alternative, book_ok, find_surebets
 from .matcher import merge_sources
-from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, market_label
+from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, market_label
 from .tracker import TipTracker
 
 log = logging.getLogger("surebet")
@@ -962,9 +962,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         text += verify_note
         text += _extras(best, live)
-        if len(group) > 1:
-            others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])
-            text += f"\n\n➕ Ďalšie na tomto zápase: {others}"
+        if len(group) > 1:                 # ďalšie surebety na zápase aj s kurzami, vkladmi a 🎫 Tiket
+            text += format_others(group[1:4], config.CURRENCY)
+            if len(group) > 4:
+                text += "\n   … " + ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[4:8])
         if silent:
             res = True                 # len história a sledovanie, bez Telegramu
         elif edit_mid and hasattr(notifier, "edit"):

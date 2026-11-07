@@ -194,6 +194,13 @@ def run():
     assert got == ["A||near"], got
     bd._fetched["C||mid"] -= 601; got.clear(); bd.fetch()
     assert got == ["A||near", "C||mid"], got
+    # ďalšie surebety na zápase: kurzy, vklady a odkaz na tiket
+    from .notifier import format_others
+    from .models import Leg as _L, Surebet as _S, Event as _E
+    _ev = _E(id="x", sport="soccer", league="L", home="Platense", away="Cacahuatique", start=datetime.now(timezone.utc))
+    _o = format_others([_S(_ev, "h2h", 5.1, 100, [_L("home", "TipsportCZ", 2.75, 40, "https://t"),
+                                                _L("away", "Bet365", 2.1, 60, "https://b", slip="https://slip")])])
+    assert "Ďalšie na tomto zápase" in _o and "2.75" in _o and "Tiket" in _o and "slip" in _o and "40.00" in _o, _o
     # Fortuna: 1X2, dvojtip, góly X.5, hendikep (vlastná čiara tímu -> kľúč podľa domácich)
     from .providers.fortuna import Fortuna as _F
     fx = {"id": "f1", "_sport": "soccer", "_start": t, "participants": [

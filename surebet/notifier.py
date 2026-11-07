@@ -138,6 +138,23 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
     return "\n".join(lines)
 
 
+def format_others(others, currency: str = "€") -> str:
+    """Ďalšie surebety na tom istom zápase – s kurzami, vkladmi a odkazmi na tiket (nielen trh a %)."""
+    e = html.escape
+    rows = []
+    for sb in others:
+        ev = sb.event
+        parts = []
+        for leg in _ordered(sb.legs):
+            name = "Tipsport" if leg.bookmaker == "TipsportCZ" else leg.bookmaker
+            lab = _book_label(_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away), leg.bookmaker)
+            link = f' <a href="{e(leg.slip)}">🎫 Tiket</a>' if leg.slip else (
+                f' <a href="{e(leg.link)}">Zápas</a>' if leg.link else "")
+            parts.append(f"{e(name)} {lab} → {leg.price} (<code>{leg.stake:.2f}</code> {currency}){link}")
+        rows.append(f"• <b>{e(market_label(sb.market))} {sb.profit_pct:.2f}%</b>\n   " + "\n   ".join(parts))
+    return "\n\n➕ <b>Ďalšie na tomto zápase:</b>\n" + "\n".join(rows) if rows else ""
+
+
 class TelegramNotifier:
     def __init__(self, token: str, chat_id: str):
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
