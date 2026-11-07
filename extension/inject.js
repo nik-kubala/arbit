@@ -151,11 +151,23 @@
   let last = 0;
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
-    const w = 1100 / Math.min(5, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
+    const w = 1100 / Math.min(site === "doxxbet" ? 1.5 : 5, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
     if (w > 0) await sleep(w);
     last = Date.now();
   }));
-  const getJ = async (url, init) => { await pace(); const r = await window.fetch(url, init); return r.ok ? r.json() : null; };
+  // Keď stávkovka odpovie 403/429 (blokuje / príliš veľa požiadaviek), zber na nej na 30 min zastaviť.
+  let blockedUntil = 0;
+  const getJ = async (url, init) => {
+    if (Date.now() < blockedUntil) return null;
+    await pace();
+    const r = await window.fetch(url, init);
+    if (r.status === 403 || r.status === 429) {
+      blockedUntil = Date.now() + 30 * 60000;
+      window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
+      return null;
+    }
+    return r.ok ? r.json() : null;
+  };
   const site = /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike"
     : /doxxbet\.sk$/.test(location.hostname) ? "doxxbet" : null;
   const tabId = Math.random().toString(36).slice(2);
@@ -231,7 +243,7 @@
     setInterval(() => { try { const l = JSON.parse(localStorage.getItem(LOCK) || "null"); if (l && l.id === tabId) localStorage.setItem(LOCK, JSON.stringify({ id: tabId, t: Date.now() })); } catch (e) {} }, 10000);
     for (;;) {
       const t0 = Date.now();
-      if (CFG.collect && iAmLeader()) { try { await ROUND[site](); } catch (e) {} }
+      if (CFG.collect && Date.now() >= blockedUntil && iAmLeader()) { try { await ROUND[site](); } catch (e) {} }
       await sleep(Math.max(1000 * Math.max(5, Number(CFG.roundSec) || 120) - (Date.now() - t0), 500));
     }
   })();

@@ -61,3 +61,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   a scanner vtedy nedostáva dáta (7. 11. sa to stalo). Najviac 1 pokus, inak počkať.
 - **7. 11. 2026 16:25: tempo zberu rozšírenia až 5 req/s na stávkovku** – výslovná požiadavka používateľa na test
   (jeho Chrome, neprihlásený, riziko blokovania IP pozná). Pri CAPTCHA/blokovaní znížiť. Server číta dáta z rozšírenia každé 3 s.
+- **7. 11. 2026 ~17:05: DOXXbet začal pri tempe 5 req/s vracať 403 (blokovanie IP používateľa).** Rozšírenie 1.8.1:
+  DOXXbet max. 1,5 req/s, pri 403/429 zber na danej stávkovke 30 min stojí (hlásenie `ingest/blocked.json`, panel ⛔).

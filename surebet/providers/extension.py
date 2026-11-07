@@ -130,6 +130,19 @@ def save_capture(item: dict) -> bool:
     if item.get("ws"):
         return save_ws(item) > 0
     url, data = item.get("url") or "", item.get("data")
+    if url.endswith("/__surebet_blocked"):          # rozšírenie hlási 403/429 – stávkovka blokuje
+        book = next((b for h, b in _WS_BOOK.items() if h in url), None)
+        if book:
+            ROOT.mkdir(exist_ok=True)
+            f = ROOT / "blocked.json"
+            try:
+                cur = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+            except ValueError:
+                cur = {}
+            cur[book] = {"at": time.time(), "status": (data or {}).get("status")}
+            f.write_text(json.dumps(cur), encoding="utf-8")
+            log.warning("Rozšírenie: %s blokuje (HTTP %s) – zber na 30 min zastavený", book, (data or {}).get("status"))
+        return True
     book = book_of(url)
     if not book or data is None:
         return False
@@ -154,6 +167,13 @@ def status() -> dict:
         ws = list((WS_ROOT / book).glob("*.jsonl"))
         out[book] = {"files": len(files), "last": newest, "ws_bytes": sum(f.stat().st_size for f in ws),
                      "ws_last": max((f.stat().st_mtime for f in ws), default=0)}
+    try:
+        blocked = json.loads((ROOT / "blocked.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        blocked = {}
+    for book, b in blocked.items():
+        if book in out and time.time() - b.get("at", 0) < 1800:
+            out[book]["blocked"] = b
     return out
 
 
