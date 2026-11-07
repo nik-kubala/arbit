@@ -129,6 +129,9 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
             f"▪️ {_book_label(_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away), leg.bookmaker)} → {leg.price}",
             f"▪️ Stake: <code>{leg.stake:.2f}</code> {currency}{place}",
         ] + ([f"📍 <i>{e(leg.where)}</i>"] if getattr(leg, "where", None) else [])
+    books = {l.bookmaker for l in sb.legs}
+    if "Bet365" in books and len(books) > 1:       # Bet365 nemá storno (len cash out) a kurz sa mení najrýchlejšie
+        lines += ["", "👉 <b>Najprv Bet365</b> (🎫 Tiket), až po prijatí stávky ostatné."]
     payout = min(l.stake * l.price for l in sb.legs)     # garantovaná výplata (aj po zaokrúhlení)
     lines += ["", f"Vklad spolu: {sb.total_stake:.2f} {currency} → výplata min. {payout:.2f} {currency}"
                   f" (zisk {payout - sb.total_stake:+.2f} {currency})"]
