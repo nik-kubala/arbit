@@ -35,3 +35,10 @@ function pushWanted() {
 }
 setTimeout(pushWanted, 4000);
 setInterval(pushWanted, 15000);
+
+// Tiky z pozadia rozšírenia (nebrzdené) -> stránke; prihlásenie karty na tiky
+chrome.runtime.onMessage.addListener((m) => {
+  if (m && m.type === "tick") window.postMessage({ __surebetTick: 1 }, "*");
+  if (m && m.type === "wanted" && m.wanted) window.postMessage({ __surebetWanted: m.wanted[SITE] || [] }, "*");
+});
+try { chrome.runtime.sendMessage({ type: "hello" }); } catch (e) {}

@@ -16,7 +16,21 @@ async function loadWanted() {
 setInterval(loadWanted, 20000);
 loadWanted();
 
+// Karty stávkoviek dostávajú každých 100 ms "tik" – v karte na pozadí Chrome brzdí časovače, tiky z pozadia
+// rozšírenia nie (a volania API zároveň držia pozadie rozšírenia nažive). Každých 15 s aj zoznam zápasov.
+const tabs = new Set();
+let tickN = 0;
+setInterval(() => {
+  tickN++;
+  for (const id of tabs) {
+    chrome.tabs.sendMessage(id, { type: "tick" }).catch(() => tabs.delete(id));
+    if (tickN % 150 === 0) chrome.tabs.sendMessage(id, { type: "wanted", wanted: wanted.wanted }).catch(() => {});
+  }
+}, 100);
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (sender && sender.tab && sender.tab.id != null) tabs.add(sender.tab.id);
+  if (msg && msg.type === "hello") return false;
   if (msg && msg.type === "wanted") { reply(wanted); return false; }
   if (msg && msg.type === "capture") {
     queue.push(msg.ws ? { ws: 1, url: msg.url, data: msg.data } : { url: msg.url, body: msg.body, data: msg.data });

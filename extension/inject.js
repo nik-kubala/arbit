@@ -106,7 +106,12 @@
     await pool(todo.map(([id]) => id), fetchOne, K());
     return todo.length;
   }
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Chrome karty na pozadí brzdí časovače (setTimeout najviac raz za 1 s, po 5 min skrytia raz za minútu).
+  // Preto čakanie odpočítavajú aj "tiky" z pozadia rozšírenia (každých 100 ms) – tie brzdené nie sú.
+  const waiters = [];
+  const wake = () => { const now = Date.now(); for (let i = waiters.length - 1; i >= 0; i--) if (waiters[i][0] <= now) { waiters[i][1](); waiters.splice(i, 1); } };
+  window.addEventListener("message", (e) => { if (e.source === window && e.data && e.data.__surebetTick) wake(); });
+  const sleep = (ms) => new Promise((r) => { waiters.push([Date.now() + ms, r]); setTimeout(wake, ms); });
   let last = 0;
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
