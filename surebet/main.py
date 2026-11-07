@@ -624,10 +624,10 @@ def _tipsport_web_check(best):
     from .matcher import similarity
     from .providers import extension as ext
     legs = [l for l in best.legs if l.bookmaker == "TipsportCZ"]
-    m = re.search(r"/(\d+)/?$", (legs[0].link or "")) if legs else None
-    if not m:
+    mid = _ts_mid(legs[0].link) if legs else None
+    if not mid:
         return "ok", best, ""
-    mid, now = m.group(1), time.time()
+    now = time.time()
     asked = _TS_PEND.get(mid)
     if not asked or now - asked > 20:          # kurz z tipsport.sk max. ~20 s starý
         _TS_PEND[mid] = now
@@ -670,6 +670,81 @@ def _tipsport_web_check(best):
     note = f"\n✅ <i>Tipsport overený priamo na tipsport.sk (pred {max(0, int(now - ts))} s)"
     note += f", kurz {', '.join(changed)}</i>" if changed else "</i>"
     return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
+
+
+_TS_MARKETS: dict[str, tuple[float, tuple]] = {}     # mid -> (mtime, rozparsovaný zápas z tipsport.sk)
+_TS_NEAR: list[float] = []                            # časy požiadaviek "takmer surebet" (limit za minútu)
+
+
+def _ts_mid(link: str | None) -> str | None:
+    m = re.search(r"/kurzy/zapas/[^/]+/(\d+)", link or "")
+    return m.group(1) if m else None
+
+
+def _tipsport_overlay(events: list) -> None:
+    """Ak rozšírenie nedávno (≤ 45 s) stiahlo zápas z tipsport.sk, nahradiť ním kurzy TipsportCZ z PulseScore
+    (tie bývajú 1–2 min staré). Nové objekty Quote – zdroje si svoje dáta cachujú."""
+    from dataclasses import replace
+    from .matcher import similarity
+    from .providers import extension as ext
+    d = ext.ROOT / "tipsport"
+    if not d.exists():
+        return
+    now = time.time()
+    fresh = {}
+    for f in d.glob("m*.json"):
+        mt = f.stat().st_mtime
+        if now - mt > 45:
+            continue
+        mid = f.stem[1:]
+        hit = _TS_MARKETS.get(mid)
+        if not hit or hit[0] != mt:
+            try:
+                j = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            hit = (mt, (j.get("ts", mt),) + ext.tipsport_markets(j.get("data")))
+            _TS_MARKETS[mid] = hit
+        fresh[mid] = hit[1]
+    if not fresh:
+        return
+    for ev in events:
+        mid = next((_ts_mid(q.link) for outs in ev.markets.values() for qs in outs.values() for q in qs
+                    if q.bookmaker == "TipsportCZ" and _ts_mid(q.link)), None)
+        if mid not in fresh:
+            continue
+        ts, home, away, mk = fresh[mid]
+        swapped = (similarity(home, ev.away) + similarity(away, ev.home)) > (similarity(home, ev.home) + similarity(away, ev.away))
+        for key, outs in ev.markets.items():
+            for o, qs in outs.items():
+                for i, q in enumerate(qs):
+                    if q.bookmaker != "TipsportCZ":
+                        continue
+                    k2, o2 = _swap_leg(key, o) if swapped else (key, o)
+                    if k2 not in mk:
+                        continue
+                    price = mk[k2].get(o2)
+                    if price is None:          # na tipsport.sk už výsledok nie je (stiahnutý) – kurz zahodiť
+                        qs[i] = replace(q, price=1.0, updated=ts)
+                    else:
+                        qs[i] = replace(q, price=price, updated=ts)
+
+
+def _tipsport_near(near: list) -> None:
+    """Takmer surebety (do BET365_VERIFY_NEAR) s Tipsportom: požiadať rozšírenie o čerstvý zápas z tipsport.sk
+    – ak sa kurz pohol, surebet sa nájde hneď a nie až o 1–2 min z PulseScore. Max. 15 zápasov za minútu."""
+    from .providers import extension as ext
+    now = time.time()
+    _TS_NEAR[:] = [t for t in _TS_NEAR if now - t < 60]
+    for sb in sorted(near, key=lambda x: -x.profit_pct):
+        if len(_TS_NEAR) >= 15:
+            break
+        mid = next((_ts_mid(l.link) for l in sb.legs if l.bookmaker == "TipsportCZ"), None)
+        if not mid or now - _TS_PEND.get(mid, 0) < 30:
+            continue
+        _TS_PEND[mid] = now
+        _TS_NEAR.append(now)
+        ext.request_verify("tipsport", mid)
 
 
 _WANTED_AT = [0.0]
@@ -782,6 +857,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             max_age_sec=config.LIVE_MAX_AGE_SEC or None, round_to=config.STAKE_ROUND,
             books=config.MY_BOOKS or None, **kw))
     else:
+        if feed is not None and config.TIPSPORT_WEB_VERIFY and "extension" in config.PROVIDERS:
+            try:
+                _tipsport_overlay(events)      # čerstvé kurzy Tipsportu z tipsport.sk (ak ich rozšírenie stiahlo)
+            except Exception:  # noqa: BLE001
+                log.exception("Tipsport overlay zlyhal")
+
         def compute():
             return _with_silent(lambda **kw: find_surebets(
                 events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
@@ -796,6 +877,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                                       compute) if near else surebets
             if surebets:                       # posledná kontrola: čerstvý kurz Tipsportu (a ďalších) pre zápas
                 surebets = _verify_books(surebets, compute)
+            if config.TIPSPORT_WEB_VERIFY and "extension" in config.PROVIDERS:
+                try:                           # takmer surebety s Tipsportom: dotiahnuť čerstvý kurz z tipsport.sk
+                    _tipsport_near(near)
+                except Exception:  # noqa: BLE001
+                    log.exception("Tipsport near zlyhal")
         _track(events, False)                  # po overení Bet365 = najčerstvejšie kurzy
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
