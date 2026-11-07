@@ -252,8 +252,13 @@ class Bet365Detail(_Base):
         url = link(raw)
         fi = raw.get("fi")
 
+        where = {"Alternative Asian Handicap": "Ázijské stávky → Alternatívne stávky – Ázijský hendikep",
+                 "Asian Handicap": "Ázijské stávky → Ázijský hendikep",
+                 "Alternative Total Goals": "Góly → Alternatívne – Počet gólov"}
+        name = None
+
         def q(price, p):
-            return Quote(BOOK, price, url, upd, slip(fi, p.get("ID"), p.get("OD")), fi)
+            return Quote(BOOK, price, url, upd, slip(fi, p.get("ID"), p.get("OD")), fi, where.get(name))
         for tab in raw.get("tabs", []):
             for mg in tab.get("mg", []):
                 name = mg.get("name")
