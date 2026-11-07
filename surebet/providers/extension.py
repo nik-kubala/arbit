@@ -524,6 +524,29 @@ def request_verify(book: str, mid: str) -> None:
     tmp.replace(VERIFY_FILE)
 
 
+POLL_FILE = ROOT / "verify_poll"
+
+
+def mark_verify_poll() -> None:
+    """Rozšírenie sa práve pýtalo na overenia (každú 1 s) – znak, že Chrome beží."""
+    try:
+        if time.time() - POLL_FILE.stat().st_mtime < 5:
+            return
+    except OSError:
+        ROOT.mkdir(exist_ok=True)
+    try:
+        POLL_FILE.touch()
+    except OSError:
+        pass
+
+
+def verify_online(max_age: float = 20) -> bool:
+    try:
+        return time.time() - POLL_FILE.stat().st_mtime < max_age
+    except OSError:
+        return False
+
+
 def pending_verify(max_age: float = 20) -> dict:
     try:
         cur = json.loads(VERIFY_FILE.read_text(encoding="utf-8"))

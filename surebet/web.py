@@ -50,6 +50,9 @@ SETTINGS = {
     "TOTAL_STAKE": ("Celkový vklad na surebet", "number"),
     "CURRENCY": ("Mena", "text"),
     "RESEND_DELTA": ("Znova poslať pri zmene zisku o (p. b.)", "number"),
+    "EDIT_WINDOW_SEC": ("Zlepšený tip prepísať v pôvodnej správe len do X s od odoslania (potom nová správa)", "number"),
+    "HIGH_PROFIT_MAX_AGE_SEC": ("Tip nad „Varovanie nad“ poslať len s kurzami nie staršími ako X s", "number"),
+    "BET365_MAX_SEND_AGE_MIN": ("Bet365 – neposlať tip s kurzom starším ako X min", "number"),
     "MAX_ODDS_AGE_MIN": ("Ignorovať kurzy staršie ako (min, 0 = nie)", "number"),
     "LIVE_ENABLED": ("LIVE surebety zapnuté (1 = áno, 0 = nie)", "number"),
     "LIVE_INTERVAL_SEC": ("LIVE – interval (s)", "number"),
@@ -371,7 +374,8 @@ def create_app() -> Flask:
     @app.get("/api/ingest-verify")
     def ingest_verify():
         """Pre rozšírenie: zápasy, ktoré treba hneď overiť pred odoslaním tipu (Tipsport)."""
-        from .providers.extension import pending_verify
+        from .providers.extension import mark_verify_poll, pending_verify
+        mark_verify_poll()
         return jsonify(pending_verify())
 
     @app.post("/api/ingest-verify-test")

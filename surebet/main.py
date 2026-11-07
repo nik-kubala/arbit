@@ -638,6 +638,8 @@ def _tipsport_web_check(best):
     if not mid:
         return "ok", best, ""
     now = time.time()
+    if not ext.verify_online():                # Chrome s rozšírením nebeží – nečakať zbytočne 8 s
+        return "ok", best, "\n⚠️ <i>Tipsport neoverený priamo (Chrome s rozšírením je vypnutý)</i>"
     asked = _TS_PEND.get(mid)
     if not asked or now - asked > 20:          # kurz z tipsport.sk max. ~20 s starý
         _TS_PEND[mid] = now
@@ -682,6 +684,7 @@ def _tipsport_web_check(best):
     return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
 
 
+_HIGH_SKIP: dict[str, float] = {}                    # surebet -> kedy naposledy zalogované "vysoký zisk, starý kurz"
 _TS_MARKETS: dict[str, tuple[float, tuple]] = {}     # mid -> (mtime, rozparsovaný zápas z tipsport.sk)
 _TS_NEAR: list[float] = []                            # časy požiadaviek "takmer surebet" (limit za minútu)
 
@@ -927,7 +930,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue
         # Zlepšenie už odoslaného: malé -> prepísať pôvodnú správu, veľké (RESEND_BIG) -> nová správa
         edit_mid = None
-        if prev is not None and prev.get("mid") and best.profit_pct < prev.get("profit", 0) + config.RESEND_BIG:
+        if prev is not None and prev.get("mid") and best.profit_pct < prev.get("profit", 0) + config.RESEND_BIG \
+                and time.time() - prev.get("first_at", prev.get("at", 0)) < config.EDIT_WINDOW_SEC:
             edit_mid = prev["mid"]
         # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
         if live and time.time() - first_seen.get(best.key, time.time()) < config.LIVE_CONFIRM_SEC:
@@ -944,6 +948,17 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             st, best, verify_note = _tipsport_web_check(best)
             if st != "ok":
                 continue           # čaká sa na čerstvý kurz z tipsport.sk (ďalší sken) / tip už neplatí
+        # Podozrivo vysoký zisk (nad WARN_ABOVE) býva zamrznutý kurz jednej stávkovky (7. 11. salvadorská liga:
+        # Tipsport 2.38 -> 2.91, Bet365 X2 stále 2.1, 5 min starý) – poslať len keď sú všetky kurzy čerstvé
+        if not live and not silent and config.HIGH_PROFIT_MAX_AGE_SEC and best.profit_pct > config.WARN_ABOVE:
+            stale = [l.bookmaker for l in best.legs
+                     if l.updated and time.time() - l.updated > config.HIGH_PROFIT_MAX_AGE_SEC]
+            if stale:
+                if _HIGH_SKIP.get(best.key, 0) < time.time() - 300:
+                    _HIGH_SKIP[best.key] = time.time()
+                    log.info("Vysoký zisk %.1f %% %s – %s neodoslaný: starý kurz %s",
+                             best.profit_pct, best.event.home, best.event.away, ", ".join(stale))
+                continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         text += verify_note
         text += _extras(best, live)
@@ -963,6 +978,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue               # nezapísať ako odoslané – skúsi sa znova v ďalšom skene
         with _sent_lock:
             sent[ekey] = {"profit": best.profit_pct, "at": time.time(),
+                          "first_at": prev.get("first_at", prev.get("at")) if (edit_mid and prev) else time.time(),
                           "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp(),
                           "mid": res if isinstance(res, int) and not isinstance(res, bool) else None}
         new += 1

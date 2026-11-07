@@ -118,6 +118,8 @@ WARN_ABOVE = float(os.getenv("WARN_ABOVE", "10.0"))   # nad tým poslať s varov
 INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet
 RESEND_DELTA = float(os.getenv("RESEND_DELTA", "0.5"))
 RESEND_BIG = float(os.getenv("RESEND_BIG", "2.0"))   # zlepšenie o 2 p.b.+ = nová správa, menšie = úprava pôvodnej
+EDIT_WINDOW_SEC = int(os.getenv("EDIT_WINDOW_SEC", "300"))   # správu upravovať len do X s od odoslania, potom nová (pípne)
+HIGH_PROFIT_MAX_AGE_SEC = int(os.getenv("HIGH_PROFIT_MAX_AGE_SEC", "120"))  # tip nad WARN_ABOVE len s kurzami do X s
 # Ignorovať kurzy staršie ako X minút (0 = vypnuté, len sa zobrazí vek kurzu)
 MAX_ODDS_AGE_MIN = float(os.getenv("MAX_ODDS_AGE_MIN", "0"))
 
