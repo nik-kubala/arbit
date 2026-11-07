@@ -83,17 +83,19 @@
     if (e.data.__surebetCfg) CFG = Object.assign(CFG, e.data.__surebetCfg);
     if (Array.isArray(e.data.__surebetWanted)) WANTED = e.data.__surebetWanted.map(String);
   });
-  // Detaily zápasov: blízke (prvých 60 zo zoznamu) každú minútu, ostatné každých 5 min; max. 25 za kolo.
+  // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
+  // po 30 s, ostatné po 60 s), max. 25 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
   const lastDetail = {};
   async function details(fetchOne) {
-    let n = 0;
-    for (let i = 0; i < WANTED.length && n < 25; i++) {
-      const id = WANTED[i], age = Date.now() - (lastDetail[id] || 0);
-      if (age < (i < 60 ? 60000 : 300000)) continue;
-      lastDetail[id] = Date.now(); n++;
+    const now = Date.now();
+    const todo = WANTED.map((id, i) => [id, now - (lastDetail[id] || 0), i])
+      .filter(([, age, i]) => age > (i < 60 ? 30000 : 60000))
+      .sort((a, b) => b[1] - a[1]).slice(0, 25);
+    for (const [id] of todo) {
+      lastDetail[id] = Date.now();
       try { await fetchOne(id); } catch (e) {}
     }
-    return n;
+    return todo.length;
   }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let last = 0;
