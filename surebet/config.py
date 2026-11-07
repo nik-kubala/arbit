@@ -28,6 +28,8 @@ ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
 ODDSPAPI_TOURNAMENTS = [int(x) for x in _list("ODDSPAPI_TOURNAMENTS")]
 ODDSPAPI_BOOKMAKERS = _list("ODDSPAPI_BOOKMAKERS", "bet365")
 PULSESCORE_KEY = os.getenv("PULSESCORE_KEY", "")
+# Koľko requestov za sekundu na stávkovku povoľuje plán PulseScore (Pro = 1). Vyšší plán -> zapísať sem.
+PULSESCORE_RPS = max(0.1, float(os.getenv("PULSESCORE_RPS", "1")))
 # Kam vedú odkazy na Tipsport (kurzy sú z .cz, vsádza sa na .sk) – https://www.tipsport.cz pre českú verziu
 TIPSPORT_LINK_DOMAIN = os.getenv("TIPSPORT_LINK_DOMAIN", "https://www.tipsport.sk")
 PULSESCORE_SPORTS = _list("PULSESCORE_SPORTS", "soccer,tennis,basketball,table-tennis")

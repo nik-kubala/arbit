@@ -22,6 +22,7 @@ import requests
 
 from ..markets import ah_key, totals_key
 from . import RateLimiter, fast_json
+from .. import config
 from ..models import Event, Quote
 
 log = logging.getLogger(__name__)
@@ -102,7 +103,7 @@ class _Base:
         for attempt in range(4):
             if attempt:
                 time.sleep(2.5 * attempt)
-            RateLimiter.wait("bet365")   # max 1 request/s na stávkovku (spoločné s live)
+            RateLimiter.wait("bet365", 1.05 / config.PULSESCORE_RPS)   # max 1 request/s na stávkovku (spoločné s live)
             try:
                 r = self.session.get(BASE + path, params=params, timeout=120)
             except requests.RequestException as e:
