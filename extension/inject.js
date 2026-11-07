@@ -76,13 +76,13 @@
   // Na stránke stávkovky si postupne vyžiada TIE ISTÉ verejné dáta, aké stránka načítava sama pri
   // prezeraní ponuky (zoznam zápasov a kurzy), max. 1 požiadavka za sekundu, raz za ~2 min. Odpovede
   // zachytí wrapper vyššie a pošlú sa na server. Beží len v jednej karte na stávkovku. Len prematch.
-  let CFG = { collect: true, hours: 32 };
+  let CFG = { collect: true, hours: 32, rps: 1, roundSec: 120 };
   window.addEventListener("message", (e) => {
     if (e.source === window && e.data && e.data.__surebetCfg) CFG = Object.assign(CFG, e.data.__surebetCfg);
   });
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let last = 0;
-  const pace = async () => { const w = 1100 - (Date.now() - last); if (w > 0) await sleep(w); last = Date.now(); };
+  const pace = async () => { const w = 1100 / Math.min(3, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last); if (w > 0) await sleep(w); last = Date.now(); };
   const getJ = async (url, init) => { await pace(); const r = await window.fetch(url, init); return r.ok ? r.json() : null; };
   const site = /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike"
     : /doxxbet\.sk$/.test(location.hostname) ? "doxxbet" : null;
@@ -148,7 +148,7 @@
     for (;;) {
       const t0 = Date.now();
       if (CFG.collect && iAmLeader()) { try { await ROUND[site](); } catch (e) {} }
-      await sleep(Math.max(15000, 120000 - (Date.now() - t0)));
+      await sleep(Math.max(1000 * Math.max(5, Number(CFG.roundSec) || 120) - (Date.now() - t0), 3000));
     }
   })();
 })();

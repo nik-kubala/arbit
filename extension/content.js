@@ -6,9 +6,10 @@ window.addEventListener("message", (e) => {
 
 // Obnovenie karty X sekúnd po tom, čo sa úplne načítala (0 = vypnuté). Kartu, na ktorú sa práve pozeráš,
 // neobnovuje. Ak sa stránka zasekne a nenačíta, obnoví ju najneskôr po 30 s.
-chrome.storage.local.get(["reloadSec", "collect"]).then(({ reloadSec = 5, collect = true }) => {
-  window.postMessage({ __surebetCfg: { collect: !!collect } }, "*");
-  setTimeout(() => window.postMessage({ __surebetCfg: { collect: !!collect } }, "*"), 3000);
+chrome.storage.local.get(["reloadSec", "collect", "rps", "roundSec"]).then(({ reloadSec = 5, collect = true, rps = 1, roundSec = 120 }) => {
+  const cfg = { collect: !!collect, rps: Number(rps) || 1, roundSec: Number(roundSec) || 120 };
+  window.postMessage({ __surebetCfg: cfg }, "*");
+  setTimeout(() => window.postMessage({ __surebetCfg: cfg }, "*"), 3000);
   // s automatickým zberom stačí stránku obnoviť raz za 15 min (len poistka, ak by sa zasekla)
   const sec = collect ? Math.max(Number(reloadSec) || 0, 900) : (Number(reloadSec) || 0);
   if (!sec) return;
