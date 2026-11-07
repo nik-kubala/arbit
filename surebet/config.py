@@ -49,7 +49,7 @@ FORTUNA_DETAIL_MAX = int(os.getenv("FORTUNA_DETAIL_MAX", "40"))    # všetky trh
 BET365_AFFILIATE_URL = os.getenv("BET365_AFFILIATE_URL", "https://www.365365104.com/?affiliate=365_00930468&utm_source=61833&utm_medium=affiliate&utm_campaign=365_00930468#/ME/X6500")
 BET365_SPORTS = _list("BET365_SPORTS", "soccer,tennis")
 # Hokej: detail každého zápasu (3-Way = riadny čas 1/X/2, dvojtip) – páruje sa s Tipsportom (riadny čas)
-BET365_HOCKEY_DETAIL = os.getenv("BET365_HOCKEY_DETAIL", "1") == "1"
+BET365_HOCKEY_DETAIL = os.getenv("BET365_HOCKEY_DETAIL", "0") == "1"   # vypnuté: limit Bet365 patrí futbalu (7. 11.)
 BET365_INTERVAL_SEC = int(os.getenv("BET365_INTERVAL_SEC", "600"))
 BET365_DETAIL_LEAGUES = _list("BET365_DETAIL_LEAGUES")      # kľúče typu 'Europe||Portugal Primeira Liga'
 BET365_DETAIL_INTERVAL_SEC = int(os.getenv("BET365_DETAIL_INTERVAL_SEC", "1800"))
