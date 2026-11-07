@@ -22,6 +22,16 @@ def _list(name: str, default: str = "") -> list[str]:
     return [s.strip() for s in os.getenv(name, default).split(",") if s.strip()]
 
 
+# Športy úplne vypnuté (nesťahujú sa, neporovnávajú, nechodia do Telegramu). 7. 11.: hokej vypnutý na žiadosť
+# používateľa, kým nebude druhý účet PulseScore. Prázdne = nič vypnuté.
+OFF_SPORTS = _list("OFF_SPORTS", "ice-hockey")
+_OFF = {s.replace("-", "") for s in OFF_SPORTS}
+
+
+def _sports(name: str, default: str) -> list[str]:
+    return [s for s in _list(name, default) if s.replace("-", "") not in _OFF]
+
+
 PROVIDERS = _list("PROVIDERS", "fortuna,oddspapi,pulsescore")
 FORTUNA_TOURNAMENTS = _list("FORTUNA_TOURNAMENTS")    # napr. ufo:tour:0x-0p1
 ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
@@ -32,7 +42,7 @@ PULSESCORE_KEY = os.getenv("PULSESCORE_KEY", "")
 PULSESCORE_RPS = max(0.1, float(os.getenv("PULSESCORE_RPS", "1")))
 # Kam vedú odkazy na Tipsport (kurzy sú z .cz, vsádza sa na .sk) – https://www.tipsport.cz pre českú verziu
 TIPSPORT_LINK_DOMAIN = os.getenv("TIPSPORT_LINK_DOMAIN", "https://www.tipsport.sk")
-PULSESCORE_SPORTS = _list("PULSESCORE_SPORTS", "soccer,tennis,basketball,table-tennis")
+PULSESCORE_SPORTS = _sports("PULSESCORE_SPORTS", "soccer,tennis,basketball,table-tennis")
 PULSESCORE_MAX_PAGES = int(os.getenv("PULSESCORE_MAX_PAGES", "4"))
 # Ligy (názvy z Tipsport.cz), pre ktoré sa sťahujú aj over/under a handicapy – 1 request na ligu
 PULSESCORE_DETAIL_LEAGUES = _list("PULSESCORE_DETAIL_LEAGUES",
@@ -47,7 +57,7 @@ FORTUNA_DETAIL_MAX = int(os.getenv("FORTUNA_DETAIL_MAX", "40"))    # všetky trh
 
 # Bet365 cez PulseScore (rovnaký PULSESCORE_KEY)
 BET365_AFFILIATE_URL = os.getenv("BET365_AFFILIATE_URL", "https://www.365365104.com/?affiliate=365_00930468&utm_source=61833&utm_medium=affiliate&utm_campaign=365_00930468#/ME/X6500")
-BET365_SPORTS = _list("BET365_SPORTS", "soccer,tennis")
+BET365_SPORTS = _sports("BET365_SPORTS", "soccer,tennis")
 # Hokej: detail každého zápasu (3-Way = riadny čas 1/X/2, dvojtip) – páruje sa s Tipsportom (riadny čas)
 BET365_HOCKEY_DETAIL = os.getenv("BET365_HOCKEY_DETAIL", "0") == "1"   # vypnuté: limit Bet365 patrí futbalu (7. 11.)
 BET365_INTERVAL_SEC = int(os.getenv("BET365_INTERVAL_SEC", "600"))
@@ -105,7 +115,7 @@ MAX_ODDS_AGE_MIN = float(os.getenv("MAX_ODDS_AGE_MIN", "0"))
 # LIVE surebety (Tipsport + Bet365 cez PulseScore)
 LIVE_ENABLED = os.getenv("LIVE_ENABLED", "1") == "1"
 LIVE_INTERVAL_SEC = int(os.getenv("LIVE_INTERVAL_SEC", "3"))
-LIVE_SPORTS = _list("LIVE_SPORTS", "soccer,esports")   # tenis: kurz sa mení po každom bode
+LIVE_SPORTS = _sports("LIVE_SPORTS", "soccer,esports")   # tenis: kurz sa mení po každom bode
 LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "1.0"))
 LIVE_MAX_PROFIT = float(os.getenv("LIVE_MAX_PROFIT", "8"))    # na live vyšší zisk = takmer vždy kurz pred zmenou
 LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = ignorovať
@@ -119,7 +129,7 @@ POLYMARKET_MIN_USD = float(os.getenv("POLYMARKET_MIN_USD", "20"))     # min. obj
 POLYMARKET_INTERVAL_SEC = int(os.getenv("POLYMARKET_INTERVAL_SEC", "60"))
 # Ďalšie stávkovky z PulseScore (rovnaký kľúč), napr. "ps3838,stake,bcgame,melbet,thunderpick"
 PULSESCORE_BOOKS = _list("PULSESCORE_BOOKS")
-PULSESCORE_BOOKS_SPORTS = _list("PULSESCORE_BOOKS_SPORTS", "soccer,tennis,ice-hockey,esports")
+PULSESCORE_BOOKS_SPORTS = _sports("PULSESCORE_BOOKS_SPORTS", "soccer,tennis,ice-hockey,esports")
 PULSESCORE_BOOKS_INTERVAL_SEC = int(os.getenv("PULSESCORE_BOOKS_INTERVAL_SEC", "2"))   # hneď znova
 # LIVE aj z ďalších stávkoviek PulseScore (WebSocket), napr. "ps3838" = Pinnacle (kurzy ~0 s staré)
 LIVE_BOOKS = _list("LIVE_BOOKS")

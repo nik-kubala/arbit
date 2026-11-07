@@ -55,3 +55,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   pôjdu cez ďalší účet PulseScore (`BET365_HOCKEY_DETAIL=1` zapne). Limit Bet365 (1 req/s) je takmer plný – nové Bet365 requesty
   (napr. tenis gamy/handicap z detailu) len so súhlasom používateľa, spomaľujú overovanie futbalu.
 - Párovanie: predvýber podľa začiatkov slov (`_prefixes` v matcher.py) – bez neho sken so 7 zdrojmi trval 20 s.
+- **7. 11. 2026 09:19: hokej úplne vypnutý** (`OFF_SPORTS=ice-hockey` predvolené v config.py) – nesťahuje sa, neporovnáva,
+  nechodí do Telegramu (ani z rozšírenia). Zapnúť späť: v .env `OFF_SPORTS=` (prázdne) – len na žiadosť používateľa.

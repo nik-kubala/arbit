@@ -601,6 +601,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     first_seen = first_seen if first_seen is not None else {}
     sources = feed.fetch_all() if feed else fetch_all(providers)
     t_fetch = time.time()
+    if config._OFF:                              # vypnuté športy (napr. hokej) aj z ostatných zdrojov
+        sources = [[e for e in src if e.sport.replace("-", "") not in config._OFF] for src in sources]
     if not live and config.MAX_HOURS_AHEAD:      # vzdialené zápasy (Bet365 ligy) vyhodiť ešte pred párovaním
         lim = datetime.now(timezone.utc) + timedelta(hours=config.MAX_HOURS_AHEAD)
         pair_sources = [[e for e in src if e.start <= lim] for src in sources]
