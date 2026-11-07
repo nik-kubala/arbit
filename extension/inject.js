@@ -84,7 +84,7 @@
     if (Array.isArray(e.data.__surebetWanted)) WANTED = e.data.__surebetWanted.map(String);
   });
   // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
-  // po 30 s, ostatné po 60 s), max. 25 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
+  // po 30 s, ostatné po 60 s), max. 60 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
   const lastDetail = {};
   // Súbežne max. k požiadaviek naraz (tempo začiatkov stráži pace) – odpovede trvajú 0,1–1 s, takže
   // bez súbežnosti by sme tempo nikdy nevyužili.
@@ -101,7 +101,7 @@
     const now = Date.now();
     const todo = WANTED.map((id, i) => [id, now - (lastDetail[id] || 0), i])
       .filter(([, age, i]) => age > (i < 60 ? 30000 : 60000))
-      .sort((a, b) => b[1] - a[1]).slice(0, 25);
+      .sort((a, b) => b[1] - a[1]).slice(0, 60);
     todo.forEach(([id]) => { lastDetail[id] = Date.now(); });
     await pool(todo.map(([id]) => id), fetchOne, K());
     return todo.length;
@@ -196,7 +196,7 @@
     for (;;) {
       const t0 = Date.now();
       if (CFG.collect && iAmLeader()) { try { await ROUND[site](); } catch (e) {} }
-      await sleep(Math.max(1000 * Math.max(5, Number(CFG.roundSec) || 120) - (Date.now() - t0), 3000));
+      await sleep(Math.max(1000 * Math.max(5, Number(CFG.roundSec) || 120) - (Date.now() - t0), 500));
     }
   })();
 })();
