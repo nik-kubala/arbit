@@ -338,16 +338,24 @@ def create_app() -> Flask:
         return jsonify(checks=sorted(checks, key=lambda c: order[c["level"]]),
                        summary={k: sum(1 for c in checks if c["level"] == k) for k in order})
 
+    _RECV: dict[str, list] = {}
+
     @app.post("/api/ingest")
     def ingest():
         """Prijme kurzy zachytené Chrome rozšírením (pasívne – to, čo stránka stávkovky sama načítala)."""
-        from .providers.extension import save_capture
+        from .providers.extension import book_of, save_capture
         body = request.get_json(silent=True) or {}
         items = body.get("items") if isinstance(body.get("items"), list) else [body]
         saved = 0
+        now = time.time()
         for it in items[:200]:
             if isinstance(it, dict) and save_capture(it):
                 saved += 1
+                b = book_of(it.get("url") or "")
+                if b:
+                    _RECV.setdefault(b, []).append(now)
+        for b in _RECV:
+            _RECV[b] = [t for t in _RECV[b] if now - t < 60]
         return jsonify(ok=True, saved=saved)
 
     @app.get("/api/ingest-wanted")
@@ -450,7 +458,9 @@ def create_app() -> Flask:
         if not tok:
             tok = secrets.token_urlsafe(24)
             envfile.write({"INGEST_TOKEN": tok})
-        return jsonify(token=tok, server=request.host_url.rstrip("/"), status=ext_status())
+        now = time.time()
+        rate = {b: round(len([t for t in ts if now - t < 60]) / 60, 2) for b, ts in _RECV.items()}
+        return jsonify(token=tok, server=request.host_url.rstrip("/"), status=ext_status(), per_sec=rate)
 
     @app.get("/api/log")
     def get_log():
