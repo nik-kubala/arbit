@@ -93,6 +93,20 @@ def _trim(url: str, data):
             return {"sportEvents": data.get("sportEvents"),
                     "markets": [m for m in data.get("markets") or [] if str(m.get("marketId")) in keep],
                     "bets": [b for b in data.get("bets") or [] if str(b.get("marketId")) in keep]}
+        if "nikeone/v1/boxes/search" in url and isinstance(data, dict):
+            keep = {str(m.get("marketId")) for m in data.get("markets") or [] if (m.get("name") or "").strip() in _NIKE_KEEP}
+            return {"sportEvents": data.get("sportEvents"), "hasMoreBets": data.get("hasMoreBets"),
+                    "markets": [m for m in data.get("markets") or [] if str(m.get("marketId")) in keep],
+                    "bets": [b for b in data.get("bets") or [] if str(b.get("marketId")) in keep]}
+        if "GetOfferList" in url and isinstance(data, dict) and not isinstance(data.get("Event"), dict):
+            cts = data.get("EventChanceTypes") or []
+            cts = list(cts.values()) if isinstance(cts, dict) else cts
+            keep = [c for c in cts if c.get("BetradarSportID") in DOXX_SPORTS and c.get("ChanceTypeName") == "Výsledok"]
+            ids = {c.get("EventChanceTypeID") for c in keep}
+            odds = data.get("Odds") or {}
+            odds = odds.values() if isinstance(odds, dict) else odds
+            return {"EventChanceTypes": keep,
+                    "Odds": [o for o in odds if isinstance(o, dict) and o.get("EventChanceTypeID") in ids]}
         if "GetOfferEventDetail" in url and isinstance(data, dict) and isinstance(data.get("Event"), dict):
             cts = data.get("EventChanceTypes") or {}
             cts = cts if isinstance(cts, dict) else {str(i): c for i, c in enumerate(cts)}
@@ -143,6 +157,15 @@ def status() -> dict:
     return out
 
 
+try:
+    import orjson as _oj
+
+    def _loads(b: bytes):
+        return _oj.loads(b)
+except ImportError:  # pragma: no cover
+    def _loads(b: bytes):
+        return json.loads(b.decode("utf-8"))
+
 _PARSED: dict[str, tuple[float, dict]] = {}     # súbor -> (mtime, obsah) – nečítať znova nezmenené súbory
 
 
@@ -162,7 +185,7 @@ def _load(book: str, max_age: float) -> list[dict]:
             out.append(hit[1])
             continue
         try:
-            data = json.loads(f.read_text(encoding="utf-8"))
+            data = _loads(f.read_bytes())
         except (OSError, ValueError):
             continue
         _PARSED[str(f)] = (mt, data)
