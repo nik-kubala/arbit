@@ -49,13 +49,16 @@ async function flush() {
   let size = 0;
   while (queue.length && items.length < 30) {
     const txt = JSON.stringify(queue[0]);
-    if (items.length && size + txt.length > 8e6) break;
+    if (items.length && size + txt.length > 20e6) break;
     items.push(queue.shift()); parts.push(txt); size += txt.length;
   }
   try {
+    // gzip: JSON sa zmenší ~10× (upload z domáceho internetu je úzke miesto)
+    const raw = '{"items":[' + parts.join(",") + "]}";
+    const gz = await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
     const r = await fetch(server.replace(/\/$/, "") + "/api/ingest", {
-      method: "POST", headers: { "Content-Type": "application/json", "X-Ingest-Token": token },
-      body: '{"items":[' + parts.join(",") + "]}",
+      method: "POST", headers: { "Content-Type": "application/json", "X-Ingest-Token": token, "X-Gzip": "1" },
+      body: gz,
     });
     if (r.status === 413) throw Object.assign(new Error("HTTP 413 – príliš veľké, zahodené"), { drop: true });
     if (!r.ok) throw new Error("HTTP " + r.status);

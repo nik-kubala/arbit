@@ -344,7 +344,14 @@ def create_app() -> Flask:
     def ingest():
         """Prijme kurzy zachytené Chrome rozšírením (pasívne – to, čo stránka stávkovky sama načítala)."""
         from .providers.extension import book_of, save_capture
-        body = request.get_json(silent=True) or {}
+        if request.headers.get("X-Gzip") == "1":          # rozšírenie posiela gzip (menej dát na upload)
+            import gzip
+            try:
+                body = json.loads(gzip.decompress(request.get_data()))
+            except (OSError, ValueError):
+                return jsonify(error="zlý gzip"), 400
+        else:
+            body = request.get_json(silent=True) or {}
         items = body.get("items") if isinstance(body.get("items"), list) else [body]
         saved = 0
         now = time.time()

@@ -3,14 +3,50 @@
 (() => {
   const RULES = [
     /ifortuna\.sk\/offer\/(structure\/api\/v1_0\/(sport|tournament)\/[^?]*\/matches|markets\/api\/v1_0\/(fixtures\/markets\/overview|fixture\/[^/?]+\/markets))/,
-    /nike\.sk\/api-gw\/nikeone\/v1\/(boxes\/|init-data\/)/,
+    /nike\.sk\/api-gw\/nikeone\/v1\/boxes\//,
     /doxxbet\.sk\/offer\/(GetOfferList|GetOfferListByEvents|GetOfferEventDetail|GetTopBetting)/,
   ];
   const wanted = (u) => RULES.some((r) => r.test(u));
+  // Orezanie odpovede na to, čo server porovnáva (menej dát na upload; server oreže ešte raz)
+  const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
+  const NIKE_KEEP = new Set(["Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól"]);
+  const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu"];
+  const DOXX_SP = new Set([1, 4, 5, 23]);
+  const CT_F = ["EventID", "EventName", "EventDate", "BetradarSportID", "EventChanceTypeID", "ChanceTypeID", "ChanceTypeName",
+    "EventChanceTypeStatus", "LiveBetting", "ParamLimit"];
+  const OD_F = ["EventChanceTypeID", "TipType", "OddsRate", "Status"];
+  function trim(url, d) {
+    try {
+      if (/nikeone\/v1\/boxes\//.test(url) && d && Array.isArray(d.markets)) {
+        const keep = new Set(d.markets.filter((m) => NIKE_KEEP.has((m.name || "").trim())).map((m) => String(m.marketId)));
+        return { hasMoreBets: d.hasMoreBets, maxBoxOrder: d.maxBoxOrder,
+          sportEvents: (d.sportEvents || []).map((e) => pick(e, ["sportEventId", "participants", "expiration", "isLive", "sportId", "tournamentName"])),
+          markets: d.markets.filter((m) => keep.has(String(m.marketId))).map((m) => pick(m, ["marketId", "name"])),
+          bets: (d.bets || []).filter((b) => keep.has(String(b.marketId))).map((b) => pick(b, ["betId", "marketId", "sportEventId", "header", "selectionGrid"])) };
+      }
+      if (/doxxbet\.sk\/offer\/GetOffer/.test(url) && d && d.EventChanceTypes) {
+        const detail = d.Event && typeof d.Event === "object";
+        let cts = Array.isArray(d.EventChanceTypes) ? d.EventChanceTypes : Object.values(d.EventChanceTypes);
+        cts = cts.filter((c) => detail ? (c.ChanceTypeName === "Výsledok" || c.ChanceTypeID === "uf:16" || c.ChanceTypeID === "uf:18")
+          : (DOXX_SP.has(c.BetradarSportID) && c.ChanceTypeName === "Výsledok")).map((c) => pick(c, CT_F));
+        const ids = new Set(cts.map((c) => c.EventChanceTypeID));
+        const odds = (Array.isArray(d.Odds) ? d.Odds : Object.values(d.Odds || {})).filter((o) => o && ids.has(o.EventChanceTypeID)).map((o) => pick(o, OD_F));
+        return detail ? { Event: { EventID: d.Event.EventID }, EventChanceTypes: cts, Odds: odds } : { EventChanceTypes: cts, Odds: odds };
+      }
+      if (/markets\/api\/v1_0\/fixture\/[^/?]+\/markets/.test(url) && Array.isArray(d))
+        return d.filter((m) => FORT_KEEP.some((k) => ((m.marketTypeName || m.name || "").trim()).startsWith(k)));
+      if (/fixtures\/markets\/overview/.test(url) && d && typeof d === "object") {
+        const r = {};
+        for (const k in d) r[k] = (d[k] || []).filter((m) => FORT_KEEP.some((x) => ((m.marketTypeName || m.name || "").trim()).startsWith(x)));
+        return r;
+      }
+    } catch (e) {}
+    return d;
+  }
   const send = (url, body, text) => {
     try {
       if (!text || text.length > 6e6) return;
-      const data = JSON.parse(text);
+      const data = trim(url, JSON.parse(text));
       let b = null;
       try { b = typeof body === "string" ? JSON.parse(body) : null; } catch (e) { b = null; }
       window.postMessage({ __surebet: 1, url, body: b, data }, "*");
