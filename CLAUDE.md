@@ -49,3 +49,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (parsery v `providers/extension.py` live zápasy a začaté zápasy zahadzujú).
 - **7. 11. 2026 00:51: LIVE úplne vypnuté (`LIVE_ENABLED=0` v .env na serveri)** – používateľ sa zameriava len na prematch,
   aj pri PulseScore. Live nerozvíjať; zapnúť späť len na jeho žiadosť (Nastavenia → LIVE_ENABLED=1).
+- **7. 11. 2026: hokej** – Bet365 výpis líg má len Money Line (s predĺžením), Tipsport riadny čas 1/X/2 + dvojtip.
+  Pridaný `Bet365HockeyDetail` (detail zápasu: „3-Way“ riadok Money Line = 1/X/2 riadny čas, „Double Chance“),
+  max. 8 req/min (`BET365_HOCKEY_DETAIL=0` vypne). Limit Bet365 (1 req/s) je takmer plný – nové Bet365 requesty
+  (napr. tenis gamy/handicap z detailu) len so súhlasom používateľa, spomaľujú overovanie futbalu.
+- Párovanie: predvýber podľa začiatkov slov (`_prefixes` v matcher.py) – bez neho sken so 7 zdrojmi trval 20 s.
