@@ -226,6 +226,29 @@ def run():
     Bet365Detail._parse_markets(sv, {"fi": "2", "tabs": [{"mg": [ahm]}], "updatedAtUTC": 0})
     assert sv.markets["ah_-1.5"]["home"][0].price == 2.2 and sv.markets["ah_-1.5"]["away"][0].price == 1.65
     assert "ah_-2.5" not in sv.markets, sv.markets.keys()      # -2.5 / +3.5 nie je tá istá čiara
+    from .providers.extension import parse_doxx
+    lst = {"EventChanceTypes": [{"EventID": 9, "EventName": "Sunderland vs. Chelsea", "EventDate": "2099-11-08T15:00:00.0000000",
+                                 "BetradarSportID": 1, "EventChanceTypeID": 1, "ChanceTypeName": "Výsledok",
+                                 "EventChanceTypeStatus": "active", "LiveBetting": "N"}],
+           "Odds": {"1_1": {"EventChanceTypeID": 1, "TipType": "1", "OddsRate": 4.1, "Status": "active"},
+                    "1_X": {"EventChanceTypeID": 1, "TipType": "X", "OddsRate": 3.6, "Status": "active"},
+                    "1_2": {"EventChanceTypeID": 1, "TipType": "2", "OddsRate": 1.85, "Status": "active"}}}
+    det = {"Event": {"EventID": 9}, "EventChanceTypes": {
+        "5": {"EventChanceTypeID": 5, "ChanceTypeID": "uf:18", "ChanceTypeName": "Počet gólov 2.5", "ParamLimit": "ako 2.5",
+              "EventChanceTypeStatus": "active", "LiveBetting": "N"},
+        "6": {"EventChanceTypeID": 6, "ChanceTypeID": "uf:16", "ChanceTypeName": "Handicap góly +0.5/-0.5", "ParamLimit": "0.5",
+              "EventChanceTypeStatus": "active", "LiveBetting": "N"},
+        "7": {"EventChanceTypeID": 7, "ChanceTypeID": "uf:16", "ChanceTypeName": "Handicap góly +1/-1", "ParamLimit": "1",
+              "EventChanceTypeStatus": "active", "LiveBetting": "N"}},
+           "Odds": [{"EventChanceTypeID": 5, "TipType": "1", "OddsRate": 1.83, "Status": "active"},
+                    {"EventChanceTypeID": 5, "TipType": "2", "OddsRate": 2.03, "Status": "active"},
+                    {"EventChanceTypeID": 6, "TipType": "1", "OddsRate": 1.85, "Status": "active"},
+                    {"EventChanceTypeID": 6, "TipType": "2", "OddsRate": 1.95, "Status": "active"},
+                    {"EventChanceTypeID": 7, "TipType": "1", "OddsRate": 1.45, "Status": "active"},
+                    {"EventChanceTypeID": 7, "TipType": "2", "OddsRate": 2.75, "Status": "active"}]}
+    dv = parse_doxx([{"url": "a", "data": lst, "ts": 1}, {"url": "b", "data": det, "ts": 2}])[0]
+    assert dv.markets["h2h"]["away"][0].price == 1.85 and dv.markets["totals_2.5"]["over"][0].price == 1.83
+    assert dv.markets["ah_+0.5"]["home"][0].price == 1.85 and "ah_+1" not in dv.markets and dv.markets["h2h"]["home"][0].ref == "9"
     print("Všetky testy prešli ✅")
 
 

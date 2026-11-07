@@ -559,6 +559,45 @@ def _league_gaps(events: list) -> dict:
             "detail_unused": sorted(detail - set(used))}
 
 
+_WANTED_AT = [0.0]
+
+
+def _ext_wanted(events: list) -> None:
+    """Pre Chrome rozšírenie: zápasy Fortuny/Niké/DOXXbetu, ktoré má aj Tipsport alebo Bet365 – rozšírenie
+    si k nim sťahuje detail (góly, handicap), najbližšie zápasy prvé. Zápis max. raz za 30 s."""
+    if time.time() - _WANTED_AT[0] < 30:
+        return
+    _WANTED_AT[0] = time.time()
+    bookmap = {"FortunaSK": "fortuna", "NikeSK": "nike", "DOXXbet": "doxxbet"}
+    rows = []
+    for ev in events:
+        if ev.sport != "soccer":
+            continue
+        refs, main = {}, False
+        for outs in ev.markets.values():
+            for qs in outs.values():
+                for q in qs:
+                    if q.bookmaker in ("TipsportCZ", "Bet365"):
+                        main = True
+                    elif q.bookmaker in bookmap and q.ref:
+                        refs[bookmap[q.bookmaker]] = str(q.ref)
+        if main and refs:
+            rows.append((ev.start, refs))
+    rows.sort(key=lambda x: x[0])
+    want: dict[str, list] = {b: [] for b in bookmap.values()}
+    for start, refs in rows:
+        for b, r in refs.items():
+            if len(want[b]) < 300 and r not in want[b]:
+                want[b].append(r)
+    try:
+        Path("ingest").mkdir(exist_ok=True)
+        tmp = Path("ingest/wanted.json.tmp")
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want}), encoding="utf-8")
+        tmp.replace("ingest/wanted.json")
+    except OSError:
+        log.exception("Zápis wanted.json zlyhal")
+
+
 def _is_silent(sb) -> bool:
     return bool(config.SILENT_BOOKS) and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in sb.legs)
 
@@ -610,6 +649,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         pair_sources = sources
     events = merge_sources(pair_sources)
     t_merge = time.time()
+    if not live and "extension" in config.PROVIDERS:
+        try:
+            _ext_wanted(events)
+        except Exception:  # noqa: BLE001
+            log.exception("wanted zlyhalo")
     if not live:
         # zápas už začal, ale zdroj ho ešte má v prematch (staré dáta) -> kurzy neplatia
         now_dt = datetime.now(timezone.utc)

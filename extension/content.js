@@ -23,3 +23,15 @@ chrome.storage.local.get(["reloadSec", "collect", "rps", "roundSec"]).then(({ re
   if (document.readyState === "complete") start(); else window.addEventListener("load", start);
   setTimeout(start, 30000);
 });
+
+// Zoznam zápasov na detail (od servera cez background) -> stránke (inject.js)
+const SITE = /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike" : "doxxbet";
+function pushWanted() {
+  try {
+    chrome.runtime.sendMessage({ type: "wanted" }, (w) => {
+      if (w && w.wanted) window.postMessage({ __surebetWanted: w.wanted[SITE] || [] }, "*");
+    });
+  } catch (e) {}
+}
+setTimeout(pushWanted, 4000);
+setInterval(pushWanted, 15000);

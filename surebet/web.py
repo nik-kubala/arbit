@@ -162,7 +162,7 @@ def create_app() -> Flask:
     def guard():
         if request.path in ("/login",):
             return None
-        if request.path == "/api/ingest":       # Chrome rozšírenie: overenie tokenom, nie prihlásením
+        if request.path in ("/api/ingest", "/api/ingest-wanted"):   # Chrome rozšírenie: token, nie prihlásenie
             tok = envfile.read().get("INGEST_TOKEN", "")
             if not tok or not hmac.compare_digest(request.headers.get("X-Ingest-Token", ""), tok):
                 return jsonify(error="Zlý token"), 403
@@ -349,6 +349,15 @@ def create_app() -> Flask:
             if isinstance(it, dict) and save_capture(it):
                 saved += 1
         return jsonify(ok=True, saved=saved)
+
+    @app.get("/api/ingest-wanted")
+    def ingest_wanted():
+        """Pre rozšírenie: ku ktorým zápasom stiahnuť detail (spoločné s Tipsportom/Bet365)."""
+        f = Path("ingest/wanted.json")
+        try:
+            return Response(f.read_text(encoding="utf-8"), mimetype="application/json")
+        except OSError:
+            return jsonify(at=0, wanted={})
 
     @app.get("/api/ingest-files")
     def ingest_files():

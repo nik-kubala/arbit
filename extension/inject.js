@@ -77,9 +77,24 @@
   // prezeraní ponuky (zoznam zápasov a kurzy), max. 1 požiadavka za sekundu, raz za ~2 min. Odpovede
   // zachytí wrapper vyššie a pošlú sa na server. Beží len v jednej karte na stávkovku. Len prematch.
   let CFG = { collect: true, hours: 32, rps: 1, roundSec: 120 };
+  let WANTED = [];        // ID zápasov, ku ktorým server chce detail (najbližšie prvé)
   window.addEventListener("message", (e) => {
-    if (e.source === window && e.data && e.data.__surebetCfg) CFG = Object.assign(CFG, e.data.__surebetCfg);
+    if (e.source !== window || !e.data) return;
+    if (e.data.__surebetCfg) CFG = Object.assign(CFG, e.data.__surebetCfg);
+    if (Array.isArray(e.data.__surebetWanted)) WANTED = e.data.__surebetWanted.map(String);
   });
+  // Detaily zápasov: blízke (prvých 60 zo zoznamu) každú minútu, ostatné každých 5 min; max. 25 za kolo.
+  const lastDetail = {};
+  async function details(fetchOne) {
+    let n = 0;
+    for (let i = 0; i < WANTED.length && n < 25; i++) {
+      const id = WANTED[i], age = Date.now() - (lastDetail[id] || 0);
+      if (age < (i < 60 ? 60000 : 300000)) continue;
+      lastDetail[id] = Date.now(); n++;
+      try { await fetchOne(id); } catch (e) {}
+    }
+    return n;
+  }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let last = 0;
   const pace = async () => { const w = 1100 / Math.min(3, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last); if (w > 0) await sleep(w); last = Date.now(); };
@@ -116,12 +131,16 @@
     }
     for (let i = 0; i < fx.length; i += 20)
       await getJ(`${B}/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(fx.slice(i, i + 20).map((f) => f.id).join(","))}`, H);
-    const cand = fx.filter((f) => f.soccer && f.s <= soon).sort((a, b) => (fDetail[a.id] || 0) - (fDetail[b.id] || 0));
-    let n = 0;
-    for (const f of cand) {
-      if (n >= 40 || Date.now() - (fDetail[f.id] || 0) < 240000) break;
-      await getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H);
-      fDetail[f.id] = Date.now(); n++;
+    if (WANTED.length) {
+      await details((id) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, H));
+    } else {
+      const cand = fx.filter((f) => f.soccer && f.s <= soon).sort((a, b) => (fDetail[a.id] || 0) - (fDetail[b.id] || 0));
+      let n = 0;
+      for (const f of cand) {
+        if (n >= 40 || Date.now() - (fDetail[f.id] || 0) < 240000) break;
+        await getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H);
+        fDetail[f.id] = Date.now(); n++;
+      }
     }
   }
   async function roundNike() {
@@ -135,11 +154,15 @@
         order = String(d.maxBoxOrder);
       }
     }
+      await details((id) => getJ(`/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=${encodeURIComponent(id)}`));
   }
+
   async function roundDoxx() {
     for (const date of ["TD", "TM"])
       await getJ("/offer/GetOfferList", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sportEvent: -1, sport: -1, region: -1, leaugeCup: -1, live: 0, date, top: 0 }) });
+    await details((id) => getJ("/offer/GetOfferEventDetail", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ eventId: Number(id) }) }));
   }
   const ROUND = { fortuna: roundFortuna, nike: roundNike, doxxbet: roundDoxx };
   if (site) (async () => {

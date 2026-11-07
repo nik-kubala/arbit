@@ -80,6 +80,37 @@ def ws_sample(book: str, n: int = 200) -> list[dict]:
     return out
 
 
+_NIKE_KEEP = {"Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól"}
+_FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase",
+                 "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)")
+
+
+def _trim(url: str, data):
+    """Detail zápasu má stovky trhov (hráči, rohy…) – uložiť len tie, ktoré porovnávame (menej CPU na serveri)."""
+    try:
+        if "nikeone/v1/boxes/extended" in url and isinstance(data, dict):
+            keep = {str(m.get("marketId")) for m in data.get("markets") or [] if (m.get("name") or "").strip() in _NIKE_KEEP}
+            return {"sportEvents": data.get("sportEvents"),
+                    "markets": [m for m in data.get("markets") or [] if str(m.get("marketId")) in keep],
+                    "bets": [b for b in data.get("bets") or [] if str(b.get("marketId")) in keep]}
+        if "GetOfferEventDetail" in url and isinstance(data, dict) and isinstance(data.get("Event"), dict):
+            cts = data.get("EventChanceTypes") or {}
+            cts = cts if isinstance(cts, dict) else {str(i): c for i, c in enumerate(cts)}
+            keep = {k: c for k, c in cts.items()
+                    if c.get("ChanceTypeName") == "Výsledok" or c.get("ChanceTypeID") in ("uf:16", "uf:18")}
+            ids = {c.get("EventChanceTypeID") for c in keep.values()}
+            odds = data.get("Odds") or []
+            odds = list(odds.values()) if isinstance(odds, dict) else odds
+            return {"Event": {"EventID": data["Event"].get("EventID")}, "EventChanceTypes": keep,
+                    "Odds": [o for o in odds if isinstance(o, dict) and o.get("EventChanceTypeID") in ids]}
+        if re.search(r"markets/api/v1_0/fixture/[^/?]+/markets", url) and isinstance(data, list):
+            return [m for m in data if isinstance(m, dict)
+                    and (m.get("marketTypeName") or m.get("name") or "").strip().startswith(_FORTUNA_KEEP)]
+    except Exception:  # noqa: BLE001
+        return data
+    return data
+
+
 def save_capture(item: dict) -> bool:
     """Uloží jednu zachytenú odpoveď (volá panel). Vráti True, ak bola relevantná."""
     if item.get("ws"):
@@ -88,6 +119,7 @@ def save_capture(item: dict) -> bool:
     book = book_of(url)
     if not book or data is None:
         return False
+    data = _trim(url, data)
     raw = json.dumps({"ts": time.time(), "url": url, "body": item.get("body"), "data": data}, ensure_ascii=False)
     if len(raw) > MAX_BYTES:
         return False
@@ -175,13 +207,14 @@ class ExtensionFeed:
         return events
 
 
-def _add(ev: Event, key: str, prices: dict, book: str, link: str | None, upd: float, need: set) -> None:
+def _add(ev: Event, key: str, prices: dict, book: str, link: str | None, upd: float, need: set,
+         ref: str | None = None) -> None:
     prices = {k: v for k, v in prices.items() if k and v}
     if set(prices) != need or key in ev.markets:
         return
     for o, p in prices.items():
         try:
-            ev.add_quote(key, o, Quote(book, float(p), link, upd))
+            ev.add_quote(key, o, Quote(book, float(p), link, upd, None, ref))
         except (TypeError, ValueError):
             pass
 
@@ -227,7 +260,7 @@ def parse_fortuna(caps: list[dict]) -> list[Event]:
             for outs in ev.markets.values():
                 for qs in outs.values():
                     for q in qs:
-                        q.updated = ts
+                        q.updated, q.ref = ts, fid
             events.append(ev)
     return events
 
@@ -278,9 +311,9 @@ def parse_nike(caps: list[dict]) -> list[Event]:
         link = "https://www.nike.sk/tipovanie/futbal"
         if mname == "Zápas":
             _add(ev, "h2h", {"home": sel.get(home), "draw": sel.get("remíza"), "away": sel.get(away)},
-                 "NikeSK", link, ts, {"home", "draw", "away"})
+                 "NikeSK", link, ts, {"home", "draw", "away"}, eid)
             _add(ev, "dc", {"1X": sel.get("1X"), "X2": sel.get("X2"), "12": sel.get("12")},
-                 "NikeSK", link, ts, {"1X", "X2", "12"})
+                 "NikeSK", link, ts, {"1X", "X2", "12"}, eid)
         elif mname in ("Počet gólov v zápase", "Počet gólov 1.polčas"):
             over = {k: v for k, v in sel.items() if k.lower().startswith("viac ako")}
             under = {k: v for k, v in sel.items() if k.lower().startswith("menej ako")}
@@ -290,7 +323,7 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                     if mname != "Počet gólov v zápase":
                         key = "1h_" + key
                     _add(ev, key, {"over": next(iter(over.values())), "under": next(iter(under.values()))},
-                         "NikeSK", link, ts, {"over", "under"})
+                         "NikeSK", link, ts, {"over", "under"}, eid)
         elif mname == "Handicap" and len(sel) == 2:
             hl = next((_num(k) for k in sel if k.startswith(home + " ")), None)
             al = next((_num(k) for k in sel if k.startswith(away + " ")), None)
@@ -299,9 +332,9 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                 if key:
                     _add(ev, key, {"home": next(v for k, v in sel.items() if k.startswith(home + " ")),
                                    "away": next(v for k, v in sel.items() if k.startswith(away + " "))},
-                         "NikeSK", link, ts, {"home", "away"})
+                         "NikeSK", link, ts, {"home", "away"}, eid)
         elif mname == "Obaja dajú gól":
-            _add(ev, "btts", {"yes": sel.get("áno"), "no": sel.get("nie")}, "NikeSK", link, ts, {"yes", "no"})
+            _add(ev, "btts", {"yes": sel.get("áno"), "no": sel.get("nie")}, "NikeSK", link, ts, {"yes", "no"}, eid)
     return [e for e in evs.values() if e.markets]
 
 
@@ -316,14 +349,31 @@ DOXX_SPORTS = {1: "soccer", 4: "icehockey", 5: "tennis", 23: "volleyball"}
 _BA = ZoneInfo("Europe/Bratislava")
 
 
+def _doxx_lists(d: dict) -> tuple[list, dict]:
+    """EventChanceTypes (zoznam alebo slovník) a kurzy zoskupené podľa EventChanceTypeID -> {TipType: kurz}."""
+    cts = d.get("EventChanceTypes") or []
+    cts = list(cts.values()) if isinstance(cts, dict) else cts
+    odds = d.get("Odds") or []
+    odds = list(odds.values()) if isinstance(odds, dict) else odds
+    by: dict = {}
+    for o in odds:
+        if isinstance(o, dict) and o.get("Status") == "active":
+            by.setdefault(o.get("EventChanceTypeID"), {}).setdefault(o.get("TipType"), o.get("OddsRate"))
+    return cts, by
+
+
 def parse_doxx(caps: list[dict]) -> list[Event]:
+    """Zoznam ponuky (GetOfferList: hlavný výsledok) + detail zápasu (GetOfferEventDetail: aj góly
+    uf:18 "Počet gólov X.5" tip 1 = viac / 2 = menej, handicap uf:16 "Handicap góly +X/-X" = čiara domácich)."""
     evs: dict[int, Event] = {}
-    for c in sorted(caps, key=lambda x: x["ts"]):
+    link = "https://www.doxxbet.sk/sk/sportove-tipovanie-online"
+    caps = sorted(caps, key=lambda x: x["ts"])
+    for c in caps:                                   # 1. zoznamy: zápasy + hlavný výsledok
         d, ts = c["data"], c["ts"]
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or isinstance(d.get("Event"), dict):
             continue
-        odds = d.get("Odds") or {}
-        for ct in d.get("EventChanceTypes") or []:
+        cts, by = _doxx_lists(d)
+        for ct in cts:
             sport = DOXX_SPORTS.get(ct.get("BetradarSportID"))
             if not sport or ct.get("LiveBetting") == "Y" or ct.get("EventChanceTypeStatus") != "active":
                 continue
@@ -335,26 +385,52 @@ def parse_doxx(caps: list[dict]) -> list[Event]:
                 start = datetime.fromisoformat(ct["EventDate"][:19]).replace(tzinfo=_BA).astimezone(timezone.utc)
             except (KeyError, ValueError):
                 continue
-            ev = evs.get(ct["EventID"])
+            eid = ct["EventID"]
+            ev = evs.get(eid)
             if ev is None:
-                ev = evs[ct["EventID"]] = Event(id=f"doxx:{ct['EventID']}", sport=sport, league="",
-                                                home=home.strip(), away=away.strip(), start=start)
-            tips = {o.get("TipType"): o.get("OddsRate") for k, o in odds.items()
-                    if o.get("EventChanceTypeID") == ct.get("EventChanceTypeID") and o.get("Status") == "active"}
-            link = "https://www.doxxbet.sk/sk/sportove-tipovanie-online"
+                ev = evs[eid] = Event(id=f"doxx:{eid}", sport=sport, league="",
+                                      home=home.strip(), away=away.strip(), start=start)
+            tips = by.get(ct.get("EventChanceTypeID"), {})
             if ct.get("ChanceTypeName") == "Výsledok":
-                if sport == "soccer":
-                    ev.markets.pop("h2h", None), ev.markets.pop("dc", None)   # novšie kurzy prepíšu staršie
-                    _add(ev, "h2h", {"home": tips.get("1"), "draw": tips.get("X"), "away": tips.get("2")},
-                         "DOXXbet", link, ts, {"home", "draw", "away"})
-                    _add(ev, "dc", {"1X": tips.get("1X"), "X2": tips.get("X2"), "12": tips.get("12")},
-                         "DOXXbet", link, ts, {"1X", "X2", "12"})
-                elif sport == "icehockey":
-                    ev.markets.pop("h2h_regtime", None)
-                    _add(ev, "h2h_regtime", {"home": tips.get("1"), "draw": tips.get("X"), "away": tips.get("2")},
-                         "DOXXbet", link, ts, {"home", "draw", "away"})
-                else:
-                    ev.markets.pop("h2h", None)
-                    _add(ev, "h2h", {"home": tips.get("1"), "away": tips.get("2")}, "DOXXbet", link, ts,
-                         {"home", "away"})
+                _doxx_main(ev, sport, tips, ts, link)
+    for c in caps:                                   # 2. detaily: góly a handicap (len známe zápasy)
+        d, ts = c["data"], c["ts"]
+        if not isinstance(d, dict) or not isinstance(d.get("Event"), dict):
+            continue
+        ev = evs.get(d["Event"].get("EventID"))
+        if ev is None or ev.sport != "soccer":
+            continue
+        cts, by = _doxx_lists(d)
+        for ct in cts:
+            if ct.get("EventChanceTypeStatus") != "active" or ct.get("LiveBetting") == "Y":
+                continue
+            tips, cid = by.get(ct.get("EventChanceTypeID"), {}), ct.get("ChanceTypeID")
+            line = _num(str(ct.get("ParamLimit") or ""))
+            if ct.get("ChanceTypeName") == "Výsledok":
+                _doxx_main(ev, "soccer", tips, ts, link)
+            elif cid == "uf:18" and line is not None and (key := totals_key(line)):
+                ev.markets.pop(key, None)
+                _add(ev, key, {"over": tips.get("1"), "under": tips.get("2")}, "DOXXbet", link, ts,
+                     {"over", "under"}, str(ev.id[5:]))
+            elif cid == "uf:16" and line is not None and (key := ah_key(line)):
+                ev.markets.pop(key, None)
+                _add(ev, key, {"home": tips.get("1"), "away": tips.get("2")}, "DOXXbet", link, ts,
+                     {"home", "away"}, str(ev.id[5:]))
     return [e for e in evs.values() if e.markets]
+
+
+def _doxx_main(ev: Event, sport: str, tips: dict, ts: float, link: str) -> None:
+    ref = str(ev.id[5:])
+    if sport == "soccer":
+        ev.markets.pop("h2h", None), ev.markets.pop("dc", None)   # novšie kurzy prepíšu staršie
+        _add(ev, "h2h", {"home": tips.get("1"), "draw": tips.get("X"), "away": tips.get("2")},
+             "DOXXbet", link, ts, {"home", "draw", "away"}, ref)
+        _add(ev, "dc", {"1X": tips.get("1X"), "X2": tips.get("X2"), "12": tips.get("12")},
+             "DOXXbet", link, ts, {"1X", "X2", "12"}, ref)
+    elif sport == "icehockey":
+        ev.markets.pop("h2h_regtime", None)
+        _add(ev, "h2h_regtime", {"home": tips.get("1"), "draw": tips.get("X"), "away": tips.get("2")},
+             "DOXXbet", link, ts, {"home", "draw", "away"}, ref)
+    else:
+        ev.markets.pop("h2h", None)
+        _add(ev, "h2h", {"home": tips.get("1"), "away": tips.get("2")}, "DOXXbet", link, ts, {"home", "away"}, ref)
