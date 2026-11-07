@@ -94,7 +94,8 @@
     await Promise.all(Array.from({ length: Math.max(1, Math.min(k, q.length)) }, worker));
   }
   const K = () => Math.max(1, Math.min(5, Math.ceil(Number(CFG.rps) || 1)));
-  const lists = {};      // kedy naposledy stiahnutý zoznam ponuky (stačí raz za 30 s / Fortuna 5 min)
+  const lists = {};      // kedy naposledy stiahnutý zoznam ponuky (Niké/DOXX podľa "Nové kolo", Fortuna zoznam zápasov 1 min)
+  const listMs = () => 1000 * Math.max(5, Number(CFG.roundSec) || 120) - 500;
   const due = (name, ms) => { if (Date.now() - (lists[name] || 0) < ms) return false; lists[name] = Date.now(); return true; };
   async function details(fetchOne) {
     const now = Date.now();
@@ -165,7 +166,7 @@
   async function roundNike() {
     const days = [], mid = new Date(); mid.setHours(0, 0, 0, 0);
     for (let k = 0; k < 3; k++) { const d = new Date(mid.getTime() + k * 86400e3); if (d.getTime() <= Date.now() + CFG.hours * 3600e3) days.push(ymd(d)); }
-    if (due("nike-lists", 30000)) for (const day of days) {
+    if (due("nike-lists", listMs())) for (const day of days) {
       let order = "";
       for (let page = 0; page < 20; page++) {
         const d = await getJ(`/api-gw/nikeone/v1/boxes/search/portal?date=${day}&limit=50&live=false&menu=%2Ffutbal&minutes&order=${order}&prematch=true&results=false`);
@@ -177,7 +178,7 @@
   }
 
   async function roundDoxx() {
-    if (due("doxx-lists", 30000)) for (const date of ["TD", "TM"])
+    if (due("doxx-lists", listMs())) for (const date of ["TD", "TM"])
       await getJ("/offer/GetOfferList", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sportEvent: -1, sport: -1, region: -1, leaugeCup: -1, live: 0, date, top: 0 }) });
     await details((id) => getJ("/offer/GetOfferEventDetail", { method: "POST", headers: { "Content-Type": "application/json" },
