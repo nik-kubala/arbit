@@ -419,6 +419,11 @@ def create_app() -> Flask:
         return jsonify(markets=markets.most_common(80), events=events[:400], n_events=len(events), samples=samples,
                        top=list(data.keys())[:20] if isinstance(data, dict) else None)
 
+    @app.get("/api/profile")
+    def scan_profile():
+        f = Path("scan_profile.txt")
+        return Response(f.read_text(encoding="utf-8") if f.exists() else "zatiaľ nie je", mimetype="text/plain")
+
     @app.get("/api/ingest-ws")
     def ingest_ws():
         """Posledné zachytené živé správy (na rozbor formátu)."""

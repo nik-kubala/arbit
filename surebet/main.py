@@ -786,7 +786,21 @@ def main():
     while True:
         started = time.time()
         try:
-            scan_once(providers, notifier, sent, first_seen, feed=feed)
+            n_scan = globals().get("_N_SCAN", 0) + 1
+            globals()["_N_SCAN"] = n_scan
+            if n_scan % 100 == 20:               # občas profil jedného skenu (panel: /api/profile)
+                import cProfile
+                import io
+                import pstats
+                pr = cProfile.Profile()
+                pr.enable()
+                scan_once(providers, notifier, sent, first_seen, feed=feed)
+                pr.disable()
+                buf = io.StringIO()
+                pstats.Stats(pr, stream=buf).sort_stats("cumulative").print_stats(45)
+                Path("scan_profile.txt").write_text(buf.getvalue(), encoding="utf-8")
+            else:
+                scan_once(providers, notifier, sent, first_seen, feed=feed)
         except Exception:
             log.exception("Skenovanie zlyhalo")
         if args.once:
