@@ -200,6 +200,13 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
     return None
 
 
+@lru_cache(maxsize=100_000)
+def _prefixes(home: str, away: str) -> frozenset:
+    """Začiatky slov (4 znaky) oboch mien – rýchly predvýber: zápasy bez jediného spoločného začiatku
+    slova nemôžu byť ten istý zápas (aliasy a preklady rieši normalize)."""
+    return frozenset(t[:4] for t in (normalize(home) + " " + normalize(away)).split())
+
+
 def _bucket(ev: Event, size: int) -> int:
     return int(ev.start.timestamp() // size)
 
@@ -233,8 +240,11 @@ def merge_sources(
                 cands += [m for m in names.get((ev.sport, nh, na), []) + names.get((ev.sport, na, nh), [])
                           if m not in cands]
             target = None
+            pre = _prefixes(ev.home, ev.away)
             for m in cands:
                 if si in used[id(m)]:      # dva zápasy z jedného zdroja nie sú ten istý zápas
+                    continue
+                if not ev.live and pre.isdisjoint(_prefixes(m.home, m.away)):
                     continue
                 rel = same_event(m, ev, threshold, time_tol)
                 if rel == "score_mismatch":

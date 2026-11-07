@@ -703,6 +703,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     try:
         _write_json_atomic(LIVE_STATE_FILE if live else STATE_FILE, {
             "updated": now, "scan_seconds": round(now - started, 1),
+            "timing": {"fetch": round(t_fetch - started, 1), "merge": round(t_merge - t_fetch, 1),
+                       "rest": round(now - t_merge, 1)},
             "events": len(events), "surebets_count": len(surebets), "new_messages": new,
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
                         for p, src in zip(providers, sources)],
