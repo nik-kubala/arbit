@@ -16,7 +16,7 @@ import logging
 import time
 import os
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -306,6 +306,50 @@ class Bet365Detail(_Base):
         return bool(ev.markets)
 
 
+class Bet365HockeyDetail(_Base):
+    """Hokej: detail každého zápasu do max_hours – trh "3-Way" (riadny čas 1/X/2) a dvojtip, ktoré
+    vo výpise líg nie sú (tam je len Money Line s predĺžením). Bližšie zápasy sa obnovujú častejšie;
+    max. per_round requestov za kolo (spoločný limit Bet365 1 req/s)."""
+    name = "Bet365 hokej detail"
+    group = "bet365"
+
+    def __init__(self, api_key: str, max_hours: float = 32, per_round: int = 25,
+                 near_sec: int = 180, far_sec: int = 600):
+        super().__init__(api_key)
+        self.max_hours, self.per_round, self.near_sec, self.far_sec = max_hours, per_round, near_sec, far_sec
+        self.detail = Bet365Event(api_key, cache_sec=far_sec)
+        self._events: dict[str, Event] = {}
+
+    def fetch(self) -> list[Event]:
+        data = self._get(SPORT_PATH["ice-hockey"])
+        now = datetime.now(timezone.utc)
+        lim = now + timedelta(hours=self.max_hours) if self.max_hours else None
+        todo = []
+        for league in (data or {}).get("leagues", []):
+            for raw in league.get("events", []):
+                ev = self._event(raw, "icehockey", league.get("leagueName") or league.get("league", ""))
+                if ev and ev.start > now and (lim is None or ev.start <= lim) and raw.get("fi"):
+                    todo.append((ev.start, str(raw["fi"])))
+        todo.sort()
+        alive = {fi for _, fi in todo}
+        n = 0
+        for start, fi in todo:
+            refresh = self.near_sec if (start - now).total_seconds() < 3 * 3600 else self.far_sec
+            if self.detail.is_cached(fi, "icehockey", max_age=refresh):
+                continue
+            if n >= self.per_round:
+                break
+            ev = self.detail.get(fi, "icehockey", max_age=refresh)
+            n += 1
+            if ev:
+                self._events[fi] = ev
+            else:
+                self._events.pop(fi, None)
+        self._events = {k: v for k, v in self._events.items() if k in alive}
+        log.info("Bet365 hokej detail: %d zápasov (%d stiahnutých teraz)", len(self._events), n)
+        return list(self._events.values())
+
+
 class Bet365Event(_Base):
     """Čerstvý detail JEDNÉHO zápasu – PulseScore ho má obnovený pár minút, kým výpis ligy býva starý
     20–45 min. Používa sa na overenie surebetu pred odoslaním.
@@ -368,6 +412,25 @@ class Bet365Event(_Base):
                     price = _price(p)
                     if price:
                         ev.add_quote("h2h", side, q(price, p))
+        if ev.sport == "icehockey" and "3-Way" in mgs:
+            # "3-Way" riadok "Money Line" = výsledok po riadnom hrací čase (1 / Tie / 2), ako Tipsport h2h_regtime
+            ma = mgs["3-Way"].get("ma", [])
+            if len(ma) == 4:
+                labels = [p.get("NA") for p in ma[0].get("pa", [])]
+                if "Money Line" in labels:
+                    i = labels.index("Money Line")
+                    row = [col.get("pa", [])[i] if len(col.get("pa", [])) > i else {} for col in ma[1:]]
+                    prices = [_price(p) for p in row]
+                    if all(prices) and (ma[2].get("name") or "").lower() in ("tie", "draw"):
+                        for p, side, price in zip(row, ("home", "draw", "away"), prices):
+                            ev.add_quote("h2h_regtime", side, q(price, p))
+        if ev.sport == "icehockey" and "Double Chance" in mgs:
+            dcm = {"1X": "1X", "2X": "X2", "X2": "X2", "12": "12"}
+            pas = [p for m in mgs["Double Chance"].get("ma", []) for p in m.get("pa", [])]
+            got = {dcm[p.get("N2")]: p for p in pas if p.get("N2") in dcm and _price(p)}
+            if set(got) == {"1X", "X2", "12"}:
+                for side, p in got.items():
+                    ev.add_quote("dc", side, q(_price(p), p))
         if ev.sport == "icehockey" and "Game Lines" in mgs:
             cols = {m.get("name"): m.get("pa", []) for m in mgs["Game Lines"].get("ma", [])}
             ml = cols.get("Money Line", [])

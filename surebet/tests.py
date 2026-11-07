@@ -195,6 +195,22 @@ def run():
     assert fe.markets["h2h"]["away"][0].price == 1.71 and "totals_2.0" not in fe.markets
     assert fe.markets["totals_2.5"]["over"][0].price == 1.68
     assert fe.markets["ah_+1.5"]["home"][0].price == 1.41 and fe.markets["ah_+1.5"]["away"][0].price == 2.85
+    from .providers.bet365_pulsescore import Bet365Event
+    hv = Event(id="b365:1", sport="icehockey", league="", home="Vaxjo Lakers HC", away="Frolunda HC",
+               start=datetime(2026, 11, 10, 17, tzinfo=timezone.utc))
+    w3 = {"name": "3-Way", "ma": [
+        {"name": "", "pa": [{"NA": "Line"}, {"NA": "Money Line"}, {"NA": "Total"}]},
+        {"name": "Vaxjo Lakers HC", "pa": [{"ID": "1", "decimal": "1.65"}, {"ID": "2", "decimal": "2.60"},
+                                           {"ID": "3", "decimal": "2.2"}]},
+        {"name": "Tie", "pa": [{"ID": "4", "decimal": "7.0"}, {"ID": "5", "decimal": "4.00"}, {"ID": "6", "decimal": "5.5"}]},
+        {"name": "Frolunda HC", "pa": [{"ID": "7", "decimal": "2.85"}, {"ID": "8", "decimal": "2.15"},
+                                       {"ID": "9", "decimal": "2.15"}]}]}
+    dcm = {"name": "Double Chance", "ma": [{"name": "x", "pa": [
+        {"ID": "a", "N2": "12", "decimal": "1.20"}, {"ID": "b", "N2": "1X", "decimal": "1.65"},
+        {"ID": "c", "N2": "2X", "decimal": "1.45"}]}]}
+    assert Bet365Event._parse_other(hv, {"fi": "1", "tabs": [{"mg": [w3, dcm]}], "updatedAtUTC": 0})
+    assert [hv.markets["h2h_regtime"][k][0].price for k in ("home", "draw", "away")] == [2.6, 4.0, 2.15]
+    assert hv.markets["dc"]["X2"][0].price == 1.45 and hv.markets["dc"]["12"][0].price == 1.2
     print("Všetky testy prešli ✅")
 
 

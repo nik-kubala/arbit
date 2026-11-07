@@ -117,6 +117,10 @@ def build_providers(demo: bool):
         if "bet365" in config.PROVIDERS:
             providers.append(Throttled(Bet365Main(config.PULSESCORE_KEY, config.BET365_SPORTS),
                                        config.BET365_INTERVAL_SEC, "Bet365", group="bet365"))
+        if "bet365" in config.PROVIDERS and config.BET365_HOCKEY_DETAIL and "ice-hockey" in config.BET365_SPORTS:
+            from .providers.bet365_pulsescore import Bet365HockeyDetail
+            providers.append(Throttled(Bet365HockeyDetail(config.PULSESCORE_KEY, max_hours=config.MAX_HOURS_AHEAD),
+                                       60, "Bet365 hokej detail", group="bet365-hockey"))
         if "bet365detail" in config.PROVIDERS and config.BET365_DETAIL_LEAGUES:
             providers.append(Throttled(Bet365Detail(config.PULSESCORE_KEY, config.BET365_DETAIL_LEAGUES,
                                                     max_hours=config.MAX_HOURS_AHEAD),
