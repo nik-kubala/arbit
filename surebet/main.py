@@ -509,6 +509,26 @@ def _book_stats(events: list) -> dict:
     return out
 
 
+def _pair_stats(events: list, a: str = "TipsportCZ", b: str = "Bet365") -> dict:
+    """Diagnostika: koľko zápasov majú obe stávkovky (a, b) a na ktorých trhoch majú obe kurz (podľa športu)."""
+    out: dict[str, dict] = {}
+    for ev in events:
+        books = {q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs}
+        s = out.setdefault(ev.sport, {"events": 0, "both": 0, "markets": {}, "only_a": {}, "only_b": {}})
+        s["events"] += 1
+        if a not in books or b not in books:
+            continue
+        s["both"] += 1
+        for key, outs in ev.markets.items():
+            mk = key.split("_")[0] if key.startswith(("totals_", "ah_", "1h_")) else key
+            ha = any(q.bookmaker == a for qs in outs.values() for q in qs)
+            hb = any(q.bookmaker == b for qs in outs.values() for q in qs)
+            tgt = "markets" if ha and hb else "only_a" if ha else "only_b" if hb else None
+            if tgt:
+                s[tgt][mk] = s[tgt].get(mk, 0) + 1
+    return out
+
+
 def _is_silent(sb) -> bool:
     return bool(config.SILENT_BOOKS) and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in sb.legs)
 
@@ -698,6 +718,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "pulsescore_interval": config.PULSESCORE_INTERVAL_SEC,
                           "books_interval": config.PULSESCORE_BOOKS_INTERVAL_SEC},
             "books": _book_stats(events),
+            "pairs": _pair_stats(events) if not live else None,
         })
     except OSError:
         log.exception("Zápis stavu zlyhal")
