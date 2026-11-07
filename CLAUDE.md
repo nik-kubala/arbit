@@ -73,4 +73,4 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Po 403/429 karta stojí 30 min a jej strop klesne na 75 % (používateľ). Cielené „skúšanie, kedy zablokujú“ nerobiť.
 - **7. 11. 2026 18:20: Bet365 detail líg kratšie kolo** (používateľ: „aby to nebolo 7 min“) – pauza `BET365_DETAIL_INTERVAL_SEC=30`,
   ligy so zápasom do 12 h každé kolo (`BET365_DETAIL_HOT_HOURS`), ostatné raz za 10 min (`BET365_DETAIL_WARM_SEC`),
-  poradie od najbližšieho zápasu. Overovanie Bet365: najprv tipy do Telegramu, tiché (Pinnacle, Fortuna…) len zo zvyšku limitu.
+  poradie od najbližšieho zápasu, 2 ligy naraz (`BET365_DETAIL_WORKERS`, začiatky requestov stále max 1/s). Overovanie Bet365: najprv tipy do Telegramu, tiché (Pinnacle, Fortuna…) len zo zvyšku limitu.

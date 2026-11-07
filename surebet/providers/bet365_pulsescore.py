@@ -95,6 +95,8 @@ def _price(p: dict) -> float | None:
 
 
 class _Base:
+    n429 = 0                               # počet odpovedí 429 (limit) – diagnostika v logu
+
     def __init__(self, api_key: str):
         self.session = requests.Session()
         self.session.headers.update({"X-Secret": api_key, "Accept": "application/json"})
@@ -110,6 +112,7 @@ class _Base:
                 log.warning("Bet365 %s: %s", path, e)
                 return None
             if r.status_code == 429:      # limit – počkaj a skús znova
+                _Base.n429 += 1
                 continue
             if r.status_code != 200:
                 log.warning("Bet365 %s: %s %s", path, r.status_code, r.text[:200])
@@ -236,26 +239,45 @@ class Bet365Detail(_Base):
         skipped, t0 = 0, time.time()
         # najprv ligy, ktoré sme ešte nemali, potom podľa najbližšieho zápasu (čo sa hrá skôr, je čerstvejšie)
         order = sorted(self.leagues, key=lambda lg: (lg in self._fetched, self._next_start(lg, t0)))
-        for n_league, league in enumerate(order, 1):
-            if self._idle(league, time.time()):
-                skipped += 1
-                continue
+        todo = [lg for lg in order if not self._idle(lg, t0)]
+        skipped = len(order) - len(todo)
+
+        def one(league):
             data = self._get("/events", league=league)
-            if data is not None:       # pri chybe ostanú posledné známe dáta ligy
-                self._fetched[league] = time.time()
-                rows = data if isinstance(data, list) else data.get("events", [])
-                evs = []
-                for raw in rows:
-                    ev = self._event(raw, "soccer", league.split("||")[-1])
-                    if ev and self._parse_markets(ev, raw):
-                        evs.append(ev)
-                self._by_league[league] = evs
-            log.debug("Bet365 detail '%s': %d zápasov", league, len(self._by_league.get(league, [])))
-            if self.on_partial and n_league % 10 == 0:
-                self.on_partial(self._all())
+            if data is None:           # pri chybe ostanú posledné známe dáta ligy
+                return league, None
+            rows = data if isinstance(data, list) else data.get("events", [])
+            evs = []
+            for raw in rows:
+                ev = self._event(raw, "soccer", league.split("||")[-1])
+                if ev and self._parse_markets(ev, raw):
+                    evs.append(ev)
+            return league, evs
+
+        # Veľké odpovede (8–15 MB) sa sťahujú pár sekúnd – viac lig naraz, no začiatky requestov
+        # stále stráži spoločný RateLimiter (max PULSESCORE_RPS za sekundu), takže limit sa neprekročí.
+        workers = max(1, int(getattr(config, "BET365_DETAIL_WORKERS", 1)))
+        if workers == 1:
+            results = map(one, todo)
+            pool = None
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            pool = ThreadPoolExecutor(workers, thread_name_prefix="b365detail")
+            results = pool.map(one, todo)
+        try:
+            for n_league, (league, evs) in enumerate(results, 1):
+                if evs is not None:
+                    self._fetched[league] = time.time()
+                    self._by_league[league] = evs
+                log.debug("Bet365 detail '%s': %d zápasov", league, len(self._by_league.get(league, [])))
+                if self.on_partial and n_league % 10 == 0:
+                    self.on_partial(self._all())
+        finally:
+            if pool:
+                pool.shutdown(wait=True)
         self.last_round_sec = time.time() - t0
-        log.info("Bet365 detail: %d líg (%d vzdialených vynechaných), %d zápasov, kolo %.0f s",
-                 len(self.leagues), skipped, len(self._all()), self.last_round_sec)
+        log.info("Bet365 detail: %d líg (%d vzdialených vynechaných), %d zápasov, kolo %.0f s, 429 spolu: %d",
+                 len(self.leagues), skipped, len(self._all()), self.last_round_sec, _Base.n429)
         return self._all()
 
     @staticmethod
