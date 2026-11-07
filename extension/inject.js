@@ -132,7 +132,7 @@
   async function roundFortuna() {
     const B = "https://api.ifortuna.sk/offer", H = { headers: { Accept: "application/json" } };
     const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 12 * 3600e3;
-    if (due("fortuna-matches", 300000) || !fFx.length) {      // zoznam zápasov sa mení zriedka: raz za 5 min
+    if (due("fortuna-matches", 60000) || !fFx.length) {       // zoznam zápasov (bez kurzov): raz za minútu
       const fx = [];
       // futbal všetky strany (do 32 h), tenis a volejbal prvá strana; hokej je vypnutý
       for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 1], ["ufo:sprt:0m", 1]]) {
