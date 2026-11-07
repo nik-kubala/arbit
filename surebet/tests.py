@@ -270,6 +270,13 @@ def run():
     _fe = _F._parse(_fx, [{"marketTypeName": "Každý z tímov dá gól", "name": "Každý z tímov dá gól",
                            "outcomes": [{"name": "Áno", "odds": 1.59}, {"name": "Nie", "odds": 2.26}]}])
     assert _fe.markets["btts"]["yes"][0].price == 1.59 and _fe.markets["btts"]["no"][0].price == 2.26
+    from .providers.extension import parse_nike
+    _nk = parse_nike([{"ts": 1, "url": "x", "data": {"sportEvents": [{"sportEventId": 5, "sportId": "7", "isLive": False,
+        "participants": ["Fils A.", "Shelton B."], "expiration": "2099-11-08T12:00:00+01:00"}],
+        "markets": [{"marketId": 9, "name": "Víťaz zápasu"}],
+        "bets": [{"betId": 1, "marketId": 9, "sportEventId": 5, "selectionGrid": [[{"type": "selection", "name": "Fils A.", "odds": 1.8},
+                                                                                  {"type": "selection", "name": "Shelton B.", "odds": 2.0}]]}]}}])
+    assert _nk[0].sport == "tennis" and _nk[0].markets["h2h"]["away"][0].price == 2.0
     print("Všetky testy prešli ✅")
 
 

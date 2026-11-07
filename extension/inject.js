@@ -10,7 +10,7 @@
   const wanted = (u) => RULES.some((r) => r.test(u));
   // Orezanie odpovede na to, čo server porovnáva (menej dát na upload; server oreže ešte raz)
   const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
-  const NIKE_KEEP = new Set(["Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól"]);
+  const NIKE_KEEP = new Set(["Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu"]);
   const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu", "Každý z tímov dá gól"];
   const DOXX_SP = new Set([1, 4, 5, 23]);
   const CT_F = ["EventID", "EventName", "EventDate", "BetradarSportID", "EventChanceTypeID", "ChanceTypeID", "ChanceTypeName",
@@ -200,8 +200,8 @@
     const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 12 * 3600e3;
     if (due("fortuna-matches", 60000) || !fFx.length) {       // zoznam zápasov (bez kurzov): raz za minútu
       const fx = [];
-      // futbal všetky strany (do 32 h), tenis a volejbal prvá strana; hokej je vypnutý
-      for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 1], ["ufo:sprt:0m", 1]]) {
+      // futbal a tenis všetky strany (do 32 h), volejbal prvá strana; hokej je vypnutý
+      for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 5], ["ufo:sprt:0m", 1]]) {
         for (let page = 0; page < pages; page++) {
           const d = await getJ(`${B}/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`, H);
           if (!d) break;
@@ -231,13 +231,18 @@
   async function roundNike() {
     const days = [], mid = new Date(); mid.setHours(0, 0, 0, 0);
     for (let k = 0; k < 3; k++) { const d = new Date(mid.getTime() + k * 86400e3); if (d.getTime() <= Date.now() + CFG.hours * 3600e3) days.push(ymd(d)); }
-    if (due("nike-lists", listMs())) for (const day of days) {
-      let order = "";
-      for (let page = 0; page < 20; page++) {
-        const d = await getJ(`/api-gw/nikeone/v1/boxes/search/portal?date=${day}&limit=50&live=false&menu=%2Ffutbal&minutes&order=${order}&prematch=true&results=false`);
-        if (!d || !d.hasMoreBets || !d.maxBoxOrder || String(d.maxBoxOrder) === order) break;
-        order = String(d.maxBoxOrder);
-      }
+    if (due("nike-lists", listMs())) {
+      // každý deň a šport je samostatný "reťazec" strán (order) – idú súbežne, v rámci reťazca po rade
+      const chains = [];
+      for (const day of days) for (const menu of ["%2Ffutbal", "%2Ftenis"]) chains.push([day, menu]);
+      await pool(chains, async ([day, menu]) => {
+        let order = "";
+        for (let page = 0; page < 20; page++) {
+          const d = await getJ(`/api-gw/nikeone/v1/boxes/search/portal?date=${day}&limit=50&live=false&menu=${menu}&minutes&order=${order}&prematch=true&results=false`);
+          if (!d || !d.hasMoreBets || !d.maxBoxOrder || String(d.maxBoxOrder) === order) break;
+          order = String(d.maxBoxOrder);
+        }
+      }, K());
     }
       await details((id) => getJ(`/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=${encodeURIComponent(id)}`));
   }

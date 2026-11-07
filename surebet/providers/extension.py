@@ -81,7 +81,7 @@ def ws_sample(book: str, n: int = 200) -> list[dict]:
     return out
 
 
-_NIKE_KEEP = {"Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól"}
+_NIKE_KEEP = {"Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu"}
 _FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase",
                  "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Každý z tímov dá gól")
 
@@ -321,7 +321,7 @@ def parse_fortuna(caps: list[dict]) -> list[Event]:
 
 # ---------------------------------------------------------------------- Niké
 
-NIKE_SPORTS = {"1": "soccer"}
+NIKE_SPORTS = {"1": "soccer", "7": "tennis"}
 
 
 def parse_nike(caps: list[dict]) -> list[Event]:
@@ -356,13 +356,18 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                 start = datetime.fromisoformat(se["expiration"]).astimezone(timezone.utc)
             except ValueError:
                 continue
-            ev = evs[eid] = Event(id=f"nike:{eid}", sport="soccer", league=se.get("tournamentName") or "",
+            ev = evs[eid] = Event(id=f"nike:{eid}", sport=NIKE_SPORTS[str(se.get("sportId"))],
+                                  league=se.get("tournamentName") or "",
                                   home=home, away=away, start=start)
         cells = [x for row in b.get("selectionGrid") or [] for x in row
                  if x.get("type") == "selection" and x.get("enabled", True) and not x.get("locked")]
         sel = {(x.get("name") or "").strip(): x.get("odds") for x in cells}
         mname = markets.get(str(b.get("marketId")), b.get("header") or "")
         link = "https://www.nike.sk/tipovanie/futbal"
+        if ev.sport == "tennis":
+            if mname == "Víťaz zápasu" and len(sel) == 2:
+                _add(ev, "h2h", {"home": sel.get(home), "away": sel.get(away)}, "NikeSK", link, ts, {"home", "away"}, eid)
+            continue
         if mname == "Zápas":
             _add(ev, "h2h", {"home": sel.get(home), "draw": sel.get("remíza"), "away": sel.get(away)},
                  "NikeSK", link, ts, {"home", "draw", "away"}, eid)
