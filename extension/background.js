@@ -38,22 +38,33 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   }
 });
 
+let flushing = false;
 async function flush() {
-  if (!queue.length) return;
+  if (!queue.length || flushing) return;
   const { server, token } = await chrome.storage.local.get(["server", "token"]);
   if (!server || !token) return;
-  const items = queue.splice(0, 10);   // menšie dávky – detaily zápasov majú stovky kB
+  flushing = true;
+  // dávka do ~8 MB (DOXX zoznamy majú ~3,7 MB, limit servera 25 MB)
+  const parts = [], items = [];
+  let size = 0;
+  while (queue.length && items.length < 30) {
+    const txt = JSON.stringify(queue[0]);
+    if (items.length && size + txt.length > 8e6) break;
+    items.push(queue.shift()); parts.push(txt); size += txt.length;
+  }
   try {
     const r = await fetch(server.replace(/\/$/, "") + "/api/ingest", {
       method: "POST", headers: { "Content-Type": "application/json", "X-Ingest-Token": token },
-      body: JSON.stringify({ items }),
+      body: '{"items":[' + parts.join(",") + "]}",
     });
+    if (r.status === 413) throw Object.assign(new Error("HTTP 413 – príliš veľké, zahodené"), { drop: true });
     if (!r.ok) throw new Error("HTTP " + r.status);
     stats.sent += items.length; stats.last = Date.now(); stats.lastError = "";
   } catch (e) {
-    stats.errors += 1; stats.lastError = String(e);
-    queue = items.concat(queue).slice(-600);
+    stats.errors += 1; stats.lastError = String(e.message || e);
+    if (!e.drop) queue = items.concat(queue).slice(-600);   // výpadok servera (napr. aktualizácia) – skúsiť znova
   }
+  flushing = false;
   chrome.storage.local.set({ stats });
 }
 setInterval(flush, 1000);
