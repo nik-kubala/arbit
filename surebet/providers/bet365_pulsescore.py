@@ -305,6 +305,11 @@ class Bet365Detail(_Base):
                         if "," in hd:          # rozdelená (štvrtinová) čiara
                             continue
                         key = ah_key(hd)
+                        try:                   # riadok musí byť tá istá čiara z oboch strán (-1.5 / +1.5)
+                            if abs(float(hd) + float(str(ap.get("HD", "")).replace(",", "x"))) > 1e-9:
+                                continue
+                        except ValueError:
+                            continue
                         hpr, apr = _price(hp), _price(ap)
                         if key and hpr and apr:
                             ev.add_quote(key, "home", q(hpr, hp))

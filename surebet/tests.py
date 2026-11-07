@@ -215,6 +215,17 @@ def run():
     assert Bet365Event._parse_other(hv, {"fi": "1", "tabs": [{"mg": [w3, dcm]}], "updatedAtUTC": 0})
     assert [hv.markets["h2h_regtime"][k][0].price for k in ("home", "draw", "away")] == [2.6, 4.0, 2.15]
     assert hv.markets["dc"]["X2"][0].price == 1.45 and hv.markets["dc"]["12"][0].price == 1.2
+    from .providers.bet365_pulsescore import Bet365Detail
+    sv = Event(id="b365:2", sport="soccer", league="", home="Sri Lanka", away="Bhutan",
+               start=datetime(2026, 11, 8, 14, tzinfo=timezone.utc))
+    ahm = {"name": "Alternative Asian Handicap", "ma": [
+        {"name": "Sri Lanka", "pa": [{"ID": "1", "HD": "-1.5", "decimal": "2.20"}, {"ID": "2", "HD": "-1.0,-1.5", "decimal": "1.97"},
+                                      {"ID": "3", "HD": "-2.5", "decimal": "3.10"}]},
+        {"name": "Bhutan", "pa": [{"ID": "4", "HD": "+1.5", "decimal": "1.65"}, {"ID": "5", "HD": "+1.0,+1.5", "decimal": "1.82"},
+                                   {"ID": "6", "HD": "+3.5", "decimal": "1.30"}]}]}
+    Bet365Detail._parse_markets(sv, {"fi": "2", "tabs": [{"mg": [ahm]}], "updatedAtUTC": 0})
+    assert sv.markets["ah_-1.5"]["home"][0].price == 2.2 and sv.markets["ah_-1.5"]["away"][0].price == 1.65
+    assert "ah_-2.5" not in sv.markets, sv.markets.keys()      # -2.5 / +3.5 nie je tá istá čiara
     print("Všetky testy prešli ✅")
 
 

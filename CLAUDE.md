@@ -57,3 +57,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - Párovanie: predvýber podľa začiatkov slov (`_prefixes` v matcher.py) – bez neho sken so 7 zdrojmi trval 20 s.
 - **7. 11. 2026 09:19: hokej úplne vypnutý** (`OFF_SPORTS=ice-hockey` predvolené v config.py) – nesťahuje sa, neporovnáva,
   nechodí do Telegramu (ani z rozšírenia). Zapnúť späť: v .env `OFF_SPORTS=` (prázdne) – len na žiadosť používateľa.
+- **Nevolať `/api/debug-ps` opakovane** – pri plnom limite Bet365 PulseScore po opakovaných 429 pozastaví kľúč (~1 min)
+  a scanner vtedy nedostáva dáta (7. 11. sa to stalo). Najviac 1 pokus, inak počkať.
