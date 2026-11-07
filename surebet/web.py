@@ -371,6 +371,16 @@ def create_app() -> Flask:
         from .providers.extension import pending_verify
         return jsonify(pending_verify())
 
+    @app.post("/api/ingest-verify-test")
+    def ingest_verify_test():
+        """Test overenia z panelu: požiada rozšírenie o zápas Tipsportu (mid) a vráti, či prišiel."""
+        from .providers.extension import request_verify
+        mid = str((request.get_json(silent=True) or {}).get("mid", ""))
+        if not mid.isdigit():
+            return jsonify(error="mid?"), 400
+        request_verify("tipsport", mid)
+        return jsonify(ok=True)
+
     @app.get("/api/ingest-wanted")
     def ingest_wanted():
         """Pre rozšírenie: ku ktorým zápasom stiahnuť detail (spoločné s Tipsportom/Bet365)."""
