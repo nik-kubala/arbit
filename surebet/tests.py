@@ -18,12 +18,16 @@ def run():
     assert s == [59, 41], s
     for pr in ([2.05, 2.0], [1.91, 2.25], [3.75, 1.39], [2.9, 3.6, 3.1], [1.5, 5.2, 9.0]):   # súčet vždy 100
         p, s = calc_stakes(pr, 100, round_to=1)
-        assert sum(s) == 100 and all(x == int(x) for x in s) and min(a * b for a, b in zip(s, pr)) >= 100, (pr, s)
+        assert abs(sum(s) - 100) < 1e-9 and all(abs(x * 10 - round(x * 10)) < 1e-9 for x in s) \
+            and min(a * b for a, b in zip(s, pr)) >= 100, (pr, s)
     p, s = calc_stakes([1.67, 2.625], 200, round_to=5)          # na 5 €: vždy zaokrúhlené, ak zisk ostane ≥ 0
-    assert all(x % 5 == 0 for x in s) and min(a * b for a, b in zip(s, [1.67, 2.625])) >= sum(s), s
+    assert all(x % 2.5 == 0 for x in s) and min(a * b for a, b in zip(s, [1.67, 2.625])) >= sum(s), s
     # Malý zisk: zaokrúhlenie nesmie zmazať garantovaný zisk (inak ostanú centy)
     p, s = calc_stakes([2.03, 1.99], 100, round_to=1)
     assert min(a * b for a, b in zip(s, [2.03, 1.99])) > sum(s), s
+    # 1 % s nerovnakými kurzami: celé eurá by dali len +0,10 € -> po 0,10 € (Poľsko – V. Británia, 7. 11.)
+    p, s = calc_stakes([4.53, 1.3], 100, round_to=1)
+    assert sum(s) == 100 and min(a * b for a, b in zip(s, [4.53, 1.3])) - 100 >= 0.5 * p, (p, s)
     # Žiadna arbitráž
     p, _ = calc_stakes([1.9, 1.9], 100)
     assert p < 0

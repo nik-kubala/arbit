@@ -49,21 +49,27 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
     profit_pct = (1 / inv_sum - 1) * 100
     exact = [total_stake * (1 / p) / inv_sum for p in prices]
     stakes = exact
-    if round_to and all(s >= round_to for s in exact):
-        def sure(c):
-            return min(x * p for x, p in zip(c, prices)) - sum(c)
-        # Celé eurá so súčtom presne total_stake: každý vklad nahor alebo nadol (61 + 39 alebo 60 + 40;
-        # pri 3 stávkach 3 možnosti), vyber kombináciu s najväčším istým ziskom. Ak žiadna nedá zisk ≥ 0
-        # (veľmi malý surebet), vezmi najlepšiu bez ohľadu na súčet; ak ani tá, ostanú centy.
-        import itertools
-        cands = [[(math.floor(s / round_to) + u) * round_to for s, u in zip(exact, ups)]
+    gain = total_stake * profit_pct / 100        # zisk s presnými vkladmi (v €)
+
+    def sure(c):
+        return min(x * p for x, p in zip(c, prices)) - sum(c)
+    # Celé eurá so súčtom presne total_stake: každý vklad nahor alebo nadol (61 + 39 alebo 60 + 40;
+    # pri 3 stávkach 3 možnosti), vyber kombináciu s najväčším istým ziskom. Keď celé eurá zoberú
+    # viac ako polovicu zisku (malý surebet s nerovnakými kurzami: 1 % -> +0,10 €), skús 0,50 € a 0,10 €;
+    # ak ani to nevyjde, ostanú centy.
+    import itertools
+    for step in ((round_to, round_to / 2, round_to / 10) if round_to else ()):
+        if not all(x >= step for x in exact):
+            continue
+        cands = [[round((math.floor(x / step + 1e-9) + u) * step, 2) for x, u in zip(exact, ups)]
                  for ups in itertools.product((0, 1), repeat=len(exact))]
-        exact_sum = [c for c in cands if abs(sum(c) - total_stake) < 1e-9]
-        best = max(exact_sum or cands, key=sure)
-        if sure(best) < 0 and exact_sum:
-            best = max(cands, key=sure)
-        if sure(best) >= 0:
+        exact_sum = [c for c in cands if abs(sum(c) - total_stake) < 1e-6]
+        if not exact_sum:
+            continue
+        best = max(exact_sum, key=sure)
+        if sure(best) >= 0 and sure(best) >= 0.5 * gain - 1e-9:
             stakes = best
+            break
     return profit_pct, [round(s, 2) for s in stakes]
 
 
