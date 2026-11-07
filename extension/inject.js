@@ -143,7 +143,8 @@
     const now = Date.now();
     const todo = WANTED.map((id, i) => [id, now - (lastDetail[id] || 0), i])
       .filter(([, age, i]) => age > (i < 60 ? 30000 : 60000))
-      .sort((a, b) => b[1] - a[1]).slice(0, 60);
+      // najprv prvých 60 zo zoznamu (blízko surebetu / najbližšie zápasy), až potom ostatné; v rámci skupiny najstaršie
+      .sort((a, b) => ((a[2] < 60 ? 0 : 1) - (b[2] < 60 ? 0 : 1)) || (b[1] - a[1])).slice(0, 60);
     todo.forEach(([id]) => { lastDetail[id] = Date.now(); });
     await pool(todo.map(([id]) => id), fetchOne, K());
     return todo.length;
