@@ -28,7 +28,7 @@
       if (/doxxbet\.sk\/offer\/GetOffer/.test(url) && d && d.EventChanceTypes) {
         const detail = d.Event && typeof d.Event === "object";
         let cts = Array.isArray(d.EventChanceTypes) ? d.EventChanceTypes : Object.values(d.EventChanceTypes);
-        cts = cts.filter((c) => detail ? (c.ChanceTypeName === "Výsledok" || c.ChanceTypeID === "uf:16" || c.ChanceTypeID === "uf:18")
+        cts = cts.filter((c) => detail ? (c.ChanceTypeName === "Výsledok" || ["uf:16", "uf:18", "uf:29", "uf:68"].includes(c.ChanceTypeID))
           : (DOXX_SP.has(c.BetradarSportID) && c.ChanceTypeName === "Výsledok")).map((c) => pick(c, CT_F));
         const ids = new Set(cts.map((c) => c.EventChanceTypeID));
         const odds = (Array.isArray(d.Odds) ? d.Odds : Object.values(d.Odds || {})).filter((o) => o && ids.has(o.EventChanceTypeID)).map((o) => pick(o, OD_F));

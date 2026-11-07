@@ -118,7 +118,7 @@ def _trim(url: str, data):
             cts = data.get("EventChanceTypes") or {}
             cts = cts if isinstance(cts, dict) else {str(i): c for i, c in enumerate(cts)}
             keep = {k: c for k, c in cts.items()
-                    if c.get("ChanceTypeName") == "Výsledok" or c.get("ChanceTypeID") in ("uf:16", "uf:18")}
+                    if c.get("ChanceTypeName") == "Výsledok" or c.get("ChanceTypeID") in ("uf:16", "uf:18", "uf:29", "uf:68")}
             ids = {c.get("EventChanceTypeID") for c in keep.values()}
             odds = data.get("Odds") or []
             odds = list(odds.values()) if isinstance(odds, dict) else odds
@@ -466,6 +466,15 @@ def parse_doxx(caps: list[dict]) -> list[Event]:
                 ev.markets.pop(key, None)
                 _add(ev, key, {"over": tips.get("1"), "under": tips.get("2")}, "DOXXbet", link, ts,
                      {"over", "under"}, str(ev.id[5:]))
+            elif cid == "uf:68" and line is not None and (key := totals_key(line)):      # 1. polčas góly
+                key = "1h_" + key
+                ev.markets.pop(key, None)
+                _add(ev, key, {"over": tips.get("1"), "under": tips.get("2")}, "DOXXbet", link, ts,
+                     {"over", "under"}, str(ev.id[5:]))
+            elif cid == "uf:29":                                                          # oba tímy dajú gól
+                ev.markets.pop("btts", None)
+                _add(ev, "btts", {"yes": tips.get("1"), "no": tips.get("2")}, "DOXXbet", link, ts,
+                     {"yes", "no"}, str(ev.id[5:]))
             elif cid == "uf:16" and line is not None and (key := ah_key(line)):
                 ev.markets.pop(key, None)
                 _add(ev, key, {"home": tips.get("1"), "away": tips.get("2")}, "DOXXbet", link, ts,

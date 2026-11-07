@@ -570,10 +570,14 @@ def _ext_check(events: list) -> dict:
         for key, outs in ev.markets.items():
             mk = key.split("_")[0] if key.startswith(("totals_", "ah_", "1h_")) else key
             for o, qs in outs.items():
-                pin = [q.price for q in qs if q.bookmaker.startswith("Pinnacle")]
+                pin = [q.price for q in qs if q.bookmaker.startswith("Pinnacle")] or \
+                      [q.price for q in qs if q.bookmaker == "TipsportCZ"]        # btts / 1. polčas Pinnacle nemá
                 if not pin:
                     continue
+                ref_tip = not any(q.bookmaker.startswith("Pinnacle") for q in qs)
                 for q in qs:
+                    if ref_tip and q.bookmaker == "TipsportCZ":
+                        continue
                     if q.bookmaker in ("FortunaSK", "NikeSK", "DOXXbet", "TipsportCZ", "Bet365"):
                         r = q.price / pin[0]
                         s_ = out.setdefault(q.bookmaker, {}).setdefault(mk, {"n": 0, "bad": 0, "ratios": [], "ex": []})
