@@ -156,9 +156,11 @@
   window.addEventListener("message", (e) => { if (e.source === window && e.data && e.data.__surebetTick) wake(); });
   const sleep = (ms) => new Promise((r) => { waiters.push([Date.now() + ms, r]); setTimeout(wake, ms); });
   let last = 0;
+  // DOXXbet blokoval pri 5/s; strop 3/s, po prvom zablokovaní natrvalo (do obnovenia karty) späť na 1,5/s
+  let doxxCap = 3;
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
-    const w = 1100 / Math.min(site === "doxxbet" ? 1.5 : 5, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
+    const w = 1100 / Math.min(site === "doxxbet" ? doxxCap : 5, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
     if (w > 0) await sleep(w);
     last = Date.now();
   }));
@@ -170,6 +172,7 @@
     const r = await window.fetch(url, init);
     if (r.status === 403 || r.status === 429) {
       blockedUntil = Date.now() + 30 * 60000;
+      doxxCap = 1.5;
       window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
       return null;
     }
