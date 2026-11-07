@@ -68,4 +68,4 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   tip ide von len ak s čerstvým kurzom platí (poznámka ✅ v správe). Bez odpovede do 8 s ide tip s ⚠️. Tipsport
   sa NEzbiera celý (používateľ tam podáva tikety – riziko účtu), len 1 zápas na tip.
   Navyše: čerstvé dáta z tipsport.sk (≤ 45 s) nahrádzajú kurzy TipsportCZ z PulseScore už pri hľadaní surebetov
-  (`_tipsport_overlay`) a pri „takmer surebetoch“ s Tipsportom sa zápas dotiahne vopred (`_tipsport_near`, max. 15/min).
+  (`_tipsport_overlay`) a pri „takmer surebetoch“ s Tipsportom sa zápas dotiahne vopred (`_tipsport_near`, max. `TIPSPORT_NEAR_PER_MIN`=6/min – používateľ na Tipsporte podáva tikety, nezvyšovať bez súhlasu).

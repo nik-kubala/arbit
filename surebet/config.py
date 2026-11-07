@@ -55,6 +55,8 @@ EXTENSION_BOOKS = _list("EXTENSION_BOOKS", "fortuna,nike,doxxbet")   # z Chrome 
 # Ak rozšírenie do TIPSPORT_WEB_WAIT s neodpovie (Chrome zavretý), tip ide ako doteraz s poznámkou.
 TIPSPORT_WEB_VERIFY = os.getenv("TIPSPORT_WEB_VERIFY", "1") == "1"
 TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "8"))
+# „takmer surebety“ s Tipsportom dotiahnuť z tipsport.sk vopred – max. toľko zápasov za minútu (účet používateľa!)
+TIPSPORT_NEAR_PER_MIN = int(os.getenv("TIPSPORT_NEAR_PER_MIN", "6"))
 INGEST_MAX_AGE_MIN = float(os.getenv("INGEST_MAX_AGE_MIN", "10"))     # staršie zachytené kurzy ignorovať
 FORTUNA_INTERVAL_SEC = int(os.getenv("FORTUNA_INTERVAL_SEC", "5"))   # pauza medzi kolami Fortuny
 FORTUNA_DETAIL_MAX = int(os.getenv("FORTUNA_DETAIL_MAX", "40"))    # všetky trhy: max. zápasov za kolo

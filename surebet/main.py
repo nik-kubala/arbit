@@ -732,12 +732,12 @@ def _tipsport_overlay(events: list) -> None:
 
 def _tipsport_near(near: list) -> None:
     """Takmer surebety (do BET365_VERIFY_NEAR) s Tipsportom: požiadať rozšírenie o čerstvý zápas z tipsport.sk
-    – ak sa kurz pohol, surebet sa nájde hneď a nie až o 1–2 min z PulseScore. Max. 15 zápasov za minútu."""
+    – ak sa kurz pohol, surebet sa nájde hneď a nie až o 1–2 min z PulseScore. Max. TIPSPORT_NEAR_PER_MIN za minútu."""
     from .providers import extension as ext
     now = time.time()
     _TS_NEAR[:] = [t for t in _TS_NEAR if now - t < 60]
     for sb in sorted(near, key=lambda x: -x.profit_pct):
-        if len(_TS_NEAR) >= 15:
+        if len(_TS_NEAR) >= config.TIPSPORT_NEAR_PER_MIN:
             break
         mid = next((_ts_mid(l.link) for l in sb.legs if l.bookmaker == "TipsportCZ"), None)
         if not mid or now - _TS_PEND.get(mid, 0) < 30:
