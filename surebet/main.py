@@ -589,6 +589,19 @@ def _ext_check(events: list) -> dict:
     return out
 
 
+def _closeness(ev) -> float:
+    """Najlepší možný zisk v % na trhoch zápasu (najlepšie kurzy zo všetkých stávkoviek) – čím bližšie
+    k nule alebo nad nulou, tým skôr sa oplatí obnoviť detail."""
+    from .arbitrage import _quick_profit, required_outcomes
+    best = -100.0
+    for key, outs in ev.markets.items():
+        need = required_outcomes(key, outs)
+        if not need or any(not outs.get(o) for o in need):
+            continue
+        best = max(best, _quick_profit([max(q.price for q in outs[o]) for o in need]))
+    return best
+
+
 _WANTED_AT = [0.0]
 
 
@@ -612,10 +625,11 @@ def _ext_wanted(events: list) -> None:
                     elif q.bookmaker in bookmap and q.ref:
                         refs[bookmap[q.bookmaker]] = str(q.ref)
         if main and refs:
-            rows.append((ev.start, refs))
-    rows.sort(key=lambda x: x[0])
+            rows.append((-_closeness(ev), ev.start, refs))
+    # najprv zápasy blízko surebetu (najlepšie kurzy dávajú zisk nad -3 %), potom podľa začiatku
+    rows.sort(key=lambda x: (0 if x[0] < 3 else 1, x[0] if x[0] < 3 else 0, x[1]))
     want: dict[str, list] = {b: [] for b in bookmap.values()}
-    for start, refs in rows:
+    for _, start, refs in rows:
         for b, r in refs.items():
             if len(want[b]) < 300 and r not in want[b]:
                 want[b].append(r)
