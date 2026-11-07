@@ -407,13 +407,15 @@ def create_app() -> Flask:
                     for mg in o["mg"]:
                         cols = [m.get("name") for m in mg.get("ma", [])][:6]
                         markets[f"{mg.get('name')} | {cols}"] += 1
+                        if mg.get("name") == request.args.get("mg") and len(samples) < 2:
+                            samples.append(mg)
                 for v in o.values():
                     walk(v, depth + 1)
             elif isinstance(o, list):
                 for v in o:
                     walk(v, depth + 1)
         walk(data)
-        return jsonify(markets=markets.most_common(80), events=events[:400], n_events=len(events),
+        return jsonify(markets=markets.most_common(80), events=events[:400], n_events=len(events), samples=samples,
                        top=list(data.keys())[:20] if isinstance(data, dict) else None)
 
     @app.get("/api/ingest-ws")
