@@ -111,20 +111,37 @@ def status() -> dict:
     return out
 
 
+_PARSED: dict[str, tuple[float, dict]] = {}     # súbor -> (mtime, obsah) – nečítať znova nezmenené súbory
+
+
 def _load(book: str, max_age: float) -> list[dict]:
     out, now = [], time.time()
     for f in sorted((ROOT / book).glob("*.json"), key=lambda p: p.stat().st_mtime):
-        age = now - f.stat().st_mtime
+        mt = f.stat().st_mtime
+        age = now - mt
         if age > max_age * 3:
             f.unlink(missing_ok=True)          # upratovanie
+            _PARSED.pop(str(f), None)
             continue
         if age > max_age:
             continue
+        hit = _PARSED.get(str(f))
+        if hit and hit[0] == mt:
+            out.append(hit[1])
+            continue
         try:
-            out.append(json.loads(f.read_text(encoding="utf-8")))
+            data = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            pass
+            continue
+        _PARSED[str(f)] = (mt, data)
+        out.append(data)
     return out
+
+
+def _signature(book: str, max_age: float) -> tuple:
+    now = time.time()
+    return tuple(sorted((f.name, f.stat().st_mtime) for f in (ROOT / book).glob("*.json")
+                        if now - f.stat().st_mtime <= max_age))
 
 
 class ExtensionFeed:
@@ -135,7 +152,14 @@ class ExtensionFeed:
         self.name = BOOKS[book] + " (rozšírenie)"
         self.group = f"ext-{book}"
 
+    _sig = None
+    _events: list = []
+
     def fetch(self) -> list[Event]:
+        # nič nové od rozšírenia -> vrátiť TEN ISTÝ zoznam (scanner potom nespúšťa zbytočný sken)
+        sig = _signature(self.book, self.max_age)
+        if sig == self._sig:
+            return self._events
         caps = _load(self.book, self.max_age)
         parse = {"fortuna": parse_fortuna, "nike": parse_nike, "doxxbet": parse_doxx}[self.book]
         try:
@@ -147,6 +171,7 @@ class ExtensionFeed:
         lim = now + timedelta(hours=self.max_hours) if self.max_hours else None
         events = [e for e in events if e.start > now and (lim is None or e.start <= lim)]
         log.info("%s: %d zápasov z %d zachytených odpovedí", self.name, len(events), len(caps))
+        self._sig, self._events = sig, events
         return events
 
 
