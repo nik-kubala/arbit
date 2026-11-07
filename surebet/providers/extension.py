@@ -27,12 +27,13 @@ from ..models import Event, Quote
 log = logging.getLogger(__name__)
 ROOT = Path("ingest")
 MAX_BYTES = 6_000_000
-BOOKS = {"fortuna": "FortunaSK", "nike": "NikeSK", "doxxbet": "DOXXbet"}
+BOOKS = {"fortuna": "FortunaSK", "nike": "NikeSK", "doxxbet": "DOXXbet", "tipsport": "TipsportSK"}
 URL_RULES = {
     "fortuna": re.compile(r"ifortuna\.sk/offer/(structure/api/v1_0/(sport|tournament)/[^?]*/matches|"
                           r"markets/api/v1_0/(fixtures/markets/overview|fixture/[^/?]+/markets))"),
     "nike": re.compile(r"nike\.sk/api-gw/nikeone/v1/(boxes/|init-data/)"),
     "doxxbet": re.compile(r"doxxbet\.sk/offer/(GetOfferList|GetOfferListByEvents|GetOfferEventDetail|GetTopBetting)"),
+    "tipsport": re.compile(r"tipsport\.sk/rest/offer/v3/matches/\d+"),     # len overenie tipov pred odoslaním
 }
 _SKIP_Q = re.compile(r"([?&](ts|_|nocache|t)=[^&]*)")
 
@@ -43,7 +44,7 @@ def book_of(url: str) -> str | None:
 
 WS_ROOT = ROOT / "ws"
 WS_MAX_DIR = 200_000_000                     # max. 200 MB živých správ na stávkovku (najstaršie sa mažú)
-_WS_BOOK = {"nike.sk": "nike", "doxxbet.sk": "doxxbet", "ifortuna.sk": "fortuna"}
+_WS_BOOK = {"nike.sk": "nike", "doxxbet.sk": "doxxbet", "ifortuna.sk": "fortuna", "tipsport.sk": "tipsport"}
 
 
 def save_ws(item: dict) -> int:
@@ -93,6 +94,12 @@ def _trim(url: str, data):
             return {"sportEvents": data.get("sportEvents"),
                     "markets": [m for m in data.get("markets") or [] if str(m.get("marketId")) in keep],
                     "bets": [b for b in data.get("bets") or [] if str(b.get("marketId")) in keep]}
+        if "tipsport.sk/rest/offer/v3/matches/" in url and isinstance(data, dict) and isinstance(data.get("match"), dict):
+            m = data["match"]
+            keep = ("Výsledok zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase",
+                    "Každý tím dá v zápase")
+            return {"match": {"id": m.get("id"), "nameFull": m.get("nameFull"), "dateClosed": m.get("dateClosed"),
+                              "eventTables": [t for t in m.get("eventTables") or [] if (t.get("name") or "").strip() in keep]}}
         if "nikeone/v1/boxes/search" in url and isinstance(data, dict):
             keep = {str(m.get("marketId")) for m in data.get("markets") or [] if (m.get("name") or "").strip() in _NIKE_KEEP}
             return {"sportEvents": data.get("sportEvents"), "hasMoreBets": data.get("hasMoreBets"),
@@ -156,6 +163,10 @@ def save_capture(item: dict) -> bool:
     tmp = d / f".{key}.tmp"
     tmp.write_text(raw, encoding="utf-8")
     tmp.replace(d / f"{key}.json")
+    if book == "tipsport":                       # pre overenie: posledný stav zápasu pod jeho ID
+        m = re.search(r"/matches/(\d+)", url)
+        if m:
+            (d / f"m{m.group(1)}.json").write_text(raw, encoding="utf-8")
     return True
 
 
@@ -477,3 +488,97 @@ def _doxx_main(ev: Event, sport: str, tips: dict, ts: float, link: str) -> None:
     else:
         ev.markets.pop("h2h", None)
         _add(ev, "h2h", {"home": tips.get("1"), "away": tips.get("2")}, "DOXXbet", link, ts, {"home", "away"}, ref)
+
+
+# ---------------------------------------------------------------------- Tipsport: overenie pred odoslaním
+
+VERIFY_FILE = ROOT / "verify.json"
+
+
+def request_verify(book: str, mid: str) -> None:
+    """Scanner žiada rozšírenie: stiahni teraz tento zápas (1 požiadavka)."""
+    ROOT.mkdir(exist_ok=True)
+    try:
+        cur = json.loads(VERIFY_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cur = {}
+    now = time.time()
+    cur = {b: {k: t for k, t in v.items() if now - t < 60} for b, v in cur.items()}
+    cur.setdefault(book, {})[str(mid)] = now
+    tmp = ROOT / ".verify.tmp"
+    tmp.write_text(json.dumps(cur), encoding="utf-8")
+    tmp.replace(VERIFY_FILE)
+
+
+def pending_verify(max_age: float = 20) -> dict:
+    try:
+        cur = json.loads(VERIFY_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    now = time.time()
+    return {b: [[k, t] for k, t in v.items() if now - t < max_age] for b, v in cur.items()}
+
+
+def tipsport_fresh(mid: str, since: float):
+    """(data, čas prijatia) zápasu z tipsport.sk, ak prišiel po `since`, inak None."""
+    f = ROOT / "tipsport" / f"m{mid}.json"
+    try:
+        if f.stat().st_mtime < since:
+            return None
+        j = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return (j.get("data"), j.get("ts", 0)) if j.get("ts", 0) >= since else None
+
+
+def tipsport_markets(data: dict) -> tuple[str, str, dict]:
+    """REST tipsport.sk (/rest/offer/v3/matches/ID) -> (domáci, hostia, {trh: {výsledok: kurz}})
+    v rovnakých kľúčoch ako zvyšok scannera (h2h, dc, totals_2.5, 1h_totals_1.5, ah_-1.5, btts)."""
+    m = (data or {}).get("match") or {}
+    name = m.get("nameFull") or m.get("nameAbbr") or ""
+    home, _, away = name.partition(" - ")
+    out: dict[str, dict] = {}
+
+    def put(key, o, cell):
+        if key and cell.get("active", True) and cell.get("odd"):
+            out.setdefault(key, {})[o] = float(cell["odd"])
+    for t in m.get("eventTables") or []:
+        tname = (t.get("name") or "").strip()
+        cells = [(b, c) for b in t.get("boxes") or [] for c in b.get("cells") or []]
+        if tname == "Výsledok zápasu":
+            for _, c in cells:
+                o = {"1": "home", "0": "draw", "2": "away"}.get(str(c.get("oppNumber")))
+                d = {"10": "1X", "12": "12", "02": "X2"}.get(str(c.get("oppNumber")))
+                if o:
+                    put("h2h", o, c)
+                if d:
+                    put("dc", d, c)
+        elif tname in ("Počet gólov v zápase", "Počet gólov v 1. polčase"):
+            for _, c in cells:
+                n = (c.get("name") or "").strip()
+                if "(" in n:                      # štvrtinové čiary "0.75 (0.5, 1.0)"
+                    continue
+                key = totals_key(_num(n))
+                if key and tname != "Počet gólov v zápase":
+                    key = "1h_" + key
+                if n.startswith("Viac ako"):
+                    put(key, "over", c)
+                elif n.startswith("Menej ako"):
+                    put(key, "under", c)
+        elif tname == "Handicap v zápase":
+            for b in t.get("boxes") or []:
+                cs = b.get("cells") or []
+                if len(cs) != 2:
+                    continue
+                hl = _num(cs[0].get("name") or "")
+                al = _num(cs[1].get("name") or "")
+                if hl is None or al is None or abs(hl + al) > 1e-9 or "(" in (cs[0].get("name") or ""):
+                    continue
+                key = ah_key(hl)
+                put(key, "home", cs[0])
+                put(key, "away", cs[1])
+        elif tname == "Každý tím dá v zápase":
+            for b, c in cells:
+                if (b.get("name") or "").strip() == "1 a viac gólov":
+                    put("btts", {"Áno": "yes", "Nie": "no"}.get((c.get("name") or "").strip()), c)
+    return home.strip(), away.strip(), out

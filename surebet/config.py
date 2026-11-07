@@ -51,6 +51,10 @@ PULSESCORE_DETAIL_LEAGUES = _list("PULSESCORE_DETAIL_LEAGUES",
 ODDSPAPI_INTERVAL_SEC = int(os.getenv("ODDSPAPI_INTERVAL_SEC", "3600"))     # 60 min
 PULSESCORE_INTERVAL_SEC = int(os.getenv("PULSESCORE_INTERVAL_SEC", "10800"))  # 3 h
 EXTENSION_BOOKS = _list("EXTENSION_BOOKS", "fortuna,nike,doxxbet")   # z Chrome rozšírenia
+# Pred odoslaním tipu s Tipsportom stiahne rozšírenie zápas priamo z tipsport.sk a tip ide von len ak platí.
+# Ak rozšírenie do TIPSPORT_WEB_WAIT s neodpovie (Chrome zavretý), tip ide ako doteraz s poznámkou.
+TIPSPORT_WEB_VERIFY = os.getenv("TIPSPORT_WEB_VERIFY", "1") == "1"
+TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "8"))
 INGEST_MAX_AGE_MIN = float(os.getenv("INGEST_MAX_AGE_MIN", "10"))     # staršie zachytené kurzy ignorovať
 FORTUNA_INTERVAL_SEC = int(os.getenv("FORTUNA_INTERVAL_SEC", "5"))   # pauza medzi kolami Fortuny
 FORTUNA_DETAIL_MAX = int(os.getenv("FORTUNA_DETAIL_MAX", "40"))    # všetky trhy: max. zápasov za kolo

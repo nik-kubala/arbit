@@ -162,7 +162,7 @@ def create_app() -> Flask:
     def guard():
         if request.path in ("/login",):
             return None
-        if request.path in ("/api/ingest", "/api/ingest-wanted"):   # Chrome rozšírenie: token, nie prihlásenie
+        if request.path in ("/api/ingest", "/api/ingest-wanted", "/api/ingest-verify"):   # rozšírenie: token
             tok = envfile.read().get("INGEST_TOKEN", "")
             if not tok or not hmac.compare_digest(request.headers.get("X-Ingest-Token", ""), tok):
                 return jsonify(error="Zlý token"), 403
@@ -364,6 +364,12 @@ def create_app() -> Flask:
         for b in _RECV:
             _RECV[b] = [t for t in _RECV[b] if now - t < 60]
         return jsonify(ok=True, saved=saved)
+
+    @app.get("/api/ingest-verify")
+    def ingest_verify():
+        """Pre rozšírenie: zápasy, ktoré treba hneď overiť pred odoslaním tipu (Tipsport)."""
+        from .providers.extension import pending_verify
+        return jsonify(pending_verify())
 
     @app.get("/api/ingest-wanted")
     def ingest_wanted():

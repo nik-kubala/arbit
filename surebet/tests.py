@@ -249,6 +249,21 @@ def run():
     dv = parse_doxx([{"url": "a", "data": lst, "ts": 1}, {"url": "b", "data": det, "ts": 2}])[0]
     assert dv.markets["h2h"]["away"][0].price == 1.85 and dv.markets["totals_2.5"]["over"][0].price == 1.83
     assert dv.markets["ah_+0.5"]["home"][0].price == 1.85 and "ah_+1" not in dv.markets and dv.markets["h2h"]["home"][0].ref == "9"
+    from .providers.extension import tipsport_markets
+    tsd = {"match": {"nameFull": "Viettel FC - Thanh Hoa", "eventTables": [
+        {"name": "Výsledok zápasu", "boxes": [{"cells": [{"name": "Viettel FC", "odd": 1.93, "oppNumber": "1", "active": True},
+                                                          {"name": "Remíza", "odd": 3.25, "oppNumber": "0", "active": True},
+                                                          {"name": "Thanh Hoa", "odd": 3.87, "oppNumber": "2", "active": True}]},
+                                              {"cells": [{"name": "Neprehra Thanh Hoa", "odd": 1.76, "oppNumber": "02", "active": True}]}]},
+        {"name": "Počet gólov v zápase", "boxes": [{"cells": [{"name": "Menej ako 2.5", "odd": 1.74, "oppNumber": "1010"},
+                                                               {"name": "Viac ako 2.5", "odd": 1.98, "oppNumber": "1210"}]},
+                                                    {"cells": [{"name": "Menej ako 0.75 (0.5, 1.0)", "odd": 2.2}, {"name": "Viac ako 0.75 (0.5, 1.0)", "odd": 1.5}]}]},
+        {"name": "Handicap v zápase", "boxes": [{"cells": [{"name": "Viettel FC -1.5", "odd": 2.9}, {"name": "Thanh Hoa +1.5", "odd": 1.38}]}]},
+        {"name": "Každý tím dá v zápase", "boxes": [{"name": "1 a viac gólov", "cells": [{"name": "Áno", "odd": 1.79}, {"name": "Nie", "odd": 1.92}]}]}]}}
+    th, ta, tm = tipsport_markets(tsd)
+    assert (th, ta) == ("Viettel FC", "Thanh Hoa") and tm["h2h"]["home"] == 1.93 and tm["dc"]["X2"] == 1.76
+    assert tm["totals_2.5"] == {"under": 1.74, "over": 1.98} and tm["ah_-1.5"] == {"home": 2.9, "away": 1.38}
+    assert tm["btts"] == {"yes": 1.79, "no": 1.92} and len([k for k in tm if k.startswith("totals")]) == 1
     print("Všetky testy prešli ✅")
 
 

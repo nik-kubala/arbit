@@ -33,7 +33,7 @@ chrome.storage.local.get(["reloadSec", "collect", "rps", "roundSec"]).then(({ re
 });
 
 // Zoznam zápasov na detail (od servera cez background) -> stránke (inject.js)
-const SITE = /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike" : "doxxbet";
+const SITE = /tipsport\.sk$/.test(location.hostname) ? "tipsport" : /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike" : "doxxbet";
 function pushWanted() {
   try {
     chrome.runtime.sendMessage({ type: "wanted" }, (w) => {
@@ -48,5 +48,6 @@ setInterval(pushWanted, 15000);
 chrome.runtime.onMessage.addListener((m) => {
   if (m && m.type === "tick") window.postMessage({ __surebetTick: 1 }, "*");
   if (m && m.type === "wanted" && m.wanted) window.postMessage({ __surebetWanted: m.wanted[SITE] || [] }, "*");
+  if (m && m.type === "verify" && Array.isArray(m.ids)) window.postMessage({ __surebetVerify: m.ids }, "*");
 });
 try { chrome.runtime.sendMessage({ type: "hello" }); } catch (e) {}

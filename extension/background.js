@@ -28,8 +28,29 @@ setInterval(() => {
   }
 }, 100);
 
+// Overenie tipov: každú sekundu sa opýtať servera, či treba overiť zápas na Tipsporte -> karte tipsport.sk
+const tipsportTabs = new Set();
+async function pollVerify() {
+  if (!tipsportTabs.size) return;
+  const { server, token } = await chrome.storage.local.get(["server", "token"]);
+  if (!server || !token) return;
+  try {
+    const r = await fetch(server.replace(/\/$/, "") + "/api/ingest-verify", { headers: { "X-Ingest-Token": token } });
+    if (!r.ok) return;
+    const j = await r.json();
+    const ids = j.tipsport || [];
+    if (!ids.length) return;
+    const id = [...tipsportTabs][0];
+    chrome.tabs.sendMessage(id, { type: "verify", ids }).catch(() => tipsportTabs.delete(id));
+  } catch (e) {}
+}
+setInterval(pollVerify, 1000);
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (sender && sender.tab && sender.tab.id != null) tabs.add(sender.tab.id);
+  if (sender && sender.tab && sender.tab.id != null) {
+    tabs.add(sender.tab.id);
+    if (/tipsport\.sk/.test(sender.tab.url || "")) tipsportTabs.add(sender.tab.id);
+  }
   if (msg && msg.type === "hello") return false;
   if (msg && msg.type === "wanted") { reply(wanted); return false; }
   if (msg && msg.type === "capture") {

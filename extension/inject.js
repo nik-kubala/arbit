@@ -5,6 +5,7 @@
     /ifortuna\.sk\/offer\/(structure\/api\/v1_0\/(sport|tournament)\/[^?]*\/matches|markets\/api\/v1_0\/(fixtures\/markets\/overview|fixture\/[^/?]+\/markets))/,
     /nike\.sk\/api-gw\/nikeone\/v1\/boxes\//,
     /doxxbet\.sk\/offer\/(GetOfferList|GetOfferListByEvents|GetOfferEventDetail|GetTopBetting)/,
+    /tipsport\.sk\/rest\/offer\/v3\/matches\/\d+/,
   ];
   const wanted = (u) => RULES.some((r) => r.test(u));
   // Orezanie odpovede na to, čo server porovnáva (menej dát na upload; server oreže ešte raz)
@@ -32,6 +33,11 @@
         const ids = new Set(cts.map((c) => c.EventChanceTypeID));
         const odds = (Array.isArray(d.Odds) ? d.Odds : Object.values(d.Odds || {})).filter((o) => o && ids.has(o.EventChanceTypeID)).map((o) => pick(o, OD_F));
         return detail ? { Event: { EventID: d.Event.EventID }, EventChanceTypes: cts, Odds: odds } : { EventChanceTypes: cts, Odds: odds };
+      }
+      if (/tipsport\.sk\/rest\/offer\/v3\/matches\//.test(url) && d && d.match) {
+        const keep = new Set(["Výsledok zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase", "Každý tím dá v zápase"]);
+        return { match: { id: d.match.id, nameFull: d.match.nameFull, dateClosed: d.match.dateClosed,
+          eventTables: (d.match.eventTables || []).filter((t) => keep.has((t.name || "").trim())) } };
       }
       if (/markets\/api\/v1_0\/fixture\/[^/?]+\/markets/.test(url) && Array.isArray(d))
         return d.filter((m) => FORT_KEEP.some((k) => ((m.marketTypeName || m.name || "").trim()).startsWith(k)));
@@ -168,7 +174,7 @@
     }
     return r.ok ? r.json() : null;
   };
-  const site = /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike"
+  const site = /tipsport\.sk$/.test(location.hostname) ? "tipsport" : /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike"
     : /doxxbet\.sk$/.test(location.hostname) ? "doxxbet" : null;
   const tabId = Math.random().toString(36).slice(2);
   const LOCK = "__surebet_lock";
@@ -238,7 +244,17 @@
       body: JSON.stringify({ eventId: Number(id) }) }));
   }
   const ROUND = { fortuna: roundFortuna, nike: roundNike, doxxbet: roundDoxx };
-  if (site) (async () => {
+  // Tipsport: žiadny zber, len overenie konkrétneho zápasu tesne pred odoslaním tipu (1 požiadavka)
+  const verified = {};
+  if (site === "tipsport") window.addEventListener("message", (e) => {
+    if (e.source !== window || !e.data || !Array.isArray(e.data.__surebetVerify)) return;
+    for (const [id, at] of e.data.__surebetVerify) {
+      if (verified[id] === at) continue;
+      verified[id] = at;
+      getJ(`/rest/offer/v3/matches/${encodeURIComponent(id)}?fromResults=false`).catch(() => {});
+    }
+  });
+  if (site && ROUND[site]) (async () => {
     await sleep(8000);                                   // nech sa stránka najprv sama načíta
     setInterval(() => { try { const l = JSON.parse(localStorage.getItem(LOCK) || "null"); if (l && l.id === tabId) localStorage.setItem(LOCK, JSON.stringify({ id: tabId, t: Date.now() })); } catch (e) {} }, 10000);
     for (;;) {

@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -602,6 +603,75 @@ def _closeness(ev) -> float:
     return best
 
 
+_TS_PEND: dict[str, float] = {}       # Tipsport ID zápasu -> kedy sme žiadali overenie z tipsport.sk
+_TS_FAMILIES = ("h2h", "dc", "totals_", "1h_totals_", "ah_", "btts")
+
+
+def _swap_leg(key: str, out: str) -> tuple[str, str]:
+    """Kľúč a výsledok z pohľadu stávkovky, ktorá má domácich a hostí naopak."""
+    o = {"home": "away", "away": "home", "1X": "X2", "X2": "1X"}.get(out, out)
+    if key.startswith("ah_"):
+        from .markets import swapped_key
+        key = swapped_key(key)
+    return key, o
+
+
+def _tipsport_web_check(best):
+    """("wait"|"reject"|"ok", surebet, poznámka). Tipsport noha sa overí kurzom priamo z tipsport.sk
+    (rozšírenie v Chrome používateľa stiahne 1 zápas). Bez odpovede do TIPSPORT_WEB_WAIT s -> ok s poznámkou."""
+    from dataclasses import replace
+    from .arbitrage import calc_stakes, leg_market
+    from .matcher import similarity
+    from .providers import extension as ext
+    legs = [l for l in best.legs if l.bookmaker == "TipsportCZ"]
+    m = re.search(r"/(\d+)/?$", (legs[0].link or "")) if legs else None
+    if not m:
+        return "ok", best, ""
+    mid, now = m.group(1), time.time()
+    asked = _TS_PEND.get(mid)
+    if not asked or now - asked > 20:          # kurz z tipsport.sk max. ~20 s starý
+        _TS_PEND[mid] = now
+        ext.request_verify("tipsport", mid)
+        return "wait", best, ""
+    fresh = ext.tipsport_fresh(mid, asked)
+    if fresh is None:
+        if now - asked < config.TIPSPORT_WEB_WAIT:
+            return "wait", best, ""
+        return "ok", best, "\n⚠️ <i>Tipsport neoverený priamo (Chrome s rozšírením neodpovedal)</i>"
+    data, ts = fresh
+    home, away, mk = ext.tipsport_markets(data)
+    ev = best.event
+    swapped = (similarity(home, ev.away) + similarity(away, ev.home)) > (similarity(home, ev.home) + similarity(away, ev.away))
+    prices, new_legs, changed = [], [], []
+    for l in best.legs:
+        if l.bookmaker != "TipsportCZ":
+            prices.append(l.price)
+            new_legs.append(l)
+            continue
+        key, out = leg_market(best.market, l.outcome), l.outcome
+        if swapped:
+            key, out = _swap_leg(key, out)
+        price = mk.get(key, {}).get(out)
+        if price is None:
+            if key.startswith(_TS_FAMILIES):
+                log.info("Tipsport web: %s – %s %s %s už nie je v ponuke – tip neodoslaný", ev.home, ev.away, key, out)
+                return "reject", best, ""
+            return "ok", best, "\n⚠️ <i>Tipsport neoverený priamo (tento trh neviem overiť)</i>"
+        if abs(price - l.price) > 1e-9:
+            changed.append(f"{l.price}→{price}")
+        prices.append(price)
+        new_legs.append(replace(l, price=price, updated=ts))
+    profit, stakes = calc_stakes(prices, best.total_stake, config.STAKE_ROUND)
+    if profit < config.MIN_PROFIT:
+        log.info("Tipsport web: %s – %s kurz %s, surebet už neplatí (%.2f %%) – neodoslaný",
+                 ev.home, ev.away, ", ".join(changed) or "?", profit)
+        return "reject", best, ""
+    new_legs = [replace(l, stake=st) for l, st in zip(new_legs, stakes)]
+    note = f"\n✅ <i>Tipsport overený priamo na tipsport.sk (pred {max(0, int(now - ts))} s)"
+    note += f", kurz {', '.join(changed)}</i>" if changed else "</i>"
+    return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
+
+
 _WANTED_AT = [0.0]
 
 
@@ -772,7 +842,14 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > config.BET365_MAX_SEND_AGE_MIN * 60
                 for l in best.legs):
             continue
+        verify_note = ""
+        if not live and not silent and feed is not None and config.TIPSPORT_WEB_VERIFY \
+                and "extension" in config.PROVIDERS:
+            st, best, verify_note = _tipsport_web_check(best)
+            if st != "ok":
+                continue           # čaká sa na čerstvý kurz z tipsport.sk (ďalší sken) / tip už neplatí
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
+        text += verify_note
         text += _extras(best, live)
         if len(group) > 1:
             others = ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[1:6])
