@@ -126,6 +126,9 @@ class _Base:
                      home=raw["home"], away=raw["away"], start=_start(raw["bc"]))
 
 
+LEAGUE_OF_FI: dict[str, str] = {}     # fi zápasu -> kľúč ligy Bet365 ("Europe||Portugal Primeira Liga") – diagnostika
+
+
 class Bet365Main(_Base):
     """Hlavné trhy (1X2 / víťaz) zo všetkých líg – pár requestov."""
 
@@ -152,6 +155,8 @@ class Bet365Main(_Base):
                     ev = self._event(raw, SPORT_NAME[sport], league.get("leagueName") or league.get("league", ""))
                     if not ev:
                         continue
+                    if sport == "soccer" and raw.get("fi") and league.get("league"):
+                        LEAGUE_OF_FI[str(raw["fi"])] = league["league"]
                     raw_outs = raw.get("outcomes", [])
                     outs = {H2H[o["name"]]: _price(o) for o in raw_outs if o.get("name") in H2H}
                     slips = {H2H[o["name"]]: slip(raw.get("fi"), o.get("id") or o.get("ID"), o.get("od") or o.get("OD"))

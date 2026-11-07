@@ -533,6 +533,32 @@ def _pair_stats(events: list, a: str = "TipsportCZ", b: str = "Bet365") -> dict:
     return out
 
 
+def _league_gaps(events: list) -> dict:
+    """Futbal: ligy Bet365, kde Tipsport má góly (totals) a Bet365 nie (nie je v detaile líg) – kandidáti
+    na BET365_DETAIL_LEAGUES. Plus využitie líg, ktoré v detaile sú."""
+    from .providers.bet365_pulsescore import LEAGUE_OF_FI
+    detail = set(config.BET365_DETAIL_LEAGUES)
+    gaps: dict[str, int] = {}
+    used: dict[str, int] = {}
+    for ev in events:
+        if ev.sport != "soccer":
+            continue
+        fis = {q.ref for outs in ev.markets.get("h2h", {}).values() for q in outs if q.bookmaker == "Bet365" and q.ref}
+        lg = next((LEAGUE_OF_FI.get(str(f)) for f in fis if LEAGUE_OF_FI.get(str(f))), None)
+        if not lg:
+            continue
+        has = lambda b: any(q.bookmaker == b for k, outs in ev.markets.items() if k.startswith("totals_")
+                            for qs in outs.values() for q in qs)
+        tip, b365 = has("TipsportCZ"), has("Bet365")
+        if tip and not b365:
+            gaps[lg] = gaps.get(lg, 0) + 1
+        if lg in detail and tip and b365:
+            used[lg] = used.get(lg, 0) + 1
+    top = sorted(gaps.items(), key=lambda x: -x[1])
+    return {"gaps": top[:60], "detail_used": sorted(used.items(), key=lambda x: -x[1]),
+            "detail_unused": sorted(detail - set(used))}
+
+
 def _is_silent(sb) -> bool:
     return bool(config.SILENT_BOOKS) and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in sb.legs)
 
@@ -725,6 +751,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "books_interval": config.PULSESCORE_BOOKS_INTERVAL_SEC},
             "books": _book_stats(events),
             "pairs": _pair_stats(events) if not live else None,
+            "league_gaps": _league_gaps(events) if not live else None,
         })
     except OSError:
         log.exception("Zápis stavu zlyhal")
