@@ -135,7 +135,7 @@
     const worker = async () => { while (q.length) { const it = q.shift(); try { await fn(it); } catch (e) {} } };
     await Promise.all(Array.from({ length: Math.max(1, Math.min(k, q.length)) }, worker));
   }
-  const K = () => Math.max(1, Math.min(5, Math.ceil(Number(CFG.rps) || 1)));
+  const K = () => Math.max(1, Math.min(10, Math.ceil(Number(CFG.rps) || 1)));
   const lists = {};      // kedy naposledy stiahnutý zoznam ponuky (Niké/DOXX podľa "Nové kolo", Fortuna zoznam zápasov 1 min)
   const listMs = () => 1000 * Math.max(5, Number(CFG.roundSec) || 120) - 500;
   const due = (name, ms) => { if (Date.now() - (lists[name] || 0) < ms) return false; lists[name] = Date.now(); return true; };
@@ -156,11 +156,12 @@
   window.addEventListener("message", (e) => { if (e.source === window && e.data && e.data.__surebetTick) wake(); });
   const sleep = (ms) => new Promise((r) => { waiters.push([Date.now() + ms, r]); setTimeout(wake, ms); });
   let last = 0;
-  // DOXXbet blokoval pri 5/s; strop 3/s, po prvom zablokovaní natrvalo (do obnovenia karty) späť na 1,5/s
-  let doxxCap = 3;
+  // Strop na stávkovku: DOXXbet blokoval pri 5/s -> 3/s; ostatné podľa nastavenia (max. 10/s).
+  // Po zablokovaní (403/429) sa strop pre túto kartu zníži na polovicu toho, čo naozaj išlo.
+  let doxxCap = 3, siteCap = 10;
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
-    const w = 1100 / Math.min(site === "doxxbet" ? doxxCap : 5, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
+    const w = 1100 / Math.min(site === "doxxbet" ? doxxCap : siteCap, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
     if (w > 0) await sleep(w);
     last = Date.now();
   }));
@@ -173,6 +174,7 @@
     if (r.status === 403 || r.status === 429) {
       blockedUntil = Date.now() + 30 * 60000;
       doxxCap = 1.5;
+      siteCap = Math.max(1, Math.min(siteCap, Number(CFG.rps) || 1) / 2);
       window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
       return null;
     }

@@ -69,3 +69,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   sa NEzbiera celý (používateľ tam podáva tikety – riziko účtu), len 1 zápas na tip.
   Navyše: čerstvé dáta z tipsport.sk (≤ 45 s) nahrádzajú kurzy TipsportCZ z PulseScore už pri hľadaní surebetov
   (`_tipsport_overlay`) a pri „takmer surebetoch“ s Tipsportom sa zápas dotiahne vopred (`_tipsport_near`, `TIPSPORT_NEAR_PER_MIN` – 7. 11. 17:37 používateľ súhlasil so zvýšením na 15/min; nastaviteľné v paneli).
+- **7. 11. 2026 17:44: tempo rozšírenia až 10 req/s (Fortuna, Niké)** – výslovná požiadavka používateľa. DOXXbet strop 3/s.
+  Po 403/429 karta stojí 30 min a jej strop klesne na polovicu. Cielené „skúšanie, kedy zablokujú“ nerobiť.
