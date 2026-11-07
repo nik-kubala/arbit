@@ -559,6 +559,36 @@ def _league_gaps(events: list) -> dict:
             "detail_unused": sorted(detail - set(used))}
 
 
+def _ext_check(events: list) -> dict:
+    """Kontrola správnosti nových stávkoviek: kurz vs. Pinnacle na tom istom trhu a výsledku.
+    Prehodené strany / zlý trh by dali veľké rozdiely (kurz 1,5 vs. 3,0)."""
+    out: dict = {}
+    for ev in events:
+        if ev.sport != "soccer":
+            continue
+        for key, outs in ev.markets.items():
+            mk = key.split("_")[0] if key.startswith(("totals_", "ah_", "1h_")) else key
+            for o, qs in outs.items():
+                pin = [q.price for q in qs if q.bookmaker.startswith("Pinnacle")]
+                if not pin:
+                    continue
+                for q in qs:
+                    if q.bookmaker in ("FortunaSK", "NikeSK", "DOXXbet", "TipsportCZ", "Bet365"):
+                        r = q.price / pin[0]
+                        s_ = out.setdefault(q.bookmaker, {}).setdefault(mk, {"n": 0, "bad": 0, "ratios": [], "ex": []})
+                        s_["n"] += 1
+                        s_["ratios"].append(r)
+                        if r > 1.3 or r < 0.7:
+                            s_["bad"] += 1
+                            if len(s_["ex"]) < 3:
+                                s_["ex"].append(f"{ev.home} – {ev.away} {key} {o}: {q.price} vs Pinnacle {pin[0]}")
+    for b in out.values():
+        for s_ in b.values():
+            rs = sorted(s_.pop("ratios"))
+            s_["median"] = round(rs[len(rs) // 2], 3) if rs else None
+    return out
+
+
 _WANTED_AT = [0.0]
 
 
@@ -798,6 +828,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "books": _book_stats(events),
             "pairs": _pair_stats(events) if not live else None,
             "league_gaps": _league_gaps(events) if not live else None,
+            "ext_check": _ext_check(events) if not live else None,
         })
     except OSError:
         log.exception("Zápis stavu zlyhal")
