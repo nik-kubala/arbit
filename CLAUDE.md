@@ -59,3 +59,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   nechodí do Telegramu (ani z rozšírenia). Zapnúť späť: v .env `OFF_SPORTS=` (prázdne) – len na žiadosť používateľa.
 - **Nevolať `/api/debug-ps` opakovane** – pri plnom limite Bet365 PulseScore po opakovaných 429 pozastaví kľúč (~1 min)
   a scanner vtedy nedostáva dáta (7. 11. sa to stalo). Najviac 1 pokus, inak počkať.
+- **7. 11. 2026 16:25: tempo zberu rozšírenia až 5 req/s na stávkovku** – výslovná požiadavka používateľa na test
+  (jeho Chrome, neprihlásený, riziko blokovania IP pozná). Pri CAPTCHA/blokovaní znížiť. Server číta dáta z rozšírenia každé 3 s.
