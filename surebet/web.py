@@ -375,6 +375,47 @@ def create_app() -> Flask:
                         "bytes": f.stat().st_size, "summary": {k: v for k, v in list(summ.items())[:15]}})
         return jsonify(files=out)
 
+    @app.get("/api/debug-ps")
+    def debug_ps():
+        """Diagnostika trhov PulseScore (1 request): aké trhy dáva Tipsport/Bet365 pre šport.
+        api=tipsport|bet365, path=/tennis/leagues (bez limitu strán), voliteľne page."""
+        import requests as rq
+        from collections import Counter
+        api, path = request.args.get("api", ""), request.args.get("path", "")
+        base = {"tipsport": "https://api.pulsescore.net/api/tipsport",
+                "bet365": "https://api.pulsescore.net/api/v2/bet365"}.get(api)
+        if not base or not re.fullmatch(r"/[a-z0-9\-/]+", path):
+            return jsonify(error="api/path?"), 400
+        key = envfile.read().get("PULSESCORE_KEY", "")
+        params = {"page": request.args.get("page", 1, type=int), "limit": 30} if api == "tipsport" else {}
+        r = rq.get(base + path, params=params, headers={"X-Secret": key, "Accept": "application/json"}, timeout=120)
+        if r.status_code != 200:
+            return jsonify(status=r.status_code, text=r.text[:300])
+        data = r.json()
+        markets, events, samples = Counter(), [], []
+
+        def walk(o, depth=0):
+            if depth > 8:
+                return
+            if isinstance(o, dict):
+                if "home" in o and "away" in o and len(events) < 400:
+                    events.append({k: o.get(k) for k in ("home", "away", "startTime", "bc", "fi", "league",
+                                                         "eventId", "live")})
+                if "canonicalMarket" in o:
+                    markets[f"{o.get('canonicalMarket')} | {o.get('period')} | {o.get('rawName')}"] += 1
+                if "mg" in o and isinstance(o["mg"], list):
+                    for mg in o["mg"]:
+                        cols = [m.get("name") for m in mg.get("ma", [])][:6]
+                        markets[f"{mg.get('name')} | {cols}"] += 1
+                for v in o.values():
+                    walk(v, depth + 1)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v, depth + 1)
+        walk(data)
+        return jsonify(markets=markets.most_common(80), events=events[:400], n_events=len(events),
+                       top=list(data.keys())[:20] if isinstance(data, dict) else None)
+
     @app.get("/api/ingest-ws")
     def ingest_ws():
         """Posledné zachytené živé správy (na rozbor formátu)."""
