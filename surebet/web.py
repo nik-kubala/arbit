@@ -54,6 +54,7 @@ SETTINGS = {
     "HIGH_PROFIT_MAX_AGE_SEC": ("Tip nad „Varovanie nad“ poslať len s kurzami nie staršími ako X s", "number"),
     "BET365_MAX_SEND_AGE_MIN": ("Bet365 – neposlať tip s kurzom starším ako X min", "number"),
     "BET365_OFFMARKET_PCT": ("Bet365 – neposlať, ak je kurz o viac ako X % nad férovým kurzom Pinnacle/Betfair (0 = vypnuté)", "number"),
+    "BET365_OFFMARKET_SOFT_PCT": ("Bet365 – to isté, keď chýba Pinnacle/Betfair/Stake: X % nad férovým kurzom Tipsport/Fortuna/Niké/DOXX (0 = vypnuté)", "number"),
     "MAX_ODDS_AGE_MIN": ("Ignorovať kurzy staršie ako (min, 0 = nie)", "number"),
     "LIVE_ENABLED": ("LIVE surebety zapnuté (1 = áno, 0 = nie)", "number"),
     "LIVE_INTERVAL_SEC": ("LIVE – interval (s)", "number"),

@@ -88,4 +88,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   o viac ako `BET365_OFFMARKET_PCT` (3 %) nad férovým kurzom Pinnacle/Betfair bez marže (`FAIR_BOOKS`, dvojtip z 1X2).
   Bez ďalších Bet365 requestov. Diagnostika `b365_fair` pri každom surebete v state.json, log „Bet365 mimo trhu: …“.
   /api/debug-ps 04:14 vrátil 429 (limit plný) – neopakovať.
+  Ostré referencie: Pinnacle, Betfair (Orbit), Stake – prah 3 %. Bez nich mäkké Tipsport/Fortuna/Niké/DOXX – prah 8 %
+  (`BET365_OFFMARKET_SOFT_PCT`; surebet proti mäkkej stávkovke je vždy o jej maržu nad jej férovým kurzom).
+  Zistenie 04:20: tiché surebety Bet365 vs. Pinnacle mali Bet365 +10 až +90 % nad férovým kurzom pri „veku“ 2–4 min –
+  čas updatedAt z PulseScore pri Bet365 nezaručuje čerstvý kurz.
 

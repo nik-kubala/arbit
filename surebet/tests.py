@@ -214,6 +214,10 @@ def run():
     _bad = _S(_e2, "totals_3.5", 1.76, 100, [_L("over", "TipsportCZ", 2.75, 37), _L("under", "Bet365", 1.6154, 63)])
     _ok = _S(_e2, "totals_3.5", 1.0, 100, [_L("over", "TipsportCZ", 3.10, 33), _L("under", "Bet365", 1.53, 67)])
     assert _b365_off_market(_bad) and not _b365_off_market(_ok)
+    _e3 = _E(id="h", sport="volleyball", league="L", home="Himeji", away="Denso", start=datetime.now(timezone.utc))
+    _e3.add_quote("h2h", "home", _Q("TipsportCZ", 1.45)); _e3.add_quote("h2h", "away", _Q("TipsportCZ", 2.50))
+    assert _b365_off_market(_S(_e3, "h2h", 2.15, 100, [_L("home", "Bet365", 1.7273, 59), _L("away", "TipsportCZ", 2.5, 41)]))
+    assert not _b365_off_market(_S(_e3, "h2h", 0.5, 100, [_L("home", "Bet365", 1.62, 61), _L("away", "TipsportCZ", 2.5, 39)]))
     # Fortuna: 1X2, dvojtip, góly X.5, hendikep (vlastná čiara tímu -> kľúč podľa domácich)
     from .providers.fortuna import Fortuna as _F
     fx = {"id": "f1", "_sport": "soccer", "_start": t, "participants": [

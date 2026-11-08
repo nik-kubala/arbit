@@ -719,9 +719,15 @@ def _b365_off_market(sb) -> str | None:
     for l in sb.legs:
         if l.bookmaker != "Bet365":
             continue
-        fair = _fair_price(sb.event, leg_market(sb.market, l.outcome), l.outcome)
-        if fair and l.price > fair * (1 + config.BET365_OFFMARKET_PCT / 100):
-            return f"{l.outcome} {l.price} vs. férový {fair:.3f} (+{(l.price / fair - 1) * 100:.1f} %)"
+        key = leg_market(sb.market, l.outcome)
+        fair, pct, src = _fair_price(sb.event, key, l.outcome), config.BET365_OFFMARKET_PCT, "Pinnacle/Betfair/Stake"
+        if not fair and config.BET365_OFFMARKET_SOFT_PCT:
+            # bez ostrej stávkovky: porovnanie s Tipsportom/Fortunou/Niké/DOXX – každý surebet proti nim je
+            # o ich maržu (~4–7 %) nad ich férovým kurzom, preto vyšší prah (8. 11.: Himeji +9 %, Zeren +17 %)
+            fair, pct, src = (_fair_price(sb.event, key, l.outcome, books=SOFT_FAIR_BOOKS),
+                              config.BET365_OFFMARKET_SOFT_PCT, "Tipsport/Fortuna/Niké/DOXX")
+        if fair and l.price > fair * (1 + pct / 100):
+            return f"{l.outcome} {l.price} vs. férový {fair:.3f} podľa {src} (+{(l.price / fair - 1) * 100:.1f} %)"
     return None
 
 
