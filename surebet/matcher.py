@@ -22,7 +22,7 @@ from .models import Event
 
 STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk", "ofk", "tj", "sc",
              "sv", "ssc", "us", "ud", "cd", "sd", "ca", "rc", "rcd", "calcio", "club", "esports", "team",
-             "de", "la", "1"}
+             "de", "la", "1", "mhk", "jhc", "mhc"}   # mhk/jhc/mhc = ruské juniorky (MHL) – obe strany ich majú
 # Slová, ktoré odlišujú iný tím toho istého klubu (B-tím, juniori, ženy) – musia sedieť presne
 MARKERS = {"b", "c", "ii", "iii", "u17", "u18", "u19", "u20", "u21", "u23", "w", "women", "woman", "zeny",
            "fem", "feminino", "femenino", "ladies", "res", "reserves", "youth", "academy", "juniors", "dorost"}
@@ -119,6 +119,12 @@ CLUB_ALIASES = {
     "pen y bont": "penybont", "pen y bont fc": "penybont", "husa agadir": "hassania agadir",
     "hassania union sport agadir": "hassania agadir", "uts rabat": "union touarga", "ab gladsaxe": "ab",
     "gaziantep fk": "gaziantep", "gazisehir gaziantep": "gaziantep", "gaziantep srl": "gaziantep srl",
+    # 9. 11. z diagnostiky near_misses na živých dátach
+    "kafr qasem": "kfar kasem", "hap afula": "hapoel afula", "san sebastian b": "real sociedad b",
+    "asu poli": "politehnica timisoara", "poli timisoara": "politehnica timisoara",
+    "kridla sovietov": "krylia sovetov", "sibirski snajperi": "sibirskie snaipery",
+    "torpedo nn": "novgorod", "torpedo nizhny novgorod": "novgorod", "torpedo n novgorod": "novgorod",
+    "ak bars kazan": "ak bars", "tec universitario": "tecnico universitario", "tecnico un": "tecnico universitario",
 }
 
 
@@ -127,6 +133,8 @@ def normalize(name: str) -> str:
     doubles = "/" in name
     lower_orig = name.lower()
     name = re.sub(r"\s+Ž$", " women", name.strip())   # Tipsport: "Chemik Police Ž" = ženy
+    if doubles:                                       # "Melichar-Martinez N." = "Nicole Melichar" (prvé priezvisko)
+        name = re.sub(r"(\w)-\w+", r"\1", name)
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     name = re.sub(r"[^a-z0-9 ]", " ", name.lower())
     plain = " ".join(name.split())
@@ -158,6 +166,9 @@ def _initials_match(short: list[str], full: list[str]) -> bool:
     if not longs or not inits or not set(longs) <= set(full):
         return False
     rest = [t for t in full if t not in longs]
+    # viac iniciál ako krstných mien ("Friend J.D.H." = "Jay Friend"): stačí, keď sedia na všetky krstné mená
+    if len(inits) > len(rest) >= 1:
+        return all(any(r.startswith(i) for i in inits) for r in rest)
     return all(any(r.startswith(i) for r in rest) for i in inits)
 
 

@@ -161,4 +161,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Zostáva: DOXXbet volejbal sety (čaká na vzorku dát), Bet365 volejbal sety / častejšie ligy podľa merania úspory overovania.
 - **9. 11. 2026 00:30: vetva `fix/wanted-sporty`** – CHYBA: zoznam „wanted“ pre rozšírenie bral len futbal, takže Niké a DOXXbet
   nesťahovali detail hokeja a volejbalu (góly, handicap, sety) – teraz futbal, hokej, volejbal.
+- **9. 11. 2026 00:25: vetva `fix/nazvy-2`** – z `near_misses` na živých dátach: tenis viac iniciál („Friend J.D.H.“ = „Jay Friend“),
+  štvorhra s dvojitým priezviskom („Melichar-Martinez N.“ = „Nicole Melichar“), ruské juniorky MHK/JHC/MHC ako šum, aliasy
+  (Kafr Qasem/Kfar Kasem, Hap.Afula, San Sebastian B = Real Sociedad B, ASU Poli, Krídla Sovietov, Sibírski Snajperi, Torpedo NN,
+  Técnico Un.). Prvý živý stav 00:20: hokej Tipsport rt_totals 86, Fortuna rt_ len 2 (detaily sa ešte len rozbiehajú),
+  Niké/DOXX hokej len víťaz (detail len pre „wanted“), volejbal sety zatiaľ nikde – kontrolovať ráno.
 
