@@ -159,4 +159,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026 00:20 (používateľ: „urobme to“):** server číta dáta z rozšírenia každé 2 s (bolo 5), čakanie na overenie
   Tipsportu `TIPSPORT_WEB_WAIT` 5 s (bolo 8), v paneli (Prehľad) tabuľka „Čerstvosť kurzov“ podľa stávkovky (state.books).
   Zostáva: DOXXbet volejbal sety (čaká na vzorku dát), Bet365 volejbal sety / častejšie ligy podľa merania úspory overovania.
+- **9. 11. 2026 00:25: vetva `fix/nazvy-2`** – z `near_misses` na živých dátach: tenis viac iniciál („Friend J.D.H.“ = „Jay Friend“),
+  štvorhra s dvojitým priezviskom („Melichar-Martinez N.“ = „Nicole Melichar“), ruské juniorky MHK/JHC/MHC ako šum, aliasy
+  (Kafr Qasem/Kfar Kasem, Hap.Afula, San Sebastian B = Real Sociedad B, ASU Poli, Krídla Sovietov, Sibírski Snajperi, Torpedo NN,
+  Técnico Un.). Prvý živý stav 00:20: hokej Tipsport rt_totals 86, Fortuna rt_ len 2 (detaily sa ešte len rozbiehajú),
+  Niké/DOXX hokej len víťaz (detail len pre „wanted“), volejbal sety zatiaľ nikde – kontrolovať ráno.
 
