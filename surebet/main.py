@@ -265,6 +265,18 @@ _sent_lock = threading.Lock()
 _live_scores: dict[str, tuple[str, float]] = {}   # live zápas -> (posledné skóre, kedy sa zmenilo)
 
 
+def _v3_probe_loop() -> None:
+    """BET365_V3_PROBE=1: raz za 15 min 1 požiadavka na Bet365 v3 (30 futbalových zápasov s trhmi) do b365_v3_probe.json."""
+    from .providers.bet365_pulsescore import v3_probe
+    time.sleep(90)
+    while True:
+        try:
+            v3_probe(config.PULSESCORE_KEY, "/soccer/events", page=1, limit=30)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Bet365 v3 skúška: %s", e)
+        time.sleep(900)
+
+
 _b365_verifier = None
 
 
@@ -1248,6 +1260,8 @@ def main():
     log.info("Načítaných %d už odoslaných zápasov (neposielajú sa znova)", len(sent))
     first_seen: dict[str, float] = {}
 
+    if not (args.demo or args.once) and config.PULSESCORE_KEY and os.getenv("BET365_V3_PROBE", "1") == "1":
+        threading.Thread(target=_v3_probe_loop, daemon=True, name="b365-v3-probe").start()
     live = [] if (args.demo or args.once) else build_live_providers()
     if live:
         threading.Thread(target=live_loop, args=(live, build_notifier(live=True), sent), daemon=True,

@@ -107,7 +107,7 @@ class _Base:
                 time.sleep(2.5 * attempt)
             RateLimiter.wait("bet365", 1.05 / config.PULSESCORE_RPS)   # max 1 request/s na stávkovku (spoločné s live)
             try:
-                r = self.session.get(BASE + path, params=params, timeout=120)
+                r = self.session.get(path if path.startswith("http") else BASE + path, params=params, timeout=120)
             except requests.RequestException as e:
                 log.warning("Bet365 %s: %s", path, e)
                 return None
@@ -507,3 +507,14 @@ class Bet365Event(_Base):
                     if key and price:
                         ev.add_quote(key, "over" if hd[0] == "O" else "under", q(price, p))
         return bool(ev.markets)
+
+
+def v3_probe(api_key: str, path: str = "/soccer/events", out: str = "b365_v3_probe.json", **params) -> None:
+    """Skúška Bet365 API v3 (normalizované) cez spoločný limit 1 req/s: uloží surovú odpoveď na porovnanie s v2.
+    8. 11.: v3 zdieľa limit s v2 („1 request per second per bookmaker“) – preto len cez RateLimiter, nie z panela."""
+    import json as _json
+    data = _Base(api_key)._get("https://api.pulsescore.net/api/v3/bet365" + path, **params)
+    if data is not None:
+        with open(out, "w", encoding="utf-8") as fh:
+            _json.dump({"at": time.time(), "path": path, "params": params, "data": data}, fh, ensure_ascii=False)
+        log.info("Bet365 v3 skúška %s uložená", path)
