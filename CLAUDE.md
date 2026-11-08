@@ -150,4 +150,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Pinnacle/Betfair/Stake, sa neoveruje (stačí aj starší kurz, limit 15 min). `BET365_VERIFY_SKIP_SILENT=1`: tiché tipy sa neoverujú.
   Overuje sa len Bet365 nad trhom alebo bez porovnania. Meranie v logu „Za 10 min: … Bet365 overenie: posledná minúta X, ušetrené Y“
   a v `/api/blocked` (`_b365_verify_last_min`, `_b365_verify_skipped`). Návrat: obe na 0 v .env.
+- **9. 11. 2026 00:20: vetva `feature/doxx-hokej`** – DOXXbet hokej z detailu: „Výsledok“ → h2h_regtime, uf:18 „Počet gólov“ →
+  rt_totals_ (riadny čas; DOXX nemá samostatné góly s predĺžením). Overiť po nasadení v `market_families`/porovnaním s Fortuna rt_.
 

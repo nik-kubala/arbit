@@ -330,6 +330,17 @@ def run():
     dv = parse_doxx([{"url": "a", "data": lst, "ts": 1}, {"url": "b", "data": det, "ts": 2}])[0]
     assert dv.markets["h2h"]["away"][0].price == 1.85 and dv.markets["totals_2.5"]["over"][0].price == 1.83
     assert dv.markets["ah_+0.5"]["home"][0].price == 1.85 and "ah_+1" not in dv.markets and dv.markets["h2h"]["home"][0].ref == "9"
+    # DOXXbet hokej: "Výsledok" = riadny čas (h2h_regtime), "Počet gólov" = riadny čas (rt_totals_)
+    lsth = {"EventChanceTypes": [dict(lst["EventChanceTypes"][0], EventID=10, EventName="KooKoo vs. Eisbaren Berlin",
+                                      BetradarSportID=4)],
+            "Odds": {k: dict(v) for k, v in lst["Odds"].items()}}
+    deth = {"Event": {"EventID": 10}, "EventChanceTypes": {"5": dict(det["EventChanceTypes"]["5"], ChanceTypeName="Počet gólov 5.5",
+                                                                     ParamLimit="ako 5.5")},
+            "Odds": [{"EventChanceTypeID": 5, "TipType": "1", "OddsRate": 1.9, "Status": "active"},
+                     {"EventChanceTypeID": 5, "TipType": "2", "OddsRate": 1.87, "Status": "active"}]}
+    dh = parse_doxx([{"url": "a", "data": lsth, "ts": 1}, {"url": "b", "data": deth, "ts": 2}])[0]
+    assert dh.sport == "icehockey" and dh.markets["rt_totals_5.5"]["over"][0].price == 1.9 and "h2h_regtime" in dh.markets
+    assert "totals_5.5" not in dh.markets
     from .providers.extension import tipsport_markets
     tsd = {"match": {"nameFull": "Viettel FC - Thanh Hoa", "eventTables": [
         {"name": "Výsledok zápasu", "boxes": [{"cells": [{"name": "Viettel FC", "odd": 1.93, "oppNumber": "1", "active": True},
