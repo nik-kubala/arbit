@@ -513,17 +513,8 @@ def v3_probe(api_key: str, path: str = "/soccer/events", out: str = "b365_v3_pro
     """Skúška Bet365 API v3 (normalizované) cez spoločný limit 1 req/s: uloží surovú odpoveď na porovnanie s v2.
     8. 11.: v3 zdieľa limit s v2 („1 request per second per bookmaker“) – preto len cez RateLimiter, nie z panela."""
     import json as _json
-    b = _Base(api_key)
-    data = b._get("https://api.pulsescore.net/api/v3/bet365" + path, **params)
+    data = _Base(api_key)._get("https://api.pulsescore.net/api/v3/bet365" + path, **params)
     if data is not None:
-        at = time.time()
-        # porovnanie: v2 detail tých istých zápasov (prvé 3) hneď po v3 – kurzy a časy vedľa seba
-        v2 = {}
-        for ev in (data.get("events") or [])[:3]:
-            fi = ev.get("eventId")
-            raw = b._get(f"/events/{fi}") if fi else None
-            if raw is not None:
-                v2[fi] = {"at": time.time(), "raw": raw}
         with open(out, "w", encoding="utf-8") as fh:
-            _json.dump({"at": at, "path": path, "params": params, "data": data, "v2": v2}, fh, ensure_ascii=False)
+            _json.dump({"at": time.time(), "path": path, "params": params, "data": data}, fh, ensure_ascii=False)
         log.info("Bet365 v3 skúška %s uložená", path)
