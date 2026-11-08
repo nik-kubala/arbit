@@ -26,6 +26,8 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
 - Po zmene spusti `python -m surebet.tests` a demo sken.
 
 ## Nasadenie na server
+**Od 8. 11. 2026 22:27 (používateľ): zmeny rob na vetvách (branch), `main` meniť až keď používateľ povie, že to tam pushneme.**
+Server sa aktualizuje len z `main`.
 Server (Contabo) beží ako systemd služby `surebet` a `surebet-web`. Po pushnutí na `main` stačí v paneli
 kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pri tom neprepisuje.
 
@@ -106,4 +108,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **8. 11. 2026 21:15: Bet365 „pod trhom“ smie byť starší** – keď kurz Bet365 v tipe NIE JE nad férovým kurzom
   Pinnacle/Betfair/Stake (a zápas nie je starý), platí limit `BET365_FAIR_OK_MAX_AGE_MIN` (15 min) namiesto 5 min a prejde
   aj tenis/volejbal bez veku kurzu. Starý kurz je nebezpečný len nad trhom. Cieľ: vrátiť tipy po 5 h bez tipu.
+- **8. 11. 2026 22:30: duplicitné tipy** (Jasika O./Jasika Omar, Feldbausch, Halys 3×, Lens 2×) – kľúč odoslaného zápasu bral
+  mená prvého zdroja (Niké/DOXX/Tipsport podľa toho, kto zápas práve mal). Teraz `_stable_ekey`: ID zápasu na Bet365 (FI)
+  + Tipsport (z odkazu); starý kľúč sa ešte kontroluje kvôli už odoslaným.
 

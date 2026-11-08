@@ -220,6 +220,14 @@ def run():
     _e4.add_quote("totals_2.5", "under", _Q("Bet365", 2.5)); _e4.add_quote("totals_3.5", "under", _Q("Bet365", 1.6154))
     _e4.add_quote("totals_3.5", "over", _Q("TipsportCZ", 2.75))
     assert _b365_off_market(_S(_e4, "totals_3.5", 1.76, 100, [_L("over", "TipsportCZ", 2.75, 37), _L("under", "Bet365", 1.6154, 63)]))
+    from .main import _stable_ekey
+    _k1 = _E(id="nike:1", sport="tennis", league="", home="Jasika O.", away="Suresh D.", start=datetime.now(timezone.utc))
+    _k2 = _E(id="ps-tipsport:2", sport="tennis", league="", home="Jasika Omar", away="Suresh Dhakshineswar",
+             start=datetime.now(timezone.utc))
+    for _k in (_k1, _k2):
+        _k.add_quote("h2h", "home", _Q("Bet365", 2.1, ref="204"))
+        _k.add_quote("h2h", "away", _Q("TipsportCZ", 1.95, "https://www.tipsport.sk/kurzy/zapas/tenis-jasika/8747160"))
+    assert _stable_ekey(_k1) == _stable_ekey(_k2) == "tennis|b365:204|ts:8747160"
     from .main import _b365_at_fair
     _e6 = _E(id="t", sport="tennis", league="", home="Halys", away="Harrison", start=datetime.now(timezone.utc))
     _e6.add_quote("h2h", "home", _Q("Pinnacle (PS3838)", 2.25)); _e6.add_quote("h2h", "away", _Q("Pinnacle (PS3838)", 1.68))

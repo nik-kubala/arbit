@@ -776,6 +776,23 @@ def _b365_off_market(sb) -> str | None:
 SOFT_FAIR_BOOKS = ("TipsportCZ", "FortunaSK", "NikeSK", "DOXXbet")   # len diagnostika – porovnanie s mäkkými stávkovkami
 
 
+def _stable_ekey(ev, live: bool = False) -> str:
+    """Kľúč zápasu nezávislý od poradia zdrojov: ID zápasu u Bet365 (FI) a Tipsportu (z odkazu)."""
+    refs = set()
+    for outs in ev.markets.values():
+        for qs in outs.values():
+            for q in qs:
+                if q.bookmaker == "Bet365" and q.ref:
+                    refs.add(f"b365:{q.ref}")
+                elif q.bookmaker == "TipsportCZ" and q.link:
+                    mid = _ts_mid(q.link)
+                    if mid:
+                        refs.add(f"ts:{mid}")
+    if not refs:
+        return ""
+    return ("live|" if live else "") + f"{ev.sport}|" + "|".join(sorted(refs))
+
+
 def _b365_fair_info(sb) -> str | None:
     """Diagnostika do state.json: kurz Bet365 vs. férový kurz trhu (alebo prečo sa nedá porovnať)."""
     from .arbitrage import leg_market
@@ -1060,8 +1077,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             ekey = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
         if silent:
             ekey = "silent|" + ekey
+        # Mená a čas zlúčeného zápasu berie prvý zdroj – keď Niké/DOXX zápas raz má a raz nie, mení sa
+        # („Jasika O.“ / „Jasika Omar“) a ten istý tip šiel 2× (8. 11.). Stabilný kľúč = ID zápasu na Bet365/Tipsporte.
+        old_key, ekey = ekey, (("silent|" if silent else "") + _stable_ekey(best.event, live)) or ekey
         with _sent_lock:
-            prev = sent.get(ekey)
+            prev = sent.get(ekey) or sent.get(old_key)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
             continue
         # Zlepšenie už odoslaného: malé -> prepísať pôvodnú správu, veľké (RESEND_BIG) -> nová správa
