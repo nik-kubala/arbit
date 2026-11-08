@@ -295,7 +295,13 @@ class Bet365Detail(_Base):
 
         def q(price, p):
             return Quote(BOOK, price, url, upd, slip(fi, p.get("ID"), p.get("OD")), fi, where.get(name))
-        for tab in raw.get("tabs", []):
+        # Každá záložka (riadok) detailu má vlastný čas obnovenia v PulseScore – čas celej udalosti (max)
+        # klamal: 8. 11. "Alternatívne – Počet gólov" Under 3.5 = 1.6154 "1 min" starý, na Bet365 už 1.44.
+        # Rovnaký trh vo viacerých záložkách -> berie sa z najčerstvejšej.
+        base_upd = upd
+        tabs = sorted(raw.get("tabs", []), key=lambda t: -(t.get("updatedAtUTC") or 0))
+        for tab in tabs:
+            upd = (tab.get("updatedAtUTC") or 0) / 1000 or base_upd
             for mg in tab.get("mg", []):
                 name = mg.get("name")
                 if name in seen or name not in TOTALS_MG | AH_MG | {DC_MG, BTTS_MG, FT_MG}:
@@ -451,10 +457,13 @@ class Bet365Event(_Base):
 
         def q(price, p):
             return Quote(BOOK, price, url, upd, slip(fi, p.get("ID"), p.get("OD")), fi)
-        mgs = {}
-        for tab in raw.get("tabs", []):
+        mgs, mg_upd = {}, {}
+        for tab in sorted(raw.get("tabs", []), key=lambda t: -(t.get("updatedAtUTC") or 0)):   # najčerstvejšia záložka
             for mg in tab.get("mg", []):
-                mgs.setdefault(mg.get("name"), mg)
+                if mg.get("name") not in mgs:
+                    mgs[mg.get("name")] = mg
+                    mg_upd[mg.get("name")] = (tab.get("updatedAtUTC") or 0) / 1000 or upd
+        upd = mg_upd.get("To Win Match" if ev.sport == "tennis" else "Game Lines", upd)
         if ev.sport == "tennis" and "To Win Match" in mgs:
             pas = [p for m in mgs["To Win Match"].get("ma", []) for p in m.get("pa", [])]
             if len(pas) == 2:

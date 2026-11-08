@@ -79,3 +79,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (žiadny dotaz na /api/ingest-verify 20 s, súbor `ingest/verify_poll`), Tipsport overenie sa nečaká 8 s – tip ide hneď s ⚠️.
   Úprava pôvodnej správy len do `EDIT_WINDOW_SEC` (300 s) od prvého odoslania, potom nová správa (Telegram pri úprave nepípne).
   Tipy s Tipsportom bez overenia sa NEblokujú (pri vypnutom Macu by nechodil žiadny) – zmeniť len so súhlasom používateľa.
+- **8. 11. 2026 04:00: vek kurzu Bet365 podľa záložky** – detail zápasu (`Bet365Event`) mal ako čas všetkých kurzov
+  najnovší čas zo všetkých záložiek, takže stará záložka (napr. Alternatívne – Počet gólov) sa tvárila ako 1 min stará.
+  Teraz každý kurz nesie čas svojej záložky a rovnaký trh sa berie z najčerstvejšej záložky.

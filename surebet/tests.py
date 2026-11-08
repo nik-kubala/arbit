@@ -244,6 +244,16 @@ def run():
     Bet365Detail._parse_markets(sv, {"fi": "2", "tabs": [{"mg": [ahm]}], "updatedAtUTC": 0})
     assert sv.markets["ah_-1.5"]["home"][0].price == 2.2 and sv.markets["ah_-1.5"]["away"][0].price == 1.65
     assert "ah_-2.5" not in sv.markets, sv.markets.keys()      # -2.5 / +3.5 nie je tá istá čiara
+    # čas kurzu podľa záložky (nie najnovšej záložky celej udalosti); rovnaký trh z najčerstvejšej záložky
+    sv2 = Event(id="b365:3", sport="soccer", league="", home="Sri Lanka", away="Bhutan",
+                start=datetime(2026, 11, 8, 14, tzinfo=timezone.utc))
+    import copy as _cp
+    old_ah = _cp.deepcopy(ahm); old_ah["ma"][0]["pa"][0]["decimal"] = "2.50"
+    Bet365Detail._parse_markets(sv2, {"fi": "3", "updatedAtUTC": 3_000_000, "tabs": [
+        {"updatedAtUTC": 1_000_000, "mg": [old_ah]}, {"updatedAtUTC": 2_000_000, "mg": [ahm]},
+        {"updatedAtUTC": 3_000_000, "mg": []}]})
+    q0 = sv2.markets["ah_-1.5"]["home"][0]
+    assert q0.price == 2.2 and q0.updated == 2000, (q0.price, q0.updated)
     from .providers.extension import parse_doxx
     lst = {"EventChanceTypes": [{"EventID": 9, "EventName": "Sunderland vs. Chelsea", "EventDate": "2099-11-08T15:00:00.0000000",
                                  "BetradarSportID": 1, "EventChanceTypeID": 1, "ChanceTypeName": "Výsledok",
