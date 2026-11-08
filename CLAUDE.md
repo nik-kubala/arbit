@@ -97,4 +97,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Mäkké referencie nikdy nezahŕňajú stávkovku druhej nohy surebetu.
 - **8. 11. 2026 19:45: používateľ 5 h bez tipu** – súhrn zastavených tipov do Telegramu každých 10 min (log „Za 10 min: …“,
   súbor `blocked_stats.jsonl`, panel GET `/api/blocked`) – podľa neho uvoľniť ten filter, ktorý zastavuje najviac.
+- **8. 11. 2026 21:10: párovanie zápasov (test na uložených dátach 6. 11.)** – tenis: Bet365 dáva čas začiatku programu
+  (13:00), Tipsport odhad (18:00) -> `LOOSE_TIME` tenis 8 h, mená ≥ 0.9, kandidáti z celého okna (`WIDE_SCAN`); +12 párov
+  Bet365–Tipsport z ~120. „W.“ ako iniciála („S.W.Hsieh“) už nie je „ženy“. Futbal: rovnaký čas (≤ 5 min) + jeden tím ≥ 0.9
+  a druhý ≥ 0.55, alebo jeden ≥ 0.95 a druhý ≥ 0.35 (dlhé meno); CZ/SK krajiny (`COUNTRY_PHRASES`), aliasy (Nottm Forest,
+  Man City, Athletic Club, PSG…); +34 párov Bet365–Tipsport. Chybné spojenia na vzorke: 0 (Crystal Palace–Liverpool vs.
+  –Charlton ostáva oddelené).
 

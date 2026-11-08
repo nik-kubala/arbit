@@ -37,7 +37,38 @@ def _markers(tokens: list[str]) -> set[str]:
 
 
 # Tipsport píše krajiny po česky ("Španělsko", "Česko Ž") – preklad na angličtinu ako u ostatných
+# Viacslovné názvy krajín (CZ/SK, Tipsport) -> anglicky, nahrádza sa pred rozdelením na slová
+COUNTRY_PHRASES = {
+    "faerske ostrovy": "faroe islands", "cerna hora": "montenegro", "cierna hora": "montenegro",
+    "severni irsko": "northern ireland", "severne irsko": "northern ireland",
+    "bosna a hercegovina": "bosnia", "bosnia and herzegovina": "bosnia", "bosnia herzegovina": "bosnia",
+    "severni makedonie": "north macedonia", "severne macedonsko": "north macedonia", "san marino": "sanmarino",
+    "novy zeland": "new zealand", "jizni korea": "south korea", "juzna korea": "south korea",
+    "korea republic": "south korea", "republic of korea": "south korea", "spojene arabske emiraty": "uae",
+    "united arab emirates": "uae", "saudska arabie": "saudi arabia", "saudska arabia": "saudi arabia",
+    "spojene staty": "usa", "united states": "usa", "jizni afrika": "south africa", "juzna afrika": "south africa",
+    "pobrezi slonoviny": "ivory coast", "pobrezie slonoviny": "ivory coast", "cote d ivoire": "ivory coast",
+    "kapverdy": "cape verde", "cabo verde": "cape verde", "dominikanska republika": "dominican republic",
+    "trinidad a tobago": "trinidad and tobago",
+}
 COUNTRIES_CS = {
+    "island": "iceland", "lotysko": "latvia", "rakusko": "austria", "svajciarsko": "switzerland",
+    "francuzsko": "france", "taliansko": "italy", "anglicko": "england", "grecko": "greece", "bielorusko": "belarus",
+    "belgicko": "belgium", "brazilia": "brazil", "australia": "australia", "gruzinsko": "georgia",
+    "armensko": "armenia", "albansko": "albania", "luxembursko": "luxembourg", "kosovo": "kosovo",
+    "makedonie": "north macedonia", "macedonsko": "north macedonia", "malta": "malta", "andorra": "andorra",
+    "gibraltar": "gibraltar", "lichtenstejnsko": "liechtenstein", "lichtenstajnsko": "liechtenstein",
+    "wales": "wales", "argentina": "argentina", "argentinie": "argentina", "uruguay": "uruguay",
+    "paraguay": "paraguay", "chile": "chile", "peru": "peru", "bolivie": "bolivia", "bolivia": "bolivia",
+    "venezuela": "venezuela", "kostarika": "costa rica", "jamajka": "jamaica", "panama": "panama",
+    "honduras": "honduras", "salvador": "el salvador", "guatemala": "guatemala", "haiti": "haiti",
+    "katar": "qatar", "irak": "iraq", "iran": "iran", "jordansko": "jordan", "libanon": "lebanon",
+    "syrie": "syria", "syria": "syria", "kuvajt": "kuwait", "uzbekistan": "uzbekistan", "indie": "india",
+    "india": "india", "indonesie": "indonesia", "indonezia": "indonesia", "thajsko": "thailand",
+    "vietnam": "vietnam", "malajsie": "malaysia", "malajzia": "malaysia", "filipiny": "philippines",
+    "senegal": "senegal", "ghana": "ghana", "mali": "mali", "zambie": "zambia", "zambia": "zambia",
+    "keni": "kenya", "kena": "kenya", "jar": "south africa",
+
     "cesko": "czech", "czechia": "czech", "slovensko": "slovakia", "spanelsko": "spain", "litva": "lithuania",
     "rakousko": "austria", "svedsko": "sweden", "kanada": "canada", "svycarsko": "switzerland",
     "nemecko": "germany", "francie": "france", "italie": "italy", "anglie": "england", "skotsko": "scotland",
@@ -66,16 +97,35 @@ CLUB_ALIASES = {
     "ofk banik lehota": "lehota pod vtacnikom", "banik lehota": "lehota pod vtacnikom",
     "wests apia": "apia leichhardt", "wests apia fc": "apia leichhardt",
     "the new saints": "tns", "psv eindhoven": "psv", "jong psv eindhoven": "jong psv",
+    # 8. 11.: rozdiely Bet365 / Tipsport / Pinnacle / Stake (rovnaký čas, iný zápis)
+    "nottingham": "nottm forest", "nottingham forest": "nottm forest",
+    "manchester city": "man city", "manchester united": "man utd", "manchester utd": "man utd",
+    "sheffield united": "sheff utd", "sheffield utd": "sheff utd", "sheffield wednesday": "sheff wed",
+    "sheffield wed": "sheff wed", "paris sg": "psg", "paris saint germain": "psg", "paris st germain": "psg",
+    "monchengladbach": "gladbach", "borussia monchengladbach": "gladbach", "borussia m gladbach": "gladbach",
+    "m gladbach": "gladbach", "bor monchengladbach": "gladbach",
+    "bilbao": "athletic club", "athletic bilbao": "athletic club", "ath bilbao": "athletic club",
+    "cz beograd": "crvena zvezda", "red star belgrade": "crvena zvezda", "crvena zvezda beograd": "crvena zvezda",
+    "los angeles fc": "lafc", "rb new york": "ny red bulls", "new york red bulls": "ny red bulls",
+    "new york rb": "ny red bulls", "alkmaar": "az", "az alkmaar": "az", "nijmegen": "nec", "nec nijmegen": "nec",
+    "waalwijk": "rkc", "rkc waalwijk": "rkc", "hellerup": "hik", "hik hellerup": "hik",
+    "aalborg": "aab", "aalborg bk": "aab", "uc dublin": "ucd", "atletico mg": "atletico mineiro",
+    "tigres uanl": "tigres", "vasco da gama": "vasco", "estudiantes lp": "estudiantes de la plata",
 }
 
 
 @lru_cache(maxsize=50_000)
 def normalize(name: str) -> str:
     doubles = "/" in name
+    lower_orig = name.lower()
     name = re.sub(r"\s+Ž$", " women", name.strip())   # Tipsport: "Chemik Police Ž" = ženy
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     name = re.sub(r"[^a-z0-9 ]", " ", name.lower())
     plain = " ".join(name.split())
+    for ph, en in COUNTRY_PHRASES.items():             # "Faerské ostrovy" = "Faroe Islands"
+        if ph in plain:
+            plain = re.sub(rf"\b{ph}\b", en, plain)
+    name = plain
     for alias, canon in CLUB_ALIASES.items():          # celý názov alebo názov + marker (ženy, B…)
         if plain == alias or plain.startswith(alias + " "):
             name = canon + plain[len(alias):]
@@ -83,7 +133,9 @@ def normalize(name: str) -> str:
     # "Koege" = "Köge" (ö -> o) = "Koge": zjednotiť prepis prehlások
     tokens = [re.sub(r"([aou])e", r"\1", t) if len(t) > 3 else t for t in name.split() if t not in STOPWORDS]
     tokens = [CITY.get(t, COUNTRIES_CS.get(t, t)) for t in tokens]
-    tokens = [_SAME.get(t, t) for t in tokens]      # "(W)" = "Women" = "Ž" – rovnaké slovo pre porovnanie
+    # "(W)" = "Women" = "Ž" – rovnaké slovo pre porovnanie; ale "W." je iniciála ("S.W.Hsieh"), nie ženy
+    initial_w = re.search(r"(^|[^a-z])w\.", lower_orig) is not None
+    tokens = [t if (t == "w" and initial_w) else _SAME.get(t, t) for t in tokens]
     # prepis z azbuky/češtiny: "Pjunik Jerevan" = "Pyunik Yerevan", "Chabarovsk" = "Khabarovsk"
     tokens = [t.replace("j", "y").replace("kh", "ch") for t in tokens]
     if doubles:                                     # štvorhra: "A.S.Sanchez/Zaytseva" = "Sanchez/Zaytseva"
@@ -171,8 +223,12 @@ def _swap_sides(ev: Event) -> None:
 
 # Tenis: Tipsport má odhadovaný čas podľa poradia na kurte (často ±30–60 min od ostatných);
 # futbal: občas posun o hodinu (časové pásmo u jedného zdroja). Pri väčšom rozdiele musia obe mená sedieť.
-LOOSE_TIME = {"tennis": timedelta(hours=3), "soccer": timedelta(minutes=65), "icehockey": timedelta(minutes=65),
+# 8. 11.: Bet365 má pri tenise často začiatok celého programu dňa (13:00), Tipsport odhad (18:00) – až 5 h rozdiel.
+LOOSE_TIME = {"tennis": timedelta(hours=8), "soccer": timedelta(minutes=65), "icehockey": timedelta(minutes=65),
               "volleyball": timedelta(hours=2), "esports": timedelta(minutes=90)}
+
+
+WIDE_SCAN = {"tennis"}          # športy s málo zápasmi – kandidáti z celého okna LOOSE_TIME (nielen ±1 interval)
 
 
 def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str | None:
@@ -186,12 +242,20 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
     for rel, (h, w) in (("same", (b.home, b.away)), ("swapped", (b.away, b.home))):
         s1, s2 = similarity(a.home, h), similarity(a.away, w)
         if loose:
-            if s1 >= 0.95 and s2 >= 0.95:
+            # tenis: hráč nehrá dvakrát za deň s tým istým súperom -> stačí 0.9 ("Coleman Wong" = "Wong Chak Lam Coleman")
+            need = 0.9 if a.sport == "tennis" else 0.95
+            if s1 >= need and s2 >= need:
                 return rel
             continue
         # obe mená sedia, alebo jedno sedí takmer presne a druhé aspoň čiastočne
         # (napr. 'Bayern Munich' vs 'Bayern München') – v rovnakom čase a športe
-        if (s1 >= threshold and s2 >= threshold) or (max(s1, s2) >= 0.95 and min(s1, s2) >= 0.5):
+        # rovnaký čas (do 5 min): jeden tím takmer isto ten istý a druhý aspoň čiastočne – tím nehrá dva zápasy naraz
+        # ('Sporting - Man Utd' = 'Sporting Lisboa - Manchester United', 'Arbroath - Ayr' = 'Arbroath - Ayr United')
+        exact = not a.live and diff <= timedelta(minutes=5)
+        strong = a.home if s1 >= s2 else a.away
+        if (s1 >= threshold and s2 >= threshold) or (max(s1, s2) >= 0.95 and min(s1, s2) >= 0.5) \
+                or (exact and max(s1, s2) >= 0.9 and min(s1, s2) >= 0.55) \
+                or (exact and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.35 and len(normalize(strong)) >= 6):
             if a.live and a.score and b.score:
                 sb = b.score if rel == "same" else "-".join(reversed(b.score.split("-")))
                 if sb != a.score:
@@ -239,6 +303,11 @@ def merge_sources(
                 nh, na = normalize(ev.home), normalize(ev.away)
                 cands += [m for m in names.get((ev.sport, nh, na), []) + names.get((ev.sport, na, nh), [])
                           if m not in cands]
+                if ev.sport in WIDE_SCAN:      # tenis: iné časy pri rovnakých (nie úplne rovnako písaných) menách
+                    k = int(LOOSE_TIME[ev.sport].total_seconds() // size) + 1
+                    seen = set(map(id, cands))
+                    cands += [m for d in range(-k, k + 1) if abs(d) > 1
+                              for m in index.get((ev.sport, False, b + d), []) if id(m) not in seen]
             target = None
             pre = _prefixes(ev.home, ev.away)
             for m in cands:

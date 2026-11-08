@@ -224,6 +224,23 @@ def run():
     _e3.add_quote("h2h", "home", _Q("FortunaSK", 1.45)); _e3.add_quote("h2h", "away", _Q("FortunaSK", 2.50))
     assert _b365_off_market(_S(_e3, "h2h", 2.15, 100, [_L("home", "Bet365", 1.7273, 59), _L("away", "TipsportCZ", 2.5, 41)]))
     assert not _b365_off_market(_S(_e3, "h2h", 0.5, 100, [_L("home", "Bet365", 1.62, 61), _L("away", "TipsportCZ", 2.5, 39)]))
+    # párovanie 8. 11.: tenis s iným časom (Bet365 začiatok programu), iniciála W. nie je "ženy", aliasy, krajiny
+    from .matcher import merge_sources as _ms, similarity as _sim
+    _t0 = datetime(2026, 11, 6, 13, tzinfo=timezone.utc)
+    _a = _E(id="a", sport="tennis", league="", home="Gonzalo Bueno", away="Lautaro Midon", start=_t0)
+    _b = _E(id="b", sport="tennis", league="", home="Bueno Gonzalo", away="Midon Lautaro", start=_t0 + timedelta(hours=5))
+    _a.add_quote("h2h", "home", _Q("Bet365", 1.5)); _b.add_quote("h2h", "away", _Q("TipsportCZ", 2.9))
+    assert len(_ms([[_a], [_b]])) == 1
+    assert _sim("Hsieh/Ostapenko", "S.W.Hsieh/Ostapenko") == 1.0 and _sim("Arsenal (W)", "Arsenal") == 0.0
+    assert _sim("Faroe Islands", "Faerské ostrovy") == 1.0 and _sim("Montenegro", "Černá Hora") == 1.0
+    assert _sim("Nottm Forest", "Nottingham") == 1.0 and _sim("Athletic Club", "Bilbao") == 1.0
+    _c = _E(id="c", sport="soccer", league="", home="Arbroath", away="Ayr", start=_t0)
+    _d = _E(id="d", sport="soccer", league="", home="Arbroath", away="Ayr United", start=_t0)
+    _e5 = _E(id="e", sport="soccer", league="", home="Crystal Palace", away="Liverpool", start=_t0)
+    _f = _E(id="f", sport="soccer", league="", home="Crystal Palace", away="Charlton Athletic", start=_t0)
+    for _x in (_c, _d, _e5, _f):
+        _x.add_quote("h2h", "home", _Q("X" + _x.id, 2.0))
+    assert len(_ms([[_c], [_d]])) == 1 and len(_ms([[_e5], [_f]])) == 2
     # Fortuna: 1X2, dvojtip, góly X.5, hendikep (vlastná čiara tímu -> kľúč podľa domácich)
     from .providers.fortuna import Fortuna as _F
     fx = {"id": "f1", "_sport": "soccer", "_start": t, "participants": [
