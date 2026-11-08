@@ -947,6 +947,16 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 log.info("Starý Bet365: %s – %s %s %.2f %% neodoslaný (kurz %.0f min)",
                          best.event.home, best.event.away, best.market, best.profit_pct, age / 60)
             continue
+        # Bet365 kurz, ktorý nevieme overiť čerstvým detailom (volejbal, chýba vek kurzu) býva z výpisu líg
+        # 20–40 min starý – 8. 11. volejbal Himeji: v tipe 1.7273, na Bet365 už 1.44. Taký tip neposielať.
+        if not live and not silent and feed is not None and config.BET365_VERIFY and any(
+                l.bookmaker == "Bet365" and (l.updated is None or best.event.sport not in ("soccer", "tennis"))
+                for l in best.legs):
+            if _HIGH_SKIP.get("unv|" + best.key, 0) < time.time() - 300:
+                _HIGH_SKIP["unv|" + best.key] = time.time()
+                log.info("Neoverený Bet365 (%s): %s – %s %.2f %% neodoslaný",
+                         best.event.sport, best.event.home, best.event.away, best.profit_pct)
+            continue
         verify_note = ""
         if not live and not silent and feed is not None and config.TIPSPORT_WEB_VERIFY \
                 and "extension" in config.PROVIDERS:
