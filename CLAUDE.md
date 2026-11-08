@@ -95,4 +95,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Navyše `BET365_EVENT_STALE_PCT` (10 %): keď je HOCIJAKÝ kurz Bet365 v zápase 10 % nad ostrým férovým kurzom, celý zápas
   na Bet365 je starý -> žiadny tip s Bet365 z neho (Villarreal B pod 2.5 +18 % => aj pod 3.5; Maledivy AH +0.5 +23 %).
   Mäkké referencie nikdy nezahŕňajú stávkovku druhej nohy surebetu.
+- **8. 11. 2026 19:45: používateľ 5 h bez tipu** – súhrn zastavených tipov do Telegramu každých 10 min (log „Za 10 min: …“,
+  súbor `blocked_stats.jsonl`, panel GET `/api/blocked`) – podľa neho uvoľniť ten filter, ktorý zastavuje najviac.
 

@@ -777,6 +777,32 @@ def _b365_fair_info(sb) -> str | None:
     return None
 
 
+_BLOCK = {"start": time.time(), "sent": 0, "why": {}}
+BLOCK_FILE = Path("blocked_stats.jsonl")
+
+
+def _blocked(reason: str, sb) -> None:
+    """Zapamätá si, že tip do Telegramu bol zastavený (rôzne tipy, nie skeny) – súhrn každých 10 min."""
+    _BLOCK["why"].setdefault(reason, {})[sb.key] = f"{sb.event.home} – {sb.event.away} {sb.market} {sb.profit_pct:.2f} %"
+
+
+def _block_report(new: int) -> None:
+    _BLOCK["sent"] += new
+    if time.time() - _BLOCK["start"] < 600:
+        return
+    why = {k: len(v) for k, v in _BLOCK["why"].items()}
+    log.info("Za 10 min: do Telegramu %d tipov; zastavené: %s", _BLOCK["sent"],
+             ", ".join(f"{k} {n}" for k, n in sorted(why.items(), key=lambda x: -x[1])) or "nič")
+    try:
+        with BLOCK_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": time.time(), "sent": _BLOCK["sent"], "why": why,
+                                 "ex": {k: list(v.values())[:5] for k, v in _BLOCK["why"].items()}},
+                                ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    _BLOCK.update(start=time.time(), sent=0, why={})
+
+
 _HIGH_SKIP: dict[str, float] = {}                    # surebet -> kedy naposledy zalogované "vysoký zisk, starý kurz"
 _TS_MARKETS: dict[str, tuple[float, tuple]] = {}     # mid -> (mtime, rozparsovaný zápas z tipsport.sk)
 _TS_NEAR: list[float] = []                            # časy požiadaviek "takmer surebet" (limit za minútu)
@@ -1034,6 +1060,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if not live and feed is not None and config.BET365_VERIFY and config.BET365_MAX_SEND_AGE_MIN and any(
                 l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > config.BET365_MAX_SEND_AGE_MIN * 60
                 for l in best.legs):
+            if not silent:
+                _blocked("starý Bet365", best)
             if not silent and _HIGH_SKIP.get("age|" + best.key, 0) < time.time() - 300:
                 _HIGH_SKIP["age|" + best.key] = time.time()
                 age = max(time.time() - l.updated for l in best.legs if l.bookmaker == "Bet365" and l.updated)
@@ -1045,6 +1073,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if not live and not silent and feed is not None and config.BET365_VERIFY and any(
                 l.bookmaker == "Bet365" and (l.updated is None or best.event.sport not in ("soccer", "tennis"))
                 for l in best.legs):
+            _blocked("neoverený Bet365", best)
             if _HIGH_SKIP.get("unv|" + best.key, 0) < time.time() - 300:
                 _HIGH_SKIP["unv|" + best.key] = time.time()
                 log.info("Neoverený Bet365 (%s): %s – %s %.2f %% neodoslaný",
@@ -1054,6 +1083,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if not live and not silent and feed is not None:
             off = _b365_off_market(best)
             if off:
+                _blocked("starý zápas Bet365" if off.startswith("iný kurz") else "Bet365 mimo trhu", best)
                 if _HIGH_SKIP.get("off|" + best.key, 0) < time.time() - 300:
                     _HIGH_SKIP["off|" + best.key] = time.time()
                     log.info("Bet365 mimo trhu: %s – %s %s %.2f %% neodoslaný (%s)",
@@ -1064,6 +1094,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 and "extension" in config.PROVIDERS:
             st, best, verify_note = _tipsport_web_check(best)
             if st != "ok":
+                if st == "reject":
+                    _blocked("Tipsport kurz už neplatí", best)
                 continue           # čaká sa na čerstvý kurz z tipsport.sk (ďalší sken) / tip už neplatí
         # Podozrivo vysoký zisk (nad WARN_ABOVE) býva zamrznutý kurz jednej stávkovky (7. 11. salvadorská liga:
         # Tipsport 2.38 -> 2.91, Bet365 X2 stále 2.1, 5 min starý) – poslať len keď sú všetky kurzy čerstvé
@@ -1071,6 +1103,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             stale = [l.bookmaker for l in best.legs
                      if l.updated and time.time() - l.updated > config.HIGH_PROFIT_MAX_AGE_SEC]
             if stale:
+                _blocked("vysoký zisk + starý kurz", best)
                 if _HIGH_SKIP.get(best.key, 0) < time.time() - 300:
                     _HIGH_SKIP[best.key] = time.time()
                     log.info("Vysoký zisk %.1f %% %s – %s neodoslaný: starý kurz %s",
@@ -1113,6 +1146,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             log.exception("Zápis histórie zlyhal")
     log.info("%sZápasov: %d, surebetov: %d, nových správ: %d", "LIVE " if live else "",
              len(events), len(surebets), new)
+    if not live:
+        _block_report(new)
     if time.time() - started > 30:
         log.warning("%sPomalý sken %.0f s: čakanie na dáta %.0f s, párovanie %.0f s, výpočet+overenie+odoslanie %.0f s",
                     "LIVE " if live else "", time.time() - started, t_fetch - started, t_merge - t_fetch,

@@ -501,6 +501,15 @@ def create_app() -> Flask:
         _, out = _run(["journalctl", "-u", SERVICE, "-n", str(n), "--no-pager", "-o", "short-iso"])
         return jsonify(lines=out.splitlines())
 
+    @app.get("/api/blocked")
+    def blocked_stats():
+        """Súhrny zastavených tipov (každých 10 min) – prečo nechodia surebety."""
+        path = Path("blocked_stats.jsonl")
+        if not path.exists():
+            return jsonify(rows=[])
+        lines = path.read_text(encoding="utf-8").splitlines()[-min(request.args.get("n", 50, type=int) or 50, 500):]
+        return jsonify(rows=[json.loads(x) for x in lines if x.strip()])
+
     @app.get("/api/research")
     def research():
         path = Path("live_research.jsonl").resolve()

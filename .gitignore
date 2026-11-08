@@ -23,5 +23,6 @@ sent.json
 live_state.json
 live_research*.jsonl
 tips_tracking.jsonl
+blocked_stats.jsonl
 surebet-rozsirenie.zip
 ingest/
