@@ -128,4 +128,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   PULSESCORE_BOOKS=ps3838,orbitxch,stake; OFF_SPORTS (predvolené ice-hockey). Rozšírenie v Chrome: 1.11.0.
   v3 dokumentácia: https://api.pulsescore.net/v3/bet365/doc (JSON: /v3/bet365/doc-json) – limit PRO 1 req/s **na každý endpoint zvlášť**,
   `/soccer/events?page&limit` (max 30) s plnými trhmi, `/<šport>/events/{eventId}`.
+- **8. 11. 2026 23:20: výsledok testu Bet365 v3 – NEPOMÁHA, vrátené** (skúšobný kód zrušený revertom). v3 má **rovnaké kurzy
+  a rovnaké časy** ako v2 (porovnané 3 zápasy v tej istej sekunde: totožné kurzy 1X2, góly, AH, dvojtip; časy trhov ±10 s) – je to
+  len iný tvar tých istých dát PulseScore. Limit zdieľa s v2 („1 request per second per bookmaker“), dokumentácia o limite na endpoint
+  neplatí. Strana `/soccer/events` = 30 zápasov, ~6,5 MB (aj hráčske stávky), spolu len 528 zápasov. Zistenie: blízke zápasy majú
+  v PulseScore čerstvé kurzy (sekundy až ~1,5 min), staré sú hlavne vzdialenejšie zápasy a sekcia „Popular“ (Full Time Result).
 
