@@ -6,6 +6,9 @@
   ah_-1.5        handicap domácich -1.5 (hostia +1.5)         výsledky: home / away
   dc             dvojitá šanca (len krížovo s 1X2)             výsledky: 1X / X2 / 12
   btts           oba tímy dajú gól (celý zápas)               výsledky: yes / no
+  rt_…           hokej v RIADNOM ČASE (60 min): rt_totals_5.5, rt_ah_-1.5 – bez predĺženia a nájazdov
+                 (hokejové totals_/ah_/h2h bez predpony = "do rozhodnutia", vrátane predĺženia)
+  sets_…         volejbal na SETY: sets_totals_3.5 (počet setov), sets_ah_-1.5 (handicap setov)
 
 Povolené sú len čiary končiace na .5. Pri celých (2.0) a štvrtinových (2.25) čiarach
 sa stávka môže vrátiť celá alebo z polovice a stávkovky to riešia rôzne
@@ -40,8 +43,20 @@ def ah_key(home_line) -> str | None:
     return f"ah_{fmt(x)}" if x is not None else None
 
 
+PREFIXES = ("1h_", "rt_", "sets_")
+
+
+def split_prefix(key: str) -> tuple[str, str]:
+    """('rt_', 'ah_-1.5') z 'rt_ah_-1.5' – predpona obdobia/jednotky a základný trh."""
+    for p in PREFIXES:
+        if key.startswith(p):
+            return p, key[len(p):]
+    return "", key
+
+
 def swapped_key(key: str) -> str:
     """Kľúč trhu po prehodení domácich a hostí (mení sa znamienko handicapu)."""
-    if key.startswith("ah_"):
-        return f"ah_{fmt(-float(key[3:]))}"
+    pre, base = split_prefix(key)
+    if base.startswith("ah_"):
+        return f"{pre}ah_{fmt(-float(base[3:]))}"
     return key

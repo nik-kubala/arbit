@@ -81,9 +81,11 @@ def ws_sample(book: str, n: int = 200) -> list[dict]:
     return out
 
 
-_NIKE_KEEP = {"Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu"}
+_NIKE_KEEP = {"Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+              "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"}
 _FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase",
-                 "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Každý z tímov dá gól")
+                 "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Každý z tímov dá gól",
+                 "Počet setov")
 
 
 def _trim(url: str, data):
@@ -321,7 +323,7 @@ def parse_fortuna(caps: list[dict]) -> list[Event]:
 
 # ---------------------------------------------------------------------- Niké
 
-NIKE_SPORTS = {"1": "soccer", "7": "tennis", "13": "volleyball"}
+NIKE_SPORTS = {"1": "soccer", "7": "tennis", "13": "volleyball", "3": "icehockey"}
 
 
 def parse_nike(caps: list[dict]) -> list[Event]:
@@ -363,10 +365,48 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                  if x.get("type") == "selection" and x.get("enabled", True) and not x.get("locked")]
         sel = {(x.get("name") or "").strip(): x.get("odds") for x in cells}
         mname = markets.get(str(b.get("marketId")), b.get("header") or "")
-        link = "https://www.nike.sk/tipovanie/" + {"tennis": "tenis", "volleyball": "volejbal"}.get(ev.sport, "futbal")
-        if ev.sport in ("tennis", "volleyball"):     # tenis, volejbal: len "Víťaz zápasu" (bez remízy)
+        link = "https://www.nike.sk/tipovanie/" + {"tennis": "tenis", "volleyball": "volejbal",
+                                                   "icehockey": "hokej"}.get(ev.sport, "futbal")
+
+        def ou(prefix):
+            over = {k: v for k, v in sel.items() if k.lower().startswith("viac ako")}
+            under = {k: v for k, v in sel.items() if k.lower().startswith("menej ako")}
+            if len(over) == 1 and len(under) == 1 and _num(next(iter(over))) == _num(next(iter(under))):
+                key = totals_key(_num(next(iter(over))))
+                if key:
+                    _add(ev, prefix + key, {"over": next(iter(over.values())), "under": next(iter(under.values()))},
+                         "NikeSK", link, ts, {"over", "under"}, eid)
+
+        def hcp(prefix):
+            hk = next((k for k in sel if k.startswith(home + " ")), None)
+            ak = next((k for k in sel if k.startswith(away + " ")), None)
+            hl, al = _num(hk), _num(ak)
+            if hk and ak and hl is not None and al is not None and abs(hl + al) < 1e-9 and ah_key(hl):
+                _add(ev, prefix + ah_key(hl), {"home": sel[hk], "away": sel[ak]}, "NikeSK", link, ts, {"home", "away"}, eid)
+
+        if ev.sport in ("tennis", "volleyball"):     # tenis, volejbal: víťaz (bez remízy); volejbal aj sety
             if mname == "Víťaz zápasu" and len(sel) == 2:
                 _add(ev, "h2h", {"home": sel.get(home), "away": sel.get(away)}, "NikeSK", link, ts, {"home", "away"}, eid)
+            elif ev.sport == "volleyball" and mname == "Počet setov":
+                ou("sets_")
+            elif ev.sport == "volleyball" and mname == "Handicap sety" and len(sel) == 2:
+                hcp("sets_")
+            continue
+        if ev.sport == "icehockey":
+            # "Zápas" = riadny čas (1X2 + dvojtip), "do rozhodnutia" = vrátane predĺženia a nájazdov
+            if mname == "Zápas":
+                _add(ev, "h2h_regtime", {"home": sel.get(home), "draw": sel.get("remíza"), "away": sel.get(away)},
+                     "NikeSK", link, ts, {"home", "draw", "away"}, eid)
+                _add(ev, "dc", {"1X": sel.get("1X"), "X2": sel.get("X2"), "12": sel.get("12")},
+                     "NikeSK", link, ts, {"1X", "X2", "12"}, eid)
+            elif mname == "Víťaz zápasu do rozhodnutia" and len(sel) == 2:
+                _add(ev, "h2h", {"home": sel.get(home), "away": sel.get(away)}, "NikeSK", link, ts, {"home", "away"}, eid)
+            elif mname == "Počet gólov v zápase":
+                ou("rt_")
+            elif mname == "Počet gólov do rozhodnutia":
+                ou("")
+            elif mname == "Handicap" and len(sel) == 2:
+                hcp("rt_")
             continue
         if mname == "Zápas":
             _add(ev, "h2h", {"home": sel.get(home), "draw": sel.get("remíza"), "away": sel.get(away)},

@@ -136,4 +136,13 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **8. 11. 2026 23:45: CHYBA Fortuna futbal (rozšírenie 1.11.1, vetva `fix/fortuna-strany`)** – zoznam zápasov končil po 1. strane,
   ak na nej nebol žiadny zápas v okne 32 h. 1. strana futbalu (200) mala 0 takých, zápasy boli na 2.–3. strane -> z Fortuny sa
   futbal takmer nezbieral. Teraz všetky strany do `hasNext=false`. Detail Fortuny pre zápasy do 24 h (bolo 12 h).
+- **8. 11. 2026 23:55: hokej a volejbal – ďalšie trhy (vetva `feature/hokej-volejbal-trhy`, rozšírenie 1.12.0)** – používateľ:
+  „pridaj góly nad/pod, handicapy na hokeji, volejbal sety“ + hokej späť zapnúť (`OFF_SPORTS=`), Bet365 hokej detail zapnúť.
+  Nové kľúče: `rt_` = hokej RIADNY ČAS (rt_totals_X, rt_ah_X), bez predpony = do rozhodnutia (s predĺžením, ako Bet365/Tipsport);
+  `sets_` = volejbal sety (sets_totals_3.5, sets_ah_-1.5). Fortuna: „Počet gólov v zápase“→rt_, „do rozhodnutia“→bez predpony,
+  „Handicap v zápase“/„do rozhodnutia“, „Víťaz zápasu do rozhodnutia“→h2h (predtým sa nečítal!), „Počet setov v zápase“,
+  „Handicap setov v zápase“. Niké (sportId 3 hokej): „Zápas“→h2h_regtime+dc, „Víťaz zápasu do rozhodnutia“→h2h,
+  „Počet gólov v zápase“→rt_, „do rozhodnutia“, „Handicap“→rt_ah; volejbal „Počet setov“, „Handicap sety“.
+  Tipsport (PulseScore) hokej góly bez „do rozhodnutí“ → rt_totals (len TipsportCZ; Pinnacle/Stake hokej = s predĺžením, nepoužité).
+  DOXXbet hokej/volejbal trhy zatiaľ nie (len víťaz). Bet365 volejbal sety zatiaľ nie (nové Bet365 požiadavky).
 

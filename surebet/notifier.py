@@ -25,6 +25,23 @@ def _book_label(label: str, bookmaker: str) -> str:
 def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
     if market.startswith("1h_"):
         return "1. polčas – " + _label(market[3:], outcome, sport, home, away)
+    if market.startswith("rt_"):           # hokej, riadny čas (bez predĺženia)
+        base = market[3:]
+        if base.startswith("ah_"):
+            line = float(base[3:]) if outcome == "home" else -float(base[3:])
+            team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+            return f"Handicap (riadny čas): {team} {line:+.1f}"
+        if base.startswith("totals_"):
+            return f"Počet gólov (riadny čas): {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
+        return _label(base, outcome, sport, home, away) + " (riadny čas)"
+    if market.startswith("sets_"):         # volejbal: sety
+        base = market[5:]
+        if base.startswith("ah_"):
+            line = float(base[3:]) if outcome == "home" else -float(base[3:])
+            team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+            return f"Handicap setov: {team} {line:+.1f}"
+        if base.startswith("totals_"):
+            return f"Počet setov: {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
     if outcome in DC_LABELS:
         return DC_LABELS[outcome] + (" – riadny čas" if market.startswith("crossot_") else "")
     if market.startswith("crossot_"):
@@ -56,6 +73,10 @@ DC_LABELS = {"1X": "1X (domáci/remíza)", "X2": "X2 (remíza/hostia)", "12": "1
 def market_label(market: str) -> str:
     if market.startswith("1h_"):
         return "1. polčas " + market_label(market[3:])
+    if market.startswith("rt_"):
+        return market_label(market[3:]) + " (riadny čas)"
+    if market.startswith("sets_"):
+        return "Sety " + market_label(market[5:])
     if market.startswith("crossot_"):
         return {"crossot_home": "1 (s predĺž.) vs X2", "crossot_away": "2 (s predĺž.) vs 1X"}[market]
     if market.startswith("cross_"):

@@ -364,6 +364,46 @@ def run():
         "bets": [{"betId": 1, "marketId": 9, "sportEventId": 6, "selectionGrid": [[{"type": "selection", "name": "PAOK", "odds": 1.3},
                                                                                   {"type": "selection", "name": "AO Kalamata 80", "odds": 3.2}]]}]}}])
     assert _nv[0].sport == "volleyball" and _nv[0].markets["h2h"]["home"][0].price == 1.3
+    # hokej: riadny čas (rt_) oddelene od "do rozhodnutia"; volejbal: sety (sets_)
+    _hx = dict(_fx, _sport="icehockey", participants=[{"type": "HOME", "name": "Banská Bystrica"},
+                                                     {"type": "AWAY", "name": "Košice"}])
+    _he = _F._parse(_hx, [
+        {"marketTypeName": "Počet gólov v zápase", "name": "Počet gólov v zápase 4.5",
+         "outcomes": [{"name": "Viac ako 4.5", "odds": 1.59}, {"name": "Menej ako 4.5", "odds": 2.22}]},
+        {"marketTypeName": "Počet gólov do rozhodnutia", "name": "Počet gólov do rozhodnutia 4.5",
+         "outcomes": [{"name": "Menej ako 4.5", "odds": 2.7}, {"name": "Viac ako 4.5", "odds": 1.41}]},
+        {"marketTypeName": "Handicap v zápase", "name": "Handicap v zápase -0.5",
+         "outcomes": [{"name": "2 (+0.5)", "odds": 1.53}, {"name": "1 (-0.5)", "odds": 2.34}]},
+        {"marketTypeName": "Handicap do rozhodnutia", "name": "Handicap do rozhodnutia -2.5",
+         "outcomes": [{"name": "1 (-2.5)", "odds": 5.4}, {"name": "2 (+2.5)", "odds": 1.13}]},
+        {"marketTypeName": "Víťaz zápasu do rozhodnutia", "name": "Víťaz zápasu do rozhodnutia",
+         "outcomes": [{"name": "1", "odds": 1.87}, {"name": "2", "odds": 1.86}]}])
+    assert _he.markets["rt_totals_4.5"]["over"][0].price == 1.59 and _he.markets["totals_4.5"]["over"][0].price == 1.41
+    assert _he.markets["rt_ah_-0.5"]["home"][0].price == 2.34 and _he.markets["ah_-2.5"]["away"][0].price == 1.13
+    assert _he.markets["h2h"]["home"][0].price == 1.87
+    _vx = dict(_fx, _sport="volleyball", participants=[{"type": "HOME", "name": "Volei Renata"},
+                                                      {"type": "AWAY", "name": "Sesi Bauru"}])
+    _ve = _F._parse(_vx, [
+        {"marketTypeName": "Handicap setov v zápase -1.5", "name": "Handicap setov v zápase -1.5",
+         "outcomes": [{"name": "Sesi Bauru +1.5", "odds": 2.55}, {"name": "Volei Renata -1.5", "odds": 1.43}]},
+        {"marketTypeName": "Počet setov v zápase 3.5 ", "name": "Počet setov v zápase 3.5 ",
+         "outcomes": [{"name": "Viac ako 3.5", "odds": 1.64}, {"name": "Menej ako 3.5", "odds": 2.08}]}])
+    assert _ve.markets["sets_ah_-1.5"]["home"][0].price == 1.43 and _ve.markets["sets_totals_3.5"]["under"][0].price == 2.08
+    _nh = parse_nike([{"ts": 1, "url": "x", "data": {"sportEvents": [{"sportEventId": 7, "sportId": "3", "isLive": False,
+        "participants": ["Sputnik", "Medvede"], "expiration": "2099-11-08T18:00:00+01:00"}],
+        "markets": [{"marketId": 1, "name": "Počet gólov v zápase"}, {"marketId": 2, "name": "Počet gólov do rozhodnutia"},
+                    {"marketId": 3, "name": "Handicap"}, {"marketId": 4, "name": "Víťaz zápasu do rozhodnutia"}],
+        "bets": [{"betId": i, "marketId": i, "sportEventId": 7, "selectionGrid": [[{"type": "selection", "name": a, "odds": x},
+                                                                                {"type": "selection", "name": b, "odds": y}]]}
+                 for i, a, x, b, y in ((1, "menej ako 5.5", 2.0, "viac ako 5.5", 1.8), (2, "menej ako 5.5", 2.3, "viac ako 5.5", 1.6),
+                                       (3, "Sputnik -1.5", 3.9, "Medvede +1.5", 1.21), (4, "Sputnik", 2.11, "Medvede", 1.65))]}}])
+    _m = _nh[0].markets
+    assert _nh[0].sport == "icehockey" and _m["rt_totals_5.5"]["under"][0].price == 2.0
+    assert _m["totals_5.5"]["over"][0].price == 1.6 and _m["rt_ah_-1.5"]["away"][0].price == 1.21 and _m["h2h"]["home"][0].price == 2.11
+    from .arbitrage import required_outcomes as _ro
+    from .markets import swapped_key as _sw
+    assert _ro("sets_ah_-1.5", {}) == ("home", "away") and _ro("rt_totals_5.5", {}) == ("over", "under")
+    assert _sw("rt_ah_-1.5") == "rt_ah_+1.5" and _sw("sets_ah_+1.5") == "sets_ah_-1.5"
     print("Všetky testy prešli ✅")
 
 

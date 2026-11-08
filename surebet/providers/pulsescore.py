@@ -199,6 +199,14 @@ class PulseScoreTipsport:
                     for x in sels:
                         ev.add_quote("h2h", OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
                 continue
+            if sport == "icehockey" and canon == "OVER_UNDER" and book == "TipsportCZ":
+                # Tipsport: hokej bez "do rozhodnutí" = riadny čas (60 min) -> rt_totals_ (nemiešať s totals_
+                # s predĺžením). Pinnacle/Stake majú hokejové góly väčšinou S predĺžením – tie sa sem nedostanú.
+                for x in sels:
+                    key = totals_key(x.get("line"))
+                    if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
+                        ev.add_quote("rt_" + key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
+                continue
             if canon in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
                 by = {OUTCOME[x["canonicalOutcome"]]: x for x in sels}
                 if "draw" in by:

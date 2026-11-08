@@ -10,8 +10,9 @@
   const wanted = (u) => RULES.some((r) => r.test(u));
   // Orezanie odpovede na to, čo server porovnáva (menej dát na upload; server oreže ešte raz)
   const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
-  const NIKE_KEEP = new Set(["Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu"]);
-  const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu", "Každý z tímov dá gól"];
+  const NIKE_KEEP = new Set(["Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+    "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"]);
+  const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu", "Každý z tímov dá gól", "Počet setov"];
   const DOXX_SP = new Set([1, 4, 5, 23]);
   const CT_F = ["EventID", "EventName", "EventDate", "BetradarSportID", "EventChanceTypeID", "ChanceTypeID", "ChanceTypeName",
     "EventChanceTypeStatus", "LiveBetting", "ParamLimit"];
@@ -201,14 +202,14 @@
     const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 24 * 3600e3;
     if (due("fortuna-matches", 60000) || !fFx.length) {       // zoznam zápasov (bez kurzov): raz za minútu
       const fx = [];
-      // futbal, tenis a volejbal všetky strany (do 32 h); hokej je vypnutý
-      for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 5], ["ufo:sprt:0m", 3]]) {
+      // futbal, tenis, volejbal a hokej všetky strany (do 32 h)
+      for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 5], ["ufo:sprt:0m", 3], ["ufo:sprt:0w", 3]]) {
         for (let page = 0; page < pages; page++) {
           const d = await getJ(`${B}/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`, H);
           if (!d) break;
           for (const f of d.fixtures || []) {
             if (f.startDatetime > lim) continue;            // dlhodobé / ďaleké zápasy môžu byť aj na prvej strane
-            if (f.kind === "PREMATCH" && f.startDatetime > Date.now()) fx.push({ id: f.id, s: f.startDatetime, soccer: sid === "ufo:sprt:00" });
+            if (f.kind === "PREMATCH" && f.startDatetime > Date.now()) fx.push({ id: f.id, s: f.startDatetime, soccer: sid !== "ufo:sprt:0x" });   // detail: futbal, hokej, volejbal
           }
           // 8. 11.: 1. strana futbalu mala 0 zápasov v okne (dlhodobé), zápasy boli až na 2.–3. strane -> nekončiť
           // pri prázdnej strane, len keď už ďalšia strana nie je
@@ -235,7 +236,7 @@
     if (due("nike-lists", listMs())) {
       // každý deň a šport je samostatný "reťazec" strán (order) – idú súbežne, v rámci reťazca po rade
       const chains = [];
-      for (const day of days) for (const menu of ["%2Ffutbal", "%2Ftenis", "%2Fvolejbal"]) chains.push([day, menu]);
+      for (const day of days) for (const menu of ["%2Ffutbal", "%2Ftenis", "%2Fvolejbal", "%2Fhokej"]) chains.push([day, menu]);
       await pool(chains, async ([day, menu]) => {
         let order = "";
         for (let page = 0; page < 20; page++) {

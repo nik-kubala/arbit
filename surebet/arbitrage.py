@@ -18,8 +18,9 @@ TWO_WAY_TOTALS = ("over", "under")
 
 
 def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[str, ...] | None:
-    if market.startswith("1h_"):          # 1. polčas: rovnaké výsledky ako celý zápas
-        market = market[3:]
+    for pre in ("1h_", "rt_", "sets_"):   # 1. polčas / riadny čas / sety: rovnaké výsledky ako základný trh
+        if market.startswith(pre):
+            market = market[len(pre):]
     if market == "h2h_regtime":   # 1X2 v riadnom čase (hokej, basketbal…)
         return ("home", "draw", "away")
     if market == "h2h":

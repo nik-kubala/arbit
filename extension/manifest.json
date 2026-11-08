@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Surebet zber kurzov",
-  "version": "1.11.1",
+  "version": "1.12.0",
   "description": "Pasívne číta kurzy z Fortuna, Niké a DOXXbet a overuje tipy na Tipsporte pre tvoj surebet server.",
   "permissions": [
     "storage"

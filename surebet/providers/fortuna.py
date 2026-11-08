@@ -38,7 +38,7 @@ SPORTS = {"ufo:sprt:00": "soccer", "ufo:sprt:0x": "tennis", "ufo:sprt:0w": "iceh
           "ufo:sprt:0m": "volleyball"}
 OUTCOME = {"1": "home", "0": "draw", "X": "draw", "2": "away"}
 DC = {"10": "1X", "1X": "1X", "02": "X2", "X2": "X2", "12": "12"}
-WINNER = {"Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)"}
+WINNER = {"Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Víťaz zápasu do rozhodnutia"}
 
 
 def _line(text: str) -> float | None:
@@ -177,10 +177,51 @@ class Fortuna:
                 Fortuna._add(ev, "h2h_regtime", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q,
                              {"home", "draw", "away"})
             elif sport in ("tennis", "volleyball", "icehockey") and mtype in WINNER and len(outs) == 2:
-                if sport == "icehockey" and mtype != "Víťaz zápasu (vrátane predĺženia)":
+                if sport == "icehockey" and mtype not in ("Víťaz zápasu (vrátane predĺženia)", "Víťaz zápasu do rozhodnutia"):
                     continue
                 Fortuna._add(ev, "h2h", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q,
                              {"home", "away"})
+            elif sport == "icehockey" and mtype in ("Počet gólov v zápase", "Počet gólov do rozhodnutia") \
+                    and len(outs) == 2:
+                # hokej: "v zápase" = riadny čas (rt_), "do rozhodnutia" = s predĺžením (ako Bet365/Tipsport totals_)
+                key = totals_key(_line(name))
+                if key:
+                    Fortuna._add(ev, ("rt_" if mtype == "Počet gólov v zápase" else "") + key, Fortuna._ou(outs), q,
+                                 {"over", "under"})
+            elif sport == "volleyball" and mtype.startswith("Počet setov v zápase") and len(outs) == 2:
+                key = totals_key(_line(name))
+                if key:
+                    Fortuna._add(ev, "sets_" + key, Fortuna._ou(outs), q, {"over", "under"})
+            elif sport == "icehockey" and mtype in ("Handicap v zápase", "Handicap do rozhodnutia") and len(outs) == 2:
+                # výsledky "1 (-0.5)" / "2 (+0.5)"
+                prices, home_line = {}, None
+                for o in outs:
+                    t = o["name"].strip()
+                    who = {"1": "home", "2": "away"}.get(t.split(" ")[0])
+                    if who:
+                        prices[who] = o["odds"]
+                        if who == "home":
+                            home_line = _line(t)
+                key = ah_key(home_line) if home_line is not None else None
+                if key and len(prices) == 2:
+                    Fortuna._add(ev, ("rt_" if mtype == "Handicap v zápase" else "") + key, prices, q, {"home", "away"})
+            elif sport == "volleyball" and mtype.startswith("Handicap setov v zápase") and len(outs) == 2:
+                # výsledky "Tím ±1.5"
+                prices, home_line = {}, None
+                for o in outs:
+                    t = o["name"].replace("\xa0", " ").strip()
+                    line = _line(t)
+                    team = _norm(t[: t.rfind(" ")]) if " " in t else ""
+                    who = "home" if team == home_n else "away" if team == away_n else None
+                    if who is None or line is None:
+                        prices = {}
+                        break
+                    prices[who] = o["odds"]
+                    if who == "home":
+                        home_line = line
+                key = ah_key(home_line) if home_line is not None else None
+                if key and len(prices) == 2:
+                    Fortuna._add(ev, "sets_" + key, prices, q, {"home", "away"})
             elif sport == "soccer" and mtype in ("Počet gólov", "Počet gólov v 1. polčase") and len(outs) == 2:
                 key = totals_key(_line(name))
                 if not key:
@@ -213,6 +254,14 @@ class Fortuna:
                 if key and len(prices) == 2:
                     Fortuna._add(ev, key, prices, q, {"home", "away"})
         return ev if ev.markets else None
+
+    @staticmethod
+    def _ou(outs: list) -> dict:
+        side = {}
+        for o in outs:
+            t = o["name"].strip()
+            side["over" if t.startswith(("Viac", "+")) else "under" if t.startswith(("Menej", "-")) else None] = o["odds"]
+        return side
 
     @staticmethod
     def _add(ev: Event, key: str, prices: dict, q, need: set) -> None:
