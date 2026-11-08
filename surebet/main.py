@@ -684,13 +684,13 @@ def _tipsport_web_check(best):
     return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
 
 
-def _fair_price(ev, key: str, out: str, max_age: float = 900) -> float | None:
+def _fair_price(ev, key: str, out: str, max_age: float = 900, books=None) -> float | None:
     """Férový kurz výsledku podľa ostrých stávkoviek (FAIR_BOOKS: Pinnacle, Betfair) bez ich marže.
     Dvojtip sa počíta z 1X2. Z viacerých stávkoviek berie VYŠŠÍ férový kurz (miernejšia kontrola)."""
     now, best = time.time(), None
     src_key = "h2h" if key == "dc" else key
     m = ev.markets.get(src_key) or {}
-    for book in config.FAIR_BOOKS:
+    for book in (books or config.FAIR_BOOKS):
         probs = {}
         for o, qs in m.items():
             q = next((q for q in qs if q.bookmaker.startswith(book) and q.price > 1
@@ -725,14 +725,20 @@ def _b365_off_market(sb) -> str | None:
     return None
 
 
+SOFT_FAIR_BOOKS = ("TipsportCZ", "FortunaSK", "NikeSK", "DOXXbet")   # len diagnostika – porovnanie s mäkkými stávkovkami
+
+
 def _b365_fair_info(sb) -> str | None:
     """Diagnostika do state.json: kurz Bet365 vs. férový kurz trhu (alebo prečo sa nedá porovnať)."""
     from .arbitrage import leg_market
     try:
         for l in sb.legs:
             if l.bookmaker == "Bet365":
-                fair = _fair_price(sb.event, leg_market(sb.market, l.outcome), l.outcome)
-                return f"{(l.price / fair - 1) * 100:+.1f} % (férový {fair:.3f})" if fair else "bez Pinnacle/Betfair"
+                key = leg_market(sb.market, l.outcome)
+                fair = _fair_price(sb.event, key, l.outcome)
+                soft = _fair_price(sb.event, key, l.outcome, books=SOFT_FAIR_BOOKS)
+                out = f"{(l.price / fair - 1) * 100:+.1f} % (férový {fair:.3f})" if fair else "bez Pinnacle/Betfair/Stake"
+                return out + (f"; mäkké {(l.price / soft - 1) * 100:+.1f} % ({soft:.3f})" if soft else "")
     except Exception:  # noqa: BLE001 – len diagnostika
         return None
     return None
