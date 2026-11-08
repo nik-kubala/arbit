@@ -79,6 +79,10 @@ BET365_VERIFY_MAX = int(os.getenv("BET365_VERIFY_MAX", "6"))             # max. 
 BET365_TRACK_SEC = int(os.getenv("BET365_TRACK_SEC", "0"))      # >0 = odoslaný tip: čerstvý Bet365 každých X s s prednosťou (0 = vypnuté)
 BET365_VERIFY_PER_MIN = int(os.getenv("BET365_VERIFY_PER_MIN", "30"))   # max. overení za minútu (limit Bet365)
 BET365_MAX_SEND_AGE_MIN = int(os.getenv("BET365_MAX_SEND_AGE_MIN", "15"))  # starší kurz Bet365 = neposlať
+# Kurz Bet365 vyšší ako férový kurz trhu (Pinnacle/Betfair bez marže) o viac ako X % = skoro isto starý kurz,
+# ktorý Bet365 už zmenil (8. 11. Villarreal B pod 3.5: tip 1.6154, na Bet365 1.44). 0 = vypnuté.
+BET365_OFFMARKET_PCT = float(os.getenv("BET365_OFFMARKET_PCT", "3"))
+FAIR_BOOKS = _list("FAIR_BOOKS") or ["Pinnacle", "Orbit"]
 BET365_VERIFY_NEAR = float(os.getenv("BET365_VERIFY_NEAR", "-1.5"))      # overiť aj takmer surebety od X %
 
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")

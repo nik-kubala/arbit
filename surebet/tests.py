@@ -201,6 +201,19 @@ def run():
     _o = format_others([_S(_ev, "h2h", 5.1, 100, [_L("home", "TipsportCZ", 2.75, 40, "https://t"),
                                                 _L("away", "Bet365", 2.1, 60, "https://b", slip="https://slip")])])
     assert "Ďalšie na tomto zápase" in _o and "2.75" in _o and "Tiket" in _o and "slip" in _o and "40.00" in _o, _o
+    # Bet365 nad férovým kurzom Pinnacle = starý kurz (Villarreal B pod 3.5: 1.6154 vs. trh ~1.5)
+    from .main import _b365_off_market, _fair_price
+    from .models import Quote as _Q
+    _e2 = _E(id="v", sport="soccer", league="L", home="Villarreal B", away="Torremolinos", start=datetime.now(timezone.utc))
+    _e2.add_quote("totals_3.5", "over", _Q("Pinnacle (PS3838)", 2.80))
+    _e2.add_quote("totals_3.5", "under", _Q("Pinnacle (PS3838)", 1.48))
+    for _o, _pr in (("home", 1.9), ("draw", 3.6), ("away", 4.0)):
+        _e2.add_quote("h2h", _o, _Q("Orbit (Betfair)", _pr))
+    assert abs(_fair_price(_e2, "totals_3.5", "under") - 1.5286) < 0.01
+    assert abs(_fair_price(_e2, "dc", "X2") - 1 / ((1/3.6 + 1/4.0) / (1/1.9 + 1/3.6 + 1/4.0))) < 1e-6
+    _bad = _S(_e2, "totals_3.5", 1.76, 100, [_L("over", "TipsportCZ", 2.75, 37), _L("under", "Bet365", 1.6154, 63)])
+    _ok = _S(_e2, "totals_3.5", 1.0, 100, [_L("over", "TipsportCZ", 3.10, 33), _L("under", "Bet365", 1.53, 67)])
+    assert _b365_off_market(_bad) and not _b365_off_market(_ok)
     # Fortuna: 1X2, dvojtip, góly X.5, hendikep (vlastná čiara tímu -> kľúč podľa domácich)
     from .providers.fortuna import Fortuna as _F
     fx = {"id": "f1", "_sport": "soccer", "_start": t, "participants": [

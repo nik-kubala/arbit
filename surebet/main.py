@@ -684,6 +684,60 @@ def _tipsport_web_check(best):
     return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
 
 
+def _fair_price(ev, key: str, out: str, max_age: float = 900) -> float | None:
+    """Férový kurz výsledku podľa ostrých stávkoviek (FAIR_BOOKS: Pinnacle, Betfair) bez ich marže.
+    Dvojtip sa počíta z 1X2. Z viacerých stávkoviek berie VYŠŠÍ férový kurz (miernejšia kontrola)."""
+    now, best = time.time(), None
+    src_key = "h2h" if key == "dc" else key
+    m = ev.markets.get(src_key) or {}
+    for book in config.FAIR_BOOKS:
+        probs = {}
+        for o, qs in m.items():
+            q = next((q for q in qs if q.bookmaker.startswith(book) and q.price > 1
+                      and (not q.updated or now - q.updated < max_age)), None)
+            if q:
+                probs[o] = 1 / q.price
+        need = {"home", "draw", "away"} if src_key == "h2h" and ev.sport == "soccer" else None
+        if len(probs) < 2 or (need and not need <= set(probs)):
+            continue
+        tot = sum(probs.values())
+        if key == "dc":
+            parts = {"1X": ("home", "draw"), "X2": ("draw", "away"), "12": ("home", "away")}.get(out)
+            p = sum(probs[x] for x in parts) / tot if parts else None
+        else:
+            p = probs.get(out, 0) / tot
+        if p and 0 < p < 1:
+            best = max(best or 0, 1 / p)
+    return best
+
+
+def _b365_off_market(sb) -> str | None:
+    """Popis, ak je kurz Bet365 v surebete výrazne nad férovým kurzom trhu (starý kurz), inak None."""
+    from .arbitrage import leg_market
+    if not config.BET365_OFFMARKET_PCT:
+        return None
+    for l in sb.legs:
+        if l.bookmaker != "Bet365":
+            continue
+        fair = _fair_price(sb.event, leg_market(sb.market, l.outcome), l.outcome)
+        if fair and l.price > fair * (1 + config.BET365_OFFMARKET_PCT / 100):
+            return f"{l.outcome} {l.price} vs. férový {fair:.3f} (+{(l.price / fair - 1) * 100:.1f} %)"
+    return None
+
+
+def _b365_fair_info(sb) -> str | None:
+    """Diagnostika do state.json: kurz Bet365 vs. férový kurz trhu (alebo prečo sa nedá porovnať)."""
+    from .arbitrage import leg_market
+    try:
+        for l in sb.legs:
+            if l.bookmaker == "Bet365":
+                fair = _fair_price(sb.event, leg_market(sb.market, l.outcome), l.outcome)
+                return f"{(l.price / fair - 1) * 100:+.1f} % (férový {fair:.3f})" if fair else "bez Pinnacle/Betfair"
+    except Exception:  # noqa: BLE001 – len diagnostika
+        return None
+    return None
+
+
 _HIGH_SKIP: dict[str, float] = {}                    # surebet -> kedy naposledy zalogované "vysoký zisk, starý kurz"
 _TS_MARKETS: dict[str, tuple[float, tuple]] = {}     # mid -> (mtime, rozparsovaný zápas z tipsport.sk)
 _TS_NEAR: list[float] = []                            # časy požiadaviek "takmer surebet" (limit za minútu)
@@ -957,6 +1011,15 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 log.info("Neoverený Bet365 (%s): %s – %s %.2f %% neodoslaný",
                          best.event.sport, best.event.home, best.event.away, best.profit_pct)
             continue
+        # Bet365 nad férovým kurzom trhu (Pinnacle/Betfair) = takmer isto starý kurz, ktorý Bet365 už zmenil
+        if not live and not silent and feed is not None:
+            off = _b365_off_market(best)
+            if off:
+                if _HIGH_SKIP.get("off|" + best.key, 0) < time.time() - 300:
+                    _HIGH_SKIP["off|" + best.key] = time.time()
+                    log.info("Bet365 mimo trhu: %s – %s %s %.2f %% neodoslaný (%s)",
+                             best.event.home, best.event.away, best.market, best.profit_pct, off)
+                continue
         verify_note = ""
         if not live and not silent and feed is not None and config.TIPSPORT_WEB_VERIFY \
                 and "extension" in config.PROVIDERS:
@@ -1033,7 +1096,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "events": len(events), "surebets_count": len(surebets), "new_messages": new,
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
                         for p, src in zip(providers, sources)],
-            "surebets": [_sb_dict(sb, first_seen.get(sb.key)) for sb in surebets[:200]],
+            "surebets": [dict(_sb_dict(sb, first_seen.get(sb.key)), b365_fair=_b365_fair_info(sb))
+                         for sb in surebets[:200]],
             "settings": {"min_profit": config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT,
                          "max_profit": config.LIVE_MAX_PROFIT if live else config.MAX_PROFIT,
                          "total_stake": config.TOTAL_STAKE, "currency": config.CURRENCY,

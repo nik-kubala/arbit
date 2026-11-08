@@ -84,3 +84,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Teraz každý kurz nesie čas svojej záložky a rovnaký trh sa berie z najčerstvejšej záložky.
   **8. 11. 04:06 používateľ: skúsiť `BET365_MAX_SEND_AGE_MIN=5`** (predtým 15). Zastavené tipy v logu „Starý Bet365: …“ – po hodine vyhodnotiť.
 - **8. 11. 2026 04:10: tip s Bet365, ktorý sa nedá overiť detailom (iný šport ako futbal/tenis, napr. volejbal, alebo bez veku kurzu), sa NEposiela** – volejbal Himeji: tip 1.7273, Bet365 už 1.44. Overovanie volejbalu = ďalšie Bet365 requesty, len so súhlasom.
+- **8. 11. 2026 04:20: Bet365 „mimo trhu“** (používateľ dal voľnú ruku: „urob s tým niečo“) – tip sa neposiela, ak je kurz Bet365
+  o viac ako `BET365_OFFMARKET_PCT` (3 %) nad férovým kurzom Pinnacle/Betfair bez marže (`FAIR_BOOKS`, dvojtip z 1X2).
+  Bez ďalších Bet365 requestov. Diagnostika `b365_fair` pri každom surebete v state.json, log „Bet365 mimo trhu: …“.
+  /api/debug-ps 04:14 vrátil 429 (limit plný) – neopakovať.
+
