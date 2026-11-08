@@ -85,6 +85,8 @@ BET365_OFFMARKET_PCT = float(os.getenv("BET365_OFFMARKET_PCT", "3"))
 BET365_OFFMARKET_SOFT_PCT = float(os.getenv("BET365_OFFMARKET_SOFT_PCT", "8"))   # keď chýba ostrá stávkovka
 BET365_EVENT_STALE_PCT = float(os.getenv("BET365_EVENT_STALE_PCT", "10"))   # iný kurz Bet365 v zápase X % nad trhom = zápas starý
 BET365_FAIR_OK_MAX_AGE_MIN = int(os.getenv("BET365_FAIR_OK_MAX_AGE_MIN", "15"))  # Bet365 pod trhom smie byť starší (0 = nie)
+BET365_VERIFY_SKIP_AT_FAIR = os.getenv("BET365_VERIFY_SKIP_AT_FAIR", "1") == "1"   # neoverovať Bet365, keď sedí s trhom
+BET365_VERIFY_SKIP_SILENT = os.getenv("BET365_VERIFY_SKIP_SILENT", "1") == "1"     # neoverovať tiché tipy (len história)
 FAIR_BOOKS = _list("FAIR_BOOKS") or ["Pinnacle", "Orbit", "Stake"]
 BET365_VERIFY_NEAR = float(os.getenv("BET365_VERIFY_NEAR", "-1.5"))      # overiť aj takmer surebety od X %
 

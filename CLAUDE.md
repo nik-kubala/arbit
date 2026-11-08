@@ -145,4 +145,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   „Počet gólov v zápase“→rt_, „do rozhodnutia“, „Handicap“→rt_ah; volejbal „Počet setov“, „Handicap sety“.
   Tipsport (PulseScore) hokej góly bez „do rozhodnutí“ → rt_totals (len TipsportCZ; Pinnacle/Stake hokej = s predĺžením, nepoužité).
   DOXXbet hokej/volejbal trhy zatiaľ nie (len víťaz). Bet365 volejbal sety zatiaľ nie (nové Bet365 požiadavky).
+- **8. 11. 2026 23:55: menej overovania Bet365 (vetva `feature/menej-overovania`)** – návrh používateľa: neplytvať požiadavkami,
+  porovnať s ostrým trhom (Betfair/Pinnacle). `BET365_VERIFY_SKIP_AT_FAIR=1`: tip, kde kurz Bet365 NIE JE nad férovým kurzom
+  Pinnacle/Betfair/Stake, sa neoveruje (stačí aj starší kurz, limit 15 min). `BET365_VERIFY_SKIP_SILENT=1`: tiché tipy sa neoverujú.
+  Overuje sa len Bet365 nad trhom alebo bez porovnania. Meranie v logu „Za 10 min: … Bet365 overenie: posledná minúta X, ušetrené Y“
+  a v `/api/blocked` (`_b365_verify_last_min`, `_b365_verify_skipped`). Návrat: obe na 0 v .env.
 

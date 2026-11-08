@@ -292,6 +292,13 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
         if (sb.event.sport not in ("soccer", "tennis", "icehockey") or not leg or sb.event.id in seen
                 or (leg.updated and now - leg.updated < config.BET365_VERIFY_AGE_SEC)):
             continue
+        # 8. 11. (používateľ): menej požiadaviek na overovanie. Kurz Bet365, ktorý sedí s trhom Pinnacle/Betfair/Stake
+        # (nie je nad férovým kurzom), netreba sťahovať znova – starý kurz je nebezpečný len nad trhom.
+        # Tiché tipy (len história) sa neoverujú vôbec.
+        if not is_tracked(sb) and ((config.BET365_VERIFY_SKIP_SILENT and _is_silent(sb))
+                                   or (config.BET365_VERIFY_SKIP_AT_FAIR and _b365_at_fair(sb))):
+            _VSKIP["n"] += 1
+            continue
         fi = next((q.ref for outs in sb.event.markets.values() for qs in outs.values() for q in qs
                    if q.bookmaker == "Bet365" and q.ref), None)
         if fi:
@@ -812,6 +819,7 @@ def _b365_fair_info(sb) -> str | None:
 
 
 _BLOCK = {"start": time.time(), "sent": 0, "why": {}}
+_VSKIP = {"n": 0}            # koľko overení Bet365 sa ušetrilo (kurz sedí s trhom / tichý tip)
 BLOCK_FILE = Path("blocked_stats.jsonl")
 
 
@@ -825,8 +833,12 @@ def _block_report(new: int) -> None:
     if time.time() - _BLOCK["start"] < 600:
         return
     why = {k: len(v) for k, v in _BLOCK["why"].items()}
-    log.info("Za 10 min: do Telegramu %d tipov; zastavené: %s", _BLOCK["sent"],
-             ", ".join(f"{k} {n}" for k, n in sorted(why.items(), key=lambda x: -x[1])) or "nič")
+    fetched = _b365_verifier.fetched_last_minute() if _b365_verifier else 0
+    log.info("Za 10 min: do Telegramu %d tipov; zastavené: %s; Bet365 overenie: posledná minúta %d stiahnutí, "
+             "ušetrené %d", _BLOCK["sent"],
+             ", ".join(f"{k} {n}" for k, n in sorted(why.items(), key=lambda x: -x[1])) or "nič", fetched, _VSKIP["n"])
+    why["_b365_verify_last_min"], why["_b365_verify_skipped"] = fetched, _VSKIP["n"]
+    _VSKIP["n"] = 0
     try:
         with BLOCK_FILE.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"at": time.time(), "sent": _BLOCK["sent"], "why": why,
