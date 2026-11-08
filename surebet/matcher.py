@@ -111,6 +111,10 @@ CLUB_ALIASES = {
     "waalwijk": "rkc", "rkc waalwijk": "rkc", "hellerup": "hik", "hik hellerup": "hik",
     "aalborg": "aab", "aalborg bk": "aab", "uc dublin": "ucd", "atletico mg": "atletico mineiro",
     "tigres uanl": "tigres", "vasco da gama": "vasco", "estudiantes lp": "estudiantes de la plata",
+    "lucerne": "luzern", "fc luzern": "luzern", "yb bern": "young boys", "yb": "young boys",
+    "bsc young boys": "young boys", "young boys bern": "young boys", "fac wien": "floridsdorfer ac",
+    "fac": "floridsdorfer ac", "matsumoto y fc": "matsumoto yamaga", "yamaga": "matsumoto yamaga",
+    "bw linz": "blau weiss linz", "fc blau weiss linz": "blau weiss linz",
 }
 
 

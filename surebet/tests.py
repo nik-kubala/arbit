@@ -220,6 +220,11 @@ def run():
     _e4.add_quote("totals_2.5", "under", _Q("Bet365", 2.5)); _e4.add_quote("totals_3.5", "under", _Q("Bet365", 1.6154))
     _e4.add_quote("totals_3.5", "over", _Q("TipsportCZ", 2.75))
     assert _b365_off_market(_S(_e4, "totals_3.5", 1.76, 100, [_L("over", "TipsportCZ", 2.75, 37), _L("under", "Bet365", 1.6154, 63)]))
+    from .main import _b365_at_fair
+    _e6 = _E(id="t", sport="tennis", league="", home="Halys", away="Harrison", start=datetime.now(timezone.utc))
+    _e6.add_quote("h2h", "home", _Q("Pinnacle (PS3838)", 2.25)); _e6.add_quote("h2h", "away", _Q("Pinnacle (PS3838)", 1.68))
+    assert _b365_at_fair(_S(_e6, "h2h", 1.2, 100, [_L("home", "Bet365", 2.25, 45), _L("away", "TipsportCZ", 1.84, 55)]))
+    assert not _b365_at_fair(_S(_e6, "h2h", 3.0, 100, [_L("home", "Bet365", 2.60, 40), _L("away", "TipsportCZ", 1.84, 60)]))
     _e3 = _E(id="h", sport="volleyball", league="L", home="Himeji", away="Denso", start=datetime.now(timezone.utc))
     _e3.add_quote("h2h", "home", _Q("FortunaSK", 1.45)); _e3.add_quote("h2h", "away", _Q("FortunaSK", 2.50))
     assert _b365_off_market(_S(_e3, "h2h", 2.15, 100, [_L("home", "Bet365", 1.7273, 59), _L("away", "TipsportCZ", 2.5, 41)]))

@@ -731,6 +731,23 @@ def _b365_event_stale(ev) -> str | None:
     return worst[1] if worst else None
 
 
+def _b365_at_fair(sb) -> bool:
+    """Kurz Bet365 nie je nad férovým kurzom ostrých stávkoviek (Pinnacle/Betfair/Stake) – surebet vzniká na druhej
+    stávkovke, Bet365 sedí s trhom. Taký kurz môže byť aj starší (BET365_FAIR_OK_MAX_AGE_MIN): starý kurz je nebezpečný,
+    len keď je NAD trhom (8. 11. tenis Halys: Bet365 2.25 = -3 % pod Pinnacle, zastavený len pre vek 6 min)."""
+    from .arbitrage import leg_market
+    if not config.BET365_FAIR_OK_MAX_AGE_MIN:
+        return False
+    legs = [l for l in sb.legs if l.bookmaker == "Bet365"]
+    if not legs or _b365_event_stale(sb.event):
+        return False
+    for l in legs:
+        fair = _fair_price(sb.event, leg_market(sb.market, l.outcome), l.outcome, max_age=600)
+        if not fair or l.price > fair:
+            return False
+    return True
+
+
 def _b365_off_market(sb) -> str | None:
     """Popis, ak je kurz Bet365 v surebete výrazne nad férovým kurzom trhu (starý kurz), inak None."""
     from .arbitrage import leg_market
@@ -1057,8 +1074,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue
         # PREMATCH: kurz Bet365 starší ako BET365_MAX_SEND_AGE_MIN neposielať – počkať na overenie čerstvým
         # detailom v ďalšom skene (overuje sa max. pár zápasov za sken, tento sa dostane na rad)
+        fair_ok = not live and feed is not None and _b365_at_fair(best)
         if not live and feed is not None and config.BET365_VERIFY and config.BET365_MAX_SEND_AGE_MIN and any(
-                l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > config.BET365_MAX_SEND_AGE_MIN * 60
+                l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > (
+                    config.BET365_FAIR_OK_MAX_AGE_MIN if fair_ok else config.BET365_MAX_SEND_AGE_MIN) * 60
                 for l in best.legs):
             if not silent:
                 _blocked("starý Bet365", best)
@@ -1070,7 +1089,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue
         # Bet365 kurz, ktorý nevieme overiť čerstvým detailom (volejbal, chýba vek kurzu) býva z výpisu líg
         # 20–40 min starý – 8. 11. volejbal Himeji: v tipe 1.7273, na Bet365 už 1.44. Taký tip neposielať.
-        if not live and not silent and feed is not None and config.BET365_VERIFY and any(
+        if not live and not silent and feed is not None and config.BET365_VERIFY and not fair_ok and any(
                 l.bookmaker == "Bet365" and (l.updated is None or best.event.sport not in ("soccer", "tennis"))
                 for l in best.legs):
             _blocked("neoverený Bet365", best)

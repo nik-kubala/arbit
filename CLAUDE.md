@@ -103,4 +103,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   a druhý ≥ 0.55, alebo jeden ≥ 0.95 a druhý ≥ 0.35 (dlhé meno); CZ/SK krajiny (`COUNTRY_PHRASES`), aliasy (Nottm Forest,
   Man City, Athletic Club, PSG…); +34 párov Bet365–Tipsport. Chybné spojenia na vzorke: 0 (Crystal Palace–Liverpool vs.
   –Charlton ostáva oddelené).
+- **8. 11. 2026 21:15: Bet365 „pod trhom“ smie byť starší** – keď kurz Bet365 v tipe NIE JE nad férovým kurzom
+  Pinnacle/Betfair/Stake (a zápas nie je starý), platí limit `BET365_FAIR_OK_MAX_AGE_MIN` (15 min) namiesto 5 min a prejde
+  aj tenis/volejbal bez veku kurzu. Starý kurz je nebezpečný len nad trhom. Cieľ: vrátiť tipy po 5 h bez tipu.
 
