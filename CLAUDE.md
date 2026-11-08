@@ -150,4 +150,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Pinnacle/Betfair/Stake, sa neoveruje (stačí aj starší kurz, limit 15 min). `BET365_VERIFY_SKIP_SILENT=1`: tiché tipy sa neoverujú.
   Overuje sa len Bet365 nad trhom alebo bez porovnania. Meranie v logu „Za 10 min: … Bet365 overenie: posledná minúta X, ušetrené Y“
   a v `/api/blocked` (`_b365_verify_last_min`, `_b365_verify_skipped`). Návrat: obe na 0 v .env.
+- **9. 11. 2026 00:15: vetva `diag/parovanie`** – v state.json `market_families` (stávkovka → šport → druh trhu → počet kurzov,
+  napr. icehockey rt_totals) a `near_misses` (raz za 5 min, ~0,5 s: nespárované zápasy s podobným menom v blízkom čase, bez spoločnej
+  stávkovky – kandidáti na aliasy). Na uložených dátach našlo: Penybont/Pen-y-Bont, Dinamo Bucharest/Bucuresti, HUSA/Hassania Agadir,
+  AB/AB Gladsaxe, Limonest… – doplnené aliasy a CITY bucharest→bucuresti.
 

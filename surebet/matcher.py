@@ -86,7 +86,8 @@ COUNTRIES_CS = {
 }
 STOPWORDS |= {"republic", "bk", "nk", "hk", "if", "ik", "zbrojovka"}   # "Czech Republic" = "Česko", "BK Hacken" = "Häcken"
 CITY = {"munich": "munchen", "prague": "praha", "vienna": "wien", "cologne": "koln", "turin": "torino",
-        "milan": "milano", "rome": "roma", "lisbon": "lisboa", "belgrade": "beograd", "warsaw": "warszawa"}
+        "milan": "milano", "rome": "roma", "lisbon": "lisboa", "belgrade": "beograd", "warsaw": "warszawa",
+        "bucharest": "bucuresti", "bukurest": "bucuresti", "bukarest": "bucuresti"}
 
 
 # Kluby, ktoré stávkovky volajú úplne inak (doplniť podľa auditu párovania): názov -> spoločný názov
@@ -115,6 +116,9 @@ CLUB_ALIASES = {
     "bsc young boys": "young boys", "young boys bern": "young boys", "fac wien": "floridsdorfer ac",
     "fac": "floridsdorfer ac", "matsumoto y fc": "matsumoto yamaga", "yamaga": "matsumoto yamaga",
     "bw linz": "blau weiss linz", "fc blau weiss linz": "blau weiss linz",
+    "pen y bont": "penybont", "pen y bont fc": "penybont", "husa agadir": "hassania agadir",
+    "hassania union sport agadir": "hassania agadir", "uts rabat": "union touarga", "ab gladsaxe": "ab",
+    "gaziantep fk": "gaziantep", "gazisehir gaziantep": "gaziantep", "gaziantep srl": "gaziantep srl",
 }
 
 

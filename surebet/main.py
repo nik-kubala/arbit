@@ -547,6 +547,61 @@ def _pair_stats(events: list, a: str = "TipsportCZ", b: str = "Bet365") -> dict:
     return out
 
 
+def _market_families(events: list) -> dict:
+    """Diagnostika: koľko kurzov má každá stávkovka v každom druhu trhu a športe (napr. icehockey rt_totals)."""
+    from .markets import split_prefix
+    out: dict = {}
+    for ev in events:
+        for key, outs in ev.markets.items():
+            pre, base = split_prefix(key)
+            fam = pre + base.split("_")[0]
+            for qs in outs.values():
+                for q in qs:
+                    d = out.setdefault(q.bookmaker, {}).setdefault(ev.sport, {})
+                    d[fam] = d.get(fam, 0) + 1
+    return out
+
+
+_NEAR = {"at": 0.0, "rows": []}
+
+
+def _near_misses(events: list) -> list:
+    """Diagnostika chýb v názvoch: dvojice zlúčených zápasov (rovnaký šport, blízky čas, žiadna spoločná stávkovka),
+    ktoré sa menami podobajú, ale párovanie ich NEspojilo. Počíta sa raz za 5 min (je to drahšie)."""
+    from .matcher import similarity
+    if time.time() - _NEAR["at"] < 300:
+        return _NEAR["rows"]
+    _NEAR["at"] = time.time()
+    lim = datetime.now(timezone.utc) + timedelta(hours=24)
+    by: dict = {}
+    for ev in events:
+        if ev.start <= lim and not ev.live:
+            books = frozenset(q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs)
+            by.setdefault(ev.sport, []).append((ev, books))
+    rows = []
+    for sport, lst in by.items():
+        win = 8 * 3600 if sport == "tennis" else 3 * 3600
+        lst.sort(key=lambda x: x[0].start)
+        for i, (a, ba) in enumerate(lst):
+            for b, bb in lst[i + 1:]:
+                dt = (b.start - a.start).total_seconds()
+                if dt > win:
+                    break
+                if ba & bb:
+                    continue
+                s1, s2 = similarity(a.home, b.home), similarity(a.away, b.away)
+                t1, t2 = similarity(a.home, b.away), similarity(a.away, b.home)
+                if s1 + s2 < t1 + t2:
+                    s1, s2 = t1, t2
+                if max(s1, s2) >= 0.8 and min(s1, s2) >= 0.3 or (s1 + s2) / 2 >= 0.6:
+                    rows.append({"sport": sport, "score": round((s1 + s2) / 2, 2), "dt_min": round(dt / 60),
+                                 "a": f"{a.home} – {a.away}", "a_books": sorted(ba)[:4],
+                                 "b": f"{b.home} – {b.away}", "b_books": sorted(bb)[:4]})
+    rows.sort(key=lambda r: -r["score"])
+    _NEAR["rows"] = rows[:80]
+    return _NEAR["rows"]
+
+
 def _league_gaps(events: list) -> dict:
     """Futbal: ligy Bet365, kde Tipsport má góly (totals) a Bet365 nie (nie je v detaile líg) – kandidáti
     na BET365_DETAIL_LEAGUES. Plus využitie líg, ktoré v detaile sú."""
@@ -1236,6 +1291,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "books": _book_stats(events),
             "pairs": _pair_stats(events) if not live else None,
             "league_gaps": _league_gaps(events) if not live else None,
+            "market_families": _market_families(events) if not live else None,
+            "near_misses": _near_misses(events) if not live else None,
             "ext_check": _ext_check(events) if not live else None,
         })
     except OSError:
