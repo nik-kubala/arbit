@@ -497,8 +497,10 @@ def parse_doxx(caps: list[dict]) -> list[Event]:
         if not isinstance(d, dict) or not isinstance(d.get("Event"), dict):
             continue
         ev = evs.get(d["Event"].get("EventID"))
-        if ev is None or ev.sport != "soccer":
+        if ev is None or ev.sport not in ("soccer", "icehockey"):
             continue
+        # hokej: DOXXbet "Výsledok" aj "Počet gólov" sú v riadnom čase (60 min) -> h2h_regtime, rt_totals_
+        pre = "rt_" if ev.sport == "icehockey" else ""
         cts, by = _doxx_lists(d)
         for ct in cts:
             if ct.get("EventChanceTypeStatus") != "active" or ct.get("LiveBetting") == "Y":
@@ -506,11 +508,14 @@ def parse_doxx(caps: list[dict]) -> list[Event]:
             tips, cid = by.get(ct.get("EventChanceTypeID"), {}), ct.get("ChanceTypeID")
             line = _num(str(ct.get("ParamLimit") or ""))
             if ct.get("ChanceTypeName") == "Výsledok":
-                _doxx_main(ev, "soccer", tips, ts, link)
+                _doxx_main(ev, ev.sport, tips, ts, link)
             elif cid == "uf:18" and line is not None and (key := totals_key(line)):
+                key = pre + key
                 ev.markets.pop(key, None)
                 _add(ev, key, {"over": tips.get("1"), "under": tips.get("2")}, "DOXXbet", link, ts,
                      {"over", "under"}, str(ev.id[5:]))
+            elif ev.sport != "soccer":
+                continue
             elif cid == "uf:68" and line is not None and (key := totals_key(line)):      # 1. polčas góly
                 key = "1h_" + key
                 ev.markets.pop(key, None)

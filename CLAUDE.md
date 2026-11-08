@@ -154,4 +154,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   napr. icehockey rt_totals) a `near_misses` (raz za 5 min, ~0,5 s: nespárované zápasy s podobným menom v blízkom čase, bez spoločnej
   stávkovky – kandidáti na aliasy). Na uložených dátach našlo: Penybont/Pen-y-Bont, Dinamo Bucharest/Bucuresti, HUSA/Hassania Agadir,
   AB/AB Gladsaxe, Limonest… – doplnené aliasy a CITY bucharest→bucuresti.
+- **9. 11. 2026 00:20: vetva `feature/doxx-hokej`** – DOXXbet hokej z detailu: „Výsledok“ → h2h_regtime, uf:18 „Počet gólov“ →
+  rt_totals_ (riadny čas; DOXX nemá samostatné góly s predĺžením). Overiť po nasadení v `market_families`/porovnaním s Fortuna rt_.
 
