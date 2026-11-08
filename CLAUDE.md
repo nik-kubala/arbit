@@ -156,4 +156,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   AB/AB Gladsaxe, Limonest… – doplnené aliasy a CITY bucharest→bucuresti.
 - **9. 11. 2026 00:20: vetva `feature/doxx-hokej`** – DOXXbet hokej z detailu: „Výsledok“ → h2h_regtime, uf:18 „Počet gólov“ →
   rt_totals_ (riadny čas; DOXX nemá samostatné góly s predĺžením). Overiť po nasadení v `market_families`/porovnaním s Fortuna rt_.
+- **9. 11. 2026 00:20 (používateľ: „urobme to“):** server číta dáta z rozšírenia každé 2 s (bolo 5), čakanie na overenie
+  Tipsportu `TIPSPORT_WEB_WAIT` 5 s (bolo 8), v paneli (Prehľad) tabuľka „Čerstvosť kurzov“ podľa stávkovky (state.books).
+  Zostáva: DOXXbet volejbal sety (čaká na vzorku dát), Bet365 volejbal sety / častejšie ligy podľa merania úspory overovania.
 

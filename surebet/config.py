@@ -54,7 +54,7 @@ EXTENSION_BOOKS = _list("EXTENSION_BOOKS", "fortuna,nike,doxxbet")   # z Chrome 
 # Pred odoslaním tipu s Tipsportom stiahne rozšírenie zápas priamo z tipsport.sk a tip ide von len ak platí.
 # Ak rozšírenie do TIPSPORT_WEB_WAIT s neodpovie (Chrome zavretý), tip ide ako doteraz s poznámkou.
 TIPSPORT_WEB_VERIFY = os.getenv("TIPSPORT_WEB_VERIFY", "1") == "1"
-TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "8"))
+TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "5"))   # 9. 11.: 8 -> 5 s
 # „takmer surebety“ s Tipsportom dotiahnuť z tipsport.sk vopred – max. toľko zápasov za minútu (účet používateľa!)
 TIPSPORT_NEAR_PER_MIN = int(os.getenv("TIPSPORT_NEAR_PER_MIN", "6"))
 INGEST_MAX_AGE_MIN = float(os.getenv("INGEST_MAX_AGE_MIN", "10"))     # staršie zachytené kurzy ignorovať

@@ -82,7 +82,7 @@ def build_providers(demo: bool):
         from .providers.extension import ExtensionFeed
         for book in config.EXTENSION_BOOKS:
             f = ExtensionFeed(book, config.INGEST_MAX_AGE_MIN, config.MAX_HOURS_AHEAD)
-            providers.append(Throttled(f, 5, f.name, group=f.group))
+            providers.append(Throttled(f, 2, f.name, group=f.group))   # 9. 11.: 5 -> 2 s (tipy zo SK o ~3 s skôr)
     if "fortuna" in config.PROVIDERS:
         from .providers import Throttled
         from .providers.fortuna import Fortuna

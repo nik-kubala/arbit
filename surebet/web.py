@@ -871,6 +871,7 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    <div class="card"><div class="k">Aktuálne surebety</div><div class="v">${s.surebets_count??"–"}</div><div class="k">min. ${s.settings?.min_profit??"?"} %</div></div>
    <div class="card"><div class="k">🔴 LIVE</div><div class="v">${L.surebets_count??"–"}</div><div class="k">${L.updated?"live zápasov "+L.events+" · pred "+ago(L.updated):"live vypnuté"}</div></div></div>
    <h2>Zdroje</h2><div class="grid">${src||'<div class="empty">Zatiaľ žiadny sken</div>'}</div>
+   <h2>Čerstvosť kurzov</h2><div class="grid">${Object.entries(s.books||{}).sort((a,b)=>(a[1].age_med??1e9)-(b[1].age_med??1e9)).map(([b,v])=>{const f=x=>x==null?"–":x<90?x+" s":x<5400?Math.round(x/60)+" min":(x/3600).toFixed(1)+" h";const c=v.age_med==null?"":v.age_med<60?"#16a34a":v.age_med<300?"#ca8a04":"#dc2626";return `<div class="card"><div class="k">${esc(b==="TipsportCZ"?"Tipsport":b)}</div><div class="v" style="color:${c}">${f(v.age_med)}</div><div class="k">typický vek · 10 % starších ako ${f(v.age_p90)} · ${v.quotes} kurzov</div></div>`}).join("")||'<div class="empty">–</div>'}</div>
    <h2>Ovládanie</h2><div class="row">
    <button class="btn primary" onclick="svc('restart')">Reštartovať scanner</button>
    <button class="btn" onclick="svc('start')">Spustiť</button><button class="btn danger" onclick="svc('stop')">Zastaviť</button>
