@@ -711,23 +711,48 @@ def _fair_price(ev, key: str, out: str, max_age: float = 900, books=None) -> flo
     return best
 
 
+def _b365_event_stale(ev) -> str | None:
+    """Starý zápas na Bet365: hocijaký iný kurz Bet365 v tomto zápase je o viac ako BET365_EVENT_STALE_PCT nad
+    férovým kurzom Pinnacle/Betfair/Stake (8. 11.: Villarreal B pod 2.5 +18 % -> aj pod 3.5 bol starý;
+    Maledivy AH +0.5 +23 % -> aj AH +1.5). Bet365 má maržu, normálne je pod férovým kurzom."""
+    if not config.BET365_EVENT_STALE_PCT:
+        return None
+    worst = None
+    for key, outs in ev.markets.items():
+        for out, qs in outs.items():
+            q = next((q for q in qs if q.bookmaker == "Bet365"), None)
+            if not q:
+                continue
+            fair = _fair_price(ev, key, out)
+            if fair and q.price > fair * (1 + config.BET365_EVENT_STALE_PCT / 100):
+                r = q.price / fair - 1
+                if not worst or r > worst[0]:
+                    worst = (r, f"{key} {out} {q.price} vs. férový {fair:.3f} (+{r * 100:.0f} %)")
+    return worst[1] if worst else None
+
+
 def _b365_off_market(sb) -> str | None:
     """Popis, ak je kurz Bet365 v surebete výrazne nad férovým kurzom trhu (starý kurz), inak None."""
     from .arbitrage import leg_market
     if not config.BET365_OFFMARKET_PCT:
         return None
+    others = {l.bookmaker for l in sb.legs if l.bookmaker != "Bet365"}
     for l in sb.legs:
         if l.bookmaker != "Bet365":
             continue
         key = leg_market(sb.market, l.outcome)
         fair, pct, src = _fair_price(sb.event, key, l.outcome), config.BET365_OFFMARKET_PCT, "Pinnacle/Betfair/Stake"
         if not fair and config.BET365_OFFMARKET_SOFT_PCT:
-            # bez ostrej stávkovky: porovnanie s Tipsportom/Fortunou/Niké/DOXX – každý surebet proti nim je
-            # o ich maržu (~4–7 %) nad ich férovým kurzom, preto vyšší prah (8. 11.: Himeji +9 %, Zeren +17 %)
-            fair, pct, src = (_fair_price(sb.event, key, l.outcome, books=SOFT_FAIR_BOOKS),
-                              config.BET365_OFFMARKET_SOFT_PCT, "Tipsport/Fortuna/Niké/DOXX")
+            # bez ostrej stávkovky: porovnanie s Tipsportom/Fortunou/Niké/DOXX, ktoré NIE SÚ druhou nohou surebetu
+            # (proti druhej nohe je surebet vždy o jej maržu nad jej férovým kurzom) – vyšší prah, mäkké kurzy
+            soft = tuple(b for b in SOFT_FAIR_BOOKS if b not in others)
+            fair, pct, src = (_fair_price(sb.event, key, l.outcome, books=soft) if soft else None,
+                              config.BET365_OFFMARKET_SOFT_PCT, "/".join(soft))
         if fair and l.price > fair * (1 + pct / 100):
             return f"{l.outcome} {l.price} vs. férový {fair:.3f} podľa {src} (+{(l.price / fair - 1) * 100:.1f} %)"
+        stale = _b365_event_stale(sb.event)
+        if stale:
+            return "iný kurz Bet365 v zápase je starý: " + stale
     return None
 
 
@@ -744,7 +769,9 @@ def _b365_fair_info(sb) -> str | None:
                 fair = _fair_price(sb.event, key, l.outcome)
                 soft = _fair_price(sb.event, key, l.outcome, books=SOFT_FAIR_BOOKS)
                 out = f"{(l.price / fair - 1) * 100:+.1f} % (férový {fair:.3f})" if fair else "bez Pinnacle/Betfair/Stake"
-                return out + (f"; mäkké {(l.price / soft - 1) * 100:+.1f} % ({soft:.3f})" if soft else "")
+                ev_st = _b365_event_stale(sb.event)
+                return out + (f"; mäkké {(l.price / soft - 1) * 100:+.1f} % ({soft:.3f})" if soft else "") + \
+                    (f"; zápas starý: {ev_st}" if ev_st else "")
     except Exception:  # noqa: BLE001 – len diagnostika
         return None
     return None

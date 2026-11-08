@@ -83,6 +83,7 @@ BET365_MAX_SEND_AGE_MIN = int(os.getenv("BET365_MAX_SEND_AGE_MIN", "15"))  # sta
 # ktorý Bet365 už zmenil (8. 11. Villarreal B pod 3.5: tip 1.6154, na Bet365 1.44). 0 = vypnuté.
 BET365_OFFMARKET_PCT = float(os.getenv("BET365_OFFMARKET_PCT", "3"))
 BET365_OFFMARKET_SOFT_PCT = float(os.getenv("BET365_OFFMARKET_SOFT_PCT", "8"))   # keď chýba ostrá stávkovka
+BET365_EVENT_STALE_PCT = float(os.getenv("BET365_EVENT_STALE_PCT", "10"))   # iný kurz Bet365 v zápase X % nad trhom = zápas starý
 FAIR_BOOKS = _list("FAIR_BOOKS") or ["Pinnacle", "Orbit", "Stake"]
 BET365_VERIFY_NEAR = float(os.getenv("BET365_VERIFY_NEAR", "-1.5"))      # overiť aj takmer surebety od X %
 

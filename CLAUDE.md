@@ -92,4 +92,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (`BET365_OFFMARKET_SOFT_PCT`; surebet proti mäkkej stávkovke je vždy o jej maržu nad jej férovým kurzom).
   Zistenie 04:20: tiché surebety Bet365 vs. Pinnacle mali Bet365 +10 až +90 % nad férovým kurzom pri „veku“ 2–4 min –
   čas updatedAt z PulseScore pri Bet365 nezaručuje čerstvý kurz.
+  Navyše `BET365_EVENT_STALE_PCT` (10 %): keď je HOCIJAKÝ kurz Bet365 v zápase 10 % nad ostrým férovým kurzom, celý zápas
+  na Bet365 je starý -> žiadny tip s Bet365 z neho (Villarreal B pod 2.5 +18 % => aj pod 3.5; Maledivy AH +0.5 +23 %).
+  Mäkké referencie nikdy nezahŕňajú stávkovku druhej nohy surebetu.
 
