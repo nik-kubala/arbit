@@ -52,6 +52,8 @@ SETTINGS = {
     "RESEND_DELTA": ("Znova poslať pri zmene zisku o (p. b.)", "number"),
     "EDIT_WINDOW_SEC": ("Zlepšený tip prepísať v pôvodnej správe len do X s od odoslania (potom nová správa)", "number"),
     "HIGH_PROFIT_MAX_AGE_SEC": ("Tip nad „Varovanie nad“ poslať len s kurzami nie staršími ako X s", "number"),
+    "OFF_SPORTS": ("Vypnuté športy – nesťahujú sa ani neporovnávajú (napr. ice-hockey; prázdne = všetky zapnuté)", "list"),
+    "BET365_HOCKEY_DETAIL": ("Bet365 hokej – detail zápasu (1X2 riadny čas, dvojtip), max. 8 požiadaviek/min (1 = zapnuté)", "text"),
     "BET365_MAX_SEND_AGE_MIN": ("Bet365 – neposlať tip s kurzom starším ako X min", "number"),
     "BET365_OFFMARKET_PCT": ("Bet365 – neposlať, ak je kurz o viac ako X % nad férovým kurzom Pinnacle/Betfair (0 = vypnuté)", "number"),
     "BET365_FAIR_OK_MAX_AGE_MIN": ("Bet365 – keď kurz nie je nad trhom Pinnacle/Betfair/Stake, smie byť starý až X min (0 = vypnuté)", "number"),
