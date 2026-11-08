@@ -89,6 +89,20 @@ BET365_VERIFY_SKIP_AT_FAIR = os.getenv("BET365_VERIFY_SKIP_AT_FAIR", "1") == "1"
 BET365_VERIFY_SKIP_SILENT = os.getenv("BET365_VERIFY_SKIP_SILENT", "1") == "1"     # neoverovať tiché tipy (len história)
 FAIR_BOOKS = _list("FAIR_BOOKS") or ["Pinnacle", "Orbit", "Stake"]
 BET365_VERIFY_NEAR = float(os.getenv("BET365_VERIFY_NEAR", "-1.5"))      # overiť aj takmer surebety od X %
+# 9. 11.: voľný limit Bet365 (v noci / mimo špičky je využitých ~15 z 60 req/min) – využiť na čerstvejšie kurzy.
+# Keď za poslednú minútu išlo menej ako BET365_SPARE_BELOW requestov: detail líg s pauzou BET365_DETAIL_SPARE_SEC
+# (namiesto BET365_DETAIL_INTERVAL_SEC) a vzdialenejšie ligy každých BET365_DETAIL_WARM_SPARE_SEC (5 min namiesto 10 min).
+BET365_SPARE_BELOW = int(os.getenv("BET365_SPARE_BELOW", "35"))           # 0 = vypnuté (ako pred 9. 11.)
+BET365_DETAIL_SPARE_SEC = int(os.getenv("BET365_DETAIL_SPARE_SEC", "8"))
+BET365_DETAIL_WARM_SPARE_SEC = int(os.getenv("BET365_DETAIL_WARM_SPARE_SEC", "300"))
+# Predstih: zápasy blízko surebetu (najlepšie kurzy dávajú zisk od BET365_NEAR_PCT %) – čerstvý detail zápasu Bet365
+# (/events/{fi}, čerstvejší ako výpis ligy) na pozadí, len keď je limit voľný (< BET365_NEAR_BELOW za minútu).
+# Čerstvý kurz sa použije pri hľadaní surebetov (nie až pri overení) -> surebet sa nájde skôr.
+BET365_NEAR_PREFETCH = int(os.getenv("BET365_NEAR_PREFETCH", "1"))
+BET365_NEAR_PCT = float(os.getenv("BET365_NEAR_PCT", "-3"))
+BET365_NEAR_BELOW = int(os.getenv("BET365_NEAR_BELOW", "45"))
+BET365_NEAR_PER_MIN = int(os.getenv("BET365_NEAR_PER_MIN", "20"))
+BET365_NEAR_REFRESH_SEC = int(os.getenv("BET365_NEAR_REFRESH_SEC", "60"))  # ten istý zápas najskôr po X s
 
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 SPORTS = [s.strip() for s in os.getenv(
@@ -158,3 +172,9 @@ EXCHANGE_COMMISSION = float(os.getenv("EXCHANGE_COMMISSION", "0.03"))
 EXCHANGE_MIN_LIQUIDITY = float(os.getenv("EXCHANGE_MIN_LIQUIDITY", "50"))
 # Tipsport cez /{sport}/events (všetky ligy so všetkými trhmi). 0 = starý spôsob (ligy + detaily líg)
 TIPSPORT_EVENTS_API = os.getenv("TIPSPORT_EVENTS_API", "1") == "1"
+
+# 9. 11.: rozšírenie – "horúce" zápasy blízko surebetu (od EXT_HOT_PCT %) obnovuje každých ~6 s (Fortuna, Niké),
+# DOXXbet ~10 s a max. EXT_HOT_MAX_DOXX zápasov (blokuje pri vyššom tempe). Tempo stále stráži strop rozšírenia.
+EXT_HOT_PCT = float(os.getenv("EXT_HOT_PCT", "-2"))
+EXT_HOT_MAX = int(os.getenv("EXT_HOT_MAX", "15"))
+EXT_HOT_MAX_DOXX = int(os.getenv("EXT_HOT_MAX_DOXX", "5"))

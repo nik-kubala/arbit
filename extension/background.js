@@ -13,7 +13,7 @@ async function loadWanted() {
     if (r.ok) wanted = await r.json();
   } catch (e) {}
 }
-setInterval(loadWanted, 20000);
+setInterval(loadWanted, 5000);   // 9. 11.: 20 -> 5 s (horúce zápasy blízko surebetu)
 loadWanted();
 
 // Karty stávkoviek dostávajú každých 100 ms "tik" – v karte na pozadí Chrome brzdí časovače, tiky z pozadia
@@ -24,7 +24,7 @@ setInterval(() => {
   tickN++;
   for (const id of tabs) {
     chrome.tabs.sendMessage(id, { type: "tick" }).catch(() => tabs.delete(id));
-    if (tickN % 150 === 0) chrome.tabs.sendMessage(id, { type: "wanted", wanted: wanted.wanted }).catch(() => {});
+    if (tickN % 50 === 0) chrome.tabs.sendMessage(id, { type: "wanted", wanted: wanted.wanted, hot: wanted.hot || {} }).catch(() => {});
   }
 }, 100);
 

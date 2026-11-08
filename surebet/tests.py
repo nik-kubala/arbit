@@ -430,6 +430,33 @@ def run():
     from .markets import swapped_key as _sw
     assert _ro("sets_ah_-1.5", {}) == ("home", "away") and _ro("rt_totals_5.5", {}) == ("over", "under")
     assert _sw("rt_ah_-1.5") == "rt_ah_+1.5" and _sw("sets_ah_+1.5") == "sets_ah_-1.5"
+    # 9. 11.: čerstvý detail Bet365 z pamäte sa použije pri hľadaní (len trhy, ktoré má; len keď je novší)
+    import time as _t
+    from . import main as _mn
+    from .models import Event as _Ev, Quote as _Q
+    from datetime import datetime as _dt, timezone as _tz
+    _now = _t.time()
+    _me = _Ev(id="m", sport="icehockey", league="", home="Sparta", away="Kometa", start=_dt.now(_tz.utc))
+    _me.add_quote("h2h", "home", _Q("Bet365", 1.80, updated=_now - 900, ref="77"))
+    _me.add_quote("h2h_regtime", "home", _Q("Bet365", 2.40, updated=_now - 900, ref="77"))
+    _me.add_quote("h2h", "home", _Q("TipsportCZ", 1.75, updated=_now))
+    _fe = _Ev(id="b365:77", sport="icehockey", league="", home="Sparta", away="Kometa", start=_me.start)
+    _fe.add_quote("h2h", "home", _Q("Bet365", 1.95, updated=_now - 20, ref="77"))
+
+    class _V:
+        def cached(self, fi, sport):
+            return (_now - 5, _fe) if fi == "77" else None
+    _old, _mn._b365_verifier = _mn._b365_verifier, _V()
+    try:
+        _mn._b365_overlay([_me])
+    finally:
+        _mn._b365_verifier = _old
+    _b = {q.bookmaker: q.price for q in _me.markets["h2h"]["home"]}
+    assert _b == {"Bet365": 1.95, "TipsportCZ": 1.75}, _b
+    assert _me.markets["h2h_regtime"]["home"][0].price == 2.40          # trh, ktorý detail nemá, ostal
+    from .providers import RateLimiter as _RL
+    _RL.wait("test-used", 0)
+    assert _RL.used("test-used") == 1
     print("Všetky testy prešli ✅")
 
 

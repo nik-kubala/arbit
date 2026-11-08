@@ -32,7 +32,10 @@ class Throttled:
                 self._last = time.time() - self.interval + 60
                 return self._cache
             # Keď nič neprišlo (chyba), skús znova o 5 min namiesto čakania na celý interval
-            wait = self.interval if self._cache else min(self.interval, 300)
+            interval = self.interval
+            if hasattr(self.provider, "next_interval"):      # zdroj si vie pauzu skrátiť (voľný limit)
+                interval = self.provider.next_interval(interval)
+            wait = interval if self._cache else min(interval, 300)
             self._last = time.time() - (self.interval - wait)
             log.info("%s: stiahnuté %d zápasov (ďalšie o %d s)", self.name, len(self._cache), wait)
         return self._cache
@@ -43,6 +46,7 @@ class RateLimiter:
     Používajú ho prematch aj live sťahovanie naraz, takže sa navzájom nepredbiehajú."""
     _locks: dict[str, threading.Lock] = {}
     _last: dict[str, float] = {}
+    _hist: dict[str, list] = {}           # časy posledných requestov (využitie limitu)
     _guard = threading.Lock()
 
     @classmethod
@@ -54,6 +58,16 @@ class RateLimiter:
             if delay > 0:
                 time.sleep(delay)
             cls._last[key] = time.time()
+            h = cls._hist.setdefault(key, [])
+            h.append(cls._last[key])
+            if len(h) > 400:
+                del h[:200]
+
+    @classmethod
+    def used(cls, key: str, sec: float = 60) -> int:
+        """Koľko requestov na stávkovku išlo za posledných `sec` sekúnd (koľko limitu je voľného)."""
+        now = time.time()
+        return sum(1 for t in cls._hist.get(key, ()) if now - t < sec)
 
     @classmethod
     def backoff(cls, key: str, sec: float) -> None:

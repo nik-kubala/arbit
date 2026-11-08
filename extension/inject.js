@@ -121,10 +121,12 @@
   // zachytí wrapper vyššie a pošlú sa na server. Beží len v jednej karte na stávkovku. Len prematch.
   let CFG = { collect: true, hours: 32, rps: 1, roundSec: 120 };
   let WANTED = [];        // ID zápasov, ku ktorým server chce detail (najbližšie prvé)
+  let HOT = [];           // 9. 11.: zápasy blízko surebetu – detail každých ~6 s (DOXXbet ~10 s) mimo bežného kola
   window.addEventListener("message", (e) => {
     if (e.source !== window || !e.data) return;
     if (e.data.__surebetCfg) CFG = Object.assign(CFG, e.data.__surebetCfg);
     if (Array.isArray(e.data.__surebetWanted)) WANTED = e.data.__surebetWanted.map(String);
+    if (Array.isArray(e.data.__surebetHot)) HOT = e.data.__surebetHot.map(String);
   });
   // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
   // po 30 s, ostatné po 60 s), max. 60 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
@@ -257,6 +259,24 @@
       body: JSON.stringify({ eventId: Number(id) }) }));
   }
   const ROUND = { fortuna: roundFortuna, nike: roundNike, doxxbet: roundDoxx };
+  const DETAIL = {
+    fortuna: (id) => getJ(`https://api.ifortuna.sk/offer/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, { headers: { Accept: "application/json" } }),
+    nike: (id) => getJ(`/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=${encodeURIComponent(id)}`),
+    doxxbet: (id) => getJ("/offer/GetOfferEventDetail", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ eventId: Number(id) }) }),
+  };
+  // Horúce zápasy: samostatná rýchla slučka (každé 2 s pozrie, čo treba obnoviť). Tempo stráži spoločný pace.
+  async function hotLoop() {
+    const every = site === "doxxbet" ? 10000 : 6000;
+    for (;;) {
+      await sleep(2000);
+      if (!CFG.collect || Date.now() < blockedUntil || !HOT.length || !iAmLeader()) continue;
+      const now = Date.now();
+      const todo = HOT.filter((id) => now - (lastDetail[id] || 0) >= every);
+      todo.forEach((id) => { lastDetail[id] = now; });
+      try { await pool(todo, DETAIL[site], Math.min(3, K())); } catch (e) {}
+    }
+  }
   // Tipsport: žiadny zber, len overenie konkrétneho zápasu tesne pred odoslaním tipu (1 požiadavka)
   const verified = {};
   if (site === "tipsport") window.addEventListener("message", (e) => {
@@ -269,6 +289,7 @@
   });
   if (site && ROUND[site]) (async () => {
     await sleep(8000);                                   // nech sa stránka najprv sama načíta
+    hotLoop();
     setInterval(() => { try { const l = JSON.parse(localStorage.getItem(LOCK) || "null"); if (l && l.id === tabId) localStorage.setItem(LOCK, JSON.stringify({ id: tabId, t: Date.now() })); } catch (e) {} }, 10000);
     for (;;) {
       const t0 = Date.now();

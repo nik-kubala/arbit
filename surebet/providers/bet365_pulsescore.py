@@ -229,7 +229,21 @@ class Bet365Detail(_Base):
         age, nxt = now - self._fetched[league], self._next_start(league, now)
         if self.max_hours and age < self.idle_recheck_sec and nxt > now + self.max_hours * 3600:
             return True
-        return bool(self.hot_hours) and age < self.warm_recheck_sec and nxt > now + self.hot_hours * 3600      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
+        warm = self.warm_recheck_sec
+        if self._spare():                    # voľný limit: aj vzdialenejšie ligy častejšie
+            warm = min(warm, getattr(config, "BET365_DETAIL_WARM_SPARE_SEC", warm))
+        return bool(self.hot_hours) and age < warm and nxt > now + self.hot_hours * 3600      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
+
+    @staticmethod
+    def _spare() -> bool:
+        """9. 11.: limit Bet365 (60/min) je voľný – v noci a mimo špičky sa využije na častejšie kolá.
+        Rezerva pre overovanie tipov: využité najviac BET365_SPARE_BELOW requestov za poslednú minútu."""
+        lim = getattr(config, "BET365_SPARE_BELOW", 0)
+        return bool(lim) and RateLimiter.used("bet365") < lim
+
+    def next_interval(self, interval: float) -> float:
+        """Pauza medzi kolami: keď je limit voľný, kratšia (BET365_DETAIL_SPARE_SEC)."""
+        return min(interval, getattr(config, "BET365_DETAIL_SPARE_SEC", interval)) if self._spare() else interval
 
     def _all(self) -> list[Event]:
         return [ev for evs in self._by_league.values() for ev in evs]
@@ -418,20 +432,28 @@ class Bet365Event(_Base):
         super().__init__(api_key)
         self.cache_sec = cache_sec
         self._cache: dict[tuple, tuple[float, Event | None]] = {}
+        self._log: list[tuple[float, str]] = []      # (čas, "verify"/"near") – limit overení ráta len overenia
 
-    def fetched_last_minute(self) -> int:
-        return sum(1 for t, _ in self._cache.values() if time.time() - t < 60)
+    def fetched_last_minute(self, kind: str = "verify") -> int:
+        now = time.time()
+        self._log = [x for x in self._log if now - x[0] < 60]
+        return sum(1 for t, k in self._log if k == kind)
+
+    def cached(self, fi: str, sport: str) -> tuple[float, Event | None] | None:
+        """(kedy stiahnuté, zápas) z pamäte – bez requestu."""
+        return self._cache.get((sport, fi))
 
     def is_cached(self, fi: str, sport: str = "soccer", max_age: float | None = None) -> bool:
         hit = self._cache.get((sport, fi))
         return bool(hit and time.time() - hit[0] < (max_age or self.cache_sec))
 
-    def get(self, fi: str, sport: str = "soccer", max_age: float | None = None) -> Event | None:
+    def get(self, fi: str, sport: str = "soccer", max_age: float | None = None, kind: str = "verify") -> Event | None:
         if sport not in self.PATHS:
             return None
         hit = self._cache.get((sport, fi))
         if hit and time.time() - hit[0] < (max_age or self.cache_sec):
             return hit[1]
+        self._log.append((time.time(), kind))
         data = self._get(self.PATHS[sport] + str(fi))
         rows = (data or {}).get("data") if isinstance(data, dict) else data
         ev = None
@@ -446,7 +468,7 @@ class Bet365Event(_Base):
                 ev = None
         self._cache[(sport, fi)] = (time.time(), ev)
         if len(self._cache) > 500:
-            self._cache = {k: v for k, v in self._cache.items() if time.time() - v[0] < self.cache_sec}
+            self._cache = {k: v for k, v in self._cache.items() if time.time() - v[0] < max(self.cache_sec, 300)}
         return ev
 
     @staticmethod

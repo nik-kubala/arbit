@@ -170,4 +170,18 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   zakódovaným ID z adresy („ufo%3Amtch%3A…“), zápasy majú „ufo:mtch:…“ -> detail sa NIKDY nespároval: Fortuna mala len 1X2/dvojtip
   (góly 8 kurzov, handicap 0 vs. Tipsport góly 380). Teraz `unquote` + detail a prehľad sa spájajú (každý kurz s časom svojho zdroja,
   pri rovnakom trhu novší). Detail max. 150 zápasov za kolo (bolo 80).
+- **9. 11. 2026 00:40: vetva `feature/rychlost-zber` (rozšírenie 1.13.0)** – používateľ: „priestor ako to zrýchliť“.
+  Meranie 00:34: limit Bet365 využitý len ~15 z 60 req/min (v noci 89 z 93 líg „vzdialených“, kolo 3 s + pauza 30 s).
+  (1) Voľný limit (`RateLimiter.used`): keď za minútu išlo < `BET365_SPARE_BELOW` (35), detail líg s pauzou 8 s
+  (`BET365_DETAIL_SPARE_SEC`) a vzdialené ligy každých 5 min (`BET365_DETAIL_WARM_SPARE_SEC`). Vo večernej špičke sa nič nemení.
+  (2) Predstih Bet365 (`BET365_NEAR_PREFETCH`): zápasy blízko surebetu (≥ `BET365_NEAR_PCT` -3 %) – čerstvý detail
+  `/events/{fi}` na pozadí, len pri využití < 45/min, max. 20/min, nie keď čaká overenie (má prednosť). Limit overení ráta
+  len overenia (`fetched_last_minute(kind)`).
+  (3) `_b365_overlay`: čerstvý detail zápasu z pamäte (≤ 3 min, novší ako výpis ligy) sa použije UŽ PRI HĽADANÍ surebetov,
+  len trhy, ktoré detail má. Diagnostika: state `b365_budget`, log „Bet365 limit: posledná minúta X/60…“ každých 10 min.
+  (4) Rozšírenie: „horúce“ zápasy (≥ `EXT_HOT_PCT` -2 %, max. 15, DOXX 5) v `wanted.json` -> obnova detailu každých 6 s
+  (DOXX 10 s) v samostatnej slučke; wanted.json každých 10 s (bolo 30), background ho číta každých 5 s (bolo 20).
+  Návrat: `BET365_SPARE_BELOW=0`, `BET365_NEAR_PREFETCH=0`, `EXT_HOT_MAX=0`, `EXT_HOT_MAX_DOXX=0`.
+  Možnosť na neskôr: DOXXbet/Niké posielajú zmeny kurzov cez WebSocket (DOXX SignalR „OddsChanged [id, kurz, stav]“), ale len
+  pre to, čo má stránka otvorené, a rozšírenie z odpovedí ID kurzov zahadzuje – nespracované.
 

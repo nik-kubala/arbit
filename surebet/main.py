@@ -331,22 +331,133 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
         fresh = _b365_verifier.get(fi, sport, max_age)     # z pamäte – bez requestu
         if fresh is None:
             continue
-        fresh = _copy(fresh)
-        if similarity(fresh.home, ev.away) > similarity(fresh.home, ev.home):
-            _swap_sides(fresh)
-        for outs in ev.markets.values():
-            for o in list(outs):
-                outs[o] = [q for q in outs[o] if q.bookmaker != "Bet365"]
-        for market, outs in fresh.markets.items():
-            for o, qs in outs.items():
-                for q in qs:
-                    ev.add_quote(market, o, q)
+        _apply_b365(ev, fresh)
         changed += 1
     if waiting or changed:
         log.info("Bet365 overenie: %d z pamäte, %d čaká na čerstvý detail (na pozadí)", changed, len(waiting))
     out = recompute() if changed else [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
     # zápas, ktorého Bet365 kurz sa práve overuje, počká na ďalší sken (s čerstvým kurzom)
     return [sb for sb in out if sb.event.id not in waiting]
+
+
+def _apply_b365(ev, fresh, partial: bool = False) -> None:
+    """Kurzy Bet365 v spárovanom zápase nahradí čerstvým detailom zápasu (/events/{fi}).
+    partial: nahradí len trhy, ktoré čerstvý detail má (ostatné kurzy Bet365 ostanú – napr. hokej 1X2 z iného zdroja)."""
+    from .matcher import _copy, _swap_sides, similarity
+    fresh = _copy(fresh)
+    if similarity(fresh.home, ev.away) > similarity(fresh.home, ev.home):
+        _swap_sides(fresh)
+    for key, outs in ev.markets.items():
+        if partial and key not in fresh.markets:
+            continue
+        for o in list(outs):
+            outs[o] = [q for q in outs[o] if q.bookmaker != "Bet365"]
+    for market, outs in fresh.markets.items():
+        for o, qs in outs.items():
+            for q in qs:
+                ev.add_quote(market, o, q)
+
+
+def _b365_fi(ev) -> str | None:
+    return next((q.ref for outs in ev.markets.values() for qs in outs.values() for q in qs
+                 if q.bookmaker == "Bet365" and q.ref), None)
+
+
+_B365_OVERLAY = {"n": 0}
+
+
+def _b365_overlay(events: list) -> None:
+    """9. 11.: čerstvý detail zápasu Bet365 z pamäte (overenie alebo predstih, max. 3 min starý) sa použije
+    už pri hľadaní surebetov – nie len pri overení. Len keď je novší ako kurzy z výpisu ligy."""
+    if _b365_verifier is None:
+        return
+    now, n = time.time(), 0
+    for ev in events:
+        if ev.sport not in Bet365Event_SPORTS:
+            continue
+        fi = _b365_fi(ev)
+        hit = fi and _b365_verifier.cached(fi, ev.sport)
+        if not hit or not hit[1] or now - hit[0] > 180:
+            continue
+        old = max((q.updated or 0 for outs in ev.markets.values() for qs in outs.values() for q in qs
+                   if q.bookmaker == "Bet365"), default=0)
+        new = max((q.updated or 0 for outs in hit[1].markets.values() for qs in outs.values() for q in qs), default=0)
+        if new and new >= old:
+            _apply_b365(ev, hit[1], partial=True)
+            n += 1
+    _B365_OVERLAY["n"] = n
+
+
+Bet365Event_SPORTS = ("soccer", "tennis", "icehockey")
+_B365_NEAR: dict = {"targets": [], "at": 0.0, "done": {}, "started": False, "n": 0}
+
+
+def _b365_near_update(events: list) -> None:
+    """Zoznam zápasov blízko surebetu (pre predstih) – raz za 10 s. Bez requestov."""
+    if not (config.BET365_NEAR_PREFETCH and config.PULSESCORE_KEY and config.BET365_VERIFY):
+        return
+    now = time.time()
+    if now - _B365_NEAR["at"] < 10:
+        return
+    _B365_NEAR["at"] = now
+    rows = []
+    for ev in events:
+        if ev.sport not in Bet365Event_SPORTS or ev.start.timestamp() < now:
+            continue
+        fi = _b365_fi(ev)
+        if not fi:
+            continue
+        c = _closeness(ev)
+        if c >= config.BET365_NEAR_PCT:
+            rows.append((-c, fi, ev.sport))
+    rows.sort()
+    _B365_NEAR["targets"] = [(fi, sport) for _, fi, sport in rows[:60]]
+    if not _B365_NEAR["started"]:
+        _B365_NEAR["started"] = True
+        threading.Thread(target=_b365_near_loop, daemon=True, name="b365-near").start()
+
+
+def _b365_budget() -> dict:
+    """Využitie limitu Bet365 (60 req/min) – diagnostika v state.json."""
+    from .providers import RateLimiter
+    v = _b365_verifier
+    return {"used_last_min": RateLimiter.used("bet365"),
+            "verify_last_min": v.fetched_last_minute() if v else 0,
+            "near_last_min": v.fetched_last_minute("near") if v else 0,
+            "near_targets": len(_B365_NEAR["targets"]), "overlay_events": _B365_OVERLAY["n"]}
+
+
+def _b365_near_loop() -> None:
+    """Na pozadí: čerstvý detail zápasov blízko surebetu, len z voľného limitu Bet365 (overenie tipov má prednosť)."""
+    global _b365_verifier
+    from .providers import RateLimiter
+    from .providers.bet365_pulsescore import Bet365Event
+    if _b365_verifier is None:
+        _b365_verifier = Bet365Event(config.PULSESCORE_KEY)
+    while True:
+        time.sleep(1.5)
+        try:
+            if (RateLimiter.used("bet365") >= config.BET365_NEAR_BELOW
+                    or _b365_verifier.fetched_last_minute("near") >= config.BET365_NEAR_PER_MIN
+                    or (_b365_queue is not None and not _b365_queue.empty())):
+                continue
+            now = time.time()
+            done = _B365_NEAR["done"]
+            todo = next(((fi, sp) for fi, sp in _B365_NEAR["targets"]
+                         if now - done.get(fi, 0) >= config.BET365_NEAR_REFRESH_SEC
+                         and not _b365_verifier.is_cached(fi, sp, config.BET365_NEAR_REFRESH_SEC)), None)
+            if not todo:
+                continue
+            done[todo[0]] = now
+            if len(done) > 2000:
+                _B365_NEAR["done"] = {k: v for k, v in done.items() if now - v < 600}
+            if _b365_verifier.get(todo[0], todo[1], config.BET365_NEAR_REFRESH_SEC, kind="near") is not None:
+                _B365_NEAR["n"] += 1
+                if _FEED is not None:
+                    _FEED.changed.set()        # čerstvý kurz -> sken hneď
+        except Exception:  # noqa: BLE001
+            log.exception("Predstih Bet365 zlyhal")
+            time.sleep(10)
 
 
 _b365_queue: "queue.Queue" = None
@@ -892,8 +1003,14 @@ def _block_report(new: int) -> None:
     log.info("Za 10 min: do Telegramu %d tipov; zastavené: %s; Bet365 overenie: posledná minúta %d stiahnutí, "
              "ušetrené %d", _BLOCK["sent"],
              ", ".join(f"{k} {n}" for k, n in sorted(why.items(), key=lambda x: -x[1])) or "nič", fetched, _VSKIP["n"])
+    from .providers import RateLimiter
     why["_b365_verify_last_min"], why["_b365_verify_skipped"] = fetched, _VSKIP["n"]
+    why["_b365_used_last_min"], why["_b365_near_10min"] = RateLimiter.used("bet365"), _B365_NEAR["n"]
+    why["_b365_overlay_events"] = _B365_OVERLAY["n"]
+    log.info("Bet365 limit: posledná minúta %d/60 requestov, predstih za 10 min %d zápasov, čerstvý detail v %d zápasoch",
+             why["_b365_used_last_min"], _B365_NEAR["n"], _B365_OVERLAY["n"])
     _VSKIP["n"] = 0
+    _B365_NEAR["n"] = 0
     try:
         with BLOCK_FILE.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"at": time.time(), "sent": _BLOCK["sent"], "why": why,
@@ -986,7 +1103,7 @@ _WANTED_AT = [0.0]
 def _ext_wanted(events: list) -> None:
     """Pre Chrome rozšírenie: zápasy Fortuny/Niké/DOXXbetu, ktoré má aj Tipsport alebo Bet365 – rozšírenie
     si k nim sťahuje detail (góly, handicap), najbližšie zápasy prvé. Zápis max. raz za 30 s."""
-    if time.time() - _WANTED_AT[0] < 30:
+    if time.time() - _WANTED_AT[0] < 10:          # 9. 11.: 30 -> 10 s (horúci zoznam musí byť čerstvý)
         return
     _WANTED_AT[0] = time.time()
     bookmap = {"FortunaSK": "fortuna", "NikeSK": "nike", "DOXXbet": "doxxbet"}
@@ -1012,10 +1129,20 @@ def _ext_wanted(events: list) -> None:
         for b, r in refs.items():
             if len(want[b]) < 300 and r not in want[b]:
                 want[b].append(r)
+    # 9. 11.: "horúce" zápasy (najlepšie kurzy dávajú zisk od EXT_HOT_PCT %, t. j. blízko surebetu) – rozšírenie
+    # ich obnovuje každých ~6 s mimo bežného kola, aby sa pohyb kurzu na SK stávkovke prejavil hneď
+    hot: dict[str, list] = {b: [] for b in bookmap.values()}
+    cap = {"doxxbet": config.EXT_HOT_MAX_DOXX}
+    for negc, start, refs in rows:
+        if -negc < config.EXT_HOT_PCT:
+            break
+        for b, r in refs.items():
+            if len(hot[b]) < cap.get(b, config.EXT_HOT_MAX) and r not in hot[b]:
+                hot[b].append(r)
     try:
         Path("ingest").mkdir(exist_ok=True)
         tmp = Path("ingest/wanted.json.tmp")
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want}), encoding="utf-8")
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")
@@ -1091,6 +1218,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             max_age_sec=config.LIVE_MAX_AGE_SEC or None, round_to=config.STAKE_ROUND,
             books=config.MY_BOOKS or None, **kw))
     else:
+        if feed is not None:
+            try:                               # čerstvé detaily zápasov Bet365 (overenie / predstih)
+                _b365_overlay(events)
+                _b365_near_update(events)
+            except Exception:  # noqa: BLE001
+                log.exception("Bet365 overlay zlyhal")
         if feed is not None and config.TIPSPORT_WEB_VERIFY and "extension" in config.PROVIDERS:
             try:
                 _tipsport_overlay(events)      # čerstvé kurzy Tipsportu z tipsport.sk (ak ich rozšírenie stiahlo)
@@ -1290,6 +1423,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "pulsescore_interval": config.PULSESCORE_INTERVAL_SEC,
                           "books_interval": config.PULSESCORE_BOOKS_INTERVAL_SEC},
             "books": _book_stats(events),
+            "b365_budget": _b365_budget(),
             "pairs": _pair_stats(events) if not live else None,
             "league_gaps": _league_gaps(events) if not live else None,
             "market_families": _market_families(events) if not live else None,
