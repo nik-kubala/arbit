@@ -200,8 +200,8 @@
     const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 12 * 3600e3;
     if (due("fortuna-matches", 60000) || !fFx.length) {       // zoznam zápasov (bez kurzov): raz za minútu
       const fx = [];
-      // futbal a tenis všetky strany (do 32 h), volejbal prvá strana; hokej je vypnutý
-      for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 5], ["ufo:sprt:0m", 1]]) {
+      // futbal, tenis a volejbal všetky strany (do 32 h); hokej je vypnutý
+      for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 5], ["ufo:sprt:0m", 3]]) {
         for (let page = 0; page < pages; page++) {
           const d = await getJ(`${B}/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`, H);
           if (!d) break;
@@ -220,13 +220,13 @@
     const chunks = [];
     for (let i = 0; i < fx.length; i += 60) chunks.push(fx.slice(i, i + 60).map((f) => f.id).join(","));
     await pool(chunks, (ids) => getJ(`${B}/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(ids)}`, H), K());
-    if (WANTED.length) {
-      await details((id) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, H));
-    } else {
-      const cand = fx.filter((f) => f.soccer && f.s <= soon && Date.now() - (fDetail[f.id] || 0) > 240000).slice(0, 40);
-      cand.forEach((f) => { fDetail[f.id] = Date.now(); });
-      await pool(cand, (f) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H), K());
-    }
+    if (WANTED.length) await details((id) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, H));
+    // navyše všetky trhy (góly, handicap, oba dajú gól) aj pre ostatné futbalové zápasy – najbližšie najprv,
+    // každý raz za 2 min, max. 80 za kolo (8. 11.: používateľ súhlasil s vyšším počtom požiadaviek)
+    const cand = fx.filter((f) => f.soccer && f.s <= soon && Date.now() - (fDetail[f.id] || 0) > 120000)
+      .sort((a, b) => a.s - b.s).slice(0, 80);
+    cand.forEach((f) => { fDetail[f.id] = Date.now(); });
+    await pool(cand, (f) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H), K());
   }
   async function roundNike() {
     const days = [], mid = new Date(); mid.setHours(0, 0, 0, 0);
@@ -234,7 +234,7 @@
     if (due("nike-lists", listMs())) {
       // každý deň a šport je samostatný "reťazec" strán (order) – idú súbežne, v rámci reťazca po rade
       const chains = [];
-      for (const day of days) for (const menu of ["%2Ffutbal", "%2Ftenis"]) chains.push([day, menu]);
+      for (const day of days) for (const menu of ["%2Ffutbal", "%2Ftenis", "%2Fvolejbal"]) chains.push([day, menu]);
       await pool(chains, async ([day, menu]) => {
         let order = "";
         for (let page = 0; page < 20; page++) {

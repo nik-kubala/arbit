@@ -106,4 +106,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **8. 11. 2026 21:15: Bet365 „pod trhom“ smie byť starší** – keď kurz Bet365 v tipe NIE JE nad férovým kurzom
   Pinnacle/Betfair/Stake (a zápas nie je starý), platí limit `BET365_FAIR_OK_MAX_AGE_MIN` (15 min) namiesto 5 min a prejde
   aj tenis/volejbal bez veku kurzu. Starý kurz je nebezpečný len nad trhom. Cieľ: vrátiť tipy po 5 h bez tipu.
+- **8. 11. 2026 22:35: slovenské stávkovky do Telegramu** – používateľ: „kľudne nech sa posielajú“. `SILENT_BOOKS` na serveri
+  = `pinnacle,orbit,stake` (Fortuna/Niké/DOXXbet už nie sú tiché). Kontrola kurzov vs. Pinnacle: mediány 0,96–1,0, minimum odchýlok.
+- **Vetva `feature/sk-viac-sportov` (rozšírenie 1.11.0):** Niké volejbal (sportId 13, „Víťaz zápasu“), Fortuna volejbal 3 strany,
+  Fortuna detail (všetky trhy) pre najbližšie futbalové zápasy každé 2 min, max. 80 za kolo – používateľ súhlasil s viac požiadavkami.
 
