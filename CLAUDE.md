@@ -166,4 +166,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (Kafr Qasem/Kfar Kasem, Hap.Afula, San Sebastian B = Real Sociedad B, ASU Poli, Krídla Sovietov, Sibírski Snajperi, Torpedo NN,
   Técnico Un.). Prvý živý stav 00:20: hokej Tipsport rt_totals 86, Fortuna rt_ len 2 (detaily sa ešte len rozbiehajú),
   Niké/DOXX hokej len víťaz (detail len pre „wanted“), volejbal sety zatiaľ nikde – kontrolovať ráno.
+- **9. 11. 2026 00:30: CHYBA Fortuna detail (vetva `fix/fortuna-detail`, rozšírenie 1.12.1)** – detail zápasu sa ukladal pod
+  zakódovaným ID z adresy („ufo%3Amtch%3A…“), zápasy majú „ufo:mtch:…“ -> detail sa NIKDY nespároval: Fortuna mala len 1X2/dvojtip
+  (góly 8 kurzov, handicap 0 vs. Tipsport góly 380). Teraz `unquote` + detail a prehľad sa spájajú (každý kurz s časom svojho zdroja,
+  pri rovnakom trhu novší). Detail max. 150 zápasov za kolo (bolo 80).
 

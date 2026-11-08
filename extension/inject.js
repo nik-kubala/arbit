@@ -226,7 +226,7 @@
     // navyše všetky trhy (góly, handicap, oba dajú gól) aj pre ostatné futbalové zápasy – najbližšie najprv,
     // každý raz za 2 min, max. 80 za kolo (8. 11.: používateľ súhlasil s vyšším počtom požiadaviek)
     const cand = fx.filter((f) => f.soccer && f.s <= soon && Date.now() - (fDetail[f.id] || 0) > 120000)
-      .sort((a, b) => a.s - b.s).slice(0, 80);
+      .sort((a, b) => a.s - b.s).slice(0, 150);   // 9. 11.: 80 -> 150 (kvalita ako Tipsport)
     cand.forEach((f) => { fDetail[f.id] = Date.now(); });
     await pool(cand, (f) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H), K());
   }

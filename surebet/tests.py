@@ -362,6 +362,21 @@ def run():
     _fe = _F._parse(_fx, [{"marketTypeName": "Každý z tímov dá gól", "name": "Každý z tímov dá gól",
                            "outcomes": [{"name": "Áno", "odds": 1.59}, {"name": "Nie", "odds": 2.26}]}])
     assert _fe.markets["btts"]["yes"][0].price == 1.59 and _fe.markets["btts"]["no"][0].price == 2.26
+    # Fortuna: detail zápasu z adresy so zakódovaným ID ("ufo%3Amtch%3A1") + prehľad (novší) sa spoja
+    from .providers.extension import parse_fortuna as _pf
+    _fxl = {"fixtures": [{"id": "ufo:mtch:1", "kind": "PREMATCH", "sportId": "ufo:sprt:00", "startDatetime": 4102444800000,
+                          "participants": [{"type": "HOME", "name": "A"}, {"type": "AWAY", "name": "B"}]}]}
+    _det = [{"marketTypeName": "Počet gólov", "name": "Počet gólov 2.5",
+             "outcomes": [{"name": "Viac ako 2.5", "odds": 1.9}, {"name": "Menej ako 2.5", "odds": 1.9}]},
+            {"marketTypeName": "Výsledok zápasu", "name": "Výsledok zápasu",
+             "outcomes": [{"name": "1", "odds": 2.0}, {"name": "0", "odds": 3.0}, {"name": "2", "odds": 4.0}]}]
+    _ov = {"ufo:mtch:1": [{"marketTypeName": "Výsledok zápasu", "name": "Výsledok zápasu",
+                           "outcomes": [{"name": "1", "odds": 2.1}, {"name": "0", "odds": 3.0}, {"name": "2", "odds": 3.8}]}]}
+    _fe2 = _pf([{"url": "x/structure/api/v1_0/sport/ufo:sprt:00/matches", "data": _fxl, "ts": 1},
+                {"url": "https://api.ifortuna.sk/offer/markets/api/v1_0/fixture/ufo%3Amtch%3A1/markets", "data": _det, "ts": 5},
+                {"url": "x/markets/api/v1_0/fixtures/markets/overview?fixtureIds=ufo:mtch:1", "data": _ov, "ts": 9}])[0]
+    assert _fe2.markets["totals_2.5"]["over"][0].price == 1.9 and _fe2.markets["totals_2.5"]["over"][0].updated == 5
+    assert _fe2.markets["h2h"]["home"][0].price == 2.1 and _fe2.markets["h2h"]["home"][0].updated == 9
     from .providers.extension import parse_nike
     _nk = parse_nike([{"ts": 1, "url": "x", "data": {"sportEvents": [{"sportEventId": 5, "sportId": "7", "isLive": False,
         "participants": ["Fils A.", "Shelton B."], "expiration": "2099-11-08T12:00:00+01:00"}],

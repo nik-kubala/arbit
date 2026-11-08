@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import re
+from urllib.parse import unquote
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -299,24 +300,35 @@ def parse_fortuna(caps: list[dict]) -> list[Event]:
         elif "/fixture/" in url and isinstance(data, list):
             m = re.search(r"/fixture/([^/?]+)/markets", url)
             if m:
-                detail[m.group(1)] = (ts, data)
+                # 9. 11. CHYBA: ID v adrese je zakódované ("ufo%3Amtch%3A…"), zápasy majú "ufo:mtch:…" -> detail
+                # sa nikdy nespároval (góly/handicap z Fortuny takmer chýbali)
+                fid = unquote(m.group(1))
+                if fid not in detail or detail[fid][0] <= ts:
+                    detail[fid] = (ts, data)
     events = []
     for fid, f in fixtures.items():
-        ms, ts = None, 0
-        if fid in detail:
-            ts, ms = detail[fid]
-        if fid in overview and (ms is None or overview[fid][0] > ts + 120):
-            ts, ms = overview[fid]
-        if not ms:
+        # detail (všetky trhy) + prehľad (hlavné trhy, sťahuje sa častejšie): pri rovnakom trhu má prednosť novší zdroj,
+        # každý kurz nesie čas svojho zdroja
+        parts = sorted([x for x in (detail.get(fid), overview.get(fid)) if x and x[1]], key=lambda x: -x[0])
+        if not parts:
             continue
         f["_sport"] = SPORTS[f["sportId"]]
         f["_start"] = datetime.fromtimestamp(f["startDatetime"] / 1000, tz=timezone.utc)
-        ev = Fortuna._parse(f, ms)
-        if ev:
-            for outs in ev.markets.values():
+        ev = None
+        for ts, ms in parts:
+            part = Fortuna._parse(f, ms)
+            if not part:
+                continue
+            for outs in part.markets.values():
                 for qs in outs.values():
                     for q in qs:
                         q.updated, q.ref = ts, fid
+            if ev is None:
+                ev = part
+            else:
+                for key, outs in part.markets.items():
+                    ev.markets.setdefault(key, outs)
+        if ev:
             events.append(ev)
     return events
 
