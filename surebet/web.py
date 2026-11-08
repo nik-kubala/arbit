@@ -508,15 +508,6 @@ def create_app() -> Flask:
         _, out = _run(["journalctl", "-u", SERVICE, "-n", str(n), "--no-pager", "-o", "short-iso"])
         return jsonify(lines=out.splitlines())
 
-    @app.get("/api/b365-v3-probe")
-    def b365_v3_probe():
-        """Posledná skúšobná odpoveď Bet365 API v3 (uložená scannerom cez spoločný limit)."""
-        path = Path("b365_v3_probe.json")
-        if not path.exists():
-            return jsonify(error="zatiaľ nič")
-        n = request.args.get("n", 8000, type=int)
-        return jsonify(raw=path.read_text(encoding="utf-8")[:n])
-
     @app.get("/api/blocked")
     def blocked_stats():
         """Súhrny zastavených tipov (každých 10 min) – prečo nechodia surebety."""
