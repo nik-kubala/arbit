@@ -118,4 +118,14 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **8. 11. 2026 22:46: DOXXbet znova 403 už pri ~1,9 req/s** (zber stojí 30 min). Na vetve `feature/sk-viac-sportov`
   strop DOXXbet 1,2/s, po bloku ×0,75 až na 0,5/s. Čerstvosť 22:50 (medián): Fortuna 10 s, Niké 9 s, Tipsport 17 s,
   Betfair 14 s, Stake 4 min, Pinnacle 5,4 min, Bet365 18 min – pomalé sú len zdroje z PulseScore (ich vlastný čas obnovy).
+- **8. 11. 2026 23:08 – ZÁLOHA STAVU pred skúšaním Bet365 API v3** (používateľ: „zapamätaj si, ako to je teraz, aby sme to mohli vrátiť“).
+  Kód: `main` commit **918c8ef** (návrat: `git revert` novších commitov alebo vrátiť súbory na 918c8ef, push na main, v paneli
+  Aktualizovať z GitHubu). Bet365 ide cez **v2** (`/api/v2/bet365`: Bet365Main výpis líg, Bet365Detail 93 líg, overovanie `/events/{fi}`).
+  .env na serveri (Bet365/PulseScore časť): SILENT_BOOKS=pinnacle,orbit,stake; MAX_PROFIT=30; WARN_ABOVE=10;
+  BET365_MAX_SEND_AGE_MIN=5; BET365_OFFMARKET_PCT=3; BET365_FAIR_OK_MAX_AGE_MIN=15; BET365_EVENT_STALE_PCT=10;
+  BET365_OFFMARKET_SOFT_PCT=8; PULSESCORE_RPS=1; BET365_INTERVAL_SEC=60; BET365_DETAIL_INTERVAL_SEC=30;
+  BET365_DETAIL_HOT_HOURS=12; BET365_DETAIL_WARM_SEC=600; BET365_SPORTS=soccer,tennis,volleyball,esports,ice-hockey;
+  PULSESCORE_BOOKS=ps3838,orbitxch,stake; OFF_SPORTS (predvolené ice-hockey). Rozšírenie v Chrome: 1.11.0.
+  v3 dokumentácia: https://api.pulsescore.net/v3/bet365/doc (JSON: /v3/bet365/doc-json) – limit PRO 1 req/s **na každý endpoint zvlášť**,
+  `/soccer/events?page&limit` (max 30) s plnými trhmi, `/<šport>/events/{eventId}`.
 
