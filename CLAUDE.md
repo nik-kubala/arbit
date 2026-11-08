@@ -110,4 +110,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   = `pinnacle,orbit,stake` (Fortuna/Niké/DOXXbet už nie sú tiché). Kontrola kurzov vs. Pinnacle: mediány 0,96–1,0, minimum odchýlok.
 - **Vetva `feature/sk-viac-sportov` (rozšírenie 1.11.0):** Niké volejbal (sportId 13, „Víťaz zápasu“), Fortuna volejbal 3 strany,
   Fortuna detail (všetky trhy) pre najbližšie futbalové zápasy každé 2 min, max. 80 za kolo – používateľ súhlasil s viac požiadavkami.
+- **8. 11. 2026 22:46: DOXXbet znova 403 už pri ~1,9 req/s** (zber stojí 30 min). Na vetve `feature/sk-viac-sportov`
+  strop DOXXbet 1,2/s, po bloku ×0,75 až na 0,5/s. Čerstvosť 22:50 (medián): Fortuna 10 s, Niké 9 s, Tipsport 17 s,
+  Betfair 14 s, Stake 4 min, Pinnacle 5,4 min, Bet365 18 min – pomalé sú len zdroje z PulseScore (ich vlastný čas obnovy).
 

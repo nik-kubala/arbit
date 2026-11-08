@@ -158,7 +158,8 @@
   let last = 0;
   // Strop na stávkovku: DOXXbet blokoval pri 5/s -> 3/s; ostatné podľa nastavenia (max. 10/s).
   // Po zablokovaní (403/429) sa strop pre túto kartu zníži na 75 % (na žiadosť používateľa).
-  let doxxCap = 3, siteCap = 10;
+  // 8. 11. 22:46 DOXXbet blokoval (403) už pri ~1,9 požiadavky/s -> strop 1,2/s
+  let doxxCap = 1.2, siteCap = 10;
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
     const w = 1100 / Math.min(site === "doxxbet" ? doxxCap : siteCap, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
@@ -173,7 +174,7 @@
     const r = await window.fetch(url, init);
     if (r.status === 403 || r.status === 429) {
       blockedUntil = Date.now() + 30 * 60000;
-      doxxCap = Math.max(1, doxxCap * 0.75);
+      doxxCap = Math.max(0.5, doxxCap * 0.75);
       siteCap = Math.max(1, Math.min(siteCap, Number(CFG.rps) || 1) * 0.75);
       window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
       return null;
