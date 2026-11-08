@@ -358,6 +358,12 @@ def run():
         "bets": [{"betId": 1, "marketId": 9, "sportEventId": 5, "selectionGrid": [[{"type": "selection", "name": "Fils A.", "odds": 1.8},
                                                                                   {"type": "selection", "name": "Shelton B.", "odds": 2.0}]]}]}}])
     assert _nk[0].sport == "tennis" and _nk[0].markets["h2h"]["away"][0].price == 2.0
+    _nv = parse_nike([{"ts": 1, "url": "x", "data": {"sportEvents": [{"sportEventId": 6, "sportId": "13", "isLive": False,
+        "participants": ["PAOK", "AO Kalamata 80"], "expiration": "2099-11-08T18:00:00+01:00"}],
+        "markets": [{"marketId": 9, "name": "Víťaz zápasu"}],
+        "bets": [{"betId": 1, "marketId": 9, "sportEventId": 6, "selectionGrid": [[{"type": "selection", "name": "PAOK", "odds": 1.3},
+                                                                                  {"type": "selection", "name": "AO Kalamata 80", "odds": 3.2}]]}]}}])
+    assert _nv[0].sport == "volleyball" and _nv[0].markets["h2h"]["home"][0].price == 1.3
     print("Všetky testy prešli ✅")
 
 

@@ -321,7 +321,7 @@ def parse_fortuna(caps: list[dict]) -> list[Event]:
 
 # ---------------------------------------------------------------------- Niké
 
-NIKE_SPORTS = {"1": "soccer", "7": "tennis"}
+NIKE_SPORTS = {"1": "soccer", "7": "tennis", "13": "volleyball"}
 
 
 def parse_nike(caps: list[dict]) -> list[Event]:
@@ -363,8 +363,8 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                  if x.get("type") == "selection" and x.get("enabled", True) and not x.get("locked")]
         sel = {(x.get("name") or "").strip(): x.get("odds") for x in cells}
         mname = markets.get(str(b.get("marketId")), b.get("header") or "")
-        link = "https://www.nike.sk/tipovanie/" + ("tenis" if ev.sport == "tennis" else "futbal")
-        if ev.sport == "tennis":
+        link = "https://www.nike.sk/tipovanie/" + {"tennis": "tenis", "volleyball": "volejbal"}.get(ev.sport, "futbal")
+        if ev.sport in ("tennis", "volleyball"):     # tenis, volejbal: len "Víťaz zápasu" (bez remízy)
             if mname == "Víťaz zápasu" and len(sel) == 2:
                 _add(ev, "h2h", {"home": sel.get(home), "away": sel.get(away)}, "NikeSK", link, ts, {"home", "away"}, eid)
             continue
