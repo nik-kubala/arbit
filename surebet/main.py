@@ -992,7 +992,8 @@ def _ext_wanted(events: list) -> None:
     bookmap = {"FortunaSK": "fortuna", "NikeSK": "nike", "DOXXbet": "doxxbet"}
     rows = []
     for ev in events:
-        if ev.sport != "soccer":
+        # 9. 11.: aj hokej a volejbal – inak Niké/DOXXbet k nim nesťahovali detail (góly, handicap, sety)
+        if ev.sport not in ("soccer", "icehockey", "volleyball"):
             continue
         refs, main = {}, False
         for outs in ev.markets.values():

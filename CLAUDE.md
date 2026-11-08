@@ -159,4 +159,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026 00:20 (používateľ: „urobme to“):** server číta dáta z rozšírenia každé 2 s (bolo 5), čakanie na overenie
   Tipsportu `TIPSPORT_WEB_WAIT` 5 s (bolo 8), v paneli (Prehľad) tabuľka „Čerstvosť kurzov“ podľa stávkovky (state.books).
   Zostáva: DOXXbet volejbal sety (čaká na vzorku dát), Bet365 volejbal sety / častejšie ligy podľa merania úspory overovania.
+- **9. 11. 2026 00:30: vetva `fix/wanted-sporty`** – CHYBA: zoznam „wanted“ pre rozšírenie bral len futbal, takže Niké a DOXXbet
+  nesťahovali detail hokeja a volejbalu (góly, handicap, sety) – teraz futbal, hokej, volejbal.
 
