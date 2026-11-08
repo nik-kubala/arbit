@@ -435,15 +435,21 @@ def create_app() -> Flask:
         from collections import Counter
         api, path = request.args.get("api", ""), request.args.get("path", "")
         base = {"tipsport": "https://api.pulsescore.net/api/tipsport",
-                "bet365": "https://api.pulsescore.net/api/v2/bet365"}.get(api)
+                "bet365": "https://api.pulsescore.net/api/v2/bet365",
+                "bet365v3": "https://api.pulsescore.net/api/v3/bet365"}.get(api)
         if not base or not re.fullmatch(r"/[a-z0-9\-/]+", path):
             return jsonify(error="api/path?"), 400
         key = envfile.read().get("PULSESCORE_KEY", "")
         params = {"page": request.args.get("page", 1, type=int), "limit": 30} if api == "tipsport" else {}
+        if api == "bet365v3" and request.args.get("limit"):
+            params = {"page": request.args.get("page", 1, type=int), "limit": request.args.get("limit", 2, type=int)}
         r = rq.get(base + path, params=params, headers={"X-Secret": key, "Accept": "application/json"}, timeout=120)
         if r.status_code != 200:
             return jsonify(status=r.status_code, text=r.text[:300])
         data = r.json()
+        if request.args.get("raw"):          # surový začiatok odpovede (štruktúra v3: časy, trhy)
+            return jsonify(status=200, headers={k: v for k, v in r.headers.items() if k.lower().startswith(("x-", "ratelimit", "retry"))},
+                           raw=json.dumps(data, ensure_ascii=False)[:int(request.args.get("raw", 6000))])
         markets, events, samples = Counter(), [], []
 
         def walk(o, depth=0):
