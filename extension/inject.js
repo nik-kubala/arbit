@@ -198,7 +198,7 @@
   let fFx = [];
   async function roundFortuna() {
     const B = "https://api.ifortuna.sk/offer", H = { headers: { Accept: "application/json" } };
-    const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 12 * 3600e3;
+    const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 24 * 3600e3;
     if (due("fortuna-matches", 60000) || !fFx.length) {       // zoznam zápasov (bez kurzov): raz za minútu
       const fx = [];
       // futbal, tenis a volejbal všetky strany (do 32 h); hokej je vypnutý
@@ -206,13 +206,13 @@
         for (let page = 0; page < pages; page++) {
           const d = await getJ(`${B}/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`, H);
           if (!d) break;
-          let inWindow = 0;
           for (const f of d.fixtures || []) {
             if (f.startDatetime > lim) continue;            // dlhodobé / ďaleké zápasy môžu byť aj na prvej strane
-            inWindow++;
             if (f.kind === "PREMATCH" && f.startDatetime > Date.now()) fx.push({ id: f.id, s: f.startDatetime, soccer: sid === "ufo:sprt:00" });
           }
-          if (!inWindow || !(d.pagingInfo || {}).hasNext) break;
+          // 8. 11.: 1. strana futbalu mala 0 zápasov v okne (dlhodobé), zápasy boli až na 2.–3. strane -> nekončiť
+          // pri prázdnej strane, len keď už ďalšia strana nie je
+          if (!(d.pagingInfo || {}).hasNext) break;
         }
       }
       fFx = fx;

@@ -133,4 +133,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   len iný tvar tých istých dát PulseScore. Limit zdieľa s v2 („1 request per second per bookmaker“), dokumentácia o limite na endpoint
   neplatí. Strana `/soccer/events` = 30 zápasov, ~6,5 MB (aj hráčske stávky), spolu len 528 zápasov. Zistenie: blízke zápasy majú
   v PulseScore čerstvé kurzy (sekundy až ~1,5 min), staré sú hlavne vzdialenejšie zápasy a sekcia „Popular“ (Full Time Result).
+- **8. 11. 2026 23:45: CHYBA Fortuna futbal (rozšírenie 1.11.1, vetva `fix/fortuna-strany`)** – zoznam zápasov končil po 1. strane,
+  ak na nej nebol žiadny zápas v okne 32 h. 1. strana futbalu (200) mala 0 takých, zápasy boli na 2.–3. strane -> z Fortuny sa
+  futbal takmer nezbieral. Teraz všetky strany do `hasNext=false`. Detail Fortuny pre zápasy do 24 h (bolo 12 h).
 
