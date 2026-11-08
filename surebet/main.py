@@ -941,6 +941,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if not live and feed is not None and config.BET365_VERIFY and config.BET365_MAX_SEND_AGE_MIN and any(
                 l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > config.BET365_MAX_SEND_AGE_MIN * 60
                 for l in best.legs):
+            if not silent and _HIGH_SKIP.get("age|" + best.key, 0) < time.time() - 300:
+                _HIGH_SKIP["age|" + best.key] = time.time()
+                age = max(time.time() - l.updated for l in best.legs if l.bookmaker == "Bet365" and l.updated)
+                log.info("Starý Bet365: %s – %s %s %.2f %% neodoslaný (kurz %.0f min)",
+                         best.event.home, best.event.away, best.market, best.profit_pct, age / 60)
             continue
         verify_note = ""
         if not live and not silent and feed is not None and config.TIPSPORT_WEB_VERIFY \

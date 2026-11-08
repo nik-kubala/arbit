@@ -82,3 +82,4 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **8. 11. 2026 04:00: vek kurzu Bet365 podľa záložky** – detail zápasu (`Bet365Event`) mal ako čas všetkých kurzov
   najnovší čas zo všetkých záložiek, takže stará záložka (napr. Alternatívne – Počet gólov) sa tvárila ako 1 min stará.
   Teraz každý kurz nesie čas svojej záložky a rovnaký trh sa berie z najčerstvejšej záložky.
+  **8. 11. 04:06 používateľ: skúsiť `BET365_MAX_SEND_AGE_MIN=5`** (predtým 15). Zastavené tipy v logu „Starý Bet365: …“ – po hodine vyhodnotiť.
