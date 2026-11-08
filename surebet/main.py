@@ -274,7 +274,7 @@ def _v3_probe_loop() -> None:
             v3_probe(config.PULSESCORE_KEY, "/soccer/events", page=1, limit=30)
         except Exception as e:  # noqa: BLE001
             log.warning("Bet365 v3 skúška: %s", e)
-        time.sleep(900)
+        time.sleep(int(os.getenv("BET365_V3_PROBE_SEC", "300")))
 
 
 _b365_verifier = None
