@@ -741,6 +741,29 @@ def create_app() -> Flask:
         md = float(request.args.get("min", 0) or 0)
         return jsonify(text=report(rows, md), summary=summary(rows, md))
 
+    @app.get("/backtest")
+    def backtest_page():
+        from .backtest_runner import PAGE
+        return Response(PAGE, mimetype="text/html")
+
+    @app.post("/api/backtest")
+    def backtest_start():
+        """Backtest vetvy na serveri (prehratie záznamu dát kódom vetvy) – bot ostáva na main."""
+        from .backtest_runner import start
+        d = request.get_json(force=True) or {}
+        try:
+            err = start(str(d.get("branch") or "main"), float(d.get("min", 3)), float(d.get("max", 15)),
+                        float(d.get("min_duration", 0)))
+        except (TypeError, ValueError):
+            err = "Čísla musia byť čísla."
+        return (jsonify(error=err), 400) if err else jsonify(ok=True)
+
+    @app.get("/api/backtest")
+    def backtest_results():
+        from . import tap
+        from .backtest_runner import results
+        return jsonify(results=results(), tap=tap.listing())
+
     @app.get("/api/tap")
     def tap_list():
         """Záznam dát na backtest: koľko súborov a MB má každá stávkovka."""
@@ -875,7 +898,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 .tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
 </style></head><body>
 <header><div class="bar"><h1>💰 Surebet</h1><span id="svc" class="pill">…</span>
-<nav id="nav"></nav><span style="flex:1"></span><button class="btn" onclick="logout()">Odhlásiť</button></div></header>
+<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
 <main id="main"></main><div id="toast"></div>
 <script>
 const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];

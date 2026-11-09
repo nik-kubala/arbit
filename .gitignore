@@ -35,3 +35,4 @@ crypto_backtest.jsonl
 crypto_snapshots/
 # záznam dát na backtest (server)
 tap/
+backtests/

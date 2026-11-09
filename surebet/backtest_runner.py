@@ -1,0 +1,143 @@
+"""Backtest vetvy priamo na serveri (panel /backtest) – bez prepínania bežiaceho scannera.
+
+Stiahne kód vetvy z GitHubu (rovnaký repozitár a token ako „Aktualizovať z GitHubu“) do backtests/<vetva>/code,
+spustí v ňom `python -m surebet.replay <tap/>` nad záznamom dát a výsledok uloží. Bot ostáva na main.
+"""
+from __future__ import annotations
+
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+from . import envfile
+
+ROOT = Path("backtests")
+TAP = Path("tap")
+BRANCH_RX = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+_LOCK = threading.Lock()
+_RUNNING: set[str] = set()
+
+
+def safe(branch: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", branch)
+
+
+def _download(branch: str, dest: Path) -> str:
+    import requests
+    env = envfile.read()
+    repo, token = env.get("GITHUB_REPO", ""), env.get("GITHUB_TOKEN", "")
+    if not repo or not token:
+        raise RuntimeError("V Nastaveniach chýba GitHub repozitár alebo token.")
+    r = requests.get(f"https://api.github.com/repos/{repo}/zipball/{branch}", timeout=60,
+                     headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+    if r.status_code != 200:
+        raise RuntimeError(f"GitHub {r.status_code}: vetva neexistuje alebo nie je pushnutá")
+    zf = zipfile.ZipFile(io.BytesIO(r.content))
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    commit = ""
+    for info in zf.infolist():
+        parts = [p for p in info.filename.replace("\\", "/").split("/") if p]
+        if len(parts) < 2:
+            commit = commit or (parts[0].rsplit("-", 1)[-1] if parts else "")
+            continue
+        commit = commit or parts[0].rsplit("-", 1)[-1]
+        rel = parts[1:]
+        if rel[0] != "surebet" or ".." in rel or "__pycache__" in rel or info.is_dir():
+            continue
+        target = dest.joinpath(*rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info) as src, open(target, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+    if not (dest / "surebet" / "replay.py").exists():
+        raise RuntimeError("Vetva nemá surebet/replay.py (vznikla pred záznamom dát) – zlúč do nej main.")
+    return commit[:7]
+
+
+def _save(branch: str, data: dict) -> None:
+    d = ROOT / safe(branch)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "result.json").write_text(json.dumps(dict(data, branch=branch), ensure_ascii=False), encoding="utf-8")
+
+
+def _run(branch: str, args: list[str]) -> None:
+    started = time.time()
+    _save(branch, {"state": "running", "started": started})
+    try:
+        if not any(TAP.glob("*/*.json.gz")):
+            raise RuntimeError("Záznam dát je prázdny (tap/) – počkaj aspoň 10 min po zapnutí.")
+        code_dir = ROOT / safe(branch) / "code"
+        commit = _download(branch, code_dir)
+        p = subprocess.run([sys.executable, "-m", "surebet.replay", str(TAP.resolve()), *args],
+                           cwd=code_dir, capture_output=True, text=True, timeout=1800)
+        if p.returncode != 0:
+            raise RuntimeError((p.stderr or p.stdout)[-1500:])
+        _save(branch, {"state": "done", "started": started, "finished": time.time(), "commit": commit,
+                       "args": args, "text": p.stdout[-20000:]})
+    except Exception as e:  # noqa: BLE001
+        _save(branch, {"state": "error", "started": started, "finished": time.time(), "text": str(e)[-2000:]})
+    finally:
+        with _LOCK:
+            _RUNNING.discard(branch)
+
+
+def start(branch: str, min_profit: float = 3, max_profit: float = 15, min_duration: float = 0) -> str | None:
+    """Spustí backtest na pozadí. Vráti chybu (text) alebo None."""
+    if not BRANCH_RX.match(branch or "") or ".." in branch:
+        return "Neplatný názov vetvy."
+    with _LOCK:
+        if branch in _RUNNING:
+            return "Táto vetva sa práve testuje."
+        if len(_RUNNING) >= 2:
+            return "Naraz bežia najviac 2 backtesty."
+        _RUNNING.add(branch)
+    args = [f"--min={min_profit:g}", f"--max={max_profit:g}", f"--min-trvanie={min_duration:g}"]
+    threading.Thread(target=_run, args=(branch, args), daemon=True, name=f"backtest-{branch}").start()
+    return None
+
+
+def results() -> list[dict]:
+    out = []
+    for f in sorted(ROOT.glob("*/result.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            out.append(json.loads(f.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+PAGE = """<!doctype html><html lang="sk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backtest vetiev</title><style>
+body{font:15px system-ui,sans-serif;margin:0;background:#0f1115;color:#e6e6e6}main{max-width:1000px;margin:0 auto;padding:16px}
+h1{font-size:20px}input,button{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #333;background:#181b22;color:inherit}
+button{background:#2b6cb0;border-color:#2b6cb0;cursor:pointer}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.card{background:#181b22;border:1px solid #262a33;border-radius:12px;padding:12px;margin:12px 0}
+pre{white-space:pre;overflow-x:auto;font:12px ui-monospace,monospace;margin:8px 0 0}.meta{color:#9aa0aa;font-size:13px}
+a{color:#7fb3ff}</style></head><body><main>
+<h1>🧪 Backtest vetiev <span class="meta">– prehratie záznamu dát kódom vetvy, bot ostáva na main</span></h1>
+<div class="card"><div class="row">
+<input id="b" placeholder="vetva, napr. fix/krypto-ah" size="28" value="main">
+<label>min % <input id="mn" value="3" size="3"></label><label>max % <input id="mx" value="15" size="3"></label>
+<label>min. trvanie s <input id="md" value="60" size="4"></label>
+<button onclick="go()">Spustiť</button><a href="/">← panel</a></div>
+<div class="meta" id="tap"></div><div class="meta" id="msg"></div></div><div id="res"></div></main>
+<script>
+const H={'Content-Type':'application/json','X-Panel':'1'};
+const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+async function go(){const r=await fetch('/api/backtest',{method:'POST',headers:H,body:JSON.stringify({branch:b.value.trim(),
+ min:+mn.value,max:+mx.value,min_duration:+md.value})}).then(r=>r.json());msg.textContent=r.error||'Spustené – výsledok sa zobrazí nižšie.';load()}
+async function load(){const r=await fetch('/api/backtest').then(r=>r.json());
+ tap.textContent='Záznam dát: '+Object.entries(r.tap||{}).map(([k,v])=>`${k} ${v.files} súb./${v.mb} MB`).join(', ');
+ res.innerHTML=(r.results||[]).map(x=>`<div class="card"><b>${esc(x.branch)}</b> <span class="meta">${esc(x.state)}
+ ${x.commit?'· '+esc(x.commit):''} · ${x.started?new Date(x.started*1000).toLocaleString('sk'):''}
+ ${x.finished?'· '+Math.round(x.finished-x.started)+' s':''} ${esc((x.args||[]).join(' '))}</span><pre>${esc(x.text||'beží…')}</pre></div>`).join('')}
+load();setInterval(load,5000);
+</script></body></html>"""

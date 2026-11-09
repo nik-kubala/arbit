@@ -288,3 +288,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `tap/<kniha>/*.json.gz` raz za `TAP_EVERY_SEC` (300 s), uchováva `TAP_KEEP_HOURS` (24 h). Panel: GET `/api/tap` (prehľad),
   `/api/tap.zip?hours=6` (stiahnutie). Prehratie kódom ľubovoľnej vetvy: `python -m surebet.replay tap.zip [--min=3 --max=15]`.
   Server sa zvonku dá dosiahnuť len cez prehliadač používateľa (z cloudu/VM nie) – zip sa sťahuje cez panel.
+  Panel **/backtest** (tlačidlo 🧪 Backtest): zadáš vetvu -> server stiahne jej kód z GitHubu do `backtests/<vetva>/code`
+  a spustí `surebet.replay` nad `tap/` (subprocess, max 2 naraz, 30 min timeout). Bot ostáva na main. Vetva musí byť
+  pushnutá a obsahovať `surebet/replay.py`. `surebet/backtest_runner.py`.
