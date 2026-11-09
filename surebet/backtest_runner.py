@@ -89,7 +89,7 @@ def _run(branch: str, args: list[str]) -> None:
             _RUNNING.discard(branch)
 
 
-def start(branch: str, min_profit: float = 3, max_profit: float = 15, min_duration: float = 0) -> str | None:
+def start(branch: str, min_profit: float = 3, max_profit: float | None = None, min_duration: float = 0) -> str | None:
     """Spustí backtest na pozadí. Vráti chybu (text) alebo None."""
     if not BRANCH_RX.match(branch or "") or ".." in branch:
         return "Neplatný názov vetvy."
@@ -99,7 +99,9 @@ def start(branch: str, min_profit: float = 3, max_profit: float = 15, min_durati
         if len(_RUNNING) >= 2:
             return "Naraz bežia najviac 2 backtesty."
         _RUNNING.add(branch)
-    args = [f"--min={min_profit:g}", f"--max={max_profit:g}", f"--min-trvanie={min_duration:g}"]
+    args = [f"--min={min_profit:g}", f"--min-trvanie={min_duration:g}"]
+    if max_profit:                                   # predvolene bez horného stropu (9. 11. 2026, používateľ)
+        args.append(f"--max={max_profit:g}")
     threading.Thread(target=_run, args=(branch, args), daemon=True, name=f"backtest-{branch}").start()
     return None
 
@@ -125,7 +127,7 @@ a{color:#7fb3ff}</style></head><body><main>
 <h1>🧪 Backtest vetiev <span class="meta">– prehratie záznamu dát kódom vetvy, bot ostáva na main</span></h1>
 <div class="card"><div class="row">
 <input id="b" placeholder="vetva, napr. fix/krypto-ah" size="28" value="main">
-<label>min % <input id="mn" value="3" size="3"></label><label>max % <input id="mx" value="15" size="3"></label>
+<label>min % <input id="mn" value="3" size="3"></label><label>max % <input id="mx" value="" placeholder="bez stropu" size="8"></label>
 <label>min. trvanie s <input id="md" value="60" size="4"></label>
 <button onclick="go()">Spustiť</button><a href="/">← panel</a></div>
 <div class="meta" id="tap"></div><div class="meta" id="msg"></div></div><div id="res"></div></main>
@@ -133,7 +135,7 @@ a{color:#7fb3ff}</style></head><body><main>
 const H={'Content-Type':'application/json','X-Panel':'1'};
 const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 async function go(){const r=await fetch('/api/backtest',{method:'POST',headers:H,body:JSON.stringify({branch:b.value.trim(),
- min:+mn.value,max:+mx.value,min_duration:+md.value})}).then(r=>r.json());msg.textContent=r.error||'Spustené – výsledok sa zobrazí nižšie.';load()}
+ min:+mn.value,max:mx.value?+mx.value:null,min_duration:+md.value})}).then(r=>r.json());msg.textContent=r.error||'Spustené – výsledok sa zobrazí nižšie.';load()}
 async function load(){const r=await fetch('/api/backtest').then(r=>r.json());
  tap.textContent='Záznam dát: '+Object.entries(r.tap||{}).map(([k,v])=>`${k} ${v.files} súb./${v.mb} MB`).join(', ');
  res.innerHTML=(r.results||[]).map(x=>`<div class="card"><b>${esc(x.branch)}</b> <span class="meta">${esc(x.state)}

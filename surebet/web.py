@@ -751,8 +751,8 @@ def create_app() -> Flask:
         from .backtest_runner import start
         d = request.get_json(force=True) or {}
         try:
-            err = start(str(d.get("branch") or "main"), float(d.get("min", 3)), float(d.get("max", 15)),
-                        float(d.get("min_duration", 0)))
+            err = start(str(d.get("branch") or "main"), float(d.get("min", 3)),
+                        float(d["max"]) if d.get("max") else None, float(d.get("min_duration", 0)))
         except (TypeError, ValueError):
             err = "Čísla musia byť čísla."
         return (jsonify(error=err), 400) if err else jsonify(ok=True)
