@@ -1,0 +1,186 @@
+"""PulseScore ako základ; Chrome pre staré/chýbajúce dáta. Iba prematch.
+
+Voľba je po celom trhu jednej stávkovky, nikdy podľa najvyššej ceny.
+Tipsport.sk sa dopĺňa len pre známe ID; neprechádza sa celá ponuka účtu.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import replace
+
+from . import config
+from .matcher import similarity
+from .markets import swapped_key
+
+_CACHE = {}
+_REQUESTED = {}
+_BUDGET = []
+_PLAN = {"enabled": False, "fortuna_fresh": []}
+_STATS = {}
+BOOKS = {"FortunaSK", "TipsportCZ"}
+
+
+def mid(link):
+    m = re.search(r"/kurzy/zapas/[^/]+/(\d+)", link or "")
+    return m.group(1) if m else None
+
+
+def age(stamp, now):
+    return max(0, now - stamp) if stamp and stamp <= now + 60 else float("inf")
+
+
+def chrome_limit(ev, now):
+    return max(config.HYBRID_CHROME_MAX_AGE_SEC, config.HYBRID_CHROME_FAR_MAX_AGE_SEC) \
+        if ev.start.timestamp() - now > 32 * 3600 else config.HYBRID_CHROME_MAX_AGE_SEC
+
+
+def _chrome_tipsport(ev, now):
+    from .providers import extension as ext
+    ids = {mid(q.link) for outs in ev.markets.values() for qs in outs.values() for q in qs
+           if q.bookmaker == "TipsportCZ" and mid(q.link)}
+    if len(ids) != 1:
+        return {}, 0   # nejednoznačné spárovanie sa nesmie prekrývať
+    match_id = ids.pop()
+    path = ext.ROOT / "tipsport" / f"m{match_id}.json"
+    limit = chrome_limit(ev, now)
+    try:
+        stat = path.stat()
+        if now - stat.st_mtime > limit:
+            return {}, 0
+        hit = _CACHE.get(match_id)
+        if not hit or hit[0] != stat.st_mtime_ns:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            hit = (stat.st_mtime_ns, data.get("ts", 0), ext.tipsport_markets(data.get("data")))
+            _CACHE[match_id] = hit
+    except (OSError, ValueError, TypeError):
+        return {}, 0
+    _, stamp, (home, away, markets) = hit
+    if age(stamp, now) > limit:
+        return {}, 0
+    straight = (similarity(home, ev.home) + similarity(away, ev.away)) / 2
+    reverse = (similarity(home, ev.away) + similarity(away, ev.home)) / 2
+    if max(straight, reverse) < 0.8:
+        return {}, 0
+    result = {}
+    for key, outcomes in markets.items():
+        # Existujúci Tipsport parser: tieto názvy sú hokejové trhy RIADNEHO ČASU.
+        if ev.sport == "icehockey":
+            if key == "h2h":
+                # Dvojcestný výsledok bez presného označenia rozsahu je nejednoznačný.
+                if "draw" not in outcomes:
+                    continue
+                key = "h2h_regtime"
+            elif key.startswith(("totals_", "ah_")):
+                key = "rt_" + key
+            elif key != "dc":
+                continue
+        elif ev.sport in ("tennis", "volleyball"):
+            if key != "h2h" or "draw" in outcomes:
+                continue
+        elif ev.sport != "soccer":
+            continue
+        if reverse > straight:
+            key = swapped_key(key)
+            outcomes = {{"home": "away", "away": "home", "1X": "X2", "X2": "1X"}.get(o, o): p
+                        for o, p in outcomes.items()}
+        result[key] = outcomes
+    return result, stamp
+
+
+def apply(events, now=None):
+    """Upraví iba zlúčené kópie udalostí; cache providerov zostáva nezmenená."""
+    global _PLAN, _STATS
+    now = time.time() if now is None else now
+    counts = {"pulsescore": 0, "chrome": 0, "stale_fallback": 0, "closed": 0}
+    fresh_fortuna, stale_tipsport = set(), []
+    for ev in events:
+        if ev.live:
+            continue
+        ps = [q for outs in ev.markets.values() for qs in outs.values() for q in qs
+              if q.origin == "pulsescore" and q.bookmaker in BOOKS]
+        fq = [q for q in ps if q.bookmaker == "FortunaSK"]
+        latest_ps = {book: max((q.updated or 0 for q in ps if q.bookmaker == book), default=0) for book in BOOKS}
+        if fq and all(age(q.updated, now) <= config.HYBRID_PS_MAX_AGE_SEC for q in fq):
+            fresh_fortuna.update(str(q.ref) for q in fq if q.ref)
+        tq = [q for q in ps if q.bookmaker == "TipsportCZ"]
+        chrome_markets, chrome_stamp = _chrome_tipsport(ev, now) if tq else ({}, 0)
+        if tq and any(age(q.updated, now) > config.HYBRID_PS_MAX_AGE_SEC for q in tq):
+            mids = {mid(q.link) for q in tq if mid(q.link)}
+            refresh = 300 if ev.start.timestamp() - now > 32 * 3600 else 60
+            if len(mids) == 1 and age(chrome_stamp, now) >= min(refresh, chrome_limit(ev, now)):
+                stale_tipsport.append((ev.start.timestamp(), mids.pop()))
+        template = tq[0] if tq else None
+        for key, prices in chrome_markets.items():
+            dest = ev.markets.setdefault(key, {})
+            for outcome, price in prices.items():
+                dest.setdefault(outcome, []).append(replace(template, price=price, updated=chrome_stamp, origin="chrome"))
+        for key, outcomes in list(ev.markets.items()):
+            for book in BOOKS:
+                groups = {origin: {o: [q for q in qs if q.bookmaker == book and q.origin == origin]
+                                   for o, qs in outcomes.items()} for origin in ("pulsescore", "chrome")}
+                stamps = {origin: min((q.updated or 0 for qs in sides.values() for q in qs), default=0)
+                          for origin, sides in groups.items()}
+                has = {origin: any(sides.values()) for origin, sides in groups.items()}
+                if not any(has.values()):
+                    continue
+                use = None
+                if has["pulsescore"] and age(stamps["pulsescore"], now) <= config.HYBRID_PS_MAX_AGE_SEC:
+                    use = "pulsescore"
+                elif has["chrome"] and age(stamps["chrome"], now) <= chrome_limit(ev, now) \
+                        and (not has["pulsescore"] or stamps["chrome"] >= stamps["pulsescore"]):
+                    use = "chrome"
+                elif has["pulsescore"]:
+                    use = "pulsescore"
+                    counts["stale_fallback"] += 1
+                if not has["pulsescore"] and stamps["chrome"] < latest_ps[book]:
+                    use = None  # nevracať starší Chrome trh, ktorý v novšom PulseScore už nie je
+                # Čerstvá uzavretá odpoveď Tipsportu je autoritatívna pre tento trh.
+                if book == "TipsportCZ" and key in chrome_markets and not chrome_markets[key] \
+                        and chrome_stamp >= stamps["pulsescore"]:
+                    use = None
+                    counts["closed"] += 1
+                if use:
+                    counts[use] += 1
+                for outcome, quotes in outcomes.items():
+                    kept = [q for q in quotes if q.bookmaker != book]
+                    selected = groups[use].get(outcome, []) if use else []
+                    # Jeden kurz danej stávkovky/výsledku, najnovší zo zvoleného prenosu.
+                    if selected:
+                        kept.append(max(selected, key=lambda q: q.updated or 0))
+                    outcomes[outcome] = kept
+        ev.markets = {k: {o: qs for o, qs in outs.items() if qs} for k, outs in ev.markets.items()}
+        ev.markets = {k: outs for k, outs in ev.markets.items() if outs}
+    # Len cielené žiadosti pre známe zápasy. Overovania tipov majú naďalej svoj pôvodný mechanizmus.
+    from .providers import extension as ext
+    _BUDGET[:] = [at for at in _BUDGET if now - at < 60]
+    requested = 0
+    if ext.verify_online():
+        for _, match_id in sorted(set(stale_tipsport), key=lambda x: (_REQUESTED.get(x[1], 0), x[0])):
+            if len(_BUDGET) >= config.HYBRID_TIPSPORT_PER_MIN:
+                break
+            if now - _REQUESTED.get(match_id, 0) < 60:
+                continue
+            ext.request_verify("tipsport", match_id)
+            _REQUESTED[match_id] = now
+            _BUDGET.append(now)
+            requested += 1
+            break  # najviac jedna nová žiadosť za sken, nie celý minútový rozpočet naraz
+    _PLAN = {"enabled": True, "fortuna_fresh": sorted(fresh_fortuna)}
+    _STATS = dict(counts, tipsport_requested=requested, tipsport_last_min=len(_BUDGET), at=now)
+    # Orezanie pomocných máp – bez neobmedzeného rastu pri bežiacom serveri.
+    for key in list(_REQUESTED):
+        if now - _REQUESTED[key] > 3600:
+            del _REQUESTED[key]
+    for key in list(_CACHE):
+        if age(_CACHE[key][1], now) > max(config.HYBRID_CHROME_MAX_AGE_SEC, config.HYBRID_CHROME_FAR_MAX_AGE_SEC):
+            del _CACHE[key]
+
+
+def plan():
+    return _PLAN if config.HYBRID_ENABLED else {"enabled": False, "fortuna_fresh": []}
+
+
+def stats():
+    return dict(_STATS, enabled=config.HYBRID_ENABLED)

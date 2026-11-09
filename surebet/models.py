@@ -15,6 +15,7 @@ class Quote:
     slip: str | None = None        # odkaz, ktorý otvorí tiket s týmto tipom (ak ho stávkovka podporuje)
     ref: str | None = None         # ID zápasu u zdroja (Bet365 FI) – na dodatočné overenie kurzu
     where: str | None = None       # kde na stránke stávkovky tip nájsť (napr. Alternatívne – Ázijský hendikep)
+    origin: str | None = None      # prenos dát (pulsescore/chrome), identita stávkovky ostáva rovnaká
 
 
 @dataclass
@@ -66,3 +67,4 @@ class Surebet:
         """Identifikátor na deduplikáciu (aby bot neposielal to isté stále dookola)."""
         parts = "|".join(f"{l.outcome}@{l.bookmaker}" for l in self.legs)
         return f"{self.event.id}|{self.market}|{parts}"
+

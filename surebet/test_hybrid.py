@@ -1,0 +1,144 @@
+"""Hybrid: skutočný výber nižšej/novšej ceny, uzavreté trhy, cache a limity bez siete."""
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from . import config, hybrid
+from .matcher import merge_sources
+from .models import Event, Quote
+from .providers import extension as ext
+
+
+class HybridTests(unittest.TestCase):
+    def setUp(self):
+        self.now = time.time()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.patches = [patch.object(ext, "ROOT", Path(self.tmp.name)), patch.object(ext, "verify_online", return_value=False),
+                        patch.multiple(config, HYBRID_ENABLED=True, HYBRID_PS_MAX_AGE_SEC=120,
+                                       HYBRID_CHROME_MAX_AGE_SEC=120, HYBRID_TIPSPORT_PER_MIN=10)]
+        for p in self.patches:
+            p.start(); self.addCleanup(p.stop)
+        hybrid._CACHE.clear(); hybrid._REQUESTED.clear(); hybrid._BUDGET.clear()
+
+    def ev(self, origin, age, price, book="FortunaSK", days=3, match_id="123"):
+        e = Event(origin, "soccer", "test", "Slovan", "Kosice", datetime.now(timezone.utc) + timedelta(days=days))
+        link = f"https://www.tipsport.sk/kurzy/zapas/futbal-slovan-kosice/{match_id}"
+        for o in ["home", "draw", "away"]:
+            e.add_quote("h2h", o, Quote(book, price, link, self.now-age, ref="ufo:mtch:test", origin=origin))
+        return e
+
+    def apply(self, *sources):
+        merged = merge_sources([[e] for e in sources]); hybrid.apply(merged, now=self.now)
+        return merged[0]
+
+    def capture(self, cells=None, name="Slovan - Kosice", tables=None):
+        if cells is None:
+            cells = [{"oppNumber": "1", "odd": 1.7}, {"oppNumber": "0", "odd": 3.2}, {"oppNumber": "2", "odd": 4}]
+        p = ext.ROOT / "tipsport" / "m123.json"; p.parent.mkdir(exist_ok=True)
+        p.write_text(json.dumps({"ts":self.now-5,"data":{"match":{"nameFull":name,"eventTables":
+          tables or [{"name":"Výsledok zápasu","boxes":[{"cells":cells}]}]}}}))
+        os.utime(p, (self.now-5,self.now-5))
+
+    def test_fresh_ps_wins_even_when_chrome_price_is_better(self):
+        ps, chrome = self.ev("pulsescore", 30, 1.8), self.ev("chrome", 5, 2.5)
+        e = self.apply(ps,chrome)
+        self.assertEqual(e.markets["h2h"]["home"][0].price,1.8)
+        self.assertIn("ufo:mtch:test",hybrid.plan()["fortuna_fresh"])
+        self.assertEqual(ps.markets["h2h"]["home"][0].price,1.8)
+        self.assertEqual(chrome.markets["h2h"]["home"][0].price,2.5)
+
+    def test_stale_ps_uses_lower_fresh_chrome_for_whole_market(self):
+        e = self.apply(self.ev("pulsescore", 1800, 2.5), self.ev("chrome", 10, 1.7))
+        self.assertEqual({q.price for qs in e.markets["h2h"].values() for q in qs},{1.7})
+        self.assertEqual({q.origin for qs in e.markets["h2h"].values() for q in qs},{"chrome"})
+        self.assertEqual(hybrid.plan()["fortuna_fresh"],[])
+
+    def test_missing_ps_uses_only_fresh_chrome(self):
+        self.assertIn("h2h",self.apply(self.ev("chrome",5,2)).markets)
+        self.assertEqual(self.apply(self.ev("chrome",500,2)).markets,{})
+
+    def test_far_chrome_survives_five_minute_cycle_but_never_overrides_newer_ps(self):
+        e=self.apply(self.ev("pulsescore",1800,2.5),self.ev("chrome",300,1.7))
+        self.assertEqual(e.markets["h2h"]["home"][0].origin,"chrome")
+        e=self.apply(self.ev("pulsescore",180,2.5),self.ev("chrome",300,1.7))
+        self.assertEqual(e.markets["h2h"]["home"][0].origin,"pulsescore")
+        e=self.apply(self.ev("pulsescore",1800,2.5,days=0.5),self.ev("chrome",300,1.7,days=0.5))
+        self.assertEqual(e.markets["h2h"]["home"][0].origin,"pulsescore")
+
+    def test_both_old_preserves_ps_with_visible_fallback_count(self):
+        e=self.apply(self.ev("pulsescore",1000,2),self.ev("chrome",500,3))
+        self.assertEqual(e.markets["h2h"]["home"][0].origin,"pulsescore")
+        self.assertEqual(hybrid.stats()["stale_fallback"],1)
+
+    def test_removed_market_does_not_return_from_older_chrome(self):
+        ps=self.ev("pulsescore",5,2);chrome=self.ev("chrome",10,3)
+        chrome.markets["totals_2.5"]={"over":[Quote("FortunaSK",2,updated=self.now-10,origin="chrome")]}
+        self.assertNotIn("totals_2.5",self.apply(ps,chrome).markets)
+
+    def test_tipsport_refreshes_stale_prices_and_closed_outcomes(self):
+        self.capture(cells=[{"oppNumber":"1","odd":1.7},{"oppNumber":"0","odd":3,"active":False},
+                            {"oppNumber":"2","odd":4}])
+        e=self.apply(self.ev("pulsescore",1000,2.5,book="TipsportCZ"))
+        self.assertEqual(e.markets["h2h"]["home"][0].price,1.7)
+        self.assertNotIn("draw",e.markets["h2h"])
+        self.assertEqual(e.markets["h2h"]["away"][0].bookmaker,"TipsportCZ")
+
+    def test_completely_locked_tipsport_market_removes_ps_market(self):
+        self.capture(cells=[{"oppNumber":str(n),"odd":1,"active":False} for n in [1,0,2]])
+        self.assertEqual(self.apply(self.ev("pulsescore",1000,2.5,book="TipsportCZ")).markets,{})
+
+    def test_tipsport_wrong_names_are_not_applied(self):
+        self.capture(name="Liverpool - Chelsea")
+        e=self.apply(self.ev("pulsescore",1000,2.5,book="TipsportCZ"))
+        self.assertEqual(e.markets["h2h"]["home"][0].price,2.5)
+
+    def test_real_tennis_winner_label_survives_trim_and_hybrid(self):
+        data={"match":{"nameFull":"Svajda Trevor - Rehberg Max Hans","id":8749889,"eventTables":[
+            {"name":"Víťaz zápasu","boxes":[{"cells":[
+                {"name":"T.Svajda","oppNumber":"1","odd":2.4,"active":True},
+                {"name":"M.H.Rehberg","oppNumber":"2","odd":1.5,"active":True}]}]}]}}
+        trimmed=ext._trim("https://www.tipsport.sk/rest/offer/v3/matches/8749889",data)
+        self.assertEqual(ext.tipsport_markets(trimmed)[2]["h2h"],{"home":2.4,"away":1.5})
+
+    def test_tipsport_swapped_sides_and_handicap(self):
+        self.capture(name="Kosice - Slovan",tables=[{"name":"Handicap v zápase","boxes":[{"cells":[
+            {"name":"-1.5","odd":1.6},{"name":"+1.5","odd":2.3}]}]}])
+        e=self.apply(self.ev("pulsescore",1000,2.5,book="TipsportCZ"))
+        self.assertEqual(e.markets["ah_+1.5"]["away"][0].price,1.6)
+        self.assertEqual(e.markets["ah_+1.5"]["home"][0].price,2.3)
+
+    def test_tipsport_budget_rotates_and_does_not_repeat_each_scan(self):
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(100,112)]
+        with patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            for i in range(10):
+                hybrid.apply(events,now=self.now+i*3)
+                self.assertEqual(request.call_count,i+1)
+            hybrid.apply(events,now=self.now+30)
+            self.assertEqual(request.call_count,10)
+            hybrid.apply(events,now=self.now+61)
+            hybrid.apply(events,now=self.now+64)
+            self.assertIn("110",{c.args[1] for c in request.call_args_list[10:]})
+            self.assertIn("111",{c.args[1] for c in request.call_args_list[10:]})
+
+    def test_factory_keeps_both_fortuna_sources_and_tipsport(self):
+        from .main import build_providers
+        with patch.multiple(config,PROVIDERS=["extension"],PULSESCORE_BOOKS=[],PULSESCORE_KEY="test",
+                            EXTENSION_BOOKS=["nike","doxxbet"],TIPSPORT_EVENTS_API=True):
+            ps=build_providers(False)
+        names=[getattr(p.provider,"book","") for p in ps]
+        self.assertIn("fortuna",names);self.assertIn("fortuna-sk",names);self.assertIn("tipsport",names)
+
+    def test_hybrid_cannot_form_surebet_between_two_fortuna_transports(self):
+        from .arbitrage import find_surebets
+        e=self.apply(self.ev("pulsescore",1000,5),self.ev("chrome",5,5))
+        self.assertEqual(find_surebets([e],100,1,100),[])
+
+
+if __name__ == "__main__":
+    unittest.main()

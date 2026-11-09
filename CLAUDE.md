@@ -18,6 +18,11 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
 - Testy: `python -m surebet.tests`, ukážka bez API: `python -m surebet.main --demo --once`
 
 ## Pravidlá
+- `codex/hybrid-fortuna-tipsport`: skúšobný hybrid, zatiaľ nenasadený, HYBRID_ENABLED=0.
+  Dokumentácia `docs/hybrid-fortuna-tipsport.md`, rozšírenie 1.16.0. Čerstvé PS má prednosť, staré/chýbajúce
+  nahradí novší Chrome trh, identita stávkovky ostáva rovnaká. Tipsport CZ/SK na výslovný pokyn používateľa
+  jedna identita; neznamená všeobecnú garanciu rovnakých cien. Nové cielené Tip žiadosti 10/min, jedna za sken.
+  Niké/DOXXbet zatiaľ bez hybridu. Live Tipsport test PS vrátil 429 -> neopakovať kvôli bežiacemu scanneru.
 - `codex/horizont-7-dni`: pripravený 7-dňový horizont vlastnej Fortuny a PulseScore, rozšírenie 1.15.0.
   Zatiaľ nenasadené. Aktivácia vyžaduje MAX_HOURS_AHEAD=168 aj v existujúcom serverovom .env/paneli.
   Blízke zápasy majú prednosť, vzdialené kolá PulseScore po 300 s; podrobnosti v `docs/horizont-7-dni.md`.

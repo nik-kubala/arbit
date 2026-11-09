@@ -36,7 +36,7 @@
         return detail ? { Event: { EventID: d.Event.EventID }, EventChanceTypes: cts, Odds: odds } : { EventChanceTypes: cts, Odds: odds };
       }
       if (/tipsport\.sk\/rest\/offer\/v3\/matches\//.test(url) && d && d.match) {
-        const keep = new Set(["Výsledok zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase", "Každý tím dá v zápase"]);
+        const keep = new Set(["Výsledok zápasu", "Víťaz zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase", "Každý tím dá v zápase"]);
         return { match: { id: d.match.id, nameFull: d.match.nameFull, dateClosed: d.match.dateClosed,
           eventTables: (d.match.eventTables || []).filter((t) => keep.has((t.name || "").trim())) } };
       }
@@ -122,11 +122,16 @@
   let CFG = { collect: true, hours: 32, fortunaHours: 168, rps: 1, roundSec: 120 };
   let WANTED = [];        // ID zápasov, ku ktorým server chce detail (najbližšie prvé)
   let HOT = [];           // 9. 11.: zápasy blízko surebetu – detail každých ~6 s (DOXXbet ~10 s) mimo bežného kola
+  let HYBRID = { enabled: false, fresh: new Set(), at: 0 };
+  const needsChrome = (id) => !(site === "fortuna" && HYBRID.enabled && Date.now() - HYBRID.at < 30000
+    && HYBRID.fresh.has(String(id)));
   window.addEventListener("message", (e) => {
     if (e.source !== window || !e.data) return;
     if (e.data.__surebetCfg) CFG = Object.assign(CFG, e.data.__surebetCfg);
     if (Array.isArray(e.data.__surebetWanted)) WANTED = e.data.__surebetWanted.map(String);
     if (Array.isArray(e.data.__surebetHot)) HOT = e.data.__surebetHot.map(String);
+    if (e.data.__surebetHybrid) HYBRID = { enabled: !!e.data.__surebetHybrid.enabled,
+      fresh: new Set((e.data.__surebetHybrid.fortuna_fresh || []).map(String)), at: Date.now() };
   });
   // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
   // po 30 s, ostatné po 60 s), max. 60 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
@@ -165,7 +170,8 @@
   let doxxCap = 1.2, siteCap = 10;
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
-    const w = 1100 / Math.min(site === "doxxbet" ? doxxCap : siteCap, Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
+    const w = 1100 / Math.min(site === "doxxbet" ? doxxCap : site === "tipsport" ? 1 : siteCap,
+      Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
     if (w > 0) await sleep(w);
     last = Date.now();
   }));
@@ -221,7 +227,7 @@
       }
       fFx = fx;
     }
-    const fx = fFx.filter((f) => f.s > Date.now());
+    const fx = fFx.filter((f) => f.s > Date.now() && needsChrome(f.id));
     const byId = new Map(fx.map((f) => [String(f.id), f]));
     const chunks = [];
     const nearFx = fx.filter((f) => f.s <= near);
@@ -290,7 +296,7 @@
       await sleep(2000);
       if (!CFG.collect || Date.now() < blockedUntil || !HOT.length || !iAmLeader()) continue;
       const now = Date.now();
-      const todo = HOT.filter((id) => now - (lastDetail[id] || 0) >= every);
+      const todo = HOT.filter((id) => needsChrome(id) && now - (lastDetail[id] || 0) >= every);
       todo.forEach((id) => { lastDetail[id] = now; });
       try { await pool(todo, DETAIL[site], Math.min(3, K())); } catch (e) {}
     }

@@ -139,6 +139,11 @@ SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy zá
 MAX_HOURS_AHEAD = float(os.getenv("MAX_HOURS_AHEAD", "168"))  # 7 dní; existujúce .env má prednosť
 PULSESCORE_NEAR_HOURS = float(os.getenv("PULSESCORE_NEAR_HOURS", "32"))
 PULSESCORE_FAR_INTERVAL_SEC = max(30, float(os.getenv("PULSESCORE_FAR_INTERVAL_SEC", "300")))
+HYBRID_ENABLED = os.getenv("HYBRID_ENABLED", "0") == "1"
+HYBRID_PS_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_PS_MAX_AGE_SEC", "120")))
+HYBRID_CHROME_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_MAX_AGE_SEC", "120")))
+HYBRID_CHROME_FAR_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_FAR_MAX_AGE_SEC", "360")))
+HYBRID_TIPSPORT_PER_MIN = max(0, int(os.getenv("HYBRID_TIPSPORT_PER_MIN", "10")))
 # Tipsport: blízke zápasy každé kolo. far_every je záloha pre klientov bez časového plánovania.
 TIPSPORT_NEAR_HOURS = float(os.getenv("TIPSPORT_NEAR_HOURS", "24"))
 TIPSPORT_FAR_EVERY = int(os.getenv("TIPSPORT_FAR_EVERY", "3"))

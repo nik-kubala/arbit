@@ -99,7 +99,7 @@ def _trim(url: str, data):
                     "bets": [b for b in data.get("bets") or [] if str(b.get("marketId")) in keep]}
         if "tipsport.sk/rest/offer/v3/matches/" in url and isinstance(data, dict) and isinstance(data.get("match"), dict):
             m = data["match"]
-            keep = ("Výsledok zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase",
+            keep = ("Výsledok zápasu", "Víťaz zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase",
                     "Každý tím dá v zápase")
             return {"match": {"id": m.get("id"), "nameFull": m.get("nameFull"), "dateClosed": m.get("dateClosed"),
                               "eventTables": [t for t in m.get("eventTables") or [] if (t.get("name") or "").strip() in keep]}}
@@ -323,6 +323,7 @@ def parse_fortuna(caps: list[dict]) -> list[Event]:
                 for qs in outs.values():
                     for q in qs:
                         q.updated, q.ref = ts, fid
+                        q.origin = "chrome"
             if ev is None:
                 ev = part
             else:
@@ -634,12 +635,14 @@ def tipsport_markets(data: dict) -> tuple[str, str, dict]:
     out: dict[str, dict] = {}
 
     def put(key, o, cell):
-        if key and cell.get("active", True) and cell.get("odd"):
+        if key and o is not None:
+            out.setdefault(key, {})   # známy, ale uzamknutý trh nesmie oživiť starý kurz PulseScore
+        if key and o is not None and cell.get("active", True) and cell.get("odd") and float(cell["odd"]) > 1:
             out.setdefault(key, {})[o] = float(cell["odd"])
     for t in m.get("eventTables") or []:
         tname = (t.get("name") or "").strip()
         cells = [(b, c) for b in t.get("boxes") or [] for c in b.get("cells") or []]
-        if tname == "Výsledok zápasu":
+        if tname in ("Výsledok zápasu", "Víťaz zápasu"):
             for _, c in cells:
                 o = {"1": "home", "0": "draw", "2": "away"}.get(str(c.get("oppNumber")))
                 d = {"10": "1X", "12": "12", "02": "X2"}.get(str(c.get("oppNumber")))
@@ -676,3 +679,4 @@ def tipsport_markets(data: dict) -> tuple[str, str, dict]:
                 if (b.get("name") or "").strip() == "1 a viac gólov":
                     put("btts", {"Áno": "yes", "Nie": "no"}.get((c.get("name") or "").strip()), c)
     return home.strip(), away.strip(), out
+

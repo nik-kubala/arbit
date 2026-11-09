@@ -37,7 +37,8 @@ const SITE = /tipsport\.sk$/.test(location.hostname) ? "tipsport" : /ifortuna\.s
 function pushWanted() {
   try {
     chrome.runtime.sendMessage({ type: "wanted" }, (w) => {
-      if (w && w.wanted) window.postMessage({ __surebetWanted: w.wanted[SITE] || [], __surebetHot: (w.hot || {})[SITE] || [] }, "*");
+      if (w && w.wanted) window.postMessage({ __surebetWanted: w.wanted[SITE] || [], __surebetHot: (w.hot || {})[SITE] || [],
+        __surebetHybrid: w.hybrid || { enabled: false } }, "*");
     });
   } catch (e) {}
 }
@@ -47,7 +48,9 @@ setInterval(pushWanted, 15000);
 // Tiky z pozadia rozšírenia (nebrzdené) -> stránke; prihlásenie karty na tiky
 chrome.runtime.onMessage.addListener((m) => {
   if (m && m.type === "tick") window.postMessage({ __surebetTick: 1 }, "*");
-  if (m && m.type === "wanted" && m.wanted) window.postMessage({ __surebetWanted: m.wanted[SITE] || [], __surebetHot: (m.hot || {})[SITE] || [] }, "*");
+  if (m && m.type === "wanted" && m.wanted) window.postMessage({ __surebetWanted: m.wanted[SITE] || [], __surebetHot: (m.hot || {})[SITE] || [],
+    __surebetHybrid: m.hybrid || { enabled: false } }, "*");
   if (m && m.type === "verify" && Array.isArray(m.ids)) window.postMessage({ __surebetVerify: m.ids }, "*");
 });
 try { chrome.runtime.sendMessage({ type: "hello" }); } catch (e) {}
+

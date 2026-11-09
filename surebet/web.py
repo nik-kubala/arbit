@@ -43,6 +43,11 @@ SETTINGS = {
     "MAX_HOURS_AHEAD": ("Prematch: len zápasy do X hodín od teraz (168 = 7 dní; 0 = všetky)", "number"),
     "PULSESCORE_NEAR_HOURS": ("PulseScore ďalšie stávkovky: blízke zápasy do X hodín obnovovať každé kolo", "number"),
     "PULSESCORE_FAR_INTERVAL_SEC": ("PulseScore: vzdialenú ponuku obnovovať najskôr po X s (predvolene 300)", "number"),
+    "HYBRID_ENABLED": ("Hybrid Fortuna a Tipsport: PulseScore + Chrome pre staré/chýbajúce dáta (0/1)", "number"),
+    "HYBRID_PS_MAX_AGE_SEC": ("Hybrid: PulseScore považovať za čerstvý do X sekúnd", "number"),
+    "HYBRID_CHROME_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre zápasy do 32 hodín", "number"),
+    "HYBRID_CHROME_FAR_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre vzdialené zápasy (predvolene 360 s)", "number"),
+    "HYBRID_TIPSPORT_PER_MIN": ("Hybrid: najviac cielených obnov starých zápasov Tipsportu za minútu", "number"),
     "TIPSPORT_NEAR_HOURS": ("Tipsport: zápasy do X hodín sťahovať každé kolo (0 = vždy všetko)", "number"),
     "VERIFY_BOOKS": ("Pred odoslaním overiť čerstvý kurz (1 na riadok, napr. tipsport, stake; prázdne = vypnuté)", "list"),
     "MY_BOOKS": ("Moje stávkovky – tip len z nich (1 na riadok, napr. bet365, tipsport, pinnacle, orbit; prázdne = všetky)", "list"),
@@ -878,6 +883,7 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    <div class="card"><div class="k">🔴 LIVE</div><div class="v">${L.surebets_count??"–"}</div><div class="k">${L.updated?"live zápasov "+L.events+" · pred "+ago(L.updated):"live vypnuté"}</div></div></div>
    <h2>Zdroje</h2><div class="grid">${src||'<div class="empty">Zatiaľ žiadny sken</div>'}</div>
    <h2>Čerstvosť kurzov</h2><div class="grid">${Object.entries(s.books||{}).sort((a,b)=>(a[1].age_med??1e9)-(b[1].age_med??1e9)).map(([b,v])=>{const f=x=>x==null?"–":x<90?x+" s":x<5400?Math.round(x/60)+" min":(x/3600).toFixed(1)+" h";const c=v.age_med==null?"":v.age_med<60?"#16a34a":v.age_med<300?"#ca8a04":"#dc2626";return `<div class="card"><div class="k">${esc(b==="TipsportCZ"?"Tipsport":b)}</div><div class="v" style="color:${c}">${f(v.age_med)}</div><div class="k">typický vek · 10 % starších ako ${f(v.age_p90)} · ${v.quotes} kurzov</div></div>`}).join("")||'<div class="empty">–</div>'}</div>
+   ${s.hybrid?.enabled?`<div class="card"><b>Hybrid Fortuna + Tipsport</b><div class="meta">Použité trhy: PulseScore ${esc(s.hybrid.pulsescore||0)} · Chrome ${esc(s.hybrid.chrome||0)} · cielené obnovy Tipsportu za minútu ${esc(s.hybrid.tipsport_last_min||0)}</div>${s.hybrid.stale_fallback?`<div class="meta">⚠️ ${esc(s.hybrid.stale_fallback)} trhov zatiaľ používa staršie dáta; čerstvá náhrada z Chrome nie je dostupná.</div>`:''}</div>`:''}
    <h2>Ovládanie</h2><div class="row">
    <button class="btn primary" onclick="svc('restart')">Reštartovať scanner</button>
    <button class="btn" onclick="svc('start')">Spustiť</button><button class="btn danger" onclick="svc('stop')">Zastaviť</button>

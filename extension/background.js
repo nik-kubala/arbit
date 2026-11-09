@@ -24,7 +24,8 @@ setInterval(() => {
   tickN++;
   for (const id of tabs) {
     chrome.tabs.sendMessage(id, { type: "tick" }).catch(() => tabs.delete(id));
-    if (tickN % 50 === 0) chrome.tabs.sendMessage(id, { type: "wanted", wanted: wanted.wanted, hot: wanted.hot || {} }).catch(() => {});
+    if (tickN % 50 === 0) chrome.tabs.sendMessage(id, { type: "wanted", wanted: wanted.wanted, hot: wanted.hot || {},
+      hybrid: Date.now() - wanted.at * 1000 < 30000 ? wanted.hybrid : { enabled: false } }).catch(() => {});
   }
 }, 100);
 
@@ -52,7 +53,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     if (/tipsport\.sk/.test(sender.tab.url || "")) tipsportTabs.add(sender.tab.id);
   }
   if (msg && msg.type === "hello") return false;
-  if (msg && msg.type === "wanted") { reply(wanted); return false; }
+  if (msg && msg.type === "wanted") {
+    reply({ ...wanted, hybrid: Date.now() - wanted.at * 1000 < 30000 ? wanted.hybrid : { enabled: false } }); return false;
+  }
   if (msg && msg.type === "capture") {
     queue.push(msg.ws ? { ws: 1, url: msg.url, data: msg.data } : { url: msg.url, body: msg.body, data: msg.data });
     if (queue.length > 600) queue = queue.slice(-600);
@@ -116,3 +119,4 @@ chrome.runtime.onInstalled.addListener(async (d) => {
   const tabs = await chrome.tabs.query({ url: ["https://*.ifortuna.sk/*", "https://*.nike.sk/*", "https://*.doxxbet.sk/*", "https://*.tipsport.sk/*"] });
   for (const t of tabs) chrome.tabs.reload(t.id);
 });
+

@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config
+from .hybrid import stats as hybrid_stats
 from .arbitrage import alternative, book_ok, find_surebets
 from .matcher import merge_sources
 from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, market_label
@@ -74,18 +75,26 @@ def build_providers(demo: bool):
         from .providers.demo import DemoSourceA, DemoSourceB
         return [DemoSourceA(), DemoSourceB()]
     providers = []
+    if config.HYBRID_ENABLED and ("extension" not in config.PROVIDERS or not config.PULSESCORE_KEY):
+        raise SystemExit("Hybrid vyžaduje extension v PROVIDERS a PULSESCORE_KEY.")
+    ps_books = list(config.PULSESCORE_BOOKS)
+    if config.HYBRID_ENABLED and "fortuna-sk" not in ps_books:
+        ps_books.append("fortuna-sk")
     if "tipsport" in config.PROVIDERS:
         from .providers.tipsport import Tipsport
         providers.append(Tipsport())
     if "extension" in config.PROVIDERS:          # kurzy z Chrome rozšírenia (Fortuna, Niké, DOXXbet)
         from .providers import Throttled
         from .providers.extension import ExtensionFeed
-        for book in config.EXTENSION_BOOKS:
-            if book == "fortuna" and "fortuna-sk" in config.PULSESCORE_BOOKS and config.PULSESCORE_KEY:
+        extension_books = list(config.EXTENSION_BOOKS)
+        if config.HYBRID_ENABLED and "fortuna" not in extension_books:
+            extension_books.append("fortuna")
+        for book in extension_books:
+            if book == "fortuna" and "fortuna-sk" in ps_books and config.PULSESCORE_KEY and not config.HYBRID_ENABLED:
                 continue   # jeden aktívny zdroj Fortuny; nemiešať staré a nové kurzy tej istej stávkovky
             f = ExtensionFeed(book, config.INGEST_MAX_AGE_MIN, config.MAX_HOURS_AHEAD)
             providers.append(Throttled(f, 2, f.name, group=f.group))   # 9. 11.: 5 -> 2 s (tipy zo SK o ~3 s skôr)
-    if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in config.PULSESCORE_BOOKS and config.PULSESCORE_KEY):
+    if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in ps_books and config.PULSESCORE_KEY):
         from .providers import Throttled
         from .providers.fortuna import Fortuna
         providers.append(Throttled(Fortuna(max_hours=config.MAX_HOURS_AHEAD, detail_max=config.FORTUNA_DETAIL_MAX),
@@ -98,7 +107,7 @@ def build_providers(demo: bool):
         providers.append(Throttled(OddsPapi(config.ODDSPAPI_KEY, config.ODDSPAPI_TOURNAMENTS,
                                             config.ODDSPAPI_BOOKMAKERS),
                                    config.ODDSPAPI_INTERVAL_SEC, "OddsPapi"))
-    if "pulsescore" in config.PROVIDERS:
+    if "pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED:
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env.")
         from .providers.pulsescore import PulseScoreBook, PulseScoreTipsport
@@ -131,9 +140,9 @@ def build_providers(demo: bool):
                                                     hot_hours=config.BET365_DETAIL_HOT_HOURS,
                                                     warm_recheck_sec=config.BET365_DETAIL_WARM_SEC),
                                        config.BET365_DETAIL_INTERVAL_SEC, "Bet365 detail", group="bet365"))
-    if config.PULSESCORE_BOOKS and config.PULSESCORE_KEY:
+    if ps_books and config.PULSESCORE_KEY:
         from .providers.pulsescore import PulseScoreBook
-        for book in config.PULSESCORE_BOOKS:
+        for book in ps_books:
             p = PulseScoreBook(config.PULSESCORE_KEY, book, config.PULSESCORE_BOOKS_SPORTS,
                                near_hours=config.PULSESCORE_NEAR_HOURS,
                                far_interval_sec=config.PULSESCORE_FAR_INTERVAL_SEC,
@@ -1154,7 +1163,8 @@ def _ext_wanted(events: list) -> None:
     try:
         Path("ingest").mkdir(exist_ok=True)
         tmp = Path("ingest/wanted.json.tmp")
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot}), encoding="utf-8")
+        from .hybrid import plan
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan()}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")
@@ -1210,6 +1220,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     else:
         pair_sources = sources
     events = merge_sources(pair_sources)
+    if not live and config.HYBRID_ENABLED:
+        from .hybrid import apply
+        apply(events)
     t_merge = time.time()
     if not live and "extension" in config.PROVIDERS:
         try:
@@ -1236,7 +1249,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 _b365_near_update(events)
             except Exception:  # noqa: BLE001
                 log.exception("Bet365 overlay zlyhal")
-        if feed is not None and config.TIPSPORT_WEB_VERIFY and "extension" in config.PROVIDERS:
+        if feed is not None and config.TIPSPORT_WEB_VERIFY and "extension" in config.PROVIDERS and not config.HYBRID_ENABLED:
             try:
                 _tipsport_overlay(events)      # čerstvé kurzy Tipsportu z tipsport.sk (ak ich rozšírenie stiahlo)
             except Exception:  # noqa: BLE001
@@ -1258,7 +1271,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 surebets = _verify_books(surebets, compute)
             if config.TIPSPORT_WEB_VERIFY and "extension" in config.PROVIDERS:
                 try:                           # takmer surebety s Tipsportom: dotiahnuť čerstvý kurz z tipsport.sk
-                    _tipsport_near(near)
+                    if not config.HYBRID_ENABLED:
+                        _tipsport_near(near)
                 except Exception:  # noqa: BLE001
                     log.exception("Tipsport near zlyhal")
         _track(events, False)                  # po overení Bet365 = najčerstvejšie kurzy
@@ -1346,7 +1360,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         verify_note = ""
         if not live and not silent and feed is not None and config.TIPSPORT_WEB_VERIFY \
-                and "extension" in config.PROVIDERS:
+                and "extension" in config.PROVIDERS and (not config.HYBRID_ENABLED or any(
+                    l.bookmaker == "TipsportCZ" and (not l.updated or time.time() - l.updated > config.HYBRID_PS_MAX_AGE_SEC)
+                    for l in best.legs)):
             st, best, verify_note = _tipsport_web_check(best)
             if st != "ok":
                 if st == "reject":
@@ -1423,6 +1439,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "timing": {"fetch": round(t_fetch - started, 1), "merge": round(t_merge - t_fetch, 1),
                        "rest": round(now - t_merge, 1)},
             "events": len(events), "surebets_count": len(surebets), "new_messages": new,
+            "hybrid": hybrid_stats() if not live else {"enabled": False},
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
                         for p, src in zip(providers, sources)],
             "surebets": [dict(_sb_dict(sb, first_seen.get(sb.key)), b365_fair=_b365_fair_info(sb))

@@ -160,7 +160,7 @@ class PulseScoreTipsport:
         cur = {"link": link}
 
         def q(price):
-            return Quote(book, float(price), cur["link"], upd, ref=ref)
+            return Quote(book, float(price), cur["link"], upd, ref=ref, origin="pulsescore")
         for m in raw.get("markets", []):
             if not m.get("isActive", True):
                 continue
