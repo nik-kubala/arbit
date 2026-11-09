@@ -196,4 +196,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026 11:05: CHYBA – tip so ziskom -1,33 % v Telegrame (vetva `fix/zaporne-tipy`)** – po `BET365_VERIFY_FETCH=0`
   `_verify_bet365` vracal vstup bez filtra, a vstup obsahuje aj „takmer surebety“ (zisk -1,5…0 %). Teraz vracia len zisk ≥ MIN_PROFIT
   + poistka pri odosielaní (skupina bez surebetu nad minimom sa nepošle). Test v tests.py.
+- **9. 11. 2026 11:10: meranie po 4030c6f (10:15–11:09)** – kolo blízkych líg 12–18 s + 3 s (predtým +30 s), zoznam Bet365 každých
+  ~65 s, využitie 52/60 req/min. ALE: vek kurzov Bet365 sa NEzlepšil (medián 17 min vs. 15 min o 10:05) – vek je čas obnovy
+  v PulseScore, častejšie sťahovanie ho neskráti, len skôr zachytí ich zmenu. 429: 39 za 53 min (predtým ~15/h) – aj bez prekrývania.
+  Vetva `fix/b365-429`: medzera medzi requestami `BET365_MIN_GAP_SEC=1.25` (bolo 1,05).
 

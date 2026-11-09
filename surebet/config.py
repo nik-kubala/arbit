@@ -77,6 +77,9 @@ BET365_VERIFY = os.getenv("BET365_VERIFY", "1") == "1"
 # 9. 11. 10:07 (používateľ): „nechceme míňať požiadavky na overovanie Bet365, nech sa kurzy overujú niekde inde“ –
 # 0 = žiadne /events/{fi} pred odoslaním; filtre (vek kurzu, mimo trhu, starý zápas) ostávajú. 1 = ako predtým.
 BET365_VERIFY_FETCH = int(os.getenv("BET365_VERIFY_FETCH", "0"))
+# 9. 11. 11:10: pri nepretržitom sťahovaní (52/60 za min) 39× 429 za 53 min aj bez prekrývania – medzera 1,05 s je na hrane
+# (sieť posunie príchod 2 requestov do tej istej sekundy na ich strane). Bezpečnejšia medzera medzi začiatkami requestov.
+BET365_MIN_GAP_SEC = float(os.getenv("BET365_MIN_GAP_SEC", "1.25"))
 BET365_VERIFY_AGE_SEC = int(os.getenv("BET365_VERIFY_AGE_SEC", "60"))   # overiť, ak je kurz starší
 BET365_VERIFY_MAX = int(os.getenv("BET365_VERIFY_MAX", "6"))             # max. zápasov za jeden sken
 BET365_TRACK_SEC = int(os.getenv("BET365_TRACK_SEC", "0"))      # >0 = odoslaný tip: čerstvý Bet365 každých X s s prednosťou (0 = vypnuté)

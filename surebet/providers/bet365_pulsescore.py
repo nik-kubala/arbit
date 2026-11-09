@@ -106,7 +106,8 @@ class _Base:
             if attempt:
                 time.sleep(2.5 * attempt)
             with RateLimiter.exclusive("bet365"):   # 9. 11.: requesty sa neprekrývajú (súbežné = 429)
-                RateLimiter.wait("bet365", 1.05 / config.PULSESCORE_RPS)   # max 1 request/s na stávkovku
+                RateLimiter.wait("bet365", max(1.05 / config.PULSESCORE_RPS,     # max 1 request/s na stávkovku
+                                               getattr(config, "BET365_MIN_GAP_SEC", 0)))
                 try:
                     r = self.session.get(BASE + path, params=params, timeout=120)
                     if r.status_code == 200:
