@@ -1,0 +1,30 @@
+{
+  "data": {
+    "away": "FC Gagra",
+    "date_label": "9 nov 17:00",
+    "event_id": "204071639",
+    "home": "FC Iberia 1999",
+    "markets": [
+      {
+        "key": "h2h",
+        "observed_at": 1794236867.024,
+        "outcomes": {
+          "away": 5.75,
+          "draw": 4.2,
+          "home": 1.45
+        }
+      },
+      {
+        "key": "totals_2.5",
+        "observed_at": 1794236867.024,
+        "outcomes": {
+          "over": 1.7,
+          "under": 2.1
+        }
+      }
+    ],
+    "schema": "bet365-dom-v1",
+    "sport": "soccer"
+  },
+  "url": "https://www.365365104.com/#/AC/B1/C1/D8/E204071639/F3/I1/P31752/H1/"
+}

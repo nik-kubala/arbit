@@ -192,3 +192,7 @@ zdrojov zlúči automaticky.
 - Zisk nad ~10 % je takmer vždy chyba v kurze alebo zlé spárovanie – stávkovka ho môže zrušiť.
 - Stávkovky (najmä Bet365) arbitrážnikov limitujú alebo zatvárajú účty.
 - Kurz sa môže zmeniť medzi prvou a druhou stávkou – vtedy ostaneš s jednostrannou stávkou.
+
+## Bet365 Chrome pilot
+
+Voliteľný hybrid číta otvorený futbalový detail a dopĺňa starý PulseScore. Predvolene vypnuté; rozsah, obmedzenia a testy: [docs/bet365-chrome-hybrid.md](docs/bet365-chrome-hybrid.md).

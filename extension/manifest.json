@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Surebet zber kurzov",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "description": "Pasívne číta kurzy z Fortuna, Niké a DOXXbet a overuje tipy na Tipsporte pre tvoj surebet server.",
   "permissions": [
     "storage"
@@ -43,6 +43,18 @@
         "content.js"
       ],
       "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.365365104.com/*",
+        "https://365365104.com/*",
+        "https://www.bet365.com/*",
+        "https://bet365.com/*"
+      ],
+      "js": [
+        "bet365-dom.js"
+      ],
+      "run_at": "document_idle"
     }
   ],
   "action": {

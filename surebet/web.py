@@ -43,6 +43,7 @@ SETTINGS = {
     "MAX_HOURS_AHEAD": ("Prematch: len zápasy do X hodín od teraz (168 = 7 dní; 0 = všetky)", "number"),
     "PULSESCORE_NEAR_HOURS": ("PulseScore ďalšie stávkovky: blízke zápasy do X hodín obnovovať každé kolo", "number"),
     "PULSESCORE_FAR_INTERVAL_SEC": ("PulseScore: vzdialenú ponuku obnovovať najskôr po X s (predvolene 300)", "number"),
+    "BET365_CHROME_HYBRID": ("Bet365 pilot: čítať otvorený futbalový detail Chrome + PulseScore (0/1)", "number"),
     "HYBRID_ENABLED": ("Hybrid Fortuna a Tipsport: PulseScore + Chrome pre staré/chýbajúce dáta (0/1)", "number"),
     "HYBRID_PS_MAX_AGE_SEC": ("Hybrid: PulseScore považovať za čerstvý do X sekúnd", "number"),
     "HYBRID_CHROME_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre zápasy do 32 hodín", "number"),
@@ -600,7 +601,7 @@ def create_app() -> Flask:
         v = getattr(config, k, "")
         if k == "GITHUB_BRANCH":
             return "main"
-        if k in ("LIVE_ENABLED", "TIPSPORT_SK_LIVE"):
+        if k in ("LIVE_ENABLED", "TIPSPORT_SK_LIVE") or isinstance(v, bool):
             return "1" if getattr(config, k, True) else "0"
         return ",".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
 
@@ -886,6 +887,7 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    <h2>Zdroje</h2><div class="grid">${src||'<div class="empty">Zatiaľ žiadny sken</div>'}</div>
    <h2>Čerstvosť kurzov</h2><div class="grid">${Object.entries(s.books||{}).sort((a,b)=>(a[1].age_med??1e9)-(b[1].age_med??1e9)).map(([b,v])=>{const f=x=>x==null?"–":x<90?x+" s":x<5400?Math.round(x/60)+" min":(x/3600).toFixed(1)+" h";const c=v.age_med==null?"":v.age_med<60?"#16a34a":v.age_med<300?"#ca8a04":"#dc2626";return `<div class="card"><div class="k">${esc(b==="TipsportCZ"?"Tipsport":b)}</div><div class="v" style="color:${c}">${f(v.age_med)}</div><div class="k">typický vek · 10 % starších ako ${f(v.age_p90)} · ${v.quotes} kurzov</div></div>`}).join("")||'<div class="empty">–</div>'}</div>
    ${s.hybrid?.enabled?`<div class="card"><b>Hybrid Fortuna + Tipsport</b><div class="meta">Použité trhy: PulseScore ${esc(s.hybrid.pulsescore||0)} · Chrome ${esc(s.hybrid.chrome||0)} · cielené obnovy Tipsportu za minútu ${esc(s.hybrid.tipsport_last_min||0)}</div>${s.hybrid.stale_fallback?`<div class="meta">⚠️ ${esc(s.hybrid.stale_fallback)} trhov zatiaľ používa staršie dáta; čerstvá náhrada z Chrome nie je dostupná.</div>`:''}</div>`:''}
+   ${s.bet365_chrome?.enabled?`<div class="card"><b>Bet365 Chrome pilot</b><div class="meta">Chrome ${esc(s.bet365_chrome.chrome||0)} trhov · prednosť PulseScore ${esc(s.bet365_chrome.pulsescore||0)} · nezhodné zápasy ${esc(s.bet365_chrome.rejected||0)}. Iba otvorené futbalové detaily, bez automatického prechádzania ponuky.</div></div>`:""}
    <h2>Ovládanie</h2><div class="row">
    <button class="btn primary" onclick="svc('restart')">Reštartovať scanner</button>
    <button class="btn" onclick="svc('start')">Spustiť</button><button class="btn danger" onclick="svc('stop')">Zastaviť</button>

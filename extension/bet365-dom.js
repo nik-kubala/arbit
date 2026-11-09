@@ -1,0 +1,88 @@
+// Iba otvorený futbalový PREMATCH detail. Žiadne kliknutia na kurzy, vlastné API ani údaje účtu.
+// Overené DOM selektory 9.11.2026 na www.365365104.com; pri zmene rozloženia zlyhať uzavreto.
+(() => {
+  function enabled(plan, now, collect) {
+    return !!collect && plan?.bet365?.enabled === true && Number.isFinite(plan.at)
+      && plan.at > 0 && plan.at <= now + 2 && now - plan.at <= 30;
+  }
+  function read(doc, url, now, previous = new Map()) {
+    let route;
+    try { route = new URL(url); } catch (_) { return null; }
+    if (!['www.365365104.com','365365104.com','www.bet365.com','bet365.com'].includes(route.hostname)) return null;
+    const id = /^\/AC\/B1\/(?:[A-Z]\d+\/)*E(\d+)\/(?:[A-Z]\d+\/)*$/.exec(route.hash.slice(1));
+    if (!id) return null;
+    const root = doc.querySelector('[role="main"]');
+    if (!root || doc.visibilityState === 'hidden' || !doc.defaultView?.navigator.onLine) return null;
+    const text = e => (e?.textContent || '').trim();
+    const title = text(root.querySelector('.mrb-713450'));
+    const names = title.split(' v ');
+    const date = text(root.querySelector('.mrb-383c54'));
+    if (names.length !== 2 || !names.every(Boolean) || !date) return null;
+    const context = [id[1], ...names, date].join('|');
+    const markets = [], seen = new Set();
+    for (const card of root.querySelectorAll('.rrb-48')) {
+      const name = text(card.querySelector('.rrb-e638'));
+      let key, prices = {};
+      if (name === 'Konečný výsledok') {
+        key = 'h2h';
+        const cells = [...card.querySelectorAll('.rrb-b0')];
+        if (cells.length !== 3) continue;
+        for (const cell of cells) {
+          const label = text(cell.querySelector('.rgl-c1e976'));
+          const side = label === names[0] ? 'home' : label === 'Remíza' ? 'draw' : label === names[1] ? 'away' : null;
+          if (!side || side in prices || cell.matches('[aria-disabled="true"], [disabled]')) { prices = {}; break; }
+          prices[side] = Number(text(cell.querySelector('.rgl-4a5de5')));
+        }
+        if (Object.keys(prices).length !== 3) continue;
+      } else if (name === 'Góly - nad/pod') {
+        const lines = [...card.querySelectorAll('.rrd-5d')];
+        if (lines.length !== 1 || !/^\d+\.5$/.test(text(lines[0]))) continue;
+        const line = Number(text(lines[0]));
+        if (line > 10) continue;
+        key = 'totals_' + line.toFixed(1);
+        for (const col of card.querySelectorAll('.rgl-0230d9')) {
+          const label = text(col.querySelector('.rgl-9de85c'));
+          const side = label === 'Nad' ? 'over' : label === 'Pod' ? 'under' : null;
+          if (!side) continue;
+          const cells = [...col.querySelectorAll('.rgl-43895c')];
+          if (side in prices || cells.length !== 1 || cells[0].matches('[aria-disabled="true"], [disabled]')) { prices = {}; break; }
+          prices[side] = Number(text(cells[0].querySelector('.rgl-4a5de5')));
+        }
+        if (Object.keys(prices).length !== 2) continue;
+      } else continue;
+      if (seen.has(key)) return null;
+      seen.add(key);
+      if (Object.values(prices).some(p => !Number.isFinite(p) || p <= 1)) continue;
+      const signature = JSON.stringify(prices), cacheKey = context + '|' + key;
+      const old = previous.get(cacheKey);
+      const observed = old?.signature === signature ? old.at : now;
+      previous.set(cacheKey, {signature, at:observed});
+      if (now - observed <= 120) markets.push({key, outcomes:prices, observed_at:observed});
+    }
+    // Zmiznutie/uzamknutie nesmie omladiť starý otvorený trh po opätovnom zobrazení.
+    while (previous.size > 200) previous.delete(previous.keys().next().value);
+    return {schema:'bet365-dom-v1', event_id:id[1], sport:'soccer', home:names[0], away:names[1], date_label:date, markets};
+  }
+  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled}; return; }
+  const previous = new Map();
+  let busy = false, last = '';
+  async function capture() {
+    if (busy) return;
+    busy = true;
+    try {
+      const {collect = true} = await chrome.storage.local.get(['collect']);
+      if (!collect) return;
+      const plan = await chrome.runtime.sendMessage({type:'wanted'});
+      if (!enabled(plan, Date.now()/1000, collect)) return;
+      const data = read(document, location.href, Date.now()/1000, previous);
+      if (!data) return;
+      const signature = JSON.stringify(data);
+      if (signature === last) return; // rovnaké ceny sa neoznačujú stále novým časom
+      await chrome.runtime.sendMessage({type:'capture', url:location.href, captured_at:Date.now()/1000, data});
+      last = signature;
+    } catch (_) { /* staré rozšírenie/stratené spojenie nesmie poškodiť stránku */ }
+    finally { busy = false; }
+  }
+  setInterval(capture, 1000);
+  capture();
+})();

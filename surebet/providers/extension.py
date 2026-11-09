@@ -32,7 +32,7 @@ ROOT = Path("ingest")
 MAX_BYTES = 6_000_000
 _SAVE_LOCK = threading.RLock()
 _LATEST_CAPTURE = {}   # iba časy; nečítať celé uložené JSON pri každom opakovanom uploade
-BOOKS = {"fortuna": "FortunaSK", "nike": "NikeSK", "doxxbet": "DOXXbet", "tipsport": "TipsportSK"}
+BOOKS = {"fortuna": "FortunaSK", "nike": "NikeSK", "doxxbet": "DOXXbet", "tipsport": "TipsportSK", "bet365": "Bet365"}
 URL_RULES = {
     "fortuna": re.compile(r"ifortuna\.sk/offer/(structure/api/v1_0/(sport|tournament)/[^?]*/matches|"
                           r"markets/api/v1_0/(fixtures/markets/overview|fixture/[^/?]+/markets))"),
@@ -44,6 +44,9 @@ _SKIP_Q = re.compile(r"([?&](ts|_|nocache|t)=[^&]*)")
 
 
 def book_of(url: str) -> str | None:
+    from ..bet365_chrome import route_id
+    if route_id(url):
+        return "bet365"
     return next((b for b, rx in URL_RULES.items() if rx.search(url or "")), None)
 
 
@@ -169,6 +172,15 @@ def save_capture(item: dict) -> bool:
             or received_at - captured_at > 600:
         return False
     captured_at = min(captured_at, received_at)  # malé rozdiely hodín nesmú tvoriť kurzy z budúcnosti
+    if book == "bet365":
+        from ..bet365_chrome import validate
+        data = validate(data, url, received_at)
+        if data is None:
+            return False
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(url)
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", parts.fragment))
+        item = dict(item, body=None)  # nikdy neukladať ľubovoľné telo/údaje účtu
     data = _trim(url, data)
     raw = json.dumps({"ts": captured_at, "received_at": received_at,
                       "url": url, "body": item.get("body"), "data": data}, ensure_ascii=False)
