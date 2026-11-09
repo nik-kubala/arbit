@@ -283,3 +283,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026 ~17:45: server znova prepnutý na inú vetvu (`codex/bet365-auto`, rozšírenie 1.19.0)** – tá nemala krypto backtest.
   Zlúčená do main, server späť na `GITHUB_BRANCH=main`. **Pravidlo: na server ide len `main`**; experimentálne vetvy najprv zlúčiť
   do main (inak sa navzájom prepisujú zmeny dvoch ľudí/agentov).
+- **9. 11. 2026 21:15: vetva `fix/krypto-ah`** – backtest 3,5 h: 763 z 831 krypto surebetov boli ázijské handicapy s Cloudbetom
+  (~25 %, vydržali 20+ min = systematická chyba, nie starý kurz). Cloudbet posiela rebrík AH čiar z pohľadu DOMÁCICH pre oba výbery
+  (dokumentácia Cloudbet), ale rebrík vynútil `home_view=False` -> čiary hostí sa otočili. `HOME_VIEW_BOOKS={"Cloudbet"}`.
+  Navyše `CRYPTO_MAX_PROFIT=15` (krypto nad 15 % = chyba dát). Overiť backtestom na serveri z tejto vetvy, až potom main.

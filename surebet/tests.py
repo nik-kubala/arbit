@@ -756,6 +756,18 @@ def run():
     _rows7 = _cb.load(_P(_d7) / "cb.jsonl")
     assert len(_rows7) == 1 and _rows7[0]["books"] == ["BC.Game", "Melbet"] and _rows7[0]["max_profit"] > 5, _rows7
     assert list((_P(_d7) / "snaps").glob("*.json.gz")), "chýba snímka"
+    # Cloudbet (PulseScore): rebrík ázijských čiar z pohľadu DOMÁCICH pre oba výbery -> hostia NEotáčať
+    from .providers.pulsescore import PulseScoreTipsport as _PT8
+    raw8 = {"eventId": "c8", "home": "H", "away": "A", "live": False,
+            "startTime": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            "markets": [{"canonicalMarket": "ASIAN_HANDICAP", "period": "FULL_TIME", "selections": [
+                {"canonicalOutcome": "HOME", "line": -0.5, "odds": 1.9}, {"canonicalOutcome": "AWAY", "line": -0.5, "odds": 1.95},
+                {"canonicalOutcome": "HOME", "line": -1.5, "odds": 3.0}, {"canonicalOutcome": "AWAY", "line": -1.5, "odds": 1.38}]}]}
+    e8 = _PT8._parse(raw8, "soccer", "Cloudbet", "ps-cloudbet")
+    assert e8.markets["ah_-0.5"]["away"][0].price == 1.95 and e8.markets["ah_-1.5"]["away"][0].price == 1.38, e8.markets
+    assert "ah_+0.5" not in e8.markets and "ah_+1.5" not in e8.markets, e8.markets
+    e8b = _PT8._parse(raw8, "soccer", "Orbit (Betfair)", "ps-orbitxch")      # burza: vlastná čiara (bez zmeny)
+    assert "ah_+0.5" in e8b.markets, e8b.markets
     print("Všetky testy prešli ✅")
 
 

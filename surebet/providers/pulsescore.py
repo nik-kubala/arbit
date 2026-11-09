@@ -36,6 +36,7 @@ SPORTS = {"soccer": "soccer", "tennis": "tennis", "basketball": "basketball",
           "table-tennis": "tabletennis", "volleyball": "volleyball", "esports": "esports",
           "ice-hockey": "icehockey", "handball": "handball"}
 DC = {"HOME_DRAW": "1X", "DRAW_AWAY": "X2", "HOME_AWAY": "12"}
+HOME_VIEW_BOOKS = {"Cloudbet"}   # ázijský handicap: obe strany s čiarou domácich aj v rebríku čiar
 OUTCOME = {"HOME": "home", "DRAW": "draw", "AWAY": "away", "OVER": "over", "UNDER": "under"}
 WHOLE_MATCH = {"FULL_TIME", "MATCH", "FULL_MATCH", "FULL_TIME_INCL_OT", "INCLUDING_OVERTIME"}
 
@@ -247,6 +248,11 @@ class PulseScoreTipsport:
                 per_side = [OUTCOME[x["canonicalOutcome"]] for x in sels if x.get("line") is not None]
                 if max((per_side.count(sd) for sd in ("home", "away")), default=0) > 1:
                     home_view = False
+                # Cloudbet: celý rebrík čiar, ale VŽDY z pohľadu domácich (oficiálna dokumentácia Cloudbet API:
+                # "handicap refers to the home team value and is inverted on the away side"). 9. 11. backtest:
+                # obrátené čiary hostí dávali ~25 % "surebety" Cloudbet vs. všetky ostatné (763 z 831).
+                if book in HOME_VIEW_BOOKS:
+                    home_view = True
                 for x in sels:
                     side = OUTCOME[x["canonicalOutcome"]]
                     if side not in lines or x.get("line") is None:
