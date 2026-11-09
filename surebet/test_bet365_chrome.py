@@ -176,4 +176,52 @@ class Bet365ChromeTests(unittest.TestCase):
         self.assertEqual(bc.validate(data,FIXTURE['url'],NOW)['markets'][0]['key'],'ah_+0.5')
 
 
+
+
+class CrawlTests(unittest.TestCase):
+    def test_plan_future_stale_context_and_no_input_mutation(self):
+        from .bet365_crawl import plan
+        e=event(); e.start=datetime.fromtimestamp(NOW+3600,timezone.utc)
+        original=deepcopy(e)
+        p=plan([e],NOW,True)
+        self.assertEqual(len(p['targets']),1)
+        self.assertEqual(p['targets'][0]['event_id'],FIXTURE['data']['event_id'])
+        self.assertEqual(p['targets'][0]['markets'],['h2h','totals_2.5'])
+        self.assertEqual(e,original)
+        self.assertEqual(plan([e],NOW,False)['targets'],[])
+        e.live=True;self.assertEqual(plan([e],NOW,True)['targets'],[])
+        e.live=False;e.start=datetime.fromtimestamp(NOW+169*3600,timezone.utc)
+        self.assertEqual(plan([e],NOW,True)['targets'],[])
+
+    def test_plan_skips_fresh_ps_unsafe_link_and_past(self):
+        from .bet365_crawl import plan
+        for variant in ('fresh','unsafe','past'):
+            e=event(10);e.start=datetime.fromtimestamp(NOW+3600,timezone.utc)
+            if variant!='fresh':
+                for outs in e.markets.values():
+                    for qs in outs.values():
+                        for q in qs:q.updated=NOW-200
+            if variant=='unsafe':
+                for outs in e.markets.values():
+                    for qs in outs.values():
+                        for q in qs:q.link=q.link.replace('365365104.com','evil.test')
+            if variant=='past':e.start=datetime.fromtimestamp(NOW-1,timezone.utc)
+            self.assertEqual(plan([e],NOW,True)['targets'],[],variant)
+
+    def test_main_and_asian_snapshots_combine_but_empty_section_invalidates(self):
+        main=cap();main['data']['markets']=main['data']['markets'][:1]
+        asian=deepcopy(main);asian['url']=asian['url'].replace('/I1/','/I3/')
+        asian['ts']=NOW-4
+        asian['data']['markets']=[dict(key='ah_-0.5',outcomes={'home':1.8,'away':2.1},observed_at=NOW-5)]
+        e=event()
+        for side in ('home','away'):e.add_quote('ah_-0.5',side,Quote('Bet365',9,link=main['url'],updated=NOW-200))
+        with patch.object(ext,'_load',return_value=[main,asian]):bc.apply([e],now=NOW)
+        self.assertEqual(e.markets['h2h']['home'][0].price,1.45)
+        self.assertEqual(e.markets['ah_-0.5']['home'][0].price,1.8)
+        self.assertEqual(bc.stats()['captured_events'],1)
+        empty=deepcopy(main);empty['ts']=NOW-2;empty['data']['markets']=[]
+        e=event()
+        with patch.object(ext,'_load',return_value=[main,asian,empty]):bc.apply([e],now=NOW)
+        self.assertEqual(e.markets['h2h']['home'][0].price,9)
+
 if __name__=='__main__':unittest.main()

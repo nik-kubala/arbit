@@ -1,0 +1,28 @@
+import fs from 'node:fs';import vm from 'node:vm';import assert from 'node:assert/strict';
+const box={module:{exports:{}}};vm.runInNewContext(fs.readFileSync(new URL('./bet365-runner.js',import.meta.url),'utf8'),box);
+const {Runner,nameKey,route,fresh,matchesRoute}=box.module.exports;
+let now=1000,collect=true,tab=null,created=0,reloaded=0,navigated=[];
+const t={event_id:'123',home:'FC Botosani',away:'Otelul Galati',home_key:'botosani',away_key:'galati otelul',date_label:'9 nov 19:00',start:2000,priority:0,markets:['h2h','ah_-0.5'],url:'https://evil.test'};
+let p={at:now,bet365:{enabled:true,version:2,targets:[t,{...t,event_id:'124',priority:1}]}};
+const api={storage:{local:{get:async()=>({collect})},session:{get:async()=>({}),set:async()=>{}}},
+ windows:{create:async ({url})=>{created++;tab={id:7,url,status:'complete'};return {tabs:[tab]};}},
+ tabs:{get:async()=>{if(!tab)throw Error('closed');return {...tab};},update:async(id,{url})=>{assert.equal(id,7);tab.url=url;navigated.push(url);},reload:async()=>{reloaded++;}}};
+const r=new Runner(api,()=>p,()=>now);await r.restore();await r.start();assert.equal(created,1);assert.equal(r.s.phase,'main');
+assert.equal(tab.url,'https://www.365365104.com/#/AC/B1/C1/D8/E123/F3/I1/','URL cieľa sa nikdy nepreberá zo serverového textu');
+const sender=()=>({tab:{id:7,url:tab.url}});
+const page=()=>({generation:r.s.generation,data:{event_id:r.s.target.event_id,home:t.home,away:t.away,date_label:t.date_label,markets:[{key:r.s.phase==='main'?'h2h':'ah_-0.5'}]}});
+now=1004;p.at=now;await r.page(page(),{tab:{id:8,url:tab.url}});await r.tick();assert.equal(r.s.phase,'main','cudzia karta nerozhoduje o postupe');
+await r.page({...page(),generation:999},sender());await r.tick();assert.equal(r.s.phase,'main');
+await r.page({...page(),data:{...page().data,home:'Other Team'}},sender());assert.equal(r.s.matched,false);
+await r.page(page(),sender());await r.tick();assert.equal(r.s.phase,'asian');assert.equal(reloaded,1);
+now=1008;p.at=now;await r.page(page(),sender());await r.tick();assert.equal(r.s.target.event_id,'124');assert.equal(r.s.done,1);assert.equal(created,1,'stále iba jedna vlastná karta');
+p.at=900;const n=navigated.length;await r.tick();assert.equal(navigated.length,n,'starý plán nedovolí navigáciu');
+p.at=now;collect=false;await r.tick();assert.equal(r.s.active,false);
+collect=true;await r.start();tab.url='https://example.org/';await r.tick();assert.equal(r.s.active,false,'ručná navigácia zastaví automat');assert.equal(tab.url,'https://example.org/');
+tab=null;await r.start();assert.equal(created,2);await r.page({...page(),blocked:true},sender());assert.equal(r.s.active,false,'CAPTCHA/blokácia zastaví automat');
+tab=null;await r.start();tab=null;await r.tick();assert.equal(r.s.active,false,'zatvorenie karty zastaví automat');
+assert.equal(nameKey('FC Botoșani'),'botosani');assert.notEqual(nameKey('Botosani U21'),nameKey('Botosani'));
+assert.equal(fresh({at:now+3,bet365:p.bet365},now),false);
+assert.equal(matchesRoute(route(t,'asian')+'P31752/H1/',route(t,'asian')),true);
+assert.equal(matchesRoute('https://evil.test/'+route(t,'asian'),route(t,'asian')),false);
+console.log('OK Bet365 automat: jedna vlastná karta, hlavné → AH → ďalší zápas, generácia/zdroj/tímy, čerstvý plán, Stop, ručný zásah, blokácia a zatvorenie.');

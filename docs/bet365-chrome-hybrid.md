@@ -1,7 +1,9 @@
+Aktuálny automat 1.19.0: pozri [bet365-auto.md](bet365-auto.md). Nasleduje história pôvodného pilotu.
+
 # Bet365 Chrome + PulseScore – pilot
 
-Vetva `codex/bet365-chrome-hybrid`, základ main `80f254f`, rozšírenie 1.18.1.
-Predvolene vypnuté (`BET365_CHROME_HYBRID=0`). Do main ani na produkčný server nenasadené.
+Vetva `codex/bet365-chrome-hybrid`, základ main `80f254f`, rozšírenie 1.18.2.
+Predvolene vypnuté (`BET365_CHROME_HYBRID=0`). Do main nezlúčené. Používateľ schválil živý pilot nasadený z tejto vetvy 9.11.2026.
 
 ## Rozsah tejto verzie
 
@@ -26,7 +28,7 @@ môže zastaviť zber. Pri 403/429, CAPTCHA alebo geoblokácii sa ochrana neobch
 - Ak má celý PS trh čerstvé posledné ceny do 120 s, zostane PS. Inak sa vezme celý novší kompletný
   Chrome trh do 120 s, aj pri nižšej cene. Neberú sa najvyššie ceny naprieč prenosmi.
 - Čas Chrome je prvé pozorovanie alebo zmena cien **daného trhu**. Opakované čítanie nezmeneného DOM
-  čas neposúva; zmena v inom trhu ho tiež neomladí. Po 120 s vypadne, aj keby boli ceny stále správne.
+  čas neposúva; zmena v inom trhu ho tiež neomladí. Po 120 s vypadne, aj keby boli ceny stále správne. Od 1.18.2 sa overený viditeľný detail po 90 s naozaj znovu načíta; nový dokument musí znova poskytnúť platné ceny.
   Nejde o potvrdenie živého pripojenia alebo úplnosti všetkých cenových zmien.
 - Pri chýbajúcom/neplatnom/starom Chrome ostáva PS podľa existujúcich filtrov. PS môže byť naďalej starý;
   pilot nesľubuje čerstvú cenu tam, kde nemá náhradu.
@@ -36,7 +38,7 @@ môže zastaviť zber. Pri 403/429, CAPTCHA alebo geoblokácii sa ochrana neobch
 ## Prenos a aktivácia po kontrole PR
 
 1. Aktualizovať server z main až po schválenom zlúčení. Zachovať nastavenia a tajné kľúče.
-2. Aktualizovať existujúce rozšírenie na 1.18.1, obnoviť vybraný detail Bet365.
+2. Aktualizovať existujúce rozšírenie na 1.18.2, obnoviť vybraný detail Bet365.
 3. V paneli nastaviť `BET365_CHROME_HYBRID=1`. Potrebné sú `extension`, `bet365` alebo `bet365detail`
    v PROVIDERS a PULSESCORE_KEY. V rozšírení musí byť zapnutý automatický zber.
 4. Ponechať vybraný futbalový detail viditeľný. Nič nepridávať do tiketu. Serverový plán musí byť do 30 s;
@@ -90,3 +92,7 @@ v tej istej snímke sa odmietnu ako nejednoznačné. Nový test overuje aj uzamk
 na simulovaných DOM uzloch. Skutočné priebežné zamknutie počas živého testu pozorované nebolo.
 
 Rozšírenie musí mať otvorený a rozbalený príslušný trh. Ostatné obmedzenia pilotu sa nemenia.
+
+## Oprava 1.18.2: detail po dvoch minútach mizol
+
+1.18.1 v živom teste prevzal 3 AH trhy Botosani – Otelul, ale potom nezmenené DOM ceny expirovali bez obnovy stránky. 1.18.2 obnovuje overený otvorený viditeľný detail po 90 s a otvorí iba nadpis alternatívneho ázijského handicapu. Vypnutý zber, starý/vypnutý plán, skrytá, offline alebo neznáma stránka obnovu nespustia. Čerstvosť pôvodného DOM sa stále neposúva. Nejde o automatický prechod celej ponuky. Popis a popup teraz Bet365 aj toto obmedzenie uvádzajú.

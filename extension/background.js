@@ -1,3 +1,4 @@
+importScripts("bet365-runner.js");
 // Zbiera zachytené odpovede a posiela ich dávkovo na server (/api/ingest). Voliteľne obnovuje
 // otvorené karty stávkoviek (ako keby si stlačil F5), aby kurzy ostali čerstvé.
 let queue = [];
@@ -5,6 +6,9 @@ const stats = { sent: 0, errors: 0, last: 0, lastError: "" };
 
 // Zoznam zápasov, ku ktorým server chce detail (góly, handicap) – spoločné s Tipsportom/Bet365.
 let wanted = { at: 0, wanted: {} };
+const bet365Runner = new Bet365Runner(chrome, () => wanted);
+bet365Runner.restore();
+setInterval(() => bet365Runner.tick(), 1000);
 async function loadWanted() {
   const { server, token } = await chrome.storage.local.get(["server", "token"]);
   if (!server || !token) return;
@@ -52,9 +56,17 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     tabs.add(sender.tab.id);
     if (/tipsport\.sk/.test(sender.tab.url || "")) tipsportTabs.add(sender.tab.id);
   }
+  if (msg?.type?.startsWith('bet365-')) {
+    if (msg.type === 'bet365-page') { bet365Runner.page(msg, sender).then(() => reply({ok:true})); return true; }
+    // Iba náš popup smie vytvoriť/zastaviť vlastnú kartu, nie obsah webu.
+    if (sender.tab || sender.url !== chrome.runtime.getURL('popup.html')) return false;
+    const action = msg.type === 'bet365-start' ? bet365Runner.start() :
+      msg.type === 'bet365-stop' ? bet365Runner.stop() : Promise.resolve(bet365Runner.status());
+    action.then(state => reply({state})).catch(e => reply({error:String(e.message||e)})); return true;
+  }
   if (msg && msg.type === "hello") return false;
   if (msg && msg.type === "wanted") {
-    reply({ ...wanted, hybrid: Date.now() - wanted.at * 1000 < 30000 ? wanted.hybrid : { enabled: false } }); return false;
+    reply({ ...wanted, bet365:{enabled:wanted.bet365?.enabled}, bet365_run:bet365Runner.visit(sender), hybrid: Date.now() - wanted.at * 1000 < 30000 ? wanted.hybrid : { enabled: false } }); return false;
   }
   if (msg && msg.type === "capture") {
     queue.push(msg.ws ? { ws: 1, url: msg.url, data: msg.data } :
@@ -106,7 +118,7 @@ setInterval(flush, 250);  // krátke dávky: najviac 250 ms čakania pred upload
 
 // Samoaktualizácia: keď Claude nahrá do priečinka rozšírenia novú verziu, rozšírenie sa samo znovu načíta
 // (nemusíš klikať ↻) a obnoví otvorené karty stávkoviek, aby bežala nová verzia.
-const OWN_FILES = ["manifest.json", "inject.js", "content.js", "background.js", "popup.html", "popup.js"];
+const OWN_FILES = ["manifest.json", "inject.js", "content.js", "background.js", "popup.html", "popup.js", "bet365-dom.js", "bet365-runner.js"];
 let ownSig = null;
 async function checkSelfUpdate() {
   try {

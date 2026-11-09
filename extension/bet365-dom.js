@@ -100,9 +100,14 @@
     if (!headerConfirmed) markets.length = 0;
     return {schema:'bet365-dom-v1', event_id:id[1], sport:'soccer', home:names[0], away:names[1], date_label:date, markets};
   }
-  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled}; return; }
+  function refreshDue(data, verifiedContext, loadedAt, now) {
+    return !!data && verifiedContext === [data.event_id, data.home, data.away, data.date_label].join('|')
+      && now - loadedAt >= 90;
+  }
+  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled, refreshDue}; return; }
   const previous = new Map();
-  let busy = false, last = '';
+  const openedAsian = new Set(), loadedAt = Date.now()/1000;
+  let busy = false, last = '', verifiedContext = '', reloading = false;
   async function capture() {
     if (busy) return;
     busy = true;
@@ -111,8 +116,31 @@
       if (!collect) return;
       const plan = await chrome.runtime.sendMessage({type:'wanted'});
       if (!enabled(plan, Date.now()/1000, collect)) return;
+      const run = plan.bet365_run;
+      if (run && !run.active) return;
       const data = read(document, location.href, Date.now()/1000, previous);
+      if (run) {
+        const blocked = !data && /captcha|access denied|too many requests|verify you are human|prístup (?:bol )?odmietnutý/i.test(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
+        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked});
+      }
       if (!data) return;
+      const context = [data.event_id, data.home, data.away, data.date_label].join('|');
+      if (data.markets.length) verifiedContext = context;
+      // Nové načítanie stránky potvrdí ceny znova; neposúvame čas starému DOM.
+      // Iba overený viditeľný detail a čerstvý plán, nikdy blokovaná/neznáma stránka.
+      if (!run && !reloading && refreshDue(data, verifiedContext, loadedAt, Date.now()/1000)) {
+        reloading = true;
+        location.reload();
+        return;
+      }
+      // Po obnove zostane dostupný aj alternatívny AH. Klikáme iba na nadpis trhu.
+      for (const card of document.querySelectorAll('[role="main"] .rrb-48')) {
+        const heading = card.querySelector('.rrb-e638');
+        if (heading?.textContent.trim() !== 'Alternatívne stávky - Ázijský hendikep'
+            || openedAsian.has(context)) continue;
+        openedAsian.add(context);
+        if (!card.querySelector('.rgl-0230d9')) heading.click();
+      }
       const signature = JSON.stringify(data);
       if (signature === last) return; // rovnaké ceny sa neoznačujú stále novým časom
       await chrome.runtime.sendMessage({type:'capture', url:location.href, captured_at:Date.now()/1000, data});

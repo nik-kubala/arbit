@@ -94,7 +94,7 @@ def apply(events, now=None):
     """Meniť iba zlúčené eventy, nie cache providerov. Celý trh z jedného zdroja."""
     from .providers import extension as ext
     now = time.time() if now is None else now
-    counts = {"chrome": 0, "pulsescore": 0, "rejected": 0}
+    counts = {"chrome": 0, "pulsescore": 0, "rejected": 0, "captured_events": 0}
     # Záznamy z alternatívnych URL spojiť podľa presného ID, najnovšia snímka má prednosť.
     captures = {}
     for cap in ext._load("bet365", 120):
@@ -103,9 +103,13 @@ def apply(events, now=None):
         data = validate(cap.get("data"), cap.get("url"), now)
         ts = stamp(cap.get("ts"), now)
         if data and ts and now - ts <= 120:
-            old = captures.get(data["event_id"])
+            # Hlavné a ázijské trhy sú dve samostatné stránky. Nová prázdna
+            # snímka ruší starú v tej istej sekcii, nie platný druhý typ trhu.
+            section = 'asian' if '/I3/' in urlsplit(cap['url']).fragment else 'main'
+            versions = captures.setdefault(data['event_id'], {})
+            old = versions.get(section)
             if not old or ts > old[0]:
-                captures[data["event_id"]] = ts, data
+                versions[section] = ts, data
     for ev in events:
         if ev.live or ev.sport != "soccer" or ev.start.timestamp() <= now:
             continue
@@ -116,13 +120,22 @@ def apply(events, now=None):
         hit = captures.get(ids.pop())
         if not hit:
             continue
-        data = hit[1]
-        # Žiadne odhadované prehodenie tímov, dátumu alebo zápasu podľa samotného názvu.
-        if similarity(data["home"], ev.home) < 0.9 or similarity(data["away"], ev.away) < 0.9 \
-                or not date_matches(data["date_label"], ev.start):
-            counts["rejected"] += 1
-            continue
-        for row in data["markets"]:
+        rows = {}
+        rejected = False
+        for _, data in hit.values():
+            # Každá sekcia musí sama sedieť s PS kontextom; neprehadzovať tímy.
+            if similarity(data["home"], ev.home) < 0.9 or similarity(data["away"], ev.away) < 0.9 \
+                    or not date_matches(data["date_label"], ev.start):
+                rejected = True
+                continue
+            for row in data['markets']:
+                if row['key'] not in rows or row['observed_at'] > rows[row['key']]['observed_at']:
+                    rows[row['key']] = row
+        if rejected:
+            counts['rejected'] += 1
+        if rows:
+            counts['captured_events'] += 1
+        for row in rows.values():
             key, new_ts = row["key"], row["observed_at"]
             outcomes = ev.markets.get(key, {})
             old = [q for rows in outcomes.values() for q in rows if q.bookmaker == "Bet365"]

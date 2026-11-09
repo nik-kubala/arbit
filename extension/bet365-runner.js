@@ -1,0 +1,90 @@
+// Jedna vlastná karta bežného webu. Nikdy sa nekliká na kurz/tiket/účet.
+(() => {
+  const STOP = new Set('fc fk sk cf cfc ac afc bc as mfk msk ofk tj sc sv ssc us ud cd sd ca rc rcd calcio club team de la'.split(' '));
+  const nameKey = s => String(s||'').normalize('NFKD').replace(/[^\x00-\x7F]/g,'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').split(/\s+/).filter(x=>x&&!STOP.has(x)).sort().join(' ');
+  const safeTarget = t => t && /^\d+$/.test(t.event_id) && typeof t.home_key==='string' && !!t.home_key
+    && typeof t.away_key==='string' && !!t.away_key && typeof t.date_label==='string'
+    && Number.isFinite(t.start) && Array.isArray(t.markets);
+  const route = (t, phase) => 'https://www.365365104.com/#/AC/B1/C1/D8/E'+t.event_id+'/F3/I'+(phase==='asian'?'3':'1')+'/';
+  const matchesRoute = (actual, expected) => typeof actual==='string' && actual.startsWith(expected) && /^(?:[PH]\d+\/)*$/.test(actual.slice(expected.length));
+  const fresh = (p,n) => p?.bet365?.enabled===true && p.bet365.version===2 && Number.isFinite(p.at) && p.at>0 && n-p.at<=30 && p.at<=n+2;
+  class Runner {
+    constructor(api, getPlan, now=()=>Date.now()/1000) {
+      this.api=api;this.getPlan=getPlan;this.now=now;this.s={active:false,reason:'Zastavené',done:0,skipped:0};
+      this.visited=new Map();this.busy=false;this.ready=false;
+    }
+    status(){return {...this.s,target:this.s.target?{home:this.s.target.home,away:this.s.target.away,event_id:this.s.target.event_id}:null,total:(this.getPlan().bet365?.targets||[]).length};}
+    async save(){await this.api.storage.session.set({bet365Runner:this.s});}
+    async restore(){const v=await this.api.storage.session.get('bet365Runner');if(v.bet365Runner)this.s={...v.bet365Runner,active:false,reason:'Po reštarte rozšírenia znova stlač Spustiť'};this.ready=true;await this.save();}
+    visit(sender){if(sender.tab?.id!==this.s.tabId)return null;return {...this.s,target:this.s.target};}
+    async stop(reason='Zastavené používateľom'){this.s.active=false;this.s.reason=reason;await this.save();return this.status();}
+    async start(){
+      if(!this.ready)throw Error('Rozšírenie sa pripravuje');
+      if(this.s.active)return this.status();
+      const {collect=true}=await this.api.storage.local.get('collect');
+      if(!collect)throw Error('Najprv zapni zber kurzov');
+      if(!fresh(this.getPlan(),this.now()))throw Error('Chýba čerstvý plán servera pre Bet365 automat');
+      this.s={active:true,reason:'Pripravujem kartu',done:0,skipped:0,tabId:this.s.tabId,url:this.s.url,generation:(this.s.generation||0)};this.visited.clear();
+      try {await this.next();}catch(e){await this.stop('Nepodarilo sa otvoriť kartu');throw e;}
+      return this.status();
+    }
+    candidates(){return (this.getPlan().bet365?.targets||[]).filter(t=>safeTarget(t)&&t.start>this.now()&&t.start<=this.now()+168*3600);}
+    async next(){
+      const candidates=this.candidates();
+      // Návštevy sú férové v rámci priority. Horúce trhy sa obnovujú pred vzdialenými.
+      const due=candidates.filter(t=>this.now()-(this.visited.get(t.event_id)||0)>=90);
+      due.sort((a,b)=>(this.s.done%4===3?0:(a.priority??2)-(b.priority??2))||(this.visited.get(a.event_id)||0)-(this.visited.get(b.event_id)||0)||(a.priority??2)-(b.priority??2)||a.start-b.start||a.event_id.localeCompare(b.event_id));
+      if(!due.length){this.s.target=null;this.s.reason=candidates.length?'Čakám na ďalšie kolo (90 s)':'Čerstvé PS alebo žiadne ciele';await this.save();return;}
+      this.s.target=due[0];this.s.phase=this.s.target.markets.some(k=>!k.startsWith('ah_'))?'main':'asian';
+      await this.navigate();
+    }
+    async navigate(){
+      this.s.generation++;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.reason='Načítavam '+this.s.phase;
+      const url=route(this.s.target,this.s.phase);
+      if(this.s.tabId!=null){
+        let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){this.s.tabId=null;}
+        if(tab && !matchesRoute(tab.url,this.s.url)) return this.stop('Karta bola ručne zmenená; automat sa zastavil');
+      }
+      if(this.s.tabId==null){const w=await this.api.windows.create({url,focused:false,type:'normal',width:1000,height:850});this.s.tabId=w.tabs[0].id;}
+      else {await this.api.tabs.update(this.s.tabId,{url});await this.api.tabs.reload(this.s.tabId);}
+      this.s.url=url;await this.save();
+    }
+    async page(msg,sender){
+      if(!this.s.active||sender.tab?.id!==this.s.tabId||msg.generation!==this.s.generation||!matchesRoute(sender.tab.url,this.s.url))return;
+      if(msg.blocked)return this.stop('Stránka žiada overenie alebo blokuje prístup; skontroluj kartu');
+      const d=msg.data,t=this.s.target;
+      if(!d||d.event_id!==t.event_id)return;
+      this.s.observed=true;
+      if(nameKey(d.home)!==t.home_key||nameKey(d.away)!==t.away_key||d.date_label!==t.date_label){this.s.mismatch=true;return;}
+      this.s.mismatch=false;
+      this.s.matched=true;
+      const ready=(d.markets||[]).some(m=>this.s.phase==='asian'?m.key.startsWith('ah_'):m.key==='h2h');
+      if(ready)this.s.readyAt=this.now();
+    }
+    async advance(){
+      if(this.s.phase==='main'&&this.s.target.markets.some(k=>k.startsWith('ah_'))){this.s.phase='asian';return this.navigate();}
+      this.visited.set(this.s.target.event_id,this.now());this.s.done++;await this.next();
+    }
+    async tick(){
+      if(!this.ready||!this.s.active||this.busy)return;this.busy=true;
+      try{
+        const {collect=true}=await this.api.storage.local.get('collect');
+        if(!collect)return await this.stop('Zber bol vypnutý');
+        if(!fresh(this.getPlan(),this.now())){this.s.reason='Čakám na čerstvý plán servera';await this.save();return;}
+        if(this.s.target&&!this.candidates().some(t=>t.event_id===this.s.target.event_id)){this.visited.set(this.s.target.event_id,this.now());this.s.target=null;}
+        if(!this.s.target)return await this.next();
+        let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){return await this.stop('Karta bola zatvorená');}
+        if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.stop('Načítanie stránky prekročilo 30 s; skontroluj kartu');return;}
+        if(!matchesRoute(tab.url,this.s.url))return await this.stop('Karta bola ručne zmenená; automat sa zastavil');
+        if(this.s.mismatch&&this.now()-this.s.entered>=4){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
+        if(this.s.readyAt&&this.now()-this.s.entered>=4)return await this.advance();
+        if(this.now()-this.s.entered>=20){
+          if(!this.s.observed)return await this.stop('Detail sa nenačítal; skontroluj kartu');
+          this.s.skipped++;return await this.advance();
+        }
+      }catch(_){await this.stop('Chyba karty; automat zastavený');}finally{this.busy=false;}
+    }
+  }
+  if(typeof module!=='undefined'&&module.exports)module.exports={Runner,nameKey,route,fresh,matchesRoute};
+  else self.Bet365Runner=Runner;
+})();

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Surebet zber kurzov",
-  "version": "1.18.1",
-  "description": "Pasívne číta kurzy z Fortuna, Niké a DOXXbet a overuje tipy na Tipsporte pre tvoj surebet server.",
+  "version": "1.19.0",
+  "description": "Zbiera kurzy Fortuna, Niké, DOXXbet a Tipsport. Bet365 automat prechádza staré futbalové trhy PulseScore vrátane ázijského handicapu.",
   "permissions": [
     "storage"
   ],
