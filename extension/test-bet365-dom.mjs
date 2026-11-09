@@ -145,3 +145,14 @@ const expansionSandbox={...runtimeSandbox,document:{...doc,querySelectorAll:()=>
 vm.runInNewContext(fs.readFileSync(new URL('./bet365-dom.js',import.meta.url),'utf8'),expansionSandbox);
 await new Promise(r=>setTimeout(r,0));assert.equal(expanded,1,'zavretá kostra stĺpcov nesmie brániť otvoreniu AH');
 console.log('OK Bet365 AH: zavreté staré ceny odmietnuté, prázdna kostra sa otvorí.');
+
+let backgroundTick;const tickUploads=[];
+const tickSandbox={...runtimeSandbox,document:{...doc,querySelectorAll:()=>[]},location:{href:sample.url,reload:()=>{}},
+ chrome:{storage:{local:{get:async()=>({collect:true})}},runtime:{onMessage:{addListener:fn=>backgroundTick=fn},
+ sendMessage:async m=>m.type==='wanted'?{at:runtimeNow,bet365:{enabled:true}}:tickUploads.push(m)}},setInterval:()=>{}};
+vm.runInNewContext(fs.readFileSync(new URL('./bet365-dom.js',import.meta.url),'utf8'),tickSandbox);
+await new Promise(r=>setTimeout(r,0));assert.equal(typeof backgroundTick,'function');
+const oldPrice=cells[0].querySelector('.rgl-4a5de5').textContent;cells[0].querySelector('.rgl-4a5de5').textContent='1.51';
+backgroundTick({type:'tick'});await new Promise(r=>setTimeout(r,0));assert.equal(tickUploads.length,2,'tik pozadia číta ceny aj bez intervalu stránky');
+cells[0].querySelector('.rgl-4a5de5').textContent=oldPrice;
+console.log('OK Bet365 tik pozadia: zachytenie funguje aj pri pozastavenom intervale stránky.');
