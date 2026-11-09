@@ -20,6 +20,7 @@
     if (names.length !== 2 || !names.every(Boolean) || !date) return null;
     const context = [id[1], ...names, date].join('|');
     const markets = [], seen = new Set();
+    let headerConfirmed = false;
     for (const card of root.querySelectorAll('.rrb-48')) {
       const name = text(card.querySelector('.rrb-e638'));
       let key, prices = {};
@@ -53,6 +54,7 @@
       if (seen.has(key)) return null;
       seen.add(key);
       if (Object.values(prices).some(p => !Number.isFinite(p) || p <= 1)) continue;
+      if (key === 'h2h') headerConfirmed = true;
       const signature = JSON.stringify(prices), cacheKey = context + '|' + key;
       const old = previous.get(cacheKey);
       const observed = old?.signature === signature ? old.at : now;
@@ -61,6 +63,9 @@
     }
     // Zmiznutie/uzamknutie nesmie omladiť starý otvorený trh po opätovnom zobrazení.
     while (previous.size > 200) previous.delete(previous.keys().next().value);
+    // Pri SPA navigácii sa nesmú góly zo starého detailu priradiť novému nadpisu.
+    // Mená v troch bunkách 1/X/2 musia súhlasiť s aktuálnym nadpisom.
+    if (!headerConfirmed) markets.length = 0;
     return {schema:'bet365-dom-v1', event_id:id[1], sport:'soccer', home:names[0], away:names[1], date_label:date, markets};
   }
   if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled}; return; }

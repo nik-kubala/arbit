@@ -8,7 +8,8 @@ Predvolene vypnuté (`BET365_CHROME_HYBRID=0`). Do main ani na produkčný serve
 Pasívne číta zobrazené kurzy **otvoreného a viditeľného slovenského futbalového PREMATCH detailu**
 Bet365. Podporuje celý zápas: 1/X/2 a góly nad/pod s jednou čiarou x.5 (do 10).
 Nečítajú sa polčasy, rohy, Bet Builder, handicap, LIVE ani ostatné športy. Zatvorené alebo zbalené
-trhy bez vykreslených cien sa nepoužijú. Žiadny plošný crawl, automatické otváranie detailov,
+trhy bez vykreslených cien sa nepoužijú. Kontext tímov musí potvrdzovať aj rozbalený trh 1/X/2;
+bez neho sa nepoužijú ani góly, aby sa pri navigácii nezamenil starý obsah za nový zápas. Žiadny plošný crawl, automatické otváranie detailov,
 priame API požiadavky ani vlastné WebSocket odbery zatiaľ nevznikajú. Takto sa neobnoví celá ponuka Bet365.
 
 Bežný web bol overený bez prihlásenia na `www.365365104.com` (doména existujúcich odkazov scannera).
