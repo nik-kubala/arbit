@@ -46,7 +46,7 @@ S reálnymi dátami:
 | `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
 | `surebet/providers/fortuna.py` | iFortuna.sk – vlastný scraper verejných kurzov |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |
-| `surebet/tipsport_feed/` | Tipsport.sk LIVE – parser `LE`/`LMEG`, Chrome rozšírenie a lokálny receiver |
+| `surebet/tipsport_feed/` | Tipsport.sk – LIVE parser, pasívne predzápasové REST snímky, dynamický katalóg, Chrome rozšírenie a receiver |
 | `surebet/providers/tipsport_sk_live.py` | Tipsport.sk LIVE pre scanner (z receivera, len stav CONNECTED) |
 | `surebet/providers/oddspapi.py` | Bet365 cez OddsPapi |
 | `surebet/providers/pulsescore.py` | Tipsport CZ cez PulseScore |
@@ -68,12 +68,26 @@ pribúdajú – zoznam treba raz za čas obnoviť (Claude ho vie zozbierať z ic
 Pri všetkých 246 turnajoch trvá jeden sken Fortuny 1–2 minúty. Pre rýchlejší sken daj do
 `FORTUNA_TOURNAMENTS` len ligy, ktoré sleduješ aj na Bet365.
 
-### Tipsport.sk LIVE z bežného Chrome
+### Tipsport.sk z bežného Chrome: LIVE a predzápasové snímky
 
 `surebet/tipsport_feed` rekonštruuje stav live kurzov Tipsport.sk (REST snapshot + verzionované JSON
 Patch udalosti `LE`/`LMEG`). Živé dáta číta Chrome rozšírenie z otvorenej karty Tipsportu (iba čítanie)
 a posiela ich lokálnemu receiveru (`python -m surebet.tipsport_feed.receiver`, stav na
 http://127.0.0.1:8765/). Scanner ich použije s `TIPSPORT_SK_LIVE=1` a len pri stave CONNECTED.
+Predzápasová ponuka `/kurzy` a detaily výslovne vybraných zápasov sa sledujú súbežne;
+prehľad je na http://127.0.0.1:8765/prematch a katalóg na `/catalog`.
+Ide o REST snímky (`SNAPSHOT_ONLY`, `usable: false`), nie potvrdený realtime feed pre arbitráž.
+Rozšírenie neprechádza všetky kategórie samo a nezískava vlastnými požiadavkami kurzy z Tipsportu.
+Prehľad má výber sledovanej karty aj filter športu podľa prijatých dát; odlišuje TOP výber,
+ponuku športu/súťaže a vybraný detail. Kurzy zobrazuje ako zápas → skupiny trhov → nezávislé
+varianty → pomenované ceny. Počty prijatej snímky a výsledku filtra sú oddelené; zbalenie trhu
+žiadne kurzy neodstráni. Samostatná karta ukazuje vlastné ceny. Technické údaje pri variante
+zachovávajú REST endpoint, pôvodné ID a čas, nielen adresu otvorenej stránky.
+Rozšírenie **0.4.2** má aj jednoklikový 15-minútový test jedného PRE-MATCH alebo LIVE odkazu:
+vlastný detail fyzicky zatvorí a overí jeho zmeny iba z viazanej športovej karty alebo hlavného LIVE prehľadu.
+Na konci otvorí report s prenosným JSON. LIVE výsledok nedokazuje PRE-MATCH pokrytie ani úplnú kontinuitu.
+Ručný LIVE LMJPID test navyše oddelí meranie otvoreného detailu od merania samotného prehľadu;
+neznámy cenový protokol neodhaduje. Postup je v `docs/tipsport-capacity-test.md`.
 Návod na spustenie je v `surebet/tipsport_feed/README.md`. Architektúra, zistenia a známe problémy sú
 v `docs/tipsport-*.md`. Surové HAR záznamy (`assets/`) obsahujú cookies a session, preto ich git ignoruje.
 

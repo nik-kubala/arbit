@@ -289,13 +289,17 @@ def _test_provider_identity() -> None:
 
 
 def _test_http_security() -> None:
+    from .hub import FeedReceiver
+
     clock = _Clock(100.0)
-    rx = LiveReceiver(clock=clock)
+    rx = FeedReceiver(clock=clock)
     rx.start()
     server = make_server(rx, "127.0.0.1", 0)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
-    body = json.dumps(_Ext().batch([{"seq": 1, "type": "ws_ping", "at": 100.0, "socket": "s"}]))
+    body = json.dumps({"protocol": 2, "client": {"instance": "http-test", "version": "0.2.0"},
+                       "source": {"tab_id": 1, "generation": 1, "path": "/live", "mode": "live"},
+                       "messages": [{"seq": 1, "type": "attached", "at": 100.0, "path": "/live"}]})
 
     def call(method, path, headers, data=None):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -329,6 +333,30 @@ def _test_http_security() -> None:
     server.shutdown()
     server.server_close()
     rx.stop()
+
+
+def _test_http_rejects_ambiguous_tab_selection() -> None:
+    from .hub import FeedReceiver
+
+    rx = FeedReceiver()
+    rx.start()
+    server = make_server(rx, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        for query in ("tab_id=", "tab_id=abc", "tab_id=-1", "tab_id=1&tab_id=2"):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/prematch/snapshot?" + query)
+                response = conn.getresponse()
+                assert response.status == 400, (query, response.status, response.read())
+                response.read()
+            finally:
+                conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        rx.stop()
 
 
 def _test_provider_mapping() -> None:
@@ -404,6 +432,7 @@ def run() -> None:
     _test_malformed_frame_requires_snapshot()
     _test_socket_and_snapshot_generations()
     _test_http_security()
+    _test_http_rejects_ambiguous_tab_selection()
     _test_provider_mapping()
     _test_provider_identity()
     _test_real_capture()

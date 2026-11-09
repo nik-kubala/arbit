@@ -103,8 +103,30 @@ def run():
     # Tipsport live parser (LE/LMEG, JSON Patch, verzie) nad zaznamenanými dátami + živý receiver a provider
     from .tipsport_feed.tests import run as run_tipsport_feed
     from .tipsport_feed.tests_live import run as run_tipsport_live
+    from .tipsport_feed.tests_prematch import run as run_tipsport_prematch
+    from .tipsport_feed.tests_hub import run as run_tipsport_hub
+    from .tipsport_feed.tests_capacity import run as run_tipsport_capacity
+    from .tipsport_feed.tests_monitor import run as run_tipsport_monitor
+    from .tipsport_feed.tests_capacity_report import run as run_tipsport_capacity_report
+    from .tipsport_feed.tests_prematch_experiment import run as run_prematch_experiment
+    from .tipsport_feed.tests_prematch_export import run as run_prematch_export
+    from .tipsport_feed.tests_live_experiment import run as run_live_experiment
+    from .tipsport_feed.tests_live_export import run as run_live_export
+    from .tipsport_feed.tests_lmjpid_experiment import run as run_lmjpid_experiment
+    from .tipsport_feed.tests_lmjpid_stream import run as run_lmjpid_stream
     run_tipsport_feed()
     run_tipsport_live()
+    run_tipsport_prematch()
+    run_tipsport_hub()
+    run_tipsport_capacity()
+    run_tipsport_monitor()
+    run_tipsport_capacity_report()
+    run_prematch_experiment()
+    run_prematch_export()
+    run_live_experiment()
+    run_live_export()
+    run_lmjpid_experiment()
+    run_lmjpid_stream()
     print("Všetky testy prešli ✅")
 
 

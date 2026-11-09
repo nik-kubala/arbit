@@ -1,0 +1,84 @@
+{
+  "matchPatches": {
+    "patches": [
+      {
+        "version": 100,
+        "value": {
+          "id": 8736661,
+          "nameFull": "Testovací Hráč A - Testovací Hráč B",
+          "nameAbbr": "T.A-T.B",
+          "status": "2. set",
+          "competition": "Testovací turnaj",
+          "sport": "Tenis - muži dvojhra",
+          "superSport": "Tenis",
+          "eventTables": [
+            {
+              "id": "tid2295943449",
+              "name": "Víťaz zápasu",
+              "boxes": [
+                {
+                  "id": "b2295943449",
+                  "name": null,
+                  "cells": [
+                    {"id": 2767577023, "name": "Testovací Hráč A", "active": true, "odd": 1.04, "eventId": 2295943449},
+                    {"id": 2767577024, "name": "Testovací Hráč B", "active": true, "odd": 9.5, "eventId": 2295943449}
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "tid2295943500",
+              "name": "Rohy - počet",
+              "boxes": [
+                {
+                  "id": "b2295943501",
+                  "name": "Menej ako 9.5",
+                  "cells": [
+                    {"id": 2768000001, "name": "Menej ako 9.5", "active": true, "odd": 1.8, "eventId": 2295943500}
+                  ]
+                },
+                {
+                  "id": "b2295943502",
+                  "name": "Viac ako 9.5",
+                  "cells": [
+                    {"id": 2768000002, "name": "Viac ako 9.5", "active": true, "odd": 2.0, "eventId": 2295943500}
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "tid2295943600",
+              "name": "Handicap 1. setu",
+              "boxes": [
+                {
+                  "id": "b2295943601",
+                  "name": null,
+                  "cells": [
+                    {"id": 2768100001, "name": "-1.5 Testovací Hráč A", "active": true, "odd": 2.4, "eventId": 2295943600},
+                    {"id": 2768100002, "name": "+1.5 Testovací Hráč B", "active": true, "odd": 1.5, "eventId": 2295943600}
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "tid2295943700",
+              "name": "Polčasy",
+              "boxes": [
+                {
+                  "id": "b2295943701",
+                  "name": null,
+                  "cells": [
+                    {"id": 2768200001, "name": "1. set - Testovací Hráč A", "active": true, "odd": 1.9, "eventId": 2295943700},
+                    {"id": 2768200002, "name": "1. set - Testovací Hráč B", "active": true, "odd": 1.9, "eventId": 2295943700},
+                    {"id": 2768200003, "name": "2. set - Testovací Hráč A", "active": false, "odd": 1.0, "eventId": 2295943700}
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "otherData": {"mock": true}
+}
