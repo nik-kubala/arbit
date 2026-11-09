@@ -136,8 +136,10 @@ SILENT_BOOKS = [b.lower() for b in _list("SILENT_BOOKS", "pinnacle,orbit,stake,f
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 # Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
 # Prematch: len zápasy, ktoré začínajú do X hodín (vzdialenejšie majú staré kurzy a zbytočne berú requesty)
-MAX_HOURS_AHEAD = float(os.getenv("MAX_HOURS_AHEAD", "48"))
-# Tipsport: zápasy do X hodín sťahovať každé kolo, vzdialenejšie len každé N-té kolo (0 = vždy všetko)
+MAX_HOURS_AHEAD = float(os.getenv("MAX_HOURS_AHEAD", "168"))  # 7 dní; existujúce .env má prednosť
+PULSESCORE_NEAR_HOURS = float(os.getenv("PULSESCORE_NEAR_HOURS", "32"))
+PULSESCORE_FAR_INTERVAL_SEC = max(30, float(os.getenv("PULSESCORE_FAR_INTERVAL_SEC", "300")))
+# Tipsport: blízke zápasy každé kolo. far_every je záloha pre klientov bez časového plánovania.
 TIPSPORT_NEAR_HOURS = float(os.getenv("TIPSPORT_NEAR_HOURS", "24"))
 TIPSPORT_FAR_EVERY = int(os.getenv("TIPSPORT_FAR_EVERY", "3"))
 VERIFY_BOOKS = [b.lower() for b in _list("VERIFY_BOOKS", "")]          # prázdne = vypnuté (používateľ 6. 11. nechcel)

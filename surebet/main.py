@@ -106,6 +106,7 @@ def build_providers(demo: bool):
             # /events: všetky zápasy so všetkými trhmi (~50 s na všetky športy), nie ligy + 70 detailov
             p = PulseScoreBook(config.PULSESCORE_KEY, "tipsport", config.PULSESCORE_SPORTS,
                                near_hours=config.TIPSPORT_NEAR_HOURS, far_every=config.TIPSPORT_FAR_EVERY,
+                               far_interval_sec=config.PULSESCORE_FAR_INTERVAL_SEC,
                                max_hours=config.MAX_HOURS_AHEAD)
             providers.append(Throttled(p, config.PULSESCORE_INTERVAL_SEC, "PulseScore", group="pulsescore"))
         else:
@@ -134,6 +135,8 @@ def build_providers(demo: bool):
         from .providers.pulsescore import PulseScoreBook
         for book in config.PULSESCORE_BOOKS:
             p = PulseScoreBook(config.PULSESCORE_KEY, book, config.PULSESCORE_BOOKS_SPORTS,
+                               near_hours=config.PULSESCORE_NEAR_HOURS,
+                               far_interval_sec=config.PULSESCORE_FAR_INTERVAL_SEC,
                                max_hours=config.MAX_HOURS_AHEAD)
             providers.append(Throttled(p, config.PULSESCORE_BOOKS_INTERVAL_SEC, p.name, group=p.group))
     if "polymarket" in config.PROVIDERS:

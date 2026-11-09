@@ -18,6 +18,10 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
 - Testy: `python -m surebet.tests`, ukážka bez API: `python -m surebet.main --demo --once`
 
 ## Pravidlá
+- `codex/horizont-7-dni`: pripravený 7-dňový horizont vlastnej Fortuny a PulseScore, rozšírenie 1.15.0.
+  Zatiaľ nenasadené. Aktivácia vyžaduje MAX_HOURS_AHEAD=168 aj v existujúcom serverovom .env/paneli.
+  Blízke zápasy majú prednosť, vzdialené kolá PulseScore po 300 s; podrobnosti v `docs/horizont-7-dni.md`.
+  Táto vetva obsahuje aj predchádzajúce voliteľné pripojenie Fortuna(SK), sama ho nezapína.
 - Nová Fortuna(SK) z PulseScore je pripravená na `codex/fortuna-pulsescore`, zatiaľ nenasadená.
   Pozri `docs/fortuna-pulsescore.md`. Zapnutie: pridať `fortuna-sk` do `PULSESCORE_BOOKS`; pri kľúči nahradí
   Fortuna zdroj z rozšírenia aj priamy adaptér (identita stále FortunaSK). LIVE bez zmien.

@@ -119,7 +119,7 @@
   // Na stránke stávkovky si postupne vyžiada TIE ISTÉ verejné dáta, aké stránka načítava sama pri
   // prezeraní ponuky (zoznam zápasov a kurzy), max. 1 požiadavka za sekundu, raz za ~2 min. Odpovede
   // zachytí wrapper vyššie a pošlú sa na server. Beží len v jednej karte na stávkovku. Len prematch.
-  let CFG = { collect: true, hours: 32, rps: 1, roundSec: 120 };
+  let CFG = { collect: true, hours: 32, fortunaHours: 168, rps: 1, roundSec: 120 };
   let WANTED = [];        // ID zápasov, ku ktorým server chce detail (najbližšie prvé)
   let HOT = [];           // 9. 11.: zápasy blízko surebetu – detail každých ~6 s (DOXXbet ~10 s) mimo bežného kola
   window.addEventListener("message", (e) => {
@@ -142,9 +142,9 @@
   const lists = {};      // kedy naposledy stiahnutý zoznam ponuky (Niké/DOXX podľa "Nové kolo", Fortuna zoznam zápasov 1 min)
   const listMs = () => 1000 * Math.max(5, Number(CFG.roundSec) || 120) - 500;
   const due = (name, ms) => { if (Date.now() - (lists[name] || 0) < ms) return false; lists[name] = Date.now(); return true; };
-  async function details(fetchOne) {
+  async function details(fetchOne, ids = WANTED) {
     const now = Date.now();
-    const todo = WANTED.map((id, i) => [id, now - (lastDetail[id] || 0), i])
+    const todo = ids.map((id, i) => [id, now - (lastDetail[id] || 0), i])
       .filter(([, age, i]) => age > (i < 60 ? 30000 : 60000))
       // najprv prvých 60 zo zoznamu (blízko surebetu / najbližšie zápasy), až potom ostatné; v rámci skupiny najstaršie
       .sort((a, b) => ((a[2] < 60 ? 0 : 1) - (b[2] < 60 ? 0 : 1)) || (b[1] - a[1])).slice(0, 60);
@@ -201,10 +201,11 @@
   let fFx = [];
   async function roundFortuna() {
     const B = "https://api.ifortuna.sk/offer", H = { headers: { Accept: "application/json" } };
-    const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 24 * 3600e3;
+    const lim = Date.now() + CFG.fortunaHours * 3600e3, soon = Date.now() + 24 * 3600e3;
+    const near = Date.now() + 32 * 3600e3;
     if (due("fortuna-matches", 60000) || !fFx.length) {       // zoznam zápasov (bez kurzov): raz za minútu
       const fx = [];
-      // futbal, tenis, volejbal a hokej všetky strany (do 32 h)
+      // Fortuna: futbal, tenis, volejbal a hokej do 7 dní; ostatné stávkovky majú pôvodný horizont.
       for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 5], ["ufo:sprt:0m", 3], ["ufo:sprt:0w", 3]]) {
         for (let page = 0; page < pages; page++) {
           const d = await getJ(`${B}/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`, H);
@@ -221,16 +222,33 @@
       fFx = fx;
     }
     const fx = fFx.filter((f) => f.s > Date.now());
+    const byId = new Map(fx.map((f) => [String(f.id), f]));
     const chunks = [];
-    for (let i = 0; i < fx.length; i += 60) chunks.push(fx.slice(i, i + 60).map((f) => f.id).join(","));
+    const nearFx = fx.filter((f) => f.s <= near);
+    for (let i = 0; i < nearFx.length; i += 60) chunks.push(nearFx.slice(i, i + 60).map((f) => f.id).join(","));
     await pool(chunks, (ids) => getJ(`${B}/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(ids)}`, H), K());
-    if (WANTED.length) await details((id) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, H));
+    if (WANTED.length) await details((id) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, H),
+      WANTED.filter((id) => byId.has(id) && byId.get(id).s <= near));
     // navyše všetky trhy (góly, handicap, oba dajú gól) aj pre ostatné futbalové zápasy – najbližšie najprv,
     // každý raz za 2 min, max. 80 za kolo (8. 11.: používateľ súhlasil s vyšším počtom požiadaviek)
-    const cand = fx.filter((f) => f.soccer && f.s <= soon && Date.now() - (fDetail[f.id] || 0) > 120000)
+    const cand = fx.filter((f) => f.soccer && f.s <= soon
+      && Date.now() - Math.max(fDetail[f.id] || 0, lastDetail[f.id] || 0) > 120000)
       .sort((a, b) => a.s - b.s).slice(0, 150);   // 9. 11.: 80 -> 150 (kvalita ako Tipsport)
     cand.forEach((f) => { fDetail[f.id] = Date.now(); });
     await pool(cand, (f) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H), K());
+    // Vzdialené hlavné trhy len raz za 5 min; blízka ponuka má vždy prednosť.
+    if (due("fortuna-far-overview", 300000)) {
+      const far = fx.filter((f) => f.s > near);
+      const farChunks = [];
+      for (let i = 0; i < far.length; i += 60) farChunks.push(far.slice(i, i + 60).map((f) => f.id).join(","));
+      await pool(farChunks, (ids) => getJ(`${B}/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(ids)}`, H), K());
+    }
+    // Detaily vzdialených zápasov po menších dávkach (max. 20 za kolo), najstaršie prvé.
+    const farDetails = fx.filter((f) => f.soccer && f.s > near
+      && Date.now() - Math.max(fDetail[f.id] || 0, lastDetail[f.id] || 0) >= 300000)
+      .sort((a, b) => (fDetail[a.id] || 0) - (fDetail[b.id] || 0) || a.s - b.s).slice(0, 20);
+    farDetails.forEach((f) => { fDetail[f.id] = Date.now(); lastDetail[f.id] = Date.now(); });
+    await pool(farDetails, (f) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H), K());
   }
   async function roundNike() {
     const days = [], mid = new Date(); mid.setHours(0, 0, 0, 0);
@@ -298,3 +316,4 @@
     }
   })();
 })();
+

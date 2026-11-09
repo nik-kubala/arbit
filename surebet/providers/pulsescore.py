@@ -293,12 +293,16 @@ class PulseScoreBook:
     on_partial = None      # nastaví BackgroundFeed – priebežné zverejnenie po stranách
 
     def __init__(self, api_key: str, book: str, sports: list[str], max_pages: int = 60,
-                 near_hours: float = 0, far_every: int = 1, max_hours: float = 0):
+                 near_hours: float = 0, far_every: int = 1, max_hours: float = 0,
+                 far_interval_sec: float = 0):
         self.book, self.max_pages = book, max_pages
         self.max_hours = max_hours        # zápasy ďalej ako X hodín vôbec nesťahovať (0 = všetky)
         # Priorita blízkych zápasov: strany sú zoradené podľa začiatku. Zápasy do near_hours sa sťahujú
         # každé kolo, vzdialenejšie len každé far_every-té kolo (0 / 1 = vždy všetko).
         self.near_hours, self.far_every, self._cycle = near_hours, max(1, far_every), 0
+        self.far_interval_sec = max(0, far_interval_sec)
+        self._last_full = None
+        self._far_retry_after = 0.0
         self.name = BOOK_NAMES.get(book, book)
         self.group = f"ps-{book}"          # vlastný limit requestov – sťahuje sa súbežne s ostatnými
         self._known: dict[str, Event] = {}  # posledné známe zápasy (počas sťahovania ostávajú platné)
@@ -329,9 +333,15 @@ class PulseScoreBook:
         fresh: dict[str, Event] = {}
         pages, complete = 0, True
         self._cycle += 1
-        full = not self.near_hours or self.far_every <= 1 or self._cycle % self.far_every == 1
-        cutoff = time.time() + self.near_hours * 3600
-        horizon = time.time() + self.max_hours * 3600 if self.max_hours else float("inf")
+        now = time.time()
+        if self.far_interval_sec and self.near_hours:
+            full = now >= self._far_retry_after and (self._last_full is None
+                    or now - self._last_full >= self.far_interval_sec)
+        else:
+            full = not self.near_hours or self.far_every <= 1 or self._cycle % self.far_every == 1
+        cutoff = now + self.near_hours * 3600
+        horizon = now + self.max_hours * 3600 if self.max_hours else float("inf")
+        self._known = {k: e for k, e in self._known.items() if now < e.start.timestamp() <= horizon}
         reached: dict[str, float] = {}          # šport -> začiatok posledného stiahnutého zápasu (blízke kolo)
         for sport in self.sports:
             n = 0
@@ -349,7 +359,7 @@ class PulseScoreBook:
                         ev = parse_fortuna(raw, SPORTS[sport])
                     else:
                         ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
-                    if ev and not raw.get("live") and ev.start.timestamp() <= horizon:
+                    if ev and not raw.get("live") and now < ev.start.timestamp() <= horizon:
                         fresh[ev.id] = ev
                         n += 1
                 pages += 1
@@ -369,9 +379,13 @@ class PulseScoreBook:
                     reached[SPORTS[sport]] = last
                     if last > cutoff:
                         break                 # ďalej sú vzdialené zápasy – tie v tomto kole nie
+            else:
+                complete = False              # limit strán nie je úspešné úplné kolo
             log.info("%s %s: %d zápasov%s", self.name, sport, n, "" if full else " (blízke)")
         if complete and full:
             self._known = fresh               # úplný cyklus: skončené zápasy vypadnú
+            self._last_full = time.time()
+            self._far_retry_after = 0.0
         elif complete:
             # blízke kolo: vzdialené zápasy (za poslednou stiahnutou stranou) ostávajú z minula
             keep = {k: e for k, e in self._known.items() if e.start.timestamp() >= reached.get(e.sport, 0)}
@@ -379,6 +393,8 @@ class PulseScoreBook:
         else:
             self._known = {**self._known, **fresh}
             log.warning("%s: niektoré strany zlyhali – nechávam posledné známe zápasy", self.name)
+            if full:
+                self._far_retry_after = time.time() + 60  # neblokovať blízke kolá opakovaným plným pokusom
         return list(self._known.values())
 
 
