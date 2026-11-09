@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Surebet zber kurzov",
-  "version": "1.20.2",
+  "version": "1.20.4",
   "description": "Zbiera kurzy Fortuna, Niké, DOXXbet a Tipsport. Bet365 automat prechádza staré futbalové trhy PulseScore vrátane ázijského handicapu.",
   "permissions": [
-    "storage"
+    "storage",
+    "alarms"
   ],
   "host_permissions": [
     "https://*.ifortuna.sk/*",
