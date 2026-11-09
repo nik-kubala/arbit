@@ -18,6 +18,7 @@ from pathlib import Path
 
 from . import config
 from .hybrid import stats as hybrid_stats
+from .bet365_chrome import stats as bet365_chrome_stats
 from .arbitrage import alternative, book_ok, find_surebets
 from .matcher import merge_sources
 from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, market_label
@@ -75,6 +76,9 @@ def build_providers(demo: bool):
         from .providers.demo import DemoSourceA, DemoSourceB
         return [DemoSourceA(), DemoSourceB()]
     providers = []
+    if config.BET365_CHROME_HYBRID and ("extension" not in config.PROVIDERS or not config.PULSESCORE_KEY
+                                       or not {"bet365", "bet365detail"}.intersection(config.PROVIDERS)):
+        raise SystemExit("Bet365 Chrome hybrid vyžaduje extension, bet365/bet365detail a PULSESCORE_KEY.")
     if config.HYBRID_ENABLED and ("extension" not in config.PROVIDERS or not config.PULSESCORE_KEY):
         raise SystemExit("Hybrid vyžaduje extension v PROVIDERS a PULSESCORE_KEY.")
     ps_books = list(config.PULSESCORE_BOOKS)
@@ -1189,7 +1193,7 @@ def _ext_wanted(events: list) -> None:
         Path("ingest").mkdir(exist_ok=True)
         tmp = Path("ingest/wanted.json.tmp")
         from .hybrid import plan
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan()}), encoding="utf-8")
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": {"enabled": config.BET365_CHROME_HYBRID}}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")
@@ -1337,6 +1341,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 _tipsport_overlay(events)      # čerstvé kurzy Tipsportu z tipsport.sk (ak ich rozšírenie stiahlo)
             except Exception:  # noqa: BLE001
                 log.exception("Tipsport overlay zlyhal")
+
+        if config.BET365_CHROME_HYBRID:
+            from .bet365_chrome import apply as apply_bet365_chrome
+            apply_bet365_chrome(events)
 
         def compute():
             return _with_silent(lambda **kw: find_surebets(
@@ -1548,6 +1556,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                        "rest": round(now - t_merge, 1)},
             "events": len(events), "surebets_count": len(surebets), "new_messages": new,
             "hybrid": hybrid_stats() if not live else {"enabled": False},
+            "bet365_chrome": bet365_chrome_stats() if not live else {"enabled": False},
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
                         for p, src in zip(providers, sources)],
             "surebets": [dict(_sb_dict(sb, first_seen.get(sb.key)), b365_fair=_b365_fair_info(sb))

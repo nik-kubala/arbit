@@ -215,3 +215,6 @@ TIPSPORT_EVENTS_API = os.getenv("TIPSPORT_EVENTS_API", "1") == "1"
 EXT_HOT_PCT = float(os.getenv("EXT_HOT_PCT", "-2"))
 EXT_HOT_MAX = int(os.getenv("EXT_HOT_MAX", "15"))
 EXT_HOT_MAX_DOXX = int(os.getenv("EXT_HOT_MAX_DOXX", "5"))
+
+# Pilot: iba otvorený futbalový detail Bet365 v Chrome. Predvolene vypnuté.
+BET365_CHROME_HYBRID = os.getenv("BET365_CHROME_HYBRID", "0") == "1"

@@ -267,3 +267,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   CRYPTO_MIN_PROFIT predvolene 3; hodnoty v .env nižšie ako `SEND_MIN_PROFIT` sa pri posielaní ignorujú (max). Tiché tipy od MIN_PROFIT.
   V ten istý deň zlúčené do main: fix/tiche-tipy-kluc, fix/surebet-ina-kombinacia, fix/telegram-sprava, fix/pamat-cache,
   feature/krypto-stavkovky (vypnuté, kým CRYPTO_BOOKS prázdne).
+- **9. 11. 2026 ~16:50: `codex/bet365-chrome-hybrid` (pilot Bet365 cez Chrome, rozšírenie 1.18.1) zlúčený do main** – server
+  bežal z tejto vetvy (GITHUB_BRANCH v paneli), preto tam chýbali zmeny z main (3 %, opravy, krypto). Používateľ zvolil: všetko do
+  main a server späť na `GITHUB_BRANCH=main`. Testy: surebet.tests + 53 unittest + 5 JS sád + demo.

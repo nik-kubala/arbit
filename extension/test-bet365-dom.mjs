@@ -1,0 +1,72 @@
+// Izolovaný test logiky nad štruktúrou overeného DOM. Žiadne skutočné stávkovky.
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+const sample=JSON.parse(fs.readFileSync(new URL('../surebet/fixtures/bet365-dom-football.json',import.meta.url)));
+const sandbox={module:{exports:{}},URL};vm.runInNewContext(fs.readFileSync(new URL('./bet365-dom.js',import.meta.url),'utf8'),sandbox);
+const {read,enabled}=sandbox.module.exports;
+assert.equal(enabled({bet365:{enabled:true},at:990},1000,true),true);
+for(const plan of [{bet365:{enabled:true}},{bet365:{enabled:true},at:900},
+ {bet365:{enabled:true},at:1100},{bet365:{enabled:false},at:990}])assert.equal(enabled(plan,1000,true),false);
+assert.equal(enabled({bet365:{enabled:true},at:990},1000,false),false);
+function node(text='',one={},many={},disabled=false){return {textContent:text,querySelector:s=>one[s]||null,
+ querySelectorAll:s=>many[s]||[],matches:()=>disabled};}
+const t=s=>node(s),d=sample.data,vals=d.markets[0].outcomes,goals=d.markets[1].outcomes;
+const cells=[d.home,'Remíza',d.away].map((n,i)=>node('',{'.rgl-c1e976':t(n),'.rgl-4a5de5':t(String([vals.home,vals.draw,vals.away][i]))}));
+const h2h=node('',{'.rrb-e638':t('Konečný výsledok')},{'.rrb-b0':cells});
+const cols=['Nad','Pod'].map((n,i)=>node('',{'.rgl-9de85c':t(n)},{'.rgl-43895c':[node('',{'.rgl-4a5de5':t(String([goals.over,goals.under][i]))})]}));
+const total=node('',{'.rrb-e638':t('Góly - nad/pod')},{'.rrd-5d':[t('2.5')],'.rgl-0230d9':cols});
+const main=node('',{'.mrb-713450':t(d.home+' v '+d.away),'.mrb-383c54':t(d.date_label)},{'.rrb-48':[h2h,total]});
+const doc={querySelector:s=>s==='[role="main"]'?main:null,visibilityState:'visible',defaultView:{navigator:{onLine:true}}};
+const previous=new Map();let result=read(doc,sample.url,1000,previous);
+assert.deepEqual(JSON.parse(JSON.stringify(result.markets.map(m=>m.outcomes))),d.markets.map(m=>m.outcomes));
+assert.equal(read(doc,sample.url,1050,previous).markets[0].observed_at,1000);
+assert.equal(read(doc,sample.url,1121,previous).markets.length,0,'nezmenený DOM sa neomladí');
+cells[0].querySelector('.rgl-4a5de5').textContent='1.40';result=read(doc,sample.url,1130,previous);
+assert.equal(result.markets.length,1,'iný trh sa cenovou zmenou neomladí');
+assert.equal(result.markets[0].observed_at,1130);assert.equal(result.markets[0].outcomes.home,1.4);
+const good=cells[0].querySelector('.rgl-4a5de5').textContent;
+for(const price of ['', 'NaN','Infinity','0','1']){cells[0].querySelector('.rgl-4a5de5').textContent=price;assert.equal(read(doc,sample.url,1135,previous).markets.length,0);}
+cells[0].querySelector('.rgl-4a5de5').textContent=good;cells[0].matches=()=>true;
+assert.equal(read(doc,sample.url,1136,previous).markets.length,0,'zamknutý výber sa nepoužije');cells[0].matches=()=>false;
+assert.equal(read(doc,sample.url.replace('/AC/','/IP/'),1140,previous),null);
+assert.equal(read(doc,sample.url.replace('365365104.com','365365104.com.evil.test'),1140,previous),null);
+doc.visibilityState='hidden';assert.equal(read(doc,sample.url,1140,previous),null);doc.visibilityState='visible';
+doc.defaultView.navigator.onLine=false;assert.equal(read(doc,sample.url,1140,previous),null);
+doc.defaultView.navigator.onLine=true;
+const titleNode=main.querySelector('.mrb-713450'),oldTitle=titleNode.textContent;
+titleNode.textContent='Other Team v Different Team';
+assert.equal(read(doc,sample.url,1140,new Map()).markets.length,0,'staré góly pri novom nadpise sa nepriradia');
+titleNode.textContent=oldTitle;
+console.log('OK Bet365 DOM: reálne ceny, celý trh, samostatný vek, bez omladzovania, odmietnutie live/hidden/offline/invalid/locked.');
+
+// Reálna vzorka: Mushuc Runa – Delfin, hlavná delená a alternatívne polovičné čiary.
+const ah=JSON.parse(fs.readFileSync(new URL('../surebet/fixtures/bet365-dom-handicap.json',import.meta.url)));
+const ahNames=ah.title.split(' v ');
+function ahDocument(raw){
+ const cards=raw.markets.map(m=>node('',{'.rrb-e638':t(m.name)},{'.rgl-0230d9':m.columns.map(c=>node('',{'.rgl-9de85c':t(c.team)},
+ {'.rgl-43895c':c.cells.map(p=>node('',{'.rgl-5e581e':t(p.line),'.rgl-4a5de5':t(p.price)}, {},p.disabled))}))}));
+ const root=node('',{'.mrb-713450':t(raw.title),'.mrb-383c54':t(raw.date)},{'.rrb-48':cards});
+ return {querySelector:()=>root,visibilityState:'visible',defaultView:{navigator:{onLine:true}}};
+}
+const canonical=r=>JSON.parse(JSON.stringify(r));
+const ahPrevious=new Map();const ahFirst=read(ahDocument(ah),ah.url,1000,ahPrevious);
+assert.deepEqual(canonical(ahFirst.markets.map(m=>[m.key,m.outcomes])),[
+ ['ah_-2.5',{home:6.4,away:1.115}],['ah_-1.5',{home:3,away:1.375}],
+ ['ah_-0.5',{home:1.675,away:2.15}],['ah_+0.5',{home:1.16,away:5.25}]]);
+assert.equal(read(ahDocument(ah),ah.url,1121,ahPrevious).markets.length,0);
+let altered=structuredClone(ah);altered.markets[1].columns.reverse();
+altered.markets[1].columns[0].cells.reverse();
+assert.deepEqual(canonical(read(ahDocument(altered),ah.url,1000).markets),canonical(ahFirst.markets),'poradie stĺpcov a riadkov nemení znamienko');
+altered=structuredClone(ah);altered.markets[1].columns[1].cells.find(c=>c.line==='+0.5').line='+7.5';
+assert(!read(ahDocument(altered),ah.url,1000).markets.some(m=>m.key==='ah_-0.5'),'musí existovať presný opačný handicap');
+altered=structuredClone(ah);altered.markets[1].columns[1].cells.find(c=>c.line==='+0.5').disabled=true;
+assert(!read(ahDocument(altered),ah.url,1000).markets.some(m=>m.key==='ah_-0.5'),'pozastavená strana vyradí celý pár');
+altered=structuredClone(ah);altered.markets[1].name='Alternatívne stávky - 1. polčas - Ázijský hendikep';
+assert.equal(read(ahDocument(altered),ah.url,1000).markets.length,0);
+altered=structuredClone(ah);altered.markets[1].columns[0].cells.push({...altered.markets[1].columns[0].cells[0]});
+assert.equal(read(ahDocument(altered),ah.url,1000).markets.length,0,'duplicitná čiara je nejednoznačná');
+altered=structuredClone(ah);altered.markets[0].columns.forEach((c,i)=>c.cells=[{...altered.markets[1].columns[i].cells.find(c=>c.line===(i?'+0.5':'-0.5'))}]);
+assert.equal(read(ahDocument(altered),ah.url,1000).markets.length,4,'zhodný hlavný a alternatívny pár iba raz');
+altered.markets[0].columns[0].cells[0].price='9.99';assert.equal(read(ahDocument(altered),ah.url,1000),null,'rozdielna cena tej istej čiary sa nemieša');
+console.log('OK Bet365 handicap: 4 reálne páry, opačné čiary, prehodené stĺpce/riadky, delené/celé/polčas/locked/duplicity odmietnuté.');

@@ -1,0 +1,150 @@
+{
+  "date": "9 nov 19:00",
+  "markets": [
+    {
+      "columns": [
+        {
+          "cells": [
+            {
+              "line": "-0.5,-1.0",
+              "price": "1.900"
+            }
+          ],
+          "team": "Mushuc Runa"
+        },
+        {
+          "cells": [
+            {
+              "line": "+0.5,+1.0",
+              "price": "1.900"
+            }
+          ],
+          "team": "Delfin SC"
+        }
+      ],
+      "name": "Ázijský hendikep"
+    },
+    {
+      "columns": [
+        {
+          "cells": [
+            {
+              "line": "-2.5",
+              "price": "6.400"
+            },
+            {
+              "line": "-2.0, -2.5",
+              "price": "5.900"
+            },
+            {
+              "line": "-2.0",
+              "price": "5.500"
+            },
+            {
+              "line": "-1.5, -2.0",
+              "price": "3.700"
+            },
+            {
+              "line": "-1.5",
+              "price": "3.000"
+            },
+            {
+              "line": "-1.0, -1.5",
+              "price": "2.600"
+            },
+            {
+              "line": "-1.0",
+              "price": "2.250"
+            },
+            {
+              "line": "-0.5",
+              "price": "1.675"
+            },
+            {
+              "line": "0.0, -0.5",
+              "price": "1.450"
+            },
+            {
+              "line": "0.0",
+              "price": "1.250"
+            },
+            {
+              "line": "0.0, +0.5",
+              "price": "1.200"
+            },
+            {
+              "line": "+0.5",
+              "price": "1.160"
+            },
+            {
+              "line": "+0.5, +1.0",
+              "price": "1.100"
+            }
+          ],
+          "team": "Mushuc Runa"
+        },
+        {
+          "cells": [
+            {
+              "line": "+2.5",
+              "price": "1.115"
+            },
+            {
+              "line": "+2.0, +2.5",
+              "price": "1.130"
+            },
+            {
+              "line": "+2.0",
+              "price": "1.150"
+            },
+            {
+              "line": "+1.5, +2.0",
+              "price": "1.260"
+            },
+            {
+              "line": "+1.5",
+              "price": "1.375"
+            },
+            {
+              "line": "+1.0, +1.5",
+              "price": "1.475"
+            },
+            {
+              "line": "+1.0",
+              "price": "1.625"
+            },
+            {
+              "line": "+0.5",
+              "price": "2.150"
+            },
+            {
+              "line": "0.0, +0.5",
+              "price": "2.675"
+            },
+            {
+              "line": "0.0",
+              "price": "3.800"
+            },
+            {
+              "line": "0.0, -0.5",
+              "price": "4.400"
+            },
+            {
+              "line": "-0.5",
+              "price": "5.250"
+            },
+            {
+              "line": "-0.5, -1.0",
+              "price": "7.000"
+            }
+          ],
+          "team": "Delfin SC"
+        }
+      ],
+      "name": "Alternatívne stávky - Ázijský hendikep"
+    }
+  ],
+  "observed_at": 1794237817.338,
+  "title": "Mushuc Runa v Delfin SC",
+  "url": "https://www.365365104.com/#/AC/B1/C1/D8/E202806120/F3/I3/P31752/H1/"
+}
