@@ -738,7 +738,8 @@ def create_app() -> Flask:
     def crypto_report():
         """🪙 KRYPTO backtest – kombinácie stávkoviek so surebetmi (min=X: len trvajúce aspoň X s)."""
         from .crypto_backtest import load, report, summary
-        rows = load()
+        since = float(request.args.get("since", 0) or 0)       # len surebety od času X (napr. od nasadenia opravy)
+        rows = [r for r in load() if r.get("first", 0) >= since]
         md = float(request.args.get("min", 0) or 0)
         return jsonify(text=report(rows, md), summary=summary(rows, md))
 
