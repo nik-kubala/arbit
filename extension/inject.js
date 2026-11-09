@@ -56,7 +56,7 @@
       const data = trim(url, JSON.parse(text));
       let b = null;
       try { b = typeof body === "string" ? JSON.parse(body) : null; } catch (e) { b = null; }
-      window.postMessage({ __surebet: 1, url, body: b, data }, "*");
+      window.postMessage({ __surebet: 1, url, body: b, data, captured_at: Date.now() / 1000 }, "*");
     } catch (e) { /* nie JSON – ignorovať */ }
   };
   const origFetch = window.fetch;
@@ -151,8 +151,10 @@
     const now = Date.now();
     const todo = ids.map((id, i) => [id, now - (lastDetail[id] || 0), i])
       .filter(([, age, i]) => age > (i < 60 ? 30000 : 60000))
-      // najprv prvých 60 zo zoznamu (blízko surebetu / najbližšie zápasy), až potom ostatné; v rámci skupiny najstaršie
-      .sort((a, b) => ((a[2] < 60 ? 0 : 1) - (b[2] < 60 ? 0 : 1)) || (b[1] - a[1])).slice(0, 60);
+      // Naliehavosť = vek / cieľový interval. Pevná prednosť prvých 60 pri pomalom zdroji
+      // nedala zvyšku zoznamu nikdy žiadnu šancu; vážené poradie zachová prioritu aj postup ďalej.
+      .sort((a, b) => b[1] / (b[2] < 60 ? 30000 : 60000)
+        - a[1] / (a[2] < 60 ? 30000 : 60000) || a[2] - b[2]).slice(0, 60);
     todo.forEach(([id]) => { lastDetail[id] = Date.now(); });
     await pool(todo.map(([id]) => id), fetchOne, K());
     return todo.length;
@@ -180,6 +182,7 @@
   const getJ = async (url, init) => {
     if (Date.now() < blockedUntil) return null;
     await pace();
+    if (Date.now() < blockedUntil) return null;  // blok mohla dostať požiadavka pred nami vo fronte
     const r = await window.fetch(url, init);
     if (r.status === 403 || r.status === 429) {
       blockedUntil = Date.now() + 30 * 60000;

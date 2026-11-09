@@ -350,26 +350,51 @@ class PulseScoreBook:
                 if not data:
                     complete = False      # strana zlyhala – zvyšok športu ostane z minulého cyklu
                     break
-                for raw in data.get("events", []):
-                    if self.book in EXCHANGES:
-                        from .. import config
-                        raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
-                    if self.book == "fortuna-sk":
-                        from .fortuna_pulsescore import parse_fortuna
-                        ev = parse_fortuna(raw, SPORTS[sport])
-                    else:
-                        ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
+                if not isinstance(data, dict) or not isinstance(data.get("events"), list):
+                    complete = False
+                    log.warning("%s %s: neplatná štruktúra strany %d", self.name, sport, page)
+                    break
+                starts = []
+                retired = False
+                for raw in data["events"]:
+                    try:
+                        if not isinstance(raw, dict) or not raw.get("eventId"):
+                            raise ValueError("chýba eventId")
+                        event_start = _parse_time(raw["startTime"])
+                        if event_start.tzinfo is None:
+                            raise ValueError("čas nemá časové pásmo")
+                        starts.append(event_start.timestamp())
+                        if self.book in EXCHANGES:
+                            raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
+                        if self.book == "fortuna-sk":
+                            from .fortuna_pulsescore import parse_fortuna
+                            ev = parse_fortuna(raw, SPORTS[sport])
+                        else:
+                            ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
+                    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                        complete = False
+                        log.warning("%s %s: preskakujem chybný záznam na strane %d", self.name, sport, page)
+                        continue
+                    known_id = f"ps-{self.book}:{raw['eventId']}"
+                    # API už tento zápas ukázalo bez aktívnych trhov / ako live: nesmie sa vrátiť
+                    # zo starej cache len preto, že ďalšia strana alebo iný šport neskôr zlyhali.
+                    previous = self._known.pop(known_id, None) or fresh.get(known_id)
+                    fresh.pop(known_id, None)
                     if ev and not raw.get("live") and now < ev.start.timestamp() <= horizon:
                         fresh[ev.id] = ev
                         n += 1
+                    elif previous is not None:
+                        retired = True
                 pages += 1
-                if self.on_partial and pages % 5 == 0:
+                if self.on_partial and (pages % 5 == 0 or retired):
                     # priebežne: nové strany + zatiaľ neobnovené zápasy z minulého cyklu
                     self.on_partial(list({**self._known, **fresh}.values()))
                 if not data.get("hasNextPage"):
                     reached[SPORTS[sport]] = float("inf")
                     break
-                starts = [_parse_time(r["startTime"]).timestamp() for r in data.get("events", []) if r.get("startTime")]
+                if not starts:
+                    complete = False
+                    break  # neplatnú/prázdnu stranu s hasNext nepreháňať cez celý limit strán
                 if starts and min(starts) > horizon:   # strany sú podľa začiatku – ďalej už len vzdialené
                     reached[SPORTS[sport]] = float("inf")
                     break

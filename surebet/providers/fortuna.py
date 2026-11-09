@@ -20,6 +20,7 @@ Trhy (overené 7. 11. 2026, len čiary .5 – bez vrátenia stávky):
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -162,10 +163,26 @@ class Fortuna:
         def q(price):
             return Quote(BOOK, float(price), link)
         home_n, away_n = _norm(parts["HOME"]), _norm(parts["AWAY"])
-        for m in markets:
+        for m in markets or []:
+            if not isinstance(m, dict):
+                continue
+            if m.get("isActive") is False or m.get("suspended"):
+                continue
             mtype = (m.get("marketTypeName") or m.get("name") or "").strip()
             name = (m.get("name") or "").replace("\xa0", " ").strip()
-            outs = [o for o in m.get("outcomes", []) if o.get("odds")]
+            outs = []
+            for o in m.get("outcomes") or []:
+                if not isinstance(o, dict) or not isinstance(o.get("name"), str):
+                    continue
+                if o.get("isActive") is False or o.get("active") is False or o.get("suspended") \
+                        or o.get("displayType", "OPEN") != "OPEN":
+                    continue
+                try:
+                    price = float(o.get("odds") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(price) and price > 1:
+                    outs.append(dict(o, odds=price))
             if not outs:
                 continue
             if sport == "soccer" and mtype == "Výsledok zápasu":
@@ -274,3 +291,4 @@ class Fortuna:
 
 def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").replace("\xa0", " ")).strip().lower()
+

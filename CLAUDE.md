@@ -214,3 +214,11 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   v PulseScore, častejšie sťahovanie ho neskráti, len skôr zachytí ich zmenu. 429: 39 za 53 min (predtým ~15/h) – aj bez prekrývania.
   Vetva `fix/b365-429`: medzera medzi requestami `BET365_MIN_GAP_SEC=1.25` (bolo 1,05).
 
+
+- **9. 11. 2026: audit vetvy `codex/hybrid-fortuna-tipsport`, rozšírenie 1.16.1.** Čas zachytenia sa prenáša až do ingest;
+  starší upload neprepíše novší, zámok chráni súbežné zápisy aj flush. PS pozorované uzavretie odstraňuje aj pri neúplnom kole;
+  izolované chybné riadky nezhodia dávku. Fortuna novší zamknutý trh nesmie obnoviť starý otvorený detail. Filtrujú sa neplatné ceny,
+  hybrid odstráni staré duplicity pred kontrolou veku. Detaily sa zoradia podľa veku/intervalu, aby sa dostali aj za prvých 60 ID;
+  po 403/429 sa preverí blokovanie aj po čakaní. 37 regresných testov + pôvodná sada + demo + tri JS sady prešli.
+  Ochrana času potrebuje aj nové rozšírenie; staršie bez captured_at stále používajú čas prijatia. Report: docs/audit-hybridu-2026-11-09.md.
+  Žiadne nasadenie/main; nepreberá sa celý experiment 1.14.0, produkčné zrýchlenie zatiaľ nemerané.

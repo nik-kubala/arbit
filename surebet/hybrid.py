@@ -9,6 +9,7 @@ import json
 import re
 import time
 from dataclasses import replace
+from math import isfinite
 
 from . import config
 from .matcher import similarity
@@ -28,7 +29,39 @@ def mid(link):
 
 
 def age(stamp, now):
+    stamp = timestamp(stamp)
     return max(0, now - stamp) if stamp and stamp <= now + 60 else float("inf")
+
+
+def timestamp(value):
+    try:
+        value = float(value)
+        return value if isfinite(value) and value > 0 else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def clean_quotes(quotes, now):
+    """Najnovšia platná hodnota na výber/prenos, nie stará duplicitná cena."""
+    other, chosen = [], {}
+    for q in quotes:
+        if q.bookmaker not in BOOKS:
+            other.append(q)
+            continue
+        try:
+            price = float(q.price)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not isfinite(price) or price <= 1:
+            continue
+        stamp = timestamp(q.updated)
+        if stamp > now + 60:
+            stamp = 0
+        q = replace(q, price=price, updated=stamp or None)
+        key = (q.bookmaker, q.origin)
+        if key not in chosen or stamp >= (chosen[key].updated or 0):
+            chosen[key] = q
+    return other + list(chosen.values())
 
 
 def chrome_limit(ev, now):
@@ -98,6 +131,9 @@ def apply(events, now=None):
     for ev in events:
         if ev.live:
             continue
+        for outcomes in ev.markets.values():
+            for outcome, quotes in outcomes.items():
+                outcomes[outcome] = clean_quotes(quotes, now)
         ps = [q for outs in ev.markets.values() for qs in outs.values() for q in qs
               if q.origin == "pulsescore" and q.bookmaker in BOOKS]
         fq = [q for q in ps if q.bookmaker == "FortunaSK"]

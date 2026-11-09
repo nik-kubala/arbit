@@ -1,6 +1,6 @@
 # Hybrid Fortuna a Tipsport
 
-Vetva `codex/hybrid-fortuna-tipsport`, rozšírenie 1.16.0. Nadväzuje na sedemdňový horizont
+Vetva `codex/hybrid-fortuna-tipsport`, rozšírenie 1.16.1. Nadväzuje na sedemdňový horizont
 a voliteľný adaptér Fortuna(SK). Na server ani main zatiaľ nenasadené, predvolene HYBRID_ENABLED=0.
 
 ## Ako sa vyberá zdroj
@@ -47,7 +47,7 @@ gamové alebo bodové trhy Tipsportu sa týmto nepridávajú.
 ## Aktivácia po schválení main
 
 - Nasadiť túto vetvu až na výslovný pokyn používateľa; zostáva pôvodné pravidlo branch -> test -> main.
-- Najprv aktualizovať existujúce rozšírenie na 1.16.0 a obnoviť karty Fortuny a Tipsportu.
+- Najprv aktualizovať existujúce rozšírenie na 1.16.1 a obnoviť karty Fortuny a Tipsportu.
 - V paneli nastaviť MAX_HOURS_AHEAD=168 a HYBRID_ENABLED=1; zachovať ostatné nastavenia a tokeny.
 - Potrebné sú `extension` v PROVIDERS, existujúci PULSESCORE_KEY a otvorené karty oboch stávkoviek.
   Režim automaticky zapojí PulseScore Fortunu aj Tipsport a ponechá vlastný Fortuna ExtensionFeed.
@@ -61,9 +61,9 @@ použije sa čisto PulseScore Fortuna podľa pôvodného prepínača. Ak tam nie
 
 ## Overenie a otvorené obmedzenia
 
-Prešlo 27 testov: `python -m unittest surebet.test_hybrid surebet.test_horizon surebet.test_fortuna_pulsescore`.
+Prešlo 37 testov: `python -m unittest surebet.test_audit surebet.test_hybrid surebet.test_horizon surebet.test_fortuna_pulsescore`.
 Prešli aj `python -m surebet.tests`, demo `python -m surebet.main --demo --once`,
-`node extension/test-hybrid.mjs`, `node extension/test-horizon.mjs` a kontrola syntaxe JavaScriptu panela.
+`node extension/test-audit.mjs`, `node extension/test-hybrid.mjs`, `node extension/test-horizon.mjs` a kontrola syntaxe JavaScriptu panela.
 Pokryté: výber nižšej/novšej ceny, celé trhy bez miešania prenosov, chýbajúce/staré zdroje, uzamknuté trhy,
 prehodené strany a handicap, ochrana pred nesprávnymi menami, minútový rozpočet a obnova pri výpadku plánu.
 
@@ -102,3 +102,9 @@ nie údaje úspešne načítané počas tohto živého testu.
 Overený je preto bežiaci prísun PS podľa logu, reálny prenos Chrome -> server a spracovanie doručenej
 odpovede lokálnym hybridom. Celý nový hybrid na produkčnom serveri, jeho plánovanie stale requestov
 a doručenie až po Telegram ešte živým testom overené neboli; main, serverový kód a nastavenia zostali bez zmeny.
+
+## Kontrola chýb po implementácii
+
+Dodatočná kontrola a regresie sú v [audit-hybridu-2026-11-09.md](audit-hybridu-2026-11-09.md).
+Ochrana pred oneskoreným uploadom potrebuje server tejto vetvy aj rozšírenie 1.16.1. Starší klient
+bez `captured_at` ostáva kompatibilný, ale jeho čas sa stále odvodzuje od prijatia serverom.

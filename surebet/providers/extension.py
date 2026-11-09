@@ -13,11 +13,13 @@ Podporované (zmapované 7. 11. 2026):
 from __future__ import annotations
 
 import hashlib
+import math
 import json
 import logging
 import re
 from urllib.parse import unquote
 import time
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -28,6 +30,8 @@ from ..models import Event, Quote
 log = logging.getLogger(__name__)
 ROOT = Path("ingest")
 MAX_BYTES = 6_000_000
+_SAVE_LOCK = threading.RLock()
+_LATEST_CAPTURE = {}   # iba časy; nečítať celé uložené JSON pri každom opakovanom uploade
 BOOKS = {"fortuna": "FortunaSK", "nike": "NikeSK", "doxxbet": "DOXXbet", "tipsport": "TipsportSK"}
 URL_RULES = {
     "fortuna": re.compile(r"ifortuna\.sk/offer/(structure/api/v1_0/(sport|tournament)/[^?]*/matches|"
@@ -156,21 +160,50 @@ def save_capture(item: dict) -> bool:
     book = book_of(url)
     if not book or data is None:
         return False
+    received_at = time.time()
+    try:
+        captured_at = float(item.get("captured_at", received_at))
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(captured_at) or captured_at <= 0 or captured_at > received_at + 60 \
+            or received_at - captured_at > 600:
+        return False
+    captured_at = min(captured_at, received_at)  # malé rozdiely hodín nesmú tvoriť kurzy z budúcnosti
     data = _trim(url, data)
-    raw = json.dumps({"ts": time.time(), "url": url, "body": item.get("body"), "data": data}, ensure_ascii=False)
+    raw = json.dumps({"ts": captured_at, "received_at": received_at,
+                      "url": url, "body": item.get("body"), "data": data}, ensure_ascii=False)
     if len(raw) > MAX_BYTES:
         return False
     key = hashlib.sha1((_SKIP_Q.sub("", url) + json.dumps(item.get("body"), sort_keys=True)).encode()).hexdigest()[:20]
     d = ROOT / book
     d.mkdir(parents=True, exist_ok=True)
-    tmp = d / f".{key}.tmp"
-    tmp.write_text(raw, encoding="utf-8")
-    tmp.replace(d / f"{key}.json")
-    if book == "tipsport":                       # pre overenie: posledný stav zápasu pod jeho ID
-        m = re.search(r"/matches/(\d+)", url)
-        if m:
-            (d / f"m{m.group(1)}.json").write_text(raw, encoding="utf-8")
-    return True
+    def write_newer(path):
+        name = str(path)
+        previous = _LATEST_CAPTURE.get(name)
+        if previous is None:
+            try:
+                previous = float(json.loads(path.read_text(encoding="utf-8")).get("ts", 0))
+            except (OSError, ValueError, TypeError, AttributeError):
+                previous = 0
+        if not math.isfinite(previous) or previous > received_at + 60:
+            previous = 0
+        if previous > captured_at:
+            return False
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(raw, encoding="utf-8")
+        tmp.replace(path)
+        _LATEST_CAPTURE[name] = captured_at
+        if len(_LATEST_CAPTURE) > 5000:
+            _LATEST_CAPTURE.pop(next(iter(_LATEST_CAPTURE)))
+        return True
+    # Waitress má viac vlákien. Kontrola poradia a oba atómové zápisy patria do jedného zámku.
+    with _SAVE_LOCK:
+        saved = write_newer(d / f"{key}.json")
+        if book == "tipsport":
+            m = re.search(r"/matches/(\d+)", url)
+            if m:
+                saved = write_newer(d / f"m{m.group(1)}.json") or saved
+    return saved
 
 
 def status() -> dict:
@@ -315,8 +348,13 @@ def parse_fortuna(caps: list[dict]) -> list[Event]:
         f["_sport"] = SPORTS[f["sportId"]]
         f["_start"] = datetime.fromtimestamp(f["startDatetime"] / 1000, tz=timezone.utc)
         ev = None
+        seen_market_ids = set()
         for ts, ms in parts:
-            part = Fortuna._parse(f, ms)
+            # Novšia verzia rovnakého trhu je autoritatívna aj vtedy, keď má uzamknuté výbery.
+            # Inak by parser bez kurzov preskočil novú verziu a vrátil starý otvorený detail.
+            unique = [m for m in ms if not m.get("id") or m["id"] not in seen_market_ids]
+            seen_market_ids.update(m["id"] for m in ms if m.get("id"))
+            part = Fortuna._parse(f, unique)
             if not part:
                 continue
             for outs in part.markets.values():
@@ -637,8 +675,14 @@ def tipsport_markets(data: dict) -> tuple[str, str, dict]:
     def put(key, o, cell):
         if key and o is not None:
             out.setdefault(key, {})   # známy, ale uzamknutý trh nesmie oživiť starý kurz PulseScore
-        if key and o is not None and cell.get("active", True) and cell.get("odd") and float(cell["odd"]) > 1:
-            out.setdefault(key, {})[o] = float(cell["odd"])
+        if not key or o is None or not cell.get("active", True):
+            return
+        try:
+            price = float(cell.get("odd") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if math.isfinite(price) and price > 1:
+            out[key][o] = price
     for t in m.get("eventTables") or []:
         tname = (t.get("name") or "").strip()
         cells = [(b, c) for b in t.get("boxes") or [] for c in b.get("cells") or []]

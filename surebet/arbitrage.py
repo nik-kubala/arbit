@@ -39,6 +39,10 @@ def best_quote(quotes: list[Quote]) -> Quote:
     return max(quotes, key=lambda q: q.price)
 
 
+def valid_price(price) -> bool:
+    return isinstance(price, (int, float)) and math.isfinite(price) and price > 1
+
+
 def _quick_profit(prices: list[float]) -> float:
     return (1 / sum(1 / p for p in prices) - 1) * 100 + 1e-9
 
@@ -84,13 +88,15 @@ CROSS_OT = (("home", "X2"), ("away", "1X"))
 
 def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
            books: list[str] | None = None, exclude: list[str] | None = None) -> list[Quote]:
+    quotes = [q for q in quotes if valid_price(q.price)]
     if books:
         quotes = [q for q in quotes if book_ok(q.bookmaker, books)]
     if exclude:
         quotes = [q for q in quotes if not book_ok(q.bookmaker, exclude)]
     if not max_age_sec:
         return quotes
-    return [q for q in quotes if q.updated is None or now - q.updated <= max_age_sec]
+    return [q for q in quotes if q.updated is None or (isinstance(q.updated, (int, float))
+            and math.isfinite(q.updated) and now - q.updated <= max_age_sec)]
 
 
 def book_ok(bookmaker: str, books: list[str] | None) -> bool:
@@ -168,7 +174,8 @@ def find_surebets(
                 continue
             # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
             # najlepšie kurzy nedajú min. zisk, trh netreba filtrovať ani počítať (99 % trhov)
-            if _quick_profit([max(q.price for q in raw[o]) for o in needed]) < min_profit:
+            ceilings = [max((q.price for q in raw[o] if valid_price(q.price)), default=0) for o in needed]
+            if any(p <= 1 for p in ceilings) or _quick_profit(ceilings) < min_profit:
                 continue
             outcomes = filt(market)
             needed = required_outcomes(market, outcomes)
@@ -221,3 +228,4 @@ def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | No
             if alt.market == sb.market and alt.key != sb.key and (best is None or alt.profit_pct > best.profit_pct):
                 best = alt
     return best
+

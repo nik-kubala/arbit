@@ -57,7 +57,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     reply({ ...wanted, hybrid: Date.now() - wanted.at * 1000 < 30000 ? wanted.hybrid : { enabled: false } }); return false;
   }
   if (msg && msg.type === "capture") {
-    queue.push(msg.ws ? { ws: 1, url: msg.url, data: msg.data } : { url: msg.url, body: msg.body, data: msg.data });
+    queue.push(msg.ws ? { ws: 1, url: msg.url, data: msg.data } :
+      { url: msg.url, body: msg.body, data: msg.data, captured_at: msg.captured_at });
     if (queue.length > 600) queue = queue.slice(-600);
   }
 });
@@ -65,9 +66,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 let flushing = false;
 async function flush() {
   if (!queue.length || flushing) return;
-  const { server, token } = await chrome.storage.local.get(["server", "token"]);
-  if (!server || !token) return;
   flushing = true;
+  let server, token;
+  try {
+    ({ server, token } = await chrome.storage.local.get(["server", "token"]));
+  } catch (e) { flushing = false; return; }
+  if (!server || !token) { flushing = false; return; }
   // dávka do ~8 MB (DOXX zoznamy majú ~3,7 MB, limit servera 25 MB)
   const parts = [], items = [];
   let size = 0;
