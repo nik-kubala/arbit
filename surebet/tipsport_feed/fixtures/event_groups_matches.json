@@ -1,0 +1,2023 @@
+{
+  "favourites": [
+    {
+      "id": 16,
+      "matchesTotalCount": 2,
+      "eventGroupSelectors": [
+        {
+          "defaultChoice": "WINNER_3W_2W_2W_3U",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "name": "Počet gólov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "XTH_GOAL",
+              "name": "Kto dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_HALFTIME_GOALS",
+              "name": "Počet gólov v polčase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_HALFTIME",
+              "name": "Výsledok polčasu",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "BOTH_SHOOT_GOALS",
+              "name": "Každý tím dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "name": "Počet gólov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "XTH_GOAL",
+              "name": "Kto dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_HALFTIME_GOALS",
+              "name": "Počet gólov v polčase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_HALFTIME",
+              "name": "Výsledok polčasu",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "BOTH_SHOOT_GOALS",
+              "name": "Každý tím dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "XTH_GOAL",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "name": "Počet gólov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "XTH_GOAL",
+              "name": "Kto dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_HALFTIME_GOALS",
+              "name": "Počet gólov v polčase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_HALFTIME",
+              "name": "Výsledok polčasu",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "BOTH_SHOOT_GOALS",
+              "name": "Každý tím dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        }
+      ],
+      "sportCompetitions": [
+        {
+          "sportId": -1,
+          "competitionId": 147893,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8659543,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -1,
+          "competitionId": 72056,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8732495,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "matchesTotalCount": 1,
+      "eventGroupSelectors": [
+        {
+          "defaultChoice": "WINNER_3W_2W_2W_3U",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "name": "Počet gólov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "XTH_GOAL",
+              "name": "Kto dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_THIRD_GOALS",
+              "name": "Počet gólov v tretine",
+              "enabled": false,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_THIRD",
+              "name": "Výsledok tretiny",
+              "enabled": false,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "name": "Počet gólov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "XTH_GOAL",
+              "name": "Kto dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_THIRD_GOALS",
+              "name": "Počet gólov v tretine",
+              "enabled": false,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_THIRD",
+              "name": "Výsledok tretiny",
+              "enabled": false,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "XTH_GOAL",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "name": "Počet gólov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "XTH_GOAL",
+              "name": "Kto dá v zápase",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_THIRD_GOALS",
+              "name": "Počet gólov v tretine",
+              "enabled": false,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_THIRD",
+              "name": "Výsledok tretiny",
+              "enabled": false,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        }
+      ],
+      "sportCompetitions": [
+        {
+          "sportId": -2,
+          "competitionId": 158611,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8713940,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    },
+    {
+      "id": 43,
+      "matchesTotalCount": 56,
+      "eventGroupSelectors": [
+        {
+          "defaultChoice": "WINNER_3W_2W_2W_2U",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_2U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "WINNER_2W_SET",
+              "name": "Víťaz setu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_GAME",
+              "name": "Víťaz gamu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GAMS",
+              "name": "Počet gamov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_SET_GAMS",
+              "name": "Počet gamov v sete",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "WINNER_2W_SET",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_2U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "WINNER_2W_SET",
+              "name": "Víťaz setu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_GAME",
+              "name": "Víťaz gamu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GAMS",
+              "name": "Počet gamov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_SET_GAMS",
+              "name": "Počet gamov v sete",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "WINNER_GAME",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_2U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "WINNER_2W_SET",
+              "name": "Víťaz setu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_GAME",
+              "name": "Víťaz gamu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GAMS",
+              "name": "Počet gamov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_SET_GAMS",
+              "name": "Počet gamov v sete",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        }
+      ],
+      "sportCompetitions": [
+        {
+          "sportId": -7,
+          "competitionId": 4054,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8733213,
+              "inMySelection": false
+            },
+            {
+              "id": 8735637,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -4,
+          "competitionId": 158471,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8736661,
+              "inMySelection": false
+            },
+            {
+              "id": 8736515,
+              "inMySelection": false
+            },
+            {
+              "id": 8735971,
+              "inMySelection": false
+            },
+            {
+              "id": 8735944,
+              "inMySelection": false
+            },
+            {
+              "id": 8735572,
+              "inMySelection": false
+            },
+            {
+              "id": 8736258,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -4,
+          "competitionId": 158492,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8735553,
+              "inMySelection": false
+            },
+            {
+              "id": 8732028,
+              "inMySelection": false
+            },
+            {
+              "id": 8735462,
+              "inMySelection": false
+            },
+            {
+              "id": 8736523,
+              "inMySelection": false
+            },
+            {
+              "id": 8735593,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -4,
+          "competitionId": 148427,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8736887,
+              "inMySelection": false
+            },
+            {
+              "id": 8732802,
+              "inMySelection": false
+            },
+            {
+              "id": 8735727,
+              "inMySelection": false
+            },
+            {
+              "id": 8736747,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -4,
+          "competitionId": 158494,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8735669,
+              "inMySelection": false
+            },
+            {
+              "id": 8736464,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -4,
+          "competitionId": 129994,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8736861,
+              "inMySelection": false
+            },
+            {
+              "id": 8733852,
+              "inMySelection": false
+            },
+            {
+              "id": 8736312,
+              "inMySelection": false
+            },
+            {
+              "id": 8735969,
+              "inMySelection": false
+            },
+            {
+              "id": 8737443,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -4,
+          "competitionId": 158489,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8737427,
+              "inMySelection": false
+            },
+            {
+              "id": 8736862,
+              "inMySelection": false
+            },
+            {
+              "id": 8736526,
+              "inMySelection": false
+            },
+            {
+              "id": 8737091,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -7,
+          "competitionId": 134938,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8736463,
+              "inMySelection": false
+            },
+            {
+              "id": 8735724,
+              "inMySelection": false
+            },
+            {
+              "id": 8736721,
+              "inMySelection": false
+            },
+            {
+              "id": 8736529,
+              "inMySelection": false
+            },
+            {
+              "id": 8736491,
+              "inMySelection": false
+            },
+            {
+              "id": 8736770,
+              "inMySelection": false
+            },
+            {
+              "id": 8736720,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -7,
+          "competitionId": 158479,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8735372,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -7,
+          "competitionId": 128683,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8736531,
+              "inMySelection": false
+            },
+            {
+              "id": 8736722,
+              "inMySelection": false
+            },
+            {
+              "id": 8736528,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -7,
+          "competitionId": 158483,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8737584,
+              "inMySelection": false
+            },
+            {
+              "id": 8736781,
+              "inMySelection": false
+            },
+            {
+              "id": 8737566,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -4,
+          "competitionId": 123347,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8733861,
+              "inMySelection": false
+            },
+            {
+              "id": 8733862,
+              "inMySelection": false
+            },
+            {
+              "id": 8733988,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -4,
+          "competitionId": 110046,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8739126,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -5,
+          "competitionId": 76451,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8735981,
+              "inMySelection": false
+            },
+            {
+              "id": 8735985,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -5,
+          "competitionId": 158499,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8738367,
+              "inMySelection": false
+            },
+            {
+              "id": 8738366,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -8,
+          "competitionId": 148584,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8737520,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -8,
+          "competitionId": 158485,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8731957,
+              "inMySelection": false
+            },
+            {
+              "id": 8731779,
+              "inMySelection": false
+            },
+            {
+              "id": 8735972,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -8,
+          "competitionId": 158509,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8738369,
+              "inMySelection": false
+            },
+            {
+              "id": 8738380,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "matchesTotalCount": 2,
+      "eventGroupSelectors": [
+        {
+          "defaultChoice": "WINNER_3W_2W_2W_3U",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS",
+              "name": "Počet bodov vrátane predĺženia",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_QUARTER_POINTS",
+              "name": "Počet bodov v štvrtine",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME",
+              "name": "Handicap vrátane predĺženia",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "WINNER_QUARTER",
+              "name": "Výsledok štvrtiny",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_HALFTIME_POINTS",
+              "name": "Počet bodov v poločase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_HALFTIME",
+              "name": "Výsledok polčasu",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS",
+              "name": "Počet bodov vrátane predĺženia",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_QUARTER_POINTS",
+              "name": "Počet bodov v štvrtine",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME",
+              "name": "Handicap vrátane predĺženia",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "WINNER_QUARTER",
+              "name": "Výsledok štvrtiny",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_HALFTIME_POINTS",
+              "name": "Počet bodov v poločase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_HALFTIME",
+              "name": "Výsledok polčasu",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "ASIAN_TOTAL_QUARTER_POINTS",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_3U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS",
+              "name": "Počet bodov vrátane predĺženia",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_QUARTER_POINTS",
+              "name": "Počet bodov v štvrtine",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME",
+              "name": "Handicap vrátane predĺženia",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            },
+            {
+              "eventGroupId": "WINNER_QUARTER",
+              "name": "Výsledok štvrtiny",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "ASIAN_TOTAL_HALFTIME_POINTS",
+              "name": "Počet bodov v poločase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            },
+            {
+              "eventGroupId": "WINNER_HALFTIME",
+              "name": "Výsledok polčasu",
+              "enabled": true,
+              "expectedOppCount": 3,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        }
+      ],
+      "sportCompetitions": [
+        {
+          "sportId": -11,
+          "competitionId": 67347,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8463369,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": -12,
+          "competitionId": 67723,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8488839,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "matchesTotalCount": 18,
+      "eventGroupSelectors": [
+        {
+          "defaultChoice": "WINNER_3W_2W_2W_2U",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_2U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            }
+          ]
+        },
+        {
+          "defaultChoice": "WINNER_2W_SET",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_2W_SET",
+              "name": "Víťaz setu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "ASIAN_TOTAL_SET_POINTS",
+          "choices": [
+            {
+              "eventGroupId": "ASIAN_TOTAL_SET_POINTS",
+              "name": "Počet bodov v sete",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        }
+      ],
+      "sportCompetitions": [
+        {
+          "sportId": 270,
+          "competitionId": 88111,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8733746,
+              "inMySelection": false
+            },
+            {
+              "id": 8733747,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 270,
+          "competitionId": 67345,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8732659,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 270,
+          "competitionId": 96463,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8735801,
+              "inMySelection": false
+            },
+            {
+              "id": 8735797,
+              "inMySelection": false
+            },
+            {
+              "id": 8735798,
+              "inMySelection": false
+            },
+            {
+              "id": 8735799,
+              "inMySelection": false
+            },
+            {
+              "id": 8735800,
+              "inMySelection": false
+            },
+            {
+              "id": 8735856,
+              "inMySelection": false
+            },
+            {
+              "id": 8735858,
+              "inMySelection": false
+            },
+            {
+              "id": 8735857,
+              "inMySelection": false
+            },
+            {
+              "id": 8735859,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 270,
+          "competitionId": 88056,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8737763,
+              "inMySelection": false
+            },
+            {
+              "id": 8737871,
+              "inMySelection": false
+            },
+            {
+              "id": 8737665,
+              "inMySelection": false
+            },
+            {
+              "id": 8737966,
+              "inMySelection": false
+            },
+            {
+              "id": 8738037,
+              "inMySelection": false
+            },
+            {
+              "id": 8737895,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    },
+    {
+      "id": 188,
+      "matchesTotalCount": 28,
+      "eventGroupSelectors": [],
+      "sportCompetitions": [
+        {
+          "sportId": 28,
+          "competitionId": 124147,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_2U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_2U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "WINNER_2W_MAP",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_2W_MAP",
+                  "name": "Víťaz mapy",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_MAP_KILLS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_MAP_KILLS",
+                  "name": "Počet killov",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8736357,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 29,
+          "competitionId": 124106,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_2U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_2U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "WINNER_2W_MAP",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_2W_MAP",
+                  "name": "Víťaz mapy",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            },
+            {
+              "defaultChoice": "TOTAL_ROUNDS_MAP_ROUNDS",
+              "choices": [
+                {
+                  "eventGroupId": "TOTAL_ROUNDS_MAP_ROUNDS",
+                  "name": "Počet kôl v mape",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8739481,
+              "inMySelection": false
+            },
+            {
+              "id": 8739523,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 4471,
+          "competitionId": 154917,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_3U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_3U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS",
+                  "name": "Počet bodov vrátane predĺženia",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_QUARTER_POINTS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_QUARTER_POINTS",
+                  "name": "Počet bodov v štvrtine",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8739181,
+              "inMySelection": false
+            },
+            {
+              "id": 8739180,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 4391,
+          "competitionId": 90642,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_3U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_3U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+                  "name": "Počet gólov v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "XTH_GOAL",
+              "choices": [
+                {
+                  "eventGroupId": "XTH_GOAL",
+                  "name": "Kto dá v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 3,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8736574,
+              "inMySelection": false
+            },
+            {
+              "id": 8736587,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 4271,
+          "competitionId": 147433,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_3U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_3U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+                  "name": "Počet gólov v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "XTH_GOAL",
+              "choices": [
+                {
+                  "eventGroupId": "XTH_GOAL",
+                  "name": "Kto dá v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 3,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8739419,
+              "inMySelection": false
+            },
+            {
+              "id": 8739437,
+              "inMySelection": false
+            },
+            {
+              "id": 8739354,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 4271,
+          "competitionId": 153399,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_3U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_3U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+                  "name": "Počet gólov v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "XTH_GOAL",
+              "choices": [
+                {
+                  "eventGroupId": "XTH_GOAL",
+                  "name": "Kto dá v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 3,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8739447,
+              "inMySelection": false
+            },
+            {
+              "id": 8739448,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 4271,
+          "competitionId": 124086,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_3U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_3U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+                  "name": "Počet gólov v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "XTH_GOAL",
+              "choices": [
+                {
+                  "eventGroupId": "XTH_GOAL",
+                  "name": "Kto dá v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 3,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8737190,
+              "inMySelection": false
+            },
+            {
+              "id": 8737187,
+              "inMySelection": false
+            },
+            {
+              "id": 8737263,
+              "inMySelection": false
+            },
+            {
+              "id": 8737256,
+              "inMySelection": false
+            },
+            {
+              "id": 8737173,
+              "inMySelection": false
+            },
+            {
+              "id": 8737176,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 4271,
+          "competitionId": 127386,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_3U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_3U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+                  "name": "Počet gólov v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "XTH_GOAL",
+              "choices": [
+                {
+                  "eventGroupId": "XTH_GOAL",
+                  "name": "Kto dá v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 3,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8736401,
+              "inMySelection": false
+            },
+            {
+              "id": 8736405,
+              "inMySelection": false
+            },
+            {
+              "id": 8736412,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 4271,
+          "competitionId": 124067,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_3U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_3U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_GOALS",
+                  "name": "Počet gólov v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "XTH_GOAL",
+              "choices": [
+                {
+                  "eventGroupId": "XTH_GOAL",
+                  "name": "Kto dá v zápase",
+                  "enabled": true,
+                  "expectedOppCount": 3,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8737115,
+              "inMySelection": false
+            },
+            {
+              "id": 8737107,
+              "inMySelection": false
+            },
+            {
+              "id": 8737101,
+              "inMySelection": false
+            },
+            {
+              "id": 8737099,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 4471,
+          "competitionId": 107106,
+          "eventGroupSelectors": [
+            {
+              "defaultChoice": "WINNER_3W_2W_2W_3U",
+              "choices": [
+                {
+                  "eventGroupId": "WINNER_3W_2W_2W_3U",
+                  "name": "Zápas",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS",
+                  "name": "Počet bodov vrátane predĺženia",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": false
+                }
+              ]
+            },
+            {
+              "defaultChoice": "ASIAN_TOTAL_QUARTER_POINTS",
+              "choices": [
+                {
+                  "eventGroupId": "ASIAN_TOTAL_QUARTER_POINTS",
+                  "name": "Počet bodov v štvrtine",
+                  "enabled": true,
+                  "expectedOppCount": 2,
+                  "race": false,
+                  "hasLabel": true
+                }
+              ]
+            }
+          ],
+          "offerMatches": [
+            {
+              "id": 8736647,
+              "inMySelection": false
+            },
+            {
+              "id": 8736701,
+              "inMySelection": false
+            },
+            {
+              "id": 8736696,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    }
+  ],
+  "other": [
+    {
+      "id": 88,
+      "matchesTotalCount": 4,
+      "eventGroupSelectors": [
+        {
+          "defaultChoice": "WINNER_3W_2W_2W_2U",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_2U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            }
+          ]
+        },
+        {
+          "defaultChoice": "WINNER_2W_SET",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_2W_SET",
+              "name": "Víťaz setu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        },
+        {
+          "defaultChoice": "ASIAN_TOTAL_SET_POINTS",
+          "choices": [
+            {
+              "eventGroupId": "ASIAN_TOTAL_SET_POINTS",
+              "name": "Počet bodov v sete",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        }
+      ],
+      "sportCompetitions": [
+        {
+          "sportId": 1911,
+          "competitionId": 66168,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8736276,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 1912,
+          "competitionId": 66169,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8735398,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        },
+        {
+          "sportId": 1914,
+          "competitionId": 66171,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8737213,
+              "inMySelection": false
+            },
+            {
+              "id": 8737217,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "matchesTotalCount": 1,
+      "eventGroupSelectors": [
+        {
+          "defaultChoice": "WINNER_RACE",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_RACE",
+              "name": "Víťaz",
+              "enabled": true,
+              "expectedOppCount": 9,
+              "race": true,
+              "hasLabel": false
+            }
+          ]
+        }
+      ],
+      "sportCompetitions": [
+        {
+          "sportId": -30,
+          "competitionId": 63180,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 7690110,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    },
+    {
+      "id": 58,
+      "matchesTotalCount": 1,
+      "eventGroupSelectors": [],
+      "sportCompetitions": [],
+      "external": true
+    },
+    {
+      "id": 37,
+      "matchesTotalCount": 1,
+      "eventGroupSelectors": [
+        {
+          "defaultChoice": "WINNER_3W_2W_2W_2U",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_3W_2W_2W_2U",
+              "name": "Zápas",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            }
+          ]
+        },
+        {
+          "defaultChoice": "ASIAN_TOTAL_WHOLE_MATCH_FRAMES",
+          "choices": [
+            {
+              "eventGroupId": "ASIAN_TOTAL_WHOLE_MATCH_FRAMES",
+              "name": "Počet framov v zápase",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": false
+            }
+          ]
+        },
+        {
+          "defaultChoice": "WINNER_2W_FRAME",
+          "choices": [
+            {
+              "eventGroupId": "WINNER_2W_FRAME",
+              "name": "Víťaz framu",
+              "enabled": true,
+              "expectedOppCount": 2,
+              "race": false,
+              "hasLabel": true
+            }
+          ]
+        }
+      ],
+      "sportCompetitions": [
+        {
+          "sportId": -31,
+          "competitionId": 57292,
+          "eventGroupSelectors": [],
+          "offerMatches": [
+            {
+              "id": 8736226,
+              "inMySelection": false
+            }
+          ],
+          "inMySelection": false
+        }
+      ]
+    }
+  ],
+  "filterStats": {
+    "tracker": 29,
+    "audioStream": 0,
+    "videoStream": 69,
+    "tipbankContest": 0,
+    "voiceChannel": 0,
+    "highlight": 0
+  },
+  "section": "IN_PLAY"
+}

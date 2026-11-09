@@ -1,0 +1,3490 @@
+{
+  "matches": [
+    {
+      "id": 8485649,
+      "nameFull": "AC Milan - Ferencvárosi",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-ac-milan-ferencvarosi/8485649",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "tvStation": "Sport2",
+      "participantHome": "AC Milan",
+      "participantVisiting": "Ferencvárosi",
+      "countEventTables": 97,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753812723,
+              "eventId": 2290468798,
+              "label": "1",
+              "type": "1",
+              "odd": 1.32,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 99,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753812728,
+              "eventId": 2290468799,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.07,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753812724,
+              "eventId": 2290468798,
+              "label": "0",
+              "type": "x",
+              "odd": 5.42,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753812727,
+              "eventId": 2290468799,
+              "label": "02",
+              "type": "x2",
+              "odd": 3.53,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753812725,
+              "eventId": 2290468798,
+              "label": "2",
+              "type": "2",
+              "odd": 9.47,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3585,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8479413,
+      "nameFull": "Sparta Praha - Bournemouth",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-sparta-praha-bournemouth/8479413",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "tvStation": "Nova Sport 5",
+      "participantHome": "Sparta Praha",
+      "participantVisiting": "Bournemouth",
+      "countEventTables": 102,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2699898492,
+              "eventId": 2269275323,
+              "label": "1",
+              "type": "1",
+              "odd": 7.18,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2699898497,
+              "eventId": 2269275324,
+              "label": "10",
+              "type": "1x",
+              "odd": 3.04,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2699898494,
+              "eventId": 2269275323,
+              "label": "0",
+              "type": "x",
+              "odd": 5.09,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2699898496,
+              "eventId": 2269275324,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.11,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2699898493,
+              "eventId": 2269275323,
+              "label": "2",
+              "type": "2",
+              "odd": 1.41,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 98,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 762,
+      "tracker": true,
+      "inLive": true,
+      "streamType": "AUDIO",
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i471",
+            "type": "I_ICON",
+            "description": "Rádio"
+          },
+          "type": "AUDIO_STREAM",
+          "accessibilityText": "Strým"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8713959,
+      "nameFull": "Lotyšsko - Slovensko",
+      "competitionId": 50869,
+      "competitionAnnualId": 271878,
+      "competition": "Priateľské zápasy",
+      "sportId": -2,
+      "shownSport": false,
+      "sport": "Hokej - muži",
+      "superSportId": 23,
+      "superSport": "Hokej",
+      "url": "/kurzy/zapas/hokej-lotyssko-slovensko/8713959",
+      "dateClosed": "2026-11-05T16:15:00.000+01:00",
+      "tvStation": "JOJ Šport",
+      "specification": "Turnaj Nemecko",
+      "participantHome": "Lotyšsko",
+      "participantVisiting": "Slovensko",
+      "countEventTables": 54,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2764976619,
+              "eventId": 2294913045,
+              "label": "1",
+              "type": "1",
+              "odd": 3.34,
+              "bettingEnabled": true,
+              "percentByAmount": 10,
+              "dateClosed": "2026-11-05T16:15:00.000+01:00"
+            },
+            {
+              "id": 2764976621,
+              "eventId": 2294913046,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.89,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T16:15:00.000+01:00"
+            },
+            {
+              "id": 2764976617,
+              "eventId": 2294913045,
+              "label": "0",
+              "type": "x",
+              "odd": 4.22,
+              "bettingEnabled": true,
+              "percentByAmount": 7,
+              "dateClosed": "2026-11-05T16:15:00.000+01:00"
+            },
+            {
+              "id": 2764976622,
+              "eventId": 2294913046,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.33,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T16:15:00.000+01:00"
+            },
+            {
+              "id": 2764976618,
+              "eventId": 2294913045,
+              "label": "2",
+              "type": "2",
+              "odd": 1.91,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 83,
+              "dateClosed": "2026-11-05T16:15:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 2001,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8736340,
+      "nameFull": "Shelton Ben - Rinderknech Arthur",
+      "competitionId": 4693,
+      "competitionAnnualId": 271869,
+      "competition": "ATP Paríž - tvrdý p.",
+      "sportId": -4,
+      "shownSport": false,
+      "sport": "Tenis - muži dvojhra",
+      "superSportId": 43,
+      "superSport": "Tenis",
+      "url": "/live/zapas/tenis-shelton-ben-rinderknech-arthur/8736340",
+      "dateClosed": "2026-11-05T13:05:00.000+01:00",
+      "specification": "OF",
+      "detail": "",
+      "participantHome": "Shelton Ben",
+      "participantVisiting": "Rinderknech Arthur",
+      "countEventTables": 16,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2767338118,
+              "eventId": 2295850522,
+              "label": "1",
+              "type": "1",
+              "odd": 1.42,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 92,
+              "dateClosed": "2026-11-05T13:05:00.000+01:00"
+            },
+            {
+              "id": 2767338117,
+              "eventId": 2295850522,
+              "label": "2",
+              "type": "2",
+              "odd": 2.71,
+              "bettingEnabled": true,
+              "percentByAmount": 8,
+              "dateClosed": "2026-11-05T13:05:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "tracker": true,
+      "inLive": true,
+      "streamType": "VIDEO",
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": true,
+      "liveScore": {
+        "scoreOffer": "1:1",
+        "statusOffer": "3.set - 3:6, 6:4, 5:5 (*40:30)",
+        "timelineScore": "IN_PLAY",
+        "liveMatchUrl": "/live/zapas/tenis-shelton-ben-rinderknech-arthur/8736340"
+      },
+      "matchOfferType": "LIVE",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i220",
+            "type": "I_ICON",
+            "description": "Stream"
+          },
+          "type": "VIDEO_STREAM",
+          "accessibilityText": "Strým"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485653,
+      "nameFull": "Crystal Palace - Hoffenheim",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-crystal-palace-hoffenheim/8485653",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "Crystal Palace",
+      "participantVisiting": "Hoffenheim",
+      "countEventTables": 97,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753817385,
+              "eventId": 2290470707,
+              "label": "1",
+              "type": "1",
+              "odd": 1.8,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 91,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753817386,
+              "eventId": 2290470708,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.27,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753817384,
+              "eventId": 2290470707,
+              "label": "0",
+              "type": "x",
+              "odd": 4.22,
+              "bettingEnabled": true,
+              "percentByAmount": 6,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753817388,
+              "eventId": 2290470708,
+              "label": "02",
+              "type": "x2",
+              "odd": 2.08,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753817383,
+              "eventId": 2290470707,
+              "label": "2",
+              "type": "2",
+              "odd": 3.98,
+              "bettingEnabled": true,
+              "percentByAmount": 3,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3589,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485650,
+      "nameFull": "Real Sociedad - Lyon",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-real-sociedad-lyon/8485650",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "Real Sociedad",
+      "participantVisiting": "Lyon",
+      "countEventTables": 92,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753814511,
+              "eventId": 2290469493,
+              "label": "1",
+              "type": "1",
+              "odd": 1.6,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 86,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753814513,
+              "eventId": 2290469494,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.2,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753814510,
+              "eventId": 2290469493,
+              "label": "0",
+              "type": "x",
+              "odd": 4.55,
+              "bettingEnabled": true,
+              "percentByAmount": 8,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753814512,
+              "eventId": 2290469494,
+              "label": "02",
+              "type": "x2",
+              "odd": 2.42,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753814509,
+              "eventId": 2290469493,
+              "label": "2",
+              "type": "2",
+              "odd": 5.01,
+              "bettingEnabled": true,
+              "percentByAmount": 6,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3586,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485652,
+      "nameFull": "Anderlecht - Salzburg",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-anderlecht-salzburg/8485652",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "Anderlecht",
+      "participantVisiting": "Salzburg",
+      "countEventTables": 92,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753816049,
+              "eventId": 2290470112,
+              "label": "1",
+              "type": "1",
+              "odd": 2.01,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 69,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753816054,
+              "eventId": 2290470113,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.35,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753816051,
+              "eventId": 2290470112,
+              "label": "0",
+              "type": "x",
+              "odd": 4.01,
+              "bettingEnabled": true,
+              "percentByAmount": 18,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753816053,
+              "eventId": 2290470113,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.86,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753816050,
+              "eventId": 2290470112,
+              "label": "2",
+              "type": "2",
+              "odd": 3.36,
+              "bettingEnabled": true,
+              "percentByAmount": 13,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3588,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485658,
+      "nameFull": "Alkmaar - Juventus Torino",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-alkmaar-juventus-torino/8485658",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Alkmaar",
+      "participantVisiting": "Juventus Torino",
+      "countEventTables": 91,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753821598,
+              "eventId": 2290472406,
+              "label": "1",
+              "type": "1",
+              "odd": 3.95,
+              "bettingEnabled": true,
+              "percentByAmount": 2,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753821601,
+              "eventId": 2290472407,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.95,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753821597,
+              "eventId": 2290472406,
+              "label": "0",
+              "type": "x",
+              "odd": 3.76,
+              "bettingEnabled": true,
+              "percentByAmount": 7,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753821602,
+              "eventId": 2290472407,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.28,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753821599,
+              "eventId": 2290472406,
+              "label": "2",
+              "type": "2",
+              "odd": 1.91,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 91,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3594,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485656,
+      "nameFull": "Leverkusen - Marseille",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-leverkusen-marseille/8485656",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "tvStation": "Sport2",
+      "participantHome": "Leverkusen",
+      "participantVisiting": "Marseille",
+      "countEventTables": 97,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753820110,
+              "eventId": 2290471857,
+              "label": "1",
+              "type": "1",
+              "odd": 1.3,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 99,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753820112,
+              "eventId": 2290471858,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.09,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753820109,
+              "eventId": 2290471857,
+              "label": "0",
+              "type": "x",
+              "odd": 6.16,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753820111,
+              "eventId": 2290471858,
+              "label": "02",
+              "type": "x2",
+              "odd": 3.66,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753820108,
+              "eventId": 2290471857,
+              "label": "2",
+              "type": "2",
+              "odd": 8.58,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3592,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8659253,
+      "nameFull": "Mohun Bagan SG - Odisha FC",
+      "competitionId": 51848,
+      "competitionAnnualId": 266159,
+      "competition": "1. indická liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/live/zapas/futbal-mohun-bagan-sg-odisha-fc/8659253",
+      "dateClosed": "2026-11-05T15:00:00.000+01:00",
+      "participantHome": "Mohun Bagan SG",
+      "participantVisiting": "Odisha FC",
+      "countEventTables": 51,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2767103064,
+              "eventId": 2295759906,
+              "label": "1",
+              "type": "1",
+              "odd": 1.33,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 98,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767103068,
+              "eventId": 2295759907,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.07,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767103066,
+              "eventId": 2295759906,
+              "label": "0",
+              "type": "x",
+              "odd": 4.8,
+              "bettingEnabled": true,
+              "percentByAmount": 2,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767103069,
+              "eventId": 2295759907,
+              "label": "02",
+              "type": "x2",
+              "odd": 2.94,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767103065,
+              "eventId": 2295759906,
+              "label": "2",
+              "type": "2",
+              "odd": 7.6,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "tracker": true,
+      "inLive": true,
+      "streamType": "VIDEO",
+      "analyzes": false,
+      "inMySelection": false,
+      "connectToLiveScore": true,
+      "liveScore": {
+        "scoreOffer": "",
+        "statusOffer": "Za okamih",
+        "timelineScore": "BEFORE_PLAYING",
+        "liveMatchUrl": "/live/zapas/futbal-mohun-bagan-sg-odisha-fc/8659253"
+      },
+      "matchOfferType": "LIVE",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i220",
+            "type": "I_ICON",
+            "description": "Stream"
+          },
+          "type": "VIDEO_STREAM",
+          "accessibilityText": "Strým"
+        }
+      ]
+    },
+    {
+      "id": 8485661,
+      "nameFull": "Sunderland - Dinamo Zagreb",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-sunderland-dinamo-zagreb/8485661",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Sunderland",
+      "participantVisiting": "Dinamo Zagreb",
+      "countEventTables": 97,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753824368,
+              "eventId": 2290473586,
+              "label": "1",
+              "type": "1",
+              "odd": 1.42,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 98,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753824373,
+              "eventId": 2290473587,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.11,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753824369,
+              "eventId": 2290473586,
+              "label": "0",
+              "type": "x",
+              "odd": 4.95,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753824372,
+              "eventId": 2290473587,
+              "label": "02",
+              "type": "x2",
+              "odd": 2.98,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753824370,
+              "eventId": 2290473586,
+              "label": "2",
+              "type": "2",
+              "odd": 7.09,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3597,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8698725,
+      "nameFull": "Bhután - Bangladéš",
+      "competitionId": 158448,
+      "competitionAnnualId": 271691,
+      "competition": "SAFF Championship Bangladéš",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/live/zapas/futbal-bhutan-banglades/8698725",
+      "dateClosed": "2026-11-05T15:00:00.000+01:00",
+      "participantHome": "Bhután",
+      "participantVisiting": "Bangladéš",
+      "countEventTables": 46,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2767388793,
+              "eventId": 2295870234,
+              "label": "1",
+              "type": "1",
+              "odd": 9.0,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767388794,
+              "eventId": 2295870235,
+              "label": "10",
+              "type": "1x",
+              "odd": 3.35,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767388791,
+              "eventId": 2295870234,
+              "label": "0",
+              "type": "x",
+              "odd": 5.2,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767388796,
+              "eventId": 2295870235,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.04,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767388792,
+              "eventId": 2295870234,
+              "label": "2",
+              "type": "2",
+              "odd": 1.26,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 98,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "tracker": true,
+      "inLive": true,
+      "streamType": "VIDEO",
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": true,
+      "liveScore": {
+        "scoreOffer": "",
+        "statusOffer": "Za okamih",
+        "timelineScore": "BEFORE_PLAYING",
+        "liveMatchUrl": "/live/zapas/futbal-bhutan-banglades/8698725"
+      },
+      "matchOfferType": "LIVE",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i220",
+            "type": "I_ICON",
+            "description": "Stream"
+          },
+          "type": "VIDEO_STREAM",
+          "accessibilityText": "Strým"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485780,
+      "nameFull": "Midtjylland - Ajax Amsterdam",
+      "competitionId": 92098,
+      "competitionAnnualId": 265729,
+      "competition": "Konferenčná liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-midtjylland-ajax-amsterdam/8485780",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "Midtjylland",
+      "participantVisiting": "Ajax Amsterdam",
+      "countEventTables": 91,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753780841,
+              "eventId": 2290456208,
+              "label": "1",
+              "type": "1",
+              "odd": 2.93,
+              "bettingEnabled": true,
+              "percentByAmount": 5,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753780843,
+              "eventId": 2290456209,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.74,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753780840,
+              "eventId": 2290456208,
+              "label": "0",
+              "type": "x",
+              "odd": 4.12,
+              "bettingEnabled": true,
+              "percentByAmount": 30,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753780844,
+              "eventId": 2290456209,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.44,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753780839,
+              "eventId": 2290456208,
+              "label": "2",
+              "type": "2",
+              "odd": 2.17,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 65,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3718,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485657,
+      "nameFull": "Benfica Lisboa - Lech Poznaň",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-benfica-lisboa-lech-poznan/8485657",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Benfica Lisboa",
+      "participantVisiting": "Lech Poznaň",
+      "countEventTables": 92,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753820850,
+              "eventId": 2290472114,
+              "label": "1",
+              "type": "1",
+              "odd": 1.12,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 100,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753820853,
+              "eventId": 2290472115,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.02,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753820848,
+              "eventId": 2290472114,
+              "label": "0",
+              "type": "x",
+              "odd": 10.1,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753820851,
+              "eventId": 2290472115,
+              "label": "02",
+              "type": "x2",
+              "odd": 6.51,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753820849,
+              "eventId": 2290472114,
+              "label": "2",
+              "type": "2",
+              "odd": 19.3,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3593,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485788,
+      "nameFull": "Monaco - Nordsjaelland",
+      "competitionId": 92098,
+      "competitionAnnualId": 265729,
+      "competition": "Konferenčná liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-monaco-nordsjaelland/8485788",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Monaco",
+      "participantVisiting": "Nordsjaelland",
+      "countEventTables": 68,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753788156,
+              "eventId": 2290459124,
+              "label": "1",
+              "type": "1",
+              "odd": 1.47,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 100,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753788160,
+              "eventId": 2290459125,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.14,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753788157,
+              "eventId": 2290459124,
+              "label": "0",
+              "type": "x",
+              "odd": 4.96,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753788159,
+              "eventId": 2290459125,
+              "label": "02",
+              "type": "x2",
+              "odd": 2.8,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753788155,
+              "eventId": 2290459124,
+              "label": "2",
+              "type": "2",
+              "odd": 6.11,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3725,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8719259,
+      "nameFull": "Fínsko U20 - Slovensko U20",
+      "competitionId": 11343,
+      "competitionAnnualId": 266979,
+      "competition": "Priateľské zápasy",
+      "sportId": 299,
+      "shownSport": false,
+      "sport": "Hokej - do 20 rokov",
+      "superSportId": 23,
+      "superSport": "Hokej",
+      "url": "/live/zapas/hokej-finsko-u20-slovensko-u20/8719259",
+      "dateClosed": "2026-11-05T15:00:00.000+01:00",
+      "specification": "Turnaj Švédsko",
+      "participantHome": "Fínsko U20",
+      "participantVisiting": "Slovensko U20",
+      "countEventTables": 34,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2767935880,
+              "eventId": 2296090238,
+              "label": "1",
+              "type": "1",
+              "odd": 1.14,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 98,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767935884,
+              "eventId": 2296090239,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.03,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767935882,
+              "eventId": 2296090238,
+              "label": "0",
+              "type": "x",
+              "odd": 7.6,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767935883,
+              "eventId": 2296090239,
+              "label": "02",
+              "type": "x2",
+              "odd": 5.15,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            },
+            {
+              "id": 2767935881,
+              "eventId": 2296090238,
+              "label": "2",
+              "type": "2",
+              "odd": 11.0,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T15:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": true,
+      "liveScore": {
+        "scoreOffer": "",
+        "statusOffer": "Za okamih",
+        "timelineScore": "BEFORE_PLAYING",
+        "liveMatchUrl": "/live/zapas/hokej-finsko-u20-slovensko-u20/8719259"
+      },
+      "matchOfferType": "LIVE",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485659,
+      "nameFull": "Celtic Glasgow - Besiktas",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-celtic-glasgow-besiktas/8485659",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Celtic Glasgow",
+      "participantVisiting": "Besiktas",
+      "countEventTables": 97,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753822271,
+              "eventId": 2290472705,
+              "label": "1",
+              "type": "1",
+              "odd": 2.95,
+              "bettingEnabled": true,
+              "percentByAmount": 12,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753822274,
+              "eventId": 2290472706,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.72,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753822272,
+              "eventId": 2290472705,
+              "label": "0",
+              "type": "x",
+              "odd": 4.01,
+              "bettingEnabled": true,
+              "percentByAmount": 22,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753822275,
+              "eventId": 2290472706,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.43,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753822273,
+              "eventId": 2290472705,
+              "label": "2",
+              "type": "2",
+              "odd": 2.19,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 66,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3595,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485784,
+      "nameFull": "Trabzonspor - Freiburg",
+      "competitionId": 92098,
+      "competitionAnnualId": 265729,
+      "competition": "Konferenčná liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-trabzonspor-freiburg/8485784",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "Trabzonspor",
+      "participantVisiting": "Freiburg",
+      "countEventTables": 90,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753783463,
+              "eventId": 2290457199,
+              "label": "1",
+              "type": "1",
+              "odd": 2.49,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 58,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753783465,
+              "eventId": 2290457200,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.51,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753783464,
+              "eventId": 2290457199,
+              "label": "0",
+              "type": "x",
+              "odd": 3.71,
+              "bettingEnabled": true,
+              "percentByAmount": 30,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753783467,
+              "eventId": 2290457200,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.57,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753783462,
+              "eventId": 2290457199,
+              "label": "2",
+              "type": "2",
+              "odd": 2.67,
+              "bettingEnabled": true,
+              "percentByAmount": 12,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3721,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8479414,
+      "nameFull": "Lilleström - Viktoria Plzeň",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-lillestrom-viktoria-plzen/8479414",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "tvStation": "Sport1",
+      "participantHome": "Lilleström",
+      "participantVisiting": "Viktoria Plzeň",
+      "countEventTables": 102,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2699898966,
+              "eventId": 2269275487,
+              "label": "1",
+              "type": "1",
+              "odd": 2.97,
+              "bettingEnabled": true,
+              "percentByAmount": 21,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2699898967,
+              "eventId": 2269275488,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.71,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2699898964,
+              "eventId": 2269275487,
+              "label": "0",
+              "type": "x",
+              "odd": 3.9,
+              "bettingEnabled": true,
+              "percentByAmount": 16,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2699898968,
+              "eventId": 2269275488,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.43,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2699898965,
+              "eventId": 2269275487,
+              "label": "2",
+              "type": "2",
+              "odd": 2.21,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 63,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 763,
+      "tracker": true,
+      "inLive": true,
+      "streamType": "AUDIO",
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i471",
+            "type": "I_ICON",
+            "description": "Rádio"
+          },
+          "type": "AUDIO_STREAM",
+          "accessibilityText": "Strým"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8713960,
+      "nameFull": "Nemecko - Rakúsko",
+      "competitionId": 50869,
+      "competitionAnnualId": 271878,
+      "competition": "Priateľské zápasy",
+      "sportId": -2,
+      "shownSport": false,
+      "sport": "Hokej - muži",
+      "superSportId": 23,
+      "superSport": "Hokej",
+      "url": "/kurzy/zapas/hokej-nemecko-rakusko/8713960",
+      "dateClosed": "2026-11-05T19:45:00.000+01:00",
+      "specification": "Turnaj Nemecko",
+      "participantHome": "Nemecko",
+      "participantVisiting": "Rakúsko",
+      "countEventTables": 54,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2766797355,
+              "eventId": 2295637120,
+              "label": "1",
+              "type": "1",
+              "odd": 1.44,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 99,
+              "dateClosed": "2026-11-05T19:45:00.000+01:00"
+            },
+            {
+              "id": 2766797357,
+              "eventId": 2295637121,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.11,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T19:45:00.000+01:00"
+            },
+            {
+              "id": 2766797354,
+              "eventId": 2295637120,
+              "label": "0",
+              "type": "x",
+              "odd": 5.02,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T19:45:00.000+01:00"
+            },
+            {
+              "id": 2766797358,
+              "eventId": 2295637121,
+              "label": "02",
+              "type": "x2",
+              "odd": 2.53,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T19:45:00.000+01:00"
+            },
+            {
+              "id": 2766797353,
+              "eventId": 2295637120,
+              "label": "2",
+              "type": "2",
+              "odd": 5.32,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T19:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 2810,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485655,
+      "nameFull": "Levski Sofia - Bialystok",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-levski-sofia-bialystok/8485655",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "Levski Sofia",
+      "participantVisiting": "Bialystok",
+      "countEventTables": 97,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753818505,
+              "eventId": 2290471181,
+              "label": "1",
+              "type": "1",
+              "odd": 2.03,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 82,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753818509,
+              "eventId": 2290471182,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.28,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753818506,
+              "eventId": 2290471181,
+              "label": "0",
+              "type": "x",
+              "odd": 3.36,
+              "bettingEnabled": true,
+              "percentByAmount": 16,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753818508,
+              "eventId": 2290471182,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.84,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753818507,
+              "eventId": 2290471181,
+              "label": "2",
+              "type": "2",
+              "odd": 3.94,
+              "bettingEnabled": true,
+              "percentByAmount": 2,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3591,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485660,
+      "nameFull": "Sturm Graz - Celje",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-sturm-graz-celje/8485660",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Sturm Graz",
+      "participantVisiting": "Celje",
+      "countEventTables": 97,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753823115,
+              "eventId": 2290473046,
+              "label": "1",
+              "type": "1",
+              "odd": 1.51,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 98,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753823118,
+              "eventId": 2290473047,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.15,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753823117,
+              "eventId": 2290473046,
+              "label": "0",
+              "type": "x",
+              "odd": 4.71,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753823120,
+              "eventId": 2290473047,
+              "label": "02",
+              "type": "x2",
+              "odd": 2.67,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753823116,
+              "eventId": 2290473046,
+              "label": "2",
+              "type": "2",
+              "odd": 5.9,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3596,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485662,
+      "nameFull": "Celta Vigo - Union St. Gilloise",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-celta-vigo-union-st-gilloise/8485662",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Celta Vigo",
+      "participantVisiting": "Union St. Gilloise",
+      "countEventTables": 91,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753825088,
+              "eventId": 2290473864,
+              "label": "1",
+              "type": "1",
+              "odd": 2.39,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 57,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753825091,
+              "eventId": 2290473865,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.41,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753825087,
+              "eventId": 2290473864,
+              "label": "0",
+              "type": "x",
+              "odd": 3.34,
+              "bettingEnabled": true,
+              "percentByAmount": 22,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753825092,
+              "eventId": 2290473865,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.62,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753825089,
+              "eventId": 2290473864,
+              "label": "2",
+              "type": "2",
+              "odd": 3.06,
+              "bettingEnabled": true,
+              "percentByAmount": 21,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3598,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485779,
+      "nameFull": "Atalanta Bergamo - Kairat Almaty",
+      "competitionId": 92098,
+      "competitionAnnualId": 265729,
+      "competition": "Konferenčná liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-atalanta-bergamo-kairat-almaty/8485779",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "Atalanta Bergamo",
+      "participantVisiting": "Kairat Almaty",
+      "countEventTables": 68,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753780175,
+              "eventId": 2290455963,
+              "label": "1",
+              "type": "1",
+              "odd": 1.12,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 100,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753780179,
+              "eventId": 2290455964,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.01,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753780177,
+              "eventId": 2290455963,
+              "label": "0",
+              "type": "x",
+              "odd": 9.86,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753780178,
+              "eventId": 2290455964,
+              "label": "02",
+              "type": "x2",
+              "odd": 6.62,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753780176,
+              "eventId": 2290455963,
+              "label": "2",
+              "type": "2",
+              "odd": 21.6,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3717,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8736913,
+      "nameFull": "Musetti Lorenzo - Van Assche Luca",
+      "competitionId": 4693,
+      "competitionAnnualId": 271869,
+      "competition": "ATP Paríž - tvrdý p.",
+      "sportId": -4,
+      "shownSport": false,
+      "sport": "Tenis - muži dvojhra",
+      "superSportId": 43,
+      "superSport": "Tenis",
+      "url": "/kurzy/zapas/tenis-musetti-lorenzo-van-assche-luca/8736913",
+      "dateClosed": "2026-11-05T15:10:00.000+01:00",
+      "specification": "OF",
+      "participantHome": "Musetti Lorenzo",
+      "participantVisiting": "Van Assche Luca",
+      "countEventTables": 23,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2767477094,
+              "eventId": 2295904974,
+              "label": "1",
+              "type": "1",
+              "odd": 1.32,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 99,
+              "dateClosed": "2026-11-05T15:10:00.000+01:00"
+            },
+            {
+              "id": 2767477093,
+              "eventId": 2295904974,
+              "label": "2",
+              "type": "2",
+              "odd": 3.46,
+              "bettingEnabled": true,
+              "percentByAmount": 1,
+              "dateClosed": "2026-11-05T15:10:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 447,
+      "tracker": true,
+      "inLive": true,
+      "streamType": "VIDEO",
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i220",
+            "type": "I_ICON",
+            "description": "Stream"
+          },
+          "type": "VIDEO_STREAM",
+          "accessibilityText": "Strým"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485793,
+      "nameFull": "Twente - Pafos FC",
+      "competitionId": 92098,
+      "competitionAnnualId": 265729,
+      "competition": "Konferenčná liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-twente-pafos-fc/8485793",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Twente",
+      "participantVisiting": "Pafos FC",
+      "countEventTables": 68,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753788604,
+              "eventId": 2290459302,
+              "label": "1",
+              "type": "1",
+              "odd": 1.25,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 100,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753788605,
+              "eventId": 2290459303,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.07,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753788602,
+              "eventId": 2290459302,
+              "label": "0",
+              "type": "x",
+              "odd": 6.92,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753788607,
+              "eventId": 2290459303,
+              "label": "02",
+              "type": "x2",
+              "odd": 4.19,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753788603,
+              "eventId": 2290459302,
+              "label": "2",
+              "type": "2",
+              "odd": 9.8,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3726,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485654,
+      "nameFull": "Nijmegen - Omonia Nicosia",
+      "competitionId": 3210,
+      "competitionAnnualId": 265713,
+      "competition": "Európska liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-nijmegen-omonia-nicosia/8485654",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "Nijmegen",
+      "participantVisiting": "Omonia Nicosia",
+      "countEventTables": 92,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753817831,
+              "eventId": 2290470903,
+              "label": "1",
+              "type": "1",
+              "odd": 1.74,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 90,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753817833,
+              "eventId": 2290470904,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.24,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753817830,
+              "eventId": 2290470903,
+              "label": "0",
+              "type": "x",
+              "odd": 4.15,
+              "bettingEnabled": true,
+              "percentByAmount": 7,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753817834,
+              "eventId": 2290470904,
+              "label": "02",
+              "type": "x2",
+              "odd": 2.16,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753817829,
+              "eventId": 2290470903,
+              "label": "2",
+              "type": "2",
+              "odd": 4.4,
+              "bettingEnabled": true,
+              "percentByAmount": 3,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3590,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485790,
+      "nameFull": "Panathinaikos - CSKA Sofia",
+      "competitionId": 92098,
+      "competitionAnnualId": 265729,
+      "competition": "Konferenčná liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-panathinaikos-cska-sofia/8485790",
+      "dateClosed": "2026-11-05T21:00:00.000+01:00",
+      "participantHome": "Panathinaikos",
+      "participantVisiting": "CSKA Sofia",
+      "countEventTables": 68,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753774216,
+              "eventId": 2290453679,
+              "label": "1",
+              "type": "1",
+              "odd": 1.35,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 100,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753774219,
+              "eventId": 2290453680,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.09,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753774214,
+              "eventId": 2290453679,
+              "label": "0",
+              "type": "x",
+              "odd": 5.37,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753774217,
+              "eventId": 2290453680,
+              "label": "02",
+              "type": "x2",
+              "odd": 3.32,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            },
+            {
+              "id": 2753774215,
+              "eventId": 2290453679,
+              "label": "2",
+              "type": "2",
+              "odd": 8.26,
+              "bettingEnabled": true,
+              "percentByAmount": 0,
+              "dateClosed": "2026-11-05T21:00:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3242,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    },
+    {
+      "id": 8485785,
+      "nameFull": "AGF Aarhus - Braga",
+      "competitionId": 92098,
+      "competitionAnnualId": 265729,
+      "competition": "Konferenčná liga",
+      "sportId": -1,
+      "shownSport": false,
+      "sport": "Futbal - muži",
+      "superSportId": 16,
+      "superSport": "Futbal",
+      "url": "/kurzy/zapas/futbal-agf-aarhus-braga/8485785",
+      "dateClosed": "2026-11-05T18:45:00.000+01:00",
+      "participantHome": "AGF Aarhus",
+      "participantVisiting": "Braga",
+      "countEventTables": 92,
+      "hasStatistics": true,
+      "hasLineup": false,
+      "eventTables": [],
+      "eventTableGroups": [],
+      "oppRows": [
+        {
+          "oppsTab": [
+            {
+              "id": 2753784101,
+              "eventId": 2290457470,
+              "label": "1",
+              "type": "1",
+              "odd": 4.13,
+              "bettingEnabled": true,
+              "percentByAmount": 2,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753784102,
+              "eventId": 2290457471,
+              "label": "10",
+              "type": "1x",
+              "odd": 1.97,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753784100,
+              "eventId": 2290457470,
+              "label": "0",
+              "type": "x",
+              "odd": 3.67,
+              "bettingEnabled": true,
+              "percentByAmount": 8,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753784104,
+              "eventId": 2290457471,
+              "label": "02",
+              "type": "x2",
+              "odd": 1.26,
+              "bettingEnabled": true,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            },
+            {
+              "id": 2753784099,
+              "eventId": 2290457470,
+              "label": "2",
+              "type": "2",
+              "odd": 1.9,
+              "bettingEnabled": true,
+              "mostBet": true,
+              "percentByAmount": 90,
+              "dateClosed": "2026-11-05T18:45:00.000+01:00"
+            }
+          ]
+        }
+      ],
+      "race": false,
+      "number": 3722,
+      "tracker": true,
+      "inLive": true,
+      "analyzes": true,
+      "inMySelection": false,
+      "connectToLiveScore": false,
+      "matchOfferType": "ODD",
+      "icons": [
+        {
+          "icon": {
+            "code": "i212",
+            "type": "I_ICON",
+            "description": "Štatistiky"
+          },
+          "type": "STATISTICS",
+          "accessibilityText": "Štatistiky"
+        },
+        {
+          "icon": {
+            "code": "i102",
+            "type": "I_ICON",
+            "description": "Tracker"
+          },
+          "type": "TRACKER",
+          "accessibilityText": "Trekr"
+        },
+        {
+          "icon": {
+            "code": "i222",
+            "type": "I_ICON",
+            "description": "Analýzy"
+          },
+          "type": "ANALYSES",
+          "accessibilityText": "Analýzy"
+        }
+      ]
+    }
+  ],
+  "carousel": {
+    "items": [
+      {
+        "superBetBuilder": {
+          "superSportId": 16,
+          "matchId": 8485649,
+          "matchName": "AC Milan - Ferencvárosi",
+          "odd": 2.68,
+          "opportunities": [
+            {
+              "id": 2753812723,
+              "name": "AC Milan",
+              "eventId": 2290468798,
+              "eventName": "Výsledok zápasu"
+            },
+            {
+              "id": 2754439087,
+              "name": "Viac ako 2.5",
+              "eventId": 2290721131,
+              "eventName": "Počet gólov v zápase"
+            },
+            {
+              "id": 2766580712,
+              "name": "Viac ako 2.5",
+              "eventId": 2295551106,
+              "eventName": "Počet rohov Ferencvárosi v zápase"
+            }
+          ],
+          "oppNote": {
+            "title": "BetBuilder",
+            "message": "3 príležitosti"
+          },
+          "inspirationsCount": "138 inšpirácií",
+          "dateClosed": "2026-11-05T18:45:00.000+01:00",
+          "competitionName": "Európska liga",
+          "superOdd": 2.81
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2766162106,
+            "eventId": 2295384886,
+            "label": "Česko a Viac ako 4.5",
+            "type": "1o",
+            "odd": 3.62,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-05T18:30:00.000+01:00"
+          },
+          "superOdd": 4.0,
+          "eventName": "Výsledok zápasu a počet gólov v zápase",
+          "matchName": "Česko - Švédsko",
+          "matchId": 8661373,
+          "superSportId": 23,
+          "dateClosed": "2026-11-05T18:30:00.000+01:00",
+          "competitionName": "EHT Fínsko"
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2754442957,
+            "eventId": 2290721488,
+            "label": "AC Milan vyhrá ale dostane gól",
+            "type": "1y",
+            "odd": 2.53,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-05T18:45:00.000+01:00"
+          },
+          "superOdd": 2.73,
+          "eventName": "Výsledok zápasu a góly tímov",
+          "matchName": "AC Milan - Ferencvárosi",
+          "matchId": 8485649,
+          "superSportId": 16,
+          "dateClosed": "2026-11-05T18:45:00.000+01:00",
+          "competitionName": "Európska liga"
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2754443202,
+            "eventId": 2290721529,
+            "label": "Áno",
+            "type": "1",
+            "odd": 3.72,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-05T18:45:00.000+01:00"
+          },
+          "superOdd": 4.12,
+          "eventName": "Každý tím dá v zápase 2 a viac gólov",
+          "matchName": "Anderlecht - Salzburg",
+          "matchId": 8485652,
+          "superSportId": 16,
+          "dateClosed": "2026-11-05T18:45:00.000+01:00",
+          "competitionName": "Európska liga"
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2754448276,
+            "eventId": 2290723448,
+            "label": "Áno",
+            "type": "1",
+            "odd": 4.19,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-05T18:45:00.000+01:00"
+          },
+          "superOdd": 4.67,
+          "eventName": "Každý tím dá v zápase 2 a viac gólov",
+          "matchName": "Real Sociedad - Lyon",
+          "matchId": 8485650,
+          "superSportId": 16,
+          "dateClosed": "2026-11-05T18:45:00.000+01:00",
+          "competitionName": "Európska liga"
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2754451345,
+            "eventId": 2290724628,
+            "label": "Viktoria Plzeň vyhrá ale dostane gól",
+            "type": "2y",
+            "odd": 3.53,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-05T18:45:00.000+01:00"
+          },
+          "superOdd": 3.9,
+          "eventName": "Výsledok zápasu a góly tímov",
+          "matchName": "Lilleström - Viktoria Plzeň",
+          "matchId": 8479414,
+          "superSportId": 16,
+          "dateClosed": "2026-11-05T18:45:00.000+01:00",
+          "competitionName": "Európska liga"
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2754460133,
+            "eventId": 2290727901,
+            "label": "Bournemouth vyhrá s čistým kontom",
+            "type": "2n",
+            "odd": 2.48,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-05T18:45:00.000+01:00"
+          },
+          "superOdd": 2.68,
+          "eventName": "Výsledok zápasu a góly tímov",
+          "matchName": "Sparta Praha - Bournemouth",
+          "matchId": 8479413,
+          "superSportId": 16,
+          "dateClosed": "2026-11-05T18:45:00.000+01:00",
+          "competitionName": "Európska liga"
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2760954833,
+            "eventId": 2293310988,
+            "label": "Ajax vyhrá ale dostane gól",
+            "type": "2y",
+            "odd": 3.19,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-05T18:45:00.000+01:00"
+          },
+          "superOdd": 3.51,
+          "eventName": "Výsledok zápasu a góly tímov",
+          "matchName": "Midtjylland - Ajax",
+          "matchId": 8485780,
+          "superSportId": 16,
+          "dateClosed": "2026-11-05T18:45:00.000+01:00",
+          "competitionName": "Konferenčná liga"
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2767982174,
+            "eventId": 2296108310,
+            "label": "Dá gól",
+            "type": "1",
+            "odd": 3.1,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-06T01:07:00.000+01:00"
+          },
+          "superOdd": 3.37,
+          "eventName": "Góly Slafkovský Juraj v zápase vrátane predĺženia",
+          "matchName": "Montreal Canadiens - Utah Mammoth",
+          "matchId": 8404468,
+          "superSportId": 23,
+          "dateClosed": "2026-11-06T01:07:00.000+01:00",
+          "competitionName": "NHL"
+        }
+      },
+      {
+        "superOdd": {
+          "opportunity": {
+            "id": 2768009020,
+            "eventId": 2296119394,
+            "label": "Colorado Avalanche",
+            "type": "1",
+            "odd": 3.94,
+            "bettingEnabled": true,
+            "dateClosed": "2026-11-06T03:37:00.000+01:00"
+          },
+          "superOdd": 4.21,
+          "eventName": "Nečas Martin dá gól a výsledok zápasu bude",
+          "matchName": "Colorado Avalanche - Nashville Predators",
+          "matchId": 8404476,
+          "superSportId": 23,
+          "dateClosed": "2026-11-06T03:37:00.000+01:00",
+          "competitionName": "NHL"
+        }
+      }
+    ]
+  },
+  "superSportChips": [
+    {
+      "id": 16,
+      "name": "Futbal"
+    },
+    {
+      "id": 23,
+      "name": "Hokej"
+    },
+    {
+      "id": 43,
+      "name": "Tenis"
+    }
+  ],
+  "opportunitySelectionSource": {
+    "sourceForAll": "TOP_MATCHES"
+  }
+}

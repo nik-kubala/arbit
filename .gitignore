@@ -3,6 +3,10 @@
 .env.*
 !.env.example
 
+# surové sieťové záznamy (HAR obsahuje cookies a session) – do repa patria len očistené surebet/tipsport_feed/fixtures/
+/assets/
+/tipsport-*capture*.jsonl
+
 # prostredie a cache
 venv/
 __pycache__/

@@ -1,0 +1,843 @@
+{
+  "match": {
+    "id": 8424987,
+    "nameAbbr": "Viborg Ž - Esbjerg Ž",
+    "nameFull": "Viborg Ž - Esbjerg Ž",
+    "competitionId": 9703,
+    "competitionAnnualId": 268650,
+    "competition": "Dánska liga",
+    "superSportId": 20,
+    "superSport": "Hádzaná",
+    "sport": "Hádzaná - ženy",
+    "dateClosed": "2026-11-05T20:00:00.000+01:00",
+    "hasStatistics": true,
+    "expertRatingAvailable": false,
+    "eventTables": [
+      {
+        "id": "t-1gp1-1",
+        "name": "Výsledok zápasu",
+        "extraEventTableDisplayStyle": "DIFFERENT_SIZE_COLUMNS",
+        "mySelectionId": "20-WINNER_3W-1",
+        "eventStatId": "WINNER_3W-1/1",
+        "columnDisplay": false,
+        "boxes": [
+          {
+            "id": "b2295367321",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116577,
+                "name": "Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 7.1,
+                "eventId": 2295367321,
+                "oppNumber": "1",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116578,
+                "name": "Remíza",
+                "active": true,
+                "winning": false,
+                "odd": 12.3,
+                "eventId": 2295367321,
+                "oppNumber": "0",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116579,
+                "name": "Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 1.15,
+                "eventId": 2295367321,
+                "oppNumber": "2",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          },
+          {
+            "id": "b2295367314",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116563,
+                "name": "Neprehra Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 4.53,
+                "eventId": 2295367314,
+                "oppNumber": "10",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116561,
+                "name": "Nebude remíza",
+                "active": true,
+                "winning": false,
+                "odd": 1.04,
+                "eventId": 2295367314,
+                "oppNumber": "12",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116562,
+                "name": "Neprehra Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 1.06,
+                "eventId": 2295367314,
+                "oppNumber": "02",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 6,
+        "maxColumns": [
+          3
+        ],
+        "personalizable": true
+      },
+      {
+        "id": "ttotal_2w_gp1-1",
+        "name": "Počet gólov v zápase",
+        "mySelectionId": "20-ASIAN_TOTAL-1",
+        "eventStatId": "ASIAN_TOTAL-1/1",
+        "columnDisplay": false,
+        "boxes": [
+          {
+            "id": "b2295367316",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116568,
+                "name": "Menej ako 59.5",
+                "active": true,
+                "winning": false,
+                "odd": 2.06,
+                "eventId": 2295367316,
+                "oppNumber": "90002",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116567,
+                "name": "Viac ako 59.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.68,
+                "eventId": 2295367316,
+                "oppNumber": "90003",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          },
+          {
+            "id": "b2295367308",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116541,
+                "name": "Menej ako 60.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.82,
+                "eventId": 2295367308,
+                "oppNumber": "90004",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116540,
+                "name": "Viac ako 60.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.88,
+                "eventId": 2295367308,
+                "oppNumber": "90005",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          },
+          {
+            "id": "b2295756319",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2767093405,
+                "name": "Menej ako 61.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.63,
+                "eventId": 2295756319,
+                "oppNumber": "90008",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2767093404,
+                "name": "Viac ako 61.5",
+                "active": true,
+                "winning": false,
+                "odd": 2.13,
+                "eventId": 2295756319,
+                "oppNumber": "90009",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 6,
+        "maxColumns": [
+          2
+        ],
+        "personalizable": true
+      },
+      {
+        "id": "t-15gp1-1",
+        "name": "Počet gólov tímu v zápase",
+        "mySelectionId": "20-TOTAL_PARTICIPANT-1",
+        "eventStatId": "TOTAL_PARTICIPANT-1/1",
+        "columnDisplay": false,
+        "boxes": [
+          {
+            "id": "b2295367318",
+            "name": "Viborg Ž",
+            "namePosition": "TOP",
+            "nameVisible": true,
+            "cells": [
+              {
+                "id": 2766116572,
+                "name": "Menej ako 27.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.91,
+                "eventId": 2295367318,
+                "oppNumber": "1655",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116571,
+                "name": "Viac ako 27.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.74,
+                "eventId": 2295367318,
+                "oppNumber": "1755",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          },
+          {
+            "id": "b2295367320",
+            "name": "Esbjerg Ž",
+            "namePosition": "TOP",
+            "nameVisible": true,
+            "cells": [
+              {
+                "id": 2766116576,
+                "name": "Menej ako 32.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.85,
+                "eventId": 2295367320,
+                "oppNumber": "1865",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116575,
+                "name": "Viac ako 32.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.79,
+                "eventId": 2295367320,
+                "oppNumber": "1965",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 4,
+        "maxColumns": [
+          2
+        ],
+        "personalizable": true
+      },
+      {
+        "id": "tid2295367319",
+        "name": "Výsledok zápasu bez remízy",
+        "mySelectionId": "20-DRAW_NO_BET-1",
+        "eventStatId": "DRAW_NO_BET-1/1",
+        "columnDisplay": false,
+        "boxes": [
+          {
+            "id": "b2295367319",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116573,
+                "name": "Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 5.6,
+                "eventId": 2295367319,
+                "oppNumber": "11",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116574,
+                "name": "Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 1.1,
+                "eventId": 2295367319,
+                "oppNumber": "15",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 2,
+        "maxColumns": [
+          2
+        ],
+        "personalizable": true
+      },
+      {
+        "id": "t-125gp1-1",
+        "name": "Každý tím dá v zápase",
+        "mySelectionId": "20-BOTH_SHOOTS_X_GOALS-1",
+        "eventStatId": "BOTH_SHOOTS_X_GOALS-1/1",
+        "columnDisplay": false,
+        "boxes": [
+          {
+            "id": "b2295367312",
+            "name": "28 a viac gólov",
+            "namePosition": "LEFT",
+            "nameVisible": true,
+            "cells": [
+              {
+                "id": 2766116550,
+                "name": "Áno",
+                "active": true,
+                "winning": false,
+                "odd": 1.83,
+                "eventId": 2295367312,
+                "oppNumber": "90000",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116551,
+                "name": "Nie",
+                "active": true,
+                "winning": false,
+                "odd": 1.81,
+                "eventId": 2295367312,
+                "oppNumber": "90001",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 2,
+        "maxColumns": [
+          2
+        ],
+        "personalizable": true
+      },
+      {
+        "id": "thc_2w_gp1-1",
+        "name": "Handicap v zápase",
+        "mySelectionId": "20-ASIAN_HANDICAP_2W_AWAY-1",
+        "eventStatId": "ASIAN_HANDICAP_2W_AWAY-1/1",
+        "columnDisplay": false,
+        "boxes": [
+          {
+            "id": "b2295367309",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116542,
+                "name": "Viborg Ž +4.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.91,
+                "eventId": 2295367309,
+                "oppNumber": "8218",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116543,
+                "name": "Esbjerg Ž -4.5",
+                "active": true,
+                "winning": false,
+                "odd": 1.8,
+                "eventId": 2295367309,
+                "oppNumber": "8318",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 2,
+        "maxColumns": [
+          2
+        ],
+        "personalizable": true
+      },
+      {
+        "id": "t-1gp1-2",
+        "name": "Výsledok 1. polčasu",
+        "extraEventTableDisplayStyle": "DIFFERENT_SIZE_COLUMNS",
+        "mySelectionId": "20-WINNER_3W-2",
+        "eventStatId": "WINNER_3W-1/2",
+        "columnDisplay": false,
+        "boxes": [
+          {
+            "id": "b2295367310",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116544,
+                "name": "Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 4.7,
+                "eventId": 2295367310,
+                "oppNumber": "10001",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116545,
+                "name": "Remíza",
+                "active": true,
+                "winning": false,
+                "odd": 8.32,
+                "eventId": 2295367310,
+                "oppNumber": "10003",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116546,
+                "name": "Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 1.3,
+                "eventId": 2295367310,
+                "oppNumber": "10005",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          },
+          {
+            "id": "b2295367311",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116549,
+                "name": "Neprehra Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 3.31,
+                "eventId": 2295367311,
+                "oppNumber": "10002",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116547,
+                "name": "Nebude remíza",
+                "active": true,
+                "winning": false,
+                "odd": 1.06,
+                "eventId": 2295367311,
+                "oppNumber": "10012",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116548,
+                "name": "Neprehra Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 1.17,
+                "eventId": 2295367311,
+                "oppNumber": "10004",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 6,
+        "maxColumns": [
+          3
+        ],
+        "personalizable": true
+      },
+      {
+        "id": "tid2295367313",
+        "name": "Výsledok 1. polčasu a výsledok zápasu",
+        "mySelectionId": "20-HALFTIME_VS_FULLTIME-1",
+        "eventStatId": "HALFTIME_VS_FULLTIME-1/1",
+        "columnDisplay": true,
+        "boxes": [
+          {
+            "id": "tid22953673130",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116557,
+                "name": "Viborg Ž a Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 8.75,
+                "eventId": 2295367313,
+                "oppNumber": "61",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116552,
+                "name": "Viborg Ž a Remíza",
+                "active": true,
+                "winning": false,
+                "odd": 16.1,
+                "eventId": 2295367313,
+                "oppNumber": "62",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116559,
+                "name": "Viborg Ž a Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 7.19,
+                "eventId": 2295367313,
+                "oppNumber": "63",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          },
+          {
+            "id": "tid22953673131",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116556,
+                "name": "Remíza a Remíza",
+                "active": true,
+                "winning": false,
+                "odd": 25.5,
+                "eventId": 2295367313,
+                "oppNumber": "65",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116553,
+                "name": "Remíza a Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 22.5,
+                "eventId": 2295367313,
+                "oppNumber": "64",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116554,
+                "name": "Remíza a Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 8.87,
+                "eventId": 2295367313,
+                "oppNumber": "66",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          },
+          {
+            "id": "tid22953673132",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116560,
+                "name": "Esbjerg Ž a Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 1.4,
+                "eventId": 2295367313,
+                "oppNumber": "69",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116555,
+                "name": "Esbjerg Ž a Remíza",
+                "active": true,
+                "winning": false,
+                "odd": 13.2,
+                "eventId": 2295367313,
+                "oppNumber": "68",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116558,
+                "name": "Esbjerg Ž a Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 13.1,
+                "eventId": 2295367313,
+                "oppNumber": "67",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 9,
+        "maxColumns": [
+          3
+        ],
+        "personalizable": true
+      },
+      {
+        "id": "tid2295367315",
+        "name": "Výsledok 1. polčasu alebo výsledok zápasu",
+        "extraEventTableDisplayStyle": "DIFFERENT_SIZE_COLUMNS",
+        "mySelectionId": "20-HALFTIME_OR_FULLTIME-1",
+        "eventStatId": "HALFTIME_OR_FULLTIME-1/1",
+        "columnDisplay": false,
+        "boxes": [
+          {
+            "id": "b2295367315",
+            "namePosition": "TOP",
+            "nameVisible": false,
+            "cells": [
+              {
+                "id": 2766116564,
+                "name": "Viborg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 3.43,
+                "eventId": 2295367315,
+                "oppNumber": "151",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116565,
+                "name": "Remíza",
+                "active": true,
+                "winning": false,
+                "odd": 4.8,
+                "eventId": 2295367315,
+                "oppNumber": "152",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              },
+              {
+                "id": 2766116566,
+                "name": "Esbjerg Ž",
+                "active": true,
+                "winning": false,
+                "odd": 1.09,
+                "eventId": 2295367315,
+                "oppNumber": "153",
+                "dateClosed": "2026-11-05T20:00:00.000+01:00"
+              }
+            ]
+          }
+        ],
+        "countActiveOpp": 3,
+        "maxColumns": [
+          3
+        ],
+        "personalizable": true
+      }
+    ],
+    "eventTableGroups": [
+      {
+        "id": 0,
+        "groupId": "GROUP_ALL",
+        "groupName": "Všetko",
+        "active": true,
+        "tableIds": [
+          "t-1gp1-1",
+          "ttotal_2w_gp1-1",
+          "t-15gp1-1",
+          "tid2295367319",
+          "t-125gp1-1",
+          "thc_2w_gp1-1",
+          "t-1gp1-2",
+          "tid2295367313",
+          "tid2295367315"
+        ]
+      },
+      {
+        "id": 561,
+        "groupId": "GROUPCHIP561",
+        "groupName": "Góly",
+        "active": true,
+        "tableIds": [
+          "ttotal_2w_gp1-1",
+          "t-15gp1-1",
+          "t-125gp1-1"
+        ]
+      },
+      {
+        "id": 560,
+        "groupId": "GROUPCHIP560",
+        "groupName": "Polčasy",
+        "active": true,
+        "tableIds": [
+          "t-1gp1-2"
+        ]
+      }
+    ],
+    "showMilestones": false,
+    "tracker": true,
+    "inLive": true,
+    "analyzes": false,
+    "inMySelection": false,
+    "analysesCount": 0,
+    "ticketArenaTicketsCount": 12,
+    "commentCount": 0,
+    "headerImagePrefix": "ss20",
+    "communityStatsPlaceholder": "TRIO",
+    "number": 2320,
+    "race": false,
+    "eventStatsAvailable": false,
+    "eventStatsExpanded": false,
+    "eventStatIds": [],
+    "homeParticipants": [
+      {
+        "name": "Viborg Ž",
+        "abbreviation": "Viborg Ž",
+        "entityTeamId": 36207,
+        "mySelectionId": 36207
+      }
+    ],
+    "visitingParticipants": [
+      {
+        "name": "Esbjerg Ž",
+        "abbreviation": "Esbjerg Ž",
+        "entityTeamId": 45703,
+        "mySelectionId": 45703
+      }
+    ],
+    "homeMySelectionParticipants": [
+      {
+        "mySelectionId": 36207,
+        "inMySelection": false
+      }
+    ],
+    "visitingMySelectionParticipants": [
+      {
+        "mySelectionId": 45703,
+        "inMySelection": false
+      }
+    ],
+    "lastMatchesHome": [
+      {
+        "name": "MatchDataParticipant(id=36207, name=Viborg Ž, abbreviation=Viborg Ž, individuals=null) - MatchDataParticipant(id=60876, name=NordVestjysk Ž, abbreviation=NordVestjysk Ž, individuals=null)",
+        "result": "29:28 (14:20, 15:8)",
+        "resultFinal": "29:28",
+        "resultIcon": "WON",
+        "competition": "Dánska liga",
+        "dateClosed": "2026-10-31T16:00:00.000+01:00"
+      },
+      {
+        "name": "MatchDataParticipant(id=36207, name=Viborg Ž, abbreviation=Viborg Ž, individuals=null) - MatchDataParticipant(id=36201, name=Ikast Ž, abbreviation=Ikast Ž, individuals=null)",
+        "result": "31:27 (14:13, 17:14)",
+        "resultFinal": "31:27",
+        "resultIcon": "WON",
+        "competition": "Dánsky pohár",
+        "dateClosed": "2026-10-29T20:30:00.000+01:00"
+      },
+      {
+        "name": "MatchDataParticipant(id=45710, name=Odense Handbold Ž, abbreviation=Odense Ž, individuals=null) - MatchDataParticipant(id=36207, name=Viborg Ž, abbreviation=Viborg Ž, individuals=null)",
+        "result": "33:24 (17:13, 16:11)",
+        "resultFinal": "33:24",
+        "resultIcon": "LOST",
+        "competition": "Dánska liga",
+        "dateClosed": "2026-10-14T18:30:00.000+02:00"
+      },
+      {
+        "name": "MatchDataParticipant(id=36207, name=Viborg Ž, abbreviation=Viborg Ž, individuals=null) - MatchDataParticipant(id=175779, name=Nyköbing Ž, abbreviation=Nyköbing Ž, individuals=null)",
+        "result": "30:30 (15:14, 15:16)",
+        "resultFinal": "30:30",
+        "resultIcon": "DRAW",
+        "competition": "Dánska liga",
+        "dateClosed": "2026-10-07T20:00:00.000+02:00"
+      },
+      {
+        "name": "MatchDataParticipant(id=36207, name=Viborg Ž, abbreviation=Viborg Ž, individuals=null) - MatchDataParticipant(id=267255, name=AEK Athens Ž, abbreviation=AEK Athens Ž, individuals=null)",
+        "result": "30:17 (16:6, 14:11)",
+        "resultFinal": "30:17",
+        "resultIcon": "WON",
+        "competition": "EHF - Európska liga",
+        "dateClosed": "2026-10-04T15:59:00.000+02:00"
+      }
+    ],
+    "lastMatchesVisiting": [
+      {
+        "name": "MatchDataParticipant(id=45703, name=Esbjerg Ž, abbreviation=Esbjerg Ž, individuals=null) - MatchDataParticipant(id=153534, name=Silkeborg Voel Ž, abbreviation=Silkeborg Voel Ž, individuals=null)",
+        "result": "40:26 (20:12, 20:14)",
+        "resultFinal": "40:26",
+        "resultIcon": "WON",
+        "competition": "Dánska liga",
+        "dateClosed": "2026-11-01T14:00:00.000+01:00"
+      },
+      {
+        "name": "MatchDataParticipant(id=45703, name=Esbjerg Ž, abbreviation=Esbjerg Ž, individuals=null) - MatchDataParticipant(id=188412, name=Köbenhavn Handbold Ž, abbreviation=Köbenhavn Ž, individuals=null)",
+        "result": "32:31 (13:18, 19:13)",
+        "resultFinal": "32:31",
+        "resultIcon": "WON",
+        "competition": "Dánsky pohár",
+        "dateClosed": "2026-10-29T18:30:00.000+01:00"
+      },
+      {
+        "name": "MatchDataParticipant(id=45703, name=Esbjerg Ž, abbreviation=Esbjerg Ž, individuals=null) - MatchDataParticipant(id=218112, name=Brest Bretagne Ž, abbreviation=Brest Bretagne Ž, individuals=null)",
+        "result": "35:26 (14:14, 21:12)",
+        "resultFinal": "35:26",
+        "resultIcon": "WON",
+        "competition": "Liga majstrov",
+        "dateClosed": "2026-10-17T16:00:00.000+02:00"
+      },
+      {
+        "name": "MatchDataParticipant(id=60876, name=NordVestjysk Ž, abbreviation=NordVestjysk Ž, individuals=null) - MatchDataParticipant(id=45703, name=Esbjerg Ž, abbreviation=Esbjerg Ž, individuals=null)",
+        "result": "31:37 (17:17, 14:20)",
+        "resultFinal": "31:37",
+        "resultIcon": "WON",
+        "competition": "Dánska liga",
+        "dateClosed": "2026-10-14T19:00:00.000+02:00"
+      },
+      {
+        "name": "MatchDataParticipant(id=209605, name=CSM Bucuresti Ž, abbreviation=CSM Bucuresti Ž, individuals=null) - MatchDataParticipant(id=45703, name=Esbjerg Ž, abbreviation=Esbjerg Ž, individuals=null)",
+        "result": "34:31 (18:17, 16:14)",
+        "resultFinal": "34:31",
+        "resultIcon": "LOST",
+        "competition": "Liga majstrov",
+        "dateClosed": "2026-10-11T16:00:00.000+02:00"
+      }
+    ]
+  },
+  "mySelectionEventTablesIds": [
+    "43-WINNER_2W-0",
+    "16-GOAL_SCORERS-0",
+    "16-WINNER_3W-1",
+    "23-WINNER_3W-1"
+  ],
+  "matchNotifications": {
+    "id": 8424987,
+    "name": "Viborg Ž - Esbjerg Ž",
+    "date": "2026-11-05T20:00:00.000+01:00",
+    "available": false,
+    "active": false,
+    "notificationEventList": []
+  },
+  "betBuilderAvailable": false
+}

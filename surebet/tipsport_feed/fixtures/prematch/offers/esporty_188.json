@@ -1,0 +1,4199 @@
+{
+  "offerSuperSports": [
+    {
+      "id": {
+        "superSportId": 188
+      },
+      "name": "Ešporty",
+      "tabs": [
+        {
+          "matchView": "WINNER_WHOLE_MATCH",
+          "config": {
+            "showOppName": false,
+            "showPlayerName": false,
+            "countOpp": 5
+          },
+          "name": "Zápas",
+          "subTabs": [],
+          "offerCompetitionAnnuals": [
+            {
+              "id": 271749,
+              "competitionId": 85227,
+              "name": "IEM Beijing, Counter Strike",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8736755,
+                  "nameFull": "PariVision - Natus Vincere",
+                  "competitionId": 85227,
+                  "competitionAnnualId": 271749,
+                  "competition": "IEM Beijing",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-parivision-natus-vincere/8736755",
+                  "dateClosed": "2026-11-06T07:30:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "PariVision",
+                  "participantVisiting": "Natus Vincere",
+                  "countEventTables": 28,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767416669,
+                          "eventId": 2295881119,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 3.34,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T07:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767416670,
+                          "eventId": 2295881119,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.31,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T07:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50294,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": true,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i222",
+                        "type": "I_ICON",
+                        "description": "Analýzy"
+                      },
+                      "type": "ANALYSES",
+                      "accessibilityText": "Analýzy"
+                    }
+                  ]
+                },
+                {
+                  "id": 8736749,
+                  "nameFull": "Furia eSports - BetBoom Team",
+                  "competitionId": 85227,
+                  "competitionAnnualId": 271749,
+                  "competition": "IEM Beijing",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-furia-esports-betboom-team/8736749",
+                  "dateClosed": "2026-11-06T10:45:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Furia eSports",
+                  "participantVisiting": "BetBoom Team",
+                  "countEventTables": 28,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767416513,
+                          "eventId": 2295881049,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.49,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T10:45:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767416514,
+                          "eventId": 2295881049,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.58,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T10:45:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50185,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": true,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i222",
+                        "type": "I_ICON",
+                        "description": "Analýzy"
+                      },
+                      "type": "ANALYSES",
+                      "accessibilityText": "Analýzy"
+                    }
+                  ]
+                },
+                {
+                  "id": 8709671,
+                  "nameFull": "IEM Beijing - celkovo",
+                  "competitionId": 85227,
+                  "competitionAnnualId": 271749,
+                  "competition": "IEM Beijing",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-iem-beijing-celkovo/8709671",
+                  "dateClosed": "2026-11-06T07:30:00.000+01:00",
+                  "countEventTables": 2,
+                  "hasStatistics": false,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2759551212,
+                          "eventId": 2292753855,
+                          "label": "MOUZ",
+                          "odd": 2.1,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T07:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2759551202,
+                          "eventId": 2292753855,
+                          "label": "Natus Vincere",
+                          "odd": 4.4,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T07:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null
+                      ]
+                    }
+                  ],
+                  "race": true,
+                  "number": 50147,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": []
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 272109,
+              "competitionId": 158769,
+              "name": "BLAST Rivals Fall, Counter Strike",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8735521,
+                  "nameFull": "Legacy - Furia eSports",
+                  "competitionId": 158769,
+                  "competitionAnnualId": 272109,
+                  "competition": "BLAST Rivals Fall",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-legacy-furia-esports/8735521",
+                  "dateClosed": "2026-11-11T03:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Legacy",
+                  "participantVisiting": "Furia eSports",
+                  "countEventTables": 16,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767102053,
+                          "eventId": 2295759505,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 3.2,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-11T03:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767102055,
+                          "eventId": 2295759505,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.34,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-11T03:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50577,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8735523,
+                  "nameFull": "Team Vitality - Team Falcons",
+                  "competitionId": 158769,
+                  "competitionAnnualId": 272109,
+                  "competition": "BLAST Rivals Fall",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-team-vitality-team-falcons/8735523",
+                  "dateClosed": "2026-11-11T05:30:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Team Vitality",
+                  "participantVisiting": "Team Falcons",
+                  "countEventTables": 16,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767101760,
+                          "eventId": 2295759377,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.37,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-11T05:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767101759,
+                          "eventId": 2295759377,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.01,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-11T05:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50565,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8735522,
+                  "nameFull": "Team Spirit - FUT Esports",
+                  "competitionId": 158769,
+                  "competitionAnnualId": 272109,
+                  "competition": "BLAST Rivals Fall",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-team-spirit-fut-esports/8735522",
+                  "dateClosed": "2026-11-11T08:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Team Spirit",
+                  "participantVisiting": "FUT Esports",
+                  "countEventTables": 16,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767101952,
+                          "eventId": 2295759462,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.36,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-11T08:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767101954,
+                          "eventId": 2295759462,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.07,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-11T08:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50570,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8736344,
+                  "nameFull": "MOUZ - G2 Esports",
+                  "competitionId": 158769,
+                  "competitionAnnualId": 272109,
+                  "competition": "BLAST Rivals Fall",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-mouz-g2-esports/8736344",
+                  "dateClosed": "2026-11-11T10:30:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "MOUZ",
+                  "participantVisiting": "G2 Esports",
+                  "countEventTables": 16,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767304007,
+                          "eventId": 2295837450,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.26,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-11T10:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767304006,
+                          "eventId": 2295837450,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.73,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-11T10:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 82050,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 262306,
+              "competitionId": 124626,
+              "name": "CCT Europe, Counter Strike",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8735485,
+                  "nameFull": "Saw Youngsters - Four Magic",
+                  "competitionId": 124626,
+                  "competitionAnnualId": 262306,
+                  "competition": "CCT Europe",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-saw-youngsters-four-magic/8735485",
+                  "dateClosed": "2026-11-06T10:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Saw Youngsters",
+                  "participantVisiting": "Four Magic",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767072466,
+                          "eventId": 2295748824,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.49,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T10:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767072467,
+                          "eventId": 2295748824,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.38,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T10:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 5508,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 262554,
+              "competitionId": 98217,
+              "name": "CCT South America, Counter Strike",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8739033,
+                  "nameFull": "Gremio Esports - Underworld",
+                  "competitionId": 98217,
+                  "competitionAnnualId": 262554,
+                  "competition": "CCT South America",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/live/zapas/esporty-gremio-esports-underworld/8739033",
+                  "dateClosed": "2026-11-05T22:57:00.000+01:00",
+                  "specification": "",
+                  "detail": "",
+                  "participantHome": "Gremio Esports",
+                  "participantVisiting": "Underworld",
+                  "countEventTables": 0,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768142997,
+                          "eventId": 2296176190,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1,
+                          "bettingEnabled": false,
+                          "dateClosed": "2026-11-05T23:00:00.000+01:00"
+                        },
+                        {
+                          "id": 0,
+                          "eventId": 0,
+                          "label": "",
+                          "odd": 1,
+                          "bettingEnabled": false
+                        },
+                        {
+                          "id": 0,
+                          "eventId": 0,
+                          "label": "",
+                          "odd": 1,
+                          "bettingEnabled": false
+                        },
+                        {
+                          "id": 0,
+                          "eventId": 0,
+                          "label": "",
+                          "odd": 1,
+                          "bettingEnabled": false
+                        },
+                        {
+                          "id": 2768142998,
+                          "eventId": 2296176190,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1,
+                          "bettingEnabled": false,
+                          "dateClosed": "2026-11-05T23:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "tracker": false,
+                  "inLive": true,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": true,
+                  "liveScore": {
+                    "scoreOffer": "0:0",
+                    "statusOffer": "Lepšie z 3 | 1.mapa - 0:0",
+                    "timelineScore": "IN_PLAY",
+                    "liveMatchUrl": "/live/zapas/esporty-gremio-esports-underworld/8739033"
+                  },
+                  "matchOfferType": "LIVE",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i229",
+                        "type": "I_ICON",
+                        "description": "Zápas bude v live"
+                      },
+                      "type": "IN_LIVE",
+                      "accessibilityText": "Live"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739396,
+                  "nameFull": "QUINTESSENCIA - tao toma",
+                  "competitionId": 98217,
+                  "competitionAnnualId": 262554,
+                  "competition": "CCT South America",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-quintessencia-tao-toma/8739396",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "QUINTESSENCIA",
+                  "participantVisiting": "tao toma",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768231649,
+                          "eventId": 2296210620,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.32,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768231650,
+                          "eventId": 2296210620,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.52,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53030,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739040,
+                  "nameFull": "your end - low cortisol",
+                  "competitionId": 98217,
+                  "competitionAnnualId": 262554,
+                  "competition": "CCT South America",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-your-end-low-cortisol/8739040",
+                  "dateClosed": "2026-11-06T20:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "your end",
+                  "participantVisiting": "low cortisol",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768143039,
+                          "eventId": 2296176209,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 5.18,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768143041,
+                          "eventId": 2296176209,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.11,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 7894,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739041,
+                  "nameFull": "MEIA NOITE - Rush",
+                  "competitionId": 98217,
+                  "competitionAnnualId": 262554,
+                  "competition": "CCT South America",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-meia-noite-rush/8739041",
+                  "dateClosed": "2026-11-06T23:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "MEIA NOITE",
+                  "participantVisiting": "Rush",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768143033,
+                          "eventId": 2296176206,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.54,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T23:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768143034,
+                          "eventId": 2296176206,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.28,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T23:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 7935,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 272092,
+              "competitionId": 158748,
+              "name": "Tipsport MČR CS , Counter Strike",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8738895,
+                  "nameFull": "BRUTE Side Quest  - eSuba",
+                  "competitionId": 158748,
+                  "competitionAnnualId": 272092,
+                  "competition": "Tipsport MČR CS ",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/live/zapas/esporty-brute-side-quest-esuba/8738895",
+                  "dateClosed": "2026-11-05T21:03:00.000+01:00",
+                  "specification": "",
+                  "detail": "",
+                  "participantHome": "BRUTE Side Quest ",
+                  "participantVisiting": "eSuba",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768061902,
+                          "eventId": 2296142138,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.5,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T21:03:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768061903,
+                          "eventId": 2296142138,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.4,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T21:03:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "tracker": true,
+                  "inLive": true,
+                  "streamType": "VIDEO",
+                  "analyzes": true,
+                  "inMySelection": false,
+                  "connectToLiveScore": true,
+                  "liveScore": {
+                    "scoreOffer": "1:1",
+                    "statusOffer": "Lepšie z 3 | 3.mapa - 3:13, 13:8, 1:2",
+                    "timelineScore": "IN_PLAY",
+                    "liveMatchUrl": "/live/zapas/esporty-brute-side-quest-esuba/8738895"
+                  },
+                  "matchOfferType": "LIVE",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i220",
+                        "type": "I_ICON",
+                        "description": "Stream"
+                      },
+                      "type": "VIDEO_STREAM",
+                      "accessibilityText": "Strým"
+                    },
+                    {
+                      "icon": {
+                        "code": "i222",
+                        "type": "I_ICON",
+                        "description": "Analýzy"
+                      },
+                      "type": "ANALYSES",
+                      "accessibilityText": "Analýzy"
+                    }
+                  ]
+                },
+                {
+                  "id": 8738896,
+                  "nameFull": "SINNERS Legacy - Thousand",
+                  "competitionId": 158748,
+                  "competitionAnnualId": 272092,
+                  "competition": "Tipsport MČR CS ",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-sinners-legacy-thousand/8738896",
+                  "dateClosed": "2026-11-06T18:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "SINNERS Legacy",
+                  "participantVisiting": "Thousand",
+                  "countEventTables": 22,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768066020,
+                          "eventId": 2296143895,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.79,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T18:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768066021,
+                          "eventId": 2296143895,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.91,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T18:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 6868,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8738897,
+                  "nameFull": "Dynamo Eclot Phoenix - B_LINE",
+                  "competitionId": 158748,
+                  "competitionAnnualId": 272092,
+                  "competition": "Tipsport MČR CS ",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-dynamo-eclot-phoenix-bline/8738897",
+                  "dateClosed": "2026-11-06T20:30:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Dynamo Eclot Phoenix",
+                  "participantVisiting": "B_LINE",
+                  "countEventTables": 3,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768066032,
+                          "eventId": 2296143901,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.7,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768066033,
+                          "eventId": 2296143901,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.02,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 6861,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 262334,
+              "competitionId": 118947,
+              "name": "United21, Counter Strike",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8737085,
+                  "nameFull": "Eyeballers - IC Prospect",
+                  "competitionId": 118947,
+                  "competitionAnnualId": 262334,
+                  "competition": "United21",
+                  "sportId": 3271,
+                  "shownSport": true,
+                  "sport": "Counter Strike",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-eyeballers-ic-prospect/8737085",
+                  "dateClosed": "2026-11-08T12:30:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Eyeballers",
+                  "participantVisiting": "IC Prospect",
+                  "countEventTables": 3,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767491937,
+                          "eventId": 2295910842,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.03,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T12:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767491938,
+                          "eventId": 2295910842,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 8.51,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T12:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53100,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 270590,
+              "competitionId": 157590,
+              "name": "Worlds 2026, League of Legends",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8723867,
+                  "nameFull": "Dplus KIA - Bilibili Gaming",
+                  "competitionId": 157590,
+                  "competitionAnnualId": 270590,
+                  "competition": "Worlds 2026",
+                  "sportId": 3134,
+                  "shownSport": true,
+                  "sport": "League of Legends",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-dplus-kia-bilibili-gaming/8723867",
+                  "dateClosed": "2026-11-05T23:00:00.000+01:00",
+                  "bestOf": "lepšie z 5 máp",
+                  "participantHome": "Dplus KIA",
+                  "participantVisiting": "Bilibili Gaming",
+                  "countEventTables": 28,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2763794041,
+                          "eventId": 2294440504,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.29,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2763794042,
+                          "eventId": 2294440504,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.62,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 5449,
+                  "tracker": true,
+                  "inLive": true,
+                  "streamType": "VIDEO",
+                  "analyzes": true,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i220",
+                        "type": "I_ICON",
+                        "description": "Stream"
+                      },
+                      "type": "VIDEO_STREAM",
+                      "accessibilityText": "Strým"
+                    },
+                    {
+                      "icon": {
+                        "code": "i222",
+                        "type": "I_ICON",
+                        "description": "Analýzy"
+                      },
+                      "type": "ANALYSES",
+                      "accessibilityText": "Analýzy"
+                    }
+                  ]
+                },
+                {
+                  "id": 8723866,
+                  "nameFull": "Karmine Corp - T1",
+                  "competitionId": 157590,
+                  "competitionAnnualId": 270590,
+                  "competition": "Worlds 2026",
+                  "sportId": 3134,
+                  "shownSport": true,
+                  "sport": "League of Legends",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-karmine-corp-t1/8723866",
+                  "dateClosed": "2026-11-06T23:00:00.000+01:00",
+                  "bestOf": "lepšie z 5 máp",
+                  "participantHome": "Karmine Corp",
+                  "participantVisiting": "T1",
+                  "countEventTables": 28,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2763794162,
+                          "eventId": 2294440562,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 4.79,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T23:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2763794163,
+                          "eventId": 2294440562,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.18,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T23:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 5487,
+                  "tracker": false,
+                  "inLive": false,
+                  "streamType": "VIDEO",
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i220",
+                        "type": "I_ICON",
+                        "description": "Stream"
+                      },
+                      "type": "VIDEO_STREAM",
+                      "accessibilityText": "Strým"
+                    }
+                  ]
+                },
+                {
+                  "id": 8738453,
+                  "nameFull": "Invictus Gaming - Gen.G",
+                  "competitionId": 157590,
+                  "competitionAnnualId": 270590,
+                  "competition": "Worlds 2026",
+                  "sportId": 3134,
+                  "shownSport": true,
+                  "sport": "League of Legends",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-invictus-gaming-geng/8738453",
+                  "dateClosed": "2026-11-07T23:00:00.000+01:00",
+                  "bestOf": "lepšie z 5 máp",
+                  "participantHome": "Invictus Gaming",
+                  "participantVisiting": "Gen.G",
+                  "countEventTables": 28,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768040885,
+                          "eventId": 2296132905,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 4.82,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T23:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768040886,
+                          "eventId": 2296132905,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.17,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T23:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 5661,
+                  "tracker": false,
+                  "inLive": false,
+                  "streamType": "VIDEO",
+                  "analyzes": true,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i220",
+                        "type": "I_ICON",
+                        "description": "Stream"
+                      },
+                      "type": "VIDEO_STREAM",
+                      "accessibilityText": "Strým"
+                    },
+                    {
+                      "icon": {
+                        "code": "i222",
+                        "type": "I_ICON",
+                        "description": "Analýzy"
+                      },
+                      "type": "ANALYSES",
+                      "accessibilityText": "Analýzy"
+                    }
+                  ]
+                },
+                {
+                  "id": 8607451,
+                  "nameFull": "Worlds 2026 - celkovo",
+                  "competitionId": 157590,
+                  "competitionAnnualId": 270590,
+                  "competition": "Worlds 2026",
+                  "sportId": 3134,
+                  "shownSport": true,
+                  "sport": "League of Legends",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-worlds-2026-celkovo/8607451",
+                  "dateClosed": "2026-11-05T23:00:00.000+01:00",
+                  "countEventTables": 2,
+                  "hasStatistics": false,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2729978347,
+                          "eventId": 2281040968,
+                          "label": "Gen.G",
+                          "odd": 1.95,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2729978349,
+                          "eventId": 2281040968,
+                          "label": "T1",
+                          "odd": 3.5,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null
+                      ]
+                    }
+                  ],
+                  "race": true,
+                  "number": 50118,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": true,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i222",
+                        "type": "I_ICON",
+                        "description": "Analýzy"
+                      },
+                      "type": "ANALYSES",
+                      "accessibilityText": "Analýzy"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 268098,
+              "competitionId": 155588,
+              "name": "Asgard Championship, Dota 2",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8739161,
+                  "nameFull": "Nemiga Gaming - Inner Circle",
+                  "competitionId": 155588,
+                  "competitionAnnualId": 268098,
+                  "competition": "Asgard Championship",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/live/zapas/esporty-nemiga-gaming-inner-circle/8739161",
+                  "dateClosed": "2026-11-05T20:03:00.000+01:00",
+                  "specification": "",
+                  "detail": "",
+                  "participantHome": "Nemiga Gaming",
+                  "participantVisiting": "Inner Circle",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768191277,
+                          "eventId": 2296195250,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.2,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T20:03:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768191278,
+                          "eventId": 2296195250,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.77,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T20:03:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "tracker": true,
+                  "inLive": true,
+                  "streamType": "VIDEO",
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": true,
+                  "liveScore": {
+                    "scoreOffer": "1:1",
+                    "statusOffer": "Lepšie z 3 | 3. mapa",
+                    "timelineScore": "IN_PLAY",
+                    "liveMatchUrl": "/live/zapas/esporty-nemiga-gaming-inner-circle/8739161"
+                  },
+                  "matchOfferType": "LIVE",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i220",
+                        "type": "I_ICON",
+                        "description": "Stream"
+                      },
+                      "type": "VIDEO_STREAM",
+                      "accessibilityText": "Strým"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 263203,
+              "competitionId": 151977,
+              "name": "Dream League Division 2, Dota 2",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8739455,
+                  "nameFull": "PlayTime - Team Synapse",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-playtime-team-synapse/8739455",
+                  "dateClosed": "2026-11-06T11:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "PlayTime",
+                  "participantVisiting": "Team Synapse",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260819,
+                          "eventId": 2296221933,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.83,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T11:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260820,
+                          "eventId": 2296221933,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.87,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T11:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53159,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739456,
+                  "nameFull": "potn9ki - Zenith CN",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-potn9ki-zenith-cn/8739456",
+                  "dateClosed": "2026-11-06T11:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "potn9ki",
+                  "participantVisiting": "Zenith CN",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260836,
+                          "eventId": 2296221941,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.55,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T11:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260839,
+                          "eventId": 2296221941,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.26,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T11:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53154,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739457,
+                  "nameFull": "PlayTime - Zenith CN",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-playtime-zenith-cn/8739457",
+                  "dateClosed": "2026-11-06T14:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "PlayTime",
+                  "participantVisiting": "Zenith CN",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260881,
+                          "eventId": 2296221960,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.12,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T14:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260883,
+                          "eventId": 2296221960,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 4.96,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T14:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53144,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739458,
+                  "nameFull": "potn9ki - Power Rangers",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-potn9ki-power-rangers/8739458",
+                  "dateClosed": "2026-11-06T14:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "potn9ki",
+                  "participantVisiting": "Power Rangers",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260788,
+                          "eventId": 2296221918,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 4.28,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T14:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260790,
+                          "eventId": 2296221918,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.17,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T14:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53111,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739461,
+                  "nameFull": "HULIGANI - Yakutou Brothers",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-huligani-yakutou-brothers/8739461",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "HULIGANI",
+                  "participantVisiting": "Yakutou Brothers",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260759,
+                          "eventId": 2296221905,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.62,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260760,
+                          "eventId": 2296221905,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.15,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53105,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739462,
+                  "nameFull": "CyberHero - Inner Circle",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-cyberhero-inner-circle/8739462",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "CyberHero",
+                  "participantVisiting": "Inner Circle",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260810,
+                          "eventId": 2296221929,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.52,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260814,
+                          "eventId": 2296221929,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.32,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53150,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739459,
+                  "nameFull": "Interactive ph - Zero Tenacity",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-interactive-ph-zero-tenacity/8739459",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Interactive ph",
+                  "participantVisiting": "Zero Tenacity",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260905,
+                          "eventId": 2296221971,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.41,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260906,
+                          "eventId": 2296221971,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.48,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53204,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739463,
+                  "nameFull": "HULIGANI - PuckChamp",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-huligani-puckchamp/8739463",
+                  "dateClosed": "2026-11-06T20:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "HULIGANI",
+                  "participantVisiting": "PuckChamp",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260887,
+                          "eventId": 2296221963,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.08,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260885,
+                          "eventId": 2296221963,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 6.23,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53201,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8739460,
+                  "nameFull": "CyberHero - Zero Tenacity",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-cyberhero-zero-tenacity/8739460",
+                  "dateClosed": "2026-11-06T20:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "CyberHero",
+                  "participantVisiting": "Zero Tenacity",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768260809,
+                          "eventId": 2296221928,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.19,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768260812,
+                          "eventId": 2296221928,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 4.02,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 53147,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8741641,
+                  "nameFull": "Interactive ph - Amaru Gaming",
+                  "competitionId": 151977,
+                  "competitionAnnualId": 263203,
+                  "competition": "Dream League Division 2",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-interactive-ph-amaru-gaming/8741641",
+                  "dateClosed": "2026-11-06T20:00:00.000+01:00",
+                  "bestOf": "lepšie z 3 máp",
+                  "participantHome": "Interactive ph",
+                  "participantVisiting": "Amaru Gaming",
+                  "countEventTables": 3,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768637251,
+                          "eventId": 2296369894,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.14,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768637252,
+                          "eventId": 2296369894,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.62,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T20:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50682,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 267893,
+              "competitionId": 155388,
+              "name": "EPL Masters, Dota 2",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8741935,
+                  "nameFull": "Natus Vincere - GamerLegion",
+                  "competitionId": 155388,
+                  "competitionAnnualId": 267893,
+                  "competition": "EPL Masters",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/live/zapas/esporty-natus-vincere-gamerlegion/8741935",
+                  "dateClosed": "2026-11-05T19:40:00.000+01:00",
+                  "specification": "",
+                  "detail": "",
+                  "participantHome": "Natus Vincere",
+                  "participantVisiting": "GamerLegion",
+                  "countEventTables": 10,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768803491,
+                          "eventId": 2296435158,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.1,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T19:40:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768803492,
+                          "eventId": 2296435158,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 5.3,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T19:40:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "tracker": true,
+                  "inLive": true,
+                  "streamType": "VIDEO",
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": true,
+                  "liveScore": {
+                    "scoreOffer": "2:1",
+                    "statusOffer": "Lepšie z 5 | 4. mapa",
+                    "timelineScore": "IN_PLAY",
+                    "liveMatchUrl": "/live/zapas/esporty-natus-vincere-gamerlegion/8741935"
+                  },
+                  "matchOfferType": "LIVE",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i220",
+                        "type": "I_ICON",
+                        "description": "Stream"
+                      },
+                      "type": "VIDEO_STREAM",
+                      "accessibilityText": "Strým"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 263440,
+              "competitionId": 119286,
+              "name": "EPL World Series: Southeast Asia, Dota 2",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8742582,
+                  "nameFull": "Direborn - Royal Bear",
+                  "competitionId": 119286,
+                  "competitionAnnualId": 263440,
+                  "competition": "EPL World Series: Southeast Asia",
+                  "sportId": 3133,
+                  "shownSport": true,
+                  "sport": "Dota 2",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-direborn-royal-bear/8742582",
+                  "dateClosed": "2026-11-06T08:00:00.000+01:00",
+                  "bestOf": "lepšie z 5 máp",
+                  "participantHome": "Direborn",
+                  "participantVisiting": "Royal Bear",
+                  "countEventTables": 4,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768945021,
+                          "eventId": 2296491609,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 3.15,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T08:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768945022,
+                          "eventId": 2296491609,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.28,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T08:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83275,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 261276,
+              "competitionId": 124106,
+              "name": "Berserk League, Counter Strike 1v1",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8742737,
+                  "nameFull": "Wark - Oway",
+                  "competitionId": 124106,
+                  "competitionAnnualId": 261276,
+                  "competition": "Berserk League",
+                  "sportId": 29,
+                  "shownSport": true,
+                  "sport": "Counter Strike 1v1",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-wark-oway/8742737",
+                  "dateClosed": "2026-11-05T23:00:00.000+01:00",
+                  "bestOf": "lepšie z 1 mapy",
+                  "participantHome": "Wark",
+                  "participantVisiting": "Oway",
+                  "countEventTables": 4,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768990198,
+                          "eventId": 2296509301,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.72,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768990199,
+                          "eventId": 2296509301,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.99,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83545,
+                  "tracker": false,
+                  "inLive": true,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i229",
+                        "type": "I_ICON",
+                        "description": "Zápas bude v live"
+                      },
+                      "type": "IN_LIVE",
+                      "accessibilityText": "Live"
+                    }
+                  ]
+                },
+                {
+                  "id": 8742738,
+                  "nameFull": "Wark - Ypsilon",
+                  "competitionId": 124106,
+                  "competitionAnnualId": 261276,
+                  "competition": "Berserk League",
+                  "sportId": 29,
+                  "shownSport": true,
+                  "sport": "Counter Strike 1v1",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-wark-ypsilon/8742738",
+                  "dateClosed": "2026-11-05T23:07:00.000+01:00",
+                  "bestOf": "lepšie z 1 mapy",
+                  "participantHome": "Wark",
+                  "participantVisiting": "Ypsilon",
+                  "countEventTables": 4,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768990131,
+                          "eventId": 2296509269,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.48,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:07:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768990132,
+                          "eventId": 2296509269,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.4,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:07:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83533,
+                  "tracker": false,
+                  "inLive": true,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i229",
+                        "type": "I_ICON",
+                        "description": "Zápas bude v live"
+                      },
+                      "type": "IN_LIVE",
+                      "accessibilityText": "Live"
+                    }
+                  ]
+                },
+                {
+                  "id": 8742730,
+                  "nameFull": "Oway - Ypsilon",
+                  "competitionId": 124106,
+                  "competitionAnnualId": 261276,
+                  "competition": "Berserk League",
+                  "sportId": 29,
+                  "shownSport": true,
+                  "sport": "Counter Strike 1v1",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-oway-ypsilon/8742730",
+                  "dateClosed": "2026-11-05T23:14:00.000+01:00",
+                  "bestOf": "lepšie z 1 mapy",
+                  "participantHome": "Oway",
+                  "participantVisiting": "Ypsilon",
+                  "countEventTables": 4,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768989998,
+                          "eventId": 2296509221,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.29,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:14:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768989999,
+                          "eventId": 2296509221,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.09,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-05T23:14:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83544,
+                  "tracker": false,
+                  "inLive": true,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i229",
+                        "type": "I_ICON",
+                        "description": "Zápas bude v live"
+                      },
+                      "type": "IN_LIVE",
+                      "accessibilityText": "Live"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 271954,
+              "competitionId": 158649,
+              "name": "BLAST R6 Major Osaka, Rainbow Six",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8719761,
+                  "nameFull": "DarkZero Esports - TYLOO",
+                  "competitionId": 158649,
+                  "competitionAnnualId": 271954,
+                  "competition": "BLAST R6 Major Osaka",
+                  "sportId": 4731,
+                  "shownSport": true,
+                  "sport": "Rainbow Six",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-darkzero-esports-tyloo/8719761",
+                  "dateClosed": "2026-11-06T01:30:00.000+01:00",
+                  "bestOf": "lepšie z 1",
+                  "participantHome": "DarkZero Esports",
+                  "participantVisiting": "TYLOO",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2762308891,
+                          "eventId": 2293848286,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.16,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T01:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2762308892,
+                          "eventId": 2293848286,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 4.36,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T01:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50439,
+                  "tracker": false,
+                  "inLive": true,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i229",
+                        "type": "I_ICON",
+                        "description": "Zápas bude v live"
+                      },
+                      "type": "IN_LIVE",
+                      "accessibilityText": "Live"
+                    }
+                  ]
+                },
+                {
+                  "id": 8719762,
+                  "nameFull": "All Gamers - LOS",
+                  "competitionId": 158649,
+                  "competitionAnnualId": 271954,
+                  "competition": "BLAST R6 Major Osaka",
+                  "sportId": 4731,
+                  "shownSport": true,
+                  "sport": "Rainbow Six",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-all-gamers-los/8719762",
+                  "dateClosed": "2026-11-06T02:30:00.000+01:00",
+                  "bestOf": "lepšie z 1",
+                  "participantHome": "All Gamers",
+                  "participantVisiting": "LOS",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2762308918,
+                          "eventId": 2293848299,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 4.48,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T02:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2762308919,
+                          "eventId": 2293848299,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.15,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T02:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50440,
+                  "tracker": false,
+                  "inLive": true,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i229",
+                        "type": "I_ICON",
+                        "description": "Zápas bude v live"
+                      },
+                      "type": "IN_LIVE",
+                      "accessibilityText": "Live"
+                    }
+                  ]
+                },
+                {
+                  "id": 8719763,
+                  "nameFull": "Dplus - Weibo Gaming",
+                  "competitionId": 158649,
+                  "competitionAnnualId": 271954,
+                  "competition": "BLAST R6 Major Osaka",
+                  "sportId": 4731,
+                  "shownSport": true,
+                  "sport": "Rainbow Six",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-dplus-weibo-gaming/8719763",
+                  "dateClosed": "2026-11-06T03:30:00.000+01:00",
+                  "bestOf": "lepšie z 1",
+                  "participantHome": "Dplus",
+                  "participantVisiting": "Weibo Gaming",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2762308935,
+                          "eventId": 2293848308,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.27,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T03:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2762308936,
+                          "eventId": 2293848308,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.55,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T03:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50444,
+                  "tracker": false,
+                  "inLive": true,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i229",
+                        "type": "I_ICON",
+                        "description": "Zápas bude v live"
+                      },
+                      "type": "IN_LIVE",
+                      "accessibilityText": "Live"
+                    }
+                  ]
+                },
+                {
+                  "id": 8719764,
+                  "nameFull": "KINGZERO eSports  - Virtus.pro",
+                  "competitionId": 158649,
+                  "competitionAnnualId": 271954,
+                  "competition": "BLAST R6 Major Osaka",
+                  "sportId": 4731,
+                  "shownSport": true,
+                  "sport": "Rainbow Six",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-kingzero-esports-virtuspro/8719764",
+                  "dateClosed": "2026-11-06T04:30:00.000+01:00",
+                  "bestOf": "lepšie z 1",
+                  "participantHome": "KINGZERO eSports ",
+                  "participantVisiting": "Virtus.pro",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2762308955,
+                          "eventId": 2293848317,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 5.41,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T04:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2762308956,
+                          "eventId": 2293848317,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.1,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T04:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50445,
+                  "tracker": false,
+                  "inLive": true,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    },
+                    {
+                      "icon": {
+                        "code": "i229",
+                        "type": "I_ICON",
+                        "description": "Zápas bude v live"
+                      },
+                      "type": "IN_LIVE",
+                      "accessibilityText": "Live"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 264415,
+              "competitionId": 124147,
+              "name": "MPL Indonesia, Mobile Legends: Bang Bang",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8741743,
+                  "nameFull": "Alter Ego - Bigetron by Vitality",
+                  "competitionId": 124147,
+                  "competitionAnnualId": 264415,
+                  "competition": "MPL Indonesia",
+                  "sportId": 28,
+                  "shownSport": true,
+                  "sport": "Mobile Legends: Bang Bang",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-alter-ego-bigetron-by-vitality/8741743",
+                  "dateClosed": "2026-11-06T08:30:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "Alter Ego",
+                  "participantVisiting": "Bigetron by Vitality",
+                  "countEventTables": 13,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768682605,
+                          "eventId": 2296387754,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.76,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T08:30:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768682607,
+                          "eventId": 2296387754,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.94,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T08:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83289,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8741744,
+                  "nameFull": "Natus Vincere - Team Liquid ID",
+                  "competitionId": 124147,
+                  "competitionAnnualId": 264415,
+                  "competition": "MPL Indonesia",
+                  "sportId": 28,
+                  "shownSport": true,
+                  "sport": "Mobile Legends: Bang Bang",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-natus-vincere-team-liquid-id/8741744",
+                  "dateClosed": "2026-11-06T13:15:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "Natus Vincere",
+                  "participantVisiting": "Team Liquid ID",
+                  "countEventTables": 13,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768682621,
+                          "eventId": 2296387761,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.07,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T13:15:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768682624,
+                          "eventId": 2296387761,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.67,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T13:15:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83290,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 263883,
+              "competitionId": 124149,
+              "name": "Arena of Glory, Arena of Valor",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8721143,
+                  "nameFull": "Saigon Phantom - Boom Esports",
+                  "competitionId": 124149,
+                  "competitionAnnualId": 263883,
+                  "competition": "Arena of Glory",
+                  "sportId": 27,
+                  "shownSport": true,
+                  "sport": "Arena of Valor",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-saigon-phantom-boom-esports/8721143",
+                  "dateClosed": "2026-11-07T06:00:00.000+01:00",
+                  "bestOf": "lepšie zo 7",
+                  "participantHome": "Saigon Phantom",
+                  "participantVisiting": "Boom Esports",
+                  "countEventTables": 4,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2762856044,
+                          "eventId": 2294066982,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.11,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T06:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2762856045,
+                          "eventId": 2294066982,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 5.13,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T06:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 6939,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 272170,
+              "competitionId": 149595,
+              "name": "Monster Launch Invitational, Call of Duty",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8736387,
+                  "nameFull": "FaZe Vegas - Huntsmen",
+                  "competitionId": 149595,
+                  "competitionAnnualId": 272170,
+                  "competition": "Monster Launch Invitational",
+                  "sportId": 3351,
+                  "shownSport": true,
+                  "sport": "Call of Duty",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-faze-vegas-huntsmen/8736387",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "FaZe Vegas",
+                  "participantVisiting": "Huntsmen",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [],
+                  "race": false,
+                  "number": 83282,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8736386,
+                  "nameFull": "G2 Minnesota - Carolina Royal Ravens",
+                  "competitionId": 149595,
+                  "competitionAnnualId": 272170,
+                  "competition": "Monster Launch Invitational",
+                  "sportId": 3351,
+                  "shownSport": true,
+                  "sport": "Call of Duty",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-g2-minnesota-carolina-royal-ravens/8736386",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "G2 Minnesota",
+                  "participantVisiting": "Carolina Royal Ravens",
+                  "countEventTables": 7,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767321492,
+                          "eventId": 2295844235,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.36,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767321491,
+                          "eventId": 2295844235,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.78,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83264,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8736391,
+                  "nameFull": "Gentle Mates - Cloud9 New York",
+                  "competitionId": 149595,
+                  "competitionAnnualId": 272170,
+                  "competition": "Monster Launch Invitational",
+                  "sportId": 3351,
+                  "shownSport": true,
+                  "sport": "Call of Duty",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-gentle-mates-cloud9-new-york/8736391",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "Gentle Mates",
+                  "participantVisiting": "Cloud9 New York",
+                  "countEventTables": 7,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767321546,
+                          "eventId": 2295844263,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.11,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767321547,
+                          "eventId": 2295844263,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 5.23,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83392,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8736390,
+                  "nameFull": "Los Angeles Thieves - OMiT Brooklyn",
+                  "competitionId": 149595,
+                  "competitionAnnualId": 272170,
+                  "competition": "Monster Launch Invitational",
+                  "sportId": 3351,
+                  "shownSport": true,
+                  "sport": "Call of Duty",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-los-angeles-thieves-omit-brooklyn/8736390",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "Los Angeles Thieves",
+                  "participantVisiting": "OMiT Brooklyn",
+                  "countEventTables": 7,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767321520,
+                          "eventId": 2295844250,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.14,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767321521,
+                          "eventId": 2295844250,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 4.67,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83277,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8736389,
+                  "nameFull": "Miami Heretics - Vancouver Surge",
+                  "competitionId": 149595,
+                  "competitionAnnualId": 272170,
+                  "competition": "Monster Launch Invitational",
+                  "sportId": 3351,
+                  "shownSport": true,
+                  "sport": "Call of Duty",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-miami-heretics-vancouver-surge/8736389",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "Miami Heretics",
+                  "participantVisiting": "Vancouver Surge",
+                  "countEventTables": 7,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767321609,
+                          "eventId": 2295844290,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.65,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767321610,
+                          "eventId": 2295844290,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.09,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83383,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8736782,
+                  "nameFull": "OpTic Texas - FC Stallions",
+                  "competitionId": 149595,
+                  "competitionAnnualId": 272170,
+                  "competition": "Monster Launch Invitational",
+                  "sportId": 3351,
+                  "shownSport": true,
+                  "sport": "Call of Duty",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-optic-texas-fc-stallions/8736782",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "OpTic Texas",
+                  "participantVisiting": "FC Stallions",
+                  "countEventTables": 6,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [],
+                  "race": false,
+                  "number": 50367,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8736388,
+                  "nameFull": "Riyadh Falcons - Telluride Bush Gaming",
+                  "competitionId": 149595,
+                  "competitionAnnualId": 272170,
+                  "competition": "Monster Launch Invitational",
+                  "sportId": 3351,
+                  "shownSport": true,
+                  "sport": "Call of Duty",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-riyadh-falcons-telluride-bush-gaming/8736388",
+                  "dateClosed": "2026-11-06T17:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "Riyadh Falcons",
+                  "participantVisiting": "Telluride Bush Gaming",
+                  "countEventTables": 7,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2767321465,
+                          "eventId": 2295844224,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.14,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2767321466,
+                          "eventId": 2295844224,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 4.64,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83257,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 265181,
+              "competitionId": 153375,
+              "name": "Overwatch Champions Series - China, Overwatch",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8726991,
+                  "nameFull": "OU Gaming - HUNENG",
+                  "competitionId": 153375,
+                  "competitionAnnualId": 265181,
+                  "competition": "Overwatch Champions Series - China",
+                  "sportId": 3511,
+                  "shownSport": true,
+                  "sport": "Overwatch",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-ou-gaming-huneng/8726991",
+                  "dateClosed": "2026-11-07T10:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "OU Gaming",
+                  "participantVisiting": "HUNENG",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2764737992,
+                          "eventId": 2294815865,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.26,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T10:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2764737993,
+                          "eventId": 2294815865,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.27,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T10:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 80001,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8727033,
+                  "nameFull": "All Gamers - Weibo Gaming",
+                  "competitionId": 153375,
+                  "competitionAnnualId": 265181,
+                  "competition": "Overwatch Champions Series - China",
+                  "sportId": 3511,
+                  "shownSport": true,
+                  "sport": "Overwatch",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-all-gamers-weibo-gaming/8727033",
+                  "dateClosed": "2026-11-07T12:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "All Gamers",
+                  "participantVisiting": "Weibo Gaming",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2764756241,
+                          "eventId": 2294823406,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 3.66,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T12:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2764756242,
+                          "eventId": 2294823406,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.22,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T12:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 80010,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 265632,
+              "competitionId": 153677,
+              "name": "Gladiator Championship, Warcraft 3",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8740073,
+                  "nameFull": "Lyn - Life",
+                  "competitionId": 153677,
+                  "competitionAnnualId": 265632,
+                  "competition": "Gladiator Championship",
+                  "sportId": 25,
+                  "shownSport": true,
+                  "sport": "Warcraft 3",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-lyn-life/8740073",
+                  "dateClosed": "2026-11-06T12:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "Lyn",
+                  "participantVisiting": "Life",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768426290,
+                          "eventId": 2296286307,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.6,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T12:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768426291,
+                          "eventId": 2296286307,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.18,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T12:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83588,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8740072,
+                  "nameFull": "eer0 - Soin",
+                  "competitionId": 153677,
+                  "competitionAnnualId": 265632,
+                  "competition": "Gladiator Championship",
+                  "sportId": 25,
+                  "shownSport": true,
+                  "sport": "Warcraft 3",
+                  "superSportId": 188,
+                  "superSport": "Ešporty",
+                  "url": "/kurzy/zapas/esporty-eer0-soin/8740072",
+                  "dateClosed": "2026-11-06T12:00:00.000+01:00",
+                  "bestOf": "lepšie z 5",
+                  "participantHome": "eer0",
+                  "participantVisiting": "Soin",
+                  "countEventTables": 1,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768426292,
+                          "eventId": 2296286308,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.36,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T12:00:00.000+01:00"
+                        },
+                        null,
+                        null,
+                        null,
+                        {
+                          "id": 2768426293,
+                          "eventId": 2296286308,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.75,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T12:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 83613,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            }
+          ]
+        }
+      ],
+      "matchesTotalCount": 54,
+      "hiddenTabs": true,
+      "selectedTabName": "ZÁPAS",
+      "favourite": true
+    }
+  ],
+  "contentTitle": "Kurzy na Ešporty",
+  "pagination": {
+    "page": 1,
+    "nextPage": false,
+    "limit": 75,
+    "offset": 0,
+    "prevPage": false
+  },
+  "incrementalOffer": false,
+  "matchesHash": 47710694
+}

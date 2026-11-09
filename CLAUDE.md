@@ -15,6 +15,8 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
 - `surebet/providers/` – zdroje kurzov, každý má `fetch() -> list[Event]`; live: `live_ws.py` (WebSocket), `live.py` (REST záloha)
 - PulseScore: max 1 request/s a max 1 WebSocket spojenie na stávkovku – používaj `RateLimiter` a `WSRotator`
 - `surebet/web.py`, `web_setup.py` – panel; `preset.py` – hotové nastavenia; `envfile.py` – zápis .env
+- `surebet/tipsport_feed/` – Tipsport.sk LIVE (Chrome rozšírenie iba na čítanie + receiver na 127.0.0.1); pred zmenou
+  čítaj `docs/tipsport-live-feed.md`, `docs/tipsport-known-issues.md` a sekciu Tipsport v `AGENTS.md`
 - Testy: `python -m surebet.tests`, ukážka bez API: `python -m surebet.main --demo --once`
 
 ## Pravidlá
@@ -247,3 +249,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   prehľad blízkych zápasov Fortuny ide cez `due("fortuna-overview", listMs())`, `fDetail` zrušené (všetko `lastDetail`).
 
 
+- **9. 11. 2026 ~15:40: `docs/tipsport-prematch-discovery` zlúčená do `main`** (používateľ: PR overený). Pridáva
+  `surebet/tipsport_feed/` (parser/receiver Tipsport LIVE + meranie prematch detailov, testy v `python -m surebet.tests`),
+  provider `TipsportSKLive` – **vypnutý** (`TIPSPORT_SK_LIVE=0`, a LIVE je aj tak vypnuté). `book_family`: TipsportCZ a
+  TipsportSK sa berú ako jedna stávkovka (nikdy surebet medzi nimi).

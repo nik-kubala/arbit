@@ -470,6 +470,48 @@ def run():
     finally:
         _mn.config.BET365_VERIFY_FETCH = _of
     assert [x.profit_pct for x in _r] == [1.2], _r
+    # Tipsport .cz (PulseScore) a .sk (priamo z receivera) sú tá istá stávkovka – nie surebet medzi sebou
+    tp = Event("tp", "tennis", "L", "A", "B", t, live=True)
+    tp.add_quote("h2h", "home", Quote("TipsportCZ", 2.3))
+    tp.add_quote("h2h", "away", Quote("TipsportSK", 2.3))
+    assert find_surebets([tp], 100, 1, 30) == []
+    # LIVE: kde je potvrdený kurz Tipsport SK, oneskorený Tipsport CZ z PulseScore sa zahodí
+    import time as _tl
+    from .main import _live_filter
+    lv = Event("lv", "tennis", "L", "A", "B", t, live=True)
+    lv.add_quote("h2h", "home", Quote("TipsportCZ", 2.5, updated=_tl.time()))
+    lv.add_quote("h2h", "home", Quote("TipsportSK", 2.2, updated=_tl.time()))
+    lv.add_quote("h2h", "away", Quote("TipsportCZ", 1.7, updated=_tl.time()))
+    out = _live_filter([lv])
+    assert [q.bookmaker for q in out[0].markets["h2h"]["home"]] == ["TipsportSK"], out[0].markets
+    assert [q.bookmaker for q in out[0].markets["h2h"]["away"]] == ["TipsportCZ"], out[0].markets
+    # Tipsport live parser (LE/LMEG, JSON Patch, verzie) nad zaznamenanými dátami + živý receiver a provider
+    from .tipsport_feed.tests import run as run_tipsport_feed
+    from .tipsport_feed.tests_live import run as run_tipsport_live
+    from .tipsport_feed.tests_prematch import run as run_tipsport_prematch
+    from .tipsport_feed.tests_hub import run as run_tipsport_hub
+    from .tipsport_feed.tests_capacity import run as run_tipsport_capacity
+    from .tipsport_feed.tests_monitor import run as run_tipsport_monitor
+    from .tipsport_feed.tests_capacity_report import run as run_tipsport_capacity_report
+    from .tipsport_feed.tests_prematch_experiment import run as run_prematch_experiment
+    from .tipsport_feed.tests_prematch_export import run as run_prematch_export
+    from .tipsport_feed.tests_live_experiment import run as run_live_experiment
+    from .tipsport_feed.tests_live_export import run as run_live_export
+    from .tipsport_feed.tests_lmjpid_experiment import run as run_lmjpid_experiment
+    from .tipsport_feed.tests_lmjpid_stream import run as run_lmjpid_stream
+    run_tipsport_feed()
+    run_tipsport_live()
+    run_tipsport_prematch()
+    run_tipsport_hub()
+    run_tipsport_capacity()
+    run_tipsport_monitor()
+    run_tipsport_capacity_report()
+    run_prematch_experiment()
+    run_prematch_export()
+    run_live_experiment()
+    run_live_export()
+    run_lmjpid_experiment()
+    run_lmjpid_stream()
     print("Všetky testy prešli ✅")
 
 

@@ -1,0 +1,830 @@
+{
+  "offerSuperSports": [
+    {
+      "id": {
+        "superSportId": 20
+      },
+      "name": "Hádzaná",
+      "tabs": [
+        {
+          "matchView": "WINNER_WHOLE_MATCH",
+          "config": {
+            "showOppName": false,
+            "showPlayerName": false,
+            "countOpp": 5
+          },
+          "name": "Zápas",
+          "subTabs": [],
+          "offerCompetitionAnnuals": [
+            {
+              "id": 269072,
+              "competitionId": 6021,
+              "name": "Liga majstrov, Hádzaná - ženy",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "sportGender": "WOMEN",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8654444,
+                  "nameFull": "RK Krim Ljubljana Ž - Sola Ž",
+                  "competitionId": 6021,
+                  "competitionAnnualId": 269072,
+                  "competition": "Liga majstrov",
+                  "sportId": -17,
+                  "shownSport": false,
+                  "sport": "Hádzaná - ženy",
+                  "superSportId": 20,
+                  "superSport": "Hádzaná",
+                  "url": "/kurzy/zapas/hadzana-rk-krim-ljubljana-z-sola-z/8654444",
+                  "dateClosed": "2026-11-07T16:00:00.000+01:00",
+                  "participantHome": "RK Krim Ljubljana Ž",
+                  "participantVisiting": "Sola Ž",
+                  "countEventTables": 13,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768526989,
+                          "eventId": 2296325853,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.45,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768526992,
+                          "eventId": 2296325854,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.86,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768526990,
+                          "eventId": 2296325853,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 7.65,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768526994,
+                          "eventId": 2296325854,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 1.52,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768526991,
+                          "eventId": 2296325853,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.89,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 3680,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8654446,
+                  "nameFull": "Blomberg Ž - Györ Ž",
+                  "competitionId": 6021,
+                  "competitionAnnualId": 269072,
+                  "competition": "Liga majstrov",
+                  "sportId": -17,
+                  "shownSport": false,
+                  "sport": "Hádzaná - ženy",
+                  "superSportId": 20,
+                  "superSport": "Hádzaná",
+                  "url": "/kurzy/zapas/hadzana-blomberg-z-gyor-z/8654446",
+                  "dateClosed": "2026-11-07T18:00:00.000+01:00",
+                  "participantHome": "Blomberg Ž",
+                  "participantVisiting": "Györ Ž",
+                  "countEventTables": 11,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768527825,
+                          "eventId": 2296326181,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 22.7,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527828,
+                          "eventId": 2296326182,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 13.0,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527826,
+                          "eventId": 2296326181,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 20.5,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527827,
+                          "eventId": 2296326182,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 1.0,
+                          "bettingEnabled": false,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527824,
+                          "eventId": 2296326181,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.02,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 3682,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8654447,
+                  "nameFull": "Brest Bretagne Ž - CSM Bucuresti Ž",
+                  "competitionId": 6021,
+                  "competitionAnnualId": 269072,
+                  "competition": "Liga majstrov",
+                  "sportId": -17,
+                  "shownSport": false,
+                  "sport": "Hádzaná - ženy",
+                  "superSportId": 20,
+                  "superSport": "Hádzaná",
+                  "url": "/kurzy/zapas/hadzana-brest-bretagne-z-csm-bucuresti-z/8654447",
+                  "dateClosed": "2026-11-07T18:00:00.000+01:00",
+                  "participantHome": "Brest Bretagne Ž",
+                  "participantVisiting": "CSM Bucuresti Ž",
+                  "countEventTables": 13,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768528526,
+                          "eventId": 2296326466,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.19,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768528529,
+                          "eventId": 2296326467,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.71,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768528527,
+                          "eventId": 2296326466,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 7.71,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768528530,
+                          "eventId": 2296326467,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 1.64,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768528528,
+                          "eventId": 2296326466,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.08,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 3683,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8654445,
+                  "nameFull": "Nyköbing Ž - Storhamar Ž",
+                  "competitionId": 6021,
+                  "competitionAnnualId": 269072,
+                  "competition": "Liga majstrov",
+                  "sportId": -17,
+                  "shownSport": false,
+                  "sport": "Hádzaná - ženy",
+                  "superSportId": 20,
+                  "superSport": "Hádzaná",
+                  "url": "/kurzy/zapas/hadzana-nykobing-z-storhamar-z/8654445",
+                  "dateClosed": "2026-11-07T18:00:00.000+01:00",
+                  "participantHome": "Nyköbing Ž",
+                  "participantVisiting": "Storhamar Ž",
+                  "countEventTables": 13,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768527800,
+                          "eventId": 2296326174,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.66,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527802,
+                          "eventId": 2296326175,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.38,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527801,
+                          "eventId": 2296326174,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 7.96,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527803,
+                          "eventId": 2296326175,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 2.17,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527799,
+                          "eventId": 2296326174,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.96,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T18:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 3681,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8654448,
+                  "nameFull": "Esbjerg Ž - FTC Budapest Ž",
+                  "competitionId": 6021,
+                  "competitionAnnualId": 269072,
+                  "competition": "Liga majstrov",
+                  "sportId": -17,
+                  "shownSport": false,
+                  "sport": "Hádzaná - ženy",
+                  "superSportId": 20,
+                  "superSport": "Hádzaná",
+                  "url": "/kurzy/zapas/hadzana-esbjerg-z-ftc-budapest-z/8654448",
+                  "dateClosed": "2026-11-08T14:00:00.000+01:00",
+                  "participantHome": "Esbjerg Ž",
+                  "participantVisiting": "FTC Budapest Ž",
+                  "countEventTables": 3,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768528906,
+                          "eventId": 2296326622,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.6,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T14:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768528911,
+                          "eventId": 2296326623,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.34,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T14:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768528907,
+                          "eventId": 2296326622,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 8.08,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T14:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768528910,
+                          "eventId": 2296326623,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 2.28,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T14:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768528908,
+                          "eventId": 2296326622,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.16,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T14:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 3684,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8654450,
+                  "nameFull": "Bistrita Ž - Podravka Koprivnica Ž",
+                  "competitionId": 6021,
+                  "competitionAnnualId": 269072,
+                  "competition": "Liga majstrov",
+                  "sportId": -17,
+                  "shownSport": false,
+                  "sport": "Hádzaná - ženy",
+                  "superSportId": 20,
+                  "superSport": "Hádzaná",
+                  "url": "/kurzy/zapas/hadzana-bistrita-z-podravka-koprivnica-z/8654450",
+                  "dateClosed": "2026-11-08T16:00:00.000+01:00",
+                  "participantHome": "Bistrita Ž",
+                  "participantVisiting": "Podravka Koprivnica Ž",
+                  "countEventTables": 13,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768527077,
+                          "eventId": 2296325881,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.12,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527082,
+                          "eventId": 2296325882,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.04,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527079,
+                          "eventId": 2296325881,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 14.4,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527080,
+                          "eventId": 2296325882,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 5.89,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768527078,
+                          "eventId": 2296325881,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 9.87,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 3686,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8654451,
+                  "nameFull": "Dortmund Ž - Budučnost Podgorica Ž",
+                  "competitionId": 6021,
+                  "competitionAnnualId": 269072,
+                  "competition": "Liga majstrov",
+                  "sportId": -17,
+                  "shownSport": false,
+                  "sport": "Hádzaná - ženy",
+                  "superSportId": 20,
+                  "superSport": "Hádzaná",
+                  "url": "/kurzy/zapas/hadzana-dortmund-z-buducnost-podgorica-z/8654451",
+                  "dateClosed": "2026-11-08T16:00:00.000+01:00",
+                  "participantHome": "Dortmund Ž",
+                  "participantVisiting": "Budučnost Podgorica Ž",
+                  "countEventTables": 13,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768530181,
+                          "eventId": 2296327102,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.31,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768530184,
+                          "eventId": 2296327103,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.15,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768530180,
+                          "eventId": 2296327102,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 9.71,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768530183,
+                          "eventId": 2296327103,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 3.28,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768530182,
+                          "eventId": 2296327102,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 5.03,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 3687,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8654449,
+                  "nameFull": "Metz Ž - Odense Handbold Ž",
+                  "competitionId": 6021,
+                  "competitionAnnualId": 269072,
+                  "competition": "Liga majstrov",
+                  "sportId": -17,
+                  "shownSport": false,
+                  "sport": "Hádzaná - ženy",
+                  "superSportId": 20,
+                  "superSport": "Hádzaná",
+                  "url": "/kurzy/zapas/hadzana-metz-z-odense-handbold-z/8654449",
+                  "dateClosed": "2026-11-08T16:00:00.000+01:00",
+                  "participantHome": "Metz Ž",
+                  "participantVisiting": "Odense Handbold Ž",
+                  "countEventTables": 3,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768529304,
+                          "eventId": 2296326779,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.43,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768529307,
+                          "eventId": 2296326780,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.23,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768529302,
+                          "eventId": 2296326779,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 8.78,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768529305,
+                          "eventId": 2296326780,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 2.72,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768529303,
+                          "eventId": 2296326779,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.98,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 3685,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            }
+          ]
+        },
+        {
+          "matchView": "WINNER_FIRST_GAME_PART",
+          "config": {
+            "showOppName": false,
+            "showPlayerName": false,
+            "countOpp": 5
+          },
+          "name": "1.polčas",
+          "subTabs": [],
+          "offerCompetitionAnnuals": []
+        },
+        {
+          "matchView": "DRAW_NO_BET",
+          "config": {
+            "showOppName": false,
+            "showPlayerName": false,
+            "countOpp": 2
+          },
+          "name": "Stávka bez remízy",
+          "subTabs": [],
+          "offerCompetitionAnnuals": []
+        },
+        {
+          "matchView": "ASIAN_HANDICAP_MOST_BALANCED",
+          "config": {
+            "showOppName": true,
+            "showPlayerName": false,
+            "countOpp": 2
+          },
+          "name": "Handicap",
+          "subTabs": [],
+          "offerCompetitionAnnuals": []
+        },
+        {
+          "matchView": "ASIAN_TOTAL_MOST_BALANCED_WHOLE_MATCH",
+          "config": {
+            "showOppName": true,
+            "showPlayerName": false,
+            "countOpp": 2
+          },
+          "name": "Počet gólov",
+          "subTabs": [],
+          "offerCompetitionAnnuals": []
+        }
+      ],
+      "matchesTotalCount": 8,
+      "hiddenTabs": false,
+      "selectedTabName": "ZÁPAS",
+      "favourite": false
+    }
+  ],
+  "contentTitle": "Kurzy na Hádzaná - Liga majstrov",
+  "pagination": {
+    "page": 1,
+    "nextPage": false,
+    "limit": 75,
+    "offset": 0,
+    "prevPage": false
+  },
+  "incrementalOffer": false,
+  "matchesHash": -13212223
+}

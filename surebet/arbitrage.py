@@ -86,6 +86,14 @@ CROSS_DC = (("home", "X2", "1 vs X2"), ("away", "1X", "2 vs 1X"), ("draw", "12",
 CROSS_OT = (("home", "X2"), ("away", "1X"))
 
 
+# Rôzne zdroje tej istej stávkovky (Tipsport .cz cez PulseScore = .sk priamo) nesmú tvoriť surebet medzi sebou.
+BOOK_FAMILY = {"TipsportCZ": "Tipsport", "TipsportSK": "Tipsport"}
+
+
+def book_family(bookmaker: str) -> str:
+    return BOOK_FAMILY.get(bookmaker, bookmaker)
+
+
 def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
            books: list[str] | None = None, exclude: list[str] | None = None) -> list[Quote]:
     quotes = [q for q in quotes if valid_price(q.price)]
@@ -121,7 +129,7 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     if not a_quotes or not b_quotes:
         return None
     # najlepšia dvojica z RÔZNYCH stávkoviek (nie len najlepší kurz z každej strany)
-    pairs = [(qa, qb) for qa in a_quotes for qb in b_quotes if qa.bookmaker != qb.bookmaker]
+    pairs = [(qa, qb) for qa in a_quotes for qb in b_quotes if book_family(qa.bookmaker) != book_family(qb.bookmaker)]
     if not pairs:
         return None
     qa, qb = min(pairs, key=lambda p: 1 / p[0].price + 1 / p[1].price)
@@ -187,7 +195,7 @@ def find_surebets(
                 continue
 
             # Všetky nohy u jednej stávkovky = takmer určite chyba v dátach
-            if len({q.bookmaker for q in best.values()}) < 2:
+            if len({book_family(q.bookmaker) for q in best.values()}) < 2:
                 continue
 
             prices = [best[o].price for o in needed]

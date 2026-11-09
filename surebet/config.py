@@ -184,6 +184,10 @@ PULSESCORE_BOOKS_SPORTS = _sports("PULSESCORE_BOOKS_SPORTS", "soccer,tennis,ice-
 PULSESCORE_BOOKS_INTERVAL_SEC = int(os.getenv("PULSESCORE_BOOKS_INTERVAL_SEC", "2"))   # hneď znova
 # LIVE aj z ďalších stávkoviek PulseScore (WebSocket), napr. "ps3838" = Pinnacle (kurzy ~0 s staré)
 LIVE_BOOKS = _list("LIVE_BOOKS")
+# Tipsport.sk LIVE priamo z bežného Chrome (rozšírenie + python -m surebet.tipsport_feed.receiver na tom
+# istom počítači). Scanner použije len kurzy, ktoré receiver hlási ako CONNECTED (potvrdene aktuálne).
+TIPSPORT_SK_LIVE = os.getenv("TIPSPORT_SK_LIVE", "0") == "1"
+TIPSPORT_SK_LIVE_URL = os.getenv("TIPSPORT_SK_LIVE_URL", "http://127.0.0.1:8765")
 # Burza (Orbit/Betfair): provízia z výhry a minimálny objem peňazí na najlepšej cene (GBP/USD)
 EXCHANGE_COMMISSION = float(os.getenv("EXCHANGE_COMMISSION", "0.03"))
 EXCHANGE_MIN_LIQUIDITY = float(os.getenv("EXCHANGE_MIN_LIQUIDITY", "50"))

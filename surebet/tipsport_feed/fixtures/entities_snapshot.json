@@ -1,0 +1,4183 @@
+{
+  "patches": [
+    {
+      "version": 10365,
+      "value": {
+        "superSports": [
+          {
+            "id": 16,
+            "name": "Futbal"
+          },
+          {
+            "id": 23,
+            "name": "Hokej"
+          },
+          {
+            "id": 43,
+            "name": "Tenis"
+          },
+          {
+            "id": 88,
+            "name": "Bedminton"
+          },
+          {
+            "id": 7,
+            "name": "Basketbal"
+          },
+          {
+            "id": 18,
+            "name": "Golf"
+          },
+          {
+            "id": 37,
+            "name": "Snooker"
+          },
+          {
+            "id": 40,
+            "name": "Stolný tenis"
+          },
+          {
+            "id": 188,
+            "name": "Ešporty"
+          },
+          {
+            "id": 58,
+            "name": "Penalty Aréna"
+          }
+        ],
+        "sports": [
+          {
+            "id": -1,
+            "name": "Futbal - muži",
+            "gender": "MEN",
+            "mass": "TEAMS"
+          },
+          {
+            "id": -2,
+            "name": "Hokej - muži",
+            "gender": "MEN",
+            "mass": "TEAMS"
+          },
+          {
+            "id": -7,
+            "name": "Tenis - ženy dvojhra",
+            "gender": "WOMEN",
+            "mass": "SINGLES"
+          },
+          {
+            "id": -4,
+            "name": "Tenis - muži dvojhra",
+            "gender": "MEN",
+            "mass": "SINGLES"
+          },
+          {
+            "id": -8,
+            "name": "Tenis - ženy štvorhra",
+            "gender": "WOMEN",
+            "mass": "DOUBLES"
+          },
+          {
+            "id": -5,
+            "name": "Tenis - muži štvorhra",
+            "gender": "MEN",
+            "mass": "DOUBLES"
+          },
+          {
+            "id": 1911,
+            "name": "Bedminton - muži dvojhra",
+            "gender": "MEN",
+            "mass": "SINGLES"
+          },
+          {
+            "id": 1914,
+            "name": "Bedminton - ženy štvorhra",
+            "gender": "WOMEN",
+            "mass": "DOUBLES"
+          },
+          {
+            "id": 1912,
+            "name": "Bedminton - ženy dvojhra",
+            "gender": "WOMEN",
+            "mass": "SINGLES"
+          },
+          {
+            "id": -12,
+            "name": "Basketbal - ženy",
+            "gender": "WOMEN",
+            "mass": "TEAMS"
+          },
+          {
+            "id": -11,
+            "name": "Basketbal - muži",
+            "gender": "MEN",
+            "mass": "TEAMS"
+          },
+          {
+            "id": -30,
+            "name": "Golf - muži",
+            "gender": "MEN",
+            "mass": "SINGLES"
+          },
+          {
+            "id": -31,
+            "name": "Snooker - muži",
+            "gender": "MEN",
+            "mass": "SINGLES"
+          },
+          {
+            "id": 270,
+            "name": "Stolný tenis - muži dvojhra",
+            "gender": "MEN",
+            "mass": "SINGLES"
+          },
+          {
+            "id": 28,
+            "name": "Mobile Legends: Bang Bang",
+            "mass": "TEAMS"
+          },
+          {
+            "id": 4471,
+            "name": "eBasketbal",
+            "mass": "TEAMS"
+          },
+          {
+            "id": 4271,
+            "name": "eFutbal",
+            "mass": "TEAMS"
+          },
+          {
+            "id": 29,
+            "name": "Counter Strike 1v1",
+            "mass": "TEAMS"
+          },
+          {
+            "id": 4391,
+            "name": "eHokej",
+            "mass": "TEAMS"
+          }
+        ],
+        "competitions": [
+          {
+            "id": 147893,
+            "competitionAnnualId": 271155,
+            "name": "Australian Championship",
+            "treeAvailable": false
+          },
+          {
+            "id": 72056,
+            "competitionAnnualId": 270884,
+            "name": "Filipíny - UAAP",
+            "treeAvailable": false
+          },
+          {
+            "id": 158611,
+            "competitionAnnualId": 271877,
+            "name": "Majstrovstvá Ázie - J.Kórea",
+            "treeAvailable": false
+          },
+          {
+            "id": 4054,
+            "competitionAnnualId": 271844,
+            "name": "WTA Hong Kong - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 134938,
+            "competitionAnnualId": 271771,
+            "name": "ITF Antalya - antuka",
+            "treeAvailable": true
+          },
+          {
+            "id": 158479,
+            "competitionAnnualId": 271764,
+            "name": "ITF Incheon - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 158483,
+            "competitionAnnualId": 271770,
+            "name": "ITF Sharm El Sheikh - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 128683,
+            "competitionAnnualId": 271773,
+            "name": "ITF Monastir - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 123347,
+            "competitionAnnualId": 216039,
+            "name": "UTR Pro Tennis Series Kawaguchi",
+            "treeAvailable": false
+          },
+          {
+            "id": 158494,
+            "competitionAnnualId": 271737,
+            "name": "ITF Maanshan - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 158471,
+            "competitionAnnualId": 271753,
+            "name": "ITF Antalya - antuka",
+            "treeAvailable": true
+          },
+          {
+            "id": 110046,
+            "competitionAnnualId": 190615,
+            "name": "UTR Pro Tennis Series Olomouc",
+            "treeAvailable": false
+          },
+          {
+            "id": 158489,
+            "competitionAnnualId": 271752,
+            "name": "ITF Sharm El Sheikh - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 129994,
+            "competitionAnnualId": 271755,
+            "name": "ITF Monastir - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 148427,
+            "competitionAnnualId": 271731,
+            "name": "ITF Heraklion - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 158492,
+            "competitionAnnualId": 271734,
+            "name": "ITF Fergana - tvrdý p.",
+            "treeAvailable": true
+          },
+          {
+            "id": 158485,
+            "competitionAnnualId": 271789,
+            "name": "ITF Incheon - tvrdý p., 4hra",
+            "treeAvailable": true
+          },
+          {
+            "id": 158509,
+            "competitionAnnualId": 271781,
+            "name": "ITF Maanshan - tvrdý p., 4hra",
+            "treeAvailable": false
+          },
+          {
+            "id": 148584,
+            "competitionAnnualId": 271776,
+            "name": "ITF Hamamatsu - tvrdý p., 4hra",
+            "treeAvailable": false
+          },
+          {
+            "id": 76451,
+            "competitionAnnualId": 271872,
+            "name": "ATP Taipei - tvrdý p., 4hra",
+            "treeAvailable": true
+          },
+          {
+            "id": 158499,
+            "competitionAnnualId": 271763,
+            "name": "ITF Maanshan - tvrdý p., 4hra",
+            "treeAvailable": false
+          },
+          {
+            "id": 66168,
+            "competitionAnnualId": 271950,
+            "name": "Korea Open",
+            "treeAvailable": true
+          },
+          {
+            "id": 66171,
+            "competitionAnnualId": 271930,
+            "name": "Korea Open, 4hra",
+            "treeAvailable": false
+          },
+          {
+            "id": 66169,
+            "competitionAnnualId": 271951,
+            "name": "Korea Open",
+            "treeAvailable": true
+          },
+          {
+            "id": 67723,
+            "competitionAnnualId": 269116,
+            "name": "Austrálska liga",
+            "treeAvailable": false
+          },
+          {
+            "id": 67347,
+            "competitionAnnualId": 269130,
+            "name": "Austrálska liga",
+            "treeAvailable": false
+          },
+          {
+            "id": 63180,
+            "competitionAnnualId": 261220,
+            "name": "Abu Dhabi Championship",
+            "treeAvailable": false
+          },
+          {
+            "id": 57292,
+            "competitionAnnualId": 266047,
+            "name": "International Championship",
+            "treeAvailable": true
+          },
+          {
+            "id": 88111,
+            "competitionAnnualId": 261910,
+            "name": "TTSTAR SERIES",
+            "treeAvailable": false
+          },
+          {
+            "id": 88056,
+            "competitionAnnualId": 261881,
+            "name": "Setka Cup - Ukrajina",
+            "treeAvailable": false
+          },
+          {
+            "id": 96463,
+            "competitionAnnualId": 261800,
+            "name": "TT Elite Series",
+            "treeAvailable": false
+          },
+          {
+            "id": 67345,
+            "competitionAnnualId": 262426,
+            "name": "Ochsenhausen",
+            "treeAvailable": false
+          },
+          {
+            "id": 124147,
+            "competitionAnnualId": 264415,
+            "name": "MPL Indonesia",
+            "treeAvailable": false
+          },
+          {
+            "id": 107106,
+            "competitionAnnualId": 261274,
+            "name": "NBA – eSports Battle",
+            "treeAvailable": false
+          },
+          {
+            "id": 154917,
+            "competitionAnnualId": 267171,
+            "name": "NBA – Valhalla League",
+            "treeAvailable": false
+          },
+          {
+            "id": 124067,
+            "competitionAnnualId": 261441,
+            "name": "EA Sports FC – eSports Battle (2x6 min)",
+            "treeAvailable": false
+          },
+          {
+            "id": 153399,
+            "competitionAnnualId": 265225,
+            "name": "EA Sports FC – Valkyrie Cup (2x4 min)",
+            "treeAvailable": false
+          },
+          {
+            "id": 124086,
+            "competitionAnnualId": 261440,
+            "name": "EA Sports FC – eSports Battle (2x4 min)",
+            "treeAvailable": false
+          },
+          {
+            "id": 147433,
+            "competitionAnnualId": 261277,
+            "name": "EA Sports FC – Valhalla Cup (2x4 min)",
+            "treeAvailable": false
+          },
+          {
+            "id": 127386,
+            "competitionAnnualId": 261442,
+            "name": "EA Sports FC VOLTA – eSports Battle (2x3 min)",
+            "treeAvailable": false
+          },
+          {
+            "id": 124106,
+            "competitionAnnualId": 261276,
+            "name": "Berserk League",
+            "treeAvailable": false
+          },
+          {
+            "id": 90642,
+            "competitionAnnualId": 261443,
+            "name": "NHL – eSports Battle",
+            "treeAvailable": false
+          }
+        ],
+        "matches": [
+          {
+            "id": 8659543,
+            "competitionId": 147893,
+            "sportId": -1,
+            "superSportId": 16,
+            "nameFull": "Sydney Olympic FC - Oakleigh Cannons",
+            "nameAbbr": "Sydney Olympic FC-Oakleigh Cannons",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih",
+              "redCardCounts": {
+                "homeStatistic": 0,
+                "awayStatistic": 0
+              }
+            },
+            "url": "/live/zapas/futbal-sydney-olympic-fc-oakleigh-cannons/8659543",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 44,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8732495,
+            "competitionId": 72056,
+            "sportId": -1,
+            "superSportId": 16,
+            "nameFull": "Ateneo Blue Eagles - UP Fighting Maroons",
+            "nameAbbr": "Ateneo Blue Eagles-UP Fighting Maroons",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.pol. - 4.min (0:0)",
+              "redCardCounts": {
+                "homeStatistic": 0,
+                "awayStatistic": 0
+              }
+            },
+            "url": "/live/zapas/futbal-ateneo-blue-eagles-up-fighting-maroons/8732495",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 32,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8713940,
+            "competitionId": 158611,
+            "sportId": -2,
+            "superSportId": 23,
+            "nameFull": "Japonsko - Kazachstan",
+            "nameAbbr": "Japonsko-Kazachstan",
+            "dateStart": "2026-11-05T08:00:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "2:2",
+              "statusOffer": "2.prestávka (1:1, 1:1)"
+            },
+            "url": "/live/zapas/hokej-japonsko-kazachstan/8713940",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 21,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              },
+              {
+                "icon": {
+                  "code": "i222",
+                  "type": "I_ICON",
+                  "description": "Analýzy"
+                },
+                "type": "ANALYSES",
+                "accessibilityText": "Analýzy"
+              }
+            ]
+          },
+          {
+            "id": 8733213,
+            "competitionId": 4054,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Pridankina Elena - Shubladze Alexandra",
+            "nameAbbr": "Pridankina-Shubladze",
+            "dateStart": "2026-11-05T07:02:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "1:1",
+              "statusOffer": "3.set - 7:6(6), 1:6, 1:1 (*30:40)"
+            },
+            "url": "/live/zapas/tenis-pridankina-elena-shubladze-alexandra/8733213",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 20,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              },
+              {
+                "icon": {
+                  "code": "i222",
+                  "type": "I_ICON",
+                  "description": "Analýzy"
+                },
+                "type": "ANALYSES",
+                "accessibilityText": "Analýzy"
+              }
+            ]
+          },
+          {
+            "id": 8735637,
+            "competitionId": 4054,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Wang Xinyu - Ruzic Antonia",
+            "nameAbbr": "Xinyu Wang-Ruzic",
+            "dateStart": "2026-11-05T07:04:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "1:2",
+              "statusOffer": "(3:6, 6:4, 2:6)"
+            },
+            "url": "/live/zapas/tenis-wang-xinyu-ruzic-antonia/8735637",
+            "ended": true,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736463,
+            "competitionId": 134938,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Feldmane Daniela Darta - Iushchenko Valeriia",
+            "nameAbbr": "Feldmane-Iushchenko",
+            "dateStart": "2026-11-05T08:00:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:2",
+              "statusOffer": "(1:6, 2:6)"
+            },
+            "url": "/live/zapas/tenis-feldmane-daniela-darta-iushchenko-valeriia/8736463",
+            "ended": true,
+            "notStarted": false,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8735724,
+            "competitionId": 134938,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Simionescu Diana-Ioana - Pistola Ilary",
+            "nameAbbr": "Simionescu-Pistola",
+            "dateStart": "2026-11-05T08:02:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - 5:7, 1:0 (00:00*)"
+            },
+            "url": "/live/zapas/tenis-simionescu-diana-ioana-pistola-ilary/8735724",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 14,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736721,
+            "competitionId": 134938,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Bojovic Jana - Breaz Alesia",
+            "nameAbbr": "Bojovic-Breaz",
+            "dateStart": "2026-11-05T08:06:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:1",
+              "statusOffer": "3.set - 6:1, 2:6, 0:0 (00:00*)"
+            },
+            "url": "/live/zapas/tenis-bojovic-jana-breaz-alesia/8736721",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 9,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736529,
+            "competitionId": 134938,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Atay Selina - Stabauer Theresa",
+            "nameAbbr": "Atay-Stabauer",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-atay-selina-stabauer-theresa/8736529",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736491,
+            "competitionId": 134938,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Kumru Ada - Lepskaya Anastasia",
+            "nameAbbr": "Kumru-Lepskaya",
+            "dateStart": "2026-11-05T09:40:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 4 minúty"
+            },
+            "url": "/live/zapas/tenis-kumru-ada-lepskaya-anastasia/8736491",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736770,
+            "competitionId": 134938,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Gabriel Anais - Bal Ayse",
+            "nameAbbr": "Gabriel-Bal",
+            "dateStart": "2026-11-05T09:41:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 5 minút"
+            },
+            "url": "/live/zapas/tenis-gabriel-anais-bal-ayse/8736770",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736720,
+            "competitionId": 134938,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Lauva Marija - Lacinova Adelina",
+            "nameAbbr": "Lauva-Ad.Lacinova",
+            "dateStart": "2026-11-05T09:44:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 8 minút"
+            },
+            "url": "/live/zapas/tenis-lauva-marija-lacinova-adelina/8736720",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8735372,
+            "competitionId": 158479,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Wang Jiayi - Jeong BoYoung",
+            "nameAbbr": "Jiay.Wang-Bo.Jeong",
+            "dateStart": "2026-11-05T08:21:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - 1:6, 2:1 (*15:00)"
+            },
+            "url": "/live/zapas/tenis-wang-jiayi-jeong-boyoung/8735372",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              }
+            ]
+          },
+          {
+            "id": 8737584,
+            "competitionId": 158483,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Kuharenko Polina - Smart Hollie",
+            "nameAbbr": "Kuharenko-Smart",
+            "dateStart": "2026-11-05T09:02:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 3:2 (*30:40)"
+            },
+            "url": "/live/zapas/tenis-kuharenko-polina-smart-hollie/8737584",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 2,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736781,
+            "competitionId": 158483,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Ezzat Yasmin - Tzeng Mu Jie",
+            "nameAbbr": "Ezzat-Mu Jie Tzeng",
+            "dateStart": "2026-11-05T09:03:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 3:2 (40:40*)"
+            },
+            "url": "/live/zapas/tenis-ezzat-yasmin-tzeng-mu-jie/8736781",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 13,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8737566,
+            "competitionId": 158483,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Terentyeva Alisa - El Sayed Aya",
+            "nameAbbr": "Terentyeva-A.El Sayed",
+            "dateStart": "2026-11-05T09:03:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 3:2 (*00:15)"
+            },
+            "url": "/live/zapas/tenis-terentyeva-alisa-el-sayed-aya/8737566",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 13,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736531,
+            "competitionId": 128683,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Babel Oceane - Denisenko Jana",
+            "nameAbbr": "Babel-J.Denisenko",
+            "dateStart": "2026-11-05T09:32:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/tenis-babel-oceane-denisenko-jana/8736531",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 3,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736722,
+            "competitionId": 128683,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Lizunova Anastasia - Paris Serena",
+            "nameAbbr": "A.Lizunova-Paris",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-lizunova-anastasia-paris-serena/8736722",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736528,
+            "competitionId": 128683,
+            "sportId": -7,
+            "superSportId": 43,
+            "nameFull": "Fernandez Lya - Cirotte Astrid",
+            "nameAbbr": "Ly.Fernandez-A.Cirotte",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-fernandez-lya-cirotte-astrid/8736528",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8733861,
+            "competitionId": 123347,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Tsukamoto Koji - Hirano Taiyo",
+            "nameAbbr": "Tsukamoto-Hirano",
+            "dateStart": "2026-11-05T07:30:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "1:1",
+              "statusOffer": "3.set - 3:6, 7:6(6), 4:0 (00:00*)"
+            },
+            "url": "/live/zapas/tenis-tsukamoto-koji-hirano-taiyo/8733861",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8733862,
+            "competitionId": 123347,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Motokura Yakumo - Nakanishi Seiya",
+            "nameAbbr": "Motokura-Nakanishi",
+            "dateStart": "2026-11-05T08:30:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "2.set - 6:3, 1:1 (A:40*)"
+            },
+            "url": "/live/zapas/tenis-motokura-yakumo-nakanishi-seiya/8733862",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8733988,
+            "competitionId": 123347,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Kawada Kenta - Messina Julian",
+            "nameAbbr": "K.Kawada-Messina",
+            "dateStart": "2026-11-05T08:35:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 5:4 (*00:00)"
+            },
+            "url": "/live/zapas/tenis-kawada-kenta-messina-julian/8733988",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735669,
+            "competitionId": 158494,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Te Rigele - Zhao Zhao",
+            "nameAbbr": "R.Te-Z.Zhao",
+            "dateStart": "2026-11-05T07:58:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "2.set - 7:6(3), 4:2 (30:30*)"
+            },
+            "url": "/live/zapas/tenis-te-rigele-zhao-zhao/8735669",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 11,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736464,
+            "competitionId": 158494,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Hurrion Millen - Zhao Lingxi",
+            "nameAbbr": "Hurrion-Li.Zhao",
+            "dateStart": "2026-11-05T08:02:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - 6(8):7, 1:3 (30:30*)"
+            },
+            "url": "/live/zapas/tenis-hurrion-millen-zhao-lingxi/8736464",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 13,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736661,
+            "competitionId": 158471,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Jianu Filip Cristian - Wagner Alexander",
+            "nameAbbr": "F.C.Jianu-A.Wagner",
+            "dateStart": "2026-11-05T08:00:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "2.set - 6:4, 1:2 (*00:00)"
+            },
+            "url": "/live/zapas/tenis-jianu-filip-cristian-wagner-alexander/8736661",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 14,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736515,
+            "competitionId": 158471,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Van Der Meerschen Martin - Fabre Antoni",
+            "nameAbbr": "Van Der Meerschen-Fabre",
+            "dateStart": "2026-11-05T08:01:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "2.set - 6:4, 3:1 (A:40*)"
+            },
+            "url": "/live/zapas/tenis-van-der-meerschen-martin-fabre-antoni/8736515",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 10,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8735971,
+            "competitionId": 158471,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Basile Alessio - Nannelli Mattia",
+            "nameAbbr": "A.Basile-Nannelli",
+            "dateStart": "2026-11-05T08:02:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - 5:7, 2:5 (15:15*)"
+            },
+            "url": "/live/zapas/tenis-basile-alessio-nannelli-mattia/8735971",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 11,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8735944,
+            "competitionId": 158471,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Andreescu Stefan Adrian - Toffanin Nicolo",
+            "nameAbbr": "S.A.Andreescu-Toffanin",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-andreescu-stefan-adrian-toffanin-nicolo/8735944",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8735572,
+            "competitionId": 158471,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Shylov Heorhii - Wazny Alan",
+            "nameAbbr": "Shylov-Wazny",
+            "dateStart": "2026-11-05T09:41:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 5 minút"
+            },
+            "url": "/live/zapas/tenis-shylov-heorhii-wazny-alan/8735572",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736258,
+            "competitionId": 158471,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Radjenovic Vuk - Mietusch Lieven",
+            "nameAbbr": "Radjenovic-Mietusch",
+            "dateStart": "2026-11-05T09:43:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 7 minút"
+            },
+            "url": "/live/zapas/tenis-radjenovic-vuk-mietusch-lieven/8736258",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8739126,
+            "competitionId": 110046,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Kis Balazs Rafael - Psota Jan",
+            "nameAbbr": "Kis Balazs-Psota",
+            "dateStart": "2026-11-05T08:30:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - 5:7, 1:1 (00:00*)"
+            },
+            "url": "/live/zapas/tenis-kis-balazs-rafael-psota-jan/8739126",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 22,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737427,
+            "competitionId": 158489,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Elsayed Amr - Kukasian Artur",
+            "nameAbbr": "A.Elsayed-Kukasian",
+            "dateStart": "2026-11-05T08:57:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 3:4 (*40:40)"
+            },
+            "url": "/live/zapas/tenis-elsayed-amr-kukasian-artur/8737427",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 13,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736862,
+            "competitionId": 158489,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Anavatan Melih - Ifi Nicolas",
+            "nameAbbr": "Anavatan-N.Ifi",
+            "dateStart": "2026-11-05T08:59:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 3:3 (40:40*)"
+            },
+            "url": "/live/zapas/tenis-anavatan-melih-ifi-nicolas/8736862",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 13,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736526,
+            "competitionId": 158489,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Bocchi Lorenzo - Bothma John",
+            "nameAbbr": "L.Bocchi-Bothma",
+            "dateStart": "2026-11-05T09:02:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 4:4 (*30:00)"
+            },
+            "url": "/live/zapas/tenis-bocchi-lorenzo-bothma-john/8736526",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 13,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8737091,
+            "competitionId": 158489,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Weightman Oscar - Burdet Adrien",
+            "nameAbbr": "O.Weightman-A.Burdet",
+            "dateStart": "2026-11-05T09:09:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 2:1 (00:00*)"
+            },
+            "url": "/live/zapas/tenis-weightman-oscar-burdet-adrien/8737091",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 14,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736861,
+            "competitionId": 129994,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Rivet Maxence - Bouchelaghem Cesar",
+            "nameAbbr": "Rivet-Bouchelaghem",
+            "dateStart": "2026-11-05T09:31:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/tenis-rivet-maxence-bouchelaghem-cesar/8736861",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 14,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8733852,
+            "competitionId": 129994,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Ehrenschneider Nino - Abderrahman Wissam",
+            "nameAbbr": "Ehrenschneider-Abderrahman",
+            "dateStart": "2026-11-05T09:34:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/tenis-ehrenschneider-nino-abderrahman-wissam/8733852",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736312,
+            "competitionId": 129994,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Ajdukovic Duje - Van Wyk Kris",
+            "nameAbbr": "Ajdukovic-K.Van Wyk",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-ajdukovic-duje-van-wyk-kris/8736312",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8735969,
+            "competitionId": 129994,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Rahmani Kasra - Dougaz Aziz",
+            "nameAbbr": "K.Rahmani-Dougaz",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-rahmani-kasra-dougaz-aziz/8735969",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8737443,
+            "competitionId": 129994,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Sahtali Toufik - Perego Giulio",
+            "nameAbbr": "Sahtali-G.Perego",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-sahtali-toufik-perego-giulio/8737443",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736887,
+            "competitionId": 148427,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Angelini Lorenzo - Aubriot Alexandre",
+            "nameAbbr": "Angelini-Aubriot",
+            "dateStart": "2026-11-05T09:32:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/tenis-angelini-lorenzo-aubriot-alexandre/8736887",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 14,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8732802,
+            "competitionId": 148427,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Nedic Andrej - Friberg Karl",
+            "nameAbbr": "Nedic-Friberg",
+            "dateStart": "2026-11-05T09:32:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/tenis-nedic-andrej-friberg-karl/8732802",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 14,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              },
+              {
+                "icon": {
+                  "code": "i222",
+                  "type": "I_ICON",
+                  "description": "Analýzy"
+                },
+                "type": "ANALYSES",
+                "accessibilityText": "Analýzy"
+              }
+            ]
+          },
+          {
+            "id": 8735727,
+            "competitionId": 148427,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Jones Miles - Krutykh Oleksii",
+            "nameAbbr": "M.Jones-Krutykh",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-jones-miles-krutykh-oleksii/8735727",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 6,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8736747,
+            "competitionId": 148427,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Efstathiou Melios - Perez Ramos Pablo",
+            "nameAbbr": "Mel.Efstathiou-Perez Ramos",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-efstathiou-melios-perez-ramos-pablo/8736747",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 16,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              }
+            ]
+          },
+          {
+            "id": 8735553,
+            "competitionId": 158492,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Bessonov Dmitry - Krivoshchekov Makar",
+            "nameAbbr": "D.Bessonov-Krivoshchekov",
+            "dateStart": "2026-11-05T09:34:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/tenis-bessonov-dmitry-krivoshchekov-makar/8735553",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 14,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8732028,
+            "competitionId": 158492,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Arcon Adrian - Omarkhanov Amir",
+            "nameAbbr": "Arcon-A.Omarkhanov",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-arcon-adrian-omarkhanov-amir/8732028",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8735462,
+            "competitionId": 158492,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Singh Digvijay Pratap - Hrazdil Jan",
+            "nameAbbr": "Di.P.Singh-Hrazdil",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-singh-digvijay-pratap-hrazdil-jan/8735462",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736523,
+            "competitionId": 158492,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Duhan Chirag - Murtaza Muzammil",
+            "nameAbbr": "Duhan-Muz.Murtaza",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-duhan-chirag-murtaza-muzammil/8736523",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8735593,
+            "competitionId": 158492,
+            "sportId": -4,
+            "superSportId": 43,
+            "nameFull": "Lakshmanan Aryan - Eichenseher David",
+            "nameAbbr": "Lakshmanan-Eichenseher",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-lakshmanan-aryan-eichenseher-david/8735593",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8731957,
+            "competitionId": 158485,
+            "sportId": -8,
+            "superSportId": 43,
+            "nameFull": "Y.Y.Li/Soh.Park - Nugroho/Sidorova",
+            "nameAbbr": "Y.Y.Li/Soh.Park-Nugroho/Sidorova",
+            "dateStart": "2026-11-05T07:55:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - 6(1):7, 5:3 (*30:15)"
+            },
+            "url": "/live/zapas/tenis-yylisohpark-nugrohosidorova/8731957",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 12,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              }
+            ]
+          },
+          {
+            "id": 8731779,
+            "competitionId": 158485,
+            "sportId": -8,
+            "superSportId": 43,
+            "nameFull": "M.Guo/H.Shi - D.Back/Ren",
+            "nameAbbr": "M.Guo/H.Shi-D.Back/Ren",
+            "dateStart": "2026-11-05T08:35:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - 4:6, 3:2 (*00:00)"
+            },
+            "url": "/live/zapas/tenis-mguohshi-dbackren/8731779",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 14,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              }
+            ]
+          },
+          {
+            "id": 8735972,
+            "competitionId": 158485,
+            "sportId": -8,
+            "superSportId": 43,
+            "nameFull": "Kawaguchi/Hik.Sato - A.Ito/S.Saito",
+            "nameAbbr": "Kawaguchi/Hik.Sato-A.Ito/S.Saito",
+            "dateStart": "2026-11-05T09:33:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/tenis-kawaguchihiksato-aitossaito/8735972",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 14,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              }
+            ]
+          },
+          {
+            "id": 8738369,
+            "competitionId": 158509,
+            "sportId": -8,
+            "superSportId": 43,
+            "nameFull": "Liu.An/Ya.Cao - L.Y.Liu/X.Luo",
+            "nameAbbr": "Liu.An/Ya.Cao-L.Y.Liu/X.Luo",
+            "dateStart": "2026-11-05T09:22:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 1:1 (*00:00)"
+            },
+            "url": "/live/zapas/tenis-liuanyacao-lyliuxluo/8738369",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 14,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8738380,
+            "competitionId": 158509,
+            "sportId": -8,
+            "superSportId": 43,
+            "nameFull": "Yu.Shao/Shi.Ye - Yir.Chen/X.Tang",
+            "nameAbbr": "Yu.Shao/Shi.Ye-Yir.Chen/X.Tang",
+            "dateStart": "2026-11-05T09:43:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 7 minút"
+            },
+            "url": "/live/zapas/tenis-yushaoshiye-yirchenxtang/8738380",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8737520,
+            "competitionId": 148584,
+            "sportId": -8,
+            "superSportId": 43,
+            "nameFull": "M.Ozeki/Him.Sato - Sawashiro/Yodpetch",
+            "nameAbbr": "M.Ozeki/Him.Sato-Sawashiro/Yodpetch",
+            "dateStart": "2026-11-05T09:40:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 4 minúty"
+            },
+            "url": "/live/zapas/tenis-mozekihimsato-sawashiroyodpetch/8737520",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              }
+            ]
+          },
+          {
+            "id": 8735981,
+            "competitionId": 76451,
+            "sportId": -5,
+            "superSportId": 43,
+            "nameFull": "Lammons/Withrow - A.Chandrasekar/Rai",
+            "nameAbbr": "Lammons/Withrow-A.Chandrasekar/Rai",
+            "dateStart": "2026-11-05T08:25:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "2.set - 6:4, 5:6 (*15:00)"
+            },
+            "url": "/live/zapas/tenis-lammonswithrow-achandrasekarrai/8735981",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 11,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735985,
+            "competitionId": 76451,
+            "sportId": -5,
+            "superSportId": 43,
+            "nameFull": "Donski/Poljak - R.Ho/Poljicak",
+            "nameAbbr": "Donski/Poljak-R.Ho/Poljicak",
+            "dateStart": "2026-11-05T09:35:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/tenis-donskipoljak-rhopoljicak/8735985",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 9,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8738367,
+            "competitionId": 158499,
+            "sportId": -5,
+            "superSportId": 43,
+            "nameFull": "N.H.Lin/Lorusso - Zh.Dong/X.Yang",
+            "nameAbbr": "N.H.Lin/Lorusso-Zh.Dong/X.Yang",
+            "dateStart": "2026-11-05T09:23:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 1:0 (00:00*)"
+            },
+            "url": "/live/zapas/tenis-nhlinlorusso-zhdongxyang/8738367",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 14,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              }
+            ]
+          },
+          {
+            "id": 8738366,
+            "competitionId": 158499,
+            "sportId": -5,
+            "superSportId": 43,
+            "nameFull": "Aleshchev/Storch - Ye.Jeong/Zi.Yang",
+            "nameAbbr": "Aleshchev/Storch-Ye.Jeong/Zi.Yang",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/tenis-aleshchevstorch-yejeongziyang/8738366",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736276,
+            "competitionId": 66168,
+            "sportId": 1911,
+            "superSportId": 88,
+            "nameFull": "Ng Ka Long - Ginting Sinisuka Anthony",
+            "nameAbbr": "Ka Long Ng-Ginting",
+            "dateStart": "2026-11-05T09:10:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - *12:16"
+            },
+            "url": "/live/zapas/bedminton-ng-ka-long-ginting-sinisuka-anthony/8736276",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 5,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737213,
+            "competitionId": 66171,
+            "sportId": 1914,
+            "superSportId": 88,
+            "nameFull": "Hirokami/S.Hobara - Meida/Nastine",
+            "nameAbbr": "Hirokami/S.Hobara-Meida/Nastine",
+            "dateStart": "2026-11-05T09:15:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - *15:10"
+            },
+            "url": "/live/zapas/bedminton-hirokamishobara-meidanastine/8737213",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 5,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737217,
+            "competitionId": 66171,
+            "sportId": 1914,
+            "superSportId": 88,
+            "nameFull": "Y.J.Li/Y.D.Wang - Hi.Suzuki/Yamakita",
+            "nameAbbr": "Y.J.Li/Y.D.Wang-Hi.Suzuki/Yamakita",
+            "dateStart": "2026-11-05T09:45:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 9 minút"
+            },
+            "url": "/live/zapas/bedminton-yjliydwang-hisuzukiyamakita/8737217",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735398,
+            "competitionId": 66169,
+            "sportId": 1912,
+            "superSportId": 88,
+            "nameFull": "Wiryawan Thalita Ramadhani - Pratiwi Ni Kadek Dhinda Amartya",
+            "nameAbbr": "T.R.Wiryawan-N.K.D.A.Pratiwi",
+            "dateStart": "2026-11-05T09:25:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - *6:7"
+            },
+            "url": "/live/zapas/bedminton-wiryawan-thalita-ramadhani-pratiwi-ni-kadek-dhinda-amartya/8735398",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 6,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8488839,
+            "competitionId": 67723,
+            "sportId": -12,
+            "superSportId": 7,
+            "nameFull": "Geelong Venom Ž - Townsville Fire Ž",
+            "nameAbbr": "Geelong Venom Ž-Townsville Fire Ž",
+            "dateStart": "2026-11-05T09:00:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "26:39",
+              "statusOffer": "2.št. <6min (17:29, 9:10)"
+            },
+            "url": "/live/zapas/basketbal-geelong-venom-z-townsville-fire-z/8488839",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 15,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8463369,
+            "competitionId": 67347,
+            "sportId": -11,
+            "superSportId": 7,
+            "nameFull": "Cairns Taipans - Illawarra Hawks",
+            "nameAbbr": "Cairns-Illawarra",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/basketbal-cairns-taipans-illawarra-hawks/8463369",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 21,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 7690110,
+            "competitionId": 63180,
+            "sportId": -30,
+            "superSportId": 18,
+            "nameFull": "Abu Dhabi Championship",
+            "nameAbbr": "Abu Dhabi Championship",
+            "dateStart": "2026-11-05T04:19:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "1. kolo"
+            },
+            "url": "/live/zapas/golf-abu-dhabi-championship/7690110",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 9,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i102",
+                  "type": "I_ICON",
+                  "description": "Tracker"
+                },
+                "type": "TRACKER",
+                "accessibilityText": "Trekr"
+              }
+            ]
+          },
+          {
+            "id": 8736226,
+            "competitionId": 57292,
+            "sportId": -31,
+            "superSportId": 37,
+            "nameFull": "Wilson Kyren - Fan Zhengyi",
+            "nameAbbr": "Wilson Kyren-Fan Zhengyi",
+            "dateStart": "2026-11-05T07:00:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "3:3",
+              "statusOffer": "Lepšie zo 17 | 7.frame - 6:21*"
+            },
+            "url": "/live/zapas/snooker-wilson-kyren-fan-zhengyi/8736226",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 15,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8733746,
+            "competitionId": 88111,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Hořejší Miroslav - Koldas Tomáš",
+            "nameAbbr": "Hořejší-Koldas",
+            "dateStart": "2026-11-05T09:00:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "2:1",
+              "statusOffer": "4.set - 5:9*"
+            },
+            "url": "/live/zapas/stolny-tenis-horejsi-miroslav-koldas-tomas/8733746",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              }
+            ]
+          },
+          {
+            "id": 8733747,
+            "competitionId": 88111,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Vráblík Jiří - Mousavi Taher Mohammad",
+            "nameAbbr": "Vráblík-Mousavi Taher",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/stolny-tenis-vrablik-jiri-mousavi-taher-mohammad/8733747",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 10,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "streamExclusivity": true,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Exkluzívny stream"
+                },
+                "type": "VIDEO_STREAM_EXCLUSIVITY",
+                "accessibilityText": "Exkluzívny strým",
+                "style": "IMPORTANT"
+              }
+            ]
+          },
+          {
+            "id": 8737763,
+            "competitionId": 88056,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Mukhin Vitalii - Khalenko Mykhailo",
+            "nameAbbr": "Mukhin-Khalenko",
+            "dateStart": "2026-11-05T09:20:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:3",
+              "statusOffer": ""
+            },
+            "url": "/live/zapas/stolny-tenis-mukhin-vitalii-khalenko-mykhailo/8737763",
+            "ended": true,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737871,
+            "competitionId": 88056,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Shcherbak Yuriy - Martynenko Oleh",
+            "nameAbbr": "Y.Shcherbak-Martynenko",
+            "dateStart": "2026-11-05T09:25:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:1",
+              "statusOffer": "3.set - 4:2*"
+            },
+            "url": "/live/zapas/stolny-tenis-shcherbak-yuriy-martynenko-oleh/8737871",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737665,
+            "competitionId": 88056,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Kuzmenko Dmytro - Lyman Oleksandr",
+            "nameAbbr": "D.Kuzmenko-Lyman",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "2.set - *0:0"
+            },
+            "url": "/live/zapas/stolny-tenis-kuzmenko-dmytro-lyman-oleksandr/8737665",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737966,
+            "competitionId": 88056,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Osadchyi Oleksandr - Solomko Sergey",
+            "nameAbbr": "Ol.Osadchyi-S.Solomko",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - 1:2*"
+            },
+            "url": "/live/zapas/stolny-tenis-osadchyi-oleksandr-solomko-sergey/8737966",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8738037,
+            "competitionId": 88056,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Sideltsev Sergii - Torianyk Oleh",
+            "nameAbbr": "Sideltsev-Torianyk",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - *9:9"
+            },
+            "url": "/live/zapas/stolny-tenis-sideltsev-sergii-torianyk-oleh/8738037",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 6,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737895,
+            "competitionId": 88056,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Chaikovskyi Bohdan - Romanenko Andrii",
+            "nameAbbr": "Chaikovskyi-A.Romanenko",
+            "dateStart": "2026-11-05T09:35:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/stolny-tenis-chaikovskyi-bohdan-romanenko-andrii/8737895",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735801,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Iwasyszyn Wojciech - Klocek Kamil",
+            "nameAbbr": "Iwasyszyn-Klocek",
+            "dateStart": "2026-11-05T09:20:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "1:3",
+              "statusOffer": ""
+            },
+            "url": "/live/zapas/stolny-tenis-iwasyszyn-wojciech-klocek-kamil/8735801",
+            "ended": true,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735797,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Kolodziej Krystian - Kuzmicz Jakub",
+            "nameAbbr": "K.Kolodziej-Kuzmicz",
+            "dateStart": "2026-11-05T09:20:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "1:1",
+              "statusOffer": "3.set - *7:9"
+            },
+            "url": "/live/zapas/stolny-tenis-kolodziej-krystian-kuzmicz-jakub/8735797",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735798,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Baron Mariusz - Vincenec Oliver",
+            "nameAbbr": "M.Baron-O.Vincenec",
+            "dateStart": "2026-11-05T09:20:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "2:1",
+              "statusOffer": "4.set - *10:8"
+            },
+            "url": "/live/zapas/stolny-tenis-baron-mariusz-vincenec-oliver/8735798",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 4,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735799,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Glanowski Waldemar - Slosarczyk Pawel",
+            "nameAbbr": "W.Glanowski-Slosarczyk",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.set - 6:5*"
+            },
+            "url": "/live/zapas/stolny-tenis-glanowski-waldemar-slosarczyk-pawel/8735799",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735800,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Lebek Marian - Tkaczyk Henryk",
+            "nameAbbr": "Lebek-Tkaczyk",
+            "dateStart": "2026-11-05T09:35:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "Za okamih"
+            },
+            "url": "/live/zapas/stolny-tenis-lebek-marian-tkaczyk-henryk/8735800",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735856,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Wisniewski Bartlomiej - Krčil František",
+            "nameAbbr": "B.Wisniewski-Krčil",
+            "dateStart": "2026-11-05T09:40:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 4 minúty"
+            },
+            "url": "/live/zapas/stolny-tenis-wisniewski-bartlomiej-krcil-frantisek/8735856",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735858,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Staszczyk Konrad - Olbrycht Michal",
+            "nameAbbr": "Staszczyk-Mi.Olbrycht",
+            "dateStart": "2026-11-05T09:40:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 4 minúty"
+            },
+            "url": "/live/zapas/stolny-tenis-staszczyk-konrad-olbrycht-michal/8735858",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735857,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Kurek Pawel - Pruszkowski Jakub",
+            "nameAbbr": "Kurek-Pruszkowski",
+            "dateStart": "2026-11-05T09:45:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 9 minút"
+            },
+            "url": "/live/zapas/stolny-tenis-kurek-pawel-pruszkowski-jakub/8735857",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 2,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8735859,
+            "competitionId": 96463,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Michna Dawid - Braun Josef",
+            "nameAbbr": "Michna-Braun",
+            "dateStart": "2026-11-05T09:45:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 9 minút"
+            },
+            "url": "/live/zapas/stolny-tenis-michna-dawid-braun-josef/8735859",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 2,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8732659,
+            "competitionId": 67345,
+            "sportId": 270,
+            "superSportId": 40,
+            "nameFull": "Zech Damian - Moreno Alex",
+            "nameAbbr": "Zech-A.Moreno",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": true,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "2.set - *0:0"
+            },
+            "url": "/live/zapas/stolny-tenis-zech-damian-moreno-alex/8732659",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 10,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i212",
+                  "type": "I_ICON",
+                  "description": "Štatistiky"
+                },
+                "type": "STATISTICS",
+                "accessibilityText": "Štatistiky"
+              },
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736357,
+            "competitionId": 124147,
+            "sportId": 28,
+            "superSportId": 188,
+            "nameFull": "Natus Vincere - Alter Ego",
+            "nameAbbr": "Natus Vincere-Alter Ego",
+            "dateStart": "2026-11-05T08:35:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:1",
+              "statusOffer": "Lepšie z 5 | 2. mapa"
+            },
+            "url": "/live/zapas/esporty-natus-vincere-alter-ego/8736357",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 5,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736647,
+            "competitionId": 107106,
+            "sportId": 4471,
+            "superSportId": 188,
+            "nameFull": "Miami Heat (lucker) - Detroit Pistons (Lalkoff)",
+            "nameAbbr": "Miami Heat (lucker)-Detroit Pistons (Lalkoff)",
+            "dateStart": "2026-11-05T09:15:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "50:43",
+              "statusOffer": "3.št. <1min (14:13, 18:16, 18:14)"
+            },
+            "url": "/live/zapas/esporty-miami-heat-lucker-detroit-pistons-lalkoff/8736647",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 5,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736701,
+            "competitionId": 107106,
+            "sportId": 4471,
+            "superSportId": 188,
+            "nameFull": "Detroit Pistons (Rale) - New Orleans Pelicans (Chime)",
+            "nameAbbr": "Detroit Pistons (Rale)-New Orleans Pelicans (Chime)",
+            "dateStart": "2026-11-05T09:20:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "31:52",
+              "statusOffer": "3.št. <5min (14:20, 12:27, 5:5)"
+            },
+            "url": "/live/zapas/esporty-detroit-pistons-rale-new-orleans-pelicans-chime/8736701",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736696,
+            "competitionId": 107106,
+            "sportId": 4471,
+            "superSportId": 188,
+            "nameFull": "Indiana Pacers (Knez) - Minnesota Timberwolves (rema)",
+            "nameAbbr": "Indiana Pacers (Knez)-Minnesota Timberwolves (rema)",
+            "dateStart": "2026-11-05T09:20:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "39:28",
+              "statusOffer": "2.prestávka (19:10, 20:18)"
+            },
+            "url": "/live/zapas/esporty-indiana-pacers-knez-minnesota-timberwolves-rema/8736696",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739181,
+            "competitionId": 154917,
+            "sportId": 4471,
+            "superSportId": 188,
+            "nameFull": "Brooklyn Nets (Jimmy) - Golden State Warriors (Devin)",
+            "nameAbbr": "Brooklyn Nets (Jimmy)-Golden State Warriors (Devin)",
+            "dateStart": "2026-11-05T09:16:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "49:50",
+              "statusOffer": "3.prestávka (22:8, 11:16, 16:26)"
+            },
+            "url": "/live/zapas/esporty-brooklyn-nets-jimmy-golden-state-warriors-devin/8739181",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739180,
+            "competitionId": 154917,
+            "sportId": 4471,
+            "superSportId": 188,
+            "nameFull": "New York Knicks (Tatum) - Los Angeles Lakers (Larry)",
+            "nameAbbr": "New York Knicks (Tatum)-Los Angeles Lakers (Larry)",
+            "dateStart": "2026-11-05T09:16:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "45:46",
+              "statusOffer": "4.št. <5min (19:14, 14:14, 12:16, 0:2)"
+            },
+            "url": "/live/zapas/esporty-new-york-knicks-tatum-los-angeles-lakers-larry/8739180",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737115,
+            "competitionId": 124067,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Liverpool (v1nniePuh) - Real Madrid (why)",
+            "nameAbbr": "Liverpool (v1nniePuh)-Real Madrid (why)",
+            "dateStart": "2026-11-05T09:20:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "3:4",
+              "statusOffer": "(2:3, 1:1)"
+            },
+            "url": "/live/zapas/esporty-liverpool-v1nniepuh-real-madrid-why/8737115",
+            "ended": true,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737107,
+            "competitionId": 124067,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Paris (imagin) - Atleti (goldfer)",
+            "nameAbbr": "Paris (imagin)-Atleti (goldfer)",
+            "dateStart": "2026-11-05T09:20:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "5:2",
+              "statusOffer": "(1:2, 4:0)"
+            },
+            "url": "/live/zapas/esporty-paris-imagin-atleti-goldfer/8737107",
+            "ended": true,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737101,
+            "competitionId": 124067,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Atleti (goldfer) - Bayern Munchen (Frantsuz)",
+            "nameAbbr": "Atleti (goldfer)-Bayern Munchen (Frantsuz)",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/esporty-atleti-goldfer-bayern-munchen-frantsuz/8737101",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737099,
+            "competitionId": 124067,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Real Madrid (why) - Paris (imagin)",
+            "nameAbbr": "Real Madrid (why)-Paris (imagin)",
+            "dateStart": "2026-11-05T09:38:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 2 minúty"
+            },
+            "url": "/live/zapas/esporty-real-madrid-why-paris-imagin/8737099",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739447,
+            "competitionId": 153399,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "OL Lyonnes (Alicia) - RC Lens (Nicol)",
+            "nameAbbr": "OL Lyonnes (Alicia)-RC Lens (Nicol)",
+            "dateStart": "2026-11-05T09:27:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "3:0",
+              "statusOffer": "2.pol. - 82.min (1:0, 2:0)"
+            },
+            "url": "/live/zapas/esporty-ol-lyonnes-alicia-rc-lens-nicol/8739447",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 0,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739448,
+            "competitionId": 153399,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Olympique de Marseille (Quinnie) - Nantes (Lucy)",
+            "nameAbbr": "Olympique de Marseille (Quinnie)-Nantes (Lucy)",
+            "dateStart": "2026-11-05T09:29:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:2",
+              "statusOffer": "2.pol. - 62.min (1:2, 0:0)"
+            },
+            "url": "/live/zapas/esporty-olympique-de-marseille-quinnie-nantes-lucy/8739448",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 5,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737190,
+            "competitionId": 124086,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Lyon (Tesla) - Monaco (Totti)",
+            "nameAbbr": "Lyon (Tesla)-Monaco (Totti)",
+            "dateStart": "2026-11-05T09:28:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "6:1",
+              "statusOffer": "2.pol. - 66.min (4:1, 2:0)"
+            },
+            "url": "/live/zapas/esporty-lyon-tesla-monaco-totti/8737190",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 4,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737187,
+            "competitionId": 124086,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Nice (Ganger_29) - Marseille (Maxa)",
+            "nameAbbr": "Nice (Ganger_29)-Marseille (Maxa)",
+            "dateStart": "2026-11-05T09:28:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "3:1",
+              "statusOffer": "2.pol. - 70.min (1:1, 2:0)"
+            },
+            "url": "/live/zapas/esporty-nice-ganger29-marseille-maxa/8737187",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 5,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737263,
+            "competitionId": 124086,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Bologna (LaikingDast) - Sassuolo (kraftvk)",
+            "nameAbbr": "Bologna (LaikingDast)-Sassuolo (kraftvk)",
+            "dateStart": "2026-11-05T09:31:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:1",
+              "statusOffer": "1.pol. - 45.min (1:1)"
+            },
+            "url": "/live/zapas/esporty-bologna-laikingdast-sassuolo-kraftvk/8737263",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 9,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737256,
+            "competitionId": 124086,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Roma (d1pseN) - Juventus (Upcake22)",
+            "nameAbbr": "Roma (d1pseN)-Juventus (Upcake22)",
+            "dateStart": "2026-11-05T09:31:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "1.pol. - 44.min (1:0)",
+              "labelHome": {
+                "text": "GÓL",
+                "style": "GOAL"
+              }
+            },
+            "url": "/live/zapas/esporty-roma-d1psen-juventus-upcake22/8737256",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 10,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737173,
+            "competitionId": 124086,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Nice (Ganger_29) - Monaco (Totti)",
+            "nameAbbr": "Nice (Ganger_29)-Monaco (Totti)",
+            "dateStart": "2026-11-05T09:40:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 4 minúty"
+            },
+            "url": "/live/zapas/esporty-nice-ganger29-monaco-totti/8737173",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8737176,
+            "competitionId": 124086,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Paris (Taz) - Marseille (Maxa)",
+            "nameAbbr": "Paris (Taz)-Marseille (Maxa)",
+            "dateStart": "2026-11-05T09:40:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 4 minúty"
+            },
+            "url": "/live/zapas/esporty-paris-taz-marseille-maxa/8737176",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 7,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739419,
+            "competitionId": 147433,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Juventus (Rooney) - Liverpool (Danny)",
+            "nameAbbr": "Juventus (Rooney)-Liverpool (Danny)",
+            "dateStart": "2026-11-05T09:28:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:3",
+              "statusOffer": "2.pol. - 70.min (1:3, 0:0)"
+            },
+            "url": "/live/zapas/esporty-juventus-rooney-liverpool-danny/8739419",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 2,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739437,
+            "competitionId": 147433,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Real Madrid (Eder) - Slavia Praha (Sheerpy)",
+            "nameAbbr": "Real Madrid (Eder)-Slavia Praha (Sheerpy)",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:2",
+              "statusOffer": "2.pol. - 48.min (0:2, 1:0)"
+            },
+            "url": "/live/zapas/esporty-real-madrid-eder-slavia-praha-sheerpy/8739437",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 6,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739354,
+            "competitionId": 147433,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Paris Saint-Germain (NINJA) - Olympique Lyon (Mordor)",
+            "nameAbbr": "Paris Saint-Germain (NINJA)-Olympique Lyon (Mordor)",
+            "dateStart": "2026-11-05T09:31:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "1.pol. - 34.min (0:0)"
+            },
+            "url": "/live/zapas/esporty-paris-saint-germain-ninja-olympique-lyon-mordor/8739354",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736401,
+            "competitionId": 127386,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Germany (Fireline) - Norway (Icecold)",
+            "nameAbbr": "Germany (Fireline)-Norway (Icecold)",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "2:2",
+              "statusOffer": "2.pol. <2min (2:0, 0:2)"
+            },
+            "url": "/live/zapas/esporty-germany-fireline-norway-icecold/8736401",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 6,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736405,
+            "competitionId": 127386,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Morocco (Haiko) - Czechia (Kril)",
+            "nameAbbr": "Morocco (Haiko)-Czechia (Kril)",
+            "dateStart": "2026-11-05T09:30:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "2:4",
+              "statusOffer": "2.pol. <2min (2:4, 0:0)"
+            },
+            "url": "/live/zapas/esporty-morocco-haiko-czechia-kril/8736405",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 5,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736412,
+            "competitionId": 127386,
+            "sportId": 4271,
+            "superSportId": 188,
+            "nameFull": "Czechia (Kril) - Netherlands (Dan_dragonio)",
+            "nameAbbr": "Czechia (Kril)-Netherlands (Dan_dragonio)",
+            "dateStart": "2026-11-05T09:39:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 3 minúty"
+            },
+            "url": "/live/zapas/esporty-czechia-kril-netherlands-dandragonio/8736412",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 10,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739481,
+            "competitionId": 124106,
+            "sportId": 29,
+            "superSportId": 188,
+            "nameFull": "Patapim - Sahur",
+            "nameAbbr": "Patapim-Sahur",
+            "dateStart": "2026-11-05T09:29:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "0:0",
+              "statusOffer": "Lepšie z 1 | 1.mapa - 12:13"
+            },
+            "url": "/live/zapas/esporty-patapim-sahur/8739481",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 2,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8739523,
+            "competitionId": 124106,
+            "sportId": 29,
+            "superSportId": 188,
+            "nameFull": "Patapim - Imotion",
+            "nameAbbr": "Patapim-Imotion",
+            "dateStart": "2026-11-05T09:37:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "",
+              "statusOffer": "O 1 minútu"
+            },
+            "url": "/live/zapas/esporty-patapim-imotion/8739523",
+            "ended": false,
+            "notStarted": true,
+            "countEventTables": 6,
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": []
+          },
+          {
+            "id": 8736574,
+            "competitionId": 90642,
+            "sportId": 4391,
+            "superSportId": 188,
+            "nameFull": "Carolina Hurricanes (Griba) - Florida Panthers (Smolik)",
+            "nameAbbr": "Carolina Hurricanes (Griba)-Florida Panthers (Smolik)",
+            "dateStart": "2026-11-05T09:33:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "1.tr. - 12.min (1:0)"
+            },
+            "url": "/live/zapas/esporty-carolina-hurricanes-griba-florida-panthers-smolik/8736574",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          },
+          {
+            "id": 8736587,
+            "competitionId": 90642,
+            "sportId": 4391,
+            "superSportId": 188,
+            "nameFull": "New York Rangers (Killer_77) - New Jersey Devils (Di-Akon)",
+            "nameAbbr": "New York Rangers (Killer_77)-New Jersey Devils (Di-Akon)",
+            "dateStart": "2026-11-05T09:33:00.000+01:00",
+            "tracker": false,
+            "score": {
+              "scoreOffer": "1:0",
+              "statusOffer": "1.tr. - 12.min (1:0)"
+            },
+            "url": "/live/zapas/esporty-new-york-rangers-killer77-new-jersey-devils-di-akon/8736587",
+            "ended": false,
+            "notStarted": false,
+            "countEventTables": 8,
+            "streamType": "VIDEO",
+            "tipbank": false,
+            "voiceChannel": false,
+            "icons": [
+              {
+                "icon": {
+                  "code": "i220",
+                  "type": "I_ICON",
+                  "description": "Stream"
+                },
+                "type": "VIDEO_STREAM",
+                "accessibilityText": "Strým"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

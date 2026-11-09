@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <title>Surebet – Tipsport LIVE + PRE-MATCH</title>
+  <style>
+    body { font: 13px system-ui, sans-serif; width: 360px; margin: 12px; }
+    h1 { font-size: 15px; margin: 0 0 8px; }
+    table { border-collapse: collapse; width: 100%; }
+    th { text-align: left; font-weight: 500; color: #555; padding: 2px 8px 2px 0; vertical-align: top; }
+    td { padding: 2px 0; word-break: break-word; }
+    .CONNECTED { color: #1a7f37; font-weight: 700; }
+    .STALE { color: #b26a00; font-weight: 700; }
+    .DISCONNECTED, .error { color: #c62828; font-weight: 700; }
+    label { display: block; margin: 6px 0; }
+    button { margin: 8px 6px 0 0; }
+    .note { color: #666; font-size: 12px; margin-top: 8px; }
+    h2 { font-size: 14px; margin: 12px 0 8px; }
+    input[type="url"] { box-sizing: border-box; width: 100%; padding: 7px; }
+    #auto-status { overflow-wrap: anywhere; }
+    #auto-clock { display: block; font-size: 26px; font-variant-numeric: tabular-nums; margin: 8px 0; }
+    #auto-clock[hidden] { display: none; }
+    #auto-files { overflow-wrap: anywhere; }
+    #auto-mode { font-weight: 700; color: #1a7f37; }
+    details { margin-top: 14px; border-top: 1px solid #ddd; padding-top: 10px; }
+    summary { cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>Tipsport LIVE + PRE-MATCH → receiver</h1>
+  <section aria-labelledby="auto-heading">
+    <h2 id="auto-heading">15-minútový test zápasu <span id="auto-mode" hidden></span></h2>
+    <form id="auto-form">
+      <label for="auto-match-url">Odkaz na zápas</label>
+      <input type="url" id="auto-match-url" required autocomplete="off" spellcheck="false"
+        maxlength="2048" placeholder="https://www.tipsport.sk/kurzy/zapas/… alebo …/live/zapas/…/1234567">
+      <button type="submit" id="auto-start">Spustiť 15-minútový test</button>
+      <button type="button" id="auto-cancel" disabled>Zastaviť test</button>
+    </form>
+    <p id="auto-status" role="status" aria-live="polite">Vlož odkaz a spusti test.</p>
+    <output id="auto-clock" aria-label="Zostávajúci čas" hidden></output>
+    <p id="auto-result" hidden><a id="auto-report" target="_blank" rel="noopener">Otvoriť uložený report</a></p>
+    <p id="auto-files" class="note" hidden></p>
+    <p class="note">Test si sám otvorí vlastné karty: pri PRE-MATCH odkaze športovú kartu a detail,
+      pri LIVE odkaze hlavný prehľad a detail. Detail po úvodnej snímke fyzicky zatvorí, 15 minút meria
+      iba viazanú kartu a potom otvorí kontrolný detail a uloží report. Načítanie stránok je navyše.
+      Chrome aj receiver nechaj spustené. Ak už máš tento zápas otvorený, pred spustením jeho karty zatvor.</p>
+    <p class="note">Tento automatický test nemení správanie: naďalej meria MID/UO a úvodný detail zatvára.
+      Meranie LMJPID s otvoreným detailom je ručné – používa voľby nižšie (zvoliť LIVE prehľad,
+      pridať test na detaile, obnoviť, ukončiť interval, uložiť report).</p>
+  </section>
+  <details>
+    <summary>Stav a ručné ovládanie</summary>
+  <table id="info"></table>
+  <label><input type="checkbox" id="enabled"> Sledovať karty Tipsportu</label>
+  <label><input type="checkbox" id="autoResync"> Pri STALE obnoviť LIVE kartu automaticky (max. 1× za 90 s)</label>
+  <label><input type="checkbox" id="measure"> Merací režim kapacity (predvolene vypnutý)</label>
+  <button id="watch">Sledovať aktívnu kartu (pridať)</button>
+  <button id="unwatch">Prestať sledovať aktívnu</button>
+  <button id="reload" title="Na otvorenom meranom LIVE detaile: prvé Obnoviť zachytí úvodnú snímku, ďalšie označí kontrolnú snímku.">Obnoviť aktívnu kartu (nový snapshot)</button>
+  <button id="bind-sport">Zvoliť kartu pre test (šport / LIVE prehľad)</button>
+  <button id="add-test">Sledovať testovací zápas (meranie)</button>
+  <button id="end-interval">Ukončiť interval bez detailu</button>
+  <button id="save-report" disabled>Uložiť report testu</button>
+  <a id="manual-state" target="_blank" rel="noopener" hidden></a>
+  <a id="manual-report" target="_blank" rel="noopener" hidden>Otvoriť uložený report testu</a>
+  <p id="manual-files" class="note" hidden></p>
+  <button id="clear-tests">Zrušiť testovacie zápasy</button>
+  <button id="open">Stav receivera</button>
+  <p class="note">Iba čítanie: dáta idú len na localhost. Pasívne sledovanie detailu vyžaduje výber
+    cez „Sledovať“; automatický test je samostatná, výslovne spustená výnimka pre jeden odkaz.
+    Nepoužíva priame Tipsport REST volania ani umelé odbery. Lištu „ladí tento prehliadač“
+    nezatváraj – zrušením sa sledovanie vypne. Predzápasové snímky nie sú potvrdene aktuálne pre
+    arbitráž. Ručný PRE-MATCH test: zvoľ športovú kartu, pridaj a obnov detail, po snímke ho zatvor;
+    pred kontrolným otvorením ukonči interval na športovej karte.</p>
+  <p class="note">Ručný LMJPID test (LIVE detail otvorený počas merania): zapni meranie, vypni
+auto-resync, obnov hlavný LIVE prehľad a „Zvoliť kartu pre test“ na ňom. Na detaile zápasu pridaj
+test a obnov kartu (úvodná snímka sa drží otvorená). Prvé ďalšie „Obnoviť“ na tom istom detaile
+označí kontrolnú snímku; potom detail fyzicky zatvor, na prehľade „Ukončiť interval bez detailu“,
+otvor kontrolný detail a na konci ulož report (voľba „Uložiť report testu“).</p>
+  </details>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

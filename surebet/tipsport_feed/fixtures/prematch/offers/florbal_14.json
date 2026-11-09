@@ -1,0 +1,850 @@
+{
+  "offerSuperSports": [
+    {
+      "id": {
+        "superSportId": 14
+      },
+      "name": "Florbal",
+      "tabs": [
+        {
+          "matchView": "WINNER_WHOLE_MATCH",
+          "config": {
+            "showOppName": false,
+            "showPlayerName": false,
+            "countOpp": 5
+          },
+          "name": "Zápas",
+          "subTabs": [],
+          "offerCompetitionAnnuals": [
+            {
+              "id": 268666,
+              "competitionId": 26287,
+              "name": "Švédska liga, Florbal - muži",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "sportGender": "MEN",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8658173,
+                  "nameFull": "Pixbo - Mullsjo",
+                  "competitionId": 26287,
+                  "competitionAnnualId": 268666,
+                  "competition": "Švédska liga",
+                  "sportId": 851,
+                  "shownSport": false,
+                  "sport": "Florbal - muži",
+                  "superSportId": 14,
+                  "superSport": "Florbal",
+                  "url": "/kurzy/zapas/florbal-pixbo-mullsjo/8658173",
+                  "dateClosed": "2026-11-06T19:00:00.000+01:00",
+                  "participantHome": "Pixbo",
+                  "participantVisiting": "Mullsjo",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768495333,
+                          "eventId": 2296313319,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 2.1,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T19:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768495334,
+                          "eventId": 2296313320,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.48,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T19:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768495331,
+                          "eventId": 2296313319,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 5,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T19:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768495336,
+                          "eventId": 2296313320,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 1.64,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T19:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768495332,
+                          "eventId": 2296313319,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 2.43,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T19:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50735,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8658174,
+                  "nameFull": "Linköping - Warberg",
+                  "competitionId": 26287,
+                  "competitionAnnualId": 268666,
+                  "competition": "Švédska liga",
+                  "sportId": 851,
+                  "shownSport": false,
+                  "sport": "Florbal - muži",
+                  "superSportId": 14,
+                  "superSport": "Florbal",
+                  "url": "/kurzy/zapas/florbal-linkoping-warberg/8658174",
+                  "dateClosed": "2026-11-07T15:00:00.000+01:00",
+                  "participantHome": "Linköping",
+                  "participantVisiting": "Warberg",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768496754,
+                          "eventId": 2296313882,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.17,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T15:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768496758,
+                          "eventId": 2296313883,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.03,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T15:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768496755,
+                          "eventId": 2296313882,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 9.61,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T15:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768496756,
+                          "eventId": 2296313883,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 4.18,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T15:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768496753,
+                          "eventId": 2296313882,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 8.91,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T15:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50736,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8658177,
+                  "nameFull": "Falun - IBK Dalen",
+                  "competitionId": 26287,
+                  "competitionAnnualId": 268666,
+                  "competition": "Švédska liga",
+                  "sportId": 851,
+                  "shownSport": false,
+                  "sport": "Florbal - muži",
+                  "superSportId": 14,
+                  "superSport": "Florbal",
+                  "url": "/kurzy/zapas/florbal-falun-ibk-dalen/8658177",
+                  "dateClosed": "2026-11-07T16:00:00.000+01:00",
+                  "participantHome": "Falun",
+                  "participantVisiting": "IBK Dalen",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768498066,
+                          "eventId": 2296314394,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.15,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768498069,
+                          "eventId": 2296314395,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.03,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768498065,
+                          "eventId": 2296314394,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 9.59,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768498068,
+                          "eventId": 2296314395,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 4.44,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768498064,
+                          "eventId": 2296314394,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 10.3,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50738,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8658175,
+                  "nameFull": "Nykvarns IBF - Kalmarsund",
+                  "competitionId": 26287,
+                  "competitionAnnualId": 268666,
+                  "competition": "Švédska liga",
+                  "sportId": 851,
+                  "shownSport": false,
+                  "sport": "Florbal - muži",
+                  "superSportId": 14,
+                  "superSport": "Florbal",
+                  "url": "/kurzy/zapas/florbal-nykvarns-ibf-kalmarsund/8658175",
+                  "dateClosed": "2026-11-07T16:00:00.000+01:00",
+                  "participantHome": "Nykvarns IBF",
+                  "participantVisiting": "Kalmarsund",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768497487,
+                          "eventId": 2296314156,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 3.91,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768497491,
+                          "eventId": 2296314157,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 2.24,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768497486,
+                          "eventId": 2296314156,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 5.49,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768497489,
+                          "eventId": 2296314157,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 1.21,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768497488,
+                          "eventId": 2296314156,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.55,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T16:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50737,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8658178,
+                  "nameFull": "Visby IBK - Storvreta",
+                  "competitionId": 26287,
+                  "competitionAnnualId": 268666,
+                  "competition": "Švédska liga",
+                  "sportId": 851,
+                  "shownSport": false,
+                  "sport": "Florbal - muži",
+                  "superSportId": 14,
+                  "superSport": "Florbal",
+                  "url": "/kurzy/zapas/florbal-visby-ibk-storvreta/8658178",
+                  "dateClosed": "2026-11-07T17:00:00.000+01:00",
+                  "participantHome": "Visby IBK",
+                  "participantVisiting": "Storvreta",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768500362,
+                          "eventId": 2296315260,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 25.5,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T17:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768500364,
+                          "eventId": 2296315261,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 7.29,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T17:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768500360,
+                          "eventId": 2296315260,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 14,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T17:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768500363,
+                          "eventId": 2296315261,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 1,
+                          "bettingEnabled": false,
+                          "dateClosed": "2026-11-07T17:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768500361,
+                          "eventId": 2296315260,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.05,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-07T17:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50739,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8658179,
+                  "nameFull": "IBK Lund - Jönköpings IK",
+                  "competitionId": 26287,
+                  "competitionAnnualId": 268666,
+                  "competition": "Švédska liga",
+                  "sportId": 851,
+                  "shownSport": false,
+                  "sport": "Florbal - muži",
+                  "superSportId": 14,
+                  "superSport": "Florbal",
+                  "url": "/kurzy/zapas/florbal-ibk-lund-jonkopings-ik/8658179",
+                  "dateClosed": "2026-11-08T13:00:00.000+01:00",
+                  "participantHome": "IBK Lund",
+                  "participantVisiting": "Jönköpings IK",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768500963,
+                          "eventId": 2296315502,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 4.46,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T13:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768500965,
+                          "eventId": 2296315503,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 2.49,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T13:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768500964,
+                          "eventId": 2296315502,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 5.99,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T13:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768500967,
+                          "eventId": 2296315503,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 1.16,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T13:00:00.000+01:00"
+                        },
+                        {
+                          "id": 2768500962,
+                          "eventId": 2296315502,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 1.45,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T13:00:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50740,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                },
+                {
+                  "id": 8658180,
+                  "nameFull": "Växjö - AIK Stockholm",
+                  "competitionId": 26287,
+                  "competitionAnnualId": 268666,
+                  "competition": "Švédska liga",
+                  "sportId": 851,
+                  "shownSport": false,
+                  "sport": "Florbal - muži",
+                  "superSportId": 14,
+                  "superSport": "Florbal",
+                  "url": "/kurzy/zapas/florbal-vaxjo-aik-stockholm/8658180",
+                  "dateClosed": "2026-11-08T16:30:00.000+01:00",
+                  "participantHome": "Växjö",
+                  "participantVisiting": "AIK Stockholm",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768501277,
+                          "eventId": 2296315638,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.15,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2768501279,
+                          "eventId": 2296315639,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.03,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2768501276,
+                          "eventId": 2296315638,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 9.58,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2768501280,
+                          "eventId": 2296315639,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 4.44,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2768501275,
+                          "eventId": 2296315638,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 10.3,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-08T16:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 50741,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            },
+            {
+              "id": 268664,
+              "competitionId": 32168,
+              "name": "Fínska liga, Florbal - muži",
+              "oppHeaders": [
+                "1",
+                "10",
+                "0",
+                "02",
+                "2"
+              ],
+              "tvStationName": "",
+              "sportMass": "TEAMS",
+              "sportGender": "MEN",
+              "inMySelection": false,
+              "matches": [
+                {
+                  "id": 8625347,
+                  "nameFull": "Oilers Espoo - Westend Indians",
+                  "competitionId": 32168,
+                  "competitionAnnualId": 268664,
+                  "competition": "Fínska liga",
+                  "sportId": 851,
+                  "shownSport": false,
+                  "sport": "Florbal - muži",
+                  "superSportId": 14,
+                  "superSport": "Florbal",
+                  "url": "/kurzy/zapas/florbal-oilers-espoo-westend-indians/8625347",
+                  "dateClosed": "2026-11-06T17:30:00.000+01:00",
+                  "participantHome": "Oilers Espoo",
+                  "participantVisiting": "Westend Indians",
+                  "countEventTables": 12,
+                  "hasStatistics": true,
+                  "hasLineup": false,
+                  "eventTables": [],
+                  "eventTableGroups": [],
+                  "oppRows": [
+                    {
+                      "oppsTab": [
+                        {
+                          "id": 2768922623,
+                          "eventId": 2296482413,
+                          "label": "1",
+                          "type": "1",
+                          "odd": 1.55,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2768922628,
+                          "eventId": 2296482414,
+                          "label": "10",
+                          "type": "1x",
+                          "odd": 1.23,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2768922625,
+                          "eventId": 2296482413,
+                          "label": "0",
+                          "type": "x",
+                          "odd": 5.99,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2768922627,
+                          "eventId": 2296482414,
+                          "label": "02",
+                          "type": "x2",
+                          "odd": 2.24,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:30:00.000+01:00"
+                        },
+                        {
+                          "id": 2768922624,
+                          "eventId": 2296482413,
+                          "label": "2",
+                          "type": "2",
+                          "odd": 3.68,
+                          "bettingEnabled": true,
+                          "dateClosed": "2026-11-06T17:30:00.000+01:00"
+                        }
+                      ]
+                    }
+                  ],
+                  "race": false,
+                  "number": 59435,
+                  "tracker": false,
+                  "inLive": false,
+                  "analyzes": false,
+                  "inMySelection": false,
+                  "connectToLiveScore": false,
+                  "matchOfferType": "ODD",
+                  "icons": [
+                    {
+                      "icon": {
+                        "code": "i212",
+                        "type": "I_ICON",
+                        "description": "Štatistiky"
+                      },
+                      "type": "STATISTICS",
+                      "accessibilityText": "Štatistiky"
+                    }
+                  ]
+                }
+              ],
+              "communityStatsEnabled": false,
+              "treeAvailable": false
+            }
+          ]
+        },
+        {
+          "matchView": "WINNER_FIRST_GAME_PART",
+          "config": {
+            "showOppName": false,
+            "showPlayerName": false,
+            "countOpp": 5
+          },
+          "name": "1.tretina",
+          "subTabs": [],
+          "offerCompetitionAnnuals": []
+        },
+        {
+          "matchView": "ASIAN_HANDICAP_MOST_BALANCED",
+          "config": {
+            "showOppName": true,
+            "showPlayerName": false,
+            "countOpp": 2
+          },
+          "name": "Handicap",
+          "subTabs": [],
+          "offerCompetitionAnnuals": []
+        },
+        {
+          "matchView": "WINNER_FINAL_DECISION",
+          "config": {
+            "showOppName": false,
+            "showPlayerName": false,
+            "countOpp": 2
+          },
+          "name": "Víťaz do rozhodnutia",
+          "subTabs": [],
+          "offerCompetitionAnnuals": []
+        },
+        {
+          "matchView": "ASIAN_TOTAL_MOST_BALANCED_WHOLE_MATCH",
+          "config": {
+            "showOppName": true,
+            "showPlayerName": false,
+            "countOpp": 2
+          },
+          "name": "Počet gólov",
+          "subTabs": [],
+          "offerCompetitionAnnuals": []
+        }
+      ],
+      "matchesTotalCount": 8,
+      "hiddenTabs": false,
+      "selectedTabName": "ZÁPAS",
+      "favourite": false
+    }
+  ],
+  "contentTitle": "Kurzy na Florbal",
+  "pagination": {
+    "page": 1,
+    "nextPage": false,
+    "limit": 75,
+    "offset": 0,
+    "prevPage": false
+  },
+  "incrementalOffer": false,
+  "matchesHash": 807020352
+}
