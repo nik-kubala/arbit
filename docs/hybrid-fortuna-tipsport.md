@@ -61,7 +61,7 @@ použije sa čisto PulseScore Fortuna podľa pôvodného prepínača. Ak tam nie
 
 ## Overenie a otvorené obmedzenia
 
-Prešlo 26 testov: `python -m unittest surebet.test_hybrid surebet.test_horizon surebet.test_fortuna_pulsescore`.
+Prešlo 27 testov: `python -m unittest surebet.test_hybrid surebet.test_horizon surebet.test_fortuna_pulsescore`.
 Prešli aj `python -m surebet.tests`, demo `python -m surebet.main --demo --once`,
 `node extension/test-hybrid.mjs`, `node extension/test-horizon.mjs` a kontrola syntaxe JavaScriptu panela.
 Pokryté: výber nižšej/novšej ceny, celé trhy bez miešania prenosov, chýbajúce/staré zdroje, uzamknuté trhy,
@@ -81,3 +81,24 @@ v skúšobnej prevádzke po schválení nasadenia, bez paralelného prekračovan
 
 Budúce Niké a DOXXbet: pravidlo voľby zdroja je oddelené od adaptérov, ale ich pripojenie potrebuje
 skutočnú schému PulseScore, zhodné ID/mapovanie trhov a vlastné testy. Nie sú v hybride zapnuté.
+
+## Dodatočné overenie Tipsportu 9. 11. 2026, približne 12:39
+
+Serverový log potvrdil úspešné existujúce kolá PulseScore (302 zápasov, vrátane 55 futbalových,
+149 tenisových, 6 volejbalových, 32 esports a 30 hokejových v blízkom kole). Samostatné dodatočné
+volanie PS opäť vrátilo 429, preto nebolo opakované a scanner sa nezastavoval.
+
+Otvoril sa slovenský zápas Stockport – Tranmere, ID 8716217. Pred otvorením mala uložená odpoveď
+čas 11:36:28 UTC. Test začal 11:38:57.261 UTC a nová odpoveď bola na serveri uložená 11:39:00.717 UTC:
+približne 3,456 s od začatia navigácie, vrátane načítania stránky a uploadu. Nie je to samostatná latencia API.
+Odpoveď prišla cez skutočné Chrome rozšírenie do existujúceho /api/ingest, nie priamym zápisom testu.
+
+Stránka žiadala variant `ticketBuilderId=1`; následné čítanie štandardného detailu bez tohto parametra
+potvrdilo zhodu všetkých 6 kontrolovaných cien: 1/X/2 = 1,34 / 4,59 / 6,67 a 1X/12/X2 = 1,04 / 1,15 / 2,77.
+Z odpovede vznikol regresný test výberu: so simulovaným čerstvým PS sa ponechá PS, so simulovaným
+starým PS sa použijú skutočné doručené slovenské ceny. PS čas a cena v regresii sú kontrolované vstupy,
+nie údaje úspešne načítané počas tohto živého testu.
+
+Overený je preto bežiaci prísun PS podľa logu, reálny prenos Chrome -> server a spracovanie doručenej
+odpovede lokálnym hybridom. Celý nový hybrid na produkčnom serveri, jeho plánovanie stale requestov
+a doručenie až po Telegram ešte živým testom overené neboli; main, serverový kód a nastavenia zostali bez zmeny.

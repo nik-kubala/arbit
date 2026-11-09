@@ -106,6 +106,27 @@ class HybridTests(unittest.TestCase):
         trimmed=ext._trim("https://www.tipsport.sk/rest/offer/v3/matches/8749889",data)
         self.assertEqual(ext.tipsport_markets(trimmed)[2]["h2h"],{"home":2.4,"away":1.5})
 
+    def test_stockport_capture_replaces_old_ps_and_keeps_fresh_ps(self):
+        # Skutočné slovenské ceny doručené cez Chrome 9. 11. 2026 12:39:00;
+        # PS vek/cena sú v tomto regresnom teste kontrolované vstupy, nie živá PS vzorka.
+        cells=[{"oppNumber":o,"odd":p,"active":True} for o,p in
+               [("1",1.34),("0",4.59),("2",6.67),("10",1.04),("12",1.15),("02",2.77)]]
+        path=ext.ROOT/"tipsport"/"m8716217.json";path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"ts":self.now-5,"data":{"match":{"id":8716217,
+            "nameFull":"Stockport - Tranmere","eventTables":[{"name":"Výsledok zápasu","boxes":[{"cells":cells}]}]}}}))
+        os.utime(path,(self.now-5,self.now-5))
+        def ps(age):
+            e=self.ev("pulsescore",age,2.5,book="TipsportCZ",match_id="8716217")
+            e.home,e.away="Stockport","Tranmere"
+            return e
+        fresh=self.apply(ps(30))
+        self.assertEqual(fresh.markets["h2h"]["home"][0].price,2.5)
+        stale=self.apply(ps(1000))
+        self.assertEqual(stale.markets["h2h"]["home"][0].price,1.34)
+        self.assertEqual(stale.markets["h2h"]["away"][0].price,6.67)
+        self.assertEqual(stale.markets["dc"]["X2"][0].price,2.77)
+        self.assertEqual({q.origin for outs in stale.markets.values() for qs in outs.values() for q in qs},{"chrome"})
+
     def test_tipsport_swapped_sides_and_handicap(self):
         self.capture(name="Kosice - Slovan",tables=[{"name":"Handicap v zápase","boxes":[{"cells":[
             {"name":"-1.5","odd":1.6},{"name":"+1.5","odd":2.3}]}]}])
