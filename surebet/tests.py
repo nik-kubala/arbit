@@ -653,10 +653,14 @@ def run():
     _c3.CRYPTO_BOOKS, _c3.CRYPTO_NAMES = ["stake", "melbet", "thunderpick"], ["stake", "melbet", "thunderpick"]
     _c3.SILENT_BOOKS = ["pinnacle", "stake", "melbet", "thunderpick"]
     _m3._CRYPTO_NOTIFIER.clear()
+    _c3.CRYPTO_SEND, _send3 = True, _c3.CRYPTO_SEND
+    _m3._CRYPTO_OBS[:] = [__import__("surebet.crypto_backtest", fromlist=["Observer"]).Observer(_d3 / "cb.jsonl")]
     k3 = _K()
     try:
         _m3.scan_once([_P3()], k3, {})
     finally:
+        _c3.CRYPTO_SEND = _send3
+        _m3._CRYPTO_OBS.clear()
         _m3.HISTORY_FILE, _m3.SENT_FILE, _m3.STATE_FILE, _c3.CRYPTO_BOOKS, _c3.CRYPTO_NAMES, _c3.SILENT_BOOKS = _o3
         _m3._CRYPTO_NOTIFIER.clear()
     crypto_msgs = [m for m in k3.msgs if m.startswith("🪙")]
@@ -676,11 +680,47 @@ def run():
     _o5 = (_c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT, _m5.HISTORY_FILE)
     _c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT = ["stake", "melbet"], ["stake", "melbet"], 1.0, 3.0
     _m5._CRYPTO_NOTIFIER.clear(); s5 = _S5()
+    _send5 = _c5.CRYPTO_SEND; _c5.CRYPTO_SEND = True
+    _m5._CRYPTO_OBS[:] = [__import__("surebet.crypto_backtest", fromlist=["Observer"]).Observer(_P(_tf4.mkdtemp()) / "c5.jsonl")]
     try:
         assert _m5._crypto_scan([c2], s5, {}, {}) == 0 and not s5.msgs, s5.msgs
     finally:
+        _c5.CRYPTO_SEND = _send5
+        _m5._CRYPTO_OBS.clear()
         _c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT, _m5.HISTORY_FILE = _o5
         _m5._CRYPTO_NOTIFIER.clear()
+    # 🪙 KRYPTO backtest: všetky kombinácie (nie len najlepšia), sledovanie trvania a report podľa kombinácií
+    import tempfile as _tf6
+    from .crypto_backtest import Observer, find_all, load as _cl, summary as _cs, report as _cr
+    _t6 = datetime.now(timezone.utc) + timedelta(hours=3)
+    k6 = Event("k6", "soccer", "L", "Coin A", "Coin B", _t6)
+    k6.add_quote("totals_2.5", "over", Quote("Stake", 2.20)); k6.add_quote("totals_2.5", "over", Quote("Melbet", 2.15))
+    k6.add_quote("totals_2.5", "under", Quote("BC.Game", 2.05)); k6.add_quote("totals_2.5", "under", Quote("Thunderpick", 1.80))
+    k6.add_quote("totals_2.5", "under", Quote("Bet365", 2.60))             # nie krypto – ignorovať
+    names = ["stake", "melbet", "bc.game", "thunderpick"]
+    obs = find_all([k6], names, 3.0)
+    combos6 = sorted(" + ".join(o["books"]) for o in obs)
+    # Stake 2.20 + BC.Game 2.05 = +6,1 %; Melbet 2.15 + BC.Game 2.05 = +4,9 %; s Thunderpick 1.80 < 3 %
+    assert combos6 == ["BC.Game + Melbet", "BC.Game + Stake"], combos6
+    d6 = _P(_tf6.mkdtemp()) / "c.jsonl"
+    ob = Observer(d6)
+    ob.update(obs, now=1000); ob.update(obs, now=1030); ob.update(obs[:1], now=1060)   # jeden zmizol po 30 s
+    ob.update([], now=1100)                                                               # druhý po 60 s
+    rows6 = _cl(d6)
+    assert sorted(r["duration"] for r in rows6) == [30.0, 60.0] and all(r["scans"] >= 2 for r in rows6), rows6
+    sm = _cs(rows6)
+    assert sm["surebetov"] == 2 and {k for k, _ in sm["kombinacie"]} == {"BC.Game + Melbet", "BC.Game + Stake"}, sm
+    assert dict(sm["stavkovky"])["BC.Game"]["n"] == 2 and _cs(rows6, 45)["surebetov"] == 1
+    assert "BC.Game + Stake" in _cr(rows6)
+    # PulseScore: neznáma stávkovka (404) sa na hodinu vynechá, nespamuje každé 2 s
+    from .providers.pulsescore import PulseScoreBook as _PSB
+    pb6 = _PSB("k", "neexistuje", ["soccer"])
+    calls6 = []
+    def _g404(path, **kw):
+        calls6.append(path); pb6._last_status = 404; return None
+    pb6._get = _g404
+    pb6.fetch(); pb6.fetch()
+    assert len(calls6) == 1, calls6
     print("Všetky testy prešli ✅")
 
 

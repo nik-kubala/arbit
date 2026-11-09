@@ -324,11 +324,14 @@ class PulseScoreBook:
                 return None
             if r.status_code == 429:
                 continue
+            self._last_status = r.status_code
             if r.status_code != 200:
                 log.warning("%s %s: %s %s", self.name, path, r.status_code, r.text[:150])
                 return None
             return fast_json(r)
         return None
+
+    _last_status = 0
 
     def fetch(self) -> list[Event]:
         fresh: dict[str, Event] = {}
@@ -344,11 +347,19 @@ class PulseScoreBook:
         horizon = now + self.max_hours * 3600 if self.max_hours else float("inf")
         self._known = {k: e for k, e in self._known.items() if now < e.start.timestamp() <= horizon}
         reached: dict[str, float] = {}          # šport -> začiatok posledného stiahnutého zápasu (blízke kolo)
+        skip = self.__dict__.setdefault("_skip_until", {})
         for sport in self.sports:
             n = 0
+            if now < skip.get(sport, 0):
+                continue                  # stávkovka/šport na PulseScore neexistuje (404) – skúsiť o hodinu
             for page in range(1, self.max_pages + 1):
+                self._last_status = 0
                 data = self._get(f"/{sport}/events", page=page, limit=30)
                 if not data:
+                    if self._last_status == 404:
+                        skip[sport] = now + 3600
+                        log.warning("%s %s: PulseScore 404 – vynechávam na 1 h (zlý názov stávkovky/šport?)",
+                                    self.name, sport)
                     complete = False      # strana zlyhala – zvyšok športu ostane z minulého cyklu
                     break
                 if not isinstance(data, dict) or not isinstance(data.get("events"), list):

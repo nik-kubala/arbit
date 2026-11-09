@@ -99,6 +99,7 @@ SETTINGS = {
     "PULSESCORE_BOOKS_SPORTS": ("Ďalšie stávkovky – športy", "text"),
     "CRYPTO_BOOKS": ("🪙 KRYPTO – stávkovky porovnávané len medzi sebou (napr. stake,bcgame,melbet,thunderpick; prázdne = vypnuté)", "text"),
     "CRYPTO_MIN_PROFIT": ("🪙 KRYPTO – minimálny zisk (%)", "number"),
+    "CRYPTO_SEND": ("🪙 KRYPTO – posielať do Telegramu (1 = áno, 0 = len zber na backtest)", "number"),
     "CRYPTO_MAX_AGE_MIN": ("🪙 KRYPTO – max. vek kurzu (min, 0 = bez limitu)", "number"),
     "LIVE_BOOKS": ("LIVE aj z ďalších stávkoviek (napr. ps3838,orbitxch)", "text"),
     "EXCHANGE_COMMISSION": ("Burza (Orbit) – provízia z výhry, napr. 0.03 = 3 %", "number"),
@@ -731,6 +732,14 @@ def create_app() -> Flask:
             hint = {401: "neplatný token", 403: "token nemá prístup", 404: "repozitár/vetva neexistuje alebo token nemá prístup"}
             return jsonify(error=f"GitHub {r.status_code}: {hint.get(r.status_code, r.text[:150])}"), 502
         return apply_zip(r.content, version_label=f"{repo}@{branch}")
+
+    @app.get("/api/crypto-report")
+    def crypto_report():
+        """🪙 KRYPTO backtest – kombinácie stávkoviek so surebetmi (min=X: len trvajúce aspoň X s)."""
+        from .crypto_backtest import load, report, summary
+        rows = load()
+        md = float(request.args.get("min", 0) or 0)
+        return jsonify(text=report(rows, md), summary=summary(rows, md))
 
     @app.get("/api/version")
     def version():
