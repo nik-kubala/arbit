@@ -1,0 +1,95 @@
+"""Fortuna(SK) z PulseScore: rovnaká stávkovka FortunaSK ako vlastný zber.
+
+Schéma: https://api.pulsescore.net/api/fortuna-sk/doc
+Hokej REGULAR_TIME = 60 min; FULL_TIME = do rozhodnutia.
+Volejbalové body sa nesmú zameniť za sety.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from math import isfinite
+
+from .pulsescore import PulseScoreTipsport
+
+
+def parse_fortuna(raw: dict, sport: str):
+    if raw.get("live") or not all(raw.get(k) for k in ("home", "away", "startTime")):
+        return None
+    result = None
+    for market in raw.get("markets") or []:
+        if not market.get("isActive", True) or market.get("suspended"):
+            continue
+        canon = (market.get("canonicalMarket") or "").upper()
+        period = (market.get("period") or "").upper()
+        parser_sport, prefix = sport, ""
+        m = dict(market)
+        if sport == "soccer":
+            if period == "FIRST_HALF":
+                canon = {"HALF_TIME_RESULT": "MATCH_RESULT", "HALF_TIME_OVER_UNDER": "OVER_UNDER"}.get(canon, canon)
+                if canon not in ("MATCH_RESULT", "OVER_UNDER"):
+                    continue
+            elif period != "FULL_TIME":
+                continue
+        elif sport == "icehockey":
+            if period not in ("REGULAR_TIME", "FULL_TIME"):
+                continue
+            if canon in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
+                if period == "REGULAR_TIME":
+                    parser_sport = "soccer"   # trojcestný výsledok, nižšie h2h -> h2h_regtime
+            elif canon in ("OVER_UNDER", "ASIAN_HANDICAP"):
+                parser_sport = "soccer"       # rovnaká matematika, oddelené kľúče riadneho času
+                prefix = "rt_" if period == "REGULAR_TIME" else ""
+            elif canon == "DOUBLE_CHANCE" and period == "REGULAR_TIME":
+                parser_sport = "soccer"
+            else:
+                continue
+            m["period"] = "FULL_TIME"
+        elif sport == "volleyball":
+            if period != "FULL_TIME":
+                continue
+            if canon in ("TOTAL_SETS", "SET_HANDICAP"):
+                canon = {"TOTAL_SETS": "OVER_UNDER", "SET_HANDICAP": "ASIAN_HANDICAP"}[canon]
+                parser_sport, prefix = "soccer", "sets_"
+            elif canon not in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
+                continue
+        elif sport == "tennis":
+            if period != "FULL_TIME" or canon not in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
+                continue
+        else:
+            continue
+        m["canonicalMarket"] = canon
+        sels = []
+        for selection in market.get("selections") or []:
+            if selection.get("suspended") or not selection.get("isActive", True):
+                continue
+            try:
+                price = float(selection.get("odds") or 0)
+                if isfinite(price) and price > 1:
+                    sels.append(selection)
+            except (TypeError, ValueError):
+                continue
+        m["selections"] = sels
+        # Hokej REGULAR_TIME bez remízy nie je trh do rozhodnutia.
+        if sport == "icehockey" and canon in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
+            outcomes = {s.get("canonicalOutcome") for s in sels}
+            if outcomes != ({"HOME", "DRAW", "AWAY"} if period == "REGULAR_TIME" else {"HOME", "AWAY"}):
+                continue
+        part = PulseScoreTipsport._parse(dict(raw, markets=[m]), parser_sport, "FortunaSK", "ps-fortuna-sk")
+        if not part:
+            continue
+        if result is None:
+            result = replace(part, sport=sport, markets={})
+        for key, outcomes in part.markets.items():
+            for quotes in outcomes.values():
+                for quote in quotes:
+                    quote.link = event_link(raw)
+            if sport == "icehockey" and period == "REGULAR_TIME" and key == "h2h":
+                key = "h2h_regtime"
+            result.markets.setdefault(prefix + key, {}).update(outcomes)
+    return result
+
+
+def event_link(raw: dict) -> str:
+    slug = raw.get("slug")
+    return "https://www.ifortuna.sk" + slug if isinstance(slug, str) and slug.startswith("/stavkovanie/") \
+        else "https://www.ifortuna.sk/stavkovanie"

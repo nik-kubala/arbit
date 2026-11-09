@@ -85,7 +85,7 @@ SETTINGS = {
     "PROVIDERS": ("Zdroje", "providers"),
     "PULSESCORE_SPORTS": ("Tipsport – športy", "text"),
     "BET365_SPORTS": ("Bet365 – športy", "text"),
-    "PULSESCORE_BOOKS": ("Ďalšie stávkovky z PulseScore (napr. ps3838,stake,bcgame,melbet,thunderpick)", "text"),
+    "PULSESCORE_BOOKS": ("Ďalšie stávkovky z PulseScore (napr. ps3838,stake,fortuna-sk); fortuna-sk nahradí vlastný zdroj Fortuny", "text"),
     "PULSESCORE_BOOKS_SPORTS": ("Ďalšie stávkovky – športy", "text"),
     "LIVE_BOOKS": ("LIVE aj z ďalších stávkoviek (napr. ps3838,orbitxch)", "text"),
     "EXCHANGE_COMMISSION": ("Burza (Orbit) – provízia z výhry, napr. 0.03 = 3 %", "number"),
@@ -1002,3 +1002,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

@@ -18,6 +18,10 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
 - Testy: `python -m surebet.tests`, ukážka bez API: `python -m surebet.main --demo --once`
 
 ## Pravidlá
+- Nová Fortuna(SK) z PulseScore je pripravená na `codex/fortuna-pulsescore`, zatiaľ nenasadená.
+  Pozri `docs/fortuna-pulsescore.md`. Zapnutie: pridať `fortuna-sk` do `PULSESCORE_BOOKS`; pri kľúči nahradí
+  Fortuna zdroj z rozšírenia aj priamy adaptér (identita stále FortunaSK). LIVE bez zmien.
+  Testy: `python -m unittest surebet.test_fortuna_pulsescore` + pôvodné testy + demo.
 - **Nikdy necommituj `.env`** ani API kľúče, tokeny, chat ID či heslá. Tajné hodnoty patria len do `.env`.
 - Neobchádzaj ochranu stávkoviek (CAPTCHA, anti-bot, geoblokácia, rotovanie proxy) – len oficiálne API
   alebo verejné dáta v šetrnom tempe. PulseScore povoľuje max. 1 request/s na stávkovku.

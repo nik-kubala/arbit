@@ -266,6 +266,7 @@ BOOK_NAMES = {"tipsport": "TipsportCZ", "ps3838": "Pinnacle (PS3838)", "stake": 
               "melbet": "Melbet", "thunderpick": "Thunderpick", "fanduel": "FanDuel", "draftkings": "DraftKings",
               "kalshi": "Kalshi", "polymarket": "Polymarket (PS)"}
 BOOK_NAMES.update({"orbitxch": "Orbit (Betfair)", "bfb247": "BFB247 (Betfair)"})
+BOOK_NAMES["fortuna-sk"] = "FortunaSK"  # rovnaká identita ako vlastný zber, nie ďalšia stávkovka
 BOOK_LINK: dict = {}          # odkazy na zápas zatiaľ nepoznáme (slug nie je pri všetkých)
 EXCHANGES = {"orbitxch", "bfb247"}
 RATE = {"ps3838": 0.36}       # PS3838 povoľuje 3 requesty/s, ostatné 1/s
@@ -301,7 +302,8 @@ class PulseScoreBook:
         self.name = BOOK_NAMES.get(book, book)
         self.group = f"ps-{book}"          # vlastný limit requestov – sťahuje sa súbežne s ostatnými
         self._known: dict[str, Event] = {}  # posledné známe zápasy (počas sťahovania ostávajú platné)
-        self.sports = [x for x in sports if x in SPORTS]
+        self.sports = [x for x in sports if x in SPORTS
+                       and (book != "fortuna-sk" or x in ("soccer", "tennis", "ice-hockey", "volleyball"))]
         self.session = requests.Session()
         self.session.headers.update({"X-Secret": api_key, "Accept": "application/json"})
 
@@ -342,7 +344,11 @@ class PulseScoreBook:
                     if self.book in EXCHANGES:
                         from .. import config
                         raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
-                    ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
+                    if self.book == "fortuna-sk":
+                        from .fortuna_pulsescore import parse_fortuna
+                        ev = parse_fortuna(raw, SPORTS[sport])
+                    else:
+                        ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
                     if ev and not raw.get("live") and ev.start.timestamp() <= horizon:
                         fresh[ev.id] = ev
                         n += 1
@@ -409,8 +415,13 @@ class PulseScoreEventDetail:
             if book in EXCHANGES:
                 from .. import config
                 raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
-            ev = PulseScoreTipsport._parse(raw, sport, bookmaker, f"ps-{book}")
+            if book == "fortuna-sk":
+                from .fortuna_pulsescore import parse_fortuna
+                ev = parse_fortuna(raw, sport)
+            else:
+                ev = PulseScoreTipsport._parse(raw, sport, bookmaker, f"ps-{book}")
         self._cache[key] = (time.time(), ev)
         if len(self._cache) > 2000:
             self._cache = {k: v for k, v in self._cache.items() if time.time() - v[0] < self.cache_sec}
         return ev
+

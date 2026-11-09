@@ -81,9 +81,11 @@ def build_providers(demo: bool):
         from .providers import Throttled
         from .providers.extension import ExtensionFeed
         for book in config.EXTENSION_BOOKS:
+            if book == "fortuna" and "fortuna-sk" in config.PULSESCORE_BOOKS and config.PULSESCORE_KEY:
+                continue   # jeden aktívny zdroj Fortuny; nemiešať staré a nové kurzy tej istej stávkovky
             f = ExtensionFeed(book, config.INGEST_MAX_AGE_MIN, config.MAX_HOURS_AHEAD)
             providers.append(Throttled(f, 2, f.name, group=f.group))   # 9. 11.: 5 -> 2 s (tipy zo SK o ~3 s skôr)
-    if "fortuna" in config.PROVIDERS:
+    if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in config.PULSESCORE_BOOKS and config.PULSESCORE_KEY):
         from .providers import Throttled
         from .providers.fortuna import Fortuna
         providers.append(Throttled(Fortuna(max_hours=config.MAX_HOURS_AHEAD, detail_max=config.FORTUNA_DETAIL_MAX),
