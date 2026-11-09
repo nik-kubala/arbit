@@ -71,6 +71,7 @@ SETTINGS = {
     "LIVE_SPORTS": ("LIVE – športy", "text"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
     "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
+    "BET365_VERIFY_FETCH": ("Bet365 – overovať tip stiahnutím detailu zápasu (1) / nie, len porovnanie s trhom (0)", "number"),
     "BET365_SPARE_BELOW": ("Bet365 – voľný limit: keď za minútu išlo menej ako X requestov, detail líg častejšie (0 = vypnuté)", "number"),
     "BET365_NEAR_PREFETCH": ("Bet365 – predstih: čerstvý detail zápasov blízko surebetu z voľného limitu (1 = áno, 0 = nie)", "number"),
     "BET365_NEAR_PER_MIN": ("Bet365 – predstih: max. zápasov za minútu", "number"),

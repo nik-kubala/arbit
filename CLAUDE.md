@@ -186,4 +186,11 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   pre to, čo má stránka otvorené, a rozšírenie z odpovedí ID kurzov zahadzuje – nespracované.
   **9. 11. 10:05 používateľ: do main len časť rozšírenia (4); Bet365 (1–3) „doriešime spolu“** – v kóde, ale vypnuté:
   `BET365_SPARE_BELOW=0`, `BET365_NEAR_PREFETCH=0`, `BET365_OVERLAY=0` (zapnúť: 35 / 1 / 1).
+- **9. 11. 2026 10:10: Bet365 bez overovania (vetva `feature/b365-bez-overovania`)** – používateľ: „nechceme míňať požiadavky
+  na overovanie pre Bet365, nech sa kurzy overujú niekde inde“. `BET365_VERIFY_FETCH=0`: žiadne `/events/{fi}` pred odoslaním;
+  ostávajú filtre bez requestov (vek kurzu 5/15 min, mimo trhu 3 %/8 %, starý zápas 10 %, neoverený šport). Celý limit ide na ligy:
+  pauza medzi kolami 3 s (`BET365_DETAIL_SPARE_SEC`, namiesto 30 s), vzdialené ligy každých 5 min pri využití < 50/min.
+  Príčina 429 (141 od polnoci): RateLimiter strážil len začiatky requestov 1 s od seba, ale liga (8–15 MB) sa sťahuje niekoľko s
+  a medzitým začal ďalší request (zoznam, hokej) -> súbežné requesty = 429. Teraz `RateLimiter.exclusive`: requesty Bet365
+  sa neprekrývajú. Návrat: `BET365_VERIFY_FETCH=1` (overovanie + pauza 30 s ako predtým).
 

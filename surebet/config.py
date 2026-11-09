@@ -74,6 +74,9 @@ BET365_DETAIL_WARM_SEC = int(os.getenv("BET365_DETAIL_WARM_SEC", "600"))     # o
 BET365_DETAIL_WORKERS = int(os.getenv("BET365_DETAIL_WORKERS", "1"))   # 2 = 429 od PulseScore (7. 11.) – nechať 1
 # Pred odoslaním prematch surebetu stiahnuť čerstvý detail zápasu z Bet365 (výpis ligy býva starý 20–45 min)
 BET365_VERIFY = os.getenv("BET365_VERIFY", "1") == "1"
+# 9. 11. 10:07 (používateľ): „nechceme míňať požiadavky na overovanie Bet365, nech sa kurzy overujú niekde inde“ –
+# 0 = žiadne /events/{fi} pred odoslaním; filtre (vek kurzu, mimo trhu, starý zápas) ostávajú. 1 = ako predtým.
+BET365_VERIFY_FETCH = int(os.getenv("BET365_VERIFY_FETCH", "0"))
 BET365_VERIFY_AGE_SEC = int(os.getenv("BET365_VERIFY_AGE_SEC", "60"))   # overiť, ak je kurz starší
 BET365_VERIFY_MAX = int(os.getenv("BET365_VERIFY_MAX", "6"))             # max. zápasov za jeden sken
 BET365_TRACK_SEC = int(os.getenv("BET365_TRACK_SEC", "0"))      # >0 = odoslaný tip: čerstvý Bet365 každých X s s prednosťou (0 = vypnuté)
@@ -92,8 +95,8 @@ BET365_VERIFY_NEAR = float(os.getenv("BET365_VERIFY_NEAR", "-1.5"))      # overi
 # 9. 11.: voľný limit Bet365 (v noci / mimo špičky je využitých ~15 z 60 req/min) – využiť na čerstvejšie kurzy.
 # Keď za poslednú minútu išlo menej ako BET365_SPARE_BELOW requestov: detail líg s pauzou BET365_DETAIL_SPARE_SEC
 # (namiesto BET365_DETAIL_INTERVAL_SEC) a vzdialenejšie ligy každých BET365_DETAIL_WARM_SPARE_SEC (5 min namiesto 10 min).
-BET365_SPARE_BELOW = int(os.getenv("BET365_SPARE_BELOW", "0"))   # 9. 11. 10:05: zatiaľ vypnuté (používateľ: Bet365 doriešime spolu); návrh 35           # 0 = vypnuté (ako pred 9. 11.)
-BET365_DETAIL_SPARE_SEC = int(os.getenv("BET365_DETAIL_SPARE_SEC", "8"))
+BET365_SPARE_BELOW = int(os.getenv("BET365_SPARE_BELOW", "50"))   # 9. 11. 10:10: zapnuté (bez overovania netreba rezervu)           # 0 = vypnuté (ako pred 9. 11.)
+BET365_DETAIL_SPARE_SEC = int(os.getenv("BET365_DETAIL_SPARE_SEC", "3"))
 BET365_DETAIL_WARM_SPARE_SEC = int(os.getenv("BET365_DETAIL_WARM_SPARE_SEC", "300"))
 # Predstih: zápasy blízko surebetu (najlepšie kurzy dávajú zisk od BET365_NEAR_PCT %) – čerstvý detail zápasu Bet365
 # (/events/{fi}, čerstvejší ako výpis ligy) na pozadí, len keď je limit voľný (< BET365_NEAR_BELOW za minútu).

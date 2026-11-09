@@ -64,6 +64,13 @@ class RateLimiter:
                 del h[:200]
 
     @classmethod
+    def exclusive(cls, key: str) -> threading.Lock:
+        """Zámok na celý request: PulseScore ráta aj súbežné requesty (veľká liga sa sťahuje niekoľko s
+        a medzitým začal ďalší request -> 429). Drží sa počas sťahovania, takže requesty sa neprekrývajú."""
+        with cls._guard:
+            return cls._locks.setdefault(key + "#x", threading.Lock())
+
+    @classmethod
     def used(cls, key: str, sec: float = 60) -> int:
         """Koľko requestov na stávkovku išlo za posledných `sec` sekúnd (koľko limitu je voľného)."""
         now = time.time()

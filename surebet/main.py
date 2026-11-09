@@ -274,6 +274,10 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     global _b365_verifier
     if not config.BET365_VERIFY or not config.PULSESCORE_KEY:
         return surebets
+    if not config.BET365_VERIFY_FETCH:
+        # 9. 11. (používateľ): žiadne požiadavky na overovanie Bet365 – kurz sa kontroluje porovnaním s trhom
+        # (Pinnacle/Betfair/Stake, mäkké SK) a vekom kurzu; celý limit ide na detail líg
+        return surebets
     if _b365_verifier is None:
         from .providers.bet365_pulsescore import Bet365Event
         _b365_verifier = Bet365Event(config.PULSESCORE_KEY)

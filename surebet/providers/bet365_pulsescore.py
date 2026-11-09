@@ -105,12 +105,15 @@ class _Base:
         for attempt in range(4):
             if attempt:
                 time.sleep(2.5 * attempt)
-            RateLimiter.wait("bet365", 1.05 / config.PULSESCORE_RPS)   # max 1 request/s na stávkovku (spoločné s live)
-            try:
-                r = self.session.get(BASE + path, params=params, timeout=120)
-            except requests.RequestException as e:
-                log.warning("Bet365 %s: %s", path, e)
-                return None
+            with RateLimiter.exclusive("bet365"):   # 9. 11.: requesty sa neprekrývajú (súbežné = 429)
+                RateLimiter.wait("bet365", 1.05 / config.PULSESCORE_RPS)   # max 1 request/s na stávkovku
+                try:
+                    r = self.session.get(BASE + path, params=params, timeout=120)
+                    if r.status_code == 200:
+                        r.content                    # stiahnuť celé telo ešte pod zámkom
+                except requests.RequestException as e:
+                    log.warning("Bet365 %s: %s", path, e)
+                    return None
             if r.status_code == 429:      # limit – počkaj a skús znova
                 _Base.n429 += 1
                 RateLimiter.backoff("bet365", 2.0 * (attempt + 1))
@@ -243,7 +246,10 @@ class Bet365Detail(_Base):
 
     def next_interval(self, interval: float) -> float:
         """Pauza medzi kolami: keď je limit voľný, kratšia (BET365_DETAIL_SPARE_SEC)."""
-        return min(interval, getattr(config, "BET365_DETAIL_SPARE_SEC", interval)) if self._spare() else interval
+        short = min(interval, getattr(config, "BET365_DETAIL_SPARE_SEC", interval))
+        if not getattr(config, "BET365_VERIFY_FETCH", 1):   # bez overovania netreba nechávať rezervu v limite
+            return short
+        return short if self._spare() else interval
 
     def _all(self) -> list[Event]:
         return [ev for evs in self._by_league.values() for ev in evs]
