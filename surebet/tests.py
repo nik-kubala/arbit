@@ -447,10 +447,12 @@ def run():
         def cached(self, fi, sport):
             return (_now - 5, _fe) if fi == "77" else None
     _old, _mn._b365_verifier = _mn._b365_verifier, _V()
+    _oo, _mn.config.BET365_OVERLAY = _mn.config.BET365_OVERLAY, 1
     try:
         _mn._b365_overlay([_me])
     finally:
         _mn._b365_verifier = _old
+        _mn.config.BET365_OVERLAY = _oo
     _b = {q.bookmaker: q.price for q in _me.markets["h2h"]["home"]}
     assert _b == {"Bet365": 1.95, "TipsportCZ": 1.75}, _b
     assert _me.markets["h2h_regtime"]["home"][0].price == 2.40          # trh, ktorý detail nemá, ostal

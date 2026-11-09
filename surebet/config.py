@@ -92,13 +92,14 @@ BET365_VERIFY_NEAR = float(os.getenv("BET365_VERIFY_NEAR", "-1.5"))      # overi
 # 9. 11.: voľný limit Bet365 (v noci / mimo špičky je využitých ~15 z 60 req/min) – využiť na čerstvejšie kurzy.
 # Keď za poslednú minútu išlo menej ako BET365_SPARE_BELOW requestov: detail líg s pauzou BET365_DETAIL_SPARE_SEC
 # (namiesto BET365_DETAIL_INTERVAL_SEC) a vzdialenejšie ligy každých BET365_DETAIL_WARM_SPARE_SEC (5 min namiesto 10 min).
-BET365_SPARE_BELOW = int(os.getenv("BET365_SPARE_BELOW", "35"))           # 0 = vypnuté (ako pred 9. 11.)
+BET365_SPARE_BELOW = int(os.getenv("BET365_SPARE_BELOW", "0"))   # 9. 11. 10:05: zatiaľ vypnuté (používateľ: Bet365 doriešime spolu); návrh 35           # 0 = vypnuté (ako pred 9. 11.)
 BET365_DETAIL_SPARE_SEC = int(os.getenv("BET365_DETAIL_SPARE_SEC", "8"))
 BET365_DETAIL_WARM_SPARE_SEC = int(os.getenv("BET365_DETAIL_WARM_SPARE_SEC", "300"))
 # Predstih: zápasy blízko surebetu (najlepšie kurzy dávajú zisk od BET365_NEAR_PCT %) – čerstvý detail zápasu Bet365
 # (/events/{fi}, čerstvejší ako výpis ligy) na pozadí, len keď je limit voľný (< BET365_NEAR_BELOW za minútu).
 # Čerstvý kurz sa použije pri hľadaní surebetov (nie až pri overení) -> surebet sa nájde skôr.
-BET365_NEAR_PREFETCH = int(os.getenv("BET365_NEAR_PREFETCH", "1"))
+BET365_NEAR_PREFETCH = int(os.getenv("BET365_NEAR_PREFETCH", "0"))   # zatiaľ vypnuté
+BET365_OVERLAY = int(os.getenv("BET365_OVERLAY", "0"))   # čerstvý detail Bet365 už pri hľadaní; zatiaľ vypnuté
 BET365_NEAR_PCT = float(os.getenv("BET365_NEAR_PCT", "-3"))
 BET365_NEAR_BELOW = int(os.getenv("BET365_NEAR_BELOW", "45"))
 BET365_NEAR_PER_MIN = int(os.getenv("BET365_NEAR_PER_MIN", "20"))

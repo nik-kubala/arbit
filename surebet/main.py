@@ -369,7 +369,7 @@ _B365_OVERLAY = {"n": 0}
 def _b365_overlay(events: list) -> None:
     """9. 11.: čerstvý detail zápasu Bet365 z pamäte (overenie alebo predstih, max. 3 min starý) sa použije
     už pri hľadaní surebetov – nie len pri overení. Len keď je novší ako kurzy z výpisu ligy."""
-    if _b365_verifier is None:
+    if _b365_verifier is None or not config.BET365_OVERLAY:
         return
     now, n = time.time(), 0
     for ev in events:

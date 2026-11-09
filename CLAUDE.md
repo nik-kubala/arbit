@@ -184,4 +184,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Návrat: `BET365_SPARE_BELOW=0`, `BET365_NEAR_PREFETCH=0`, `EXT_HOT_MAX=0`, `EXT_HOT_MAX_DOXX=0`.
   Možnosť na neskôr: DOXXbet/Niké posielajú zmeny kurzov cez WebSocket (DOXX SignalR „OddsChanged [id, kurz, stav]“), ale len
   pre to, čo má stránka otvorené, a rozšírenie z odpovedí ID kurzov zahadzuje – nespracované.
+  **9. 11. 10:05 používateľ: do main len časť rozšírenia (4); Bet365 (1–3) „doriešime spolu“** – v kóde, ale vypnuté:
+  `BET365_SPARE_BELOW=0`, `BET365_NEAR_PREFETCH=0`, `BET365_OVERLAY=0` (zapnúť: 35 / 1 / 1).
 
