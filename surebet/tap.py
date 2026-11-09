@@ -27,14 +27,14 @@ def due(book: str, now: float | None = None) -> bool:
     return now - _LAST.get(book, 0) >= config.TAP_EVERY_SEC
 
 
-def save(book: str, name: str, at: float, pages: list, full: bool) -> Path | None:
+def save(book: str, name: str, at: float, pages: list, full: bool, complete: bool = False) -> Path | None:
     _LAST[book] = at
     d = ROOT / book
     try:
         d.mkdir(parents=True, exist_ok=True)
         path = d / (time.strftime("%Y%m%d-%H%M%S", time.gmtime(at)) + ".json.gz")
         with gzip.open(path, "wt", encoding="utf-8", compresslevel=6) as fh:
-            json.dump({"book": book, "name": name, "at": at, "full": full, "pages": pages}, fh, separators=(",", ":"))
+            json.dump({"book": book, "name": name, "at": at, "full": full, "complete": complete, "pages": pages}, fh, separators=(",", ":"))
         prune(d, at)
         return path
     except OSError:
