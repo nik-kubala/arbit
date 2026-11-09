@@ -96,6 +96,9 @@ SETTINGS = {
     "BET365_SPORTS": ("Bet365 – športy", "text"),
     "PULSESCORE_BOOKS": ("Ďalšie stávkovky z PulseScore (napr. ps3838,stake,fortuna-sk); fortuna-sk nahradí vlastný zdroj Fortuny", "text"),
     "PULSESCORE_BOOKS_SPORTS": ("Ďalšie stávkovky – športy", "text"),
+    "CRYPTO_BOOKS": ("🪙 KRYPTO – stávkovky porovnávané len medzi sebou (napr. stake,bcgame,melbet,thunderpick; prázdne = vypnuté)", "text"),
+    "CRYPTO_MIN_PROFIT": ("🪙 KRYPTO – minimálny zisk (%)", "number"),
+    "CRYPTO_MAX_AGE_MIN": ("🪙 KRYPTO – max. vek kurzu (min, 0 = bez limitu)", "number"),
     "LIVE_BOOKS": ("LIVE aj z ďalších stávkoviek (napr. ps3838,orbitxch)", "text"),
     "EXCHANGE_COMMISSION": ("Burza (Orbit) – provízia z výhry, napr. 0.03 = 3 %", "number"),
     "EXCHANGE_MIN_LIQUIDITY": ("Burza – min. objem na najlepšej cene", "number"),
@@ -109,6 +112,8 @@ SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegr
            "TELEGRAM_CHAT_ID": "Telegram chat ID",
            "TELEGRAM_LIVE_TOKEN": "Telegram token pre LIVE bota (prázdne = rovnaký bot)",
            "TELEGRAM_LIVE_CHAT_ID": "Telegram chat ID pre LIVE (prázdne = rovnaké)",
+           "TELEGRAM_CRYPTO_TOKEN": "Telegram token pre 🪙 KRYPTO tipy (prázdne = hlavný bot)",
+           "TELEGRAM_CRYPTO_CHAT_ID": "Telegram chat ID pre 🪙 KRYPTO (prázdne = hlavný chat)",
            "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
 PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "extension", "polymarket", "fortuna", "oddspapi"]
 UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt",

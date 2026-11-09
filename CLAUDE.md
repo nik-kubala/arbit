@@ -256,3 +256,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026: do Telegramu len od 3 %** (používateľ) – `SEND_MIN_PROFIT=3` (predvolené, panel „Min. zisk na poslanie do Telegramu“).
   `MIN_PROFIT` (1 %) ostáva pre hľadanie, overovanie, históriu a tiché tipy – 1–3 % surebety sú v paneli/histórii, len nejdú von.
   LIVE (`LIVE_MIN_PROFIT`) a 🪙 krypto (`CRYPTO_MIN_PROFIT`) majú vlastné hranice. Návrat: `SEND_MIN_PROFIT=1`.
+- **9. 11. 2026: vetva `feature/krypto-stavkovky`** (návrh používateľa) – `CRYPTO_BOOKS` (slugy PulseScore: stake, bcgame,
+  melbet, thunderpick, cloudbet, betonline, bovada, 1xbet) sa sťahujú ako ďalšie PulseScore stávkovky (každá vlastný limit 1 req/s,
+  Bet365 nespomalí) a porovnávajú sa LEN medzi sebou (`_crypto_scan`): tip s 🪙, voliteľne vlastný bot/chat
+  (`TELEGRAM_CRYPTO_TOKEN`/`_CHAT_ID`), filtre Bet365/Tipsport sa nepoužijú, vek kurzu `CRYPTO_MAX_AGE_MIN` (20).
+  V hlavnom kanáli sú krypto stávkovky automaticky v SILENT_BOOKS (nezakryjú tip Bet365/Tipsport) a čisto krypto surebet tam nejde.
+  Slugy betonline/bovada/1xbet NEoverené na PulseScore (overiť jedným requestom, nie opakovane). Cloudbet ~56 min staré kurzy.
+  Vypnuté, kým `CRYPTO_BOOKS` je prázdne.

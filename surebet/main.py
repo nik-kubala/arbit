@@ -78,6 +78,7 @@ def build_providers(demo: bool):
     if config.HYBRID_ENABLED and ("extension" not in config.PROVIDERS or not config.PULSESCORE_KEY):
         raise SystemExit("Hybrid vyžaduje extension v PROVIDERS a PULSESCORE_KEY.")
     ps_books = list(config.PULSESCORE_BOOKS)
+    ps_books += [b for b in config.CRYPTO_BOOKS if b not in ps_books]   # krypto režim: vlastný limit každej stávkovky
     if config.HYBRID_ENABLED and "fortuna-sk" not in ps_books:
         ps_books.append("fortuna-sk")
     if "tipsport" in config.PROVIDERS:
@@ -1230,6 +1231,64 @@ def _extras(best, live: bool) -> str:
     return out
 
 
+def _all_crypto(sb) -> bool:
+    return bool(config.CRYPTO_NAMES) and all(book_ok(l.bookmaker, config.CRYPTO_NAMES) for l in sb.legs)
+
+
+_CRYPTO_NOTIFIER: list = []
+
+
+def _crypto_notifier(fallback):
+    if not _CRYPTO_NOTIFIER:
+        tok = config.TELEGRAM_CRYPTO_TOKEN or config.TELEGRAM_TOKEN
+        chat = config.TELEGRAM_CRYPTO_CHAT_ID or config.TELEGRAM_CHAT_ID
+        _CRYPTO_NOTIFIER.append(TelegramNotifier(tok, chat) if tok and chat and (
+            config.TELEGRAM_CRYPTO_TOKEN or config.TELEGRAM_CRYPTO_CHAT_ID) else fallback)
+    return _CRYPTO_NOTIFIER[0]
+
+
+def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
+    """KRYPTO režim: surebety len medzi CRYPTO_BOOKS (Stake, BC.Game, Melbet, Thunderpick…), vlastný kanál 🪙.
+    Filtre Bet365/Tipsport sa tu nepoužijú; vek kurzu stráži CRYPTO_MAX_AGE_MIN."""
+    found = find_surebets(events, config.TOTAL_STAKE, config.CRYPTO_MIN_PROFIT, config.MAX_PROFIT,
+                          max_age_sec=config.CRYPTO_MAX_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
+                          books=config.CRYPTO_NAMES)
+    by_event: dict[str, list] = {}
+    for sb in found:
+        by_event.setdefault(sb.event.id, []).append(sb)
+    out = _crypto_notifier(notifier)
+    new = 0
+    for group in by_event.values():
+        group.sort(key=lambda x: x.profit_pct, reverse=True)
+        best = group[0]
+        ekey = f"crypto|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
+        with _sent_lock:
+            prev = sent.get(ekey)
+        if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
+            continue
+        text = "🪙 <b>KRYPTO</b>\n" + format_message(best, config.CURRENCY, config.WARN_ABOVE)
+        if len(group) > 1:
+            text += format_others(group[1:4], config.CURRENCY)
+        res = out.send(text)
+        if res is False or res is None:
+            log.error("Krypto tip sa NEodoslal: %s – %s", best.event.home, best.event.away)
+            continue
+        with _sent_lock:
+            sent[ekey] = {"profit": best.profit_pct, "at": time.time(), "first_at": time.time(),
+                          "start": best.event.start.timestamp(), "mid": None}
+        new += 1
+        TRACKER.add(best, False)
+        try:
+            with HISTORY_FILE.open("a", encoding="utf-8") as fh:
+                rec = _sb_dict(best, first_seen.get(best.key) or time.time())
+                rec.update(sent_at=time.time(), crypto=True,
+                           others=[{"market": market_label(x.market), "profit": x.profit_pct} for x in group[1:]])
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            log.exception("Zápis histórie zlyhal")
+    return new
+
+
 def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
     started = time.time()
@@ -1304,6 +1363,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
     for sb in surebets:
+        if not live and _all_crypto(sb):
+            continue                           # čisto krypto surebet patrí do 🪙 kanála (_crypto_scan)
         by_event.setdefault(sb.event.id, []).append(sb)
 
     # SILENT_BOOKS (napr. Pinnacle, Orbit): surebety s nimi sa do Telegramu neposielajú, len sa zapíšu
@@ -1457,6 +1518,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             log.exception("Zápis histórie zlyhal")
+    if not live and config.CRYPTO_BOOKS:
+        try:
+            new += _crypto_scan(events, notifier, sent, first_seen)
+        except Exception:  # noqa: BLE001 – krypto doplnok nesmie zastaviť hlavný sken
+            log.exception("Krypto sken zlyhal")
     log.info("%sZápasov: %d, surebetov: %d, nových správ: %d", "LIVE " if live else "",
              len(events), len(surebets), new)
     if not live:

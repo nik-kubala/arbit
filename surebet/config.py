@@ -138,6 +138,19 @@ SEND_MIN_PROFIT = float(os.getenv("SEND_MIN_PROFIT", "3.0"))   # %
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
 # Surebety s týmito stávkovkami neposielať do Telegramu, len uložiť do histórie (skúšobné obdobie)
 SILENT_BOOKS = [b.lower() for b in _list("SILENT_BOOKS", "pinnacle,orbit,stake,fortuna,nikesk,doxxbet")]
+# KRYPTO režim (9. 11. 2026, návrh používateľa): krypto/offshore stávkovky z PulseScore porovnávané LEN medzi sebou,
+# vlastné tipy s 🪙 (samostatný Telegram chat/bot voliteľne). Slugy PulseScore, napr. "stake,bcgame,melbet,thunderpick".
+# Prázdne = vypnuté. Cloudbet má podľa merania 4. 11. kurzy ~56 min staré – neodporúča sa.
+CRYPTO_BOOKS = [b.lower() for b in _list("CRYPTO_BOOKS")]
+# časť zobrazovaného názvu stávkovky (book_ok porovnáva podreťazce malými písmenami)
+CRYPTO_MATCH = {"bcgame": "bc.game", "1xbet": "1xbet", "betonline": "betonline"}
+CRYPTO_NAMES = [CRYPTO_MATCH.get(b, b) for b in CRYPTO_BOOKS]
+CRYPTO_MIN_PROFIT = float(os.getenv("CRYPTO_MIN_PROFIT", "1.0"))   # %
+CRYPTO_MAX_AGE_MIN = float(os.getenv("CRYPTO_MAX_AGE_MIN", "20"))  # starší kurz nepoužiť (0 = bez limitu)
+TELEGRAM_CRYPTO_TOKEN = os.getenv("TELEGRAM_CRYPTO_TOKEN", "")      # prázdne = hlavný bot
+TELEGRAM_CRYPTO_CHAT_ID = os.getenv("TELEGRAM_CRYPTO_CHAT_ID", "")  # prázdne = hlavný chat
+# V hlavnom kanáli sú krypto stávkovky len tiché (história) – nesmú zakryť ani nahradiť tipy Bet365/Tipsport
+SILENT_BOOKS += [n for n in CRYPTO_NAMES if n not in SILENT_BOOKS]
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 # Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
 # Prematch: len zápasy, ktoré začínajú do X hodín (vzdialenejšie majú staré kurzy a zbytočne berú requesty)

@@ -3,6 +3,9 @@ from .arbitrage import calc_stakes
 from .matcher import similarity
 
 
+import json
+
+
 def run():
     # Hodnoty zo screenshotov BetBurger bota
     p, s = calc_stakes([2.375, 1.86], 100)
@@ -625,6 +628,44 @@ def run():
     assert "old" not in _m._TS_MARKETS and "new" in _m._TS_MARKETS
     for d in (_m._HIGH_SKIP, _m._TS_PEND, _m._TS_MARKETS):
         d.pop("new", None)
+    # 🪙 KRYPTO: surebet Stake vs Melbet ide do krypto kanála (s 🪙), Bet365 vs Tipsport hlavným kanálom,
+    # krypto surebet sa NEpošle hlavným kanálom a krypto kurz nezakryje tip Bet365/Tipsport
+    import tempfile as _tf3
+    from . import main as _m3, config as _c3
+    class _K:
+        def __init__(self): self.msgs = []
+        def send(self, text): self.msgs.append(text); return 1
+    _t3 = datetime.now(timezone.utc) + timedelta(hours=4)
+    ce = Event("ce", "soccer", "L", "Krypto FC", "Coin United", _t3)
+    ce.add_quote("totals_2.5", "over", Quote("Stake", 2.15, updated=_tl.time()))
+    ce.add_quote("totals_2.5", "under", Quote("Melbet", 2.05, updated=_tl.time()))
+    ce.add_quote("totals_2.5", "under", Quote("Bet365", 1.80, updated=_tl.time()))
+    me = Event("me", "soccer", "L", "Main FC", "Classic United", _t3)
+    me.add_quote("h2h", "home", Quote("Bet365", 2.15, updated=_tl.time()))
+    me.add_quote("h2h", "away", Quote("TipsportCZ", 2.05))
+    me.add_quote("h2h", "away", Quote("Thunderpick", 2.40, updated=_tl.time()))   # krypto nesmie zakryť Tipsport
+    class _P3:
+        name = "x"
+        def fetch(self): return [ce, me]
+    _o3 = (_m3.HISTORY_FILE, _m3.SENT_FILE, _m3.STATE_FILE, _c3.CRYPTO_BOOKS, _c3.CRYPTO_NAMES, _c3.SILENT_BOOKS)
+    _d3 = _P(_tf3.mkdtemp())
+    _m3.HISTORY_FILE, _m3.SENT_FILE, _m3.STATE_FILE = _d3 / "h.jsonl", _d3 / "s.json", _d3 / "st.json"
+    _c3.CRYPTO_BOOKS, _c3.CRYPTO_NAMES = ["stake", "melbet", "thunderpick"], ["stake", "melbet", "thunderpick"]
+    _c3.SILENT_BOOKS = ["pinnacle", "stake", "melbet", "thunderpick"]
+    _m3._CRYPTO_NOTIFIER.clear()
+    k3 = _K()
+    try:
+        _m3.scan_once([_P3()], k3, {})
+    finally:
+        _m3.HISTORY_FILE, _m3.SENT_FILE, _m3.STATE_FILE, _c3.CRYPTO_BOOKS, _c3.CRYPTO_NAMES, _c3.SILENT_BOOKS = _o3
+        _m3._CRYPTO_NOTIFIER.clear()
+    crypto_msgs = [m for m in k3.msgs if m.startswith("🪙")]
+    main_msgs = [m for m in k3.msgs if not m.startswith("🪙")]
+    assert len(crypto_msgs) == 1 and "Krypto FC" in crypto_msgs[0] and "Bet365" not in crypto_msgs[0], k3.msgs
+    assert len(main_msgs) == 1 and "Main FC" in main_msgs[0] and "Tipsport" in main_msgs[0], k3.msgs
+    hist = [json.loads(x) for x in (_d3 / "h.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert sum(1 for r in hist if r.get("crypto")) == 1 and not any(
+        r.get("silent") and r["home"] == "Krypto FC" for r in hist), hist
     print("Všetky testy prešli ✅")
 
 
