@@ -424,7 +424,7 @@ class PulseScoreBook:
                 complete = False              # limit strán nie je úspešné úplné kolo
             log.info("%s %s: %d zápasov%s", self.name, sport, n, "" if full else " (blízke)")
         if tap_pages:
-            _tap.save(self.book, self.name, now, tap_pages, full)
+            _tap.save(self.book, self.name, now, tap_pages, full, complete)
         if complete and full:
             self._known = fresh               # úplný cyklus: skončené zápasy vypadnú
             self._last_full = time.time()

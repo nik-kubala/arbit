@@ -27,14 +27,16 @@ def due(book: str, now: float | None = None) -> bool:
     return now - _LAST.get(book, 0) >= config.TAP_EVERY_SEC
 
 
-def save(book: str, name: str, at: float, pages: list, full: bool) -> Path | None:
+def save(book: str, name: str, at: float, pages: list, full: bool, complete: bool = False) -> Path | None:
     _LAST[book] = at
     d = ROOT / book
     try:
         d.mkdir(parents=True, exist_ok=True)
         path = d / (time.strftime("%Y%m%d-%H%M%S", time.gmtime(at)) + ".json.gz")
-        with gzip.open(path, "wt", encoding="utf-8", compresslevel=6) as fh:
-            json.dump({"book": book, "name": name, "at": at, "full": full, "pages": pages}, fh, separators=(",", ":"))
+        tmp = path.with_suffix(".tmp")          # najprv dočasný súbor, potom premenovať – reštart uprostred
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=6) as fh:   # zápisu nenechá poškodený .json.gz
+            json.dump({"book": book, "name": name, "at": at, "full": full, "complete": complete, "pages": pages}, fh, separators=(",", ":"))
+        tmp.replace(path)
         prune(d, at)
         return path
     except OSError:
@@ -43,7 +45,7 @@ def save(book: str, name: str, at: float, pages: list, full: bool) -> Path | Non
 
 
 def prune(d: Path, now: float) -> None:
-    for f in d.glob("*.json.gz"):
+    for f in list(d.glob("*.json.gz")) + list(d.glob("*.tmp")):
         try:
             if now - f.stat().st_mtime > config.TAP_KEEP_HOURS * 3600:
                 f.unlink()

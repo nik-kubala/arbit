@@ -833,6 +833,12 @@ def run():
         assert len(s12.msgs) == 1 and "Bet365 nad trhom" in s12.msgs[0], s12.msgs
     finally:
         _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _o11
+    # Prehratie preskočí poškodený (useknutý) súbor záznamu namiesto pádu
+    import tempfile as _tf13
+    _d13 = _P(_tf13.mkdtemp()); (_d13 / "melbet").mkdir()
+    (_d13 / "melbet" / "20260101-000000.json.gz").write_bytes(b"\x1f\x8b\x08\x00broken")
+    from . import replay as _rp13
+    assert _rp13.replay(_d13, 3.0, float("inf"), _d13 / "o.jsonl", 0) == []
     print("Všetky testy prešli ✅")
 
 

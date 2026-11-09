@@ -23,15 +23,24 @@ from .matcher import merge_sources
 
 def _files(src: Path) -> list[dict]:
     out = []
+    bad = 0
     if src.suffix == ".zip":
         with zipfile.ZipFile(src) as z:
             for n in z.namelist():
                 if n.endswith(".json.gz"):
-                    out.append(json.loads(gzip.decompress(z.read(n)).decode("utf-8")))
+                    try:
+                        out.append(json.loads(gzip.decompress(z.read(n)).decode("utf-8")))
+                    except (OSError, EOFError, ValueError):
+                        bad += 1
     else:
         for f in sorted(src.glob("*/*.json.gz")):
-            with gzip.open(f, "rt", encoding="utf-8") as fh:
-                out.append(json.load(fh))
+            try:                                   # súbor prerušený reštartom servera -> preskočiť, nie spadnúť
+                with gzip.open(f, "rt", encoding="utf-8") as fh:
+                    out.append(json.load(fh))
+            except (OSError, EOFError, ValueError):
+                bad += 1
+    if bad:
+        print(f"(preskočené poškodené súbory záznamu: {bad})")
     return sorted(out, key=lambda r: r["at"])
 
 
@@ -54,7 +63,9 @@ def replay(src: Path, min_profit: float, max_profit: float, out: Path, max_age_m
     obs = Observer(out)
     age = (config.CRYPTO_MAX_AGE_MIN if max_age_min is None else max_age_min) * 60 or None
     for r in rounds:
-        cur = {} if r.get("full") else dict(state[r["book"]])
+        # Celú ponuku nahradiť len úplným A bezchybným kolom (9. 11.: „úplné“ kolo po reštarte malo kvôli 429 len esport,
+        # futbal zmizol). Inak sa nové strany prekryjú cez posledný známy stav; začaté zápasy aj tak vypadnú podľa času.
+        cur = {} if (r.get("full") and r.get("complete")) else dict(state[r["book"]])
         for sport, _page, data in r["pages"]:
             for raw in (data or {}).get("events", []) if isinstance(data, dict) else []:
                 if isinstance(raw, dict) and raw.get("eventId"):
