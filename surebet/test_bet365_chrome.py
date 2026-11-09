@@ -151,4 +151,29 @@ class Bet365ChromeTests(unittest.TestCase):
             self.assertEqual(write.call_args.args[0]['BET365_CHROME_HYBRID'],'0')
 
 
+    def test_real_handicap_sample_uses_home_line_with_away_opposite(self):
+        ah=json.loads((Path(__file__).parent/'fixtures/bet365-dom-handicap.json').read_text())
+        payload=deepcopy(FIXTURE['data'])
+        payload.update(event_id='202806120',home='Mushuc Runa',away='Delfin SC',date_label=ah['date'],
+                       markets=[dict(key='ah_-0.5',outcomes={'home':1.675,'away':2.15},observed_at=NOW-10)])
+        c=dict(url=ah['url'],ts=NOW-5,data=payload)
+        e=event();e.home='Mushuc Runa';e.away='Delfin SC';e.start=datetime(2026,11,9,18,tzinfo=timezone.utc)
+        e.markets={}
+        for side in ('home','away'):
+            e.add_quote('ah_-0.5',side,Quote('Bet365',9,link=ah['url'],updated=NOW-200,ref='202806120'))
+        apply(e,c)
+        self.assertEqual({o:qs[0].price for o,qs in e.markets['ah_-0.5'].items()},{'home':1.675,'away':2.15})
+        self.assertTrue(all(q.origin=='chrome' for qs in e.markets['ah_-0.5'].values() for q in qs))
+
+    def test_handicap_rejects_refunds_quarters_noncanonical_and_incomplete(self):
+        for key in ('ah_0.0','ah_-0.25','ah_-0.5,-1.0','ah_0.5','ah_+10.5','rt_ah_-0.5'):
+            data=deepcopy(FIXTURE['data'])
+            data['markets']=[dict(key=key,outcomes={'home':2,'away':2},observed_at=NOW-5)]
+            self.assertEqual(bc.validate(data,FIXTURE['url'],NOW)['markets'],[],key)
+        data['markets']=[dict(key='ah_-0.5',outcomes={'home':2},observed_at=NOW-5)]
+        self.assertEqual(bc.validate(data,FIXTURE['url'],NOW)['markets'],[])
+        data['markets']=[dict(key='ah_+0.5',outcomes={'home':2,'away':2},observed_at=NOW-5)]
+        self.assertEqual(bc.validate(data,FIXTURE['url'],NOW)['markets'][0]['key'],'ah_+0.5')
+
+
 if __name__=='__main__':unittest.main()

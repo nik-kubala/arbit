@@ -1,15 +1,15 @@
 # Bet365 Chrome + PulseScore – pilot
 
-Vetva `codex/bet365-chrome-hybrid`, základ main `80f254f`, rozšírenie 1.18.0.
+Vetva `codex/bet365-chrome-hybrid`, základ main `80f254f`, rozšírenie 1.18.1.
 Predvolene vypnuté (`BET365_CHROME_HYBRID=0`). Do main ani na produkčný server nenasadené.
 
 ## Rozsah tejto verzie
 
 Pasívne číta zobrazené kurzy **otvoreného a viditeľného slovenského futbalového PREMATCH detailu**
-Bet365. Podporuje celý zápas: 1/X/2 a góly nad/pod s jednou čiarou x.5 (do 10).
-Nečítajú sa polčasy, rohy, Bet Builder, handicap, LIVE ani ostatné športy. Zatvorené alebo zbalené
-trhy bez vykreslených cien sa nepoužijú. Kontext tímov musí potvrdzovať aj rozbalený trh 1/X/2;
-bez neho sa nepoužijú ani góly, aby sa pri navigácii nezamenil starý obsah za nový zápas. Žiadny plošný crawl, automatické otváranie detailov,
+Bet365. Podporuje celý zápas: 1/X/2, góly nad/pod s jednou čiarou x.5 (do 10) a hlavný/alternatívny ázijský handicap ±x.5 (do 10).
+Nečítajú sa polčasy, rohy, Bet Builder, trojcestný handicap, LIVE ani ostatné športy. Zatvorené alebo zbalené
+trhy bez vykreslených cien sa nepoužijú. Kontext tímov musí potvrdzovať aj rozbalený trh 1/X/2 alebo dvojica pomenovaných stĺpcov ázijského handicapu;
+bez nich sa nepoužijú ceny, aby sa pri navigácii nezamenil starý obsah za nový zápas. Žiadny plošný crawl, automatické otváranie detailov,
 priame API požiadavky ani vlastné WebSocket odbery zatiaľ nevznikajú. Takto sa neobnoví celá ponuka Bet365.
 
 Bežný web bol overený bez prihlásenia na `www.365365104.com` (doména existujúcich odkazov scannera).
@@ -36,7 +36,7 @@ môže zastaviť zber. Pri 403/429, CAPTCHA alebo geoblokácii sa ochrana neobch
 ## Prenos a aktivácia po kontrole PR
 
 1. Aktualizovať server z main až po schválenom zlúčení. Zachovať nastavenia a tajné kľúče.
-2. Aktualizovať existujúce rozšírenie na 1.18.0, obnoviť vybraný detail Bet365.
+2. Aktualizovať existujúce rozšírenie na 1.18.1, obnoviť vybraný detail Bet365.
 3. V paneli nastaviť `BET365_CHROME_HYBRID=1`. Potrebné sú `extension`, `bet365` alebo `bet365detail`
    v PROVIDERS a PULSESCORE_KEY. V rozšírení musí byť zapnutý automatický zber.
 4. Ponechať vybraný futbalový detail viditeľný. Nič nepridávať do tiketu. Serverový plán musí byť do 30 s;
@@ -55,7 +55,7 @@ Reálny detail FC Iberia 1999 – FC Gagra, E204071639, začiatok 9 nov 17:00, v
 `surebet/fixtures/bet365-dom-football.json`. Obsahuje iba verejné kurzy, názvy a verejnú URL.
 Vek/kurzy PS v regresiách sú simulované, nie súbežné živé meranie PS a Chrome.
 
-- 51 cielených Python testov vrátane 14 nových Bet365 regresií prešlo na Python 3.11.18 aj 3.14.10.
+- 53 cielených Python testov vrátane 16 nových Bet365 regresií prešlo na Python 3.11.18 aj 3.14.10.
 - `python -m surebet.tests` vrátane Tipsport feedu prešlo na oboch verziách; HTTP testy sú lokálne mocky.
 - Izolované demo bez štyroch Telegram premenných prešlo na oboch verziách.
 - `extension/test-bet365-dom.mjs`, `tests.mjs`, `test-audit.mjs`, `test-hybrid.mjs` a `test-horizon.mjs`
@@ -68,3 +68,25 @@ prirodzená zmena/uzamknutie ceny v čase, iné zápasy/športy/jazyky a výkon 
 Automatické obnovovanie veľkého množstva starých PS zápasov potrebuje ďalšiu prácu a meranie;
 táto pilotná verzia ho nenahrádza. Na plný scraper treba overiť natívne dátové odpovede a aktualizácie,
 nie iba rozširovať odhady z obrazovky.
+
+## Doplnenie handicapu
+
+Overené 9.11.2026 približne 16:23 Europe/Bratislava na otvorenom detaile Mushuc Runa – Delfin SC,
+E202806120 (9 nov 19:00), karta Ázijské stávky → Alternatívne stávky - Ázijský hendikep.
+Verejná vzorka je v `surebet/fixtures/bet365-dom-handicap.json`; neobsahuje účet ani hlavičky.
+
+| Handicap domácich | Cena domácich | Handicap hostí | Cena hostí |
+|---|---:|---|---:|
+| −2,5 | 6,400 | +2,5 | 1,115 |
+| −1,5 | 3,000 | +1,5 | 1,375 |
+| −0,5 | 1,675 | +0,5 | 2,150 |
+| +0,5 | 1,160 | −0,5 | 5,250 |
+
+Hlavný trh mal delenú čiaru −0,5/−1,0 a +0,5/+1,0; preskočí sa. Preskakujú sa aj celé čiary,
+štvrťové čiary, polčasy a rohy. Kľúč `ah_-0.5` vždy znamená domácich −0,5 / hostí +0,5. Stĺpce sa
+priraďujú podľa oboch názvov a páry podľa opačných hodnôt; samotné poradie riadkov nerozhoduje.
+Rovnaký úplný pár v hlavnom a alternatívnom trhu sa použije iba raz; rozdielne ceny rovnakej čiary
+v tej istej snímke sa odmietnu ako nejednoznačné. Nový test overuje aj uzamknutú stranu a chýbajúci pár
+na simulovaných DOM uzloch. Skutočné priebežné zamknutie počas živého testu pozorované nebolo.
+
+Rozšírenie musí mať otvorený a rozbalený príslušný trh. Ostatné obmedzenia pilotu sa nemenia.

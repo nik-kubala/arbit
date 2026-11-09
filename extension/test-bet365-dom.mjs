@@ -39,3 +39,34 @@ titleNode.textContent='Other Team v Different Team';
 assert.equal(read(doc,sample.url,1140,new Map()).markets.length,0,'staré góly pri novom nadpise sa nepriradia');
 titleNode.textContent=oldTitle;
 console.log('OK Bet365 DOM: reálne ceny, celý trh, samostatný vek, bez omladzovania, odmietnutie live/hidden/offline/invalid/locked.');
+
+// Reálna vzorka: Mushuc Runa – Delfin, hlavná delená a alternatívne polovičné čiary.
+const ah=JSON.parse(fs.readFileSync(new URL('../surebet/fixtures/bet365-dom-handicap.json',import.meta.url)));
+const ahNames=ah.title.split(' v ');
+function ahDocument(raw){
+ const cards=raw.markets.map(m=>node('',{'.rrb-e638':t(m.name)},{'.rgl-0230d9':m.columns.map(c=>node('',{'.rgl-9de85c':t(c.team)},
+ {'.rgl-43895c':c.cells.map(p=>node('',{'.rgl-5e581e':t(p.line),'.rgl-4a5de5':t(p.price)}, {},p.disabled))}))}));
+ const root=node('',{'.mrb-713450':t(raw.title),'.mrb-383c54':t(raw.date)},{'.rrb-48':cards});
+ return {querySelector:()=>root,visibilityState:'visible',defaultView:{navigator:{onLine:true}}};
+}
+const canonical=r=>JSON.parse(JSON.stringify(r));
+const ahPrevious=new Map();const ahFirst=read(ahDocument(ah),ah.url,1000,ahPrevious);
+assert.deepEqual(canonical(ahFirst.markets.map(m=>[m.key,m.outcomes])),[
+ ['ah_-2.5',{home:6.4,away:1.115}],['ah_-1.5',{home:3,away:1.375}],
+ ['ah_-0.5',{home:1.675,away:2.15}],['ah_+0.5',{home:1.16,away:5.25}]]);
+assert.equal(read(ahDocument(ah),ah.url,1121,ahPrevious).markets.length,0);
+let altered=structuredClone(ah);altered.markets[1].columns.reverse();
+altered.markets[1].columns[0].cells.reverse();
+assert.deepEqual(canonical(read(ahDocument(altered),ah.url,1000).markets),canonical(ahFirst.markets),'poradie stĺpcov a riadkov nemení znamienko');
+altered=structuredClone(ah);altered.markets[1].columns[1].cells.find(c=>c.line==='+0.5').line='+7.5';
+assert(!read(ahDocument(altered),ah.url,1000).markets.some(m=>m.key==='ah_-0.5'),'musí existovať presný opačný handicap');
+altered=structuredClone(ah);altered.markets[1].columns[1].cells.find(c=>c.line==='+0.5').disabled=true;
+assert(!read(ahDocument(altered),ah.url,1000).markets.some(m=>m.key==='ah_-0.5'),'pozastavená strana vyradí celý pár');
+altered=structuredClone(ah);altered.markets[1].name='Alternatívne stávky - 1. polčas - Ázijský hendikep';
+assert.equal(read(ahDocument(altered),ah.url,1000).markets.length,0);
+altered=structuredClone(ah);altered.markets[1].columns[0].cells.push({...altered.markets[1].columns[0].cells[0]});
+assert.equal(read(ahDocument(altered),ah.url,1000).markets.length,0,'duplicitná čiara je nejednoznačná');
+altered=structuredClone(ah);altered.markets[0].columns.forEach((c,i)=>c.cells=[{...altered.markets[1].columns[i].cells.find(c=>c.line===(i?'+0.5':'-0.5'))}]);
+assert.equal(read(ahDocument(altered),ah.url,1000).markets.length,4,'zhodný hlavný a alternatívny pár iba raz');
+altered.markets[0].columns[0].cells[0].price='9.99';assert.equal(read(ahDocument(altered),ah.url,1000),null,'rozdielna cena tej istej čiary sa nemieša');
+console.log('OK Bet365 handicap: 4 reálne páry, opačné čiary, prehodené stĺpce/riadky, delené/celé/polčas/locked/duplicity odmietnuté.');

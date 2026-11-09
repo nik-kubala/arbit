@@ -19,12 +19,52 @@
     const date = text(root.querySelector('.mrb-383c54'));
     if (names.length !== 2 || !names.every(Boolean) || !date) return null;
     const context = [id[1], ...names, date].join('|');
-    const markets = [], seen = new Set();
+    const markets = [], seen = new Map();
     let headerConfirmed = false;
+    function remember(key, prices) {
+      if (Object.values(prices).some(p => !Number.isFinite(p) || p <= 1)) return true;
+      const signature = JSON.stringify(prices), cacheKey = context + '|' + key;
+      // Rovnaká čiara môže byť aj v hlavnom aj alternatívnom trhu. Iba zhodné celé páry.
+      if (seen.has(key)) return seen.get(key) === signature;
+      seen.set(key, signature);
+      if (key === 'h2h' || key.startsWith('ah_')) headerConfirmed = true;
+      const old = previous.get(cacheKey);
+      const observed = old?.signature === signature ? old.at : now;
+      previous.set(cacheKey, {signature, at:observed});
+      if (now - observed <= 120) markets.push({key, outcomes:prices, observed_at:observed});
+      return true;
+    }
     for (const card of root.querySelectorAll('.rrb-48')) {
       const name = text(card.querySelector('.rrb-e638'));
       let key, prices = {};
-      if (name === 'Konečný výsledok') {
+      if (name === 'Ázijský hendikep' || name === 'Alternatívne stávky - Ázijský hendikep') {
+        const columns = [...card.querySelectorAll('.rgl-0230d9')];
+        if (columns.length !== 2) continue;
+        const sides = {};
+        let invalid = false;
+        for (const col of columns) {
+          const label = text(col.querySelector('.rgl-9de85c'));
+          const side = label === names[0] ? 'home' : label === names[1] ? 'away' : null;
+          const cells = [...col.querySelectorAll('.rgl-43895c')];
+          if (!side || side in sides) { invalid = true; break; }
+          sides[side] = new Map();
+          for (const cell of cells) {
+            if (cell.matches('[aria-disabled="true"], [disabled]')) continue;
+            const line = text(cell.querySelector('.rgl-5e581e')).replace(/−/g,'-');
+            if (!/^[+-]?\d+\.5$/.test(line) || Math.abs(Number(line)) > 10) continue;
+            const number = Number(line), price = Number(text(cell.querySelector('.rgl-4a5de5')));
+            if (sides[side].has(number)) { invalid = true; break; }
+            if (Number.isFinite(price) && price > 1) sides[side].set(number, price);
+          }
+        }
+        if (invalid || !sides.home || !sides.away) continue;
+        for (const [line, price] of sides.home) {
+          if (!sides.away.has(-line)) continue;
+          key = 'ah_' + (line > 0 ? '+' : '') + line.toFixed(1);
+          if (!remember(key, {home:price, away:sides.away.get(-line)})) return null;
+        }
+        continue;
+      } else if (name === 'Konečný výsledok') {
         key = 'h2h';
         const cells = [...card.querySelectorAll('.rrb-b0')];
         if (cells.length !== 3) continue;
@@ -51,20 +91,12 @@
         }
         if (Object.keys(prices).length !== 2) continue;
       } else continue;
-      if (seen.has(key)) return null;
-      seen.add(key);
-      if (Object.values(prices).some(p => !Number.isFinite(p) || p <= 1)) continue;
-      if (key === 'h2h') headerConfirmed = true;
-      const signature = JSON.stringify(prices), cacheKey = context + '|' + key;
-      const old = previous.get(cacheKey);
-      const observed = old?.signature === signature ? old.at : now;
-      previous.set(cacheKey, {signature, at:observed});
-      if (now - observed <= 120) markets.push({key, outcomes:prices, observed_at:observed});
+      if (!remember(key, prices)) return null;
     }
     // Zmiznutie/uzamknutie nesmie omladiť starý otvorený trh po opätovnom zobrazení.
     while (previous.size > 200) previous.delete(previous.keys().next().value);
     // Pri SPA navigácii sa nesmú góly zo starého detailu priradiť novému nadpisu.
-    // Mená v troch bunkách 1/X/2 musia súhlasiť s aktuálnym nadpisom.
+    // Mená v 1/X/2 alebo dvoch stĺpcoch ázijského handicapu musia súhlasiť s nadpisom.
     if (!headerConfirmed) markets.length = 0;
     return {schema:'bet365-dom-v1', event_id:id[1], sport:'soccer', home:names[0], away:names[1], date_label:date, markets};
   }

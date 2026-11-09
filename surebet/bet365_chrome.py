@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from .matcher import similarity
-from .markets import totals_key
+from .markets import ah_key, totals_key
 
 HOSTS = {"www.365365104.com", "365365104.com", "www.bet365.com", "bet365.com"}
 _STATS = {}
@@ -57,8 +57,15 @@ def validate(data, url, now):
         key = row.get("key")
         if not isinstance(key, str):
             continue
-        needed = {"home", "draw", "away"} if key == "h2h" else {"over", "under"}
-        if key != "h2h":
+        if key == "h2h":
+            needed = {"home", "draw", "away"}
+        elif key.startswith("ah_"):
+            m = re.fullmatch(r"ah_([+-]\d+\.5)", key)
+            if not m or ah_key(m.group(1)) != key:
+                continue
+            needed = {"home", "away"}
+        else:
+            needed = {"over", "under"}
             m = re.fullmatch(r"totals_(\d+\.5)", key)
             if not m or totals_key(m.group(1)) != key:
                 continue
