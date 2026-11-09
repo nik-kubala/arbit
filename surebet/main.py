@@ -1322,7 +1322,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             ekey = "silent|" + ekey
         # Mená a čas zlúčeného zápasu berie prvý zdroj – keď Niké/DOXX zápas raz má a raz nie, mení sa
         # („Jasika O.“ / „Jasika Omar“) a ten istý tip šiel 2× (8. 11.). Stabilný kľúč = ID zápasu na Bet365/Tipsporte.
-        old_key, ekey = ekey, (("silent|" if silent else "") + _stable_ekey(best.event, live)) or ekey
+        # Bez ID z Bet365/Tipsportu (napr. Pinnacle vs. Fortuna) ostáva pôvodný kľúč – predtým tiché tipy
+        # dostali všetky spoločný kľúč "silent|" a do histórie sa zapísal len jeden naraz.
+        stable = _stable_ekey(best.event, live)
+        old_key, ekey = ekey, (("silent|" if silent else "") + stable) if stable else ekey
         with _sent_lock:
             prev = sent.get(ekey) or sent.get(old_key)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:

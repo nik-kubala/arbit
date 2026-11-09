@@ -536,6 +536,32 @@ def run():
     finally:
         _m4.HISTORY_FILE, _m4.SENT_FILE, _m4.STATE_FILE, _c4.SEND_MIN_PROFIT, _c4.MIN_PROFIT = _o4
     assert len(s4.msgs) == 1 and "High FC" in s4.msgs[0], s4.msgs
+    # Tiché tipy bez ID Bet365/Tipsportu majú každý vlastný kľúč (nie spoločné "silent|")
+    import tempfile as _tf2
+    from . import main as _m2
+    class _Q:
+        def __init__(self): self.n = 0
+        def send(self, text): self.n += 1; return 1
+    _t2 = datetime.now(timezone.utc) + timedelta(hours=3)
+    evs = []
+    for i in range(2):
+        q = Event(f"q{i}", "soccer", "L", f"Tim{i}", f"Hostia{i}", _t2)
+        q.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 2.2)); q.add_quote("h2h", "away", Quote("FortunaSK", 2.2))
+        evs.append(q)
+    class _P2:
+        name = "x"
+        def fetch(self): return evs
+    _o2 = (_m2.HISTORY_FILE, _m2.SENT_FILE, _m2.STATE_FILE)
+    _d2 = _P(_tf2.mkdtemp())
+    _m2.HISTORY_FILE, _m2.SENT_FILE, _m2.STATE_FILE = _d2 / "h.jsonl", _d2 / "s.json", _d2 / "st.json"
+    from . import config as _c2
+    _sb_old = _c2.SILENT_BOOKS
+    _c2.SILENT_BOOKS = ["pinnacle"]
+    sent2 = {}
+    _m2.scan_once([_P2()], _Q(), sent2)
+    _c2.SILENT_BOOKS = _sb_old
+    _m2.HISTORY_FILE, _m2.SENT_FILE, _m2.STATE_FILE = _o2
+    assert len([k for k in sent2 if k.startswith("silent|")]) == 2 and "silent|" not in sent2, sent2
     print("Všetky testy prešli ✅")
 
 
