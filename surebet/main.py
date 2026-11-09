@@ -1307,6 +1307,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     new = 0
     for group, silent in groups:
         group = [x for x in group if x.profit_pct >= (config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT)]
+        if not live and not silent:        # do Telegramu len od SEND_MIN_PROFIT (3 %), tiché ostávajú od MIN_PROFIT
+            group = [x for x in group if x.profit_pct >= max(config.SEND_MIN_PROFIT, config.MIN_PROFIT)]
         if not group:                      # poistka: nikdy neposlať tip so ziskom pod minimom (9. 11. -1,33 %)
             continue
         group.sort(key=lambda x: x.profit_pct, reverse=True)

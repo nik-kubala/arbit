@@ -131,7 +131,9 @@ TOTAL_STAKE = float(os.getenv("TOTAL_STAKE", "100"))
 CURRENCY = os.getenv("CURRENCY", "€")
 STAKE_ROUND = 1.0   # vklady vždy na celé eurá (60,83 -> 61) – pevne, nie je v nastaveniach (6. 11. 2026)
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Bratislava")
-MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # %
+MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # % – hľadanie, história, tiché tipy
+# 9. 11. 2026 (používateľ): do Telegramu len surebety od 3 % vyššie; menšie ostanú len v histórii/paneli
+SEND_MIN_PROFIT = float(os.getenv("SEND_MIN_PROFIT", "3.0"))   # %
 # Moje stávkovky: hlavný tip len z nich (časti názvov, napr. "bet365,tipsport,pinnacle,orbit"); prázdne = všetky
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
 # Surebety s týmito stávkovkami neposielať do Telegramu, len uložiť do histórie (skúšobné obdobie)

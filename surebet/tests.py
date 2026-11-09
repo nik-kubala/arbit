@@ -512,6 +512,30 @@ def run():
     run_live_export()
     run_lmjpid_experiment()
     run_lmjpid_stream()
+    # Do Telegramu len od SEND_MIN_PROFIT (3 %): 2 % surebet nejde, 4 % ide
+    import tempfile as _tf4
+    from . import main as _m4, config as _c4
+    class _S:
+        def __init__(self): self.msgs = []
+        def send(self, text): self.msgs.append(text); return 1
+    _t4 = datetime.now(timezone.utc) + timedelta(hours=5)
+    lo = Event("lo", "soccer", "L", "Low FC", "Two Pct", _t4)       # 1/2.04 + 1/2.04 -> +2 %
+    lo.add_quote("h2h", "home", Quote("Bet365", 2.04)); lo.add_quote("h2h", "away", Quote("TipsportCZ", 2.04))
+    hi = Event("hi", "soccer", "L", "High FC", "Four Pct", _t4)      # 2.08 + 2.08 -> +4 %
+    hi.add_quote("h2h", "home", Quote("Bet365", 2.08)); hi.add_quote("h2h", "away", Quote("TipsportCZ", 2.08))
+    class _P4:
+        name = "x"
+        def fetch(self): return [lo, hi]
+    _o4 = (_m4.HISTORY_FILE, _m4.SENT_FILE, _m4.STATE_FILE, _c4.SEND_MIN_PROFIT, _c4.MIN_PROFIT)
+    _d4 = _P(_tf4.mkdtemp())
+    _m4.HISTORY_FILE, _m4.SENT_FILE, _m4.STATE_FILE = _d4 / "h.jsonl", _d4 / "s.json", _d4 / "st.json"
+    _c4.SEND_MIN_PROFIT, _c4.MIN_PROFIT = 3.0, 1.0
+    s4 = _S()
+    try:
+        _m4.scan_once([_P4()], s4, {})
+    finally:
+        _m4.HISTORY_FILE, _m4.SENT_FILE, _m4.STATE_FILE, _c4.SEND_MIN_PROFIT, _c4.MIN_PROFIT = _o4
+    assert len(s4.msgs) == 1 and "High FC" in s4.msgs[0], s4.msgs
     print("Všetky testy prešli ✅")
 
 

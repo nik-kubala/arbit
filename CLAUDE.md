@@ -253,3 +253,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `surebet/tipsport_feed/` (parser/receiver Tipsport LIVE + meranie prematch detailov, testy v `python -m surebet.tests`),
   provider `TipsportSKLive` – **vypnutý** (`TIPSPORT_SK_LIVE=0`, a LIVE je aj tak vypnuté). `book_family`: TipsportCZ a
   TipsportSK sa berú ako jedna stávkovka (nikdy surebet medzi nimi).
+- **9. 11. 2026: do Telegramu len od 3 %** (používateľ) – `SEND_MIN_PROFIT=3` (predvolené, panel „Min. zisk na poslanie do Telegramu“).
+  `MIN_PROFIT` (1 %) ostáva pre hľadanie, overovanie, históriu a tiché tipy – 1–3 % surebety sú v paneli/histórii, len nejdú von.
+  LIVE (`LIVE_MIN_PROFIT`) a 🪙 krypto (`CRYPTO_MIN_PROFIT`) majú vlastné hranice. Návrat: `SEND_MIN_PROFIT=1`.

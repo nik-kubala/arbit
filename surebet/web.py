@@ -37,7 +37,8 @@ WEB_SERVICE = "surebet-web"
 
 # Nastavenia, ktoré sa dajú meniť z panelu (bez tajných kľúčov)
 SETTINGS = {
-    "MIN_PROFIT": ("Min. zisk na notifikáciu (%)", "number"),
+    "MIN_PROFIT": ("Min. zisk – hľadanie, história a tiché tipy (%)", "number"),
+    "SEND_MIN_PROFIT": ("Min. zisk na poslanie do Telegramu (%)", "number"),
     "SILENT_BOOKS": ("Len do histórie, nie do Telegramu – tipy s týmito stávkovkami (1 na riadok, napr. pinnacle, orbit; prázdne = posielať všetko)", "list"),
     "SHOW_BACKUP": ("Záložná kombinácia v správe (1 = áno, 0 = nie)", "number"),
     "MAX_HOURS_AHEAD": ("Prematch: len zápasy do X hodín od teraz (168 = 7 dní; 0 = všetky)", "number"),
