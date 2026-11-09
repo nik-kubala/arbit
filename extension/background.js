@@ -56,15 +56,20 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg && msg.type === "capture") {
     queue.push(msg.ws ? { ws: 1, url: msg.url, data: msg.data } : { url: msg.url, body: msg.body, data: msg.data });
     if (queue.length > 600) queue = queue.slice(-600);
+    // Tipsport overuje tip pred odoslaním: nečakať na ďalšiu dávku.
+    if (/tipsport\.sk\/rest\/offer\/v3\/matches\//.test(msg.url || "")) flush();
   }
 });
 
 let flushing = false;
 async function flush() {
   if (!queue.length || flushing) return;
-  const { server, token } = await chrome.storage.local.get(["server", "token"]);
-  if (!server || !token) return;
   flushing = true;
+  let server, token;
+  try {
+    ({ server, token } = await chrome.storage.local.get(["server", "token"]));
+  } catch (e) { flushing = false; return; }
+  if (!server || !token) { flushing = false; return; }
   // dávka do ~8 MB (DOXX zoznamy majú ~3,7 MB, limit servera 25 MB)
   const parts = [], items = [];
   let size = 0;
@@ -91,7 +96,7 @@ async function flush() {
   flushing = false;
   chrome.storage.local.set({ stats });
 }
-setInterval(flush, 1000);
+setInterval(flush, 250);  // krátke dávky: najviac 250 ms čakania pred uploadom
 
 // Obnovovanie kariet rieši content.js (každá karta sama, X sekúnd po úplnom načítaní).
 
@@ -116,3 +121,4 @@ chrome.runtime.onInstalled.addListener(async (d) => {
   const tabs = await chrome.tabs.query({ url: ["https://*.ifortuna.sk/*", "https://*.nike.sk/*", "https://*.doxxbet.sk/*", "https://*.tipsport.sk/*"] });
   for (const t of tabs) chrome.tabs.reload(t.id);
 });
+

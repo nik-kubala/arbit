@@ -131,6 +131,24 @@
   // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
   // po 30 s, ostatné po 60 s), max. 60 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
   const lastDetail = {};
+  const detailAttempts = {};
+  const detailPending = new Map();
+  const detailDue = (id, ms) => !detailPending.has(id)
+    && Date.now() - (lastDetail[id] || 0) >= ms
+    && Date.now() - (detailAttempts[id] || 0) >= 5000;
+  // Jeden detail môžu chcieť bežné kolo, horúci zoznam aj Fortuna navyše.
+  // Zdieľať rozbehnutú požiadavku a čerstvosť rátať až od úspešnej odpovede.
+  function fetchDetail(id, fetchOne) {
+    id = String(id);
+    if (detailPending.has(id)) return detailPending.get(id);
+    detailAttempts[id] = Date.now();
+    const task = Promise.resolve().then(() => fetchOne(id)).then((data) => {
+      if (data) lastDetail[id] = Date.now();
+      return data;
+    }).finally(() => detailPending.delete(id));
+    detailPending.set(id, task);
+    return task;
+  }
   // Súbežne max. k požiadaviek naraz (tempo začiatkov stráži pace) – odpovede trvajú 0,1–1 s, takže
   // bez súbežnosti by sme tempo nikdy nevyužili.
   async function pool(items, fn, k) {
@@ -144,12 +162,14 @@
   const due = (name, ms) => { if (Date.now() - (lists[name] || 0) < ms) return false; lists[name] = Date.now(); return true; };
   async function details(fetchOne) {
     const now = Date.now();
-    const todo = WANTED.map((id, i) => [id, now - (lastDetail[id] || 0), i])
-      .filter(([, age, i]) => age > (i < 60 ? 30000 : 60000))
+    const todo = [...new Set(WANTED)].map((id, i) => [id, now - (lastDetail[id] || 0), i])
+      .filter(([id, , i]) => detailDue(id, i < 60 ? 30000 : 60000))
       // najprv prvých 60 zo zoznamu (blízko surebetu / najbližšie zápasy), až potom ostatné; v rámci skupiny najstaršie
       .sort((a, b) => ((a[2] < 60 ? 0 : 1) - (b[2] < 60 ? 0 : 1)) || (b[1] - a[1])).slice(0, 60);
-    todo.forEach(([id]) => { lastDetail[id] = Date.now(); });
-    await pool(todo.map(([id]) => id), fetchOne, K());
+    await pool(todo, ([id, , i]) => {
+      // Počas čakania vo fronte ho už mohla obnoviť horúca slučka.
+      if (detailDue(id, i < 60 ? 30000 : 60000)) return fetchDetail(id, fetchOne);
+    }, K());
     return todo.length;
   }
   // Chrome karty na pozadí brzdí časovače (setTimeout najviac raz za 1 s, po 5 min skrytia raz za minútu).
@@ -174,6 +194,7 @@
   const getJ = async (url, init) => {
     if (Date.now() < blockedUntil) return null;
     await pace();
+    if (Date.now() < blockedUntil) return null;
     const r = await window.fetch(url, init);
     if (r.status === 403 || r.status === 429) {
       blockedUntil = Date.now() + 30 * 60000;
@@ -197,12 +218,11 @@
   };
   const ymd = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 
-  const fDetail = {};   // Fortuna: fixtureId -> kedy naposledy stiahnuté všetky trhy
   let fFx = [];
   async function roundFortuna() {
     const B = "https://api.ifortuna.sk/offer", H = { headers: { Accept: "application/json" } };
     const lim = Date.now() + CFG.hours * 3600e3, soon = Date.now() + 24 * 3600e3;
-    if (due("fortuna-matches", 60000) || !fFx.length) {       // zoznam zápasov (bez kurzov): raz za minútu
+    if (due("fortuna-matches", 60000)) {       // aj prázdna ponuka sa obnovuje najviac raz za minútu
       const fx = [];
       // futbal, tenis, volejbal a hokej všetky strany (do 32 h)
       for (const [sid, pages] of [["ufo:sprt:00", 10], ["ufo:sprt:0x", 5], ["ufo:sprt:0m", 3], ["ufo:sprt:0w", 3]]) {
@@ -221,16 +241,20 @@
       fFx = fx;
     }
     const fx = fFx.filter((f) => f.s > Date.now());
-    const chunks = [];
-    for (let i = 0; i < fx.length; i += 60) chunks.push(fx.slice(i, i + 60).map((f) => f.id).join(","));
-    await pool(chunks, (ids) => getJ(`${B}/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(ids)}`, H), K());
+    if (due("fortuna-overview", listMs())) {
+      const chunks = [];
+      for (let i = 0; i < fx.length; i += 60) chunks.push(fx.slice(i, i + 60).map((f) => f.id).join(","));
+      await pool(chunks, (ids) => getJ(`${B}/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(ids)}`, H), K());
+    }
     if (WANTED.length) await details((id) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, H));
     // navyše všetky trhy (góly, handicap, oba dajú gól) aj pre ostatné futbalové zápasy – najbližšie najprv,
     // každý raz za 2 min, max. 80 za kolo (8. 11.: používateľ súhlasil s vyšším počtom požiadaviek)
-    const cand = fx.filter((f) => f.soccer && f.s <= soon && Date.now() - (fDetail[f.id] || 0) > 120000)
+    const cand = fx.filter((f) => f.soccer && f.s <= soon && detailDue(f.id, 120000))
       .sort((a, b) => a.s - b.s).slice(0, 150);   // 9. 11.: 80 -> 150 (kvalita ako Tipsport)
-    cand.forEach((f) => { fDetail[f.id] = Date.now(); });
-    await pool(cand, (f) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(f.id)}/markets`, H), K());
+    await pool(cand, (f) => {
+      if (detailDue(f.id, 120000)) return fetchDetail(f.id,
+        (id) => getJ(`${B}/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`, H));
+    }, K());
   }
   async function roundNike() {
     const days = [], mid = new Date(); mid.setHours(0, 0, 0, 0);
@@ -271,10 +295,10 @@
     for (;;) {
       await sleep(2000);
       if (!CFG.collect || Date.now() < blockedUntil || !HOT.length || !iAmLeader()) continue;
-      const now = Date.now();
-      const todo = HOT.filter((id) => now - (lastDetail[id] || 0) >= every);
-      todo.forEach((id) => { lastDetail[id] = now; });
-      try { await pool(todo, DETAIL[site], Math.min(3, K())); } catch (e) {}
+      const todo = [...new Set(HOT)].filter((id) => detailDue(id, every));
+      try { await pool(todo, (id) => {
+        if (detailDue(id, every)) return fetchDetail(id, DETAIL[site]);
+      }, Math.min(3, K())); } catch (e) {}
     }
   }
   // Tipsport: žiadny zber, len overenie konkrétneho zápasu tesne pred odoslaním tipu (1 požiadavka)
@@ -292,9 +316,11 @@
     hotLoop();
     setInterval(() => { try { const l = JSON.parse(localStorage.getItem(LOCK) || "null"); if (l && l.id === tabId) localStorage.setItem(LOCK, JSON.stringify({ id: tabId, t: Date.now() })); } catch (e) {} }, 10000);
     for (;;) {
-      const t0 = Date.now();
       if (CFG.collect && Date.now() >= blockedUntil && iAmLeader()) { try { await ROUND[site](); } catch (e) {} }
-      await sleep(Math.max(1000 * Math.max(5, Number(CFG.roundSec) || 120) - (Date.now() - t0), 500));
+      // Ponuka má vlastné intervaly (due). Detaily sa nesmú zaseknúť za pauzou
+      // celého kola (predtým až 120 s napriek naplánovanej čerstvosti 30/60 s).
+      await sleep(1000);
     }
   })();
 })();
+

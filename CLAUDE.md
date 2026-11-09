@@ -18,12 +18,14 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
 - Testy: `python -m surebet.tests`, ukážka bez API: `python -m surebet.main --demo --once`
 
 ## Pravidlá
+- Používateľ 9. 11. potvrdil: zmeny najprv na vetve; do `main` až na jeho výslovný pokyn a po overení funkčnosti.
 - **Nikdy necommituj `.env`** ani API kľúče, tokeny, chat ID či heslá. Tajné hodnoty patria len do `.env`.
 - Neobchádzaj ochranu stávkoviek (CAPTCHA, anti-bot, geoblokácia, rotovanie proxy) – len oficiálne API
   alebo verejné dáta v šetrnom tempe. PulseScore povoľuje max. 1 request/s na stávkovku.
 - Len čiary končiace na .5 (bez vrátenia stávky). Nový trh pridaj cez `markets.py` a over, že všetky
   zdroje ho myslia rovnako (napr. 90 min vs. s predĺžením).
 - Po zmene spusti `python -m surebet.tests` a demo sken.
+- Pri zmene Chrome rozšírenia spusti aj `node extension/tests.mjs` (simulácia bez siete).
 
 ## Nasadenie na server
 **Od 8. 11. 2026 22:27 (používateľ): zmeny rob na vetvách (branch), `main` meniť až keď používateľ povie, že to tam pushneme.**
@@ -193,4 +195,15 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Príčina 429 (141 od polnoci): RateLimiter strážil len začiatky requestov 1 s od seba, ale liga (8–15 MB) sa sťahuje niekoľko s
   a medzitým začal ďalší request (zoznam, hokej) -> súbežné requesty = 429. Teraz `RateLimiter.exclusive`: requesty Bet365
   sa neprekrývajú. Návrat: `BET365_VERIFY_FETCH=1` (overovanie + pauza 30 s ako predtým).
+
+## Skúšobná vetva Codex – 9. 11. 2026
+- `codex/rychlejsi-zber-sk`, rozšírenie 1.14.0: plánovač kontroluje splatné detaily každú sekundu,
+  namiesto pauzy celého kola až 120 s. Intervaly zoznamov ponuky a stropy požiadaviek ostávajú zachované.
+- Fortuna má spoločnú evidenciu detailov s horúcim aj bežným zoznamom. Rozbehnuté detaily sa zdieľajú,
+  čerstvosť sa zapisuje po úspešnej odpovedi; po chybe najmenej 5 s pred opakovaním.
+- Upload dávok každých 250 ms; odpoveď overenia Tipsportu spustí upload ihneď, ak iný práve nebeží.
+  Zámok uploadu pokrýva aj čítanie nastavení. Po 403/429 sa zastavia aj požiadavky čakajúce na tempo.
+- Tipsport ostáva len cielené overenie, Bet365 bez zmien. Zatiaľ iba lokálne testy/simulácia,
+  účinok na živých dátach treba zmerať v Chrome. Bez nasadenia na server a bez zlúčenia do main.
+
 
