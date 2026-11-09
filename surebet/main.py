@@ -1261,13 +1261,13 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
         from .crypto_backtest import Observer, find_all
         if not _CRYPTO_OBS:
             _CRYPTO_OBS.append(Observer())
-        _CRYPTO_OBS[0].update(find_all(events, config.CRYPTO_NAMES, min_p, min(config.CRYPTO_MAX_PROFIT, config.MAX_PROFIT),
+        _CRYPTO_OBS[0].update(find_all(events, config.CRYPTO_NAMES, min_p, config.MAX_PROFIT,
                                        config.CRYPTO_MAX_AGE_MIN * 60 or None))
     except Exception:  # noqa: BLE001 – zber nesmie zastaviť sken
         log.exception("Krypto backtest zlyhal")
     if not config.CRYPTO_SEND:
         return 0
-    found = find_surebets(events, config.TOTAL_STAKE, min_p, min(config.CRYPTO_MAX_PROFIT, config.MAX_PROFIT),
+    found = find_surebets(events, config.TOTAL_STAKE, min_p, config.MAX_PROFIT,
                           max_age_sec=config.CRYPTO_MAX_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
                           books=config.CRYPTO_NAMES)
     by_event: dict[str, list] = {}

@@ -286,7 +286,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026 21:15: vetva `fix/krypto-ah`** – backtest 3,5 h: 763 z 831 krypto surebetov boli ázijské handicapy s Cloudbetom
   (~25 %, vydržali 20+ min = systematická chyba, nie starý kurz). Cloudbet posiela rebrík AH čiar z pohľadu DOMÁCICH pre oba výbery
   (dokumentácia Cloudbet), ale rebrík vynútil `home_view=False` -> čiary hostí sa otočili. `HOME_VIEW_BOOKS={"Cloudbet"}`.
-  Navyše `CRYPTO_MAX_PROFIT=15` (krypto nad 15 % = chyba dát). Overiť backtestom na serveri z tejto vetvy, až potom main.
+  Overené na živom zázname 9. 11. (Puckchamp–Zero Tenacity): Cloudbet HOME -1.5 @5.05 / AWAY -1.5 @1.10 = Stake PuckChamp -1.5 @5.8 /
+  Zero Tenacity +1.5 @1.1 -> čiara hostí je z pohľadu domácich. Používateľ: NEobmedzovať zisk stropom (neobjektívne), opraviť príčinu.
 - **9. 11. 2026: vetva `feature/data-tap` – ZÁZNAM DÁT na backtest vetiev bez prepínania servera** (používateľ: server, bot aj
   backtest naraz). `surebet/tap.py`: PulseScoreBook ukladá surové strany API pre `TAP_BOOKS` (predvolene CRYPTO_BOOKS) do
   `tap/<kniha>/*.json.gz` raz za `TAP_EVERY_SEC` (300 s), uchováva `TAP_KEEP_HOURS` (24 h). Panel: GET `/api/tap` (prehľad),
