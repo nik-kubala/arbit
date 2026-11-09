@@ -263,3 +263,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   V hlavnom kanáli sú krypto stávkovky automaticky v SILENT_BOOKS (nezakryjú tip Bet365/Tipsport) a čisto krypto surebet tam nejde.
   Slugy betonline/bovada/1xbet NEoverené na PulseScore (overiť jedným requestom, nie opakovane). Cloudbet ~56 min staré kurzy.
   Vypnuté, kým `CRYPTO_BOOKS` je prázdne.
+- **9. 11. 2026: 3 % je spoločná spodná hranica do Telegramu** (používateľ) – prematch, LIVE aj 🪙 krypto. LIVE_MIN_PROFIT a
+  CRYPTO_MIN_PROFIT predvolene 3; hodnoty v .env nižšie ako `SEND_MIN_PROFIT` sa pri posielaní ignorujú (max). Tiché tipy od MIN_PROFIT.
+  V ten istý deň zlúčené do main: fix/tiche-tipy-kluc, fix/surebet-ina-kombinacia, fix/telegram-sprava, fix/pamat-cache,
+  feature/krypto-stavkovky (vypnuté, kým CRYPTO_BOOKS prázdne).

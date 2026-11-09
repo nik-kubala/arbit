@@ -666,6 +666,21 @@ def run():
     hist = [json.loads(x) for x in (_d3 / "h.jsonl").read_text(encoding="utf-8").splitlines()]
     assert sum(1 for r in hist if r.get("crypto")) == 1 and not any(
         r.get("silent") and r["home"] == "Krypto FC" for r in hist), hist
+    # Spoločná hranica 3 %: krypto s CRYPTO_MIN_PROFIT=1 aj tak nepošle 2 % surebet
+    from . import main as _m5, config as _c5
+    class _S5:
+        def __init__(self): self.msgs = []
+        def send(self, text): self.msgs.append(text); return 1
+    c2 = Event("c2", "soccer", "L", "Two FC", "Pct Coin", datetime.now(timezone.utc) + timedelta(hours=6))
+    c2.add_quote("h2h", "home", Quote("Stake", 2.04)); c2.add_quote("h2h", "away", Quote("Melbet", 2.04))
+    _o5 = (_c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT, _m5.HISTORY_FILE)
+    _c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT = ["stake", "melbet"], ["stake", "melbet"], 1.0, 3.0
+    _m5._CRYPTO_NOTIFIER.clear(); s5 = _S5()
+    try:
+        assert _m5._crypto_scan([c2], s5, {}, {}) == 0 and not s5.msgs, s5.msgs
+    finally:
+        _c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT, _m5.HISTORY_FILE = _o5
+        _m5._CRYPTO_NOTIFIER.clear()
     print("Všetky testy prešli ✅")
 
 

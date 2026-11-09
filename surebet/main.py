@@ -1250,7 +1250,7 @@ def _crypto_notifier(fallback):
 def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
     """KRYPTO režim: surebety len medzi CRYPTO_BOOKS (Stake, BC.Game, Melbet, Thunderpick…), vlastný kanál 🪙.
     Filtre Bet365/Tipsport sa tu nepoužijú; vek kurzu stráži CRYPTO_MAX_AGE_MIN."""
-    found = find_surebets(events, config.TOTAL_STAKE, config.CRYPTO_MIN_PROFIT, config.MAX_PROFIT,
+    found = find_surebets(events, config.TOTAL_STAKE, max(config.CRYPTO_MIN_PROFIT, config.SEND_MIN_PROFIT), config.MAX_PROFIT,
                           max_age_sec=config.CRYPTO_MAX_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
                           books=config.CRYPTO_NAMES)
     by_event: dict[str, list] = {}
@@ -1381,7 +1381,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     new = 0
     for group, silent in groups:
         group = [x for x in group if x.profit_pct >= (config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT)]
-        if not live and not silent:        # do Telegramu len od SEND_MIN_PROFIT (3 %), tiché ostávajú od MIN_PROFIT
+        if not silent:                     # do Telegramu len od SEND_MIN_PROFIT (3 %) – prematch aj LIVE; tiché od MIN_PROFIT
             group = [x for x in group if x.profit_pct >= max(config.SEND_MIN_PROFIT, config.MIN_PROFIT)]
         if not group:                      # poistka: nikdy neposlať tip so ziskom pod minimom (9. 11. -1,33 %)
             continue

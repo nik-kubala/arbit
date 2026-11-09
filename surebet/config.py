@@ -132,7 +132,8 @@ CURRENCY = os.getenv("CURRENCY", "€")
 STAKE_ROUND = 1.0   # vklady vždy na celé eurá (60,83 -> 61) – pevne, nie je v nastaveniach (6. 11. 2026)
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Bratislava")
 MIN_PROFIT = float(os.getenv("MIN_PROFIT", "1.0"))    # % – hľadanie, história, tiché tipy
-# 9. 11. 2026 (používateľ): do Telegramu len surebety od 3 % vyššie; menšie ostanú len v histórii/paneli
+# 9. 11. 2026 (používateľ): do Telegramu len surebety od 3 % vyššie – SPOLOČNÁ spodná hranica pre prematch, LIVE aj 🪙 krypto
+# (staršie LIVE_MIN_PROFIT / CRYPTO_MIN_PROFIT v .env nižšie ako toto sa ignorujú); menšie ostanú len v histórii/paneli
 SEND_MIN_PROFIT = float(os.getenv("SEND_MIN_PROFIT", "3.0"))   # %
 # Moje stávkovky: hlavný tip len z nich (časti názvov, napr. "bet365,tipsport,pinnacle,orbit"); prázdne = všetky
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
@@ -145,7 +146,7 @@ CRYPTO_BOOKS = [b.lower() for b in _list("CRYPTO_BOOKS")]
 # časť zobrazovaného názvu stávkovky (book_ok porovnáva podreťazce malými písmenami)
 CRYPTO_MATCH = {"bcgame": "bc.game", "1xbet": "1xbet", "betonline": "betonline"}
 CRYPTO_NAMES = [CRYPTO_MATCH.get(b, b) for b in CRYPTO_BOOKS]
-CRYPTO_MIN_PROFIT = float(os.getenv("CRYPTO_MIN_PROFIT", "1.0"))   # %
+CRYPTO_MIN_PROFIT = float(os.getenv("CRYPTO_MIN_PROFIT", "3.0"))   # % (nikdy menej ako SEND_MIN_PROFIT)
 CRYPTO_MAX_AGE_MIN = float(os.getenv("CRYPTO_MAX_AGE_MIN", "20"))  # starší kurz nepoužiť (0 = bez limitu)
 TELEGRAM_CRYPTO_TOKEN = os.getenv("TELEGRAM_CRYPTO_TOKEN", "")      # prázdne = hlavný bot
 TELEGRAM_CRYPTO_CHAT_ID = os.getenv("TELEGRAM_CRYPTO_CHAT_ID", "")  # prázdne = hlavný chat
@@ -182,7 +183,7 @@ MAX_ODDS_AGE_MIN = float(os.getenv("MAX_ODDS_AGE_MIN", "0"))
 LIVE_ENABLED = os.getenv("LIVE_ENABLED", "1") == "1"
 LIVE_INTERVAL_SEC = int(os.getenv("LIVE_INTERVAL_SEC", "3"))
 LIVE_SPORTS = _sports("LIVE_SPORTS", "soccer,esports")   # tenis: kurz sa mení po každom bode
-LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "1.0"))
+LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "3.0"))   # do Telegramu nikdy menej ako SEND_MIN_PROFIT
 LIVE_MAX_PROFIT = float(os.getenv("LIVE_MAX_PROFIT", "8"))    # na live vyšší zisk = takmer vždy kurz pred zmenou
 LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = ignorovať
 LIVE_TIPSPORT_MAX_AGE_SEC = int(os.getenv("LIVE_TIPSPORT_MAX_AGE_SEC", "15"))   # Tipsport live mešká 10–25 s
