@@ -613,6 +613,18 @@ def run():
     _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _old[:3]
     if _old[3] is not None:
         _mm.TRACKER.path = _old[3]
+    # Upratovanie pomocných máp: staré záznamy preč, čerstvé ostanú
+    from . import main as _m
+    _now = 1_000_000.0
+    _m._HIGH_SKIP.update({"old": _now - 2000, "new": _now - 10})
+    _m._TS_PEND.update({"old": _now - 4000, "new": _now - 10})
+    _m._TS_MARKETS.update({"old": (_now - 700, ()), "new": (_now - 10, ())})
+    _m._prune_caches(_now)
+    assert "old" not in _m._HIGH_SKIP and "new" in _m._HIGH_SKIP
+    assert "old" not in _m._TS_PEND and "new" in _m._TS_PEND
+    assert "old" not in _m._TS_MARKETS and "new" in _m._TS_MARKETS
+    for d in (_m._HIGH_SKIP, _m._TS_PEND, _m._TS_MARKETS):
+        d.pop("new", None)
     print("Všetky testy prešli ✅")
 
 
