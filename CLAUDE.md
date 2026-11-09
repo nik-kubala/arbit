@@ -280,3 +280,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   do .env, vytvorí venv, `caffeinate`) spúšťa `python -m surebet.crypto_collect`: bcgame, melbet, thunderpick, cloudbet, 1xbet,
   betonline, bovada (CRYPTO_COLLECT_BOOKS). **Stake predvolene NIE** – server ho sťahuje rovnakým kľúčom, súbežne = 429 obom.
   Snímky kurzov `crypto_snapshots/*.json.gz` každých 15 min (prepočet s inou hranicou). Žiadny scraping stránok (Cloudflare/geoblok).
+- **9. 11. 2026 ~17:45: server znova prepnutý na inú vetvu (`codex/bet365-auto`, rozšírenie 1.19.0)** – tá nemala krypto backtest.
+  Zlúčená do main, server späť na `GITHUB_BRANCH=main`. **Pravidlo: na server ide len `main`**; experimentálne vetvy najprv zlúčiť
+  do main (inak sa navzájom prepisujú zmeny dvoch ľudí/agentov).
