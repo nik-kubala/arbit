@@ -303,3 +303,11 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   overenie naživo cez ⚠️ tipy, ktoré používateľ kontroluje.
   Doplnok 9. 11. 22:10: bez ostrej referencie (Pinnacle/Betfair/Stake) sa tip NIKDY nezahodí, len ⚠️
   (`BET365_OFFMARKET_SOFT_BLOCK_PCT=0`) – Barrientos/Gomez štvorhra: Bet365 3.75 vs. mäkký férový 2.83 (+32,5 %), používateľ ho chce.
+- **9. 11. 2026 23:00: vetva `fix/krypto-dalsie` (nad fix/krypto-ah)** – rozbor záznamu dát (1 h, 7 krypto stávkoviek):
+  (1) **Cloudbet dvojitá šanca zamrznutá** (Maldonado–Nacional: 1X2 4.8/4.05/1.49, X2 1.41 vs. férový ~1.23) -> 6 falošných 10–13 %
+  „1 vs X2“. Oprava `drop_stale_dc`: dc nad 5 % nad férovou cenou z vlastného 1X2 tej istej stávkovky sa zahodí (všetky PS knihy).
+  (2) **Virtuálny futbal zle párovaný** (FIFA/eFootball „Real Madrid (pimchik)“, zápasy každých ~10 min, prehodené strany,
+  iní hráči rovnakého klubu, eSim ligy bez hráčov) -> falošné 8–21 %. Oprava v `same_event`: esport čas ≤ 3 min, hráč v zátvorke
+  musí sedieť, hráčsky zápas sa nespojí so zápasom bez hráča. Po opravách z 21 (main) ostal 1 surebet ≥ 3 %: Boyer/Nijboer štvorhra
+  BC.Game 2.6 vs. Thunderpick 1.9 (+9,8 %) – reálne rozdielne trhy (BC.Game aj Tipsport 2.6, Thunderpick 1.81), nie chyba kódu.
+  Záznam po 5 min nezachytí krátke surebety – zvážiť TAP_EVERY_SEC=60.

@@ -257,6 +257,14 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
     diff = abs(a.start - b.start) if not a.live else timedelta(0)
     if diff > LOOSE_TIME.get(a.sport, time_tol):
         return None
+    # Virtuálny futbal (FIFA/eFootball: „Real Madrid (pimchik)“): tí istí hráči hrajú každých ~10 min, raz doma, raz vonku,
+    # a „Real Madrid (GHOST)“ je iný hráč. 9. 11. backtest: zlievanie rôznych zápasov = falošné 8–21 % surebety.
+    # Preto esport: čas do 3 min a hráč v zátvorke musí sedieť.
+    if a.sport == "esports" and not a.live:
+        if diff > timedelta(minutes=3):
+            return None
+        if not _tags_ok(a, b):
+            return None
     loose = diff > time_tol            # čas nesedí presne -> mená musia sedieť takmer presne
     for rel, (h, w) in (("same", (b.home, b.away)), ("swapped", (b.away, b.home))):
         s1, s2 = similarity(a.home, h), similarity(a.away, w)
@@ -281,6 +289,24 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
                     return "score_mismatch"
             return rel
     return None
+
+
+_TAG = re.compile(r"\(([^)]+)\)")
+
+
+def _tags(name: str) -> str | None:
+    m = _TAG.search(name or "")
+    return re.sub(r"[^a-z0-9]", "", m.group(1).lower()) if m else None
+
+
+def _tags_ok(a: Event, b: Event) -> bool:
+    """Hráčske prezývky v zátvorkách (virtuálny futbal) musia sedieť – v tom istom alebo prehodenom poradí."""
+    ta, tb = (_tags(a.home), _tags(a.away)), (_tags(b.home), _tags(b.away))
+    if not any(ta) and not any(tb):
+        return True                      # bez prezývok (CS2, Dota…) – bežné párovanie
+    if not any(ta) or not any(tb):
+        return False                     # hráčsky zápas vs. virtuálna liga bez hráčov (eSim) – iný zápas
+    return ta == tb or ta == tb[::-1]
 
 
 @lru_cache(maxsize=100_000)

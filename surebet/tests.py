@@ -858,6 +858,35 @@ def run():
     (_d13 / "melbet" / "20260101-000000.json.gz").write_bytes(b"\x1f\x8b\x08\x00broken")
     from . import replay as _rp13
     assert _rp13.replay(_d13, 3.0, float("inf"), _d13 / "o.jsonl", 0) == []
+    # Dvojitá šanca nesedí s vlastným 1X2 (Cloudbet Maldonado: X2 1.41 vs. férový ~1.23) -> trh dc zahodiť
+    from .providers.pulsescore import drop_stale_dc
+    d14 = Event("d14", "soccer", "L", "Maldonado", "Nacional", t)
+    for o, p in (("home", 4.8), ("draw", 4.05), ("away", 1.49)):
+        d14.add_quote("h2h", o, Quote("Cloudbet", p))
+    for o, p in (("X2", 1.41), ("12", 1.31), ("1X", 1.54)):
+        d14.add_quote("dc", o, Quote("Cloudbet", p))
+    assert drop_stale_dc(d14) and "dc" not in d14.markets
+    d15 = Event("d15", "soccer", "L", "Maldonado", "Nacional", t)        # Melbet: X2 1.11, 12 1.18, 1X 2.25 = OK
+    for o, p in (("home", 5.2), ("draw", 4.2), ("away", 1.56)):
+        d15.add_quote("h2h", o, Quote("Melbet", p))
+    for o, p in (("X2", 1.11), ("12", 1.18), ("1X", 2.25)):
+        d15.add_quote("dc", o, Quote("Melbet", p))
+    assert not drop_stale_dc(d15) and "dc" in d15.markets
+    # Virtuálny futbal: rovnakí hráči o 20 min (prehodení) ani iný hráč s rovnakým klubom sa NEspoja
+    from .matcher import merge_sources as _ms15
+    t15 = datetime(2026, 11, 9, 21, 0, tzinfo=timezone.utc)
+    def ve(bk, h, a, mins):
+        e = Event(bk + h + str(mins), "esports", "L", h, a, t15 + timedelta(minutes=mins))
+        e.add_quote("h2h_regtime", "home", Quote(bk, 2.0)); return e
+    assert len(_ms15([[ve("Thunderpick", "Real Madrid (pimchik)", "Liverpool (Uruchi)", 0)],
+                      [ve("Melbet", "Liverpool(Uruchi)", "Real Madrid(pimchik)", 20)]])) == 2
+    assert len(_ms15([[ve("Thunderpick", "Real Madrid (pimchik)", "Liverpool (Uruchi)", 0)],
+                      [ve("BC.Game", "Real Madrid (GHOST)", "Liverpool (Uruchi)", 0)]])) == 2
+    assert len(_ms15([[ve("Thunderpick", "Real Madrid (pimchik)", "Liverpool (Uruchi)", 0)],
+                      [ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 1)]])) == 1
+    assert len(_ms15([[ve("Thunderpick", "Team Spirit", "NAVI", 0)], [ve("Melbet", "Team Spirit", "Natus Vincere NAVI", 2)]])) == 1
+    assert len(_ms15([[ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 0)],
+                      [ve("Thunderpick", "Real Madrid", "Liverpool", 1)]])) == 2      # eSim bez hráčov != hráčsky zápas
     print("Všetky testy prešli ✅")
 
 

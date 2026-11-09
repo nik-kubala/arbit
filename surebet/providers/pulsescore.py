@@ -262,6 +262,7 @@ class PulseScoreTipsport:
                     key = ah_key(home_line)
                     if key:
                         ev.add_quote(key, side, q(x["odds"]))
+        drop_stale_dc(ev)
         return ev if ev.markets else None
 
 
@@ -292,6 +293,28 @@ def exchange_prices(raw: dict, commission: float, min_liquidity: float) -> dict:
             keep.append(dict(x, odds=round(1 + (price - 1) * (1 - commission), 4)))
         m["selections"] = keep
     return raw
+
+
+DC_MAX_OVER_FAIR = 0.05   # dvojitá šanca smie byť najviac 5 % nad férovou cenou z vlastného 1X2 tej istej stávkovky
+
+
+def drop_stale_dc(ev) -> bool:
+    """Dvojitá šanca musí sedieť s 1X2 tej istej stávkovky. 9. 11. backtest: Cloudbet Maldonado – Nacional mal 1X2
+    4.8 / 4.05 / 1.49 (X2 férovo ~1.23), ale X2 1.41 (+15 %) – zamrznutý trh dvojitej šance -> 6 falošných 10–13 %
+    „surebetov“ 1 vs X2 so všetkými krypto stávkovkami. Bežne je dvojitá šanca POD férovou cenou (marža)."""
+    h, dc = ev.markets.get("h2h") or {}, ev.markets.get("dc") or {}
+    if not dc or not all(h.get(o) for o in ("home", "draw", "away")):
+        return False
+    inv = {o: 1 / h[o][0].price for o in ("home", "draw", "away")}
+    total = sum(inv.values())
+    pairs = {"1X": ("home", "draw"), "X2": ("draw", "away"), "12": ("home", "away")}
+    for k, (a, b) in pairs.items():
+        if dc.get(k):
+            fair = total / (inv[a] + inv[b])
+            if dc[k][0].price > fair * (1 + DC_MAX_OVER_FAIR):
+                del ev.markets["dc"]
+                return True
+    return False
 
 
 class PulseScoreBook:
