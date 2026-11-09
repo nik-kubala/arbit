@@ -795,6 +795,13 @@ def run():
     finally:
         _c9.TAP_BOOKS, _c9.TAP_EVERY_SEC = _o9
         _os9.chdir(_cwd9)
+    # Bez horného stropu: 40 % surebet sa nájde (predtým MAX_PROFIT 30 % ho zahodil)
+    from . import config as _c10
+    big = Event("big", "soccer", "L", "Big FC", "Forty Pct", datetime.now(timezone.utc) + timedelta(hours=2))
+    big.add_quote("h2h", "home", Quote("Bet365", 2.8)); big.add_quote("h2h", "away", Quote("TipsportCZ", 2.8))
+    assert find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct == 40.0 and _c10.MAX_PROFIT == float("inf")
+    import json as _j10
+    _j10.loads(_j10.dumps({"max_profit": None}))
     print("Všetky testy prešli ✅")
 
 
