@@ -283,3 +283,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026 ~17:45: server znova prepnutý na inú vetvu (`codex/bet365-auto`, rozšírenie 1.19.0)** – tá nemala krypto backtest.
   Zlúčená do main, server späť na `GITHUB_BRANCH=main`. **Pravidlo: na server ide len `main`**; experimentálne vetvy najprv zlúčiť
   do main (inak sa navzájom prepisujú zmeny dvoch ľudí/agentov).
+- **9. 11. 2026: vetva `feature/data-tap` – ZÁZNAM DÁT na backtest vetiev bez prepínania servera** (používateľ: server, bot aj
+  backtest naraz). `surebet/tap.py`: PulseScoreBook ukladá surové strany API pre `TAP_BOOKS` (predvolene CRYPTO_BOOKS) do
+  `tap/<kniha>/*.json.gz` raz za `TAP_EVERY_SEC` (300 s), uchováva `TAP_KEEP_HOURS` (24 h). Panel: GET `/api/tap` (prehľad),
+  `/api/tap.zip?hours=6` (stiahnutie). Prehratie kódom ľubovoľnej vetvy: `python -m surebet.replay tap.zip [--min=3 --max=15]`.
+  Server sa zvonku dá dosiahnuť len cez prehliadač používateľa (z cloudu/VM nie) – zip sa sťahuje cez panel.
