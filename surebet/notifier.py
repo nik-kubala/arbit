@@ -176,6 +176,21 @@ def format_others(others, currency: str = "€") -> str:
     return "\n\n➕ <b>Ďalšie na tomto zápase:</b>\n" + "\n".join(rows) if rows else ""
 
 
+TG_LIMIT = 4096
+
+
+def fit_telegram(text: str, limit: int = TG_LIMIT) -> str:
+    """Telegram odmietne správu nad 4096 znakov (aj obyčajný text) – tip by sa neposlal nikdy.
+    Odstrihnúť celé bloky (oddelené prázdnym riadkom) od konca, aby ostalo platné HTML."""
+    if len(text) <= limit:
+        return text
+    blocks = text.split("\n\n")
+    while len(blocks) > 1 and len("\n\n".join(blocks)) + 4 > limit:
+        blocks.pop()
+    out = "\n\n".join(blocks)
+    return out + "\n\n…" if len(out) + 3 <= limit else out[:limit - 1] + "…"
+
+
 class TelegramNotifier:
     def __init__(self, token: str, chat_id: str):
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -189,6 +204,7 @@ class TelegramNotifier:
         """Pošle (alebo s message_id prepíše) správu; pri chybe formátovania skúsi obyčajný text.
         Vráti ID správy (číslo), ak ju Telegram prijal, inak False."""
         import re
+        text = fit_telegram(text)
         url = self.url.replace("/sendMessage", "/editMessageText") if message_id else self.url
         extra = {"message_id": message_id} if message_id else {}
         for payload in ({"text": text, "parse_mode": "HTML"},
@@ -235,7 +251,7 @@ def format_alt(sb: Surebet, title: str, currency: str = "€") -> str:
     ev = sb.event
     legs = []
     for l in _ordered(sb.legs):
-        name = "Tipsport" if l.bookmaker == "TipsportCZ" else l.bookmaker
+        name = "Tipsport" if l.bookmaker in ("TipsportCZ", "TipsportSK") else l.bookmaker
         link = f' <a href="{e(l.link)}">↗</a>' if l.link else ""
         legs.append(f"▪️ {e(name)}: {_book_label(_label(sb.market, l.outcome, ev.sport, ev.home, ev.away), l.bookmaker)}"
                     f" → {l.price} · <code>{l.stake:.2f}</code> {currency}{link}")

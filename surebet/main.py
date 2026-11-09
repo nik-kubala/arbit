@@ -1410,6 +1410,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         elif edit_mid and hasattr(notifier, "edit"):
             text = f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n" + text
             res = notifier.edit(edit_mid, text) and edit_mid
+            if not res:                    # pôvodná správa zmazaná / nedá sa upraviť -> poslať novú
+                log.warning("Úprava správy %s zlyhala – posielam novú", edit_mid)
+                edit_mid = None
+                res = notifier.send(text)
         else:
             res = notifier.send(text)
         ok = res is not False and res is not None

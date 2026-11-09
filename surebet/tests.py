@@ -512,6 +512,43 @@ def run():
     run_live_export()
     run_lmjpid_experiment()
     run_lmjpid_stream()
+    # Dlhá správa sa skráti po celých blokoch pod limit Telegramu
+    from .notifier import fit_telegram
+    long = "<b>tip</b>\n\n" + "\n\n".join("<i>" + "x" * 500 + "</i>" for _ in range(12))
+    short = fit_telegram(long)
+    assert len(short) <= 4096 and short.startswith("<b>tip</b>") and short.endswith("…"), len(short)
+    assert short.count("<i>") == short.count("</i>")
+    assert fit_telegram("ok") == "ok"
+    # Zlyhaná úprava správy -> nová správa (nie žiadna)
+    import tempfile as _tf
+    from . import main as _mm
+    class _N:
+        def __init__(self): self.sent = []
+        def edit(self, mid, text): return False
+        def send(self, text): self.sent.append(text); return 99
+    _te = datetime.now(timezone.utc) + timedelta(hours=2)
+    eu = Event("eu", "soccer", "L", "Edit", "Fail", _te)
+    eu.add_quote("h2h", "home", Quote("Bet365", 2.2)); eu.add_quote("h2h", "away", Quote("TipsportCZ", 2.2))
+    _old = (_mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE, _mm.TRACKER.path if hasattr(_mm.TRACKER, "path") else None)
+    _d = _P(_tf.mkdtemp())
+    _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _d / "h.jsonl", _d / "s.json", _d / "st.json"
+    if hasattr(_mm.TRACKER, "path"):
+        _mm.TRACKER.path = _d / "t.jsonl"
+    class _P1:
+        name = "x"
+        def fetch(self): return [eu]
+    sb0 = find_surebets([eu], 100, 0, 30)[0]
+    k = _mm._stable_ekey(eu) or f"soccer|Edit|Fail|{_te.isoformat()}"
+    import time as _tt
+    from . import config as _cfg
+    sent = {k: {"profit": sb0.profit_pct - (_cfg.RESEND_DELTA + _cfg.RESEND_BIG) / 2, "at": _tt.time(), "first_at": _tt.time(), "mid": 5,
+                "start": _te.timestamp()}}
+    n = _N()
+    _mm.scan_once([_P1()], n, sent)
+    assert n.sent and sent[k]["mid"] == 99, (n.sent, sent)
+    _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _old[:3]
+    if _old[3] is not None:
+        _mm.TRACKER.path = _old[3]
     print("Všetky testy prešli ✅")
 
 
