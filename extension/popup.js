@@ -15,3 +15,17 @@ $("save").onclick = async () => {
     rps: Math.min(10, Math.max(0.2, Number($("rps").value) || 1)), roundSec: Math.max(5, Number($("roundSec").value) || 120) });
   $("st").textContent = "Uložené ✅ (tempo platí hneď)";
 };
+
+async function bet365Status(type='bet365-status') {
+  try {
+    const r=await chrome.runtime.sendMessage({type});
+    if(r?.error){$('b365status').textContent=r.error;return;}
+    const s=r?.state||{};
+    $('b365status').textContent=(s.active?'Beží · ':'Stojí · ')+(s.reason||'')+
+      ` · navštívené ${s.done||0} · vynechané ${s.skipped||0} · ciele ${s.total||0}`+
+      (s.target?' · '+s.target.home+' – '+s.target.away:'');
+  } catch (_) {$('b365status').textContent='Rozšírenie sa obnovuje; otvor popup znova';}
+}
+$('b365start').onclick=()=>bet365Status('bet365-start');
+$('b365stop').onclick=()=>bet365Status('bet365-stop');
+bet365Status();setInterval(()=>bet365Status(),1000);

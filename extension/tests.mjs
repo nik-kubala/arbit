@@ -134,6 +134,10 @@ const bg = vm.createContext({ chrome, Blob, Response, CompressionStream,
   },
   setInterval: (fn, ms) => intervals.push({ fn, ms }),
 });
+chrome.storage.session={get:async()=>({}),set:async()=>{}};
+bg.self=bg;
+const runnerSource=await fs.readFile(new URL('./bet365-runner.js',import.meta.url),'utf8');
+bg.importScripts=()=>vm.runInContext(runnerSource,bg);
 vm.runInContext(backgroundSource + '\nglobalThis.test = { flush, stats, queued: () => queue.length };', bg);
 await settle();
 chrome.storage.local.get = () => {

@@ -70,3 +70,36 @@ altered=structuredClone(ah);altered.markets[0].columns.forEach((c,i)=>c.cells=[{
 assert.equal(read(ahDocument(altered),ah.url,1000).markets.length,4,'zhodný hlavný a alternatívny pár iba raz');
 altered.markets[0].columns[0].cells[0].price='9.99';assert.equal(read(ahDocument(altered),ah.url,1000),null,'rozdielna cena tej istej čiary sa nemieša');
 console.log('OK Bet365 handicap: 4 reálne páry, opačné čiary, prehodené stĺpce/riadky, delené/celé/polčas/locked/duplicity odmietnuté.');
+
+const {refreshDue}=sandbox.module.exports;
+const verified=[d.event_id,d.home,d.away,d.date_label].join('|');
+const freshData={...d,event_id:d.event_id||'202804392'};
+const verifiedFresh=[freshData.event_id,freshData.home,freshData.away,freshData.date_label].join('|');
+assert.equal(refreshDue(freshData,verifiedFresh,1000,1089),false);
+assert.equal(refreshDue(freshData,verifiedFresh,1000,1090),true);
+assert.equal(refreshDue({...freshData,markets:[]},verifiedFresh,1000,1300),true,'návrat k viditeľnému detailu obnoví aj expirovaný trh');
+assert.equal(refreshDue(null,verifiedFresh,1000,1300),false,'blokovaná/offline/skrytá stránka sa neobnovuje');
+assert.equal(refreshDue(freshData,'',1000,1300),false,'neoverený detail sa neobnovuje');
+assert.equal(refreshDue({...freshData,event_id:'999'},verifiedFresh,1000,1300),false,'nový detail potrebuje vlastné overenie');
+console.log('OK Bet365 refresh: 90 s, skrytá/blokovaná/neoverená stránka bez obnovy, zmena zápasu bez preneseného overenia.');
+
+// Celý content-script: skutočný reload sa vyvolá až po všetkých prevádzkových bránach.
+let runtimeNow=1000, runtimeCollect=true, runtimePlan=true, reloads=0, runtimeTick;
+const uploads=[];
+const runtimeSandbox={URL,Map,Set,Date:{now:()=>runtimeNow*1000},
+ document:{...doc,querySelectorAll:()=>[]},location:{href:sample.url,reload:()=>reloads++},
+ chrome:{storage:{local:{get:async()=>({collect:runtimeCollect})}},runtime:{sendMessage:async m=>{
+   if(m.type==='wanted')return {at:runtimeNow,bet365:{enabled:runtimePlan}};
+   uploads.push(m);return undefined;
+ }}},setInterval:fn=>{runtimeTick=fn;}};
+vm.runInNewContext(fs.readFileSync(new URL('./bet365-dom.js',import.meta.url),'utf8'),runtimeSandbox);
+await new Promise(r=>setTimeout(r,0));
+assert.equal(uploads.length,1);
+runtimeNow=1089;await runtimeTick();assert.equal(reloads,0);
+runtimeNow=1090;runtimeCollect=false;await runtimeTick();assert.equal(reloads,0);
+runtimeCollect=true;runtimePlan=false;await runtimeTick();assert.equal(reloads,0);
+runtimePlan=true;runtimeSandbox.document.visibilityState='hidden';await runtimeTick();assert.equal(reloads,0);
+runtimeSandbox.document.visibilityState='visible';await runtimeTick();assert.equal(reloads,1);
+await runtimeTick();assert.equal(reloads,1,'jeden pokus o reload, nie slučka pri pomalom načítaní');
+assert.equal(uploads[0].data.markets[0].observed_at,1000,'čas sa nemení bez nového dokumentu');
+console.log('OK Bet365 runtime: collect/plán/viditeľnosť, jediný reload po 90 s, starý DOM bez omladenia.');

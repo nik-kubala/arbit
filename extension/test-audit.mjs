@@ -44,6 +44,10 @@ const chrome={storage:{local:{get:async()=>({}),set:()=>{}}},tabs:{sendMessage:a
  runtime:{onMessage:{addListener:fn=>receive=fn},onInstalled:{addListener:()=>{}},getURL:x=>x}};
 const bg=vm.createContext({chrome,Blob,Response,CompressionStream,setInterval:()=>{},
  fetch:async(url,init)=>{if(url.endsWith('/api/ingest')){uploads.push(JSON.parse(init.body[0]));return{ok:true};}throw Error('no local assets');}});
+chrome.storage.session={get:async()=>({}),set:async()=>{}};
+bg.self=bg;
+const runnerSource=await fs.readFile(new URL('./bet365-runner.js',import.meta.url),'utf8');
+bg.importScripts=()=>vm.runInContext(runnerSource,bg);
 vm.runInContext((await read('./background.js'))+'\nglobalThis.test={flush,queued:()=>queue.length};',bg);
 await settle();
 chrome.storage.local.get=()=>{getCalls++;return new Promise(r=>release=r);};
