@@ -14,9 +14,13 @@
     const root = doc.querySelector('[role="main"]');
     if (!root || doc.visibilityState === 'hidden' || !doc.defaultView?.navigator.onLine) return null;
     const text = e => (e?.textContent || '').trim();
+    // Bet365 má dva overené varianty hlavičky: spoločný názov alebo dve mená.
+    // Nepoužívame názvy z kurzových kariet ako náhradu identity detailu.
     const title = text(root.querySelector('.mrb-713450'));
-    const names = title.split(' v ');
-    const date = text(root.querySelector('.mrb-383c54'));
+    const splitNames = [...root.querySelectorAll('.mrb-7b3bbb .mrb-c101f4')].map(text);
+    const names = title ? title.split(' v ') : splitNames;
+    const date = text(root.querySelector('.mrb-383c54')) || text(root.querySelector('.mrb-625d96 .mrb-0f39a5'));
+    if (title && splitNames.length && (splitNames.length !== 2 || splitNames.some((n,i) => n !== names[i]))) return null;
     if (names.length !== 2 || !names.every(Boolean) || !date) return null;
     const context = [id[1], ...names, date].join('|');
     const markets = [], seen = new Map();
@@ -35,9 +39,10 @@
       return true;
     }
     for (const card of root.querySelectorAll('.rrb-48')) {
+      if (card.querySelector('.pgu-0ab524')?.style?.height === '0px') continue;
       const name = text(card.querySelector('.rrb-e638'));
       let key, prices = {};
-      if (name === 'Ázijský hendikep' || name === 'Asian Handicap' || name === 'Alternatívne stávky - Ázijský hendikep') {
+      if (name === 'Ázijský hendikep' || name === 'Asian Handicap' || name === 'Alternatívne stávky - Ázijský hendikep' || name === 'Alternative Asian Handicap') {
         const columns = [...card.querySelectorAll('.rgl-0230d9')];
         if (columns.length !== 2) continue;
         const sides = {};
@@ -144,10 +149,11 @@
       // Po obnove zostane dostupný aj alternatívny AH. Klikáme iba na nadpis trhu.
       for (const card of document.querySelectorAll('[role="main"] .rrb-48')) {
         const heading = card.querySelector('.rrb-e638');
-        if (heading?.textContent.trim() !== 'Alternatívne stávky - Ázijský hendikep'
+        if (!['Alternatívne stávky - Ázijský hendikep','Alternative Asian Handicap'].includes(heading?.textContent.trim())
             || openedAsian.has(context)) continue;
         openedAsian.add(context);
-        if (!card.querySelector('.rgl-0230d9')) heading.click();
+        // Zavretý trh už môže obsahovať prázdne stĺpce (kostru), nie ceny.
+        if (card.querySelector('.pgu-0ab524')?.style?.height === '0px' || !card.querySelector('.rgl-43895c')) heading.click();
       }
       const signature = JSON.stringify(data);
       if (signature === last) return; // rovnaké ceny sa neoznačujú stále novým časom

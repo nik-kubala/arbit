@@ -119,3 +119,29 @@ total.querySelector('.rrb-e638').textContent='Goals Over/Under';
 cols[0].querySelector('.rgl-9de85c').textContent='Over';cols[1].querySelector('.rgl-9de85c').textContent='Under';
 assert.equal(read(doc,sample.url,1500,new Map()).markets.length,2);
 console.log('OK Bet365 EN: Full Time Result/Draw a Goals Over/Under s overenou čiarou.');
+
+// 9.11.2026: skutočný nový detail Partick – Inverness používa delenú hlavičku.
+const splitMain=node('',{'.mrb-625d96 .mrb-0f39a5':t(d.date_label)},
+ {'.mrb-7b3bbb .mrb-c101f4':[t(d.home),t(d.away)],'.rrb-48':[h2h,total]});
+const splitDoc={...doc,querySelector:s=>s==='[role="main"]'?splitMain:null};
+assert.equal(read(splitDoc,sample.url,1600,new Map()).markets.length,2);
+assert.equal(read(splitDoc,sample.url,1600,new Map()).home,d.home);
+const badSplit=node('',{'.mrb-625d96 .mrb-0f39a5':t(d.date_label)},
+ {'.mrb-7b3bbb .mrb-c101f4':[t('Other Team'),t(d.away)],'.rrb-48':[h2h,total]});
+assert.equal(read({...splitDoc,querySelector:()=>badSplit},sample.url,1600,new Map()).markets.length,0,'iná hlavička neprijme staré trhy');
+const ambiguous=node('',{'.mrb-713450':t(d.home+' v '+d.away),'.mrb-383c54':t(d.date_label)},
+ {'.mrb-7b3bbb .mrb-c101f4':[t('Other'),t(d.away)],'.rrb-48':[h2h,total]});
+assert.equal(read({...splitDoc,querySelector:()=>ambiguous},sample.url,1600,new Map()),null,'dve rozdielne hlavičky sa odmietnu');
+console.log('OK Bet365 delená hlavička: mená/dátum, iné a nejednoznačné tímy odmietnuté.');
+
+const closed=node('',{'.rrb-e638':t('Full Time Result'),'.pgu-0ab524':{style:{height:'0px'}}},{'.rrb-b0':cells});
+const closedMain=node('',{'.mrb-713450':t(d.home+' v '+d.away),'.mrb-383c54':t(d.date_label)},{'.rrb-48':[closed]});
+assert.equal(read({...doc,querySelector:()=>closedMain},sample.url,1700,new Map()).markets.length,0,'zavretý trh neobnoví skryté ceny');
+let expanded=0;
+const skeleton=node('',{'.rrb-e638':{textContent:'Alternatívne stávky - Ázijský hendikep',click:()=>expanded++},
+ '.pgu-0ab524':{style:{height:'0px'}},'.rgl-0230d9':node()});
+const expansionSandbox={...runtimeSandbox,document:{...doc,querySelectorAll:()=>[skeleton]},location:{href:sample.url,reload:()=>{}},
+ chrome:{storage:{local:{get:async()=>({collect:true})}},runtime:{sendMessage:async m=>m.type==='wanted'?{at:runtimeNow,bet365:{enabled:true}}:undefined}},setInterval:()=>{}};
+vm.runInNewContext(fs.readFileSync(new URL('./bet365-dom.js',import.meta.url),'utf8'),expansionSandbox);
+await new Promise(r=>setTimeout(r,0));assert.equal(expanded,1,'zavretá kostra stĺpcov nesmie brániť otvoreniu AH');
+console.log('OK Bet365 AH: zavreté staré ceny odmietnuté, prázdna kostra sa otvorí.');
