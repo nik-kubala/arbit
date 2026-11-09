@@ -45,3 +45,24 @@ assert.match(r.s.reason,/skrytá/);
 await r.page(page(),sender());assert.equal(r.s.hidden,false);now+=4;p.at=now;await r.tick();
 assert.equal(r.s.active,true);assert.equal(r.s.phase,'asian','zobrazenie karty obnoví automat');
 console.log('OK Bet365 viditeľnosť: skrytá karta čaká bez vypršania, po zobrazení pokračuje.');
+
+// Nový service worker obnoví tú istú reláciu bez nového okna a bez starého plánu.
+let persisted={},journal=[];
+const resumeApi={...api,storage:{session:{get:async()=>structuredClone(persisted),set:async v=>{persisted=structuredClone(v);}},
+ local:{get:async k=>k==='bet365Trace'?{bet365Trace:journal}:{collect:true},set:async v=>{journal=structuredClone(v.bet365Trace);}}}};
+now=5000;p={at:now,bet365:{enabled:true,version:2,targets:[{...t,start:6000}]}};
+tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};
+const original=new Runner(resumeApi,()=>p,()=>now);await original.restore();await original.useTab(7);
+original.s.done=12;await original.save();const beforeWakeCreated=created,beforeWakeNav=navigated.length;
+let wakePlan={at:0};const woke=new Runner(resumeApi,()=>wakePlan,()=>now);await woke.restore();
+assert.equal(woke.s.active,true);assert.equal(woke.s.done,12);assert.equal(created,beforeWakeCreated);
+await woke.tick();assert.equal(navigated.length,beforeWakeNav,'bez čerstvého plánu sa po prebudení nenaviguje');
+wakePlan=p;await woke.tick();assert.equal(woke.s.active,true);
+await woke.stop('Stránka žiada overenie alebo blokuje prístup; skontroluj kartu');
+const blockedWake=new Runner(resumeApi,()=>p,()=>now);await blockedWake.restore();assert.equal(blockedWake.s.active,false,'blokácia sa prebudením neobnoví');
+assert.match(blockedWake.s.reason,/overenie/);
+persisted.bet365Runner.active=true;tab.url='https://example.test/';
+const changedWake=new Runner(resumeApi,()=>p,()=>now);await changedWake.restore();assert.equal(changedWake.s.active,false);
+assert.equal(created,beforeWakeCreated);assert(!JSON.stringify(journal).includes('https://'),'denník nemá URL ani token');
+assert(journal.some(r=>r.reason.includes('uspaní')));assert(journal.some(r=>r.reason.includes('overenie')));
+console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zachované, Stop/blokácia/ručná zmena bez automatického obnovenia, bezpečný denník.');

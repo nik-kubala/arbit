@@ -11,11 +11,40 @@
   class Runner {
     constructor(api, getPlan, now=()=>Date.now()/1000) {
       this.api=api;this.getPlan=getPlan;this.now=now;this.s={active:false,reason:'Zastavené',done:0,skipped:0};
-      this.visited=new Map();this.busy=false;this.ready=false;
+      this.visited=new Map();this.busy=false;this.ready=false;this.traceKey='';this.tracePending=Promise.resolve();
     }
     status(){return {...this.s,target:this.s.target?{home:this.s.target.home,away:this.s.target.away,event_id:this.s.target.event_id}:null,total:(this.getPlan().bet365?.targets||[]).length};}
-    async save(){await this.api.storage.session.set({bet365Runner:this.s});}
-    async restore(){const v=await this.api.storage.session.get('bet365Runner');if(v.bet365Runner)this.s={...v.bet365Runner,active:false,reason:'Po reštarte rozšírenia znova stlač Spustiť'};this.ready=true;await this.save();}
+    async save(){
+      await this.api.storage.session.set({bet365Runner:this.s});
+      const row={at:this.now(),active:!!this.s.active,reason:this.s.reason||'',phase:this.s.phase||'',
+        event_id:this.s.target?.event_id||'',done:this.s.done||0,skipped:this.s.skipped||0,
+        observed:!!this.s.observed,hidden:!!this.s.hidden};
+      const key=JSON.stringify({...row,at:0});
+      if(key===this.traceKey)return;this.traceKey=key;
+      // Iba stav a verejné ID; žiadne URL, tokeny, cookies ani surový DOM.
+      this.tracePending=this.tracePending.then(async()=>{
+        const {bet365Trace=[]}=await this.api.storage.local.get('bet365Trace');
+        await this.api.storage.local.set({bet365Trace:[...bet365Trace.slice(-79),row]});
+      }).catch(()=>{});await this.tracePending;
+    }
+    async restore(){
+      const v=await this.api.storage.session.get('bet365Runner');
+      if(v.bet365Runner){
+        this.s={...v.bet365Runner};
+        if(this.s.active){
+          const {collect=true}=await this.api.storage.local.get('collect');
+          let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){}
+          // Obnoviť len už schválenú kartu tej istej relácie. Nikdy nové okno.
+          if(!collect||!tab||!matchesRoute(tab.url,this.s.url)){
+            this.s.active=false;this.s.reason='Obnova zastavená: karta alebo zber sa zmenili';
+          }else{
+            this.s.reason='Obnovené po uspaní pozadia; čakám na čerstvý plán';
+            this.s.entered=this.now();this.s.readyAt=0;this.s.observed=false;
+          }
+        }
+      }
+      this.ready=true;await this.save();
+    }
     visit(sender){if(sender.tab?.id!==this.s.tabId)return null;return {...this.s,target:this.s.target};}
     async stop(reason='Zastavené používateľom'){this.s.active=false;this.s.reason=reason;await this.save();return this.status();}
     async useTab(tabId){
@@ -58,7 +87,7 @@
     }
     async page(msg,sender){
       if(this.s.waitReload||!this.s.active||sender.tab?.id!==this.s.tabId||msg.generation!==this.s.generation||!matchesRoute(sender.tab.url,this.s.url))return;
-      if(msg.hidden===true){this.s.hidden=true;return;}
+      if(msg.hidden===true){if(!this.s.hidden){this.s.hidden=true;this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();}return;}
       if(this.s.hidden){this.s.entered=this.now();this.s.hidden=false;}
       if(msg.blocked)return this.stop('Stránka žiada overenie alebo blokuje prístup; skontroluj kartu');
       if(msg.unavailable){this.s.unavailable=true;return;}

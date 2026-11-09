@@ -32,3 +32,10 @@ bet365Status();setInterval(()=>bet365Status(),1000);
 
 $('b365use').onclick=()=>bet365Status('bet365-use-tab');
 chrome.tabs.query({url:['https://www.365365104.com/*','https://365365104.com/*','https://www.bet365.com/*','https://bet365.com/*']}).then(ts=>{for(const t of ts){const o=document.createElement('button');o.textContent='Použiť Bet365 '+new URL(t.url).hash;o.onclick=()=>bet365Status('bet365-use-tab',t.id);$('b365tabs').append(o);}});
+
+$('b365trace').onclick=async()=>{
+  const {bet365Trace=[]}=await chrome.storage.local.get('bet365Trace');
+  $('b365log').hidden=false;
+  $('b365log').textContent=bet365Trace.slice(-20).map(r=>new Date(r.at*1000).toLocaleTimeString()+
+    ' '+(r.active?'BEŽÍ':'STOP')+' '+r.reason+' ['+r.event_id+' '+r.phase+'] '+r.done+'/'+r.skipped).join('\n')||'Zatiaľ bez záznamov';
+};
