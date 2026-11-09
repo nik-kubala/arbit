@@ -1051,6 +1051,19 @@ def _block_report(new: int) -> None:
     except OSError:
         pass
     _BLOCK.update(start=time.time(), sent=0, tg=0, why={})
+    _prune_caches()
+
+
+def _prune_caches(now: float | None = None) -> None:
+    """Pomocné mapy (zápas -> čas) inak rastú, kým server beží (dni = desaťtisíce zápasov).
+    Volá sa raz za 10 min zo súhrnu."""
+    now = now or time.time()
+    for k in [k for k, t in _HIGH_SKIP.items() if now - t > 900]:       # logovanie sa opakuje po 5 min
+        del _HIGH_SKIP[k]
+    for k in [k for k, t in _TS_PEND.items() if now - t > 3600]:        # overenie Tipsportu platí ~20 s
+        del _TS_PEND[k]
+    for k in [k for k, v in _TS_MARKETS.items() if now - v[0] > 600]:   # čítajú sa len súbory ≤ 45 s
+        del _TS_MARKETS[k]
 
 
 _HIGH_SKIP: dict[str, float] = {}                    # surebet -> kedy naposledy zalogované "vysoký zisk, starý kurz"
