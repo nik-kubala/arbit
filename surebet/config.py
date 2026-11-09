@@ -182,7 +182,9 @@ TIPSPORT_FAR_EVERY = int(os.getenv("TIPSPORT_FAR_EVERY", "3"))
 VERIFY_BOOKS = [b.lower() for b in _list("VERIFY_BOOKS", "")]          # prázdne = vypnuté (používateľ 6. 11. nechcel)
 VERIFY_BOOKS_AGE_SEC = int(os.getenv("VERIFY_BOOKS_AGE_SEC", "30"))   # kurz mladší netreba overovať
 VERIFY_BOOKS_MAX = int(os.getenv("VERIFY_BOOKS_MAX", "4"))            # max. zápasov za jeden sken
-MAX_PROFIT = float(os.getenv("MAX_PROFIT", "30.0"))   # nad tým zahodiť úplne
+# 9. 11. 2026 (používateľ): ŽIADNY horný strop zisku – ani prematch, LIVE, krypto, backtest. Chyby dát sa opravujú pri
+# príčine (napr. Cloudbet AH), nie stropom. Staré MAX_PROFIT / LIVE_MAX_PROFIT v .env sa ignorujú.
+MAX_PROFIT = float("inf")
 WARN_ABOVE = float(os.getenv("WARN_ABOVE", "10.0"))   # nad tým poslať s varovaním
 INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet
 RESEND_DELTA = float(os.getenv("RESEND_DELTA", "0.5"))
@@ -197,7 +199,7 @@ LIVE_ENABLED = os.getenv("LIVE_ENABLED", "1") == "1"
 LIVE_INTERVAL_SEC = int(os.getenv("LIVE_INTERVAL_SEC", "3"))
 LIVE_SPORTS = _sports("LIVE_SPORTS", "soccer,esports")   # tenis: kurz sa mení po každom bode
 LIVE_MIN_PROFIT = float(os.getenv("LIVE_MIN_PROFIT", "3.0"))   # do Telegramu nikdy menej ako SEND_MIN_PROFIT
-LIVE_MAX_PROFIT = float(os.getenv("LIVE_MAX_PROFIT", "8"))    # na live vyšší zisk = takmer vždy kurz pred zmenou
+LIVE_MAX_PROFIT = float("inf")   # bez stropu (9. 11. 2026, používateľ)
 LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = ignorovať
 LIVE_TIPSPORT_MAX_AGE_SEC = int(os.getenv("LIVE_TIPSPORT_MAX_AGE_SEC", "15"))   # Tipsport live mešká 10–25 s
 LIVE_GOAL_COOLDOWN_SEC = int(os.getenv("LIVE_GOAL_COOLDOWN_SEC", "30"))         # po zmene skóre pauza

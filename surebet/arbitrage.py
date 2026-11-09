@@ -167,7 +167,7 @@ def find_surebets(
     events: list[Event],
     total_stake: float = 100.0,
     min_profit: float = 1.0,
-    max_profit: float = 30.0,
+    max_profit: float = float("inf"),
     max_age_sec: float | None = None,
     round_to: float = 0,
     books: list[str] | None = None,

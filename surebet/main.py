@@ -1592,7 +1592,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "surebets": [dict(_sb_dict(sb, first_seen.get(sb.key)), b365_fair=_b365_fair_info(sb))
                          for sb in surebets[:200]],
             "settings": {"min_profit": config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT,
-                         "max_profit": config.LIVE_MAX_PROFIT if live else config.MAX_PROFIT,
+                         "max_profit": None,          # bez stropu (inf nie je platné JSON)
                          "total_stake": config.TOTAL_STAKE, "currency": config.CURRENCY,
                          "live_max_age": config.LIVE_MAX_AGE_SEC},
             # pre kontrolu v paneli: čo scanner naozaj používa a aké čerstvé má kurzy jednotlivých stávkoviek

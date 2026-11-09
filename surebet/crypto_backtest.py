@@ -57,7 +57,7 @@ def _combos(ev, market, outcome_names, per_outcome, min_profit, max_profit):
                    "books": sorted(set(books)), "profit": round(profit, 2)}
 
 
-def find_all(events, names, min_profit, max_profit=30.0, max_age_sec=None, now=None) -> list[dict]:
+def find_all(events, names, min_profit, max_profit=float("inf"), max_age_sec=None, now=None) -> list[dict]:
     """Všetky kombinácie krypto stávkoviek so ziskom v rozsahu (aj druhá, tretia najlepšia)."""
     now = now or time.time()
     out = []

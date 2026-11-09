@@ -285,6 +285,11 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026 ~17:45: server znova prepnutý na inú vetvu (`codex/bet365-auto`, rozšírenie 1.19.0)** – tá nemala krypto backtest.
   Zlúčená do main, server späť na `GITHUB_BRANCH=main`. **Pravidlo: na server ide len `main`**; experimentálne vetvy najprv zlúčiť
   do main (inak sa navzájom prepisujú zmeny dvoch ľudí/agentov).
+- **9. 11. 2026 21:15: vetva `fix/krypto-ah`** – backtest 3,5 h: 763 z 831 krypto surebetov boli ázijské handicapy s Cloudbetom
+  (~25 %, vydržali 20+ min = systematická chyba, nie starý kurz). Cloudbet posiela rebrík AH čiar z pohľadu DOMÁCICH pre oba výbery
+  (dokumentácia Cloudbet), ale rebrík vynútil `home_view=False` -> čiary hostí sa otočili. `HOME_VIEW_BOOKS={"Cloudbet"}`.
+  Overené na živom zázname 9. 11. (Puckchamp–Zero Tenacity): Cloudbet HOME -1.5 @5.05 / AWAY -1.5 @1.10 = Stake PuckChamp -1.5 @5.8 /
+  Zero Tenacity +1.5 @1.1 -> čiara hostí je z pohľadu domácich. Používateľ: NEobmedzovať zisk stropom (neobjektívne), opraviť príčinu.
 - **9. 11. 2026: vetva `feature/data-tap` – ZÁZNAM DÁT na backtest vetiev bez prepínania servera** (používateľ: server, bot aj
   backtest naraz). `surebet/tap.py`: PulseScoreBook ukladá surové strany API pre `TAP_BOOKS` (predvolene CRYPTO_BOOKS) do
   `tap/<kniha>/*.json.gz` raz za `TAP_EVERY_SEC` (300 s), uchováva `TAP_KEEP_HOURS` (24 h). Panel: GET `/api/tap` (prehľad),
@@ -300,3 +305,17 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   overenie naživo cez ⚠️ tipy, ktoré používateľ kontroluje.
   Doplnok 9. 11. 22:10: bez ostrej referencie (Pinnacle/Betfair/Stake) sa tip NIKDY nezahodí, len ⚠️
   (`BET365_OFFMARKET_SOFT_BLOCK_PCT=0`) – Barrientos/Gomez štvorhra: Bet365 3.75 vs. mäkký férový 2.83 (+32,5 %), používateľ ho chce.
+- **9. 11. 2026 23:00: vetva `fix/krypto-dalsie` (nad fix/krypto-ah)** – rozbor záznamu dát (1 h, 7 krypto stávkoviek):
+  (1) **Cloudbet dvojitá šanca zamrznutá** (Maldonado–Nacional: 1X2 4.8/4.05/1.49, X2 1.41 vs. férový ~1.23) -> 6 falošných 10–13 %
+  „1 vs X2“. Oprava `drop_stale_dc`: dc nad 5 % nad férovou cenou z vlastného 1X2 tej istej stávkovky sa zahodí (všetky PS knihy).
+  (2) **Virtuálny futbal zle párovaný** (FIFA/eFootball „Real Madrid (pimchik)“, zápasy každých ~10 min, prehodené strany,
+  iní hráči rovnakého klubu, eSim ligy bez hráčov) -> falošné 8–21 %. Oprava v `same_event`: esport čas ≤ 3 min, hráč v zátvorke
+  musí sedieť, hráčsky zápas sa nespojí so zápasom bez hráča. Po opravách z 21 (main) ostal 1 surebet ≥ 3 %: Boyer/Nijboer štvorhra
+  BC.Game 2.6 vs. Thunderpick 1.9 (+9,8 %) – reálne rozdielne trhy (BC.Game aj Tipsport 2.6, Thunderpick 1.81), nie chyba kódu.
+  Záznam po 5 min nezachytí krátke surebety – zvážiť TAP_EVERY_SEC=60.
+- **9. 11. 2026 23:40: `fix/krypto-dalsie` (+ fix/krypto-ah, bez stropu zisku) zlúčené do main** na pokyn používateľa po kontrole.
+  Doladené pred zlúčením: (a) esport 3-min/hráčske pravidlo len pre virtuálny futbal (zátvorky), bežný esport CS2/Dota po starom;
+  (b) `drop_stale_dc` len pre dvojitú šancu s favoritom (férovo < 2.0) nad +5 % a nemožné ceny (dc > kurz jednej z jej nôh) –
+  pri dvoch outsideroch (Bovada Guinea X2 4.8) stávkovky maržu rozkladajú inak. Záznam 1 h: zahodené dc len 5/1767 (všetky chybné).
+  Cloudbet AH z pohľadu domácich overené na 8 848/8 848 trhoch (73 výnimiek = čiara 0, nepoužíva sa).
+  Codex handoff: docs/claude-handoff-2026-11-09.md (rozšírenie 1.20.x beží na Miroslavovom Macu /Users/richdotcom/...).

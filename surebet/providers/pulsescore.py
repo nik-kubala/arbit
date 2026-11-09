@@ -36,6 +36,7 @@ SPORTS = {"soccer": "soccer", "tennis": "tennis", "basketball": "basketball",
           "table-tennis": "tabletennis", "volleyball": "volleyball", "esports": "esports",
           "ice-hockey": "icehockey", "handball": "handball"}
 DC = {"HOME_DRAW": "1X", "DRAW_AWAY": "X2", "HOME_AWAY": "12"}
+HOME_VIEW_BOOKS = {"Cloudbet"}   # ázijský handicap: obe strany s čiarou domácich aj v rebríku čiar
 OUTCOME = {"HOME": "home", "DRAW": "draw", "AWAY": "away", "OVER": "over", "UNDER": "under"}
 WHOLE_MATCH = {"FULL_TIME", "MATCH", "FULL_MATCH", "FULL_TIME_INCL_OT", "INCLUDING_OVERTIME"}
 
@@ -247,6 +248,11 @@ class PulseScoreTipsport:
                 per_side = [OUTCOME[x["canonicalOutcome"]] for x in sels if x.get("line") is not None]
                 if max((per_side.count(sd) for sd in ("home", "away")), default=0) > 1:
                     home_view = False
+                # Cloudbet: celý rebrík čiar, ale VŽDY z pohľadu domácich (oficiálna dokumentácia Cloudbet API:
+                # "handicap refers to the home team value and is inverted on the away side"). 9. 11. backtest:
+                # obrátené čiary hostí dávali ~25 % "surebety" Cloudbet vs. všetky ostatné (763 z 831).
+                if book in HOME_VIEW_BOOKS:
+                    home_view = True
                 for x in sels:
                     side = OUTCOME[x["canonicalOutcome"]]
                     if side not in lines or x.get("line") is None:
@@ -256,6 +262,7 @@ class PulseScoreTipsport:
                     key = ah_key(home_line)
                     if key:
                         ev.add_quote(key, side, q(x["odds"]))
+        drop_stale_dc(ev)
         return ev if ev.markets else None
 
 
@@ -286,6 +293,33 @@ def exchange_prices(raw: dict, commission: float, min_liquidity: float) -> dict:
             keep.append(dict(x, odds=round(1 + (price - 1) * (1 - commission), 4)))
         m["selections"] = keep
     return raw
+
+
+DC_MAX_OVER_FAIR = 0.05   # dvojitá šanca smie byť najviac 5 % nad férovou cenou z vlastného 1X2 tej istej stávkovky
+
+
+def drop_stale_dc(ev) -> bool:
+    """Dvojitá šanca musí sedieť s 1X2 tej istej stávkovky. 9. 11. backtest: Cloudbet Maldonado – Nacional mal 1X2
+    4.8 / 4.05 / 1.49 (X2 férovo ~1.23), ale X2 1.41 (+15 %) – zamrznutý trh dvojitej šance -> 6 falošných 10–13 %
+    „surebetov“ 1 vs X2 so všetkými krypto stávkovkami. Bežne je dvojitá šanca POD férovou cenou (marža)."""
+    h, dc = ev.markets.get("h2h") or {}, ev.markets.get("dc") or {}
+    if not dc or not all(h.get(o) for o in ("home", "draw", "away")):
+        return False
+    inv = {o: 1 / h[o][0].price for o in ("home", "draw", "away")}
+    total = sum(inv.values())
+    pairs = {"1X": ("home", "draw"), "X2": ("draw", "away"), "12": ("home", "away")}
+    for k, (a, b) in pairs.items():
+        if dc.get(k):
+            price = dc[k][0].price
+            fair = total / (inv[a] + inv[b])
+            # (1) nemožné: „a alebo b“ nesmie platiť viac ako samotné a / samotné b
+            # (2) dvojitá šanca s favoritom (férovo < 2.0) nad férovou cenou = zamrznutý trh. Pri dvoch outsideroch
+            #     (Guinea – Eritrea X2 4.8 pri 6 / 13) stávkovky maržu rozkladajú inak – tam nekontrolovať (záznam 9. 11.:
+            #     Bovada/Melbet takéto zdravé trhy inak padali).
+            if price > min(1 / inv[a], 1 / inv[b]) + 1e-9 or (fair < 2.0 and price > fair * (1 + DC_MAX_OVER_FAIR)):
+                del ev.markets["dc"]
+                return True
+    return False
 
 
 class PulseScoreBook:

@@ -97,7 +97,7 @@ def main(argv: list[str]) -> None:
     src = Path(args[0] if args else "tap")
     out = Path(tempfile.mkdtemp()) / "replay.jsonl"
     rows = replay(src, opt.get("min", max(config.CRYPTO_MIN_PROFIT, config.SEND_MIN_PROFIT)),
-                  opt.get("max", min(getattr(config, "CRYPTO_MAX_PROFIT", config.MAX_PROFIT), config.MAX_PROFIT)), out,
+                  opt.get("max", config.MAX_PROFIT), out,
                   opt.get("vek"))
     print(report(rows, opt.get("min-trvanie", 0)))
 

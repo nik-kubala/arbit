@@ -67,7 +67,6 @@ COMMON = {
     "LIVE_BOOKS": "ps3838,orbitxch",
     "LIVE_SPORTS": "soccer,esports",   # tenis/stolný tenis: kurz sa mení po každom bode; esporty vyhodnotí live výskum
     "LIVE_MIN_PROFIT": "1.0",
-    "LIVE_MAX_PROFIT": "8",
     "LIVE_MAX_AGE_SEC": "30",
     "LIVE_TIPSPORT_MAX_AGE_SEC": "15",
     "LIVE_GOAL_COOLDOWN_SEC": "30",

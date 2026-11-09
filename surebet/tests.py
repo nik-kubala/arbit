@@ -756,6 +756,18 @@ def run():
     _rows7 = _cb.load(_P(_d7) / "cb.jsonl")
     assert len(_rows7) == 1 and _rows7[0]["books"] == ["BC.Game", "Melbet"] and _rows7[0]["max_profit"] > 5, _rows7
     assert list((_P(_d7) / "snaps").glob("*.json.gz")), "chýba snímka"
+    # Cloudbet (PulseScore): rebrík ázijských čiar z pohľadu DOMÁCICH pre oba výbery -> hostia NEotáčať
+    from .providers.pulsescore import PulseScoreTipsport as _PT8
+    raw8 = {"eventId": "c8", "home": "H", "away": "A", "live": False,
+            "startTime": (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+            "markets": [{"canonicalMarket": "ASIAN_HANDICAP", "period": "FULL_TIME", "selections": [
+                {"canonicalOutcome": "HOME", "line": -0.5, "odds": 1.9}, {"canonicalOutcome": "AWAY", "line": -0.5, "odds": 1.95},
+                {"canonicalOutcome": "HOME", "line": -1.5, "odds": 3.0}, {"canonicalOutcome": "AWAY", "line": -1.5, "odds": 1.38}]}]}
+    e8 = _PT8._parse(raw8, "soccer", "Cloudbet", "ps-cloudbet")
+    assert e8.markets["ah_-0.5"]["away"][0].price == 1.95 and e8.markets["ah_-1.5"]["away"][0].price == 1.38, e8.markets
+    assert "ah_+0.5" not in e8.markets and "ah_+1.5" not in e8.markets, e8.markets
+    e8b = _PT8._parse(raw8, "soccer", "Orbit (Betfair)", "ps-orbitxch")      # burza: vlastná čiara (bez zmeny)
+    assert "ah_+0.5" in e8b.markets, e8b.markets
     # Záznam dát + prehratie: PulseScore kolo sa uloží do tap/, replay z neho nájde rovnaký krypto surebet
     import os as _os9, tempfile as _tf9
     from . import tap as _tap9, config as _c9, replay as _rp9
@@ -783,6 +795,13 @@ def run():
     finally:
         _c9.TAP_BOOKS, _c9.TAP_EVERY_SEC = _o9
         _os9.chdir(_cwd9)
+    # Bez horného stropu: 40 % surebet sa nájde (predtým MAX_PROFIT 30 % ho zahodil)
+    from . import config as _c10
+    big = Event("big", "soccer", "L", "Big FC", "Forty Pct", datetime.now(timezone.utc) + timedelta(hours=2))
+    big.add_quote("h2h", "home", Quote("Bet365", 2.8)); big.add_quote("h2h", "away", Quote("TipsportCZ", 2.8))
+    assert find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct == 40.0 and _c10.MAX_PROFIT == float("inf")
+    import json as _j10
+    _j10.loads(_j10.dumps({"max_profit": None}))
     # Bet365 mierne nad Pinnaclom (+7 %) -> tip ide s ⚠️ (používateľ overil, že kurz býva reálny); +13 % -> neposlať
     import tempfile as _tf11, time as _t11
     from . import main as _m11
@@ -839,6 +858,47 @@ def run():
     (_d13 / "melbet" / "20260101-000000.json.gz").write_bytes(b"\x1f\x8b\x08\x00broken")
     from . import replay as _rp13
     assert _rp13.replay(_d13, 3.0, float("inf"), _d13 / "o.jsonl", 0) == []
+    # Dvojitá šanca nesedí s vlastným 1X2 (Cloudbet Maldonado: X2 1.41 vs. férový ~1.23) -> trh dc zahodiť
+    from .providers.pulsescore import drop_stale_dc
+    d14 = Event("d14", "soccer", "L", "Maldonado", "Nacional", t)
+    for o, p in (("home", 4.8), ("draw", 4.05), ("away", 1.49)):
+        d14.add_quote("h2h", o, Quote("Cloudbet", p))
+    for o, p in (("X2", 1.41), ("12", 1.31), ("1X", 1.54)):
+        d14.add_quote("dc", o, Quote("Cloudbet", p))
+    assert drop_stale_dc(d14) and "dc" not in d14.markets
+    d15 = Event("d15", "soccer", "L", "Maldonado", "Nacional", t)        # Melbet: X2 1.11, 12 1.18, 1X 2.25 = OK
+    for o, p in (("home", 5.2), ("draw", 4.2), ("away", 1.56)):
+        d15.add_quote("h2h", o, Quote("Melbet", p))
+    for o, p in (("X2", 1.11), ("12", 1.18), ("1X", 2.25)):
+        d15.add_quote("dc", o, Quote("Melbet", p))
+    assert not drop_stale_dc(d15) and "dc" in d15.markets
+    d16 = Event("d16", "soccer", "L", "Guinea", "Eritrea", t)          # dvaja outsideri: X2 4.8 pri 6 / 13 = zdravý trh
+    for o, p in (("home", 1.16), ("draw", 6.0), ("away", 13.0)):
+        d16.add_quote("h2h", o, Quote("Bovada", p))
+    for o, p in (("12", 1.1), ("X2", 4.8)):
+        d16.add_quote("dc", o, Quote("Bovada", p))
+    assert not drop_stale_dc(d16)
+    d17 = Event("d17", "soccer", "L", "Estrella", "Motagua", t)        # 1X 10.9 > remíza 10 = nemožné
+    for o, p in (("home", 24.0), ("draw", 10.0), ("away", 1.03)):
+        d17.add_quote("h2h", o, Quote("Melbet", p))
+    d17.add_quote("dc", "1X", Quote("Melbet", 10.9))
+    assert drop_stale_dc(d17)
+    # Virtuálny futbal: rovnakí hráči o 20 min (prehodení) ani iný hráč s rovnakým klubom sa NEspoja
+    from .matcher import merge_sources as _ms15
+    t15 = datetime(2026, 11, 9, 21, 0, tzinfo=timezone.utc)
+    def ve(bk, h, a, mins):
+        e = Event(bk + h + str(mins), "esports", "L", h, a, t15 + timedelta(minutes=mins))
+        e.add_quote("h2h_regtime", "home", Quote(bk, 2.0)); return e
+    assert len(_ms15([[ve("Thunderpick", "Real Madrid (pimchik)", "Liverpool (Uruchi)", 0)],
+                      [ve("Melbet", "Liverpool(Uruchi)", "Real Madrid(pimchik)", 20)]])) == 2
+    assert len(_ms15([[ve("Thunderpick", "Real Madrid (pimchik)", "Liverpool (Uruchi)", 0)],
+                      [ve("BC.Game", "Real Madrid (GHOST)", "Liverpool (Uruchi)", 0)]])) == 2
+    assert len(_ms15([[ve("Thunderpick", "Real Madrid (pimchik)", "Liverpool (Uruchi)", 0)],
+                      [ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 1)]])) == 1
+    assert len(_ms15([[ve("Thunderpick", "Team Spirit", "NAVI", 0)], [ve("Melbet", "Team Spirit", "Natus Vincere NAVI", 2)]])) == 1
+    assert len(_ms15([[ve("Bet365", "Team Spirit", "NAVI", 0)], [ve("TipsportCZ", "Team Spirit", "NAVI", 40)]])) == 1   # CS2: iný čas OK
+    assert len(_ms15([[ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 0)],
+                      [ve("Thunderpick", "Real Madrid", "Liverpool", 1)]])) == 2      # eSim bez hráčov != hráčsky zápas
     print("Všetky testy prešli ✅")
 
 

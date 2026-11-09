@@ -53,7 +53,6 @@ SETTINGS = {
     "TIPSPORT_NEAR_HOURS": ("Tipsport: zápasy do X hodín sťahovať každé kolo (0 = vždy všetko)", "number"),
     "VERIFY_BOOKS": ("Pred odoslaním overiť čerstvý kurz (1 na riadok, napr. tipsport, stake; prázdne = vypnuté)", "list"),
     "MY_BOOKS": ("Moje stávkovky – tip len z nich (1 na riadok, napr. bet365, tipsport, pinnacle, orbit; prázdne = všetky)", "list"),
-    "MAX_PROFIT": ("Max. zisk – nad tým zahodiť ako chybu (%)", "number"),
     "WARN_ABOVE": ("Varovanie nad (%)", "number"),
     "TOTAL_STAKE": ("Celkový vklad na surebet", "number"),
     "CURRENCY": ("Mena", "text"),
@@ -73,7 +72,6 @@ SETTINGS = {
     "LIVE_ENABLED": ("LIVE surebety zapnuté (1 = áno, 0 = nie)", "number"),
     "LIVE_INTERVAL_SEC": ("LIVE – interval (s)", "number"),
     "LIVE_MIN_PROFIT": ("LIVE – min. zisk (%)", "number"),
-    "LIVE_MAX_PROFIT": ("LIVE – max. zisk (%), vyšší = kurz pred zmenou, zahodiť", "number"),
     "LIVE_MAX_AGE_SEC": ("LIVE – ignorovať kurzy staršie ako (s)", "number"),
     "LIVE_TIPSPORT_MAX_AGE_SEC": ("LIVE – Tipsport kurz max. starý (s)", "number"),
     "LIVE_GOAL_COOLDOWN_SEC": ("LIVE – pauza po zmene skóre (s)", "number"),
@@ -766,7 +764,8 @@ def create_app() -> Flask:
     def crypto_report():
         """🪙 KRYPTO backtest – kombinácie stávkoviek so surebetmi (min=X: len trvajúce aspoň X s)."""
         from .crypto_backtest import load, report, summary
-        rows = load()
+        since = float(request.args.get("since", 0) or 0)       # len surebety od času X (napr. od nasadenia opravy)
+        rows = [r for r in load() if r.get("first", 0) >= since]
         md = float(request.args.get("min", 0) or 0)
         return jsonify(text=report(rows, md), summary=summary(rows, md))
 
@@ -781,8 +780,8 @@ def create_app() -> Flask:
         from .backtest_runner import start
         d = request.get_json(force=True) or {}
         try:
-            err = start(str(d.get("branch") or "main"), float(d.get("min", 3)), float(d.get("max", 15)),
-                        float(d.get("min_duration", 0)))
+            err = start(str(d.get("branch") or "main"), float(d.get("min", 3)),
+                        float(d["max"]) if d.get("max") else None, float(d.get("min_duration", 0)))
         except (TypeError, ValueError):
             err = "Čísla musia byť čísla."
         return (jsonify(error=err), 400) if err else jsonify(ok=True)
