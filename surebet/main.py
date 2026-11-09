@@ -960,6 +960,14 @@ def _b365_at_fair(sb) -> bool:
 
 def _b365_off_market(sb) -> str | None:
     """Popis, ak je kurz Bet365 v surebete výrazne nad férovým kurzom trhu (starý kurz), inak None."""
+    info = _b365_off_market_info(sb)
+    return info[1] if info else None
+
+
+def _b365_off_market_info(sb) -> tuple[str, str] | None:
+    """("warn" | "block", popis) alebo None. 9. 11. (používateľ overil ručne, Mijas – Real Jaén: Bet365 5.0 bol
+    skutočný, hoci +5,3 % nad Pinnacle): mierna odchýlka = tip ide s ⚠️, zastaví sa až veľká (BET365_OFFMARKET_BLOCK_PCT)
+    alebo keď je starý celý zápas (iný kurz Bet365 > BET365_EVENT_STALE_PCT)."""
     from .arbitrage import leg_market
     if not config.BET365_OFFMARKET_PCT:
         return None
@@ -976,10 +984,13 @@ def _b365_off_market(sb) -> str | None:
             fair, pct, src = (_fair_price(sb.event, key, l.outcome, books=soft) if soft else None,
                               config.BET365_OFFMARKET_SOFT_PCT, "/".join(soft))
         if fair and l.price > fair * (1 + pct / 100):
-            return f"{l.outcome} {l.price} vs. férový {fair:.3f} podľa {src} (+{(l.price / fair - 1) * 100:.1f} %)"
+            dev = (l.price / fair - 1) * 100
+            block = config.BET365_OFFMARKET_BLOCK_PCT if src.startswith("Pinnacle") else config.BET365_OFFMARKET_SOFT_BLOCK_PCT
+            text = f"{l.outcome} {l.price} vs. férový {fair:.3f} podľa {src} (+{dev:.1f} %)"
+            return ("block" if not block or dev > block else "warn"), text
         stale = _b365_event_stale(sb.event)
         if stale:
-            return "iný kurz Bet365 v zápase je starý: " + stale
+            return "block", "iný kurz Bet365 v zápase je starý: " + stale
     return None
 
 
@@ -1467,7 +1478,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         # Bet365 nad férovým kurzom trhu (Pinnacle/Betfair) = takmer isto starý kurz, ktorý Bet365 už zmenil
         if not live and not silent and feed is not None:
-            off = _b365_off_market(best)
+            off_info = _b365_off_market_info(best)
+            off = off_info[1] if off_info else None
+            if off_info and off_info[0] == "warn":
+                b365_note += (f"\n⚠️ <b>Bet365 nad trhom:</b> {off}. Kurz môže byť starý – pred stávkou ho over na Bet365.")
+                off = None
             if off:
                 _blocked("starý zápas Bet365" if off.startswith("iný kurz") else "Bet365 mimo trhu", best)
                 if _HIGH_SKIP.get("off|" + best.key, 0) < time.time() - 300:

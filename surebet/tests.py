@@ -783,6 +783,37 @@ def run():
     finally:
         _c9.TAP_BOOKS, _c9.TAP_EVERY_SEC = _o9
         _os9.chdir(_cwd9)
+    # Bet365 mierne nad Pinnaclom (+7 %) -> tip ide s ⚠️ (používateľ overil, že kurz býva reálny); +13 % -> neposlať
+    import tempfile as _tf11, time as _t11
+    from . import main as _m11
+    class _S11:
+        def __init__(self): self.msgs = []
+        def send(self, text): self.msgs.append(text); return 1
+    def _ev11(b365):
+        e = Event(f"om{b365}", "tennis", "L", f"Hrac {b365}", "Super", datetime.now(timezone.utc) + timedelta(hours=3))
+        e.add_quote("h2h", "home", Quote("Bet365", b365, updated=_t11.time()))
+        e.add_quote("h2h", "away", Quote("TipsportCZ", 1.33, updated=_t11.time()))
+        e.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 4.6, updated=_t11.time()))
+        e.add_quote("h2h", "away", Quote("Pinnacle (PS3838)", 1.25, updated=_t11.time()))
+        return e
+    class _F11:
+        def __init__(self, evs): self.evs = evs
+        def fetch_all(self): return [self.evs]
+        def wait(self, t): pass
+    class _P11:
+        name = "x"
+    _o11 = (_m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE)
+    _d11 = _P(_tf11.mkdtemp())
+    _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _d11 / "h.jsonl", _d11 / "s.json", _d11 / "st.json"
+    try:
+        s11 = _S11()
+        _m11.scan_once([_P11()], s11, {}, feed=_F11([_ev11(5.0)]))
+        assert len(s11.msgs) == 1 and "Bet365 nad trhom" in s11.msgs[0], s11.msgs
+        s11b = _S11()
+        _m11.scan_once([_P11()], s11b, {}, feed=_F11([_ev11(5.3)]))
+        assert not s11b.msgs, s11b.msgs
+    finally:
+        _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _o11
     print("Všetky testy prešli ✅")
 
 
