@@ -270,3 +270,13 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **9. 11. 2026 ~16:50: `codex/bet365-chrome-hybrid` (pilot Bet365 cez Chrome, rozšírenie 1.18.1) zlúčený do main** – server
   bežal z tejto vetvy (GITHUB_BRANCH v paneli), preto tam chýbali zmeny z main (3 %, opravy, krypto). Používateľ zvolil: všetko do
   main a server späť na `GITHUB_BRANCH=main`. Testy: surebet.tests + 53 unittest + 5 JS sád + demo.
+- **9. 11. 2026: vetva `feature/krypto-backtest`** (používateľ: záloha, keby centralizované stávkovky dali ban – zistiť
+  najčastejšie kombinácie krypto stávkoviek pri 3 %). `surebet/crypto_backtest.py`: každý sken `find_all` = VŠETKY kombinácie
+  CRYPTO_BOOKS (nie len najlepšia) so ziskom ≥ max(CRYPTO_MIN_PROFIT, SEND_MIN_PROFIT); `Observer` po zmiznutí zapíše riadok do
+  `crypto_backtest.jsonl` (first/last/duration/max_profit/scans/books). Report: `python -m surebet.crypto_backtest [--min-trvanie=60]`
+  alebo panel GET `/api/crypto-report?min=60`. `CRYPTO_SEND=0` (predvolené) = len zber, nič do Telegramu.
+  PulseScore 404 (zlý slug stávkovky/šport) -> šport vynechaný 1 h (nespamuje log). Historické kurzy nemáme – backtest = zber od zapnutia.
+  Používateľ 9. 11.: zber zatiaľ LOKÁLNE na jeho Macu, nie na serveri – `krypto-zber.command` (dvojklik; opýta sa na PULSESCORE_KEY
+  do .env, vytvorí venv, `caffeinate`) spúšťa `python -m surebet.crypto_collect`: bcgame, melbet, thunderpick, cloudbet, 1xbet,
+  betonline, bovada (CRYPTO_COLLECT_BOOKS). **Stake predvolene NIE** – server ho sťahuje rovnakým kľúčom, súbežne = 429 obom.
+  Snímky kurzov `crypto_snapshots/*.json.gz` každých 15 min (prepočet s inou hranicou). Žiadny scraping stránok (Cloudflare/geoblok).

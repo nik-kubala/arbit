@@ -148,6 +148,8 @@ CRYPTO_MATCH = {"bcgame": "bc.game", "1xbet": "1xbet", "betonline": "betonline"}
 CRYPTO_NAMES = [CRYPTO_MATCH.get(b, b) for b in CRYPTO_BOOKS]
 CRYPTO_MIN_PROFIT = float(os.getenv("CRYPTO_MIN_PROFIT", "3.0"))   # % (nikdy menej ako SEND_MIN_PROFIT)
 CRYPTO_MAX_AGE_MIN = float(os.getenv("CRYPTO_MAX_AGE_MIN", "20"))  # starší kurz nepoužiť (0 = bez limitu)
+# 1 = 🪙 tipy posielať do Telegramu; 0 = len zber do crypto_backtest.jsonl (backtest, 9. 11. 2026 predvolené)
+CRYPTO_SEND = os.getenv("CRYPTO_SEND", "0") == "1"
 TELEGRAM_CRYPTO_TOKEN = os.getenv("TELEGRAM_CRYPTO_TOKEN", "")      # prázdne = hlavný bot
 TELEGRAM_CRYPTO_CHAT_ID = os.getenv("TELEGRAM_CRYPTO_CHAT_ID", "")  # prázdne = hlavný chat
 # V hlavnom kanáli sú krypto stávkovky len tiché (história) – nesmú zakryť ani nahradiť tipy Bet365/Tipsport
