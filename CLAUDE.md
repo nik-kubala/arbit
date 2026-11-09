@@ -193,4 +193,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Príčina 429 (141 od polnoci): RateLimiter strážil len začiatky requestov 1 s od seba, ale liga (8–15 MB) sa sťahuje niekoľko s
   a medzitým začal ďalší request (zoznam, hokej) -> súbežné requesty = 429. Teraz `RateLimiter.exclusive`: requesty Bet365
   sa neprekrývajú. Návrat: `BET365_VERIFY_FETCH=1` (overovanie + pauza 30 s ako predtým).
+- **9. 11. 2026 11:05: CHYBA – tip so ziskom -1,33 % v Telegrame (vetva `fix/zaporne-tipy`)** – po `BET365_VERIFY_FETCH=0`
+  `_verify_bet365` vracal vstup bez filtra, a vstup obsahuje aj „takmer surebety“ (zisk -1,5…0 %). Teraz vracia len zisk ≥ MIN_PROFIT
+  + poistka pri odosielaní (skupina bez surebetu nad minimom sa nepošle). Test v tests.py.
 

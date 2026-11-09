@@ -272,12 +272,15 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     """Prematch: výpis ligy Bet365 v PulseScore býva starý 20–45 min. Pred odoslaním surebetu stiahni
     čerstvý detail daného zápasu (/events/{fi}, pár minút starý), vymeň kurzy Bet365 a prepočítaj."""
     global _b365_verifier
+    # vstup obsahuje aj "takmer surebety" (zisk pod MIN_PROFIT) – bez overenia sa NIKDY nesmú vrátiť ďalej
+    # (9. 11. 11:03 chyba: tip so ziskom -1,33 % išiel do Telegramu)
+    real = [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
     if not config.BET365_VERIFY or not config.PULSESCORE_KEY:
-        return surebets
+        return real
     if not config.BET365_VERIFY_FETCH:
         # 9. 11. (používateľ): žiadne požiadavky na overovanie Bet365 – kurz sa kontroluje porovnaním s trhom
         # (Pinnacle/Betfair/Stake, mäkké SK) a vekom kurzu; celý limit ide na detail líg
-        return surebets
+        return real
     if _b365_verifier is None:
         from .providers.bet365_pulsescore import Bet365Event
         _b365_verifier = Bet365Event(config.PULSESCORE_KEY)
@@ -1273,6 +1276,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
 
     new = 0
     for group, silent in groups:
+        group = [x for x in group if x.profit_pct >= (config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT)]
+        if not group:                      # poistka: nikdy neposlať tip so ziskom pod minimom (9. 11. -1,33 %)
+            continue
         group.sort(key=lambda x: x.profit_pct, reverse=True)
         best = group[0]
         # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA

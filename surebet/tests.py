@@ -459,6 +459,17 @@ def run():
     from .providers import RateLimiter as _RL
     _RL.wait("test-used", 0)
     assert _RL.used("test-used") == 1
+    # 9. 11.: bez overovania Bet365 sa "takmer surebety" (záporný zisk) nesmú dostať ďalej
+    class _SB:
+        def __init__(self, p):
+            self.profit_pct = p
+    _of = _mn.config.BET365_VERIFY_FETCH
+    _mn.config.BET365_VERIFY_FETCH = 0
+    try:
+        _r = _mn._verify_bet365([], [_SB(1.2), _SB(-1.33)], lambda: [])
+    finally:
+        _mn.config.BET365_VERIFY_FETCH = _of
+    assert [x.profit_pct for x in _r] == [1.2], _r
     print("Všetky testy prešli ✅")
 
 
