@@ -253,3 +253,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `surebet/tipsport_feed/` (parser/receiver Tipsport LIVE + meranie prematch detailov, testy v `python -m surebet.tests`),
   provider `TipsportSKLive` – **vypnutý** (`TIPSPORT_SK_LIVE=0`, a LIVE je aj tak vypnuté). `book_family`: TipsportCZ a
   TipsportSK sa berú ako jedna stávkovka (nikdy surebet medzi nimi).
+- **9. 11. 2026: vetva `feature/krypto-stavkovky`** (návrh používateľa) – `CRYPTO_BOOKS` (slugy PulseScore: stake, bcgame,
+  melbet, thunderpick, cloudbet, betonline, bovada, 1xbet) sa sťahujú ako ďalšie PulseScore stávkovky (každá vlastný limit 1 req/s,
+  Bet365 nespomalí) a porovnávajú sa LEN medzi sebou (`_crypto_scan`): tip s 🪙, voliteľne vlastný bot/chat
+  (`TELEGRAM_CRYPTO_TOKEN`/`_CHAT_ID`), filtre Bet365/Tipsport sa nepoužijú, vek kurzu `CRYPTO_MAX_AGE_MIN` (20).
+  V hlavnom kanáli sú krypto stávkovky automaticky v SILENT_BOOKS (nezakryjú tip Bet365/Tipsport) a čisto krypto surebet tam nejde.
+  Slugy betonline/bovada/1xbet NEoverené na PulseScore (overiť jedným requestom, nie opakovane). Cloudbet ~56 min staré kurzy.
+  Vypnuté, kým `CRYPTO_BOOKS` je prázdne.
