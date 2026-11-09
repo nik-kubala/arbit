@@ -287,3 +287,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (~25 %, vydržali 20+ min = systematická chyba, nie starý kurz). Cloudbet posiela rebrík AH čiar z pohľadu DOMÁCICH pre oba výbery
   (dokumentácia Cloudbet), ale rebrík vynútil `home_view=False` -> čiary hostí sa otočili. `HOME_VIEW_BOOKS={"Cloudbet"}`.
   Navyše `CRYPTO_MAX_PROFIT=15` (krypto nad 15 % = chyba dát). Overiť backtestom na serveri z tejto vetvy, až potom main.
+- **9. 11. 2026: vetva `feature/data-tap` – ZÁZNAM DÁT na backtest vetiev bez prepínania servera** (používateľ: server, bot aj
+  backtest naraz). `surebet/tap.py`: PulseScoreBook ukladá surové strany API pre `TAP_BOOKS` (predvolene CRYPTO_BOOKS) do
+  `tap/<kniha>/*.json.gz` raz za `TAP_EVERY_SEC` (300 s), uchováva `TAP_KEEP_HOURS` (24 h). Panel: GET `/api/tap` (prehľad),
+  `/api/tap.zip?hours=6` (stiahnutie). Prehratie kódom ľubovoľnej vetvy: `python -m surebet.replay tap.zip [--min=3 --max=15]`.
+  Server sa zvonku dá dosiahnuť len cez prehliadač používateľa (z cloudu/VM nie) – zip sa sťahuje cez panel.

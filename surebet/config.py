@@ -150,6 +150,12 @@ CRYPTO_MIN_PROFIT = float(os.getenv("CRYPTO_MIN_PROFIT", "3.0"))   # % (nikdy me
 # 🪙 strop zisku: krypto surebet nad X % je takmer vždy chyba dát (obrátená čiara, starý kurz) – 9. 11. backtest
 CRYPTO_MAX_PROFIT = float(os.getenv("CRYPTO_MAX_PROFIT", "15"))
 CRYPTO_MAX_AGE_MIN = float(os.getenv("CRYPTO_MAX_AGE_MIN", "20"))  # starší kurz nepoužiť (0 = bez limitu)
+# ZÁZNAM DÁT na backtest (9. 11. 2026): surové odpovede PulseScore týchto stávkoviek sa ukladajú do tap/<kniha>/
+# (gzip, raz za TAP_EVERY_SEC, uchováva TAP_KEEP_HOURS). Vetvy sa potom backtestujú prehraním (python -m surebet.replay)
+# bez prepínania servera. Predvolene = krypto stávkovky. Prázdne a CRYPTO_BOOKS prázdne = vypnuté.
+TAP_BOOKS = [b.lower() for b in _list("TAP_BOOKS")] or [b.lower() for b in _list("CRYPTO_BOOKS")]
+TAP_EVERY_SEC = float(os.getenv("TAP_EVERY_SEC", "300"))
+TAP_KEEP_HOURS = float(os.getenv("TAP_KEEP_HOURS", "24"))
 # 1 = 🪙 tipy posielať do Telegramu; 0 = len zber do crypto_backtest.jsonl (backtest, 9. 11. 2026 predvolené)
 CRYPTO_SEND = os.getenv("CRYPTO_SEND", "0") == "1"
 TELEGRAM_CRYPTO_TOKEN = os.getenv("TELEGRAM_CRYPTO_TOKEN", "")      # prázdne = hlavný bot

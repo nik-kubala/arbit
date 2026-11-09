@@ -33,3 +33,5 @@ ingest/
 # 🪙 krypto backtest – zber na serveri
 crypto_backtest.jsonl
 crypto_snapshots/
+# záznam dát na backtest (server)
+tap/

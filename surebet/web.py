@@ -743,6 +743,22 @@ def create_app() -> Flask:
         md = float(request.args.get("min", 0) or 0)
         return jsonify(text=report(rows, md), summary=summary(rows, md))
 
+    @app.get("/api/tap")
+    def tap_list():
+        """Záznam dát na backtest: koľko súborov a MB má každá stávkovka."""
+        from . import config, tap
+        return jsonify(books=tap.listing(), every_sec=config.TAP_EVERY_SEC, keep_hours=config.TAP_KEEP_HOURS)
+
+    @app.get("/api/tap.zip")
+    def tap_zip():
+        """Stiahnuť záznam posledných X hodín (?hours=6) na prehratie: python -m surebet.replay tap.zip"""
+        from . import tap
+        hours = float(request.args.get("hours", 6) or 6)
+        books = [b for b in (request.args.get("books") or "").split(",") if b] or None
+        data = tap.zip_bytes(hours, books)
+        return Response(data, mimetype="application/zip",
+                        headers={"Content-Disposition": f"attachment; filename=tap-{int(time.time())}.zip"})
+
     @app.get("/api/version")
     def version():
         try:
