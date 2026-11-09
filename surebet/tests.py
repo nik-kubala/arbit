@@ -756,6 +756,33 @@ def run():
     _rows7 = _cb.load(_P(_d7) / "cb.jsonl")
     assert len(_rows7) == 1 and _rows7[0]["books"] == ["BC.Game", "Melbet"] and _rows7[0]["max_profit"] > 5, _rows7
     assert list((_P(_d7) / "snaps").glob("*.json.gz")), "chýba snímka"
+    # Záznam dát + prehratie: PulseScore kolo sa uloží do tap/, replay z neho nájde rovnaký krypto surebet
+    import os as _os9, tempfile as _tf9
+    from . import tap as _tap9, config as _c9, replay as _rp9
+    from .providers.pulsescore import PulseScoreBook as _PSB9
+    _d9 = _P(_tf9.mkdtemp()); _cwd9 = _os9.getcwd(); _os9.chdir(_d9)
+    _st9 = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    def _rawp(book, side, odds):
+        return {"events": [{"eventId": f"{book}-1", "home": "Tap FC", "away": "Replay United", "live": False,
+                            "startTime": _st9, "updatedAt": datetime.now(timezone.utc).isoformat(),
+                            "markets": [{"canonicalMarket": "OVER_UNDER", "period": "FULL_TIME", "selections": [
+                                {"canonicalOutcome": side, "line": 2.5, "odds": odds}]}]}], "hasNextPage": False}
+    _o9 = (_c9.TAP_BOOKS, _c9.TAP_EVERY_SEC)
+    _c9.TAP_BOOKS, _c9.TAP_EVERY_SEC = ["melbet", "thunderpick"], 0
+    try:
+        for bk, side, odds in (("melbet", "OVER", 2.2), ("thunderpick", "UNDER", 2.05)):
+            pb9 = _PSB9("k", bk, ["soccer"])
+            pb9._get = lambda path, page, limit, bk=bk, side=side, odds=odds: _rawp(bk, side, odds)
+            assert pb9.fetch(), bk
+        lst = _tap9.listing()
+        assert lst["melbet"]["files"] == 1 and lst["thunderpick"]["files"] == 1, lst
+        zb = _tap9.zip_bytes(1)
+        (_d9 / "t.zip").write_bytes(zb)
+        rows9 = _rp9.replay(_d9 / "t.zip", 3.0, 15.0, _d9 / "out.jsonl", 0)
+        assert len(rows9) == 1 and rows9[0]["books"] == ["Melbet", "Thunderpick"], rows9
+    finally:
+        _c9.TAP_BOOKS, _c9.TAP_EVERY_SEC = _o9
+        _os9.chdir(_cwd9)
     print("Všetky testy prešli ✅")
 
 

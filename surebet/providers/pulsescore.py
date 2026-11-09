@@ -348,6 +348,8 @@ class PulseScoreBook:
         self._known = {k: e for k, e in self._known.items() if now < e.start.timestamp() <= horizon}
         reached: dict[str, float] = {}          # šport -> začiatok posledného stiahnutého zápasu (blízke kolo)
         skip = self.__dict__.setdefault("_skip_until", {})
+        from .. import tap as _tap
+        tap_pages = [] if _tap.due(self.book, now) else None
         for sport in self.sports:
             n = 0
             if now < skip.get(sport, 0):
@@ -366,6 +368,8 @@ class PulseScoreBook:
                     complete = False
                     log.warning("%s %s: neplatná štruktúra strany %d", self.name, sport, page)
                     break
+                if tap_pages is not None:
+                    tap_pages.append([sport, page, data])
                 starts = []
                 retired = False
                 for raw in data["events"]:
@@ -419,6 +423,8 @@ class PulseScoreBook:
             else:
                 complete = False              # limit strán nie je úspešné úplné kolo
             log.info("%s %s: %d zápasov%s", self.name, sport, n, "" if full else " (blízke)")
+        if tap_pages:
+            _tap.save(self.book, self.name, now, tap_pages, full)
         if complete and full:
             self._known = fresh               # úplný cyklus: skončené zápasy vypadnú
             self._last_full = time.time()
