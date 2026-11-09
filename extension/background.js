@@ -7,7 +7,7 @@ const stats = { sent: 0, errors: 0, last: 0, lastError: "" };
 // Zoznam zápasov, ku ktorým server chce detail (góly, handicap) – spoločné s Tipsportom/Bet365.
 let wanted = { at: 0, wanted: {} };
 const bet365Runner = new Bet365Runner(chrome, () => wanted);
-bet365Runner.restore();
+const runnerRestored = bet365Runner.restore();
 setInterval(() => bet365Runner.tick(), 1000);
 async function loadWanted() {
   const { server, token } = await chrome.storage.local.get(["server", "token"]);
@@ -162,3 +162,10 @@ async function sendHeartbeat(force=false) {
   }catch(_){}finally{heartbeatBusy=false;}
 }
 setInterval(sendHeartbeat,10000);
+
+// Chrome riadi životnosť service workera; budík obnoví prácu aj bez ladenia.
+chrome.alarms?.onAlarm.addListener(async alarm => {
+  if(alarm.name!=='surebet-health')return;
+  await runnerRestored;await loadWanted();await bet365Runner.tick();await sendHeartbeat(true);
+});
+chrome.alarms?.create('surebet-health',{periodInMinutes:0.5});

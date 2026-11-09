@@ -1,6 +1,6 @@
 import fs from 'node:fs';import vm from 'node:vm';import assert from 'node:assert/strict';
-const posts=[];let cfg={};
-const chrome={storage:{local:{get:async()=>cfg,set:async()=>{}},session:{get:async()=>({}),set:async()=>{}}},
+const posts=[];let cfg={},wakeAlarm,createdAlarm;
+const chrome={alarms:{create:(n,o)=>{createdAlarm={n,o};},onAlarm:{addListener:fn=>wakeAlarm=fn}},storage:{local:{get:async()=>cfg,set:async()=>{}},session:{get:async()=>({}),set:async()=>{}}},
  tabs:{get:async()=>({id:7}),sendMessage:async()=>{},query:async()=>[]},
  runtime:{getManifest:()=>({version:'1.20.0'}),getURL:p=>p,onMessage:{addListener:()=>{}},onInstalled:{addListener:()=>{}}}};
 const box=vm.createContext({chrome,setInterval:()=>{},
@@ -17,3 +17,8 @@ assert(!JSON.stringify(posts[0]).includes('never-send'));assert(!JSON.stringify(
 await vm.runInContext('sendHeartbeat()',box);assert.equal(posts.length,1,'pravidelné hlásenia sa obmedzujú');
 await vm.runInContext('sendHeartbeat(true)',box);assert.equal(posts.length,2,'nový test môže dostať okamžitú odpoveď');
 console.log('OK diagnostika: heartbeat a odpoveď na test; iba povolené metriky, žiadny token/URL/obsah fronty.');
+
+assert.equal(createdAlarm.n,'surebet-health');assert.equal(createdAlarm.o.periodInMinutes,0.5);
+vm.runInContext('bet365Runner.s.active=false',box);await wakeAlarm({name:'surebet-health'});assert.equal(posts.length,3);
+assert(JSON.parse(fs.readFileSync(new URL('./manifest.json',import.meta.url))).permissions.includes('alarms'));
+console.log('OK Chrome budík: registrácia a heartbeat po prebudení bez ladenia.');

@@ -1,3 +1,5 @@
+> **Aktuálne odovzdanie (9.11.2026):** najprv prečítaj [docs/claude-handoff-2026-11-09.md](docs/claude-handoff-2026-11-09.md). Najnovšia vetva je `codex/scraper-status`, draft PR #6, rozšírenie 1.20.3. Historické poznámky nižšie o verziách a stave nasadenia nie sú aktuálny runtime dôkaz. Main bez výslovného pokynu používateľa nemeniť.
+
 # Surebet scanner – pokyny pre Claude
 
 Komunikuj po slovensky. Používatelia nie sú programátori – príkazy dávaj kompletné a po jednom kroku.
