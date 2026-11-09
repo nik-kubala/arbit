@@ -313,3 +313,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   musí sedieť, hráčsky zápas sa nespojí so zápasom bez hráča. Po opravách z 21 (main) ostal 1 surebet ≥ 3 %: Boyer/Nijboer štvorhra
   BC.Game 2.6 vs. Thunderpick 1.9 (+9,8 %) – reálne rozdielne trhy (BC.Game aj Tipsport 2.6, Thunderpick 1.81), nie chyba kódu.
   Záznam po 5 min nezachytí krátke surebety – zvážiť TAP_EVERY_SEC=60.
+- **9. 11. 2026 23:40: `fix/krypto-dalsie` (+ fix/krypto-ah, bez stropu zisku) zlúčené do main** na pokyn používateľa po kontrole.
+  Doladené pred zlúčením: (a) esport 3-min/hráčske pravidlo len pre virtuálny futbal (zátvorky), bežný esport CS2/Dota po starom;
+  (b) `drop_stale_dc` len pre dvojitú šancu s favoritom (férovo < 2.0) nad +5 % a nemožné ceny (dc > kurz jednej z jej nôh) –
+  pri dvoch outsideroch (Bovada Guinea X2 4.8) stávkovky maržu rozkladajú inak. Záznam 1 h: zahodené dc len 5/1767 (všetky chybné).
+  Cloudbet AH z pohľadu domácich overené na 8 848/8 848 trhoch (73 výnimiek = čiara 0, nepoužíva sa).
+  Codex handoff: docs/claude-handoff-2026-11-09.md (rozšírenie 1.20.x beží na Miroslavovom Macu /Users/richdotcom/...).

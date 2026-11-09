@@ -259,8 +259,9 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
         return None
     # Virtuálny futbal (FIFA/eFootball: „Real Madrid (pimchik)“): tí istí hráči hrajú každých ~10 min, raz doma, raz vonku,
     # a „Real Madrid (GHOST)“ je iný hráč. 9. 11. backtest: zlievanie rôznych zápasov = falošné 8–21 % surebety.
-    # Preto esport: čas do 3 min a hráč v zátvorke musí sedieť.
-    if a.sport == "esports" and not a.live:
+    # Preto virtuálny futbal (hráč v zátvorke aspoň na jednej strane): čas do 3 min a hráč musí sedieť.
+    # Bežný esport (CS2, Dota – bez zátvoriek) ostáva po starom: stávkovky tam majú bežne rôzne časy začiatku.
+    if a.sport == "esports" and not a.live and (_has_tags(a) or _has_tags(b)):
         if diff > timedelta(minutes=3):
             return None
         if not _tags_ok(a, b):
@@ -297,6 +298,10 @@ _TAG = re.compile(r"\(([^)]+)\)")
 def _tags(name: str) -> str | None:
     m = _TAG.search(name or "")
     return re.sub(r"[^a-z0-9]", "", m.group(1).lower()) if m else None
+
+
+def _has_tags(e: Event) -> bool:
+    return bool(_tags(e.home) or _tags(e.away))
 
 
 def _tags_ok(a: Event, b: Event) -> bool:

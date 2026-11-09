@@ -310,8 +310,13 @@ def drop_stale_dc(ev) -> bool:
     pairs = {"1X": ("home", "draw"), "X2": ("draw", "away"), "12": ("home", "away")}
     for k, (a, b) in pairs.items():
         if dc.get(k):
+            price = dc[k][0].price
             fair = total / (inv[a] + inv[b])
-            if dc[k][0].price > fair * (1 + DC_MAX_OVER_FAIR):
+            # (1) nemožné: „a alebo b“ nesmie platiť viac ako samotné a / samotné b
+            # (2) dvojitá šanca s favoritom (férovo < 2.0) nad férovou cenou = zamrznutý trh. Pri dvoch outsideroch
+            #     (Guinea – Eritrea X2 4.8 pri 6 / 13) stávkovky maržu rozkladajú inak – tam nekontrolovať (záznam 9. 11.:
+            #     Bovada/Melbet takéto zdravé trhy inak padali).
+            if price > min(1 / inv[a], 1 / inv[b]) + 1e-9 or (fair < 2.0 and price > fair * (1 + DC_MAX_OVER_FAIR)):
                 del ev.markets["dc"]
                 return True
     return False

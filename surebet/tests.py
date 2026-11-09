@@ -872,6 +872,17 @@ def run():
     for o, p in (("X2", 1.11), ("12", 1.18), ("1X", 2.25)):
         d15.add_quote("dc", o, Quote("Melbet", p))
     assert not drop_stale_dc(d15) and "dc" in d15.markets
+    d16 = Event("d16", "soccer", "L", "Guinea", "Eritrea", t)          # dvaja outsideri: X2 4.8 pri 6 / 13 = zdravý trh
+    for o, p in (("home", 1.16), ("draw", 6.0), ("away", 13.0)):
+        d16.add_quote("h2h", o, Quote("Bovada", p))
+    for o, p in (("12", 1.1), ("X2", 4.8)):
+        d16.add_quote("dc", o, Quote("Bovada", p))
+    assert not drop_stale_dc(d16)
+    d17 = Event("d17", "soccer", "L", "Estrella", "Motagua", t)        # 1X 10.9 > remíza 10 = nemožné
+    for o, p in (("home", 24.0), ("draw", 10.0), ("away", 1.03)):
+        d17.add_quote("h2h", o, Quote("Melbet", p))
+    d17.add_quote("dc", "1X", Quote("Melbet", 10.9))
+    assert drop_stale_dc(d17)
     # Virtuálny futbal: rovnakí hráči o 20 min (prehodení) ani iný hráč s rovnakým klubom sa NEspoja
     from .matcher import merge_sources as _ms15
     t15 = datetime(2026, 11, 9, 21, 0, tzinfo=timezone.utc)
@@ -885,6 +896,7 @@ def run():
     assert len(_ms15([[ve("Thunderpick", "Real Madrid (pimchik)", "Liverpool (Uruchi)", 0)],
                       [ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 1)]])) == 1
     assert len(_ms15([[ve("Thunderpick", "Team Spirit", "NAVI", 0)], [ve("Melbet", "Team Spirit", "Natus Vincere NAVI", 2)]])) == 1
+    assert len(_ms15([[ve("Bet365", "Team Spirit", "NAVI", 0)], [ve("TipsportCZ", "Team Spirit", "NAVI", 40)]])) == 1   # CS2: iný čas OK
     assert len(_ms15([[ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 0)],
                       [ve("Thunderpick", "Real Madrid", "Liverpool", 1)]])) == 2      # eSim bez hráčov != hráčsky zápas
     print("Všetky testy prešli ✅")
