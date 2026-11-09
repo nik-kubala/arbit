@@ -23,15 +23,24 @@ from .matcher import merge_sources
 
 def _files(src: Path) -> list[dict]:
     out = []
+    bad = 0
     if src.suffix == ".zip":
         with zipfile.ZipFile(src) as z:
             for n in z.namelist():
                 if n.endswith(".json.gz"):
-                    out.append(json.loads(gzip.decompress(z.read(n)).decode("utf-8")))
+                    try:
+                        out.append(json.loads(gzip.decompress(z.read(n)).decode("utf-8")))
+                    except (OSError, EOFError, ValueError):
+                        bad += 1
     else:
         for f in sorted(src.glob("*/*.json.gz")):
-            with gzip.open(f, "rt", encoding="utf-8") as fh:
-                out.append(json.load(fh))
+            try:                                   # súbor prerušený reštartom servera -> preskočiť, nie spadnúť
+                with gzip.open(f, "rt", encoding="utf-8") as fh:
+                    out.append(json.load(fh))
+            except (OSError, EOFError, ValueError):
+                bad += 1
+    if bad:
+        print(f"(preskočené poškodené súbory záznamu: {bad})")
     return sorted(out, key=lambda r: r["at"])
 
 
