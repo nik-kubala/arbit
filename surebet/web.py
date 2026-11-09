@@ -195,7 +195,7 @@ def create_app() -> Flask:
     def guard():
         if request.path in ("/login",):
             return None
-        if request.path in ("/api/ingest", "/api/ingest-wanted", "/api/ingest-verify"):   # rozšírenie: token
+        if request.path in ("/api/ingest", "/api/ingest-wanted", "/api/ingest-verify", "/api/extension-heartbeat"):   # rozšírenie: token
             tok = envfile.read().get("INGEST_TOKEN", "")
             if not tok or not hmac.compare_digest(request.headers.get("X-Ingest-Token", ""), tok):
                 return jsonify(error="Zlý token"), 403
@@ -398,6 +398,28 @@ def create_app() -> Flask:
             _RECV[b] = [t for t in _RECV[b] if now - t < 60]
         return jsonify(ok=True, saved=saved)
 
+    @app.post("/api/extension-heartbeat")
+    def extension_heartbeat():
+        from .scraper_status import heartbeat
+        if not heartbeat(request.get_json(silent=True)):
+            return jsonify(error="Neplatný stav"), 400
+        return jsonify(ok=True)
+
+    @app.get("/scrapers")
+    def scrapers_page():
+        from .scraper_page import PAGE
+        return Response(PAGE, mimetype="text/html")
+
+    @app.get("/api/scraper-status")
+    def scraper_status():
+        from .scraper_status import report
+        return jsonify(report())
+
+    @app.post("/api/scraper-check")
+    def scraper_check():
+        from .scraper_status import request_probe
+        return jsonify(request_probe())
+
     @app.get("/api/ingest-verify")
     def ingest_verify():
         """Pre rozšírenie: zápasy, ktoré treba hneď overiť pred odoslaním tipu (Tipsport)."""
@@ -418,11 +440,16 @@ def create_app() -> Flask:
     @app.get("/api/ingest-wanted")
     def ingest_wanted():
         """Pre rozšírenie: ku ktorým zápasom stiahnuť detail (spoločné s Tipsportom/Bet365)."""
-        f = Path("ingest/wanted.json")
+        from .providers.extension import ROOT
+        f = ROOT / "wanted.json"
         try:
-            return Response(f.read_text(encoding="utf-8"), mimetype="application/json")
-        except OSError:
-            return jsonify(at=0, wanted={})
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(data, dict): data = {}
+        except (OSError, ValueError):
+            data = {"at": 0, "wanted": {}}
+        from .scraper_status import pending_probe
+        data['probe'] = pending_probe()
+        return jsonify(data)
 
     @app.get("/api/ingest-files")
     def ingest_files():
@@ -898,7 +925,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 .tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
 </style></head><body>
 <header><div class="bar"><h1>💰 Surebet</h1><span id="svc" class="pill">…</span>
-<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
+<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
 <main id="main"></main><div id="toast"></div>
 <script>
 const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];

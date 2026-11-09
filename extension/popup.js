@@ -16,9 +16,9 @@ $("save").onclick = async () => {
   $("st").textContent = "Uložené ✅ (tempo platí hneď)";
 };
 
-async function bet365Status(type='bet365-status') {
+async function bet365Status(type='bet365-status',tabId=null) {
   try {
-    const r=await chrome.runtime.sendMessage({type});
+    const r=await chrome.runtime.sendMessage({type,...(type==='bet365-use-tab'&&Number.isInteger(tabId)?{tabId}:{})});
     if(r?.error){$('b365status').textContent=r.error;return;}
     const s=r?.state||{};
     $('b365status').textContent=(s.active?'Beží · ':'Stojí · ')+(s.reason||'')+
@@ -29,3 +29,6 @@ async function bet365Status(type='bet365-status') {
 $('b365start').onclick=()=>bet365Status('bet365-start');
 $('b365stop').onclick=()=>bet365Status('bet365-stop');
 bet365Status();setInterval(()=>bet365Status(),1000);
+
+$('b365use').onclick=()=>bet365Status('bet365-use-tab');
+chrome.tabs.query({url:['https://www.365365104.com/*','https://365365104.com/*','https://www.bet365.com/*','https://bet365.com/*']}).then(ts=>{for(const t of ts){const o=document.createElement('button');o.textContent='Použiť Bet365 '+new URL(t.url).hash;o.onclick=()=>bet365Status('bet365-use-tab',t.id);$('b365tabs').append(o);}});

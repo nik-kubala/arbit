@@ -1,0 +1,17 @@
+# Kontrola zberačov (rozšírenie 1.20.0)
+
+Prihlásený panel má odkaz **🧩 Zberače**, samostatná stránka `/scrapers`. Obnova každých 5 s.
+
+Oddelené dôkazy:
+- Rozšírenie posiela povolený stav každých približne 10 s; po 30 s bez hlásenia sa komunikácia nepovažuje za aktuálnu. To neznamená, že každý kurz je čerstvý.
+- Pri každej stávkovke sa zobrazí príjem uložených odpovedí a vek poslednej odpovede. Údaje pochádzajú z ingest súborov, nie z PulseScore. Hranica Čerstvé je 120 s.
+- Samostatne sa zobrazujú počty Chrome trhov a čerstvých zachytených Bet365 zápasov, ktoré scanner vyhodnotil; vidno aj prednosť PS a odmietnuté nezhody.
+- Bet365 automat hlási aktívnosť, dôvod čakania/zastavenia, otvorenie vlastnej/vybranej karty, fázu, počty návštev a aktuálny verejný zápas. Navštívené nie je počet úspešne použitých kurzov. 0 cieľov znamená čakanie, nie dokázaný výpadok.
+
+**Overiť prenos teraz** uloží jednorazovú výzvu s limitom 30 s. Existujúci tokenom chránený wanted polling ju doručí rozšíreniu; rozšírenie okamžite odpovie na `/api/extension-heartbeat`. Potvrdí sa iba nová odpoveď so správnou výzvou. Samotný HTTP POST z panela ani staré hlásenie test neukončia. Žiadne Bet365/PulseScore požiadavky ani Telegram správy navyše.
+
+Nové serverové endpointy na čítanie a spustenie testu vyžadujú prihlásenú session; POST testu aj pôvodnú CSRF hlavičku. Heartbeat používa existujúci X-Ingest-Token. Stav sa atomicky ukladá do ignorovaných prevádzkových súborov `ingest/diagnostics/`. Ukladajú sa iba verzie, počty, časy, bezpečný druh chyby a verejné mená/ID zápasu. Tokeny, URL, cookies, obsah fronty a údaje účtu sa neprenášajú v tele ani sa nezobrazujú.
+
+Pre živý stav je potrebné rozšírenie 1.20.0. Staršie rozšírenie môže stále posielať kurzy bez heartbeatov; stránka to rozlišuje. Po aktualizácii rozšírenia treba znova spustiť Bet365 automat alebo zvoliť existujúcu kartu. Ovládanie automatu zostáva v Chrome; serverová kontrola nemení jeho zapnutie.
+
+Testy: autentifikácia a CSRF, whitelist bez tajných údajov, čerstvosť hlásenia, správna/nesprávna/nová/stará výzva a timeout, zachovanie zoznamu wanted, samostatné dôkazy príjmu kurzov, neplatné číselné údaje a lokálny heartbeat mock. UI JavaScript kontrolovaný syntakticky; živý test sa overuje po nasadení.

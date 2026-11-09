@@ -37,7 +37,7 @@
     for (const card of root.querySelectorAll('.rrb-48')) {
       const name = text(card.querySelector('.rrb-e638'));
       let key, prices = {};
-      if (name === 'Ázijský hendikep' || name === 'Alternatívne stávky - Ázijský hendikep') {
+      if (name === 'Ázijský hendikep' || name === 'Asian Handicap' || name === 'Alternatívne stávky - Ázijský hendikep') {
         const columns = [...card.querySelectorAll('.rgl-0230d9')];
         if (columns.length !== 2) continue;
         const sides = {};
@@ -64,26 +64,26 @@
           if (!remember(key, {home:price, away:sides.away.get(-line)})) return null;
         }
         continue;
-      } else if (name === 'Konečný výsledok') {
+      } else if ((name === 'Konečný výsledok' || name === 'Full Time Result')) {
         key = 'h2h';
         const cells = [...card.querySelectorAll('.rrb-b0')];
         if (cells.length !== 3) continue;
         for (const cell of cells) {
           const label = text(cell.querySelector('.rgl-c1e976'));
-          const side = label === names[0] ? 'home' : label === 'Remíza' ? 'draw' : label === names[1] ? 'away' : null;
+          const side = label === names[0] ? 'home' : (label === 'Remíza' || label === 'Draw') ? 'draw' : label === names[1] ? 'away' : null;
           if (!side || side in prices || cell.matches('[aria-disabled="true"], [disabled]')) { prices = {}; break; }
           prices[side] = Number(text(cell.querySelector('.rgl-4a5de5')));
         }
         if (Object.keys(prices).length !== 3) continue;
-      } else if (name === 'Góly - nad/pod') {
-        const lines = [...card.querySelectorAll('.rrd-5d')];
+      } else if ((name === 'Góly - nad/pod' || name === 'Goals Over/Under')) {
+        const lines = [...card.querySelectorAll('.rrd-5d, .rrd-d09')];
         if (lines.length !== 1 || !/^\d+\.5$/.test(text(lines[0]))) continue;
         const line = Number(text(lines[0]));
         if (line > 10) continue;
         key = 'totals_' + line.toFixed(1);
         for (const col of card.querySelectorAll('.rgl-0230d9')) {
           const label = text(col.querySelector('.rgl-9de85c'));
-          const side = label === 'Nad' ? 'over' : label === 'Pod' ? 'under' : null;
+          const side = (label === 'Nad' || label === 'Over') ? 'over' : (label === 'Pod' || label === 'Under') ? 'under' : null;
           if (!side) continue;
           const cells = [...col.querySelectorAll('.rgl-43895c')];
           if (side in prices || cells.length !== 1 || cells[0].matches('[aria-disabled="true"], [disabled]')) { prices = {}; break; }
@@ -100,11 +100,18 @@
     if (!headerConfirmed) markets.length = 0;
     return {schema:'bet365-dom-v1', event_id:id[1], sport:'soccer', home:names[0], away:names[1], date_label:date, markets};
   }
+  function unavailablePage(text) {
+    return /táto stránka už nie je k dispozícii|stávkovanie bolo ukončené alebo pozastavené/i.test(text || '');
+  }
+  function blockedPage(text) {
+    // Bežná právna pätička obsahuje reCAPTCHA; samotné slovo nie je výzva.
+    return /access denied|too many requests|verify you are human|complete the captcha|prístup (?:bol )?odmietnutý|potvrďte,? že nie ste robot/i.test(text || '');
+  }
   function refreshDue(data, verifiedContext, loadedAt, now) {
     return !!data && verifiedContext === [data.event_id, data.home, data.away, data.date_label].join('|')
       && now - loadedAt >= 90;
   }
-  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled, refreshDue}; return; }
+  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled, refreshDue, blockedPage, unavailablePage}; return; }
   const previous = new Map();
   const openedAsian = new Set(), loadedAt = Date.now()/1000;
   let busy = false, last = '', verifiedContext = '', reloading = false;
@@ -120,8 +127,9 @@
       if (run && !run.active) return;
       const data = read(document, location.href, Date.now()/1000, previous);
       if (run) {
-        const blocked = !data && /captcha|access denied|too many requests|verify you are human|prístup (?:bol )?odmietnutý/i.test(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
-        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked});
+        const blocked = !data && blockedPage(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
+        const unavailable = !data && unavailablePage(document.querySelector('[role="main"]')?.textContent || '');
+        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable});
       }
       if (!data) return;
       const context = [data.event_id, data.home, data.away, data.date_label].join('|');
