@@ -60,6 +60,8 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     queue.push(msg.ws ? { ws: 1, url: msg.url, data: msg.data } :
       { url: msg.url, body: msg.body, data: msg.data, captured_at: msg.captured_at });
     if (queue.length > 600) queue = queue.slice(-600);
+    // Tipsport overuje tip pred odoslaním: nečakať na ďalšiu dávku.
+    if (/tipsport\.sk\/rest\/offer\/v3\/matches\//.test(msg.url || "")) flush();
   }
 });
 
@@ -98,7 +100,7 @@ async function flush() {
   flushing = false;
   chrome.storage.local.set({ stats });
 }
-setInterval(flush, 1000);
+setInterval(flush, 250);  // krátke dávky: najviac 250 ms čakania pred uploadom
 
 // Obnovovanie kariet rieši content.js (každá karta sama, X sekúnd po úplnom načítaní).
 

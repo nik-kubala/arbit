@@ -50,11 +50,12 @@ chrome.storage.local.get=()=>{getCalls++;return new Promise(r=>release=r);};
 receive(forwarded.find(m=>m.type==='capture'),{},()=>{});
 const flushing=bg.test.flush();await bg.test.flush();
 assert.equal(getCalls,1,'zámok musí platiť pred await storage.get');
-release({server:'https://scanner.test',token:'test'});await flushing;
+release({server:'https://scanner.test',token:'test'});await flushing;await settle(); // Tipsport capture spúšťa flush hneď (1.17)
 assert.equal(uploads.length,1);
 assert.equal(uploads[0].items[0].captured_at,1000);
 assert.equal(bg.test.queued(),0);
-receive({type:'capture',url:'https://www.tipsport.sk/rest/offer/v3/matches/123',captured_at:1000,data:{}},{},()=>{});
+chrome.storage.local.get=async()=>({}); // okamžitý flush Tipsportu bez servera nič neodošle
+receive({type:'capture',url:'https://www.tipsport.sk/rest/offer/v3/matches/123',captured_at:1000,data:{}},{},()=>{});await settle();
 chrome.storage.local.get=async()=>{throw Error('storage unavailable');};
 await bg.test.flush();assert.equal(bg.test.queued(),1);
 chrome.storage.local.get=async()=>({server:'https://scanner.test',token:'test'});
