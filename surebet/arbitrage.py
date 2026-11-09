@@ -143,6 +143,26 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
 
+def _best_mixed(outcomes: dict[str, list[Quote]], needed: tuple[str, ...], top: int = 4) -> dict | None:
+    """Najlepšia kombinácia (najmenší súčet 1/kurz) s aspoň dvoma rôznymi stávkovkami.
+    Z každého výsledku stačí najlepší kurz každej stávkovky a z nich prvé `top` – max. 4^3 = 64 kombinácií."""
+    import itertools
+    cands = []
+    for o in needed:
+        per_family: dict[str, Quote] = {}
+        for q in sorted(outcomes[o], key=lambda q: q.price, reverse=True):
+            per_family.setdefault(book_family(q.bookmaker), q)
+        cands.append(list(per_family.values())[:top])
+    best, best_inv = None, math.inf
+    for combo in itertools.product(*cands):
+        if len({book_family(q.bookmaker) for q in combo}) < 2:
+            continue
+        inv = sum(1 / q.price for q in combo)
+        if inv < best_inv:
+            best, best_inv = dict(zip(needed, combo)), inv
+    return best
+
+
 def find_surebets(
     events: list[Event],
     total_stake: float = 100.0,
@@ -194,9 +214,12 @@ def find_surebets(
             if any(q is None for q in best.values()):
                 continue
 
-            # Všetky nohy u jednej stávkovky = takmer určite chyba v dátach
+            # Všetky najlepšie kurzy u jednej stávkovky (napr. Tipsport CZ + SK) – taký surebet neplatí, ale
+            # trh nezahodiť: najlepšia kombinácia aspoň dvoch rôznych stávkoviek môže byť skutočný surebet
             if len({book_family(q.bookmaker) for q in best.values()}) < 2:
-                continue
+                best = _best_mixed(outcomes, needed)
+                if best is None:
+                    continue
 
             prices = [best[o].price for o in needed]
             if not (min_profit <= _quick_profit(prices) <= max_profit):

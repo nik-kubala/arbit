@@ -562,6 +562,20 @@ def run():
     _c2.SILENT_BOOKS = _sb_old
     _m2.HISTORY_FILE, _m2.SENT_FILE, _m2.STATE_FILE = _o2
     assert len([k for k in sent2 if k.startswith("silent|")]) == 2 and "silent|" not in sent2, sent2
+    # Najlepšie kurzy oboch strán u Tipsportu (CZ + SK = jedna stávkovka) -> nezahodiť trh, vziať najlepšiu
+    # kombináciu s inou stávkovkou (Bet365 2.15 + Tipsport 2.05 = +4,9 %)
+    mx = Event("mx", "soccer", "L", "A", "B", t)
+    mx.add_quote("totals_2.5", "over", Quote("TipsportCZ", 2.25))
+    mx.add_quote("totals_2.5", "over", Quote("Bet365", 2.15))
+    mx.add_quote("totals_2.5", "under", Quote("TipsportSK", 2.05))
+    mx.add_quote("totals_2.5", "under", Quote("Pinnacle (PS3838)", 1.95))
+    got = find_surebets([mx], 100, 0, 30)
+    assert len(got) == 1 and {l.bookmaker for l in got[0].legs} == {"Bet365", "TipsportSK"}, got
+    assert abs(got[0].profit_pct - 4.94) < 0.05, got[0].profit_pct
+    one = Event("one", "soccer", "L", "A", "B", t)          # len jedna stávkovka -> nič
+    one.add_quote("totals_2.5", "over", Quote("TipsportCZ", 2.25))
+    one.add_quote("totals_2.5", "under", Quote("TipsportSK", 2.05))
+    assert find_surebets([one], 100, 0, 30) == []
     print("Všetky testy prešli ✅")
 
 
