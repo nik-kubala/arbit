@@ -987,7 +987,9 @@ def _b365_off_market_info(sb) -> tuple[str, str] | None:
             dev = (l.price / fair - 1) * 100
             block = config.BET365_OFFMARKET_BLOCK_PCT if src.startswith("Pinnacle") else config.BET365_OFFMARKET_SOFT_BLOCK_PCT
             text = f"{l.outcome} {l.price} vs. férový {fair:.3f} podľa {src} (+{dev:.1f} %)"
-            return ("block" if not block or dev > block else "warn"), text
+            if src.startswith("Pinnacle"):
+                return ("block" if not block or dev > block else "warn"), text
+            return ("block" if block and dev > block else "warn"), text        # mäkké: 0 = nikdy nezastaviť
         stale = _b365_event_stale(sb.event)
         if stale:
             return "block", "iný kurz Bet365 v zápase je starý: " + stale

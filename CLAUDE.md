@@ -296,3 +296,5 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   NEzastaví, len pridá ⚠️ „Bet365 nad trhom … over na Bet365“. Zastaví až nad `BET365_OFFMARKET_BLOCK_PCT` (10) /
   `BET365_OFFMARKET_SOFT_BLOCK_PCT` (15) a starý celý zápas (`BET365_EVENT_STALE_PCT`). Bet365 nie je v zázname dát (tap) –
   overenie naživo cez ⚠️ tipy, ktoré používateľ kontroluje.
+  Doplnok 9. 11. 22:10: bez ostrej referencie (Pinnacle/Betfair/Stake) sa tip NIKDY nezahodí, len ⚠️
+  (`BET365_OFFMARKET_SOFT_BLOCK_PCT=0`) – Barrientos/Gomez štvorhra: Bet365 3.75 vs. mäkký férový 2.83 (+32,5 %), používateľ ho chce.

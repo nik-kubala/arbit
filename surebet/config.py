@@ -95,7 +95,9 @@ BET365_OFFMARKET_SOFT_PCT = float(os.getenv("BET365_OFFMARKET_SOFT_PCT", "8"))  
 BET365_EVENT_STALE_PCT = float(os.getenv("BET365_EVENT_STALE_PCT", "10"))
 # 9. 11. 2026: odchýlka nad BET365_OFFMARKET_PCT (3 %) už tip nezastaví, len pridá ⚠️ – zastaví až nad týmto (ostré / mäkké)
 BET365_OFFMARKET_BLOCK_PCT = float(os.getenv("BET365_OFFMARKET_BLOCK_PCT", "10"))
-BET365_OFFMARKET_SOFT_BLOCK_PCT = float(os.getenv("BET365_OFFMARKET_SOFT_BLOCK_PCT", "15"))   # iný kurz Bet365 v zápase X % nad trhom = zápas starý
+# 0 = bez ostrej referencie (len Tipsport/Fortuna/Niké/DOXX) tip NIKDY nezastaviť, len ⚠️ – 9. 11. Barrientos/Gomez (štvorhra,
+# Bet365 3.75 vs. mäkký férový 2.83 = +32,5 %) používateľ chce dostať s upozornením
+BET365_OFFMARKET_SOFT_BLOCK_PCT = float(os.getenv("BET365_OFFMARKET_SOFT_BLOCK_PCT", "0"))   # iný kurz Bet365 v zápase X % nad trhom = zápas starý
 BET365_FAIR_OK_MAX_AGE_MIN = int(os.getenv("BET365_FAIR_OK_MAX_AGE_MIN", "15"))  # Bet365 pod trhom smie byť starší (0 = nie)
 BET365_VERIFY_SKIP_AT_FAIR = os.getenv("BET365_VERIFY_SKIP_AT_FAIR", "1") == "1"   # neoverovať Bet365, keď sedí s trhom
 BET365_VERIFY_SKIP_SILENT = os.getenv("BET365_VERIFY_SKIP_SILENT", "1") == "1"     # neoverovať tiché tipy (len história)

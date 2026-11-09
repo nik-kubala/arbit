@@ -814,6 +814,25 @@ def run():
         assert not s11b.msgs, s11b.msgs
     finally:
         _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _o11
+    # Bez Pinnacle/Betfair/Stake (len mäkké): Bet365 +32 % nad Tipsport/Niké -> NIE zahodiť, poslať s ⚠️ (Barrientos 9. 11.)
+    _d12 = _P(_tf11.mkdtemp())
+    _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _d12 / "h.jsonl", _d12 / "s.json", _d12 / "st.json"
+    try:
+        e12 = Event("dbl", "tennis", "L", "Barrientos N. / Gomez J.S.", "Alcala / Sanchez", datetime.now(timezone.utc) + timedelta(hours=40))
+        e12.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t11.time()))
+        e12.add_quote("h2h", "away", Quote("Bet365", 3.75, updated=_t11.time()))
+        e12.add_quote("h2h", "home", Quote("NikeSK", 1.36, updated=_t11.time()))
+        e12.add_quote("h2h", "away", Quote("NikeSK", 2.70, updated=_t11.time()))
+        s12 = _S11()
+        from . import config as _c12
+        _sil12, _c12.SILENT_BOOKS = _c12.SILENT_BOOKS, ["pinnacle", "orbit", "stake"]    # ako na serveri
+        try:
+            _m11.scan_once([_P11()], s12, {}, feed=_F11([e12]))
+        finally:
+            _c12.SILENT_BOOKS = _sil12
+        assert len(s12.msgs) == 1 and "Bet365 nad trhom" in s12.msgs[0], s12.msgs
+    finally:
+        _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _o11
     print("Všetky testy prešli ✅")
 
 
