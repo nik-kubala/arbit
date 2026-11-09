@@ -54,7 +54,9 @@ def replay(src: Path, min_profit: float, max_profit: float, out: Path, max_age_m
     obs = Observer(out)
     age = (config.CRYPTO_MAX_AGE_MIN if max_age_min is None else max_age_min) * 60 or None
     for r in rounds:
-        cur = {} if r.get("full") else dict(state[r["book"]])
+        # Celú ponuku nahradiť len úplným A bezchybným kolom (9. 11.: „úplné“ kolo po reštarte malo kvôli 429 len esport,
+        # futbal zmizol). Inak sa nové strany prekryjú cez posledný známy stav; začaté zápasy aj tak vypadnú podľa času.
+        cur = {} if (r.get("full") and r.get("complete")) else dict(state[r["book"]])
         for sport, _page, data in r["pages"]:
             for raw in (data or {}).get("events", []) if isinstance(data, dict) else []:
                 if isinstance(raw, dict) and raw.get("eventId"):
