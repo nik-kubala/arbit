@@ -25,3 +25,9 @@ Budík Chrome každých 30 sekúnd načíta plán vlastného servera a odošle h
 V popupe je **Diagnostika Bet365**: posledných 20 z najviac 80 uložených zmien stavu s časom, dôvodom, fázou a verejným ID zápasu. Neobsahuje tokeny, URL, cookies, účet ani DOM. Denník je lokálny v rozšírení a prežije uspanie pozadia.
 
 Reálny overovací beh musí prebehnúť so zatvoreným popupom a bez pripojeného ladenia Bet365. Kontroluje sa rast počtu prijatých odpovedí aj použitých trhov; úspešný heartbeat sám nestačí.
+
+## Výpadok plánu a jeden reload (1.20.4)
+
+Pri čakaní na čerstvý plán servera (napr. ~2 min oneskorenie scannera 9. 11.) sa 20 s limit načítania stránky pozastaví a po návrate plánu začína odznova. Predtým čakanie limit „zožralo“ a hneď po návrate plánu prišiel falošný STOP „Detail sa nenačítal“.
+
+Keď sa detail do 20 s nenačíta (žiadna čitateľná odpoveď stránky), automat raz skúsi stránku znova načítať. Až druhé zlyhanie na tej istej sekcii zastaví automat („ani po opakovanom načítaní“). Blokácia/overenie zastavuje hneď ako predtým, bez retry.

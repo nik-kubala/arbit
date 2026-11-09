@@ -75,7 +75,7 @@
       await this.navigate();
     }
     async navigate(){
-      this.s.generation++;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.hidden=false;this.s.reason='Načítavam '+this.s.phase;
+      this.s.generation++;this.s.entered=this.now();this.s.retried=false;this.s.planWait=0;this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.hidden=false;this.s.reason='Načítavam '+this.s.phase;
       const url=route(this.s.target,this.s.phase);
       if(this.s.tabId!=null){
         let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){this.s.tabId=null;}
@@ -109,7 +109,9 @@
       try{
         const {collect=true}=await this.api.storage.local.get('collect');
         if(!collect)return await this.stop('Zber bol vypnutý');
-        if(!fresh(this.getPlan(),this.now())){this.s.reason='Čakám na čerstvý plán servera';await this.save();return;}
+        if(!fresh(this.getPlan(),this.now())){if(!this.s.planWait)this.s.planWait=this.now();this.s.reason='Čakám na čerstvý plán servera';await this.save();return;}
+        // Počas čakania na plán stránka neplynie: po návrate plánu nový 20 s limit, inak okamžitý falošný STOP „Detail sa nenačítal“.
+        if(this.s.planWait){this.s.planWait=0;this.s.entered=this.now();}
         if(this.s.target&&!this.candidates().some(t=>t.event_id===this.s.target.event_id)){this.visited.set(this.s.target.event_id,this.now());this.s.target=null;}
         if(!this.s.target)return await this.next();
         let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){return await this.stop('Karta bola zatvorená');}
@@ -120,7 +122,11 @@
         if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=4){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
         if(this.s.readyAt&&this.now()-this.s.entered>=4)return await this.advance();
         if(this.now()-this.s.entered>=20){
-          if(!this.s.observed)return await this.stop('Detail sa nenačítal; skontroluj kartu');
+          if(!this.s.observed){
+            // Jedno znovunačítanie na cieľ/sekciu, potom STOP (žiadne nekonečné retry).
+            if(!this.s.retried){this.s.retried=true;this.s.waitReload=true;this.s.entered=this.now();this.s.reason='Detail sa nenačítal; skúšam ešte raz načítať';await this.save();return;}
+            return await this.stop('Detail sa nenačítal ani po opakovanom načítaní; skontroluj kartu');
+          }
           this.s.skipped++;return await this.advance();
         }
       }catch(_){await this.stop('Chyba karty; automat zastavený');}finally{this.busy=false;}
