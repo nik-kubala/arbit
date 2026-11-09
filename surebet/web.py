@@ -62,7 +62,9 @@ SETTINGS = {
     "OFF_SPORTS": ("Vypnuté športy – nesťahujú sa ani neporovnávajú (napr. ice-hockey; prázdne = všetky zapnuté)", "list"),
     "BET365_HOCKEY_DETAIL": ("Bet365 hokej – detail zápasu (1X2 riadny čas, dvojtip), max. 8 požiadaviek/min (1 = zapnuté)", "text"),
     "BET365_MAX_SEND_AGE_MIN": ("Bet365 – neposlať tip s kurzom starším ako X min", "number"),
-    "BET365_OFFMARKET_PCT": ("Bet365 – neposlať, ak je kurz o viac ako X % nad férovým kurzom Pinnacle/Betfair (0 = vypnuté)", "number"),
+    "BET365_OFFMARKET_PCT": ("Bet365 – nad X % nad férovým kurzom Pinnacle/Betfair poslať s ⚠️ (0 = vypnuté)", "number"),
+    "BET365_OFFMARKET_BLOCK_PCT": ("Bet365 – nad X % nad férovým kurzom Pinnacle/Betfair/Stake už NEposlať (starý kurz)", "number"),
+    "BET365_OFFMARKET_SOFT_BLOCK_PCT": ("Bet365 – nad X % nad mäkkými (Tipsport/Fortuna/Niké/DOXX) už NEposlať (0 = nikdy, len ⚠️)", "number"),
     "BET365_FAIR_OK_MAX_AGE_MIN": ("Bet365 – keď kurz nie je nad trhom Pinnacle/Betfair/Stake, smie byť starý až X min (0 = vypnuté)", "number"),
     "BET365_EVENT_STALE_PCT": ("Bet365 – neposlať, ak je hocijaký iný kurz Bet365 v zápase X % nad trhom (zápas starý, 0 = vypnuté)", "number"),
     "BET365_OFFMARKET_SOFT_PCT": ("Bet365 – to isté, keď chýba Pinnacle/Betfair/Stake: X % nad férovým kurzom Tipsport/Fortuna/Niké/DOXX (0 = vypnuté)", "number"),
@@ -193,7 +195,7 @@ def create_app() -> Flask:
     def guard():
         if request.path in ("/login",):
             return None
-        if request.path in ("/api/ingest", "/api/ingest-wanted", "/api/ingest-verify"):   # rozšírenie: token
+        if request.path in ("/api/ingest", "/api/ingest-wanted", "/api/ingest-verify", "/api/extension-heartbeat"):   # rozšírenie: token
             tok = envfile.read().get("INGEST_TOKEN", "")
             if not tok or not hmac.compare_digest(request.headers.get("X-Ingest-Token", ""), tok):
                 return jsonify(error="Zlý token"), 403
@@ -396,6 +398,28 @@ def create_app() -> Flask:
             _RECV[b] = [t for t in _RECV[b] if now - t < 60]
         return jsonify(ok=True, saved=saved)
 
+    @app.post("/api/extension-heartbeat")
+    def extension_heartbeat():
+        from .scraper_status import heartbeat
+        if not heartbeat(request.get_json(silent=True)):
+            return jsonify(error="Neplatný stav"), 400
+        return jsonify(ok=True)
+
+    @app.get("/scrapers")
+    def scrapers_page():
+        from .scraper_page import PAGE
+        return Response(PAGE, mimetype="text/html")
+
+    @app.get("/api/scraper-status")
+    def scraper_status():
+        from .scraper_status import report
+        return jsonify(report())
+
+    @app.post("/api/scraper-check")
+    def scraper_check():
+        from .scraper_status import request_probe
+        return jsonify(request_probe())
+
     @app.get("/api/ingest-verify")
     def ingest_verify():
         """Pre rozšírenie: zápasy, ktoré treba hneď overiť pred odoslaním tipu (Tipsport)."""
@@ -416,11 +440,16 @@ def create_app() -> Flask:
     @app.get("/api/ingest-wanted")
     def ingest_wanted():
         """Pre rozšírenie: ku ktorým zápasom stiahnuť detail (spoločné s Tipsportom/Bet365)."""
-        f = Path("ingest/wanted.json")
+        from .providers.extension import ROOT
+        f = ROOT / "wanted.json"
         try:
-            return Response(f.read_text(encoding="utf-8"), mimetype="application/json")
-        except OSError:
-            return jsonify(at=0, wanted={})
+            data = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(data, dict): data = {}
+        except (OSError, ValueError):
+            data = {"at": 0, "wanted": {}}
+        from .scraper_status import pending_probe
+        data['probe'] = pending_probe()
+        return jsonify(data)
 
     @app.get("/api/ingest-files")
     def ingest_files():
@@ -897,7 +926,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 .tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
 </style></head><body>
 <header><div class="bar"><h1>💰 Surebet</h1><span id="svc" class="pill">…</span>
-<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
+<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
 <main id="main"></main><div id="toast"></div>
 <script>
 const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];

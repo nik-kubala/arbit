@@ -14,11 +14,13 @@ const page=()=>({generation:r.s.generation,data:{event_id:r.s.target.event_id,ho
 now=1004;p.at=now;await r.page(page(),{tab:{id:8,url:tab.url}});await r.tick();assert.equal(r.s.phase,'main','cudzia karta nerozhoduje o postupe');
 await r.page({...page(),generation:999},sender());await r.tick();assert.equal(r.s.phase,'main');
 await r.page({...page(),data:{...page().data,home:'Other Team'}},sender());assert.equal(r.s.matched,false);
-await r.page(page(),sender());await r.tick();assert.equal(r.s.phase,'asian');assert.equal(reloaded,1);
+await r.page(page(),sender());await r.tick();assert.equal(r.s.phase,'asian');assert.equal(reloaded,0,'reload nesmie predbehnúť commit novej adresy');
+const pendingAsianUrl=tab.url;tab.url=route(t,'main');await r.tick();assert.equal(r.s.active,true,'Chrome môže po update ešte vracať starú adresu');assert.equal(reloaded,0);tab.url=pendingAsianUrl;
+await r.tick();assert.equal(reloaded,1);
 now=1008;p.at=now;await r.page(page(),sender());await r.tick();assert.equal(r.s.target.event_id,'124');assert.equal(r.s.done,1);assert.equal(created,1,'stále iba jedna vlastná karta');
 p.at=900;const n=navigated.length;await r.tick();assert.equal(navigated.length,n,'starý plán nedovolí navigáciu');
 p.at=now;collect=false;await r.tick();assert.equal(r.s.active,false);
-collect=true;await r.start();tab.url='https://example.org/';await r.tick();assert.equal(r.s.active,false,'ručná navigácia zastaví automat');assert.equal(tab.url,'https://example.org/');
+collect=true;await r.start();tab.url='https://example.org/';now+=6;p.at=now;await r.tick();assert.equal(r.s.active,false,'ručná navigácia zastaví automat');assert.equal(tab.url,'https://example.org/');
 tab=null;await r.start();assert.equal(created,2);await r.page({...page(),blocked:true},sender());assert.equal(r.s.active,false,'CAPTCHA/blokácia zastaví automat');
 tab=null;await r.start();tab=null;await r.tick();assert.equal(r.s.active,false,'zatvorenie karty zastaví automat');
 assert.equal(nameKey('FC Botoșani'),'botosani');assert.notEqual(nameKey('Botosani U21'),nameKey('Botosani'));
@@ -26,3 +28,20 @@ assert.equal(fresh({at:now+3,bet365:p.bet365},now),false);
 assert.equal(matchesRoute(route(t,'asian')+'P31752/H1/',route(t,'asian')),true);
 assert.equal(matchesRoute('https://evil.test/'+route(t,'asian'),route(t,'asian')),false);
 console.log('OK Bet365 automat: jedna vlastná karta, hlavné → AH → ďalší zápas, generácia/zdroj/tímy, čerstvý plán, Stop, ručný zásah, blokácia a zatvorenie.');
+
+tab=null;await r.start();const unavailableId=r.s.target.event_id;await r.page({...page(),unavailable:true},sender());
+now+=4;p.at=now;await r.tick();assert.equal(r.s.active,true);assert.notEqual(r.s.target.event_id,unavailableId);assert.equal(r.s.skipped,1);
+console.log('OK Bet365: explicitne ukončený zápas sa vynechá; blokácia sa neobchádza.');
+
+await r.stop();tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};
+const windowsBeforeAdoption=created;await r.useTab(7);assert.equal(created,windowsBeforeAdoption);assert.equal(r.s.tabId,7);assert.equal(r.s.active,true);
+await r.stop();tab.url='https://evil.test/';await assert.rejects(()=>r.useTab(7));assert.equal(tab.url,'https://evil.test/');
+console.log('OK Bet365: výslovne vybraná existujúca karta bez nového okna; iný web sa odmietne.');
+
+await r.stop();tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};await r.useTab(7);await r.tick();
+await r.page({...page(),data:null,hidden:true},sender());now+=45;p.at=now;await r.tick();
+assert.equal(r.s.active,true,'skrytá karta nesmie vypršať ako nenačítaný detail');
+assert.match(r.s.reason,/skrytá/);
+await r.page(page(),sender());assert.equal(r.s.hidden,false);now+=4;p.at=now;await r.tick();
+assert.equal(r.s.active,true);assert.equal(r.s.phase,'asian','zobrazenie karty obnoví automat');
+console.log('OK Bet365 viditeľnosť: skrytá karta čaká bez vypršania, po zobrazení pokračuje.');

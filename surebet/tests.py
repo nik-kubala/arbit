@@ -802,6 +802,62 @@ def run():
     assert find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct == 40.0 and _c10.MAX_PROFIT == float("inf")
     import json as _j10
     _j10.loads(_j10.dumps({"max_profit": None}))
+    # Bet365 mierne nad Pinnaclom (+7 %) -> tip ide s ⚠️ (používateľ overil, že kurz býva reálny); +13 % -> neposlať
+    import tempfile as _tf11, time as _t11
+    from . import main as _m11
+    class _S11:
+        def __init__(self): self.msgs = []
+        def send(self, text): self.msgs.append(text); return 1
+    def _ev11(b365):
+        e = Event(f"om{b365}", "tennis", "L", f"Hrac {b365}", "Super", datetime.now(timezone.utc) + timedelta(hours=3))
+        e.add_quote("h2h", "home", Quote("Bet365", b365, updated=_t11.time()))
+        e.add_quote("h2h", "away", Quote("TipsportCZ", 1.33, updated=_t11.time()))
+        e.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 4.6, updated=_t11.time()))
+        e.add_quote("h2h", "away", Quote("Pinnacle (PS3838)", 1.25, updated=_t11.time()))
+        return e
+    class _F11:
+        def __init__(self, evs): self.evs = evs
+        def fetch_all(self): return [self.evs]
+        def wait(self, t): pass
+    class _P11:
+        name = "x"
+    _o11 = (_m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE)
+    _d11 = _P(_tf11.mkdtemp())
+    _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _d11 / "h.jsonl", _d11 / "s.json", _d11 / "st.json"
+    try:
+        s11 = _S11()
+        _m11.scan_once([_P11()], s11, {}, feed=_F11([_ev11(5.0)]))
+        assert len(s11.msgs) == 1 and "Bet365 nad trhom" in s11.msgs[0], s11.msgs
+        s11b = _S11()
+        _m11.scan_once([_P11()], s11b, {}, feed=_F11([_ev11(5.3)]))
+        assert not s11b.msgs, s11b.msgs
+    finally:
+        _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _o11
+    # Bez Pinnacle/Betfair/Stake (len mäkké): Bet365 +32 % nad Tipsport/Niké -> NIE zahodiť, poslať s ⚠️ (Barrientos 9. 11.)
+    _d12 = _P(_tf11.mkdtemp())
+    _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _d12 / "h.jsonl", _d12 / "s.json", _d12 / "st.json"
+    try:
+        e12 = Event("dbl", "tennis", "L", "Barrientos N. / Gomez J.S.", "Alcala / Sanchez", datetime.now(timezone.utc) + timedelta(hours=40))
+        e12.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t11.time()))
+        e12.add_quote("h2h", "away", Quote("Bet365", 3.75, updated=_t11.time()))
+        e12.add_quote("h2h", "home", Quote("NikeSK", 1.36, updated=_t11.time()))
+        e12.add_quote("h2h", "away", Quote("NikeSK", 2.70, updated=_t11.time()))
+        s12 = _S11()
+        from . import config as _c12
+        _sil12, _c12.SILENT_BOOKS = _c12.SILENT_BOOKS, ["pinnacle", "orbit", "stake"]    # ako na serveri
+        try:
+            _m11.scan_once([_P11()], s12, {}, feed=_F11([e12]))
+        finally:
+            _c12.SILENT_BOOKS = _sil12
+        assert len(s12.msgs) == 1 and "Bet365 nad trhom" in s12.msgs[0], s12.msgs
+    finally:
+        _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _o11
+    # Prehratie preskočí poškodený (useknutý) súbor záznamu namiesto pádu
+    import tempfile as _tf13
+    _d13 = _P(_tf13.mkdtemp()); (_d13 / "melbet").mkdir()
+    (_d13 / "melbet" / "20260101-000000.json.gz").write_bytes(b"\x1f\x8b\x08\x00broken")
+    from . import replay as _rp13
+    assert _rp13.replay(_d13, 3.0, float("inf"), _d13 / "o.jsonl", 0) == []
     print("Všetky testy prešli ✅")
 
 

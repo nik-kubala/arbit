@@ -296,3 +296,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Panel **/backtest** (tlačidlo 🧪 Backtest): zadáš vetvu -> server stiahne jej kód z GitHubu do `backtests/<vetva>/code`
   a spustí `surebet.replay` nad `tap/` (subprocess, max 2 naraz, 30 min timeout). Bot ostáva na main. Vetva musí byť
   pushnutá a obsahovať `surebet/replay.py`. `surebet/backtest_runner.py`.
+- **9. 11. 2026 22:00: vetva `fix/b365-mimo-trhu-varovanie`** – používateľ ručne overil, že zastavený tip (Mijas – Real Jaén, Bet365 5.0
+  = +5,3 % nad Pinnacle) mal reálny kurz. Filter „Bet365 mimo trhu“ už pri 3–10 % (ostré Pinnacle/Betfair/Stake) a 8–15 % (mäkké)
+  NEzastaví, len pridá ⚠️ „Bet365 nad trhom … over na Bet365“. Zastaví až nad `BET365_OFFMARKET_BLOCK_PCT` (10) /
+  `BET365_OFFMARKET_SOFT_BLOCK_PCT` (15) a starý celý zápas (`BET365_EVENT_STALE_PCT`). Bet365 nie je v zázname dát (tap) –
+  overenie naživo cez ⚠️ tipy, ktoré používateľ kontroluje.
+  Doplnok 9. 11. 22:10: bez ostrej referencie (Pinnacle/Betfair/Stake) sa tip NIKDY nezahodí, len ⚠️
+  (`BET365_OFFMARKET_SOFT_BLOCK_PCT=0`) – Barrientos/Gomez štvorhra: Bet365 3.75 vs. mäkký férový 2.83 (+32,5 %), používateľ ho chce.

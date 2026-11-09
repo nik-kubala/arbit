@@ -18,6 +18,13 @@
     async restore(){const v=await this.api.storage.session.get('bet365Runner');if(v.bet365Runner)this.s={...v.bet365Runner,active:false,reason:'Po reštarte rozšírenia znova stlač Spustiť'};this.ready=true;await this.save();}
     visit(sender){if(sender.tab?.id!==this.s.tabId)return null;return {...this.s,target:this.s.target};}
     async stop(reason='Zastavené používateľom'){this.s.active=false;this.s.reason=reason;await this.save();return this.status();}
+    async useTab(tabId){
+      const tab=await this.api.tabs.get(tabId);
+      if(!/^https:\/\/(?:www\.)?(?:365365104\.com|bet365\.com)\//.test(tab.url||''))throw Error('Vyber otvorenú kartu Bet365');
+      await this.stop('Prepínam na vybranú kartu');
+      this.s.tabId=tab.id;this.s.url=tab.url;
+      return this.start();
+    }
     async start(){
       if(!this.ready)throw Error('Rozšírenie sa pripravuje');
       if(this.s.active)return this.status();
@@ -39,25 +46,28 @@
       await this.navigate();
     }
     async navigate(){
-      this.s.generation++;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.reason='Načítavam '+this.s.phase;
+      this.s.generation++;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.hidden=false;this.s.reason='Načítavam '+this.s.phase;
       const url=route(this.s.target,this.s.phase);
       if(this.s.tabId!=null){
         let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){this.s.tabId=null;}
         if(tab && !matchesRoute(tab.url,this.s.url)) return this.stop('Karta bola ručne zmenená; automat sa zastavil');
       }
-      if(this.s.tabId==null){const w=await this.api.windows.create({url,focused:false,type:'normal',width:1000,height:850});this.s.tabId=w.tabs[0].id;}
-      else {await this.api.tabs.update(this.s.tabId,{url});await this.api.tabs.reload(this.s.tabId);}
+      if(this.s.tabId==null){this.s.waitReload=false;const w=await this.api.windows.create({url,focused:false,type:'normal',width:1000,height:850});this.s.tabId=w.tabs[0].id;}
+      else {this.s.waitReload=true;await this.api.tabs.update(this.s.tabId,{url});}
       this.s.url=url;await this.save();
     }
     async page(msg,sender){
-      if(!this.s.active||sender.tab?.id!==this.s.tabId||msg.generation!==this.s.generation||!matchesRoute(sender.tab.url,this.s.url))return;
+      if(this.s.waitReload||!this.s.active||sender.tab?.id!==this.s.tabId||msg.generation!==this.s.generation||!matchesRoute(sender.tab.url,this.s.url))return;
+      if(msg.hidden===true){this.s.hidden=true;return;}
+      if(this.s.hidden){this.s.entered=this.now();this.s.hidden=false;}
       if(msg.blocked)return this.stop('Stránka žiada overenie alebo blokuje prístup; skontroluj kartu');
+      if(msg.unavailable){this.s.unavailable=true;return;}
       const d=msg.data,t=this.s.target;
       if(!d||d.event_id!==t.event_id)return;
       this.s.observed=true;
       if(nameKey(d.home)!==t.home_key||nameKey(d.away)!==t.away_key||d.date_label!==t.date_label){this.s.mismatch=true;return;}
       this.s.mismatch=false;
-      this.s.matched=true;
+      this.s.matched=true;this.s.last_page_at=this.now();
       const ready=(d.markets||[]).some(m=>this.s.phase==='asian'?m.key.startsWith('ah_'):m.key==='h2h');
       if(ready)this.s.readyAt=this.now();
     }
@@ -75,8 +85,10 @@
         if(!this.s.target)return await this.next();
         let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){return await this.stop('Karta bola zatvorená');}
         if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.stop('Načítanie stránky prekročilo 30 s; skontroluj kartu');return;}
-        if(!matchesRoute(tab.url,this.s.url))return await this.stop('Karta bola ručne zmenená; automat sa zastavil');
-        if(this.s.mismatch&&this.now()-this.s.entered>=4){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
+        if(!matchesRoute(tab.url,this.s.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
+        if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
+        if(this.s.hidden){this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();return;}
+        if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=4){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
         if(this.s.readyAt&&this.now()-this.s.entered>=4)return await this.advance();
         if(this.now()-this.s.entered>=20){
           if(!this.s.observed)return await this.stop('Detail sa nenačítal; skontroluj kartu');
