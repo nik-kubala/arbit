@@ -46,7 +46,7 @@
       await this.navigate();
     }
     async navigate(){
-      this.s.generation++;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.reason='Načítavam '+this.s.phase;
+      this.s.generation++;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.hidden=false;this.s.reason='Načítavam '+this.s.phase;
       const url=route(this.s.target,this.s.phase);
       if(this.s.tabId!=null){
         let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){this.s.tabId=null;}
@@ -58,6 +58,8 @@
     }
     async page(msg,sender){
       if(this.s.waitReload||!this.s.active||sender.tab?.id!==this.s.tabId||msg.generation!==this.s.generation||!matchesRoute(sender.tab.url,this.s.url))return;
+      if(msg.hidden===true){this.s.hidden=true;return;}
+      if(this.s.hidden){this.s.entered=this.now();this.s.hidden=false;}
       if(msg.blocked)return this.stop('Stránka žiada overenie alebo blokuje prístup; skontroluj kartu');
       if(msg.unavailable){this.s.unavailable=true;return;}
       const d=msg.data,t=this.s.target;
@@ -85,6 +87,7 @@
         if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.stop('Načítanie stránky prekročilo 30 s; skontroluj kartu');return;}
         if(!matchesRoute(tab.url,this.s.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
         if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
+        if(this.s.hidden){this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();return;}
         if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=4){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
         if(this.s.readyAt&&this.now()-this.s.entered>=4)return await this.advance();
         if(this.now()-this.s.entered>=20){

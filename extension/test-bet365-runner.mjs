@@ -37,3 +37,11 @@ await r.stop();tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'
 const windowsBeforeAdoption=created;await r.useTab(7);assert.equal(created,windowsBeforeAdoption);assert.equal(r.s.tabId,7);assert.equal(r.s.active,true);
 await r.stop();tab.url='https://evil.test/';await assert.rejects(()=>r.useTab(7));assert.equal(tab.url,'https://evil.test/');
 console.log('OK Bet365: výslovne vybraná existujúca karta bez nového okna; iný web sa odmietne.');
+
+await r.stop();tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};await r.useTab(7);await r.tick();
+await r.page({...page(),data:null,hidden:true},sender());now+=45;p.at=now;await r.tick();
+assert.equal(r.s.active,true,'skrytá karta nesmie vypršať ako nenačítaný detail');
+assert.match(r.s.reason,/skrytá/);
+await r.page(page(),sender());assert.equal(r.s.hidden,false);now+=4;p.at=now;await r.tick();
+assert.equal(r.s.active,true);assert.equal(r.s.phase,'asian','zobrazenie karty obnoví automat');
+console.log('OK Bet365 viditeľnosť: skrytá karta čaká bez vypršania, po zobrazení pokračuje.');

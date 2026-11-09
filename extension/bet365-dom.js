@@ -134,7 +134,7 @@
       if (run) {
         const blocked = !data && blockedPage(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
         const unavailable = !data && unavailablePage(document.querySelector('[role="main"]')?.textContent || '');
-        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable});
+        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable, hidden:document.visibilityState === 'hidden'});
       }
       if (!data) return;
       const context = [data.event_id, data.home, data.away, data.date_label].join('|');
@@ -162,6 +162,8 @@
     } catch (_) { /* staré rozšírenie/stratené spojenie nesmie poškodiť stránku */ }
     finally { busy = false; }
   }
+  // Tik pozadia nie je spomalený ako interval v neaktívnej karte.
+  chrome.runtime.onMessage?.addListener(msg => { if (msg?.type === 'tick') capture(); });
   setInterval(capture, 1000);
   capture();
 })();
