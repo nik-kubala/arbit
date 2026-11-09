@@ -721,6 +721,41 @@ def run():
     pb6._get = _g404
     pb6.fetch(); pb6.fetch()
     assert len(calls6) == 1, calls6
+    # 🪙 Lokálny zber: jeden cyklus s falošným PulseScore -> surebet v jsonl, snímka, report pri Ctrl+C
+    import os as _os7, tempfile as _tf7
+    from . import crypto_collect as _cc, crypto_backtest as _cb, config as _c7
+    from .providers import pulsescore as _ps7
+    _t7 = datetime.now(timezone.utc) + timedelta(hours=2)
+    def _fake(book):
+        e = Event(f"{book}1", "soccer", "L", "Satoshi FC", "Block United", _t7)
+        if book == "bcgame":
+            e.add_quote("totals_2.5", "over", Quote("BC.Game", 2.25, updated=_tl.time()))
+        else:
+            e.add_quote("totals_2.5", "under", Quote(_ps7.BOOK_NAMES[book], 2.0, updated=_tl.time()))
+        return [e]
+    class _FakePS:
+        def __init__(self, key, book, *a, **k): self.book = book
+        def fetch(self): return _fake(self.book)
+    _cwd7, _d7 = _os7.getcwd(), _tf7.mkdtemp()
+    _saved7 = (_ps7.PulseScoreBook, _cb.FILE, _cc.FILE, _cc.SNAP_DIR, _c7.PULSESCORE_KEY, _cc.time.sleep)
+    _os7.environ["CRYPTO_COLLECT_BOOKS"] = "bcgame,melbet"
+    _ps7.PulseScoreBook = _FakePS
+    _cc.FILE = _cb.FILE = _P(_d7) / "cb.jsonl"; _cc.SNAP_DIR = _P(_d7) / "snaps"; _c7.PULSESCORE_KEY = "x"
+    _n7 = {"i": 0}
+    def _sleep7(sec):
+        _n7["i"] += 1
+        if _n7["i"] > 3:
+            raise KeyboardInterrupt
+        _saved7[5](0.3)
+    _cc.time.sleep = _sleep7
+    try:
+        _cc.run(scan_every=0.3, snap_every=0)
+    finally:
+        _ps7.PulseScoreBook, _cb.FILE, _cc.FILE, _cc.SNAP_DIR, _c7.PULSESCORE_KEY, _cc.time.sleep = _saved7
+        _os7.environ.pop("CRYPTO_COLLECT_BOOKS", None)
+    _rows7 = _cb.load(_P(_d7) / "cb.jsonl")
+    assert len(_rows7) == 1 and _rows7[0]["books"] == ["BC.Game", "Melbet"] and _rows7[0]["max_profit"] > 5, _rows7
+    assert list((_P(_d7) / "snaps").glob("*.json.gz")), "chýba snímka"
     print("Všetky testy prešli ✅")
 
 

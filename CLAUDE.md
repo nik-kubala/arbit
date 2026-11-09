@@ -276,3 +276,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `crypto_backtest.jsonl` (first/last/duration/max_profit/scans/books). Report: `python -m surebet.crypto_backtest [--min-trvanie=60]`
   alebo panel GET `/api/crypto-report?min=60`. `CRYPTO_SEND=0` (predvolené) = len zber, nič do Telegramu.
   PulseScore 404 (zlý slug stávkovky/šport) -> šport vynechaný 1 h (nespamuje log). Historické kurzy nemáme – backtest = zber od zapnutia.
+  Používateľ 9. 11.: zber zatiaľ LOKÁLNE na jeho Macu, nie na serveri – `krypto-zber.command` (dvojklik; opýta sa na PULSESCORE_KEY
+  do .env, vytvorí venv, `caffeinate`) spúšťa `python -m surebet.crypto_collect`: bcgame, melbet, thunderpick, cloudbet, 1xbet,
+  betonline, bovada (CRYPTO_COLLECT_BOOKS). **Stake predvolene NIE** – server ho sťahuje rovnakým kľúčom, súbežne = 429 obom.
+  Snímky kurzov `crypto_snapshots/*.json.gz` každých 15 min (prepočet s inou hranicou). Žiadny scraping stránok (Cloudflare/geoblok).
