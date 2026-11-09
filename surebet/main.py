@@ -1021,8 +1021,8 @@ def _block_report(new: int) -> None:
         return
     why = {k: len(v) for k, v in _BLOCK["why"].items()}
     fetched = _b365_verifier.fetched_last_minute() if _b365_verifier else 0
-    log.info("Za 10 min: do Telegramu %d tipov; zastavené: %s; Bet365 overenie: posledná minúta %d stiahnutí, "
-             "ušetrené %d", _BLOCK["sent"],
+    log.info("Za 10 min: do Telegramu %d tipov (+ tiché %d); zastavené: %s; Bet365 overenie: posledná minúta %d stiahnutí, "
+             "ušetrené %d", _BLOCK.get("tg", 0), _BLOCK["sent"] - _BLOCK.get("tg", 0),
              ", ".join(f"{k} {n}" for k, n in sorted(why.items(), key=lambda x: -x[1])) or "nič", fetched, _VSKIP["n"])
     from .providers import RateLimiter
     why["_b365_verify_last_min"], why["_b365_verify_skipped"] = fetched, _VSKIP["n"]
@@ -1039,7 +1039,7 @@ def _block_report(new: int) -> None:
                                 ensure_ascii=False) + "\n")
     except OSError:
         pass
-    _BLOCK.update(start=time.time(), sent=0, why={})
+    _BLOCK.update(start=time.time(), sent=0, tg=0, why={})
 
 
 _HIGH_SKIP: dict[str, float] = {}                    # surebet -> kedy naposledy zalogované "vysoký zisk, starý kurz"
@@ -1325,6 +1325,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         # PREMATCH: kurz Bet365 starší ako BET365_MAX_SEND_AGE_MIN neposielať – počkať na overenie čerstvým
         # detailom v ďalšom skene (overuje sa max. pár zápasov za sken, tento sa dostane na rad)
         fair_ok = not live and feed is not None and _b365_at_fair(best)
+        b365_note = ""
         if not live and feed is not None and config.BET365_VERIFY and config.BET365_MAX_SEND_AGE_MIN and any(
                 l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > (
                     config.BET365_FAIR_OK_MAX_AGE_MIN if fair_ok else config.BET365_MAX_SEND_AGE_MIN) * 60
@@ -1342,12 +1343,17 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if not live and not silent and feed is not None and config.BET365_VERIFY and not fair_ok and any(
                 l.bookmaker == "Bet365" and (l.updated is None or best.event.sport not in ("soccer", "tennis"))
                 for l in best.legs):
-            _blocked("neoverený Bet365", best)
-            if _HIGH_SKIP.get("unv|" + best.key, 0) < time.time() - 300:
-                _HIGH_SKIP["unv|" + best.key] = time.time()
-                log.info("Neoverený Bet365 (%s): %s – %s %.2f %% neodoslaný",
-                         best.event.sport, best.event.home, best.event.away, best.profit_pct)
-            continue
+            if config.BET365_SEND_UNVERIFIED:
+                # 9. 11. 14:33 (používateľ): „kľudne nech posiela aj neoverené, overím si ich sám“ – ide s ⚠️
+                b365_note = ("\n⚠️ <b>Bet365 kurz neoverený</b> – nie je s čím porovnať (bez Pinnacle/Betfair/Stake, "
+                             "chýba čas kurzu). Pred stávkou over kurz na Bet365.")
+            else:
+                _blocked("neoverený Bet365", best)
+                if _HIGH_SKIP.get("unv|" + best.key, 0) < time.time() - 300:
+                    _HIGH_SKIP["unv|" + best.key] = time.time()
+                    log.info("Neoverený Bet365 (%s): %s – %s %.2f %% neodoslaný",
+                             best.event.sport, best.event.home, best.event.away, best.profit_pct)
+                continue
         # Bet365 nad férovým kurzom trhu (Pinnacle/Betfair) = takmer isto starý kurz, ktorý Bet365 už zmenil
         if not live and not silent and feed is not None:
             off = _b365_off_market(best)
@@ -1382,6 +1388,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         text += verify_note
+        text += b365_note
         text += _extras(best, live)
         if len(group) > 1:                 # ďalšie surebety na zápase aj s kurzami, vkladmi a 🎫 Tiket
             text += format_others(group[1:4], config.CURRENCY)
@@ -1404,6 +1411,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp(),
                           "mid": res if isinstance(res, int) and not isinstance(res, bool) else None}
         new += 1
+        if not silent:
+            _BLOCK["tg"] = _BLOCK.get("tg", 0) + 1     # do Telegramu naozaj (bez tichých)
         TRACKER.add(best, live)                # rovnaký tip 2× = sleduje sa ten prvý
         try:
             with HISTORY_FILE.open("a", encoding="utf-8") as fh:

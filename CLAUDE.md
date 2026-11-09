@@ -222,3 +222,11 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   po 403/429 sa preverí blokovanie aj po čakaní. 37 regresných testov + pôvodná sada + demo + tri JS sady prešli.
   Ochrana času potrebuje aj nové rozšírenie; staršie bez captured_at stále používajú čas prijatia. Report: docs/audit-hybridu-2026-11-09.md.
   Žiadne nasadenie/main; nepreberá sa celý experiment 1.14.0, produkčné zrýchlenie zatiaľ nemerané.
+- **9. 11. 2026 14:35: neoverené Bet365 tipy s ⚠️ (vetva `feature/neovereny-s-varovanim`)** – od 11:03 žiadny tip do Telegramu;
+  5–7 tipov za 10 min zastavil filter „neoverený Bet365“ (tenis/volejbal/hokej bez ostrej referencie alebo bez času kurzu – predtým
+  ich zachránilo overenie detailom, to je od 10:15 vypnuté). Používateľ: „kľudne nech posiela aj neoverené, overím si ich sám“.
+  `BET365_SEND_UNVERIFIED=1`: ide s poznámkou „⚠️ Bet365 kurz neoverený“. Ostatné filtre (vek, mimo trhu, starý zápas) platia.
+  Súhrn „Za 10 min“ počítal aj tiché tipy ako „do Telegramu“ – teraz „do Telegramu X (+ tiché Y)“.
+  Tipsport pomalší cez deň (medián 82 s vs. 19 s v noci): scanner sťahuje každý šport TipsportCZ z PulseScore každých ~15 s,
+  vek je čas obnovy v PulseScore (cez deň viac zápasov).
+
