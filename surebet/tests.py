@@ -952,7 +952,7 @@ def run():
     def _ev18(ref):
         e = Event("e18", "tennis", "L", "Barrientos N.", "Alcala M.", _st18)
         e.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t18.time()))
-        e.add_quote("h2h", "away", Quote("Bet365", 3.75, updated=_t18.time(), ref=ref))
+        e.add_quote("h2h", "away", Quote("Bet365", 3.9, updated=_t18.time(), ref=ref))   # reálne 3,66 % po zaokrúhlení
         return e
     class _P18:
         name = "x"
