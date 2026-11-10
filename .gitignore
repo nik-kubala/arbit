@@ -38,3 +38,5 @@ tap/
 backtests/
 regression_history.jsonl
 regression_baseline.json
+tools/bet365-cdp/config.json
+tools/bet365-cdp/state.json

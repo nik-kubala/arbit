@@ -1,0 +1,46 @@
+# Samostatný Bet365 automat (druhé okno Chrome, `tools/bet365-cdp`)
+
+Stav 10. 11. 2026: napísané a otestované proti atrape stránky (skutočný Chrome, žiadna stávkovka). **Naživo na Bet365 neoverené.**
+
+## Čo to je
+Malý program v Node.js (bez knižníc), ktorý cez ladiaci port ovláda **dve vlastné karty (každá vo vlastnom okne)** v samostatnom Chrome
+(vlastný profil `~/surebet/bet365-profil`). Nahrádza len „Bet365 automat“ z rozšírenia; zberače Fortuna/Niké/DOXXbet/Tipsport
+ostávajú v rozšírení v bežnom Chrome.
+
+- karta 1: overenia tipov pred odoslaním (hneď, majú prednosť) a detaily zápasov,
+- karta 2: zoznamy zápasov (futbal J/E, tenisové turnaje T), vo voľnom čase tiež detaily.
+
+Stránku číta **tá istá čítačka** ako rozšírenie (`extension/bet365-dom.js`) a dáta idú na server rovnakou cestou
+(`/api/ingest-wanted`, `/api/ingest`), takže scanner sa nemení.
+
+## Prečo
+- overenie tipu nečaká, kým jediná karta dočíta zoznam (10. 11.: „automat nestihol odpovedať“),
+- program beží mimo rozšírenia – aktualizácia rozšírenia ani reštart servera ho nezhodí,
+- stránku otvára sám a číta ju až keď adresa sedí; po zmene adresy v tej istej karte ju načíta nanovo
+  (10. 11.: tenisové zoznamy ukazovali starý obsah, „stránka nesedí so zápasom“).
+
+## Pravidlá (rovnaké ako pri rozšírení)
+- len čítanie; žiadne kliknutie na kurz, tiket ani účet (jediné kliknutie: nadpis trhu „Alternatívny ázijský handicap“),
+- pri blokácii / výzve na overenie **okamžitý STOP** – program nič neobchádza a čaká na človeka,
+- žiadne skrývanie automatizácie, žiadne proxy; tempo: v jednej karte najviac jedno otvorenie stránky za 4 s
+  (`min_gap_sec` v `config.json`, najmenej 3), overenie tipu nečaká,
+- adresy sa skladajú len z čísel z plánu servera,
+- heslá a token zadáva len používateľ (`config.json` je len v jeho Macu, nie je v gite).
+
+## Server
+- hlásenie stavu ide na `/api/extension-heartbeat` s `source: "cdp"` -> `ingest/diagnostics/cdp.json` (rozšírenie má ďalej
+  `extension.json`); `bet365_chrome.runner_alive` berie hociktoré z nich,
+- kým program beží (hlásenie ≤ 30 s, aktívny), rozšírenie dostane plán s `bet365.enabled=false` a jeho automat čaká –
+  stránky Bet365 nečítajú dvaja naraz. Po vypnutí programu sa automat v rozšírení do 30 s vráti sám,
+- panel `/scrapers` ukazuje riadok „Samostatný automat (druhé okno Chrome)“.
+
+## Spustenie na Macu
+Dvojklik na `bet365-automat.command` (v priečinku `~/surebet/bet365-automat`). Pri prvom spustení sa opýta na adresu
+servera a token, spustí samostatné okno Chrome a v ňom program pracuje. Potrebuje Node.js 22+.
+
+## Testy
+`node tools/bet365-cdp/test.mjs` (logika, bez Chrome) a `node tools/bet365-cdp/test-e2e.mjs` (celý program proti
+skutočnému Chrome a atrape stránky; preskočí sa, ak Chrome nie je nainštalovaný).
+
+## Návrat
+Zavrieť okno programu (Ctrl+C). Do 30 s pokračuje automat v rozšírení ako doteraz. Nič iné netreba meniť.

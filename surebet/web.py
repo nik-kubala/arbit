@@ -524,8 +524,12 @@ def create_app() -> Flask:
             if not isinstance(data, dict): data = {}
         except (OSError, ValueError):
             data = {"at": 0, "wanted": {}}
-        from .scraper_status import pending_probe
+        from .scraper_status import pending_probe, cdp_active
         data['probe'] = pending_probe()
+        # 10. 11. 2026: keď beží samostatný Bet365 automat (druhé okno Chrome), automat v rozšírení dostane plán
+        # s vypnutým Bet365 a čaká – stránky Bet365 tak nečítajú dvaja naraz. Po vypnutí programu sa do 30 s vráti.
+        if request.args.get('source') != 'cdp' and isinstance(data.get('bet365'), dict) and cdp_active():
+            data['bet365'] = {**data['bet365'], 'enabled': False, 'standby': 'cd'}
         return jsonify(data)
 
     @app.get("/api/ingest-files")

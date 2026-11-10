@@ -480,8 +480,11 @@ def runner_alive(now=None, max_age=30):
     from .scraper_status import _read, _dir
     now = time.time() if now is None else now
     try:
-        hb = _read(_dir() / "extension.json")
-        return bool(hb.get("runner", {}).get("active")) and now - float(hb.get("received_at") or 0) <= max_age
+        for name in ("extension.json", "cdp.json"):       # rozšírenie alebo samostatný automat (tools/bet365-cdp)
+            hb = _read(_dir() / name)
+            if bool(hb.get("runner", {}).get("active")) and now - float(hb.get("received_at") or 0) <= max_age:
+                return True
+        return False
     except Exception:  # noqa: BLE001
         return False
 

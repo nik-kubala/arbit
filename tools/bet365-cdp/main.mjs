@@ -1,0 +1,144 @@
+// Samostatný Bet365 automat: ovláda DVE vlastné karty v Chrome, ktorý si používateľ spustil s ladiacim portom
+// (bet365-automat.command). Číta plán zo servera (/api/ingest-wanted) a posiela prečítané kurzy na /api/ingest –
+// rovnako ako rozšírenie, server sa nemení. Spustenie: node main.mjs
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import {fileURLToPath} from 'node:url';
+import {listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
+import {Planner, runLane} from './core.mjs';
+
+const VERSION = 'cdp-1.0.0';
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const now = () => Date.now() / 1000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const say = (...a) => console.log(new Date().toLocaleTimeString('sk-SK'), ...a);
+
+function loadConfig() {
+  let c = {};
+  try { c = JSON.parse(fs.readFileSync(path.join(HERE, 'config.json'), 'utf8')); } catch (_) {}
+  const server = String(process.env.SUREBET_SERVER || c.server || '').replace(/\/$/, '');
+  const token = String(process.env.SUREBET_TOKEN || c.token || '');
+  if (!/^https?:\/\/[^\s]+$/.test(server) || !token) throw new Error('Chýba adresa servera alebo token (config.json). Spusti bet365-automat.command.');
+  const port = Number(process.env.SUREBET_CDP_PORT || c.port) || 9222;
+  return {server, token, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4))};
+}
+// Čítačka stránky je spoločná s rozšírením – jeden súbor, aby sa oprava prejavila na oboch miestach.
+const DOM_PATHS = [path.join(HERE, 'bet365-dom.js'), path.join(HERE, '..', 'chrome-rozsirenie', 'bet365-dom.js'),
+  path.join(HERE, '..', '..', 'extension', 'bet365-dom.js')];
+let dom = {src: '', file: '', mtime: 0, checked: 0};
+function domSrc() {
+  if (dom.src && now() - dom.checked < 60) return dom.src;
+  dom.checked = now();
+  for (const f of DOM_PATHS) {
+    try {
+      const m = fs.statSync(f).mtimeMs;
+      if (f !== dom.file || m !== dom.mtime) { dom = {src: fs.readFileSync(f, 'utf8'), file: f, mtime: m, checked: now()}; say('Čítačka stránky:', f); }
+      return dom.src;
+    } catch (_) {}
+  }
+  throw new Error('Nenašiel som bet365-dom.js (má byť v priečinku rozšírenia alebo pri tomto programe).');
+}
+
+const cfg = loadConfig();
+let plan = {at: 0};
+const stats = {done: 0, skipped: 0, verifies: 0, lists_done: 0, last_page_at: 0, lastSkip: '', lanes: {}, stop: '', connected: false};
+const up = {queue: [], busy: false, last: 0, errors: 0, error: ''};
+
+async function api(pathname, init = {}) {
+  return fetch(cfg.server + pathname, {...init, headers: {'X-Ingest-Token': cfg.token, ...(init.headers || {})}, signal: AbortSignal.timeout(15000)});
+}
+async function flush() {
+  if (up.busy || !up.queue.length) return;
+  up.busy = true;
+  const items = up.queue.splice(0, 30);
+  try {
+    const r = await api('/api/ingest', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Gzip': '1'},
+      body: zlib.gzipSync(JSON.stringify({items}))});
+    if (!r.ok && r.status !== 413) throw new Error('HTTP ' + r.status);
+    up.last = now(); up.error = '';
+  } catch (e) {
+    up.errors++; up.error = /^HTTP [1-5]\d\d$/.test(e.message) ? e.message : 'network';
+    up.queue = items.concat(up.queue).slice(-300);       // výpadok servera (napr. aktualizácia) – skúsiť znova
+  } finally { up.busy = false; }
+}
+const upload = async item => { up.queue.push(item); await flush(); };
+
+async function loadPlan() {
+  try { const r = await api('/api/ingest-wanted?source=cdp'); if (r.ok) plan = await r.json(); } catch (_) {}
+}
+function runnerState(planner) {
+  const lanes = Object.values(stats.lanes), busy = lanes.find(l => l.target) || lanes[0] || {};
+  const active = stats.connected && !stats.stop;
+  return {active, reason: stats.stop || (stats.connected ? (busy.reason || 'Pripravujem karty') : 'Chrome s ladiacim portom nebeží'),
+    phase: busy.phase === 'asian' ? 'asian' : busy.phase === 'main' ? 'main' : '', done: stats.done, skipped: stats.skipped,
+    total: planner.total(), tab_open: stats.connected, last_page_at: stats.last_page_at, target: busy.target || null};
+}
+async function heartbeat(planner) {
+  try {
+    await api('/api/extension-heartbeat', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
+      source: 'cdp', version: VERSION, collect: true, queue: up.queue.length, upload_last: up.last, upload_errors: up.errors,
+      upload_error: up.error, runner: runnerState(planner)})});
+  } catch (_) {}
+}
+
+// Vlastné karty: ich čísla si pamätáme v state.json, aby po reštarte programu nepribúdali nové. Cudzích kariet sa nedotýkame.
+const STATE = process.env.SUREBET_STATE || path.join(HERE, 'state.json');
+async function ownTab(name) {
+  let st = {};
+  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (_) {}
+  const tabs = await listTabs(cfg.base);
+  let t = tabs.find(x => x.id === (st.tabs || {})[name]);
+  if (!t) {
+    t = await newWindowTab(cfg.base);
+    st.tabs = {...(st.tabs || {}), [name]: t.id};
+    fs.writeFileSync(STATE, JSON.stringify(st));
+  }
+  const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
+  await tab.prepare();
+  return tab;
+}
+
+async function session(planner) {
+  await version(cfg.base);
+  const tabs = {fast: await ownTab('fast'), lists: await ownTab('lists')};
+  stats.connected = true; stats.lanes = {};
+  say('Pripojené na Chrome. Karta 1: overenia tipov a detaily zápasov, karta 2: zoznamy zápasov.');
+  let stop = false;
+  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, minGap: cfg.minGap,
+    stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});
+  const results = await Promise.all(['fast', 'lists'].map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));
+  for (const t of Object.values(tabs)) t.s.close();
+  stats.connected = false;
+  return results;
+}
+
+async function main() {
+  domSrc();
+  const planner = new Planner(() => plan, now);
+  say('Bet365 automat', VERSION, '· server', cfg.server, '· Chrome', cfg.base);
+  setInterval(loadPlan, 1000); loadPlan();
+  setInterval(flush, 250);
+  setInterval(() => heartbeat(planner), 9000);
+  setInterval(() => {
+    const l = stats.lanes;
+    say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +
+      ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
+  }, 30000);
+  for (;;) {
+    if (stats.stop) {      // blokácia / výzva na overenie: nič neskúšať, čakať na človeka
+      say('⛔ ZASTAVENÉ:', stats.stop, '– po kontrole okna Bet365 tento program zavri a spusti znova.');
+      await heartbeat(planner); await sleep(60000); continue;
+    }
+    try {
+      const res = await session(planner);
+      if (res.includes('failed') && !stats.stop) stats.stop = 'Stránky Bet365 sa nenačítavajú; skontroluj okno Bet365';
+      else if (!stats.stop) say('Karta bola zatvorená alebo Chrome skončil – skúsim sa pripojiť znova.');
+    } catch (e) {
+      stats.connected = false;
+      say('Chrome s ladiacim portom nie je dostupný (' + (e.message || e) + '). Spusti bet365-automat.command; skúšam znova o 5 s.');
+    }
+    await sleep(5000);
+  }
+}
+main().catch(e => { console.error(e.message || e); process.exit(1); });

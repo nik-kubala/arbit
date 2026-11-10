@@ -82,3 +82,27 @@ class DiagnosticsTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class CdpRunnerTests(DiagnosticsTests):
+    """Samostatný Bet365 automat (tools/bet365-cdp): vlastné hlásenie, automat v rozšírení vtedy stojí."""
+    H = {'X-Ingest-Token': 'test-only'}
+
+    def test_cdp_heartbeat_is_separate_and_pauses_extension_runner(self):
+        from . import bet365_chrome as bc
+        (self.root).mkdir(parents=True, exist_ok=True)
+        (self.root/'wanted.json').write_text(json.dumps({'at': 1, 'wanted': {}, 'bet365': {'enabled': True, 'version': 2}}))
+        self.client.post('/api/extension-heartbeat', json={'runner': {'active': False, 'reason': 'x'}}, headers=self.H)
+        self.assertFalse(bc.runner_alive())
+        self.assertTrue(self.client.get('/api/ingest-wanted', headers=self.H).get_json()['bet365']['enabled'])
+        self.client.post('/api/extension-heartbeat', json={'source': 'cdp', 'version': 'cdp-1.0.0', 'runner': {'active': True}}, headers=self.H)
+        self.assertTrue(bc.runner_alive())
+        self.assertFalse(diag._read(diag._dir()/'extension.json')['runner']['active'], 'hlásenie rozšírenia ostalo nedotknuté')
+        self.assertFalse(self.client.get('/api/ingest-wanted', headers=self.H).get_json()['bet365']['enabled'])
+        self.assertTrue(self.client.get('/api/ingest-wanted?source=cdp', headers=self.H).get_json()['bet365']['enabled'])
+        self.login()
+        rep = self.client.get('/api/scraper-status').get_json()
+        self.assertTrue(rep['cdp_connected']); self.assertEqual(rep['cdp']['version'], 'cdp-1.0.0')
+        # automat zastavený (napr. blokácia) -> rozšírenie plán dostane späť
+        self.client.post('/api/extension-heartbeat', json={'source': 'cdp', 'runner': {'active': False}}, headers=self.H)
+        self.assertTrue(self.client.get('/api/ingest-wanted', headers=self.H).get_json()['bet365']['enabled'])

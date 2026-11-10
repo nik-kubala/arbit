@@ -65,12 +65,20 @@ def heartbeat(body, now=None):
                              last_page_at=_past(raw.get('last_page_at'), now),
                              target={k: _text(target.get(k)) for k in ('event_id', 'home', 'away')}))
     with _LOCK:
-        _write(_dir() / 'extension.json', state)
+        # 10. 11. 2026: samostatný Bet365 automat (tools/bet365-cdp) hlási stav zvlášť, aby si ho s rozšírením neprepisovali.
+        _write(_dir() / ('cdp.json' if body.get('source') == 'cdp' else 'extension.json'), state)
         p = _read(_dir() / 'probe.json')
         if p and body.get('probe_id') == p.get('id') and p['requested_at'] <= now <= p['deadline']:
             p['acknowledged_at'] = now
             _write(_dir() / 'probe.json', p)
     return True
+
+
+def cdp_active(now=None, max_age=30):
+    """Beží samostatný Bet365 automat (tools/bet365-cdp)? Vtedy automat v rozšírení stojí, aby stránky nečítali dvaja."""
+    now = time.time() if now is None else now
+    hb = _read(_dir() / 'cdp.json')
+    return bool(hb.get('runner', {}).get('active')) and now - _number(hb.get('received_at')) <= max_age
 
 
 def request_probe(now=None):
@@ -93,6 +101,7 @@ def report(now=None, state_path=Path('state.json')):
     now = time.time() if now is None else now
     with _LOCK:
         hb = _read(_dir() / 'extension.json')
+        cdp = _read(_dir() / 'cdp.json')
         p = _read(_dir() / 'probe.json')
     age = max(0, now-hb.get('received_at', 0)) if hb else None
     if p:
@@ -133,5 +142,6 @@ def report(now=None, state_path=Path('state.json')):
     b365plan = (_read(ext.ROOT / 'wanted.json').get('bet365') or {})
     b365plan = dict(total=b365plan.get('total'), diag=b365plan.get('diag')) if isinstance(b365plan, dict) else {}
     return dict(now=now, extension=hb, heartbeat_age=age, connected=age is not None and age <= 30,
+                cdp=cdp, cdp_connected=bool(cdp) and now - cdp.get('received_at', 0) <= 30,
                 probe=p, sources=sources, scanner_updated=state.get('updated'),
                 bet365=state.get('bet365_chrome', {}), bet365_plan=b365plan)
