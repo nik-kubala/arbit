@@ -186,6 +186,11 @@ HYBRID_CHROME_FAR_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_FAR_MAX_AG
 # 10. 11. používateľ: účty má všade a Tipsport smie ísť rovnako ako ostatné -> 10/min a 1 za sken zvýšené na 45/min a 5 za sken
 # (strop tempa v Chrome rozšírení ostáva 1 požiadavka/s na kartu tipsport.sk). Návrat: 10 a 1.
 HYBRID_TIPSPORT_PER_MIN = max(0, int(os.getenv("HYBRID_TIPSPORT_PER_MIN", "45")))
+# 10. 11.: doplňanie starých kurzov z PulseScore cez Chrome – server posiela zoznam zápasov so starým PS (podľa blízkosti k surebetu),
+# Chrome ich obnovuje prednostne (detail zápasu každých HYBRID_FILL_SEC). Fortuna max. HYBRID_FILL_FORTUNA zápasov, DOXXbet HYBRID_FILL_DOXX.
+HYBRID_FILL_FORTUNA = max(0, int(os.getenv("HYBRID_FILL_FORTUNA", "120")))
+HYBRID_FILL_DOXX = max(0, int(os.getenv("HYBRID_FILL_DOXX", "50")))
+HYBRID_FILL_SEC = max(10, int(os.getenv("HYBRID_FILL_SEC", "60")))
 HYBRID_TIPSPORT_PER_SCAN = max(1, int(os.getenv("HYBRID_TIPSPORT_PER_SCAN", "5")))
 # Tipsport: blízke zápasy každé kolo. far_every je záloha pre klientov bez časového plánovania.
 TIPSPORT_NEAR_HOURS = float(os.getenv("TIPSPORT_NEAR_HOURS", "24"))

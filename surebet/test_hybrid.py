@@ -230,6 +230,25 @@ class HybridTests(unittest.TestCase):
         self.assertEqual((bb["stale"], bb["stale_no_chrome"], bb["stale_age_med"]), (1, 1, 1000))   # 1 trh
         self.assertEqual(counts["by_book"]["FortunaSK"]["stale"], 0)
 
+    def test_fill_plan_lists_stale_ps_matches_by_closeness_and_caps(self):
+        def mk(i, age, book):
+            e = Event(f"ps-{i}", "soccer", "test", f"Home{i}", f"Away{i}", datetime.now(timezone.utc) + timedelta(hours=3 + i))
+            for o in ["home", "draw", "away"]:
+                e.add_quote("h2h", o, Quote(book, 3.0, None, self.now - age, ref=f"ref{i}", origin="pulsescore"))
+            return e
+        evs = [mk(1, 900, "FortunaSK"), mk(2, 900, "FortunaSK"), mk(3, 10, "FortunaSK"), mk(4, 900, "FortunaSK"),
+               mk(5, 600, "DOXXbet")]
+        near = {"Home1": -5.0, "Home2": 1.0, "Home4": -1.0, "Home5": 0.0}
+        priority = lambda e: near.get(e.home, -99)
+        with patch.multiple(config, HYBRID_FILL_FORTUNA=2, HYBRID_FILL_DOXX=5, HYBRID_FILL_SEC=45):
+            hybrid.apply(evs, now=self.now, priority=priority)
+        plan = hybrid.plan()
+        self.assertEqual(plan["fortuna_fill"], ["ref2", "ref4"])      # najbližšie k surebetu, strop 2, čerstvé (3) vynechané
+        self.assertEqual(plan["doxxbet_fill"], ["ref5"])
+        self.assertEqual(plan["fill_sec"], 45)
+        self.assertIn("ref3", plan["fortuna_fresh"])
+        self.assertEqual(hybrid.stats()["fill_fortuna"], 2)
+
     def test_nike_is_not_touched_by_hybrid(self):
         e = self.apply(self.ev("pulsescore", 1000, 5, book="NikeSK"))
         self.assertEqual([q.price for q in e.markets["h2h"]["home"]], [5])

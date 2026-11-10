@@ -18,7 +18,7 @@ from .markets import swapped_key
 _CACHE = {}
 _REQUESTED = {}
 _BUDGET = []
-_PLAN = {"enabled": False, "fortuna_fresh": [], "doxxbet_fresh": []}
+_PLAN = {"enabled": False, "fortuna_fresh": [], "doxxbet_fresh": [], "fortuna_fill": [], "doxxbet_fill": [], "fill_sec": 60}
 _STATS = {}
 BOOKS = {"FortunaSK", "TipsportCZ", "DOXXbet"}   # 10. 11.: DOXXbet je na PulseScore (doxxbet-sk)
 
@@ -134,6 +134,7 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
     counts = {"pulsescore": 0, "chrome": 0, "stale_fallback": 0, "closed": 0}
     by_book = {b: {"pulsescore": 0, "chrome": 0, "stale": 0, "stale_no_chrome": 0, "stale_ages": []} for b in BOOKS}
     fresh_fortuna, fresh_doxx, stale_tipsport = set(), set(), []
+    fill = {"FortunaSK": [], "DOXXbet": []}      # zápasy so starým PS: (blízkosť k surebetu, začiatok, ID pre Chrome)
     for ev in events:
         if ev.live:
             continue
@@ -149,6 +150,14 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
         dq = [q for q in ps if q.bookmaker == "DOXXbet"]
         if dq and all(age(q.updated, now) <= config.HYBRID_PS_MAX_AGE_SEC for q in dq):
             fresh_doxx.update(str(q.ref) for q in dq if q.ref)
+        for book, quotes in (("FortunaSK", fq), ("DOXXbet", dq)):
+            refs = {str(q.ref) for q in quotes if q.ref}
+            if len(refs) == 1 and any(age(q.updated, now) > config.HYBRID_PS_MAX_AGE_SEC for q in quotes):
+                try:
+                    near = priority(ev) if priority else 0.0
+                except Exception:  # noqa: BLE001 – priorita je len pomôcka
+                    near = 0.0
+                fill[book].append((near, ev.start.timestamp(), refs.pop()))
         tq = [q for q in ps if q.bookmaker == "TipsportCZ"]
         chrome_markets, chrome_stamp = _chrome_tipsport(ev, now) if tq else ({}, 0)
         if tq and any(age(q.updated, now) > config.HYBRID_PS_MAX_AGE_SEC for q in tq):
@@ -244,8 +253,13 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
     if dry:
         counts["tipsport_requested"] = requested
         return counts
-    _PLAN = {"enabled": True, "fortuna_fresh": sorted(fresh_fortuna), "doxxbet_fresh": sorted(fresh_doxx)}
-    _STATS = dict(counts, tipsport_requested=requested, tipsport_last_min=len(_BUDGET), at=now)
+    def pick(book, cap):      # najbližšie k surebetu prvé, potom najskôr začínajúce
+        return [ref for _, _, ref in sorted(fill[book], key=lambda x: (-x[0], x[1]))[:cap]]
+    _PLAN = {"enabled": True, "fortuna_fresh": sorted(fresh_fortuna), "doxxbet_fresh": sorted(fresh_doxx),
+             "fortuna_fill": pick("FortunaSK", config.HYBRID_FILL_FORTUNA),
+             "doxxbet_fill": pick("DOXXbet", config.HYBRID_FILL_DOXX), "fill_sec": config.HYBRID_FILL_SEC}
+    _STATS = dict(counts, tipsport_requested=requested, tipsport_last_min=len(_BUDGET), at=now,
+                  fill_fortuna=len(_PLAN["fortuna_fill"]), fill_doxx=len(_PLAN["doxxbet_fill"]))
     # Orezanie pomocných máp – bez neobmedzeného rastu pri bežiacom serveri.
     for key in list(_REQUESTED):
         if now - _REQUESTED[key] > 3600:
@@ -257,7 +271,7 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
 
 
 def plan():
-    return _PLAN if config.HYBRID_ENABLED else {"enabled": False, "fortuna_fresh": [], "doxxbet_fresh": []}
+    return _PLAN if config.HYBRID_ENABLED else {"enabled": False, "fortuna_fresh": [], "doxxbet_fresh": [], "fortuna_fill": [], "doxxbet_fill": [], "fill_sec": 60}
 
 
 def stats():

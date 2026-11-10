@@ -122,7 +122,7 @@
   let CFG = { collect: true, hours: 32, fortunaHours: 168, rps: 1, roundSec: 120 };
   let WANTED = [];        // ID zápasov, ku ktorým server chce detail (najbližšie prvé)
   let HOT = [];           // 9. 11.: zápasy blízko surebetu – detail každých ~6 s (DOXXbet ~10 s) mimo bežného kola
-  let HYBRID = { enabled: false, fresh: new Set(), at: 0 };
+  let HYBRID = { enabled: false, fresh: new Set(), fill: [], fillMs: 60000, at: 0 };
   // Hybrid: zápas s čerstvými kurzami z PulseScore (Fortuna, DOXXbet) Chrome nesťahuje. Niké nie je na PulseScore.
   const needsChrome = (id) => !((site === "fortuna" || site === "doxxbet") && HYBRID.enabled && Date.now() - HYBRID.at < 30000
     && HYBRID.fresh.has(String(id)));
@@ -133,7 +133,8 @@
     if (Array.isArray(e.data.__surebetHot)) HOT = e.data.__surebetHot.map(String);
     if (e.data.__surebetHybrid) HYBRID = { enabled: !!e.data.__surebetHybrid.enabled,
       fresh: new Set(((site === "doxxbet" ? e.data.__surebetHybrid.doxxbet_fresh : e.data.__surebetHybrid.fortuna_fresh) || []).map(String)),
-      at: Date.now() };
+      fill: ((site === "doxxbet" ? e.data.__surebetHybrid.doxxbet_fill : e.data.__surebetHybrid.fortuna_fill) || []).map(String),
+      fillMs: 1000 * Math.max(10, Number(e.data.__surebetHybrid.fill_sec) || 60), at: Date.now() };
   });
   // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
   // po 30 s, ostatné po 60 s), max. 60 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
@@ -339,6 +340,19 @@
       }, Math.min(3, K())); } catch (e) {}
     }
   }
+  // Hybrid (10. 11.): doplňanie starých kurzov z PulseScore. Server pošle zápasy, ktorých PS kurzy sú staré, zoradené podľa
+  // blízkosti k surebetu; ich detail sa obnovuje prednostne (každých fillMs). Tempo stráži spoločný pace aj strop stávkovky.
+  async function fillLoop() {
+    for (;;) {
+      await sleep(2000);
+      if (!CFG.collect || Date.now() < blockedUntil || !HYBRID.enabled || Date.now() - HYBRID.at > 30000
+          || !HYBRID.fill.length || !iAmLeader()) continue;
+      const todo = HYBRID.fill.filter((id) => needsChrome(id) && detailDue(id, HYBRID.fillMs)).slice(0, 20);
+      try { await pool(todo, (id) => {
+        if (detailDue(id, HYBRID.fillMs)) return fetchDetail(id, DETAIL[site]);
+      }, Math.min(3, K())); } catch (e) {}
+    }
+  }
   // Tipsport: žiadny zber, len overenie konkrétneho zápasu tesne pred odoslaním tipu (1 požiadavka)
   const verified = {};
   if (site === "tipsport") window.addEventListener("message", (e) => {
@@ -352,6 +366,7 @@
   if (site && ROUND[site]) (async () => {
     await sleep(8000);                                   // nech sa stránka najprv sama načíta
     hotLoop();
+    if (site === "fortuna" || site === "doxxbet") fillLoop();
     setInterval(() => { try { const l = JSON.parse(localStorage.getItem(LOCK) || "null"); if (l && l.id === tabId) localStorage.setItem(LOCK, JSON.stringify({ id: tabId, t: Date.now() })); } catch (e) {} }, 10000);
     for (;;) {
       if (CFG.collect && Date.now() >= blockedUntil && iAmLeader()) { try { await ROUND[site](); } catch (e) {} }

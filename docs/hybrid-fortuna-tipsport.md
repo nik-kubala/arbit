@@ -16,6 +16,13 @@ je vypnutý (`HYBRID_ENABLED=0`).** Aktualizácia vetvou `feature/hybrid-aktualn
 
 - **Tipsport tempo (10. 11., na pokyn používateľa – účty má všade):** `HYBRID_TIPSPORT_PER_MIN` 10 -> 45 a nový `HYBRID_TIPSPORT_PER_SCAN` (5 nových
   žiadostí za sken, bolo 1). Strop v Chrome ostáva ~1 požiadavka/s na kartu tipsport.sk, po 403/429 zber stojí 30 min. Návrat: 10 a 1.
+- **Doplňanie starých kurzov z PulseScore (10. 11., vetva `feature/hybrid-doplnanie`):** server pri Fortune a DOXXbete nájde zápasy, ktorých PS kurzy
+  sú staršie ako `HYBRID_PS_MAX_AGE_SEC`, zoradí ich podľa blízkosti k surebetu (`_closeness`, potom čas začiatku) a pošle rozšíreniu v pláne
+  (`fortuna_fill`, `doxxbet_fill`, max. `HYBRID_FILL_FORTUNA`=120 / `HYBRID_FILL_DOXX`=50, interval `HYBRID_FILL_SEC`=60). Karta spustí `fillLoop`
+  (každé 2 s, max. 20 detailov naraz, pace/strop stávkovky ostáva) a obnoví detail zápasu; hybrid potom staré PS trhy nahradí novším Chrome.
+  Plán platí 30 s (server ho posiela každých ~15 s). DOXXbet z Chrome má základ zápasov len na dnes a zajtra (GetOfferList TD/TM), vzdialenejšie
+  zápasy DOXXbetu tak Chrome nedoplní. Panel: karta Hybrid ukazuje počet doplňaných zápasov; diagnostika podľa stávkovky ukáže, či staré trhy ubúdajú.
+  Návrat: `HYBRID_FILL_FORTUNA=0`, `HYBRID_FILL_DOXX=0`.
 - **Hybrid v tieni (`HYBRID_SHADOW=1`, `surebet/hybrid_shadow.py`):** ostrý sken sa nemení (Fortuna/DOXXbet idú z Chrome, nič sa
   neposiela a Chrome plán sa nemení). Server navyše sťahuje `fortuna-sk` a `doxxbet-sk` z PulseScore (vlastné limity), ich udalosti
   ostrý sken nevidí a raz za `HYBRID_SHADOW_EVERY_SEC` (60 s) sa z rovnakých dát spočíta aj hybrid (`hybrid.apply(dry=True)`).
