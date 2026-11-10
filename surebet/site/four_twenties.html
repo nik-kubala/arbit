@@ -45,7 +45,7 @@ html{scroll-behavior:smooth}
 <div style="position:relative">
 <button type="button" data-lang-toggle aria-haspopup="listbox" aria-expanded="{{open}}" aria-label="Language" style="cursor:pointer;display:flex;align-items:center;gap:10px;background:transparent;color:#cfe0d5;border:1px solid #2a5239;padding:10px 14px;min-height:44px;font-size:13px;letter-spacing:.12em;font-weight:500;text-transform:uppercase">
 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2fe07a" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 3 2.8 15 0 18M12 3c-2.8 3-2.8 15 0 18"/></svg>
-<span>{{cur.label}}</span>
+<span>{{cur.name}}</span>
 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#2fe07a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
 </button>
 <div id="langmenu" role="listbox" aria-label="Language" style="display:{{menuDisplay}};position:absolute;left:0;top:calc(100% + 8px);min-width:210px;background:#0a110d;border:1px solid #2a5239;z-index:30;box-shadow:0 18px 40px rgba(0,0,0,.6)">
@@ -174,7 +174,7 @@ html{scroll-behavior:smooth}
 </div>
 <div style="display:flex;flex-wrap:wrap;gap:24px">
 <sc-for list="{{markets}}" as="m" hint-placeholder-count="7">
-<div style="flex:1 1 320px;min-width:0;background:#0a110d;border:1px solid #1f3a2a;padding:30px;box-sizing:border-box;display:flex;flex-direction:column;gap:14px">
+<div style="flex:1 1 320px;min-width:0;background:#0a110d;border:1px solid {{m.border}};padding:30px;box-sizing:border-box;display:flex;flex-direction:column;gap:14px">
 <div style="display:flex;flex-direction:column;gap:6px"><h3 style="margin:0;font-family:'Syne',sans-serif;font-weight:700;font-size:23px;color:#eef8f1">{{m.name}}</h3><span style="font-size:12px;letter-spacing:.2em;color:#2fe07a;text-transform:uppercase">{{m.count}}</span></div>
 <p style="margin:0;color:#9db0a3;font-size:15px;flex-grow:1">{{m.books}}</p>
 <a href="{{m.link}}" style="display:block;text-align:center;border:1px solid #2fe07a;color:#2fe07a;text-decoration:none;font-weight:500;font-size:13px;letter-spacing:.18em;text-transform:uppercase;padding:14px">{{t.contactBtn}}</a>
@@ -196,21 +196,14 @@ html{scroll-behavior:smooth}
 </div>
 </script>
 <script>
-const LANGS = [
-  { code: 'en', label: 'English' },
-  { code: 'de', label: 'Deutsch' },
-  { code: 'sk', label: 'Slovensky' },
-  { code: 'cs', label: 'Česky' }
-];
-
 const MARKETS = [
-  { name: 'UK & Ireland', channel: '[TELEGRAM LINK – UK & IE]', books: ['Bet365','William Hill','Ladbrokes','Paddy Power','Betfred','Sky Bet','Betfair Sportsbook','BetMGM','10Bet','Betway','Star Sports','NetBet','Unibet UK','Fitzdares','888sport','BoyleSports'] },
-  { name: 'US Sportsbooks', channel: '[TELEGRAM LINK – US]', books: ['DraftKings','Fanduel','BetMGM','BetRivers','Hard Rock Bet','BetPARX','Borgata'] },
-  { name: 'Australia & New Zealand', channel: '[TELEGRAM LINK – AU & NZ]', books: ['Unibet AU','Sportsbet AU','BetRight','TAB','Ladbrokes','BetDeluxe','Betr'] },
-  { name: 'Germany & Austria', channel: '[TELEGRAM LINK – DE & AT]', books: ['Betano','AdmiralBet','NEO.bet','Merkur Bets','Bet-at-home','Bwin','Winamax','Interwetten','Tipwin'] },
-  { name: 'Continental Europe', channel: '[TELEGRAM LINK – EUROPE]', books: ['Bwin','BetMGM (NL)','Tipsport','Chance','Mozzart','Winamax (ES)','Betano (CZ)','Fortuna (SK)','DOXXbet (SK)'] },
-  { name: 'France', channel: '[TELEGRAM LINK – FR]', books: ['Betclic','Unibet FR','Winamax','PMU'] },
-  { name: 'Italy', channel: '[TELEGRAM LINK – IT]', books: ['Sisal','Eplay24','Eurobet','Betpoint','Planetwin365'] }
+  { id: 'uk', lang: 'en', name: 'UK & Ireland', channel: '[TELEGRAM LINK – UK & IE]', books: ['Bet365','William Hill','Ladbrokes','Paddy Power','Betfred','Sky Bet','Betfair Sportsbook','BetMGM','10Bet','Betway','Star Sports','NetBet','Unibet UK','Fitzdares','888sport','BoyleSports'] },
+  { id: 'us', lang: 'en', name: 'US Sportsbooks', channel: '[TELEGRAM LINK – US]', books: ['DraftKings','Fanduel','BetMGM','BetRivers','Hard Rock Bet','BetPARX','Borgata'] },
+  { id: 'au', lang: 'en', name: 'Australia & New Zealand', channel: '[TELEGRAM LINK – AU & NZ]', books: ['Unibet AU','Sportsbet AU','BetRight','TAB','Ladbrokes','BetDeluxe','Betr'] },
+  { id: 'de', lang: 'de', name: 'Germany & Austria', channel: '[TELEGRAM LINK – DE & AT]', books: ['Betano','AdmiralBet','NEO.bet','Merkur Bets','Bet-at-home','Bwin','Winamax','Interwetten','Tipwin'] },
+  { id: 'eu', lang: 'en', name: 'Continental Europe', channel: '[TELEGRAM LINK – EUROPE]', books: ['Bwin','BetMGM (NL)','Tipsport','Chance','Mozzart','Winamax (ES)','Betano (CZ)','Fortuna (SK)','DOXXbet (SK)'] },
+  { id: 'fr', lang: 'fr', name: 'France', channel: '[TELEGRAM LINK – FR]', books: ['Betclic','Unibet FR','Winamax','PMU'] },
+  { id: 'it', lang: 'it', name: 'Italy', channel: '[TELEGRAM LINK – IT]', books: ['Sisal','Eplay24','Eurobet','Betpoint','Planetwin365'] }
 ];
 
 const T = {
@@ -292,94 +285,95 @@ const T = {
     contactBtn: 'Diesem Markt beitreten', mkCount: 'Buchmacher',
     footer: 'Nur ab 18. Glücksspiel kann süchtig machen. Alerts dienen der Information und sind weder Finanz- noch Wettberatung, ein Gewinn ist nicht garantiert. Setze nur, was du dir leisten kannst zu verlieren.'
   },
-  sk: {
-    marketLabel: 'JAZYK',
-    nav1: 'Ako to funguje', nav2: 'Funkcie', nav3: 'Členstvo', nav4: 'Otázky', navCta: 'Chcem prístup',
-    eyebrow: 'PRIVÁTNE SUREBET SIGNÁLY',
-    h1a: 'Kde sa kurzy ', h1b: 'rozchádzajú,', h1c: 'tam zarábame.',
-    lead: 'Náš scanner v reálnom čase porovnáva kurzy viacerých stávkoviek. Keď sa dajú obe strany zápasu staviť so zaručeným výnosom, pošle ti hotový tip s presnými vkladmi do Telegramu.',
-    cta1: 'Chcem prístup', cta2: 'Ako to funguje',
-    sampleLabel: 'UKÁŽKA TIPU · ILUSTRAČNÉ ČÍSLA', sampleTitle: 'Surebet nájdený', sampleMeta: 'Futbal · Tím A – Tím B',
-    bm1: 'Stávkovka 1', bm2: 'Stávkovka 2', winA: 'Víťaz: Tím A', winB: 'Víťaz: Tím B',
-    stake48: 'vklad 48 €', stake52: 'vklad 52 €', sampleTotal: 'Vklad spolu 100 € · minimálna výplata sa vypočíta pri každom tipe',
-    howLabel: 'AKO TO FUNGUJE', howTitle: 'Arbitráž v troch pokojných krokoch',
+  fr: {
+    marketLabel: 'LANGUE',
+    nav1: 'Fonctionnement', nav2: 'Fonctionnalités', nav3: 'Abonnement', nav4: 'FAQ', navCta: 'Demander l’accès',
+    eyebrow: 'SIGNAUX SUREBET PRIVÉS',
+    h1a: 'Là où les cotes ', h1b: 'divergent,', h1c: 'nous gagnons.',
+    lead: 'Notre scanner compare en temps réel les cotes de plusieurs bookmakers. Lorsque les deux issues d’un match peuvent être jouées avec un gain garanti, une alerte prête à l’emploi avec les mises exactes arrive dans votre Telegram.',
+    cta1: 'Demander l’accès', cta2: 'Fonctionnement',
+    sampleLabel: 'EXEMPLE D’ALERTE · CHIFFRES ILLUSTRATIFS', sampleTitle: 'Surebet trouvé', sampleMeta: 'Football · Équipe A – Équipe B',
+    bm1: 'Bookmaker 1', bm2: 'Bookmaker 2', winA: 'Victoire Équipe A', winB: 'Victoire Équipe B',
+    stake48: 'mise 48 €', stake52: 'mise 52 €', sampleTotal: 'Mise totale 100 € · gain minimum calculé pour chaque alerte',
+    howLabel: 'FONCTIONNEMENT', howTitle: 'L’arbitrage en trois étapes sereines',
     steps: [
-      { n: 'I', t: 'Sledujeme kurzy', d: 'Scanner neustále porovnáva rovnaké zápasy a trhy u viacerých stávkoviek.' },
-      { n: 'II', t: 'Filtrujeme šum', d: 'Tipy s nízkym ziskom, starými alebo podozrivými kurzami sa nepošlú, k tebe prídu len príležitosti, ktoré stoja za to.' },
-      { n: 'III', t: 'Dostaneš tip', d: 'Zápas, stávkovky, kurzy a vklady príde do Telegramu, vypočítané tak, aby vyšiel zisk pri oboch výsledkoch.' }
+      { n: 'I', t: 'Nous surveillons les cotes', d: 'Le scanner compare en continu les mêmes matchs et marchés chez plusieurs bookmakers.' },
+      { n: 'II', t: 'Nous filtrons le bruit', d: 'Les cotes à faible gain, périmées ou suspectes sont écartées : seules les opportunités qui valent la peine vous parviennent.' },
+      { n: 'III', t: 'Vous recevez l’alerte', d: 'Match, bookmakers, cotes et mises arrivent sur Telegram, calculés pour dégager un gain quelle que soit l’issue.' }
     ],
-    featLabel: 'FUNKCIE', featTitle: 'Menej klikania. Viac času na samotné stávky.',
+    featLabel: 'FONCTIONNALITÉS', featTitle: 'Moins de clics. Plus de temps pour les paris eux-mêmes.',
     feats: [
-      { t: 'Okamžité upozornenia v Telegrame', d: 'Každá príležitosť príde do telefónu hneď, ako ju scanner nájde.' },
-      { t: 'Kontrola čerstvosti kurzov', d: 'Pri každom kurze vidíš jeho vek a podozrivé rozdiely oproti ostrému trhu označíme varovaním.' },
-      { t: 'Vypočítané vklady', d: 'Rozdelenie sumy medzi obe strany, zaokrúhlené na celé eurá a so ziskom prepočítaným podľa reálnych vkladov.' },
-      { t: 'Viac športov a trhov', d: 'Futbal, tenis, hokej, volejbal, ale aj góly, handicapy a dvojtip.' },
-      { t: 'Odkazy priamo na zápas', d: 'Jedným ťuknutím sa dostaneš na konkrétny zápas u každej stávkovky.' },
-      { t: 'Neustále vylepšovanie', d: 'Scanner sa denne ladí, aby chodilo menej falošných tipov a viac skutočných príležitostí.' }
+      { t: 'Alertes Telegram instantanées', d: 'Chaque opportunité arrive sur votre téléphone dès que le scanner la trouve.' },
+      { t: 'Contrôle de la fraîcheur des cotes', d: 'Chaque cote affiche son ancienneté, et tout écart inhabituel par rapport au marché de référence est signalé.' },
+      { t: 'Mises calculées', d: 'Votre total est réparti entre les deux issues et arrondi à l’euro, le gain étant recalculé sur les mises réelles.' },
+      { t: 'Plusieurs sports et marchés', d: 'Football, tennis, hockey, volley, ainsi que totaux, handicaps et double chance.' },
+      { t: 'Liens directs vers le match', d: 'Un clic vous mène au match exact chez chaque bookmaker.' },
+      { t: 'Amélioration continue', d: 'Le scanner est ajusté chaque jour pour réduire les fausses alertes et repérer davantage de vraies opportunités.' }
     ],
-    priceLabel: 'ČLENSTVO', priceTitle: 'Jedno členstvo. Každý tip.', priceNote: 'Bez skrytých poplatkov. Zrušiť môžeš kedykoľvek.',
-    priceVal: '[TVOJA CENA] €', pricePer: '/ [OBDOBIE]',
-    perks: ['Všetky tipy v súkromnom Telegram kanáli', 'Vypočítané vklady a odkazy na zápasy', 'Všetky aktualizácie scannera v cene'],
-    faqLabel: 'ČASTÉ OTÁZKY', faqTitle: 'Skôr než začneš',
+    priceLabel: 'ABONNEMENT', priceTitle: 'Un abonnement. Toutes les alertes.', priceNote: 'Aucun frais caché. Résiliable à tout moment.',
+    priceVal: '[VOTRE PRIX] €', pricePer: '/ [PÉRIODE]',
+    perks: ['Toutes les alertes dans le canal Telegram privé', 'Mises calculées et liens directs vers les matchs', 'Toutes les mises à jour du scanner incluses'],
+    faqLabel: 'FAQ', faqTitle: 'Avant de commencer',
     faqs: [
-      { q: 'Je to bezrizikové?', a: 'Nie. Arbitráž funguje, len keď obe stávky uzatvoríš za zobrazené kurzy. Kurzy sa medzitým môžu zmeniť, stávkovka môže stávku odmietnuť a pravidlá trhu sa môžu líšiť, preto každý tip pred vložením skontroluj.' },
-      { q: 'Aký zisk môžem čakať?', a: 'Nesľubujeme konkrétny zárobok. Pri každom tipe vidíš vypočítaný zisk, ale výsledok závisí od tvojich vkladov, rýchlosti a limitov u stávkoviek.' },
-      { q: 'Môže mi stávkovka obmedziť účet?', a: 'Áno, niektoré stávkovky obmedzujú účty, ktoré stávkujú výhodne. Je to reálne riziko, ktoré treba poznať ešte pred začatím.' },
-      { q: 'Potrebujem skúsenosti?', a: 'Stačí Telegram a účty u stávkoviek uvedených v tipe. Vklady a postup sú v každej správe a základy ti vysvetlíme pri nástupe.' }
+      { q: 'Est-ce sans risque ?', a: 'Non. L’arbitrage ne fonctionne que si vous placez les deux paris aux cotes affichées. Les cotes peuvent changer entre-temps, un bookmaker peut refuser un pari et les règles des marchés peuvent différer : vérifiez chaque alerte avant de miser.' },
+      { q: 'Quel gain puis-je espérer ?', a: 'Nous ne promettons aucun gain précis. Chaque alerte indique le gain calculé, mais votre résultat dépend de vos mises, de votre rapidité et de vos limites chez les bookmakers.' },
+      { q: 'Un bookmaker peut-il limiter mon compte ?', a: 'Oui. Certains bookmakers limitent les comptes qui parient avec profit. C’est un risque réel à connaître avant de commencer.' },
+      { q: 'Faut-il de l’expérience ?', a: 'Il suffit d’avoir Telegram et des comptes chez les bookmakers indiqués dans l’alerte. Mises et étapes figurent dans chaque message, et nous vous expliquons les bases à votre arrivée.' }
     ],
-    contactTitle: 'Vyber si svoj trh', contactText: 'Každý trh má vlastný súkromný kanál, ktorý porovnáva len tamojšie stávkovky. Vyber si ten svoj a napíš nám o pozvánku.',
-    contactBtn: 'Pridať sa k tomuto trhu', mkCount: 'stávkoviek',
-    footer: 'Len pre osoby 18+. Hazardné hry môžu spôsobiť závislosť. Tipy sú informatívne, nie finančná ani stávková rada, zisk nie je zaručený. Stávkuj len toľko, koľko si môžeš dovoliť stratiť.'
+    contactTitle: 'Choisissez votre marché', contactText: 'Chaque marché a son propre canal privé qui compare uniquement les bookmakers qui y sont disponibles. Choisissez le vôtre et écrivez-nous pour recevoir une invitation.',
+    contactBtn: 'Rejoindre ce marché', mkCount: 'bookmakers',
+    footer: 'Réservé aux plus de 18 ans. Les jeux d’argent peuvent créer une dépendance. Les alertes sont informatives et ne constituent pas un conseil financier ni de pari ; aucun gain n’est garanti. Ne misez que ce que vous pouvez vous permettre de perdre.'
   },
-  cs: {
-    marketLabel: 'JAZYK',
-    nav1: 'Jak to funguje', nav2: 'Funkce', nav3: 'Členství', nav4: 'Dotazy', navCta: 'Chci přístup',
-    eyebrow: 'PRIVÁTNÍ SUREBET SIGNÁLY',
-    h1a: 'Kde se kurzy ', h1b: 'rozcházejí,', h1c: 'tam vyděláváme.',
-    lead: 'Náš scanner v reálném čase porovnává kurzy více sázkových kanceláří. Když lze obě strany zápasu vsadit se zaručeným výnosem, pošle ti hotový tip s přesnými vklady do Telegramu.',
-    cta1: 'Chci přístup', cta2: 'Jak to funguje',
-    sampleLabel: 'UKÁZKA TIPU · ILUSTRATIVNÍ ČÍSLA', sampleTitle: 'Surebet nalezen', sampleMeta: 'Fotbal · Tým A – Tým B',
-    bm1: 'Sázkovka 1', bm2: 'Sázkovka 2', winA: 'Vítěz: Tým A', winB: 'Vítěz: Tým B',
-    stake48: 'vklad 48 €', stake52: 'vklad 52 €', sampleTotal: 'Vklad celkem 100 € · minimální výplata se spočítá u každého tipu',
-    howLabel: 'JAK TO FUNGUJE', howTitle: 'Arbitráž ve třech klidných krocích',
+  it: {
+    marketLabel: 'LINGUA',
+    nav1: 'Come funziona', nav2: 'Funzionalità', nav3: 'Abbonamento', nav4: 'FAQ', navCta: 'Richiedi accesso',
+    eyebrow: 'SEGNALI SUREBET PRIVATI',
+    h1a: 'Dove le quote ', h1b: 'divergono,', h1c: 'noi guadagniamo.',
+    lead: 'Il nostro scanner confronta in tempo reale le quote di più bookmaker. Quando entrambi i lati di una partita si possono giocare con un guadagno garantito, ricevi su Telegram un avviso pronto con le puntate esatte.',
+    cta1: 'Richiedi accesso', cta2: 'Come funziona',
+    sampleLabel: 'AVVISO DI ESEMPIO · NUMERI ILLUSTRATIVI', sampleTitle: 'Surebet trovato', sampleMeta: 'Calcio · Squadra A – Squadra B',
+    bm1: 'Bookmaker 1', bm2: 'Bookmaker 2', winA: 'Vince Squadra A', winB: 'Vince Squadra B',
+    stake48: 'puntata 48 €', stake52: 'puntata 52 €', sampleTotal: 'Puntata totale 100 € · vincita minima calcolata per ogni avviso',
+    howLabel: 'COME FUNZIONA', howTitle: 'L’arbitraggio in tre passaggi',
     steps: [
-      { n: 'I', t: 'Sledujeme kurzy', d: 'Scanner průběžně porovnává stejné zápasy a trhy u více sázkových kanceláří.' },
-      { n: 'II', t: 'Filtrujeme šum', d: 'Tipy s nízkým ziskem, starými nebo podezřelými kurzy se neposílají, k tobě přijdou jen příležitosti, které stojí za to.' },
-      { n: 'III', t: 'Dostaneš tip', d: 'Zápas, sázkovky, kurzy a vklady přijdou do Telegramu, spočítané tak, aby vyšel zisk při obou výsledcích.' }
+      { n: 'I', t: 'Osserviamo le quote', d: 'Lo scanner confronta di continuo le stesse partite e gli stessi mercati su più bookmaker.' },
+      { n: 'II', t: 'Filtriamo il rumore', d: 'Le quote con poco margine, vecchie o sospette vengono scartate, così ti arrivano solo opportunità che valgono il tuo tempo.' },
+      { n: 'III', t: 'Ricevi l’avviso', d: 'Partita, bookmaker, quote e puntate arrivano su Telegram, calcolate per ottenere un guadagno qualunque sia l’esito.' }
     ],
-    featLabel: 'FUNKCE', featTitle: 'Méně klikání. Více času na samotné sázky.',
+    featLabel: 'FUNZIONALITÀ', featTitle: 'Meno clic. Più tempo per le scommesse.',
     feats: [
-      { t: 'Okamžitá upozornění v Telegramu', d: 'Každá příležitost přijde do telefonu hned, jak ji scanner najde.' },
-      { t: 'Kontrola čerstvosti kurzů', d: 'U každého kurzu vidíš jeho stáří a podezřelé rozdíly oproti ostrému trhu označíme varováním.' },
-      { t: 'Spočítané vklady', d: 'Rozdělení částky mezi obě strany, zaokrouhlené na celá eura a se ziskem přepočítaným podle reálných vkladů.' },
-      { t: 'Více sportů a trhů', d: 'Fotbal, tenis, hokej, volejbal i góly, handicapy a dvojitá šance.' },
-      { t: 'Odkazy přímo na zápas', d: 'Jedním klepnutím se dostaneš na konkrétní zápas u každé sázkové kanceláře.' },
-      { t: 'Neustálé vylepšování', d: 'Scanner se denně ladí, aby chodilo méně falešných tipů a více skutečných příležitostí.' }
+      { t: 'Avvisi Telegram istantanei', d: 'Ogni opportunità arriva sul telefono nel momento in cui lo scanner la trova.' },
+      { t: 'Controllo dell’aggiornamento delle quote', d: 'Di ogni quota vedi l’età e qualsiasi anomalia rispetto al mercato di riferimento viene segnalata.' },
+      { t: 'Puntate calcolate', d: 'Il totale viene diviso tra i due lati e arrotondato all’euro, con il guadagno ricalcolato sulle puntate reali.' },
+      { t: 'Più sport e mercati', d: 'Calcio, tennis, hockey, pallavolo, oltre a under/over, handicap e doppia chance.' },
+      { t: 'Link diretti alla partita', d: 'Un tocco ti porta alla partita esatta presso ogni bookmaker.' },
+      { t: 'In continuo miglioramento', d: 'Lo scanner viene perfezionato ogni giorno per ridurre i falsi avvisi e trovare più opportunità reali.' }
     ],
-    priceLabel: 'ČLENSTVÍ', priceTitle: 'Jedno členství. Každý tip.', priceNote: 'Žádné skryté poplatky. Zrušit můžeš kdykoli.',
-    priceVal: '[TVOJE CENA] €', pricePer: '/ [OBDOBÍ]',
-    perks: ['Všechny tipy v soukromém Telegram kanálu', 'Spočítané vklady a odkazy na zápasy', 'Všechny aktualizace scanneru v ceně'],
-    faqLabel: 'ČASTÉ DOTAZY', faqTitle: 'Než začneš',
+    priceLabel: 'ABBONAMENTO', priceTitle: 'Un abbonamento. Ogni avviso.', priceNote: 'Nessun costo nascosto. Disdici quando vuoi.',
+    priceVal: '[IL TUO PREZZO] €', pricePer: '/ [PERIODO]',
+    perks: ['Tutti gli avvisi nel canale Telegram privato', 'Puntate calcolate e link diretti alle partite', 'Tutti gli aggiornamenti dello scanner inclusi'],
+    faqLabel: 'FAQ', faqTitle: 'Prima di iniziare',
     faqs: [
-      { q: 'Je to bez rizika?', a: 'Ne. Arbitráž funguje, jen když obě sázky uzavřeš za zobrazené kurzy. Kurzy se mezitím mohou změnit, sázková kancelář může sázku odmítnout a pravidla trhu se mohou lišit, proto každý tip před vložením zkontroluj.' },
-      { q: 'Jaký zisk mohu čekat?', a: 'Neslibujeme konkrétní výdělek. U každého tipu vidíš spočítaný zisk, ale výsledek závisí na tvých vkladech, rychlosti a limitech u sázkových kanceláří.' },
-      { q: 'Může mi sázková kancelář omezit účet?', a: 'Ano, některé kanceláře omezují účty, které sázejí výhodně. Je to reálné riziko, které je třeba znát ještě před začátkem.' },
-      { q: 'Potřebuji zkušenosti?', a: 'Stačí Telegram a účty u sázkových kanceláří uvedených v tipu. Vklady a postup jsou v každé zprávě a základy ti vysvětlíme při nástupu.' }
+      { q: 'È privo di rischi?', a: 'No. L’arbitraggio funziona solo se piazzi entrambe le scommesse alle quote indicate. Nel frattempo le quote possono cambiare, un bookmaker può rifiutare una giocata e le regole dei mercati possono differire: controlla ogni avviso prima di puntare.' },
+      { q: 'Che guadagno posso aspettarmi?', a: 'Non promettiamo alcun guadagno specifico. Ogni avviso mostra il guadagno calcolato, ma il risultato dipende dalle tue puntate, dalla tua rapidità e dai limiti presso i bookmaker.' },
+      { q: 'Un bookmaker può limitare il mio conto?', a: 'Sì. Alcuni bookmaker limitano i conti che scommettono con profitto. È un rischio concreto da conoscere prima di iniziare.' },
+      { q: 'Serve esperienza?', a: 'Bastano Telegram e un conto presso i bookmaker indicati nell’avviso. Puntate e passaggi sono in ogni messaggio e ti spieghiamo le basi quando entri.' }
     ],
-    contactTitle: 'Vyber si svůj trh', contactText: 'Každý trh má vlastní soukromý kanál, který porovnává jen tamní sázkové kanceláře. Vyber si ten svůj a napiš nám o pozvánku.',
-    contactBtn: 'Připojit se k tomuto trhu', mkCount: 'sázkových kanceláří',
-    footer: 'Pouze pro osoby 18+. Hazardní hry mohou způsobit závislost. Tipy jsou informativní, nejsou finanční ani sázkovou radou, zisk není zaručen. Sázej jen tolik, kolik si můžeš dovolit prohrát.'
+    contactTitle: 'Scegli il tuo mercato', contactText: 'Ogni mercato ha un proprio canale privato che confronta solo i bookmaker disponibili lì. Scegli il tuo e scrivici per ricevere un invito.',
+    contactBtn: 'Unisciti a questo mercato', mkCount: 'bookmaker',
+    footer: 'Solo per maggiorenni (18+). Il gioco d’azzardo può creare dipendenza. Gli avvisi sono informativi e non costituiscono consulenza finanziaria o di scommessa; il guadagno non è garantito. Punta solo ciò che puoi permetterti di perdere.'
   }
 };
 
 
-var KEY = 'ft_lang';
-function pickLang() {
-  try { var s = localStorage.getItem(KEY); if (s && T[s]) return s; } catch (e) {}
+var KEY = 'ft_market';
+function byId(id) { return MARKETS.filter(function (m) { return m.id === id; })[0]; }
+function pickMarket() {
+  try { var s = localStorage.getItem(KEY); if (s && byId(s)) return s; } catch (e) {}
   var n = (navigator.language || 'en').slice(0, 2).toLowerCase();
-  return T[n] ? n : (n === 'cz' ? 'cs' : 'en');
+  return n === 'de' ? 'de' : n === 'fr' ? 'fr' : n === 'it' ? 'it' : 'uk';
 }
-var lang = pickLang();
+var market = pickMarket();
 var menuOpen = false;
 function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function get(p, ctx) { return p.trim().split('.').reduce(function (o, k) { return o == null ? undefined : o[k]; }, ctx); }
@@ -391,23 +385,27 @@ function expand(str, ctx) {
 }
 var tpl = document.getElementById('tpl').textContent;
 function render() {
-  var t = T[lang];
-  var langs = LANGS.map(function (l) {
-    var on = l.code === lang;
-    return { code: l.code, label: l.label, on: on, mark: on ? '\u2713' : '',
+  var cur = byId(market), t = T[cur.lang];
+  var langs = MARKETS.map(function (m) {
+    var on = m.id === market;
+    return { code: m.id, label: m.name, on: on, mark: on ? '\u2713' : '',
       style: 'cursor:pointer;display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;background:' + (on ? '#0f2418' : 'transparent') + ';color:' + (on ? '#eef8f1' : '#cfe0d5') + ';border:0;border-bottom:1px solid #17261d;padding:12px 16px;min-height:44px;font-size:15px;font-weight:' + (on ? '600' : '400') };
   });
-  var markets = MARKETS.map(function (m) { return { name: m.name, count: m.books.length + ' ' + t.mkCount, books: m.books.join(' \u00b7 '), link: m.channel }; });
-  document.documentElement.lang = lang;
-  document.getElementById('app').innerHTML = expand(tpl, { t: t, langs: langs, markets: markets, cur: LANGS.filter(function (l) { return l.code === lang; })[0], open: menuOpen ? 'true' : 'false', menuDisplay: menuOpen ? 'block' : 'none' });
+  var markets = MARKETS.map(function (m) {
+    var on = m.id === market;
+    return { name: m.name, count: m.books.length + ' ' + t.mkCount, books: m.books.join(' \u00b7 '), link: m.channel,
+      border: on ? '#2fe07a' : '#1f3a2a' };
+  });
+  document.documentElement.lang = cur.lang;
+  document.getElementById('app').innerHTML = expand(tpl, { t: t, langs: langs, markets: markets, cur: cur, open: menuOpen ? 'true' : 'false', menuDisplay: menuOpen ? 'block' : 'none' });
 }
 document.addEventListener('click', function (e) {
   var t = e.target.closest ? e.target : null;
   var opt = t && t.closest('[data-lang]');
   var tog = t && t.closest('[data-lang-toggle]');
   if (opt) {
-    lang = opt.getAttribute('data-lang');
-    try { localStorage.setItem(KEY, lang); } catch (err) {}
+    market = opt.getAttribute('data-lang');
+    try { localStorage.setItem(KEY, market); } catch (err) {}
     menuOpen = false; render(); return;
   }
   if (tog) {
