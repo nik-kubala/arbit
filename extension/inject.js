@@ -196,10 +196,11 @@
   // Po zablokovaní (403/429) sa strop pre túto kartu zníži na 75 % (na žiadosť používateľa).
   // 8. 11. 22:46 DOXXbet blokoval (403) už pri ~1,9 požiadavky/s -> strop 1,2/s
   let doxxCap = 1.2, siteCap = 10;
-  // Tipsport (10. 11., používateľ: "rob aj viac, po zablokovaní pôjdeme nižšie po 30 min pauze"): strop 5/s, po 403/429 ×0.75
+  // Tipsport (10. 11., používateľ: "rob aj viac, po zablokovaní pôjdeme nižšie po 30 min pauze"): strop 2/s (pôvodne 5/s), po 403/429 ×0.75
   // (min. 1/s) a uložené v localStorage, aby ho reload karty nevrátil na pôvodnú hodnotu.
-  const TCAP_KEY = "__surebet_tipsport_cap";
-  let tipsportCap = 5; try { tipsportCap = Number(localStorage.getItem(TCAP_KEY)) || 5; } catch (e) {}
+  // 10. 11. 16:18: pri 5/s aj 3,75/s Tipsport vrátil 429 (dva bloky) -> predvolene 2/s (nový kľúč, uložený starší strop sa ignoruje).
+  const TCAP_KEY = "__surebet_tipsport_cap2";
+  let tipsportCap = 2; try { tipsportCap = Number(localStorage.getItem(TCAP_KEY)) || 2; } catch (e) {}
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
     const rate = site === "tipsport" ? tipsportCap   // Tipsport: vlastný strop, nezávisle od rps (len cielené obnovy)

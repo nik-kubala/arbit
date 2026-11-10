@@ -185,7 +185,7 @@ HYBRID_CHROME_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_MAX_AGE_SEC", 
 HYBRID_CHROME_FAR_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_FAR_MAX_AGE_SEC", "360")))
 # 10. 11. používateľ: účty má všade a Tipsport smie ísť rovnako ako ostatné -> 10/min a 1 za sken zvýšené na 45/min a 5 za sken
 # (strop tempa v Chrome rozšírení ostáva 1 požiadavka/s na kartu tipsport.sk). Návrat: 10 a 1.
-HYBRID_TIPSPORT_PER_MIN = max(0, int(os.getenv("HYBRID_TIPSPORT_PER_MIN", "120")))
+HYBRID_TIPSPORT_PER_MIN = max(0, int(os.getenv("HYBRID_TIPSPORT_PER_MIN", "60")))
 # 10. 11.: doplňanie starých kurzov z PulseScore cez Chrome – server posiela zoznam zápasov so starým PS (podľa blízkosti k surebetu),
 # Chrome ich obnovuje prednostne (detail zápasu každých HYBRID_FILL_SEC). Fortuna max. HYBRID_FILL_FORTUNA zápasov, DOXXbet HYBRID_FILL_DOXX.
 HYBRID_FILL_FORTUNA = max(0, int(os.getenv("HYBRID_FILL_FORTUNA", "120")))
