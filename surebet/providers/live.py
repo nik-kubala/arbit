@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 import requests
 
-from . import RateLimiter
+from . import PulseScorePause, RateLimiter
 from ..models import Event, Quote
 from .pulsescore import DC, OUTCOME, _parse_time, tipsport_link
 
@@ -48,6 +48,7 @@ class _Http:
         for attempt in range(3):
             if attempt:
                 time.sleep(1.5 * attempt)
+            PulseScorePause.wait()
             RateLimiter.wait(self.key)
             try:
                 r = self.session.get(url, params=params, timeout=20)
@@ -55,6 +56,8 @@ class _Http:
                 log.warning("Live %s: %s", url, e)
                 return None
             if r.status_code == 429:
+                if PulseScorePause.note(r):
+                    return None
                 continue
             if r.status_code != 200:
                 log.warning("Live %s: %s %s", url, r.status_code, r.text[:150])

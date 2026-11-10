@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 import requests
 
 from ..markets import ah_key, totals_key
-from . import RateLimiter, fast_json
+from . import PulseScorePause, RateLimiter, fast_json
 from .. import config
 from ..models import Event, Quote
 
@@ -79,6 +79,7 @@ class PulseScoreTipsport:
         for attempt in range(4):
             if attempt:
                 time.sleep(2.5 * attempt)
+            PulseScorePause.wait()            # kľúč pozastavený -> nič neposielať (inak sa pauza predlžuje)
             RateLimiter.wait("tipsport", 1.05 / config.PULSESCORE_RPS)   # max 1 request/s na stávkovku (spoločné s live)
             try:
                 r = self.session.get(BASE + path, params=params, timeout=60)
@@ -86,6 +87,8 @@ class PulseScoreTipsport:
                 log.warning("PulseScore %s: %s", path, e)
                 return None
             if r.status_code == 429:
+                if PulseScorePause.note(r):
+                    return None               # kľúč pozastavený: vzdať, zdroj ponechá posledné známe zápasy
                 continue
             if r.status_code != 200:
                 log.warning("PulseScore %s: %s %s", path, r.status_code, r.text[:200])
@@ -378,6 +381,7 @@ class PulseScoreBook:
         for attempt in range(4):
             if attempt:
                 time.sleep(2.5 * attempt)
+            PulseScorePause.wait()
             RateLimiter.wait(self.book, RATE.get(self.book, 1.05) / config.PULSESCORE_RPS)
             try:
                 r = self.session.get(f"https://api.pulsescore.net/api/{self.book}{path}", params=params, timeout=90)
@@ -385,6 +389,9 @@ class PulseScoreBook:
                 log.warning("%s %s: %s", self.name, path, e)
                 return None
             if r.status_code == 429:
+                self._last_status = 429
+                if PulseScorePause.note(r):
+                    return None
                 continue
             self._last_status = r.status_code
             if r.status_code != 200:

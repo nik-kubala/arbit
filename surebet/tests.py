@@ -1269,6 +1269,39 @@ def run():
         assert "reply_markup" not in _posts29[0][1]
     finally:
         _rq29.post = _orig_post
+    # 11. 11.: PulseScore pozastavil celý kľúč (429 + retryAfterSec) – žiadny zdroj nesmie posielať ďalej (inak sa pauza predlžuje)
+    from .providers import PulseScorePause as _PSP
+    from .providers.pulsescore import PulseScoreBook as _PSB
+    class _R429:
+        status_code = 429; ok = False; headers = {}
+        text = '{"statusCode":429,"message":"Rate limit exceeded repeatedly: this key is paused for 48s.","retryAfterSec":48}'
+        def json(self): return {"statusCode": 429, "retryAfterSec": 48}
+    class _R429plain(_R429):
+        text = "{}"
+        def json(self): return {}
+    _oldp = (_PSP.until, _PSP.hits)
+    try:
+        _PSP.until = 0
+        _t0 = time.time()
+        assert 48 < _PSP.note(_R429()) <= 50 and _PSP.until > _t0 + 48 and _PSP.hits >= 1
+        _PSP.until = 0
+        assert _PSP.note(_R429plain()) == 0 and _PSP.until == 0     # obyčajné 429 bez údaja: bežný backoff
+        _bk = _PSB("x", "chance", ["soccer"])
+        _sent = []
+        _bk.session.get = lambda *a, **k: (_sent.append(1) or _R429())
+        import surebet.providers.pulsescore as _psm
+        _oldw = _psm.PulseScorePause.wait
+        _psm.PulseScorePause.wait = classmethod(lambda cls: None)    # test nečaká naozaj
+        _oldrl = _psm.RateLimiter.wait
+        _psm.RateLimiter.wait = classmethod(lambda cls, *a, **k: None)
+        try:
+            assert _bk._get("/soccer/events", page=1) is None and len(_sent) == 1, _sent   # 1 pokus, nie 4
+            assert _bk._last_status == 429 and _PSP.until > time.time() + 40
+        finally:
+            _psm.PulseScorePause.wait = _oldw
+            _psm.RateLimiter.wait = _oldrl
+    finally:
+        _PSP.until, _PSP.hits = _oldp
     print("Všetky testy prešli ✅")
 
 

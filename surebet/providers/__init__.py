@@ -91,6 +91,52 @@ class RateLimiter:
             cls._last[key] = max(cls._last.get(key, 0), time.time() + sec)
 
 
+class PulseScorePause:
+    """11. 11. 2026: PulseScore po opakovanom prekročení limitu POZASTAVÍ CELÝ KĽÚČ (všetky stávkovky) na ~50 s:
+    429 „Rate limit exceeded repeatedly: this key is paused for 48s“, v tele retryAfterSec. Každý zdroj (Tipsport,
+    Orbit, Chance, Bet365, live) sa však pokúšal ďalej každé 2–6 s a pauza sa tým stále predlžovala – kľúč bol
+    zablokovaný natrvalo (0 zápasov zo všetkých stávkoviek). Teraz: po takom 429 nikto nič neposiela až do konca pauzy."""
+    until = 0.0
+    hits = 0                              # koľkokrát bol kľúč pozastavený (diagnostika)
+    _logged_until = 0.0
+    _guard = threading.Lock()
+
+    @classmethod
+    def wait(cls) -> None:
+        delay = cls.until - time.time()
+        if delay > 0:
+            time.sleep(delay)
+
+    @classmethod
+    def note(cls, resp) -> float:
+        """Spracuje odpoveď 429. Ak PulseScore hlási pozastavenie kľúča (retryAfterSec / Retry-After), nastaví spoločnú
+        pauzu pre všetky zdroje a vráti jej dĺžku v s; obyčajné 429 bez údaja vráti 0 (rieši ho bežný backoff)."""
+        sec = 0.0
+        try:
+            body = resp.json()
+            sec = float((body or {}).get("retryAfterSec") or 0) if isinstance(body, dict) else 0.0
+        except Exception:  # noqa: BLE001 – telo nemusí byť JSON
+            pass
+        if not sec:
+            try:
+                sec = float((getattr(resp, "headers", None) or {}).get("Retry-After") or 0)
+            except (TypeError, ValueError):
+                sec = 0.0
+        if sec <= 0:
+            return 0.0
+        sec = min(sec, 300.0) + 1.0
+        with cls._guard:
+            new_until = time.time() + sec
+            if new_until > cls.until:
+                cls.until = new_until
+            if cls.until - cls._logged_until > 5:
+                cls.hits += 1
+                cls._logged_until = cls.until
+                logging.getLogger("surebet.pulsescore").warning(
+                    "PulseScore pozastavil kľúč na %.0f s (prekročený limit) – všetky zdroje PulseScore čakajú", sec)
+        return sec
+
+
 try:                                    # orjson je 3–5× rýchlejší – veľké odpovede (Bet365 ligy 8–15 MB)
     import orjson as _orjson
 

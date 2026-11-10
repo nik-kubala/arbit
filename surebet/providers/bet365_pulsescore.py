@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 from ..markets import ah_key, totals_key
-from . import RateLimiter, fast_json
+from . import PulseScorePause, RateLimiter, fast_json
 from .. import config
 from ..models import Event, Quote
 
@@ -142,6 +142,7 @@ class _Base:
         for attempt in range(4):
             if attempt:
                 time.sleep(2.5 * attempt)
+            PulseScorePause.wait()            # 11. 11.: celý kľúč pozastavený -> nič neposielať
             with RateLimiter.exclusive("bet365"):   # 9. 11.: requesty sa neprekrývajú (súbežné = 429)
                 RateLimiter.wait("bet365", max(1.05 / config.PULSESCORE_RPS,     # max 1 request/s na stávkovku
                                                getattr(config, "BET365_MIN_GAP_SEC", 0)))
@@ -162,6 +163,9 @@ class _Base:
                     del _Base.calls[:2000]
             if r.status_code == 429:      # limit – počkaj a skús znova
                 _Base.n429 += 1
+                if PulseScorePause.note(r):
+                    _Base.streak429 += 1
+                    return None               # kľúč pozastavený pre všetky stávkovky – vzdať, neopakovať
                 _Base.streak429 += 1
                 hdrs = getattr(r, "headers", None) or {}
                 pause = _pause_after_429(_Base.streak429, hdrs.get("Retry-After"), attempt)
