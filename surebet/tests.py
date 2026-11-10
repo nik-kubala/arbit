@@ -609,10 +609,11 @@ def run():
     class _P1:
         name = "x"
         def fetch(self): return [eu]
-    sb0 = find_surebets([eu], 100, 0, 30)[0]
-    k = _mm._stable_ekey(eu) or f"soccer|Edit|Fail|{_te.isoformat()}"
     import time as _tt
     from . import config as _cfg
+    # zisk sa počíta pre zaokrúhlené vklady (10. 11. fix/zisk-po-zaokruhleni) – základ musí byť rovnaký ako pri skene
+    sb0 = find_surebets([eu], 100, 0, 30, round_to=_cfg.STAKE_ROUND)[0]
+    k = _mm._stable_ekey(eu) or f"soccer|Edit|Fail|{_te.isoformat()}"
     sent = {k: {"profit": sb0.profit_pct - (_cfg.RESEND_DELTA + _cfg.RESEND_BIG) / 2, "at": _tt.time(), "first_at": _tt.time(), "mid": 5,
                 "start": _te.timestamp()}}
     n = _N()
@@ -646,9 +647,11 @@ def run():
     ce.add_quote("totals_2.5", "under", Quote("Melbet", 2.05, updated=_tl.time()))
     ce.add_quote("totals_2.5", "under", Quote("Bet365", 1.80, updated=_tl.time()))
     me = Event("me", "soccer", "L", "Main FC", "Classic United", _t3)
-    me.add_quote("h2h", "home", Quote("Bet365", 2.15, updated=_tl.time()))
-    me.add_quote("h2h", "away", Quote("TipsportCZ", 2.05))
-    me.add_quote("h2h", "away", Quote("Thunderpick", 2.40, updated=_tl.time()))   # krypto nesmie zakryť Tipsport
+    # futbal len ako 1 / X / 2 (dvojcestný h2h už nie je surebet), zisk ~5 %
+    me.add_quote("h2h", "home", Quote("Bet365", 3.15, updated=_tl.time()))
+    me.add_quote("h2h", "draw", Quote("Bet365", 3.15, updated=_tl.time()))
+    me.add_quote("h2h", "away", Quote("TipsportCZ", 3.15))
+    me.add_quote("h2h", "away", Quote("Thunderpick", 3.40, updated=_tl.time()))   # krypto nesmie zakryť Tipsport
     class _P3:
         name = "x"
         def fetch(self): return [ce, me]
@@ -803,8 +806,9 @@ def run():
     # Bez horného stropu: 40 % surebet sa nájde (predtým MAX_PROFIT 30 % ho zahodil)
     from . import config as _c10
     big = Event("big", "soccer", "L", "Big FC", "Forty Pct", datetime.now(timezone.utc) + timedelta(hours=2))
-    big.add_quote("h2h", "home", Quote("Bet365", 2.8)); big.add_quote("h2h", "away", Quote("TipsportCZ", 2.8))
-    assert find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct == 40.0 and _c10.MAX_PROFIT == float("inf")
+    for _o10, _b10 in (("home", "Bet365"), ("draw", "Bet365"), ("away", "TipsportCZ")):   # futbal len 1 / X / 2
+        big.add_quote("h2h", _o10, Quote(_b10, 4.2))
+    assert round(find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct, 2) == 40.0 and _c10.MAX_PROFIT == float("inf")
     import json as _j10
     _j10.loads(_j10.dumps({"max_profit": None}))
     # Bet365 mierne nad Pinnaclom (+7 %) -> tip ide s ⚠️ (používateľ overil, že kurz býva reálny); +13 % -> neposlať
