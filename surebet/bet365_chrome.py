@@ -46,6 +46,16 @@ def tennis_route(url):
         return None
 
 
+def unavailable_marker(data, url):
+    """Stránka zápasu hlási „už nie je k dispozícii“ (Bet365 zápas neponúka). Vracia čistý záznam alebo None."""
+    tennis = tennis_route(url)
+    event_id = tennis[1] if tennis else route_id(url)
+    if event_id and isinstance(data, dict) and data.get("schema") == "bet365-unavailable-v1" \
+            and data.get("event_id") == event_id:
+        return {"schema": "bet365-unavailable-v1", "event_id": event_id}
+    return None
+
+
 def stamp(value, now):
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return 0
@@ -470,11 +480,14 @@ def fresh_capture(event_id, since, now=None):
     """Trhy z detailu zachyteného PO `since`: ({trh: {výsledok: kurz}}, čas, údaje hlavičky) alebo None."""
     from .providers import extension as ext
     now = time.time() if now is None else now
-    out, newest, head = {}, 0, None
+    out, newest, head, gone = {}, 0, None, 0
     for cap in ext._load("bet365", 120):
         if not isinstance(cap, dict) or (tennis_route(cap.get("url")) or (None, route_id(cap.get("url"))))[1] != str(event_id):
             continue
         ts = stamp(cap.get("ts"), now)
+        if ts and ts >= since and unavailable_marker(cap.get("data"), cap.get("url")):
+            gone = max(gone, ts)
+            continue
         data = validate(cap.get("data"), cap.get("url"), now)
         if not data or not ts or ts < since:
             continue
@@ -483,4 +496,6 @@ def fresh_capture(event_id, since, now=None):
             if row["observed_at"] >= since - 120:       # cena sa nemusela zmeniť – rozhoduje čas snímky stránky
                 out[row["key"]] = dict(row["outcomes"])
         newest = max(newest, ts)
+    if gone and gone >= newest:
+        return "unavailable"          # Bet365 zápas neponúka (stránka nie je k dispozícii)
     return (out, newest, head) if head else None

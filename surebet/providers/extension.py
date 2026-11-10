@@ -44,8 +44,8 @@ _SKIP_Q = re.compile(r"([?&](ts|_|nocache|t)=[^&]*)")
 
 
 def book_of(url: str) -> str | None:
-    from ..bet365_chrome import list_id, route_id
-    if route_id(url) or list_id(url):
+    from ..bet365_chrome import list_id, route_id, tennis_route
+    if route_id(url) or list_id(url) or tennis_route(url):     # tenisový detail (overenie tipu) – predtým sa zahadzoval
         return "bet365"
     return next((b for b, rx in URL_RULES.items() if rx.search(url or "")), None)
 
@@ -192,7 +192,9 @@ def save_capture(item: dict) -> bool:
         from ..bet365_chrome import list_fragment, list_parts, validate, validate_list
         from urllib.parse import urlsplit, urlunsplit
         listed = list_parts(url)
-        data = validate_list(data, url, received_at) if listed else validate(data, url, received_at)
+        from ..bet365_chrome import unavailable_marker
+        gone = None if listed else unavailable_marker(data, url)
+        data = gone or (validate_list(data, url, received_at) if listed else validate(data, url, received_at))
         if data is None or (listed and not data["rows"]):
             return False
         parts = urlsplit(url)

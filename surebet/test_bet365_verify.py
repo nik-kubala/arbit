@@ -122,6 +122,20 @@ class TennisVerifyTest(VerifyTest):
         self.assertEqual(st, "ok")
         self.assertEqual(next(l.price for l in out.legs if l.bookmaker == "Bet365"), 3.25)
 
+    def test_unavailable_page_rejects(self):
+        """Taka Yua – Lomakin 10. 11.: Bet365 zápas neponúka („stránka už nie je k dispozícii“) -> tip sa nepošle."""
+        sb = self.tsb()
+        self.assertEqual(main._bet365_web_check(sb)[0], "wait")
+        url = self.TLINK.replace("?affiliate=x", "")
+        self.assertTrue(ext.save_capture({"url": url, "captured_at": time.time(), "data": {"schema": "bet365-unavailable-v1", "event_id": FI}}))
+        ext._PARSED.clear()
+        self.assertEqual(main._bet365_web_check(sb)[0], "reject")
+
+    def test_tennis_capture_is_saved(self):
+        data = {"schema": "bet365-dom-v1", "sport": "tennis", "event_id": FI, "home": "A B", "away": "C D", "date_label": "11 nov 16:00",
+                "markets": [{"key": "h2h", "outcomes": {"home": 2.0, "away": 1.8}, "observed_at": time.time()}]}
+        self.assertTrue(ext.save_capture({"url": self.TLINK.replace("?affiliate=x", ""), "captured_at": time.time(), "data": data}))
+
     def test_request_then_verified_or_rejected(self):
         pass
 
