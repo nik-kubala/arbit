@@ -69,7 +69,18 @@
       this.s.pauseUntil=this.now()+300;this.s.reason=reason+'; skúsim znova o 5 min (pokus '+this.s.pauses+'/6)';
       await this.save();return this.status();
     }
-    async stop(reason='Zastavené používateľom'){this.s.active=false;this.s.reason=reason;await this.save();return this.status();}
+    // manual=true: zastavené človekom, blokáciou alebo chybou -> automat sa sám nespustí. Po zatvorení karty / štarte rozšírenia áno.
+    async stop(reason='Zastavené používateľom',manual=true){this.s.active=false;this.s.reason=reason;this.s.manual=manual;await this.save();return this.status();}
+    // 10. 11.: bez klikania – keď je otvorená karta Bet365, zber zapnutý a plán čerstvý, automat sa spustí sám (raz za 15 s skúsi).
+    async auto(){
+      if(this.s.manual||this.now()-(this.lastAuto||0)<15)return;this.lastAuto=this.now();
+      const {collect=true}=await this.api.storage.local.get('collect');
+      if(!collect||!fresh(this.getPlan(),this.now()))return;
+      let ok=false;
+      if(Number.isInteger(this.s.tabId)){try{const t=await this.api.tabs.get(this.s.tabId);ok=/^https:\/\/(?:www\.)?(?:365365104\.com|bet365\.com)\//.test(t.url||'');if(ok)this.s.url=t.url;}catch(_){}}
+      if(!ok&&!(await this.adopt()))return;
+      try{await this.start();}catch(_){}
+    }
     // 10. 11.: zatvorená karta automatu -> prevziať inú otvorenú kartu Bet365 (používateľ ju otvoril sám), nie STOP.
     async adopt(){
       let ts=[];try{ts=await this.api.tabs.query({url:['https://www.365365104.com/*','https://365365104.com/*','https://www.bet365.com/*','https://bet365.com/*']});}catch(_){}
@@ -153,7 +164,9 @@
       this.visited.set(this.s.target.event_id,this.now());this.s.lastKind='detail';this.s.done++;await this.next();
     }
     async tick(){
-      if(!this.ready||!this.s.active||this.busy)return;this.busy=true;
+      if(!this.ready||this.busy)return;
+      if(!this.s.active){this.busy=true;try{await this.auto();}catch(_){}finally{this.busy=false;}return;}
+      this.busy=true;
       try{
         const {collect=true}=await this.api.storage.local.get('collect');
         if(!collect)return await this.stop('Zber bol vypnutý');
@@ -168,7 +181,7 @@
           this.s.target=null;this.s.retried=false;this.s.waitReload=false;return await this.next();
         }
         if(!this.s.target)return await this.next();
-        let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){if(await this.adopt())return await this.next();return await this.stop('Karta bola zatvorená');}
+        let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){if(await this.adopt())return await this.next();return await this.stop('Karta bola zatvorená',false);}
         if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.pause('Načítanie stránky prekročilo 30 s');return;}
         if(!this.same(tab.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
         if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
