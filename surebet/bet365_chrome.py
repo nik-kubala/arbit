@@ -5,6 +5,7 @@ pozorovanie/zmenu viditeľného trhu; nezmenený DOM sa opakovane neomladzuje.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import time
@@ -393,3 +394,76 @@ def apply(events, now=None):
 def stats():
     from . import config
     return dict(_STATS, enabled=config.BET365_CHROME_HYBRID, lists=dict(_LIST_STATS))
+
+
+# ── Overenie tipu pred odoslaním (10. 11. 2026) ───────────────────────────────────────────────────────────────────
+# PulseScore máva kurz Bet365 starý (tenis 3.25 vs. skutočných 2.75). Scanner preto pred odoslaním požiada automat
+# v Chrome, aby detail zápasu otvoril PREDNOSTNE, a tip pošle len s kurzom, ktorý na stránke naozaj je.
+VERIFY_FILE = "bet365_verify.json"
+
+
+def runner_alive(now=None, max_age=30):
+    """Beží automat v Chrome? (hlásenie rozšírenia nie staršie ako max_age a automat aktívny)"""
+    from .scraper_status import _read, _dir
+    now = time.time() if now is None else now
+    try:
+        hb = _read(_dir() / "extension.json")
+        return bool(hb.get("runner", {}).get("active")) and now - float(hb.get("received_at") or 0) <= max_age
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def pending_verify(now=None, max_age=60):
+    """Čakajúce žiadosti o overenie: {event_id: {at, home, away, start, markets}}."""
+    from .providers import extension as ext
+    now = time.time() if now is None else now
+    try:
+        cur = json.loads((ext.ROOT / VERIFY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in cur.items() if isinstance(v, dict) and str(k).isdigit()
+            and now - float(v.get("at") or 0) <= max_age}
+
+
+def request_verify(event_id, home, away, start, markets, now=None):
+    """Zapíše žiadosť a hneď ju doplní do wanted.json (rozšírenie ho číta každých 5 s, sken ho píše len raz za ~10 s)."""
+    from .providers import extension as ext
+    from .bet365_crawl import verify_targets
+    now = time.time() if now is None else now
+    cur = pending_verify(now)
+    cur[str(event_id)] = {"at": now, "home": str(home)[:160], "away": str(away)[:160], "start": float(start),
+                          "markets": sorted({str(m) for m in markets})[:6]}
+    ext.ROOT.mkdir(exist_ok=True)
+    tmp = ext.ROOT / ".b365verify.tmp"
+    tmp.write_text(json.dumps(cur), encoding="utf-8")
+    tmp.replace(ext.ROOT / VERIFY_FILE)
+    try:
+        wanted = json.loads((ext.ROOT / "wanted.json").read_text(encoding="utf-8"))
+        if isinstance(wanted.get("bet365"), dict) and wanted["bet365"].get("enabled"):
+            wanted["bet365"]["verify"] = verify_targets(cur, now)
+            wanted["at"] = max(float(wanted.get("at") or 0), now)
+            tmp = ext.ROOT / ".wanted.verify.tmp"
+            tmp.write_text(json.dumps(wanted), encoding="utf-8")
+            tmp.replace(ext.ROOT / "wanted.json")
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def fresh_capture(event_id, since, now=None):
+    """Trhy z detailu zachyteného PO `since`: ({trh: {výsledok: kurz}}, čas, údaje hlavičky) alebo None."""
+    from .providers import extension as ext
+    now = time.time() if now is None else now
+    out, newest, head = {}, 0, None
+    for cap in ext._load("bet365", 120):
+        if not isinstance(cap, dict) or route_id(cap.get("url")) != str(event_id):
+            continue
+        ts = stamp(cap.get("ts"), now)
+        data = validate(cap.get("data"), cap.get("url"), now)
+        if not data or not ts or ts < since:
+            continue
+        head = data
+        for row in data["markets"]:
+            if row["observed_at"] >= since - 120:       # cena sa nemusela zmeniť – rozhoduje čas snímky stránky
+                out[row["key"]] = dict(row["outcomes"])
+        newest = max(newest, ts)
+    return (out, newest, head) if head else None
