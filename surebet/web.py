@@ -116,6 +116,7 @@ SETTINGS = {
     "CRYPTO_SEND": ("🪙 KRYPTO – posielať do Telegramu (1 = áno, 0 = len zber na backtest)", "number"),
     "CRYPTO_MAX_AGE_MIN": ("🪙 KRYPTO – max. vek kurzu (min, 0 = bez limitu)", "number"),
     "BET365_WEB_VERIFY": ("Bet365 – overiť kurz v Chrome pred odoslaním tipu (1 = áno; futbal)", "number"),
+    "BET365_UNAVAILABLE_REJECT": ("Bet365 – stránka zápasu nie je k dispozícii: 1 = tip zahodiť, 0 = poslať s varovaním", "number"),
     "BET365_WEB_WAIT": ("Bet365 – ako dlho čakať na overenie v Chrome (s)", "number"),
     "MARKETS": ("🌍 TRHY – zapnuté trhy (uk,us,au,de,eu,fr,it; prázdne = vypnuté)", "text"),
     "MARKET_SEND": ("🌍 TRHY – posielať do Telegramu (1 = áno, 0 = len zápis do market_tips.jsonl)", "number"),

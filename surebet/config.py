@@ -57,6 +57,9 @@ TIPSPORT_WEB_VERIFY = os.getenv("TIPSPORT_WEB_VERIFY", "1") == "1"
 # 10. 11. 2026: overenie Bet365 pred odoslaním tipu – automat v Chrome otvorí detail zápasu prednostne (futbal).
 BET365_WEB_VERIFY = os.getenv("BET365_WEB_VERIFY", "1") == "1"
 BET365_WEB_WAIT = float(os.getenv("BET365_WEB_WAIT", "25"))   # s; bez odpovede ide tip s ⚠️ ako doteraz
+# Stránka zápasu „nie je k dispozícii“: 1 = tip zahodiť, 0 = poslať s ⚠️. 10. 11.: pri ITF tenise vedie odkaz z PulseScore
+# na mŕtvu adresu, hoci zápas na Bet365 je (Taka Yua – Lomakin: surebet platil aj pri skutočnom kurze 1,63) -> predvolene 0.
+BET365_UNAVAILABLE_REJECT = os.getenv("BET365_UNAVAILABLE_REJECT", "0") == "1"
 TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "5"))   # 9. 11.: 8 -> 5 s
 # „takmer surebety“ s Tipsportom dotiahnuť z tipsport.sk vopred – max. toľko zápasov za minútu (účet používateľa!)
 TIPSPORT_NEAR_PER_MIN = int(os.getenv("TIPSPORT_NEAR_PER_MIN", "6"))
