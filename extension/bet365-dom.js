@@ -105,6 +105,40 @@
     if (!headerConfirmed) markets.length = 0;
     return {schema:'bet365-dom-v1', event_id:id[1], sport:'soccer', home:names[0], away:names[1], date_label:date, markets};
   }
+  // Tenis (10. 11. 2026): detail zápasu pred začiatkom – iba „víťaz zápasu“ (2 výsledky), na overenie tipu pred odoslaním.
+  // Adresa #/AC/B13/C<súťaž>/D8/E<zápas>/F8/I0/; nadpis „A vs B“; prvá karta s presne dvoma bunkami pomenovanými ako hráči.
+  function readTennis(doc, url, now, previous = new Map()) {
+    let route;
+    try { route = new URL(url); } catch (_) { return null; }
+    if (!['www.365365104.com','365365104.com','www.bet365.com','bet365.com'].includes(route.hostname)) return null;
+    const id = /^\/AC\/B13\/C\d+\/D8\/E(\d+)\/F8\/I0\/(?:[PH]\d+\/)*$/.exec(route.hash.slice(1));
+    if (!id) return null;
+    const root = doc.querySelector('[role="main"]');
+    if (!root || !doc.defaultView?.navigator.onLine) return null;
+    const text = e => (e?.textContent || '').trim();
+    const names = text(root.querySelector('.mrb-713450')).split(/ vs? /);
+    const date = text(root.querySelector('.mrb-383c54')) || text(root.querySelector('.mrb-625d96 .mrb-0f39a5'));
+    if (names.length !== 2 || !names.every(Boolean) || names[0] === names[1] || !date) return null;
+    const markets = [];
+    for (const card of root.querySelectorAll('.rrb-48')) {
+      if (card.querySelector('.pgu-0ab524')?.style?.height === '0px') continue;
+      const cells = [...card.querySelectorAll('.rgl-43895c')];
+      if (cells.length !== 2) continue;
+      const labels = cells.map(c => text(c.querySelector('.rgl-c1e976')));
+      if (labels[0] !== names[0] || labels[1] !== names[1]) continue;      // iný trh (handicap, sety…) má iné popisy
+      if (cells.some(c => c.matches?.('[aria-disabled="true"], [disabled]'))) break;
+      const prices = cells.map(c => Number(text(c.querySelector('.rgl-4a5de5')) || NaN));
+      if (prices.some(p => !Number.isFinite(p) || p <= 1 || p > 1000)) break;
+      const outcomes = {home:prices[0], away:prices[1]}, signature = JSON.stringify(outcomes);
+      const cacheKey = ['T', id[1], names[0], names[1], date].join('|'), old = previous.get(cacheKey);
+      const observed = old?.signature === signature ? old.at : now;
+      previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
+      markets.push({key:'h2h', outcomes, observed_at:observed});
+      break;                                                               // len prvá taká karta = víťaz zápasu
+    }
+    while (previous.size > 1200) previous.delete(previous.keys().next().value);
+    return {schema:'bet365-dom-v1', event_id:id[1], sport:'tennis', home:names[0], away:names[1], date_label:date, markets};
+  }
   // Zoznam zápasov (prehľad regiónu alebo ligy) – iba 1/X/2. ID zápasu v ňom nie je; server páruje podľa mien a času.
   function listId(url) {
     let route, hash;
@@ -214,7 +248,7 @@
     return !!data && verifiedContext === [data.event_id, data.home, data.away, data.date_label].join('|')
       && now - loadedAt >= 90;
   }
-  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled, refreshDue, blockedPage, unavailablePage, listId, readList}; return; }
+  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, readTennis, enabled, refreshDue, blockedPage, unavailablePage, listId, readList}; return; }
   const previous = new Map();
   const openedAsian = new Set(), loadedAt = Date.now()/1000;
   let busy = false, last = '', verifiedContext = '', reloading = false;
@@ -248,7 +282,7 @@
         last = signature;
         return;
       }
-      const data = read(document, location.href, Date.now()/1000, previous);
+      const data = read(document, location.href, Date.now()/1000, previous) || readTennis(document, location.href, Date.now()/1000, previous);
       if (run) {
         const blocked = !data && blockedPage(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
         const unavailable = !data && unavailablePage(document.querySelector('[role="main"]')?.textContent || '');

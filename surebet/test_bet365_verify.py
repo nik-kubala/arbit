@@ -87,5 +87,50 @@ class VerifyTest(unittest.TestCase):
         self.assertIn("nestihol", note)
 
 
+class TennisVerifyTest(VerifyTest):
+    TLINK = "https://www.365365104.com/?affiliate=x#/AC/B13/C21183788/D8/E204375279/F8/I0/"
+
+    def tsb(self):
+        ev = Event(id="t", sport="tennis", league="ITF", home="Preston Janae", away="Brace Cadence",
+                   start=self.start + timedelta(hours=3))            # iný čas než na Bet365 – pri tenise bežné
+        now = time.time()
+        ev.add_quote("h2h", "away", Quote("Bet365", 3.25, self.TLINK, None, origin="pulsescore"))
+        ev.add_quote("h2h", "home", Quote("Bet365", 1.33, self.TLINK, None, origin="pulsescore"))
+        ev.add_quote("h2h", "home", Quote("TipsportCZ", 1.53, None, now))
+        ev.add_quote("h2h", "away", Quote("TipsportCZ", 2.4, None, now))
+        return next(s for s in find_surebets([ev], 100, 1, 50) if any(l.bookmaker == "Bet365" for l in s.legs))
+
+    def tcap(self, brace, preston):
+        now = time.time()
+        data = {"schema": "bet365-dom-v1", "sport": "tennis", "event_id": FI, "home": "Cadence Brace", "away": "Janae Preston",
+                "date_label": "11 nov 16:00", "markets": [{"key": "h2h", "outcomes": {"home": brace, "away": preston}, "observed_at": now}]}
+        (self.root / "bet365").mkdir(exist_ok=True)
+        (self.root / "bet365" / "t.json").write_text(json.dumps({"ts": now, "url": self.TLINK.replace("?affiliate=x", ""), "data": data}), encoding="utf-8")
+        ext._PARSED.clear()
+
+    def test_tennis_stale_price_rejected(self):
+        """10. 11.: PulseScore 3.25, na stránke 2.75 -> tip sa nepošle. Hráči sú na Bet365 v opačnom poradí."""
+        sb = self.tsb()
+        (self.root / "wanted.json").write_text(json.dumps({"at": 1, "bet365": {"enabled": True, "targets": []}}), encoding="utf-8")
+        self.assertEqual(main._bet365_web_check(sb)[0], "wait")
+        v = json.loads((self.root / "wanted.json").read_text(encoding="utf-8"))["bet365"]["verify"][0]
+        self.assertEqual((v["sport"], v["comp"], v["event_id"]), ("tennis", "21183788", FI))
+        self.tcap(2.75, 1.40)
+        self.assertEqual(main._bet365_web_check(sb)[0], "reject")
+        self.tcap(3.25, 1.33)
+        st, out, note = main._bet365_web_check(sb)
+        self.assertEqual(st, "ok")
+        self.assertEqual(next(l.price for l in out.legs if l.bookmaker == "Bet365"), 3.25)
+
+    def test_request_then_verified_or_rejected(self):
+        pass
+
+    def test_skip_when_runner_off_or_other_sport(self):
+        pass
+
+    def test_timeout_sends_with_warning(self):
+        pass
+
+
 if __name__ == "__main__":
     unittest.main()

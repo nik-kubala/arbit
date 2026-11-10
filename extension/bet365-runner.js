@@ -5,7 +5,10 @@
   const safeTarget = t => t && /^\d+$/.test(t.event_id) && typeof t.home_key==='string' && !!t.home_key
     && typeof t.away_key==='string' && !!t.away_key && typeof t.date_label==='string'
     && Number.isFinite(t.start) && Array.isArray(t.markets);
-  const route = (t, phase) => 'https://www.365365104.com/#/AC/B1/C1/D8/E'+t.event_id+'/F3/I'+(phase==='asian'?'3':'1')+'/';
+  // Tenis: adresa potrebuje aj číslo súťaže (C…); obe čísla len z číslic.
+  const route = (t, phase) => t.sport==='tennis'&&/^\d{1,12}$/.test(t.comp||'')
+    ? 'https://www.365365104.com/#/AC/B13/C'+t.comp+'/D8/E'+t.event_id+'/F8/I0/'
+    : 'https://www.365365104.com/#/AC/B1/C1/D8/E'+t.event_id+'/F3/I'+(phase==='asian'?'3':'1')+'/';
   // Zoznamy zápasov (1/X/2 celej oblasti/ligy): adresa iba z čísel v pláne, nikdy z ľubovoľného textu servera.
   const listOk = id => typeof id==='string' && /^[JE]\d{1,12}$/.test(id);
   const listRoute = (id, period) => 'https://www.365365104.com/#/AC/B1/C1/D1002/'+(id[0]==='E'?'E'+id.slice(1)+'/G40/':'G40/J'+id.slice(1)+'/Q1/F%5E'+period+'/');

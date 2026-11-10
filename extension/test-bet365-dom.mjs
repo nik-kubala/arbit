@@ -196,3 +196,23 @@ console.log('OK Bet365 tik pozadia: zachytenie funguje aj pri pozastavenom inter
   assert.equal(readList(ldoc,sample.url,1000,new Map()),null);
   console.log('OK Bet365 zoznam: 1/X/2 z prehľadu regiónu aj stránky ligy; LIVE, pozastavené, iný trh a cudzia doména odmietnuté; čas pozorovania sa neomladzuje.');
 }
+
+// Tenis: detail zápasu – iba víťaz zápasu (prvá karta s dvoma bunkami pomenovanými ako hráči).
+{
+  const {readTennis,read:readSoccer}=sandbox.module.exports;
+  const U='https://www.365365104.com/#/AC/B13/C21182270/D8/E204377106/F8/I0/P32950/';
+  const tx=s=>({textContent:s});
+  const cell=(label,price,off=false)=>({querySelector:s=>s==='.rgl-c1e976'?tx(label):s==='.rgl-4a5de5'?tx(price):null,matches:()=>off});
+  const card=(cells)=>({querySelector:()=>null,querySelectorAll:s=>s==='.rgl-43895c'?cells:[]});
+  const mk=(cards,title='Elina Svitolina vs Karolina Muchova')=>({querySelector:s=>s==='.mrb-713450'?tx(title):s==='.mrb-383c54'?tx('11 nov 21:00'):null,querySelectorAll:s=>s==='.rrb-48'?cards:[]});
+  const doc=r=>({querySelector:s=>s==='[role="main"]'?r:null,visibilityState:'visible',defaultView:{navigator:{onLine:true}}});
+  const win=card([cell('Elina Svitolina','2.30'),cell('Karolina Muchova','1.61')]);
+  const hcp=card([cell('Elina Svitolina +1.5','1.83'),cell('Karolina Muchova -1.5','1.83')]);
+  const T=readTennis(doc(mk([hcp,win])),U,1000,new Map());
+  assert.equal(JSON.stringify(T),JSON.stringify({schema:'bet365-dom-v1',event_id:'204377106',sport:'tennis',home:'Elina Svitolina',away:'Karolina Muchova',date_label:'11 nov 21:00',markets:[{key:'h2h',outcomes:{home:2.3,away:1.61},observed_at:1000}]}));
+  assert.equal(readTennis(doc(mk([hcp])),U,1000,new Map()).markets.length,0,'handicap nie je víťaz zápasu');
+  assert.equal(readTennis(doc(mk([card([cell('Elina Svitolina','2.30',true),cell('Karolina Muchova','1.61')])])),U,1000,new Map()).markets.length,0,'pozastavený kurz sa nečíta');
+  assert.equal(readTennis(doc(mk([win])),'https://www.365365104.com/#/AC/B1/C1/D8/E204377106/F3/I1/',1000,new Map()),null,'futbalová adresa nie je tenis');
+  assert.equal(readSoccer(doc(mk([win])),U,1000,new Map()),null,'futbalový čítač tenis nečíta');
+  console.log('OK Bet365 tenis: víťaz zápasu z detailu, handicap/pozastavené/iná adresa odmietnuté.');
+}

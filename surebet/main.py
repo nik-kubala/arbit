@@ -922,19 +922,26 @@ def _bet365_web_check(best):
     from . import bet365_chrome as bc
     ev = best.event
     legs = [l for l in best.legs if l.bookmaker == "Bet365"]
-    fi = next((bc.route_id(l.link) for l in legs if bc.route_id(l.link)), None)
-    if not legs or not fi or ev.sport != "soccer":
-        return "skip", best, ""
     keys = {leg_market(best.market, l.outcome) for l in legs}
-    if not all(k == "h2h" or k.startswith(("ah_", "totals_")) for k in keys):
-        return "skip", best, ""                 # dvojitá šanca, polčasy… detail v Chrome zatiaľ nečíta
+    comp = ""
+    if ev.sport == "tennis":                    # tenis: len víťaz zápasu; adresa potrebuje aj číslo súťaže
+        tr = next((bc.tennis_route(l.link) for l in legs if bc.tennis_route(l.link)), None)
+        if not tr or keys != {"h2h"}:
+            return "skip", best, ""
+        comp, fi = tr
+    else:
+        fi = next((bc.route_id(l.link) for l in legs if bc.route_id(l.link)), None)
+        if not legs or not fi or ev.sport != "soccer":
+            return "skip", best, ""
+        if not all(k == "h2h" or k.startswith(("ah_", "totals_")) for k in keys):
+            return "skip", best, ""             # dvojitá šanca, polčasy… detail v Chrome zatiaľ nečíta
     now = time.time()
     if not bc.runner_alive(now):
         return "skip", best, ""
     asked = _B365_PEND.get(fi)
     if not asked or now - asked > 60:
         _B365_PEND[fi] = now
-        bc.request_verify(fi, ev.home, ev.away, ev.start.timestamp(), keys, now)
+        bc.request_verify(fi, ev.home, ev.away, ev.start.timestamp(), keys, now, ev.sport, comp)
         return "wait", best, ""
     cap = bc.fresh_capture(fi, asked, now)
     if cap is None:
@@ -943,7 +950,13 @@ def _bet365_web_check(best):
         return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (automat nestihol odpovedať)</i>"
     mk, ts, head = cap
     sh, sa = similarity(head["home"], ev.home), similarity(head["away"], ev.away)
-    if not bc.date_matches(head["date_label"], ev.start) or max(sh, sa) < 0.9:
+    swapped = False
+    if ev.sport == "tennis" and max(sh, sa) < 0.9:      # tenis: stávkovky mávajú hráčov v opačnom poradí
+        xh, xa = similarity(head["home"], ev.away), similarity(head["away"], ev.home)
+        if min(xh, xa) >= 0.9:
+            swapped, sh, sa = True, xh, xa
+    # Tenis: čas začiatku sa medzi stávkovkami líši (program dňa vs. odhad) -> rozhodujú obe mená; futbal: dátum + strana.
+    if (min(sh, sa) < 0.9) if ev.sport == "tennis" else (not bc.date_matches(head["date_label"], ev.start) or max(sh, sa) < 0.9):
         return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (stránka nesedí so zápasom)</i>"
     prices, new_legs, changed = [], [], []
     for l in best.legs:
@@ -951,7 +964,8 @@ def _bet365_web_check(best):
             prices.append(l.price)
             new_legs.append(l)
             continue
-        price = mk.get(leg_market(best.market, l.outcome), {}).get(l.outcome)
+        price = mk.get(leg_market(best.market, l.outcome), {}).get(
+            {"home": "away", "away": "home"}.get(l.outcome, l.outcome) if swapped else l.outcome)
         if price is None:
             log.info("Bet365 Chrome: %s – %s %s %s na stránke nie je – tip neodoslaný", ev.home, ev.away, best.market, l.outcome)
             return "reject", best, ""
