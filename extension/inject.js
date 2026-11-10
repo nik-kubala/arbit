@@ -330,6 +330,13 @@
     if (due("doxx-lists", listMs())) for (const date of ["TD", "TM"])
       await getJ("/offer/GetOfferList", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sportEvent: -1, sport: -1, region: -1, leaugeCup: -1, live: 0, date, top: 0 }) });
+    // 10. 11.: zoznam po zajtrajšku. Skúška v prehliadači: GetOfferList s dátumom (yyyy-mm-dd) mimo TD/TM vráti okno od toho dňa
+    // (11. 11. 12.–15. 11., ~1 260 zápasov, ~2 MB) – jedna požiadavka raz za 5 min, len keď horizont presahuje 48 h.
+    if (Math.max(Number(CFG.hours) || 0, Number(CFG.fortunaHours) || 0) > 48 && due("doxx-far", 300000)) {
+      const d2 = new Date(); d2.setHours(0, 0, 0, 0); d2.setDate(d2.getDate() + 2);
+      await getJ("/offer/GetOfferList", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sportEvent: -1, sport: -1, region: -1, leaugeCup: -1, live: 0, date: ymd(d2), top: 0 }) });
+    }
     await details((id) => getJ("/offer/GetOfferEventDetail", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ eventId: Number(id) }) }));
   }
