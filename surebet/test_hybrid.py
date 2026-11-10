@@ -21,7 +21,7 @@ class HybridTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.patches = [patch.object(ext, "ROOT", Path(self.tmp.name)), patch.object(ext, "verify_online", return_value=False),
                         patch.multiple(config, HYBRID_ENABLED=True, HYBRID_PS_MAX_AGE_SEC=120,
-                                       HYBRID_CHROME_MAX_AGE_SEC=120, HYBRID_TIPSPORT_PER_MIN=10)]
+                                       HYBRID_CHROME_MAX_AGE_SEC=120, HYBRID_TIPSPORT_PER_MIN=10, HYBRID_TIPSPORT_PER_SCAN=1)]
         for p in self.patches:
             p.start(); self.addCleanup(p.stop)
         hybrid._CACHE.clear(); hybrid._REQUESTED.clear(); hybrid._BUDGET.clear()
@@ -146,6 +146,19 @@ class HybridTests(unittest.TestCase):
             hybrid.apply(events,now=self.now+64)
             self.assertIn("110",{c.args[1] for c in request.call_args_list[10:]})
             self.assertIn("111",{c.args[1] for c in request.call_args_list[10:]})
+
+    def test_tipsport_several_requests_per_scan_within_minute_budget(self):
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(300,320)]
+        with patch.multiple(config,HYBRID_TIPSPORT_PER_MIN=12,HYBRID_TIPSPORT_PER_SCAN=5), \
+                patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            hybrid.apply(events,now=self.now)
+            self.assertEqual(request.call_count,5)
+            hybrid.apply(events,now=self.now+2)
+            self.assertEqual(request.call_count,10)
+            hybrid.apply(events,now=self.now+4)
+            self.assertEqual(request.call_count,12)      # minútový strop
+            ids=[c.args[1] for c in request.call_args_list]
+            self.assertEqual(len(ids),len(set(ids)))     # žiadny zápas dvakrát
 
     def test_tipsport_budget_prefers_matches_near_surebet(self):
         """10. 11.: rozpočet 10/min sa neminie naslepo – najprv zápas, ktorý je najbližšie k surebetu."""

@@ -223,7 +223,8 @@ def apply(events, now=None, priority=None, dry=False):
             _REQUESTED[match_id] = now
             _BUDGET.append(now)
             requested += 1
-            break  # najviac jedna nová žiadosť za sken, nie celý minútový rozpočet naraz
+            if requested >= config.HYBRID_TIPSPORT_PER_SCAN:
+                break  # najviac HYBRID_TIPSPORT_PER_SCAN nových žiadostí za sken, nie celý minútový rozpočet naraz
     _PLAN = {"enabled": True, "fortuna_fresh": sorted(fresh_fortuna), "doxxbet_fresh": sorted(fresh_doxx)}
     _STATS = dict(counts, tipsport_requested=requested, tipsport_last_min=len(_BUDGET), at=now)
     # Orezanie pomocných máp – bez neobmedzeného rastu pri bežiacom serveri.

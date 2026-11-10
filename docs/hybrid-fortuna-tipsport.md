@@ -14,6 +14,8 @@ je vypnutý (`HYBRID_ENABLED=0`).** Aktualizácia vetvou `feature/hybrid-aktualn
 - Rozšírenie: `needsChrome` platí pre Fortunu aj DOXXbet. Testy: `test_hybrid` (DOXX výber, Niké nedotknuté, priorita),
   `test_fortuna_pulsescore` (DOXX parser, továreň), `extension/test-hybrid.mjs`.
 
+- **Tipsport tempo (10. 11., na pokyn používateľa – účty má všade):** `HYBRID_TIPSPORT_PER_MIN` 10 -> 45 a nový `HYBRID_TIPSPORT_PER_SCAN` (5 nových
+  žiadostí za sken, bolo 1). Strop v Chrome ostáva ~1 požiadavka/s na kartu tipsport.sk, po 403/429 zber stojí 30 min. Návrat: 10 a 1.
 - **Hybrid v tieni (`HYBRID_SHADOW=1`, `surebet/hybrid_shadow.py`):** ostrý sken sa nemení (Fortuna/DOXXbet idú z Chrome, nič sa
   neposiela a Chrome plán sa nemení). Server navyše sťahuje `fortuna-sk` a `doxxbet-sk` z PulseScore (vlastné limity), ich udalosti
   ostrý sken nevidí a raz za `HYBRID_SHADOW_EVERY_SEC` (60 s) sa z rovnakých dát spočíta aj hybrid (`hybrid.apply(dry=True)`).
