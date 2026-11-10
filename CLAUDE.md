@@ -339,3 +339,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   ~10:48–11:12 neskenoval a neposielal tipy (state.json starý 25 min). Chyba z 8. 11., spustili ju konkrétne dáta.
   Oprava + poistka `_safe()`: pomocné kontroly (_b365_at_fair, _b365_off_market_info, _b365_fair_info) pri chybe vrátia
   default a zalogujú (raz za 10 min) namiesto pádu skenu. Panel zdravie: „Chyby v logu“ sleduj.
+
+- **10. 11. 2026: vetva `fix/zberac-stabilita`** – test stability zberača `node extension/test-stability.mjs` (bez Chrome). Našiel 2 chyby v `inject.js`:
+  (1) `getJ` nemal časový limit – zaseknutá požiadavka zastavila celé kolo aj horúcu slučku a detail zápasu ostal navždy „rozbehnutý“
+  (zber sa „sám zastavil“); teraz limit 20 s cez `sleep` (tiky z pozadia, funguje aj v skrytej karte) + AbortController.
+  (2) blokovanie 403/429 (30 min) bolo len v pamäti stránky – reload karty (každých 15 min) ho vynuloval a zber hneď znova narazil
+  na blok; teraz v localStorage (`__surebet_blocked_until`). Mac (1.20.7) mal vlastný 30 s limit, na GitHube nebol. `python -m surebet.tests`
+  padá na `High FC` (tests.py:541) už na main – nesúvisí.

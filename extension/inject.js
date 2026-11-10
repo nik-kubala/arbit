@@ -198,20 +198,35 @@
     last = Date.now();
   }));
   // Keď stávkovka odpovie 403/429 (blokuje / príliš veľa požiadaviek), zber na nej na 30 min zastaviť.
+  // Blokovanie sa ukladá do localStorage stránky: reload karty (každých 15 min) ho inak vynuloval
+  // a zber by hneď narazil na ten istý 403/429 (10. 11.).
+  const BLOCK_KEY = "__surebet_blocked_until";
   let blockedUntil = 0;
+  try { blockedUntil = Number(localStorage.getItem(BLOCK_KEY)) || 0; } catch (e) {}
+  const FETCH_TIMEOUT_MS = 20000;
+  const TIMEOUT = {};
   const getJ = async (url, init) => {
     if (Date.now() < blockedUntil) return null;
     await pace();
     if (Date.now() < blockedUntil) return null;  // blok mohla dostať požiadavka pred nami vo fronte
-    const r = await window.fetch(url, init);
-    if (r.status === 403 || r.status === 429) {
-      blockedUntil = Date.now() + 30 * 60000;
-      doxxCap = Math.max(0.5, doxxCap * 0.75);
-      siteCap = Math.max(1, Math.min(siteCap, Number(CFG.rps) || 1) * 0.75);
-      window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
-      return null;
-    }
-    return r.ok ? r.json() : null;
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    const work = (async () => {
+      const r = await window.fetch(url, ctl ? Object.assign({}, init, { signal: ctl.signal }) : init);
+      if (r.status === 403 || r.status === 429) {
+        blockedUntil = Date.now() + 30 * 60000;
+        try { localStorage.setItem(BLOCK_KEY, String(blockedUntil)); } catch (e) {}
+        doxxCap = Math.max(0.5, doxxCap * 0.75);
+        siteCap = Math.max(1, Math.min(siteCap, Number(CFG.rps) || 1) * 0.75);
+        window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
+        return null;
+      }
+      return r.ok ? r.json() : null;
+    })();
+    // Časový limit: požiadavka, na ktorú stávkovka neodpovie, inak zasekne celé kolo aj horúcu slučku
+    // (a detail zápasu ostane navždy "rozbehnutý"). Čas odmeriava sleep (tiky z pozadia), nie setTimeout.
+    const res = await Promise.race([work, sleep(FETCH_TIMEOUT_MS).then(() => TIMEOUT)]);
+    if (res === TIMEOUT) { work.catch(() => {}); if (ctl) { try { ctl.abort(); } catch (e) {} } return null; }
+    return res;
   };
   const site = /tipsport\.sk$/.test(location.hostname) ? "tipsport" : /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike"
     : /doxxbet\.sk$/.test(location.hostname) ? "doxxbet" : null;
