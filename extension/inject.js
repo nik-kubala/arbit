@@ -189,14 +189,16 @@
   window.addEventListener("message", (e) => { if (e.source === window && e.data && e.data.__surebetTick) wake(); });
   const sleep = (ms) => new Promise((r) => { waiters.push([Date.now() + ms, r]); setTimeout(wake, ms); });
   let last = 0;
+  // Tipsport (10. 11., na žiadosť používateľa): len cielené žiadosti, strop 3/s (bolo 1/s); ďalej platí aj nastavenie rps v rozšírení.
   // Strop na stávkovku: DOXXbet blokoval pri 5/s -> 3/s; ostatné podľa nastavenia (max. 10/s).
   // Po zablokovaní (403/429) sa strop pre túto kartu zníži na 75 % (na žiadosť používateľa).
   // 8. 11. 22:46 DOXXbet blokoval (403) už pri ~1,9 požiadavky/s -> strop 1,2/s
   let doxxCap = 1.2, siteCap = 10;
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
-    const w = 1100 / Math.min(site === "doxxbet" ? doxxCap : site === "tipsport" ? 1 : siteCap,
-      Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
+    const rate = site === "tipsport" ? 3   // Tipsport: pevných 3/s, nezávisle od nastavenia rps (je to len cielené overenie/obnova)
+      : Math.min(site === "doxxbet" ? doxxCap : siteCap, Math.max(0.2, Number(CFG.rps) || 1));
+    const w = 1100 / rate - (Date.now() - last);
     if (w > 0) await sleep(w);
     last = Date.now();
   }));
