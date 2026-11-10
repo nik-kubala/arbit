@@ -991,6 +991,15 @@ def run():
     assert _m23._fair_price(h23, "dc", "X2") is None
     assert _m23._b365_event_stale(h23) is None
     assert _m23._safe(lambda x: 1 / 0, 5, default="ok") == "ok"          # chyba v kontrole -> default, nie pád
+    # Diagnostika stavu nesmie zhodiť sken – všetky volania cez _safe (10. 11.)
+    import inspect as _i24
+    _src24 = _i24.getsource(_m23.scan_once)
+    for _f in ("_book_stats(events)", "_pair_stats(events)", "_near_misses(events)", "_ext_check(events)",
+               "_b365_budget()", "hybrid_stats()", "_track(events"):
+        assert _f not in _src24, f"nechránené volanie {_f}"
+    _boom = Event("b24", "soccer", "L", "A", "B", datetime.now(timezone.utc) + timedelta(hours=2))
+    _boom.markets = None                                                 # pokazená udalosť
+    assert _m23._safe(_m23._book_stats, [_boom]) is None
     print("Všetky testy prešli ✅")
 
 
