@@ -137,7 +137,11 @@ def list_parts(url):
     if m:
         return "J" + m.group(1), m.group(2)
     m = re.fullmatch(r"/AC/B1/C1/D1002/E(\d{1,12})/G40/", frag)
-    return ("E" + m.group(1), "") if m else None
+    if m:
+        return "E" + m.group(1), ""
+    # tenis: prehľad okruhu (ATP, WTA, Challenger, ITF…) „Vyhrá zápas“ na najbližších 24 h – 10. 11. 2026
+    m = re.fullmatch(r"/AC/B13/C1/D1002/G83/J(\d{1,4})/(?:I\d{1,3}/)?Q1/F\^(\d{1,5})/", frag)
+    return ("T" + m.group(1), m.group(2)) if m else None
 
 
 def list_id(url):
@@ -146,6 +150,8 @@ def list_id(url):
 
 
 def list_fragment(lid, period=""):
+    if lid[0] == "T":
+        return f"/AC/B13/C1/D1002/G83/J{lid[1:]}/Q1/F^{period or 24}/"
     return f"/AC/B1/C1/D1002/E{lid[1:]}/G40/" if lid[0] == "E" else f"/AC/B1/C1/D1002/G40/J{lid[1:]}/Q1/F^{period or 2002}/"
 
 
@@ -153,8 +159,9 @@ def validate_list(data, url, now):
     """Whitelist zoznamu: iba mená, liga, čas a tri ceny 1/X/2. Nič iné sa neukladá."""
     lid = list_id(url)
     if not lid or not isinstance(data, dict) or data.get("schema") != "bet365-list-v1" \
-            or data.get("sport") != "soccer" or data.get("list") != lid:
+            or data.get("sport") != ("tennis" if lid[0] == "T" else "soccer") or data.get("list") != lid:
         return None
+    sides = ("home", "away") if lid[0] == "T" else ("home", "draw", "away")
     rows = data.get("rows")
     if not isinstance(rows, list) or len(rows) > 400:
         return None
@@ -172,15 +179,15 @@ def validate_list(data, url, now):
                 or len(date) > 40 or not _TIME.fullmatch(label.strip()):
             continue
         prices, ts = row.get("outcomes"), stamp(row.get("observed_at"), now)
-        if not ts or now - ts > 900 or not isinstance(prices, dict) or set(prices) != {"home", "draw", "away"}:
+        if not ts or now - ts > 900 or not isinstance(prices, dict) or set(prices) != set(sides):
             continue
         if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or not 1 < v <= 1000
                for v in prices.values()):
             continue
         out.append(dict(g=group, league=league.strip(), home=home, away=away, date_label=date.strip(),
-                        time_label=label.strip(), outcomes={k: float(prices[k]) for k in ("home", "draw", "away")},
+                        time_label=label.strip(), outcomes={k: float(prices[k]) for k in sides},
                         observed_at=min(ts, now)))
-    return dict(schema="bet365-list-v1", sport="soccer", list=lid, rows=out)
+    return dict(schema="bet365-list-v1", sport="tennis" if lid[0] == "T" else "soccer", list=lid, rows=out)
 
 
 def list_starts(rows, captured):
@@ -251,10 +258,10 @@ def list_events(now=None, max_age=None):
                 continue
             key = row["home"].casefold(), row["away"].casefold(), start
             if key not in best or seen > best[key][0]:
-                best[key] = seen, row, start, url
+                best[key] = seen, row, start, url, data["sport"]
     events = []
-    for seen, row, start, url in best.values():
-        ev = Event(f"b365l:{row['home']}|{row['away']}|{int(start.timestamp())}", "soccer", row["league"],
+    for seen, row, start, url, sport in best.values():
+        ev = Event(f"b365l:{row['home']}|{row['away']}|{int(start.timestamp())}", sport, row["league"],
                    row["home"], row["away"], start)
         for side, price in row["outcomes"].items():
             ev.add_quote("h2h", side, Quote("Bet365", price, url, seen, origin="chrome", where=LIST_WHERE))
@@ -271,7 +278,7 @@ def prefer_lists(events, now=None):
     used = dropped = 0
     for ev in events:
         outs = ev.markets.get("h2h")
-        if not outs or ev.sport != "soccer":
+        if not outs or ev.sport not in ("soccer", "tennis"):
             continue
         b365 = [q for rows in outs.values() for q in rows if q.bookmaker == "Bet365"]
         lst = [q for q in b365 if q.where == LIST_WHERE]

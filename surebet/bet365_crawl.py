@@ -153,7 +153,7 @@ def plan(events, now, enabled, hours=168, closeness=None, known=None, lists=None
                horizon_hours=min(hours or 168, 168), diag=diag)
     if enabled and lists:
         # Automat z nich skladá adresu sám (iba J/E + číslice); nič iné sa do adresy nedostane.
-        out.update(lists=[x for x in dict.fromkeys(lists) if re.fullmatch(r'[JE]\d{1,12}', str(x))][:40],
+        out.update(lists=[x for x in dict.fromkeys(lists) if re.fullmatch(r'[JET]\d{1,12}', str(x))][:40],
                    list_period=int(list_period), list_sec=float(list_sec))
     if enabled:
         try:   # čakajúce overenia tipov – prednostné ciele (pozri bet365_chrome.request_verify)

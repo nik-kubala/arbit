@@ -639,6 +639,21 @@ def run():
     n = _N()
     _mm.scan_once([_P1()], n, sent)
     assert n.sent and sent[k]["mid"] == 99, (n.sent, sent)
+    # 10. 11.: tip stále platí, ale zisk klesol (kurz sa pohol) -> prepíše sa pôvodná správa, nová sa neposiela
+    class _ND:
+        def __init__(self): self.sent, self.edits = [], []
+        def edit(self, mid, text): self.edits.append((mid, text)); return True
+        def send(self, text): self.sent.append(text); return 77
+    nd = _ND()
+    sent = {k: {"profit": sb0.profit_pct + 2.0, "at": _tt.time() - 60, "first_at": _tt.time() - 60, "mid": 5, "start": _te.timestamp()}}
+    _mm.scan_once([_P1()], nd, sent)
+    assert not nd.sent and len(nd.edits) == 1 and nd.edits[0][0] == 5 and "zisk klesol" in nd.edits[0][1], (nd.sent, nd.edits)
+    assert abs(sent[k]["profit"] - sb0.profit_pct) < 1e-9 and sent[k]["mid"] == 5, sent[k]
+    _mm.scan_once([_P1()], nd, sent)                       # rovnaký zisk -> už nič
+    assert len(nd.edits) == 1 and not nd.sent
+    sent = {k: {"profit": sb0.profit_pct + 0.2, "at": _tt.time() - 60, "first_at": _tt.time() - 60, "mid": 5, "start": _te.timestamp()}}
+    _mm.scan_once([_P1()], nd, sent)                       # pokles pod 0,5 p. b. sa neprepisuje
+    assert len(nd.edits) == 1 and not nd.sent
     _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _old[:3]
     if _old[3] is not None:
         _mm.TRACKER.path = _old[3]
