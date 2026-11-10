@@ -152,7 +152,11 @@ def build_providers(demo: bool):
                                near_hours=config.PULSESCORE_NEAR_HOURS,
                                far_interval_sec=config.PULSESCORE_FAR_INTERVAL_SEC,
                                max_hours=config.MAX_HOURS_AHEAD)
-            providers.append(Throttled(p, config.PULSESCORE_BOOKS_INTERVAL_SEC, p.name, group=p.group))
+            # 🪙 krypto stávkovky (mimo PULSESCORE_BOOKS) vlastným, pomalším tempom – 10. 11.: zaťaženie kľúča od 7 krypto
+            # stávkoviek každé 2 s je podozrivé z 429 na Bet365 (prvé 429 hneď po zapnutí krypto zberu)
+            iv = config.CRYPTO_INTERVAL_SEC if (book in config.CRYPTO_BOOKS and book not in config.PULSESCORE_BOOKS) \
+                else config.PULSESCORE_BOOKS_INTERVAL_SEC
+            providers.append(Throttled(p, iv, p.name, group=p.group))
     if "polymarket" in config.PROVIDERS:
         from .providers.polymarket import Polymarket
         providers.append(Throttled(Polymarket(days=config.POLYMARKET_DAYS, min_usd=config.POLYMARKET_MIN_USD),
@@ -453,7 +457,8 @@ def _b365_budget() -> dict:
     """Využitie limitu Bet365 (60 req/min) – diagnostika v state.json."""
     from .providers import RateLimiter
     v = _b365_verifier
-    return {"used_last_min": RateLimiter.used("bet365"),
+    from .providers.bet365_pulsescore import stats_429
+    return {"used_last_min": RateLimiter.used("bet365"), "pulsescore_10min": stats_429(),
             "verify_last_min": v.fetched_last_minute() if v else 0,
             "near_last_min": v.fetched_last_minute("near") if v else 0,
             "near_targets": len(_B365_NEAR["targets"]), "overlay_events": _B365_OVERLAY["n"]}
@@ -1059,6 +1064,12 @@ def _block_report(new: int) -> None:
     why["_b365_overlay_events"] = _B365_OVERLAY["n"]
     log.info("Bet365 limit: posledná minúta %d/60 requestov, predstih za 10 min %d zápasov, čerstvý detail v %d zápasoch",
              why["_b365_used_last_min"], _B365_NEAR["n"], _B365_OVERLAY["n"])
+    from .providers.bet365_pulsescore import stats_429
+    st = stats_429()
+    why["_b365_req_10min"], why["_b365_429_10min"] = st["requests"], st["n429"]
+    log.info("Bet365 PulseScore za 10 min: %d requestov, %d× 429 (%.1f %%), priemer %.1f s/request; %s",
+             st["requests"], st["n429"], st["pct429"], st["avg_sec"],
+             ", ".join(f"{k} {v['requests']}/{v['n429']}" for k, v in st["by_kind"].items()))
     _VSKIP["n"] = 0
     _B365_NEAR["n"] = 0
     try:
@@ -1542,6 +1553,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "first_at": prev.get("first_at", prev.get("at")) if (edit_mid and prev) else time.time(),
                           "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp(),
                           "mid": res if isinstance(res, int) and not isinstance(res, bool) else None}
+            # Uložiť aj pod záložným kľúčom (mená + čas). 9. 11. Barrientos/Gomez prišiel 2× (22:19 a 22:49, 3,52 %):
+            # prvý raz mal Bet365 ID zápasu (stabilný kľúč), po reštarte servera ešte nie (detail Bet365 nenačítaný) ->
+            # hľadal sa len záložný kľúč, ktorý uložený nebol.
+            if old_key != ekey:
+                sent[old_key] = sent[ekey]
         new += 1
         if not silent:
             _BLOCK["tg"] = _BLOCK.get("tg", 0) + 1     # do Telegramu naozaj (bez tichých)
