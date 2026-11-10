@@ -20,8 +20,9 @@ je vypnutý (`HYBRID_ENABLED=0`).** Aktualizácia vetvou `feature/hybrid-aktualn
   neposiela a Chrome plán sa nemení). Server navyše sťahuje `fortuna-sk` a `doxxbet-sk` z PulseScore (vlastné limity), ich udalosti
   ostrý sken nevidí a raz za `HYBRID_SHADOW_EVERY_SEC` (60 s) sa z rovnakých dát spočíta aj hybrid (`hybrid.apply(dry=True)`).
   Do `hybrid_shadow.jsonl` ide: počet surebetov ostrý vs. hybrid, surebety len v hybride / len v ostrom, vek kurzov Fortuna/DOXXbet/Tipsport.
-  Súhrn: panel GET `/api/hybrid-shadow?hours=6`, v logu každých 10 min „Hybrid tieň“. Obmedzenie: Tipsport žiadosti na čerstvý detail sa v tieni
-  nevytvárajú, takže zlepšenie Tipsportu tak nezmeria (len Fortuna a DOXXbet). Vypnutie: `HYBRID_SHADOW=0`.
+  Súhrn: panel GET `/api/hybrid-shadow?hours=6`, v logu každých 10 min „Hybrid tieň“. Tieň vytvára aj skutočné žiadosti na čerstvý Tipsport detail
+  (až `HYBRID_TIPSPORT_PER_MIN` za cyklus, podľa blízkosti k surebetu), aby sa dalo zmerať aj zlepšenie Tipsportu; plán pre Chrome a štatistiky hybridu sa nemenia.
+  Ostrý sken tieto detaily využije už teraz cez `_tipsport_overlay` (čerstvé dáta z tipsport.sk ≤ 45 s). Vypnutie: `HYBRID_SHADOW=0`.
 - `surebet/tests.py`: 3 staré testy používali dvojcestný futbalový výsledok (od 13:37 sa futbal počíta len ako 1/X/2) – upravené;
   ďalší test (opätovné poslanie po zlyhanej úprave správy, ~riadok 620) stále padá a sada sa tam zastaví – treba doriešiť zvlášť.
 

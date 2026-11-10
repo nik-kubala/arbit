@@ -211,6 +211,17 @@ class HybridTests(unittest.TestCase):
                                         for qs in outs.values() for q in qs})   # ostrý zoznam sa nezmenil
         self.assertEqual(hybrid._PLAN, before)    # dry: plán pre Chrome sa nemení
 
+    def test_shadow_requests_tipsport_but_keeps_plan_and_stats(self):
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(400,410)]
+        plan_before,stats_before=dict(hybrid._PLAN),dict(hybrid._STATS)
+        with patch.multiple(config,HYBRID_TIPSPORT_PER_MIN=8,HYBRID_TIPSPORT_PER_SCAN=1), \
+                patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            counts=hybrid.apply(events,now=self.now,dry=True,requests=True,per_scan=8)
+            self.assertEqual(request.call_count,8); self.assertEqual(counts["tipsport_requested"],8)
+            hybrid.apply(events,now=self.now+1,dry=True)          # dry bez requests: nič ďalšie
+            self.assertEqual(request.call_count,8)
+        self.assertEqual((hybrid._PLAN,hybrid._STATS),(plan_before,stats_before))
+
     def test_nike_is_not_touched_by_hybrid(self):
         e = self.apply(self.ev("pulsescore", 1000, 5, book="NikeSK"))
         self.assertEqual([q.price for q in e.markets["h2h"]["home"]], [5])

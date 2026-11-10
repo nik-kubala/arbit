@@ -63,7 +63,7 @@ def _sb(sb, now):
                       "age": round(now - l.updated) if l.updated else None} for l in sb.legs]}
 
 
-def run(prod_events, pair_sources, shadow_events, find, now=None, force=False):
+def run(prod_events, pair_sources, shadow_events, find, now=None, force=False, priority=None):
     """find(events) -> zoznam surebetov (rovnaké nastavenia ako ostrý sken). Vráti riadok porovnania alebo None."""
     from .hybrid import apply
     from .matcher import merge_sources
@@ -74,7 +74,9 @@ def run(prod_events, pair_sources, shadow_events, find, now=None, force=False):
     horizon = datetime.now(timezone.utc) + timedelta(hours=config.MAX_HOURS_AHEAD) if config.MAX_HOURS_AHEAD else None
     sh_in = [e for e in shadow_events if horizon is None or e.start <= horizon]
     events = merge_sources(list(pair_sources) + [sh_in])
-    counts = apply(events, now=now, dry=True)
+    # Tieň vytvára aj skutočné žiadosti na čerstvý Tipsport (rovnaké limity ako hybrid; raz za cyklus až minútový rozpočet),
+    # inak by sa zlepšenie Tipsportu nedalo zmerať. Plán pre Chrome a štatistiky hybridu sa nemenia.
+    counts = apply(events, now=now, dry=True, requests=True, priority=priority, per_scan=config.HYBRID_TIPSPORT_PER_MIN)
     t0 = datetime.now(timezone.utc)
     events = [e for e in events if e.start > t0 and (horizon is None or e.start <= horizon)]
     prod = {sb.key: sb for sb in find(prod_events)}

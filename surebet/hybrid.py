@@ -122,12 +122,13 @@ def _chrome_tipsport(ev, now):
     return result, stamp
 
 
-def apply(events, now=None, priority=None, dry=False):
+def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=None):
     """Upraví iba zlúčené kópie udalostí; cache providerov zostáva nezmenená.
 
     priority(ev) -> číslo: čím vyššie, tým skôr sa pre zápas pýta čerstvý Tipsport (napr. blízkosť k surebetu).
     Bez neho sa žiadosti otáčajú len podľa poslednej žiadosti a času zápasu.
-    dry=True (tieňový režim): len upraví udalosti a vráti počty; žiadne žiadosti Tipsportu, plán ani štatistiky."""
+    dry=True (tieňový režim): upraví udalosti a vráti počty; neukladá plán pre Chrome ani štatistiky.
+    requests: smie vytvárať žiadosti na čerstvý Tipsport (predvolene áno len mimo dry); per_scan: strop žiadostí v tomto volaní."""
     global _PLAN, _STATS
     now = time.time() if now is None else now
     counts = {"pulsescore": 0, "chrome": 0, "stale_fallback": 0, "closed": 0}
@@ -195,7 +196,9 @@ def apply(events, now=None, priority=None, dry=False):
                     outcomes[outcome] = kept
         ev.markets = {k: {o: qs for o, qs in outs.items() if qs} for k, outs in ev.markets.items()}
         ev.markets = {k: outs for k, outs in ev.markets.items() if outs}
-    if dry:
+    if requests is None:
+        requests = not dry
+    if not requests:
         return counts
     # Len cielené žiadosti pre známe zápasy. Overovania tipov majú naďalej svoj pôvodný mechanizmus.
     from .providers import extension as ext
@@ -223,8 +226,11 @@ def apply(events, now=None, priority=None, dry=False):
             _REQUESTED[match_id] = now
             _BUDGET.append(now)
             requested += 1
-            if requested >= config.HYBRID_TIPSPORT_PER_SCAN:
+            if requested >= (per_scan or config.HYBRID_TIPSPORT_PER_SCAN):
                 break  # najviac HYBRID_TIPSPORT_PER_SCAN nových žiadostí za sken, nie celý minútový rozpočet naraz
+    if dry:
+        counts["tipsport_requested"] = requested
+        return counts
     _PLAN = {"enabled": True, "fortuna_fresh": sorted(fresh_fortuna), "doxxbet_fresh": sorted(fresh_doxx)}
     _STATS = dict(counts, tipsport_requested=requested, tipsport_last_min=len(_BUDGET), at=now)
     # Orezanie pomocných máp – bez neobmedzeného rastu pri bežiacom serveri.
