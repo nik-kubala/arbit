@@ -537,6 +537,66 @@ def _poll(token: str) -> None:
             pool.submit(_safe_handle, token, u)
 
 
+CLEANUP_FLAG = Path("telegram_tlacidla_cistka.done")
+CLEANUP_PAUSE = 1.0
+OLD_V1_TIPS = Path("telegram_tipy.json")      # tipy z 1. verzie kalkulačky (tlačidlo „🧮 Môj vklad“ s iným správaním)
+
+
+def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -> int:
+    """Jednorazovo odstráni tlačidlá kalkulačky zo starých tipov (staršie verzie: 50/100/200/500, 1. verzia)
+    – tlačidlá ostanú len na nových tipoch. Vráti počet upravených správ."""
+    bots = {t.split(":")[0]: t for t in tokens}
+    targets = []
+    for key, t in list((_load_tips() or {}).items()):
+        if t.get("at", 0) < before:
+            targets.append((key, t.get("chat"), t.get("mid"), [bots[t["bot"]]] if t.get("bot") in bots else list(tokens)))
+    for key in _load_json(OLD_V1_TIPS):
+        chat, _, mid = key.rpartition(":")
+        if mid.isdigit():
+            targets.append((None, chat, int(mid), list(tokens)))
+    done = 0
+    for key, chat, mid, toks in targets:
+        for tok in toks:
+            for _ in range(2):
+                r = _api(tok, "editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup={"inline_keyboard": []})
+                if r is not None and r.status_code == 429:
+                    try:
+                        time.sleep(min(int((r.json().get("parameters") or {}).get("retry_after", 5)), 60))
+                    except (ValueError, TypeError):
+                        time.sleep(5)
+                    continue
+                break
+            if r is not None and (r.ok or "not modified" in r.text):
+                done += 1
+                break
+        if key:
+            with _LOCK:
+                if _TIPS is not None:
+                    _TIPS.pop(key, None)
+        time.sleep(CLEANUP_PAUSE if pause is None else pause)    # limit úprav správ v kanáli
+    with _LOCK:
+        tips = _TIPS if _TIPS is not None else _load_tips()
+        for key, *_ in targets:
+            if key:
+                tips.pop(key, None)
+        _atomic(TIPS_FILE, pickle.dumps(tips))
+    log.info("Kalkulačka: odstránené tlačidlá zo starých tipov – %d z %d správ", done, len(targets))
+    return done
+
+
+def _cleanup_once(tokens: list, before: float) -> None:
+    if CLEANUP_FLAG.exists():
+        return
+    try:
+        strip_old_buttons(tokens, before)
+    except Exception:  # noqa: BLE001 – upratovanie nesmie zhodiť bota
+        log.exception("Odstránenie starých tlačidiel zlyhalo")
+    try:
+        CLEANUP_FLAG.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def start() -> list:
     """Spustí čítanie aktualizácií pre každý použitý token (hlavný, LIVE, krypto). Vráti spustené vlákna."""
     if not config.TELEGRAM_VKLAD:
@@ -551,5 +611,6 @@ def start() -> list:
         th.start()
         threads.append(th)
     if threads:
-        log.info("Telegram kalkulačka vkladov zapnutá (tlačidlá 50/100/200/500 + ✍️ Vklad, /vklad), botov: %d", len(threads))
+        threading.Thread(target=_cleanup_once, args=(tokens, time.time()), daemon=True, name="tg-vklad-cistka").start()
+        log.info("Telegram kalkulačka vkladov zapnutá (🧮 Môj vklad + ✍️ Iná suma), botov: %d", len(threads))
     return threads

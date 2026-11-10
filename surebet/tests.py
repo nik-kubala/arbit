@@ -1229,6 +1229,29 @@ def run():
         _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29g
     # 32 súbežných klikov a rovnako veľa spojení na Telegram (inak sa spojenia pri návale otvárajú nanovo)
     assert _tc.WORKERS == 32 and _tc._SESSION.get_adapter("https://api.telegram.org")._pool_maxsize == 32
+    # jednorazové odstránenie tlačidiel zo starých tipov; nové tipy (po spustení) ostanú s tlačidlami
+    import time
+    _old29c = (_tc.TIPS_FILE, _tc._TIPS, _tc._api, _tc.OLD_V1_TIPS, _tc.CLEANUP_FLAG, _tc.CLEANUP_PAUSE)
+    _cc = []
+    _tc.CLEANUP_PAUSE = 0
+    try:
+        _tc.TIPS_FILE, _tc._TIPS, _tc.OLD_V1_TIPS, _tc.CLEANUP_FLAG = _d29 / "tc.pkl", None, _d29 / "v1.json", _d29 / "c.done"
+        _tc.OLD_V1_TIPS.write_text('{"-300:5": {"legs": []}}', encoding="utf-8")
+        class _OK:
+            ok = True; status_code = 200; text = "{}"
+        _tc._api = lambda token, method, **kw: (_cc.append((token, method, kw)) or _OK())
+        _tc.register(-300, 21, _pa, "1"); _tc.register(-300, 22, _pa, "1")
+        _cut = time.time() + 0.001
+        time.sleep(0.01); _tc.register(-300, 23, _pa, "1")                  # nový tip po spustení
+        _tc._cleanup_once(["1:TOK"], _cut)
+        _mids = sorted(c[2]["message_id"] for c in _cc if c[1] == "editMessageReplyMarkup")
+        assert _mids == [5, 21, 22], _mids
+        assert all(c[2]["reply_markup"] == {"inline_keyboard": []} for c in _cc)
+        assert _tc._tip(-300, 23) and _tc._tip(-300, 21) is None and _tc.CLEANUP_FLAG.exists()
+        _cc.clear(); _tc._cleanup_once(["1:TOK"], time.time())              # druhé spustenie (reštart) už nič nerobí
+        assert not _cc
+    finally:
+        _tc.TIPS_FILE, _tc._TIPS, _tc._api, _tc.OLD_V1_TIPS, _tc.CLEANUP_FLAG, _tc.CLEANUP_PAUSE = _old29c
     # tlačidlá sú pri odoslaní aj pri úprave správy (inak by pri „🔄 aktualizované“ zmizli)
     _posts29 = []
     class _R29:
