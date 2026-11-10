@@ -205,7 +205,7 @@ async function visitLoop(job, d, url, isList, entered) {
     }
     const data = r.data;
     if (data && data.event_id === id) {
-      if (clickAsian) asked = true;
+      if (r.clicked) asked = true;       // až keď sa nadpis alternatívnych čiar naozaj rozbalil (hneď po prepnutí záložky ešte nie je)
       if (!matchedAt) { matchedAt = now; t.data = +age.toFixed(2); }
       const sig = JSON.stringify(data), mk = data.markets || [];
       // Odoslať hneď, ako sú ceny na stránke (overenie tipu nečaká); pri zmene ceny počas návštevy znova.

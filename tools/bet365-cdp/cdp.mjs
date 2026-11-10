@@ -81,6 +81,9 @@ export class Tab {
     // rovnako to robí rozšírenie). Len vykresľovanie – žiadne požiadavky navyše.
     await this.s.send('Emulation.setFocusEmulationEnabled', {enabled: true}).catch(() => {});
     await this.s.send('Page.setWebLifecycleState', {state: 'active'}).catch(() => {});
+    // Stránka sa vykresľuje vo veľkosti 1100×1500 bez ohľadu na veľkosť okna (11. 11. naživo: v malom okne 500×288
+    // Bet365 vykreslil len hlavičku a kurzy ázijského handicapu nie). Okno tak môže byť malé alebo prekryté.
+    await this.s.send('Emulation.setDeviceMetricsOverride', {width: 1100, height: 1500, deviceScaleFactor: 1, mobile: false}).catch(() => {});
   }
   // Bet365 je jedna stránka s adresou za #: zmena adresy samotného # stránku nenačíta nanovo a SPA ju niekedy vráti späť
   // (10. 11. naživo: karta po navigate zostala na predošlej adrese). Preto vždy cez prázdnu stránku -> vždy čisté načítanie.
