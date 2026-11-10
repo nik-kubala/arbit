@@ -390,3 +390,12 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Testy upravené: atrapy v test-audit/heartbeat/tests majú setTimeout a viac poslucháčov správ; v test-stability dva testy
   „content.js reload po 15 min“ nahradené testami nového správania. Logika budíka v background.js nemá samostatný test.
   Pri nahrávaní nového rozšírenia na Mac nikdy neprepisovať tieto štyri súbory starou verziou z `main`.
+
+- **10. 11. 2026 ~23:50: vetva `feature/bet365-cdp` – samostatný Bet365 automat cez ladiaci port Chrome (`tools/bet365-cdp`, Node 22 bez knižníc).**
+  Používateľ: „nechávam ti voľnú ruku“ (inšpirácia: kamarátov scraper cez debug Chrome + puppeteer). Dve vlastné okná v Chrome s vlastným
+  profilom (`~/surebet/bet365-profil`): karta 1 overenia tipov + detaily, karta 2 zoznamy. Číta tou istou čítačkou `extension/bet365-dom.js`,
+  posiela na `/api/ingest`. Server: hlásenie `source: "cdp"` -> `ingest/diagnostics/cdp.json`, `runner_alive` berie rozšírenie alebo cdp,
+  kým cdp beží, rozšírenie dostane `bet365.enabled=false` (automat v rozšírení čaká; po vypnutí programu sa do 30 s vráti).
+  Bez skrývania automatizácie, pri blokácii STOP, tempo 1 stránka / 4 s na kartu. Testy: `node tools/bet365-cdp/test.mjs`,
+  `node tools/bet365-cdp/test-e2e.mjs` (skutočný Chrome + atrapa stránky). **Naživo na Bet365 NEoverené**; podrobnosti `docs/bet365-cdp.md`.
+  Na Macu: `/Users/richdotcom/surebet/bet365-automat/bet365-automat.command` (token zadáva používateľ sám, `config.json` nie je v gite).
