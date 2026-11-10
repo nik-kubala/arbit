@@ -115,6 +115,7 @@ SETTINGS = {
     "CRYPTO_INTERVAL_SEC": ("🪙 KRYPTO – kolo každej krypto stávkovky raz za X s (menej záťaže PulseScore kľúča)", "number"),
     "CRYPTO_SEND": ("🪙 KRYPTO – posielať do Telegramu (1 = áno, 0 = len zber na backtest)", "number"),
     "CRYPTO_MAX_AGE_MIN": ("🪙 KRYPTO – max. vek kurzu (min, 0 = bez limitu)", "number"),
+    "BET365_TENNIS_LISTS": ("Bet365 – tenisové zoznamy v Chrome (T101 ITF muži, T102 ITF ženy, T12 Challenger, T10 ATP, T11 WTA, T20, T15; prázdne = vypnuté)", "text"),
     "BET365_WEB_VERIFY": ("Bet365 – overiť kurz v Chrome pred odoslaním tipu (1 = áno; futbal)", "number"),
     "BET365_UNAVAILABLE_REJECT": ("Bet365 – stránka zápasu nie je k dispozícii: 1 = tip zahodiť, 0 = poslať s varovaním", "number"),
     "BET365_WEB_WAIT": ("Bet365 – ako dlho čakať na overenie v Chrome (s)", "number"),

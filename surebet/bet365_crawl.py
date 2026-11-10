@@ -153,7 +153,7 @@ def plan(events, now, enabled, hours=168, closeness=None, known=None, lists=None
                horizon_hours=min(hours or 168, 168), diag=diag)
     if enabled and lists:
         # Automat z nich skladá adresu sám (iba J/E + číslice); nič iné sa do adresy nedostane.
-        out.update(lists=[x for x in dict.fromkeys(lists) if re.fullmatch(r'[JE]\d{1,12}', str(x))][:40],
+        out.update(lists=[x for x in dict.fromkeys(lists) if re.fullmatch(r'[JET]\d{1,12}', str(x))][:40],
                    list_period=int(list_period), list_sec=float(list_sec))
     if enabled:
         try:   # čakajúce overenia tipov – prednostné ciele (pozri bet365_chrome.request_verify)
@@ -179,6 +179,6 @@ def verify_targets(pending, now):
         out.append(dict(event_id=str(event_id), home=home, away=away, home_key=name_key(home), away_key=name_key(away),
                         date_label=f'{local.day} {MONTHS[local.month-1]} {local:%H:%M}', start=start,
                         markets=sorted(markets), priority=-1, verify_at=at,
-                        **({'sport': 'tennis', 'comp': str(row['comp'])} if row.get('sport') == 'tennis'
+                        **({'sport': row['sport'], 'comp': str(row['comp'])} if row.get('sport') in ('tennis', 'volleyball')
                            and str(row.get('comp') or '').isdigit() else {})))
     return out[:10]

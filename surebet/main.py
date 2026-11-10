@@ -924,8 +924,8 @@ def _bet365_web_check(best):
     legs = [l for l in best.legs if l.bookmaker == "Bet365"]
     keys = {leg_market(best.market, l.outcome) for l in legs}
     comp = ""
-    if ev.sport == "tennis":                    # tenis: len víťaz zápasu; adresa potrebuje aj číslo súťaže
-        tr = next((bc.tennis_route(l.link) for l in legs if bc.tennis_route(l.link)), None)
+    if ev.sport in ("tennis", "volleyball"):    # len víťaz zápasu; adresa potrebuje aj číslo súťaže
+        tr = next((bc.tennis_route(l.link) for l in legs if bc.route_sport(l.link) == ev.sport), None)
         if not tr or keys != {"h2h"}:
             return "skip", best, ""
         comp, fi = tr
@@ -957,7 +957,7 @@ def _bet365_web_check(best):
     mk, ts, head = cap
     sh, sa = similarity(head["home"], ev.home), similarity(head["away"], ev.away)
     swapped = False
-    if ev.sport == "tennis" and max(sh, sa) < 0.9:      # tenis: stávkovky mávajú hráčov v opačnom poradí
+    if ev.sport in ("tennis", "volleyball") and max(sh, sa) < 0.9:      # tenis: stávkovky mávajú hráčov v opačnom poradí
         xh, xa = similarity(head["home"], ev.away), similarity(head["away"], ev.home)
         if min(xh, xa) >= 0.9:
             swapped, sh, sa = True, xh, xa
@@ -1335,7 +1335,7 @@ def _ext_wanted(events: list) -> None:
         from .hybrid import plan
         from .bet365_crawl import plan as bet365_plan, update_known
         known = update_known(events, time.time()) if config.BET365_CHROME_HYBRID else None
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known, config.BET365_CHROME_LISTS, config.BET365_LIST_PERIOD, config.BET365_LIST_SEC)}), encoding="utf-8")
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known, config.BET365_CHROME_LISTS + ([] if "tennis" in config._OFF else config.BET365_TENNIS_LISTS), config.BET365_LIST_PERIOD, config.BET365_LIST_SEC)}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")
@@ -1612,11 +1612,23 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         old_key, ekey = ekey, (("silent|" if silent else "") + stable) if stable else ekey
         with _sent_lock:
             prev = sent.get(ekey) or sent.get(old_key)
+        drop_edit = False
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
-            continue
+            # 10. 11. 2026 (používateľ): tip stále platí, ale zisk klesol (kurz sa pohol) -> prepísať pôvodnú správu
+            # na nový zisk a vklady. Bez novej správy; najviac raz za 30 s a len DROP_EDIT_WINDOW_SEC od odoslania.
+            _now = time.time()
+            if (not live and not silent and config.RESEND_DROP_DELTA > 0 and prev.get("mid")
+                    and best.profit_pct <= prev.get("profit", 0) - config.RESEND_DROP_DELTA
+                    and _now - prev.get("at", 0) >= 30
+                    and _now - prev.get("first_at", prev.get("at", 0)) < config.DROP_EDIT_WINDOW_SEC):
+                drop_edit = True
+            else:
+                continue
         # Zlepšenie už odoslaného: malé -> prepísať pôvodnú správu, veľké (RESEND_BIG) -> nová správa
         edit_mid = None
-        if prev is not None and prev.get("mid") and best.profit_pct < prev.get("profit", 0) + config.RESEND_BIG \
+        if drop_edit:
+            edit_mid = prev["mid"]
+        elif prev is not None and prev.get("mid") and best.profit_pct < prev.get("profit", 0) + config.RESEND_BIG \
                 and time.time() - prev.get("first_at", prev.get("at", 0)) < config.EDIT_WINDOW_SEC:
             edit_mid = prev["mid"]
         # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
@@ -1711,8 +1723,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if silent:
             res = True                 # len história a sledovanie, bez Telegramu
         elif edit_mid and hasattr(notifier, "edit"):
-            text = f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n" + text
+            text = (f"🔻 <i>zisk klesol {datetime.now().strftime('%H:%M')} – kurz sa zmenil (predtým {prev['profit']:.2f} %), "
+                    f"vklady sú prepočítané</i>\n" if drop_edit else
+                    f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n") + text
             res = notifier.edit(edit_mid, text) and edit_mid
+            if not res and drop_edit:
+                continue                   # pokles sa novou správou neposiela
             if not res:                    # pôvodná správa zmazaná / nedá sa upraviť -> poslať novú
                 log.warning("Úprava správy %s zlyhala – posielam novú", edit_mid)
                 edit_mid = None

@@ -245,6 +245,9 @@ INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet
 RESEND_DELTA = float(os.getenv("RESEND_DELTA", "0.5"))
 RESEND_BIG = float(os.getenv("RESEND_BIG", "2.0"))   # zlepšenie o 2 p.b.+ = nová správa, menšie = úprava pôvodnej
 EDIT_WINDOW_SEC = int(os.getenv("EDIT_WINDOW_SEC", "300"))   # správu upravovať len do X s od odoslania, potom nová (pípne)
+# Tip stále platí, ale zisk klesol aspoň o toľko p. b. -> prepísať pôvodnú správu (nový zisk a vklady). 0 = vypnuté.
+RESEND_DROP_DELTA = float(os.getenv("RESEND_DROP_DELTA", "0.5"))
+DROP_EDIT_WINDOW_SEC = int(os.getenv("DROP_EDIT_WINDOW_SEC", "3600"))   # ako dlho po odoslaní sa pokles ešte prepisuje
 HIGH_PROFIT_MAX_AGE_SEC = int(os.getenv("HIGH_PROFIT_MAX_AGE_SEC", "120"))  # tip nad WARN_ABOVE len s kurzami do X s
 # Ignorovať kurzy staršie ako X minút (0 = vypnuté, len sa zobrazí vek kurzu)
 MAX_ODDS_AGE_MIN = float(os.getenv("MAX_ODDS_AGE_MIN", "0"))
@@ -293,6 +296,9 @@ BET365_CHROME_HYBRID = os.getenv("BET365_CHROME_HYBRID", "0") == "1"
 # J13 zvyšok sveta, J12 Amerika), E<číslo> = stránka jednej ligy (číslo z adresy .../D1002/E114288831/G40/).
 # Prázdne = zoznamy vypnuté. Platí len pri BET365_CHROME_HYBRID=1.
 BET365_CHROME_LISTS = [x.strip() for x in os.getenv("BET365_CHROME_LISTS", "J99,J1,J3,J8,J15,J5,J17,J13,J12").split(",") if x.strip()]
+# Tenis (10. 11. 2026): prehľady okruhov „Vyhrá zápas“ na 24 h – T101 ITF muži, T102 ITF ženy, T12 Challenger, T10 ATP,
+# T11 WTA, T20 WTA Finals, T15 UTR. Skutočné kurzy Bet365 namiesto oneskorených z PulseScore. Prázdne = vypnuté.
+BET365_TENNIS_LISTS = [x.strip() for x in os.getenv("BET365_TENNIS_LISTS", "T101,T102,T12,T10,T11,T20,T15").split(",") if x.strip()]
 BET365_LIST_PERIOD = int(float(os.getenv("BET365_LIST_PERIOD", "2002")))     # kód obdobia v adrese prehľadu (F^2002)
 BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # ako často ten istý zoznam znova
 BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
