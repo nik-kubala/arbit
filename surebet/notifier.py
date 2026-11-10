@@ -34,6 +34,11 @@ def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str
         if base.startswith("totals_"):
             return f"Počet gólov (riadny čas): {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
         return _label(base, outcome, sport, home, away) + " (riadny čas)"
+    if market.startswith(("home_", "away_")):    # góly len jedného tímu
+        who = (home if market.startswith("home_") else away) or ("domácich" if market.startswith("home_") else "hostí")
+        base = market.split("_", 1)[1]
+        if base.startswith("totals_"):
+            return f"Počet gólov tímu {who}: {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
     if market.startswith("sets_"):         # volejbal: sety
         base = market[5:]
         if base.startswith("ah_"):
@@ -79,6 +84,8 @@ def market_label(market: str) -> str:
         return market_label(market[3:]) + " (riadny čas)"
     if market.startswith("sets_"):
         return "Sety " + market_label(market[5:])
+    if market.startswith(("home_", "away_")):
+        return ("Domáci " if market.startswith("home_") else "Hostia ") + market_label(market.split("_", 1)[1])
     if market.startswith("crossot_"):
         return {"crossot_home": "1 (s predĺž.) vs X2", "crossot_away": "2 (s predĺž.) vs 1X"}[market]
     if market.startswith("cross_"):

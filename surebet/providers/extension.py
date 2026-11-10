@@ -89,7 +89,7 @@ def ws_sample(book: str, n: int = 200) -> list[dict]:
     return out
 
 
-_NIKE_KEEP = {"Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+_NIKE_KEEP = {"Zápas", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
               "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"}
 _FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase",
                  "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Každý z tímov dá gól",
@@ -492,6 +492,10 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                         key = "1h_" + key
                     _add(ev, key, {"over": next(iter(over.values())), "under": next(iter(under.values()))},
                          "NikeSK", link, ts, {"over", "under"}, eid)
+        elif mname == "Počet gólov dom.":      # góly len domácich (viac/menej ako X.5), celý zápas
+            ou("home_")
+        elif mname == "Počet gólov hos.":
+            ou("away_")
         elif mname == "Handicap" and len(sel) == 2:
             hl = next((_num(k) for k in sel if k.startswith(home + " ")), None)
             al = next((_num(k) for k in sel if k.startswith(away + " ")), None)

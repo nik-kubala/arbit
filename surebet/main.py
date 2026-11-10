@@ -842,9 +842,8 @@ _TS_FAMILIES = ("h2h", "dc", "totals_", "1h_totals_", "ah_", "btts")
 def _swap_leg(key: str, out: str) -> tuple[str, str]:
     """Kľúč a výsledok z pohľadu stávkovky, ktorá má domácich a hostí naopak."""
     o = {"home": "away", "away": "home", "1X": "X2", "X2": "1X"}.get(out, out)
-    if key.startswith("ah_"):
-        from .markets import swapped_key
-        key = swapped_key(key)
+    from .markets import swapped_key
+    key = swapped_key(key)    # ah_, rt_ah_, sets_ah_ aj home_/away_totals_
     return key, o
 
 

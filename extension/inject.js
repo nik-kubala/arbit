@@ -10,7 +10,7 @@
   const wanted = (u) => RULES.some((r) => r.test(u));
   // Orezanie odpovede na to, čo server porovnáva (menej dát na upload; server oreže ešte raz)
   const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
-  const NIKE_KEEP = new Set(["Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+  const NIKE_KEEP = new Set(["Zápas", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
     "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"]);
   const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu", "Každý z tímov dá gól", "Počet setov"];
   const DOXX_SP = new Set([1, 4, 5, 23]);

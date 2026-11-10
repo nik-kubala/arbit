@@ -21,6 +21,26 @@ def parse_doxxbet(raw: dict, sport: str):
     return parse_ps_sk(raw, sport, "DOXXbet", "ps-doxxbet-sk", doxx_link)
 
 
+_NUM = __import__("re").compile(r"\d+(?:[.,]\d+)?")
+
+
+def _team_total_sel(x: dict, market: dict):
+    """Výber trhu 'góly jedného tímu' v tvare, ktorý číta spoločný parser (canonicalOutcome OVER/UNDER + line).
+    Čiara z `line` (na výbere alebo na trhu), inak z textu; smer z canonicalOutcome, inak z názvu (+/Viac, -/Menej)."""
+    out = str(x.get("canonicalOutcome") or "").upper()
+    label = str(x.get("name") or x.get("runner") or x.get("label") or "").strip()
+    if out not in ("OVER", "UNDER"):
+        low = label.lower()
+        out = "OVER" if low.startswith(("+", "viac", "over")) else "UNDER" if low.startswith(("-", "menej", "under")) else ""
+    line = x.get("line", market.get("line"))
+    if line is None:
+        found = _NUM.search(label)
+        line = found.group(0).replace(",", ".") if found else None
+    if not out or line is None:
+        return None
+    return dict(x, canonicalOutcome=out, line=line)
+
+
 def parse_ps_sk(raw: dict, sport: str, book: str, tag: str, link):
     if raw.get("live") or not all(raw.get(k) for k in ("home", "away", "startTime")):
         return None
@@ -39,6 +59,11 @@ def parse_ps_sk(raw: dict, sport: str, book: str, tag: str, link):
                     continue
             elif period != "FULL_TIME":
                 continue
+            elif canon in ("HOME_OVER_UNDER", "AWAY_OVER_UNDER"):
+                # góly len jedného tímu (celý zápas): home_totals_X / away_totals_X
+                prefix = "home_" if canon.startswith("HOME") else "away_"
+                canon = "OVER_UNDER"
+                m["selections"] = [s2 for s2 in (_team_total_sel(x, market) for x in market.get("selections") or []) if s2]
         elif sport == "icehockey":
             if period not in ("REGULAR_TIME", "FULL_TIME"):
                 continue
