@@ -1116,8 +1116,7 @@ def run():
         assert abs(sum(_stk(_t250)) - 250) < 1e-6 and "Vklad spolu: 250.00" in _t250, _t250
         # tlačidlá: predvolené + označená aktuálna suma
         _mk = _tc.markup(100)
-        assert [b["callback_data"] for b in _mk["inline_keyboard"][0]] == ["amt:50", "amt:100", "amt:200", "amt:500"]
-        assert _mk["inline_keyboard"][1][0]["callback_data"] == "ask" and "✅ 100" in _mk["inline_keyboard"][0][1]["text"]
+        assert _mk["inline_keyboard"] == [[{"text": "✍️ Vklad: 100 € – zmeniť", "callback_data": "ask"}]], _mk
         _tc.register(100, 77, _pa, "1", _sb29.event.start.timestamp())
         _tc.register(100, 78, _pa, "1", _sb29.event.start.timestamp())
         _tc.register(100, 79, _pa, "1", _sb29.event.start.timestamp())
@@ -1131,7 +1130,7 @@ def run():
         _tc.handle_update("1:TOK", _cbk("amt:200"), background=False)
         _ed = {c[1]["message_id"]: c[1] for c in _calls29 if c[0] == "editMessageText"}
         assert _tc.chat_amount(100) == 200 and set(_ed) == {77, 78}, set(_ed)
-        assert "Vklad spolu: 200.00" in _ed[77]["text"] and "✅ 200" in _ed[77]["reply_markup"]["inline_keyboard"][0][2]["text"]
+        assert "Vklad spolu: 200.00" in _ed[77]["text"] and "200 €" in _ed[77]["reply_markup"]["inline_keyboard"][0][0]["text"]
         # „✍️ Vklad“ -> výzva s poľom na zadanie
         _calls29.clear(); _tc.handle_update("1:TOK", _cbk("ask"))
         _pr = [c for c in _calls29 if c[0] == "sendMessage"][0][1]
@@ -1176,8 +1175,7 @@ def run():
         _tc.register(-200, 11, _pa, "1", _sb29.event.start.timestamp())
         assert not _tc.is_private(-200) and _tc.is_private(5) and _tc.chat_amount(-200) is None
         _mg = _tc.markup(-200)["inline_keyboard"]
-        assert [b["callback_data"] for b in _mg[0]] == ["amt:50", "amt:100", "amt:200", "amt:500"]
-        assert [b["callback_data"] for b in _mg[1]] == ["mine", "ask"]
+        assert len(_mg) == 1 and [b["callback_data"] for b in _mg[0]] == ["mine", "ask"]   # bez 50/100/200/500
         def _cg_cb(data, uid):
             return {"update_id": 1, "callback_query": {"id": "q", "data": data, "from": {"id": uid, "first_name": "U%d" % uid},
                                                        "message": {"message_id": 11, "chat": {"id": -200}}}}
@@ -1211,7 +1209,7 @@ def run():
         assert _tc.user_amount(3) == 120 and _tc.user_amount(1) == 500 and not [c for c in _cg if c[0] == "editMessageText"]
         # ✍️ Iná suma = odkaz do súkromného chatu s botom (funguje aj v kanáli); tam stačí napísať číslo
         _tc._USERNAMES["1:TOK"] = "SurebetBot"
-        _ask = _tc.markup(-200, "1:TOK")["inline_keyboard"][1][1]
+        _ask = _tc.markup(-200, "1:TOK")["inline_keyboard"][0][1]
         assert _ask["url"] == "https://t.me/SurebetBot?start=vklad" and "callback_data" not in _ask
         _cg.clear()
         _tc.handle_update("1:TOK", {"update_id": 5, "message": {"message_id": 1, "text": "/start vklad", "chat": {"id": 4, "type": "private"}, "from": {"id": 4}}})

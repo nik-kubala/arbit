@@ -36,7 +36,8 @@ TIPS_FILE = Path("telegram_tipy.pkl")         # {"chat:message_id": {...}} – v
 MAX_TIPS = 300
 MAX_CHATS = 2000
 POPUP_LIMIT = 200                              # Telegram: text okna max 200 znakov
-TEMP_MSG_SEC = 45                              # dočasná správa so vkladmi v skupine sa po čase zmaže
+TEMP_MSG_SEC = 45
+POLL_SEC = 8                                   # dlhé čakanie getUpdates; klik musí dôjsť do 15 s, inak ho Telegram zahodí                              # dočasná správa so vkladmi v skupine sa po čase zmaže
 MIN_AMOUNT, MAX_AMOUNT = 2.0, 100000.0
 REWRITE_MAX_AGE_SEC = 6 * 3600                # ostatné tipy sa prepočítajú len čerstvé
 REWRITE_MAX_COUNT = 25
@@ -188,19 +189,15 @@ def bot_username(token: str) -> str:
 
 
 def markup(chat_id, token: str = "") -> dict:
-    presets = config.TELEGRAM_VKLAD_PRESETS
+    # bez predvolených súm 50/100/200/500 (rozhodnutie používateľa 11. 11.) – každý si zadá vlastnú
     if not is_private(chat_id):                  # skupina/kanál: tlačidlá sú spoločné, suma je pre každého zvlášť
-        row1 = [{"text": f"{p:g} {config.CURRENCY}", "callback_data": f"amt:{p:g}"} for p in presets]
         name = bot_username(token)
         # vlastná suma: v kanáli sa nedá odpísať, preto súkromný chat s botom (funguje v kanáli aj skupine)
         ask = ({"text": "✍️ Iná suma", "url": f"https://t.me/{name}?start=vklad"} if name
                else {"text": "✍️ Iná suma", "callback_data": "ask"})
-        row2 = [{"text": "🧮 Môj vklad", "callback_data": "mine"}, ask]
-        return {"inline_keyboard": [row1, row2]}
+        return {"inline_keyboard": [[{"text": "🧮 Môj vklad", "callback_data": "mine"}, ask]]}
     cur = chat_amount(chat_id) or config.TELEGRAM_VKLAD_DEFAULT
-    row1 = [{"text": ("✅ " if abs(p - cur) < 0.005 else "") + f"{p:g}", "callback_data": f"amt:{p:g}"} for p in presets]
-    row2 = [{"text": f"✍️ Vklad: {cur:g} {config.CURRENCY} – zmeniť", "callback_data": "ask"}]
-    return {"inline_keyboard": [row1, row2]}
+    return {"inline_keyboard": [[{"text": f"✍️ Vklad: {cur:g} {config.CURRENCY} – zmeniť", "callback_data": "ask"}]]}
 
 
 def stakes_text(parts: dict, amount: float) -> str:
@@ -267,8 +264,11 @@ _SESSION = requests.Session()                  # opakované spojenie (bez novéh
 def _api(token: str, method: str, **payload):
     t0 = time.time()
     try:
-        r = _SESSION.post(f"https://api.telegram.org/bot{token}/{method}", json=payload,
-                          timeout=payload.get("timeout", 0) + 15)
+        if method == "getUpdates":               # vlastné spojenie, krátky limit: zaseknuté spojenie sa obnoví do pár sekúnd
+            r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=payload,
+                              timeout=(5, payload.get("timeout", 0) + 5))
+        else:
+            r = _SESSION.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=(5, 15))
     except requests.RequestException as ex:
         log.warning("Telegram %s nedostupný: %s", method, ex)
         return None
@@ -379,7 +379,7 @@ def _callback(token: str, cb: dict, background: bool) -> None:
                      text="Tento tip už nemám v pamäti – skús novší tip.")
             elif v is None:
                 _api(token, "answerCallbackQuery", callback_query_id=qid, show_alert=True,
-                     text="Najprv si vyber sumu (50 / 100 / 200 / 500) alebo stlač ✍️ Iná suma.")
+                     text="Najprv si nastav svoju sumu: stlač ✍️ Iná suma a napíš ju botovi.")
             elif private:                         # súkromný chat: správa je len tvoja – prepíše sa
                 _api(token, "answerCallbackQuery", callback_query_id=qid, text=f"Vklad {v:g} {config.CURRENCY}")
                 apply_amount(token, chat, v, mid, background)
@@ -507,7 +507,7 @@ def _poll(token: str) -> None:
     offset = None
     wait = 5
     while True:
-        payload = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
+        payload = {"timeout": POLL_SEC, "allowed_updates": ["message", "callback_query"]}
         if offset is not None:
             payload["offset"] = offset
         r = _api(token, "getUpdates", **payload)
