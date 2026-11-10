@@ -119,6 +119,14 @@ def set_chat_amount(chat_id, amount: float) -> None:
     _set_amount(str(chat_id), amount)
 
 
+def _n(v) -> str:
+    """Suma bez vedeckého zápisu: 1000000 -> '1 000 000', 250.5 -> '250.5'."""
+    v = float(v)
+    whole = abs(v - round(v)) < 0.005
+    txt = f"{v:,.0f}" if whole else f"{v:,.2f}".rstrip("0").rstrip(".")
+    return txt.replace(",", " ")
+
+
 def parse_amount(text: str) -> float | None:
     """'/vklad 250', '250,5 €', '250' -> číslo; mimo rozsahu / nezmysel -> None."""
     t = re.sub(r"^/\w+(@\w+)?", "", text.strip()).strip()
@@ -197,7 +205,7 @@ def markup(chat_id, token: str = "") -> dict:
                else {"text": "✍️ Iná suma", "callback_data": "ask"})
         return {"inline_keyboard": [[{"text": "🧮 Môj vklad", "callback_data": "mine"}, ask]]}
     cur = chat_amount(chat_id) or config.TELEGRAM_VKLAD_DEFAULT
-    return {"inline_keyboard": [[{"text": f"✍️ Vklad: {cur:g} {config.CURRENCY} – zmeniť", "callback_data": "ask"}]]}
+    return {"inline_keyboard": [[{"text": f"✍️ Vklad: {_n(cur)} {config.CURRENCY} – zmeniť", "callback_data": "ask"}]]}
 
 
 def stakes_text(parts: dict, amount: float) -> str:
@@ -210,9 +218,9 @@ def stakes_text(parts: dict, amount: float) -> str:
     payout = min(l.stake * l.price for l in sb.legs)
     tail = f"Výplata {payout:.2f} {cur} · zisk {payout - sb.total_stake:+.2f} {cur} ({sb.profit_pct:.2f} %)"
     for pick_len in (40, 22, 0):
-        lines = [f"Vklad {sb.total_stake:g} {cur}:"]
+        lines = [f"Vklad {_n(sb.total_stake)} {cur}:"]
         for (n, pick), l in zip(names, sb.legs):
-            lines.append(f"{n}{' ' + pick[:pick_len] if pick_len else ''} @{l.price}: {l.stake:g} {cur}")
+            lines.append(f"{n}{' ' + pick[:pick_len] if pick_len else ''} @{l.price}: {_n(l.stake)} {cur}")
         text = "\n".join(lines + [tail])
         if len(text) <= POPUP_LIMIT:
             return text
@@ -383,7 +391,7 @@ def _callback(token: str, cb: dict, background: bool) -> None:
                 _api(token, "answerCallbackQuery", callback_query_id=qid, show_alert=True,
                      text="Najprv si nastav svoju sumu: stlač ✍️ Iná suma a napíš ju botovi.")
             elif private:                         # súkromný chat: správa je len tvoja – prepíše sa
-                _api(token, "answerCallbackQuery", callback_query_id=qid, text=f"Vklad {v:g} {config.CURRENCY}")
+                _api(token, "answerCallbackQuery", callback_query_id=qid, text=f"Vklad {_n(v)} {config.CURRENCY}")
                 apply_amount(token, chat, v, mid, background)
             else:                                 # skupina/kanál: správa je spoločná – vklady ukáž len klikajúcemu
                 if data.startswith("amt:") and uid is not None:
@@ -438,7 +446,7 @@ def _message(token: str, upd: dict, background: bool) -> None:
     arg = text if is_answer else re.sub(r"^/vklad(@\w+)?", "", text).strip()
     cur = (chat_amount(chat) or config.TELEGRAM_VKLAD_DEFAULT) if private else user_amount(uid)
     if not arg:
-        shown = f"<b>{cur:g} {config.CURRENCY}</b>" if cur else "nenastavený"
+        shown = f"<b>{_n(cur)} {config.CURRENCY}</b>" if cur else "nenastavený"
         msg_text = f"Tvoj vklad: {shown}. Zmena: <code>/vklad 250</code>"
         if private:
             _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", text=msg_text, **reply)
@@ -447,7 +455,7 @@ def _message(token: str, upd: dict, background: bool) -> None:
         return
     v = parse_amount(arg)
     if v is None:
-        bad = f"Neplatná suma. Napíš číslo od {MIN_AMOUNT:g} do {MAX_AMOUNT:g} (napr. 250)."
+        bad = f"Neplatná suma. Napíš číslo od {_n(MIN_AMOUNT)} do {_n(MAX_AMOUNT)} (napr. 250)."
         if private:
             _api(token, "sendMessage", chat_id=chat, text=bad, **reply)
         else:
@@ -464,13 +472,13 @@ def _message(token: str, upd: dict, background: bool) -> None:
         if not private:                          # skupina: ukáž vklady tomu, kto napísal (dočasná správa)
             tip = _tip(chat, tip_mid) if tip_mid else None
             name = (user.get("first_name") or "").strip()
-            body = stakes_text(tip["parts"], v) if tip else f"Vklad {v:g} {config.CURRENCY} uložený – klikni 🧮 Môj vklad pod tipom."
+            body = stakes_text(tip["parts"], v) if tip else f"Vklad {_n(v)} {config.CURRENCY} uložený – klikni 🧮 Môj vklad pod tipom."
             _temp(token, chat, f"{name}: {body}" if name else body, tip_mid, background=background)
     elif private:
         _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", **reply,
-             text=f"✅ Vklad: <b>{v:g} {config.CURRENCY}</b> – tipy prepočítané.")
+             text=f"✅ Vklad: <b>{_n(v)} {config.CURRENCY}</b> – tipy prepočítané.")
     else:
-        _temp(token, chat, f"✅ Vklad {v:g} {config.CURRENCY} uložený – klikni 🧮 Môj vklad pod tipom.",
+        _temp(token, chat, f"✅ Vklad {_n(v)} {config.CURRENCY} uložený – klikni 🧮 Môj vklad pod tipom.",
               msg.get("message_id"), ttl=20, background=background)
 
 
@@ -479,7 +487,7 @@ def _personal(token: str, chat, uid, text: str, is_answer: bool, reply: dict) ->
     prompt = {"reply_markup": {"force_reply": True, "input_field_placeholder": "250"}}
     if text.startswith(("/start", "/pomoc", "/help")):
         cur = user_amount(uid)
-        now = f" Teraz máš <b>{cur:g} {config.CURRENCY}</b>." if cur else ""
+        now = f" Teraz máš <b>{_n(cur)} {config.CURRENCY}</b>." if cur else ""
         _api(token, "sendMessage", chat_id=chat, parse_mode="HTML",
              text=f"🧮 <b>Kalkulačka vkladov</b>{now}\nNapíš sumu, ktorú chceš staviť na jeden tip. "
                   "Potom v skupine pod tipom klikni <b>🧮 Môj vklad</b> – ukáže ti vklady na každú stávkovku.")
@@ -488,12 +496,12 @@ def _personal(token: str, chat, uid, text: str, is_answer: bool, reply: dict) ->
     arg = text if is_answer else re.sub(r"^/vklad(@\w+)?", "", text).strip()
     v = parse_amount(arg) if arg else None
     if v is None:
-        _api(token, "sendMessage", chat_id=chat, text=f"Neplatná suma. Napíš číslo od {MIN_AMOUNT:g} do {MAX_AMOUNT:g} (napr. 250).",
+        _api(token, "sendMessage", chat_id=chat, text=f"Neplatná suma. Napíš číslo od {_n(MIN_AMOUNT)} do {_n(MAX_AMOUNT)} (napr. 250).",
              **reply, **prompt)
         return
     set_user_amount(uid, v)
     _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", **reply,
-         text=f"✅ Tvoj vklad: <b>{v:g} {config.CURRENCY}</b>. Vráť sa do skupiny a pod tipom klikni <b>🧮 Môj vklad</b>.")
+         text=f"✅ Tvoj vklad: <b>{_n(v)} {config.CURRENCY}</b>. Vráť sa do skupiny a pod tipom klikni <b>🧮 Môj vklad</b>.")
 
 
 def _safe_handle(token: str, upd: dict) -> None:

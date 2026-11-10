@@ -1224,6 +1224,7 @@ def run():
         assert not _cg and _tc.user_amount(4) == 275
         # dlhé názvy: okno sa zmestí do 200 znakov
         assert len(_tc.stakes_text(_pa, 99999)) <= 200 and len(_tc.stakes_text(_pa, 1000000)) <= 200
+        assert "e+" not in _tc.stakes_text(_pa, 1000000) and _tc._n(1000000) == "1 000 000" and _tc._n(250.5) == "250.5"
     finally:
         _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29g
     # 32 súbežných klikov a rovnako veľa spojení na Telegram (inak sa spojenia pri návale otvárajú nanovo)
