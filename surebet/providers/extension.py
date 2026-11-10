@@ -160,6 +160,22 @@ def save_capture(item: dict) -> bool:
             f.write_text(json.dumps(cur), encoding="utf-8")
             log.warning("Rozšírenie: %s blokuje (HTTP %s) – zber na 30 min zastavený", book, (data or {}).get("status"))
         return True
+    if url.endswith("/__surebet_state"):            # 10. 11.: stav zberača v karte (diagnostika: prečo nezbiera)
+        book = next((b for h, b in _WS_BOOK.items() if h in url), None)
+        if book and isinstance(data, dict):
+            ROOT.mkdir(exist_ok=True)
+            f = ROOT / "collector_state.json"
+            try:
+                cur = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+            except ValueError:
+                cur = {}
+            rows = [r for r in cur.get(book, []) if isinstance(r, dict) and time.time() - r.get("at", 0) < 120
+                    and r.get("tab") != str(data.get("tab"))[:20]]
+            keep = {k: v for k, v in data.items() if isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 80)}
+            rows.append(dict(keep, at=time.time(), tab=str(data.get("tab"))[:20]))
+            cur[book] = rows[-6:]
+            f.write_text(json.dumps(cur), encoding="utf-8")
+        return True
     book = book_of(url)
     if not book or data is None:
         return False

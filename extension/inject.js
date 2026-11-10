@@ -188,7 +188,7 @@
   // Preto čakanie odpočítavajú aj "tiky" z pozadia rozšírenia (každých 100 ms) – tie brzdené nie sú.
   const waiters = [];
   const wake = () => { const now = Date.now(); for (let i = waiters.length - 1; i >= 0; i--) if (waiters[i][0] <= now) { waiters[i][1](); waiters.splice(i, 1); } };
-  window.addEventListener("message", (e) => { if (e.source === window && e.data && e.data.__surebetTick) wake(); });
+  window.addEventListener("message", (e) => { if (e.source === window && e.data && e.data.__surebetTick) { if (typeof DIAG !== "undefined") DIAG.tickAt = Date.now(); wake(); } });
   const sleep = (ms) => new Promise((r) => { waiters.push([Date.now() + ms, r]); setTimeout(wake, ms); });
   let last = 0;
   // Tipsport (10. 11., na žiadosť používateľa): len cielené žiadosti, strop 3/s (bolo 1/s); ďalej platí aj nastavenie rps v rozšírení.
@@ -217,6 +217,8 @@
   let blockedUntil = 0;
   try { blockedUntil = Number(localStorage.getItem(BLOCK_KEY)) || 0; } catch (e) {}
   const FETCH_TIMEOUT_MS = 20000;
+  // Diagnostika zberača (10. 11.): prečo karta nezbiera – posiela sa serveru každých 20 s (URL /__surebet_state).
+  const DIAG = { ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, roundAt: 0, roundEnd: 0, rounds: 0, tickAt: 0, born: Date.now() };
   const TIMEOUT = {};
   const getJ = async (url, init) => {
     if (Date.now() < blockedUntil) return null;
@@ -235,12 +237,14 @@
         window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
         return null;
       }
+      DIAG.lastStatus = r.status;
+      if (r.ok) { DIAG.ok++; DIAG.lastOk = Date.now(); } else { DIAG.fail++; DIAG.lastFail = Date.now(); }
       return r.ok ? r.json() : null;
     })();
     // Časový limit: požiadavka, na ktorú stávkovka neodpovie, inak zasekne celé kolo aj horúcu slučku
     // (a detail zápasu ostane navždy "rozbehnutý"). Čas odmeriava sleep (tiky z pozadia), nie setTimeout.
     const res = await Promise.race([work, sleep(FETCH_TIMEOUT_MS).then(() => TIMEOUT)]);
-    if (res === TIMEOUT) { work.catch(() => {}); if (ctl) { try { ctl.abort(); } catch (e) {} } return null; }
+    if (res === TIMEOUT) { DIAG.timeout++; DIAG.lastFail = Date.now(); DIAG.lastStatus = -1; work.catch(() => {}); if (ctl) { try { ctl.abort(); } catch (e) {} } return null; }
     return res;
   };
   const site = /tipsport\.sk$/.test(location.hostname) ? "tipsport" : /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike"
@@ -383,12 +387,27 @@
     }
   });
   if (site && ROUND[site]) (async () => {
+    for (;;) {                                            // stav zberača pre panel – nezávisle od hlavnej slučky
+      await sleep(20000);
+      let lock = null; try { lock = JSON.parse(localStorage.getItem(LOCK) || "null"); } catch (e) {}
+      const now = Date.now(), ago = (t) => t ? Math.round((now - t) / 1000) : -1;
+      window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_state", body: null, data: {
+        site, tab: tabId, born: ago(DIAG.born), collect: !!CFG.collect, rps: Number(CFG.rps) || 0, hidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+        leader: !!lock && lock.id === tabId, lock_other_age: lock && lock.id !== tabId ? ago(lock.t) : -1,
+        blocked_for: blockedUntil > now ? Math.round((blockedUntil - now) / 1000) : 0,
+        wanted: WANTED.length, hot: HOT.length, hybrid: !!HYBRID.enabled, fill: (HYBRID.fill || []).length,
+        rounds: DIAG.rounds, round_start: ago(DIAG.roundAt), round_end: ago(DIAG.roundEnd), running: DIAG.roundAt > DIAG.roundEnd,
+        ok: DIAG.ok, fail: DIAG.fail, timeout: DIAG.timeout, last_ok: ago(DIAG.lastOk), last_fail: ago(DIAG.lastFail),
+        last_status: DIAG.lastStatus, tick: ago(DIAG.tickAt), err: DIAG.err || "" } }, "*");
+    }
+  })();
+  if (site && ROUND[site]) (async () => {
     await sleep(8000);                                   // nech sa stránka najprv sama načíta
     hotLoop();
     if (site === "fortuna" || site === "doxxbet") fillLoop();
     setInterval(() => { try { const l = JSON.parse(localStorage.getItem(LOCK) || "null"); if (l && l.id === tabId) localStorage.setItem(LOCK, JSON.stringify({ id: tabId, t: Date.now() })); } catch (e) {} }, 10000);
     for (;;) {
-      if (CFG.collect && Date.now() >= blockedUntil && iAmLeader()) { try { await ROUND[site](); } catch (e) {} }
+      if (CFG.collect && Date.now() >= blockedUntil && iAmLeader()) { DIAG.roundAt = Date.now(); try { await ROUND[site](); } catch (e) { DIAG.err = String(e && e.message || e).slice(0, 80); } DIAG.roundEnd = Date.now(); DIAG.rounds++; }
       // Ponuka má vlastné intervaly (due). Detaily sa nesmú zaseknúť za pauzou
       // celého kola (predtým až 120 s napriek naplánovanej čerstvosti 30/60 s).
       await sleep(1000);

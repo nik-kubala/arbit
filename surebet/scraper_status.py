@@ -100,6 +100,7 @@ def report(now=None, state_path=Path('state.json')):
             'status': 'passed' if p.get('acknowledged_at') else 'pending' if now <= p['deadline'] else 'expired'}
     sources = []
     blocked = _read(ext.ROOT / 'blocked.json')
+    collectors = _read(ext.ROOT / 'collector_state.json')
     for book in ext.BOOKS:
         stats = []
         for path in (ext.ROOT / book).glob('*.json'):
@@ -125,7 +126,9 @@ def report(now=None, state_path=Path('state.json')):
         sources.append(dict(book=book, name=ext.BOOKS.get(book, book), files=info.get('files', 0),
                             last_received=last, age=max(0, now-last) if last else None,
                             status='blocked' if info.get('blocked') else 'missing' if not last else 'fresh' if now-last <= 120 else 'stale',
-                            sample=sample))
+                            sample=sample,
+                            collector=[r for r in (collectors.get(book) or []) if isinstance(r, dict)
+                                       and now - _number(r.get('at')) < 90] if isinstance(collectors, dict) else []))
     state = _read(state_path)
     b365plan = (_read(ext.ROOT / 'wanted.json').get('bet365') or {})
     b365plan = dict(total=b365plan.get('total'), diag=b365plan.get('diag')) if isinstance(b365plan, dict) else {}
