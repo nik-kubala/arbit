@@ -1366,7 +1366,7 @@ def _hybrid_shadow_run(events, pair_sources, shadow_events) -> None:
             evs, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
             max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
             books=config.MY_BOOKS or None, **kw))
-    row = hybrid_shadow.run(events, pair_sources, shadow_events, find)
+    row = hybrid_shadow.run(events, pair_sources, shadow_events, find, priority=_closeness)
     if row and time.time() - _SHADOW_LOG[0] > 600:
         _SHADOW_LOG[0] = time.time()
         s = hybrid_shadow.summary(hours=1)

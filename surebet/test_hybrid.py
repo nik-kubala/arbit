@@ -21,7 +21,7 @@ class HybridTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.patches = [patch.object(ext, "ROOT", Path(self.tmp.name)), patch.object(ext, "verify_online", return_value=False),
                         patch.multiple(config, HYBRID_ENABLED=True, HYBRID_PS_MAX_AGE_SEC=120,
-                                       HYBRID_CHROME_MAX_AGE_SEC=120, HYBRID_TIPSPORT_PER_MIN=10)]
+                                       HYBRID_CHROME_MAX_AGE_SEC=120, HYBRID_TIPSPORT_PER_MIN=10, HYBRID_TIPSPORT_PER_SCAN=1)]
         for p in self.patches:
             p.start(); self.addCleanup(p.stop)
         hybrid._CACHE.clear(); hybrid._REQUESTED.clear(); hybrid._BUDGET.clear()
@@ -147,6 +147,19 @@ class HybridTests(unittest.TestCase):
             self.assertIn("110",{c.args[1] for c in request.call_args_list[10:]})
             self.assertIn("111",{c.args[1] for c in request.call_args_list[10:]})
 
+    def test_tipsport_several_requests_per_scan_within_minute_budget(self):
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(300,320)]
+        with patch.multiple(config,HYBRID_TIPSPORT_PER_MIN=12,HYBRID_TIPSPORT_PER_SCAN=5), \
+                patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            hybrid.apply(events,now=self.now)
+            self.assertEqual(request.call_count,5)
+            hybrid.apply(events,now=self.now+2)
+            self.assertEqual(request.call_count,10)
+            hybrid.apply(events,now=self.now+4)
+            self.assertEqual(request.call_count,12)      # minútový strop
+            ids=[c.args[1] for c in request.call_args_list]
+            self.assertEqual(len(ids),len(set(ids)))     # žiadny zápas dvakrát
+
     def test_tipsport_budget_prefers_matches_near_surebet(self):
         """10. 11.: rozpočet 10/min sa neminie naslepo – najprv zápas, ktorý je najbližšie k surebetu."""
         events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(200,206)]
@@ -197,6 +210,17 @@ class HybridTests(unittest.TestCase):
         self.assertNotIn("FortunaSK", {q.bookmaker for outs in prod_events[0].markets.values()
                                         for qs in outs.values() for q in qs})   # ostrý zoznam sa nezmenil
         self.assertEqual(hybrid._PLAN, before)    # dry: plán pre Chrome sa nemení
+
+    def test_shadow_requests_tipsport_but_keeps_plan_and_stats(self):
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(400,410)]
+        plan_before,stats_before=dict(hybrid._PLAN),dict(hybrid._STATS)
+        with patch.multiple(config,HYBRID_TIPSPORT_PER_MIN=8,HYBRID_TIPSPORT_PER_SCAN=1), \
+                patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            counts=hybrid.apply(events,now=self.now,dry=True,requests=True,per_scan=8)
+            self.assertEqual(request.call_count,8); self.assertEqual(counts["tipsport_requested"],8)
+            hybrid.apply(events,now=self.now+1,dry=True)          # dry bez requests: nič ďalšie
+            self.assertEqual(request.call_count,8)
+        self.assertEqual((hybrid._PLAN,hybrid._STATS),(plan_before,stats_before))
 
     def test_nike_is_not_touched_by_hybrid(self):
         e = self.apply(self.ev("pulsescore", 1000, 5, book="NikeSK"))
