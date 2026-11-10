@@ -84,6 +84,7 @@ def build_providers(demo: bool):
     ps_books = list(config.PULSESCORE_BOOKS)
     ps_books += [b for b in config.CRYPTO_BOOKS if b not in ps_books]   # krypto režim: vlastný limit každej stávkovky
     ps_real = list(ps_books)       # zdroje, ktoré naozaj nahrádzajú Chrome (bez tieňových)
+    ps_books += [b for b in config.MARKET_FETCH if b not in ps_books]   # regionálne trhy (regional.py)
     if config.HYBRID_ENABLED or config.HYBRID_SHADOW:
         for _b in ("fortuna-sk", "doxxbet-sk"):     # 10. 11.: hybrid aj pre DOXXbet (je na PulseScore)
             if _b not in ps_books:
@@ -155,7 +156,9 @@ def build_providers(demo: bool):
     if ps_books and config.PULSESCORE_KEY:
         from .providers.pulsescore import PulseScoreBook
         for book in ps_books:
-            p = PulseScoreBook(config.PULSESCORE_KEY, book, config.PULSESCORE_BOOKS_SPORTS,
+            _mkt = book in config.MARKET_FETCH
+            p = PulseScoreBook(config.PULSESCORE_KEY, book,
+                               config.MARKET_SPORTS if _mkt else config.PULSESCORE_BOOKS_SPORTS,
                                near_hours=config.PULSESCORE_NEAR_HOURS,
                                far_interval_sec=config.PULSESCORE_FAR_INTERVAL_SEC,
                                max_hours=config.MAX_HOURS_AHEAD)
@@ -163,6 +166,8 @@ def build_providers(demo: bool):
             # stávkoviek každé 2 s je podozrivé z 429 na Bet365 (prvé 429 hneď po zapnutí krypto zberu)
             iv = config.CRYPTO_INTERVAL_SEC if (book in config.CRYPTO_BOOKS and book not in config.PULSESCORE_BOOKS) \
                 else config.PULSESCORE_BOOKS_INTERVAL_SEC
+            if _mkt:
+                iv = config.MARKET_INTERVAL_SEC
             providers.append(Throttled(p, iv, p.name, group=p.group))
     if "polymarket" in config.PROVIDERS:
         from .providers.polymarket import Polymarket
@@ -1409,6 +1414,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         except Exception:  # noqa: BLE001
             log.exception("Bet365 zoznamy z Chrome zlyhali")
     events = merge_sources(pair_sources)
+    market_events = None
+    if not live and config.MARKET_DEFS:          # regionálne trhy: vlastný sken; ich stávkovky nejdú do hlavného
+        from . import regional
+        market_events = events
+        events = regional.strip_market_only(events)
     if b365_lists:
         from .bet365_chrome import prefer_lists
         prefer_lists(events)                     # v 1/X/2 ostane jeden zdroj Bet365 (čerstvé PS, inak novší)
@@ -1650,6 +1660,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             new += _crypto_scan(events, notifier, sent, first_seen)
         except Exception:  # noqa: BLE001 – krypto doplnok nesmie zastaviť hlavný sken
             log.exception("Krypto sken zlyhal")
+    if market_events is not None:
+        try:
+            from . import regional
+            new += regional.scan(market_events, notifier, sent, _sent_lock)
+        except Exception:  # noqa: BLE001 – trhy nesmú zastaviť hlavný sken
+            log.exception("Sken regionálnych trhov zlyhal")
     log.info("%sZápasov: %d, surebetov: %d, nových správ: %d", "LIVE " if live else "",
              len(events), len(surebets), new)
     if not live:

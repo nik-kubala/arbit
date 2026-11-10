@@ -278,6 +278,23 @@ BOOK_NAMES = {"tipsport": "TipsportCZ", "ps3838": "Pinnacle (PS3838)", "stake": 
               "kalshi": "Kalshi", "polymarket": "Polymarket (PS)"}
 BOOK_NAMES.update({"orbitxch": "Orbit (Betfair)", "bfb247": "BFB247 (Betfair)"})
 BOOK_NAMES.update({"betonline": "BetOnline", "bovada": "Bovada", "1xbet": "1xBet"})
+# Regionálne trhy (regional.py) – slugy overené 10. 11. 2026 v dokumentácii PulseScore (/api/<slug>/doc-json)
+BOOK_NAMES.update({
+    "willhill": "William Hill", "ladbrokes": "Ladbrokes", "paddypower": "Paddy Power", "betfred": "Betfred", "skybet": "Sky Bet",
+    "betfair-sb": "Betfair Sportsbook", "betmgm-couk": "BetMGM (UK)", "10bet": "10Bet (UK)", "betway": "Betway",
+    "starsports": "Star Sports", "netbet": "NetBet", "unibet-uk": "Unibet UK", "fitzdares-uk": "Fitzdares (UK)",
+    "888sport-uk": "888sport (UK)", "boylesports-uk": "BoyleSports (UK)",
+    "betmgm": "BetMGM (US)", "betrivers": "BetRivers", "hardrock": "Hard Rock Bet", "betparx": "BetPARX", "borgata": "Borgata",
+    "unibetau": "Unibet AU", "sportsbet-com-au": "Sportsbet AU", "betright": "BetRight", "tab": "TAB (AU)",
+    "ladbrokes-au": "Ladbrokes (AU)", "betdeluxe-au": "BetDeluxe (AU)", "betr-au": "Betr (AU)",
+    "betano-de": "Betano (DE)", "admiralbet-de": "AdmiralBet (DE)", "neobet": "NEO.bet", "merkur": "Merkur Bets",
+    "betathome": "Bet-at-home", "bwin-de": "Bwin (DE)", "winamax-de": "Winamax (DE)", "interwetten-de": "Interwetten (DE)",
+    "tipwin-de": "Tipwin (DE)",
+    "bwin": "Bwin", "betmgm-nl": "BetMGM (NL)", "chance": "Chance", "mozzart": "Mozzart", "winamax-es": "Winamax (ES)",
+    "betano-cz": "Betano (CZ)",
+    "betclic": "Betclic", "unibet-fr": "Unibet FR", "winamax": "Winamax", "pmu": "PMU",
+    "sisal": "Sisal", "eplay24-it": "Eplay24 (IT)", "eurobet-it": "Eurobet (IT)", "betpoint-it": "Betpoint (IT)",
+    "planetwin365-it": "Planetwin365 (IT)"})
 BOOK_NAMES["fortuna-sk"] = "FortunaSK"  # rovnaká identita ako vlastný zber, nie ďalšia stávkovka
 BOOK_NAMES["doxxbet-sk"] = "DOXXbet"    # 10. 11.: DOXXbet je na PulseScore, identita ako zo zberu z Chrome
 SK_BOOKS = ("fortuna-sk", "doxxbet-sk")  # stávkovky s rovnakou schémou (canonicalMarket/period), parser fortuna_pulsescore
