@@ -86,8 +86,12 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
   await pr.tick();const rlBefore=rl;pn+=1;pp.at=pn;
   pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,true,'prvé nenačítanie = jeden reload');assert.match(pr.s.reason,/ešte raz/);
   await pr.tick();assert.equal(rl,rlBefore+1);
-  pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,false,'druhé nenačítanie zastaví');assert.match(pr.s.reason,/ani po opakovanom/);
+  pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,true,'druhé nenačítanie = pauza 5 min, nie STOP');assert.match(pr.s.reason,/ani po opakovanom.*5 min \(pokus 1\/6\)/);
   assert.equal(rl,rlBefore+1,'najviac jeden opakovaný reload');
+  const skBefore=pr.s.skipped;pn+=100;pp.at=pn;await pr.tick();assert.ok(pr.s.pauseUntil>pn,'počas pauzy sa nič nedeje');assert.equal(rl,rlBefore+1);
+  pn+=205;pp.at=pn;await pr.tick();assert.equal(pr.s.pauseUntil,0,'po 5 min pokračuje ďalším cieľom');assert.equal(pr.s.skipped,skBefore+1);
+  for(let i=2;i<=6;i++){await pr.pause('Test');assert.equal(pr.s.active,true);pr.s.pauseUntil=0;}
+  await pr.pause('Test');assert.equal(pr.s.active,false,'po 6 pauzách po sebe STOP');assert.match(pr.s.reason,/6 pokusoch/);
   console.log('OK Bet365 nenačítaný detail: jeden reload, potom STOP.');
 }
 

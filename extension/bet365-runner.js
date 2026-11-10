@@ -61,6 +61,14 @@
       this.ready=true;await this.save();
     }
     visit(sender){if(sender.tab?.id!==this.s.tabId)return null;return {...this.s,target:this.s.target};}
+    // 10. 11.: stránka sa nenačítala -> automat sa nezastaví natrvalo, ale počká 5 min a skúsi ďalší cieľ (max. 6× po sebe,
+    // potom STOP). Blokácia/overenie stránky (msg.blocked) ostáva okamžitý STOP – tú neobchádzame.
+    async pause(reason){
+      this.s.pauses=(this.s.pauses||0)+1;
+      if(this.s.pauses>6)return await this.stop(reason+'; ani po 6 pokusoch – skontroluj kartu');
+      this.s.pauseUntil=this.now()+300;this.s.reason=reason+'; skúsim znova o 5 min (pokus '+this.s.pauses+'/6)';
+      await this.save();return this.status();
+    }
     async stop(reason='Zastavené používateľom'){this.s.active=false;this.s.reason=reason;await this.save();return this.status();}
     async useTab(tabId){
       const tab=await this.api.tabs.get(tabId);
@@ -131,6 +139,7 @@
       if(ready)this.s.readyAt=this.now();
     }
     async advance(){
+      this.s.pauses=0;      // stránka sa načítala -> počítadlo pauz od nuly
       if(this.s.phase==='list'){this.listVisited.set(this.s.target.list,this.now());this.s.lastKind='list';this.s.lists_done=(this.s.lists_done||0)+1;this.s.done++;return await this.next();}
       if(this.s.phase==='main'&&this.s.target.markets.some(k=>k.startsWith('ah_'))){this.s.phase='asian';return this.navigate();}
       this.visited.set(this.s.target.event_id,this.now());this.s.lastKind='detail';this.s.done++;await this.next();
@@ -144,9 +153,15 @@
         // Počas čakania na plán stránka neplynie: po návrate plánu nový 20 s limit, inak okamžitý falošný STOP „Detail sa nenačítal“.
         if(this.s.planWait){this.s.planWait=0;this.s.entered=this.now();}
         if(this.s.target&&(this.s.target.list?!this.lists().includes(this.s.target.list):!this.candidates().some(t=>t.event_id===this.s.target.event_id))){if(!this.s.target.list)this.visited.set(this.s.target.event_id,this.now());this.s.target=null;}
+        if(this.s.pauseUntil){
+          if(this.now()<this.s.pauseUntil)return;
+          this.s.pauseUntil=0;this.s.skipped++;
+          if(this.s.target){if(this.s.target.list)this.listVisited.set(this.s.target.list,this.now());else this.visited.set(this.s.target.event_id,this.now());}
+          this.s.target=null;this.s.retried=false;this.s.waitReload=false;return await this.next();
+        }
         if(!this.s.target)return await this.next();
         let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){return await this.stop('Karta bola zatvorená');}
-        if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.stop('Načítanie stránky prekročilo 30 s; skontroluj kartu');return;}
+        if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.pause('Načítanie stránky prekročilo 30 s');return;}
         if(!this.same(tab.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
         if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
         if(this.s.hidden){this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();return;}
@@ -167,7 +182,7 @@
           if(!this.s.observed){
             // Jedno znovunačítanie na cieľ/sekciu, potom STOP (žiadne nekonečné retry).
             if(!this.s.retried){this.s.retried=true;this.s.waitReload=true;this.s.entered=this.now();this.s.reason='Detail sa nenačítal; skúšam ešte raz načítať';await this.save();return;}
-            return await this.stop('Detail sa nenačítal ani po opakovanom načítaní; skontroluj kartu');
+            return await this.pause('Detail sa nenačítal ani po opakovanom načítaní');
           }
           this.s.skipped++;return await this.advance();
         }
