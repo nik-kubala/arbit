@@ -915,6 +915,9 @@ _B365_NORUN: dict[str, float] = {}    # Bet365 ID zápasu -> odkedy čakáme na 
 _B365_PEND: dict[str, float] = {}     # Bet365 ID zápasu -> kedy sme žiadali overenie v Chrome
 
 
+_B365_RETRY: set = set()        # zápasy, pre ktoré sa po „stránka nesedí“ už žiadal druhý záber
+
+
 def _bet365_web_check(best):
     """("wait"|"reject"|"ok"|"skip", surebet, poznámka). Bet365 noha sa overí kurzom priamo zo stránky Bet365:
     automat v Chrome otvorí detail zápasu prednostne. "skip" = overenie sa nedá použiť (iný šport, automat nebeží)."""
@@ -973,7 +976,17 @@ def _bet365_web_check(best):
             swapped, sh, sa = True, xh, xa
     # Tenis: čas začiatku sa medzi stávkovkami líši (program dňa vs. odhad) -> rozhodujú obe mená; futbal: dátum + strana.
     if (min(sh, sa) < 0.9) if ev.sport == "tennis" else (not bc.date_matches(head["date_label"], ev.start) or max(sh, sa) < 0.9):
+        # 10. 11. 2026 23:10: volejbal Hillstate – GS Caltex po úspešnom overení o 4 min znova „stránka nesedí“ bez stopy v logu.
+        # Zapísať, čo sa porovnávalo, a raz požiadať automat o nový záber (mohol zachytiť stránku počas prechodu).
+        log.info("Bet365 Chrome: stránka nesedí – čakané %s – %s %s, na stránke %s – %s %s (podobnosť %.2f/%.2f)",
+                 ev.home, ev.away, bc._date_label(ev.start), head.get("home"), head.get("away"),
+                 head.get("date_label"), sh, sa)
+        if fi not in _B365_RETRY:
+            _B365_RETRY.add(fi)
+            _B365_PEND.pop(fi, None)
+            return "wait", best, ""
         return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (stránka nesedí so zápasom)</i>"
+    _B365_RETRY.discard(fi)
     prices, new_legs, changed = [], [], []
     for l in best.legs:
         if l.bookmaker != "Bet365":
