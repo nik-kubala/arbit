@@ -36,3 +36,5 @@ crypto_snapshots/
 # záznam dát na backtest (server)
 tap/
 backtests/
+regression_history.jsonl
+regression_baseline.json

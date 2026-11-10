@@ -13,6 +13,7 @@ Zmapované 3. 11. 2026:
 from __future__ import annotations
 
 import logging
+import re
 import time
 import os
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
@@ -100,6 +101,19 @@ def _kind(path: str) -> str:
     return _re.sub(r"\d+", "{id}", path.split("?")[0])
 
 
+def _pause_after_429(streak: int, retry_after, attempt: int) -> float:
+    """Koľko sekúnd po 429 nič neposielať. Retry-After z odpovede má prednosť (najviac 300 s); prvé odmietnutie krátko
+    (ako doteraz), od druhého za sebou BET365_429_COOLDOWN_SEC (0 = staré správanie: 2/4/6 s a 4 pokusy)."""
+    try:
+        ra = float(retry_after)
+        if 0 < ra <= 300:
+            return max(ra, 2.0)
+    except (TypeError, ValueError):
+        pass
+    cool = config.BET365_429_COOLDOWN_SEC
+    return float(cool) if cool > 0 and streak >= 2 else 2.0 * (attempt + 1)
+
+
 def stats_429(window: float = 600) -> dict:
     """Bet365 PulseScore za posledných `window` s: requesty, 429, priemerné trvanie – spolu aj podľa druhu."""
     now = time.time()
@@ -116,6 +130,8 @@ def stats_429(window: float = 600) -> dict:
 
 class _Base:
     n429 = 0                               # počet odpovedí 429 (limit) – diagnostika v logu
+    streak429 = 0                          # koľko 429 prišlo za sebou (úspech vynuluje)
+    hdr_logged = 0.0
     calls: list = []                       # (čas, druh, status, trvanie s) – posledné requesty na diagnostiku 429
 
     def __init__(self, api_key: str):
@@ -146,8 +162,23 @@ class _Base:
                     del _Base.calls[:2000]
             if r.status_code == 429:      # limit – počkaj a skús znova
                 _Base.n429 += 1
-                RateLimiter.backoff("bet365", 2.0 * (attempt + 1))
+                _Base.streak429 += 1
+                hdrs = getattr(r, "headers", None) or {}
+                pause = _pause_after_429(_Base.streak429, hdrs.get("Retry-After"), attempt)
+                if time.time() - _Base.hdr_logged > 600:      # raz za 10 min: čo PulseScore o limite hovorí v hlavičkách
+                    _Base.hdr_logged = time.time()
+                    log.info("Bet365 429 hlavičky: %s", {k: v for k, v in hdrs.items()
+                                                         if re.search(r"retry|rate|limit|reset", k, re.I)} or "žiadne")
+                RateLimiter.backoff("bet365", pause)
+                if pause >= config.BET365_429_COOLDOWN_SEC > 0:
+                    # 10. 11. 2026: od ~15:00 vracal PulseScore 429 na polovicu requestov Bet365. Po opakovaných 429 kľúč
+                    # na ~1 min pozastaví (7. 11.) a my sme do pozastaveného kľúča búšili ďalej každých 2–6 s (4 pokusy
+                    # na každý request). Po 2 odmietnutiach za sebou: pauza pre všetky requesty Bet365 a tento request vzdať.
+                    if _Base.streak429 == 2:
+                        log.info("Bet365 PulseScore: 2× 429 za sebou – pauza %d s", pause)
+                    return None
                 continue
+            _Base.streak429 = 0
             if r.status_code != 200:
                 log.warning("Bet365 %s: %s %s", path, r.status_code, r.text[:200])
                 return None

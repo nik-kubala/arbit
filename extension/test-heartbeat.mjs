@@ -3,7 +3,7 @@ const posts=[];let cfg={},wakeAlarm,createdAlarm;
 const chrome={alarms:{create:(n,o)=>{createdAlarm={n,o};},onAlarm:{addListener:fn=>wakeAlarm=fn}},storage:{local:{get:async()=>cfg,set:async()=>{}},session:{get:async()=>({}),set:async()=>{}}},
  tabs:{get:async()=>({id:7}),sendMessage:async()=>{},query:async()=>[]},
  runtime:{getManifest:()=>({version:'1.20.0'}),getURL:p=>p,onMessage:{addListener:()=>{}},onInstalled:{addListener:()=>{}}}};
-const box=vm.createContext({chrome,setInterval:()=>{},
+const box=vm.createContext({chrome,setTimeout:()=>{},setInterval:()=>{},
  fetch:async(url,init)=>{if(url.endsWith('/api/extension-heartbeat')){posts.push(JSON.parse(init.body));return {ok:true};}throw Error('no network');}});
 box.self=box;box.importScripts=()=>vm.runInContext(fs.readFileSync(new URL('./bet365-runner.js',import.meta.url),'utf8'),box);
 vm.runInContext(fs.readFileSync(new URL('./background.js',import.meta.url),'utf8'),box);

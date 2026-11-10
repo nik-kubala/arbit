@@ -27,13 +27,13 @@ assert.ok(seen.includes('id60'),'zápas za prvými 60 nesmie navždy hladovať')
 
 // Most content.js zachová pôvodný čas (nevymení ho za čas preposlania).
 let contentListener;const forwarded=[];
-const contentWindow={addEventListener:(type,fn)=>{if(type==='message')contentListener=fn;},postMessage:()=>{}};
+const contentListeners=[];const contentWindow={addEventListener:(type,fn)=>{if(type==='message')contentListeners.push(fn);},postMessage:()=>{}};
 vm.runInNewContext(await read('./content.js'),{window:contentWindow,
  chrome:{runtime:{sendMessage:m=>forwarded.push(m),onMessage:{addListener:()=>{}}},
   storage:{onChanged:{addListener:()=>{}},local:{get:async()=>({})}}},
  document:{readyState:'complete',addEventListener:()=>{}},location:{hostname:'tipsport.sk'},setTimeout:()=>{},setInterval:()=>{},
 });
-contentListener({source:contentWindow,data:captures[0]});
+contentListeners.forEach(fn=>fn({source:contentWindow,data:captures[0]}));
 assert.equal(forwarded.find(m=>m.type==='capture').captured_at,1000);
 
 class Blob {constructor(parts){this.parts=parts;}stream(){return{pipeThrough:()=>this.parts};}}
@@ -42,7 +42,7 @@ class CompressionStream {}
 const uploads=[];let receive,getCalls=0,release;
 const chrome={storage:{local:{get:async()=>({}),set:()=>{}}},tabs:{sendMessage:async()=>{},query:async()=>[]},
  runtime:{onMessage:{addListener:fn=>receive=fn},onInstalled:{addListener:()=>{}},getURL:x=>x}};
-const bg=vm.createContext({chrome,Blob,Response,CompressionStream,setInterval:()=>{},
+const bg=vm.createContext({chrome,Blob,Response,CompressionStream,setTimeout:()=>{},setInterval:()=>{},
  fetch:async(url,init)=>{if(url.endsWith('/api/ingest')){uploads.push(JSON.parse(init.body[0]));return{ok:true};}throw Error('no local assets');}});
 chrome.storage.session={get:async()=>({}),set:async()=>{}};
 bg.self=bg;

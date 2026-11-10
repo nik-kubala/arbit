@@ -13,24 +13,22 @@ chrome.storage.onChanged.addListener((ch, area) => {
   });
 });
 
-// Obnovenie karty X sekúnd po tom, čo sa úplne načítala (0 = vypnuté). Kartu, na ktorú sa práve pozeráš,
-// neobnovuje. Ak sa stránka zasekne a nenačíta, obnoví ju najneskôr po 30 s.
-chrome.storage.local.get(["reloadSec", "collect", "rps", "roundSec"]).then(({ reloadSec = 5, collect = true, rps = 1, roundSec = 120 }) => {
-  const cfg = { collect: !!collect, rps: Number(rps) || 1, roundSec: Number(roundSec) || 120 };
-  window.postMessage({ __surebetCfg: cfg }, "*");
-  setTimeout(() => window.postMessage({ __surebetCfg: cfg }, "*"), 3000);
-  // s automatickým zberom stačí stránku obnoviť raz za 15 min (len poistka, ak by sa zasekla)
-  const sec = collect ? Math.max(Number(reloadSec) || 0, 900) : (Number(reloadSec) || 0);
-  if (!sec) return;
-  const wait = Math.max(sec, 5) * 1000;
-  const tryReload = () => {
-    if (document.visibilityState === "visible" && document.hasFocus()) { setTimeout(tryReload, wait); return; }
-    location.reload();
-  };
-  let started = false;
-  const start = () => { if (!started) { started = true; setTimeout(tryReload, wait); } };
-  if (document.readyState === "complete") start(); else window.addEventListener("load", start);
-  setTimeout(start, 30000);
+// Obnovu riadi budík na pozadí; časovač v uspatej karte nie je spoľahlivý.
+let refreshBlockedUntil = 0;
+window.addEventListener("message", e => {
+  if(e.source===window && e.data?.__surebet===1 && /\/__surebet_blocked$/.test(e.data.url||""))
+    refreshBlockedUntil=Math.max(refreshBlockedUntil, Number(e.data.data?.until)||0);
+});
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  if(m?.type!=="refresh-status")return;
+  const text=(document.body?.innerText||"").slice(0,12000);
+  reply({born:performance.timeOrigin, focused:document.visibilityState==="visible"&&document.hasFocus(),
+    blockedUntil:refreshBlockedUntil, blocked:/captcha|access denied|verify you are human|overte.{0,20}človek/i.test(text)});
+});
+chrome.storage.local.get(["collect","rps","roundSec"]).then(({collect=true,rps=1,roundSec=120})=>{
+  const cfg={collect:!!collect,rps:Number(rps)||1,roundSec:Number(roundSec)||120};
+  window.postMessage({__surebetCfg:cfg},"*");
+  setTimeout(()=>window.postMessage({__surebetCfg:cfg},"*"),3000);
 });
 
 // Zoznam zápasov na detail (od servera cez background) -> stránke (inject.js)

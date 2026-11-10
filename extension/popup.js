@@ -39,3 +39,9 @@ $('b365trace').onclick=async()=>{
   $('b365log').textContent=bet365Trace.slice(-20).map(r=>new Date(r.at*1000).toLocaleTimeString()+
     ' '+(r.active?'BEŽÍ':'STOP')+' '+r.reason+' ['+r.event_id+' '+r.phase+'] '+r.done+'/'+r.skipped).join('\n')||'Zatiaľ bez záznamov';
 };
+
+chrome.storage.local.get('collectorHealth').then(({collectorHealth:h})=>{
+  if(!h)return;
+  $('collectorHealth').textContent='Stav kariet '+new Date(h.at).toLocaleTimeString()+': '+
+    h.tabs.map(t=>t.host+' '+(t.frozen?'ZMRAZENÁ':t.discarded?'ODLOŽENÁ':t.active?'aktívna':'na pozadí')).join(' · ');
+});
