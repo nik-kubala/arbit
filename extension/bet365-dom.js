@@ -3,7 +3,7 @@
 (() => {
   function enabled(plan, now, collect) {
     return !!collect && plan?.bet365?.enabled === true && Number.isFinite(plan.at)
-      && plan.at > 0 && plan.at <= now + 2 && now - plan.at <= 30;
+      && plan.at > 0 && plan.at <= now + 2 && now - plan.at <= 60;
   }
   function read(doc, url, now, previous = new Map()) {
     let route;

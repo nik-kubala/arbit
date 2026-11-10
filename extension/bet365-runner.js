@@ -18,7 +18,7 @@
     return m?'E'+m[1]:null;
   };
   const matchesRoute = (actual, expected) => typeof actual==='string' && actual.startsWith(expected) && /^(?:[PH]\d+\/)*$/.test(actual.slice(expected.length));
-  const fresh = (p,n) => p?.bet365?.enabled===true && p.bet365.version===2 && Number.isFinite(p.at) && p.at>0 && n-p.at<=30 && p.at<=n+2;
+  const fresh = (p,n) => p?.bet365?.enabled===true && p.bet365.version===2 && Number.isFinite(p.at) && p.at>0 && n-p.at<=60 && p.at<=n+2;
   class Runner {
     constructor(api, getPlan, now=()=>Date.now()/1000) {
       this.api=api;this.getPlan=getPlan;this.now=now;this.s={active:false,reason:'Zastavené',done:0,skipped:0};
@@ -64,7 +64,12 @@
     // 10. 11.: stránka sa nenačítala -> automat sa nezastaví natrvalo, ale počká 5 min a skúsi ďalší cieľ (max. 6× po sebe,
     // potom STOP). Blokácia/overenie stránky (msg.blocked) ostáva okamžitý STOP – tú neobchádzame.
     async pause(reason){
-      this.s.pauses=(this.s.pauses||0)+1;
+      this.s.fails=(this.s.fails||0)+1;
+      if(this.s.fails<3){   // jedna nenačítaná stránka = vynechať cieľ a ísť ďalej; pauza až po 3 po sebe
+        this.s.skipped++;if(this.s.target){if(this.s.target.list)this.listVisited.set(this.s.target.list,this.now());else this.visited.set(this.s.target.event_id,this.now());}
+        this.s.target=null;this.s.retried=false;this.s.waitReload=false;this.s.reason=reason+'; vynechávam';return await this.next();
+      }
+      this.s.fails=0;this.s.pauses=(this.s.pauses||0)+1;
       if(this.s.pauses>6)return await this.stop(reason+'; ani po 6 pokusoch – skontroluj kartu');
       this.s.pauseUntil=this.now()+300;this.s.reason=reason+'; skúsim znova o 5 min (pokus '+this.s.pauses+'/6)';
       await this.save();return this.status();
@@ -136,7 +141,7 @@
     }
     async page(msg,sender){
       if(this.s.waitReload||!this.s.active||sender.tab?.id!==this.s.tabId||msg.generation!==this.s.generation||!this.s.target||!this.same(sender.tab.url))return;
-      if(msg.hidden===true){if(!this.s.hidden){this.s.hidden=true;this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();}return;}
+      if(msg.hidden===true){if(!this.s.hidden){this.s.hidden=true;this.s.reason='Načítavam (okno je skryté)';await this.save();}return;}
       if(this.s.hidden){this.s.entered=this.now();this.s.hidden=false;}
       if(msg.blocked)return this.stop('Stránka žiada overenie alebo blokuje prístup; skontroluj kartu');
       if(msg.unavailable){this.s.unavailable=true;return;}
@@ -158,7 +163,7 @@
       if(ready)this.s.readyAt=this.now();
     }
     async advance(){
-      this.s.pauses=0;      // stránka sa načítala -> počítadlo pauz od nuly
+      this.s.pauses=0;this.s.fails=0;      // stránka sa načítala -> počítadlá od nuly
       if(this.s.phase==='list'){this.listVisited.set(this.s.target.list,this.now());this.s.lastKind='list';this.s.lists_done=(this.s.lists_done||0)+1;this.s.done++;return await this.next();}
       if(this.s.phase==='main'&&this.s.target.markets.some(k=>k.startsWith('ah_'))){this.s.phase='asian';return this.navigate();}
       this.visited.set(this.s.target.event_id,this.now());this.s.lastKind='detail';this.s.done++;await this.next();
@@ -185,20 +190,23 @@
         if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.pause('Načítanie stránky prekročilo 30 s');return;}
         if(!this.same(tab.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
         if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
-        if(this.s.hidden){this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();return;}
+        if(this.s.hidden){
+          // skryté okno, v ktorom sa stránka nenačítala: najviac 20 s, potom ďalší cieľ (predtým čakalo bez limitu – minúty)
+          if(this.now()-this.s.entered>=20){this.s.hidden=false;return await this.pause('Stránka sa v skrytom okne nenačítala');}
+          this.s.reason='Načítavam (okno je skryté)';await this.save();return;}
         if(this.s.phase==='list'){
           // Zoznam nikdy nezastaví automat (okrem blokácie): nedostupný alebo nenačítaný sa vynechá do ďalšieho kola.
           const age=this.now()-this.s.entered,id=this.s.target.list;
-          if(this.s.readyAt&&age>=4&&this.now()-this.s.readyAt>=2)return await this.advance();
-          if((this.s.unavailable&&age>=4)||age>=60){
+          if(this.s.readyAt&&age>=2.5&&this.now()-this.s.readyAt>=1.5)return await this.advance();
+          if((this.s.unavailable&&age>=2.5)||age>=30){
             if(this.s.listRows>0)return await this.advance();
             this.s.skipped++;this.s.lists_failed=(this.s.lists_failed||0)+1;this.listVisited.set(id,this.now());this.s.lastKind='list';
             this.s.reason='Zoznam '+id+(this.s.unavailable?' nie je dostupný (iné obdobie?)':' sa nenačítal')+'; vynechávam';this.s.target=null;await this.save();return await this.next();
           }
           return;
         }
-        if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=4){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
-        if(this.s.readyAt&&this.now()-this.s.entered>=4)return await this.advance();
+        if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=2.5){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
+        if(this.s.readyAt&&this.now()-this.s.entered>=2.5)return await this.advance();
         if(this.now()-this.s.entered>=20){
           if(!this.s.observed){
             // Jedno znovunačítanie na cieľ/sekciu, potom STOP (žiadne nekonečné retry).

@@ -39,9 +39,9 @@ await r.stop();tab.url='https://evil.test/';await assert.rejects(()=>r.useTab(7)
 console.log('OK Bet365: výslovne vybraná existujúca karta bez nového okna; iný web sa odmietne.');
 
 await r.stop();tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};await r.useTab(7);await r.tick();
-await r.page({...page(),data:null,hidden:true},sender());now+=45;p.at=now;await r.tick();
-assert.equal(r.s.active,true,'skrytá karta nesmie vypršať ako nenačítaný detail');
-assert.match(r.s.reason,/skrytá/);
+await r.page({...page(),data:null,hidden:true},sender());now+=10;p.at=now;await r.tick();
+assert.equal(r.s.active,true,'skryté okno: čaká sa najviac 20 s');
+assert.match(r.s.reason,/skryté/);
 await r.page(page(),sender());assert.equal(r.s.hidden,false);now+=4;p.at=now;await r.tick();
 assert.equal(r.s.active,true);assert.equal(r.s.phase,'asian','zobrazenie karty obnoví automat');
 console.log('OK Bet365 viditeľnosť: skrytá karta čaká bez vypršania, po zobrazení pokračuje.');
@@ -86,12 +86,13 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
   await pr.tick();const rlBefore=rl;pn+=1;pp.at=pn;
   pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,true,'prvé nenačítanie = jeden reload');assert.match(pr.s.reason,/ešte raz/);
   await pr.tick();assert.equal(rl,rlBefore+1);
-  pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,true,'druhé nenačítanie = pauza 5 min, nie STOP');assert.match(pr.s.reason,/ani po opakovanom.*5 min \(pokus 1\/6\)/);
+  pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,true,'druhé nenačítanie = vynechať cieľ, nie STOP');assert.ok(!pr.s.pauseUntil,'jedno zlyhanie nie je pauza');assert.equal(pr.s.fails,1);
   assert.equal(rl,rlBefore+1,'najviac jeden opakovaný reload');
-  const skBefore=pr.s.skipped;pn+=100;pp.at=pn;await pr.tick();assert.ok(pr.s.pauseUntil>pn,'počas pauzy sa nič nedeje');assert.equal(rl,rlBefore+1);
+  await pr.pause('Test');assert.ok(!pr.s.pauseUntil);await pr.pause('Test');assert.ok(pr.s.pauseUntil>pn,'tri zlyhania po sebe = pauza 5 min');assert.match(pr.s.reason,/5 min \(pokus 1\/6\)/);
+  const skBefore=pr.s.skipped;pn+=100;pp.at=pn;await pr.tick();assert.ok(pr.s.pauseUntil>pn,'počas pauzy sa nič nedeje');
   pn+=205;pp.at=pn;await pr.tick();assert.equal(pr.s.pauseUntil,0,'po 5 min pokračuje ďalším cieľom');assert.equal(pr.s.skipped,skBefore+1);
-  for(let i=2;i<=6;i++){await pr.pause('Test');assert.equal(pr.s.active,true);pr.s.pauseUntil=0;}
-  await pr.pause('Test');assert.equal(pr.s.active,false,'po 6 pauzách po sebe STOP');assert.match(pr.s.reason,/6 pokusoch/);
+  for(let i=2;i<=6;i++){pr.s.fails=2;await pr.pause('Test');assert.equal(pr.s.active,true);pr.s.pauseUntil=0;}
+  pr.s.fails=2;await pr.pause('Test');assert.equal(pr.s.active,false,'po 6 pauzách po sebe STOP');assert.match(pr.s.reason,/6 pokusoch/);
   console.log('OK Bet365 nenačítaný detail: jeden reload, potom STOP.');
 }
 
