@@ -132,6 +132,7 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
     global _PLAN, _STATS
     now = time.time() if now is None else now
     counts = {"pulsescore": 0, "chrome": 0, "stale_fallback": 0, "closed": 0}
+    by_book = {b: {"pulsescore": 0, "chrome": 0, "stale": 0, "stale_no_chrome": 0, "stale_ages": []} for b in BOOKS}
     fresh_fortuna, fresh_doxx, stale_tipsport = set(), set(), []
     for ev in events:
         if ev.live:
@@ -178,6 +179,10 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
                 elif has["pulsescore"]:
                     use = "pulsescore"
                     counts["stale_fallback"] += 1
+                    bb = by_book[book]       # diagnostika: prečo nie je čerstvá náhrada (chýba Chrome / je starší) a o koľko je PS staré
+                    bb["stale"] += 1
+                    bb["stale_no_chrome"] += 0 if has["chrome"] else 1
+                    bb["stale_ages"].append(age(stamps["pulsescore"], now))
                 if not has["pulsescore"] and stamps["chrome"] < latest_ps[book]:
                     use = None  # nevracať starší Chrome trh, ktorý v novšom PulseScore už nie je
                 # Čerstvá uzavretá odpoveď Tipsportu je autoritatívna pre tento trh.
@@ -187,6 +192,8 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
                     counts["closed"] += 1
                 if use:
                     counts[use] += 1
+                    if use in ("pulsescore", "chrome"):
+                        by_book[book][use] += 1
                 for outcome, quotes in outcomes.items():
                     kept = [q for q in quotes if q.bookmaker != book]
                     selected = groups[use].get(outcome, []) if use else []
@@ -196,6 +203,12 @@ def apply(events, now=None, priority=None, dry=False, requests=None, per_scan=No
                     outcomes[outcome] = kept
         ev.markets = {k: {o: qs for o, qs in outs.items() if qs} for k, outs in ev.markets.items()}
         ev.markets = {k: outs for k, outs in ev.markets.items() if outs}
+    def _summ(v):
+        ages = sorted(a for a in v.pop("stale_ages") if a != float("inf"))
+        v["stale_age_med"] = round(ages[len(ages) // 2]) if ages else None
+        v["stale_age_p90"] = round(ages[int(0.9 * (len(ages) - 1))]) if ages else None
+        return v
+    counts["by_book"] = {b: _summ(v) for b, v in by_book.items()}
     if requests is None:
         requests = not dry
     if not requests:

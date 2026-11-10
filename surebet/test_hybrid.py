@@ -222,6 +222,14 @@ class HybridTests(unittest.TestCase):
             self.assertEqual(request.call_count,8)
         self.assertEqual((hybrid._PLAN,hybrid._STATS),(plan_before,stats_before))
 
+    def test_by_book_diagnostics_explain_stale_fallback(self):
+        e = self.apply(self.ev("pulsescore", 1000, 5, book="DOXXbet"))      # staré PS, žiadny Chrome
+        self.assertEqual(e.markets["h2h"]["home"][0].price, 5)
+        counts = hybrid.apply(merge_sources([[self.ev("pulsescore", 1000, 5, book="DOXXbet")]]), now=self.now, dry=True)
+        bb = counts["by_book"]["DOXXbet"]
+        self.assertEqual((bb["stale"], bb["stale_no_chrome"], bb["stale_age_med"]), (1, 1, 1000))   # 1 trh
+        self.assertEqual(counts["by_book"]["FortunaSK"]["stale"], 0)
+
     def test_nike_is_not_touched_by_hybrid(self):
         e = self.apply(self.ev("pulsescore", 1000, 5, book="NikeSK"))
         self.assertEqual([q.price for q in e.markets["h2h"]["home"]], [5])
