@@ -89,6 +89,9 @@ BET365_SEND_UNVERIFIED = int(os.getenv("BET365_SEND_UNVERIFIED", "1"))
 # 9. 11. 11:10: pri nepretržitom sťahovaní (52/60 za min) 39× 429 za 53 min aj bez prekrývania – medzera 1,05 s je na hrane
 # (sieť posunie príchod 2 requestov do tej istej sekundy na ich strane). Bezpečnejšia medzera medzi začiatkami requestov.
 BET365_MIN_GAP_SEC = float(os.getenv("BET365_MIN_GAP_SEC", "1.25"))
+# Po 2 odpovediach 429 za sebou (PulseScore kľúč na ~1 min pozastaví) pauza pre všetky requesty Bet365; 0 = po starom
+# (4 pokusy po 2/4/6 s do pozastaveného kľúča).
+BET365_429_COOLDOWN_SEC = int(os.getenv("BET365_429_COOLDOWN_SEC", "60"))
 # 10. 11. 2026: medzera medzi requestami Bet365 sa ráta od KONCA predchádzajúceho (veľké ligy sa sťahujú sekundy) – 0 = po starom
 BET365_GAP_FROM_END = os.getenv("BET365_GAP_FROM_END", "0") == "1"   # 10. 11. test 1 h: nepomohlo (306 vs 280× 429/h) -> vypnuté
 BET365_VERIFY_AGE_SEC = int(os.getenv("BET365_VERIFY_AGE_SEC", "60"))   # overiť, ak je kurz starší
@@ -299,6 +302,8 @@ BET365_CHROME_LISTS = [x.strip() for x in os.getenv("BET365_CHROME_LISTS", "J99,
 # Tenis (10. 11. 2026): skutočné kurzy Bet365 zo stránok turnajov namiesto oneskorených z PulseScore.
 # Koľko tenisových turnajov (stránka turnaja na Bet365, víťaz zápasu) číta automat v Chrome; 0 = vypnuté. Turnaje sa berú
 # z odkazov PulseScore, najbližšie zápasy prvé.
+# Automat Bet365 v Chrome chvíľu neodpovedá (reštart, aktualizácia rozšírenia): koľko sekúnd tip počká, kým pôjde s ⚠️.
+BET365_RUNNER_GRACE_SEC = int(os.getenv("BET365_RUNNER_GRACE_SEC", "120"))
 BET365_TENNIS_COMPS = int(os.getenv("BET365_TENNIS_COMPS", "16"))
 BET365_LIST_PERIOD = int(float(os.getenv("BET365_LIST_PERIOD", "2002")))     # kód obdobia v adrese prehľadu (F^2002)
 BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # ako často ten istý zoznam znova

@@ -73,8 +73,17 @@ class VerifyTest(unittest.TestCase):
 
     def test_skip_when_runner_off_or_other_sport(self):
         sb = surebet(self.start)
-        with mock.patch.object(bc, "runner_alive", lambda now=None, max_age=30: False):
-            self.assertEqual(main._bet365_web_check(sb)[0], "skip")
+        main._B365_NORUN.clear()
+        with mock.patch.object(bc, "runner_alive", lambda now=None, max_age=30: False), mock.patch.object(main, "_STARTED", 0):
+            st, _, note = main._bet365_web_check(sb)
+            self.assertEqual(st, "skip")                    # automat dlho nebeží -> hneď s varovaním
+            self.assertIn("nebeží", note)
+        main._B365_NORUN.clear()
+        with mock.patch.object(bc, "runner_alive", lambda now=None, max_age=30: max_age > 30):
+            self.assertEqual(main._bet365_web_check(sb)[0], "wait")      # bežal pred chvíľou (reštart) -> počkať
+            main._B365_NORUN[FI] -= config.BET365_RUNNER_GRACE_SEC + 1
+            self.assertEqual(main._bet365_web_check(sb)[0], "skip")      # nevrátil sa -> s varovaním
+        main._B365_NORUN.clear()
         sb.event.sport = "tennis"
         self.assertEqual(main._bet365_web_check(sb)[0], "skip")
 
@@ -85,6 +94,55 @@ class VerifyTest(unittest.TestCase):
         st, _, note = main._bet365_web_check(sb)
         self.assertEqual(st, "skip")
         self.assertIn("nestihol", note)
+
+
+class ResendDecisionTest(unittest.TestCase):
+    """10. 11. 2026: rozhodnutie „už odoslané?“ sa robí aj so ziskom PO overení na stránke – inak starý kurz
+    z PulseScore (6,2 %) vyzeral každý sken ako zlepšenie oproti odoslaným 3,5 % a tip šiel znova."""
+
+    def test_decisions(self):
+        now = time.time()
+        prev = {"profit": 3.5, "at": now - 100, "first_at": now - 100, "mid": 7}
+        d = lambda p, **kw: main._resend_decision(kw.get("prev", prev), p, False, kw.get("silent", False), now)
+        self.assertEqual(main._resend_decision(None, 3.2, False, False, now), "new")
+        self.assertEqual(d(6.2), "new" if 6.2 >= 3.5 + config.RESEND_BIG else "edit")     # starý kurz: vyzerá ako zlepšenie
+        self.assertEqual(d(3.5), "skip")                                                   # po overení rovnaký zisk -> nič
+        self.assertEqual(d(3.5 + config.RESEND_DELTA + 0.01), "edit")
+        self.assertEqual(d(3.5 - config.RESEND_DROP_DELTA), "drop")
+        self.assertEqual(d(3.5 - config.RESEND_DROP_DELTA, silent=True), "skip")
+        self.assertEqual(d(3.3), "skip")                                                   # malý pokles sa neprepisuje
+        self.assertEqual(d(2.0, prev=dict(prev, at=now - 5)), "skip")                      # najviac raz za 30 s
+        self.assertEqual(d(2.0, prev=dict(prev, mid=None)), "skip")
+        self.assertEqual(d(9.9, prev=dict(prev, first_at=now - config.EDIT_WINDOW_SEC - 1)), "new")
+
+
+class Pause429Test(unittest.TestCase):
+    def test_pause(self):
+        from .providers import bet365_pulsescore as bp
+        with mock.patch.object(config, "BET365_429_COOLDOWN_SEC", 60):
+            self.assertEqual(bp._pause_after_429(1, None, 0), 2.0)          # prvé odmietnutie: krátko a skúsiť znova
+            self.assertEqual(bp._pause_after_429(2, None, 1), 60.0)         # druhé za sebou: pauza
+            self.assertEqual(bp._pause_after_429(5, "17", 0), 17.0)         # Retry-After má prednosť
+            self.assertEqual(bp._pause_after_429(2, "9999", 1), 60.0)       # nezmyselná hodnota sa ignoruje
+        with mock.patch.object(config, "BET365_429_COOLDOWN_SEC", 0):
+            self.assertEqual(bp._pause_after_429(3, None, 2), 6.0)          # vypnuté = po starom
+
+    def test_second_429_gives_up_and_pauses(self):
+        from .providers import bet365_pulsescore as bp
+        from .providers import RateLimiter
+        class R:
+            status_code, headers, text, content = 429, {}, "", b""
+        b = bp._Base("k")
+        calls = []
+        b.session.get = lambda *a, **k: (calls.append(1), R())[1]
+        bp._Base.streak429, bp._Base.hdr_logged = 0, time.time()
+        pauses = []
+        with mock.patch.object(RateLimiter, "wait", lambda *a, **k: None), mock.patch.object(bp.time, "sleep", lambda s: None), \
+                mock.patch.object(RateLimiter, "backoff", lambda key, sec: pauses.append(sec)), \
+                mock.patch.object(config, "BET365_429_COOLDOWN_SEC", 60):
+            self.assertIsNone(b._get("/leagues"))
+        self.assertEqual((len(calls), pauses), (2, [2.0, 60.0]))            # predtým 4 pokusy do pozastaveného kľúča
+        bp._Base.streak429 = 0
 
 
 class TennisVerifyTest(VerifyTest):
