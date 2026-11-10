@@ -188,6 +188,7 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
 {
   const {route}=box.module.exports;
   assert.equal(route({event_id:'204377106',sport:'tennis',comp:'21182270'},'main'),'https://www.365365104.com/#/AC/B13/C21182270/D8/E204377106/F8/I0/');
+  assert.equal(route({event_id:'27206517',sport:'volleyball',comp:'21181839'},'main'),'https://www.365365104.com/#/AC/B91/C21181839/D19/E27206517/F19/');
   assert.ok(route({event_id:'5',sport:'tennis',comp:'x/../y'},'main').includes('/B1/C1/'),'neplatné číslo súťaže sa do adresy nedostane');
   assert.equal(matchesRoute('https://www.365365104.com/#/AC/B13/C21182270/D8/E204377106/F8/I0/P32950/','https://www.365365104.com/#/AC/B13/C21182270/D8/E204377106/F8/I0/'),true);
   console.log('OK Bet365 tenis: adresa detailu len z čísel.');

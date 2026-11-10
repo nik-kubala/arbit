@@ -34,16 +34,36 @@ def route_id(url):
         return None
 
 
-def tennis_route(url):
-    """(číslo súťaže, ID zápasu) z adresy tenisového detailu #/AC/B13/C<súťaž>/D8/E<zápas>/F8/I0/…, inak None."""
+_WINNER_ROUTES = (("tennis", re.compile(r"/AC/B13/C(\d{1,12})/D8/E(\d{1,12})/F8/I0/(?:[PH]\d+/)*")),
+                  ("volleyball", re.compile(r"/AC/B91/C(\d{1,12})/D19/E(\d{1,12})/F19/(?:[PH]\d+/)*")))
+
+
+def _winner_route(url):
     try:
         p = urlsplit(url)
         if p.scheme != "https" or p.hostname not in HOSTS or p.port not in (None, 443):
             return None
-        m = re.fullmatch(r"/AC/B13/C(\d{1,12})/D8/E(\d{1,12})/F8/I0/(?:[PH]\d+/)*", unquote(p.fragment))
-        return (m.group(1), m.group(2)) if m else None
+        frag = unquote(p.fragment)
     except (TypeError, ValueError):
         return None
+    for sport, rx in _WINNER_ROUTES:
+        m = rx.fullmatch(frag)
+        if m:
+            return sport, m.group(1), m.group(2)
+    return None
+
+
+def tennis_route(url):
+    """(číslo súťaže, ID zápasu) z adresy detailu so stávkou na víťaza (2 výsledky): tenis #/AC/B13/C…/D8/E…/F8/I0/,
+    volejbal #/AC/B91/C…/D19/E…/F19/ (10. 11. 2026: Hyundai – GS Caltex, PulseScore 1.80, stránka 1.66). Inak None."""
+    hit = _winner_route(url)
+    return (hit[1], hit[2]) if hit else None
+
+
+def route_sport(url):
+    """Šport detailu so stávkou na víťaza ('tennis' / 'volleyball') alebo None."""
+    hit = _winner_route(url)
+    return hit[0] if hit else None
 
 
 def unavailable_marker(data, url):
@@ -64,9 +84,9 @@ def stamp(value, now):
 
 def validate(data, url, now):
     """Whitelist payloadu; surové HTML, cookies ani ľubovoľné polia sa neukladajú."""
-    tennis = tennis_route(url)
+    tennis = tennis_route(url)                 # detail so stávkou na víťaza (tenis, volejbal): len h2h, 2 výsledky
     event_id = tennis[1] if tennis else route_id(url)
-    sport = "tennis" if tennis else "soccer"
+    sport = route_sport(url) or "soccer"
     if not isinstance(data, dict) or data.get("schema") != "bet365-dom-v1" \
             or data.get("event_id") != event_id or not event_id:
         return None
@@ -85,10 +105,10 @@ def validate(data, url, now):
         key = row.get("key")
         if not isinstance(key, str):
             continue
-        if sport == "tennis" and key != "h2h":
+        if tennis and key != "h2h":
             continue
         if key == "h2h":
-            needed = {"home", "away"} if sport == "tennis" else {"home", "draw", "away"}
+            needed = {"home", "away"} if tennis else {"home", "draw", "away"}
         elif key.startswith("ah_"):
             m = re.fullmatch(r"ah_([+-]\d+\.5)", key)
             if not m or ah_key(m.group(1)) != key:
@@ -466,7 +486,7 @@ def request_verify(event_id, home, away, start, markets, now=None, sport="soccer
     cur = pending_verify(now)
     cur[str(event_id)] = {"at": now, "home": str(home)[:160], "away": str(away)[:160], "start": float(start),
                           "markets": sorted({str(m) for m in markets})[:6],
-                          "sport": "tennis" if sport == "tennis" else "soccer", "comp": str(comp)[:12]}
+                          "sport": sport if sport in ("tennis", "volleyball") else "soccer", "comp": str(comp)[:12]}
     ext.ROOT.mkdir(exist_ok=True)
     tmp = ext.ROOT / ".b365verify.tmp"
     tmp.write_text(json.dumps(cur), encoding="utf-8")

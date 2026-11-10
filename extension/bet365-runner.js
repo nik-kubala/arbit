@@ -8,6 +8,8 @@
   // Tenis: adresa potrebuje aj číslo súťaže (C…); obe čísla len z číslic.
   const route = (t, phase) => t.sport==='tennis'&&/^\d{1,12}$/.test(t.comp||'')
     ? 'https://www.365365104.com/#/AC/B13/C'+t.comp+'/D8/E'+t.event_id+'/F8/I0/'
+    : t.sport==='volleyball'&&/^\d{1,12}$/.test(t.comp||'')
+    ? 'https://www.365365104.com/#/AC/B91/C'+t.comp+'/D19/E'+t.event_id+'/F19/'
     : 'https://www.365365104.com/#/AC/B1/C1/D8/E'+t.event_id+'/F3/I'+(phase==='asian'?'3':'1')+'/';
   // Zoznamy zápasov (1/X/2 celej oblasti/ligy): adresa iba z čísel v pláne, nikdy z ľubovoľného textu servera.
   const listOk = id => typeof id==='string' && /^[JET]\d{1,12}$/.test(id);

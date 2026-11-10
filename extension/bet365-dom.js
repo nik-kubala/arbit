@@ -111,7 +111,9 @@
     let route;
     try { route = new URL(url); } catch (_) { return null; }
     if (!['www.365365104.com','365365104.com','www.bet365.com','bet365.com'].includes(route.hostname)) return null;
-    const id = /^\/AC\/B13\/C\d+\/D8\/E(\d+)\/F8\/I0\/(?:[PH]\d+\/)*$/.exec(route.hash.slice(1));
+    let id = /^\/AC\/B13\/C\d+\/D8\/E(\d+)\/F8\/I0\/(?:[PH]\d+\/)*$/.exec(route.hash.slice(1)), sport = 'tennis';
+    // volejbal: #/AC/B91/C<súťaž>/D19/E<zápas>/F19/ – karta „Game Lines“: stĺpec popisov + stĺpec každého tímu, prvá bunka = víťaz
+    if (!id) { id = /^\/AC\/B91\/C\d+\/D19\/E(\d+)\/F19\/(?:[PH]\d+\/)*$/.exec(route.hash.slice(1)); sport = 'volleyball'; }
     if (!id) return null;
     const root = doc.querySelector('[role="main"]');
     if (!root || !doc.defaultView?.navigator.onLine) return null;
@@ -120,7 +122,25 @@
     const date = text(root.querySelector('.mrb-383c54')) || text(root.querySelector('.mrb-625d96 .mrb-0f39a5'));
     if (names.length !== 2 || !names.every(Boolean) || names[0] === names[1] || !date) return null;
     const markets = [];
-    for (const card of root.querySelectorAll('.rrb-48')) {
+    const push = prices => {
+      const outcomes = {home:prices[0], away:prices[1]}, signature = JSON.stringify(outcomes);
+      const cacheKey = ['T', id[1], names[0], names[1], date].join('|'), old = previous.get(cacheKey);
+      const observed = old?.signature === signature ? old.at : now;
+      previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
+      markets.push({key:'h2h', outcomes, observed_at:observed});
+    };
+    if (sport === 'volleyball') for (const card of root.querySelectorAll('.rrb-48')) {
+      if (card.querySelector('.pgu-0ab524')?.style?.height === '0px') continue;
+      const cols = [...card.querySelectorAll('.rgl-0230d9')].filter(c => [names[0], names[1]].includes(text(c.querySelector('.rgl-9de85c'))));
+      if (cols.length !== 2 || text(cols[0].querySelector('.rgl-9de85c')) !== names[0] || text(cols[1].querySelector('.rgl-9de85c')) !== names[1]) continue;
+      const firsts = cols.map(c => c.querySelector('.rgl-43895c'));
+      // víťaz = prvý riadok bez čiary (handicap a body majú pri kurze čiaru)
+      if (firsts.some(c => !c || c.querySelector('.rgl-5e581e') || c.matches?.('[aria-disabled="true"], [disabled]'))) break;
+      const prices = firsts.map(c => Number(text(c.querySelector('.rgl-4a5de5')) || NaN));
+      if (!prices.some(p => !Number.isFinite(p) || p <= 1 || p > 1000)) push(prices);
+      break;
+    }
+    else for (const card of root.querySelectorAll('.rrb-48')) {
       if (card.querySelector('.pgu-0ab524')?.style?.height === '0px') continue;
       const cells = [...card.querySelectorAll('.rgl-43895c')];
       if (cells.length !== 2) continue;
@@ -137,7 +157,7 @@
       break;                                                               // len prvá taká karta = víťaz zápasu
     }
     while (previous.size > 1200) previous.delete(previous.keys().next().value);
-    return {schema:'bet365-dom-v1', event_id:id[1], sport:'tennis', home:names[0], away:names[1], date_label:date, markets};
+    return {schema:'bet365-dom-v1', event_id:id[1], sport, home:names[0], away:names[1], date_label:date, markets};
   }
   // Zoznam zápasov (prehľad regiónu alebo ligy) – iba 1/X/2. ID zápasu v ňom nie je; server páruje podľa mien a času.
   function listId(url) {

@@ -150,5 +150,56 @@ class TennisVerifyTest(VerifyTest):
         pass
 
 
+
+class VolleyballVerifyTest(TennisVerifyTest):
+    """10. 11. 2026: Hyundai Hillstate – GS Caltex, PulseScore Bet365 1.80, stránka 1.66 -> tip šiel von so zlým kurzom."""
+    VLINK = "https://www.365365104.com/#/AC/B91/C21181839/D19/E204375279/F19/"
+
+    def vsb(self):
+        ev = Event(id="v", sport="volleyball", league="Korea V-League (W)", home="Hyundai Hillstate (W)", away="GS Caltex (W)",
+                   start=self.start)
+        now = time.time()
+        ev.add_quote("h2h", "home", Quote("Bet365", 1.80, self.VLINK, None, origin="pulsescore"))
+        ev.add_quote("h2h", "away", Quote("Bet365", 1.90, self.VLINK, None, origin="pulsescore"))
+        ev.add_quote("h2h", "home", Quote("Nike", 1.6, None, now))
+        ev.add_quote("h2h", "away", Quote("Nike", 2.6, None, now))
+        return next(s for s in find_surebets([ev], 100, 1, 50) if any(l.bookmaker == "Bet365" for l in s.legs))
+
+    def vcap(self, home, away):
+        now = time.time()
+        data = {"schema": "bet365-dom-v1", "sport": "volleyball", "event_id": FI, "home": "Hyundai Hillstate (W)", "away": "GS Caltex (W)",
+                "date_label": self.start.astimezone().strftime("%d %b %H:%M").lower(),
+                "markets": [{"key": "h2h", "outcomes": {"home": home, "away": away}, "observed_at": now}]}
+        self.assertTrue(ext.save_capture({"url": self.VLINK, "captured_at": now, "data": data}))
+        ext._PARSED.clear()
+
+    def test_volleyball_stale_price_rejected(self):
+        sb = self.vsb()
+        self.assertEqual(next(l.price for l in sb.legs if l.bookmaker == "Bet365"), 1.80)
+        (self.root / "wanted.json").write_text(json.dumps({"at": 1, "bet365": {"enabled": True, "targets": []}}), encoding="utf-8")
+        self.assertEqual(main._bet365_web_check(sb)[0], "wait")
+        v = json.loads((self.root / "wanted.json").read_text(encoding="utf-8"))["bet365"]["verify"][0]
+        self.assertEqual((v["sport"], v["comp"], v["event_id"]), ("volleyball", "21181839", FI))
+        self.vcap(1.66, 2.10)                                   # skutočný kurz -> surebet neplatí
+        self.assertEqual(main._bet365_web_check(sb)[0], "reject")
+        self.vcap(1.80, 1.90)
+        st, out, note = main._bet365_web_check(sb)
+        self.assertEqual(st, "ok")
+        self.assertIn("overený priamo na stránke", note)
+
+    def test_volleyball_sets_market_not_verified(self):
+        self.assertIsNone(bc.validate({"schema": "bet365-dom-v1", "sport": "tennis", "event_id": FI, "home": "A", "away": "B",
+                                       "date_label": "11 nov 16:00", "markets": []}, self.VLINK, time.time()))
+
+    def test_tennis_stale_price_rejected(self):
+        pass
+
+    def test_unavailable_page_rejects(self):
+        pass
+
+    def test_tennis_capture_is_saved(self):
+        pass
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -924,8 +924,8 @@ def _bet365_web_check(best):
     legs = [l for l in best.legs if l.bookmaker == "Bet365"]
     keys = {leg_market(best.market, l.outcome) for l in legs}
     comp = ""
-    if ev.sport == "tennis":                    # tenis: len víťaz zápasu; adresa potrebuje aj číslo súťaže
-        tr = next((bc.tennis_route(l.link) for l in legs if bc.tennis_route(l.link)), None)
+    if ev.sport in ("tennis", "volleyball"):    # len víťaz zápasu; adresa potrebuje aj číslo súťaže
+        tr = next((bc.tennis_route(l.link) for l in legs if bc.route_sport(l.link) == ev.sport), None)
         if not tr or keys != {"h2h"}:
             return "skip", best, ""
         comp, fi = tr
@@ -957,7 +957,7 @@ def _bet365_web_check(best):
     mk, ts, head = cap
     sh, sa = similarity(head["home"], ev.home), similarity(head["away"], ev.away)
     swapped = False
-    if ev.sport == "tennis" and max(sh, sa) < 0.9:      # tenis: stávkovky mávajú hráčov v opačnom poradí
+    if ev.sport in ("tennis", "volleyball") and max(sh, sa) < 0.9:      # tenis: stávkovky mávajú hráčov v opačnom poradí
         xh, xa = similarity(head["home"], ev.away), similarity(head["away"], ev.home)
         if min(xh, xa) >= 0.9:
             swapped, sh, sa = True, xh, xa

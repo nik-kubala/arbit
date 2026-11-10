@@ -361,3 +361,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   cez víkend zmeniť. Podrobnosti `docs/bet365-auto.md`. Na Macu je rozšírenie 1.20.7 s neodoslanými zmenami Codexu (background.js,
   content.js, popup) – pri nahrávaní na Mac meniť len `bet365-dom.js`, `bet365-runner.js`, `inject.js`, verziu v manifeste.
   Mac `inject.js` mal 10. 11. 17:30 stále Tipsport 2/s (návrat na 1/s sa tam nedostal).
+
+- **10. 11. 2026 ~22:00: vetva `feature/b365-volejbal` (nad `feature/b365-tenis-zoznamy`, rozšírenie 1.25.0)** – volejbal
+  Hyundai Hillstate – GS Caltex: tip s Bet365 1.80 (PulseScore), na stránke 1.66 (reálny surebet ~0,3 %). Používateľ: „mame scrapper,
+  tak preco to nejde cez neho“. Overenie Bet365 v Chrome pred odoslaním (BET365_WEB_VERIFY) doteraz len futbal + tenis; teraz aj
+  volejbal víťaz zápasu: adresa `#/AC/B91/C<súťaž>/D19/E<zápas>/F19/` (z odkazu PulseScore), karta „Game Lines“ (stĺpec popisov +
+  stĺpec každého tímu, víťaz = prvá bunka bez čiary). `bet365_chrome.route_sport`, `_WINNER_ROUTES`. Sety/body volejbalu zatiaľ nie.
+  Na vetve je aj tenis zo zoznamov (T101…) a úprava správy pri poklese zisku. Naživo NEoverené – čaká na „daj do main a nasaď“.
