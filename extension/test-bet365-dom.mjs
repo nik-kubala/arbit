@@ -31,7 +31,7 @@ cells[0].querySelector('.rgl-4a5de5').textContent=good;cells[0].matches=()=>true
 assert.equal(read(doc,sample.url,1136,previous).markets.length,0,'zamknutý výber sa nepoužije');cells[0].matches=()=>false;
 assert.equal(read(doc,sample.url.replace('/AC/','/IP/'),1140,previous),null);
 assert.equal(read(doc,sample.url.replace('365365104.com','365365104.com.evil.test'),1140,previous),null);
-doc.visibilityState='hidden';assert.equal(read(doc,sample.url,1140,previous),null);doc.visibilityState='visible';
+doc.visibilityState='hidden';assert.ok(read(doc,sample.url,1140,previous),'prekryté okno sa číta (stránku načítal automat)');doc.visibilityState='visible';
 doc.defaultView.navigator.onLine=false;assert.equal(read(doc,sample.url,1140,previous),null);
 doc.defaultView.navigator.onLine=true;
 const titleNode=main.querySelector('.mrb-713450'),oldTitle=titleNode.textContent;
@@ -192,7 +192,7 @@ console.log('OK Bet365 tik pozadia: zachytenie funguje aj pri pozastavenom inter
   const edoc={...ldoc,querySelector:s=>s==='[role="main"]'?eroot:null};
   const EL=readList(edoc,E,1000,new Map());
   assert.equal(EL.rows.length,1);assert.equal(EL.rows[0].date_label,'Ut 10 nov');assert.equal(EL.rows[0].league,'Španielsko - Copa del Rey');assert.equal(EL.rows[0].outcomes.away,1.04);
-  assert.equal(readList({...ldoc,visibilityState:'hidden'},J,1000,new Map()),null,'skrytá karta sa nečíta');
+  assert.equal(readList({...ldoc,visibilityState:'hidden'},J,1000,new Map()).rows.length,2,'prekryté okno sa číta');
   assert.equal(readList(ldoc,sample.url,1000,new Map()),null);
   console.log('OK Bet365 zoznam: 1/X/2 z prehľadu regiónu aj stránky ligy; LIVE, pozastavené, iný trh a cudzia doména odmietnuté; čas pozorovania sa neomladzuje.');
 }

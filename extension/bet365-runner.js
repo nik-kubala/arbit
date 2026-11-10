@@ -61,7 +61,34 @@
       this.ready=true;await this.save();
     }
     visit(sender){if(sender.tab?.id!==this.s.tabId)return null;return {...this.s,target:this.s.target};}
-    async stop(reason='Zastavené používateľom'){this.s.active=false;this.s.reason=reason;await this.save();return this.status();}
+    // 10. 11.: stránka sa nenačítala -> automat sa nezastaví natrvalo, ale počká 5 min a skúsi ďalší cieľ (max. 6× po sebe,
+    // potom STOP). Blokácia/overenie stránky (msg.blocked) ostáva okamžitý STOP – tú neobchádzame.
+    async pause(reason){
+      this.s.pauses=(this.s.pauses||0)+1;
+      if(this.s.pauses>6)return await this.stop(reason+'; ani po 6 pokusoch – skontroluj kartu');
+      this.s.pauseUntil=this.now()+300;this.s.reason=reason+'; skúsim znova o 5 min (pokus '+this.s.pauses+'/6)';
+      await this.save();return this.status();
+    }
+    // manual=true: zastavené človekom, blokáciou alebo chybou -> automat sa sám nespustí. Po zatvorení karty / štarte rozšírenia áno.
+    async stop(reason='Zastavené používateľom',manual=true){this.s.active=false;this.s.reason=reason;this.s.manual=manual;await this.save();return this.status();}
+    // 10. 11.: bez klikania – keď je otvorená karta Bet365, zber zapnutý a plán čerstvý, automat sa spustí sám (raz za 15 s skúsi).
+    async auto(){
+      if(this.s.manual||this.now()-(this.lastAuto||0)<15)return;this.lastAuto=this.now();
+      const {collect=true}=await this.api.storage.local.get('collect');
+      if(!collect||!fresh(this.getPlan(),this.now()))return;
+      let ok=false;
+      if(Number.isInteger(this.s.tabId)){try{const t=await this.api.tabs.get(this.s.tabId);ok=/^https:\/\/(?:www\.)?(?:365365104\.com|bet365\.com)\//.test(t.url||'');if(ok)this.s.url=t.url;}catch(_){}}
+      if(!ok&&!(await this.adopt()))return;
+      try{await this.start();}catch(_){}
+    }
+    // 10. 11.: zatvorená karta automatu -> prevziať inú otvorenú kartu Bet365 (používateľ ju otvoril sám), nie STOP.
+    async adopt(){
+      let ts=[];try{ts=await this.api.tabs.query({url:['https://www.365365104.com/*','https://365365104.com/*','https://www.bet365.com/*','https://bet365.com/*']});}catch(_){}
+      const t=(ts||[]).find(x=>Number.isInteger(x.id)&&x.id!==this.s.tabId);
+      if(!t)return false;
+      this.s.tabId=t.id;this.s.url=t.url;this.s.target=null;this.s.hidden=false;this.s.reason='Pôvodná karta zatvorená; pokračujem v inej karte Bet365';
+      await this.save();return true;
+    }
     async useTab(tabId){
       const tab=await this.api.tabs.get(tabId);
       if(!/^https:\/\/(?:www\.)?(?:365365104\.com|bet365\.com)\//.test(tab.url||''))throw Error('Vyber otvorenú kartu Bet365');
@@ -131,12 +158,15 @@
       if(ready)this.s.readyAt=this.now();
     }
     async advance(){
+      this.s.pauses=0;      // stránka sa načítala -> počítadlo pauz od nuly
       if(this.s.phase==='list'){this.listVisited.set(this.s.target.list,this.now());this.s.lastKind='list';this.s.lists_done=(this.s.lists_done||0)+1;this.s.done++;return await this.next();}
       if(this.s.phase==='main'&&this.s.target.markets.some(k=>k.startsWith('ah_'))){this.s.phase='asian';return this.navigate();}
       this.visited.set(this.s.target.event_id,this.now());this.s.lastKind='detail';this.s.done++;await this.next();
     }
     async tick(){
-      if(!this.ready||!this.s.active||this.busy)return;this.busy=true;
+      if(!this.ready||this.busy)return;
+      if(!this.s.active){this.busy=true;try{await this.auto();}catch(_){}finally{this.busy=false;}return;}
+      this.busy=true;
       try{
         const {collect=true}=await this.api.storage.local.get('collect');
         if(!collect)return await this.stop('Zber bol vypnutý');
@@ -144,9 +174,15 @@
         // Počas čakania na plán stránka neplynie: po návrate plánu nový 20 s limit, inak okamžitý falošný STOP „Detail sa nenačítal“.
         if(this.s.planWait){this.s.planWait=0;this.s.entered=this.now();}
         if(this.s.target&&(this.s.target.list?!this.lists().includes(this.s.target.list):!this.candidates().some(t=>t.event_id===this.s.target.event_id))){if(!this.s.target.list)this.visited.set(this.s.target.event_id,this.now());this.s.target=null;}
+        if(this.s.pauseUntil){
+          if(this.now()<this.s.pauseUntil)return;
+          this.s.pauseUntil=0;this.s.skipped++;
+          if(this.s.target){if(this.s.target.list)this.listVisited.set(this.s.target.list,this.now());else this.visited.set(this.s.target.event_id,this.now());}
+          this.s.target=null;this.s.retried=false;this.s.waitReload=false;return await this.next();
+        }
         if(!this.s.target)return await this.next();
-        let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){return await this.stop('Karta bola zatvorená');}
-        if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.stop('Načítanie stránky prekročilo 30 s; skontroluj kartu');return;}
+        let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){if(await this.adopt())return await this.next();return await this.stop('Karta bola zatvorená',false);}
+        if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.pause('Načítanie stránky prekročilo 30 s');return;}
         if(!this.same(tab.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
         if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
         if(this.s.hidden){this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();return;}
@@ -167,7 +203,7 @@
           if(!this.s.observed){
             // Jedno znovunačítanie na cieľ/sekciu, potom STOP (žiadne nekonečné retry).
             if(!this.s.retried){this.s.retried=true;this.s.waitReload=true;this.s.entered=this.now();this.s.reason='Detail sa nenačítal; skúšam ešte raz načítať';await this.save();return;}
-            return await this.stop('Detail sa nenačítal ani po opakovanom načítaní; skontroluj kartu');
+            return await this.pause('Detail sa nenačítal ani po opakovanom načítaní');
           }
           this.s.skipped++;return await this.advance();
         }

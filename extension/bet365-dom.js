@@ -12,7 +12,7 @@
     const id = /^\/AC\/B1\/(?:[A-Z]\d+\/)*E(\d+)\/(?:[A-Z]\d+\/)*$/.exec(route.hash.slice(1));
     if (!id) return null;
     const root = doc.querySelector('[role="main"]');
-    if (!root || doc.visibilityState === 'hidden' || !doc.defaultView?.navigator.onLine) return null;
+    if (!root || !doc.defaultView?.navigator.onLine) return null;   // 10. 11.: aj prekryté/skryté okno – automat stránku práve načítal
     const text = e => (e?.textContent || '').trim();
     // Bet365 má dva overené varianty hlavičky: spoločný názov alebo dve mená.
     // Nepoužívame názvy z kurzových kariet ako náhradu identity detailu.
@@ -119,7 +119,7 @@
     const id = listId(url);
     if (!id) return null;
     const root = doc.querySelector('[role="main"]');
-    if (!root || doc.visibilityState === 'hidden' || !doc.defaultView?.navigator.onLine) return null;
+    if (!root || !doc.defaultView?.navigator.onLine) return null;   // 10. 11.: aj prekryté/skryté okno – automat stránku práve načítal
     const text = e => (e?.textContent || '').trim();
     const is1x2 = cells => cells.length === 3 && text(cells[0]) === '1' && text(cells[1]).toUpperCase() === 'X' && text(cells[2]) === '2';
     const rows = [];
@@ -153,6 +153,52 @@
       const observed = old?.signature === signature ? old.at : now;
       previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
       rows.push({g:group, league, home:names[0].slice(0, 160), away:names[1].slice(0, 160), date_label:date, time_label:times[0], outcomes, observed_at:observed});
+    }
+    // 10. 11. 2026: Bet365 má iné názvy tried podľa rozloženia stránky (úzke okno: riadok .rrc-a, bunka .rrc-7 namiesto
+    // .rrc-5/.rrc-c) -> zoznam sa „nenačítal“. Keď staré triedy nič nenájdu, čítať podľa ŠTRUKTÚRY: stabilné sú len
+    // tím (.ycl-e1bd80), čas (.ycl-324e57) a cena (.rgl-4a5de5).
+    if (!rows.length && typeof root.querySelectorAll === 'function') {
+      const TEAM = '.ycl-e1bd80', count = e => e.querySelectorAll(TEAM).length;
+      const rowEls = [], seen = new Set();
+      for (const t of root.querySelectorAll(TEAM)) {
+        let r = t;
+        while (r.parentElement && r.parentElement !== root && count(r.parentElement) <= 2) r = r.parentElement;
+        if (!seen.has(r) && count(r) === 2) { seen.add(r); rowEls.push(r); }
+      }
+      const info = new Map();       // prvok skupiny -> {league, date, ok, g}
+      const groupOf = r => {
+        for (let a = r.parentElement; a && a !== root; a = a.parentElement) {
+          if (info.has(a)) return info.get(a);
+          const leaves = [...a.querySelectorAll('*')].filter(e => !e.children.length).map(text).filter(Boolean);
+          const i = leaves.findIndex((v, k) => v === '1' && (leaves[k + 1] || '').toUpperCase() === 'X' && leaves[k + 2] === '2');
+          if (i < 0) { if (count(a) > 2 && leaves.length) { /* skupina s inými stĺpcami (iný trh) */ if (leaves.some(v => /^(?:over|under|viac|menej)/i.test(v))) { const bad = {ok:false}; info.set(a, bad); return bad; } } continue; }
+          const head = i > 0 ? leaves[i - 1].slice(0, 120) : '';
+          const g = {ok:true, g:info.size, league:id[0] === 'E' ? league : head, date:id[0] === 'E' ? head.slice(0, 40) : ''};
+          info.set(a, g); groups++; return g;
+        }
+        return null;
+      };
+      group = -1; groups = 0; closed = 0;
+      for (const el of rowEls) {
+        if (rows.length >= 400) break;
+        const g = groupOf(el);
+        if (!g || !g.ok) continue;
+        const names = [...el.querySelectorAll(TEAM)].map(text);
+        const times = [...el.querySelectorAll('.ycl-324e57')].map(text);
+        const spans = [...el.querySelectorAll('.rgl-4a5de5')];
+        if (names.length !== 2 || !names.every(Boolean) || names[0] === names[1] || times.length !== 1
+            || !/^(?:[^\s\d]{2,4}\.? )?(?:[01]?\d|2[0-3]):[0-5]\d$/.test(times[0]) || spans.length !== 3
+            || el.querySelector('[aria-disabled="true"], [disabled]')) continue;
+        const prices = spans.map(c => Number(text(c) || NaN));
+        if (prices.some(p => !Number.isFinite(p) || p <= 1 || p > 1000)) continue;
+        const date = /^\D/.test(times[0]) ? '' : g.date;
+        const outcomes = {home:prices[0], draw:prices[1], away:prices[2]};
+        const signature = JSON.stringify(outcomes), cacheKey = ['L', id, names[0], names[1], date, times[0]].join('|');
+        const old = previous.get(cacheKey);
+        const observed = old?.signature === signature ? old.at : now;
+        previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
+        rows.push({g:g.g, league:g.league, home:names[0].slice(0, 160), away:names[1].slice(0, 160), date_label:date, time_label:times[0], outcomes, observed_at:observed});
+      }
     }
     while (previous.size > 1200) previous.delete(previous.keys().next().value);
     return {schema:'bet365-list-v1', sport:'soccer', list:id, rows, groups, closed};
@@ -193,7 +239,7 @@
           await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data:null,
             list:{id:lid, rows:list ? list.rows.length : 0, pending, groups:list ? list.groups : 0, closed:list ? list.closed : 0},
             blocked:!list?.rows.length && blockedPage(mainText || document.body?.textContent || ''),
-            unavailable:!list?.rows.length && unavailablePage(mainText), hidden:document.visibilityState === 'hidden'});
+            unavailable:!list?.rows.length && unavailablePage(mainText), hidden:!list?.rows.length && document.visibilityState === 'hidden'});
         }
         if (!list || !list.rows.length) return;
         const signature = JSON.stringify(list);
@@ -206,14 +252,14 @@
       if (run) {
         const blocked = !data && blockedPage(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
         const unavailable = !data && unavailablePage(document.querySelector('[role="main"]')?.textContent || '');
-        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable, hidden:document.visibilityState === 'hidden'});
+        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable, hidden:!data && document.visibilityState === 'hidden'});
       }
       if (!data) return;
       const context = [data.event_id, data.home, data.away, data.date_label].join('|');
       if (data.markets.length) verifiedContext = context;
       // Nové načítanie stránky potvrdí ceny znova; neposúvame čas starému DOM.
       // Iba overený viditeľný detail a čerstvý plán, nikdy blokovaná/neznáma stránka.
-      if (!run && !reloading && refreshDue(data, verifiedContext, loadedAt, Date.now()/1000)) {
+      if (!run && !reloading && document.visibilityState !== 'hidden' && refreshDue(data, verifiedContext, loadedAt, Date.now()/1000)) {
         reloading = true;
         location.reload();
         return;

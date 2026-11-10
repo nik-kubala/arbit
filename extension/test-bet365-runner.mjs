@@ -86,8 +86,12 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
   await pr.tick();const rlBefore=rl;pn+=1;pp.at=pn;
   pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,true,'prvé nenačítanie = jeden reload');assert.match(pr.s.reason,/ešte raz/);
   await pr.tick();assert.equal(rl,rlBefore+1);
-  pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,false,'druhé nenačítanie zastaví');assert.match(pr.s.reason,/ani po opakovanom/);
+  pn+=20;pp.at=pn;await pr.tick();assert.equal(pr.s.active,true,'druhé nenačítanie = pauza 5 min, nie STOP');assert.match(pr.s.reason,/ani po opakovanom.*5 min \(pokus 1\/6\)/);
   assert.equal(rl,rlBefore+1,'najviac jeden opakovaný reload');
+  const skBefore=pr.s.skipped;pn+=100;pp.at=pn;await pr.tick();assert.ok(pr.s.pauseUntil>pn,'počas pauzy sa nič nedeje');assert.equal(rl,rlBefore+1);
+  pn+=205;pp.at=pn;await pr.tick();assert.equal(pr.s.pauseUntil,0,'po 5 min pokračuje ďalším cieľom');assert.equal(pr.s.skipped,skBefore+1);
+  for(let i=2;i<=6;i++){await pr.pause('Test');assert.equal(pr.s.active,true);pr.s.pauseUntil=0;}
+  await pr.pause('Test');assert.equal(pr.s.active,false,'po 6 pauzách po sebe STOP');assert.match(pr.s.reason,/6 pokusoch/);
   console.log('OK Bet365 nenačítaný detail: jeden reload, potom STOP.');
 }
 
@@ -132,4 +136,19 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
   lp={at:ln,bet365:{enabled:true,version:2,targets:[]}};tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};
   const old=new Runner(la,()=>lp,()=>ln);await old.restore();await old.useTab(7);assert.equal(old.s.target,null);assert.match(old.s.reason,/žiadne ciele/);
   console.log('OK Bet365 zoznamy: striedanie zoznam/detail, čakanie na rozbalenie, nedostupný sa vynechá, blokácia zastaví, adresa len z čísel.');
+}
+
+// Automatický štart: otvorená karta Bet365 + zapnutý zber + čerstvý plán = automat sa spustí sám; po ručnom Stop nie.
+{
+  let an=5000,atab={id:21,url:'https://www.365365104.com/#/HO/',status:'complete'},acreated=0;
+  const ap={at:an,bet365:{enabled:true,version:2,targets:[{...t,start:an+3600}]}};
+  const aapi={storage:{local:{get:async()=>({collect:true})},session:{get:async()=>({}),set:async()=>{}}},
+    windows:{create:async()=>{acreated++;return {tabs:[atab]};}},
+    tabs:{get:async id=>{if(!atab||id!==atab.id)throw Error('closed');return {...atab};},query:async()=>atab?[{...atab}]:[],update:async(id,{url})=>{atab.url=url;},reload:async()=>{}}};
+  const ar=new Runner(aapi,()=>ap,()=>an);await ar.restore();
+  await ar.tick();assert.equal(ar.s.active,true,'spustí sa sám na otvorenej karte Bet365');assert.equal(ar.s.tabId,21);assert.equal(acreated,0,'nové okno neotvára');
+  await ar.stop();an+=60;ap.at=an;await ar.tick();assert.equal(ar.s.active,false,'po ručnom Stop sa sám nespustí');
+  await ar.start();atab=null;an+=1;ap.at=an;await ar.tick();assert.equal(ar.s.active,false);
+  atab={id:22,url:'https://www.365365104.com/#/HO/',status:'complete'};an+=20;ap.at=an;await ar.tick();assert.equal(ar.s.active,true,'po zatvorení karty prevezme novú kartu Bet365');assert.equal(ar.s.tabId,22);
+  console.log('OK Bet365 automatický štart: sám sa spustí a prevezme novú kartu, po ručnom Stop nie.');
 }
