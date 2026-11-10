@@ -393,6 +393,19 @@ def run():
         "bets": [{"betId": 1, "marketId": 9, "sportEventId": 6, "selectionGrid": [[{"type": "selection", "name": "PAOK", "odds": 1.3},
                                                                                   {"type": "selection", "name": "AO Kalamata 80", "odds": 3.2}]]}]}}])
     assert _nv[0].sport == "volleyball" and _nv[0].markets["h2h"]["home"][0].price == 1.3
+    # 10. 11.: tipsport.sk hokej – „Výsledok zápasu“ (1/X/2) je riadny čas, h2h len „do rozhodnutia“ (Utah 2.69 vs. 2.03)
+    from .providers.extension import tipsport_markets as _tmk
+    def _c(n, odd): return {"oppNumber": n, "odd": odd, "active": True, "name": ""}
+    _hk = {"match": {"nameFull": "Vegas - Utah", "eventTables": [
+        {"name": "Výsledok zápasu", "boxes": [{"cells": [_c("1", 2.2), _c("0", 4.0), _c("2", 2.69), _c("10", 1.41), _c("02", 1.59)]}]},
+        {"name": "Víťaz zápasu do rozhodnutia", "boxes": [{"cells": [_c("1", 1.7), _c("2", 2.03)]}]},
+        {"name": "Počet gólov v zápase", "boxes": [{"cells": [dict(_c("", 1.9), name="Viac ako 5.5"), dict(_c("", 1.9), name="Menej ako 5.5")]}]}]}}
+    _hm = _tmk(_hk, "icehockey")[2]
+    assert _hm["h2h"] == {"home": 1.7, "away": 2.03} and _hm["h2h_regtime"]["away"] == 2.69, _hm
+    assert "rt_totals_5.5" in _hm and "totals_5.5" not in _hm and _hm["dc"]["X2"] == 1.59, _hm
+    _hk["match"]["eventTables"].pop(1)                       # bez trhu do rozhodnutia: žiadne h2h (nie riadny čas!)
+    assert "h2h" not in _tmk(_hk, "icehockey")[2]
+    assert _tmk(_hk)[2]["h2h"]["away"] == 2.69               # futbal po starom
     # 10. 11.: Tipsport hokej 2-cestný trh bez "do rozhodnutí" (riadny čas/bez remízy) NESMIE byť h2h s predĺžením
     _tr = {"eventId": 1, "home": "Toronto", "away": "Colorado", "startTime": "2026-11-11T00:07:00Z", "slug": "/x",
            "markets": [{"canonicalMarket": "MATCH_WINNER", "period": "FULL_TIME", "rawName": "Zápas bez remízy",

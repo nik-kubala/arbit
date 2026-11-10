@@ -696,9 +696,12 @@ def tipsport_fresh(mid: str, since: float):
     return (j.get("data"), j.get("ts", 0)) if j.get("ts", 0) >= since else None
 
 
-def tipsport_markets(data: dict) -> tuple[str, str, dict]:
+def tipsport_markets(data: dict, sport: str = "soccer") -> tuple[str, str, dict]:
     """REST tipsport.sk (/rest/offer/v3/matches/ID) -> (domáci, hostia, {trh: {výsledok: kurz}})
-    v rovnakých kľúčoch ako zvyšok scannera (h2h, dc, totals_2.5, 1h_totals_1.5, ah_-1.5, btts)."""
+    v rovnakých kľúčoch ako zvyšok scannera (h2h, dc, totals_2.5, 1h_totals_1.5, ah_-1.5, btts).
+    10. 11. 2026: mimo futbalu je „Výsledok zápasu“ (1/X/2) RIADNY ČAS -> h2h_regtime, nie h2h; h2h je len
+    „Víťaz zápasu do rozhodnutia“ (hokej: Utah 2.69 v riadnom čase sa vydával za víťaza s predĺžením 2.03)."""
+    three_way, ot = False, {}
     m = (data or {}).get("match") or {}
     name = m.get("nameFull") or m.get("nameAbbr") or ""
     home, _, away = name.partition(" - ")
@@ -718,7 +721,18 @@ def tipsport_markets(data: dict) -> tuple[str, str, dict]:
     for t in m.get("eventTables") or []:
         tname = (t.get("name") or "").strip()
         cells = [(b, c) for b in t.get("boxes") or [] for c in b.get("cells") or []]
-        if tname in ("Výsledok zápasu", "Víťaz zápasu"):
+        if tname.startswith("Víťaz zápasu do rozhodnutia"):
+            ot.setdefault("_", True)
+            for _, c in cells:
+                o = {"1": "home", "2": "away"}.get(str(c.get("oppNumber")))
+                try:
+                    price = float(c.get("odd") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if o and c.get("active", True) and math.isfinite(price) and price > 1:
+                    ot[o] = price
+        elif tname in ("Výsledok zápasu", "Víťaz zápasu"):
+            three_way = three_way or tname == "Výsledok zápasu"
             for _, c in cells:
                 o = {"1": "home", "0": "draw", "2": "away"}.get(str(c.get("oppNumber")))
                 d = {"10": "1X", "12": "12", "02": "X2"}.get(str(c.get("oppNumber")))
@@ -754,5 +768,16 @@ def tipsport_markets(data: dict) -> tuple[str, str, dict]:
             for b, c in cells:
                 if (b.get("name") or "").strip() == "1 a viac gólov":
                     put("btts", {"Áno": "yes", "Nie": "no"}.get((c.get("name") or "").strip()), c)
+    if sport != "soccer":
+        if three_way and "h2h" in out:
+            out["h2h_regtime"] = out.pop("h2h")
+        if ot:
+            out["h2h"] = {k: v for k, v in ot.items() if k != "_"}
+        if sport == "icehockey":      # góly „v zápase“ = riadny čas (rt_), handicap/polčasy/btts sa pre hokej neprekladajú
+            for k in list(out):
+                if k.startswith("totals_"):
+                    out["rt_" + k] = out.pop(k)
+                elif k.startswith(("ah_", "1h_")) or k == "btts":
+                    del out[k]
     return home.strip(), away.strip(), out
 

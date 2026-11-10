@@ -872,8 +872,8 @@ def _tipsport_web_check(best):
             return "wait", best, ""
         return "ok", best, "\n⚠️ <i>Tipsport neoverený priamo (Chrome s rozšírením neodpovedal)</i>"
     data, ts = fresh
-    home, away, mk = ext.tipsport_markets(data)
     ev = best.event
+    home, away, mk = ext.tipsport_markets(data, ev.sport)
     swapped = (similarity(home, ev.away) + similarity(away, ev.home)) > (similarity(home, ev.home) + similarity(away, ev.away))
     prices, new_legs, changed = [], [], []
     for l in best.legs:
@@ -1153,9 +1153,9 @@ def _tipsport_overlay(events: list) -> None:
                 j = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            hit = (mt, (j.get("ts", mt),) + ext.tipsport_markets(j.get("data")))
+            hit = (mt, (j.get("ts", mt), j.get("data")), {})
             _TS_MARKETS[mid] = hit
-        fresh[mid] = hit[1]
+        fresh[mid] = hit
     if not fresh:
         return
     for ev in events:
@@ -1163,7 +1163,10 @@ def _tipsport_overlay(events: list) -> None:
                     if q.bookmaker == "TipsportCZ" and _ts_mid(q.link)), None)
         if mid not in fresh:
             continue
-        ts, home, away, mk = fresh[mid]
+        _, (ts, raw), parsed = fresh[mid]
+        if ev.sport not in parsed:           # trhy podľa športu (hokej: riadny čas ≠ do rozhodnutia)
+            parsed[ev.sport] = ext.tipsport_markets(raw, ev.sport)
+        home, away, mk = parsed[ev.sport]
         swapped = (similarity(home, ev.away) + similarity(away, ev.home)) > (similarity(home, ev.home) + similarity(away, ev.away))
         for key, outs in ev.markets.items():
             for o, qs in outs.items():
