@@ -932,6 +932,33 @@ def run():
     assert st19["by_kind"]["/events/{id}"]["requests"] == 2, st19
     _s = _b19.session.starts
     assert _s[-1] - _s[-2] >= 0.3 + 0.2 - 0.02, _s           # ďalší začal až 0,2 s PO KONCI predchádzajúceho
+    # Rovnaký tip 2×: najprv s Bet365 ID (stabilný kľúč), potom bez neho (po reštarte) -> druhý raz NEposlať
+    import tempfile as _tf18, time as _t18
+    from . import main as _m18, config as _c18
+    class _S18:
+        def __init__(self): self.msgs = []
+        def send(self, text): self.msgs.append(text); return 1
+    _st18 = (datetime.now(timezone.utc) + timedelta(hours=30)).replace(microsecond=0)
+    def _ev18(ref):
+        e = Event("e18", "tennis", "L", "Barrientos N.", "Alcala M.", _st18)
+        e.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t18.time()))
+        e.add_quote("h2h", "away", Quote("Bet365", 3.75, updated=_t18.time(), ref=ref))
+        return e
+    class _P18:
+        name = "x"
+    _o18 = (_m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS)
+    _d18 = _P(_tf18.mkdtemp())
+    _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE = _d18 / "h.jsonl", _d18 / "s.json", _d18 / "st.json"
+    _c18.SILENT_BOOKS = ["pinnacle"]
+    try:
+        sent18, s18 = {}, _S18()
+        _P18.fetch = lambda self: [_ev18("FI123")]
+        _m18.scan_once([_P18()], s18, sent18)
+        _P18.fetch = lambda self: [_ev18(None)]
+        _m18.scan_once([_P18()], s18, sent18)
+        assert len(s18.msgs) == 1, len(s18.msgs)
+    finally:
+        _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS = _o18
     print("Všetky testy prešli ✅")
 
 

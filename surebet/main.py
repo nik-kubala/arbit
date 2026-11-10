@@ -152,7 +152,11 @@ def build_providers(demo: bool):
                                near_hours=config.PULSESCORE_NEAR_HOURS,
                                far_interval_sec=config.PULSESCORE_FAR_INTERVAL_SEC,
                                max_hours=config.MAX_HOURS_AHEAD)
-            providers.append(Throttled(p, config.PULSESCORE_BOOKS_INTERVAL_SEC, p.name, group=p.group))
+            # 🪙 krypto stávkovky (mimo PULSESCORE_BOOKS) vlastným, pomalším tempom – 10. 11.: zaťaženie kľúča od 7 krypto
+            # stávkoviek každé 2 s je podozrivé z 429 na Bet365 (prvé 429 hneď po zapnutí krypto zberu)
+            iv = config.CRYPTO_INTERVAL_SEC if (book in config.CRYPTO_BOOKS and book not in config.PULSESCORE_BOOKS) \
+                else config.PULSESCORE_BOOKS_INTERVAL_SEC
+            providers.append(Throttled(p, iv, p.name, group=p.group))
     if "polymarket" in config.PROVIDERS:
         from .providers.polymarket import Polymarket
         providers.append(Throttled(Polymarket(days=config.POLYMARKET_DAYS, min_usd=config.POLYMARKET_MIN_USD),
@@ -1549,6 +1553,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "first_at": prev.get("first_at", prev.get("at")) if (edit_mid and prev) else time.time(),
                           "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp(),
                           "mid": res if isinstance(res, int) and not isinstance(res, bool) else None}
+            # Uložiť aj pod záložným kľúčom (mená + čas). 9. 11. Barrientos/Gomez prišiel 2× (22:19 a 22:49, 3,52 %):
+            # prvý raz mal Bet365 ID zápasu (stabilný kľúč), po reštarte servera ešte nie (detail Bet365 nenačítaný) ->
+            # hľadal sa len záložný kľúč, ktorý uložený nebol.
+            if old_key != ekey:
+                sent[old_key] = sent[ekey]
         new += 1
         if not silent:
             _BLOCK["tg"] = _BLOCK.get("tg", 0) + 1     # do Telegramu naozaj (bez tichých)
