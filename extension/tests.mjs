@@ -126,7 +126,7 @@ const chrome = {
   runtime: { onMessage: { addListener: (fn) => chrome.receive = fn },
     onInstalled: { addListener: () => {} }, getURL: (f) => f },
 };
-const bg = vm.createContext({ chrome, Blob, Response, CompressionStream,
+const bg = vm.createContext({ chrome, setTimeout: () => {}, setInterval: () => {}, Blob, Response, CompressionStream,
   fetch: async (url) => {
     if (url.endsWith('/api/ingest')) { uploads.push(url); return { ok: true }; }
     if (url.endsWith('/api/ingest-wanted')) return { ok: false };

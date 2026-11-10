@@ -93,34 +93,36 @@ await test('po 30 min blokovania zber pokračuje', async () => {
 });
 
 // 5) Reload karty (content.js): časovanie a zamerané karty.
-function contentRun({ reloadSec, collect, visible, focus, readyState = 'complete' }) {
-  const timers = []; let reloads = 0;
+function contentRun({ reloadSec, collect, visible, focus, readyState = 'complete', bodyText = '' }) {
+  const timers = []; let reloads = 0; const msgListeners = [];
   const context = vm.createContext({
     window: { addEventListener: () => {}, postMessage: () => {} },
-    chrome: { runtime: { sendMessage: () => {}, onMessage: { addListener: () => {} } },
+    chrome: { runtime: { sendMessage: () => {}, onMessage: { addListener: (fn) => { msgListeners.push(fn); } } },
       storage: { onChanged: { addListener: () => {} }, local: { get: async () => ({ reloadSec, collect }) } } },
-    document: { visibilityState: visible ? 'visible' : 'hidden', hasFocus: () => focus, readyState },
+    document: { visibilityState: visible ? 'visible' : 'hidden', hasFocus: () => focus, readyState, body: { innerText: bodyText } },
     location: { hostname: 'www.ifortuna.sk', reload: () => { reloads++; } },
-    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, setInterval: () => {},
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, setInterval: () => {}, performance: { timeOrigin: 1000 },
   });
   vm.runInContext(contentSource, context);
-  return { timers, reloads: () => reloads, settle };
+  return { timers, reloads: () => reloads, settle, status: () => { let r; for (const fn of msgListeners) fn({ type: 'refresh-status' }, {}, (x) => { r = x; }); return r; } };
 }
-await test('karta na pozadí sa obnoví (zber zapnutý: po 15 min)', async () => {
+// 10. 11. 2026: obnovu kariet riadi budík v background.js (časovač v uspatej karte nebol spoľahlivý); content.js sa už sám
+// nereloaduje a len odpovedá na „refresh-status“. (Logika budíka v background.js nemá samostatný test.)
+await test('content.js sa sám nereloaduje (obnovu riadi budík na pozadí)', async () => {
   const c = contentRun({ reloadSec: 5, collect: true, visible: false, focus: false });
   await c.settle();
-  const t = c.timers.find((x) => x.ms === 900_000);
-  assert.ok(t, 'nenaplánovaný reload po 15 min: ' + c.timers.map((x) => x.ms).join(','));
-  t.fn();
-  assert.equal(c.reloads(), 1);
-});
-await test('aktívna karta v popredí sa nereloaduje, ale znova sa naplánuje', async () => {
-  const c = contentRun({ reloadSec: 5, collect: true, visible: true, focus: true });
-  await c.settle();
-  const t = c.timers.find((x) => x.ms === 900_000);
-  t.fn();
+  assert.ok(!c.timers.some((x) => x.ms === 900_000), 'časovač 15 min v content.js nemá byť: ' + c.timers.map((x) => x.ms).join(','));
   assert.equal(c.reloads(), 0);
-  assert.ok(c.timers.filter((x) => x.ms === 900_000).length >= 2, 'znova nenaplánované');
+});
+await test('refresh-status: karta v popredí je „focused“, odmietnutie/overenie je „blocked“', async () => {
+  const fg = contentRun({ reloadSec: 5, collect: true, visible: true, focus: true });
+  await fg.settle();
+  assert.equal(fg.status().focused, true);
+  assert.equal(fg.status().blocked, false);
+  const bg = contentRun({ reloadSec: 5, collect: true, visible: false, focus: false, bodyText: 'Please verify you are human (captcha)' });
+  await bg.settle();
+  assert.equal(bg.status().focused, false);
+  assert.equal(bg.status().blocked, true);
 });
 
 console.log(failed ? `\n${failed} test(ov) zlyhalo` : '\nVšetko prešlo');

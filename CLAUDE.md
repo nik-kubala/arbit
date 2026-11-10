@@ -383,3 +383,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   kľúča; teraz po 2× 429 za sebou pauza `BET365_429_COOLDOWN_SEC` (60) a request sa vzdá, Retry-After má prednosť, hlavičky limitu
   raz za 10 min v logu („Bet365 429 hlavičky“). Návrat: 0. 429 pri Bet365: obed ~15 %, od ~15:14 ~50 % (15:00 zapnuté MARKETS=fr,it,
   22:23 vypnuté – používateľ: „odstráň Francúzsko a Taliansko“). `surebet/bet365_pulsescore.py` (mimo providers/) je starý nepoužívaný duplikát.
+- **10. 11. 2026 ~22:45: vetva `chore/rozsirenie-z-macu` – rozšírenie z Macu (1.26.0) v repozitári.** Na Macu boli `background.js`, `content.js`,
+  `popup.js`, `popup.html` pred týmto novšie než na GitHube: (a) obnova kariet zberačov cez budík v `background.js` (`refreshCollectorTabs`,
+  content.js sa sám už nereloaduje, len odpovedá na `refresh-status`; popup ukazuje „Stav kariet“), (b) `reviveOrphans` (karta, ktorej skript
+  neodpovedá, sa obnoví, max. 1×/10 min), (c) `keepCollectorsAwake` (chrome.debugger: karty Fortuna/Niké/DOXXbet/Tipsport sa nezmrazia na pozadí).
+  Testy upravené: atrapy v test-audit/heartbeat/tests majú setTimeout a viac poslucháčov správ; v test-stability dva testy
+  „content.js reload po 15 min“ nahradené testami nového správania. Logika budíka v background.js nemá samostatný test.
+  Pri nahrávaní nového rozšírenia na Mac nikdy neprepisovať tieto štyri súbory starou verziou z `main`.

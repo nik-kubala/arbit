@@ -70,6 +70,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     reply({ ...wanted, bet365:{enabled:wanted.bet365?.enabled}, bet365_run:bet365Runner.visit(sender), hybrid: Date.now() - wanted.at * 1000 < 30000 ? wanted.hybrid : { enabled: false } }); return false;
   }
   if (msg && msg.type === "capture") {
+    if(sender.tab?.id!=null && /\/__surebet_blocked$/.test(msg.url||"")){
+      const id=sender.tab.id, until=Number(msg.data?.until)||Date.now()+30*60000;
+      chrome.storage.session.get("refreshBlocks").then(({refreshBlocks={}})=>chrome.storage.session.set({refreshBlocks:{...refreshBlocks,[id]:until}}));
+    }
     queue.push(msg.ws ? { ws: 1, url: msg.url, data: msg.data } :
       { url: msg.url, body: msg.body, data: msg.data, captured_at: msg.captured_at });
     if (queue.length > 600) queue = queue.slice(-600);
@@ -115,7 +119,42 @@ async function flush() {
 }
 setInterval(flush, 250);  // krátke dávky: najviac 250 ms čakania pred uploadom
 
-// Obnovovanie kariet rieši content.js (každá karta sama, X sekúnd po úplnom načítaní).
+// Budík funguje aj po uspatí service workera; obnovujeme len neaktívne zberačové karty.
+let refreshBusy=false;
+async function refreshCollectorTabs(){
+  if(refreshBusy)return;
+  refreshBusy=true;
+  try{
+    const {collect=true,reloadSec=5}=await chrome.storage.local.get(["collect","reloadSec"]);
+    if(!collect)return;
+    const wait=Math.max(Number(reloadSec)||5,900)*1000, now=Date.now();
+    const {refreshAttempts={}}=await chrome.storage.session.get("refreshAttempts");
+    const candidates=await chrome.tabs.query({url:["https://*.ifortuna.sk/*","https://*.nike.sk/*","https://*.doxxbet.sk/*","https://*.tipsport.sk/*"]});
+    await chrome.storage.local.set({collectorHealth:{at:now,tabs:candidates.map(t=>({host:new URL(t.url).hostname,active:!!t.active,frozen:!!t.frozen,discarded:!!t.discarded}))}});
+    for(const tab of candidates){
+      tabs.add(tab.id);
+      if(/tipsport\.sk$/.test(new URL(tab.url).hostname))tipsportTabs.add(tab.id);
+      chrome.tabs.sendMessage(tab.id,{type:"tick"}).catch(()=>{});
+      const cooldown=(tab.frozen||tab.discarded)?120000:wait;
+      if(Number(reloadSec)===0||tab.active||tab.status==="loading"||now-(refreshAttempts[tab.id]||0)<cooldown)continue;
+      let status;
+      try{status=await Promise.race([chrome.tabs.sendMessage(tab.id,{type:"refresh-status"}),
+        new Promise(resolve=>setTimeout(()=>resolve(null),2000))]);}catch(_){}
+      // Neznáma živá karta môže zobrazovať odmietnutie alebo ručné overenie.
+      let failedLoad=false;
+      try{failedLoad=!status&&tab.title===new URL(tab.url).hostname;}catch(_){}
+      // Chrome pri ERR_TIMED_OUT zobrazuje titulok presne v tvare hostname.
+      // Iné neznáme živé stránky bez skriptu automaticky neobnovuj.
+      if(!status&&!tab.discarded&&!tab.frozen&&!failedLoad)continue;
+      if(status&&(status.focused||status.blocked||status.blockedUntil>now||!status.born||now-status.born<wait))continue;
+      const {refreshBlocks={}}=await chrome.storage.session.get("refreshBlocks");
+      if((refreshBlocks[tab.id]||0)>now)continue;
+      refreshAttempts[tab.id]=now;
+      await chrome.storage.session.set({refreshAttempts});
+      try{await chrome.tabs.reload(tab.id);}catch(_){}
+    }
+  }finally{refreshBusy=false;}
+}
 
 // Samoaktualizácia: keď Claude nahrá do priečinka rozšírenia novú verziu, rozšírenie sa samo znovu načíta
 // (nemusíš klikať ↻) a obnoví otvorené karty stávkoviek, aby bežala nová verzia.
@@ -163,9 +202,72 @@ async function sendHeartbeat(force=false) {
 }
 setInterval(sendHeartbeat,10000);
 
+
+// 10. 11. 2026: OSIRELÉ KARTY. Po obnovení rozšírenia (samoaktualizácia, tlačidlo ↻) starý skript v otvorenej karte
+// stávkovky stratí spojenie s rozšírením – stránka ďalej sťahuje, ale dáta sa už neodošlú („Staršie dáta“ v paneli,
+// kým kartu ručne neobnovíš). Kontrola vyššie takú kartu zámerne neobnovovala (karta bez odpovede = neznámy stav).
+// Tu: karta zberača, ktorej skript neodpovedá, sa obnoví – najviac raz za 10 minút na kartu, aby sa stránka
+// s blokáciou/overením neobnovovala dokola.
+async function reviveOrphans(){
+  try{
+    const {collect=true}=await chrome.storage.local.get("collect");
+    if(!collect)return;
+    const {reviveAt={}}=await chrome.storage.session.get("reviveAt");
+    const list=await chrome.tabs.query({url:["https://*.ifortuna.sk/*","https://*.nike.sk/*","https://*.doxxbet.sk/*","https://*.tipsport.sk/*"]});
+    const now=Date.now();let changed=false;
+    for(const tab of list){
+      if(tab.status==="loading"||now-(reviveAt[tab.id]||0)<600000)continue;
+      let alive=false;
+      try{alive=!!(await Promise.race([chrome.tabs.sendMessage(tab.id,{type:"refresh-status"}),
+        new Promise(resolve=>setTimeout(()=>resolve(null),2500))]));}catch(_){}
+      if(alive)continue;
+      reviveAt[tab.id]=now;changed=true;
+      try{await chrome.tabs.reload(tab.id);}catch(_){}
+    }
+    if(changed)await chrome.storage.session.set({reviveAt});
+  }catch(_){}
+}
+setTimeout(reviveOrphans,4000);
+setInterval(reviveOrphans,60000);
+
+
+// 10. 11. 2026: USPÁVANIE KARIET. Diagnostika ukázala, že karty Fortuna/Niké/DOXXbet na pozadí Chrome ~30–40 s po načítaní
+// úplne zastaví (zmrazí) – skript v nich nebeží, kým na kartu neklikneš. Preto sa karta zberača cez chrome.debugger
+// správa ako zobrazená a aktívna (to isté ako pri karte Bet365; „Emulate a focused page“ v DevTools).
+// Len správanie vlastného prehliadača – žiadne požiadavky navyše a žiadne obchádzanie overení stávkovky.
+const awakeTabs=new Set();
+async function keepCollectorsAwake(){
+  if(!chrome.debugger)return;
+  try{
+    const {collect=true}=await chrome.storage.local.get("collect");
+    if(!collect)return;
+    const list=await chrome.tabs.query({url:["https://*.ifortuna.sk/*","https://*.nike.sk/*","https://*.doxxbet.sk/*","https://*.tipsport.sk/*"]});
+    for(const tab of list){
+      const target={tabId:tab.id};
+      try{
+        if(!awakeTabs.has(tab.id)){
+          await chrome.debugger.attach(target,"1.3").catch(e=>{if(!/already attached/i.test(String(e&&e.message)))throw e;});
+          await chrome.debugger.sendCommand(target,"Emulation.setFocusEmulationEnabled",{enabled:true});
+          await chrome.debugger.sendCommand(target,"Page.enable",{}).catch(()=>{});
+          awakeTabs.add(tab.id);
+        }
+        await chrome.debugger.sendCommand(target,"Page.setWebLifecycleState",{state:"active"});   // prebudí aj už zmrazenú kartu
+      }catch(_){awakeTabs.delete(tab.id);}
+    }
+  }catch(_){}
+}
+if(chrome.debugger&&chrome.debugger.onDetach)chrome.debugger.onDetach.addListener(src=>{if(src&&src.tabId!=null)awakeTabs.delete(src.tabId);});
+setTimeout(keepCollectorsAwake,5000);
+setInterval(keepCollectorsAwake,20000);
+
 // Chrome riadi životnosť service workera; budík obnoví prácu aj bez ladenia.
 chrome.alarms?.onAlarm.addListener(async alarm => {
   if(alarm.name!=='surebet-health')return;
-  await runnerRestored;await loadWanted();await bet365Runner.tick();await sendHeartbeat(true);
+  await refreshCollectorTabs();await reviveOrphans();await keepCollectorsAwake();await runnerRestored;await loadWanted();await bet365Runner.tick();await sendHeartbeat(true);
 });
 chrome.alarms?.create('surebet-health',{periodInMinutes:0.5});
+
+// verzia 1.23.5 (10. 11. 2026 20:54)
+// 1.25.0
+// 1.25.1
+// 1.26.0
