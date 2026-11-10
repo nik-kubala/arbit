@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -68,6 +70,69 @@ def _save(branch: str, data: dict) -> None:
     (d / "result.json").write_text(json.dumps(dict(data, branch=branch), ensure_ascii=False), encoding="utf-8")
 
 
+_ENV_KEEP = ("CRYPTO_", "SEND_", "MIN_", "MAX_", "LIVE_", "TAP_", "TZ", "LANG", "PYTHONPATH")
+
+
+def _unit(branch: str) -> str:
+    return "surebet-bt-" + safe(branch)[:40]
+
+
+def _unit_active(branch: str) -> bool:
+    try:
+        r = subprocess.run(["systemctl", "is-active", _unit(branch)], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() in ("active", "activating")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _launch_detached(branch: str, code_dir: Path, args: list[str]) -> bool:
+    """Spustí replay ako samostatnú systemd úlohu – reštart/aktualizácia panelu ju NEzabije (10. 11.: 3 backtesty
+    po sebe zabil deploy počas behu). Výstup ide do out.txt/err.txt, kód skončenia do rc.txt. False = nedostupné."""
+    if not shutil.which("systemd-run") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False
+    d = (ROOT / safe(branch)).resolve()
+    for f in ("out.txt", "err.txt", "rc.txt"):
+        (d / f).unlink(missing_ok=True)
+    cmd = (f"cd {shlex.quote(str(code_dir.resolve()))} && {shlex.quote(sys.executable)} -m surebet.replay "
+           f"{shlex.quote(str(TAP.resolve()))} {' '.join(shlex.quote(a) for a in args)} "
+           f"> {shlex.quote(str(d / 'out.txt'))} 2> {shlex.quote(str(d / 'err.txt'))}; echo $? > {shlex.quote(str(d / 'rc.txt'))}")
+    env = [f"--setenv={k}={v}" for k, v in os.environ.items() if k.startswith(_ENV_KEEP)]
+    r = subprocess.run(["systemd-run", f"--unit={_unit(branch)}", "--collect", "--quiet", *env, "/bin/sh", "-c", cmd],
+                       capture_output=True, text=True, timeout=30)
+    return r.returncode == 0
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _finish(branch: str, started: float, commit: str, args: list[str]) -> bool:
+    """Ak je hotový rc.txt, uloží výsledok (done/error) a vráti True."""
+    d = ROOT / safe(branch)
+    rcf = d / "rc.txt"
+    try:
+        if rcf.stat().st_mtime < started:                  # starý rc.txt z predchádzajúceho behu
+            return False
+    except OSError:
+        return False
+    rc = _read(rcf).strip()
+    if not rc:
+        return False
+    out, err = _read(d / "out.txt"), _read(d / "err.txt")
+    if rc == "0":
+        _save(branch, {"state": "done", "started": started, "finished": time.time(), "commit": commit,
+                       "args": args, "text": out[-20000:]})
+    else:
+        code = int(rc) if rc.lstrip("-").isdigit() else -1
+        hint = "Backtest zabitý (128+signál) – pravdepodobne málo pamäte na serveri. " if code > 128 else ""
+        _save(branch, {"state": "error", "started": started, "finished": time.time(), "commit": commit,
+                       "text": (hint + (err or out or f"kód {rc}"))[-2000:]})
+    return True
+
+
 def _run(branch: str, args: list[str]) -> None:
     started = time.time()
     _save(branch, {"state": "running", "started": started})
@@ -76,6 +141,15 @@ def _run(branch: str, args: list[str]) -> None:
             raise RuntimeError("Záznam dát je prázdny (tap/) – počkaj aspoň 10 min po zapnutí.")
         code_dir = ROOT / safe(branch) / "code"
         commit = _download(branch, code_dir)
+        _save(branch, {"state": "running", "started": started, "commit": commit, "args": args})
+        if _launch_detached(branch, code_dir, args):
+            # úloha beží mimo panelu; panel len čaká (ak sa reštartuje, výsledok dotiahne results())
+            while time.time() - started < 3600 and not _finish(branch, started, commit, args):
+                time.sleep(5)
+            if not _finish(branch, started, commit, args):
+                subprocess.run(["systemctl", "stop", _unit(branch)], capture_output=True, timeout=30)
+                raise RuntimeError("Backtest prekročil limit 60 min.")
+            return
         p = subprocess.run([sys.executable, "-m", "surebet.replay", str(TAP.resolve()), *args],
                            cwd=code_dir, capture_output=True, text=True, timeout=3600)
         if p.returncode != 0:
@@ -97,7 +171,7 @@ def start(branch: str, min_profit: float = 3, max_profit: float | None = None, m
     if not BRANCH_RX.match(branch or "") or ".." in branch:
         return "Neplatný názov vetvy."
     with _LOCK:
-        if branch in _RUNNING:
+        if branch in _RUNNING or _unit_active(branch):
             return "Táto vetva sa práve testuje."
         if len(_RUNNING) >= 2:
             return "Naraz bežia najviac 2 backtesty."
@@ -116,10 +190,17 @@ def results() -> list[dict]:
             r = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        with _LOCK:
-            alive = r.get("branch") in _RUNNING
-        if r.get("state") == "running" and not alive:    # panel sa medzitým reštartoval -> beh zanikol
-            r.update(state="error", text="Prerušené (panel sa reštartoval počas behu) – spusti znova.")
+        br = r.get("branch")
+        if r.get("state") == "running":
+            with _LOCK:
+                alive = br in _RUNNING
+            if not alive:                                  # panel sa medzitým reštartoval
+                if br and _finish(br, r.get("started", 0), r.get("commit", ""), r.get("args", [])):
+                    r = json.loads(f.read_text(encoding="utf-8"))          # úloha dobehla počas reštartu
+                elif br and _unit_active(br):
+                    r["running_detached"] = True                           # úloha beží ďalej mimo panelu
+                else:
+                    r.update(state="error", text="Prerušené (panel sa reštartoval počas behu) – spusti znova.")
         out.append(r)
     return out
 

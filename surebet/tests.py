@@ -1063,6 +1063,36 @@ def run():
     # Replay s oknom: rovnaké nálezy ako po jednom súbore (len hrubšie trvanie)
     import inspect as _i27
     assert "window_sec" in _i27.signature(_rp25.replay).parameters
+    # Backtest ako samostatná úloha: výsledok sa dotiahne aj po reštarte panelu; starý rc.txt sa ignoruje
+    import tempfile as _tf28, json as _js28, time as _tm28, os as _os28
+    from . import backtest_runner as _br28
+    _old28 = (_br28.ROOT, _br28._unit_active)
+    try:
+        _br28.ROOT = _P25(_tf28.mkdtemp())
+        _d28 = _br28.ROOT / "b"; _d28.mkdir()
+        def _rj(state="running", started=None):
+            (_d28 / "result.json").write_text(_js28.dumps({"branch": "b", "state": state, "started": started or _tm28.time() - 100,
+                                                          "commit": "abc1234", "args": ["--min=3"]}))
+        _br28._unit_active = lambda b: False
+        _rj()                                                     # beží, panel reštartovaný, úloha neexistuje -> prerušené
+        assert _br28.results()[0]["state"] == "error"
+        _rj(); (_d28 / "out.txt").write_text("REPORT"); (_d28 / "rc.txt").write_text("0\n")
+        _r = _br28.results()[0]                                   # úloha dobehla počas reštartu -> hotovo
+        assert _r["state"] == "done" and _r["text"] == "REPORT" and _r["commit"] == "abc1234", _r
+        _rj(started=_tm28.time() + 50)                            # rc.txt je starší ako štart -> ignorovať
+        _os28.utime(_d28 / "rc.txt", (_tm28.time() - 500, _tm28.time() - 500))
+        assert _br28.results()[0]["state"] == "error"
+        _rj(); _br28._unit_active = lambda b: True                # úloha ešte beží mimo panelu
+        (_d28 / "rc.txt").unlink()
+        _r = _br28.results()[0]
+        assert _r["state"] == "running" and _r.get("running_detached"), _r
+        assert _br28.start("b", 3) == "Táto vetva sa práve testuje."
+        _rj(); _br28._unit_active = lambda b: False
+        (_d28 / "err.txt").write_text("Killed"); (_d28 / "rc.txt").write_text("137\n")
+        _r = _br28.results()[0]
+        assert _r["state"] == "error" and "pamäte" in _r["text"], _r
+    finally:
+        _br28.ROOT, _br28._unit_active = _old28
     print("Všetky testy prešli ✅")
 
 
