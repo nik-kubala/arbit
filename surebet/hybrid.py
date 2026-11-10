@@ -18,9 +18,9 @@ from .markets import swapped_key
 _CACHE = {}
 _REQUESTED = {}
 _BUDGET = []
-_PLAN = {"enabled": False, "fortuna_fresh": []}
+_PLAN = {"enabled": False, "fortuna_fresh": [], "doxxbet_fresh": []}
 _STATS = {}
-BOOKS = {"FortunaSK", "TipsportCZ"}
+BOOKS = {"FortunaSK", "TipsportCZ", "DOXXbet"}   # 10. 11.: DOXXbet je na PulseScore (doxxbet-sk)
 
 
 def mid(link):
@@ -122,12 +122,15 @@ def _chrome_tipsport(ev, now):
     return result, stamp
 
 
-def apply(events, now=None):
-    """Upraví iba zlúčené kópie udalostí; cache providerov zostáva nezmenená."""
+def apply(events, now=None, priority=None):
+    """Upraví iba zlúčené kópie udalostí; cache providerov zostáva nezmenená.
+
+    priority(ev) -> číslo: čím vyššie, tým skôr sa pre zápas pýta čerstvý Tipsport (napr. blízkosť k surebetu).
+    Bez neho sa žiadosti otáčajú len podľa poslednej žiadosti a času zápasu."""
     global _PLAN, _STATS
     now = time.time() if now is None else now
     counts = {"pulsescore": 0, "chrome": 0, "stale_fallback": 0, "closed": 0}
-    fresh_fortuna, stale_tipsport = set(), []
+    fresh_fortuna, fresh_doxx, stale_tipsport = set(), set(), []
     for ev in events:
         if ev.live:
             continue
@@ -140,13 +143,16 @@ def apply(events, now=None):
         latest_ps = {book: max((q.updated or 0 for q in ps if q.bookmaker == book), default=0) for book in BOOKS}
         if fq and all(age(q.updated, now) <= config.HYBRID_PS_MAX_AGE_SEC for q in fq):
             fresh_fortuna.update(str(q.ref) for q in fq if q.ref)
+        dq = [q for q in ps if q.bookmaker == "DOXXbet"]
+        if dq and all(age(q.updated, now) <= config.HYBRID_PS_MAX_AGE_SEC for q in dq):
+            fresh_doxx.update(str(q.ref) for q in dq if q.ref)
         tq = [q for q in ps if q.bookmaker == "TipsportCZ"]
         chrome_markets, chrome_stamp = _chrome_tipsport(ev, now) if tq else ({}, 0)
         if tq and any(age(q.updated, now) > config.HYBRID_PS_MAX_AGE_SEC for q in tq):
             mids = {mid(q.link) for q in tq if mid(q.link)}
             refresh = 300 if ev.start.timestamp() - now > 32 * 3600 else 60
             if len(mids) == 1 and age(chrome_stamp, now) >= min(refresh, chrome_limit(ev, now)):
-                stale_tipsport.append((ev.start.timestamp(), mids.pop()))
+                stale_tipsport.append((ev.start.timestamp(), mids.pop(), ev))
         template = tq[0] if tq else None
         for key, prices in chrome_markets.items():
             dest = ev.markets.setdefault(key, {})
@@ -193,7 +199,19 @@ def apply(events, now=None):
     _BUDGET[:] = [at for at in _BUDGET if now - at < 60]
     requested = 0
     if ext.verify_online():
-        for _, match_id in sorted(set(stale_tipsport), key=lambda x: (_REQUESTED.get(x[1], 0), x[0])):
+        def rank(item):
+            start, match_id, ev = item
+            due = now - _REQUESTED.get(match_id, 0) >= 60
+            try:
+                near = priority(ev) if priority and due else 0.0
+            except Exception:  # noqa: BLE001 – priorita je len pomôcka, nesmie zhodiť sken
+                near = 0.0
+            return (-near, _REQUESTED.get(match_id, 0), start)
+        seen, ranked = set(), []
+        for item in stale_tipsport:
+            if item[1] not in seen:
+                seen.add(item[1]); ranked.append(item)
+        for _, match_id, _ev in sorted(ranked, key=rank):
             if len(_BUDGET) >= config.HYBRID_TIPSPORT_PER_MIN:
                 break
             if now - _REQUESTED.get(match_id, 0) < 60:
@@ -203,7 +221,7 @@ def apply(events, now=None):
             _BUDGET.append(now)
             requested += 1
             break  # najviac jedna nová žiadosť za sken, nie celý minútový rozpočet naraz
-    _PLAN = {"enabled": True, "fortuna_fresh": sorted(fresh_fortuna)}
+    _PLAN = {"enabled": True, "fortuna_fresh": sorted(fresh_fortuna), "doxxbet_fresh": sorted(fresh_doxx)}
     _STATS = dict(counts, tipsport_requested=requested, tipsport_last_min=len(_BUDGET), at=now)
     # Orezanie pomocných máp – bez neobmedzeného rastu pri bežiacom serveri.
     for key in list(_REQUESTED):
@@ -215,7 +233,7 @@ def apply(events, now=None):
 
 
 def plan():
-    return _PLAN if config.HYBRID_ENABLED else {"enabled": False, "fortuna_fresh": []}
+    return _PLAN if config.HYBRID_ENABLED else {"enabled": False, "fortuna_fresh": [], "doxxbet_fresh": []}
 
 
 def stats():

@@ -301,6 +301,12 @@ class ExtensionFeed:
         except Exception:  # noqa: BLE001 – zmena formátu na stránke nesmie zhodiť scanner
             log.exception("Rozšírenie %s: chyba pri čítaní dát", self.book)
             return []
+        if self.book == "doxxbet":     # hybrid vyberá zdroj podľa pôvodu kurzu (PulseScore / Chrome), ako pri Fortune
+            for e in events:
+                for outs in e.markets.values():
+                    for qs in outs.values():
+                        for q in qs:
+                            q.origin = "chrome"
         now = datetime.now(timezone.utc)
         lim = now + timedelta(hours=self.max_hours) if self.max_hours else None
         events = [e for e in events if e.start > now and (lim is None or e.start <= lim)]

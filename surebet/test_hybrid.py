@@ -147,6 +147,32 @@ class HybridTests(unittest.TestCase):
             self.assertIn("110",{c.args[1] for c in request.call_args_list[10:]})
             self.assertIn("111",{c.args[1] for c in request.call_args_list[10:]})
 
+    def test_tipsport_budget_prefers_matches_near_surebet(self):
+        """10. 11.: rozpočet 10/min sa neminie naslepo – najprv zápas, ktorý je najbližšie k surebetu."""
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(200,206)]
+        near_id="205"   # najneskôr v poradí podľa času/poslednej žiadosti, ale najbližšie k surebetu
+        score=lambda e: 5.0 if any(near_id in (q.link or "") for outs in e.markets.values()
+                                   for qs in outs.values() for q in qs) else -20.0
+        with patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            hybrid.apply(events,now=self.now,priority=score)
+            self.assertEqual(request.call_args_list[0].args[1],near_id)
+            hybrid.apply(events,now=self.now+3,priority=lambda e:1/0)   # chybná priorita nezhodí sken
+            self.assertEqual(request.call_count,2)
+
+    def test_doxxbet_ps_fresh_wins_stale_ps_uses_chrome_and_plan_lists_fresh(self):
+        fresh = self.apply(self.ev("pulsescore", 10, 5, book="DOXXbet"), self.ev("chrome", 3, 4, book="DOXXbet"))
+        prices = [q.price for q in fresh.markets["h2h"]["home"] if q.bookmaker == "DOXXbet"]
+        self.assertEqual(prices, [5])                       # čerstvý PulseScore má prednosť
+        self.assertEqual(hybrid.plan()["doxxbet_fresh"], ["ufo:mtch:test"])
+        stale = self.apply(self.ev("pulsescore", 1000, 5, book="DOXXbet"), self.ev("chrome", 3, 4, book="DOXXbet"))
+        prices = [q.price for q in stale.markets["h2h"]["home"] if q.bookmaker == "DOXXbet"]
+        self.assertEqual(prices, [4])                       # staré PS nahradí novší Chrome
+        self.assertEqual(hybrid.plan()["doxxbet_fresh"], [])
+
+    def test_nike_is_not_touched_by_hybrid(self):
+        e = self.apply(self.ev("pulsescore", 1000, 5, book="NikeSK"))
+        self.assertEqual([q.price for q in e.markets["h2h"]["home"]], [5])
+
     def test_factory_keeps_both_fortuna_sources_and_tipsport(self):
         from .main import build_providers
         with patch.multiple(config,PROVIDERS=["extension"],PULSESCORE_BOOKS=[],PULSESCORE_KEY="test",

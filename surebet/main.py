@@ -83,8 +83,10 @@ def build_providers(demo: bool):
         raise SystemExit("Hybrid vyžaduje extension v PROVIDERS a PULSESCORE_KEY.")
     ps_books = list(config.PULSESCORE_BOOKS)
     ps_books += [b for b in config.CRYPTO_BOOKS if b not in ps_books]   # krypto režim: vlastný limit každej stávkovky
-    if config.HYBRID_ENABLED and "fortuna-sk" not in ps_books:
-        ps_books.append("fortuna-sk")
+    if config.HYBRID_ENABLED:
+        for _b in ("fortuna-sk", "doxxbet-sk"):     # 10. 11.: hybrid aj pre DOXXbet (je na PulseScore)
+            if _b not in ps_books:
+                ps_books.append(_b)
     if "tipsport" in config.PROVIDERS:
         from .providers.tipsport import Tipsport
         providers.append(Tipsport())
@@ -92,11 +94,13 @@ def build_providers(demo: bool):
         from .providers import Throttled
         from .providers.extension import ExtensionFeed
         extension_books = list(config.EXTENSION_BOOKS)
-        if config.HYBRID_ENABLED and "fortuna" not in extension_books:
-            extension_books.append("fortuna")
+        for _b in (("fortuna", "doxxbet") if config.HYBRID_ENABLED else ()):
+            if _b not in extension_books:
+                extension_books.append(_b)
         for book in extension_books:
-            if book == "fortuna" and "fortuna-sk" in ps_books and config.PULSESCORE_KEY and not config.HYBRID_ENABLED:
-                continue   # jeden aktívny zdroj Fortuny; nemiešať staré a nové kurzy tej istej stávkovky
+            if config.PULSESCORE_KEY and not config.HYBRID_ENABLED and (
+                    (book == "fortuna" and "fortuna-sk" in ps_books) or (book == "doxxbet" and "doxxbet-sk" in ps_books)):
+                continue   # jeden aktívny zdroj stávkovky; nemiešať staré a nové kurzy tej istej stávkovky
             f = ExtensionFeed(book, config.INGEST_MAX_AGE_MIN, config.MAX_HOURS_AHEAD)
             providers.append(Throttled(f, 2, f.name, group=f.group))   # 9. 11.: 5 -> 2 s (tipy zo SK o ~3 s skôr)
     if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in ps_books and config.PULSESCORE_KEY):
@@ -1366,7 +1370,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     events = merge_sources(pair_sources)
     if not live and config.HYBRID_ENABLED:
         from .hybrid import apply
-        apply(events)
+        apply(events, priority=_closeness)   # čerstvý Tipsport najprv pre zápasy blízko surebetu
     t_merge = time.time()
     if not live and "extension" in config.PROVIDERS:
         try:

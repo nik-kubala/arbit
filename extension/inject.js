@@ -123,7 +123,8 @@
   let WANTED = [];        // ID zápasov, ku ktorým server chce detail (najbližšie prvé)
   let HOT = [];           // 9. 11.: zápasy blízko surebetu – detail každých ~6 s (DOXXbet ~10 s) mimo bežného kola
   let HYBRID = { enabled: false, fresh: new Set(), at: 0 };
-  const needsChrome = (id) => !(site === "fortuna" && HYBRID.enabled && Date.now() - HYBRID.at < 30000
+  // Hybrid: zápas s čerstvými kurzami z PulseScore (Fortuna, DOXXbet) Chrome nesťahuje. Niké nie je na PulseScore.
+  const needsChrome = (id) => !((site === "fortuna" || site === "doxxbet") && HYBRID.enabled && Date.now() - HYBRID.at < 30000
     && HYBRID.fresh.has(String(id)));
   window.addEventListener("message", (e) => {
     if (e.source !== window || !e.data) return;
@@ -131,7 +132,8 @@
     if (Array.isArray(e.data.__surebetWanted)) WANTED = e.data.__surebetWanted.map(String);
     if (Array.isArray(e.data.__surebetHot)) HOT = e.data.__surebetHot.map(String);
     if (e.data.__surebetHybrid) HYBRID = { enabled: !!e.data.__surebetHybrid.enabled,
-      fresh: new Set((e.data.__surebetHybrid.fortuna_fresh || []).map(String)), at: Date.now() };
+      fresh: new Set(((site === "doxxbet" ? e.data.__surebetHybrid.doxxbet_fresh : e.data.__surebetHybrid.fortuna_fresh) || []).map(String)),
+      at: Date.now() };
   });
   // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
   // po 30 s, ostatné po 60 s), max. 60 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
