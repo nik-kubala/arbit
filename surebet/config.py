@@ -249,3 +249,13 @@ EXT_HOT_MAX_DOXX = int(os.getenv("EXT_HOT_MAX_DOXX", "5"))
 
 # Pilot: iba otvorený futbalový detail Bet365 v Chrome. Predvolene vypnuté.
 BET365_CHROME_HYBRID = os.getenv("BET365_CHROME_HYBRID", "0") == "1"
+# 10. 11. 2026: Chrome automat číta aj ZOZNAMY zápasov Bet365 (1/X/2) – nezávisle od PulseScore.
+# J<číslo> = prehľad oblasti (J99 top ligy, J1 UK, J3 UEFA, J8 Španielsko, J15 Francúzsko, J5 reprezentácie, J17 Európa,
+# J13 zvyšok sveta, J12 Amerika), E<číslo> = stránka jednej ligy (číslo z adresy .../D1002/E114288831/G40/).
+# Prázdne = zoznamy vypnuté. Platí len pri BET365_CHROME_HYBRID=1.
+BET365_CHROME_LISTS = [x.strip() for x in os.getenv("BET365_CHROME_LISTS", "J99,J1,J3,J8,J15,J5,J17,J13,J12").split(",") if x.strip()]
+BET365_LIST_PERIOD = int(float(os.getenv("BET365_LIST_PERIOD", "2002")))     # kód obdobia v adrese prehľadu (F^2002)
+BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # ako často ten istý zoznam znova
+BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
+# Detail z Chrome smie doplniť Bet365 trhy aj bez PulseScore (zápas sa overí menami a časom). 0 = len s PS kontextom.
+BET365_CHROME_STANDALONE = os.getenv("BET365_CHROME_STANDALONE", "1") == "1"

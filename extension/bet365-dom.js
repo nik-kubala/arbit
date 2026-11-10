@@ -105,6 +105,58 @@
     if (!headerConfirmed) markets.length = 0;
     return {schema:'bet365-dom-v1', event_id:id[1], sport:'soccer', home:names[0], away:names[1], date_label:date, markets};
   }
+  // Zoznam zápasov (prehľad regiónu alebo ligy) – iba 1/X/2. ID zápasu v ňom nie je; server páruje podľa mien a času.
+  function listId(url) {
+    let route, hash;
+    try { route = new URL(url); hash = decodeURIComponent(route.hash.slice(1)); } catch (_) { return null; }
+    if (!['www.365365104.com','365365104.com','www.bet365.com','bet365.com'].includes(route.hostname)) return null;
+    let m = /^\/AC\/B1\/C1\/D1002\/G40\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(hash);
+    if (m) return 'J' + m[1];
+    m = /^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G40\/$/.exec(hash);
+    return m ? 'E' + m[1] : null;
+  }
+  function readList(doc, url, now, previous = new Map()) {
+    const id = listId(url);
+    if (!id) return null;
+    const root = doc.querySelector('[role="main"]');
+    if (!root || doc.visibilityState === 'hidden' || !doc.defaultView?.navigator.onLine) return null;
+    const text = e => (e?.textContent || '').trim();
+    const is1x2 = cells => cells.length === 3 && text(cells[0]) === '1' && text(cells[1]).toUpperCase() === 'X' && text(cells[2]) === '2';
+    const rows = [];
+    let league = id[0] === 'E' ? text(root.querySelector('header')).slice(0, 120) : '', date = '', labels = false, group = -1, groups = 0, closed = 0;
+    // Poradie v dokumente: nadpis ligy / dátumu, potom jej riadky.
+    for (const el of root.querySelectorAll('.rrc-b3, .rrc-232, .rrc-5')) {
+      const head = el.querySelector('.rrc-650'), day = el.querySelector('.ycl-0b89c4');
+      if (head) {           // skupina ligy v prehľade regiónu
+        league = text(head).slice(0, 120); date = ''; group++; groups++;
+        labels = is1x2([...el.querySelectorAll('.rrc-f87')]);
+        if (!el.querySelector('.rrc-5')) closed++;
+        continue;
+      }
+      if (day) {            // riadok s dátumom na stránke jednej ligy
+        date = text(day).slice(0, 40); group++;
+        labels = is1x2([...el.querySelectorAll('.ycl-98b2fc')]);
+        continue;
+      }
+      if (!labels || rows.length >= 400) continue;
+      const names = [...el.querySelectorAll('.ycl-e1bd80')].map(text);
+      const times = [...el.querySelectorAll('.ycl-324e57')].map(text);
+      const cells = [...el.querySelectorAll('.rrc-c')];
+      // Iba prematch riadok s hodinou začiatku; LIVE (minúta, skóre) má iný tvar a vynechá sa.
+      if (names.length !== 2 || !names.every(Boolean) || names[0] === names[1] || times.length !== 1
+          || !/^(?:[^\s\d]{2,4}\.? )?(?:[01]?\d|2[0-3]):[0-5]\d$/.test(times[0]) || cells.length !== 3) continue;
+      const prices = cells.map(c => c.querySelector('[aria-disabled="true"], [disabled]') ? NaN : Number(text(c.querySelector('.rgl-4a5de5')) || NaN));
+      if (prices.some(p => !Number.isFinite(p) || p <= 1 || p > 1000)) continue;
+      const outcomes = {home:prices[0], draw:prices[1], away:prices[2]};
+      const signature = JSON.stringify(outcomes), cacheKey = ['L', id, names[0], names[1], date, times[0]].join('|');
+      const old = previous.get(cacheKey);
+      const observed = old?.signature === signature ? old.at : now;
+      previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
+      rows.push({g:group, league, home:names[0].slice(0, 160), away:names[1].slice(0, 160), date_label:date, time_label:times[0], outcomes, observed_at:observed});
+    }
+    while (previous.size > 1200) previous.delete(previous.keys().next().value);
+    return {schema:'bet365-list-v1', sport:'soccer', list:id, rows, groups, closed};
+  }
   function unavailablePage(text) {
     return /táto stránka už nie je k dispozícii|stávkovanie bolo ukončené alebo pozastavené/i.test(text || '');
   }
@@ -116,7 +168,7 @@
     return !!data && verifiedContext === [data.event_id, data.home, data.away, data.date_label].join('|')
       && now - loadedAt >= 90;
   }
-  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled, refreshDue, blockedPage, unavailablePage}; return; }
+  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, enabled, refreshDue, blockedPage, unavailablePage, listId, readList}; return; }
   const previous = new Map();
   const openedAsian = new Set(), loadedAt = Date.now()/1000;
   let busy = false, last = '', verifiedContext = '', reloading = false;
@@ -130,6 +182,26 @@
       if (!enabled(plan, Date.now()/1000, collect)) return;
       const run = plan.bet365_run;
       if (run && !run.active) return;
+      const lid = listId(location.href);
+      if (lid) {
+        // Zoznam iba čítame. Zbalené ligy NErozbaľujeme: pri rozbaľovaní za sebou Bet365 celý zoznam zhodí
+        // (ochrana proti nadmerným požiadavkám, overené 10. 11. 2026) – neobchádzať.
+        const list = readList(document, location.href, Date.now()/1000, previous);
+        const pending = 0;
+        if (run) {
+          const mainText = document.querySelector('[role="main"]')?.textContent || '';
+          await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data:null,
+            list:{id:lid, rows:list ? list.rows.length : 0, pending, groups:list ? list.groups : 0, closed:list ? list.closed : 0},
+            blocked:!list?.rows.length && blockedPage(mainText || document.body?.textContent || ''),
+            unavailable:!list?.rows.length && unavailablePage(mainText), hidden:document.visibilityState === 'hidden'});
+        }
+        if (!list || !list.rows.length) return;
+        const signature = JSON.stringify(list);
+        if (signature === last) return;
+        await chrome.runtime.sendMessage({type:'capture', url:location.href, captured_at:Date.now()/1000, data:list});
+        last = signature;
+        return;
+      }
       const data = read(document, location.href, Date.now()/1000, previous);
       if (run) {
         const blocked = !data && blockedPage(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
