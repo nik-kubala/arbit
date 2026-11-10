@@ -91,7 +91,7 @@ LIST_WHERE = "Bet365 – zoznam zápasov v Chrome"
 DETAIL_WHERE = "Bet365 – otvorený detail v Chrome"
 _TZ = ZoneInfo("Europe/Bratislava")
 _TIME = re.compile(r"(?:([^\s\d]{2,4})\.? )?([01]?\d|2[0-3]):([0-5]\d)")
-_WEEKDAY = {"po": 0, "ut": 1, "str": 2, "št": 3, "stv": 3, "štv": 3, "pi": 4, "so": 5, "ne": 6,
+_WEEKDAY = {"po": 0, "ut": 1, "str": 2, "št": 3, "stv": 3, "štv": 3, "pi": 4, "pia": 4, "so": 5, "ne": 6,
             "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 _MONTH = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "máj", "jún", "júl", "aug", "sep", "okt", "nov", "dec"))}
 _MONTH.update({"may": 5, "jun": 6, "jul": 7, "oct": 10, "maj": 5})
