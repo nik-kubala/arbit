@@ -284,7 +284,7 @@ def parse_sk(book: str, raw: dict, sport: str):
     return (fp.parse_fortuna if book == "fortuna-sk" else fp.parse_doxxbet)(raw, sport)
 BOOK_LINK: dict = {}          # odkazy na zápas zatiaľ nepoznáme (slug nie je pri všetkých)
 EXCHANGES = {"orbitxch", "bfb247"}
-RATE = {"ps3838": 0.36, "doxxbet-sk": 0.36}   # PS3838 aj DOXXbet povoľujú 3 requesty/s, ostatné 1/s
+RATE = {"ps3838": 0.36, "doxxbet-sk": 0.36, "chance": 0.36}   # PS3838, DOXXbet aj Chance povoľujú 3 requesty/s (doc-json Chance, 10. 11.), ostatné 1/s
 
 
 def exchange_prices(raw: dict, commission: float, min_liquidity: float) -> dict:
