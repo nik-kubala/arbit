@@ -34,6 +34,18 @@ def route_id(url):
         return None
 
 
+def tennis_route(url):
+    """(číslo súťaže, ID zápasu) z adresy tenisového detailu #/AC/B13/C<súťaž>/D8/E<zápas>/F8/I0/…, inak None."""
+    try:
+        p = urlsplit(url)
+        if p.scheme != "https" or p.hostname not in HOSTS or p.port not in (None, 443):
+            return None
+        m = re.fullmatch(r"/AC/B13/C(\d{1,12})/D8/E(\d{1,12})/F8/I0/(?:[PH]\d+/)*", unquote(p.fragment))
+        return (m.group(1), m.group(2)) if m else None
+    except (TypeError, ValueError):
+        return None
+
+
 def stamp(value, now):
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return 0
@@ -42,11 +54,13 @@ def stamp(value, now):
 
 def validate(data, url, now):
     """Whitelist payloadu; surové HTML, cookies ani ľubovoľné polia sa neukladajú."""
-    event_id = route_id(url)
+    tennis = tennis_route(url)
+    event_id = tennis[1] if tennis else route_id(url)
+    sport = "tennis" if tennis else "soccer"
     if not isinstance(data, dict) or data.get("schema") != "bet365-dom-v1" \
             or data.get("event_id") != event_id or not event_id:
         return None
-    if data.get("sport") != "soccer":
+    if data.get("sport") != sport:
         return None
     names = [data.get(k) for k in ("home", "away", "date_label")]
     if any(not isinstance(x, str) or not x.strip() or len(x) > 160 for x in names):
@@ -61,8 +75,10 @@ def validate(data, url, now):
         key = row.get("key")
         if not isinstance(key, str):
             continue
+        if sport == "tennis" and key != "h2h":
+            continue
         if key == "h2h":
-            needed = {"home", "draw", "away"}
+            needed = {"home", "away"} if sport == "tennis" else {"home", "draw", "away"}
         elif key.startswith("ah_"):
             m = re.fullmatch(r"ah_([+-]\d+\.5)", key)
             if not m or ah_key(m.group(1)) != key:
@@ -83,7 +99,7 @@ def validate(data, url, now):
             return None  # nejednoznačné dva trhy s rovnakým významom
         seen.add(key)
         out.append({"key": key, "outcomes": prices, "observed_at": min(ts, now)})
-    return dict(schema="bet365-dom-v1", event_id=event_id, sport="soccer",
+    return dict(schema="bet365-dom-v1", event_id=event_id, sport=sport,
                 home=names[0].strip(), away=names[1].strip(), date_label=names[2].strip(), markets=out)
 
 
@@ -309,7 +325,7 @@ def apply(events, now=None):
             continue
         data = validate(cap.get("data"), cap.get("url"), now)
         ts = stamp(cap.get("ts"), now)
-        if data and ts and now - ts <= 120:
+        if data and data["sport"] == "soccer" and ts and now - ts <= 120:
             # Hlavné a ázijské trhy sú dve samostatné stránky. Nová prázdna
             # snímka ruší starú v tej istej sekcii, nie platný druhý typ trhu.
             section = 'asian' if '/I3/' in urlsplit(cap['url']).fragment else 'main'
@@ -425,14 +441,15 @@ def pending_verify(now=None, max_age=60):
             and now - float(v.get("at") or 0) <= max_age}
 
 
-def request_verify(event_id, home, away, start, markets, now=None):
+def request_verify(event_id, home, away, start, markets, now=None, sport="soccer", comp=""):
     """Zapíše žiadosť a hneď ju doplní do wanted.json (rozšírenie ho číta každých 5 s, sken ho píše len raz za ~10 s)."""
     from .providers import extension as ext
     from .bet365_crawl import verify_targets
     now = time.time() if now is None else now
     cur = pending_verify(now)
     cur[str(event_id)] = {"at": now, "home": str(home)[:160], "away": str(away)[:160], "start": float(start),
-                          "markets": sorted({str(m) for m in markets})[:6]}
+                          "markets": sorted({str(m) for m in markets})[:6],
+                          "sport": "tennis" if sport == "tennis" else "soccer", "comp": str(comp)[:12]}
     ext.ROOT.mkdir(exist_ok=True)
     tmp = ext.ROOT / ".b365verify.tmp"
     tmp.write_text(json.dumps(cur), encoding="utf-8")
@@ -455,7 +472,7 @@ def fresh_capture(event_id, since, now=None):
     now = time.time() if now is None else now
     out, newest, head = {}, 0, None
     for cap in ext._load("bet365", 120):
-        if not isinstance(cap, dict) or route_id(cap.get("url")) != str(event_id):
+        if not isinstance(cap, dict) or (tennis_route(cap.get("url")) or (None, route_id(cap.get("url"))))[1] != str(event_id):
             continue
         ts = stamp(cap.get("ts"), now)
         data = validate(cap.get("data"), cap.get("url"), now)

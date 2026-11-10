@@ -178,5 +178,7 @@ def verify_targets(pending, now):
         markets = [m for m in row.get('markets') or [] if isinstance(m, str)] or ['h2h']
         out.append(dict(event_id=str(event_id), home=home, away=away, home_key=name_key(home), away_key=name_key(away),
                         date_label=f'{local.day} {MONTHS[local.month-1]} {local:%H:%M}', start=start,
-                        markets=sorted(markets), priority=-1, verify_at=at))
+                        markets=sorted(markets), priority=-1, verify_at=at,
+                        **({'sport': 'tennis', 'comp': str(row['comp'])} if row.get('sport') == 'tennis'
+                           and str(row.get('comp') or '').isdigit() else {})))
     return out[:10]
