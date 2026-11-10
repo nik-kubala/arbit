@@ -22,7 +22,7 @@
   class Runner {
     constructor(api, getPlan, now=()=>Date.now()/1000) {
       this.api=api;this.getPlan=getPlan;this.now=now;this.s={active:false,reason:'Zastavené',done:0,skipped:0};
-      this.visited=new Map();this.listVisited=new Map();this.busy=false;this.ready=false;this.traceKey='';this.tracePending=Promise.resolve();
+      this.visited=new Map();this.listVisited=new Map();this.verifyTried=new Map();this.busy=false;this.ready=false;this.traceKey='';this.tracePending=Promise.resolve();
     }
     status(){return {...this.s,target:this.s.target?{home:this.s.target.home,away:this.s.target.away,event_id:this.s.target.event_id}:null,total:(this.getPlan().bet365?.targets||[]).length,lists:this.lists().length};}
     lists(){const l=this.getPlan().bet365?.lists;return Array.isArray(l)?[...new Set(l.filter(listOk))].slice(0,40):[];}
@@ -111,8 +111,17 @@
       try {await this.next();}catch(e){await this.stop('Nepodarilo sa otvoriť kartu');throw e;}
       return this.status();
     }
-    candidates(){return (this.getPlan().bet365?.targets||[]).filter(t=>safeTarget(t)&&t.start>this.now()&&t.start<=this.now()+168*3600);}
+    // Overenie tipu pred odoslaním: server pošle zápas ako prednostný cieľ (verify_at = čas žiadosti, platí 60 s).
+    verifies(){const v=this.getPlan().bet365?.verify;return (Array.isArray(v)?v:[]).filter(t=>safeTarget(t)&&Number.isFinite(t.verify_at)&&this.now()-t.verify_at<=60&&t.start>this.now()).slice(0,10);}
+    pendingVerify(){return this.verifies().find(t=>(this.visited.get(t.event_id)||0)<t.verify_at&&(this.verifyTried.get(t.event_id)||0)<t.verify_at);}
+    candidates(){return [...this.verifies(),...(this.getPlan().bet365?.targets||[]).filter(t=>safeTarget(t)&&t.start>this.now()&&t.start<=this.now()+168*3600)];}
     async next(){
+      const v=this.pendingVerify();
+      if(v){   // tip čaká na odoslanie -> tento zápas hneď teraz
+        this.verifyTried.set(v.event_id,this.now());this.s.verifies=(this.s.verifies||0)+1;
+        this.s.target=v;this.s.phase=v.markets.some(k=>!k.startsWith('ah_'))?'main':'asian';
+        return await this.navigate();
+      }
       const candidates=this.candidates();
       // Návštevy sú férové v rámci priority. Horúce trhy sa obnovujú pred vzdialenými.
       const due=candidates.filter(t=>this.now()-(this.visited.get(t.event_id)||0)>=90);
@@ -144,7 +153,7 @@
       }catch(_){this.awake=null;}
     }
     async navigate(){
-      this.s.generation++;this.s.entered=this.now();this.s.retried=false;this.s.planWait=0;this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.hidden=false;this.s.reason='Načítavam '+this.s.phase;
+      this.s.generation++;this.s.entered=this.now();this.s.retried=false;this.s.planWait=0;this.s.readyAt=0;this.s.matched=false;this.s.matchedAt=0;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.hidden=false;this.s.reason='Načítavam '+this.s.phase+(this.s.lastSkip?' · naposledy vynechané: '+this.s.lastSkip:'');
       const url=this.s.phase==='list'?listRoute(this.s.target.list,this.listPeriod()):route(this.s.target,this.s.phase);this.s.listRows=0;
       if(this.s.tabId!=null){
         let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){this.s.tabId=null;}
@@ -180,7 +189,7 @@
       const sameNames=hk===t.home_key&&ak===t.away_key, oneSide=hk===t.home_key||ak===t.away_key||share(hk,t.home_key)||share(ak,t.away_key);
       if(!(sameNames&&d.date_label===t.date_label)&&!oneSide&&d.date_label!==t.date_label){this.s.mismatch=true;return;}
       this.s.mismatch=false;
-      this.s.matched=true;this.s.last_page_at=this.now();
+      this.s.matched=true;if(!this.s.matchedAt)this.s.matchedAt=this.now();this.s.last_page_at=this.now();
       const ready=(d.markets||[]).some(m=>this.s.phase==='asian'?m.key.startsWith('ah_'):m.key==='h2h');
       if(ready)this.s.readyAt=this.now();
     }
@@ -207,6 +216,7 @@
           if(this.s.target){if(this.s.target.list)this.listVisited.set(this.s.target.list,this.now());else this.visited.set(this.s.target.event_id,this.now());}
           this.s.target=null;this.s.retried=false;this.s.waitReload=false;return await this.next();
         }
+        if(this.s.target&&!this.s.target.verify_at&&this.pendingVerify()){this.s.target=null;this.s.lastSkip='';}   // prednosť má overenie tipu
         if(!this.s.target)return await this.next();
         let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){if(await this.adopt())return await this.next();return await this.stop('Karta bola zatvorená',false);}
         if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.pause('Načítanie stránky prekročilo 30 s');return;}
@@ -232,15 +242,17 @@
           }
           return;
         }
-        if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=2.5){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
+        if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=2.5){this.s.skipped++;this.s.lastSkip=(this.s.unavailable?'stránka nedostupná':'iný zápas na stránke')+' ('+this.s.target.home+')';this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
         if(this.s.readyAt&&this.now()-this.s.entered>=2.5)return await this.advance();
+        // Správny zápas, ale hľadaný trh na stránke nie je (napr. len štvrtinové čiary AH): nečakať 20 s, ísť ďalej.
+        if(this.s.matched&&this.s.matchedAt&&this.now()-this.s.matchedAt>=6){this.s.empty=(this.s.empty||0)+1;this.s.lastSkip='bez hľadaného trhu '+this.s.phase+' ('+this.s.target.home+')';return await this.advance();}
         if(this.now()-this.s.entered>=20){
           if(!this.s.observed){
             // Jedno znovunačítanie na cieľ/sekciu, potom STOP (žiadne nekonečné retry).
             if(!this.s.retried){this.s.retried=true;this.s.waitReload=true;this.s.entered=this.now();this.s.reason='Detail sa nenačítal; skúšam ešte raz načítať';await this.save();return;}
             return await this.pause('Detail sa nenačítal ani po opakovanom načítaní');
           }
-          this.s.skipped++;return await this.advance();
+          this.s.skipped++;this.s.lastSkip='nenačítané do 20 s ('+this.s.target.home+')';return await this.advance();
         }
       }catch(_){await this.stop('Chyba karty; automat zastavený');}finally{this.busy=false;}
     }

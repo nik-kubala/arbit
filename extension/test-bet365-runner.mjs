@@ -166,3 +166,22 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
   await kr.navigate();assert.equal(attached,1,'pripája sa raz na kartu');
   console.log('OK Bet365 prebudená karta: emulácia zobrazenej stránky cez debugger, jedno pripojenie.');
 }
+
+// Overenie tipu: zápas z plan.bet365.verify ide hneď, pred bežnými cieľmi, a len raz na žiadosť.
+{
+  let vn=20000;const vtab={id:41,url:'https://www.365365104.com/#/HO/',status:'complete'};
+  const base={...t,start:vn+7200};
+  const vp={at:vn,bet365:{enabled:true,version:2,targets:[{...base,event_id:'500'},{...base,event_id:'501'}]}};
+  const vapi={storage:{local:{get:async()=>({collect:true})},session:{get:async()=>({}),set:async()=>{}}},windows:{create:async()=>{throw Error('nie')}},
+    tabs:{get:async()=>({...vtab}),query:async()=>[{...vtab}],update:async(id,{url})=>{vtab.url=url;},reload:async()=>{}}};
+  const vr=new Runner(vapi,()=>vp,()=>vn);await vr.restore();await vr.tick();
+  assert.equal(vr.s.target.event_id,'500');
+  vp.bet365.verify=[{...base,event_id:'777',markets:['h2h'],priority:-1,verify_at:vn}];vn+=1;vp.at=vn;
+  await vr.tick();assert.equal(vr.s.target.event_id,'777','overenie tipu preruší bežný cieľ');assert.equal(vr.s.phase,'main');
+  assert.ok(vtab.url.includes('/E777/'));
+  vr.s.waitReload=false;await vr.page({generation:vr.s.generation,data:{event_id:'777',home:t.home,away:t.away,date_label:t.date_label,markets:[{key:'h2h'}]}},{tab:{id:41,url:vtab.url}});
+  vn+=3;vp.at=vn;await vr.tick();assert.notEqual(vr.s.target.event_id,'777','po prečítaní pokračuje bežnými cieľmi');
+  vn+=5;vp.at=vn;await vr.tick();assert.notEqual(vr.s.target?.event_id,'777','tá istá žiadosť sa neopakuje');
+  vp.bet365.verify[0].verify_at=vn;vn+=1;vp.at=vn;await vr.tick();assert.equal(vr.s.target.event_id,'777','nová žiadosť = nová návšteva');
+  console.log('OK Bet365 overenie tipu: prednostný cieľ, raz na žiadosť.');
+}

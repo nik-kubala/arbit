@@ -155,4 +155,28 @@ def plan(events, now, enabled, hours=168, closeness=None, known=None, lists=None
         # Automat z nich skladá adresu sám (iba J/E + číslice); nič iné sa do adresy nedostane.
         out.update(lists=[x for x in dict.fromkeys(lists) if re.fullmatch(r'[JE]\d{1,12}', str(x))][:40],
                    list_period=int(list_period), list_sec=float(list_sec))
+    if enabled:
+        try:   # čakajúce overenia tipov – prednostné ciele (pozri bet365_chrome.request_verify)
+            from .bet365_chrome import pending_verify
+            out['verify'] = verify_targets(pending_verify(now), now)
+        except Exception:  # noqa: BLE001
+            out['verify'] = []
     return out
+
+
+def verify_targets(pending, now):
+    """Prednostné ciele automatu z čakajúcich žiadostí o overenie tipu (rovnaký tvar ako bežné ciele)."""
+    out = []
+    for event_id, row in (pending or {}).items():
+        try:
+            start, home, away, at = float(row['start']), str(row['home']), str(row['away']), float(row['at'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not str(event_id).isdigit() or not name_key(home) or not name_key(away) or now - at > 60:
+            continue
+        local = datetime.fromtimestamp(start, timezone.utc).astimezone(ZoneInfo('Europe/Bratislava'))
+        markets = [m for m in row.get('markets') or [] if isinstance(m, str)] or ['h2h']
+        out.append(dict(event_id=str(event_id), home=home, away=away, home_key=name_key(home), away_key=name_key(away),
+                        date_label=f'{local.day} {MONTHS[local.month-1]} {local:%H:%M}', start=start,
+                        markets=sorted(markets), priority=-1, verify_at=at))
+    return out[:10]

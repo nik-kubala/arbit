@@ -910,6 +910,66 @@ def _tipsport_web_check(best):
     return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
 
 
+_B365_PEND: dict[str, float] = {}     # Bet365 ID zápasu -> kedy sme žiadali overenie v Chrome
+
+
+def _bet365_web_check(best):
+    """("wait"|"reject"|"ok"|"skip", surebet, poznámka). Bet365 noha sa overí kurzom priamo zo stránky Bet365:
+    automat v Chrome otvorí detail zápasu prednostne. "skip" = overenie sa nedá použiť (iný šport, automat nebeží)."""
+    from dataclasses import replace
+    from .arbitrage import calc_stakes, leg_market
+    from .matcher import similarity
+    from . import bet365_chrome as bc
+    ev = best.event
+    legs = [l for l in best.legs if l.bookmaker == "Bet365"]
+    fi = next((bc.route_id(l.link) for l in legs if bc.route_id(l.link)), None)
+    if not legs or not fi or ev.sport != "soccer":
+        return "skip", best, ""
+    keys = {leg_market(best.market, l.outcome) for l in legs}
+    if not all(k == "h2h" or k.startswith(("ah_", "totals_")) for k in keys):
+        return "skip", best, ""                 # dvojitá šanca, polčasy… detail v Chrome zatiaľ nečíta
+    now = time.time()
+    if not bc.runner_alive(now):
+        return "skip", best, ""
+    asked = _B365_PEND.get(fi)
+    if not asked or now - asked > 60:
+        _B365_PEND[fi] = now
+        bc.request_verify(fi, ev.home, ev.away, ev.start.timestamp(), keys, now)
+        return "wait", best, ""
+    cap = bc.fresh_capture(fi, asked, now)
+    if cap is None:
+        if now - asked < config.BET365_WEB_WAIT:
+            return "wait", best, ""
+        return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (automat nestihol odpovedať)</i>"
+    mk, ts, head = cap
+    sh, sa = similarity(head["home"], ev.home), similarity(head["away"], ev.away)
+    if not bc.date_matches(head["date_label"], ev.start) or max(sh, sa) < 0.9:
+        return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (stránka nesedí so zápasom)</i>"
+    prices, new_legs, changed = [], [], []
+    for l in best.legs:
+        if l.bookmaker != "Bet365":
+            prices.append(l.price)
+            new_legs.append(l)
+            continue
+        price = mk.get(leg_market(best.market, l.outcome), {}).get(l.outcome)
+        if price is None:
+            log.info("Bet365 Chrome: %s – %s %s %s na stránke nie je – tip neodoslaný", ev.home, ev.away, best.market, l.outcome)
+            return "reject", best, ""
+        if abs(price - l.price) > 1e-9:
+            changed.append(f"{l.price}→{price}")
+        prices.append(price)
+        new_legs.append(replace(l, price=price, updated=ts))
+    profit, stakes = calc_stakes(prices, best.total_stake, config.STAKE_ROUND)
+    if profit < max(config.MIN_PROFIT, config.SEND_MIN_PROFIT):
+        log.info("Bet365 Chrome: %s – %s kurz %s, surebet už neplatí (%.2f %%) – neodoslaný",
+                 ev.home, ev.away, ", ".join(changed) or "?", profit)
+        return "reject", best, ""
+    new_legs = [replace(l, stake=st) for l, st in zip(new_legs, stakes)]
+    note = f"\n✅ <i>Bet365 overený priamo na stránke (pred {max(0, int(now - ts))} s)"
+    note += f", kurz {', '.join(changed)}</i>" if changed else "</i>"
+    return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
+
+
 def _fair_price(ev, key: str, out: str, max_age: float = 900, books=None) -> float | None:
     """Férový kurz výsledku podľa ostrých stávkoviek (FAIR_BOOKS: Pinnacle, Betfair) bez ich marže.
     Dvojtip sa počíta z 1X2. Z viacerých stávkoviek berie VYŠŠÍ férový kurz (miernejšia kontrola)."""
@@ -1120,6 +1180,8 @@ def _prune_caches(now: float | None = None) -> None:
     now = now or time.time()
     for k in [k for k, t in _HIGH_SKIP.items() if now - t > 900]:       # logovanie sa opakuje po 5 min
         del _HIGH_SKIP[k]
+    for k in [k for k, t in _B365_PEND.items() if now - t > 3600]:
+        del _B365_PEND[k]
     for k in [k for k, t in _TS_PEND.items() if now - t > 3600]:        # overenie Tipsportu platí ~20 s
         del _TS_PEND[k]
     for k in [k for k, v in _TS_MARKETS.items() if now - v[0] > 600]:   # čítajú sa len súbory ≤ 45 s
@@ -1587,6 +1649,16 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                              best.event.home, best.event.away, best.market, best.profit_pct, off)
                 continue
         verify_note = ""
+        b365_web = ""
+        if not live and not silent and feed is not None and config.BET365_WEB_VERIFY and config.BET365_CHROME_HYBRID \
+                and "extension" in config.PROVIDERS and any(l.bookmaker == "Bet365" for l in best.legs):
+            st, best, b365_web = _bet365_web_check(best)
+            if st in ("wait", "reject"):
+                if st == "reject":
+                    _blocked("Bet365 kurz už neplatí (Chrome)", best)
+                continue           # čaká sa na stránku Bet365 (ďalší sken) / tip už neplatí
+            if st == "ok":
+                b365_note = ""     # kurz je zo stránky – varovania o neoverenom/starom kurze už neplatia
         if not live and not silent and feed is not None and config.TIPSPORT_WEB_VERIFY \
                 and "extension" in config.PROVIDERS and (not config.HYBRID_ENABLED or any(
                     l.bookmaker == "TipsportCZ" and (not l.updated or time.time() - l.updated > config.HYBRID_PS_MAX_AGE_SEC)
@@ -1610,7 +1682,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         text += verify_note
-        text += b365_note
+        text += b365_note + b365_web
         text += _extras(best, live)
         if len(group) > 1:                 # ďalšie surebety na zápase aj s kurzami, vkladmi a 🎫 Tiket
             text += format_others(group[1:4], config.CURRENCY)
