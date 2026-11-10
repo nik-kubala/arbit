@@ -948,6 +948,9 @@ def _bet365_web_check(best):
         if now - asked < config.BET365_WEB_WAIT:
             return "wait", best, ""
         return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (automat nestihol odpovedať)</i>"
+    if cap == "unavailable":
+        log.info("Bet365 Chrome: %s – %s – stránka zápasu na Bet365 nie je k dispozícii – tip neodoslaný", ev.home, ev.away)
+        return "reject", best, ""
     mk, ts, head = cap
     sh, sa = similarity(head["home"], ev.home), similarity(head["away"], ev.away)
     swapped = False

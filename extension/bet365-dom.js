@@ -286,7 +286,12 @@
       if (run) {
         const blocked = !data && blockedPage(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
         const unavailable = !data && unavailablePage(document.querySelector('[role="main"]')?.textContent || '');
-        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable, hidden:!data && document.visibilityState === 'hidden'});
+        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable, hidden:!data && document.visibilityState === 'hidden'});        // 10. 11.: „stránka už nie je k dispozícii“ = Bet365 zápas neponúka -> server tip s týmto zápasom nepošle.
+        const gone = unavailable && /\/E(\d{1,12})\//.exec(location.hash);
+        if (gone && last !== 'gone|' + location.hash) {
+          await chrome.runtime.sendMessage({type:'capture', url:location.href, captured_at:Date.now()/1000, data:{schema:'bet365-unavailable-v1', event_id:gone[1]}});
+          last = 'gone|' + location.hash;
+        }
       }
       if (!data) return;
       const context = [data.event_id, data.home, data.away, data.date_label].join('|');
