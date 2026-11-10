@@ -199,8 +199,9 @@
   // Tipsport (10. 11., používateľ: "rob aj viac, po zablokovaní pôjdeme nižšie po 30 min pauze"): strop 2/s (pôvodne 5/s), po 403/429 ×0.75
   // (min. 1/s) a uložené v localStorage, aby ho reload karty nevrátil na pôvodnú hodnotu.
   // 10. 11. 16:18: pri 5/s aj 3,75/s Tipsport vrátil 429 (dva bloky) -> predvolene 2/s (nový kľúč, uložený starší strop sa ignoruje).
-  const TCAP_KEY = "__surebet_tipsport_cap2";
-  let tipsportCap = 2; try { tipsportCap = Number(localStorage.getItem(TCAP_KEY)) || 2; } catch (e) {}
+  // 10. 11. 16:55: tretí blok o 16:44 aj pri 2/s a 60/min -> späť na pôvodné 1/s (bolo bez blokov, ~20-35 žiadostí/min); nový kľúč.
+  const TCAP_KEY = "__surebet_tipsport_cap3";
+  let tipsportCap = 1; try { tipsportCap = Number(localStorage.getItem(TCAP_KEY)) || 1; } catch (e) {}
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
     const rate = site === "tipsport" ? tipsportCap   // Tipsport: vlastný strop, nezávisle od rps (len cielené obnovy)
