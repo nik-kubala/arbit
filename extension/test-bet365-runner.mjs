@@ -13,7 +13,7 @@ const sender=()=>({tab:{id:7,url:tab.url}});
 const page=()=>({generation:r.s.generation,data:{event_id:r.s.target.event_id,home:t.home,away:t.away,date_label:t.date_label,markets:[{key:r.s.phase==='main'?'h2h':'ah_-0.5'}]}});
 now=1004;p.at=now;await r.page(page(),{tab:{id:8,url:tab.url}});await r.tick();assert.equal(r.s.phase,'main','cudzia karta nerozhoduje o postupe');
 await r.page({...page(),generation:999},sender());await r.tick();assert.equal(r.s.phase,'main');
-await r.page({...page(),data:{...page().data,home:'Other Team'}},sender());assert.equal(r.s.matched,false);
+await r.page({...page(),data:{...page().data,home:'Other Team',away:'Third Club',date_label:'9 nov 21:00'}},sender());assert.equal(r.s.matched,false,'iné mená aj iný čas = iný zápas');
 await r.page(page(),sender());await r.tick();assert.equal(r.s.phase,'asian');assert.equal(reloaded,0,'reload nesmie predbehnúť commit novej adresy');
 const pendingAsianUrl=tab.url;tab.url=route(t,'main');await r.tick();assert.equal(r.s.active,true,'Chrome môže po update ešte vracať starú adresu');assert.equal(reloaded,0);tab.url=pendingAsianUrl;
 await r.tick();assert.equal(reloaded,1);

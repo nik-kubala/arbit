@@ -68,11 +68,14 @@ class Bet365ChromeTests(unittest.TestCase):
         for mutate in ('id','name','date','sport','live'):
             e=event();c=cap()
             if mutate=='id':c['data']['event_id']='999'
-            if mutate=='name':c['data']['home']='Completely Different Club'
+            if mutate=='name':c['data']['home']='Completely Different Club';c['data']['away']='Another Other Club'
             if mutate=='date':c['data']['date_label']='10 nov 17:00'
             if mutate=='sport':e.sport='icehockey'
             if mutate=='live':e.live=True
             self.assertEqual(apply(e,c).markets['h2h']['home'][0].price,9,mutate)
+        # 10. 11.: jedno meno preložené (Maledivy/Maldives), ID + dátum + druhá strana sedia -> prijať
+        e=event();c=cap();c['data']['home']='Completely Different Club'
+        self.assertNotEqual(apply(e,c).markets['h2h']['home'][0].price,9)
 
     def test_bad_price_incomplete_market_quarter_line_and_future_stamp(self):
         for value in (float('inf'),float('nan'),0,1,'2.5',True):

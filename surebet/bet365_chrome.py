@@ -343,8 +343,11 @@ def apply(events, now=None):
         rejected = False
         for _, data in hit.values():
             # Každá sekcia musí sama sedieť s PS kontextom; neprehadzovať tímy.
-            if similarity(data["home"], ev.home) < 0.9 or similarity(data["away"], ev.away) < 0.9 \
-                    or not date_matches(data["date_label"], ev.start):
+            # 10. 11.: zápas nájdený podľa ID z PulseScore – mená v pláne bývajú z inej stávkovky (Maledivy/Maldives),
+            # preto stačí presný dátum a čas + jedna sediaca strana. Bez ID (samostatný režim) ostáva prísna zhoda oboch.
+            sh, sa = similarity(data["home"], ev.home), similarity(data["away"], ev.away)
+            if not date_matches(data["date_label"], ev.start) or max(sh, sa) < 0.9 \
+                    or (min(sh, sa) < 0.9 and similarity(data["home"], ev.away) >= 0.9):
                 rejected = True
                 continue
             for row in data['markets']:

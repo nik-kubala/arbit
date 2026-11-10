@@ -172,7 +172,13 @@
       const d=msg.data,t=this.s.target;
       if(!d||d.event_id!==t.event_id)return;
       this.s.observed=true;
-      if(nameKey(d.home)!==t.home_key||nameKey(d.away)!==t.away_key||d.date_label!==t.date_label){this.s.mismatch=true;return;}
+      // 10. 11.: plán má mená z iných stávkoviek (slovensky „Maledivy“, Bet365 „Maldives“) -> presná zhoda vynechávala
+      // väčšinu reprezentačných zápasov. Stránku určuje ID v adrese (z PulseScore); stačí jedno sediace meno/slovo alebo čas.
+      // O priradení kurzov k zápasu rozhoduje server (dátum + mená).
+      const share=(a,b)=>{const x=new Set(String(a).split(' ').filter(w=>w.length>=4&&!/^\d+$/.test(w)));return String(b).split(' ').some(w=>x.has(w));};
+      const hk=nameKey(d.home),ak=nameKey(d.away);
+      const sameNames=hk===t.home_key&&ak===t.away_key, oneSide=hk===t.home_key||ak===t.away_key||share(hk,t.home_key)||share(ak,t.away_key);
+      if(!(sameNames&&d.date_label===t.date_label)&&!oneSide&&d.date_label!==t.date_label){this.s.mismatch=true;return;}
       this.s.mismatch=false;
       this.s.matched=true;this.s.last_page_at=this.now();
       const ready=(d.markets||[]).some(m=>this.s.phase==='asian'?m.key.startsWith('ah_'):m.key==='h2h');
