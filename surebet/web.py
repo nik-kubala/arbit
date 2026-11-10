@@ -518,10 +518,14 @@ def create_app() -> Flask:
         base = {"tipsport": "https://api.pulsescore.net/api/tipsport",
                 "bet365": "https://api.pulsescore.net/api/v2/bet365",
                 "bet365v3": "https://api.pulsescore.net/api/v3/bet365"}.get(api)
+        if not base and api in ("fortuna-sk", "doxxbet-sk", "chance", "ps3838", "stake"):
+            base = "https://api.pulsescore.net/api/" + api       # 10. 11.: vzorka trhov (názvy, typy) pre ďalšie stávkovky
         if not base or not re.fullmatch(r"/[a-z0-9\-/]+", path):
             return jsonify(error="api/path?"), 400
         key = envfile.read().get("PULSESCORE_KEY", "")
         params = {"page": request.args.get("page", 1, type=int), "limit": 30} if api == "tipsport" else {}
+        if api in ("fortuna-sk", "doxxbet-sk", "chance", "ps3838", "stake"):
+            params = {"page": request.args.get("page", 1, type=int), "limit": min(request.args.get("limit", 5, type=int), 30)}
         if api == "bet365v3" and request.args.get("limit"):
             params = {"page": request.args.get("page", 1, type=int), "limit": request.args.get("limit", 2, type=int)}
         r = rq.get(base + path, params=params, headers={"X-Secret": key, "Accept": "application/json"}, timeout=120)
@@ -542,6 +546,9 @@ def create_app() -> Flask:
                                                          "eventId", "live")})
                 if "canonicalMarket" in o:
                     markets[f"{o.get('canonicalMarket')} | {o.get('period')} | {o.get('rawName')}"] += 1
+                    fnd = request.args.get("find")
+                    if fnd and len(samples) < 4 and re.search(fnd, f"{o.get('canonicalMarket')} {o.get('rawName')}", re.I):
+                        samples.append({k: o.get(k) for k in ("canonicalMarket", "period", "rawName", "line", "selections")})
                 if "mg" in o and isinstance(o["mg"], list):
                     for mg in o["mg"]:
                         cols = [m.get("name") for m in mg.get("ma", [])][:6]
