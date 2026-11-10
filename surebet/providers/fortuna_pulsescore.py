@@ -13,6 +13,15 @@ from .pulsescore import PulseScoreTipsport
 
 
 def parse_fortuna(raw: dict, sport: str):
+    return parse_ps_sk(raw, sport, "FortunaSK", "ps-fortuna-sk", event_link)
+
+
+def parse_doxxbet(raw: dict, sport: str):
+    """DOXXbet(SK) z PulseScore (`doxxbet-sk`) má rovnakú schému ako Fortuna: canonicalMarket, period, line z pohľadu domácich."""
+    return parse_ps_sk(raw, sport, "DOXXbet", "ps-doxxbet-sk", doxx_link)
+
+
+def parse_ps_sk(raw: dict, sport: str, book: str, tag: str, link):
     if raw.get("live") or not all(raw.get(k) for k in ("home", "away", "startTime")):
         return None
     result = None
@@ -74,7 +83,7 @@ def parse_fortuna(raw: dict, sport: str):
             outcomes = {s.get("canonicalOutcome") for s in sels}
             if outcomes != ({"HOME", "DRAW", "AWAY"} if period == "REGULAR_TIME" else {"HOME", "AWAY"}):
                 continue
-        part = PulseScoreTipsport._parse(dict(raw, markets=[m]), parser_sport, "FortunaSK", "ps-fortuna-sk")
+        part = PulseScoreTipsport._parse(dict(raw, markets=[m]), parser_sport, book, tag)
         if not part:
             continue
         if result is None:
@@ -82,7 +91,7 @@ def parse_fortuna(raw: dict, sport: str):
         for key, outcomes in part.markets.items():
             for quotes in outcomes.values():
                 for quote in quotes:
-                    quote.link = event_link(raw)
+                    quote.link = link(raw)
             if sport == "icehockey" and period == "REGULAR_TIME" and key == "h2h":
                 key = "h2h_regtime"
             result.markets.setdefault(prefix + key, {}).update(outcomes)
@@ -93,3 +102,9 @@ def event_link(raw: dict) -> str:
     slug = raw.get("slug")
     return "https://www.ifortuna.sk" + slug if isinstance(slug, str) and slug.startswith("/stavkovanie/") \
         else "https://www.ifortuna.sk/stavkovanie"
+
+
+def doxx_link(raw: dict) -> str:
+    slug = raw.get("slug")
+    return "https://www.doxxbet.sk" + slug if isinstance(slug, str) and slug.startswith("/") \
+        else "https://www.doxxbet.sk"

@@ -275,9 +275,16 @@ BOOK_NAMES = {"tipsport": "TipsportCZ", "ps3838": "Pinnacle (PS3838)", "stake": 
 BOOK_NAMES.update({"orbitxch": "Orbit (Betfair)", "bfb247": "BFB247 (Betfair)"})
 BOOK_NAMES.update({"betonline": "BetOnline", "bovada": "Bovada", "1xbet": "1xBet"})
 BOOK_NAMES["fortuna-sk"] = "FortunaSK"  # rovnaká identita ako vlastný zber, nie ďalšia stávkovka
+BOOK_NAMES["doxxbet-sk"] = "DOXXbet"    # 10. 11.: DOXXbet je na PulseScore, identita ako zo zberu z Chrome
+SK_BOOKS = ("fortuna-sk", "doxxbet-sk")  # stávkovky s rovnakou schémou (canonicalMarket/period), parser fortuna_pulsescore
+
+
+def parse_sk(book: str, raw: dict, sport: str):
+    from . import fortuna_pulsescore as fp
+    return (fp.parse_fortuna if book == "fortuna-sk" else fp.parse_doxxbet)(raw, sport)
 BOOK_LINK: dict = {}          # odkazy na zápas zatiaľ nepoznáme (slug nie je pri všetkých)
 EXCHANGES = {"orbitxch", "bfb247"}
-RATE = {"ps3838": 0.36}       # PS3838 povoľuje 3 requesty/s, ostatné 1/s
+RATE = {"ps3838": 0.36, "doxxbet-sk": 0.36}   # PS3838 aj DOXXbet povoľujú 3 requesty/s, ostatné 1/s
 
 
 def exchange_prices(raw: dict, commission: float, min_liquidity: float) -> dict:
@@ -342,7 +349,7 @@ class PulseScoreBook:
         self.group = f"ps-{book}"          # vlastný limit requestov – sťahuje sa súbežne s ostatnými
         self._known: dict[str, Event] = {}  # posledné známe zápasy (počas sťahovania ostávajú platné)
         self.sports = [x for x in sports if x in SPORTS
-                       and (book != "fortuna-sk" or x in ("soccer", "tennis", "ice-hockey", "volleyball"))]
+                       and (book not in SK_BOOKS or x in ("soccer", "tennis", "ice-hockey", "volleyball"))]
         self.session = requests.Session()
         self.session.headers.update({"X-Secret": api_key, "Accept": "application/json"})
 
@@ -416,9 +423,8 @@ class PulseScoreBook:
                         starts.append(event_start.timestamp())
                         if self.book in EXCHANGES:
                             raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
-                        if self.book == "fortuna-sk":
-                            from .fortuna_pulsescore import parse_fortuna
-                            ev = parse_fortuna(raw, SPORTS[sport])
+                        if self.book in SK_BOOKS:
+                            ev = parse_sk(self.book, raw, SPORTS[sport])
                         else:
                             ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
                     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
@@ -508,9 +514,8 @@ class PulseScoreEventDetail:
             if book in EXCHANGES:
                 from .. import config
                 raw = exchange_prices(raw, config.EXCHANGE_COMMISSION, config.EXCHANGE_MIN_LIQUIDITY)
-            if book == "fortuna-sk":
-                from .fortuna_pulsescore import parse_fortuna
-                ev = parse_fortuna(raw, sport)
+            if book in SK_BOOKS:
+                ev = parse_sk(book, raw, sport)
             else:
                 ev = PulseScoreTipsport._parse(raw, sport, bookmaker, f"ps-{book}")
         self._cache[key] = (time.time(), ev)

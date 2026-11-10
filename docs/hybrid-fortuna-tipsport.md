@@ -1,7 +1,20 @@
-# Hybrid Fortuna a Tipsport
+# Hybrid Fortuna, DOXXbet a Tipsport
 
-Vetva `codex/hybrid-fortuna-tipsport`, rozšírenie 1.16.1. Nadväzuje na sedemdňový horizont
-a voliteľný adaptér Fortuna(SK). Na server ani main zatiaľ nenasadené, predvolene HYBRID_ENABLED=0.
+Pôvodne vetva `codex/hybrid-fortuna-tipsport` (rozšírenie 1.16.1). **Stav 10. 11. 2026: kód je v `main`, na serveri
+je vypnutý (`HYBRID_ENABLED=0`).** Aktualizácia vetvou `feature/hybrid-aktualny`:
+
+- **DOXXbet** je na PulseScore (`doxxbet-sk`, limit 3 req/s, rovnaká schéma ako `fortuna-sk`). Parser `parse_doxxbet`
+  (`providers/fortuna_pulsescore.py`) dáva identitu `DOXXbet` ako zber z Chrome. Hybrid ho vyberá rovnako ako Fortunu
+  (čerstvé PS do 120 s, inak novší Chrome); plán pre rozšírenie má `doxxbet_fresh` a karta doxxbet.sk čerstvé zápasy preskočí.
+  Mimo hybridu: `doxxbet-sk` v `PULSESCORE_BOOKS` nahradí DOXX z Chrome (rovnako ako `fortuna-sk` Fortunu).
+- **Niké nie je na PulseScore** (slugy nike/nike-sk/nikesk/nikeone dávajú 401 ako neexistujúci zdroj) – ostáva len z Chrome
+  a hybrid sa ho nedotýka.
+- **Tipsport žiadosti podľa blízkosti k surebetu:** 10/min sa už neminie naslepo (najstaršie prvé); `apply(priority=_closeness)`
+  najprv žiada zápasy s najlepším možným ziskom, rovnako ako `_tipsport_near` mimo hybridu.
+- Rozšírenie: `needsChrome` platí pre Fortunu aj DOXXbet. Testy: `test_hybrid` (DOXX výber, Niké nedotknuté, priorita),
+  `test_fortuna_pulsescore` (DOXX parser, továreň), `extension/test-hybrid.mjs`.
+
+Pôvodný text nižšie (vetva, nasadenie) je historický; aktuálny postup zapnutia je rovnaký (`HYBRID_ENABLED=1`).
 
 ## Ako sa vyberá zdroj
 

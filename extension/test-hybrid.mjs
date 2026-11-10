@@ -31,3 +31,18 @@ assert.equal(h.needsChrome('fresh'),true,'po výpadku serverového plánu sa obn
 message({__surebetHybrid:{enabled:false}});
 assert.equal(h.needsChrome('fresh'),true);
 console.log('OK: Chrome zbiera staré/chýbajúce zápasy, čerstvé PS vynechá, pri starom pláne obnoví zber.');
+
+// 10. 11.: DOXXbet je na PulseScore – hybrid platí aj pre kartu doxxbet.sk (podľa doxxbet_fresh, nie fortuna_fresh).
+{
+  const ls=[];const w={fetch:async()=>({ok:true,status:200,json:async()=>({}),clone:()=>({text:async()=>'{}'})}),
+    addEventListener:(t,fn)=>{if(t==='message')ls.push(fn);},postMessage:()=>{},WebSocket:class {}};
+  vm.runInNewContext(source.replace(/\}\)\(\);\s*$/,`window.test={needsChrome};})();`),{
+    window:w,URL,location:{hostname:'www.doxxbet.sk',origin:'https://www.doxxbet.sk',href:'https://www.doxxbet.sk/'},
+    XMLHttpRequest:class {open(){}send(){}},Date:class extends Date{static now(){return now;}},
+    localStorage:{getItem:()=>null,setItem:()=>{}},setInterval:()=>{},setTimeout:()=>{}});
+  for(const fn of ls)fn({source:w,data:{__surebetHybrid:{enabled:true,fortuna_fresh:['f1'],doxxbet_fresh:['d1']}}});
+  assert.equal(w.test.needsChrome('d1'),false,'čerstvý DOXXbet z PulseScore sa z Chrome nesťahuje');
+  assert.equal(w.test.needsChrome('f1'),true,'Fortuna ID nemá ovplyvniť DOXXbet');
+  assert.equal(w.test.needsChrome('d2'),true);
+  console.log('OK: hybrid aj pre DOXXbet.');
+}
