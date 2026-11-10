@@ -168,7 +168,12 @@ def _tip(chat_id, message_id) -> dict | None:
     with _LOCK:
         if _TIPS is None:
             _TIPS = _load_tips()
-        return _TIPS.get(f"{chat_id}:{message_id}")
+        t = _TIPS.get(f"{chat_id}:{message_id}")
+        if t is None:                          # tip mohol pridať iný proces (napr. testovací tip) – dočítaj zo súboru
+            t = _load_tips().get(f"{chat_id}:{message_id}")
+            if t is not None:
+                _TIPS[f"{chat_id}:{message_id}"] = t
+        return t
 
 
 def known_chat(chat_id) -> bool:
