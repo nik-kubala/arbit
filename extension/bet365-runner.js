@@ -18,7 +18,7 @@
     return m?'E'+m[1]:null;
   };
   const matchesRoute = (actual, expected) => typeof actual==='string' && actual.startsWith(expected) && /^(?:[PH]\d+\/)*$/.test(actual.slice(expected.length));
-  const fresh = (p,n) => p?.bet365?.enabled===true && p.bet365.version===2 && Number.isFinite(p.at) && p.at>0 && n-p.at<=30 && p.at<=n+2;
+  const fresh = (p,n) => p?.bet365?.enabled===true && p.bet365.version===2 && Number.isFinite(p.at) && p.at>0 && n-p.at<=60 && p.at<=n+2;
   class Runner {
     constructor(api, getPlan, now=()=>Date.now()/1000) {
       this.api=api;this.getPlan=getPlan;this.now=now;this.s={active:false,reason:'Zastavené',done:0,skipped:0};
@@ -64,7 +64,12 @@
     // 10. 11.: stránka sa nenačítala -> automat sa nezastaví natrvalo, ale počká 5 min a skúsi ďalší cieľ (max. 6× po sebe,
     // potom STOP). Blokácia/overenie stránky (msg.blocked) ostáva okamžitý STOP – tú neobchádzame.
     async pause(reason){
-      this.s.pauses=(this.s.pauses||0)+1;
+      this.s.fails=(this.s.fails||0)+1;
+      if(this.s.fails<3){   // jedna nenačítaná stránka = vynechať cieľ a ísť ďalej; pauza až po 3 po sebe
+        this.s.skipped++;if(this.s.target){if(this.s.target.list)this.listVisited.set(this.s.target.list,this.now());else this.visited.set(this.s.target.event_id,this.now());}
+        this.s.target=null;this.s.retried=false;this.s.waitReload=false;this.s.reason=reason+'; vynechávam';return await this.next();
+      }
+      this.s.fails=0;this.s.pauses=(this.s.pauses||0)+1;
       if(this.s.pauses>6)return await this.stop(reason+'; ani po 6 pokusoch – skontroluj kartu');
       this.s.pauseUntil=this.now()+300;this.s.reason=reason+'; skúsim znova o 5 min (pokus '+this.s.pauses+'/6)';
       await this.save();return this.status();
@@ -123,6 +128,21 @@
       this.s.target=due[0];this.s.phase=this.s.target.markets.some(k=>!k.startsWith('ah_'))?'main':'asian';
       await this.navigate();
     }
+    // 10. 11. (používateľ: detaily majú ísť aj v minimalizovanom okne): karta automatu sa cez chrome.debugger správa ako
+    // zobrazená a aktívna (rovnaké ako „Emulate a focused page“ v DevTools). Len vykresľovanie vo vlastnom Chrome –
+    // žiadne požiadavky navyše, žiadne obchádzanie overenia/blokácie Bet365 (tie automat ďalej zastavia).
+    async keepAwake(){
+      const d=this.api.debugger,id=this.s.tabId;
+      if(!d||!Number.isInteger(id)||this.awake===id)return;
+      try{
+        await d.attach({tabId:id},'1.3').catch(e=>{if(!/already attached/i.test(String(e&&e.message)))throw e;});
+        await d.sendCommand({tabId:id},'Emulation.setFocusEmulationEnabled',{enabled:true});
+        await d.sendCommand({tabId:id},'Page.enable',{}).catch(()=>{});
+        await d.sendCommand({tabId:id},'Page.setWebLifecycleState',{state:'active'}).catch(()=>{});
+        this.awake=id;
+        if(!this.awakeHook&&d.onDetach){this.awakeHook=true;d.onDetach.addListener(src=>{if(src&&src.tabId===this.awake)this.awake=null;});}
+      }catch(_){this.awake=null;}
+    }
     async navigate(){
       this.s.generation++;this.s.entered=this.now();this.s.retried=false;this.s.planWait=0;this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.hidden=false;this.s.reason='Načítavam '+this.s.phase;
       const url=this.s.phase==='list'?listRoute(this.s.target.list,this.listPeriod()):route(this.s.target,this.s.phase);this.s.listRows=0;
@@ -132,11 +152,12 @@
       }
       if(this.s.tabId==null){this.s.waitReload=false;const w=await this.api.windows.create({url,focused:false,type:'normal',width:1000,height:850});this.s.tabId=w.tabs[0].id;}
       else {this.s.waitReload=true;await this.api.tabs.update(this.s.tabId,{url});}
+      await this.keepAwake();
       this.s.url=url;await this.save();
     }
     async page(msg,sender){
       if(this.s.waitReload||!this.s.active||sender.tab?.id!==this.s.tabId||msg.generation!==this.s.generation||!this.s.target||!this.same(sender.tab.url))return;
-      if(msg.hidden===true){if(!this.s.hidden){this.s.hidden=true;this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();}return;}
+      if(msg.hidden===true){if(!this.s.hidden){this.s.hidden=true;this.s.reason='Načítavam (okno je skryté)';await this.save();}return;}
       if(this.s.hidden){this.s.entered=this.now();this.s.hidden=false;}
       if(msg.blocked)return this.stop('Stránka žiada overenie alebo blokuje prístup; skontroluj kartu');
       if(msg.unavailable){this.s.unavailable=true;return;}
@@ -151,14 +172,20 @@
       const d=msg.data,t=this.s.target;
       if(!d||d.event_id!==t.event_id)return;
       this.s.observed=true;
-      if(nameKey(d.home)!==t.home_key||nameKey(d.away)!==t.away_key||d.date_label!==t.date_label){this.s.mismatch=true;return;}
+      // 10. 11.: plán má mená z iných stávkoviek (slovensky „Maledivy“, Bet365 „Maldives“) -> presná zhoda vynechávala
+      // väčšinu reprezentačných zápasov. Stránku určuje ID v adrese (z PulseScore); stačí jedno sediace meno/slovo alebo čas.
+      // O priradení kurzov k zápasu rozhoduje server (dátum + mená).
+      const share=(a,b)=>{const x=new Set(String(a).split(' ').filter(w=>w.length>=4&&!/^\d+$/.test(w)));return String(b).split(' ').some(w=>x.has(w));};
+      const hk=nameKey(d.home),ak=nameKey(d.away);
+      const sameNames=hk===t.home_key&&ak===t.away_key, oneSide=hk===t.home_key||ak===t.away_key||share(hk,t.home_key)||share(ak,t.away_key);
+      if(!(sameNames&&d.date_label===t.date_label)&&!oneSide&&d.date_label!==t.date_label){this.s.mismatch=true;return;}
       this.s.mismatch=false;
       this.s.matched=true;this.s.last_page_at=this.now();
       const ready=(d.markets||[]).some(m=>this.s.phase==='asian'?m.key.startsWith('ah_'):m.key==='h2h');
       if(ready)this.s.readyAt=this.now();
     }
     async advance(){
-      this.s.pauses=0;      // stránka sa načítala -> počítadlo pauz od nuly
+      this.s.pauses=0;this.s.fails=0;      // stránka sa načítala -> počítadlá od nuly
       if(this.s.phase==='list'){this.listVisited.set(this.s.target.list,this.now());this.s.lastKind='list';this.s.lists_done=(this.s.lists_done||0)+1;this.s.done++;return await this.next();}
       if(this.s.phase==='main'&&this.s.target.markets.some(k=>k.startsWith('ah_'))){this.s.phase='asian';return this.navigate();}
       this.visited.set(this.s.target.event_id,this.now());this.s.lastKind='detail';this.s.done++;await this.next();
@@ -185,20 +212,28 @@
         if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.pause('Načítanie stránky prekročilo 30 s');return;}
         if(!this.same(tab.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
         if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
-        if(this.s.hidden){this.s.reason='Karta je skrytá; zobraz jej okno a neminimalizuj ho';await this.save();return;}
+        if(this.s.hidden){
+          // skryté okno, v ktorom sa stránka nenačítala: najviac 10 s, potom ďalší cieľ (predtým čakalo bez limitu – minúty)
+          if(this.now()-this.s.entered>=10){
+            // Skryté okno: detail sa často nevykreslí (zoznamy áno). Len vynechať – bez reloadu, bez pauzy, aby zoznamy bežali ďalej.
+            this.s.hidden=false;this.s.skipped++;this.s.hiddenSkips=(this.s.hiddenSkips||0)+1;
+            if(this.s.target.list)this.listVisited.set(this.s.target.list,this.now());else this.visited.set(this.s.target.event_id,this.now());
+            this.s.target=null;this.s.retried=false;this.s.waitReload=false;return await this.next();
+          }
+          this.s.reason='Načítavam (okno je skryté)';await this.save();return;}
         if(this.s.phase==='list'){
           // Zoznam nikdy nezastaví automat (okrem blokácie): nedostupný alebo nenačítaný sa vynechá do ďalšieho kola.
           const age=this.now()-this.s.entered,id=this.s.target.list;
-          if(this.s.readyAt&&age>=4&&this.now()-this.s.readyAt>=2)return await this.advance();
-          if((this.s.unavailable&&age>=4)||age>=60){
+          if(this.s.readyAt&&age>=2.5&&this.now()-this.s.readyAt>=1.5)return await this.advance();
+          if((this.s.unavailable&&age>=2.5)||age>=30){
             if(this.s.listRows>0)return await this.advance();
             this.s.skipped++;this.s.lists_failed=(this.s.lists_failed||0)+1;this.listVisited.set(id,this.now());this.s.lastKind='list';
             this.s.reason='Zoznam '+id+(this.s.unavailable?' nie je dostupný (iné obdobie?)':' sa nenačítal')+'; vynechávam';this.s.target=null;await this.save();return await this.next();
           }
           return;
         }
-        if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=4){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
-        if(this.s.readyAt&&this.now()-this.s.entered>=4)return await this.advance();
+        if((this.s.mismatch||this.s.unavailable)&&this.now()-this.s.entered>=2.5){this.s.skipped++;this.visited.set(this.s.target.event_id,this.now());this.s.target=null;return await this.next();}
+        if(this.s.readyAt&&this.now()-this.s.entered>=2.5)return await this.advance();
         if(this.now()-this.s.entered>=20){
           if(!this.s.observed){
             // Jedno znovunačítanie na cieľ/sekciu, potom STOP (žiadne nekonečné retry).
