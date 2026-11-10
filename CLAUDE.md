@@ -319,3 +319,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   pri dvoch outsideroch (Bovada Guinea X2 4.8) stávkovky maržu rozkladajú inak. Záznam 1 h: zahodené dc len 5/1767 (všetky chybné).
   Cloudbet AH z pohľadu domácich overené na 8 848/8 848 trhoch (73 výnimiek = čiara 0, nepoužíva sa).
   Codex handoff: docs/claude-handoff-2026-11-09.md (rozšírenie 1.20.x beží na Miroslavovom Macu /Users/richdotcom/...).
+- **10. 11. 2026: vetva `fix/zisk-po-zaokruhleni`** – zisk v % sa počítal pre presné vklady, ale správa ukazuje vklady na celé eurá
+  -> % nesedelo s € (Cordova – Dillon 5,19 % vs. +4,26 €; Bidan – Nara 3,66 % vs. reálne 2,73 % prešlo filtrom 3 %). Za 48 h
+  33 tipov: priemerne o 0,54 p.b. nadsadené, 6 tipov reálne pod 3 %. `calc_stakes` vracia zisk pre ZAOKRÚHLENÉ vklady
+  (bez round_to ostáva teoretický). Filtre (3 %, opätovné poslanie) teda pracujú s reálnym ziskom.
+  Test krypto 60 s (`test/krypto-60s` od 9:19): 429 ~155/h (~11 %) vs. 280–306 (~20–34 %), úspešných Bet365 requestov ~2×.

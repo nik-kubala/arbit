@@ -839,7 +839,7 @@ def run():
     try:
         e12 = Event("dbl", "tennis", "L", "Barrientos N. / Gomez J.S.", "Alcala / Sanchez", datetime.now(timezone.utc) + timedelta(hours=40))
         e12.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t11.time()))
-        e12.add_quote("h2h", "away", Quote("Bet365", 3.75, updated=_t11.time()))
+        e12.add_quote("h2h", "away", Quote("Bet365", 3.9, updated=_t11.time()))   # 73 / 27 € = reálne 3,66 %
         e12.add_quote("h2h", "home", Quote("NikeSK", 1.36, updated=_t11.time()))
         e12.add_quote("h2h", "away", Quote("NikeSK", 2.70, updated=_t11.time()))
         s12 = _S11()
@@ -899,6 +899,16 @@ def run():
     assert len(_ms15([[ve("Bet365", "Team Spirit", "NAVI", 0)], [ve("TipsportCZ", "Team Spirit", "NAVI", 40)]])) == 1   # CS2: iný čas OK
     assert len(_ms15([[ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 0)],
                       [ve("Thunderpick", "Real Madrid", "Liverpool", 1)]])) == 2      # eSim bez hráčov != hráčsky zápas
+    # Zisk v % sedí so ziskom v € pri zaokrúhlených vkladoch (Cordova – Dillon: 5,19 % teoreticky, 68 / 32 € = 4,26 %)
+    from .arbitrage import calc_stakes as _cs21
+    p21, st21 = _cs21([1.5333, 3.35], 100, 1)
+    assert st21 == [68, 32] and abs(p21 - 4.26) < 0.01, (p21, st21)
+    p22, st22 = _cs21([1.5333, 3.35], 100, 0)                      # bez zaokrúhlenia ostáva teoretický zisk
+    assert abs(p22 - 5.19) < 0.01, p22
+    b21 = Event("b21", "tennis", "L", "Bidan Fadi", "Nara Koki", datetime.now(timezone.utc) + timedelta(hours=3))
+    b21.add_quote("h2h", "home", Quote("Bet365", 1.5333)); b21.add_quote("h2h", "away", Quote("TipsportCZ", 3.2))
+    assert find_surebets([b21], 100, 3.0, float("inf"), round_to=1) == []   # reálne 2,73 % -> pod 3 % sa nepošle
+    assert find_surebets([b21], 100, 2.5, float("inf"), round_to=1)[0].profit_pct == 2.73
     print("Všetky testy prešli ✅")
 
 

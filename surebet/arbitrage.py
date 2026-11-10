@@ -75,7 +75,12 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
         if sure(best) >= 0 and sure(best) >= 0.5 * gain - 1e-9:
             stakes = best
             break
-    return profit_pct, [round(s, 2) for s in stakes]
+    stakes = [round(s, 2) for s in stakes]
+    if stakes != [round(x, 2) for x in exact]:
+        # 10. 11. 2026: zisk v % pre ZAOKRÚHLENÉ vklady, nie teoretický pre presné centy. Cordova – Dillon: 5,19 % v správe,
+        # ale 68 / 32 € dávali len +4,26 € (4,26 %); Bidan – Nara 3,66 % -> reálne 2,73 % prešlo cez filter 3 %.
+        profit_pct = sure(stakes) / sum(stakes) * 100
+    return profit_pct, stakes
 
 
 # Krížové 2-cestné kombinácie: výsledok z 1X2 + opačná dvojitá šanca pokryjú všetky možnosti
