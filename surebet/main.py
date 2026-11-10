@@ -1542,6 +1542,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "first_at": prev.get("first_at", prev.get("at")) if (edit_mid and prev) else time.time(),
                           "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp(),
                           "mid": res if isinstance(res, int) and not isinstance(res, bool) else None}
+            # Uložiť aj pod záložným kľúčom (mená + čas). 9. 11. Barrientos/Gomez prišiel 2× (22:19 a 22:49, 3,52 %):
+            # prvý raz mal Bet365 ID zápasu (stabilný kľúč), po reštarte servera ešte nie (detail Bet365 nenačítaný) ->
+            # hľadal sa len záložný kľúč, ktorý uložený nebol.
+            if old_key != ekey:
+                sent[old_key] = sent[ekey]
         new += 1
         if not silent:
             _BLOCK["tg"] = _BLOCK.get("tg", 0) + 1     # do Telegramu naozaj (bez tichých)

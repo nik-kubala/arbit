@@ -899,6 +899,33 @@ def run():
     assert len(_ms15([[ve("Bet365", "Team Spirit", "NAVI", 0)], [ve("TipsportCZ", "Team Spirit", "NAVI", 40)]])) == 1   # CS2: iný čas OK
     assert len(_ms15([[ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 0)],
                       [ve("Thunderpick", "Real Madrid", "Liverpool", 1)]])) == 2      # eSim bez hráčov != hráčsky zápas
+    # Rovnaký tip 2×: najprv s Bet365 ID (stabilný kľúč), potom bez neho (po reštarte) -> druhý raz NEposlať
+    import tempfile as _tf18, time as _t18
+    from . import main as _m18, config as _c18
+    class _S18:
+        def __init__(self): self.msgs = []
+        def send(self, text): self.msgs.append(text); return 1
+    _st18 = (datetime.now(timezone.utc) + timedelta(hours=30)).replace(microsecond=0)
+    def _ev18(ref):
+        e = Event("e18", "tennis", "L", "Barrientos N.", "Alcala M.", _st18)
+        e.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t18.time()))
+        e.add_quote("h2h", "away", Quote("Bet365", 3.75, updated=_t18.time(), ref=ref))
+        return e
+    class _P18:
+        name = "x"
+    _o18 = (_m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS)
+    _d18 = _P(_tf18.mkdtemp())
+    _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE = _d18 / "h.jsonl", _d18 / "s.json", _d18 / "st.json"
+    _c18.SILENT_BOOKS = ["pinnacle"]
+    try:
+        sent18, s18 = {}, _S18()
+        _P18.fetch = lambda self: [_ev18("FI123")]
+        _m18.scan_once([_P18()], s18, sent18)
+        _P18.fetch = lambda self: [_ev18(None)]
+        _m18.scan_once([_P18()], s18, sent18)
+        assert len(s18.msgs) == 1, len(s18.msgs)
+    finally:
+        _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS = _o18
     print("Všetky testy prešli ✅")
 
 
