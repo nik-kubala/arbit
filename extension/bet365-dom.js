@@ -111,7 +111,9 @@
     let route;
     try { route = new URL(url); } catch (_) { return null; }
     if (!['www.365365104.com','365365104.com','www.bet365.com','bet365.com'].includes(route.hostname)) return null;
-    const id = /^\/AC\/B13\/C\d+\/D8\/E(\d+)\/F8\/I0\/(?:[PH]\d+\/)*$/.exec(route.hash.slice(1));
+    let id = /^\/AC\/B13\/C\d+\/D8\/E(\d+)\/F8\/I0\/(?:[PH]\d+\/)*$/.exec(route.hash.slice(1)), sport = 'tennis';
+    // volejbal: #/AC/B91/C<súťaž>/D19/E<zápas>/F19/ – karta „Game Lines“: stĺpec popisov + stĺpec každého tímu, prvá bunka = víťaz
+    if (!id) { id = /^\/AC\/B91\/C\d+\/D19\/E(\d+)\/F19\/(?:[PH]\d+\/)*$/.exec(route.hash.slice(1)); sport = 'volleyball'; }
     if (!id) return null;
     const root = doc.querySelector('[role="main"]');
     if (!root || !doc.defaultView?.navigator.onLine) return null;
@@ -120,7 +122,25 @@
     const date = text(root.querySelector('.mrb-383c54')) || text(root.querySelector('.mrb-625d96 .mrb-0f39a5'));
     if (names.length !== 2 || !names.every(Boolean) || names[0] === names[1] || !date) return null;
     const markets = [];
-    for (const card of root.querySelectorAll('.rrb-48')) {
+    const push = prices => {
+      const outcomes = {home:prices[0], away:prices[1]}, signature = JSON.stringify(outcomes);
+      const cacheKey = ['T', id[1], names[0], names[1], date].join('|'), old = previous.get(cacheKey);
+      const observed = old?.signature === signature ? old.at : now;
+      previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
+      markets.push({key:'h2h', outcomes, observed_at:observed});
+    };
+    if (sport === 'volleyball') for (const card of root.querySelectorAll('.rrb-48')) {
+      if (card.querySelector('.pgu-0ab524')?.style?.height === '0px') continue;
+      const cols = [...card.querySelectorAll('.rgl-0230d9')].filter(c => [names[0], names[1]].includes(text(c.querySelector('.rgl-9de85c'))));
+      if (cols.length !== 2 || text(cols[0].querySelector('.rgl-9de85c')) !== names[0] || text(cols[1].querySelector('.rgl-9de85c')) !== names[1]) continue;
+      const firsts = cols.map(c => c.querySelector('.rgl-43895c'));
+      // víťaz = prvý riadok bez čiary (handicap a body majú pri kurze čiaru)
+      if (firsts.some(c => !c || c.querySelector('.rgl-5e581e') || c.matches?.('[aria-disabled="true"], [disabled]'))) break;
+      const prices = firsts.map(c => Number(text(c.querySelector('.rgl-4a5de5')) || NaN));
+      if (!prices.some(p => !Number.isFinite(p) || p <= 1 || p > 1000)) push(prices);
+      break;
+    }
+    else for (const card of root.querySelectorAll('.rrb-48')) {
       if (card.querySelector('.pgu-0ab524')?.style?.height === '0px') continue;
       const cells = [...card.querySelectorAll('.rgl-43895c')];
       if (cells.length !== 2) continue;
@@ -137,7 +157,7 @@
       break;                                                               // len prvá taká karta = víťaz zápasu
     }
     while (previous.size > 1200) previous.delete(previous.keys().next().value);
-    return {schema:'bet365-dom-v1', event_id:id[1], sport:'tennis', home:names[0], away:names[1], date_label:date, markets};
+    return {schema:'bet365-dom-v1', event_id:id[1], sport, home:names[0], away:names[1], date_label:date, markets};
   }
   // Zoznam zápasov (prehľad regiónu alebo ligy) – iba 1/X/2. ID zápasu v ňom nie je; server páruje podľa mien a času.
   function listId(url) {
@@ -146,6 +166,8 @@
     if (!['www.365365104.com','365365104.com','www.bet365.com','bet365.com'].includes(route.hostname)) return null;
     let m = /^\/AC\/B1\/C1\/D1002\/G40\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(hash);
     if (m) return 'J' + m[1];
+    m = /^\/AC\/B13\/C1\/D1002\/G83\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(hash);
+    if (m) return 'T' + m[1];          // tenis: prehľad okruhu, víťaz zápasu
     m = /^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G40\/$/.exec(hash);
     return m ? 'E' + m[1] : null;
   }
@@ -191,6 +213,7 @@
     // 10. 11. 2026: Bet365 má iné názvy tried podľa rozloženia stránky (úzke okno: riadok .rrc-a, bunka .rrc-7 namiesto
     // .rrc-5/.rrc-c) -> zoznam sa „nenačítal“. Keď staré triedy nič nenájdu, čítať podľa ŠTRUKTÚRY: stabilné sú len
     // tím (.ycl-e1bd80), čas (.ycl-324e57) a cena (.rgl-4a5de5).
+    const tennis = id[0] === 'T', nPrices = tennis ? 2 : 3;
     if (!rows.length && typeof root.querySelectorAll === 'function') {
       const TEAM = '.ycl-e1bd80', count = e => e.querySelectorAll(TEAM).length;
       const rowEls = [], seen = new Set();
@@ -204,7 +227,7 @@
         for (let a = r.parentElement; a && a !== root; a = a.parentElement) {
           if (info.has(a)) return info.get(a);
           const leaves = [...a.querySelectorAll('*')].filter(e => !e.children.length).map(text).filter(Boolean);
-          const i = leaves.findIndex((v, k) => v === '1' && (leaves[k + 1] || '').toUpperCase() === 'X' && leaves[k + 2] === '2');
+          const i = leaves.findIndex((v, k) => v === '1' && (tennis ? leaves[k + 1] === '2' : (leaves[k + 1] || '').toUpperCase() === 'X' && leaves[k + 2] === '2'));
           if (i < 0) { if (count(a) > 2 && leaves.length) { /* skupina s inými stĺpcami (iný trh) */ if (leaves.some(v => /^(?:over|under|viac|menej)/i.test(v))) { const bad = {ok:false}; info.set(a, bad); return bad; } } continue; }
           const head = i > 0 ? leaves[i - 1].slice(0, 120) : '';
           const g = {ok:true, g:info.size, league:id[0] === 'E' ? league : head, date:id[0] === 'E' ? head.slice(0, 40) : ''};
@@ -221,12 +244,12 @@
         const times = [...el.querySelectorAll('.ycl-324e57')].map(text);
         const spans = [...el.querySelectorAll('.rgl-4a5de5')];
         if (names.length !== 2 || !names.every(Boolean) || names[0] === names[1] || times.length !== 1
-            || !/^(?:[^\s\d]{2,4}\.? )?(?:[01]?\d|2[0-3]):[0-5]\d$/.test(times[0]) || spans.length !== 3
+            || !/^(?:[^\s\d]{2,4}\.? )?(?:[01]?\d|2[0-3]):[0-5]\d$/.test(times[0]) || spans.length !== nPrices
             || el.querySelector('[aria-disabled="true"], [disabled]')) continue;
         const prices = spans.map(c => Number(text(c) || NaN));
         if (prices.some(p => !Number.isFinite(p) || p <= 1 || p > 1000)) continue;
         const date = /^\D/.test(times[0]) ? '' : g.date;
-        const outcomes = {home:prices[0], draw:prices[1], away:prices[2]};
+        const outcomes = tennis ? {home:prices[0], away:prices[1]} : {home:prices[0], draw:prices[1], away:prices[2]};
         const signature = JSON.stringify(outcomes), cacheKey = ['L', id, names[0], names[1], date, times[0]].join('|');
         const old = previous.get(cacheKey);
         const observed = old?.signature === signature ? old.at : now;
@@ -235,7 +258,7 @@
       }
     }
     while (previous.size > 1200) previous.delete(previous.keys().next().value);
-    return {schema:'bet365-list-v1', sport:'soccer', list:id, rows, groups, closed};
+    return {schema:'bet365-list-v1', sport:tennis ? 'tennis' : 'soccer', list:id, rows, groups, closed};
   }
   function unavailablePage(text) {
     return /táto stránka už nie je k dispozícii|stávkovanie bolo ukončené alebo pozastavené/i.test(text || '');

@@ -216,3 +216,44 @@ console.log('OK Bet365 tik pozadia: zachytenie funguje aj pri pozastavenom inter
   assert.equal(readSoccer(doc(mk([win])),U,1000,new Map()),null,'futbalový čítač tenis nečíta');
   console.log('OK Bet365 tenis: víťaz zápasu z detailu, handicap/pozastavené/iná adresa odmietnuté.');
 }
+
+// Volejbal: karta „Game Lines“ – stĺpec popisov + stĺpec každého tímu; víťaz = prvá bunka bez čiary.
+{
+  const {readTennis}=sandbox.module.exports;
+  const U='https://www.365365104.com/#/AC/B91/C21181839/D19/E27206517/F19/';
+  const tx=s=>({textContent:s});
+  const cell=(price,line=null,off=false)=>({querySelector:s=>s==='.rgl-4a5de5'?tx(price):s==='.rgl-5e581e'?(line?tx(line):null):null,matches:()=>off});
+  const col=(head,cells)=>({querySelector:s=>s==='.rgl-9de85c'?(head?tx(head):null):s==='.rgl-43895c'?(cells[0]||null):null});
+  const card=cols=>({querySelector:()=>null,querySelectorAll:s=>s==='.rgl-0230d9'?cols:[]});
+  const mk=cards=>({querySelector:s=>s==='.mrb-713450'?tx('Hyundai Hillstate (W) vs GS Caltex (W)'):s==='.mrb-383c54'?tx('11 nov 11:00'):null,querySelectorAll:s=>s==='.rrb-48'?cards:[]});
+  const doc=r=>({querySelector:s=>s==='[role="main"]'?r:null,visibilityState:'hidden',defaultView:{navigator:{onLine:true}}});
+  const lines=card([col('',[]),col('Hyundai Hillstate (W)',[cell('1.66'),cell('1.83','-1.5')]),col('GS Caltex (W)',[cell('2.10'),cell('1.83','+1.5')])]);
+  const other=card([col('',[]),col('Over',[cell('1.83','180.5')]),col('Under',[cell('1.83','180.5')])]);
+  const V=readTennis(doc(mk([other,lines])),U,1000,new Map());
+  assert.equal(JSON.stringify(V),JSON.stringify({schema:'bet365-dom-v1',event_id:'27206517',sport:'volleyball',home:'Hyundai Hillstate (W)',away:'GS Caltex (W)',date_label:'11 nov 11:00',markets:[{key:'h2h',outcomes:{home:1.66,away:2.1},observed_at:1000}]}));
+  const noWin=card([col('',[]),col('Hyundai Hillstate (W)',[cell('1.83','-1.5')]),col('GS Caltex (W)',[cell('1.83','+1.5')])]);
+  assert.equal(readTennis(doc(mk([noWin])),U,1000,new Map()).markets.length,0,'prvý riadok s čiarou nie je víťaz');
+  const off=card([col('',[]),col('Hyundai Hillstate (W)',[cell('1.66',null,true)]),col('GS Caltex (W)',[cell('2.10')])]);
+  assert.equal(readTennis(doc(mk([off])),U,1000,new Map()).markets.length,0,'pozastavený kurz sa nečíta');
+  const swap=card([col('',[]),col('GS Caltex (W)',[cell('2.10')]),col('Hyundai Hillstate (W)',[cell('1.66')])]);
+  assert.equal(readTennis(doc(mk([swap])),U,1000,new Map()).markets.length,0,'stĺpce v inom poradí než nadpis sa nečítajú');
+  console.log('OK Bet365 volejbal: víťaz zápasu z karty Game Lines; čiara, pozastavené a iné stĺpce odmietnuté.');
+}
+{
+  // Tenisový zoznam okruhu: adresa -> T<číslo>; čítanie podľa štruktúry overené naživo 10. 11. 2026 (ITF muži: 175 riadkov).
+  const {listId,readList}=sandbox.module.exports;
+  const T='https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/Q1/F%5E24/';
+  assert.equal(listId(T),'T101');assert.equal(listId(T.replace('G83','G84')),null);assert.equal(listId(T.replace('B13','B1')),null);
+  // malý strom: skupina s hlavičkou (turnaj, 1, 2) a dvoma riadkami; jeden LIVE bez času
+  const mkEl=(cls,txt,kids=[])=>{const e={cls,textContent:txt||kids.map(k=>k.textContent).join(''),children:kids,parentElement:null,
+    querySelectorAll(sel){const out=[];const want=sel==='*'?null:sel.split(',').map(x=>x.trim().replace(/^\./,''));(function walk(n){for(const k of n.children){if(!want||want.includes(k.cls))out.push(k);walk(k);}})(e);return out;},
+    querySelector(sel){if(/aria-disabled/.test(sel))return null;return e.querySelectorAll(sel)[0]||null;}};for(const k of kids)k.parentElement=e;return e;};
+  const rw=(time,a,b,p1,p2)=>mkEl('row','',[mkEl('fx','',[...(time?[mkEl('ycl-324e57',time)]:[]),mkEl('ycl-e1bd80',a),mkEl('ycl-e1bd80',b)]),mkEl('c','',[mkEl('rgl-4a5de5',p1)]),mkEl('c','',[mkEl('rgl-4a5de5',p2)])]);
+  const grp=mkEl('rrc-b9d','',[mkEl('hd','',[mkEl('nm','M15 Kuala Lumpur - 1. kolo'),mkEl('l','1'),mkEl('l','2')]),mkEl('bd','',[rw('02:00','Yua Taka','Grigoriy Lomakin','1.61','2.20'),rw('','Live A','Live B','1.50','2.40'),rw('03:30','A One','B Two','1.01','15.00')])]);
+  const root=mkEl('main','',[mkEl('wrap','',[grp])]);
+  const tdoc={querySelector:s=>s==='[role="main"]'?root:null,visibilityState:'hidden',defaultView:{navigator:{onLine:true}}};
+  const L=readList(tdoc,T,5000,new Map());
+  assert.equal(L.sport,'tennis');assert.equal(L.list,'T101');assert.equal(L.rows.length,2,'LIVE riadok bez času sa vynechá');
+  assert.equal(JSON.stringify(L.rows[0]),JSON.stringify({g:0,league:'M15 Kuala Lumpur - 1. kolo',home:'Yua Taka',away:'Grigoriy Lomakin',date_label:'',time_label:'02:00',outcomes:{home:1.61,away:2.2},observed_at:5000}));
+  console.log('OK Bet365 tenis: zoznam okruhu – víťaz zápasu, liga z hlavičky, LIVE vynechaný.');
+}

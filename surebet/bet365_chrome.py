@@ -34,16 +34,36 @@ def route_id(url):
         return None
 
 
-def tennis_route(url):
-    """(číslo súťaže, ID zápasu) z adresy tenisového detailu #/AC/B13/C<súťaž>/D8/E<zápas>/F8/I0/…, inak None."""
+_WINNER_ROUTES = (("tennis", re.compile(r"/AC/B13/C(\d{1,12})/D8/E(\d{1,12})/F8/I0/(?:[PH]\d+/)*")),
+                  ("volleyball", re.compile(r"/AC/B91/C(\d{1,12})/D19/E(\d{1,12})/F19/(?:[PH]\d+/)*")))
+
+
+def _winner_route(url):
     try:
         p = urlsplit(url)
         if p.scheme != "https" or p.hostname not in HOSTS or p.port not in (None, 443):
             return None
-        m = re.fullmatch(r"/AC/B13/C(\d{1,12})/D8/E(\d{1,12})/F8/I0/(?:[PH]\d+/)*", unquote(p.fragment))
-        return (m.group(1), m.group(2)) if m else None
+        frag = unquote(p.fragment)
     except (TypeError, ValueError):
         return None
+    for sport, rx in _WINNER_ROUTES:
+        m = rx.fullmatch(frag)
+        if m:
+            return sport, m.group(1), m.group(2)
+    return None
+
+
+def tennis_route(url):
+    """(číslo súťaže, ID zápasu) z adresy detailu so stávkou na víťaza (2 výsledky): tenis #/AC/B13/C…/D8/E…/F8/I0/,
+    volejbal #/AC/B91/C…/D19/E…/F19/ (10. 11. 2026: Hyundai – GS Caltex, PulseScore 1.80, stránka 1.66). Inak None."""
+    hit = _winner_route(url)
+    return (hit[1], hit[2]) if hit else None
+
+
+def route_sport(url):
+    """Šport detailu so stávkou na víťaza ('tennis' / 'volleyball') alebo None."""
+    hit = _winner_route(url)
+    return hit[0] if hit else None
 
 
 def unavailable_marker(data, url):
@@ -64,9 +84,9 @@ def stamp(value, now):
 
 def validate(data, url, now):
     """Whitelist payloadu; surové HTML, cookies ani ľubovoľné polia sa neukladajú."""
-    tennis = tennis_route(url)
+    tennis = tennis_route(url)                 # detail so stávkou na víťaza (tenis, volejbal): len h2h, 2 výsledky
     event_id = tennis[1] if tennis else route_id(url)
-    sport = "tennis" if tennis else "soccer"
+    sport = route_sport(url) or "soccer"
     if not isinstance(data, dict) or data.get("schema") != "bet365-dom-v1" \
             or data.get("event_id") != event_id or not event_id:
         return None
@@ -85,10 +105,10 @@ def validate(data, url, now):
         key = row.get("key")
         if not isinstance(key, str):
             continue
-        if sport == "tennis" and key != "h2h":
+        if tennis and key != "h2h":
             continue
         if key == "h2h":
-            needed = {"home", "away"} if sport == "tennis" else {"home", "draw", "away"}
+            needed = {"home", "away"} if tennis else {"home", "draw", "away"}
         elif key.startswith("ah_"):
             m = re.fullmatch(r"ah_([+-]\d+\.5)", key)
             if not m or ah_key(m.group(1)) != key:
@@ -137,7 +157,11 @@ def list_parts(url):
     if m:
         return "J" + m.group(1), m.group(2)
     m = re.fullmatch(r"/AC/B1/C1/D1002/E(\d{1,12})/G40/", frag)
-    return ("E" + m.group(1), "") if m else None
+    if m:
+        return "E" + m.group(1), ""
+    # tenis: prehľad okruhu (ATP, WTA, Challenger, ITF…) „Vyhrá zápas“ na najbližších 24 h – 10. 11. 2026
+    m = re.fullmatch(r"/AC/B13/C1/D1002/G83/J(\d{1,4})/(?:I\d{1,3}/)?Q1/F\^(\d{1,5})/", frag)
+    return ("T" + m.group(1), m.group(2)) if m else None
 
 
 def list_id(url):
@@ -146,6 +170,8 @@ def list_id(url):
 
 
 def list_fragment(lid, period=""):
+    if lid[0] == "T":
+        return f"/AC/B13/C1/D1002/G83/J{lid[1:]}/Q1/F^{period or 24}/"
     return f"/AC/B1/C1/D1002/E{lid[1:]}/G40/" if lid[0] == "E" else f"/AC/B1/C1/D1002/G40/J{lid[1:]}/Q1/F^{period or 2002}/"
 
 
@@ -153,8 +179,9 @@ def validate_list(data, url, now):
     """Whitelist zoznamu: iba mená, liga, čas a tri ceny 1/X/2. Nič iné sa neukladá."""
     lid = list_id(url)
     if not lid or not isinstance(data, dict) or data.get("schema") != "bet365-list-v1" \
-            or data.get("sport") != "soccer" or data.get("list") != lid:
+            or data.get("sport") != ("tennis" if lid[0] == "T" else "soccer") or data.get("list") != lid:
         return None
+    sides = ("home", "away") if lid[0] == "T" else ("home", "draw", "away")
     rows = data.get("rows")
     if not isinstance(rows, list) or len(rows) > 400:
         return None
@@ -172,15 +199,15 @@ def validate_list(data, url, now):
                 or len(date) > 40 or not _TIME.fullmatch(label.strip()):
             continue
         prices, ts = row.get("outcomes"), stamp(row.get("observed_at"), now)
-        if not ts or now - ts > 900 or not isinstance(prices, dict) or set(prices) != {"home", "draw", "away"}:
+        if not ts or now - ts > 900 or not isinstance(prices, dict) or set(prices) != set(sides):
             continue
         if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or not 1 < v <= 1000
                for v in prices.values()):
             continue
         out.append(dict(g=group, league=league.strip(), home=home, away=away, date_label=date.strip(),
-                        time_label=label.strip(), outcomes={k: float(prices[k]) for k in ("home", "draw", "away")},
+                        time_label=label.strip(), outcomes={k: float(prices[k]) for k in sides},
                         observed_at=min(ts, now)))
-    return dict(schema="bet365-list-v1", sport="soccer", list=lid, rows=out)
+    return dict(schema="bet365-list-v1", sport="tennis" if lid[0] == "T" else "soccer", list=lid, rows=out)
 
 
 def list_starts(rows, captured):
@@ -251,10 +278,10 @@ def list_events(now=None, max_age=None):
                 continue
             key = row["home"].casefold(), row["away"].casefold(), start
             if key not in best or seen > best[key][0]:
-                best[key] = seen, row, start, url
+                best[key] = seen, row, start, url, data["sport"]
     events = []
-    for seen, row, start, url in best.values():
-        ev = Event(f"b365l:{row['home']}|{row['away']}|{int(start.timestamp())}", "soccer", row["league"],
+    for seen, row, start, url, sport in best.values():
+        ev = Event(f"b365l:{row['home']}|{row['away']}|{int(start.timestamp())}", sport, row["league"],
                    row["home"], row["away"], start)
         for side, price in row["outcomes"].items():
             ev.add_quote("h2h", side, Quote("Bet365", price, url, seen, origin="chrome", where=LIST_WHERE))
@@ -271,7 +298,7 @@ def prefer_lists(events, now=None):
     used = dropped = 0
     for ev in events:
         outs = ev.markets.get("h2h")
-        if not outs or ev.sport != "soccer":
+        if not outs or ev.sport not in ("soccer", "tennis"):
             continue
         b365 = [q for rows in outs.values() for q in rows if q.bookmaker == "Bet365"]
         lst = [q for q in b365 if q.where == LIST_WHERE]
@@ -459,7 +486,7 @@ def request_verify(event_id, home, away, start, markets, now=None, sport="soccer
     cur = pending_verify(now)
     cur[str(event_id)] = {"at": now, "home": str(home)[:160], "away": str(away)[:160], "start": float(start),
                           "markets": sorted({str(m) for m in markets})[:6],
-                          "sport": "tennis" if sport == "tennis" else "soccer", "comp": str(comp)[:12]}
+                          "sport": sport if sport in ("tennis", "volleyball") else "soccer", "comp": str(comp)[:12]}
     ext.ROOT.mkdir(exist_ok=True)
     tmp = ext.ROOT / ".b365verify.tmp"
     tmp.write_text(json.dumps(cur), encoding="utf-8")
