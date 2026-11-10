@@ -522,9 +522,9 @@ def run():
         def __init__(self): self.msgs = []
         def send(self, text): self.msgs.append(text); return 1
     _t4 = datetime.now(timezone.utc) + timedelta(hours=5)
-    lo = Event("lo", "soccer", "L", "Low FC", "Two Pct", _t4)       # 1/2.04 + 1/2.04 -> +2 %
+    lo = Event("lo", "tennis", "L", "Low FC", "Two Pct", _t4)       # 1/2.04 + 1/2.04 -> +2 %
     lo.add_quote("h2h", "home", Quote("Bet365", 2.04)); lo.add_quote("h2h", "away", Quote("TipsportCZ", 2.04))
-    hi = Event("hi", "soccer", "L", "High FC", "Four Pct", _t4)      # 2.08 + 2.08 -> +4 %
+    hi = Event("hi", "tennis", "L", "High FC", "Four Pct", _t4)      # 2.08 + 2.08 -> +4 %
     hi.add_quote("h2h", "home", Quote("Bet365", 2.08)); hi.add_quote("h2h", "away", Quote("TipsportCZ", 2.08))
     class _P4:
         name = "x"
@@ -548,7 +548,7 @@ def run():
     _t2 = datetime.now(timezone.utc) + timedelta(hours=3)
     evs = []
     for i in range(2):
-        q = Event(f"q{i}", "soccer", "L", f"Tim{i}", f"Hostia{i}", _t2)
+        q = Event(f"q{i}", "tennis", "L", f"Tim{i}", f"Hostia{i}", _t2)
         q.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 2.2)); q.add_quote("h2h", "away", Quote("FortunaSK", 2.2))
         evs.append(q)
     class _P2:
@@ -594,7 +594,7 @@ def run():
         def edit(self, mid, text): return False
         def send(self, text): self.sent.append(text); return 99
     _te = datetime.now(timezone.utc) + timedelta(hours=2)
-    eu = Event("eu", "soccer", "L", "Edit", "Fail", _te)
+    eu = Event("eu", "tennis", "L", "Edit", "Fail", _te)
     eu.add_quote("h2h", "home", Quote("Bet365", 2.2)); eu.add_quote("h2h", "away", Quote("TipsportCZ", 2.2))
     _old = (_mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE, _mm.TRACKER.path if hasattr(_mm.TRACKER, "path") else None)
     _d = _P(_tf.mkdtemp())
@@ -605,7 +605,7 @@ def run():
         name = "x"
         def fetch(self): return [eu]
     sb0 = find_surebets([eu], 100, 0, 30)[0]
-    k = _mm._stable_ekey(eu) or f"soccer|Edit|Fail|{_te.isoformat()}"
+    k = _mm._stable_ekey(eu) or f"tennis|Edit|Fail|{_te.isoformat()}"
     import time as _tt
     from . import config as _cfg
     sent = {k: {"profit": sb0.profit_pct - (_cfg.RESEND_DELTA + _cfg.RESEND_BIG) / 2, "at": _tt.time(), "first_at": _tt.time(), "mid": 5,
@@ -636,11 +636,11 @@ def run():
         def __init__(self): self.msgs = []
         def send(self, text): self.msgs.append(text); return 1
     _t3 = datetime.now(timezone.utc) + timedelta(hours=4)
-    ce = Event("ce", "soccer", "L", "Krypto FC", "Coin United", _t3)
+    ce = Event("ce", "tennis", "L", "Krypto FC", "Coin United", _t3)
     ce.add_quote("totals_2.5", "over", Quote("Stake", 2.15, updated=_tl.time()))
     ce.add_quote("totals_2.5", "under", Quote("Melbet", 2.05, updated=_tl.time()))
     ce.add_quote("totals_2.5", "under", Quote("Bet365", 1.80, updated=_tl.time()))
-    me = Event("me", "soccer", "L", "Main FC", "Classic United", _t3)
+    me = Event("me", "tennis", "L", "Main FC", "Classic United", _t3)
     me.add_quote("h2h", "home", Quote("Bet365", 2.15, updated=_tl.time()))
     me.add_quote("h2h", "away", Quote("TipsportCZ", 2.05))
     me.add_quote("h2h", "away", Quote("Thunderpick", 2.40, updated=_tl.time()))   # krypto nesmie zakryť Tipsport
@@ -675,7 +675,7 @@ def run():
     class _S5:
         def __init__(self): self.msgs = []
         def send(self, text): self.msgs.append(text); return 1
-    c2 = Event("c2", "soccer", "L", "Two FC", "Pct Coin", datetime.now(timezone.utc) + timedelta(hours=6))
+    c2 = Event("c2", "tennis", "L", "Two FC", "Pct Coin", datetime.now(timezone.utc) + timedelta(hours=6))
     c2.add_quote("h2h", "home", Quote("Stake", 2.04)); c2.add_quote("h2h", "away", Quote("Melbet", 2.04))
     _o5 = (_c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT, _m5.HISTORY_FILE)
     _c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT = ["stake", "melbet"], ["stake", "melbet"], 1.0, 3.0
@@ -693,7 +693,7 @@ def run():
     import tempfile as _tf6
     from .crypto_backtest import Observer, find_all, load as _cl, summary as _cs, report as _cr
     _t6 = datetime.now(timezone.utc) + timedelta(hours=3)
-    k6 = Event("k6", "soccer", "L", "Coin A", "Coin B", _t6)
+    k6 = Event("k6", "tennis", "L", "Coin A", "Coin B", _t6)
     k6.add_quote("totals_2.5", "over", Quote("Stake", 2.20)); k6.add_quote("totals_2.5", "over", Quote("Melbet", 2.15))
     k6.add_quote("totals_2.5", "under", Quote("BC.Game", 2.05)); k6.add_quote("totals_2.5", "under", Quote("Thunderpick", 1.80))
     k6.add_quote("totals_2.5", "under", Quote("Bet365", 2.60))             # nie krypto – ignorovať
@@ -797,7 +797,7 @@ def run():
         _os9.chdir(_cwd9)
     # Bez horného stropu: 40 % surebet sa nájde (predtým MAX_PROFIT 30 % ho zahodil)
     from . import config as _c10
-    big = Event("big", "soccer", "L", "Big FC", "Forty Pct", datetime.now(timezone.utc) + timedelta(hours=2))
+    big = Event("big", "tennis", "L", "Big FC", "Forty Pct", datetime.now(timezone.utc) + timedelta(hours=2))
     big.add_quote("h2h", "home", Quote("Bet365", 2.8)); big.add_quote("h2h", "away", Quote("TipsportCZ", 2.8))
     assert find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct == 40.0 and _c10.MAX_PROFIT == float("inf")
     import json as _j10
