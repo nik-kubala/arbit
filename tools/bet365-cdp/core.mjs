@@ -143,7 +143,10 @@ export async function visit(job, d) {
     if (r.blocked) return {status: 'blocked'};
     const onRoute = isList ? listKey(r.href) === job.target : matchesRoute(r.href, url);
     if (!onRoute) {      // stránka (ešte) nie je na našej adrese – nič z nej nečítať
-      if (age >= 10) return {status: 'fail', reason: 'karta ukazuje inú adresu'};
+      if (age >= 10) {      // do správy aj skutočná adresa (len časť za #), aby sa dalo zistiť, v čom sa líši od očakávanej
+        let seen = ''; try { seen = decodeURIComponent(new URL(r.href).hash).slice(0, 80); } catch (_) {}
+        return {status: 'fail', reason: 'karta ukazuje inú adresu (' + seen + ' namiesto ' + (isList ? job.target : url.split('#')[1]) + ')'};
+      }
       continue;
     }
     prev = r.prev || []; lastHref = r.href;
