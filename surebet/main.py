@@ -1243,8 +1243,9 @@ def _ext_wanted(events: list) -> None:
         Path("ingest").mkdir(exist_ok=True)
         tmp = Path("ingest/wanted.json.tmp")
         from .hybrid import plan
-        from .bet365_crawl import plan as bet365_plan
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness)}), encoding="utf-8")
+        from .bet365_crawl import plan as bet365_plan, update_known
+        known = update_known(events, time.time()) if config.BET365_CHROME_HYBRID else None
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known)}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")

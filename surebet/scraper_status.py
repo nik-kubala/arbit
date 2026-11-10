@@ -127,6 +127,8 @@ def report(now=None, state_path=Path('state.json')):
                             status='blocked' if info.get('blocked') else 'missing' if not last else 'fresh' if now-last <= 120 else 'stale',
                             sample=sample))
     state = _read(state_path)
+    b365plan = (_read(ext.ROOT / 'wanted.json').get('bet365') or {})
+    b365plan = dict(total=b365plan.get('total'), diag=b365plan.get('diag')) if isinstance(b365plan, dict) else {}
     return dict(now=now, extension=hb, heartbeat_age=age, connected=age is not None and age <= 30,
                 probe=p, sources=sources, scanner_updated=state.get('updated'),
-                bet365=state.get('bet365_chrome', {}))
+                bet365=state.get('bet365_chrome', {}), bet365_plan=b365plan)

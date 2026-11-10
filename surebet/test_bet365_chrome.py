@@ -208,6 +208,31 @@ class CrawlTests(unittest.TestCase):
             if variant=='past':e.start=datetime.fromtimestamp(NOW-1,timezone.utc)
             self.assertEqual(plan([e],NOW,True)['targets'],[],variant)
 
+    def test_known_ids_make_targets_when_ps_is_missing(self):
+        from . import bet365_crawl as bk
+        e=event(10); e.start=datetime.fromtimestamp(NOW+3600,timezone.utc)
+        with tempfile.TemporaryDirectory() as d:
+            path=str(Path(d)/'known.json'); bk._KNOWN['data']=None; bk._KNOWN['saved']=0.0
+            known=bk.update_known([e],NOW,path)
+            self.assertEqual(list(known),[FIXTURE['data']['event_id']])
+            self.assertTrue(Path(path).exists())
+            bk._KNOWN['data']=None
+            self.assertEqual(list(bk.load_known(path)),[FIXTURE['data']['event_id']])
+            # PS Bet365 v zápase už nie je, ale rival áno -> cieľ zo zapamätaného ID, vyššia priorita
+            rival=Event('x','soccer','Georgia',e.home,e.away,e.start)
+            rival.add_quote('h2h','home',Quote('FortunaSK',2.0))
+            p=bk.plan([rival],NOW,True,known=bk.load_known(path))
+            self.assertEqual(len(p['targets']),1); self.assertEqual(p['targets'][0]['source'],'known')
+            self.assertEqual(p['targets'][0]['priority'],1); self.assertEqual(p['diag']['from_known'],1)
+            self.assertTrue(p['targets'][0]['home_key'])
+            # keď PS zápas dodáva čerstvo, zo zapamätaných sa nič nepridá
+            fresh=event(10); fresh.start=e.start
+            self.assertEqual(bk.plan([fresh],NOW,True,known=known)['targets'],[])
+            # minulý zápas sa nepridá
+            known[FIXTURE['data']['event_id']]['start']=NOW-5
+            self.assertEqual(bk.plan([rival],NOW,True,known=known)['targets'],[])
+            bk._KNOWN['data']=None
+
     def test_main_and_asian_snapshots_combine_but_empty_section_invalidates(self):
         main=cap();main['data']['markets']=main['data']['markets'][:1]
         asian=deepcopy(main);asian['url']=asian['url'].replace('/I1/','/I3/')
