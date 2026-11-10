@@ -37,10 +37,10 @@ class RegionalTest(unittest.TestCase):
     def test_config(self):
         c = self.config
         self.assertEqual(c.MARKET_FETCH, ["bwin", "eurobet-it", "sisal"])
-        self.assertEqual(c.MARKET_DEFS["eu"]["names"], {"TipsportCZ", "bwin"})   # tipsport = existujúci zdroj
+        self.assertEqual(self.regional.market_names("eu"), {"TipsportCZ", "Bwin"})   # tipsport = existujúci zdroj
 
     def test_main_scan_without_market_books(self):
-        ev = _event({"sisal": (3.2, 3.4, 2.4), "TipsportCZ": (2.1, 3.3, 3.5)})
+        ev = _event({"Sisal": (3.2, 3.4, 2.4), "TipsportCZ": (2.1, 3.3, 3.5)})
         out = self.regional.strip_market_only([ev])
         books = {q.bookmaker for o in out[0].markets["h2h"].values() for q in o}
         self.assertEqual(books, {"TipsportCZ"})
@@ -48,12 +48,12 @@ class RegionalTest(unittest.TestCase):
 
     def test_only_within_market(self):
         # surebet existuje len medzi sisal (IT) a bwin (EU) -> žiadny trh ho nesmie poslať
-        ev = _event({"sisal": (3.4, 3.0, 1.9), "bwin": (1.8, 3.0, 5.5), "eurobet-it": (1.9, 3.0, 2.0)})
+        ev = _event({"Sisal": (3.4, 3.0, 1.9), "Bwin": (1.8, 3.0, 5.5), "Eurobet (IT)": (1.9, 3.0, 2.0)})
         sent, msgs = {}, []
         with mock.patch("surebet.notifier.TelegramNotifier.send", lambda self, t, **k: msgs.append(t) or 1):
             self.assertEqual(self.regional.scan([ev], None, sent, threading.Lock()), 0)
         # surebet vnútri IT: sisal domáci 3.4, eurobet remíza 4.2 a hostia 3.4
-        ev = _event({"sisal": (3.4, 3.0, 1.9), "eurobet-it": (1.9, 4.2, 3.4)})
+        ev = _event({"Sisal": (3.4, 3.0, 1.9), "Eurobet (IT)": (1.9, 4.2, 3.4)})
         with mock.patch("surebet.notifier.TelegramNotifier.send", lambda self, t, **k: msgs.append(t) or 1):
             self.assertEqual(self.regional.scan([ev], None, sent, threading.Lock()), 1)
             self.assertEqual(self.regional.scan([ev], None, sent, threading.Lock()), 0)   # druhý raz už nie

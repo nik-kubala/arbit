@@ -175,6 +175,15 @@ SILENT_BOOKS += [n for n in CRYPTO_NAMES if n not in SILENT_BOOKS]
 MARKET_LABELS = {"uk": "UK & Ireland", "us": "US Sportsbooks", "au": "Australia & New Zealand", "de": "Germany & Austria",
                  "eu": "Continental Europe", "fr": "France", "it": "Italy"}
 # slugy, ktoré scanner už zbiera inými zdrojmi (nesťahujú sa znova) -> názov stávkovky v scanneri
+MARKET_DEFAULT_BOOKS = {     # slugy PulseScore overené 10. 11. 2026 (dokumentácia /api/<slug>/doc-json)
+    "uk": "bet365,willhill,ladbrokes,paddypower,betfred,skybet,betfair-sb,betmgm-couk,10bet,betway,starsports,netbet,"
+          "unibet-uk,fitzdares-uk,888sport-uk,boylesports-uk",
+    "us": "draftkings,fanduel,betmgm,betrivers,hardrock,betparx,borgata",
+    "au": "unibetau,sportsbet-com-au,betright,tab,ladbrokes-au,betdeluxe-au,betr-au",
+    "de": "betano-de,admiralbet-de,neobet,merkur,betathome,bwin-de,winamax-de,interwetten-de,tipwin-de",
+    "eu": "bwin,betmgm-nl,tipsport,chance,mozzart,winamax-es,betano-cz,fortuna-sk,doxxbet-sk",
+    "fr": "betclic,unibet-fr,winamax,pmu",
+    "it": "sisal,eplay24-it,eurobet-it,betpoint-it,planetwin365-it"}
 MARKET_EXISTING = {"bet365": "Bet365", "tipsport": "TipsportCZ", "fortuna-sk": "FortunaSK", "doxxbet-sk": "DOXXbet"}
 MARKETS = [m.lower() for m in _list("MARKETS")]
 MARKET_SEND = os.getenv("MARKET_SEND", "0") == "1"                  # 0 = len zápis do market_tips.jsonl
@@ -186,10 +195,10 @@ MARKET_SPORTS = _list("MARKET_SPORTS", "soccer,tennis")
 MARKET_SPORT_KEYS = {x.replace("-", "") for x in MARKET_SPORTS}
 MARKET_DEFS: dict = {}
 for _m in MARKETS:
-    _slugs = [b.lower() for b in _list(f"MARKET_{_m.upper()}_BOOKS")]
+    _slugs = [b.lower() for b in _list(f"MARKET_{_m.upper()}_BOOKS", MARKET_DEFAULT_BOOKS.get(_m, ""))]
     if len(_slugs) >= 2:
         MARKET_DEFS[_m] = {"name": os.getenv(f"MARKET_{_m.upper()}_NAME", "") or MARKET_LABELS.get(_m, _m.upper()),
-                           "slugs": _slugs, "names": {MARKET_EXISTING.get(b, b) for b in _slugs},
+                           "slugs": _slugs,
                            "token": os.getenv(f"MARKET_{_m.upper()}_TOKEN", ""),
                            "chat": os.getenv(f"MARKET_{_m.upper()}_CHAT_ID", "")}
 
@@ -288,4 +297,3 @@ BET365_CHROME_STANDALONE = os.getenv("BET365_CHROME_STANDALONE", "1") == "1"
 # stávkovky trhov, ktoré treba stiahnuť z PulseScore navyše, a tie, čo nepatria do hlavného skenu
 MARKET_FETCH = sorted({b for m in MARKET_DEFS.values() for b in m["slugs"]
                        if b not in MARKET_EXISTING and b not in PULSESCORE_BOOKS and b not in CRYPTO_BOOKS})
-MARKET_ONLY_NAMES = set(MARKET_FETCH)       # názov zdroja = slug (PulseScoreBook bez záznamu v BOOK_NAMES)
