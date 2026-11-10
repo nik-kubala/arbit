@@ -37,20 +37,25 @@ html{scroll-behavior:smooth}
 </svg>
 <div style="line-height:1.05"><div style="font-family:'Syne',sans-serif;font-weight:600;font-size:25px;letter-spacing:.14em;color:#eef8f1">FOUR TWENTIES</div><div style="color:#2fe07a;font-size:11px;letter-spacing:.5em;font-weight:400;margin-top:4px">ARBITRAGE</div></div>
 </div>
-<div style="display:flex;flex-wrap:wrap;gap:16px 28px;align-items:center;font-size:13px;letter-spacing:.16em;text-transform:uppercase;font-weight:400">
+<div style="display:flex;flex-wrap:wrap;gap:14px 20px;align-items:center;font-size:13px;letter-spacing:.1em;text-transform:uppercase;font-weight:400">
 <a href="#how" style="color:#a9bcb0;text-decoration:none">{{t.nav1}}</a>
 <a href="#features" style="color:#a9bcb0;text-decoration:none">{{t.nav2}}</a>
 <a href="#pricing" style="color:#a9bcb0;text-decoration:none">{{t.nav3}}</a>
 <a href="#faq" style="color:#a9bcb0;text-decoration:none">{{t.nav4}}</a>
+<div style="position:relative">
+<button type="button" data-lang-toggle aria-haspopup="listbox" aria-expanded="{{open}}" aria-label="Language" style="cursor:pointer;display:flex;align-items:center;gap:10px;background:transparent;color:#cfe0d5;border:1px solid #2a5239;padding:10px 14px;min-height:44px;font-size:13px;letter-spacing:.12em;font-weight:500;text-transform:uppercase">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2fe07a" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 3 2.8 15 0 18M12 3c-2.8 3-2.8 15 0 18"/></svg>
+<span>{{cur.label}}</span>
+<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#2fe07a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+</button>
+<div id="langmenu" role="listbox" aria-label="Language" style="display:{{menuDisplay}};position:absolute;left:0;top:calc(100% + 8px);min-width:210px;background:#0a110d;border:1px solid #2a5239;z-index:30;box-shadow:0 18px 40px rgba(0,0,0,.6)">
+<sc-for list="{{langs}}" as="l" hint-placeholder-count="4">
+<button type="button" role="option" data-lang="{{ l.code }}" aria-selected="{{ l.on }}" style="{{ l.style }}"><span>{{l.label}}</span><span style="color:#2fe07a">{{l.mark}}</span></button>
+</sc-for>
+</div>
+</div>
 <a href="#contact" style="border:1px solid #2fe07a;color:#2fe07a;text-decoration:none;padding:11px 22px">{{t.navCta}}</a>
 </div>
-</div>
-<!-- LANGUAGE / MARKET SWITCH -->
-<div style="max-width:1120px;margin:0 auto;padding:0 24px 18px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px">
-<span style="font-size:11px;letter-spacing:.3em;color:#7f9387;margin-right:4px">{{t.marketLabel}}</span>
-<sc-for list="{{langs}}" as="l" hint-placeholder-count="4">
-<button type="button" data-lang="{{ l.code }}" aria-pressed="{{ l.on }}" style="{{ l.style }}">{{l.label}}</button>
-</sc-for>
 </div>
 </div>
 
@@ -375,6 +380,7 @@ function pickLang() {
   return T[n] ? n : (n === 'cz' ? 'cs' : 'en');
 }
 var lang = pickLang();
+var menuOpen = false;
 function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function get(p, ctx) { return p.trim().split('.').reduce(function (o, k) { return o == null ? undefined : o[k]; }, ctx); }
 function expand(str, ctx) {
@@ -388,21 +394,31 @@ function render() {
   var t = T[lang];
   var langs = LANGS.map(function (l) {
     var on = l.code === lang;
-    return { code: l.code, label: l.label, on: on, style: on
-      ? 'cursor:pointer;background:#2fe07a;color:#03140a;border:1px solid #2fe07a;padding:9px 16px;font-size:13px;letter-spacing:.1em;font-weight:500;min-height:44px'
-      : 'cursor:pointer;background:transparent;color:#cfe0d5;border:1px solid #2a5239;padding:9px 16px;font-size:13px;letter-spacing:.1em;font-weight:400;min-height:44px' };
+    return { code: l.code, label: l.label, on: on, mark: on ? '\u2713' : '',
+      style: 'cursor:pointer;display:flex;justify-content:space-between;align-items:center;width:100%;text-align:left;background:' + (on ? '#0f2418' : 'transparent') + ';color:' + (on ? '#eef8f1' : '#cfe0d5') + ';border:0;border-bottom:1px solid #17261d;padding:12px 16px;min-height:44px;font-size:15px;font-weight:' + (on ? '600' : '400') };
   });
   var markets = MARKETS.map(function (m) { return { name: m.name, count: m.books.length + ' ' + t.mkCount, books: m.books.join(' \u00b7 '), link: m.channel }; });
   document.documentElement.lang = lang;
-  document.getElementById('app').innerHTML = expand(tpl, { t: t, langs: langs, markets: markets });
+  document.getElementById('app').innerHTML = expand(tpl, { t: t, langs: langs, markets: markets, cur: LANGS.filter(function (l) { return l.code === lang; })[0], open: menuOpen ? 'true' : 'false', menuDisplay: menuOpen ? 'block' : 'none' });
 }
 document.addEventListener('click', function (e) {
-  var b = e.target.closest ? e.target.closest('[data-lang]') : null;
-  if (!b) return;
-  lang = b.getAttribute('data-lang');
-  try { localStorage.setItem(KEY, lang); } catch (err) {}
-  render();
+  var t = e.target.closest ? e.target : null;
+  var opt = t && t.closest('[data-lang]');
+  var tog = t && t.closest('[data-lang-toggle]');
+  if (opt) {
+    lang = opt.getAttribute('data-lang');
+    try { localStorage.setItem(KEY, lang); } catch (err) {}
+    menuOpen = false; render(); return;
+  }
+  if (tog) {
+    menuOpen = !menuOpen; render();
+    var m = document.getElementById('langmenu');
+    if (menuOpen && m) { var r = m.getBoundingClientRect(); if (r.right > window.innerWidth - 8) { m.style.left = 'auto'; m.style.right = '0'; } }
+    return;
+  }
+  if (menuOpen) { menuOpen = false; render(); }
 });
+document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && menuOpen) { menuOpen = false; render(); } });
 render();
 </script>
 </body>
