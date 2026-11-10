@@ -77,7 +77,7 @@ def update_known(events, now, path=KNOWN_PATH, every=60):
     return known
 
 
-def plan(events, now, enabled, hours=168, closeness=None, known=None):
+def plan(events, now, enabled, hours=168, closeness=None, known=None, lists=None, list_period=2002, list_sec=180):
     """Plán návštev. `known`: ID zápasov z minulosti – použijú sa, keď PS Bet365 práve nedodáva (429, výpadok)."""
     targets = {}
     diag = dict(events=0, with_bet365=0, no_id=0, many_ids=0, fresh=0, stale=0, known=len(known or {}), from_known=0)
@@ -149,5 +149,10 @@ def plan(events, now, enabled, hours=168, closeness=None, known=None):
                                      priority=0 if near >= -3 else 1 if rivals else 2, source='known')
             diag['from_known'] += 1
     ordered = sorted(targets.values(), key=lambda t: (t['priority'], t['start'], t['event_id']))
-    return dict(enabled=bool(enabled), version=2, targets=ordered[:500], total=len(ordered),
-                horizon_hours=min(hours or 168, 168), diag=diag)
+    out = dict(enabled=bool(enabled), version=2, targets=ordered[:500], total=len(ordered),
+               horizon_hours=min(hours or 168, 168), diag=diag)
+    if enabled and lists:
+        # Automat z nich skladá adresu sám (iba J/E + číslice); nič iné sa do adresy nedostane.
+        out.update(lists=[x for x in dict.fromkeys(lists) if re.fullmatch(r'[JE]\d{1,12}', str(x))][:40],
+                   list_period=int(list_period), list_sec=float(list_sec))
+    return out

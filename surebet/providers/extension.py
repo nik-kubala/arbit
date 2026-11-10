@@ -44,8 +44,8 @@ _SKIP_Q = re.compile(r"([?&](ts|_|nocache|t)=[^&]*)")
 
 
 def book_of(url: str) -> str | None:
-    from ..bet365_chrome import route_id
-    if route_id(url):
+    from ..bet365_chrome import list_id, route_id
+    if route_id(url) or list_id(url):
         return "bet365"
     return next((b for b, rx in URL_RULES.items() if rx.search(url or "")), None)
 
@@ -173,13 +173,15 @@ def save_capture(item: dict) -> bool:
         return False
     captured_at = min(captured_at, received_at)  # malé rozdiely hodín nesmú tvoriť kurzy z budúcnosti
     if book == "bet365":
-        from ..bet365_chrome import validate
-        data = validate(data, url, received_at)
-        if data is None:
-            return False
+        from ..bet365_chrome import list_fragment, list_parts, validate, validate_list
         from urllib.parse import urlsplit, urlunsplit
+        listed = list_parts(url)
+        data = validate_list(data, url, received_at) if listed else validate(data, url, received_at)
+        if data is None or (listed and not data["rows"]):
+            return False
         parts = urlsplit(url)
-        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", parts.fragment))
+        # zoznam: jedna kanonická adresa (stránka ju píše s ^ aj %5E, niekedy s I1) = jeden súbor na zoznam
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", list_fragment(*listed) if listed else parts.fragment))
         item = dict(item, body=None)  # nikdy neukladať ľubovoľné telo/údaje účtu
     data = _trim(url, data)
     raw = json.dumps({"ts": captured_at, "received_at": received_at,

@@ -90,3 +90,46 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
   assert.equal(rl,rlBefore+1,'najviac jeden opakovaný reload');
   console.log('OK Bet365 nenačítaný detail: jeden reload, potom STOP.');
 }
+
+// Zoznamy zápasov (1/X/2): striedanie s detailmi, adresa iba z čísel, nedostupný zoznam automat nezastaví.
+{
+  box.URL=URL;const {listRoute,listKey,listOk}=box.module.exports;
+  assert.equal(listRoute('J17',2002),'https://www.365365104.com/#/AC/B1/C1/D1002/G40/J17/Q1/F%5E2002/');
+  assert.equal(listRoute('E114288831',2002),'https://www.365365104.com/#/AC/B1/C1/D1002/E114288831/G40/');
+  assert.equal(listKey('https://www.365365104.com/#/AC/B1/C1/D1002/G40/J17/I1/Q1/F^2002/'),'J17','variant adresy po kliknutí na stránke');
+  assert.equal(listKey('https://evil.test/#/AC/B1/C1/D1002/G40/J17/Q1/F%5E2002/'),null);
+  assert.equal(listKey('https://www.365365104.com/#/AC/B1/C1/D8/E123/F3/I1/'),null,'detail nie je zoznam');
+  for(const bad of ['J','X1','J1/../','E12a',null,17])assert.equal(listOk(bad),false);
+  let ln=20000,nav=[],rl=0;tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};
+  const lt={...t,start:ln+5000,markets:['h2h']};
+  let lp={at:ln,bet365:{enabled:true,version:2,targets:[lt],lists:['J99','J1','zle','J1'],list_period:2002,list_sec:120}};
+  const la={...api,tabs:{get:async()=>({...tab}),update:async(id,{url})=>{tab.url=url;nav.push(url);},reload:async()=>{rl++;}}};
+  const lr=new Runner(la,()=>lp,()=>ln);await lr.restore();await lr.useTab(7);
+  assert.equal(lr.s.phase,'list','prvý ide zoznam');assert.equal(tab.url,listRoute('J99',2002));assert.equal(lr.lists().join(),'J99,J1');
+  const ls=()=>({tab:{id:7,url:tab.url}});const step=async(sec=1)=>{ln+=sec;lp.at=ln;await lr.tick();};
+  await step();assert.equal(rl,1,'po navigácii skutočný reload');
+  await lr.page({generation:lr.s.generation,list:{id:'J99',rows:9,pending:3}},ls());await step(5);
+  assert.equal(lr.s.target.list,'J99','kým sa rozbaľujú ligy, čaká');
+  await lr.page({generation:lr.s.generation,list:{id:'J1',rows:9,pending:0}},ls());assert.equal(lr.s.readyAt,0,'cudzí zoznam sa neráta');
+  await lr.page({generation:lr.s.generation,list:{id:'J99',rows:30,pending:0}},ls());await step(1);
+  assert.equal(lr.s.target.list,'J99','2 s na odoslanie');await step(2);
+  assert.equal(lr.s.phase,'main','po zozname ide detail');assert.equal(lr.s.target.event_id,'123');assert.equal(lr.s.done,1);
+  await step();await lr.page({generation:lr.s.generation,data:{event_id:'123',home:t.home,away:t.away,date_label:t.date_label,markets:[{key:'h2h'}]}},ls());
+  await step(4);assert.equal(lr.s.target.list,'J1','po detaile ďalší zoznam');
+  await step();await lr.page({generation:lr.s.generation,list:{id:'J1',rows:0,pending:0},unavailable:true},ls());
+  await step(4);assert.equal(lr.s.active,true,'nedostupný zoznam automat nezastaví');assert.equal(lr.s.lists_failed,1);
+  assert.equal(lr.s.target,null,'všetko navštívené, čaká na ďalšie kolo');assert.match(lr.s.reason,/kolo/);
+  await step(121);assert.equal(lr.s.target.event_id,'123','po zozname je na rade detail');
+  await step();await lr.page({generation:lr.s.generation,data:{event_id:'123',home:t.home,away:t.away,date_label:t.date_label,markets:[{key:'h2h'}]}},ls());
+  await step(4);assert.equal(lr.s.target.list,'J99','po list_sec znova najstarší zoznam');
+  await step();await lr.page({generation:lr.s.generation,list:{id:'J99',rows:0,pending:0},blocked:true},ls());
+  assert.equal(lr.s.active,false,'blokácia zastaví aj pri zozname');
+  // tab s adresou zoznamu, ktorú stránka sama doplnila o I1, nie je „ručná zmena“
+  tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};lp.bet365.targets=[];await lr.useTab(7);await step();
+  tab.url='https://www.365365104.com/#/AC/B1/C1/D1002/G40/J99/I1/Q1/F^2002/';await step(6);assert.equal(lr.s.active,true);
+  tab.url='https://www.365365104.com/#/AC/B1/C1/D1002/G40/J5/Q1/F%5E2002/';await step(6);assert.equal(lr.s.active,false,'iný zoznam = ručná zmena');
+  // bez zoznamov v pláne (starý server) sa správanie nemení
+  lp={at:ln,bet365:{enabled:true,version:2,targets:[]}};tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};
+  const old=new Runner(la,()=>lp,()=>ln);await old.restore();await old.useTab(7);assert.equal(old.s.target,null);assert.match(old.s.reason,/žiadne ciele/);
+  console.log('OK Bet365 zoznamy: striedanie zoznam/detail, čakanie na rozbalenie, nedostupný sa vynechá, blokácia zastaví, adresa len z čísel.');
+}

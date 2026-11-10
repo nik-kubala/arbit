@@ -1245,7 +1245,7 @@ def _ext_wanted(events: list) -> None:
         from .hybrid import plan
         from .bet365_crawl import plan as bet365_plan, update_known
         known = update_known(events, time.time()) if config.BET365_CHROME_HYBRID else None
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known)}), encoding="utf-8")
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known, config.BET365_CHROME_LISTS, config.BET365_LIST_PERIOD, config.BET365_LIST_SEC)}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")
@@ -1396,7 +1396,19 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         pair_sources = [[e for e in src if e.start <= lim] for src in sources]
     else:
         pair_sources = sources
+    b365_lists = False
+    if not live and feed is not None and config.BET365_CHROME_HYBRID and config.BET365_CHROME_LISTS \
+            and "extension" in config.PROVIDERS and "soccer" not in config._OFF:
+        try:                                     # Bet365 1/X/2 zo zoznamov v Chrome – ďalší zdroj do párovania
+            from .bet365_chrome import list_events
+            pair_sources = pair_sources + [list_events()]
+            b365_lists = True
+        except Exception:  # noqa: BLE001
+            log.exception("Bet365 zoznamy z Chrome zlyhali")
     events = merge_sources(pair_sources)
+    if b365_lists:
+        from .bet365_chrome import prefer_lists
+        prefer_lists(events)                     # v 1/X/2 ostane jeden zdroj Bet365 (čerstvé PS, inak novší)
     if not live and config.HYBRID_ENABLED:
         from .hybrid import apply
         apply(events, priority=_closeness)   # čerstvý Tipsport najprv pre zápasy blízko surebetu
