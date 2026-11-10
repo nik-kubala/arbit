@@ -453,7 +453,8 @@ def _b365_budget() -> dict:
     """Využitie limitu Bet365 (60 req/min) – diagnostika v state.json."""
     from .providers import RateLimiter
     v = _b365_verifier
-    return {"used_last_min": RateLimiter.used("bet365"),
+    from .providers.bet365_pulsescore import stats_429
+    return {"used_last_min": RateLimiter.used("bet365"), "pulsescore_10min": stats_429(),
             "verify_last_min": v.fetched_last_minute() if v else 0,
             "near_last_min": v.fetched_last_minute("near") if v else 0,
             "near_targets": len(_B365_NEAR["targets"]), "overlay_events": _B365_OVERLAY["n"]}
@@ -1059,6 +1060,12 @@ def _block_report(new: int) -> None:
     why["_b365_overlay_events"] = _B365_OVERLAY["n"]
     log.info("Bet365 limit: posledná minúta %d/60 requestov, predstih za 10 min %d zápasov, čerstvý detail v %d zápasoch",
              why["_b365_used_last_min"], _B365_NEAR["n"], _B365_OVERLAY["n"])
+    from .providers.bet365_pulsescore import stats_429
+    st = stats_429()
+    why["_b365_req_10min"], why["_b365_429_10min"] = st["requests"], st["n429"]
+    log.info("Bet365 PulseScore za 10 min: %d requestov, %d× 429 (%.1f %%), priemer %.1f s/request; %s",
+             st["requests"], st["n429"], st["pct429"], st["avg_sec"],
+             ", ".join(f"{k} {v['requests']}/{v['n429']}" for k, v in st["by_kind"].items()))
     _VSKIP["n"] = 0
     _B365_NEAR["n"] = 0
     try:

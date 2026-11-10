@@ -77,6 +77,14 @@ class RateLimiter:
         return sum(1 for t in cls._hist.get(key, ()) if now - t < sec)
 
     @classmethod
+    def done(cls, key: str) -> None:
+        """Request DOKONČENÝ: ďalší sa smie začať až interval po jeho KONCI (nie po začiatku). 10. 11.: veľké ligy Bet365
+        sa sťahujú niekoľko sekúnd, ďalší request potom išiel hneď po skončení predchádzajúceho a PulseScore vracal 429
+        (~20 % requestov, ~270 × 429 za hodinu aj v noci)."""
+        with cls._guard:
+            cls._last[key] = max(cls._last.get(key, 0), time.time())
+
+    @classmethod
     def backoff(cls, key: str, sec: float) -> None:
         """Po 429 (limit) pribrzdí VŠETKY vlákna danej stávkovky, nielen to, ktoré 429 dostalo."""
         with cls._guard:

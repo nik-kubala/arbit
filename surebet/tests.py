@@ -899,6 +899,39 @@ def run():
     assert len(_ms15([[ve("Bet365", "Team Spirit", "NAVI", 0)], [ve("TipsportCZ", "Team Spirit", "NAVI", 40)]])) == 1   # CS2: iný čas OK
     assert len(_ms15([[ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 0)],
                       [ve("Thunderpick", "Real Madrid", "Liverpool", 1)]])) == 2      # eSim bez hráčov != hráčsky zápas
+    # Bet365: medzera od KONCA requestu (veľká liga 0,3 s) + štatistika 429 podľa druhu
+    import time as _t19
+    from .providers import RateLimiter as _RL19
+    from .providers import bet365_pulsescore as _bp19
+    from . import config as _c19
+    class _R19:
+        def __init__(self, code): self.status_code, self.content, self.text = code, b"{}", ""
+        def json(self): return {}
+    class _S19:
+        def __init__(self): self.codes, self.starts, self.headers = [429, 200], [], {}
+        def get(self, url, params=None, timeout=None):
+            self.starts.append(_t19.time()); _t19.sleep(0.3)      # „veľká liga“ sa sťahuje 0,3 s
+            return _R19(self.codes.pop(0) if self.codes else 200)
+    _o19 = (_c19.BET365_MIN_GAP_SEC, _c19.PULSESCORE_RPS, _c19.BET365_GAP_FROM_END)
+    _c19.BET365_MIN_GAP_SEC, _c19.PULSESCORE_RPS, _c19.BET365_GAP_FROM_END = 0.2, 100, True
+    _RL19._last.pop("bet365", None); _bp19._Base.calls.clear()
+    _b19 = _bp19._Base("k"); _b19.session = _S19()
+    _o_sleep, _bp19.time.sleep = _bp19.time.sleep, (lambda s: None)    # bez čakania po 429 v teste
+    try:
+        _b19._get("/events", league="x")
+        _bp19.time.sleep = _o_sleep
+        _b19.session.codes = [200]
+        _b19._get("/events/123")
+        _b19.session.codes = [200]
+        _b19._get("/events/456")
+    finally:
+        _bp19.time.sleep = _o_sleep
+        _c19.BET365_MIN_GAP_SEC, _c19.PULSESCORE_RPS, _c19.BET365_GAP_FROM_END = _o19
+    st19 = _bp19.stats_429()
+    assert st19["requests"] == 4 and st19["n429"] == 1, st19
+    assert st19["by_kind"]["/events/{id}"]["requests"] == 2, st19
+    _s = _b19.session.starts
+    assert _s[-1] - _s[-2] >= 0.3 + 0.2 - 0.02, _s           # ďalší začal až 0,2 s PO KONCI predchádzajúceho
     print("Všetky testy prešli ✅")
 
 
