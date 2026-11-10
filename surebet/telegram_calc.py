@@ -258,7 +258,9 @@ def known_chat(chat_id) -> bool:
 
 
 # ---------- Telegram ----------
+WORKERS = 32                                   # súbežné kliky (vlákna väčšinu času len čakajú na Telegram)
 _SESSION = requests.Session()                  # opakované spojenie (bez nového TLS pri každom kliku)
+_SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=WORKERS))
 
 
 def _api(token: str, method: str, **payload):
@@ -503,7 +505,7 @@ def _safe_handle(token: str, upd: dict) -> None:
 
 def _poll(token: str) -> None:
     from concurrent.futures import ThreadPoolExecutor
-    pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="tg-vklad-h")   # klik nesmie čakať na iný (úpravy správ môžu trvať)
+    pool = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="tg-vklad-h")   # klik nesmie čakať na iný (úpravy správ môžu trvať)
     offset = None
     wait = 5
     while True:

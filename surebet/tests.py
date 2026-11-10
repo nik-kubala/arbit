@@ -1226,6 +1226,8 @@ def run():
         assert len(_tc.stakes_text(_pa, 99999)) <= 200
     finally:
         _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29g
+    # 32 súbežných klikov a rovnako veľa spojení na Telegram (inak sa spojenia pri návale otvárajú nanovo)
+    assert _tc.WORKERS == 32 and _tc._SESSION.get_adapter("https://api.telegram.org")._pool_maxsize == 32
     # tlačidlá sú pri odoslaní aj pri úprave správy (inak by pri „🔄 aktualizované“ zmizli)
     _posts29 = []
     class _R29:
