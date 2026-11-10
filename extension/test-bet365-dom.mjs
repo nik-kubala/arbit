@@ -257,3 +257,16 @@ console.log('OK Bet365 tik pozadia: zachytenie funguje aj pri pozastavenom inter
   assert.equal(JSON.stringify(L.rows[0]),JSON.stringify({g:0,league:'M15 Kuala Lumpur - 1. kolo',home:'Yua Taka',away:'Grigoriy Lomakin',date_label:'',time_label:'02:00',outcomes:{home:1.61,away:2.2},observed_at:5000}));
   console.log('OK Bet365 tenis: zoznam okruhu – víťaz zápasu, liga z hlavičky, LIVE vynechaný.');
 }
+
+// Starý zoznam po prepnutí adresy: rovnaké riadky pod iným ID zoznamu sa nečítajú.
+{
+  const {staleList,listKeyOf}=sandbox.module.exports;
+  const A={rows:[{home:'A',away:'B',time_label:'10:00'},{home:'C',away:'D',time_label:'11:00'}]},B={rows:[{home:'E',away:'F',time_label:'10:00'}]};
+  const seen={id:'T101',key:listKeyOf(A)};
+  assert.equal(staleList(seen,'T102',A),true,'tie isté riadky pod iným zoznamom = stará stránka');
+  assert.equal(staleList(seen,'T101',A),false,'ten istý zoznam sa číta ďalej');
+  assert.equal(staleList(seen,'T102',B),false,'nové riadky sa čítajú');
+  assert.equal(staleList({id:'',key:''},'T102',A),false,'prvý zoznam po načítaní stránky sa číta');
+  assert.equal(staleList(seen,'T102',{rows:[]}),false);
+  console.log('OK Bet365 zoznam: riadky predošlého zoznamu sa po prepnutí adresy nečítajú.');
+}

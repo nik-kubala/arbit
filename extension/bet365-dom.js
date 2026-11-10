@@ -271,10 +271,14 @@
     return !!data && verifiedContext === [data.event_id, data.home, data.away, data.date_label].join('|')
       && now - loadedAt >= 90;
   }
-  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, readTennis, enabled, refreshDue, blockedPage, unavailablePage, listId, readList}; return; }
+  // Riadky zoznamu ako text (mená + čas) a test „stránka ešte ukazuje predošlý zoznam“.
+  const listKeyOf = list => list.rows.map(r => r.home + '|' + r.away + '|' + r.time_label).join(';');
+  const staleList = (seen, lid, list) => !!(list && list.rows.length && seen.id && seen.id !== lid && seen.key === listKeyOf(list));
+  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, readTennis, enabled, refreshDue, blockedPage, unavailablePage, listId, readList, staleList, listKeyOf}; return; }
   const previous = new Map();
   const openedAsian = new Set(), loadedAt = Date.now()/1000;
   let busy = false, last = '', verifiedContext = '', reloading = false;
+  let seenList = {id:'', key:''}, staleFor = '', staleSince = 0;
   async function capture() {
     if (busy) return;
     busy = true;
@@ -289,14 +293,28 @@
       if (lid) {
         // Zoznam iba čítame. Zbalené ligy NErozbaľujeme: pri rozbaľovaní za sebou Bet365 celý zoznam zhodí
         // (ochrana proti nadmerným požiadavkám, overené 10. 11. 2026) – neobchádzať.
-        const list = readList(document, location.href, Date.now()/1000, previous);
+        let list = readList(document, location.href, Date.now()/1000, previous);
         const pending = 0;
+        // 10. 11. 2026: po prepnutí na iný zoznam (zmena adresy bez načítania stránky) Bet365 chvíľu – pri tenise aj natrvalo –
+        // necháva na stránke riadky PREDOŠLÉHO zoznamu: všetkých 7 tenisových okruhov vrátilo tých istých 6 zápasov.
+        // Rovnaké riadky ako pri predošlom zozname = ešte stará stránka -> nečítať; po 6 s raz stránku načítať nanovo.
+        const stale = staleList(seenList, lid, list);
+        if (stale) {
+          if (staleFor !== lid) { staleFor = lid; staleSince = Date.now()/1000; }
+          let reloaded = '';
+          try { reloaded = sessionStorage.getItem('__surebet_list_reload') || ''; } catch (_) {}
+          if (Date.now()/1000 - staleSince >= 6 && reloaded !== lid && !reloading) {
+            try { sessionStorage.setItem('__surebet_list_reload', lid); } catch (_) {}
+            reloading = true; location.reload(); return;
+          }
+          list = null;
+        } else if (list && list.rows.length) seenList = {id:lid, key:listKeyOf(list)};
         if (run) {
           const mainText = document.querySelector('[role="main"]')?.textContent || '';
           await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data:null,
             list:{id:lid, rows:list ? list.rows.length : 0, pending, groups:list ? list.groups : 0, closed:list ? list.closed : 0},
             blocked:!list?.rows.length && blockedPage(mainText || document.body?.textContent || ''),
-            unavailable:!list?.rows.length && unavailablePage(mainText), hidden:!list?.rows.length && document.visibilityState === 'hidden'});
+            unavailable:!stale && !list?.rows.length && unavailablePage(mainText), hidden:!stale && !list?.rows.length && document.visibilityState === 'hidden'});
         }
         if (!list || !list.rows.length) return;
         const signature = JSON.stringify(list);
