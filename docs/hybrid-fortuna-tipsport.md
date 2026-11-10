@@ -1,7 +1,39 @@
-# Hybrid Fortuna a Tipsport
+# Hybrid Fortuna, DOXXbet a Tipsport
 
-Vetva `codex/hybrid-fortuna-tipsport`, rozšírenie 1.16.1. Nadväzuje na sedemdňový horizont
-a voliteľný adaptér Fortuna(SK). Na server ani main zatiaľ nenasadené, predvolene HYBRID_ENABLED=0.
+Pôvodne vetva `codex/hybrid-fortuna-tipsport` (rozšírenie 1.16.1). **Stav 10. 11. 2026: kód je v `main`, na serveri
+je vypnutý (`HYBRID_ENABLED=0`).** Aktualizácia vetvou `feature/hybrid-aktualny`:
+
+- **DOXXbet** je na PulseScore (`doxxbet-sk`, limit 3 req/s, rovnaká schéma ako `fortuna-sk`). Parser `parse_doxxbet`
+  (`providers/fortuna_pulsescore.py`) dáva identitu `DOXXbet` ako zber z Chrome. Hybrid ho vyberá rovnako ako Fortunu
+  (čerstvé PS do 120 s, inak novší Chrome); plán pre rozšírenie má `doxxbet_fresh` a karta doxxbet.sk čerstvé zápasy preskočí.
+  Mimo hybridu: `doxxbet-sk` v `PULSESCORE_BOOKS` nahradí DOXX z Chrome (rovnako ako `fortuna-sk` Fortunu).
+- **Niké nie je na PulseScore** (slugy nike/nike-sk/nikesk/nikeone dávajú 401 ako neexistujúci zdroj) – ostáva len z Chrome
+  a hybrid sa ho nedotýka.
+- **Tipsport žiadosti podľa blízkosti k surebetu:** 10/min sa už neminie naslepo (najstaršie prvé); `apply(priority=_closeness)`
+  najprv žiada zápasy s najlepším možným ziskom, rovnako ako `_tipsport_near` mimo hybridu.
+- Rozšírenie: `needsChrome` platí pre Fortunu aj DOXXbet. Testy: `test_hybrid` (DOXX výber, Niké nedotknuté, priorita),
+  `test_fortuna_pulsescore` (DOXX parser, továreň), `extension/test-hybrid.mjs`.
+
+- **Tipsport tempo (10. 11., na pokyn používateľa – účty má všade):** `HYBRID_TIPSPORT_PER_MIN` 10 -> 45 a nový `HYBRID_TIPSPORT_PER_SCAN` (5 nových
+  žiadostí za sken, bolo 1). Strop v Chrome ostáva ~1 požiadavka/s na kartu tipsport.sk, po 403/429 zber stojí 30 min. Návrat: 10 a 1.
+- **Doplňanie starých kurzov z PulseScore (10. 11., vetva `feature/hybrid-doplnanie`):** server pri Fortune a DOXXbete nájde zápasy, ktorých PS kurzy
+  sú staršie ako `HYBRID_PS_MAX_AGE_SEC`, zoradí ich podľa blízkosti k surebetu (`_closeness`, potom čas začiatku) a pošle rozšíreniu v pláne
+  (`fortuna_fill`, `doxxbet_fill`, max. `HYBRID_FILL_FORTUNA`=120 / `HYBRID_FILL_DOXX`=50, interval `HYBRID_FILL_SEC`=60). Karta spustí `fillLoop`
+  (každé 2 s, max. 20 detailov naraz, pace/strop stávkovky ostáva) a obnoví detail zápasu; hybrid potom staré PS trhy nahradí novším Chrome.
+  Plán platí 30 s (server ho posiela každých ~15 s). DOXXbet z Chrome má základ zápasov len na dnes a zajtra (GetOfferList TD/TM), vzdialenejšie
+  zápasy DOXXbetu tak Chrome nedoplní. Panel: karta Hybrid ukazuje počet doplňaných zápasov; diagnostika podľa stávkovky ukáže, či staré trhy ubúdajú.
+  Návrat: `HYBRID_FILL_FORTUNA=0`, `HYBRID_FILL_DOXX=0`.
+- **Hybrid v tieni (`HYBRID_SHADOW=1`, `surebet/hybrid_shadow.py`):** ostrý sken sa nemení (Fortuna/DOXXbet idú z Chrome, nič sa
+  neposiela a Chrome plán sa nemení). Server navyše sťahuje `fortuna-sk` a `doxxbet-sk` z PulseScore (vlastné limity), ich udalosti
+  ostrý sken nevidí a raz za `HYBRID_SHADOW_EVERY_SEC` (60 s) sa z rovnakých dát spočíta aj hybrid (`hybrid.apply(dry=True)`).
+  Do `hybrid_shadow.jsonl` ide: počet surebetov ostrý vs. hybrid, surebety len v hybride / len v ostrom, vek kurzov Fortuna/DOXXbet/Tipsport.
+  Súhrn: panel GET `/api/hybrid-shadow?hours=6`, v logu každých 10 min „Hybrid tieň“. Tieň vytvára aj skutočné žiadosti na čerstvý Tipsport detail
+  (až `HYBRID_TIPSPORT_PER_MIN` za cyklus, podľa blízkosti k surebetu), aby sa dalo zmerať aj zlepšenie Tipsportu; plán pre Chrome a štatistiky hybridu sa nemenia.
+  Ostrý sken tieto detaily využije už teraz cez `_tipsport_overlay` (čerstvé dáta z tipsport.sk ≤ 45 s). Vypnutie: `HYBRID_SHADOW=0`.
+- `surebet/tests.py`: 3 staré testy používali dvojcestný futbalový výsledok (od 13:37 sa futbal počíta len ako 1/X/2) – upravené;
+  ďalší test (opätovné poslanie po zlyhanej úprave správy, ~riadok 620) stále padá a sada sa tam zastaví – treba doriešiť zvlášť.
+
+Pôvodný text nižšie (vetva, nasadenie) je historický; aktuálny postup zapnutia je rovnaký (`HYBRID_ENABLED=1`).
 
 ## Ako sa vyberá zdroj
 

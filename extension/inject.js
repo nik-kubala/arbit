@@ -10,7 +10,7 @@
   const wanted = (u) => RULES.some((r) => r.test(u));
   // Orezanie odpovede na to, čo server porovnáva (menej dát na upload; server oreže ešte raz)
   const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
-  const NIKE_KEEP = new Set(["Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+  const NIKE_KEEP = new Set(["Zápas", "1.set", "Stávka bez remízy", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
     "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"]);
   const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu", "Každý z tímov dá gól", "Počet setov"];
   const DOXX_SP = new Set([1, 4, 5, 23]);
@@ -122,8 +122,9 @@
   let CFG = { collect: true, hours: 32, fortunaHours: 168, rps: 1, roundSec: 120 };
   let WANTED = [];        // ID zápasov, ku ktorým server chce detail (najbližšie prvé)
   let HOT = [];           // 9. 11.: zápasy blízko surebetu – detail každých ~6 s (DOXXbet ~10 s) mimo bežného kola
-  let HYBRID = { enabled: false, fresh: new Set(), at: 0 };
-  const needsChrome = (id) => !(site === "fortuna" && HYBRID.enabled && Date.now() - HYBRID.at < 30000
+  let HYBRID = { enabled: false, fresh: new Set(), fill: [], fillMs: 60000, at: 0 };
+  // Hybrid: zápas s čerstvými kurzami z PulseScore (Fortuna, DOXXbet) Chrome nesťahuje. Niké nie je na PulseScore.
+  const needsChrome = (id) => !((site === "fortuna" || site === "doxxbet") && HYBRID.enabled && Date.now() - HYBRID.at < 30000
     && HYBRID.fresh.has(String(id)));
   window.addEventListener("message", (e) => {
     if (e.source !== window || !e.data) return;
@@ -131,7 +132,9 @@
     if (Array.isArray(e.data.__surebetWanted)) WANTED = e.data.__surebetWanted.map(String);
     if (Array.isArray(e.data.__surebetHot)) HOT = e.data.__surebetHot.map(String);
     if (e.data.__surebetHybrid) HYBRID = { enabled: !!e.data.__surebetHybrid.enabled,
-      fresh: new Set((e.data.__surebetHybrid.fortuna_fresh || []).map(String)), at: Date.now() };
+      fresh: new Set(((site === "doxxbet" ? e.data.__surebetHybrid.doxxbet_fresh : e.data.__surebetHybrid.fortuna_fresh) || []).map(String)),
+      fill: ((site === "doxxbet" ? e.data.__surebetHybrid.doxxbet_fill : e.data.__surebetHybrid.fortuna_fill) || []).map(String),
+      fillMs: 1000 * Math.max(10, Number(e.data.__surebetHybrid.fill_sec) || 60), at: Date.now() };
   });
   // Detaily zápasov tak rýchlo, ako dovolí tempo: vždy najdlhšie neobnovené prvé (blízke zápasy najskôr
   // po 30 s, ostatné po 60 s), max. 60 za kolo. Pri tempe 3/s sa celý zoznam (300) obehne za ~1,5–2 min.
@@ -167,15 +170,17 @@
   const due = (name, ms) => { if (Date.now() - (lists[name] || 0) < ms) return false; lists[name] = Date.now(); return true; };
   async function details(fetchOne, ids = WANTED) {
     const now = Date.now();
+    // Niké (10. 11., používateľ: "vylepšiť Niké"): prvých 60 hľadaných zápasov každých 20 s (bolo 30 s), ostatné po 60 s
+    const near = site === "nike" ? 20000 : 30000;
     const todo = [...new Set(ids)].map((id, i) => [id, now - (lastDetail[id] || 0), i])
-      .filter(([id, , i]) => detailDue(id, i < 60 ? 30000 : 60000))
+      .filter(([id, , i]) => detailDue(id, i < 60 ? near : 60000))
       // Naliehavosť = vek / cieľový interval. Pevná prednosť prvých 60 pri pomalom zdroji
       // nedala zvyšku zoznamu nikdy žiadnu šancu; vážené poradie zachová prioritu aj postup ďalej.
-      .sort((a, b) => b[1] / (b[2] < 60 ? 30000 : 60000)
-        - a[1] / (a[2] < 60 ? 30000 : 60000) || a[2] - b[2]).slice(0, 60);
+      .sort((a, b) => b[1] / (b[2] < 60 ? near : 60000)
+        - a[1] / (a[2] < 60 ? near : 60000) || a[2] - b[2]).slice(0, 60);
     await pool(todo, ([id, , i]) => {
       // Počas čakania vo fronte ho už mohla obnoviť horúca slučka.
-      if (detailDue(id, i < 60 ? 30000 : 60000)) return fetchDetail(id, fetchOne);
+      if (detailDue(id, i < 60 ? near : 60000)) return fetchDetail(id, fetchOne);
     }, K());
     return todo.length;
   }
@@ -183,17 +188,25 @@
   // Preto čakanie odpočítavajú aj "tiky" z pozadia rozšírenia (každých 100 ms) – tie brzdené nie sú.
   const waiters = [];
   const wake = () => { const now = Date.now(); for (let i = waiters.length - 1; i >= 0; i--) if (waiters[i][0] <= now) { waiters[i][1](); waiters.splice(i, 1); } };
-  window.addEventListener("message", (e) => { if (e.source === window && e.data && e.data.__surebetTick) wake(); });
+  window.addEventListener("message", (e) => { if (e.source === window && e.data && e.data.__surebetTick) { if (typeof DIAG !== "undefined") DIAG.tickAt = Date.now(); wake(); } });
   const sleep = (ms) => new Promise((r) => { waiters.push([Date.now() + ms, r]); setTimeout(wake, ms); });
   let last = 0;
+  // Tipsport (10. 11., na žiadosť používateľa): len cielené žiadosti, strop 3/s (bolo 1/s); ďalej platí aj nastavenie rps v rozšírení.
   // Strop na stávkovku: DOXXbet blokoval pri 5/s -> 3/s; ostatné podľa nastavenia (max. 10/s).
   // Po zablokovaní (403/429) sa strop pre túto kartu zníži na 75 % (na žiadosť používateľa).
   // 8. 11. 22:46 DOXXbet blokoval (403) už pri ~1,9 požiadavky/s -> strop 1,2/s
   let doxxCap = 1.2, siteCap = 10;
+  // Tipsport (10. 11., používateľ: "rob aj viac, po zablokovaní pôjdeme nižšie po 30 min pauze"): strop 2/s (pôvodne 5/s), po 403/429 ×0.75
+  // (min. 1/s) a uložené v localStorage, aby ho reload karty nevrátil na pôvodnú hodnotu.
+  // 10. 11. 16:18: pri 5/s aj 3,75/s Tipsport vrátil 429 (dva bloky) -> predvolene 2/s (nový kľúč, uložený starší strop sa ignoruje).
+  // 10. 11. 16:55: tretí blok o 16:44 aj pri 2/s a 60/min -> späť na pôvodné 1/s (bolo bez blokov, ~20-35 žiadostí/min); nový kľúč.
+  const TCAP_KEY = "__surebet_tipsport_cap3";
+  let tipsportCap = 1; try { tipsportCap = Number(localStorage.getItem(TCAP_KEY)) || 1; } catch (e) {}
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
-    const w = 1100 / Math.min(site === "doxxbet" ? doxxCap : site === "tipsport" ? 1 : siteCap,
-      Math.max(0.2, Number(CFG.rps) || 1)) - (Date.now() - last);
+    const rate = site === "tipsport" ? tipsportCap   // Tipsport: vlastný strop, nezávisle od rps (len cielené obnovy)
+      : Math.min(site === "doxxbet" ? doxxCap : siteCap, Math.max(0.2, Number(CFG.rps) || 1));
+    const w = 1100 / rate - (Date.now() - last);
     if (w > 0) await sleep(w);
     last = Date.now();
   }));
@@ -204,6 +217,8 @@
   let blockedUntil = 0;
   try { blockedUntil = Number(localStorage.getItem(BLOCK_KEY)) || 0; } catch (e) {}
   const FETCH_TIMEOUT_MS = 20000;
+  // Diagnostika zberača (10. 11.): prečo karta nezbiera – posiela sa serveru každých 20 s (URL /__surebet_state).
+  const DIAG = { ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, roundAt: 0, roundEnd: 0, rounds: 0, tickAt: 0, born: Date.now() };
   const TIMEOUT = {};
   const getJ = async (url, init) => {
     if (Date.now() < blockedUntil) return null;
@@ -217,15 +232,19 @@
         try { localStorage.setItem(BLOCK_KEY, String(blockedUntil)); } catch (e) {}
         doxxCap = Math.max(0.5, doxxCap * 0.75);
         siteCap = Math.max(1, Math.min(siteCap, Number(CFG.rps) || 1) * 0.75);
+        tipsportCap = Math.max(1, tipsportCap * 0.75);
+        try { localStorage.setItem(TCAP_KEY, String(tipsportCap)); } catch (e) {}
         window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
         return null;
       }
+      DIAG.lastStatus = r.status;
+      if (r.ok) { DIAG.ok++; DIAG.lastOk = Date.now(); } else { DIAG.fail++; DIAG.lastFail = Date.now(); }
       return r.ok ? r.json() : null;
     })();
     // Časový limit: požiadavka, na ktorú stávkovka neodpovie, inak zasekne celé kolo aj horúcu slučku
     // (a detail zápasu ostane navždy "rozbehnutý"). Čas odmeriava sleep (tiky z pozadia), nie setTimeout.
     const res = await Promise.race([work, sleep(FETCH_TIMEOUT_MS).then(() => TIMEOUT)]);
-    if (res === TIMEOUT) { work.catch(() => {}); if (ctl) { try { ctl.abort(); } catch (e) {} } return null; }
+    if (res === TIMEOUT) { DIAG.timeout++; DIAG.lastFail = Date.now(); DIAG.lastStatus = -1; work.catch(() => {}); if (ctl) { try { ctl.abort(); } catch (e) {} } return null; }
     return res;
   };
   const site = /tipsport\.sk$/.test(location.hostname) ? "tipsport" : /ifortuna\.sk$/.test(location.hostname) ? "fortuna" : /nike\.sk$/.test(location.hostname) ? "nike"
@@ -315,6 +334,13 @@
     if (due("doxx-lists", listMs())) for (const date of ["TD", "TM"])
       await getJ("/offer/GetOfferList", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sportEvent: -1, sport: -1, region: -1, leaugeCup: -1, live: 0, date, top: 0 }) });
+    // 10. 11.: zoznam po zajtrajšku. Skúška v prehliadači: GetOfferList s dátumom (yyyy-mm-dd) mimo TD/TM vráti okno od toho dňa
+    // (11. 11. 12.–15. 11., ~1 260 zápasov, ~2 MB) – jedna požiadavka raz za 5 min, len keď horizont presahuje 48 h.
+    if (Math.max(Number(CFG.hours) || 0, Number(CFG.fortunaHours) || 0) > 48 && due("doxx-far", 300000)) {
+      const d2 = new Date(); d2.setHours(0, 0, 0, 0); d2.setDate(d2.getDate() + 2);
+      await getJ("/offer/GetOfferList", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sportEvent: -1, sport: -1, region: -1, leaugeCup: -1, live: 0, date: ymd(d2), top: 0 }) });
+    }
     await details((id) => getJ("/offer/GetOfferEventDetail", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ eventId: Number(id) }) }));
   }
@@ -337,6 +363,19 @@
       }, Math.min(3, K())); } catch (e) {}
     }
   }
+  // Hybrid (10. 11.): doplňanie starých kurzov z PulseScore. Server pošle zápasy, ktorých PS kurzy sú staré, zoradené podľa
+  // blízkosti k surebetu; ich detail sa obnovuje prednostne (každých fillMs). Tempo stráži spoločný pace aj strop stávkovky.
+  async function fillLoop() {
+    for (;;) {
+      await sleep(2000);
+      if (!CFG.collect || Date.now() < blockedUntil || !HYBRID.enabled || Date.now() - HYBRID.at > 30000
+          || !HYBRID.fill.length || !iAmLeader()) continue;
+      const todo = HYBRID.fill.filter((id) => needsChrome(id) && detailDue(id, HYBRID.fillMs)).slice(0, 20);
+      try { await pool(todo, (id) => {
+        if (detailDue(id, HYBRID.fillMs)) return fetchDetail(id, DETAIL[site]);
+      }, Math.min(3, K())); } catch (e) {}
+    }
+  }
   // Tipsport: žiadny zber, len overenie konkrétneho zápasu tesne pred odoslaním tipu (1 požiadavka)
   const verified = {};
   if (site === "tipsport") window.addEventListener("message", (e) => {
@@ -348,11 +387,27 @@
     }
   });
   if (site && ROUND[site]) (async () => {
+    for (;;) {                                            // stav zberača pre panel – nezávisle od hlavnej slučky
+      await sleep(20000);
+      let lock = null; try { lock = JSON.parse(localStorage.getItem(LOCK) || "null"); } catch (e) {}
+      const now = Date.now(), ago = (t) => t ? Math.round((now - t) / 1000) : -1;
+      window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_state", body: null, data: {
+        site, tab: tabId, born: ago(DIAG.born), collect: !!CFG.collect, rps: Number(CFG.rps) || 0, hidden: typeof document !== "undefined" && document.visibilityState === "hidden",
+        leader: !!lock && lock.id === tabId, lock_other_age: lock && lock.id !== tabId ? ago(lock.t) : -1,
+        blocked_for: blockedUntil > now ? Math.round((blockedUntil - now) / 1000) : 0,
+        wanted: WANTED.length, hot: HOT.length, hybrid: !!HYBRID.enabled, fill: (HYBRID.fill || []).length,
+        rounds: DIAG.rounds, round_start: ago(DIAG.roundAt), round_end: ago(DIAG.roundEnd), running: DIAG.roundAt > DIAG.roundEnd,
+        ok: DIAG.ok, fail: DIAG.fail, timeout: DIAG.timeout, last_ok: ago(DIAG.lastOk), last_fail: ago(DIAG.lastFail),
+        last_status: DIAG.lastStatus, tick: ago(DIAG.tickAt), err: DIAG.err || "" } }, "*");
+    }
+  })();
+  if (site && ROUND[site]) (async () => {
     await sleep(8000);                                   // nech sa stránka najprv sama načíta
     hotLoop();
+    if (site === "fortuna" || site === "doxxbet") fillLoop();
     setInterval(() => { try { const l = JSON.parse(localStorage.getItem(LOCK) || "null"); if (l && l.id === tabId) localStorage.setItem(LOCK, JSON.stringify({ id: tabId, t: Date.now() })); } catch (e) {} }, 10000);
     for (;;) {
-      if (CFG.collect && Date.now() >= blockedUntil && iAmLeader()) { try { await ROUND[site](); } catch (e) {} }
+      if (CFG.collect && Date.now() >= blockedUntil && iAmLeader()) { DIAG.roundAt = Date.now(); try { await ROUND[site](); } catch (e) { DIAG.err = String(e && e.message || e).slice(0, 80); } DIAG.roundEnd = Date.now(); DIAG.rounds++; }
       // Ponuka má vlastné intervaly (due). Detaily sa nesmú zaseknúť za pauzou
       // celého kola (predtým až 120 s napriek naplánovanej čerstvosti 30/60 s).
       await sleep(1000);

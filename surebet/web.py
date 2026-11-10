@@ -45,11 +45,24 @@ SETTINGS = {
     "PULSESCORE_NEAR_HOURS": ("PulseScore ďalšie stávkovky: blízke zápasy do X hodín obnovovať každé kolo", "number"),
     "PULSESCORE_FAR_INTERVAL_SEC": ("PulseScore: vzdialenú ponuku obnovovať najskôr po X s (predvolene 300)", "number"),
     "BET365_CHROME_HYBRID": ("Bet365 hybrid: Chrome detail/automat + PulseScore (0/1)", "number"),
+    "BET365_CHROME_LISTS": ("Bet365 Chrome: zoznamy zápasov na čítanie 1/X/2 (J99,J1,… oblasti; E<číslo> liga; prázdne = vypnuté)", "text"),
+    "BET365_LIST_PERIOD": ("Bet365 Chrome: kód obdobia v adrese prehľadu (predvolene 2002)", "number"),
+    "BET365_LIST_SEC": ("Bet365 Chrome: ako často ten istý zoznam znova (s)", "number"),
+    "BET365_LIST_MAX_AGE_SEC": ("Bet365 Chrome: max. vek kurzu zo zoznamu (s)", "number"),
+    "BET365_CHROME_STANDALONE": ("Bet365 Chrome: detail smie doplniť trhy aj bez PulseScore (0/1)", "number"),
+    "HYBRID_SHADOW": ("Hybrid v tieni: spočíta hybrid vedľa ostrého skenu a porovná (0/1), výsledok /api/hybrid-shadow", "number"),
     "HYBRID_ENABLED": ("Hybrid Fortuna a Tipsport: PulseScore + Chrome pre staré/chýbajúce dáta (0/1)", "number"),
     "HYBRID_PS_MAX_AGE_SEC": ("Hybrid: PulseScore považovať za čerstvý do X sekúnd", "number"),
     "HYBRID_CHROME_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre zápasy do 32 hodín", "number"),
     "HYBRID_CHROME_FAR_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre vzdialené zápasy (predvolene 360 s)", "number"),
     "HYBRID_TIPSPORT_PER_MIN": ("Hybrid: najviac cielených obnov starých zápasov Tipsportu za minútu", "number"),
+    "TAP_BOOKS": ("Záznam surových dát PulseScore – stávkovky (slugy, každá na nový riadok)", "list"),
+    "TAP_KEEP_HOURS": ("Záznam dát – koľko hodín uchovať", "number"),
+    "TAP_EVERY_SEC": ("Záznam dát – ako často (s)", "number"),
+    "HYBRID_TIPSPORT_PER_SCAN": ("Hybrid: najviac nových žiadostí Tipsportu za jeden sken", "number"),
+    "HYBRID_FILL_FORTUNA": ("Hybrid: koľko zápasov Fortuny s PS starými kurzami doplniť z Chrome (0 = vypnuté)", "number"),
+    "HYBRID_FILL_DOXX": ("Hybrid: koľko zápasov DOXXbetu s PS starými kurzami doplniť z Chrome (0 = vypnuté)", "number"),
+    "HYBRID_FILL_SEC": ("Hybrid: ako často (s) obnoviť doplňaný zápas Fortuny/DOXXbetu", "number"),
     "TIPSPORT_NEAR_HOURS": ("Tipsport: zápasy do X hodín sťahovať každé kolo (0 = vždy všetko)", "number"),
     "VERIFY_BOOKS": ("Pred odoslaním overiť čerstvý kurz (1 na riadok, napr. tipsport, stake; prázdne = vypnuté)", "list"),
     "MY_BOOKS": ("Moje stávkovky – tip len z nich (1 na riadok, napr. bet365, tipsport, pinnacle, orbit; prázdne = všetky)", "list"),
@@ -102,6 +115,22 @@ SETTINGS = {
     "CRYPTO_INTERVAL_SEC": ("🪙 KRYPTO – kolo každej krypto stávkovky raz za X s (menej záťaže PulseScore kľúča)", "number"),
     "CRYPTO_SEND": ("🪙 KRYPTO – posielať do Telegramu (1 = áno, 0 = len zber na backtest)", "number"),
     "CRYPTO_MAX_AGE_MIN": ("🪙 KRYPTO – max. vek kurzu (min, 0 = bez limitu)", "number"),
+    "BET365_WEB_VERIFY": ("Bet365 – overiť kurz v Chrome pred odoslaním tipu (1 = áno; futbal)", "number"),
+    "BET365_UNAVAILABLE_REJECT": ("Bet365 – stránka zápasu nie je k dispozícii: 1 = tip zahodiť, 0 = poslať s varovaním", "number"),
+    "BET365_WEB_WAIT": ("Bet365 – ako dlho čakať na overenie v Chrome (s)", "number"),
+    "MARKETS": ("🌍 TRHY – zapnuté trhy (uk,us,au,de,eu,fr,it; prázdne = vypnuté)", "text"),
+    "MARKET_SEND": ("🌍 TRHY – posielať do Telegramu (1 = áno, 0 = len zápis do market_tips.jsonl)", "number"),
+    "MARKET_MIN_PROFIT": ("🌍 TRHY – minimálny zisk (%)", "number"),
+    "MARKET_MAX_AGE_MIN": ("🌍 TRHY – max. vek kurzu (min)", "number"),
+    "MARKET_INTERVAL_SEC": ("🌍 TRHY – kolo každej stávkovky raz za X s", "number"),
+    "MARKET_SPORTS": ("🌍 TRHY – športy (soccer,tennis)", "text"),
+    "MARKET_UK_BOOKS": ("🌍 UK & Ireland – stávkovky (prázdne = predvolený zoznam; slugy PulseScore čiarkou)", "text"),
+    "MARKET_US_BOOKS": ("🌍 US Sportsbooks – stávkovky (prázdne = predvolený zoznam; slugy PulseScore čiarkou)", "text"),
+    "MARKET_AU_BOOKS": ("🌍 Australia & NZ – stávkovky (prázdne = predvolený zoznam; slugy PulseScore čiarkou)", "text"),
+    "MARKET_DE_BOOKS": ("🌍 Germany & Austria – stávkovky (prázdne = predvolený zoznam; slugy PulseScore čiarkou)", "text"),
+    "MARKET_EU_BOOKS": ("🌍 Continental Europe – stávkovky (prázdne = predvolený zoznam; slugy PulseScore čiarkou)", "text"),
+    "MARKET_FR_BOOKS": ("🌍 France – stávkovky (prázdne = predvolený zoznam; slugy PulseScore čiarkou)", "text"),
+    "MARKET_IT_BOOKS": ("🌍 Italy – stávkovky (prázdne = predvolený zoznam; slugy PulseScore čiarkou)", "text"),
     "LIVE_BOOKS": ("LIVE aj z ďalších stávkoviek (napr. ps3838,orbitxch)", "text"),
     "EXCHANGE_COMMISSION": ("Burza (Orbit) – provízia z výhry, napr. 0.03 = 3 %", "number"),
     "EXCHANGE_MIN_LIQUIDITY": ("Burza – min. objem na najlepšej cene", "number"),
@@ -117,6 +146,20 @@ SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegr
            "TELEGRAM_LIVE_CHAT_ID": "Telegram chat ID pre LIVE (prázdne = rovnaké)",
            "TELEGRAM_CRYPTO_TOKEN": "Telegram token pre 🪙 KRYPTO tipy (prázdne = hlavný bot)",
            "TELEGRAM_CRYPTO_CHAT_ID": "Telegram chat ID pre 🪙 KRYPTO (prázdne = hlavný chat)",
+           "MARKET_UK_CHAT_ID": "🌍 UK & Ireland – Telegram chat ID",
+           "MARKET_UK_TOKEN": "🌍 UK & Ireland – Telegram token (prázdne = hlavný bot)",
+           "MARKET_US_CHAT_ID": "🌍 US Sportsbooks – Telegram chat ID",
+           "MARKET_US_TOKEN": "🌍 US Sportsbooks – Telegram token (prázdne = hlavný bot)",
+           "MARKET_AU_CHAT_ID": "🌍 Australia & NZ – Telegram chat ID",
+           "MARKET_AU_TOKEN": "🌍 Australia & NZ – Telegram token (prázdne = hlavný bot)",
+           "MARKET_DE_CHAT_ID": "🌍 Germany & Austria – Telegram chat ID",
+           "MARKET_DE_TOKEN": "🌍 Germany & Austria – Telegram token (prázdne = hlavný bot)",
+           "MARKET_EU_CHAT_ID": "🌍 Continental Europe – Telegram chat ID",
+           "MARKET_EU_TOKEN": "🌍 Continental Europe – Telegram token (prázdne = hlavný bot)",
+           "MARKET_FR_CHAT_ID": "🌍 France – Telegram chat ID",
+           "MARKET_FR_TOKEN": "🌍 France – Telegram token (prázdne = hlavný bot)",
+           "MARKET_IT_CHAT_ID": "🌍 Italy – Telegram chat ID",
+           "MARKET_IT_TOKEN": "🌍 Italy – Telegram token (prázdne = hlavný bot)",
            "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
 PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "extension", "polymarket", "fortuna", "oddspapi"]
 UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt",
@@ -194,7 +237,7 @@ def create_app() -> Flask:
 
     @app.before_request
     def guard():
-        if request.path in ("/login",):
+        if request.path in ("/login", "/four-twenties"):   # predajná stránka je verejná
             return None
         if request.path in ("/api/ingest", "/api/ingest-wanted", "/api/ingest-verify", "/api/extension-heartbeat"):   # rozšírenie: token
             tok = envfile.read().get("INGEST_TOKEN", "")
@@ -406,6 +449,12 @@ def create_app() -> Flask:
             return jsonify(error="Neplatný stav"), 400
         return jsonify(ok=True)
 
+    @app.get("/four-twenties")
+    def four_twenties_page():
+        # verejná predajná stránka (statická, bez prístupu k dátam scannera)
+        from pathlib import Path
+        return Response((Path(__file__).parent / "site" / "four_twenties.html").read_text(encoding="utf-8"), mimetype="text/html")
+
     @app.get("/scrapers")
     def scrapers_page():
         from .scraper_page import PAGE
@@ -478,6 +527,31 @@ def create_app() -> Flask:
                         "bytes": f.stat().st_size, "summary": {k: v for k, v in list(summ.items())[:15]}})
         return jsonify(files=out)
 
+    _PROBE = {"at": 0.0}
+
+    @app.get("/api/probe-nike")
+    def probe_nike():
+        """Skúška (1 požiadavka, najviac raz za 60 s): zvládne server stiahnuť verejný zoznam Niké sám, bez Chrome?
+        Posiela poctivú hlavičku User-Agent (nič nemaskuje), nič neukladá, vráti len stav a veľkosť odpovede."""
+        import requests as rq
+        import time as _t
+        if _t.time() - _PROBE["at"] < 60:
+            return jsonify(error="Najviac 1 skúška za minútu"), 429
+        _PROBE["at"] = _t.time()
+        day = _t.strftime("%Y-%m-%d")
+        url = ("https://www.nike.sk/api-gw/nikeone/v1/boxes/search/portal?date=%s&limit=50&live=false&menu=%%2Ffutbal"
+               "&minutes&order=&prematch=true&results=false" % day)
+        try:
+            t0 = _t.time()
+            r = rq.get(url, timeout=15, headers={"User-Agent": "surebet-scanner-probe/1.0", "Accept": "application/json"})
+            body = r.text
+            out = {"status": r.status_code, "bytes": len(body), "seconds": round(_t.time() - t0, 2),
+                   "server": r.headers.get("server", ""), "json": body[:1].strip() in "{[",
+                   "events": body.count('"sportEventId"'), "head": body[:160].replace("\n", " ")}
+        except Exception as e:  # noqa: BLE001
+            out = {"error": type(e).__name__ + ": " + str(e)[:200]}
+        return jsonify(out)
+
     @app.get("/api/debug-ps")
     def debug_ps():
         """Diagnostika trhov PulseScore (1 request): aké trhy dáva Tipsport/Bet365 pre šport.
@@ -488,10 +562,14 @@ def create_app() -> Flask:
         base = {"tipsport": "https://api.pulsescore.net/api/tipsport",
                 "bet365": "https://api.pulsescore.net/api/v2/bet365",
                 "bet365v3": "https://api.pulsescore.net/api/v3/bet365"}.get(api)
+        if not base and api in ("fortuna-sk", "doxxbet-sk", "chance", "ps3838", "stake"):
+            base = "https://api.pulsescore.net/api/" + api       # 10. 11.: vzorka trhov (názvy, typy) pre ďalšie stávkovky
         if not base or not re.fullmatch(r"/[a-z0-9\-/]+", path):
             return jsonify(error="api/path?"), 400
         key = envfile.read().get("PULSESCORE_KEY", "")
         params = {"page": request.args.get("page", 1, type=int), "limit": 30} if api == "tipsport" else {}
+        if api in ("fortuna-sk", "doxxbet-sk", "chance", "ps3838", "stake"):
+            params = {"page": request.args.get("page", 1, type=int), "limit": min(request.args.get("limit", 5, type=int), 30)}
         if api == "bet365v3" and request.args.get("limit"):
             params = {"page": request.args.get("page", 1, type=int), "limit": request.args.get("limit", 2, type=int)}
         r = rq.get(base + path, params=params, headers={"X-Secret": key, "Accept": "application/json"}, timeout=120)
@@ -512,6 +590,9 @@ def create_app() -> Flask:
                                                          "eventId", "live")})
                 if "canonicalMarket" in o:
                     markets[f"{o.get('canonicalMarket')} | {o.get('period')} | {o.get('rawName')}"] += 1
+                    fnd = request.args.get("find")
+                    if fnd and len(samples) < 4 and re.search(fnd, f"{o.get('canonicalMarket')} {o.get('rawName')}", re.I):
+                        samples.append({k: o.get(k) for k in ("canonicalMarket", "period", "rawName", "line", "selections")})
                 if "mg" in o and isinstance(o["mg"], list):
                     for mg in o["mg"]:
                         cols = [m.get("name") for m in mg.get("ma", [])][:6]
@@ -567,6 +648,12 @@ def create_app() -> Flask:
             return jsonify(rows=[])
         lines = path.read_text(encoding="utf-8").splitlines()[-min(request.args.get("n", 50, type=int) or 50, 500):]
         return jsonify(rows=[json.loads(x) for x in lines if x.strip()])
+
+    @app.get("/api/hybrid-shadow")
+    def hybrid_shadow_report():
+        """Hybrid v tieni: koľko surebetov by našiel navyše/menej a aký je vek kurzov (HYBRID_SHADOW=1)."""
+        from .hybrid_shadow import summary
+        return jsonify(summary(hours=request.args.get("hours", 6, type=float) or 6))
 
     @app.get("/api/research")
     def research():
@@ -793,6 +880,42 @@ def create_app() -> Flask:
         from .backtest_runner import results
         return jsonify(results=results(), tap=tap.listing())
 
+    @app.get("/api/tap-markets")
+    def tap_markets():
+        """Názvy a typy trhov z najnovšieho záznamu dát (bez požiadavky na PulseScore): book=fortuna-sk, find=regex (vzorky)."""
+        import gzip as _gz
+        from collections import Counter
+        book = request.args.get("book", "")
+        if not re.fullmatch(r"[a-z0-9\-]+", book):
+            return jsonify(error="book?"), 400
+        files = sorted((Path("tap") / book).glob("*.json.gz"))
+        if not files:
+            return jsonify(error="zatiaľ žiadny záznam", book=book)
+        with _gz.open(files[-1], "rt", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        fnd, cnt, samples, nev = request.args.get("find"), Counter(), [], 0
+
+        def walk(o, depth=0):
+            nonlocal nev
+            if depth > 9:
+                return
+            if isinstance(o, dict):
+                if "home" in o and "away" in o:
+                    nev += 1
+                if "canonicalMarket" in o:
+                    label = f"{o.get('canonicalMarket')} | {o.get('period')} | {o.get('rawName')}"
+                    cnt[label] += 1
+                    if fnd and len(samples) < 6 and re.search(fnd, label, re.I):
+                        samples.append({k: o.get(k) for k in ("canonicalMarket", "period", "rawName", "line", "selections")})
+                for v in o.values():
+                    walk(v, depth + 1)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v, depth + 1)
+        walk(rec.get("pages"))
+        top = int(request.args.get("top", 120) or 120)
+        return jsonify(file=files[-1].name, at=rec.get("at"), events=nev, kinds=len(cnt), markets=cnt.most_common(top), samples=samples)
+
     @app.get("/api/tap")
     def tap_list():
         """Záznam dát na backtest: koľko súborov a MB má každá stávkovka."""
@@ -969,7 +1092,7 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    <div class="card"><div class="k">🔴 LIVE</div><div class="v">${L.surebets_count??"–"}</div><div class="k">${L.updated?"live zápasov "+L.events+" · pred "+ago(L.updated):"live vypnuté"}</div></div></div>
    <h2>Zdroje</h2><div class="grid">${src||'<div class="empty">Zatiaľ žiadny sken</div>'}</div>
    <h2>Čerstvosť kurzov</h2><div class="grid">${Object.entries(s.books||{}).sort((a,b)=>(a[1].age_med??1e9)-(b[1].age_med??1e9)).map(([b,v])=>{const f=x=>x==null?"–":x<90?x+" s":x<5400?Math.round(x/60)+" min":(x/3600).toFixed(1)+" h";const c=v.age_med==null?"":v.age_med<60?"#16a34a":v.age_med<300?"#ca8a04":"#dc2626";return `<div class="card"><div class="k">${esc(b==="TipsportCZ"?"Tipsport":b)}</div><div class="v" style="color:${c}">${f(v.age_med)}</div><div class="k">typický vek · 10 % starších ako ${f(v.age_p90)} · ${v.quotes} kurzov</div></div>`}).join("")||'<div class="empty">–</div>'}</div>
-   ${s.hybrid?.enabled?`<div class="card"><b>Hybrid Fortuna + Tipsport</b><div class="meta">Použité trhy: PulseScore ${esc(s.hybrid.pulsescore||0)} · Chrome ${esc(s.hybrid.chrome||0)} · cielené obnovy Tipsportu za minútu ${esc(s.hybrid.tipsport_last_min||0)}</div>${s.hybrid.stale_fallback?`<div class="meta">⚠️ ${esc(s.hybrid.stale_fallback)} trhov zatiaľ používa staršie dáta; čerstvá náhrada z Chrome nie je dostupná.</div>`:''}</div>`:''}
+   ${s.hybrid?.enabled?`<div class="card"><b>Hybrid Fortuna + Tipsport</b><div class="meta">Použité trhy: PulseScore ${esc(s.hybrid.pulsescore||0)} · Chrome ${esc(s.hybrid.chrome||0)} · cielené obnovy Tipsportu za minútu ${esc(s.hybrid.tipsport_last_min||0)} · doplňanie starých z Chrome: Fortuna ${esc(s.hybrid.fill_fortuna||0)}, DOXXbet ${esc(s.hybrid.fill_doxx||0)} zápasov</div>${s.hybrid.stale_fallback?`<div class="meta">⚠️ ${esc(s.hybrid.stale_fallback)} trhov zatiaľ používa staršie dáta; čerstvá náhrada z Chrome nie je dostupná.</div>`:''}${Object.entries(s.hybrid.by_book||{}).map(([b,v])=>`<div class="meta">${esc(b)}: PS ${esc(v.pulsescore)} · Chrome ${esc(v.chrome)} · staré ${esc(v.stale)} (bez Chrome ${esc(v.stale_no_chrome)}, vek PS med ${esc(v.stale_age_med??'–')} s / p90 ${esc(v.stale_age_p90??'–')} s)</div>`).join('')}</div>`:''}
    ${s.bet365_chrome?.enabled?`<div class="card"><b>Bet365 Chrome pilot</b><div class="meta">Chrome ${esc(s.bet365_chrome.chrome||0)} trhov · prednosť PulseScore ${esc(s.bet365_chrome.pulsescore||0)} · nezhodné zápasy ${esc(s.bet365_chrome.rejected||0)}. Čerstvé zachytené zápasy ${esc(s.bet365_chrome.captured_events||0)}. Automat zapni v rozšírení: Spustiť Bet365.</div></div>`:""}
    <h2>Ovládanie</h2><div class="row">
    <button class="btn primary" onclick="svc('restart')">Reštartovať scanner</button>

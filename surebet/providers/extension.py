@@ -44,8 +44,8 @@ _SKIP_Q = re.compile(r"([?&](ts|_|nocache|t)=[^&]*)")
 
 
 def book_of(url: str) -> str | None:
-    from ..bet365_chrome import route_id
-    if route_id(url):
+    from ..bet365_chrome import list_id, route_id, tennis_route
+    if route_id(url) or list_id(url) or tennis_route(url):     # tenisový detail (overenie tipu) – predtým sa zahadzoval
         return "bet365"
     return next((b for b, rx in URL_RULES.items() if rx.search(url or "")), None)
 
@@ -89,7 +89,7 @@ def ws_sample(book: str, n: int = 200) -> list[dict]:
     return out
 
 
-_NIKE_KEEP = {"Zápas", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+_NIKE_KEEP = {"Zápas", "1.set", "Stávka bez remízy", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
               "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"}
 _FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase",
                  "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Každý z tímov dá gól",
@@ -160,6 +160,22 @@ def save_capture(item: dict) -> bool:
             f.write_text(json.dumps(cur), encoding="utf-8")
             log.warning("Rozšírenie: %s blokuje (HTTP %s) – zber na 30 min zastavený", book, (data or {}).get("status"))
         return True
+    if url.endswith("/__surebet_state"):            # 10. 11.: stav zberača v karte (diagnostika: prečo nezbiera)
+        book = next((b for h, b in _WS_BOOK.items() if h in url), None)
+        if book and isinstance(data, dict):
+            ROOT.mkdir(exist_ok=True)
+            f = ROOT / "collector_state.json"
+            try:
+                cur = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+            except ValueError:
+                cur = {}
+            rows = [r for r in cur.get(book, []) if isinstance(r, dict) and time.time() - r.get("at", 0) < 120
+                    and r.get("tab") != str(data.get("tab"))[:20]]
+            keep = {k: v for k, v in data.items() if isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 80)}
+            rows.append(dict(keep, at=time.time(), tab=str(data.get("tab"))[:20]))
+            cur[book] = rows[-6:]
+            f.write_text(json.dumps(cur), encoding="utf-8")
+        return True
     book = book_of(url)
     if not book or data is None:
         return False
@@ -173,13 +189,17 @@ def save_capture(item: dict) -> bool:
         return False
     captured_at = min(captured_at, received_at)  # malé rozdiely hodín nesmú tvoriť kurzy z budúcnosti
     if book == "bet365":
-        from ..bet365_chrome import validate
-        data = validate(data, url, received_at)
-        if data is None:
-            return False
+        from ..bet365_chrome import list_fragment, list_parts, validate, validate_list
         from urllib.parse import urlsplit, urlunsplit
+        listed = list_parts(url)
+        from ..bet365_chrome import unavailable_marker
+        gone = None if listed else unavailable_marker(data, url)
+        data = gone or (validate_list(data, url, received_at) if listed else validate(data, url, received_at))
+        if data is None or (listed and not data["rows"]):
+            return False
         parts = urlsplit(url)
-        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", parts.fragment))
+        # zoznam: jedna kanonická adresa (stránka ju píše s ^ aj %5E, niekedy s I1) = jeden súbor na zoznam
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", list_fragment(*listed) if listed else parts.fragment))
         item = dict(item, body=None)  # nikdy neukladať ľubovoľné telo/údaje účtu
     data = _trim(url, data)
     raw = json.dumps({"ts": captured_at, "received_at": received_at,
@@ -301,6 +321,12 @@ class ExtensionFeed:
         except Exception:  # noqa: BLE001 – zmena formátu na stránke nesmie zhodiť scanner
             log.exception("Rozšírenie %s: chyba pri čítaní dát", self.book)
             return []
+        if self.book == "doxxbet":     # hybrid vyberá zdroj podľa pôvodu kurzu (PulseScore / Chrome), ako pri Fortune
+            for e in events:
+                for outs in e.markets.values():
+                    for qs in outs.values():
+                        for q in qs:
+                            q.origin = "chrome"
         now = datetime.now(timezone.utc)
         lim = now + timedelta(hours=self.max_hours) if self.max_hours else None
         events = [e for e in events if e.start > now and (lim is None or e.start <= lim)]
@@ -448,7 +474,11 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                 _add(ev, prefix + ah_key(hl), {"home": sel[hk], "away": sel[ak]}, "NikeSK", link, ts, {"home", "away"}, eid)
 
         if ev.sport in ("tennis", "volleyball"):     # tenis, volejbal: víťaz (bez remízy); volejbal aj sety
-            if mname == "Víťaz zápasu" and len(sel) == 2:
+            if ev.sport == "tennis" and mname == "1.set":
+                # trh „1.set“ môže mať viac stávok; berie sa len víťaz setu: presne dva výbery s menami hráčov
+                if len(sel) == 2 and home in sel and away in sel and not re.search(r"gem|handic|presn", (b.get("header") or "").lower()):
+                    _add(ev, "set1_h2h", {"home": sel.get(home), "away": sel.get(away)}, "NikeSK", link, ts, {"home", "away"}, eid)
+            elif mname == "Víťaz zápasu" and len(sel) == 2:
                 _add(ev, "h2h", {"home": sel.get(home), "away": sel.get(away)}, "NikeSK", link, ts, {"home", "away"}, eid)
             elif ev.sport == "volleyball" and mname == "Počet setov":
                 ou("sets_")
@@ -486,6 +516,14 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                         key = "1h_" + key
                     _add(ev, key, {"over": next(iter(over.values())), "under": next(iter(under.values()))},
                          "NikeSK", link, ts, {"over", "under"}, eid)
+        elif mname == "Stávka bez remízy" and len(sel) == 2:    # DNB: pri remíze sa stávka vráti
+            hv = sel.get(home) or sel.get("1")
+            av = sel.get(away) or sel.get("2")
+            _add(ev, "dnb", {"home": hv, "away": av}, "NikeSK", link, ts, {"home", "away"}, eid)
+        elif mname == "Počet gólov dom.":      # góly len domácich (viac/menej ako X.5), celý zápas
+            ou("home_")
+        elif mname == "Počet gólov hos.":
+            ou("away_")
         elif mname == "Handicap" and len(sel) == 2:
             hl = next((_num(k) for k in sel if k.startswith(home + " ")), None)
             al = next((_num(k) for k in sel if k.startswith(away + " ")), None)
@@ -676,9 +714,12 @@ def tipsport_fresh(mid: str, since: float):
     return (j.get("data"), j.get("ts", 0)) if j.get("ts", 0) >= since else None
 
 
-def tipsport_markets(data: dict) -> tuple[str, str, dict]:
+def tipsport_markets(data: dict, sport: str = "soccer") -> tuple[str, str, dict]:
     """REST tipsport.sk (/rest/offer/v3/matches/ID) -> (domáci, hostia, {trh: {výsledok: kurz}})
-    v rovnakých kľúčoch ako zvyšok scannera (h2h, dc, totals_2.5, 1h_totals_1.5, ah_-1.5, btts)."""
+    v rovnakých kľúčoch ako zvyšok scannera (h2h, dc, totals_2.5, 1h_totals_1.5, ah_-1.5, btts).
+    10. 11. 2026: mimo futbalu je „Výsledok zápasu“ (1/X/2) RIADNY ČAS -> h2h_regtime, nie h2h; h2h je len
+    „Víťaz zápasu do rozhodnutia“ (hokej: Utah 2.69 v riadnom čase sa vydával za víťaza s predĺžením 2.03)."""
+    three_way, ot = False, {}
     m = (data or {}).get("match") or {}
     name = m.get("nameFull") or m.get("nameAbbr") or ""
     home, _, away = name.partition(" - ")
@@ -698,7 +739,18 @@ def tipsport_markets(data: dict) -> tuple[str, str, dict]:
     for t in m.get("eventTables") or []:
         tname = (t.get("name") or "").strip()
         cells = [(b, c) for b in t.get("boxes") or [] for c in b.get("cells") or []]
-        if tname in ("Výsledok zápasu", "Víťaz zápasu"):
+        if tname.startswith("Víťaz zápasu do rozhodnutia"):
+            ot.setdefault("_", True)
+            for _, c in cells:
+                o = {"1": "home", "2": "away"}.get(str(c.get("oppNumber")))
+                try:
+                    price = float(c.get("odd") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if o and c.get("active", True) and math.isfinite(price) and price > 1:
+                    ot[o] = price
+        elif tname in ("Výsledok zápasu", "Víťaz zápasu"):
+            three_way = three_way or tname == "Výsledok zápasu"
             for _, c in cells:
                 o = {"1": "home", "0": "draw", "2": "away"}.get(str(c.get("oppNumber")))
                 d = {"10": "1X", "12": "12", "02": "X2"}.get(str(c.get("oppNumber")))
@@ -734,5 +786,16 @@ def tipsport_markets(data: dict) -> tuple[str, str, dict]:
             for b, c in cells:
                 if (b.get("name") or "").strip() == "1 a viac gólov":
                     put("btts", {"Áno": "yes", "Nie": "no"}.get((c.get("name") or "").strip()), c)
+    if sport != "soccer":
+        if three_way and "h2h" in out:
+            out["h2h_regtime"] = out.pop("h2h")
+        if ot:
+            out["h2h"] = {k: v for k, v in ot.items() if k != "_"}
+        if sport == "icehockey":      # góly „v zápase“ = riadny čas (rt_), handicap/polčasy/btts sa pre hokej neprekladajú
+            for k in list(out):
+                if k.startswith("totals_"):
+                    out["rt_" + k] = out.pop(k)
+                elif k.startswith(("ah_", "1h_")) or k == "btts":
+                    del out[k]
     return home.strip(), away.strip(), out
 

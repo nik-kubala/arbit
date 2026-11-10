@@ -18,7 +18,7 @@ TWO_WAY_TOTALS = ("over", "under")
 
 
 def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[str, ...] | None:
-    for pre in ("1h_", "rt_", "sets_"):   # 1. polčas / riadny čas / sety: rovnaké výsledky ako základný trh
+    for pre in ("1h_", "rt_", "sets_", "home_", "away_", "set1_"):   # 1. polčas / riadny čas / sety: rovnaké výsledky ako základný trh
         if market.startswith(pre):
             market = market[len(pre):]
     if market == "h2h_regtime":   # 1X2 v riadnom čase (hokej, basketbal…)
@@ -89,6 +89,10 @@ CROSS_DC = (("home", "X2", "1 vs X2"), ("away", "1X", "2 vs 1X"), ("draw", "12",
 # Hokej: víťaz vrátane predĺženia (h2h, Bet365 Money Line) + opačná dvojitá šanca v riadnom čase (Tipsport).
 # Pokryje každý výsledok: domáci v 60 min -> h2h; remíza po 60 min -> X2 (a možno aj h2h); hostia -> X2.
 CROSS_OT = (("home", "X2"), ("away", "1X"))
+# Stávka bez remízy (DNB) vs. dvojitá šanca: domáci DNB + X2, hostia DNB + 1X. Pri výhre DNB tímu vyhrá DNB, pri remíze sa DNB
+# vráti a vyhrá dvojtip, pri výhre druhého tímu vyhrá dvojtip -> zaručený zisk je ako pri dvoch výsledkoch
+# (1/kurz1 + 1/kurz2 < 1), pri remíze je zisk navyše vyšší. Počíta sa teda konzervatívne.
+DNB_CROSS = (("home", "X2"), ("away", "1X"))
 
 
 # Rôzne zdroje tej istej stávkovky (Tipsport .cz cez PulseScore = .sk priamo) nesmú tvoriť surebet medzi sebou.
@@ -127,6 +131,8 @@ def leg_market(market: str, outcome: str) -> str:
     """Kombinované trhy (víťaz vs. dvojitá šanca) majú nohy v dvoch rôznych trhoch."""
     if market.startswith(("cross_", "crossot_")):
         return "h2h" if outcome in ("home", "away", "draw") else "dc"
+    if market.startswith("dnb_"):
+        return "dnb" if outcome in ("home", "away") else "dc"
     return market
 
 
@@ -196,7 +202,16 @@ def find_surebets(
                            total_stake, min_profit, max_profit, round_to)
                 if sb:
                     found.append(sb)
+        if ev.sport == "soccer" and "dnb" in ev.markets and "dc" in ev.markets:
+            dnb_q, dc_q = filt("dnb"), filt("dc")
+            for single, double in DNB_CROSS:
+                sb = _pair(ev, f"dnb_{single}", single, dnb_q.get(single), double, dc_q.get(double),
+                           total_stake, min_profit, max_profit, round_to)
+                if sb:
+                    found.append(sb)
         for market, raw in ev.markets.items():
+            if market == "dnb":
+                continue          # DNB sa nepáruje sám so sebou (pri remíze by bol zisk 0)
             needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
             if not needed or any(o not in raw or not raw[o] for o in needed):
                 continue

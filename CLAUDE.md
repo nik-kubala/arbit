@@ -346,3 +346,18 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (2) blokovanie 403/429 (30 min) bolo len v pamäti stránky – reload karty (každých 15 min) ho vynuloval a zber hneď znova narazil
   na blok; teraz v localStorage (`__surebet_blocked_until`). Mac (1.20.7) mal vlastný 30 s limit, na GitHube nebol. `python -m surebet.tests`
   padá na `High FC` (tests.py:541) už na main – nesúvisí.
+
+- **10. 11. 2026: vetva `feature/nike-dnb-set1` (nad main 0908246)** – (1) Niké „Stávka bez remízy“ -> kľúč `dnb`, arbitráž LEN `dnb_home` (DNB domáci vs. dvojtip X2) a `dnb_away` (vs. 1X); zisk je zaručené minimum ako pri dvoch
+  výsledkoch, pri remíze je zisk vyšší; DNB sa nepáruje sám so sebou. (2) Tenis `set1_h2h` – víťaz 1. setu z Niké („1.set“, len výber s menami hráčov) a z PulseScore
+  Fortuna/DOXX (`SET_WINNER`, FIRST_SET). (3) Niké: prvých 60 hľadaných zápasov každých 20 s (bolo 30 s). Góly domácich/hostí `home_/away_totals` sú už v main.
+  Európsky handicap Niké (3-cestný) používateľ zamietol. Tipsport rozšírenie: strop 5/s, po 403/429 ×0.75 (localStorage), server 120/min, 25 na sken; 10. 11. ~15:40 Tipsport karta dostala blok (30 min).
+
+- **10. 11. 2026 ~18:00: vetva `feature/bet365-samostatny` (rozšírenie 1.21.0) – Bet365 cez Chrome nezávisle od PulseScore.**
+  Príčina „Bet365 nejde“: PS Bet365 62 % 429 -> plán automatu 0 cieľov (automat bol len doplnok PS). Nové: automat číta ZOZNAMY
+  zápasov (1/X/2; `BET365_CHROME_LISTS=J99,J1,J3,J8,J15,J5,J17,J13,J12`, E<číslo> = stránka ligy), server ich berie ako zdroj
+  Bet365 do párovania (`bet365_chrome.list_events`, `prefer_lists`: čerstvé PS má prednosť, inak novší). Detail smie doplniť trhy aj bez PS
+  (`BET365_CHROME_STANDALONE=1`), zapamätané ID `ingest/bet365_known.json`. **Zbalené ligy v prehľade NErozbaľovať** – Bet365 po pár
+  kliknutiach zoznam zhodí (ochrana); pokrytie = prvých 5 líg oblasti + stránky líg (E). Kód obdobia `BET365_LIST_PERIOD=2002` sa môže
+  cez víkend zmeniť. Podrobnosti `docs/bet365-auto.md`. Na Macu je rozšírenie 1.20.7 s neodoslanými zmenami Codexu (background.js,
+  content.js, popup) – pri nahrávaní na Mac meniť len `bet365-dom.js`, `bet365-runner.js`, `inject.js`, verziu v manifeste.
+  Mac `inject.js` mal 10. 11. 17:30 stále Tipsport 2/s (návrat na 1/s sa tam nedostal).

@@ -68,11 +68,14 @@ class Bet365ChromeTests(unittest.TestCase):
         for mutate in ('id','name','date','sport','live'):
             e=event();c=cap()
             if mutate=='id':c['data']['event_id']='999'
-            if mutate=='name':c['data']['home']='Completely Different Club'
+            if mutate=='name':c['data']['home']='Completely Different Club';c['data']['away']='Another Other Club'
             if mutate=='date':c['data']['date_label']='10 nov 17:00'
             if mutate=='sport':e.sport='icehockey'
             if mutate=='live':e.live=True
             self.assertEqual(apply(e,c).markets['h2h']['home'][0].price,9,mutate)
+        # 10. 11.: jedno meno preložené (Maledivy/Maldives), ID + dátum + druhá strana sedia -> prijať
+        e=event();c=cap();c['data']['home']='Completely Different Club'
+        self.assertNotEqual(apply(e,c).markets['h2h']['home'][0].price,9)
 
     def test_bad_price_incomplete_market_quarter_line_and_future_stamp(self):
         for value in (float('inf'),float('nan'),0,1,'2.5',True):
@@ -207,6 +210,31 @@ class CrawlTests(unittest.TestCase):
                         for q in qs:q.link=q.link.replace('365365104.com','evil.test')
             if variant=='past':e.start=datetime.fromtimestamp(NOW-1,timezone.utc)
             self.assertEqual(plan([e],NOW,True)['targets'],[],variant)
+
+    def test_known_ids_make_targets_when_ps_is_missing(self):
+        from . import bet365_crawl as bk
+        e=event(10); e.start=datetime.fromtimestamp(NOW+3600,timezone.utc)
+        with tempfile.TemporaryDirectory() as d:
+            path=str(Path(d)/'known.json'); bk._KNOWN['data']=None; bk._KNOWN['saved']=0.0
+            known=bk.update_known([e],NOW,path)
+            self.assertEqual(list(known),[FIXTURE['data']['event_id']])
+            self.assertTrue(Path(path).exists())
+            bk._KNOWN['data']=None
+            self.assertEqual(list(bk.load_known(path)),[FIXTURE['data']['event_id']])
+            # PS Bet365 v zápase už nie je, ale rival áno -> cieľ zo zapamätaného ID, vyššia priorita
+            rival=Event('x','soccer','Georgia',e.home,e.away,e.start)
+            rival.add_quote('h2h','home',Quote('FortunaSK',2.0))
+            p=bk.plan([rival],NOW,True,known=bk.load_known(path))
+            self.assertEqual(len(p['targets']),1); self.assertEqual(p['targets'][0]['source'],'known')
+            self.assertEqual(p['targets'][0]['priority'],1); self.assertEqual(p['diag']['from_known'],1)
+            self.assertTrue(p['targets'][0]['home_key'])
+            # keď PS zápas dodáva čerstvo, zo zapamätaných sa nič nepridá
+            fresh=event(10); fresh.start=e.start
+            self.assertEqual(bk.plan([fresh],NOW,True,known=known)['targets'],[])
+            # minulý zápas sa nepridá
+            known[FIXTURE['data']['event_id']]['start']=NOW-5
+            self.assertEqual(bk.plan([rival],NOW,True,known=known)['targets'],[])
+            bk._KNOWN['data']=None
 
     def test_main_and_asian_snapshots_combine_but_empty_section_invalidates(self):
         main=cap();main['data']['markets']=main['data']['markets'][:1]

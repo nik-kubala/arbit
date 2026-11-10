@@ -393,6 +393,26 @@ def run():
         "bets": [{"betId": 1, "marketId": 9, "sportEventId": 6, "selectionGrid": [[{"type": "selection", "name": "PAOK", "odds": 1.3},
                                                                                   {"type": "selection", "name": "AO Kalamata 80", "odds": 3.2}]]}]}}])
     assert _nv[0].sport == "volleyball" and _nv[0].markets["h2h"]["home"][0].price == 1.3
+    # 10. 11.: tipsport.sk hokej – „Výsledok zápasu“ (1/X/2) je riadny čas, h2h len „do rozhodnutia“ (Utah 2.69 vs. 2.03)
+    from .providers.extension import tipsport_markets as _tmk
+    def _c(n, odd): return {"oppNumber": n, "odd": odd, "active": True, "name": ""}
+    _hk = {"match": {"nameFull": "Vegas - Utah", "eventTables": [
+        {"name": "Výsledok zápasu", "boxes": [{"cells": [_c("1", 2.2), _c("0", 4.0), _c("2", 2.69), _c("10", 1.41), _c("02", 1.59)]}]},
+        {"name": "Víťaz zápasu do rozhodnutia", "boxes": [{"cells": [_c("1", 1.7), _c("2", 2.03)]}]},
+        {"name": "Počet gólov v zápase", "boxes": [{"cells": [dict(_c("", 1.9), name="Viac ako 5.5"), dict(_c("", 1.9), name="Menej ako 5.5")]}]}]}}
+    _hm = _tmk(_hk, "icehockey")[2]
+    assert _hm["h2h"] == {"home": 1.7, "away": 2.03} and _hm["h2h_regtime"]["away"] == 2.69, _hm
+    assert "rt_totals_5.5" in _hm and "totals_5.5" not in _hm and _hm["dc"]["X2"] == 1.59, _hm
+    _hk["match"]["eventTables"].pop(1)                       # bez trhu do rozhodnutia: žiadne h2h (nie riadny čas!)
+    assert "h2h" not in _tmk(_hk, "icehockey")[2]
+    assert _tmk(_hk)[2]["h2h"]["away"] == 2.69               # futbal po starom
+    # 10. 11.: Tipsport hokej 2-cestný trh bez "do rozhodnutí" (riadny čas/bez remízy) NESMIE byť h2h s predĺžením
+    _tr = {"eventId": 1, "home": "Toronto", "away": "Colorado", "startTime": "2026-11-11T00:07:00Z", "slug": "/x",
+           "markets": [{"canonicalMarket": "MATCH_WINNER", "period": "FULL_TIME", "rawName": "Zápas bez remízy",
+                        "selections": [{"canonicalOutcome": "HOME", "odds": 3.29}, {"canonicalOutcome": "AWAY", "odds": 1.3}]}]}
+    _te = PT._parse(_tr, "icehockey")
+    assert _te is None or "h2h" not in _te.markets
+    assert "h2h" in PT._parse(_tr, "icehockey", "Pinnacle", "ps-ps3838").markets
     # hokej: riadny čas (rt_) oddelene od "do rozhodnutia"; volejbal: sety (sets_)
     _hx = dict(_fx, _sport="icehockey", participants=[{"type": "HOME", "name": "Banská Bystrica"},
                                                      {"type": "AWAY", "name": "Košice"}])
@@ -522,10 +542,13 @@ def run():
         def __init__(self): self.msgs = []
         def send(self, text): self.msgs.append(text); return 1
     _t4 = datetime.now(timezone.utc) + timedelta(hours=5)
-    lo = Event("lo", "tennis", "L", "Low FC", "Two Pct", _t4)       # 1/2.04 + 1/2.04 -> +2 %
-    lo.add_quote("h2h", "home", Quote("Bet365", 2.04)); lo.add_quote("h2h", "away", Quote("TipsportCZ", 2.04))
-    hi = Event("hi", "tennis", "L", "High FC", "Four Pct", _t4)      # 2.08 + 2.08 -> +4 %
-    hi.add_quote("h2h", "home", Quote("Bet365", 2.08)); hi.add_quote("h2h", "away", Quote("TipsportCZ", 2.08))
+    # futbal sa od 10. 11. počíta len ako 1 / X / 2 (trojcestný výsledok)
+    lo = Event("lo", "soccer", "L", "Low FC", "Two Pct", _t4)       # 3 × 1/3.05 -> +1,7 %
+    for _o, _b in (("home", "Bet365"), ("draw", "TipsportCZ"), ("away", "Bet365")):
+        lo.add_quote("h2h", _o, Quote(_b, 3.05))
+    hi = Event("hi", "soccer", "L", "High FC", "Four Pct", _t4)      # 3 × 1/3.2 -> +6,7 %
+    for _o, _b in (("home", "Bet365"), ("draw", "TipsportCZ"), ("away", "Bet365")):
+        hi.add_quote("h2h", _o, Quote(_b, 3.2))
     class _P4:
         name = "x"
         def fetch(self): return [lo, hi]
@@ -548,8 +571,9 @@ def run():
     _t2 = datetime.now(timezone.utc) + timedelta(hours=3)
     evs = []
     for i in range(2):
-        q = Event(f"q{i}", "tennis", "L", f"Tim{i}", f"Hostia{i}", _t2)
-        q.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 2.2)); q.add_quote("h2h", "away", Quote("FortunaSK", 2.2))
+        q = Event(f"q{i}", "soccer", "L", f"Tim{i}", f"Hostia{i}", _t2)
+        for _o, _b in (("home", "Pinnacle (PS3838)"), ("draw", "FortunaSK"), ("away", "Pinnacle (PS3838)")):
+            q.add_quote("h2h", _o, Quote(_b, 3.3))      # futbal len ako 1 / X / 2
         evs.append(q)
     class _P2:
         name = "x"
@@ -594,8 +618,9 @@ def run():
         def edit(self, mid, text): return False
         def send(self, text): self.sent.append(text); return 99
     _te = datetime.now(timezone.utc) + timedelta(hours=2)
-    eu = Event("eu", "tennis", "L", "Edit", "Fail", _te)
-    eu.add_quote("h2h", "home", Quote("Bet365", 2.2)); eu.add_quote("h2h", "away", Quote("TipsportCZ", 2.2))
+    eu = Event("eu", "soccer", "L", "Edit", "Fail", _te)
+    for _o, _b in (("home", "Bet365"), ("draw", "TipsportCZ"), ("away", "Bet365")):
+        eu.add_quote("h2h", _o, Quote(_b, 3.15))         # futbal len ako 1 / X / 2, zisk ~5 % (pod WARN_ABOVE)
     _old = (_mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE, _mm.TRACKER.path if hasattr(_mm.TRACKER, "path") else None)
     _d = _P(_tf.mkdtemp())
     _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _d / "h.jsonl", _d / "s.json", _d / "st.json"
@@ -604,10 +629,11 @@ def run():
     class _P1:
         name = "x"
         def fetch(self): return [eu]
-    sb0 = find_surebets([eu], 100, 0, 30)[0]
-    k = _mm._stable_ekey(eu) or f"tennis|Edit|Fail|{_te.isoformat()}"
     import time as _tt
     from . import config as _cfg
+    # zisk sa počíta pre zaokrúhlené vklady (10. 11. fix/zisk-po-zaokruhleni) – základ musí byť rovnaký ako pri skene
+    sb0 = find_surebets([eu], 100, 0, 30, round_to=_cfg.STAKE_ROUND)[0]
+    k = _mm._stable_ekey(eu) or f"soccer|Edit|Fail|{_te.isoformat()}"
     sent = {k: {"profit": sb0.profit_pct - (_cfg.RESEND_DELTA + _cfg.RESEND_BIG) / 2, "at": _tt.time(), "first_at": _tt.time(), "mid": 5,
                 "start": _te.timestamp()}}
     n = _N()
@@ -640,10 +666,12 @@ def run():
     ce.add_quote("totals_2.5", "over", Quote("Stake", 2.15, updated=_tl.time()))
     ce.add_quote("totals_2.5", "under", Quote("Melbet", 2.05, updated=_tl.time()))
     ce.add_quote("totals_2.5", "under", Quote("Bet365", 1.80, updated=_tl.time()))
-    me = Event("me", "tennis", "L", "Main FC", "Classic United", _t3)
-    me.add_quote("h2h", "home", Quote("Bet365", 2.15, updated=_tl.time()))
-    me.add_quote("h2h", "away", Quote("TipsportCZ", 2.05))
-    me.add_quote("h2h", "away", Quote("Thunderpick", 2.40, updated=_tl.time()))   # krypto nesmie zakryť Tipsport
+    me = Event("me", "soccer", "L", "Main FC", "Classic United", _t3)
+    # futbal len ako 1 / X / 2 (dvojcestný h2h už nie je surebet), zisk ~5 %
+    me.add_quote("h2h", "home", Quote("Bet365", 3.15, updated=_tl.time()))
+    me.add_quote("h2h", "draw", Quote("Bet365", 3.15, updated=_tl.time()))
+    me.add_quote("h2h", "away", Quote("TipsportCZ", 3.15))
+    me.add_quote("h2h", "away", Quote("Thunderpick", 3.40, updated=_tl.time()))   # krypto nesmie zakryť Tipsport
     class _P3:
         name = "x"
         def fetch(self): return [ce, me]
@@ -797,9 +825,10 @@ def run():
         _os9.chdir(_cwd9)
     # Bez horného stropu: 40 % surebet sa nájde (predtým MAX_PROFIT 30 % ho zahodil)
     from . import config as _c10
-    big = Event("big", "tennis", "L", "Big FC", "Forty Pct", datetime.now(timezone.utc) + timedelta(hours=2))
-    big.add_quote("h2h", "home", Quote("Bet365", 2.8)); big.add_quote("h2h", "away", Quote("TipsportCZ", 2.8))
-    assert find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct == 40.0 and _c10.MAX_PROFIT == float("inf")
+    big = Event("big", "soccer", "L", "Big FC", "Forty Pct", datetime.now(timezone.utc) + timedelta(hours=2))
+    for _o10, _b10 in (("home", "Bet365"), ("draw", "Bet365"), ("away", "TipsportCZ")):   # futbal len 1 / X / 2
+        big.add_quote("h2h", _o10, Quote(_b10, 4.2))
+    assert round(find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct, 2) == 40.0 and _c10.MAX_PROFIT == float("inf")
     import json as _j10
     _j10.loads(_j10.dumps({"max_profit": None}))
     # Bet365 mierne nad Pinnaclom (+7 %) -> tip ide s ⚠️ (používateľ overil, že kurz býva reálny); +13 % -> neposlať

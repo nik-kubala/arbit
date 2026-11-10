@@ -25,6 +25,9 @@ def _book_label(label: str, bookmaker: str) -> str:
 def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
     if market.startswith("1h_"):
         return "1. polčas – " + _label(market[3:], outcome, sport, home, away)
+    if market.startswith("set1_"):         # tenis: víťaz 1. setu
+        team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+        return f"Víťaz 1. setu: {team}"
     if market.startswith("rt_"):           # hokej, riadny čas (bez predĺženia)
         base = market[3:]
         if base.startswith("ah_"):
@@ -34,6 +37,11 @@ def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str
         if base.startswith("totals_"):
             return f"Počet gólov (riadny čas): {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
         return _label(base, outcome, sport, home, away) + " (riadny čas)"
+    if market.startswith(("home_", "away_")):    # góly len jedného tímu
+        who = (home if market.startswith("home_") else away) or ("domácich" if market.startswith("home_") else "hostí")
+        base = market.split("_", 1)[1]
+        if base.startswith("totals_"):
+            return f"Počet gólov tímu {who}: {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
     if market.startswith("sets_"):         # volejbal: sety
         base = market[5:]
         if base.startswith("ah_"):
@@ -42,6 +50,9 @@ def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str
             return f"Handicap setov: {team} {line:+.1f}"
         if base.startswith("totals_"):
             return f"Počet setov: {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
+    if market.startswith("dnb_") and outcome in ("home", "away"):
+        team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+        return f"Stávka bez remízy: {team} (pri remíze sa stávka vráti)"
     if outcome in DC_LABELS:
         return DC_LABELS[outcome] + (" – riadny čas" if market.startswith("crossot_") else "")
     if market.startswith("crossot_"):
@@ -77,8 +88,14 @@ def market_label(market: str) -> str:
         return "1. polčas " + market_label(market[3:])
     if market.startswith("rt_"):
         return market_label(market[3:]) + " (riadny čas)"
+    if market.startswith("set1_"):
+        return "1. set víťaz"
     if market.startswith("sets_"):
         return "Sety " + market_label(market[5:])
+    if market.startswith(("home_", "away_")):
+        return ("Domáci " if market.startswith("home_") else "Hostia ") + market_label(market.split("_", 1)[1])
+    if market.startswith("dnb_"):
+        return {"dnb_home": "Bez remízy 1 vs X2", "dnb_away": "Bez remízy 2 vs 1X"}.get(market, market)
     if market.startswith("crossot_"):
         return {"crossot_home": "1 (s predĺž.) vs X2", "crossot_away": "2 (s predĺž.) vs 1X"}[market]
     if market.startswith("cross_"):

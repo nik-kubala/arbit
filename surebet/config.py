@@ -54,6 +54,12 @@ EXTENSION_BOOKS = _list("EXTENSION_BOOKS", "fortuna,nike,doxxbet")   # z Chrome 
 # Pred odoslaním tipu s Tipsportom stiahne rozšírenie zápas priamo z tipsport.sk a tip ide von len ak platí.
 # Ak rozšírenie do TIPSPORT_WEB_WAIT s neodpovie (Chrome zavretý), tip ide ako doteraz s poznámkou.
 TIPSPORT_WEB_VERIFY = os.getenv("TIPSPORT_WEB_VERIFY", "1") == "1"
+# 10. 11. 2026: overenie Bet365 pred odoslaním tipu – automat v Chrome otvorí detail zápasu prednostne (futbal).
+BET365_WEB_VERIFY = os.getenv("BET365_WEB_VERIFY", "1") == "1"
+BET365_WEB_WAIT = float(os.getenv("BET365_WEB_WAIT", "25"))   # s; bez odpovede ide tip s ⚠️ ako doteraz
+# Stránka zápasu „nie je k dispozícii“: 1 = tip zahodiť, 0 = poslať s ⚠️. 10. 11.: pri ITF tenise vedie odkaz z PulseScore
+# na mŕtvu adresu, hoci zápas na Bet365 je (Taka Yua – Lomakin: surebet platil aj pri skutočnom kurze 1,63) -> predvolene 0.
+BET365_UNAVAILABLE_REJECT = os.getenv("BET365_UNAVAILABLE_REJECT", "0") == "1"
 TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "5"))   # 9. 11.: 8 -> 5 s
 # „takmer surebety“ s Tipsportom dotiahnuť z tipsport.sk vopred – max. toľko zápasov za minútu (účet používateľa!)
 TIPSPORT_NEAR_PER_MIN = int(os.getenv("TIPSPORT_NEAR_PER_MIN", "6"))
@@ -169,6 +175,39 @@ TELEGRAM_CRYPTO_TOKEN = os.getenv("TELEGRAM_CRYPTO_TOKEN", "")      # prázdne =
 TELEGRAM_CRYPTO_CHAT_ID = os.getenv("TELEGRAM_CRYPTO_CHAT_ID", "")  # prázdne = hlavný chat
 # V hlavnom kanáli sú krypto stávkovky len tiché (história) – nesmú zakryť ani nahradiť tipy Bet365/Tipsport
 SILENT_BOOKS += [n for n in CRYPTO_NAMES if n not in SILENT_BOOKS]
+
+# REGIONÁLNE TRHY (10. 11. 2026, návrh používateľa): stávkovky trhu sa porovnávajú LEN medzi sebou, každý trh má vlastný
+# Telegram. MARKETS=uk,it… ; MARKET_<ID>_BOOKS = slugy PulseScore; MARKET_<ID>_CHAT_ID / _TOKEN / _NAME. Pozri regional.py.
+MARKET_LABELS = {"uk": "UK & Ireland", "us": "US Sportsbooks", "au": "Australia & New Zealand", "de": "Germany & Austria",
+                 "eu": "Continental Europe", "fr": "France", "it": "Italy"}
+# slugy, ktoré scanner už zbiera inými zdrojmi (nesťahujú sa znova) -> názov stávkovky v scanneri
+MARKET_DEFAULT_BOOKS = {     # slugy PulseScore overené 10. 11. 2026 (dokumentácia /api/<slug>/doc-json)
+    "uk": "bet365,willhill,ladbrokes,paddypower,betfred,skybet,betfair-sb,betmgm-couk,10bet,betway,starsports,netbet,"
+          "unibet-uk,fitzdares-uk,888sport-uk,boylesports-uk",
+    "us": "draftkings,fanduel,betmgm,betrivers,hardrock,betparx,borgata",
+    "au": "unibetau,sportsbet-com-au,betright,tab,ladbrokes-au,betdeluxe-au,betr-au",
+    "de": "betano-de,admiralbet-de,neobet,merkur,betathome,bwin-de,winamax-de,interwetten-de,tipwin-de",
+    "eu": "bwin,betmgm-nl,tipsport,chance,mozzart,winamax-es,betano-cz,fortuna-sk,doxxbet-sk",
+    "fr": "betclic,unibet-fr,winamax,pmu",
+    "it": "sisal,eplay24-it,eurobet-it,betpoint-it,planetwin365-it"}
+MARKET_EXISTING = {"bet365": "Bet365", "tipsport": "TipsportCZ", "fortuna-sk": "FortunaSK", "doxxbet-sk": "DOXXbet"}
+MARKETS = [m.lower() for m in _list("MARKETS")]
+MARKET_SEND = os.getenv("MARKET_SEND", "0") == "1"                  # 0 = len zápis do market_tips.jsonl
+MARKET_MIN_PROFIT = float(os.getenv("MARKET_MIN_PROFIT", "3.0"))    # % (nikdy menej ako SEND_MIN_PROFIT)
+MARKET_MAX_AGE_MIN = float(os.getenv("MARKET_MAX_AGE_MIN", "10"))   # starší kurz nepoužiť (0 = bez limitu)
+MARKET_INTERVAL_SEC = int(os.getenv("MARKET_INTERVAL_SEC", "120"))  # kolo každej stávkovky trhu raz za X s
+# len športy, kde trhy znamenajú u všetkých to isté (hokej: riadny čas vs. predĺženie -> zatiaľ nie)
+MARKET_SPORTS = _list("MARKET_SPORTS", "soccer,tennis")
+MARKET_SPORT_KEYS = {x.replace("-", "") for x in MARKET_SPORTS}
+MARKET_DEFS: dict = {}
+for _m in MARKETS:
+    _slugs = [b.lower() for b in _list(f"MARKET_{_m.upper()}_BOOKS", MARKET_DEFAULT_BOOKS.get(_m, ""))]
+    if len(_slugs) >= 2:
+        MARKET_DEFS[_m] = {"name": os.getenv(f"MARKET_{_m.upper()}_NAME", "") or MARKET_LABELS.get(_m, _m.upper()),
+                           "slugs": _slugs,
+                           "token": os.getenv(f"MARKET_{_m.upper()}_TOKEN", ""),
+                           "chat": os.getenv(f"MARKET_{_m.upper()}_CHAT_ID", "")}
+
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 # Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
 # Prematch: len zápasy, ktoré začínajú do X hodín (vzdialenejšie majú staré kurzy a zbytočne berú requesty)
@@ -176,10 +215,22 @@ MAX_HOURS_AHEAD = float(os.getenv("MAX_HOURS_AHEAD", "168"))  # 7 dní; existuj�
 PULSESCORE_NEAR_HOURS = float(os.getenv("PULSESCORE_NEAR_HOURS", "32"))
 PULSESCORE_FAR_INTERVAL_SEC = max(30, float(os.getenv("PULSESCORE_FAR_INTERVAL_SEC", "300")))
 HYBRID_ENABLED = os.getenv("HYBRID_ENABLED", "0") == "1"
+# Hybrid "v tieni" (10. 11.): bežný sken ostáva nezmenený (Fortuna/DOXXbet z Chrome), vedľa neho sa z rovnakých dát
+# spočíta aj hybrid (PulseScore + Chrome) a porovná sa, čo by našiel navyše/menej. Nič sa neposiela.
+HYBRID_SHADOW = os.getenv("HYBRID_SHADOW", "0") == "1"
+HYBRID_SHADOW_EVERY_SEC = max(10, int(os.getenv("HYBRID_SHADOW_EVERY_SEC", "60")))
 HYBRID_PS_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_PS_MAX_AGE_SEC", "120")))
 HYBRID_CHROME_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_MAX_AGE_SEC", "120")))
 HYBRID_CHROME_FAR_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_FAR_MAX_AGE_SEC", "360")))
-HYBRID_TIPSPORT_PER_MIN = max(0, int(os.getenv("HYBRID_TIPSPORT_PER_MIN", "10")))
+# 10. 11. používateľ: účty má všade a Tipsport smie ísť rovnako ako ostatné -> 10/min a 1 za sken zvýšené na 45/min a 5 za sken
+# (strop tempa v Chrome rozšírení ostáva 1 požiadavka/s na kartu tipsport.sk). Návrat: 10 a 1.
+HYBRID_TIPSPORT_PER_MIN = max(0, int(os.getenv("HYBRID_TIPSPORT_PER_MIN", "45")))
+# 10. 11.: doplňanie starých kurzov z PulseScore cez Chrome – server posiela zoznam zápasov so starým PS (podľa blízkosti k surebetu),
+# Chrome ich obnovuje prednostne (detail zápasu každých HYBRID_FILL_SEC). Fortuna max. HYBRID_FILL_FORTUNA zápasov, DOXXbet HYBRID_FILL_DOXX.
+HYBRID_FILL_FORTUNA = max(0, int(os.getenv("HYBRID_FILL_FORTUNA", "120")))
+HYBRID_FILL_DOXX = max(0, int(os.getenv("HYBRID_FILL_DOXX", "50")))
+HYBRID_FILL_SEC = max(10, int(os.getenv("HYBRID_FILL_SEC", "60")))
+HYBRID_TIPSPORT_PER_SCAN = max(1, int(os.getenv("HYBRID_TIPSPORT_PER_SCAN", "5")))
 # Tipsport: blízke zápasy každé kolo. far_every je záloha pre klientov bez časového plánovania.
 TIPSPORT_NEAR_HOURS = float(os.getenv("TIPSPORT_NEAR_HOURS", "24"))
 TIPSPORT_FAR_EVERY = int(os.getenv("TIPSPORT_FAR_EVERY", "3"))
@@ -237,3 +288,18 @@ EXT_HOT_MAX_DOXX = int(os.getenv("EXT_HOT_MAX_DOXX", "5"))
 
 # Pilot: iba otvorený futbalový detail Bet365 v Chrome. Predvolene vypnuté.
 BET365_CHROME_HYBRID = os.getenv("BET365_CHROME_HYBRID", "0") == "1"
+# 10. 11. 2026: Chrome automat číta aj ZOZNAMY zápasov Bet365 (1/X/2) – nezávisle od PulseScore.
+# J<číslo> = prehľad oblasti (J99 top ligy, J1 UK, J3 UEFA, J8 Španielsko, J15 Francúzsko, J5 reprezentácie, J17 Európa,
+# J13 zvyšok sveta, J12 Amerika), E<číslo> = stránka jednej ligy (číslo z adresy .../D1002/E114288831/G40/).
+# Prázdne = zoznamy vypnuté. Platí len pri BET365_CHROME_HYBRID=1.
+BET365_CHROME_LISTS = [x.strip() for x in os.getenv("BET365_CHROME_LISTS", "J99,J1,J3,J8,J15,J5,J17,J13,J12").split(",") if x.strip()]
+BET365_LIST_PERIOD = int(float(os.getenv("BET365_LIST_PERIOD", "2002")))     # kód obdobia v adrese prehľadu (F^2002)
+BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # ako často ten istý zoznam znova
+BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
+# Detail z Chrome smie doplniť Bet365 trhy aj bez PulseScore (zápas sa overí menami a časom). 0 = len s PS kontextom.
+BET365_CHROME_STANDALONE = os.getenv("BET365_CHROME_STANDALONE", "1") == "1"
+
+
+# stávkovky trhov, ktoré treba stiahnuť z PulseScore navyše, a tie, čo nepatria do hlavného skenu
+MARKET_FETCH = sorted({b for m in MARKET_DEFS.values() for b in m["slugs"]
+                       if b not in MARKET_EXISTING and b not in PULSESCORE_BOOKS and b not in CRYPTO_BOOKS})

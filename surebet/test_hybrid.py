@@ -21,7 +21,7 @@ class HybridTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.patches = [patch.object(ext, "ROOT", Path(self.tmp.name)), patch.object(ext, "verify_online", return_value=False),
                         patch.multiple(config, HYBRID_ENABLED=True, HYBRID_PS_MAX_AGE_SEC=120,
-                                       HYBRID_CHROME_MAX_AGE_SEC=120, HYBRID_TIPSPORT_PER_MIN=10)]
+                                       HYBRID_CHROME_MAX_AGE_SEC=120, HYBRID_TIPSPORT_PER_MIN=10, HYBRID_TIPSPORT_PER_SCAN=1)]
         for p in self.patches:
             p.start(); self.addCleanup(p.stop)
         hybrid._CACHE.clear(); hybrid._REQUESTED.clear(); hybrid._BUDGET.clear()
@@ -146,6 +146,112 @@ class HybridTests(unittest.TestCase):
             hybrid.apply(events,now=self.now+64)
             self.assertIn("110",{c.args[1] for c in request.call_args_list[10:]})
             self.assertIn("111",{c.args[1] for c in request.call_args_list[10:]})
+
+    def test_tipsport_several_requests_per_scan_within_minute_budget(self):
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(300,320)]
+        with patch.multiple(config,HYBRID_TIPSPORT_PER_MIN=12,HYBRID_TIPSPORT_PER_SCAN=5), \
+                patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            hybrid.apply(events,now=self.now)
+            self.assertEqual(request.call_count,5)
+            hybrid.apply(events,now=self.now+2)
+            self.assertEqual(request.call_count,10)
+            hybrid.apply(events,now=self.now+4)
+            self.assertEqual(request.call_count,12)      # minútový strop
+            ids=[c.args[1] for c in request.call_args_list]
+            self.assertEqual(len(ids),len(set(ids)))     # žiadny zápas dvakrát
+
+    def test_tipsport_budget_prefers_matches_near_surebet(self):
+        """10. 11.: rozpočet 10/min sa neminie naslepo – najprv zápas, ktorý je najbližšie k surebetu."""
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(200,206)]
+        near_id="205"   # najneskôr v poradí podľa času/poslednej žiadosti, ale najbližšie k surebetu
+        score=lambda e: 5.0 if any(near_id in (q.link or "") for outs in e.markets.values()
+                                   for qs in outs.values() for q in qs) else -20.0
+        with patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            hybrid.apply(events,now=self.now,priority=score)
+            self.assertEqual(request.call_args_list[0].args[1],near_id)
+            hybrid.apply(events,now=self.now+3,priority=lambda e:1/0)   # chybná priorita nezhodí sken
+            self.assertEqual(request.call_count,2)
+
+    def test_doxxbet_ps_fresh_wins_stale_ps_uses_chrome_and_plan_lists_fresh(self):
+        fresh = self.apply(self.ev("pulsescore", 10, 5, book="DOXXbet"), self.ev("chrome", 3, 4, book="DOXXbet"))
+        prices = [q.price for q in fresh.markets["h2h"]["home"] if q.bookmaker == "DOXXbet"]
+        self.assertEqual(prices, [5])                       # čerstvý PulseScore má prednosť
+        self.assertEqual(hybrid.plan()["doxxbet_fresh"], ["ufo:mtch:test"])
+        stale = self.apply(self.ev("pulsescore", 1000, 5, book="DOXXbet"), self.ev("chrome", 3, 4, book="DOXXbet"))
+        prices = [q.price for q in stale.markets["h2h"]["home"] if q.bookmaker == "DOXXbet"]
+        self.assertEqual(prices, [4])                       # staré PS nahradí novší Chrome
+        self.assertEqual(hybrid.plan()["doxxbet_fresh"], [])
+
+    def test_shadow_finds_surebet_only_hybrid_sees_and_never_touches_prod(self):
+        """Tieňový režim: PulseScore Fortuna doplní surebet, ktorý Chrome zdroj nemá; ostrý zoznam ostáva nedotknutý."""
+        from . import hybrid_shadow
+        from .arbitrage import find_surebets
+        start = datetime.now(timezone.utc) + timedelta(hours=5)
+        def make(id_, book, prices, origin, age):
+            e = Event(id_, "soccer", "test", "Slovan", "Kosice", start)
+            for o, p in zip(["home", "draw", "away"], prices):
+                e.add_quote("h2h", o, Quote(book, p, None, self.now - age, ref="r", origin=origin))
+            return e
+        pin = make("pin:1", "Pinnacle (PS3838)", [3.0, 2.0, 2.0], "pulsescore", 5)
+        ps_f = make("ps-fortuna-sk:9", "FortunaSK", [1.5, 4.0, 4.0], "pulsescore", 10)
+        sources, shadow = hybrid_shadow.split([[pin], [ps_f]])
+        self.assertEqual(shadow, [ps_f]); self.assertEqual(sources, [[pin], []])
+        find = lambda evs: find_surebets(evs, 100, 1, 100)
+        prod_events = merge_sources(sources)
+        before = dict(hybrid._PLAN)
+        with patch.object(hybrid_shadow, "FILE", Path(self.tmp.name) / "shadow.jsonl"):
+            row = hybrid_shadow.run(prod_events, sources, shadow, find, now=self.now, force=True)
+            summ = hybrid_shadow.summary(hours=1, path=Path(self.tmp.name) / "shadow.jsonl")
+        self.assertEqual((summ["samples"], summ["unique_only_hybrid"]), (1, 1))
+        self.assertEqual((row["prod"], row["hybrid"]), (0, 1))
+        self.assertEqual(len(row["only_hybrid"]), 1); self.assertEqual(row["only_prod"], [])
+        self.assertEqual(row["age_hybrid"]["FortunaSK"]["events"], 1)
+        self.assertEqual(row["age_prod"]["FortunaSK"]["events"], 0)
+        self.assertNotIn("FortunaSK", {q.bookmaker for outs in prod_events[0].markets.values()
+                                        for qs in outs.values() for q in qs})   # ostrý zoznam sa nezmenil
+        self.assertEqual(hybrid._PLAN, before)    # dry: plán pre Chrome sa nemení
+
+    def test_shadow_requests_tipsport_but_keeps_plan_and_stats(self):
+        events=[self.ev("pulsescore",1000,2,book="TipsportCZ",match_id=str(n)) for n in range(400,410)]
+        plan_before,stats_before=dict(hybrid._PLAN),dict(hybrid._STATS)
+        with patch.multiple(config,HYBRID_TIPSPORT_PER_MIN=8,HYBRID_TIPSPORT_PER_SCAN=1), \
+                patch.object(ext,"verify_online",return_value=True),patch.object(ext,"request_verify") as request:
+            counts=hybrid.apply(events,now=self.now,dry=True,requests=True,per_scan=8)
+            self.assertEqual(request.call_count,8); self.assertEqual(counts["tipsport_requested"],8)
+            hybrid.apply(events,now=self.now+1,dry=True)          # dry bez requests: nič ďalšie
+            self.assertEqual(request.call_count,8)
+        self.assertEqual((hybrid._PLAN,hybrid._STATS),(plan_before,stats_before))
+
+    def test_by_book_diagnostics_explain_stale_fallback(self):
+        e = self.apply(self.ev("pulsescore", 1000, 5, book="DOXXbet"))      # staré PS, žiadny Chrome
+        self.assertEqual(e.markets["h2h"]["home"][0].price, 5)
+        counts = hybrid.apply(merge_sources([[self.ev("pulsescore", 1000, 5, book="DOXXbet")]]), now=self.now, dry=True)
+        bb = counts["by_book"]["DOXXbet"]
+        self.assertEqual((bb["stale"], bb["stale_no_chrome"], bb["stale_age_med"]), (1, 1, 1000))   # 1 trh
+        self.assertEqual(counts["by_book"]["FortunaSK"]["stale"], 0)
+
+    def test_fill_plan_lists_stale_ps_matches_by_closeness_and_caps(self):
+        def mk(i, age, book):
+            e = Event(f"ps-{i}", "soccer", "test", f"Home{i}", f"Away{i}", datetime.now(timezone.utc) + timedelta(hours=3 + i))
+            for o in ["home", "draw", "away"]:
+                e.add_quote("h2h", o, Quote(book, 3.0, None, self.now - age, ref=f"ref{i}", origin="pulsescore"))
+            return e
+        evs = [mk(1, 900, "FortunaSK"), mk(2, 900, "FortunaSK"), mk(3, 10, "FortunaSK"), mk(4, 900, "FortunaSK"),
+               mk(5, 600, "DOXXbet")]
+        near = {"Home1": -5.0, "Home2": 1.0, "Home4": -1.0, "Home5": 0.0}
+        priority = lambda e: near.get(e.home, -99)
+        with patch.multiple(config, HYBRID_FILL_FORTUNA=2, HYBRID_FILL_DOXX=5, HYBRID_FILL_SEC=45):
+            hybrid.apply(evs, now=self.now, priority=priority)
+        plan = hybrid.plan()
+        self.assertEqual(plan["fortuna_fill"], ["ref2", "ref4"])      # najbližšie k surebetu, strop 2, čerstvé (3) vynechané
+        self.assertEqual(plan["doxxbet_fill"], ["ref5"])
+        self.assertEqual(plan["fill_sec"], 45)
+        self.assertIn("ref3", plan["fortuna_fresh"])
+        self.assertEqual(hybrid.stats()["fill_fortuna"], 2)
+
+    def test_nike_is_not_touched_by_hybrid(self):
+        e = self.apply(self.ev("pulsescore", 1000, 5, book="NikeSK"))
+        self.assertEqual([q.price for q in e.markets["h2h"]["home"]], [5])
 
     def test_factory_keeps_both_fortuna_sources_and_tipsport(self):
         from .main import build_providers

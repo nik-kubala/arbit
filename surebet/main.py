@@ -83,8 +83,14 @@ def build_providers(demo: bool):
         raise SystemExit("Hybrid vyžaduje extension v PROVIDERS a PULSESCORE_KEY.")
     ps_books = list(config.PULSESCORE_BOOKS)
     ps_books += [b for b in config.CRYPTO_BOOKS if b not in ps_books]   # krypto režim: vlastný limit každej stávkovky
-    if config.HYBRID_ENABLED and "fortuna-sk" not in ps_books:
-        ps_books.append("fortuna-sk")
+    ps_real = list(ps_books)       # zdroje, ktoré naozaj nahrádzajú Chrome (bez tieňových)
+    ps_books += [b for b in config.MARKET_FETCH if b not in ps_books]   # regionálne trhy (regional.py)
+    if config.HYBRID_ENABLED or config.HYBRID_SHADOW:
+        for _b in ("fortuna-sk", "doxxbet-sk"):     # 10. 11.: hybrid aj pre DOXXbet (je na PulseScore)
+            if _b not in ps_books:
+                ps_books.append(_b)
+    if config.HYBRID_ENABLED:
+        ps_real = list(ps_books)
     if "tipsport" in config.PROVIDERS:
         from .providers.tipsport import Tipsport
         providers.append(Tipsport())
@@ -92,14 +98,16 @@ def build_providers(demo: bool):
         from .providers import Throttled
         from .providers.extension import ExtensionFeed
         extension_books = list(config.EXTENSION_BOOKS)
-        if config.HYBRID_ENABLED and "fortuna" not in extension_books:
-            extension_books.append("fortuna")
+        for _b in (("fortuna", "doxxbet") if config.HYBRID_ENABLED else ()):
+            if _b not in extension_books:
+                extension_books.append(_b)
         for book in extension_books:
-            if book == "fortuna" and "fortuna-sk" in ps_books and config.PULSESCORE_KEY and not config.HYBRID_ENABLED:
-                continue   # jeden aktívny zdroj Fortuny; nemiešať staré a nové kurzy tej istej stávkovky
+            if config.PULSESCORE_KEY and not config.HYBRID_ENABLED and (
+                    (book == "fortuna" and "fortuna-sk" in ps_real) or (book == "doxxbet" and "doxxbet-sk" in ps_real)):
+                continue   # jeden aktívny zdroj stávkovky; nemiešať staré a nové kurzy tej istej stávkovky
             f = ExtensionFeed(book, config.INGEST_MAX_AGE_MIN, config.MAX_HOURS_AHEAD)
             providers.append(Throttled(f, 2, f.name, group=f.group))   # 9. 11.: 5 -> 2 s (tipy zo SK o ~3 s skôr)
-    if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in ps_books and config.PULSESCORE_KEY):
+    if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in ps_real and config.PULSESCORE_KEY):
         from .providers import Throttled
         from .providers.fortuna import Fortuna
         providers.append(Throttled(Fortuna(max_hours=config.MAX_HOURS_AHEAD, detail_max=config.FORTUNA_DETAIL_MAX),
@@ -112,7 +120,7 @@ def build_providers(demo: bool):
         providers.append(Throttled(OddsPapi(config.ODDSPAPI_KEY, config.ODDSPAPI_TOURNAMENTS,
                                             config.ODDSPAPI_BOOKMAKERS),
                                    config.ODDSPAPI_INTERVAL_SEC, "OddsPapi"))
-    if "pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED:
+    if "pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED or config.HYBRID_SHADOW:
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env.")
         from .providers.pulsescore import PulseScoreBook, PulseScoreTipsport
@@ -148,7 +156,9 @@ def build_providers(demo: bool):
     if ps_books and config.PULSESCORE_KEY:
         from .providers.pulsescore import PulseScoreBook
         for book in ps_books:
-            p = PulseScoreBook(config.PULSESCORE_KEY, book, config.PULSESCORE_BOOKS_SPORTS,
+            _mkt = book in config.MARKET_FETCH
+            p = PulseScoreBook(config.PULSESCORE_KEY, book,
+                               config.MARKET_SPORTS if _mkt else config.PULSESCORE_BOOKS_SPORTS,
                                near_hours=config.PULSESCORE_NEAR_HOURS,
                                far_interval_sec=config.PULSESCORE_FAR_INTERVAL_SEC,
                                max_hours=config.MAX_HOURS_AHEAD)
@@ -156,6 +166,8 @@ def build_providers(demo: bool):
             # stávkoviek každé 2 s je podozrivé z 429 na Bet365 (prvé 429 hneď po zapnutí krypto zberu)
             iv = config.CRYPTO_INTERVAL_SEC if (book in config.CRYPTO_BOOKS and book not in config.PULSESCORE_BOOKS) \
                 else config.PULSESCORE_BOOKS_INTERVAL_SEC
+            if _mkt:
+                iv = config.MARKET_INTERVAL_SEC
             providers.append(Throttled(p, iv, p.name, group=p.group))
     if "polymarket" in config.PROVIDERS:
         from .providers.polymarket import Polymarket
@@ -835,9 +847,8 @@ _TS_FAMILIES = ("h2h", "dc", "totals_", "1h_totals_", "ah_", "btts")
 def _swap_leg(key: str, out: str) -> tuple[str, str]:
     """Kľúč a výsledok z pohľadu stávkovky, ktorá má domácich a hostí naopak."""
     o = {"home": "away", "away": "home", "1X": "X2", "X2": "1X"}.get(out, out)
-    if key.startswith("ah_"):
-        from .markets import swapped_key
-        key = swapped_key(key)
+    from .markets import swapped_key
+    key = swapped_key(key)    # ah_, rt_ah_, sets_ah_ aj home_/away_totals_
     return key, o
 
 
@@ -866,8 +877,8 @@ def _tipsport_web_check(best):
             return "wait", best, ""
         return "ok", best, "\n⚠️ <i>Tipsport neoverený priamo (Chrome s rozšírením neodpovedal)</i>"
     data, ts = fresh
-    home, away, mk = ext.tipsport_markets(data)
     ev = best.event
+    home, away, mk = ext.tipsport_markets(data, ev.sport)
     swapped = (similarity(home, ev.away) + similarity(away, ev.home)) > (similarity(home, ev.home) + similarity(away, ev.away))
     prices, new_legs, changed = [], [], []
     for l in best.legs:
@@ -895,6 +906,86 @@ def _tipsport_web_check(best):
         return "reject", best, ""
     new_legs = [replace(l, stake=st) for l, st in zip(new_legs, stakes)]
     note = f"\n✅ <i>Tipsport overený priamo na tipsport.sk (pred {max(0, int(now - ts))} s)"
+    note += f", kurz {', '.join(changed)}</i>" if changed else "</i>"
+    return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
+
+
+_B365_PEND: dict[str, float] = {}     # Bet365 ID zápasu -> kedy sme žiadali overenie v Chrome
+
+
+def _bet365_web_check(best):
+    """("wait"|"reject"|"ok"|"skip", surebet, poznámka). Bet365 noha sa overí kurzom priamo zo stránky Bet365:
+    automat v Chrome otvorí detail zápasu prednostne. "skip" = overenie sa nedá použiť (iný šport, automat nebeží)."""
+    from dataclasses import replace
+    from .arbitrage import calc_stakes, leg_market
+    from .matcher import similarity
+    from . import bet365_chrome as bc
+    ev = best.event
+    legs = [l for l in best.legs if l.bookmaker == "Bet365"]
+    keys = {leg_market(best.market, l.outcome) for l in legs}
+    comp = ""
+    if ev.sport == "tennis":                    # tenis: len víťaz zápasu; adresa potrebuje aj číslo súťaže
+        tr = next((bc.tennis_route(l.link) for l in legs if bc.tennis_route(l.link)), None)
+        if not tr or keys != {"h2h"}:
+            return "skip", best, ""
+        comp, fi = tr
+    else:
+        fi = next((bc.route_id(l.link) for l in legs if bc.route_id(l.link)), None)
+        if not legs or not fi or ev.sport != "soccer":
+            return "skip", best, ""
+        if not all(k == "h2h" or k.startswith(("ah_", "totals_")) for k in keys):
+            return "skip", best, ""             # dvojitá šanca, polčasy… detail v Chrome zatiaľ nečíta
+    now = time.time()
+    if not bc.runner_alive(now):
+        return "skip", best, ""
+    asked = _B365_PEND.get(fi)
+    if not asked or now - asked > 60:
+        _B365_PEND[fi] = now
+        bc.request_verify(fi, ev.home, ev.away, ev.start.timestamp(), keys, now, ev.sport, comp)
+        return "wait", best, ""
+    cap = bc.fresh_capture(fi, asked, now)
+    if cap is None:
+        if now - asked < config.BET365_WEB_WAIT:
+            return "wait", best, ""
+        return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (automat nestihol odpovedať)</i>"
+    if cap == "unavailable":
+        if config.BET365_UNAVAILABLE_REJECT:
+            log.info("Bet365 Chrome: %s – %s – stránka zápasu na Bet365 nie je k dispozícii – tip neodoslaný", ev.home, ev.away)
+            return "reject", best, ""
+        return "skip", best, ("\n⚠️ <i>Bet365 neoverený: odkaz na zápas neotvoril stránku zápasu – nájdi ho na Bet365 ručne "
+                              "a skontroluj kurz</i>")
+    mk, ts, head = cap
+    sh, sa = similarity(head["home"], ev.home), similarity(head["away"], ev.away)
+    swapped = False
+    if ev.sport == "tennis" and max(sh, sa) < 0.9:      # tenis: stávkovky mávajú hráčov v opačnom poradí
+        xh, xa = similarity(head["home"], ev.away), similarity(head["away"], ev.home)
+        if min(xh, xa) >= 0.9:
+            swapped, sh, sa = True, xh, xa
+    # Tenis: čas začiatku sa medzi stávkovkami líši (program dňa vs. odhad) -> rozhodujú obe mená; futbal: dátum + strana.
+    if (min(sh, sa) < 0.9) if ev.sport == "tennis" else (not bc.date_matches(head["date_label"], ev.start) or max(sh, sa) < 0.9):
+        return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (stránka nesedí so zápasom)</i>"
+    prices, new_legs, changed = [], [], []
+    for l in best.legs:
+        if l.bookmaker != "Bet365":
+            prices.append(l.price)
+            new_legs.append(l)
+            continue
+        price = mk.get(leg_market(best.market, l.outcome), {}).get(
+            {"home": "away", "away": "home"}.get(l.outcome, l.outcome) if swapped else l.outcome)
+        if price is None:
+            log.info("Bet365 Chrome: %s – %s %s %s na stránke nie je – tip neodoslaný", ev.home, ev.away, best.market, l.outcome)
+            return "reject", best, ""
+        if abs(price - l.price) > 1e-9:
+            changed.append(f"{l.price}→{price}")
+        prices.append(price)
+        new_legs.append(replace(l, price=price, updated=ts))
+    profit, stakes = calc_stakes(prices, best.total_stake, config.STAKE_ROUND)
+    if profit < max(config.MIN_PROFIT, config.SEND_MIN_PROFIT):
+        log.info("Bet365 Chrome: %s – %s kurz %s, surebet už neplatí (%.2f %%) – neodoslaný",
+                 ev.home, ev.away, ", ".join(changed) or "?", profit)
+        return "reject", best, ""
+    new_legs = [replace(l, stake=st) for l, st in zip(new_legs, stakes)]
+    note = f"\n✅ <i>Bet365 overený priamo na stránke (pred {max(0, int(now - ts))} s)"
     note += f", kurz {', '.join(changed)}</i>" if changed else "</i>"
     return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
 
@@ -1109,6 +1200,8 @@ def _prune_caches(now: float | None = None) -> None:
     now = now or time.time()
     for k in [k for k, t in _HIGH_SKIP.items() if now - t > 900]:       # logovanie sa opakuje po 5 min
         del _HIGH_SKIP[k]
+    for k in [k for k, t in _B365_PEND.items() if now - t > 3600]:
+        del _B365_PEND[k]
     for k in [k for k, t in _TS_PEND.items() if now - t > 3600]:        # overenie Tipsportu platí ~20 s
         del _TS_PEND[k]
     for k in [k for k, v in _TS_MARKETS.items() if now - v[0] > 600]:   # čítajú sa len súbory ≤ 45 s
@@ -1147,9 +1240,9 @@ def _tipsport_overlay(events: list) -> None:
                 j = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            hit = (mt, (j.get("ts", mt),) + ext.tipsport_markets(j.get("data")))
+            hit = (mt, (j.get("ts", mt), j.get("data")), {})
             _TS_MARKETS[mid] = hit
-        fresh[mid] = hit[1]
+        fresh[mid] = hit
     if not fresh:
         return
     for ev in events:
@@ -1157,7 +1250,10 @@ def _tipsport_overlay(events: list) -> None:
                     if q.bookmaker == "TipsportCZ" and _ts_mid(q.link)), None)
         if mid not in fresh:
             continue
-        ts, home, away, mk = fresh[mid]
+        _, (ts, raw), parsed = fresh[mid]
+        if ev.sport not in parsed:           # trhy podľa športu (hokej: riadny čas ≠ do rozhodnutia)
+            parsed[ev.sport] = ext.tipsport_markets(raw, ev.sport)
+        home, away, mk = parsed[ev.sport]
         swapped = (similarity(home, ev.away) + similarity(away, ev.home)) > (similarity(home, ev.home) + similarity(away, ev.away))
         for key, outs in ev.markets.items():
             for o, qs in outs.items():
@@ -1237,8 +1333,9 @@ def _ext_wanted(events: list) -> None:
         Path("ingest").mkdir(exist_ok=True)
         tmp = Path("ingest/wanted.json.tmp")
         from .hybrid import plan
-        from .bet365_crawl import plan as bet365_plan
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness)}), encoding="utf-8")
+        from .bet365_crawl import plan as bet365_plan, update_known
+        known = update_known(events, time.time()) if config.BET365_CHROME_HYBRID else None
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known, config.BET365_CHROME_LISTS, config.BET365_LIST_PERIOD, config.BET365_LIST_SEC)}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")
@@ -1350,6 +1447,28 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
     return new
 
 
+def _hybrid_shadow_run(events, pair_sources, shadow_events) -> None:
+    """Porovná ostrý sken s hybridom spočítaným z rovnakých dát (nič sa neposiela)."""
+    from . import hybrid_shadow
+
+    def find(evs):
+        return _with_silent(lambda **kw: find_surebets(
+            evs, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
+            max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
+            books=config.MY_BOOKS or None, **kw))
+    row = hybrid_shadow.run(events, pair_sources, shadow_events, find, priority=_closeness)
+    if row and time.time() - _SHADOW_LOG[0] > 600:
+        _SHADOW_LOG[0] = time.time()
+        s = hybrid_shadow.summary(hours=1)
+        log.info("Hybrid tieň (1 h): surebetov ostrý %s / hybrid %s v priemere, navyše %d, chýba %d; vek Fortuna %s -> %s s, DOXX %s -> %s s",
+                 s["avg_prod"], s["avg_hybrid"], s["unique_only_hybrid"], s["unique_only_prod"],
+                 s["age_med_prod"]["FortunaSK"], s["age_med_hybrid"]["FortunaSK"],
+                 s["age_med_prod"]["DOXXbet"], s["age_med_hybrid"]["DOXXbet"])
+
+
+_SHADOW_LOG = [0.0]
+
+
 def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
     started = time.time()
@@ -1358,15 +1477,36 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     t_fetch = time.time()
     if config._OFF:                              # vypnuté športy (napr. hokej) aj z ostatných zdrojov
         sources = [[e for e in src if e.sport.replace("-", "") not in config._OFF] for src in sources]
+    shadow_events = None
+    if not live and config.HYBRID_SHADOW and not config.HYBRID_ENABLED:
+        from .hybrid_shadow import split as _shadow_split
+        sources, shadow_events = _shadow_split(sources)   # tieňové zdroje (PS Fortuna/DOXX) ostrý sken nevidí
     if not live and config.MAX_HOURS_AHEAD:      # vzdialené zápasy (Bet365 ligy) vyhodiť ešte pred párovaním
         lim = datetime.now(timezone.utc) + timedelta(hours=config.MAX_HOURS_AHEAD)
         pair_sources = [[e for e in src if e.start <= lim] for src in sources]
     else:
         pair_sources = sources
+    b365_lists = False
+    if not live and feed is not None and config.BET365_CHROME_HYBRID and config.BET365_CHROME_LISTS \
+            and "extension" in config.PROVIDERS and "soccer" not in config._OFF:
+        try:                                     # Bet365 1/X/2 zo zoznamov v Chrome – ďalší zdroj do párovania
+            from .bet365_chrome import list_events
+            pair_sources = pair_sources + [list_events()]
+            b365_lists = True
+        except Exception:  # noqa: BLE001
+            log.exception("Bet365 zoznamy z Chrome zlyhali")
     events = merge_sources(pair_sources)
+    market_events = None
+    if not live and config.MARKET_DEFS:          # regionálne trhy: vlastný sken; ich stávkovky nejdú do hlavného
+        from . import regional
+        market_events = events
+        events = regional.strip_market_only(events)
+    if b365_lists:
+        from .bet365_chrome import prefer_lists
+        prefer_lists(events)                     # v 1/X/2 ostane jeden zdroj Bet365 (čerstvé PS, inak novší)
     if not live and config.HYBRID_ENABLED:
         from .hybrid import apply
-        _safe(apply, events)
+        _safe(lambda: apply(events, priority=_closeness))   # čerstvý Tipsport najprv pre zápasy blízko surebetu; chyba nezastaví sken
     t_merge = time.time()
     if not live and "extension" in config.PROVIDERS:
         try:
@@ -1378,6 +1518,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         now_dt = datetime.now(timezone.utc)
         horizon = now_dt + timedelta(hours=config.MAX_HOURS_AHEAD) if config.MAX_HOURS_AHEAD else None
         events = [e for e in events if e.start > now_dt and (horizon is None or e.start <= horizon)]
+    if shadow_events is not None:
+        try:
+            _hybrid_shadow_run(events, pair_sources, shadow_events)
+        except Exception:  # noqa: BLE001 – tieň nesmie zhodiť ostrý sken
+            log.exception("Hybrid tieň zlyhal")
     if live:
         _research(events)                      # pred filtrom: zapíše aj kandidátov, ktorých ochrany zahodia
         _safe(_track, events, True)
@@ -1524,6 +1669,16 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                              best.event.home, best.event.away, best.market, best.profit_pct, off)
                 continue
         verify_note = ""
+        b365_web = ""
+        if not live and not silent and feed is not None and config.BET365_WEB_VERIFY and config.BET365_CHROME_HYBRID \
+                and "extension" in config.PROVIDERS and any(l.bookmaker == "Bet365" for l in best.legs):
+            st, best, b365_web = _bet365_web_check(best)
+            if st in ("wait", "reject"):
+                if st == "reject":
+                    _blocked("Bet365 kurz už neplatí (Chrome)", best)
+                continue           # čaká sa na stránku Bet365 (ďalší sken) / tip už neplatí
+            if st == "ok":
+                b365_note = ""     # kurz je zo stránky – varovania o neoverenom/starom kurze už neplatia
         if not live and not silent and feed is not None and config.TIPSPORT_WEB_VERIFY \
                 and "extension" in config.PROVIDERS and (not config.HYBRID_ENABLED or any(
                     l.bookmaker == "TipsportCZ" and (not l.updated or time.time() - l.updated > config.HYBRID_PS_MAX_AGE_SEC)
@@ -1547,7 +1702,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
         text += verify_note
-        text += b365_note
+        text += b365_note + b365_web
         text += _extras(best, live)
         if len(group) > 1:                 # ďalšie surebety na zápase aj s kurzami, vkladmi a 🎫 Tiket
             text += format_others(group[1:4], config.CURRENCY)
@@ -1597,6 +1752,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             new += _crypto_scan(events, notifier, sent, first_seen)
         except Exception:  # noqa: BLE001 – krypto doplnok nesmie zastaviť hlavný sken
             log.exception("Krypto sken zlyhal")
+    if market_events is not None:
+        try:
+            from . import regional
+            new += regional.scan(market_events, notifier, sent, _sent_lock)
+        except Exception:  # noqa: BLE001 – trhy nesmú zastaviť hlavný sken
+            log.exception("Sken regionálnych trhov zlyhal")
     log.info("%sZápasov: %d, surebetov: %d, nových správ: %d", "LIVE " if live else "",
              len(events), len(surebets), new)
     if not live:

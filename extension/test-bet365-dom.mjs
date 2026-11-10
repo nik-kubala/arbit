@@ -31,7 +31,7 @@ cells[0].querySelector('.rgl-4a5de5').textContent=good;cells[0].matches=()=>true
 assert.equal(read(doc,sample.url,1136,previous).markets.length,0,'zamknutý výber sa nepoužije');cells[0].matches=()=>false;
 assert.equal(read(doc,sample.url.replace('/AC/','/IP/'),1140,previous),null);
 assert.equal(read(doc,sample.url.replace('365365104.com','365365104.com.evil.test'),1140,previous),null);
-doc.visibilityState='hidden';assert.equal(read(doc,sample.url,1140,previous),null);doc.visibilityState='visible';
+doc.visibilityState='hidden';assert.ok(read(doc,sample.url,1140,previous),'prekryté okno sa číta (stránku načítal automat)');doc.visibilityState='visible';
 doc.defaultView.navigator.onLine=false;assert.equal(read(doc,sample.url,1140,previous),null);
 doc.defaultView.navigator.onLine=true;
 const titleNode=main.querySelector('.mrb-713450'),oldTitle=titleNode.textContent;
@@ -156,3 +156,63 @@ const oldPrice=cells[0].querySelector('.rgl-4a5de5').textContent;cells[0].queryS
 backgroundTick({type:'tick'});await new Promise(r=>setTimeout(r,0));assert.equal(tickUploads.length,2,'tik pozadia číta ceny aj bez intervalu stránky');
 cells[0].querySelector('.rgl-4a5de5').textContent=oldPrice;
 console.log('OK Bet365 tik pozadia: zachytenie funguje aj pri pozastavenom intervale stránky.');
+
+// Zoznam zápasov (prehľad regiónu / stránka ligy): iba 1/X/2, bez klikania.
+{
+  const {listId,readList}=sandbox.module.exports;
+  const J='https://www.365365104.com/#/AC/B1/C1/D1002/G40/J17/Q1/F%5E2002/';
+  assert.equal(listId(J),'J17');assert.equal(listId(J.replace('%5E','^').replace('J17/','J17/I1/')),'J17');
+  assert.equal(listId('https://www.365365104.com/#/AC/B1/C1/D1002/E114288831/G40/'),'E114288831');
+  assert.equal(listId(sample.url),null,'detail zápasu nie je zoznam');
+  assert.equal(listId('https://evil.test/#/AC/B1/C1/D1002/G40/J17/Q1/F%5E2002/'),null);
+  assert.equal(listId('https://www.365365104.com/#/AC/B1/C1/D1002/G981/J17/Q1/F%5E2002/'),null,'iný trh ako 1/X/2 sa nečíta');
+  const el=(one={},many={},txt='')=>({textContent:txt,querySelector:s=>one[s]||null,querySelectorAll:s=>many[s]||[]});
+  const tx=s=>el({}, {}, s);
+  const cell=(p,off=false)=>el(off?{'[aria-disabled="true"], [disabled]':tx(''),'.rgl-4a5de5':tx(p)}:{'.rgl-4a5de5':tx(p)});
+  const row=(time,h,a,prices,off=false)=>el({},{'.ycl-e1bd80':[tx(h),tx(a)],'.ycl-324e57':[tx(time)],'.rrc-c':prices.map((p,i)=>cell(p,off&&i===0))});
+  const group=(name,labels,rows)=>el({'.rrc-650':tx(name),...(rows.length?{'.rrc-5':rows[0]}:{})},{'.rrc-f87':labels.map(tx)});
+  const r1=row('Ut 18:45','ASV 13 Vienna','Hellas Kagran',['2.55','4.50','2.00']),r2=row('Str 15:00','SC Weiz','SV Lafnitz',['1.83','4.10','3.10']);
+  const live=row("67'",'Live A','Live B',['1.5','3.5','6.0']),susp=row('Ut 20:00','Susp A','Susp B',['1.5','3.5','6.0'],true);
+  const bad=row('Ut 20:00','Bad A','Bad B',['1.5','','6.0']),other=row('Ut 21:00','Goal A','Goal B',['1.9','1.9','5.0']);
+  const g1=group('Austria Amateur Cup',['1','X','2'],[r1]),g2=group('Zbalená liga',['1','X','2'],[]),g3=group('Iný trh',['Over','Under','x'],[other]);
+  const order=[g1,r1,r2,live,susp,bad,g2,g3,other];
+  const root=el({},{'.rrc-b3, .rrc-232, .rrc-5':order});
+  const ldoc={querySelector:s=>s==='[role="main"]'?root:null,visibilityState:'visible',defaultView:{navigator:{onLine:true}}};
+  const prev=new Map();let L=readList(ldoc,J,1000,prev);
+  assert.equal(L.schema,'bet365-list-v1');assert.equal(L.list,'J17');assert.equal(L.groups,3);assert.equal(L.closed,1);
+  assert.equal(L.rows.length,2,'LIVE, pozastavený, neúplný a riadok iného trhu sa vynechajú');
+  assert.equal(JSON.stringify(L.rows[0]),JSON.stringify({g:0,league:'Austria Amateur Cup',home:'ASV 13 Vienna',away:'Hellas Kagran',date_label:'',time_label:'Ut 18:45',outcomes:{home:2.55,draw:4.5,away:2},observed_at:1000}));
+  assert.equal(readList(ldoc,J,1100,prev).rows[0].observed_at,1000,'nezmenená cena sa neomladí');
+  r1.querySelectorAll('.rrc-c')[0].querySelector('.rgl-4a5de5').textContent='2.60';L=readList(ldoc,J,1200,prev);
+  assert.equal(L.rows[0].observed_at,1200);assert.equal(L.rows[0].outcomes.home,2.6);assert.equal(L.rows[1].observed_at,1000);
+  // stránka jednej ligy: riadok s dátumom namiesto nadpisu ligy
+  const E='https://www.365365104.com/#/AC/B1/C1/D1002/E114288831/G40/';
+  const dh=el({'.ycl-0b89c4':tx('Ut 10 nov')},{'.ycl-98b2fc':['1','X','2'].map(tx)}),e1=row('19:00','CD Anaitasuna','CD Alaves',['29.00','13.00','1.04']);
+  const eroot=el({'header':tx('Španielsko - Copa del Rey')},{'.rrc-b3, .rrc-232, .rrc-5':[dh,e1]});
+  const edoc={...ldoc,querySelector:s=>s==='[role="main"]'?eroot:null};
+  const EL=readList(edoc,E,1000,new Map());
+  assert.equal(EL.rows.length,1);assert.equal(EL.rows[0].date_label,'Ut 10 nov');assert.equal(EL.rows[0].league,'Španielsko - Copa del Rey');assert.equal(EL.rows[0].outcomes.away,1.04);
+  assert.equal(readList({...ldoc,visibilityState:'hidden'},J,1000,new Map()).rows.length,2,'prekryté okno sa číta');
+  assert.equal(readList(ldoc,sample.url,1000,new Map()),null);
+  console.log('OK Bet365 zoznam: 1/X/2 z prehľadu regiónu aj stránky ligy; LIVE, pozastavené, iný trh a cudzia doména odmietnuté; čas pozorovania sa neomladzuje.');
+}
+
+// Tenis: detail zápasu – iba víťaz zápasu (prvá karta s dvoma bunkami pomenovanými ako hráči).
+{
+  const {readTennis,read:readSoccer}=sandbox.module.exports;
+  const U='https://www.365365104.com/#/AC/B13/C21182270/D8/E204377106/F8/I0/P32950/';
+  const tx=s=>({textContent:s});
+  const cell=(label,price,off=false)=>({querySelector:s=>s==='.rgl-c1e976'?tx(label):s==='.rgl-4a5de5'?tx(price):null,matches:()=>off});
+  const card=(cells)=>({querySelector:()=>null,querySelectorAll:s=>s==='.rgl-43895c'?cells:[]});
+  const mk=(cards,title='Elina Svitolina vs Karolina Muchova')=>({querySelector:s=>s==='.mrb-713450'?tx(title):s==='.mrb-383c54'?tx('11 nov 21:00'):null,querySelectorAll:s=>s==='.rrb-48'?cards:[]});
+  const doc=r=>({querySelector:s=>s==='[role="main"]'?r:null,visibilityState:'visible',defaultView:{navigator:{onLine:true}}});
+  const win=card([cell('Elina Svitolina','2.30'),cell('Karolina Muchova','1.61')]);
+  const hcp=card([cell('Elina Svitolina +1.5','1.83'),cell('Karolina Muchova -1.5','1.83')]);
+  const T=readTennis(doc(mk([hcp,win])),U,1000,new Map());
+  assert.equal(JSON.stringify(T),JSON.stringify({schema:'bet365-dom-v1',event_id:'204377106',sport:'tennis',home:'Elina Svitolina',away:'Karolina Muchova',date_label:'11 nov 21:00',markets:[{key:'h2h',outcomes:{home:2.3,away:1.61},observed_at:1000}]}));
+  assert.equal(readTennis(doc(mk([hcp])),U,1000,new Map()).markets.length,0,'handicap nie je víťaz zápasu');
+  assert.equal(readTennis(doc(mk([card([cell('Elina Svitolina','2.30',true),cell('Karolina Muchova','1.61')])])),U,1000,new Map()).markets.length,0,'pozastavený kurz sa nečíta');
+  assert.equal(readTennis(doc(mk([win])),'https://www.365365104.com/#/AC/B1/C1/D8/E204377106/F3/I1/',1000,new Map()),null,'futbalová adresa nie je tenis');
+  assert.equal(readSoccer(doc(mk([win])),U,1000,new Map()),null,'futbalový čítač tenis nečíta');
+  console.log('OK Bet365 tenis: víťaz zápasu z detailu, handicap/pozastavené/iná adresa odmietnuté.');
+}

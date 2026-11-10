@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from . import config
-from .providers.fortuna_pulsescore import parse_fortuna
+from .providers.fortuna_pulsescore import parse_doxxbet, parse_fortuna
 from .providers.pulsescore import PulseScoreBook, PulseScoreEventDetail
 
 
@@ -18,6 +18,40 @@ def event(markets):
     return {"eventId": "ufo:mtch:test", "home": "Slovan", "away": "Kosice", "live": False,
             "startTime": "2030-01-01T12:00:00Z", "updatedAt": "2026-11-09T10:00:00Z",
             "slug": "/stavkovanie/futbal/slovensko/slovan-kosice", "markets": markets}
+
+
+class DoxxbetTests(unittest.TestCase):
+    def test_doxxbet_sk_uses_same_schema_and_identity(self):
+        raw = event([market("MATCH_RESULT", "FULL_TIME", [("HOME", 2), ("DRAW", 3), ("AWAY", 4)]),
+                     market("OVER_UNDER", "FULL_TIME", [("OVER", 2), ("UNDER", 2)], 2.5),
+                     market("ASIAN_HANDICAP", "FULL_TIME", [("HOME", 2), ("AWAY", 2)], -1.5)])
+        raw.update(eventId="81157869", slug="/sk/sportove-tipovanie-online/kurzy/futbal/x?event=81157869")
+        parsed = parse_doxxbet(raw, "soccer")
+        self.assertEqual(set(parsed.markets), {"h2h", "totals_2.5", "ah_-1.5"})
+        for outs in parsed.markets.values():
+            for quotes in outs.values():
+                for q in quotes:
+                    self.assertEqual((q.bookmaker, q.ref, q.origin), ("DOXXbet", "81157869", "pulsescore"))
+                    self.assertTrue(q.link.startswith("https://www.doxxbet.sk/sk/"))
+
+    def test_doxxbet_retired_event_and_hockey_regtime(self):
+        retired = event([dict(market("MATCH_RESULT", "FULL_TIME", [("HOME", 2), ("DRAW", 3), ("AWAY", 4)]), isActive=False)])
+        self.assertIsNone(parse_doxxbet(retired, "soccer"))
+        hockey = parse_doxxbet(event([market("MATCH_RESULT", "REGULAR_TIME", [("HOME", 2), ("DRAW", 3), ("AWAY", 4)]),
+                                      market("MATCH_RESULT", "FULL_TIME", [("HOME", 2), ("AWAY", 2)])]), "icehockey")
+        self.assertEqual(set(hockey.markets), {"h2h", "h2h_regtime"})
+
+    def test_factory_doxxbet_ps_replaces_chrome_unless_hybrid(self):
+        from .main import build_providers
+        base = dict(PROVIDERS=["extension"], PULSESCORE_KEY="test", EXTENSION_BOOKS=["nike", "doxxbet"],
+                    TIPSPORT_EVENTS_API=True, CRYPTO_BOOKS=[])
+        with patch.multiple(config, PULSESCORE_BOOKS=["doxxbet-sk"], HYBRID_ENABLED=False, **base):
+            books = [getattr(p.provider, "book", "") for p in build_providers(False)]
+        self.assertIn("doxxbet-sk", books); self.assertNotIn("doxxbet", books); self.assertIn("nike", books)
+        with patch.multiple(config, PULSESCORE_BOOKS=[], HYBRID_ENABLED=True, **base):
+            books = [getattr(p.provider, "book", "") for p in build_providers(False)]
+        for b in ("doxxbet", "doxxbet-sk", "fortuna", "fortuna-sk", "nike"):
+            self.assertIn(b, books)
 
 
 class FortunaTests(unittest.TestCase):
