@@ -191,8 +191,13 @@
         if(!this.same(tab.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
         if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
         if(this.s.hidden){
-          // skryté okno, v ktorom sa stránka nenačítala: najviac 20 s, potom ďalší cieľ (predtým čakalo bez limitu – minúty)
-          if(this.now()-this.s.entered>=20){this.s.hidden=false;return await this.pause('Stránka sa v skrytom okne nenačítala');}
+          // skryté okno, v ktorom sa stránka nenačítala: najviac 10 s, potom ďalší cieľ (predtým čakalo bez limitu – minúty)
+          if(this.now()-this.s.entered>=10){
+            // Skryté okno: detail sa často nevykreslí (zoznamy áno). Len vynechať – bez reloadu, bez pauzy, aby zoznamy bežali ďalej.
+            this.s.hidden=false;this.s.skipped++;this.s.hiddenSkips=(this.s.hiddenSkips||0)+1;
+            if(this.s.target.list)this.listVisited.set(this.s.target.list,this.now());else this.visited.set(this.s.target.event_id,this.now());
+            this.s.target=null;this.s.retried=false;this.s.waitReload=false;return await this.next();
+          }
           this.s.reason='Načítavam (okno je skryté)';await this.save();return;}
         if(this.s.phase==='list'){
           // Zoznam nikdy nezastaví automat (okrem blokácie): nedostupný alebo nenačítaný sa vynechá do ďalšieho kola.

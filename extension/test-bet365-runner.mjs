@@ -39,8 +39,8 @@ await r.stop();tab.url='https://evil.test/';await assert.rejects(()=>r.useTab(7)
 console.log('OK Bet365: výslovne vybraná existujúca karta bez nového okna; iný web sa odmietne.');
 
 await r.stop();tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};await r.useTab(7);await r.tick();
-await r.page({...page(),data:null,hidden:true},sender());now+=10;p.at=now;await r.tick();
-assert.equal(r.s.active,true,'skryté okno: čaká sa najviac 20 s');
+await r.page({...page(),data:null,hidden:true},sender());now+=5;p.at=now;await r.tick();
+assert.equal(r.s.active,true,'skryté okno: čaká sa najviac 10 s');
 assert.match(r.s.reason,/skryté/);
 await r.page(page(),sender());assert.equal(r.s.hidden,false);now+=4;p.at=now;await r.tick();
 assert.equal(r.s.active,true);assert.equal(r.s.phase,'asian','zobrazenie karty obnoví automat');
