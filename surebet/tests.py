@@ -1098,7 +1098,7 @@ def run():
     from . import telegram_calc as _tc
     from .notifier import TelegramNotifier as _TN29, ConsoleNotifier
     assert _tc.parse_amount("/vklad 250") == 250 and _tc.parse_amount("250,5 €") == 250.5
-    assert _tc.parse_amount("1") is None and _tc.parse_amount("abc") is None and _tc.parse_amount("999999") is None
+    assert _tc.parse_amount("1") is None and _tc.parse_amount("abc") is None and _tc.parse_amount("2000000") is None and _tc.parse_amount("200000") == 200000 and _tc.parse_amount("1000000") == 1000000
     _d29 = _P25(_tf29.mkdtemp())
     _old29 = (_tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api)
     _calls29 = []
@@ -1223,7 +1223,7 @@ def run():
         _tc.handle_update("1:TOK", {"update_id": 7, "message": {"message_id": 3, "text": "ahoj", "chat": {"id": 4, "type": "private"}, "from": {"id": 4}}})
         assert not _cg and _tc.user_amount(4) == 275
         # dlhé názvy: okno sa zmestí do 200 znakov
-        assert len(_tc.stakes_text(_pa, 99999)) <= 200
+        assert len(_tc.stakes_text(_pa, 99999)) <= 200 and len(_tc.stakes_text(_pa, 1000000)) <= 200
     finally:
         _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29g
     # 32 súbežných klikov a rovnako veľa spojení na Telegram (inak sa spojenia pri návale otvárajú nanovo)
