@@ -189,12 +189,7 @@ def find_surebets(
                 cache[m] = {o: _fresh(q, max_age_sec, now, books, exclude) for o, q in ev.markets.get(m, {}).items()}
             return cache[m]
         h2h, dc = (filt("h2h"), filt("dc")) if "h2h" in ev.markets and "dc" in ev.markets else ({}, {})
-        if ev.sport == "soccer" and h2h and dc:
-            for single, double, label in CROSS_DC:
-                sb = _pair(ev, f"cross_{single}", single, h2h.get(single), double, dc.get(double),
-                           total_stake, min_profit, max_profit, round_to)
-                if sb:
-                    found.append(sb)
+        # Futbalový výsledok posielame výhradne ako tri samostatné stávky 1 / X / 2.
         if ev.sport == "icehockey" and h2h and dc and "draw" not in h2h:
             for single, double in CROSS_OT:
                 sb = _pair(ev, f"crossot_{single}", single, h2h.get(single), double, dc.get(double),
@@ -202,7 +197,7 @@ def find_surebets(
                 if sb:
                     found.append(sb)
         for market, raw in ev.markets.items():
-            needed = required_outcomes(market, raw)
+            needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
             if not needed or any(o not in raw or not raw[o] for o in needed):
                 continue
             # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
@@ -211,7 +206,7 @@ def find_surebets(
             if any(p <= 1 for p in ceilings) or _quick_profit(ceilings) < min_profit:
                 continue
             outcomes = filt(market)
-            needed = required_outcomes(market, outcomes)
+            needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes)
             if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
                 continue
 

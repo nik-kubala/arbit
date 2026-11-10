@@ -57,6 +57,8 @@ def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str
         if sport == "icehockey":
             label += " – do rozhodnutia (vrátane predĺženia)"
         return label
+    if sport == "soccer" and market == "h2h":
+        return {"home": f"1 – Domáci: {home}", "draw": "X – Remíza", "away": f"2 – Hostia: {away}"}.get(outcome, outcome)
     label = OUTCOME_LABELS.get(outcome, outcome)
     if sport == "icehockey" and market == "h2h":
         label += " – do rozhodnutia (vrátane predĺženia a nájazdov)"
@@ -108,6 +110,8 @@ BOOK_ORDER = ("TipsportCZ", "Bet365", "FortunaSK", "Pinnacle", "Orbit", "Stake")
 
 
 def _ordered(legs):
+    if len(legs) == 3 and {l.outcome for l in legs} == {"home", "draw", "away"}:
+        return sorted(legs, key=lambda l: ("home", "draw", "away").index(l.outcome))
     def rank(l):
         return next((i for i, b in enumerate(BOOK_ORDER) if l.bookmaker.startswith(b)), len(BOOK_ORDER))
     return sorted(legs, key=lambda l: (rank(l), l.bookmaker))
