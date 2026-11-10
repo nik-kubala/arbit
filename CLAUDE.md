@@ -346,3 +346,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (2) blokovanie 403/429 (30 min) bolo len v pamäti stránky – reload karty (každých 15 min) ho vynuloval a zber hneď znova narazil
   na blok; teraz v localStorage (`__surebet_blocked_until`). Mac (1.20.7) mal vlastný 30 s limit, na GitHube nebol. `python -m surebet.tests`
   padá na `High FC` (tests.py:541) už na main – nesúvisí.
+
+- **10. 11. 2026: vetva `feature/nike-dnb-set1` (nad main 0908246)** – (1) Niké „Stávka bez remízy“ -> kľúč `dnb`, arbitráž LEN `dnb_home` (DNB domáci vs. dvojtip X2) a `dnb_away` (vs. 1X); zisk je zaručené minimum ako pri dvoch
+  výsledkoch, pri remíze je zisk vyšší; DNB sa nepáruje sám so sebou. (2) Tenis `set1_h2h` – víťaz 1. setu z Niké („1.set“, len výber s menami hráčov) a z PulseScore
+  Fortuna/DOXX (`SET_WINNER`, FIRST_SET). (3) Niké: prvých 60 hľadaných zápasov každých 20 s (bolo 30 s). Góly domácich/hostí `home_/away_totals` sú už v main.
+  Európsky handicap Niké (3-cestný) používateľ zamietol. Tipsport rozšírenie: strop 5/s, po 403/429 ×0.75 (localStorage), server 120/min, 25 na sken; 10. 11. ~15:40 Tipsport karta dostala blok (30 min).

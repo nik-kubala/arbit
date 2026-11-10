@@ -89,7 +89,7 @@ def ws_sample(book: str, n: int = 200) -> list[dict]:
     return out
 
 
-_NIKE_KEEP = {"Zápas", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+_NIKE_KEEP = {"Zápas", "1.set", "Stávka bez remízy", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
               "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"}
 _FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase",
                  "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Každý z tímov dá gól",
@@ -454,7 +454,11 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                 _add(ev, prefix + ah_key(hl), {"home": sel[hk], "away": sel[ak]}, "NikeSK", link, ts, {"home", "away"}, eid)
 
         if ev.sport in ("tennis", "volleyball"):     # tenis, volejbal: víťaz (bez remízy); volejbal aj sety
-            if mname == "Víťaz zápasu" and len(sel) == 2:
+            if ev.sport == "tennis" and mname == "1.set":
+                # trh „1.set“ môže mať viac stávok; berie sa len víťaz setu: presne dva výbery s menami hráčov
+                if len(sel) == 2 and home in sel and away in sel and not re.search(r"gem|handic|presn", (b.get("header") or "").lower()):
+                    _add(ev, "set1_h2h", {"home": sel.get(home), "away": sel.get(away)}, "NikeSK", link, ts, {"home", "away"}, eid)
+            elif mname == "Víťaz zápasu" and len(sel) == 2:
                 _add(ev, "h2h", {"home": sel.get(home), "away": sel.get(away)}, "NikeSK", link, ts, {"home", "away"}, eid)
             elif ev.sport == "volleyball" and mname == "Počet setov":
                 ou("sets_")
@@ -492,6 +496,10 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                         key = "1h_" + key
                     _add(ev, key, {"over": next(iter(over.values())), "under": next(iter(under.values()))},
                          "NikeSK", link, ts, {"over", "under"}, eid)
+        elif mname == "Stávka bez remízy" and len(sel) == 2:    # DNB: pri remíze sa stávka vráti
+            hv = sel.get(home) or sel.get("1")
+            av = sel.get(away) or sel.get("2")
+            _add(ev, "dnb", {"home": hv, "away": av}, "NikeSK", link, ts, {"home", "away"}, eid)
         elif mname == "Počet gólov dom.":      # góly len domácich (viac/menej ako X.5), celý zápas
             ou("home_")
         elif mname == "Počet gólov hos.":

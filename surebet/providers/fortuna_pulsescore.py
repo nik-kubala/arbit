@@ -87,7 +87,10 @@ def parse_ps_sk(raw: dict, sport: str, book: str, tag: str, link):
             elif canon not in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
                 continue
         elif sport == "tennis":
-            if period != "FULL_TIME" or canon not in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
+            if period == "FIRST_SET" and canon == "SET_WINNER":     # víťaz 1. setu -> set1_h2h
+                canon, prefix = "MATCH_RESULT", "set1_"
+                m["period"] = "FULL_TIME"
+            elif period != "FULL_TIME" or canon not in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
                 continue
         else:
             continue

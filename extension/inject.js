@@ -10,7 +10,7 @@
   const wanted = (u) => RULES.some((r) => r.test(u));
   // Orezanie odpovede na to, čo server porovnáva (menej dát na upload; server oreže ešte raz)
   const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
-  const NIKE_KEEP = new Set(["Zápas", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+  const NIKE_KEEP = new Set(["Zápas", "1.set", "Stávka bez remízy", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
     "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"]);
   const FORT_KEEP = ["Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase", "Handicap", "Víťaz zápasu", "Každý z tímov dá gól", "Počet setov"];
   const DOXX_SP = new Set([1, 4, 5, 23]);
@@ -170,15 +170,17 @@
   const due = (name, ms) => { if (Date.now() - (lists[name] || 0) < ms) return false; lists[name] = Date.now(); return true; };
   async function details(fetchOne, ids = WANTED) {
     const now = Date.now();
+    // Niké (10. 11., používateľ: "vylepšiť Niké"): prvých 60 hľadaných zápasov každých 20 s (bolo 30 s), ostatné po 60 s
+    const near = site === "nike" ? 20000 : 30000;
     const todo = [...new Set(ids)].map((id, i) => [id, now - (lastDetail[id] || 0), i])
-      .filter(([id, , i]) => detailDue(id, i < 60 ? 30000 : 60000))
+      .filter(([id, , i]) => detailDue(id, i < 60 ? near : 60000))
       // Naliehavosť = vek / cieľový interval. Pevná prednosť prvých 60 pri pomalom zdroji
       // nedala zvyšku zoznamu nikdy žiadnu šancu; vážené poradie zachová prioritu aj postup ďalej.
-      .sort((a, b) => b[1] / (b[2] < 60 ? 30000 : 60000)
-        - a[1] / (a[2] < 60 ? 30000 : 60000) || a[2] - b[2]).slice(0, 60);
+      .sort((a, b) => b[1] / (b[2] < 60 ? near : 60000)
+        - a[1] / (a[2] < 60 ? near : 60000) || a[2] - b[2]).slice(0, 60);
     await pool(todo, ([id, , i]) => {
       // Počas čakania vo fronte ho už mohla obnoviť horúca slučka.
-      if (detailDue(id, i < 60 ? 30000 : 60000)) return fetchDetail(id, fetchOne);
+      if (detailDue(id, i < 60 ? near : 60000)) return fetchDetail(id, fetchOne);
     }, K());
     return todo.length;
   }

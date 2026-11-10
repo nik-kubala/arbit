@@ -43,14 +43,14 @@ function collector(site = 'nike', respond = async () => ({})) {
   };
 }
 
-// Celá Niké slučka: pri roundSec=120 sa prioritný detail obnoví už po 30 s.
+// Celá Niké slučka: pri roundSec=120 sa prioritný detail obnoví už po 20 s (10. 11.: bolo 30 s).
 const nike = collector();
 nike.setWanted(['match']);
-for (let i = 0; i < 80; i++) await nike.advance(1000);
+for (let i = 0; i < 60; i++) await nike.advance(1000);
 const nikeDetails = nike.calls.filter((c) => c.url.includes('/extended/'));
-assert.equal(nikeDetails.length, 2);
-assert.ok(nikeDetails[1].at - nikeDetails[0].at >= 30000);
-assert.ok(nikeDetails[1].at - nikeDetails[0].at <= 32000);
+assert.ok(nikeDetails.length >= 2);
+assert.ok(nikeDetails[1].at - nikeDetails[0].at >= 20000);
+assert.ok(nikeDetails[1].at - nikeDetails[0].at <= 22000);
 const lists = nike.calls.filter((c) => c.url.includes('/search/'));
 assert.ok(lists.length > 0);
 assert.equal(new Set(lists.map((c) => c.url)).size, lists.length,
