@@ -77,7 +77,7 @@ def _run(branch: str, args: list[str]) -> None:
         code_dir = ROOT / safe(branch) / "code"
         commit = _download(branch, code_dir)
         p = subprocess.run([sys.executable, "-m", "surebet.replay", str(TAP.resolve()), *args],
-                           cwd=code_dir, capture_output=True, text=True, timeout=1800)
+                           cwd=code_dir, capture_output=True, text=True, timeout=3600)
         if p.returncode != 0:
             if p.returncode < 0:                      # zabitý signálom (najčastejšie 9 = server nemal RAM)
                 raise RuntimeError(f"Backtest zabitý signálom {-p.returncode} – pravdepodobne málo pamäte na serveri. "

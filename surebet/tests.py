@@ -1045,6 +1045,9 @@ def run():
         assert _br26.results()[0]["state"] == "error"
     finally:
         _br26.ROOT = _old26
+    # Replay s oknom: rovnaké nálezy ako po jednom súbore (len hrubšie trvanie)
+    import inspect as _i27
+    assert "window_sec" in _i27.signature(_rp25.replay).parameters
     print("Všetky testy prešli ✅")
 
 

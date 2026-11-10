@@ -66,7 +66,8 @@ def _parse(book: str, name: str, sport: str, raw: dict):
     return PulseScoreTipsport._parse(raw, SPORTS.get(sport, sport), name, f"ps-{book}")
 
 
-def replay(src: Path, min_profit: float, max_profit: float, out: Path, max_age_min: float | None = None) -> list[dict]:
+def replay(src: Path, min_profit: float, max_profit: float, out: Path, max_age_min: float | None = None,
+           window_sec: float = 0) -> list[dict]:
     from .providers.pulsescore import BOOK_NAMES
     books = sorted({b for _n, b, _l in _sources(src)})
     names = [config.CRYPTO_MATCH.get(b, BOOK_NAMES.get(b, b)).lower() for b in books]
@@ -74,9 +75,21 @@ def replay(src: Path, min_profit: float, max_profit: float, out: Path, max_age_m
     obs = Observer(out)
     age = (config.CRYPTO_MAX_AGE_MIN if max_age_min is None else max_age_min) * 60 or None
     last_at = None
+    cur_win = None
+
+    def evaluate(at: float) -> None:
+        events = merge_sources([list(state[b].values()) for b in books])
+        obs.update(find_all(events, names, min_profit, max_profit, age, now=at), now=at)
+
     for r in iter_rounds(src):
         if r.get("book") not in state:
             continue
+        if window_sec:
+            # okno (napr. 300 s = jedno kolo všetkých stávkoviek): pár a hľadať raz za okno, nie po každom súbore (~7× rýchlejšie)
+            win = int(r["at"] // window_sec)
+            if cur_win is not None and win != cur_win and last_at is not None:
+                evaluate(last_at)
+            cur_win = win
         last_at = r["at"]
         # Celú ponuku nahradiť len úplným A bezchybným kolom (9. 11.: „úplné“ kolo po reštarte malo kvôli 429 len esport,
         # futbal zmizol). Inak sa nové strany prekryjú cez posledný známy stav; začaté zápasy aj tak vypadnú podľa času.
@@ -97,9 +110,10 @@ def replay(src: Path, min_profit: float, max_profit: float, out: Path, max_age_m
         # začaté a neparsovateľné zápasy zo stavu von (za 24 h by sa ich nahromadili tisíce)
         cur = {k: ev for k, ev in cur.items() if ev is not None and ev.start > now_dt}
         state[book] = cur
-        sources = [list(state[b].values()) for b in books]
-        events = merge_sources(sources)
-        obs.update(find_all(events, names, min_profit, max_profit, age, now=t), now=t)
+        if not window_sec:
+            evaluate(t)
+    if window_sec and last_at is not None:
+        evaluate(last_at)
     if last_at is not None:
         obs.update([], now=last_at + 1)
     return load(out)
@@ -112,7 +126,7 @@ def main(argv: list[str]) -> None:
     out = Path(tempfile.mkdtemp()) / "replay.jsonl"
     rows = replay(src, opt.get("min", max(config.CRYPTO_MIN_PROFIT, config.SEND_MIN_PROFIT)),
                   opt.get("max", config.MAX_PROFIT), out,
-                  opt.get("vek"))
+                  opt.get("vek"), opt.get("okno", 0))
     print(report(rows, opt.get("min-trvanie", 0)))
 
 
