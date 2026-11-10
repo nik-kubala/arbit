@@ -334,3 +334,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Vetva `test/krypto-60s` (= tá vetva + fix/duplicitne-tipy-2): krypto stávkovky mimo PULSESCORE_BOOKS vlastným tempom
   `CRYPTO_INTERVAL_SEC=60` (predtým 2 s spolu s Pinnacle/Orbit/Stake). Hypotéza: celkové zaťaženie kľúča (prvé 429 o 17:39
   hneď po zapnutí krypto zberu). Porovnať 429/h.
+- **10. 11. 2026 11:20: KRITICKÁ CHYBA opravená (`fix/fair-price-keyerror`)** – `_fair_price` pre dvojtip mimo futbalu (hokej…),
+  keď ostrá stávkovka nemá remízu v 1X2 -> `KeyError: 'draw'` -> padol CELÝ `scan_once` („Skenovanie zlyhalo“), server
+  ~10:48–11:12 neskenoval a neposielal tipy (state.json starý 25 min). Chyba z 8. 11., spustili ju konkrétne dáta.
+  Oprava + poistka `_safe()`: pomocné kontroly (_b365_at_fair, _b365_off_market_info, _b365_fair_info) pri chybe vrátia
+  default a zalogujú (raz za 10 min) namiesto pádu skenu. Panel zdravie: „Chyby v logu“ sleduj.

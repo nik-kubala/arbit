@@ -918,7 +918,11 @@ def _fair_price(ev, key: str, out: str, max_age: float = 900, books=None) -> flo
         tot = sum(probs.values())
         if key == "dc":
             parts = {"1X": ("home", "draw"), "X2": ("draw", "away"), "12": ("home", "away")}.get(out)
-            p = sum(probs[x] for x in parts) / tot if parts else None
+            # 10. 11. 2026: dvojtip mimo futbalu (hokej…) bez remízy v 1X2 ostrej stávkovky -> KeyError 'draw' zhodil
+            # CELÝ sken (10:48–11:12 žiadne skeny). Chýbajúci výsledok = férový kurz z tejto stávkovky nepoznáme.
+            if not parts or any(x not in probs for x in parts):
+                continue
+            p = sum(probs[x] for x in parts) / tot
         else:
             p = probs.get(out, 0) / tot
         if p and 0 < p < 1:
@@ -1019,6 +1023,22 @@ def _stable_ekey(ev, live: bool = False) -> str:
     if not refs:
         return ""
     return ("live|" if live else "") + f"{ev.sport}|" + "|".join(sorted(refs))
+
+
+_SAFE_LOGGED: dict = {}
+
+
+def _safe(fn, *args, default=None):
+    """Pomocná kontrola (férový kurz, Bet365 mimo trhu, diagnostika) nesmie zhodiť celý sken – 10. 11. jedna chyba
+    v _fair_price zastavila skenovanie na 25 min. Pri chybe vráti default a zaloguje ju najviac raz za 10 min."""
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001
+        now = time.time()
+        if now - _SAFE_LOGGED.get(fn.__name__, 0) > 600:
+            _SAFE_LOGGED[fn.__name__] = now
+            log.exception("Kontrola %s zlyhala – preskočená, sken pokračuje", fn.__name__)
+        return default
 
 
 def _b365_fair_info(sb) -> str | None:
@@ -1459,7 +1479,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue
         # PREMATCH: kurz Bet365 starší ako BET365_MAX_SEND_AGE_MIN neposielať – počkať na overenie čerstvým
         # detailom v ďalšom skene (overuje sa max. pár zápasov za sken, tento sa dostane na rad)
-        fair_ok = not live and feed is not None and _b365_at_fair(best)
+        fair_ok = not live and feed is not None and bool(_safe(_b365_at_fair, best))
         b365_note = ""
         if not live and feed is not None and config.BET365_VERIFY and config.BET365_MAX_SEND_AGE_MIN and any(
                 l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > (
@@ -1491,7 +1511,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         # Bet365 nad férovým kurzom trhu (Pinnacle/Betfair) = takmer isto starý kurz, ktorý Bet365 už zmenil
         if not live and not silent and feed is not None:
-            off_info = _b365_off_market_info(best)
+            off_info = _safe(_b365_off_market_info, best)
             off = off_info[1] if off_info else None
             if off_info and off_info[0] == "warn":
                 b365_note += (f"\n⚠️ <b>Bet365 nad trhom:</b> {off}. Kurz môže byť starý – pred stávkou ho over na Bet365.")
@@ -1605,7 +1625,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "bet365_chrome": bet365_chrome_stats() if not live else {"enabled": False},
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
                         for p, src in zip(providers, sources)],
-            "surebets": [dict(_sb_dict(sb, first_seen.get(sb.key)), b365_fair=_b365_fair_info(sb))
+            "surebets": [dict(_sb_dict(sb, first_seen.get(sb.key)), b365_fair=_safe(_b365_fair_info, sb))
                          for sb in surebets[:200]],
             "settings": {"min_profit": config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT,
                          "max_profit": None,          # bez stropu (inf nie je platné JSON)

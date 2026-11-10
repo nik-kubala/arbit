@@ -982,6 +982,15 @@ def run():
         (_c20.PROVIDERS, _c20.PULSESCORE_KEY, _c20.PULSESCORE_BOOKS, _c20.CRYPTO_BOOKS, _c20.CRYPTO_INTERVAL_SEC,
          _c20.PULSESCORE_BOOKS_INTERVAL_SEC, _c20.HYBRID_ENABLED, _c20.BET365_CHROME_HYBRID) = _o20
     assert pv.get("Melbet") == 60 and pv.get("Stake") == 2 and pv.get("Pinnacle (PS3838)") == 2, pv
+    # Dvojtip mimo futbalu bez remízy u Pinnacle -> _fair_price NESMIE spadnúť (10. 11.: KeyError 'draw' zastavil skeny)
+    from . import main as _m23
+    h23 = Event("h23", "icehockey", "L", "Kometa", "Sparta", datetime.now(timezone.utc) + timedelta(hours=2))
+    h23.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 2.1, updated=_t11.time()))
+    h23.add_quote("h2h", "away", Quote("Pinnacle (PS3838)", 1.8, updated=_t11.time()))
+    h23.add_quote("dc", "X2", Quote("Bet365", 1.3, updated=_t11.time()))
+    assert _m23._fair_price(h23, "dc", "X2") is None
+    assert _m23._b365_event_stale(h23) is None
+    assert _m23._safe(lambda x: 1 / 0, 5, default="ok") == "ok"          # chyba v kontrole -> default, nie pád
     print("Všetky testy prešli ✅")
 
 
