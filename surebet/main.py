@@ -1481,6 +1481,23 @@ def _hybrid_shadow_run(events, pair_sources, shadow_events) -> None:
 _SHADOW_LOG = [0.0]
 
 
+def _resend_decision(prev, profit, live, silent, now):
+    """Čo s tipom, ktorý už (možno) odišiel: "new" = nová správa, "edit" = prepísať pôvodnú (malé zlepšenie),
+    "drop" = prepísať pôvodnú na nižší zisk, "skip" = nič."""
+    if prev is None:
+        return "new"
+    old, first = prev.get("profit", 0), prev.get("first_at", prev.get("at", 0))
+    if profit < old + config.RESEND_DELTA:
+        if (not live and not silent and config.RESEND_DROP_DELTA > 0 and prev.get("mid")
+                and profit <= old - config.RESEND_DROP_DELTA and now - prev.get("at", 0) >= 30
+                and now - first < config.DROP_EDIT_WINDOW_SEC):
+            return "drop"
+        return "skip"
+    if prev.get("mid") and profit < old + config.RESEND_BIG and now - first < config.EDIT_WINDOW_SEC:
+        return "edit"
+    return "new"
+
+
 def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
     started = time.time()
@@ -1624,25 +1641,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         old_key, ekey = ekey, (("silent|" if silent else "") + stable) if stable else ekey
         with _sent_lock:
             prev = sent.get(ekey) or sent.get(old_key)
-        drop_edit = False
-        if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
-            # 10. 11. 2026 (používateľ): tip stále platí, ale zisk klesol (kurz sa pohol) -> prepísať pôvodnú správu
-            # na nový zisk a vklady. Bez novej správy; najviac raz za 30 s a len DROP_EDIT_WINDOW_SEC od odoslania.
-            _now = time.time()
-            if (not live and not silent and config.RESEND_DROP_DELTA > 0 and prev.get("mid")
-                    and best.profit_pct <= prev.get("profit", 0) - config.RESEND_DROP_DELTA
-                    and _now - prev.get("at", 0) >= 30
-                    and _now - prev.get("first_at", prev.get("at", 0)) < config.DROP_EDIT_WINDOW_SEC):
-                drop_edit = True
-            else:
-                continue
-        # Zlepšenie už odoslaného: malé -> prepísať pôvodnú správu, veľké (RESEND_BIG) -> nová správa
-        edit_mid = None
-        if drop_edit:
-            edit_mid = prev["mid"]
-        elif prev is not None and prev.get("mid") and best.profit_pct < prev.get("profit", 0) + config.RESEND_BIG \
-                and time.time() - prev.get("first_at", prev.get("at", 0)) < config.EDIT_WINDOW_SEC:
-            edit_mid = prev["mid"]
+        # Už odoslaný tip: znova len pri zlepšení o RESEND_DELTA (malé -> úprava správy, veľké RESEND_BIG -> nová správa);
+        # 10. 11. 2026 (používateľ): keď tip stále platí, ale zisk klesol -> prepísať pôvodnú správu na nový zisk a vklady.
+        what = _resend_decision(prev, best.profit_pct, live, silent, time.time())
+        if what == "skip":
+            continue
+        drop_edit, edit_mid = what == "drop", (prev["mid"] if what in ("drop", "edit") else None)
         # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
         if live and time.time() - first_seen.get(best.key, time.time()) < config.LIVE_CONFIRM_SEC:
             continue
@@ -1694,6 +1698,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         verify_note = ""
         b365_web = ""
+        pre_profit = best.profit_pct
         if not live and not silent and feed is not None and config.BET365_WEB_VERIFY and config.BET365_CHROME_HYBRID \
                 and "extension" in config.PROVIDERS and any(l.bookmaker == "Bet365" for l in best.legs):
             st, best, b365_web = _bet365_web_check(best)
@@ -1714,6 +1719,15 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue           # čaká sa na čerstvý kurz z tipsport.sk (ďalší sken) / tip už neplatí
         # Podozrivo vysoký zisk (nad WARN_ABOVE) býva zamrznutý kurz jednej stávkovky (7. 11. salvadorská liga:
         # Tipsport 2.38 -> 2.91, Bet365 X2 stále 2.1, 5 min starý) – poslať len keď sú všetky kurzy čerstvé
+        # 10. 11. 2026: overenie na stránke (Bet365 v Chrome, tipsport.sk) mení kurz aj zisk. Rozhodnutie „už odoslané?“
+        # hore sa robilo so ziskom PRED overením (starý kurz PulseScore, napr. 6,2 %), do pamäte sa ale ukladá zisk
+        # PO overení (3,5 %) -> každý sken to vyzeralo ako zlepšenie a ten istý tip šiel znova. Rozhodnúť ešte raz
+        # so skutočným ziskom.
+        if prev is not None and best.profit_pct != pre_profit:
+            what = _resend_decision(prev, best.profit_pct, live, silent, time.time())
+            if what == "skip":
+                continue                   # skutočný zisk sa oproti odoslanému nezmenil – nič neposielať
+            drop_edit, edit_mid = what == "drop", (prev["mid"] if what in ("drop", "edit") else None)
         if not live and not silent and config.HIGH_PROFIT_MAX_AGE_SEC and best.profit_pct > config.WARN_ABOVE:
             stale = [l.bookmaker for l in best.legs
                      if l.updated and time.time() - l.updated > config.HIGH_PROFIT_MAX_AGE_SEC]

@@ -89,6 +89,9 @@ BET365_SEND_UNVERIFIED = int(os.getenv("BET365_SEND_UNVERIFIED", "1"))
 # 9. 11. 11:10: pri nepretržitom sťahovaní (52/60 za min) 39× 429 za 53 min aj bez prekrývania – medzera 1,05 s je na hrane
 # (sieť posunie príchod 2 requestov do tej istej sekundy na ich strane). Bezpečnejšia medzera medzi začiatkami requestov.
 BET365_MIN_GAP_SEC = float(os.getenv("BET365_MIN_GAP_SEC", "1.25"))
+# Po 2 odpovediach 429 za sebou (PulseScore kľúč na ~1 min pozastaví) pauza pre všetky requesty Bet365; 0 = po starom
+# (4 pokusy po 2/4/6 s do pozastaveného kľúča).
+BET365_429_COOLDOWN_SEC = int(os.getenv("BET365_429_COOLDOWN_SEC", "60"))
 # 10. 11. 2026: medzera medzi requestami Bet365 sa ráta od KONCA predchádzajúceho (veľké ligy sa sťahujú sekundy) – 0 = po starom
 BET365_GAP_FROM_END = os.getenv("BET365_GAP_FROM_END", "0") == "1"   # 10. 11. test 1 h: nepomohlo (306 vs 280× 429/h) -> vypnuté
 BET365_VERIFY_AGE_SEC = int(os.getenv("BET365_VERIFY_AGE_SEC", "60"))   # overiť, ak je kurz starší

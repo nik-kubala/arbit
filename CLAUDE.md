@@ -375,3 +375,11 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   so zápasom do 24 h, najbližšie prvé, najviac `BET365_TENNIS_COMPS` (16; 0 = vypnuté; `BET365_TENNIS_LISTS` zrušené).
   Čítač: turnaj z hlavičky, dátum = posledný nadpis dňa pred riadkom („Str 11 nov - 1. kolo“). Poistka `staleList`: riadky
   predošlého zoznamu pod novou adresou sa nečítajú (po 6 s jeden reload). Overené čítačom na živej stránke M15 Antalya (7 zápasov).
+- **10. 11. 2026 ~22:30: prehliadka kódu (vetva `fix/b365-overenie-po-restarte`, NEnasadené – čaká na pokyn):**
+  (1) tip odišiel neoverený pri reštarte (panel chvíľu neprijímal hlásenia rozšírenia -> „automat nebeží“): teraz čaká na automat
+  `BET365_RUNNER_GRACE_SEC` (120), ak bežal v posledných 15 min alebo scanner práve štartoval. (2) OPAKOVANÉ TIPY: „už odoslané?“
+  sa rozhodovalo so ziskom pred overením v Chrome (starý kurz PS 6,2 %), do pamäte sa ukladal zisk po overení (3,5 %) -> každé kolo
+  „zlepšenie“ -> znova. `_resend_decision` sa volá aj po overení. (3) PulseScore Bet365 429: 4 pokusy po 2/4/6 s aj do pozastaveného
+  kľúča; teraz po 2× 429 za sebou pauza `BET365_429_COOLDOWN_SEC` (60) a request sa vzdá, Retry-After má prednosť, hlavičky limitu
+  raz za 10 min v logu („Bet365 429 hlavičky“). Návrat: 0. 429 pri Bet365: obed ~15 %, od ~15:14 ~50 % (15:00 zapnuté MARKETS=fr,it,
+  22:23 vypnuté – používateľ: „odstráň Francúzsko a Taliansko“). `surebet/bet365_pulsescore.py` (mimo providers/) je starý nepoužívaný duplikát.
