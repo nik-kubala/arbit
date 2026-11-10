@@ -12,10 +12,22 @@ a{color:#2fe07a}a:hover{color:#8cf5b4}
 button{font-family:inherit}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
+#welcome{position:fixed;inset:0;z-index:100;background:rgba(3,8,5,.96);overflow-y:auto;font-family:'Manrope',system-ui,sans-serif;color:#e6f1ea}
+#welcome .in{max-width:1040px;margin:0 auto;padding:48px 20px 56px}
+#welcome h1{font-family:'Syne',sans-serif;font-weight:700;font-size:clamp(30px,6vw,52px);line-height:1.08;margin:18px 0 12px;color:#eef8f1}
+#welcome p.sub{margin:0 0 30px;color:#a9bcb0;font-size:18px;max-width:640px;line-height:1.55}
+#welcome .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+#welcome button.mk{cursor:pointer;text-align:left;background:#0a110d;border:1px solid #1f3a2a;color:#e6f1ea;padding:20px 22px;min-height:44px;font-family:inherit;display:flex;flex-direction:column;gap:6px}
+#welcome button.mk:hover,#welcome button.mk:focus-visible{border-color:#2fe07a;background:#0f2418;outline:none}
+#welcome .nm{font-family:'Syne',sans-serif;font-weight:700;font-size:21px;color:#eef8f1}
+#welcome .ct{font-size:12px;letter-spacing:.18em;text-transform:uppercase;color:#2fe07a}
+#welcome .bk{font-size:14px;color:#9db0a3;line-height:1.5}
+#welcome .brand{display:flex;align-items:center;gap:12px;font-family:'Syne',sans-serif;font-weight:700;letter-spacing:.14em;font-size:15px;color:#eef8f1}
 </style>
 </head>
 <body>
 <div id="app"></div>
+<div id="welcome" role="dialog" aria-modal="true" aria-labelledby="wtitle" style="display:none"></div>
 <script type="text/template" id="tpl">
 <div style="background:#050806;color:#e6f1ea;font-family:'Manrope',system-ui,sans-serif;font-weight:400;line-height:1.65;min-height:100vh">
 
@@ -375,6 +387,31 @@ function pickMarket() {
 }
 var market = pickMarket();
 var menuOpen = false;
+// Prvá návšteva: „Odkiaľ si?“ – výber trhu nastaví stávkovky aj jazyk; voľba sa zapamätá (zmeniť sa dá hore v lište).
+var W = {
+  en: { t: 'Where are you from?', s: 'Pick your market. We will show the bookmakers we compare there and set the language for you.', c: 'bookmakers' },
+  de: { t: 'Woher kommst du?', s: 'Wähle deinen Markt. Wir zeigen dir die Buchmacher, die wir dort vergleichen, und stellen die Sprache ein.', c: 'Buchmacher' },
+  fr: { t: 'D’où venez-vous ?', s: 'Choisissez votre marché. Nous affichons les bookmakers que nous y comparons et réglons la langue pour vous.', c: 'bookmakers' },
+  it: { t: 'Da dove vieni?', s: 'Scegli il tuo mercato. Ti mostriamo i bookmaker che confrontiamo lì e impostiamo la lingua.', c: 'bookmaker' }
+};
+function hasChoice() { try { return !!byId(localStorage.getItem(KEY)); } catch (e) { return false; } }
+function showWelcome() {
+  var n = (navigator.language || 'en').slice(0, 2).toLowerCase(), w = W[n] || W.en, el = document.getElementById('welcome');
+  var leaf = '<svg width="34" height="28" viewBox="-60 -62 120 96" aria-hidden="true"><g fill="#2fe07a">' +
+    [0, -38, 38, -76, 76].map(function (a, i) { return '<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(' + a + ') scale(' + [1, .86, .86, .66, .66][i] + ')"/>'; }).join('') +
+    '</g><path d="M0 0L0 26" stroke="#2fe07a" stroke-width="4" stroke-linecap="round"/></svg>';
+  el.innerHTML = '<div class="in"><div class="brand">' + leaf + '<span>FOUR TWENTIES ARBITRAGE</span></div>' +
+    '<h1 id="wtitle">' + esc(w.t) + '</h1><p class="sub">' + esc(w.s) + '</p><div class="grid">' +
+    MARKETS.map(function (m) {
+      return '<button type="button" class="mk" data-welcome="' + m.id + '"><span class="nm">' + esc(m.name) + '</span>' +
+        '<span class="ct">' + m.books.length + ' ' + esc(w.c) + '</span><span class="bk">' + esc(m.books.slice(0, 6).join(' · ')) +
+        (m.books.length > 6 ? ' …' : '') + '</span></button>';
+    }).join('') + '</div></div>';
+  el.style.display = 'block';
+  document.body.style.overflow = 'hidden';
+  var first = el.querySelector('button'); if (first) first.focus();
+}
+function hideWelcome() { var el = document.getElementById('welcome'); el.style.display = 'none'; el.innerHTML = ''; document.body.style.overflow = ''; }
 function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function get(p, ctx) { return p.trim().split('.').reduce(function (o, k) { return o == null ? undefined : o[k]; }, ctx); }
 function expand(str, ctx) {
@@ -401,6 +438,12 @@ function render() {
 }
 document.addEventListener('click', function (e) {
   var t = e.target.closest ? e.target : null;
+  var pick = t && t.closest('[data-welcome]');
+  if (pick) {
+    market = pick.getAttribute('data-welcome');
+    try { localStorage.setItem(KEY, market); } catch (err) {}
+    hideWelcome(); render(); window.scrollTo(0, 0); return;
+  }
   var opt = t && t.closest('[data-lang]');
   var tog = t && t.closest('[data-lang-toggle]');
   if (opt) {
@@ -418,6 +461,7 @@ document.addEventListener('click', function (e) {
 });
 document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && menuOpen) { menuOpen = false; render(); } });
 render();
+if (!hasChoice()) showWelcome();
 </script>
 </body>
 </html>
