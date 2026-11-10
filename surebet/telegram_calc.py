@@ -1,18 +1,22 @@
 """Telegram kalkulačka vkladov (10. 11. 2026, návrh používateľa).
 
-Používateľ si napíše botovi `/vklad 250` (súkromne alebo v skupine) – suma sa uloží pre jeho Telegram účet.
-Pod každým tipom je tlačidlo „🧮 Môj vklad“: po kliknutí sa len jemu zobrazí okno s vkladmi na každú stávkovku
-pre jeho sumu (rozdelenie podľa kurzov, celé eurá, garantovaná výplata a zisk). Tip v kanáli/skupine ostáva
-s pôvodným vkladom TOTAL_STAKE, každý si prepočíta svoj.
+Pod každým tipom sú tlačidlá 50 / 100 / 200 / 500 a „✍️ Vklad“. Tlačidlo so sumou nastaví vklad hneď; „✍️ Vklad“ otvorí
+pole na zadanie ľubovoľnej sumy (Telegram nemá pole priamo v tlačidle, preto výzva „napíš sumu“). Po nastavení sa:
+  • správa s tipom PREPÍŠE na nové vklady (rozdelenie podľa kurzov, celé eurá, výplata, zisk),
+  • prepočítajú aj ostatné čerstvé tipy v tom istom chate (zápas ešte nezačal),
+  • všetky ĎALŠIE tipy chodia rovno s touto sumou.
+Suma je nastavená pre chat, kam bot posiela tipy (v súkromnom chate = pre teba). Príkaz `/vklad 250` robí to isté.
 
-Bot musí prijímať aktualizácie: jedno vlákno na token číta getUpdates (dlhé čakanie). Webhook sa nepoužíva
-(server nemá HTTPS). Vypnutie: TELEGRAM_VKLAD=0.
+Tip sa pri odoslaní uloží ako dáta (nie len text), aby sa dal prepočítať aj po reštarte servera.
+Bot číta aktualizácie cez getUpdates (webhook nejde – server nemá HTTPS). Vypnutie: TELEGRAM_VKLAD=0.
 """
 from __future__ import annotations
 
+import dataclasses
 import html
 import json
 import logging
+import pickle
 import re
 import threading
 import time
@@ -24,20 +28,31 @@ from . import config
 
 log = logging.getLogger("surebet.telegram_calc")
 
-STAKES_FILE = Path("telegram_vklad.json")     # {user_id: suma}
-TIPS_FILE = Path("telegram_tipy.json")        # {"chat:message_id": {...tip...}}
-MAX_TIPS = 400
-MAX_USERS = 2000
+AMOUNTS_FILE = Path("telegram_vklad.json")    # {chat_id: suma}
+TIPS_FILE = Path("telegram_tipy.pkl")         # {"chat:message_id": {...}} – vlastné dáta bota
+MAX_TIPS = 300
+MAX_CHATS = 200
 MIN_AMOUNT, MAX_AMOUNT = 2.0, 100000.0
-POPUP_LIMIT = 200                              # Telegram: text okna max 200 znakov
+REWRITE_MAX_AGE_SEC = 6 * 3600                # ostatné tipy sa prepočítajú len čerstvé
+REWRITE_MAX_COUNT = 25
+PROMPT = "✍️ Napíš sumu vkladu v € (napr. 250)"
 
 _LOCK = threading.Lock()
-_STAKES: dict | None = None
+_AMOUNTS: dict | None = None
 _TIPS: dict | None = None
 
 
 # ---------- úložisko ----------
-def _load(path: Path) -> dict:
+def _atomic(path: Path, data: bytes) -> None:
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(path)                       # atomicky – reštart uprostred zápisu nepoškodí súbor
+    except OSError:
+        log.exception("Zápis %s zlyhal", path)
+
+
+def _load_json(path: Path) -> dict:
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
         return d if isinstance(d, dict) else {}
@@ -45,37 +60,36 @@ def _load(path: Path) -> dict:
         return {}
 
 
-def _save(path: Path, data: dict) -> None:
+def _load_tips() -> dict:
     try:
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)                       # atomicky – reštart uprostred zápisu nepoškodí súbor
-    except OSError:
-        log.exception("Zápis %s zlyhal", path)
+        d = pickle.loads(TIPS_FILE.read_bytes())
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa: BLE001 – poškodený/starý formát po zmene kódu -> začať odznova, nikdy nespadnúť
+        return {}
 
 
-def get_amount(user_id) -> float | None:
-    global _STAKES
+def chat_amount(chat_id) -> float | None:
+    global _AMOUNTS
     with _LOCK:
-        if _STAKES is None:
-            _STAKES = _load(STAKES_FILE)
-        v = _STAKES.get(str(user_id))
+        if _AMOUNTS is None:
+            _AMOUNTS = _load_json(AMOUNTS_FILE)
+        v = _AMOUNTS.get(str(chat_id))
     return float(v) if v else None
 
 
-def set_amount(user_id, amount: float) -> None:
-    global _STAKES
+def set_chat_amount(chat_id, amount: float) -> None:
+    global _AMOUNTS
     with _LOCK:
-        if _STAKES is None:
-            _STAKES = _load(STAKES_FILE)
-        _STAKES[str(user_id)] = round(float(amount), 2)
-        while len(_STAKES) > MAX_USERS:         # pri zneužití neprerásť donekonečna
-            _STAKES.pop(next(iter(_STAKES)))
-        _save(STAKES_FILE, _STAKES)
+        if _AMOUNTS is None:
+            _AMOUNTS = _load_json(AMOUNTS_FILE)
+        _AMOUNTS[str(chat_id)] = round(float(amount), 2)
+        while len(_AMOUNTS) > MAX_CHATS:
+            _AMOUNTS.pop(next(iter(_AMOUNTS)))
+        _atomic(AMOUNTS_FILE, json.dumps(_AMOUNTS).encode("utf-8"))
 
 
 def parse_amount(text: str) -> float | None:
-    """'/vklad 250', '/vklad@bot 250,5 €', '250' -> číslo; mimo rozsahu / nezmysel -> None."""
+    """'/vklad 250', '250,5 €', '250' -> číslo; mimo rozsahu / nezmysel -> None."""
     t = re.sub(r"^/\w+(@\w+)?", "", text.strip()).strip()
     m = re.match(r"^(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur|euro|e)?$", t, re.I)
     if not m:
@@ -84,55 +98,85 @@ def parse_amount(text: str) -> float | None:
     return v if MIN_AMOUNT <= v <= MAX_AMOUNT else None
 
 
+# ---------- prepočet ----------
+def rescale(sb, amount: float):
+    """Kópia surebetu s vkladmi prepočítanými na `amount` (rovnaký výpočet ako v tipe: celé eurá, reálny zisk)."""
+    from .arbitrage import calc_stakes
+    profit, stakes = calc_stakes([l.price for l in sb.legs], amount, config.STAKE_ROUND)
+    legs = [dataclasses.replace(l, stake=s) for l, s in zip(sb.legs, stakes)]
+    return dataclasses.replace(sb, legs=legs, profit_pct=profit, total_stake=round(sum(stakes), 2))
+
+
+def render(parts: dict, amount: float | None = None) -> str:
+    """Zloží celú správu tipu. amount=None = vklady tak, ako ich našiel scanner (TOTAL_STAKE)."""
+    from .notifier import format_alt, format_message, format_others
+    rs = (lambda x: rescale(x, amount)) if amount else (lambda x: x)
+    cur = config.CURRENCY
+    text = parts.get("prefix", "") + parts.get("tag", "")
+    text += format_message(rs(parts["best"]), cur, config.WARN_ABOVE)
+    text += parts.get("notes", "")
+    for title, alt in parts.get("alts", []):
+        text += "\n\n" + format_alt(rs(alt), title, cur)
+    others = parts.get("others", [])
+    if others:
+        text += format_others([rs(x) for x in others], cur)
+    text += parts.get("tail", "")
+    return text
+
+
+def make_parts(best, group=None, *, notes: str = "", alts=None, tag: str = "", prefix: str = "", tail: bool = True) -> dict:
+    """Údaje potrebné na (opätovné) zloženie správy. Vynecháva zbytočne veľké kurzové tabuľky udalostí."""
+    def strip(sb):
+        return dataclasses.replace(sb, event=dataclasses.replace(sb.event, markets={}))
+    group = group or [best]
+    tail_text = ""
+    if tail and len(group) > 4:
+        from .notifier import market_label
+        tail = "\n   … " + ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[4:8])
+    return {"best": strip(best), "others": [strip(x) for x in group[1:4]], "alts": [(t, strip(a)) for t, a in (alts or [])],
+            "notes": notes, "tail": tail_text, "tag": tag, "prefix": prefix}
+
+
+# ---------- tlačidlá ----------
+def markup(chat_id) -> dict:
+    cur = chat_amount(chat_id) or config.TELEGRAM_VKLAD_DEFAULT
+    presets = config.TELEGRAM_VKLAD_PRESETS
+    row1 = [{"text": ("✅ " if abs(p - cur) < 0.005 else "") + f"{p:g}", "callback_data": f"amt:{p:g}"} for p in presets]
+    row2 = [{"text": f"✍️ Vklad: {cur:g} {config.CURRENCY} – zmeniť", "callback_data": "ask"}]
+    return {"inline_keyboard": [row1, row2]}
+
+
 # ---------- tipy ----------
-def _short(market: str, outcome: str, sport: str) -> str:
-    if market in ("h2h", "h2h_regtime") and outcome in ("home", "draw", "away"):
-        return {"home": "1", "draw": "X", "away": "2"}[outcome]
-    from .notifier import _label
-    return re.sub(r"<[^>]+>", "", html.unescape(_label(market, outcome, sport)))[:24]
-
-
-def register(chat_id, message_id, sb) -> None:
-    """Zapamätá kurzy tipu, aby sa dal prepočítať pre ľubovoľnú sumu. Volá sa po odoslaní/úprave správy."""
+def register(chat_id, message_id, parts: dict, bot: str = "", start: float | None = None) -> None:
+    """Uloží tip (po odoslaní aj po úprave správy), aby sa dal prepočítať na inú sumu."""
     global _TIPS
     if not isinstance(message_id, int) or isinstance(message_id, bool):
         return
-    legs = []
-    for l in sb.legs:
-        name = "Tipsport" if l.bookmaker in ("TipsportCZ", "TipsportSK") else l.bookmaker
-        legs.append({"book": name, "pick": _short(sb.market, l.outcome, sb.event.sport), "price": l.price})
     with _LOCK:
         if _TIPS is None:
-            _TIPS = _load(TIPS_FILE)
-        _TIPS[f"{chat_id}:{message_id}"] = {"legs": legs, "at": time.time()}
+            _TIPS = _load_tips()
+        _TIPS[f"{chat_id}:{message_id}"] = {"parts": parts, "at": time.time(), "chat": str(chat_id), "mid": message_id,
+                                            "bot": bot, "start": start or 0}
         if len(_TIPS) > MAX_TIPS:
             for k in sorted(_TIPS, key=lambda k: _TIPS[k].get("at", 0))[:len(_TIPS) - MAX_TIPS]:
                 _TIPS.pop(k, None)
-        _save(TIPS_FILE, _TIPS)
+        _atomic(TIPS_FILE, pickle.dumps(_TIPS))
 
 
 def _tip(chat_id, message_id) -> dict | None:
     global _TIPS
     with _LOCK:
         if _TIPS is None:
-            _TIPS = _load(TIPS_FILE)
+            _TIPS = _load_tips()
         return _TIPS.get(f"{chat_id}:{message_id}")
 
 
-def stakes_text(tip: dict, amount: float, currency: str = "€") -> str:
-    """Text okna: vklady na každú stávkovku pre danú sumu (rovnaký výpočet ako v tipe, celé eurá)."""
-    from .arbitrage import calc_stakes
-    legs = tip["legs"]
-    _profit, stakes = calc_stakes([l["price"] for l in legs], amount, config.STAKE_ROUND)
-    payout = min(s * l["price"] for s, l in zip(stakes, legs))
-    total = sum(stakes)
-    head = f"Vklad {total:g} {currency}:"
-    tail = f"Výplata min. {payout:.2f} {currency} · zisk {payout - total:+.2f} {currency} ({(payout / total - 1) * 100:.2f} %)"
-    full = [head] + [f"{l['book']} {l['pick']} @{l['price']}: {s:g} {currency}" for l, s in zip(legs, stakes)] + [tail]
-    text = "\n".join(full)
-    if len(text) > POPUP_LIMIT:                  # zhustiť: bez označenia tipu
-        text = "\n".join([head] + [f"{l['book']} @{l['price']}: {s:g} {currency}" for l, s in zip(legs, stakes)] + [tail])[:POPUP_LIMIT]
-    return text
+def known_chat(chat_id) -> bool:
+    global _TIPS
+    with _LOCK:
+        if _TIPS is None:
+            _TIPS = _load_tips()
+        return any(t.get("chat") == str(chat_id) for t in _TIPS.values())
 
 
 # ---------- Telegram ----------
@@ -145,53 +189,114 @@ def _api(token: str, method: str, **payload):
         return None
 
 
-HELP = ("🧮 <b>Kalkulačka vkladov</b>\nNapíš <code>/vklad 250</code> – nastavíš si, koľko chceš staviť na jeden tip. "
-        "Pod tipom stlač <b>🧮 Môj vklad</b> a zobrazí sa ti, koľko dať na ktorú stávkovku (len tebe).")
+def _edit(token: str, tip: dict, amount: float) -> bool:
+    from .notifier import fit_telegram
+    try:
+        text = fit_telegram(render(tip["parts"], amount))
+    except Exception:  # noqa: BLE001
+        log.exception("Prepočet tipu %s zlyhal", tip.get("mid"))
+        return False
+    base = {"chat_id": tip["chat"], "message_id": tip["mid"], "disable_web_page_preview": True,
+            "reply_markup": markup(tip["chat"])}
+    for payload in ({"text": text, "parse_mode": "HTML"}, {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
+        r = _api(token, "editMessageText", **base, **payload)
+        if r is not None and (r.ok or "not modified" in r.text):
+            return True
+        if r is not None and r.status_code == 429:
+            try:
+                time.sleep(min(int((r.json().get("parameters") or {}).get("retry_after", 3)), 20))
+            except (ValueError, TypeError):
+                time.sleep(3)
+    return False
 
 
-def handle_update(token: str, upd: dict) -> None:
-    """Spracuje jednu aktualizáciu: príkaz /vklad alebo kliknutie na 🧮 Môj vklad."""
+def apply_amount(token: str, chat_id, amount: float, first_mid=None, background: bool = True) -> None:
+    """Nastaví sumu chatu, prepíše klikaný tip a (na pozadí) ostatné čerstvé tipy chatu."""
+    set_chat_amount(chat_id, amount)
+    bot = token.split(":")[0]
+    if first_mid is not None:
+        t = _tip(chat_id, first_mid)
+        if t:
+            _edit(token, t, amount)
+
+    def rest():
+        now = time.time()
+        with _LOCK:
+            tips = list(_TIPS.values()) if _TIPS else []
+        todo = [t for t in tips if t.get("chat") == str(chat_id) and t.get("bot") in ("", bot) and t["mid"] != first_mid
+                and now - t.get("at", 0) < REWRITE_MAX_AGE_SEC and (not t.get("start") or t["start"] > now)]
+        todo.sort(key=lambda t: t.get("at", 0), reverse=True)
+        for t in todo[:REWRITE_MAX_COUNT]:
+            _edit(token, t, amount)
+            time.sleep(0.4)                       # Telegram limit úprav (~20/min v skupine)
+
+    if background:
+        threading.Thread(target=rest, daemon=True, name="tg-vklad-rewrite").start()
+    else:
+        rest()
+
+
+def handle_update(token: str, upd: dict, background: bool = True) -> None:
+    """Spracuje jednu aktualizáciu: tlačidlo sumy, „✍️ Vklad“, odpoveď so sumou, príkaz /vklad."""
     cb = upd.get("callback_query")
     if cb:
-        if cb.get("data") != "calc":
-            _api(token, "answerCallbackQuery", callback_query_id=cb.get("id"))
-            return
         msg = cb.get("message") or {}
-        uid = (cb.get("from") or {}).get("id")
-        tip = _tip((msg.get("chat") or {}).get("id"), msg.get("message_id"))
-        amount = get_amount(uid)
-        if not tip:
-            text = "Tento tip už nemám v pamäti (starší ako ~400 tipov)."
-        elif not amount:
-            text = "Najprv si nastav vklad: napíš botovi /vklad 250 (súkromne alebo do skupiny)."
+        chat, mid, data = (msg.get("chat") or {}).get("id"), msg.get("message_id"), cb.get("data") or ""
+        if data.startswith("amt:"):
+            v = parse_amount(data[4:])
+            if v is None or chat is None or not _tip(chat, mid):
+                _api(token, "answerCallbackQuery", callback_query_id=cb.get("id"),
+                     text="Tento tip už nemám v pamäti – nastav vklad na novšom tipe.", show_alert=True)
+                return
+            _api(token, "answerCallbackQuery", callback_query_id=cb.get("id"), text=f"Vklad {v:g} {config.CURRENCY}")
+            apply_amount(token, chat, v, mid, background)
+        elif data == "ask":
+            _api(token, "answerCallbackQuery", callback_query_id=cb.get("id"))
+            if chat is not None and _tip(chat, mid):
+                _api(token, "sendMessage", chat_id=chat, text=PROMPT, reply_to_message_id=mid,
+                     allow_sending_without_reply=True,
+                     reply_markup={"force_reply": True, "selective": True, "input_field_placeholder": "250"})
         else:
-            text = stakes_text(tip, amount, config.CURRENCY)
-        _api(token, "answerCallbackQuery", callback_query_id=cb.get("id"), text=text, show_alert=True)
+            _api(token, "answerCallbackQuery", callback_query_id=cb.get("id"))
         return
     msg = upd.get("message") or {}
     text = (msg.get("text") or "").strip()
-    if not text.startswith(("/vklad", "/start", "/pomoc", "/help")):
+    chat = (msg.get("chat") or {}).get("id")
+    if chat is None or not text:
         return
-    uid, chat = (msg.get("from") or {}).get("id"), (msg.get("chat") or {}).get("id")
-    if uid is None or chat is None:
+    rt = msg.get("reply_to_message") or {}
+    is_answer = bool((rt.get("from") or {}).get("is_bot") and (rt.get("text") or "").startswith("✍️ Napíš sumu"))
+    if not (is_answer or text.startswith(("/vklad", "/start", "/pomoc", "/help"))):
         return
-    if text.startswith("/vklad"):
-        arg = re.sub(r"^/vklad(@\w+)?", "", text).strip()
-        if not arg:
-            cur = get_amount(uid)
-            reply = (f"Tvoj vklad: <b>{cur:g} {config.CURRENCY}</b>. Zmena: <code>/vklad 250</code>" if cur
-                     else "Vklad nemáš nastavený. Napíš <code>/vklad 250</code>.")
-        else:
-            v = parse_amount(text)
-            if v is None:
-                reply = f"Neplatná suma. Napíš napr. <code>/vklad 250</code> (od {MIN_AMOUNT:g} do {MAX_AMOUNT:g} {config.CURRENCY})."
-            else:
-                set_amount(uid, v)
-                reply = f"✅ Tvoj vklad: <b>{v:g} {config.CURRENCY}</b>. Pod tipom stlač 🧮 Môj vklad."
+    if text.startswith(("/start", "/pomoc", "/help")):
+        _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", reply_to_message_id=msg.get("message_id"),
+             allow_sending_without_reply=True,
+             text="🧮 <b>Kalkulačka vkladov</b>\nPod každým tipom vyber sumu (50 / 100 / 200 / 500) alebo stlač "
+                  "<b>✍️ Vklad</b> a napíš vlastnú. Správa sa prepíše a ďalšie tipy prídu s tvojou sumou.")
+        return
+    if not known_chat(chat):
+        _api(token, "sendMessage", chat_id=chat, reply_to_message_id=msg.get("message_id"), allow_sending_without_reply=True,
+             text="Vklad sa nastavuje v chate, kam chodia tipy (tlačidlami pod tipom alebo príkazom /vklad 250 tam).")
+        return
+    arg = text if is_answer else re.sub(r"^/vklad(@\w+)?", "", text).strip()
+    if not arg:
+        cur = chat_amount(chat) or config.TELEGRAM_VKLAD_DEFAULT
+        _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", reply_to_message_id=msg.get("message_id"),
+             allow_sending_without_reply=True, text=f"Vklad v tomto chate: <b>{cur:g} {config.CURRENCY}</b>. Zmena: <code>/vklad 250</code>")
+        return
+    v = parse_amount(arg)
+    if v is None:
+        _api(token, "sendMessage", chat_id=chat, reply_to_message_id=msg.get("message_id"), allow_sending_without_reply=True,
+             text=f"Neplatná suma. Napíš číslo od {MIN_AMOUNT:g} do {MAX_AMOUNT:g} (napr. 250).")
+        return
+    tip_mid = (rt.get("reply_to_message") or {}).get("message_id") if is_answer else None
+    apply_amount(token, chat, v, tip_mid, background)
+    if is_answer:                                # upratať: výzvu aj odpoveď (v skupine bot nemusí smieť zmazať cudzie)
+        _api(token, "deleteMessage", chat_id=chat, message_id=rt.get("message_id"))
+        _api(token, "deleteMessage", chat_id=chat, message_id=msg.get("message_id"))
     else:
-        reply = HELP
-    _api(token, "sendMessage", chat_id=chat, text=reply, parse_mode="HTML",
-         reply_to_message_id=msg.get("message_id"), allow_sending_without_reply=True)
+        _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", reply_to_message_id=msg.get("message_id"),
+             allow_sending_without_reply=True, text=f"✅ Vklad: <b>{v:g} {config.CURRENCY}</b> – tipy prepočítané.")
 
 
 def _poll(token: str) -> None:
@@ -235,5 +340,5 @@ def start() -> list:
         th.start()
         threads.append(th)
     if threads:
-        log.info("Telegram kalkulačka vkladov zapnutá (/vklad + tlačidlo 🧮 Môj vklad), botov: %d", len(threads))
+        log.info("Telegram kalkulačka vkladov zapnutá (tlačidlá 50/100/200/500 + ✍️ Vklad, /vklad), botov: %d", len(threads))
     return threads

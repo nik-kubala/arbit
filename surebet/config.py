@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 
@@ -176,6 +177,8 @@ TAP_KEEP_HOURS = float(os.getenv("TAP_KEEP_HOURS", "24"))
 CRYPTO_SEND = os.getenv("CRYPTO_SEND", "0") == "1"
 # Telegram kalkulačka vkladov: tlačidlo „🧮 Môj vklad“ pod tipmi + príkaz /vklad <suma> (bot číta getUpdates). 0 = vypnuté
 TELEGRAM_VKLAD = os.getenv("TELEGRAM_VKLAD", "1") == "1"
+TELEGRAM_VKLAD_PRESETS = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", os.getenv("TELEGRAM_VKLAD_PRESETS", "50,100,200,500"))] or [100.0]
+TELEGRAM_VKLAD_DEFAULT = TOTAL_STAKE      # kým si chat nenastaví vlastnú sumu
 TELEGRAM_CRYPTO_TOKEN = os.getenv("TELEGRAM_CRYPTO_TOKEN", "")      # prázdne = hlavný bot
 TELEGRAM_CRYPTO_CHAT_ID = os.getenv("TELEGRAM_CRYPTO_CHAT_ID", "")  # prázdne = hlavný chat
 # V hlavnom kanáli sú krypto stávkovky len tiché (história) – nesmú zakryť ani nahradiť tipy Bet365/Tipsport

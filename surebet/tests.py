@@ -1093,55 +1093,81 @@ def run():
         assert _r["state"] == "error" and "pamäte" in _r["text"], _r
     finally:
         _br28.ROOT, _br28._unit_active = _old28
-    # Telegram kalkulačka vkladov: /vklad + tlačidlo „🧮 Môj vklad“ (každý používateľ svoja suma)
+    # Telegram kalkulačka vkladov: tlačidlá 50/100/200/500 + „✍️ Vklad“ (zadanie sumy), prepis správy, ďalšie tipy s novou sumou
     import re, tempfile as _tf29
     from . import telegram_calc as _tc
-    from .notifier import TelegramNotifier as _TN29
-    from .models import Leg as _Leg29, Surebet as _SB29
-    assert _tc.parse_amount("/vklad 250") == 250 and _tc.parse_amount("/vklad@bot 250,5 €") == 250.5
-    assert _tc.parse_amount("/vklad 1") is None and _tc.parse_amount("/vklad abc") is None
-    assert _tc.parse_amount("/vklad 999999") is None and _tc.parse_amount("/vklad -5") is None
+    from .notifier import TelegramNotifier as _TN29, ConsoleNotifier
+    assert _tc.parse_amount("/vklad 250") == 250 and _tc.parse_amount("250,5 €") == 250.5
+    assert _tc.parse_amount("1") is None and _tc.parse_amount("abc") is None and _tc.parse_amount("999999") is None
     _d29 = _P25(_tf29.mkdtemp())
-    _old29 = (_tc.STAKES_FILE, _tc.TIPS_FILE, _tc._STAKES, _tc._TIPS, _tc._api)
+    _old29 = (_tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api)
     _calls29 = []
     try:
-        _tc.STAKES_FILE, _tc.TIPS_FILE, _tc._STAKES, _tc._TIPS = _d29 / "v.json", _d29 / "t.json", None, None
+        _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS = _d29 / "v.json", _d29 / "t.pkl", None, None
         _tc._api = lambda token, method, **kw: _calls29.append((method, kw))
-        _ev29 = Event("c29", "tennis", "L", "Hráč A", "Hráč B", datetime.now(timezone.utc) + timedelta(hours=3))
-        _sb29 = find_surebets([_ev29], 100, 0, 30)
-        _ev29.add_quote("h2h", "home", Quote("TipsportCZ", 2.15)); _ev29.add_quote("h2h", "away", Quote("Bet365", 2.20))
+        _ev29 = Event("c29", "soccer", "L", "Slovan", "Spartak", datetime.now(timezone.utc) + timedelta(hours=3))
+        for _o, _b, _p in (("home", "TipsportCZ", 3.30), ("draw", "Bet365", 3.60), ("away", "Bet365", 3.05)):
+            _ev29.add_quote("h2h", _o, Quote(_b, _p))
         _sb29 = find_surebets([_ev29], 100, 1, 30)[0]
-        _tc.register(-100, 77, _sb29)
-        _tc.register(-100, True, _sb29)                                  # bool nie je ID správy -> ignorovať
-        assert _tc._tip(-100, 77) and _tc._tip(-100, 1) is None
-        # kliknutie bez nastavenej sumy -> výzva
-        _cb = {"update_id": 1, "callback_query": {"id": "q1", "data": "calc", "from": {"id": 5},
-                                                  "message": {"message_id": 77, "chat": {"id": -100}}}}
-        _tc.handle_update("T", _cb)
-        assert "/vklad" in _calls29[-1][1]["text"] and _calls29[-1][1]["show_alert"] is True
-        # /vklad 250 -> uloží, potvrdí
-        _tc.handle_update("T", {"update_id": 2, "message": {"message_id": 9, "text": "/vklad 250", "from": {"id": 5}, "chat": {"id": 5}}})
-        assert _tc.get_amount(5) == 250 and "250" in _calls29[-1][1]["text"] and _calls29[-1][0] == "sendMessage"
-        _tc.handle_update("T", {"update_id": 3, "message": {"message_id": 10, "text": "/vklad 7000x", "from": {"id": 6}, "chat": {"id": 6}}})
-        assert _tc.get_amount(6) is None and "Neplatná" in _calls29[-1][1]["text"]
-        # kliknutie -> okno s vkladmi, súčet = suma, každý používateľ svoju
-        _tc.handle_update("T", _cb)
-        _txt = _calls29[-1][1]["text"]
-        assert "Tipsport 1 @2.15" in _txt and "Bet365 2 @2.2" in _txt and len(_txt) <= 200 and "Vklad 250 €" in _txt, _txt
-        _nums = [float(x) for x in re.findall(r": (\d+(?:\.\d+)?) €", _txt)]
-        assert abs(sum(_nums) - 250) < 1e-6, _txt
-        _tc.set_amount(6, 40)
-        _tc.handle_update("T", dict(_cb, callback_query=dict(_cb["callback_query"], **{"from": {"id": 6}})))
-        assert "Vklad 40 €" in _calls29[-1][1]["text"]
-        # neznámy tip / cudzie tlačidlo
-        _tc.handle_update("T", dict(_cb, callback_query=dict(_cb["callback_query"], message={"message_id": 1, "chat": {"id": -100}})))
-        assert "nemám v pamäti" in _calls29[-1][1]["text"]
-        # po reštarte sa suma aj tipy načítajú zo súboru
-        _tc._STAKES = _tc._TIPS = None
-        assert _tc.get_amount(5) == 250 and _tc._tip(-100, 77)
+        _pa = _tc.make_parts(_sb29, [_sb29])
+        _stk = lambda t: [float(x) for x in re.findall(r"Stake: <code>(\d+\.\d+)</code>", t)]
+        assert _tc.render(_pa, None) == _tc.render(_pa, 100.0) or abs(sum(_stk(_tc.render(_pa, 100.0))) - 100) < 1e-6
+        _t250 = _tc.render(_pa, 250)
+        assert abs(sum(_stk(_t250)) - 250) < 1e-6 and "Vklad spolu: 250.00" in _t250, _t250
+        # tlačidlá: predvolené + označená aktuálna suma
+        _mk = _tc.markup(-100)
+        assert [b["callback_data"] for b in _mk["inline_keyboard"][0]] == ["amt:50", "amt:100", "amt:200", "amt:500"]
+        assert _mk["inline_keyboard"][1][0]["callback_data"] == "ask" and "✅ 100" in _mk["inline_keyboard"][0][1]["text"]
+        _tc.register(-100, 77, _pa, "1", _sb29.event.start.timestamp())
+        _tc.register(-100, 78, _pa, "1", _sb29.event.start.timestamp())
+        _tc.register(-100, 79, _pa, "1", _sb29.event.start.timestamp())
+        _tc._TIPS["-100:79"]["at"] -= 10 * 3600                              # starý tip (nad 6 h) sa neprepočítava
+        _tc.register(-100, True, _pa)                                        # bool nie je ID správy -> ignorovať
+        assert _tc._tip(-100, 1) is None
+        def _cbk(data, mid=77):
+            return {"update_id": 1, "callback_query": {"id": "q", "data": data, "from": {"id": 5},
+                                                       "message": {"message_id": mid, "chat": {"id": -100}}}}
+        # tlačidlo 200 -> správa 77 prepísaná, ostatné čerstvé tiež, starý nie; suma uložená pre chat
+        _tc.handle_update("1:TOK", _cbk("amt:200"), background=False)
+        _ed = {c[1]["message_id"]: c[1] for c in _calls29 if c[0] == "editMessageText"}
+        assert _tc.chat_amount(-100) == 200 and set(_ed) == {77, 78}, set(_ed)
+        assert "Vklad spolu: 200.00" in _ed[77]["text"] and "✅ 200" in _ed[77]["reply_markup"]["inline_keyboard"][0][2]["text"]
+        # „✍️ Vklad“ -> výzva s poľom na zadanie
+        _calls29.clear(); _tc.handle_update("1:TOK", _cbk("ask"))
+        _pr = [c for c in _calls29 if c[0] == "sendMessage"][0][1]
+        assert _pr["text"].startswith("✍️ Napíš sumu") and _pr["reply_markup"]["force_reply"] is True and _pr["reply_to_message_id"] == 77
+        # odpoveď so sumou -> prepis + upratanie výzvy aj odpovede; neplatná suma nič nezmení
+        _rep = lambda txt: {"update_id": 2, "message": {"message_id": 91, "text": txt, "chat": {"id": -100}, "from": {"id": 5},
+                            "reply_to_message": {"message_id": 90, "text": _pr["text"], "from": {"is_bot": True},
+                                                 "reply_to_message": {"message_id": 77}}}}
+        _calls29.clear(); _tc.handle_update("1:TOK", _rep("abc"), background=False)
+        assert _tc.chat_amount(-100) == 200 and "Neplatná" in _calls29[-1][1]["text"]
+        _calls29.clear(); _tc.handle_update("1:TOK", _rep("350"), background=False)
+        assert _tc.chat_amount(-100) == 350
+        _e2 = {c[1]["message_id"]: c[1] for c in _calls29 if c[0] == "editMessageText"}
+        assert "Vklad spolu: 350.00" in _e2[77]["text"] and sum(1 for c in _calls29 if c[0] == "deleteMessage") == 2
+        # príkaz /vklad v známom chate; v cudzom chate sa nenastavuje
+        _calls29.clear()
+        _tc.handle_update("1:TOK", {"update_id": 3, "message": {"message_id": 5, "text": "/vklad 120", "chat": {"id": -100}, "from": {"id": 5}}}, background=False)
+        assert _tc.chat_amount(-100) == 120
+        _tc.handle_update("1:TOK", {"update_id": 4, "message": {"message_id": 6, "text": "/vklad 80", "chat": {"id": 555}, "from": {"id": 9}}}, background=False)
+        assert _tc.chat_amount(555) is None and "nastavuje v chate" in _calls29[-1][1]["text"]
+        # tlačidlo na tip, ktorý bot nepozná
+        _calls29.clear(); _tc.handle_update("1:TOK", _cbk("amt:50", mid=1))
+        assert _calls29[-1][1]["show_alert"] is True and _tc.chat_amount(-100) == 120
+        # po reštarte sa suma aj tipy načítajú zo súborov
+        _tc._AMOUNTS = _tc._TIPS = None
+        assert _tc.chat_amount(-100) == 120 and _tc._tip(-100, 77)
+        # nový tip chodí rovno s nastavenou sumou chatu
+        class _N29:
+            calc_button = True; chat_id = "-100"
+        _tx, _pp = _m23._build_tip(_sb29, [_sb29], False, "", _N29())
+        assert "Vklad spolu: 120.00" in _tx and _pp is not None
+        _tx0, _ = _m23._build_tip(_sb29, [_sb29], False, "", ConsoleNotifier())
+        assert "Vklad spolu: 100.00" in _tx0
     finally:
-        _tc.STAKES_FILE, _tc.TIPS_FILE, _tc._STAKES, _tc._TIPS, _tc._api = _old29
-    # tlačidlo je pri odoslaní aj pri úprave správy (inak by pri „🔄 aktualizované“ zmizlo)
+        _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29
+    # tlačidlá sú pri odoslaní aj pri úprave správy (inak by pri „🔄 aktualizované“ zmizli)
     _posts29 = []
     class _R29:
         ok = True; status_code = 200; text = ""
@@ -1150,9 +1176,10 @@ def run():
     _orig_post = _rq29.post
     _rq29.post = lambda url, json=None, timeout=0: (_posts29.append((url, json)) or _R29())
     try:
-        _n29 = _TN29("TOK", "-100"); _n29.calc_button = True
+        _n29 = _TN29("1:TOK", "-100"); _n29.calc_button = True
         _n29.send("a"); _n29.edit(5, "b")
         assert all(j.get("reply_markup", {}).get("inline_keyboard") for _u, j in _posts29) and len(_posts29) == 2
+        assert _n29.bot == "1"
         _posts29.clear(); _n29.calc_button = False; _n29.send("a")
         assert "reply_markup" not in _posts29[0][1]
     finally:

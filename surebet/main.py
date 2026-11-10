@@ -218,13 +218,14 @@ def live_loop(providers, notifier, sent) -> None:
         time.sleep(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
 
 
-def _calc_register(notifier, res, sb, silent=False) -> None:
-    """Zapamätá kurzy tipu pre tlačidlo 🧮 Môj vklad (prepočet na sumu používateľa). Chyba nesmie zhodiť odosielanie."""
-    if silent or not getattr(notifier, "calc_button", False):
+def _calc_register(notifier, res, parts, best, live: bool = False, silent: bool = False) -> None:
+    """Zapamätá tip pre tlačidlá kalkulačky (prepočet na sumu chatu). Chyba nesmie zhodiť odosielanie."""
+    if silent or parts is None or not getattr(notifier, "calc_button", False):
         return
     try:
         from . import telegram_calc
-        telegram_calc.register(notifier.chat_id, res, sb)
+        telegram_calc.register(notifier.chat_id, res, parts, getattr(notifier, "bot", ""),
+                               None if live else best.event.start.timestamp())
     except Exception:  # noqa: BLE001
         log.exception("Registrácia tipu pre kalkulačku zlyhala")
 
@@ -1376,9 +1377,9 @@ def _with_silent(find) -> list:
     return find(exclude=config.SILENT_BOOKS) + [x for x in find() if _is_silent(x)]
 
 
-def _extras(best, live: bool) -> str:
-    """Záložná kombinácia a lepší surebet mimo mojich stávkoviek (MY_BOOKS) – doplnok k správe."""
-    out = ""
+def _extras_data(best, live: bool) -> list:
+    """Záložná kombinácia a lepší surebet mimo mojich stávkoviek (MY_BOOKS) – doplnok k správe, ako dáta [(nadpis, surebet)]."""
+    out = []
     age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
     my = config.MY_BOOKS or None
     try:
@@ -1387,17 +1388,40 @@ def _extras(best, live: bool) -> str:
             if alt and config.SILENT_BOOKS and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in alt.legs):
                 alt = None                     # záloha so "silent" stávkovkou nejde do Telegramu
             if alt:
-                out += "\n\n" + format_alt(alt, "🔁 Záloha", config.CURRENCY)
+                out.append(("🔁 Záloha", alt))
         if my:
             better = [x for x in find_surebets([best.event], config.TOTAL_STAKE, best.profit_pct + 0.2,
                                                config.MAX_PROFIT, age, config.STAKE_ROUND)
                       if any(not book_ok(l.bookmaker, my) for l in x.legs)
                       and not (config.SILENT_BOOKS and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in x.legs))]
             if better:
-                out += "\n\n" + format_alt(better[0], "💡 Mimo tvojich stávkoviek", config.CURRENCY)
+                out.append(("💡 Mimo tvojich stávkoviek", better[0]))
     except Exception:  # noqa: BLE001 – doplnok nesmie zastaviť odoslanie tipu
         log.exception("Záloha/porovnanie zlyhalo")
     return out
+
+
+def _extras(best, live: bool) -> str:
+    """Text doplnku (záloha / lepší surebet mimo mojich stávkoviek)."""
+    return "".join("\n\n" + format_alt(sb, title, config.CURRENCY) for title, sb in _extras_data(best, live))
+
+
+def _build_tip(best, group, live: bool, notes: str, notifier, tag: str = "", prefix: str = "", alts=None,
+               tail: bool = True):
+    """Zloží správu tipu. Vráti (text, parts): parts sú dáta na neskorší prepočet vkladov (tlačidlá v Telegrame).
+    Ak chat má nastavenú vlastnú sumu, správa je rovno s ňou. Chyba kalkulačky nesmie zastaviť odoslanie tipu."""
+    try:
+        from . import telegram_calc as tc
+        parts = tc.make_parts(best, group, notes=notes, alts=alts or [], tag=tag, prefix=prefix, tail=tail)
+        amount = tc.chat_amount(notifier.chat_id) if getattr(notifier, "calc_button", False) else None
+        return tc.render(parts, amount), parts
+    except Exception:  # noqa: BLE001
+        log.exception("Zloženie tipu cez kalkulačku zlyhalo – posielam pôvodný text")
+        text = prefix + tag + format_message(best, config.CURRENCY, config.WARN_ABOVE) + notes
+        text += "".join("\n\n" + format_alt(sb, t, config.CURRENCY) for t, sb in (alts or []))
+        if len(group) > 1:
+            text += format_others(group[1:4], config.CURRENCY)
+        return text, None
 
 
 def _all_crypto(sb) -> bool:
@@ -1447,13 +1471,12 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
             prev = sent.get(ekey)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
             continue
-        text = "🪙 <b>KRYPTO</b>\n" + format_message(best, config.CURRENCY, config.WARN_ABOVE)
-        if len(group) > 1:
-            text += format_others(group[1:4], config.CURRENCY)
+        text, tip_parts = _build_tip(best, group, False, "", out, tag="🪙 <b>KRYPTO</b>\n", tail=False)
         res = out.send(text)
         if res is False or res is None:
             log.error("Krypto tip sa NEodoslal: %s – %s", best.event.home, best.event.away)
             continue
+        _calc_register(out, res, tip_parts, best)
         with _sent_lock:
             sent[ekey] = {"profit": best.profit_pct, "at": time.time(), "first_at": time.time(),
                           "start": best.event.start.timestamp(), "mid": None}
@@ -1749,20 +1772,17 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                     log.info("Vysoký zisk %.1f %% %s – %s neodoslaný: starý kurz %s",
                              best.profit_pct, best.event.home, best.event.away, ", ".join(stale))
                 continue
-        text = format_message(best, config.CURRENCY, config.WARN_ABOVE)
-        text += verify_note
-        text += b365_note + b365_web
-        text += _extras(best, live)
-        if len(group) > 1:                 # ďalšie surebety na zápase aj s kurzami, vkladmi a 🎫 Tiket
-            text += format_others(group[1:4], config.CURRENCY)
-            if len(group) > 4:
-                text += "\n   … " + ", ".join(f"{market_label(x.market)} {x.profit_pct:.1f}%" for x in group[4:8])
+        notes = verify_note + b365_note + b365_web
+        alts = _extras_data(best, live)
+        header = ""
+        if not silent and edit_mid and hasattr(notifier, "edit"):
+            header = (f"🔻 <i>zisk klesol {datetime.now().strftime('%H:%M')} – kurz sa zmenil (predtým {prev['profit']:.2f} %), "
+                      f"vklady sú prepočítané</i>\n" if drop_edit else
+                      f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n")
+        text, tip_parts = _build_tip(best, group, live, notes, notifier, prefix=header, alts=alts)
         if silent:
             res = True                 # len história a sledovanie, bez Telegramu
         elif edit_mid and hasattr(notifier, "edit"):
-            text = (f"🔻 <i>zisk klesol {datetime.now().strftime('%H:%M')} – kurz sa zmenil (predtým {prev['profit']:.2f} %), "
-                    f"vklady sú prepočítané</i>\n" if drop_edit else
-                    f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n") + text
             res = notifier.edit(edit_mid, text) and edit_mid
             if not res and drop_edit:
                 continue                   # pokles sa novou správou neposiela
@@ -1776,7 +1796,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if not ok:
             log.error("Notifikácia sa NEodoslala: %s – %s", best.event.home, best.event.away)
             continue               # nezapísať ako odoslané – skúsi sa znova v ďalšom skene
-        _calc_register(notifier, res, best, silent)
+        _calc_register(notifier, res, tip_parts, best, live, silent)
         with _sent_lock:
             sent[ekey] = {"profit": best.profit_pct, "at": time.time(),
                           "first_at": prev.get("first_at", prev.get("at")) if (edit_mid and prev) else time.time(),
