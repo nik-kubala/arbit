@@ -483,6 +483,31 @@ def create_app() -> Flask:
                         "bytes": f.stat().st_size, "summary": {k: v for k, v in list(summ.items())[:15]}})
         return jsonify(files=out)
 
+    _PROBE = {"at": 0.0}
+
+    @app.get("/api/probe-nike")
+    def probe_nike():
+        """Skúška (1 požiadavka, najviac raz za 60 s): zvládne server stiahnuť verejný zoznam Niké sám, bez Chrome?
+        Posiela poctivú hlavičku User-Agent (nič nemaskuje), nič neukladá, vráti len stav a veľkosť odpovede."""
+        import requests as rq
+        import time as _t
+        if _t.time() - _PROBE["at"] < 60:
+            return jsonify(error="Najviac 1 skúška za minútu"), 429
+        _PROBE["at"] = _t.time()
+        day = _t.strftime("%Y-%m-%d")
+        url = ("https://www.nike.sk/api-gw/nikeone/v1/boxes/search/portal?date=%s&limit=50&live=false&menu=%%2Ffutbal"
+               "&minutes&order=&prematch=true&results=false" % day)
+        try:
+            t0 = _t.time()
+            r = rq.get(url, timeout=15, headers={"User-Agent": "surebet-scanner-probe/1.0", "Accept": "application/json"})
+            body = r.text
+            out = {"status": r.status_code, "bytes": len(body), "seconds": round(_t.time() - t0, 2),
+                   "server": r.headers.get("server", ""), "json": body[:1].strip() in "{[",
+                   "events": body.count('"sportEventId"'), "head": body[:160].replace("\n", " ")}
+        except Exception as e:  # noqa: BLE001
+            out = {"error": type(e).__name__ + ": " + str(e)[:200]}
+        return jsonify(out)
+
     @app.get("/api/debug-ps")
     def debug_ps():
         """Diagnostika trhov PulseScore (1 request): aké trhy dáva Tipsport/Bet365 pre šport.
