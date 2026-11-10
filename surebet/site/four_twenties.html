@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Four Twenties Arbitrage</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&amp;family=Manrope:wght@300;400;500;600&amp;display=swap">
+<style>
+body{margin:0;background:#050806}
+a{color:#2fe07a}a:hover{color:#8cf5b4}
+button{font-family:inherit}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="text/template" id="tpl">
+<div style="background:#050806;color:#e6f1ea;font-family:'Manrope',system-ui,sans-serif;font-weight:400;line-height:1.65;min-height:100vh">
+
+<!-- NAV -->
+<div style="border-bottom:1px solid #17261d">
+<div style="max-width:1120px;margin:0 auto;padding:22px 24px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px 28px">
+<div style="display:flex;align-items:center;gap:14px">
+<svg width="46" height="38" viewBox="-60 -62 120 96" aria-hidden="true">
+<g fill="#2fe07a" stroke="#2fe07a" stroke-width="2" stroke-linejoin="round">
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(-38) scale(.86)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(38) scale(.86)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(-76) scale(.66)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(76) scale(.66)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(-110) scale(.42)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(110) scale(.42)"/>
+</g>
+<path d="M0 0L0 26" stroke="#2fe07a" stroke-width="4" stroke-linecap="round"/>
+</svg>
+<div style="line-height:1.05"><div style="font-family:'Syne',sans-serif;font-weight:600;font-size:25px;letter-spacing:.14em;color:#eef8f1">FOUR TWENTIES</div><div style="color:#2fe07a;font-size:11px;letter-spacing:.5em;font-weight:400;margin-top:4px">ARBITRAGE</div></div>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:16px 28px;align-items:center;font-size:13px;letter-spacing:.16em;text-transform:uppercase;font-weight:400">
+<a href="#how" style="color:#a9bcb0;text-decoration:none">{{t.nav1}}</a>
+<a href="#features" style="color:#a9bcb0;text-decoration:none">{{t.nav2}}</a>
+<a href="#pricing" style="color:#a9bcb0;text-decoration:none">{{t.nav3}}</a>
+<a href="#faq" style="color:#a9bcb0;text-decoration:none">{{t.nav4}}</a>
+<a href="#contact" style="border:1px solid #2fe07a;color:#2fe07a;text-decoration:none;padding:11px 22px">{{t.navCta}}</a>
+</div>
+</div>
+<!-- LANGUAGE / MARKET SWITCH -->
+<div style="max-width:1120px;margin:0 auto;padding:0 24px 18px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px">
+<span style="font-size:11px;letter-spacing:.3em;color:#7f9387;margin-right:4px">{{t.marketLabel}}</span>
+<sc-for list="{{langs}}" as="l" hint-placeholder-count="4">
+<button type="button" data-lang="{{ l.code }}" aria-pressed="{{ l.on }}" style="{{ l.style }}">{{l.label}}</button>
+</sc-for>
+</div>
+</div>
+
+<!-- HERO -->
+<div style="max-width:1120px;margin:0 auto;padding:88px 24px 88px;display:flex;flex-wrap:wrap;gap:64px;align-items:center">
+<div style="flex:1 1 460px;min-width:0">
+<div style="color:#2fe07a;font-size:12px;letter-spacing:.4em;margin-bottom:28px;font-weight:400">{{t.eyebrow}}</div>
+<h1 style="margin:0 0 26px;font-family:'Syne',sans-serif;font-weight:700;font-size:54px;line-height:1.05;letter-spacing:-.01em;color:#eef8f1">{{t.h1a}}<em style="color:#2fe07a;font-style:normal">{{t.h1b}}</em><br>{{t.h1c}}</h1>
+<p style="margin:0 0 38px;font-size:19px;color:#a9bcb0;max-width:520px">{{t.lead}}</p>
+<div style="display:flex;flex-wrap:wrap;gap:16px">
+<a href="#contact" style="background:#2fe07a;color:#03140a;text-decoration:none;font-weight:500;font-size:14px;letter-spacing:.18em;text-transform:uppercase;padding:18px 34px">{{t.cta1}}</a>
+<a href="#how" style="border:1px solid #2a5239;color:#e6f1ea;text-decoration:none;font-weight:400;font-size:14px;letter-spacing:.18em;text-transform:uppercase;padding:18px 34px">{{t.cta2}}</a>
+</div>
+</div>
+
+<div style="flex:1 1 360px;min-width:0;display:flex;justify-content:center">
+<div style="width:100%;max-width:420px;background:#0a110d;border:1px solid #1f3a2a;padding:30px;box-sizing:border-box;box-shadow:0 0 0 6px #0a110d,0 0 0 7px #17261d">
+<div style="font-size:11px;letter-spacing:.3em;color:#7f9387;margin-bottom:18px">{{t.sampleLabel}}</div>
+<div style="font-family:'Syne',sans-serif;font-weight:600;font-size:28px;color:#eef8f1;line-height:1.1;margin-bottom:6px">{{t.sampleTitle}}</div>
+<div style="color:#98ab9e;font-size:15px;margin-bottom:22px">{{t.sampleMeta}}</div>
+<div style="display:flex;justify-content:space-between;gap:12px;padding:15px 0;border-top:1px solid #17261d">
+<div><div style="font-size:13px;color:#98ab9e;letter-spacing:.08em">{{t.bm1}}</div><div style="font-weight:500">{{t.winA}}</div></div>
+<div style="text-align:right"><div style="font-family:'Syne',sans-serif;font-weight:600;color:#2fe07a;font-size:26px;line-height:1.1">2.10</div><div style="font-size:14px;color:#cfe0d5">{{t.stake48}}</div></div>
+</div>
+<div style="display:flex;justify-content:space-between;gap:12px;padding:15px 0;border-top:1px solid #17261d">
+<div><div style="font-size:13px;color:#98ab9e;letter-spacing:.08em">{{t.bm2}}</div><div style="font-weight:500">{{t.winB}}</div></div>
+<div style="text-align:right"><div style="font-family:'Syne',sans-serif;font-weight:600;color:#2fe07a;font-size:26px;line-height:1.1">2.05</div><div style="font-size:14px;color:#cfe0d5">{{t.stake52}}</div></div>
+</div>
+<div style="margin-top:8px;padding:14px 16px;border:1px solid #1f4a33;color:#6fdc9e;font-size:14px;letter-spacing:.03em">{{t.sampleTotal}}</div>
+</div>
+</div>
+</div>
+
+<!-- HOW -->
+<div id="how" style="border-top:1px solid #17261d;background:#070d09">
+<div style="max-width:1120px;margin:0 auto;padding:96px 24px">
+<div style="color:#2fe07a;font-size:12px;letter-spacing:.4em;margin-bottom:16px;font-weight:400">{{t.howLabel}}</div>
+<h2 style="margin:0 0 56px;font-family:'Syne',sans-serif;font-weight:700;font-size:40px;line-height:1.08;color:#eef8f1;max-width:680px">{{t.howTitle}}</h2>
+<div style="display:flex;flex-wrap:wrap;gap:24px">
+<sc-for list="{{t.steps}}" as="s" hint-placeholder-count="3">
+<div style="flex:1 1 280px;min-width:0;border-top:1px solid #2fe07a;padding:28px 4px 0">
+<div style="font-family:'Syne',sans-serif;color:#2fe07a;font-size:44px;line-height:1;margin-bottom:16px">{{s.n}}</div>
+<h3 style="margin:0 0 12px;font-family:'Syne',sans-serif;font-weight:600;font-size:27px;color:#eef8f1">{{s.t}}</h3>
+<p style="margin:0;color:#9db0a3">{{s.d}}</p>
+</div>
+</sc-for>
+</div>
+</div>
+</div>
+
+<!-- FEATURES -->
+<div id="features" style="max-width:1120px;margin:0 auto;padding:96px 24px">
+<div style="color:#2fe07a;font-size:12px;letter-spacing:.4em;margin-bottom:16px;font-weight:400">{{t.featLabel}}</div>
+<h2 style="margin:0 0 56px;font-family:'Syne',sans-serif;font-weight:700;font-size:40px;line-height:1.08;color:#eef8f1;max-width:700px">{{t.featTitle}}</h2>
+<div style="display:flex;flex-wrap:wrap;gap:30px 56px">
+<sc-for list="{{t.feats}}" as="f" hint-placeholder-count="6">
+<div style="flex:1 1 440px;min-width:0;display:flex;gap:18px"><div style="width:8px;height:8px;background:#2fe07a;transform:rotate(45deg);margin-top:11px;flex:none"></div><div><div style="font-family:'Syne',sans-serif;font-weight:600;font-size:24px;color:#eef8f1">{{f.t}}</div><div style="color:#9db0a3">{{f.d}}</div></div></div>
+</sc-for>
+</div>
+</div>
+
+<!-- PRICING -->
+<div id="pricing" style="border-top:1px solid #17261d;background:#070d09">
+<div style="max-width:1120px;margin:0 auto;padding:96px 24px;display:flex;flex-wrap:wrap;gap:56px;align-items:center">
+<div style="flex:1 1 380px;min-width:0">
+<div style="color:#2fe07a;font-size:12px;letter-spacing:.4em;margin-bottom:16px;font-weight:400">{{t.priceLabel}}</div>
+<h2 style="margin:0 0 18px;font-family:'Syne',sans-serif;font-weight:700;font-size:40px;line-height:1.08;color:#eef8f1">{{t.priceTitle}}</h2>
+<p style="margin:0;color:#9db0a3;font-size:18px">{{t.priceNote}}</p>
+</div>
+<div style="flex:1 1 380px;min-width:0;background:#0a110d;border:1px solid #2fe07a;padding:44px;box-sizing:border-box;box-shadow:0 0 0 6px #0a110d,0 0 0 7px #2a5239">
+<div style="font-size:12px;letter-spacing:.4em;color:#2fe07a;margin-bottom:14px;font-weight:400">{{t.priceLabel}}</div>
+<div style="font-family:'Syne',sans-serif;font-weight:700;font-size:44px;line-height:1.05;color:#eef8f1;margin-bottom:4px">{{t.priceVal}}<span style="font-family:'Manrope',sans-serif;font-size:17px;font-weight:300;color:#98ab9e"> {{t.pricePer}}</span></div>
+<div style="height:1px;background:#17261d;margin:26px 0"></div>
+<div style="display:flex;flex-direction:column;gap:12px;color:#cfe0d5;margin-bottom:32px">
+<sc-for list="{{t.perks}}" as="p" hint-placeholder-count="3">
+<div style="display:flex;gap:14px"><div style="width:7px;height:7px;background:#2fe07a;transform:rotate(45deg);margin-top:10px;flex:none"></div><div>{{p}}</div></div>
+</sc-for>
+</div>
+<a href="#contact" style="display:block;text-align:center;background:#2fe07a;color:#03140a;text-decoration:none;font-weight:500;font-size:14px;letter-spacing:.2em;text-transform:uppercase;padding:18px">{{t.navCta}}</a>
+</div>
+</div>
+</div>
+
+<!-- FAQ -->
+<div id="faq" style="max-width:1120px;margin:0 auto;padding:96px 24px">
+<div style="color:#2fe07a;font-size:12px;letter-spacing:.4em;margin-bottom:16px;font-weight:400">{{t.faqLabel}}</div>
+<h2 style="margin:0 0 48px;font-family:'Syne',sans-serif;font-weight:700;font-size:40px;line-height:1.08;color:#eef8f1">{{t.faqTitle}}</h2>
+<div style="display:flex;flex-wrap:wrap;gap:24px">
+<sc-for list="{{t.faqs}}" as="q" hint-placeholder-count="4">
+<div style="flex:1 1 440px;min-width:0;border:1px solid #17261d;padding:30px">
+<h3 style="margin:0 0 10px;font-family:'Syne',sans-serif;font-weight:600;font-size:25px;color:#eef8f1">{{q.q}}</h3>
+<p style="margin:0;color:#9db0a3">{{q.a}}</p>
+</div>
+</sc-for>
+</div>
+</div>
+
+<!-- CONTACT / MARKETS -->
+<div id="contact" style="border-top:1px solid #17261d;background:linear-gradient(180deg,#070d09,#0a1a10)">
+<div style="max-width:1120px;margin:0 auto;padding:96px 24px">
+<div style="text-align:center;max-width:720px;margin:0 auto 56px">
+<svg width="54" height="44" viewBox="-60 -62 120 96" aria-hidden="true" style="margin-bottom:22px">
+<g fill="#2fe07a" stroke="#2fe07a" stroke-width="2" stroke-linejoin="round">
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(-38) scale(.86)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(38) scale(.86)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(-76) scale(.66)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(76) scale(.66)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(-110) scale(.42)"/>
+<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(110) scale(.42)"/>
+</g>
+<path d="M0 0L0 26" stroke="#2fe07a" stroke-width="4" stroke-linecap="round"/>
+</svg>
+<h2 style="margin:0 0 18px;font-family:'Syne',sans-serif;font-weight:700;font-size:40px;line-height:1.1;color:#eef8f1">{{t.contactTitle}}</h2>
+<p style="margin:0;color:#a9bcb0;font-size:19px">{{t.contactText}}</p>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:24px">
+<sc-for list="{{markets}}" as="m" hint-placeholder-count="7">
+<div style="flex:1 1 320px;min-width:0;background:#0a110d;border:1px solid #1f3a2a;padding:30px;box-sizing:border-box;display:flex;flex-direction:column;gap:14px">
+<div style="display:flex;flex-direction:column;gap:6px"><h3 style="margin:0;font-family:'Syne',sans-serif;font-weight:700;font-size:23px;color:#eef8f1">{{m.name}}</h3><span style="font-size:12px;letter-spacing:.2em;color:#2fe07a;text-transform:uppercase">{{m.count}}</span></div>
+<p style="margin:0;color:#9db0a3;font-size:15px;flex-grow:1">{{m.books}}</p>
+<a href="{{m.link}}" style="display:block;text-align:center;border:1px solid #2fe07a;color:#2fe07a;text-decoration:none;font-weight:500;font-size:13px;letter-spacing:.18em;text-transform:uppercase;padding:14px">{{t.contactBtn}}</a>
+<div style="color:#7f9387;font-size:12px;word-break:break-all">{{m.link}}</div>
+</div>
+</sc-for>
+</div>
+</div>
+</div>
+
+<!-- FOOTER -->
+<div style="border-top:1px solid #17261d">
+<div style="max-width:1120px;margin:0 auto;padding:36px 24px;display:flex;flex-wrap:wrap;gap:18px 48px;justify-content:space-between;color:#7f9387;font-size:13px">
+<div style="font-family:'Syne',sans-serif;font-weight:600;font-size:17px;letter-spacing:.14em;color:#cfe0d5">FOUR TWENTIES ARBITRAGE</div>
+<div style="flex:1 1 460px;min-width:0;max-width:640px">{{t.footer}}</div>
+</div>
+</div>
+
+</div>
+</script>
+<script>
+const LANGS = [
+  { code: 'en', label: 'English' },
+  { code: 'de', label: 'Deutsch' },
+  { code: 'sk', label: 'Slovensky' },
+  { code: 'cs', label: 'Česky' }
+];
+
+const MARKETS = [
+  { name: 'UK & Ireland', channel: '[TELEGRAM LINK – UK & IE]', books: ['Bet365','William Hill','Ladbrokes','Paddy Power','Betfred','Sky Bet','Betfair Sportsbook','BetMGM','10Bet','Betway','Star Sports','NetBet','Unibet UK','Fitzdares','888sport','BoyleSports'] },
+  { name: 'US Sportsbooks', channel: '[TELEGRAM LINK – US]', books: ['DraftKings','Fanduel','BetMGM','BetRivers','Hard Rock Bet','BetPARX','Borgata'] },
+  { name: 'Australia & New Zealand', channel: '[TELEGRAM LINK – AU & NZ]', books: ['Unibet AU','Sportsbet AU','BetRight','TAB','Ladbrokes','BetDeluxe','Betr'] },
+  { name: 'Germany & Austria', channel: '[TELEGRAM LINK – DE & AT]', books: ['Betano','AdmiralBet','NEO.bet','Merkur Bets','Bet-at-home','Bwin','Winamax','Interwetten','Tipwin'] },
+  { name: 'Continental Europe', channel: '[TELEGRAM LINK – EUROPE]', books: ['Bwin','BetMGM (NL)','Tipsport','Chance','Mozzart','Winamax (ES)','Betano (CZ)','Fortuna (SK)','DOXXbet (SK)'] },
+  { name: 'France', channel: '[TELEGRAM LINK – FR]', books: ['Betclic','Unibet FR','Winamax','PMU'] },
+  { name: 'Italy', channel: '[TELEGRAM LINK – IT]', books: ['Sisal','Eplay24','Eurobet','Betpoint','Planetwin365'] }
+];
+
+const T = {
+  en: {
+    marketLabel: 'LANGUAGE',
+    nav1: 'How it works', nav2: 'Features', nav3: 'Membership', nav4: 'FAQ', navCta: 'Request access',
+    eyebrow: 'PRIVATE SUREBET SIGNALS',
+    h1a: 'Where the odds ', h1b: 'disagree,', h1c: 'we profit.',
+    lead: 'Our scanner compares odds across bookmakers in real time. When both sides of a match can be backed for a guaranteed return, a ready-to-place alert with exact stakes lands in your Telegram.',
+    cta1: 'Request access', cta2: 'How it works',
+    sampleLabel: 'SAMPLE ALERT · ILLUSTRATIVE NUMBERS', sampleTitle: 'Surebet found', sampleMeta: 'Football · Team A vs Team B',
+    bm1: 'Bookmaker 1', bm2: 'Bookmaker 2', winA: 'Team A to win', winB: 'Team B to win',
+    stake48: 'stake €48', stake52: 'stake €52', sampleTotal: 'Total stake €100 · minimum payout calculated on every alert',
+    howLabel: 'HOW IT WORKS', howTitle: 'Arbitrage in three quiet steps',
+    steps: [
+      { n: 'I', t: 'We watch the odds', d: 'The scanner continuously compares the same matches and markets across multiple bookmakers.' },
+      { n: 'II', t: 'We filter the noise', d: 'Low-profit, stale or suspicious prices are held back, so only opportunities worth your time reach you.' },
+      { n: 'III', t: 'You receive the alert', d: 'Match, bookmakers, odds and stakes arrive in Telegram, calculated so you return a profit whichever side wins.' }
+    ],
+    featLabel: 'FEATURES', featTitle: 'Less clicking. More time for the bets themselves.',
+    feats: [
+      { t: 'Instant Telegram alerts', d: 'Each opportunity reaches your phone the moment the scanner finds it.' },
+      { t: 'Odds freshness checks', d: 'Every price shows its age, and anything unusual against the sharp market is flagged with a warning.' },
+      { t: 'Calculated stakes', d: 'Your total is split across both sides and rounded to whole euros, with the profit recalculated on the real stakes.' },
+      { t: 'Multiple sports and markets', d: 'Football, tennis, hockey, volleyball, plus totals, handicaps and double chance.' },
+      { t: 'Direct match links', d: 'One tap takes you to the exact match at each bookmaker.' },
+      { t: 'Continuously refined', d: 'The scanner is tuned every day to cut false alerts and catch more genuine opportunities.' }
+    ],
+    priceLabel: 'MEMBERSHIP', priceTitle: 'One membership. Every alert.', priceNote: 'No hidden fees. Cancel whenever you wish.',
+    priceVal: '[YOUR PRICE] €', pricePer: '/ [PERIOD]',
+    perks: ['Every alert in the private Telegram channel', 'Calculated stakes and direct match links', 'All scanner updates included'],
+    faqLabel: 'FAQ', faqTitle: 'Before you begin',
+    faqs: [
+      { q: 'Is it risk-free?', a: 'No. Arbitrage only works when you place both bets at the displayed odds. Odds can move in the meantime, a bookmaker may reject a bet, and market rules can differ, so check every alert before you stake.' },
+      { q: 'What profit can I expect?', a: 'We promise no specific earnings. Each alert shows its calculated profit, but your result depends on your stakes, your speed and your limits at each bookmaker.' },
+      { q: 'Can a bookmaker restrict my account?', a: 'Yes. Some bookmakers limit accounts that bet profitably. It is a real risk and you should know it before you start.' },
+      { q: 'Do I need any experience?', a: 'You only need Telegram and accounts with the bookmakers named in the alert. Stakes and steps are in every message, and we walk you through the basics when you join.' }
+    ],
+    contactTitle: 'Choose your market', contactText: 'Each market has its own private channel that compares only the bookmakers available there. Pick yours and message us for an invitation.',
+    contactBtn: 'Join this market', mkCount: 'bookmakers',
+    footer: '18+ only. Gambling can be addictive. Alerts are informational, not financial or betting advice, and profit is not guaranteed. Only stake what you can afford to lose.'
+  },
+  de: {
+    marketLabel: 'SPRACHE',
+    nav1: 'So funktioniert’s', nav2: 'Leistungen', nav3: 'Mitgliedschaft', nav4: 'FAQ', navCta: 'Zugang anfragen',
+    eyebrow: 'PRIVATE SUREBET-SIGNALE',
+    h1a: 'Wo die Quoten ', h1b: 'auseinanderliegen,', h1c: 'verdienen wir.',
+    lead: 'Unser Scanner vergleicht in Echtzeit die Quoten mehrerer Buchmacher. Lassen sich beide Seiten eines Spiels mit garantierter Rendite setzen, landet ein fertiger Alert mit exakten Einsätzen in deinem Telegram.',
+    cta1: 'Zugang anfragen', cta2: 'So funktioniert’s',
+    sampleLabel: 'BEISPIEL-ALERT · ILLUSTRATIVE ZAHLEN', sampleTitle: 'Surebet gefunden', sampleMeta: 'Fußball · Team A gegen Team B',
+    bm1: 'Buchmacher 1', bm2: 'Buchmacher 2', winA: 'Sieg Team A', winB: 'Sieg Team B',
+    stake48: 'Einsatz 48 €', stake52: 'Einsatz 52 €', sampleTotal: 'Gesamteinsatz 100 € · Mindestauszahlung bei jedem Alert berechnet',
+    howLabel: 'SO FUNKTIONIERT’S', howTitle: 'Arbitrage in drei ruhigen Schritten',
+    steps: [
+      { n: 'I', t: 'Wir beobachten die Quoten', d: 'Der Scanner vergleicht laufend dieselben Spiele und Märkte bei mehreren Buchmachern.' },
+      { n: 'II', t: 'Wir filtern das Rauschen', d: 'Gewinnschwache, veraltete oder verdächtige Quoten werden zurückgehalten, damit nur lohnende Chancen bei dir ankommen.' },
+      { n: 'III', t: 'Du erhältst den Alert', d: 'Spiel, Buchmacher, Quoten und Einsätze kommen per Telegram, so berechnet, dass du bei beiden Ausgängen Gewinn machst.' }
+    ],
+    featLabel: 'LEISTUNGEN', featTitle: 'Weniger Klicks. Mehr Zeit für die Wetten selbst.',
+    feats: [
+      { t: 'Alerts in Echtzeit per Telegram', d: 'Jede Chance landet sofort auf deinem Handy, sobald der Scanner sie findet.' },
+      { t: 'Prüfung der Quotenaktualität', d: 'Bei jeder Quote siehst du ihr Alter, Auffälligkeiten gegenüber dem Sharp-Markt werden mit einer Warnung markiert.' },
+      { t: 'Berechnete Einsätze', d: 'Dein Gesamteinsatz wird auf beide Seiten aufgeteilt und auf ganze Euro gerundet, der Gewinn wird mit den echten Einsätzen neu berechnet.' },
+      { t: 'Mehrere Sportarten und Märkte', d: 'Fußball, Tennis, Eishockey, Volleyball sowie Over/Under, Handicaps und Doppelte Chance.' },
+      { t: 'Direkte Links zum Spiel', d: 'Ein Tipp führt dich zum genauen Spiel beim jeweiligen Buchmacher.' },
+      { t: 'Laufend verbessert', d: 'Der Scanner wird täglich optimiert, um Fehlalarme zu senken und mehr echte Chancen zu finden.' }
+    ],
+    priceLabel: 'MITGLIEDSCHAFT', priceTitle: 'Eine Mitgliedschaft. Jeder Alert.', priceNote: 'Keine versteckten Gebühren. Jederzeit kündbar.',
+    priceVal: '[DEIN PREIS] €', pricePer: '/ [ZEITRAUM]',
+    perks: ['Jeder Alert im privaten Telegram-Kanal', 'Berechnete Einsätze und direkte Spiel-Links', 'Alle Scanner-Updates inklusive'],
+    faqLabel: 'FAQ', faqTitle: 'Bevor du startest',
+    faqs: [
+      { q: 'Ist es risikofrei?', a: 'Nein. Arbitrage funktioniert nur, wenn du beide Wetten zu den angezeigten Quoten platzierst. Quoten können sich inzwischen ändern, ein Buchmacher kann eine Wette ablehnen und Marktregeln können abweichen, prüfe daher jeden Alert vor dem Einsatz.' },
+      { q: 'Welchen Gewinn kann ich erwarten?', a: 'Wir versprechen keinen bestimmten Verdienst. Jeder Alert zeigt den berechneten Gewinn, dein Ergebnis hängt aber von deinen Einsätzen, deiner Geschwindigkeit und deinen Limits bei den Buchmachern ab.' },
+      { q: 'Kann ein Buchmacher mein Konto einschränken?', a: 'Ja. Manche Buchmacher limitieren Konten, die profitabel wetten. Das ist ein reales Risiko, das du vor dem Start kennen solltest.' },
+      { q: 'Brauche ich Erfahrung?', a: 'Du brauchst nur Telegram und Konten bei den im Alert genannten Buchmachern. Einsätze und Schritte stehen in jeder Nachricht, die Grundlagen erklären wir dir beim Einstieg.' }
+    ],
+    contactTitle: 'Wähle deinen Markt', contactText: 'Jeder Markt hat einen eigenen privaten Kanal, der nur die dort verfügbaren Buchmacher vergleicht. Wähle deinen und schreib uns für eine Einladung.',
+    contactBtn: 'Diesem Markt beitreten', mkCount: 'Buchmacher',
+    footer: 'Nur ab 18. Glücksspiel kann süchtig machen. Alerts dienen der Information und sind weder Finanz- noch Wettberatung, ein Gewinn ist nicht garantiert. Setze nur, was du dir leisten kannst zu verlieren.'
+  },
+  sk: {
+    marketLabel: 'JAZYK',
+    nav1: 'Ako to funguje', nav2: 'Funkcie', nav3: 'Členstvo', nav4: 'Otázky', navCta: 'Chcem prístup',
+    eyebrow: 'PRIVÁTNE SUREBET SIGNÁLY',
+    h1a: 'Kde sa kurzy ', h1b: 'rozchádzajú,', h1c: 'tam zarábame.',
+    lead: 'Náš scanner v reálnom čase porovnáva kurzy viacerých stávkoviek. Keď sa dajú obe strany zápasu staviť so zaručeným výnosom, pošle ti hotový tip s presnými vkladmi do Telegramu.',
+    cta1: 'Chcem prístup', cta2: 'Ako to funguje',
+    sampleLabel: 'UKÁŽKA TIPU · ILUSTRAČNÉ ČÍSLA', sampleTitle: 'Surebet nájdený', sampleMeta: 'Futbal · Tím A – Tím B',
+    bm1: 'Stávkovka 1', bm2: 'Stávkovka 2', winA: 'Víťaz: Tím A', winB: 'Víťaz: Tím B',
+    stake48: 'vklad 48 €', stake52: 'vklad 52 €', sampleTotal: 'Vklad spolu 100 € · minimálna výplata sa vypočíta pri každom tipe',
+    howLabel: 'AKO TO FUNGUJE', howTitle: 'Arbitráž v troch pokojných krokoch',
+    steps: [
+      { n: 'I', t: 'Sledujeme kurzy', d: 'Scanner neustále porovnáva rovnaké zápasy a trhy u viacerých stávkoviek.' },
+      { n: 'II', t: 'Filtrujeme šum', d: 'Tipy s nízkym ziskom, starými alebo podozrivými kurzami sa nepošlú, k tebe prídu len príležitosti, ktoré stoja za to.' },
+      { n: 'III', t: 'Dostaneš tip', d: 'Zápas, stávkovky, kurzy a vklady príde do Telegramu, vypočítané tak, aby vyšiel zisk pri oboch výsledkoch.' }
+    ],
+    featLabel: 'FUNKCIE', featTitle: 'Menej klikania. Viac času na samotné stávky.',
+    feats: [
+      { t: 'Okamžité upozornenia v Telegrame', d: 'Každá príležitosť príde do telefónu hneď, ako ju scanner nájde.' },
+      { t: 'Kontrola čerstvosti kurzov', d: 'Pri každom kurze vidíš jeho vek a podozrivé rozdiely oproti ostrému trhu označíme varovaním.' },
+      { t: 'Vypočítané vklady', d: 'Rozdelenie sumy medzi obe strany, zaokrúhlené na celé eurá a so ziskom prepočítaným podľa reálnych vkladov.' },
+      { t: 'Viac športov a trhov', d: 'Futbal, tenis, hokej, volejbal, ale aj góly, handicapy a dvojtip.' },
+      { t: 'Odkazy priamo na zápas', d: 'Jedným ťuknutím sa dostaneš na konkrétny zápas u každej stávkovky.' },
+      { t: 'Neustále vylepšovanie', d: 'Scanner sa denne ladí, aby chodilo menej falošných tipov a viac skutočných príležitostí.' }
+    ],
+    priceLabel: 'ČLENSTVO', priceTitle: 'Jedno členstvo. Každý tip.', priceNote: 'Bez skrytých poplatkov. Zrušiť môžeš kedykoľvek.',
+    priceVal: '[TVOJA CENA] €', pricePer: '/ [OBDOBIE]',
+    perks: ['Všetky tipy v súkromnom Telegram kanáli', 'Vypočítané vklady a odkazy na zápasy', 'Všetky aktualizácie scannera v cene'],
+    faqLabel: 'ČASTÉ OTÁZKY', faqTitle: 'Skôr než začneš',
+    faqs: [
+      { q: 'Je to bezrizikové?', a: 'Nie. Arbitráž funguje, len keď obe stávky uzatvoríš za zobrazené kurzy. Kurzy sa medzitým môžu zmeniť, stávkovka môže stávku odmietnuť a pravidlá trhu sa môžu líšiť, preto každý tip pred vložením skontroluj.' },
+      { q: 'Aký zisk môžem čakať?', a: 'Nesľubujeme konkrétny zárobok. Pri každom tipe vidíš vypočítaný zisk, ale výsledok závisí od tvojich vkladov, rýchlosti a limitov u stávkoviek.' },
+      { q: 'Môže mi stávkovka obmedziť účet?', a: 'Áno, niektoré stávkovky obmedzujú účty, ktoré stávkujú výhodne. Je to reálne riziko, ktoré treba poznať ešte pred začatím.' },
+      { q: 'Potrebujem skúsenosti?', a: 'Stačí Telegram a účty u stávkoviek uvedených v tipe. Vklady a postup sú v každej správe a základy ti vysvetlíme pri nástupe.' }
+    ],
+    contactTitle: 'Vyber si svoj trh', contactText: 'Každý trh má vlastný súkromný kanál, ktorý porovnáva len tamojšie stávkovky. Vyber si ten svoj a napíš nám o pozvánku.',
+    contactBtn: 'Pridať sa k tomuto trhu', mkCount: 'stávkoviek',
+    footer: 'Len pre osoby 18+. Hazardné hry môžu spôsobiť závislosť. Tipy sú informatívne, nie finančná ani stávková rada, zisk nie je zaručený. Stávkuj len toľko, koľko si môžeš dovoliť stratiť.'
+  },
+  cs: {
+    marketLabel: 'JAZYK',
+    nav1: 'Jak to funguje', nav2: 'Funkce', nav3: 'Členství', nav4: 'Dotazy', navCta: 'Chci přístup',
+    eyebrow: 'PRIVÁTNÍ SUREBET SIGNÁLY',
+    h1a: 'Kde se kurzy ', h1b: 'rozcházejí,', h1c: 'tam vyděláváme.',
+    lead: 'Náš scanner v reálném čase porovnává kurzy více sázkových kanceláří. Když lze obě strany zápasu vsadit se zaručeným výnosem, pošle ti hotový tip s přesnými vklady do Telegramu.',
+    cta1: 'Chci přístup', cta2: 'Jak to funguje',
+    sampleLabel: 'UKÁZKA TIPU · ILUSTRATIVNÍ ČÍSLA', sampleTitle: 'Surebet nalezen', sampleMeta: 'Fotbal · Tým A – Tým B',
+    bm1: 'Sázkovka 1', bm2: 'Sázkovka 2', winA: 'Vítěz: Tým A', winB: 'Vítěz: Tým B',
+    stake48: 'vklad 48 €', stake52: 'vklad 52 €', sampleTotal: 'Vklad celkem 100 € · minimální výplata se spočítá u každého tipu',
+    howLabel: 'JAK TO FUNGUJE', howTitle: 'Arbitráž ve třech klidných krocích',
+    steps: [
+      { n: 'I', t: 'Sledujeme kurzy', d: 'Scanner průběžně porovnává stejné zápasy a trhy u více sázkových kanceláří.' },
+      { n: 'II', t: 'Filtrujeme šum', d: 'Tipy s nízkým ziskem, starými nebo podezřelými kurzy se neposílají, k tobě přijdou jen příležitosti, které stojí za to.' },
+      { n: 'III', t: 'Dostaneš tip', d: 'Zápas, sázkovky, kurzy a vklady přijdou do Telegramu, spočítané tak, aby vyšel zisk při obou výsledcích.' }
+    ],
+    featLabel: 'FUNKCE', featTitle: 'Méně klikání. Více času na samotné sázky.',
+    feats: [
+      { t: 'Okamžitá upozornění v Telegramu', d: 'Každá příležitost přijde do telefonu hned, jak ji scanner najde.' },
+      { t: 'Kontrola čerstvosti kurzů', d: 'U každého kurzu vidíš jeho stáří a podezřelé rozdíly oproti ostrému trhu označíme varováním.' },
+      { t: 'Spočítané vklady', d: 'Rozdělení částky mezi obě strany, zaokrouhlené na celá eura a se ziskem přepočítaným podle reálných vkladů.' },
+      { t: 'Více sportů a trhů', d: 'Fotbal, tenis, hokej, volejbal i góly, handicapy a dvojitá šance.' },
+      { t: 'Odkazy přímo na zápas', d: 'Jedním klepnutím se dostaneš na konkrétní zápas u každé sázkové kanceláře.' },
+      { t: 'Neustálé vylepšování', d: 'Scanner se denně ladí, aby chodilo méně falešných tipů a více skutečných příležitostí.' }
+    ],
+    priceLabel: 'ČLENSTVÍ', priceTitle: 'Jedno členství. Každý tip.', priceNote: 'Žádné skryté poplatky. Zrušit můžeš kdykoli.',
+    priceVal: '[TVOJE CENA] €', pricePer: '/ [OBDOBÍ]',
+    perks: ['Všechny tipy v soukromém Telegram kanálu', 'Spočítané vklady a odkazy na zápasy', 'Všechny aktualizace scanneru v ceně'],
+    faqLabel: 'ČASTÉ DOTAZY', faqTitle: 'Než začneš',
+    faqs: [
+      { q: 'Je to bez rizika?', a: 'Ne. Arbitráž funguje, jen když obě sázky uzavřeš za zobrazené kurzy. Kurzy se mezitím mohou změnit, sázková kancelář může sázku odmítnout a pravidla trhu se mohou lišit, proto každý tip před vložením zkontroluj.' },
+      { q: 'Jaký zisk mohu čekat?', a: 'Neslibujeme konkrétní výdělek. U každého tipu vidíš spočítaný zisk, ale výsledek závisí na tvých vkladech, rychlosti a limitech u sázkových kanceláří.' },
+      { q: 'Může mi sázková kancelář omezit účet?', a: 'Ano, některé kanceláře omezují účty, které sázejí výhodně. Je to reálné riziko, které je třeba znát ještě před začátkem.' },
+      { q: 'Potřebuji zkušenosti?', a: 'Stačí Telegram a účty u sázkových kanceláří uvedených v tipu. Vklady a postup jsou v každé zprávě a základy ti vysvětlíme při nástupu.' }
+    ],
+    contactTitle: 'Vyber si svůj trh', contactText: 'Každý trh má vlastní soukromý kanál, který porovnává jen tamní sázkové kanceláře. Vyber si ten svůj a napiš nám o pozvánku.',
+    contactBtn: 'Připojit se k tomuto trhu', mkCount: 'sázkových kanceláří',
+    footer: 'Pouze pro osoby 18+. Hazardní hry mohou způsobit závislost. Tipy jsou informativní, nejsou finanční ani sázkovou radou, zisk není zaručen. Sázej jen tolik, kolik si můžeš dovolit prohrát.'
+  }
+};
+
+
+var KEY = 'ft_lang';
+function pickLang() {
+  try { var s = localStorage.getItem(KEY); if (s && T[s]) return s; } catch (e) {}
+  var n = (navigator.language || 'en').slice(0, 2).toLowerCase();
+  return T[n] ? n : (n === 'cz' ? 'cs' : 'en');
+}
+var lang = pickLang();
+function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function get(p, ctx) { return p.trim().split('.').reduce(function (o, k) { return o == null ? undefined : o[k]; }, ctx); }
+function expand(str, ctx) {
+  str = str.replace(/<sc-for list="\{\{([^}]+)\}\}" as="(\w+)"[^>]*>([\s\S]*?)<\/sc-for>/g, function (m, list, as, b) {
+    return (get(list, ctx) || []).map(function (item) { var c = Object.assign({}, ctx); c[as] = item; return expand(b, c); }).join('');
+  });
+  return str.replace(/\{\{([^}]+)\}\}/g, function (m, p) { return esc(get(p, ctx)); });
+}
+var tpl = document.getElementById('tpl').textContent;
+function render() {
+  var t = T[lang];
+  var langs = LANGS.map(function (l) {
+    var on = l.code === lang;
+    return { code: l.code, label: l.label, on: on, style: on
+      ? 'cursor:pointer;background:#2fe07a;color:#03140a;border:1px solid #2fe07a;padding:9px 16px;font-size:13px;letter-spacing:.1em;font-weight:500;min-height:44px'
+      : 'cursor:pointer;background:transparent;color:#cfe0d5;border:1px solid #2a5239;padding:9px 16px;font-size:13px;letter-spacing:.1em;font-weight:400;min-height:44px' };
+  });
+  var markets = MARKETS.map(function (m) { return { name: m.name, count: m.books.length + ' ' + t.mkCount, books: m.books.join(' \u00b7 '), link: m.channel }; });
+  document.documentElement.lang = lang;
+  document.getElementById('app').innerHTML = expand(tpl, { t: t, langs: langs, markets: markets });
+}
+document.addEventListener('click', function (e) {
+  var b = e.target.closest ? e.target.closest('[data-lang]') : null;
+  if (!b) return;
+  lang = b.getAttribute('data-lang');
+  try { localStorage.setItem(KEY, lang); } catch (err) {}
+  render();
+});
+render();
+</script>
+</body>
+</html>

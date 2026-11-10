@@ -207,7 +207,7 @@ def create_app() -> Flask:
 
     @app.before_request
     def guard():
-        if request.path in ("/login",):
+        if request.path in ("/login", "/four-twenties"):   # predajná stránka je verejná
             return None
         if request.path in ("/api/ingest", "/api/ingest-wanted", "/api/ingest-verify", "/api/extension-heartbeat"):   # rozšírenie: token
             tok = envfile.read().get("INGEST_TOKEN", "")
@@ -418,6 +418,12 @@ def create_app() -> Flask:
         if not heartbeat(request.get_json(silent=True)):
             return jsonify(error="Neplatný stav"), 400
         return jsonify(ok=True)
+
+    @app.get("/four-twenties")
+    def four_twenties_page():
+        # verejná predajná stránka (statická, bez prístupu k dátam scannera)
+        from pathlib import Path
+        return Response((Path(__file__).parent / "site" / "four_twenties.html").read_text(encoding="utf-8"), mimetype="text/html")
 
     @app.get("/scrapers")
     def scrapers_page():
