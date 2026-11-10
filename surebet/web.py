@@ -51,6 +51,9 @@ SETTINGS = {
     "HYBRID_CHROME_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre zápasy do 32 hodín", "number"),
     "HYBRID_CHROME_FAR_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre vzdialené zápasy (predvolene 360 s)", "number"),
     "HYBRID_TIPSPORT_PER_MIN": ("Hybrid: najviac cielených obnov starých zápasov Tipsportu za minútu", "number"),
+    "TAP_BOOKS": ("Záznam surových dát PulseScore – stávkovky (slugy, každá na nový riadok)", "list"),
+    "TAP_KEEP_HOURS": ("Záznam dát – koľko hodín uchovať", "number"),
+    "TAP_EVERY_SEC": ("Záznam dát – ako často (s)", "number"),
     "HYBRID_TIPSPORT_PER_SCAN": ("Hybrid: najviac nových žiadostí Tipsportu za jeden sken", "number"),
     "HYBRID_FILL_FORTUNA": ("Hybrid: koľko zápasov Fortuny s PS starými kurzami doplniť z Chrome (0 = vypnuté)", "number"),
     "HYBRID_FILL_DOXX": ("Hybrid: koľko zápasov DOXXbetu s PS starými kurzami doplniť z Chrome (0 = vypnuté)", "number"),
@@ -835,6 +838,42 @@ def create_app() -> Flask:
         from . import tap
         from .backtest_runner import results
         return jsonify(results=results(), tap=tap.listing())
+
+    @app.get("/api/tap-markets")
+    def tap_markets():
+        """Názvy a typy trhov z najnovšieho záznamu dát (bez požiadavky na PulseScore): book=fortuna-sk, find=regex (vzorky)."""
+        import gzip as _gz
+        from collections import Counter
+        book = request.args.get("book", "")
+        if not re.fullmatch(r"[a-z0-9\-]+", book):
+            return jsonify(error="book?"), 400
+        files = sorted((Path("tap") / book).glob("*.json.gz"))
+        if not files:
+            return jsonify(error="zatiaľ žiadny záznam", book=book)
+        with _gz.open(files[-1], "rt", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        fnd, cnt, samples, nev = request.args.get("find"), Counter(), [], 0
+
+        def walk(o, depth=0):
+            nonlocal nev
+            if depth > 9:
+                return
+            if isinstance(o, dict):
+                if "home" in o and "away" in o:
+                    nev += 1
+                if "canonicalMarket" in o:
+                    label = f"{o.get('canonicalMarket')} | {o.get('period')} | {o.get('rawName')}"
+                    cnt[label] += 1
+                    if fnd and len(samples) < 6 and re.search(fnd, label, re.I):
+                        samples.append({k: o.get(k) for k in ("canonicalMarket", "period", "rawName", "line", "selections")})
+                for v in o.values():
+                    walk(v, depth + 1)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v, depth + 1)
+        walk(rec.get("pages"))
+        top = int(request.args.get("top", 120) or 120)
+        return jsonify(file=files[-1].name, at=rec.get("at"), events=nev, kinds=len(cnt), markets=cnt.most_common(top), samples=samples)
 
     @app.get("/api/tap")
     def tap_list():
