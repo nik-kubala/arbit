@@ -67,6 +67,10 @@ function log(e) {
   try { if (fs.statSync(LOG).size > 3e6) fs.renameSync(LOG, LOG + '.1'); } catch (_) {}
   fs.appendFile(LOG, JSON.stringify({at: Math.round(now()), ...e}) + '\n', () => {});
 }
+// Pauza na prihlásenie: súbor pause.txt s obsahom „1“ (najviac 15 min od zápisu), „0“ = pokračovať.
+function paused() {
+  try { const f = path.join(HERE, 'pause.txt'); return fs.readFileSync(f, 'utf8').trim() === '1' && Date.now() - fs.statSync(f).mtimeMs < 15 * 60000; } catch (_) { return false; }
+}
 let shots = 0;
 async function shot(tab, name) {      // dočasná diagnostika: obrázok stránky, ktorú Bet365 neukázal (najviac 12)
   if (shots >= 12) return; shots++;
@@ -117,7 +121,7 @@ async function session(planner) {
   stats.connected = true; stats.lanes = {};
   say('Pripojené na Chrome. Karta 1: overenia tipov a detaily zápasov, karta 2: zoznamy zápasov.');
   let stop = false;
-  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, minGap: cfg.minGap,
+  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, paused, minGap: cfg.minGap,
     stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});
   const results = await Promise.all(['fast', 'lists'].map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));
   for (const t of Object.values(tabs)) t.s.close();

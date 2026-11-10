@@ -243,6 +243,7 @@ export async function runLane(d) {
     : {event_id: job.target.event_id, home: job.target.home || '', away: job.target.away || ''}) : null, phase: job?.phase || ''}; };
   while (!d.stopped()) {
     if (d.tab.closed) return 'closed';
+    if (d.paused && d.paused()) { set('Pozastavené – prihlás sa na Bet365 v tomto okne'); await d.sleep(1000); continue; }
     if (!freshPlan(d.plan(), d.now())) { set('Čakám na čerstvý plán servera'); await d.sleep(1000); continue; }
     const job = d.planner.next(d.name);
     if (!job) { set('Čakám na ďalšie kolo'); await d.sleep(500); continue; }
