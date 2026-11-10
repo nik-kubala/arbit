@@ -991,6 +991,11 @@ def run():
     assert _m23._fair_price(h23, "dc", "X2") is None
     assert _m23._b365_event_stale(h23) is None
     assert _m23._safe(lambda x: 1 / 0, 5, default="ok") == "ok"          # chyba v kontrole -> default, nie pád
+    # Backtest číta záznam po jednom kole (10. 11.: 24 h naraz v RAM zhodilo panel na serveri)
+    import types as _ty25
+    from . import replay as _rp25
+    from pathlib import Path as _P25
+    assert isinstance(_rp25.iter_rounds(_P25(".")), _ty25.GeneratorType)
     print("Všetky testy prešli ✅")
 
 
