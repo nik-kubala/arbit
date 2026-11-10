@@ -910,6 +910,8 @@ def _tipsport_web_check(best):
     return "ok", replace(best, legs=new_legs, profit_pct=round(profit, 2)), note
 
 
+_STARTED = time.time()
+_B365_NORUN: dict[str, float] = {}    # Bet365 ID zápasu -> odkedy čakáme na automat, ktorý práve nebeží
 _B365_PEND: dict[str, float] = {}     # Bet365 ID zápasu -> kedy sme žiadali overenie v Chrome
 
 
@@ -937,7 +939,15 @@ def _bet365_web_check(best):
             return "skip", best, ""             # dvojitá šanca, polčasy… detail v Chrome zatiaľ nečíta
     now = time.time()
     if not bc.runner_alive(now):
-        return "skip", best, ""
+        # 10. 11. 2026 22:18: tip (volejbal Hillstate – GS Caltex, starý kurz 1.80) odišiel neoverený hneď po reštarte
+        # scannera a rozšírenia – automat sa práve načítaval. Ak automat bežal pred chvíľou (alebo scanner práve
+        # naštartoval), počkať na neho; až po BET365_RUNNER_GRACE_SEC poslať s varovaním.
+        first = _B365_NORUN.setdefault(fi, now)
+        recent = bc.runner_alive(now, max_age=900) or now - _STARTED < 180
+        if recent and now - first < config.BET365_RUNNER_GRACE_SEC:
+            return "wait", best, ""
+        return "skip", best, "\n⚠️ <i>Bet365 neoverený v Chrome (automat Bet365 nebeží)</i>"
+    _B365_NORUN.pop(fi, None)
     asked = _B365_PEND.get(fi)
     if not asked or now - asked > 60:
         _B365_PEND[fi] = now
@@ -1202,6 +1212,8 @@ def _prune_caches(now: float | None = None) -> None:
         del _HIGH_SKIP[k]
     for k in [k for k, t in _B365_PEND.items() if now - t > 3600]:
         del _B365_PEND[k]
+    for k in [k for k, t in _B365_NORUN.items() if now - t > 3600]:
+        del _B365_NORUN[k]
     for k in [k for k, t in _TS_PEND.items() if now - t > 3600]:        # overenie Tipsportu platí ~20 s
         del _TS_PEND[k]
     for k in [k for k, v in _TS_MARKETS.items() if now - v[0] > 600]:   # čítajú sa len súbory ≤ 45 s

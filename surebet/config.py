@@ -299,6 +299,8 @@ BET365_CHROME_LISTS = [x.strip() for x in os.getenv("BET365_CHROME_LISTS", "J99,
 # Tenis (10. 11. 2026): skutočné kurzy Bet365 zo stránok turnajov namiesto oneskorených z PulseScore.
 # Koľko tenisových turnajov (stránka turnaja na Bet365, víťaz zápasu) číta automat v Chrome; 0 = vypnuté. Turnaje sa berú
 # z odkazov PulseScore, najbližšie zápasy prvé.
+# Automat Bet365 v Chrome chvíľu neodpovedá (reštart, aktualizácia rozšírenia): koľko sekúnd tip počká, kým pôjde s ⚠️.
+BET365_RUNNER_GRACE_SEC = int(os.getenv("BET365_RUNNER_GRACE_SEC", "120"))
 BET365_TENNIS_COMPS = int(os.getenv("BET365_TENNIS_COMPS", "16"))
 BET365_LIST_PERIOD = int(float(os.getenv("BET365_LIST_PERIOD", "2002")))     # kód obdobia v adrese prehľadu (F^2002)
 BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # ako často ten istý zoznam znova

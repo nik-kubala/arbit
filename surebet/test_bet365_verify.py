@@ -73,8 +73,17 @@ class VerifyTest(unittest.TestCase):
 
     def test_skip_when_runner_off_or_other_sport(self):
         sb = surebet(self.start)
-        with mock.patch.object(bc, "runner_alive", lambda now=None, max_age=30: False):
-            self.assertEqual(main._bet365_web_check(sb)[0], "skip")
+        main._B365_NORUN.clear()
+        with mock.patch.object(bc, "runner_alive", lambda now=None, max_age=30: False), mock.patch.object(main, "_STARTED", 0):
+            st, _, note = main._bet365_web_check(sb)
+            self.assertEqual(st, "skip")                    # automat dlho nebeží -> hneď s varovaním
+            self.assertIn("nebeží", note)
+        main._B365_NORUN.clear()
+        with mock.patch.object(bc, "runner_alive", lambda now=None, max_age=30: max_age > 30):
+            self.assertEqual(main._bet365_web_check(sb)[0], "wait")      # bežal pred chvíľou (reštart) -> počkať
+            main._B365_NORUN[FI] -= config.BET365_RUNNER_GRACE_SEC + 1
+            self.assertEqual(main._bet365_web_check(sb)[0], "skip")      # nevrátil sa -> s varovaním
+        main._B365_NORUN.clear()
         sb.event.sport = "tennis"
         self.assertEqual(main._bet365_web_check(sb)[0], "skip")
 
