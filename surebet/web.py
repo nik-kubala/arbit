@@ -849,6 +849,14 @@ def create_app() -> Flask:
             all_ok = all_ok and ok
         return jsonify(ok=all_ok, output=" · ".join(out))
 
+    @app.post("/api/telegram-test-tip")
+    def telegram_test_tip():
+        """Pošle testovací surebet (🧪 TEST) do Telegramu – na skúšku tlačidiel kalkulačky."""
+        if request.headers.get("X-Panel") != "1":
+            return jsonify(ok=False, output="Chýba X-Panel."), 403
+        code, out = _run([sys.executable, "-m", "surebet.test_tip"], timeout=40)
+        return jsonify(ok=code == 0, output=out.strip()[-300:])
+
     @app.post("/api/update")
     def update():
         f = request.files.get("file")
