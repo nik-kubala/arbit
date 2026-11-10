@@ -194,9 +194,13 @@
   // Po zablokovaní (403/429) sa strop pre túto kartu zníži na 75 % (na žiadosť používateľa).
   // 8. 11. 22:46 DOXXbet blokoval (403) už pri ~1,9 požiadavky/s -> strop 1,2/s
   let doxxCap = 1.2, siteCap = 10;
+  // Tipsport (10. 11., používateľ: "rob aj viac, po zablokovaní pôjdeme nižšie po 30 min pauze"): strop 5/s, po 403/429 ×0.75
+  // (min. 1/s) a uložené v localStorage, aby ho reload karty nevrátil na pôvodnú hodnotu.
+  const TCAP_KEY = "__surebet_tipsport_cap";
+  let tipsportCap = 5; try { tipsportCap = Number(localStorage.getItem(TCAP_KEY)) || 5; } catch (e) {}
   let paceChain = Promise.resolve();   // začiatky požiadaviek po rade (aj pri súbežných), max. rps za sekundu
   const pace = () => (paceChain = paceChain.then(async () => {
-    const rate = site === "tipsport" ? 3   // Tipsport: pevných 3/s, nezávisle od nastavenia rps (je to len cielené overenie/obnova)
+    const rate = site === "tipsport" ? tipsportCap   // Tipsport: vlastný strop, nezávisle od rps (len cielené obnovy)
       : Math.min(site === "doxxbet" ? doxxCap : siteCap, Math.max(0.2, Number(CFG.rps) || 1));
     const w = 1100 / rate - (Date.now() - last);
     if (w > 0) await sleep(w);
@@ -222,6 +226,8 @@
         try { localStorage.setItem(BLOCK_KEY, String(blockedUntil)); } catch (e) {}
         doxxCap = Math.max(0.5, doxxCap * 0.75);
         siteCap = Math.max(1, Math.min(siteCap, Number(CFG.rps) || 1) * 0.75);
+        tipsportCap = Math.max(1, tipsportCap * 0.75);
+        try { localStorage.setItem(TCAP_KEY, String(tipsportCap)); } catch (e) {}
         window.postMessage({ __surebet: 1, url: location.origin + "/__surebet_blocked", body: null, data: { status: r.status, until: blockedUntil } }, "*");
         return null;
       }
