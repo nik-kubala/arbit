@@ -1151,7 +1151,7 @@ def run():
         _tc.handle_update("1:TOK", {"update_id": 3, "message": {"message_id": 5, "text": "/vklad 120", "chat": {"id": 100}, "from": {"id": 5}}}, background=False)
         assert _tc.chat_amount(100) == 120
         _tc.handle_update("1:TOK", {"update_id": 4, "message": {"message_id": 6, "text": "/vklad 80", "chat": {"id": 555}, "from": {"id": 9}}}, background=False)
-        assert _tc.chat_amount(555) is None and "nastavuje v chate" in _calls29[-1][1]["text"]
+        assert _tc.chat_amount(555) is None and _tc.user_amount(9) == 80 and "Môj vklad" in _calls29[-1][1]["text"]
         # tlačidlo na tip, ktorý bot nepozná
         _calls29.clear(); _tc.handle_update("1:TOK", _cbk("amt:50", mid=1))
         assert _calls29[-1][1]["show_alert"] is True and _tc.chat_amount(100) == 120
@@ -1209,6 +1209,21 @@ def run():
         _cg.clear()
         _tc.handle_update("1:TOK", {"update_id": 3, "message": {"message_id": 5, "text": "/vklad 120", "chat": {"id": -200}, "from": {"id": 3}}}, background=False)
         assert _tc.user_amount(3) == 120 and _tc.user_amount(1) == 500 and not [c for c in _cg if c[0] == "editMessageText"]
+        # ✍️ Iná suma = odkaz do súkromného chatu s botom (funguje aj v kanáli); tam stačí napísať číslo
+        _tc._USERNAMES["1:TOK"] = "SurebetBot"
+        _ask = _tc.markup(-200, "1:TOK")["inline_keyboard"][1][1]
+        assert _ask["url"] == "https://t.me/SurebetBot?start=vklad" and "callback_data" not in _ask
+        _cg.clear()
+        _tc.handle_update("1:TOK", {"update_id": 5, "message": {"message_id": 1, "text": "/start vklad", "chat": {"id": 4, "type": "private"}, "from": {"id": 4}}})
+        assert any(c[1].get("reply_markup", {}).get("force_reply") for c in _cg if c[0] == "sendMessage")
+        _cg.clear()
+        _tc.handle_update("1:TOK", {"update_id": 6, "message": {"message_id": 2, "text": "275", "chat": {"id": 4, "type": "private"}, "from": {"id": 4}}})
+        assert _tc.user_amount(4) == 275 and "275" in _cg[-1][1]["text"]
+        _cg.clear(); _tc.handle_update("1:TOK", _cg_cb("mine", 4))
+        assert "Vklad 275 €" in _cg[0][1]["text"] and _cg[0][1]["show_alert"]
+        _cg.clear()
+        _tc.handle_update("1:TOK", {"update_id": 7, "message": {"message_id": 3, "text": "ahoj", "chat": {"id": 4, "type": "private"}, "from": {"id": 4}}})
+        assert not _cg and _tc.user_amount(4) == 275
         # dlhé názvy: okno sa zmestí do 200 znakov
         assert len(_tc.stakes_text(_pa, 99999)) <= 200
     finally:

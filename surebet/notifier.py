@@ -212,15 +212,16 @@ def fit_telegram(text: str, limit: int = TG_LIMIT) -> str:
     return out + "\n\n…" if len(out) + 3 <= limit else out[:limit - 1] + "…"
 
 
-def _calc_markup(chat_id):
+def _calc_markup(chat_id, token: str = ""):
     from .telegram_calc import markup
-    return markup(chat_id)
+    return markup(chat_id, token)
 
 
 class TelegramNotifier:
     def __init__(self, token: str, chat_id: str):
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
         self.chat_id = chat_id
+        self.token = token
         self.bot = str(token).split(":")[0]                 # ID bota (úpravy správ smie len ten, čo ich poslal)
         from . import config
         self.calc_button = bool(config.TELEGRAM_VKLAD)      # tlačidlo „🧮 Môj vklad“ (aj pri úprave správy, inak zmizne)
@@ -240,7 +241,7 @@ class TelegramNotifier:
                         {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
             for attempt in range(3):
                 try:
-                    markup = {"reply_markup": _calc_markup(self.chat_id)} if getattr(self, "calc_button", False) else {}
+                    markup = {"reply_markup": _calc_markup(self.chat_id, getattr(self, "token", ""))} if getattr(self, "calc_button", False) else {}
                     r = requests.post(url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
                                                  **extra, **markup, **payload}, timeout=15)
                 except requests.RequestException as ex:
