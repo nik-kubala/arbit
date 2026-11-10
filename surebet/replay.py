@@ -21,27 +21,39 @@ from .crypto_backtest import Observer, find_all, load, report
 from .matcher import merge_sources
 
 
-def _files(src: Path) -> list[dict]:
+def _sources(src: Path) -> list:
+    """Zoznam kôl (čas zo mena súboru, kniha, načítavač) – BEZ načítania obsahu. Meno = UTC čas kola (tap.py)."""
     out = []
-    bad = 0
     if src.suffix == ".zip":
-        with zipfile.ZipFile(src) as z:
-            for n in z.namelist():
-                if n.endswith(".json.gz"):
-                    try:
-                        out.append(json.loads(gzip.decompress(z.read(n)).decode("utf-8")))
-                    except (OSError, EOFError, ValueError):
-                        bad += 1
+        z = zipfile.ZipFile(src)
+        for n in z.namelist():
+            if n.endswith(".json.gz"):
+                parts = n.replace("\\", "/").split("/")
+                out.append((parts[-1], parts[-2] if len(parts) > 1 else "", lambda n=n: json.loads(gzip.decompress(z.read(n)).decode("utf-8"))))
     else:
-        for f in sorted(src.glob("*/*.json.gz")):
-            try:                                   # súbor prerušený reštartom servera -> preskočiť, nie spadnúť
+        for f in src.glob("*/*.json.gz"):
+            def _read(f=f):
                 with gzip.open(f, "rt", encoding="utf-8") as fh:
-                    out.append(json.load(fh))
-            except (OSError, EOFError, ValueError):
-                bad += 1
+                    return json.load(fh)
+            out.append((f.name, f.parent.name, _read))
+    return sorted(out, key=lambda x: (x[0], x[1]))
+
+
+def iter_rounds(src: Path):
+    """Kolá po jednom v časovom poradí (10. 11.: načítanie celých 24 h naraz = desiatky GB RAM, server zabil panel)."""
+    bad = 0
+    for _name, _book, loader in _sources(src):
+        try:                                       # súbor prerušený reštartom servera -> preskočiť, nie spadnúť
+            yield loader()
+        except (OSError, EOFError, ValueError):
+            bad += 1
     if bad:
         print(f"(preskočené poškodené súbory záznamu: {bad})")
-    return sorted(out, key=lambda r: r["at"])
+
+
+def _files(src: Path) -> list[dict]:
+    """Všetky kolá naraz – len pre malé záznamy (testy, fuzz). Backtest používa iter_rounds."""
+    return sorted(iter_rounds(src), key=lambda r: r["at"])
 
 
 def _parse(book: str, name: str, sport: str, raw: dict):
@@ -56,38 +68,40 @@ def _parse(book: str, name: str, sport: str, raw: dict):
 
 def replay(src: Path, min_profit: float, max_profit: float, out: Path, max_age_min: float | None = None) -> list[dict]:
     from .providers.pulsescore import BOOK_NAMES
-    rounds = _files(src)
-    books = sorted({r["book"] for r in rounds})
+    books = sorted({b for _n, b, _l in _sources(src)})
     names = [config.CRYPTO_MATCH.get(b, BOOK_NAMES.get(b, b)).lower() for b in books]
     state: dict[str, dict] = {b: {} for b in books}          # kniha -> eventId -> (šport, raw)
     obs = Observer(out)
     age = (config.CRYPTO_MAX_AGE_MIN if max_age_min is None else max_age_min) * 60 or None
-    for r in rounds:
+    last_at = None
+    for r in iter_rounds(src):
+        if r.get("book") not in state:
+            continue
+        last_at = r["at"]
         # Celú ponuku nahradiť len úplným A bezchybným kolom (9. 11.: „úplné“ kolo po reštarte malo kvôli 429 len esport,
         # futbal zmizol). Inak sa nové strany prekryjú cez posledný známy stav; začaté zápasy aj tak vypadnú podľa času.
         cur = {} if (r.get("full") and r.get("complete")) else dict(state[r["book"]])
+        book = r["book"]
         for sport, _page, data in r["pages"]:
             for raw in (data or {}).get("events", []) if isinstance(data, dict) else []:
                 if isinstance(raw, dict) and raw.get("eventId"):
-                    cur[raw["eventId"]] = (sport, raw)
-        state[r["book"]] = cur
+                    # parsovať HNEĎ a držať len Event (10. 11.: surové JSON ~150 kB/zápas -> GB RAM, parsovanie
+                    # všetkého v každom kole -> 30+ min). Zdroje sa pri párovaní kopírujú, Event sa nemení.
+                    try:
+                        ev = _parse(book, BOOK_NAMES.get(book, book), sport, raw)
+                    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                        ev = None
+                    cur[raw["eventId"]] = ev
         t = r["at"]
         now_dt = datetime.fromtimestamp(t, timezone.utc)
-        sources = []
-        for b in books:
-            evs = []
-            for sport, raw in state[b].values():
-                try:
-                    ev = _parse(b, BOOK_NAMES.get(b, b), sport, raw)
-                except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-                    continue
-                if ev and ev.start > now_dt:
-                    evs.append(ev)
-            sources.append(evs)
+        # začaté a neparsovateľné zápasy zo stavu von (za 24 h by sa ich nahromadili tisíce)
+        cur = {k: ev for k, ev in cur.items() if ev is not None and ev.start > now_dt}
+        state[book] = cur
+        sources = [list(state[b].values()) for b in books]
         events = merge_sources(sources)
         obs.update(find_all(events, names, min_profit, max_profit, age, now=t), now=t)
-    if rounds:
-        obs.update([], now=rounds[-1]["at"] + 1)
+    if last_at is not None:
+        obs.update([], now=last_at + 1)
     return load(out)
 
 
