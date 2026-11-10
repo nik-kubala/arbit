@@ -166,8 +166,8 @@
     if (!['www.365365104.com','365365104.com','www.bet365.com','bet365.com'].includes(route.hostname)) return null;
     let m = /^\/AC\/B1\/C1\/D1002\/G40\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(hash);
     if (m) return 'J' + m[1];
-    m = /^\/AC\/B13\/C1\/D1002\/G83\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(hash);
-    if (m) return 'T' + m[1];          // tenis: prehľad okruhu, víťaz zápasu
+    m = /^\/AC\/B13\/C1\/D1002\/E(\d{1,12})\/F1\/G83\/$/.exec(hash);
+    if (m) return 'T' + m[1];          // tenis: stránka turnaja, víťaz zápasu (nadpis skupiny „Str 11 nov - 1. kolo“)
     m = /^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G40\/$/.exec(hash);
     return m ? 'E' + m[1] : null;
   }
@@ -179,7 +179,8 @@
     const text = e => (e?.textContent || '').trim();
     const is1x2 = cells => cells.length === 3 && text(cells[0]) === '1' && text(cells[1]).toUpperCase() === 'X' && text(cells[2]) === '2';
     const rows = [];
-    let league = id[0] === 'E' ? text(root.querySelector('header')).slice(0, 120) : '', date = '', labels = false, group = -1, groups = 0, closed = 0;
+    const page = id[0] !== 'J';        // stránka jednej ligy / turnaja: liga z hlavičky, nadpis skupiny = dátum
+    let league = page ? text(root.querySelector('header')).slice(0, 120) : '', date = '', labels = false, group = -1, groups = 0, closed = 0;
     // Poradie v dokumente: nadpis ligy / dátumu, potom jej riadky.
     for (const el of root.querySelectorAll('.rrc-b3, .rrc-232, .rrc-5')) {
       const head = el.querySelector('.rrc-650'), day = el.querySelector('.ycl-0b89c4');
@@ -226,11 +227,15 @@
       const groupOf = r => {
         for (let a = r.parentElement; a && a !== root; a = a.parentElement) {
           if (info.has(a)) return info.get(a);
-          const leaves = [...a.querySelectorAll('*')].filter(e => !e.children.length).map(text).filter(Boolean);
-          const i = leaves.findIndex((v, k) => v === '1' && (tennis ? leaves[k + 1] === '2' : (leaves[k + 1] || '').toUpperCase() === 'X' && leaves[k + 2] === '2'));
+          const leafEls = [...a.querySelectorAll('*')].filter(e => !e.children.length && text(e)), leaves = leafEls.map(text);
+          const isHead = (v, k) => v === '1' && (tennis ? leaves[k + 1] === '2' : (leaves[k + 1] || '').toUpperCase() === 'X' && leaves[k + 2] === '2');
+          const i = leaves.findIndex(isHead);
           if (i < 0) { if (count(a) > 2 && leaves.length) { /* skupina s inými stĺpcami (iný trh) */ if (leaves.some(v => /^(?:over|under|viac|menej)/i.test(v))) { const bad = {ok:false}; info.set(a, bad); return bad; } } continue; }
           const head = i > 0 ? leaves[i - 1].slice(0, 120) : '';
-          const g = {ok:true, g:info.size, league:id[0] === 'E' ? league : head, date:id[0] === 'E' ? head.slice(0, 40) : ''};
+          // Stránka turnaja/ligy môže mať viac dní v jednom bloku („Str 11 nov - 1. kolo“, „Štv 12 nov - 2. kolo“):
+          // dátum riadka = posledný nadpis dňa PRED ním v poradí dokumentu (overené naživo 10. 11. 2026, M15 Antalya).
+          const days = page ? leaves.map((v, k) => isHead(v, k) && k > 0 ? {el:leafEls[k], date:leaves[k - 1].split(' - ')[0].slice(0, 40)} : null).filter(Boolean) : [];
+          const g = {ok:true, g:info.size, league:page ? league : head, date:page ? head.split(' - ')[0].slice(0, 40) : '', days};
           info.set(a, g); groups++; return g;
         }
         return null;
@@ -248,7 +253,10 @@
             || el.querySelector('[aria-disabled="true"], [disabled]')) continue;
         const prices = spans.map(c => Number(text(c) || NaN));
         if (prices.some(p => !Number.isFinite(p) || p <= 1 || p > 1000)) continue;
-        const date = /^\D/.test(times[0]) ? '' : g.date;
+        let day = g.date;
+        if (g.days && g.days.length > 1 && typeof el.compareDocumentPosition === 'function')
+          for (const d of g.days) if (d.el.compareDocumentPosition(el) & 4) day = d.date;       // 4 = riadok nasleduje za nadpisom
+        const date = /^\D/.test(times[0]) ? '' : day;
         const outcomes = tennis ? {home:prices[0], away:prices[1]} : {home:prices[0], draw:prices[1], away:prices[2]};
         const signature = JSON.stringify(outcomes), cacheKey = ['L', id, names[0], names[1], date, times[0]].join('|');
         const old = previous.get(cacheKey);
@@ -271,10 +279,14 @@
     return !!data && verifiedContext === [data.event_id, data.home, data.away, data.date_label].join('|')
       && now - loadedAt >= 90;
   }
-  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, readTennis, enabled, refreshDue, blockedPage, unavailablePage, listId, readList}; return; }
+  // Riadky zoznamu ako text (mená + čas) a test „stránka ešte ukazuje predošlý zoznam“.
+  const listKeyOf = list => list.rows.map(r => r.home + '|' + r.away + '|' + r.time_label).join(';');
+  const staleList = (seen, lid, list) => !!(list && list.rows.length && seen.id && seen.id !== lid && seen.key === listKeyOf(list));
+  if (typeof module !== 'undefined' && module.exports) { module.exports = {read, readTennis, enabled, refreshDue, blockedPage, unavailablePage, listId, readList, staleList, listKeyOf}; return; }
   const previous = new Map();
   const openedAsian = new Set(), loadedAt = Date.now()/1000;
   let busy = false, last = '', verifiedContext = '', reloading = false;
+  let seenList = {id:'', key:''}, staleFor = '', staleSince = 0;
   async function capture() {
     if (busy) return;
     busy = true;
@@ -289,14 +301,28 @@
       if (lid) {
         // Zoznam iba čítame. Zbalené ligy NErozbaľujeme: pri rozbaľovaní za sebou Bet365 celý zoznam zhodí
         // (ochrana proti nadmerným požiadavkám, overené 10. 11. 2026) – neobchádzať.
-        const list = readList(document, location.href, Date.now()/1000, previous);
+        let list = readList(document, location.href, Date.now()/1000, previous);
         const pending = 0;
+        // 10. 11. 2026: po prepnutí na iný zoznam (zmena adresy bez načítania stránky) Bet365 chvíľu – pri tenise aj natrvalo –
+        // necháva na stránke riadky PREDOŠLÉHO zoznamu: všetkých 7 tenisových okruhov vrátilo tých istých 6 zápasov.
+        // Rovnaké riadky ako pri predošlom zozname = ešte stará stránka -> nečítať; po 6 s raz stránku načítať nanovo.
+        const stale = staleList(seenList, lid, list);
+        if (stale) {
+          if (staleFor !== lid) { staleFor = lid; staleSince = Date.now()/1000; }
+          let reloaded = '';
+          try { reloaded = sessionStorage.getItem('__surebet_list_reload') || ''; } catch (_) {}
+          if (Date.now()/1000 - staleSince >= 6 && reloaded !== lid && !reloading) {
+            try { sessionStorage.setItem('__surebet_list_reload', lid); } catch (_) {}
+            reloading = true; location.reload(); return;
+          }
+          list = null;
+        } else if (list && list.rows.length) seenList = {id:lid, key:listKeyOf(list)};
         if (run) {
           const mainText = document.querySelector('[role="main"]')?.textContent || '';
           await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data:null,
             list:{id:lid, rows:list ? list.rows.length : 0, pending, groups:list ? list.groups : 0, closed:list ? list.closed : 0},
             blocked:!list?.rows.length && blockedPage(mainText || document.body?.textContent || ''),
-            unavailable:!list?.rows.length && unavailablePage(mainText), hidden:!list?.rows.length && document.visibilityState === 'hidden'});
+            unavailable:!stale && !list?.rows.length && unavailablePage(mainText), hidden:!stale && !list?.rows.length && document.visibilityState === 'hidden'});
         }
         if (!list || !list.rows.length) return;
         const signature = JSON.stringify(list);

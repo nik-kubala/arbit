@@ -14,13 +14,13 @@
   // Zoznamy zápasov (1/X/2 celej oblasti/ligy): adresa iba z čísel v pláne, nikdy z ľubovoľného textu servera.
   const listOk = id => typeof id==='string' && /^[JET]\d{1,12}$/.test(id);
   // T<číslo> = tenisový okruh (ATP, WTA, Challenger, ITF…), víťaz zápasu na najbližších 24 h.
-  const listRoute = (id, period) => id[0]==='T' ? 'https://www.365365104.com/#/AC/B13/C1/D1002/G83/J'+id.slice(1)+'/Q1/F%5E24/' : 'https://www.365365104.com/#/AC/B1/C1/D1002/'+(id[0]==='E'?'E'+id.slice(1)+'/G40/':'G40/J'+id.slice(1)+'/Q1/F%5E'+period+'/');
+  const listRoute = (id, period) => id[0]==='T' ? 'https://www.365365104.com/#/AC/B13/C1/D1002/E'+id.slice(1)+'/F1/G83/' : 'https://www.365365104.com/#/AC/B1/C1/D1002/'+(id[0]==='E'?'E'+id.slice(1)+'/G40/':'G40/J'+id.slice(1)+'/Q1/F%5E'+period+'/');
   const listKey = url => {
     let u,h;try{u=new URL(url);h=decodeURIComponent(u.hash.slice(1));}catch(_){return null;}
     if(u.protocol!=='https:'||!['www.365365104.com','365365104.com','www.bet365.com','bet365.com'].includes(u.hostname))return null;
     let m=/^\/AC\/B1\/C1\/D1002\/G40\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(h);
     if(m)return 'J'+m[1];
-    m=/^\/AC\/B13\/C1\/D1002\/G83\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(h);
+    m=/^\/AC\/B13\/C1\/D1002\/E(\d{1,12})\/F1\/G83\/$/.exec(h);
     if(m)return 'T'+m[1];
     m=/^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G40\/$/.exec(h);
     return m?'E'+m[1]:null;

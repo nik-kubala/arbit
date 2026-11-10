@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import config
 from .hybrid import stats as hybrid_stats
-from .bet365_chrome import stats as bet365_chrome_stats
+from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_tennis_comps
 from .arbitrage import alternative, book_ok, find_surebets
 from .matcher import merge_sources
 from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, market_label
@@ -1335,7 +1335,7 @@ def _ext_wanted(events: list) -> None:
         from .hybrid import plan
         from .bet365_crawl import plan as bet365_plan, update_known
         known = update_known(events, time.time()) if config.BET365_CHROME_HYBRID else None
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known, config.BET365_CHROME_LISTS + ([] if "tennis" in config._OFF else config.BET365_TENNIS_LISTS), config.BET365_LIST_PERIOD, config.BET365_LIST_SEC)}), encoding="utf-8")
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known, config.BET365_CHROME_LISTS + ([] if "tennis" in config._OFF else _bc_tennis_comps(events, time.time(), config.BET365_TENNIS_COMPS)), config.BET365_LIST_PERIOD, config.BET365_LIST_SEC)}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")

@@ -368,3 +368,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   volejbal víťaz zápasu: adresa `#/AC/B91/C<súťaž>/D19/E<zápas>/F19/` (z odkazu PulseScore), karta „Game Lines“ (stĺpec popisov +
   stĺpec každého tímu, víťaz = prvá bunka bez čiary). `bet365_chrome.route_sport`, `_WINNER_ROUTES`. Sety/body volejbalu zatiaľ nie.
   Na vetve je aj tenis zo zoznamov (T101…) a úprava správy pri poklese zisku. Naživo NEoverené – čaká na „daj do main a nasaď“.
+- **10. 11. 2026 ~22:30: tenis Bet365 zo stránok TURNAJOV (vetva `fix/b365-tenis-sutaze`, rozšírenie 1.26.0)** – prehľad okruhu
+  „Next 24 Hours“ (`…/G83/J101/Q1/F^24/`) v prihlásenom Chrome používateľa ukazoval pri KAŽDOM okruhu len prvý turnaj (ATP Štokholm),
+  aj po kliknutí na záložku ITF -> 7 zoznamov = tých istých 6 zápasov. Teraz `T<číslo turnaja>` = stránka turnaja
+  `#/AC/B13/C1/D1002/E<turnaj>/F1/G83/` (číslo = C<…> z odkazu PulseScore na zápas); `bet365_chrome.tennis_comps` vyberie turnaje
+  so zápasom do 24 h, najbližšie prvé, najviac `BET365_TENNIS_COMPS` (16; 0 = vypnuté; `BET365_TENNIS_LISTS` zrušené).
+  Čítač: turnaj z hlavičky, dátum = posledný nadpis dňa pred riadkom („Str 11 nov - 1. kolo“). Poistka `staleList`: riadky
+  predošlého zoznamu pod novou adresou sa nečítajú (po 6 s jeden reload). Overené čítačom na živej stránke M15 Antalya (7 zápasov).

@@ -196,9 +196,9 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
 {
   const {listRoute,listKey,listOk}=box.module.exports;
   if(listRoute){
-    assert.equal(listRoute('T101',2002),'https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/Q1/F%5E24/');
-    assert.equal(listKey('https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/Q1/F%5E24/'),'T101');
-    assert.equal(listKey('https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/I1/Q1/F^24/'),'T101');
+    assert.equal(listRoute('T21183510',2002),'https://www.365365104.com/#/AC/B13/C1/D1002/E21183510/F1/G83/');
+    assert.equal(listKey('https://www.365365104.com/#/AC/B13/C1/D1002/E21183510/F1/G83/'),'T21183510');
+    assert.equal(listKey('https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/Q1/F%5E24/'),null);
     assert.equal(listOk('T12'),true);assert.equal(listOk('T1/2'),false);
     console.log('OK Bet365 tenis: adresa zoznamu okruhu.');
   }
