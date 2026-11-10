@@ -82,11 +82,12 @@ def _chrome_tipsport(ev, now):
         stat = path.stat()
         if now - stat.st_mtime > limit:
             return {}, 0
-        hit = _CACHE.get(match_id)
+        ckey = (match_id, ev.sport)          # trhy závisia od športu (hokej: riadny čas ≠ do rozhodnutia)
+        hit = _CACHE.get(ckey)
         if not hit or hit[0] != stat.st_mtime_ns:
             data = json.loads(path.read_text(encoding="utf-8"))
-            hit = (stat.st_mtime_ns, data.get("ts", 0), ext.tipsport_markets(data.get("data")))
-            _CACHE[match_id] = hit
+            hit = (stat.st_mtime_ns, data.get("ts", 0), ext.tipsport_markets(data.get("data"), ev.sport))
+            _CACHE[ckey] = hit
     except (OSError, ValueError, TypeError):
         return {}, 0
     _, stamp, (home, away, markets) = hit
