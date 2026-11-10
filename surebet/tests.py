@@ -393,6 +393,13 @@ def run():
         "bets": [{"betId": 1, "marketId": 9, "sportEventId": 6, "selectionGrid": [[{"type": "selection", "name": "PAOK", "odds": 1.3},
                                                                                   {"type": "selection", "name": "AO Kalamata 80", "odds": 3.2}]]}]}}])
     assert _nv[0].sport == "volleyball" and _nv[0].markets["h2h"]["home"][0].price == 1.3
+    # 10. 11.: Tipsport hokej 2-cestný trh bez "do rozhodnutí" (riadny čas/bez remízy) NESMIE byť h2h s predĺžením
+    _tr = {"eventId": 1, "home": "Toronto", "away": "Colorado", "startTime": "2026-11-11T00:07:00Z", "slug": "/x",
+           "markets": [{"canonicalMarket": "MATCH_WINNER", "period": "FULL_TIME", "rawName": "Zápas bez remízy",
+                        "selections": [{"canonicalOutcome": "HOME", "odds": 3.29}, {"canonicalOutcome": "AWAY", "odds": 1.3}]}]}
+    _te = PT._parse(_tr, "icehockey")
+    assert _te is None or "h2h" not in _te.markets
+    assert "h2h" in PT._parse(_tr, "icehockey", "Pinnacle", "ps-ps3838").markets
     # hokej: riadny čas (rt_) oddelene od "do rozhodnutia"; volejbal: sety (sets_)
     _hx = dict(_fx, _sport="icehockey", participants=[{"type": "HOME", "name": "Banská Bystrica"},
                                                      {"type": "AWAY", "name": "Košice"}])
