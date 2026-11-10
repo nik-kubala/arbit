@@ -1365,9 +1365,35 @@ def _with_silent(find) -> list:
     return find(exclude=config.SILENT_BOOKS) + [x for x in find() if _is_silent(x)]
 
 
+def _with_leg_prices(best):
+    """Kópia surebetu, ktorej zápas nesie kurzy z nôh hlavného tipu (po overení v Chrome/Tipsporte sa kurz nohy
+    zmenil, ale `best.event` má ešte pôvodný kurz z PulseScore). 10. 11. 2026: záloha ukazovala Bet365 1.8 pri tipe 1.66."""
+    from dataclasses import replace
+    from .arbitrage import leg_market
+    from .models import Event
+    ev = best.event
+    changed = False
+    mk = {m: {o: list(qs) for o, qs in d.items()} for m, d in ev.markets.items()}
+    for l in best.legs:
+        qs = mk.get(leg_market(best.market, l.outcome), {}).get(l.outcome)
+        for i, q in enumerate(qs or []):
+            if q.bookmaker == l.bookmaker and abs(q.price - l.price) > 1e-9:
+                qs[i] = replace(q, price=l.price, updated=l.updated or q.updated)
+                changed = True
+    if not changed:
+        return best
+    e2 = Event(ev.id, ev.sport, ev.league, ev.home, ev.away, ev.start, live=ev.live, score=ev.score, clock=ev.clock)
+    for m, d in mk.items():
+        for o, qs in d.items():
+            for q in qs:
+                e2.add_quote(m, o, q)
+    return replace(best, event=e2)
+
+
 def _extras(best, live: bool) -> str:
     """Záložná kombinácia a lepší surebet mimo mojich stávkoviek (MY_BOOKS) – doplnok k správe."""
     out = ""
+    best = _with_leg_prices(best)
     age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
     my = config.MY_BOOKS or None
     try:
