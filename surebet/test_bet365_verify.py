@@ -129,7 +129,11 @@ class TennisVerifyTest(VerifyTest):
         url = self.TLINK.replace("?affiliate=x", "")
         self.assertTrue(ext.save_capture({"url": url, "captured_at": time.time(), "data": {"schema": "bet365-unavailable-v1", "event_id": FI}}))
         ext._PARSED.clear()
-        self.assertEqual(main._bet365_web_check(sb)[0], "reject")
+        st, _, note = main._bet365_web_check(sb)
+        self.assertEqual(st, "skip")                       # predvolene: poslať s varovaním (odkaz z PulseScore býva mŕtvy)
+        self.assertIn("ručne", note)
+        with mock.patch.object(config, "BET365_UNAVAILABLE_REJECT", True):
+            self.assertEqual(main._bet365_web_check(sb)[0], "reject")
 
     def test_tennis_capture_is_saved(self):
         data = {"schema": "bet365-dom-v1", "sport": "tennis", "event_id": FI, "home": "A B", "away": "C D", "date_label": "11 nov 16:00",
