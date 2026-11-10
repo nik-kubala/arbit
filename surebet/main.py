@@ -83,10 +83,13 @@ def build_providers(demo: bool):
         raise SystemExit("Hybrid vyžaduje extension v PROVIDERS a PULSESCORE_KEY.")
     ps_books = list(config.PULSESCORE_BOOKS)
     ps_books += [b for b in config.CRYPTO_BOOKS if b not in ps_books]   # krypto režim: vlastný limit každej stávkovky
-    if config.HYBRID_ENABLED:
+    ps_real = list(ps_books)       # zdroje, ktoré naozaj nahrádzajú Chrome (bez tieňových)
+    if config.HYBRID_ENABLED or config.HYBRID_SHADOW:
         for _b in ("fortuna-sk", "doxxbet-sk"):     # 10. 11.: hybrid aj pre DOXXbet (je na PulseScore)
             if _b not in ps_books:
                 ps_books.append(_b)
+    if config.HYBRID_ENABLED:
+        ps_real = list(ps_books)
     if "tipsport" in config.PROVIDERS:
         from .providers.tipsport import Tipsport
         providers.append(Tipsport())
@@ -99,11 +102,11 @@ def build_providers(demo: bool):
                 extension_books.append(_b)
         for book in extension_books:
             if config.PULSESCORE_KEY and not config.HYBRID_ENABLED and (
-                    (book == "fortuna" and "fortuna-sk" in ps_books) or (book == "doxxbet" and "doxxbet-sk" in ps_books)):
+                    (book == "fortuna" and "fortuna-sk" in ps_real) or (book == "doxxbet" and "doxxbet-sk" in ps_real)):
                 continue   # jeden aktívny zdroj stávkovky; nemiešať staré a nové kurzy tej istej stávkovky
             f = ExtensionFeed(book, config.INGEST_MAX_AGE_MIN, config.MAX_HOURS_AHEAD)
             providers.append(Throttled(f, 2, f.name, group=f.group))   # 9. 11.: 5 -> 2 s (tipy zo SK o ~3 s skôr)
-    if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in ps_books and config.PULSESCORE_KEY):
+    if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in ps_real and config.PULSESCORE_KEY):
         from .providers import Throttled
         from .providers.fortuna import Fortuna
         providers.append(Throttled(Fortuna(max_hours=config.MAX_HOURS_AHEAD, detail_max=config.FORTUNA_DETAIL_MAX),
@@ -116,7 +119,7 @@ def build_providers(demo: bool):
         providers.append(Throttled(OddsPapi(config.ODDSPAPI_KEY, config.ODDSPAPI_TOURNAMENTS,
                                             config.ODDSPAPI_BOOKMAKERS),
                                    config.ODDSPAPI_INTERVAL_SEC, "OddsPapi"))
-    if "pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED:
+    if "pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED or config.HYBRID_SHADOW:
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env.")
         from .providers.pulsescore import PulseScoreBook, PulseScoreTipsport
@@ -1354,6 +1357,28 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
     return new
 
 
+def _hybrid_shadow_run(events, pair_sources, shadow_events) -> None:
+    """Porovná ostrý sken s hybridom spočítaným z rovnakých dát (nič sa neposiela)."""
+    from . import hybrid_shadow
+
+    def find(evs):
+        return _with_silent(lambda **kw: find_surebets(
+            evs, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
+            max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
+            books=config.MY_BOOKS or None, **kw))
+    row = hybrid_shadow.run(events, pair_sources, shadow_events, find)
+    if row and time.time() - _SHADOW_LOG[0] > 600:
+        _SHADOW_LOG[0] = time.time()
+        s = hybrid_shadow.summary(hours=1)
+        log.info("Hybrid tieň (1 h): surebetov ostrý %s / hybrid %s v priemere, navyše %d, chýba %d; vek Fortuna %s -> %s s, DOXX %s -> %s s",
+                 s["avg_prod"], s["avg_hybrid"], s["unique_only_hybrid"], s["unique_only_prod"],
+                 s["age_med_prod"]["FortunaSK"], s["age_med_hybrid"]["FortunaSK"],
+                 s["age_med_prod"]["DOXXbet"], s["age_med_hybrid"]["DOXXbet"])
+
+
+_SHADOW_LOG = [0.0]
+
+
 def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
     started = time.time()
@@ -1362,6 +1387,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     t_fetch = time.time()
     if config._OFF:                              # vypnuté športy (napr. hokej) aj z ostatných zdrojov
         sources = [[e for e in src if e.sport.replace("-", "") not in config._OFF] for src in sources]
+    shadow_events = None
+    if not live and config.HYBRID_SHADOW and not config.HYBRID_ENABLED:
+        from .hybrid_shadow import split as _shadow_split
+        sources, shadow_events = _shadow_split(sources)   # tieňové zdroje (PS Fortuna/DOXX) ostrý sken nevidí
     if not live and config.MAX_HOURS_AHEAD:      # vzdialené zápasy (Bet365 ligy) vyhodiť ešte pred párovaním
         lim = datetime.now(timezone.utc) + timedelta(hours=config.MAX_HOURS_AHEAD)
         pair_sources = [[e for e in src if e.start <= lim] for src in sources]
@@ -1382,6 +1411,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         now_dt = datetime.now(timezone.utc)
         horizon = now_dt + timedelta(hours=config.MAX_HOURS_AHEAD) if config.MAX_HOURS_AHEAD else None
         events = [e for e in events if e.start > now_dt and (horizon is None or e.start <= horizon)]
+    if shadow_events is not None:
+        try:
+            _hybrid_shadow_run(events, pair_sources, shadow_events)
+        except Exception:  # noqa: BLE001 – tieň nesmie zhodiť ostrý sken
+            log.exception("Hybrid tieň zlyhal")
     if live:
         _research(events)                      # pred filtrom: zapíše aj kandidátov, ktorých ochrany zahodia
         _track(events, True)

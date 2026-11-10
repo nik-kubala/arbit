@@ -169,6 +169,35 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(prices, [4])                       # staré PS nahradí novší Chrome
         self.assertEqual(hybrid.plan()["doxxbet_fresh"], [])
 
+    def test_shadow_finds_surebet_only_hybrid_sees_and_never_touches_prod(self):
+        """Tieňový režim: PulseScore Fortuna doplní surebet, ktorý Chrome zdroj nemá; ostrý zoznam ostáva nedotknutý."""
+        from . import hybrid_shadow
+        from .arbitrage import find_surebets
+        start = datetime.now(timezone.utc) + timedelta(hours=5)
+        def make(id_, book, prices, origin, age):
+            e = Event(id_, "soccer", "test", "Slovan", "Kosice", start)
+            for o, p in zip(["home", "draw", "away"], prices):
+                e.add_quote("h2h", o, Quote(book, p, None, self.now - age, ref="r", origin=origin))
+            return e
+        pin = make("pin:1", "Pinnacle (PS3838)", [3.0, 2.0, 2.0], "pulsescore", 5)
+        ps_f = make("ps-fortuna-sk:9", "FortunaSK", [1.5, 4.0, 4.0], "pulsescore", 10)
+        sources, shadow = hybrid_shadow.split([[pin], [ps_f]])
+        self.assertEqual(shadow, [ps_f]); self.assertEqual(sources, [[pin], []])
+        find = lambda evs: find_surebets(evs, 100, 1, 100)
+        prod_events = merge_sources(sources)
+        before = dict(hybrid._PLAN)
+        with patch.object(hybrid_shadow, "FILE", Path(self.tmp.name) / "shadow.jsonl"):
+            row = hybrid_shadow.run(prod_events, sources, shadow, find, now=self.now, force=True)
+            summ = hybrid_shadow.summary(hours=1, path=Path(self.tmp.name) / "shadow.jsonl")
+        self.assertEqual((summ["samples"], summ["unique_only_hybrid"]), (1, 1))
+        self.assertEqual((row["prod"], row["hybrid"]), (0, 1))
+        self.assertEqual(len(row["only_hybrid"]), 1); self.assertEqual(row["only_prod"], [])
+        self.assertEqual(row["age_hybrid"]["FortunaSK"]["events"], 1)
+        self.assertEqual(row["age_prod"]["FortunaSK"]["events"], 0)
+        self.assertNotIn("FortunaSK", {q.bookmaker for outs in prod_events[0].markets.values()
+                                        for qs in outs.values() for q in qs})   # ostrý zoznam sa nezmenil
+        self.assertEqual(hybrid._PLAN, before)    # dry: plán pre Chrome sa nemení
+
     def test_nike_is_not_touched_by_hybrid(self):
         e = self.apply(self.ev("pulsescore", 1000, 5, book="NikeSK"))
         self.assertEqual([q.price for q in e.markets["h2h"]["home"]], [5])

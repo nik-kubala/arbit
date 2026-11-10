@@ -176,6 +176,10 @@ MAX_HOURS_AHEAD = float(os.getenv("MAX_HOURS_AHEAD", "168"))  # 7 dní; existuj�
 PULSESCORE_NEAR_HOURS = float(os.getenv("PULSESCORE_NEAR_HOURS", "32"))
 PULSESCORE_FAR_INTERVAL_SEC = max(30, float(os.getenv("PULSESCORE_FAR_INTERVAL_SEC", "300")))
 HYBRID_ENABLED = os.getenv("HYBRID_ENABLED", "0") == "1"
+# Hybrid "v tieni" (10. 11.): bežný sken ostáva nezmenený (Fortuna/DOXXbet z Chrome), vedľa neho sa z rovnakých dát
+# spočíta aj hybrid (PulseScore + Chrome) a porovná sa, čo by našiel navyše/menej. Nič sa neposiela.
+HYBRID_SHADOW = os.getenv("HYBRID_SHADOW", "0") == "1"
+HYBRID_SHADOW_EVERY_SEC = max(10, int(os.getenv("HYBRID_SHADOW_EVERY_SEC", "60")))
 HYBRID_PS_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_PS_MAX_AGE_SEC", "120")))
 HYBRID_CHROME_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_MAX_AGE_SEC", "120")))
 HYBRID_CHROME_FAR_MAX_AGE_SEC = max(1, float(os.getenv("HYBRID_CHROME_FAR_MAX_AGE_SEC", "360")))

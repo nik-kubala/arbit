@@ -45,6 +45,7 @@ SETTINGS = {
     "PULSESCORE_NEAR_HOURS": ("PulseScore ďalšie stávkovky: blízke zápasy do X hodín obnovovať každé kolo", "number"),
     "PULSESCORE_FAR_INTERVAL_SEC": ("PulseScore: vzdialenú ponuku obnovovať najskôr po X s (predvolene 300)", "number"),
     "BET365_CHROME_HYBRID": ("Bet365 hybrid: Chrome detail/automat + PulseScore (0/1)", "number"),
+    "HYBRID_SHADOW": ("Hybrid v tieni: spočíta hybrid vedľa ostrého skenu a porovná (0/1), výsledok /api/hybrid-shadow", "number"),
     "HYBRID_ENABLED": ("Hybrid Fortuna a Tipsport: PulseScore + Chrome pre staré/chýbajúce dáta (0/1)", "number"),
     "HYBRID_PS_MAX_AGE_SEC": ("Hybrid: PulseScore považovať za čerstvý do X sekúnd", "number"),
     "HYBRID_CHROME_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre zápasy do 32 hodín", "number"),
@@ -567,6 +568,12 @@ def create_app() -> Flask:
             return jsonify(rows=[])
         lines = path.read_text(encoding="utf-8").splitlines()[-min(request.args.get("n", 50, type=int) or 50, 500):]
         return jsonify(rows=[json.loads(x) for x in lines if x.strip()])
+
+    @app.get("/api/hybrid-shadow")
+    def hybrid_shadow_report():
+        """Hybrid v tieni: koľko surebetov by našiel navyše/menej a aký je vek kurzov (HYBRID_SHADOW=1)."""
+        from .hybrid_shadow import summary
+        return jsonify(summary(hours=request.args.get("hours", 6, type=float) or 6))
 
     @app.get("/api/research")
     def research():
