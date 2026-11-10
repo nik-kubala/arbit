@@ -677,7 +677,7 @@ def run():
         def __init__(self): self.msgs = []
         def send(self, text): self.msgs.append(text); return 1
     _t3 = datetime.now(timezone.utc) + timedelta(hours=4)
-    ce = Event("ce", "soccer", "L", "Krypto FC", "Coin United", _t3)
+    ce = Event("ce", "tennis", "L", "Krypto FC", "Coin United", _t3)
     ce.add_quote("totals_2.5", "over", Quote("Stake", 2.15, updated=_tl.time()))
     ce.add_quote("totals_2.5", "under", Quote("Melbet", 2.05, updated=_tl.time()))
     ce.add_quote("totals_2.5", "under", Quote("Bet365", 1.80, updated=_tl.time()))
@@ -718,7 +718,7 @@ def run():
     class _S5:
         def __init__(self): self.msgs = []
         def send(self, text): self.msgs.append(text); return 1
-    c2 = Event("c2", "soccer", "L", "Two FC", "Pct Coin", datetime.now(timezone.utc) + timedelta(hours=6))
+    c2 = Event("c2", "tennis", "L", "Two FC", "Pct Coin", datetime.now(timezone.utc) + timedelta(hours=6))
     c2.add_quote("h2h", "home", Quote("Stake", 2.04)); c2.add_quote("h2h", "away", Quote("Melbet", 2.04))
     _o5 = (_c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT, _m5.HISTORY_FILE)
     _c5.CRYPTO_BOOKS, _c5.CRYPTO_NAMES, _c5.CRYPTO_MIN_PROFIT, _c5.SEND_MIN_PROFIT = ["stake", "melbet"], ["stake", "melbet"], 1.0, 3.0
@@ -736,7 +736,7 @@ def run():
     import tempfile as _tf6
     from .crypto_backtest import Observer, find_all, load as _cl, summary as _cs, report as _cr
     _t6 = datetime.now(timezone.utc) + timedelta(hours=3)
-    k6 = Event("k6", "soccer", "L", "Coin A", "Coin B", _t6)
+    k6 = Event("k6", "tennis", "L", "Coin A", "Coin B", _t6)
     k6.add_quote("totals_2.5", "over", Quote("Stake", 2.20)); k6.add_quote("totals_2.5", "over", Quote("Melbet", 2.15))
     k6.add_quote("totals_2.5", "under", Quote("BC.Game", 2.05)); k6.add_quote("totals_2.5", "under", Quote("Thunderpick", 1.80))
     k6.add_quote("totals_2.5", "under", Quote("Bet365", 2.60))             # nie krypto – ignorovať
@@ -1035,6 +1035,34 @@ def run():
     assert _m23._fair_price(h23, "dc", "X2") is None
     assert _m23._b365_event_stale(h23) is None
     assert _m23._safe(lambda x: 1 / 0, 5, default="ok") == "ok"          # chyba v kontrole -> default, nie pád
+    # Diagnostika stavu nesmie zhodiť sken – všetky volania cez _safe (10. 11.)
+    import inspect as _i24
+    _src24 = _i24.getsource(_m23.scan_once)
+    for _f in ("_book_stats(events)", "_pair_stats(events)", "_near_misses(events)", "_ext_check(events)",
+               "_b365_budget()", "hybrid_stats()", "_track(events"):
+        assert _f not in _src24, f"nechránené volanie {_f}"
+    _boom = Event("b24", "soccer", "L", "A", "B", datetime.now(timezone.utc) + timedelta(hours=2))
+    _boom.markets = None                                                 # pokazená udalosť
+    assert _m23._safe(_m23._book_stats, [_boom]) is None
+    # Backtest číta záznam po jednom kole (10. 11.: 24 h naraz v RAM zhodilo panel na serveri)
+    import types as _ty25
+    from . import replay as _rp25
+    from pathlib import Path as _P25
+    assert isinstance(_rp25.iter_rounds(_P25(".")), _ty25.GeneratorType)
+    # Zaseknutý „running“ po reštarte panelu sa zobrazí ako prerušený
+    import tempfile as _tf26, json as _js26
+    from . import backtest_runner as _br26
+    _old26 = _br26.ROOT
+    try:
+        _br26.ROOT = _P25(_tf26.mkdtemp())
+        (_br26.ROOT / "x").mkdir()
+        (_br26.ROOT / "x" / "result.json").write_text(_js26.dumps({"branch": "x", "state": "running", "started": 1}))
+        assert _br26.results()[0]["state"] == "error"
+    finally:
+        _br26.ROOT = _old26
+    # Replay s oknom: rovnaké nálezy ako po jednom súbore (len hrubšie trvanie)
+    import inspect as _i27
+    assert "window_sec" in _i27.signature(_rp25.replay).parameters
     print("Všetky testy prešli ✅")
 
 

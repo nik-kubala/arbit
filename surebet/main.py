@@ -1506,7 +1506,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         prefer_lists(events)                     # v 1/X/2 ostane jeden zdroj Bet365 (čerstvé PS, inak novší)
     if not live and config.HYBRID_ENABLED:
         from .hybrid import apply
-        apply(events, priority=_closeness)   # čerstvý Tipsport najprv pre zápasy blízko surebetu
+        _safe(lambda: apply(events, priority=_closeness))   # čerstvý Tipsport najprv pre zápasy blízko surebetu; chyba nezastaví sken
     t_merge = time.time()
     if not live and "extension" in config.PROVIDERS:
         try:
@@ -1525,7 +1525,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             log.exception("Hybrid tieň zlyhal")
     if live:
         _research(events)                      # pred filtrom: zapíše aj kandidátov, ktorých ochrany zahodia
-        _track(events, True)
+        _safe(_track, events, True)
         events = _live_filter(events)
         surebets = _with_silent(lambda **kw: find_surebets(
             events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
@@ -1568,7 +1568,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                         _tipsport_near(near)
                 except Exception:  # noqa: BLE001
                     log.exception("Tipsport near zlyhal")
-        _track(events, False)                  # po overení Bet365 = najčerstvejšie kurzy
+        _safe(_track, events, False)                  # po overení Bet365 = najčerstvejšie kurzy
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
@@ -1798,8 +1798,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "timing": {"fetch": round(t_fetch - started, 1), "merge": round(t_merge - t_fetch, 1),
                        "rest": round(now - t_merge, 1)},
             "events": len(events), "surebets_count": len(surebets), "new_messages": new,
-            "hybrid": hybrid_stats() if not live else {"enabled": False},
-            "bet365_chrome": bet365_chrome_stats() if not live else {"enabled": False},
+            "hybrid": _safe(hybrid_stats) if not live else {"enabled": False},
+            "bet365_chrome": _safe(bet365_chrome_stats) if not live else {"enabled": False},
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
                         for p, src in zip(providers, sources)],
             "surebets": [dict(_sb_dict(sb, first_seen.get(sb.key)), b365_fair=_safe(_b365_fair_info, sb))
@@ -1814,13 +1814,13 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "pulsescore_books": config.PULSESCORE_BOOKS, "tipsport_sports": config.PULSESCORE_SPORTS,
                           "pulsescore_interval": config.PULSESCORE_INTERVAL_SEC,
                           "books_interval": config.PULSESCORE_BOOKS_INTERVAL_SEC},
-            "books": _book_stats(events),
-            "b365_budget": _b365_budget(),
-            "pairs": _pair_stats(events) if not live else None,
-            "league_gaps": _league_gaps(events) if not live else None,
-            "market_families": _market_families(events) if not live else None,
-            "near_misses": _near_misses(events) if not live else None,
-            "ext_check": _ext_check(events) if not live else None,
+            "books": _safe(_book_stats, events),
+            "b365_budget": _safe(_b365_budget),
+            "pairs": _safe(_pair_stats, events) if not live else None,
+            "league_gaps": _safe(_league_gaps, events) if not live else None,
+            "market_families": _safe(_market_families, events) if not live else None,
+            "near_misses": _safe(_near_misses, events) if not live else None,
+            "ext_check": _safe(_ext_check, events) if not live else None,
         })
     except OSError:
         log.exception("Zápis stavu zlyhal")

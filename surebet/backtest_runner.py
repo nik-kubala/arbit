@@ -77,9 +77,12 @@ def _run(branch: str, args: list[str]) -> None:
         code_dir = ROOT / safe(branch) / "code"
         commit = _download(branch, code_dir)
         p = subprocess.run([sys.executable, "-m", "surebet.replay", str(TAP.resolve()), *args],
-                           cwd=code_dir, capture_output=True, text=True, timeout=1800)
+                           cwd=code_dir, capture_output=True, text=True, timeout=3600)
         if p.returncode != 0:
-            raise RuntimeError((p.stderr or p.stdout)[-1500:])
+            if p.returncode < 0:                      # zabitý signálom (najčastejšie 9 = server nemal RAM)
+                raise RuntimeError(f"Backtest zabitý signálom {-p.returncode} – pravdepodobne málo pamäte na serveri. "
+                                   + (p.stderr or "")[-1000:])
+            raise RuntimeError((p.stderr or p.stdout)[-1500:] or f"Backtest skončil s kódom {p.returncode}")
         _save(branch, {"state": "done", "started": started, "finished": time.time(), "commit": commit,
                        "args": args, "text": p.stdout[-20000:]})
     except Exception as e:  # noqa: BLE001
@@ -110,9 +113,14 @@ def results() -> list[dict]:
     out = []
     for f in sorted(ROOT.glob("*/result.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
-            out.append(json.loads(f.read_text(encoding="utf-8")))
+            r = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        with _LOCK:
+            alive = r.get("branch") in _RUNNING
+        if r.get("state") == "running" and not alive:    # panel sa medzitým reštartoval -> beh zanikol
+            r.update(state="error", text="Prerušené (panel sa reštartoval počas behu) – spusti znova.")
+        out.append(r)
     return out
 
 
