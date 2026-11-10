@@ -839,7 +839,7 @@ def run():
     try:
         e12 = Event("dbl", "tennis", "L", "Barrientos N. / Gomez J.S.", "Alcala / Sanchez", datetime.now(timezone.utc) + timedelta(hours=40))
         e12.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t11.time()))
-        e12.add_quote("h2h", "away", Quote("Bet365", 3.75, updated=_t11.time()))
+        e12.add_quote("h2h", "away", Quote("Bet365", 3.9, updated=_t11.time()))   # 73 / 27 € = reálne 3,66 %
         e12.add_quote("h2h", "home", Quote("NikeSK", 1.36, updated=_t11.time()))
         e12.add_quote("h2h", "away", Quote("NikeSK", 2.70, updated=_t11.time()))
         s12 = _S11()
@@ -899,6 +899,89 @@ def run():
     assert len(_ms15([[ve("Bet365", "Team Spirit", "NAVI", 0)], [ve("TipsportCZ", "Team Spirit", "NAVI", 40)]])) == 1   # CS2: iný čas OK
     assert len(_ms15([[ve("Melbet", "Real Madrid(pimchik)", "Liverpool(Uruchi)", 0)],
                       [ve("Thunderpick", "Real Madrid", "Liverpool", 1)]])) == 2      # eSim bez hráčov != hráčsky zápas
+    # Zisk v % sedí so ziskom v € pri zaokrúhlených vkladoch (Cordova – Dillon: 5,19 % teoreticky, 68 / 32 € = 4,26 %)
+    from .arbitrage import calc_stakes as _cs21
+    p21, st21 = _cs21([1.5333, 3.35], 100, 1)
+    assert st21 == [68, 32] and abs(p21 - 4.26) < 0.01, (p21, st21)
+    p22, st22 = _cs21([1.5333, 3.35], 100, 0)                      # bez zaokrúhlenia ostáva teoretický zisk
+    assert abs(p22 - 5.19) < 0.01, p22
+    b21 = Event("b21", "tennis", "L", "Bidan Fadi", "Nara Koki", datetime.now(timezone.utc) + timedelta(hours=3))
+    b21.add_quote("h2h", "home", Quote("Bet365", 1.5333)); b21.add_quote("h2h", "away", Quote("TipsportCZ", 3.2))
+    assert find_surebets([b21], 100, 3.0, float("inf"), round_to=1) == []   # reálne 2,73 % -> pod 3 % sa nepošle
+    assert find_surebets([b21], 100, 2.5, float("inf"), round_to=1)[0].profit_pct == 2.73
+    # Bet365: medzera od KONCA requestu (veľká liga 0,3 s) + štatistika 429 podľa druhu
+    import time as _t19
+    from .providers import RateLimiter as _RL19
+    from .providers import bet365_pulsescore as _bp19
+    from . import config as _c19
+    class _R19:
+        def __init__(self, code): self.status_code, self.content, self.text = code, b"{}", ""
+        def json(self): return {}
+    class _S19:
+        def __init__(self): self.codes, self.starts, self.headers = [429, 200], [], {}
+        def get(self, url, params=None, timeout=None):
+            self.starts.append(_t19.time()); _t19.sleep(0.3)      # „veľká liga“ sa sťahuje 0,3 s
+            return _R19(self.codes.pop(0) if self.codes else 200)
+    _o19 = (_c19.BET365_MIN_GAP_SEC, _c19.PULSESCORE_RPS, _c19.BET365_GAP_FROM_END)
+    _c19.BET365_MIN_GAP_SEC, _c19.PULSESCORE_RPS, _c19.BET365_GAP_FROM_END = 0.2, 100, True
+    _RL19._last.pop("bet365", None); _bp19._Base.calls.clear()
+    _b19 = _bp19._Base("k"); _b19.session = _S19()
+    _o_sleep, _bp19.time.sleep = _bp19.time.sleep, (lambda s: None)    # bez čakania po 429 v teste
+    try:
+        _b19._get("/events", league="x")
+        _bp19.time.sleep = _o_sleep
+        _b19.session.codes = [200]
+        _b19._get("/events/123")
+        _b19.session.codes = [200]
+        _b19._get("/events/456")
+    finally:
+        _bp19.time.sleep = _o_sleep
+        _c19.BET365_MIN_GAP_SEC, _c19.PULSESCORE_RPS, _c19.BET365_GAP_FROM_END = _o19
+    st19 = _bp19.stats_429()
+    assert st19["requests"] == 4 and st19["n429"] == 1, st19
+    assert st19["by_kind"]["/events/{id}"]["requests"] == 2, st19
+    _s = _b19.session.starts
+    assert _s[-1] - _s[-2] >= 0.3 + 0.2 - 0.02, _s           # ďalší začal až 0,2 s PO KONCI predchádzajúceho
+    # Rovnaký tip 2×: najprv s Bet365 ID (stabilný kľúč), potom bez neho (po reštarte) -> druhý raz NEposlať
+    import tempfile as _tf18, time as _t18
+    from . import main as _m18, config as _c18
+    class _S18:
+        def __init__(self): self.msgs = []
+        def send(self, text): self.msgs.append(text); return 1
+    _st18 = (datetime.now(timezone.utc) + timedelta(hours=30)).replace(microsecond=0)
+    def _ev18(ref):
+        e = Event("e18", "tennis", "L", "Barrientos N.", "Alcala M.", _st18)
+        e.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t18.time()))
+        e.add_quote("h2h", "away", Quote("Bet365", 3.75, updated=_t18.time(), ref=ref))
+        return e
+    class _P18:
+        name = "x"
+    _o18 = (_m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS)
+    _d18 = _P(_tf18.mkdtemp())
+    _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE = _d18 / "h.jsonl", _d18 / "s.json", _d18 / "st.json"
+    _c18.SILENT_BOOKS = ["pinnacle"]
+    try:
+        sent18, s18 = {}, _S18()
+        _P18.fetch = lambda self: [_ev18("FI123")]
+        _m18.scan_once([_P18()], s18, sent18)
+        _P18.fetch = lambda self: [_ev18(None)]
+        _m18.scan_once([_P18()], s18, sent18)
+        assert len(s18.msgs) == 1, len(s18.msgs)
+    finally:
+        _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS = _o18
+    # Krypto stávkovky vlastným tempom (60 s), Pinnacle/Stake z PULSESCORE_BOOKS ostávajú na svojom intervale
+    from . import main as _m20, config as _c20
+    _o20 = (_c20.PROVIDERS, _c20.PULSESCORE_KEY, _c20.PULSESCORE_BOOKS, _c20.CRYPTO_BOOKS, _c20.CRYPTO_INTERVAL_SEC,
+            _c20.PULSESCORE_BOOKS_INTERVAL_SEC, _c20.HYBRID_ENABLED, _c20.BET365_CHROME_HYBRID)
+    _c20.PROVIDERS, _c20.PULSESCORE_KEY, _c20.PULSESCORE_BOOKS = [], "k", ["ps3838", "stake"]
+    _c20.CRYPTO_BOOKS, _c20.CRYPTO_INTERVAL_SEC, _c20.PULSESCORE_BOOKS_INTERVAL_SEC = ["stake", "melbet"], 60, 2
+    _c20.HYBRID_ENABLED = _c20.BET365_CHROME_HYBRID = False
+    try:
+        pv = {p.name: p.interval for p in _m20.build_providers(False)}
+    finally:
+        (_c20.PROVIDERS, _c20.PULSESCORE_KEY, _c20.PULSESCORE_BOOKS, _c20.CRYPTO_BOOKS, _c20.CRYPTO_INTERVAL_SEC,
+         _c20.PULSESCORE_BOOKS_INTERVAL_SEC, _c20.HYBRID_ENABLED, _c20.BET365_CHROME_HYBRID) = _o20
+    assert pv.get("Melbet") == 60 and pv.get("Stake") == 2 and pv.get("Pinnacle (PS3838)") == 2, pv
     print("Všetky testy prešli ✅")
 
 

@@ -99,6 +99,7 @@ SETTINGS = {
     "PULSESCORE_BOOKS_SPORTS": ("Ďalšie stávkovky – športy", "text"),
     "CRYPTO_BOOKS": ("🪙 KRYPTO – stávkovky porovnávané len medzi sebou (napr. stake,bcgame,melbet,thunderpick; prázdne = vypnuté)", "text"),
     "CRYPTO_MIN_PROFIT": ("🪙 KRYPTO – minimálny zisk (%)", "number"),
+    "CRYPTO_INTERVAL_SEC": ("🪙 KRYPTO – kolo každej krypto stávkovky raz za X s (menej záťaže PulseScore kľúča)", "number"),
     "CRYPTO_SEND": ("🪙 KRYPTO – posielať do Telegramu (1 = áno, 0 = len zber na backtest)", "number"),
     "CRYPTO_MAX_AGE_MIN": ("🪙 KRYPTO – max. vek kurzu (min, 0 = bez limitu)", "number"),
     "LIVE_BOOKS": ("LIVE aj z ďalších stávkoviek (napr. ps3838,orbitxch)", "text"),

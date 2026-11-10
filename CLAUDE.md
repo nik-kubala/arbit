@@ -319,3 +319,18 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   pri dvoch outsideroch (Bovada Guinea X2 4.8) stávkovky maržu rozkladajú inak. Záznam 1 h: zahodené dc len 5/1767 (všetky chybné).
   Cloudbet AH z pohľadu domácich overené na 8 848/8 848 trhoch (73 výnimiek = čiara 0, nepoužíva sa).
   Codex handoff: docs/claude-handoff-2026-11-09.md (rozšírenie 1.20.x beží na Miroslavovom Macu /Users/richdotcom/...).
+- **10. 11. 2026: vetva `fix/zisk-po-zaokruhleni`** – zisk v % sa počítal pre presné vklady, ale správa ukazuje vklady na celé eurá
+  -> % nesedelo s € (Cordova – Dillon 5,19 % vs. +4,26 €; Bidan – Nara 3,66 % vs. reálne 2,73 % prešlo filtrom 3 %). Za 48 h
+  33 tipov: priemerne o 0,54 p.b. nadsadené, 6 tipov reálne pod 3 %. `calc_stakes` vracia zisk pre ZAOKRÚHLENÉ vklady
+  (bez round_to ostáva teoretický). Filtre (3 %, opätovné poslanie) teda pracujú s reálnym ziskom.
+  Test krypto 60 s (`test/krypto-60s` od 9:19): 429 ~155/h (~11 %) vs. 280–306 (~20–34 %), úspešných Bet365 requestov ~2×.
+- **10. 11. 2026: vetva `fix/b365-429-medzera`** – rozbor 429: od reštartu 9. 11. 23:20 do 7:40 2 324× 429 (~270/h, aj v noci keď
+  Miroslavov Chrome/Codex nebežal) pri využití len 14–25 z 60 req/min -> príčina pravdepodobne vlastné tempo: medzera 1,25 s sa
+  rátala od ZAČIATKU requestu, veľké ligy (8–15 MB) sa sťahujú sekundy, ďalší request išiel hneď po konci predchádzajúceho.
+  Oprava: `RateLimiter.done` – medzera od KONCA (`BET365_GAP_FROM_END=1`, návrat 0). Meranie: log „Bet365 PulseScore za 10 min:
+  N requestov, X× 429 (Y %), priemer s/request; podľa druhu“ + state `b365_budget.pulsescore_10min`. Porovnať 429/h pred a po.
+- **10. 11. 2026: test 429** – vetva `fix/b365-429-medzera` (medzera od konca requestu) 1 h na serveri: 306× 429/h vs. 280 na main,
+  ~34 % requestov Bet365, vek Bet365 bez zlepšenia -> NEpomohlo, `BET365_GAP_FROM_END` predvolene 0 (meranie 429 ostáva).
+  Vetva `test/krypto-60s` (= tá vetva + fix/duplicitne-tipy-2): krypto stávkovky mimo PULSESCORE_BOOKS vlastným tempom
+  `CRYPTO_INTERVAL_SEC=60` (predtým 2 s spolu s Pinnacle/Orbit/Stake). Hypotéza: celkové zaťaženie kľúča (prvé 429 o 17:39
+  hneď po zapnutí krypto zberu). Porovnať 429/h.

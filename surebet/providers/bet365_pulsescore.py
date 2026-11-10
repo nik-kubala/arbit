@@ -94,8 +94,29 @@ def _price(p: dict) -> float | None:
     return v if v > 1 else None
 
 
+def _kind(path: str) -> str:
+    """Druh requestu na štatistiku (bez ID): /events, /soccer/leagues, /events/{fi}…"""
+    import re as _re
+    return _re.sub(r"\d+", "{id}", path.split("?")[0])
+
+
+def stats_429(window: float = 600) -> dict:
+    """Bet365 PulseScore za posledných `window` s: requesty, 429, priemerné trvanie – spolu aj podľa druhu."""
+    now = time.time()
+    rows = [c for c in list(_Base.calls) if now - c[0] <= window]
+    out = {"requests": len(rows), "n429": sum(1 for c in rows if c[2] == 429),
+           "avg_sec": round(sum(c[3] for c in rows) / len(rows), 2) if rows else 0, "by_kind": {}}
+    for c in rows:
+        k = out["by_kind"].setdefault(c[1], {"requests": 0, "n429": 0})
+        k["requests"] += 1
+        k["n429"] += c[2] == 429
+    out["pct429"] = round(100 * out["n429"] / out["requests"], 1) if out["requests"] else 0
+    return out
+
+
 class _Base:
     n429 = 0                               # počet odpovedí 429 (limit) – diagnostika v logu
+    calls: list = []                       # (čas, druh, status, trvanie s) – posledné requesty na diagnostiku 429
 
     def __init__(self, api_key: str):
         self.session = requests.Session()
@@ -108,6 +129,7 @@ class _Base:
             with RateLimiter.exclusive("bet365"):   # 9. 11.: requesty sa neprekrývajú (súbežné = 429)
                 RateLimiter.wait("bet365", max(1.05 / config.PULSESCORE_RPS,     # max 1 request/s na stávkovku
                                                getattr(config, "BET365_MIN_GAP_SEC", 0)))
+                t0 = time.time()
                 try:
                     r = self.session.get(BASE + path, params=params, timeout=120)
                     if r.status_code == 200:
@@ -115,6 +137,13 @@ class _Base:
                 except requests.RequestException as e:
                     log.warning("Bet365 %s: %s", path, e)
                     return None
+                finally:
+                    if config.BET365_GAP_FROM_END:
+                        RateLimiter.done("bet365")   # medzera sa ráta od KONCA requestu
+                _Base.calls.append((time.time(), _kind(path), getattr(locals().get("r"), "status_code", 0),
+                                    time.time() - t0))
+                if len(_Base.calls) > 4000:
+                    del _Base.calls[:2000]
             if r.status_code == 429:      # limit – počkaj a skús znova
                 _Base.n429 += 1
                 RateLimiter.backoff("bet365", 2.0 * (attempt + 1))
