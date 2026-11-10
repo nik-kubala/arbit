@@ -153,3 +153,16 @@ console.log('OK Bet365 životnosť: obnova relácie, čerstvý plán, počty zac
   atab={id:22,url:'https://www.365365104.com/#/HO/',status:'complete'};an+=20;ap.at=an;await ar.tick();assert.equal(ar.s.active,true,'po zatvorení karty prevezme novú kartu Bet365');assert.equal(ar.s.tabId,22);
   console.log('OK Bet365 automatický štart: sám sa spustí a prevezme novú kartu, po ručnom Stop nie.');
 }
+
+// Prebudená karta: automat pripojí chrome.debugger a zapne emuláciu zobrazenej stránky (detaily aj v minimalizovanom okne).
+{
+  let kn=9000;const ktab={id:31,url:'https://www.365365104.com/#/HO/',status:'complete'};const cmds=[];let attached=0;
+  const kp={at:kn,bet365:{enabled:true,version:2,targets:[{...t,start:kn+3600}]}};
+  const kapi={storage:{local:{get:async()=>({collect:true})},session:{get:async()=>({}),set:async()=>{}}},windows:{create:async()=>{throw Error('nie')}},
+    tabs:{get:async()=>({...ktab}),query:async()=>[{...ktab}],update:async(id,{url})=>{ktab.url=url;},reload:async()=>{}},
+    debugger:{attach:async()=>{attached++;},sendCommand:async(_,m,p)=>{cmds.push(m+(p&&p.enabled?':on':''));},onDetach:{addListener:()=>{}}}};
+  const kr=new Runner(kapi,()=>kp,()=>kn);await kr.restore();await kr.tick();
+  assert.equal(kr.s.active,true);assert.equal(attached,1);assert.ok(cmds.includes('Emulation.setFocusEmulationEnabled:on'));
+  await kr.navigate();assert.equal(attached,1,'pripája sa raz na kartu');
+  console.log('OK Bet365 prebudená karta: emulácia zobrazenej stránky cez debugger, jedno pripojenie.');
+}

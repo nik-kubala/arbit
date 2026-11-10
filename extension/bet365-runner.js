@@ -128,6 +128,21 @@
       this.s.target=due[0];this.s.phase=this.s.target.markets.some(k=>!k.startsWith('ah_'))?'main':'asian';
       await this.navigate();
     }
+    // 10. 11. (používateľ: detaily majú ísť aj v minimalizovanom okne): karta automatu sa cez chrome.debugger správa ako
+    // zobrazená a aktívna (rovnaké ako „Emulate a focused page“ v DevTools). Len vykresľovanie vo vlastnom Chrome –
+    // žiadne požiadavky navyše, žiadne obchádzanie overenia/blokácie Bet365 (tie automat ďalej zastavia).
+    async keepAwake(){
+      const d=this.api.debugger,id=this.s.tabId;
+      if(!d||!Number.isInteger(id)||this.awake===id)return;
+      try{
+        await d.attach({tabId:id},'1.3').catch(e=>{if(!/already attached/i.test(String(e&&e.message)))throw e;});
+        await d.sendCommand({tabId:id},'Emulation.setFocusEmulationEnabled',{enabled:true});
+        await d.sendCommand({tabId:id},'Page.enable',{}).catch(()=>{});
+        await d.sendCommand({tabId:id},'Page.setWebLifecycleState',{state:'active'}).catch(()=>{});
+        this.awake=id;
+        if(!this.awakeHook&&d.onDetach){this.awakeHook=true;d.onDetach.addListener(src=>{if(src&&src.tabId===this.awake)this.awake=null;});}
+      }catch(_){this.awake=null;}
+    }
     async navigate(){
       this.s.generation++;this.s.entered=this.now();this.s.retried=false;this.s.planWait=0;this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;this.s.unavailable=false;this.s.hidden=false;this.s.reason='Načítavam '+this.s.phase;
       const url=this.s.phase==='list'?listRoute(this.s.target.list,this.listPeriod()):route(this.s.target,this.s.phase);this.s.listRows=0;
@@ -137,6 +152,7 @@
       }
       if(this.s.tabId==null){this.s.waitReload=false;const w=await this.api.windows.create({url,focused:false,type:'normal',width:1000,height:850});this.s.tabId=w.tabs[0].id;}
       else {this.s.waitReload=true;await this.api.tabs.update(this.s.tabId,{url});}
+      await this.keepAwake();
       this.s.url=url;await this.save();
     }
     async page(msg,sender){
