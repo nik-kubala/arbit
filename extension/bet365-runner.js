@@ -70,6 +70,14 @@
       await this.save();return this.status();
     }
     async stop(reason='Zastavené používateľom'){this.s.active=false;this.s.reason=reason;await this.save();return this.status();}
+    // 10. 11.: zatvorená karta automatu -> prevziať inú otvorenú kartu Bet365 (používateľ ju otvoril sám), nie STOP.
+    async adopt(){
+      let ts=[];try{ts=await this.api.tabs.query({url:['https://www.365365104.com/*','https://365365104.com/*','https://www.bet365.com/*','https://bet365.com/*']});}catch(_){}
+      const t=(ts||[]).find(x=>Number.isInteger(x.id)&&x.id!==this.s.tabId);
+      if(!t)return false;
+      this.s.tabId=t.id;this.s.url=t.url;this.s.target=null;this.s.hidden=false;this.s.reason='Pôvodná karta zatvorená; pokračujem v inej karte Bet365';
+      await this.save();return true;
+    }
     async useTab(tabId){
       const tab=await this.api.tabs.get(tabId);
       if(!/^https:\/\/(?:www\.)?(?:365365104\.com|bet365\.com)\//.test(tab.url||''))throw Error('Vyber otvorenú kartu Bet365');
@@ -160,7 +168,7 @@
           this.s.target=null;this.s.retried=false;this.s.waitReload=false;return await this.next();
         }
         if(!this.s.target)return await this.next();
-        let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){return await this.stop('Karta bola zatvorená');}
+        let tab;try{tab=await this.api.tabs.get(this.s.tabId);}catch(_){if(await this.adopt())return await this.next();return await this.stop('Karta bola zatvorená');}
         if(tab.status==='loading'){if(this.now()-this.s.entered>=30)return await this.pause('Načítanie stránky prekročilo 30 s');return;}
         if(!this.same(tab.url)){if(this.now()-this.s.entered<5)return;return await this.stop('Karta bola ručne zmenená; automat sa zastavil');}
         if(this.s.waitReload){this.s.waitReload=false;this.s.entered=this.now();this.s.readyAt=0;this.s.matched=false;this.s.observed=false;this.s.mismatch=false;await this.api.tabs.reload(this.s.tabId);await this.save();return;}
