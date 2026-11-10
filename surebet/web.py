@@ -462,6 +462,25 @@ def create_app() -> Flask:
         from pathlib import Path
         return Response((Path(__file__).parent / "site" / "four_twenties.html").read_text(encoding="utf-8"), mimetype="text/html")
 
+    @app.get("/kontrola")
+    def regression_page():
+        from .regression import PAGE
+        return Response(PAGE, mimetype="text/html")
+
+    @app.get("/api/regression")
+    def regression_report():
+        from .regression import report
+        return jsonify(report())
+
+    @app.post("/api/regression/baseline")
+    def regression_baseline():
+        from .regression import set_baseline
+        c = str((request.get_json(silent=True) or {}).get("commit", ""))[:12]
+        if not c.isalnum():
+            return jsonify(ok=False, error="Zlá verzia"), 400
+        set_baseline(c)
+        return jsonify(ok=True)
+
     @app.get("/scrapers")
     def scrapers_page():
         from .scraper_page import PAGE
@@ -1057,7 +1076,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 .tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
 </style></head><body>
 <header><div class="bar"><h1>💰 Surebet</h1><span id="svc" class="pill">…</span>
-<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
+<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <a class="btn" href="/kontrola" style="text-decoration:none">📈 Verzie</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
 <main id="main"></main><div id="toast"></div>
 <script>
 const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];
@@ -1216,6 +1235,19 @@ def main():
     host = env.get("WEB_HOST", "0.0.0.0")
     port = int(env.get("WEB_PORT", "8090"))
     app = create_app()
+
+    def _regression_loop():
+        from . import regression
+        while True:
+            try:
+                _, out = _run(["journalctl", "-u", SERVICE, "-n", "800", "--no-pager", "-o", "short-iso"])
+                errs = sum(1 for l in out.splitlines() if " ERROR " in l or "Traceback" in l)
+                regression.record(errs)
+            except Exception:  # noqa: BLE001 – sledovanie nesmie zhodiť panel
+                log.exception("Kontrola verzií zlyhala")
+            time.sleep(60)
+    import threading
+    threading.Thread(target=_regression_loop, daemon=True).start()
     try:
         from waitress import serve
         log.info("Panel beží na http://%s:%d", host, port)
