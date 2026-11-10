@@ -324,3 +324,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   rátala od ZAČIATKU requestu, veľké ligy (8–15 MB) sa sťahujú sekundy, ďalší request išiel hneď po konci predchádzajúceho.
   Oprava: `RateLimiter.done` – medzera od KONCA (`BET365_GAP_FROM_END=1`, návrat 0). Meranie: log „Bet365 PulseScore za 10 min:
   N requestov, X× 429 (Y %), priemer s/request; podľa druhu“ + state `b365_budget.pulsescore_10min`. Porovnať 429/h pred a po.
+- **10. 11. 2026: test 429** – vetva `fix/b365-429-medzera` (medzera od konca requestu) 1 h na serveri: 306× 429/h vs. 280 na main,
+  ~34 % requestov Bet365, vek Bet365 bez zlepšenia -> NEpomohlo, `BET365_GAP_FROM_END` predvolene 0 (meranie 429 ostáva).
+  Vetva `test/krypto-60s` (= tá vetva + fix/duplicitne-tipy-2): krypto stávkovky mimo PULSESCORE_BOOKS vlastným tempom
+  `CRYPTO_INTERVAL_SEC=60` (predtým 2 s spolu s Pinnacle/Orbit/Stake). Hypotéza: celkové zaťaženie kľúča (prvé 429 o 17:39
+  hneď po zapnutí krypto zberu). Porovnať 429/h.

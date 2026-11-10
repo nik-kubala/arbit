@@ -959,6 +959,19 @@ def run():
         assert len(s18.msgs) == 1, len(s18.msgs)
     finally:
         _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS = _o18
+    # Krypto stávkovky vlastným tempom (60 s), Pinnacle/Stake z PULSESCORE_BOOKS ostávajú na svojom intervale
+    from . import main as _m20, config as _c20
+    _o20 = (_c20.PROVIDERS, _c20.PULSESCORE_KEY, _c20.PULSESCORE_BOOKS, _c20.CRYPTO_BOOKS, _c20.CRYPTO_INTERVAL_SEC,
+            _c20.PULSESCORE_BOOKS_INTERVAL_SEC, _c20.HYBRID_ENABLED, _c20.BET365_CHROME_HYBRID)
+    _c20.PROVIDERS, _c20.PULSESCORE_KEY, _c20.PULSESCORE_BOOKS = [], "k", ["ps3838", "stake"]
+    _c20.CRYPTO_BOOKS, _c20.CRYPTO_INTERVAL_SEC, _c20.PULSESCORE_BOOKS_INTERVAL_SEC = ["stake", "melbet"], 60, 2
+    _c20.HYBRID_ENABLED = _c20.BET365_CHROME_HYBRID = False
+    try:
+        pv = {p.name: p.interval for p in _m20.build_providers(False)}
+    finally:
+        (_c20.PROVIDERS, _c20.PULSESCORE_KEY, _c20.PULSESCORE_BOOKS, _c20.CRYPTO_BOOKS, _c20.CRYPTO_INTERVAL_SEC,
+         _c20.PULSESCORE_BOOKS_INTERVAL_SEC, _c20.HYBRID_ENABLED, _c20.BET365_CHROME_HYBRID) = _o20
+    assert pv.get("Melbet") == 60 and pv.get("Stake") == 2 and pv.get("Pinnacle (PS3838)") == 2, pv
     print("Všetky testy prešli ✅")
 
 
