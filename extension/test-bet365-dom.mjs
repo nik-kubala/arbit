@@ -242,20 +242,28 @@ console.log('OK Bet365 tik pozadia: zachytenie funguje aj pri pozastavenom inter
 {
   // Tenisový zoznam okruhu: adresa -> T<číslo>; čítanie podľa štruktúry overené naživo 10. 11. 2026 (ITF muži: 175 riadkov).
   const {listId,readList}=sandbox.module.exports;
-  const T='https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/Q1/F%5E24/';
-  assert.equal(listId(T),'T101');assert.equal(listId(T.replace('G83','G84')),null);assert.equal(listId(T.replace('B13','B1')),null);
+  const T='https://www.365365104.com/#/AC/B13/C1/D1002/E21183510/F1/G83/';
+  assert.equal(listId(T),'T21183510');assert.equal(listId(T.replace('G83','G84')),null);assert.equal(listId(T.replace('B13','B1')),null);
+  assert.equal(listId('https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/Q1/F%5E24/'),null,'prehľad okruhu ukazoval stále prvý turnaj – nepoužíva sa');
   // malý strom: skupina s hlavičkou (turnaj, 1, 2) a dvoma riadkami; jeden LIVE bez času
   const mkEl=(cls,txt,kids=[])=>{const e={cls,textContent:txt||kids.map(k=>k.textContent).join(''),children:kids,parentElement:null,
     querySelectorAll(sel){const out=[];const want=sel==='*'?null:sel.split(',').map(x=>x.trim().replace(/^\./,''));(function walk(n){for(const k of n.children){if(!want||want.includes(k.cls))out.push(k);walk(k);}})(e);return out;},
     querySelector(sel){if(/aria-disabled/.test(sel))return null;return e.querySelectorAll(sel)[0]||null;}};for(const k of kids)k.parentElement=e;return e;};
   const rw=(time,a,b,p1,p2)=>mkEl('row','',[mkEl('fx','',[...(time?[mkEl('ycl-324e57',time)]:[]),mkEl('ycl-e1bd80',a),mkEl('ycl-e1bd80',b)]),mkEl('c','',[mkEl('rgl-4a5de5',p1)]),mkEl('c','',[mkEl('rgl-4a5de5',p2)])]);
-  const grp=mkEl('rrc-b9d','',[mkEl('hd','',[mkEl('nm','M15 Kuala Lumpur - 1. kolo'),mkEl('l','1'),mkEl('l','2')]),mkEl('bd','',[rw('02:00','Yua Taka','Grigoriy Lomakin','1.61','2.20'),rw('','Live A','Live B','1.50','2.40'),rw('03:30','A One','B Two','1.01','15.00')])]);
-  const root=mkEl('main','',[mkEl('wrap','',[grp])]);
+  const grp=mkEl('rrc-b9d','',[mkEl('hd','',[mkEl('nm','Str 11 nov - 1. kolo'),mkEl('l','1'),mkEl('l','2')]),mkEl('bd','',[rw('02:00','Yua Taka','Grigoriy Lomakin','1.61','2.20'),rw('','Live A','Live B','1.50','2.40'),rw('03:30','A One','B Two','1.01','15.00')])]);
+  const root=mkEl('main','',[mkEl('header','M15 Kuala Lumpur'),mkEl('wrap','',[grp])]);
   const tdoc={querySelector:s=>s==='[role="main"]'?root:null,visibilityState:'hidden',defaultView:{navigator:{onLine:true}}};
   const L=readList(tdoc,T,5000,new Map());
-  assert.equal(L.sport,'tennis');assert.equal(L.list,'T101');assert.equal(L.rows.length,2,'LIVE riadok bez času sa vynechá');
-  assert.equal(JSON.stringify(L.rows[0]),JSON.stringify({g:0,league:'M15 Kuala Lumpur - 1. kolo',home:'Yua Taka',away:'Grigoriy Lomakin',date_label:'',time_label:'02:00',outcomes:{home:1.61,away:2.2},observed_at:5000}));
-  console.log('OK Bet365 tenis: zoznam okruhu – víťaz zápasu, liga z hlavičky, LIVE vynechaný.');
+  assert.equal(L.sport,'tennis');assert.equal(L.list,'T21183510');assert.equal(L.rows.length,2,'LIVE riadok bez času sa vynechá');
+  assert.equal(JSON.stringify(L.rows[0]),JSON.stringify({g:0,league:'M15 Kuala Lumpur',home:'Yua Taka',away:'Grigoriy Lomakin',date_label:'Str 11 nov',time_label:'02:00',outcomes:{home:1.61,away:2.2},observed_at:5000}));
+  // dva dni v jednom bloku (M15 Antalya naživo): druhý deň musí dostať svoj dátum
+  const hd=(t)=>mkEl('hd','',[mkEl('nm',t),mkEl('l','1'),mkEl('l','2')]);
+  const blk=mkEl('blk','',[hd('Str 11 nov - 1. kolo'),rw('07:30','Alessio Basile','Jannik Maute','2.00','1.72'),hd('Štv 12 nov - 2. kolo'),rw('08:00','Ali Yazdani','Jonas Gundacker','1.57','2.25')]);
+  const root2=mkEl('main','',[mkEl('header','M15 Antalya'),mkEl('wrap','',[blk])]);
+  let n=0;(function num(e){e._n=n++;e.compareDocumentPosition=o=>o._n>e._n?4:2;for(const k of e.children)num(k);})(root2);
+  const L2=readList({...tdoc,querySelector:s=>s==='[role="main"]'?root2:null},T,5000,new Map());
+  assert.equal(JSON.stringify(L2.rows.map(r=>[r.league,r.date_label,r.time_label,r.home])),JSON.stringify([['M15 Antalya','Str 11 nov','07:30','Alessio Basile'],['M15 Antalya','Štv 12 nov','08:00','Ali Yazdani']]));
+  console.log('OK Bet365 tenis: stránka turnaja – víťaz zápasu, turnaj z hlavičky, dátum zo skupiny, dva dni v jednom bloku, LIVE vynechaný.');
 }
 
 // Starý zoznam po prepnutí adresy: rovnaké riadky pod iným ID zoznamu sa nečítajú.

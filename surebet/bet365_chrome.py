@@ -159,9 +159,10 @@ def list_parts(url):
     m = re.fullmatch(r"/AC/B1/C1/D1002/E(\d{1,12})/G40/", frag)
     if m:
         return "E" + m.group(1), ""
-    # tenis: prehľad okruhu (ATP, WTA, Challenger, ITF…) „Vyhrá zápas“ na najbližších 24 h – 10. 11. 2026
-    m = re.fullmatch(r"/AC/B13/C1/D1002/G83/J(\d{1,4})/(?:I\d{1,3}/)?Q1/F\^(\d{1,5})/", frag)
-    return ("T" + m.group(1), m.group(2)) if m else None
+    # tenis: stránka jedného turnaja (M15 Antalya…), víťaz zápasu. Prehľad okruhu „Next 24 Hours“ (J101…) sa nepoužíva:
+    # 10. 11. 2026 ukazoval pre každý okruh len prvý turnaj ATP (aj po kliknutí na inú záložku).
+    m = re.fullmatch(r"/AC/B13/C1/D1002/E(\d{1,12})/F1/G83/", frag)
+    return ("T" + m.group(1), "") if m else None
 
 
 def list_id(url):
@@ -171,7 +172,7 @@ def list_id(url):
 
 def list_fragment(lid, period=""):
     if lid[0] == "T":
-        return f"/AC/B13/C1/D1002/G83/J{lid[1:]}/Q1/F^{period or 24}/"
+        return f"/AC/B13/C1/D1002/E{lid[1:]}/F1/G83/"
     return f"/AC/B1/C1/D1002/E{lid[1:]}/G40/" if lid[0] == "E" else f"/AC/B1/C1/D1002/G40/J{lid[1:]}/Q1/F^{period or 2002}/"
 
 
@@ -208,6 +209,25 @@ def validate_list(data, url, now):
                         time_label=label.strip(), outcomes={k: float(prices[k]) for k in sides},
                         observed_at=min(ts, now)))
     return dict(schema="bet365-list-v1", sport="tennis" if lid[0] == "T" else "soccer", list=lid, rows=out)
+
+
+def tennis_comps(events, now, limit=12, hours=24):
+    """Zoznamy T<číslo turnaja> pre automat: turnaje s tenisovým zápasom Bet365 do `hours` hodín, najbližšie prvé.
+    Číslo turnaja je v odkaze na zápas z PulseScore (#/AC/B13/C<turnaj>/D8/E<zápas>/…)."""
+    first = {}
+    for ev in events:
+        if ev.sport != "tennis" or getattr(ev, "live", False):
+            continue
+        start = ev.start.timestamp()
+        if not now < start <= now + hours * 3600:
+            continue
+        for outs in ev.markets.values():
+            for quotes in outs.values():
+                for q in quotes:
+                    tr = tennis_route(q.link) if q.bookmaker == "Bet365" and q.link else None
+                    if tr and tr[0] != "1":
+                        first[tr[0]] = min(start, first.get(tr[0], start))
+    return ["T" + c for c, _ in sorted(first.items(), key=lambda x: (x[1], x[0]))[:max(0, int(limit))]]
 
 
 def list_starts(rows, captured):

@@ -16,7 +16,7 @@ from .models import Event, Quote
 from .providers import extension as ext
 
 TZ = ZoneInfo('Europe/Bratislava')
-T101 = 'https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/Q1/F%5E24/'
+T101 = 'https://www.365365104.com/#/AC/B13/C1/D1002/E21183510/F1/G83/'      # stránka turnaja (M15 Antalya)
 NOW = datetime(2026, 11, 10, 21, 15, tzinfo=TZ).timestamp()
 
 
@@ -25,14 +25,15 @@ def row(home, away, label, prices, g=8, league='M15 Kuala Lumpur - 1. kolo', see
                 outcomes=dict(home=prices[0], away=prices[1]), observed_at=seen)
 
 
-def data(rows, lid='T101'):
+def data(rows, lid='T21183510'):
     return dict(schema='bet365-list-v1', sport='tennis', list=lid, rows=rows)
 
 
 class TennisListTests(unittest.TestCase):
     def test_addresses(self):
-        self.assertEqual(bc.list_parts(T101), ('T101', '24'))
-        self.assertEqual(bc.list_fragment('T101', '24'), '/AC/B13/C1/D1002/G83/J101/Q1/F^24/')
+        self.assertEqual(bc.list_parts(T101), ('T21183510', ''))
+        self.assertEqual(bc.list_fragment('T21183510'), '/AC/B13/C1/D1002/E21183510/F1/G83/')
+        self.assertIsNone(bc.list_id('https://www.365365104.com/#/AC/B13/C1/D1002/G83/J101/Q1/F%5E24/'), 'prehľad okruhu sa nepoužíva')
         self.assertEqual(ext.book_of(T101), 'bet365')
         self.assertIsNone(bc.route_id(T101))
         self.assertIsNone(bc.tennis_route(T101), 'zoznam nie je detail zápasu')
@@ -85,6 +86,20 @@ class TennisListTests(unittest.TestCase):
     def test_plan_passes_tennis_lists(self):
         p = plan([], NOW, True, lists=['J99', 'T101', 'T12', 'X1', 'T1/../2'])
         self.assertEqual(p['lists'], ['J99', 'T101', 'T12'])
+
+    def test_tennis_comps_from_pulsescore_links(self):
+        """Turnaje pre automat: z odkazov PulseScore, najbližší zápas prvý, bez live a bez zápasov mimo 24 h."""
+        now = time.time()
+        def ev(i, comp, hours, sport='tennis', live=False):
+            e = Event(f'e{i}', sport, 'ITF', f'A{i}', f'B{i}', datetime.fromtimestamp(now + hours * 3600, TZ))
+            e.live = live
+            e.add_quote('h2h', 'home', Quote('Bet365', 1.5, f'https://www.365365104.com/#/AC/B13/C{comp}/D8/E{1000 + i}/F8/I0/', None))
+            return e
+        evs = [ev(1, 300, 9), ev(2, 100, 5), ev(3, 100, 2), ev(4, 200, 3), ev(5, 400, 30), ev(6, 500, 1, live=True),
+               ev(7, 600, 1, sport='soccer')]
+        self.assertEqual(bc.tennis_comps(evs, now, 12), ['T100', 'T200', 'T300'])
+        self.assertEqual(bc.tennis_comps(evs, now, 2), ['T100', 'T200'])
+        self.assertEqual(bc.tennis_comps(evs, now, 0), [])
 
 
 if __name__ == '__main__':

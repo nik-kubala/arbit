@@ -296,9 +296,10 @@ BET365_CHROME_HYBRID = os.getenv("BET365_CHROME_HYBRID", "0") == "1"
 # J13 zvyšok sveta, J12 Amerika), E<číslo> = stránka jednej ligy (číslo z adresy .../D1002/E114288831/G40/).
 # Prázdne = zoznamy vypnuté. Platí len pri BET365_CHROME_HYBRID=1.
 BET365_CHROME_LISTS = [x.strip() for x in os.getenv("BET365_CHROME_LISTS", "J99,J1,J3,J8,J15,J5,J17,J13,J12").split(",") if x.strip()]
-# Tenis (10. 11. 2026): prehľady okruhov „Vyhrá zápas“ na 24 h – T101 ITF muži, T102 ITF ženy, T12 Challenger, T10 ATP,
-# T11 WTA, T20 WTA Finals, T15 UTR. Skutočné kurzy Bet365 namiesto oneskorených z PulseScore. Prázdne = vypnuté.
-BET365_TENNIS_LISTS = [x.strip() for x in os.getenv("BET365_TENNIS_LISTS", "T101,T102,T12,T10,T11,T20,T15").split(",") if x.strip()]
+# Tenis (10. 11. 2026): skutočné kurzy Bet365 zo stránok turnajov namiesto oneskorených z PulseScore.
+# Koľko tenisových turnajov (stránka turnaja na Bet365, víťaz zápasu) číta automat v Chrome; 0 = vypnuté. Turnaje sa berú
+# z odkazov PulseScore, najbližšie zápasy prvé.
+BET365_TENNIS_COMPS = int(os.getenv("BET365_TENNIS_COMPS", "16"))
 BET365_LIST_PERIOD = int(float(os.getenv("BET365_LIST_PERIOD", "2002")))     # kód obdobia v adrese prehľadu (F^2002)
 BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # ako často ten istý zoznam znova
 BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
