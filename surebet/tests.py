@@ -1115,58 +1115,104 @@ def run():
         _t250 = _tc.render(_pa, 250)
         assert abs(sum(_stk(_t250)) - 250) < 1e-6 and "Vklad spolu: 250.00" in _t250, _t250
         # tlačidlá: predvolené + označená aktuálna suma
-        _mk = _tc.markup(-100)
+        _mk = _tc.markup(100)
         assert [b["callback_data"] for b in _mk["inline_keyboard"][0]] == ["amt:50", "amt:100", "amt:200", "amt:500"]
         assert _mk["inline_keyboard"][1][0]["callback_data"] == "ask" and "✅ 100" in _mk["inline_keyboard"][0][1]["text"]
-        _tc.register(-100, 77, _pa, "1", _sb29.event.start.timestamp())
-        _tc.register(-100, 78, _pa, "1", _sb29.event.start.timestamp())
-        _tc.register(-100, 79, _pa, "1", _sb29.event.start.timestamp())
-        _tc._TIPS["-100:79"]["at"] -= 10 * 3600                              # starý tip (nad 6 h) sa neprepočítava
-        _tc.register(-100, True, _pa)                                        # bool nie je ID správy -> ignorovať
-        assert _tc._tip(-100, 1) is None
+        _tc.register(100, 77, _pa, "1", _sb29.event.start.timestamp())
+        _tc.register(100, 78, _pa, "1", _sb29.event.start.timestamp())
+        _tc.register(100, 79, _pa, "1", _sb29.event.start.timestamp())
+        _tc._TIPS["100:79"]["at"] -= 10 * 3600                              # starý tip (nad 6 h) sa neprepočítava
+        _tc.register(100, True, _pa)                                        # bool nie je ID správy -> ignorovať
+        assert _tc._tip(100, 1) is None
         def _cbk(data, mid=77):
             return {"update_id": 1, "callback_query": {"id": "q", "data": data, "from": {"id": 5},
-                                                       "message": {"message_id": mid, "chat": {"id": -100}}}}
+                                                       "message": {"message_id": mid, "chat": {"id": 100}}}}
         # tlačidlo 200 -> správa 77 prepísaná, ostatné čerstvé tiež, starý nie; suma uložená pre chat
         _tc.handle_update("1:TOK", _cbk("amt:200"), background=False)
         _ed = {c[1]["message_id"]: c[1] for c in _calls29 if c[0] == "editMessageText"}
-        assert _tc.chat_amount(-100) == 200 and set(_ed) == {77, 78}, set(_ed)
+        assert _tc.chat_amount(100) == 200 and set(_ed) == {77, 78}, set(_ed)
         assert "Vklad spolu: 200.00" in _ed[77]["text"] and "✅ 200" in _ed[77]["reply_markup"]["inline_keyboard"][0][2]["text"]
         # „✍️ Vklad“ -> výzva s poľom na zadanie
         _calls29.clear(); _tc.handle_update("1:TOK", _cbk("ask"))
         _pr = [c for c in _calls29 if c[0] == "sendMessage"][0][1]
         assert _pr["text"].startswith("✍️ Napíš sumu") and _pr["reply_markup"]["force_reply"] is True and _pr["reply_to_message_id"] == 77
         # odpoveď so sumou -> prepis + upratanie výzvy aj odpovede; neplatná suma nič nezmení
-        _rep = lambda txt: {"update_id": 2, "message": {"message_id": 91, "text": txt, "chat": {"id": -100}, "from": {"id": 5},
+        _rep = lambda txt: {"update_id": 2, "message": {"message_id": 91, "text": txt, "chat": {"id": 100}, "from": {"id": 5},
                             "reply_to_message": {"message_id": 90, "text": _pr["text"], "from": {"is_bot": True},
                                                  "reply_to_message": {"message_id": 77}}}}
         _calls29.clear(); _tc.handle_update("1:TOK", _rep("abc"), background=False)
-        assert _tc.chat_amount(-100) == 200 and "Neplatná" in _calls29[-1][1]["text"]
+        assert _tc.chat_amount(100) == 200 and "Neplatná" in _calls29[-1][1]["text"]
         _calls29.clear(); _tc.handle_update("1:TOK", _rep("350"), background=False)
-        assert _tc.chat_amount(-100) == 350
+        assert _tc.chat_amount(100) == 350
         _e2 = {c[1]["message_id"]: c[1] for c in _calls29 if c[0] == "editMessageText"}
         assert "Vklad spolu: 350.00" in _e2[77]["text"] and sum(1 for c in _calls29 if c[0] == "deleteMessage") == 2
         # príkaz /vklad v známom chate; v cudzom chate sa nenastavuje
         _calls29.clear()
-        _tc.handle_update("1:TOK", {"update_id": 3, "message": {"message_id": 5, "text": "/vklad 120", "chat": {"id": -100}, "from": {"id": 5}}}, background=False)
-        assert _tc.chat_amount(-100) == 120
+        _tc.handle_update("1:TOK", {"update_id": 3, "message": {"message_id": 5, "text": "/vklad 120", "chat": {"id": 100}, "from": {"id": 5}}}, background=False)
+        assert _tc.chat_amount(100) == 120
         _tc.handle_update("1:TOK", {"update_id": 4, "message": {"message_id": 6, "text": "/vklad 80", "chat": {"id": 555}, "from": {"id": 9}}}, background=False)
         assert _tc.chat_amount(555) is None and "nastavuje v chate" in _calls29[-1][1]["text"]
         # tlačidlo na tip, ktorý bot nepozná
         _calls29.clear(); _tc.handle_update("1:TOK", _cbk("amt:50", mid=1))
-        assert _calls29[-1][1]["show_alert"] is True and _tc.chat_amount(-100) == 120
+        assert _calls29[-1][1]["show_alert"] is True and _tc.chat_amount(100) == 120
         # po reštarte sa suma aj tipy načítajú zo súborov
         _tc._AMOUNTS = _tc._TIPS = None
-        assert _tc.chat_amount(-100) == 120 and _tc._tip(-100, 77)
+        assert _tc.chat_amount(100) == 120 and _tc._tip(100, 77)
         # nový tip chodí rovno s nastavenou sumou chatu
         class _N29:
-            calc_button = True; chat_id = "-100"
+            calc_button = True; chat_id = "100"
         _tx, _pp = _m23._build_tip(_sb29, [_sb29], False, "", _N29())
         assert "Vklad spolu: 120.00" in _tx and _pp is not None
         _tx0, _ = _m23._build_tip(_sb29, [_sb29], False, "", ConsoleNotifier())
         assert "Vklad spolu: 100.00" in _tx0
     finally:
         _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29
+    # skupina: správa je spoločná – nesmie sa prepísať; suma patrí používateľovi, vklady vidí len on (okno)
+    _old29g = (_tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api)
+    _cg = []
+    try:
+        _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS = _d29 / "vg.json", _d29 / "tg.pkl", None, None
+        _tc._api = lambda token, method, **kw: _cg.append((method, kw))
+        _tc.register(-200, 11, _pa, "1", _sb29.event.start.timestamp())
+        assert not _tc.is_private(-200) and _tc.is_private(5) and _tc.chat_amount(-200) is None
+        _mg = _tc.markup(-200)["inline_keyboard"]
+        assert [b["callback_data"] for b in _mg[0]] == ["amt:50", "amt:100", "amt:200", "amt:500"]
+        assert [b["callback_data"] for b in _mg[1]] == ["mine", "ask"]
+        def _cg_cb(data, uid):
+            return {"update_id": 1, "callback_query": {"id": "q", "data": data, "from": {"id": uid, "first_name": "U%d" % uid},
+                                                       "message": {"message_id": 11, "chat": {"id": -200}}}}
+        _tc.handle_update("1:TOK", _cg_cb("amt:500", 1)); _tc.handle_update("1:TOK", _cg_cb("amt:50", 2))
+        assert _tc.user_amount(1) == 500 and _tc.user_amount(2) == 50 and _tc.chat_amount(-200) is None
+        assert not [c for c in _cg if c[0] == "editMessageText"], "správa v skupine sa nesmie prepisovať"
+        _al = [c[1] for c in _cg if c[0] == "answerCallbackQuery"]
+        assert "Vklad 500 €" in _al[0]["text"] and "Vklad 50 €" in _al[1]["text"] and all(len(a["text"]) <= 200 for a in _al), _al
+        assert all(a["show_alert"] for a in _al)
+        _cg.clear(); _tc.handle_update("1:TOK", _cg_cb("mine", 1))               # Môj vklad = moja suma, bez zmeny sumy
+        assert "Vklad 500 €" in _cg[0][1]["text"] and _tc.user_amount(1) == 500
+        _cg.clear(); _tc.handle_update("1:TOK", _cg_cb("mine", 77))              # nový používateľ bez sumy
+        assert "Najprv" in _cg[0][1]["text"]
+        _cg.clear(); _tc.handle_update("1:TOK", _cg_cb("ask", 2))                # výzva označí klikajúceho
+        _pg = [c[1] for c in _cg if c[0] == "sendMessage"][0]
+        assert _pg["entities"][0]["user"]["id"] == 2 and _pg["reply_markup"]["selective"] and "U2" in _pg["text"]
+        _rg = {"update_id": 2, "message": {"message_id": 91, "text": "250", "chat": {"id": -200}, "from": {"id": 2, "first_name": "U2"},
+                                           "reply_to_message": {"message_id": 90, "text": _pg["text"], "from": {"is_bot": True},
+                                                                "reply_to_message": {"message_id": 11}}}}
+        _cg.clear(); _tc.handle_update("1:TOK", _rg, background=False)
+        assert _tc.user_amount(2) == 250 and _tc.user_amount(1) == 500
+        assert sum(1 for c in _cg if c[0] == "deleteMessage") == 2 and not [c for c in _cg if c[0] == "editMessageText"]
+        assert "Vklad 250 €" in [c for c in _cg if c[0] == "sendMessage"][0][1]["text"]
+        # nový tip v skupine ide so štandardnou sumou (nie so sumou niektorého člena)
+        class _G29:
+            calc_button = True; chat_id = "-200"
+        assert "Vklad spolu: 100.00" in _m23._build_tip(_sb29, [_sb29], False, "", _G29())[0]
+        # /vklad v skupine nastaví sumu len volajúcemu
+        _cg.clear()
+        _tc.handle_update("1:TOK", {"update_id": 3, "message": {"message_id": 5, "text": "/vklad 120", "chat": {"id": -200}, "from": {"id": 3}}}, background=False)
+        assert _tc.user_amount(3) == 120 and _tc.user_amount(1) == 500 and not [c for c in _cg if c[0] == "editMessageText"]
+        # dlhé názvy: okno sa zmestí do 200 znakov
+        assert len(_tc.stakes_text(_pa, 99999)) <= 200
+    finally:
+        _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29g
     # tlačidlá sú pri odoslaní aj pri úprave správy (inak by pri „🔄 aktualizované“ zmizli)
     _posts29 = []
     class _R29:
