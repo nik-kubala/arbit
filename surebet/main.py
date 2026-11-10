@@ -218,6 +218,17 @@ def live_loop(providers, notifier, sent) -> None:
         time.sleep(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
 
 
+def _calc_register(notifier, res, sb, silent=False) -> None:
+    """Zapamätá kurzy tipu pre tlačidlo 🧮 Môj vklad (prepočet na sumu používateľa). Chyba nesmie zhodiť odosielanie."""
+    if silent or not getattr(notifier, "calc_button", False):
+        return
+    try:
+        from . import telegram_calc
+        telegram_calc.register(notifier.chat_id, res, sb)
+    except Exception:  # noqa: BLE001
+        log.exception("Registrácia tipu pre kalkulačku zlyhala")
+
+
 def build_notifier(live: bool = False):
     if live and config.TELEGRAM_LIVE_TOKEN:
         log.info("LIVE surebety idú samostatnému Telegram botovi")
@@ -1739,6 +1750,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         if not ok:
             log.error("Notifikácia sa NEodoslala: %s – %s", best.event.home, best.event.away)
             continue               # nezapísať ako odoslané – skúsi sa znova v ďalšom skene
+        _calc_register(notifier, res, best, silent)
         with _sent_lock:
             sent[ekey] = {"profit": best.profit_pct, "at": time.time(),
                           "first_at": prev.get("first_at", prev.get("at")) if (edit_mid and prev) else time.time(),
@@ -1836,6 +1848,12 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     notifier = build_notifier()
+    if not (args.demo or args.once or args.live_once):
+        try:
+            from . import telegram_calc
+            telegram_calc.start()
+        except Exception:  # noqa: BLE001
+            log.exception("Telegram kalkulačka vkladov sa nespustila")
     if args.live_once:
         scan_once(build_live_providers(), notifier, load_sent(), live=True)
         return

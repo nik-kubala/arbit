@@ -1093,6 +1093,70 @@ def run():
         assert _r["state"] == "error" and "pamäte" in _r["text"], _r
     finally:
         _br28.ROOT, _br28._unit_active = _old28
+    # Telegram kalkulačka vkladov: /vklad + tlačidlo „🧮 Môj vklad“ (každý používateľ svoja suma)
+    import re, tempfile as _tf29
+    from . import telegram_calc as _tc
+    from .notifier import TelegramNotifier as _TN29
+    from .models import Leg as _Leg29, Surebet as _SB29
+    assert _tc.parse_amount("/vklad 250") == 250 and _tc.parse_amount("/vklad@bot 250,5 €") == 250.5
+    assert _tc.parse_amount("/vklad 1") is None and _tc.parse_amount("/vklad abc") is None
+    assert _tc.parse_amount("/vklad 999999") is None and _tc.parse_amount("/vklad -5") is None
+    _d29 = _P25(_tf29.mkdtemp())
+    _old29 = (_tc.STAKES_FILE, _tc.TIPS_FILE, _tc._STAKES, _tc._TIPS, _tc._api)
+    _calls29 = []
+    try:
+        _tc.STAKES_FILE, _tc.TIPS_FILE, _tc._STAKES, _tc._TIPS = _d29 / "v.json", _d29 / "t.json", None, None
+        _tc._api = lambda token, method, **kw: _calls29.append((method, kw))
+        _ev29 = Event("c29", "tennis", "L", "Hráč A", "Hráč B", datetime.now(timezone.utc) + timedelta(hours=3))
+        _sb29 = find_surebets([_ev29], 100, 0, 30)
+        _ev29.add_quote("h2h", "home", Quote("TipsportCZ", 2.15)); _ev29.add_quote("h2h", "away", Quote("Bet365", 2.20))
+        _sb29 = find_surebets([_ev29], 100, 1, 30)[0]
+        _tc.register(-100, 77, _sb29)
+        _tc.register(-100, True, _sb29)                                  # bool nie je ID správy -> ignorovať
+        assert _tc._tip(-100, 77) and _tc._tip(-100, 1) is None
+        # kliknutie bez nastavenej sumy -> výzva
+        _cb = {"update_id": 1, "callback_query": {"id": "q1", "data": "calc", "from": {"id": 5},
+                                                  "message": {"message_id": 77, "chat": {"id": -100}}}}
+        _tc.handle_update("T", _cb)
+        assert "/vklad" in _calls29[-1][1]["text"] and _calls29[-1][1]["show_alert"] is True
+        # /vklad 250 -> uloží, potvrdí
+        _tc.handle_update("T", {"update_id": 2, "message": {"message_id": 9, "text": "/vklad 250", "from": {"id": 5}, "chat": {"id": 5}}})
+        assert _tc.get_amount(5) == 250 and "250" in _calls29[-1][1]["text"] and _calls29[-1][0] == "sendMessage"
+        _tc.handle_update("T", {"update_id": 3, "message": {"message_id": 10, "text": "/vklad 7000x", "from": {"id": 6}, "chat": {"id": 6}}})
+        assert _tc.get_amount(6) is None and "Neplatná" in _calls29[-1][1]["text"]
+        # kliknutie -> okno s vkladmi, súčet = suma, každý používateľ svoju
+        _tc.handle_update("T", _cb)
+        _txt = _calls29[-1][1]["text"]
+        assert "Tipsport 1 @2.15" in _txt and "Bet365 2 @2.2" in _txt and len(_txt) <= 200 and "Vklad 250 €" in _txt, _txt
+        _nums = [float(x) for x in re.findall(r": (\d+(?:\.\d+)?) €", _txt)]
+        assert abs(sum(_nums) - 250) < 1e-6, _txt
+        _tc.set_amount(6, 40)
+        _tc.handle_update("T", dict(_cb, callback_query=dict(_cb["callback_query"], **{"from": {"id": 6}})))
+        assert "Vklad 40 €" in _calls29[-1][1]["text"]
+        # neznámy tip / cudzie tlačidlo
+        _tc.handle_update("T", dict(_cb, callback_query=dict(_cb["callback_query"], message={"message_id": 1, "chat": {"id": -100}})))
+        assert "nemám v pamäti" in _calls29[-1][1]["text"]
+        # po reštarte sa suma aj tipy načítajú zo súboru
+        _tc._STAKES = _tc._TIPS = None
+        assert _tc.get_amount(5) == 250 and _tc._tip(-100, 77)
+    finally:
+        _tc.STAKES_FILE, _tc.TIPS_FILE, _tc._STAKES, _tc._TIPS, _tc._api = _old29
+    # tlačidlo je pri odoslaní aj pri úprave správy (inak by pri „🔄 aktualizované“ zmizlo)
+    _posts29 = []
+    class _R29:
+        ok = True; status_code = 200; text = ""
+        def json(self): return {"result": {"message_id": 5}}
+    import requests as _rq29
+    _orig_post = _rq29.post
+    _rq29.post = lambda url, json=None, timeout=0: (_posts29.append((url, json)) or _R29())
+    try:
+        _n29 = _TN29("TOK", "-100"); _n29.calc_button = True
+        _n29.send("a"); _n29.edit(5, "b")
+        assert all(j.get("reply_markup", {}).get("inline_keyboard") for _u, j in _posts29) and len(_posts29) == 2
+        _posts29.clear(); _n29.calc_button = False; _n29.send("a")
+        assert "reply_markup" not in _posts29[0][1]
+    finally:
+        _rq29.post = _orig_post
     print("Všetky testy prešli ✅")
 
 

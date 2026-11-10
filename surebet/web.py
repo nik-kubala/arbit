@@ -114,6 +114,7 @@ SETTINGS = {
     "CRYPTO_MIN_PROFIT": ("🪙 KRYPTO – minimálny zisk (%)", "number"),
     "CRYPTO_INTERVAL_SEC": ("🪙 KRYPTO – kolo každej krypto stávkovky raz za X s (menej záťaže PulseScore kľúča)", "number"),
     "CRYPTO_SEND": ("🪙 KRYPTO – posielať do Telegramu (1 = áno, 0 = len zber na backtest)", "number"),
+    "TELEGRAM_VKLAD": ("Telegram: tlačidlo 🧮 Môj vklad + príkaz /vklad (1 = zapnuté, 0 = vypnuté)", "number"),
     "CRYPTO_MAX_AGE_MIN": ("🪙 KRYPTO – max. vek kurzu (min, 0 = bez limitu)", "number"),
     "BET365_TENNIS_COMPS": ("Bet365 – koľko tenisových turnajov číta automat v Chrome (víťaz zápasu; 0 = vypnuté)", "int"),
     "BET365_WEB_VERIFY": ("Bet365 – overiť kurz v Chrome pred odoslaním tipu (1 = áno; futbal)", "number"),

@@ -171,6 +171,8 @@ TAP_EVERY_SEC = float(os.getenv("TAP_EVERY_SEC", "300"))
 TAP_KEEP_HOURS = float(os.getenv("TAP_KEEP_HOURS", "24"))
 # 1 = 🪙 tipy posielať do Telegramu; 0 = len zber do crypto_backtest.jsonl (backtest, 9. 11. 2026 predvolené)
 CRYPTO_SEND = os.getenv("CRYPTO_SEND", "0") == "1"
+# Telegram kalkulačka vkladov: tlačidlo „🧮 Môj vklad“ pod tipmi + príkaz /vklad <suma> (bot číta getUpdates). 0 = vypnuté
+TELEGRAM_VKLAD = os.getenv("TELEGRAM_VKLAD", "1") == "1"
 TELEGRAM_CRYPTO_TOKEN = os.getenv("TELEGRAM_CRYPTO_TOKEN", "")      # prázdne = hlavný bot
 TELEGRAM_CRYPTO_CHAT_ID = os.getenv("TELEGRAM_CRYPTO_CHAT_ID", "")  # prázdne = hlavný chat
 # V hlavnom kanáli sú krypto stávkovky len tiché (história) – nesmú zakryť ani nahradiť tipy Bet365/Tipsport

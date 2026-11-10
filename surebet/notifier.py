@@ -11,6 +11,7 @@ from .models import Surebet
 
 log = logging.getLogger(__name__)
 
+CALC_BUTTON = {"inline_keyboard": [[{"text": "🧮 Môj vklad", "callback_data": "calc"}]]}
 OUTCOME_LABELS = {"home": "Team1 Win", "away": "Team2 Win", "draw": "Draw",
                   "over": "TO", "under": "TU", "yes": "Oba dajú gól: ÁNO", "no": "Oba dajú gól: NIE"}
 
@@ -216,6 +217,8 @@ class TelegramNotifier:
     def __init__(self, token: str, chat_id: str):
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
         self.chat_id = chat_id
+        from . import config
+        self.calc_button = bool(config.TELEGRAM_VKLAD)      # tlačidlo „🧮 Môj vklad“ (aj pri úprave správy, inak zmizne)
 
     def edit(self, message_id: int, text: str) -> bool:
         """Prepíše už odoslanú správu (bez nového upozornenia na mobile)."""
@@ -232,8 +235,9 @@ class TelegramNotifier:
                         {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
             for attempt in range(3):
                 try:
+                    markup = {"reply_markup": CALC_BUTTON} if getattr(self, "calc_button", False) else {}
                     r = requests.post(url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
-                                                 **extra, **payload}, timeout=15)
+                                                 **extra, **markup, **payload}, timeout=15)
                 except requests.RequestException as ex:
                     log.error("Telegram nedostupný: %s", ex)
                     time.sleep(2)
