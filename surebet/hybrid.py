@@ -122,11 +122,12 @@ def _chrome_tipsport(ev, now):
     return result, stamp
 
 
-def apply(events, now=None, priority=None):
+def apply(events, now=None, priority=None, dry=False):
     """Upraví iba zlúčené kópie udalostí; cache providerov zostáva nezmenená.
 
     priority(ev) -> číslo: čím vyššie, tým skôr sa pre zápas pýta čerstvý Tipsport (napr. blízkosť k surebetu).
-    Bez neho sa žiadosti otáčajú len podľa poslednej žiadosti a času zápasu."""
+    Bez neho sa žiadosti otáčajú len podľa poslednej žiadosti a času zápasu.
+    dry=True (tieňový režim): len upraví udalosti a vráti počty; žiadne žiadosti Tipsportu, plán ani štatistiky."""
     global _PLAN, _STATS
     now = time.time() if now is None else now
     counts = {"pulsescore": 0, "chrome": 0, "stale_fallback": 0, "closed": 0}
@@ -194,6 +195,8 @@ def apply(events, now=None, priority=None):
                     outcomes[outcome] = kept
         ev.markets = {k: {o: qs for o, qs in outs.items() if qs} for k, outs in ev.markets.items()}
         ev.markets = {k: outs for k, outs in ev.markets.items() if outs}
+    if dry:
+        return counts
     # Len cielené žiadosti pre známe zápasy. Overovania tipov majú naďalej svoj pôvodný mechanizmus.
     from .providers import extension as ext
     _BUDGET[:] = [at for at in _BUDGET if now - at < 60]
@@ -230,6 +233,7 @@ def apply(events, now=None, priority=None):
     for key in list(_CACHE):
         if age(_CACHE[key][1], now) > max(config.HYBRID_CHROME_MAX_AGE_SEC, config.HYBRID_CHROME_FAR_MAX_AGE_SEC):
             del _CACHE[key]
+    return counts
 
 
 def plan():

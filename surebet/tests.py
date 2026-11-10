@@ -522,10 +522,13 @@ def run():
         def __init__(self): self.msgs = []
         def send(self, text): self.msgs.append(text); return 1
     _t4 = datetime.now(timezone.utc) + timedelta(hours=5)
-    lo = Event("lo", "soccer", "L", "Low FC", "Two Pct", _t4)       # 1/2.04 + 1/2.04 -> +2 %
-    lo.add_quote("h2h", "home", Quote("Bet365", 2.04)); lo.add_quote("h2h", "away", Quote("TipsportCZ", 2.04))
-    hi = Event("hi", "soccer", "L", "High FC", "Four Pct", _t4)      # 2.08 + 2.08 -> +4 %
-    hi.add_quote("h2h", "home", Quote("Bet365", 2.08)); hi.add_quote("h2h", "away", Quote("TipsportCZ", 2.08))
+    # futbal sa od 10. 11. počíta len ako 1 / X / 2 (trojcestný výsledok)
+    lo = Event("lo", "soccer", "L", "Low FC", "Two Pct", _t4)       # 3 × 1/3.05 -> +1,7 %
+    for _o, _b in (("home", "Bet365"), ("draw", "TipsportCZ"), ("away", "Bet365")):
+        lo.add_quote("h2h", _o, Quote(_b, 3.05))
+    hi = Event("hi", "soccer", "L", "High FC", "Four Pct", _t4)      # 3 × 1/3.2 -> +6,7 %
+    for _o, _b in (("home", "Bet365"), ("draw", "TipsportCZ"), ("away", "Bet365")):
+        hi.add_quote("h2h", _o, Quote(_b, 3.2))
     class _P4:
         name = "x"
         def fetch(self): return [lo, hi]
@@ -549,7 +552,8 @@ def run():
     evs = []
     for i in range(2):
         q = Event(f"q{i}", "soccer", "L", f"Tim{i}", f"Hostia{i}", _t2)
-        q.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 2.2)); q.add_quote("h2h", "away", Quote("FortunaSK", 2.2))
+        for _o, _b in (("home", "Pinnacle (PS3838)"), ("draw", "FortunaSK"), ("away", "Pinnacle (PS3838)")):
+            q.add_quote("h2h", _o, Quote(_b, 3.3))      # futbal len ako 1 / X / 2
         evs.append(q)
     class _P2:
         name = "x"
@@ -595,7 +599,8 @@ def run():
         def send(self, text): self.sent.append(text); return 99
     _te = datetime.now(timezone.utc) + timedelta(hours=2)
     eu = Event("eu", "soccer", "L", "Edit", "Fail", _te)
-    eu.add_quote("h2h", "home", Quote("Bet365", 2.2)); eu.add_quote("h2h", "away", Quote("TipsportCZ", 2.2))
+    for _o, _b in (("home", "Bet365"), ("draw", "TipsportCZ"), ("away", "Bet365")):
+        eu.add_quote("h2h", _o, Quote(_b, 3.15))         # futbal len ako 1 / X / 2, zisk ~5 % (pod WARN_ABOVE)
     _old = (_mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE, _mm.TRACKER.path if hasattr(_mm.TRACKER, "path") else None)
     _d = _P(_tf.mkdtemp())
     _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _d / "h.jsonl", _d / "s.json", _d / "st.json"
