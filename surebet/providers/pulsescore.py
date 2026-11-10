@@ -213,6 +213,10 @@ class PulseScoreTipsport:
                 if "draw" in by:
                     key = "h2h" if sport == "soccer" else "h2h_regtime"
                 elif set(by) == {"home", "away"} and sport != "soccer":
+                    if sport == "icehockey" and book in ("TipsportCZ", "TipsportSK"):
+                        # 10. 11.: Tipsport hokej bez „do rozhodnutí“ v názve = riadny čas / bez remízy, NIE s predĺžením
+                        # (Toronto 3.29 vs. Niké 1.61 s predĺžením -> falošné surebety). Len explicitné „do rozhodnutí“.
+                        continue
                     key = "h2h"        # futbal bez remízy = postup / s predĺžením, nie 1X2
                 else:
                     continue
