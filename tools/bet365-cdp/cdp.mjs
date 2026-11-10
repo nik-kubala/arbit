@@ -82,12 +82,14 @@ export class Tab {
     await this.s.send('Emulation.setFocusEmulationEnabled', {enabled: true}).catch(() => {});
     await this.s.send('Page.setWebLifecycleState', {state: 'active'}).catch(() => {});
   }
-  // Bet365 je jedna stránka s adresou za #: zmena adresy stránku nenačíta nanovo a chvíľu ukazuje starý obsah.
-  // Preto po zmene v rámci toho istého dokumentu (odpoveď bez loaderId) stránku načítame nanovo – ako doterajší automat.
+  // Bet365 je jedna stránka s adresou za #: zmena adresy samotného # stránku nenačíta nanovo a SPA ju niekedy vráti späť
+  // (10. 11. naživo: karta po navigate zostala na predošlej adrese). Preto vždy cez prázdnu stránku -> vždy čisté načítanie.
   async navigate(url) {
+    const blank = await this.s.send('Page.navigate', {url: 'about:blank'}, 15000);
+    if (blank.errorText) throw new Error(blank.errorText);
+    await new Promise(r => setTimeout(r, 150));
     const r = await this.s.send('Page.navigate', {url}, 30000);
     if (r.errorText) throw new Error(r.errorText);
-    if (!r.loaderId) await this.s.send('Page.reload', {}, 30000);
   }
   async evaluate(expression) {
     const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true}, 10000);

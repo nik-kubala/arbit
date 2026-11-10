@@ -36,5 +36,9 @@ echo
 echo "Automat beží. V okne Chrome, ktoré sa otvorilo, sa (ak treba) prihlás na Bet365 – heslo zadávaš len ty."
 echo "Program si otvorí dve vlastné okná (nechaj ich otvorené, môžu byť prekryté); ostatných kariet sa nedotýka. Zastavenie: Ctrl+C."
 echo
-caffeinate -i node main.mjs
+while true; do
+  caffeinate -i node main.mjs
+  [ $? -eq 75 ] || break      # 75 = nová verzia programu, spustiť znova
+  sleep 1
+done
 read -r -p "Program skončil – stlač Enter na zatvorenie."

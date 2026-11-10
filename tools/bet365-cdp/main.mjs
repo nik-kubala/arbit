@@ -113,6 +113,13 @@ async function session(planner) {
   return results;
 }
 
+// Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
+// spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs'].map(f => path.join(HERE, f));
+const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
+const startMtimes = mtimes();
+setInterval(() => { if (mtimes() !== startMtimes) { say('Našiel som novú verziu programu – spúšťam znova.'); process.exit(75); } }, 5000);
+
 async function main() {
   domSrc();
   const planner = new Planner(() => plan, now);
