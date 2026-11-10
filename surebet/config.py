@@ -169,6 +169,30 @@ TELEGRAM_CRYPTO_TOKEN = os.getenv("TELEGRAM_CRYPTO_TOKEN", "")      # prázdne =
 TELEGRAM_CRYPTO_CHAT_ID = os.getenv("TELEGRAM_CRYPTO_CHAT_ID", "")  # prázdne = hlavný chat
 # V hlavnom kanáli sú krypto stávkovky len tiché (história) – nesmú zakryť ani nahradiť tipy Bet365/Tipsport
 SILENT_BOOKS += [n for n in CRYPTO_NAMES if n not in SILENT_BOOKS]
+
+# REGIONÁLNE TRHY (10. 11. 2026, návrh používateľa): stávkovky trhu sa porovnávajú LEN medzi sebou, každý trh má vlastný
+# Telegram. MARKETS=uk,it… ; MARKET_<ID>_BOOKS = slugy PulseScore; MARKET_<ID>_CHAT_ID / _TOKEN / _NAME. Pozri regional.py.
+MARKET_LABELS = {"uk": "UK & Ireland", "us": "US Sportsbooks", "au": "Australia & New Zealand", "de": "Germany & Austria",
+                 "eu": "Continental Europe", "fr": "France", "it": "Italy"}
+# slugy, ktoré scanner už zbiera inými zdrojmi (nesťahujú sa znova) -> názov stávkovky v scanneri
+MARKET_EXISTING = {"bet365": "Bet365", "tipsport": "TipsportCZ", "fortuna-sk": "FortunaSK", "doxxbet-sk": "DOXXbet"}
+MARKETS = [m.lower() for m in _list("MARKETS")]
+MARKET_SEND = os.getenv("MARKET_SEND", "0") == "1"                  # 0 = len zápis do market_tips.jsonl
+MARKET_MIN_PROFIT = float(os.getenv("MARKET_MIN_PROFIT", "3.0"))    # % (nikdy menej ako SEND_MIN_PROFIT)
+MARKET_MAX_AGE_MIN = float(os.getenv("MARKET_MAX_AGE_MIN", "10"))   # starší kurz nepoužiť (0 = bez limitu)
+MARKET_INTERVAL_SEC = int(os.getenv("MARKET_INTERVAL_SEC", "120"))  # kolo každej stávkovky trhu raz za X s
+# len športy, kde trhy znamenajú u všetkých to isté (hokej: riadny čas vs. predĺženie -> zatiaľ nie)
+MARKET_SPORTS = _list("MARKET_SPORTS", "soccer,tennis")
+MARKET_SPORT_KEYS = {x.replace("-", "") for x in MARKET_SPORTS}
+MARKET_DEFS: dict = {}
+for _m in MARKETS:
+    _slugs = [b.lower() for b in _list(f"MARKET_{_m.upper()}_BOOKS")]
+    if len(_slugs) >= 2:
+        MARKET_DEFS[_m] = {"name": os.getenv(f"MARKET_{_m.upper()}_NAME", "") or MARKET_LABELS.get(_m, _m.upper()),
+                           "slugs": _slugs, "names": {MARKET_EXISTING.get(b, b) for b in _slugs},
+                           "token": os.getenv(f"MARKET_{_m.upper()}_TOKEN", ""),
+                           "chat": os.getenv(f"MARKET_{_m.upper()}_CHAT_ID", "")}
+
 SHOW_BACKUP = os.getenv("SHOW_BACKUP", "1") == "1"      # pridať do správy záložnú kombináciu
 # Pred odoslaním prematch tipu stiahnuť čerstvý detail zápasu z týchto stávkoviek (1 request na zápas)
 # Prematch: len zápasy, ktoré začínajú do X hodín (vzdialenejšie majú staré kurzy a zbytočne berú requesty)
@@ -259,3 +283,9 @@ BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # 
 BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
 # Detail z Chrome smie doplniť Bet365 trhy aj bez PulseScore (zápas sa overí menami a časom). 0 = len s PS kontextom.
 BET365_CHROME_STANDALONE = os.getenv("BET365_CHROME_STANDALONE", "1") == "1"
+
+
+# stávkovky trhov, ktoré treba stiahnuť z PulseScore navyše, a tie, čo nepatria do hlavného skenu
+MARKET_FETCH = sorted({b for m in MARKET_DEFS.values() for b in m["slugs"]
+                       if b not in MARKET_EXISTING and b not in PULSESCORE_BOOKS and b not in CRYPTO_BOOKS})
+MARKET_ONLY_NAMES = set(MARKET_FETCH)       # názov zdroja = slug (PulseScoreBook bez záznamu v BOOK_NAMES)
