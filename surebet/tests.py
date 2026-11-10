@@ -996,6 +996,17 @@ def run():
     from . import replay as _rp25
     from pathlib import Path as _P25
     assert isinstance(_rp25.iter_rounds(_P25(".")), _ty25.GeneratorType)
+    # Zaseknutý „running“ po reštarte panelu sa zobrazí ako prerušený
+    import tempfile as _tf26, json as _js26
+    from . import backtest_runner as _br26
+    _old26 = _br26.ROOT
+    try:
+        _br26.ROOT = _P25(_tf26.mkdtemp())
+        (_br26.ROOT / "x").mkdir()
+        (_br26.ROOT / "x" / "result.json").write_text(_js26.dumps({"branch": "x", "state": "running", "started": 1}))
+        assert _br26.results()[0]["state"] == "error"
+    finally:
+        _br26.ROOT = _old26
     print("Všetky testy prešli ✅")
 
 
