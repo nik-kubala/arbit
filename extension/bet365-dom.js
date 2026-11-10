@@ -12,7 +12,7 @@
     const id = /^\/AC\/B1\/(?:[A-Z]\d+\/)*E(\d+)\/(?:[A-Z]\d+\/)*$/.exec(route.hash.slice(1));
     if (!id) return null;
     const root = doc.querySelector('[role="main"]');
-    if (!root || doc.visibilityState === 'hidden' || !doc.defaultView?.navigator.onLine) return null;
+    if (!root || !doc.defaultView?.navigator.onLine) return null;   // 10. 11.: aj prekryté/skryté okno – automat stránku práve načítal
     const text = e => (e?.textContent || '').trim();
     // Bet365 má dva overené varianty hlavičky: spoločný názov alebo dve mená.
     // Nepoužívame názvy z kurzových kariet ako náhradu identity detailu.
@@ -119,7 +119,7 @@
     const id = listId(url);
     if (!id) return null;
     const root = doc.querySelector('[role="main"]');
-    if (!root || doc.visibilityState === 'hidden' || !doc.defaultView?.navigator.onLine) return null;
+    if (!root || !doc.defaultView?.navigator.onLine) return null;   // 10. 11.: aj prekryté/skryté okno – automat stránku práve načítal
     const text = e => (e?.textContent || '').trim();
     const is1x2 = cells => cells.length === 3 && text(cells[0]) === '1' && text(cells[1]).toUpperCase() === 'X' && text(cells[2]) === '2';
     const rows = [];
@@ -239,7 +239,7 @@
           await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data:null,
             list:{id:lid, rows:list ? list.rows.length : 0, pending, groups:list ? list.groups : 0, closed:list ? list.closed : 0},
             blocked:!list?.rows.length && blockedPage(mainText || document.body?.textContent || ''),
-            unavailable:!list?.rows.length && unavailablePage(mainText), hidden:document.visibilityState === 'hidden'});
+            unavailable:!list?.rows.length && unavailablePage(mainText), hidden:!list?.rows.length && document.visibilityState === 'hidden'});
         }
         if (!list || !list.rows.length) return;
         const signature = JSON.stringify(list);
@@ -252,14 +252,14 @@
       if (run) {
         const blocked = !data && blockedPage(document.querySelector('[role="main"]')?.textContent || document.body?.textContent || '');
         const unavailable = !data && unavailablePage(document.querySelector('[role="main"]')?.textContent || '');
-        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable, hidden:document.visibilityState === 'hidden'});
+        await chrome.runtime.sendMessage({type:'bet365-page', generation:run.generation, data, blocked, unavailable, hidden:!data && document.visibilityState === 'hidden'});
       }
       if (!data) return;
       const context = [data.event_id, data.home, data.away, data.date_label].join('|');
       if (data.markets.length) verifiedContext = context;
       // Nové načítanie stránky potvrdí ceny znova; neposúvame čas starému DOM.
       // Iba overený viditeľný detail a čerstvý plán, nikdy blokovaná/neznáma stránka.
-      if (!run && !reloading && refreshDue(data, verifiedContext, loadedAt, Date.now()/1000)) {
+      if (!run && !reloading && document.visibilityState !== 'hidden' && refreshDue(data, verifiedContext, loadedAt, Date.now()/1000)) {
         reloading = true;
         location.reload();
         return;
