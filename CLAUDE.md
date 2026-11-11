@@ -491,3 +491,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   **11. 11. 12:50: zlúčené do main a nasadené (`main` = f211b4f)** na pokyn používateľa. Naživo: TipsportCZ 1 281 kurzov z 472 zápasov (do 32 h), medián veku 17 s,
   sken 1,2 s, 4 surebety s Tipsportom. Oprava po prvom nasadení: v odpovedi je `id` športu objekt `{"superSportId": 47}`, `inLive: true` znamená „bude aj v live“
   (nie že zápas beží) a volejbal má v hlavičke stĺpec „0“ s prázdnymi výbermi.
+
+- **11. 11. 2026 13:00: ZBERAČ FORTUNY v automate (`tools/bet365-cdp/fortuna.mjs`, automat cdp-1.3.0, vetva `feature/bet365-cdp`, na Macu beží; server bez zmeny).**
+  `FortunaCollector extends NikeCollector` (v nike.mjs pribudli prepisovateľné časti: site/label/origin/expr/full/trim/detailPath/opts). Karta ifortuna.sk,
+  stránka volá `api.ifortuna.sk/offer` – rovnaké adresy, orezanie a poradie ako `roundFortuna` v rozšírení (zoznam zápasov 60 s, hlavné trhy blízkych každých
+  `fortuna_round_sec` 10 s, hľadané 30/60 s, ostatné do 24 h po 2 min, vzdialené 5 min), bez hybridu. `config.json`: `sites` + "fortuna", `fortuna_rps` (5, strop 10),
+  `fortuna_hours` (168). Blok: `fortuna-state.json`. Test `node tools/bet365-cdp/test-fortuna.mjs`. Naživo 12:54: 874 zápasov, 0 chýb, 5/s.
+  Na Macu `sites: ["nike","tipsport","fortuna"]`; Fortunu zbiera súčasne aj rozšírenie v Chrome používateľa (dvojitá záťaž z jednej adresy).
