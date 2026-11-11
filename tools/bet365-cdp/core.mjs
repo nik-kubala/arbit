@@ -235,7 +235,7 @@ export class StandalonePlanner extends Planner {
     super(getPlan, now);
     // detailHours: detaily len pre zápasy do toľkých hodín; emptySec: ako často znova skúsiť ligu bez zápasov; skip: regióny/ligy mimo záujmu
     // sports: ktoré športy zbierať (futbal = stránky líg + prehľady oblastí + detaily; tenis = stránky turnajov s víťazom zápasu)
-    this.o = {detailHours: 48, marketHours: 72, catalogSec: 3600, emptySec: 5400, skip: 'esoccer|virtu', markets: ['totals', 'btts', 'dc'], serverTargets: false, sports: ['soccer'], ...o};
+    this.o = {detailHours: 48, marketHours: 72, catalogSec: 3600, emptySec: 2700, skip: 'esoccer|virtu', markets: ['totals', 'btts', 'dc'], serverTargets: false, sports: ['soccer'], ...o};
     this.leagues = new Map();        // zoznam ligy/turnaja ('E<číslo>' futbal, 'T<číslo>' tenis) -> {lid, name, region, state: 'new'|'ok'|'empty', next: začiatok najbližšieho zápasu, visited, n, hold}
     this.fixtures = new Map();       // číslo futbalového zápasu -> {event_id, home, away, start, comp, seen}
     this.regions = new Map();        // 'číslo oblasti|zobrazenie' -> {id, view, visited, hold, no}
@@ -310,7 +310,10 @@ export class StandalonePlanner extends Planner {
   }
   // Ako často ligu obnoviť: podľa najbližšieho zápasu. Ligu bez zápasov len občas (či nepribudli).
   every(l, n) {
-    if (l.state === 'empty') return this.o.emptySec;
+    // Prázdna súťaž: futbal raz za emptySec, tenis / hokej / volejbal raz za 15 min. Meranie pokrytia 12. 11. 2026: turnaje a ligy
+    // označené ako prázdne (často len kvôli oklieštenému obsahu) sa znova skúšali až po 2–3 h, hoci v nich medzitým zápasy pribudli
+    // (UTR Pro, NCAA volejbal, švédsky a nemecký hokej…) – serveru preto chýbalo 206 tenisových a 63 hokejových zápasov.
+    if (l.state === 'empty') return l.lid[0] === 'E' ? this.o.emptySec : Math.min(this.o.emptySec, 900);
     const h = (l.next - n) / 3600;
     return h < 3 ? 180 : h < 24 ? 270 : h < 72 ? 900 : 2700;       // do 24 h pod 300 s (toľko server drží kurz zo zoznamu ako platný)
   }
