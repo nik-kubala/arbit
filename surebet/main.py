@@ -1151,6 +1151,31 @@ def _stable_ekey(ev, live: bool = False) -> str:
     return ("live|" if live else "") + f"{ev.sport}|" + "|".join(sorted(refs))
 
 
+_REF_PREFIX = ("b365:", "ts:")
+
+
+def _prev_by_refs(sent: dict, ekey: str):
+    """Už odoslaný tip, ktorého stabilný kľúč má aspoň jedno rovnaké ID zápasu (Bet365 FI / Tipsport).
+    11. 11. 2026: Sun F. – Harris B. 7,97 % prišiel 2× (23:17 a 01:02). Kľúč je MNOŽINA ID zo všetkých zdrojov
+    („tennis|b365:X|ts:Y“); keď Tipsport vypadol (PulseScore kľúč) a vrátil sa, kľúč sa zmenil a tip sa
+    nenašiel medzi odoslanými. Rovnaký zápas = rovnaké niektoré ID pri rovnakom druhu kľúča (šport, live, tichý)."""
+    parts = ekey.split("|")
+    refs = {x for x in parts if x.startswith(_REF_PREFIX)}
+    if not refs:
+        return None
+    head = [x for x in parts if not x.startswith(_REF_PREFIX)]
+    best = None
+    for k, v in sent.items():
+        if not isinstance(v, dict) or not any(r in k for r in refs):
+            continue
+        kp = k.split("|")
+        if [x for x in kp if not x.startswith(_REF_PREFIX)] != head or not refs & set(kp):
+            continue
+        if best is None or v.get("at", 0) > best.get("at", 0):
+            best = v
+    return best
+
+
 _SAFE_LOGGED: dict = {}
 
 
@@ -1713,7 +1738,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         stable = _stable_ekey(best.event, live)
         old_key, ekey = ekey, (("silent|" if silent else "") + stable) if stable else ekey
         with _sent_lock:
-            prev = sent.get(ekey) or sent.get(old_key)
+            prev = sent.get(ekey) or sent.get(old_key) or (_prev_by_refs(sent, ekey) if stable else None)
         # Už odoslaný tip: znova len pri zlepšení o RESEND_DELTA (malé -> úprava správy, veľké RESEND_BIG -> nová správa);
         # 10. 11. 2026 (používateľ): keď tip stále platí, ale zisk klesol -> prepísať pôvodnú správu na nový zisk a vklady.
         what = _resend_decision(prev, best.profit_pct, live, silent, time.time())
