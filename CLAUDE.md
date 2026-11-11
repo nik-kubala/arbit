@@ -450,3 +450,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   plne načítaná stránka: v ostrej prevádzke pri ~36 % návštev prišla počas čakania 1,2 s zmena cien (`t.ups` >= 2 vo visits.log; časť z toho
   je odoslanie záložky AH). Pred touto opravou teda automat pri približne tretine zápasov posielal starší kurz 1/X/2 ako čerstvý.
   Teplo/procesor (4 okná ~3 jadrá) ostáva; zníži ho len menej okien (`tabs`) alebo pomalšie tempo (`min_gap_sec`).
+- **11. 11. 2026 ~14:30: záložka ázijských stávok bez zbytočného čakania + NEPRIHLÁSENÝ automat.** Pri `alt_ah: false` návšteva skončí
+  0,6 s po vykreslení hlavného trhu „Ázijský hendikep“, keď čiara nekončí na .5 (`early` vo visits.log); návšteva so záložkou 7,7 s -> 5,5 s.
+  Po reštarte Chrome (12:25) je okno automatu ODHLÁSENÉ: za 7 min 75 rôznych zápasov „stránka už nie je k dispozícii“ (ráno prihlásený:
+  1 z 358) a každý taký zápas ide na server ako `bet365-unavailable-v1` (tip s ním sa nepošle). Prihlásenie robí len používateľ.
+  Pamäť „gone/noAsian“ je len v pamäti programu – po každom reštarte programu sa všetky nedostupné zápasy skúsia raz znova.

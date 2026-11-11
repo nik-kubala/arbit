@@ -126,6 +126,14 @@ assert.ok(d.clock < 5, 'hlavné trhy + ázijský handicap do 5 s');
 ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: []})); ft.noTab = true;
 r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, deps(ft));
 assert.equal(r.status, 'done'); assert.equal(r.noAsian, true);
+// alt_ah vypnuté: hlavný trh je vykreslený, čiara nekončí na .5 -> hotovo skôr než za 3 s; s čiarou na .5 sa číta normálne
+ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: [], ahCells: /I9\/$/.test(url) ? 2 : 0}));
+d = deps(ft, {altAh: false});
+r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, d);
+assert.equal(r.status, 'done'); assert.equal(r.noAsian, true); assert.equal(r.early, true); assert.ok(d.clock < 4.5, 'bez čakania 3 s na záložke: ' + d.clock);
+ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', /I9\/$/.test(url) ? ['ah_-1.5'] : ['h2h']), prev: [], ahCells: /I9\/$/.test(url) ? 2 : 0}));
+r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, deps(ft, {altAh: false}));
+assert.ok(!r.noAsian && r.t.ah != null, 'čiara na .5 sa pri vypnutom alt_ah stále prečíta');
 // vypnutý ázijský handicap (nedávno na Bet365 nebol) -> záložka sa neskúša
 ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: []}));
 r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, deps(ft, {asianOff: () => true}));

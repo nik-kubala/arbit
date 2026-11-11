@@ -77,7 +77,9 @@ if (R.listId(href)) {
   }
 }
 if (out.unavailable) out.snip = text.replace(/\s+/g, ' ').slice(0, 200);
-if (o.heads && main) out.heads = [...main.querySelectorAll('.rrb-e638')].slice(0, 30).map(e => (e.textContent || '').trim());
+if (o.heads && main) { out.heads = [...main.querySelectorAll('.rrb-e638')].slice(0, 30).map(e => (e.textContent || '').trim());
+  // počet vykreslených buniek hlavného trhu „Ázijský hendikep“ (záložka je načítaná, aj keď čiara nekončí na .5)
+  out.ahCells = 0; for (const c of main.querySelectorAll('.rrb-48')) { const n = ((c.querySelector('.rrb-e638') || {}).textContent || '').trim(); if (n === 'Ázijský hendikep' || n === 'Asian Handicap') out.ahCells += c.querySelectorAll('.rgl-43895c').length; } }
 if (o.diag && main) { out.diag = []; for (const el of main.querySelectorAll('*')) { if (el.children.length) continue; const tx = (el.textContent || '').trim(); if (!tx || tx.length > 32) continue; const b = el.getBoundingClientRect(); if (b.top > 330 || b.height === 0) continue; out.diag.push([tx, String(el.className).slice(0, 40), Math.round(b.left), Math.round(b.top)]); if (out.diag.length >= 60) break; } }
 out.prev = [...prev].slice(-1200);
 return JSON.stringify(out); })()`;
@@ -242,7 +244,7 @@ async function visitLoop(job, d, url, isList, entered) {
   const wantMain = !isList && job.phase === 'main';
   const wantAsian = !isList && football(job.target) && job.target.markets.some(k => k.startsWith('ah_')) && !(d.asianOff && d.asianOff(job.target));
   let prev = [], last = '', asked = false, matchedAt = 0, readyAt = 0, rows = -1, rowsAt = 0, lastList = null, lastHref = url;
-  let stage = 'main', tabAt = 0, tabTry = 0, ahAt = 0, expanded = false;
+  let stage = 'main', tabAt = 0, tabTry = 0, ahAt = 0, expanded = false, cellsAt = 0;
   const fin = extra => ({status: 'done', t, ...extra});
   for (;;) {
     await d.sleep(stage === 'asian' ? 250 : 500);
@@ -288,6 +290,12 @@ async function visitLoop(job, d, url, isList, entered) {
       if (mk.length && sig !== last) { await d.upload({url: lastHref, captured_at: now, data}); last = sig; t.ups = (t.ups || 0) + 1; }
       if (stage === 'asian') {
         if (!ahAt && mk.some(m => m.key.startsWith('ah_')) && sameEvent(r.href, id) && !matchesRoute(r.href, url)) { ahAt = now; t.ah = +age.toFixed(2); }
+        // Bez klikania na alternatívne čiary netreba čakať celé 3 s: hlavný trh je vykreslený a 0,6 s nedal čiaru na .5
+        // (celá/štvrťová čiara) -> hotovo. Naživo 11. 11.: 29 zo 41 návštev záložky takto čakalo zbytočne.
+        if (!altAh && !ahAt && r.ahCells > 0 && sameEvent(r.href, id) && !matchesRoute(r.href, url)) {
+          if (!cellsAt) cellsAt = now;
+          else if (now - cellsAt >= 0.6) return fin({noAsian: true, early: true, href: r.href, heads: r.heads, keys: mk.map(m => m.key)});
+        }
         if (ahAt && now - ahAt >= 1) return fin({n: mk.length});       // 1 s na rozbalenie alternatívnych čiar
         // Záložka sa neprepla (kliknutý bol neaktívny prvok): skúsiť ďalšieho kandidáta, najviac 3.
         if (!ahAt && matchesRoute(r.href, url) && now - tabAt >= 1.2 && tabTry < 3) {
