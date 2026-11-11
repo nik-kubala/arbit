@@ -60,7 +60,10 @@ const out = {href, visible: document.visibilityState !== 'hidden', en: /Full Tim
 // k dispozícii“, odpoveď dĺžky 0) a bez ázijských stávok. foreign = taký obsah vidno; native = futbalová stránka má obsah v jazyku účtu.
 const hl = String((document.documentElement || {}).lang || '').toLowerCase(), enMarks = /Full Time Result|Asian Lines|Both Teams to Score|Double Chance|To Win Match/.test(text);
 out.foreign = !!hl && !hl.startsWith('en') && enMarks;
-out.native = !!hl && !hl.startsWith('en') && !enMarks && /\\/B1\\//.test(href) && !!main && main.querySelectorAll('.rgl-4a5de5, .rgl-f8e95e').length > 2;
+// Plný obsah sa uzná len podľa jasného znaku: názov trhu v jazyku účtu (slovensky „Konečný výsledok“); pri inom jazyku účtu
+// futbalová stránka s cenami bez anglických názvov. Stránka bez jasného znaku stav nemení.
+out.native = !!hl && !hl.startsWith('en') && !enMarks && /\\/B1\\//.test(href) && !!main && main.querySelectorAll('.rgl-4a5de5, .rgl-f8e95e').length > 2
+  && (!hl.startsWith('sk') || /Konečný výsledok|Ázijské stávky|Dvojitá šanca/.test(text));
 if (R.listId(href)) {
   const list = R.readList(document, href, o.now, prev), n = list ? list.rows.length : 0;
   out.list = list; out.blocked = !n && R.blockedPage(text || body); out.unavailable = !n && R.unavailablePage(text);
