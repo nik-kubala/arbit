@@ -589,3 +589,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Automat: hlásenia aj do `automat.log` v priečinku programu (čítať na diaľku namiesto fotenia okna); `tipos-wanted.json` = ručný zoznam čísel zápasov na detail
   (skúška pred nasadením servera, teraz `[]`). Testy: `python -m unittest surebet.test_tipos`, `node tools/bet365-cdp/test-tipos.mjs`,
   `node tools/bet365-cdp/test-e2e-tipos.mjs` (skutočný Chrome + atrapa stránky, ~50 s). Na Macu `sites` + "tipos"; balík pre Windows Tipos ešte NEobsahuje.
+  **11. 11. 23:25 (používateľ: „chceme ho taký dobrý ako je Niké“):** Tipos má rovnaké ciele ako zberač Niké – horúce 6 s, prvých 60 spárovaných 20 s, ostatné 60 s
+  (vždy ten, čo najviac mešká voči cieľu), zoznam športu predvolene 10 s (najmenej 5 s), tempo predvolene 5/s, strop 10/s; stále jedna požiadavka naraz, odstup medzi
+  začiatkami požiadaviek. Na Macu `tipos_rps: 10`, `tipos_list_sec: 5`. Meranie naživo so skúšobným zoznamom 267 spárovaných zápasov: 5/s = presne 5,0/s (704 / 141 s),
+  10/s = reálne 6,9/s (1 394 / 202 s; Niké v tom istom čase 7,8/s), 0 chýb, žiadny blok. Rozbalenie detailu na serveri 0,8 ms (max 2,3 ms pri 227 kB).
+  Skúšobný zoznam je po meraní znova `[]` (bez servera by sa detaily sťahovali zbytočne) – detaily pôjdu až podľa plánu servera po nasadení.
+  Stav servera 23:23 (main ee1433c): vek medián/p90 Niké 17/39 s, Tipsport 24/39 s, Fortuna 27/70 s, DOXXbet 115/156 s, Bet365 260/519 s; sken 0,6–1,5 s, 748 zápasov.
