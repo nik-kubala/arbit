@@ -106,6 +106,8 @@ SETTINGS = {
     "BET365_DETAIL_INTERVAL_SEC": ("Bet365 over/under + handicap – pauza medzi kolami líg (s)", "number"),
     "BET365_DETAIL_HOT_HOURS": ("Bet365 detail – ligy so zápasom do X hodín sťahovať každé kolo", "number"),
     "BET365_DETAIL_WARM_SEC": ("Bet365 detail – ostatné ligy (zápasy neskôr) raz za X s", "number"),
+    "TELEGRAM_INFO_CHAT_ID": ("Uvítací (verejný) kanál – @nazov alebo -100… (info, oznámenia, denný prehľad, návod)", "text"),
+    "INFO_DAILY_HOUR": ("Denný prehľad do uvítacieho kanála o X:00 (0 = vypnutý)", "number"),
     "GUIDE_URL": ("Odkaz na celý návod v pripnutej správe kanála (verejne zdieľaný dokument)", "text"),
     "ALERT_CHAT_IDS": ("Upozornenia zberačov len súkromne týmto Telegram ID (čiarkou, napr. 123,456) – svoje ID zistíš: napíš botovi súkromne /id", "text"),
     "ALERT_STALE_MIN": ("Upozornenie do Telegramu, keď zberač X minút nepošle dáta alebo ho stávkovka zablokuje (0 = vypnuté)", "number"),
@@ -880,6 +882,48 @@ def create_app() -> Flask:
         if not mid:
             return jsonify(error="mid?"), 400
         return jsonify(output=guide.message_exists(mid))
+
+    def _info_cfg():
+        from . import config as cfg
+        env = envfile.read()
+        cfg.TELEGRAM_TOKEN = env.get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
+        cfg.TELEGRAM_CHAT_ID = env.get("TELEGRAM_CHAT_ID") or cfg.TELEGRAM_CHAT_ID
+        cfg.TELEGRAM_INFO_CHAT_ID = env.get("TELEGRAM_INFO_CHAT_ID", cfg.TELEGRAM_INFO_CHAT_ID)
+        cfg.GUIDE_URL = env.get("GUIDE_URL", "")
+        return cfg
+
+    @app.post("/api/info-guide")
+    def info_guide():
+        """Návod presunúť do uvítacieho kanála: tam pripnúť, v kanáli s tipmi odopnúť (správu nemaže)."""
+        from . import guide
+        cfg = _info_cfg()
+        if not cfg.TELEGRAM_INFO_CHAT_ID:
+            return jsonify(ok=False, output="Najprv nastav uvítací kanál (TELEGRAM_INFO_CHAT_ID).")
+        a = guide.publish(cfg.TELEGRAM_INFO_CHAT_ID)
+        b = guide.unpin(cfg.TELEGRAM_CHAT_ID, "guide")
+        return jsonify(ok=a.startswith("Návod"), output=f"Uvítací kanál: {a} · Kanál s tipmi: {b}")
+
+    @app.post("/api/info-stats")
+    def info_stats():
+        """Denný prehľad hneď (na skúšku): ?send=1 pošle do uvítacieho kanála, inak len ukáže text."""
+        from . import info_channel
+        _info_cfg()
+        t = info_channel.stats_text()
+        if request.args.get("send") == "1":
+            return jsonify(output=info_channel.post(t), text=t)
+        return jsonify(output="náhľad", text=t)
+
+    @app.post("/api/info-post")
+    def info_post():
+        """Oznámenie ({"text": …}) alebo uvítací príspevok ({"text": …, "welcome": true}) do uvítacieho kanála."""
+        from . import info_channel
+        _info_cfg()
+        data = request.get_json(force=True) or {}
+        t = str(data.get("text") or "").strip()
+        if not t:
+            return jsonify(ok=False, output="Prázdny text."), 400
+        out = info_channel.welcome(t) if data.get("welcome") else info_channel.post(t)
+        return jsonify(ok=not out.startswith(("Odoslanie zlyhalo", "Uvítací kanál nie", "Telegram")), output=out)
 
     @app.get("/api/guide-check")
     def guide_check():

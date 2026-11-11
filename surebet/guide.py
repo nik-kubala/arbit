@@ -85,39 +85,77 @@ def _api(method: str, **payload):
         return {"ok": False, "description": r.text[:200]}
 
 
-def publish(chat_id: str | None = None, url: str | None = None) -> str:
-    """Pošle (alebo prepíše) návod v kanáli a pripne ho bez upozornenia. Vráti popis výsledku pre panel."""
-    chat = chat_id or config.TELEGRAM_CHAT_ID
-    if not config.TELEGRAM_TOKEN or not chat:
-        return "Telegram nie je nastavený."
-    body = text(config.GUIDE_URL if url is None else url)
+def _load_state() -> dict:
     try:
         st = json.loads(STATE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        st = {}
-    mid = st.get("mid") if str(st.get("chat")) == str(chat) else None
-    if not mid:                      # 11. 11.: guide_pin.json chýbal -> prepísať aktuálne pripnutú správu bota
+        return {}
+    if "mid" in st and "chat" in st:                    # starý formát (jeden návod) -> {chat|guide: mid}
+        return {f"{st['chat']}|guide": st["mid"]}
+    return st if isinstance(st, dict) else {}
+
+
+def _save_state(st: dict) -> None:
+    STATE.write_text(json.dumps(st), encoding="utf-8")
+
+
+def pin_post(chat, key: str, body: str, starts: str = "") -> str:
+    """Pripnutý príspevok `key` v kanáli `chat`: prvýkrát pošle a pripne, potom už len prepíše tú istú správu.
+    `starts`: začiatok textu, podľa ktorého sa pri chýbajúcom stave spozná vlastná pripnutá správa."""
+    if not config.TELEGRAM_TOKEN or not chat:
+        return "Telegram alebo kanál nie je nastavený."
+    st = _load_state()
+    k = f"{chat}|{key}"
+    mid = st.get(k)
+    if not mid and starts:                    # 11. 11.: stav chýbal -> nájsť vlastnú pripnutú správu podľa začiatku
         pin = _pinned(chat)
-        if pin and pin.get("from_bot"):
+        if pin and pin.get("text", "").startswith(starts):
             mid = pin["message_id"]
     why = ""
     if mid:
         r = _api("editMessageText", chat_id=chat, message_id=mid, text=body, parse_mode="HTML",
                  disable_web_page_preview=True)
         if r.get("ok") or "not modified" in str(r.get("description", "")):
-            STATE.write_text(json.dumps({"chat": str(chat), "mid": mid}), encoding="utf-8")
-            return f"Návod prepísaný (správa {mid}, pripnutá ostáva)."
+            st[k] = mid
+            _save_state(st)
+            return f"Prepísané (správa {mid}, pripnutá ostáva)."
         why = f" (prepísanie správy {mid} zlyhalo: {str(r.get('description', ''))[:120]})"
     r = _api("sendMessage", chat_id=chat, text=body, parse_mode="HTML", disable_web_page_preview=True)
     if not r.get("ok"):
         return "Odoslanie zlyhalo: " + str(r.get("description", r))[:200]
     mid = r["result"]["message_id"]
-    STATE.write_text(json.dumps({"chat": str(chat), "mid": mid}), encoding="utf-8")
+    st[k] = mid
+    _save_state(st)
     p = _api("pinChatMessage", chat_id=chat, message_id=mid, disable_notification=True)
     if not p.get("ok"):
-        return (f"Návod odoslaný (správa {mid}), ale pripnúť sa nedal: {p.get('description', '')[:150]}. "
-                "Bot musí byť v kanáli admin s právom upravovať/pripínať správy – alebo ho pripni ručne.")
-    return f"Návod odoslaný a pripnutý (správa {mid}){why}."
+        return (f"Odoslané (správa {mid}), ale pripnúť sa nedalo: {p.get('description', '')[:150]}. "
+                "Bot musí byť v kanáli admin s právom upravovať/pripínať správy – alebo pripni ručne.")
+    return f"Odoslané a pripnuté (správa {mid}){why}."
+
+
+def unpin(chat, key: str) -> str:
+    """Odopne pripnutý príspevok `key` (správu nemaže)."""
+    st = _load_state()
+    mid = st.get(f"{chat}|{key}")
+    if not mid:
+        pin = _pinned(chat)
+        if key == "guide" and pin and pin.get("text", "").startswith(GUIDE_START):
+            mid = pin["message_id"]
+    if not mid:
+        return "Nič na odopnutie."
+    r = _api("unpinChatMessage", chat_id=chat, message_id=mid)
+    return f"Správa {mid} odopnutá." if r.get("ok") else f"Odopnutie zlyhalo: {r.get('description', '')[:150]}"
+
+
+GUIDE_START = "📘 Ako stávkovať surebety"
+
+
+def publish(chat_id: str | None = None, url: str | None = None) -> str:
+    """Návod (pripnutý). 11. 11.: patrí do uvítacieho kanála (TELEGRAM_INFO_CHAT_ID), inak do kanála s tipmi."""
+    chat = chat_id or config.TELEGRAM_INFO_CHAT_ID or config.TELEGRAM_CHAT_ID
+    out = pin_post(chat, "guide", text(config.GUIDE_URL if url is None else url), GUIDE_START)
+    return (out.replace("Odoslané a pripnuté", "Návod odoslaný a pripnutý").replace("Prepísané", "Návod prepísaný")
+            .replace("Odoslané", "Návod odoslaný"))
 
 
 def _pinned(chat) -> dict | None:

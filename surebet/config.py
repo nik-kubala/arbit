@@ -147,6 +147,9 @@ MARKETS = os.getenv("MARKETS", "h2h")          # "h2h,totals" stojí 2x viac kre
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# 11. 11.: verejný uvítací kanál (info, predplatné, oznámenia, denný prehľad, návod); kanál s tipmi = platené predplatné
+TELEGRAM_INFO_CHAT_ID = os.getenv("TELEGRAM_INFO_CHAT_ID", "")      # napr. @nazov_kanala alebo -100…
+INFO_DAILY_HOUR = int(float(os.getenv("INFO_DAILY_HOUR", "21") or 0))   # denný prehľad o X:00 (Bratislava), 0 = vypnutý
 # LIVE surebety inému botovi/chatu (prázdne = rovnaký ako prematch). Chat ID býva pri všetkých botoch rovnaké.
 TELEGRAM_LIVE_TOKEN = os.getenv("TELEGRAM_LIVE_TOKEN", "")
 TELEGRAM_LIVE_CHAT_ID = os.getenv("TELEGRAM_LIVE_CHAT_ID", "")
