@@ -488,3 +488,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `wanted.tipsport`/`hot.tipsport` (spárované zápasy), `TIPSPORT_WEB_FEED=1` (návrat 0). Testy: `node tools/bet365-cdp/test-tipsport.mjs`,
   `python -m unittest surebet.test_tipsport_web`. Unittesty spúšťať po moduloch (`discover` padá na importoch). Dočasný prieskum `probe()` z main.mjs odstránený.
   Pozn.: podmienky Tipsportu strojový zber zakazujú (`TIPSPORT_COVERAGE_ARCHITECTURE_PLAN.md`) – používateľ riziko pozná; žiadne obchádzanie blokov.
+  **11. 11. 12:50: zlúčené do main a nasadené (`main` = f211b4f)** na pokyn používateľa. Naživo: TipsportCZ 1 281 kurzov z 472 zápasov (do 32 h), medián veku 17 s,
+  sken 1,2 s, 4 surebety s Tipsportom. Oprava po prvom nasadení: v odpovedi je `id` športu objekt `{"superSportId": 47}`, `inLive: true` znamená „bude aj v live“
+  (nie že zápas beží) a volejbal má v hlavičke stĺpec „0“ s prázdnymi výbermi.
