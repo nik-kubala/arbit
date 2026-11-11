@@ -498,3 +498,15 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `fortuna_round_sec` 10 s, hľadané 30/60 s, ostatné do 24 h po 2 min, vzdialené 5 min), bez hybridu. `config.json`: `sites` + "fortuna", `fortuna_rps` (5, strop 10),
   `fortuna_hours` (168). Blok: `fortuna-state.json`. Test `node tools/bet365-cdp/test-fortuna.mjs`. Naživo 12:54: 874 zápasov, 0 chýb, 5/s.
   Na Macu `sites: ["nike","tipsport","fortuna"]`; Fortunu zbiera súčasne aj rozšírenie v Chrome používateľa (dvojitá záťaž z jednej adresy).
+
+- **11. 11. 2026 14:00: ZBERAČ DOXXBETU v automate (`tools/bet365-cdp/doxx.mjs`, automat cdp-1.4.0, vetva `feature/bet365-cdp`, na Macu beží od 13:50; server bez zmeny).**
+  `DoxxCollector extends NikeCollector`; karta doxxbet.sk, POST `/offer/GetOfferList` (TD, TM) a `/offer/GetOfferEventDetail` – telo požiadavky sa odosiela ako `body`
+  (rozlíši súbory na serveri, ako pri rozšírení). **Pevný strop 1,2/s, vždy jedna požiadavka naraz** (zámok), po 403/429 30 min stop a ×0,75 (min. 0,5/s),
+  `doxxbet-state.json`. Viac kariet NEpomáha (DOXXbet ráta požiadavky z adresy; blok 7. 11. pri 5/s, 8. 11. pri ~1,9/s) – nepridávať, nerozkladať na viac adries.
+  Jeden rad práce (`next()`): vždy to, čo najviac mešká voči cieľu – zoznamy 15 s, horúce 15 s (prednosť), prvých 15 hľadaných 45 s, ďalších 45 po 4 min,
+  ostatné 6 min. Simulácia 40 min (5 horúcich + 200 hľadaných): horúce ~18 s, zoznamy ~16 s, prvých 15 ~63 s, ostatné ~8 min, tempo 1,04/s.
+  Naživo 13:54: 240 požiadaviek / 213 s, 0 chýb, bez bloku. `config.json`: `sites` + "doxxbet", `doxx_round_sec` (15), `doxx_hours` (>48 = aj zoznam po zajtrajšku).
+  NESMIE bežať súčasne s kartou DOXXbet v rozšírení (používateľ ju 11. 11. zavrel; aj karty Fortuna a Niké). Na Macu `sites: ["nike","tipsport","fortuna","doxxbet"]`.
+  V main.mjs spoločná `siteLoop` pre Fortunu a DOXXbet. Test `node tools/bet365-cdp/test-doxx.mjs`.
+  Backtest surebetov: server zapisuje históriu len pri odoslaní do Telegramu (stíšený) -> od 13:01 beží záznam v karte panelu (worker, `window.__recDump()`):
+  za 30 min 6 surebetov, 3 nad 3 %. Trvalý záznam na serveri zatiaľ nie je (návrh, čaká na pokyn).

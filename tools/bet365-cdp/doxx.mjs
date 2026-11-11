@@ -38,10 +38,10 @@ export class DoxxCollector extends NikeCollector {
   get origin() { return DOXX_ORIGIN; }
   get maxRps() { return 1.2; }
   get minCap() { return 0.5; }
-  // Rozdelenie stropu 1,2/s (11. 11. 2026): zoznamy dnes+zajtra každých 15 s (1X2 všetkých zápasov), horúce zápasy (blízko surebetu) každých 12 s,
-  // prvých 15 hľadaných po 45 s, ďalších 45 po 3 min, ostatné po 10 min. Všetko ide jedným radom (next), žiadne súbežné slučky.
-  get hotSec() { return 12; }
-  goal(i) { return i < 15 ? 45 : i < 60 ? 180 : 600; }
+  // Rozdelenie stropu 1,2/s (11. 11. 2026): zoznamy dnes+zajtra každých 15 s (1X2 všetkých zápasov), horúce zápasy (blízko surebetu) každých 15 s,
+  // prvých 15 hľadaných po 45 s, ďalších 45 po 4 min, ostatné po 6 min (pri plnom zozname sa všetko okrem horúcich úmerne natiahne). Všetko ide jedným radom (next), žiadne súbežné slučky.
+  get hotSec() { return 15; }
+  goal(i) { return i < 15 ? 45 : i < 60 ? 240 : 360; }      // ostatné pod 10 min: server staršie záznamy (INGEST_MAX_AGE_MIN) nepoužije
   get K() { return 1; }                              // nikdy dve požiadavky naraz
   expr(r) { return fetchExpression(r); }
   full(r) { return DOXX_ORIGIN + JSON.parse(r).p; }
