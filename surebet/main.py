@@ -1367,8 +1367,8 @@ def _tipsport_overlay(events: list) -> None:
     now = time.time()
     fresh = {}
     for f in d.glob("m*.json"):
-        mt = f.stat().st_mtime
-        if now - mt > 45:
+        mt = ext._mtime(f)              # 11. 11.: súbor zmazaný medzi glob a stat zhodil celý overlay
+        if not mt or now - mt > 45:
             continue
         mid = f.stem[1:]
         hit = _TS_MARKETS.get(mid)

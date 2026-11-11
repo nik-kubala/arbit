@@ -122,7 +122,7 @@ def report(now=None, state_path=Path('state.json')):
         sample = {}
         if book == 'bet365':
             try:
-                files = sorted((ext.ROOT / book).glob('*.json'), key=lambda f: f.stat().st_mtime, reverse=True)
+                files = sorted((ext.ROOT / book).glob('*.json'), key=ext._mtime, reverse=True)
                 latest = _read(files[0]) if files else {}
                 data = latest.get('data') or {}
                 if isinstance(data, dict):
