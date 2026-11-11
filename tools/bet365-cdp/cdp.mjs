@@ -100,6 +100,12 @@ export class Tab {
     await new Promise(r => setTimeout(r, 60));
     for (const type of ['mousePressed', 'mouseReleased']) await this.s.send('Input.dispatchMouseEvent', {type, x, y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1}, 5000);
   }
+  // Výraz, ktorý vracia Promise (napr. fetch v stránke) – počká na výsledok.
+  async evaluateAsync(expression, timeout = 30000) {
+    const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true}, timeout);
+    if (r.exceptionDetails) throw new Error('Požiadavka v stránke zlyhala');
+    return r.result ? r.result.value : undefined;
+  }
   async evaluate(expression) {
     const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true}, 10000);
     if (r.exceptionDetails) throw new Error('Čítanie stránky zlyhalo');

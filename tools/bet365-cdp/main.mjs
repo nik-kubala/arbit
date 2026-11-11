@@ -7,8 +7,9 @@ import zlib from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
 import {Planner, runLane} from './core.mjs';
+import {NikeCollector, NIKE_HOME} from './nike.mjs';
 
-const VERSION = 'cdp-1.0.0';
+const VERSION = 'cdp-1.1.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const now = () => Date.now() / 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -21,7 +22,9 @@ function loadConfig() {
   const token = String(process.env.SUREBET_TOKEN || c.token || '');
   if (!/^https?:\/\/[^\s]+$/.test(server) || !token) throw new Error('Chýba adresa servera alebo token (config.json). Spusti bet365-automat.command.');
   const port = Number(process.env.SUREBET_CDP_PORT || c.port) || 9222;
-  return {server, token, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
+  // Čo má program zbierať: "sites": ["bet365", "nike"] v config.json (predvolene oboje).
+  const sites = (Array.isArray(c.sites) ? c.sites : String(process.env.SUREBET_SITES || 'bet365,nike').split(',')).map(x => String(x).trim().toLowerCase()).filter(Boolean);
+  return {server, token, sites, raw: c, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
     tabs: Math.min(4, Math.max(2, Number(c.tabs) || 4))};      // počet kariet: 2–4 (viac = vyššie riziko obmedzenia zo strany Bet365)
 }
 // Čítačka stránky je spoločná s rozšírením – jeden súbor, aby sa oprava prejavila na oboch miestach.
@@ -138,9 +141,37 @@ async function session(planner) {
   return results;
 }
 
+// --- Niké: vlastná karta na nike.sk, požiadavky vykonáva stránka, plánuje ich tento program (nike.mjs).
+const nike = {collector: null, connected: false};
+async function nikeLoop() {
+  const stateFile = path.join(HERE, 'nike-state.json');
+  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw,
+    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
+    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  for (;;) {
+    let tab = null;
+    try {
+      await version(cfg.base);
+      tab = await ownTab('nike');
+      await tab.navigate(NIKE_HOME);
+      await sleep(8000);                         // nech sa stránka najprv sama načíta
+      const col = new NikeCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
+      nike.collector = col; nike.connected = true;
+      say('Niké: karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, zoznamy každých ' + col.roundSec + ' s).');
+      const why = await col.run(() => tab.closed);
+      say(why === 'page' ? 'Niké: stránka neodpovedá – otváram ju znova.' : 'Niké: karta bola zatvorená – otvorím novú.');
+    } catch (e) {
+      if (nike.connected) say('Niké: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+    }
+    nike.connected = false;
+    try { tab && tab.s.close(); } catch (_) {}
+    await sleep(5000);
+  }
+}
+
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs'].map(f => path.join(HERE, f));
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
 // Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
@@ -149,18 +180,23 @@ setInterval(() => { try { if (fs.readFileSync(STOP, 'utf8').trim() === '1') { fs
 setInterval(() => { if (mtimes() !== startMtimes) { say('Našiel som novú verziu programu – spúšťam znova.'); process.exit(75); } }, 5000);
 
 async function main() {
-  domSrc();
+  const b365 = cfg.sites.includes('bet365');
+  if (b365) domSrc();
   const planner = new Planner(() => plan, now);
-  say('Bet365 automat', VERSION, '· server', cfg.server, '· Chrome', cfg.base);
+  say('Automat', VERSION, '· zbiera:', cfg.sites.join(', '), '· server', cfg.server, '· Chrome', cfg.base);
+  if (cfg.sites.includes('nike')) nikeLoop();
   setInterval(loadPlan, 1000); loadPlan();
   setInterval(flush, 250);
-  setInterval(() => heartbeat(planner), 9000);
+  if (b365) setInterval(() => heartbeat(planner), 9000);      // hlásenie „cdp“ uspí Bet365 automat v rozšírení – len keď Bet365 naozaj čítame
   setInterval(() => {
-    const l = stats.lanes;
-    say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +
+    const l = stats.lanes, c = nike.collector;
+    if (c) say(`Niké: požiadaviek ${c.stat.ok} (zoznamy ${c.stat.lists}, detaily ${c.stat.details}) · zápasov v zoznamoch ${c.stat.events} · chyby ${c.stat.fail + c.stat.timeout}` +
+      ` · tempo ${c.rate.toFixed(1)}/s` + (c.blocked() ? ' · ⛔ blokované ešte ' + Math.round((c.blockedUntil - now()) / 60) + ' min' : ''));
+    if (b365) say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +
       ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (l.detail3 ? ` · karta 3: ${l.detail3.reason}` : '') + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
   }, 30000);
   for (;;) {
+    if (!b365) { await sleep(60000); continue; }
     if (stats.stop) {      // blokácia / výzva na overenie: nič neskúšať, čakať na človeka
       say('⛔ ZASTAVENÉ:', stats.stop, '– po kontrole okna Bet365 tento program zavri a spusti znova.');
       await heartbeat(planner); await sleep(60000); continue;
