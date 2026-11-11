@@ -50,7 +50,7 @@ export function matchesRoute(actual, expected) {
 export function readExpression(domSrc, o) {
   return `(() => { const module = {exports: {}};
 ${domSrc}
-;const R = module.exports, o = ${JSON.stringify({now: o.now, prev: o.prev || [], clickAsian: !!o.clickAsian, diag: !!o.diag, heads: !!o.heads, expand: o.expand || []})};
+;const R = module.exports, o = ${JSON.stringify({now: o.now, prev: o.prev || [], clickAsian: !!o.clickAsian, keyAsian: !!o.keyAsian, diag: !!o.diag, heads: !!o.heads, expand: o.expand || []})};
 const prev = new Map(o.prev), href = location.href, main = document.querySelector('[role="main"]');
 const text = main ? (main.textContent || '') : '', body = document.body ? (document.body.textContent || '') : '';
 const out = {href, visible: document.visibilityState !== 'hidden', en: /Full Time Result|Asian Lines|Top Leagues|Both Teams to Score/.test(text), nocontent: /obsah sa nedá zobraziť|content (?:is not|cannot be) (?:available|displayed)/i.test(text)};
@@ -72,7 +72,13 @@ if (R.listId(href)) {
       const heading = card.querySelector('.rrb-e638');
       if (!heading || !['Alternatívne stávky - Ázijský hendikep', 'Alternative Asian Handicap'].includes((heading.textContent || '').trim())) continue;
       const box = card.querySelector('.pgu-0ab524');
-      if ((box && box.style && box.style.height === '0px') || !card.querySelector('.rgl-43895c')) { heading.click(); out.clicked = true; }
+      if ((box && box.style && box.style.height === '0px') || !card.querySelector('.rgl-43895c')) {
+        // 11. 11. 2026 (naživo): po kliknutí (skriptom aj myšou) sa dáta načítali, ale trh ostal zavretý; klávesom Enter na nadpise
+        // (nadpis je tlačidlo, role=button) sa otvoril hneď. Stránka preto nadpisu len dá zameranie a Enter pošle automat (altFocus).
+        const btn = card.querySelector('[role="button"]') || heading;
+        if (o.keyAsian && typeof btn.focus === 'function') { btn.focus(); if (document.activeElement === btn) out.altFocus = true; }
+        else { heading.click(); out.clicked = true; }
+      }
     }
   }
 }
@@ -243,7 +249,7 @@ async function visitLoop(job, d, url, isList, entered) {
   const id = isList ? '' : job.target.event_id;
   const wantMain = !isList && job.phase === 'main';
   const wantAsian = !isList && football(job.target) && job.target.markets.some(k => k.startsWith('ah_')) && !(d.asianOff && d.asianOff(job.target));
-  let prev = [], last = '', asked = false, matchedAt = 0, readyAt = 0, rows = -1, rowsAt = 0, lastList = null, lastHref = url;
+  let prev = [], last = '', asked = false, askedAt = 0, matchedAt = 0, readyAt = 0, rows = -1, rowsAt = 0, lastList = null, lastHref = url;
   let stage = 'main', tabAt = 0, tabTry = 0, ahAt = 0, expanded = false, cellsAt = 0;
   const fin = extra => ({status: 'done', t, ...extra});
   for (;;) {
@@ -256,7 +262,7 @@ async function visitLoop(job, d, url, isList, entered) {
     const altAh = d.altAh !== false;
     const clickAsian = altAh && stage === 'asian' && !asked;
     let r;
-    try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, clickAsian, diag: stage === 'main' && wantAsian, heads: stage === 'asian',
+    try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, clickAsian, keyAsian: clickAsian && !!d.tab.key, diag: stage === 'main' && wantAsian, heads: stage === 'asian',
       expand: stage === 'main' && !isList && !expanded ? (d.expand || []) : []}))); }
     catch (e) {
       if (d.tab.closed) return {status: 'closed'};
@@ -282,7 +288,9 @@ async function visitLoop(job, d, url, isList, entered) {
     }
     const data = r.data;
     if (data && data.event_id === id) {
-      if (r.clicked) asked = true;       // až keď sa nadpis alternatívnych čiar naozaj rozbalil (hneď po prepnutí záložky ešte nie je)
+      if (r.clicked) { asked = true; askedAt = now; }      // až keď sa nadpis alternatívnych čiar naozaj rozbalil (hneď po prepnutí záložky ešte nie je)
+      // Nadpis má zameranie -> jeden Enter (len rozbalenie trhu; nikdy kurz, tiket ani účet).
+      if (r.altFocus && !asked && d.tab.key) { asked = true; askedAt = now; t.alt = +age.toFixed(2); try { await d.tab.key('Enter'); } catch (_) {} }
       if (!matchedAt) { matchedAt = now; t.data = +age.toFixed(2); }
       const sig = JSON.stringify(data), mk = data.markets || [];
       // Odoslať hneď, ako sú ceny na stránke (overenie tipu nečaká); pri zmene ceny počas návštevy znova.
@@ -292,11 +300,14 @@ async function visitLoop(job, d, url, isList, entered) {
         if (!ahAt && mk.some(m => m.key.startsWith('ah_')) && sameEvent(r.href, id) && !matchesRoute(r.href, url)) { ahAt = now; t.ah = +age.toFixed(2); }
         // Bez klikania na alternatívne čiary netreba čakať celé 3 s: hlavný trh je vykreslený a 0,6 s nedal čiaru na .5
         // (celá/štvrťová čiara) -> hotovo. Naživo 11. 11.: 29 zo 41 návštev záložky takto čakalo zbytočne.
-        if (!altAh && !ahAt && r.ahCells > 0 && sameEvent(r.href, id) && !matchesRoute(r.href, url)) {
+        // To isté platí, keď zápas alternatívne čiary vôbec nemá (nadpis „Alternatívne stávky - Ázijský hendikep“ na záložke chýba).
+        const hasAlt = (r.heads || []).some(h => h === 'Alternatívne stávky - Ázijský hendikep' || h === 'Alternative Asian Handicap');
+        if ((!altAh || !hasAlt) && !asked && !ahAt && r.ahCells > 0 && sameEvent(r.href, id) && !matchesRoute(r.href, url)) {
           if (!cellsAt) cellsAt = now;
           else if (now - cellsAt >= 0.6) return fin({noAsian: true, early: true, href: r.href, heads: r.heads, keys: mk.map(m => m.key)});
         }
-        if (ahAt && now - ahAt >= 1) return fin({n: mk.length});       // 1 s na rozbalenie alternatívnych čiar
+        // 1 s od prvej čiary; po Enter-i na alternatívne čiary ešte aspoň 1,5 s na ich načítanie (inak by odišla len hlavná čiara)
+        if (ahAt && now - ahAt >= 1 && (!askedAt || now - askedAt >= 1.5)) return fin({n: mk.length, ah: mk.filter(m => m.key.startsWith('ah_')).length});
         // Záložka sa neprepla (kliknutý bol neaktívny prvok): skúsiť ďalšieho kandidáta, najviac 3.
         if (!ahAt && matchesRoute(r.href, url) && now - tabAt >= 1.2 && tabTry < 3) {
           let c = 'none'; try { c = await d.tab.evaluate(asianTabExpression(++tabTry)); } catch (_) {}

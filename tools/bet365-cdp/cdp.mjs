@@ -107,6 +107,13 @@ export class Tab {
     await new Promise(r => setTimeout(r, 60));
     for (const type of ['mousePressed', 'mouseReleased']) await this.s.send('Input.dispatchMouseEvent', {type, x, y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1}, 5000);
   }
+  // Kláves Enter na prvku, ktorý má práve zameranie (len nadpis zavretého trhu – rozbalenie; nikdy kurz, tiket ani účet).
+  async key() {
+    const p = {key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13};
+    await this.s.send('Input.dispatchKeyEvent', {type: 'keyDown', text: '\r', ...p}, 5000);
+    await new Promise(r => setTimeout(r, 60));
+    await this.s.send('Input.dispatchKeyEvent', {type: 'keyUp', ...p}, 5000);
+  }
   // Upratanie nepoužívanej pamäte stránky (garbage collection). 11. 11. 2026 naživo: okno po 40 min držalo ~1,6 GB,
   // po uprataní ~0,8 GB (JS halda 200 -> 20 MB, trvá ~0,7 s). Nič sa neposiela na web, stránka sa nemení.
   async gc() { await this.s.send('HeapProfiler.collectGarbage', {}, 10000).catch(() => {}); }

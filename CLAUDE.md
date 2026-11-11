@@ -455,3 +455,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Po reštarte Chrome (12:25) je okno automatu ODHLÁSENÉ: za 7 min 75 rôznych zápasov „stránka už nie je k dispozícii“ (ráno prihlásený:
   1 z 358) a každý taký zápas ide na server ako `bet365-unavailable-v1` (tip s ním sa nepošle). Prihlásenie robí len používateľ.
   Pamäť „gone/noAsian“ je len v pamäti programu – po každom reštarte programu sa všetky nedostupné zápasy skúsia raz znova.
+- **11. 11. 2026 ~15:00: ázijský handicap – alternatívne čiary sa otvárajú klávesom Enter.** Kliknutie (skriptom aj myšou) dáta načítalo,
+  ale trh ostal zavretý; nadpis je tlačidlo (`role=button`) a Enter ho otvorí hneď. Stránka nadpisu dá zameranie (`altFocus`), automat pošle
+  jeden Enter (`Tab.key`). Naživo: AH prečítaný pri 31 zo 68 zápasov (46 %, predtým 16 %), väčšinou 4 čiary (.5). Zvyšok: Bet365 záložku
+  neponúka („Tento obsah sa nedá zobraziť“) alebo zápas alternatívne čiary nemá. `alt_ah` je na PC znova zapnuté (predvolené).
+  Keď alternatívny trh na záložke nie je a hlavná čiara nekončí na .5, návšteva skončí 0,6 s po vykreslení (nie po 6 s).
