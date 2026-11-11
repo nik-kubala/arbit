@@ -42,7 +42,9 @@ export async function closeTab(base, id) {
 }
 
 export class Session {
-  constructor(wsUrl) { this.wsUrl = wsUrl; this.id = 0; this.wait = new Map(); this.closed = true; }
+  constructor(wsUrl) { this.wsUrl = wsUrl; this.id = 0; this.wait = new Map(); this.closed = true; this.handlers = new Map(); }
+  // Udalosti CDP (napr. Network.webSocketFrameReceived) – len čítanie toho, čo stránka sama dostáva.
+  on(method, fn) { this.handlers.set(method, fn); }
   open(timeout = 10000) {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl);
@@ -56,6 +58,7 @@ export class Session {
       });
       ws.addEventListener('message', ev => {
         let m; try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); } catch (_) { return; }
+        if (m.method) { const h = this.handlers.get(m.method); if (h) { try { h(m.params || {}); } catch (_) {} } return; }
         const w = m.id && this.wait.get(m.id);
         if (!w) return;
         this.wait.delete(m.id); clearTimeout(w.timer);
@@ -117,6 +120,12 @@ export class Tab {
   // Upratanie nepoužívanej pamäte stránky (garbage collection). 11. 11. 2026 naživo: okno po 40 min držalo ~1,6 GB,
   // po uprataní ~0,8 GB (JS halda 200 -> 20 MB, trvá ~0,7 s). Nič sa neposiela na web, stránka sa nemení.
   async gc() { await this.s.send('HeapProfiler.collectGarbage', {}, 10000).catch(() => {}); }
+  // Výraz, ktorý vracia Promise (napr. fetch v stránke) – počká na výsledok.
+  async evaluateAsync(expression, timeout = 30000) {
+    const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true}, timeout);
+    if (r.exceptionDetails) throw new Error('Požiadavka v stránke zlyhala');
+    return r.result ? r.result.value : undefined;
+  }
   async evaluate(expression) {
     const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true}, 10000);
     if (r.exceptionDetails) throw new Error('Čítanie stránky zlyhalo');

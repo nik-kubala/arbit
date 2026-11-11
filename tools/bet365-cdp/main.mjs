@@ -7,8 +7,12 @@ import zlib from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {closeTab, listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
 import {Planner, StandalonePlanner, runLane} from './core.mjs';
+import {NikeCollector, NIKE_HOME} from './nike.mjs';
+import {DoxxCollector, DOXX_HOME} from './doxx.mjs';
+import {FortunaCollector, FORTUNA_HOME} from './fortuna.mjs';
+import {TipsportCollector, TIPSPORT_HOME} from './tipsport.mjs';
 
-const VERSION = 'cdp-1.0.0';
+const VERSION = 'cdp-1.5.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const now = () => Date.now() / 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -21,7 +25,9 @@ function loadConfig() {
   const token = String(process.env.SUREBET_TOKEN || c.token || '');
   if (!/^https?:\/\/[^\s]+$/.test(server) || !token) throw new Error('Chýba adresa servera alebo token (config.json). Spusti bet365-automat.command (Mac) alebo bet365-automat.cmd (Windows).');
   const port = Number(process.env.SUREBET_CDP_PORT || c.port) || 9222;
-  return {server, token, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
+  // Čo má program zbierať: "sites": ["bet365", "nike"] v config.json (predvolene oboje).
+  const sites = (Array.isArray(c.sites) ? c.sites : String(process.env.SUREBET_SITES || 'bet365,nike').split(',')).map(x => String(x).trim().toLowerCase()).filter(Boolean);
+  return {server, token, sites, raw: c, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
     tabs: Math.min(4, Math.max(2, Number(c.tabs) || 4)),       // počet kariet: 2–4 (viac = vyššie riziko obmedzenia zo strany Bet365)
     // Pamäť Chrome: upratanie po každých gc_every návštevách karty (0 = vypnuté), výmena karty za novú každých recycle_min minút (0 = vypnuté).
     // Naživo 11. 11.: okno rastie ~250 MB za minútu, upratanie trvá ~0,7 s -> po každých 5 návštevách (pri 20 okno stihlo narásť na 1,3 GB).
@@ -103,7 +109,27 @@ async function shot(tab, name) {      // dočasná diagnostika: obrázok stránk
   fs.mkdirSync(path.join(HERE, 'shots'), {recursive: true});
   fs.writeFileSync(path.join(HERE, 'shots', name + '.jpg'), Buffer.from(r.data, 'base64'));
 }
-const upload = async item => { up.queue.push(item); await flush(); };
+// Záznam na backtest (voliteľné, config.json: "record_sec": 120): raz za record_sec uloží do priečinka record/ posledné odpovede
+// vlastných zberačov (to isté, čo ide na server) ako jeden .json.gz – dá sa nimi prehrať kód ľubovoľnej vetvy bez zmeny servera.
+// Sám sa vypne po record_minutes (predvolene 45) a drží najviac 40 súborov. Na zber ani na odosielanie nemá vplyv.
+const REC = {sec: Math.max(0, Number(cfg.raw.record_sec) || 0), until: now() + 60 * Math.min(240, Number(cfg.raw.record_minutes) || 45), last: new Map()};
+const recKeep = item => { if (REC.sec && now() < REC.until && item && item.data && !/__surebet_/.test(item.url || '')) REC.last.set(item.url + '|' + JSON.stringify(item.body ?? null), {url: item.url, body: item.body ?? null, data: item.data, ts: item.captured_at || now()}); };
+function recDump() {
+  if (!REC.sec || now() >= REC.until || !REC.last.size) return;
+  try {
+    const t = now(), dir = path.join(HERE, 'record');
+    for (const [k, v] of REC.last) if (t - v.ts > 660) REC.last.delete(k);
+    fs.mkdirSync(dir, {recursive: true});
+    const tmp = path.join(dir, 'snap.tmp'), fail = e => say('Záznam na backtest zlyhal:', (e && e.message) || e);
+    // stlačenie aj zápis bežia mimo hlavného vlákna, aby záznam nebrzdil plánovanie požiadaviek
+    zlib.gzip(JSON.stringify({at: t, items: [...REC.last.values()]}), (e, buf) => e ? fail(e) : fs.writeFile(tmp, buf, e2 => e2 ? fail(e2) : fs.rename(tmp, path.join(dir, 'snap-' + Math.round(t) + '.json.gz'), e3 => {
+      if (e3) return fail(e3);
+      try { for (const f of fs.readdirSync(dir).filter(f => /^snap-\d+\.json\.gz$/.test(f)).sort().slice(0, -40)) fs.unlinkSync(path.join(dir, f)); } catch (_) {}
+    })));
+  } catch (e) { say('Záznam na backtest zlyhal:', e.message || e); }
+}
+if (REC.sec) setInterval(recDump, REC.sec * 1000);
+const upload = async item => { recKeep(item); up.queue.push(item); await flush(); };
 
 async function loadPlan() {
   try { const r = await api('/api/ingest-wanted?source=cdp'); if (r.ok) plan = await r.json(); } catch (_) {}
@@ -172,18 +198,116 @@ async function session(planner) {
   return results;
 }
 
+// --- Niké: vlastná karta na nike.sk, požiadavky vykonáva stránka, plánuje ich tento program (nike.mjs).
+const nike = {collector: null, connected: false};
+async function nikeLoop() {
+  const stateFile = path.join(HERE, 'nike-state.json');
+  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw,
+    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
+    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  for (;;) {
+    let tab = null;
+    try {
+      await version(cfg.base);
+      tab = await ownTab('nike');
+      await tab.navigate(NIKE_HOME);
+      await sleep(8000);                         // nech sa stránka najprv sama načíta
+      const col = new NikeCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
+      nike.collector = col; nike.connected = true;
+      say('Niké: karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, zoznamy každých ' + col.roundSec + ' s).');
+      const why = await col.run(() => tab.closed);
+      say(why === 'page' ? 'Niké: stránka neodpovedá – otváram ju znova.' : 'Niké: karta bola zatvorená – otvorím novú.');
+    } catch (e) {
+      if (nike.connected) say('Niké: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+    }
+    nike.connected = false;
+    try { tab && tab.s.close(); } catch (_) {}
+    await sleep(5000);
+  }
+}
+
+// --- Fortuna, DOXXbet: vlastná karta na stránke stávkovky, rovnaký postup ako pri Niké (fortuna.mjs, doxx.mjs).
+const fortuna = {collector: null, connected: false}, doxx = {collector: null, connected: false};
+async function siteLoop(box, key, label, home, Collector) {
+  const stateFile = path.join(HERE, key + '-state.json');
+  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw,
+    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
+    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  for (;;) {
+    let tab = null;
+    try {
+      await version(cfg.base);
+      tab = await ownTab(key);
+      await tab.navigate(home);
+      await sleep(8000);
+      const col = new Collector({...d, evalAsync: e => tab.evaluateAsync(e, 35000)});
+      box.collector = col; box.connected = true;
+      say(label + ': karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, zoznamy každých ' + col.roundSec + ' s).');
+      const why = await col.run(() => tab.closed);
+      say(label + (why === 'page' ? ': stránka neodpovedá – otváram ju znova.' : ': karta bola zatvorená – otvorím novú.'));
+    } catch (e) {
+      if (box.connected) say(label + ': spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+    }
+    box.connected = false;
+    try { tab && tab.s.close(); } catch (_) {}
+    await sleep(5000);
+  }
+}
+
+// --- Tipsport: neprihlásená karta na tipsport.sk, jedna požiadavka naraz, najviac 1/s (tipsport.mjs).
+const tipsport = {collector: null, connected: false};
+let verify = {};
+async function loadVerify() {
+  try { const r = await api('/api/ingest-verify'); if (r.ok) verify = await r.json(); } catch (_) {}
+}
+async function tipsportLoop() {
+  const stateFile = path.join(HERE, 'tipsport-state.json');
+  const d = {now, sleep, upload, plan: () => plan, verify: () => verify, say, cfg: cfg.raw,
+    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
+    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  setInterval(loadVerify, 2000);
+  for (;;) {
+    let tab = null;
+    try {
+      await version(cfg.base);
+      tab = await ownTab('tipsport');
+      await tab.navigate(TIPSPORT_HOME);
+      await sleep(8000);
+      const col = new TipsportCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
+      tipsport.collector = col; tipsport.connected = true;
+      say('Tipsport: karta pripravená, zber beží (najviac ' + col.rate.toFixed(2) + ' požiadavky/s, zoznam športu každých ' + col.listSec + ' s).');
+      const why = await col.run(() => tab.closed);
+      say(why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
+    } catch (e) {
+      if (tipsport.connected) say('Tipsport: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+    }
+    tipsport.connected = false;
+    try { tab && tab.s.close(); } catch (_) {}
+    await sleep(5000);
+  }
+}
+
+
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs'].map(f => path.join(HERE, f));
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
+// Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
+const STOP = path.join(HERE, 'stop.txt');
+setInterval(() => { try { if (fs.readFileSync(STOP, 'utf8').trim() === '1') { fs.writeFileSync(STOP, '0'); say('Zastavené na požiadanie (stop.txt). Okná Bet365 môžeš zavrieť.'); process.exit(0); } } catch (_) {} }, 3000);
 setInterval(() => { if (mtimes() !== startMtimes) { say('Našiel som novú verziu programu – spúšťam znova.'); process.exit(75); } }, 5000);
 
 async function main() {
-  domSrc();
+  const b365 = cfg.sites.includes('bet365');
+  if (b365) domSrc();
   const planner = cfg.standalone ? new StandalonePlanner(() => plan, now, {detailHours: cfg.detailHours, skip: cfg.skip, serverTargets: cfg.serverTargets, sports: cfg.sports}) : new Planner(() => plan, now);
-  say('Bet365 automat', VERSION, '· server', cfg.server, '· Chrome', cfg.base, cfg.standalone ? '· NEZÁVISLÝ režim (plán si zostavuje sám)' : '· plán zo servera');
-  if (cfg.standalone) {
+  say('Automat', VERSION, '· zbiera:', cfg.sites.join(', '), '· server', cfg.server, '· Chrome', cfg.base, cfg.standalone ? '· Bet365 NEZÁVISLÝ režim (plán si zostavuje sám)' : '· Bet365 plán zo servera');
+  if (cfg.sites.includes('nike')) nikeLoop();
+  if (cfg.sites.includes('tipsport')) tipsportLoop();
+  if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);
+  if (cfg.sites.includes('doxxbet')) siteLoop(doxx, 'doxxbet', 'DOXXbet', DOXX_HOME, DoxxCollector);
+  if (cfg.standalone && b365) {
     // Stav nezávislého režimu (katalóg líg, kedy bola ktorá liga čítaná, známe zápasy) prežije reštart programu.
     const SFILE = path.join(HERE, 'standalone.json');
     try { planner.load(JSON.parse(fs.readFileSync(SFILE, 'utf8'))); } catch (_) {}
@@ -192,11 +316,21 @@ async function main() {
   }
   setInterval(loadPlan, 1000); loadPlan();
   setInterval(flush, 250);
-  setInterval(() => heartbeat(planner), 9000);
+  if (b365) setInterval(() => heartbeat(planner), 9000);      // hlásenie „cdp“ uspí Bet365 automat v rozšírení – len keď Bet365 naozaj čítame
   setInterval(() => {
-    const l = stats.lanes, s = cfg.standalone ? planner.stats() : null;
-    say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +
-      (s ? ` · ligy a turnaje: ${s.ok} so zápasmi (tenis ${s.tennis}), ${s.empty} prázdnych, ${s.fresh} nových · futbalové zápasy: ${s.fixtures} (do 24 h ${s.soon})` : '') +
+    const l = stats.lanes, c = nike.collector, tc = tipsport.collector, s = cfg.standalone && b365 ? planner.stats() : null;
+    const fc = fortuna.collector;
+    if (fc) say(`Fortuna: požiadaviek ${fc.stat.ok} (zoznamy ${fc.stat.lists}, detaily ${fc.stat.details}) · zápasov ${fc.stat.events} · chyby ${fc.stat.fail + fc.stat.timeout}` +
+      ` · tempo ${fc.rate.toFixed(1)}/s` + (fc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((fc.blockedUntil - now()) / 60) + ' min' : ''));
+    const dc = doxx.collector;
+    if (dc) say(`DOXXbet: požiadaviek ${dc.stat.ok} (zoznamy ${dc.stat.lists}, detaily ${dc.stat.details}) · zápasov ${dc.stat.events} · chyby ${dc.stat.fail + dc.stat.timeout}` +
+      ` · tempo ${dc.rate.toFixed(1)}/s` + (dc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((dc.blockedUntil - now()) / 60) + ' min' : ''));
+    if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.stat.lists}, detaily ${tc.stat.details}, overenia ${tc.stat.verifies}) · zápasov v zoznamoch ${tc.events} · chyby ${tc.stat.fail + tc.stat.timeout}` +
+      ` · tempo ${tc.rate.toFixed(2)}/s` + (tc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((tc.blockedUntil - now()) / 60) + ' min' : ''));
+    if (c) say(`Niké: požiadaviek ${c.stat.ok} (zoznamy ${c.stat.lists}, detaily ${c.stat.details}) · zápasov v zoznamoch ${c.stat.events} · chyby ${c.stat.fail + c.stat.timeout}` +
+      ` · tempo ${c.rate.toFixed(1)}/s` + (c.blocked() ? ' · ⛔ blokované ešte ' + Math.round((c.blockedUntil - now()) / 60) + ' min' : ''));
+    if (b365) say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +
+      (s ? ` · ligy a turnaje: ${s.ok} so zápasmi (tenis ${s.tennis}), ${s.empty} prázdnych, ${s.fresh} nových · futbalové zápasy: ${s.fixtures} (do 24 h ${s.soon}) · obsah Bet365: ${s.content}` : '') +
       ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (l.detail3 ? ` · karta 3: ${l.detail3.reason}` : '') + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
     // Stav pre kontrolu bez čierneho okna (žiadne tajné údaje): čo program robí a či server dáta prijíma.
     try { fs.writeFileSync(path.join(HERE, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,
@@ -205,6 +339,7 @@ async function main() {
   }, 30000);
   let downSince = 0;
   for (;;) {
+    if (!b365) { await sleep(60000); continue; }
     if (stats.stop) {      // blokácia / výzva na overenie: nič neskúšať, čakať na človeka
       say('⛔ ZASTAVENÉ:', stats.stop, '– po kontrole okna Bet365 tento program zavri a spusti znova.');
       await heartbeat(planner); await sleep(60000); continue;

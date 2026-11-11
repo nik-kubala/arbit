@@ -52,6 +52,7 @@ SETTINGS = {
     "BET365_CHROME_STANDALONE": ("Bet365 Chrome: detail smie doplniť trhy aj bez PulseScore (0/1)", "number"),
     "HYBRID_SHADOW": ("Hybrid v tieni: spočíta hybrid vedľa ostrého skenu a porovná (0/1), výsledok /api/hybrid-shadow", "number"),
     "HYBRID_ENABLED": ("Hybrid Fortuna a Tipsport: PulseScore + Chrome pre staré/chýbajúce dáta (0/1)", "number"),
+    "MATCH_V2": ("Párovanie zápasov v2 – ženy ž., HC/AD, krátke názvy, posunutý čas (0/1); rozdiel v /api/status → match_diff", "number"),
     "HYBRID_PS_MAX_AGE_SEC": ("Hybrid: PulseScore považovať za čerstvý do X sekúnd", "number"),
     "HYBRID_CHROME_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre zápasy do 32 hodín", "number"),
     "HYBRID_CHROME_FAR_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre vzdialené zápasy (predvolene 360 s)", "number"),
@@ -105,6 +106,10 @@ SETTINGS = {
     "BET365_DETAIL_INTERVAL_SEC": ("Bet365 over/under + handicap – pauza medzi kolami líg (s)", "number"),
     "BET365_DETAIL_HOT_HOURS": ("Bet365 detail – ligy so zápasom do X hodín sťahovať každé kolo", "number"),
     "BET365_DETAIL_WARM_SEC": ("Bet365 detail – ostatné ligy (zápasy neskôr) raz za X s", "number"),
+    "GUIDE_URL": ("Odkaz na celý návod v pripnutej správe kanála (verejne zdieľaný dokument)", "text"),
+    "ALERT_CHAT_IDS": ("Upozornenia zberačov len súkromne týmto Telegram ID (čiarkou, napr. 123,456) – svoje ID zistíš: napíš botovi súkromne /id", "text"),
+    "ALERT_STALE_MIN": ("Upozornenie do Telegramu, keď zberač X minút nepošle dáta alebo ho stávkovka zablokuje (0 = vypnuté)", "number"),
+    "PULSESCORE_OFF": ("PulseScore vypnutý: 1 = vôbec sa nepýtať (len vlastné zberače), 0 = zapnutý", "number"),
     "PROVIDERS": ("Zdroje", "providers"),
     "PULSESCORE_SPORTS": ("Tipsport – športy", "text"),
     "BET365_SPORTS": ("Bet365 – športy", "text"),
@@ -853,6 +858,39 @@ def create_app() -> Flask:
             all_ok = all_ok and ok
         return jsonify(ok=all_ok, output=" · ".join(out))
 
+    @app.post("/api/guide-pin")
+    def guide_pin():
+        """Pošle návod do kanála s tipmi a pripne ho (opakovane: len prepíše tú istú správu)."""
+        from . import config as cfg, guide
+        env = envfile.read()
+        cfg.TELEGRAM_TOKEN = env.get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
+        cfg.TELEGRAM_CHAT_ID = env.get("TELEGRAM_CHAT_ID") or cfg.TELEGRAM_CHAT_ID
+        cfg.GUIDE_URL = env.get("GUIDE_URL", "")     # prázdne = bez odkazu
+        out = guide.publish()
+        return jsonify(ok=out.startswith("Návod"), output=out)
+
+    @app.get("/api/guide-check")
+    def guide_check():
+        """Je pripnutá správa v kanáli aktuálny návod?"""
+        from . import config as cfg, guide
+        env = envfile.read()
+        cfg.TELEGRAM_TOKEN = env.get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
+        cfg.TELEGRAM_CHAT_ID = env.get("TELEGRAM_CHAT_ID") or cfg.TELEGRAM_CHAT_ID
+        cfg.GUIDE_URL = env.get("GUIDE_URL", "")     # prázdne = bez odkazu
+        out = guide.check()
+        return jsonify(ok=out.startswith("✅"), output=out)
+
+    @app.post("/api/alert-test")
+    def alert_test():
+        """Skúšobné upozornenie zberačov – ide tam, kam skutočné (ALERT_CHAT_IDS, súkromne)."""
+        from . import alerts, config as cfg
+        ids = [x.strip() for x in (envfile.read().get("ALERT_CHAT_IDS") or "").split(",") if x.strip()]
+        if not ids:
+            return jsonify(ok=False, output="ALERT_CHAT_IDS nie je nastavené.")
+        cfg.ALERT_CHAT_IDS, cfg.TELEGRAM_TOKEN = ids, envfile.read().get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
+        res = alerts.deliver_report(alerts.status_report())
+        return jsonify(ok=all(res.values()), output=" · ".join(f"{k}: {'odoslané' if v else 'NEodoslané'}" for k, v in res.items()))
+
     @app.post("/api/telegram-test-tip")
     def telegram_test_tip():
         """Pošle testovací surebet (🧪 TEST) do Telegramu – na skúšku tlačidiel kalkulačky."""
@@ -886,6 +924,19 @@ def create_app() -> Flask:
             hint = {401: "neplatný token", 403: "token nemá prístup", 404: "repozitár/vetva neexistuje alebo token nemá prístup"}
             return jsonify(error=f"GitHub {r.status_code}: {hint.get(r.status_code, r.text[:150])}"), 502
         return apply_zip(r.content, version_label=f"{repo}@{branch}")
+
+    @app.get("/surebety")
+    def seen_page():
+        from .seen import PAGE
+        return Response(PAGE, mimetype="text/html")
+
+    @app.get("/api/seen")
+    def seen_report():
+        """Všetky nájdené prematch surebety (aj neodoslané): hours=24, min=3 (zisk %), dur=0 (trvanie s), limit=100."""
+        from .seen import load, summary
+        a = request.args
+        return jsonify(summary(load(), hours=a.get("hours", 24, type=float) or 24, min_profit=a.get("min", 0, type=float) or 0,
+                               min_dur=a.get("dur", 0, type=float) or 0, limit=min(a.get("limit", 100, type=int) or 100, 1000)))
 
     @app.get("/api/crypto-report")
     def crypto_report():
@@ -1089,7 +1140,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 .tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
 </style></head><body>
 <header><div class="bar"><h1>💰 Surebet</h1><span id="svc" class="pill">…</span>
-<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <a class="btn" href="/kontrola" style="text-decoration:none">📈 Verzie</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
+<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/surebety" style="text-decoration:none">📊 Surebety</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <a class="btn" href="/kontrola" style="text-decoration:none">📈 Verzie</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
 <main id="main"></main><div id="toast"></div>
 <script>
 const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];

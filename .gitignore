@@ -41,3 +41,6 @@ regression_baseline.json
 tools/bet365-cdp/config.json
 tools/bet365-cdp/state.json
 tools/bet365-cdp/visits.log*
+surebets_seen.jsonl
+surebets_seen_open.json
+alerts_state.json

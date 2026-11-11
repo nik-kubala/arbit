@@ -1280,6 +1280,25 @@ def run():
         text = "{}"
         def json(self): return {}
     _oldp = (_PSP.until, _PSP.hits)
+    # 11. 11. 10:30: po konci pauzy sa zdroje nesmú zobudiť naraz (hneď ďalšie 429 -> nová pauza donekonečna) – postupný nábeh
+    import threading as _th
+    _oldr = (_PSP.MARGIN_SEC, _PSP.RAMP_GAP_SEC, _PSP.RAMP_SEC, _PSP.streak, _PSP._slot)
+    try:
+        _PSP.MARGIN_SEC, _PSP.RAMP_GAP_SEC, _PSP.RAMP_SEC, _PSP.streak, _PSP._slot = 0.05, 0.06, 5.0, 1, 0.0
+        _PSP.until = time.time() + 0.05            # pauza končí o chvíľu
+        _woke = []
+        _ts = [_th.Thread(target=lambda: (_PSP.wait(), _woke.append(time.time()))) for _ in range(5)]
+        _t0 = time.time(); [t.start() for t in _ts]; [t.join(5) for t in _ts]
+        _woke.sort()
+        assert len(_woke) == 5 and _woke[0] - _t0 >= 0.09, _woke                     # až po pauze + rezerve
+        assert all(b - a >= 0.05 for a, b in zip(_woke, _woke[1:])), [b - a for a, b in zip(_woke, _woke[1:])]   # po jednom
+        _PSP.until = time.time() - 100; _t1 = time.time(); _PSP.wait(); assert time.time() - _t1 < 0.05   # dávno po pauze: bez čakania
+        _PSP.until = 0; _t1 = time.time(); _PSP.wait(); assert time.time() - _t1 < 0.05                   # žiadna pauza: bez čakania
+        _PSP.until = time.time() - 1; _PSP.streak = 1
+        assert _PSP.note(_R429()) and _PSP.streak == 2                                # nová pauza hneď po predošlej = pomalší nábeh
+        _u = _PSP.until; _PSP.note(_R429()); assert _PSP.streak == 2 and _PSP.until - _u < 1   # to isté hlásenie znova sa neráta
+    finally:
+        _PSP.MARGIN_SEC, _PSP.RAMP_GAP_SEC, _PSP.RAMP_SEC, _PSP.streak, _PSP._slot = _oldr
     try:
         _PSP.until = 0
         _t0 = time.time()
@@ -1302,6 +1321,18 @@ def run():
             _psm.RateLimiter.wait = _oldrl
     finally:
         _PSP.until, _PSP.hits = _oldp
+    # 11. 11.: tip sa nesmie poslať znova, keď sa zmení množina ID zápasu (Tipsport vypadol/vrátil sa)
+    _snt = {"tennis|b365:111|ts:222": {"profit": 7.97, "at": 100.0, "mid": 5},
+            "silent|tennis|b365:999": {"profit": 4.0, "at": 50.0},
+            "soccer|b365:111": {"profit": 3.0, "at": 300.0}}
+    assert _m23._prev_by_refs(_snt, "tennis|b365:111")["profit"] == 7.97           # Tipsport chýba -> nájde
+    assert _m23._prev_by_refs(_snt, "tennis|b365:111|ts:777")["mid"] == 5          # iné ID Tipsportu, rovnaký Bet365
+    assert _m23._prev_by_refs(_snt, "tennis|ts:222")["profit"] == 7.97
+    assert _m23._prev_by_refs(_snt, "tennis|b365:999") is None                      # tichý tip nie je odoslaný tip
+    assert _m23._prev_by_refs(_snt, "live|tennis|b365:111") is None                 # live ≠ prematch
+    assert _m23._prev_by_refs(_snt, "tennis|b365:1111") is None                     # iné ID (podreťazec) nie
+    assert _m23._prev_by_refs(_snt, "tennis|Sun|Harris|2026") is None
+    assert _m23._resend_decision(_m23._prev_by_refs(_snt, "tennis|b365:111"), 7.97, False, False, 200.0) == "skip"
     print("Všetky testy prešli ✅")
 
 
