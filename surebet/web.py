@@ -869,6 +869,17 @@ def create_app() -> Flask:
         out = guide.publish()
         return jsonify(ok=out.startswith("Návod"), output=out)
 
+    @app.get("/api/guide-check")
+    def guide_check():
+        """Je pripnutá správa v kanáli aktuálny návod?"""
+        from . import config as cfg, guide
+        env = envfile.read()
+        cfg.TELEGRAM_TOKEN = env.get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
+        cfg.TELEGRAM_CHAT_ID = env.get("TELEGRAM_CHAT_ID") or cfg.TELEGRAM_CHAT_ID
+        cfg.GUIDE_URL = env.get("GUIDE_URL") or cfg.GUIDE_URL
+        out = guide.check()
+        return jsonify(ok=out.startswith("✅"), output=out)
+
     @app.post("/api/alert-test")
     def alert_test():
         """Skúšobné upozornenie zberačov – ide tam, kam skutočné (ALERT_CHAT_IDS, súkromne)."""

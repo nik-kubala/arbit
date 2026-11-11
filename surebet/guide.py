@@ -96,12 +96,18 @@ def publish(chat_id: str | None = None, url: str | None = None) -> str:
     except (OSError, ValueError):
         st = {}
     mid = st.get("mid") if str(st.get("chat")) == str(chat) else None
+    if not mid:                      # 11. 11.: guide_pin.json chýbal -> prepísať aktuálne pripnutú správu bota
+        pin = _pinned(chat)
+        if pin and pin.get("from_bot"):
+            mid = pin["message_id"]
+    why = ""
     if mid:
         r = _api("editMessageText", chat_id=chat, message_id=mid, text=body, parse_mode="HTML",
                  disable_web_page_preview=True)
         if r.get("ok") or "not modified" in str(r.get("description", "")):
+            STATE.write_text(json.dumps({"chat": str(chat), "mid": mid}), encoding="utf-8")
             return f"Návod prepísaný (správa {mid}, pripnutá ostáva)."
-        # správa medzitým zmazaná -> poslať novú
+        why = f" (prepísanie správy {mid} zlyhalo: {str(r.get('description', ''))[:120]})"
     r = _api("sendMessage", chat_id=chat, text=body, parse_mode="HTML", disable_web_page_preview=True)
     if not r.get("ok"):
         return "Odoslanie zlyhalo: " + str(r.get("description", r))[:200]
@@ -111,7 +117,34 @@ def publish(chat_id: str | None = None, url: str | None = None) -> str:
     if not p.get("ok"):
         return (f"Návod odoslaný (správa {mid}), ale pripnúť sa nedal: {p.get('description', '')[:150]}. "
                 "Bot musí byť v kanáli admin s právom upravovať/pripínať správy – alebo ho pripni ručne.")
-    return f"Návod odoslaný a pripnutý (správa {mid})."
+    return f"Návod odoslaný a pripnutý (správa {mid}){why}."
+
+
+def _pinned(chat) -> dict | None:
+    """Aktuálne pripnutá správa kanála: {message_id, text, from_bot}."""
+    r = _api("getChat", chat_id=chat)
+    pm = (r.get("result") or {}).get("pinned_message") if r.get("ok") else None
+    if not pm:
+        return None
+    me = _api("getMe").get("result") or {}
+    sender = (pm.get("from") or {}).get("id") or (pm.get("sender_chat") or {}).get("id")
+    # v kanáli správu bota podpisuje kanál (sender_chat), nie bot – berieme ju ako botovu, ak ju nemá iný bot/človek
+    from_bot = sender in (me.get("id"), (r.get("result") or {}).get("id")) or pm.get("author_signature") is None
+    return {"message_id": pm.get("message_id"), "text": pm.get("text") or "", "from_bot": bool(from_bot)}
+
+
+def check(chat_id: str | None = None) -> str:
+    """Overí, či pripnutá správa v kanáli je aktuálny návod (porovná text bez formátovania)."""
+    import re
+    chat = chat_id or config.TELEGRAM_CHAT_ID
+    pin = _pinned(chat)
+    if not pin:
+        return "V kanáli nie je pripnutá žiadna správa."
+    want = html.unescape(re.sub(r"<[^>]+>", "", text(config.GUIDE_URL)))
+    norm = lambda x: " ".join(x.split())
+    if norm(pin["text"]) == norm(want):
+        return f"✅ Pripnutá správa {pin['message_id']} je aktuálny návod."
+    return f"❌ Pripnutá správa {pin['message_id']} NIE JE aktuálny návod (začína: {pin['text'][:60]!r})."
 
 
 if __name__ == "__main__":

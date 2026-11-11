@@ -29,11 +29,40 @@ class Guide(unittest.TestCase):
         with patch.object(guide, "_api", api), patch.object(guide, "STATE", d / "g.json"), \
                 patch.object(config, "TELEGRAM_TOKEN", "1:T"), patch.object(config, "TELEGRAM_CHAT_ID", "-100"):
             self.assertIn("pripnutý", guide.publish(url=""))
-            self.assertEqual(calls, ["sendMessage", "pinChatMessage"])
+            self.assertEqual(calls, ["getChat", "sendMessage", "pinChatMessage"])
             self.assertEqual(json.loads((d / "g.json").read_text())["mid"], 77)
             calls.clear()
             self.assertIn("prepísaný", guide.publish(url=""))
             self.assertEqual(calls, ["editMessageText"])
+
+    def test_missing_state_edits_pinned(self):
+        calls = []
+
+        def api(method, **kw):
+            calls.append(method)
+            if method == "getChat":
+                return {"ok": True, "result": {"id": -100, "pinned_message": {"message_id": 340, "text": "stary",
+                                                                                "sender_chat": {"id": -100}}}}
+            if method == "getMe":
+                return {"ok": True, "result": {"id": 1}}
+            return {"ok": True, "result": {"message_id": 340}}
+        d = Path(tempfile.mkdtemp())
+        with patch.object(guide, "_api", api), patch.object(guide, "STATE", d / "g.json"), \
+                patch.object(config, "TELEGRAM_TOKEN", "1:T"), patch.object(config, "TELEGRAM_CHAT_ID", "-100"):
+            self.assertIn("prepísaný (správa 340", guide.publish(url=""))
+        self.assertNotIn("sendMessage", calls)
+
+    def test_check(self):
+        import html as h, re
+        want = h.unescape(re.sub(r"<[^>]+>", "", guide.text("")))
+
+        def api(method, **kw):
+            if method == "getChat":
+                return {"ok": True, "result": {"id": -100, "pinned_message": {"message_id": 343, "text": want}}}
+            return {"ok": True, "result": {"id": 1}}
+        with patch.object(guide, "_api", api), patch.object(config, "GUIDE_URL", ""), \
+                patch.object(config, "TELEGRAM_CHAT_ID", "-100"):
+            self.assertTrue(guide.check().startswith("✅"))
 
     def test_pin_refused(self):
         def api(method, **kw):
