@@ -475,3 +475,16 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **11. 11. 2026 12:12: Niké na Macu zrýchlené na žiadosť používateľa** – v `config.json` na Macu `nike_rps=10`, `nike_round_sec=5` (predvolené v kóde ostáva 5 / 10).
   Meranie: ~7,6 požiadavky/s (627 za 82 s; zoznamy 221, detaily 406), 0 chýb, žiadny blok; pri 5/s a 10 s to bolo ~4,2/s. Na Macu zbiera Niké súčasne
   aj rozšírenie. Bet365 automat teraz vylepšuje INÝ Claude (používateľ 12:10) – `core.mjs` a `bet365-dom.js` nemeniť, balík pre Windows s Bet365 zatiaľ nerobiť.
+
+- **11. 11. 2026 12:40: ZBERAČ TIPSPORTU v automate (`tools/bet365-cdp/tipsport.mjs`, automat cdp-1.2.0, vetva `feature/bet365-cdp`) – na Macu beží, server časť NEnasadená (čaká na „daj do main a nasaď“).**
+  Používateľ: „čo ďalej chceme je Tipsport“, „už tam nepodávam tikety“. Neprihlásená karta tipsport.sk v okne automatu, požiadavky vykoná stránka.
+  `POST /rest/offer/v2/offer?limit=1000` s telom `{type:"SUPERSPORT", id:<šport>, …}` vráti CELÝ šport v jednej odpovedi (futbal 16, tenis 43, hokej 23,
+  volejbal 47; spolu ~1 215 zápasov) – len prvá záložka „Zápas“ (stĺpce 1 / 10 / 0 / 02 / 2); ostatné záložky (góly, handicap…) prídu prázdne a tvar filtra
+  sa nepodarilo zistiť -> ďalšie trhy len z detailu `GET /rest/offer/v3/matches/ID`. **Pevný strop 1 požiadavka/s, vždy len jedna naraz** (10. 11. pri 2/s blok),
+  viac kariet nepomáha a nepridávať. Poradie: overenie tipu (`/api/ingest-verify`) -> zoznam športu (každých `tipsport_list_sec` 30 s) -> horúce (15 s) ->
+  hľadané (prvých 60 po 90 s, ostatné 300 s). 403/429: 30 min stop, tempo ×0,75 (`tipsport-state.json`). `config.json`: `sites` + "tipsport" (predvolene NIE je).
+  Server: `URL_RULES` prijme aj `v2/offer` (telo požiadavky = šport -> vlastný súbor), `parse_tipsport` -> zápasy so stávkovkou **TipsportCZ** (origin chrome,
+  ref = ID zápasu, odkaz tipsport.sk) – existujúce overenie/overlay/near fungujú bez zmeny; `_tipsport_prefer_web` (zápas z webu nepoužije Tipsport z PulseScore),
+  `wanted.tipsport`/`hot.tipsport` (spárované zápasy), `TIPSPORT_WEB_FEED=1` (návrat 0). Testy: `node tools/bet365-cdp/test-tipsport.mjs`,
+  `python -m unittest surebet.test_tipsport_web`. Unittesty spúšťať po moduloch (`discover` padá na importoch). Dočasný prieskum `probe()` z main.mjs odstránený.
+  Pozn.: podmienky Tipsportu strojový zber zakazujú (`TIPSPORT_COVERAGE_ARCHITECTURE_PLAN.md`) – používateľ riziko pozná; žiadne obchádzanie blokov.
