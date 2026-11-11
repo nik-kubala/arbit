@@ -46,6 +46,13 @@ if (-not (Port-Up)) {
     "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
     "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
   ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+  if (-not $chrome) {      # iné miesto inštalácie: Windows si ho pamätá v registri (App Paths)
+    foreach ($k in 'HKCU:', 'HKLM:', 'HKLM:\SOFTWARE\WOW6432Node') {
+      $root = if ($k -like '*WOW*') { $k } else { "$k\SOFTWARE" }
+      try { $v = (Get-ItemProperty "$root\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe" -ErrorAction Stop).'(default)' } catch { $v = $null }
+      if ($v -and (Test-Path $v.Trim('"'))) { $chrome = $v.Trim('"'); break }
+    }
+  }
   if (-not $chrome) { Pause-Exit 'Nenašiel som Google Chrome (chrome.exe). Nainštaluj Google Chrome a spusti znova.' }
   Write-Host "Spúšťam samostatné okno Chrome (vlastný profil: $ProfDir)…"
   New-Item -ItemType Directory -Force -Path $ProfDir | Out-Null
