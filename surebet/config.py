@@ -61,6 +61,11 @@ BET365_WEB_WAIT = float(os.getenv("BET365_WEB_WAIT", "25"))   # s; bez odpovede 
 # Stránka zápasu „nie je k dispozícii“: 1 = tip zahodiť, 0 = poslať s ⚠️. 10. 11.: pri ITF tenise vedie odkaz z PulseScore
 # na mŕtvu adresu, hoci zápas na Bet365 je (Taka Yua – Lomakin: surebet platil aj pri skutočnom kurze 1,63) -> predvolene 0.
 BET365_UNAVAILABLE_REJECT = os.getenv("BET365_UNAVAILABLE_REJECT", "0") == "1"
+# 11. 11. 2026: Tipsport zo samostatného zberača (zoznamy športov z tipsport.sk) ako zdroj kurzov. 0 = vypnuté.
+PULSESCORE_OFF = os.getenv("PULSESCORE_OFF", "0") == "1"   # 1 = PulseScore sa vôbec nepýtať (len vlastné zberače)
+ALERT_STALE_MIN = float(os.getenv("ALERT_STALE_MIN", "5"))   # Telegram: zberač X min bez dát / blok stávkovky (0 = vypnuté)
+SEEN_LOG = os.getenv("SEEN_LOG", "1") == "1"      # záznam všetkých nájdených surebetov do surebets_seen.jsonl (návrat 0)
+TIPSPORT_WEB_FEED = os.getenv("TIPSPORT_WEB_FEED", "1") == "1"
 TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "5"))   # 9. 11.: 8 -> 5 s
 # „takmer surebety“ s Tipsportom dotiahnuť z tipsport.sk vopred – max. toľko zápasov za minútu (účet používateľa!)
 TIPSPORT_NEAR_PER_MIN = int(os.getenv("TIPSPORT_NEAR_PER_MIN", "6"))
@@ -315,6 +320,8 @@ BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # 
 BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
 # Detail z Chrome smie doplniť Bet365 trhy aj bez PulseScore (zápas sa overí menami a časom). 0 = len s PS kontextom.
 BET365_CHROME_STANDALONE = os.getenv("BET365_CHROME_STANDALONE", "1") == "1"
+BET365_CHROME_EXTRA_MARKETS = os.getenv("BET365_CHROME_EXTRA_MARKETS", "1") == "1"   # trhy z Chrome, ktoré PulseScore pri zápase nemá
+BET365_CHROME_MAX_AGE_SEC = float(os.getenv("BET365_CHROME_MAX_AGE_SEC", "300"))   # platnosť ceny z Chrome pri hľadaní (návrat 120)
 
 
 # stávkovky trhov, ktoré treba stiahnuť z PulseScore navyše, a tie, čo nepatria do hlavného skenu

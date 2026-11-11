@@ -82,7 +82,7 @@ def stamp(value, now):
     return value if math.isfinite(value) and 0 < value <= now + 2 else 0
 
 
-def validate(data, url, now):
+def validate(data, url, now, max_age=120):
     """Whitelist payloadu; surové HTML, cookies ani ľubovoľné polia sa neukladajú."""
     tennis = tennis_route(url)                 # detail so stávkou na víťaza (tenis, volejbal): len h2h, 2 výsledky
     event_id = tennis[1] if tennis else route_id(url)
@@ -96,7 +96,7 @@ def validate(data, url, now):
     if any(not isinstance(x, str) or not x.strip() or len(x) > 160 for x in names):
         return None
     rows = data.get("markets")
-    if not isinstance(rows, list) or len(rows) > 20:
+    if not isinstance(rows, list) or len(rows) > 60:
         return None
     out, seen = [], set()
     for row in rows:
@@ -109,6 +109,8 @@ def validate(data, url, now):
             continue
         if key == "h2h":
             needed = {"home", "away"} if tennis else {"home", "draw", "away"}
+        elif key in ("btts", "dnb", "dc"):       # 11. 11. 2026: ďalšie trhy z hlavnej stránky detailu (len futbal)
+            needed = {"btts": {"yes", "no"}, "dnb": {"home", "away"}, "dc": {"1X", "12", "X2"}}[key]
         elif key.startswith("ah_"):
             m = re.fullmatch(r"ah_([+-]\d+\.5)", key)
             if not m or ah_key(m.group(1)) != key:
@@ -120,7 +122,7 @@ def validate(data, url, now):
             if not m or totals_key(m.group(1)) != key:
                 continue
         ts, prices = stamp(row.get("observed_at"), now), row.get("outcomes")
-        if not ts or now - ts > 120 or not isinstance(prices, dict) or set(prices) != needed:
+        if not ts or now - ts > max_age or not isinstance(prices, dict) or set(prices) != needed:
             continue
         if any(not isinstance(p, (int, float)) or isinstance(p, bool) or not math.isfinite(p) or p <= 1
                for p in prices.values()):
@@ -144,8 +146,14 @@ _MONTH = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "máj", "j
 _MONTH.update({"may": 5, "jun": 6, "jul": 7, "oct": 10, "maj": 5})
 
 
-def list_parts(url):
-    """('J17', '2002') pre prehľad oblasti, ('E114288831', '') pre ligu; inak None."""
+# 11. 11. 2026: ten istý zoznam vie Bet365 ukázať pre iný trh (kód G v adrese): jedna stránka = celý trh pre všetky zápasy.
+LIST_G = {"40": "h2h", "981": "totals", "10150": "btts", "10114": "dc"}
+_G_OF = {v: k for k, v in LIST_G.items()}
+_LIST_SIDES = {"btts": {"yes", "no"}, "dc": {"1X", "X2", "12"}, "totals": {"over", "under"}}
+
+
+def list_parts(url, with_market=False):
+    """('J17', '2002') pre prehľad oblasti, ('E114288831', '') pre ligu; inak None. S `with_market` aj trh ('h2h', 'totals'…)."""
     try:
         p = urlsplit(url)
         if p.scheme != "https" or p.hostname not in HOSTS or p.port not in (None, 443):
@@ -153,16 +161,22 @@ def list_parts(url):
         frag = unquote(p.fragment)
     except (TypeError, ValueError):
         return None
-    m = re.fullmatch(r"/AC/B1/C1/D1002/G40/J(\d{1,4})/(?:I\d{1,3}/)?Q1/F\^(\d{1,5})/", frag)
+    add = (lambda market: (market,)) if with_market else (lambda market: ())
+    m = re.fullmatch(r"/AC/B1/C1/D1002/G(\d{1,6})/J(\d{1,4})/(?:I\d{1,3}/)?Q1/F\^(\d{1,5})/", frag)
     if m:
-        return "J" + m.group(1), m.group(2)
-    m = re.fullmatch(r"/AC/B1/C1/D1002/E(\d{1,12})/G40/", frag)
+        return ("J" + m.group(2), m.group(3)) + add(LIST_G[m.group(1)]) if m.group(1) in LIST_G else None
+    m = re.fullmatch(r"/AC/B1/C1/D1002/E(\d{1,12})/G(\d{1,6})/", frag)
     if m:
-        return "E" + m.group(1), ""
+        return ("E" + m.group(1), "") + add(LIST_G[m.group(2)]) if m.group(2) in LIST_G else None
     # tenis: stránka jedného turnaja (M15 Antalya…), víťaz zápasu. Prehľad okruhu „Next 24 Hours“ (J101…) sa nepoužíva:
     # 10. 11. 2026 ukazoval pre každý okruh len prvý turnaj ATP (aj po kliknutí na inú záložku).
     m = re.fullmatch(r"/AC/B13/C1/D1002/E(\d{1,12})/F1/G83/", frag)
-    return ("T" + m.group(1), "") if m else None
+    return ("T" + m.group(1), "") + add("h2h") if m else None
+
+
+def list_market(url):
+    parts = list_parts(url, True)
+    return parts[2] if parts else None
 
 
 def list_id(url):
@@ -170,19 +184,21 @@ def list_id(url):
     return parts[0] if parts else None
 
 
-def list_fragment(lid, period=""):
+def list_fragment(lid, period="", market="h2h"):
     if lid[0] == "T":
         return f"/AC/B13/C1/D1002/E{lid[1:]}/F1/G83/"
-    return f"/AC/B1/C1/D1002/E{lid[1:]}/G40/" if lid[0] == "E" else f"/AC/B1/C1/D1002/G40/J{lid[1:]}/Q1/F^{period or 2002}/"
+    g = _G_OF.get(market, "40")
+    return f"/AC/B1/C1/D1002/E{lid[1:]}/G{g}/" if lid[0] == "E" else f"/AC/B1/C1/D1002/G{g}/J{lid[1:]}/Q1/F^{period or 2002}/"
 
 
 def validate_list(data, url, now):
-    """Whitelist zoznamu: iba mená, liga, čas a tri ceny 1/X/2. Nič iné sa neukladá."""
-    lid = list_id(url)
+    """Whitelist zoznamu: iba mená, liga, čas a ceny jedného trhu (1/X/2, góly nad/pod, obidva skórujú, dvojitá šanca)."""
+    lid, market = list_id(url), list_market(url)
     if not lid or not isinstance(data, dict) or data.get("schema") != "bet365-list-v1" \
-            or data.get("sport") != ("tennis" if lid[0] == "T" else "soccer") or data.get("list") != lid:
+            or data.get("sport") != ("tennis" if lid[0] == "T" else "soccer") or data.get("list") != lid \
+            or data.get("market", "h2h") != market:
         return None
-    sides = ("home", "away") if lid[0] == "T" else ("home", "draw", "away")
+    sides = ("home", "away") if lid[0] == "T" else ("home", "draw", "away") if market == "h2h" else tuple(sorted(_LIST_SIDES[market]))
     rows = data.get("rows")
     if not isinstance(rows, list) or len(rows) > 400:
         return None
@@ -202,13 +218,18 @@ def validate_list(data, url, now):
         prices, ts = row.get("outcomes"), stamp(row.get("observed_at"), now)
         if not ts or now - ts > 900 or not isinstance(prices, dict) or set(prices) != set(sides):
             continue
+        key = row.get("key", "h2h")
+        if key != (market if market != "totals" else key) or (market == "totals" and not (
+                isinstance(key, str) and re.fullmatch(r"totals_\d\.5", key) and totals_key(key[7:]) == key)):
+            continue
         if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or not 1 < v <= 1000
                for v in prices.values()):
             continue
         out.append(dict(g=group, league=league.strip(), home=home, away=away, date_label=date.strip(),
                         time_label=label.strip(), outcomes={k: float(prices[k]) for k in sides},
-                        observed_at=min(ts, now)))
-    return dict(schema="bet365-list-v1", sport="tennis" if lid[0] == "T" else "soccer", list=lid, rows=out)
+                        observed_at=min(ts, now), **({} if market == "h2h" else {"key": key})))
+    return dict(schema="bet365-list-v1", sport="tennis" if lid[0] == "T" else "soccer", list=lid, rows=out,
+                **({} if market == "h2h" else {"market": market}))
 
 
 def tennis_comps(events, now, limit=12, hours=24):
@@ -282,14 +303,15 @@ def list_events(now=None, max_age=None):
         if not isinstance(cap, dict) or not isinstance(cap.get("data"), dict) \
                 or cap["data"].get("schema") != "bet365-list-v1":
             continue
-        parts, ts = list_parts(cap.get("url")), stamp(cap.get("ts"), now)
+        parts, ts = list_parts(cap.get("url"), True), stamp(cap.get("ts"), now)
         data = validate_list(cap["data"], cap.get("url"), now) if parts and ts else None
-        if data and now - ts <= max_age and (parts[0] not in newest or ts > newest[parts[0]][0]):
-            newest[parts[0]] = ts, parts, data
-    best = {}
-    for ts, (lid, period), data in newest.values():
+        slot = (parts[0], parts[2]) if parts else None
+        if data and now - ts <= max_age and (slot not in newest or ts > newest[slot][0]):
+            newest[slot] = ts, parts, data
+    best = {}          # (domáci, hostia, začiatok) -> {kľúč trhu: (videné, riadok, adresa)} + údaje zápasu
+    for ts, (lid, period, market), data in newest.values():
         try:
-            url = _affiliate_url(fragment=list_fragment(lid, period))
+            url = _affiliate_url(fragment=list_fragment(lid, period, market))
         except ValueError:
             url = None
         for row, start in zip(data["rows"], list_starts(data["rows"], ts)):
@@ -297,18 +319,25 @@ def list_events(now=None, max_age=None):
             if not start or now - seen > max_age or not now < start.timestamp() <= now + 8 * 86400:
                 continue
             key = row["home"].casefold(), row["away"].casefold(), start
-            if key not in best or seen > best[key][0]:
-                best[key] = seen, row, start, url, data["sport"]
-    events = []
-    for seen, row, start, url, sport in best.values():
-        ev = Event(f"b365l:{row['home']}|{row['away']}|{int(start.timestamp())}", sport, row["league"],
+            slot = best.setdefault(key, dict(row=row, start=start, sport=data["sport"], markets={}))
+            mk = row.get("key", "h2h")
+            if mk not in slot["markets"] or seen > slot["markets"][mk][0]:
+                slot["markets"][mk] = seen, row, url
+    events, extra = [], 0
+    for slot in best.values():
+        row, start = slot["row"], slot["start"]
+        ev = Event(f"b365l:{row['home']}|{row['away']}|{int(start.timestamp())}", slot["sport"], row["league"],
                    row["home"], row["away"], start)
-        for side, price in row["outcomes"].items():
-            ev.add_quote("h2h", side, Quote("Bet365", price, url, seen, origin="chrome", where=LIST_WHERE))
+        for mk, (seen, mrow, url) in slot["markets"].items():
+            extra += mk != "h2h"
+            for side, price in mrow["outcomes"].items():
+                ev.add_quote(mk, side, Quote("Bet365", price, url, seen, origin="chrome", where=LIST_WHERE))
         events.append(ev)
     _LIST_STATS.clear()
-    _LIST_STATS.update(lists=len(newest), events=len(events), at=now,
-                       by_list={parts[0]: len(data["rows"]) for _, parts, data in newest.values()})
+    by_list = {}
+    for _, parts, data in newest.values():
+        by_list[parts[0]] = by_list.get(parts[0], 0) + len(data["rows"])
+    _LIST_STATS.update(lists=len(newest), events=len(events), at=now, extra_markets=extra, by_list=by_list)
     return events
 
 
@@ -316,10 +345,7 @@ def prefer_lists(events, now=None):
     """Po spárovaní: v 1/X/2 nechaj jediný zdroj Bet365. Čerstvý PulseScore (≤ 120 s) má prednosť, inak novší."""
     now = time.time() if now is None else now
     used = dropped = 0
-    for ev in events:
-        outs = ev.markets.get("h2h")
-        if not outs or ev.sport not in ("soccer", "tennis"):
-            continue
+    for ev, outs in [(ev, outs) for ev in events if ev.sport in ("soccer", "tennis") for outs in ev.markets.values()]:
         b365 = [q for rows in outs.values() for q in rows if q.bookmaker == "Bet365"]
         lst = [q for q in b365 if q.where == LIST_WHERE]
         other = [q for q in b365 if q.where != LIST_WHERE]
@@ -377,12 +403,14 @@ def apply(events, now=None):
     standalone = config.BET365_CHROME_STANDALONE
     # Záznamy z alternatívnych URL spojiť podľa presného ID, najnovšia snímka má prednosť.
     captures = {}
-    for cap in ext._load("bet365", 120):
+    # 11. 11. 2026: ako dlho platí cena prečítaná v Chrome (kolo automatu cez ~200 zápasov trvá ~5 min; PulseScore máva 15+ min).
+    max_age = max(120, config.BET365_CHROME_MAX_AGE_SEC)
+    for cap in ext._load("bet365", max_age):
         if not isinstance(cap, dict):
             continue
-        data = validate(cap.get("data"), cap.get("url"), now)
+        data = validate(cap.get("data"), cap.get("url"), now, max_age)
         ts = stamp(cap.get("ts"), now)
-        if data and data["sport"] == "soccer" and ts and now - ts <= 120:
+        if data and data["sport"] == "soccer" and ts and now - ts <= max_age:
             # Hlavné a ázijské trhy sú dve samostatné stránky. Nová prázdna
             # snímka ruší starú v tej istej sekcii, nie platný druhý typ trhu.
             section = 'asian' if '/I3/' in urlsplit(cap['url']).fragment else 'main'
@@ -437,7 +465,10 @@ def apply(events, now=None):
             old = [q for rows in outcomes.values() for q in rows if q.bookmaker == "Bet365"]
             # Neznámy trh: iba v samostatnom režime a len keď PulseScore zápas Bet365 vôbec nemá (identita overená vyššie).
             if not old:
-                if not standalone or has_ps:
+                # 11. 11. 2026: zápas nájdený podľa ID z PulseScore má overenú identitu (ID + dátum + meno) -> trh, ktorý PS
+                # nedodáva (stávka bez remízy, ďalšie čiary gólov…), sa smie doplniť (BET365_CHROME_EXTRA_MARKETS, návrat 0).
+                by_id = has_ps and len({route_id(q.link) for q in qs if route_id(q.link)}) == 1
+                if not ((standalone and not has_ps) or (by_id and config.BET365_CHROME_EXTRA_MARKETS)):
                     continue
                 link = _detail_link(hit_id)
                 for outcome, price in row["outcomes"].items():

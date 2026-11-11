@@ -63,7 +63,7 @@ let prog, out = '';
 const cleanup = () => { try { prog?.kill(); } catch (_) {} try { browser.kill(); } catch (_) {} site.close(); api.close(); try { fs.rmSync(tmp, {recursive: true, force: true, maxRetries: 5, retryDelay: 300}); } catch (_) {} };
 try {
   for (let i = 0; i < 50; i++) { try { if ((await fetch('http://127.0.0.1:' + cdpPort + '/json/version')).ok) break; } catch (_) {} await new Promise(r => setTimeout(r, 200)); }
-  prog = spawn(process.execPath, [path.join(HERE, 'main.mjs')], {env: {...process.env, SUREBET_SERVER: 'http://127.0.0.1:' + apiPort, SUREBET_TOKEN: 'tajny-test',
+  prog = spawn(process.execPath, [path.join(HERE, 'main.mjs')], {env: {...process.env, SUREBET_SERVER: 'http://127.0.0.1:' + apiPort, SUREBET_TOKEN: 'tajny-test', SUREBET_SITES: 'bet365',
     SUREBET_CDP_PORT: String(cdpPort), SUREBET_STATE: tmp + '/state.json'}});
   prog.stdout.on('data', d => { out += d; }); prog.stderr.on('data', d => { out += d; });
   const t0 = Date.now(), has = f => got.items.some(f);
@@ -84,7 +84,7 @@ try {
   assert.equal(hb.source, 'cdp'); assert.equal(hb.runner.active, true); assert.equal(got.badToken, 0);
   assert.ok(Math.abs(first.captured_at - Date.now() / 1000) < 60);
   const tabs = (await (await fetch('http://127.0.0.1:' + cdpPort + '/json/list')).json()).filter(t => t.type === 'page');
-  assert.equal(tabs.length, 3, 'program má presne dve vlastné karty (tretia je pôvodná prázdna)');
+  assert.equal(tabs.length, 5, 'program má presne štyri vlastné karty (piata je pôvodná prázdna)');
   console.log(`bet365-cdp e2e: prešlo ✅ (prvé overenie za ${((first.captured_at * 1000 - t0) / 1000).toFixed(1)} s, načítaní stránky ${pageLoads})`);
 } finally { cleanup(); }
 process.exit(0);

@@ -37,7 +37,9 @@ export async function newWindowTab(base) {
 }
 
 export class Session {
-  constructor(wsUrl) { this.wsUrl = wsUrl; this.id = 0; this.wait = new Map(); this.closed = true; }
+  constructor(wsUrl) { this.wsUrl = wsUrl; this.id = 0; this.wait = new Map(); this.closed = true; this.handlers = new Map(); }
+  // Udalosti CDP (napr. Network.webSocketFrameReceived) – len čítanie toho, čo stránka sama dostáva.
+  on(method, fn) { this.handlers.set(method, fn); }
   open(timeout = 10000) {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl);
@@ -51,6 +53,7 @@ export class Session {
       });
       ws.addEventListener('message', ev => {
         let m; try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); } catch (_) { return; }
+        if (m.method) { const h = this.handlers.get(m.method); if (h) { try { h(m.params || {}); } catch (_) {} } return; }
         const w = m.id && this.wait.get(m.id);
         if (!w) return;
         this.wait.delete(m.id); clearTimeout(w.timer);
@@ -81,13 +84,30 @@ export class Tab {
     // rovnako to robí rozšírenie). Len vykresľovanie – žiadne požiadavky navyše.
     await this.s.send('Emulation.setFocusEmulationEnabled', {enabled: true}).catch(() => {});
     await this.s.send('Page.setWebLifecycleState', {state: 'active'}).catch(() => {});
+    // Stránka sa vykresľuje vo veľkosti 1100×1500 bez ohľadu na veľkosť okna (11. 11. naživo: v malom okne 500×288
+    // Bet365 vykreslil len hlavičku a kurzy ázijského handicapu nie). Okno tak môže byť malé alebo prekryté.
+    await this.s.send('Emulation.setDeviceMetricsOverride', {width: 1100, height: 1500, deviceScaleFactor: 1, mobile: false}).catch(() => {});
   }
-  // Bet365 je jedna stránka s adresou za #: zmena adresy stránku nenačíta nanovo a chvíľu ukazuje starý obsah.
-  // Preto po zmene v rámci toho istého dokumentu (odpoveď bez loaderId) stránku načítame nanovo – ako doterajší automat.
+  // Bet365 je jedna stránka s adresou za #: zmena adresy samotného # stránku nenačíta nanovo a SPA ju niekedy vráti späť
+  // (10. 11. naživo: karta po navigate zostala na predošlej adrese). Preto vždy cez prázdnu stránku -> vždy čisté načítanie.
   async navigate(url) {
+    const blank = await this.s.send('Page.navigate', {url: 'about:blank'}, 15000);
+    if (blank.errorText) throw new Error(blank.errorText);
+    await new Promise(r => setTimeout(r, 150));
     const r = await this.s.send('Page.navigate', {url}, 30000);
     if (r.errorText) throw new Error(r.errorText);
-    if (!r.loaderId) await this.s.send('Page.reload', {}, 30000);
+  }
+  // Kliknutie myšou na miesto v stránke (len nadpis zavretého trhu – rozbalenie; nikdy kurz, tiket ani účet).
+  async click(x, y) {
+    await this.s.send('Input.dispatchMouseEvent', {type: 'mouseMoved', x, y}, 5000);
+    await new Promise(r => setTimeout(r, 60));
+    for (const type of ['mousePressed', 'mouseReleased']) await this.s.send('Input.dispatchMouseEvent', {type, x, y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1}, 5000);
+  }
+  // Výraz, ktorý vracia Promise (napr. fetch v stránke) – počká na výsledok.
+  async evaluateAsync(expression, timeout = 30000) {
+    const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true}, timeout);
+    if (r.exceptionDetails) throw new Error('Požiadavka v stránke zlyhala');
+    return r.result ? r.result.value : undefined;
   }
   async evaluate(expression) {
     const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true}, 10000);

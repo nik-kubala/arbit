@@ -105,6 +105,8 @@ SETTINGS = {
     "BET365_DETAIL_INTERVAL_SEC": ("Bet365 over/under + handicap – pauza medzi kolami líg (s)", "number"),
     "BET365_DETAIL_HOT_HOURS": ("Bet365 detail – ligy so zápasom do X hodín sťahovať každé kolo", "number"),
     "BET365_DETAIL_WARM_SEC": ("Bet365 detail – ostatné ligy (zápasy neskôr) raz za X s", "number"),
+    "ALERT_STALE_MIN": ("Upozornenie do Telegramu, keď zberač X minút nepošle dáta alebo ho stávkovka zablokuje (0 = vypnuté)", "number"),
+    "PULSESCORE_OFF": ("PulseScore vypnutý: 1 = vôbec sa nepýtať (len vlastné zberače), 0 = zapnutý", "number"),
     "PROVIDERS": ("Zdroje", "providers"),
     "PULSESCORE_SPORTS": ("Tipsport – športy", "text"),
     "BET365_SPORTS": ("Bet365 – športy", "text"),
@@ -887,6 +889,19 @@ def create_app() -> Flask:
             return jsonify(error=f"GitHub {r.status_code}: {hint.get(r.status_code, r.text[:150])}"), 502
         return apply_zip(r.content, version_label=f"{repo}@{branch}")
 
+    @app.get("/surebety")
+    def seen_page():
+        from .seen import PAGE
+        return Response(PAGE, mimetype="text/html")
+
+    @app.get("/api/seen")
+    def seen_report():
+        """Všetky nájdené prematch surebety (aj neodoslané): hours=24, min=3 (zisk %), dur=0 (trvanie s), limit=100."""
+        from .seen import load, summary
+        a = request.args
+        return jsonify(summary(load(), hours=a.get("hours", 24, type=float) or 24, min_profit=a.get("min", 0, type=float) or 0,
+                               min_dur=a.get("dur", 0, type=float) or 0, limit=min(a.get("limit", 100, type=int) or 100, 1000)))
+
     @app.get("/api/crypto-report")
     def crypto_report():
         """🪙 KRYPTO backtest – kombinácie stávkoviek so surebetmi (min=X: len trvajúce aspoň X s)."""
@@ -1089,7 +1104,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 .tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
 </style></head><body>
 <header><div class="bar"><h1>💰 Surebet</h1><span id="svc" class="pill">…</span>
-<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <a class="btn" href="/kontrola" style="text-decoration:none">📈 Verzie</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
+<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/surebety" style="text-decoration:none">📊 Surebety</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <a class="btn" href="/kontrola" style="text-decoration:none">📈 Verzie</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
 <main id="main"></main><div id="toast"></div>
 <script>
 const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];

@@ -38,7 +38,8 @@ URL_RULES = {
                           r"markets/api/v1_0/(fixtures/markets/overview|fixture/[^/?]+/markets))"),
     "nike": re.compile(r"nike\.sk/api-gw/nikeone/v1/(boxes/|init-data/)"),
     "doxxbet": re.compile(r"doxxbet\.sk/offer/(GetOfferList|GetOfferListByEvents|GetOfferEventDetail|GetTopBetting)"),
-    "tipsport": re.compile(r"tipsport\.sk/rest/offer/v3/matches/\d+"),     # len overenie tipov pred odoslaním
+    # v3/matches = detail zápasu (overenie tipu, hľadané zápasy); v2/offer = zoznam športu (11. 11. 2026, samostatný zberač)
+    "tipsport": re.compile(r"tipsport\.sk/rest/offer/(v3/matches/\d+|v2/offer\b)"),
 }
 _SKIP_Q = re.compile(r"([?&](ts|_|nocache|t)=[^&]*)")
 
@@ -96,6 +97,28 @@ _FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gó
                  "Počet setov")
 
 
+def _trim_tipsport_list(data: dict) -> dict:
+    """Zoznam športu z tipsport.sk: len prvá záložka (Zápas) a polia, ktoré scanner číta."""
+    out = []
+    for ss in data.get("offerSuperSports") or []:
+        if not isinstance(ss, dict):
+            continue
+        cas = []
+        for ca in ((ss.get("tabs") or [{}])[0] or {}).get("offerCompetitionAnnuals") or []:
+            ms = []
+            for m in ca.get("matches") or []:
+                rows = m.get("oppRows") or []
+                opps = [{k: o.get(k) for k in ("label", "odd", "bettingEnabled")} if isinstance(o, dict) else None
+                        for o in ((rows[0] or {}).get("oppsTab") or [])] if rows else []
+                ms.append({"id": m.get("id"), "url": m.get("url"), "dateClosed": m.get("dateClosed"), "inLive": m.get("inLive"),
+                           "participantHome": m.get("participantHome"), "participantVisiting": m.get("participantVisiting"),
+                           "oppRows": [{"oppsTab": opps}]})
+            cas.append({"name": ca.get("name"), "oppHeaders": ca.get("oppHeaders"), "matches": ms})
+        out.append({"id": ss.get("id"), "name": ss.get("name"), "matchesTotalCount": ss.get("matchesTotalCount"),
+                    "tabs": [{"offerCompetitionAnnuals": cas}]})
+    return {"offerSuperSports": out}
+
+
 def _trim(url: str, data):
     """Detail zápasu má stovky trhov (hráči, rohy…) – uložiť len tie, ktoré porovnávame (menej CPU na serveri)."""
     try:
@@ -104,6 +127,8 @@ def _trim(url: str, data):
             return {"sportEvents": data.get("sportEvents"),
                     "markets": [m for m in data.get("markets") or [] if str(m.get("marketId")) in keep],
                     "bets": [b for b in data.get("bets") or [] if str(b.get("marketId")) in keep]}
+        if "tipsport.sk/rest/offer/v2/offer" in url and isinstance(data, dict):
+            return _trim_tipsport_list(data)
         if "tipsport.sk/rest/offer/v3/matches/" in url and isinstance(data, dict) and isinstance(data.get("match"), dict):
             m = data["match"]
             keep = ("Výsledok zápasu", "Víťaz zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase",
@@ -189,7 +214,7 @@ def save_capture(item: dict) -> bool:
         return False
     captured_at = min(captured_at, received_at)  # malé rozdiely hodín nesmú tvoriť kurzy z budúcnosti
     if book == "bet365":
-        from ..bet365_chrome import list_fragment, list_parts, validate, validate_list
+        from ..bet365_chrome import list_fragment, list_market, list_parts, validate, validate_list
         from urllib.parse import urlsplit, urlunsplit
         listed = list_parts(url)
         from ..bet365_chrome import unavailable_marker
@@ -199,7 +224,7 @@ def save_capture(item: dict) -> bool:
             return False
         parts = urlsplit(url)
         # zoznam: jedna kanonická adresa (stránka ju píše s ^ aj %5E, niekedy s I1) = jeden súbor na zoznam
-        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", list_fragment(*listed) if listed else parts.fragment))
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", list_fragment(*listed, list_market(url)) if listed else parts.fragment))
         item = dict(item, body=None)  # nikdy neukladať ľubovoľné telo/údaje účtu
     data = _trim(url, data)
     raw = json.dumps({"ts": captured_at, "received_at": received_at,
@@ -315,7 +340,7 @@ class ExtensionFeed:
         if sig == self._sig:
             return self._events
         caps = _load(self.book, self.max_age)
-        parse = {"fortuna": parse_fortuna, "nike": parse_nike, "doxxbet": parse_doxx}[self.book]
+        parse = {"fortuna": parse_fortuna, "nike": parse_nike, "doxxbet": parse_doxx, "tipsport": parse_tipsport}[self.book]
         try:
             events = parse(caps)
         except Exception:  # noqa: BLE001 – zmena formátu na stránke nesmie zhodiť scanner
@@ -700,6 +725,80 @@ def pending_verify(max_age: float = 20) -> dict:
         return {}
     now = time.time()
     return {b: [[k, t] for k, t in v.items() if now - t < max_age] for b, v in cur.items()}
+
+
+TIPSPORT_SPORTS = {16: "soccer", 43: "tennis", 23: "icehockey", 47: "volleyball"}
+TIPSPORT_BOOK = "TipsportCZ"      # zavedená identita Tipsportu v scanneri (.cz = .sk, v správach „Tipsport“)
+
+
+def parse_tipsport(caps: list[dict]) -> list[Event]:
+    """Zoznamy športov z tipsport.sk (POST /rest/offer/v2/offer, prvá záložka: 1 / 10 / 0 / 02 / 2) + čerstvé detaily zápasov
+    (/rest/offer/v3/matches/ID – góly, handicap, oba tímy…). 11. 11. 2026: samostatný zberač namiesto PulseScore."""
+    lists, details = {}, {}
+    for cap in caps:
+        url, data, ts = cap.get("url") or "", cap.get("data"), cap.get("ts") or 0
+        if not isinstance(data, dict):
+            continue
+        if "/v2/offer" in url:
+            for ss in data.get("offerSuperSports") or []:
+                sid = ss.get("id")
+                if isinstance(sid, dict):                 # naživo: {"superSportId": 16}
+                    sid = sid.get("superSportId")
+                if not isinstance(sid, int):
+                    continue
+                if sid in TIPSPORT_SPORTS and (sid not in lists or ts > lists[sid][0]):
+                    lists[sid] = (ts, ss)
+        elif "/v3/matches/" in url and isinstance(data.get("match"), dict):
+            mid = str(data["match"].get("id"))
+            if mid not in details or ts > details[mid][0]:
+                details[mid] = (ts, data)
+    events = []
+    for sid, (ts, ss) in lists.items():
+        sport = TIPSPORT_SPORTS[sid]
+        for ca in ((ss.get("tabs") or [{}])[0] or {}).get("offerCompetitionAnnuals") or []:
+            headers = [str(h) for h in ca.get("oppHeaders") or []]
+            for m in ca.get("matches") or []:
+                home, away, mid = m.get("participantHome"), m.get("participantVisiting"), m.get("id")
+                if not home or not away or not mid or not m.get("url"):      # inLive = „bude aj v live“, nie „práve beží“
+                    continue
+                try:
+                    start = datetime.fromisoformat(m["dateClosed"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=ZoneInfo("Europe/Bratislava"))
+                ev = Event(f"tipsportweb:{mid}", sport, ca.get("name") or "", str(home), str(away), start)
+                link, mid = "https://www.tipsport.sk" + m["url"], str(mid)
+                opps = ((m.get("oppRows") or [{}])[0] or {}).get("oppsTab") or []
+                by = {h: o for h, o in zip(headers, opps) if isinstance(o, dict) and o.get("bettingEnabled") and o.get("odd")}
+                mk: dict[str, dict] = {}
+                one = {o: by[h]["odd"] for h, o in (("1", "home"), ("0", "draw"), ("2", "away")) if h in by}
+                # volejbal/tenis majú stĺpec „0“ v hlavičke, ale prázdny -> remíza existuje len keď má zápas v stĺpci výber
+                has_draw = sport == "soccer" or any(h == "0" and isinstance(o, dict) for h, o in zip(headers, opps))
+                if set(one) == ({"home", "draw", "away"} if has_draw else {"home", "away"}):
+                    # remíza mimo futbalu = výsledok v riadnom čase, nie „víťaz vrátane predĺženia“
+                    mk["h2h_regtime" if has_draw and sport != "soccer" else "h2h"] = one
+                dc = {o: by[h]["odd"] for h, o in (("10", "1X"), ("02", "X2"), ("12", "12")) if h in by}
+                if sport == "soccer" and dc:
+                    mk["dc"] = dc
+                stamps = {k: ts for k in mk}
+                det = details.get(mid)
+                if det:                                   # detail prepíše zoznam (má viac trhov a býva čerstvejší pri hľadaných zápasoch)
+                    _, _, dm = tipsport_markets(det[1], sport)
+                    for k, v in dm.items():
+                        if det[0] >= stamps.get(k, 0):
+                            mk[k], stamps[k] = v, det[0]
+                for k, outs in mk.items():
+                    for o, price in outs.items():
+                        try:
+                            price = float(price)
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(price) and price > 1:
+                            ev.add_quote(k, o, Quote(TIPSPORT_BOOK, price, link, stamps[k], None, mid, origin="chrome"))
+                if ev.markets:
+                    events.append(ev)
+    return events
 
 
 def tipsport_fresh(mid: str, since: float):
