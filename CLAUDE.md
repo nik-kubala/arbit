@@ -680,3 +680,14 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Na Macu ostáva `main.mjs` z vetvy `feature/tipos` (bez zmien druhého Clauda v `core.mjs`/`cdp.mjs`) – zlúčený `main.mjs` z main potrebuje aj nový `core.mjs` a `cdp.mjs`,
   nenahrávať ho tam samostatne. Balík pre Windows s Tiposom (`surebet-zberace.zip`, 11 súborov) poslaný 23:27, na Windows neskúšaný; `fetch` v klone nemá refspec –
   pred zlúčením vždy `git fetch origin main` a zlučovať `FETCH_HEAD`. Test `test_bet365_chrome` padá, ak je v priečinku miestny `.env` upravený `env_migrations` (900 s).
+
+- **12. 11. 2026 00:10: CHANCE.SK ako druhý kanál Tipsportu (`tools/bet365-cdp/chance.mjs`, automat cdp-1.7.0, vetva `feature/chance-kanal`, na Macu beží od 00:08; server bez zmeny, v main NIE JE).**
+  Používateľ: „ideme spraviť toto?“ / „podme do toho“. Overené naživo: chance.sk má rovnaké API (`/rest/offer/...`), rovnaké čísla zápasov aj kurzy ako tipsport.sk
+  (zoznam futbalu 701/701 zápasov s piatimi rovnakými kurzami, detail 112/112 kurzov vrátane čísel výberov). `ChanceCollector`: len DETAILY spárovaných zápasov
+  s nepárnym číslom od 16. miesta v `wanted.tipsport` (`chance_from` 15), každý najviac raz za `chance_goal_sec` 120 s, tempo `chance_rps` 1/3 (strop 1/s), jedna požiadavka naraz;
+  odosiela pod adresou Tipsportu (`https://www.tipsport.sk/rest/offer/v3/matches/<id>`), odpoveď o inom zápase zahodí. Tipsport tieto zápasy vynechá (`d.partner().takes(id, i)`),
+  zoznamy, overenia tipov a horúce zápasy ostávajú na ňom. **Blok (403/429) na Chance = kanál 30 min stojí, tempo ×0,75 (`chance-state.json`), Tipsport si zápasy berie späť;
+  blok Tipsportu = stojí aj Chance – blok jednej stránky sa NEobchádza druhou.** Stav Chance sa na server neposiela (len `automat.log`).
+  `config.json`: `sites` + "chance" (len spolu s "tipsport"). Test `node tools/bet365-cdp/test-chance.mjs`. Na Mac išli s tým aj `core.mjs` a `cdp.mjs` z main
+  (Mac = main + chance; záloha `surebet/zaloha-automat-2026-11-12-0010/`). Prvých 5 min: Chance 81 detailov, 0 chýb, žiadny blok; server TipsportCZ kurzov 1 963 -> 2 750,
+  vek p90 286 -> 116 s (medián 19 -> 32 s; krátke meranie po reštarte – overiť dlhším behom). Zvýšenie tempa (`chance_rps` až 1) len po dlhšom behu bez bloku a so súhlasom používateľa.
