@@ -37,10 +37,17 @@ if not exist "%PROFILE%" set FIRST=1
 if not exist "%PROFILE%" mkdir "%PROFILE%"
 echo Spustam samostatne okno Chrome. Vlastny profil: %PROFILE%
 rem Ladiaci port pocuva len na tomto pocitaci (127.0.0.1). Bezny Chrome s tvojim profilom ostava nedotknuty.
-start "" "%CHROME%" --remote-debugging-port=%PORT% --user-data-dir="%PROFILE%" --no-first-run --no-default-browser-check --window-size=1100,900 "https://www.365365104.com/"
+rem Uvodna stranka: Bet365 len ked ho program ma zbierat (kvoli prihlaseniu); inak prazdna.
+set "START=https://www.365365104.com/"
+set NEEDLOGIN=1
+node -e "let c={};try{c=JSON.parse(require('fs').readFileSync('config.json','utf8'))}catch(e){};const s=Array.isArray(c.sites)?c.sites:['bet365'];process.exit(s.includes('bet365')?0:1)"
+if errorlevel 1 set "START=about:blank"
+if errorlevel 1 set NEEDLOGIN=0
+start "" "%CHROME%" --remote-debugging-port=%PORT% --user-data-dir="%PROFILE%" --no-first-run --no-default-browser-check --window-size=1100,900 "%START%"
 node -e "(async()=>{for(let i=0;i<20;i++){try{await fetch('http://127.0.0.1:%PORT%/json/version',{signal:AbortSignal.timeout(2000)});process.exit(0)}catch(e){await new Promise(r=>setTimeout(r,1000))}}process.exit(1)})()"
 if errorlevel 1 goto noport
 if "%FIRST%"=="0" goto running
+if "%NEEDLOGIN%"=="0" goto running
 echo.
 echo PRVE SPUSTENIE: v okne Chrome, ktore sa otvorilo, sa prihlas na Bet365. Heslo zadavas len ty.
 echo Az ked budes prihlaseny, stlac v tomto okne lubovolny klaves - potom automat zacne citat.

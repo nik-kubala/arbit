@@ -24,17 +24,19 @@ fi
 
 if ! curl -s -m 2 "http://127.0.0.1:$PORT/json/version" >/dev/null; then
   [ -x "$CHROME" ] || { echo "Nenašiel som Google Chrome v /Applications."; read -r -p "Stlač Enter."; exit 1; }
+  # Úvodná stránka: Bet365 len keď ho program má zbierať (kvôli prihláseniu); inak prázdna.
+  START=$(node -e 'let c={};try{c=JSON.parse(require("fs").readFileSync("config.json","utf8"))}catch(e){};const s=Array.isArray(c.sites)?c.sites:["bet365"];console.log(s.includes("bet365")?"https://www.365365104.com/":"about:blank")')
   echo "Spúšťam samostatné okno Chrome (vlastný profil: $PROFILE)…"
   mkdir -p "$PROFILE"
   # Ladiaci port počúva len na tomto Macu (127.0.0.1). Bežný Chrome s tvojím profilom ostáva nedotknutý.
   "$CHROME" --remote-debugging-port=$PORT --user-data-dir="$PROFILE" --no-first-run --no-default-browser-check \
-    --window-size=1100,900 "https://www.365365104.com/" >/dev/null 2>&1 &
+    --window-size=1100,900 "$START" >/dev/null 2>&1 &
   for i in 1 2 3 4 5 6 7 8 9 10; do sleep 1; curl -s -m 2 "http://127.0.0.1:$PORT/json/version" >/dev/null && break; done
 fi
 
 echo
-echo "Automat beží. V okne Chrome, ktoré sa otvorilo, sa (ak treba) prihlás na Bet365 – heslo zadávaš len ty."
-echo "Program si otvorí dve vlastné okná (nechaj ich otvorené, môžu byť prekryté); ostatných kariet sa nedotýka. Zastavenie: Ctrl+C."
+echo "Automat beží. Ak zbiera aj Bet365: v okne Chrome, ktoré sa otvorilo, sa (ak treba) prihlás na Bet365 – heslo zadávaš len ty."
+echo "Program si otvorí vlastné okná (nechaj ich otvorené, môžu byť prekryté); ostatných kariet sa nedotýka. Zastavenie: Ctrl+C."
 echo
 while true; do
   caffeinate -i node main.mjs
