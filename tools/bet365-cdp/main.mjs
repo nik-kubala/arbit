@@ -12,7 +12,7 @@ import {DoxxCollector, DOXX_HOME} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME} from './fortuna.mjs';
 import {TipsportCollector, TIPSPORT_HOME} from './tipsport.mjs';
 
-const VERSION = 'cdp-1.4.0';
+const VERSION = 'cdp-1.5.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const now = () => Date.now() / 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -92,7 +92,27 @@ async function shot(tab, name) {      // dočasná diagnostika: obrázok stránk
   fs.mkdirSync(path.join(HERE, 'shots'), {recursive: true});
   fs.writeFileSync(path.join(HERE, 'shots', name + '.jpg'), Buffer.from(r.data, 'base64'));
 }
-const upload = async item => { up.queue.push(item); await flush(); };
+// Záznam na backtest (voliteľné, config.json: "record_sec": 120): raz za record_sec uloží do priečinka record/ posledné odpovede
+// vlastných zberačov (to isté, čo ide na server) ako jeden .json.gz – dá sa nimi prehrať kód ľubovoľnej vetvy bez zmeny servera.
+// Sám sa vypne po record_minutes (predvolene 45) a drží najviac 40 súborov. Na zber ani na odosielanie nemá vplyv.
+const REC = {sec: Math.max(0, Number(cfg.raw.record_sec) || 0), until: now() + 60 * Math.min(240, Number(cfg.raw.record_minutes) || 45), last: new Map()};
+const recKeep = item => { if (REC.sec && now() < REC.until && item && item.data && !/__surebet_/.test(item.url || '')) REC.last.set(item.url + '|' + JSON.stringify(item.body ?? null), {url: item.url, body: item.body ?? null, data: item.data, ts: item.captured_at || now()}); };
+function recDump() {
+  if (!REC.sec || now() >= REC.until || !REC.last.size) return;
+  try {
+    const t = now(), dir = path.join(HERE, 'record');
+    for (const [k, v] of REC.last) if (t - v.ts > 660) REC.last.delete(k);
+    fs.mkdirSync(dir, {recursive: true});
+    const tmp = path.join(dir, 'snap.tmp'), fail = e => say('Záznam na backtest zlyhal:', (e && e.message) || e);
+    // stlačenie aj zápis bežia mimo hlavného vlákna, aby záznam nebrzdil plánovanie požiadaviek
+    zlib.gzip(JSON.stringify({at: t, items: [...REC.last.values()]}), (e, buf) => e ? fail(e) : fs.writeFile(tmp, buf, e2 => e2 ? fail(e2) : fs.rename(tmp, path.join(dir, 'snap-' + Math.round(t) + '.json.gz'), e3 => {
+      if (e3) return fail(e3);
+      try { for (const f of fs.readdirSync(dir).filter(f => /^snap-\d+\.json\.gz$/.test(f)).sort().slice(0, -40)) fs.unlinkSync(path.join(dir, f)); } catch (_) {}
+    })));
+  } catch (e) { say('Záznam na backtest zlyhal:', e.message || e); }
+}
+if (REC.sec) setInterval(recDump, REC.sec * 1000);
+const upload = async item => { recKeep(item); up.queue.push(item); await flush(); };
 
 async function loadPlan() {
   try { const r = await api('/api/ingest-wanted?source=cdp'); if (r.ok) plan = await r.json(); } catch (_) {}
