@@ -1,6 +1,6 @@
 // Samostatný zberač DOXXbetu (prematch) – rovnaké verejné dáta a tvar odosielania ako rozšírenie (extension/inject.js, roundDoxx).
 // Požiadavky vykoná OTVORENÁ STRÁNKA doxxbet.sk, plánuje ich tento program. DOXXbet je citlivý: 8. 11. 2026 blokoval (403) už pri ~1,9 požiadavky/s,
-// preto PEVNÝ strop 1,2/s, vždy len jedna požiadavka naraz, pri 403/429 zber 30 min STOJÍ a tempo klesne na 75 % (najmenej 0,5/s).
+// preto predvolene 1,2/s (strop 1,5/s cez doxx_rps), vždy len jedna požiadavka naraz, pri 403/429 zber 30 min STOJÍ a tempo klesne na 75 % (najmenej 0,5/s).
 // Nesmie bežať súčasne so zberom DOXXbetu v rozšírení na tej istej adrese (spolu by to bolo nad stropom).
 import {NikeCollector} from './nike.mjs';
 export const DOXX_ORIGIN = 'https://www.doxxbet.sk';
@@ -36,7 +36,7 @@ export class DoxxCollector extends NikeCollector {
   get site() { return 'doxxbet'; }
   get label() { return 'DOXXbet'; }
   get origin() { return DOXX_ORIGIN; }
-  get maxRps() { return 1.2; }
+  get maxRps() { return 1.5; }           // 11. 11. 2026 (používateľ, voľná ruka): strop 1,5; predvolené ostáva 1,2 (doxx_rps)
   get minCap() { return 0.5; }
   // Rozdelenie stropu 1,2/s (11. 11. 2026): zoznamy dnes+zajtra každých 15 s (1X2 všetkých zápasov), horúce zápasy (blízko surebetu) každých 15 s,
   // prvých 15 hľadaných po 45 s, ďalších 45 po 4 min, ostatné po 6 min (pri plnom zozname sa všetko okrem horúcich úmerne natiahne). Všetko ide jedným radom (next), žiadne súbežné slučky.

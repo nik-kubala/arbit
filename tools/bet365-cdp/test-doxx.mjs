@@ -60,7 +60,7 @@ await c.round(); assert.equal(w.calls.length, 3); assert.ok(w.calls.some(x => /^
 w.t += 16; await c.round(); assert.equal(w.calls.length, 5);
 
 // strop sa nedá zvýšiť; po 403 30 min stop a 0,9/s, najmenej 0,5/s
-assert.equal(new DoxxCollector(world(handler, {cfg: {doxx_rps: 5}}).d).rate, 1.2);
+assert.equal(new DoxxCollector(world(handler, {cfg: {doxx_rps: 5}}).d).rate, 1.5);
 w = world(() => 403); c = new DoxxCollector(w.d);
 await c.round();
 assert.ok(c.blocked()); assert.ok(Math.abs(c.cap - 0.9) < 1e-9); assert.equal(w.calls.length, 1);
