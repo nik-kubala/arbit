@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
-import {Planner, visit, runLane, readExpression, detailRoute, listRoute, listKey, listMarketOf, matchesRoute, freshPlan, safeTarget} from './core.mjs';
+import {Planner, StandalonePlanner, STANDALONE_MARKETS, visit, runLane, readExpression, detailRoute, listRoute, listKey, listMarketOf, matchesRoute, freshPlan, safeTarget} from './core.mjs';
 
 // --- adresy: len z čísel
 const T = {event_id: '123', start: 5000, markets: ['h2h'], home: 'A', away: 'B'};
@@ -126,6 +126,14 @@ assert.ok(d.clock < 5, 'hlavné trhy + ázijský handicap do 5 s');
 ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: []})); ft.noTab = true;
 r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, deps(ft));
 assert.equal(r.status, 'done'); assert.equal(r.noAsian, true);
+// alt_ah vypnuté: hlavný trh je vykreslený, čiara nekončí na .5 -> hotovo skôr než za 3 s; s čiarou na .5 sa číta normálne
+ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: [], ahCells: /I9\/$/.test(url) ? 2 : 0}));
+d = deps(ft, {altAh: false});
+r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, d);
+assert.equal(r.status, 'done'); assert.equal(r.noAsian, true); assert.equal(r.early, true); assert.ok(d.clock < 4.5, 'bez čakania 3 s na záložke: ' + d.clock);
+ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', /I9\/$/.test(url) ? ['ah_-1.5'] : ['h2h']), prev: [], ahCells: /I9\/$/.test(url) ? 2 : 0}));
+r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, deps(ft, {altAh: false}));
+assert.ok(!r.noAsian && r.t.ah != null, 'čiara na .5 sa pri vypnutom alt_ah stále prečíta');
 // vypnutý ázijský handicap (nedávno na Bet365 nebol) -> záložka sa neskúša
 ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: []}));
 r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, deps(ft, {asianOff: () => true}));
@@ -144,6 +152,186 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
   assert.equal(res, 'blocked'); assert.ok(stopped.includes('blokuje'));
   assert.deepEqual(tab.urls.map(u => u.slice(-10)), ['/E5/F3/I1/', '/E6/F3/I1/']);
   assert.equal(stats.done, 1); assert.equal(sent.length, 2);
+}
+
+// --- pamäť: upratanie po každých gcEvery návštevách, výmena karty za novú po recycleSec
+{
+  let clock = 3000, gcs = 0, swaps = 0;
+  const p3 = {at: 3000, bet365: {enabled: true, version: 2, lists: [], targets: ['11', '12', '13', '14', '15', '16'].map(id => ({...T, event_id: id, start: 99000}))}};
+  const page = (n, url) => ({href: url, visible: true, data: mk(/E(\d+)\//.exec(url)[1], ['h2h']), prev: []});
+  const t1 = fakeTab(page), t2 = fakeTab(page); t1.gc = t2.gc = async () => { gcs++; };
+  const d3 = {name: 'detail4', planner: new Planner(() => p3, () => clock), plan: () => ({...p3, at: clock}), tab: t1, domSrc: () => '', now: () => clock,
+    sleep: async ms => { clock += ms / 1000; }, upload: async () => {}, stats: {done: 0, skipped: 0, verifies: 0, lists_done: 0, lanes: {}}, minGap: 4,
+    stopped: () => clock > 3040, stopAll: () => {}, gcEvery: 2, recycleSec: 15, recycle: async () => { swaps++; return t2; }};
+  assert.equal(await runLane(d3), 'stopped');
+  assert.ok(gcs >= 1, 'pamäť sa upratuje'); assert.ok(swaps >= 1, 'karta sa vymenila'); assert.equal(d3.tab, t2);
+  assert.ok(t1.urls.length >= 2 && t2.urls.length >= 1, 'po výmene sa číta v novej karte');
+  // bez nastavenia (staré volanie) sa nič neupratuje ani nemení
+  clock = 5000; gcs = 0; const t3 = fakeTab(page); t3.gc = async () => { gcs++; };
+  const p4 = {...p3, at: 5000};
+  await runLane({...d3, planner: new Planner(() => p4, () => clock), plan: () => ({...p4, at: clock}), tab: t3, stopped: () => clock > 5030, gcEvery: undefined, recycleSec: undefined, recycle: undefined});
+  assert.equal(gcs, 0);
+}
+
+// --- nezávislý režim: katalóg líg -> stránky líg -> detaily; server netreba
+{
+  let clock = 10000;
+  const noPlan = {at: 0};
+  const P = new StandalonePlanner(() => noPlan, () => clock, {regions: []});
+  // prvé je načítanie katalógu (len karta so zoznamami), iné karty zatiaľ nemajú čo robiť
+  assert.equal(P.next('fast'), null);
+  let j = P.next('lists'); assert.equal(j.kind, 'catalog'); assert.equal(P.next('detail3'), null, 'katalóg nečítajú dve karty naraz');
+  // neúplný katalóg sa neprijme, úplný áno; Esoccer sa vynechá
+  assert.equal(P.setCatalog([['Európa', 'Liga 1', '101']]), false);
+  const cat = Array.from({length: 24}, (_, i) => ['Európa', 'Liga ' + i, String(200 + i)]).concat([['Esoccer', 'Esoccer Battle', '999'], ['Amerika', 'zlé číslo', 'x1']]);
+  assert.equal(P.setCatalog(cat), true); P.finish(j, 'done', {});
+  assert.equal(P.leagues.size, 24); assert.ok(!P.leagues.has('E999'));
+  // nové ligy idú na rad, dve karty si nevezmú tú istú
+  const a = P.next('lists'), b = P.next('detail3');
+  assert.equal(a.kind, 'list'); assert.equal(b.kind, 'list'); assert.notEqual(a.target, b.target); assert.deepEqual(a.markets, [], 'nová liga: najprv len 1/X/2');
+  // liga so zápasmi: zápasy z pamäte stránky (číslo, mená, začiatok UTC) -> detaily; liga bez zápasov -> prázdna
+  const bc = t => new Date(t * 1000).toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  P.observeList(a.target, {rows: [{league: 'Liga 0'}, {league: 'Liga 0'}]}, {key: '#AC#B1#C1#D1002#' + a.target + '#G40#', rows: [['5001', 'A', 'B', bc(clock + 3600), 'x'], ['5002', 'C', 'D', bc(clock + 30 * 3600), 'x'], ['zle', 'E', 'F', bc(clock + 60), 'x'], ['5003', 'G', 'H', bc(clock + 100 * 3600), 'x']]});
+  P.finish(a, 'done', {}); P.finish(b, 'skip', {reason: 'zoznam nie je dostupný'});
+  const la = P.leagues.get(a.target), lb = P.leagues.get(b.target);
+  assert.equal(la.state, 'ok'); assert.equal(la.next, clock + 3600); assert.equal(lb.state, 'empty'); assert.equal(P.fixtures.size, 3);
+  assert.equal(P.total(), 2, 'detaily len do 48 h');
+  // karta na detaily berie najbližší nový zápas; zápas za 100 h nikdy
+  let d1 = P.next('fast'); assert.equal(d1.kind, 'detail'); assert.equal(d1.target.event_id, '5001'); assert.deepEqual(d1.target.markets, STANDALONE_MARKETS);
+  let d2 = P.next('fast'); assert.equal(d2.target.event_id, '5002'); P.finish(d1, 'done', {}); P.finish(d2, 'done', {});
+  // prečítaj zvyšné nové ligy ako prázdne
+  for (;;) { const x = P.next('lists'); if (!x || x.kind !== 'list') break; P.finish(x, 'skip', {reason: 'zoznam nie je dostupný'}); }
+  assert.equal(P.stats().fresh, 0); assert.equal(P.next('lists'), null, 'všetko čerstvé -> nič na práci');
+  // po 3 min je horúca liga (zápas do 3 h) znova na rade, prázdne ligy až po 90 min; zápas do 3 h po 3 min, vzdialenejší neskôr
+  clock += 200;
+  j = P.next('lists'); assert.equal(j.kind, 'list'); assert.equal(j.target, a.target); assert.deepEqual(j.markets, ['totals', 'btts', 'dc'], 'liga so zápasom do 72 h: aj ďalšie trhy');
+  // trh, ktorý liga práve nemá (v odpovedi chýba), sa hodinu neskúša
+  P.finish(j, 'done', {extra: {h2h: 2, totals: 2}}); clock += 200;
+  j = P.next('lists'); assert.equal(j.target, a.target); assert.deepEqual(j.markets, ['totals']); P.finish(j, 'fail', {reason: 'stránka neodpovedá'});
+  assert.equal(P.next('lists').target.event_id, '5001', 'liga po zlyhaní 5 min čaká, karta zatiaľ číta detail zápasu do 3 h (na rade po 5 min)');
+  clock += 5400;
+  const kinds = []; for (let i = 0; i < 30; i++) { const x = P.next('detail3'); if (!x) break; kinds.push(x.kind); P.finish(x, x.kind === 'list' ? 'skip' : 'done', {reason: 'zoznam nie je dostupný'}); }
+  assert.ok(kinds.includes('catalog') && kinds.filter(k => k === 'list').length === 24, 'po 90 min katalóg aj všetky ligy znova: ' + kinds.join(','));
+  // nedostupný zápas sa načas neskúša; uloženie a obnova stavu
+  const Q = new StandalonePlanner(() => noPlan, () => clock, {regions: []}); Q.load(JSON.parse(JSON.stringify(P.dump())));
+  assert.equal(Q.leagues.size, 24); assert.equal(Q.catalogAt, P.catalogAt);
+  // overenie tipu zo servera má prednosť, keď je plán čerstvý
+  const live = {at: clock, bet365: {enabled: true, version: 2, verify: [{event_id: '777', start: clock + 900, markets: ['h2h'], verify_at: clock - 1}]}};
+  const R = new StandalonePlanner(() => live, () => clock, {regions: []}); assert.equal(R.next('fast').kind, 'verify');
+  // čerstvý plán servera: jeho „horúce“ zápasy (aj tenis) a tenisové zoznamy sa čítajú ďalej; prehľady oblastí (J) nie
+  const hot = {at: clock, bet365: {enabled: true, version: 2, lists: ['T55', 'J1'], targets: [{event_id: '888', start: clock + 5000, markets: ['h2h'], priority: 0, sport: 'tennis'}]}};
+  const R2 = new StandalonePlanner(() => hot, () => clock, {regions: [], serverTargets: true}); R2.catalogAt = clock;
+  const R3 = new StandalonePlanner(() => hot, () => clock, {regions: []}); R3.catalogAt = clock; assert.equal(R3.next('lists'), null, 'bez server_targets sa zoznamy ani zápasy servera neberú'); assert.equal(R3.next('fast'), null);
+  const t55 = R2.next('lists'); assert.equal(t55.kind, 'list'); assert.equal(t55.target, 'T55'); assert.deepEqual(t55.markets, []);
+  const h888 = R2.next('fast'); assert.equal(h888.kind, 'detail'); assert.equal(h888.target.sport, 'tennis');
+  R2.finish(t55, 'done', {}); R2.finish(h888, 'done', {}); assert.equal(R2.next('lists'), null); assert.equal(R2.next('fast'), null);
+  clock += 130; assert.equal(R2.next('fast'), null, 'starý plán servera (130 s) sa už neberie');
+  hot.at = clock; assert.equal(R2.next('fast').target.event_id, '888', 'zápas s prioritou 0 znova po 2 min'); clock -= 130;
+  // návšteva katalógu a ligy s atrapou karty: plánovač dostane ligy aj zápasy, zoznam sa odošle
+  clock = 20000;
+  const S = new StandalonePlanner(() => noPlan, () => clock, {regions: []});
+  const catTab = fakeTab((n, url) => ({href: url, visible: true, data: null, catalog: n < 2 ? [] : cat}));
+  const stats = {done: 0, skipped: 0, verifies: 0, lists_done: 0, lanes: {}}, sent = [], logs = [];
+  let tabNow = catTab;
+  const lane = {name: 'lists', planner: S, plan: () => noPlan, get tab() { return tabNow; }, set tab(v) { tabNow = v; }, domSrc: () => '', now: () => clock, sleep: async ms => { clock += ms / 1000; },
+    upload: async it => { sent.push(it); }, stats, minGap: 4, standalone: true, log: e => logs.push(e), stopped: () => logs.length >= 2, stopAll: () => {}};
+  const listTab = fakeTab((n, url) => ({href: url, visible: true, prev: [], list: {schema: 'bet365-list-v1', list: listKey(url), rows: [{home: 'A', away: 'B', league: 'L'}]},
+    mem: {key: '#AC#B1#C1#D1002#' + listKey(url) + '#G40#', rows: [['6001', 'A', 'B', bc(clock + 7200), 'L']]}}));
+  const origNext = S.next.bind(S); S.next = l => { const x = origNext(l); if (x && x.kind === 'list') tabNow = listTab; return x; };
+  assert.equal(await runLane(lane), 'stopped');
+  assert.deepEqual(logs.map(e => e.kind + ':' + e.status), ['catalog:done', 'list:done']);
+  assert.equal(S.leagues.size, 24); assert.equal(S.fixtures.get('6001').home, 'A'); assert.equal(sent.length, 1); assert.equal(sent[0].data.list, logs[1].id);
+  // --- tenis: vlastný katalóg turnajov, stránky turnajov (len víťaz zápasu), žiadne detaily
+  {
+    const TN = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['soccer', 'tennis']}); TN.catalogAt = clock;
+    const c = TN.next('lists'); assert.equal(c.kind, 'catalog'); assert.equal(c.sport, 'tennis'); assert.equal(c.target, 'catalog:tennis'); assert.ok(c.url.endsWith('/AS/B13/K^5/'));
+    assert.equal(TN.setCatalog(Array.from({length: 6}, (_, i) => ['ATP Tour', 'Turnaj ' + i, String(300 + i)]).concat([['Virtuálny tenis', 'Rockville', '399']]), 'tennis'), true); TN.finish(c, 'done', {});
+    assert.equal(TN.leagues.size, 6); const t1 = TN.next('lists'); assert.equal(t1.target, 'T300'); assert.deepEqual(t1.markets, []);
+    TN.observeList('T300', {rows: [{league: 'Turnaj 0'}]}, {rows: [['9001', 'A', 'B', bc(clock + 1800), '']]}); TN.finish(t1, 'done', {extra: {h2h: 1}});
+    assert.equal(TN.leagues.get('T300').state, 'ok'); assert.equal(TN.fixtures.size, 0, 'tenis nejde do detailov'); assert.equal(TN.every(TN.leagues.get('T300'), clock), 180);
+    const TN2 = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['soccer', 'tennis']}); TN2.load(JSON.parse(JSON.stringify(TN.dump())));
+    assert.equal(TN2.leagues.get('T300').state, 'ok'); assert.equal(TN2.cat.get('tennis').at, TN.cat.get('tennis').at);
+    // starší uložený stav (len čísla futbalových líg) sa načíta
+    const OLD = new StandalonePlanner(() => noPlan, () => clock, {regions: []}); OLD.load({v: 1, catalogAt: 5, leagues: [{id: '123', name: 'x', state: 'ok', next: 9, visited: 8, n: 2}], fixtures: []});
+    assert.equal(OLD.leagues.get('E123').n, 2); assert.equal(OLD.catalogAt, 5);
+  }
+  // --- prehľady oblastí: „najbližších 12 hodín“ a bežné zobrazenie, zlúčené odoslanie, zápasy z pamäte idú do detailov
+  {
+    const G = new StandalonePlanner(() => noPlan, () => clock, {regions: ['12']}); G.catalogAt = clock;
+    const g1 = G.next('lists'); assert.equal(g1.target, 'J12'); assert.equal(g1.view, 'near'); assert.ok(g1.url.endsWith('/G40/J12/I1/Q1/F^2002/')); assert.deepEqual(g1.markets, ['totals', 'btts', 'dc']);
+    assert.equal(G.next('detail3'), null, 'druhé zobrazenie tej istej oblasti nejde súbežne');
+    const rowsNear = [{g: 0, home: 'A', away: 'B', date_label: '', time_label: 'Str 20:00', outcomes: {home: 2, draw: 3, away: 4}, observed_at: clock}];
+    assert.equal(G.mergeList(g1, 'h2h', {schema: 'bet365-list-v1', list: 'J12', rows: rowsNear}, clock).rows.length, 1);
+    G.observeList('J12', {rows: rowsNear}, {key: '#AC#B1#C1#D1002#G40#J12#I1#Q1#F^2002#', rows: [['7001', 'A', 'B', bc(clock + 3600), 'Liga']]});
+    G.finish(g1, 'done', {extra: {h2h: 1, totals: 1}});
+    assert.equal(G.fixtures.get('7001').home, 'A'); assert.equal(G.leagues.size, 0, 'prehľad oblasti ligy nezakladá');
+    const g2 = G.next('lists'); assert.equal(g2.view, 'mid'); assert.ok(g2.url.endsWith('/G40/J12/Q1/F^2002/')); assert.deepEqual(g2.markets, []);
+    clock += 100;
+    const rowsMid = [{g: 0, home: 'C', away: 'D', date_label: '', time_label: 'Št 18:00', outcomes: {home: 2, draw: 3, away: 4}, observed_at: clock}];
+    assert.deepEqual(G.mergeList(g2, 'h2h', {schema: 'bet365-list-v1', list: 'J12', rows: rowsMid}, clock).rows.map(r => r.home + r.g), ['C0', 'A200'], 'zlúčené: vlastné riadky + čerstvé riadky druhého zobrazenia');
+    G.finish(g2, 'done', {extra: {h2h: 1}});
+    clock += 250;
+    assert.equal(G.mergeList(g2, 'h2h', {list: 'J12', rows: rowsMid.map(r => ({...r, observed_at: clock}))}, clock).rows.length, 1, 'riadky druhého zobrazenia staršie ako 300 s sa neodošlú');
+    const g3 = G.next('lists'); assert.equal(g3.view, 'near'); assert.deepEqual(g3.markets, ['totals'], 'trh, ktorý v prehľade chýbal, sa hodinu neskúša');
+    // čo Bet365 nemá, prežije reštart programu
+    G.miss(G.gone, '7001'); const G2 = new StandalonePlanner(() => noPlan, () => clock, {regions: []}); G2.load(JSON.parse(JSON.stringify(G.dump()))); assert.ok(G2.off(G2.gone, '7001'));
+    clock -= 350;
+  }
+  // liga, kde sa hrá len naživo: stránka je načítaná (pamäť), riadok žiadny -> bez čakania 30 s, plánovač dostane zápasy z pamäte
+  {
+    const liveOnly = fakeTab((n, url) => ({href: url, visible: true, prev: [], list: {list: listKey(url), rows: []}, mem: {key: '#AC#B1#C1#D1002#' + listKey(url) + '#G40#', rows: [['8001', 'A', 'B', bc(clock - 600), 'L']]}}));
+    const got = []; const dl = deps(liveOnly, {onList: (id, list, mem) => got.push([id, list, mem.rows.length])});
+    const rl = await visit({kind: 'list', target: 'E300'}, dl);
+    assert.equal(rl.status, 'skip'); assert.ok(/čitateľné/.test(rl.reason)); assert.ok(dl.clock < 12, 'bez čakania 30 s: ' + dl.clock); assert.deepEqual(got, [['E300', null, 1]]);
+    const H = new StandalonePlanner(() => noPlan, () => clock, {regions: []}); H.observeList('E300', null, {rows: [['8001', 'A', 'B', bc(clock - 600), 'L']]});
+    assert.equal(H.leagues.get('E300').state, 'ok'); assert.equal(H.every(H.leagues.get('E300'), clock), 2700, 'liga len so zápasmi naživo sa číta zriedka');
+  }
+  // oklieštený obsah Bet365 (anglický, bez menších líg): „zápas nie je k dispozícii“ sa serveru nehlási a skúsi sa o 5 min
+  {
+    const D = new StandalonePlanner(() => noPlan, () => clock, {regions: []});
+    assert.equal(D.degraded(), false); D.note({foreign: true}); assert.equal(D.degraded(), true); assert.equal(D.stats().content, 'oklieštený');
+    const goneTab = fakeTab((n, url) => ({href: url, visible: true, prev: [], unavailable: true}));
+    const tgt = {event_id: '9001', sport: 'soccer', home: 'A', away: 'B', start: clock + 3600, markets: ['h2h']};
+    const dg = deps(goneTab, {degraded: () => D.degraded()}); const rg = await visit({kind: 'detail', target: tgt, phase: 'main'}, dg);
+    assert.equal(rg.status, 'skip'); assert.equal(rg.soft, true); assert.ok(!rg.gone); assert.equal(dg.sent.length, 0, 'serveru sa „nedostupný“ neposiela');
+    D.defer('9001', 300); assert.ok(D.off(D.gone, '9001')); clock += 301; assert.ok(!D.off(D.gone, '9001')); clock -= 301;
+    // plný obsah: zápas sa hlási ako doteraz; návrat plného obsahu zmaže zápisy „nie je“
+    const dn = deps(goneTab, {degraded: () => false}); const rn = await visit({kind: 'detail', target: tgt, phase: 'main'}, dn);
+    assert.equal(rn.gone, true); assert.equal(dn.sent[0].data.schema, 'bet365-unavailable-v1');
+    D.miss(D.noAsian, '9002'); D.note({native: true}); assert.equal(D.degraded(), true, 'jedna stránka v jazyku účtu stav nemení');
+    for (let i = 0; i < 3; i++) D.note({native: true}); assert.equal(D.degraded(), false); assert.equal(D.noAsian.size, 0); assert.equal(D.gone.size, 0); assert.equal(D.stats().content, 'plný');
+    // liga so zápasmi v oklieštenom obsahu „nedostupná“ -> ostáva, skúsi sa o 5 min
+    D.note({foreign: true}); D.setCatalog(Array.from({length: 24}, (_, i) => ['R', 'Liga ' + i, String(500 + i)]));
+    D.observeList('E500', {rows: [{home: 'A', away: 'B'}]}, {rows: [['9101', 'A', 'B', bc(clock + 7200), 'L']]});
+    D.inflight.add('E500'); D.finish({kind: 'list', target: 'E500'}, 'skip', {reason: 'zoznam nie je dostupný'});
+    assert.equal(D.leagues.get('E500').state, 'ok'); assert.ok(D.leagues.get('E500').hold > clock);
+    // staršie uložené zápisy „nie je“ (bez značky mode) sa nenačítajú
+    const O = new StandalonePlanner(() => noPlan, () => clock, {regions: []}); O.load({v: 1, leagues: [], fixtures: [], gone: [['7', {n: 1, until: clock + 999}]], noAsian: [['8', {n: 1, until: clock + 999}]]});
+    assert.equal(O.gone.size + O.noAsian.size, 0);
+  }
+  // hokej a volejbal: katalóg nesie adresu stránky súťaže, zoznam sa číta z nej, detaily zápasov sa neplánujú
+  {
+    const HK = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['hockey', 'volleyball']});
+    assert.equal(listKey('https://www.365365104.com/#/AC/B17/C20836572/D48/E972/F10/'), 'H20836572');
+    assert.equal(listKey('https://www.365365104.com/#/AC/B91/C21181679/D48/E910000/F4/'), 'V21181679');
+    assert.equal(listMarketOf('https://www.365365104.com/#/AC/B17/C20836572/D48/E972/F10/'), 'h2h');
+    const c1 = HK.next('lists'); assert.equal(c1.kind, 'catalog'); assert.equal(c1.sport, 'hockey'); assert.ok(c1.url.endsWith('/AS/B17/K^5/'));
+    assert.equal(HK.setCatalog([['', 'NHL', '20836572'], ['', 'x', '1']], 'hockey'), false, 'bez adresy súťaže sa katalóg neprijme');
+    assert.equal(HK.setCatalog([['', 'NHL', '20836572', '/AC/B17/C20836572/D48/E972/F10/'], ['', 'KHL', '2', '/AC/B17/C2/D48/E972/F10/'], ['', 'SHL', '3', '/AC/B17/C3/D48/E5/F10/'], ['', 'zlá', '4', '/AC/B1/C4/']], 'hockey'), true);
+    HK.finish(c1, 'done');
+    assert.equal(HK.leagues.size, 3); assert.equal(HK.leagues.get('H3').route, '/AC/B17/C3/D48/E5/F10/');
+    const c2 = HK.next('lists'); assert.equal(c2.sport, 'volleyball'); HK.cat.get('volleyball').at = clock; HK.finish(c2, 'done');
+    const j = HK.next('lists'); assert.equal(j.kind, 'list'); assert.ok(/^H\d+$/.test(j.target)); assert.ok(j.url.endsWith(HK.leagues.get(j.target).route)); assert.deepEqual(j.markets, []);
+    HK.observeList(j.target, {rows: [{home: 'A', away: 'B'}, {home: 'A', away: 'B', key: 'totals_5.5'}]}, {key: '#AC#B17#C' + j.target.slice(1) + '#D48#E972#F10#', rows: [['9', 'A', 'B', bc(clock + 7200), '']]});
+    HK.finish(j, 'done', {extra: {h2h: 2}});
+    assert.equal(HK.leagues.get(j.target).state, 'ok'); assert.equal(HK.fixtures.size, 0, 'hokej: bez detailov zápasov'); assert.equal(HK.stats().hockey, 1);
+    const HK2 = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['hockey']}); HK2.load(JSON.parse(JSON.stringify(HK.dump())));
+    assert.equal(HK2.leagues.get(j.target).route, HK.leagues.get(j.target).route, 'adresa súťaže prežije reštart');
+  }
+  // pamäť stránky menuje iný zoznam -> riadky sa neodošlú
+  const wrong = fakeTab((n, url) => ({href: url, visible: true, prev: [], list: {list: 'E200', rows: [{home: 'A', away: 'B'}]}, mem: {key: '#AC#B1#C1#D1002#E999#G40#', rows: [['1', 'A', 'B', '', '']]}}));
+  const dw = deps(wrong, {onList: () => {}}); const rw = await visit({kind: 'list', target: 'E200'}, dw);
+  assert.equal(rw.status, 'skip'); assert.equal(dw.sent.length, 0);
 }
 
 // --- výraz pre stránku: beží nad tou istou čítačkou ako rozšírenie

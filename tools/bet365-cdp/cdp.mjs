@@ -17,11 +17,12 @@ export async function newTab(base, url = 'about:blank') {
 }
 
 // Vlastná karta vo VLASTNOM okne (ako doterajší automat): karta na pozadí iného okna sa v Chrome nevykresľuje spoľahlivo.
-export async function newWindowTab(base) {
+// background = okno sa otvorí na pozadí (výmena karty počas behu nesmie používateľovi brať okno, v ktorom práve pracuje).
+export async function newWindowTab(base, background = false) {
   try {
     const s = await new Session((await version(base)).webSocketDebuggerUrl).open();
     try {
-      const {targetId} = await s.send('Target.createTarget', {url: 'about:blank', newWindow: true});
+      const {targetId} = await s.send('Target.createTarget', {url: 'about:blank', newWindow: true, background});
       try {
         const {windowId} = await s.send('Browser.getWindowForTarget', {targetId});
         await s.send('Browser.setWindowBounds', {windowId, bounds: {width: 1000, height: 850}});
@@ -34,6 +35,10 @@ export async function newWindowTab(base) {
     } finally { s.close(); }
   } catch (_) {}
   return newTab(base);
+}
+export async function closeTab(base, id) {
+  const r = await fetch(base + '/json/close/' + encodeURIComponent(id));
+  if (!r.ok) throw new Error('HTTP ' + r.status);
 }
 
 export class Session {
@@ -87,6 +92,8 @@ export class Tab {
     // Stránka sa vykresľuje vo veľkosti 1100×1500 bez ohľadu na veľkosť okna (11. 11. naživo: v malom okne 500×288
     // Bet365 vykreslil len hlavičku a kurzy ázijského handicapu nie). Okno tak môže byť malé alebo prekryté.
     await this.s.send('Emulation.setDeviceMetricsOverride', {width: 1100, height: 1500, deviceScaleFactor: 1, mobile: false}).catch(() => {});
+    // Menej animácií = menej práce pre procesor a grafiku (okná sú aj tak prekryté). Bežné nastavenie prístupnosti prehliadača.
+    await this.s.send('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-motion', value: 'reduce'}]}).catch(() => {});
   }
   // Bet365 je jedna stránka s adresou za #: zmena adresy samotného # stránku nenačíta nanovo a SPA ju niekedy vráti späť
   // (10. 11. naživo: karta po navigate zostala na predošlej adrese). Preto vždy cez prázdnu stránku -> vždy čisté načítanie.
@@ -103,6 +110,16 @@ export class Tab {
     await new Promise(r => setTimeout(r, 60));
     for (const type of ['mousePressed', 'mouseReleased']) await this.s.send('Input.dispatchMouseEvent', {type, x, y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1}, 5000);
   }
+  // Kláves Enter na prvku, ktorý má práve zameranie (len nadpis zavretého trhu – rozbalenie; nikdy kurz, tiket ani účet).
+  async key() {
+    const p = {key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13};
+    await this.s.send('Input.dispatchKeyEvent', {type: 'keyDown', text: '\r', ...p}, 5000);
+    await new Promise(r => setTimeout(r, 60));
+    await this.s.send('Input.dispatchKeyEvent', {type: 'keyUp', ...p}, 5000);
+  }
+  // Upratanie nepoužívanej pamäte stránky (garbage collection). 11. 11. 2026 naživo: okno po 40 min držalo ~1,6 GB,
+  // po uprataní ~0,8 GB (JS halda 200 -> 20 MB, trvá ~0,7 s). Nič sa neposiela na web, stránka sa nemení.
+  async gc() { await this.s.send('HeapProfiler.collectGarbage', {}, 10000).catch(() => {}); }
   // Výraz, ktorý vracia Promise (napr. fetch v stránke) – počká na výsledok.
   async evaluateAsync(expression, timeout = 30000) {
     const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true}, timeout);
