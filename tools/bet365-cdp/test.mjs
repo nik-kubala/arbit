@@ -298,7 +298,8 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     // plný obsah: zápas sa hlási ako doteraz; návrat plného obsahu zmaže zápisy „nie je“
     const dn = deps(goneTab, {degraded: () => false}); const rn = await visit({kind: 'detail', target: tgt, phase: 'main'}, dn);
     assert.equal(rn.gone, true); assert.equal(dn.sent[0].data.schema, 'bet365-unavailable-v1');
-    D.miss(D.noAsian, '9002'); D.note({native: true}); assert.equal(D.degraded(), false); assert.equal(D.noAsian.size, 0); assert.equal(D.gone.size, 0); assert.equal(D.stats().content, 'plný');
+    D.miss(D.noAsian, '9002'); D.note({native: true}); assert.equal(D.degraded(), true, 'jedna stránka v jazyku účtu stav nemení');
+    for (let i = 0; i < 3; i++) D.note({native: true}); assert.equal(D.degraded(), false); assert.equal(D.noAsian.size, 0); assert.equal(D.gone.size, 0); assert.equal(D.stats().content, 'plný');
     // liga so zápasmi v oklieštenom obsahu „nedostupná“ -> ostáva, skúsi sa o 5 min
     D.note({foreign: true}); D.setCatalog(Array.from({length: 24}, (_, i) => ['R', 'Liga ' + i, String(500 + i)]));
     D.observeList('E500', {rows: [{home: 'A', away: 'B'}]}, {rows: [['9101', 'A', 'B', bc(clock + 7200), 'L']]});

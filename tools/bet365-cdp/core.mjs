@@ -131,7 +131,10 @@ export class Planner {
   note(r) {
     if (!r) return;
     const n = this.now(), was = this.degraded();
-    if (r.foreign) { this.mode.foreignAt = n; this.mode.last = 'f'; } else if (r.native) { this.mode.nativeAt = n; this.mode.last = 'n'; } else return;
+    if (r.foreign) this.mode.foreignAt = n; else if (r.native) this.mode.nativeAt = n; else return;
+    // Niektoré stránky (napr. prehľady oblastí) prídu v jazyku účtu aj počas oklieštěného obsahu (naživo 11. 11.) -> nerozhoduje
+    // posledná stránka, ale podiel za posledných 16 jasných stránok.
+    (this.mode.samples = this.mode.samples || []).push([n, r.foreign ? 1 : 0]); if (this.mode.samples.length > 16) this.mode.samples.shift();
     if (this.degraded() === was) return;
     this.mode.since = n;
     // Návrat plného obsahu: čo sa medzitým zapísalo ako „nie je“ (zápas, ázijské stávky), overiť hneď znova – plný obsah býva krátko.
@@ -139,7 +142,7 @@ export class Planner {
   }
   // Oklieštený režim: posledný jasný znak (do 10 min) bol cudzojazyčný obsah. Vtedy „zápas nie je k dispozícii“ ani „bez ázijských
   // stávok“ nič nehovorí o skutočnej ponuke Bet365 -> nehlásiť serveru, nezapisovať dlhé čakanie, skúsiť o pár minút znova.
-  degraded() { const m = this.mode; return m.last === 'f' && this.now() - m.foreignAt < 600; }
+  degraded() { const n = this.now(), s = (this.mode.samples || []).filter(x => n - x[0] < 600), f = s.filter(x => x[1]).length; return f >= 1 && f * 4 >= s.length; }
   defer(id, sec) { this.gone.set(id, {n: (this.gone.get(id) || {}).n || 0, until: this.now() + sec}); }
   b() { return this.getPlan()?.bet365 || {}; }
   lists() { const l = this.b().lists; return Array.isArray(l) ? [...new Set(l.filter(listOk))].slice(0, 40) : []; }
