@@ -1,0 +1,73 @@
+"""11. 11. 2026: upozornenia zberačov idú súkromne (ALERT_CHAT_IDS), nie do kanála s tipmi; status() prežije zmazaný súbor."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from . import alerts, config, telegram_calc
+from .providers import extension as ext
+
+
+class AlertsPrivate(unittest.TestCase):
+    def test_status_survives_deleted_file(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "fortuna").mkdir()
+        (d / "fortuna" / "a.json").write_text("{}")
+        gone = d / "fortuna" / "b.json"
+        gone.write_text("{}")
+        real_glob = Path.glob
+
+        def glob_then_delete(self, pat):          # súbor zmizne medzi glob() a stat() (upratovanie v inom vlákne)
+            res = list(real_glob(self, pat))
+            if gone.exists():
+                gone.unlink()
+            return res
+        with patch.object(ext, "ROOT", d), patch.object(ext, "WS_ROOT", d / "ws"), patch.object(Path, "glob", glob_then_delete):
+            st = ext.status()
+        self.assertGreater(st["fortuna"]["last"], 0)
+        self.assertEqual(st["fortuna"]["files"], 2)
+
+    def test_deliver_private_only(self):
+        sent = []
+
+        class N:
+            def __init__(self, token, chat):
+                self.chat_id = chat
+            def send(self, text):
+                sent.append((self.chat_id, text))
+                return 1
+        with patch.object(config, "TELEGRAM_TOKEN", "1:T"), patch.object(config, "ALERT_CHAT_IDS", ["111", "222"]), \
+                patch("surebet.notifier.TelegramNotifier", N):
+            alerts._deliver("⚠️ test")
+        self.assertEqual(sent, [("111", "⚠️ test"), ("222", "⚠️ test")])
+
+    def test_deliver_without_ids_sends_nothing(self):
+        with patch.object(config, "TELEGRAM_TOKEN", "1:T"), patch.object(config, "ALERT_CHAT_IDS", []), \
+                patch("surebet.notifier.TelegramNotifier") as N:
+            alerts._deliver("⚠️ test")
+        N.assert_not_called()
+
+    def test_check_does_not_use_channel_notifier(self):
+        class Channel:
+            def send(self, text):
+                raise AssertionError("upozornenie nesmie ísť do kanála s tipmi")
+        d = Path(tempfile.mkdtemp())
+        with patch.object(alerts, "_born", 0), patch.object(alerts, "_last_check", 0), \
+                patch.object(alerts, "STATE_FILE", d / "s.json"), \
+                patch.object(ext, "status", return_value={"fortuna": {"last": 1.0}}), \
+                patch.object(alerts, "_deliver") as dl:
+            n = alerts.check(Channel(), 5, now=10_000.0)
+        self.assertEqual(n, 1)
+        self.assertIn("Fortuna", dl.call_args[0][0])
+
+    def test_id_command(self):
+        calls = []
+        with patch.object(telegram_calc, "_api", lambda token, method, **kw: calls.append((method, kw))):
+            telegram_calc.handle_update("1:T", {"update_id": 1, "message": {"message_id": 5, "text": "/id",
+                                                                            "chat": {"id": 4242, "type": "private"}, "from": {"id": 4242}}})
+        self.assertEqual(calls[0][0], "sendMessage")
+        self.assertIn("4242", calls[0][1]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

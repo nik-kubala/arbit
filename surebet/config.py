@@ -63,6 +63,7 @@ BET365_WEB_WAIT = float(os.getenv("BET365_WEB_WAIT", "25"))   # s; bez odpovede 
 BET365_UNAVAILABLE_REJECT = os.getenv("BET365_UNAVAILABLE_REJECT", "0") == "1"
 # 11. 11. 2026: Tipsport zo samostatného zberača (zoznamy športov z tipsport.sk) ako zdroj kurzov. 0 = vypnuté.
 PULSESCORE_OFF = os.getenv("PULSESCORE_OFF", "0") == "1"   # 1 = PulseScore sa vôbec nepýtať (len vlastné zberače)
+ALERT_CHAT_IDS = [x.strip() for x in os.getenv("ALERT_CHAT_IDS", "").split(",") if x.strip()]   # súkromné chaty (Šimon, Mirko), ID cez /id botovi
 ALERT_STALE_MIN = float(os.getenv("ALERT_STALE_MIN", "5"))   # Telegram: zberač X min bez dát / blok stávkovky (0 = vypnuté)
 SEEN_LOG = os.getenv("SEEN_LOG", "1") == "1"      # záznam všetkých nájdených surebetov do surebets_seen.jsonl (návrat 0)
 TIPSPORT_WEB_FEED = os.getenv("TIPSPORT_WEB_FEED", "1") == "1"

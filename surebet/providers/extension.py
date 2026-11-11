@@ -74,7 +74,7 @@ def save_ws(item: dict) -> int:
                                     ensure_ascii=False) + "\n")
                 n += 1
     files = sorted(d.glob("*.jsonl"))
-    while files and sum(x.stat().st_size for x in files) > WS_MAX_DIR:
+    while files and sum((st.st_size if (st := _stat(x)) else 0) for x in files) > WS_MAX_DIR:
         files.pop(0).unlink(missing_ok=True)
     return n
 
@@ -263,14 +263,29 @@ def save_capture(item: dict) -> bool:
     return saved
 
 
+def _stat(f: Path):
+    """stat() súboru, ktorý medzitým mohol zmiznúť (upratovanie v inom vlákne) -> None namiesto FileNotFoundError.
+    11. 11. 2026: „Upozornenia zberačov zlyhali“ – súbor zmazaný medzi glob() a stat()."""
+    try:
+        return f.stat()
+    except OSError:
+        return None
+
+
+def _mtime(f: Path) -> float:
+    st = _stat(f)
+    return st.st_mtime if st else 0.0
+
+
 def status() -> dict:
     out = {}
     for book in BOOKS:
         files = list((ROOT / book).glob("*.json"))
-        newest = max((f.stat().st_mtime for f in files), default=0)
-        ws = list((WS_ROOT / book).glob("*.jsonl"))
-        out[book] = {"files": len(files), "last": newest, "ws_bytes": sum(f.stat().st_size for f in ws),
-                     "ws_last": max((f.stat().st_mtime for f in ws), default=0)}
+        newest = max((_mtime(f) for f in files), default=0)
+        ws = [(f, _stat(f)) for f in (WS_ROOT / book).glob("*.jsonl")]
+        ws = [(f, st) for f, st in ws if st]
+        out[book] = {"files": len(files), "last": newest, "ws_bytes": sum(st.st_size for _f, st in ws),
+                     "ws_last": max((st.st_mtime for _f, st in ws), default=0)}
     try:
         blocked = json.loads((ROOT / "blocked.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -295,8 +310,10 @@ _PARSED: dict[str, tuple[float, dict]] = {}     # súbor -> (mtime, obsah) – n
 
 def _load(book: str, max_age: float) -> list[dict]:
     out, now = [], time.time()
-    for f in sorted((ROOT / book).glob("*.json"), key=lambda p: p.stat().st_mtime):
-        mt = f.stat().st_mtime
+    for f in sorted((ROOT / book).glob("*.json"), key=_mtime):
+        mt = _mtime(f)
+        if not mt:
+            continue                           # súbor medzitým zmizol
         age = now - mt
         if age > max_age * 3:
             f.unlink(missing_ok=True)          # upratovanie

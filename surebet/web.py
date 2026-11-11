@@ -106,6 +106,7 @@ SETTINGS = {
     "BET365_DETAIL_INTERVAL_SEC": ("Bet365 over/under + handicap – pauza medzi kolami líg (s)", "number"),
     "BET365_DETAIL_HOT_HOURS": ("Bet365 detail – ligy so zápasom do X hodín sťahovať každé kolo", "number"),
     "BET365_DETAIL_WARM_SEC": ("Bet365 detail – ostatné ligy (zápasy neskôr) raz za X s", "number"),
+    "ALERT_CHAT_IDS": ("Upozornenia zberačov len súkromne týmto Telegram ID (čiarkou, napr. 123,456) – svoje ID zistíš: napíš botovi súkromne /id", "text"),
     "ALERT_STALE_MIN": ("Upozornenie do Telegramu, keď zberač X minút nepošle dáta alebo ho stávkovka zablokuje (0 = vypnuté)", "number"),
     "PULSESCORE_OFF": ("PulseScore vypnutý: 1 = vôbec sa nepýtať (len vlastné zberače), 0 = zapnutý", "number"),
     "PROVIDERS": ("Zdroje", "providers"),
