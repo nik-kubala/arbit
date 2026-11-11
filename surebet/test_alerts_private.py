@@ -79,6 +79,18 @@ class AlertsPrivate(unittest.TestCase):
         self.assertIn("⛔ DOXXbet: blokuje (HTTP 403)", r)
         self.assertIn("⚪ Tipsport: zatiaľ žiadne dáta", r)
 
+    def test_zberace_command(self):
+        calls = []
+        msg = lambda txt, cid: {"update_id": 1, "message": {"message_id": 5, "text": txt, "chat": {"id": cid, "type": "private"},
+                                                            "from": {"id": cid}}}
+        with patch.object(telegram_calc, "_api", lambda token, method, **kw: calls.append(kw)), \
+                patch.object(config, "ALERT_CHAT_IDS", ["111"]), patch.object(alerts, "status_report", return_value="📡 STAV"):
+            for txt in ("zberace", "Zberače", "/zberace"):
+                telegram_calc.handle_update("1:T", msg(txt, 111))
+            telegram_calc.handle_update("1:T", msg("zberace", 999))          # cudzí človek stav nedostane
+        self.assertEqual([c["text"] for c in calls[:3]], ["📡 STAV"] * 3)
+        self.assertIn("len pre správcov", calls[3]["text"])
+
     def test_id_command(self):
         calls = []
         with patch.object(telegram_calc, "_api", lambda token, method, **kw: calls.append((method, kw))):
