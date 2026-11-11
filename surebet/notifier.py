@@ -25,7 +25,9 @@ def _book_label(label: str, bookmaker: str) -> str:
 def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
     if market.startswith("1h_"):
         return "1. polčas – " + _label(market[3:], outcome, sport, home, away)
-    if market.startswith("set1_"):         # tenis: víťaz 1. setu
+    if market.startswith("pts_totals_"):   # volejbal: počet bodov v celom zápase
+        return f"Počet bodov v zápase: {'Viac' if outcome == 'over' else 'Menej'} ako {market[11:]}"
+    if market.startswith("set1_"):         # tenis, volejbal: víťaz 1. setu
         team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
         return f"Víťaz 1. setu: {team}"
     if market.startswith("rt_"):           # hokej, riadny čas (bez predĺženia)
@@ -90,6 +92,8 @@ def market_label(market: str) -> str:
         return market_label(market[3:]) + " (riadny čas)"
     if market.startswith("set1_"):
         return "1. set víťaz"
+    if market.startswith("pts_totals_"):
+        return f"Body O/U {market[11:]}"
     if market.startswith("sets_"):
         return "Sety " + market_label(market[5:])
     if market.startswith(("home_", "away_")):

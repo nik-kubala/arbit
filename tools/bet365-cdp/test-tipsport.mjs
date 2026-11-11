@@ -34,6 +34,8 @@ assert.deepEqual(m0.oppRows, [{oppsTab: [{label: 'A', odd: 2.1, bettingEnabled: 
 assert.ok(!('junk' in m0) && !('nameFull' in m0) && !('junk' in t));
 assert.deepEqual(trimList({a: 1}), {a: 1});
 assert.deepEqual(trimDetail(det(5)).match.eventTables, [{name: 'Výsledok zápasu', boxes: []}]);
+assert.deepEqual(trimDetail({match: {id: 1, eventTables: ['Výsledok zápasu bez remízy', 'Výsledok 1. polčasu', 'Počet gólov tímu v zápase', 'Výsledok 2. polčasu', 'Počet rohov v zápase'].map(name => ({name}))}}).match.eventTables.map(t => t.name),
+  ['Výsledok zápasu bez remízy', 'Výsledok 1. polčasu', 'Počet gólov tímu v zápase']);      // 11. 11. 2026: ďalšie futbalové trhy
 assert.equal(detailPath('123'), '/rest/offer/v3/matches/123?fromResults=false');
 assert.equal(listBody(16).id, 16); assert.equal(listBody(16).withLive, false);
 assert.ok(fetchExpression('/x').includes('tipsport\\.sk') && !fetchExpression('/x').includes('POST') && fetchExpression('/x', {a: 1}).includes("method: 'POST'"));

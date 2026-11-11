@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from ..markets import ah_key, totals_key
+from ..markets import ah_key, totals_key, points_key
 from ..models import Event, Quote
 from . import RateLimiter
 
@@ -188,6 +188,18 @@ class Fortuna:
             if sport == "soccer" and mtype == "Výsledok zápasu":
                 Fortuna._add(ev, "h2h", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q,
                              {"home", "draw", "away"})
+            elif sport == "soccer" and mtype == "Výsledok 1. polčasu":
+                Fortuna._add(ev, "1h_h2h", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q,
+                             {"home", "draw", "away"})
+            elif sport == "soccer" and mtype == "Výsledok zápasu bez remízy" and len(outs) == 2:
+                Fortuna._add(ev, "dnb", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q, {"home", "away"})
+            elif sport == "soccer" and len(outs) == 2 and _norm(mtype) in (home_n + " počet gólov", away_n + " počet gólov") \
+                    and home_n != away_n:
+                # góly jedného tímu za celý zápas: „<tím> počet gólov 1.5“
+                key = totals_key(_line(name))
+                if key:
+                    Fortuna._add(ev, ("home_" if _norm(mtype) == home_n + " počet gólov" else "away_") + key,
+                                 Fortuna._ou(outs), q, {"over", "under"})
             elif sport == "soccer" and mtype == "Výsledok zápasu - dvojtip":
                 Fortuna._add(ev, "dc", {DC.get(o["name"].strip()): o["odds"] for o in outs}, q, {"1X", "X2", "12"})
             elif sport == "icehockey" and mtype == "Výsledok zápasu":
@@ -205,6 +217,12 @@ class Fortuna:
                 if key:
                     Fortuna._add(ev, ("rt_" if mtype == "Počet gólov v zápase" else "") + key, Fortuna._ou(outs), q,
                                  {"over", "under"})
+            elif sport == "volleyball" and mtype == "Víťaz 1. setu" and len(outs) == 2:
+                Fortuna._add(ev, "set1_h2h", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q, {"home", "away"})
+            elif sport == "volleyball" and mtype == "Počet bodov v zápase" and len(outs) == 2:
+                key = points_key(_line(name))
+                if key:
+                    Fortuna._add(ev, key, Fortuna._ou(outs), q, {"over", "under"})
             elif sport == "volleyball" and mtype.startswith("Počet setov v zápase") and len(outs) == 2:
                 key = totals_key(_line(name))
                 if key:

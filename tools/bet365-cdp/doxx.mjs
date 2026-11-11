@@ -6,7 +6,7 @@ import {NikeCollector} from './nike.mjs';
 export const DOXX_ORIGIN = 'https://www.doxxbet.sk';
 export const DOXX_HOME = DOXX_ORIGIN + '/sk/sportove-tipovanie-online';
 const SPORTS = new Set([1, 4, 5, 23]);          // futbal, hokej, tenis, volejbal (BetradarSportID)
-const DETAIL_TYPES = new Set(['uf:16', 'uf:18', 'uf:29', 'uf:68']);
+const DETAIL_TYPES = new Set(['uf:16', 'uf:18', 'uf:29', 'uf:68', 'uf:11', 'uf:60', 'uf:19', 'uf:20', 'uf:202', 'uf:238']);      // 11. 11. 2026: + bez remízy, 1. polčas výsledok, góly domácich / hostí (zhodné so serverom, _DOXX_DETAIL)
 const CT_F = ['EventID', 'EventName', 'EventDate', 'BetradarSportID', 'EventChanceTypeID', 'ChanceTypeID', 'ChanceTypeName', 'EventChanceTypeStatus', 'LiveBetting', 'ParamLimit'];
 const OD_F = ['EventChanceTypeID', 'TipType', 'OddsRate', 'Status'];
 const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };

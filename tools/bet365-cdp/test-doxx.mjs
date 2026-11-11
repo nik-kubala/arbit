@@ -28,6 +28,8 @@ const handler = (path, body) => path === '/offer/GetOfferList' ? list : path ===
 let t = trimDoxx(list);
 assert.deepEqual(t.EventChanceTypes.map(c => c.EventChanceTypeID), [11]); assert.deepEqual(t.Odds, [{EventChanceTypeID: 11, TipType: '1', OddsRate: 2.1, Status: 1}]);
 t = trimDoxx(det(5));
+{ const d2 = trimDoxx({Event: {EventID: 1}, EventChanceTypes: ['uf:11', 'uf:60', 'uf:19', 'uf:20', 'uf:64', 'uf:69'].map((c, i) => ({EventChanceTypeID: i, ChanceTypeID: c, ChanceTypeName: 'x'})), Odds: [0, 1, 2, 3, 4, 5].map(i => ({EventChanceTypeID: i, TipType: '1', OddsRate: 2, Status: 'active'}))});
+  assert.deepEqual(d2.EventChanceTypes.map(c => c.ChanceTypeID), ['uf:11', 'uf:60', 'uf:19', 'uf:20']); assert.equal(d2.Odds.length, 4); }   // 11. 11. 2026: bez remízy, 1. polčas, góly tímu
 assert.deepEqual(t.Event, {EventID: 5}); assert.equal(t.EventChanceTypes.length, 1); assert.equal(t.Odds.length, 1);
 assert.ok(fetchExpression(listReq('TD')).includes('doxxbet\\.sk') && fetchExpression(listReq('TD')).includes("method: 'POST'"));
 
