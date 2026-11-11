@@ -101,6 +101,8 @@ def build_providers(demo: bool):
         for _b in (("fortuna", "doxxbet") if config.HYBRID_ENABLED else ()):
             if _b not in extension_books:
                 extension_books.append(_b)
+        if config.TIPSPORT_WEB_FEED and "tipsport" not in extension_books:
+            extension_books.append("tipsport")   # 11. 11. 2026: zoznamy tipsport.sk zo samostatného zberača
         for book in extension_books:
             if config.PULSESCORE_KEY and not config.HYBRID_ENABLED and (
                     (book == "fortuna" and "fortuna-sk" in ps_real) or (book == "doxxbet" and "doxxbet-sk" in ps_real)):
@@ -1255,6 +1257,23 @@ def _ts_mid(link: str | None) -> str | None:
     return m.group(1) if m else None
 
 
+def _tipsport_prefer_web(events: list) -> None:
+    """Zápas, ktorý má Tipsport priamo z tipsport.sk (samostatný zberač, origin chrome), nepoužije kurzy Tipsportu
+    z PulseScore – jedna stávkovka = jeden zdroj, starý kurz z PulseScore nesmie prebiť čerstvý z webu."""
+    for ev in events:
+        if not any(q.bookmaker == "TipsportCZ" and q.origin == "chrome"
+                   for outs in ev.markets.values() for qs in outs.values() for q in qs):
+            continue
+        for key in list(ev.markets):
+            outs = ev.markets[key]
+            for o in list(outs):
+                outs[o] = [q for q in outs[o] if q.bookmaker != "TipsportCZ" or q.origin == "chrome"]
+                if not outs[o]:
+                    del outs[o]
+            if not outs:
+                del ev.markets[key]
+
+
 def _tipsport_overlay(events: list) -> None:
     """Ak rozšírenie nedávno (≤ 45 s) stiahlo zápas z tipsport.sk, nahradiť ním kurzy TipsportCZ z PulseScore
     (tie bývajú 1–2 min staré). Nové objekty Quote – zdroje si svoje dáta cachujú."""
@@ -1348,20 +1367,24 @@ def _ext_wanted(events: list) -> None:
                         main = True
                     elif q.bookmaker in bookmap and q.ref:
                         refs[bookmap[q.bookmaker]] = str(q.ref)
+                    if q.bookmaker == "TipsportCZ" and q.origin == "chrome" and q.ref and config.TIPSPORT_WEB_FEED:
+                        refs["tipsport"] = str(q.ref)     # samostatný zberač: detail (góly, handicap…) k spárovaným zápasom
         # 11. 11. 2026: bez PulseScore (Tipsport/Bet365 nechodia) by zoznam ostal prázdny a Niké/Fortuna/DOXXbet by nesťahovali
         # detaily (góly, handicap…) k ničomu -> stačí, že zápas majú aspoň dve stávkovky (surebet sa dá nájsť aj medzi nimi).
+        if len(books) < 2:
+            refs.pop("tipsport", None)          # Tipsport sám: detail netreba (nie je s čím porovnať)
         if (main or len(books) >= 2) and refs:
             rows.append((-_closeness(ev), ev.start, refs))
     # najprv zápasy blízko surebetu (najlepšie kurzy dávajú zisk nad -3 %), potom podľa začiatku
     rows.sort(key=lambda x: (0 if x[0] < 3 else 1, x[0] if x[0] < 3 else 0, x[1]))
-    want: dict[str, list] = {b: [] for b in bookmap.values()}
+    want: dict[str, list] = {b: [] for b in [*bookmap.values(), "tipsport"]}
     for _, start, refs in rows:
         for b, r in refs.items():
             if len(want[b]) < 300 and r not in want[b]:
                 want[b].append(r)
     # 9. 11.: "horúce" zápasy (najlepšie kurzy dávajú zisk od EXT_HOT_PCT %, t. j. blízko surebetu) – rozšírenie
     # ich obnovuje každých ~6 s mimo bežného kola, aby sa pohyb kurzu na SK stávkovke prejavil hneď
-    hot: dict[str, list] = {b: [] for b in bookmap.values()}
+    hot: dict[str, list] = {b: [] for b in [*bookmap.values(), "tipsport"]}
     cap = {"doxxbet": config.EXT_HOT_MAX_DOXX}
     for negc, start, refs in rows:
         if -negc < config.EXT_HOT_PCT:
@@ -1601,6 +1624,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         except Exception:  # noqa: BLE001
             log.exception("Bet365 zoznamy z Chrome zlyhali")
     events = merge_sources(pair_sources)
+    _tipsport_prefer_web(events)
     market_events = None
     if not live and config.MARKET_DEFS:          # regionálne trhy: vlastný sken; ich stávkovky nejdú do hlavného
         from . import regional
