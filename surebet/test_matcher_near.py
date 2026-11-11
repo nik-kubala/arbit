@@ -38,10 +38,29 @@ P = [  # (label, sport, dt_min, a, b)
  ("F","tennis",270,"Romanova, Leticia – Gudelj, Vanja","Romanova L. – Ristola E."),
  ("F","volleyball",0,"Guangdong – Shandong","Guangdong – Qingdao"),
  ("F","volleyball",0,"Shenzhen Baoan – Qingdao","Guangdong – Qingdao"),
- ("F","soccer",0,"Oud Heverlee Leuven – Koge","OH Leuven ž. – HB Koge ž."),      # ženy vs. bez označenia – nespájať
+ ("T","soccer",0,"Oud Heverlee Leuven – Koge","OH Leuven ž. – HB Koge ž."),      # Fortuna ženy neoznačí – rovnaký čas = ten istý zápas
  ("F","soccer",0,"Sparta Praha – Slavia Praha","Sparta Praha B – Slavia Praha B"),
  ("F","soccer",30,"Inter – Roma","Inter Miami – Roma"),
- ("F","soccer",0,"Real Madrid – Barcelona","Real Madrid ž. – Barcelona ž."),
+ ("T","soccer",0,"Real Madrid – Barcelona","Real Madrid ž. – Barcelona ž."),   # „mäkké ženy“: rovnaký čas = ten istý zápas
+ ("F","soccer",60,"Real Madrid – Barcelona","Real Madrid ž. – Barcelona ž."),  # iný čas: muži vs. ženy nespájať
+ ("F","soccer",0,"Real Madrid U19 – Barcelona U19","Real Madrid ž. – Barcelona ž."),
+ # 11. 11. match_diff zo servera (živé dáta): rovnaké zápasy
+ ("T","soccer",0,"Juventus – Olympique Lyon","Juventus ž. – Ol. Lyon ž."),
+ ("T","soccer",0,"Hammarby IF DFF – Spartak Myjava","Hammarby – Myjava"),
+ ("T","soccer",0,"Barcelona – Arsenal WFC","FC Barcelona ž. – Arsenal ž."),
+ ("T","soccer",0,"Barcelona – Arsenal WFC","FC Barcelona Ž – Arsenal Ž"),
+ ("T","soccer",0,"Birmingham WFC – Sunderland AFC","Birmingham (Ž) – Sunderland (Ž)"),
+ ("T","soccer",0,"Liverpool WFC – Aston Villa WFC","Liverpool Ž – Aston Villa Ž"),
+ ("T","soccer",0,"Flamengo RJ – Internacional RS","CR Flamengo RJ ž. – Internacional RS ž."),
+ ("T","soccer",0,"CF Atletas do Tirol CE – Fortaleza CE","CEFAT CE – Fortaleza CE"),
+ ("T","soccer",0,"CF America – Toluca","Club América ž. – Deportivo Toluca ž."),
+ ("T","soccer",0,"Hearts WFC – Montrose FC","Hearts – Montrose"),
+ ("T","tennis",0,"Matsuda Rinko – Ma Y.","Matsuda Rinko – Ma Yexin"),
+ ("T","volleyball",0,"Noorderkempen – HVC Helchteren","Noorderkempen ž. – Helchteren ž."),
+ ("T","volleyball",0,"Chelyabinsk – Din.Krasnodar","Metar Čeľabinsk ž. – Dinamo Krasnodar ž."),
+ ("T","volleyball",0,"Praia Clube – Goias EC","Praia Uberlandia – Goias Clube"),
+ ("T","volleyball",0,"Marignano ž. – Scandicci ž.","Omag Consolini San Giovanni Ž – Scandicci Ž"),
+ ("T","soccer",0,"Malmo FF – AFC Ajax","Malmö Ž – Ajax Ž"),
  ("F","icehockey",0,"Slovan Bratislava – Trenčín","Slovan Bratislava U20 – Trenčín U20"),
  ("F","soccer",45,"Leotar – Sutjeska","Leotar Trebinje – Zrinjski"),
 
@@ -72,16 +91,24 @@ class NearMissPairs(unittest.TestCase):
                 wrong.append(f"{lab}->{got}: {a} ~ {b}")
         self.assertEqual(wrong, [])
 
-    def test_women_not_merged_with_men(self):
-        m = merge_sources([[_ev("soccer", "Real Madrid – Barcelona", 0, 1)], [_ev("soccer", "Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)
-        self.assertEqual(len(m), 2)
+    def test_women_marked_vs_men_marked(self):
+        """Obe strany označené rozdielne (ženy vs. U19 / B) sa nespoja nikdy; ženy vs. bez označenia len v rovnakom čase."""
+        ev = lambda n, dt, i: _ev("soccer", n, dt, i)
+        self.assertEqual(len(merge_sources([[ev("Real Madrid U19 – Barcelona U19", 0, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 2)
+        self.assertEqual(len(merge_sources([[ev("Real Madrid B – Barcelona B", 0, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 2)
+        self.assertEqual(len(merge_sources([[ev("Real Madrid – Barcelona", 30, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 2)
+        self.assertEqual(len(merge_sources([[ev("Real Madrid – Barcelona", 0, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 1)
 
 
     def test_v1_unchanged(self):
         """Bez MATCH_V2 platia pôvodné pravidlá: z týchto dvojíc sa spoja len tie, ktoré sa spájali aj predtým (12/37 správne)."""
         merged = [a for i, (lab, sport, dt, a, b) in enumerate(P)
                   if len(merge_sources([[_ev(sport, a, 0, 2 * i)], [_ev(sport, b, dt, 2 * i + 1)]], v2=False)) == 1]
-        self.assertEqual(merged, ["Real Madrid – Barcelona"])   # pôvodná chyba ž. (preto v2)
+        # stav pôvodného kódu 11. 11. (overené zhodné s kódom pred zmenou na 15 035 prípadoch)
+        self.assertEqual(merged, ["Real Madrid – Barcelona", "Juventus – Olympique Lyon", "Hammarby IF DFF – Spartak Myjava",
+                                  "Barcelona – Arsenal WFC", "Birmingham WFC – Sunderland AFC", "Flamengo RJ – Internacional RS",
+                                  "CF Atletas do Tirol CE – Fortaleza CE", "CF America – Toluca", "Hearts WFC – Montrose FC",
+                                  "Matsuda Rinko – Ma Y.", "Noorderkempen – HVC Helchteren", "Chelyabinsk – Din.Krasnodar"])
 
     def test_match_diff(self):
         from . import main as m

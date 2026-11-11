@@ -33,8 +33,10 @@ V2_MARKERS = {"wfc", "lfc", "dff"}     # Fortuna „Everton WFC – Durham LFC�
 V2_SAME = {"wfc": "women", "lfc": "women", "dff": "women"}
 # „HC Slovan“ = „Slovan Bratislava“, „AD Isidro Metapan“, „Avt. Yekaterinburg“, „SKA St. Petersburg“, brazílske štáty pri kluboch
 # („Londrina PR“, „Nautico PE“, „Suzano Volei SP“), „Volei/Esporte Clube“
-V2_STOP = {"hc", "ad", "avt", "st", "volei", "esporte", "clube",
-           "pr", "pe", "sp", "rj", "rs", "mg", "ba", "ce", "pb", "rn", "go", "pa", "ms", "mt", "al", "pi", "ma"}
+V2_STOP = {"hc", "ad", "avt", "st", "volei", "esporte", "clube"}
+# brazílsky štát VEĽKÝMI písmenami na konci názvu („Londrina PR“, „Fortaleza CE“) -> značka „zzpr“; porovnáva sa s ňou aj bez nej
+# (nie stopslovo: „Ma Y.“ je čínske priezvisko, 11. 11. match_diff)
+_BR_STATE = re.compile(r"\s+(PR|PE|SP|RJ|RS|MG|BA|CE|PB|RN|GO|PA|MS|MT|AL|PI|MA|SC|AM|ES|SE|RO|TO|AP|AC|RR|DF)$")
 V2_CITY = {"petrohrad": "petersburg", "peterburg": "petersburg", "sanktpeterburg": "petersburg",
            "din": "dynamo", "dinamo": "dynamo", "sanghaj": "shanghai", "tajfun": "taifun"}
 
@@ -160,8 +162,11 @@ def _normalize(name: str, v2: bool) -> str:
     if v2:
         # Niké: „Everton ž.“ = ženy (malé ž s bodkou). Bez toho sa „Real Madrid“ spojil s „Real Madrid ž.“
         name = re.sub(r"\s+ž\.?$", " women", name, flags=re.I)
+        # Bet365: „Everton (Ž)“ = ženy
+        name = re.sub(r"\s*\(\s*ž\s*\)", " women", name, flags=re.I)
         # krajina klubu v zátvorke („Alianza FC (SLV)“ / „Alianza FC(SAL)“) – stávkovky ju píšu rôzne, nič nerozlišuje
         name = re.sub(r"\s*\(\s*[A-Z]{3}\s*\)", "", name)
+        name = _BR_STATE.sub(lambda m: " zz" + m.group(1).lower(), name)
     if doubles:                                       # "Melichar-Martinez N." = "Nicole Melichar" (prvé priezvisko)
         name = re.sub(r"(\w)-\w+", r"\1", name)
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
@@ -220,11 +225,33 @@ def similarity(a: str, b: str, v2: bool | None = None) -> float:
     return _similarity(a, b, _v2(v2))
 
 
+def _is_state(t: str) -> bool:
+    return len(t) == 4 and t.startswith("zz")
+
+
 @lru_cache(maxsize=1_000_000)
-def _similarity(a: str, b: str, v2: bool) -> float:
+def _similarity(a: str, b: str, v2: bool, soft: bool = False) -> float:
     na, nb = _normalize(a, v2), _normalize(b, v2)
     if not na or not nb:
         return 0.0
+    if not v2:
+        return _sim_core(na, nb, v2)
+    ta, tb = na.split(), nb.split()
+    if soft:
+        # v2 „mäkké ženy“: Fortuna/DOXX ženské zápasy často neoznačia („Juventus – Olympique Lyon“ = „Juventus ž. – Ol. Lyon ž.“).
+        # Keď ženy má len jedna strana a druhá nemá žiadne označenie pohlavia, slovo „women“ sa vynechá. Volá sa len pri rovnakom čase.
+        wa, wb = "women" in ta, "women" in tb
+        if wa != wb:
+            ta, tb = [t for t in ta if t != "women"], [t for t in tb if t != "women"]
+    best = _sim_core(" ".join(ta), " ".join(tb), v2) if ta and tb else 0.0
+    if any(_is_state(t) for t in ta + tb):     # aj bez značky štátu („Nautico PE“ = „Nautico Capibaribe“)
+        xa, xb = [t for t in ta if not _is_state(t)], [t for t in tb if not _is_state(t)]
+        if xa and xb:
+            best = max(best, _sim_core(" ".join(xa), " ".join(xb), v2))
+    return best
+
+
+def _sim_core(na: str, nb: str, v2: bool) -> float:
     if na == nb:
         return 1.0
     ta, tb = na.split(), nb.split()
@@ -310,8 +337,15 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta, v2: bo
         if not _tags_ok(a, b):
             return None
     loose = diff > time_tol            # čas nesedí presne -> mená musia sedieť takmer presne
+    rel = _same_names(a, b, threshold, diff, loose, v2, False)
+    if rel is None and v2 and not a.live and diff <= timedelta(minutes=5):
+        rel = _same_names(a, b, threshold, diff, loose, v2, True)   # „mäkké ženy“ len pri rovnakom čase
+    return rel
+
+
+def _same_names(a: Event, b: Event, threshold: float, diff: timedelta, loose: bool, v2: bool, soft: bool) -> str | None:
     for rel, (h, w) in (("same", (b.home, b.away)), ("swapped", (b.away, b.home))):
-        s1, s2 = _similarity(a.home, h, v2), _similarity(a.away, w, v2)
+        s1, s2 = _similarity(a.home, h, v2, soft), _similarity(a.away, w, v2, soft)
         if loose:
             # tenis: hráč nehrá dvakrát za deň s tým istým súperom -> stačí 0.9 ("Coleman Wong" = "Wong Chak Lam Coleman")
             need = 0.9 if a.sport == "tennis" else 0.95

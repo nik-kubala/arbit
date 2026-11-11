@@ -754,6 +754,11 @@ def _market_families(events: list) -> dict:
 
 _NEAR = {"at": 0.0, "rows": []}
 _MDIFF = {"at": 0.0, "data": None}
+try:
+    from zoneinfo import ZoneInfo as _ZI
+    _BA_TZ = _ZI("Europe/Bratislava")
+except Exception:  # noqa: BLE001
+    _BA_TZ = timezone.utc
 
 
 def _match_diff(pair_sources: list, events: list) -> dict | None:
@@ -776,7 +781,8 @@ def _match_diff(pair_sources: list, events: list) -> dict | None:
 
     def label(ev):
         books = sorted({q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs})
-        return f"{ev.sport} {ev.start.strftime('%d.%m %H:%M')} {ev.home} – {ev.away} [{', '.join(books[:5])}]"
+        t = ev.start.astimezone(_BA_TZ) if ev.start.tzinfo else ev.start     # zdroje majú rôzne pásma (UTC / +01:00)
+        return f"{ev.sport} {t.strftime('%d.%m %H:%M')} {ev.home} – {ev.away} [{', '.join(books[:5])}]"
 
     def joins(a_evs, b_evs):
         ga = groups(a_evs)
