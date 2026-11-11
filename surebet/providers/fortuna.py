@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from ..markets import ah_key, totals_key
+from ..markets import ah_key, totals_key, points_key
 from ..models import Event, Quote
 from . import RateLimiter
 
@@ -217,6 +217,12 @@ class Fortuna:
                 if key:
                     Fortuna._add(ev, ("rt_" if mtype == "Počet gólov v zápase" else "") + key, Fortuna._ou(outs), q,
                                  {"over", "under"})
+            elif sport == "volleyball" and mtype == "Víťaz 1. setu" and len(outs) == 2:
+                Fortuna._add(ev, "set1_h2h", {OUTCOME.get(o["name"].strip()): o["odds"] for o in outs}, q, {"home", "away"})
+            elif sport == "volleyball" and mtype == "Počet bodov v zápase" and len(outs) == 2:
+                key = points_key(_line(name))
+                if key:
+                    Fortuna._add(ev, key, Fortuna._ou(outs), q, {"over", "under"})
             elif sport == "volleyball" and mtype.startswith("Počet setov v zápase") and len(outs) == 2:
                 key = totals_key(_line(name))
                 if key:

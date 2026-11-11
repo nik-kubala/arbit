@@ -194,3 +194,99 @@ class Arbitrage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Volleyball(unittest.TestCase):
+    """Volejbal: víťaz 1. setu (set1_h2h) a počet bodov v zápase (pts_totals_) – vzorky ACH Ljubljana – Doetinchem a Levski – Mladost."""
+
+    def test_keys(self):
+        from surebet import markets
+        self.assertEqual(markets.points_key("141.5"), "pts_totals_141.5")
+        self.assertIsNone(markets.points_key(141))
+        self.assertIsNone(markets.points_key(2.5))
+        self.assertEqual(arbitrage.required_outcomes("pts_totals_141.5", {}), ("over", "under"))
+        self.assertEqual(_label("pts_totals_141.5", "under", "volleyball"), "Počet bodov v zápase: Menej ako 141.5")
+        self.assertEqual(market_label("pts_totals_141.5"), "Body O/U 141.5")
+
+    def test_fortuna(self):
+        f = {"id": "ufo:mtch:2", "_sport": "volleyball", "_start": START,
+             "participants": [{"type": "HOME", "name": "ACH Ljubljana"}, {"type": "AWAY", "name": "Doetinchem"}]}
+        ev = Fortuna._parse(f, [fmk("Víťaz 1. setu", "Víťaz 1. setu", [("2", 3.7), ("1", 1.22)]),
+                                fmk("Víťaz 1. setu a víťaz zápasu", "x", [("1/1", 1.24), ("2/1", 4.8)]),
+                                fmk("Počet bodov v zápase", "Počet bodov v zápase 141.5", [("Viac ako 141.5", 1.82), ("Menej ako 141.5", 1.85)]),
+                                fmk("Víťaz zápasu", "Víťaz zápasu", [("1", 1.08), ("2", 6)])])
+        self.assertEqual({o: q[0].price for o, q in ev.markets["set1_h2h"].items()}, {"home": 1.22, "away": 3.7})
+        self.assertEqual({o: q[0].price for o, q in ev.markets["pts_totals_141.5"].items()}, {"over": 1.82, "under": 1.85})
+        self.assertEqual(set(ev.markets), {"h2h", "set1_h2h", "pts_totals_141.5"})
+
+    def test_nike(self):
+        def bet(bid, mid, header, sels):
+            return {"betId": bid, "marketId": mid, "sportEventId": "1", "header": header,
+                    "selectionGrid": [[{"type": "selection", "enabled": True, "locked": False, "name": n, "odds": o} for n, o in sels]]}
+        data = {"sportEvents": [{"sportEventId": "1", "sportId": "13", "participants": ["ACH Ljubljana", "Orion Doetinchem"],
+                                 "expiration": "2030-01-01T20:00:00+01:00"}],
+                "markets": [{"marketId": "1", "name": "Víťaz zápasu"}, {"marketId": "2", "name": "1.set"}, {"marketId": "3", "name": "2.set"},
+                            {"marketId": "4", "name": "Počet bodov"}, {"marketId": "5", "name": "Prvý set - handicap body"}],
+                "bets": [bet("a", "1", "Víťaz zápasu", [("ACH Ljubljana", 1.08), ("Orion Doetinchem", 6.2)]),
+                         bet("b", "2", "1.set", [("ACH Ljubljana", 1.21), ("Orion Doetinchem", 3.75)]),
+                         bet("c", "3", "2.set", [("ACH Ljubljana", 1.21), ("Orion Doetinchem", 3.95)]),
+                         bet("d", "4", "A - B: počet bodov v zápase", [("menej ako 141.5", 1.86), ("viac ako 141.5", 1.84)]),
+                         bet("e", "5", "Prvý set - handicap body", [("ACH Ljubljana -3.5", 1.63), ("Orion Doetinchem +3.5", 2.1)])]}
+        trimmed = ext._trim("https://www.nike.sk/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=1", data)
+        mk = ext.parse_nike([{"ts": 1000.0, "data": trimmed}])[0].markets
+        self.assertEqual({o: q[0].price for o, q in mk["set1_h2h"].items()}, {"home": 1.21, "away": 3.75})
+        self.assertEqual({o: q[0].price for o, q in mk["pts_totals_141.5"].items()}, {"over": 1.84, "under": 1.86})
+        self.assertEqual(set(mk), {"h2h", "set1_h2h", "pts_totals_141.5"})
+
+    def test_doxx(self):
+        start = (datetime.now() + timedelta(hours=20)).strftime("%Y-%m-%dT%H:%M:%S.0000000")
+        lst = {"EventChanceTypes": [{"EventID": 9, "EventName": "Levski Sofia vs. HAOK Mladost", "EventDate": start, "BetradarSportID": 23,
+                                     "EventChanceTypeID": 1, "ChanceTypeID": "uf:186", "ChanceTypeName": "Výsledok",
+                                     "EventChanceTypeStatus": "active", "LiveBetting": "N"}],
+               "Odds": [{"EventChanceTypeID": 1, "TipType": t, "OddsRate": r, "Status": "active"} for t, r in (("1", 1.7), ("2", 1.95))]}
+        cts = [(2, "uf:202", "1. Set - Výsledok", None, "active", (("1", 1.77), ("2", 1.9))),
+               (3, "uf:202", "2. Set - Výsledok", None, "active", (("1", 1.8), ("2", 1.87))),
+               (4, "uf:238", "Počet bodov 182.5", "ako 182.5", "active", (("1", 1.85), ("2", 1.83))),
+               (5, "uf:238", "Počet bodov 181.5", "ako 181.5", "suspended", (("1", 1.8), ("2", 1.85))),
+               (6, "uf:237", "Handicap body -1.5/+1.5", "-1.5", "active", (("1", 1.83), ("2", 1.83))),
+               (7, "uf:196", "Presný počet setov", None, "active", (("1", 2.8),))]
+        det = {"Event": {"EventID": 9},
+               "EventChanceTypes": [dict({"EventChanceTypeID": i, "ChanceTypeID": cid, "ChanceTypeName": n, "EventChanceTypeStatus": st,
+                                          "LiveBetting": "N"}, **({"ParamLimit": lim} if lim else {})) for i, cid, n, lim, st, _ in cts],
+               "Odds": [{"EventChanceTypeID": i, "TipType": t, "OddsRate": r, "Status": "active"} for i, _, _, _, _, od in cts for t, r in od]}
+        det = ext._trim("https://www.doxxbet.sk/offer/GetOfferEventDetail", det)
+        self.assertEqual(sorted(c["ChanceTypeID"] for c in det["EventChanceTypes"].values()), ["uf:202", "uf:202", "uf:238", "uf:238"])
+        mk = ext.parse_doxx([{"ts": 1000.0, "data": lst}, {"ts": 1001.0, "data": det}])[0].markets
+        self.assertEqual({o: q[0].price for o, q in mk["set1_h2h"].items()}, {"home": 1.77, "away": 1.9})
+        self.assertEqual({o: q[0].price for o, q in mk["pts_totals_182.5"].items()}, {"over": 1.85, "under": 1.83})
+        self.assertEqual(set(mk), {"h2h", "set1_h2h", "pts_totals_182.5"})
+
+    def test_tipsport_short_names(self):
+        d = {"match": {"id": 6, "nameFull": "Ljubljana - Orion Stars Doetinchem (odv.)", "eventTables": [
+            {"name": "Víťaz zápasu", "boxes": [{"cells": [cell("Ljubljana", 1, 1.04), cell("Orion Stars", 2, 9.84)]}]},
+            {"name": "Víťaz 1. setu", "boxes": [{"cells": [cell("Ljubljana", 10001, 1.12), cell("Orion Stars", 10005, 5)]}]}]}}
+        mk = ext.tipsport_markets(d, "volleyball")[2]
+        self.assertEqual(mk["set1_h2h"], {"home": 1.12, "away": 5})
+        self.assertNotIn("set1_h2h", ext.tipsport_markets(d, "soccer")[2])
+
+    def test_tipsport_soccer_short_names(self):
+        # futbal: mená v bunkách bývajú skrátené, strany sa určujú číslom výberu; meno, ktoré patrí druhému tímu, trh zahodí
+        d = {"match": {"id": 7, "nameFull": "Brondby IF Ž - Rosenborg Ž (odv.)", "eventTables": [
+            {"name": "Výsledok zápasu bez remízy", "boxes": [{"cells": [cell("Brondby IF Ž", 11, 1.3), cell("Rosenborg Ž", 15, 3.2)]}]},
+            {"name": "Výsledok 1. polčasu", "boxes": [{"cells": [cell("Brondby IF Ž", 10001, 2.2), cell("Remíza", 10003, 2.3), cell("Rosenborg Ž", 10005, 4.6)]}]},
+            {"name": "Počet gólov tímu v zápase", "boxes": [{"name": "Rosenborg Ž", "cells": [cell("Menej ako 0.5", 1, 2.4), cell("Viac ako 0.5", 2, 1.5)]}]}]}}
+        mk = ext.tipsport_markets(d)[2]
+        self.assertEqual(mk["dnb"], {"home": 1.3, "away": 3.2})
+        self.assertEqual(mk["1h_h2h"], {"home": 2.2, "draw": 2.3, "away": 4.6})
+        self.assertEqual(mk["away_totals_0.5"], {"under": 2.4, "over": 1.5})
+        d["match"]["eventTables"][0]["boxes"][0]["cells"].reverse()            # prehodené poradie buniek -> radšej nič
+        self.assertNotIn("dnb", ext.tipsport_markets(d)[2])
+
+    def test_arbitrage(self):
+        ev = Event("v", "volleyball", "", "A", "B", START)
+        ev.add_quote("set1_h2h", "home", Quote("NikeSK", 2.2, None, None)); ev.add_quote("set1_h2h", "away", Quote("NikeSK", 1.6, None, None))
+        ev.add_quote("set1_h2h", "home", Quote("DOXXbet", 1.7, None, None)); ev.add_quote("set1_h2h", "away", Quote("DOXXbet", 2.05, None, None))
+        ev.add_quote("pts_totals_181.5", "over", Quote("NikeSK", 2.1, None, None)); ev.add_quote("pts_totals_181.5", "under", Quote("NikeSK", 1.7, None, None))
+        ev.add_quote("pts_totals_182.5", "over", Quote("DOXXbet", 1.7, None, None)); ev.add_quote("pts_totals_182.5", "under", Quote("DOXXbet", 2.1, None, None))
+        sbs = arbitrage.find_surebets([ev], 100, 1)
+        self.assertEqual([s.market for s in sbs], ["set1_h2h"])        # rôzne čiary bodov sa nikdy nespoja

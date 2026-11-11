@@ -6,7 +6,7 @@
 export const NIKE_ORIGIN = 'https://www.nike.sk';
 export const NIKE_HOME = NIKE_ORIGIN + '/';
 const KEEP = new Set(['Zápas', '1. polčas', '1.set', 'Stávka bez remízy', 'Počet gólov dom.', 'Počet gólov hos.', 'Počet gólov v zápase', 'Počet gólov 1.polčas',
-  'Handicap', 'Obaja dajú gól', 'Víťaz zápasu', 'Víťaz zápasu do rozhodnutia', 'Počet gólov do rozhodnutia', 'Počet setov', 'Handicap sety']);
+  'Handicap', 'Obaja dajú gól', 'Víťaz zápasu', 'Víťaz zápasu do rozhodnutia', 'Počet gólov do rozhodnutia', 'Počet setov', 'Handicap sety', 'Počet bodov']);
 const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
 
 // Orezanie odpovede na to, čo server porovnáva (zhodné s inject.js; server oreže ešte raz).
