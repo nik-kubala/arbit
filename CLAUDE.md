@@ -521,3 +521,12 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Správna stránka ponuky je `/sk/sportove-tipovanie-online/kurzy?date=TD` (`/sk/sportove-tipovanie-online` vracia 404, požiadavky z nej však fungujú).
   Záloha stavu pred prieskumom: vetva `zaloha/2026-11-11-1445` (= 7ca72d9), Mac `surebet/zaloha-automat-2026-11-11-1445/`. `main` = f211b4f.
   11. 11. 14:20 Telegram znova zapnutý (`SEND_MIN_PROFIT=3`) na pokyn používateľa; po reštarte scannera prvý sken ~96 s (čaká na mŕtve zdroje PulseScore).
+
+- **11. 11. 2026 15:00: `main` = 70e5752 nasadené (používateľ: „všetko nechávam voľnú ruku“ k trom bodom).**
+  (1) **DOXXbet 1,5/s** – strop v `doxx.mjs` 1,5 (predvolené 1,2), na Macu `doxx_rps: 1.5`. Po bloku automat sám klesne na 1,125 a 30 min stojí; ak príde blok,
+  vrátiť `doxx_rps` na 1,2 a zmazať `doxxbet-state.json` až po 30 min. (2) **Prvý sken po reštarte** už nečaká 90 s na zdroje bez dát: keď bežia vlastné zberače
+  (skupiny `ext-…`), na ostatné (PulseScore, Bet365 PS, Chance…) sa čaká najviac `FIRST_SCAN_WAIT_OTHER` 15 s. Zdroje PulseScore ostávajú v nastavení (keby sa vrátil
+  platený plán). (3) **Trvalý záznam všetkých nájdených prematch surebetov** `surebet/seen.py` -> `surebets_seen.jsonl` (+ `surebets_seen_open.json` pre žijúce),
+  zapisuje scanner po každom skene (surebet sa uzavrie po 20 s bez výskytu; nohy s vekom kurzu z chvíle najvyššieho zisku). Panel `GET /api/seen?hours=24&min=3&dur=0&limit=100`
+  (počty, ≥3/5/10 %, dvojice stávkoviek, športy, trhy, po hodinách, riadky). `SEEN_LOG=0` vypne. Test `python -m unittest surebet.test_seen`.
+  Dočasný záznam v karte panelu (worker) tým stráca význam. Pozn.: príkaz s `rm -f`/`checkout -B` zamietla ochrana – zlučovať cez `git checkout main` + `git merge`.
