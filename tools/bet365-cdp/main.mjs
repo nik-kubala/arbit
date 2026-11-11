@@ -72,6 +72,13 @@ function log(e) {
 function paused() {
   try { const f = path.join(HERE, 'pause.txt'); return fs.readFileSync(f, 'utf8').trim() === '1' && Date.now() - fs.statSync(f).mtimeMs < 15 * 60000; } catch (_) { return false; }
 }
+let dumps = 0;        // dočasná diagnostika: HTML prvých 2 zápasov po štarte (priečinok dumps/)
+const dump = () => dumps > 0, dumpDone = () => { dumps--; };
+async function dumpWrite(tab, name) {
+  const html = await tab.evaluate(`(document.querySelector('[role="main"]') || {}).outerHTML || ''`);
+  fs.mkdirSync(path.join(HERE, 'dumps'), {recursive: true});
+  fs.writeFileSync(path.join(HERE, 'dumps', name + '.html'), String(html).slice(0, 1500000));
+}
 let shots = 0;
 async function shot(tab, name) {      // dočasná diagnostika: obrázok stránky, ktorú Bet365 neukázal (najviac 12)
   if (shots >= 12) return; shots++;
@@ -123,7 +130,7 @@ async function session(planner) {
   stats.connected = true; stats.lanes = {};
   say('Pripojené na Chrome. Kariet: ' + names.length + ' (1: overenia tipov a detaily, 2: zoznamy, ďalšie: detaily zápasov).');
   let stop = false;
-  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, paused, minGap: cfg.minGap,
+  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap,
     stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});
   const results = await Promise.all(names.map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));
   for (const t of Object.values(tabs)) t.s.close();

@@ -44,7 +44,7 @@ export function matchesRoute(actual, expected) {
 export function readExpression(domSrc, o) {
   return `(() => { const module = {exports: {}};
 ${domSrc}
-;const R = module.exports, o = ${JSON.stringify({now: o.now, prev: o.prev || [], clickAsian: !!o.clickAsian, diag: !!o.diag, heads: !!o.heads})};
+;const R = module.exports, o = ${JSON.stringify({now: o.now, prev: o.prev || [], clickAsian: !!o.clickAsian, diag: !!o.diag, heads: !!o.heads, expand: o.expand || []})};
 const prev = new Map(o.prev), href = location.href, main = document.querySelector('[role="main"]');
 const text = main ? (main.textContent || '') : '', body = document.body ? (document.body.textContent || '') : '';
 const out = {href, visible: document.visibilityState !== 'hidden', nocontent: /obsah sa nedá zobraziť|content (?:is not|cannot be) (?:available|displayed)/i.test(text)};
@@ -54,6 +54,12 @@ if (R.listId(href)) {
 } else {
   const data = R.read(document, href, o.now, prev) || R.readTennis(document, href, o.now, prev);
   out.data = data; out.blocked = !data && R.blockedPage(text || body); out.unavailable = !data && R.unavailablePage(text);
+  if (data && o.expand && o.expand.length) {      // zavretý trh (napr. Dvojitá šanca): kliknutie len na NADPIS trhu
+    for (const card of document.querySelectorAll('[role="main"] .rrb-48')) {
+      const heading = card.querySelector('.rrb-e638');
+      if (heading && o.expand.includes((heading.textContent || '').trim()) && !card.querySelector('.rgl-43895c')) { const b = heading.getBoundingClientRect(); if (b.width && b.top > 0 && b.bottom < innerHeight) out.expandAt = [Math.round(b.left + Math.min(b.width / 2, 60)), Math.round(b.top + b.height / 2)]; }
+    }
+  }
   if (data && o.clickAsian) {
     // Rozbalenie zavretého trhu „Alternatívny ázijský handicap“: kliknutie len na NADPIS trhu (ako rozšírenie).
     for (const card of document.querySelectorAll('[role="main"] .rrb-48')) {
@@ -138,18 +144,29 @@ export async function visit(job, d) {
   catch (e) { return {status: d.tab.closed ? 'closed' : 'fail', reason: 'stránka sa neotvorila'}; }
   const entered = d.now();
   const res = await visitLoop(job, d, url, isList, entered);
-  if (d.shot && (res.gone || res.noAsian)) { try { await d.shot((res.gone ? 'gone-' : 'noasian-') + job.target.event_id); } catch (_) {} }
+  if (d.dump && res.status === 'done' && res.t && res.t.ah != null) {       // dočasná diagnostika: HTML záložiek na doplnenie čítačky
+    try {
+      await d.dump(job.target.event_id + '-asian');
+      for (const [nm, re] of [['goals', 'góly|goals'], ['result', 'výsledok|result'], ['half', '1\\.\\/2\\. polčas|half']]) {
+        if (await d.tab.evaluate(tabExpression(re, 0)) !== 'clicked') continue;
+        await d.sleep(1800); await d.dump(job.target.event_id + '-' + nm);
+      }
+      d.dumpDone && d.dumpDone();
+    } catch (_) {}
+  }
+  if (d.shot && res.gone) { try { await d.shot((res.gone ? 'gone-' : 'noasian-') + job.target.event_id); } catch (_) {} }
   res.t = {...(res.t || {}), total: +(d.now() - entered).toFixed(2)};
   return res;
 }
 // Kliknutie na záložku „Asian Lines“ v detaile zápasu (len prepnutie záložky, nie kurz/tiket). Číslo záložky v adrese
 // (I3, I9…) je pri každom zápase iné, preto sa nedá otvoriť adresou. n = koľký viditeľný kandidát.
-export const asianTabExpression = n => `(() => { const main = document.querySelector('[role="main"]'); if (!main) return 'none';
+export const tabExpression = (re, n) => `(() => { const main = document.querySelector('[role="main"]'); if (!main) return 'none';
 let i = 0; for (const el of main.querySelectorAll('*')) { if (el.children.length) continue;
-  if (!/^(asian lines|ázij\\S*(?: \\S+){0,2})$/i.test((el.textContent || '').trim())) continue;
+  if (!/^(${re})$/i.test((el.textContent || '').trim())) continue;
   const b = el.getBoundingClientRect(); if (!b.width || !b.height || b.top > 400) continue;
   if (i++ === ${Number(n) || 0}) { el.click(); return 'clicked'; } }
 return i ? 'more' : 'none'; })()`;
+export const asianTabExpression = n => tabExpression('asian lines|ázij\\S*(?: \\S+){0,2}', n);
 const football = t => !/^(tennis|volleyball)$/.test(t.sport || '');
 const sameEvent = (href, id) => { try { return decodeURIComponent(new URL(href).hash).includes('/E' + id + '/'); } catch (_) { return false; } };
 
@@ -159,7 +176,7 @@ async function visitLoop(job, d, url, isList, entered) {
   const wantMain = !isList && job.phase === 'main';
   const wantAsian = !isList && football(job.target) && job.target.markets.some(k => k.startsWith('ah_')) && !(d.asianOff && d.asianOff(job.target));
   let prev = [], last = '', asked = false, matchedAt = 0, readyAt = 0, rows = -1, rowsAt = 0, lastList = null, lastHref = url;
-  let stage = 'main', tabAt = 0, tabTry = 0, ahAt = 0;
+  let stage = 'main', tabAt = 0, tabTry = 0, ahAt = 0, expanded = false;
   const fin = extra => ({status: 'done', t, ...extra});
   for (;;) {
     await d.sleep(stage === 'asian' ? 250 : 500);
@@ -167,7 +184,8 @@ async function visitLoop(job, d, url, isList, entered) {
     if (job.kind === 'detail' && d.preempt && d.preempt()) return {status: 'preempted'};
     const clickAsian = stage === 'asian' && !asked;
     let r;
-    try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, clickAsian, diag: stage === 'main' && wantAsian, heads: stage === 'asian'}))); }
+    try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, clickAsian, diag: stage === 'main' && wantAsian, heads: stage === 'asian',
+      expand: stage === 'main' && !isList && !expanded ? (d.expand || []) : []}))); }
     catch (e) {
       if (d.tab.closed) return {status: 'closed'};
       if (age >= 20) return {status: 'fail', reason: 'stránka neodpovedá'};
@@ -184,6 +202,7 @@ async function visitLoop(job, d, url, isList, entered) {
     }
     if (t.route == null) t.route = +age.toFixed(2);
     prev = r.prev || []; lastHref = r.href;
+    if (r.expandAt && !expanded && d.tab.click) { expanded = true; try { await d.tab.click(r.expandAt[0], r.expandAt[1]); } catch (_) {} }
     if (isList) {
       const n = r.list && r.list.list === job.target ? r.list.rows.length : 0;
       if (n > 0) {
@@ -222,7 +241,8 @@ async function visitLoop(job, d, url, isList, entered) {
       }
       if (!readyAt && (!wantMain || mk.some(m => m.key === 'h2h'))) { readyAt = now; t.ready = +age.toFixed(2); }
       if (readyAt && age >= (wantAsian ? 1.5 : 2.5)) {
-        if (!wantAsian) return fin({n: mk.length});
+        if (!wantAsian) return fin({n: mk.length, keys: mk.map(m => m.key).join(' '), exp: expanded});
+        if (d.dump) { try { await d.dump(id + '-main'); } catch (_) {} }
         let c = 'none'; try { c = await d.tab.evaluate(asianTabExpression(0)); } catch (_) {}
         if (c !== 'clicked') return fin({n: mk.length, noAsian: true, diag: r.diag});
         stage = 'asian'; tabAt = now; t.tab = +age.toFixed(2); continue;
@@ -255,7 +275,7 @@ export async function runLane(d) {
     lastNav = d.now();
     try {
       res = await visit(cur, {tab: d.tab, domSrc: d.domSrc(), now: d.now, sleep: d.sleep, upload: d.upload, period: d.planner.period(),
-        preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), asianOff: t => d.planner.asianOff(t)});
+        preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t)});
     } catch (e) { res = {status: d.tab.closed ? 'closed' : 'fail', reason: 'chyba karty'}; }
     if (job.kind !== 'list') {
       const P = d.planner, id = job.target.event_id;

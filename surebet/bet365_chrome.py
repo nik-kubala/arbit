@@ -96,7 +96,7 @@ def validate(data, url, now):
     if any(not isinstance(x, str) or not x.strip() or len(x) > 160 for x in names):
         return None
     rows = data.get("markets")
-    if not isinstance(rows, list) or len(rows) > 20:
+    if not isinstance(rows, list) or len(rows) > 60:
         return None
     out, seen = [], set()
     for row in rows:
@@ -109,6 +109,8 @@ def validate(data, url, now):
             continue
         if key == "h2h":
             needed = {"home", "away"} if tennis else {"home", "draw", "away"}
+        elif key in ("btts", "dnb", "dc"):       # 11. 11. 2026: ďalšie trhy z hlavnej stránky detailu (len futbal)
+            needed = {"btts": {"yes", "no"}, "dnb": {"home", "away"}, "dc": {"1X", "12", "X2"}}[key]
         elif key.startswith("ah_"):
             m = re.fullmatch(r"ah_([+-]\d+\.5)", key)
             if not m or ah_key(m.group(1)) != key:
@@ -437,7 +439,10 @@ def apply(events, now=None):
             old = [q for rows in outcomes.values() for q in rows if q.bookmaker == "Bet365"]
             # Neznámy trh: iba v samostatnom režime a len keď PulseScore zápas Bet365 vôbec nemá (identita overená vyššie).
             if not old:
-                if not standalone or has_ps:
+                # 11. 11. 2026: zápas nájdený podľa ID z PulseScore má overenú identitu (ID + dátum + meno) -> trh, ktorý PS
+                # nedodáva (stávka bez remízy, ďalšie čiary gólov…), sa smie doplniť (BET365_CHROME_EXTRA_MARKETS, návrat 0).
+                by_id = has_ps and len({route_id(q.link) for q in qs if route_id(q.link)}) == 1
+                if not ((standalone and not has_ps) or (by_id and config.BET365_CHROME_EXTRA_MARKETS)):
                     continue
                 link = _detail_link(hit_id)
                 for outcome, price in row["outcomes"].items():

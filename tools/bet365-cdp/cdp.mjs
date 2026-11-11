@@ -94,6 +94,12 @@ export class Tab {
     const r = await this.s.send('Page.navigate', {url}, 30000);
     if (r.errorText) throw new Error(r.errorText);
   }
+  // Kliknutie myšou na miesto v stránke (len nadpis zavretého trhu – rozbalenie; nikdy kurz, tiket ani účet).
+  async click(x, y) {
+    await this.s.send('Input.dispatchMouseEvent', {type: 'mouseMoved', x, y}, 5000);
+    await new Promise(r => setTimeout(r, 60));
+    for (const type of ['mousePressed', 'mouseReleased']) await this.s.send('Input.dispatchMouseEvent', {type, x, y, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1}, 5000);
+  }
   async evaluate(expression) {
     const r = await this.s.send('Runtime.evaluate', {expression, returnByValue: true}, 10000);
     if (r.exceptionDetails) throw new Error('Čítanie stránky zlyhalo');
