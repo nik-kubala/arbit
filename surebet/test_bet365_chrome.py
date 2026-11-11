@@ -57,12 +57,19 @@ class Bet365ChromeTests(unittest.TestCase):
         self.assertEqual(e.markets['h2h']['away'][0].price,9)
 
     def test_older_or_expired_dom_is_not_used(self):
-        for delta in (121,1000):
-            e=apply(event(),now=NOW+delta)
-            self.assertEqual(e.markets['h2h']['home'][0].price,9)
-        c=cap()
-        for row in c['data']['markets']:row['observed_at']=NOW-250
-        self.assertEqual(apply(event(),c).markets['h2h']['home'][0].price,9)
+        from . import config
+        with patch.object(config,'BET365_CHROME_MAX_AGE_SEC',120):
+            for delta in (121,1000):
+                e=apply(event(),now=NOW+delta)
+                self.assertEqual(e.markets['h2h']['home'][0].price,9)
+            c=cap()
+            for row in c['data']['markets']:row['observed_at']=NOW-250
+            self.assertEqual(apply(event(),c).markets['h2h']['home'][0].price,9)
+
+    def test_chrome_price_valid_for_configured_age(self):
+        # 11. 11. 2026: predvolene 300 s (kolo automatu ~5 min); staršie sa nepoužije.
+        self.assertEqual(apply(event(1000),now=NOW+250).markets['h2h']['home'][0].price,1.45)
+        self.assertEqual(apply(event(1000),now=NOW+301).markets['h2h']['home'][0].price,9)
 
     def test_wrong_id_name_date_sport_live_are_rejected(self):
         for mutate in ('id','name','date','sport','live'):
@@ -116,10 +123,29 @@ class Bet365ChromeTests(unittest.TestCase):
         self.assertEqual(apply(event(),c).markets['h2h']['home'][0].price,9)
 
     def test_does_not_introduce_unknown_market_or_other_book(self):
+        from . import config
         e=event();del e.markets['totals_2.5']
-        apply(e)
+        with patch.object(config,'BET365_CHROME_EXTRA_MARKETS',False):
+            apply(e)
         self.assertNotIn('totals_2.5',e.markets)
         self.assertEqual({q.bookmaker for qs in e.markets['h2h'].values() for q in qs},{'Bet365'})
+
+    def test_extra_market_added_when_event_matched_by_pulsescore_id(self):
+        # 11. 11. 2026: zápas nájdený podľa ID z PulseScore -> trh, ktorý PS nemá, sa doplní z Chrome (len Bet365).
+        e=event();del e.markets['totals_2.5']
+        apply(e)
+        self.assertEqual({q.bookmaker for qs in e.markets['totals_2.5'].values() for q in qs},{'Bet365'})
+        self.assertTrue(all(q.origin=='chrome' for qs in e.markets['totals_2.5'].values() for q in qs))
+
+    def test_validate_accepts_btts_dnb_and_many_totals(self):
+        c=cap()
+        c['data']['markets']+= [dict(key='btts',outcomes=dict(yes=1.9,no=1.8),observed_at=NOW-5),
+                                dict(key='dnb',outcomes=dict(home=1.4,away=2.7),observed_at=NOW-5),
+                                dict(key='dnb2',outcomes=dict(home=1.4,away=2.7),observed_at=NOW-5),
+                                dict(key='btts_x',outcomes=dict(yes=1.9,no=1.8),observed_at=NOW-5)]
+        c['data']['markets']+= [dict(key=f'totals_{i}.5',outcomes=dict(over=2,under=1.8),observed_at=NOW-5) for i in range(3,10)]
+        keys={m['key'] for m in bc.validate(c['data'],c['url'],NOW)['markets']}
+        self.assertTrue({'btts','dnb','totals_9.5'}<=keys); self.assertFalse({'dnb2','btts_x'}&keys)
 
     def test_gzip_http_ingest_through_disk_to_overlay(self):
         import gzip

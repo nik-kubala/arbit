@@ -45,7 +45,8 @@ plan.bet365.verify = [];
 // --- návšteva stránky s atrapou karty
 function fakeTab(script) {       // script(n, expr) -> objekt odpovede stránky alebo výnimka
   let n = 0;
-  return {closed: false, urls: [], async navigate(u) { this.urls.push(u); n = 0; }, async evaluate(expr) { const r = script(n++, this.urls.at(-1), expr); if (r instanceof Error) throw r; return JSON.stringify(r); }};
+  return {closed: false, urls: [], async navigate(u) { this.urls.push(u); n = 0; }, tabbed: 0, async evaluate(expr) { if (/asian lines/.test(expr)) { if (this.noTab) return 'none'; this.tabbed++; return 'clicked'; }
+    const r = script(n++, this.tabbed ? this.urls.at(-1).replace(/I1\/$/, 'I9/') : this.urls.at(-1), expr); if (r instanceof Error) throw r; return JSON.stringify(r); }};
 }
 function deps(tab, extra = {}) {
   const d = {tab, domSrc: '/*dom*/', clock: 0, sent: [], period: 2002, now: () => d.clock, sleep: async ms => { d.clock += ms / 1000; },
@@ -84,24 +85,35 @@ assert.equal(r.status, 'done'); assert.equal(r.rows, 8); assert.equal(d.sent.len
 // zoznam pod inou adresou (predošlý zoznam) -> nič
 d = deps(fakeTab((n, url) => ({href: listRoute('J1', 2002), visible: true, list: {list: 'J1', rows: rowsOf(5)}, prev: []})));
 assert.equal((await visit({kind: 'list', target: 'J99'}, d)).status, 'fail'); assert.equal(d.sent.length, 0);
-// áz na rozbalenie trhu sa pošle, kým stránka nemá dáta zápasu
+// ázijský handicap: jedna stránka, potom klik na záložku „Asian Lines“ (adresa záložky je pri každom zápase iná)
 const asked = [];
-d = deps(fakeTab((n, url, expr) => { asked.push(/"clickAsian":true/.test(expr)); return {href: url, visible: true, data: n < 1 ? null : mk('123', n < 3 ? ['h2h'] : ['ah_-1.5']), prev: []}; }));
-r = await visit({kind: 'detail', target: {...T, markets: ['ah_-1.5']}, phase: 'asian'}, d);
-assert.equal(r.status, 'done'); assert.deepEqual(asked.slice(0, 3), [true, true, false]);
+let ft = fakeTab((n, url, expr) => { asked.push(/"clickAsian":true/.test(expr)); return {href: url, visible: true, data: n < 1 ? null : mk('123', /I9\/$/.test(url) ? ['ah_-1.5'] : ['h2h']), prev: []}; });
+d = deps(ft);
+r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, d);
+assert.equal(r.status, 'done'); assert.equal(ft.urls.length, 1, 'len jedno načítanie stránky'); assert.equal(ft.tabbed, 1);
+assert.ok(asked.includes(true)); assert.ok(!r.noAsian); assert.equal(d.sent.length, 2); assert.ok(d.sent[1].url.endsWith('I9/'));
+assert.ok(d.clock < 5, 'hlavné trhy + ázijský handicap do 5 s');
+// zápas bez záložky Asian Lines -> hotovo s príznakom noAsian
+ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: []})); ft.noTab = true;
+r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, deps(ft));
+assert.equal(r.status, 'done'); assert.equal(r.noAsian, true);
+// vypnutý ázijský handicap (nedávno na Bet365 nebol) -> záložka sa neskúša
+ft = fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: []}));
+r = await visit({kind: 'detail', target: {...T, markets: ['h2h', 'ah_-1.5']}, phase: 'main'}, deps(ft, {asianOff: () => true}));
+assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
 
 // --- slučka: hlavné trhy + ázijský handicap, potom blokácia zastaví všetko
 {
   let clock = 2000, stopped = '';
   const p2 = {at: 2000, bet365: {enabled: true, version: 2, lists: [], targets: [{...T, event_id: '5', start: 9000, markets: ['h2h', 'ah_-1.5']}, {...T, event_id: '6', start: 9000}]}};
   const tab = fakeTab((n, url) => /E6\//.test(url) ? {href: url, visible: true, blocked: true}
-    : {href: url, visible: true, data: mk('5', /I3\/$/.test(url) ? ['ah_-1.5'] : ['h2h']), prev: []});
+    : {href: url, visible: true, data: mk('5', /I9\/$/.test(url) ? ['ah_-1.5'] : ['h2h']), prev: []});
   const stats = {done: 0, skipped: 0, verifies: 0, lists_done: 0, lanes: {}};
   const sent = [];
   const res = await runLane({name: 'fast', planner: new Planner(() => p2, () => clock), plan: () => ({...p2, at: clock}), tab, domSrc: () => '', now: () => clock,
     sleep: async ms => { clock += ms / 1000; }, upload: async it => { sent.push(it); }, stats, minGap: 4, stopped: () => !!stopped, stopAll: x => { stopped = x; }});
   assert.equal(res, 'blocked'); assert.ok(stopped.includes('blokuje'));
-  assert.deepEqual(tab.urls.map(u => u.slice(-10)), ['/E5/F3/I1/', '/E5/F3/I3/', '/E6/F3/I1/']);
+  assert.deepEqual(tab.urls.map(u => u.slice(-10)), ['/E5/F3/I1/', '/E6/F3/I1/']);
   assert.equal(stats.done, 1); assert.equal(sent.length, 2);
 }
 

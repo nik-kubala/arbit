@@ -21,7 +21,8 @@ function loadConfig() {
   const token = String(process.env.SUREBET_TOKEN || c.token || '');
   if (!/^https?:\/\/[^\s]+$/.test(server) || !token) throw new Error('Chýba adresa servera alebo token (config.json). Spusti bet365-automat.command.');
   const port = Number(process.env.SUREBET_CDP_PORT || c.port) || 9222;
-  return {server, token, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4))};
+  return {server, token, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
+    tabs: Math.min(4, Math.max(2, Number(c.tabs) || 3))};      // počet kariet: 2–4 (viac = vyššie riziko obmedzenia zo strany Bet365)
 }
 // Čítačka stránky je spoločná s rozšírením – jeden súbor, aby sa oprava prejavila na oboch miestach.
 const DOM_PATHS = [path.join(HERE, 'bet365-dom.js'), path.join(HERE, '..', 'chrome-rozsirenie', 'bet365-dom.js'),
@@ -62,6 +63,29 @@ async function flush() {
     up.queue = items.concat(up.queue).slice(-300);       // výpadok servera (napr. aktualizácia) – skúsiť znova
   } finally { up.busy = false; }
 }
+const LOG = path.join(HERE, 'visits.log');
+function log(e) {
+  try { if (fs.statSync(LOG).size > 3e6) fs.renameSync(LOG, LOG + '.1'); } catch (_) {}
+  fs.appendFile(LOG, JSON.stringify({at: Math.round(now()), ...e}) + '\n', () => {});
+}
+// Pauza na prihlásenie: súbor pause.txt s obsahom „1“ (najviac 15 min od zápisu), „0“ = pokračovať.
+function paused() {
+  try { const f = path.join(HERE, 'pause.txt'); return fs.readFileSync(f, 'utf8').trim() === '1' && Date.now() - fs.statSync(f).mtimeMs < 15 * 60000; } catch (_) { return false; }
+}
+let dumps = 0;        // dočasná diagnostika: HTML prvých 2 zápasov po štarte (priečinok dumps/)
+const dump = () => dumps > 0, dumpDone = () => { dumps--; };
+async function dumpWrite(tab, name) {
+  const html = await tab.evaluate(`(document.querySelector('[role="main"]') || {}).outerHTML || ''`);
+  fs.mkdirSync(path.join(HERE, 'dumps'), {recursive: true});
+  fs.writeFileSync(path.join(HERE, 'dumps', name + '.html'), String(html).slice(0, 1500000));
+}
+let shots = 0;
+async function shot(tab, name) {      // dočasná diagnostika: obrázok stránky, ktorú Bet365 neukázal (najviac 12)
+  if (shots >= 12) return; shots++;
+  const r = await tab.s.send('Page.captureScreenshot', {format: 'jpeg', quality: 50}, 10000);
+  fs.mkdirSync(path.join(HERE, 'shots'), {recursive: true});
+  fs.writeFileSync(path.join(HERE, 'shots', name + '.jpg'), Buffer.from(r.data, 'base64'));
+}
 const upload = async item => { up.queue.push(item); await flush(); };
 
 async function loadPlan() {
@@ -101,17 +125,25 @@ async function ownTab(name) {
 
 async function session(planner) {
   await version(cfg.base);
-  const tabs = {fast: await ownTab('fast'), lists: await ownTab('lists')};
+  const names = ['fast', 'lists', 'detail3', 'detail4'].slice(0, cfg.tabs), tabs = {};
+  for (const n of names) tabs[n] = await ownTab(n);
   stats.connected = true; stats.lanes = {};
-  say('Pripojené na Chrome. Karta 1: overenia tipov a detaily zápasov, karta 2: zoznamy zápasov.');
+  say('Pripojené na Chrome. Kariet: ' + names.length + ' (1: overenia tipov a detaily, 2: zoznamy, ďalšie: detaily zápasov).');
   let stop = false;
-  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, minGap: cfg.minGap,
+  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap,
     stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});
-  const results = await Promise.all(['fast', 'lists'].map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));
+  const results = await Promise.all(names.map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));
   for (const t of Object.values(tabs)) t.s.close();
   stats.connected = false;
   return results;
 }
+
+// Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
+// spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs'].map(f => path.join(HERE, f));
+const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
+const startMtimes = mtimes();
+setInterval(() => { if (mtimes() !== startMtimes) { say('Našiel som novú verziu programu – spúšťam znova.'); process.exit(75); } }, 5000);
 
 async function main() {
   domSrc();
@@ -123,7 +155,7 @@ async function main() {
   setInterval(() => {
     const l = stats.lanes;
     say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +
-      ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
+      ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (l.detail3 ? ` · karta 3: ${l.detail3.reason}` : '') + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
   }, 30000);
   for (;;) {
     if (stats.stop) {      // blokácia / výzva na overenie: nič neskúšať, čakať na človeka

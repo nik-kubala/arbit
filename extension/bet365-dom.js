@@ -38,6 +38,27 @@
       if (now - observed <= 120) markets.push({key, outcomes:prices, observed_at:observed});
       return true;
     }
+    // Góly nad/pod ako tabuľka: stĺpec čiar (bez nadpisu) + stĺpce Nad/Pod s rovnakým počtom riadkov; hlavná čiara aj alternatívne.
+    const TOTALS = ['Góly - nad/pod', 'Goals Over/Under', 'Alternatívne stávky - Celkový počet gólov', 'Alternative Total Goals'];
+    let broken = false;
+    function totalsTable(card) {
+      const cols = [...card.querySelectorAll('.rgl-0230d9')];
+      const label = c => text(c.querySelector('.rgl-9de85c'));
+      const lineCol = cols.find(c => !label(c)), over = cols.find(c => ['Nad', 'Over'].includes(label(c))), under = cols.find(c => ['Pod', 'Under'].includes(label(c)));
+      if (cols.length !== 3 || !lineCol || !over || !under) return false;
+      const lines = [...lineCol.children].filter(e => !e.matches('.rgl-9de85c')).map(text);
+      const oc = [...over.children].filter(e => !e.matches('.rgl-9de85c')), uc = [...under.children].filter(e => !e.matches('.rgl-9de85c'));
+      if (!lines.length || oc.length !== lines.length || uc.length !== lines.length) return false;
+      let any = false;
+      lines.forEach((ln, i) => {
+        if (!/^\d+\.5$/.test(ln) || Number(ln) > 10) return;
+        if ([oc[i], uc[i]].some(c => !c.matches('.rgl-43895c') || c.matches('[aria-disabled="true"], [disabled]'))) return;
+        const pr = {over: Number(text(oc[i].querySelector('.rgl-4a5de5'))), under: Number(text(uc[i].querySelector('.rgl-4a5de5')))};
+        if (!remember('totals_' + Number(ln).toFixed(1), pr)) broken = true;
+        any = true;
+      });
+      return any;
+    }
     for (const card of root.querySelectorAll('.rrb-48')) {
       if (card.querySelector('.pgu-0ab524')?.style?.height === '0px') continue;
       const name = text(card.querySelector('.rrb-e638'));
@@ -80,6 +101,32 @@
           prices[side] = Number(text(cell.querySelector('.rgl-4a5de5')));
         }
         if (Object.keys(prices).length !== 3) continue;
+      } else if (['Obidva tímy skórujú', 'Both Teams to Score', 'Stávka bez remízy', 'Draw No Bet'].includes(name)) {
+        // 11. 11. 2026: dva výsledky v jednom riadku (áno/nie alebo mená tímov). Kľúče mimo zoznamu servera sa na serveri zahodia.
+        const btts = name === 'Obidva tímy skórujú' || name === 'Both Teams to Score';
+        const cells = [...card.querySelectorAll('.rgl-43895c')];
+        if (cells.length !== 2 || cells.some(c => c.matches('[aria-disabled="true"], [disabled]'))) continue;
+        const labels = cells.map(c => text(c.querySelector('.rgl-c1e976')));
+        const sides = btts ? labels.map(l => (l === 'Áno' || l === 'Yes') ? 'yes' : (l === 'Nie' || l === 'No') ? 'no' : null)
+          : labels.map(l => l === names[0] ? 'home' : l === names[1] ? 'away' : null);
+        if (sides.some(x => !x) || sides[0] === sides[1]) continue;
+        key = btts ? 'btts' : 'dnb';
+        cells.forEach((c, i) => { prices[sides[i]] = Number(text(c.querySelector('.rgl-4a5de5'))); });
+      } else if (name === 'Dvojitá šanca' || name === 'Double Chance') {
+        // Tri bunky; popis obsahuje dve z trojice (domáci, Remíza, hostia) -> 1X / X2 / 12.
+        const cells = [...card.querySelectorAll('.rgl-43895c')];
+        if (cells.length !== 3 || cells.some(c => c.matches('[aria-disabled="true"], [disabled]'))) continue;
+        for (const c of cells) {
+          const l = text(c.querySelector('.rgl-c1e976'));
+          const h = l.includes(names[0]), a = l.includes(names[1]), d = /Remíza|Draw/.test(l);
+          const side = h && d && !a ? '1X' : a && d && !h ? 'X2' : h && a && !d ? '12' : null;
+          if (!side || side in prices) { prices = {}; break; }
+          prices[side] = Number(text(c.querySelector('.rgl-4a5de5')));
+        }
+        if (Object.keys(prices).length !== 3) continue;
+        key = 'dc';
+      } else if (TOTALS.includes(name) && totalsTable(card)) {
+        continue;
       } else if ((name === 'Góly - nad/pod' || name === 'Goals Over/Under')) {
         const lines = [...card.querySelectorAll('.rrd-5d, .rrd-d09')];
         if (lines.length !== 1 || !/^\d+\.5$/.test(text(lines[0]))) continue;
@@ -98,6 +145,7 @@
       } else continue;
       if (!remember(key, prices)) return null;
     }
+    if (broken) return null;
     // Zmiznutie/uzamknutie nesmie omladiť starý otvorený trh po opätovnom zobrazení.
     while (previous.size > 200) previous.delete(previous.keys().next().value);
     // Pri SPA navigácii sa nesmú góly zo starého detailu priradiť novému nadpisu.

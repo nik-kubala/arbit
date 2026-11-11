@@ -84,7 +84,7 @@ try {
   assert.equal(hb.source, 'cdp'); assert.equal(hb.runner.active, true); assert.equal(got.badToken, 0);
   assert.ok(Math.abs(first.captured_at - Date.now() / 1000) < 60);
   const tabs = (await (await fetch('http://127.0.0.1:' + cdpPort + '/json/list')).json()).filter(t => t.type === 'page');
-  assert.equal(tabs.length, 3, 'program má presne dve vlastné karty (tretia je pôvodná prázdna)');
+  assert.equal(tabs.length, 4, 'program má presne tri vlastné karty (štvrtá je pôvodná prázdna)');
   console.log(`bet365-cdp e2e: prešlo ✅ (prvé overenie za ${((first.captured_at * 1000 - t0) / 1000).toFixed(1)} s, načítaní stránky ${pageLoads})`);
 } finally { cleanup(); }
 process.exit(0);

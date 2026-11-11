@@ -82,7 +82,7 @@ def stamp(value, now):
     return value if math.isfinite(value) and 0 < value <= now + 2 else 0
 
 
-def validate(data, url, now):
+def validate(data, url, now, max_age=120):
     """Whitelist payloadu; surové HTML, cookies ani ľubovoľné polia sa neukladajú."""
     tennis = tennis_route(url)                 # detail so stávkou na víťaza (tenis, volejbal): len h2h, 2 výsledky
     event_id = tennis[1] if tennis else route_id(url)
@@ -96,7 +96,7 @@ def validate(data, url, now):
     if any(not isinstance(x, str) or not x.strip() or len(x) > 160 for x in names):
         return None
     rows = data.get("markets")
-    if not isinstance(rows, list) or len(rows) > 20:
+    if not isinstance(rows, list) or len(rows) > 60:
         return None
     out, seen = [], set()
     for row in rows:
@@ -109,6 +109,8 @@ def validate(data, url, now):
             continue
         if key == "h2h":
             needed = {"home", "away"} if tennis else {"home", "draw", "away"}
+        elif key in ("btts", "dnb", "dc"):       # 11. 11. 2026: ďalšie trhy z hlavnej stránky detailu (len futbal)
+            needed = {"btts": {"yes", "no"}, "dnb": {"home", "away"}, "dc": {"1X", "12", "X2"}}[key]
         elif key.startswith("ah_"):
             m = re.fullmatch(r"ah_([+-]\d+\.5)", key)
             if not m or ah_key(m.group(1)) != key:
@@ -120,7 +122,7 @@ def validate(data, url, now):
             if not m or totals_key(m.group(1)) != key:
                 continue
         ts, prices = stamp(row.get("observed_at"), now), row.get("outcomes")
-        if not ts or now - ts > 120 or not isinstance(prices, dict) or set(prices) != needed:
+        if not ts or now - ts > max_age or not isinstance(prices, dict) or set(prices) != needed:
             continue
         if any(not isinstance(p, (int, float)) or isinstance(p, bool) or not math.isfinite(p) or p <= 1
                for p in prices.values()):
@@ -377,12 +379,14 @@ def apply(events, now=None):
     standalone = config.BET365_CHROME_STANDALONE
     # Záznamy z alternatívnych URL spojiť podľa presného ID, najnovšia snímka má prednosť.
     captures = {}
-    for cap in ext._load("bet365", 120):
+    # 11. 11. 2026: ako dlho platí cena prečítaná v Chrome (kolo automatu cez ~200 zápasov trvá ~5 min; PulseScore máva 15+ min).
+    max_age = max(120, config.BET365_CHROME_MAX_AGE_SEC)
+    for cap in ext._load("bet365", max_age):
         if not isinstance(cap, dict):
             continue
-        data = validate(cap.get("data"), cap.get("url"), now)
+        data = validate(cap.get("data"), cap.get("url"), now, max_age)
         ts = stamp(cap.get("ts"), now)
-        if data and data["sport"] == "soccer" and ts and now - ts <= 120:
+        if data and data["sport"] == "soccer" and ts and now - ts <= max_age:
             # Hlavné a ázijské trhy sú dve samostatné stránky. Nová prázdna
             # snímka ruší starú v tej istej sekcii, nie platný druhý typ trhu.
             section = 'asian' if '/I3/' in urlsplit(cap['url']).fragment else 'main'
@@ -437,7 +441,10 @@ def apply(events, now=None):
             old = [q for rows in outcomes.values() for q in rows if q.bookmaker == "Bet365"]
             # Neznámy trh: iba v samostatnom režime a len keď PulseScore zápas Bet365 vôbec nemá (identita overená vyššie).
             if not old:
-                if not standalone or has_ps:
+                # 11. 11. 2026: zápas nájdený podľa ID z PulseScore má overenú identitu (ID + dátum + meno) -> trh, ktorý PS
+                # nedodáva (stávka bez remízy, ďalšie čiary gólov…), sa smie doplniť (BET365_CHROME_EXTRA_MARKETS, návrat 0).
+                by_id = has_ps and len({route_id(q.link) for q in qs if route_id(q.link)}) == 1
+                if not ((standalone and not has_ps) or (by_id and config.BET365_CHROME_EXTRA_MARKETS)):
                     continue
                 link = _detail_link(hit_id)
                 for outcome, price in row["outcomes"].items():

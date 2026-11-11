@@ -315,6 +315,8 @@ BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # 
 BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
 # Detail z Chrome smie doplniť Bet365 trhy aj bez PulseScore (zápas sa overí menami a časom). 0 = len s PS kontextom.
 BET365_CHROME_STANDALONE = os.getenv("BET365_CHROME_STANDALONE", "1") == "1"
+BET365_CHROME_EXTRA_MARKETS = os.getenv("BET365_CHROME_EXTRA_MARKETS", "1") == "1"   # trhy z Chrome, ktoré PulseScore pri zápase nemá
+BET365_CHROME_MAX_AGE_SEC = float(os.getenv("BET365_CHROME_MAX_AGE_SEC", "300"))   # platnosť ceny z Chrome pri hľadaní (návrat 120)
 
 
 # stávkovky trhov, ktoré treba stiahnuť z PulseScore navyše, a tie, čo nepatria do hlavného skenu

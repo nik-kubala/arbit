@@ -399,3 +399,19 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Bez skrývania automatizácie, pri blokácii STOP, tempo 1 stránka / 4 s na kartu. Testy: `node tools/bet365-cdp/test.mjs`,
   `node tools/bet365-cdp/test-e2e.mjs` (skutočný Chrome + atrapa stránky). **Naživo na Bet365 NEoverené**; podrobnosti `docs/bet365-cdp.md`.
   Na Macu: `/Users/richdotcom/surebet/bet365-automat/bet365-automat.command` (token zadáva používateľ sám, `config.json` nie je v gite).
+
+- **11. 11. 2026 ~01:25: `feature/bet365-cdp` – samostatný automat naživo na Macu (3 karty), NEzlúčené do main.** Zistenia naživo:
+  (1) okno automatu musí byť PRIHLÁSENÉ na Bet365 – bez prihlásenia záložka „Ázijské stávky“ píše „Tento obsah sa nedá zobraziť“ a časť
+  zápasov „stránka nie je k dispozícii“ (preto mal aj starý automat ~50 % vynechaných). Pauza na prihlásenie: `pause.txt` = 1 (max 15 min).
+  (2) Malé okno (500×288) = Bet365 nevykreslí kurzy -> `Emulation.setDeviceMetricsOverride` 1100×1500. (3) Ázijský handicap: jedna
+  stránka (I1) + klik na záložku „Ázijské stávky/Asian Lines“ a nadpis alternatívnych čiar (I3 je správne, ale druhé načítanie netreba);
+  zápas ~3,4 s. (4) Čo Bet365 nemá (zápas / AH), sa 30–120 min neskúša (`Planner.gone/noAsian`). (5) Čítačka `bet365-dom.js`:
+  góly nad/pod ako tabuľka (čiara je `.rrd-1d`, staré `.rrd-5d/.rrd-d09` už nesedeli -> góly sa z detailu NEčítali), všetky .5 čiary
+  z „Alternatívne stávky - Celkový počet gólov“, `btts` (Obidva tímy skórujú), `dnb` (Stávka bez remízy), `dc` (kód je, ale Dvojitá šanca
+  je na stránke zbalená a po kliknutí sa kurzy načítavajú > 5 s alebo vôbec -> rozbaľovanie vypnuté, `d.expand`). Server: `validate`
+  prijme btts/dnb/dc a až 60 trhov; `BET365_CHROME_EXTRA_MARKETS=1` – trh, ktorý PS nemá, sa doplní z Chrome pri zápase nájdenom podľa
+  ID z PS (návrat 0). Automat používa vlastnú kópiu čítačky `bet365-automat/bet365-dom.js` (rozšírenie na Macu nezmenené).
+  Diagnostika: `visits.log` (každá návšteva: čas, výsledok), `shots/` (obrázok nedostupnej stránky, max 12). Samoobnova pri zmene súborov.
+  `BET365_CHROME_MAX_AGE_SEC=300` (bolo pevných 120 s): cena z Chrome platí pri hľadaní 5 min – kolo automatu cez ~215 zápasov trvá ~5 min,
+  pri 120 s bolo naraz čerstvých len ~32 zápasov. Nedostupný zoznam (skončený turnaj) sa skúša až o 10 min.
+  Meranie 00:55: 84 stránok / 151 s, 1 vynechaná (predtým 96 / 6 min, 55 vynechaných).
