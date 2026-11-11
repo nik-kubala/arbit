@@ -6,7 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {closeTab, listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
-import {Planner, runLane} from './core.mjs';
+import {Planner, StandalonePlanner, runLane} from './core.mjs';
 
 const VERSION = 'cdp-1.0.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -27,7 +27,15 @@ function loadConfig() {
     // Naživo 11. 11.: okno rastie ~250 MB za minútu, upratanie trvá ~0,7 s -> po každých 5 návštevách (pri 20 okno stihlo narásť na 1,3 GB).
     gcEvery: c.gc_every === 0 ? 0 : Math.min(500, Math.max(1, Number(c.gc_every) || 5)),
     recycleMin: c.recycle_min === 0 ? 0 : Math.min(720, Math.max(10, Number(c.recycle_min) || 45)),
-    altAh: c.alt_ah !== false};      // false = neklikať na nadpis alternatívneho ázijského handicapu (Windows 11. 11.: trh sa nevykreslil)
+    altAh: c.alt_ah !== false,       // false = neklikať na nadpis alternatívneho ázijského handicapu (Windows 11. 11.: trh sa nevykreslil)
+    // Nezávislý režim: plán si automat zostaví sám z katalógu líg na Bet365 (server netreba; berú sa z neho len overenia tipov).
+    // detail_hours = detaily zápasov len do toľkých hodín pred začiatkom (1–168); skip = regióny/ligy mimo záujmu (regulárny výraz).
+    standalone: c.standalone === true,
+    detailHours: Math.min(168, Math.max(1, Number(c.detail_hours) || 48)),
+    skip: typeof c.skip === 'string' && c.skip.trim() ? c.skip.trim() : 'esoccer|virtu',
+    serverTargets: c.server_targets === true,       // true = v nezávislom režime čítať navyše aj zápasy a tenisové zoznamy, ktoré si žiada server
+    // Športy nezávislého režimu: futbal (ligy, prehľady oblastí, detaily) a tenis (turnaje – víťaz zápasu). Napr. ["soccer"] = len futbal.
+    sports: Array.isArray(c.sports) && c.sports.length ? c.sports.filter(s => ['soccer', 'tennis'].includes(s)) : ['soccer', 'tennis']};
 }
 // Čítačka stránky je spoločná s rozšírením – jeden súbor, aby sa oprava prejavila na oboch miestach.
 const DOM_PATHS = [path.join(HERE, 'bet365-dom.js'), path.join(HERE, '..', 'chrome-rozsirenie', 'bet365-dom.js'),
@@ -152,7 +160,7 @@ async function session(planner) {
   stats.connected = true; stats.lanes = {};
   say('Pripojené na Chrome. Kariet: ' + names.length + ' (1: overenia tipov a detaily, 2: zoznamy, 3: zoznamy + detaily, 4: detaily).');
   let stop = false;
-  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap, altAh: cfg.altAh, altStat,
+  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap, altAh: cfg.altAh, altStat, standalone: cfg.standalone,
     gcEvery: cfg.gcEvery, recycleSec: cfg.recycleMin * 60, recycle: async () => { const nt = await recycleTab(name, tabs[name]); tabs[name] = nt; return nt; },
     stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});
   const results = await Promise.all(names.map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));
@@ -170,15 +178,27 @@ setInterval(() => { if (mtimes() !== startMtimes) { say('Našiel som novú verzi
 
 async function main() {
   domSrc();
-  const planner = new Planner(() => plan, now);
-  say('Bet365 automat', VERSION, '· server', cfg.server, '· Chrome', cfg.base);
+  const planner = cfg.standalone ? new StandalonePlanner(() => plan, now, {detailHours: cfg.detailHours, skip: cfg.skip, serverTargets: cfg.serverTargets, sports: cfg.sports}) : new Planner(() => plan, now);
+  say('Bet365 automat', VERSION, '· server', cfg.server, '· Chrome', cfg.base, cfg.standalone ? '· NEZÁVISLÝ režim (plán si zostavuje sám)' : '· plán zo servera');
+  if (cfg.standalone) {
+    // Stav nezávislého režimu (katalóg líg, kedy bola ktorá liga čítaná, známe zápasy) prežije reštart programu.
+    const SFILE = path.join(HERE, 'standalone.json');
+    try { planner.load(JSON.parse(fs.readFileSync(SFILE, 'utf8'))); } catch (_) {}
+    let saved = 0;
+    setInterval(() => { if (planner.changed > saved) { saved = now(); try { fs.writeFileSync(SFILE + '.tmp', JSON.stringify(planner.dump())); fs.renameSync(SFILE + '.tmp', SFILE); } catch (_) {} } }, 30000);
+  }
   setInterval(loadPlan, 1000); loadPlan();
   setInterval(flush, 250);
   setInterval(() => heartbeat(planner), 9000);
   setInterval(() => {
-    const l = stats.lanes;
+    const l = stats.lanes, s = cfg.standalone ? planner.stats() : null;
     say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +
+      (s ? ` · ligy a turnaje: ${s.ok} so zápasmi (tenis ${s.tennis}), ${s.empty} prázdnych, ${s.fresh} nových · futbalové zápasy: ${s.fixtures} (do 24 h ${s.soon})` : '') +
       ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (l.detail3 ? ` · karta 3: ${l.detail3.reason}` : '') + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
+    // Stav pre kontrolu bez čierneho okna (žiadne tajné údaje): čo program robí a či server dáta prijíma.
+    try { fs.writeFileSync(path.join(HERE, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,
+      done: stats.done, skipped: stats.skipped, verifies: stats.verifies, lists_done: stats.lists_done, stop: stats.stop, connected: stats.connected, last_skip: stats.lastSkip,
+      lanes: Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v.reason])), upload: {queue: up.queue.length, last_ok_age: up.last ? Math.round(now() - up.last) : null, errors: up.errors, error: up.error}, plan: s})); } catch (_) {}
   }, 30000);
   let downSince = 0;
   for (;;) {

@@ -466,3 +466,18 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Príčina neznáma (stav na strane stránky Bet365). Po 8 neúspechoch za sebou sa Enter skúša len pri každej 15. návšteve, prvý úspech ho
   zapne naplno. Zoznamy overené: 1/X/2 v zozname = živý kurz na stránke zápasu (8 z 8). Skúšobné karty cez `/json/new` sa otvárajú
   v oknách automatu a rušia ho – na pokusy `newWindowTab(base, true)`.
+- **11. 11. 2026 ~18:30: NEZÁVISLÝ ZBERAČ (`"standalone": true`) + OKLIEŠTENÝ OBSAH Bet365 (vetva `claude/gracious-brown-9hnoyv`, na PC beží).**
+  Používateľ: „neriadime sa serverom, robíme vlastný zberač“. `StandalonePlanner` v `core.mjs`: ligy/turnaje si automat zistí sám z katalógov
+  (`#/AS/B1/K^5/` futbal ~214 líg, `#/AS/B13/K^5/` tenis 84 turnajov), k tomu prehľady 11 oblastí v 2 zobrazeniach (`J<r>`, „12 hodín“ = `/I1/`),
+  zápasy (číslo FI, mená, začiatok BC) číta z pamäte načítanej stránky (React `detailsStem`) – bez klikania a bez požiadaviek navyše.
+  Zo servera berie len overenia tipov (verify); zoznamy/zápasy servera len pri `"server_targets": true`. Stav v `standalone.json`,
+  prehľad v `status.json` (`plan.content` = plný / oklieštený). 3 karty ≈ 25–30 stránok/min.
+  **Oklieštený obsah:** od 15:04 Bet365 väčšinu času vracia PRIHLÁSENEJ stránke obsah ako neprihlásenému: požiadavka ide správne
+  (`matchbettingcontentapi/coupon?lid=26&zid=0&cid=172`), odpoveď má anglické názvy trhov, pre menšie ligy dĺžku 0 („stránka už nie je
+  k dispozícii“, ~25 % našich zápasov) a záložka ázijských stávok je bez obsahu. Plný (slovenský) obsah bol len 14:50–15:03 a 17:54–18:07
+  (vtedy 0 nedostupných, AH pri každom zápase). Spúšťač prepnutia NEZNÁMY (nie naše pokusy, nie výmena karty, nie skutočný klik na záložku;
+  hlavička ukazuje prihláseného používateľa po celý čas). Toto vysvetľuje aj „nestály“ alternatívny AH a „AH takmer nie“.
+  Automat stav rozpoznáva (`foreign`/`native` v `readExpression`, `Planner.note/degraded`): v oklieštenom obsahu NEposiela
+  `bet365-unavailable-v1`, zápas skúsi o 5 min (`soft` vo visits.log), nezapisuje „bez AH“, ligu so zápasmi nevyradí; po návrate plného
+  obsahu zápisy „nie je“ zmaže a overí hneď. `deg: true` vo visits.log = návšteva v oklieštenom obsahu. Neobchádzame to.
+  Nedorobené: hokej/volejbal a ďalšie trhy (dvojitá šanca, 1. polčas, bez remízy) v nezávislom režime; server zoznamy hokej/volejbal nevie.

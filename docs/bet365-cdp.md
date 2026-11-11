@@ -77,6 +77,22 @@ V novom profile sa treba na Bet365 prihlásiť (bez prihlásenia časť stránok
   Ten istý uložený obraz 1/X/2 je aj prvé, čo ukáže plne načítaná stránka -> preto `SETTLE_SEC`; vo `visits.log` je `t.ups`
   (2+ = živá hodnota počas návštevy prepísala prvý obraz).
 
+## Nezávislý zberač (`"standalone": true`, 11. 11. 2026)
+Automat si sám zisťuje, čo Bet365 ponúka – plán servera nepotrebuje (zo servera berie len overenie tipu pred odoslaním).
+- Katalógy: futbal `#/AS/B1/K^5/`, tenis `#/AS/B13/K^5/` (raz za hodinu). Ligy `E<číslo>`, turnaje `T<číslo>`, prehľady oblastí `J<r>`
+  v dvoch zobrazeniach (bežné a „najbližších 12 hodín“ = `/I1/` pred `Q1`); riadky oboch zobrazení sa posielajú zlúčené.
+- Zápasy (číslo, mená, začiatok) sa čítajú z pamäte už načítanej stránky; detaily idú pre zápasy do 48 h (`detail_hours`),
+  čím bližšie k začiatku, tým častejšie (5 / 10 / 20 / 40 min).
+- Nastavenia v `config.json`: `standalone`, `sports` (`["soccer","tennis"]`), `detail_hours`, `skip` (regulárny výraz líg mimo záujmu),
+  `server_targets` (true = čítať aj to, čo si pýta server). Stav: `standalone.json`; prehľad: `status.json`.
+
+### Oklieštený obsah Bet365
+Bet365 prihlásenej stránke chvíľami (11. 11. väčšinu popoludnia) vracia obsah ako neprihlásenému: anglické názvy trhov, menšie ligy
+chýbajú (detail zápasu „stránka už nie je k dispozícii“), záložka ázijských stávok je prázdna. Požiadavka stránky je pritom správna
+(jazyk účtu), mení sa odpoveď servera; čo prepnutie spúšťa, nevieme. Automat to **neobchádza**, len rozpozná:
+`status.json` -> `plan.content` (`plný` / `oklieštený`), vo `visits.log` `deg: true`. V oklieštenom obsahu sa „zápas nie je k dispozícii“
+serveru nehlási (`soft`, skúsi sa o 5 min), „bez ázijských stávok“ sa nezapamätá a liga so zápasmi sa nevyradí.
+
 ## Testy
 `node tools/bet365-cdp/test.mjs` (logika, bez Chrome) a `node tools/bet365-cdp/test-e2e.mjs` (celý program proti
 skutočnému Chrome a atrape stránky; preskočí sa, ak Chrome nie je nainštalovaný).

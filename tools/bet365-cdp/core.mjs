@@ -50,10 +50,17 @@ export function matchesRoute(actual, expected) {
 export function readExpression(domSrc, o) {
   return `(() => { const module = {exports: {}};
 ${domSrc}
-;const R = module.exports, o = ${JSON.stringify({now: o.now, prev: o.prev || [], clickAsian: !!o.clickAsian, keyAsian: !!o.keyAsian, diag: !!o.diag, heads: !!o.heads, expand: o.expand || []})};
-const prev = new Map(o.prev), href = location.href, main = document.querySelector('[role="main"]');
+;const R = module.exports, o = ${JSON.stringify({now: o.now, prev: o.prev || [], clickAsian: !!o.clickAsian, keyAsian: !!o.keyAsian, diag: !!o.diag, heads: !!o.heads, expand: o.expand || [], mem: !!o.mem, catalog: o.catalog === true ? 'soccer' : (o.catalog || '')})};
+// Stránka ligy má po prepnutí trhu v adrese príponu (…/E<liga>/G981/N0/, naživo 11. 11. 2026) – pre čítačku aj server je to ten istý zoznam.
+const prev = new Map(o.prev), href = location.href.replace(/(\\/D1002\\/E\\d{1,12}\\/G\\d{1,6}\\/)N\\d{1,3}\\/$/, '$1'), main = document.querySelector('[role="main"]');
 const text = main ? (main.textContent || '') : '', body = document.body ? (document.body.textContent || '') : '';
 const out = {href, visible: document.visibilityState !== 'hidden', en: /Full Time Result|Asian Lines|Top Leagues|Both Teams to Score/.test(text), nocontent: /obsah sa nedá zobraziť|content (?:is not|cannot be) (?:available|displayed)/i.test(text)};
+// Oklieštený obsah (11. 11. 2026 naživo): stránka je prihlásená a v jazyku účtu (<html lang="sk">), požiadavka o obsah ide správne
+// (lid=26), no Bet365 väčšinu času vráti obsah ako neprihlásenému – anglické názvy trhov, bez menších líg (detail „stránka už nie je
+// k dispozícii“, odpoveď dĺžky 0) a bez ázijských stávok. foreign = taký obsah vidno; native = futbalová stránka má obsah v jazyku účtu.
+const hl = String((document.documentElement || {}).lang || '').toLowerCase(), enMarks = /Full Time Result|Asian Lines|Both Teams to Score|Double Chance|To Win Match/.test(text);
+out.foreign = !!hl && !hl.startsWith('en') && enMarks;
+out.native = !!hl && !hl.startsWith('en') && !enMarks && /\\/B1\\//.test(href) && !!main && main.querySelectorAll('.rgl-4a5de5, .rgl-f8e95e').length > 2;
 if (R.listId(href)) {
   const list = R.readList(document, href, o.now, prev), n = list ? list.rows.length : 0;
   out.list = list; out.blocked = !n && R.blockedPage(text || body); out.unavailable = !n && R.unavailablePage(text);
@@ -87,6 +94,23 @@ if (o.heads && main) { out.heads = [...main.querySelectorAll('.rrb-e638')].slice
   // počet vykreslených buniek hlavného trhu „Ázijský hendikep“ (záložka je načítaná, aj keď čiara nekončí na .5)
   out.ahCells = 0; for (const c of main.querySelectorAll('.rrb-48')) { const n = ((c.querySelector('.rrb-e638') || {}).textContent || '').trim(); if (n === 'Ázijský hendikep' || n === 'Asian Handicap') out.ahCells += c.querySelectorAll('.rgl-43895c').length; } }
 if (o.diag && main) { out.diag = []; for (const el of main.querySelectorAll('*')) { if (el.children.length) continue; const tx = (el.textContent || '').trim(); if (!tx || tx.length > 32) continue; const b = el.getBoundingClientRect(); if (b.top > 330 || b.height === 0) continue; out.diag.push([tx, String(el.className).slice(0, 40), Math.round(b.left), Math.round(b.top)]); if (out.diag.length >= 60) break; } }
+// Nezávislý režim (11. 11. 2026): stránka (React) drží pri každom riadku zoznamu údaje zápasu – číslo (FI), mená, začiatok (BC)
+// a adresu dát, ku ktorým riadky patria (uzol CL). Čítajú sa len objekty už načítanej stránky: žiadna požiadavka navyše,
+// žiadne klikanie. Pri zmene stavby stránky ostane výsledok prázdny (zoznam 1/X/2 sa číta ďalej z textu stránky).
+if (o.mem && main) { out.mem = {key: '', rows: []}; try { const seen = new Set(); let fk = '';
+  for (const el of main.querySelectorAll('div')) { if (!fk) fk = Object.keys(el).find(k => k.startsWith('__reactFiber$')) || ''; let f = fk && el[fk], st = null;
+    for (let i = 0; f && i < 3 && !st; i++, f = f.return) { const p = f.memoizedProps; if (p && p.detailsStem && p.detailsStem.data) st = p.detailsStem; }
+    const fi = st && st.data.FI; if (typeof fi !== 'string' || !/^\\d{1,12}$/.test(fi) || seen.has(fi)) continue; seen.add(fi);
+    let lg = ''; for (let a = st.parent, j = 0; a && j < 12; a = a.parent, j++) { if (!a.data) continue; if (!lg && a.nodeName === 'MG' && typeof a.data.NA === 'string') lg = a.data.NA; if (!out.mem.key && a.nodeName === 'CL' && typeof a.data.IT === 'string') out.mem.key = a.data.IT.slice(0, 120); }
+    out.mem.rows.push([fi, String(st.data.NA || '').slice(0, 160), String(st.data.N2 || '').slice(0, 160), String(st.data.BC || '').slice(0, 14), lg.slice(0, 120)]); if (out.mem.rows.length >= 400) break; } } catch (_) {} }
+// Katalóg líg zo záložky „Súťaže“ futbalu: [región, názov, číslo ligy] – adresy stránok líg, ktoré má stránka v pamäti.
+if (o.catalog && main) { out.catalog = []; try { const seen = new Set(); let fk = '';
+  const visit = (v, depth) => { if (!v || typeof v !== 'object' || !v.nodeName || !v.data || seen.has(v) || depth > 12 || out.catalog.length >= 600) return; seen.add(v);
+    const m = typeof v.data.PD === 'string' && (o.catalog === 'tennis' ? /^#AC#B13#C1#D1002#E(\\d{1,12})#F1#G83#$/ : /^#AC#B1#C1#D1002#E(\\d{1,12})#G40#$/).exec(v.data.PD);
+    if (m) out.catalog.push([String((v.parent && v.parent.data && v.parent.data.NA) || '').slice(0, 60), String(v.data.NA || '').slice(0, 120), m[1]]);
+    for (const c of (v._actualChildren || [])) visit(c, depth + 1); if (v.parent) visit(v.parent, depth + 1); };
+  for (const el of main.querySelectorAll('*')) { if (!fk) fk = Object.keys(el).find(k => k.startsWith('__reactFiber$')) || ''; let f = fk && el[fk];
+    for (let i = 0; f && i < 4; i++, f = f.return) { const p = f.memoizedProps; if (!p || typeof p !== 'object') continue; for (const k in p) { const v = p[k]; if (v && typeof v === 'object' && v.nodeName && v.data) visit(v, 0); } } } } catch (_) {} }
 out.prev = [...prev].slice(-1200);
 return JSON.stringify(out); })()`;
 }
@@ -98,7 +122,22 @@ export class Planner {
     this.getPlan = getPlan; this.now = now; this.visited = new Map(); this.listVisited = new Map();
     this.verifyTried = new Map(); this.inflight = new Set(); this.count = 0;
     this.gone = new Map(); this.noAsian = new Map();      // zápas / ázijský handicap na Bet365 nie je -> načas neskúšať
+    this.mode = {foreignAt: 0, nativeAt: 0, since: 0};     // kedy stránky naposledy ukázali oklieštený (cudzojazyčný) / plný obsah – spoločné pre všetky karty
   }
+  // Stránky hlásia, aký obsah Bet365 práve vracia (pozri `foreign`/`native` v readExpression).
+  note(r) {
+    if (!r) return;
+    const n = this.now(), was = this.degraded();
+    if (r.foreign) { this.mode.foreignAt = n; this.mode.last = 'f'; } else if (r.native) { this.mode.nativeAt = n; this.mode.last = 'n'; } else return;
+    if (this.degraded() === was) return;
+    this.mode.since = n;
+    // Návrat plného obsahu: čo sa medzitým zapísalo ako „nie je“ (zápas, ázijské stávky), overiť hneď znova – plný obsah býva krátko.
+    if (was) { this.gone.clear(); this.noAsian.clear(); }
+  }
+  // Oklieštený režim: posledný jasný znak (do 10 min) bol cudzojazyčný obsah. Vtedy „zápas nie je k dispozícii“ ani „bez ázijských
+  // stávok“ nič nehovorí o skutočnej ponuke Bet365 -> nehlásiť serveru, nezapisovať dlhé čakanie, skúsiť o pár minút znova.
+  degraded() { const m = this.mode; return m.last === 'f' && this.now() - m.foreignAt < 600; }
+  defer(id, sec) { this.gone.set(id, {n: (this.gone.get(id) || {}).n || 0, until: this.now() + sec}); }
   b() { return this.getPlan()?.bet365 || {}; }
   lists() { const l = this.b().lists; return Array.isArray(l) ? [...new Set(l.filter(listOk))].slice(0, 40) : []; }
   period() { const p = this.b().list_period; return Number.isInteger(p) && p > 0 && p < 100000 ? p : 2002; }
@@ -144,7 +183,7 @@ export class Planner {
         || (a.priority ?? 2) - (b.priority ?? 2) || a.start - b.start || a.event_id.localeCompare(b.event_id));
     return due.length ? this.take({kind: 'detail', target: due[0], phase: this.phase(due[0])}) : null;
   }
-  key(job) { return job.kind === 'list' ? job.target : job.target.event_id; }
+  key(job) { return typeof job.target === 'string' ? job.target : job.target.event_id; }
   take(job) { this.inflight.add(this.key(job)); return job; }
   finish(job, status) {
     this.inflight.delete(this.key(job));
@@ -156,15 +195,241 @@ export class Planner {
   }
 }
 
+// ---- Nezávislý režim (config.json: "standalone": true) ---------------------------------------------------------------
+// Plán si automat zostaví sám, server netreba: katalóg líg (záložka „Súťaže“ futbalu, 1 stránka = ~200 líg s číslami)
+// -> stránky líg E<číslo> (všetky zápasy ligy s 1/X/2 a ďalšími trhmi; čísla zápasov a začiatky z pamäte stránky)
+// -> detaily zápasov podľa času začiatku. Tempo sa nemení (rovnaký počet stránok za minútu), mení sa len to, ČO sa číta.
+// Zo servera sa berú iba overenia tipov, keď je jeho plán čerstvý (majú prednosť); bez servera zber pokračuje.
+const bcTime = s => { const m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/.exec(s || ''); return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : 0; };
+// Prehľady oblastí futbalu (J<číslo>): 1 Spojené kráľovstvo, 3 UEFA, 5 medzištátne, 6 Taliansko, 7 Nemecko, 8 Španielsko, 12 Amerika,
+// 13 zvyšok sveta, 15 Francúzsko, 17 Európa, 18 Austrália (99 = Top ligy – duplicitné, 20 = Esoccer). Veľa menších líg nemá vlastnú
+// stránku ligy a je len v prehľade oblasti: tam je otvorených prvých 5 líg, ostatné sú zbalené a NErozbaľujú sa (ochrana Bet365).
+// Adresou sa dajú otvoriť dve zobrazenia (naživo 11. 11. 2026): bežné („Midweek“ – kód F sa ignoruje) a s /I1/ „najbližších
+// 12 hodín“, kde sú otvorené ligy, v ktorých sa hrá čoskoro. Iné hodnoty I (3 h, 24 h, víkend) adresou nejdú.
+export const REGIONS = ['1', '3', '5', '6', '7', '8', '12', '13', '15', '17', '18'];
+// Katalóg líg / turnajov každého športu: záložka „Súťaže“ (…/K^5/). prefix = písmeno zoznamu (E futbalová liga, T tenisový turnaj),
+// min = najmenší počet položiek, pri ktorom sa katalóg berie ako úplný. Tenis overený naživo 11. 11. 2026 (84 turnajov).
+export const CATALOGS = {soccer: {url: ORIGIN + '/AS/B1/K^5/', prefix: 'E', min: 20}, tennis: {url: ORIGIN + '/AS/B13/K^5/', prefix: 'T', min: 5}};
+export const regionRoute = (id, view) => ORIGIN + '/AC/B1/C1/D1002/G40/J' + id + (view === 'near' ? '/I1' : '') + '/Q1/F^2002/';
+const VIEW_SEC = {near: 240, mid: 480};
+const numId = v => typeof v === 'string' && /^\d{1,12}$/.test(v);
+export const STANDALONE_MARKETS = ['h2h', 'totals_2.5', 'ah_-0.5'];      // 'ah_' = po hlavnej stránke aj záložka ázijských stávok
+export class StandalonePlanner extends Planner {
+  constructor(getPlan, now, o = {}) {
+    super(getPlan, now);
+    // detailHours: detaily len pre zápasy do toľkých hodín; emptySec: ako často znova skúsiť ligu bez zápasov; skip: regióny/ligy mimo záujmu
+    // sports: ktoré športy zbierať (futbal = stránky líg + prehľady oblastí + detaily; tenis = stránky turnajov s víťazom zápasu)
+    this.o = {detailHours: 48, marketHours: 72, catalogSec: 3600, emptySec: 5400, skip: 'esoccer|virtu', markets: ['totals', 'btts', 'dc'], serverTargets: false, sports: ['soccer'], ...o};
+    this.leagues = new Map();        // zoznam ligy/turnaja ('E<číslo>' futbal, 'T<číslo>' tenis) -> {lid, name, region, state: 'new'|'ok'|'empty', next: začiatok najbližšieho zápasu, visited, n, hold}
+    this.fixtures = new Map();       // číslo futbalového zápasu -> {event_id, home, away, start, comp, seen}
+    this.regions = new Map();        // 'číslo oblasti|zobrazenie' -> {id, view, visited, hold, no}
+    for (const id of Array.isArray(this.o.regions) ? this.o.regions : (this.o.sports.includes('soccer') ? REGIONS : [])) if (numId(String(id))) for (const view of ['near', 'mid']) this.regions.set(id + '|' + view, {id: String(id), view, visited: 0, hold: 0});
+    this.merged = new Map();         // 'J12|h2h' -> {near: riadky, mid: riadky} – posledné riadky každého zobrazenia (na zlúčené odoslanie)
+    this.cat = new Map(this.o.sports.filter(s => CATALOGS[s]).map(s => [s, {at: 0, tried: 0}]));       // katalóg líg každého športu: kedy načítaný / skúšaný
+    this.changed = 0;
+  }
+  get catalogAt() { return (this.cat.get('soccer') || {at: 0}).at; }
+  set catalogAt(v) { const c = this.cat.get('soccer'); if (c) c.at = v; }
+  b() { const p = this.getPlan(); return freshPlan(p, this.now()) ? p.bet365 : {}; }
+  period() { return 2002; }
+  setCatalog(rows, sport = 'soccer') {
+    const C = CATALOGS[sport], c = this.cat.get(sport);
+    if (!C || !c) return false;
+    const n = this.now(), skip = new RegExp(this.o.skip, 'i'), ids = new Map();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const [region, name, id] = Array.isArray(row) ? row : [];
+      if (numId(id) && typeof name === 'string' && !skip.test(String(region)) && !skip.test(name)) ids.set(C.prefix + id, [String(region || ''), name]);
+    }
+    if (ids.size < C.min) return false;        // neúplný katalóg (stránka sa nedokreslila): nič nemeniť, skúsiť znova
+    for (const [lid, [region, name]] of ids) {
+      const l = this.leagues.get(lid);
+      if (l) { l.name = name; l.region = region; }
+      else this.leagues.set(lid, {lid, name, region, state: 'new', next: 0, visited: 0, n: 0, hold: 0});
+    }
+    for (const [lid, l] of this.leagues) if (lid[0] === C.prefix && !ids.has(lid) && l.state !== 'ok') this.leagues.delete(lid);       // liga z ponuky zmizla
+    c.at = this.changed = n;
+    return true;
+  }
+  // Výsledok stránky ligy / turnaja / prehľadu oblasti: riadky zoznamu (text stránky) + zápasy z pamäte stránky (čísla, začiatky).
+  observeList(lid, list, mem) {
+    if (typeof lid !== 'string' || !/^[EJT]\d{1,12}$/.test(lid)) return;
+    const n = this.now(), id = lid.slice(1), league = lid[0] !== 'J', soccer = lid[0] !== 'T';
+    const rows = list && Array.isArray(list.rows) ? list.rows.length : 0;
+    let next = 0, known = 0;
+    for (const row of (mem && Array.isArray(mem.rows) ? mem.rows : [])) {
+      const [fi, home, away, bc] = Array.isArray(row) ? row : [], start = bcTime(bc);
+      if (!numId(fi) || !start || typeof home !== 'string' || typeof away !== 'string') continue;
+      known++;
+      if (start > n && (!next || start < next)) next = start;
+      if (!soccer) continue;        // tenis: víťaz zápasu je už v zozname turnaja, detail netreba
+      const old = this.fixtures.get(fi);
+      this.fixtures.set(fi, {event_id: fi, home, away, start, comp: lid[0] === 'E' ? id : (old && old.comp) || '', seen: n});
+    }
+    // zápasy, ktoré sa už začali alebo ich 6 h žiadna stránka neukázala, zabudnúť
+    for (const [fi, f] of this.fixtures) if (f.start < n - 600 || n - f.seen > 6 * 3600) this.fixtures.delete(fi);
+    this.changed = n;
+    if (!league) return;        // prehľad oblasti: len zápasy (ligy v ňom nemajú čísla)
+    const l = this.leagues.get(lid) || {lid, name: '', region: '', state: 'new', next: 0, visited: 0, n: 0, hold: 0};
+    this.leagues.set(lid, l);
+    l.n = Math.max(rows, known); l.state = l.n ? 'ok' : 'empty';
+    // Začiatok najbližšieho zápasu určuje, ako často ligu čítať. Všetky známe zápasy sa už hrajú (naživo) -> ako vzdialená liga;
+    // pamäť stránky nič nedala, ale riadky sú -> začiatky nepoznáme, brať ako „hrá sa do 24 h“.
+    l.next = next || (known ? n + 80 * 3600 : l.n ? n + 12 * 3600 : 0);
+    if (!l.name && rows && typeof list.rows[0].league === 'string') l.name = list.rows[0].league;
+  }
+  // Server drží pre zoznam (J…, trh) len najnovšiu snímku, takže dve zobrazenia tej istej oblasti by sa navzájom prepisovali.
+  // Odosiela sa preto zlúčenie: čerstvé riadky (≤ 300 s) oboch zobrazení, každý riadok so svojím časom videnia. Rovnaký zápas
+  // v oboch zobrazeniach nevadí – server berie novší. Skupiny druhého zobrazenia majú posunuté číslo g (slúži len riadkom bez dňa).
+  mergeList(job, market, list, now) {
+    if (!job.view || !list || !Array.isArray(list.rows)) return list;
+    const key = job.target + '|' + market, store = this.merged.get(key) || {};
+    store[job.view] = list.rows;
+    this.merged.set(key, store);
+    const rows = [...list.rows];
+    for (const [view, other] of Object.entries(store)) if (view !== job.view)
+      for (const r of other) if (now - r.observed_at <= 300 && rows.length < 400) rows.push({...r, g: Math.min(500, (Number(r.g) || 0) + 200)});
+    return {...list, rows};
+  }
+  // Ako často ligu obnoviť: podľa najbližšieho zápasu. Ligu bez zápasov len občas (či nepribudli).
+  every(l, n) {
+    if (l.state === 'empty') return this.o.emptySec;
+    const h = (l.next - n) / 3600;
+    return h < 3 ? 180 : h < 24 ? 270 : h < 72 ? 900 : 2700;       // do 24 h pod 300 s (toľko server drží kurz zo zoznamu ako platný)
+  }
+  target(f) { return {event_id: f.event_id, home: f.home, away: f.away, start: f.start, markets: STANDALONE_MARKETS, priority: 1}; }
+  details() { const n = this.now(), max = n + this.o.detailHours * 3600; return [...this.fixtures.values()].filter(f => f.start > n && f.start <= max).map(f => this.target(f)); }
+  next(lane) {
+    const n = this.now(), v = this.pendingVerify();
+    if (v) { this.verifyTried.set(v.event_id, n); return this.take({kind: 'verify', target: v, phase: this.phase(v)}); }
+    const listLane = lane === 'lists' || lane === 'detail3';
+    // Katalóg líg každého športu: raz za catalogSec (po neúspechu najskôr o 2 min); číta ho len karta so zoznamami.
+    if (listLane) for (const [sport, c] of this.cat) {
+      const target = sport === 'soccer' ? 'catalog' : 'catalog:' + sport;
+      if (this.inflight.has(target) || n - c.tried < 120 || (c.at && n - c.at < this.o.catalogSec)) continue;
+      c.tried = n;
+      return this.take({kind: 'catalog', target, sport, url: CATALOGS[sport].url});
+    }
+    // „Najviac po termíne“ prvé: skóre = čas od poslednej návštevy / želaný interval; pod 1 ešte nie je na rade.
+    // Zoznamy: stránky líg / turnajov z katalógu. Nová liga má 1,5 – prvý prechod katalógom nezdrží obnovu horúcich líg.
+    let L = null, sL = 0;
+    for (const l of this.leagues.values()) {
+      if (this.inflight.has(l.lid) || l.hold > n) continue;
+      const s = l.state === 'new' ? 1.5 : (n - l.visited) / this.every(l, n);
+      if (s <= sL) continue;
+      // Ďalšie trhy (góly, obidva skórujú, dvojitá šanca) Bet365 v zozname futbalovej ligy ponúka len pri blízkych zápasoch: skúšať
+      // ich iba keď sa v lige hrá do marketHours a trh tam pri poslednej návšteve nechýbal (inak hodinu neskúšať). Tenis: len víťaz.
+      const near = l.lid[0] === 'E' && l.state === 'ok' && l.next - n < this.o.marketHours * 3600;
+      L = {kind: 'list', target: l.lid, markets: near ? this.o.markets.filter(m => !(l.no && l.no[m] > n)) : []}; sL = s;
+    }
+    // Prehľady oblastí: „najbližších 12 hodín“ častejšie (aj s ďalšími trhmi), bežné zobrazenie redšie.
+    for (const r of this.regions.values()) {
+      if (this.inflight.has('J' + r.id) || r.hold > n) continue;
+      const s = r.visited ? (n - r.visited) / VIEW_SEC[r.view] : (r.view === 'near' ? 2 : 1.6);
+      if (s <= sL) continue;
+      L = {kind: 'list', target: 'J' + r.id, view: r.view, url: regionRoute(r.id, r.view), markets: r.view === 'near' ? this.o.markets.filter(m => !(r.no && r.no[m] > n)) : []}; sL = s;
+    }
+    // Používateľ 11. 11. 2026: „neriadime sa serverom, robíme vlastný zberač“ -> zoznamy a zápasy, ktoré si žiada server, sa berú
+    // len pri serverTargets (config.json "server_targets": true). Overenie tipu pred odoslaním (verify) ide vždy.
+    const sec = this.listSec();
+    for (const id of this.o.serverTargets ? this.lists() : []) {
+      if (id[0] !== 'T' || this.inflight.has(id) || this.leagues.has(id)) continue;       // turnaj z vlastného katalógu sa už číta
+      const s = (n - (this.listVisited.get(id) || 0)) / sec;
+      if (s > sL) { L = {kind: 'list', target: id, markets: []}; sL = s; }
+    }
+    // Detaily: vlastné zápasy do detailHours (čím skôr sa hrá, tým častejšie) + zápasy, ktoré si práve žiada server
+    // (blízko surebetu; aj tenis/volejbal) – tie majú kratší interval, takže dostanú prednosť.
+    const cand = new Map(), max = n + this.o.detailHours * 3600;
+    for (const f of this.fixtures.values()) {
+      if (f.start <= n || f.start > max) continue;
+      const h = (f.start - n) / 3600;
+      cand.set(f.event_id, {t: this.target(f), every: h < 3 ? 300 : h < 12 ? 600 : h < 24 ? 1200 : 2400});
+    }
+    for (const t of this.o.serverTargets ? super.details() : []) {
+      const every = [120, 240][t.priority ?? 2] || 480, c = cand.get(t.event_id);
+      cand.set(t.event_id, {t, every: c ? Math.min(c.every, every) : every});
+    }
+    let D = null, sD = 0;
+    for (const [id, c] of cand) {
+      if (this.inflight.has(id) || this.skipDetail(c.t)) continue;
+      const last = this.visited.get(id) || 0;
+      const s = last ? (n - last) / c.every : 2 + 1 / (1 + Math.max(0, (c.t.start - n) / 3600));       // nový zápas: prednosť, skôr začínajúce prvé
+      if (s > sD) { D = c.t; sD = s; }
+    }
+    if (sL < 1) L = null;
+    if (sD < 1) D = null;
+    // Karty so zoznamami („lists“, „detail3“) berú zoznam, ostatné detail (váha 3) – iba trikrát naliehavejšia práca druhého
+    // druhu ich preberie. Naživo 11. 11.: s váhou 1,5 zápasy zo servera (všetky „nové“ po štarte) nepustili ligy k slovu.
+    const wL = listLane ? 3 : 1, wD = listLane ? 1 : 3;
+    if (L && (!D || sL * wL >= sD * wD)) return this.take(L);
+    return D ? this.take({kind: 'detail', target: D, phase: this.phase(D)}) : null;
+  }
+  finish(job, status, res) {
+    this.inflight.delete(this.key(job));
+    if (status === 'preempted' || status === 'closed') { if (job.kind === 'verify') this.verifyTried.delete(job.target.event_id); return; }
+    this.count++;
+    const n = this.now();
+    if (job.kind === 'catalog') return;
+    if (job.kind === 'list') {
+      if (job.view) {       // prehľad oblasti: prázdne zobrazenie (v oblasti sa teraz nehrá) je v poriadku, nenačítaná stránka čaká 5 min
+        const r = this.regions.get(job.target.slice(1) + '|' + job.view);
+        if (!r) return;
+        r.visited = n;
+        if (status !== 'done' && !/nie je dostupný/.test((res && res.reason) || '')) r.hold = n + 300;
+        else if (status === 'done' && res && res.extra) for (const m of job.markets || []) if (!(m in res.extra)) (r.no = r.no || {})[m] = n + 3600;
+        return;
+      }
+      const l = this.leagues.get(job.target);
+      if (!l) { this.listVisited.set(job.target, n + (status === 'done' ? 0 : Math.max(0, 600 - this.listSec()))); return; }      // zoznam zo servera (server_targets)
+      l.visited = n;
+      // Oklieštený obsah ligy skrýva: liga, ktorá zápasy mala, ostáva (skúsiť o 5 min); nová sa skúsi znova o 20 min, nie o 90.
+      if (status === 'skip' && /nie je dostupný/.test((res && res.reason) || '') && this.degraded()) { if (l.state === 'ok') l.hold = n + 300; else { l.state = 'empty'; l.next = 0; l.n = 0; l.visited = n - Math.max(0, this.o.emptySec - 1200); } }
+      else if (status === 'skip' && /nie je dostupný/.test((res && res.reason) || '')) { l.state = 'empty'; l.next = 0; l.n = 0; }       // Bet365: liga teraz nemá zápasy
+      else if (status !== 'done') l.hold = n + 300;       // stránka sa nenačítala: skúsiť o 5 min, stav nemeniť
+      else if (res && res.extra) for (const m of job.markets || []) if (!(m in res.extra)) (l.no = l.no || {})[m] = n + 3600;       // trh, ktorý liga práve nemá
+      this.changed = n;
+      return;
+    }
+    this.visited.set(job.target.event_id, n);
+    for (const m of [this.visited, this.verifyTried, this.gone, this.noAsian]) while (m.size > 3000) m.delete(m.keys().next().value);
+  }
+  stats() {
+    const n = this.now(), s = {leagues: this.leagues.size, ok: 0, empty: 0, fresh: 0, tennis: 0, regions: this.regions.size, fixtures: this.fixtures.size, soon: 0};
+    for (const l of this.leagues.values()) { if (l.state === 'ok') { s.ok++; if (l.lid[0] === 'T') s.tennis++; } else if (l.state === 'empty') s.empty++; else s.fresh++; }
+    for (const f of this.fixtures.values()) if (f.start > n && f.start <= n + 24 * 3600) s.soon++;
+    // obsah Bet365: 'plný' / 'oklieštený' (anglický, bez menších líg a ázijských stávok) + odkedy (s)
+    const m = this.mode; s.content = this.degraded() ? 'oklieštený' : m.nativeAt ? 'plný' : 'neznámy'; s.content_sec = m.since ? Math.round(n - m.since) : null;
+    return s;
+  }
+  // Stav sa ukladá na disk, aby reštart programu nezačínal katalóg a ligy odznova.
+  // `mode: 1` = zápisy „nie je“ vznikli už s rozpoznávaním oklieštěného obsahu (staršie súbory ich majú aj z neho -> nenačítať).
+  dump() { return {v: 1, mode: 1, catalogs: Object.fromEntries([...this.cat].map(([k, c]) => [k, c.at])), leagues: [...this.leagues.values()], fixtures: [...this.fixtures.values()], gone: [...this.gone], noAsian: [...this.noAsian]}; }
+  load(s) {
+    if (!s || s.v !== 1) return;
+    for (const [sport, c] of this.cat) c.at = Number((s.catalogs || {})[sport]) || (sport === 'soccer' ? Number(s.catalogAt) || 0 : 0);
+    // Čo Bet365 nemá (zápas / ázijský handicap), sa po reštarte programu neskúša hneď znova.
+    for (const [map, rows] of s.mode === 1 ? [[this.gone, s.gone], [this.noAsian, s.noAsian]] : []) for (const e of Array.isArray(rows) ? rows : [])
+      if (Array.isArray(e) && numId(e[0]) && e[1] && Number.isFinite(e[1].until) && e[1].until > this.now()) map.set(e[0], {n: Math.min(4, Number(e[1].n) || 1), until: e[1].until});
+    for (const l of Array.isArray(s.leagues) ? s.leagues : []) {
+      const lid = l && (typeof l.lid === 'string' ? l.lid : numId(l.id) ? 'E' + l.id : '');       // starší súbor mal len číslo futbalovej ligy
+      if (!/^[ET]\d{1,12}$/.test(lid) || !this.cat.has(lid[0] === 'T' ? 'tennis' : 'soccer')) continue;
+      this.leagues.set(lid, {lid, name: String(l.name || ''), region: String(l.region || ''), state: ['ok', 'empty'].includes(l.state) ? l.state : 'new',
+        next: Number(l.next) || 0, visited: Number(l.visited) || 0, n: Number(l.n) || 0, hold: 0});
+    }
+    for (const f of Array.isArray(s.fixtures) ? s.fixtures : []) if (f && numId(f.event_id) && Number.isFinite(f.start))
+      this.fixtures.set(f.event_id, {event_id: f.event_id, home: String(f.home || ''), away: String(f.away || ''), start: f.start, comp: String(f.comp || ''), seen: Number(f.seen) || 0});
+  }
+}
+
 // Jedna návšteva stránky. d: {tab, domSrc, now(), sleep(ms), upload(item), period, preempt?()}.
 // Vráti {status: 'done'|'skip'|'fail'|'blocked'|'preempted'|'closed', reason?, rows?}.
+export const CATALOG_URL = CATALOGS.soccer.url;       // futbal -> záložka „Súťaže“ (všetky ligy)
 export async function visit(job, d) {
-  const isList = job.kind === 'list';
-  const url = isList ? listRoute(job.target, d.period) : detailRoute(job.target, 'main');
+  const isList = job.kind === 'list', isCatalog = job.kind === 'catalog';
+  const url = isCatalog ? (job.url || CATALOG_URL) : isList ? (job.url || listRoute(job.target, d.period)) : detailRoute(job.target, 'main');
   try { await d.tab.navigate(url); }
   catch (e) { return {status: d.tab.closed ? 'closed' : 'fail', reason: 'stránka sa neotvorila'}; }
   const entered = d.now();
-  const res = isList ? await visitList(job, d, url, entered) : await visitLoop(job, d, url, isList, entered);
+  const res = isCatalog ? await visitCatalog(job, d, url, entered) : isList ? await visitList(job, d, url, entered) : await visitLoop(job, d, url, isList, entered);
   if (d.dump && res.status === 'done' && res.t && res.t.ah != null) {       // dočasná diagnostika: HTML záložiek na doplnenie čítačky
     try {
       await d.dump(job.target.event_id + '-asian');
@@ -191,13 +456,49 @@ export const asianTabExpression = n => tabExpression('asian lines|ázij\\S*(?: \
 const football = t => !/^(tennis|volleyball)$/.test(t.sport || '');
 const sameEvent = (href, id) => { try { return decodeURIComponent(new URL(href).hash).includes('/E' + id + '/'); } catch (_) { return false; } };
 
+// Katalóg líg (nezávislý režim): jedna stránka, z ktorej sa prečítajú čísla a názvy všetkých líg. Na server sa nič neposiela.
+async function visitCatalog(job, d, url, entered) {
+  const t = {};
+  let n = -1, at = 0, last = [];
+  for (;;) {
+    await d.sleep(500);
+    const now = d.now(), age = now - entered;
+    let r;
+    try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev: [], catalog: job.sport || 'soccer'}))); }
+    catch (e) {
+      if (d.tab.closed) return {status: 'closed'};
+      if (age >= 20) return {status: 'fail', reason: 'stránka neodpovedá'};
+      continue;
+    }
+    if (r.blocked) return {status: 'blocked'};
+    if (!matchesRoute(r.href, url)) {
+      if (age >= 10) return {status: 'fail', reason: 'katalóg líg: karta ukazuje inú adresu'};
+      continue;
+    }
+    if (t.route == null) t.route = +age.toFixed(2);
+    const c = Array.isArray(r.catalog) ? r.catalog : [];
+    if (c.length !== n) { n = c.length; at = now; last = c; }
+    // Hotové, keď sa počet líg chvíľu nemení (stránka sa dokreslila).
+    if (n > 0 && age >= 3 && now - at >= 1.5) {
+      const ok = d.onCatalog ? d.onCatalog(last, job.sport || 'soccer') !== false : true;
+      return ok ? {status: 'done', rows: n, t} : {status: 'skip', reason: 'katalóg líg je neúplný (' + n + ')', t};
+    }
+    if (age >= 25) return {status: 'skip', reason: 'katalóg líg sa nenačítal', t};
+  }
+}
+
 // Záložky trhov nad zoznamom (len prepnutie zobrazenia; nikdy kurz ani tiket).
 const LIST_TABS = {totals: 'celkový počet gólov|góly - nad\\/pod|total goals|goals over\\/under', btts: 'obidva tímy skórujú|both teams to score', dc: 'dvojitá šanca|double chance'};
 // Zoznam: 1/X/2 po načítaní stránky, potom ďalšie trhy klikom na záložku trhu. Každý trh sa odošle zvlášť (má vlastnú adresu).
 async function visitList(job, d, url, entered) {
   const t = {}, markets = ['h2h', ...(job.markets || []).filter(m => LIST_TABS[m])], counts = {};
-  let prev = [], mi = 0, rows = -1, rowsAt = 0, last = null, lastHref = url, stageAt = entered, en;
-  const flush = async now => { if (last) { await d.upload({url: lastHref, captured_at: now, data: last}); counts[markets[mi]] = last.rows.length; } };
+  let prev = [], mi = 0, rows = -1, rowsAt = 0, last = null, lastHref = url, stageAt = entered, en, lastMem = null, memAt = 0;
+  // Nezávislý režim: po prečítaní 1/X/2 dostane plánovač riadky aj zápasy z pamäte stránky (čísla zápasov, začiatky).
+  const tell = list => { if (d.onList) { try { d.onList(job.target, list, lastMem); } catch (_) {} } };
+  const flush = async now => { if (last) { await d.upload({url: lastHref, captured_at: now, data: d.merge ? d.merge(job, markets[mi], last, now) : last}); counts[markets[mi]] = last.rows.length; if (!mi) tell(last); } };
+  // Pamäť stránky hovorí, ku ktorému zoznamu riadky patria; keď jasne menuje iný zoznam, riadky sa nečítajú.
+  const tag = job.target[0] === 'T' ? 'E' + job.target.slice(1) : job.target;
+  const memOk = m => { const ids = m && typeof m.key === 'string' ? (m.key.match(/#[JE]\d+(?=#)/g) || []).map(x => x.slice(1)) : []; return !ids.length || ids.includes(tag); };
   const advance = async now => {       // ďalší trh, ktorého záložka na stránke je; null = hotovo
     for (mi++; mi < markets.length; mi++) {
       let c = 'none'; try { c = await d.tab.evaluate(tabExpression(LIST_TABS[markets[mi]], 0)); } catch (_) { if (d.tab.closed) return {status: 'closed'}; }
@@ -209,7 +510,7 @@ async function visitList(job, d, url, entered) {
     await d.sleep(mi ? 250 : 500);
     const now = d.now(), age = now - entered, sAge = now - stageAt, market = markets[mi];
     let r;
-    try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev}))); }
+    try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, mem: !!d.onList && !mi}))); }
     catch (e) {
       if (d.tab.closed) return {status: 'closed'};
       if (!mi && age >= 20) return {status: 'fail', reason: 'stránka neodpovedá'};
@@ -227,15 +528,22 @@ async function visitList(job, d, url, entered) {
     }
     if (t.route == null) t.route = +age.toFixed(2);
     prev = r.prev || []; lastHref = r.href; en = r.en;
-    const n = r.list && r.list.list === job.target && (r.list.market || 'h2h') === market ? r.list.rows.length : 0;
+    if (d.note && !mi) d.note(r);
+    const mine = !r.mem || memOk(r.mem);
+    if (!mi && r.mem && mine && r.mem.rows.length) { if (!lastMem) memAt = now; lastMem = r.mem; }
+    const n = mine && r.list && r.list.list === job.target && (r.list.market || 'h2h') === market ? r.list.rows.length : 0;
     if (n > 0) {
       last = r.list;
       if (n !== rows) { rows = n; rowsAt = now; }
       // Hotové, keď má stránka riadky a ich počet sa chvíľu nemení (zoznam sa dokreslil).
       if (sAge >= (mi ? 0.8 : 2.5) && now - rowsAt >= (mi ? 0.8 : 1.5)) { await flush(now); const fin = await advance(now); if (fin) return fin; continue; }
     }
+    // Stránka je načítaná (zápasy v pamäti stránky sú), ale čitateľný riadok žiadny – typicky liga, kde sa práve hrá len naživo:
+    // nečakať 30 s (naživo 11. 11.: Slovensko - Pohár počas zápasu). Plánovač dostane aspoň zápasy z pamäte.
+    if (!mi && !last && lastMem && now - memAt >= 4 && age >= 8) { tell(null); return {status: 'skip', reason: 'v zozname nie sú čitateľné riadky (zápasy naživo?)', t}; }
     if (!mi && ((r.unavailable && age >= 4) || age >= 30)) {
       if (last) { await flush(now); const fin = await advance(now); if (fin) return fin; continue; }
+      if (!r.unavailable && lastMem) tell(null);       // riadky sa z textu neprečítali, ale zápasy z pamäte stránky poznáme (detaily pôjdu)
       return {status: 'skip', reason: r.unavailable ? 'zoznam nie je dostupný' : 'zoznam sa nenačítal', t};
     }
     // Trh, ktorý Bet365 pre tento zoznam neponúka („Tento obsah sa nedá zobraziť“ – bežné pri vzdialených zápasoch): hneď ďalej.
@@ -289,10 +597,13 @@ async function visitLoop(job, d, url, isList, entered) {
     if (r.expandAt && !expanded && d.tab.click) { expanded = true; try { await d.tab.click(r.expandAt[0], r.expandAt[1]); } catch (_) {} }
     if (stage === 'asian' && (r.unavailable || (r.nocontent && now - tabAt >= 1) || now - tabAt >= (altAh ? 6 : 3))) { altDone(0); return fin({noAsian: !ahAt, href: r.href, nocontent: r.nocontent, heads: r.heads, keys: ((r.data || {}).markets || []).map(m => m.key), un: r.unavailable}); }
     if (r.unavailable && age >= 2.5) {      // Bet365 zápas neponúka -> server tip s týmto zápasom nepošle
+      // V oklieštenom režime to neplatí (ten istý zápas je o pár minút dostupný): serveru nič nehlásiť, skúsiť čoskoro znova.
+      if (d.degraded && d.degraded()) return {status: 'skip', soft: true, reason: 'zápas nedostupný v oklieštenom obsahu Bet365', t};
       await d.upload({url: lastHref, captured_at: now, data: {schema: 'bet365-unavailable-v1', event_id: id}});
       return {status: 'skip', gone: true, reason: 'stránka zápasu nie je k dispozícii', t};
     }
     const data = r.data;
+    if (d.note && data && data.event_id === id && stage === 'main') d.note(r);
     if (data && data.event_id === id) {
       if (r.clicked) { asked = true; askedAt = now; }      // až keď sa nadpis alternatívnych čiar naozaj rozbalil (hneď po prepnutí záložky ešte nie je)
       // Nadpis má zameranie -> jeden Enter (len rozbalenie trhu; nikdy kurz, tiket ani účet).
@@ -354,31 +665,42 @@ export async function runLane(d) {
     }
     if (d.gcEvery > 0 && visits % d.gcEvery === 0 && d.tab.gc) { try { await d.tab.gc(); } catch (_) {} }
   };
-  const set = (reason, job) => { st.lanes[d.name] = {reason, target: job ? (job.kind === 'list' ? {event_id: job.target, home: 'Zoznam ' + job.target, away: ''}
+  // Stránka (zoznam, katalóg líg) má cieľ ako text („J1“, „E123“, „catalog“), zápas ako objekt s číslom zápasu.
+  const page = job => typeof job.target === 'string';
+  const set = (reason, job) => { st.lanes[d.name] = {reason, target: job ? (page(job) ? {event_id: job.target, home: (job.kind === 'catalog' ? 'Katalóg líg' : 'Zoznam ' + job.target), away: ''}
     : {event_id: job.target.event_id, home: job.target.home || '', away: job.target.away || ''}) : null, phase: job?.phase || ''}; };
+  const P0 = d.planner;
   while (!d.stopped()) {
     if (d.tab.closed) return 'closed';
     if (d.paused && d.paused()) { set('Pozastavené – prihlás sa na Bet365 v tomto okne'); await d.sleep(1000); continue; }
-    if (!freshPlan(d.plan(), d.now())) { set('Čakám na čerstvý plán servera'); await d.sleep(1000); continue; }
+    // Nezávislý režim plán servera nepotrebuje (zo servera berie len overenia tipov, keď je plán čerstvý).
+    if (!d.standalone && !freshPlan(d.plan(), d.now())) { set('Čakám na čerstvý plán servera'); await d.sleep(1000); continue; }
     const job = d.planner.next(d.name);
     if (!job) { set('Čakám na ďalšie kolo'); await d.sleep(500); continue; }
     // Pokojné tempo: medzi dvoma otvoreniami stránky v jednej karte najmenej minGap s (overenie tipu nečaká).
     const wait = job.kind === 'verify' ? 0 : lastNav + d.minGap - d.now();
     if (wait > 0) await d.sleep(wait * 1000);
     let res; const cur = job;
-    set('Načítavam ' + (cur.kind === 'list' ? 'zoznam' : cur.kind === 'verify' ? 'overenie tipu' : 'detail'), cur);
+    set('Načítavam ' + (cur.kind === 'list' ? 'zoznam' : cur.kind === 'catalog' ? 'katalóg líg' : cur.kind === 'verify' ? 'overenie tipu' : 'detail'), cur);
     lastNav = d.now();
     try {
       res = await visit(cur, {tab: d.tab, domSrc: d.domSrc(), now: d.now, sleep: d.sleep, upload: d.upload, period: d.planner.period(),
-        preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t), altAh: d.altAh, altStat: d.altStat});
+        preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t), altAh: d.altAh, altStat: d.altStat,
+        onList: P0.observeList ? (id, list, mem) => P0.observeList(id, list, mem) : null, onCatalog: P0.setCatalog ? (rows, sport) => P0.setCatalog(rows, sport) : null,
+        merge: P0.mergeList ? (j, market, list, at) => P0.mergeList(j, market, list, at) : null,
+        note: P0.note ? r => P0.note(r) : null, degraded: P0.degraded ? () => P0.degraded() : null});
     } catch (e) { res = {status: d.tab.closed ? 'closed' : 'fail', reason: 'chyba karty'}; }
-    if (job.kind !== 'list') {
+    const deg = !!(P0.degraded && P0.degraded());
+    if (deg && res && typeof res === 'object') res.deg = true;       // do záznamu: návšteva prebehla v oklieštenom režime
+    if (!page(job)) {
       const P = d.planner, id = job.target.event_id;
       if (res.gone) P.miss(P.gone, id);
-      else if (res.status === 'done') { P.found(P.gone, id); if (res.noAsian) P.miss(P.noAsian, id); else if (res.t && res.t.ah != null) P.found(P.noAsian, id); }
+      else if (res.soft) P.defer(id, 300);
+      // „bez ázijských stávok“ sa zapamätá len z plného obsahu (v oklieštenom ázijské stávky chýbajú pri všetkých zápasoch)
+      else if (res.status === 'done') { P.found(P.gone, id); if (res.noAsian) { if (!deg) P.miss(P.noAsian, id); } else if (res.t && res.t.ah != null) P.found(P.noAsian, id); }
     }
-    d.planner.finish(job, res.status);
-    try { d.log && d.log({lane: d.name, kind: job.kind, id: job.kind === 'list' ? job.target : job.target.event_id, sport: job.target.sport,
+    d.planner.finish(job, res.status, res);
+    try { d.log && d.log({lane: d.name, kind: job.kind, id: page(job) ? job.target : job.target.event_id, sport: job.target.sport,
       home: job.target.home, start: job.target.start, phase: cur.phase, ...res}); } catch (_) {}
     if (res.status === 'blocked') { d.stopAll('Stránka žiada overenie alebo blokuje prístup; skontroluj okno Bet365'); return 'blocked'; }
     if (res.status === 'closed') return 'closed';
@@ -389,7 +711,7 @@ export async function runLane(d) {
       if (job.kind === 'list') st.lists_done++; else if (job.kind === 'verify') st.verifies++;
       continue;
     }
-    st.skipped++; st.lastSkip = (res.reason || '') + (job.kind === 'list' ? ' (' + job.target + ')' : ' (' + (job.target.home || job.target.event_id) + ')');
+    st.skipped++; st.lastSkip = (res.reason || '') + (page(job) ? ' (' + job.target + ')' : ' (' + (job.target.home || job.target.event_id) + ')');
     if (res.status === 'skip') { fails = 0; continue; }
     // Stránka sa nenačítala: 3× po sebe -> pauza 5 min; ani po 6 pauzách -> koniec tejto karty (žiadne nekonečné skúšanie).
     if (++fails >= 3) {
