@@ -14,6 +14,9 @@ class Guide(unittest.TestCase):
         self.assertLess(len(t), 4096)
         self.assertIn('href="https://claude.ai/artifact/X"', t)
         self.assertIn("Revolut", t)
+        self.assertIn("zisk nad 15 %", t)
+        self.assertIn("100, 200, 250, 300, 500 €", t)
+        self.assertIn("cashout", t)
         self.assertNotIn("href", guide.text(""))
 
     def test_publish_then_edit(self):
