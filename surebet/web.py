@@ -869,6 +869,18 @@ def create_app() -> Flask:
         out = guide.publish()
         return jsonify(ok=out.startswith("Návod"), output=out)
 
+    @app.get("/api/message-exists")
+    def message_exists():
+        """Existuje správa bota v kanáli s tipmi? ?mid=340"""
+        from . import config as cfg, guide
+        env = envfile.read()
+        cfg.TELEGRAM_TOKEN = env.get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
+        cfg.TELEGRAM_CHAT_ID = env.get("TELEGRAM_CHAT_ID") or cfg.TELEGRAM_CHAT_ID
+        mid = request.args.get("mid", type=int)
+        if not mid:
+            return jsonify(error="mid?"), 400
+        return jsonify(output=guide.message_exists(mid))
+
     @app.get("/api/guide-check")
     def guide_check():
         """Je pripnutá správa v kanáli aktuálny návod?"""

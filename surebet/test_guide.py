@@ -66,6 +66,13 @@ class Guide(unittest.TestCase):
                 patch.object(config, "TELEGRAM_CHAT_ID", "-100"):
             self.assertTrue(guide.check().startswith("✅"))
 
+    def test_message_exists(self):
+        for desc, want in (("Bad Request: message is not modified", "EXISTUJE"),
+                           ("Bad Request: message to edit not found", "zmazaná")):
+            with patch.object(guide, "_api", lambda m, **kw: {"ok": False, "description": desc}), \
+                    patch.object(config, "TELEGRAM_CHAT_ID", "-100"):
+                self.assertIn(want, guide.message_exists(340))
+
     def test_pin_refused(self):
         def api(method, **kw):
             return {"ok": method != "pinChatMessage", "result": {"message_id": 5}, "description": "not enough rights"}

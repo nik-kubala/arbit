@@ -149,3 +149,17 @@ def check(chat_id: str | None = None) -> str:
 
 if __name__ == "__main__":
     print(publish())
+
+
+
+def message_exists(mid: int, chat_id: str | None = None) -> str:
+    """Je správa bota v kanáli ešte tam? Pokus o „prázdnu“ zmenu tlačidiel (nič viditeľné sa nezmení):
+    „not modified“ = existuje, „not found“ = zmazaná."""
+    chat = chat_id or config.TELEGRAM_CHAT_ID
+    r = _api("editMessageReplyMarkup", chat_id=chat, message_id=int(mid), reply_markup={"inline_keyboard": []})
+    d = str(r.get("description", "")).lower()
+    if r.get("ok") or "not modified" in d:
+        return f"Správa {mid} v kanáli EXISTUJE."
+    if "not found" in d or "message_id_invalid" in d:
+        return f"Správa {mid} v kanáli neexistuje (zmazaná)."
+    return f"Nevedel som zistiť: {r.get('description', r)}"
