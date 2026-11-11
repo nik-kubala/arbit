@@ -8,8 +8,9 @@ import {fileURLToPath} from 'node:url';
 import {listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
 import {Planner, runLane} from './core.mjs';
 import {NikeCollector, NIKE_HOME} from './nike.mjs';
+import {TipsportCollector, TIPSPORT_HOME} from './tipsport.mjs';
 
-const VERSION = 'cdp-1.1.0';
+const VERSION = 'cdp-1.2.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const now = () => Date.now() / 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -169,9 +170,43 @@ async function nikeLoop() {
   }
 }
 
+// --- Tipsport: neprihlásená karta na tipsport.sk, jedna požiadavka naraz, najviac 1/s (tipsport.mjs).
+const tipsport = {collector: null, connected: false};
+let verify = {};
+async function loadVerify() {
+  try { const r = await api('/api/ingest-verify'); if (r.ok) verify = await r.json(); } catch (_) {}
+}
+async function tipsportLoop() {
+  const stateFile = path.join(HERE, 'tipsport-state.json');
+  const d = {now, sleep, upload, plan: () => plan, verify: () => verify, say, cfg: cfg.raw,
+    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
+    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  setInterval(loadVerify, 2000);
+  for (;;) {
+    let tab = null;
+    try {
+      await version(cfg.base);
+      tab = await ownTab('tipsport');
+      await tab.navigate(TIPSPORT_HOME);
+      await sleep(8000);
+      const col = new TipsportCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
+      tipsport.collector = col; tipsport.connected = true;
+      say('Tipsport: karta pripravená, zber beží (najviac ' + col.rate.toFixed(2) + ' požiadavky/s, zoznam športu každých ' + col.listSec + ' s).');
+      const why = await col.run(() => tab.closed);
+      say(why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
+    } catch (e) {
+      if (tipsport.connected) say('Tipsport: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+    }
+    tipsport.connected = false;
+    try { tab && tab.s.close(); } catch (_) {}
+    await sleep(5000);
+  }
+}
+
+
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs', 'tipsport.mjs'].map(f => path.join(HERE, f));
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
 // Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
@@ -185,11 +220,14 @@ async function main() {
   const planner = new Planner(() => plan, now);
   say('Automat', VERSION, '· zbiera:', cfg.sites.join(', '), '· server', cfg.server, '· Chrome', cfg.base);
   if (cfg.sites.includes('nike')) nikeLoop();
+  if (cfg.sites.includes('tipsport')) tipsportLoop();
   setInterval(loadPlan, 1000); loadPlan();
   setInterval(flush, 250);
   if (b365) setInterval(() => heartbeat(planner), 9000);      // hlásenie „cdp“ uspí Bet365 automat v rozšírení – len keď Bet365 naozaj čítame
   setInterval(() => {
-    const l = stats.lanes, c = nike.collector;
+    const l = stats.lanes, c = nike.collector, tc = tipsport.collector;
+    if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.stat.lists}, detaily ${tc.stat.details}, overenia ${tc.stat.verifies}) · zápasov v zoznamoch ${tc.events} · chyby ${tc.stat.fail + tc.stat.timeout}` +
+      ` · tempo ${tc.rate.toFixed(2)}/s` + (tc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((tc.blockedUntil - now()) / 60) + ' min' : ''));
     if (c) say(`Niké: požiadaviek ${c.stat.ok} (zoznamy ${c.stat.lists}, detaily ${c.stat.details}) · zápasov v zoznamoch ${c.stat.events} · chyby ${c.stat.fail + c.stat.timeout}` +
       ` · tempo ${c.rate.toFixed(1)}/s` + (c.blocked() ? ' · ⛔ blokované ešte ' + Math.round((c.blockedUntil - now()) / 60) + ' min' : ''));
     if (b365) say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +

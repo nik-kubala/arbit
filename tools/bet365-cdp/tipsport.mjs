@@ -1,0 +1,154 @@
+// Samostatný zberač Tipsportu (prematch) – verejná ponuka tipsport.sk, NEPRIHLÁSENÁ karta v okne automatu.
+// Každú požiadavku vykoná otvorená stránka tipsport.sk (fetch v jej kontexte), plánuje ich tento program.
+// Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz a najviac 1 za sekundu
+// (10. 11. 2026: pri 2/s Tipsport blokoval), pri 403/429 zber na 30 min STOJÍ a tempo klesne na 75 %.
+// Viac kariet tu nepomáha – nejde o stránky, ale o požiadavky na dáta, a strop je tempo.
+//   zoznam športu: POST /rest/offer/v2/offer?limit=1000 -> všetky zápasy športu s 1 / 10 / 0 / 02 / 2 v jednej odpovedi
+//   detail zápasu: GET /rest/offer/v3/matches/ID -> góly, handicap, oba tímy… (len overenie tipu a spárované zápasy)
+export const TIPSPORT_ORIGIN = 'https://www.tipsport.sk';
+export const TIPSPORT_HOME = TIPSPORT_ORIGIN + '/kurzy';
+export const SPORTS = {16: 'futbal', 43: 'tenis', 23: 'hokej', 47: 'volejbal'};
+export const LIST_PATH = '/rest/offer/v2/offer?limit=1000';
+export const listBody = id => ({results: false, highlightAnyTime: false, limit: 1000, order: 'DATESTART', type: 'SUPERSPORT', id: Number(id), matchViewFilters: [], withLive: false});
+export const detailPath = id => `/rest/offer/v3/matches/${encodeURIComponent(id)}?fromResults=false`;
+const KEEP = new Set(['Výsledok zápasu', 'Víťaz zápasu', 'Počet gólov v zápase', 'Počet gólov v 1. polčase', 'Handicap v zápase', 'Každý tím dá v zápase']);
+
+// Orezanie zoznamu: len prvá záložka (Zápas) a polia, ktoré server číta (zhodné s _trim_tipsport_list na serveri).
+export function trimList(d) {
+  if (!d || !Array.isArray(d.offerSuperSports)) return d;
+  return {offerSuperSports: d.offerSuperSports.map(ss => ({id: ss.id, name: ss.name, matchesTotalCount: ss.matchesTotalCount,
+    tabs: [{offerCompetitionAnnuals: ((((ss.tabs || [])[0] || {}).offerCompetitionAnnuals) || []).map(ca => ({name: ca.name, oppHeaders: ca.oppHeaders,
+      matches: (ca.matches || []).map(m => ({id: m.id, url: m.url, dateClosed: m.dateClosed, inLive: m.inLive, participantHome: m.participantHome,
+        participantVisiting: m.participantVisiting,
+        oppRows: [{oppsTab: ((((m.oppRows || [])[0] || {}).oppsTab) || []).map(o => o ? {label: o.label, odd: o.odd, bettingEnabled: o.bettingEnabled} : null)}]}))}))}]}))};
+}
+export function trimDetail(d) {      // zhodné s extension/inject.js
+  if (!d || !d.match) return d;
+  return {match: {id: d.match.id, nameFull: d.match.nameFull, dateClosed: d.match.dateClosed,
+    eventTables: (d.match.eventTables || []).filter(t => KEEP.has((t.name || '').trim()))}};
+}
+export const countMatches = d => ((d && d.offerSuperSports) || []).reduce((n, ss) => n + ((ss.tabs[0] || {}).offerCompetitionAnnuals || []).reduce((k, ca) => k + (ca.matches || []).length, 0), 0);
+
+export const fetchExpression = (path, body) => `(async () => { try {
+  if (!/(^|\\.)tipsport\\.sk$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
+  const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
+  if (!r.ok) return JSON.stringify({s: r.status});
+  const t = await r.text();
+  return t.length > 6e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
+} catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
+
+export class TipsportCollector {
+  // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, verify() -> /api/ingest-verify, say(...), cfg, load(), save(obj)}
+  constructor(d) {
+    this.d = d;
+    const c = d.cfg || {};
+    this.rpsMax = Math.min(1, Math.max(0.2, Number(c.tipsport_rps) || 1));          // pevný strop 1/s
+    this.listSec = Math.max(15, Number(c.tipsport_list_sec) || 30);
+    this.sports = (Array.isArray(c.tipsport_sports) ? c.tipsport_sports : Object.keys(SPORTS)).map(Number).filter(x => SPORTS[x]);
+    const st = (d.load && d.load()) || {};
+    this.cap = Math.min(this.rpsMax, Math.max(0.2, Number(st.cap) || this.rpsMax));
+    this.blockedUntil = Number(st.blockedUntil) || 0;
+    this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map(); this.verified = new Map();
+    this.counts = {};
+    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, verifies: 0};
+    this.wrongHost = 0; this.pageFail = 0;
+  }
+  get rate() { return Math.min(this.cap, this.rpsMax); }
+  blocked() { return this.d.now() < this.blockedUntil; }
+  get events() { return Object.values(this.counts).reduce((a, b) => a + b, 0); }
+  async get(path, body) {       // jedna požiadavka; volá sa len z jednej slučky, takže nikdy nebežia dve naraz
+    if (this.blocked()) return null;
+    const w = 1.05 / this.rate - (this.d.now() - this.last);
+    if (w > 0) await this.d.sleep(w * 1000);
+    let r;
+    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(path, body))); }
+    catch (e) { this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++; return null; }
+    this.last = this.d.now();                 // medzera sa ráta od KONCA požiadavky
+    this.stat.lastStatus = r.s;
+    if (r.s === -2) { this.wrongHost++; return null; }
+    if (r.s === 403 || r.s === 429) {
+      this.blockedUntil = this.d.now() + 30 * 60;
+      this.cap = Math.max(0.2, this.rate * 0.75);
+      this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
+      await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
+      this.d.say && this.d.say('Tipsport: HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(2) + '/s');
+      return null;
+    }
+    if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
+    let data;
+    try { data = JSON.parse(r.t); } catch (_) { this.stat.fail++; return null; }
+    this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
+    return data;
+  }
+  async list(id) {
+    this.listAt.set(id, this.d.now());
+    const body = listBody(id), data = await this.get(LIST_PATH, body);
+    if (!data || !Array.isArray(data.offerSuperSports)) return null;
+    const trimmed = trimList(data);
+    this.counts[id] = countMatches(trimmed); this.stat.lists++;
+    // body = čo sme sa pýtali (šport) – server podľa neho rozlišuje súbory jednotlivých športov
+    await this.d.upload({url: TIPSPORT_ORIGIN + LIST_PATH, body: JSON.stringify({type: body.type, id: body.id}), data: trimmed, captured_at: this.d.now()});
+    return trimmed;
+  }
+  async detail(id) {
+    id = String(id);
+    this.attempt.set(id, this.d.now());
+    const data = await this.get(detailPath(id));
+    if (!data || !data.match) return null;
+    this.lastDetail.set(id, this.d.now()); this.stat.details++;
+    await this.d.upload({url: TIPSPORT_ORIGIN + '/rest/offer/v3/matches/' + id, body: null, data: trimDetail(data), captured_at: this.d.now()});
+    return data;
+  }
+  ids(kind) {
+    const p = this.d.plan() || {};
+    if (kind === 'hot' && !(Number.isFinite(p.at) && this.d.now() - p.at < 60)) return [];
+    const w = p[kind];
+    return Array.isArray(w && w.tipsport) ? [...new Set(w.tipsport.map(String))].filter(x => /^\d+$/.test(x)) : [];
+  }
+  due(id, sec) { const n = this.d.now(); return n - (this.lastDetail.get(id) || 0) >= sec && n - (this.attempt.get(id) || 0) >= 5; }
+  // Čo je teraz najdôležitejšie: 1. overenie tipu pred odoslaním, 2. zoznam športu, 3. zápasy blízko surebetu, 4. ostatné spárované zápasy.
+  next() {
+    const n = this.d.now();
+    const v = (this.d.verify && this.d.verify()) || {};
+    for (const [mid, t] of (Array.isArray(v.tipsport) ? v.tipsport : [])) {
+      const id = String(mid);
+      if (/^\d+$/.test(id) && this.verified.get(id) !== t) { this.verified.set(id, t); return ['verify', id]; }
+    }
+    let best = null;
+    for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
+    if (best) return ['list', best[0]];
+    for (const id of this.ids('hot')) if (this.due(id, 15)) return ['detail', id];
+    const goal = i => i < 60 ? 90 : 300;
+    const todo = this.ids('wanted').map((id, i) => [id, (n - (this.lastDetail.get(id) || 0)) / goal(i), i]).filter(([id, , i]) => this.due(id, goal(i)))
+      .sort((a, b) => b[1] - a[1] || a[2] - b[2]);
+    return todo.length ? ['detail', todo[0][0]] : null;
+  }
+  async step() {
+    const job = this.next();
+    if (!job) return false;
+    try {
+      if (job[0] === 'list') await this.list(job[1]);
+      else { const ok = await this.detail(job[1]); if (job[0] === 'verify' && ok) this.stat.verifies++; }
+    } catch (e) { this.stat.err = String(e && e.message || e).slice(0, 80); }
+    this.stat.rounds++;
+    for (const m of [this.lastDetail, this.attempt, this.verified]) while (m.size > 5000) m.delete(m.keys().next().value);
+    return true;
+  }
+  state() {
+    const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
+    return {site: 'tipsport', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
+      blocked_for: this.blocked() ? Math.round(this.blockedUntil - n) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
+      rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
+      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
+  }
+  async run(stopped) {
+    let stateAt = 0;
+    for (;;) {
+      if (stopped()) return 'stopped';
+      if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
+      const n = this.d.now();
+      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+      if (this.blocked() || !(await this.step())) await this.d.sleep(500);
+    }
+  }
+}

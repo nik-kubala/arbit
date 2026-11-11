@@ -63,7 +63,7 @@ let prog, out = '';
 const cleanup = () => { try { prog?.kill(); } catch (_) {} try { browser.kill(); } catch (_) {} site.close(); api.close(); try { fs.rmSync(tmp, {recursive: true, force: true, maxRetries: 5, retryDelay: 300}); } catch (_) {} };
 try {
   for (let i = 0; i < 50; i++) { try { if ((await fetch('http://127.0.0.1:' + cdpPort + '/json/version')).ok) break; } catch (_) {} await new Promise(r => setTimeout(r, 200)); }
-  prog = spawn(process.execPath, [path.join(HERE, 'main.mjs')], {env: {...process.env, SUREBET_SERVER: 'http://127.0.0.1:' + apiPort, SUREBET_TOKEN: 'tajny-test',
+  prog = spawn(process.execPath, [path.join(HERE, 'main.mjs')], {env: {...process.env, SUREBET_SERVER: 'http://127.0.0.1:' + apiPort, SUREBET_TOKEN: 'tajny-test', SUREBET_SITES: 'bet365',
     SUREBET_CDP_PORT: String(cdpPort), SUREBET_STATE: tmp + '/state.json'}});
   prog.stdout.on('data', d => { out += d; }); prog.stderr.on('data', d => { out += d; });
   const t0 = Date.now(), has = f => got.items.some(f);

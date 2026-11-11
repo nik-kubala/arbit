@@ -452,3 +452,39 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   **Vrátiť na 3 až keď používateľ povie.** Dôvod: PulseScore je od 06:45 na pláne BASIC (zadarmo, 500 požiadaviek/mesiac) – skončilo skúšobné
   obdobie; z PulseScore nechodí nič (Bet365, Tipsport, Chance, Betfair, Pinnacle, Stake). Používateľ: „ideme pracovať na našich scraperoch“.
   S novými skúšobnými účtami PulseScore nepomáhať (obchádzanie ich podmienok). Oprava `fix/pulsescore-pauza-nabeh` NEnasadená (príčinou bol plán, nie nábeh).
+
+- **11. 11. 2026 12:00: ZBERAČ NIKÉ v automate (`tools/bet365-cdp/nike.mjs`, automat cdp-1.1.0) – naživo na Macu funguje, `main` = 86da6da nasadené.**
+  Používateľ: „scraper na Niké taký ako na 365, pôjde na Windows počítač, ktorý beží 24/7“. Program otvorí kartu nike.sk a každú požiadavku
+  vykoná stránka (`fetch` cez `Runtime.evaluate` + awaitPromise) – tie isté adresy a to isté orezanie ako `inject.js`, odosiela na `/api/ingest`
+  v rovnakom tvare (server bez zmeny; stav pre panel `/__surebet_state` s tab=„automat“, blok `/__surebet_blocked`). Plánuje Node (žiadne brzdené
+  časovače karty). `config.json`: `sites` (["bet365","nike"], predvolene oboje; hlásenie „cdp“ sa posiela len pri bet365), `nike_rps` (5, strop 10),
+  `nike_round_sec` (10), `nike_hours` (32). Po 403/429: 30 min stop + strop ×0,75, uložené v `nike-state.json`. Viac kariet pri Niké NEpomáha
+  (sú to požiadavky na dáta, nie stránky) – rýchlosť = tempo a interval zoznamov. Meranie 11:57 (Mac, 5/s, 10 s): ~2,6 požiadavky/s, 749 zápasov,
+  0 chýb. Testy `node tools/bet365-cdp/test-nike.mjs`. Na Macu je skúšobne `sites: ["nike"]` (Bet365 automat tam stojí).
+  Server: `wanted.json` už nevyžaduje Tipsport/Bet365 pri zápase (stačia 2 stávkovky) – bez PulseScore by Niké/Fortuna/DOXX nesťahovali detaily.
+  Spúšťače otvárajú Bet365 ako úvodnú stránku len keď je v `sites`. Nápad na neskôr: Niké posiela zmeny kurzov cez WebSocket (rozšírenie rámce
+  už ukladá cez `save_ws`) – čítať zmeny hneď namiesto opakovaného pýtania.
+
+- **11. 11. 2026 12:15: prieskum WebSocketu Niké (používateľ: „toto urob“) – pre PREMATCH nepoužiteľné, nerobiť.** `wss://push.nike.sk/ws/push`:
+  rámce `["id","seq","","S","<kanál>"]` = prihlásenie, `ACK`, `["","P",seq,"<kanál>","<base64 CBOR>"]` = zmena (jsondiffpatch, napr.
+  `{d:{id, diff:{selections:{"0":{odds:[1, 6.25]}}}}}`), `H` = tlkot; počiatočný stav `https://push.nike.sk/snapshot?format=v2&path=<kanál>`.
+  Stránka zoznamu (`/tipovanie/futbal`) aj úvodná sa prihlásia LEN na `/n1/status/` a `/lw-budget/SK/` – kurzy v zozname si web sám obnovuje
+  opakovaným `boxes/search/portal` (~50 s). Kanál s kurzami `/n1/hybrid/overview/<číslo>/` bol vidieť len v karte používateľa (jeden kanál,
+  35 správ / 15 min, zrejme live zápas). Odoberať stovky kanálov vlastnými rámcami by bolo nad rámec toho, čo robí web (riziko bloku) – ostáva API.
+
+- **11. 11. 2026 12:12: Niké na Macu zrýchlené na žiadosť používateľa** – v `config.json` na Macu `nike_rps=10`, `nike_round_sec=5` (predvolené v kóde ostáva 5 / 10).
+  Meranie: ~7,6 požiadavky/s (627 za 82 s; zoznamy 221, detaily 406), 0 chýb, žiadny blok; pri 5/s a 10 s to bolo ~4,2/s. Na Macu zbiera Niké súčasne
+  aj rozšírenie. Bet365 automat teraz vylepšuje INÝ Claude (používateľ 12:10) – `core.mjs` a `bet365-dom.js` nemeniť, balík pre Windows s Bet365 zatiaľ nerobiť.
+
+- **11. 11. 2026 12:40: ZBERAČ TIPSPORTU v automate (`tools/bet365-cdp/tipsport.mjs`, automat cdp-1.2.0, vetva `feature/bet365-cdp`) – na Macu beží, server časť NEnasadená (čaká na „daj do main a nasaď“).**
+  Používateľ: „čo ďalej chceme je Tipsport“, „už tam nepodávam tikety“. Neprihlásená karta tipsport.sk v okne automatu, požiadavky vykoná stránka.
+  `POST /rest/offer/v2/offer?limit=1000` s telom `{type:"SUPERSPORT", id:<šport>, …}` vráti CELÝ šport v jednej odpovedi (futbal 16, tenis 43, hokej 23,
+  volejbal 47; spolu ~1 215 zápasov) – len prvá záložka „Zápas“ (stĺpce 1 / 10 / 0 / 02 / 2); ostatné záložky (góly, handicap…) prídu prázdne a tvar filtra
+  sa nepodarilo zistiť -> ďalšie trhy len z detailu `GET /rest/offer/v3/matches/ID`. **Pevný strop 1 požiadavka/s, vždy len jedna naraz** (10. 11. pri 2/s blok),
+  viac kariet nepomáha a nepridávať. Poradie: overenie tipu (`/api/ingest-verify`) -> zoznam športu (každých `tipsport_list_sec` 30 s) -> horúce (15 s) ->
+  hľadané (prvých 60 po 90 s, ostatné 300 s). 403/429: 30 min stop, tempo ×0,75 (`tipsport-state.json`). `config.json`: `sites` + "tipsport" (predvolene NIE je).
+  Server: `URL_RULES` prijme aj `v2/offer` (telo požiadavky = šport -> vlastný súbor), `parse_tipsport` -> zápasy so stávkovkou **TipsportCZ** (origin chrome,
+  ref = ID zápasu, odkaz tipsport.sk) – existujúce overenie/overlay/near fungujú bez zmeny; `_tipsport_prefer_web` (zápas z webu nepoužije Tipsport z PulseScore),
+  `wanted.tipsport`/`hot.tipsport` (spárované zápasy), `TIPSPORT_WEB_FEED=1` (návrat 0). Testy: `node tools/bet365-cdp/test-tipsport.mjs`,
+  `python -m unittest surebet.test_tipsport_web`. Unittesty spúšťať po moduloch (`discover` padá na importoch). Dočasný prieskum `probe()` z main.mjs odstránený.
+  Pozn.: podmienky Tipsportu strojový zber zakazujú (`TIPSPORT_COVERAGE_ARCHITECTURE_PLAN.md`) – používateľ riziko pozná; žiadne obchádzanie blokov.

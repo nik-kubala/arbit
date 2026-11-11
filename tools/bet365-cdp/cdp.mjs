@@ -37,7 +37,9 @@ export async function newWindowTab(base) {
 }
 
 export class Session {
-  constructor(wsUrl) { this.wsUrl = wsUrl; this.id = 0; this.wait = new Map(); this.closed = true; }
+  constructor(wsUrl) { this.wsUrl = wsUrl; this.id = 0; this.wait = new Map(); this.closed = true; this.handlers = new Map(); }
+  // Udalosti CDP (napr. Network.webSocketFrameReceived) – len čítanie toho, čo stránka sama dostáva.
+  on(method, fn) { this.handlers.set(method, fn); }
   open(timeout = 10000) {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl);
@@ -51,6 +53,7 @@ export class Session {
       });
       ws.addEventListener('message', ev => {
         let m; try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); } catch (_) { return; }
+        if (m.method) { const h = this.handlers.get(m.method); if (h) { try { h(m.params || {}); } catch (_) {} } return; }
         const w = m.id && this.wait.get(m.id);
         if (!w) return;
         this.wait.delete(m.id); clearTimeout(w.timer);
