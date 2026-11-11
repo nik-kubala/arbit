@@ -70,6 +70,15 @@ class AlertsPrivate(unittest.TestCase):
                 patch("surebet.notifier.TelegramNotifier", N):
             self.assertEqual(alerts.deliver_report("x"), {"111": True, "222": False})
 
+    def test_status_report(self):
+        with patch.object(ext, "status", return_value={"fortuna": {"last": 990.0}, "nike": {"last": 100.0},
+                                                       "doxxbet": {"last": 900.0, "blocked": {"at": 940.0, "status": 403}}}):
+            r = alerts.status_report(now=1000.0)
+        self.assertIn("✅ Fortuna: posledné dáta pred 10 s", r)
+        self.assertIn("❌ Niké: posledné dáta pred 15 min", r)
+        self.assertIn("⛔ DOXXbet: blokuje (HTTP 403)", r)
+        self.assertIn("⚪ Tipsport: zatiaľ žiadne dáta", r)
+
     def test_id_command(self):
         calls = []
         with patch.object(telegram_calc, "_api", lambda token, method, **kw: calls.append((method, kw))):

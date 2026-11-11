@@ -865,8 +865,7 @@ def create_app() -> Flask:
         if not ids:
             return jsonify(ok=False, output="ALERT_CHAT_IDS nie je nastavené.")
         cfg.ALERT_CHAT_IDS, cfg.TELEGRAM_TOKEN = ids, envfile.read().get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
-        res = alerts.deliver_report("🧪 <b>Skúška upozornení zberačov</b>\nTakto ti prídu hlásenia, keď zberač prestane "
-                                    "posielať dáta, stávkovka ho zablokuje alebo sa znova rozbehne. Do kanála s tipmi nejdú.")
+        res = alerts.deliver_report(alerts.status_report())
         return jsonify(ok=all(res.values()), output=" · ".join(f"{k}: {'odoslané' if v else 'NEodoslané'}" for k, v in res.items()))
 
     @app.post("/api/telegram-test-tip")

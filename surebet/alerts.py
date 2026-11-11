@@ -111,3 +111,25 @@ def deliver_report(msg: str) -> dict:
         except Exception:  # noqa: BLE001
             out[n.chat_id] = False
     return out
+
+
+def status_report(now: float | None = None) -> str:
+    """Aktuálny stav všetkých zberačov ako správa (skúška upozornení z panela)."""
+    from .providers import extension as ext
+    now = now or time.time()
+    st = ext.status()
+    lines = ["📡 <b>Stav zberačov</b> (skúška upozornení – chodí len vám súkromne)"]
+    for book, name in NAMES.items():
+        s = st.get(book) or {}
+        last = float(s.get("last") or 0)
+        b = s.get("blocked") or {}
+        if b:
+            lines.append(f"⛔ {name}: blokuje (HTTP {b.get('status') or '?'}), pred {(now - b.get('at', now)) / 60:.0f} min")
+        elif not last:
+            lines.append(f"⚪ {name}: zatiaľ žiadne dáta")
+        else:
+            age = now - last
+            icon = "✅" if age < 120 else ("⚠️" if age < 600 else "❌")
+            when = f"{age:.0f} s" if age < 120 else (f"{age / 60:.0f} min" if age < 7200 else f"{age / 3600:.1f} h")
+            lines.append(f"{icon} {name}: posledné dáta pred {when}")
+    return "\n".join(lines)
