@@ -1999,6 +1999,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         del first_seen[k]
     for sb in surebets:
         first_seen.setdefault(sb.key, now)
+    if not live and feed is not None:          # 11. 11.: denný prehľad do verejného uvítacieho kanála
+        try:
+            from . import info_channel
+            info_channel.maybe_daily()
+        except Exception:  # noqa: BLE001
+            log.exception("Denný prehľad do uvítacieho kanála zlyhal")
     if not live:                               # upozornenie, keď zberač nepošle dáta / stávkovka blokuje
         try:
             from . import alerts
