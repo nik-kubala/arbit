@@ -1,5 +1,5 @@
 @echo off
-rem Zberace kurzov (Nike, Fortuna, Tipsport, DOXXbet) v samostatnom okne Chrome (Windows). Dvojklik spusti, zatvorenie tohto okna zastavi.
+rem Zberace kurzov (Nike, Fortuna, Tipsport, DOXXbet, Tipos) v samostatnom okne Chrome (Windows). Dvojklik spusti, zatvorenie tohto okna zastavi.
 rem Bet365 tento balik NEZBIERA (ma vlastny program); ak uz bezi jeho okno Chrome, zberace sa pripoja k nemu a otvoria si vlastne karty.
 setlocal
 title Surebet zberace
@@ -21,7 +21,7 @@ echo Token najdes v paneli: Zdravie - Chrome rozsirenie - nastavenie - Token. Je
 set "SB_T="
 set /p "SB_T=Vloz token a stlac Enter: "
 if "%SB_T%"=="" goto notoken
-node -e "require('fs').writeFileSync('config.json',JSON.stringify({server:process.env.SB_S.trim(),token:process.env.SB_T.trim(),sites:['nike','fortuna','tipsport','doxxbet'],nike_rps:10,nike_round_sec:5,doxx_rps:1.5},null,1))"
+node -e "require('fs').writeFileSync('config.json',JSON.stringify({server:process.env.SB_S.trim(),token:process.env.SB_T.trim(),sites:['nike','fortuna','tipsport','doxxbet','tipos'],nike_rps:10,nike_round_sec:5,doxx_rps:1.5,tipos_rps:10,tipos_list_sec:5},null,1))"
 if errorlevel 1 goto fail
 set "SB_T="
 cls
