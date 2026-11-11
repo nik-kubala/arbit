@@ -464,3 +464,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Server: `wanted.json` už nevyžaduje Tipsport/Bet365 pri zápase (stačia 2 stávkovky) – bez PulseScore by Niké/Fortuna/DOXX nesťahovali detaily.
   Spúšťače otvárajú Bet365 ako úvodnú stránku len keď je v `sites`. Nápad na neskôr: Niké posiela zmeny kurzov cez WebSocket (rozšírenie rámce
   už ukladá cez `save_ws`) – čítať zmeny hneď namiesto opakovaného pýtania.
+
+- **11. 11. 2026 12:15: prieskum WebSocketu Niké (používateľ: „toto urob“) – pre PREMATCH nepoužiteľné, nerobiť.** `wss://push.nike.sk/ws/push`:
+  rámce `["id","seq","","S","<kanál>"]` = prihlásenie, `ACK`, `["","P",seq,"<kanál>","<base64 CBOR>"]` = zmena (jsondiffpatch, napr.
+  `{d:{id, diff:{selections:{"0":{odds:[1, 6.25]}}}}}`), `H` = tlkot; počiatočný stav `https://push.nike.sk/snapshot?format=v2&path=<kanál>`.
+  Stránka zoznamu (`/tipovanie/futbal`) aj úvodná sa prihlásia LEN na `/n1/status/` a `/lw-budget/SK/` – kurzy v zozname si web sám obnovuje
+  opakovaným `boxes/search/portal` (~50 s). Kanál s kurzami `/n1/hybrid/overview/<číslo>/` bol vidieť len v karte používateľa (jeden kanál,
+  35 správ / 15 min, zrejme live zápas). Odoberať stovky kanálov vlastnými rámcami by bolo nad rámec toho, čo robí web (riziko bloku) – ostáva API.
