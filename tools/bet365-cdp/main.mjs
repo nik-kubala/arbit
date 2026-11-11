@@ -305,6 +305,7 @@ async function tiposLoop() {
       say(why === 'page' ? 'Tipos: stránka neodpovedá alebo jej relácia vypršala – otváram ju znova.' : 'Tipos: karta bola zatvorená – otvorím novú.');
     } catch (e) {
       if (tipos.connected) say('Tipos: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+      else if (!tipos.told) { tipos.told = true; say('Tipos: kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
     }
     tipos.connected = false;
     try { tab && tab.s.close(); } catch (_) {}
