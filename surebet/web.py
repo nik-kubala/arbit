@@ -106,6 +106,7 @@ SETTINGS = {
     "BET365_DETAIL_INTERVAL_SEC": ("Bet365 over/under + handicap – pauza medzi kolami líg (s)", "number"),
     "BET365_DETAIL_HOT_HOURS": ("Bet365 detail – ligy so zápasom do X hodín sťahovať každé kolo", "number"),
     "BET365_DETAIL_WARM_SEC": ("Bet365 detail – ostatné ligy (zápasy neskôr) raz za X s", "number"),
+    "GUIDE_URL": ("Odkaz na celý návod v pripnutej správe kanála (verejne zdieľaný dokument)", "text"),
     "ALERT_CHAT_IDS": ("Upozornenia zberačov len súkromne týmto Telegram ID (čiarkou, napr. 123,456) – svoje ID zistíš: napíš botovi súkromne /id", "text"),
     "ALERT_STALE_MIN": ("Upozornenie do Telegramu, keď zberač X minút nepošle dáta alebo ho stávkovka zablokuje (0 = vypnuté)", "number"),
     "PULSESCORE_OFF": ("PulseScore vypnutý: 1 = vôbec sa nepýtať (len vlastné zberače), 0 = zapnutý", "number"),
@@ -856,6 +857,17 @@ def create_app() -> Flask:
                 out.append(f"{name}: {e}")
             all_ok = all_ok and ok
         return jsonify(ok=all_ok, output=" · ".join(out))
+
+    @app.post("/api/guide-pin")
+    def guide_pin():
+        """Pošle návod do kanála s tipmi a pripne ho (opakovane: len prepíše tú istú správu)."""
+        from . import config as cfg, guide
+        env = envfile.read()
+        cfg.TELEGRAM_TOKEN = env.get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
+        cfg.TELEGRAM_CHAT_ID = env.get("TELEGRAM_CHAT_ID") or cfg.TELEGRAM_CHAT_ID
+        cfg.GUIDE_URL = env.get("GUIDE_URL") or cfg.GUIDE_URL
+        out = guide.publish()
+        return jsonify(ok=out.startswith("Návod"), output=out)
 
     @app.post("/api/alert-test")
     def alert_test():
