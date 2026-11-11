@@ -510,3 +510,14 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   V main.mjs spoločná `siteLoop` pre Fortunu a DOXXbet. Test `node tools/bet365-cdp/test-doxx.mjs`.
   Backtest surebetov: server zapisuje históriu len pri odoslaní do Telegramu (stíšený) -> od 13:01 beží záznam v karte panelu (worker, `window.__recDump()`):
   za 30 min 6 surebetov, 3 nad 3 %. Trvalý záznam na serveri zatiaľ nie je (návrh, čaká na pokyn).
+
+- **11. 11. 2026 14:55: DOXXbet – prieskum rýchlejších ciest (používateľ: „skúsme, ale ak to nebude lepšie, nepridávaj“) – NEPRIDANÉ, nerobiť znova.**
+  (a) Dávková adresa neexistuje: `GetOfferListByEvents {eventsId:"a,b"}`, `GetOfferList` (aj s filtrom šport/región/liga) aj `GetOfferEventMasterChanceType`
+  vracajú LEN hlavný trh (uf:1/uf:186 „Výsledok“: 1, X, 2, 1X, X2, 12). Góly/handicap/oba dajú gól sú len v `GetOfferEventDetail` (151 trhov, ~188 kB, 1 zápas = 1 požiadavka).
+  (b) Živý kanál: ASP.NET Core SignalR `https://offer-signalr-web-svk.doxxbet.sk/signalr/`, stránka volá `invoke("ChangeView", nové, staré)`; pohľady `_LIVE`,
+  `S_<SportID>` (futbal 54), `S_x_R_y_L_z`, `E_<eventID>` (otvorený detail – web má naraz len jeden). Správy `OddsChanged(oddsID, kurz, stav)`, `EventChanged`.
+  Meranie `S_54` 108 s: 271 správ, 96 kurzov, z toho 90 z hlavného trhu (87 live, 3 prematch) -> pohľad športu dáva len 1X2, ktoré už máme zoznamom každých 15 s.
+  Vedľajšie trhy by chceli stovky pohľadov `E_` naraz, čo web nerobí (nad rámec bežného správania, riziko bloku) – rovnaký záver ako pri Niké.
+  Správna stránka ponuky je `/sk/sportove-tipovanie-online/kurzy?date=TD` (`/sk/sportove-tipovanie-online` vracia 404, požiadavky z nej však fungujú).
+  Záloha stavu pred prieskumom: vetva `zaloha/2026-11-11-1445` (= 7ca72d9), Mac `surebet/zaloha-automat-2026-11-11-1445/`. `main` = f211b4f.
+  11. 11. 14:20 Telegram znova zapnutý (`SEND_MIN_PROFIT=3`) na pokyn používateľa; po reštarte scannera prvý sken ~96 s (čaká na mŕtve zdroje PulseScore).
