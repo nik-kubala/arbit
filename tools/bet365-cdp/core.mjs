@@ -130,7 +130,8 @@ export class Planner {
     this.inflight.delete(this.key(job));
     if (status === 'preempted' || status === 'closed') { if (job.kind === 'verify') this.verifyTried.delete(job.target.event_id); return; }
     this.count++;
-    if (job.kind === 'list') this.listVisited.set(job.target, this.now()); else this.visited.set(job.target.event_id, this.now());
+    // Zoznam, ktorý Bet365 neukázal (skončený turnaj, prázdna oblasť), skúsiť znova až o 10 min – nie každé kolo.
+    if (job.kind === 'list') this.listVisited.set(job.target, this.now() + (status === 'skip' || status === 'fail' ? Math.max(0, 600 - this.listSec()) : 0)); else this.visited.set(job.target.event_id, this.now());
     for (const m of [this.visited, this.verifyTried, this.gone, this.noAsian]) while (m.size > 3000) m.delete(m.keys().next().value);
   }
 }
