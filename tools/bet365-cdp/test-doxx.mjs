@@ -34,7 +34,7 @@ assert.ok(fetchExpression(listReq('TD')).includes('doxxbet\\.sk') && fetchExpres
 let w = world(handler);
 w.plan.wanted.doxxbet = ['101', '102'];
 let c = new DoxxCollector(w.d);
-assert.equal(c.site, 'doxxbet'); assert.equal(c.rate, 1.2); assert.equal(c.K, 1); assert.equal(c.roundSec, 30);
+assert.equal(c.site, 'doxxbet'); assert.equal(c.rate, 1.2); assert.equal(c.K, 1); assert.equal(c.roundSec, 15);
 await c.round();
 assert.deepEqual(w.calls.map(x => x.body.date || x.body.eventId), ['TD', 'TM', 101, 102], 'dnes, zajtra, potom hľadané; ďaleký zoznam pri 32 h nie');
 assert.equal(w.maxBusy, 1);
@@ -44,19 +44,20 @@ assert.deepEqual(w.sent[0].body, {sportEvent: -1, sport: -1, region: -1, leaugeC
 assert.deepEqual(w.sent[2].body, {eventId: 101}); assert.equal(w.sent[2].data.EventChanceTypes.length, 1);
 assert.equal(c.stat.events, 2);
 
-// ďalšie kolo hneď nič; po 30 s zoznamy aj hľadané
+// ďalšie kolo hneď nič; po 15 s len zoznamy, po 45 s aj hľadané
 let n = w.calls.length; await c.round(); assert.equal(w.calls.length, n);
-w.t += 31; await c.round(); assert.equal(w.calls.length, n + 4);
+w.t += 16; await c.round(); assert.equal(w.calls.length, n + 2);
+w.t += 31; await c.round(); assert.equal(w.calls.length, n + 6);
 
 // horúce každých 10 s
 w.plan = {at: w.t, wanted: {doxxbet: []}, hot: {doxxbet: ['101']}};
-n = w.calls.length; w.t += 11; await c.hotOnce(); assert.equal(w.calls.length, n + 1);
-w.t += 5; await c.hotOnce(); assert.equal(w.calls.length, n + 1);
+n = w.calls.length; w.t += 13; await c.round(); assert.ok(w.calls.slice(n).some(x => x.body.eventId === 101), 'horúci po 12 s');
+n = w.calls.length; w.t += 5; await c.round(); assert.ok(!w.calls.slice(n).some(x => x.body.eventId === 101), 'po 5 s ešte nie');
 
 // horizont nad 48 h: aj zoznam po zajtrajšku (raz za 5 min)
 w = world(handler, {cfg: {doxx_hours: 72}}); c = new DoxxCollector(w.d);
-await c.round(); assert.equal(w.calls.length, 3); assert.match(String(w.calls[2].body.date), /^\d{4}-\d\d-\d\d$/);
-w.t += 31; await c.round(); assert.equal(w.calls.length, 5);
+await c.round(); assert.equal(w.calls.length, 3); assert.ok(w.calls.some(x => /^\d{4}-\d\d-\d\d$/.test(String(x.body.date))));
+w.t += 16; await c.round(); assert.equal(w.calls.length, 5);
 
 // strop sa nedá zvýšiť; po 403 30 min stop a 0,9/s, najmenej 0,5/s
 assert.equal(new DoxxCollector(world(handler, {cfg: {doxx_rps: 5}}).d).rate, 1.2);
@@ -65,4 +66,28 @@ await c.round();
 assert.ok(c.blocked()); assert.ok(Math.abs(c.cap - 0.9) < 1e-9); assert.equal(w.calls.length, 1);
 assert.ok(w.sent.some(x => x.url === DOXX_ORIGIN + '/__surebet_blocked' && x.data.status === 403));
 assert.equal(new DoxxCollector(world(handler, {state: {cap: 0.1}}).d).rate, 0.5);
+
+// SIMULÁCIA 20 minút: 5 horúcich + 200 hľadaných, odpoveď trvá 0,35 s (zoznam 1,2 s). Meria sa, ako často sa čo obnoví.
+{
+  const sim = world(async (path, body, ww) => { ww.t += path === '/offer/GetOfferList' ? 1.2 : 0.35; return path === '/offer/GetOfferList' ? list : det(body.eventId); });
+  const ids = Array.from({length: 200}, (_, i) => String(1000 + i)), hot = ids.slice(0, 5);
+  const col = new DoxxCollector(sim.d);
+  const t0 = sim.t;
+  sim.plan = {at: sim.t, wanted: {doxxbet: ids}, hot: {doxxbet: hot}};
+  const origNow = sim.d.now; sim.d.plan = () => ({...sim.plan, at: origNow()});
+  await col.run(() => sim.t - t0 >= 1200);
+  const span = sim.t - t0, times = {};
+  for (const x of sim.calls) { const k = x.body.date || String(x.body.eventId); (times[k] = times[k] || []).push(x.t); }
+  const avg = k => times[k] && times[k].length > 1 ? (times[k].at(-1) - times[k][0]) / (times[k].length - 1) : Infinity;
+  const mean = a => a.reduce((x, y) => x + y, 0) / a.length, worst = a => Math.max(...a);
+  const r = {rate: sim.calls.length / span, lists: avg('TD'), hot: mean(hot.map(avg)), hotWorst: worst(hot.map(avg)), top15: mean(ids.slice(5, 15).map(avg)),
+    mid: mean(ids.slice(15, 60).map(avg)), rest: ids.slice(60).filter(k => times[k]).length, maxBusy: sim.maxBusy};
+  console.log('simulácia 20 min:', JSON.stringify(Object.fromEntries(Object.entries(r).map(([k, v]) => [k, +v.toFixed(2)]))));
+  assert.ok(r.rate <= 1.2, 'tempo ≤ 1,2/s'); assert.equal(r.maxBusy, 1);
+  for (let i = 1; i < sim.calls.length; i++) assert.ok(sim.calls[i].t - sim.calls[i - 1].t >= 0.9);
+  assert.ok(r.lists <= 22, 'zoznamy do ~20 s: ' + r.lists);
+  assert.ok(r.hotWorst <= 20, 'horúce do 20 s: ' + r.hotWorst);
+  assert.ok(r.top15 <= 75, 'prvých 15 do ~1 min: ' + r.top15);
+  assert.ok(r.rest >= 130, 'aj ostatné sa obnovujú: ' + r.rest);
+}
 console.log('doxx: všetky testy prešli ✅');

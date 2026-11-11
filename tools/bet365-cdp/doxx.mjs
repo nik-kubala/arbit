@@ -38,31 +38,55 @@ export class DoxxCollector extends NikeCollector {
   get origin() { return DOXX_ORIGIN; }
   get maxRps() { return 1.2; }
   get minCap() { return 0.5; }
-  get hotSec() { return 10; }
-  get nearSec() { return 30; }
+  // Rozdelenie stropu 1,2/s (11. 11. 2026): zoznamy dnes+zajtra každých 15 s (1X2 všetkých zápasov), horúce zápasy (blízko surebetu) každých 12 s,
+  // prvých 15 hľadaných po 45 s, ďalších 45 po 3 min, ostatné po 10 min. Všetko ide jedným radom (next), žiadne súbežné slučky.
+  get hotSec() { return 12; }
+  goal(i) { return i < 15 ? 45 : i < 60 ? 180 : 600; }
   get K() { return 1; }                              // nikdy dve požiadavky naraz
   expr(r) { return fetchExpression(r); }
   full(r) { return DOXX_ORIGIN + JSON.parse(r).p; }
   body(r) { return JSON.parse(r).b; }
   trim(r, data) { return trimDoxx(data); }
   detailPath(id) { return detailReq(id); }
-  opts(c) { return {rps: c.doxx_rps || 1.2, roundSec: c.doxx_round_sec || 30, hours: c.doxx_hours}; }
-  constructor(d) { super(d); this.farAt = 0; this.lock = Promise.resolve(); }
-  get(r) {                                           // zámok: ďalšia požiadavka začne až po odpovedi predošlej
-    const run = this.lock.then(() => super.get(r));
-    this.lock = run.catch(() => {});
-    return run;
+  opts(c) { return {rps: c.doxx_rps || 1.2, roundSec: c.doxx_round_sec || 15, hours: c.doxx_hours}; }
+  constructor(d) { super(d); this.listAtBy = {}; }
+  // Jeden rad práce namiesto súbežných slučiek: vždy sa vyberie to, čo najviac mešká voči svojmu cieľu (vek / cieľový interval).
+  next() {
+    const n = this.d.now(), jobs = [];
+    const lists = ['TD', 'TM'];
+    if (this.hours > 48) { const d2 = new Date(n * 1000); d2.setHours(0, 0, 0, 0); d2.setDate(d2.getDate() + 2); lists.push(ymd(d2)); }
+    lists.forEach((date, k) => { const goal = k < 2 ? this.roundSec : 300, age = n - (this.listAtBy[date] || 0); if (age >= goal) jobs.push([age / goal + 1, 'list', date]); });   // +1: splatný zoznam má prednosť
+    const hot = new Set(this.hot());
+    for (const id of hot) if (this.due(id, this.hotSec)) jobs.push([1 + Math.min(50, (n - (this.lastDetail.get(id) || 0)) / this.hotSec), 'detail', id]);   // +1: horúce majú prednosť ako zoznamy
+    this.wanted().forEach((id, i) => { if (!hot.has(id) && this.due(id, this.goal(i))) jobs.push([Math.min(50, (n - (this.lastDetail.get(id) || 0)) / this.goal(i)), 'detail', id]); });
+    jobs.sort((a, b) => b[0] - a[0]);
+    return jobs[0] || null;
   }
-  async lists() {
-    let events = 0;
-    const count = d => new Set((d && d.EventChanceTypes || []).map(c => c.EventID)).size;
-    for (const date of ['TD', 'TM']) { const d = await this.get(listReq(date)); if (d) { this.stat.lists++; events += count(d); } }
-    // zoznam po zajtrajšku: jedna požiadavka raz za 5 min, len pri horizonte nad 48 h
-    if (this.hours > 48 && this.d.now() - this.farAt >= 300) {
-      this.farAt = this.d.now();
-      const d2 = new Date(this.d.now() * 1000); d2.setHours(0, 0, 0, 0); d2.setDate(d2.getDate() + 2);
-      if (await this.get(listReq(ymd(d2)))) this.stat.lists++;
+  async round() {            // jedno kolo = najviac ~10 s práce, po jednej požiadavke
+    this.stat.roundAt = this.d.now();
+    try {
+      for (let k = 0; k < 12 && !this.blocked(); k++) {
+        const job = this.next();
+        if (!job) break;
+        if (job[1] === 'list') {
+          this.listAtBy[job[2]] = this.d.now();
+          const d = await this.get(listReq(job[2]));
+          if (d) { this.stat.lists++; if (job[2] === 'TD' || job[2] === 'TM') { this.counts = this.counts || {}; this.counts[job[2]] = new Set((d.EventChanceTypes || []).map(c => c.EventID)).size; this.stat.events = Object.values(this.counts).reduce((a, b) => a + b, 0); } }
+        } else await this.detail(job[2]);
+      }
+    } catch (e) { this.stat.err = String(e && e.message || e).slice(0, 80); }
+    this.stat.roundEnd = this.d.now(); this.stat.rounds++;
+    for (const m of [this.lastDetail, this.attempt]) while (m.size > 5000) m.delete(m.keys().next().value);
+  }
+  async hotOnce() {}         // horúce zápasy sú súčasťou radu vyššie
+  async run(stopped) {       // ako základná slučka, len bez sekundovej pauzy medzi kolami, keď je čo robiť
+    let stateAt = 0;
+    for (;;) {
+      if (stopped()) return 'stopped';
+      if (this.wrongHost >= 3 || (this.pageFail || 0) >= 8) return 'page';
+      const n = this.d.now();
+      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: this.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+      if (this.blocked() || !this.next()) await this.d.sleep(500); else await this.round();
     }
-    this.stat.events = events;
   }
 }

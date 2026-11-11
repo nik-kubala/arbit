@@ -51,6 +51,8 @@ export class NikeCollector {
   get minCap() { return 1; }
   get hotSec() { return 6; }
   get nearSec() { return 20; }
+  goal(i) { return i < 60 ? this.nearSec : 60; }      // cieľový interval detailu podľa poradia v zozname hľadaných (server radí od najbližších k surebetu)
+  get batch() { return 60; }                          // najviac detailov za jedno kolo
   opts(c) { return {rps: c.nike_rps, roundSec: c.nike_round_sec, hours: c.nike_hours}; }
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> odpoveď /api/ingest-wanted, say(...), cfg, load(), save(obj)}
   constructor(d) {
@@ -139,9 +141,9 @@ export class NikeCollector {
   wanted() { const w = (this.d.plan() || {}).wanted; return Array.isArray(w && w[this.site]) ? [...new Set(w[this.site].map(String))] : []; }
   hot() { const p = this.d.plan() || {}; const fresh = Number.isFinite(p.at) && this.d.now() - p.at < 60; const h = p.hot; return fresh && Array.isArray(h && h[this.site]) ? [...new Set(h[this.site].map(String))] : []; }
   async details() {      // prvých 60 hľadaných každých 20 s, ostatné po 60 s; najdlhšie neobnovené (voči cieľu) prvé, najviac 60 za kolo
-    const n = this.d.now(), goal = i => i < 60 ? this.nearSec : 60;
+    const n = this.d.now(), goal = i => this.goal(i);
     const todo = this.wanted().map((id, i) => [id, n - (this.lastDetail.get(id) || 0), i]).filter(([id, , i]) => this.due(id, goal(i)))
-      .sort((a, b) => b[1] / goal(b[2]) - a[1] / goal(a[2]) || a[2] - b[2]).slice(0, 60);
+      .sort((a, b) => b[1] / goal(b[2]) - a[1] / goal(a[2]) || a[2] - b[2]).slice(0, this.batch);
     await this.pool(todo, ([id, , i]) => { if (this.due(id, goal(i))) return this.detail(id); }, this.K);
   }
   async hotOnce() {      // zápasy blízko surebetu: detail každých 6 s
