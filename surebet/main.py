@@ -122,7 +122,13 @@ def build_providers(demo: bool):
         providers.append(Throttled(OddsPapi(config.ODDSPAPI_KEY, config.ODDSPAPI_TOURNAMENTS,
                                             config.ODDSPAPI_BOOKMAKERS),
                                    config.ODDSPAPI_INTERVAL_SEC, "OddsPapi"))
-    if "pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED or config.HYBRID_SHADOW:
+    # 11. 11. 2026 (používateľ: „vypni, nech sa ich nepýta“): PULSESCORE_OFF=1 = žiadny zdroj PulseScore sa nevytvorí
+    # (Tipsport, Bet365, ďalšie stávkovky) – zber ide len z vlastných zberačov. PROVIDERS ostáva (Bet365 z Chrome ho potrebuje).
+    ps_on = not config.PULSESCORE_OFF
+    if not ps_on:
+        ps_books = []
+        log.info("PulseScore vypnutý (PULSESCORE_OFF=1) – zdroje PulseScore sa nesťahujú")
+    if ps_on and ("pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED or config.HYBRID_SHADOW):
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env.")
         from .providers.pulsescore import PulseScoreBook, PulseScoreTipsport
@@ -138,7 +144,7 @@ def build_providers(demo: bool):
                                                           max_pages=config.PULSESCORE_MAX_PAGES,
                                                           detail_leagues=config.PULSESCORE_DETAIL_LEAGUES),
                                        config.PULSESCORE_INTERVAL_SEC, "PulseScore"))
-    if "bet365" in config.PROVIDERS or "bet365detail" in config.PROVIDERS:
+    if ps_on and ("bet365" in config.PROVIDERS or "bet365detail" in config.PROVIDERS):
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env (Bet365 ide cez PulseScore).")
         from .providers.bet365_pulsescore import Bet365Detail, Bet365Main
@@ -337,7 +343,7 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     real = [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
     if not config.BET365_VERIFY or not config.PULSESCORE_KEY:
         return real
-    if not config.BET365_VERIFY_FETCH:
+    if not config.BET365_VERIFY_FETCH or config.PULSESCORE_OFF:
         # 9. 11. (používateľ): žiadne požiadavky na overovanie Bet365 – kurz sa kontroluje porovnaním s trhom
         # (Pinnacle/Betfair/Stake, mäkké SK) a vekom kurzu; celý limit ide na detail líg
         return real

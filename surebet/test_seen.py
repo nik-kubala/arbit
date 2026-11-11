@@ -70,5 +70,20 @@ class FirstScanTest(unittest.TestCase):
             main.FIRST_SCAN_WAIT_OTHER = old
 
 
+class PulseScoreOffTest(unittest.TestCase):
+    def test_no_pulsescore_sources_when_off(self):
+        from unittest.mock import patch
+        from surebet import config, main
+        kw = dict(PROVIDERS=["pulsescore", "bet365", "bet365detail", "extension"], EXTENSION_BOOKS=["fortuna", "nike", "doxxbet"],
+                  PULSESCORE_BOOKS=["orbitxch", "chance"], PULSESCORE_KEY="test", BET365_CHROME_HYBRID=True, HYBRID_ENABLED=False,
+                  HYBRID_SHADOW=False, CRYPTO_BOOKS=[], MARKET_FETCH=[], TIPSPORT_WEB_FEED=True)
+        with patch.multiple(config, PULSESCORE_OFF=True, **kw):
+            off = main.build_providers(False)
+        with patch.multiple(config, PULSESCORE_OFF=False, **kw):
+            on = main.build_providers(False)
+        self.assertEqual([p.group for p in off], ["ext-fortuna", "ext-nike", "ext-doxxbet", "ext-tipsport"])
+        self.assertGreater(len(on), len(off))
+
+
 if __name__ == "__main__":
     unittest.main()
