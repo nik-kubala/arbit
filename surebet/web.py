@@ -857,6 +857,18 @@ def create_app() -> Flask:
             all_ok = all_ok and ok
         return jsonify(ok=all_ok, output=" · ".join(out))
 
+    @app.post("/api/alert-test")
+    def alert_test():
+        """Skúšobné upozornenie zberačov – ide tam, kam skutočné (ALERT_CHAT_IDS, súkromne)."""
+        from . import alerts, config as cfg
+        ids = [x.strip() for x in (envfile.read().get("ALERT_CHAT_IDS") or "").split(",") if x.strip()]
+        if not ids:
+            return jsonify(ok=False, output="ALERT_CHAT_IDS nie je nastavené.")
+        cfg.ALERT_CHAT_IDS, cfg.TELEGRAM_TOKEN = ids, envfile.read().get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
+        res = alerts.deliver_report("🧪 <b>Skúška upozornení zberačov</b>\nTakto ti prídu hlásenia, keď zberač prestane "
+                                    "posielať dáta, stávkovka ho zablokuje alebo sa znova rozbehne. Do kanála s tipmi nejdú.")
+        return jsonify(ok=all(res.values()), output=" · ".join(f"{k}: {'odoslané' if v else 'NEodoslané'}" for k, v in res.items()))
+
     @app.post("/api/telegram-test-tip")
     def telegram_test_tip():
         """Pošle testovací surebet (🧪 TEST) do Telegramu – na skúšku tlačidiel kalkulačky."""

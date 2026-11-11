@@ -60,6 +60,16 @@ class AlertsPrivate(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertIn("Fortuna", dl.call_args[0][0])
 
+    def test_deliver_report(self):
+        class N:
+            def __init__(self, token, chat):
+                self.chat_id = chat
+            def send(self, text):
+                return 7 if self.chat_id == "111" else False
+        with patch.object(config, "TELEGRAM_TOKEN", "1:T"), patch.object(config, "ALERT_CHAT_IDS", ["111", "222"]), \
+                patch("surebet.notifier.TelegramNotifier", N):
+            self.assertEqual(alerts.deliver_report("x"), {"111": True, "222": False})
+
     def test_id_command(self):
         calls = []
         with patch.object(telegram_calc, "_api", lambda token, method, **kw: calls.append((method, kw))):

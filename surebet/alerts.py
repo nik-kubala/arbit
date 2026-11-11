@@ -100,3 +100,14 @@ def _deliver(msg: str) -> None:
             n.send(msg)
         except Exception:  # noqa: BLE001
             log.warning("Upozornenie zberača pre %s sa neodoslalo", n.chat_id)
+
+
+def deliver_report(msg: str) -> dict:
+    """Ako _deliver, ale vráti {chat_id: odoslané?} – pre skúšku z panela."""
+    out = {}
+    for n in _targets():
+        try:
+            out[n.chat_id] = bool(n.send(msg))
+        except Exception:  # noqa: BLE001
+            out[n.chat_id] = False
+    return out
