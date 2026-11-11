@@ -1,0 +1,168 @@
+// Samostatný zberač Niké (prematch) – rovnaké verejné dáta a rovnaký tvar odosielania ako rozšírenie (extension/inject.js),
+// len ho neriadi stránka, ale tento program: každú požiadavku vykoná OTVORENÁ STRÁNKA nike.sk (fetch v jej kontexte),
+// takže časovače nebrzdí uspatá karta a beží to aj bez rozšírenia (napr. na počítači, ktorý ide 24/7).
+// Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri 403/429 zber na 30 min STOJÍ a strop klesne na 75 %.
+// Bez siete a bez Chrome sa dá testovať (všetko okolie prichádza cez `d`).
+export const NIKE_ORIGIN = 'https://www.nike.sk';
+export const NIKE_HOME = NIKE_ORIGIN + '/';
+const KEEP = new Set(['Zápas', '1.set', 'Stávka bez remízy', 'Počet gólov dom.', 'Počet gólov hos.', 'Počet gólov v zápase', 'Počet gólov 1.polčas',
+  'Handicap', 'Obaja dajú gól', 'Víťaz zápasu', 'Víťaz zápasu do rozhodnutia', 'Počet gólov do rozhodnutia', 'Počet setov', 'Handicap sety']);
+const pick = (o, keys) => { const r = {}; for (const k of keys) if (o && o[k] !== undefined) r[k] = o[k]; return r; };
+
+// Orezanie odpovede na to, čo server porovnáva (zhodné s inject.js; server oreže ešte raz).
+export function trimNike(d) {
+  if (!d || !Array.isArray(d.markets)) return d;
+  const keep = new Set(d.markets.filter(m => KEEP.has((m.name || '').trim())).map(m => String(m.marketId)));
+  return {hasMoreBets: d.hasMoreBets, maxBoxOrder: d.maxBoxOrder,
+    sportEvents: (d.sportEvents || []).map(e => pick(e, ['sportEventId', 'participants', 'expiration', 'isLive', 'sportId', 'tournamentName'])),
+    markets: d.markets.filter(m => keep.has(String(m.marketId))).map(m => pick(m, ['marketId', 'name'])),
+    bets: (d.bets || []).filter(b => keep.has(String(b.marketId))).map(b => pick(b, ['betId', 'marketId', 'sportEventId', 'header', 'selectionGrid']))};
+}
+export const listPath = (day, menu, order) =>
+  `/api-gw/nikeone/v1/boxes/search/portal?date=${day}&limit=50&live=false&menu=${menu}&minutes&order=${order}&prematch=true&results=false`;
+export const detailPath = id => `/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=${encodeURIComponent(id)}`;
+export const MENUS = ['%2Ffutbal', '%2Ftenis', '%2Fvolejbal', '%2Fhokej'];
+const ymd = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+export function days(nowMs, hours) {
+  const out = [], mid = new Date(nowMs); mid.setHours(0, 0, 0, 0);
+  for (let k = 0; k < 8; k++) { const d = new Date(mid.getTime() + k * 86400e3); if (d.getTime() <= nowMs + hours * 3600e3) out.push(ymd(d)); }
+  return out;
+}
+// Výraz pre stránku: jedna požiadavka GET na vlastnú adresu stránky (rovnaká, akú robí web pri prezeraní ponuky).
+export const fetchExpression = path => `(async () => { try {
+  if (!/(^|\\.)nike\\.sk$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
+  const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', signal: AbortSignal.timeout(20000)});
+  if (!r.ok) return JSON.stringify({s: r.status});
+  const t = await r.text();
+  return t.length > 6e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
+} catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
+
+export class NikeCollector {
+  // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> odpoveď /api/ingest-wanted, say(...), cfg, load(), save(obj)}
+  constructor(d) {
+    this.d = d;
+    const c = d.cfg || {};
+    this.rpsMax = Math.min(10, Math.max(0.2, Number(c.nike_rps) || 5));
+    this.roundSec = Math.max(5, Number(c.nike_round_sec) || 10);
+    this.hours = Math.min(168, Math.max(6, Number(c.nike_hours) || 32));
+    const st = (d.load && d.load()) || {};
+    this.cap = Math.min(this.rpsMax, Math.max(1, Number(st.cap) || this.rpsMax));
+    this.blockedUntil = Number(st.blockedUntil) || 0;
+    this.last = 0; this.chain = Promise.resolve();
+    this.lastDetail = new Map(); this.attempt = new Map(); this.pending = new Map(); this.listAt = 0;
+    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
+      lists: 0, details: 0, events: 0};
+    this.wrongHost = 0;
+  }
+  get rate() { return Math.min(this.cap, this.rpsMax); }
+  get K() { return Math.max(1, Math.min(10, Math.ceil(this.rate))); }
+  blocked() { return this.d.now() < this.blockedUntil; }
+  pace() {       // začiatky požiadaviek po rade, najviac `rate` za sekundu (aj pri súbežných)
+    return (this.chain = this.chain.then(async () => {
+      const w = 1.1 / this.rate - (this.d.now() - this.last);
+      if (w > 0) await this.d.sleep(w * 1000);
+      this.last = this.d.now();
+    }));
+  }
+  async get(path) {
+    if (this.blocked()) return null;
+    await this.pace();
+    if (this.blocked()) return null;
+    let r;
+    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(path))); }
+    catch (e) { this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail = (this.pageFail || 0) + 1; return null; }
+    this.stat.lastStatus = r.s;
+    if (r.s === -2) { this.wrongHost++; return null; }                  // karta nie je na nike.sk -> hlavná slučka ju otvorí znova
+    if (r.s === 403 || r.s === 429) {       // stávkovka blokuje / priveľa požiadaviek: 30 min nič, potom pomalšie
+      this.blockedUntil = this.d.now() + 30 * 60;
+      this.cap = Math.max(1, this.rate * 0.75);
+      this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
+      await this.d.upload({url: NIKE_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
+      this.d.say && this.d.say('Niké: HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(1) + '/s');
+      return null;
+    }
+    if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail = (this.pageFail || 0) + 1; return null; }
+    let data;
+    try { data = JSON.parse(r.t); } catch (_) { this.stat.fail++; return null; }
+    this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
+    const trimmed = trimNike(data);
+    await this.d.upload({url: NIKE_ORIGIN + path, body: null, data: trimmed, captured_at: this.d.now()});
+    return trimmed;
+  }
+  async pool(items, fn, k) {
+    const q = items.slice();
+    const worker = async () => { while (q.length) { const it = q.shift(); try { await fn(it); } catch (_) {} } };
+    await Promise.all(Array.from({length: Math.max(1, Math.min(k, q.length))}, worker));
+  }
+  async lists() {       // každý deň a šport je samostatný reťazec strán – reťazce súbežne, strany v reťazci po rade
+    const chains = [];
+    for (const day of days(this.d.now() * 1000, this.hours)) for (const menu of MENUS) chains.push([day, menu]);
+    let events = 0;
+    await this.pool(chains, async ([day, menu]) => {
+      let order = '';
+      for (let page = 0; page < 20; page++) {
+        const d = await this.get(listPath(day, menu, order));
+        if (d) { this.stat.lists++; events += (d.sportEvents || []).length; }
+        if (!d || !d.hasMoreBets || !d.maxBoxOrder || String(d.maxBoxOrder) === order) break;
+        order = String(d.maxBoxOrder);
+      }
+    }, this.K);
+    this.stat.events = events;
+  }
+  due(id, sec) {
+    const n = this.d.now();
+    return !this.pending.has(id) && n - (this.lastDetail.get(id) || 0) >= sec && n - (this.attempt.get(id) || 0) >= 5;
+  }
+  detail(id) {
+    id = String(id);
+    if (this.pending.has(id)) return this.pending.get(id);
+    this.attempt.set(id, this.d.now());
+    const task = this.get(detailPath(id)).then(data => { if (data) { this.lastDetail.set(id, this.d.now()); this.stat.details++; } return data; })
+      .finally(() => this.pending.delete(id));
+    this.pending.set(id, task);
+    return task;
+  }
+  wanted() { const w = (this.d.plan() || {}).wanted; return Array.isArray(w && w.nike) ? [...new Set(w.nike.map(String))] : []; }
+  hot() { const p = this.d.plan() || {}; const fresh = Number.isFinite(p.at) && this.d.now() - p.at < 60; const h = p.hot; return fresh && Array.isArray(h && h.nike) ? [...new Set(h.nike.map(String))] : []; }
+  async details() {      // prvých 60 hľadaných každých 20 s, ostatné po 60 s; najdlhšie neobnovené (voči cieľu) prvé, najviac 60 za kolo
+    const n = this.d.now(), goal = i => i < 60 ? 20 : 60;
+    const todo = this.wanted().map((id, i) => [id, n - (this.lastDetail.get(id) || 0), i]).filter(([id, , i]) => this.due(id, goal(i)))
+      .sort((a, b) => b[1] / goal(b[2]) - a[1] / goal(a[2]) || a[2] - b[2]).slice(0, 60);
+    await this.pool(todo, ([id, , i]) => { if (this.due(id, goal(i))) return this.detail(id); }, this.K);
+  }
+  async hotOnce() {      // zápasy blízko surebetu: detail každých 6 s
+    const todo = this.hot().filter(id => this.due(id, 6));
+    await this.pool(todo, id => { if (this.due(id, 6)) return this.detail(id); }, Math.min(3, this.K));
+  }
+  async round() {
+    this.stat.roundAt = this.d.now();
+    try {
+      if (this.d.now() - this.listAt >= this.roundSec - 0.5) { this.listAt = this.d.now(); await this.lists(); }
+      await this.details();
+    } catch (e) { this.stat.err = String(e && e.message || e).slice(0, 80); }
+    this.stat.roundEnd = this.d.now(); this.stat.rounds++;
+    for (const m of [this.lastDetail, this.attempt]) while (m.size > 5000) m.delete(m.keys().next().value);
+  }
+  state() {       // rovnaký tvar ako hlásenie karty rozšírenia -> panel ukáže stav bez zmeny servera
+    const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
+    return {site: 'nike', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
+      blocked_for: this.blocked() ? Math.round(this.blockedUntil - n) : 0, wanted: this.wanted().length, hot: this.hot().length, hybrid: false, fill: 0,
+      rounds: s.rounds, round_start: ago(s.roundAt), round_end: ago(s.roundEnd), running: s.roundAt > s.roundEnd, ok: s.ok, fail: s.fail, timeout: s.timeout,
+      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
+  }
+  // Hlavná slučka; skončí, keď `stopped()` alebo keď stránka prestane odpovedať (volajúci kartu otvorí znova).
+  async run(stopped) {
+    let stateAt = 0, hotBusy = false;
+    for (;;) {
+      if (stopped()) return 'stopped';
+      if (this.wrongHost >= 3 || (this.pageFail || 0) >= 8) return 'page';
+      const n = this.d.now();
+      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: NIKE_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+      if (!this.blocked()) {
+        if (!hotBusy) { hotBusy = true; this.hotOnce().catch(() => {}).finally(() => { hotBusy = false; }); }
+        await this.round();
+      }
+      await this.d.sleep(1000);
+    }
+  }
+}

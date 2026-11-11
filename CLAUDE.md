@@ -426,3 +426,29 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `list_events` spája trhy jedného zápasu, `prefer_lists` pre všetky trhy. Automat 4 karty (`tabs` v config.json, 2–4): fast = overenia + detaily,
   lists = zoznamy, detail3 = zoznamy + detaily, detail4 = detaily. Jazyk obsahu stránky sa medzi načítaniami mení (SK/EN) – čítačka pozná oba.
   Používateľ 11. 11. 01:41: „takýto scraper chcem aj na Niké“ – zatiaľ nezačaté (Niké zbiera rozšírenie z ich dát; zistiť, čo chýba).
+
+- **11. 11. 2026 02:10: STAV NA KONCI NOCI (používateľ: „dnes končíme, ráno začíname na Windowse“).** `main` = **1a0fb51** nasadené na serveri
+  (zoznamy Bet365 s trhmi G981/G10150/G10114, `extra_markets` v `/api/scraper-status` → bet365.lists). Automat na Macu ZASTAVENÝ na žiadosť
+  používateľa (`stop.txt` = 1 -> program skončí a súbor vráti na 0; pauza `pause.txt`); beží zas automat v rozšírení. Meranie pred zastavením:
+  4 karty, 111 stránok / 2 min, kurzy na stránke do 1,0 s (rovnako ako pri 2–3 kartách); Bet365 na serveri medián veku 153 s (s PulseScore 15–18 min),
+  futbal: h2h 684 kurzov, góly 416, dnb 150, btts 36, ah 32, dc 12. Kontrola verzií: 01bb554 mal sken 2,2 s (predtým 0,7 s) – sledovať.
+  **Windows:** `tools/bet365-cdp/bet365-automat.bat` (bez diakritiky, CRLF; Chrome z Program Files / LocalAppData, profil
+  `%USERPROFILE%\surebet\bet365-profil`, pri prvom spustení počká na prihlásenie) – **na Windows NEskúšané**. Balík = bat + main/core/cdp.mjs +
+  `bet365-dom.js` v jednom priečinku; automat má bežať len na jednom počítači naraz.
+  **Ďalšie kroky (dohodnuté):** (2) čísla zápasov bez PulseScore – stránka Bet365 je React: prvky riadku zoznamu majú `__reactFiber$…`,
+  číslo zápasu hľadať v `memoizedProps` komponentov nad riadkom (`fiber.return`, tag 0); prieskum začatý, nedokončený. (3) zápasy blízko surebetu
+  obnovovať každých 30–60 s. Potom hokej/volejbal a otázka Niké (používateľ chce „taký istý scraper“ – najprv zistiť, čo mu pri Niké chýba).
+  Nevyriešené: prehľady J13/J15/J17 po polnoci „zoznam nie je dostupný“; Dvojitá šanca v detaile sa nerozbalí; ✅ overenie tipu automatom naživo nevidené.
+
+- **11. 11. 2026 10:35: PulseScore 3,5 h bez dát (06:45–10:30) – vetva `fix/pulsescore-pauza-nabeh`.** Od ~06:45 100 % 429: „Rate limit exceeded
+  repeatedly: this key is paused for N s“. `PulseScorePause` (c0dd41c) síce všetky zdroje uspal do konca pauzy, ale zobudili sa VŠETKY v tej istej
+  stotine sekundy (log 10:25:03,93–,95: Chance, TipsportCZ, Bet365 hokej) -> hneď ďalšie 429 -> nová pauza ~60 s; slučka bez jediného úspešného
+  requestu (Bet365/Tipsport/Chance/Betfair/Pinnacle/Stake zamrznuté, vek 3,6–4 h; chodili len Fortuna/Niké/DOXXbet z rozšírenia). Oprava: po pauze
+  rezerva `MARGIN_SEC` 3 s a NÁBEH `RAMP_SEC` 60 s – len jeden request PulseScore naraz s odstupom `RAMP_GAP_SEC` 3 s; pri pauzách tesne za sebou
+  (`streak`, do 3 min) násobok až 4×. Ak by 429 trvali aj po oprave, príčina je mimo scannera (iný program na tom istom kľúči / plán PulseScore).
+
+- **11. 11. 2026 10:45: Telegram STÍŠENÝ na žiadosť používateľa („do Telegramu nech sa nič neposiela teraz“).** V paneli `SEND_MIN_PROFIT=99`
+  (bolo 3.0; `MAX_PROFIT` je 30, takže neprejde nič – prematch, LIVE ani krypto). Scanner beží ďalej, surebety sú v paneli/histórii.
+  **Vrátiť na 3 až keď používateľ povie.** Dôvod: PulseScore je od 06:45 na pláne BASIC (zadarmo, 500 požiadaviek/mesiac) – skončilo skúšobné
+  obdobie; z PulseScore nechodí nič (Bet365, Tipsport, Chance, Betfair, Pinnacle, Stake). Používateľ: „ideme pracovať na našich scraperoch“.
+  S novými skúšobnými účtami PulseScore nepomáhať (obchádzanie ich podmienok). Oprava `fix/pulsescore-pauza-nabeh` NEnasadená (príčinou bol plán, nie nábeh).

@@ -1339,15 +1339,18 @@ def _ext_wanted(events: list) -> None:
         # 9. 11.: aj hokej a volejbal – inak Niké/DOXXbet k nim nesťahovali detail (góly, handicap, sety)
         if ev.sport not in ("soccer", "icehockey", "volleyball"):
             continue
-        refs, main = {}, False
+        refs, main, books = {}, False, set()
         for outs in ev.markets.values():
             for qs in outs.values():
                 for q in qs:
+                    books.add(q.bookmaker)
                     if q.bookmaker in ("TipsportCZ", "Bet365"):
                         main = True
                     elif q.bookmaker in bookmap and q.ref:
                         refs[bookmap[q.bookmaker]] = str(q.ref)
-        if main and refs:
+        # 11. 11. 2026: bez PulseScore (Tipsport/Bet365 nechodia) by zoznam ostal prázdny a Niké/Fortuna/DOXXbet by nesťahovali
+        # detaily (góly, handicap…) k ničomu -> stačí, že zápas majú aspoň dve stávkovky (surebet sa dá nájsť aj medzi nimi).
+        if (main or len(books) >= 2) and refs:
             rows.append((-_closeness(ev), ev.start, refs))
     # najprv zápasy blízko surebetu (najlepšie kurzy dávajú zisk nad -3 %), potom podľa začiatku
     rows.sort(key=lambda x: (0 if x[0] < 3 else 1, x[0] if x[0] < 3 else 0, x[1]))
