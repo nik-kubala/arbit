@@ -47,14 +47,17 @@ class TipsportWeb(unittest.TestCase):
         soccer = offer(16, ["1", "10", "0", "02", "2"], [
             match(11, [opp(2.1), opp(1.3), opp(3.4), opp(1.6), opp(3.6)]),
             match(12, [opp(2.1), opp(1.3), opp(3.4, False), opp(1.6), opp(3.6)]),       # remíza zamknutá -> 1X2 nie, dvojtip áno
-            match(13, [opp(2.1), opp(1.3), opp(3.4), opp(1.6), opp(3.6)], inLive=True),  # live sa nezbiera
+            match(13, [opp(2.1), opp(1.3), opp(3.4), opp(1.6), opp(3.6)], inLive=True),  # inLive = bude aj v live; prematch kurzy platia
             match(14, [None, None, None, None, None])])
         tennis = offer(43, ["1", "2"], [match(21, [opp(1.5), opp(2.5)])])
         hockey = offer(23, ["1", "10", "0", "02", "2"], [match(31, [opp(2.0), opp(1.3), opp(4.0), opp(1.6), opp(3.0)])])
+        volley = offer(47, ["1", "10", "0", "02", "2"], [match(51, [opp(1.91), None, None, None, opp(1.85)], inLive=True)])
+        volley["offerSuperSports"][0]["id"] = {"superSportId": 47}                     # tvar naživo
         other = offer(7, ["1", "2"], [match(41, [opp(1.5), opp(2.5)])])
-        caps = [{"url": "https://www.tipsport.sk/rest/offer/v2/offer?limit=1000", "ts": now, "data": d} for d in (soccer, tennis, hockey, other)]
+        caps = [{"url": "https://www.tipsport.sk/rest/offer/v2/offer?limit=1000", "ts": now, "data": d} for d in (soccer, tennis, hockey, volley, other)]
         evs = {e.id: e for e in ext.parse_tipsport(caps)}
-        self.assertEqual(set(evs), {"tipsportweb:11", "tipsportweb:12", "tipsportweb:21", "tipsportweb:31"})
+        self.assertEqual(set(evs), {"tipsportweb:11", "tipsportweb:12", "tipsportweb:13", "tipsportweb:21", "tipsportweb:31", "tipsportweb:51"})
+        self.assertEqual({o: qs[0].price for o, qs in evs["tipsportweb:51"].markets["h2h"].items()}, {"home": 1.91, "away": 1.85})
         e = evs["tipsportweb:11"]
         self.assertEqual((e.sport, e.home, e.away), ("soccer", "Alfa", "Beta"))
         q = e.markets["h2h"]["home"][0]
