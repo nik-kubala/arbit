@@ -74,6 +74,8 @@ ALERT_CHAT_IDS = [x.strip() for x in os.getenv("ALERT_CHAT_IDS", "").split(",") 
 ALERT_STALE_MIN = float(os.getenv("ALERT_STALE_MIN", "5"))   # Telegram: zberač X min bez dát / blok stávkovky (0 = vypnuté)
 SEEN_LOG = os.getenv("SEEN_LOG", "1") == "1"      # záznam všetkých nájdených surebetov do surebets_seen.jsonl (návrat 0)
 TIPSPORT_WEB_FEED = os.getenv("TIPSPORT_WEB_FEED", "1") == "1"
+# 11. 11. 2026: Tipos (tipkurz.etipos.sk) zo samostatného zberača (tools/bet365-cdp/tipos.mjs). Bez dát zdroj nič nerobí. Návrat: 0.
+TIPOS_FEED = os.getenv("TIPOS_FEED", "1") == "1"
 TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "5"))   # 9. 11.: 8 -> 5 s
 # „takmer surebety“ s Tipsportom dotiahnuť z tipsport.sk vopred – max. toľko zápasov za minútu (účet používateľa!)
 TIPSPORT_NEAR_PER_MIN = int(os.getenv("TIPSPORT_NEAR_PER_MIN", "6"))

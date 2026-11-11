@@ -11,12 +11,20 @@ import {NikeCollector, NIKE_HOME} from './nike.mjs';
 import {DoxxCollector, DOXX_HOME} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME} from './fortuna.mjs';
 import {TipsportCollector, TIPSPORT_HOME} from './tipsport.mjs';
+import {TiposCollector, TIPOS_HOME, tokenOf} from './tipos.mjs';
 
-const VERSION = 'cdp-1.5.0';
+const VERSION = 'cdp-1.6.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const now = () => Date.now() / 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const say = (...a) => console.log(new Date().toLocaleTimeString('sk-SK'), ...a);
+// Hlásenia programu idú do okna aj do súboru automat.log (to isté, čo vidno v okne) – dá sa prečítať aj bez pohľadu na okno.
+const OUT = path.join(HERE, 'automat.log');
+const say = (...a) => {
+  const line = new Date().toLocaleTimeString('sk-SK') + ' ' + a.map(x => typeof x === 'string' ? x : String(x)).join(' ');
+  console.log(line);
+  try { if (fs.statSync(OUT).size > 1e6) fs.renameSync(OUT, OUT + '.1'); } catch (_) {}
+  fs.appendFile(OUT, line + '\n', () => {});
+};
 
 function loadConfig() {
   let c = {};
@@ -287,10 +295,61 @@ async function tipsportLoop() {
   }
 }
 
+// --- Tipos: neprihlásená karta na tipkurz.etipos.sk, jedna požiadavka naraz (tipos.mjs).
+// Kľúč relácie stránka posiela v každej svojej požiadavke na /WebServices/ – program ho len číta z jej vlastnej prevádzky
+// (udalosť prehliadača „požiadavka odoslaná“), nikam ho neukladá a používa ho iba v tej istej stránke.
+const tipos = {collector: null, connected: false};
+// Skúška pred nasadením servera: súbor tipos-wanted.json = zoznam čísel zápasov (najviac 400), ktorým sa má sťahovať detail,
+// kým ich server sám neposiela v pláne. Bez súboru (alebo s prázdnym zoznamom) platí len plán servera.
+const TIPOS_EXTRA = {file: path.join(path.dirname(STATE), 'tipos-wanted.json'), ids: [], at: 0};
+function tiposPlan() {
+  if (now() - TIPOS_EXTRA.at > 10) {
+    TIPOS_EXTRA.at = now();
+    try { const j = JSON.parse(fs.readFileSync(TIPOS_EXTRA.file, 'utf8')); TIPOS_EXTRA.ids = Array.isArray(j) ? j.slice(0, 400).map(String).filter(x => /^\d+$/.test(x)) : []; }
+    catch (_) { TIPOS_EXTRA.ids = []; }
+  }
+  if (!TIPOS_EXTRA.ids.length) return plan;
+  const w = (plan && plan.wanted) || {};
+  return {...plan, wanted: {...w, tipos: [...new Set([...(Array.isArray(w.tipos) ? w.tipos.map(String) : []), ...TIPOS_EXTRA.ids])]}};
+}
+async function tiposLoop() {
+  const stateFile = path.join(path.dirname(STATE), 'tipos-state.json');      // vedľa state.json (bežne priečinok programu)
+  const d = {now, sleep, upload, plan: tiposPlan, say, cfg: cfg.raw,
+    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
+    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  for (;;) {
+    let tab = null;
+    try {
+      await version(cfg.base);
+      tab = await ownTab('tipos');
+      const sess = {tok: '', lang: 17};
+      tab.s.on('Network.requestWillBeSent', p => {
+        const r = (p && p.request) || {};
+        if (!r.postData || !/^https:\/\/tipkurz\.etipos\.sk\/WebServices\//.test(r.url || '')) return;
+        const t = tokenOf(r.postData);
+        if (t) { sess.tok = t.tok; sess.lang = t.lang; }
+      });
+      await tab.s.send('Network.enable', {maxPostDataSize: 65536}).catch(() => {});
+      await tab.navigate(TIPOS_HOME);
+      await sleep(8000);                         // nech sa stránka najprv sama načíta
+      const col = new TiposCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000), token: () => (sess.tok ? sess : null)});
+      tipos.collector = col; tipos.connected = true;
+      say('Tipos: karta pripravená, zber beží (najviac ' + col.rate.toFixed(1) + ' požiadavky/s, zoznam športu každých ' + col.listSec + ' s).');
+      const why = await col.run(() => tab.closed);
+      say(why === 'page' ? 'Tipos: stránka neodpovedá alebo jej relácia vypršala – otváram ju znova.' : 'Tipos: karta bola zatvorená – otvorím novú.');
+    } catch (e) {
+      if (tipos.connected) say('Tipos: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+      else if (!tipos.told) { tipos.told = true; say('Tipos: kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
+    }
+    tipos.connected = false;
+    try { tab && tab.s.close(); } catch (_) {}
+    await sleep(5000);
+  }
+}
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs'].map(f => path.join(HERE, f));
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
 // Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
@@ -307,6 +366,7 @@ async function main() {
   if (cfg.sites.includes('tipsport')) tipsportLoop();
   if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);
   if (cfg.sites.includes('doxxbet')) siteLoop(doxx, 'doxxbet', 'DOXXbet', DOXX_HOME, DoxxCollector);
+  if (cfg.sites.includes('tipos')) tiposLoop();
   if (cfg.standalone && b365) {
     // Stav nezávislého režimu (katalóg líg, kedy bola ktorá liga čítaná, známe zápasy) prežije reštart programu.
     const SFILE = path.join(HERE, 'standalone.json');
@@ -320,6 +380,9 @@ async function main() {
   setInterval(() => {
     const l = stats.lanes, c = nike.collector, tc = tipsport.collector, s = cfg.standalone && b365 ? planner.stats() : null;
     const fc = fortuna.collector;
+    const oc = tipos.collector;
+    if (oc) say(`Tipos: požiadaviek ${oc.stat.ok} (zoznamy ${oc.stat.lists}, detaily ${oc.stat.details}) · zápasov v zoznamoch ${oc.events} · chyby ${oc.stat.fail + oc.stat.timeout}` +
+      ` · tempo ${oc.rate.toFixed(1)}/s` + (oc.blocked() ? ' · ⛔ stojí ešte ' + Math.round((oc.blockedUntil - now()) / 60) + ' min' : '') + (oc.stat.err ? ' · ' + oc.stat.err : ''));
     if (fc) say(`Fortuna: požiadaviek ${fc.stat.ok} (zoznamy ${fc.stat.lists}, detaily ${fc.stat.details}) · zápasov ${fc.stat.events} · chyby ${fc.stat.fail + fc.stat.timeout}` +
       ` · tempo ${fc.rate.toFixed(1)}/s` + (fc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((fc.blockedUntil - now()) / 60) + ' min' : ''));
     const dc = doxx.collector;

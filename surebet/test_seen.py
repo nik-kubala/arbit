@@ -97,11 +97,14 @@ class PulseScoreOffTest(unittest.TestCase):
         kw = dict(PROVIDERS=["pulsescore", "bet365", "bet365detail", "extension"], EXTENSION_BOOKS=["fortuna", "nike", "doxxbet"],
                   PULSESCORE_BOOKS=["orbitxch", "chance"], PULSESCORE_KEY="test", BET365_CHROME_HYBRID=True, HYBRID_ENABLED=False,
                   HYBRID_SHADOW=False, CRYPTO_BOOKS=[], MARKET_FETCH=[], TIPSPORT_WEB_FEED=True)
-        with patch.multiple(config, PULSESCORE_OFF=True, **kw):
+        with patch.multiple(config, PULSESCORE_OFF=True, TIPOS_FEED=True, **kw):
             off = main.build_providers(False)
-        with patch.multiple(config, PULSESCORE_OFF=False, **kw):
+        with patch.multiple(config, PULSESCORE_OFF=False, TIPOS_FEED=True, **kw):
             on = main.build_providers(False)
-        self.assertEqual([p.group for p in off], ["ext-fortuna", "ext-nike", "ext-doxxbet", "ext-tipsport"])
+        with patch.multiple(config, PULSESCORE_OFF=True, TIPOS_FEED=False, **kw):
+            no_tipos = main.build_providers(False)
+        self.assertEqual([p.group for p in off], ["ext-fortuna", "ext-nike", "ext-doxxbet", "ext-tipsport", "ext-tipos"])
+        self.assertEqual([p.group for p in no_tipos], ["ext-fortuna", "ext-nike", "ext-doxxbet", "ext-tipsport"])   # TIPOS_FEED=0 = návrat
         self.assertGreater(len(on), len(off))
 
 
