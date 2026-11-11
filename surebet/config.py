@@ -17,6 +17,11 @@ def load_env(path: str = ".env") -> None:
             os.environ.setdefault(k.strip(), v.strip())
 
 
+try:                                  # schválené jednorazové úpravy .env, ktoré prišli s novou verziou (pozri env_migrations.py)
+    from .env_migrations import apply as _apply_env_migrations
+    _apply_env_migrations()
+except Exception:                     # noqa: BLE001 – zápis .env nesmie zastaviť štart
+    pass
 load_env()
 
 def _list(name: str, default: str = "") -> list[str]:
@@ -25,7 +30,8 @@ def _list(name: str, default: str = "") -> list[str]:
 
 # Športy úplne vypnuté (nesťahujú sa, neporovnávajú, nechodia do Telegramu). 7. 11.: hokej vypnutý na žiadosť
 # používateľa, kým nebude druhý účet PulseScore. Prázdne = nič vypnuté.
-OFF_SPORTS = _list("OFF_SPORTS", "ice-hockey")
+# 11. 11. 2026: hokej znova zapnutý (používateľ) – kurzy Bet365 naň dodáva vlastný zberač v Chrome, nie PulseScore.
+OFF_SPORTS = _list("OFF_SPORTS", "")
 _OFF = {s.replace("-", "") for s in OFF_SPORTS}
 
 
@@ -321,7 +327,8 @@ BET365_RUNNER_GRACE_SEC = int(os.getenv("BET365_RUNNER_GRACE_SEC", "120"))
 BET365_TENNIS_COMPS = int(os.getenv("BET365_TENNIS_COMPS", "16"))
 BET365_LIST_PERIOD = int(float(os.getenv("BET365_LIST_PERIOD", "2002")))     # kód obdobia v adrese prehľadu (F^2002)
 BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # ako často ten istý zoznam znova
-BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
+# staršie kurzy zo zoznamu sa nepoužijú; 11. 11. 2026: 300 -> 600 (kolo nezávislého zberača cez všetky zoznamy trvá dlhšie ako 5 min)
+BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "600"))
 # Detail z Chrome smie doplniť Bet365 trhy aj bez PulseScore (zápas sa overí menami a časom). 0 = len s PS kontextom.
 BET365_CHROME_STANDALONE = os.getenv("BET365_CHROME_STANDALONE", "1") == "1"
 BET365_CHROME_EXTRA_MARKETS = os.getenv("BET365_CHROME_EXTRA_MARKETS", "1") == "1"   # trhy z Chrome, ktoré PulseScore pri zápase nemá

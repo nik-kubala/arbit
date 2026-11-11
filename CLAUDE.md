@@ -633,3 +633,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Volejbalová časť v zázname nebola (zberače ju vtedy ešte orezávali) – overiť naživo v `market_families` (set1_h2h, pts_totals).
   Záznam sa po reštarte automatu ~19:00 zastavil už o 19:12 (mal bežať 50 min) – príčina nezistená. `main` sa medzitým posunul (iný Claude: párovanie v2 za prepínačom, upozornenia súkromne) – zlúčené bez konfliktov.
   Na potom (používateľ): DOXXbet dve požiadavky naraz (rizikové, pred spustením sa opýtať); Fortuna `fortuna_hours: 32` na Macu (zápasy nad 32 h server nepoužíva) – čaká na odpoveď.
+- **11. 11. 2026 ~23:30: `main` = spojená vetva (ecf1810); NAVRHNUTÉ, V `main` NIE JE: server sa prispôsobuje zberaču (`surebet/env_migrations.py`).**
+  Používateľ: „nechcem, aby si bol obmedzený serverovými nastaveniami – spýtaš sa, či môžeš niečo zmeniť, a ja poviem ok alebo nie“.
+  Panel pri uložení zapisuje do `.env` VŠETKY nastavenia, preto zmena predvoľby v `config.py` na serveri nič nezmení. Schválená zmena sa
+  zapíše do `MIGRATIONS` (len pridávať na koniec) a pri prvom štarte novej verzie sa vykoná raz (značka `ENV_MIGRATIONS` v `.env`).
+  Prvá: `OFF_SPORTS` prázdne (hokej zapnutý – zapne aj hokej z PulseScore, ak nie je `PULSESCORE_OFF=1`), `BET365_LIST_MAX_AGE_SEC=600`.
+  Táto zmena je len na vetve `claude/gracious-brown-9hnoyv`; do `main` ju nahráva používateľ (alebo po jeho výslovnom pokyne).
