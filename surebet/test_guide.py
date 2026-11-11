@@ -18,6 +18,8 @@ class Guide(unittest.TestCase):
         self.assertIn("100, 200, 250, 300, 500 €", t)
         self.assertIn("cashout", t)
         self.assertNotIn("href", guide.text(""))
+        self.assertNotIn("href", guide.text(config.GUIDE_URL))      # predvolene bez odkazu
+        self.assertNotIn("Celý návod", guide.text(""))
 
     def test_publish_then_edit(self):
         calls = []

@@ -11,7 +11,7 @@ import requests
 from . import config
 
 STATE = Path("guide_pin.json")
-DEFAULT_URL = "https://claude.ai/artifact/Xju2qLGMoFDedbqNiBAxfA"
+DEFAULT_URL = ""   # bez odkazu na celý návod (rozhodnutie 11. 11.)
 
 
 def text(url: str) -> str:

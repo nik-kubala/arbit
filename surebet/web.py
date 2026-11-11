@@ -865,7 +865,7 @@ def create_app() -> Flask:
         env = envfile.read()
         cfg.TELEGRAM_TOKEN = env.get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
         cfg.TELEGRAM_CHAT_ID = env.get("TELEGRAM_CHAT_ID") or cfg.TELEGRAM_CHAT_ID
-        cfg.GUIDE_URL = env.get("GUIDE_URL") or cfg.GUIDE_URL
+        cfg.GUIDE_URL = env.get("GUIDE_URL", "")     # prázdne = bez odkazu
         out = guide.publish()
         return jsonify(ok=out.startswith("Návod"), output=out)
 
@@ -876,7 +876,7 @@ def create_app() -> Flask:
         env = envfile.read()
         cfg.TELEGRAM_TOKEN = env.get("TELEGRAM_TOKEN") or cfg.TELEGRAM_TOKEN
         cfg.TELEGRAM_CHAT_ID = env.get("TELEGRAM_CHAT_ID") or cfg.TELEGRAM_CHAT_ID
-        cfg.GUIDE_URL = env.get("GUIDE_URL") or cfg.GUIDE_URL
+        cfg.GUIDE_URL = env.get("GUIDE_URL", "")     # prázdne = bez odkazu
         out = guide.check()
         return jsonify(ok=out.startswith("✅"), output=out)
 
