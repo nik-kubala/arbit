@@ -117,11 +117,17 @@ export class TipsportCollector {
     let best = null;
     for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
     if (best) return ['list', best[0]];
-    for (const id of this.ids('hot')) if (this.due(id, 15)) return ['detail', id];
-    const goal = i => i < 60 ? 90 : 300;
-    const todo = this.ids('wanted').map((id, i) => [id, (n - (this.lastDetail.get(id) || 0)) / goal(i), i]).filter(([id, , i]) => this.due(id, goal(i)))
-      .sort((a, b) => b[1] - a[1] || a[2] - b[2]);
-    return todo.length ? ['detail', todo[0][0]] : null;
+    // 11. 11. 2026: tempo 1/s nestačí na všetko, preto pevné poradie (nie pomerné delenie – to natiahlo všetko nad 10 min, čo server už nepoužije):
+    // horúce (blízko surebetu) každých 30 s -> prvých 15 hľadaných po 60 s -> ďalších 45 po 5 min -> ostatné len z voľného času (najstaršie prvé).
+    // Tip pred odoslaním má aj tak vlastné čerstvé overenie (vyššie).
+    const hot = this.ids('hot'), hs = new Set(hot);
+    for (const id of hot) if (this.due(id, 30)) return ['detail', id];
+    const want = this.ids('wanted').filter(id => !hs.has(id)), age = id => n - (this.lastDetail.get(id) || 0);
+    for (const [from, to, goal] of [[0, 15, 60], [15, 60, 300], [60, Infinity, 540]]) {
+      const todo = want.slice(from, to).filter(id => this.due(id, goal)).sort((a, b) => age(b) - age(a));
+      if (todo.length) return ['detail', todo[0]];
+    }
+    return null;
   }
   async step() {
     const job = this.next();

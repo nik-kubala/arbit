@@ -70,6 +70,26 @@ class FirstScanTest(unittest.TestCase):
             main.FIRST_SCAN_WAIT_OTHER = old
 
 
+class AlertsTest(unittest.TestCase):
+    def test_down_remind_recover_block(self):
+        from surebet.alerts import evaluate
+        st, t = {}, 1_000_000.0
+        ok = {"nike": {"last": t - 10}, "doxxbet": {"last": t - 10}, "fortuna": {"last": 0}}
+        self.assertEqual(evaluate(ok, st, t, 300), [])
+        down = {"nike": {"last": t - 10}, "doxxbet": {"last": t - 10}}
+        m = evaluate(down, st, t + 400, 300)                         # obe 410 s bez dát
+        self.assertEqual(len(m), 2)
+        self.assertTrue(all(x.startswith("⚠️") for x in m))
+        self.assertEqual(evaluate(down, st, t + 500, 300), [])        # to isté znova nie
+        self.assertEqual(len(evaluate(down, st, t + 400 + 3 * 3600 + 5, 300)), 2)   # pripomienka po 3 h
+        back = {"nike": {"last": t + 20000}, "doxxbet": {"last": t - 10, "blocked": {"at": 5.0, "status": 403}}}
+        m = evaluate(back, st, t + 20010, 300)
+        self.assertTrue(any(x.startswith("✅") and "Niké" in x for x in m))
+        self.assertTrue(any(x.startswith("⛔") and "DOXXbet" in x and "403" in x for x in m))
+        self.assertEqual([x for x in evaluate(back, st, t + 20020, 300) if "⛔" in x or "✅" in x], [])
+        self.assertNotIn("down_at", st["nike"])
+
+
 class PulseScoreOffTest(unittest.TestCase):
     def test_no_pulsescore_sources_when_off(self):
         from unittest.mock import patch

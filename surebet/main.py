@@ -1927,6 +1927,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         del first_seen[k]
     for sb in surebets:
         first_seen.setdefault(sb.key, now)
+    if not live:                               # upozornenie, keď zberač nepošle dáta / stávkovka blokuje
+        try:
+            from . import alerts
+            alerts.check(notifier, config.ALERT_STALE_MIN, now)
+        except Exception:  # noqa: BLE001
+            log.exception("Upozornenia zberačov zlyhali")
     if not live and config.SEEN_LOG:           # trvalý záznam všetkých nájdených surebetov (aj neodoslaných) – /api/seen
         try:
             global _SEEN

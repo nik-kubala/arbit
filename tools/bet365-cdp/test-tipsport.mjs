@@ -12,7 +12,7 @@ function world(handler, extra = {}) {
       const body = b ? JSON.parse(JSON.parse(b[1])) : null;
       w.busy++; w.maxBusy = Math.max(w.maxBusy, w.busy);
       w.calls.push({path, body, t: w.t});
-      w.t += 0.3;                                   // požiadavka trvá 0,3 s
+      w.t += 0.12;                                  // požiadavka trvá 0,12 s
       const r = await handler(path, body, w);
       w.busy--;
       return JSON.stringify(typeof r === 'number' ? {s: r} : {s: 200, t: JSON.stringify(r)});
@@ -50,7 +50,7 @@ assert.deepEqual(w.calls.slice(0, 4).map(x => x.body && x.body.id).sort(), [16, 
 assert.deepEqual(w.calls.slice(4).map(x => x.path), [detailPath('201'), detailPath('202')]);
 assert.equal(await c.step(), false, 'nič splatné');
 assert.equal(w.maxBusy, 1);
-for (let i = 1; i < w.calls.length; i++) assert.ok(w.calls[i].t - w.calls[i - 1].t >= 1.3, 'medzera od konca požiadavky ≥ 1 s');
+for (let i = 1; i < w.calls.length; i++) assert.ok(w.calls[i].t - w.calls[i - 1].t >= 1.12, 'medzera od konca požiadavky ≥ 1 s');
 assert.equal(c.events, 6);
 const lists = w.sent.filter(x => x.url === TIPSPORT_ORIGIN + LIST_PATH);
 assert.equal(lists.length, 4); assert.equal(new Set(lists.map(x => x.body)).size, 4, 'každý šport má vlastné telo = vlastný súbor na serveri');
@@ -67,14 +67,14 @@ w.verify = {tipsport: [['777', 5009.1]]};         // nová žiadosť o ten istý
 await c.step();
 assert.equal(w.calls.at(-1).path, detailPath('777'));
 
-// horúce zápasy každých 15 s, len pri čerstvom pláne
-w = world(handler); c = new TipsportCollector(w.d);
+// horúce zápasy každých 30 s, len pri čerstvom pláne
+w = world(handler, {cfg: {tipsport_list_sec: 1000}}); c = new TipsportCollector(w.d);
 for (let i = 0; i < 4; i++) await c.step();
 w.plan = {at: w.t, wanted: {tipsport: []}, hot: {tipsport: ['300']}};
 await c.step(); assert.equal(w.calls.at(-1).path, detailPath('300'));
 assert.equal(await c.step(), false);
-w.t += 16; w.plan.at = w.t; await c.step(); assert.equal(w.calls.at(-1).path, detailPath('300'));
-w.t += 16; w.plan.at = w.t - 100; await c.step(); assert.ok(w.calls.at(-1).body, 'starý plán: horúce nie');
+w.t += 31; w.plan.at = w.t; await c.step(); assert.equal(w.calls.at(-1).path, detailPath('300'));
+w.t += 31; w.plan.at = w.t - 100; await c.step(); assert.equal(await c.step(), false, 'starý plán: horúce nie');
 
 // 429: 30 min stop, tempo ×0,75, hlásenie na server, stav uložený; po reštarte platí ďalej
 w = world(() => 429); c = new TipsportCollector(w.d);
@@ -95,4 +95,21 @@ let k = 0; assert.equal(await c.run(() => ++k > 12), 'stopped');
 assert.ok(w.sent.some(x => x.url.endsWith('/__surebet_state') && x.data.site === 'tipsport' && x.data.tab === 'automat'));
 w = world(handler); w.d.evalAsync = async () => JSON.stringify({s: -2, h: 'x'}); c = new TipsportCollector(w.d);
 assert.equal(await c.run(() => false), 'page');
+
+// SIMULÁCIA 40 minút: 10 horúcich + 180 hľadaných, odpoveď 0,12 s.
+{
+  const sim = world(handler); const col = new TipsportCollector(sim.d);
+  const ids = Array.from({length: 180}, (_, i) => String(5000 + i)), hot = ids.slice(0, 10), t0 = sim.t;
+  sim.d.plan = () => ({at: sim.t, wanted: {tipsport: ids}, hot: {tipsport: hot}});
+  await col.run(() => sim.t - t0 >= 2400);
+  const times = {};
+  for (const x of sim.calls) { const k = x.body ? 'L' + x.body.id : x.path.split('/').pop().split('?')[0]; (times[k] = times[k] || []).push(x.t); }
+  const avg = k => times[k] && times[k].length > 1 ? (times[k].at(-1) - times[k][0]) / (times[k].length - 1) : Infinity;
+  const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+  const r = {rate: sim.calls.length / (sim.t - t0), list: avg('L16'), hot: mean(hot.map(avg)), top15: mean(ids.slice(10, 15).map(avg)), mid: mean(ids.slice(15, 60).map(avg)),
+    restSeen: ids.slice(60).filter(k => times[k]).length, maxBusy: sim.maxBusy};
+  console.log('simulácia 40 min:', JSON.stringify(Object.fromEntries(Object.entries(r).map(([k, v]) => [k, +v.toFixed(2)]))));
+  assert.ok(r.rate <= 1); assert.equal(r.maxBusy, 1);
+  assert.ok(r.list <= 36 && r.hot <= 40 && r.top15 <= 80 && r.mid <= 420, JSON.stringify(r));
+}
 console.log('tipsport: všetky testy prešli');
