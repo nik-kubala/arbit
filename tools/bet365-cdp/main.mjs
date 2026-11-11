@@ -35,7 +35,9 @@ function loadConfig() {
     skip: typeof c.skip === 'string' && c.skip.trim() ? c.skip.trim() : 'esoccer|virtu',
     serverTargets: c.server_targets === true,       // true = v nezávislom režime čítať navyše aj zápasy a tenisové zoznamy, ktoré si žiada server
     // Športy nezávislého režimu: futbal (ligy, prehľady oblastí, detaily) a tenis (turnaje – víťaz zápasu). Napr. ["soccer"] = len futbal.
-    sports: Array.isArray(c.sports) && c.sports.length ? c.sports.filter(s => ['soccer', 'tennis'].includes(s)) : ['soccer', 'tennis']};
+    sports: (s => s.length ? s : ['soccer', 'tennis'])((Array.isArray(c.sports) ? c.sports : []).filter(s => ['soccer', 'tennis'].includes(s))),
+    // Zavreté trhy na detaile zápasu, ktoré sa majú rozbaliť kliknutím na NADPIS trhu (nikdy kurz): predvolene dvojitá šanca. [] = nič.
+    expand: Array.isArray(c.expand) ? c.expand.filter(x => typeof x === 'string').slice(0, 6) : ['Dvojitá šanca', 'Double Chance']};
 }
 // Čítačka stránky je spoločná s rozšírením – jeden súbor, aby sa oprava prejavila na oboch miestach.
 const DOM_PATHS = [path.join(HERE, 'bet365-dom.js'), path.join(HERE, '..', 'chrome-rozsirenie', 'bet365-dom.js'),
@@ -160,7 +162,7 @@ async function session(planner) {
   stats.connected = true; stats.lanes = {};
   say('Pripojené na Chrome. Kariet: ' + names.length + ' (1: overenia tipov a detaily, 2: zoznamy, 3: zoznamy + detaily, 4: detaily).');
   let stop = false;
-  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap, altAh: cfg.altAh, altStat, standalone: cfg.standalone,
+  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap, altAh: cfg.altAh, altStat, standalone: cfg.standalone, expand: cfg.standalone ? cfg.expand : [],
     gcEvery: cfg.gcEvery, recycleSec: cfg.recycleMin * 60, recycle: async () => { const nt = await recycleTab(name, tabs[name]); tabs[name] = nt; return nt; },
     stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});
   const results = await Promise.all(names.map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));

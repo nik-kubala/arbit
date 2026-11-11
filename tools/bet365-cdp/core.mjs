@@ -50,7 +50,7 @@ export function matchesRoute(actual, expected) {
 export function readExpression(domSrc, o) {
   return `(() => { const module = {exports: {}};
 ${domSrc}
-;const R = module.exports, o = ${JSON.stringify({now: o.now, prev: o.prev || [], clickAsian: !!o.clickAsian, keyAsian: !!o.keyAsian, diag: !!o.diag, heads: !!o.heads, expand: o.expand || [], mem: !!o.mem, catalog: o.catalog === true ? 'soccer' : (o.catalog || '')})};
+;const R = module.exports, o = ${JSON.stringify({now: o.now, prev: o.prev || [], clickAsian: !!o.clickAsian, keyAsian: !!o.keyAsian, diag: !!o.diag, heads: !!o.heads, expand: o.expand || [], expandKey: !!o.expandKey, mem: !!o.mem, catalog: o.catalog === true ? 'soccer' : (o.catalog || '')})};
 // Stránka ligy má po prepnutí trhu v adrese príponu (…/E<liga>/G981/N0/, naživo 11. 11. 2026) – pre čítačku aj server je to ten istý zoznam.
 const prev = new Map(o.prev), href = location.href.replace(/(\\/D1002\\/E\\d{1,12}\\/G\\d{1,6}\\/)N\\d{1,3}\\/$/, '$1'), main = document.querySelector('[role="main"]');
 const text = main ? (main.textContent || '') : '', body = document.body ? (document.body.textContent || '') : '';
@@ -73,6 +73,9 @@ if (R.listId(href)) {
   if (data && o.expand && o.expand.length) {      // zavretý trh (napr. Dvojitá šanca): kliknutie len na NADPIS trhu
     for (const card of document.querySelectorAll('[role="main"] .rrb-48')) {
       const heading = card.querySelector('.rrb-e638');
+      // Ako pri alternatívnom AH (11. 11. naživo): kliknutie trh neotvorí, Enter na nadpise (tlačidlo) áno -> nadpis dostane zameranie
+      // a Enter pošle automat. Kliknutie myšou ostáva len pre prostredie bez klávesu.
+      if (heading && o.expandKey && o.expand.includes((heading.textContent || '').trim()) && !card.querySelector('.rgl-43895c')) { const btn = card.querySelector('[role="button"]') || heading; if (typeof btn.focus === 'function') { btn.focus(); if (document.activeElement === btn) { out.expandFocus = true; break; } } }
       if (heading && o.expand.includes((heading.textContent || '').trim()) && !card.querySelector('.rgl-43895c')) { const b = heading.getBoundingClientRect(); if (b.width && b.top > 0 && b.bottom < innerHeight) out.expandAt = [Math.round(b.left + Math.min(b.width / 2, 60)), Math.round(b.top + b.height / 2)]; }
     }
   }
@@ -232,7 +235,7 @@ export class StandalonePlanner extends Planner {
     for (const id of Array.isArray(this.o.regions) ? this.o.regions : (this.o.sports.includes('soccer') ? REGIONS : [])) if (numId(String(id))) for (const view of ['near', 'mid']) this.regions.set(id + '|' + view, {id: String(id), view, visited: 0, hold: 0});
     this.merged = new Map();         // 'J12|h2h' -> {near: riadky, mid: riadky} – posledné riadky každého zobrazenia (na zlúčené odoslanie)
     this.cat = new Map(this.o.sports.filter(s => CATALOGS[s]).map(s => [s, {at: 0, tried: 0}]));       // katalóg líg každého športu: kedy načítaný / skúšaný
-    this.changed = 0;
+    this.changed = 0; this.born = now();
   }
   get catalogAt() { return (this.cat.get('soccer') || {at: 0}).at; }
   set catalogAt(v) { const c = this.cat.get('soccer'); if (c) c.at = v; }
@@ -250,7 +253,7 @@ export class StandalonePlanner extends Planner {
     for (const [lid, [region, name]] of ids) {
       const l = this.leagues.get(lid);
       if (l) { l.name = name; l.region = region; }
-      else this.leagues.set(lid, {lid, name, region, state: 'new', next: 0, visited: 0, n: 0, hold: 0});
+      else this.leagues.set(lid, {lid, name, region, state: 'new', next: 0, visited: 0, n: 0, hold: 0, added: n});
     }
     for (const [lid, l] of this.leagues) if (lid[0] === C.prefix && !ids.has(lid) && l.state !== 'ok') this.leagues.delete(lid);       // liga z ponuky zmizla
     c.at = this.changed = n;
@@ -269,7 +272,7 @@ export class StandalonePlanner extends Planner {
       if (start > n && (!next || start < next)) next = start;
       if (!soccer) continue;        // tenis: víťaz zápasu je už v zozname turnaja, detail netreba
       const old = this.fixtures.get(fi);
-      this.fixtures.set(fi, {event_id: fi, home, away, start, comp: lid[0] === 'E' ? id : (old && old.comp) || '', seen: n});
+      this.fixtures.set(fi, {event_id: fi, home, away, start, comp: lid[0] === 'E' ? id : (old && old.comp) || '', seen: n, first: (old && old.first) || n});
     }
     // zápasy, ktoré sa už začali alebo ich 6 h žiadna stránka neukázala, zabudnúť
     for (const [fi, f] of this.fixtures) if (f.start < n - 600 || n - f.seen > 6 * 3600) this.fixtures.delete(fi);
@@ -320,7 +323,8 @@ export class StandalonePlanner extends Planner {
     let L = null, sL = 0;
     for (const l of this.leagues.values()) {
       if (this.inflight.has(l.lid) || l.hold > n) continue;
-      const s = l.state === 'new' ? 1.5 : (n - l.visited) / this.every(l, n);
+      // Nová liga čaká čoraz naliehavejšie (inak by ju pri plnej vyťaženosti navždy predbiehali už čítané – kontrola kódu 11. 11.).
+      const s = l.state === 'new' ? 1.5 + Math.max(0, n - (l.added || n)) / 1800 : (n - l.visited) / this.every(l, n);
       if (s <= sL) continue;
       // Ďalšie trhy (góly, obidva skórujú, dvojitá šanca) Bet365 v zozname futbalovej ligy ponúka len pri blízkych zápasoch: skúšať
       // ich iba keď sa v lige hrá do marketHours a trh tam pri poslednej návšteve nechýbal (inak hodinu neskúšať). Tenis: len víťaz.
@@ -330,7 +334,7 @@ export class StandalonePlanner extends Planner {
     // Prehľady oblastí: „najbližších 12 hodín“ častejšie (aj s ďalšími trhmi), bežné zobrazenie redšie.
     for (const r of this.regions.values()) {
       if (this.inflight.has('J' + r.id) || r.hold > n) continue;
-      const s = r.visited ? (n - r.visited) / VIEW_SEC[r.view] : (r.view === 'near' ? 2 : 1.6);
+      const s = r.visited ? (n - r.visited) / VIEW_SEC[r.view] : (r.view === 'near' ? 2 : 1.6) + Math.max(0, n - this.born) / 1800;
       if (s <= sL) continue;
       L = {kind: 'list', target: 'J' + r.id, view: r.view, url: regionRoute(r.id, r.view), markets: r.view === 'near' ? this.o.markets.filter(m => !(r.no && r.no[m] > n)) : []}; sL = s;
     }
@@ -348,7 +352,7 @@ export class StandalonePlanner extends Planner {
     for (const f of this.fixtures.values()) {
       if (f.start <= n || f.start > max) continue;
       const h = (f.start - n) / 3600;
-      cand.set(f.event_id, {t: this.target(f), every: h < 3 ? 300 : h < 12 ? 600 : h < 24 ? 1200 : 2400});
+      cand.set(f.event_id, {t: this.target(f), first: f.first, every: h < 3 ? 300 : h < 12 ? 600 : h < 24 ? 1200 : 2400});
     }
     for (const t of this.o.serverTargets ? super.details() : []) {
       const every = [120, 240][t.priority ?? 2] || 480, c = cand.get(t.event_id);
@@ -358,7 +362,7 @@ export class StandalonePlanner extends Planner {
     for (const [id, c] of cand) {
       if (this.inflight.has(id) || this.skipDetail(c.t)) continue;
       const last = this.visited.get(id) || 0;
-      const s = last ? (n - last) / c.every : 2 + 1 / (1 + Math.max(0, (c.t.start - n) / 3600));       // nový zápas: prednosť, skôr začínajúce prvé
+      const s = last ? (n - last) / c.every : 2 + 1 / (1 + Math.max(0, (c.t.start - n) / 3600)) + Math.max(0, n - (c.first || n)) / 1800;       // nový zápas: prednosť, skôr začínajúce prvé; čakajúci čoraz naliehavejší
       if (s > sD) { D = c.t; sD = s; }
     }
     if (sL < 1) L = null;
@@ -408,7 +412,9 @@ export class StandalonePlanner extends Planner {
   }
   // Stav sa ukladá na disk, aby reštart programu nezačínal katalóg a ligy odznova.
   // `mode: 1` = zápisy „nie je“ vznikli už s rozpoznávaním oklieštěného obsahu (staršie súbory ich majú aj z neho -> nenačítať).
-  dump() { return {v: 1, mode: 1, catalogs: Object.fromEntries([...this.cat].map(([k, c]) => [k, c.at])), leagues: [...this.leagues.values()], fixtures: [...this.fixtures.values()], gone: [...this.gone], noAsian: [...this.noAsian]}; }
+  dump() { return {v: 1, mode: 1, catalogs: Object.fromEntries([...this.cat].map(([k, c]) => [k, c.at])), leagues: [...this.leagues.values()], fixtures: [...this.fixtures.values()], gone: [...this.gone], noAsian: [...this.noAsian],
+    // kedy sa čo naposledy čítalo – reštart programu (každá úprava súborov) inak všetko berie ako nikdy nevidené
+    regions: [...this.regions].map(([k, r]) => [k, r.visited]), visited: [...this.visited].filter(([id]) => this.fixtures.has(id))}; }
   load(s) {
     if (!s || s.v !== 1) return;
     for (const [sport, c] of this.cat) c.at = Number((s.catalogs || {})[sport]) || (sport === 'soccer' ? Number(s.catalogAt) || 0 : 0);
@@ -422,7 +428,10 @@ export class StandalonePlanner extends Planner {
         next: Number(l.next) || 0, visited: Number(l.visited) || 0, n: Number(l.n) || 0, hold: 0});
     }
     for (const f of Array.isArray(s.fixtures) ? s.fixtures : []) if (f && numId(f.event_id) && Number.isFinite(f.start))
-      this.fixtures.set(f.event_id, {event_id: f.event_id, home: String(f.home || ''), away: String(f.away || ''), start: f.start, comp: String(f.comp || ''), seen: Number(f.seen) || 0});
+      this.fixtures.set(f.event_id, {event_id: f.event_id, home: String(f.home || ''), away: String(f.away || ''), start: f.start, comp: String(f.comp || ''), seen: Number(f.seen) || 0, first: Number(f.first) || Number(f.seen) || 0});
+    const n = this.now(), past = v => Number.isFinite(v) && v > 0 && v <= n;
+    for (const e of Array.isArray(s.regions) ? s.regions : []) { const r = Array.isArray(e) && this.regions.get(e[0]); if (r && past(e[1])) r.visited = e[1]; }
+    for (const e of Array.isArray(s.visited) ? s.visited : []) if (Array.isArray(e) && this.fixtures.has(e[0]) && past(e[1])) this.visited.set(e[0], e[1]);
   }
 }
 
@@ -564,7 +573,7 @@ async function visitLoop(job, d, url, isList, entered) {
   const wantMain = !isList && job.phase === 'main';
   const wantAsian = !isList && football(job.target) && job.target.markets.some(k => k.startsWith('ah_')) && !(d.asianOff && d.asianOff(job.target));
   let prev = [], last = '', asked = false, askedAt = 0, matchedAt = 0, readyAt = 0, rows = -1, rowsAt = 0, lastList = null, lastHref = url;
-  let stage = 'main', tabAt = 0, tabTry = 0, ahAt = 0, expanded = false, cellsAt = 0;
+  let stage = 'main', tabAt = 0, tabTry = 0, ahAt = 0, expanded = false, expandedAt = 0, cellsAt = 0;
   const fin = extra => ({status: 'done', t, ...extra});
   // Alternatívne čiary AH sa na Bet365 otvoria len niekedy (11. 11. 2026 naživo: 2 min áno na všetkých kartách, potom dlho nie,
   // bez zmeny u nás). `altStat` je spoločný pre všetky karty: po 8 neúspechoch za sebou sa Enter skúša len pri každej 15. návšteve
@@ -583,7 +592,7 @@ async function visitLoop(job, d, url, isList, entered) {
     const clickAsian = altAh && stage === 'asian' && !asked;
     let r;
     try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, clickAsian, keyAsian: clickAsian && !!d.tab.key, diag: stage === 'main' && wantAsian, heads: stage === 'asian',
-      expand: stage === 'main' && !isList && !expanded ? (d.expand || []) : []}))); }
+      expand: stage === 'main' && !isList && !expanded ? (d.expand || []) : [], expandKey: !!d.tab.key}))); }
     catch (e) {
       if (d.tab.closed) return {status: 'closed'};
       if (age >= 20) return {status: 'fail', reason: 'stránka neodpovedá'};
@@ -600,7 +609,8 @@ async function visitLoop(job, d, url, isList, entered) {
     }
     if (t.route == null) t.route = +age.toFixed(2);
     prev = r.prev || []; lastHref = r.href;
-    if (r.expandAt && !expanded && d.tab.click) { expanded = true; try { await d.tab.click(r.expandAt[0], r.expandAt[1]); } catch (_) {} }
+    if (r.expandFocus && !expanded && d.tab.key) { expanded = true; expandedAt = now; try { await d.tab.key('Enter'); } catch (_) {} }
+    else if (r.expandAt && !expanded && d.tab.click) { expanded = true; expandedAt = now; try { await d.tab.click(r.expandAt[0], r.expandAt[1]); } catch (_) {} }
     if (stage === 'asian' && (r.unavailable || (r.nocontent && now - tabAt >= 1) || now - tabAt >= (altAh ? 6 : 3))) { altDone(0); return fin({noAsian: !ahAt, href: r.href, nocontent: r.nocontent, heads: r.heads, keys: ((r.data || {}).markets || []).map(m => m.key), un: r.unavailable}); }
     if (r.unavailable && age >= 2.5) {      // Bet365 zápas neponúka -> server tip s týmto zápasom nepošle
       // V oklieštenom režime to neplatí (ten istý zápas je o pár minút dostupný): serveru nič nehlásiť, skúsiť čoskoro znova.
@@ -618,7 +628,8 @@ async function visitLoop(job, d, url, isList, entered) {
       const sig = JSON.stringify(data), mk = data.markets || [];
       // Odoslať hneď, ako sú ceny na stránke (overenie tipu nečaká); pri zmene ceny počas návštevy znova.
       // t.ups = koľkokrát sa počas návštevy odoslali ceny (2+ = živá hodnota prepísala prvý, uložený obraz) – vidno vo visits.log
-      if (mk.length && sig !== last) { await d.upload({url: lastHref, captured_at: now, data}); last = sig; t.ups = (t.ups || 0) + 1; }
+      // t.k = ktoré druhy trhov odišli (h2h, totals, ah, btts, dnb, dc) – vidno vo visits.log
+      if (mk.length && sig !== last) { await d.upload({url: lastHref, captured_at: now, data}); last = sig; t.ups = (t.ups || 0) + 1; t.k = [...new Set([...(t.k ? t.k.split(',') : []), ...mk.map(m => m.key.split('_')[0])])].join(','); }
       if (stage === 'asian') {
         if (!ahAt && mk.some(m => m.key.startsWith('ah_')) && sameEvent(r.href, id) && !matchesRoute(r.href, url)) { ahAt = now; t.ah = +age.toFixed(2); }
         // Bez klikania na alternatívne čiary netreba čakať celé 3 s: hlavný trh je vykreslený a 0,6 s nedal čiaru na .5
@@ -642,7 +653,8 @@ async function visitLoop(job, d, url, isList, entered) {
       // 11. 11. 2026 (naživo): stránka najprv vykreslí uložený (starší) kurz a živú hodnotu doplní o 0,2–0,5 s neskôr
       // (2 z 9 zápasov: 1X2 2.70 -> 2.50, 3.20 -> 3.70). Po prvom zobrazení preto ešte SETTLE_SEC počkať – zmenená cena
       // sa odošle znova (vyššie), takže server dostane živú hodnotu, nie prvý obraz.
-      if (readyAt && age >= (wantAsian ? 1.5 : 2.5) && now - readyAt >= SETTLE_SEC) {
+      // po rozbalení zavretého trhu (dvojitá šanca) ešte 0,8 s na vykreslenie jeho cien
+      if (readyAt && age >= (wantAsian ? 1.5 : 2.5) && now - readyAt >= SETTLE_SEC && (!expandedAt || now - expandedAt >= 0.8 || mk.some(m => m.key === 'dc'))) {
         if (!wantAsian) return fin({n: mk.length, en: r.en});
         if (d.dump) { try { await d.dump(id + '-main'); } catch (_) {} }
         let c = 'none'; try { c = await d.tab.evaluate(asianTabExpression(0)); } catch (_) {}
@@ -691,7 +703,7 @@ export async function runLane(d) {
     lastNav = d.now();
     try {
       res = await visit(cur, {tab: d.tab, domSrc: d.domSrc(), now: d.now, sleep: d.sleep, upload: d.upload, period: d.planner.period(),
-        preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t), altAh: d.altAh, altStat: d.altStat,
+        expand: d.expand, preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t), altAh: d.altAh, altStat: d.altStat,
         onList: P0.observeList ? (id, list, mem) => P0.observeList(id, list, mem) : null, onCatalog: P0.setCatalog ? (rows, sport) => P0.setCatalog(rows, sport) : null,
         merge: P0.mergeList ? (j, market, list, at) => P0.mergeList(j, market, list, at) : null,
         note: P0.note ? r => P0.note(r) : null, degraded: P0.degraded ? () => P0.degraded() : null});

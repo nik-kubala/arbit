@@ -481,3 +481,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `bet365-unavailable-v1`, zápas skúsi o 5 min (`soft` vo visits.log), nezapisuje „bez AH“, ligu so zápasmi nevyradí; po návrate plného
   obsahu zápisy „nie je“ zmaže a overí hneď. `deg: true` vo visits.log = návšteva v oklieštenom obsahu. Neobchádzame to.
   Nedorobené: hokej/volejbal a ďalšie trhy (dvojitá šanca, 1. polčas, bez remízy) v nezávislom režime; server zoznamy hokej/volejbal nevie.
+- **11. 11. 2026 ~22:00: detail zápasu číta 6 druhov trhov (h2h, totals, btts, dnb, dc, ah).** Dvojitá šanca je na detaile zavretá: kliknutie
+  ju neotvorí, Enter na nadpise (tlačidlo `.rrb-75`) áno -> `expand` v config.json (predvolene dvojitá šanca), `expandFocus` + `Tab.key`.
+  Popis bunky je „Turecko alebo remíza“ (malé r) – čítačka opravená. `t.k` vo visits.log = druhy odoslaných trhov. Plný obsah Bet365
+  sa vrátil ~18:50 a držal sa hodiny (120 líg so zápasmi namiesto 72). Góly 1. polčasu sú na záložke „Polčas“ a server ich z Chrome
+  neprijíma (`1h_totals_` chýba vo `validate`) – nedorobené. Hokej/volejbal: katalógy `#/AS/B17/K^5/` (32 líg) a `#/AS/B91/K^5/` (63),
+  stránka ligy `#/AC/B17/C<súťaž>/D48/E972/F10/` resp. `#/AC/B91/C<súťaž>/D48/E910000/F4/` má na riadok víťaza, celkový počet a hendikep
+  (6 cien); detail `#/AC/B<šport>/C<súťaž>/D19/E<číslo>/F19/` (E nie je FI). Server zoznamy hokej/volejbal nepozná – nedorobené.

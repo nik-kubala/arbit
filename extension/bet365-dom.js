@@ -118,7 +118,7 @@
         if (cells.length !== 3 || cells.some(c => c.matches('[aria-disabled="true"], [disabled]'))) continue;
         for (const c of cells) {
           const l = text(c.querySelector('.rgl-c1e976'));
-          const h = l.includes(names[0]), a = l.includes(names[1]), d = /Remíza|Draw/.test(l);
+          const h = l.includes(names[0]), a = l.includes(names[1]), d = /remíza|draw/i.test(l);      // naživo 11. 11.: „Turecko alebo remíza“ (malé r)
           const side = h && d && !a ? '1X' : a && d && !h ? 'X2' : h && a && !d ? '12' : null;
           if (!side || side in prices) { prices = {}; break; }
           prices[side] = Number(text(c.querySelector('.rgl-4a5de5')));
