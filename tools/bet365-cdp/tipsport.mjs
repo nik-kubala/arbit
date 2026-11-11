@@ -30,8 +30,9 @@ export function trimDetail(d) {      // zhodné s extension/inject.js
 }
 export const countMatches = d => ((d && d.offerSuperSports) || []).reduce((n, ss) => n + ((ss.tabs[0] || {}).offerCompetitionAnnuals || []).reduce((k, ca) => k + (ca.matches || []).length, 0), 0);
 
-export const fetchExpression = (path, body) => `(async () => { try {
-  if (!/(^|\\.)tipsport\\.sk$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
+// host = stránka, v ktorej sa požiadavka smie vykonať (tipsport.sk; pre druhý kanál chance.sk – chance.mjs)
+export const fetchExpression = (path, body, host = 'tipsport.sk') => `(async () => { try {
+  if (!/(^|\\.)${host.replace(/\./g, '\\.')}$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
   if (!r.ok) return JSON.stringify({s: r.status});
   const t = await r.text();
@@ -123,9 +124,12 @@ export class TipsportCollector {
     // Tip pred odoslaním má aj tak vlastné čerstvé overenie (vyššie).
     const hot = this.ids('hot'), hs = new Set(hot);
     for (const id of hot) if (this.due(id, 30)) return ['detail', id];
-    const want = this.ids('wanted').filter(id => !hs.has(id)), age = id => n - (this.lastDetail.get(id) || 0);
+    // Druhý kanál (chance.mjs, tie isté zápasy a kurzy): zápasy, ktoré si práve berie, tu vynecháme. Keď druhý kanál nebeží
+    // alebo stojí, neberie nič a všetko ostáva tu (ako doteraz). Overenia tipov, zoznamy a horúce zápasy idú vždy odtiaľto.
+    const pa = this.d.partner && this.d.partner();
+    const want = this.ids('wanted').filter(id => !hs.has(id)).map((id, i) => (pa && pa.takes(id, i) ? null : id)), age = id => n - (this.lastDetail.get(id) || 0);
     for (const [from, to, goal] of [[0, 15, 60], [15, 60, 300], [60, Infinity, 540]]) {
-      const todo = want.slice(from, to).filter(id => this.due(id, goal)).sort((a, b) => age(b) - age(a));
+      const todo = want.slice(from, to).filter(id => id && this.due(id, goal)).sort((a, b) => age(b) - age(a));
       if (todo.length) return ['detail', todo[0]];
     }
     return null;
