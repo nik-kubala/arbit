@@ -25,11 +25,13 @@ STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk
              "de", "la", "1", "mhk", "jhc", "mhc"}   # mhk/jhc/mhc = ruské juniorky (MHL) – obe strany ich majú
 # Slová, ktoré odlišujú iný tím toho istého klubu (B-tím, juniori, ženy) – musia sedieť presne
 MARKERS = {"b", "c", "ii", "iii", "u17", "u18", "u19", "u20", "u21", "u23", "w", "women", "woman", "zeny",
-           "fem", "feminino", "femenino", "ladies", "res", "reserves", "youth", "academy", "juniors", "dorost"}
+           "fem", "feminino", "femenino", "ladies", "res", "reserves", "youth", "academy", "juniors", "dorost",
+           "wfc", "lfc", "dff"}     # 11. 11.: Fortuna „Everton WFC – Durham LFC“, „Hammarby IF DFF“ = ženy
 
 
 _SAME = {"w": "women", "woman": "women", "zeny": "women", "fem": "women", "feminino": "women",
-         "femenino": "women", "ladies": "women", "res": "reserves", "ii": "b", "juniors": "youth"}
+         "femenino": "women", "ladies": "women", "res": "reserves", "ii": "b", "juniors": "youth",
+         "wfc": "women", "lfc": "women", "dff": "women"}
 
 
 def _markers(tokens: list[str]) -> set[str]:
@@ -85,9 +87,16 @@ COUNTRIES_CS = {
     "kolumbie": "colombia", "ekvador": "ecuador", "egypt": "egypt", "slovakia": "slovakia",
 }
 STOPWORDS |= {"republic", "bk", "nk", "hk", "if", "ik", "zbrojovka"}   # "Czech Republic" = "Česko", "BK Hacken" = "Häcken"
+# 11. 11. (nespárované zápasy z panela): „HC Slovan“ = „Slovan Bratislava“, „AD Isidro Metapan“, „Avt. Yekaterinburg“,
+# „SKA St. Petersburg“, brazílske štáty pri kluboch („Londrina PR“, „Nautico PE“, „Suzano Volei SP“), „Volei/Esporte Clube“
+STOPWORDS |= {"hc", "ad", "avt", "st", "volei", "esporte", "clube",
+              "pr", "pe", "sp", "rj", "rs", "mg", "ba", "ce", "pb", "rn", "go", "pa", "ms", "mt", "al", "pi", "ma"}
 CITY = {"munich": "munchen", "prague": "praha", "vienna": "wien", "cologne": "koln", "turin": "torino",
         "milan": "milano", "rome": "roma", "lisbon": "lisboa", "belgrade": "beograd", "warsaw": "warszawa",
-        "bucharest": "bucuresti", "bukurest": "bucuresti", "bukarest": "bucuresti"}
+        "bucharest": "bucuresti", "bukurest": "bucuresti", "bukarest": "bucuresti",
+        # 11. 11.: SK/CZ prepisy ruských a čínskych klubov
+        "petrohrad": "petersburg", "peterburg": "petersburg", "sanktpeterburg": "petersburg",
+        "din": "dynamo", "dinamo": "dynamo", "sanghaj": "shanghai", "tajfun": "taifun"}
 
 
 # Kluby, ktoré stávkovky volajú úplne inak (doplniť podľa auditu párovania): názov -> spoločný názov
@@ -133,6 +142,10 @@ def normalize(name: str) -> str:
     doubles = "/" in name
     lower_orig = name.lower()
     name = re.sub(r"\s+Ž$", " women", name.strip())   # Tipsport: "Chemik Police Ž" = ženy
+    # Niké: „Everton ž.“ = ženy (malé ž s bodkou). 11. 11.: nerozpoznané -> „Real Madrid“ by sa spojil s „Real Madrid ž.“
+    name = re.sub(r"\s+ž\.?$", " women", name, flags=re.I)
+    # krajina klubu v zátvorke („Alianza FC (SLV)“ / „Alianza FC(SAL)“) – stávkovky ju píšu rôzne, nič nerozlišuje
+    name = re.sub(r"\s*\(\s*[A-Z]{3}\s*\)", "", name)
     if doubles:                                       # "Melichar-Martinez N." = "Nicole Melichar" (prvé priezvisko)
         name = re.sub(r"(\w)-\w+", r"\1", name)
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
@@ -175,8 +188,11 @@ def _initials_match(short: list[str], full: list[str]) -> bool:
 def _contained(short: list[str], full: list[str]) -> bool:
     """'leeds' v 'leeds united', 'hamburg' v 'hamburger' – každé slovo kratšieho názvu
     je začiatkom niektorého slova dlhšieho (min. 4 znaky)."""
-    if not short or len(short) > len(full) or max(len(t) for t in short) < 4:
+    if not short or len(short) > len(full):
         return False
+    if max(len(t) for t in short) < 4:
+        # krátke názvy („AIK“, „Ski“, „UTE“): len keď je každé slovo celé aj v dlhšom názve – „AIK“ = „AIK Stockholm“
+        return min(len(t) for t in short) >= 3 and all(t in full for t in short)
     return all(any(f.startswith(t) or (len(f) >= 4 and t.startswith(f)) for f in full) for t in short)
 
 
@@ -247,7 +263,9 @@ LOOSE_TIME = {"tennis": timedelta(hours=8), "soccer": timedelta(minutes=65), "ic
               "volleyball": timedelta(hours=2), "esports": timedelta(minutes=90)}
 
 
-WIDE_SCAN = {"tennis"}          # športy s málo zápasmi – kandidáti z celého okna LOOSE_TIME (nielen ±1 interval)
+# Kandidáti z celého okna LOOSE_TIME (nielen ±1 interval). 11. 11.: aj ostatné športy – „Sutjeska – Leotar“ mal na Bet365
+# čas o 30 min iný a do porovnania sa vôbec nedostal (predvýber podľa začiatkov slov to drží rýchle)
+WIDE_SCAN = {"tennis", "soccer", "icehockey", "volleyball"}
 
 
 def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str | None:
@@ -273,6 +291,10 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
             # tenis: hráč nehrá dvakrát za deň s tým istým súperom -> stačí 0.9 ("Coleman Wong" = "Wong Chak Lam Coleman")
             need = 0.9 if a.sport == "tennis" else 0.95
             if s1 >= need and s2 >= need:
+                return rel
+            # 11. 11.: jeden tím rovnaký, druhý len doplnený („Leotar“ = „Leotar Trebinje“, „Bourges Foot“ = „Bourges Foot 18“);
+            # tím nehrá dva zápasy v rozpätí LOOSE_TIME. Markery (ženy, B, U19) sú už overené v similarity.
+            if max(s1, s2) >= 0.95 and min(s1, s2) >= 0.9:
                 return rel
             continue
         # obe mená sedia, alebo jedno sedí takmer presne a druhé aspoň čiastočne
