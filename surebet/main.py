@@ -753,6 +753,45 @@ def _market_families(events: list) -> dict:
 
 
 _NEAR = {"at": 0.0, "rows": []}
+_MDIFF = {"at": 0.0, "data": None}
+
+
+def _match_diff(pair_sources: list, events: list) -> dict | None:
+    """Párovanie v2 naživo bez rizika (11. 11. 2026): raz za 5 min zlúči tie isté zdroje aj druhou verziou pravidiel
+    (MATCH_V2 opačne) a vypíše rozdiel – zápasy, ktoré by druhá verzia spojila navyše / rozdelila. Členstvo podľa
+    objektov kurzov (Quote sa pri zlučovaní nekopíruje)."""
+    if time.time() - _MDIFF["at"] < 300:
+        return _MDIFF["data"]
+    _MDIFF["at"] = time.time()
+    other = merge_sources(pair_sources, v2=not config.MATCH_V2)
+
+    def groups(evs):
+        g = {}
+        for i, ev in enumerate(evs):
+            for outs in ev.markets.values():
+                for qs in outs.values():
+                    for q in qs:
+                        g[id(q)] = i
+        return g
+
+    def label(ev):
+        books = sorted({q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs})
+        return f"{ev.sport} {ev.start.strftime('%d.%m %H:%M')} {ev.home} – {ev.away} [{', '.join(books[:5])}]"
+
+    def joins(a_evs, b_evs):
+        ga = groups(a_evs)
+        rows = []
+        for ev in b_evs:
+            parts = sorted({ga[id(q)] for outs in ev.markets.values() for qs in outs.values() for q in qs if id(q) in ga})
+            if len(parts) > 1:
+                rows.append([label(a_evs[i]) for i in parts])
+        return rows
+
+    cur, alt = ("v2", "v1") if config.MATCH_V2 else ("v1", "v2")
+    _MDIFF["data"] = {"active": cur, "other": alt, "at": time.time(), "events_active": len(events), "events_other": len(other),
+                      "other_joins": joins(events, other)[:150],   # druhá verzia SPOJÍ navyše (tieto skupiny)
+                      "other_splits": joins(other, events)[:150]}  # druhá verzia ROZDELÍ (aktívna ich spája)
+    return _MDIFF["data"]
 
 
 def _near_misses(events: list) -> list:
@@ -1660,6 +1699,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         except Exception:  # noqa: BLE001
             log.exception("Bet365 zoznamy z Chrome zlyhali")
     events = merge_sources(pair_sources)
+    if not live and feed is not None:
+        _safe(_match_diff, pair_sources, events)    # porovnanie párovania v1/v2 (diagnostika, raz za 5 min)
     _tipsport_prefer_web(events)
     market_events = None
     if not live and config.MARKET_DEFS:          # regionálne trhy: vlastný sken; ich stávkovky nejdú do hlavného
@@ -1995,6 +2036,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "league_gaps": _safe(_league_gaps, events) if not live else None,
             "market_families": _safe(_market_families, events) if not live else None,
             "near_misses": _safe(_near_misses, events) if not live else None,
+            "match_diff": _MDIFF["data"] if not live else None,
             "ext_check": _safe(_ext_check, events) if not live else None,
         })
     except OSError:

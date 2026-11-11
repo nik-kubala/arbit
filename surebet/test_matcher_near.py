@@ -67,14 +67,35 @@ class NearMissPairs(unittest.TestCase):
         for i, (lab, sport, dt, a, b) in enumerate(P):
             if a in OPEN:
                 continue
-            got = "T" if len(merge_sources([[_ev(sport, a, 0, 2 * i)], [_ev(sport, b, dt, 2 * i + 1)]])) == 1 else "F"
+            got = "T" if len(merge_sources([[_ev(sport, a, 0, 2 * i)], [_ev(sport, b, dt, 2 * i + 1)]], v2=True)) == 1 else "F"
             if got != lab:
                 wrong.append(f"{lab}->{got}: {a} ~ {b}")
         self.assertEqual(wrong, [])
 
     def test_women_not_merged_with_men(self):
-        m = merge_sources([[_ev("soccer", "Real Madrid – Barcelona", 0, 1)], [_ev("soccer", "Real Madrid ž. – Barcelona ž.", 0, 2)]])
+        m = merge_sources([[_ev("soccer", "Real Madrid – Barcelona", 0, 1)], [_ev("soccer", "Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)
         self.assertEqual(len(m), 2)
+
+
+    def test_v1_unchanged(self):
+        """Bez MATCH_V2 platia pôvodné pravidlá: z týchto dvojíc sa spoja len tie, ktoré sa spájali aj predtým (12/37 správne)."""
+        merged = [a for i, (lab, sport, dt, a, b) in enumerate(P)
+                  if len(merge_sources([[_ev(sport, a, 0, 2 * i)], [_ev(sport, b, dt, 2 * i + 1)]], v2=False)) == 1]
+        self.assertEqual(merged, ["Real Madrid – Barcelona"])   # pôvodná chyba ž. (preto v2)
+
+    def test_match_diff(self):
+        from . import main as m
+        src = [[_ev("soccer", "Everton WFC – Durham LFC", 0, 1), _ev("soccer", "Slavia – Sparta", 0, 3)],
+               [_ev("soccer", "Everton ž. – Durham ž.", 0, 2), _ev("soccer", "Slavia – Sparta", 0, 4)]]
+        from unittest.mock import patch
+        events = merge_sources(src, v2=False)
+        m._MDIFF["at"] = 0
+        with patch.object(m.config, "MATCH_V2", False):
+            d = m._match_diff(src, events)
+        self.assertEqual(d["active"], "v1")
+        self.assertEqual(len(d["other_joins"]), 1)
+        self.assertIn("Everton WFC", d["other_joins"][0][0])
+        self.assertEqual(d["other_splits"], [])
 
 
 if __name__ == "__main__":

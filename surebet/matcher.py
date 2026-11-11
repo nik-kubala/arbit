@@ -25,16 +25,34 @@ STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk
              "de", "la", "1", "mhk", "jhc", "mhc"}   # mhk/jhc/mhc = ruské juniorky (MHL) – obe strany ich majú
 # Slová, ktoré odlišujú iný tím toho istého klubu (B-tím, juniori, ženy) – musia sedieť presne
 MARKERS = {"b", "c", "ii", "iii", "u17", "u18", "u19", "u20", "u21", "u23", "w", "women", "woman", "zeny",
-           "fem", "feminino", "femenino", "ladies", "res", "reserves", "youth", "academy", "juniors", "dorost",
-           "wfc", "lfc", "dff"}     # 11. 11.: Fortuna „Everton WFC – Durham LFC“, „Hammarby IF DFF“ = ženy
+           "fem", "feminino", "femenino", "ladies", "res", "reserves", "youth", "academy", "juniors", "dorost"}
+
+# ---- Párovanie v2 (11. 11. 2026), zapína MATCH_V2=1. Pôvodné pravidlá ostávajú, kým sa v2 neoverí naživo
+# (/api/match-diff ukáže zápasy, ktoré by v2 spojila navyše alebo rozdelila). ----
+V2_MARKERS = {"wfc", "lfc", "dff"}     # Fortuna „Everton WFC – Durham LFC“, „Hammarby IF DFF“ = ženy
+V2_SAME = {"wfc": "women", "lfc": "women", "dff": "women"}
+# „HC Slovan“ = „Slovan Bratislava“, „AD Isidro Metapan“, „Avt. Yekaterinburg“, „SKA St. Petersburg“, brazílske štáty pri kluboch
+# („Londrina PR“, „Nautico PE“, „Suzano Volei SP“), „Volei/Esporte Clube“
+V2_STOP = {"hc", "ad", "avt", "st", "volei", "esporte", "clube",
+           "pr", "pe", "sp", "rj", "rs", "mg", "ba", "ce", "pb", "rn", "go", "pa", "ms", "mt", "al", "pi", "ma"}
+V2_CITY = {"petrohrad": "petersburg", "peterburg": "petersburg", "sanktpeterburg": "petersburg",
+           "din": "dynamo", "dinamo": "dynamo", "sanghaj": "shanghai", "tajfun": "taifun"}
+
+
+def _v2(v2):
+    if v2 is None:
+        from . import config
+        return bool(getattr(config, "MATCH_V2", False))
+    return bool(v2)
 
 
 _SAME = {"w": "women", "woman": "women", "zeny": "women", "fem": "women", "feminino": "women",
-         "femenino": "women", "ladies": "women", "res": "reserves", "ii": "b", "juniors": "youth",
-         "wfc": "women", "lfc": "women", "dff": "women"}
+         "femenino": "women", "ladies": "women", "res": "reserves", "ii": "b", "juniors": "youth"}
 
 
-def _markers(tokens: list[str]) -> set[str]:
+def _markers(tokens: list[str], v2: bool = False) -> set[str]:
+    if v2:
+        return {V2_SAME.get(t, _SAME.get(t, t)) for t in tokens if t in MARKERS or t in V2_MARKERS}
     return {_SAME.get(t, t) for t in tokens if t in MARKERS}
 
 
@@ -87,16 +105,9 @@ COUNTRIES_CS = {
     "kolumbie": "colombia", "ekvador": "ecuador", "egypt": "egypt", "slovakia": "slovakia",
 }
 STOPWORDS |= {"republic", "bk", "nk", "hk", "if", "ik", "zbrojovka"}   # "Czech Republic" = "Česko", "BK Hacken" = "Häcken"
-# 11. 11. (nespárované zápasy z panela): „HC Slovan“ = „Slovan Bratislava“, „AD Isidro Metapan“, „Avt. Yekaterinburg“,
-# „SKA St. Petersburg“, brazílske štáty pri kluboch („Londrina PR“, „Nautico PE“, „Suzano Volei SP“), „Volei/Esporte Clube“
-STOPWORDS |= {"hc", "ad", "avt", "st", "volei", "esporte", "clube",
-              "pr", "pe", "sp", "rj", "rs", "mg", "ba", "ce", "pb", "rn", "go", "pa", "ms", "mt", "al", "pi", "ma"}
 CITY = {"munich": "munchen", "prague": "praha", "vienna": "wien", "cologne": "koln", "turin": "torino",
         "milan": "milano", "rome": "roma", "lisbon": "lisboa", "belgrade": "beograd", "warsaw": "warszawa",
-        "bucharest": "bucuresti", "bukurest": "bucuresti", "bukarest": "bucuresti",
-        # 11. 11.: SK/CZ prepisy ruských a čínskych klubov
-        "petrohrad": "petersburg", "peterburg": "petersburg", "sanktpeterburg": "petersburg",
-        "din": "dynamo", "dinamo": "dynamo", "sanghaj": "shanghai", "tajfun": "taifun"}
+        "bucharest": "bucuresti", "bukurest": "bucuresti", "bukarest": "bucuresti"}
 
 
 # Kluby, ktoré stávkovky volajú úplne inak (doplniť podľa auditu párovania): názov -> spoločný názov
@@ -137,15 +148,20 @@ CLUB_ALIASES = {
 }
 
 
-@lru_cache(maxsize=50_000)
-def normalize(name: str) -> str:
+def normalize(name: str, v2: bool | None = None) -> str:
+    return _normalize(name, _v2(v2))
+
+
+@lru_cache(maxsize=100_000)
+def _normalize(name: str, v2: bool) -> str:
     doubles = "/" in name
     lower_orig = name.lower()
     name = re.sub(r"\s+Ž$", " women", name.strip())   # Tipsport: "Chemik Police Ž" = ženy
-    # Niké: „Everton ž.“ = ženy (malé ž s bodkou). 11. 11.: nerozpoznané -> „Real Madrid“ by sa spojil s „Real Madrid ž.“
-    name = re.sub(r"\s+ž\.?$", " women", name, flags=re.I)
-    # krajina klubu v zátvorke („Alianza FC (SLV)“ / „Alianza FC(SAL)“) – stávkovky ju píšu rôzne, nič nerozlišuje
-    name = re.sub(r"\s*\(\s*[A-Z]{3}\s*\)", "", name)
+    if v2:
+        # Niké: „Everton ž.“ = ženy (malé ž s bodkou). Bez toho sa „Real Madrid“ spojil s „Real Madrid ž.“
+        name = re.sub(r"\s+ž\.?$", " women", name, flags=re.I)
+        # krajina klubu v zátvorke („Alianza FC (SLV)“ / „Alianza FC(SAL)“) – stávkovky ju píšu rôzne, nič nerozlišuje
+        name = re.sub(r"\s*\(\s*[A-Z]{3}\s*\)", "", name)
     if doubles:                                       # "Melichar-Martinez N." = "Nicole Melichar" (prvé priezvisko)
         name = re.sub(r"(\w)-\w+", r"\1", name)
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
@@ -160,11 +176,15 @@ def normalize(name: str) -> str:
             name = canon + plain[len(alias):]
             break
     # "Koege" = "Köge" (ö -> o) = "Koge": zjednotiť prepis prehlások
-    tokens = [re.sub(r"([aou])e", r"\1", t) if len(t) > 3 else t for t in name.split() if t not in STOPWORDS]
+    stop = STOPWORDS | V2_STOP if v2 else STOPWORDS
+    tokens = [re.sub(r"([aou])e", r"\1", t) if len(t) > 3 else t for t in name.split() if t not in stop]
     tokens = [CITY.get(t, COUNTRIES_CS.get(t, t)) for t in tokens]
+    if v2:
+        tokens = [V2_CITY.get(t, t) for t in tokens]
     # "(W)" = "Women" = "Ž" – rovnaké slovo pre porovnanie; ale "W." je iniciála ("S.W.Hsieh"), nie ženy
     initial_w = re.search(r"(^|[^a-z])w\.", lower_orig) is not None
-    tokens = [t if (t == "w" and initial_w) else _SAME.get(t, t) for t in tokens]
+    same = {**_SAME, **V2_SAME} if v2 else _SAME
+    tokens = [t if (t == "w" and initial_w) else same.get(t, t) for t in tokens]
     # prepis z azbuky/češtiny: "Pjunik Jerevan" = "Pyunik Yerevan", "Chabarovsk" = "Khabarovsk"
     tokens = [t.replace("j", "y").replace("kh", "ch") for t in tokens]
     if doubles:                                     # štvorhra: "A.S.Sanchez/Zaytseva" = "Sanchez/Zaytseva"
@@ -185,20 +205,24 @@ def _initials_match(short: list[str], full: list[str]) -> bool:
     return all(any(r.startswith(i) for r in rest) for i in inits)
 
 
-def _contained(short: list[str], full: list[str]) -> bool:
+def _contained(short: list[str], full: list[str], v2: bool = False) -> bool:
     """'leeds' v 'leeds united', 'hamburg' v 'hamburger' – každé slovo kratšieho názvu
     je začiatkom niektorého slova dlhšieho (min. 4 znaky)."""
     if not short or len(short) > len(full):
         return False
     if max(len(t) for t in short) < 4:
-        # krátke názvy („AIK“, „Ski“, „UTE“): len keď je každé slovo celé aj v dlhšom názve – „AIK“ = „AIK Stockholm“
-        return min(len(t) for t in short) >= 3 and all(t in full for t in short)
+        # v2: krátke názvy („AIK“, „Ski“, „UTE“) len keď je každé slovo celé aj v dlhšom názve – „AIK“ = „AIK Stockholm“
+        return v2 and min(len(t) for t in short) >= 3 and all(t in full for t in short)
     return all(any(f.startswith(t) or (len(f) >= 4 and t.startswith(f)) for f in full) for t in short)
 
 
+def similarity(a: str, b: str, v2: bool | None = None) -> float:
+    return _similarity(a, b, _v2(v2))
+
+
 @lru_cache(maxsize=1_000_000)
-def similarity(a: str, b: str) -> float:
-    na, nb = normalize(a), normalize(b)
+def _similarity(a: str, b: str, v2: bool) -> float:
+    na, nb = _normalize(a, v2), _normalize(b, v2)
     if not na or not nb:
         return 0.0
     if na == nb:
@@ -206,13 +230,13 @@ def similarity(a: str, b: str) -> float:
     ta, tb = na.split(), nb.split()
     if _initials_match(ta, tb) or _initials_match(tb, ta):    # 'Haddad Maia B' = 'Beatriz Haddad Maia'
         return 0.97
-    if _markers(ta) != _markers(tb):     # 'Sparta Praha' vs 'Sparta Praha B'
+    if _markers(ta, v2) != _markers(tb, v2):     # 'Sparta Praha' vs 'Sparta Praha B'
         return 0.0
-    if _contained(ta, tb) or _contained(tb, ta):
+    if _contained(ta, tb, v2) or _contained(tb, ta, v2):
         return 0.9
     for x, y in ((ta, tb), (tb, ta)):               # 'RW Essen' = 'Rot-Weiss Essen'
         ex = _expand_abbr(x, y)
-        if ex != x and (sorted(ex) == sorted(y) or _contained(ex, y)):
+        if ex != x and (sorted(ex) == sorted(y) or _contained(ex, y, v2)):
             return 0.9
     return SequenceMatcher(None, na, nb).ratio()
 
@@ -263,13 +287,14 @@ LOOSE_TIME = {"tennis": timedelta(hours=8), "soccer": timedelta(minutes=65), "ic
               "volleyball": timedelta(hours=2), "esports": timedelta(minutes=90)}
 
 
-# Kandidáti z celého okna LOOSE_TIME (nielen ±1 interval). 11. 11.: aj ostatné športy – „Sutjeska – Leotar“ mal na Bet365
-# čas o 30 min iný a do porovnania sa vôbec nedostal (predvýber podľa začiatkov slov to drží rýchle)
-WIDE_SCAN = {"tennis", "soccer", "icehockey", "volleyball"}
+WIDE_SCAN = {"tennis"}          # športy s málo zápasmi – kandidáti z celého okna LOOSE_TIME (nielen ±1 interval)
+# v2: aj ostatné športy – „Sutjeska – Leotar“ mal na Bet365 čas o 30 min iný a do porovnania sa vôbec nedostal
+V2_WIDE_SCAN = {"tennis", "soccer", "icehockey", "volleyball"}
 
 
-def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str | None:
+def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta, v2: bool | None = None) -> str | None:
     """Vráti 'same', 'swapped' alebo None."""
+    v2 = _v2(v2)
     if a.sport != b.sport or a.live != b.live:
         return None
     diff = abs(a.start - b.start) if not a.live else timedelta(0)
@@ -286,15 +311,15 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
             return None
     loose = diff > time_tol            # čas nesedí presne -> mená musia sedieť takmer presne
     for rel, (h, w) in (("same", (b.home, b.away)), ("swapped", (b.away, b.home))):
-        s1, s2 = similarity(a.home, h), similarity(a.away, w)
+        s1, s2 = _similarity(a.home, h, v2), _similarity(a.away, w, v2)
         if loose:
             # tenis: hráč nehrá dvakrát za deň s tým istým súperom -> stačí 0.9 ("Coleman Wong" = "Wong Chak Lam Coleman")
             need = 0.9 if a.sport == "tennis" else 0.95
             if s1 >= need and s2 >= need:
                 return rel
-            # 11. 11.: jeden tím rovnaký, druhý len doplnený („Leotar“ = „Leotar Trebinje“, „Bourges Foot“ = „Bourges Foot 18“);
+            # v2: jeden tím rovnaký, druhý len doplnený („Leotar“ = „Leotar Trebinje“, „Bourges Foot“ = „Bourges Foot 18“);
             # tím nehrá dva zápasy v rozpätí LOOSE_TIME. Markery (ženy, B, U19) sú už overené v similarity.
-            if max(s1, s2) >= 0.95 and min(s1, s2) >= 0.9:
+            if v2 and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.9:
                 return rel
             continue
         # obe mená sedia, alebo jedno sedí takmer presne a druhé aspoň čiastočne
@@ -305,7 +330,7 @@ def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta) -> str
         strong = a.home if s1 >= s2 else a.away
         if (s1 >= threshold and s2 >= threshold) or (max(s1, s2) >= 0.95 and min(s1, s2) >= 0.5) \
                 or (exact and max(s1, s2) >= 0.9 and min(s1, s2) >= 0.55) \
-                or (exact and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.35 and len(normalize(strong)) >= 6):
+                or (exact and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.35 and len(_normalize(strong, v2)) >= 6):
             if a.live and a.score and b.score:
                 sb = b.score if rel == "same" else "-".join(reversed(b.score.split("-")))
                 if sb != a.score:
@@ -337,10 +362,10 @@ def _tags_ok(a: Event, b: Event) -> bool:
 
 
 @lru_cache(maxsize=100_000)
-def _prefixes(home: str, away: str) -> frozenset:
+def _prefixes(home: str, away: str, v2: bool = False) -> frozenset:
     """Začiatky slov (4 znaky) oboch mien – rýchly predvýber: zápasy bez jediného spoločného začiatku
     slova nemôžu byť ten istý zápas (aliasy a preklady rieši normalize)."""
-    return frozenset(t[:4] for t in (normalize(home) + " " + normalize(away)).split())
+    return frozenset(t[:4] for t in (_normalize(home, v2) + " " + _normalize(away, v2)).split())
 
 
 def _bucket(ev: Event, size: int) -> int:
@@ -351,11 +376,14 @@ def merge_sources(
     sources: list[list[Event]],
     threshold: float = 0.8,
     time_tol: timedelta = timedelta(minutes=15),
+    v2: bool | None = None,
 ) -> list[Event]:
     """Zlúči zápasy z viacerých zdrojov do jedného zoznamu.
 
     Kandidáti sa hľadajú len v rovnakom športe a (prematch) v blízkom čase – index namiesto
     porovnávania každého s každým, takže aj tisíce zápasov sa spárujú za zlomok sekundy."""
+    v2 = _v2(v2)
+    wide = V2_WIDE_SCAN if v2 else WIDE_SCAN
     size = max(60, int(time_tol.total_seconds()))
     merged: list[Event] = []
     used: dict[int, set[int]] = {}        # id(zlúčený zápas) -> z ktorých zdrojov už má zápas
@@ -372,22 +400,22 @@ def merge_sources(
                 b = _bucket(ev, size)
                 cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, False, b + d), [])]
                 cands.sort(key=lambda m: order[id(m)])
-                nh, na = normalize(ev.home), normalize(ev.away)
+                nh, na = _normalize(ev.home, v2), _normalize(ev.away, v2)
                 cands += [m for m in names.get((ev.sport, nh, na), []) + names.get((ev.sport, na, nh), [])
                           if m not in cands]
-                if ev.sport in WIDE_SCAN:      # tenis: iné časy pri rovnakých (nie úplne rovnako písaných) menách
+                if ev.sport in wide:           # tenis (v2 aj ďalšie): iné časy pri rovnakých (nie úplne rovnako písaných) menách
                     k = int(LOOSE_TIME[ev.sport].total_seconds() // size) + 1
                     seen = set(map(id, cands))
                     cands += [m for d in range(-k, k + 1) if abs(d) > 1
                               for m in index.get((ev.sport, False, b + d), []) if id(m) not in seen]
             target = None
-            pre = _prefixes(ev.home, ev.away)
+            pre = _prefixes(ev.home, ev.away, v2)
             for m in cands:
                 if si in used[id(m)]:      # dva zápasy z jedného zdroja nie sú ten istý zápas
                     continue
-                if not ev.live and pre.isdisjoint(_prefixes(m.home, m.away)):
+                if not ev.live and pre.isdisjoint(_prefixes(m.home, m.away, v2)):
                     continue
-                rel = same_event(m, ev, threshold, time_tol)
+                rel = same_event(m, ev, threshold, time_tol, v2)
                 if rel == "score_mismatch":
                     # rovnaký zápas, ale iné skóre = jedna stávkovka má staré dáta -> nespájať
                     target = "skip"
@@ -408,7 +436,7 @@ def merge_sources(
                 key = (ev.sport, True, 0) if ev.live else (ev.sport, False, _bucket(ev, size))
                 index.setdefault(key, []).append(ev)
                 if not ev.live:
-                    names.setdefault((ev.sport, normalize(ev.home), normalize(ev.away)), []).append(ev)
+                    names.setdefault((ev.sport, _normalize(ev.home, v2), _normalize(ev.away, v2)), []).append(ev)
                 continue
             used[id(target)].add(si)
             for market, outcomes in ev.markets.items():

@@ -52,6 +52,7 @@ SETTINGS = {
     "BET365_CHROME_STANDALONE": ("Bet365 Chrome: detail smie doplniť trhy aj bez PulseScore (0/1)", "number"),
     "HYBRID_SHADOW": ("Hybrid v tieni: spočíta hybrid vedľa ostrého skenu a porovná (0/1), výsledok /api/hybrid-shadow", "number"),
     "HYBRID_ENABLED": ("Hybrid Fortuna a Tipsport: PulseScore + Chrome pre staré/chýbajúce dáta (0/1)", "number"),
+    "MATCH_V2": ("Párovanie zápasov v2 – ženy ž., HC/AD, krátke názvy, posunutý čas (0/1); rozdiel v /api/status → match_diff", "number"),
     "HYBRID_PS_MAX_AGE_SEC": ("Hybrid: PulseScore považovať za čerstvý do X sekúnd", "number"),
     "HYBRID_CHROME_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre zápasy do 32 hodín", "number"),
     "HYBRID_CHROME_FAR_MAX_AGE_SEC": ("Hybrid: maximálny vek Chrome kurzu pre vzdialené zápasy (predvolene 360 s)", "number"),

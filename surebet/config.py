@@ -228,6 +228,8 @@ MAX_HOURS_AHEAD = float(os.getenv("MAX_HOURS_AHEAD", "168"))  # 7 dní; existuj�
 PULSESCORE_NEAR_HOURS = float(os.getenv("PULSESCORE_NEAR_HOURS", "32"))
 PULSESCORE_FAR_INTERVAL_SEC = max(30, float(os.getenv("PULSESCORE_FAR_INTERVAL_SEC", "300")))
 HYBRID_ENABLED = os.getenv("HYBRID_ENABLED", "0") == "1"
+# 11. 11. 2026: párovanie zápasov v2 (ženy „ž.“, HC/AD/štáty, krátke názvy, posunutý čas) – 0 = pôvodné, kým sa neoverí
+MATCH_V2 = os.getenv("MATCH_V2", "0") == "1"
 # Hybrid "v tieni" (10. 11.): bežný sken ostáva nezmenený (Fortuna/DOXXbet z Chrome), vedľa neho sa z rovnakých dát
 # spočíta aj hybrid (PulseScore + Chrome) a porovná sa, čo by našiel navyše/menej. Nič sa neposiela.
 HYBRID_SHADOW = os.getenv("HYBRID_SHADOW", "0") == "1"
