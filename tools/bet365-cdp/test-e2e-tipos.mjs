@@ -113,7 +113,8 @@ try {
   assert.equal(got.badToken, 0);
   // --- ako sa program pýtal stránky
   assert.equal(srv.maxInFlight, 1, 'vždy len jedna požiadavka naraz');
-  for (let i = 1; i < srv.ours.length; i++) assert.ok(srv.ours[i].start - srv.ours[i - 1].end >= 400, 'tempo najviac 2/s (medzera od konca predošlej): ' + (srv.ours[i].start - srv.ours[i - 1].end) + ' ms');
+  for (let i = 1; i < srv.ours.length; i++) assert.ok(srv.ours[i].start - srv.ours[i - 1].start >= 170 && srv.ours[i].start >= srv.ours[i - 1].end,
+    'tempo najviac 5/s a ďalšia až po odpovedi na predošlú: ' + (srv.ours[i].start - srv.ours[i - 1].start) + ' ms');
   const first5 = srv.ours.slice(0, 5);
   assert.deepEqual(first5.map(c => c.ep), ['GetWebStandardEvents', 'GetWebStandardEvents', 'GetWebStandardEvents', 'GetWebStandardEvents', 'GetWebStandardEventExt'], 'najprv zoznamy, potom detail');
   assert.deepEqual(first5.slice(0, 4).map(c => c.body.CategoryID).sort(), ['2', '28', '31', '41']);

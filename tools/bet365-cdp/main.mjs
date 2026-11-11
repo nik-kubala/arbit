@@ -265,13 +265,13 @@ async function tipsportLoop() {
 // Kľúč relácie stránka posiela v každej svojej požiadavke na /WebServices/ – program ho len číta z jej vlastnej prevádzky
 // (udalosť prehliadača „požiadavka odoslaná“), nikam ho neukladá a používa ho iba v tej istej stránke.
 const tipos = {collector: null, connected: false};
-// Skúška pred nasadením servera: súbor tipos-wanted.json = zoznam čísel zápasov (najviac 40), ktorým sa má sťahovať detail,
+// Skúška pred nasadením servera: súbor tipos-wanted.json = zoznam čísel zápasov (najviac 400), ktorým sa má sťahovať detail,
 // kým ich server sám neposiela v pláne. Bez súboru (alebo s prázdnym zoznamom) platí len plán servera.
 const TIPOS_EXTRA = {file: path.join(path.dirname(STATE), 'tipos-wanted.json'), ids: [], at: 0};
 function tiposPlan() {
   if (now() - TIPOS_EXTRA.at > 10) {
     TIPOS_EXTRA.at = now();
-    try { const j = JSON.parse(fs.readFileSync(TIPOS_EXTRA.file, 'utf8')); TIPOS_EXTRA.ids = Array.isArray(j) ? j.slice(0, 40).map(String).filter(x => /^\d+$/.test(x)) : []; }
+    try { const j = JSON.parse(fs.readFileSync(TIPOS_EXTRA.file, 'utf8')); TIPOS_EXTRA.ids = Array.isArray(j) ? j.slice(0, 400).map(String).filter(x => /^\d+$/.test(x)) : []; }
     catch (_) { TIPOS_EXTRA.ids = []; }
   }
   if (!TIPOS_EXTRA.ids.length) return plan;

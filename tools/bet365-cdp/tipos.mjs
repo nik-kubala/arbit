@@ -3,8 +3,8 @@
 // Stránka pri načítaní dostane kľúč relácie a posiela ho v každej svojej požiadavke; program ho číta z jej vlastnej
 // prevádzky (d.token()) a používa len v tej istej stránke. Tipos nemá zapnutú reCAPTCHA (recaptchaSiteKey je prázdny,
 // overené 11. 11. 2026) – žiadna ochrana sa neobchádza.
-// Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz, mierne tempo (predvolene 2/s, strop 3/s),
-// pri 403/429 zber na 30 min STOJÍ a tempo klesne na 75 %. Keď API prestane kľúč prijímať, stránka sa načíta znova;
+// Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz, tempo predvolene 5/s (strop 10/s ako Niké,
+// "tipos_rps" v config.json), pri 403/429 zber na 30 min STOJÍ a tempo klesne na 75 %. Keď API prestane kľúč prijímať, stránka sa načíta znova;
 // po troch takých pokusoch za sebou zber 30 min stojí (nič sa neskúša obchádzať).
 //   zoznam športu: GetWebStandardEvents {CategoryID, From, To, Top: 1000} -> všetky zápasy športu s hlavným trhom v jednej odpovedi
 //   detail zápasu: GetWebStandardEventExt {EventID}                        -> všetky trhy zápasu (len spárované zápasy)
@@ -59,8 +59,8 @@ export class TiposCollector {
   constructor(d) {
     this.d = d;
     const c = d.cfg || {};
-    this.rpsMax = Math.min(3, Math.max(0.2, Number(c.tipos_rps) || 2));
-    this.listSec = Math.max(10, Number(c.tipos_list_sec) || 20);
+    this.rpsMax = Math.min(10, Math.max(0.2, Number(c.tipos_rps) || 5));
+    this.listSec = Math.max(5, Number(c.tipos_list_sec) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c.tipos_hours) || 32));
     this.sports = (Array.isArray(c.tipos_sports) ? c.tipos_sports : Object.keys(SPORTS)).map(Number).filter(x => SPORTS[x]);
     const st = (d.load && d.load()) || {};
@@ -73,7 +73,7 @@ export class TiposCollector {
       d.say && d.say('Tipos: stránka opakovane odmieta požiadavky – zber 30 min stojí.');
     }
     this.deniedBefore = (Number(st.denied) || 0) < 3 ? (Number(st.denied) || 0) : 0;
-    this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map();
+    this.last = 0; this.lastStart = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map();
     this.counts = {}; this.denied = 0; this.noTokenSince = 0;
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0};
     this.wrongHost = 0; this.pageFail = 0;
@@ -85,12 +85,13 @@ export class TiposCollector {
     if (this.blocked()) return null;
     const t = this.d.token && this.d.token();
     if (!t || !t.tok) return null;
-    const w = 1.05 / this.rate - (this.d.now() - this.last);
+    const w = 1 / this.rate - (this.d.now() - this.lastStart);      // odstup začiatkov požiadaviek; ďalšia ide až po odpovedi na predošlú
     if (w > 0) await this.d.sleep(w * 1000);
+    this.lastStart = this.d.now();
     let r;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}))); }
     catch (e) { this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++; return null; }
-    this.last = this.d.now();                 // medzera sa ráta od KONCA požiadavky
+    this.last = this.d.now();
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
     if (r.s === 403 || r.s === 429) {
@@ -140,21 +141,27 @@ export class TiposCollector {
     return Array.isArray(w && w.tipos) ? [...new Set(w.tipos.map(String))].filter(x => /^\d+$/.test(x)) : [];
   }
   due(id, sec) { const n = this.d.now(); return n - (this.lastDetail.get(id) || 0) >= sec && n - (this.attempt.get(id) || 0) >= 5; }
-  // Poradie: 1. zoznam športu (každých listSec), 2. zápasy blízko surebetu (20 s), 3. prvých 20 spárovaných (45 s),
-  // 4. ďalších 60 (150 s), 5. ostatné z voľného času (7 min) – v každej skupine najdlhšie neobnovený prvý.
+  // Rovnaké ciele ako zberač Niké: zápasy blízko surebetu každých 6 s, prvých 60 spárovaných (server ich radí od najbližších
+  // k surebetu) každých 20 s, ostatné 60 s. Poradie: 1. zoznam športu (každých listSec), 2. horúce, 3. spárované – vždy ten,
+  // ktorý najviac mešká voči svojmu cieľu (pri plnom tempe sa tak meškanie rozloží rovnomerne).
+  get hotSec() { return 6; }
+  goal(i) { return i < 60 ? 20 : 60; }
   next() {
     const n = this.d.now();
     let best = null;
     for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
     if (best) return ['list', best[0]];
     const hot = this.ids('hot'), hs = new Set(hot);
-    for (const id of hot) if (this.due(id, 20)) return ['detail', id];
-    const want = this.ids('wanted').filter(id => !hs.has(id)), age = id => n - (this.lastDetail.get(id) || 0);
-    for (const [from, to, goal] of [[0, 20, 45], [20, 80, 150], [80, Infinity, 420]]) {
-      const todo = want.slice(from, to).filter(id => this.due(id, goal)).sort((a, b) => age(b) - age(a));
-      if (todo.length) return ['detail', todo[0]];
-    }
-    return null;
+    for (const id of hot) if (this.due(id, this.hotSec)) return ['detail', id];
+    let pick = null, top = 0;
+    this.ids('wanted').forEach((id, i) => {
+      if (hs.has(id)) return;
+      const g = this.goal(i);
+      if (!this.due(id, g)) return;
+      const late = (n - (this.lastDetail.get(id) || 0)) / g;
+      if (late > top) { top = late; pick = id; }
+    });
+    return pick ? ['detail', pick] : null;
   }
   async step() {
     const job = this.next();

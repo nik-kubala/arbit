@@ -42,17 +42,17 @@ assert.equal(tokenOf(JSON.stringify({Token: 'x y'})), null); assert.equal(tokenO
 const fx = fetchExpression('GetWebStandardEvents', {a: 1});
 assert.ok(fx.includes('tipkurz\\.etipos\\.sk') && fx.includes("method: 'POST'") && fx.includes('/WebServices/Api/SportsBettingService.svc/GetWebStandardEvents') && fx.includes('application/json'));
 
-// poradie: najprv zoznamy všetkých športov, potom spárované zápasy; vždy len jedna požiadavka, najviac 2/s
+// poradie: najprv zoznamy všetkých športov, potom spárované zápasy; vždy len jedna požiadavka, najviac 5/s
 let w = world(ok);
 w.plan.wanted.tipos = ['201', '202', 'zle', '201'];
 let c = new TiposCollector(w.d);
-assert.equal(c.rate, 2); assert.equal(c.hours, 32); assert.equal(c.listSec, 20);
+assert.equal(c.rate, 5); assert.equal(c.hours, 32); assert.equal(c.listSec, 10);
 for (let i = 0; i < 6; i++) assert.equal(await c.step(), true);
 assert.deepEqual(w.calls.slice(0, 4).map(x => x.body.CategoryID).sort(), ['2', '28', '31', '41']);
 assert.deepEqual(w.calls.slice(4).map(x => [x.ep, x.body.EventID]), [['GetWebStandardEventExt', 201], ['GetWebStandardEventExt', 202]]);
 assert.equal(await c.step(), false, 'nič splatné');
 assert.equal(w.maxBusy, 1);
-for (let i = 1; i < w.calls.length; i++) assert.ok(w.calls[i].t - w.calls[i - 1].t >= 0.1 + 0.52, 'medzera od konca požiadavky ≥ 0,5 s');
+for (let i = 1; i < w.calls.length; i++) assert.ok(w.calls[i].t - w.calls[i - 1].t >= 0.2 - 1e-9, 'odstup začiatkov požiadaviek ≥ 0,2 s');
 assert.ok(w.calls.every(x => x.body.Token === w.tok.tok && x.body.LanguageID === 17), 'každá požiadavka nesie kľúč stránky a jazyk');
 assert.ok(w.calls.slice(0, 4).every(x => x.body.Top === 1000 && /^\/Date\(\d+\+0100\)\/$/.test(x.body.From) && x.body.IncludeLiveCategories === false));
 assert.equal(c.events, 91 + 64 + 93 + 39);
@@ -65,29 +65,29 @@ const dets = w.sent.filter(x => x.url === DETAIL);
 assert.deepEqual(dets.map(x => JSON.parse(x.body)), [{EventID: 201}, {EventID: 202}]);
 assert.ok(!JSON.stringify(w.sent).includes(w.tok.tok), 'kľúč relácie sa na server neposiela');
 
-// horúce zápasy každých 20 s (len pri čerstvom pláne), majú prednosť pred ostatnými
+// horúce zápasy každých 6 s (len pri čerstvom pláne), majú prednosť pred ostatnými
 w = world(ok, {cfg: {tipos_list_sec: 1000}}); c = new TiposCollector(w.d);
 for (let i = 0; i < 4; i++) await c.step();
 w.plan = {at: w.t, wanted: {tipos: ['500', '300']}, hot: {tipos: ['300']}};
 await c.step(); assert.equal(w.calls.at(-1).body.EventID, 300);
 await c.step(); assert.equal(w.calls.at(-1).body.EventID, 500);
 assert.equal(await c.step(), false);
-w.t += 21; w.plan.at = w.t;
-await c.step(); assert.equal(w.calls.at(-1).body.EventID, 300, 'horúci po 20 s znova');
-assert.equal(await c.step(), false, 'bežný spárovaný až po 45 s');
+w.t += 7; w.plan.at = w.t;
+await c.step(); assert.equal(w.calls.at(-1).body.EventID, 300, 'horúci po 6 s znova');
+assert.equal(await c.step(), false, 'bežný spárovaný až po 20 s');
 w.t += 70;                                                   // plán starší ako 60 s -> horúce sa neberú
 await c.step(); assert.equal(w.calls.at(-1).body.EventID, 500);
 
 // tempo a hranice z nastavenia; uložený nižší strop po bloku platí
 c = new TiposCollector(world(ok, {cfg: {tipos_rps: 50, tipos_hours: 500, tipos_list_sec: 1, tipos_sports: [28, 999]}}).d);
-assert.equal(c.rate, 3); assert.equal(c.hours, 168); assert.equal(c.listSec, 10); assert.deepEqual(c.sports, [28]);
+assert.equal(c.rate, 10); assert.equal(c.hours, 168); assert.equal(c.listSec, 5); assert.deepEqual(c.sports, [28]);
 c = new TiposCollector(world(ok, {state: {cap: 1.5}}).d); assert.equal(c.rate, 1.5);
 
 // 429 -> 30 min stop, tempo 75 %, hlásenie na server, stav sa uloží; počas bloku žiadna požiadavka
 w = world((ep, body) => body.CategoryID === '28' ? 429 : ok(ep, body), {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
 await c.step();
-assert.ok(c.blocked()); assert.equal(c.rate, 1.5);
-assert.deepEqual(w.saved.at(-1), {cap: 1.5, blockedUntil: c.blockedUntil});
+assert.ok(c.blocked()); assert.equal(c.rate, 3.75);
+assert.deepEqual(w.saved.at(-1), {cap: 3.75, blockedUntil: c.blockedUntil});
 assert.ok(w.sent.some(x => x.url === TIPOS_ORIGIN + '/__surebet_blocked' && x.data.status === 429));
 const n429 = w.calls.length; w.t += 60;
 assert.equal(await c.get('GetWebStandardEvents', listBody(28, w.t * 1000, 32)), null); assert.equal(w.calls.length, n429);
@@ -120,21 +120,23 @@ w = world(() => { throw new Error('x'); }, {cfg: {tipos_sports: [28], tipos_list
 assert.equal(await c.run(() => false), 'page'); assert.equal(c.pageFail, 8);
 c = new TiposCollector(world(ok).d); assert.equal(await c.run(() => true), 'stopped');
 
-// dlhší beh: 4 športy, 5 horúcich, 150 spárovaných – tempo ≤ 2/s, zoznamy ~20 s, horúce ~20 s, prvých 20 ~45 s
+// dlhší beh: 4 športy, 5 horúcich, 150 spárovaných – tempo ≤ 5/s, zoznamy ~10 s, horúce ~6 s, prvých 60 ~20 s, ostatné ~60 s
 w = world(ok); c = new TiposCollector(w.d);
 const ids = Array.from({length: 150}, (_, i) => String(1000 + i));
 const end = w.t + 20 * 60;
 const upd = () => { w.plan = {at: w.t, wanted: {tipos: ids}, hot: {tipos: ids.slice(0, 5)}}; };
 upd();
-while (w.t < end) { upd(); if (!(await c.step())) w.t += 0.25; }
+while (w.t < end) { upd(); if (!(await c.step())) w.t += 0.05; }
 const gaps = (pick) => { const ts = w.calls.filter(pick).map(x => x.t); return ts.slice(1).map((t, i) => t - ts[i]).sort((a, b) => a - b); };
 const med = a => a[Math.floor(a.length / 2)];
-assert.ok(w.calls.length / (20 * 60) <= 2.0, 'tempo ≤ 2/s: ' + (w.calls.length / 1200).toFixed(2));
+assert.ok(w.calls.length / (20 * 60) <= 5.0, 'tempo ≤ 5/s: ' + (w.calls.length / 1200).toFixed(2));
 assert.equal(w.maxBusy, 1);
-assert.ok(med(gaps(x => x.body.CategoryID === '28')) < 23, 'zoznam futbalu ~20 s');
-assert.ok(med(gaps(x => x.body.EventID === 1000)) < 24, 'horúci zápas ~20 s');
-assert.ok(med(gaps(x => x.body.EventID === 1010)) < 52, 'prvých 20 spárovaných ~45 s: ' + med(gaps(x => x.body.EventID === 1010)));
-assert.ok(med(gaps(x => x.body.EventID === 1050)) < 175, 'ďalších 60 ~150 s: ' + med(gaps(x => x.body.EventID === 1050)));
+assert.ok(med(gaps(x => x.body.CategoryID === '28')) < 12, 'zoznam futbalu ~10 s: ' + med(gaps(x => x.body.CategoryID === '28')));
+assert.ok(med(gaps(x => x.body.EventID === 1000)) < 8, 'horúci zápas ~6 s: ' + med(gaps(x => x.body.EventID === 1000)));
+assert.ok(med(gaps(x => x.body.EventID === 1010)) < 27, 'prvých 60 spárovaných ~20 s: ' + med(gaps(x => x.body.EventID === 1010)));
+assert.ok(med(gaps(x => x.body.EventID === 1100)) < 80, 'ostatné ~60 s: ' + med(gaps(x => x.body.EventID === 1100)));
 assert.ok(new Set(w.calls.filter(x => x.body.EventID).map(x => x.body.EventID)).size === 150, 'dostane sa na všetky spárované zápasy');
+console.log('  simulácia 20 min: tempo ' + (w.calls.length / 1200).toFixed(2) + '/s · zoznam ' + med(gaps(x => x.body.CategoryID === '28')).toFixed(1) + ' s · horúci ' + med(gaps(x => x.body.EventID === 1000)).toFixed(1) +
+  ' s · prvých 60: ' + med(gaps(x => x.body.EventID === 1010)).toFixed(1) + ' s · ostatné: ' + med(gaps(x => x.body.EventID === 1100)).toFixed(1) + ' s');
 
 console.log('tipos: všetky testy prešli ✅');
