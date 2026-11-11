@@ -552,3 +552,15 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **11. 11. 2026 18:05: pokrytie.** Tipsport, Fortuna, Niké, DOXXbet berú CELÚ ponuku 4 športov (Tipsport 681/681 futbal, Fortuna 675/675; Niké a DOXXbet zoznamy do konca).
   Bet365 (automat druhého Clauda): hokej 0, volejbal 0, tenis 108 (ostatní 230–339), futbal ~105; zoznamy E… si automat pridáva sám (v `BET365_CHROME_LISTS` nie sú).
   Iné športy (basketbal, hádzaná…) nezbiera nič. Riadky zoznamov Bet365 majú deň v `time_label` („Štv 20:45“), nie v `date_label`.
+- **11. 11. 2026 22:10: backtest `feature/futbal-dalsie-trhy` -> zlúčené do main a nasadené na pokyn používateľa (22:05: „tieto dve zmeny nasaď do mainu hneď ako skončí backtest, aj zlúč ich, povoľujem to“).**
+  Obsah: futbal `1h_h2h`, `dnb`, `home_/away_totals_` z Fortuny/DOXXbetu/Tipsportu (1. polčas aj Niké) + volejbal `set1_h2h` (víťaz 1. setu; všetky štyri) a nový kľúč
+  `pts_totals_X.5` (počet bodov v zápase; Niké „Počet bodov“, Fortuna „Počet bodov v zápase“, DOXXbet uf:238; Tipsport ho vo vzorke nemal). DOXXbet volejbal nemá počet ani handicap setov.
+  Tipsport v detaile píše mená skrátene a `nameFull` máva príponu „(odv.)“ -> strany podľa čísla výberu (11/15 bez remízy, 10001/10003/10005 1. polčas a 1. set).
+  **Záznam na backtest:** automat cdp-1.5.0, `config.json` `record_sec` (120) + `record_minutes` -> `record/snap-*.json.gz` (posledné odpovede zberačov, stlačené ~2 MB);
+  prehratie `python -m surebet.ingest_replay <priečinok>` kódom ľubovoľnej vetvy (orezanie ako server -> čítanie -> párovanie -> find_surebets), Bet365 v zázname nie je.
+  **Výsledok (19 snímok 18:26–19:12, tie isté dáta, main b258933 vs. vetva):** surebety ≥ 1 % 0 vs. 0 (medzi štyrmi SK stávkovkami v tom čase nebol žiadny; najbližšie nové trhy -1,3 %),
+  kurzov 18 001 -> 21 039 (+17 %), výpočet (čítanie + párovanie + hľadanie) medián 312 -> 361 ms (+49 ms), max 444 -> 551 ms. Kontrola nových trhov medzi stávkovkami: medián odchýlky
+  0,6–1,0 % (dnb 440, góly tímu 2 028, 1. polčas 570 porovnaní), 1 rozdiel nad 25 % (Tipsport remíza 1. polčasu 5,43 vs. ~4,1 – skutočný kurz, nie prehodená strana).
+  Volejbalová časť v zázname nebola (zberače ju vtedy ešte orezávali) – overiť naživo v `market_families` (set1_h2h, pts_totals).
+  Záznam sa po reštarte automatu ~19:00 zastavil už o 19:12 (mal bežať 50 min) – príčina nezistená. `main` sa medzitým posunul (iný Claude: párovanie v2 za prepínačom, upozornenia súkromne) – zlúčené bez konfliktov.
+  Na potom (používateľ): DOXXbet dve požiadavky naraz (rizikové, pred spustením sa opýtať); Fortuna `fortuna_hours: 32` na Macu (zápasy nad 32 h server nepoužíva) – čaká na odpoveď.
