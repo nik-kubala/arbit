@@ -887,6 +887,14 @@ def create_app() -> Flask:
             return jsonify(error=f"GitHub {r.status_code}: {hint.get(r.status_code, r.text[:150])}"), 502
         return apply_zip(r.content, version_label=f"{repo}@{branch}")
 
+    @app.get("/api/seen")
+    def seen_report():
+        """Všetky nájdené prematch surebety (aj neodoslané): hours=24, min=3 (zisk %), dur=0 (trvanie s), limit=100."""
+        from .seen import load, summary
+        a = request.args
+        return jsonify(summary(load(), hours=a.get("hours", 24, type=float) or 24, min_profit=a.get("min", 0, type=float) or 0,
+                               min_dur=a.get("dur", 0, type=float) or 0, limit=min(a.get("limit", 100, type=int) or 100, 1000)))
+
     @app.get("/api/crypto-report")
     def crypto_report():
         """🪙 KRYPTO backtest – kombinácie stávkoviek so surebetmi (min=X: len trvajúce aspoň X s)."""

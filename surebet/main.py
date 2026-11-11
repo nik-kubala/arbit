@@ -264,6 +264,8 @@ def fetch_all(providers) -> list:
 
 
 FIRST_SCAN_WAIT = 90
+FIRST_SCAN_WAIT_OTHER = 15     # 11. 11. 2026: zdroje mimo vlastných zberačov (PulseScore bez dát) nesmú zdržať prvý sken o 90 s
+_SEEN = None
 
 
 class BackgroundFeed:
@@ -306,8 +308,11 @@ class BackgroundFeed:
     def fetch_all(self) -> list:
         # prvý sken po štarte počká, kým každý zdroj raz dobehne – najviac FIRST_SCAN_WAIT s; pomalé
         # zdroje (Bet365 detail ~67 líg = niekoľko minút) sa doplnia v ďalších skenoch priebežne
-        for ev in self._done.values():
-            ev.wait(timeout=max(0, self._born + FIRST_SCAN_WAIT - time.time()))
+        own = [g for g in self._done if str(g).startswith("ext-")]
+        for g, ev in self._done.items():
+            # keď bežia vlastné zberače (ext-…), na ostatné zdroje sa čaká len krátko – doplnia sa v ďalších skenoch
+            limit = FIRST_SCAN_WAIT_OTHER if own and g not in own else FIRST_SCAN_WAIT
+            ev.wait(timeout=max(0, self._born + limit - time.time()))
         self.changed.clear()
         return list(self.results)
 
@@ -1916,6 +1921,15 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         del first_seen[k]
     for sb in surebets:
         first_seen.setdefault(sb.key, now)
+    if not live and config.SEEN_LOG:           # trvalý záznam všetkých nájdených surebetov (aj neodoslaných) – /api/seen
+        try:
+            global _SEEN
+            if _SEEN is None:
+                from .seen import Observer as _SeenObserver
+                _SEEN = _SeenObserver()
+            _SEEN.update([_sb_dict(sb, first_seen.get(sb.key)) for sb in surebets[:300]], now)
+        except Exception:  # noqa: BLE001 – záznam nesmie zhodiť sken
+            log.exception("Záznam surebetov zlyhal")
     try:
         _write_json_atomic(LIVE_STATE_FILE if live else STATE_FILE, {
             "updated": now, "scan_seconds": round(now - started, 1),

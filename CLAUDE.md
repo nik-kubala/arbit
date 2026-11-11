@@ -488,3 +488,36 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `wanted.tipsport`/`hot.tipsport` (spárované zápasy), `TIPSPORT_WEB_FEED=1` (návrat 0). Testy: `node tools/bet365-cdp/test-tipsport.mjs`,
   `python -m unittest surebet.test_tipsport_web`. Unittesty spúšťať po moduloch (`discover` padá na importoch). Dočasný prieskum `probe()` z main.mjs odstránený.
   Pozn.: podmienky Tipsportu strojový zber zakazujú (`TIPSPORT_COVERAGE_ARCHITECTURE_PLAN.md`) – používateľ riziko pozná; žiadne obchádzanie blokov.
+  **11. 11. 12:50: zlúčené do main a nasadené (`main` = f211b4f)** na pokyn používateľa. Naživo: TipsportCZ 1 281 kurzov z 472 zápasov (do 32 h), medián veku 17 s,
+  sken 1,2 s, 4 surebety s Tipsportom. Oprava po prvom nasadení: v odpovedi je `id` športu objekt `{"superSportId": 47}`, `inLive: true` znamená „bude aj v live“
+  (nie že zápas beží) a volejbal má v hlavičke stĺpec „0“ s prázdnymi výbermi.
+
+- **11. 11. 2026 13:00: ZBERAČ FORTUNY v automate (`tools/bet365-cdp/fortuna.mjs`, automat cdp-1.3.0, vetva `feature/bet365-cdp`, na Macu beží; server bez zmeny).**
+  `FortunaCollector extends NikeCollector` (v nike.mjs pribudli prepisovateľné časti: site/label/origin/expr/full/trim/detailPath/opts). Karta ifortuna.sk,
+  stránka volá `api.ifortuna.sk/offer` – rovnaké adresy, orezanie a poradie ako `roundFortuna` v rozšírení (zoznam zápasov 60 s, hlavné trhy blízkych každých
+  `fortuna_round_sec` 10 s, hľadané 30/60 s, ostatné do 24 h po 2 min, vzdialené 5 min), bez hybridu. `config.json`: `sites` + "fortuna", `fortuna_rps` (5, strop 10),
+  `fortuna_hours` (168). Blok: `fortuna-state.json`. Test `node tools/bet365-cdp/test-fortuna.mjs`. Naživo 12:54: 874 zápasov, 0 chýb, 5/s.
+  Na Macu `sites: ["nike","tipsport","fortuna"]`; Fortunu zbiera súčasne aj rozšírenie v Chrome používateľa (dvojitá záťaž z jednej adresy).
+
+- **11. 11. 2026 14:00: ZBERAČ DOXXBETU v automate (`tools/bet365-cdp/doxx.mjs`, automat cdp-1.4.0, vetva `feature/bet365-cdp`, na Macu beží od 13:50; server bez zmeny).**
+  `DoxxCollector extends NikeCollector`; karta doxxbet.sk, POST `/offer/GetOfferList` (TD, TM) a `/offer/GetOfferEventDetail` – telo požiadavky sa odosiela ako `body`
+  (rozlíši súbory na serveri, ako pri rozšírení). **Pevný strop 1,2/s, vždy jedna požiadavka naraz** (zámok), po 403/429 30 min stop a ×0,75 (min. 0,5/s),
+  `doxxbet-state.json`. Viac kariet NEpomáha (DOXXbet ráta požiadavky z adresy; blok 7. 11. pri 5/s, 8. 11. pri ~1,9/s) – nepridávať, nerozkladať na viac adries.
+  Jeden rad práce (`next()`): vždy to, čo najviac mešká voči cieľu – zoznamy 15 s, horúce 15 s (prednosť), prvých 15 hľadaných 45 s, ďalších 45 po 4 min,
+  ostatné 6 min. Simulácia 40 min (5 horúcich + 200 hľadaných): horúce ~18 s, zoznamy ~16 s, prvých 15 ~63 s, ostatné ~8 min, tempo 1,04/s.
+  Naživo 13:54: 240 požiadaviek / 213 s, 0 chýb, bez bloku. `config.json`: `sites` + "doxxbet", `doxx_round_sec` (15), `doxx_hours` (>48 = aj zoznam po zajtrajšku).
+  NESMIE bežať súčasne s kartou DOXXbet v rozšírení (používateľ ju 11. 11. zavrel; aj karty Fortuna a Niké). Na Macu `sites: ["nike","tipsport","fortuna","doxxbet"]`.
+  V main.mjs spoločná `siteLoop` pre Fortunu a DOXXbet. Test `node tools/bet365-cdp/test-doxx.mjs`.
+  Backtest surebetov: server zapisuje históriu len pri odoslaní do Telegramu (stíšený) -> od 13:01 beží záznam v karte panelu (worker, `window.__recDump()`):
+  za 30 min 6 surebetov, 3 nad 3 %. Trvalý záznam na serveri zatiaľ nie je (návrh, čaká na pokyn).
+
+- **11. 11. 2026 14:55: DOXXbet – prieskum rýchlejších ciest (používateľ: „skúsme, ale ak to nebude lepšie, nepridávaj“) – NEPRIDANÉ, nerobiť znova.**
+  (a) Dávková adresa neexistuje: `GetOfferListByEvents {eventsId:"a,b"}`, `GetOfferList` (aj s filtrom šport/región/liga) aj `GetOfferEventMasterChanceType`
+  vracajú LEN hlavný trh (uf:1/uf:186 „Výsledok“: 1, X, 2, 1X, X2, 12). Góly/handicap/oba dajú gól sú len v `GetOfferEventDetail` (151 trhov, ~188 kB, 1 zápas = 1 požiadavka).
+  (b) Živý kanál: ASP.NET Core SignalR `https://offer-signalr-web-svk.doxxbet.sk/signalr/`, stránka volá `invoke("ChangeView", nové, staré)`; pohľady `_LIVE`,
+  `S_<SportID>` (futbal 54), `S_x_R_y_L_z`, `E_<eventID>` (otvorený detail – web má naraz len jeden). Správy `OddsChanged(oddsID, kurz, stav)`, `EventChanged`.
+  Meranie `S_54` 108 s: 271 správ, 96 kurzov, z toho 90 z hlavného trhu (87 live, 3 prematch) -> pohľad športu dáva len 1X2, ktoré už máme zoznamom každých 15 s.
+  Vedľajšie trhy by chceli stovky pohľadov `E_` naraz, čo web nerobí (nad rámec bežného správania, riziko bloku) – rovnaký záver ako pri Niké.
+  Správna stránka ponuky je `/sk/sportove-tipovanie-online/kurzy?date=TD` (`/sk/sportove-tipovanie-online` vracia 404, požiadavky z nej však fungujú).
+  Záloha stavu pred prieskumom: vetva `zaloha/2026-11-11-1445` (= 7ca72d9), Mac `surebet/zaloha-automat-2026-11-11-1445/`. `main` = f211b4f.
+  11. 11. 14:20 Telegram znova zapnutý (`SEND_MIN_PROFIT=3`) na pokyn používateľa; po reštarte scannera prvý sken ~96 s (čaká na mŕtve zdroje PulseScore).
