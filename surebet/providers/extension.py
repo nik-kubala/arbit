@@ -742,6 +742,10 @@ def parse_tipsport(caps: list[dict]) -> list[Event]:
         if "/v2/offer" in url:
             for ss in data.get("offerSuperSports") or []:
                 sid = ss.get("id")
+                if isinstance(sid, dict):                 # naživo: {"superSportId": 16}
+                    sid = sid.get("superSportId")
+                if not isinstance(sid, int):
+                    continue
                 if sid in TIPSPORT_SPORTS and (sid not in lists or ts > lists[sid][0]):
                     lists[sid] = (ts, ss)
         elif "/v3/matches/" in url and isinstance(data.get("match"), dict):
@@ -755,7 +759,7 @@ def parse_tipsport(caps: list[dict]) -> list[Event]:
             headers = [str(h) for h in ca.get("oppHeaders") or []]
             for m in ca.get("matches") or []:
                 home, away, mid = m.get("participantHome"), m.get("participantVisiting"), m.get("id")
-                if not home or not away or not mid or m.get("inLive") or not m.get("url"):
+                if not home or not away or not mid or not m.get("url"):      # inLive = „bude aj v live“, nie „práve beží“
                     continue
                 try:
                     start = datetime.fromisoformat(m["dateClosed"])
@@ -769,7 +773,8 @@ def parse_tipsport(caps: list[dict]) -> list[Event]:
                 by = {h: o for h, o in zip(headers, opps) if isinstance(o, dict) and o.get("bettingEnabled") and o.get("odd")}
                 mk: dict[str, dict] = {}
                 one = {o: by[h]["odd"] for h, o in (("1", "home"), ("0", "draw"), ("2", "away")) if h in by}
-                has_draw = "0" in headers
+                # volejbal/tenis majú stĺpec „0“ v hlavičke, ale prázdny -> remíza existuje len keď má zápas v stĺpci výber
+                has_draw = sport == "soccer" or any(h == "0" and isinstance(o, dict) for h, o in zip(headers, opps))
                 if set(one) == ({"home", "draw", "away"} if has_draw else {"home", "away"}):
                     # remíza mimo futbalu = výsledok v riadnom čase, nie „víťaz vrátane predĺženia“
                     mk["h2h_regtime" if has_draw and sport != "soccer" else "h2h"] = one
