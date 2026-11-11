@@ -15,8 +15,8 @@ KEY = "ENV_MIGRATIONS"
 
 # (značka, {kľúč: hodnota}) – len pridávať na koniec, existujúce nemeniť.
 MIGRATIONS: list[tuple[str, dict[str, str]]] = [
-    # Nezávislý zberač Bet365 (Chrome): hokej a volejbal zo stránok súťaží, kolo cez všetky zoznamy trvá dlhšie ako 5 min.
-    ("2026-11-11-bet365-zberac", {"OFF_SPORTS": "", "BET365_LIST_MAX_AGE_SEC": "600"}),
+    # 11. 11. 2026 večer overené v paneli: hokej je už zapnutý (OFF_SPORTS=none) a zoznamy platia 700 s – pôvodne navrhnutá
+    # úprava (OFF_SPORTS prázdne, 600 s) by platnosť ZNÍŽILA, preto sa nevykoná. Zoznam ostáva prázdny do ďalšej schválenej zmeny.
 ]
 
 
