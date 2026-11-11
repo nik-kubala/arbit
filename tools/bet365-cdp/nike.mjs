@@ -43,7 +43,7 @@ export class NikeCollector {
     this.d = d;
     const c = d.cfg || {};
     this.rpsMax = Math.min(10, Math.max(0.2, Number(c.nike_rps) || 5));
-    this.roundSec = Math.max(5, Number(c.nike_round_sec) || 20);
+    this.roundSec = Math.max(5, Number(c.nike_round_sec) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c.nike_hours) || 32));
     const st = (d.load && d.load()) || {};
     this.cap = Math.min(this.rpsMax, Math.max(1, Number(st.cap) || this.rpsMax));
