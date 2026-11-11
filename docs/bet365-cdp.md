@@ -59,6 +59,23 @@ V novom profile sa treba na Bet365 prihlásiť (bez prihlásenia časť stránok
   človeku sa trh otvorí). Neobchádzať. V `config.json` sa dá klik vypnúť: `"alt_ah": false` – číta sa len hlavná čiara (ak končí na .5)
   a záložka sa čaká 3 s namiesto 6 s.
 
+### Dlhodobý beh – pamäť, presnosť, pády (11. 11. 2026)
+- **Pamäť:** každá návšteva načíta celú stránku Bet365 odznova a Chrome nepoužívanú pamäť sám neupratuje – okno rástlo ~250 MB/min
+  (4 okná 3,4 -> 6,6 GB za 40 min). Automat preto po každých `gc_every` návštevách karty (predvolene 5) požiada Chrome o upratanie
+  (`Tab.gc`, ~0,7 s, nič nejde na web) a každých `recycle_min` minút (predvolene 45) kartu vymení za novú v novom okne na pozadí
+  (nový proces = všetko uvoľnené; staré okno sa zatvorí až potom, prihlásenie ostáva). 0 = vypnuté. Po výmene 4 okná ~2,7 GB.
+- **Presnosť:** stránka po načítaní najprv ukáže uložený (starší) kurz a živú hodnotu doplní o 0,2–0,5 s neskôr (2 z 9 zápasov:
+  1X2 2.70 -> 2.50, 3.20 -> 3.70). Automat po prvom zobrazení kurzov čaká ešte `SETTLE_SEC` (1,2 s); zmenená cena sa odošle znova.
+- **Pád Chrome (Windows):** keď Chrome automatu minútu nebeží, program skončí s kódom 76 a `bet365-automat.ps1` Chrome spustí znova
+  (len keď beží cez tento spúšťač, `SUREBET_RELAUNCH=1`). Po novom spustení Chrome treba prihlásenie na Bet365 – robí ho používateľ.
+- **Procesor:** 4 okná ~3 jadrá (každé okno ~0,5 jadra, grafika ~0,6). Tlmenie animácií (`prefers-reduced-motion`) ušetrilo málo.
+  Menej tepla hneď: `"tabs": 3` alebo vyššie `min_gap_sec` v `config.json` (pomalší zber).
+- **Nápad na neskôr (NEzapnuté): prechod medzi zápasmi zmenou adresy za # bez plného načítania.** Namerané 2,1 s namiesto 9,3 s
+  a oveľa menej práce pre procesor. Poistka proti starému obsahu: čítať až keď VŠETKY staré kartičky trhov (`.rrb-48`) zmiznú zo
+  stránky (hlavička sa len prepíše, kartičky sa vždy vytvoria nové; úchyt cez `Runtime.evaluate` bez `returnByValue` +
+  `callFunctionOn … isConnected`, v stránke neostane nič). Pri porovnaní s plným načítaním 7 z 9 zhodných; pri 1 zápase dlho žijúca
+  stránka ukazovala kurz, ktorý sa 10 s neaktualizoval -> pred zapnutím treba overiť na väčšej vzorke, že stránka dostáva živé zmeny.
+
 ## Testy
 `node tools/bet365-cdp/test.mjs` (logika, bez Chrome) a `node tools/bet365-cdp/test-e2e.mjs` (celý program proti
 skutočnému Chrome a atrape stránky; preskočí sa, ak Chrome nie je nainštalovaný).

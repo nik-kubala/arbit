@@ -235,6 +235,7 @@ async function visitList(job, d, url, entered) {
   }
 }
 
+const SETTLE_SEC = 1.2;
 async function visitLoop(job, d, url, isList, entered) {
   const t = {};
   const id = isList ? '' : job.target.event_id;
@@ -295,7 +296,10 @@ async function visitLoop(job, d, url, isList, entered) {
         continue;
       }
       if (!readyAt && (!wantMain || mk.some(m => m.key === 'h2h'))) { readyAt = now; t.ready = +age.toFixed(2); }
-      if (readyAt && age >= (wantAsian ? 1.5 : 2.5)) {
+      // 11. 11. 2026 (naživo): stránka najprv vykreslí uložený (starší) kurz a živú hodnotu doplní o 0,2–0,5 s neskôr
+      // (2 z 9 zápasov: 1X2 2.70 -> 2.50, 3.20 -> 3.70). Po prvom zobrazení preto ešte SETTLE_SEC počkať – zmenená cena
+      // sa odošle znova (vyššie), takže server dostane živú hodnotu, nie prvý obraz.
+      if (readyAt && age >= (wantAsian ? 1.5 : 2.5) && now - readyAt >= SETTLE_SEC) {
         if (!wantAsian) return fin({n: mk.length, en: r.en});
         if (d.dump) { try { await d.dump(id + '-main'); } catch (_) {} }
         let c = 'none'; try { c = await d.tab.evaluate(asianTabExpression(0)); } catch (_) {}
@@ -313,7 +317,17 @@ async function visitLoop(job, d, url, isList, entered) {
 // Slučka jednej karty. d: {name, planner, plan(), tab, domSrc(), now, sleep, upload, stats, minGap, stopped(), stopAll(reason)}.
 export async function runLane(d) {
   const st = d.stats;
-  let fails = 0, pauses = 0, lastNav = 0;
+  let fails = 0, pauses = 0, lastNav = 0, visits = 0, born = d.now();
+  // Pamäť: Chrome nepoužívanú pamäť stránok sám neupratuje (okno narástlo na ~1,6 GB za 40 min). Po každých `gcEvery`
+  // návštevách upratanie; raz za `recycleSec` výmena karty za novú (nový proces = všetko uvoľnené). Nie počas čakajúceho overenia.
+  const tidy = async () => {
+    visits++;
+    if (d.recycle && d.recycleSec > 0 && d.now() - born >= d.recycleSec && !d.planner.pendingVerify()) {
+      try { const nt = await d.recycle(); if (nt) { d.tab = nt; born = d.now(); visits = 0; return; } } catch (_) {}
+      born = d.now() - d.recycleSec + 300;       // nepodarilo sa: skúsiť znova o 5 min, nie po každej návšteve
+    }
+    if (d.gcEvery > 0 && visits % d.gcEvery === 0 && d.tab.gc) { try { await d.tab.gc(); } catch (_) {} }
+  };
   const set = (reason, job) => { st.lanes[d.name] = {reason, target: job ? (job.kind === 'list' ? {event_id: job.target, home: 'Zoznam ' + job.target, away: ''}
     : {event_id: job.target.event_id, home: job.target.home || '', away: job.target.away || ''}) : null, phase: job?.phase || ''}; };
   while (!d.stopped()) {
@@ -343,6 +357,7 @@ export async function runLane(d) {
     if (res.status === 'blocked') { d.stopAll('Stránka žiada overenie alebo blokuje prístup; skontroluj okno Bet365'); return 'blocked'; }
     if (res.status === 'closed') return 'closed';
     if (res.status === 'preempted') continue;
+    await tidy();
     if (res.status === 'done') {
       fails = 0; pauses = 0; st.done++; st.last_page_at = d.now();
       if (job.kind === 'list') st.lists_done++; else if (job.kind === 'verify') st.verifies++;

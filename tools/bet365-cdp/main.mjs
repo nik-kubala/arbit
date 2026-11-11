@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import {fileURLToPath} from 'node:url';
-import {listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
+import {closeTab, listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
 import {Planner, runLane} from './core.mjs';
 
 const VERSION = 'cdp-1.0.0';
@@ -23,6 +23,10 @@ function loadConfig() {
   const port = Number(process.env.SUREBET_CDP_PORT || c.port) || 9222;
   return {server, token, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
     tabs: Math.min(4, Math.max(2, Number(c.tabs) || 4)),       // počet kariet: 2–4 (viac = vyššie riziko obmedzenia zo strany Bet365)
+    // Pamäť Chrome: upratanie po každých gc_every návštevách karty (0 = vypnuté), výmena karty za novú každých recycle_min minút (0 = vypnuté).
+    // Naživo 11. 11.: okno rastie ~250 MB za minútu, upratanie trvá ~0,7 s -> po každých 5 návštevách (pri 20 okno stihlo narásť na 1,3 GB).
+    gcEvery: c.gc_every === 0 ? 0 : Math.min(500, Math.max(1, Number(c.gc_every) || 5)),
+    recycleMin: c.recycle_min === 0 ? 0 : Math.min(720, Math.max(10, Number(c.recycle_min) || 45)),
     altAh: c.alt_ah !== false};      // false = neklikať na nadpis alternatívneho ázijského handicapu (Windows 11. 11.: trh sa nevykreslil)
 }
 // Čítačka stránky je spoločná s rozšírením – jeden súbor, aby sa oprava prejavila na oboch miestach.
@@ -123,6 +127,22 @@ async function ownTab(name) {
   await tab.prepare();
   return tab;
 }
+// Výmena karty za novú (uvoľnenie pamäte): najprv nové okno na pozadí, až potom sa staré zatvorí – Chrome nikdy neostane
+// bez okna automatu. Prihlásenie ostáva (rovnaký profil).
+async function recycleTab(name, old) {
+  let st = {};
+  try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (_) {}
+  const oldId = (st.tabs || {})[name];
+  const t = await newWindowTab(cfg.base, true);
+  const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
+  await tab.prepare();
+  st.tabs = {...(st.tabs || {}), [name]: t.id};
+  fs.writeFileSync(STATE, JSON.stringify(st));
+  try { old.s.close(); } catch (_) {}
+  if (oldId && oldId !== t.id) await closeTab(cfg.base, oldId).catch(() => {});
+  say('Karta „' + name + '“: nové okno (uvoľnenie pamäte).');
+  return tab;
+}
 
 async function session(planner) {
   await version(cfg.base);
@@ -132,6 +152,7 @@ async function session(planner) {
   say('Pripojené na Chrome. Kariet: ' + names.length + ' (1: overenia tipov a detaily, 2: zoznamy, 3: zoznamy + detaily, 4: detaily).');
   let stop = false;
   const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap, altAh: cfg.altAh,
+    gcEvery: cfg.gcEvery, recycleSec: cfg.recycleMin * 60, recycle: async () => { const nt = await recycleTab(name, tabs[name]); tabs[name] = nt; return nt; },
     stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});
   const results = await Promise.all(names.map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));
   for (const t of Object.values(tabs)) t.s.close();
@@ -158,6 +179,7 @@ async function main() {
     say(`navštívené ${stats.done} (overenia ${stats.verifies}, zoznamy ${stats.lists_done}) · vynechané ${stats.skipped}` +
       ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (l.detail3 ? ` · karta 3: ${l.detail3.reason}` : '') + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
   }, 30000);
+  let downSince = 0;
   for (;;) {
     if (stats.stop) {      // blokácia / výzva na overenie: nič neskúšať, čakať na človeka
       say('⛔ ZASTAVENÉ:', stats.stop, '– po kontrole okna Bet365 tento program zavri a spusti znova.');
@@ -165,10 +187,14 @@ async function main() {
     }
     try {
       const res = await session(planner);
+      downSince = 0;
       if (res.includes('failed') && !stats.stop) stats.stop = 'Stránky Bet365 sa nenačítavajú; skontroluj okno Bet365';
       else if (!stats.stop) say('Karta bola zatvorená alebo Chrome skončil – skúsim sa pripojiť znova.');
     } catch (e) {
       stats.connected = false;
+      // Chrome minútu nebeží (spadol / zavretý): spúšťací súbor na Windows ho vie spustiť znova (kód 76). Inde len čakáme.
+      if (!downSince) downSince = now();
+      if (process.env.SUREBET_RELAUNCH === '1' && now() - downSince >= 60) { say('Chrome automatu minútu nebeží – žiadam spúšťací súbor o nové spustenie.'); process.exit(76); }
       say('Chrome s ladiacim portom nie je dostupný (' + (e.message || e) + '). Spusti bet365-automat.command (Mac) alebo bet365-automat.cmd (Windows); skúšam znova o 5 s.');
     }
     await sleep(5000);

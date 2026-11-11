@@ -439,3 +439,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   aj myšou, opakovane, bez emulácie veľkosti – nič; človeku sa otvorí; odpoveď `matchbettingcontentapi/partial` čiary obsahuje).
   Používateľ aj pravidlá: neobchádzať, dáta zo sieťovej odpovede nebrať. Na PC `"alt_ah": false` v config.json. AH tak vychádza len ~15–20 %.
   (4) Reštart Chrome automatu odhlási Bet365 (prihlásenie robí len používateľ; skript s heslom odmietnutý).
+- **11. 11. 2026 ~13:30: samostatný automat – dlhodobý beh (vetva `claude/gracious-brown-9hnoyv`).** (1) Pamäť: okná rástli ~250 MB/min
+  (plné načítanie stránky pri každej návšteve, Chrome neupratuje) -> `Tab.gc` po každých 5 návštevách (`gc_every`) + výmena karty za novú
+  každých 45 min (`recycle_min`). (2) Presnosť: Bet365 po načítaní ukáže najprv starší uložený kurz, živý príde o 0,2–0,5 s -> čakanie
+  `SETTLE_SEC` 1,2 s po prvom zobrazení (predtým mohol odísť prvý, starý obraz). (3) Windows: pád Chrome -> kód 76 -> spúšťač ho spustí znova.
+  (4) Procesor ~3 jadrá pri 4 oknách; hlavná páka (prechod za # bez plného načítania, 2,1 s vs. 9,3 s) je popísaná v `docs/bet365-cdp.md`,
+  ale NEzapnutá – najprv overiť, že dlho žijúca stránka dostáva živé zmeny kurzov. Používateľ: skript s heslom na Bet365 NIE.

@@ -40,7 +40,7 @@ if (-not $cfg -or -not $cfg.token) {
 
 function Port-Up { try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.1:$Port/json/version" | Out-Null; $true } catch { $false } }
 
-if (-not (Port-Up)) {
+function Start-AutomatChrome {
   $chrome = @(
     "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
     "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
@@ -66,6 +66,7 @@ if (-not (Port-Up)) {
   for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Seconds 1; if (Port-Up) { break } }
   if (-not (Port-Up)) { Write-Host 'Chrome zatiaľ neodpovedá na ladiacom porte – program to bude skúšať sám každých 5 s.' }
 }
+if (-not (Port-Up)) { Start-AutomatChrome }
 
 # Počítač neusne, kým program beží (ako caffeinate na Macu). Monitor sa môže vypnúť.
 try {
@@ -77,8 +78,15 @@ Write-Host ''
 Write-Host 'Automat beží. V okne Chrome, ktoré sa otvorilo, sa prihlás na Bet365 – heslo zadávaš len ty.'
 Write-Host 'Program si otvorí vlastné okná (nechaj ich otvorené, môžu byť prekryté); ostatných kariet sa nedotýka. Zastavenie: Ctrl+C.'
 Write-Host ''
+$env:SUREBET_RELAUNCH = '1'     # program smie skončiť s kódom 76, keď Chrome automatu minútu nebeží – tu ho spustíme znova
 while ($true) {
   & node main.mjs
+  if ($LASTEXITCODE -eq 76) {             # 76 = Chrome automatu spadol alebo bol zatvorený: spustiť ho znova (dlhodobý beh bez dozoru)
+    Write-Host 'Chrome automatu nebeží – spúšťam ho znova. Ak treba, prihlás sa v ňom na Bet365 (heslo zadávaš len ty).'
+    if (-not (Port-Up)) { Start-AutomatChrome }
+    Start-Sleep -Seconds 2
+    continue
+  }
   if ($LASTEXITCODE -ne 75) { break }     # 75 = nová verzia programu, spustiť znova
   Start-Sleep -Seconds 1
 }

@@ -146,6 +146,25 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
   assert.equal(stats.done, 1); assert.equal(sent.length, 2);
 }
 
+// --- pamäť: upratanie po každých gcEvery návštevách, výmena karty za novú po recycleSec
+{
+  let clock = 3000, gcs = 0, swaps = 0;
+  const p3 = {at: 3000, bet365: {enabled: true, version: 2, lists: [], targets: ['11', '12', '13', '14', '15', '16'].map(id => ({...T, event_id: id, start: 99000}))}};
+  const page = (n, url) => ({href: url, visible: true, data: mk(/E(\d+)\//.exec(url)[1], ['h2h']), prev: []});
+  const t1 = fakeTab(page), t2 = fakeTab(page); t1.gc = t2.gc = async () => { gcs++; };
+  const d3 = {name: 'detail4', planner: new Planner(() => p3, () => clock), plan: () => ({...p3, at: clock}), tab: t1, domSrc: () => '', now: () => clock,
+    sleep: async ms => { clock += ms / 1000; }, upload: async () => {}, stats: {done: 0, skipped: 0, verifies: 0, lists_done: 0, lanes: {}}, minGap: 4,
+    stopped: () => clock > 3040, stopAll: () => {}, gcEvery: 2, recycleSec: 15, recycle: async () => { swaps++; return t2; }};
+  assert.equal(await runLane(d3), 'stopped');
+  assert.ok(gcs >= 1, 'pamäť sa upratuje'); assert.ok(swaps >= 1, 'karta sa vymenila'); assert.equal(d3.tab, t2);
+  assert.ok(t1.urls.length >= 2 && t2.urls.length >= 1, 'po výmene sa číta v novej karte');
+  // bez nastavenia (staré volanie) sa nič neupratuje ani nemení
+  clock = 5000; gcs = 0; const t3 = fakeTab(page); t3.gc = async () => { gcs++; };
+  const p4 = {...p3, at: 5000};
+  await runLane({...d3, planner: new Planner(() => p4, () => clock), plan: () => ({...p4, at: clock}), tab: t3, stopped: () => clock > 5030, gcEvery: undefined, recycleSec: undefined, recycle: undefined});
+  assert.equal(gcs, 0);
+}
+
 // --- výraz pre stránku: beží nad tou istou čítačkou ako rozšírenie
 {
   const src = fs.readFileSync(new URL('../../extension/bet365-dom.js', import.meta.url), 'utf8');
