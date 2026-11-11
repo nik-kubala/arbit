@@ -445,3 +445,8 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `SETTLE_SEC` 1,2 s po prvom zobrazení (predtým mohol odísť prvý, starý obraz). (3) Windows: pád Chrome -> kód 76 -> spúšťač ho spustí znova.
   (4) Procesor ~3 jadrá pri 4 oknách; hlavná páka (prechod za # bez plného načítania, 2,1 s vs. 9,3 s) je popísaná v `docs/bet365-cdp.md`,
   ale NEzapnutá – najprv overiť, že dlho žijúca stránka dostáva živé zmeny kurzov. Používateľ: skript s heslom na Bet365 NIE.
+- **11. 11. 2026 ~13:50: prechod za # bez plného načítania ZAMIETNUTÝ, `SETTLE_SEC` potvrdený.** Vzorka 24 zápasov: prechod 2,4 s vs. 10,5 s,
+  ale pri 9 z 24 starý kurz 1/X/2, ktorý sa neaktualizoval (ostatné trhy sedeli) -> nepoužívať. Ten istý starý obraz 1/X/2 ukáže najprv aj
+  plne načítaná stránka: v ostrej prevádzke pri ~36 % návštev prišla počas čakania 1,2 s zmena cien (`t.ups` >= 2 vo visits.log; časť z toho
+  je odoslanie záložky AH). Pred touto opravou teda automat pri približne tretine zápasov posielal starší kurz 1/X/2 ako čerstvý.
+  Teplo/procesor (4 okná ~3 jadrá) ostáva; zníži ho len menej okien (`tabs`) alebo pomalšie tempo (`min_gap_sec`).

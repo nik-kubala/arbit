@@ -70,11 +70,12 @@ V novom profile sa treba na Bet365 prihlásiť (bez prihlásenia časť stránok
   (len keď beží cez tento spúšťač, `SUREBET_RELAUNCH=1`). Po novom spustení Chrome treba prihlásenie na Bet365 – robí ho používateľ.
 - **Procesor:** 4 okná ~3 jadrá (každé okno ~0,5 jadra, grafika ~0,6). Tlmenie animácií (`prefers-reduced-motion`) ušetrilo málo.
   Menej tepla hneď: `"tabs": 3` alebo vyššie `min_gap_sec` v `config.json` (pomalší zber).
-- **Nápad na neskôr (NEzapnuté): prechod medzi zápasmi zmenou adresy za # bez plného načítania.** Namerané 2,1 s namiesto 9,3 s
-  a oveľa menej práce pre procesor. Poistka proti starému obsahu: čítať až keď VŠETKY staré kartičky trhov (`.rrb-48`) zmiznú zo
-  stránky (hlavička sa len prepíše, kartičky sa vždy vytvoria nové; úchyt cez `Runtime.evaluate` bez `returnByValue` +
-  `callFunctionOn … isConnected`, v stránke neostane nič). Pri porovnaní s plným načítaním 7 z 9 zhodných; pri 1 zápase dlho žijúca
-  stránka ukazovala kurz, ktorý sa 10 s neaktualizoval -> pred zapnutím treba overiť na väčšej vzorke, že stránka dostáva živé zmeny.
+- **ZAMIETNUTÉ (overené 11. 11. 2026): prechod medzi zápasmi zmenou adresy za # bez plného načítania.** Je rýchly (2,4 s vs. 10,5 s)
+  a dá sa spoľahlivo spoznať, kedy stránka ukazuje nový zápas (všetky staré kartičky `.rrb-48` zmiznú, hlavička sa len prepíše),
+  ALE pri 9 z 24 zápasov ukazovala takto otvorená stránka STARÝ kurz 1/X/2 (uložený obraz), ktorý sa už neaktualizoval; ostatné trhy
+  sedeli. Plné načítanie malo po ustálení pravdu vždy (rozhodovalo tretie, čerstvé načítanie). Nepoužívať – posielali by sa staré kurzy.
+  Ten istý uložený obraz 1/X/2 je aj prvé, čo ukáže plne načítaná stránka -> preto `SETTLE_SEC`; vo `visits.log` je `t.ups`
+  (2+ = živá hodnota počas návštevy prepísala prvý obraz).
 
 ## Testy
 `node tools/bet365-cdp/test.mjs` (logika, bez Chrome) a `node tools/bet365-cdp/test-e2e.mjs` (celý program proti

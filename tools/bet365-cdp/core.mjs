@@ -284,7 +284,8 @@ async function visitLoop(job, d, url, isList, entered) {
       if (!matchedAt) { matchedAt = now; t.data = +age.toFixed(2); }
       const sig = JSON.stringify(data), mk = data.markets || [];
       // Odoslať hneď, ako sú ceny na stránke (overenie tipu nečaká); pri zmene ceny počas návštevy znova.
-      if (mk.length && sig !== last) { await d.upload({url: lastHref, captured_at: now, data}); last = sig; }
+      // t.ups = koľkokrát sa počas návštevy odoslali ceny (2+ = živá hodnota prepísala prvý, uložený obraz) – vidno vo visits.log
+      if (mk.length && sig !== last) { await d.upload({url: lastHref, captured_at: now, data}); last = sig; t.ups = (t.ups || 0) + 1; }
       if (stage === 'asian') {
         if (!ahAt && mk.some(m => m.key.startsWith('ah_')) && sameEvent(r.href, id) && !matchesRoute(r.href, url)) { ahAt = now; t.ah = +age.toFixed(2); }
         if (ahAt && now - ahAt >= 1) return fin({n: mk.length});       // 1 s na rozbalenie alternatívnych čiar
