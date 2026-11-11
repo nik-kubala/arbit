@@ -426,3 +426,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `list_events` spája trhy jedného zápasu, `prefer_lists` pre všetky trhy. Automat 4 karty (`tabs` v config.json, 2–4): fast = overenia + detaily,
   lists = zoznamy, detail3 = zoznamy + detaily, detail4 = detaily. Jazyk obsahu stránky sa medzi načítaniami mení (SK/EN) – čítačka pozná oba.
   Používateľ 11. 11. 01:41: „takýto scraper chcem aj na Niké“ – zatiaľ nezačaté (Niké zbiera rozšírenie z ich dát; zistiť, čo chýba).
+
+- **11. 11. 2026 10:35: PulseScore 3,5 h bez dát (06:45–10:30) – vetva `fix/pulsescore-pauza-nabeh`.** Od ~06:45 100 % 429: „Rate limit exceeded
+  repeatedly: this key is paused for N s“. `PulseScorePause` (c0dd41c) síce všetky zdroje uspal do konca pauzy, ale zobudili sa VŠETKY v tej istej
+  stotine sekundy (log 10:25:03,93–,95: Chance, TipsportCZ, Bet365 hokej) -> hneď ďalšie 429 -> nová pauza ~60 s; slučka bez jediného úspešného
+  requestu (Bet365/Tipsport/Chance/Betfair/Pinnacle/Stake zamrznuté, vek 3,6–4 h; chodili len Fortuna/Niké/DOXXbet z rozšírenia). Oprava: po pauze
+  rezerva `MARGIN_SEC` 3 s a NÁBEH `RAMP_SEC` 60 s – len jeden request PulseScore naraz s odstupom `RAMP_GAP_SEC` 3 s; pri pauzách tesne za sebou
+  (`streak`, do 3 min) násobok až 4×. Ak by 429 trvali aj po oprave, príčina je mimo scannera (iný program na tom istom kľúči / plán PulseScore).
