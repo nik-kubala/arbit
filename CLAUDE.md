@@ -564,3 +564,28 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Volejbalová časť v zázname nebola (zberače ju vtedy ešte orezávali) – overiť naživo v `market_families` (set1_h2h, pts_totals).
   Záznam sa po reštarte automatu ~19:00 zastavil už o 19:12 (mal bežať 50 min) – príčina nezistená. `main` sa medzitým posunul (iný Claude: párovanie v2 za prepínačom, upozornenia súkromne) – zlúčené bez konfliktov.
   Na potom (používateľ): DOXXbet dve požiadavky naraz (rizikové, pred spustením sa opýtať); Fortuna `fortuna_hours: 32` na Macu (zápasy nad 32 h server nepoužíva) – čaká na odpoveď.
+
+- **11. 11. 2026 23:10: ZBERAČ TIPOSU (`tools/bet365-cdp/tipos.mjs`, automat cdp-1.6.0, vetva `feature/tipos`) – na Macu beží od 23:02, server časť NEnasadená (čaká na „daj do main a nasaď“).**
+  Používateľ: „urob teraz scraper na Tipos“, „urobme to tak lacno“. Neprihlásená karta tipkurz.etipos.sk, každú požiadavku vykoná stránka:
+  `POST /WebServices/Api/SportsBettingService.svc/<…>` s JSON telom `{LanguageID: 17, Token, …}` a hlavičkou `Accept: application/json` (bez nej príde XML);
+  odpoveď `{Result: 1, ReturnValue: <base64 protobuf>}`, `Result 0` = odmietnuté. `GetWebStandardEvents {CategoryID, From, To, Top: 1000}` = CELÝ šport
+  s hlavným trhom v jednej odpovedi (futbal 28, hokej 31, tenis 2, volejbal 41; ~24 kB na šport), `GetWebStandardEventExt {EventID}` = všetky trhy zápasu (~30 kB).
+  Kľúč relácie (Token) vydá stránke `GetLiveInitData` pri načítaní; program ho číta z vlastných požiadaviek stránky (CDP `Network.requestWillBeSent`) a používa
+  len v tej istej stránke – na server sa neposiela, server ukladá z tela len `CategoryID` / `EventID` (`tipos.safe_body`).
+  **MOJA CHYBA, neopakovať:** tvrdil som používateľovi, že kľúč je za reCAPTCHA, a odmietal lacnú cestu. Nebola pravda – `recaptchaSiteKey` je v nastavení
+  stránky prázdny, reCAPTCHA je vypnutá. Pred tvrdením, že stránka má ochranu, overiť skutočné nastavenie, nie len cestu v kóde.
+  Tempo: vždy jedna požiadavka naraz, predvolene 2/s (strop 3/s, `tipos_rps`), zoznam športu každých `tipos_list_sec` 20 s, okno `tipos_hours` 32;
+  detaily: horúce 20 s, prvých 20 hľadaných 45 s, ďalších 60 po 150 s, ostatné 7 min. 403/429 = 30 min stop a tempo ×0,75 (`tipos-state.json`);
+  3× `Result 0` = nové načítanie stránky, tri také pokusy za sebou do 15 min = 30 min stop. Nikdy neklikať na kurzy na stránke.
+  Server: `surebet/providers/tipos.py` – pri uložení (`save_capture`) sa protobuf rozbalí na malý JSON len s trhmi, ktoré čítame (`WANTED`), stávkovka **Tipos**,
+  odkaz `https://tipkurz.etipos.sk/zapas/<id>`, `TIPOS_FEED=1` (návrat 0), `wanted.tipos` / `hot.tipos`. Schéma protobufu je v hlavičke súboru a v `_game/_event/_category`.
+  Trhy podľa názvu: futbal „Zápas“, „Dvojtip“, „Stávka bez remízy“, „Celkový počet gólov“, „<tím> celkový počet gólov“, „Obaja dajú gól“, „Handicap“ (Tím 1 (-0.5) / Tím 2 (+0.5),
+  len .5), „1. polčas“, „1. polčas - Počet gólov“; hokej „Zápas“/„Celkový počet gólov“/„Handicap“ = RIADNY ČAS (h2h_regtime, rt_), s predĺžením len trhy
+  „(vrátane predĺženia a nájazdov)“; tenis/volejbal „Víťaz zápasu“, „1. set - Víťaz“, volejbal „Celkový počet bodov“, „Sety - Handicap“. Tenis píše „Priezvisko, Meno“.
+  **Overenie na živých dátach (záznam z Macu 23:07, prehratý kódom vetvy – `ingest_replay` už Tipos pozná):** 286 zápasov do 32 h (futbal 92, tenis 93, hokej 63,
+  volejbal 38), spárovaných s inou stávkovkou 267 (93 %); odchýlka ceny od mediánu ostatných – medián 0,6–2,3 % vo všetkých 20 druhoch trhov (40 detailov),
+  medián so znamienkom okolo 0 -> žiadne prehodené strany ani zlé trhy. Tipos dáva pri outsideroch (kurz 8–20) o 30–90 % vyššie ceny než ostatní (aj vlastný dvojtip
+  a handicap si sedia) – nie je to chyba čítania. Výpočet +~70 ms na sken. Surebet s Tiposom v tom čase žiadny. Nezistené: či Tipos strháva z výhry poplatok.
+  Automat: hlásenia aj do `automat.log` v priečinku programu (čítať na diaľku namiesto fotenia okna); `tipos-wanted.json` = ručný zoznam čísel zápasov na detail
+  (skúška pred nasadením servera, teraz `[]`). Testy: `python -m unittest surebet.test_tipos`, `node tools/bet365-cdp/test-tipos.mjs`,
+  `node tools/bet365-cdp/test-e2e-tipos.mjs` (skutočný Chrome + atrapa stránky, ~50 s). Na Macu `sites` + "tipos"; balík pre Windows Tipos ešte NEobsahuje.
