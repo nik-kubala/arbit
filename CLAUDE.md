@@ -415,3 +415,14 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `BET365_CHROME_MAX_AGE_SEC=300` (bolo pevných 120 s): cena z Chrome platí pri hľadaní 5 min – kolo automatu cez ~215 zápasov trvá ~5 min,
   pri 120 s bolo naraz čerstvých len ~32 zápasov. Nedostupný zoznam (skončený turnaj) sa skúša až o 10 min.
   Meranie 00:55: 84 stránok / 151 s, 1 vynechaná (predtým 96 / 6 min, 55 vynechaných).
+
+- **11. 11. 2026 ~02:00: vetva `feature/bet365-cdp` – ZOZNAMY Bet365 aj pre ďalšie trhy (NEnasadené na server, automat na Macu už áno).**
+  Nad zoznamom (J/E) sú záložky trhov; po kliknutí sa zmení kód G v adrese: G40 = 1/X/2, **G981 = Celkový počet gólov (Nad/Pod, čiara
+  skupiny 2.5), G10150 = Obidva tímy skórujú, G10114 = Dvojitá šanca (stĺpce 1X / X2 / 12)**. Priama adresa s iným G ako 40 väčšinou vráti
+  „stránka nie je k dispozícii“ -> automat načíta G40 a trhy prepína KLIKOM na záložku (`visitList`, `LIST_TABS`), každý trh odošle zvlášť.
+  Bet365 tieto trhy v prehľade ponúka len pre časť zápasov (inak „Tento obsah sa nedá zobraziť“ -> hneď ďalší trh); 11. 11. v noci počas
+  reprezentačnej prestávky: J5 37 zápasov 1/X/2, góly len 3. Čítačka: `listMarket(url)`, riadok má `key` (totals_2.5 / btts / dc), dáta `market`.
+  Server: `list_parts(url, True)`, `list_market`, `list_fragment(lid, period, market)`, `validate_list` (trh v dátach musí sedieť s adresou),
+  `list_events` spája trhy jedného zápasu, `prefer_lists` pre všetky trhy. Automat 4 karty (`tabs` v config.json, 2–4): fast = overenia + detaily,
+  lists = zoznamy, detail3 = zoznamy + detaily, detail4 = detaily. Jazyk obsahu stránky sa medzi načítaniami mení (SK/EN) – čítačka pozná oba.
+  Používateľ 11. 11. 01:41: „takýto scraper chcem aj na Niké“ – zatiaľ nezačaté (Niké zbiera rozšírenie z ich dát; zistiť, čo chýba).

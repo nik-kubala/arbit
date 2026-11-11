@@ -42,28 +42,39 @@ const first = pl.next('fast'); pl.finish(first, 'preempted');
 assert.equal(pl.next('fast').target.event_id, '9', 'overenie prerušené zatvorením karty sa skúsi znova');
 plan.bet365.verify = [];
 
-// zoznamy aj pre ďalšie trhy (kód G v adrese): najprv 1/X/2 všetkých zoznamov, potom góly / obidva skórujú / dvojitá šanca; tenis len víťaz
+// zoznamy aj pre ďalšie trhy: jedna stránka (1/X/2) a potom klik na záložku trhu (adresa sa zmení na iný kód G); tenis len víťaz
 {
   const p3 = {at: 1000, bet365: {enabled: true, version: 2, lists: ['J5', 'T7'], list_sec: 60, targets: []}};
   const q = new Planner(() => p3, () => 1000), got = [];
-  for (let x; (x = q.next('lists'));) got.push(x.target + ':' + x.market);
-  assert.deepEqual(got, ['J5:h2h', 'T7:h2h', 'J5:totals', 'J5:btts', 'J5:dc']);
+  for (let x; (x = q.next('lists'));) got.push(x.target + ':' + x.markets.join(','));
+  assert.deepEqual(got, ['J5:totals,btts,dc', 'T7:']);
   assert.equal(new Planner(() => p3, () => 1000).next('detail3').target, 'J5', 'tretia karta pomáha so zoznamami');
   assert.equal(new Planner(() => p3, () => 1000).next('fast'), null);
-  assert.ok(listRoute('J5', 2002, 'totals').endsWith('/G981/J5/Q1/F^2002/')); assert.ok(listRoute('E9', 2002, 'dc').endsWith('/E9/G10114/'));
   assert.equal(listKey(listRoute('J5', 2002, 'btts')), 'J5'); assert.equal(listMarketOf(listRoute('J5', 2002, 'btts')), 'btts');
   assert.equal(listKey('https://www.365365104.com/#/AC/B1/C1/D1002/G999/J5/Q1/F^2002/'), null);
-  // stránka ukazuje iný trh, než chceme -> nič sa neodošle
-  const dd = deps(fakeTab((n, url) => ({href: listRoute('J5', 2002), visible: true, list: {list: 'J5', rows: [{home: 'A', away: 'B'}]}, prev: []})));
-  assert.equal((await visit({kind: 'list', target: 'J5', market: 'totals'}, dd)).status, 'fail'); assert.equal(dd.sent.length, 0);
-  const ok = deps(fakeTab((n, url) => ({href: url, visible: true, list: {list: 'J5', market: 'totals', rows: [{home: 'A', away: 'B', key: 'totals_2.5'}]}, prev: []})));
-  assert.equal((await visit({kind: 'list', target: 'J5', market: 'totals'}, ok)).status, 'done'); assert.ok(ok.sent[0].url.includes('/G981/'));
+  // atrapa: klik na záložku prepne trh v adrese; „dvojitá šanca“ na stránke nie je
+  let cur = 'h2h';
+  const tab = fakeTab((n, url) => ({href: listRoute('J5', 2002, cur), visible: true, prev: [],
+    list: {list: 'J5', ...(cur === 'h2h' ? {} : {market: cur}), rows: [{home: 'A', away: 'B'}, {home: 'C', away: 'D'}]}}));
+  tab.onClick = expr => /celkový počet gólov/.test(expr) ? (cur = 'totals', 'clicked') : /obidva tímy/.test(expr) ? (cur = 'btts', 'clicked') : 'none';
+  const dd = deps(tab);
+  const r = await visit({kind: 'list', target: 'J5', markets: ['totals', 'btts', 'dc']}, dd);
+  assert.equal(r.status, 'done'); assert.equal(r.rows, 2); assert.deepEqual(r.extra, {h2h: 2, totals: 2, btts: 2});
+  assert.deepEqual(dd.sent.map(x => listMarketOf(x.url)), ['h2h', 'totals', 'btts']); assert.equal(tab.urls.length, 1, 'jedno načítanie stránky');
+  assert.ok(dd.clock < 8, 'štyri trhy do 8 s');
+  // po kliku stránka trh neprepla -> staré riadky 1/X/2 sa pod novým trhom neodošlú
+  cur = 'h2h';
+  const stuck = fakeTab((n, url) => ({href: listRoute('J5', 2002), visible: true, prev: [], list: {list: 'J5', rows: [{home: 'A', away: 'B'}]}}));
+  stuck.onClick = () => 'clicked';
+  const ds = deps(stuck);
+  assert.equal((await visit({kind: 'list', target: 'J5', markets: ['totals']}, ds)).status, 'done'); assert.equal(ds.sent.length, 1);
 }
 
 // --- návšteva stránky s atrapou karty
 function fakeTab(script) {       // script(n, expr) -> objekt odpovede stránky alebo výnimka
   let n = 0;
-  return {closed: false, urls: [], async navigate(u) { this.urls.push(u); n = 0; }, tabbed: 0, async evaluate(expr) { if (/asian lines/.test(expr)) { if (this.noTab) return 'none'; this.tabbed++; return 'clicked'; }
+  return {closed: false, urls: [], async navigate(u) { this.urls.push(u); n = 0; }, tabbed: 0, async evaluate(expr) { if (this.onClick && /el\.click\(\)/.test(expr) && !/asian lines/.test(expr)) return this.onClick(expr);
+    if (/asian lines/.test(expr)) { if (this.noTab) return 'none'; this.tabbed++; return 'clicked'; }
     const r = script(n++, this.tabbed ? this.urls.at(-1).replace(/I1\/$/, 'I9/') : this.urls.at(-1), expr); if (r instanceof Error) throw r; return JSON.stringify(r); }};
 }
 function deps(tab, extra = {}) {
