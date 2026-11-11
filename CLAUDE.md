@@ -671,3 +671,12 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   zapíše do `MIGRATIONS` (len pridávať na koniec) a pri prvom štarte novej verzie sa vykoná raz (značka `ENV_MIGRATIONS` v `.env`).
   Prvá: `OFF_SPORTS` prázdne (hokej zapnutý – zapne aj hokej z PulseScore, ak nie je `PULSESCORE_OFF=1`), `BET365_LIST_MAX_AGE_SEC=600`.
   Táto zmena je len na vetve `claude/gracious-brown-9hnoyv`; do `main` ju nahráva používateľ (alebo po jeho výslovnom pokyne).
+
+- **11. 11. 2026 23:30: Tipos zlúčený do main a nasadený (`main` = 9a48ef7) na pokyn používateľa („daj ho do scriptu s ostatnými“ + odpoveď „Áno, nasaď“).**
+  `main` sa medzitým posunul (druhý Claude, 557827a: nezávislý Bet365 zberač, `env_migrations`, uvítací kanál) – zlúčené, konflikt len v `tools/bet365-cdp/main.mjs`
+  (obe časti ponechané) a tu. Server bol pred nasadením už na 557827a, takže pribudol len Tipos. Naživo 23:32: zdroj „Tipos (rozšírenie)“ 286 zápasov, 5 978 kurzov,
+  vek medián 9 s / p90 32 s (Niké 12 / 59 s), trhy futbal 10 druhov, hokej 6, volejbal 4, tenis len víťaz (detail tenisu server nepýta); sken 0,7–1,7 s, 750 zápasov;
+  zberač podľa plánu servera 6,2 detailu/s, 0 chýb. Surebet s Tiposom v tej chvíli žiadny – prvé tipy ešte nevidené.
+  Na Macu ostáva `main.mjs` z vetvy `feature/tipos` (bez zmien druhého Clauda v `core.mjs`/`cdp.mjs`) – zlúčený `main.mjs` z main potrebuje aj nový `core.mjs` a `cdp.mjs`,
+  nenahrávať ho tam samostatne. Balík pre Windows s Tiposom (`surebet-zberace.zip`, 11 súborov) poslaný 23:27, na Windows neskúšaný; `fetch` v klone nemá refspec –
+  pred zlúčením vždy `git fetch origin main` a zlučovať `FETCH_HEAD`. Test `test_bet365_chrome` padá, ak je v priečinku miestny `.env` upravený `env_migrations` (900 s).
