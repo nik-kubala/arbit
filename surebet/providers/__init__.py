@@ -100,12 +100,34 @@ class PulseScorePause:
     hits = 0                              # koľkokrát bol kľúč pozastavený (diagnostika)
     _logged_until = 0.0
     _guard = threading.Lock()
+    # 11. 11. 2026 10:30: po konci pauzy sa VŠETKY zdroje zobudili v tej istej chvíli (Chance, Tipsport, Bet365 hokej… v jednej
+    # stotine sekundy) -> hneď ďalšie 429 -> nová pauza 60 s; od 06:45 do 10:30 slučka bez jediného úspešného requestu.
+    # Preto postupný nábeh: malá rezerva po pauze a potom počas NÁBEHU len jeden request PulseScore naraz s odstupom.
+    # Pri opakovaných pauzách za sebou (streak) je nábeh pomalší a dlhší.
+    MARGIN_SEC = 3.0
+    RAMP_GAP_SEC = 3.0
+    RAMP_SEC = 60.0
+    streak = 0                            # pauzy tesne za sebou (nová do 3 min od konca predošlej)
+    _slot = 0.0                           # čas posledného prideleného miesta v nábehu
 
     @classmethod
     def wait(cls) -> None:
-        delay = cls.until - time.time()
-        if delay > 0:
-            time.sleep(delay)
+        while True:
+            with cls._guard:
+                now, k = time.time(), max(1, min(cls.streak, 4))
+                end = cls.until + cls.MARGIN_SEC if cls.until else 0.0
+                if now < end:
+                    delay, slot = end - now, False
+                elif cls.until and now < end + cls.RAMP_SEC * k:
+                    start = max(now, cls._slot + cls.RAMP_GAP_SEC * k)
+                    cls._slot = start
+                    delay, slot = start - now, True
+                else:
+                    return
+            if delay > 0:
+                time.sleep(delay)
+            if slot and time.time() >= cls.until + cls.MARGIN_SEC:      # medzitým neprišla nová pauza
+                return
 
     @classmethod
     def note(cls, resp) -> float:
@@ -127,6 +149,8 @@ class PulseScorePause:
         sec = min(sec, 300.0) + 1.0
         with cls._guard:
             new_until = time.time() + sec
+            if new_until > cls.until + 5:          # nová pauza (nie ďalšie hlásenie tej istej)
+                cls.streak = cls.streak + 1 if time.time() - cls.until < 180 else 1
             if new_until > cls.until:
                 cls.until = new_until
             if cls.until - cls._logged_until > 5:
