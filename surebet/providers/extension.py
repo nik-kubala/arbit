@@ -32,7 +32,8 @@ ROOT = Path("ingest")
 MAX_BYTES = 6_000_000
 _SAVE_LOCK = threading.RLock()
 _LATEST_CAPTURE = {}   # iba časy; nečítať celé uložené JSON pri každom opakovanom uploade
-BOOKS = {"fortuna": "FortunaSK", "nike": "NikeSK", "doxxbet": "DOXXbet", "tipsport": "TipsportSK", "bet365": "Bet365"}
+BOOKS = {"fortuna": "FortunaSK", "nike": "NikeSK", "doxxbet": "DOXXbet", "tipsport": "TipsportSK", "bet365": "Bet365",
+         "tipos": "Tipos"}
 URL_RULES = {
     "fortuna": re.compile(r"ifortuna\.sk/offer/(structure/api/v1_0/(sport|tournament)/[^?]*/matches|"
                           r"markets/api/v1_0/(fixtures/markets/overview|fixture/[^/?]+/markets))"),
@@ -40,6 +41,8 @@ URL_RULES = {
     "doxxbet": re.compile(r"doxxbet\.sk/offer/(GetOfferList|GetOfferListByEvents|GetOfferEventDetail|GetTopBetting)"),
     # v3/matches = detail zápasu (overenie tipu, hľadané zápasy); v2/offer = zoznam športu (11. 11. 2026, samostatný zberač)
     "tipsport": re.compile(r"tipsport\.sk/rest/offer/(v3/matches/\d+|v2/offer\b)"),
+    # 11. 11. 2026: Tipos – zoznam športu a detail zápasu (odpoveď je protobuf, rozbalí ju providers/tipos.py)
+    "tipos": re.compile(r"tipkurz\.etipos\.sk/WebServices/Api/SportsBettingService\.svc/(GetWebStandardEvents|GetWebStandardEventExt)(\?|$)"),
 }
 _SKIP_Q = re.compile(r"([?&](ts|_|nocache|t)=[^&]*)")
 
@@ -53,7 +56,7 @@ def book_of(url: str) -> str | None:
 
 WS_ROOT = ROOT / "ws"
 WS_MAX_DIR = 200_000_000                     # max. 200 MB živých správ na stávkovku (najstaršie sa mažú)
-_WS_BOOK = {"nike.sk": "nike", "doxxbet.sk": "doxxbet", "ifortuna.sk": "fortuna", "tipsport.sk": "tipsport"}
+_WS_BOOK = {"nike.sk": "nike", "doxxbet.sk": "doxxbet", "ifortuna.sk": "fortuna", "tipsport.sk": "tipsport", "etipos.sk": "tipos"}
 
 
 def save_ws(item: dict) -> int:
@@ -237,6 +240,12 @@ def save_capture(item: dict) -> bool:
         # zoznam: jedna kanonická adresa (stránka ju píše s ^ aj %5E, niekedy s I1) = jeden súbor na zoznam
         url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", list_fragment(*listed, list_market(url)) if listed else parts.fragment))
         item = dict(item, body=None)  # nikdy neukladať ľubovoľné telo/údaje účtu
+    if book == "tipos":
+        from . import tipos
+        data = tipos.compact(url, data)               # protobuf -> malý JSON; nečitateľná odpoveď sa neuloží
+        if data is None:
+            return False
+        item = dict(item, body=tipos.safe_body(item.get("body")))     # len šport / číslo zápasu, nikdy celé telo požiadavky
     data = _trim(url, data)
     raw = json.dumps({"ts": captured_at, "received_at": received_at,
                       "url": url, "body": item.get("body"), "data": data}, ensure_ascii=False)
@@ -368,7 +377,8 @@ class ExtensionFeed:
         if sig == self._sig:
             return self._events
         caps = _load(self.book, self.max_age)
-        parse = {"fortuna": parse_fortuna, "nike": parse_nike, "doxxbet": parse_doxx, "tipsport": parse_tipsport}[self.book]
+        parse = {"fortuna": parse_fortuna, "nike": parse_nike, "doxxbet": parse_doxx, "tipsport": parse_tipsport,
+                 "tipos": parse_tipos}[self.book]
         try:
             events = parse(caps)
         except Exception:  # noqa: BLE001 – zmena formátu na stránke nesmie zhodiť scanner
@@ -398,6 +408,13 @@ def _add(ev: Event, key: str, prices: dict, book: str, link: str | None, upd: fl
             ev.add_quote(key, o, Quote(book, float(p), link, upd, None, ref))
         except (TypeError, ValueError):
             pass
+
+
+# ---------------------------------------------------------------------- Tipos
+
+def parse_tipos(caps: list[dict]) -> list[Event]:
+    from . import tipos
+    return tipos.parse(caps)
 
 
 # ---------------------------------------------------------------------- Fortuna

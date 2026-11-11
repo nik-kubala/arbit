@@ -41,6 +41,10 @@ regression_baseline.json
 tools/bet365-cdp/config.json
 tools/bet365-cdp/state.json
 tools/bet365-cdp/visits.log*
+tools/bet365-cdp/automat.log*
+tools/bet365-cdp/*-state.json
+tools/bet365-cdp/tipos-wanted.json
+tools/bet365-cdp/record/
 surebets_seen.jsonl
 surebets_seen_open.json
 alerts_state.json
