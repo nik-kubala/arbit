@@ -309,6 +309,25 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     const O = new StandalonePlanner(() => noPlan, () => clock, {regions: []}); O.load({v: 1, leagues: [], fixtures: [], gone: [['7', {n: 1, until: clock + 999}]], noAsian: [['8', {n: 1, until: clock + 999}]]});
     assert.equal(O.gone.size + O.noAsian.size, 0);
   }
+  // hokej a volejbal: katalóg nesie adresu stránky súťaže, zoznam sa číta z nej, detaily zápasov sa neplánujú
+  {
+    const HK = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['hockey', 'volleyball']});
+    assert.equal(listKey('https://www.365365104.com/#/AC/B17/C20836572/D48/E972/F10/'), 'H20836572');
+    assert.equal(listKey('https://www.365365104.com/#/AC/B91/C21181679/D48/E910000/F4/'), 'V21181679');
+    assert.equal(listMarketOf('https://www.365365104.com/#/AC/B17/C20836572/D48/E972/F10/'), 'h2h');
+    const c1 = HK.next('lists'); assert.equal(c1.kind, 'catalog'); assert.equal(c1.sport, 'hockey'); assert.ok(c1.url.endsWith('/AS/B17/K^5/'));
+    assert.equal(HK.setCatalog([['', 'NHL', '20836572'], ['', 'x', '1']], 'hockey'), false, 'bez adresy súťaže sa katalóg neprijme');
+    assert.equal(HK.setCatalog([['', 'NHL', '20836572', '/AC/B17/C20836572/D48/E972/F10/'], ['', 'KHL', '2', '/AC/B17/C2/D48/E972/F10/'], ['', 'SHL', '3', '/AC/B17/C3/D48/E5/F10/'], ['', 'zlá', '4', '/AC/B1/C4/']], 'hockey'), true);
+    HK.finish(c1, 'done');
+    assert.equal(HK.leagues.size, 3); assert.equal(HK.leagues.get('H3').route, '/AC/B17/C3/D48/E5/F10/');
+    const c2 = HK.next('lists'); assert.equal(c2.sport, 'volleyball'); HK.cat.get('volleyball').at = clock; HK.finish(c2, 'done');
+    const j = HK.next('lists'); assert.equal(j.kind, 'list'); assert.ok(/^H\d+$/.test(j.target)); assert.ok(j.url.endsWith(HK.leagues.get(j.target).route)); assert.deepEqual(j.markets, []);
+    HK.observeList(j.target, {rows: [{home: 'A', away: 'B'}, {home: 'A', away: 'B', key: 'totals_5.5'}]}, {key: '#AC#B17#C' + j.target.slice(1) + '#D48#E972#F10#', rows: [['9', 'A', 'B', bc(clock + 7200), '']]});
+    HK.finish(j, 'done', {extra: {h2h: 2}});
+    assert.equal(HK.leagues.get(j.target).state, 'ok'); assert.equal(HK.fixtures.size, 0, 'hokej: bez detailov zápasov'); assert.equal(HK.stats().hockey, 1);
+    const HK2 = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['hockey']}); HK2.load(JSON.parse(JSON.stringify(HK.dump())));
+    assert.equal(HK2.leagues.get(j.target).route, HK.leagues.get(j.target).route, 'adresa súťaže prežije reštart');
+  }
   // pamäť stránky menuje iný zoznam -> riadky sa neodošlú
   const wrong = fakeTab((n, url) => ({href: url, visible: true, prev: [], list: {list: 'E200', rows: [{home: 'A', away: 'B'}]}, mem: {key: '#AC#B1#C1#D1002#E999#G40#', rows: [['1', 'A', 'B', '', '']]}}));
   const dw = deps(wrong, {onList: () => {}}); const rw = await visit({kind: 'list', target: 'E200'}, dw);

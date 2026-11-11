@@ -35,7 +35,8 @@ function loadConfig() {
     skip: typeof c.skip === 'string' && c.skip.trim() ? c.skip.trim() : 'esoccer|virtu',
     serverTargets: c.server_targets === true,       // true = v nezávislom režime čítať navyše aj zápasy a tenisové zoznamy, ktoré si žiada server
     // Športy nezávislého režimu: futbal (ligy, prehľady oblastí, detaily) a tenis (turnaje – víťaz zápasu). Napr. ["soccer"] = len futbal.
-    sports: (s => s.length ? s : ['soccer', 'tennis'])((Array.isArray(c.sports) ? c.sports : []).filter(s => ['soccer', 'tennis'].includes(s))),
+    // hockey / volleyball (11. 11. 2026): stránky súťaží – víťaz zápasu, pri hokeji aj góly nad/pod (vrátane predĺženia).
+    sports: (s => s.length ? s : ['soccer', 'tennis', 'hockey', 'volleyball'])((Array.isArray(c.sports) ? c.sports : []).filter(s => ['soccer', 'tennis', 'hockey', 'volleyball'].includes(s))),
     // Zavreté trhy na detaile zápasu, ktoré sa majú rozbaliť kliknutím na NADPIS trhu (nikdy kurz): predvolene dvojitá šanca. [] = nič.
     expand: Array.isArray(c.expand) ? c.expand.filter(x => typeof x === 'string').slice(0, 6) : ['Dvojitá šanca', 'Double Chance']};
 }

@@ -488,3 +488,11 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   neprijíma (`1h_totals_` chýba vo `validate`) – nedorobené. Hokej/volejbal: katalógy `#/AS/B17/K^5/` (32 líg) a `#/AS/B91/K^5/` (63),
   stránka ligy `#/AC/B17/C<súťaž>/D48/E972/F10/` resp. `#/AC/B91/C<súťaž>/D48/E910000/F4/` má na riadok víťaza, celkový počet a hendikep
   (6 cien); detail `#/AC/B<šport>/C<súťaž>/D19/E<číslo>/F19/` (E nie je FI). Server zoznamy hokej/volejbal nepozná – nedorobené.
+- **11. 11. 2026 ~22:30: HOKEJ a VOLEJBAL z Chrome (vetva `claude/gracious-brown-9hnoyv`; zberač na PC beží, SERVER NENASADENÝ).**
+  Stránka súťaže `#/AC/B17|B91/C<súťaž>/D48/E<n>/F<n>/` = zoznam `H<súťaž>` / `V<súťaž>` (`bet365-list-v1`, šport `icehockey` / `volleyball`):
+  v riadku víťaz (bunka bez čiary, prvá = domáci), góly „O 6.5/U 6.5“ (len hokej, kľúč `totals_6.5`, vrátane predĺženia – rovnako ako
+  PulseScore „Game Lines“), hendikep sa nečíta; volejbal len víťaz. Riadky nesú vlastný `key`, „obdobie“ zoznamu = `E-F` z adresy.
+  Katalógy `#/AS/B17/K^5/`, `#/AS/B91/K^5/` dávajú aj adresu súťaže (`route`). Naživo: 17 súťaží so zápasmi, 84 riadkov za 3 min.
+  Server: `test_bet365_lines.py` (na Windows spúšťať `python -X utf8 -m unittest …`, treba `pip install tzdata`). Pozor: `OFF_SPORTS`
+  má predvolene `ice-hockey` (hokej vypnutý) a zoznamy platia len `BET365_LIST_MAX_AGE_SEC` (300 s) – pri 3 kartách je kolo dlhšie,
+  preto server vidí len časť zoznamov (tenis ~1/3, 1X2 ~1/2). Nedorobené: esport, góly 1. polčasu, ázijský handicap závisí od plného obsahu.
