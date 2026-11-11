@@ -739,6 +739,48 @@ def _pair_stats(events: list, a: str = "TipsportCZ", b: str = "Bet365") -> dict:
     return out
 
 
+def _coverage(events: list, book: str = "Bet365", now: float | None = None, samples: int = 12) -> dict:
+    """Diagnostika pokrytia (11. 11. 2026): v koľkých spárovaných zápasoch `book` je, kde je sám (ostatní zápas nemajú alebo sa
+    nespároval podľa mien) a kde chýba (zápas majú len ostatní). Podľa športu a času do začiatku; ukážky = najbližšie zápasy."""
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo("Europe/Bratislava")
+    now = time.time() if now is None else now
+    out: dict[str, dict] = {}
+    for ev in events:
+        if getattr(ev, "live", False):
+            continue
+        books = {q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs}
+        if not books:
+            continue
+        start = ev.start.timestamp()
+        s = out.setdefault(ev.sport, {"events": 0, "with": 0, "only": 0, "missing": 0, "missing_2plus": 0, "by_book": {},
+                                      "missing_by_hours": {}, "_only": [], "_missing": []})
+        s["events"] += 1
+        has = book in books
+        others = sorted(books - {book})
+        for b in others:
+            row = s["by_book"].setdefault(b, {"events": 0, "with": 0})
+            row["events"] += 1
+            row["with"] += int(has)
+        label = f"{ev.start.astimezone(tz):%d.%m %H:%M} {ev.home} – {ev.away} · {ev.league}"[:150]
+        if has and not others:
+            s["only"] += 1
+            s["_only"].append((start, label))
+        elif has:
+            s["with"] += 1
+        else:
+            s["missing"] += 1
+            s["missing_2plus"] += int(len(others) >= 2)
+            h = (start - now) / 3600
+            bucket = "do 3 h" if h < 3 else "3–12 h" if h < 12 else "12–24 h" if h < 24 else "nad 24 h"
+            s["missing_by_hours"][bucket] = s["missing_by_hours"].get(bucket, 0) + 1
+            s["_missing"].append((start, f"{label} [{', '.join(others)}]"[:200]))
+    for s in out.values():
+        s["only_samples"] = [x for _, x in sorted(s.pop("_only"))[:samples]]
+        s["missing_samples"] = [x for _, x in sorted(s.pop("_missing"))[:samples]]
+    return out
+
+
 def _market_families(events: list) -> dict:
     """Diagnostika: koľko kurzov má každá stávkovka v každom druhu trhu a športe (napr. icehockey rt_totals)."""
     from .markets import split_prefix
@@ -2047,6 +2089,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "books": _safe(_book_stats, events),
             "b365_budget": _safe(_b365_budget),
             "pairs": _safe(_pair_stats, events) if not live else None,
+            "coverage": _safe(_coverage, events) if not live else None,
             "league_gaps": _safe(_league_gaps, events) if not live else None,
             "market_families": _safe(_market_families, events) if not live else None,
             "near_misses": _safe(_near_misses, events) if not live else None,
