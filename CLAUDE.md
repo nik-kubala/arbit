@@ -433,3 +433,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   requestu (Bet365/Tipsport/Chance/Betfair/Pinnacle/Stake zamrznuté, vek 3,6–4 h; chodili len Fortuna/Niké/DOXXbet z rozšírenia). Oprava: po pauze
   rezerva `MARGIN_SEC` 3 s a NÁBEH `RAMP_SEC` 60 s – len jeden request PulseScore naraz s odstupom `RAMP_GAP_SEC` 3 s; pri pauzách tesne za sebou
   (`streak`, do 3 min) násobok až 4×. Ak by 429 trvali aj po oprave, príčina je mimo scannera (iný program na tom istom kľúči / plán PulseScore).
+
+- **11. 11. 2026 10:45: Telegram STÍŠENÝ na žiadosť používateľa („do Telegramu nech sa nič neposiela teraz“).** V paneli `SEND_MIN_PROFIT=99`
+  (bolo 3.0; `MAX_PROFIT` je 30, takže neprejde nič – prematch, LIVE ani krypto). Scanner beží ďalej, surebety sú v paneli/histórii.
+  **Vrátiť na 3 až keď používateľ povie.** Dôvod: PulseScore je od 06:45 na pláne BASIC (zadarmo, 500 požiadaviek/mesiac) – skončilo skúšobné
+  obdobie; z PulseScore nechodí nič (Bet365, Tipsport, Chance, Betfair, Pinnacle, Stake). Používateľ: „ideme pracovať na našich scraperoch“.
+  S novými skúšobnými účtami PulseScore nepomáhať (obchádzanie ich podmienok). Oprava `fix/pulsescore-pauza-nabeh` NEnasadená (príčinou bol plán, nie nábeh).
