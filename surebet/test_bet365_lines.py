@@ -53,6 +53,42 @@ class LinesListTests(unittest.TestCase):
                          [('TB Lightning', 'h2h', {'home': 1.74, 'away': 2.04}), ('TB Lightning', 'totals_6.5', {'over': 1.82, 'under': 1.91})])
         self.assertIsNone(bc.validate_list(dict(data(rows), sport='soccer'), NHL, NOW), 'futbalový zoznam na hokejovej adrese')
 
+    def test_hockey_regular_time_tab(self):
+        """Záložka „3 možnosti“: vlastná adresa, trh regtime, kľúč h2h_regtime (1/X/2 v riadnom čase)."""
+        reg = 'https://www.365365104.com/#/AC/B17/C20836572/D48/E170008/F20/N0/'
+        self.assertEqual(bc.list_parts(reg, True), ('H20836572', '170008-20', 'regtime'))
+        self.assertEqual(bc.list_parts(NHL + 'N0/', True), ('H20836572', '972-10', 'h2h'))
+        self.assertEqual(bc.list_fragment('H20836572', '170008-20', 'regtime'), '/AC/B17/C20836572/D48/E170008/F20/')
+        rows = [row('TB Lightning', 'BUF Sabres', '01:00', dict(home=2.15, draw=4.2, away=2.7), key='h2h_regtime'),
+                row('A', 'B', '02:00', dict(home=1.7, away=2.0)),                                  # víťaz s predĺžením sem nepatrí
+                row('A', 'B', '02:00', dict(over=1.8, under=1.9), key='totals_5.5'),               # ani góly
+                row('C', 'D', '02:00', dict(home=2.0, away=3.0), key='h2h_regtime')]               # bez remízy
+        d = dict(data(rows), market='regtime')
+        out = bc.validate_list(d, reg, NOW)
+        self.assertEqual([(r['home'], r['key'], r['outcomes']) for r in out['rows']],
+                         [('TB Lightning', 'h2h_regtime', {'home': 2.15, 'draw': 4.2, 'away': 2.7})])
+        self.assertEqual(out['market'], 'regtime')
+        self.assertIsNone(bc.validate_list(data(rows), reg, NOW), 'bez označenia trhu')
+        self.assertIsNone(bc.validate_list(d, NHL, NOW), 'riadny čas na adrese hlavnej stránky')
+        vol = 'https://www.365365104.com/#/AC/B91/C21181679/D48/E170008/F20/'
+        self.assertEqual(bc.list_parts(vol, True)[2], 'h2h', 'volejbal riadny čas nemá')
+        # obe stránky tej istej súťaže sa uložia zvlášť a dajú jeden zápas s oboma trhmi
+        now = time.time()
+        t1 = datetime.fromtimestamp(now + 5 * 3600, TZ).replace(second=0, microsecond=0)
+        months = ('jan', 'feb', 'mar', 'apr', 'máj', 'jún', 'júl', 'aug', 'sep', 'okt', 'nov', 'dec')
+        date = f'Štv {t1.day} {months[t1.month - 1]}'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ext, 'ROOT', Path(tmp)):
+            ext._PARSED.clear()
+            main_rows = [row('TB Lightning', 'BUF Sabres', t1.strftime('%H:%M'), dict(home=1.74, away=2.04), date=date, seen=now - 3)]
+            reg_rows = [row('TB Lightning', 'BUF Sabres', t1.strftime('%H:%M'), dict(home=2.15, draw=4.2, away=2.7), key='h2h_regtime', date=date, seen=now - 3)]
+            self.assertTrue(ext.save_capture({'url': NHL, 'captured_at': now - 2, 'data': data(main_rows)}))
+            self.assertTrue(ext.save_capture({'url': reg, 'captured_at': now - 2, 'data': dict(data(reg_rows), market='regtime')}))
+            self.assertEqual(len(list((Path(tmp) / 'bet365').glob('*.json'))), 2)
+            evs = bc.list_events(now)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(set(evs[0].markets), {'h2h', 'h2h_regtime'})
+            self.assertEqual(set(evs[0].markets['h2h_regtime']), {'home', 'draw', 'away'})
+
     def test_validate_volleyball_winner_only(self):
         rows = [row('Ljubljana Volley', 'Orion Doetinchem', '20:00', dict(home=1.12, away=5.5)),
                 row('Ljubljana Volley', 'Orion Doetinchem', '20:00', dict(over=1.83, under=1.83), key='totals_9.5')]

@@ -639,3 +639,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   zapíše do `MIGRATIONS` (len pridávať na koniec) a pri prvom štarte novej verzie sa vykoná raz (značka `ENV_MIGRATIONS` v `.env`).
   Prvá: `OFF_SPORTS` prázdne (hokej zapnutý – zapne aj hokej z PulseScore, ak nie je `PULSESCORE_OFF=1`), `BET365_LIST_MAX_AGE_SEC=600`.
   Táto zmena je len na vetve `claude/gracious-brown-9hnoyv`; do `main` ju nahráva používateľ (alebo po jeho výslovnom pokyne).
+- **11. 11. 2026 ~23:50: backtest + HOKEJ V RIADNOM ČASE z Chrome.** Backtest zo `/api/seen` (od 14:54): 37 surebetov, 22 s Bet365
+  (futbal 16, tenis 6; 1X2/víťaz 10, O/U 2.5 9, AH 3), použiteľných (≥3 %, ≥60 s, kurzy ≤5 min) 6. `state.pairs` (Tipsport vs Bet365):
+  futbal 50 z 211 zápasov, tenis 147 z 386, volejbal 7 z 63, hokej 15 z 91 a ŽIADNY spoločný trh (my s predĺžením, Tipsport riadny čas).
+  Preto: stránka „3 možnosti“ hokejovej súťaže `#/AC/B17/C<súťaž>/D48/E170008/F20/` -> zoznam `H<súťaž>`, trh `regtime`, kľúč
+  `h2h_regtime` (v stĺpci víťaza tri ceny: domáci, hostia, remíza; góly/hendikep tam sú na celé čiary – nečítajú sa). Zberač ju otvára
+  priamo adresou: popisy záložiek aj „Remíza“ posiela Bet365 v rôznych jazykoch (NHL slovensky, česká Extraliga maďarsky).
+  NHL áno (16 zápasov), AHL túto stránku nemá. Server: `BET365_CHROME_MAX_AGE_SEC=900` cez `env_migrations.py` (góly O/U 360 -> 860).
