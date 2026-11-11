@@ -84,3 +84,12 @@ class InfoChannel(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_pin_calls_telegram(monkeypatch):
+    from surebet import config, guide, info_channel
+    calls = []
+    monkeypatch.setattr(config, "TELEGRAM_INFO_CHAT_ID", "@x")
+    monkeypatch.setattr(guide, "_api", lambda m, **p: calls.append((m, p)) or {"ok": True})
+    assert info_channel.pin(5) == "Pripnuté (správa 5)."
+    assert calls == [("pinChatMessage", {"chat_id": "@x", "message_id": 5, "disable_notification": True})]
