@@ -889,6 +889,11 @@ def create_app() -> Flask:
             return jsonify(error=f"GitHub {r.status_code}: {hint.get(r.status_code, r.text[:150])}"), 502
         return apply_zip(r.content, version_label=f"{repo}@{branch}")
 
+    @app.get("/surebety")
+    def seen_page():
+        from .seen import PAGE
+        return Response(PAGE, mimetype="text/html")
+
     @app.get("/api/seen")
     def seen_report():
         """Všetky nájdené prematch surebety (aj neodoslané): hours=24, min=3 (zisk %), dur=0 (trvanie s), limit=100."""
@@ -1099,7 +1104,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 .tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
 </style></head><body>
 <header><div class="bar"><h1>💰 Surebet</h1><span id="svc" class="pill">…</span>
-<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <a class="btn" href="/kontrola" style="text-decoration:none">📈 Verzie</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
+<nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/surebety" style="text-decoration:none">📊 Surebety</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <a class="btn" href="/kontrola" style="text-decoration:none">📈 Verzie</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
 <main id="main"></main><div id="toast"></div>
 <script>
 const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];
