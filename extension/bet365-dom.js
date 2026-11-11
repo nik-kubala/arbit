@@ -118,7 +118,7 @@
         if (cells.length !== 3 || cells.some(c => c.matches('[aria-disabled="true"], [disabled]'))) continue;
         for (const c of cells) {
           const l = text(c.querySelector('.rgl-c1e976'));
-          const h = l.includes(names[0]), a = l.includes(names[1]), d = /Remíza|Draw/.test(l);
+          const h = l.includes(names[0]), a = l.includes(names[1]), d = /remíza|draw/i.test(l);      // naživo 11. 11.: „Turecko alebo remíza“ (malé r)
           const side = h && d && !a ? '1X' : a && d && !h ? 'X2' : h && a && !d ? '12' : null;
           if (!side || side in prices) { prices = {}; break; }
           prices[side] = Number(text(c.querySelector('.rgl-4a5de5')));
@@ -217,14 +217,67 @@
     if (m) return LIST_G[m[1]] ? (wantMarket ? LIST_G[m[1]] : 'J' + m[2]) : null;
     m = /^\/AC\/B13\/C1\/D1002\/E(\d{1,12})\/F1\/G83\/$/.exec(hash);
     if (m) return wantMarket ? 'h2h' : 'T' + m[1];          // tenis: stránka turnaja, víťaz zápasu (nadpis skupiny „Str 11 nov - 1. kolo“)
+    // hokej (B17) a volejbal (B91): stránka súťaže „Stávky na zápas“ – v riadku víťaz, celkový počet a hendikep (11. 11. 2026)
+    m = /^\/AC\/B(17|91)\/C(\d{1,12})\/D48\/E\d{1,9}\/F\d{1,4}\/$/.exec(hash);
+    if (m) return wantMarket ? 'h2h' : (m[1] === '17' ? 'H' : 'V') + m[2];
     m = /^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G(\d{1,6})\/$/.exec(hash);
     return m && LIST_G[m[2]] ? (wantMarket ? LIST_G[m[2]] : 'E' + m[1]) : null;
+  }
+  // Stránka súťaže hokeja / volejbalu. Riadok zápasu = dva tímy, hodina a bunky s cenou; bunka môže mať nad cenou čiaru:
+  // „O 6.5“/„U 6.5“ = celkový počet (nad/pod), „-1.5“/„+1.5“ = hendikep (nečíta sa), bez čiary = víťaz (prvá bunka domáci).
+  // Hokej: víťaz aj góly sú vrátane predĺženia a nájazdov (rovnako ako ich berie scanner z PulseScore). Volejbal: len víťaz
+  // (celkový počet bodov scanner neporovnáva). Zápasy naživo (bez hodiny začiatku) sa vynechajú.
+  function readLines(doc, url, now, previous, id) {
+    const root = doc.querySelector('[role="main"]');
+    if (!root || !doc.defaultView?.navigator.onLine) return null;
+    const text = e => (e?.textContent || '').trim();
+    const TEAM = '.ycl-e1bd80, .ycl-4e3329', TIME = '.ycl-324e57, .ycl-0eff40', PRICE = '.rgl-4a5de5, .rgl-f8e95e';
+    const DAY = /^[^\s\d]{2,4}\.? \d{1,2}\.? \S{3,}$/, hockey = id[0] === 'H';
+    const count = e => e.querySelectorAll(TEAM).length;
+    const league = text(root.querySelector('header')).slice(0, 120);
+    const days = [...root.querySelectorAll('*')].filter(e => !e.children.length && DAY.test(text(e)));
+    const rows = [], seen = new Set();
+    let g = -1, lastDay = null;
+    for (const t of root.querySelectorAll(TEAM)) {
+      let el = t;
+      while (el.parentElement && el.parentElement !== root && count(el.parentElement) <= 2 && !days.some(d => el.parentElement.contains(d))) el = el.parentElement;
+      if (seen.has(el) || count(el) !== 2 || rows.length >= 400) continue;
+      seen.add(el);
+      const names = [...el.querySelectorAll(TEAM)].map(text), times = [...el.querySelectorAll(TIME)].map(text);
+      if (!names.every(Boolean) || names[0] === names[1] || times.length !== 1 || !/^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(times[0])) continue;
+      let day = null;
+      for (const d of days) if (typeof d.compareDocumentPosition === 'function' && (d.compareDocumentPosition(el) & 4)) day = d;
+      if (!day) continue;
+      if (day !== lastDay) { lastDay = day; g++; }
+      const winner = [], totals = {};
+      let bad = false;
+      for (const span of el.querySelectorAll(PRICE)) {
+        const cell = span.parentElement, price = Number(text(span) || NaN);
+        if (!cell || cell.closest?.('[aria-disabled="true"], [disabled]') || !Number.isFinite(price) || price <= 1 || price > 1000) { bad = true; break; }
+        const line = [...cell.children].filter(c => c !== span).map(text).filter(Boolean).join(' ').replace(/−/g, '-');
+        if (!line) { winner.push(price); continue; }
+        const m = /^([OU]) (\d{1,2}\.5)$/.exec(line);
+        if (m && hockey && Number(m[2]) <= 10) { const side = m[1] === 'O' ? 'over' : 'under', k = 'totals_' + Number(m[2]).toFixed(1); (totals[k] = totals[k] || {})[side] = side in (totals[k] || {}) ? NaN : price; }
+      }
+      if (bad) continue;
+      const add = (key, outcomes) => {
+        const signature = JSON.stringify(outcomes), cacheKey = ['L', id, key, names[0], names[1], text(day), times[0]].join('|');
+        const old = previous.get(cacheKey), observed = old?.signature === signature ? old.at : now;
+        previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
+        rows.push({g, league, home:names[0].slice(0, 160), away:names[1].slice(0, 160), date_label:text(day).slice(0, 40), time_label:times[0], ...(key === 'h2h' ? {} : {key}), outcomes, observed_at:observed});
+      };
+      if (winner.length === 2) add('h2h', {home:winner[0], away:winner[1]});
+      for (const [k, o] of Object.entries(totals)) if (Number.isFinite(o.over) && Number.isFinite(o.under)) add(k, {over:o.over, under:o.under});
+    }
+    while (previous.size > 1200) previous.delete(previous.keys().next().value);
+    return {schema:'bet365-list-v1', sport:hockey ? 'icehockey' : 'volleyball', list:id, rows, groups:g + 1, closed:0};
   }
   // 11. 11. 2026: ten istý zoznam vie Bet365 ukázať pre iný trh (kód G v adrese) – jedna stránka = celý trh pre všetky zápasy.
   const listMarket = url => listId(url, true);
   function readList(doc, url, now, previous = new Map()) {
     const id = listId(url), market = listMarket(url);
     if (!id || !market) return null;
+    if (id[0] === 'H' || id[0] === 'V') return readLines(doc, url, now, previous, id);
     const root = doc.querySelector('[role="main"]');
     if (!root || !doc.defaultView?.navigator.onLine) return null;   // 10. 11.: aj prekryté/skryté okno – automat stránku práve načítal
     const text = e => (e?.textContent || '').trim();
@@ -268,11 +321,18 @@
     const tennis = id[0] === 'T', nPrices = market === 'h2h' ? (tennis ? 2 : 3) : market === 'dc' ? 3 : 2;
     const HEADS = {totals:[['Nad', 'Over'], ['Pod', 'Under']], btts:[['Áno', 'Yes'], ['Nie', 'No']]}, DC = ['1X', 'X2', '12'];
     if (!rows.length && typeof root.querySelectorAll === 'function') {
-      const TEAM = '.ycl-e1bd80', count = e => e.querySelectorAll(TEAM).length;
+      // 11. 11. 2026 (naživo): stránka zoznamu má nové názvy tried – tím .ycl-4e3329, čas .ycl-0eff40, cena .rgl-f8e95e –
+      // a nové rozloženie: nadpis ligy, pod ním riadok dňa („Str 11 nov“ + 1 X 2), potom zápasy. Staré názvy ostávajú.
+      const TEAM = '.ycl-e1bd80, .ycl-4e3329', TIME = '.ycl-324e57, .ycl-0eff40', PRICE = '.rgl-4a5de5, .rgl-f8e95e';
+      const count = e => e.querySelectorAll(TEAM).length;
+      // Riadok nesmie pohltiť hlavičku skupiny (liga s jediným zápasom): stúpať len po prvok bez hlavičky stĺpcov.
+      const HEADLEAF = market === 'h2h' ? /^x$/i : market === 'dc' ? /^(?:1X|X2|12)$/ : market === 'totals' ? /^(?:Nad|Over|Pod|Under)$/ : /^(?:Áno|Yes|Nie|No)$/;
+      const hasHead = e => [...e.querySelectorAll('*')].some(x => !x.children.length && HEADLEAF.test(text(x)));
+      const DAY = /^[^\s\d]{2,4}\.? \d{1,2}\.? \S{3,}$/;
       const rowEls = [], seen = new Set();
       for (const t of root.querySelectorAll(TEAM)) {
         let r = t;
-        while (r.parentElement && r.parentElement !== root && count(r.parentElement) <= 2) r = r.parentElement;
+        while (r.parentElement && r.parentElement !== root && count(r.parentElement) <= 2 && !hasHead(r.parentElement)) r = r.parentElement;
         if (!seen.has(r) && count(r) === 2) { seen.add(r); rowEls.push(r); }
       }
       const info = new Map();       // prvok skupiny -> {league, date, ok, g}
@@ -288,8 +348,16 @@
           const head = i > 0 ? leaves[i - 1].slice(0, 120) : '';
           // Stránka turnaja/ligy môže mať viac dní v jednom bloku („Str 11 nov - 1. kolo“, „Štv 12 nov - 2. kolo“):
           // dátum riadka = posledný nadpis dňa PRED ním v poradí dokumentu (overené naživo 10. 11. 2026, M15 Antalya).
-          const days = page ? leaves.map((v, k) => isHead(v, k) && k > 0 ? {el:leafEls[k], date:leaves[k - 1].split(' - ')[0].slice(0, 40)} : null).filter(Boolean) : [];
-          const g = {ok:true, g:info.size, league:page ? league : head, date:page ? head.split(' - ')[0].slice(0, 40) : '', days,
+          // Prehľad regiónu v novom rozložení: nadpis pred 1 X 2 je deň, liga je prvý text najbližšieho vyššieho bloku.
+          const dayHead = !page && DAY.test(head);
+          let lg = head;
+          if (dayHead) for (let b = a.parentElement; b && b !== root; b = b.parentElement) {
+            const f = [...b.querySelectorAll('*')].find(e => !e.children.length && text(e));
+            if (f && text(f) !== leaves[0]) { lg = text(f).slice(0, 120); break; }
+          }
+          const dated = page || dayHead;
+          const days = dated ? leaves.map((v, k) => isHead(v, k) && k > 0 ? {el:leafEls[k], date:leaves[k - 1].split(' - ')[0].slice(0, 40)} : null).filter(Boolean) : [];
+          const g = {ok:true, g:info.size, league:page ? league : lg, date:dated ? head.split(' - ')[0].slice(0, 40) : '', days,
             cols:market === 'dc' ? leaves.slice(i, i + 3) : null, line:market === 'totals' && /^\d+\.5$/.test(leaves[i + 2] || '') ? leaves[i + 2] : ''};
           info.set(a, g); groups++; return g;
         }
@@ -301,8 +369,8 @@
         const g = groupOf(el);
         if (!g || !g.ok) continue;
         const names = [...el.querySelectorAll(TEAM)].map(text);
-        const times = [...el.querySelectorAll('.ycl-324e57')].map(text);
-        const spans = [...el.querySelectorAll('.rgl-4a5de5')];
+        const times = [...el.querySelectorAll(TIME)].map(text);
+        const spans = [...el.querySelectorAll(PRICE)];
         if (names.length !== 2 || !names.every(Boolean) || names[0] === names[1] || times.length !== 1
             || !/^(?:[^\s\d]{2,4}\.? )?(?:[01]?\d|2[0-3]):[0-5]\d$/.test(times[0]) || spans.length !== nPrices
             || el.querySelector('[aria-disabled="true"], [disabled]')) continue;
@@ -317,7 +385,7 @@
         else if (market === 'btts') { key = 'btts'; outcomes = {yes:prices[0], no:prices[1]}; }
         else if (market === 'dc') { key = 'dc'; outcomes = {[g.cols[0]]:prices[0], [g.cols[1]]:prices[1], [g.cols[2]]:prices[2]}; }
         else {        // góly: čiara v riadku (ak ju má), inak spoločná čiara skupiny; len .5
-          const own = [...el.querySelectorAll('*')].filter(e => !e.children.length && !e.matches('.rgl-4a5de5')).map(text).filter(v => /^\d+\.5$/.test(v));
+          const own = [...el.querySelectorAll('*')].filter(e => !e.children.length && !e.matches(PRICE)).map(text).filter(v => /^\d+\.5$/.test(v));
           const line = own.length === 1 ? own[0] : own.length ? '' : g.line;
           if (!line || Number(line) > 10) continue;
           key = 'totals_' + Number(line).toFixed(1); outcomes = {over:prices[0], under:prices[1]};

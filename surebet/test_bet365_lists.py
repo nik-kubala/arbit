@@ -115,7 +115,7 @@ class ListTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ext, 'ROOT', Path(tmp)), patch.dict(ext._PARSED, clear=True), \
                 patch.dict(ext._LATEST_CAPTURE, clear=True):
             item = dict(url=LIGA.replace('/#', '/?x=1#'), captured_at=now - 3, body={'never': 'stored'},
-                        data=data([row(seen=now - 3, **label), row(home='Stará', away='Cena', seen=now - 400, **label)], 'E114288831'))
+                        data=data([row(seen=now - 3, **label), row(home='Stará', away='Cena', seen=now - 700, **label)], 'E114288831'))
             self.assertTrue(ext.save_capture(deepcopy(item)))
             self.assertFalse(ext.save_capture(dict(item, data=data([], 'E114288831'))), 'prázdny zoznam neprepíše dobrý')
             self.assertFalse(ext.save_capture(dict(item, url=LIGA.replace('G40', 'G981'))))
@@ -128,7 +128,7 @@ class ListTests(unittest.TestCase):
             self.assertTrue(ext.save_capture(dict(deepcopy(j), url=J17, captured_at=now - 1)))
             self.assertEqual(len(list((Path(tmp) / 'bet365').glob('*.json'))), 2)
             events = bc.list_events(now)
-            self.assertEqual(len(events), 1, 'rovnaký zápas z dvoch zoznamov raz; 400 s starý kurz sa nepoužije')
+            self.assertEqual(len(events), 1, 'rovnaký zápas z dvoch zoznamov raz; 700 s starý kurz sa nepoužije (platnosť 600 s)')
             ev = events[0]
             self.assertEqual((ev.home, ev.away, ev.sport), ('ASV 13 Vienna', 'Hellas Kagran', 'soccer'))
             self.assertEqual(ev.start, start.astimezone(timezone.utc))

@@ -27,6 +27,26 @@ class AlertsPrivate(unittest.TestCase):
         self.assertGreater(st["fortuna"]["last"], 0)
         self.assertEqual(st["fortuna"]["files"], 2)
 
+    def test_signature_and_overlay_survive_deleted_file(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "tipsport").mkdir()
+        gone = d / "tipsport" / "m1.json"
+        gone.write_text('{"ts": 1, "data": {}}')
+        (d / "tipsport" / "m2.json").write_text('{"ts": 1, "data": {}}')
+        real_glob = Path.glob
+
+        def glob_then_delete(self, pat):
+            res = list(real_glob(self, pat))
+            if gone.exists():
+                gone.unlink()
+            return res
+        from . import main as m
+        with patch.object(ext, "ROOT", d), patch.object(Path, "glob", glob_then_delete):
+            sig = ext._signature("tipsport", 3600)
+            self.assertEqual([n for n, _ in sig], ["m2.json"])
+            gone.write_text('{"ts": 1, "data": {}}')
+            m._tipsport_overlay([])                 # nesmie vyhodiť FileNotFoundError
+
     def test_deliver_private_only(self):
         sent = []
 

@@ -427,6 +427,75 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   lists = zoznamy, detail3 = zoznamy + detaily, detail4 = detaily. Jazyk obsahu stránky sa medzi načítaniami mení (SK/EN) – čítačka pozná oba.
   Používateľ 11. 11. 01:41: „takýto scraper chcem aj na Niké“ – zatiaľ nezačaté (Niké zbiera rozšírenie z ich dát; zistiť, čo chýba).
 
+- **11. 11. 2026 ~13:00: samostatný automat presunutý na Windows PC (`C:\Users\miros\surebet\bet365-automat`), vetva `claude/gracious-brown-9hnoyv`.**
+  (1) Zoznamy J sa od rána nenačítali ani raz („zoznam sa nenačítal“): Bet365 zmenil na stránke zoznamu triedy (tím `.ycl-4e3329`,
+  čas `.ycl-0eff40`, cena `.rgl-f8e95e`) aj rozloženie (nadpis ligy -> riadok dňa „Str 11 nov“ + 1 X 2 -> zápasy). `bet365-dom.js`
+  (záložná vetva `readList`) pozná staré aj nové triedy, ligu berie z nadpisu nad dňom, riadok nepohltí hlavičku skupiny s jediným zápasom.
+  Overené naživo: J1 7/7 1X2 aj góly, J12 11/11. Zoznam NIE JE orezaný obrazovkou – chýbajúce zápasy sú zbalené ligy (nerozbaľovať).
+  Góly / obidva skórujú / dvojitá šanca Bet365 pri mnohých zoznamoch neponúka („Tento obsah sa nedá zobraziť“).
+  (2) Windows: prekryté okná Chrome mali prioritu „Idle“ -> stránky 11–43 s, všetky karty naraz padali na čas (vyzeralo to ako blokácia,
+  nebola). Prepínače v `bet365-automat.ps1`, podrobnosti `docs/bet365-cdp.md`. Po reštarte Chrome medián 6,4 s (bolo 11,6 s).
+  (3) Ázijský handicap: hlavná čiara býva celá/štvrťová (nečíta sa), alternatívny trh sa po kliknutí automatu nevykreslí (klik skriptom
+  aj myšou, opakovane, bez emulácie veľkosti – nič; človeku sa otvorí; odpoveď `matchbettingcontentapi/partial` čiary obsahuje).
+  Používateľ aj pravidlá: neobchádzať, dáta zo sieťovej odpovede nebrať. Na PC `"alt_ah": false` v config.json. AH tak vychádza len ~15–20 %.
+  (4) Reštart Chrome automatu odhlási Bet365 (prihlásenie robí len používateľ; skript s heslom odmietnutý).
+- **11. 11. 2026 ~13:30: samostatný automat – dlhodobý beh (vetva `claude/gracious-brown-9hnoyv`).** (1) Pamäť: okná rástli ~250 MB/min
+  (plné načítanie stránky pri každej návšteve, Chrome neupratuje) -> `Tab.gc` po každých 5 návštevách (`gc_every`) + výmena karty za novú
+  každých 45 min (`recycle_min`). (2) Presnosť: Bet365 po načítaní ukáže najprv starší uložený kurz, živý príde o 0,2–0,5 s -> čakanie
+  `SETTLE_SEC` 1,2 s po prvom zobrazení (predtým mohol odísť prvý, starý obraz). (3) Windows: pád Chrome -> kód 76 -> spúšťač ho spustí znova.
+  (4) Procesor ~3 jadrá pri 4 oknách; hlavná páka (prechod za # bez plného načítania, 2,1 s vs. 9,3 s) je popísaná v `docs/bet365-cdp.md`,
+  ale NEzapnutá – najprv overiť, že dlho žijúca stránka dostáva živé zmeny kurzov. Používateľ: skript s heslom na Bet365 NIE.
+- **11. 11. 2026 ~13:50: prechod za # bez plného načítania ZAMIETNUTÝ, `SETTLE_SEC` potvrdený.** Vzorka 24 zápasov: prechod 2,4 s vs. 10,5 s,
+  ale pri 9 z 24 starý kurz 1/X/2, ktorý sa neaktualizoval (ostatné trhy sedeli) -> nepoužívať. Ten istý starý obraz 1/X/2 ukáže najprv aj
+  plne načítaná stránka: v ostrej prevádzke pri ~36 % návštev prišla počas čakania 1,2 s zmena cien (`t.ups` >= 2 vo visits.log; časť z toho
+  je odoslanie záložky AH). Pred touto opravou teda automat pri približne tretine zápasov posielal starší kurz 1/X/2 ako čerstvý.
+  Teplo/procesor (4 okná ~3 jadrá) ostáva; zníži ho len menej okien (`tabs`) alebo pomalšie tempo (`min_gap_sec`).
+- **11. 11. 2026 ~14:30: záložka ázijských stávok bez zbytočného čakania + NEPRIHLÁSENÝ automat.** Pri `alt_ah: false` návšteva skončí
+  0,6 s po vykreslení hlavného trhu „Ázijský hendikep“, keď čiara nekončí na .5 (`early` vo visits.log); návšteva so záložkou 7,7 s -> 5,5 s.
+  Po reštarte Chrome (12:25) je okno automatu ODHLÁSENÉ: za 7 min 75 rôznych zápasov „stránka už nie je k dispozícii“ (ráno prihlásený:
+  1 z 358) a každý taký zápas ide na server ako `bet365-unavailable-v1` (tip s ním sa nepošle). Prihlásenie robí len používateľ.
+  Pamäť „gone/noAsian“ je len v pamäti programu – po každom reštarte programu sa všetky nedostupné zápasy skúsia raz znova.
+- **11. 11. 2026 ~15:00: ázijský handicap – alternatívne čiary sa otvárajú klávesom Enter.** Kliknutie (skriptom aj myšou) dáta načítalo,
+  ale trh ostal zavretý; nadpis je tlačidlo (`role=button`) a Enter ho otvorí hneď. Stránka nadpisu dá zameranie (`altFocus`), automat pošle
+  jeden Enter (`Tab.key`). Naživo: AH prečítaný pri 31 zo 68 zápasov (46 %, predtým 16 %), väčšinou 4 čiary (.5). Zvyšok: Bet365 záložku
+  neponúka („Tento obsah sa nedá zobraziť“) alebo zápas alternatívne čiary nemá. `alt_ah` je na PC znova zapnuté (predvolené).
+  Keď alternatívny trh na záložke nie je a hlavná čiara nekončí na .5, návšteva skončí 0,6 s po vykreslení (nie po 6 s).
+- **11. 11. 2026 ~15:30: alternatívny AH je NESTÁLY – automat sa prispôsobuje (`altStat`).** Enter na nadpise otvoril trh len 14:50:57–14:52:41
+  (21 z 23 návštev na všetkých kartách, 4 čiary), potom už nie – bez zmeny u nás; v zlom stave klik aj Enter dajú prázdnu kartičku
+  (13–15 prázdnych stĺpcov). Vylúčené: popredie okna, emulácia, spôsob vytvorenia karty, umelé udalosti klávesnice (nefungujú vôbec).
+  Príčina neznáma (stav na strane stránky Bet365). Po 8 neúspechoch za sebou sa Enter skúša len pri každej 15. návšteve, prvý úspech ho
+  zapne naplno. Zoznamy overené: 1/X/2 v zozname = živý kurz na stránke zápasu (8 z 8). Skúšobné karty cez `/json/new` sa otvárajú
+  v oknách automatu a rušia ho – na pokusy `newWindowTab(base, true)`.
+- **11. 11. 2026 ~18:30: NEZÁVISLÝ ZBERAČ (`"standalone": true`) + OKLIEŠTENÝ OBSAH Bet365 (vetva `claude/gracious-brown-9hnoyv`, na PC beží).**
+  Používateľ: „neriadime sa serverom, robíme vlastný zberač“. `StandalonePlanner` v `core.mjs`: ligy/turnaje si automat zistí sám z katalógov
+  (`#/AS/B1/K^5/` futbal ~214 líg, `#/AS/B13/K^5/` tenis 84 turnajov), k tomu prehľady 11 oblastí v 2 zobrazeniach (`J<r>`, „12 hodín“ = `/I1/`),
+  zápasy (číslo FI, mená, začiatok BC) číta z pamäte načítanej stránky (React `detailsStem`) – bez klikania a bez požiadaviek navyše.
+  Zo servera berie len overenia tipov (verify); zoznamy/zápasy servera len pri `"server_targets": true`. Stav v `standalone.json`,
+  prehľad v `status.json` (`plan.content` = plný / oklieštený). 3 karty ≈ 25–30 stránok/min.
+  **Oklieštený obsah:** od 15:04 Bet365 väčšinu času vracia PRIHLÁSENEJ stránke obsah ako neprihlásenému: požiadavka ide správne
+  (`matchbettingcontentapi/coupon?lid=26&zid=0&cid=172`), odpoveď má anglické názvy trhov, pre menšie ligy dĺžku 0 („stránka už nie je
+  k dispozícii“, ~25 % našich zápasov) a záložka ázijských stávok je bez obsahu. Plný (slovenský) obsah bol len 14:50–15:03 a 17:54–18:07
+  (vtedy 0 nedostupných, AH pri každom zápase). Spúšťač prepnutia NEZNÁMY (nie naše pokusy, nie výmena karty, nie skutočný klik na záložku;
+  hlavička ukazuje prihláseného používateľa po celý čas). Toto vysvetľuje aj „nestály“ alternatívny AH a „AH takmer nie“.
+  Automat stav rozpoznáva (`foreign`/`native` v `readExpression`, `Planner.note/degraded`): v oklieštenom obsahu NEposiela
+  `bet365-unavailable-v1`, zápas skúsi o 5 min (`soft` vo visits.log), nezapisuje „bez AH“, ligu so zápasmi nevyradí; po návrate plného
+  obsahu zápisy „nie je“ zmaže a overí hneď. `deg: true` vo visits.log = návšteva v oklieštenom obsahu. Neobchádzame to.
+  Nedorobené: hokej/volejbal a ďalšie trhy (dvojitá šanca, 1. polčas, bez remízy) v nezávislom režime; server zoznamy hokej/volejbal nevie.
+- **11. 11. 2026 ~22:00: detail zápasu číta 6 druhov trhov (h2h, totals, btts, dnb, dc, ah).** Dvojitá šanca je na detaile zavretá: kliknutie
+  ju neotvorí, Enter na nadpise (tlačidlo `.rrb-75`) áno -> `expand` v config.json (predvolene dvojitá šanca), `expandFocus` + `Tab.key`.
+  Popis bunky je „Turecko alebo remíza“ (malé r) – čítačka opravená. `t.k` vo visits.log = druhy odoslaných trhov. Plný obsah Bet365
+  sa vrátil ~18:50 a držal sa hodiny (120 líg so zápasmi namiesto 72). Góly 1. polčasu sú na záložke „Polčas“ a server ich z Chrome
+  neprijíma (`1h_totals_` chýba vo `validate`) – nedorobené. Hokej/volejbal: katalógy `#/AS/B17/K^5/` (32 líg) a `#/AS/B91/K^5/` (63),
+  stránka ligy `#/AC/B17/C<súťaž>/D48/E972/F10/` resp. `#/AC/B91/C<súťaž>/D48/E910000/F4/` má na riadok víťaza, celkový počet a hendikep
+  (6 cien); detail `#/AC/B<šport>/C<súťaž>/D19/E<číslo>/F19/` (E nie je FI). Server zoznamy hokej/volejbal nepozná – nedorobené.
+- **11. 11. 2026 ~22:30: HOKEJ a VOLEJBAL z Chrome (vetva `claude/gracious-brown-9hnoyv`; zberač na PC beží, SERVER NENASADENÝ).**
+  Stránka súťaže `#/AC/B17|B91/C<súťaž>/D48/E<n>/F<n>/` = zoznam `H<súťaž>` / `V<súťaž>` (`bet365-list-v1`, šport `icehockey` / `volleyball`):
+  v riadku víťaz (bunka bez čiary, prvá = domáci), góly „O 6.5/U 6.5“ (len hokej, kľúč `totals_6.5`, vrátane predĺženia – rovnako ako
+  PulseScore „Game Lines“), hendikep sa nečíta; volejbal len víťaz. Riadky nesú vlastný `key`, „obdobie“ zoznamu = `E-F` z adresy.
+  Katalógy `#/AS/B17/K^5/`, `#/AS/B91/K^5/` dávajú aj adresu súťaže (`route`). Naživo: 17 súťaží so zápasmi, 84 riadkov za 3 min.
+  Server: `test_bet365_lines.py` (na Windows spúšťať `python -X utf8 -m unittest …`, treba `pip install tzdata`). Pozor: `OFF_SPORTS`
+  má predvolene `ice-hockey` (hokej vypnutý) a zoznamy platia len `BET365_LIST_MAX_AGE_SEC` (300 s) – pri 3 kartách je kolo dlhšie,
+  preto server vidí len časť zoznamov (tenis ~1/3, 1X2 ~1/2). Nedorobené: esport, góly 1. polčasu, ázijský handicap závisí od plného obsahu.
 - **11. 11. 2026 02:10: STAV NA KONCI NOCI (používateľ: „dnes končíme, ráno začíname na Windowse“).** `main` = **1a0fb51** nasadené na serveri
   (zoznamy Bet365 s trhmi G981/G10150/G10114, `extra_markets` v `/api/scraper-status` → bet365.lists). Automat na Macu ZASTAVENÝ na žiadosť
   používateľa (`stop.txt` = 1 -> program skončí a súbor vráti na 0; pauza `pause.txt`); beží zas automat v rozšírení. Meranie pred zastavením:
@@ -595,3 +664,10 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   10/s = reálne 6,9/s (1 394 / 202 s; Niké v tom istom čase 7,8/s), 0 chýb, žiadny blok. Rozbalenie detailu na serveri 0,8 ms (max 2,3 ms pri 227 kB).
   Skúšobný zoznam je po meraní znova `[]` (bez servera by sa detaily sťahovali zbytočne) – detaily pôjdu až podľa plánu servera po nasadení.
   Stav servera 23:23 (main ee1433c): vek medián/p90 Niké 17/39 s, Tipsport 24/39 s, Fortuna 27/70 s, DOXXbet 115/156 s, Bet365 260/519 s; sken 0,6–1,5 s, 748 zápasov.
+
+- **11. 11. 2026 ~23:30: `main` = spojená vetva (ecf1810); NAVRHNUTÉ, V `main` NIE JE: server sa prispôsobuje zberaču (`surebet/env_migrations.py`).**
+  Používateľ: „nechcem, aby si bol obmedzený serverovými nastaveniami – spýtaš sa, či môžeš niečo zmeniť, a ja poviem ok alebo nie“.
+  Panel pri uložení zapisuje do `.env` VŠETKY nastavenia, preto zmena predvoľby v `config.py` na serveri nič nezmení. Schválená zmena sa
+  zapíše do `MIGRATIONS` (len pridávať na koniec) a pri prvom štarte novej verzie sa vykoná raz (značka `ENV_MIGRATIONS` v `.env`).
+  Prvá: `OFF_SPORTS` prázdne (hokej zapnutý – zapne aj hokej z PulseScore, ak nie je `PULSESCORE_OFF=1`), `BET365_LIST_MAX_AGE_SEC=600`.
+  Táto zmena je len na vetve `claude/gracious-brown-9hnoyv`; do `main` ju nahráva používateľ (alebo po jeho výslovnom pokyne).

@@ -1369,8 +1369,8 @@ def _tipsport_overlay(events: list) -> None:
     now = time.time()
     fresh = {}
     for f in d.glob("m*.json"):
-        mt = f.stat().st_mtime
-        if now - mt > 45:
+        mt = ext._mtime(f)              # 11. 11.: súbor zmazaný medzi glob a stat zhodil celý overlay
+        if not mt or now - mt > 45:
             continue
         mid = f.stem[1:]
         hit = _TS_MARKETS.get(mid)
@@ -2001,6 +2001,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         del first_seen[k]
     for sb in surebets:
         first_seen.setdefault(sb.key, now)
+    if not live and feed is not None:          # 11. 11.: denný prehľad do verejného uvítacieho kanála
+        try:
+            from . import info_channel
+            info_channel.maybe_daily()
+        except Exception:  # noqa: BLE001
+            log.exception("Denný prehľad do uvítacieho kanála zlyhal")
     if not live:                               # upozornenie, keď zberač nepošle dáta / stávkovka blokuje
         try:
             from . import alerts

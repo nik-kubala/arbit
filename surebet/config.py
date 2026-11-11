@@ -17,6 +17,11 @@ def load_env(path: str = ".env") -> None:
             os.environ.setdefault(k.strip(), v.strip())
 
 
+try:                                  # schválené jednorazové úpravy .env, ktoré prišli s novou verziou (pozri env_migrations.py)
+    from .env_migrations import apply as _apply_env_migrations
+    _apply_env_migrations()
+except Exception:                     # noqa: BLE001 – zápis .env nesmie zastaviť štart
+    pass
 load_env()
 
 def _list(name: str, default: str = "") -> list[str]:
@@ -25,7 +30,8 @@ def _list(name: str, default: str = "") -> list[str]:
 
 # Športy úplne vypnuté (nesťahujú sa, neporovnávajú, nechodia do Telegramu). 7. 11.: hokej vypnutý na žiadosť
 # používateľa, kým nebude druhý účet PulseScore. Prázdne = nič vypnuté.
-OFF_SPORTS = _list("OFF_SPORTS", "ice-hockey")
+# 11. 11. 2026: hokej znova zapnutý (používateľ) – kurzy Bet365 naň dodáva vlastný zberač v Chrome, nie PulseScore.
+OFF_SPORTS = _list("OFF_SPORTS", "")
 _OFF = {s.replace("-", "") for s in OFF_SPORTS}
 
 
@@ -63,6 +69,7 @@ BET365_WEB_WAIT = float(os.getenv("BET365_WEB_WAIT", "25"))   # s; bez odpovede 
 BET365_UNAVAILABLE_REJECT = os.getenv("BET365_UNAVAILABLE_REJECT", "0") == "1"
 # 11. 11. 2026: Tipsport zo samostatného zberača (zoznamy športov z tipsport.sk) ako zdroj kurzov. 0 = vypnuté.
 PULSESCORE_OFF = os.getenv("PULSESCORE_OFF", "0") == "1"   # 1 = PulseScore sa vôbec nepýtať (len vlastné zberače)
+GUIDE_URL = os.getenv("GUIDE_URL", "")   # odkaz na celý návod v pripnutej správe (11. 11.: Šimon nechce – prázdne = bez odkazu)
 ALERT_CHAT_IDS = [x.strip() for x in os.getenv("ALERT_CHAT_IDS", "").split(",") if x.strip()]   # súkromné chaty (Šimon, Mirko), ID cez /id botovi
 ALERT_STALE_MIN = float(os.getenv("ALERT_STALE_MIN", "5"))   # Telegram: zberač X min bez dát / blok stávkovky (0 = vypnuté)
 SEEN_LOG = os.getenv("SEEN_LOG", "1") == "1"      # záznam všetkých nájdených surebetov do surebets_seen.jsonl (návrat 0)
@@ -148,6 +155,9 @@ MARKETS = os.getenv("MARKETS", "h2h")          # "h2h,totals" stojí 2x viac kre
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# 11. 11.: verejný uvítací kanál (info, predplatné, oznámenia, denný prehľad, návod); kanál s tipmi = platené predplatné
+TELEGRAM_INFO_CHAT_ID = os.getenv("TELEGRAM_INFO_CHAT_ID", "")      # napr. @nazov_kanala alebo -100…
+INFO_DAILY_HOUR = int(float(os.getenv("INFO_DAILY_HOUR", "21") or 0))   # denný prehľad o X:00 (Bratislava), 0 = vypnutý
 # LIVE surebety inému botovi/chatu (prázdne = rovnaký ako prematch). Chat ID býva pri všetkých botoch rovnaké.
 TELEGRAM_LIVE_TOKEN = os.getenv("TELEGRAM_LIVE_TOKEN", "")
 TELEGRAM_LIVE_CHAT_ID = os.getenv("TELEGRAM_LIVE_CHAT_ID", "")
@@ -322,7 +332,8 @@ BET365_RUNNER_GRACE_SEC = int(os.getenv("BET365_RUNNER_GRACE_SEC", "120"))
 BET365_TENNIS_COMPS = int(os.getenv("BET365_TENNIS_COMPS", "16"))
 BET365_LIST_PERIOD = int(float(os.getenv("BET365_LIST_PERIOD", "2002")))     # kód obdobia v adrese prehľadu (F^2002)
 BET365_LIST_SEC = float(os.getenv("BET365_LIST_SEC", "180"))                  # ako často ten istý zoznam znova
-BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "300"))  # staršie kurzy zo zoznamu sa nepoužijú
+# staršie kurzy zo zoznamu sa nepoužijú; 11. 11. 2026: 300 -> 600 (kolo nezávislého zberača cez všetky zoznamy trvá dlhšie ako 5 min)
+BET365_LIST_MAX_AGE_SEC = float(os.getenv("BET365_LIST_MAX_AGE_SEC", "600"))
 # Detail z Chrome smie doplniť Bet365 trhy aj bez PulseScore (zápas sa overí menami a časom). 0 = len s PS kontextom.
 BET365_CHROME_STANDALONE = os.getenv("BET365_CHROME_STANDALONE", "1") == "1"
 BET365_CHROME_EXTRA_MARKETS = os.getenv("BET365_CHROME_EXTRA_MARKETS", "1") == "1"   # trhy z Chrome, ktoré PulseScore pri zápase nemá

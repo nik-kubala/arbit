@@ -356,8 +356,8 @@ def _load(book: str, max_age: float) -> list[dict]:
 
 def _signature(book: str, max_age: float) -> tuple:
     now = time.time()
-    return tuple(sorted((f.name, f.stat().st_mtime) for f in (ROOT / book).glob("*.json")
-                        if now - f.stat().st_mtime <= max_age))
+    rows = ((f.name, _mtime(f)) for f in (ROOT / book).glob("*.json"))
+    return tuple(sorted((n, mt) for n, mt in rows if mt and now - mt <= max_age))
 
 
 class ExtensionFeed:

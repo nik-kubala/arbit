@@ -426,6 +426,15 @@ def _message(token: str, upd: dict, background: bool) -> None:
     rtt = rt.get("text") or ""
     is_answer = bool((rt.get("from") or {}).get("is_bot") and rtt.startswith("✍️") and "sumu vkladu" in rtt)
     reply = dict(reply_to_message_id=msg.get("message_id"), allow_sending_without_reply=True)
+    m_oz = re.match(r"^/oznam(?:@\w+)?\s+(.+)$", text, re.S) if private else None
+    if m_oz:                                  # 11. 11.: oznámenie správcu do uvítacieho kanála
+        if str(chat) in config.ALERT_CHAT_IDS:
+            from .info_channel import post
+            out = post(html.escape(m_oz.group(1).strip()))
+        else:
+            out = "Oznámenia môžu posielať len správcovia."
+        _api(token, "sendMessage", chat_id=chat, text=out, **reply)
+        return
     if private and re.match(r"^/?zbera[cč]e(@\w+)?$", text, re.I):   # 11. 11.: stav zberačov na požiadanie
         if str(chat) in config.ALERT_CHAT_IDS:
             from .alerts import status_report
