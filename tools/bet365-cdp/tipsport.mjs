@@ -11,7 +11,8 @@ export const SPORTS = {16: 'futbal', 43: 'tenis', 23: 'hokej', 47: 'volejbal'};
 export const LIST_PATH = '/rest/offer/v2/offer?limit=1000';
 export const listBody = id => ({results: false, highlightAnyTime: false, limit: 1000, order: 'DATESTART', type: 'SUPERSPORT', id: Number(id), matchViewFilters: [], withLive: false});
 export const detailPath = id => `/rest/offer/v3/matches/${encodeURIComponent(id)}?fromResults=false`;
-const KEEP = new Set(['Výsledok zápasu', 'Víťaz zápasu', 'Počet gólov v zápase', 'Počet gólov v 1. polčase', 'Handicap v zápase', 'Každý tím dá v zápase']);
+const KEEP = new Set(['Výsledok zápasu', 'Víťaz zápasu', 'Počet gólov v zápase', 'Počet gólov v 1. polčase', 'Handicap v zápase', 'Každý tím dá v zápase',
+  'Výsledok zápasu bez remízy', 'Výsledok 1. polčasu', 'Počet gólov tímu v zápase']);      // 11. 11. 2026: ďalšie trhy z toho istého detailu (zhodné so serverom, _TIPSPORT_KEEP)
 
 // Orezanie zoznamu: len prvá záložka (Zápas) a polia, ktoré server číta (zhodné s _trim_tipsport_list na serveri).
 export function trimList(d) {

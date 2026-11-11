@@ -6,6 +6,8 @@
   ah_-1.5        handicap domácich -1.5 (hostia +1.5)         výsledky: home / away
   dc             dvojitá šanca (len krížovo s 1X2)             výsledky: 1X / X2 / 12
   btts           oba tímy dajú gól (celý zápas)               výsledky: yes / no
+  1h_h2h         futbal: výsledok 1. polčasu (1 / X / 2)       výsledky: home / draw / away
+  dnb            futbal: stávka bez remízy (pri remíze sa vráti) – počíta sa len krížovo s dvojitou šancou
   rt_…           hokej v RIADNOM ČASE (60 min): rt_totals_5.5, rt_ah_-1.5 – bez predĺženia a nájazdov
                  (hokejové totals_/ah_/h2h bez predpony = "do rozhodnutia", vrátane predĺženia)
   home_totals_1.5 / away_totals_1.5   góly len DOMÁCICH / len HOSTÍ (celý zápas, futbal)   výsledky: over / under

@@ -90,11 +90,22 @@ def ws_sample(book: str, n: int = 200) -> list[dict]:
     return out
 
 
-_NIKE_KEEP = {"Zápas", "1.set", "Stávka bez remízy", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
+_NIKE_KEEP = {"Zápas", "1. polčas", "1.set", "Stávka bez remízy", "Počet gólov dom.", "Počet gólov hos.", "Počet gólov v zápase", "Počet gólov 1.polčas", "Handicap", "Obaja dajú gól", "Víťaz zápasu",
               "Víťaz zápasu do rozhodnutia", "Počet gólov do rozhodnutia", "Počet setov", "Handicap sety"}
 _FORTUNA_KEEP = ("Výsledok zápasu", "Výsledok zápasu - dvojtip", "Počet gólov", "Počet gólov v 1. polčase",
                  "Handicap", "Víťaz zápasu", "Víťaz zápasu (vrátane predĺženia)", "Každý z tímov dá gól",
-                 "Počet setov")
+                 "Počet setov", "Výsledok 1. polčasu")
+# 11. 11. 2026: ďalšie futbalové trhy z detailu, ktorý sa už aj tak sťahuje (žiadne nové požiadavky na stávkovky):
+# výsledok 1. polčasu (1h_h2h), stávka bez remízy (dnb), góly domácich / hostí (home_/away_totals_).
+_TIPSPORT_KEEP = ("Výsledok zápasu", "Víťaz zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase",
+                  "Každý tím dá v zápase", "Výsledok zápasu bez remízy", "Výsledok 1. polčasu", "Počet gólov tímu v zápase")
+_DOXX_DETAIL = ("uf:16", "uf:18", "uf:29", "uf:68", "uf:11", "uf:60", "uf:19", "uf:20")
+
+
+def _fortuna_keep(m) -> bool:
+    name = (m.get("marketTypeName") or m.get("name") or "").strip()
+    # „<tím> počet gólov“ (góly jedného tímu za celý zápas); polčasové „1. polčas: <tím> počet gólov“ nie
+    return name.startswith(_FORTUNA_KEEP) or (name.endswith(" počet gólov") and "polčas" not in name)
 
 
 def _trim_tipsport_list(data: dict) -> dict:
@@ -131,10 +142,9 @@ def _trim(url: str, data):
             return _trim_tipsport_list(data)
         if "tipsport.sk/rest/offer/v3/matches/" in url and isinstance(data, dict) and isinstance(data.get("match"), dict):
             m = data["match"]
-            keep = ("Výsledok zápasu", "Víťaz zápasu", "Počet gólov v zápase", "Počet gólov v 1. polčase", "Handicap v zápase",
-                    "Každý tím dá v zápase")
             return {"match": {"id": m.get("id"), "nameFull": m.get("nameFull"), "dateClosed": m.get("dateClosed"),
-                              "eventTables": [t for t in m.get("eventTables") or [] if (t.get("name") or "").strip() in keep]}}
+                              "eventTables": [t for t in m.get("eventTables") or []
+                                              if (t.get("name") or "").strip() in _TIPSPORT_KEEP]}}
         if "nikeone/v1/boxes/search" in url and isinstance(data, dict):
             keep = {str(m.get("marketId")) for m in data.get("markets") or [] if (m.get("name") or "").strip() in _NIKE_KEEP}
             return {"sportEvents": data.get("sportEvents"), "hasMoreBets": data.get("hasMoreBets"),
@@ -153,15 +163,14 @@ def _trim(url: str, data):
             cts = data.get("EventChanceTypes") or {}
             cts = cts if isinstance(cts, dict) else {str(i): c for i, c in enumerate(cts)}
             keep = {k: c for k, c in cts.items()
-                    if c.get("ChanceTypeName") == "Výsledok" or c.get("ChanceTypeID") in ("uf:16", "uf:18", "uf:29", "uf:68")}
+                    if c.get("ChanceTypeName") == "Výsledok" or c.get("ChanceTypeID") in _DOXX_DETAIL}
             ids = {c.get("EventChanceTypeID") for c in keep.values()}
             odds = data.get("Odds") or []
             odds = list(odds.values()) if isinstance(odds, dict) else odds
             return {"Event": {"EventID": data["Event"].get("EventID")}, "EventChanceTypes": keep,
                     "Odds": [o for o in odds if isinstance(o, dict) and o.get("EventChanceTypeID") in ids]}
         if re.search(r"markets/api/v1_0/fixture/[^/?]+/markets", url) and isinstance(data, list):
-            return [m for m in data if isinstance(m, dict)
-                    and (m.get("marketTypeName") or m.get("name") or "").strip().startswith(_FORTUNA_KEEP)]
+            return [m for m in data if isinstance(m, dict) and _fortuna_keep(m)]
     except Exception:  # noqa: BLE001
         return data
     return data
@@ -531,6 +540,9 @@ def parse_nike(caps: list[dict]) -> list[Event]:
                  "NikeSK", link, ts, {"home", "draw", "away"}, eid)
             _add(ev, "dc", {"1X": sel.get("1X"), "X2": sel.get("X2"), "12": sel.get("12")},
                  "NikeSK", link, ts, {"1X", "X2", "12"}, eid)
+        elif mname == "1. polčas":             # výsledok 1. polčasu (1 / remíza / 2); dvojtip z tohto trhu sa nepoužíva
+            _add(ev, "1h_h2h", {"home": sel.get(home), "draw": sel.get("remíza"), "away": sel.get(away)},
+                 "NikeSK", link, ts, {"home", "draw", "away"}, eid)
         elif mname in ("Počet gólov v zápase", "Počet gólov 1.polčas"):
             over = {k: v for k, v in sel.items() if k.lower().startswith("viac ako")}
             under = {k: v for k, v in sel.items() if k.lower().startswith("menej ako")}
@@ -644,6 +656,24 @@ def parse_doxx(caps: list[dict]) -> list[Event]:
                 continue
             elif cid == "uf:68" and line is not None and (key := totals_key(line)):      # 1. polčas góly
                 key = "1h_" + key
+                ev.markets.pop(key, None)
+                _add(ev, key, {"over": tips.get("1"), "under": tips.get("2")}, "DOXXbet", link, ts,
+                     {"over", "under"}, str(ev.id[5:]))
+            elif cid == "uf:11":                                                          # výsledok bez remízy (DNB)
+                ev.markets.pop("dnb", None)
+                _add(ev, "dnb", {"home": tips.get("1"), "away": tips.get("2")}, "DOXXbet", link, ts,
+                     {"home", "away"}, str(ev.id[5:]))
+            elif cid == "uf:60":                                                          # 1. polčas – výsledok (1 / X / 2)
+                ev.markets.pop("1h_h2h", None)
+                _add(ev, "1h_h2h", {"home": tips.get("1"), "draw": tips.get("X"), "away": tips.get("2")}, "DOXXbet", link, ts,
+                     {"home", "draw", "away"}, str(ev.id[5:]))
+            elif cid in ("uf:19", "uf:20") and line is not None and (key := totals_key(line)):
+                # „Počet gólov <tím> X.5“: uf:19 = domáci, uf:20 = hostia; meno v názve musí sedieť s tímom zápasu
+                side, team = ("home_", ev.home) if cid == "uf:19" else ("away_", ev.away)
+                name = (ct.get("ChanceTypeName") or "").casefold()
+                if not name.startswith("počet gólov " + team.casefold() + " "):
+                    continue
+                key = side + key
                 ev.markets.pop(key, None)
                 _add(ev, key, {"over": tips.get("1"), "under": tips.get("2")}, "DOXXbet", link, ts,
                      {"over", "under"}, str(ev.id[5:]))
@@ -822,7 +852,11 @@ def tipsport_markets(data: dict, sport: str = "soccer") -> tuple[str, str, dict]
     m = (data or {}).get("match") or {}
     name = m.get("nameFull") or m.get("nameAbbr") or ""
     home, _, away = name.partition(" - ")
+    home, away = home.strip(), away.strip()
     out: dict[str, dict] = {}
+
+    def same(a, b):
+        return isinstance(a, str) and bool(b) and a.strip().casefold() == b.casefold()
 
     def put(key, o, cell):
         if key and o is not None:
@@ -857,6 +891,25 @@ def tipsport_markets(data: dict, sport: str = "soccer") -> tuple[str, str, dict]
                     put("h2h", o, c)
                 if d:
                     put("dc", d, c)
+        elif sport == "soccer" and tname == "Výsledok zápasu bez remízy":
+            cs = [c for _, c in cells]
+            if len(cs) == 2 and same(cs[0].get("name"), home) and same(cs[1].get("name"), away):
+                put("dnb", "home", cs[0])
+                put("dnb", "away", cs[1])
+        elif sport == "soccer" and tname == "Výsledok 1. polčasu":
+            for _, c in cells:                    # dvojtip („Neprehrá…“) z tohto trhu sa nepoužíva
+                n = c.get("name")
+                put("1h_h2h", "home" if same(n, home) else "away" if same(n, away) else "draw" if same(n, "Remíza") else None, c)
+        elif sport == "soccer" and tname == "Počet gólov tímu v zápase":
+            for b in t.get("boxes") or []:
+                side = "home_" if same(b.get("name"), home) else "away_" if same(b.get("name"), away) else None
+                for c in (b.get("cells") or []) if side else ():
+                    n = (c.get("name") or "").strip()
+                    key = None if "(" in n else totals_key(_num(n))
+                    if key and n.startswith("Viac ako"):
+                        put(side + key, "over", c)
+                    elif key and n.startswith("Menej ako"):
+                        put(side + key, "under", c)
         elif tname in ("Počet gólov v zápase", "Počet gólov v 1. polčase"):
             for _, c in cells:
                 n = (c.get("name") or "").strip()

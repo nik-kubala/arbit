@@ -36,6 +36,9 @@ const handler = (path, w) => {
 assert.deepEqual(trimFortuna(detailPath('x'), markets).length, 2);
 assert.deepEqual(trimFortuna(overviewPath(['x']), {x: markets}).x.length, 2);
 assert.deepEqual(trimFortuna(matchesPath('s', 0), {fixtures: [1]}), {fixtures: [1]});
+// 11. 11. 2026: ďalšie futbalové trhy – výsledok 1. polčasu, bez remízy, góly jedného tímu (polčasové góly tímu a rohy nie)
+assert.deepEqual(trimFortuna(detailPath('x'), ['Výsledok 1. polčasu', 'Výsledok zápasu bez remízy', 'Anglicko počet gólov', '1. polčas: Anglicko počet gólov',
+  'Anglicko počet rohových kopov v zápase', 'Hráč - počet striel'].map(n => ({marketTypeName: n}))).map(m => m.marketTypeName), ['Výsledok 1. polčasu', 'Výsledok zápasu bez remízy', 'Anglicko počet gólov']);
 assert.equal(detailPath('ufo:mtch:a'), '/markets/api/v1_0/fixture/ufo%3Amtch%3Aa/markets');
 assert.ok(fetchExpression('/x').includes('ifortuna\\.sk') && fetchExpression('/x').includes(API + '/x'));
 

@@ -534,3 +534,21 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   „PulseScore vypnutý“). Zdroje PulseScore (Tipsport, Bet365 Main/Detail, orbitxch, chance…) sa vôbec nevytvoria; `PROVIDERS` ostáva `pulsescore,bet365,bet365detail,extension`,
   lebo `BET365_CHROME_HYBRID` ich pri štarte vyžaduje (odstránenie z PROVIDERS = SystemExit!). Naživo: zdroje len 4× „(rozšírenie)“ + Bet365 z Chrome (1 289 kurzov),
   prvý sken 15 s po reštarte. Hlášky zdravia „Nesťahuje sa: ps3838, stake / žiadne kurzy“ sú len kozmetické. Návrat pri platenom pláne: `PULSESCORE_OFF=0`.
+
+- **11. 11. 2026 ~18:30: vetva `feature/futbal-dalsie-trhy` (z main 24878a8) – ďalšie futbalové trhy z vlastných zberačov, NEnasadené (čaká na „daj do main a nasaď“).**
+  Používateľ: „máme aj všetky detaily?“ -> nie; chce ich pridať, ale nič sa nesmie spomaliť: „budeme to porovnávať s terajšou verziou a až potom urobíme záver“.
+  Pridané BEZ nových požiadaviek na stávkovky (z detailu, ktorý sa už sťahuje – mení sa len orezanie): `1h_h2h` (výsledok 1. polčasu 1/X/2) z Niké („1. polčas“),
+  Fortuny („Výsledok 1. polčasu“), DOXXbetu (uf:60), Tipsportu („Výsledok 1. polčasu“); `dnb` z Fortuny („Výsledok zápasu bez remízy“), DOXXbetu (uf:11), Tipsportu;
+  `home_/away_totals_` z Fortuny („<tím> počet gólov“), DOXXbetu (uf:19 domáci / uf:20 hostia, meno v názve musí sedieť), Tipsportu („Počet gólov tímu v zápase“).
+  Orezanie treba zmeniť na DVOCH miestach: zberač (`tools/bet365-cdp/{nike,fortuna,doxx,tipsport}.mjs`, na Macu) aj server (`_trim` v extension.py) – jedno bez druhého nič nepridá.
+  `extension/inject.js` sa nemenil (rozšírenie tieto stávkovky teraz nezbiera). Dvojtip 1. polčasu, polčasová stávka bez remízy, 2. polčas, rohy, karty: nečítajú sa.
+  Výpočet surebetov bez zmeny (1h_h2h = tri stávky, dnb len krížovo s dvojtipom, DNB sám so sebou nie). Testy `python -m unittest surebet.test_more_markets` + testy zberačov.
+  Východisko pred zmenou (18:12, main 24878a8): sken 0,7–1,2 s (párovanie 0,5–0,7), 859 zápasov; vek medián/p90: Niké 15/62 s, Fortuna 21/72 s, Tipsport 17/395 s,
+  DOXXbet 92/332 s, Bet365 115/233 s; kurzov Niké 7 509, Fortuna 5 246, DOXXbet 3 459, Tipsport 2 372, Bet365 810; `/api/seen` za 3 h: 14 surebetov, 9 nad 3 %.
+  Odhad na umelých dátach: +25 % kurzov -> párovanie + hľadanie o ~18 % dlhšie (pri skene ~1 s asi +0,1–0,2 s). Zberače: počet požiadaviek rovnaký, len väčšie odoslané súbory.
+- **11. 11. 2026 16:02: falošný tip Brøndby Ž – Rosenborg Ž (4,98 %, potom znova 3,5 % o 16:09)** – automat Bet365 prečítal z detailu 1X2 2,25 / 3,20 / 2,75 (a DNB 1,66 / 2,10),
+  na stránke bolo 1,72 / 3,50 / 4,10 (fotka používateľa z tej istej minúty); „✅ overený priamo (pred 0 s)“ znamená len čerstvé čítanie, nie správny kurz. Príčina neznáma
+  (čítačka je vec druhého Clauda): 2,75 sedí s hosťami v bloku „Kvalifikuje sa“. Používateľ zmenu (poistku „% nad trhom“) NEchce. História: 19 zo 122 tipov s Bet365 malo neskôr nižší kurz, 7 o ≥ 25 %.
+- **11. 11. 2026 18:05: pokrytie.** Tipsport, Fortuna, Niké, DOXXbet berú CELÚ ponuku 4 športov (Tipsport 681/681 futbal, Fortuna 675/675; Niké a DOXXbet zoznamy do konca).
+  Bet365 (automat druhého Clauda): hokej 0, volejbal 0, tenis 108 (ostatní 230–339), futbal ~105; zoznamy E… si automat pridáva sám (v `BET365_CHROME_LISTS` nie sú).
+  Iné športy (basketbal, hádzaná…) nezbiera nič. Riadky zoznamov Bet365 majú deň v `time_label` („Štv 20:45“), nie v `date_label`.

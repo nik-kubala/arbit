@@ -7,8 +7,9 @@ export const FORTUNA_HOME = FORTUNA_ORIGIN + '/';
 export const API = 'https://api.ifortuna.sk/offer';
 // futbal, tenis, volejbal, hokej: [šport, najviac strán, sťahovať detail (góly, handicap…)]
 export const SPORTS = [['ufo:sprt:00', 10, true], ['ufo:sprt:0x', 5, false], ['ufo:sprt:0m', 3, true], ['ufo:sprt:0w', 3, true]];
-const KEEP = ['Výsledok zápasu', 'Výsledok zápasu - dvojtip', 'Počet gólov', 'Počet gólov v 1. polčase', 'Handicap', 'Víťaz zápasu', 'Každý z tímov dá gól', 'Počet setov'];
-const keep = m => KEEP.some(k => ((m && (m.marketTypeName || m.name) || '').trim()).startsWith(k));
+const KEEP = ['Výsledok zápasu', 'Výsledok zápasu - dvojtip', 'Počet gólov', 'Počet gólov v 1. polčase', 'Handicap', 'Víťaz zápasu', 'Každý z tímov dá gól', 'Počet setov', 'Výsledok 1. polčasu'];
+// 11. 11. 2026: aj výsledok 1. polčasu a „<tím> počet gólov“ (góly jedného tímu za celý zápas) – z detailu, ktorý sa už sťahuje (zhodné so serverom, _fortuna_keep)
+const keep = m => { const n = ((m && (m.marketTypeName || m.name)) || '').trim(); return KEEP.some(k => n.startsWith(k)) || (n.endsWith(' počet gólov') && !n.includes('polčas')); };
 export const matchesPath = (sid, page) => `/structure/api/v1_0/sport/${sid}/matches?timeFilter=all&pageSize=200&page=${page}`;
 export const overviewPath = ids => `/markets/api/v1_0/fixtures/markets/overview?fixtureIds=${encodeURIComponent(ids.join(','))}`;
 export const detailPath = id => `/markets/api/v1_0/fixture/${encodeURIComponent(id)}/markets`;

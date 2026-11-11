@@ -23,6 +23,7 @@ const page = (n, more, order) => ({hasMoreBets: more, maxBoxOrder: order, extra:
 let t = trimNike(page(2, true, 7));
 assert.deepEqual(t.markets, [{marketId: 1, name: 'Zápas'}]); assert.equal(t.bets.length, 1); assert.ok(!('junk' in t.bets[0]) && !('junk' in t.sportEvents[0]) && !('extra' in t));
 assert.deepEqual(trimNike({a: 1}), {a: 1});
+assert.deepEqual(trimNike({markets: [{marketId: 1, name: '1. polčas'}, {marketId: 2, name: '2.polčas'}], bets: [{betId: 'a', marketId: 1}, {betId: 'b', marketId: 2}]}).bets.map(b => b.betId), ['a']);   // 11. 11. 2026: výsledok 1. polčasu
 assert.ok(listPath('2026-11-11', '%2Ffutbal', '').includes('date=2026-11-11&limit=50&live=false&menu=%2Ffutbal&minutes&order=&prematch=true'));
 assert.equal(detailPath('a b'), '/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=a%20b');
 assert.ok(fetchExpression('/x').includes('nike\\.sk'));

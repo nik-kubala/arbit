@@ -866,7 +866,7 @@ def _closeness(ev) -> float:
 
 
 _TS_PEND: dict[str, float] = {}       # Tipsport ID zápasu -> kedy sme žiadali overenie z tipsport.sk
-_TS_FAMILIES = ("h2h", "dc", "totals_", "1h_totals_", "ah_", "btts")
+_TS_FAMILIES = ("h2h", "dc", "totals_", "1h_totals_", "ah_", "btts", "dnb", "1h_h2h", "home_totals_", "away_totals_")
 
 
 def _swap_leg(key: str, out: str) -> tuple[str, str]:
