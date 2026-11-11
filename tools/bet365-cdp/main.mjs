@@ -143,6 +143,9 @@ async function session(planner) {
 const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs'].map(f => path.join(HERE, f));
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
+// Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
+const STOP = path.join(HERE, 'stop.txt');
+setInterval(() => { try { if (fs.readFileSync(STOP, 'utf8').trim() === '1') { fs.writeFileSync(STOP, '0'); say('Zastavené na požiadanie (stop.txt). Okná Bet365 môžeš zavrieť.'); process.exit(0); } } catch (_) {} }, 3000);
 setInterval(() => { if (mtimes() !== startMtimes) { say('Našiel som novú verziu programu – spúšťam znova.'); process.exit(75); } }, 5000);
 
 async function main() {

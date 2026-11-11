@@ -426,3 +426,16 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `list_events` spája trhy jedného zápasu, `prefer_lists` pre všetky trhy. Automat 4 karty (`tabs` v config.json, 2–4): fast = overenia + detaily,
   lists = zoznamy, detail3 = zoznamy + detaily, detail4 = detaily. Jazyk obsahu stránky sa medzi načítaniami mení (SK/EN) – čítačka pozná oba.
   Používateľ 11. 11. 01:41: „takýto scraper chcem aj na Niké“ – zatiaľ nezačaté (Niké zbiera rozšírenie z ich dát; zistiť, čo chýba).
+
+- **11. 11. 2026 02:10: STAV NA KONCI NOCI (používateľ: „dnes končíme, ráno začíname na Windowse“).** `main` = **1a0fb51** nasadené na serveri
+  (zoznamy Bet365 s trhmi G981/G10150/G10114, `extra_markets` v `/api/scraper-status` → bet365.lists). Automat na Macu ZASTAVENÝ na žiadosť
+  používateľa (`stop.txt` = 1 -> program skončí a súbor vráti na 0; pauza `pause.txt`); beží zas automat v rozšírení. Meranie pred zastavením:
+  4 karty, 111 stránok / 2 min, kurzy na stránke do 1,0 s (rovnako ako pri 2–3 kartách); Bet365 na serveri medián veku 153 s (s PulseScore 15–18 min),
+  futbal: h2h 684 kurzov, góly 416, dnb 150, btts 36, ah 32, dc 12. Kontrola verzií: 01bb554 mal sken 2,2 s (predtým 0,7 s) – sledovať.
+  **Windows:** `tools/bet365-cdp/bet365-automat.bat` (bez diakritiky, CRLF; Chrome z Program Files / LocalAppData, profil
+  `%USERPROFILE%\surebet\bet365-profil`, pri prvom spustení počká na prihlásenie) – **na Windows NEskúšané**. Balík = bat + main/core/cdp.mjs +
+  `bet365-dom.js` v jednom priečinku; automat má bežať len na jednom počítači naraz.
+  **Ďalšie kroky (dohodnuté):** (2) čísla zápasov bez PulseScore – stránka Bet365 je React: prvky riadku zoznamu majú `__reactFiber$…`,
+  číslo zápasu hľadať v `memoizedProps` komponentov nad riadkom (`fiber.return`, tag 0); prieskum začatý, nedokončený. (3) zápasy blízko surebetu
+  obnovovať každých 30–60 s. Potom hokej/volejbal a otázka Niké (používateľ chce „taký istý scraper“ – najprv zistiť, čo mu pri Niké chýba).
+  Nevyriešené: prehľady J13/J15/J17 po polnoci „zoznam nie je dostupný“; Dvojitá šanca v detaile sa nerozbalí; ✅ overenie tipu automatom naživo nevidené.
