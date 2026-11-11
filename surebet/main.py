@@ -103,6 +103,8 @@ def build_providers(demo: bool):
                 extension_books.append(_b)
         if config.TIPSPORT_WEB_FEED and "tipsport" not in extension_books:
             extension_books.append("tipsport")   # 11. 11. 2026: zoznamy tipsport.sk zo samostatného zberača
+        if config.TIPOS_FEED and "tipos" not in extension_books:
+            extension_books.append("tipos")      # 11. 11. 2026: Tipos zo samostatného zberača
         for book in extension_books:
             if config.PULSESCORE_KEY and not config.HYBRID_ENABLED and (
                     (book == "fortuna" and "fortuna-sk" in ps_real) or (book == "doxxbet" and "doxxbet-sk" in ps_real)):
@@ -1433,7 +1435,7 @@ def _ext_wanted(events: list) -> None:
     if time.time() - _WANTED_AT[0] < 10:          # 9. 11.: 30 -> 10 s (horúci zoznam musí byť čerstvý)
         return
     _WANTED_AT[0] = time.time()
-    bookmap = {"FortunaSK": "fortuna", "NikeSK": "nike", "DOXXbet": "doxxbet"}
+    bookmap = {"FortunaSK": "fortuna", "NikeSK": "nike", "DOXXbet": "doxxbet", "Tipos": "tipos"}
     rows = []
     for ev in events:
         # 9. 11.: aj hokej a volejbal – inak Niké/DOXXbet k nim nesťahovali detail (góly, handicap, sety)

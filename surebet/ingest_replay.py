@@ -25,6 +25,8 @@ def replay(folder: str, hours: float = 32, min_profit: float = 1.0, max_profit: 
     from .providers import extension as ext
 
     parsers = {"fortuna": ext.parse_fortuna, "nike": ext.parse_nike, "doxxbet": ext.parse_doxx, "tipsport": ext.parse_tipsport}
+    if hasattr(ext, "parse_tipos"):                 # staršie verzie kódu Tipos nepoznajú
+        parsers["tipos"] = ext.parse_tipos
     real_time = time.time
     snaps, seen = [], {}
     for f in sorted(Path(folder).glob("snap-*.json.gz")):
@@ -36,7 +38,13 @@ def replay(folder: str, hours: float = 32, min_profit: float = 1.0, max_profit: 
             book = ext.book_of(url)
             if book not in caps or at - it.get("ts", 0) > 600:        # server: staršie ako 10 min nepoužije
                 continue
-            caps[book].append({"url": url, "body": it.get("body"), "ts": it["ts"], "data": ext._trim(url, it["data"])})
+            data = it["data"]
+            if book == "tipos":                       # server pri uložení rozbalí protobuf
+                from .providers import tipos
+                data = tipos.compact(url, data)
+                if data is None:
+                    continue
+            caps[book].append({"url": url, "body": it.get("body"), "ts": it["ts"], "data": ext._trim(url, data)})
         time.time = lambda at=at: at                                  # vek kurzov sa ráta voči času záznamu
         try:
             t0 = time.perf_counter()
