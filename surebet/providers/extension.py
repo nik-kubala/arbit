@@ -189,7 +189,7 @@ def save_capture(item: dict) -> bool:
         return False
     captured_at = min(captured_at, received_at)  # malé rozdiely hodín nesmú tvoriť kurzy z budúcnosti
     if book == "bet365":
-        from ..bet365_chrome import list_fragment, list_parts, validate, validate_list
+        from ..bet365_chrome import list_fragment, list_market, list_parts, validate, validate_list
         from urllib.parse import urlsplit, urlunsplit
         listed = list_parts(url)
         from ..bet365_chrome import unavailable_marker
@@ -199,7 +199,7 @@ def save_capture(item: dict) -> bool:
             return False
         parts = urlsplit(url)
         # zoznam: jedna kanonická adresa (stránka ju píše s ^ aj %5E, niekedy s I1) = jeden súbor na zoznam
-        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", list_fragment(*listed) if listed else parts.fragment))
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, "", list_fragment(*listed, list_market(url)) if listed else parts.fragment))
         item = dict(item, body=None)  # nikdy neukladať ľubovoľné telo/údaje účtu
     data = _trim(url, data)
     raw = json.dumps({"ts": captured_at, "received_at": received_at,

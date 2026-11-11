@@ -16,22 +16,28 @@ export function detailRoute(t, phase) {
   if (t.sport === 'volleyball' && digits(t.comp)) return ORIGIN + '/AC/B91/C' + t.comp + '/D19/E' + t.event_id + '/F19/';
   return ORIGIN + '/AC/B1/C1/D8/E' + t.event_id + '/F3/I' + (phase === 'asian' ? '3' : '1') + '/';
 }
-export function listRoute(id, period) {
+// Ten istý zoznam pre iný trh = iný kód G v adrese (naživo 11. 11. 2026): jedna stránka dá celý trh pre všetky jej zápasy.
+export const LIST_G = {h2h: '40', totals: '981', btts: '10150', dc: '10114'};
+const G_MARKET = Object.fromEntries(Object.entries(LIST_G).map(([k, v]) => [v, k]));
+export const LIST_MARKETS = Object.keys(LIST_G);
+export function listRoute(id, period, market = 'h2h') {
+  const g = LIST_G[market] || '40';
   if (id[0] === 'T') return ORIGIN + '/AC/B13/C1/D1002/E' + id.slice(1) + '/F1/G83/';
-  if (id[0] === 'E') return ORIGIN + '/AC/B1/C1/D1002/E' + id.slice(1) + '/G40/';
-  return ORIGIN + '/AC/B1/C1/D1002/G40/J' + id.slice(1) + '/Q1/F^' + period + '/';
+  if (id[0] === 'E') return ORIGIN + '/AC/B1/C1/D1002/E' + id.slice(1) + '/G' + g + '/';
+  return ORIGIN + '/AC/B1/C1/D1002/G' + g + '/J' + id.slice(1) + '/Q1/F^' + period + '/';
 }
-export function listKey(url) {
+export function listKey(url, wantMarket) {
   let u, h;
   try { u = new URL(url); h = decodeURIComponent(u.hash.slice(1)); } catch (_) { return null; }
   if (u.protocol !== 'https:' || !HOSTS.includes(u.hostname)) return null;
-  let m = /^\/AC\/B1\/C1\/D1002\/G40\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(h);
-  if (m) return 'J' + m[1];
+  let m = /^\/AC\/B1\/C1\/D1002\/G(\d{1,6})\/J(\d{1,4})\/(?:I\d{1,3}\/)?Q1\/F\^(\d{1,5})\/$/.exec(h);
+  if (m) return G_MARKET[m[1]] ? (wantMarket ? G_MARKET[m[1]] : 'J' + m[2]) : null;
   m = /^\/AC\/B13\/C1\/D1002\/E(\d{1,12})\/F1\/G83\/$/.exec(h);
-  if (m) return 'T' + m[1];
-  m = /^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G40\/$/.exec(h);
-  return m ? 'E' + m[1] : null;
+  if (m) return wantMarket ? 'h2h' : 'T' + m[1];
+  m = /^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G(\d{1,6})\/$/.exec(h);
+  return m && G_MARKET[m[2]] ? (wantMarket ? G_MARKET[m[2]] : 'E' + m[1]) : null;
 }
+export const listMarketOf = url => listKey(url, true);
 // Bet365 si za adresu dopĺňa vlastné časti (P…/H…); zakódované ^ berieme ako rovnaké.
 export function matchesRoute(actual, expected) {
   let a, e;
@@ -114,9 +120,16 @@ export class Planner {
     const n = this.now(), v = this.pendingVerify();
     if (v) { this.verifyTried.set(v.event_id, n); return this.take({kind: 'verify', target: v, phase: this.phase(v)}); }
     const lists = this.lists(), sec = this.listSec();
-    const dueList = lane === 'lists' ? lists.filter(id => !this.inflight.has(id) && n - (this.listVisited.get(id) || 0) >= sec)
-      .sort((a, b) => (this.listVisited.get(a) || 0) - (this.listVisited.get(b) || 0))[0] : null;
-    if (dueList) return this.take({kind: 'list', target: dueList});
+    // Zoznamy berú karty „lists“ a „detail3“. Každý futbalový zoznam aj pre ďalšie trhy (góly, obidva skórujú, dvojitá šanca);
+    // 1/X/2 má prednosť, potom najdlhšie nenavštívené.
+    if (lane === 'lists' || lane === 'detail3') {
+      const lk = (id, m) => m === 'h2h' ? id : id + '|' + m, extra = this.b().list_markets;
+      const markets = Array.isArray(extra) ? ['h2h', ...extra.filter(m => m !== 'h2h' && LIST_MARKETS.includes(m))] : LIST_MARKETS;
+      const due = lists.flatMap(id => (id[0] === 'T' ? ['h2h'] : markets).map(m => ({id, m, k: lk(id, m)})))
+        .filter(x => !this.inflight.has(x.k) && n - (this.listVisited.get(x.k) || 0) >= sec)
+        .sort((a, b) => ((a.m !== 'h2h') - (b.m !== 'h2h')) || (this.listVisited.get(a.k) || 0) - (this.listVisited.get(b.k) || 0))[0];
+      if (due) return this.take({kind: 'list', target: due.id, market: due.m});
+    }
     // Návštevy sú férové v rámci priority; každá štvrtá ide podľa času poslednej návštevy bez ohľadu na prioritu.
     const fair = this.count % 4 === 3;
     const due = this.details().filter(t => !this.inflight.has(t.event_id) && n - (this.visited.get(t.event_id) || 0) >= 90 && !this.skipDetail(t))
@@ -124,14 +137,14 @@ export class Planner {
         || (a.priority ?? 2) - (b.priority ?? 2) || a.start - b.start || a.event_id.localeCompare(b.event_id));
     return due.length ? this.take({kind: 'detail', target: due[0], phase: this.phase(due[0])}) : null;
   }
-  key(job) { return job.kind === 'list' ? job.target : job.target.event_id; }
+  key(job) { return job.kind === 'list' ? (job.market && job.market !== 'h2h' ? job.target + '|' + job.market : job.target) : job.target.event_id; }
   take(job) { this.inflight.add(this.key(job)); return job; }
   finish(job, status) {
     this.inflight.delete(this.key(job));
     if (status === 'preempted' || status === 'closed') { if (job.kind === 'verify') this.verifyTried.delete(job.target.event_id); return; }
     this.count++;
     // Zoznam, ktorý Bet365 neukázal (skončený turnaj, prázdna oblasť), skúsiť znova až o 10 min – nie každé kolo.
-    if (job.kind === 'list') this.listVisited.set(job.target, this.now() + (status === 'skip' || status === 'fail' ? Math.max(0, 600 - this.listSec()) : 0)); else this.visited.set(job.target.event_id, this.now());
+    if (job.kind === 'list') this.listVisited.set(this.key(job), this.now() + (status === 'skip' || status === 'fail' ? Math.max(0, 600 - this.listSec()) : 0)); else this.visited.set(job.target.event_id, this.now());
     for (const m of [this.visited, this.verifyTried, this.gone, this.noAsian]) while (m.size > 3000) m.delete(m.keys().next().value);
   }
 }
@@ -140,7 +153,7 @@ export class Planner {
 // Vráti {status: 'done'|'skip'|'fail'|'blocked'|'preempted'|'closed', reason?, rows?}.
 export async function visit(job, d) {
   const isList = job.kind === 'list';
-  const url = isList ? listRoute(job.target, d.period) : detailRoute(job.target, 'main');
+  const url = isList ? listRoute(job.target, d.period, job.market) : detailRoute(job.target, 'main');
   try { await d.tab.navigate(url); }
   catch (e) { return {status: d.tab.closed ? 'closed' : 'fail', reason: 'stránka sa neotvorila'}; }
   const entered = d.now();
@@ -193,7 +206,7 @@ async function visitLoop(job, d, url, isList, entered) {
       continue;       // počas načítavania stránky čítanie občas zlyhá
     }
     if (r.blocked) return {status: 'blocked'};
-    const onRoute = isList ? listKey(r.href) === job.target : (matchesRoute(r.href, url) || (tabAt > 0 && sameEvent(r.href, id)));
+    const onRoute = isList ? listKey(r.href) === job.target && listMarketOf(r.href) === (job.market || 'h2h') : (matchesRoute(r.href, url) || (tabAt > 0 && sameEvent(r.href, id)));
     if (!onRoute) {      // stránka (ešte) nie je na našej adrese – nič z nej nečítať
       if (age >= 10) {      // do správy aj skutočná adresa (len časť za #), aby sa dalo zistiť, v čom sa líši od očakávanej
         let seen = ''; try { seen = decodeURIComponent(new URL(r.href).hash).slice(0, 80); } catch (_) {}
@@ -205,7 +218,7 @@ async function visitLoop(job, d, url, isList, entered) {
     prev = r.prev || []; lastHref = r.href;
     if (r.expandAt && !expanded && d.tab.click) { expanded = true; try { await d.tab.click(r.expandAt[0], r.expandAt[1]); } catch (_) {} }
     if (isList) {
-      const n = r.list && r.list.list === job.target ? r.list.rows.length : 0;
+      const n = r.list && r.list.list === job.target && (r.list.market || 'h2h') === (job.market || 'h2h') ? r.list.rows.length : 0;
       if (n > 0) {
         lastList = r.list;
         if (n !== rows) { rows = n; rowsAt = now; }
@@ -284,7 +297,7 @@ export async function runLane(d) {
       else if (res.status === 'done') { P.found(P.gone, id); if (res.noAsian) P.miss(P.noAsian, id); else if (res.t && res.t.ah != null) P.found(P.noAsian, id); }
     }
     d.planner.finish(job, res.status);
-    try { d.log && d.log({lane: d.name, kind: job.kind, id: job.kind === 'list' ? job.target : job.target.event_id, sport: job.target.sport,
+    try { d.log && d.log({lane: d.name, kind: job.kind, id: job.kind === 'list' ? job.target : job.target.event_id, market: job.market, sport: job.target.sport,
       home: job.target.home, start: job.target.start, phase: cur.phase, ...res}); } catch (_) {}
     if (res.status === 'blocked') { d.stopAll('Stránka žiada overenie alebo blokuje prístup; skontroluj okno Bet365'); return 'blocked'; }
     if (res.status === 'closed') return 'closed';

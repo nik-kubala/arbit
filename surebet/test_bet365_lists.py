@@ -41,7 +41,7 @@ class ListTests(unittest.TestCase):
         self.assertEqual(bc.list_parts(J17), ('J17', '2002'))
         self.assertEqual(bc.list_id(J17.replace('%5E', '^').replace('J17/', 'J17/I1/')), 'J17')
         self.assertEqual(bc.list_parts(LIGA), ('E114288831', ''))
-        for bad in (J17.replace('365365104.com', 'evil.test'), J17.replace('https', 'http'), J17.replace('G40', 'G981'),
+        for bad in (J17.replace('365365104.com', 'evil.test'), J17.replace('https', 'http'), J17.replace('G40', 'G999'),
                     DETAIL['url'], None, 'x'):
             self.assertIsNone(bc.list_id(bad), bad)
         # číslo ligy v adrese zoznamu sa nesmie pomýliť s ID zápasu (automat by išiel na nezmyselný detail)
@@ -49,6 +49,39 @@ class ListTests(unittest.TestCase):
         self.assertEqual(bc.route_id(DETAIL['url']), DETAIL['data']['event_id'])
         self.assertEqual(ext.book_of(J17), 'bet365')
         self.assertEqual(bc.list_fragment('J17', '2002'), '/AC/B1/C1/D1002/G40/J17/Q1/F^2002/')
+
+    def test_other_markets_from_same_list(self):
+        # 11. 11. 2026: kód G v adrese = trh (981 góly, 10150 obidva skórujú, 10114 dvojitá šanca)
+        G = lambda g: J17.replace('G40', 'G' + g)
+        self.assertEqual(bc.list_parts(G('981'), True), ('J17', '2002', 'totals'))
+        self.assertEqual((bc.list_market(J17), bc.list_market(G('10150')), bc.list_market(LIGA.replace('G40', 'G10114'))), ('h2h', 'btts', 'dc'))
+        self.assertEqual(bc.list_fragment('J17', '2002', 'dc'), '/AC/B1/C1/D1002/G10114/J17/Q1/F^2002/')
+        mrow = lambda key, out: dict(row(), key=key, outcomes=out)
+        tot = dict(data([mrow('totals_2.5', dict(over=1.5, under=2.5)), mrow('totals_2.25', dict(over=1.5, under=2.5)),
+                         mrow('btts', dict(yes=1.5, no=2.5)), dict(row(), key='totals_2.5')]), market='totals')
+        out = bc.validate_list(tot, G('981'), TUE)
+        self.assertEqual([(r['key'], r['outcomes']) for r in out['rows']], [('totals_2.5', dict(over=1.5, under=2.5))])
+        self.assertIsNone(bc.validate_list(tot, J17, TUE), 'trh v dátach musí sedieť s adresou')
+        self.assertIsNone(bc.validate_list(data([row()]), G('981'), TUE))
+        dc = dict(data([mrow('dc', {'1X': 1.9, 'X2': 1.25, '12': 1.22})]), market='dc')
+        self.assertEqual(bc.validate_list(dc, G('10114'), TUE)['rows'][0]['outcomes'], {'1X': 1.9, 'X2': 1.25, '12': 1.22})
+        now = time.time()
+        start = datetime.fromtimestamp(now, TZ).replace(second=0, microsecond=0) + timedelta(days=1)
+        months = ('jan', 'feb', 'mar', 'apr', 'máj', 'jún', 'júl', 'aug', 'sep', 'okt', 'nov', 'dec')
+        lab = dict(label=f'{start:%H:%M}', date=f'Xx {start.day} {months[start.month - 1]}', seen=now - 2)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ext, 'ROOT', Path(tmp)), patch.dict(ext._PARSED, clear=True), \
+                patch.dict(ext._LATEST_CAPTURE, clear=True):
+            self.assertTrue(ext.save_capture(dict(url=J17, captured_at=now - 2, data=data([row(**lab)]))))
+            self.assertTrue(ext.save_capture(dict(url=G('981'), captured_at=now - 2, data=dict(
+                data([dict(row(**lab), key='totals_2.5', outcomes=dict(over=1.5, under=2.5))]), market='totals'))))
+            self.assertTrue(ext.save_capture(dict(url=G('10114'), captured_at=now - 2, data=dict(
+                data([dict(row(**lab), key='dc', outcomes={'1X': 1.9, 'X2': 1.25, '12': 1.22})]), market='dc'))))
+            self.assertEqual(len(list((Path(tmp) / 'bet365').glob('*.json'))), 3, 'každý trh zoznamu má vlastný súbor')
+            events = bc.list_events(now)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(set(events[0].markets), {'h2h', 'totals_2.5', 'dc'})
+            self.assertEqual(events[0].markets['dc']['X2'][0].price, 1.25)
+            self.assertIn('/G10114/', events[0].markets['dc']['X2'][0].link)
 
     def test_validate_keeps_only_whitelisted_rows(self):
         rows = [row(), row(home='A', away='A'), row(label="67'"), row(prices=(1, 2, 3)), row(prices=(2, float('nan'), 3)),

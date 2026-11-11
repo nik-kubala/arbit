@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
-import {Planner, visit, runLane, readExpression, detailRoute, listRoute, listKey, matchesRoute, freshPlan, safeTarget} from './core.mjs';
+import {Planner, visit, runLane, readExpression, detailRoute, listRoute, listKey, listMarketOf, matchesRoute, freshPlan, safeTarget} from './core.mjs';
 
 // --- adresy: len z čísel
 const T = {event_id: '123', start: 5000, markets: ['h2h'], home: 'A', away: 'B'};
@@ -22,7 +22,7 @@ assert.ok(!freshPlan({at: 900, bet365: {enabled: true, version: 2}}, 1000));
 
 // --- plánovač
 let t = 1000;
-const plan = {at: 1000, bet365: {enabled: true, version: 2, lists: ['J99', 'T5', 'x'], list_sec: 60,
+const plan = {at: 1000, bet365: {enabled: true, version: 2, lists: ['J99', 'T5', 'x'], list_sec: 60, list_markets: [],
   targets: [{...T, event_id: '1', priority: 1}, {...T, event_id: '2', priority: 2}],
   verify: [{...T, event_id: '9', verify_at: 995}]}};
 let pl = new Planner(() => plan, () => t);
@@ -41,6 +41,24 @@ pl = new Planner(() => plan, () => t);
 const first = pl.next('fast'); pl.finish(first, 'preempted');
 assert.equal(pl.next('fast').target.event_id, '9', 'overenie prerušené zatvorením karty sa skúsi znova');
 plan.bet365.verify = [];
+
+// zoznamy aj pre ďalšie trhy (kód G v adrese): najprv 1/X/2 všetkých zoznamov, potom góly / obidva skórujú / dvojitá šanca; tenis len víťaz
+{
+  const p3 = {at: 1000, bet365: {enabled: true, version: 2, lists: ['J5', 'T7'], list_sec: 60, targets: []}};
+  const q = new Planner(() => p3, () => 1000), got = [];
+  for (let x; (x = q.next('lists'));) got.push(x.target + ':' + x.market);
+  assert.deepEqual(got, ['J5:h2h', 'T7:h2h', 'J5:totals', 'J5:btts', 'J5:dc']);
+  assert.equal(new Planner(() => p3, () => 1000).next('detail3').target, 'J5', 'tretia karta pomáha so zoznamami');
+  assert.equal(new Planner(() => p3, () => 1000).next('fast'), null);
+  assert.ok(listRoute('J5', 2002, 'totals').endsWith('/G981/J5/Q1/F^2002/')); assert.ok(listRoute('E9', 2002, 'dc').endsWith('/E9/G10114/'));
+  assert.equal(listKey(listRoute('J5', 2002, 'btts')), 'J5'); assert.equal(listMarketOf(listRoute('J5', 2002, 'btts')), 'btts');
+  assert.equal(listKey('https://www.365365104.com/#/AC/B1/C1/D1002/G999/J5/Q1/F^2002/'), null);
+  // stránka ukazuje iný trh, než chceme -> nič sa neodošle
+  const dd = deps(fakeTab((n, url) => ({href: listRoute('J5', 2002), visible: true, list: {list: 'J5', rows: [{home: 'A', away: 'B'}]}, prev: []})));
+  assert.equal((await visit({kind: 'list', target: 'J5', market: 'totals'}, dd)).status, 'fail'); assert.equal(dd.sent.length, 0);
+  const ok = deps(fakeTab((n, url) => ({href: url, visible: true, list: {list: 'J5', market: 'totals', rows: [{home: 'A', away: 'B', key: 'totals_2.5'}]}, prev: []})));
+  assert.equal((await visit({kind: 'list', target: 'J5', market: 'totals'}, ok)).status, 'done'); assert.ok(ok.sent[0].url.includes('/G981/'));
+}
 
 // --- návšteva stránky s atrapou karty
 function fakeTab(script) {       // script(n, expr) -> objekt odpovede stránky alebo výnimka
