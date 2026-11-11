@@ -57,12 +57,19 @@ class Bet365ChromeTests(unittest.TestCase):
         self.assertEqual(e.markets['h2h']['away'][0].price,9)
 
     def test_older_or_expired_dom_is_not_used(self):
-        for delta in (121,1000):
-            e=apply(event(),now=NOW+delta)
-            self.assertEqual(e.markets['h2h']['home'][0].price,9)
-        c=cap()
-        for row in c['data']['markets']:row['observed_at']=NOW-250
-        self.assertEqual(apply(event(),c).markets['h2h']['home'][0].price,9)
+        from . import config
+        with patch.object(config,'BET365_CHROME_MAX_AGE_SEC',120):
+            for delta in (121,1000):
+                e=apply(event(),now=NOW+delta)
+                self.assertEqual(e.markets['h2h']['home'][0].price,9)
+            c=cap()
+            for row in c['data']['markets']:row['observed_at']=NOW-250
+            self.assertEqual(apply(event(),c).markets['h2h']['home'][0].price,9)
+
+    def test_chrome_price_valid_for_configured_age(self):
+        # 11. 11. 2026: predvolene 300 s (kolo automatu ~5 min); staršie sa nepoužije.
+        self.assertEqual(apply(event(1000),now=NOW+250).markets['h2h']['home'][0].price,1.45)
+        self.assertEqual(apply(event(1000),now=NOW+301).markets['h2h']['home'][0].price,9)
 
     def test_wrong_id_name_date_sport_live_are_rejected(self):
         for mutate in ('id','name','date','sport','live'):

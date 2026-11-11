@@ -412,4 +412,6 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   prijme btts/dnb/dc a až 60 trhov; `BET365_CHROME_EXTRA_MARKETS=1` – trh, ktorý PS nemá, sa doplní z Chrome pri zápase nájdenom podľa
   ID z PS (návrat 0). Automat používa vlastnú kópiu čítačky `bet365-automat/bet365-dom.js` (rozšírenie na Macu nezmenené).
   Diagnostika: `visits.log` (každá návšteva: čas, výsledok), `shots/` (obrázok nedostupnej stránky, max 12). Samoobnova pri zmene súborov.
+  `BET365_CHROME_MAX_AGE_SEC=300` (bolo pevných 120 s): cena z Chrome platí pri hľadaní 5 min – kolo automatu cez ~215 zápasov trvá ~5 min,
+  pri 120 s bolo naraz čerstvých len ~32 zápasov. Nedostupný zoznam (skončený turnaj) sa skúša až o 10 min.
   Meranie 00:55: 84 stránok / 151 s, 1 vynechaná (predtým 96 / 6 min, 55 vynechaných).

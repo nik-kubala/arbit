@@ -82,7 +82,7 @@ def stamp(value, now):
     return value if math.isfinite(value) and 0 < value <= now + 2 else 0
 
 
-def validate(data, url, now):
+def validate(data, url, now, max_age=120):
     """Whitelist payloadu; surové HTML, cookies ani ľubovoľné polia sa neukladajú."""
     tennis = tennis_route(url)                 # detail so stávkou na víťaza (tenis, volejbal): len h2h, 2 výsledky
     event_id = tennis[1] if tennis else route_id(url)
@@ -122,7 +122,7 @@ def validate(data, url, now):
             if not m or totals_key(m.group(1)) != key:
                 continue
         ts, prices = stamp(row.get("observed_at"), now), row.get("outcomes")
-        if not ts or now - ts > 120 or not isinstance(prices, dict) or set(prices) != needed:
+        if not ts or now - ts > max_age or not isinstance(prices, dict) or set(prices) != needed:
             continue
         if any(not isinstance(p, (int, float)) or isinstance(p, bool) or not math.isfinite(p) or p <= 1
                for p in prices.values()):
@@ -379,12 +379,14 @@ def apply(events, now=None):
     standalone = config.BET365_CHROME_STANDALONE
     # Záznamy z alternatívnych URL spojiť podľa presného ID, najnovšia snímka má prednosť.
     captures = {}
-    for cap in ext._load("bet365", 120):
+    # 11. 11. 2026: ako dlho platí cena prečítaná v Chrome (kolo automatu cez ~200 zápasov trvá ~5 min; PulseScore máva 15+ min).
+    max_age = max(120, config.BET365_CHROME_MAX_AGE_SEC)
+    for cap in ext._load("bet365", max_age):
         if not isinstance(cap, dict):
             continue
-        data = validate(cap.get("data"), cap.get("url"), now)
+        data = validate(cap.get("data"), cap.get("url"), now, max_age)
         ts = stamp(cap.get("ts"), now)
-        if data and data["sport"] == "soccer" and ts and now - ts <= 120:
+        if data and data["sport"] == "soccer" and ts and now - ts <= max_age:
             # Hlavné a ázijské trhy sú dve samostatné stránky. Nová prázdna
             # snímka ruší starú v tej istej sekcii, nie platný druhý typ trhu.
             section = 'asian' if '/I3/' in urlsplit(cap['url']).fragment else 'main'
