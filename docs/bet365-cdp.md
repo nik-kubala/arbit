@@ -47,6 +47,18 @@ servera a token, spustí samostatné okno Chrome a v ňom program pracuje. Potre
    Ak Windows ukáže „Windows ochránil váš počítač“: Ďalšie informácie -> Spustiť aj tak.
 V novom profile sa treba na Bet365 prihlásiť (bez prihlásenia časť stránok „nie je k dispozícii“).
 
+### Windows – zistenia naživo 11. 11. 2026
+- **Prekryté okná = pomalé stránky.** Chrome dáva oknám, ktoré sú prekryté iným oknom, prioritu procesora „Idle“. Stránka sa
+  potom kreslila 11–43 s (server odpovedal do 0,2 s), návštevy padali na čas („stránka neodpovedá“, „detail sa nenačítal
+  do 20 s“) a vyzeralo to ako blokácia. `bet365-automat.ps1` preto spúšťa Chrome s prepínačmi
+  `--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling
+  --disable-features=CalculateNativeWinOcclusion` (rovnaké používa štandardne puppeteer). Meranie: medián návštevy 11,6 s -> 6,4 s,
+  ~49 -> ~95 návštev za 3 min. Prepínače platia až pre nanovo spustený Chrome. Kontrola: priorita procesov `chrome.exe --type=renderer`
+  má byť „Normal“.
+- **Alternatívny ázijský handicap sa automatu neotvoril** (server čiary pošle, stránka ich po kliknutí automatu nevykreslí;
+  človeku sa trh otvorí). Neobchádzať. V `config.json` sa dá klik vypnúť: `"alt_ah": false` – číta sa len hlavná čiara (ak končí na .5)
+  a záložka sa čaká 3 s namiesto 6 s.
+
 ## Testy
 `node tools/bet365-cdp/test.mjs` (logika, bez Chrome) a `node tools/bet365-cdp/test-e2e.mjs` (celý program proti
 skutočnému Chrome a atrape stránky; preskočí sa, ak Chrome nie je nainštalovaný).

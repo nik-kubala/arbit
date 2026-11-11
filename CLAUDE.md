@@ -426,3 +426,16 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `list_events` spája trhy jedného zápasu, `prefer_lists` pre všetky trhy. Automat 4 karty (`tabs` v config.json, 2–4): fast = overenia + detaily,
   lists = zoznamy, detail3 = zoznamy + detaily, detail4 = detaily. Jazyk obsahu stránky sa medzi načítaniami mení (SK/EN) – čítačka pozná oba.
   Používateľ 11. 11. 01:41: „takýto scraper chcem aj na Niké“ – zatiaľ nezačaté (Niké zbiera rozšírenie z ich dát; zistiť, čo chýba).
+
+- **11. 11. 2026 ~13:00: samostatný automat presunutý na Windows PC (`C:\Users\miros\surebet\bet365-automat`), vetva `claude/gracious-brown-9hnoyv`.**
+  (1) Zoznamy J sa od rána nenačítali ani raz („zoznam sa nenačítal“): Bet365 zmenil na stránke zoznamu triedy (tím `.ycl-4e3329`,
+  čas `.ycl-0eff40`, cena `.rgl-f8e95e`) aj rozloženie (nadpis ligy -> riadok dňa „Str 11 nov“ + 1 X 2 -> zápasy). `bet365-dom.js`
+  (záložná vetva `readList`) pozná staré aj nové triedy, ligu berie z nadpisu nad dňom, riadok nepohltí hlavičku skupiny s jediným zápasom.
+  Overené naživo: J1 7/7 1X2 aj góly, J12 11/11. Zoznam NIE JE orezaný obrazovkou – chýbajúce zápasy sú zbalené ligy (nerozbaľovať).
+  Góly / obidva skórujú / dvojitá šanca Bet365 pri mnohých zoznamoch neponúka („Tento obsah sa nedá zobraziť“).
+  (2) Windows: prekryté okná Chrome mali prioritu „Idle“ -> stránky 11–43 s, všetky karty naraz padali na čas (vyzeralo to ako blokácia,
+  nebola). Prepínače v `bet365-automat.ps1`, podrobnosti `docs/bet365-cdp.md`. Po reštarte Chrome medián 6,4 s (bolo 11,6 s).
+  (3) Ázijský handicap: hlavná čiara býva celá/štvrťová (nečíta sa), alternatívny trh sa po kliknutí automatu nevykreslí (klik skriptom
+  aj myšou, opakovane, bez emulácie veľkosti – nič; človeku sa otvorí; odpoveď `matchbettingcontentapi/partial` čiary obsahuje).
+  Používateľ aj pravidlá: neobchádzať, dáta zo sieťovej odpovede nebrať. Na PC `"alt_ah": false` v config.json. AH tak vychádza len ~15–20 %.
+  (4) Reštart Chrome automatu odhlási Bet365 (prihlásenie robí len používateľ; skript s heslom odmietnutý).

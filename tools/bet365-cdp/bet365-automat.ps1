@@ -58,7 +58,11 @@ if (-not (Port-Up)) {
   New-Item -ItemType Directory -Force -Path $ProfDir | Out-Null
   # Ladiaci port počúva len na tomto počítači (127.0.0.1). Bežný Chrome s tvojím profilom ostáva nedotknutý.
   Start-Process -FilePath $chrome -ArgumentList @("--remote-debugging-port=$Port", "--user-data-dir=`"$ProfDir`"",
-    '--no-first-run', '--no-default-browser-check', '--window-size=1100,900', 'https://www.365365104.com/')
+    '--no-first-run', '--no-default-browser-check', '--window-size=1100,900',
+    # 11. 11. 2026 (Windows, namerané): prekryté okná dostali od Chrome prioritu procesora „Idle“ a stránka sa kreslila
+    # 11–43 s namiesto 6 s. Tieto prepínače (rovnaké, aké štandardne používa puppeteer) spomaľovanie okien na pozadí vypnú.
+    '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
+    '--disable-features=CalculateNativeWinOcclusion', 'https://www.365365104.com/')
   for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Seconds 1; if (Port-Up) { break } }
   if (-not (Port-Up)) { Write-Host 'Chrome zatiaľ neodpovedá na ladiacom porte – program to bude skúšať sám každých 5 s.' }
 }
