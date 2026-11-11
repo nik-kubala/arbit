@@ -22,7 +22,7 @@ function loadConfig() {
   if (!/^https?:\/\/[^\s]+$/.test(server) || !token) throw new Error('Chýba adresa servera alebo token (config.json). Spusti bet365-automat.command.');
   const port = Number(process.env.SUREBET_CDP_PORT || c.port) || 9222;
   return {server, token, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
-    tabs: Math.min(4, Math.max(2, Number(c.tabs) || 3))};      // počet kariet: 2–4 (viac = vyššie riziko obmedzenia zo strany Bet365)
+    tabs: Math.min(4, Math.max(2, Number(c.tabs) || 4))};      // počet kariet: 2–4 (viac = vyššie riziko obmedzenia zo strany Bet365)
 }
 // Čítačka stránky je spoločná s rozšírením – jeden súbor, aby sa oprava prejavila na oboch miestach.
 const DOM_PATHS = [path.join(HERE, 'bet365-dom.js'), path.join(HERE, '..', 'chrome-rozsirenie', 'bet365-dom.js'),
@@ -128,7 +128,7 @@ async function session(planner) {
   const names = ['fast', 'lists', 'detail3', 'detail4'].slice(0, cfg.tabs), tabs = {};
   for (const n of names) tabs[n] = await ownTab(n);
   stats.connected = true; stats.lanes = {};
-  say('Pripojené na Chrome. Kariet: ' + names.length + ' (1: overenia tipov a detaily, 2: zoznamy, ďalšie: detaily zápasov).');
+  say('Pripojené na Chrome. Kariet: ' + names.length + ' (1: overenia tipov a detaily, 2: zoznamy, 3: zoznamy + detaily, 4: detaily).');
   let stop = false;
   const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap,
     stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});

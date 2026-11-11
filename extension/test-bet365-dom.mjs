@@ -165,7 +165,12 @@ console.log('OK Bet365 tik pozadia: zachytenie funguje aj pri pozastavenom inter
   assert.equal(listId('https://www.365365104.com/#/AC/B1/C1/D1002/E114288831/G40/'),'E114288831');
   assert.equal(listId(sample.url),null,'detail zápasu nie je zoznam');
   assert.equal(listId('https://evil.test/#/AC/B1/C1/D1002/G40/J17/Q1/F%5E2002/'),null);
-  assert.equal(listId('https://www.365365104.com/#/AC/B1/C1/D1002/G981/J17/Q1/F%5E2002/'),null,'iný trh ako 1/X/2 sa nečíta');
+  // 11. 11. 2026: ten istý zoznam pre iný trh (kód G): góly 981, obidva skórujú 10150, dvojitá šanca 10114; neznámy kód sa nečíta
+  const {listMarket}=sandbox.module.exports;
+  assert.equal(listId('https://www.365365104.com/#/AC/B1/C1/D1002/G981/J17/Q1/F%5E2002/'),'J17');
+  assert.equal(listMarket('https://www.365365104.com/#/AC/B1/C1/D1002/G981/J17/Q1/F%5E2002/'),'totals');
+  assert.equal(listMarket(J),'h2h');assert.equal(listMarket('https://www.365365104.com/#/AC/B1/C1/D1002/E114288831/G10114/'),'dc');
+  assert.equal(listId('https://www.365365104.com/#/AC/B1/C1/D1002/G999/J17/Q1/F%5E2002/'),null,'neznámy trh sa nečíta');
   const el=(one={},many={},txt='')=>({textContent:txt,querySelector:s=>one[s]||null,querySelectorAll:s=>many[s]||[]});
   const tx=s=>el({}, {}, s);
   const cell=(p,off=false)=>el(off?{'[aria-disabled="true"], [disabled]':tx(''),'.rgl-4a5de5':tx(p)}:{'.rgl-4a5de5':tx(p)});
