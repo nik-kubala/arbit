@@ -48,6 +48,7 @@ function domSrc() {
 
 const cfg = loadConfig();
 let plan = {at: 0};
+const altStat = {fails: 0};      // spoločná pamäť všetkých kariet: darí sa otvárať alternatívne čiary ázijského handicapu?
 const stats = {done: 0, skipped: 0, verifies: 0, lists_done: 0, last_page_at: 0, lastSkip: '', lanes: {}, stop: '', connected: false};
 const up = {queue: [], busy: false, last: 0, errors: 0, error: ''};
 
@@ -151,7 +152,7 @@ async function session(planner) {
   stats.connected = true; stats.lanes = {};
   say('Pripojené na Chrome. Kariet: ' + names.length + ' (1: overenia tipov a detaily, 2: zoznamy, 3: zoznamy + detaily, 4: detaily).');
   let stop = false;
-  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap, altAh: cfg.altAh,
+  const lane = name => runLane({name, planner, plan: () => plan, tab: tabs[name], domSrc, now, sleep, upload, stats, log, shot, dump, dumpWrite, dumpDone, paused, minGap: cfg.minGap, altAh: cfg.altAh, altStat,
     gcEvery: cfg.gcEvery, recycleSec: cfg.recycleMin * 60, recycle: async () => { const nt = await recycleTab(name, tabs[name]); tabs[name] = nt; return nt; },
     stopped: () => stop || !!stats.stop, stopAll: reason => { stats.stop = reason; }});
   const results = await Promise.all(names.map(n => lane(n).catch(() => 'closed').finally(() => { stop = true; })));

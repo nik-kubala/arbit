@@ -252,6 +252,12 @@ async function visitLoop(job, d, url, isList, entered) {
   let prev = [], last = '', asked = false, askedAt = 0, matchedAt = 0, readyAt = 0, rows = -1, rowsAt = 0, lastList = null, lastHref = url;
   let stage = 'main', tabAt = 0, tabTry = 0, ahAt = 0, expanded = false, cellsAt = 0;
   const fin = extra => ({status: 'done', t, ...extra});
+  // Alternatívne čiary AH sa na Bet365 otvoria len niekedy (11. 11. 2026 naživo: 2 min áno na všetkých kartách, potom dlho nie,
+  // bez zmeny u nás). `altStat` je spoločný pre všetky karty: po 8 neúspechoch za sebou sa Enter skúša len pri každej 15. návšteve
+  // (bez čakania navyše); prvý úspech (2+ čiary) ho hneď zapne naplno.
+  const S = d.altStat;
+  const altOn = d.altAh !== false && (!S || S.fails < 8 || (S.probe = (S.probe || 0) + 1) % 15 === 0);
+  const altDone = n => { if (S && asked) { if (n >= 2) S.fails = 0; else S.fails++; } };
   for (;;) {
     await d.sleep(stage === 'asian' ? 250 : 500);
     const now = d.now(), age = now - entered;
@@ -259,7 +265,7 @@ async function visitLoop(job, d, url, isList, entered) {
     // 11. 11. 2026 (Windows, naživo): po kliknutí automatu na nadpis „Alternatívne stávky - Ázijský hendikep“ Bet365 trh
     // nevykreslil (0 cien; skúšané: klik skriptom aj myšou, 3 kliky, šípka, karta bez zmenenej veľkosti), človeku sa otvoril.
     // Neobchádzame to: `alt_ah: false` v config.json klik vypne (žiadne zbytočné požiadavky) a číta sa len hlavná čiara.
-    const altAh = d.altAh !== false;
+    const altAh = altOn;
     const clickAsian = altAh && stage === 'asian' && !asked;
     let r;
     try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, clickAsian, keyAsian: clickAsian && !!d.tab.key, diag: stage === 'main' && wantAsian, heads: stage === 'asian',
@@ -281,7 +287,7 @@ async function visitLoop(job, d, url, isList, entered) {
     if (t.route == null) t.route = +age.toFixed(2);
     prev = r.prev || []; lastHref = r.href;
     if (r.expandAt && !expanded && d.tab.click) { expanded = true; try { await d.tab.click(r.expandAt[0], r.expandAt[1]); } catch (_) {} }
-    if (stage === 'asian' && (r.unavailable || (r.nocontent && now - tabAt >= 1) || now - tabAt >= (altAh ? 6 : 3))) return fin({noAsian: !ahAt, href: r.href, nocontent: r.nocontent, heads: r.heads, keys: ((r.data || {}).markets || []).map(m => m.key), un: r.unavailable});
+    if (stage === 'asian' && (r.unavailable || (r.nocontent && now - tabAt >= 1) || now - tabAt >= (altAh ? 6 : 3))) { altDone(0); return fin({noAsian: !ahAt, href: r.href, nocontent: r.nocontent, heads: r.heads, keys: ((r.data || {}).markets || []).map(m => m.key), un: r.unavailable}); }
     if (r.unavailable && age >= 2.5) {      // Bet365 zápas neponúka -> server tip s týmto zápasom nepošle
       await d.upload({url: lastHref, captured_at: now, data: {schema: 'bet365-unavailable-v1', event_id: id}});
       return {status: 'skip', gone: true, reason: 'stránka zápasu nie je k dispozícii', t};
@@ -307,7 +313,7 @@ async function visitLoop(job, d, url, isList, entered) {
           else if (now - cellsAt >= 0.6) return fin({noAsian: true, early: true, href: r.href, heads: r.heads, keys: mk.map(m => m.key)});
         }
         // 1 s od prvej čiary; po Enter-i na alternatívne čiary ešte aspoň 1,5 s na ich načítanie (inak by odišla len hlavná čiara)
-        if (ahAt && now - ahAt >= 1 && (!askedAt || now - askedAt >= 1.5)) return fin({n: mk.length, ah: mk.filter(m => m.key.startsWith('ah_')).length});
+        if (ahAt && now - ahAt >= 1 && (!askedAt || now - askedAt >= 1.5)) { const nah = mk.filter(m => m.key.startsWith('ah_')).length; altDone(nah); return fin({n: mk.length, ah: nah}); }
         // Záložka sa neprepla (kliknutý bol neaktívny prvok): skúsiť ďalšieho kandidáta, najviac 3.
         if (!ahAt && matchesRoute(r.href, url) && now - tabAt >= 1.2 && tabTry < 3) {
           let c = 'none'; try { c = await d.tab.evaluate(asianTabExpression(++tabTry)); } catch (_) {}
@@ -364,7 +370,7 @@ export async function runLane(d) {
     lastNav = d.now();
     try {
       res = await visit(cur, {tab: d.tab, domSrc: d.domSrc(), now: d.now, sleep: d.sleep, upload: d.upload, period: d.planner.period(),
-        preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t), altAh: d.altAh});
+        preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t), altAh: d.altAh, altStat: d.altStat});
     } catch (e) { res = {status: d.tab.closed ? 'closed' : 'fail', reason: 'chyba karty'}; }
     if (job.kind !== 'list') {
       const P = d.planner, id = job.target.event_id;

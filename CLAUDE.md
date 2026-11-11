@@ -460,3 +460,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   jeden Enter (`Tab.key`). Naživo: AH prečítaný pri 31 zo 68 zápasov (46 %, predtým 16 %), väčšinou 4 čiary (.5). Zvyšok: Bet365 záložku
   neponúka („Tento obsah sa nedá zobraziť“) alebo zápas alternatívne čiary nemá. `alt_ah` je na PC znova zapnuté (predvolené).
   Keď alternatívny trh na záložke nie je a hlavná čiara nekončí na .5, návšteva skončí 0,6 s po vykreslení (nie po 6 s).
+- **11. 11. 2026 ~15:30: alternatívny AH je NESTÁLY – automat sa prispôsobuje (`altStat`).** Enter na nadpise otvoril trh len 14:50:57–14:52:41
+  (21 z 23 návštev na všetkých kartách, 4 čiary), potom už nie – bez zmeny u nás; v zlom stave klik aj Enter dajú prázdnu kartičku
+  (13–15 prázdnych stĺpcov). Vylúčené: popredie okna, emulácia, spôsob vytvorenia karty, umelé udalosti klávesnice (nefungujú vôbec).
+  Príčina neznáma (stav na strane stránky Bet365). Po 8 neúspechoch za sebou sa Enter skúša len pri každej 15. návšteve, prvý úspech ho
+  zapne naplno. Zoznamy overené: 1/X/2 v zozname = živý kurz na stránke zápasu (8 z 8). Skúšobné karty cez `/json/new` sa otvárajú
+  v oknách automatu a rušia ho – na pokusy `newWindowTab(base, true)`.
