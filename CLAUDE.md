@@ -452,3 +452,15 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   **Vrátiť na 3 až keď používateľ povie.** Dôvod: PulseScore je od 06:45 na pláne BASIC (zadarmo, 500 požiadaviek/mesiac) – skončilo skúšobné
   obdobie; z PulseScore nechodí nič (Bet365, Tipsport, Chance, Betfair, Pinnacle, Stake). Používateľ: „ideme pracovať na našich scraperoch“.
   S novými skúšobnými účtami PulseScore nepomáhať (obchádzanie ich podmienok). Oprava `fix/pulsescore-pauza-nabeh` NEnasadená (príčinou bol plán, nie nábeh).
+
+- **11. 11. 2026 12:00: ZBERAČ NIKÉ v automate (`tools/bet365-cdp/nike.mjs`, automat cdp-1.1.0) – naživo na Macu funguje, `main` = 86da6da nasadené.**
+  Používateľ: „scraper na Niké taký ako na 365, pôjde na Windows počítač, ktorý beží 24/7“. Program otvorí kartu nike.sk a každú požiadavku
+  vykoná stránka (`fetch` cez `Runtime.evaluate` + awaitPromise) – tie isté adresy a to isté orezanie ako `inject.js`, odosiela na `/api/ingest`
+  v rovnakom tvare (server bez zmeny; stav pre panel `/__surebet_state` s tab=„automat“, blok `/__surebet_blocked`). Plánuje Node (žiadne brzdené
+  časovače karty). `config.json`: `sites` (["bet365","nike"], predvolene oboje; hlásenie „cdp“ sa posiela len pri bet365), `nike_rps` (5, strop 10),
+  `nike_round_sec` (10), `nike_hours` (32). Po 403/429: 30 min stop + strop ×0,75, uložené v `nike-state.json`. Viac kariet pri Niké NEpomáha
+  (sú to požiadavky na dáta, nie stránky) – rýchlosť = tempo a interval zoznamov. Meranie 11:57 (Mac, 5/s, 10 s): ~2,6 požiadavky/s, 749 zápasov,
+  0 chýb. Testy `node tools/bet365-cdp/test-nike.mjs`. Na Macu je skúšobne `sites: ["nike"]` (Bet365 automat tam stojí).
+  Server: `wanted.json` už nevyžaduje Tipsport/Bet365 pri zápase (stačia 2 stávkovky) – bez PulseScore by Niké/Fortuna/DOXX nesťahovali detaily.
+  Spúšťače otvárajú Bet365 ako úvodnú stránku len keď je v `sites`. Nápad na neskôr: Niké posiela zmeny kurzov cez WebSocket (rozšírenie rámce
+  už ukladá cez `save_ws`) – čítať zmeny hneď namiesto opakovaného pýtania.
