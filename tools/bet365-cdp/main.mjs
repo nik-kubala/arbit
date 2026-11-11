@@ -8,10 +8,11 @@ import {fileURLToPath} from 'node:url';
 import {listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
 import {Planner, runLane} from './core.mjs';
 import {NikeCollector, NIKE_HOME} from './nike.mjs';
+import {DoxxCollector, DOXX_HOME} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME} from './fortuna.mjs';
 import {TipsportCollector, TIPSPORT_HOME} from './tipsport.mjs';
 
-const VERSION = 'cdp-1.3.0';
+const VERSION = 'cdp-1.4.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const now = () => Date.now() / 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -171,10 +172,10 @@ async function nikeLoop() {
   }
 }
 
-// --- Fortuna: vlastná karta na ifortuna.sk, rovnaký postup ako pri Niké (fortuna.mjs).
-const fortuna = {collector: null, connected: false};
-async function fortunaLoop() {
-  const stateFile = path.join(HERE, 'fortuna-state.json');
+// --- Fortuna, DOXXbet: vlastná karta na stránke stávkovky, rovnaký postup ako pri Niké (fortuna.mjs, doxx.mjs).
+const fortuna = {collector: null, connected: false}, doxx = {collector: null, connected: false};
+async function siteLoop(box, key, label, home, Collector) {
+  const stateFile = path.join(HERE, key + '-state.json');
   const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw,
     load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
     save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
@@ -182,18 +183,18 @@ async function fortunaLoop() {
     let tab = null;
     try {
       await version(cfg.base);
-      tab = await ownTab('fortuna');
-      await tab.navigate(FORTUNA_HOME);
+      tab = await ownTab(key);
+      await tab.navigate(home);
       await sleep(8000);
-      const col = new FortunaCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
-      fortuna.collector = col; fortuna.connected = true;
-      say('Fortuna: karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, hlavné trhy každých ' + col.roundSec + ' s).');
+      const col = new Collector({...d, evalAsync: e => tab.evaluateAsync(e, 35000)});
+      box.collector = col; box.connected = true;
+      say(label + ': karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, zoznamy každých ' + col.roundSec + ' s).');
       const why = await col.run(() => tab.closed);
-      say(why === 'page' ? 'Fortuna: stránka neodpovedá – otváram ju znova.' : 'Fortuna: karta bola zatvorená – otvorím novú.');
+      say(label + (why === 'page' ? ': stránka neodpovedá – otváram ju znova.' : ': karta bola zatvorená – otvorím novú.'));
     } catch (e) {
-      if (fortuna.connected) say('Fortuna: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+      if (box.connected) say(label + ': spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
     }
-    fortuna.connected = false;
+    box.connected = false;
     try { tab && tab.s.close(); } catch (_) {}
     await sleep(5000);
   }
@@ -235,7 +236,7 @@ async function tipsportLoop() {
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs'].map(f => path.join(HERE, f));
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
 // Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
@@ -250,7 +251,8 @@ async function main() {
   say('Automat', VERSION, '· zbiera:', cfg.sites.join(', '), '· server', cfg.server, '· Chrome', cfg.base);
   if (cfg.sites.includes('nike')) nikeLoop();
   if (cfg.sites.includes('tipsport')) tipsportLoop();
-  if (cfg.sites.includes('fortuna')) fortunaLoop();
+  if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);
+  if (cfg.sites.includes('doxxbet')) siteLoop(doxx, 'doxxbet', 'DOXXbet', DOXX_HOME, DoxxCollector);
   setInterval(loadPlan, 1000); loadPlan();
   setInterval(flush, 250);
   if (b365) setInterval(() => heartbeat(planner), 9000);      // hlásenie „cdp“ uspí Bet365 automat v rozšírení – len keď Bet365 naozaj čítame
@@ -259,6 +261,9 @@ async function main() {
     const fc = fortuna.collector;
     if (fc) say(`Fortuna: požiadaviek ${fc.stat.ok} (zoznamy ${fc.stat.lists}, detaily ${fc.stat.details}) · zápasov ${fc.stat.events} · chyby ${fc.stat.fail + fc.stat.timeout}` +
       ` · tempo ${fc.rate.toFixed(1)}/s` + (fc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((fc.blockedUntil - now()) / 60) + ' min' : ''));
+    const dc = doxx.collector;
+    if (dc) say(`DOXXbet: požiadaviek ${dc.stat.ok} (zoznamy ${dc.stat.lists}, detaily ${dc.stat.details}) · zápasov ${dc.stat.events} · chyby ${dc.stat.fail + dc.stat.timeout}` +
+      ` · tempo ${dc.rate.toFixed(1)}/s` + (dc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((dc.blockedUntil - now()) / 60) + ' min' : ''));
     if (tc) say(`Tipsport: požiadaviek ${tc.stat.ok} (zoznamy ${tc.stat.lists}, detaily ${tc.stat.details}, overenia ${tc.stat.verifies}) · zápasov v zoznamoch ${tc.events} · chyby ${tc.stat.fail + tc.stat.timeout}` +
       ` · tempo ${tc.rate.toFixed(2)}/s` + (tc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((tc.blockedUntil - now()) / 60) + ' min' : ''));
     if (c) say(`Niké: požiadaviek ${c.stat.ok} (zoznamy ${c.stat.lists}, detaily ${c.stat.details}) · zápasov v zoznamoch ${c.stat.events} · chyby ${c.stat.fail + c.stat.timeout}` +

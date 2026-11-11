@@ -46,16 +46,21 @@ export class NikeCollector {
   full(path) { return NIKE_ORIGIN + path; }
   trim(path, data) { return trimNike(data); }
   detailPath(id) { return detailPath(id); }
+  body(path) { return null; }            // telo požiadavky v odoslanom zázname (DOXXbet: POST)
+  get maxRps() { return 10; }
+  get minCap() { return 1; }
+  get hotSec() { return 6; }
+  get nearSec() { return 20; }
   opts(c) { return {rps: c.nike_rps, roundSec: c.nike_round_sec, hours: c.nike_hours}; }
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> odpoveď /api/ingest-wanted, say(...), cfg, load(), save(obj)}
   constructor(d) {
     this.d = d;
     const c = this.opts(d.cfg || {});
-    this.rpsMax = Math.min(10, Math.max(0.2, Number(c.rps) || 5));
+    this.rpsMax = Math.min(this.maxRps, Math.max(0.2, Number(c.rps) || Math.min(5, this.maxRps)));
     this.roundSec = Math.max(5, Number(c.roundSec) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c.hours) || 32));
     const st = (d.load && d.load()) || {};
-    this.cap = Math.min(this.rpsMax, Math.max(1, Number(st.cap) || this.rpsMax));
+    this.cap = Math.min(this.rpsMax, Math.max(this.minCap, Number(st.cap) || this.rpsMax));
     this.blockedUntil = Number(st.blockedUntil) || 0;
     this.last = 0; this.chain = Promise.resolve();
     this.lastDetail = new Map(); this.attempt = new Map(); this.pending = new Map(); this.listAt = 0;
@@ -84,7 +89,7 @@ export class NikeCollector {
     if (r.s === -2) { this.wrongHost++; return null; }                  // karta nie je na stránke stávkovky -> hlavná slučka ju otvorí znova
     if (r.s === 403 || r.s === 429) {       // stávkovka blokuje / priveľa požiadaviek: 30 min nič, potom pomalšie
       this.blockedUntil = this.d.now() + 30 * 60;
-      this.cap = Math.max(1, this.rate * 0.75);
+      this.cap = Math.max(this.minCap, this.rate * 0.75);
       this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
       await this.d.upload({url: this.origin + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
       this.d.say && this.d.say(this.label + ': HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(1) + '/s');
@@ -95,7 +100,7 @@ export class NikeCollector {
     try { data = JSON.parse(r.t); } catch (_) { this.stat.fail++; return null; }
     this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
     const trimmed = this.trim(path, data);
-    await this.d.upload({url: this.full(path), body: null, data: trimmed, captured_at: this.d.now()});
+    await this.d.upload({url: this.full(path), body: this.body(path), data: trimmed, captured_at: this.d.now()});
     return trimmed;
   }
   async pool(items, fn, k) {
@@ -134,14 +139,14 @@ export class NikeCollector {
   wanted() { const w = (this.d.plan() || {}).wanted; return Array.isArray(w && w[this.site]) ? [...new Set(w[this.site].map(String))] : []; }
   hot() { const p = this.d.plan() || {}; const fresh = Number.isFinite(p.at) && this.d.now() - p.at < 60; const h = p.hot; return fresh && Array.isArray(h && h[this.site]) ? [...new Set(h[this.site].map(String))] : []; }
   async details() {      // prvých 60 hľadaných každých 20 s, ostatné po 60 s; najdlhšie neobnovené (voči cieľu) prvé, najviac 60 za kolo
-    const n = this.d.now(), goal = i => i < 60 ? 20 : 60;
+    const n = this.d.now(), goal = i => i < 60 ? this.nearSec : 60;
     const todo = this.wanted().map((id, i) => [id, n - (this.lastDetail.get(id) || 0), i]).filter(([id, , i]) => this.due(id, goal(i)))
       .sort((a, b) => b[1] / goal(b[2]) - a[1] / goal(a[2]) || a[2] - b[2]).slice(0, 60);
     await this.pool(todo, ([id, , i]) => { if (this.due(id, goal(i))) return this.detail(id); }, this.K);
   }
   async hotOnce() {      // zápasy blízko surebetu: detail každých 6 s
-    const todo = this.hot().filter(id => this.due(id, 6));
-    await this.pool(todo, id => { if (this.due(id, 6)) return this.detail(id); }, Math.min(3, this.K));
+    const todo = this.hot().filter(id => this.due(id, this.hotSec));
+    await this.pool(todo, id => { if (this.due(id, this.hotSec)) return this.detail(id); }, Math.min(3, this.K));
   }
   async round() {
     this.stat.roundAt = this.d.now();
