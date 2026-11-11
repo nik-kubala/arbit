@@ -530,3 +530,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   zapisuje scanner po každom skene (surebet sa uzavrie po 20 s bez výskytu; nohy s vekom kurzu z chvíle najvyššieho zisku). Panel `GET /api/seen?hours=24&min=3&dur=0&limit=100`
   (počty, ≥3/5/10 %, dvojice stávkoviek, športy, trhy, po hodinách, riadky). `SEEN_LOG=0` vypne. Test `python -m unittest surebet.test_seen`.
   Dočasný záznam v karte panelu (worker) tým stráca význam. Pozn.: príkaz s `rm -f`/`checkout -B` zamietla ochrana – zlučovať cez `git checkout main` + `git merge`.
+  **11. 11. 15:05: PulseScore VYPNUTÝ na pokyn používateľa („vypni, nech sa ich nepýta“)** – `main` = 36db88a, v paneli `PULSESCORE_OFF=1` (nastavenie
+  „PulseScore vypnutý“). Zdroje PulseScore (Tipsport, Bet365 Main/Detail, orbitxch, chance…) sa vôbec nevytvoria; `PROVIDERS` ostáva `pulsescore,bet365,bet365detail,extension`,
+  lebo `BET365_CHROME_HYBRID` ich pri štarte vyžaduje (odstránenie z PROVIDERS = SystemExit!). Naživo: zdroje len 4× „(rozšírenie)“ + Bet365 z Chrome (1 289 kurzov),
+  prvý sken 15 s po reštarte. Hlášky zdravia „Nesťahuje sa: ps3838, stake / žiadne kurzy“ sú len kozmetické. Návrat pri platenom pláne: `PULSESCORE_OFF=0`.
