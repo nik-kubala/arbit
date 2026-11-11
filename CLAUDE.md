@@ -471,3 +471,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Stránka zoznamu (`/tipovanie/futbal`) aj úvodná sa prihlásia LEN na `/n1/status/` a `/lw-budget/SK/` – kurzy v zozname si web sám obnovuje
   opakovaným `boxes/search/portal` (~50 s). Kanál s kurzami `/n1/hybrid/overview/<číslo>/` bol vidieť len v karte používateľa (jeden kanál,
   35 správ / 15 min, zrejme live zápas). Odoberať stovky kanálov vlastnými rámcami by bolo nad rámec toho, čo robí web (riziko bloku) – ostáva API.
+
+- **11. 11. 2026 12:12: Niké na Macu zrýchlené na žiadosť používateľa** – v `config.json` na Macu `nike_rps=10`, `nike_round_sec=5` (predvolené v kóde ostáva 5 / 10).
+  Meranie: ~7,6 požiadavky/s (627 za 82 s; zoznamy 221, detaily 406), 0 chýb, žiadny blok; pri 5/s a 10 s to bolo ~4,2/s. Na Macu zbiera Niké súčasne
+  aj rozšírenie. Bet365 automat teraz vylepšuje INÝ Claude (používateľ 12:10) – `core.mjs` a `bet365-dom.js` nemeniť, balík pre Windows s Bet365 zatiaľ nerobiť.
