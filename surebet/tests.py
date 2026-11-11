@@ -1321,6 +1321,18 @@ def run():
             _psm.RateLimiter.wait = _oldrl
     finally:
         _PSP.until, _PSP.hits = _oldp
+    # 11. 11.: tip sa nesmie poslať znova, keď sa zmení množina ID zápasu (Tipsport vypadol/vrátil sa)
+    _snt = {"tennis|b365:111|ts:222": {"profit": 7.97, "at": 100.0, "mid": 5},
+            "silent|tennis|b365:999": {"profit": 4.0, "at": 50.0},
+            "soccer|b365:111": {"profit": 3.0, "at": 300.0}}
+    assert _m23._prev_by_refs(_snt, "tennis|b365:111")["profit"] == 7.97           # Tipsport chýba -> nájde
+    assert _m23._prev_by_refs(_snt, "tennis|b365:111|ts:777")["mid"] == 5          # iné ID Tipsportu, rovnaký Bet365
+    assert _m23._prev_by_refs(_snt, "tennis|ts:222")["profit"] == 7.97
+    assert _m23._prev_by_refs(_snt, "tennis|b365:999") is None                      # tichý tip nie je odoslaný tip
+    assert _m23._prev_by_refs(_snt, "live|tennis|b365:111") is None                 # live ≠ prematch
+    assert _m23._prev_by_refs(_snt, "tennis|b365:1111") is None                     # iné ID (podreťazec) nie
+    assert _m23._prev_by_refs(_snt, "tennis|Sun|Harris|2026") is None
+    assert _m23._resend_decision(_m23._prev_by_refs(_snt, "tennis|b365:111"), 7.97, False, False, 200.0) == "skip"
     print("Všetky testy prešli ✅")
 
 

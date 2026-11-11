@@ -63,6 +63,7 @@ BET365_WEB_WAIT = float(os.getenv("BET365_WEB_WAIT", "25"))   # s; bez odpovede 
 BET365_UNAVAILABLE_REJECT = os.getenv("BET365_UNAVAILABLE_REJECT", "0") == "1"
 # 11. 11. 2026: Tipsport zo samostatného zberača (zoznamy športov z tipsport.sk) ako zdroj kurzov. 0 = vypnuté.
 PULSESCORE_OFF = os.getenv("PULSESCORE_OFF", "0") == "1"   # 1 = PulseScore sa vôbec nepýtať (len vlastné zberače)
+ALERT_CHAT_IDS = [x.strip() for x in os.getenv("ALERT_CHAT_IDS", "").split(",") if x.strip()]   # súkromné chaty (Šimon, Mirko), ID cez /id botovi
 ALERT_STALE_MIN = float(os.getenv("ALERT_STALE_MIN", "5"))   # Telegram: zberač X min bez dát / blok stávkovky (0 = vypnuté)
 SEEN_LOG = os.getenv("SEEN_LOG", "1") == "1"      # záznam všetkých nájdených surebetov do surebets_seen.jsonl (návrat 0)
 TIPSPORT_WEB_FEED = os.getenv("TIPSPORT_WEB_FEED", "1") == "1"
@@ -228,6 +229,8 @@ MAX_HOURS_AHEAD = float(os.getenv("MAX_HOURS_AHEAD", "168"))  # 7 dní; existuj�
 PULSESCORE_NEAR_HOURS = float(os.getenv("PULSESCORE_NEAR_HOURS", "32"))
 PULSESCORE_FAR_INTERVAL_SEC = max(30, float(os.getenv("PULSESCORE_FAR_INTERVAL_SEC", "300")))
 HYBRID_ENABLED = os.getenv("HYBRID_ENABLED", "0") == "1"
+# 11. 11. 2026: párovanie zápasov v2 (ženy „ž.“, HC/AD/štáty, krátke názvy, posunutý čas) – 0 = pôvodné, kým sa neoverí
+MATCH_V2 = os.getenv("MATCH_V2", "0") == "1"
 # Hybrid "v tieni" (10. 11.): bežný sken ostáva nezmenený (Fortuna/DOXXbet z Chrome), vedľa neho sa z rovnakých dát
 # spočíta aj hybrid (PulseScore + Chrome) a porovná sa, čo by našiel navyše/menej. Nič sa neposiela.
 HYBRID_SHADOW = os.getenv("HYBRID_SHADOW", "0") == "1"

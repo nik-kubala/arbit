@@ -753,6 +753,51 @@ def _market_families(events: list) -> dict:
 
 
 _NEAR = {"at": 0.0, "rows": []}
+_MDIFF = {"at": 0.0, "data": None}
+try:
+    from zoneinfo import ZoneInfo as _ZI
+    _BA_TZ = _ZI("Europe/Bratislava")
+except Exception:  # noqa: BLE001
+    _BA_TZ = timezone.utc
+
+
+def _match_diff(pair_sources: list, events: list) -> dict | None:
+    """Párovanie v2 naživo bez rizika (11. 11. 2026): raz za 5 min zlúči tie isté zdroje aj druhou verziou pravidiel
+    (MATCH_V2 opačne) a vypíše rozdiel – zápasy, ktoré by druhá verzia spojila navyše / rozdelila. Členstvo podľa
+    objektov kurzov (Quote sa pri zlučovaní nekopíruje)."""
+    if time.time() - _MDIFF["at"] < 300:
+        return _MDIFF["data"]
+    _MDIFF["at"] = time.time()
+    other = merge_sources(pair_sources, v2=not config.MATCH_V2)
+
+    def groups(evs):
+        g = {}
+        for i, ev in enumerate(evs):
+            for outs in ev.markets.values():
+                for qs in outs.values():
+                    for q in qs:
+                        g[id(q)] = i
+        return g
+
+    def label(ev):
+        books = sorted({q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs})
+        t = ev.start.astimezone(_BA_TZ) if ev.start.tzinfo else ev.start     # zdroje majú rôzne pásma (UTC / +01:00)
+        return f"{ev.sport} {t.strftime('%d.%m %H:%M')} {ev.home} – {ev.away} [{', '.join(books[:5])}]"
+
+    def joins(a_evs, b_evs):
+        ga = groups(a_evs)
+        rows = []
+        for ev in b_evs:
+            parts = sorted({ga[id(q)] for outs in ev.markets.values() for qs in outs.values() for q in qs if id(q) in ga})
+            if len(parts) > 1:
+                rows.append([label(a_evs[i]) for i in parts])
+        return rows
+
+    cur, alt = ("v2", "v1") if config.MATCH_V2 else ("v1", "v2")
+    _MDIFF["data"] = {"active": cur, "other": alt, "at": time.time(), "events_active": len(events), "events_other": len(other),
+                      "other_joins": joins(events, other)[:150],   # druhá verzia SPOJÍ navyše (tieto skupiny)
+                      "other_splits": joins(other, events)[:150]}  # druhá verzia ROZDELÍ (aktívna ich spája)
+    return _MDIFF["data"]
 
 
 def _near_misses(events: list) -> list:
@@ -1162,6 +1207,31 @@ def _stable_ekey(ev, live: bool = False) -> str:
     if not refs:
         return ""
     return ("live|" if live else "") + f"{ev.sport}|" + "|".join(sorted(refs))
+
+
+_REF_PREFIX = ("b365:", "ts:")
+
+
+def _prev_by_refs(sent: dict, ekey: str):
+    """Už odoslaný tip, ktorého stabilný kľúč má aspoň jedno rovnaké ID zápasu (Bet365 FI / Tipsport).
+    11. 11. 2026: Sun F. – Harris B. 7,97 % prišiel 2× (23:17 a 01:02). Kľúč je MNOŽINA ID zo všetkých zdrojov
+    („tennis|b365:X|ts:Y“); keď Tipsport vypadol (PulseScore kľúč) a vrátil sa, kľúč sa zmenil a tip sa
+    nenašiel medzi odoslanými. Rovnaký zápas = rovnaké niektoré ID pri rovnakom druhu kľúča (šport, live, tichý)."""
+    parts = ekey.split("|")
+    refs = {x for x in parts if x.startswith(_REF_PREFIX)}
+    if not refs:
+        return None
+    head = [x for x in parts if not x.startswith(_REF_PREFIX)]
+    best = None
+    for k, v in sent.items():
+        if not isinstance(v, dict) or not any(r in k for r in refs):
+            continue
+        kp = k.split("|")
+        if [x for x in kp if not x.startswith(_REF_PREFIX)] != head or not refs & set(kp):
+            continue
+        if best is None or v.get("at", 0) > best.get("at", 0):
+            best = v
+    return best
 
 
 _SAFE_LOGGED: dict = {}
@@ -1635,6 +1705,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         except Exception:  # noqa: BLE001
             log.exception("Bet365 zoznamy z Chrome zlyhali")
     events = merge_sources(pair_sources)
+    if not live and feed is not None:
+        _safe(_match_diff, pair_sources, events)    # porovnanie párovania v1/v2 (diagnostika, raz za 5 min)
     _tipsport_prefer_web(events)
     market_events = None
     if not live and config.MARKET_DEFS:          # regionálne trhy: vlastný sken; ich stávkovky nejdú do hlavného
@@ -1751,7 +1823,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         stable = _stable_ekey(best.event, live)
         old_key, ekey = ekey, (("silent|" if silent else "") + stable) if stable else ekey
         with _sent_lock:
-            prev = sent.get(ekey) or sent.get(old_key)
+            prev = sent.get(ekey) or sent.get(old_key) or (_prev_by_refs(sent, ekey) if stable else None)
         # Už odoslaný tip: znova len pri zlepšení o RESEND_DELTA (malé -> úprava správy, veľké RESEND_BIG -> nová správa);
         # 10. 11. 2026 (používateľ): keď tip stále platí, ale zisk klesol -> prepísať pôvodnú správu na nový zisk a vklady.
         what = _resend_decision(prev, best.profit_pct, live, silent, time.time())
@@ -1970,6 +2042,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "league_gaps": _safe(_league_gaps, events) if not live else None,
             "market_families": _safe(_market_families, events) if not live else None,
             "near_misses": _safe(_near_misses, events) if not live else None,
+            "match_diff": _MDIFF["data"] if not live else None,
             "ext_check": _safe(_ext_check, events) if not live else None,
         })
     except OSError:

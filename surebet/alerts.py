@@ -1,4 +1,5 @@
 """Upozornenia do Telegramu, keď vlastný zberač prestane posielať dáta alebo ho stávkovka zablokuje (11. 11. 2026).
+Idú SÚKROMNE ľuďom v ALERT_CHAT_IDS (nie do kanála s tipmi) – ID zistí bot: súkromne mu napíš /id.
 Scanner volá check() najviac raz za 30 s; správy: výpadok (po ALERT_STALE_MIN min bez dát, pripomienka raz za 3 h),
 obnovenie a blok 403/429. Stav v alerts_state.json, aby reštart scannera neposlal to isté znova."""
 from __future__ import annotations
@@ -69,8 +70,66 @@ def check(notifier, stale_min: float, now: float | None = None) -> int:
         except OSError:
             pass
     for m in msgs:
-        try:
-            notifier.send(m)
-        except Exception:  # noqa: BLE001
-            pass
+        _deliver(m)
     return len(msgs)
+
+
+def _targets() -> list:
+    """Kam posielať: súkromné chaty z ALERT_CHAT_IDS (11. 11.: Šimon a Mirko, nie kanál s tipmi)."""
+    from . import config
+    if not config.TELEGRAM_TOKEN or not config.ALERT_CHAT_IDS:
+        return []
+    from .notifier import TelegramNotifier
+    out = []
+    for cid in config.ALERT_CHAT_IDS:
+        n = TelegramNotifier(config.TELEGRAM_TOKEN, cid)
+        n.calc_button = False                 # upozornenie nie je tip – bez tlačidiel kalkulačky
+        out.append(n)
+    return out
+
+
+def _deliver(msg: str) -> None:
+    import logging
+    log = logging.getLogger("surebet.alerts")
+    targets = _targets()
+    if not targets:
+        log.warning("Upozornenie zberača neodoslané (ALERT_CHAT_IDS nie je nastavené): %s", msg)
+        return
+    for n in targets:
+        try:
+            n.send(msg)
+        except Exception:  # noqa: BLE001
+            log.warning("Upozornenie zberača pre %s sa neodoslalo", n.chat_id)
+
+
+def deliver_report(msg: str) -> dict:
+    """Ako _deliver, ale vráti {chat_id: odoslané?} – pre skúšku z panela."""
+    out = {}
+    for n in _targets():
+        try:
+            out[n.chat_id] = bool(n.send(msg))
+        except Exception:  # noqa: BLE001
+            out[n.chat_id] = False
+    return out
+
+
+def status_report(now: float | None = None) -> str:
+    """Aktuálny stav všetkých zberačov ako správa (skúška upozornení z panela)."""
+    from .providers import extension as ext
+    now = now or time.time()
+    st = ext.status()
+    lines = ["📡 <b>Stav zberačov</b> (skúška upozornení – chodí len vám súkromne)"]
+    for book, name in NAMES.items():
+        s = st.get(book) or {}
+        last = float(s.get("last") or 0)
+        b = s.get("blocked") or {}
+        if b:
+            lines.append(f"⛔ {name}: blokuje (HTTP {b.get('status') or '?'}), pred {(now - b.get('at', now)) / 60:.0f} min")
+        elif not last:
+            lines.append(f"⚪ {name}: zatiaľ žiadne dáta")
+        else:
+            age = now - last
+            icon = "✅" if age < 120 else ("⚠️" if age < 600 else "❌")
+            when = f"{age:.0f} s" if age < 120 else (f"{age / 60:.0f} min" if age < 7200 else f"{age / 3600:.1f} h")
+            lines.append(f"{icon} {name}: posledné dáta pred {when}")
+    return "\n".join(lines)

@@ -426,6 +426,18 @@ def _message(token: str, upd: dict, background: bool) -> None:
     rtt = rt.get("text") or ""
     is_answer = bool((rt.get("from") or {}).get("is_bot") and rtt.startswith("✍️") and "sumu vkladu" in rtt)
     reply = dict(reply_to_message_id=msg.get("message_id"), allow_sending_without_reply=True)
+    if private and re.match(r"^/?zbera[cč]e(@\w+)?$", text, re.I):   # 11. 11.: stav zberačov na požiadanie
+        if str(chat) in config.ALERT_CHAT_IDS:
+            from .alerts import status_report
+            _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", text=status_report(), **reply)
+        else:
+            _api(token, "sendMessage", chat_id=chat, **reply,
+                 text="Stav zberačov je len pre správcov (ALERT_CHAT_IDS v paneli). Svoje ID zistíš príkazom /id.")
+        return
+    if private and re.match(r"^/id(@\w+)?$", text):      # 11. 11.: ID pre ALERT_CHAT_IDS (upozornenia zberačov súkromne)
+        _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", **reply,
+             text=f"Tvoje Telegram ID: <code>{chat}</code>\nZadaj ho v paneli do „Upozornenia zberačov len súkromne“ (ALERT_CHAT_IDS).")
+        return
     if private and not known_chat(chat):         # súkromný chat s botom (z tlačidla „✍️ Iná suma“): stačí napísať číslo
         if is_answer or text.startswith(("/vklad", "/start", "/pomoc", "/help")) or parse_amount(text) is not None:
             _personal(token, chat, uid, text, True if parse_amount(text) is not None else is_answer, reply)
