@@ -16,7 +16,11 @@ KEY = "ENV_MIGRATIONS"
 # (značka, {kľúč: hodnota}) – len pridávať na koniec, existujúce nemeniť.
 MIGRATIONS: list[tuple[str, dict[str, str]]] = [
     # 11. 11. 2026 večer overené v paneli: hokej je už zapnutý (OFF_SPORTS=none) a zoznamy platia 700 s – pôvodne navrhnutá
-    # úprava (OFF_SPORTS prázdne, 600 s) by platnosť ZNÍŽILA, preto sa nevykoná. Zoznam ostáva prázdny do ďalšej schválenej zmeny.
+    # úprava (OFF_SPORTS prázdne, 600 s) by platnosť ZNÍŽILA, preto sa nevykoná.
+    # Používateľ 11. 11. 2026 („Ok, predĺž“): cena z detailu zápasu v Chrome platí 15 min namiesto 5 – nezávislý zberač sa
+    # k zápasom vzdialeným viac ako 3 h vracia raz za 10–20 min, inak server väčšinu handicapov/gólov zahadzuje. Tip sa pred
+    # odoslaním aj tak overuje priamo na stránke (BET365_WEB_VERIFY) a starší ako BET365_MAX_SEND_AGE_MIN sa neposiela.
+    ("2026-11-11-bet365-detail-15min", {"BET365_CHROME_MAX_AGE_SEC": "900"}),
 ]
 
 

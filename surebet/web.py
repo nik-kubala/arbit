@@ -49,6 +49,7 @@ SETTINGS = {
     "BET365_LIST_PERIOD": ("Bet365 Chrome: kód obdobia v adrese prehľadu (predvolene 2002)", "number"),
     "BET365_LIST_SEC": ("Bet365 Chrome: ako často ten istý zoznam znova (s)", "number"),
     "BET365_LIST_MAX_AGE_SEC": ("Bet365 Chrome: max. vek kurzu zo zoznamu (s)", "number"),
+    "BET365_CHROME_MAX_AGE_SEC": ("Bet365 Chrome: max. vek kurzu z detailu zápasu (s)", "number"),
     "BET365_CHROME_STANDALONE": ("Bet365 Chrome: detail smie doplniť trhy aj bez PulseScore (0/1)", "number"),
     "HYBRID_SHADOW": ("Hybrid v tieni: spočíta hybrid vedľa ostrého skenu a porovná (0/1), výsledok /api/hybrid-shadow", "number"),
     "HYBRID_ENABLED": ("Hybrid Fortuna a Tipsport: PulseScore + Chrome pre staré/chýbajúce dáta (0/1)", "number"),
