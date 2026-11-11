@@ -19,7 +19,7 @@ function loadConfig() {
   try { c = JSON.parse(fs.readFileSync(path.join(HERE, 'config.json'), 'utf8')); } catch (_) {}
   const server = String(process.env.SUREBET_SERVER || c.server || '').replace(/\/$/, '');
   const token = String(process.env.SUREBET_TOKEN || c.token || '');
-  if (!/^https?:\/\/[^\s]+$/.test(server) || !token) throw new Error('Chýba adresa servera alebo token (config.json). Spusti bet365-automat.command.');
+  if (!/^https?:\/\/[^\s]+$/.test(server) || !token) throw new Error('Chýba adresa servera alebo token (config.json). Spusti bet365-automat.command (Mac) alebo bet365-automat.cmd (Windows).');
   const port = Number(process.env.SUREBET_CDP_PORT || c.port) || 9222;
   return {server, token, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
     tabs: Math.min(4, Math.max(2, Number(c.tabs) || 4))};      // počet kariet: 2–4 (viac = vyššie riziko obmedzenia zo strany Bet365)
@@ -168,7 +168,7 @@ async function main() {
       else if (!stats.stop) say('Karta bola zatvorená alebo Chrome skončil – skúsim sa pripojiť znova.');
     } catch (e) {
       stats.connected = false;
-      say('Chrome s ladiacim portom nie je dostupný (' + (e.message || e) + '). Spusti bet365-automat.command; skúšam znova o 5 s.');
+      say('Chrome s ladiacim portom nie je dostupný (' + (e.message || e) + '). Spusti bet365-automat.command (Mac) alebo bet365-automat.cmd (Windows); skúšam znova o 5 s.');
     }
     await sleep(5000);
   }

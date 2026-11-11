@@ -38,6 +38,15 @@ Stránku číta **tá istá čítačka** ako rozšírenie (`extension/bet365-dom
 Dvojklik na `bet365-automat.command` (v priečinku `~/surebet/bet365-automat`). Pri prvom spustení sa opýta na adresu
 servera a token, spustí samostatné okno Chrome a v ňom program pracuje. Potrebuje Node.js 22+.
 
+## Spustenie na Windows
+1. Nainštaluj Node.js LTS (22+) z nodejs.org (Windows Installer .msi) a Google Chrome.
+2. Rozbaľ priečinok `bet365-automat` (súbory `main.mjs`, `core.mjs`, `cdp.mjs`, `bet365-dom.js`, `bet365-automat.cmd`,
+   `bet365-automat.ps1`) napr. do `C:\Users\<meno>\surebet\bet365-automat`.
+3. Dvojklik na `bet365-automat.cmd`. Pri prvom spustení sa opýta na adresu servera a token, spustí samostatné okno Chrome
+   (profil `%USERPROFILE%\surebet\bet365-profil`, ladiaci port 9222 len na 127.0.0.1). Počítač počas behu neusne.
+   Ak Windows ukáže „Windows ochránil váš počítač“: Ďalšie informácie -> Spustiť aj tak.
+V novom profile sa treba na Bet365 prihlásiť (bez prihlásenia časť stránok „nie je k dispozícii“).
+
 ## Testy
 `node tools/bet365-cdp/test.mjs` (logika, bez Chrome) a `node tools/bet365-cdp/test-e2e.mjs` (celý program proti
 skutočnému Chrome a atrape stránky; preskočí sa, ak Chrome nie je nainštalovaný).
