@@ -26,7 +26,8 @@ html{scroll-behavior:smooth}
 .chap .num{font-size:12px;letter-spacing:.4em;color:#2fe07a;margin-bottom:10px}
     .chap .word{will-change:transform;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(54px,15.5vw,250px);line-height:.86;letter-spacing:-.04em;color:#eef8f1;white-space:nowrap}
 .chap .word.out{color:transparent;-webkit-text-stroke:2px #2fe07a}
-.chap .cap{max-width:560px;margin:22px auto 0;font-size:clamp(16px,2.2vw,20px);color:#a9bcb0;line-height:1.5}
+@media(max-width:640px){.topnav{gap:10px 14px!important;font-size:12px!important;letter-spacing:.06em!important}.topnav>a[href^="#"]{white-space:nowrap}}
+.chap .cap{text-shadow:0 0 14px #050806,0 0 6px #050806;max-width:560px;margin:22px auto 0;font-size:clamp(16px,2.2vw,20px);color:#a9bcb0;line-height:1.5}
 .chap .eyebrow{color:#2fe07a;font-size:12px;letter-spacing:.4em;margin-bottom:22px}
 .chap .intro{margin:0;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(32px,6.2vw,82px);line-height:1.02;letter-spacing:-.02em;color:#eef8f1;max-width:1100px}
 .chap .intro em{color:#2fe07a;font-style:normal}
@@ -72,7 +73,7 @@ html{scroll-behavior:smooth}
 </svg>
 <div style="line-height:1.05"><div style="font-family:'Syne',sans-serif;font-weight:600;font-size:25px;letter-spacing:.14em;color:#eef8f1">FOUR TWENTIES</div><div style="color:#2fe07a;font-size:11px;letter-spacing:.5em;font-weight:400;margin-top:4px">ARBITRAGE</div></div>
 </div>
-<div style="display:flex;flex-wrap:wrap;gap:14px 20px;align-items:center;font-size:13px;letter-spacing:.1em;text-transform:uppercase;font-weight:400">
+<div class="topnav" style="display:flex;flex-wrap:wrap;gap:14px 20px;align-items:center;font-size:13px;letter-spacing:.1em;text-transform:uppercase;font-weight:400">
 <a href="#how" style="color:#a9bcb0;text-decoration:none">{{t.nav1}}</a>
 <a href="#features" style="color:#a9bcb0;text-decoration:none">{{t.nav2}}</a>
 <a href="#pricing" style="color:#a9bcb0;text-decoration:none">{{t.nav3}}</a>
@@ -169,7 +170,7 @@ html{scroll-behavior:smooth}
 </div>
 <div style="flex:1 1 380px;min-width:0;background:#0a110d;border:1px solid #2fe07a;padding:44px;box-sizing:border-box;box-shadow:0 0 0 6px #0a110d,0 0 0 7px #2a5239">
 <div style="font-size:12px;letter-spacing:.4em;color:#2fe07a;margin-bottom:14px;font-weight:400">{{t.priceLabel}}</div>
-<div style="font-family:'Syne',sans-serif;font-weight:700;font-size:44px;line-height:1.05;color:#eef8f1;margin-bottom:4px">{{t.priceVal}}<span style="font-family:'Manrope',sans-serif;font-size:17px;font-weight:300;color:#98ab9e"> {{t.pricePer}}</span></div>
+<div style="font-family:'Syne',sans-serif;font-weight:700;font-size:44px;line-height:1.05;color:#eef8f1;margin-bottom:4px">{{t.priceVal}}<span style="font-family:'Manrope',sans-serif;font-size:17px;font-weight:300;color:#98ab9e;white-space:nowrap"> {{t.pricePer}}</span></div>
 <div style="height:1px;background:#17261d;margin:26px 0"></div>
 <div style="display:flex;flex-direction:column;gap:12px;color:#cfe0d5;margin-bottom:32px">
 <sc-for list="{{t.perks}}" as="p" hint-placeholder-count="3">
@@ -239,6 +240,7 @@ html{scroll-behavior:smooth}
 </script>
 <script>
 const MARKETS = [
+  { id: 'sk', lang: 'sk', name: 'Slovensko & Česko', channel: '[TELEGRAM LINK – SK & CZ]', books: ['Bet365','Tipsport','Fortuna (SK)','Niké (SK)','DOXXbet (SK)','Tipos','Synottip'] },
   { id: 'uk', lang: 'en', name: 'UK & Ireland', channel: '[TELEGRAM LINK – UK & IE]', books: ['Bet365','William Hill','Ladbrokes','Paddy Power','Betfred','Sky Bet','Betfair Sportsbook','BetMGM','10Bet','Betway','Star Sports','NetBet','Unibet UK','Fitzdares','888sport','BoyleSports'] },
   { id: 'us', lang: 'en', name: 'US Sportsbooks', channel: '[TELEGRAM LINK – US]', books: ['DraftKings','Fanduel','BetMGM','BetRivers','Hard Rock Bet','BetPARX','Borgata'] },
   { id: 'au', lang: 'en', name: 'Australia & New Zealand', channel: '[TELEGRAM LINK – AU & NZ]', books: ['Unibet AU','Sportsbet AU','BetRight','TAB','Ladbrokes','BetDeluxe','Betr'] },
@@ -249,6 +251,45 @@ const MARKETS = [
 ];
 
 const T = {
+  sk: {
+    marketLabel: 'JAZYK',
+    nav1: 'Ako to funguje', nav2: 'Funkcie', nav3: 'Členstvo', nav4: 'Otázky', navCta: 'Požiadať o prístup',
+    eyebrow: 'SÚKROMNÉ SUREBET SIGNÁLY',
+    h1a: 'Kde sa kurzy ', h1b: 'rozchádzajú,', h1c: 'tam zarábame.',
+    lead: 'Náš scanner porovnáva kurzy viacerých stávkových kancelárií takmer v reálnom čase. Keď sa dajú staviť obe strany zápasu so zaručeným výnosom, príde vám do Telegramu hotové upozornenie s presnými vkladmi.',
+    cta1: 'Požiadať o prístup', cta2: 'Ako to funguje',
+    sampleLabel: 'UKÁŽKA UPOZORNENIA · ILUSTRATÍVNE ČÍSLA', sampleTitle: 'Nájdený surebet', sampleMeta: 'Futbal · Tím A – Tím B',
+    bm1: 'Stávková kancelária 1', bm2: 'Stávková kancelária 2', winA: 'Vyhrá tím A', winB: 'Vyhrá tím B',
+    stake48: 'vklad 48 €', stake52: 'vklad 52 €', sampleTotal: 'Celkový vklad 100 € · minimálna výplata sa počíta pri každom upozornení',
+    howLabel: 'AKO TO FUNGUJE', howTitle: 'Arbitráž v troch tichých krokoch',
+    steps: [
+      { n: 'I', t: 'Sledujeme kurzy', d: 'Scanner priebežne porovnáva rovnaké zápasy a trhy u viacerých stávkových kancelárií.' },
+      { n: 'II', t: 'Filtrujeme šum', d: 'Nízke zisky, staré alebo podozrivé kurzy sa zadržia, takže k vám prídu len príležitosti, ktoré stoja za čas.' },
+      { n: 'III', t: 'Dostanete upozornenie', d: 'Zápas, stávkové kancelárie, kurzy a vklady prídu do Telegramu, vypočítané tak, aby ste zarobili bez ohľadu na to, kto vyhrá.' }
+    ],
+    featLabel: 'FUNKCIE', featTitle: 'Menej klikania. Viac času na samotné stávky.',
+    feats: [
+      { t: 'Okamžité upozornenia v Telegrame', d: 'Každá príležitosť príde na váš telefón hneď po tom, ako ju scanner nájde.' },
+      { t: 'Kontrola čerstvosti kurzov', d: 'Pri každom kurze vidíte jeho vek a čokoľvek nezvyčajné oproti ostrému trhu je označené varovaním.' },
+      { t: 'Vypočítané vklady', d: 'Váš celkový vklad sa rozdelí na obe strany, zaokrúhli na celé eurá a zisk sa prepočíta z reálnych vkladov.' },
+      { t: 'Viac športov a trhov', d: 'Futbal, tenis, hokej, volejbal, k tomu góly, handicapy a dvojitá šanca.' },
+      { t: 'Priame odkazy na zápas', d: 'Jedno ťuknutie vás privedie na presný zápas u každej stávkovej kancelárie.' },
+      { t: 'Neustále vylepšované', d: 'Scanner sa ladí každý deň, aby sme znížili počet falošných upozornení a zachytili viac skutočných príležitostí.' }
+    ],
+    priceLabel: 'ČLENSTVO', priceTitle: 'Jedno členstvo. Všetky upozornenia.', priceNote: 'Žiadne skryté poplatky. Zrušiť môžete kedykoľvek.',
+    priceVal: '[VAŠA CENA] €', pricePer: '/ [OBDOBIE]',
+    perks: ['Všetky upozornenia v súkromnom kanáli na Telegrame', 'Vypočítané vklady a priame odkazy na zápasy', 'Všetky aktualizácie scannera v cene'],
+    faqLabel: 'OTÁZKY', faqTitle: 'Predtým, než začnete',
+    faqs: [
+      { q: 'Je to bez rizika?', a: 'Nie. Arbitráž funguje, len ak vsadíte obe strany za zobrazené kurzy. Kurzy sa medzitým môžu zmeniť, stávková kancelária môže stávku odmietnuť a pravidlá trhov sa môžu líšiť, preto každé upozornenie pred stávkou skontrolujte.' },
+      { q: 'Aký zisk môžem čakať?', a: 'Nesľubujeme žiadny konkrétny zárobok. Každé upozornenie ukazuje vypočítaný zisk, no váš výsledok závisí od vašich vkladov, rýchlosti a limitov u jednotlivých stávkových kancelárií.' },
+      { q: 'Môže mi stávková kancelária obmedziť účet?', a: 'Áno. Niektoré kancelárie obmedzujú účty, ktoré stávkujú so ziskom. Je to reálne riziko a mali by ste o ňom vedieť skôr, než začnete.' },
+      { q: 'Potrebujem skúsenosti?', a: 'Stačí Telegram a účty v stávkových kanceláriách uvedených v upozornení. Vklady a kroky sú v každej správe a základy vám vysvetlíme, keď sa pridáte.' }
+    ],
+    contactTitle: 'Vyberte si trh', contactText: 'Každý trh má vlastný súkromný kanál, ktorý porovnáva len stávkové kancelárie dostupné tam. Vyberte si ten svoj a napíšte nám o pozvánku.',
+    contactBtn: 'Pridať sa k tomuto trhu', mkCount: 'stávkových kancelárií',
+    footer: 'Len pre plnoletých (18+). Hazardné hry môžu vyvolať závislosť. Upozornenia sú informatívne, nie finančné ani stávkové poradenstvo a zisk nie je zaručený. Stávkujte len to, čo si môžete dovoliť stratiť.'
+  },
   en: {
     marketLabel: 'LANGUAGE',
     nav1: 'How it works', nav2: 'Features', nav3: 'Membership', nav4: 'FAQ', navCta: 'Request access',
@@ -410,6 +451,7 @@ const T = {
 
 
 var S = {
+  sk: { c1: 'Tisíce kurzov z viacerých stávkových kancelárií, obnovovaných priebežne.', c2: 'Ten istý zápas, vedľa seba. Väčšina kurzov sa zhoduje. Niektoré nie.', c3: 'Keď platia obe strany, upozornenie príde do Telegramu s presnými vkladmi.', scroll: 'Posúvať' },
   en: { c1: 'Thousands of odds from dozens of bookmakers, refreshed every few seconds.', c2: 'The same match, side by side. Most prices agree. Some do not.', c3: 'When both sides pay, the alert lands in your Telegram with exact stakes.', scroll: 'Scroll' },
   de: { c1: 'Tausende Quoten von Dutzenden Buchmachern, alle paar Sekunden aktualisiert.', c2: 'Dasselbe Spiel, Seite an Seite. Die meisten Quoten stimmen überein. Manche nicht.', c3: 'Wenn beide Seiten zahlen, landet der Alert mit exakten Einsätzen in deinem Telegram.', scroll: 'Scrollen' },
   fr: { c1: 'Des milliers de cotes de dizaines de bookmakers, actualisées toutes les quelques secondes.', c2: 'Le même match, côte à côte. La plupart des cotes concordent. Certaines non.', c3: 'Quand les deux issues paient, l’alerte arrive sur Telegram avec les mises exactes.', scroll: 'Défiler' },
@@ -420,12 +462,13 @@ function byId(id) { return MARKETS.filter(function (m) { return m.id === id; })[
 function pickMarket() {
   try { var s = localStorage.getItem(KEY); if (s && byId(s)) return s; } catch (e) {}
   var n = (navigator.language || 'en').slice(0, 2).toLowerCase();
-  return n === 'de' ? 'de' : n === 'fr' ? 'fr' : n === 'it' ? 'it' : 'uk';
+  return n === 'sk' || n === 'cs' ? 'sk' : n === 'de' ? 'de' : n === 'fr' ? 'fr' : n === 'it' ? 'it' : 'sk';
 }
 var market = pickMarket();
 var menuOpen = false;
 // Prvá návšteva: „Odkiaľ si?“ – výber trhu nastaví stávkovky aj jazyk; voľba sa zapamätá (zmeniť sa dá hore v lište).
 var W = {
+  sk: { t: 'Odkiaľ ste?', s: 'Vyberte si svoj trh. Ukážeme vám stávkové kancelárie, ktoré tam porovnávame, a nastavíme jazyk.', c: 'stávkových kancelárií' },
   en: { t: 'Where are you from?', s: 'Pick your market. We will show the bookmakers we compare there and set the language for you.', c: 'bookmakers' },
   de: { t: 'Woher kommst du?', s: 'Wähle deinen Markt. Wir zeigen dir die Buchmacher, die wir dort vergleichen, und stellen die Sprache ein.', c: 'Buchmacher' },
   fr: { t: 'D’où venez-vous ?', s: 'Choisissez votre marché. Nous affichons les bookmakers que nous y comparons et réglons la langue pour vous.', c: 'bookmakers' },
@@ -433,7 +476,7 @@ var W = {
 };
 function hasChoice() { try { return !!byId(localStorage.getItem(KEY)); } catch (e) { return false; } }
 function showWelcome() {
-  var n = (navigator.language || 'en').slice(0, 2).toLowerCase(), w = W[n] || W.en, el = document.getElementById('welcome');
+  var n = (navigator.language || 'sk').slice(0, 2).toLowerCase(), w = W[n === 'cs' ? 'sk' : n] || W.sk, el = document.getElementById('welcome');
   var leaf = '<svg width="34" height="28" viewBox="-60 -62 120 96" aria-hidden="true"><g fill="#2fe07a">' +
     [0, -38, 38, -76, 76].map(function (a, i) { return '<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(' + a + ') scale(' + [1, .86, .86, .66, .66][i] + ')"/>'; }).join('') +
     '</g><path d="M0 0L0 26" stroke="#2fe07a" stroke-width="4" stroke-linecap="round"/></svg>';
