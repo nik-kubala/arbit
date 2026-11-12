@@ -240,7 +240,8 @@ html{scroll-behavior:smooth}
 </script>
 <script>
 const MARKETS = [
-  { id: 'sk', lang: 'sk', name: 'Slovensko & Česko', channel: '[TELEGRAM LINK – SK & CZ]', books: ['Bet365','Tipsport','Fortuna (SK)','Niké (SK)','DOXXbet (SK)','Tipos','Synottip'] },
+  { id: 'sk', lang: 'sk', name: 'Slovensko', channel: '[TELEGRAM LINK – SK]', books: ['Bet365','Tipsport','Fortuna (SK)','Niké (SK)','DOXXbet (SK)','Tipos','Synottip'] },
+  { id: 'cz', lang: 'cs', name: 'Česko', channel: '[TELEGRAM LINK – CZ]', books: ['Bet365','Tipsport','Synottip'] },
   { id: 'uk', lang: 'en', name: 'UK & Ireland', channel: '[TELEGRAM LINK – UK & IE]', books: ['Bet365','William Hill','Ladbrokes','Paddy Power','Betfred','Sky Bet','Betfair Sportsbook','BetMGM','10Bet','Betway','Star Sports','NetBet','Unibet UK','Fitzdares','888sport','BoyleSports'] },
   { id: 'us', lang: 'en', name: 'US Sportsbooks', channel: '[TELEGRAM LINK – US]', books: ['DraftKings','Fanduel','BetMGM','BetRivers','Hard Rock Bet','BetPARX','Borgata'] },
   { id: 'au', lang: 'en', name: 'Australia & New Zealand', channel: '[TELEGRAM LINK – AU & NZ]', books: ['Unibet AU','Sportsbet AU','BetRight','TAB','Ladbrokes','BetDeluxe','Betr'] },
@@ -251,6 +252,45 @@ const MARKETS = [
 ];
 
 const T = {
+  cs: {
+    marketLabel: 'JAZYK',
+    nav1: 'Jak to funguje', nav2: 'Funkce', nav3: 'Členství', nav4: 'Otázky', navCta: 'Požádat o přístup',
+    eyebrow: 'SOUKROMÉ SUREBET SIGNÁLY',
+    h1a: 'Kde se kurzy ', h1b: 'rozcházejí,', h1c: 'tam vyděláváme.',
+    lead: 'Náš scanner porovnává kurzy více sázkových kanceláří téměř v reálném čase. Když lze vsadit obě strany zápasu se zaručeným výnosem, přijde vám do Telegramu hotové upozornění s přesnými vklady.',
+    cta1: 'Požádat o přístup', cta2: 'Jak to funguje',
+    sampleLabel: 'UKÁZKA UPOZORNĚNÍ · ILUSTRATIVNÍ ČÍSLA', sampleTitle: 'Nalezen surebet', sampleMeta: 'Fotbal · Tým A – Tým B',
+    bm1: 'Sázková kancelář 1', bm2: 'Sázková kancelář 2', winA: 'Vyhraje tým A', winB: 'Vyhraje tým B',
+    stake48: 'vklad 48 €', stake52: 'vklad 52 €', sampleTotal: 'Celkový vklad 100 € · minimální výplata se počítá u každého upozornění',
+    howLabel: 'JAK TO FUNGUJE', howTitle: 'Arbitráž ve třech tichých krocích',
+    steps: [
+      { n: 'I', t: 'Sledujeme kurzy', d: 'Scanner průběžně porovnává stejné zápasy a trhy u více sázkových kanceláří.' },
+      { n: 'II', t: 'Filtrujeme šum', d: 'Nízké zisky, staré nebo podezřelé kurzy se zadrží, takže k vám dorazí jen příležitosti, které stojí za čas.' },
+      { n: 'III', t: 'Dostanete upozornění', d: 'Zápas, sázkové kanceláře, kurzy a vklady dorazí do Telegramu, vypočtené tak, abyste vydělali bez ohledu na to, kdo vyhraje.' }
+    ],
+    featLabel: 'FUNKCE', featTitle: 'Méně klikání. Více času na samotné sázky.',
+    feats: [
+      { t: 'Okamžitá upozornění v Telegramu', d: 'Každá příležitost přijde na váš telefon hned poté, co ji scanner najde.' },
+      { t: 'Kontrola čerstvosti kurzů', d: 'U každého kurzu vidíte jeho stáří a cokoli nezvyklého oproti ostrému trhu je označeno varováním.' },
+      { t: 'Vypočtené vklady', d: 'Váš celkový vklad se rozdělí na obě strany, zaokrouhlí na celá eura a zisk se přepočítá z reálných vkladů.' },
+      { t: 'Více sportů a trhů', d: 'Fotbal, tenis, hokej, volejbal, k tomu góly, handicapy a dvojitá šance.' },
+      { t: 'Přímé odkazy na zápas', d: 'Jedno klepnutí vás přivede na přesný zápas u každé sázkové kanceláře.' },
+      { t: 'Neustále vylepšované', d: 'Scanner se ladí každý den, abychom snížili počet falešných upozornění a zachytili více skutečných příležitostí.' }
+    ],
+    priceLabel: 'ČLENSTVÍ', priceTitle: 'Jedno členství. Všechna upozornění.', priceNote: 'Žádné skryté poplatky. Zrušit můžete kdykoli.',
+    priceVal: '[VAŠE CENA] €', pricePer: '/ [OBDOBÍ]',
+    perks: ['Všechna upozornění v soukromém kanálu na Telegramu', 'Vypočtené vklady a přímé odkazy na zápasy', 'Všechny aktualizace scanneru v ceně'],
+    faqLabel: 'OTÁZKY', faqTitle: 'Než začnete',
+    faqs: [
+      { q: 'Je to bez rizika?', a: 'Ne. Arbitráž funguje, jen když vsadíte obě strany za zobrazené kurzy. Kurzy se mezitím mohou změnit, sázková kancelář může sázku odmítnout a pravidla trhů se mohou lišit, proto každé upozornění před sázkou zkontrolujte.' },
+      { q: 'Jaký zisk mohu čekat?', a: 'Neslibujeme žádný konkrétní výdělek. Každé upozornění ukazuje vypočtený zisk, ale váš výsledek závisí na vašich vkladech, rychlosti a limitech u jednotlivých sázkových kanceláří.' },
+      { q: 'Může mi sázková kancelář omezit účet?', a: 'Ano. Některé kanceláře omezují účty, které sázejí se ziskem. Je to reálné riziko a měli byste o něm vědět dřív, než začnete.' },
+      { q: 'Potřebuji zkušenosti?', a: 'Stačí Telegram a účty v sázkových kancelářích uvedených v upozornění. Vklady a kroky jsou v každé zprávě a základy vám vysvětlíme, až se připojíte.' }
+    ],
+    contactTitle: 'Vyberte si trh', contactText: 'Každý trh má vlastní soukromý kanál, který porovnává jen sázkové kanceláře dostupné tam. Vyberte si ten svůj a napište nám o pozvánku.',
+    contactBtn: 'Připojit se k tomuto trhu', mkCount: 'sázkových kanceláří',
+    footer: 'Pouze pro plnoleté (18+). Hazardní hry mohou vyvolat závislost. Upozornění jsou informativní, nejsou finančním ani sázkovým poradenstvím a zisk není zaručen. Sázejte jen to, co si můžete dovolit prodělat.'
+  },
   sk: {
     marketLabel: 'JAZYK',
     nav1: 'Ako to funguje', nav2: 'Funkcie', nav3: 'Členstvo', nav4: 'Otázky', navCta: 'Požiadať o prístup',
@@ -451,6 +491,7 @@ const T = {
 
 
 var S = {
+  cs: { c1: 'Tisíce kurzů z více sázkových kanceláří, obnovovaných průběžně.', c2: 'Stejný zápas, vedle sebe. Většina kurzů se shoduje. Některé ne.', c3: 'Když platí obě strany, upozornění přijde do Telegramu s přesnými vklady.', scroll: 'Posouvat' },
   sk: { c1: 'Tisíce kurzov z viacerých stávkových kancelárií, obnovovaných priebežne.', c2: 'Ten istý zápas, vedľa seba. Väčšina kurzov sa zhoduje. Niektoré nie.', c3: 'Keď platia obe strany, upozornenie príde do Telegramu s presnými vkladmi.', scroll: 'Posúvať' },
   en: { c1: 'Thousands of odds from dozens of bookmakers, refreshed every few seconds.', c2: 'The same match, side by side. Most prices agree. Some do not.', c3: 'When both sides pay, the alert lands in your Telegram with exact stakes.', scroll: 'Scroll' },
   de: { c1: 'Tausende Quoten von Dutzenden Buchmachern, alle paar Sekunden aktualisiert.', c2: 'Dasselbe Spiel, Seite an Seite. Die meisten Quoten stimmen überein. Manche nicht.', c3: 'Wenn beide Seiten zahlen, landet der Alert mit exakten Einsätzen in deinem Telegram.', scroll: 'Scrollen' },
@@ -462,12 +503,13 @@ function byId(id) { return MARKETS.filter(function (m) { return m.id === id; })[
 function pickMarket() {
   try { var s = localStorage.getItem(KEY); if (s && byId(s)) return s; } catch (e) {}
   var n = (navigator.language || 'en').slice(0, 2).toLowerCase();
-  return n === 'sk' || n === 'cs' ? 'sk' : n === 'de' ? 'de' : n === 'fr' ? 'fr' : n === 'it' ? 'it' : 'sk';
+  return n === 'sk' ? 'sk' : n === 'cs' ? 'cz' : n === 'de' ? 'de' : n === 'fr' ? 'fr' : n === 'it' ? 'it' : 'sk';
 }
 var market = pickMarket();
 var menuOpen = false;
 // Prvá návšteva: „Odkiaľ si?“ – výber trhu nastaví stávkovky aj jazyk; voľba sa zapamätá (zmeniť sa dá hore v lište).
 var W = {
+  cs: { t: 'Odkud jste?', s: 'Vyberte si svůj trh. Ukážeme vám sázkové kanceláře, které tam porovnáváme, a nastavíme jazyk.', c: 'sázkových kanceláří' },
   sk: { t: 'Odkiaľ ste?', s: 'Vyberte si svoj trh. Ukážeme vám stávkové kancelárie, ktoré tam porovnávame, a nastavíme jazyk.', c: 'stávkových kancelárií' },
   en: { t: 'Where are you from?', s: 'Pick your market. We will show the bookmakers we compare there and set the language for you.', c: 'bookmakers' },
   de: { t: 'Woher kommst du?', s: 'Wähle deinen Markt. Wir zeigen dir die Buchmacher, die wir dort vergleichen, und stellen die Sprache ein.', c: 'Buchmacher' },
@@ -476,7 +518,7 @@ var W = {
 };
 function hasChoice() { try { return !!byId(localStorage.getItem(KEY)); } catch (e) { return false; } }
 function showWelcome() {
-  var n = (navigator.language || 'sk').slice(0, 2).toLowerCase(), w = W[n === 'cs' ? 'sk' : n] || W.sk, el = document.getElementById('welcome');
+  var n = (navigator.language || 'sk').slice(0, 2).toLowerCase(), w = W[n] || W.sk, el = document.getElementById('welcome');
   var leaf = '<svg width="34" height="28" viewBox="-60 -62 120 96" aria-hidden="true"><g fill="#2fe07a">' +
     [0, -38, 38, -76, 76].map(function (a, i) { return '<path d="M0 0C-7 -14 -7 -36 0 -56C7 -36 7 -14 0 0Z" transform="rotate(' + a + ') scale(' + [1, .86, .86, .66, .66][i] + ')"/>'; }).join('') +
     '</g><path d="M0 0L0 26" stroke="#2fe07a" stroke-width="4" stroke-linecap="round"/></svg>';
@@ -541,7 +583,7 @@ document.addEventListener('click', function (e) {
 });
 document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && menuOpen) { menuOpen = false; render(); } });
 render();
-if (!hasChoice()) showWelcome();
+showWelcome();
 
 // ── Scrollovací príbeh v2: kurzy pršia → radar ich nasáva (SCAN) → vylieva do dvoch stĺpcov (COMPARE) →
 //    dva kurzy sa spoja, záblesk a karta tipu (ALERT). Všetko riadi posun stránky (vyhladený), pohyb častíc čas.
