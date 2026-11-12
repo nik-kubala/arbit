@@ -424,7 +424,7 @@ export class StandalonePlanner extends Planner {
     if (listLane && this.count % 5 === 0) {
       let E = null, eAge = 0;
       for (const l of this.leagues.values()) { if (l.state !== 'empty' || this.inflight.has(l.lid) || l.hold > n) continue; if ((l.lid[0] === 'H' || l.lid[0] === 'V') && !l.route) continue;
-        const a = n - l.visited; if (a >= this.every(l, n) && a > eAge) { E = l; eAge = a; } }
+        const ev = this.every(l, n), a = (n - l.visited) / ev * (LIST_WEIGHT[l.lid[0]] || 1); if (n - l.visited >= ev && a > eAge) { E = l; eAge = a; } }
       if (E) return this.take({kind: 'list', target: E.lid, ...(E.route ? {url: ORIGIN + E.route} : {}), markets: []});
     }
     if (sL < 1) L = null;
