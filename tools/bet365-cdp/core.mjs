@@ -239,6 +239,7 @@ export const STANDALONE_MARKETS = ['h2h', 'totals_2.5', 'ah_-0.5'];      // 'ah_
 // Podiel času medzi zoznamami podľa toho, koľko tipov šport dáva (tabuľka používateľa 11. 11.: tenis 29 %, futbal 1X2 7 %).
 // Naživo 12. 11.: 56 turnajov sa čítalo raz za ~14 min, server drží kurz zo zoznamu 700 s -> časť tenisu stále vypadávala.
 const LIST_WEIGHT = {T: 2.5, H: 1.5, V: 1.5};
+const ALONE_SEC = 6 * 3600;       // súťaž / zápas, ktorý nemá žiadna iná stávkovka: znova až o 6 h
 export class StandalonePlanner extends Planner {
   constructor(getPlan, now, o = {}) {
     super(getPlan, now);
@@ -331,10 +332,12 @@ export class StandalonePlanner extends Planner {
     // Nápoveď servera k zoznamu (používateľ 12. 11.: „potrebujeme aktuálne kurzy“ -> čítať menej vecí, ale častejšie):
     // zápas blízko surebetu -> zoznam každých 75 s; žiadny zápas zoznamu nemá iná stávkovka (padel, čínska liga v čínštine,
     // exotický futbal) -> raz za hodinu. Bez nápovede bežné tempo.
-    const hint = this.o.hints ? this.listHint.get(l.lid) : null;
-    if (!hint || n - hint.at > 7200) return base;
-    if (hint.hot > 0) return Math.min(base, 75);
-    if (!hint.paired && hint.alone > 0) return Math.max(base, 3600);
+    // Používateľ 12. 11.: „také daj rovno preč“ – súťaž, ktorej zápasy nemá žiadna iná stávkovka, sa číta len raz za 6 h
+    // (kontrola, či ju medzičasom niekto nepridal). Zapamätá sa to aj bez čerstvej nápovede (inak by sa po vypršaní nápovede
+    // začala znova čítať naplno a o chvíľu zasa vyradila).
+    const hint = this.o.hints ? this.listHint.get(l.lid) : null, fresh = hint && n - hint.at <= 7200;
+    if (fresh && hint.hot > 0) return Math.min(base, 75);
+    if (this.o.hints && l.aloneAt && n - l.aloneAt < ALONE_SEC && !(fresh && hint.paired > 0)) return Math.max(base, ALONE_SEC);
     return base;
   }
   target(f) { return {event_id: f.event_id, home: f.home, away: f.away, start: f.start, markets: STANDALONE_MARKETS, priority: 1}; }
@@ -392,7 +395,7 @@ export class StandalonePlanner extends Planner {
     // Meranie pokrytia 12. 11. 2026: 73 zo 137 futbalových zápasov Bet365 nemala žiadna iná stávkovka (India, Filipíny, čínska U20…),
     // a predsa dostávali detaily rovnako často ako zápasy, kde surebet môže vzniknúť. Server v pláne posiela pri známych zápasoch
     // prioritu – zapamätá sa (2 h) a určuje len TEMPO detailov; čo čítať, si zberač ďalej hľadá sám.
-    if (this.o.hints) { const lh = this.b().list_hints; if (lh && typeof lh === 'object') for (const k in lh) { const v = lh[k]; if (/^[ETHVJ]\d{1,12}$/.test(k) && v && Number.isInteger(v.paired) && Number.isInteger(v.hot) && Number.isInteger(v.alone)) this.listHint.set(k, {paired: v.paired, hot: v.hot, alone: v.alone, at: n}); } }
+    if (this.o.hints) { const lh = this.b().list_hints; if (lh && typeof lh === 'object') for (const k in lh) { const v = lh[k]; if (/^[ETHVJ]\d{1,12}$/.test(k) && v && Number.isInteger(v.paired) && Number.isInteger(v.hot) && Number.isInteger(v.alone)) this.listHint.set(k, {paired: v.paired, hot: v.hot, alone: v.alone, at: n}); const l = this.leagues.get(k); if (l) { if (v.paired > 0) delete l.aloneAt; else if (v.alone > 0 && !l.aloneAt) { l.aloneAt = n; this.changed = n; } } } }
     if (this.o.hints) { const ts = this.b().targets; for (const t of Array.isArray(ts) ? ts : []) if (t && numId(t.event_id) && Number.isInteger(t.priority)) this.hint.set(t.event_id, {p: t.priority, at: n}); if (this.hint.size > 4000) for (const [k, v] of this.hint) if (n - v.at > 7200) this.hint.delete(k); }
     const cand = new Map(), max = n + this.o.detailHours * 3600;
     for (const f of this.fixtures.values()) {
@@ -402,7 +405,7 @@ export class StandalonePlanner extends Planner {
       // Nápoveď servera (len poradie, nie zoznam práce): 0 = blízko surebetu -> častejšie, 2 = zápas nemá žiadna iná stávkovka
       // -> stačí raz za hodinu. Bez nápovede (plán chýba, zápas server ešte nepozná) ide zápas bežným tempom.
       const hint = this.o.hints ? this.hint.get(f.event_id) : null, p = hint && n - hint.at < 7200 ? hint.p : 1;
-      if (p >= 2) every = Math.max(every, 3600); else if (p <= 0) every = Math.min(every, 180);
+      if (p >= 2) every = Math.max(every, ALONE_SEC); else if (p <= 0) every = Math.min(every, 180);
       cand.set(f.event_id, {t: this.target(f), first: f.first, every});
     }
     for (const t of this.o.serverTargets ? super.details() : []) {
@@ -481,7 +484,7 @@ export class StandalonePlanner extends Planner {
       const lid = l && (typeof l.lid === 'string' ? l.lid : numId(l.id) ? 'E' + l.id : '');       // starší súbor mal len číslo futbalovej ligy
       if (!/^[ETHV]\d{1,12}$/.test(lid) || !this.cat.has(SPORT_OF[lid[0]])) continue;
       this.leagues.set(lid, {lid, name: String(l.name || ''), region: String(l.region || ''), state: ['ok', 'empty'].includes(l.state) ? l.state : 'new',
-        next: Number(l.next) || 0, visited: Number(l.visited) || 0, n: Number(l.n) || 0, hold: 0, ...(typeof l.route === 'string' && LINES_RE.test(l.route) ? {route: l.route} : {})});
+        next: Number(l.next) || 0, visited: Number(l.visited) || 0, n: Number(l.n) || 0, hold: 0, ...(Number(l.aloneAt) > 0 ? {aloneAt: Number(l.aloneAt)} : {}), ...(typeof l.route === 'string' && LINES_RE.test(l.route) ? {route: l.route} : {})});
     }
     for (const f of Array.isArray(s.fixtures) ? s.fixtures : []) if (f && numId(f.event_id) && Number.isFinite(f.start))
       this.fixtures.set(f.event_id, {event_id: f.event_id, home: String(f.home || ''), away: String(f.away || ''), start: f.start, comp: String(f.comp || ''), seen: Number(f.seen) || 0, first: Number(f.first) || Number(f.seen) || 0});

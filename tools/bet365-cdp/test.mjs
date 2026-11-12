@@ -336,7 +336,7 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     for (const id of ['T901', 'T902', 'T903', 'T904']) LH.leagues.set(id, {lid: id, name: id, region: '', state: 'ok', next: clock + 3600, visited: clock, n: 3, hold: 0});
     assert.equal(LH.next('lists'), null); assert.equal(LH.listHint.size, 3, 'neplatný kľúč sa neberie');
     const ev = id => LH.every(LH.leagues.get(id), clock);
-    assert.deepEqual([ev('T901'), ev('T902'), ev('T903'), ev('T904')], [75, 3600, 150, 150]);
+    assert.deepEqual([ev('T901'), ev('T902'), ev('T903'), ev('T904')], [75, 21600, 150, 150]);
     assert.deepEqual(LH.stats().list_hints, {hot: 1, paired: 1, alone: 1, unknown: 1});
     const NL = new StandalonePlanner(() => lp, () => clock, {regions: [], sports: [], hints: false});
     NL.leagues.set('T902', {lid: 'T902', name: '', region: '', state: 'ok', next: clock + 3600, visited: clock, n: 3, hold: 0}); NL.next('lists');
