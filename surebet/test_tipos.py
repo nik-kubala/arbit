@@ -166,6 +166,19 @@ class Markets(unittest.TestCase):
         self.assertEqual(set(mk), {"h2h", "dc", "dnb", "totals_0.5", "totals_2.5", "home_totals_0.5", "away_totals_1.5", "btts",
                                    "1h_totals_0.5", "ah_-0.5", "ah_+0.5", "1h_h2h"})
 
+    def test_synottip_draw_is_zero(self):
+        # Synottip: remíza „0“ (1 / 0 / 2), dvojtip 10 / 02 / 12
+        games = [["Zápas", [[["1", 2.1], ["0", 3.4], ["2", 3.3]]]], ["Dvojtip", [[["10", 1.3], ["12", 1.28], ["02", 1.67]]]],
+                 ["1. polčas", [[["1", 2.8], ["0", 2.1], ["2", 3.9]]]]]
+        mk = tipos.markets_of("soccer", "A", "B", games)
+        self.assertEqual(mk["h2h"], {"home": 2.1, "draw": 3.4, "away": 3.3})
+        self.assertEqual(mk["dc"], {"1X": 1.3, "12": 1.28, "X2": 1.67})
+        self.assertEqual(mk["1h_h2h"], {"home": 2.8, "draw": 2.1, "away": 3.9})
+        hk = tipos.markets_of("icehockey", "A", "B", [["Zápas", [[["1", 2.4], ["0", 4.2], ["2", 2.5]]]]])
+        self.assertEqual(hk["h2h_regtime"], {"home": 2.4, "draw": 4.2, "away": 2.5})
+        # zmiešané „X“ aj „0“ v jednom trhu = neznámy tvar, trh sa nepoužije
+        self.assertNotIn("h2h", tipos.markets_of("soccer", "A", "B", [["Zápas", [[["1", 2.1], ["X", 3.4], ["0", 3.4], ["2", 3.3]]]]]))
+
     def test_hockey_regular_time_and_overtime(self):
         games = [["Zápas", [[["1", 2.67], ["X", 4.3], ["2", 2.31]]]], ["Dvojtip", [[["1X", 1.61], ["12", 1.2], ["X2", 1.46]]]],
                  ["Víťaz (vrátane predĺženia a nájazdov)", [[["1", 2.02], ["2", 1.77]]]],

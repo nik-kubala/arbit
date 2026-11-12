@@ -229,7 +229,10 @@ def safe_body(body):
 # ------------------------------------------------------------------ trhy
 
 _NUM = re.compile(r"\(\s*([+-]?\d+(?:[.,]\d+)?)\s*\)\s*$")
-_X12 = {"1": "home", "X": "draw", "2": "away"}
+# Synottip (rovnaký systém ako Tipos) označuje remízu „0“: tipy 1 / 0 / 2 (12. 11. 2026, overené na stránke).
+# Dvojtip 10 / 02 je predpoklad podľa toho istého označenia; iný tvar = trh sa nepoužije (ako doteraz).
+_X12 = {"1": "home", "X": "draw", "0": "draw", "2": "away"}
+_DC = {"1X": "1X", "X2": "X2", "12": "12", "10": "1X", "02": "X2"}
 
 
 def _line(name: str):
@@ -292,7 +295,7 @@ def markets_of(sport: str, home: str, away: str, games: list) -> dict:
             if name == "Zápas":
                 put("h2h", _named(first, _X12), {"home", "draw", "away"})
             elif name == "Dvojtip":
-                put("dc", _named(first, {"1X": "1X", "X2": "X2", "12": "12"}), {"1X", "X2", "12"})
+                put("dc", _named(first, _DC), {"1X", "X2", "12"})
             elif name == "Stávka bez remízy":
                 put("dnb", _named(first, {"1": "home", "2": "away"}), {"home", "away"})
             elif name == "Celkový počet gólov":
@@ -316,7 +319,7 @@ def markets_of(sport: str, home: str, away: str, games: list) -> dict:
             if name == "Zápas":                                          # riadny čas
                 put("h2h_regtime", _named(first, _X12), {"home", "draw", "away"})
             elif name == "Dvojtip":
-                put("dc", _named(first, {"1X": "1X", "X2": "X2", "12": "12"}), {"1X", "X2", "12"})
+                put("dc", _named(first, _DC), {"1X", "X2", "12"})
             elif name == "Víťaz (vrátane predĺženia a nájazdov)":
                 put("h2h", _named(first, {"1": "home", "2": "away"}), {"home", "away"})
             elif name == "Celkový počet gólov":                             # riadny čas
