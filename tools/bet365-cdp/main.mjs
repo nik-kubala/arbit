@@ -160,7 +160,13 @@ async function heartbeat(planner) {
 
 // Vlastné karty: ich čísla si pamätáme v state.json, aby po reštarte programu nepribúdali nové. Cudzích kariet sa nedotýkame.
 const STATE = process.env.SUREBET_STATE || path.join(HERE, 'state.json');
-async function ownTab(name) {
+// Zápisy do state.json idú po jednom: zberače štartujú naraz a bez zámku si navzájom prepísali čísla kariet –
+// po reštarte potom program svoje okná nenašiel, otvoril nové a staré ostali visieť (12. 11. 2026).
+let tabLock = Promise.resolve();
+function locked(fn) { const p = tabLock.then(fn); tabLock = p.catch(() => {}); return p; }
+const ownTab = name => locked(() => ownTabRaw(name));
+const recycleTab = (name, old) => locked(() => recycleTabRaw(name, old));
+async function ownTabRaw(name) {
   let st = {};
   try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (_) {}
   const tabs = await listTabs(cfg.base);
@@ -176,7 +182,7 @@ async function ownTab(name) {
 }
 // Výmena karty za novú (uvoľnenie pamäte): najprv nové okno na pozadí, až potom sa staré zatvorí – Chrome nikdy neostane
 // bez okna automatu. Prihlásenie ostáva (rovnaký profil).
-async function recycleTab(name, old) {
+async function recycleTabRaw(name, old) {
   let st = {};
   try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (_) {}
   const oldId = (st.tabs || {})[name];
