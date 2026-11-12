@@ -1,12 +1,14 @@
 # Surebet zberace (Nike, Fortuna, Tipsport, DOXXbet, Tipos) v samostatnom okne Chrome - Windows.
 # Spusta sa dvojklikom na surebet-zberace.cmd. Zatvorenie cierneho okna program zastavi; okno Chrome ostane otvorene.
-# Bet365 tento balik NEZBIERA (ma vlastny program). Ak uz bezi jeho okno Chrome, zberace sa pripoja k nemu a otvoria si vlastne karty.
+# Bet365 tento balik NEZBIERA (ma vlastny program). Zberace maju VLASTNY Chrome (port 9223, vlastny profil), aby sa s oknami
+# Bet365 automatu (port 9222) nebili o vykon - 12. 11. 2026: v spolocnom Chrome isli na PC 5-25x pomalsie nez na Macu.
 # Subor je naschval bez diakritiky (funguje pri kazdom nastaveni Windows).
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 Set-Location -LiteralPath $PSScriptRoot
-$Port = 9222
-$ProfDir = Join-Path $env:USERPROFILE 'surebet\bet365-profil'
+$Port = 9223
+$env:SUREBET_CDP_PORT = "$Port"
+$ProfDir = Join-Path $env:USERPROFILE 'surebet\zberace-profil'
 
 function Pause-Exit($msg) { if ($msg) { Write-Host $msg }; Read-Host 'Stlac Enter na zatvorenie' | Out-Null; exit 1 }
 
@@ -73,7 +75,7 @@ function Start-AutomatChrome {
   for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Seconds 1; if (Port-Up) { break } }
   if (-not (Port-Up)) { Write-Host 'Chrome zatial neodpoveda na ladiacom porte - program to bude skusat sam kazdych 5 s.' }
 }
-if (Port-Up) { Write-Host 'Okno Chrome automatu uz bezi - pripajam sa k nemu.' } else { Start-AutomatChrome }
+if (Port-Up) { Write-Host 'Chrome zberacov uz bezi - pripajam sa k nemu.' } else { Start-AutomatChrome }
 
 # Pocitac neusne, kym program bezi. Monitor sa moze vypnut.
 try {
@@ -90,7 +92,7 @@ while ($true) {
   & node main.mjs
   $code = $LASTEXITCODE
   if ($code -eq 76) {
-    Write-Host 'Chrome automatu nebezi - spustam ho znova.'
+    Write-Host 'Chrome zberacov nebezi - spustam ho znova.'
     if (-not (Port-Up)) { Start-AutomatChrome }
     Start-Sleep -Seconds 2
     continue
