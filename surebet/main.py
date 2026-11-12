@@ -1021,7 +1021,7 @@ def _tipsport_web_check(best):
     (rozšírenie v Chrome používateľa stiahne 1 zápas). Bez odpovede do TIPSPORT_WEB_WAIT s -> ok s poznámkou."""
     from dataclasses import replace
     from .arbitrage import calc_stakes, leg_market
-    from .matcher import similarity
+    from .matcher import orientation, similarity
     from .providers import extension as ext
     legs = [l for l in best.legs if l.bookmaker == "TipsportCZ"]
     mid = _ts_mid(legs[0].link) if legs else None
@@ -1043,7 +1043,11 @@ def _tipsport_web_check(best):
     data, ts = fresh
     ev = best.event
     home, away, mk = ext.tipsport_markets(data, ev.sport)
-    swapped = (similarity(home, ev.away) + similarity(away, ev.home)) > (similarity(home, ev.home) + similarity(away, ev.away))
+    side = orientation(home, away, ev.home, ev.away)
+    if side is None:
+        log.info("Tipsport web: %s – %s vs. %s – %s – nejasné, kto je domáci – tip neodoslaný", ev.home, ev.away, home, away)
+        return "reject", best, ""
+    swapped = side == "swapped"
     prices, new_legs, changed = [], [], []
     for l in best.legs:
         if l.bookmaker != "TipsportCZ":
@@ -1453,7 +1457,7 @@ def _tipsport_overlay(events: list) -> None:
     """Ak rozšírenie nedávno (≤ 45 s) stiahlo zápas z tipsport.sk, nahradiť ním kurzy TipsportCZ z PulseScore
     (tie bývajú 1–2 min staré). Nové objekty Quote – zdroje si svoje dáta cachujú."""
     from dataclasses import replace
-    from .matcher import similarity
+    from .matcher import orientation
     from .providers import extension as ext
     d = ext.ROOT / "tipsport"
     if not d.exists():
@@ -1485,7 +1489,10 @@ def _tipsport_overlay(events: list) -> None:
         if ev.sport not in parsed:           # trhy podľa športu (hokej: riadny čas ≠ do rozhodnutia)
             parsed[ev.sport] = ext.tipsport_markets(raw, ev.sport)
         home, away, mk = parsed[ev.sport]
-        swapped = (similarity(home, ev.away) + similarity(away, ev.home)) > (similarity(home, ev.home) + similarity(away, ev.away))
+        side = orientation(home, away, ev.home, ev.away)
+        if side is None:                     # nejasné poradie strán -> čerstvé kurzy nepoužiť (radšej žiadne ako prehodené)
+            continue
+        swapped = side == "swapped"
         for key, outs in ev.markets.items():
             for o, qs in outs.items():
                 for i, q in enumerate(qs):
