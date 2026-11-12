@@ -227,6 +227,28 @@ class Parse(unittest.TestCase):
         evs = tipos.parse([old, self.soccer_detail(1010.0), new])
         self.assertEqual([e.id for e in evs], ["tipos:10"])
 
+    def test_full_list_is_not_overridden_by_older_detail(self):
+        # 12. 11. 2026: zoznam nesie aj ďalšie trhy (GameIds) – starší detail ich neprepíše, novší áno
+        full = [game("Zápas", [X12(4.0, 4.1, 1.83)]), game("Celkový počet gólov", [OU(2.5, 2.2, 1.66)])]
+        e = tipos.parse([self.soccer_detail(1010.0), self.soccer_list(1020.0, games=full)])[0]
+        self.assertEqual(prices(e, "totals_2.5"), {"under": 2.2, "over": 1.66})
+        self.assertEqual(e.markets["totals_2.5"]["over"][0].updated, 1020.0)
+        self.assertEqual(e.markets["home_totals_0.5"]["over"][0].updated, 1010.0)             # čo zoznam nemá, ostáva z detailu
+        e = tipos.parse([self.soccer_list(1020.0, games=full), self.soccer_detail(1030.0)])[0]
+        self.assertEqual(prices(e, "totals_2.5"), {"under": 2.4, "over": 1.55})
+
+    def test_synottip_uses_same_reader(self):
+        from .providers import extension as ext
+        url = "https://sport.synottip.sk/WebServices/Api/SportsBettingService.svc/GetWebStandardEvents"
+        self.assertEqual(ext.book_of(url), "synottip")
+        self.assertEqual(ext.book_of(url.replace("sport.synottip.sk", "tipkurz.etipos.sk")), "tipos")
+        self.assertIsNone(ext.book_of("https://sport.synottip.sk/WebServices/Api/SportsBettingService.svc/GetLiveInitData"))
+        c = dict(self.soccer_list(1000.0), url=url)
+        e = ext.parse_synottip([c])[0]
+        q = e.markets["h2h"]["home"][0]
+        self.assertEqual((e.id, q.bookmaker, q.link, q.ref), ("synottip:9", "Synottip", "https://sport.synottip.sk/zapas/9", "9"))
+        self.assertEqual(ext.parse_tipos([c])[0].markets["h2h"]["home"][0].bookmaker, "Tipos")
+
     def test_detail_of_other_name_is_ignored(self):
         # iný zápas pod rovnakým číslom (nemalo by nastať) sa s kurzami zo zoznamu nespojí
         e = tipos.parse([self.soccer_list(1000.0), self.soccer_detail(1010.0, name="Niekto - Iný")])[0]

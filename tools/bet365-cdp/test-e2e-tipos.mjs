@@ -32,7 +32,7 @@ const inner = (() => {
 })();
 const EMPTY = Buffer.from([0x18, 0x00]).toString('base64');            // zoznam bez zápasov (počet 0)
 const API = '/WebServices/Api/SportsBettingService.svc/';
-const srv = {session: 0, pageLoads: 0, ours: [], inFlight: 0, maxInFlight: 0, denied: 0, okOurs: 0, tokens: [], expireAfter: 5, expired: false};
+const srv = {session: 0, pageLoads: 0, ours: [], inFlight: 0, maxInFlight: 0, denied: 0, okOurs: 0, tokens: [], expireAfter: 4, expired: false};
 const token = () => 'Kluc' + String(srv.session).padStart(3, '0') + 'ABCDEFGHijklmnop_-0123456789';
 const PAGE = `<!doctype html><meta charset="utf-8"><title>Tipos atrapa</title><body>Tipos atrapa<script>
 (async () => {
@@ -94,14 +94,14 @@ try {
   const t0 = Date.now(), LIST = 'https://tipkurz.etipos.sk' + API + 'GetWebStandardEvents', DETAIL = 'https://tipkurz.etipos.sk' + API + 'GetWebStandardEventExt';
   const lists = id => got.items.filter(i => i.url === LIST && i.body === JSON.stringify({CategoryID: String(id)}));
   // 1. prvé kolo: štyri zoznamy + detail hľadaného zápasu; 2. relácia vyprší -> tri odmietnutia -> nové načítanie stránky -> zber pokračuje
-  const want = () => [28, 31, 2, 41].every(id => lists(id).length >= 2) && got.items.filter(i => i.url === DETAIL).length >= 2 && srv.pageLoads >= 2;
+  const want = () => [28, 31, 2, 41].every(id => lists(id).length >= 2) && srv.pageLoads >= 2;
   while (!want() && Date.now() - t0 < 100000) await new Promise(r => setTimeout(r, 250));
   const dbg = () => '\n' + JSON.stringify({pageLoads: srv.pageLoads, session: srv.session, denied: srv.denied, ok: srv.okOurs, calls: srv.ours.map(c => [c.ep.slice(14), c.body.CategoryID || c.body.EventID, c.ok]),
     items: got.items.map(i => [i.url.split('/').pop(), i.body])}) + '\n' + out;
   assert.ok(want(), 'program neposlal všetko očakávané:' + dbg());
   // --- čo išlo na server
-  const det = got.items.find(i => i.url === DETAIL);
-  assert.equal(det.body, '{"EventID":2990614}'); assert.equal(det.data.ReturnValue, SAMPLE); assert.deepEqual(Object.keys(det.data), ['ReturnValue']);
+  assert.equal(got.items.filter(i => i.url === DETAIL).length, 0, 'plné zoznamy: detaily sa nesťahujú');
+  const det = lists(41)[0];
   assert.equal(lists(41)[0].data.ReturnValue, inner); assert.equal(lists(28)[0].data.ReturnValue, EMPTY);
   assert.ok(Math.abs(det.captured_at - Date.now() / 1000) < 120);
   const st = got.items.filter(i => i.url === 'https://tipkurz.etipos.sk/__surebet_state');
@@ -115,20 +115,20 @@ try {
   assert.equal(srv.maxInFlight, 1, 'vždy len jedna požiadavka naraz');
   for (let i = 1; i < srv.ours.length; i++) assert.ok(srv.ours[i].start - srv.ours[i - 1].start >= 170 && srv.ours[i].start >= srv.ours[i - 1].end,
     'tempo najviac 5/s a ďalšia až po odpovedi na predošlú: ' + (srv.ours[i].start - srv.ours[i - 1].start) + ' ms');
-  const first5 = srv.ours.slice(0, 5);
-  assert.deepEqual(first5.map(c => c.ep), ['GetWebStandardEvents', 'GetWebStandardEvents', 'GetWebStandardEvents', 'GetWebStandardEvents', 'GetWebStandardEventExt'], 'najprv zoznamy, potom detail');
+  const first5 = srv.ours.slice(0, 4);
+  assert.ok(first5.every(c => c.ep === 'GetWebStandardEvents'), 'len zoznamy');
   assert.deepEqual(first5.slice(0, 4).map(c => c.body.CategoryID).sort(), ['2', '28', '31', '41']);
   const l0 = first5[0].body;
+  assert.ok(Array.isArray(l0.GameIds) && l0.GameIds.length >= 2, 'v požiadavke sú čísla trhov');
   assert.equal(l0.LanguageID, 17); assert.equal(l0.Top, 1000); assert.equal(l0.Skip, 0); assert.equal(l0.IncludeLiveCategories, false);
   assert.match(l0.From, /^\/Date\(\d{13}\+0100\)\/$/); assert.match(l0.To, /^\/Date\(\d{13}\+0100\)\/$/);
   assert.equal(Number(/\d{13}/.exec(l0.To)[0]) - Number(/\d{13}/.exec(l0.From)[0]), 32 * 3600e3, 'okno 32 hodín');
-  assert.deepEqual({EventID: first5[4].body.EventID, UseLongPolling: first5[4].body.UseLongPolling, TimeStamp: first5[4].body.TimeStamp}, {EventID: 2990614, UseLongPolling: false, TimeStamp: 0});
   assert.ok(first5.every(c => c.ok && /application\/json/.test(c.accept)));
   // --- vypršaná relácia: presne tri odmietnuté požiadavky, potom nové načítanie stránky (žiadne ďalšie skúšanie starým kľúčom)
   assert.equal(srv.denied, 3, 'po troch odmietnutiach program prestane a načíta stránku znova:' + dbg());
   assert.equal(srv.pageLoads, 2);
   const after = srv.ours.slice(srv.ours.findLastIndex(c => !c.ok) + 1);
-  assert.ok(after.length >= 5 && after.every(c => c.ok && c.body.Token === srv.tokens.at(-1)), 'po novom načítaní ide zber ďalej s novým kľúčom stránky');
+  assert.ok(after.length >= 4 && after.every(c => c.ok && c.body.Token === srv.tokens.at(-1)), 'po novom načítaní ide zber ďalej s novým kľúčom stránky');
   assert.match(out, /Tipos: stránka neodpovedá alebo jej relácia vypršala/);
   const state = JSON.parse(fs.readFileSync(tmp + '/tipos-state.json', 'utf8'));
   assert.equal(state.denied, 0, 'po úspešnej požiadavke sa počítadlo odmietnutí vynuluje');
@@ -147,7 +147,7 @@ print(json.dumps({"saved": saved, "files": len(caps), "state": "tipos" in json.l
 `, tmp + '/items.json', tmp + '/ingest'], {cwd: REPO, encoding: 'utf8'});
   const r = JSON.parse(py.trim().split('\n').at(-1));
   assert.equal(r.saved, got.items.length, 'server prijal každú odoslanú položku');
-  assert.equal(r.files, 5, 'štyri zoznamy + jeden detail'); assert.equal(r.state, true);
+  assert.equal(r.files, 4, 'štyri zoznamy'); assert.equal(r.state, true);
   assert.equal(r.events.length, 1);
   assert.deepEqual(r.events[0].slice(0, 4), ['tipos:2990614', 'volleyball', 'Volley Ljubljana', 'Orion Stars']);
   assert.ok(r.events[0][4].includes('h2h') && r.events[0][4].includes('set1_h2h') && r.events[0][4].some(k => k.startsWith('pts_totals_')), 'trhy: ' + r.events[0][4]);
