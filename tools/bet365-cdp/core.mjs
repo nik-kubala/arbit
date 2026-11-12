@@ -61,6 +61,9 @@ const out = {href, visible: document.visibilityState !== 'hidden', en: /Full Tim
 // Oklieštený obsah (11. 11. 2026 naživo): stránka je prihlásená a v jazyku účtu (<html lang="sk">), požiadavka o obsah ide správne
 // (lid=26), no Bet365 väčšinu času vráti obsah ako neprihlásenému – anglické názvy trhov, bez menších líg (detail „stránka už nie je
 // k dispozícii“, odpoveď dĺžky 0) a bez ázijských stávok. foreign = taký obsah vidno; native = futbalová stránka má obsah v jazyku účtu.
+// Odhlásené okno (12. 11. 2026 naživo: po novom spustení Chrome po uspaní PC): v hornej lište je tlačidlo „Prihlásiť“ namiesto
+// zostatku. Zberač vtedy číta len ponuku pre neprihlásených – hlási to v status.json, prihlásenie robí používateľ.
+out.loggedOut = false; { let k = 0; for (const el of document.body && typeof document.body.querySelectorAll === 'function' ? document.body.querySelectorAll('div, button, span, a') : []) { if (++k > 600) break; if (!el.children.length && /^(?:Prihlásiť|Prihlásiť sa|Log In|Login)$/.test((el.textContent || '').trim())) { const b = el.getBoundingClientRect(); if (b.width && b.top >= 0 && b.top < 80) { out.loggedOut = true; break; } } } }
 const hl = String((document.documentElement || {}).lang || '').toLowerCase(), enMarks = /Full Time Result|Asian Lines|Both Teams to Score|Double Chance|To Win Match/.test(text);
 out.foreign = !!hl && !hl.startsWith('en') && enMarks;
 // Plný obsah sa uzná len podľa jasného znaku: názov trhu v jazyku účtu (slovensky „Konečný výsledok“); pri inom jazyku účtu
@@ -138,6 +141,7 @@ export class Planner {
   // Stránky hlásia, aký obsah Bet365 práve vracia (pozri `foreign`/`native` v readExpression).
   note(r) {
     if (!r) return;
+    if (typeof r.loggedOut === 'boolean') { const m = this.mode; if (r.loggedOut) m.outAt = this.now(); else m.inAt = this.now(); }
     const n = this.now(), was = this.degraded();
     if (r.foreign) this.mode.foreignAt = n; else if (r.native) this.mode.nativeAt = n; else return;
     // Niektoré stránky (napr. prehľady oblastí) prídu v jazyku účtu aj počas oklieštěného obsahu (naživo 11. 11.) -> nerozhoduje
@@ -150,7 +154,9 @@ export class Planner {
   }
   // Oklieštený režim: posledný jasný znak (do 10 min) bol cudzojazyčný obsah. Vtedy „zápas nie je k dispozícii“ ani „bez ázijských
   // stávok“ nič nehovorí o skutočnej ponuke Bet365 -> nehlásiť serveru, nezapisovať dlhé čakanie, skúsiť o pár minút znova.
-  degraded() { const n = this.now(), s = (this.mode.samples || []).filter(x => n - x[0] < 600), f = s.filter(x => x[1]).length; return f >= 1 && f * 4 >= s.length; }
+  // Okno je odhlásené: posledná stránka (do 5 min) mala v lište tlačidlo prihlásenia.
+  loggedOut() { const m = this.mode; return !!m.outAt && m.outAt >= (m.inAt || 0) && this.now() - m.outAt < 300; }
+  degraded() { if (this.loggedOut()) return true; const n = this.now(), s = (this.mode.samples || []).filter(x => n - x[0] < 600), f = s.filter(x => x[1]).length; return f >= 1 && f * 4 >= s.length; }
   defer(id, sec) { this.gone.set(id, {n: (this.gone.get(id) || {}).n || 0, until: this.now() + sec}); }
   b() { return this.getPlan()?.bet365 || {}; }
   lists() { const l = this.b().lists; return Array.isArray(l) ? [...new Set(l.filter(listOk))].slice(0, 40) : []; }
@@ -441,7 +447,7 @@ export class StandalonePlanner extends Planner {
     s.hints = {hot: 0, paired: 0, alone: 0, unknown: 0};
     for (const f of this.fixtures.values()) if (f.start > n && f.start <= n + 24 * 3600) { const h = this.hint.get(f.event_id), p = h && n - h.at < 7200 ? h.p : null; s.hints[p == null ? 'unknown' : p <= 0 ? 'hot' : p === 1 ? 'paired' : 'alone']++; }
     // obsah Bet365: 'plný' / 'oklieštený' (anglický, bez menších líg a ázijských stávok) + odkedy (s)
-    const m = this.mode; s.content = this.degraded() ? 'oklieštený' : m.nativeAt ? 'plný' : 'neznámy'; s.content_sec = m.since ? Math.round(n - m.since) : null;
+    const m = this.mode; s.login = this.loggedOut() ? 'ODHLÁSENÝ – prihlás sa na Bet365 v okne automatu' : m.inAt ? 'prihlásený' : 'neznáme'; s.content = this.degraded() ? 'oklieštený' : m.nativeAt ? 'plný' : 'neznámy'; s.content_sec = m.since ? Math.round(n - m.since) : null;
     return s;
   }
   // Stav sa ukladá na disk, aby reštart programu nezačínal katalóg a ligy odznova.
