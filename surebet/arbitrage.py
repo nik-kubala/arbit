@@ -174,6 +174,31 @@ def _best_mixed(outcomes: dict[str, list[Quote]], needed: tuple[str, ...], top: 
     return best
 
 
+FLIP_RATIO = 1.5          # o koľko musí byť jeden tím jasný favorit, aby sa strana brala ako „istá“
+_MAIN_MARKETS = ("h2h_regtime", "h2h")
+
+
+def flipped_books(ev: Event) -> set[str]:
+    """Stávkovky, ktoré majú pri zápase favorita na OPAČNEJ strane než ostatné – tímy sú u nich prehodené
+    (12. 11. 2026: hokej ženy Japonsko – Rakúsko, Tipsport domáci 3.89 vs Fortuna hostia 4.2 = falošný surebet 36 %).
+    Skutočný trh sa v tom, kto je jasný favorit, nelíši; pri nerozhodnom pomere (1 : 1) sa vyradia obe strany."""
+    for market in _MAIN_MARKETS:
+        out = ev.markets.get(market) or {}
+        side: dict[str, int] = {}
+        for book in {q.bookmaker for q in out.get("home", [])} & {q.bookmaker for q in out.get("away", [])}:
+            h = max((q.price for q in out["home"] if q.bookmaker == book and valid_price(q.price)), default=0)
+            a = max((q.price for q in out["away"] if q.bookmaker == book and valid_price(q.price)), default=0)
+            if h > 1 and a > 1:
+                side[book] = 1 if a >= h * FLIP_RATIO else -1 if h >= a * FLIP_RATIO else 0
+        home_fav = {b for b, s in side.items() if s == 1}
+        away_fav = {b for b, s in side.items() if s == -1}
+        if home_fav and away_fav:
+            if len(home_fav) == len(away_fav):
+                return home_fav | away_fav
+            return home_fav if len(home_fav) < len(away_fav) else away_fav
+    return set()
+
+
 def find_surebets(
     events: list[Event],
     total_stake: float = 100.0,
@@ -189,10 +214,12 @@ def find_surebets(
     found: list[Surebet] = []
     for ev in events:
         cache: dict[str, dict] = {}
+        bad = flipped_books(ev)           # stávkovky s prehodenými tímami – ich kurzy sa pri tomto zápase nepoužijú
 
-        def filt(m, ev=ev, cache=cache):
+        def filt(m, ev=ev, cache=cache, bad=bad):
             if m not in cache:
-                cache[m] = {o: _fresh(q, max_age_sec, now, books, exclude) for o, q in ev.markets.get(m, {}).items()}
+                cache[m] = {o: [x for x in _fresh(q, max_age_sec, now, books, exclude) if x.bookmaker not in bad]
+                            for o, q in ev.markets.get(m, {}).items()}
             return cache[m]
         h2h, dc = (filt("h2h"), filt("dc")) if "h2h" in ev.markets and "dc" in ev.markets else ({}, {})
         # Futbalový výsledok posielame výhradne ako tri samostatné stávky 1 / X / 2.

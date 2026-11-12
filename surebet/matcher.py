@@ -162,6 +162,15 @@ CLUB_ALIASES = {
     "club olimpo": "olimpo", "olimpo bahia blanca": "olimpo", "ec kac": "klagenfurt", "kac": "klagenfurt",
     "ec die adler kitzbuhel": "kitzbuhel", "die adler kitzbuhel": "kitzbuhel",
     "kimberley mar del plata": "kimberley", "kimberley de mar del plata": "kimberley",
+    # 12. 11. večer z pair_audit / near_misses (Bet365 sám, hoci zápas majú aj ostatní)
+    "s a e": "uae", "sae": "uae", "b93 copenhagen": "b 93", "b 93 copenhagen": "b 93", "b93": "b 93",
+    "transilvania acad": "transilvania sport academy", "acs axi arena": "axi adunatii copaceni",
+    "axi arena": "axi adunatii copaceni", "electrosid titu": "urban titu",
+    "cso teleajenul valeni de munte": "valenii de munte", "teleajenul valeni de munte": "valenii de munte",
+    "valeni de munte": "valenii de munte", "acs aro muscelul c lung muscel": "aro muscelul campulung",
+    "aro muscelul c lung muscel": "aro muscelul campulung",
+    "us st philbert de grandlieu": "saint philbert", "st philbert de grandlieu": "saint philbert",
+    "la roche sur yon": "la roche", "jyp jyvaskyla": "jyp", "jyvaskyla": "jyp",
 }
 
 
@@ -352,8 +361,12 @@ def _swap_sides(ev: Event) -> None:
 # Tenis: Tipsport má odhadovaný čas podľa poradia na kurte (často ±30–60 min od ostatných);
 # futbal: občas posun o hodinu (časové pásmo u jedného zdroja). Pri väčšom rozdiele musia obe mená sedieť.
 # 8. 11.: Bet365 má pri tenise často začiatok celého programu dňa (13:00), Tipsport odhad (18:00) – až 5 h rozdiel.
-LOOSE_TIME = {"tennis": timedelta(hours=8), "soccer": timedelta(minutes=65), "icehockey": timedelta(minutes=65),
+# 12. 11. večer: Bet365 má pri priateľských zápasoch a nižších ligách začiatok o 2–2,5 h iný než slovenské stávkovky
+# („Kuwait – Syria“ 15:00 vs 17:30, rumunská 3. liga 15:00 vs 13:00). Futbal preto do 3 h, ale nad FAR_TIME len keď
+# OBE mená sedia takmer presne – tím nehrá dva zápasy za deň.
+LOOSE_TIME = {"tennis": timedelta(hours=8), "soccer": timedelta(hours=3), "icehockey": timedelta(minutes=65),
               "volleyball": timedelta(hours=2), "esports": timedelta(minutes=90)}
+FAR_TIME = timedelta(minutes=65)
 
 
 WIDE_SCAN = {"tennis"}          # športy s málo zápasmi – kandidáti z celého okna LOOSE_TIME (nielen ±1 interval)
@@ -395,7 +408,7 @@ def _same_names(a: Event, b: Event, threshold: float, diff: timedelta, loose: bo
                 return rel
             # v2: jeden tím rovnaký, druhý len doplnený („Leotar“ = „Leotar Trebinje“, „Bourges Foot“ = „Bourges Foot 18“);
             # tím nehrá dva zápasy v rozpätí LOOSE_TIME. Markery (ženy, B, U19) sú už overené v similarity.
-            if v2 and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.9:
+            if v2 and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.9 and not (a.sport == "soccer" and diff > FAR_TIME):
                 return rel
             continue
         # obe mená sedia, alebo jedno sedí takmer presne a druhé aspoň čiastočne

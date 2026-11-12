@@ -192,8 +192,9 @@ class HybridTests(unittest.TestCase):
             for o, p in zip(["home", "draw", "away"], prices):
                 e.add_quote("h2h", o, Quote(book, p, None, self.now - age, ref="r", origin=origin))
             return e
-        pin = make("pin:1", "Pinnacle (PS3838)", [3.0, 2.0, 2.0], "pulsescore", 5)
-        ps_f = make("ps-fortuna-sk:9", "FortunaSK", [1.5, 4.0, 4.0], "pulsescore", 10)
+        # kurzy s rovnakým favoritom u oboch (poistka proti prehodeným tímom by opačné strany vyradila): 1.5 / 5.5 / 9.0 = 4 %
+        pin = make("pin:1", "Pinnacle (PS3838)", [1.4, 5.5, 9.0], "pulsescore", 5)
+        ps_f = make("ps-fortuna-sk:9", "FortunaSK", [1.5, 4.0, 6.0], "pulsescore", 10)
         sources, shadow = hybrid_shadow.split([[pin], [ps_f]])
         self.assertEqual(shadow, [ps_f]); self.assertEqual(sources, [[pin], []])
         find = lambda evs: find_surebets(evs, 100, 1, 100)
