@@ -329,6 +329,19 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     assert.equal(NH.next('fast').target.event_id, '9501', 'vypnutá nápoveď = bežné tempo');
     clock -= 1050;
   }
+  // nápoveď servera k zoznamom: blízko surebetu častejšie, zoznam bez inej stávkovky raz za hodinu
+  {
+    const lp = {at: clock, bet365: {enabled: true, version: 2, list_hints: {T901: {paired: 3, hot: 1, alone: 0}, T902: {paired: 0, hot: 0, alone: 4}, T903: {paired: 2, hot: 0, alone: 1}, 'x': {paired: 1, hot: 0, alone: 0}}}};
+    const LH = new StandalonePlanner(() => lp, () => clock, {regions: [], sports: []});
+    for (const id of ['T901', 'T902', 'T903', 'T904']) LH.leagues.set(id, {lid: id, name: id, region: '', state: 'ok', next: clock + 3600, visited: clock, n: 3, hold: 0});
+    assert.equal(LH.next('lists'), null); assert.equal(LH.listHint.size, 3, 'neplatný kľúč sa neberie');
+    const ev = id => LH.every(LH.leagues.get(id), clock);
+    assert.deepEqual([ev('T901'), ev('T902'), ev('T903'), ev('T904')], [75, 3600, 180, 180]);
+    assert.deepEqual(LH.stats().list_hints, {hot: 1, paired: 1, alone: 1, unknown: 1});
+    const NL = new StandalonePlanner(() => lp, () => clock, {regions: [], sports: [], hints: false});
+    NL.leagues.set('T902', {lid: 'T902', name: '', region: '', state: 'ok', next: clock + 3600, visited: clock, n: 3, hold: 0}); NL.next('lists');
+    assert.equal(NL.every(NL.leagues.get('T902'), clock), 180, 'vypnutá nápoveď = bežné tempo');
+  }
   // hokej a volejbal: katalóg nesie adresu stránky súťaže, zoznam sa číta z nej, detaily zápasov sa neplánujú
   {
     const HK = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['hockey', 'volleyball']});

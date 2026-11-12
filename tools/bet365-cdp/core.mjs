@@ -251,7 +251,7 @@ export class StandalonePlanner extends Planner {
     for (const id of Array.isArray(this.o.regions) ? this.o.regions : (this.o.sports.includes('soccer') ? REGIONS : [])) if (numId(String(id))) for (const view of ['near', 'mid']) this.regions.set(id + '|' + view, {id: String(id), view, visited: 0, hold: 0});
     this.merged = new Map();         // 'J12|h2h' -> {near: riadky, mid: riadky} – posledné riadky každého zobrazenia (na zlúčené odoslanie)
     this.cat = new Map(this.o.sports.filter(s => CATALOGS[s]).map(s => [s, {at: 0, tried: 0}]));       // katalóg líg každého športu: kedy načítaný / skúšaný
-    this.changed = 0; this.born = now(); this.hint = new Map();       // číslo zápasu -> {p: priorita z plánu servera, at}
+    this.changed = 0; this.born = now(); this.hint = new Map(); this.listHint = new Map();       // číslo zápasu -> {p: priorita z plánu servera, at}; zoznam -> {paired, hot, alone, at}
     if (this.o.hints === undefined) this.o.hints = true;
   }
   get catalogAt() { return (this.cat.get('soccer') || {at: 0}).at; }
@@ -325,7 +325,15 @@ export class StandalonePlanner extends Planner {
     // (UTR Pro, NCAA volejbal, švédsky a nemecký hokej…) – serveru preto chýbalo 206 tenisových a 63 hokejových zápasov.
     if (l.state === 'empty') return l.lid[0] === 'E' ? this.o.emptySec : Math.min(this.o.emptySec, 900);
     const h = (l.next - n) / 3600;
-    return h < 3 ? 180 : h < 24 ? 270 : h < 72 ? 900 : 2700;       // do 24 h pod 300 s (toľko server drží kurz zo zoznamu ako platný)
+    const base = h < 3 ? 180 : h < 24 ? 270 : h < 72 ? 900 : 2700;       // do 24 h pod 300 s (toľko server drží kurz zo zoznamu ako platný)
+    // Nápoveď servera k zoznamu (používateľ 12. 11.: „potrebujeme aktuálne kurzy“ -> čítať menej vecí, ale častejšie):
+    // zápas blízko surebetu -> zoznam každých 75 s; žiadny zápas zoznamu nemá iná stávkovka (padel, čínska liga v čínštine,
+    // exotický futbal) -> raz za hodinu. Bez nápovede bežné tempo.
+    const hint = this.o.hints ? this.listHint.get(l.lid) : null;
+    if (!hint || n - hint.at > 7200) return base;
+    if (hint.hot > 0) return Math.min(base, 75);
+    if (!hint.paired && hint.alone > 0) return Math.max(base, 3600);
+    return base;
   }
   target(f) { return {event_id: f.event_id, home: f.home, away: f.away, start: f.start, markets: STANDALONE_MARKETS, priority: 1}; }
   details() { const n = this.now(), max = n + this.o.detailHours * 3600; return [...this.fixtures.values()].filter(f => f.start > n && f.start <= max).map(f => this.target(f)); }
@@ -382,6 +390,7 @@ export class StandalonePlanner extends Planner {
     // Meranie pokrytia 12. 11. 2026: 73 zo 137 futbalových zápasov Bet365 nemala žiadna iná stávkovka (India, Filipíny, čínska U20…),
     // a predsa dostávali detaily rovnako často ako zápasy, kde surebet môže vzniknúť. Server v pláne posiela pri známych zápasoch
     // prioritu – zapamätá sa (2 h) a určuje len TEMPO detailov; čo čítať, si zberač ďalej hľadá sám.
+    if (this.o.hints) { const lh = this.b().list_hints; if (lh && typeof lh === 'object') for (const k in lh) { const v = lh[k]; if (/^[ETHVJ]\d{1,12}$/.test(k) && v && Number.isInteger(v.paired) && Number.isInteger(v.hot) && Number.isInteger(v.alone)) this.listHint.set(k, {paired: v.paired, hot: v.hot, alone: v.alone, at: n}); } }
     if (this.o.hints) { const ts = this.b().targets; for (const t of Array.isArray(ts) ? ts : []) if (t && numId(t.event_id) && Number.isInteger(t.priority)) this.hint.set(t.event_id, {p: t.priority, at: n}); if (this.hint.size > 4000) for (const [k, v] of this.hint) if (n - v.at > 7200) this.hint.delete(k); }
     const cand = new Map(), max = n + this.o.detailHours * 3600;
     for (const f of this.fixtures.values()) {
@@ -447,6 +456,8 @@ export class StandalonePlanner extends Planner {
     for (const l of this.leagues.values()) { if (l.state === 'ok') { s.ok++; if (l.lid[0] === 'T') s.tennis++; else if (l.lid[0] === 'H') s.hockey = (s.hockey || 0) + 1; else if (l.lid[0] === 'V') s.volleyball = (s.volleyball || 0) + 1; } else if (l.state === 'empty') s.empty++; else s.fresh++; }
     for (const f of this.fixtures.values()) if (f.start > n && f.start <= n + 24 * 3600) s.soon++;
     // nápoveď servera pri známych futbalových zápasoch do 24 h: koľko je blízko surebetu / má inú stávkovku / nemá nikoho
+    s.list_hints = {hot: 0, paired: 0, alone: 0, unknown: 0};
+    for (const l of this.leagues.values()) if (l.state === 'ok') { const h = this.listHint.get(l.lid); s.list_hints[!h || n - h.at > 7200 ? 'unknown' : h.hot > 0 ? 'hot' : h.paired > 0 ? 'paired' : 'alone']++; }
     s.hints = {hot: 0, paired: 0, alone: 0, unknown: 0};
     for (const f of this.fixtures.values()) if (f.start > n && f.start <= n + 24 * 3600) { const h = this.hint.get(f.event_id), p = h && n - h.at < 7200 ? h.p : null; s.hints[p == null ? 'unknown' : p <= 0 ? 'hot' : p === 1 ? 'paired' : 'alone']++; }
     // obsah Bet365: 'plný' / 'oklieštený' (anglický, bez menších líg a ázijských stávok) + odkedy (s)

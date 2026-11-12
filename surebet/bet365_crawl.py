@@ -77,6 +77,43 @@ def update_known(events, now, path=KNOWN_PATH, every=60):
     return known
 
 
+def list_hints(events, now, closeness=None):
+    """Nápoveď pre nezávislý zberač (12. 11. 2026): pri každom zozname Bet365 (liga, turnaj, súťaž) koľko jeho zápasov má aj
+    iná stávkovka (`paired`), koľko je blízko surebetu (`hot`) a koľko má len Bet365 (`alone`). Zberač podľa toho volí TEMPO
+    čítania zoznamu; čo číta, si hľadá sám. Kľúč = označenie zoznamu (E…, T…, H…, V…, J…)."""
+    from .bet365_chrome import LIST_WHERE, list_parts
+    out = {}
+    for ev in events:
+        if getattr(ev, 'live', False) or ev.start.timestamp() <= now:
+            continue
+        lids, rivals = set(), False
+        for outcomes in ev.markets.values():
+            for rows in outcomes.values():
+                for q in rows:
+                    if q.bookmaker != 'Bet365':
+                        rivals = True
+                    elif getattr(q, 'where', None) == LIST_WHERE and q.link:
+                        parts = list_parts(q.link)
+                        if parts:
+                            lids.add(parts[0])
+        if not lids:
+            continue
+        near = -100
+        if rivals and closeness:
+            try:
+                near = closeness(ev)
+            except Exception:  # noqa: BLE001 – nápoveď nesmie zhodiť plán
+                near = -100
+        for lid in lids:
+            h = out.setdefault(lid, {'paired': 0, 'hot': 0, 'alone': 0})
+            if not rivals:
+                h['alone'] += 1
+            else:
+                h['paired'] += 1
+                h['hot'] += int(near >= -3)
+    return dict(sorted(out.items())[:600])
+
+
 def plan(events, now, enabled, hours=168, closeness=None, known=None, lists=None, list_period=2002, list_sec=180):
     """Plán návštev. `known`: ID zápasov z minulosti – použijú sa, keď PS Bet365 práve nedodáva (429, výpadok)."""
     targets = {}
@@ -151,6 +188,8 @@ def plan(events, now, enabled, hours=168, closeness=None, known=None, lists=None
     ordered = sorted(targets.values(), key=lambda t: (t['priority'], t['start'], t['event_id']))
     out = dict(enabled=bool(enabled), version=2, targets=ordered[:500], total=len(ordered),
                horizon_hours=min(hours or 168, 168), diag=diag)
+    if enabled:
+        out['list_hints'] = list_hints(events, now, closeness)
     if enabled and lists:
         # Automat z nich skladá adresu sám (iba J/E + číslice); nič iné sa do adresy nedostane.
         out.update(lists=[x for x in dict.fromkeys(lists) if re.fullmatch(r'[JET]\d{1,12}', str(x))][:40],
