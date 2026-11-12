@@ -260,7 +260,8 @@
       // Severoamerický hokej (NHL, AHL): Bet365 píše „COL Avalanche – OTT Senators“ = skratka mesta + prezývka a HOSTIA sú prví
       // (naživo 12. 11. 2026: 6 zo 6 zápasov AHL opačne ako u ostatných stávkoviek, žiadny zápas NHL/AHL sa nespároval).
       // Skratka sa rozpíše na mesto a poradie sa otočí (domáci prví) – ceny sa otočia s ním.
-      const us = hockey && names.every(n => US_TEAM.test(n));
+      // Len známe skratky miest: „HC Odeschyna – HC Šeršni“ (Ukrajina) vyzerá rovnako, ale nie je to severoamerický zápis.
+      const us = hockey && names.every(n => { const m = US_TEAM.exec(n); return !!m && Object.prototype.hasOwnProperty.call(US_CITY, m[1]); });
       if (us) { names.forEach((n, i) => { const m = US_TEAM.exec(n); names[i] = (US_CITY[m[1]] || m[1]) + ' ' + m[2]; }); names.reverse(); }
       let day = null;
       for (const d of days) if (typeof d.compareDocumentPosition === 'function' && (d.compareDocumentPosition(el) & 4)) day = d;
