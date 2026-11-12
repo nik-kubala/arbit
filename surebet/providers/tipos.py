@@ -350,7 +350,7 @@ def _teams(sport: str, name: str):
     return (home, away) if home and away else None
 
 
-def parse(caps: list[dict]) -> list[Event]:
+def parse(caps: list[dict], book: str = BOOK, link_fmt: str = LINK, prefix: str = "tipos") -> list[Event]:
     """Zápasy z uložených odpovedí. Zápas musí byť v NAJNOVŠOM zozname svojho športu (inak už nie je v ponuke);
     detail pridáva ďalšie trhy. Hlavný trh (1 / X / 2, víťaz) sa berie z novšej z oboch odpovedí – keď ho novší
     zoznam nemá, je zatvorený a nepoužije sa ani starší z detailu."""
@@ -392,13 +392,15 @@ def parse(caps: list[dict]) -> list[Event]:
                 for k, v in markets_of(sport, raw_home, raw_away, det[1].get("games") or []).items():
                     if k == main and ts_l >= ts_d:
                         continue                              # novší zoznam rozhoduje o hlavnom trhu (aj keď ho nemá)
+                    if k in final and ts_l >= ts_d:
+                        continue                              # 12. 11. 2026: zoznam už nesie aj ďalšie trhy – starší detail ich neprepíše
                     final[k] = (v, ts_d)
             if not final:
                 continue
-            ev = Event(f"tipos:{e['id']}", sport, " / ".join(path[1:]), teams[0], teams[1], start)
-            link, ref = LINK.format(e["id"]), str(e["id"])
+            ev = Event(f"{prefix}:{e['id']}", sport, " / ".join(path[1:]), teams[0], teams[1], start)
+            link, ref = link_fmt.format(e["id"]), str(e["id"])
             for key, (prices, ts) in final.items():
                 for o, p in prices.items():
-                    ev.add_quote(key, o, Quote(BOOK, float(p), link, ts, None, ref, origin="chrome"))
+                    ev.add_quote(key, o, Quote(book, float(p), link, ts, None, ref, origin="chrome"))
             out[e["id"]] = ev
     return list(out.values())

@@ -926,6 +926,17 @@ def create_app() -> Flask:
         out = info_channel.welcome(t) if data.get("welcome") else info_channel.post(t)
         return jsonify(ok=not out.startswith(("Odoslanie zlyhalo", "Uvítací kanál nie", "Telegram")), output=out)
 
+    @app.post("/api/info-pin")
+    def info_pin():
+        """Pripne správu v uvítacom kanáli: {"mid": 5}."""
+        from . import info_channel
+        _info_cfg()
+        mid = (request.get_json(force=True) or {}).get("mid")
+        if not str(mid or "").isdigit():
+            return jsonify(ok=False, output="mid?"), 400
+        out = info_channel.pin(int(mid))
+        return jsonify(ok=out.startswith("Pripnuté"), output=out)
+
     @app.get("/api/guide-check")
     def guide_check():
         """Je pripnutá správa v kanáli aktuálny návod?"""

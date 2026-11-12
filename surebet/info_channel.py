@@ -122,3 +122,14 @@ def welcome(text: str) -> str:
     """Uvítací príspevok – pripnutý, opakovane sa len prepíše."""
     from .guide import pin_post
     return pin_post(config.TELEGRAM_INFO_CHAT_ID, "welcome", text, "👋")
+
+
+def pin(mid: int) -> str:
+    """Pripne už odoslanú správu v uvítacom kanáli (bez upozornenia, ostatné pripnuté ostávajú)."""
+    from .guide import _api
+    if not config.TELEGRAM_INFO_CHAT_ID:
+        return "Uvítací kanál nie je nastavený (TELEGRAM_INFO_CHAT_ID)."
+    r = _api("pinChatMessage", chat_id=config.TELEGRAM_INFO_CHAT_ID, message_id=int(mid), disable_notification=True)
+    if r.get("ok"):
+        return f"Pripnuté (správa {mid})."
+    return "Pripnutie zlyhalo: " + str(r.get("description", r))[:200]

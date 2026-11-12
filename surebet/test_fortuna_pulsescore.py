@@ -117,7 +117,7 @@ class FortunaTests(unittest.TestCase):
     def test_config_switches_only_fortuna_and_uses_its_own_endpoint(self):
         from .main import build_providers
         with patch.multiple(config, PROVIDERS=["extension", "fortuna"], EXTENSION_BOOKS=["fortuna", "nike", "doxxbet"], TIPSPORT_WEB_FEED=False,
-                            TIPOS_FEED=False,
+                            TIPOS_FEED=False, SYNOTTIP_FEED=False,
                             PULSESCORE_BOOKS=["fortuna-sk"], PULSESCORE_KEY="test",
                             PULSESCORE_BOOKS_SPORTS=["soccer"], MAX_HOURS_AHEAD=0):
             providers = build_providers(False)
