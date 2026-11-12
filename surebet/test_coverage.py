@@ -36,5 +36,23 @@ class CoverageTests(unittest.TestCase):
         self.assertNotIn('_only', s)
 
 
+class PairAuditTests(unittest.TestCase):
+    def test_finds_likely_same_match(self):
+        from .main import _pair_audit
+        a = Event('a', 'icehockey', 'AHL', 'Colorado Eagles', 'Abbotsford Canucks', NOW + timedelta(hours=3))
+        a.add_quote('h2h', 'home', Quote('Bet365', 2.0, None, NOW.timestamp()))
+        b = Event('b', 'icehockey', 'AHL', 'Abbotsford', 'Colorado Eagles', NOW + timedelta(hours=3))
+        b.add_quote('h2h', 'home', Quote('NikeSK', 2.0, None, NOW.timestamp()))
+        far = Event('c', 'icehockey', 'AHL', 'Abbotsford', 'Colorado Eagles', NOW + timedelta(hours=9))     # iný čas
+        far.add_quote('h2h', 'home', Quote('NikeSK', 2.0, None, NOW.timestamp()))
+        lone = Event('d', 'icehockey', 'Liga X', 'Úplne Iný', 'Tím Bez Páru', NOW + timedelta(hours=3))
+        lone.add_quote('h2h', 'home', Quote('Bet365', 2.0, None, NOW.timestamp()))
+        out = _pair_audit([a, b, far, lone])['icehockey']
+        self.assertEqual((out['alone'], out['candidates']), (2, 1))
+        self.assertIn('Colorado Eagles – Abbotsford Canucks', out['rows'][0][1])
+        self.assertIn('[NikeSK]', out['rows'][0][2])
+        self.assertEqual(out['leagues'], {'AHL': 1, 'Liga X': 1})
+
+
 if __name__ == '__main__':
     unittest.main()

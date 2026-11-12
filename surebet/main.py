@@ -783,6 +783,54 @@ def _coverage(events: list, book: str = "Bet365", now: float | None = None, samp
     return out
 
 
+def _pair_audit(events: list, book: str = "Bet365", limit: int = 120) -> dict:
+    """Audit párovania (12. 11. 2026): ku každému zápasu, ktorý má LEN `book`, najpodobnejší zápas bez `book` v rovnakom čase
+    (futbal/hokej/volejbal ±65 min, tenis ±8 h). Vysoké skóre = takmer isto ten istý zápas, ktorý sa nespároval kvôli zápisu mena;
+    `leagues` = v ktorých súťažiach `book` ostáva sám (s počtom) – kandidáti na chýbajúci preklad alebo iný názov."""
+    from zoneinfo import ZoneInfo
+    from .matcher import similarity
+    tz = ZoneInfo("Europe/Bratislava")
+    alone: dict[str, list] = {}
+    rest: dict[str, list] = {}
+    for ev in events:
+        if getattr(ev, "live", False):
+            continue
+        books = {q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs}
+        if not books:
+            continue
+        if books == {book}:
+            alone.setdefault(ev.sport, []).append(ev)
+        elif book not in books:
+            rest.setdefault(ev.sport, []).append((ev, sorted(books)))
+    out: dict[str, dict] = {}
+    for sport, evs in alone.items():
+        tol = 8 * 3600 if sport == "tennis" else 65 * 60
+        rows, leagues = [], {}
+        for ev in evs:
+            leagues[ev.league] = leagues.get(ev.league, 0) + 1
+            t = ev.start.timestamp()
+            best = None
+            for other, books in rest.get(sport, []):
+                if abs(other.start.timestamp() - t) > tol:
+                    continue
+                direct = min(similarity(ev.home, other.home), similarity(ev.away, other.away))
+                swapped = min(similarity(ev.home, other.away), similarity(ev.away, other.home))
+                one = max(similarity(ev.home, other.home), similarity(ev.away, other.away),
+                          similarity(ev.home, other.away), similarity(ev.away, other.home))
+                score = max(direct, swapped, 0.5 * one)      # jedno meno sedí úplne = polovičné skóre (druhé je zapísané inak)
+                if best is None or score > best[0]:
+                    best = score, other, books, swapped > direct
+            if best and best[0] >= 0.45:
+                score, other, books, sw = best
+                rows.append((round(score, 2), f"{ev.start.astimezone(tz):%d.%m %H:%M} {ev.home} – {ev.away} · {ev.league}"[:130],
+                             f"{other.start.astimezone(tz):%d.%m %H:%M} {other.home} – {other.away} · {other.league} [{', '.join(books)}]"[:170],
+                             "opačné poradie" if sw else ""))
+        rows.sort(key=lambda r: -r[0])
+        out[sport] = {"alone": len(evs), "candidates": len(rows), "rows": [list(r) for r in rows[:limit]],
+                      "leagues": dict(sorted(leagues.items(), key=lambda x: -x[1])[:40])}
+    return out
+
+
 def _market_families(events: list) -> dict:
     """Diagnostika: koľko kurzov má každá stávkovka v každom druhu trhu a športe (napr. icehockey rt_totals)."""
     from .markets import split_prefix
@@ -2092,6 +2140,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "b365_budget": _safe(_b365_budget),
             "pairs": _safe(_pair_stats, events) if not live else None,
             "coverage": _safe(_coverage, events) if not live else None,
+            "pair_audit": _safe(_pair_audit, events) if not live else None,
             "league_gaps": _safe(_league_gaps, events) if not live else None,
             "market_families": _safe(_market_families, events) if not live else None,
             "near_misses": _safe(_near_misses, events) if not live else None,
