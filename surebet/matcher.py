@@ -107,6 +107,8 @@ COUNTRIES_CS = {
     "kolumbie": "colombia", "ekvador": "ecuador", "egypt": "egypt", "slovakia": "slovakia",
 }
 STOPWORDS |= {"republic", "bk", "nk", "hk", "if", "ik", "zbrojovka"}   # "Czech Republic" = "Česko", "BK Hacken" = "Häcken"
+COUNTRY_PHRASES.update({"pobr slonoviny": "ivory coast", "sev macedonsko": "north macedonia", "sev irsko": "northern ireland"})
+_COUNTRY_EN = set(COUNTRIES_CS.values()) | set(COUNTRY_PHRASES.values()) | {"skotsko", "scotland", "ukraine", "germany", "sweden"}
 CITY = {"munich": "munchen", "prague": "praha", "vienna": "wien", "cologne": "koln", "turin": "torino",
         "milan": "milano", "rome": "roma", "lisbon": "lisboa", "belgrade": "beograd", "warsaw": "warszawa",
         "bucharest": "bucuresti", "bukurest": "bucuresti", "bukarest": "bucuresti"}
@@ -147,7 +149,16 @@ CLUB_ALIASES = {
     "kridla sovietov": "krylia sovetov", "sibirski snajperi": "sibirskie snaipery",
     "torpedo nn": "novgorod", "torpedo nizhny novgorod": "novgorod", "torpedo n novgorod": "novgorod",
     "ak bars kazan": "ak bars", "tec universitario": "tecnico universitario", "tecnico un": "tecnico universitario",
+    # 12. 11. z merania pokrytia (near_misses): hokej a volejbal
+    "hv71": "hv 71", "zsc lions": "zurich", "zsc": "zurich", "ciudad voley": "ciudad de buenos aires",
 }
+
+
+def _is_country(name: str) -> bool:
+    """Je to názov krajiny (slovensky, česky alebo anglicky)? Podľa slovníkov vyššie."""
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    plain = " ".join(re.sub(r"[^a-z ]", " ", plain).split())
+    return bool(plain) and (plain in COUNTRY_PHRASES or plain in COUNTRIES_CS or plain in _COUNTRY_EN)
 
 
 def normalize(name: str, v2: bool | None = None) -> str:
@@ -164,6 +175,14 @@ def _normalize(name: str, v2: bool) -> str:
         name = re.sub(r"\s+ž\.?$", " women", name, flags=re.I)
         # Bet365: „Everton (Ž)“ = ženy
         name = re.sub(r"\s*\(\s*ž\s*\)", " women", name, flags=re.I)
+        # 12. 11. 2026 (meranie pokrytia): Bet365 po slovensky „Boca Juniors rezervný tím“, Niké „Boca Juniors rez.“,
+        # Bet365 po anglicky „… Reserves“ – ten istý tím
+        name = re.sub(r"\s+(?:rezervn[ýy] t[íi]m|rez\.?)$", " reserves", name, flags=re.I)
+        # Niké píše vekové reprezentácie bez „U“: „Island 21“, „Nemecko 19“ = „Island U21“. Len za názvom krajiny
+        # (kluby ako „Hannover 96“ či „Paderborn 07“ ostávajú).
+        m_age = re.fullmatch(r"(.+?)\s+(1[7-9]|2[0-3])", name.strip())
+        if m_age and _is_country(m_age.group(1)):
+            name = f"{m_age.group(1)} U{m_age.group(2)}"
         # krajina klubu v zátvorke („Alianza FC (SLV)“ / „Alianza FC(SAL)“) – stávkovky ju píšu rôzne, nič nerozlišuje
         name = re.sub(r"\s*\(\s*[A-Z]{3}\s*\)", "", name)
         name = _BR_STATE.sub(lambda m: " zz" + m.group(1).lower(), name)
