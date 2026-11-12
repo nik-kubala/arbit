@@ -340,7 +340,10 @@ export class StandalonePlanner extends Planner {
       // Nová súťaž sa číta prednostne (jedna stránka, potom už vieme, či a kedy sa v nej hrá) – naživo 11. 11. pri plnom vyťažení
       // 45 nových súťaží hokeja/volejbalu 6 minút neprišlo na rad. Tenis (29 % tipov) má miernu prednosť pred ostatnými zoznamami.
       const s = l.state === 'new' ? 3 + Math.max(0, n - (l.added || n)) / 600 : (n - l.visited) / this.every(l, n) * (l.lid[0] === 'T' ? 1.3 : 1);
-      if (s <= sL) continue;
+      // Skúšanie prázdnej súťaže nesmie predbehnúť skutočnú prácu: po dlhšej prestávke (noc, pauza) mali desiatky prázdnych súťaží
+      // obrovské skóre a detaily zápasov sa 10 minút nedostali na rad (naživo 12. 11.). Strop 1,2 = idú, keď nič naliehavejšie nie je.
+      const sc = l.state === 'empty' ? Math.min(s, 1.2) : s;
+      if (sc <= sL) continue;
       // Ďalšie trhy (góly, obidva skórujú, dvojitá šanca) Bet365 v zozname futbalovej ligy ponúka len pri blízkych zápasoch: skúšať
       // ich iba keď sa v lige hrá do marketHours a trh tam pri poslednej návšteve nechýbal (inak hodinu neskúšať). Tenis: len víťaz.
       const near = l.lid[0] === 'E' && l.state === 'ok' && l.next - n < this.o.marketHours * 3600;
@@ -348,7 +351,7 @@ export class StandalonePlanner extends Planner {
       // Hokej: po hlavnej stránke (víťaz a góly s predĺžením) aj záložka „3 možnosti“ = výsledok v riadnom čase – len ten sa dá
       // porovnať s Tipsportom, Niké a Fortunou (backtest 11. 11.: 15 spoločných zápasov, 0 spoločných trhov).
       const extra = l.lid[0] === 'H' && l.state === 'ok' ? ['regtime'] : near ? this.o.markets : [];
-      L = {kind: 'list', target: l.lid, ...(l.route ? {url: ORIGIN + l.route} : {}), markets: extra.filter(m => !(l.no && l.no[m] > n))}; sL = s;
+      L = {kind: 'list', target: l.lid, ...(l.route ? {url: ORIGIN + l.route} : {}), markets: extra.filter(m => !(l.no && l.no[m] > n))}; sL = sc;
     }
     // Prehľady oblastí: „najbližších 12 hodín“ častejšie (aj s ďalšími trhmi), bežné zobrazenie redšie.
     for (const r of this.regions.values()) {
