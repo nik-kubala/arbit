@@ -439,7 +439,7 @@ export class StandalonePlanner extends Planner {
         if (!r) return;
         r.visited = n;
         if (status !== 'done' && !/nie je dostupný/.test((res && res.reason) || '')) r.hold = n + 300;
-        else if (status === 'done' && res && res.extra) for (const m of job.markets || []) if (!(m in res.extra)) (r.no = r.no || {})[m] = n + 3600;
+        else if (status === 'done' && res && res.extra) for (const m of job.markets || []) if (!(m in res.extra)) (r.no = r.no || {})[m] = n + 900;
         return;
       }
       const l = this.leagues.get(job.target);
@@ -449,7 +449,7 @@ export class StandalonePlanner extends Planner {
       if (status === 'skip' && /nie je dostupný/.test((res && res.reason) || '') && this.degraded()) { if (l.state === 'ok') l.hold = n + 300; else { l.state = 'empty'; l.next = 0; l.n = 0; l.visited = n - Math.max(0, this.o.emptySec - 1200); } }
       else if (status === 'skip' && /nie je dostupný/.test((res && res.reason) || '')) { l.state = 'empty'; l.next = 0; l.n = 0; }       // Bet365: liga teraz nemá zápasy
       else if (status !== 'done') l.hold = n + 300;       // stránka sa nenačítala: skúsiť o 5 min, stav nemeniť
-      else if (res && res.extra) for (const m of job.markets || []) if (!(m in res.extra)) (l.no = l.no || {})[m] = n + 3600;       // trh, ktorý liga práve nemá
+      else if (res && res.extra) for (const m of job.markets || []) if (!(m in res.extra)) (l.no = l.no || {})[m] = n + 900;       // trh, ktorý liga práve nemá
       this.changed = n;
       return;
     }
@@ -578,9 +578,10 @@ async function visitList(job, d, url, entered) {
   const lines = job.target[0] === 'H' || job.target[0] === 'V';
   const tag = lines ? 'C' + job.target.slice(1) : job.target[0] === 'T' ? 'E' + job.target.slice(1) : job.target;
   const memOk = m => { const ids = m && typeof m.key === 'string' ? (m.key.match(lines ? /#C\d+(?=#)/g : /#[JE]\d+(?=#)/g) || []).map(x => x.slice(1)) : []; return !ids.length || ids.includes(tag); };
+  let tabTries = 0, dead = false;
   let lim = 5;       // koľko sekúnd čakať na ďalší trh (po priamom načítaní adresy dlhšie ako po prepnutí záložky)
   const advance = async now => {       // ďalší trh, ktorého záložka na stránke je; null = hotovo
-    for (mi++; mi < markets.length; mi++) {
+    for (mi++; mi < markets.length && !dead; mi++) {
       // Hokej, riadny čas: popisy záložiek chodia v rôznych jazykoch („3 možnosti“, „3-Way“, „3 esélyes“ – naživo 11. 11.),
       // adresa je však vždy rovnaká -> stránka sa otvorí priamo adresou, žiadne hľadanie podľa textu.
       if (markets[mi] === 'regtime' && job.target[0] === 'H' && typeof d.tab.navigate === 'function') {
@@ -589,7 +590,7 @@ async function visitList(job, d, url, entered) {
       }
       lim = 5;
       let c = 'none'; try { c = await d.tab.evaluate(tabExpression(LIST_TABS[markets[mi]], 0)); } catch (_) { if (d.tab.closed) return {status: 'closed'}; }
-      if (c === 'clicked') { rows = -1; last = null; stageAt = d.now(); return null; }
+      if (c === 'clicked') { rows = -1; last = null; stageAt = d.now(); tabTries = 0; return null; }
     }
     return {status: 'done', rows: counts.h2h || 0, extra: counts, en, t: {...t, lists: +(d.now() - entered).toFixed(2)}};
   };
@@ -610,7 +611,12 @@ async function visitList(job, d, url, entered) {
         let seen = ''; try { seen = decodeURIComponent(new URL(r.href).hash).slice(0, 80); } catch (_) {}
         return {status: 'fail', reason: 'karta ukazuje inú adresu (' + seen + ' namiesto ' + job.target + ')'};
       }
-      if (mi && sAge >= lim) { const fin = await advance(now); if (fin) return fin; }
+      // Záložka sa neprepla (naživo 12. 11.: pri pomalšom načítaní stránka na prvé kliknutie ešte nereaguje a zberač potom hodinu
+      // nečítal góly, oba dajú gól ani dvojitú šancu) -> po 1,5 s kliknúť znova, najviac dvakrát.
+      if (mi && lim === 5 && sAge >= 1.5 && tabTries < 1) { tabTries++; try { await d.tab.evaluate(tabExpression(LIST_TABS[market], 0)); } catch (_) {} stageAt = d.now(); continue; }
+      // Ani druhé kliknutie záložku neprepne = záložky na tejto stránke teraz nereagujú (oklieštený obsah): ďalšie trhy tejto
+      // návštevy už neskúšať (každý by stál ďalších 6 s).
+      if (mi && sAge >= Math.min(lim, 3)) { if (lim === 5) dead = true; const fin = await advance(now); if (fin) return fin; }
       continue;
     }
     if (t.route == null) t.route = +age.toFixed(2);
