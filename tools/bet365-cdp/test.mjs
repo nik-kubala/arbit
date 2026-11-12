@@ -248,7 +248,7 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     assert.equal(TN.setCatalog(Array.from({length: 6}, (_, i) => ['ATP Tour', 'Turnaj ' + i, String(300 + i)]).concat([['Virtuálny tenis', 'Rockville', '399']]), 'tennis'), true); TN.finish(c, 'done', {});
     assert.equal(TN.leagues.size, 6); const t1 = TN.next('lists'); assert.equal(t1.target, 'T300'); assert.deepEqual(t1.markets, []);
     TN.observeList('T300', {rows: [{league: 'Turnaj 0'}]}, {rows: [['9001', 'A', 'B', bc(clock + 1800), '']]}); TN.finish(t1, 'done', {extra: {h2h: 1}});
-    assert.equal(TN.leagues.get('T300').state, 'ok'); assert.equal(TN.fixtures.size, 0, 'tenis nejde do detailov'); assert.equal(TN.every(TN.leagues.get('T300'), clock), 180);
+    assert.equal(TN.leagues.get('T300').state, 'ok'); assert.equal(TN.fixtures.size, 0, 'tenis nejde do detailov'); assert.equal(TN.every(TN.leagues.get('T300'), clock), 90);
     const TN2 = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['soccer', 'tennis']}); TN2.load(JSON.parse(JSON.stringify(TN.dump())));
     assert.equal(TN2.leagues.get('T300').state, 'ok'); assert.equal(TN2.cat.get('tennis').at, TN.cat.get('tennis').at);
     // starší uložený stav (len čísla futbalových líg) sa načíta
@@ -284,7 +284,7 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     const rl = await visit({kind: 'list', target: 'E300'}, dl);
     assert.equal(rl.status, 'skip'); assert.ok(/čitateľné/.test(rl.reason)); assert.ok(dl.clock < 12, 'bez čakania 30 s: ' + dl.clock); assert.deepEqual(got, [['E300', null, 1]]);
     const H = new StandalonePlanner(() => noPlan, () => clock, {regions: []}); H.observeList('E300', null, {rows: [['8001', 'A', 'B', bc(clock - 600), 'L']]});
-    assert.equal(H.leagues.get('E300').state, 'ok'); assert.equal(H.every(H.leagues.get('E300'), clock), 2700, 'liga len so zápasmi naživo sa číta zriedka');
+    assert.equal(H.leagues.get('E300').state, 'ok'); assert.equal(H.every(H.leagues.get('E300'), clock), 3600, 'liga len so zápasmi naživo sa číta zriedka');
   }
   // oklieštený obsah Bet365 (anglický, bez menších líg): „zápas nie je k dispozícii“ sa serveru nehlási a skúsi sa o 5 min
   {
@@ -336,11 +336,11 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     for (const id of ['T901', 'T902', 'T903', 'T904']) LH.leagues.set(id, {lid: id, name: id, region: '', state: 'ok', next: clock + 3600, visited: clock, n: 3, hold: 0});
     assert.equal(LH.next('lists'), null); assert.equal(LH.listHint.size, 3, 'neplatný kľúč sa neberie');
     const ev = id => LH.every(LH.leagues.get(id), clock);
-    assert.deepEqual([ev('T901'), ev('T902'), ev('T903'), ev('T904')], [75, 3600, 180, 180]);
+    assert.deepEqual([ev('T901'), ev('T902'), ev('T903'), ev('T904')], [75, 3600, 150, 150]);
     assert.deepEqual(LH.stats().list_hints, {hot: 1, paired: 1, alone: 1, unknown: 1});
     const NL = new StandalonePlanner(() => lp, () => clock, {regions: [], sports: [], hints: false});
     NL.leagues.set('T902', {lid: 'T902', name: '', region: '', state: 'ok', next: clock + 3600, visited: clock, n: 3, hold: 0}); NL.next('lists');
-    assert.equal(NL.every(NL.leagues.get('T902'), clock), 180, 'vypnutá nápoveď = bežné tempo');
+    assert.equal(NL.every(NL.leagues.get('T902'), clock), 150, 'vypnutá nápoveď = bežné tempo');
   }
   // hokej a volejbal: katalóg nesie adresu stránky súťaže, zoznam sa číta z nej, detaily zápasov sa neplánujú
   {

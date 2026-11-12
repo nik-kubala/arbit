@@ -249,7 +249,7 @@ def validate_list(data, url, now):
             if lid[0] != "H" or not (isinstance(key, str) and re.fullmatch(r"totals_\d\.5", key) and totals_key(key[7:]) == key):
                 continue
             row_sides = ("over", "under")
-        if not ts or now - ts > 900 or not isinstance(prices, dict) or set(prices) != set(row_sides):
+        if not ts or now - ts > 1800 or not isinstance(prices, dict) or set(prices) != set(row_sides):
             continue
         if not lines and (key != (market if market != "totals" else key) or (market == "totals" and not (
                 isinstance(key, str) and re.fullmatch(r"totals_\d\.5", key) and totals_key(key[7:]) == key))):
@@ -322,6 +322,19 @@ def list_starts(rows, captured):
     return out
 
 
+LIST_NEAR_AGE_SEC, LIST_FAR_AGE_SEC = 300, 1800
+
+
+def list_age_limit(start, now, base):
+    """Aký starý kurz zo zoznamu sa ešte berie – podľa času do začiatku (používateľ 12. 11. 2026: blízke zápasy čítať často,
+    vzdialené zriedka, „aj PulseScore to tak robil“). Do 3 h najviac 5 min (kurzy sa hýbu), do 12 h nastavená hodnota
+    (BET365_LIST_MAX_AGE_SEC), ďalej až 30 min – vzdialené kurzy sa menia zriedka a tip sa pred odoslaním aj tak overuje."""
+    hours = (start - now) / 3600
+    if hours < 3:
+        return min(base, LIST_NEAR_AGE_SEC)
+    return base if hours < 12 else max(base, LIST_FAR_AGE_SEC)
+
+
 def list_events(now=None, max_age=None):
     """Zápasy Bet365 s 1/X/2 zo zoznamov zachytených v Chrome – ako ďalší zdroj do párovania."""
     from . import config
@@ -331,14 +344,15 @@ def list_events(now=None, max_age=None):
     now = time.time() if now is None else now
     max_age = config.BET365_LIST_MAX_AGE_SEC if max_age is None else max_age
     newest = {}
-    for cap in ext._load("bet365", max_age):
+    load_age = max(max_age, LIST_FAR_AGE_SEC)
+    for cap in ext._load("bet365", load_age):
         if not isinstance(cap, dict) or not isinstance(cap.get("data"), dict) \
                 or cap["data"].get("schema") != "bet365-list-v1":
             continue
         parts, ts = list_parts(cap.get("url"), True), stamp(cap.get("ts"), now)
         data = validate_list(cap["data"], cap.get("url"), now) if parts and ts else None
         slot = (parts[0], parts[2]) if parts else None
-        if data and now - ts <= max_age and (slot not in newest or ts > newest[slot][0]):
+        if data and now - ts <= load_age and (slot not in newest or ts > newest[slot][0]):
             newest[slot] = ts, parts, data
     best = {}          # (domáci, hostia, začiatok) -> {kľúč trhu: (videné, riadok, adresa)} + údaje zápasu
     for ts, (lid, period, market), data in newest.values():
@@ -348,7 +362,8 @@ def list_events(now=None, max_age=None):
             url = None
         for row, start in zip(data["rows"], list_starts(data["rows"], ts)):
             seen = row["observed_at"]
-            if not start or now - seen > max_age or not now < start.timestamp() <= now + 8 * 86400:
+            if not start or not now < start.timestamp() <= now + 8 * 86400 \
+                    or now - seen > list_age_limit(start.timestamp(), now, max_age):
                 continue
             key = row["home"].casefold(), row["away"].casefold(), start
             slot = best.setdefault(key, dict(row=row, start=start, sport=data["sport"], markets={}))

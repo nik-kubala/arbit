@@ -325,7 +325,9 @@ export class StandalonePlanner extends Planner {
     // (UTR Pro, NCAA volejbal, švédsky a nemecký hokej…) – serveru preto chýbalo 206 tenisových a 63 hokejových zápasov.
     if (l.state === 'empty') return l.lid[0] === 'E' ? this.o.emptySec : Math.min(this.o.emptySec, 900);
     const h = (l.next - n) / 3600;
-    const base = h < 3 ? 180 : h < 24 ? 270 : h < 72 ? 900 : 2700;       // do 24 h pod 300 s (toľko server drží kurz zo zoznamu ako platný)
+    // Podľa času do najbližšieho zápasu súťaže (používateľ 12. 11.: blízke často, vzdialené zriedka). Server berie kurz zo zoznamu
+    // do 3 h najviac 5 min, do 12 h 700 s, ďalej 30 min (bet365_chrome.list_age_limit) – tempo je vždy pod týmito hranicami.
+    const base = h < 1 ? 90 : h < 3 ? 150 : h < 6 ? 300 : h < 12 ? 480 : h < 24 ? 900 : h < 72 ? 1500 : 3600;
     // Nápoveď servera k zoznamu (používateľ 12. 11.: „potrebujeme aktuálne kurzy“ -> čítať menej vecí, ale častejšie):
     // zápas blízko surebetu -> zoznam každých 75 s; žiadny zápas zoznamu nemá iná stávkovka (padel, čínska liga v čínštine,
     // exotický futbal) -> raz za hodinu. Bez nápovede bežné tempo.
@@ -396,7 +398,7 @@ export class StandalonePlanner extends Planner {
     for (const f of this.fixtures.values()) {
       if (f.start <= n || f.start > max) continue;
       const h = (f.start - n) / 3600;
-      let every = h < 3 ? 300 : h < 12 ? 600 : h < 24 ? 1200 : 2400;
+      let every = h < 1 ? 150 : h < 3 ? 300 : h < 6 ? 480 : h < 12 ? 720 : 870;       // detail platí na serveri 900 s
       // Nápoveď servera (len poradie, nie zoznam práce): 0 = blízko surebetu -> častejšie, 2 = zápas nemá žiadna iná stávkovka
       // -> stačí raz za hodinu. Bez nápovede (plán chýba, zápas server ešte nepozná) ide zápas bežným tempom.
       const hint = this.o.hints ? this.hint.get(f.event_id) : null, p = hint && n - hint.at < 7200 ? hint.p : 1;
