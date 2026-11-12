@@ -28,6 +28,7 @@ html{scroll-behavior:smooth}
 .chap .word.out{color:transparent;-webkit-text-stroke:2px #2fe07a}
 @media(max-width:640px){.topnav{gap:10px 14px!important;font-size:12px!important;letter-spacing:.06em!important}.topnav>a[href^="#"]{white-space:nowrap}}
 .chap .cap{text-shadow:0 0 14px #050806,0 0 6px #050806;max-width:560px;margin:22px auto 0;font-size:clamp(16px,2.2vw,20px);color:#a9bcb0;line-height:1.5}
+#ch1 .cap{position:absolute;left:0;right:0;bottom:14%;margin:0 auto;padding:0 20px}
 .chap .eyebrow{color:#2fe07a;font-size:12px;letter-spacing:.4em;margin-bottom:22px}
 .chap .intro{margin:0;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(32px,6.2vw,82px);line-height:1.02;letter-spacing:-.02em;color:#eef8f1;max-width:1100px}
 .chap .intro em{color:#2fe07a;font-style:normal}
@@ -104,9 +105,9 @@ html{scroll-behavior:smooth}
 <h1 class="intro">{{t.h1a}}<em>{{t.h1b}}</em><br>{{t.h1c}}</h1>
 <p class="cap">{{t.lead}}</p>
 </div>
-<div class="chap" id="ch1"><div class="num">01 / 03</div><div class="word">SCAN</div><p class="cap">{{s.c1}}</p></div>
-<div class="chap" id="ch2"><div class="num">02 / 03</div><div class="word">COMPARE</div><p class="cap">{{s.c2}}</p></div>
-<div class="chap" id="ch3"><div class="num">03 / 03</div><div class="word out">ALERT</div><p class="cap">{{s.c3}}</p></div>
+<div class="chap" id="ch1"><div class="num">01 / 03</div><div class="word">{{s.w1}}</div><p class="cap">{{s.c1}}</p></div>
+<div class="chap" id="ch2"><div class="num">02 / 03</div><div class="word">{{s.w2}}</div><p class="cap">{{s.c2}}</p></div>
+<div class="chap" id="ch3"><div class="num">03 / 03</div><div class="word out">{{s.w3}}</div><p class="cap">{{s.c3}}</p></div>
 <canvas id="fx" aria-hidden="true"></canvas>
 <div id="alertcard"><div style="width:100%;max-width:420px;background:#0a110d;border:1px solid #1f3a2a;padding:30px;box-sizing:border-box;box-shadow:0 0 0 6px #0a110d,0 0 0 7px #17261d">
 <div style="font-size:11px;letter-spacing:.3em;color:#7f9387;margin-bottom:18px">{{t.sampleLabel}}</div>
@@ -122,7 +123,7 @@ html{scroll-behavior:smooth}
 </div>
 <div style="margin-top:8px;padding:14px 16px;border:1px solid #1f4a33;color:#6fdc9e;font-size:14px;letter-spacing:.03em">{{t.sampleTotal}}</div>
 </div></div>
-<div id="mq" aria-hidden="true"><div>SUREBET FOUND · SUREBET FOUND · SUREBET FOUND · SUREBET FOUND · SUREBET FOUND · SUREBET FOUND · SUREBET FOUND · SUREBET FOUND · SUREBET FOUND · </div></div>
+<div id="mq" aria-hidden="true"><div>{{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · </div></div>
 <div id="steps" aria-hidden="true"><b></b><b></b><b></b></div>
 <div id="scrollhint">{{s.scroll}} <span aria-hidden="true">↓</span></div>
 <div id="bar"><i></i></div>
@@ -491,12 +492,12 @@ const T = {
 
 
 var S = {
-  cs: { c1: 'Tisíce kurzů z více sázkových kanceláří, obnovovaných průběžně.', c2: 'Stejný zápas, vedle sebe. Většina kurzů se shoduje. Některé ne.', c3: 'Když platí obě strany, upozornění přijde do Telegramu s přesnými vklady.', scroll: 'Posouvat' },
-  sk: { c1: 'Tisíce kurzov z viacerých stávkových kancelárií, obnovovaných priebežne.', c2: 'Ten istý zápas, vedľa seba. Väčšina kurzov sa zhoduje. Niektoré nie.', c3: 'Keď platia obe strany, upozornenie príde do Telegramu s presnými vkladmi.', scroll: 'Posúvať' },
-  en: { c1: 'Thousands of odds from dozens of bookmakers, refreshed every few seconds.', c2: 'The same match, side by side. Most prices agree. Some do not.', c3: 'When both sides pay, the alert lands in your Telegram with exact stakes.', scroll: 'Scroll' },
-  de: { c1: 'Tausende Quoten von Dutzenden Buchmachern, alle paar Sekunden aktualisiert.', c2: 'Dasselbe Spiel, Seite an Seite. Die meisten Quoten stimmen überein. Manche nicht.', c3: 'Wenn beide Seiten zahlen, landet der Alert mit exakten Einsätzen in deinem Telegram.', scroll: 'Scrollen' },
-  fr: { c1: 'Des milliers de cotes de dizaines de bookmakers, actualisées toutes les quelques secondes.', c2: 'Le même match, côte à côte. La plupart des cotes concordent. Certaines non.', c3: 'Quand les deux issues paient, l’alerte arrive sur Telegram avec les mises exactes.', scroll: 'Défiler' },
-  it: { c1: 'Migliaia di quote da decine di bookmaker, aggiornate ogni pochi secondi.', c2: 'La stessa partita, fianco a fianco. Quasi tutte le quote coincidono. Alcune no.', c3: 'Quando entrambi i lati pagano, l’avviso arriva su Telegram con le puntate esatte.', scroll: 'Scorri' }
+  cs: { w1: 'SKEN', w2: 'POROVNEJ', w3: 'SIGNÁL', mq: 'NALEZEN SUREBET', c1: 'Tisíce kurzů z více sázkových kanceláří, obnovovaných průběžně.', c2: 'Stejný zápas, vedle sebe. Většina kurzů se shoduje. Některé ne.', c3: 'Když platí obě strany, upozornění přijde do Telegramu s přesnými vklady.', scroll: 'Posouvat' },
+  sk: { w1: 'SKEN', w2: 'POROVNAJ', w3: 'SIGNÁL', mq: 'NÁJDENÝ SUREBET', c1: 'Tisíce kurzov z viacerých stávkových kancelárií, obnovovaných priebežne.', c2: 'Ten istý zápas, vedľa seba. Väčšina kurzov sa zhoduje. Niektoré nie.', c3: 'Keď platia obe strany, upozornenie príde do Telegramu s presnými vkladmi.', scroll: 'Posúvať' },
+  en: { w1: 'SCAN', w2: 'COMPARE', w3: 'ALERT', mq: 'SUREBET FOUND', c1: 'Thousands of odds from dozens of bookmakers, refreshed every few seconds.', c2: 'The same match, side by side. Most prices agree. Some do not.', c3: 'When both sides pay, the alert lands in your Telegram with exact stakes.', scroll: 'Scroll' },
+  de: { w1: 'SCAN', w2: 'VERGLEICH', w3: 'ALARM', mq: 'SUREBET GEFUNDEN', c1: 'Tausende Quoten von Dutzenden Buchmachern, alle paar Sekunden aktualisiert.', c2: 'Dasselbe Spiel, Seite an Seite. Die meisten Quoten stimmen überein. Manche nicht.', c3: 'Wenn beide Seiten zahlen, landet der Alert mit exakten Einsätzen in deinem Telegram.', scroll: 'Scrollen' },
+  fr: { w1: 'SCAN', w2: 'COMPARE', w3: 'ALERTE', mq: 'SUREBET TROUVÉ', c1: 'Des milliers de cotes de dizaines de bookmakers, actualisées toutes les quelques secondes.', c2: 'Le même match, côte à côte. La plupart des cotes concordent. Certaines non.', c3: 'Quand les deux issues paient, l’alerte arrive sur Telegram avec les mises exactes.', scroll: 'Défiler' },
+  it: { w1: 'SCAN', w2: 'CONFRONTA', w3: 'AVVISO', mq: 'SUREBET TROVATO', c1: 'Migliaia di quote da decine di bookmaker, aggiornate ogni pochi secondi.', c2: 'La stessa partita, fianco a fianco. Quasi tutte le quote coincidono. Alcune no.', c3: 'Quando entrambi i lati pagano, l’avviso arriva su Telegram con le puntate esatte.', scroll: 'Scorri' }
 };
 var KEY = 'ft_market';
 function byId(id) { return MARKETS.filter(function (m) { return m.id === id; })[0]; }
@@ -667,7 +668,7 @@ showWelcome();
         for (var sd = 0; sd < 2; sd++) {
           var bx = sd ? colR : colL, x2 = bx, y2 = y0 + (1 - kr) * -24, al = kr * ga, sz = fs * 1.15, col = '207,224,213';
           if (hot) { if (kHot > .01) { col = '47,224,122'; sz *= 1 + .35 * kHot; }
-            x2 = lerp(bx, w / 2 + (sd ? 52 : -52) * (1 - kFuse * .9), kFuse); y2 = lerp(y2, h * .5, kFuse); sz *= 1 + .5 * kFuse; al *= 1 - kCard;
+            x2 = lerp(bx, w / 2 + (sd ? 52 : -52) * (1 - kFuse * .9), kFuse); y2 = lerp(y2, h * .5, kFuse); sz *= 1 + .5 * kFuse; al *= 1 - seg(p, .72, .765);
             if (kHot > .2 && kFuse < 1) { f.shadowColor = 'rgba(47,224,122,.9)'; f.shadowBlur = 22 * kHot; } }
           else al *= 1 - seg(p, .64, .72);
           if (al > .02) { f.font = '700 ' + sz.toFixed(1) + 'px Manrope, system-ui, sans-serif'; f.fillStyle = 'rgba(' + col + ',' + al.toFixed(3) + ')'; f.fillText(pairs[r][sd], x2, y2); }
@@ -693,7 +694,7 @@ showWelcome();
     set('ch0', 1 - seg(p, .04, .11), -80 * seg(p, .04, .11), 1);
     set('ch1', win(.11, .17, .32, .38), 0, .9 + .25 * seg(p, .11, .38), win(.14, .20, .30, .36), .30 - .34 * seg(p, .11, .24));
     var up2 = seg(p, .40, .48); set('ch2', win(.36, .41, .60, .66), h * (small ? .36 : .37) * up2, 1 - (small ? .25 : .5) * up2, 1 - seg(p, .42, .48), .30 - .34 * seg(p, .36, .46));
-    var up3 = seg(p, .76, .84); set('ch3', win(.64, .70, .95, 1), -h * .36 * up3, 1.15 - .62 * up3, win(.66, .72, .76, .80), .30 - .34 * seg(p, .64, .74));
+    var up3 = seg(p, .76, .84); set('ch3', win(.74, .79, .95, 1), -h * .36 * up3, 1.15 - .62 * up3, win(.76, .80, .81, .84), .30 - .34 * seg(p, .74, .82));
     var card = document.getElementById('alertcard');
     if (card) { card.style.opacity = (kCard * (1 - kEnd)).toFixed(3);
       card.style.transform = 'translate(-50%,-50%) perspective(900px) rotateX(' + ((1 - kCard) * 62).toFixed(1) + 'deg) translateY(' + ((1 - kCard) * 90).toFixed(0) + 'px) scale(' + (.7 + .3 * kCard).toFixed(3) + ')'; }
