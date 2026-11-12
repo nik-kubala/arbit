@@ -645,7 +645,9 @@ async function visitLoop(job, d, url, isList, entered) {
     const clickAsian = altAh && stage === 'asian' && !asked;
     let r;
     try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, clickAsian, keyAsian: clickAsian && !!d.tab.key, diag: stage === 'main' && wantAsian, heads: stage === 'asian',
-      expand: stage === 'main' && !isList && !expanded ? (d.expand || []) : [], expandKey: !!d.tab.key}))); }
+      // Rozbalenie zavretého trhu až 0,6 s po prvom zobrazení cien: hneď pri prvom vykreslení sa stránka ešte prekresľuje (príde živý
+      // kurz) a Enter sa stratil – naživo 12. 11.: Enter odišiel pri všetkých detailoch, dvojitá šanca sa neotvorila ani raz.
+      expand: stage === 'main' && !isList && !expanded && readyAt && now - readyAt >= 0.6 ? (d.expand || []) : [], expandKey: !!d.tab.key}))); }
     catch (e) {
       if (d.tab.closed) return {status: 'closed'};
       if (age >= 20) return {status: 'fail', reason: 'stránka neodpovedá'};
@@ -662,7 +664,7 @@ async function visitLoop(job, d, url, isList, entered) {
     }
     if (t.route == null) t.route = +age.toFixed(2);
     prev = r.prev || []; lastHref = r.href;
-    if (r.expandFocus && !expanded && d.tab.key) { expanded = true; expandedAt = now; try { await d.tab.key('Enter'); } catch (_) {} }
+    if (r.expandFocus && !expanded && d.tab.key) { expanded = true; expandedAt = now; t.exp = +age.toFixed(2); try { await d.tab.key('Enter'); } catch (_) {} }
     else if (r.expandAt && !expanded && d.tab.click) { expanded = true; expandedAt = now; try { await d.tab.click(r.expandAt[0], r.expandAt[1]); } catch (_) {} }
     if (stage === 'asian' && (r.unavailable || (r.nocontent && now - tabAt >= 1) || now - tabAt >= (altAh ? 6 : 3))) { altDone(0); return fin({noAsian: !ahAt, href: r.href, nocontent: r.nocontent, heads: r.heads, keys: ((r.data || {}).markets || []).map(m => m.key), un: r.unavailable}); }
     if (r.unavailable && age >= 2.5) {      // Bet365 zápas neponúka -> server tip s týmto zápasom nepošle
