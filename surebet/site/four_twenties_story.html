@@ -20,7 +20,13 @@ html{scroll-behavior:smooth}
 .chap .intro{margin:0;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(32px,6.2vw,82px);line-height:1.02;letter-spacing:-.02em;color:#eef8f1;max-width:1100px}
 .chap .intro em{color:#2fe07a;font-style:normal}
 @media(max-width:640px){.topnav{gap:10px 14px!important;font-size:12px!important;letter-spacing:.06em!important}.topnav>a[href^="#"]{white-space:nowrap}}
-#wrap{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;gap:clamp(14px,3vh,32px);max-width:980px;margin:0 auto;padding:64px 24px 70px;z-index:2;opacity:0}
+#wrap{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;gap:clamp(14px,3vh,32px);max-width:1240px;margin:0 auto;padding:64px 24px 70px;z-index:2;opacity:0}
+@media(min-width:900px){#wrap{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);align-items:center;gap:56px;padding:40px 56px}#txt{min-height:0;align-self:center}.tx{align-self:center}.tx h2{font-size:clamp(40px,4.4vw,64px)}.tx p{font-size:19px}}
+#ticks{position:absolute;inset:0;overflow:hidden;z-index:1;display:flex;flex-direction:column;justify-content:space-around;pointer-events:none;opacity:.2}
+#ticks div{white-space:nowrap;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(40px,7vw,96px);line-height:1;color:transparent;-webkit-text-stroke:1px #2fe07a;animation:tick 60s linear infinite}
+#ticks div:nth-child(even){animation-direction:reverse;animation-duration:80s}
+@keyframes tick{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+.big{font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(56px,9vw,120px);line-height:.95;letter-spacing:-.03em;color:#2fe07a;text-shadow:0 0 40px rgba(47,224,122,.45);margin-top:6px}
 #txt{display:grid;min-height:clamp(150px,24vh,190px)}
 .tx{grid-area:1/1;opacity:0;align-self:end}
 .tx h2{margin:0 0 10px;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(26px,4.6vw,54px);line-height:1.04;letter-spacing:-.02em;color:#eef8f1;max-width:760px;text-wrap:balance}
@@ -34,11 +40,11 @@ html{scroll-behavior:smooth}
 .q.r{text-align:right}
 .qk{font-size:13px;color:#98ab9e}
 .qp{font-weight:600;color:#eef8f1;margin-top:2px;font-size:15px}
-.qo{font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(40px,7vw,72px);line-height:1;color:#2fe07a;margin-top:6px;letter-spacing:-.02em}
+.qo{font-variant-numeric:tabular-nums;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(44px,7vw,96px);line-height:1;color:#2fe07a;margin-top:6px;letter-spacing:-.02em}
 #lay{display:grid}
 #lay>*{grid-area:1/1}
 .tl{font-size:13px;color:#98ab9e;margin-bottom:8px}
-.tb{position:relative;height:46px;background:#0c1a12;border:1px solid #1f3a2a;overflow:hidden}
+.tb{position:relative;height:clamp(54px,9vh,76px);background:#0c1a12;border:1px solid #1f3a2a;overflow:hidden}
 .tb i{position:absolute;top:0;bottom:0;display:flex;align-items:center;font-style:normal;font-size:12px;color:#06150d;font-weight:600;white-space:nowrap;overflow:hidden}
 #f1{left:0;width:var(--p1);background:#2a7a4e;padding-left:10px;color:#d8f5e3}
 #f2{right:0;width:var(--p2);background:#2a7a4e;padding-right:10px;justify-content:flex-end;color:#d8f5e3}
@@ -51,7 +57,7 @@ html{scroll-behavior:smooth}
 #ng:before{content:"";display:block;width:1px;height:10px;background:#2fe07a;margin:-10px auto 4px}
 .pr{margin-bottom:14px}
 .pl{font-size:14px;color:#cfe0d5;margin-bottom:6px;display:block}
-.pbar{position:relative;height:38px;border-left:2px solid #eef8f1;background:#0c1a12}
+.pbar{position:relative;height:clamp(40px,7vh,54px);border-left:2px solid #eef8f1;background:#0c1a12}
 .pbar b{display:flex;align-items:center;justify-content:flex-end;height:100%;background:#2fe07a;color:#03140a;font-weight:600;font-size:15px;padding-right:10px;white-space:nowrap;overflow:hidden}
 #pb1{width:var(--w1)}#pb2{width:var(--w2)}
 .pn{font-size:13px;color:#7f9387;margin-top:4px}
@@ -61,7 +67,7 @@ html{scroll-behavior:smooth}
 #scrollhint{position:absolute;left:0;right:0;bottom:34px;text-align:center;font-size:12px;letter-spacing:.3em;text-transform:uppercase;color:#7f9387;z-index:5}
 #bar{position:absolute;left:0;right:0;bottom:0;height:3px;background:#0f1c15;z-index:5}#bar i{display:block;height:100%;width:0;background:#2fe07a}
 @media(max-width:520px){#wrap{padding:56px 16px 50px}.qo{font-size:40px}#steps{right:6px}}
-@media (prefers-reduced-motion:reduce){#story{height:auto}#stage{position:static;height:auto;padding:60px 0}#steps,#scrollhint,#bar{display:none}.chap{position:static;padding:40px 20px}#wrap{position:static;opacity:1!important;padding:20px 24px}#txt{display:block}.tx{opacity:1!important;margin-bottom:24px}#viz,#lay{display:block}#vz1{margin-bottom:24px}#alertcard{opacity:1!important;margin:20px auto}.tl{margin-top:20px}}
+@media (prefers-reduced-motion:reduce){#ticks{display:none}#story{height:auto}#stage{position:static;height:auto;padding:60px 0}#steps,#scrollhint,#bar{display:none}.chap{position:static;padding:40px 20px}#wrap{position:static;opacity:1!important;padding:20px 24px}#txt{display:block}.tx{opacity:1!important;margin-bottom:24px}#viz,#lay{display:block}#vz1{margin-bottom:24px}#alertcard{opacity:1!important;margin:20px auto}.tl{margin-top:20px}}
 
 #welcome{position:fixed;inset:0;z-index:100;background:rgba(3,8,5,.96);overflow-y:auto;font-family:'Manrope',system-ui,sans-serif;color:#e6f1ea}
 #welcome .in{max-width:1040px;margin:0 auto;padding:48px 20px 56px}
@@ -125,6 +131,7 @@ html{scroll-behavior:smooth}
 <!-- STORY: jedna kancelária, druhá kancelária, medzera medzi kurzami, vklady, upozornenie -->
 <section id="story" aria-label="{{t.sampleTitle}}">
 <div id="stage">
+<div id="ticks" aria-hidden="true"></div>
 <div class="chap" id="ch0">
 <div class="eyebrow">{{t.eyebrow}}</div>
 <h1 class="intro">{{t.h1a}}<em>{{t.h1b}}</em><br>{{t.h1c}}</h1>
@@ -147,11 +154,13 @@ html{scroll-behavior:smooth}
 <div id="lay">
 <div id="track"><div class="tl">{{s.probl}}</div>
 <div class="tb"><i id="f1">1 ÷ {{s.o1}}</i><i id="f2">1 ÷ {{s.o2}}</i><i id="gp"></i></div>
-<div class="tn"><b id="n1">{{s.p1}} %</b><b id="ng">{{s.gapl}} {{s.gn2}} %</b><b id="n2">{{s.p2}} %</b></div></div>
+<div class="tn"><b id="n1">{{s.p1}} %</b><b id="ng">{{s.gapl}} {{s.gn2}} %</b><b id="n2">{{s.p2}} %</b></div>
+<div class="big" id="bigG">{{s.gn2}} %</div></div>
 <div id="pay">
 <div class="pr"><span class="pl">{{t.winA}}</span><div class="pbar"><b id="pb1">{{s.g1}}</b></div></div>
 <div class="pr"><span class="pl">{{t.winB}}</span><div class="pbar"><b id="pb2">{{s.g2}}</b></div></div>
-<div class="pn">{{s.line}}</div></div>
+<div class="pn">{{s.line}}</div>
+<div class="big" id="bigP">{{s.g1}}</div></div>
 </div>
 </div>
 <div id="alertcard"><div style="width:100%;background:#0a110d;border:1px solid #1f3a2a;padding:30px;box-sizing:border-box;box-shadow:0 0 0 6px #0a110d,0 0 0 7px #17261d">
@@ -648,13 +657,17 @@ showWelcome();
   if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   var cl = function (v) { return Math.max(0, Math.min(1, v)); }, ease = function (k) { return k * k * (3 - 2 * k); };
   var seg = function (p, a, b) { return ease(cl((p - a) / (b - a))); };
-  var ids = ['ch0', 'wrap', 'q1', 'q2', 'track', 'f1', 'f2', 'gp', 'n1', 'n2', 'ng', 'pay', 'pb1', 'pb2', 'vz1', 'alertcard', 'scrollhint', 'bar', 'story'];
+  var ids = ['ticks', 'bigG', 'bigP', 'ch0', 'wrap', 'q1', 'q2', 'track', 'f1', 'f2', 'gp', 'n1', 'n2', 'ng', 'pay', 'pb1', 'pb2', 'vz1', 'alertcard', 'scrollhint', 'bar', 'story'];
   var E = {}, tx = [], dots = [];
   function grab() {
     ids.forEach(function (i) { E[i] = document.getElementById(i); });
     tx = [].slice.call(document.querySelectorAll('#txt .tx'));
     dots = [].slice.call(document.querySelectorAll('#steps b'));
   }
+  var EN = function () { return document.documentElement.lang === 'en'; };
+  var fmt = function (n, d) { var x = n.toFixed(d); return EN() ? x : x.replace('.', ','); };
+  var money = function (n) { return EN() ? '\u20ac' + fmt(n, 2) : fmt(n, 2) + ' \u20ac'; };
+  var o1 = 2.10, o2 = 2.05, P1 = 100 / o1, P2 = 100 / o2, G = 100 - P1 - P2, W1 = 49 * o1 - 100, W2 = 51 * o2 - 100;
   grab();
   // okná scén textu: B, C, D, E
   var SC = [[.17, .40], [.40, .62], [.62, .82], [.82, 9]];
@@ -662,6 +675,13 @@ showWelcome();
     if (!E.story || !E.story.isConnected) grab();
     if (!E.story) return;
     var k;
+    if (E.ticks && !E.ticks.firstChild) {
+      var seq = [], r = 7;
+      for (var i = 0; i < 60; i++) { r = (r * 73 + 19) % 997; seq.push((1.12 + (r % 380) / 100).toFixed(2)); }
+      var row = seq.join('   ');
+      for (var n = 0; n < 6; n++) { var d = document.createElement('div'); d.textContent = row.slice(n * 18) + '   ' + row + '   ' + row.slice(n * 18) + '   ' + row; E.ticks.appendChild(d); }
+    }
+    E.ticks.style.opacity = (.22 - .13 * seg(p, .12, .22)).toFixed(3);
     k = seg(p, .09, .16); E.ch0.style.opacity = 1 - k; E.ch0.style.transform = 'translateY(' + (-40 * k) + 'px)';
     E.ch0.style.visibility = k >= 1 ? 'hidden' : 'visible';
     E.wrap.style.opacity = seg(p, .15, .20);
@@ -670,18 +690,22 @@ showWelcome();
       el.style.opacity = (inn * (1 - out)).toFixed(3);
       el.style.transform = 'translateY(' + ((1 - inn) * 18 - out * 18).toFixed(1) + 'px)';
     });
-    k = seg(p, .18, .25); E.q1.style.opacity = k; E.q1.style.transform = 'translateX(' + (-(1 - k) * 46) + 'px)';
-    k = seg(p, .20, .27); E.q2.style.opacity = k; E.q2.style.transform = 'translateX(' + ((1 - k) * 46) + 'px)';
+    k = seg(p, .18, .25); E.q1.lastChild.textContent = fmt(1 + (o1 - 1) * k, 2); E.q1.style.opacity = k; E.q1.style.transform = 'translateX(' + (-(1 - k) * 46) + 'px)';
+    k = seg(p, .20, .27); E.q2.lastChild.textContent = fmt(1 + (o2 - 1) * k, 2); E.q2.style.opacity = k; E.q2.style.transform = 'translateX(' + ((1 - k) * 46) + 'px)';
     // C: pravdepodobnosti a medzera
     E.track.style.opacity = seg(p, .41, .44) * (1 - seg(p, .61, .64));
     var a1 = seg(p, .44, .50), a2 = seg(p, .50, .56), ag = seg(p, .56, .60);
     E.f1.style.width = 'calc(var(--p1) * ' + a1.toFixed(3) + ')';
     E.f2.style.width = 'calc(var(--p2) * ' + a2.toFixed(3) + ')';
     E.gp.style.opacity = ag; E.n1.style.opacity = a1; E.n2.style.opacity = a2; E.ng.style.opacity = ag;
+    E.n1.textContent = fmt(P1 * a1, 1) + ' %'; E.n2.textContent = fmt(P2 * a2, 1) + ' %';
+    var bg = seg(p, .565, .61); E.bigG.style.opacity = bg; E.bigG.style.transform = 'scale(' + (.7 + .3 * bg) + ')'; E.bigG.style.transformOrigin = 'left center'; E.bigG.textContent = fmt(G * bg, 1) + ' %';
     // D: vklady a výplata
     E.pay.style.opacity = seg(p, .63, .66) * (1 - seg(p, .81, .84));
-    E.pb1.style.width = 'calc(var(--w1) * ' + seg(p, .66, .72).toFixed(3) + ')';
-    E.pb2.style.width = 'calc(var(--w2) * ' + seg(p, .71, .77).toFixed(3) + ')';
+    var u1 = seg(p, .66, .72), u2 = seg(p, .71, .77);
+    E.pb1.style.width = 'calc(var(--w1) * ' + u1.toFixed(3) + ')'; E.pb1.textContent = '+' + money(W1 * u1); E.pb2.textContent = '+' + money(W2 * u2);
+    var bp = seg(p, .75, .80); E.bigP.style.opacity = bp; E.bigP.style.transform = 'scale(' + (.7 + .3 * bp) + ')'; E.bigP.style.transformOrigin = 'left center'; E.bigP.textContent = '+' + money(W1 * bp);
+    E.pb2.style.width = 'calc(var(--w2) * ' + u2.toFixed(3) + ')';
     // E: upozornenie
     E.vz1.style.opacity = 1 - seg(p, .82, .86);
     k = seg(p, .85, .91); E.alertcard.style.opacity = k; E.alertcard.style.transform = 'translateY(' + ((1 - k) * 30) + 'px) scale(' + (.96 + .04 * k) + ')';
