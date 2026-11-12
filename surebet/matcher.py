@@ -255,6 +255,18 @@ def similarity(a: str, b: str, v2: bool | None = None) -> float:
     return _similarity(a, b, _v2(v2))
 
 
+def orientation(home: str, away: str, ev_home: str, ev_away: str) -> str | None:
+    """Poradie strán zápasu zo stávkovky (home, away) voči zlúčenému zápasu: 'same', 'swapped' alebo None (nejasné).
+    12. 11. 2026: Rakúsko Ž – Japonsko Ž (Tipsport) vs. Japonsko – Rakúsko (Fortuna). Stará podobnosť dávala všade 0
+    (marker Ž len na jednej strane) -> „nie je prehodené“ -> kurz Rakúska zapísaný ako kurz Japonska, falošný 36 % tip.
+    Preto v2 s mäkkými ženami a pri nejasnom výsledku None (volajúci kurz nepoužije)."""
+    st = _similarity(home, ev_home, True, True) + _similarity(away, ev_away, True, True)
+    rv = _similarity(home, ev_away, True, True) + _similarity(away, ev_home, True, True)
+    if max(st, rv) < 1.2 or abs(st - rv) < 0.4:
+        return None
+    return "swapped" if rv > st else "same"
+
+
 def _is_state(t: str) -> bool:
     return len(t) == 4 and t.startswith("zz")
 
