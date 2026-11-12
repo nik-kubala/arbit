@@ -230,6 +230,15 @@
   // (celkový počet bodov scanner neporovnáva). Zápasy naživo (bez hodiny začiatku) sa vynechajú.
   // Záložka „3 možnosti“ (trh 'regtime', len hokej): v riadku je navyše „Remíza“ a v stĺpci víťaza tri ceny (domáci, hostia, remíza)
   // = výsledok v riadnom čase (kľúč h2h_regtime, ako Tipsport). Góly a hendikep sú tam na celé čiary s tretím výsledkom – nečítajú sa.
+  const US_TEAM = /^([A-Z]{2,3}) (\S.*)$/;
+  const US_CITY = {ANA:'Anaheim', BOS:'Boston', BUF:'Buffalo', CGY:'Calgary', CAR:'Carolina', CHI:'Chicago', COL:'Colorado', CLB:'Columbus', DAL:'Dallas',
+    DET:'Detroit', EDM:'Edmonton', FLA:'Florida', LA:'Los Angeles', MIN:'Minnesota', MTL:'Montreal', NSH:'Nashville', NJ:'New Jersey', NY:'New York',
+    OTT:'Ottawa', PHI:'Philadelphia', PIT:'Pittsburgh', SJ:'San Jose', SEA:'Seattle', STL:'St. Louis', TB:'Tampa Bay', TOR:'Toronto', UTA:'Utah',
+    VAN:'Vancouver', VGS:'Vegas', WAS:'Washington', WPG:'Winnipeg',
+    ABB:'Abbotsford', HER:'Hershey', LAV:'Laval', SYR:'Syracuse', PRO:'Providence', CHA:'Charlotte', MTB:'Manitoba', TEX:'Texas', SD:'San Diego',
+    HND:'Henderson', HAM:'Hamilton', BAK:'Bakersfield', BEL:'Belleville', BRI:'Bridgeport', CLE:'Cleveland', CV:'Coachella Valley', GR:'Grand Rapids',
+    HFD:'Hartford', IA:'Iowa', LV:'Lehigh Valley', MIL:'Milwaukee', ONT:'Ontario', RFD:'Rockford', ROC:'Rochester', SPR:'Springfield', TUC:'Tucson',
+    UTI:'Utica', WBS:'Wilkes-Barre/Scranton'};
   function readLines(doc, url, now, previous, id, market = 'h2h') {
     const root = doc.querySelector('[role="main"]');
     if (!root || !doc.defaultView?.navigator.onLine) return null;
@@ -248,6 +257,11 @@
       seen.add(el);
       const names = [...el.querySelectorAll(TEAM)].map(text), times = [...el.querySelectorAll(TIME)].map(text);
       if (!names.every(Boolean) || names[0] === names[1] || times.length !== 1 || !/^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(times[0])) continue;
+      // Severoamerický hokej (NHL, AHL): Bet365 píše „COL Avalanche – OTT Senators“ = skratka mesta + prezývka a HOSTIA sú prví
+      // (naživo 12. 11. 2026: 6 zo 6 zápasov AHL opačne ako u ostatných stávkoviek, žiadny zápas NHL/AHL sa nespároval).
+      // Skratka sa rozpíše na mesto a poradie sa otočí (domáci prví) – ceny sa otočia s ním.
+      const us = hockey && names.every(n => US_TEAM.test(n));
+      if (us) { names.forEach((n, i) => { const m = US_TEAM.exec(n); names[i] = (US_CITY[m[1]] || m[1]) + ' ' + m[2]; }); names.reverse(); }
       let day = null;
       for (const d of days) if (typeof d.compareDocumentPosition === 'function' && (d.compareDocumentPosition(el) & 4)) day = d;
       if (!day) continue;
@@ -272,8 +286,9 @@
         previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
         rows.push({g, league, home:names[0].slice(0, 160), away:names[1].slice(0, 160), date_label:text(day).slice(0, 40), time_label:times[0], ...(key === 'h2h' ? {} : {key}), outcomes, observed_at:observed});
       };
-      if (threeWay) { if (hockey && winner.length === 3) add('h2h_regtime', {home:winner[0], draw:winner[2], away:winner[1]}); }
-      else if (winner.length === 2) add('h2h', {home:winner[0], away:winner[1]});
+      const [hi, ai] = us ? [1, 0] : [0, 1];       // po otočení poradia tímov patrí prvá cena hosťom
+      if (threeWay) { if (hockey && winner.length === 3) add('h2h_regtime', {home:winner[hi], draw:winner[2], away:winner[ai]}); }
+      else if (winner.length === 2) add('h2h', {home:winner[hi], away:winner[ai]});
       for (const [k, o] of Object.entries(totals)) if (Number.isFinite(o.over) && Number.isFinite(o.under)) add(k, {over:o.over, under:o.under});
     }
     while (previous.size > 1200) previous.delete(previous.keys().next().value);
