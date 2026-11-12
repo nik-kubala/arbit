@@ -445,6 +445,10 @@ export class StandalonePlanner extends Planner {
       const l = this.leagues.get(job.target);
       if (!l) { this.listVisited.set(job.target, n + (status === 'done' ? 0 : Math.max(0, 600 - this.listSec()))); return; }      // zoznam zo servera (server_targets)
       l.visited = n;
+      // Súťaž, ktorá zápasy mala, sa po JEDNOM „nie je dostupný“ nevyradí – skúsi sa o 2 min znova; prázdna je až po dvoch za sebou.
+      const gone = status === 'skip' && /nie je dostupný/.test((res && res.reason) || '');
+      l.miss = gone ? (l.miss || 0) + 1 : 0;
+      if (gone && l.state === 'ok' && l.miss < 2) { l.hold = n + 120; this.changed = n; return; }
       // Oklieštený obsah ligy skrýva: liga, ktorá zápasy mala, ostáva (skúsiť o 5 min); nová sa skúsi znova o 20 min, nie o 90.
       if (status === 'skip' && /nie je dostupný/.test((res && res.reason) || '') && this.degraded()) { if (l.state === 'ok') l.hold = n + 300; else { l.state = 'empty'; l.next = 0; l.n = 0; l.visited = n - Math.max(0, this.o.emptySec - 1200); } }
       else if (status === 'skip' && /nie je dostupný/.test((res && res.reason) || '')) { l.state = 'empty'; l.next = 0; l.n = 0; }       // Bet365: liga teraz nemá zápasy
@@ -578,7 +582,7 @@ async function visitList(job, d, url, entered) {
   const lines = job.target[0] === 'H' || job.target[0] === 'V';
   const tag = lines ? 'C' + job.target.slice(1) : job.target[0] === 'T' ? 'E' + job.target.slice(1) : job.target;
   const memOk = m => { const ids = m && typeof m.key === 'string' ? (m.key.match(lines ? /#C\d+(?=#)/g : /#[JE]\d+(?=#)/g) || []).map(x => x.slice(1)) : []; return !ids.length || ids.includes(tag); };
-  let tabTries = 0, dead = false;
+  let tabTries = 0, dead = false, unAt = 0;
   let lim = 5;       // koľko sekúnd čakať na ďalší trh (po priamom načítaní adresy dlhšie ako po prepnutí záložky)
   const advance = async now => {       // ďalší trh, ktorého záložka na stránke je; null = hotovo
     for (mi++; mi < markets.length && !dead; mi++) {
@@ -634,7 +638,10 @@ async function visitList(job, d, url, entered) {
     // Stránka je načítaná (zápasy v pamäti stránky sú), ale čitateľný riadok žiadny – typicky liga, kde sa práve hrá len naživo:
     // nečakať 30 s (naživo 11. 11.: Slovensko - Pohár počas zápasu). Plánovač dostane aspoň zápasy z pamäte.
     if (!mi && !last && lastMem && now - memAt >= 4 && age >= 8) { tell(null); return {status: 'skip', reason: 'v zozname nie sú čitateľné riadky (zápasy naživo?)', t}; }
-    if (!mi && ((r.unavailable && age >= 4) || age >= 30)) {
+    // „Nie je dostupný“ musí vydržať aspoň 3 s a stránka byť aspoň 7 s stará: hláška sa pri pomalom načítaní ukáže aj na chvíľu
+    // pred obsahom (naživo 12. 11.: Challenger Orleans a Monastir s 5 a 6 zápasmi boli takto označené ako prázdne).
+    if (r.unavailable) { if (!unAt) unAt = now; } else unAt = 0;
+    if (!mi && ((unAt && now - unAt >= 3 && age >= 7) || age >= 30)) {
       if (last) { await flush(now); const fin = await advance(now); if (fin) return fin; continue; }
       if (!r.unavailable && lastMem) tell(null);       // riadky sa z textu neprečítali, ale zápasy z pamäte stránky poznáme (detaily pôjdu)
       return {status: 'skip', reason: r.unavailable ? 'zoznam nie je dostupný' : 'zoznam sa nenačítal', t};
