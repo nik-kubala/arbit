@@ -218,8 +218,9 @@
     m = /^\/AC\/B13\/C1\/D1002\/E(\d{1,12})\/F1\/G83\/$/.exec(hash);
     if (m) return wantMarket ? 'h2h' : 'T' + m[1];          // tenis: stránka turnaja, víťaz zápasu (nadpis skupiny „Str 11 nov - 1. kolo“)
     // hokej (B17) a volejbal (B91): stránka súťaže „Stávky na zápas“ – v riadku víťaz, celkový počet a hendikep (11. 11. 2026)
-    m = /^\/AC\/B(17|91)\/C(\d{1,12})\/D48\/E\d{1,9}\/F\d{1,4}\/$/.exec(hash);
-    if (m) return wantMarket ? 'h2h' : (m[1] === '17' ? 'H' : 'V') + m[2];
+    // Hokej má na tej istej stránke záložku „3 možnosti“ (adresa …/E170008/F20/N0/): výsledok v RIADNOM čase 1/X/2 – trh 'regtime'.
+    m = /^\/AC\/B(17|91)\/C(\d{1,12})\/D48\/E(\d{1,9})\/F(\d{1,4})\/(?:N\d{1,3}\/)?$/.exec(hash);
+    if (m) return wantMarket ? (m[1] === '17' && m[3] === '170008' && m[4] === '20' ? 'regtime' : 'h2h') : (m[1] === '17' ? 'H' : 'V') + m[2];
     m = /^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G(\d{1,6})\/$/.exec(hash);
     return m && LIST_G[m[2]] ? (wantMarket ? LIST_G[m[2]] : 'E' + m[1]) : null;
   }
@@ -227,7 +228,9 @@
   // „O 6.5“/„U 6.5“ = celkový počet (nad/pod), „-1.5“/„+1.5“ = hendikep (nečíta sa), bez čiary = víťaz (prvá bunka domáci).
   // Hokej: víťaz aj góly sú vrátane predĺženia a nájazdov (rovnako ako ich berie scanner z PulseScore). Volejbal: len víťaz
   // (celkový počet bodov scanner neporovnáva). Zápasy naživo (bez hodiny začiatku) sa vynechajú.
-  function readLines(doc, url, now, previous, id) {
+  // Záložka „3 možnosti“ (trh 'regtime', len hokej): v riadku je navyše „Remíza“ a v stĺpci víťaza tri ceny (domáci, hostia, remíza)
+  // = výsledok v riadnom čase (kľúč h2h_regtime, ako Tipsport). Góly a hendikep sú tam na celé čiary s tretím výsledkom – nečítajú sa.
+  function readLines(doc, url, now, previous, id, market = 'h2h') {
     const root = doc.querySelector('[role="main"]');
     if (!root || !doc.defaultView?.navigator.onLine) return null;
     const text = e => (e?.textContent || '').trim();
@@ -249,6 +252,9 @@
       for (const d of days) if (typeof d.compareDocumentPosition === 'function' && (d.compareDocumentPosition(el) & 4)) day = d;
       if (!day) continue;
       if (day !== lastDay) { lastDay = day; g++; }
+      // riadok s tretím výsledkom „Remíza“ patrí záložke riadneho času; na bežnej stránke byť nesmie (a naopak)
+      // (určuje to adresa stránky – popis „Remíza“ chodí v rôznych jazykoch, naživo 11. 11. aj po maďarsky)
+      const threeWay = market === 'regtime';
       const winner = [], totals = {};
       let bad = false;
       for (const span of el.querySelectorAll(PRICE)) {
@@ -257,7 +263,7 @@
         const line = [...cell.children].filter(c => c !== span).map(text).filter(Boolean).join(' ').replace(/−/g, '-');
         if (!line) { winner.push(price); continue; }
         const m = /^([OU]) (\d{1,2}\.5)$/.exec(line);
-        if (m && hockey && Number(m[2]) <= 10) { const side = m[1] === 'O' ? 'over' : 'under', k = 'totals_' + Number(m[2]).toFixed(1); (totals[k] = totals[k] || {})[side] = side in (totals[k] || {}) ? NaN : price; }
+        if (m && hockey && !threeWay && Number(m[2]) <= 10) { const side = m[1] === 'O' ? 'over' : 'under', k = 'totals_' + Number(m[2]).toFixed(1); (totals[k] = totals[k] || {})[side] = side in (totals[k] || {}) ? NaN : price; }
       }
       if (bad) continue;
       const add = (key, outcomes) => {
@@ -266,18 +272,19 @@
         previous.delete(cacheKey); previous.set(cacheKey, {signature, at:observed});
         rows.push({g, league, home:names[0].slice(0, 160), away:names[1].slice(0, 160), date_label:text(day).slice(0, 40), time_label:times[0], ...(key === 'h2h' ? {} : {key}), outcomes, observed_at:observed});
       };
-      if (winner.length === 2) add('h2h', {home:winner[0], away:winner[1]});
+      if (threeWay) { if (hockey && winner.length === 3) add('h2h_regtime', {home:winner[0], draw:winner[2], away:winner[1]}); }
+      else if (winner.length === 2) add('h2h', {home:winner[0], away:winner[1]});
       for (const [k, o] of Object.entries(totals)) if (Number.isFinite(o.over) && Number.isFinite(o.under)) add(k, {over:o.over, under:o.under});
     }
     while (previous.size > 1200) previous.delete(previous.keys().next().value);
-    return {schema:'bet365-list-v1', sport:hockey ? 'icehockey' : 'volleyball', list:id, rows, groups:g + 1, closed:0};
+    return {schema:'bet365-list-v1', sport:hockey ? 'icehockey' : 'volleyball', list:id, ...(market === 'h2h' ? {} : {market}), rows, groups:g + 1, closed:0};
   }
   // 11. 11. 2026: ten istý zoznam vie Bet365 ukázať pre iný trh (kód G v adrese) – jedna stránka = celý trh pre všetky zápasy.
   const listMarket = url => listId(url, true);
   function readList(doc, url, now, previous = new Map()) {
     const id = listId(url), market = listMarket(url);
     if (!id || !market) return null;
-    if (id[0] === 'H' || id[0] === 'V') return readLines(doc, url, now, previous, id);
+    if (id[0] === 'H' || id[0] === 'V') return readLines(doc, url, now, previous, id, market);
     const root = doc.querySelector('[role="main"]');
     if (!root || !doc.defaultView?.navigator.onLine) return null;   // 10. 11.: aj prekryté/skryté okno – automat stránku práve načítal
     const text = e => (e?.textContent || '').trim();

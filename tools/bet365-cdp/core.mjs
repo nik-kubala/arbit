@@ -26,7 +26,7 @@ export function listRoute(id, period, market = 'h2h') {
   if (id[0] === 'E') return ORIGIN + '/AC/B1/C1/D1002/E' + id.slice(1) + '/G' + g + '/';
   return ORIGIN + '/AC/B1/C1/D1002/G' + g + '/J' + id.slice(1) + '/Q1/F^' + period + '/';
 }
-const LINES_RE = /^\/AC\/B(17|91)\/C(\d{1,12})\/D48\/E\d{1,9}\/F\d{1,4}\/$/;
+const LINES_RE = /^\/AC\/B(17|91)\/C(\d{1,12})\/D48\/E(\d{1,9})\/F(\d{1,4})\/(?:N\d{1,3}\/)?$/;
 export function listKey(url, wantMarket) {
   let u, h;
   try { u = new URL(url); h = decodeURIComponent(u.hash.slice(1)); } catch (_) { return null; }
@@ -35,8 +35,8 @@ export function listKey(url, wantMarket) {
   if (m) return G_MARKET[m[1]] ? (wantMarket ? G_MARKET[m[1]] : 'J' + m[2]) : null;
   m = /^\/AC\/B13\/C1\/D1002\/E(\d{1,12})\/F1\/G83\/$/.exec(h);
   if (m) return wantMarket ? 'h2h' : 'T' + m[1];
-  m = LINES_RE.exec(h);       // hokej / volejbal: stránka súťaže (víťaz, pri hokeji aj góly)
-  if (m) return wantMarket ? 'h2h' : (m[1] === '17' ? 'H' : 'V') + m[2];
+  m = LINES_RE.exec(h);       // hokej / volejbal: stránka súťaže (víťaz, pri hokeji aj góly); hokej „3 možnosti“ = riadny čas
+  if (m) return wantMarket ? (m[1] === '17' && m[3] === '170008' && m[4] === '20' ? 'regtime' : 'h2h') : (m[1] === '17' ? 'H' : 'V') + m[2];
   m = /^\/AC\/B1\/C1\/D1002\/E(\d{1,12})\/G(\d{1,6})\/$/.exec(h);
   return m && G_MARKET[m[2]] ? (wantMarket ? G_MARKET[m[2]] : 'E' + m[1]) : null;
 }
@@ -341,7 +341,10 @@ export class StandalonePlanner extends Planner {
       // ich iba keď sa v lige hrá do marketHours a trh tam pri poslednej návšteve nechýbal (inak hodinu neskúšať). Tenis: len víťaz.
       const near = l.lid[0] === 'E' && l.state === 'ok' && l.next - n < this.o.marketHours * 3600;
       if ((l.lid[0] === 'H' || l.lid[0] === 'V') && !l.route) continue;       // bez adresy z katalógu stránku súťaže nevieme otvoriť
-      L = {kind: 'list', target: l.lid, ...(l.route ? {url: ORIGIN + l.route} : {}), markets: near ? this.o.markets.filter(m => !(l.no && l.no[m] > n)) : []}; sL = s;
+      // Hokej: po hlavnej stránke (víťaz a góly s predĺžením) aj záložka „3 možnosti“ = výsledok v riadnom čase – len ten sa dá
+      // porovnať s Tipsportom, Niké a Fortunou (backtest 11. 11.: 15 spoločných zápasov, 0 spoločných trhov).
+      const extra = l.lid[0] === 'H' && l.state === 'ok' ? ['regtime'] : near ? this.o.markets : [];
+      L = {kind: 'list', target: l.lid, ...(l.route ? {url: ORIGIN + l.route} : {}), markets: extra.filter(m => !(l.no && l.no[m] > n))}; sL = s;
     }
     // Prehľady oblastí: „najbližších 12 hodín“ častejšie (aj s ďalšími trhmi), bežné zobrazenie redšie.
     for (const r of this.regions.values()) {
@@ -515,7 +518,11 @@ async function visitCatalog(job, d, url, entered) {
 }
 
 // Záložky trhov nad zoznamom (len prepnutie zobrazenia; nikdy kurz ani tiket).
-const LIST_TABS = {totals: 'celkový počet gólov|góly - nad\\/pod|total goals|goals over\\/under', btts: 'obidva tímy skórujú|both teams to score', dc: 'dvojitá šanca|double chance'};
+const LIST_TABS = {totals: 'celkový počet gólov|góly - nad\\/pod|total goals|goals over\\/under', btts: 'obidva tímy skórujú|both teams to score', dc: 'dvojitá šanca|double chance',
+  // hokej: výsledok v riadnom čase 1/X/2 (záložka na stránke súťaže). Bet365 posiela popisy záložiek v rôznych jazykoch
+  // (naživo 11. 11.: NHL „3 možnosti“, česká Extraliga „3 esélyes“) -> berie sa záložka začínajúca „3 “ / „3-“; či je to
+  // naozaj riadny čas, potvrdí až adresa po prepnutí (…/E170008/F20/), inak sa nič nečíta.
+  regtime: '3 možnosti|3-way|3[ -]\\S{3,14}'};
 // Zoznam: 1/X/2 po načítaní stránky, potom ďalšie trhy klikom na záložku trhu. Každý trh sa odošle zvlášť (má vlastnú adresu).
 async function visitList(job, d, url, entered) {
   const t = {}, markets = ['h2h', ...(job.markets || []).filter(m => LIST_TABS[m])], counts = {};
@@ -527,8 +534,16 @@ async function visitList(job, d, url, entered) {
   const lines = job.target[0] === 'H' || job.target[0] === 'V';
   const tag = lines ? 'C' + job.target.slice(1) : job.target[0] === 'T' ? 'E' + job.target.slice(1) : job.target;
   const memOk = m => { const ids = m && typeof m.key === 'string' ? (m.key.match(lines ? /#C\d+(?=#)/g : /#[JE]\d+(?=#)/g) || []).map(x => x.slice(1)) : []; return !ids.length || ids.includes(tag); };
+  let lim = 5;       // koľko sekúnd čakať na ďalší trh (po priamom načítaní adresy dlhšie ako po prepnutí záložky)
   const advance = async now => {       // ďalší trh, ktorého záložka na stránke je; null = hotovo
     for (mi++; mi < markets.length; mi++) {
+      // Hokej, riadny čas: popisy záložiek chodia v rôznych jazykoch („3 možnosti“, „3-Way“, „3 esélyes“ – naživo 11. 11.),
+      // adresa je však vždy rovnaká -> stránka sa otvorí priamo adresou, žiadne hľadanie podľa textu.
+      if (markets[mi] === 'regtime' && job.target[0] === 'H' && typeof d.tab.navigate === 'function') {
+        try { await d.tab.navigate(ORIGIN + '/AC/B17/C' + job.target.slice(1) + '/D48/E170008/F20/'); } catch (_) { if (d.tab.closed) return {status: 'closed'}; continue; }
+        rows = -1; last = null; stageAt = d.now(); lim = 12; return null;
+      }
+      lim = 5;
       let c = 'none'; try { c = await d.tab.evaluate(tabExpression(LIST_TABS[markets[mi]], 0)); } catch (_) { if (d.tab.closed) return {status: 'closed'}; }
       if (c === 'clicked') { rows = -1; last = null; stageAt = d.now(); return null; }
     }
@@ -542,7 +557,7 @@ async function visitList(job, d, url, entered) {
     catch (e) {
       if (d.tab.closed) return {status: 'closed'};
       if (!mi && age >= 20) return {status: 'fail', reason: 'stránka neodpovedá'};
-      if (mi && sAge >= 5) { const fin = await advance(now); if (fin) return fin; }
+      if (mi && sAge >= lim) { const fin = await advance(now); if (fin) return fin; }
       continue;
     }
     if (r.blocked) return {status: 'blocked'};
@@ -551,7 +566,7 @@ async function visitList(job, d, url, entered) {
         let seen = ''; try { seen = decodeURIComponent(new URL(r.href).hash).slice(0, 80); } catch (_) {}
         return {status: 'fail', reason: 'karta ukazuje inú adresu (' + seen + ' namiesto ' + job.target + ')'};
       }
-      if (mi && sAge >= 5) { const fin = await advance(now); if (fin) return fin; }
+      if (mi && sAge >= lim) { const fin = await advance(now); if (fin) return fin; }
       continue;
     }
     if (t.route == null) t.route = +age.toFixed(2);
@@ -564,7 +579,7 @@ async function visitList(job, d, url, entered) {
       last = r.list;
       if (n !== rows) { rows = n; rowsAt = now; }
       // Hotové, keď má stránka riadky a ich počet sa chvíľu nemení (zoznam sa dokreslil).
-      if (sAge >= (mi ? 0.8 : 2.5) && now - rowsAt >= (mi ? 0.8 : 1.5)) { await flush(now); const fin = await advance(now); if (fin) return fin; continue; }
+      if (sAge >= (mi ? (lim > 5 ? 2.5 : 0.8) : 2.5) && now - rowsAt >= (mi ? (lim > 5 ? 1.2 : 0.8) : 1.5)) { await flush(now); const fin = await advance(now); if (fin) return fin; continue; }
     }
     // Stránka je načítaná (zápasy v pamäti stránky sú), ale čitateľný riadok žiadny – typicky liga, kde sa práve hrá len naživo:
     // nečakať 30 s (naživo 11. 11.: Slovensko - Pohár počas zápasu). Plánovač dostane aspoň zápasy z pamäte.
@@ -575,7 +590,7 @@ async function visitList(job, d, url, entered) {
       return {status: 'skip', reason: r.unavailable ? 'zoznam nie je dostupný' : 'zoznam sa nenačítal', t};
     }
     // Trh, ktorý Bet365 pre tento zoznam neponúka („Tento obsah sa nedá zobraziť“ – bežné pri vzdialených zápasoch): hneď ďalej.
-    if (mi && ((r.nocontent && sAge >= 0.8) || sAge >= 5)) { await flush(now); const fin = await advance(now); if (fin) return fin; }
+    if (mi && ((r.nocontent && sAge >= 0.8) || (r.unavailable && sAge >= 4) || sAge >= lim)) { await flush(now); const fin = await advance(now); if (fin) return fin; }
   }
 }
 

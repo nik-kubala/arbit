@@ -175,8 +175,15 @@ def list_parts(url, with_market=False):
         return ("T" + m.group(1), "") + add("h2h")
     # 11. 11. 2026: hokej (B17) a volejbal (B91) – stránka súťaže „Stávky na zápas“: víťaz + (hokej) góly nad/pod v jednom zozname.
     # Zvyšok adresy (E…/F…) sa pri súťažiach líši, preto sa nesie ako „obdobie“ (na zloženie odkazu).
-    m = re.fullmatch(r"/AC/B(17|91)/C(\d{1,12})/D48/E(\d{1,9})/F(\d{1,4})/", frag)
-    return (LINES_PREFIX[m.group(1)] + m.group(2), m.group(3) + "-" + m.group(4)) + add("h2h") if m else None
+    # Hokej: záložka „3 možnosti“ má vlastnú adresu (…/E170008/F20/N0/) = výsledok v riadnom čase 1/X/2 -> trh „regtime“.
+    m = re.fullmatch(r"/AC/B(17|91)/C(\d{1,12})/D48/E(\d{1,9})/F(\d{1,4})/(?:N\d{1,3}/)?", frag)
+    if not m:
+        return None
+    regtime = m.group(1) == "17" and (m.group(3), m.group(4)) == REGTIME_EF
+    return (LINES_PREFIX[m.group(1)] + m.group(2), m.group(3) + "-" + m.group(4)) + add("regtime" if regtime else "h2h")
+
+
+REGTIME_EF = ("170008", "20")
 
 
 LINES_PREFIX = {"17": "H", "91": "V"}
@@ -234,7 +241,11 @@ def validate_list(data, url, now):
         prices, ts = row.get("outcomes"), stamp(row.get("observed_at"), now)
         key = row.get("key", "h2h")
         row_sides = sides
-        if lines and key != "h2h":       # hokej: góly nad/pod vrátane predĺženia (rovnaký kľúč ako z PulseScore)
+        if lines and market == "regtime":     # hokej, záložka „3 možnosti“: len výsledok v riadnom čase (1/X/2, ako Tipsport h2h_regtime)
+            if key != "h2h_regtime":
+                continue
+            row_sides = ("home", "draw", "away")
+        elif lines and key != "h2h":       # hokej: góly nad/pod vrátane predĺženia (rovnaký kľúč ako z PulseScore)
             if lid[0] != "H" or not (isinstance(key, str) and re.fullmatch(r"totals_\d\.5", key) and totals_key(key[7:]) == key):
                 continue
             row_sides = ("over", "under")
