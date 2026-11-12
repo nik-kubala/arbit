@@ -419,6 +419,14 @@ export class StandalonePlanner extends Planner {
       const s = last ? (n - last) / c.every : 2 + 1 / (1 + Math.max(0, (c.t.start - n) / 3600)) + Math.max(0, n - (c.first || n)) / 1800;       // nový zápas: prednosť, skôr začínajúce prvé; čakajúci čoraz naliehavejší
       if (s > sD) { D = c.t; sD = s; }
     }
+    // Každá piata voľba karty so zoznamami patrí najdlhšie neskúšanej prázdnej súťaži (ak jej už vypršal čas). So stropom skóre
+    // sa pri plnom vyťažení neskúšali vôbec – naživo 12. 11.: Challenger Orleans s 5 zápasmi „prázdny“ 164 minút.
+    if (listLane && this.count % 5 === 0) {
+      let E = null, eAge = 0;
+      for (const l of this.leagues.values()) { if (l.state !== 'empty' || this.inflight.has(l.lid) || l.hold > n) continue; if ((l.lid[0] === 'H' || l.lid[0] === 'V') && !l.route) continue;
+        const a = n - l.visited; if (a >= this.every(l, n) && a > eAge) { E = l; eAge = a; } }
+      if (E) return this.take({kind: 'list', target: E.lid, ...(E.route ? {url: ORIGIN + E.route} : {}), markets: []});
+    }
     if (sL < 1) L = null;
     if (sD < 1) D = null;
     // Karty so zoznamami („lists“, „detail3“) berú zoznam, ostatné detail (váha 3) – iba trikrát naliehavejšia práca druhého
