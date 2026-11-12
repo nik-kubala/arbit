@@ -26,6 +26,9 @@ class PairTests(unittest.TestCase):
         self.same(("HIK", "B93 Copenhagen"), ("Hellerup", "B 93"))
         self.same(("United Arab Emirates", "Honduras"), ("S.A.E.", "Honduras"), 60)
         self.same(("CS Lotus Baile Felix", "Transilvania Sport Academy"), ("Lotus Baile Felix", "Transilvania Acad."))
+        # backtest 12. 11.: Fortuna + Tipos sa spájali už predtým a musia ostať spojené
+        self.same(("Lotus Baile Felix", "Transilvania Acad."), ("CS Lotus Baile Felix", "ACS Academica Transilvania Tg-Mures"))
+        self.same(("CS Lotus Baile Felix", "Transilvania Sport Academy"), ("CS Lotus Baile Felix", "ACS Academica Transilvania Tg-Mures"))
         self.same(("CS Urban Titu", "CSM Flacara Moreni"), ("Electrosid Titu", "Flacara Moreni"))
         self.same(("US St Philbert de Grandlieu", "La Roche"), ("Saint-Philbert", "La Roche sur Yon"))
         self.same(("KooKoo", "JYP"), ("KooKoo", "Jyväskylä"), sport="icehockey")

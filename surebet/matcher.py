@@ -164,7 +164,11 @@ CLUB_ALIASES = {
     "kimberley mar del plata": "kimberley", "kimberley de mar del plata": "kimberley",
     # 12. 11. večer z pair_audit / near_misses (Bet365 sám, hoci zápas majú aj ostatní)
     "s a e": "uae", "sae": "uae", "b93 copenhagen": "b 93", "b 93 copenhagen": "b 93", "b93": "b 93",
-    "transilvania acad": "transilvania sport academy", "acs axi arena": "axi adunatii copaceni",
+    # ten istý klub tromi zápismi (Fortuna „Transilvania Acad.“, Bet365 „Transilvania Sport Academy“, Tipos „ACS Academica
+    # Transilvania Tg-Mures“); backtest 12. 11.: alias len pre dva z nich rozbil spojenie Fortuna + Tipos
+    "transilvania acad": "academica transilvania", "transilvania sport academy": "academica transilvania",
+    "acs academica transilvania tg mures": "academica transilvania", "academica transilvania tg mures": "academica transilvania",
+    "acs axi arena": "axi adunatii copaceni",
     "axi arena": "axi adunatii copaceni", "electrosid titu": "urban titu",
     "cso teleajenul valeni de munte": "valenii de munte", "teleajenul valeni de munte": "valenii de munte",
     "valeni de munte": "valenii de munte", "acs aro muscelul c lung muscel": "aro muscelul campulung",
