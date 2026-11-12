@@ -31,5 +31,23 @@ class NameTests(unittest.TestCase):
         self.same("ZSC Lions", "Zürich")
 
 
+    def test_audit_pairs(self):
+        self.same("Puerto Rico", "Portoriko")
+        self.same("Dominica", "Dominika")
+        self.same("Bermuda", "Bermudy")
+        self.same("St Lucia", "Svatá Lucie")
+        self.same("Comoros", "Komory")
+        self.same("Congo", "Kongo")
+        self.same("Central African Republic", "Stredoafr.rep.")
+        self.same("Calvo Sotelo", "Puertollano")
+        self.same("Olimpo B Blanca", "Club Olimpo")
+        self.same("Kimberley Mar del Plata", "Kimberley de Mar Del Plata")
+        self.same("Kolos Kovalivka II", "FC Kolos Kovalivka 2")
+        self.same("EC KAC II", "Klagenfurt II")
+        self.same("EC Die Adler Kitzbühel", "Kitzbühel")
+        self.differ("Kolos Kovalivka II", "Kolos Kovalivka")
+        self.differ("Dominica", "Dominican Republic")
+
+
 if __name__ == "__main__":
     unittest.main()

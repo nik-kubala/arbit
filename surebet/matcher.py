@@ -29,8 +29,8 @@ MARKERS = {"b", "c", "ii", "iii", "u17", "u18", "u19", "u20", "u21", "u23", "w",
 
 # ---- Párovanie v2 (11. 11. 2026), zapína MATCH_V2=1. Pôvodné pravidlá ostávajú, kým sa v2 neoverí naživo
 # (/api/match-diff ukáže zápasy, ktoré by v2 spojila navyše alebo rozdelila). ----
-V2_MARKERS = {"wfc", "lfc", "dff"}     # Fortuna „Everton WFC – Durham LFC“, „Hammarby IF DFF“ = ženy
-V2_SAME = {"wfc": "women", "lfc": "women", "dff": "women"}
+V2_MARKERS = {"wfc", "lfc", "dff", "2"}     # Fortuna „Everton WFC – Durham LFC“, „Hammarby IF DFF“ = ženy; „Kolos Kovalivka 2“ = „… II“
+V2_SAME = {"wfc": "women", "lfc": "women", "dff": "women", "2": "b"}
 # „HC Slovan“ = „Slovan Bratislava“, „AD Isidro Metapan“, „Avt. Yekaterinburg“, „SKA St. Petersburg“, brazílske štáty pri kluboch
 # („Londrina PR“, „Nautico PE“, „Suzano Volei SP“), „Volei/Esporte Clube“
 V2_STOP = {"hc", "ad", "avt", "st", "volei", "esporte", "clube"}
@@ -108,6 +108,13 @@ COUNTRIES_CS = {
 }
 STOPWORDS |= {"republic", "bk", "nk", "hk", "if", "ik", "zbrojovka"}   # "Czech Republic" = "Česko", "BK Hacken" = "Häcken"
 COUNTRY_PHRASES.update({"pobr slonoviny": "ivory coast", "sev macedonsko": "north macedonia", "sev irsko": "northern ireland"})
+# 12. 11. z auditu párovania (state.pair_audit): Bet365 v oklieštenom obsahu píše krajiny po anglicky
+COUNTRY_PHRASES.update({"svata lucie": "st lucia", "svata lucia": "st lucia", "saint lucia": "st lucia",
+                        "stredoafr rep": "central african republic", "stredoafricka republika": "central african republic",
+                        "stredoafricka rep": "central african republic"})
+# „Dominica“ (Dominika) a „Dominican Republic“ sú dve krajiny – bez vlastného slova si boli podobné na 0,9 a spárovali by sa
+COUNTRY_PHRASES.update({"dominikanska rep": "domrep", "dominican republic": "domrep", "dominican rep": "domrep"})
+COUNTRIES_CS.update({"portoriko": "puerto rico", "dominika": "dominica", "bermudy": "bermuda", "komory": "comoros", "kongo": "congo"})
 _COUNTRY_EN = set(COUNTRIES_CS.values()) | set(COUNTRY_PHRASES.values()) | {"skotsko", "scotland", "ukraine", "germany", "sweden"}
 CITY = {"munich": "munchen", "prague": "praha", "vienna": "wien", "cologne": "koln", "turin": "torino",
         "milan": "milano", "rome": "roma", "lisbon": "lisboa", "belgrade": "beograd", "warsaw": "warszawa",
@@ -151,6 +158,10 @@ CLUB_ALIASES = {
     "ak bars kazan": "ak bars", "tec universitario": "tecnico universitario", "tecnico un": "tecnico universitario",
     # 12. 11. z merania pokrytia (near_misses): hokej a volejbal
     "hv71": "hv 71", "zsc lions": "zurich", "zsc": "zurich", "ciudad voley": "ciudad de buenos aires",
+    "calvo sotelo": "puertollano", "calvo sotelo puertollano": "puertollano", "olimpo b blanca": "olimpo",
+    "club olimpo": "olimpo", "olimpo bahia blanca": "olimpo", "ec kac": "klagenfurt", "kac": "klagenfurt",
+    "ec die adler kitzbuhel": "kitzbuhel", "die adler kitzbuhel": "kitzbuhel",
+    "kimberley mar del plata": "kimberley", "kimberley de mar del plata": "kimberley",
 }
 
 
