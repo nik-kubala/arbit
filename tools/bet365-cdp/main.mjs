@@ -11,10 +11,10 @@ import {NikeCollector, NIKE_HOME} from './nike.mjs';
 import {DoxxCollector, DOXX_HOME} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME} from './fortuna.mjs';
 import {TipsportCollector, TIPSPORT_HOME} from './tipsport.mjs';
-import {TiposCollector, TIPOS_HOME, tokenOf} from './tipos.mjs';
+import {TiposCollector, SITES as TIPOS_SITES, tokenOf} from './tipos.mjs';
 import {ChanceCollector, CHANCE_HOME} from './chance.mjs';
 
-const VERSION = 'cdp-1.7.0';
+const VERSION = 'cdp-1.8.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const now = () => Date.now() / 1000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -328,7 +328,7 @@ async function chanceLoop() {
 // --- Tipos: neprihlásená karta na tipkurz.etipos.sk, jedna požiadavka naraz (tipos.mjs).
 // Kľúč relácie stránka posiela v každej svojej požiadavke na /WebServices/ – program ho len číta z jej vlastnej prevádzky
 // (udalosť prehliadača „požiadavka odoslaná“), nikam ho neukladá a používa ho iba v tej istej stránke.
-const tipos = {collector: null, connected: false};
+const tipos = {collector: null, connected: false}, synottip = {collector: null, connected: false};
 // Skúška pred nasadením servera: súbor tipos-wanted.json = zoznam čísel zápasov (najviac 400), ktorým sa má sťahovať detail,
 // kým ich server sám neposiela v pláne. Bez súboru (alebo s prázdnym zoznamom) platí len plán servera.
 const TIPOS_EXTRA = {file: path.join(path.dirname(STATE), 'tipos-wanted.json'), ids: [], at: 0};
@@ -342,36 +342,37 @@ function tiposPlan() {
   const w = (plan && plan.wanted) || {};
   return {...plan, wanted: {...w, tipos: [...new Set([...(Array.isArray(w.tipos) ? w.tipos.map(String) : []), ...TIPOS_EXTRA.ids])]}};
 }
-async function tiposLoop() {
-  const stateFile = path.join(path.dirname(STATE), 'tipos-state.json');      // vedľa state.json (bežne priečinok programu)
-  const d = {now, sleep, upload, plan: tiposPlan, say, cfg: cfg.raw,
+// Rovnaká slučka pre Tipos aj Synottip (rovnaký systém ponuky, tipos.mjs); S = jedna zo stránok v TIPOS_SITES.
+async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
+  const stateFile = path.join(path.dirname(STATE), S.site + '-state.json');      // vedľa state.json (bežne priečinok programu)
+  const d = {now, sleep, upload, plan: S.site === 'tipos' ? tiposPlan : () => plan, say, cfg: cfg.raw, site: S,
     load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
     save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
   for (;;) {
     let tab = null;
     try {
       await version(cfg.base);
-      tab = await ownTab('tipos');
+      tab = await ownTab(S.site);
       const sess = {tok: '', lang: 17};
       tab.s.on('Network.requestWillBeSent', p => {
         const r = (p && p.request) || {};
-        if (!r.postData || !/^https:\/\/tipkurz\.etipos\.sk\/WebServices\//.test(r.url || '')) return;
+        if (!r.postData || !(r.url || '').startsWith(S.origin + '/WebServices/')) return;
         const t = tokenOf(r.postData);
         if (t) { sess.tok = t.tok; sess.lang = t.lang; }
       });
       await tab.s.send('Network.enable', {maxPostDataSize: 65536}).catch(() => {});
-      await tab.navigate(TIPOS_HOME);
+      await tab.navigate(S.origin + '/');
       await sleep(8000);                         // nech sa stránka najprv sama načíta
       const col = new TiposCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000), token: () => (sess.tok ? sess : null)});
-      tipos.collector = col; tipos.connected = true;
-      say('Tipos: karta pripravená, zber beží (najviac ' + col.rate.toFixed(1) + ' požiadavky/s, zoznam športu každých ' + col.listSec + ' s).');
+      holder.collector = col; holder.connected = true;
+      say(S.label + ': karta pripravená, zber beží (najviac ' + col.rate.toFixed(1) + ' požiadavky/s, zoznam športu každých ' + col.listSec + ' s).');
       const why = await col.run(() => tab.closed);
-      say(why === 'page' ? 'Tipos: stránka neodpovedá alebo jej relácia vypršala – otváram ju znova.' : 'Tipos: karta bola zatvorená – otvorím novú.');
+      say(why === 'page' ? S.label + ': stránka neodpovedá alebo jej relácia vypršala – otváram ju znova.' : S.label + ': karta bola zatvorená – otvorím novú.');
     } catch (e) {
-      if (tipos.connected) say('Tipos: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
-      else if (!tipos.told) { tipos.told = true; say('Tipos: kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
+      if (holder.connected) say(S.label + ': spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+      else if (!holder.told) { holder.told = true; say(S.label + ': kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
     }
-    tipos.connected = false;
+    holder.connected = false;
     try { tab && tab.s.close(); } catch (_) {}
     await sleep(5000);
   }
@@ -397,6 +398,8 @@ async function main() {
   if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);
   if (cfg.sites.includes('doxxbet')) siteLoop(doxx, 'doxxbet', 'DOXXbet', DOXX_HOME, DoxxCollector);
   if (cfg.sites.includes('tipos')) tiposLoop();
+  // Synottip beží spolu s Tiposom (rovnaký zberač); vypnutie: "synottip": false v config.json. Samostatne: "synottip" v sites.
+  if (cfg.sites.includes('synottip') || (cfg.sites.includes('tipos') && cfg.raw.synottip !== false)) tiposLoop(TIPOS_SITES.synottip, synottip);
   if (cfg.sites.includes('chance') && cfg.sites.includes('tipsport')) chanceLoop();
   if (cfg.standalone && b365) {
     // Stav nezávislého režimu (katalóg líg, kedy bola ktorá liga čítaná, známe zápasy) prežije reštart programu.
@@ -411,9 +414,9 @@ async function main() {
   setInterval(() => {
     const l = stats.lanes, c = nike.collector, tc = tipsport.collector, s = cfg.standalone && b365 ? planner.stats() : null;
     const fc = fortuna.collector;
-    const oc = tipos.collector, cc = chance.collector;
+    const cc = chance.collector;
     if (cc) say(`Chance: detailov ${cc.stat.details} · chyby ${cc.stat.fail + cc.stat.timeout} · tempo ${cc.rate.toFixed(2)}/s` + (cc.blocked() ? ' · ⛔ stojí ešte ' + Math.round((cc.blockedUntil - now()) / 60) + ' min' : cc.healthy() ? '' : ' · nepracuje (všetko berie Tipsport)'));
-    if (oc) say(`Tipos: požiadaviek ${oc.stat.ok} (zoznamy ${oc.stat.lists}, detaily ${oc.stat.details}) · zápasov v zoznamoch ${oc.events} · chyby ${oc.stat.fail + oc.stat.timeout}` +
+    for (const oc of [tipos.collector, synottip.collector]) if (oc) say(`${oc.S.label}: požiadaviek ${oc.stat.ok} (zoznamy ${oc.stat.lists}, detaily ${oc.stat.details}) · zápasov v zoznamoch ${oc.events} · chyby ${oc.stat.fail + oc.stat.timeout}` +
       ` · tempo ${oc.rate.toFixed(1)}/s` + (oc.blocked() ? ' · ⛔ stojí ešte ' + Math.round((oc.blockedUntil - now()) / 60) + ' min' : '') + (oc.stat.err ? ' · ' + oc.stat.err : ''));
     if (fc) say(`Fortuna: požiadaviek ${fc.stat.ok} (zoznamy ${fc.stat.lists}, detaily ${fc.stat.details}) · zápasov ${fc.stat.events} · chyby ${fc.stat.fail + fc.stat.timeout}` +
       ` · tempo ${fc.rate.toFixed(1)}/s` + (fc.blocked() ? ' · ⛔ blokované ešte ' + Math.round((fc.blockedUntil - now()) / 60) + ' min' : ''));

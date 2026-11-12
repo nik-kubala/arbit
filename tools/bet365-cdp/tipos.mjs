@@ -15,7 +15,18 @@ export const TIPOS_HOME = TIPOS_ORIGIN + '/';
 export const API = '/WebServices/Api/SportsBettingService.svc/';
 export const SPORTS = {28: 'futbal', 31: 'hokej', 2: 'tenis', 41: 'volejbal'};
 export const wcfDate = ms => `/Date(${Math.round(ms)}+0100)/`;        // čas je v ms od 1970 (UTC), „+0100“ je len označenie pásma
-export const listBody = (id, nowMs, hours) => ({CategoryID: String(id), From: wcfDate(nowMs), To: wcfDate(nowMs + hours * 3600e3), Top: 1000, Skip: 0, IncludeLiveCategories: false});
+// 12. 11. 2026: zoznam športu vie vrátiť aj ďalšie trhy NARAZ, keď sa v požiadavke vymenujú ich čísla (GameIds) – tak ako to robí stránka
+// pri filtri trhov. Jedna odpoveď (futbal ~400 kB, hokej ~470 kB, tenis ~80 kB, volejbal ~35 kB) nahradí stovky detailov zápasov.
+// Čísla trhov (rovnaké na Tipose aj Synottipe, overené naživo): 19 Zápas, 20 Dvojtip, 21 Stávka bez remízy, 24 Handicap, 25 Celkový počet gólov,
+// 27 / 28 góly tímu 1 / 2, 36 Obaja dajú gól, 64 1. polčas, 69 1. polčas - Počet gólov; hokej 100 / 101 / 102 = víťaz / handicap / góly
+// vrátane predĺženia; tenis a volejbal 2 Víťaz zápasu, 6 X. set - Víťaz, 9 Sety - Handicap, 197 Celkový počet bodov.
+export const GAME_IDS = {28: [19, 20, 21, 24, 25, 27, 28, 36, 64, 69], 31: [19, 20, 24, 25, 100, 101, 102], 2: [2, 6], 41: [2, 6, 9, 197]};
+export const listBody = (id, nowMs, hours, full = true) => ({CategoryID: String(id), From: wcfDate(nowMs), To: wcfDate(nowMs + hours * 3600e3), Top: 1000, Skip: 0, IncludeLiveCategories: false,
+  ...(full && GAME_IDS[id] ? {GameIds: GAME_IDS[id]} : {})});
+// Stránky s týmto systémom ponuky: Tipos a Synottip (rovnaké API aj čísla športov a trhov).
+export const SITES = {
+  tipos: {site: 'tipos', label: 'Tipos', origin: 'https://tipkurz.etipos.sk', host: 'tipkurz.etipos.sk'},
+  synottip: {site: 'synottip', label: 'Synottip', origin: 'https://sport.synottip.sk', host: 'sport.synottip.sk'}};
 export const detailBody = id => ({EventID: Number(id), UseLongPolling: false, TimeStamp: 0});
 // Naše požiadavky sa od požiadaviek stránky líšia (stránka pýta 50 zápasov a detail s dlhým čakaním) – kľúč sa číta len z jej vlastných.
 export const isOurs = b => !!b && (b.Top === 1000 || (b.UseLongPolling === false && 'EventID' in b));
@@ -27,8 +38,8 @@ export const tokenOf = postData => {
   } catch (_) { return null; }
 };
 
-export const fetchExpression = (ep, body) => `(async () => { try {
-  if (!/(^|\\.)tipkurz\\.etipos\\.sk$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
+export const fetchExpression = (ep, body, host = 'tipkurz.etipos.sk') => `(async () => { try {
+  if (!/(^|\\.)${host.replace(/\./g, '\\.')}$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch(${JSON.stringify(API + ep)}, {method: 'POST', credentials: 'include', signal: AbortSignal.timeout(20000),
     headers: {'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*'}, body: ${JSON.stringify(JSON.stringify(body))}});
   if (!r.ok) return JSON.stringify({s: r.status});
@@ -58,11 +69,16 @@ export class TiposCollector {
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, token() -> {tok, lang} | null, say(...), cfg, load(), save(obj)}
   constructor(d) {
     this.d = d;
-    const c = d.cfg || {};
-    this.rpsMax = Math.min(10, Math.max(0.2, Number(c.tipos_rps) || 5));
-    this.listSec = Math.max(5, Number(c.tipos_list_sec) || 10);
-    this.hours = Math.min(168, Math.max(6, Number(c.tipos_hours) || 32));
-    this.sports = (Array.isArray(c.tipos_sports) ? c.tipos_sports : Object.keys(SPORTS)).map(Number).filter(x => SPORTS[x]);
+    this.S = d.site || SITES.tipos;                 // ktorá stránka (Tipos / Synottip); nastavenia majú predponu podľa nej
+    const c = d.cfg || {}, k = this.S.site;
+    this.rpsMax = Math.min(10, Math.max(0.2, Number(c[k + '_rps']) || 5));
+    this.listSec = Math.max(5, Number(c[k + '_list_sec']) || 10);
+    this.hours = Math.min(168, Math.max(6, Number(c[k + '_hours']) || 32));
+    this.sports = (Array.isArray(c[k + '_sports']) ? c[k + '_sports'] : Object.keys(SPORTS)).map(Number).filter(x => SPORTS[x]);
+    // Zoznam športu so všetkými čítanými trhmi naraz (GameIds). false = len hlavný trh ako predtým.
+    this.full = c[k + '_full'] !== false;
+    // Detaily zápasov: pri plných zoznamoch ich netreba (všetko je v zozname); true ich zapne navyše.
+    this.details = c[k + '_details'] === true || !this.full;
     const st = (d.load && d.load()) || {};
     this.cap = Math.min(this.rpsMax, Math.max(0.2, Number(st.cap) || this.rpsMax));
     this.blockedUntil = Number(st.blockedUntil) || 0;
@@ -70,7 +86,7 @@ export class TiposCollector {
     if ((Number(st.denied) || 0) >= 3 && d.now() - (Number(st.deniedAt) || 0) < 900) {
       this.blockedUntil = Math.max(this.blockedUntil, d.now() + 30 * 60);
       d.save && d.save({cap: this.cap, blockedUntil: this.blockedUntil, denied: 0});
-      d.say && d.say('Tipos: stránka opakovane odmieta požiadavky – zber 30 min stojí.');
+      d.say && d.say(this.S.label + ': stránka opakovane odmieta požiadavky – zber 30 min stojí.');
     }
     this.deniedBefore = (Number(st.denied) || 0) < 3 ? (Number(st.denied) || 0) : 0;
     this.last = 0; this.lastStart = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map();
@@ -89,7 +105,7 @@ export class TiposCollector {
     if (w > 0) await this.d.sleep(w * 1000);
     this.lastStart = this.d.now();
     let r;
-    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}))); }
+    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}, this.S.host))); }
     catch (e) { this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++; return null; }
     this.last = this.d.now();
     this.stat.lastStatus = r.s;
@@ -98,8 +114,8 @@ export class TiposCollector {
       this.blockedUntil = this.d.now() + 30 * 60;
       this.cap = Math.max(0.2, this.rate * 0.75);
       this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
-      await this.d.upload({url: TIPOS_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
-      this.d.say && this.d.say('Tipos: HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(2) + '/s');
+      await this.d.upload({url: this.S.origin + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
+      this.d.say && this.d.say(this.S.label + ': HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(2) + '/s');
       return null;
     }
     if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
@@ -116,13 +132,13 @@ export class TiposCollector {
   }
   async list(id) {
     this.listAt.set(id, this.d.now());
-    const rv = await this.get('GetWebStandardEvents', listBody(id, this.d.now() * 1000, this.hours));
+    const rv = await this.get('GetWebStandardEvents', listBody(id, this.d.now() * 1000, this.hours, this.full));
     if (!rv) return null;
     const n = eventCount(rv);
     if (n >= 0) this.counts[id] = n;
     this.stat.lists++;
     // body = čo sme sa pýtali (šport) – server podľa neho rozlišuje súbory jednotlivých športov; kľúč relácie sa neposiela
-    await this.d.upload({url: TIPOS_ORIGIN + API + 'GetWebStandardEvents', body: JSON.stringify({CategoryID: String(id)}), data: {ReturnValue: rv}, captured_at: this.d.now()});
+    await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', body: JSON.stringify({CategoryID: String(id)}), data: {ReturnValue: rv}, captured_at: this.d.now()});
     return rv;
   }
   async detail(id) {
@@ -131,14 +147,15 @@ export class TiposCollector {
     const rv = await this.get('GetWebStandardEventExt', detailBody(id));
     if (!rv) return null;
     this.lastDetail.set(id, this.d.now()); this.stat.details++;
-    await this.d.upload({url: TIPOS_ORIGIN + API + 'GetWebStandardEventExt', body: JSON.stringify({EventID: Number(id)}), data: {ReturnValue: rv}, captured_at: this.d.now()});
+    await this.d.upload({url: this.S.origin + API + 'GetWebStandardEventExt', body: JSON.stringify({EventID: Number(id)}), data: {ReturnValue: rv}, captured_at: this.d.now()});
     return rv;
   }
   ids(kind) {
     const p = this.d.plan() || {};
     if (kind === 'hot' && !(Number.isFinite(p.at) && this.d.now() - p.at < 60)) return [];
     const w = p[kind];
-    return Array.isArray(w && w.tipos) ? [...new Set(w.tipos.map(String))].filter(x => /^\d+$/.test(x)) : [];
+    const l = w && w[this.S.site];
+    return Array.isArray(l) ? [...new Set(l.map(String))].filter(x => /^\d+$/.test(x)) : [];
   }
   due(id, sec) { const n = this.d.now(); return n - (this.lastDetail.get(id) || 0) >= sec && n - (this.attempt.get(id) || 0) >= 5; }
   // Rovnaké ciele ako zberač Niké: zápasy blízko surebetu každých 6 s, prvých 60 spárovaných (server ich radí od najbližších
@@ -151,6 +168,7 @@ export class TiposCollector {
     let best = null;
     for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
     if (best) return ['list', best[0]];
+    if (!this.details) return null;                 // plné zoznamy: detaily netreba
     const hot = this.ids('hot'), hs = new Set(hot);
     for (const id of hot) if (this.due(id, this.hotSec)) return ['detail', id];
     let pick = null, top = 0;
@@ -174,7 +192,7 @@ export class TiposCollector {
   }
   state() {
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
-    return {site: 'tipos', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
+    return {site: this.S.site, tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
       blocked_for: this.blocked() ? Math.round(this.blockedUntil - n) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
@@ -189,7 +207,7 @@ export class TiposCollector {
         this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil, denied: this.deniedBefore + 1, deniedAt: n});
         return 'page';
       }
-      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: TIPOS_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
+      if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: this.S.origin + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
       const t = this.d.token && this.d.token();
       if (!t || !t.tok) {              // stránka ešte neposlala žiadnu vlastnú požiadavku s kľúčom
         if (!this.noTokenSince) this.noTokenSince = n;

@@ -1,6 +1,6 @@
 // Testy zberača Tiposu bez siete a bez Chrome: atrapa stránky odpovedá na výrazy fetch.
 import assert from 'node:assert/strict';
-import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, wcfDate, listBody, detailBody, isOurs, tokenOf, fetchExpression, eventCount} from './tipos.mjs';
+import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITES, GAME_IDS, wcfDate, listBody, detailBody, isOurs, tokenOf, fetchExpression, eventCount} from './tipos.mjs';
 
 const LIST = TIPOS_ORIGIN + API + 'GetWebStandardEvents', DETAIL = TIPOS_ORIGIN + API + 'GetWebStandardEventExt';
 // odpoveď zoznamu: pole 1 (strom, tu prázdny) + pole 3 = počet zápasov
@@ -10,7 +10,7 @@ function world(handler, extra = {}) {
   const w = {t: 1000, sent: [], calls: [], saved: [], busy: 0, maxBusy: 0, said: [], tok: {tok: 'abcdef0123456789abcdef0123456789', lang: 17},
     plan: {at: 1000, wanted: {tipos: []}, hot: {tipos: []}}};
   w.d = {now: () => w.t, sleep: async ms => { w.t += ms / 1000; }, upload: async item => { w.sent.push(item); }, plan: () => w.plan, token: () => w.tok, say: (...a) => w.said.push(a.join(' ')),
-    cfg: {...extra.cfg}, load: () => extra.state || {}, save: o => { w.saved.push(o); },
+    cfg: {tipos_details: true, ...extra.cfg}, load: () => extra.state || {}, save: o => { w.saved.push(o); },
     evalAsync: async expr => {
       const path = JSON.parse(/fetch\(("(?:[^"\\]|\\.)*")/.exec(expr)[1]);
       const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
@@ -28,7 +28,7 @@ const ok = (ep, body) => ({Result: 1, Token: body.Token, Type: 'x', ReturnValue:
 // pomocné funkcie
 assert.deepEqual(Object.keys(SPORTS).map(Number).sort((a, b) => a - b), [2, 28, 31, 41]);
 assert.equal(wcfDate(1794438000234.4), '/Date(1794438000234+0100)/');
-const lb = listBody(28, 1000000, 32);
+const lb = listBody(28, 1000000, 32, false);
 assert.deepEqual(lb, {CategoryID: '28', From: '/Date(1000000+0100)/', To: '/Date(116200000+0100)/', Top: 1000, Skip: 0, IncludeLiveCategories: false});
 assert.deepEqual(detailBody('2960662'), {EventID: 2960662, UseLongPolling: false, TimeStamp: 0});
 assert.equal(eventCount(listRv(91)), 91); assert.equal(eventCount(listRv(403)), 403); assert.equal(eventCount('%%'), 0); assert.equal(eventCount(Buffer.from([0x0f]).toString('base64')), -1);
@@ -138,5 +138,22 @@ assert.ok(med(gaps(x => x.body.EventID === 1100)) < 80, 'ostatné ~60 s: ' + med
 assert.ok(new Set(w.calls.filter(x => x.body.EventID).map(x => x.body.EventID)).size === 150, 'dostane sa na všetky spárované zápasy');
 console.log('  simulácia 20 min: tempo ' + (w.calls.length / 1200).toFixed(2) + '/s · zoznam ' + med(gaps(x => x.body.CategoryID === '28')).toFixed(1) + ' s · horúci ' + med(gaps(x => x.body.EventID === 1000)).toFixed(1) +
   ' s · prvých 60: ' + med(gaps(x => x.body.EventID === 1010)).toFixed(1) + ' s · ostatné: ' + med(gaps(x => x.body.EventID === 1100)).toFixed(1) + ' s');
+
+// plné zoznamy (predvolené): v požiadavke sú čísla trhov, detaily sa nesťahujú; Synottip = tá istá trieda s inou stránkou
+w = world(ok, {cfg: {tipos_details: false}}); w.plan = {at: w.t, wanted: {tipos: ['1', '2'], synottip: ['9']}, hot: {tipos: ['1']}};
+c = new TiposCollector(w.d);
+for (let i = 0; i < 12; i++) { w.plan.at = w.t; if (!(await c.step())) w.t += 1; }
+assert.ok(w.calls.length >= 4 && w.calls.every(x => x.ep === 'GetWebStandardEvents'), 'len zoznamy');
+assert.deepEqual(w.calls.find(x => x.body.CategoryID === '28').body.GameIds, GAME_IDS[28]);
+assert.deepEqual(w.calls.find(x => x.body.CategoryID === '2').body.GameIds, [2, 6]);
+assert.ok(w.sent.filter(x => /GetWebStandardEvents$/.test(x.url)).every(x => x.body === JSON.stringify({CategoryID: JSON.parse(x.body).CategoryID})), 'na server ide len číslo športu');
+assert.equal(listBody(28, 0, 32, false).GameIds, undefined);
+w = world(ok, {cfg: {synottip_rps: 2, synottip_sports: [28]}}); w.d.site = SITES.synottip; w.d.cfg = {synottip_rps: 2, synottip_sports: [28]};
+c = new TiposCollector(w.d);
+assert.equal(c.rate, 2); assert.equal(c.details, false); assert.deepEqual(c.sports, [28]);
+await c.step();
+assert.ok(w.sent.at(-1).url.startsWith('https://sport.synottip.sk/WebServices/'), 'Synottip odosiela pod svojou adresou');
+assert.equal(c.state().site, 'synottip');
+assert.ok(fetchExpression('X', {}, SITES.synottip.host).includes('sport\\.synottip\\.sk') && fetchExpression('X', {}).includes('tipkurz\\.etipos\\.sk'));
 
 console.log('tipos: všetky testy prešli ✅');
