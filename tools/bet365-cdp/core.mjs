@@ -236,6 +236,9 @@ export const regionRoute = (id, view) => ORIGIN + '/AC/B1/C1/D1002/G40/J' + id +
 const VIEW_SEC = {near: 240, mid: 480};
 const numId = v => typeof v === 'string' && /^\d{1,12}$/.test(v);
 export const STANDALONE_MARKETS = ['h2h', 'totals_2.5', 'ah_-0.5'];      // 'ah_' = po hlavnej stránke aj záložka ázijských stávok
+// Podiel času medzi zoznamami podľa toho, koľko tipov šport dáva (tabuľka používateľa 11. 11.: tenis 29 %, futbal 1X2 7 %).
+// Naživo 12. 11.: 56 turnajov sa čítalo raz za ~14 min, server drží kurz zo zoznamu 700 s -> časť tenisu stále vypadávala.
+const LIST_WEIGHT = {T: 2.5, H: 1.5, V: 1.5};
 export class StandalonePlanner extends Planner {
   constructor(getPlan, now, o = {}) {
     super(getPlan, now);
@@ -345,7 +348,7 @@ export class StandalonePlanner extends Planner {
       // Nová liga čaká čoraz naliehavejšie (inak by ju pri plnej vyťaženosti navždy predbiehali už čítané – kontrola kódu 11. 11.).
       // Nová súťaž sa číta prednostne (jedna stránka, potom už vieme, či a kedy sa v nej hrá) – naživo 11. 11. pri plnom vyťažení
       // 45 nových súťaží hokeja/volejbalu 6 minút neprišlo na rad. Tenis (29 % tipov) má miernu prednosť pred ostatnými zoznamami.
-      const s = l.state === 'new' ? 3 + Math.max(0, n - (l.added || n)) / 600 : (n - l.visited) / this.every(l, n) * (l.lid[0] === 'T' ? 1.3 : 1);
+      const s = l.state === 'new' ? 3 + Math.max(0, n - (l.added || n)) / 600 : (n - l.visited) / this.every(l, n) * (LIST_WEIGHT[l.lid[0]] || 1);
       // Skúšanie prázdnej súťaže nesmie predbehnúť skutočnú prácu: po dlhšej prestávke (noc, pauza) mali desiatky prázdnych súťaží
       // obrovské skóre a detaily zápasov sa 10 minút nedostali na rad (naživo 12. 11.). Strop 1,2 = idú, keď nič naliehavejšie nie je.
       const sc = l.state === 'empty' ? Math.min(s, 1.2) : s;
