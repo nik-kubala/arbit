@@ -12,30 +12,56 @@ a{color:#2fe07a}a:hover{color:#8cf5b4}
 button{font-family:inherit}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
-#story{position:relative;height:700vh}
-#stage{position:sticky;top:0;height:100vh;overflow:hidden;background:radial-gradient(120% 80% at 50% 110%,#0b2415 0%,#050806 60%)}
-#rain,#fx{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-#fx{z-index:3}
-.chap{z-index:2}
-#ch0{z-index:4}
-#mq{position:absolute;left:0;right:0;bottom:64px;overflow:hidden;opacity:0;z-index:2;white-space:nowrap}
-#mq div{display:inline-block;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(28px,5vw,64px);letter-spacing:.02em;color:transparent;-webkit-text-stroke:1px #1f5a38}
-#steps{position:absolute;right:22px;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:10px;z-index:5}
-#steps b{display:block;width:8px;height:8px;border-radius:50%;background:#1f3a2a;transition:background .3s}
-.chap{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:0 20px;opacity:0;pointer-events:none;will-change:transform,opacity}
-.chap .num{font-size:12px;letter-spacing:.4em;color:#2fe07a;margin-bottom:10px}
-    .chap .word{will-change:transform;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(54px,15.5vw,250px);line-height:.86;letter-spacing:-.04em;color:#eef8f1;white-space:nowrap}
-.chap .word.out{color:transparent;-webkit-text-stroke:2px #2fe07a}
-@media(max-width:640px){.topnav{gap:10px 14px!important;font-size:12px!important;letter-spacing:.06em!important}.topnav>a[href^="#"]{white-space:nowrap}}
-.chap .cap{text-shadow:0 0 14px #050806,0 0 6px #050806;max-width:560px;margin:22px auto 0;font-size:clamp(16px,2.2vw,20px);color:#a9bcb0;line-height:1.5}
-#ch1 .cap{position:absolute;left:0;right:0;bottom:14%;margin:0 auto;padding:0 20px}
+#story{position:relative;height:640vh}
+#stage{position:sticky;top:0;height:100vh;overflow:hidden;background:radial-gradient(110% 70% at 50% 120%,#0b2415 0%,#050806 62%)}
+.chap{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:0 20px;z-index:4;will-change:transform,opacity}
+.chap .cap{text-shadow:0 0 14px #050806;max-width:560px;margin:22px auto 0;font-size:clamp(16px,2.2vw,20px);color:#a9bcb0;line-height:1.5}
 .chap .eyebrow{color:#2fe07a;font-size:12px;letter-spacing:.4em;margin-bottom:22px}
 .chap .intro{margin:0;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(32px,6.2vw,82px);line-height:1.02;letter-spacing:-.02em;color:#eef8f1;max-width:1100px}
 .chap .intro em{color:#2fe07a;font-style:normal}
-#alertcard{z-index:6;position:absolute;left:50%;top:56%;width:min(420px,calc(100vw - 32px));opacity:0;transform:translate(-50%,-50%) scale(.6);will-change:transform,opacity;text-align:left}
-#scrollhint{position:absolute;left:0;right:0;bottom:34px;text-align:center;font-size:12px;letter-spacing:.3em;text-transform:uppercase;color:#7f9387}
-#bar{position:absolute;left:0;right:0;bottom:0;height:3px;background:#0f1c15}#bar i{display:block;height:100%;width:0;background:#2fe07a}
-@media (prefers-reduced-motion:reduce){#story{height:auto}#stage{position:static;height:auto;padding:60px 0}#rain,#fx,#mq,#steps,#scrollhint,#bar{display:none}.chap{position:static;opacity:1!important;transform:none!important;padding:40px 20px}#alertcard{position:static;opacity:1!important;transform:none!important;margin:20px auto}}
+@media(max-width:640px){.topnav{gap:10px 14px!important;font-size:12px!important;letter-spacing:.06em!important}.topnav>a[href^="#"]{white-space:nowrap}}
+#wrap{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;gap:clamp(14px,3vh,32px);max-width:980px;margin:0 auto;padding:64px 24px 70px;z-index:2;opacity:0}
+#txt{display:grid;min-height:clamp(150px,24vh,190px)}
+.tx{grid-area:1/1;opacity:0;align-self:end}
+.tx h2{margin:0 0 10px;font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(26px,4.6vw,54px);line-height:1.04;letter-spacing:-.02em;color:#eef8f1;max-width:760px;text-wrap:balance}
+.tx p{margin:0;max-width:620px;font-size:clamp(15px,1.8vw,18px);line-height:1.55;color:#a9bcb0}
+#viz{display:grid}
+#viz>*{grid-area:1/1}
+#vz1{display:flex;flex-direction:column;gap:clamp(14px,3vh,26px)}
+.match{font-size:13px;color:#7f9387;letter-spacing:.04em}
+#duo{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.q{background:#0a110d;border:1px solid #1f3a2a;padding:clamp(12px,2vh,20px) clamp(14px,2vw,24px);min-width:0}
+.q.r{text-align:right}
+.qk{font-size:13px;color:#98ab9e}
+.qp{font-weight:600;color:#eef8f1;margin-top:2px;font-size:15px}
+.qo{font-family:'Syne',sans-serif;font-weight:800;font-size:clamp(40px,7vw,72px);line-height:1;color:#2fe07a;margin-top:6px;letter-spacing:-.02em}
+#lay{display:grid}
+#lay>*{grid-area:1/1}
+.tl{font-size:13px;color:#98ab9e;margin-bottom:8px}
+.tb{position:relative;height:46px;background:#0c1a12;border:1px solid #1f3a2a;overflow:hidden}
+.tb i{position:absolute;top:0;bottom:0;display:flex;align-items:center;font-style:normal;font-size:12px;color:#06150d;font-weight:600;white-space:nowrap;overflow:hidden}
+#f1{left:0;width:var(--p1);background:#2a7a4e;padding-left:10px;color:#d8f5e3}
+#f2{right:0;width:var(--p2);background:#2a7a4e;padding-right:10px;justify-content:flex-end;color:#d8f5e3}
+#gp{left:var(--p1);width:var(--g);background:#2fe07a;animation:gpulse 2.2s ease-in-out infinite}
+@keyframes gpulse{0%,100%{box-shadow:0 0 6px #2fe07a}50%{box-shadow:0 0 22px #2fe07a}}
+.tn{position:relative;height:46px;margin-top:8px;font-size:14px;color:#cfe0d5}
+.tn b{position:absolute;top:0;font-weight:600;white-space:nowrap}
+#n1{left:0}#n2{right:0}
+#ng{left:calc(var(--p1) + var(--g)/2);transform:translateX(-50%);color:#2fe07a;text-align:center}
+#ng:before{content:"";display:block;width:1px;height:10px;background:#2fe07a;margin:-10px auto 4px}
+.pr{margin-bottom:14px}
+.pl{font-size:14px;color:#cfe0d5;margin-bottom:6px;display:block}
+.pbar{position:relative;height:38px;border-left:2px solid #eef8f1;background:#0c1a12}
+.pbar b{display:flex;align-items:center;justify-content:flex-end;height:100%;background:#2fe07a;color:#03140a;font-weight:600;font-size:15px;padding-right:10px;white-space:nowrap;overflow:hidden}
+#pb1{width:var(--w1)}#pb2{width:var(--w2)}
+.pn{font-size:13px;color:#7f9387;margin-top:4px}
+#alertcard>div{padding:18px 22px!important}#alertcard>div>div{margin-bottom:0!important}#alertcard div[style*="padding:15px 0"]{padding:9px 0!important}#alertcard{align-self:start;justify-self:center;width:min(420px,100%);opacity:0;text-align:left}
+#steps{position:absolute;right:16px;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;gap:10px;z-index:5}
+#steps b{display:block;width:8px;height:8px;border-radius:50%;background:#1f3a2a;transition:background .3s}
+#scrollhint{position:absolute;left:0;right:0;bottom:34px;text-align:center;font-size:12px;letter-spacing:.3em;text-transform:uppercase;color:#7f9387;z-index:5}
+#bar{position:absolute;left:0;right:0;bottom:0;height:3px;background:#0f1c15;z-index:5}#bar i{display:block;height:100%;width:0;background:#2fe07a}
+@media(max-width:520px){#wrap{padding:56px 16px 50px}.qo{font-size:40px}#steps{right:6px}}
+@media (prefers-reduced-motion:reduce){#story{height:auto}#stage{position:static;height:auto;padding:60px 0}#steps,#scrollhint,#bar{display:none}.chap{position:static;padding:40px 20px}#wrap{position:static;opacity:1!important;padding:20px 24px}#txt{display:block}.tx{opacity:1!important;margin-bottom:24px}#viz,#lay{display:block}#vz1{margin-bottom:24px}#alertcard{opacity:1!important;margin:20px auto}.tl{margin-top:20px}}
 
 #welcome{position:fixed;inset:0;z-index:100;background:rgba(3,8,5,.96);overflow-y:auto;font-family:'Manrope',system-ui,sans-serif;color:#e6f1ea}
 #welcome .in{max-width:1040px;margin:0 auto;padding:48px 20px 56px}
@@ -96,35 +122,55 @@ html{scroll-behavior:smooth}
 </div>
 </div>
 
-<!-- STORY: scrollovací príbeh SCAN → COMPARE → ALERT -->
-<section id="story" aria-label="How it works">
+<!-- STORY: jedna kancelária, druhá kancelária, medzera medzi kurzami, vklady, upozornenie -->
+<section id="story" aria-label="{{t.sampleTitle}}">
 <div id="stage">
-<canvas id="rain" aria-hidden="true"></canvas>
 <div class="chap" id="ch0">
 <div class="eyebrow">{{t.eyebrow}}</div>
 <h1 class="intro">{{t.h1a}}<em>{{t.h1b}}</em><br>{{t.h1c}}</h1>
 <p class="cap">{{t.lead}}</p>
 </div>
-<div class="chap" id="ch1"><div class="num">01 / 03</div><div class="word">{{s.w1}}</div><p class="cap">{{s.c1}}</p></div>
-<div class="chap" id="ch2"><div class="num">02 / 03</div><div class="word">{{s.w2}}</div><p class="cap">{{s.c2}}</p></div>
-<div class="chap" id="ch3"><div class="num">03 / 03</div><div class="word out">{{s.w3}}</div><p class="cap">{{s.c3}}</p></div>
-<canvas id="fx" aria-hidden="true"></canvas>
-<div id="alertcard"><div style="width:100%;max-width:420px;background:#0a110d;border:1px solid #1f3a2a;padding:30px;box-sizing:border-box;box-shadow:0 0 0 6px #0a110d,0 0 0 7px #17261d">
+<div id="wrap">
+<div id="txt">
+<div class="tx"><h2>{{s.b_t}}</h2><p>{{s.b_c}}</p></div>
+<div class="tx"><h2>{{s.c_t}}</h2><p>{{s.c_c}}</p></div>
+<div class="tx"><h2>{{s.d_t}}</h2><p>{{s.d_c}}</p></div>
+<div class="tx"><h2>{{s.e_t}}</h2><p>{{s.e_c}}</p></div>
+</div>
+<div id="viz" style="--p1:{{s.p1n}}%;--p2:{{s.p2n}}%;--g:{{s.gn}}%;--w1:{{s.w1n}}%;--w2:{{s.w2n}}%">
+<div id="vz1">
+<div class="match">{{t.sampleMeta}}</div>
+<div id="duo">
+<div class="q" id="q1"><div class="qk">{{t.bm1}}</div><div class="qp">{{t.winA}}</div><div class="qo">{{s.o1}}</div></div>
+<div class="q r" id="q2"><div class="qk">{{t.bm2}}</div><div class="qp">{{t.winB}}</div><div class="qo">{{s.o2}}</div></div>
+</div>
+<div id="lay">
+<div id="track"><div class="tl">{{s.probl}}</div>
+<div class="tb"><i id="f1">1 ÷ {{s.o1}}</i><i id="f2">1 ÷ {{s.o2}}</i><i id="gp"></i></div>
+<div class="tn"><b id="n1">{{s.p1}} %</b><b id="ng">{{s.gapl}} {{s.gn2}} %</b><b id="n2">{{s.p2}} %</b></div></div>
+<div id="pay">
+<div class="pr"><span class="pl">{{t.winA}}</span><div class="pbar"><b id="pb1">{{s.g1}}</b></div></div>
+<div class="pr"><span class="pl">{{t.winB}}</span><div class="pbar"><b id="pb2">{{s.g2}}</b></div></div>
+<div class="pn">{{s.line}}</div></div>
+</div>
+</div>
+<div id="alertcard"><div style="width:100%;background:#0a110d;border:1px solid #1f3a2a;padding:30px;box-sizing:border-box;box-shadow:0 0 0 6px #0a110d,0 0 0 7px #17261d">
 <div style="font-size:11px;letter-spacing:.3em;color:#7f9387;margin-bottom:18px">{{t.sampleLabel}}</div>
 <div style="font-family:'Syne',sans-serif;font-weight:600;font-size:28px;color:#eef8f1;line-height:1.1;margin-bottom:6px">{{t.sampleTitle}}</div>
 <div style="color:#98ab9e;font-size:15px;margin-bottom:22px">{{t.sampleMeta}}</div>
 <div style="display:flex;justify-content:space-between;gap:12px;padding:15px 0;border-top:1px solid #17261d">
 <div><div style="font-size:13px;color:#98ab9e;letter-spacing:.08em">{{t.bm1}}</div><div style="font-weight:500">{{t.winA}}</div></div>
-<div style="text-align:right"><div style="font-family:'Syne',sans-serif;font-weight:600;color:#2fe07a;font-size:26px;line-height:1.1">2.10</div><div style="font-size:14px;color:#cfe0d5">{{t.stake48}}</div></div>
+<div style="text-align:right"><div style="font-family:'Syne',sans-serif;font-weight:600;color:#2fe07a;font-size:26px;line-height:1.1">{{s.o1}}</div><div style="font-size:14px;color:#cfe0d5">{{t.stake48}}</div></div>
 </div>
 <div style="display:flex;justify-content:space-between;gap:12px;padding:15px 0;border-top:1px solid #17261d">
 <div><div style="font-size:13px;color:#98ab9e;letter-spacing:.08em">{{t.bm2}}</div><div style="font-weight:500">{{t.winB}}</div></div>
-<div style="text-align:right"><div style="font-family:'Syne',sans-serif;font-weight:600;color:#2fe07a;font-size:26px;line-height:1.1">2.05</div><div style="font-size:14px;color:#cfe0d5">{{t.stake52}}</div></div>
+<div style="text-align:right"><div style="font-family:'Syne',sans-serif;font-weight:600;color:#2fe07a;font-size:26px;line-height:1.1">{{s.o2}}</div><div style="font-size:14px;color:#cfe0d5">{{t.stake52}}</div></div>
 </div>
 <div style="margin-top:8px;padding:14px 16px;border:1px solid #1f4a33;color:#6fdc9e;font-size:14px;letter-spacing:.03em">{{t.sampleTotal}}</div>
 </div></div>
-<div id="mq" aria-hidden="true"><div>{{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · {{s.mq}} · </div></div>
-<div id="steps" aria-hidden="true"><b></b><b></b><b></b></div>
+</div>
+</div>
+<div id="steps" aria-hidden="true"><b></b><b></b><b></b><b></b></div>
 <div id="scrollhint">{{s.scroll}} <span aria-hidden="true">↓</span></div>
 <div id="bar"><i></i></div>
 </div>
@@ -247,7 +293,6 @@ const MARKETS = [
   { id: 'us', lang: 'en', name: 'US Sportsbooks', channel: '[TELEGRAM LINK – US]', books: ['DraftKings','Fanduel','BetMGM','BetRivers','Hard Rock Bet','BetPARX','Borgata'] },
   { id: 'au', lang: 'en', name: 'Australia & New Zealand', channel: '[TELEGRAM LINK – AU & NZ]', books: ['Unibet AU','Sportsbet AU','BetRight','TAB','Ladbrokes','BetDeluxe','Betr'] },
   { id: 'de', lang: 'de', name: 'Germany & Austria', channel: '[TELEGRAM LINK – DE & AT]', books: ['Betano','AdmiralBet','NEO.bet','Merkur Bets','Bet-at-home','Bwin','Winamax','Interwetten','Tipwin'] },
-  { id: 'eu', lang: 'en', name: 'Continental Europe', channel: '[TELEGRAM LINK – EUROPE]', books: ['Bwin','BetMGM (NL)','Tipsport','Chance','Mozzart','Winamax (ES)','Betano (CZ)','Fortuna (SK)','DOXXbet (SK)'] },
   { id: 'fr', lang: 'fr', name: 'France', channel: '[TELEGRAM LINK – FR]', books: ['Betclic','Unibet FR','Winamax','PMU'] },
   { id: 'it', lang: 'it', name: 'Italy', channel: '[TELEGRAM LINK – IT]', books: ['Sisal','Eplay24','Eurobet','Betpoint','Planetwin365'] }
 ];
@@ -262,7 +307,7 @@ const T = {
     cta1: 'Požádat o přístup', cta2: 'Jak to funguje',
     sampleLabel: 'UKÁZKA UPOZORNĚNÍ · ILUSTRATIVNÍ ČÍSLA', sampleTitle: 'Nalezen surebet', sampleMeta: 'Fotbal · Tým A – Tým B',
     bm1: 'Sázková kancelář 1', bm2: 'Sázková kancelář 2', winA: 'Vyhraje tým A', winB: 'Vyhraje tým B',
-    stake48: 'vklad 48 €', stake52: 'vklad 52 €', sampleTotal: 'Celkový vklad 100 € · minimální výplata se počítá u každého upozornění',
+    stake48: 'vklad 49 €', stake52: 'vklad 51 €', sampleTotal: 'Celkový vklad 100 € · minimální výplata 102,90 € · zisk +2,90 €',
     howLabel: 'JAK TO FUNGUJE', howTitle: 'Arbitráž ve třech tichých krocích',
     steps: [
       { n: 'I', t: 'Sledujeme kurzy', d: 'Scanner průběžně porovnává stejné zápasy a trhy u více sázkových kanceláří.' },
@@ -301,7 +346,7 @@ const T = {
     cta1: 'Požiadať o prístup', cta2: 'Ako to funguje',
     sampleLabel: 'UKÁŽKA UPOZORNENIA · ILUSTRATÍVNE ČÍSLA', sampleTitle: 'Nájdený surebet', sampleMeta: 'Futbal · Tím A – Tím B',
     bm1: 'Stávková kancelária 1', bm2: 'Stávková kancelária 2', winA: 'Vyhrá tím A', winB: 'Vyhrá tím B',
-    stake48: 'vklad 48 €', stake52: 'vklad 52 €', sampleTotal: 'Celkový vklad 100 € · minimálna výplata sa počíta pri každom upozornení',
+    stake48: 'vklad 49 €', stake52: 'vklad 51 €', sampleTotal: 'Celkový vklad 100 € · minimálna výplata 102,90 € · zisk +2,90 €',
     howLabel: 'AKO TO FUNGUJE', howTitle: 'Arbitráž v troch tichých krokoch',
     steps: [
       { n: 'I', t: 'Sledujeme kurzy', d: 'Scanner priebežne porovnáva rovnaké zápasy a trhy u viacerých stávkových kancelárií.' },
@@ -340,7 +385,7 @@ const T = {
     cta1: 'Request access', cta2: 'How it works',
     sampleLabel: 'SAMPLE ALERT · ILLUSTRATIVE NUMBERS', sampleTitle: 'Surebet found', sampleMeta: 'Football · Team A vs Team B',
     bm1: 'Bookmaker 1', bm2: 'Bookmaker 2', winA: 'Team A to win', winB: 'Team B to win',
-    stake48: 'stake €48', stake52: 'stake €52', sampleTotal: 'Total stake €100 · minimum payout calculated on every alert',
+    stake48: 'stake €49', stake52: 'stake €51', sampleTotal: 'Total stake €100 · minimum payout €102.90 · profit +€2.90',
     howLabel: 'HOW IT WORKS', howTitle: 'Arbitrage in three quiet steps',
     steps: [
       { n: 'I', t: 'We watch the odds', d: 'The scanner continuously compares the same matches and markets across multiple bookmakers.' },
@@ -379,7 +424,7 @@ const T = {
     cta1: 'Zugang anfragen', cta2: 'So funktioniert’s',
     sampleLabel: 'BEISPIEL-ALERT · ILLUSTRATIVE ZAHLEN', sampleTitle: 'Surebet gefunden', sampleMeta: 'Fußball · Team A gegen Team B',
     bm1: 'Buchmacher 1', bm2: 'Buchmacher 2', winA: 'Sieg Team A', winB: 'Sieg Team B',
-    stake48: 'Einsatz 48 €', stake52: 'Einsatz 52 €', sampleTotal: 'Gesamteinsatz 100 € · Mindestauszahlung bei jedem Alert berechnet',
+    stake48: 'Einsatz 49 €', stake52: 'Einsatz 51 €', sampleTotal: 'Gesamteinsatz 100 € · Mindestauszahlung 102,90 € · Gewinn +2,90 €',
     howLabel: 'SO FUNKTIONIERT’S', howTitle: 'Arbitrage in drei ruhigen Schritten',
     steps: [
       { n: 'I', t: 'Wir beobachten die Quoten', d: 'Der Scanner vergleicht laufend dieselben Spiele und Märkte bei mehreren Buchmachern.' },
@@ -418,7 +463,7 @@ const T = {
     cta1: 'Demander l’accès', cta2: 'Fonctionnement',
     sampleLabel: 'EXEMPLE D’ALERTE · CHIFFRES ILLUSTRATIFS', sampleTitle: 'Surebet trouvé', sampleMeta: 'Football · Équipe A – Équipe B',
     bm1: 'Bookmaker 1', bm2: 'Bookmaker 2', winA: 'Victoire Équipe A', winB: 'Victoire Équipe B',
-    stake48: 'mise 48 €', stake52: 'mise 52 €', sampleTotal: 'Mise totale 100 € · gain minimum calculé pour chaque alerte',
+    stake48: 'mise 49 €', stake52: 'mise 51 €', sampleTotal: 'Mise totale 100 € · gain minimum 102,90 € · bénéfice +2,90 €',
     howLabel: 'FONCTIONNEMENT', howTitle: 'L’arbitrage en trois étapes sereines',
     steps: [
       { n: 'I', t: 'Nous surveillons les cotes', d: 'Le scanner compare en continu les mêmes matchs et marchés chez plusieurs bookmakers.' },
@@ -457,7 +502,7 @@ const T = {
     cta1: 'Richiedi accesso', cta2: 'Come funziona',
     sampleLabel: 'AVVISO DI ESEMPIO · NUMERI ILLUSTRATIVI', sampleTitle: 'Surebet trovato', sampleMeta: 'Calcio · Squadra A – Squadra B',
     bm1: 'Bookmaker 1', bm2: 'Bookmaker 2', winA: 'Vince Squadra A', winB: 'Vince Squadra B',
-    stake48: 'puntata 48 €', stake52: 'puntata 52 €', sampleTotal: 'Puntata totale 100 € · vincita minima calcolata per ogni avviso',
+    stake48: 'puntata 49 €', stake52: 'puntata 51 €', sampleTotal: 'Puntata totale 100 € · incasso minimo 102,90 € · utile +2,90 €',
     howLabel: 'COME FUNZIONA', howTitle: 'L’arbitraggio in tre passaggi',
     steps: [
       { n: 'I', t: 'Osserviamo le quote', d: 'Lo scanner confronta di continuo le stesse partite e gli stessi mercati su più bookmaker.' },
@@ -492,13 +537,24 @@ const T = {
 
 
 var S = {
-  cs: { w1: 'SKEN', w2: 'POROVNEJ', w3: 'SIGNÁL', mq: 'NALEZEN SUREBET', c1: 'Tisíce kurzů z více sázkových kanceláří, obnovovaných průběžně.', c2: 'Stejný zápas, vedle sebe. Většina kurzů se shoduje. Některé ne.', c3: 'Když platí obě strany, upozornění přijde do Telegramu s přesnými vklady.', scroll: 'Posouvat' },
-  sk: { w1: 'SKEN', w2: 'POROVNAJ', w3: 'SIGNÁL', mq: 'NÁJDENÝ SUREBET', c1: 'Tisíce kurzov z viacerých stávkových kancelárií, obnovovaných priebežne.', c2: 'Ten istý zápas, vedľa seba. Väčšina kurzov sa zhoduje. Niektoré nie.', c3: 'Keď platia obe strany, upozornenie príde do Telegramu s presnými vkladmi.', scroll: 'Posúvať' },
-  en: { w1: 'SCAN', w2: 'COMPARE', w3: 'ALERT', mq: 'SUREBET FOUND', c1: 'Thousands of odds from dozens of bookmakers, refreshed every few seconds.', c2: 'The same match, side by side. Most prices agree. Some do not.', c3: 'When both sides pay, the alert lands in your Telegram with exact stakes.', scroll: 'Scroll' },
-  de: { w1: 'SCAN', w2: 'VERGLEICH', w3: 'ALARM', mq: 'SUREBET GEFUNDEN', c1: 'Tausende Quoten von Dutzenden Buchmachern, alle paar Sekunden aktualisiert.', c2: 'Dasselbe Spiel, Seite an Seite. Die meisten Quoten stimmen überein. Manche nicht.', c3: 'Wenn beide Seiten zahlen, landet der Alert mit exakten Einsätzen in deinem Telegram.', scroll: 'Scrollen' },
-  fr: { w1: 'SCAN', w2: 'COMPARE', w3: 'ALERTE', mq: 'SUREBET TROUVÉ', c1: 'Des milliers de cotes de dizaines de bookmakers, actualisées toutes les quelques secondes.', c2: 'Le même match, côte à côte. La plupart des cotes concordent. Certaines non.', c3: 'Quand les deux issues paient, l’alerte arrive sur Telegram avec les mises exactes.', scroll: 'Défiler' },
-  it: { w1: 'SCAN', w2: 'CONFRONTA', w3: 'AVVISO', mq: 'SUREBET TROVATO', c1: 'Migliaia di quote da decine di bookmaker, aggiornate ogni pochi secondi.', c2: 'La stessa partita, fianco a fianco. Quasi tutte le quote coincidono. Alcune no.', c3: 'Quando entrambi i lati pagano, l’avviso arriva su Telegram con le puntate esatte.', scroll: 'Scorri' }
+  cs: { b_t: 'Jeden zápas. Dvě kanceláře.', b_c: 'Každá si zápas ocení po svém. Kancelář 1 platí 2,10 za tým A, kancelář 2 platí 2,05 za tým B.', c_t: 'Kurz je skrytá pravděpodobnost.', c_c: 'Kurz 2,10 říká: šance 47,6 %. Kurz 2,05: 48,8 %. Dohromady 96,4 % – do 100 % chybí 3,6 %. Ta mezera je prostor pro výdělek.', d_t: 'Vklad rozdělíme tak, abyste vyhráli vždy.', d_c: '49 € na tým A a 51 € na tým B. Ať vyhraje kdokoli, výplata je vyšší než váš vklad 100 €.', e_t: 'A přijde vám to do Telegramu.', e_c: 'Zápas, trh, obě kanceláře, kurzy a přesné vklady. Stačí vsadit obě strany. Kurzy se mění, proto je před sázkou zkontrolujte.', probl: 'Šance podle kurzu', gapl: 'chybí', line: 'váš vklad 100 €', scroll: 'Posouvat' },
+  sk: { b_t: 'Jeden zápas. Dve kancelárie.', b_c: 'Každá si zápas ocení po svojom. Kancelária 1 platí 2,10 za tím A, kancelária 2 platí 2,05 za tím B.', c_t: 'Kurz je skrytá pravdepodobnosť.', c_c: 'Kurz 2,10 hovorí: šanca 47,6 %. Kurz 2,05: 48,8 %. Dokopy 96,4 % – do 100 % chýba 3,6 %. Tá medzera je priestor na zárobok.', d_t: 'Vklad rozdelíme tak, aby ste vyhrali vždy.', d_c: '49 € na tím A a 51 € na tím B. Nech vyhrá ktokoľvek, výplata je vyššia než váš vklad 100 €.', e_t: 'A príde vám to do Telegramu.', e_c: 'Zápas, trh, obe kancelárie, kurzy a presné vklady. Stačí vsadiť obe strany. Kurzy sa menia, preto ich pred stávkou skontrolujte.', probl: 'Šanca podľa kurzu', gapl: 'chýba', line: 'váš vklad 100 €', scroll: 'Posúvať' },
+  en: { b_t: 'One match. Two bookmakers.', b_c: 'Each prices the match its own way. Bookmaker 1 pays 2.10 on team A, bookmaker 2 pays 2.05 on team B.', c_t: 'An odd is a hidden probability.', c_c: '2.10 implies a 47.6% chance. 2.05 implies 48.8%. Together 96.4% – 3.6% short of 100%. That gap is room to profit.', d_t: 'Split the stake so you win either way.', d_c: '€49 on team A and €51 on team B. Whoever wins, the payout beats your €100 stake.', e_t: 'Then it lands in your Telegram.', e_c: 'Match, market, both bookmakers, odds and exact stakes. You just place both bets. Odds move, so check them before you bet.', probl: 'Chance implied by the odds', gapl: 'missing', line: 'your €100 stake', scroll: 'Scroll' },
+  de: { b_t: 'Ein Spiel. Zwei Buchmacher.', b_c: 'Jeder bewertet das Spiel anders. Buchmacher 1 zahlt 2,10 auf Team A, Buchmacher 2 zahlt 2,05 auf Team B.', c_t: 'Eine Quote ist versteckte Wahrscheinlichkeit.', c_c: '2,10 bedeutet 47,6 % Chance, 2,05 bedeutet 48,8 %. Zusammen 96,4 % – bis 100 % fehlen 3,6 %. Diese Lücke ist Raum für Gewinn.', d_t: 'Den Einsatz so aufteilen, dass du immer gewinnst.', d_c: '49 € auf Team A und 51 € auf Team B. Wer auch gewinnt, die Auszahlung liegt über deinem Einsatz von 100 €.', e_t: 'Und dann landet es in deinem Telegram.', e_c: 'Spiel, Markt, beide Buchmacher, Quoten und genaue Einsätze. Du setzt nur beide Seiten. Quoten ändern sich – prüfe sie vor dem Wetten.', probl: 'Chance laut Quote', gapl: 'fehlen', line: 'dein Einsatz 100 €', scroll: 'Scrollen' },
+  fr: { b_t: 'Un match. Deux bookmakers.', b_c: 'Chacun cote le match à sa façon. Le bookmaker 1 paie 2,10 sur l’équipe A, le bookmaker 2 paie 2,05 sur l’équipe B.', c_t: 'Une cote est une probabilité cachée.', c_c: '2,10 sous-entend 47,6 % de chances, 2,05 en sous-entend 48,8 %. Ensemble 96,4 % – il manque 3,6 % pour atteindre 100 %. Cet écart laisse une marge de gain.', d_t: 'On répartit la mise pour gagner dans tous les cas.', d_c: '49 € sur l’équipe A et 51 € sur l’équipe B. Quel que soit le vainqueur, le gain dépasse votre mise de 100 €.', e_t: 'Et ça arrive sur votre Telegram.', e_c: 'Match, marché, les deux bookmakers, cotes et mises exactes. Il ne reste qu’à parier des deux côtés. Les cotes bougent : vérifiez-les avant de parier.', probl: 'Chances selon la cote', gapl: 'manque', line: 'votre mise 100 €', scroll: 'Défiler' },
+  it: { b_t: 'Una partita. Due bookmaker.', b_c: 'Ognuno quota la partita a modo suo. Il bookmaker 1 paga 2,10 sulla squadra A, il bookmaker 2 paga 2,05 sulla squadra B.', c_t: 'Una quota è una probabilità nascosta.', c_c: '2,10 implica il 47,6 % di probabilità, 2,05 il 48,8 %. Insieme 96,4 %: mancano 3,6 % al 100 %. Quello scarto è margine di guadagno.', d_t: 'Dividiamo la puntata per vincere sempre.', d_c: '49 € sulla squadra A e 51 € sulla squadra B. Chiunque vinca, l’incasso supera la tua puntata di 100 €.', e_t: 'E arriva sul tuo Telegram.', e_c: 'Partita, mercato, entrambi i bookmaker, quote e puntate esatte. Devi solo giocare i due lati. Le quote cambiano: controllale prima di puntare.', probl: 'Probabilità secondo la quota', gapl: 'mancano', line: 'la tua puntata 100 €', scroll: 'Scorri' }
 };
+// Čísla ukážky sa počítajú z kurzov, aby text, grafika aj karta sedeli (49 € × 2,10 = 102,90 €; 51 € × 2,05 = 104,55 €).
+function nums(lang) {
+  var en = lang === 'en';
+  var f = function (n, d) { var x = n.toFixed(d); return en ? x : x.replace('.', ','); };
+  var m = function (n, d) { return en ? '\u20ac' + f(n, d) : f(n, d) + ' \u20ac'; };
+  var o1 = 2.10, o2 = 2.05, s1 = 49, s2 = 51, p1 = 100 / o1, p2 = 100 / o2, g = 100 - p1 - p2;
+  var g1 = s1 * o1 - 100, g2 = s2 * o2 - 100;
+  return { o1: f(o1, 2), o2: f(o2, 2), p1: f(p1, 1), p2: f(p2, 1), gn2: f(g, 1),
+    p1n: p1.toFixed(2), p2n: p2.toFixed(2), gn: g.toFixed(2), w1n: (g1 / 5 * 100).toFixed(1), w2n: (g2 / 5 * 100).toFixed(1),
+    g1: '+' + m(g1, 2), g2: '+' + m(g2, 2) };
+}
 var KEY = 'ft_market';
 function byId(id) { return MARKETS.filter(function (m) { return m.id === id; })[0]; }
 function pickMarket() {
@@ -557,7 +613,7 @@ function render() {
       border: on ? '#2fe07a' : '#1f3a2a' };
   });
   document.documentElement.lang = cur.lang;
-  document.getElementById('app').innerHTML = expand(tpl, { t: t, s: S[cur.lang] || S.en, langs: langs, markets: markets, cur: cur, open: menuOpen ? 'true' : 'false', menuDisplay: menuOpen ? 'block' : 'none' });
+  document.getElementById('app').innerHTML = expand(tpl, { t: t, s: Object.assign({}, S[cur.lang] || S.en, nums(cur.lang)), langs: langs, markets: markets, cur: cur, open: menuOpen ? 'true' : 'false', menuDisplay: menuOpen ? 'block' : 'none' });
 }
 document.addEventListener('click', function (e) {
   var t = e.target.closest ? e.target : null;
@@ -586,124 +642,67 @@ document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && me
 render();
 showWelcome();
 
-// ── Scrollovací príbeh v2: kurzy pršia → radar ich nasáva (SCAN) → vylieva do dvoch stĺpcov (COMPARE) →
-//    dva kurzy sa spoja, záblesk a karta tipu (ALERT). Všetko riadi posun stránky (vyhladený), pohyb častíc čas.
+// ── Scrollovací príbeh v3: dva kurzy -> pravdepodobnosti -> medzera -> vklady -> upozornenie.
+//    Všetko riadi posun stránky (vyhladený); bez častíc a canvasu, len prvky stránky.
 (function () {
   if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  var N = 150, parts = [], rows = 6, t0 = performance.now(), ps = 0, scanned = 0;
-  function rnd(a, b) { return a + Math.random() * (b - a); }
-  for (var i = 0; i < N; i++) parts.push({ x: Math.random(), y: Math.random(), v: rnd(.05, .2), s: rnd(.6, 1.6), a: rnd(.2, .8), txt: rnd(1.05, 9).toFixed(2), ph: Math.random() });
-  var pairs = [['1.72', '2.08'], ['3.40', '1.31'], ['2.10', '2.05'], ['1.55', '2.45'], ['1.91', '1.89'], ['4.20', '1.22']];
   var cl = function (v) { return Math.max(0, Math.min(1, v)); }, ease = function (k) { return k * k * (3 - 2 * k); };
   var seg = function (p, a, b) { return ease(cl((p - a) / (b - a))); };
-  var lerp = function (a, b, k) { return a + (b - a) * k; };
-  function fit(cv) { var d = Math.min(2, window.devicePixelRatio || 1), w = cv.clientWidth, h = cv.clientHeight;
-    if (cv.width !== Math.round(w * d) || cv.height !== Math.round(h * d)) { cv.width = Math.round(w * d); cv.height = Math.round(h * d); }
-    var g = cv.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0); return g; }
-  function bez(a, c, b, u) { var m = 1 - u; return m * m * a + 2 * m * u * c + u * u * b; }
-  function frame(now) {
-    requestAnimationFrame(frame);
-    var story = document.getElementById('story'), cv = document.getElementById('rain'), fx = document.getElementById('fx');
-    if (!story || !cv || !fx) return;
-    var rect = story.getBoundingClientRect(), vh = window.innerHeight, total = rect.height - vh;
-    if (rect.bottom < -50 || rect.top > vh + 50) return;
-    var target = cl(-rect.top / total); ps += (target - ps) * .11; if (Math.abs(target - ps) < .0004) ps = target;
-    var p = ps, time = (now - t0) / 1000, w = cv.clientWidth, h = cv.clientHeight, g = fit(cv), f = fit(fx);
-    g.clearRect(0, 0, w, h); f.clearRect(0, 0, w, h);
-    var small = w < 700, R0 = Math.min(w, h) * (small ? .26 : .21);
-    var kRing = seg(p, .10, .18), kUp = seg(p, .36, .46), kPour = seg(p, .40, .56), kGrid = seg(p, .44, .60), kHot = seg(p, .60, .66),
-        kFuse = seg(p, .66, .74), kBurst = cl((p - .73) / .09), kCard = seg(p, .76, .88), kEnd = seg(p, .95, 1);
-    var cx = w / 2, cy = lerp(h * .5, h * (small ? .2 : .2), kUp), R = lerp(R0, R0 * .42, kUp) * kRing * (1 - seg(p, .64, .72));
-    var colL = w * (small ? .25 : .34), colR = w * (small ? .75 : .66), top = h * (small ? .40 : .42), gap = Math.min(60, h * .072), fs = Math.max(15, Math.min(27, w * .036));
-    var pull = kRing * (1 - kUp);                        // sila nasávania do radaru
-    // ── zadná vrstva: dážď kurzov ───────────────────────────────────────────────────────────────────────────────
-    g.textAlign = 'center'; g.textBaseline = 'middle';
-    var rainA = (1 - seg(p, .40, .52) * .88) * (1 - kEnd);
-    for (var i = 0; i < parts.length; i++) {
-      var q = parts[i], x = q.x * w, y = ((q.y + time * q.v) % 1.2 - .1) * h, a = q.a * rainA, size = fs * q.s * .78;
-      if (pull > 0) {
-        var dx = cx - x, dy = cy - y, d = Math.sqrt(dx * dx + dy * dy), reach = R0 * 2.6;
-        if (d < reach) { var k = (1 - d / reach); k = k * k * pull; var ang = Math.atan2(dy, dx) + 1.1 * k;
-          x += Math.cos(ang) * d * k * .9; y += Math.sin(ang) * d * k * .9; size *= 1 - .6 * k; a *= 1 - .75 * k; if (k > .5) scanned += .04; }
-      }
-      if (p < .12) { var ex = Math.abs(x - w / 2) / (w * .42), ey = Math.abs(y - h * .52) / (h * .30), e = Math.max(ex, ey); if (e < 1) a *= .1 + .9 * e * e; }
-      if (a < .02) continue;
-      g.font = '600 ' + size.toFixed(1) + 'px Manrope, system-ui, sans-serif'; g.fillStyle = 'rgba(207,224,213,' + a.toFixed(3) + ')'; g.fillText(q.txt, x, y);
-    }
-    // ── predná vrstva: radar ────────────────────────────────────────────────────────────────────────────────────
-    if (R > 2) {
-      var ra = (1 - kEnd);
-      var grd = f.createRadialGradient(cx, cy, R * .1, cx, cy, R * 1.5); grd.addColorStop(0, 'rgba(47,224,122,' + (.22 * ra) + ')'); grd.addColorStop(1, 'rgba(47,224,122,0)');
-      f.fillStyle = grd; f.beginPath(); f.arc(cx, cy, R * 1.5, 0, 7); f.fill();
-      f.fillStyle = 'rgba(5,10,7,' + (.92 * ra) + ')'; f.beginPath(); f.arc(cx, cy, R, 0, 7); f.fill();
-      f.lineWidth = 2; f.strokeStyle = 'rgba(47,224,122,' + (.9 * ra) + ')'; f.beginPath(); f.arc(cx, cy, R, 0, 7); f.stroke();
-      f.lineWidth = 1; f.strokeStyle = 'rgba(47,224,122,' + (.28 * ra) + ')';
-      for (var c = 1; c <= 2; c++) { f.beginPath(); f.arc(cx, cy, R * c / 3, 0, 7); f.stroke(); }
-      for (var tk = 0; tk < 48; tk++) { var ta = tk / 48 * 6.283 + time * .15, r1 = R * 1.06, r2 = R * (tk % 4 ? 1.1 : 1.16);
-        f.beginPath(); f.moveTo(cx + Math.cos(ta) * r1, cy + Math.sin(ta) * r1); f.lineTo(cx + Math.cos(ta) * r2, cy + Math.sin(ta) * r2); f.stroke(); }
-      var sw = time * 2.2 + p * 30;                       // otáčavý lúč
-      for (var sI = 0; sI < 26; sI++) { var sa = sw - sI * .045; f.strokeStyle = 'rgba(47,224,122,' + ((.5 - sI * .019) * ra).toFixed(3) + ')'; f.lineWidth = 2;
-        f.beginPath(); f.moveTo(cx, cy); f.lineTo(cx + Math.cos(sa) * R * .98, cy + Math.sin(sa) * R * .98); f.stroke(); }
-      if (kUp < .6) { var cnt = Math.floor(1200 + scanned * 7 + p * 40000); f.textAlign = 'center'; f.textBaseline = 'middle';
-        f.fillStyle = 'rgba(238,248,241,' + ((1 - kUp * 1.6) * ra).toFixed(3) + ')'; f.font = '700 ' + (R * .3).toFixed(0) + 'px Syne, Manrope, sans-serif';
-        f.fillText(cnt.toLocaleString('en-US').replace(/,/g, ' '), cx, cy - R * .05);
-        f.fillStyle = 'rgba(47,224,122,' + ((1 - kUp * 1.6) * ra).toFixed(3) + ')'; f.font = '500 ' + Math.max(10, R * .085).toFixed(0) + 'px Manrope, sans-serif'; f.fillText('ODDS  SCANNED', cx, cy + R * .24); }
-    }
-    // ── prúdy z radaru do dvoch stĺpcov ─────────────────────────────────────────────────────────────────────────
-    if (kPour > 0 && kFuse < 1) {
-      var sa2 = (1 - kFuse) * (1 - seg(p, .58, .64) * .7);
-      for (var side = 0; side < 2; side++) { var txc = side ? colR : colL, by = top + (rows - 1) * gap;
-        for (var d2 = 0; d2 < 46; d2++) { var u = ((time * .55 + d2 / 46) % 1); if (u > kPour * 1.05) continue;
-          var px = bez(cx, lerp(cx, txc, .15), txc, u) + Math.sin(d2 * 7.3 + time * 3) * 3, py = bez(cy + R, cy + R + (top - cy) * .2, lerp(top, by, (d2 % rows) / (rows - 1)), u);
-          f.fillStyle = 'rgba(47,224,122,' + ((.25 + .6 * (1 - u)) * sa2).toFixed(3) + ')'; f.beginPath(); f.arc(px, py, 1.4 + 2.2 * (1 - u), 0, 7); f.fill(); } }
-    }
-    // ── tabuľka kurzov ──────────────────────────────────────────────────────────────────────────────────────────
-    if (kGrid > 0) {
-      var ga = (1 - kEnd); f.textAlign = 'center'; f.textBaseline = 'middle';
-      f.font = '500 12px Manrope, system-ui, sans-serif'; f.fillStyle = 'rgba(127,147,135,' + (kGrid * (1 - kFuse) * ga).toFixed(3) + ')';
-      f.fillText('BOOKMAKER  A', colL, top - gap * .95); f.fillText('BOOKMAKER  B', colR, top - gap * .95);
-      for (var r = 0; r < rows; r++) {
-        var kr = seg(kGrid, r / (rows + 2), (r + 3) / (rows + 2)), hot = r === 2, y0 = top + r * gap;
-        f.strokeStyle = 'rgba(31,58,42,' + (kr * (1 - kFuse) * ga).toFixed(3) + ')'; f.lineWidth = 1; f.beginPath(); f.moveTo(colL + 50, y0); f.lineTo(colR - 50, y0); f.stroke();
-        for (var sd = 0; sd < 2; sd++) {
-          var bx = sd ? colR : colL, x2 = bx, y2 = y0 + (1 - kr) * -24, al = kr * ga, sz = fs * 1.15, col = '207,224,213';
-          if (hot) { if (kHot > .01) { col = '47,224,122'; sz *= 1 + .35 * kHot; }
-            x2 = lerp(bx, w / 2 + (sd ? 52 : -52) * (1 - kFuse * .9), kFuse); y2 = lerp(y2, h * .5, kFuse); sz *= 1 + .5 * kFuse; al *= 1 - seg(p, .72, .765);
-            if (kHot > .2 && kFuse < 1) { f.shadowColor = 'rgba(47,224,122,.9)'; f.shadowBlur = 22 * kHot; } }
-          else al *= 1 - seg(p, .64, .72);
-          if (al > .02) { f.font = '700 ' + sz.toFixed(1) + 'px Manrope, system-ui, sans-serif'; f.fillStyle = 'rgba(' + col + ',' + al.toFixed(3) + ')'; f.fillText(pairs[r][sd], x2, y2); }
-          f.shadowBlur = 0;
-        }
-        if (hot && kHot > 0 && kFuse < 1) { f.strokeStyle = 'rgba(47,224,122,' + (kHot * (1 - kFuse) * ga).toFixed(3) + ')'; f.lineWidth = 2; f.beginPath();
-          f.moveTo(colL + 50, y0); f.lineTo(lerp(colL + 50, colR - 50, kHot), y0); f.stroke(); }
-      }
-    }
-    // ── spojenie: záblesk a iskry ───────────────────────────────────────────────────────────────────────────────
-    if (kBurst > 0 && kBurst < 1) {
-      var bx2 = w / 2, by2 = h * .5, br = kBurst * Math.max(w, h) * .75;
-      f.strokeStyle = 'rgba(47,224,122,' + ((1 - kBurst) * .8).toFixed(3) + ')'; f.lineWidth = 3 + 14 * (1 - kBurst); f.beginPath(); f.arc(bx2, by2, br, 0, 7); f.stroke();
-      f.fillStyle = 'rgba(47,224,122,' + ((1 - kBurst) * .16).toFixed(3) + ')'; f.fillRect(0, 0, w, h);
-      for (var sp = 0; sp < 54; sp++) { var an = sp * 2.399, rr = kBurst * (120 + (sp * 37 % 260)) * (small ? .7 : 1.2), ex2 = bx2 + Math.cos(an) * rr, ey2 = by2 + Math.sin(an) * rr;
-        f.fillStyle = 'rgba(180,255,210,' + (1 - kBurst).toFixed(3) + ')'; f.beginPath(); f.arc(ex2, ey2, 2.4 * (1 - kBurst) + .6, 0, 7); f.fill(); }
-    }
-    // ── texty a karta ───────────────────────────────────────────────────────────────────────────────────────────
-    var set = function (id, o, ty, sc, capO, ls) { var e = document.getElementById(id); if (!e) return; e.style.opacity = o.toFixed(3); e.style.transform = 'translateY(' + ty.toFixed(1) + 'px)';
-      var wd = e.querySelector('.word'), cp = e.querySelector('.cap'); if (wd) { wd.style.transform = 'scale(' + sc.toFixed(3) + ')'; if (ls != null) wd.style.letterSpacing = ls.toFixed(3) + 'em'; }
-      if (cp && capO != null) cp.style.opacity = capO.toFixed(3); };
-    var win = function (a, b, c, d) { return seg(p, a, b) * (1 - seg(p, c, d)); };
-    set('ch0', 1 - seg(p, .04, .11), -80 * seg(p, .04, .11), 1);
-    set('ch1', win(.11, .17, .32, .38), 0, .9 + .25 * seg(p, .11, .38), win(.14, .20, .30, .36), .30 - .34 * seg(p, .11, .24));
-    var up2 = seg(p, .40, .48); set('ch2', win(.36, .41, .60, .66), h * (small ? .36 : .37) * up2, 1 - (small ? .25 : .5) * up2, 1 - seg(p, .42, .48), .30 - .34 * seg(p, .36, .46));
-    var up3 = seg(p, .76, .84); set('ch3', win(.74, .79, .95, 1), -h * .36 * up3, 1.15 - .62 * up3, win(.76, .80, .81, .84), .30 - .34 * seg(p, .74, .82));
-    var card = document.getElementById('alertcard');
-    if (card) { card.style.opacity = (kCard * (1 - kEnd)).toFixed(3);
-      card.style.transform = 'translate(-50%,-50%) perspective(900px) rotateX(' + ((1 - kCard) * 62).toFixed(1) + 'deg) translateY(' + ((1 - kCard) * 90).toFixed(0) + 'px) scale(' + (.7 + .3 * kCard).toFixed(3) + ')'; }
-    var mq = document.getElementById('mq'); if (mq) { mq.style.opacity = (kCard * (1 - kEnd) * .9).toFixed(3); mq.firstElementChild.style.transform = 'translateX(' + (-((time * 60 + p * 2400) % 600)).toFixed(0) + 'px)'; }
-    var hint = document.getElementById('scrollhint'); if (hint) hint.style.opacity = (1 - seg(p, .01, .06)).toFixed(3);
-    var bar = document.querySelector('#bar i'); if (bar) bar.style.width = (p * 100).toFixed(1) + '%';
-    var dots = document.querySelectorAll('#steps b'); for (var di = 0; di < dots.length; di++) dots[di].style.background = (p >= [.11, .36, .64][di]) ? '#2fe07a' : '#1f3a2a';
+  var ids = ['ch0', 'wrap', 'q1', 'q2', 'track', 'f1', 'f2', 'gp', 'n1', 'n2', 'ng', 'pay', 'pb1', 'pb2', 'vz1', 'alertcard', 'scrollhint', 'bar', 'story'];
+  var E = {}, tx = [], dots = [];
+  function grab() {
+    ids.forEach(function (i) { E[i] = document.getElementById(i); });
+    tx = [].slice.call(document.querySelectorAll('#txt .tx'));
+    dots = [].slice.call(document.querySelectorAll('#steps b'));
   }
-  requestAnimationFrame(frame);
+  grab();
+  // okná scén textu: B, C, D, E
+  var SC = [[.17, .40], [.40, .62], [.62, .82], [.82, 9]];
+  function draw(p) {
+    if (!E.story || !E.story.isConnected) grab();
+    if (!E.story) return;
+    var k;
+    k = seg(p, .09, .16); E.ch0.style.opacity = 1 - k; E.ch0.style.transform = 'translateY(' + (-40 * k) + 'px)';
+    E.ch0.style.visibility = k >= 1 ? 'hidden' : 'visible';
+    E.wrap.style.opacity = seg(p, .15, .20);
+    tx.forEach(function (el, i) {
+      var a = SC[i][0], b = SC[i][1], inn = seg(p, a, a + .04), out = i < 3 ? seg(p, b - .035, b) : 0;
+      el.style.opacity = (inn * (1 - out)).toFixed(3);
+      el.style.transform = 'translateY(' + ((1 - inn) * 18 - out * 18).toFixed(1) + 'px)';
+    });
+    k = seg(p, .18, .25); E.q1.style.opacity = k; E.q1.style.transform = 'translateX(' + (-(1 - k) * 46) + 'px)';
+    k = seg(p, .20, .27); E.q2.style.opacity = k; E.q2.style.transform = 'translateX(' + ((1 - k) * 46) + 'px)';
+    // C: pravdepodobnosti a medzera
+    E.track.style.opacity = seg(p, .41, .44) * (1 - seg(p, .61, .64));
+    var a1 = seg(p, .44, .50), a2 = seg(p, .50, .56), ag = seg(p, .56, .60);
+    E.f1.style.width = 'calc(var(--p1) * ' + a1.toFixed(3) + ')';
+    E.f2.style.width = 'calc(var(--p2) * ' + a2.toFixed(3) + ')';
+    E.gp.style.opacity = ag; E.n1.style.opacity = a1; E.n2.style.opacity = a2; E.ng.style.opacity = ag;
+    // D: vklady a výplata
+    E.pay.style.opacity = seg(p, .63, .66) * (1 - seg(p, .81, .84));
+    E.pb1.style.width = 'calc(var(--w1) * ' + seg(p, .66, .72).toFixed(3) + ')';
+    E.pb2.style.width = 'calc(var(--w2) * ' + seg(p, .71, .77).toFixed(3) + ')';
+    // E: upozornenie
+    E.vz1.style.opacity = 1 - seg(p, .82, .86);
+    k = seg(p, .85, .91); E.alertcard.style.opacity = k; E.alertcard.style.transform = 'translateY(' + ((1 - k) * 30) + 'px) scale(' + (.96 + .04 * k) + ')';
+    var act = p < .40 ? 0 : p < .62 ? 1 : p < .82 ? 2 : 3;
+    dots.forEach(function (d, i) { d.style.background = (p >= .17 && i === act) ? '#2fe07a' : '#1f3a2a'; });
+    E.scrollhint.style.opacity = 1 - seg(p, .01, .06);
+    E.bar.firstElementChild.style.width = (p * 100).toFixed(2) + '%';
+  }
+  var ps = 0, target = 0;
+  function calc() {
+    var s = document.getElementById('story'); if (!s) return;
+    var r = s.getBoundingClientRect(), max = s.offsetHeight - window.innerHeight;
+    target = max > 0 ? cl(-r.top / max) : 0;
+  }
+  function frame() {
+    ps += (target - ps) * .16; if (Math.abs(target - ps) < .0006) ps = target;
+    draw(ps); requestAnimationFrame(frame);
+  }
+  window.addEventListener('scroll', calc, { passive: true });
+  window.addEventListener('resize', calc);
+  calc(); ps = target; draw(ps); requestAnimationFrame(frame);
 })();
 </script>
 </body>
