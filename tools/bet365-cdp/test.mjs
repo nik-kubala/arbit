@@ -309,6 +309,26 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     const O = new StandalonePlanner(() => noPlan, () => clock, {regions: []}); O.load({v: 1, leagues: [], fixtures: [], gone: [['7', {n: 1, until: clock + 999}]], noAsian: [['8', {n: 1, until: clock + 999}]]});
     assert.equal(O.gone.size + O.noAsian.size, 0);
   }
+  // nápoveď servera určuje len tempo detailov: zápas bez inej stávkovky raz za hodinu, blízko surebetu častejšie
+  {
+    let hp = {at: clock, bet365: {enabled: true, version: 2, targets: [{event_id: '9501', start: clock + 7200, markets: ['h2h'], priority: 2}, {event_id: '9502', start: clock + 7200, markets: ['h2h'], priority: 0}]}};
+    const HN = new StandalonePlanner(() => hp, () => clock, {regions: [], sports: []});
+    for (const id of ['9501', '9502', '9503']) HN.fixtures.set(id, {event_id: id, home: 'A' + id, away: 'B', start: clock + 7200, comp: '', seen: clock, first: clock});
+    const seen = []; for (let i = 0; i < 3; i++) { const j = HN.next('fast'); seen.push(j.target.event_id); HN.finish(j, 'done', {}); }
+    assert.deepEqual(seen.sort(), ['9501', '9502', '9503'], 'prvá návšteva ide pre všetky (zberač si zápasy hľadá sám)');
+    clock += 200; hp = {...hp, at: clock};
+    const a = HN.next('fast'); assert.equal(a.target.event_id, '9502', 'blízko surebetu: po 180 s znova'); HN.finish(a, 'done', {});
+    assert.equal(HN.next('fast'), null, 'ostatné ešte nie sú na rade');
+    clock += 150; hp = {...hp, at: clock};
+    const b = HN.next('fast'); assert.equal(b.target.event_id, '9503', 'bez nápovede bežné tempo (300 s)'); HN.finish(b, 'done', {});
+    clock += 700; hp = {...hp, at: clock};
+    const ids = []; for (let j; (j = HN.next('fast'));) { ids.push(j.target.event_id); HN.finish(j, 'done', {}); }
+    assert.ok(!ids.includes('9501'), 'zápas, ktorý nemá iná stávkovka, sa hodinu nečíta');
+    const NH = new StandalonePlanner(() => hp, () => clock, {regions: [], sports: [], hints: false});
+    NH.fixtures.set('9501', {event_id: '9501', home: 'A', away: 'B', start: clock + 7200, comp: '', seen: clock, first: clock}); NH.visited.set('9501', clock - 400);
+    assert.equal(NH.next('fast').target.event_id, '9501', 'vypnutá nápoveď = bežné tempo');
+    clock -= 1050;
+  }
   // hokej a volejbal: katalóg nesie adresu stránky súťaže, zoznam sa číta z nej, detaily zápasov sa neplánujú
   {
     const HK = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['hockey', 'volleyball']});

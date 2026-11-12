@@ -360,7 +360,7 @@ setInterval(() => { if (mtimes() !== startMtimes) { say('Našiel som novú verzi
 async function main() {
   const b365 = cfg.sites.includes('bet365');
   if (b365) domSrc();
-  const planner = cfg.standalone ? new StandalonePlanner(() => plan, now, {detailHours: cfg.detailHours, skip: cfg.skip, serverTargets: cfg.serverTargets, sports: cfg.sports}) : new Planner(() => plan, now);
+  const planner = cfg.standalone ? new StandalonePlanner(() => plan, now, {detailHours: cfg.detailHours, skip: cfg.skip, serverTargets: cfg.serverTargets, sports: cfg.sports, hints: cfg.raw.server_hints !== false}) : new Planner(() => plan, now);
   say('Automat', VERSION, '· zbiera:', cfg.sites.join(', '), '· server', cfg.server, '· Chrome', cfg.base, cfg.standalone ? '· Bet365 NEZÁVISLÝ režim (plán si zostavuje sám)' : '· Bet365 plán zo servera');
   if (cfg.sites.includes('nike')) nikeLoop();
   if (cfg.sites.includes('tipsport')) tipsportLoop();
