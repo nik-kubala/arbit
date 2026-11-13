@@ -24,6 +24,7 @@ oddspapi_cache.json
 *.tar.gz
 VERSION.json
 sent.json
+private_sent.json
 live_state.json
 live_research*.jsonl
 tips_tracking.jsonl

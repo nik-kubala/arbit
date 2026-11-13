@@ -1692,6 +1692,29 @@ def stake_net_profit(sb) -> float:
 
 _PRIV_SENT: dict = {}
 _PRIV_NOTIFIERS: dict = {}
+PRIV_FILE = Path("private_sent.json")     # čo už išlo súkromne – prežije reštart servera (inak by tipy prišli znova)
+_PRIV_LOADED = [False]
+
+
+def _priv_load() -> None:
+    if _PRIV_LOADED[0]:
+        return
+    _PRIV_LOADED[0] = True
+    try:
+        data = json.loads(PRIV_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _PRIV_SENT.update({k: v for k, v in data.items() if isinstance(v, dict) and "net" in v and "at" in v})
+    except (OSError, ValueError):
+        pass
+
+
+def _priv_save() -> None:
+    try:
+        tmp = PRIV_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(_PRIV_SENT), encoding="utf-8")
+        tmp.replace(PRIV_FILE)
+    except OSError:
+        log.exception("Zápis private_sent.json zlyhal")
 
 
 def _private_send(group: list, live: bool) -> None:
@@ -1700,6 +1723,7 @@ def _private_send(group: list, live: bool) -> None:
     try:
         if live or not config.ALERT_CHAT_IDS or not config.TELEGRAM_TOKEN:
             return
+        _priv_load()
         now = time.time()
         cands = []
         for sb in group:
@@ -1719,11 +1743,16 @@ def _private_send(group: list, live: bool) -> None:
         _PRIV_SENT[key] = {"net": net, "at": now}
         for k in [k for k, v in _PRIV_SENT.items() if now - v["at"] > 24 * 3600]:
             _PRIV_SENT.pop(k, None)
+        _priv_save()
         rate = config.STAKE_EURUSD
-        notes = (f"\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny.\n"
-                 f"💱 Stake je v USD/USDT: vklad na Stake × <b>{rate:.2f}</b> (1 € = {rate:.2f} $). "
-                 f"Po nákladoch na prevod (~{config.STAKE_FX_COST_PCT:g} %) vychádza zisk ≈ <b>{net:.2f} %</b> "
-                 f"(zisk hore je pred poplatkami). Ak máš zostatok už v USDT, prevod odpadá.")
+        if abs(rate - 1.0) < 1e-9:           # STAKE_EURUSD = 1: účet na Stake je v EUR – žiadny prepočet
+            notes = (f"\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny.\n"
+                     f"💶 Stake účet v €: vklady sú rovnaké ako v tipe. Zisk po nákladoch (~{config.STAKE_FX_COST_PCT:g} %) ≈ <b>{net:.2f} %</b>.")
+        else:
+            notes = (f"\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny.\n"
+                     f"💱 Stake je v USD/USDT: vklad na Stake × <b>{rate:.2f}</b> (1 € = {rate:.2f} $). "
+                     f"Po nákladoch na prevod (~{config.STAKE_FX_COST_PCT:g} %) vychádza zisk ≈ <b>{net:.2f} %</b> "
+                     f"(zisk hore je pred poplatkami). Ak máš zostatok už v USDT, prevod odpadá.")
         for cid in config.ALERT_CHAT_IDS:
             n = _PRIV_NOTIFIERS.get(cid)
             if n is None:

@@ -109,9 +109,11 @@ def test_private_send_gates_and_sends_only_to_alert_chats():
         def __init__(self, tok, cid): self.chat_id = cid; self.calc_button = False
         def send(self, text): sent.append((self.chat_id, text)); return 1
 
-    main._PRIV_SENT.clear(); main._PRIV_NOTIFIERS.clear()
+    import tempfile, pathlib
+    main._PRIV_SENT.clear(); main._PRIV_NOTIFIERS.clear(); main._PRIV_LOADED[0] = True
+    tmpf = pathlib.Path(tempfile.mkdtemp()) / "private_sent.json"
     with mock.patch.object(config, "ALERT_CHAT_IDS", ["111", "222"]), mock.patch.object(config, "TELEGRAM_TOKEN", "1:x"), \
-            mock.patch.object(config, "PRIVATE_BOOKS", ["stake"]), mock.patch.object(main, "TelegramNotifier", N), \
+            mock.patch.object(config, "PRIVATE_BOOKS", ["stake"]), mock.patch.object(main, "TelegramNotifier", N), mock.patch.object(main, "PRIV_FILE", tmpf), \
             mock.patch.object(main, "_build_tip", lambda *a, **k: ("tip", None)):
         main._private_send([_sb(2.3, 2.3)], True)                         # live -> nič
         assert not sent
@@ -124,4 +126,9 @@ def test_private_send_gates_and_sends_only_to_alert_chats():
         main._private_send([_sb(2.3, 2.3)], False)
         assert [c for c, _ in sent] == ["111", "222"]
         main._private_send([_sb(2.3, 2.3)], False)                        # ten istý tip znova -> nič
+        assert len(sent) == 2
+
+        # po reštarte servera (prázdna pamäť, súbor ostal) sa ten istý tip znova nepošle
+        main._PRIV_SENT.clear(); main._PRIV_LOADED[0] = False
+        main._private_send([_sb(2.3, 2.3)], False)
         assert len(sent) == 2
