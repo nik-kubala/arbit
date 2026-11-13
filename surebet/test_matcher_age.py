@@ -42,3 +42,19 @@ class AgeTeams(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OtherMarkers(unittest.TestCase):
+    def test_team_variants_not_merged_with_main_team(self):
+        for v2 in (True, False):
+            for suffix in ("rezerva", "juniorka", "mládež", "Jr", "Amateure", "Reserve"):
+                self.assertIsNone(rel((f"Sparta Praha {suffix}", f"Slavia Praha {suffix}"), ("Sparta Praha", "Slavia Praha"), v2), (v2, suffix))
+        self.assertIsNone(rel(("Real Madrid Castilla", "Barcelona Atletic"), ("Real Madrid", "Barcelona Atletic"), True))
+
+    def test_german_women_not_merged_in_v1(self):
+        self.assertIsNone(rel(("Bayern Frauen", "Dortmund Frauen"), ("Bayern", "Dortmund"), False))
+
+    def test_same_variant_different_spelling_merges(self):
+        for v2 in (True, False):
+            self.assertEqual(rel(("Sparta Praha rezerva", "Slavia Praha rezerva"), ("Sparta Praha Reserves", "Slavia Praha Reserves"), v2), "same")
+            self.assertEqual(rel(("Bayern Frauen", "Dortmund Frauen"), ("Bayern Women", "Dortmund Women"), v2), "same")

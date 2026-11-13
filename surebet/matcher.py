@@ -49,7 +49,12 @@ def _v2(v2):
 
 
 _SAME = {"w": "women", "woman": "women", "zeny": "women", "fem": "women", "feminino": "women",
-         "femenino": "women", "ladies": "women", "res": "reserves", "ii": "b", "juniors": "youth"}
+         "femenino": "women", "ladies": "women", "res": "reserves", "ii": "b", "juniors": "youth",
+         # 13. 11. 2026: ďalšie zápisy ženského / rezervného / mládežníckeho tímu, ktoré sa predtým spojili s hlavným tímom
+         "frauen": "women", "fraun": "women", "damen": "women", "damy": "women", "dames": "women", "feminin": "women",
+         "rezerva": "reserves", "rezervy": "reserves", "reserve": "reserves",
+         "juniorka": "youth", "mladez": "youth", "mladsi": "youth", "jr": "youth",
+         "amateure": "b", "amateur": "b", "castilla": "b"}
 
 
 def _markers(tokens: list[str], v2: bool = False) -> set[str]:
