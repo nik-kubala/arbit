@@ -21,6 +21,12 @@ def parse_doxxbet(raw: dict, sport: str):
     return parse_ps_sk(raw, sport, "DOXXbet", "ps-doxxbet-sk", doxx_link)
 
 
+def parse_nike(raw: dict, sport: str):
+    """Niké(SK) z PulseScore (`nike-sk`, 13. 11. 2026): rovnaká schéma ako Fortuna/DOXXbet (canonicalMarket, period, line z pohľadu domácich).
+    Európsky handicap (EUROPEAN_HANDICAP, 3-cestný) sa nečíta (používateľ ho 10. 11. zamietol)."""
+    return parse_ps_sk(raw, sport, "NikeSK", "ps-nike-sk", nike_link)
+
+
 _NUM = __import__("re").compile(r"\d+(?:[.,]\d+)?")
 
 
@@ -136,3 +142,9 @@ def doxx_link(raw: dict) -> str:
     slug = raw.get("slug")
     return "https://www.doxxbet.sk" + slug if isinstance(slug, str) and slug.startswith("/") \
         else "https://www.doxxbet.sk"
+
+
+def nike_link(raw: dict) -> str:
+    slug = raw.get("slug")
+    return "https://www.nike.sk" + slug if isinstance(slug, str) and slug.startswith("/") \
+        else "https://www.nike.sk/tipovanie"

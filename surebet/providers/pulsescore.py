@@ -300,12 +300,13 @@ BOOK_NAMES.update({
     "planetwin365-it": "Planetwin365 (IT)"})
 BOOK_NAMES["fortuna-sk"] = "FortunaSK"  # rovnaká identita ako vlastný zber, nie ďalšia stávkovka
 BOOK_NAMES["doxxbet-sk"] = "DOXXbet"    # 10. 11.: DOXXbet je na PulseScore, identita ako zo zberu z Chrome
-SK_BOOKS = ("fortuna-sk", "doxxbet-sk")  # stávkovky s rovnakou schémou (canonicalMarket/period), parser fortuna_pulsescore
+BOOK_NAMES["nike-sk"] = "NikeSK"       # 13. 11.: Niké je na PulseScore, identita ako zo zberu z Chrome
+SK_BOOKS = ("fortuna-sk", "doxxbet-sk", "nike-sk")  # stávkovky s rovnakou schémou (canonicalMarket/period), parser fortuna_pulsescore
 
 
 def parse_sk(book: str, raw: dict, sport: str):
     from . import fortuna_pulsescore as fp
-    return (fp.parse_fortuna if book == "fortuna-sk" else fp.parse_doxxbet)(raw, sport)
+    return {"fortuna-sk": fp.parse_fortuna, "doxxbet-sk": fp.parse_doxxbet, "nike-sk": fp.parse_nike}[book](raw, sport)
 BOOK_LINK: dict = {}          # odkazy na zápas zatiaľ nepoznáme (slug nie je pri všetkých)
 EXCHANGES = {"orbitxch", "bfb247"}
 RATE = {"ps3838": 0.36, "doxxbet-sk": 0.36, "chance": 0.36}   # PS3838, DOXXbet aj Chance povoľujú 3 requesty/s (doc-json Chance, 10. 11.), ostatné 1/s

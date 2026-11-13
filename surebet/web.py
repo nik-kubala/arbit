@@ -117,7 +117,7 @@ SETTINGS = {
     "PROVIDERS": ("Zdroje", "providers"),
     "PULSESCORE_SPORTS": ("Tipsport – športy", "text"),
     "BET365_SPORTS": ("Bet365 – športy", "text"),
-    "PULSESCORE_BOOKS": ("Ďalšie stávkovky z PulseScore (napr. ps3838,stake,fortuna-sk); fortuna-sk nahradí vlastný zdroj Fortuny", "text"),
+    "PULSESCORE_BOOKS": ("Ďalšie stávkovky z PulseScore (napr. ps3838,stake,fortuna-sk,nike-sk); fortuna-sk / nike-sk nahradí vlastný zdroj Fortuny / Niké", "text"),
     "PULSESCORE_BOOKS_SPORTS": ("Ďalšie stávkovky – športy", "text"),
     "CRYPTO_BOOKS": ("🪙 KRYPTO – stávkovky porovnávané len medzi sebou (napr. stake,bcgame,melbet,thunderpick; prázdne = vypnuté)", "text"),
     "CRYPTO_MIN_PROFIT": ("🪙 KRYPTO – minimálny zisk (%)", "number"),
@@ -602,13 +602,13 @@ def create_app() -> Flask:
         base = {"tipsport": "https://api.pulsescore.net/api/tipsport",
                 "bet365": "https://api.pulsescore.net/api/v2/bet365",
                 "bet365v3": "https://api.pulsescore.net/api/v3/bet365"}.get(api)
-        if not base and api in ("fortuna-sk", "doxxbet-sk", "chance", "ps3838", "stake"):
+        if not base and api in ("fortuna-sk", "doxxbet-sk", "nike-sk", "chance", "ps3838", "stake"):
             base = "https://api.pulsescore.net/api/" + api       # 10. 11.: vzorka trhov (názvy, typy) pre ďalšie stávkovky
         if not base or not re.fullmatch(r"/[a-z0-9\-/]+", path):
             return jsonify(error="api/path?"), 400
         key = envfile.read().get("PULSESCORE_KEY", "")
         params = {"page": request.args.get("page", 1, type=int), "limit": 30} if api == "tipsport" else {}
-        if api in ("fortuna-sk", "doxxbet-sk", "chance", "ps3838", "stake"):
+        if api in ("fortuna-sk", "doxxbet-sk", "nike-sk", "chance", "ps3838", "stake"):
             params = {"page": request.args.get("page", 1, type=int), "limit": min(request.args.get("limit", 5, type=int), 30)}
         if api == "bet365v3" and request.args.get("limit"):
             params = {"page": request.args.get("page", 1, type=int), "limit": request.args.get("limit", 2, type=int)}
