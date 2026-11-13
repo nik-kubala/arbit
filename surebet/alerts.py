@@ -9,7 +9,7 @@ import os
 import time
 from pathlib import Path
 
-NAMES = {"fortuna": "Fortuna", "nike": "Niké", "doxxbet": "DOXXbet", "tipsport": "Tipsport", "bet365": "Bet365", "tipos": "Tipos", "synottip": "Synottip"}
+NAMES = {"fortuna": "Fortuna", "nike": "Niké", "doxxbet": "DOXXbet", "tipsport": "Tipsport", "bet365": "Bet365", "tipos": "Tipos", "synottip": "Synottip", "stake": "Stake"}
 STATE_FILE = Path("alerts_state.json")
 REMIND_SEC = 3 * 3600
 _last_check = 0.0
@@ -116,7 +116,7 @@ def deliver_report(msg: str) -> dict:
 # Názov stávkovky v state.json (počty kurzov zo skenera) podľa zberača
 STATE_BOOKS = {"fortuna": ("FortunaSK",), "nike": ("NikeSK",), "doxxbet": ("DOXXbet",),
                "tipsport": ("TipsportCZ", "TipsportSK"), "bet365": ("Bet365",), "tipos": ("Tipos",),
-               "synottip": ("Synottip",)}
+               "synottip": ("Synottip",), "stake": ("Stake",)}
 
 
 def _num(n: int) -> str:

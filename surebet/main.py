@@ -107,6 +107,8 @@ def build_providers(demo: bool):
             extension_books.append("tipos")      # 11. 11. 2026: Tipos zo samostatného zberača
         if config.SYNOTTIP_FEED and "synottip" not in extension_books:
             extension_books.append("synottip")   # 12. 11. 2026: Synottip (rovnaký systém ako Tipos)
+        if config.STAKE_FEED and "stake" not in extension_books:
+            extension_books.append("stake")      # 13. 11. 2026: Stake zo samostatného zberača (tipy len súkromne)
         for book in extension_books:
             if config.PULSESCORE_KEY and not config.HYBRID_ENABLED and (
                     (book == "fortuna" and "fortuna-sk" in ps_real) or (book == "doxxbet" and "doxxbet-sk" in ps_real)):
@@ -1534,7 +1536,7 @@ def _ext_wanted(events: list) -> None:
     if time.time() - _WANTED_AT[0] < 10:          # 9. 11.: 30 -> 10 s (horúci zoznam musí byť čerstvý)
         return
     _WANTED_AT[0] = time.time()
-    bookmap = {"FortunaSK": "fortuna", "NikeSK": "nike", "DOXXbet": "doxxbet", "Tipos": "tipos", "Synottip": "synottip"}
+    bookmap = {"FortunaSK": "fortuna", "NikeSK": "nike", "DOXXbet": "doxxbet", "Tipos": "tipos", "Synottip": "synottip", "Stake": "stake"}
     rows = []
     for ev in events:
         # 9. 11.: aj hokej a volejbal – inak Niké/DOXXbet k nim nesťahovali detail (góly, handicap, sety)
@@ -1564,6 +1566,12 @@ def _ext_wanted(events: list) -> None:
         for b, r in refs.items():
             if len(want[b]) < 300 and r not in want[b]:
                 want[b].append(r)
+    if config.STAKE_FEED:
+        try:                                   # Stake: plné kurzy len pre turnaje, kde je zápas aj u slovenských stávkoviek
+            from .providers import stake as _stake
+            want["stake"] = _stake.targets(events)[:120]
+        except Exception:  # noqa: BLE001
+            log.exception("Stake: výber turnajov zlyhal")
     # 9. 11.: "horúce" zápasy (najlepšie kurzy dávajú zisk od EXT_HOT_PCT %, t. j. blízko surebetu) – rozšírenie
     # ich obnovuje každých ~6 s mimo bežného kola, aby sa pohyb kurzu na SK stávkovke prejavil hneď
     hot: dict[str, list] = {b: [] for b in [*bookmap.values(), "tipsport"]}
@@ -1669,6 +1677,65 @@ def _build_tip(best, group, live: bool, notes: str, notifier, tag: str = "", pre
         if len(group) > 1:
             text += format_others(group[1:4], config.CURRENCY)
         return text, None
+
+
+def _has_private(sb) -> bool:
+    return bool(config.PRIVATE_BOOKS) and any(book_ok(l.bookmaker, config.PRIVATE_BOOKS) for l in sb.legs)
+
+
+def stake_net_profit(sb) -> float:
+    """Zisk po odrátaní nákladov na prevod EUR <-> USD(T) (STAKE_FX_COST_PCT) z kurzu súkromnej stávkovky (Stake)."""
+    f = max(0.0, config.STAKE_FX_COST_PCT) / 100
+    prices = [l.price * (1 - f) if book_ok(l.bookmaker, config.PRIVATE_BOOKS) else l.price for l in sb.legs]
+    return (1 / sum(1 / p for p in prices) - 1) * 100
+
+
+_PRIV_SENT: dict = {}
+_PRIV_NOTIFIERS: dict = {}
+
+
+def _private_send(group: list, live: bool) -> None:
+    """Tipy so Stake idú LEN súkromne (ALERT_CHAT_IDS) – klienti Stake nemusia mať. Podmienky: kurz Stake z vlastného zberača
+    nie starší ako STAKE_MAX_AGE_SEC a zisk PO nákladoch na prevod aspoň STAKE_MIN_PROFIT. Chyba nesmie zastaviť sken."""
+    try:
+        if live or not config.ALERT_CHAT_IDS or not config.TELEGRAM_TOKEN:
+            return
+        now = time.time()
+        cands = []
+        for sb in group:
+            if not _has_private(sb) or any(book_ok(l.bookmaker, config.PRIVATE_BOOKS) and not (
+                    l.updated and now - l.updated <= config.STAKE_MAX_AGE_SEC) for l in sb.legs):
+                continue
+            net = stake_net_profit(sb)
+            if net >= config.STAKE_MIN_PROFIT and net <= config.MAX_PROFIT:
+                cands.append((net, sb))
+        if not cands:
+            return
+        net, best = max(cands, key=lambda x: x[0])
+        key = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}|{best.market}"
+        prev = _PRIV_SENT.get(key)
+        if prev and net < prev["net"] + config.RESEND_DELTA and now - prev["at"] < 6 * 3600:
+            return
+        _PRIV_SENT[key] = {"net": net, "at": now}
+        for k in [k for k, v in _PRIV_SENT.items() if now - v["at"] > 24 * 3600]:
+            _PRIV_SENT.pop(k, None)
+        rate = config.STAKE_EURUSD
+        notes = (f"\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny.\n"
+                 f"💱 Stake je v USD/USDT: vklad na Stake × <b>{rate:.2f}</b> (1 € = {rate:.2f} $). "
+                 f"Po nákladoch na prevod (~{config.STAKE_FX_COST_PCT:g} %) vychádza zisk ≈ <b>{net:.2f} %</b> "
+                 f"(zisk hore je pred poplatkami). Ak máš zostatok už v USDT, prevod odpadá.")
+        for cid in config.ALERT_CHAT_IDS:
+            n = _PRIV_NOTIFIERS.get(cid)
+            if n is None:
+                n = _PRIV_NOTIFIERS[cid] = TelegramNotifier(config.TELEGRAM_TOKEN, cid)
+            text, parts = _build_tip(best, [best], False, notes, n)
+            res = n.send(text)
+            if res not in (False, None):
+                _calc_register(n, res, parts, best, False, False)
+        log.info("Súkromný tip Stake: %s – %s %s zisk %.2f %% (po nákladoch %.2f %%)", best.event.home, best.event.away,
+                 best.market, best.profit_pct, net)
+    except Exception:  # noqa: BLE001
+        log.exception("Súkromný tip Stake zlyhal")
 
 
 def _all_crypto(sb) -> bool:
@@ -1910,6 +1977,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue
         group.sort(key=lambda x: x.profit_pct, reverse=True)
         best = group[0]
+        if silent and config.PRIVATE_BOOKS:
+            _private_send(group, live)         # 13. 11.: Stake len súkromne (vlastná deduplikácia)
         # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA
         if live:
             ekey = f"live|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.date()}"

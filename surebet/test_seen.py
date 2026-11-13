@@ -101,9 +101,9 @@ class PulseScoreOffTest(unittest.TestCase):
             off = main.build_providers(False)
         with patch.multiple(config, PULSESCORE_OFF=False, TIPOS_FEED=True, SYNOTTIP_FEED=True, **kw):
             on = main.build_providers(False)
-        with patch.multiple(config, PULSESCORE_OFF=True, TIPOS_FEED=False, SYNOTTIP_FEED=False, **kw):
+        with patch.multiple(config, PULSESCORE_OFF=True, TIPOS_FEED=False, SYNOTTIP_FEED=False, STAKE_FEED=False, **kw):
             no_tipos = main.build_providers(False)
-        self.assertEqual([p.group for p in off], ["ext-fortuna", "ext-nike", "ext-doxxbet", "ext-tipsport", "ext-tipos", "ext-synottip"])
+        self.assertEqual([p.group for p in off], ["ext-fortuna", "ext-nike", "ext-doxxbet", "ext-tipsport", "ext-tipos", "ext-synottip", "ext-stake"])
         self.assertEqual([p.group for p in no_tipos], ["ext-fortuna", "ext-nike", "ext-doxxbet", "ext-tipsport"])   # TIPOS_FEED=0 = návrat
         self.assertGreater(len(on), len(off))
 

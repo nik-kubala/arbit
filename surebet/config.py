@@ -78,6 +78,14 @@ TIPSPORT_WEB_FEED = os.getenv("TIPSPORT_WEB_FEED", "1") == "1"
 TIPOS_FEED = os.getenv("TIPOS_FEED", "1") == "1"
 # 12. 11. 2026: Synottip (sport.synottip.sk) – rovnaký zberač ako Tipos (tools/bet365-cdp/tipos.mjs, "synottip" v sites). Návrat: 0.
 SYNOTTIP_FEED = os.getenv("SYNOTTIP_FEED", "1") == "1"
+# 13. 11. 2026: Stake (stake.com) zo samostatného zberača (tools/bet365-cdp/stake.mjs) – len stávkovka Šimona; tipy idú SÚKROMNE
+# (ALERT_CHAT_IDS), nie do platenej skupiny. Porovnáva sa len s tým, čo ponúkajú slovenské stávkovky. Návrat: 0.
+STAKE_FEED = os.getenv("STAKE_FEED", "1") == "1"
+PRIVATE_BOOKS = [b.lower() for b in _list("PRIVATE_BOOKS", "stake")]     # tipy s nimi idú len do ALERT_CHAT_IDS
+STAKE_FX_COST_PCT = float(os.getenv("STAKE_FX_COST_PCT", "2.0"))   # % kurz+poplatky pri prevode EUR -> USD(T) a späť (odhad; stráži zisk)
+STAKE_EURUSD = float(os.getenv("STAKE_EURUSD", "1.16"))            # USD za 1 EUR – len na prepočet sumy v správe
+STAKE_MIN_PROFIT = float(os.getenv("STAKE_MIN_PROFIT", "2.0"))     # % zisk PO poplatkoch, od ktorého sa tip pošle súkromne
+STAKE_MAX_AGE_SEC = float(os.getenv("STAKE_MAX_AGE_SEC", "120"))   # starší kurz Stake do súkromného tipu nejde
 TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "5"))   # 9. 11.: 8 -> 5 s
 # „takmer surebety“ s Tipsportom dotiahnuť z tipsport.sk vopred – max. toľko zápasov za minútu (účet používateľa!)
 TIPSPORT_NEAR_PER_MIN = int(os.getenv("TIPSPORT_NEAR_PER_MIN", "6"))
@@ -176,6 +184,7 @@ SEND_MIN_PROFIT = float(os.getenv("SEND_MIN_PROFIT", "3.0"))   # %
 MY_BOOKS = [b.lower() for b in _list("MY_BOOKS")]
 # Surebety s týmito stávkovkami neposielať do Telegramu, len uložiť do histórie (skúšobné obdobie)
 SILENT_BOOKS = [b.lower() for b in _list("SILENT_BOOKS", "pinnacle,orbit,stake,fortuna,nikesk,doxxbet")]
+SILENT_BOOKS += [b for b in PRIVATE_BOOKS if b not in SILENT_BOOKS]   # 13. 11.: tipy so súkromnými stávkovkami idú len do ALERT_CHAT_IDS (main._private_send)
 # KRYPTO režim (9. 11. 2026, návrh používateľa): krypto/offshore stávkovky z PulseScore porovnávané LEN medzi sebou,
 # vlastné tipy s 🪙 (samostatný Telegram chat/bot voliteľne). Slugy PulseScore, napr. "stake,bcgame,melbet,thunderpick".
 # Prázdne = vypnuté. Cloudbet má podľa merania 4. 11. kurzy ~56 min staré – neodporúča sa.

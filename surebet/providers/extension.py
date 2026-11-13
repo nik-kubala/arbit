@@ -33,7 +33,7 @@ MAX_BYTES = 6_000_000
 _SAVE_LOCK = threading.RLock()
 _LATEST_CAPTURE = {}   # iba časy; nečítať celé uložené JSON pri každom opakovanom uploade
 BOOKS = {"fortuna": "FortunaSK", "nike": "NikeSK", "doxxbet": "DOXXbet", "tipsport": "TipsportSK", "bet365": "Bet365",
-         "tipos": "Tipos", "synottip": "Synottip"}
+         "tipos": "Tipos", "synottip": "Synottip", "stake": "Stake"}
 URL_RULES = {
     "fortuna": re.compile(r"ifortuna\.sk/offer/(structure/api/v1_0/(sport|tournament)/[^?]*/matches|"
                           r"markets/api/v1_0/(fixtures/markets/overview|fixture/[^/?]+/markets))"),
@@ -45,6 +45,8 @@ URL_RULES = {
     "tipos": re.compile(r"tipkurz\.etipos\.sk/WebServices/Api/SportsBettingService\.svc/(GetWebStandardEvents|GetWebStandardEventExt)(\?|$)"),
     # 12. 11. 2026: Synottip – rovnaký systém ponuky ako Tipos (rovnaké odpovede, rozbaľuje ich ten istý kód)
     "synottip": re.compile(r"sport\.synottip\.sk/WebServices/Api/SportsBettingService\.svc/(GetWebStandardEvents|GetWebStandardEventExt)(\?|$)"),
+    # 13. 11. 2026: Stake – GraphQL zo samostatného zberača (odpoveď je už skrátený JSON, kontroluje ho providers/stake.py)
+    "stake": re.compile(r"stake\.com/_api/v1/graphql(\?|$)"),
 }
 _SKIP_Q = re.compile(r"([?&](ts|_|nocache|t)=[^&]*)")
 
@@ -58,7 +60,7 @@ def book_of(url: str) -> str | None:
 
 WS_ROOT = ROOT / "ws"
 WS_MAX_DIR = 200_000_000                     # max. 200 MB živých správ na stávkovku (najstaršie sa mažú)
-_WS_BOOK = {"nike.sk": "nike", "doxxbet.sk": "doxxbet", "ifortuna.sk": "fortuna", "tipsport.sk": "tipsport", "etipos.sk": "tipos", "synottip.sk": "synottip"}
+_WS_BOOK = {"nike.sk": "nike", "doxxbet.sk": "doxxbet", "ifortuna.sk": "fortuna", "tipsport.sk": "tipsport", "etipos.sk": "tipos", "synottip.sk": "synottip", "stake.com": "stake"}
 
 
 def save_ws(item: dict) -> int:
@@ -248,6 +250,12 @@ def save_capture(item: dict) -> bool:
         if data is None:
             return False
         item = dict(item, body=tipos.safe_body(item.get("body")))     # len šport / číslo zápasu, nikdy celé telo požiadavky
+    if book == "stake":
+        from . import stake
+        data = stake.compact(url, data)               # len známy tvar a známe trhy; cudzie dáta sa neukladajú
+        if data is None:
+            return False
+        item = dict(item, body=stake.safe_body(item.get("body")))
     data = _trim(url, data)
     raw = json.dumps({"ts": captured_at, "received_at": received_at,
                       "url": url, "body": item.get("body"), "data": data}, ensure_ascii=False)
@@ -380,7 +388,7 @@ class ExtensionFeed:
             return self._events
         caps = _load(self.book, self.max_age)
         parse = {"fortuna": parse_fortuna, "nike": parse_nike, "doxxbet": parse_doxx, "tipsport": parse_tipsport,
-                 "tipos": parse_tipos, "synottip": parse_synottip}[self.book]
+                 "tipos": parse_tipos, "synottip": parse_synottip, "stake": parse_stake}[self.book]
         try:
             events = parse(caps)
         except Exception:  # noqa: BLE001 – zmena formátu na stránke nesmie zhodiť scanner
@@ -422,6 +430,11 @@ def parse_tipos(caps: list[dict]) -> list[Event]:
 def parse_synottip(caps: list[dict]) -> list[Event]:
     from . import tipos
     return tipos.parse(caps, "Synottip", "https://sport.synottip.sk/zapas/{}", "synottip")
+
+
+def parse_stake(caps: list[dict]) -> list[Event]:
+    from . import stake
+    return stake.parse(caps)
 
 
 # ---------------------------------------------------------------------- Fortuna
