@@ -1683,13 +1683,6 @@ def _has_private(sb) -> bool:
     return bool(config.PRIVATE_BOOKS) and any(book_ok(l.bookmaker, config.PRIVATE_BOOKS) for l in sb.legs)
 
 
-def stake_net_profit(sb) -> float:
-    """Zisk po odrátaní nákladov na prevod EUR <-> USD(T) (STAKE_FX_COST_PCT) z kurzu súkromnej stávkovky (Stake)."""
-    f = max(0.0, config.STAKE_FX_COST_PCT) / 100
-    prices = [l.price * (1 - f) if book_ok(l.bookmaker, config.PRIVATE_BOOKS) else l.price for l in sb.legs]
-    return (1 / sum(1 / p for p in prices) - 1) * 100
-
-
 _PRIV_SENT: dict = {}
 _PRIV_NOTIFIERS: dict = {}
 PRIV_FILE = Path("private_sent.json")     # čo už išlo súkromne – prežije reštart servera (inak by tipy prišli znova)
@@ -1719,7 +1712,7 @@ def _priv_save() -> None:
 
 def _private_send(group: list, live: bool) -> None:
     """Tipy so Stake idú LEN súkromne (ALERT_CHAT_IDS) – klienti Stake nemusia mať. Podmienky: kurz Stake z vlastného zberača
-    nie starší ako STAKE_MAX_AGE_SEC a zisk PO nákladoch na prevod aspoň STAKE_MIN_PROFIT. Chyba nesmie zastaviť sken."""
+    nie starší ako STAKE_MAX_AGE_SEC a zisk aspoň STAKE_MIN_PROFIT (Stake beží v EUR, bez prepočtov). Chyba nesmie zastaviť sken."""
     try:
         if live or not config.ALERT_CHAT_IDS or not config.TELEGRAM_TOKEN:
             return
@@ -1730,7 +1723,7 @@ def _private_send(group: list, live: bool) -> None:
             if not _has_private(sb) or any(book_ok(l.bookmaker, config.PRIVATE_BOOKS) and not (
                     l.updated and now - l.updated <= config.STAKE_MAX_AGE_SEC) for l in sb.legs):
                 continue
-            net = stake_net_profit(sb)
+            net = sb.profit_pct
             if net >= config.STAKE_MIN_PROFIT and net <= config.MAX_PROFIT:
                 cands.append((net, sb))
         if not cands:
@@ -1744,15 +1737,7 @@ def _private_send(group: list, live: bool) -> None:
         for k in [k for k, v in _PRIV_SENT.items() if now - v["at"] > 24 * 3600]:
             _PRIV_SENT.pop(k, None)
         _priv_save()
-        rate = config.STAKE_EURUSD
-        if abs(rate - 1.0) < 1e-9:           # STAKE_EURUSD = 1: účet na Stake je v EUR – žiadny prepočet
-            notes = (f"\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny.\n"
-                     f"💶 Stake účet v €: vklady sú rovnaké ako v tipe. Zisk po nákladoch (~{config.STAKE_FX_COST_PCT:g} %) ≈ <b>{net:.2f} %</b>.")
-        else:
-            notes = (f"\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny.\n"
-                     f"💱 Stake je v USD/USDT: vklad na Stake × <b>{rate:.2f}</b> (1 € = {rate:.2f} $). "
-                     f"Po nákladoch na prevod (~{config.STAKE_FX_COST_PCT:g} %) vychádza zisk ≈ <b>{net:.2f} %</b> "
-                     f"(zisk hore je pred poplatkami). Ak máš zostatok už v USDT, prevod odpadá.")
+        notes = "\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny."
         for cid in config.ALERT_CHAT_IDS:
             n = _PRIV_NOTIFIERS.get(cid)
             if n is None:
@@ -1761,8 +1746,8 @@ def _private_send(group: list, live: bool) -> None:
             res = n.send(text)
             if res not in (False, None):
                 _calc_register(n, res, parts, best, False, False)
-        log.info("Súkromný tip Stake: %s – %s %s zisk %.2f %% (po nákladoch %.2f %%)", best.event.home, best.event.away,
-                 best.market, best.profit_pct, net)
+        log.info("Súkromný tip Stake: %s – %s %s zisk %.2f %%", best.event.home, best.event.away,
+                 best.market, best.profit_pct)
     except Exception:  # noqa: BLE001
         log.exception("Súkromný tip Stake zlyhal")
 

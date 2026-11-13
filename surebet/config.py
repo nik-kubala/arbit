@@ -82,9 +82,7 @@ SYNOTTIP_FEED = os.getenv("SYNOTTIP_FEED", "1") == "1"
 # (ALERT_CHAT_IDS), nie do platenej skupiny. Porovnáva sa len s tým, čo ponúkajú slovenské stávkovky. Návrat: 0.
 STAKE_FEED = os.getenv("STAKE_FEED", "1") == "1"
 PRIVATE_BOOKS = [b.lower() for b in _list("PRIVATE_BOOKS", "stake")]     # tipy s nimi idú len do ALERT_CHAT_IDS
-STAKE_FX_COST_PCT = float(os.getenv("STAKE_FX_COST_PCT", "2.0"))   # % kurz+poplatky pri prevode EUR -> USD(T) a späť (odhad; stráži zisk)
-STAKE_EURUSD = float(os.getenv("STAKE_EURUSD", "1.16"))            # USD za 1 EUR – len na prepočet sumy v správe
-STAKE_MIN_PROFIT = float(os.getenv("STAKE_MIN_PROFIT", "2.0"))     # % zisk PO poplatkoch, od ktorého sa tip pošle súkromne
+STAKE_MIN_PROFIT = float(os.getenv("STAKE_MIN_PROFIT", "2.0"))     # % zisk, od ktorého sa tip pošle súkromne
 STAKE_MAX_AGE_SEC = float(os.getenv("STAKE_MAX_AGE_SEC", "120"))   # starší kurz Stake do súkromného tipu nejde
 TIPSPORT_WEB_WAIT = float(os.getenv("TIPSPORT_WEB_WAIT", "5"))   # 9. 11.: 8 -> 5 s
 # „takmer surebety“ s Tipsportom dotiahnuť z tipsport.sk vopred – max. toľko zápasov za minútu (účet používateľa!)

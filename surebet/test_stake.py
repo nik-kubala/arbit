@@ -90,16 +90,7 @@ def test_targets_only_tournaments_with_slovak_match():
 def _sb(p_stake, p_other):
     ev = Event("e", "soccer", "L", "A", "B", START)
     legs = [Leg("home", "Stake", p_stake, 50, "l", time.time()), Leg("away", "Tipos", p_other, 50, "l", time.time())]
-    return mock.Mock(event=ev, legs=legs, market="h2h", profit_pct=0)
-
-
-def test_net_profit_haircut():
-    sb = _sb(2.2, 2.2)                                   # 1/(1/2.2+1/2.2)=1.1 -> 10 %
-    with mock.patch.object(config, "STAKE_FX_COST_PCT", 0.0):
-        assert abs(main.stake_net_profit(sb) - 10.0) < 1e-6
-    with mock.patch.object(config, "STAKE_FX_COST_PCT", 2.0):
-        net = main.stake_net_profit(sb)
-        assert 8.8 < net < 9.0                           # náklad 2 % na kurze jednej nohy zníži zisk z 10 na ~8,9 %
+    return mock.Mock(event=ev, legs=legs, market="h2h", profit_pct=(1 / (1 / p_stake + 1 / p_other) - 1) * 100)
 
 
 def test_private_send_gates_and_sends_only_to_alert_chats():
@@ -117,7 +108,7 @@ def test_private_send_gates_and_sends_only_to_alert_chats():
             mock.patch.object(main, "_build_tip", lambda *a, **k: ("tip", None)):
         main._private_send([_sb(2.3, 2.3)], True)                         # live -> nič
         assert not sent
-        main._private_send([_sb(2.05, 2.05)], False)                      # zisk po nákladoch pod hranicou -> nič
+        main._private_send([_sb(2.02, 2.02)], False)                      # zisk pod hranicou -> nič
         assert not sent
         old = _sb(2.3, 2.3)
         old.legs[0].updated = time.time() - 3600                          # starý kurz Stake -> nič
