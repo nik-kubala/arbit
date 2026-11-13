@@ -193,6 +193,17 @@ def normalize(name: str, v2: bool | None = None) -> str:
 def _normalize(name: str, v2: bool) -> str:
     doubles = "/" in name
     lower_orig = name.lower()
+    # 13. 11. 2026: vekové reprezentácie sa nesmú spojiť so seniormi (tip Belgicko U19 – Kazachstan U19 dostal kurzy zo seniorov
+    # 17.0 / 41.0). Niké „Belgicko 19“, Tipsport „Belgicko do 19“, Bet365 „Belgium U-19“ = „U19“. Len za názvom krajiny
+    # (kluby ako „Hannover 96“ či „Paderborn 07“ ostávajú). Platí v oboch verziách párovania.
+    name = re.sub(r"\s*\(\s*(u[\s-]*\d\d)\s*\)$", r" \1", name.strip(), flags=re.I)
+    m_age = re.fullmatch(r"(.+?)\s+(?:(?:do|u)[\s-]*)?(1[6-9]|2[0-3])", name.strip(), flags=re.I)
+    if m_age and _is_country(m_age.group(1)):
+        name = f"{m_age.group(1)} U{m_age.group(2)}"
+    else:
+        m_y = re.fullmatch(r"(.+?)\s+(?:mlade[zž]|mladez|youth|olympijsk[ýy] t[íi]m)", name.strip(), flags=re.I)
+        if m_y and _is_country(m_y.group(1)):
+            name = f"{m_y.group(1)} youth"
     name = re.sub(r"\s+Ž$", " women", name.strip())   # Tipsport: "Chemik Police Ž" = ženy
     if v2:
         # Niké: „Everton ž.“ = ženy (malé ž s bodkou). Bez toho sa „Real Madrid“ spojil s „Real Madrid ž.“
@@ -204,9 +215,6 @@ def _normalize(name: str, v2: bool) -> str:
         name = re.sub(r"\s+(?:rezervn[ýy] t[íi]m|rez\.?)$", " reserves", name, flags=re.I)
         # Niké píše vekové reprezentácie bez „U“: „Island 21“, „Nemecko 19“ = „Island U21“. Len za názvom krajiny
         # (kluby ako „Hannover 96“ či „Paderborn 07“ ostávajú).
-        m_age = re.fullmatch(r"(.+?)\s+(1[7-9]|2[0-3])", name.strip())
-        if m_age and _is_country(m_age.group(1)):
-            name = f"{m_age.group(1)} U{m_age.group(2)}"
         # krajina klubu v zátvorke („Alianza FC (SLV)“ / „Alianza FC(SAL)“) – stávkovky ju píšu rôzne, nič nerozlišuje
         name = re.sub(r"\s*\(\s*[A-Z]{3}\s*\)", "", name)
         name = _BR_STATE.sub(lambda m: " zz" + m.group(1).lower(), name)
