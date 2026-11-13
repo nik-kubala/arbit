@@ -151,6 +151,20 @@ SETTINGS = {
     "GITHUB_REPO": ("GitHub repozitár (vlastník/názov)", "text"),
     "GITHUB_BRANCH": ("GitHub vetva", "text"),
 }
+# Výber stávkoviek zaškrtávaním (slug PulseScore, názov). Kľúč = nastavenie, ktoré sa tým plní.
+BOOK_CHOICES = {
+    "PULSESCORE_BOOKS": {
+        "title": "Stávkovky z PulseScore – porovnávajú sa s ostatnými",
+        "items": [["ps3838", "Pinnacle"], ["orbitxch", "Betfair (Orbit)"], ["stake", "Stake"],
+                  ["fortuna-sk", "Fortuna SK"], ["doxxbet-sk", "DOXXbet"], ["nike-sk", "Niké"],
+                  ["chance", "Chance"], ["mozzart", "Mozzart"]]},
+    "CRYPTO_BOOKS": {
+        "title": "🪙 Krypto stávkovky – porovnávajú sa len medzi sebou (Stake sem nedávaj)",
+        "items": [["bcgame", "BC.Game"], ["cloudbet", "Cloudbet"], ["thunderpick", "Thunderpick"],
+                  ["betonline", "BetOnline"], ["bovada", "Bovada"], ["melbet", "Melbet"],
+                  ["1xbet", "1xBet"]]},
+}
+
 SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegram token",
            "TELEGRAM_CHAT_ID": "Telegram chat ID",
            "TELEGRAM_LIVE_TOKEN": "Telegram token pre LIVE bota (prázdne = rovnaký bot)",
@@ -774,7 +788,7 @@ def create_app() -> Flask:
             settings=[{"key": k, "label": l, "type": t, "value": env.get(k) or _default(k)}
                       for k, (l, t) in SETTINGS.items()],
             secrets=[{"key": k, "label": l, "masked": _mask(env.get(k, ""))} for k, l in SECRETS.items()],
-            providers=PROVIDER_CHOICES)
+            providers=PROVIDER_CHOICES, book_choices=BOOK_CHOICES)
 
     @app.post("/api/settings")
     def save_settings():
@@ -1287,8 +1301,13 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
      return `<label><span class="lbl">${esc(s.label)}</span><div class="chk">${j.providers.map(p=>`<label><input type="checkbox" data-prov value="${p}" ${on.includes(p)?"checked":""}>${p}</label>`).join("")}</div></label>`}
    if(s.type==="list")return `<label><span class="lbl">${esc(s.label)}</span><textarea data-k="${s.key}">${esc(s.value.split(",").map(x=>x.trim()).filter(Boolean).join("\\n"))}</textarea></label>`;
    return `<label><span class="lbl">${esc(s.label)}</span><input data-k="${s.key}" value="${esc(s.value)}" ${s.type==="number"?'inputmode="decimal"':""}></label>`};
-  const simple=j.settings.filter(s=>!["list","providers"].includes(s.type));
-  m.innerHTML=`<h2>Rýchle nastavenie</h2><div class="row"><button class="btn" onclick="preset('server')">Preset: server (bez Fortuny)</button>
+  const BC=j.book_choices||{};
+  const simple=j.settings.filter(s=>!["list","providers"].includes(s.type)&&!BC[s.key]);
+  const bookCard=Object.entries(BC).map(([k,c])=>{const cur=(j.settings.find(s=>s.key===k)||{value:""}).value.split(",").map(x=>x.trim()).filter(Boolean);
+    const known=c.items.map(i=>i[0]);const extra=cur.filter(x=>!known.includes(x));
+    return `<div class="card form"><b>${esc(c.title)}</b><div class="chk" data-books="${k}">${c.items.map(i=>`<label><input type="checkbox" value="${esc(i[0])}" ${cur.includes(i[0])?"checked":""}>${esc(i[1])}</label>`).join("")}</div>
+    ${extra.length?`<input type="hidden" data-books-extra="${k}" value="${esc(extra.join(","))}">`:""}</div>`}).join("");
+  m.innerHTML=`<h2>Ktoré stávkovky zbierať</h2>${bookCard}<p class="meta">Zaškrtni, ktoré chceš. Na konci stránky klikni „Uložiť a reštartovať scanner“.</p><h2>Rýchle nastavenie</h2><div class="row"><button class="btn" onclick="preset('server')">Preset: server (bez Fortuny)</button>
   <button class="btn" onclick="preset('mac')">Preset: s Fortunou</button></div>
   <h2>Nastavenia</h2><div class="form card"><div class="two">${simple.map(f).join("")}</div>
   ${j.settings.filter(s=>s.type==="providers").map(f).join("")}<div class="two">${j.settings.filter(s=>s.type==="list").map(f).join("")}</div></div>
@@ -1311,6 +1330,8 @@ function alert2(t){const d=document.createElement("div");d.className="card";d.st
 async function preset(n){if(!confirm("Prepíše zdroje, ligy a intervaly nastavením '"+n+"'. Pokračovať?"))return;const j=await post("/api/preset/"+n);toast(j.output||"");render()}
 async function save(){const b=$("#savebtn");b.disabled=true;const settings={},secrets={};
  document.querySelectorAll("[data-k]").forEach(e=>settings[e.dataset.k]=e.value);
+ document.querySelectorAll("[data-books]").forEach(d=>{const k=d.dataset.books;const on=[...d.querySelectorAll("input:checked")].map(e=>e.value);
+  const ex=document.querySelector(`[data-books-extra="${k}"]`);settings[k]=on.concat(ex&&ex.value?ex.value.split(","):[]).join(",")});
  const prov=[...document.querySelectorAll("[data-prov]")].filter(e=>e.checked).map(e=>e.value);if(prov.length)settings.PROVIDERS=prov.join(",");
  document.querySelectorAll("[data-secret]").forEach(e=>{if(e.value.trim())secrets[e.dataset.secret]=e.value.trim()});
  const j=await post("/api/settings",{settings,secrets,restart:true});b.disabled=false;if(j.ok){toast("Uložené, scanner sa reštartuje.");svcPill(j.service);render()}}
