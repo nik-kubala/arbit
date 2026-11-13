@@ -1297,8 +1297,9 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    <pre id="logpre" style="margin-top:12px">${esc((j.lines||[]).join("\\n"))}</pre>`;const p=$("#logpre");if(atEnd)p.scrollTop=p.scrollHeight};
   await draw();if(g===gen)timer=setInterval(draw,5000)}
  if(tab==="nastavenia"){const j=await api("/api/settings");if(g!==gen||!j.settings)return;
+  const PROV_SK={pulsescore:"Tipsport (z PulseScore)",bet365:"Bet365 – zoznamy zápasov",bet365detail:"Bet365 – detail líg (góly, handicap)",extension:"Rozšírenie/zberač (Fortuna, Niké, DOXXbet, Tipsport z Chrome…)",polymarket:"Polymarket",fortuna:"Fortuna – priamy zdroj",oddspapi:"OddsPapi"};
   const f=s=>{if(s.type==="providers"){const on=s.value.split(",").map(x=>x.trim());
-     return `<label><span class="lbl">${esc(s.label)}</span><div class="chk">${j.providers.map(p=>`<label><input type="checkbox" data-prov value="${p}" ${on.includes(p)?"checked":""}>${p}</label>`).join("")}</div></label>`}
+     return `<label><span class="lbl">${esc(s.label)}</span><div class="chk">${j.providers.map(p=>`<label><input type="checkbox" data-prov value="${p}" ${on.includes(p)?"checked":""}>${esc(PROV_SK[p]||p)}</label>`).join("")}</div></label>`}
    if(s.type==="list")return `<label><span class="lbl">${esc(s.label)}</span><textarea data-k="${s.key}">${esc(s.value.split(",").map(x=>x.trim()).filter(Boolean).join("\\n"))}</textarea></label>`;
    return `<label><span class="lbl">${esc(s.label)}</span><input data-k="${s.key}" value="${esc(s.value)}" ${s.type==="number"?'inputmode="decimal"':""}></label>`};
   const BC=j.book_choices||{};
@@ -1307,10 +1308,10 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
     const known=c.items.map(i=>i[0]);const extra=cur.filter(x=>!known.includes(x));
     return `<div class="card form"><b>${esc(c.title)}</b><div class="chk" data-books="${k}">${c.items.map(i=>`<label><input type="checkbox" value="${esc(i[0])}" ${cur.includes(i[0])?"checked":""}>${esc(i[1])}</label>`).join("")}</div>
     ${extra.length?`<input type="hidden" data-books-extra="${k}" value="${esc(extra.join(","))}">`:""}</div>`}).join("");
-  m.innerHTML=`<h2>Ktoré stávkovky zbierať</h2>${bookCard}<p class="meta">Zaškrtni, ktoré chceš. Na konci stránky klikni „Uložiť a reštartovať scanner“.</p><h2>Rýchle nastavenie</h2><div class="row"><button class="btn" onclick="preset('server')">Preset: server (bez Fortuny)</button>
+  m.innerHTML=`<h2>Ktoré stávkovky zbierať</h2><div class="card form"><b>Hlavné zdroje (Tipsport, Bet365, zberače)</b>${j.settings.filter(s=>s.type==="providers").map(f).join("")}</div>${bookCard}<p class="meta">Zaškrtni, ktoré chceš. Na konci stránky klikni „Uložiť a reštartovať scanner“.</p><h2>Rýchle nastavenie</h2><div class="row"><button class="btn" onclick="preset('server')">Preset: server (bez Fortuny)</button>
   <button class="btn" onclick="preset('mac')">Preset: s Fortunou</button></div>
   <h2>Nastavenia</h2><div class="form card"><div class="two">${simple.map(f).join("")}</div>
-  ${j.settings.filter(s=>s.type==="providers").map(f).join("")}<div class="two">${j.settings.filter(s=>s.type==="list").map(f).join("")}</div></div>
+  <div class="two">${j.settings.filter(s=>s.type==="list").map(f).join("")}</div></div>
   <h2>Kľúče</h2><div class="form card"><p class="meta" style="margin:0">Zobrazujú sa len posledné 4 znaky. Vyplň len to, čo chceš zmeniť.</p>
   <div class="two">${j.secrets.map(s=>`<label><span class="lbl">${esc(s.label)} ${s.masked?`<span class="meta">(${esc(s.masked)})</span>`:'<span class="pill bad">nenastavené</span>'}</span>
   <input type="password" data-secret="${s.key}" autocomplete="off" placeholder="nová hodnota"></label>`).join("")}</div></div>
