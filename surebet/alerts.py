@@ -113,23 +113,50 @@ def deliver_report(msg: str) -> dict:
     return out
 
 
-def status_report(now: float | None = None) -> str:
-    """Aktuálny stav všetkých zberačov ako správa (skúška upozornení z panela)."""
+# Názov stávkovky v state.json (počty kurzov zo skenera) podľa zberača
+STATE_BOOKS = {"fortuna": ("FortunaSK",), "nike": ("NikeSK",), "doxxbet": ("DOXXbet",),
+               "tipsport": ("TipsportCZ", "TipsportSK"), "bet365": ("Bet365",), "tipos": ("Tipos",),
+               "synottip": ("Synottip",)}
+
+
+def _num(n: int) -> str:
+    return f"{n:,}".replace(",", " ")
+
+
+def _ago(sec: float) -> str:
+    return f"{sec:.0f} s" if sec < 120 else (f"{sec / 60:.0f} min" if sec < 7200 else f"{sec / 3600:.1f} h")
+
+
+def status_report(now: float | None = None, state: dict | None = None) -> str:
+    """Stav všetkých zberačov: či posielajú dáta, koľko kurzov z nich je v skeneri a aké sú staré."""
     from .providers import extension as ext
     now = now or time.time()
     st = ext.status()
-    lines = ["📡 <b>Stav zberačov</b> (skúška upozornení – chodí len vám súkromne)"]
+    scan = state if state is not None else _load(Path("state.json"))
+    books = scan.get("books") or {}
+    lines = ["📡 <b>Stav zberačov</b>"]
+    total = 0
     for book, name in NAMES.items():
         s = st.get(book) or {}
         last = float(s.get("last") or 0)
         b = s.get("blocked") or {}
+        q = next((books[n] for n in STATE_BOOKS.get(book, ()) if n in books), None)
+        n = int(q.get("quotes") or 0) if q else 0
+        total += n
+        kurzy = (f"<b>{_num(n)}</b> kurzov · vek medián {_ago(float(q.get('age_med') or 0))}" if n else "0 kurzov v skeneri")
         if b:
-            lines.append(f"⛔ {name}: blokuje (HTTP {b.get('status') or '?'}), pred {(now - b.get('at', now)) / 60:.0f} min")
+            lines.append(f"⛔ {name}: blokuje (HTTP {b.get('status') or '?'}), pred {(now - b.get('at', now)) / 60:.0f} min · {kurzy}")
         elif not last:
             lines.append(f"⚪ {name}: zatiaľ žiadne dáta")
         else:
             age = now - last
             icon = "✅" if age < 120 else ("⚠️" if age < 600 else "❌")
-            when = f"{age:.0f} s" if age < 120 else (f"{age / 60:.0f} min" if age < 7200 else f"{age / 3600:.1f} h")
-            lines.append(f"{icon} {name}: posledné dáta pred {when}")
+            lines.append(f"{icon} {name}: {kurzy} · posledné dáta pred {_ago(age)}")
+    upd = float(scan.get("updated") or 0)
+    tail = f"Spolu <b>{_num(total)}</b> kurzov"
+    if scan.get("events"):
+        tail += f" · zápasov {_num(int(scan['events']))}"
+    if upd:
+        tail += f" · sken pred {_ago(now - upd)}"
+    lines += ["", tail]
     return "\n".join(lines)
