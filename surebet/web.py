@@ -95,6 +95,17 @@ SETTINGS = {
     "LIVE_SPORTS": ("LIVE – športy", "text"),
     "TIPSPORT_SK_LIVE": ("LIVE – Tipsport.sk z Chrome rozšírenia cez lokálny receiver (1 = áno, 0 = nie)", "number"),
     "TIPSPORT_SK_LIVE_URL": ("LIVE – adresa Tipsport receivera (len tento počítač)", "text"),
+    "BOOKMAKERS": ("Adaptéry stávkoviek nad jednotným kontraktom (napr. fortuna); zapnutý adaptér nahradí staršie zdroje tej istej stávkovky", "text"),
+    "INGEST_REMOTE": ("Adaptéry – zber v inom procese/stroji (napr. fortuna=http://127.0.0.1:8768; prázdne = zbiera scanner)", "text"),
+    "INGEST_VERIFY_AGE_SEC": ("Adaptéry – pred odoslaním overiť kurz starší ako (s)", "number"),
+    "INGEST_MAX_SEND_AGE_SEC": ("Adaptéry – neposlať tip s neovereným kurzom starším ako (s; 0 = vypnuté)", "number"),
+    "FORTUNA_MODE": ("Fortuna – režim (light = len prehľad, balanced, max = max. pokrytie)", "text"),
+    "FORTUNA_MIN_INTERVAL": ("Fortuna PRE-MATCH – min. odstup requestov (s)", "number"),
+    "FORTUNA_WORKERS": ("Fortuna PRE-MATCH – max. súbežných requestov", "number"),
+    "FORTUNA_OVERVIEW_BATCH": ("Fortuna PRE-MATCH – zápasov v jednej požiadavke prehľadu (overené 2)", "number"),
+    "FORTUNA_SPORTS": ("Fortuna – zber len týchto športov (prázdne = všetky; napr. icehockey,ufo:sprt:0y)", "text"),
+    "FORTUNA_LIVE": ("LIVE – Fortuna cez WebSocket (1 = áno, 0 = nie)", "number"),
+    "FORTUNA_LIVE_SPORTS": ("LIVE – Fortuna zber len týchto športov (prázdne = všetky)", "text"),
     "INTERVAL_SEC": ("Hlavný cyklus (s)", "number"),
     "PULSESCORE_INTERVAL_SEC": ("Tipsport – interval (s)", "number"),
     "BET365_VERIFY_FETCH": ("Bet365 – overovať tip stiahnutím detailu zápasu (1) / nie, len porovnanie s trhom (0)", "number"),
@@ -185,6 +196,7 @@ SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegr
            "MARKET_FR_TOKEN": "🌍 France – Telegram token (prázdne = hlavný bot)",
            "MARKET_IT_CHAT_ID": "🌍 Italy – Telegram chat ID",
            "MARKET_IT_TOKEN": "🌍 Italy – Telegram token (prázdne = hlavný bot)",
+           "INGEST_REMOTE_TOKEN": "Token exportu kurzov /odds/v1 (povinný pri zbere na inom stroji)",
            "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
 PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "extension", "polymarket", "fortuna", "oddspapi"]
 UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt",
@@ -782,6 +794,8 @@ def create_app() -> Flask:
             return "main"
         if k in ("LIVE_ENABLED", "TIPSPORT_SK_LIVE") or isinstance(v, bool):
             return "1" if getattr(config, k, True) else "0"
+        if isinstance(v, dict):                # INGEST_REMOTE: kľúč=adresa
+            return ",".join(f"{a}={b}" for a, b in v.items())
         return ",".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v)
 
     @app.get("/api/settings")

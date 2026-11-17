@@ -1,0 +1,158 @@
+"""Beh adaptérov v procese scannera: Runner (adaptér -> store) a IngestProvider (store -> fetch()).
+
+Scanner sa nemení: IngestProvider je obyčajný provider s `fetch() -> list[Event]`. Prematch aj live
+provider jednej stávkovky zdieľajú jeden Runner (jeden adaptér, jeden store); `fetch()` nikdy nečaká na
+sieť – len prenesie pripravené dávky a exportuje aktuálny stav.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+
+from . import bridge, coverage, registry
+from .adapter import Adapter
+from .store import OddsStore
+
+log = logging.getLogger("surebet.ingestion")
+STATUS_FILE = Path("ingest_status.json")    # stav zberu, pokrytie a dôvody vyradenia – číta panel a `status`
+STATUS_EVERY_SEC = 30.0
+
+STORE = OddsStore()
+_RUNNERS: dict[str, "Runner"] = {}
+_LOCK = threading.Lock()
+
+
+class Runner:
+    def __init__(self, adapter: Adapter, store: OddsStore):
+        self.adapter, self.store = adapter, store
+        self.errors = 0
+        self.reports: dict[bool, bridge.Report] = {}
+        self._lock = threading.Lock()
+        self._started = False
+
+    def pump(self) -> None:
+        """Prenesie pripravené dávky do store; pri strate kontinuity vyžiada od adaptéra snapshot
+        a hneď ho raz prevezme (zdroj tak nie je nepoužiteľný až do ďalšieho kola scannera)."""
+        with self._lock:
+            if not self._started:
+                self.adapter.start()
+                self._started = True
+            for _ in range(2):
+                try:
+                    batches = list(self.adapter.collect())
+                except Exception:
+                    self.errors += 1    # zdroj nedostane dávku a po health.ttl ho store sám označí za stale
+                    log.exception("%s: collect() zlyhal", self.adapter.info.key)
+                    return
+                again = False
+                for b in batches:
+                    res = self.store.apply(b)
+                    if res.resync:
+                        log.warning("%s/%s: %s (%s) – žiadam snapshot", b.bookmaker, b.source, res.status, res.detail)
+                        self.adapter.resync(b.source)
+                        again = True
+                if not again:
+                    return
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._started:
+                self.adapter.stop()
+                self._started = False
+
+    def refreshed(self, fixture_id: str, live: bool = False):
+        """Overenie pred upozornením: (úspech, čerstvý Event alebo None, ak zápas už nič neponúka).
+        Čas sa berie až PO obnove – tá trvá a čerstvé potvrdenie by voči staršiemu času vyzeralo ako z budúcnosti."""
+        if not self.adapter.refresh(fixture_id):
+            return False, None
+        self.pump()
+        return True, bridge.one(self.store, self.adapter.info.bookmaker, fixture_id, live, self.store.now())
+
+    def status(self, now: float) -> dict:
+        info = self.adapter.info
+        return {"bookmaker": info.bookmaker, "collect_errors": self.errors,
+                "coverage": [coverage.measure(v, now) for v in self.store.sources(info.bookmaker, now)],
+                "export": {"live" if live else "prematch": r.as_dict() for live, r in self.reports.items()},
+                "adapter": self.adapter.status()}
+
+
+class IngestProvider:
+    def __init__(self, runner: Runner, live: bool, ready_timeout: float = 0.0, clock=time.time,
+                 sports: frozenset[str] | None = None):
+        info = runner.adapter.info
+        self.runner, self.live, self._clock, self.sports = runner, live, clock, sports
+        self.name = f"{info.bookmaker} {'LIVE' if live else 'PREMATCH'}"
+        self.group = f"ingest-{info.key}{'-live' if live else ''}"
+        self._wait = ready_timeout
+
+    def fetch(self) -> list:
+        self.runner.pump()
+        deadline, self._wait = time.monotonic() + self._wait, 0.0
+        while not self.runner.adapter.ready(self.live) and time.monotonic() < deadline:
+            time.sleep(0.5)             # jednorazový sken: počkaj na prvý úplný prechod zberu
+            self.runner.pump()
+        now = self._clock()
+        events, report = bridge.export(self.runner.store, self.runner.adapter.info.bookmaker, self.live, now,
+                                       self.sports)
+        self.runner.reports[self.live] = report
+        write_status(now)
+        return events
+
+
+def runner(key: str) -> Runner:
+    with _LOCK:
+        if key not in _RUNNERS:
+            from .. import config
+            from .wire import RemoteAdapter
+            url = config.INGEST_REMOTE.get(key)
+            if url and key not in registry.infos():
+                raise SystemExit(f"INGEST_REMOTE: neznámy adaptér {key!r}")
+            adapter = (RemoteAdapter(registry.infos()[key], url, config.INGEST_REMOTE_TOKEN) if url
+                       else registry.build(key))
+            _RUNNERS[key] = Runner(adapter, STORE)
+        return _RUNNERS[key]
+
+
+def providers(keys, live: bool, ready_timeout: float = 0.0, sports=None) -> list[IngestProvider]:
+    """`sports`: športy, ktoré scanner v tomto režime počíta (napr. LIVE_SPORTS); None alebo prázdne = všetky."""
+    out = []
+    for key in keys:
+        r = runner(key)
+        if r.adapter.info.live if live else r.adapter.info.prematch:
+            out.append(IngestProvider(r, live, ready_timeout, sports=frozenset(sports) if sports else None))
+    return out
+
+
+def find(bookmaker: str) -> Runner | None:
+    """Runner adaptéra, ktorý dodáva túto identitu stávkovky (None = nie je z ingestion)."""
+    return next((r for r in list(_RUNNERS.values()) if r.adapter.info.bookmaker == bookmaker), None)
+
+
+_last_status = [0.0]
+_written: set[tuple[str, bool]] = set()      # (adaptér, LIVE) už zapísané v stavovom súbore
+_STATUS_LOCK = threading.Lock()
+
+
+def write_status(now: float, path: Path | None = None, force: bool = False) -> None:
+    """Najviac raz za STATUS_EVERY_SEC; hneď však, keď pribudol export, ktorý v súbore ešte nie je
+    (inak by jednorazový sken `--once` zapísal len prvý adaptér a ostatné by vyzerali, že nič neposlali)."""
+    with _STATUS_LOCK:
+        runners = list(_RUNNERS.items())
+        seen = {(k, live) for k, r in runners for live in r.reports}
+        if not force and now - _last_status[0] < STATUS_EVERY_SEC and seen <= _written:
+            return
+        _last_status[0] = now
+        _written.clear()
+        _written.update(seen)
+        path = path or STATUS_FILE
+        data = {"updated": now, "bookmakers": {k: r.status(now) for k, r in runners}}
+        tmp = path.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            log.exception("Zápis %s zlyhal", path)

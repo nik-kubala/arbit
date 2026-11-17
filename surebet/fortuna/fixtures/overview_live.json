@@ -1,0 +1,648 @@
+{
+ "ufo:mtch:1xn-2g0": [
+  {
+   "id": "ufo:mkt:1xn-2g0-007",
+   "fixtureId": "ufo:mtch:1xn-2g0",
+   "marketTypeId": "ufo:mtyp:35-08",
+   "chips": [],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Výsledok zápasu",
+   "marketTypeName": "Výsledok zápasu",
+   "marketTypeDesc": null,
+   "order": 10009999,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "match",
+   "stakeSplit": false,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-2g0-007-02",
+     "marketId": "ufo:mkt:1xn-2g0-007",
+     "name": "0",
+     "longName": "Remíza",
+     "odds": 5.1,
+     "previousOdds": 5.1,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:35-0i"
+    },
+    {
+     "id": "ufo:opt:1xn-2g0-007-01",
+     "marketId": "ufo:mkt:1xn-2g0-007",
+     "name": "2",
+     "longName": "Colorado Avalanche (Smolik)",
+     "odds": 11.5,
+     "previousOdds": 11.0,
+     "order": {
+      "rowOrder": 3,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:35-0k"
+    },
+    {
+     "id": "ufo:opt:1xn-2g0-007-00",
+     "marketId": "ufo:mkt:1xn-2g0-007",
+     "name": "1",
+     "longName": "Edmonton Oilers (Killer_77)",
+     "odds": 1.21,
+     "previousOdds": 1.66,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:35-0j"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  },
+  {
+   "id": "ufo:mkt:1xn-2g0-006",
+   "fixtureId": "ufo:mtch:1xn-2g0",
+   "marketTypeId": "ufo:mtyp:35-01",
+   "chips": [],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Počet gólov v zápase",
+   "marketTypeName": "Počet gólov v zápase",
+   "marketTypeDesc": null,
+   "order": 110015013,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "total_goals_/_asian_total_goals",
+   "stakeSplit": false,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-2g0-006-00",
+     "marketId": "ufo:mkt:1xn-2g0-006",
+     "name": "Menej ako 3.5",
+     "longName": "Menej ako 3.5",
+     "odds": 1.48,
+     "previousOdds": 1.51,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:35-04"
+    },
+    {
+     "id": "ufo:opt:1xn-2g0-006-01",
+     "marketId": "ufo:mkt:1xn-2g0-006",
+     "name": "Viac ako 3.5",
+     "longName": "Viac ako 3.5",
+     "odds": 2.37,
+     "previousOdds": 2.3,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:35-03"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  },
+  {
+   "id": "ufo:mkt:1xn-2g0-008",
+   "fixtureId": "ufo:mtch:1xn-2g0",
+   "marketTypeId": "ufo:mtyp:35-04",
+   "chips": [],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Handicap v zápase",
+   "marketTypeName": "Handicap v zápase",
+   "marketTypeDesc": null,
+   "order": 250014993,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "match:_handicap",
+   "stakeSplit": false,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-2g0-008-00",
+     "marketId": "ufo:mkt:1xn-2g0-008",
+     "name": "1 -1.5",
+     "longName": "Edmonton Oilers (Killer_77) -1.5",
+     "odds": 1.69,
+     "previousOdds": 1.68,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:35-0a"
+    },
+    {
+     "id": "ufo:opt:1xn-2g0-008-01",
+     "marketId": "ufo:mkt:1xn-2g0-008",
+     "name": "2 +1.5",
+     "longName": "Colorado Avalanche (Smolik) +1.5",
+     "odds": 1.97,
+     "previousOdds": 1.99,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:35-0b"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  }
+ ],
+ "ufo:mtch:1xn-0bo": [],
+ "ufo:mtch:1xn-1i7": [],
+ "ufo:mtch:1xn-00b": [
+  {
+   "id": "ufo:mkt:1xn-00b-003",
+   "fixtureId": "ufo:mtch:1xn-00b",
+   "marketTypeId": "ufo:mtyp:0w-00",
+   "chips": [
+    "ufo:tag:00010"
+   ],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Výsledok zápasu",
+   "marketTypeName": "Výsledok zápasu",
+   "marketTypeDesc": null,
+   "order": 10009999,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "match",
+   "stakeSplit": true,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-00b-003-02",
+     "marketId": "ufo:mkt:1xn-00b-003",
+     "name": "0",
+     "longName": "Remíza",
+     "odds": 4.6,
+     "previousOdds": 4.2,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-1k"
+    },
+    {
+     "id": "ufo:opt:1xn-00b-003-01",
+     "marketId": "ufo:mkt:1xn-00b-003",
+     "name": "2",
+     "longName": "SKA 1946 U20",
+     "odds": 1.18,
+     "previousOdds": 1.22,
+     "order": {
+      "rowOrder": 3,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-1l"
+    },
+    {
+     "id": "ufo:opt:1xn-00b-003-00",
+     "marketId": "ufo:mkt:1xn-00b-003",
+     "name": "1",
+     "longName": "Taifun U20",
+     "odds": 31.0,
+     "previousOdds": 32.0,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-1j"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  },
+  {
+   "id": "ufo:mkt:1xn-00b-00a",
+   "fixtureId": "ufo:mtch:1xn-00b",
+   "marketTypeId": "ufo:mtyp:0w-0d",
+   "chips": [
+    "ufo:tag:00010"
+   ],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Víťaz zápasu do rozhodnutia",
+   "marketTypeName": "Víťaz zápasu do rozhodnutia",
+   "marketTypeDesc": null,
+   "order": 50009999,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "winner(incl._ot_and_decisive_so)",
+   "stakeSplit": false,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-00b-00a-00",
+     "marketId": "ufo:mkt:1xn-00b-00a",
+     "name": "1",
+     "longName": "Taifun U20",
+     "odds": 5.6,
+     "previousOdds": 6.8,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-20"
+    },
+    {
+     "id": "ufo:opt:1xn-00b-00a-01",
+     "marketId": "ufo:mkt:1xn-00b-00a",
+     "name": "2",
+     "longName": "SKA 1946 U20",
+     "odds": 1.08,
+     "previousOdds": 1.05,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-21"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  },
+  {
+   "id": "ufo:mkt:1xn-00b-000",
+   "fixtureId": "ufo:mtch:1xn-00b",
+   "marketTypeId": "ufo:mtyp:0w-05",
+   "chips": [
+    "ufo:tag:00010",
+    "ufo:tag:00011"
+   ],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Počet gólov v zápase 6.5",
+   "marketTypeName": "Počet gólov v zápase",
+   "marketTypeDesc": null,
+   "order": 110015025,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "total_goals",
+   "stakeSplit": false,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-00b-000-00",
+     "marketId": "ufo:mkt:1xn-00b-000",
+     "name": "Menej ako 6.5",
+     "longName": "Menej ako 6.5",
+     "odds": 1.44,
+     "previousOdds": 1.47,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-0f"
+    },
+    {
+     "id": "ufo:opt:1xn-00b-000-01",
+     "marketId": "ufo:mkt:1xn-00b-000",
+     "name": "Viac ako 6.5",
+     "longName": "Viac ako 6.5",
+     "odds": 2.38,
+     "previousOdds": 2.31,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-0e"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  }
+ ],
+ "ufo:mtch:1xn-090": [
+  {
+   "id": "ufo:mkt:1xn-090-001",
+   "fixtureId": "ufo:mtch:1xn-090",
+   "marketTypeId": "ufo:mtyp:0w-00",
+   "chips": [
+    "ufo:tag:00010"
+   ],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Výsledok zápasu",
+   "marketTypeName": "Výsledok zápasu",
+   "marketTypeDesc": null,
+   "order": 10009999,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "match",
+   "stakeSplit": true,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-090-001-02",
+     "marketId": "ufo:mkt:1xn-090-001",
+     "name": "2",
+     "longName": "Sokol Novocheboksarsk",
+     "odds": 4.6,
+     "previousOdds": 4.6,
+     "order": {
+      "rowOrder": 3,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-1l"
+    },
+    {
+     "id": "ufo:opt:1xn-090-001-00",
+     "marketId": "ufo:mkt:1xn-090-001",
+     "name": "0",
+     "longName": "Remíza",
+     "odds": 4.75,
+     "previousOdds": 4.75,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-1k"
+    },
+    {
+     "id": "ufo:opt:1xn-090-001-01",
+     "marketId": "ufo:mkt:1xn-090-001",
+     "name": "1",
+     "longName": "Angarsk",
+     "odds": 1.52,
+     "previousOdds": 1.47,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-1j"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  },
+  {
+   "id": "ufo:mkt:1xn-090-009",
+   "fixtureId": "ufo:mtch:1xn-090",
+   "marketTypeId": "ufo:mtyp:0w-0d",
+   "chips": [
+    "ufo:tag:00010"
+   ],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Víťaz zápasu do rozhodnutia",
+   "marketTypeName": "Víťaz zápasu do rozhodnutia",
+   "marketTypeDesc": null,
+   "order": 50009999,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "winner(incl._ot_and_decisive_so)",
+   "stakeSplit": false,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-090-009-01",
+     "marketId": "ufo:mkt:1xn-090-009",
+     "name": "1",
+     "longName": "Angarsk",
+     "odds": 1.26,
+     "previousOdds": 1.18,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-20"
+    },
+    {
+     "id": "ufo:opt:1xn-090-009-00",
+     "marketId": "ufo:mkt:1xn-090-009",
+     "name": "2",
+     "longName": "Sokol Novocheboksarsk",
+     "odds": 3.3,
+     "previousOdds": 3.7,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-21"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  },
+  {
+   "id": "ufo:mkt:1xn-090-002",
+   "fixtureId": "ufo:mtch:1xn-090",
+   "marketTypeId": "ufo:mtyp:0w-05",
+   "chips": [
+    "ufo:tag:00010",
+    "ufo:tag:00011"
+   ],
+   "tournamentStageIds": [],
+   "kind": "LIVE",
+   "variant": "STANDARD",
+   "specifiers": null,
+   "name": "Počet gólov v zápase 5.5",
+   "marketTypeName": "Počet gólov v zápase",
+   "marketTypeDesc": null,
+   "order": 110015021,
+   "supportGroup": 0,
+   "supportGroupEx": 0,
+   "syntheticGroupKey": "total_goals",
+   "stakeSplit": false,
+   "orderByFirstOdds": false,
+   "overview": true,
+   "outcomes": [
+    {
+     "id": "ufo:opt:1xn-090-002-01",
+     "marketId": "ufo:mkt:1xn-090-002",
+     "name": "Menej ako 5.5",
+     "longName": "Menej ako 5.5",
+     "odds": 1.96,
+     "previousOdds": 2.0,
+     "order": {
+      "rowOrder": 1,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-0f"
+    },
+    {
+     "id": "ufo:opt:1xn-090-002-00",
+     "marketId": "ufo:mkt:1xn-090-002",
+     "name": "Viac ako 5.5",
+     "longName": "Viac ako 5.5",
+     "odds": 1.7,
+     "previousOdds": 1.66,
+     "order": {
+      "rowOrder": 2,
+      "columnOrder": 0
+     },
+     "displayType": "OPEN",
+     "specifiers": null,
+     "badges": [],
+     "features": [
+      "OFFER"
+     ],
+     "optionTypeId": "ufo:otyp:0w-0e"
+    }
+   ],
+   "features": [
+    "OFFER"
+   ]
+  }
+ ]
+}

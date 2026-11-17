@@ -183,6 +183,7 @@ def _match_meta(match: dict, match_id: int, super_sport_fallback: str | None) ->
         "super_sport": _opt_str(match.get("superSport")) or super_sport_fallback,
         "date_closed": _opt_str(match.get("dateClosed")),
         "url": _opt_str(match.get("url")),
+        "declared_markets": _opt_int(match.get("countEventTables")),
     }
 
 

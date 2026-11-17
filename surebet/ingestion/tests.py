@@ -1,0 +1,794 @@
+"""Offline testy spoločnej ingestion vrstvy: kontrakt, store (kontinuita), bridge (dôvody vyradenia),
+prenos medzi procesmi a správnosť arbitráže nad dátami z adaptérov (aj falošné príležitosti).
+
+Spustenie: python -m surebet.ingestion.tests
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from ..arbitrage import find_surebets
+from ..matcher import merge_sources
+from . import bridge, coverage, runtime, wire
+from .adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
+from .contract import (BTTS, CLOSED, DELTA, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, NOT_APPLICABLE, OPEN, OVERTIME,
+                       REGULATION, SCHEMA, SNAPSHOT, SUSPENDED, TOTALS, WINNER, Batch, ContractError, Coverage,
+                       Fixture, Health, Market, Selection, Semantics, bad_markets, batch_problems, compatible,
+                       fixture_problems, from_json, market_problems, to_json)
+from .semantics import engine_market
+from .store import APPLIED, DUPLICATE, GAP, REJECTED, OddsStore
+
+OK = Health(True, "ok", (), 30.0)
+W3 = Semantics(WINNER, 3)
+W2 = Semantics(WINNER, 2, scope=NOT_APPLICABLE)
+
+
+class Clock:
+    def __init__(self, t: float):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def sel(sid: str, price, role=None, status=OPEN) -> Selection:
+    return Selection(sid, sid, price, status, role)
+
+
+def winner3(mid: str, home, draw, away, sem: Semantics = W3, **kw) -> Market:
+    return Market(mid, "Výsledok zápasu", (sel(mid + "-1", home, "home"), sel(mid + "-x", draw, "draw"),
+                                           sel(mid + "-2", away, "away")), semantics=sem, **kw)
+
+
+def two(mid: str, sem: Semantics, a, b, **kw) -> Market:
+    ra, rb = sem.roles()
+    return Market(mid, mid, (sel(mid + "-a", a, ra), sel(mid + "-b", b, rb)), semantics=sem, **kw)
+
+
+def fix(fid: str, markets, at: float, home="Slovan Bratislava", away="Spartak Trnava", sport="soccer", **kw) -> Fixture:
+    base = dict(id=fid, name=f"{home} - {away}", sport_raw=sport, confirmed_at=at, max_age=60.0,
+                markets=tuple(markets), sport=sport, competition="Liga", home=home, away=away, start=at + 3600)
+    base.update(kw)
+    return Fixture(**base)
+
+
+def snap(fixtures, at: float, seq: int = 1, book="BookA", source="prematch", epoch="e1", health=OK, **kw) -> Batch:
+    return Batch(book, source, epoch, seq, SNAPSHOT, at, health, fixtures=tuple(fixtures), **kw)
+
+
+def delta(at: float, seq: int, after: int, fixtures=(), book="BookA", source="prematch", epoch="e1", health=OK,
+          **kw) -> Batch:
+    return Batch(book, source, epoch, seq, DELTA, at, health, after=after, fixtures=tuple(fixtures), **kw)
+
+
+class FakeAdapter(Adapter):
+    """Adaptér nad pamäťou testu: stav = slovník zápasov, dávky stavia skutočný BatchBuilder."""
+
+    def __init__(self, bookmaker: str, clock, source: str = "prematch", family: str | None = None):
+        self.info = BookmakerInfo(bookmaker.lower(), bookmaker, family or bookmaker, "https://example.invalid")
+        self.state: dict[str, Fixture] = {}
+        self.health, self.coverage = OK, None
+        self.builder = BatchBuilder(bookmaker, source, clock)
+        self.resyncs = self.refreshes = 0
+        self.lose_next = self.fail = False
+        self.fresh: dict[str, Fixture | None] = {}
+        self.boosted: list[str] = []
+
+    def put(self, *fixtures: Fixture) -> None:
+        self.state.update({f.id: f for f in fixtures})
+
+    def collect(self):
+        if self.fail:
+            raise RuntimeError("zdroj spadol")
+        b = self.builder.build([Item.of(f) for f in self.state.values()], self.health, self.coverage)
+        if self.lose_next:
+            self.lose_next = False
+            return []
+        return [b]
+
+    def resync(self, source: str) -> None:
+        self.resyncs += 1
+        self.builder.reset()
+
+    def refresh(self, fixture_id: str) -> bool:
+        self.refreshes += 1
+        if fixture_id not in self.fresh:
+            return False
+        fx = self.fresh[fixture_id]
+        if fx is None:
+            self.state.pop(fixture_id, None)
+        else:
+            self.state[fixture_id] = fx
+        return True
+
+    def boost(self, fixture_ids) -> None:
+        self.boosted += list(fixture_ids)
+
+
+def scan(now: float, *adapters: FakeAdapter, live: bool = False, store: OddsStore | None = None):
+    """Celá cesta ako v scanneri: adaptér -> store -> bridge -> matcher -> arbitráž."""
+    store = store or OddsStore(clock=lambda: now)
+    sources, reports = [], {}
+    for a in adapters:
+        r = runtime.Runner(a, store)
+        sources.append(runtime.IngestProvider(r, live, clock=lambda: now).fetch())
+        reports[a.info.bookmaker] = r.reports[live]
+    return find_surebets(merge_sources(sources), min_profit=0.5), sources, reports
+
+
+# ---------------------------------------------------------------------------------------------- kontrakt
+def test_contract_validation() -> None:
+    assert market_problems(winner3("m", 2.1, 3.4, 3.6)) == []
+    # roly musia patriť významu trhu a byť jedinečné; podmnožina je v poriadku (výber zmizol z ponuky)
+    assert market_problems(Market("m", "x", (sel("a", 2.0, "home"),), semantics=W3)) == []
+    assert market_problems(Market("m", "x", (sel("a", 2.0, "over"),), semantics=W3))
+    assert market_problems(Market("m", "x", (sel("a", 2.0, "home"), sel("b", 2.0, "home")), semantics=W3))
+    assert market_problems(Market("m", "x", (sel("a", 2.0, "home"),)))                 # rola bez významu
+    assert market_problems(Market("m", "x", (sel("a", 2.0), sel("a", 3.0))))           # duplicitné ID výberu
+    assert market_problems(Market("m", "x", (sel("a", 1.0),)))                         # cena 1.0 nie je kurz
+    assert market_problems(Market("m", "x", (sel("a", float("nan")),)))
+    assert market_problems(Market("m", "x", (sel("a", None),))) == []                  # bez ceny = neponúkané
+    assert market_problems(Market("m", "x", (sel("a", 2.0, status="open?"),)))
+    # význam: čiara len pri totals/handicape, neznáma rodina/rozsah/perióda sa odmietne
+    assert Semantics(TOTALS, 2, unit="goals", line=2.5).problems() == []
+    assert Semantics(TOTALS, 2, unit="goals").problems()
+    assert Semantics(WINNER, 3, line=1.5).problems()
+    assert Semantics(WINNER, 4).problems() and Semantics("winnerish", 2).problems()
+    assert Semantics(WINNER, 3, period="1. polčas").problems() and Semantics(WINNER, 3, scope="ot?").problems()
+    assert Semantics(WINNER, 3, period="half1").problems() == []
+    f = fix("f1", [winner3("m", 2.1, 3.4, 3.6), winner3("m", 2.0, 3.0, 4.0)], 1000.0)
+    assert fixture_problems(f) == [] and list(bad_markets(f)) == ["m"]
+    assert fixture_problems(replace(f, confirmed_at=0.0)) and fixture_problems(replace(f, max_age=0.0))
+    assert fixture_problems(replace(f, status="live"))
+    # obálka dávky
+    assert batch_problems(snap([f], 1000.0)) == []
+    assert batch_problems(snap([f], 1000.0, removed=("x",)))
+    assert batch_problems(delta(1000.0, 2, None)) and batch_problems(delta(1000.0, 2, 3))
+    assert batch_problems(delta(1000.0, 2, 2, [f]))            # heartbeat nesmie niesť zmeny
+    assert batch_problems(delta(1000.0, 2, 2)) == []
+    assert batch_problems(replace(snap([f], 1000.0), schema="surebet-odds/2"))
+
+
+def test_contract_json() -> None:
+    sem = Semantics(TOTALS, 2, scope=OVERTIME, unit="goals", line=5.5)
+    f = fix("f1", [winner3("m1", 2.1, 3.4, 3.6, type_id="t1", confirmed_at=990.0, max_age=30.0),
+                   two("m2", sem, 1.9, 1.9, status=SUSPENDED),
+                   Market("m3", "Presný výsledok", (sel("a", 7.5), sel("b", None, status=SUSPENDED)),
+                          type_id="t9", note="neoverený typ", extra={"group": "cs"})],
+            1000.0, sport="icehockey", live=True, score="1-0", clock="2. tretina", url="https://x/y",
+            declared_markets=40, complete=False, competition_id="c1", extra={"sr": "sr:1"})
+    b = delta(1001.0, 5, 4, [f], removed=("gone",), confirmed=(("f2", 1000.5),),
+              coverage=Coverage({"fixtures": 10}, {"fixtures": 2}, False, ("FORTUNA_SPORTS=icehockey",)))
+    wire_form = json.loads(json.dumps(to_json(b)))
+    assert from_json(wire_form) == b
+    # dopredná kompatibilita: neznáme polia novšej minor verzie sa ignorujú, iný major sa nečíta
+    wire_form["future"] = 1
+    wire_form["fixtures"][0]["future"] = {"x": 1}
+    wire_form["fixtures"][0]["markets"][0]["selections"][0]["future"] = 1
+    assert from_json(wire_form) == b
+    assert compatible(SCHEMA) and not compatible("surebet-odds/2") and not compatible("other/1")
+    assert batch_problems(from_json({**wire_form, "kind": "patch"}))      # obsah obálky posudzuje store
+    for bad in ({**wire_form, "schema": "surebet-odds/2"}, {k: v for k, v in wire_form.items() if k != "seq"},
+                [], {**wire_form, "fixtures": {}}):
+        try:
+            from_json(bad)
+        except ContractError:
+            continue
+        raise AssertionError(f"neplatná dávka prešla: {str(bad)[:80]}")
+
+
+def test_semantics_keys() -> None:
+    goals = dict(unit="goals", line=5.5)
+    cases = [
+        ("soccer", W3, "h2h"), ("soccer", Semantics(WINNER, 3, period="half1"), "1h_h2h"),
+        ("soccer", Semantics(DOUBLE_CHANCE, 3), "dc"), ("soccer", Semantics(DRAW_NO_BET, 2), "dnb"),
+        ("soccer", Semantics(BTTS, 2), "btts"),
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=2.5), "totals_2.5"),
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=1.5, side="home"), "home_totals_1.5"),
+        ("soccer", Semantics(TOTALS, 2, period="half1", unit="goals", line=0.5), "1h_totals_0.5"),
+        ("soccer", Semantics(HANDICAP, 2, unit="goals", line=-1.5), "ah_-1.5"),
+        ("icehockey", W3, "h2h_regtime"), ("icehockey", Semantics(WINNER, 2, scope=OVERTIME), "h2h"),
+        ("icehockey", Semantics(TOTALS, 2, scope=OVERTIME, **goals), "totals_5.5"),
+        ("icehockey", Semantics(TOTALS, 2, scope=REGULATION, **goals), "rt_totals_5.5"),
+        ("icehockey", Semantics(HANDICAP, 2, scope=REGULATION, unit="goals", line=1.5), "rt_ah_+1.5"),
+        ("basketball", W3, "h2h_regtime"), ("basketball", Semantics(WINNER, 2, scope=OVERTIME), "h2h"),
+        ("tennis", W2, "h2h"), ("tennis", Semantics(WINNER, 2, period="set1", scope=NOT_APPLICABLE), "set1_h2h"),
+        ("volleyball", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="sets", line=3.5), "sets_totals_3.5"),
+        ("volleyball", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="points", line=181.5), "pts_totals_181.5"),
+    ]
+    for sport, sem, key in cases:
+        assert sem.problems() == [], (sport, sem, sem.problems())
+        assert engine_market(sport, sem) == (key, None), (sport, sem, engine_market(sport, sem))
+    # čo scanner nepozná, to sa neuhaduje: vždy None + dôvod
+    for sport, sem in [
+        ("soccer", Semantics(WINNER, 2, scope=NOT_APPLICABLE)),                # „víťaz“ bez remízy pri futbale
+        ("soccer", Semantics(WINNER, 3, scope=OVERTIME)),                      # postup vrátane predĺženia
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=2.0)),              # celá čiara = push
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=2.25)),             # ázijská štvrťčiara
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=12.5)),             # mimo rozsahu scannera
+        ("soccer", Semantics(TOTALS, 2, period="half2", unit="goals", line=0.5)),
+        ("soccer", Semantics(TOTALS, 2, period="half1", unit="goals", line=0.5, side="away")),
+        ("icehockey", Semantics(TOTALS, 2, period="period1", unit="goals", line=1.5)),
+        ("icehockey", Semantics(TOTALS, 2, scope=OVERTIME, unit="goals", line=2.5, side="home")),
+        ("tennis", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="games", line=22.5)),
+        ("darts", W2), (None, W3),
+    ]:
+        key, why = engine_market(sport, sem)
+        assert key is None and why, (sport, sem, key)
+
+
+# ---------------------------------------------------------------------------------------------- store
+def test_store_continuity() -> None:
+    clock = Clock(1000.0)
+    store = OddsStore(clock)
+    f1, f2 = fix("f1", [winner3("m", 2.1, 3.4, 3.6)], 1000.0), fix("f2", [winner3("m", 1.5, 4.0, 6.0)], 1000.0)
+    view = lambda: store.sources("BookA")[0]                                                    # noqa: E731
+    # delta pred prvou snímkou nič neplatí
+    assert store.apply(delta(1000.0, 2, 1, [f1])).status == GAP and not view().usable
+    assert view().reasons == ("no_snapshot", "no_data") and view().fixtures == ()
+    assert store.apply(snap([f1, f2], 1000.0)).status == APPLIED and view().usable
+    assert {f.id for f in view().fixtures} == {"f1", "f2"}
+    # nadväzujúca delta: zmena, zrušenie, potvrdenie
+    f1b = replace(f1, markets=(winner3("m", 2.3, 3.3, 3.2),), confirmed_at=1005.0)
+    clock.t = 1005.0
+    assert store.apply(delta(1005.0, 2, 1, [f1b], removed=("f2",))).status == APPLIED
+    assert [f.markets[0].selections[0].price for f in view().fixtures] == [2.3]
+    assert store.apply(delta(1010.0, 3, 2, confirmed=(("f1", 1010.0), ("nikto", 1010.0)))).status == APPLIED
+    assert view().fixtures[0].confirmed_at == 1010.0 and view().counters["confirmed_unknown"] == 1
+    assert view().fixtures[0].markets is f1b.markets            # potvrdenie nemení obsah (ani identitu trhov)
+    # duplicita a staršia správa mimo poradia sa ignorujú bez poškodenia stavu
+    assert store.apply(delta(1005.0, 2, 1, [f1], removed=())).status == DUPLICATE
+    assert store.apply(delta(1010.0, 3, 2, [f1])).status == DUPLICATE
+    assert store.apply(snap([f2], 1000.0, seq=1)).status == DUPLICATE
+    assert view().fixtures[0].markets[0].selections[0].price == 2.3 and view().usable
+    # heartbeat (after == seq) drží zdroj nažive, stratený heartbeat nie je medzera
+    clock.t = 1030.0
+    assert store.apply(delta(1030.0, 3, 3)).status == APPLIED and view().usable
+    # stratená obsahová delta = medzera: zdroj je nepoužiteľný, ďalšie delty sa zahadzujú až do snímky
+    res = store.apply(delta(1031.0, 5, 4, [f2]))
+    assert res.status == GAP and res.resync and not view().usable and view().state == "gap"
+    assert "seq_gap" in view().reasons[0] and store.needs_snapshot("BookA", "prematch")
+    assert store.apply(delta(1032.0, 6, 5, [f2])).status == GAP and view().counters["dropped_in_gap"] == 2
+    assert store.apply(delta(1032.0, 5, 5)).status == GAP                 # ani heartbeat medzeru nezruší
+    assert {f.id for f in view().fixtures} == {"f1"}                      # neúplný stav sa nezmenil
+    # snímka spred straty (nižšie seq než už videná delta 6) kontinuitu neobnoví – opisuje starší stav
+    assert store.apply(snap([f1, f2], 1032.5, seq=4)).status == GAP and not view().usable
+    assert view().counters["stale_snapshots"] == 1 and {f.id for f in view().fixtures} == {"f1"}
+    assert store.apply(snap([f2], 1033.0, seq=7)).status == APPLIED and view().usable
+    assert {f.id for f in view().fixtures} == {"f2"}                      # snímka nahrádza celý stav zdroja
+    # nová epocha (reštart adaptéra) bez snímky je tiež medzera
+    assert store.apply(delta(1034.0, 2, 1, [f1], epoch="e2")).status == GAP
+    assert store.apply(snap([f1], 1034.0, seq=1, epoch="e2")).status == APPLIED and view().usable
+    # ticho dlhšie než ttl = zdroj prestane platiť sám, bez akejkoľvek správy
+    clock.t = 1034.0 + 31
+    assert not view().usable and view().reasons[0].startswith("silent")
+    # zdroj hlási vlastnú nepoužiteľnosť (napr. spadnutá session)
+    assert store.apply(delta(clock.t, 1, 1, epoch="e2", health=Health(False, "stale", ("ws_down",)))).status == APPLIED
+    assert not view().usable and view().reasons == ("ws_down",)
+
+
+def test_store_rejections() -> None:
+    store = OddsStore(Clock(1000.0))
+    good = winner3("m1", 2.1, 3.4, 3.6)
+    wrong_roles = Market("m2", "x", (sel("a", 1.9, "over"), sel("b", 1.9, "under")), semantics=W3)
+    f1 = fix("f1", [good, wrong_roles, Market("m3", "bez významu", (sel("a", 5.0),))], 1000.0)
+    assert store.apply(snap([f1, fix("f2", [good], 0.0)], 1000.0)).status == APPLIED
+    v = store.sources("BookA")[0]
+    # chybný trh vypadne sám (zápas s tisíckami trhov sa kvôli nemu nestratí), chybný zápas celý; oboje je vidno
+    assert [f.id for f in v.fixtures] == ["f1"] and [m.id for m in v.fixtures[0].markets] == ["m1", "m3"]
+    assert v.counters["rejected_markets"] == 1 and v.counters["rejected_fixtures"] == 1
+    assert {what for _, what, _ in v.rejects} == {"market f1/m2", "fixture 'f2'"}
+    # zápas, ktorý prestane byť platný, nesmie prežiť v starom stave
+    assert store.apply(delta(1001.0, 2, 1, [replace(f1, max_age=-1.0)])).status == APPLIED
+    assert store.sources("BookA")[0].fixtures == ()
+    # neplatná obálka = stratená dávka
+    res = store.apply(replace(delta(1002.0, 3, 2), schema="surebet-odds/9"))
+    assert res.status == REJECTED and res.resync and not store.sources("BookA")[0].usable
+    assert store.apply(Batch("", "s", "e", 1, SNAPSHOT, 1.0, OK)).status == REJECTED and len(store.sources()) == 1
+
+
+def test_batch_builder() -> None:
+    clock = Clock(1000.0)
+    bb = BatchBuilder("BookA", "live", clock)
+    store = OddsStore(clock)
+    f1, f2 = fix("f1", [winner3("m", 2.1, 3.4, 3.6)], 1000.0), fix("f2", [winner3("m", 1.5, 4.0, 6.0)], 1000.0)
+    b = bb.build([Item.of(f1), Item.of(f2)], OK)
+    assert b.kind == SNAPSHOT and b.seq == 1 and len(b.fixtures) == 2 and store.apply(b).status == APPLIED
+    # nič nové = heartbeat bez posunu seq; len novšie potvrdenie = `confirmed`, nie celý zápas
+    b = bb.build([Item.of(f1), Item.of(f2)], OK)
+    assert (b.kind, b.seq, b.after, b.fixtures, b.confirmed) == (DELTA, 1, 1, (), ())
+    b = bb.build([Item.of(replace(f1, confirmed_at=1010.0)), Item.of(f2)], OK)
+    assert (b.seq, b.after, b.fixtures, b.confirmed, b.removed) == (2, 1, (), (("f1", 1010.0),), ())
+    assert store.apply(b).status == APPLIED
+    # zmena obsahu = celý zápas; zmiznutie = removed; lenivý `make` sa pre nezmenené zápasy nevolá
+    made = []
+    lazy = Item("f2", Same((f2.markets,)), f2.confirmed_at, lambda: made.append(1) or f2)
+    f1c = replace(f1, markets=(winner3("m", 2.4, 3.4, 3.1),), confirmed_at=1010.0)
+    b = bb.build([Item.of(f1c), lazy], OK)
+    assert [f.id for f in b.fixtures] == ["f1", "f2"] and made == [1]        # token f2 sa zmenil (iný typ tokenu)
+    assert store.apply(b).status == APPLIED
+    b = bb.build([Item("f2", Same((f2.markets,)), f2.confirmed_at, lambda: made.append(1) or f2)], OK)
+    assert (b.fixtures, b.removed, made) == ((), ("f1",), [1]) and store.apply(b).status == APPLIED
+    assert [f.id for f in store.sources("BookA")[0].fixtures] == ["f2"]
+    # reset = ďalšia dávka je snímka so všetkým
+    bb.reset()
+    b = bb.build([Item.of(f2)], OK)
+    assert b.kind == SNAPSHOT and b.seq == 5 and [f.id for f in b.fixtures] == ["f2"]
+    assert Same((f1,), 1) == Same((f1,), 1) and Same((f1,), 1) != Same((replace(f1),), 1) != Same((f1,), 2)
+
+
+# ---------------------------------------------------------------------------------------------- bridge
+def test_bridge_rejections() -> None:
+    now = 1000.0
+    store = OddsStore(Clock(now))
+    hockey_totals = Semantics(TOTALS, 2, scope=OVERTIME, unit="goals", line=5.5)
+    full = fix("ok", [
+        winner3("w", 2.1, 3.4, 3.6),
+        Market("cs", "Presný výsledok", (sel("a", 7.5), sel("b", 9.0)), type_id="t-cs", note="neoverený typ"),
+        two("ah", Semantics(HANDICAP, 2, unit="goals", line=-1.0), 1.9, 1.9),                  # celá čiara
+        two("t1", Semantics(TOTALS, 2, unit="goals", line=2.5), 1.9, 1.9),
+        two("t2", Semantics(TOTALS, 2, unit="goals", line=2.5), 1.8, 2.0),                     # ten istý význam 2×
+        two("bt", Semantics(BTTS, 2), 1.8, 2.0, status=SUSPENDED),
+        two("dn", Semantics(DRAW_NO_BET, 2), 1.8, 2.0, confirmed_at=900.0, max_age=30.0),      # vlastná čerstvosť
+        Market("dc", "Dvojitá šanca", (sel("a", None, "1X"), sel("b", 1.4, "X2", SUSPENDED)),
+               semantics=Semantics(DOUBLE_CHANCE, 3)),
+        two("fu", Semantics(TOTALS, 2, unit="goals", line=1.5), 1.9, 1.9, confirmed_at=now + 60),
+    ], now, url="https://book/ok")
+    others = [
+        fix("closed", [winner3("w", 2.1, 3.4, 3.6)], now, status=CLOSED),
+        fix("nosport", [winner3("w", 2.1, 3.4, 3.6)], now, sport=None, sport_raw="Šípky"),
+        fix("noteam", [winner3("w", 2.1, 3.4, 3.6)], now, away=None),
+        fix("nostart", [winner3("w", 2.1, 3.4, 3.6)], now, start=None),
+        fix("started", [winner3("w", 2.1, 3.4, 3.6)], now, start=now - 1),
+        fix("old", [winner3("w", 2.1, 3.4, 3.6)], now - 61),
+        fix("hockey", [two("t", hockey_totals, 1.9, 1.9)], now, sport="icehockey"),
+        fix("livefx", [winner3("w", 2.1, 3.4, 3.6)], now, live=True, start=now - 600),
+    ]
+    assert store.apply(snap([full, *others], now)).status == APPLIED
+    events, rep = bridge.export(store, "BookA", False, now)
+    assert sorted(e.id for e in events) == ["BookA:hockey", "BookA:ok"]
+    ev = next(e for e in events if e.id == "BookA:ok")
+    assert set(ev.markets) == {"h2h"} and set(ev.markets["h2h"]) == {"home", "draw", "away"}
+    q = ev.markets["h2h"]["home"][0]
+    assert (q.bookmaker, q.price, q.link, q.updated, q.ref, q.expires, q.trace) == \
+        ("BookA", 2.1, "https://book/ok", now, "ok", now + 30.0, "prematch|w|w-1")     # strop = lehota zdroja (ttl 30)
+    # nič nezmizne potichu: každý vyradený zápas aj trh má dôvod
+    assert rep.fixtures == 8 and rep.events == 2
+    assert dict(rep.fixture_rejections) == {"fixture_closed": 1, "sport_unmapped": 1, "no_participants": 1,
+                                            "no_start": 1, "started": 1, "no_engine_markets": 1}
+    assert dict(rep.unmapped_sports) == {"Šípky": 1}
+    assert dict(rep.market_rejections) == {"unclassified": 1, "engine_unsupported": 1, "duplicate_key": 2,
+                                           "market_suspended": 1, "stale": 2, "no_offered_selection": 1,
+                                           "clock_ahead": 1}
+    assert dict(rep.unclassified) == {"t-cs | Presný výsledok | neoverený typ": 1}
+    assert len(rep.unsupported) == 1 and "push" in next(iter(rep.unsupported))
+    assert rep.markets == sum(len(f.markets) for f in (full, *others[:-1]))
+    # LIVE a PREMATCH sú oddelené exporty; filter športov sa vykazuje a zber neobmedzuje
+    live, lrep = bridge.export(store, "BookA", True, now)
+    assert [e.id for e in live] == ["BookA:livefx"] and live[0].live and lrep.fixtures == 1
+    only, frep = bridge.export(store, "BookA", False, now, frozenset({"icehockey"}))
+    assert [e.id for e in only] == ["BookA:hockey"] and frep.fixture_rejections["sport_filtered"] == 6
+    assert frep.fixture_rejections["sport_unmapped"] == 1          # neznámy šport ostáva viditeľný aj pri filtri
+    # ladenie jedného zápasu
+    why = bridge.explain(store, "BookA", "ok", now)
+    assert {m["id"]: m["rejection"] for m in why["markets"]}["cs"] == "unclassified"
+    assert bridge.explain(store, "BookA", "missing", now) is None
+    assert bridge.one(store, "BookA", "ok", False, now).id == "BookA:ok"
+    assert bridge.one(store, "BookA", "livefx", False, now) is None    # prematch dotaz na už LIVE zápas
+
+
+def test_bridge_sources() -> None:
+    clock = Clock(1000.0)
+    store = OddsStore(clock)
+    pre = fix("f1", [winner3("w", 2.1, 3.4, 3.6)], 1000.0)
+    liv = fix("f1", [winner3("w", 1.4, 4.4, 7.0)], 999.0, live=True, start=900.0)
+    store.apply(snap([pre, fix("f2", [winner3("w", 2.0, 3.0, 4.0)], 1000.0)], 1000.0))
+    store.apply(snap([liv], 1000.0, source="live"))
+    # zápas, ktorý už beží, nesmie ďalej platiť ako PREMATCH, hoci ho prematch zdroj ešte drží
+    events, rep = bridge.export(store, "BookA", False, 1000.0)
+    assert [e.id for e in events] == ["BookA:f2"] and rep.fixture_rejections["shadowed"] == 1
+    events, _ = bridge.export(store, "BookA", True, 1000.0)
+    assert [(e.id, e.markets["h2h"]["home"][0].price, e.markets["h2h"]["home"][0].trace) for e in events] == \
+        [("BookA:f1", 1.4, "live|w|w-1")]
+    # nepoužiteľný zdroj nedodá nič a je to vidno; druhý zdroj funguje ďalej
+    store.apply(delta(1001.0, 3, 2, source="live"))
+    events, rep = bridge.export(store, "BookA", True, 1001.0)
+    assert events == [] and rep.fixture_rejections["source_unusable"] == 1
+    assert [s["usable"] for s in rep.sources] == [True, False]
+    # prechod do LIVE je nevratný: výpadok LIVE zdroja neoživí prematch kurzy toho istého zápasu
+    events, rep = bridge.export(store, "BookA", False, 1001.0)
+    assert [e.id for e in events] == ["BookA:f2"] and rep.fixture_rejections["live_elsewhere"] == 1
+    assert bridge.one(store, "BookA", "f1", False, 1001.0) is None
+
+
+# ---------------------------------------------------------------------------------------------- arbitráž
+def test_arbitrage_valid() -> None:
+    now = time.time()
+    a, b = FakeAdapter("BookA", lambda: now), FakeAdapter("BookB", lambda: now)
+    # futbal 1X2: najlepšie kurzy 2.70 (A) / 3.75 (B) / 3.20 (B); žiadna stávkovka sama nie je pod 100 %
+    a.put(fix("a1", [winner3("w", 2.70, 3.10, 2.75)], now))
+    b.put(fix("b1", [winner3("w", 2.35, 3.75, 3.20)], now, home="ŠK Slovan Bratislava", away="FC Spartak Trnava"))
+    # tenis, druhá stávkovka má hráčov v opačnom poradí: kurzy musia sedieť na hráča, nie na pozíciu
+    a.put(fix("a2", [two("w", W2, 2.10, 1.80)], now, home="Novak Djokovic", away="Carlos Alcaraz", sport="tennis"))
+    b.put(fix("b2", [two("w", W2, 2.05, 1.85)], now, home="Carlos Alcaraz", away="Novak Djokovic", sport="tennis"))
+    # hokej: totals vrátane predĺženia na oboch stranách, rovnaká čiara
+    ot = Semantics(TOTALS, 2, scope=OVERTIME, unit="goals", line=5.5)
+    a.put(fix("a3", [two("t", ot, 2.15, 1.75)], now, home="HC Košice", away="HK Poprad", sport="icehockey"))
+    b.put(fix("b3", [two("t", ot, 1.70, 2.20)], now, home="HC Košice", away="HK Poprad", sport="icehockey"))
+    found, sources, reports = scan(now, a, b)
+    got = {(s.event.sport, s.market): {l.outcome: (l.bookmaker, l.price) for l in s.legs} for s in found}
+    assert got == {
+        ("soccer", "h2h"): {"home": ("BookA", 2.70), "draw": ("BookB", 3.75), "away": ("BookB", 3.20)},
+        ("tennis", "h2h"): {"home": ("BookA", 2.10), "away": ("BookB", 2.05)},
+        ("icehockey", "totals_5.5"): {"over": ("BookA", 2.15), "under": ("BookB", 2.20)},
+    }, got
+    tennis = next(s for s in found if s.event.sport == "tennis")
+    assert tennis.event.home == "Novak Djokovic" and all(l.updated == now for l in tennis.legs)
+    assert all(r.events == 3 and not r.market_rejections for r in reports.values())
+
+
+def test_arbitrage_false_positives() -> None:
+    """Každý prípad by pri porovnaní „podobných názvov“ dal zisk; správne nesmie dať nič."""
+    now = time.time()
+    hockey = dict(home="HC Košice", away="HK Poprad", sport="icehockey")
+    goals = dict(unit="goals", line=5.5)
+    cases = {
+        # hokej: víťaz v riadnom čase (s remízou) proti víťazovi vrátane predĺženia
+        "regulation_vs_overtime_winner": (
+            fix("a", [winner3("w", 2.60, 4.20, 2.60)], now, **hockey),
+            fix("b", [two("w", Semantics(WINNER, 2, scope=OVERTIME), 2.10, 2.10)], now, **hockey)),
+        # hokej: góly v riadnom čase proti gólom vrátane predĺženia, rovnaká čiara
+        "regulation_vs_overtime_totals": (
+            fix("a", [two("t", Semantics(TOTALS, 2, scope=REGULATION, **goals), 2.30, 1.60)], now, **hockey),
+            fix("b", [two("t", Semantics(TOTALS, 2, scope=OVERTIME, **goals), 1.60, 2.30)], now, **hockey)),
+        # rôzne čiary totals
+        "different_total_lines": (
+            fix("a", [two("t", Semantics(TOTALS, 2, unit="goals", line=2.5), 2.30, 1.60)], now),
+            fix("b", [two("t", Semantics(TOTALS, 2, unit="goals", line=3.5), 3.50, 2.30)], now)),
+        # handicap domácich -1.5 proti +1.5 (opačné znamienko)
+        "handicap_sign": (
+            fix("a", [two("h", Semantics(HANDICAP, 2, unit="goals", line=-1.5), 2.40, 1.50)], now),
+            fix("b", [two("h", Semantics(HANDICAP, 2, unit="goals", line=1.5), 1.20, 2.40)], now)),
+        # 1. polčas proti celému zápasu
+        "half_vs_match": (
+            fix("a", [winner3("w", 3.60, 2.40, 4.20, Semantics(WINNER, 3, period="half1"))], now),
+            fix("b", [winner3("w", 2.05, 3.90, 3.80)], now)),
+        # futbal: dvojcestný „víťaz/postup“ proti 1X2
+        "two_way_vs_three_way": (
+            fix("a", [two("w", Semantics(WINNER, 2, scope=OVERTIME), 2.20, 2.20)], now),
+            fix("b", [winner3("w", 2.90, 3.90, 2.90)], now)),
+        # basketbal: víťaz vrátane predĺženia proti 1X2 v riadnom čase
+        "basketball_ot_vs_regulation": (
+            fix("a", [two("w", Semantics(WINNER, 2, scope=OVERTIME), 2.15, 1.80)], now, sport="basketball"),
+            fix("b", [winner3("w", 1.90, 15.0, 2.30)], now, sport="basketball")),
+        # volejbal: počet setov proti počtu bodov
+        "sets_vs_points": (
+            fix("a", [two("t", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="sets", line=3.5), 2.4, 1.5)], now,
+                sport="volleyball"),
+            fix("b", [two("t", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="points", line=181.5), 1.5, 2.4)],
+                now, sport="volleyball")),
+        # pozastavený výber, ktorý by uzavrel príležitosť
+        "suspended_selection": (
+            fix("a", [winner3("w", 2.70, 3.10, 2.75)], now),
+            fix("b", [Market("w", "1X2", (sel("1", 2.5, "home"), sel("x", 3.9, "draw", SUSPENDED),
+                                          sel("2", 3.4, "away", SUSPENDED)), semantics=W3)], now)),
+        # pozastavený celý trh
+        "suspended_market": (
+            fix("a", [winner3("w", 2.70, 3.10, 2.75)], now),
+            fix("b", [winner3("w", 2.35, 3.75, 3.20, status=SUSPENDED)], now)),
+        # stiahnutý kurz (bez ceny) pri otvorenom výbere
+        "withdrawn_price": (
+            fix("a", [two("w", W2, 2.10, 1.80)], now, sport="tennis"),
+            fix("b", [Market("w", "w", (sel("1", 1.85, "home"), sel("2", None, "away")), semantics=W2)], now,
+                sport="tennis")),
+        # starý kurz: potvrdenie staršie než povolený vek
+        "stale_confirmation": (
+            fix("a", [winner3("w", 2.70, 3.10, 2.75)], now),
+            fix("b", [winner3("w", 2.35, 3.75, 3.20)], now - 61)),
+        # LIVE zápas proti PREMATCH ponuke toho istého zápasu
+        "live_vs_prematch": (
+            fix("a", [winner3("w", 2.70, 3.10, 2.75)], now),
+            fix("b", [winner3("w", 2.35, 3.75, 3.20)], now, live=True, start=now - 600)),
+        # iný šport s rovnakými názvami tímov
+        "different_sport": (
+            fix("a", [two("w", W2, 2.10, 1.80)], now, sport="tabletennis"),
+            fix("b", [two("w", W2, 1.85, 2.05)], now, sport="tennis")),
+        # iný zápas tých istých tímov (o deň neskôr)
+        "different_day": (
+            fix("a", [winner3("w", 2.70, 3.10, 2.75)], now),
+            fix("b", [winner3("w", 2.35, 3.75, 3.20)], now, start=now + 3600 + 86400)),
+        # trh bez overeného významu, hoci sa volá rovnako
+        "unclassified_same_name": (
+            fix("a", [winner3("w", 2.70, 3.10, 2.75)], now),
+            fix("b", [Market("w", "Výsledok zápasu", (sel("1", 2.5), sel("x", 3.9), sel("2", 3.4)))], now)),
+        # adaptér tvrdí význam, ktorému roly výberov nezodpovedajú (store taký trh odmietne)
+        "wrong_roles": (
+            fix("a", [winner3("w", 2.70, 3.10, 2.75)], now),
+            fix("b", [Market("w", "x", (sel("1", 2.5, "home"), sel("x", 3.9, "over"), sel("2", 3.4, "away")),
+                             semantics=W3)], now)),
+    }
+    for name, (fa, fb) in cases.items():
+        for live in (False, True):
+            a, b = FakeAdapter("BookA", lambda: now), FakeAdapter("BookB", lambda: now)
+            a.put(fa)
+            b.put(fb)
+            found, _, reports = scan(now, a, b, live=live)
+            assert found == [], (name, live, [(s.market, s.profit_pct) for s in found])
+            assert all(s["usable"] for r in reports.values() for s in r.sources), name      # nie „nič, lebo zdroj spadol“
+    # kontrola testu samotného: bez chyby v dátach tie isté ceny príležitosť dajú
+    a, b = FakeAdapter("BookA", lambda: now), FakeAdapter("BookB", lambda: now)
+    a.put(fix("a", [winner3("w", 2.70, 3.10, 2.75)], now))
+    b.put(fix("b", [winner3("w", 2.35, 3.75, 3.20)], now))
+    assert len(scan(now, a, b)[0]) == 1
+    # tá istá stávkovka pod dvoma identitami (rodina) sa proti sebe nestavia
+    a, b = FakeAdapter("TipsportSK", lambda: now), FakeAdapter("TipsportCZ", lambda: now)
+    a.put(fix("a", [winner3("w", 2.70, 3.10, 2.75)], now))
+    b.put(fix("b", [winner3("w", 2.35, 3.75, 3.20)], now))
+    assert scan(now, a, b)[0] == []
+
+
+def test_arbitrage_stale_and_lost() -> None:
+    now = time.time()
+    clock = Clock(now)
+    store = OddsStore(clock)
+    a, b = FakeAdapter("BookA", clock), FakeAdapter("BookB", clock)
+    a.put(fix("a", [winner3("w", 2.70, 3.10, 2.75)], now))
+    b.put(fix("b", [winner3("w", 2.35, 3.75, 3.20)], now))
+    ra, rb = runtime.Runner(a, store), runtime.Runner(b, store)
+    pa, pb = runtime.IngestProvider(ra, False, clock=clock), runtime.IngestProvider(rb, False, clock=clock)
+    cached = [pa.fetch(), pb.fetch()]
+    assert len(find_surebets(merge_sources(cached), min_profit=0.5)) == 1
+    # zoznam udalostí prežíva v cache scannera: po vypršaní platnosti kurzu ho arbitráž sama zahodí,
+    # aj keď je vekový filter scannera vypnutý (max_age_sec=None)
+    for src in cached:
+        for ev in src:
+            for outs in ev.markets.values():
+                for quotes in outs.values():
+                    quotes[:] = [replace(q, expires=now - 1) for q in quotes]
+    assert find_surebets(merge_sources(cached), min_profit=0.5) == []
+    # stratená delta: zmena kurzu B nedorazí -> zdroj B je nepoužiteľný (nie „stále starý kurz“),
+    # runner si vyžiada snímku a ďalší zber stav opraví
+    b.put(fix("b", [winner3("w", 2.35, 3.2, 3.0)], now))
+    b.lose_next = True
+    assert pb.fetch() and b.resyncs == 0                     # strata sa ešte nedá zistiť, platí posledný stav
+    b.put(fix("b", [winner3("w", 2.35, 3.2, 2.9)], now))
+    got = pb.fetch()                                         # nenadväzujúca delta -> medzera -> hneď snímka
+    assert b.resyncs == 1 and store.sources("BookB")[0].counters["gaps"] == 1
+    assert store.sources("BookB")[0].usable and got[0].markets["h2h"]["away"][0].price == 2.9
+    assert find_surebets(merge_sources([pa.fetch(), pb.fetch()]), min_profit=0.5) == []
+    # kým snímka nepríde, zdroj nedodá nič (a nie stav spred straty)
+    b.put(fix("b", [winner3("w", 2.35, 3.2, 2.8)], now))
+    b.lose_next = True
+    pb.fetch()
+    b.put(fix("b", [winner3("w", 2.35, 3.2, 2.7)], now))
+    held, b.resync = b.resync, lambda source: None           # adaptér snímku nedodá
+    assert pb.fetch() == [] and rb.reports[False].fixture_rejections["source_unusable"] == 1
+    b.resync = held
+    assert pb.fetch()[0].markets["h2h"]["away"][0].price == 2.7
+    # collect() padá: chyba sa počíta a po ttl zdroj stíchne
+    b.fail = True
+    assert len(pb.fetch()) == 1 and rb.errors == 1
+    clock.t = now + 31
+    a.put(fix("a", [winner3("w", 2.70, 3.10, 2.75)], clock.t))
+    assert pb.fetch() == [] and "silent" in rb.reports[False].sources[0]["reasons"][0]
+    assert len(pa.fetch()) == 1
+
+
+def test_verify_refresh() -> None:
+    now = time.time()
+    clock = Clock(now)
+    store = OddsStore(clock)
+    a = FakeAdapter("BookA", clock)
+    a.put(fix("a", [winner3("w", 2.70, 3.10, 2.75)], now))
+    r = runtime.Runner(a, store)
+    r.pump()
+    assert r.refreshed("a") == (False, None) and a.refreshes == 1          # adaptér overenie nevie
+    a.fresh["a"] = fix("a", [winner3("w", 2.2, 3.6, 3.0)], now)
+    ok, ev = r.refreshed("a")
+    assert ok and ev.markets["h2h"]["home"][0].price == 2.2
+    a.fresh["a"] = None                                                         # zápas medzitým z ponuky zmizol
+    assert r.refreshed("a") == (True, None)
+
+
+# ---------------------------------------------------------------------------------------------- prenos
+class Loopback:
+    """Namiesto `requests`: volá wire.respond priamo (bez siete), vie simulovať výpadok."""
+
+    def __init__(self, store: OddsStore):
+        self.store, self.down, self.calls = store, False, []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        import requests
+        if self.down:
+            raise requests.ConnectionError("spojenie odmietnuté")
+        path = "/" + url.split("/", 3)[3]
+        self.calls.append((path, dict(params or {})))
+        status, data = wire.respond(self.store, path, {k: str(v) for k, v in (params or {}).items()})
+        body = json.loads(json.dumps(data))
+
+        class R:
+            def raise_for_status(self):
+                if status >= 400:
+                    raise requests.HTTPError(str(status))
+
+            def json(self):
+                return body
+        return R()
+
+
+def test_wire_remote() -> None:
+    clock = Clock(1000.0)
+    far = OddsStore(clock)                       # proces/stroj so zberom
+    near = OddsStore(clock)                      # scanner
+    a = FakeAdapter("BookA", clock)
+    a.coverage = Coverage({"fixtures": 2}, {}, True)
+    collector = runtime.Runner(a, far)
+    http = Loopback(far)
+    info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+    remote = runtime.Runner(wire.RemoteAdapter(info, "http://collector:8770", clock=clock, http=http), near)
+    f1, f2 = fix("f1", [winner3("w", 2.1, 3.4, 3.6)], 1000.0), fix("f2", [winner3("w", 1.5, 4.0, 6.0)], 1000.0)
+    a.put(f1, f2)
+    collector.pump()
+    remote.pump()
+    view = lambda: near.sources("BookA")[0]                                                     # noqa: E731
+    assert view().usable and {f.id for f in view().fixtures} == {"f1", "f2"} and view().coverage == a.coverage
+    assert view().counters == {"snapshots": 1}
+    # ďalej už len zmeny: jeden zmenený zápas, jedno zrušenie, jedno potvrdenie
+    a.state.pop("f2")
+    a.put(replace(f1, markets=(winner3("w", 2.4, 3.4, 3.1),)), fix("f3", [winner3("w", 3.0, 3.0, 3.0)], 1000.0))
+    collector.pump()
+    remote.pump()
+    assert {f.id for f in view().fixtures} == {"f1", "f3"} and view().counters == {"snapshots": 1, "deltas": 1}
+    a.put(replace(a.state["f3"], confirmed_at=1004.0))
+    clock.t = 1004.0
+    collector.pump()
+    http.calls.clear()
+    remote.pump()
+    assert {f.id: f.confirmed_at for f in view().fixtures}["f3"] == 1004.0
+    assert http.calls[1][1]["after"] and view().counters["deltas"] == 2
+    events, _ = bridge.export(near, "BookA", False, 1004.0)
+    assert {e.id: e.markets["h2h"]["home"][0].price for e in events} == {"BookA:f1": 2.4, "BookA:f3": 3.0}
+    # čitateľ dostane len ZVYŠOK lehoty zdroja: zberač mlčí od 1004 (ttl 30), stiahnutie v 1020 ho nepredĺži
+    clock.t = 1020.0
+    remote.pump()
+    assert view().usable and abs(view().deadline - 1034.0) < 1e-6
+    clock.t = 1035.0
+    assert not view().usable and not far.sources("BookA")[0].usable
+    # výpadok spojenia: žiadna dávka -> po ttl zdroj stíchne; po obnove pokračuje deltou bez duplicít
+    http.down = True
+    clock.t = 1040.0
+    remote.pump()
+    assert not view().usable and bridge.export(near, "BookA", False, clock.t)[0] == []
+    http.down = False
+    a.put(replace(a.state["f1"], confirmed_at=1040.0), replace(a.state["f3"], confirmed_at=1040.0))
+    collector.pump()
+    remote.pump()
+    assert view().usable and view().counters["snapshots"] == 1 and len(bridge.export(near, "BookA", False, clock.t)[0]) == 2
+    # nepoužiteľnosť zdroja u zberača sa prenesie (aj s dôvodom)
+    a.health = Health(False, "stale", ("ws_down",), 30.0)
+    collector.pump()
+    remote.pump()
+    assert not view().usable and view().reasons == ("ws_down",)
+    a.health = OK
+    # reštart zberača (nová epocha store) = čitateľ dostane snímku, nie nenadväzujúcu deltu
+    far2 = OddsStore(clock)
+    runtime.Runner(a, far2)
+    a.builder.reset()
+    a.state.pop("f3")
+    far2.apply(a.collect()[0])
+    http.store = far2
+    remote.pump()
+    assert view().usable and {f.id for f in view().fixtures} == {"f1"} and view().counters["snapshots"] == 2
+    assert view().counters.get("gaps", 0) == 0
+    # rozídené hodiny strojov: dáta sa nepoužijú
+    clock.t += 3600
+    far2.apply(a.collect()[0])
+    near_clock = Clock(clock.t - 60)
+    skewed = wire.RemoteAdapter(info, "http://collector:8770", clock=near_clock, http=http)
+    b = skewed.collect()[0]
+    assert not b.health.usable and b.health.state == "clock_skew"
+    # server: neznámy zdroj / zlá cesta / zlý kurzor
+    assert wire.respond(far2, "/odds/v1/changes", {"bookmaker": "X", "source": "y"})[0] == 404
+    assert wire.respond(far2, "/odds/v1/nope", {})[0] == 404
+    assert wire.respond(far2, "/odds/v1/changes", {"bookmaker": "BookA", "source": "prematch", "after": "x"})[0] == 400
+    assert wire.respond(far2, "/odds/v1/sources", {}) == (200, [{"bookmaker": "BookA", "source": "prematch"}])
+
+
+def test_wire_http() -> None:
+    """Skutočný HTTP server na localhoste (náhodný port) vrátane tokenu."""
+    import requests
+    now = time.time()
+    far = OddsStore()
+    far.apply(snap([fix("f1", [winner3("w", 2.1, 3.4, 3.6)], now)], now))
+    server = wire.serve(far, port=0, token="s3cret")
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        assert requests.get(url + "/odds/v1/sources", timeout=5).status_code == 403
+        info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+        near = OddsStore()
+        runtime.Runner(wire.RemoteAdapter(info, url, token="s3cret"), near).pump()
+        assert [f.id for f in near.sources("BookA")[0].fixtures] == ["f1"] and near.sources("BookA")[0].usable
+        bad = OddsStore()
+        runtime.Runner(wire.RemoteAdapter(info, url, token="wrong"), bad).pump()
+        assert bad.sources("BookA") == []
+    finally:
+        server.shutdown()
+        server.server_close()
+    try:
+        wire.serve(far, host="0.0.0.0", port=0)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("export mimo localhost bez tokenu musí byť odmietnutý")
+
+
+# ---------------------------------------------------------------------------------------------- pokrytie
+def test_coverage_report() -> None:
+    now = 1000.0
+    clock = Clock(now)
+    store = OddsStore(clock)
+    a = FakeAdapter("BookA", clock)
+    a.put(fix("f1", [winner3("w", 2.1, 3.4, 3.6), Market("cs", "Presný výsledok", (sel("a", 7.5),))], now,
+              declared_markets=40, complete=False),
+          fix("f2", [winner3("w", 2.1, 3.4, 3.6)], now - 100, sport="icehockey", competition="Extraliga"))
+    r = runtime.Runner(a, store)
+    r.pump()
+    m = coverage.measure(store.sources("BookA")[0], now)
+    assert m["collected"] == {"sports": 2, "competitions": 2, "fixtures": 2, "live": 0, "markets": 3,
+                              "selections": 7, "offered": 7}, m["collected"]
+    assert m["classified_markets"] == 2 and m["partial_fixtures"] == 1 and m["expired"] == 1
+    assert m["market_shortfall"] == [{"fixture": "f1", "declared": 40, "collected": 2}]
+    text = " | ".join(m["problems"])
+    # bez deklarovaného rozsahu sa úplnosť nedá tvrdiť – a je to napísané
+    assert "úplnosť sa nedá overiť" in text and "spolu chýba 38" in text and "čiastočný" in text
+    a.coverage = Coverage({"sports": 3, "competitions": 2, "fixtures": 5, "markets": 90}, {"fixtures": 3}, False,
+                          ("FORTUNA_SPORTS=soccer,icehockey",))
+    r.pump()
+    m = coverage.measure(store.sources("BookA")[0], now)
+    text = " | ".join(m["problems"])
+    assert m["declared"]["fixtures"] == 5 and m["discovery_complete"] is False
+    assert "úplnosť sa nedá overiť" not in text and "FORTUNA_SPORTS" in text and "fixtures" in text
+    # úplný a čerstvý zber nemá čo vyčítať
+    a.state = {"f3": fix("f3", [winner3("w", 2.1, 3.4, 3.6)], now, declared_markets=1)}
+    a.coverage = Coverage({"sports": 1, "competitions": 1, "fixtures": 1, "markets": 1}, {}, True)
+    r.pump()
+    assert coverage.measure(store.sources("BookA")[0], now)["problems"] == []
+    # stavový súbor: atómový zápis, JSON čitateľný panelom
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "ingest_status.json"
+        old = dict(runtime._RUNNERS)
+        runtime._RUNNERS.clear()
+        runtime._RUNNERS["booka"] = r
+        try:
+            runtime.IngestProvider(r, False, clock=clock)
+            r.reports[False] = bridge.export(store, "BookA", False, now)[1]
+            runtime.write_status(now, path, force=True)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            assert runtime.find("BookA") is r and runtime.find("Nikto") is None
+        finally:
+            runtime._RUNNERS.clear()
+            runtime._RUNNERS.update(old)
+        assert data["bookmakers"]["booka"]["export"]["prematch"]["events"] == 1
+        assert data["bookmakers"]["booka"]["coverage"][0]["collected"]["fixtures"] == 1
+        assert not list(Path(tmp).glob("*.tmp"))
+
+
+def run() -> None:
+    status_file = runtime.STATUS_FILE
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime.STATUS_FILE = Path(tmp) / "ingest_status.json"      # testy nesmú písať do pracovného adresára
+        try:
+            tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
+            for t in tests:
+                t()
+        finally:
+            runtime.STATUS_FILE = status_file
+    print(f"ingestion.tests: OK – {len(tests)} scenárov offline")
+
+
+if __name__ == "__main__":
+    run()

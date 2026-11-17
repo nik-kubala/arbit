@@ -62,7 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .jsonpatch import apply_patch
+from ..ingestion.transport.jsonpatch import apply_patch
 from .source import RECORDED_DIR, RecordedTipsportSource
 PREMATCH_DIR = Path(__file__).resolve().parent / "fixtures" / "prematch"
 # Predzápasový odber športovej stránky /kurzy pre testy odberových dôkazov (join/none/leave).

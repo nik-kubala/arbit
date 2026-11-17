@@ -27,7 +27,7 @@ import math
 from typing import Any
 
 from .capacity import parse_uo_entries
-from .jsonpatch import PatchError, apply_patch
+from ..ingestion.transport.jsonpatch import PatchError, apply_patch
 from .prematch import PrematchFeed, _parse_offer
 from .stream import VersionedStream
 

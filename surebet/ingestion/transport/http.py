@@ -1,0 +1,337 @@
+"""Ohľaduplný HTTP klient pre verejné REST API stávkovky (pôvodne `surebet/fortuna/api.py`).
+
+Adaptér ho dedí alebo vytvorí s vlastnou základnou adresou, hlavičkami a menom (`name` je kľúč limitera
+a označenie v logu). Nerobí nič, čo by obchádzalo ochranu: žiadne cookies, tokeny ani falošné hlavičky.
+
+- jeden `requests.Session` na pruh s poolom keep-alive spojení (`pool_maxsize = max_in_flight`, gzip/deflate),
+- najviac `max_in_flight` súbežných požiadaviek (semafor) a centrálny odstup štartov cez providers.RateLimiter
+  (kľúč podľa pruhu: PRE-MATCH a LIVE majú vlastný pruh),
+- adaptívny odstup: pri 429/503/5xx/timeoute sa interval zdvojnásobí (najviac `max_interval`), po sérii úspechov
+  sa postupne vracia k `min_interval` – nikdy nie pod neho (nakonfigurovaný limit je strop rýchlosti),
+- výsledok vždy `Result`: úspech s dátami (aj prázdny zoznam) je iné než zlyhanie,
+- 429/503: rešpektuje Retry-After (sekundy aj HTTP dátum), inak exponenciálny backoff s jitterom,
+- 401/403: zastaví všetky požiadavky na `block_pause` sekúnd (žiadne obchádzanie ochrany),
+- pauza sa kontroluje aj po čakaní v limiteri (požiadavky čakajúce vo fronte po 429 už neodídu),
+- opakované 5xx/timeouty: krátka pauza s backoffom; jednotlivá požiadavka sa hneď neopakuje,
+- strop dekódovaného tela `max_bytes` (Result.error "too_large") a metriky: latencie p50/p95/p99, req/s,
+  MB/s (prenos aj telo), statusy, rozpracované požiadavky.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import random
+import threading
+import time
+from collections import Counter, deque
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable, Iterable
+
+import requests
+from requests.adapters import HTTPAdapter
+
+from ...providers import RateLimiter
+
+log = logging.getLogger(__name__)
+CHUNK = 64 * 1024
+RECOVER_AFTER = 20            # po koľkých úspechoch po sebe sa adaptívny interval zmenší
+RECOVER_FACTOR = 0.8          # ... a o koľko (postupný návrat, nie skok)
+BACKOFF_FLOOR = 0.1           # najmenší interval po spomalení, aj keď je min_interval 0
+METRIC_SAMPLES = 8192         # posledné požiadavky pre metriky (ohraničená pamäť)
+
+
+@dataclass(frozen=True)
+class Result:
+    ok: bool
+    status: int | None = None
+    data: Any = None
+    error: str | None = None        # not_found / rate_limited / blocked / paused / timeout / connection /
+    elapsed: float = 0.0            # server_error / http_<kód> / invalid_json / too_large
+    started_at: float = 0.0         # kedy sa požiadavka odoslala (pre poradie odpovedí)
+    finished_at: float = 0.0
+    bytes_wire: int = 0             # prenesené bajty (po kompresii), 0 = neznáme
+    bytes_body: int = 0             # dekódované telo
+
+    @property
+    def not_found(self) -> bool:
+        return self.status == 404
+
+
+def retry_after(value: str | None, now: float) -> float | None:
+    """Retry-After v sekundách alebo HTTP dátume -> počet sekúnd čakania."""
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        return max(0.0, parsedate_to_datetime(value).timestamp() - now)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def percentile(values: list[float], q: float) -> float | None:
+    """Percentil metódou najbližšieho poradia; `values` musia byť zoradené."""
+    if not values:
+        return None
+    k = max(0, min(len(values) - 1, int(round(q / 100 * len(values) + 0.5)) - 1))
+    return values[k]
+
+
+def percentiles(values: Iterable[float], qs: tuple[float, ...] = (50, 95, 99), digits: int = 1) -> dict:
+    data = sorted(values)
+    out = {}
+    for q in qs:
+        v = percentile(data, q)
+        out[f"p{q:g}"] = None if v is None else round(v, digits)
+    return out
+
+
+class PoliteHTTP:
+    def __init__(self, base: str, headers: dict[str, str], name: str, min_interval: float = 0.5,
+                 lane: str = "prematch", timeout: float = 15,
+                 block_pause: float = 900, session: requests.Session | None = None,
+                 clock: Callable[[], float] = time.time, rate_wait: Callable[[str, float], None] | None = None,
+                 max_in_flight: int = 4, max_bytes: int = 16 * 2**20, max_interval: float = 8.0,
+                 adaptive: bool = True):
+        self.base, self.name = base.rstrip("/"), name
+        self.min_interval, self.lane, self.timeout, self.block_pause = min_interval, lane, timeout, block_pause
+        self.max_in_flight = max(1, int(max_in_flight))
+        self.max_bytes, self.adaptive = max_bytes, adaptive
+        self.max_interval = max(max_interval, min_interval)
+        if session is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=2, pool_maxsize=self.max_in_flight, pool_block=True)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+        self.session = session
+        self.session.headers.update(headers)
+        self.clock = clock
+        self._rate_wait = rate_wait or RateLimiter.wait
+        self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(self.max_in_flight)
+        self.interval = min_interval         # aktuálny (adaptívny) odstup štartov
+        self.paused_until = 0.0
+        self.pause_reason: str | None = None
+        self._fails = 0                      # po sebe idúce zlyhania servera/siete
+        self._rate_hits = 0                  # po sebe idúce 429
+        self._ok_streak = 0
+        self.counts: Counter = Counter()     # (endpoint, výsledok) -> počet
+        self.total = 0
+        self.in_flight = 0
+        self.bytes_wire = 0
+        self.bytes_body = 0
+        self.last_ok_at = 0.0
+        self.last_error: str | None = None
+        self._since = clock()
+        # (finished_at, latencia s, wire, body, endpoint, výsledok, status)
+        self._samples: deque = deque(maxlen=METRIC_SAMPLES)
+
+    # ------------------------------------------------------------------ stav
+    def paused(self) -> bool:
+        return self.clock() < self.paused_until
+
+    def _pause(self, seconds: float, reason: str) -> None:
+        with self._lock:
+            until = self.clock() + seconds
+            if until > self.paused_until:
+                self.paused_until, self.pause_reason = until, reason
+                log.warning("%s %s: pauza %.0f s (%s)", self.name, self.lane, seconds, reason)
+
+    def _slow_down(self) -> None:
+        """Volať pod zámkom: dočasné zlyhanie servera -> väčší odstup štartov."""
+        self._ok_streak = 0
+        if self.adaptive:
+            self.interval = min(self.max_interval, max(self.interval * 2, self.min_interval, BACKOFF_FLOOR))
+
+    def metrics(self, window: float = 60.0) -> dict:
+        now = self.clock()
+        with self._lock:
+            samples = [s for s in self._samples if s[0] >= now - window]
+            in_flight, interval = self.in_flight, self.interval
+        span = max(1e-6, min(window, now - self._since))
+        lat = [s[1] * 1000 for s in samples]
+        by_ep: dict[str, list] = {}
+        status: Counter = Counter()
+        outcomes: Counter = Counter()
+        for s in samples:
+            by_ep.setdefault(s[4], []).append(s)
+            status[str(s[6]) if s[6] is not None else "none"] += 1
+            outcomes[s[5]] += 1
+        wire = sum(s[2] for s in samples)
+        body = sum(s[3] for s in samples)
+        return {
+            "window": window,
+            "requests": len(samples),
+            "requests_per_sec": round(len(samples) / span, 3),
+            "mb_per_sec_wire": round(wire / span / 2**20, 4),
+            "mb_per_sec_body": round(body / span / 2**20, 4),
+            "latency_ms": percentiles(lat),
+            "by_endpoint": {ep: {"count": len(v), **percentiles((x[1] * 1000 for x in v), (50, 95)),
+                                 "bytes_wire": sum(x[2] for x in v), "bytes_body": sum(x[3] for x in v)}
+                            for ep, v in sorted(by_ep.items())},
+            "status": dict(status),
+            "outcomes": dict(outcomes),
+            "in_flight": in_flight,
+            "max_in_flight": self.max_in_flight,
+            "interval": round(interval, 4),
+            "min_interval": self.min_interval,
+        }
+
+    def stats(self) -> dict:
+        by_endpoint: dict[str, dict[str, int]] = {}
+        with self._lock:
+            counts = list(self.counts.items())
+        for (endpoint, outcome), n in counts:
+            by_endpoint.setdefault(endpoint, {})[outcome] = n
+        return {"lane": self.lane, "requests": self.total, "by_endpoint": by_endpoint,
+                "paused_until": self.paused_until if self.paused() else None, "pause_reason": self.pause_reason,
+                "last_ok_at": self.last_ok_at or None, "last_error": self.last_error,
+                "consecutive_failures": self._fails, "bytes_wire": self.bytes_wire, "bytes_body": self.bytes_body,
+                "metrics": self.metrics()}
+
+    # ------------------------------------------------------------------ požiadavka
+    def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
+        now = self.clock()
+        if now < self.paused_until:
+            return self._paused(endpoint, now)
+        with self._slots:
+            self._rate_wait(f"{self.name}-{self.lane}", self.interval)
+            started = self.clock()
+            if started < self.paused_until:          # pauza začala, kým požiadavka čakala v limiteri
+                return self._paused(endpoint, started)
+            with self._lock:
+                self.total += 1
+                self.in_flight += 1
+            try:
+                return self._send(path, params, endpoint, started)
+            finally:
+                with self._lock:
+                    self.in_flight -= 1
+
+    def _paused(self, endpoint: str, now: float) -> Result:
+        with self._lock:
+            self.counts[(endpoint, "paused")] += 1
+        return Result(False, None, None, "paused", 0.0, now, now)
+
+    def _send(self, path: str, params: dict | list | None, endpoint: str, started: float) -> Result:
+        try:
+            r = self.session.get(self.base + path, params=params, timeout=self.timeout, stream=True)
+        except requests.Timeout:
+            return self._fail(endpoint, None, "timeout", started)
+        except requests.RequestException as e:
+            return self._fail(endpoint, None, "connection", started, type(e).__name__)
+        try:
+            return self._handle(r, endpoint, started)
+        finally:
+            close = getattr(r, "close", None)
+            if close is not None:
+                close()
+
+    def _handle(self, r, endpoint: str, started: float) -> Result:
+        status = r.status_code
+        if status == 200:
+            return self._ok(r, endpoint, started)
+        finished = self.clock()
+        if status == 404:
+            with self._lock:
+                self._fails = 0
+            self._record(endpoint, "not_found", started, finished, 0, 0, status)
+            return Result(False, status, None, "not_found", finished - started, started, finished)
+        if status in (401, 403):
+            self.last_error = f"blocked {status}"
+            self._record(endpoint, "blocked", started, finished, 0, 0, status)
+            self._pause(self.block_pause, f"HTTP {status} – zastavené, žiadne obchádzanie")
+            return Result(False, status, None, "blocked", finished - started, started, finished)
+        if status in (429, 503):
+            with self._lock:
+                self._rate_hits += 1
+                hits = self._rate_hits
+                self._slow_down()
+            wait = retry_after(r.headers.get("Retry-After"), finished)
+            if wait is None:
+                wait = min(900.0, 30.0 * 2 ** (hits - 1)) * random.uniform(1.0, 1.25)
+            self.last_error = f"HTTP {status}"
+            self._record(endpoint, "rate_limited", started, finished, 0, 0, status)
+            self._pause(max(wait, 1.0), f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
+            return Result(False, status, None, "rate_limited", finished - started, started, finished)
+        return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started)
+
+    def _ok(self, r, endpoint: str, started: float) -> Result:
+        wire = body_len = 0
+        if hasattr(r, "iter_content"):
+            try:
+                body, wire, body_len = self._read_body(r)
+            except requests.RequestException as e:
+                return self._fail(endpoint, 200, "connection", started, type(e).__name__)
+            if body is None:
+                finished = self.clock()
+                self.last_error = f"too_large > {self.max_bytes} B"
+                self._record(endpoint, "too_large", started, finished, wire, body_len, 200)
+                log.warning("%s %s %s: odpoveď väčšia než %d B – zahodená", self.name, self.lane, endpoint,
+                            self.max_bytes)
+                return Result(False, 200, None, "too_large", finished - started, started, finished, wire, body_len)
+            try:
+                data = json.loads(body)
+            except ValueError:
+                return self._fail(endpoint, 200, "invalid_json", started, wire=wire, body=body_len)
+        else:                                       # injektovaná testovacia session bez streamovania
+            try:
+                data = r.json()
+            except ValueError:
+                return self._fail(endpoint, 200, "invalid_json", started)
+        finished = self.clock()
+        with self._lock:
+            self._fails = self._rate_hits = 0
+            self._ok_streak += 1
+            if self.adaptive and self.interval > self.min_interval and self._ok_streak >= RECOVER_AFTER:
+                self.interval = max(self.min_interval, self.interval * RECOVER_FACTOR)
+                self._ok_streak = 0
+            self.last_ok_at = finished
+        self._record(endpoint, "ok", started, finished, wire, body_len, 200)
+        return Result(True, 200, data, None, finished - started, started, finished, wire, body_len)
+
+    def _read_body(self, r) -> tuple[bytes | None, int, int]:
+        """Streamované čítanie so stropom veľkosti -> (telo alebo None pri prekročení, prenos, telo)."""
+        chunks: list[bytes] = []
+        size = 0
+        for chunk in r.iter_content(CHUNK):
+            size += len(chunk)
+            if size > self.max_bytes:
+                return None, self._wire(r, size), size
+            chunks.append(chunk)
+        return b"".join(chunks), self._wire(r, size), size
+
+    @staticmethod
+    def _wire(r, fallback: int) -> int:
+        tell = getattr(getattr(r, "raw", None), "tell", None)
+        try:
+            return int(tell()) if tell is not None else fallback
+        except (TypeError, ValueError, OSError):
+            return fallback
+
+    def _record(self, endpoint: str, outcome: str, started: float, finished: float, wire: int, body: int,
+                status: int | None) -> None:
+        with self._lock:
+            self.counts[(endpoint, outcome)] += 1
+            self.bytes_wire += wire
+            self.bytes_body += body
+            self._samples.append((finished, max(0.0, finished - started), wire, body, endpoint, outcome, status))
+
+    def _fail(self, endpoint: str, status: int | None, error: str, started: float, detail: str = "",
+              wire: int = 0, body: int = 0) -> Result:
+        finished = self.clock()
+        with self._lock:
+            self._fails += 1
+            fails = self._fails
+            if error in ("timeout", "connection", "server_error"):
+                self._slow_down()
+        self.last_error = f"{error} {detail}".strip()
+        self._record(endpoint, error, started, finished, wire, body, status)
+        if fails in (1, 5) or fails % 50 == 0:
+            log.warning("%s %s %s: %s (%d. zlyhanie po sebe)", self.name, self.lane, endpoint, self.last_error,
+                        fails)
+        if fails >= 5:
+            self._pause(min(300.0, 5.0 * 2 ** (fails - 5)) * random.uniform(1.0, 1.3), f"{fails} zlyhaní po sebe")
+        return Result(False, status, None, error, finished - started, started, finished, wire, body)

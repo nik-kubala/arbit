@@ -6,21 +6,18 @@ z nich drží stav. Živý zdroj z Chrome rozšírenia je v receiver.py.
 from __future__ import annotations
 
 import json
-import re
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Protocol
 
+from ..ingestion.transport.socketio import parse_event
 from .feed import TipsportFeed
 from .models import (FeedMessage, FeedSnapshot, OddsChange, SnapshotBundle, SnapshotMessage, TransportEvent,
                      UpdateResult)
 
 # Očistený záznam z 5. 11. 2026; je v balíku, aby ho nasadila aj aktualizácia z panela (UPDATE_ALLOWED_TOP).
 RECORDED_DIR = Path(__file__).resolve().parent / "fixtures"
-
-# Engine.IO "4" (message) + Socket.IO "2" (EVENT): 42[/namespace,][ack id][json pole]
-_EVENT_FRAME = re.compile(r"42(?:/([^,]*),)?(\d*)(\[.*)\Z", re.S)
 
 
 class TipsportFeedSource(Protocol):
@@ -43,20 +40,12 @@ class TipsportFeedSource(Protocol):
 
 def parse_socketio_frame(frame: str, received_at: float | None = None) -> FeedMessage | None:
     """Textový WebSocket rámec -> FeedMessage; riadiace rámce (open, ping, pong, connect…) -> None."""
-    if frame.startswith(("45", "46")):
-        raise ValueError("binárne Socket.IO udalosti (prílohy) parser nepodporuje")
-    if not frame.startswith("42"):
+    parsed = parse_event(frame)
+    if parsed is None:
         return None
-    m = _EVENT_FRAME.match(frame)
-    if m is None:
-        raise ValueError(f"neznámy tvar Socket.IO udalosti: {frame[:60]!r}")
-    data = json.loads(m.group(3))
-    if not isinstance(data, list) or not data or not isinstance(data[0], str):
-        raise ValueError(f"Socket.IO udalosť nemá tvar [názov, …]: {frame[:60]!r}")
-    args = data[1:]
     # LE/LMEG majú v zázname vždy jeden argument; viac argumentov nezahadzujeme (feed ich odmietne)
-    payload = args[0] if len(args) == 1 else (list(args) or None)
-    return FeedMessage(data[0], payload, received_at, m.group(1))
+    payload = parsed.args[0] if len(parsed.args) == 1 else (list(parsed.args) or None)
+    return FeedMessage(parsed.event, payload, received_at, parsed.namespace)
 
 
 def _load_json(path: Path) -> Any:

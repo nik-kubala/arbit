@@ -1,0 +1,758 @@
+"""Testy adaptéra Tipsport SK – offline nad zaznamenanými odpoveďami vo `surebet/tipsport_feed/fixtures`.
+
+Spúšťa ich `python -m surebet.tests` (registry nájde tests.py aj tests_*.py) a samostatne
+`python -m surebet.bookmakers.tipsport.tests`. Štýl repozitára: obyčajné `assert`, žiadna sieť,
+žiadne tajné údaje, injektovaný čas.
+
+Vstupy prechádzajú tou istou cestou ako za behu: protokol 2 správy rozšírenia -> `FeedReceiver` (hub)
+-> `hub_source.HubSource` -> kontrakt -> `OddsStore` -> `bridge` -> arbitráž. Kde test potrebuje stav,
+ktorý sa zo záznamu nedá vyrobiť (zmazaný zápas, ticho receivera), použije `_Hub`, ktorý vracia rovnaké
+JSON tvary ako `FeedReceiver`.
+"""
+from __future__ import annotations
+
+import json
+import time
+
+from ... import config
+from ...ingestion import bridge, coverage as coverage_module, registry, testkit
+from ...ingestion.contract import SUSPENDED, Fixture
+from ...ingestion.store import OddsStore
+from ...providers.tipsport_sk_live import parse_snapshot
+from ...tipsport_feed.feed import TipsportFeed
+from ...tipsport_feed.hub import FeedReceiver
+from ...tipsport_feed.prematch import PrematchFeed
+from ...tipsport_feed.source import RECORDED_DIR, RecordedTipsportSource, replay
+from . import INFO, mapping
+from .adapter import TipsportAdapter, build
+from .hub_source import LIVE, PREMATCH, HubExport, HubSource
+
+CAPTURE_AT = 1793867710.64981      # čas prvého REST snapshotu (fixtures/snapshot_times.json)
+CAPTURE_END = 1793867744.024682    # čas poslednej zaznamenanej LE/LMEG udalosti
+SPAN = CAPTURE_END - CAPTURE_AT    # dĺžka záznamu; čerstvý beh ho posunie tak, aby skončil pred `now`
+PREMATCH_TAB_PATH = "/kurzy/zapas/hadzana-viborg-esbjerg/8424987"
+SPORTS = frozenset(mapping.SPORTS.values())
+OFFERS = tuple(sorted((RECORDED_DIR / "prematch" / "offers").glob("*.json")))
+
+
+class _Clock:
+    def __init__(self, now: float = CAPTURE_AT):
+        self.now = float(now)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def set(self, value: float) -> None:
+        self.now = float(value)
+
+
+class _Ext:
+    """Správy protokolu 2 tak, ako ich posiela rozšírenie; `seq` rastie v generácii karty."""
+
+    def __init__(self) -> None:
+        self.seq = 0
+
+    def msg(self, kind: str, at: float, **fields) -> dict:
+        self.seq += 1
+        return {"seq": self.seq, "type": kind, "at": at, **fields}
+
+    def batch(self, messages: list, *, tab: int = 7, generation: int = 1, path: str = "/live",
+              mode: str = "live", instance: str = "test") -> dict:
+        return {"protocol": 2, "client": {"instance": instance, "version": "test"},
+                "source": {"tab_id": tab, "generation": generation, "path": path, "mode": mode},
+                "messages": messages}
+
+
+class _Hub:
+    """Rozhranie `FeedReceiver` (snapshot_json/prematch_json/catalog_json) pre riadené stavy."""
+
+    def __init__(self, live: dict | None = None, prematch: dict | None = None, catalog: dict | None = None):
+        self.live = live or {"status": "DISCONNECTED", "usable": False, "reasons": ["nedodané dáta"],
+                             "confirmed_at": None, "matches": []}
+        self.prematch = prematch or {"status": "WAITING_SNAPSHOT", "usable": False,
+                                     "reasons": ["no prematch odds observed"], "matches": []}
+        self.catalog = catalog or {"captured_at": None, "nodes": [], "edges": []}
+
+    def snapshot_json(self) -> dict:
+        return self.live
+
+    def prematch_json(self, tab_id: int | None = None) -> dict:
+        return self.prematch
+
+    def catalog_json(self) -> dict:
+        return self.catalog
+
+
+def _body(name: str) -> dict:
+    return json.loads((RECORDED_DIR / name).read_text(encoding="utf-8"))
+
+
+def _frame(message) -> str:
+    return f"42/{message.namespace}," + json.dumps(
+        [message.event, {"version": message.payload.get("version"), "patch": message.payload.get("patch")}])
+
+
+def _feed_live(rx: FeedReceiver, ext: _Ext, clock: _Clock, base: float, *, skip=None) -> None:
+    """Pripojenie, REST snímky a zaznamenané LE/LMEG udalosti s časmi posunutými na `base`.
+
+    Celý záznam ide v jednej dávke protokolu 2 (rovnako ako keď rozšírenie doženie frontu): medzi
+    dávkami by `_expire` videl hodinový skok záznamu a kartu by označil za odpojenú.
+    """
+    source = RecordedTipsportSource(RECORDED_DIR)
+    bundle = source.snapshots()
+    first = bundle.entities_received_at
+
+    def at(value: float) -> float:
+        return base + (value - first)
+
+    opening = [ext.msg("attached", at(first), tab_id=7, path="/live"),
+               ext.msg("ws_open", at(first), socket="s1"),
+               ext.msg("ws_handshake", at(first), socket="s1", ping_interval=25000, ping_timeout=20000),
+               ext.msg("ws_ns", at(first), socket="s1", namespace="LEIsk"),
+               ext.msg("ws_ns", at(first), socket="s1", namespace="LMEGIsk")]
+    rest = [ext.msg("rest", at(bundle.entities_received_at), endpoint="entities", status=200, body=bundle.entities),
+            ext.msg("rest", at(bundle.odds_received_at), endpoint="odds", status=200, body=bundle.odds)]
+    if bundle.catalog is not None:
+        rest.append(ext.msg("rest", at(bundle.odds_received_at), endpoint="catalog", status=200,
+                            body=bundle.catalog))
+    events = []
+    for message in source.messages():
+        if skip is not None and skip(message):
+            continue
+        events.append(ext.msg("ws_event", at(message.received_at), socket="s1", frame=_frame(message)))
+    clock.set(at(CAPTURE_END))
+    rx.accept(ext.batch(opening + rest + events))
+    rx.wait_idle()
+
+
+def _feed_prematch(rx: FeedReceiver, ext: _Ext, clock: _Clock, *, offers: bool = True) -> None:
+    """Katalóg, detail vybraného zápasu, ponuky a TOP – cez ten istý protokol ako rozšírenie."""
+    bodies = [("sports", "prematch/sports_tree_snapshot.json", "/rest/offer/v6/sports?withLive=true"),
+              ("detail", "prematch/match_detail_8424987.json", "/rest/offer/v3/matches/8424987")]
+    if offers:
+        bodies += [("offer", f"prematch/offers/{path.name}", "/rest/offer/v2/offer?limit=75") for path in OFFERS]
+        bodies.append(("top", "prematch/top_matches_context.json", "/rest/offer/v1/matches/top"))
+    messages = [ext.msg("attached", clock(), tab_id=2, path=PREMATCH_TAB_PATH)]
+    for index, (endpoint, name, request) in enumerate(bodies):
+        messages.append(ext.msg("rest", clock() + 0.01 * index, endpoint=endpoint, status=200,
+                                request_path=request, started_at=clock(), body=_body(name)))
+    rx.accept(ext.batch(messages, tab=2, path=PREMATCH_TAB_PATH, mode="prematch"))
+    rx.wait_idle()
+
+
+def _live_receiver(clock: _Clock, *, skip=None, ext: _Ext | None = None) -> FeedReceiver:
+    rx = FeedReceiver(clock=clock)
+    rx.start()
+    _feed_live(rx, ext or _Ext(), clock, clock(), skip=skip)
+    return rx
+
+
+def _fresh(now: float) -> _Clock:
+    """Hodiny posunú záznam tak, aby posledný rámec prišiel sekundu pred `now` (nie do budúcnosti)."""
+    return _Clock(now - SPAN - 1.0)
+
+
+def _full_receiver(clock: _Clock) -> FeedReceiver:
+    rx = FeedReceiver(clock=clock)
+    rx.start()
+    ext = _Ext()
+    _feed_live(rx, ext, clock, clock())
+    _feed_prematch(rx, ext, clock)
+    return rx
+
+
+def _capture_receiver(clock: _Clock) -> FeedReceiver:
+    """Relácia 11:12–11:14 z `live_capture_2026-11-05.jsonl` – hotové správy protokolu 2."""
+    rx = FeedReceiver(clock=clock)
+    rx.start()
+    messages = [json.loads(line) for line in
+                (RECORDED_DIR / "live_capture_2026-11-05.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    clock.set(max(float(message.get("at") or 0) for message in messages))
+    rx.accept({"protocol": 2, "client": {"instance": "capture", "version": "0.1.0"},
+               "source": {"tab_id": 53244010, "generation": 1, "path": "/live", "mode": "live"},
+               "messages": messages})
+    rx.wait_idle()
+    return rx
+
+
+def recorded() -> list[tuple[str, list[Fixture]]]:
+    """[(názov záznamu, [Fixture])] pre každý záznam so zápasmi a trhmi – bez siete a hodín.
+
+    Každý riadok ide tou istou cestou ako za behu (protokol 2 -> hub -> `HubSource`); čas snímky je čas
+    záznamu, nie `time.time()`. Jeden riadok = jeden súbor záznamu, aby počty v COVERAGE.md patrili
+    konkrétnej odpovedi (predzápasové snímky sa v hube miešajú, pozri INTEGRATION.md).
+    """
+    rows: list[tuple[str, list[Fixture]]] = []
+    clock = _Clock(CAPTURE_AT)
+    rx = _live_receiver(clock)
+    try:
+        rows.append(("live/entities_snapshot + odds_snapshot + updates_tezt.jsonl",
+                     list(next(batch for batch in HubSource(rx, clock).collect()
+                               if batch.source == LIVE).fixtures)))
+    finally:
+        rx.stop()
+    clock = _Clock(CAPTURE_AT)
+    rx = _capture_receiver(clock)
+    try:
+        rows.append(("live/live_capture_2026-11-05.jsonl",
+                     list(next(batch for batch in HubSource(rx, clock).collect()
+                               if batch.source == LIVE).fixtures)))
+    finally:
+        rx.stop()
+    for name, endpoint in [("prematch/match_detail_8424987.json", "detail"),
+                           ("prematch/top_matches_context.json", "top")] + [
+                               (f"prematch/offers/{path.name}", "offer") for path in OFFERS]:
+        fixtures = _prematch_fixtures(name, endpoint)
+        if fixtures:
+            rows.append((name, fixtures))
+    return rows
+
+
+def _prematch_fixtures(name: str, endpoint: str) -> list[Fixture]:
+    """Jedna predzápasová odpoveď v izolácii -> fixtures (rovnaký `PrematchFeed` a mapovanie ako v hube)."""
+    body, request = _body(name), {"detail": "/rest/offer/v3/matches/8424987",
+                                  "offer": "/rest/offer/v2/offer?limit=75",
+                                  "top": "/rest/offer/v1/matches/top"}[endpoint]
+    at = CAPTURE_AT + 1.0
+    feed = PrematchFeed()
+    feed.ingest(endpoint, body, at, request)
+    catalog = PrematchFeed()
+    catalog.ingest("sports", _body("prematch/sports_tree_snapshot.json"), at, "/rest/offer/v6/sports")
+    hub = _Hub(prematch=feed.snapshot_json(at), catalog=catalog.catalog_json())
+    return [fixture for batch in HubSource(hub, _Clock(at)).collect() if batch.source == PREMATCH
+            for fixture in batch.fixtures]
+
+
+# ------------------------------------------------------------------ počítanie zo surových záznamov
+
+def _raw_live() -> dict:
+    """Počty priamo z JSON snímky: zápasy, trhy (eventId), bunky, neponúknuté bunky."""
+    entities = _body("entities_snapshot.json")["patches"][0]["value"]
+    odds = _body("odds_snapshot.json")["patches"][0]["value"]
+    markets, cells, suspended = set(), 0, 0
+    for group in odds["matchEventGroups"]:
+        for event_group in group["eventGroups"]:
+            for cell in event_group["cells"]:
+                info = cell.get("info")
+                if not info:
+                    continue
+                markets.add((group["matchId"], info["eventId"]))
+                cells += 1
+                suspended += info["bettingEnabled"] is not True
+    return {"fixtures": len(entities["matches"]), "markets": len(markets),
+            "selections": cells, "suspended": suspended}
+
+
+def _raw_detail(name: str) -> dict:
+    match = _body(name)["match"]
+    markets, cells = set(), 0
+    for table in match["eventTables"]:
+        for box in table.get("boxes") or ():
+            for cell in box.get("cells") or ():
+                if isinstance(cell.get("odd"), (int, float)):
+                    markets.add(cell["eventId"])
+                    cells += 1
+    return {"fixtures": 1, "markets": len(markets), "selections": cells,
+            "declared": match.get("countEventTables")}
+
+
+def _absent(opp) -> bool:
+    """Potvrdená prázdna bunka ponuky (null alebo nulová výplň) – nie je príležitosť."""
+    return opp is None or (isinstance(opp, dict) and opp.get("id") == 0 and opp.get("eventId") == 0
+                           and opp.get("label") == "" and opp.get("odd") == 1
+                           and opp.get("bettingEnabled") is False)
+
+
+def _raw_offer(name: str) -> dict:
+    body = _body(name)
+    matches, markets, cells, declared = set(), set(), 0, set()
+    for supersport in body["offerSuperSports"]:
+        for tab in supersport["tabs"]:
+            for annual in tab["offerCompetitionAnnuals"]:
+                for match in annual["matches"]:
+                    matches.add(match["id"])
+                    declared.add(match.get("countEventTables"))
+                    for row in match.get("oppRows") or ():
+                        for opp in row.get("oppsTab") or ():
+                            if _absent(opp):
+                                continue
+                            markets.add((match["id"], opp.get("eventId")))
+                            cells += 1
+    return {"fixtures": len(matches), "markets": len(markets), "selections": cells,
+            "declared": {value for value in declared if value is not None}}
+
+
+def _mapped(fixtures) -> dict:
+    return {"fixtures": len(fixtures),
+            "markets": sum(len(fixture.markets) for fixture in fixtures),
+            "selections": sum(len(market.selections) for fixture in fixtures for market in fixture.markets),
+            "priced": sum(1 for fixture in fixtures for market in fixture.markets
+                          for selection in market.selections if selection.price is not None)}
+
+
+# ------------------------------------------------------------------ mapovanie
+
+def test_recorded_is_valid_and_keeps_everything():
+    """Kontrakt platí a nič sa nestratilo: počty zápasov/trhov/výberov = počty v surových záznamoch."""
+    rows = recorded()
+    assert not testkit.recorded_problems(rows), testkit.recorded_problems(rows)[:10]
+    by_label = {label: fixtures for label, fixtures in rows}
+    assert len(rows) == 1 + 1 + 1 + 1 + len(OFFERS), [label for label, _ in rows]
+    raw = _raw_live()
+    replay_report = replay(RecordedTipsportSource(RECORDED_DIR))
+    final = replay_report.snapshot
+    added = sum(1 for change in replay_report.changes if change.kind == "added")
+    removed = sum(1 for change in replay_report.changes if change.kind == "removed")
+    # Nezávislá aritmetika nad surovou snímkou: bunky v snímke + pridané - odobraté udalosti.
+    assert raw["fixtures"] == 113 and len(final.matches) == 111, (raw, len(final.matches))
+    assert sum(len(market.selections) for match in final.matches.values() for market in match.markets) == (
+        raw["selections"] + added - removed), (raw, added, removed)
+    # Mapovanie nezahadzuje nič z toho, čo adaptér exportuje (zápasy pred začiatkom sú filter, nie strata).
+    exported = [match for match in final.matches.values() if match.not_started is False]
+    live = by_label["live/entities_snapshot + odds_snapshot + updates_tezt.jsonl"]
+    mapped = _mapped(live)
+    assert mapped["fixtures"] == len(exported) == 68, (mapped, len(exported))
+    assert sum(1 for match in final.matches.values() if match.not_started is not False) == 43
+    assert mapped["markets"] == sum(len(match.markets) for match in exported)
+    assert mapped["selections"] == sum(len(market.selections) for match in exported for market in match.markets)
+    assert not final.orphan_markets, "záznam nemá mať kurzy bez zápasu; inak by sa stratili ticho"
+    detail_label = "prematch/match_detail_8424987.json"
+    counted = _raw_detail(detail_label)
+    detail = _mapped(by_label[detail_label])
+    assert (detail["fixtures"], detail["markets"], detail["selections"]) == (
+        counted["fixtures"], counted["markets"], counted["selections"]), (detail, counted)
+    assert by_label[detail_label][0].complete is True            # detail = úplný zoznam trhov zápasu
+    assert by_label[detail_label][0].declared_markets is None    # detail odpoveď počet trhov neuvádza
+    for path in OFFERS:
+        label = f"prematch/offers/{path.name}"
+        counted, mapped = _raw_offer(label), _mapped(by_label[label])
+        assert (mapped["fixtures"], mapped["markets"], mapped["selections"]) == (
+            counted["fixtures"], counted["markets"], counted["selections"]), (label, mapped, counted)
+        assert {fixture.declared_markets for fixture in by_label[label]} <= counted["declared"] | {None}
+        assert all(fixture.complete is False for fixture in by_label[label]), "ponuka je prehľad"
+    top_label = "prematch/top_matches_context.json"
+    top = by_label[top_label]
+    assert len(top) == len(_body(top_label)["matches"])
+    assert all(fixture.complete is False for fixture in top), "TOP je prehľad, nie úplný zoznam trhov"
+    # Hub mieša predzápasové snímky podľa (zápas, eventId): novšia ponuka prepíše starší detail toho
+    # istého trhu. Nie je to strata mapovania – v merged stave je proste menej buniek než v detaile.
+    clock = _Clock(CAPTURE_AT)
+    rx = _full_receiver(clock)
+    try:
+        merged = next(m for m in rx.prematch_json()["matches"] if m["match_id"] == 8424987)
+    finally:
+        rx.stop()
+    replaced = next(market for market in merged["markets"] if market["event_id"] == 2295367314)
+    assert replaced["event_group_id"] == "WINNER_WHOLE_MATCH" and len(replaced["selections"]) == 2, replaced
+
+
+def test_sports_come_from_catalogue():
+    """Každý šport z katalógu stávkovky je buď v mapping.SPORTS, alebo vedome nezmapovaný."""
+    seen = set()
+
+    def walk(node: dict) -> None:
+        if node.get("type") == "SUPERSPORT":
+            seen.add(node["id"])
+        for child in node.get("children") or ():
+            walk(child)
+
+    walk(_body("prematch/sports_tree_snapshot.json")["data"])
+    assert len(seen) == 25, sorted(seen)
+    assert not seen & set(mapping.UNMAPPED_SPORTS) & set(mapping.SPORTS), "šport je aj mapovaný aj nie"
+    missing = sorted(seen - set(mapping.SPORTS) - set(mapping.UNMAPPED_SPORTS))
+    assert not missing, f"nový šport v katalógu bez rozhodnutia: {missing}"
+    live = {match["superSportId"] for match in _body("entities_snapshot.json")["patches"][0]["value"]["matches"]}
+    assert not live - set(mapping.SPORTS) - set(mapping.UNMAPPED_SPORTS), live
+    assert set(mapping.SPORTS) <= {16, 23, 43, 7, 47, 40, 20, 188} and set(mapping.SPORTS) == {
+        16, 23, 43, 7, 47, 40, 20, 188}
+
+
+def test_semantics_rules():
+    """Pre každé pravidlo: skutočný trh zo záznamu -> očakávaný význam a roly; pozmenený -> bez významu."""
+
+    def classified(sport_name, code, name, labels):
+        return mapping.classify(sport_name, code, name, labels)
+
+    for sport_name in ("soccer", "icehockey", "basketball", "handball"):
+        assert classified(sport_name, "WINNER_3W_2W_2W_3U", None, ["1", "0", "2"])[0] == mapping.Semantics(
+            "winner", 3, "match", "regulation"), sport_name
+        assert classified(sport_name, "WINNER_3W_2W_2W_3U", None, ["10", "12", "02"])[0] == mapping.Semantics(
+            "double_chance", 3, "match", "regulation"), sport_name
+    for sport_name in ("soccer", "basketball", "handball"):
+        assert classified(sport_name, "WINNER_HALFTIME", None, ["1", "0", "2"])[0] == mapping.Semantics(
+            "winner", 3, "half1", "regulation"), sport_name
+    # Hokej polčas nemá – trh s rovnakým kódom by nemal prejsť ticho.
+    assert classified("icehockey", "WINNER_HALFTIME", None, ["1", "0", "2"])[0] is None
+    for sport_name in ("tennis", "tabletennis", "esports"):
+        assert classified(sport_name, "WINNER_3W_2W_2W_2U", None, ["1", "2"])[0] == mapping.Semantics(
+            "winner", 2, "match", "na"), sport_name
+    assert classified("soccer", "WINNER_3W_2W_2W_3U", None, ["1", "0", "2"])[1] == {
+        "1": "home", "0": "draw", "2": "away"}
+    assert classified("soccer", "WINNER_3W_2W_2W_3U", None, ["10", "12", "02"])[1] == {
+        "10": "1X", "12": "12", "02": "X2"}
+    # PREMATCH detail: obdobie určuje názov tabuľky, nie číslo skupiny (v zázname ho majú obe rovnaké).
+    # Polčas z detailu sa neklasifikuje: jeho bunky nesú poradové čísla ponuky, nie kódy výsledkov.
+    assert classified("handball", "WINNER_3W-1/1", "Výsledok zápasu", ["1", "0", "2"])[0] == mapping.Semantics(
+        "winner", 3, "match", "regulation")
+    half_table = next(t for t in _body("prematch/match_detail_8424987.json")["match"]["eventTables"]
+                      if t["name"] == "Výsledok 1. polčasu")
+    half_labels = [cell["oppNumber"] for cell in half_table["boxes"][0]["cells"]]
+    assert classified("handball", half_table["eventStatId"], half_table["name"], half_labels)[0] is None
+    assert "poradové" in classified("handball", half_table["eventStatId"], half_table["name"], half_labels)[2]
+    assert classified("handball", "WINNER_3W-1/1", "Výsledok zápasu", ["10", "12", "02"])[0] == mapping.Semantics(
+        "double_chance", 3, "match", "regulation")
+    assert classified("tennis", "WINNER_WHOLE_MATCH", "Zápas", ["1", "2"])[0] == mapping.Semantics(
+        "winner", 2, "match", "na")
+    # Pravidlo nesmie platiť pre šport, pre ktorý nie je doložené.
+    assert classified("volleyball", "WINNER_3W_2W_2W_3U", None, ["1", "0", "2"])[0] is None
+    # Dvojcestný „víťaz“ vo futbale by mohol byť bez remízy (vrátenie vkladu) – bez dôkazu sa neklasifikuje.
+    assert classified("soccer", "WINNER_3W_2W_2W_2U", None, ["1", "2"])[0] is None
+    # Pozmenené sady výsledkov: bez významu s konkrétnym dôvodom, nikdy tichý preklep.
+    for labels, code, name in ((("1", "2"), "WINNER_3W_2W_2W_3U", None),          # chýba remíza
+                               (("1", "0", "2", "10"), "WINNER_3W_2W_2W_3U", None),  # zmiešané trhy
+                               (("10", "02"), "WINNER_WHOLE_MATCH", "Zápas"),         # neúplná dvojitá šanca
+                               (("1", "1", "2"), "WINNER_WHOLE_MATCH", "Zápas"),      # duplicitný label
+                               (("1", "0", "2"), "WINNER_3W-1/1", "Výsledok zápasu (predĺženie)")):
+        semantics, role_map, note = classified("soccer", code, name, labels)
+        assert semantics is None and note and not role_map, (code, name, labels, note)
+    assert "90 minút" in (classified("soccer", "ASIAN_TOTAL-1/1", "Počet gólov v zápase",
+                                     ["- 2.5", "+ 2.5"])[2] or "")
+    # Reálne trhy zo záznamov, nie vymyslené: hodnoty sedia s fixtures.
+    detail = _body("prematch/match_detail_8424987.json")["match"]
+    table = next(t for t in detail["eventTables"] if t["eventStatId"] == "WINNER_3W-1/1")
+    labels = [cell["oppNumber"] for cell in table["boxes"][0]["cells"]]
+    assert classified("handball", table["eventStatId"], table["name"], labels)[0] == mapping.Semantics(
+        "winner", 3, "match", "regulation")
+    odds = _body("odds_snapshot.json")["patches"][0]["value"]["matchEventGroups"]
+    group = next(g for g in odds[0]["eventGroups"] if g["eventGroupId"] == "WINNER_3W_2W_2W_3U")
+    assert classified("soccer", group["eventGroupId"], None, [c["info"]["label"] for c in group["cells"]])[0] == (
+        mapping.Semantics("winner", 3, "match", "regulation"))
+
+
+# ------------------------------------------------------------------ adaptér
+
+def test_snapshot_delta_removal_resync():
+    """Snímka -> zmena kurzu ako delta -> zrušený zápas ako `removed` -> resync() dá znovu snímku."""
+    clock = _Clock(CAPTURE_AT)
+    snapshot = _live_snapshot(clock)
+    hub = _Hub(live=snapshot)
+    source, store = HubSource(hub, clock), OddsStore(clock=clock)
+    batches = {batch.source: batch for batch in source.collect()}
+    for batch in batches.values():
+        store.apply(batch)
+    assert batches[LIVE].kind == "snapshot" and batches[PREMATCH].kind == "snapshot"
+    view = next(v for v in store.sources(INFO.bookmaker, clock()) if v.source == LIVE)
+    assert view.usable and not view.reasons, (view.state, view.reasons)
+    target = str(next(m["match_id"] for m in snapshot["matches"] if m["not_started"] is False))
+    prices = testkit.prices(store, INFO.bookmaker, True, clock(), SPORTS)
+    assert prices[target], prices.keys()
+    # Nezmenený stav = potvrdenie, nie nový zápas.
+    clock.set(clock() + 2)
+    hub.live = {**snapshot, "confirmed_at": clock()}
+    batch = next(b for b in source.collect() if b.source == LIVE)
+    assert batch.kind == "delta" and not batch.fixtures and target in dict(batch.confirmed), batch
+    store.apply(batch)
+    # Zmena jedného kurzu = delta práve s tým zápasom.
+    changed = json.loads(json.dumps(snapshot))
+    match = next(m for m in changed["matches"] if str(m["match_id"]) == target)
+    selection = next(s for market in match["markets"] for s in market["selections"] if s["odd"] > 1)
+    selection["odd"] = round(float(selection["odd"]) + 0.5, 2)
+    hub.live = {**changed, "confirmed_at": clock()}
+    batch = next(b for b in source.collect() if b.source == LIVE)
+    assert [fixture.id for fixture in batch.fixtures] == [target] and not batch.removed, batch
+    store.apply(batch)
+    assert testkit.prices(store, INFO.bookmaker, True, clock(), SPORTS)[target] != prices[target]
+    # Zmazaný zápas = `removed` a zmizne z cien.
+    hub.live = {**changed, "confirmed_at": clock(),
+                "matches": [m for m in changed["matches"] if str(m["match_id"]) != target]}
+    batch = next(b for b in source.collect() if b.source == LIVE)
+    assert batch.removed == (target,), batch.removed
+    store.apply(batch)
+    assert target not in testkit.prices(store, INFO.bookmaker, True, clock(), SPORTS)
+    # Strata kontinuity -> ďalšia dávka musí byť snímka.
+    source.resync(LIVE)
+    assert next(b for b in source.collect() if b.source == LIVE).kind == "snapshot"
+
+
+def test_unusable_states():
+    """Nepotvrdený stav (DISCONNECTED/STALE, medzera) = Health.usable False a most nič neexportuje."""
+    clock = _Clock(CAPTURE_AT)
+    source, store = HubSource(_Hub(), clock), OddsStore(clock=clock)
+    batch = next(b for b in source.collect() if b.source == LIVE)
+    assert batch.health.usable is False and batch.health.reasons and batch.health.ttl > 0
+    store.apply(batch)
+    assert testkit.prices(store, INFO.bookmaker, True, clock(), SPORTS) == {}
+    # Medzera vo verziách LMEG: kurzy sú viditeľné, ale nepoužiteľné.
+    rx = _live_receiver(_Clock(CAPTURE_AT),
+                        skip=lambda m: m.event == "LMEG" and m.payload.get("version") == 10670)
+    try:
+        clock = _Clock(CAPTURE_END)
+        source, store = HubSource(rx, clock), OddsStore(clock=clock)
+        batch = next(b for b in source.collect() if b.source == LIVE)
+        assert batch.health.usable is False and batch.health.state in ("stale", "disconnected"), batch.health
+        assert rx.snapshot_json()["matches"], "záznam musí obsahovať zápasy, aby test nebol prázdny"
+        store.apply(batch)
+        assert testkit.prices(store, INFO.bookmaker, True, clock(), SPORTS) == {}
+        clock.set(clock() + 60)
+        assert rx.snapshot_json()["usable"] is False
+    finally:
+        rx.stop()
+    # Predzápasová vetva je vždy nepoužiteľná, aj keď snímky existujú: do arbitráže nevstúpi.
+    clock = _Clock(CAPTURE_AT)
+    rx = FeedReceiver(clock=clock)
+    rx.start()
+    try:
+        _feed_prematch(rx, _Ext(), clock)
+        source, store = HubSource(rx, clock), OddsStore(clock=clock)
+        batches = {batch.source: batch for batch in source.collect()}
+        assert batches[PREMATCH].fixtures and batches[PREMATCH].health.usable is False
+        assert any("kontinuita" in reason for reason in batches[PREMATCH].health.reasons)
+        for batch in batches.values():
+            store.apply(batch)
+        assert testkit.prices(store, INFO.bookmaker, False, clock(), SPORTS) == {}
+    finally:
+        rx.stop()
+
+
+def test_coverage_reports_declared_pending_and_gaps():
+    """Coverage.declared zodpovedá katalógu, pending je vidno a každá známa medzera je v gaps."""
+    clock = _Clock(CAPTURE_AT)
+    rx = _full_receiver(clock)
+    try:
+        batches = {batch.source: batch for batch in HubSource(rx, clock).collect()}
+    finally:
+        rx.stop()
+    live, prematch = batches[LIVE], batches[PREMATCH]
+    raw = _body("entities_snapshot.json")["patches"][0]["value"]["matches"]
+    final = replay(RecordedTipsportSource(RECORDED_DIR)).snapshot.matches
+    # Počas záznamu odišli z LE dva zápasy: deklarovaný zoznam je konečný stav servera, nie prvá snímka.
+    assert len(raw) == 113 and len(final) == 111
+    assert live.coverage.declared["fixtures"] == len(final) == 111
+    assert live.coverage.declared["markets"] == sum(m.declared_markets or 0 for m in final.values())
+    not_started = sum(1 for m in final.values() if m.not_started is not False)
+    assert live.coverage.pending["fixtures"] == not_started == 43
+    assert live.coverage.complete is True
+    assert any("countEventTables" in gap for gap in live.coverage.gaps)
+    types = {}
+
+    def walk(node: dict) -> None:
+        types[node.get("type")] = types.get(node.get("type"), 0) + 1
+        for child in node.get("children") or ():
+            walk(child)
+
+    walk(_body("prematch/sports_tree_snapshot.json")["data"])
+    assert prematch.coverage.declared["sports"] == types["SUPERSPORT"] == 25
+    assert prematch.coverage.declared["competitions"] == types["COMPETITION"] == 301
+    assert prematch.coverage.complete is None and len(prematch.coverage.gaps) == 3
+    store = OddsStore(clock=clock)
+    for batch in batches.values():
+        store.apply(batch)
+    view = next(v for v in store.sources(INFO.bookmaker, clock()) if v.source == LIVE)
+    measured = coverage_module.measure(view, clock())
+    assert any("menej trhov" in problem for problem in measured["problems"]), measured["problems"]
+    assert measured["declared"]["fixtures"] == len(final)
+    assert measured["collected"]["fixtures"] == 68, measured["collected"]   # 62 sa dostane do mostu
+
+
+def test_update_stream_replay():
+    """Prehratie prúdu dá známy stav; duplicita nič nezmení; medzera a nová snímka sú riešené vrstvou."""
+    exported = [match for match in replay(RecordedTipsportSource(RECORDED_DIR)).snapshot.matches.values()
+                if match.not_started is False]
+    final = {sel.opp_id: sel.odd for match in exported for market in match.markets for sel in market.selections}
+    clock = _Clock(CAPTURE_AT)
+    ext = _Ext()
+    rx = _live_receiver(clock, ext=ext)
+    try:
+        source, store = HubSource(rx, clock), OddsStore(clock=clock)
+        batch = next(b for b in source.collect() if b.source == LIVE)
+        assert batch.health.usable is True, batch.health
+        store.apply(batch)
+        mapped = {int(selection.id): selection.price for fixture in batch.fixtures
+                  for market in fixture.markets for selection in market.selections
+                  if selection.price is not None}
+        assert mapped == {opp: odd for opp, odd in final.items() if odd > 1}
+        prices = testkit.prices(store, INFO.bookmaker, True, clock(), SPORTS)
+        # Duplicitný rámec (verzia <= aktuálna) je bez zmeny.
+        last = list(RecordedTipsportSource(RECORDED_DIR).messages())[-1]
+        rx.accept(ext.batch([ext.msg("ws_event", clock(), socket="s1", frame=_frame(last))]))
+        rx.wait_idle()
+        assert rx.snapshot_json()["usable"] and testkit.prices(
+            store, INFO.bookmaker, True, clock(), SPORTS) == prices
+    finally:
+        rx.stop()
+    # Beh s vynechanou verziou je STALE; nová snímka ho obnoví.
+    gap_ext = _Ext()
+    gap = _live_receiver(_Clock(CAPTURE_AT), ext=gap_ext,
+                         skip=lambda m: m.event == "LMEG" and m.payload.get("version") == 10670)
+    try:
+        assert gap.snapshot_json()["usable"] is False
+        assert gap.status()["lost_versions"], gap.status()["lost_versions"]
+        fresh = TipsportFeed()
+        fresh.load(RecordedTipsportSource(RECORDED_DIR).snapshots())
+        for message in RecordedTipsportSource(RECORDED_DIR).messages():
+            fresh.handle(message)
+            if message.event == "LMEG" and message.payload.get("version") == 10670:
+                break
+        snapshot = {"patches": [{"version": 10670, "value": json.loads(json.dumps(fresh.odds.doc))}]}
+        gap.accept(gap_ext.batch([gap_ext.msg("rest", clock(), endpoint="odds", status=200, body=snapshot)]))
+        gap.wait_idle()
+        assert gap.snapshot_json()["usable"] is True, gap.status()["reasons"]
+    finally:
+        gap.stop()
+
+
+def test_valid_arbitrage_and_false_positives():
+    """Cez celú cestu: jedna skutočná príležitosť sa nájde a každý podobný trh nie."""
+    now = time.time()
+    clock = _fresh(now)
+    rx = _full_receiver(clock)
+    try:
+        source, store = HubSource(rx, clock), OddsStore(clock=clock)
+        for batch in source.collect():
+            store.apply(batch)
+    finally:
+        rx.stop()
+    events, report = bridge.export(store, INFO.bookmaker, True, now, SPORTS)
+    assert len(events) == 32, len(events)   # 68 použiteľných - 4 ukončené - 5 nezmapovaných - 27 bez trhu
+    assert report.quotes > 0
+    soccer = next(ev for ev in events if ev.sport == "soccer")
+    assert set(soccer.markets["h2h"]) == {"home", "draw", "away"}, soccer.markets
+    price = {role: quotes[0].price for role, quotes in soccer.markets["h2h"].items()}
+    rival = testkit.rival(soccer, "OtherBook", {"h2h": {**price, "home": round(price["home"] * 1.6, 2)}})
+    found = testkit.surebets([soccer], [rival])
+    assert found and {leg.outcome for leg in found[0].legs} == {"home", "draw", "away"}, found
+    # 3-cestný trh so všetkými výsledkami sa nesmie počítať ako 2-cestný: remíza musí byť v legách.
+    half = [ev for ev in events if "1h_h2h" in ev.markets]
+    assert half, "záznam obsahuje trh 1. polčasu"
+    for ev in half:
+        assert "h2h" not in ev.markets or {role: quotes[0].price for role, quotes in ev.markets["h2h"].items()} != {
+            role: quotes[0].price for role, quotes in ev.markets["1h_h2h"].items()}
+        assert set(ev.markets["1h_h2h"]) == {"home", "draw", "away"}
+    # Riadny čas (hokej/basketbal/hádzaná) je iný kľúč než víťaz vrátane predĺženia.
+    regtime = [ev for ev in events if "h2h_regtime" in ev.markets]
+    assert regtime, "záznam obsahuje 3-cestný výsledok"
+    for ev in regtime:
+        assert "h2h" not in ev.markets
+        assert not testkit.surebets([ev], [testkit.rival(ev, "OtherBook", {"h2h": {"home": 9.9, "away": 9.9}})])
+    # Totaly a handicapy sa nehádajú: bez doloženého pravidla nemajú kľúč scannera.
+    assert not [key for ev in events for key in ev.markets if key.startswith(("totals", "ah", "btts"))]
+    # Pozastavená remíza: trh so sémantikou bez ponúknutého výsledku sa vyradí, nie prepočíta na 2 cesty.
+    snapshot = _live_snapshot(clock)
+    target = next(m for m in snapshot["matches"] if m["super_sport_id"] == 16 and m["not_started"] is False)
+    draw = next(sel for group in target["markets"] if group["event_group_id"] == "WINNER_3W_2W_2W_3U"
+                for sel in group["selections"] if sel["label"] == "0")
+    draw["betting_enabled"] = False
+    source = HubSource(_Hub(live=snapshot), clock)
+    store = OddsStore(clock=clock)
+    batches = source.collect()
+    for batch in batches:
+        store.apply(batch)
+    suspended, _ = bridge.export(store, INFO.bookmaker, True, now, SPORTS)
+    # Trh s neponúknutou remízou sa vyradí; ak bol jediný, zmizne aj zápas – nikdy nie dvojcestný tip.
+    event = next((ev for ev in suspended if ev.id.endswith(str(target["match_id"]))), None)
+    assert event is None or "h2h" not in event.markets, event.markets
+    if event is not None:
+        assert not testkit.surebets([event], [testkit.rival(event, "OtherBook",
+                                                            {"h2h": {"home": 9.9, "away": 9.9}})])
+    live_batch = next(batch for batch in batches if batch.source == LIVE)
+    assert any(market.status == SUSPENDED for fixture in live_batch.fixtures for market in fixture.markets), \
+        "pozastavená remíza robí trh neporovnateľným"
+    # Predzápasové ceny sú v store, ale zdroj je nepoužiteľný -> do arbitráže nevstúpia.
+    assert testkit.prices(store, INFO.bookmaker, False, now, SPORTS) == {}
+    # Staré potvrdenie: tie isté zápasy o hodinu neskôr už nemajú kurz.
+    assert testkit.prices(store, INFO.bookmaker, True, now + 3600, SPORTS) == {}
+
+
+def test_equivalence_with_legacy_source():
+    """Nad tými istými záznamami dá nová cesta rovnaké kurzy pre trhy, ktoré starý provider poznal."""
+    now = time.time()
+    clock = _fresh(now)
+    rx = _live_receiver(clock)
+    try:
+        snapshot = rx.snapshot_json()
+        source, store = HubSource(rx, clock), OddsStore(clock=clock)
+        for batch in source.collect():
+            store.apply(batch)
+    finally:
+        rx.stop()
+    new = testkit.prices(store, INFO.bookmaker, True, now, SPORTS)
+    sports = sorted({mapping.SPORTS[match["super_sport_id"]] for match in snapshot["matches"]
+                     if match["super_sport_id"] in mapping.SPORTS})
+    legacy = parse_snapshot(snapshot, sports)
+    assert legacy, "legacy provider musí na zázname niečo nájsť"
+    compared, partial = 0, 0
+    for event in legacy:
+        fixture_id = event.id.split(":", 1)[1]
+        for key, outcomes in event.markets.items():
+            if set(outcomes) not in ({"home", "draw", "away"}, {"home", "away"}):
+                # Legacy vyviezol len časť trhu (pozastavený výber); nová cesta taký trh vyradí ako
+                # neporovnateľný, preto sa neporovnáva.
+                partial += 1
+                continue
+            assert fixture_id in new, (fixture_id, key, new.keys())
+            for role, quotes in outcomes.items():
+                price = new[fixture_id][key][role]
+                assert price == quotes[0].price, (fixture_id, key, role, price, quotes[0].price)
+                compared += 1
+    assert compared >= 40, f"porovnalo sa len {compared} kurzov (čiastočných trhov {partial})"
+    # Nová cesta navyše zbiera trhy, ktoré starý provider nemal (polčas, dvojitá šanca, hádzaná).
+    extra = {key for fixture in new.values() for key in fixture} - {"h2h", "h2h_regtime"}
+    assert extra, "nová cesta má mať aj trhy, ktoré legacy provider nemal"
+    # Identita a rodina zostávajú rovnaké, takže staré tipy sa nerozbijú.
+    assert INFO.bookmaker == "TipsportSK" and INFO.family == "Tipsport"
+
+
+def test_export_serves_the_contract():
+    """Receiver vystaví `/odds/v1` a scanner cezňho dostane tú istú dávku ako v procese."""
+    now = time.time()
+    clock = _fresh(now)
+    rx = _live_receiver(clock)
+    try:
+        export = HubExport(rx, clock)
+        status, sources = export.respond("/odds/v1/sources", {})
+        assert status == 200 and {"bookmaker": INFO.bookmaker, "source": LIVE} in sources, sources
+        status, snapshot = export.respond("/odds/v1/changes",
+                                          {"bookmaker": INFO.bookmaker, "source": LIVE, "epoch": "", "after": ""})
+        assert status == 200 and snapshot["kind"] == "snapshot" and snapshot["fixtures"], snapshot.keys()
+        assert snapshot["health"]["usable"] is True
+        status, delta = export.respond("/odds/v1/changes",
+                                       {"bookmaker": INFO.bookmaker, "source": LIVE,
+                                        "epoch": snapshot["epoch"], "after": str(snapshot["seq"])})
+        assert status == 200 and delta["kind"] == "delta" and delta["after"] == snapshot["seq"], delta
+        assert export.respond("/odds/v1/unknown", {})[0] == 404
+    finally:
+        rx.stop()
+
+
+def test_build_from_config():
+    """`build()` postaví adaptér z configu bez siete a vypne starý LIVE provider scannera."""
+    adapter = TipsportAdapter(INFO, config.TIPSPORT_SK_LIVE_URL)
+    assert adapter.info is INFO and adapter.url == config.TIPSPORT_SK_LIVE_URL.rstrip("/")
+    made = build()
+    assert isinstance(made, TipsportAdapter) and made.url == config.TIPSPORT_SK_LIVE_URL.rstrip("/")
+    assert made.status()["error"] is None and made.status()["collector"] == made.url
+    assert registry.replaced(("tipsport",)) == {"provider:tipsport-sk-live"}
+    assert registry.infos()["tipsport"].family == "Tipsport"
+    assert made.refresh("1") is False       # vzdialený režim nevie overiť zápas pred odoslaním
+
+
+# ------------------------------------------------------------------ pomocníci
+
+def _live_snapshot(clock: _Clock) -> dict:
+    """LIVE snímka receivera nad zaznamenanými dátami (rovnaký tvar ako `FeedReceiver.snapshot_json`)."""
+    rx = _live_receiver(clock)
+    try:
+        return json.loads(json.dumps(rx.snapshot_json()))
+    finally:
+        rx.stop()
+
+
+def run() -> None:
+    tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
+    for test in tests:
+        test()
+    print(f"{INFO.bookmaker} adaptér: OK – {len(tests)} testov")
+
+
+if __name__ == "__main__":
+    run()

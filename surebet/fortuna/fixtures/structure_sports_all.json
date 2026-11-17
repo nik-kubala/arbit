@@ -1,0 +1,707 @@
+[
+ {
+  "id": "ufo:sprt:01",
+  "name": "Box",
+  "seoName": "box-1",
+  "icon": "ufo-sprt-01.png",
+  "type": "box",
+  "order": 43,
+  "fixturesCount": 67,
+  "filters": [
+   "today",
+   "tomorrow",
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0q",
+  "name": "Baseball",
+  "seoName": "baseball",
+  "icon": "ufo-sprt-0q.png",
+  "type": "baseball",
+  "order": 34,
+  "fixturesCount": 1,
+  "filters": [
+   "today",
+   "1h",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:02",
+  "name": "E-šport Counter Strike",
+  "seoName": "e-sport-counter-strike",
+  "icon": "ufo-sprt-02.png",
+  "type": "csgo",
+  "order": 50,
+  "fixturesCount": 17,
+  "filters": [
+   "today",
+   "tomorrow",
+   "1h",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0r",
+  "name": "Badminton",
+  "seoName": "badminton",
+  "icon": "ufo-sprt-0r.png",
+  "type": "badminton",
+  "order": 32,
+  "fixturesCount": 75,
+  "filters": [
+   "today",
+   "tomorrow",
+   "1h",
+   "all",
+   "3h",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:03",
+  "name": "Ešport LOL",
+  "seoName": "e-sport-lol",
+  "icon": "ufo-sprt-03.png",
+  "type": "lol",
+  "order": 51,
+  "fixturesCount": 2,
+  "filters": [
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:04",
+  "name": "Ešport DOTA2",
+  "seoName": "e-sport-dota2",
+  "icon": "ufo-sprt-04.png",
+  "type": "dota",
+  "order": 52,
+  "fixturesCount": 3,
+  "filters": [
+   "today",
+   "1h",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:26",
+  "name": "DUEL",
+  "seoName": "duel",
+  "icon": "ufo-sprt-26.png",
+  "type": "unknown",
+  "order": 49,
+  "fixturesCount": 17,
+  "filters": [
+   "today",
+   "tomorrow",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:27",
+  "name": "Šachy",
+  "seoName": "sachy",
+  "icon": "ufo-sprt-27.png",
+  "type": "unknown",
+  "order": 118,
+  "fixturesCount": 1,
+  "filters": [
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0v",
+  "name": "Squash",
+  "seoName": "squash",
+  "icon": "ufo-sprt-0v.png",
+  "type": "squash",
+  "order": 111,
+  "fixturesCount": 7,
+  "filters": [
+   "today",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0w",
+  "name": "Hokej",
+  "seoName": "hokej",
+  "icon": "ufo-sprt-0w.png",
+  "type": "ice-hockey",
+  "order": 4,
+  "fixturesCount": 173,
+  "filters": [
+   "today",
+   "tomorrow",
+   "tomorrow_2",
+   "1h",
+   "tomorrow_1",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:07",
+  "name": "Ragby",
+  "seoName": "ragby",
+  "icon": "ufo-sprt-07.png",
+  "type": "rugby",
+  "order": 96,
+  "fixturesCount": 9,
+  "filters": [
+   "tomorrow",
+   "tomorrow_2",
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0x",
+  "name": "Tenis",
+  "seoName": "tenis",
+  "icon": "ufo-sprt-0x.png",
+  "type": "tennis",
+  "order": 5,
+  "fixturesCount": 355,
+  "filters": [
+   "today",
+   "tomorrow",
+   "1h",
+   "tomorrow_1",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0y",
+  "name": "Hádzaná",
+  "seoName": "hadzana",
+  "icon": "ufo-sprt-0y.png",
+  "type": "handball",
+  "order": 8,
+  "fixturesCount": 72,
+  "filters": [
+   "tomorrow_3",
+   "today",
+   "tomorrow",
+   "tomorrow_2",
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:3l",
+  "name": "Zábavné stávky",
+  "seoName": "zabavne-stavky",
+  "icon": "ufo-sprt-3l.png",
+  "type": "unknown",
+  "order": 152,
+  "fixturesCount": 1,
+  "filters": [
+   "today",
+   "1h",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:1l",
+  "name": "HOTOVKY",
+  "seoName": "hotovky",
+  "icon": "ufo-sprt-1l.png",
+  "type": "unknown",
+  "order": 6,
+  "fixturesCount": 1,
+  "filters": [
+   "today",
+   "all"
+  ],
+  "features": [
+   "RACES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:1p",
+  "name": "Politika",
+  "seoName": "politika",
+  "icon": "ufo-sprt-1p.png",
+  "type": "unknown",
+  "order": 90,
+  "fixturesCount": 5,
+  "filters": [
+   "all"
+  ],
+  "features": [
+   "RACES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:11",
+  "name": "Florbal",
+  "seoName": "florbal",
+  "icon": "ufo-sprt-11.png",
+  "type": "floorball",
+  "order": 64,
+  "fixturesCount": 1,
+  "filters": [
+   "today",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:13",
+  "name": "Špeciálne stávky",
+  "seoName": "specialne-stavky",
+  "icon": "1765531158513-1.png",
+  "type": "unknown",
+  "order": 121,
+  "fixturesCount": 72,
+  "filters": [
+   "today",
+   "tomorrow",
+   "tomorrow_2",
+   "all"
+  ],
+  "features": [
+   "RACES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:35",
+  "name": "eHokej",
+  "seoName": "ehokej",
+  "icon": "1772102536489-1.png",
+  "type": "unknown",
+  "order": 62,
+  "fixturesCount": 1,
+  "filters": [
+   "today",
+   "1h",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:1v",
+  "name": "Navýšené kurzy",
+  "seoName": "navysene-kurzy",
+  "icon": "1780041896730-1.png",
+  "type": "unknown",
+  "order": 1,
+  "fixturesCount": 3,
+  "filters": [
+   "today",
+   "tomorrow",
+   "all"
+  ],
+  "features": [
+   "RACES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:19",
+  "name": "Bojové športy",
+  "seoName": "bojove-sporty",
+  "icon": "ufo-sprt-19.png",
+  "type": "unknown",
+  "order": 41,
+  "fixturesCount": 96,
+  "filters": [
+   "tomorrow",
+   "tomorrow_2",
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:1y",
+  "name": "Plochá dráha",
+  "seoName": "plocha-draha-1",
+  "icon": "663a00a748b8f267dadde146-1.png",
+  "type": "unknown",
+  "order": 89,
+  "fixturesCount": 1,
+  "filters": [
+   "all"
+  ],
+  "features": [
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:2a",
+  "name": "Formula 1",
+  "seoName": "formula-1",
+  "icon": "ufo-sprt-2a.png",
+  "type": "unknown",
+  "order": 65,
+  "fixturesCount": 2,
+  "filters": [
+   "all"
+  ],
+  "features": [
+   "RACES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:2c",
+  "name": "Skoky na lyžiach",
+  "seoName": "ski-jumping",
+  "icon": "1763722508095-1.png",
+  "type": "unknown",
+  "order": 103,
+  "fixturesCount": 1,
+  "filters": [
+   "all"
+  ],
+  "features": [
+   "RACES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0c",
+  "name": "eFutbal",
+  "seoName": "efutbal",
+  "icon": "ufo-sprt-0c.png",
+  "type": "esoccer",
+  "order": 61,
+  "fixturesCount": 11,
+  "filters": [
+   "today",
+   "1h",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0d",
+  "name": "Bandy",
+  "seoName": "bandy",
+  "icon": "ufo-sprt-0d.png",
+  "type": "bandy",
+  "order": 33,
+  "fixturesCount": 11,
+  "filters": [
+   "tomorrow",
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0e",
+  "name": "eBasketbal",
+  "seoName": "ebasketball",
+  "icon": "ufo-sprt-0e.png",
+  "type": "ebasketball",
+  "order": 60,
+  "fixturesCount": 4,
+  "filters": [
+   "today",
+   "1h",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:2h",
+  "name": "Golf",
+  "seoName": "golf",
+  "icon": "1764340558519-1.png",
+  "type": "unknown",
+  "order": 70,
+  "fixturesCount": 1,
+  "filters": [
+   "today",
+   "3h",
+   "all"
+  ],
+  "features": [
+   "RACES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0g",
+  "name": "Americký futbal",
+  "seoName": "americky-futbal",
+  "icon": "ufo-sprt-0g.png",
+  "type": "american-football",
+  "order": 27,
+  "fixturesCount": 159,
+  "filters": [
+   "tomorrow_3",
+   "today",
+   "tomorrow",
+   "tomorrow_2",
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0h",
+  "name": "Snooker",
+  "seoName": "snooker",
+  "icon": "ufo-sprt-0h.png",
+  "type": "snooker",
+  "order": 106,
+  "fixturesCount": 4,
+  "filters": [
+   "today",
+   "tomorrow",
+   "3h",
+   "all"
+  ],
+  "features": [
+   "OUTRIGHTS",
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0i",
+  "name": "Basketbal",
+  "seoName": "basketbal",
+  "icon": "ufo-sprt-0i.png",
+  "type": "basketball",
+  "order": 7,
+  "fixturesCount": 194,
+  "filters": [
+   "tomorrow_3",
+   "today",
+   "tomorrow",
+   "tomorrow_2",
+   "1h",
+   "tomorrow_1",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0j",
+  "name": "Stolný tenis",
+  "seoName": "stolny-tenis",
+  "icon": "ufo-sprt-0j.png",
+  "type": "table-tennis",
+  "order": 114,
+  "fixturesCount": 186,
+  "filters": [
+   "today",
+   "1h",
+   "3h",
+   "all",
+   "live"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0k",
+  "name": "Kriket",
+  "seoName": "kriket",
+  "icon": "ufo-sprt-0k.png",
+  "type": "baseball",
+  "order": 75,
+  "fixturesCount": 8,
+  "filters": [
+   "tomorrow_3",
+   "today",
+   "tomorrow",
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0l",
+  "name": "Šípky",
+  "seoName": "sipky",
+  "icon": "ufo-sprt-0l.png",
+  "type": "darts",
+  "order": 120,
+  "fixturesCount": 44,
+  "filters": [
+   "today",
+   "tomorrow",
+   "tomorrow_1",
+   "all",
+   "3h"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0m",
+  "name": "Volejbal",
+  "seoName": "volejbal",
+  "icon": "ufo-sprt-0m.png",
+  "type": "volleyball",
+  "order": 9,
+  "fixturesCount": 59,
+  "filters": [
+   "tomorrow_3",
+   "today",
+   "tomorrow",
+   "tomorrow_2",
+   "1h",
+   "tomorrow_1",
+   "all",
+   "3h",
+   "live"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0o",
+  "name": "Vodné pólo",
+  "seoName": "vodne-polo",
+  "icon": "ufo-sprt-0o.png",
+  "type": "water-polo",
+  "order": 125,
+  "fixturesCount": 9,
+  "filters": [
+   "today",
+   "tomorrow",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:00",
+  "name": "Futbal",
+  "seoName": "futbal",
+  "icon": "ufo-sprt-00.png",
+  "type": "soccer",
+  "order": 3,
+  "fixturesCount": 812,
+  "filters": [
+   "tomorrow_3",
+   "today",
+   "tomorrow",
+   "tomorrow_2",
+   "1h",
+   "tomorrow_1",
+   "all",
+   "3h",
+   "live"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0p",
+  "name": "Futsal",
+  "seoName": "futsal",
+  "icon": "ufo-sprt-0p.png",
+  "type": "futsal",
+  "order": 66,
+  "fixturesCount": 6,
+  "filters": [
+   "tomorrow",
+   "tomorrow_2",
+   "tomorrow_1",
+   "all"
+  ],
+  "features": [
+   "MATCHES"
+  ]
+ }
+]

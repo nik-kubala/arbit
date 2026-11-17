@@ -44,7 +44,9 @@ S reálnymi dátami:
 | `surebet/models.py` | Dátové triedy: zápas, kurz, surebet |
 | `surebet/arbitrage.py` | Výpočet arbitráže a vkladov (2- aj 3-cestné trhy, over/under) |
 | `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
-| `surebet/providers/fortuna.py` | iFortuna.sk – vlastný scraper verejných kurzov |
+| `surebet/ingestion/` | Spoločný zber cez adaptéry: kontrakt kurzov, kontrola strát, most do arbitráže, pokrytie |
+| `surebet/bookmakers/fortuna/` | iFortuna.sk ako adaptér (`BOOKMAKERS=fortuna`): všetky športy a trhy, PREMATCH aj LIVE |
+| `surebet/providers/fortuna.py` | iFortuna.sk – pôvodný scraper hlavných trhov (`PROVIDERS=fortuna`, bez `BOOKMAKERS`) |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |
 | `surebet/tipsport_feed/` | Tipsport.sk – LIVE parser, pasívne predzápasové REST snímky, dynamický katalóg, Chrome rozšírenie a receiver |
 | `surebet/providers/tipsport_sk_live.py` | Tipsport.sk LIVE pre scanner (z receivera, len stav CONNECTED) |
@@ -55,6 +57,29 @@ S reálnymi dátami:
 | `surebet/notifier.py` | Formát správy + Telegram |
 | `surebet/main.py` | Hlavná slučka, deduplikácia správ, `state.json` a `surebets_history.jsonl` |
 | `surebet/web.py` | Webový ovládací panel |
+
+## Adaptéry stávkoviek (`BOOKMAKERS`)
+
+Nové stávkovky sa pridávajú ako adaptéry v `surebet/bookmakers/<kľúč>/`. Adaptér zbiera **všetky** športy,
+zápasy a trhy stávkovky; do arbitráže idú len trhy, ktorých význam je doložený. Čo sa vyradí, je vidieť
+s dôvodom a počtom. Návrh: [docs/ingestion-architecture.md](docs/ingestion-architecture.md).
+
+```bash
+python -m surebet.ingestion list                         # dostupné adaptéry
+python -m surebet.ingestion status                       # stav a pokrytie bežiaceho zberu (ingest_status.json)
+python -m surebet.ingestion evidence fortuna             # pokrytie zo zaznamenaných dát
+python -m surebet.ingestion explain fortuna <id zápasu>  # prečo trhy zápasu (ne)idú do arbitráže
+```
+
+Zapnutie v `.env`: `BOOKMAKERS=fortuna` (voliteľne `FORTUNA_LIVE=1`). Staršie zdroje Fortuny sa tým vypnú samy.
+Ak kurzy zbiera iný proces alebo stroj (napr. dashboard Fortuny v Chrome na porte 8768), scanner ich číta cez
+`INGEST_REMOTE=fortuna=http://127.0.0.1:8768`. Podrobnosti každej stávkovky sú v jej `INTEGRATION.md` a
+`COVERAGE.md` (`surebet/bookmakers/<kľúč>/`).
+
+Ďalšiu stávkovku integruje agent v Oh My Pi skillom `bookmaker-integration`:
+`/skill:bookmaker-integration <názov> <adresa webu> [cesty k záznamom siete]`. Skill je v
+`.omp/skills/bookmaker-integration/`; výsledok kontroluje
+`python .omp/skills/bookmaker-integration/scripts/check_integration.py <kľúč>`.
 
 ## Tipsport.sk a iFortuna.sk
 

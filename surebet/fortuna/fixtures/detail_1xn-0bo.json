@@ -1,0 +1,7412 @@
+{
+ "896": {
+  "t_req": 1794481466.175,
+  "t_resp": 1794481466.231,
+  "body": [
+   {
+    "id": "ufo:mkt:1xn-0bo-013",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0f",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov do rozhodnutia 6.5",
+    "marketTypeName": "Počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 130015025,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-013-00",
+      "marketId": "ufo:mkt:1xn-0bo-013",
+      "name": "Menej ako 6.5",
+      "longName": "Menej ako 6.5",
+      "odds": 1.86,
+      "previousOdds": 1.9,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-25"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-013-01",
+      "marketId": "ufo:mkt:1xn-0bo-013",
+      "name": "Viac ako 6.5",
+      "longName": "Viac ako 6.5",
+      "odds": 1.78,
+      "previousOdds": 1.74,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-24"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-011",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0c",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00017"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu a počet gólov v zápase 5.5",
+    "marketTypeName": "Výsledok zápasu a počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 300015021,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match_result/total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-011-04",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "1/+ 5.5",
+      "longName": "Anyang Halla/+ 5.5",
+      "odds": 1.8,
+      "previousOdds": 1.75,
+      "order": {
+       "rowOrder": 4,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1v"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-02",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "X/- 5.5",
+      "longName": "X/- 5.5",
+      "odds": 10.5,
+      "previousOdds": 11.0,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1w"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-00",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "X/+ 5.5",
+      "longName": "X/+ 5.5",
+      "odds": 5.9,
+      "previousOdds": 5.8,
+      "order": {
+       "rowOrder": 5,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1x"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-05",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "2/- 5.5",
+      "longName": "Yokohama Grits/- 5.5",
+      "odds": 25.0,
+      "previousOdds": 26.0,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1y"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-03",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "2/+ 5.5",
+      "longName": "Yokohama Grits/+ 5.5",
+      "odds": 9.3,
+      "previousOdds": 9.0,
+      "order": {
+       "rowOrder": 6,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1z"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-01",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "1/- 5.5",
+      "longName": "Anyang Halla/- 5.5",
+      "odds": 3.0,
+      "previousOdds": 3.05,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1u"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-008",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-08",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits počet gólov v zápase 1.5",
+    "marketTypeName": "Yokohama Grits počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 210015005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "yokohama_grits_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-008-01",
+      "marketId": "ufo:mkt:1xn-0bo-008",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 3.1,
+      "previousOdds": 3.3,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1n"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-008-00",
+      "marketId": "ufo:mkt:1xn-0bo-008",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 1.26,
+      "previousOdds": 1.23,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1m"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-007",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0g",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov do rozhodnutia 4.5 ",
+    "marketTypeName": "Anyang Halla počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 190015017,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "anyang_halla_total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-007-01",
+      "marketId": "ufo:mkt:1xn-0bo-007",
+      "name": "Menej ako 4.5",
+      "longName": "Menej ako 4.5",
+      "odds": 1.41,
+      "previousOdds": 1.44,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-27"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-007-00",
+      "marketId": "ufo:mkt:1xn-0bo-007",
+      "name": "Viac ako 4.5",
+      "longName": "Viac ako 4.5",
+      "odds": 2.47,
+      "previousOdds": 2.38,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-26"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02m",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0k",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Ktorý tým dá 2. gól v 2. tretine",
+    "marketTypeName": "Ktorý tím dá 2. gól v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1340035007,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_2nd_goal",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02m-00",
+      "marketId": "ufo:mkt:1xn-0bo-02m",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 3.15,
+      "previousOdds": 3.1,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2h"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02m-02",
+      "marketId": "ufo:mkt:1xn-0bo-02m",
+      "name": "Nikto",
+      "longName": "Nikto",
+      "odds": 2.7,
+      "previousOdds": 2.75,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2g"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02m-01",
+      "marketId": "ufo:mkt:1xn-0bo-02m",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 2.3,
+      "previousOdds": 2.25,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02l",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0u",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Ktorý tím dá 4. gól v zápase",
+    "marketTypeName": "Ktorý tím dá 4.gól v zápase",
+    "marketTypeDesc": null,
+    "order": 100015015,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "4thgoal",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02l-01",
+      "marketId": "ufo:mkt:1xn-0bo-02l",
+      "name": "Nikto",
+      "longName": "Nikto",
+      "odds": 24.0,
+      "previousOdds": 25.0,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-33"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02l-02",
+      "marketId": "ufo:mkt:1xn-0bo-02l",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 1.65,
+      "previousOdds": 1.6,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-32"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02l-00",
+      "marketId": "ufo:mkt:1xn-0bo-02l",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 2.2,
+      "previousOdds": 2.25,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-34"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02j",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0n",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits: počet gólov 2. tretine 2.5",
+    "marketTypeName": "Yokohama Grits: počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1220035009,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period__yokohama_grits_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02j-00",
+      "marketId": "ufo:mkt:1xn-0bo-02j",
+      "name": "Viac ako 2.5",
+      "longName": "Viac ako 2.5",
+      "odds": 7.2,
+      "previousOdds": 6.7,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2m"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02j-01",
+      "marketId": "ufo:mkt:1xn-0bo-02j",
+      "name": "Menej ako 2.5",
+      "longName": "Menej ako 2.5",
+      "odds": 1.04,
+      "previousOdds": 1.05,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2n"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02i",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0r",
+    "chips": [
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "2. Period - Handicap",
+    "marketTypeName": "Handicap v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1260035005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02i-00",
+      "marketId": "ufo:mkt:1xn-0bo-02i",
+      "name": "2 (-1.5)",
+      "longName": "Yokohama Grits (-1.5)",
+      "odds": 3.5,
+      "previousOdds": 3.3,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2w"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02i-01",
+      "marketId": "ufo:mkt:1xn-0bo-02i",
+      "name": "1 (+1.5)",
+      "longName": "Anyang Halla (+1.5)",
+      "odds": 1.2,
+      "previousOdds": 1.23,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2v"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02h",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0l",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v 2. tretine 2.5",
+    "marketTypeName": "Počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1190035009,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02h-01",
+      "marketId": "ufo:mkt:1xn-0bo-02h",
+      "name": "Viac ako 2.5",
+      "longName": "Viac ako 2.5",
+      "odds": 2.67,
+      "previousOdds": 2.56,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2i"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02h-00",
+      "marketId": "ufo:mkt:1xn-0bo-02h",
+      "name": "Menej ako 2.5",
+      "longName": "Menej ako 2.5",
+      "odds": 1.35,
+      "previousOdds": 1.38,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2j"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-005",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-06",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov v zápase 3.5",
+    "marketTypeName": "Anyang Halla počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 170015013,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "anyang_halla_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-005-00",
+      "marketId": "ufo:mkt:1xn-0bo-005",
+      "name": "Viac ako 3.5",
+      "longName": "Viac ako 3.5",
+      "odds": 1.54,
+      "previousOdds": 1.5,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1h"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-005-01",
+      "marketId": "ufo:mkt:1xn-0bo-005",
+      "name": "Menej ako 3.5",
+      "longName": "Menej ako 3.5",
+      "odds": 2.18,
+      "previousOdds": 2.25,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1i"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-004",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 7.5",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015029,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-004-01",
+      "marketId": "ufo:mkt:1xn-0bo-004",
+      "name": "Viac ako 7.5",
+      "longName": "Viac ako 7.5",
+      "odds": 3.3,
+      "previousOdds": 3.1,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-004-00",
+      "marketId": "ufo:mkt:1xn-0bo-004",
+      "name": "Menej ako 7.5",
+      "longName": "Menej ako 7.5",
+      "odds": 1.23,
+      "previousOdds": 1.26,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-003",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-06",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov v zápase 4.5",
+    "marketTypeName": "Anyang Halla počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 170015017,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "anyang_halla_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-003-01",
+      "marketId": "ufo:mkt:1xn-0bo-003",
+      "name": "Menej ako 4.5",
+      "longName": "Menej ako 4.5",
+      "odds": 1.38,
+      "previousOdds": 1.41,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1i"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-003-00",
+      "marketId": "ufo:mkt:1xn-0bo-003",
+      "name": "Viac ako 4.5",
+      "longName": "Viac ako 4.5",
+      "odds": 2.56,
+      "previousOdds": 2.47,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1h"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-002",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-01",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu - dvojtip",
+    "marketTypeName": "Výsledok zápasu - dvojtip",
+    "marketTypeDesc": null,
+    "order": 30009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match_-_double_chance",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-002-02",
+      "marketId": "ufo:mkt:1xn-0bo-002",
+      "name": "10",
+      "longName": "10",
+      "odds": 1.04,
+      "previousOdds": 1.02,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-02"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-002-01",
+      "marketId": "ufo:mkt:1xn-0bo-002",
+      "name": "12",
+      "longName": "12",
+      "odds": 1.16,
+      "previousOdds": 1.12,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-00"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-002-00",
+      "marketId": "ufo:mkt:1xn-0bo-002",
+      "name": "02",
+      "longName": "02",
+      "odds": 2.85,
+      "previousOdds": 2.9,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-01"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02f",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0j",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok 2. tretiny",
+    "marketTypeName": "Výsledok 2. tretiny",
+    "marketTypeDesc": null,
+    "order": 1160029999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02f-02",
+      "marketId": "ufo:mkt:1xn-0bo-02f",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 1.42,
+      "previousOdds": 1.45,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02f-00",
+      "marketId": "ufo:mkt:1xn-0bo-02f",
+      "name": "0",
+      "longName": "Remíza",
+      "odds": 3.5,
+      "previousOdds": 3.45,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2d"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02f-01",
+      "marketId": "ufo:mkt:1xn-0bo-02f",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 8.8,
+      "previousOdds": 8.5,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2c"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02b",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0l",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v 2. tretine 2",
+    "marketTypeName": "Počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1190035007,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02b-01",
+      "marketId": "ufo:mkt:1xn-0bo-02b",
+      "name": "Menej ako 2",
+      "longName": "Menej ako 2",
+      "odds": 1.78,
+      "previousOdds": 1.82,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2j"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02b-00",
+      "marketId": "ufo:mkt:1xn-0bo-02b",
+      "name": "Viac ako 2",
+      "longName": "Viac ako 2",
+      "odds": 1.86,
+      "previousOdds": 1.82,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2i"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02a",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0n",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits: počet gólov 2. tretine 1.5",
+    "marketTypeName": "Yokohama Grits: počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1220035005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period__yokohama_grits_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02a-01",
+      "marketId": "ufo:mkt:1xn-0bo-02a",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 1.47,
+      "previousOdds": 1.5,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2n"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02a-00",
+      "marketId": "ufo:mkt:1xn-0bo-02a",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 2.31,
+      "previousOdds": 2.25,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2m"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-01l",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 7",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015027,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-01l-00",
+      "marketId": "ufo:mkt:1xn-0bo-01l",
+      "name": "Viac ako 7",
+      "longName": "Viac ako 7",
+      "odds": 2.8,
+      "previousOdds": 2.67,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01l-01",
+      "marketId": "ufo:mkt:1xn-0bo-01l",
+      "name": "Menej ako 7",
+      "longName": "Menej ako 7",
+      "odds": 1.32,
+      "previousOdds": 1.35,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-01h",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0c",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00017"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu a počet gólov v zápase 3.5",
+    "marketTypeName": "Výsledok zápasu a počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 300015013,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match_result/total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-01h-02",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "2/+ 3.5",
+      "longName": "Yokohama Grits/+ 3.5",
+      "odds": 7.0,
+      "previousOdds": 6.8,
+      "order": {
+       "rowOrder": 6,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1z"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-05",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "2/- 3.5",
+      "longName": "Yokohama Grits/- 3.5",
+      "odds": 1.0,
+      "previousOdds": 45.0,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1y"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-04",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "X/+ 3.5",
+      "longName": "X/+ 3.5",
+      "odds": 3.95,
+      "previousOdds": 4.0,
+      "order": {
+       "rowOrder": 5,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1x"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-01",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "X/- 3.5",
+      "longName": "X/- 3.5",
+      "odds": 1.0,
+      "previousOdds": 21.0,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1w"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-00",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "1/+ 3.5",
+      "longName": "Anyang Halla/+ 3.5",
+      "odds": 1.35,
+      "previousOdds": 1.32,
+      "order": {
+       "rowOrder": 4,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1v"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-03",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "1/- 3.5",
+      "longName": "Anyang Halla/- 3.5",
+      "odds": 20.0,
+      "previousOdds": 21.0,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1u"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-01g",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-04",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Handicap v zápase -2",
+    "marketTypeName": "Handicap v zápase",
+    "marketTypeDesc": null,
+    "order": 260014991,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match:_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-01g-00",
+      "marketId": "ufo:mkt:1xn-0bo-01g",
+      "name": "1 (-2)",
+      "longName": "Anyang Halla (-2)",
+      "odds": 2.1,
+      "previousOdds": 2.05,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0c"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01g-01",
+      "marketId": "ufo:mkt:1xn-0bo-01g",
+      "name": "2 (+2)",
+      "longName": "Yokohama Grits (+2)",
+      "odds": 1.58,
+      "previousOdds": 1.62,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0d"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00x",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-04",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Handicap v zápase -1.5",
+    "marketTypeName": "Handicap v zápase",
+    "marketTypeDesc": null,
+    "order": 260014993,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match:_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00x-01",
+      "marketId": "ufo:mkt:1xn-0bo-00x",
+      "name": "1 (-1.5)",
+      "longName": "Anyang Halla (-1.5)",
+      "odds": 1.74,
+      "previousOdds": 1.7,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0c"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00x-00",
+      "marketId": "ufo:mkt:1xn-0bo-00x",
+      "name": "2 (+1.5)",
+      "longName": "Yokohama Grits (+1.5)",
+      "odds": 1.9,
+      "previousOdds": 1.95,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0d"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00w",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-00",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu",
+    "marketTypeName": "Výsledok zápasu",
+    "marketTypeDesc": null,
+    "order": 10009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match",
+    "stakeSplit": true,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00w-00",
+      "marketId": "ufo:mkt:1xn-0bo-00w",
+      "name": "0",
+      "longName": "Remíza",
+      "odds": 4.65,
+      "previousOdds": 4.5,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1k"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00w-01",
+      "marketId": "ufo:mkt:1xn-0bo-00w",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 1.33,
+      "previousOdds": 1.32,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1j"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00w-02",
+      "marketId": "ufo:mkt:1xn-0bo-00w",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 8.1,
+      "previousOdds": 7.8,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1l"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-028",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0m",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov 2. tretine 0.5",
+    "marketTypeName": "Anyang Halla počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1200035001,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period__anyang_halla_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-028-01",
+      "marketId": "ufo:mkt:1xn-0bo-028",
+      "name": "Menej ako 0.5",
+      "longName": "Menej ako 0.5",
+      "odds": 1.74,
+      "previousOdds": 1.78,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2l"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-028-00",
+      "marketId": "ufo:mkt:1xn-0bo-028",
+      "name": "Viac ako 0.5",
+      "longName": "Viac ako 0.5",
+      "odds": 1.9,
+      "previousOdds": 1.86,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2k"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-01e",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0c",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00017"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu a počet gólov v zápase 7.5",
+    "marketTypeName": "Výsledok zápasu a počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 300015029,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match_result/total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-01e-04",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "X/+ 7.5",
+      "longName": "X/+ 7.5",
+      "odds": 16.5,
+      "previousOdds": 16.0,
+      "order": {
+       "rowOrder": 5,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1x"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-00",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "X/- 7.5",
+      "longName": "X/- 7.5",
+      "odds": 4.8,
+      "previousOdds": 4.85,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1w"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-03",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "2/+ 7.5",
+      "longName": "Yokohama Grits/+ 7.5",
+      "odds": 22.0,
+      "previousOdds": 21.0,
+      "order": {
+       "rowOrder": 6,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1z"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-05",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "2/- 7.5",
+      "longName": "Yokohama Grits/- 7.5",
+      "odds": 9.3,
+      "previousOdds": 9.8,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1y"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-01",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "1/+ 7.5",
+      "longName": "Anyang Halla/+ 7.5",
+      "odds": 4.1,
+      "previousOdds": 4.05,
+      "order": {
+       "rowOrder": 4,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1v"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-02",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "1/- 7.5",
+      "longName": "Anyang Halla/- 7.5",
+      "odds": 1.57,
+      "previousOdds": 1.6,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1u"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00m",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 6",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015023,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00m-00",
+      "marketId": "ufo:mkt:1xn-0bo-00m",
+      "name": "Viac ako 6",
+      "longName": "Viac ako 6",
+      "odds": 1.66,
+      "previousOdds": 1.62,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00m-01",
+      "marketId": "ufo:mkt:1xn-0bo-00m",
+      "name": "Menej ako 6",
+      "longName": "Menej ako 6",
+      "odds": 2.0,
+      "previousOdds": 2.05,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00l",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0f",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov do rozhodnutia 5.5",
+    "marketTypeName": "Počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 130015021,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00l-01",
+      "marketId": "ufo:mkt:1xn-0bo-00l",
+      "name": "Menej ako 5.5",
+      "longName": "Menej ako 5.5",
+      "odds": 2.47,
+      "previousOdds": 2.56,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-25"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00l-00",
+      "marketId": "ufo:mkt:1xn-0bo-00l",
+      "name": "Viac ako 5.5",
+      "longName": "Viac ako 5.5",
+      "odds": 1.41,
+      "previousOdds": 1.38,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-24"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00k",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0f",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov do rozhodnutia 7.5",
+    "marketTypeName": "Počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 130015029,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00k-00",
+      "marketId": "ufo:mkt:1xn-0bo-00k",
+      "name": "Menej ako 7.5",
+      "longName": "Menej ako 7.5",
+      "odds": 1.23,
+      "previousOdds": 1.26,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-25"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00k-01",
+      "marketId": "ufo:mkt:1xn-0bo-00k",
+      "name": "Viac ako 7.5",
+      "longName": "Viac ako 7.5",
+      "odds": 3.3,
+      "previousOdds": 3.1,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-24"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00j",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-08",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits počet gólov v zápase 2.5",
+    "marketTypeName": "Yokohama Grits počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 210015009,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "yokohama_grits_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00j-00",
+      "marketId": "ufo:mkt:1xn-0bo-00j",
+      "name": "Menej ako 2.5",
+      "longName": "Menej ako 2.5",
+      "odds": 1.5,
+      "previousOdds": 1.54,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1n"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00j-01",
+      "marketId": "ufo:mkt:1xn-0bo-00j",
+      "name": "Viac ako 2.5",
+      "longName": "Viac ako 2.5",
+      "odds": 2.25,
+      "previousOdds": 2.18,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1m"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00h",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 6.5",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015025,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00h-01",
+      "marketId": "ufo:mkt:1xn-0bo-00h",
+      "name": "Menej ako 6.5",
+      "longName": "Menej ako 6.5",
+      "odds": 1.58,
+      "previousOdds": 1.62,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00h-00",
+      "marketId": "ufo:mkt:1xn-0bo-00h",
+      "name": "Viac ako 6.5",
+      "longName": "Viac ako 6.5",
+      "odds": 2.1,
+      "previousOdds": 2.05,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00g",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0g",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov do rozhodnutia 3.5 ",
+    "marketTypeName": "Anyang Halla počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 190015013,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "anyang_halla_total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00g-00",
+      "marketId": "ufo:mkt:1xn-0bo-00g",
+      "name": "Viac ako 3.5",
+      "longName": "Viac ako 3.5",
+      "odds": 1.44,
+      "previousOdds": 1.41,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-26"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00g-01",
+      "marketId": "ufo:mkt:1xn-0bo-00g",
+      "name": "Menej ako 3.5",
+      "longName": "Menej ako 3.5",
+      "odds": 2.38,
+      "previousOdds": 2.47,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-27"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-027",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0m",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov 2. tretine 1.5",
+    "marketTypeName": "Anyang Halla počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1200035005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period__anyang_halla_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-027-01",
+      "marketId": "ufo:mkt:1xn-0bo-027",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 1.1,
+      "previousOdds": 1.12,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2l"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-027-00",
+      "marketId": "ufo:mkt:1xn-0bo-027",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 5.1,
+      "previousOdds": 4.7,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2k"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00u",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-04",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Handicap v zápase -2.5",
+    "marketTypeName": "Handicap v zápase",
+    "marketTypeDesc": null,
+    "order": 260014989,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match:_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00u-01",
+      "marketId": "ufo:mkt:1xn-0bo-00u",
+      "name": "1 (-2.5)",
+      "longName": "Anyang Halla (-2.5)",
+      "odds": 2.47,
+      "previousOdds": 2.38,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0c"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00u-00",
+      "marketId": "ufo:mkt:1xn-0bo-00u",
+      "name": "2 (+2.5)",
+      "longName": "Yokohama Grits (+2.5)",
+      "odds": 1.41,
+      "previousOdds": 1.44,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0d"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-026",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0t",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok 2. tretiny - dvojtip",
+    "marketTypeName": "Výsledok 2. tretiny - dvojtip",
+    "marketTypeDesc": null,
+    "order": 1170029999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_double_chance",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-026-02",
+      "marketId": "ufo:mkt:1xn-0bo-026",
+      "name": "12",
+      "longName": "12",
+      "odds": 1.22,
+      "previousOdds": 1.25,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2z"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-026-01",
+      "marketId": "ufo:mkt:1xn-0bo-026",
+      "name": "10",
+      "longName": "10",
+      "odds": 2.5,
+      "previousOdds": 2.45,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-31"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-026-00",
+      "marketId": "ufo:mkt:1xn-0bo-026",
+      "name": "02",
+      "longName": "02",
+      "odds": 1.01,
+      "previousOdds": 1.02,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-30"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00t",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-02",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu bez remízy",
+    "marketTypeName": "Výsledok zápasu bez remízy",
+    "marketTypeDesc": null,
+    "order": 70009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "draw_no_bet",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00t-01",
+      "marketId": "ufo:mkt:1xn-0bo-00t",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 5.6,
+      "previousOdds": 5.5,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-04"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00t-00",
+      "marketId": "ufo:mkt:1xn-0bo-00t",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 1.1,
+      "previousOdds": 1.09,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-03"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00s",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0h",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits: počet gólov do rozhodnutia 1.5",
+    "marketTypeName": "Yokohama Grits počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 230015005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "yokohama_grits_total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00s-00",
+      "marketId": "ufo:mkt:1xn-0bo-00s",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 1.26,
+      "previousOdds": 1.23,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-28"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00s-01",
+      "marketId": "ufo:mkt:1xn-0bo-00s",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 3.1,
+      "previousOdds": 3.3,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-29"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00r",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 5.5",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015021,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00r-00",
+      "marketId": "ufo:mkt:1xn-0bo-00r",
+      "name": "Viac ako 5.5",
+      "longName": "Viac ako 5.5",
+      "odds": 1.41,
+      "previousOdds": 1.38,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00r-01",
+      "marketId": "ufo:mkt:1xn-0bo-00r",
+      "name": "Menej ako 5.5",
+      "longName": "Menej ako 5.5",
+      "odds": 2.47,
+      "previousOdds": 2.56,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-024",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0l",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v 2. tretine 1.5",
+    "marketTypeName": "Počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1190035005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-024-00",
+      "marketId": "ufo:mkt:1xn-0bo-024",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 1.38,
+      "previousOdds": 1.35,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2i"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-024-01",
+      "marketId": "ufo:mkt:1xn-0bo-024",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 2.56,
+      "previousOdds": 2.67,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2j"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-023",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0o",
+    "chips": [
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Každý z tímov dá gól v 2. tretine",
+    "marketTypeName": "Každý z tímov dá gól v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1240029999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_both_teams_to_score",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-023-01",
+      "marketId": "ufo:mkt:1xn-0bo-023",
+      "name": "Áno",
+      "longName": "Áno",
+      "odds": 1.9,
+      "previousOdds": 1.86,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2o"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-023-00",
+      "marketId": "ufo:mkt:1xn-0bo-023",
+      "name": "Nie",
+      "longName": "Nie",
+      "odds": 1.74,
+      "previousOdds": 1.78,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2p"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00p",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0d",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Víťaz zápasu do rozhodnutia",
+    "marketTypeName": "Víťaz zápasu do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 50009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "winner(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00p-00",
+      "marketId": "ufo:mkt:1xn-0bo-00p",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 1.16,
+      "previousOdds": 1.14,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-20"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00p-01",
+      "marketId": "ufo:mkt:1xn-0bo-00p",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 4.05,
+      "previousOdds": 4.35,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-21"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-019",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-04",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Handicap v zápase -1",
+    "marketTypeName": "Handicap v zápase",
+    "marketTypeDesc": null,
+    "order": 260014995,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match:_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-019-01",
+      "marketId": "ufo:mkt:1xn-0bo-019",
+      "name": "1 (-1)",
+      "longName": "Anyang Halla (-1)",
+      "odds": 1.44,
+      "previousOdds": 1.41,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0c"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-019-00",
+      "marketId": "ufo:mkt:1xn-0bo-019",
+      "name": "2 (+1)",
+      "longName": "Yokohama Grits (+1)",
+      "odds": 2.38,
+      "previousOdds": 2.47,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0d"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-018",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-3m",
+    "chips": [],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Presný výsledok zápasu",
+    "marketTypeName": "Presný výsledok zápasu",
+    "marketTypeDesc": null,
+    "order": 21474836470009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "correct_score",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-018-03",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:4",
+      "longName": "1:4",
+      "odds": 1.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 29,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f9"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-04",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:3",
+      "longName": "4:3",
+      "odds": 15.0,
+      "previousOdds": 14.5,
+      "order": {
+       "rowOrder": 13,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fq"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0d",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:3",
+      "longName": "3:3",
+      "odds": 9.3,
+      "previousOdds": 9.5,
+      "order": {
+       "rowOrder": 19,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fk"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-05",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:4",
+      "longName": "0:4",
+      "odds": 1.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 25,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f3"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0f",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:3",
+      "longName": "5:3",
+      "odds": 18.5,
+      "previousOdds": 18.0,
+      "order": {
+       "rowOrder": 14,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fw"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0g",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:3",
+      "longName": "0:3",
+      "odds": 1.0,
+      "previousOdds": 80.0,
+      "order": {
+       "rowOrder": 24,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f2"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0n",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:2",
+      "longName": "5:2",
+      "odds": 9.3,
+      "previousOdds": 9.0,
+      "order": {
+       "rowOrder": 12,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fv"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0a",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:3",
+      "longName": "2:3",
+      "odds": 26.0,
+      "previousOdds": 27.0,
+      "order": {
+       "rowOrder": 31,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fe"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-06",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:3",
+      "longName": "1:3",
+      "odds": 1.0,
+      "previousOdds": 95.0,
+      "order": {
+       "rowOrder": 28,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f8"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-01",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:2",
+      "longName": "2:2",
+      "odds": 11.0,
+      "previousOdds": 11.5,
+      "order": {
+       "rowOrder": 18,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fd"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-02",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:2",
+      "longName": "1:2",
+      "odds": 1.0,
+      "previousOdds": 50.0,
+      "order": {
+       "rowOrder": 27,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f7"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0k",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:4",
+      "longName": "3:4",
+      "odds": 32.0,
+      "previousOdds": 33.0,
+      "order": {
+       "rowOrder": 34,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fl"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-08",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:4",
+      "longName": "2:4",
+      "odds": 45.0,
+      "previousOdds": 50.0,
+      "order": {
+       "rowOrder": 32,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-ff"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0m",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:2",
+      "longName": "3:2",
+      "odds": 9.3,
+      "previousOdds": 9.8,
+      "order": {
+       "rowOrder": 10,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fj"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0s",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:1",
+      "longName": "4:1",
+      "odds": 9.0,
+      "previousOdds": 9.3,
+      "order": {
+       "rowOrder": 8,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fo"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0y",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:1",
+      "longName": "3:1",
+      "odds": 13.5,
+      "previousOdds": 14.0,
+      "order": {
+       "rowOrder": 7,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fi"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0b",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:2",
+      "longName": "0:2",
+      "odds": 1.0,
+      "previousOdds": 60.0,
+      "order": {
+       "rowOrder": 23,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f1"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0j",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:1",
+      "longName": "5:1",
+      "odds": 16.0,
+      "previousOdds": 15.5,
+      "order": {
+       "rowOrder": 9,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fu"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0l",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:1",
+      "longName": "0:1",
+      "odds": 1.0,
+      "previousOdds": 50.0,
+      "order": {
+       "rowOrder": 22,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f0"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-09",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:1",
+      "longName": "2:1",
+      "odds": 21.0,
+      "previousOdds": 22.0,
+      "order": {
+       "rowOrder": 6,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fc"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0i",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:1",
+      "longName": "1:1",
+      "odds": 1.0,
+      "previousOdds": 23.0,
+      "order": {
+       "rowOrder": 17,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f6"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-00",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:5",
+      "longName": "3:5",
+      "odds": 70.0,
+      "previousOdds": 65.0,
+      "order": {
+       "rowOrder": 35,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fm"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0c",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:5",
+      "longName": "2:5",
+      "odds": 95.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 33,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fg"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0w",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:5",
+      "longName": "5:5",
+      "odds": 100.0,
+      "previousOdds": 95.0,
+      "order": {
+       "rowOrder": 21,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fy"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0e",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:5",
+      "longName": "4:5",
+      "odds": 100.0,
+      "previousOdds": 95.0,
+      "order": {
+       "rowOrder": 36,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fs"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0r",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:4",
+      "longName": "5:4",
+      "odds": 50.0,
+      "previousOdds": 45.0,
+      "order": {
+       "rowOrder": 15,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fx"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0p",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:4",
+      "longName": "4:4",
+      "odds": 22.0,
+      "previousOdds": 21.0,
+      "order": {
+       "rowOrder": 20,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fr"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0h",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:5",
+      "longName": "1:5",
+      "odds": 1.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 30,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fa"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0v",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:5",
+      "longName": "0:5",
+      "odds": 1.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 26,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f4"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0x",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "iný",
+      "longName": "iný",
+      "odds": 4.95,
+      "previousOdds": 4.9,
+      "order": {
+       "rowOrder": 37,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fz"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0t",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:0",
+      "longName": "3:0",
+      "odds": 1.0,
+      "previousOdds": 12.0,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fh"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-07",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:0",
+      "longName": "2:0",
+      "odds": 1.0,
+      "previousOdds": 40.0,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fb"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-10",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:2",
+      "longName": "4:2",
+      "odds": 9.0,
+      "previousOdds": 9.3,
+      "order": {
+       "rowOrder": 11,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fp"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0q",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:0",
+      "longName": "5:0",
+      "odds": 1.0,
+      "previousOdds": 16.0,
+      "order": {
+       "rowOrder": 5,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-ft"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0u",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:0",
+      "longName": "4:0",
+      "odds": 1.0,
+      "previousOdds": 11.5,
+      "order": {
+       "rowOrder": 4,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fn"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0z",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:0",
+      "longName": "1:0",
+      "odds": 1.0,
+      "previousOdds": 45.0,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f5"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0o",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:0",
+      "longName": "0:0",
+      "odds": 1.0,
+      "previousOdds": 60.0,
+      "order": {
+       "rowOrder": 16,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-ez"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00b",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0h",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits: počet gólov do rozhodnutia 2.5",
+    "marketTypeName": "Yokohama Grits počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 230015009,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "yokohama_grits_total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00b-00",
+      "marketId": "ufo:mkt:1xn-0bo-00b",
+      "name": "Menej ako 2.5",
+      "longName": "Menej ako 2.5",
+      "odds": 1.58,
+      "previousOdds": 1.62,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-29"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00b-01",
+      "marketId": "ufo:mkt:1xn-0bo-00b",
+      "name": "Viac ako 2.5",
+      "longName": "Viac ako 2.5",
+      "odds": 2.1,
+      "previousOdds": 2.05,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-28"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   }
+  ]
+ },
+ "1371": {
+  "t_req": 1794481469.678,
+  "t_resp": 1794481469.731,
+  "body": [
+   {
+    "id": "ufo:mkt:1xn-0bo-013",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0f",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov do rozhodnutia 6.5",
+    "marketTypeName": "Počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 130015025,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-013-00",
+      "marketId": "ufo:mkt:1xn-0bo-013",
+      "name": "Menej ako 6.5",
+      "longName": "Menej ako 6.5",
+      "odds": 1.86,
+      "previousOdds": 1.9,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-25"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-013-01",
+      "marketId": "ufo:mkt:1xn-0bo-013",
+      "name": "Viac ako 6.5",
+      "longName": "Viac ako 6.5",
+      "odds": 1.78,
+      "previousOdds": 1.74,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-24"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-011",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0c",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00017"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu a počet gólov v zápase 5.5",
+    "marketTypeName": "Výsledok zápasu a počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 300015021,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match_result/total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-011-04",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "1/+ 5.5",
+      "longName": "Anyang Halla/+ 5.5",
+      "odds": 1.8,
+      "previousOdds": 1.75,
+      "order": {
+       "rowOrder": 4,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1v"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-02",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "X/- 5.5",
+      "longName": "X/- 5.5",
+      "odds": 10.5,
+      "previousOdds": 11.0,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1w"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-00",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "X/+ 5.5",
+      "longName": "X/+ 5.5",
+      "odds": 5.9,
+      "previousOdds": 5.8,
+      "order": {
+       "rowOrder": 5,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1x"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-05",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "2/- 5.5",
+      "longName": "Yokohama Grits/- 5.5",
+      "odds": 25.0,
+      "previousOdds": 26.0,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1y"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-03",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "2/+ 5.5",
+      "longName": "Yokohama Grits/+ 5.5",
+      "odds": 9.3,
+      "previousOdds": 9.0,
+      "order": {
+       "rowOrder": 6,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1z"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-011-01",
+      "marketId": "ufo:mkt:1xn-0bo-011",
+      "name": "1/- 5.5",
+      "longName": "Anyang Halla/- 5.5",
+      "odds": 3.0,
+      "previousOdds": 3.05,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1u"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-008",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-08",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits počet gólov v zápase 1.5",
+    "marketTypeName": "Yokohama Grits počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 210015005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "yokohama_grits_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-008-01",
+      "marketId": "ufo:mkt:1xn-0bo-008",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 3.1,
+      "previousOdds": 3.3,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1n"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-008-00",
+      "marketId": "ufo:mkt:1xn-0bo-008",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 1.26,
+      "previousOdds": 1.23,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1m"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-007",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0g",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov do rozhodnutia 4.5 ",
+    "marketTypeName": "Anyang Halla počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 190015017,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "anyang_halla_total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-007-01",
+      "marketId": "ufo:mkt:1xn-0bo-007",
+      "name": "Menej ako 4.5",
+      "longName": "Menej ako 4.5",
+      "odds": 1.41,
+      "previousOdds": 1.44,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-27"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-007-00",
+      "marketId": "ufo:mkt:1xn-0bo-007",
+      "name": "Viac ako 4.5",
+      "longName": "Viac ako 4.5",
+      "odds": 2.47,
+      "previousOdds": 2.38,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-26"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02m",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0k",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Ktorý tým dá 2. gól v 2. tretine",
+    "marketTypeName": "Ktorý tím dá 2. gól v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1340035007,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_2nd_goal",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02m-00",
+      "marketId": "ufo:mkt:1xn-0bo-02m",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 3.15,
+      "previousOdds": 3.1,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2h"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02m-02",
+      "marketId": "ufo:mkt:1xn-0bo-02m",
+      "name": "Nikto",
+      "longName": "Nikto",
+      "odds": 2.7,
+      "previousOdds": 2.75,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2g"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02m-01",
+      "marketId": "ufo:mkt:1xn-0bo-02m",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 2.3,
+      "previousOdds": 2.25,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02l",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0u",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Ktorý tím dá 4. gól v zápase",
+    "marketTypeName": "Ktorý tím dá 4.gól v zápase",
+    "marketTypeDesc": null,
+    "order": 100015015,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "4thgoal",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02l-01",
+      "marketId": "ufo:mkt:1xn-0bo-02l",
+      "name": "Nikto",
+      "longName": "Nikto",
+      "odds": 24.0,
+      "previousOdds": 25.0,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-33"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02l-02",
+      "marketId": "ufo:mkt:1xn-0bo-02l",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 1.65,
+      "previousOdds": 1.6,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-32"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02l-00",
+      "marketId": "ufo:mkt:1xn-0bo-02l",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 2.2,
+      "previousOdds": 2.25,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-34"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02j",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0n",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits: počet gólov 2. tretine 2.5",
+    "marketTypeName": "Yokohama Grits: počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1220035009,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period__yokohama_grits_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02j-00",
+      "marketId": "ufo:mkt:1xn-0bo-02j",
+      "name": "Viac ako 2.5",
+      "longName": "Viac ako 2.5",
+      "odds": 7.2,
+      "previousOdds": 6.7,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2m"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02j-01",
+      "marketId": "ufo:mkt:1xn-0bo-02j",
+      "name": "Menej ako 2.5",
+      "longName": "Menej ako 2.5",
+      "odds": 1.04,
+      "previousOdds": 1.05,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2n"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02i",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0r",
+    "chips": [
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "2. Period - Handicap",
+    "marketTypeName": "Handicap v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1260035005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02i-00",
+      "marketId": "ufo:mkt:1xn-0bo-02i",
+      "name": "2 (-1.5)",
+      "longName": "Yokohama Grits (-1.5)",
+      "odds": 3.5,
+      "previousOdds": 3.3,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2w"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02i-01",
+      "marketId": "ufo:mkt:1xn-0bo-02i",
+      "name": "1 (+1.5)",
+      "longName": "Anyang Halla (+1.5)",
+      "odds": 1.2,
+      "previousOdds": 1.23,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2v"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02h",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0l",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v 2. tretine 2.5",
+    "marketTypeName": "Počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1190035009,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02h-01",
+      "marketId": "ufo:mkt:1xn-0bo-02h",
+      "name": "Viac ako 2.5",
+      "longName": "Viac ako 2.5",
+      "odds": 2.67,
+      "previousOdds": 2.56,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2i"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02h-00",
+      "marketId": "ufo:mkt:1xn-0bo-02h",
+      "name": "Menej ako 2.5",
+      "longName": "Menej ako 2.5",
+      "odds": 1.35,
+      "previousOdds": 1.38,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2j"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-005",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-06",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov v zápase 3.5",
+    "marketTypeName": "Anyang Halla počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 170015013,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "anyang_halla_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-005-00",
+      "marketId": "ufo:mkt:1xn-0bo-005",
+      "name": "Viac ako 3.5",
+      "longName": "Viac ako 3.5",
+      "odds": 1.54,
+      "previousOdds": 1.5,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1h"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-005-01",
+      "marketId": "ufo:mkt:1xn-0bo-005",
+      "name": "Menej ako 3.5",
+      "longName": "Menej ako 3.5",
+      "odds": 2.18,
+      "previousOdds": 2.25,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1i"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-004",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 7.5",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015029,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-004-01",
+      "marketId": "ufo:mkt:1xn-0bo-004",
+      "name": "Viac ako 7.5",
+      "longName": "Viac ako 7.5",
+      "odds": 3.3,
+      "previousOdds": 3.1,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-004-00",
+      "marketId": "ufo:mkt:1xn-0bo-004",
+      "name": "Menej ako 7.5",
+      "longName": "Menej ako 7.5",
+      "odds": 1.23,
+      "previousOdds": 1.26,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-003",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-06",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov v zápase 4.5",
+    "marketTypeName": "Anyang Halla počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 170015017,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "anyang_halla_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-003-01",
+      "marketId": "ufo:mkt:1xn-0bo-003",
+      "name": "Menej ako 4.5",
+      "longName": "Menej ako 4.5",
+      "odds": 1.38,
+      "previousOdds": 1.41,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1i"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-003-00",
+      "marketId": "ufo:mkt:1xn-0bo-003",
+      "name": "Viac ako 4.5",
+      "longName": "Viac ako 4.5",
+      "odds": 2.56,
+      "previousOdds": 2.47,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1h"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-002",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-01",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu - dvojtip",
+    "marketTypeName": "Výsledok zápasu - dvojtip",
+    "marketTypeDesc": null,
+    "order": 30009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match_-_double_chance",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-002-02",
+      "marketId": "ufo:mkt:1xn-0bo-002",
+      "name": "10",
+      "longName": "10",
+      "odds": 1.04,
+      "previousOdds": 1.02,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-02"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-002-01",
+      "marketId": "ufo:mkt:1xn-0bo-002",
+      "name": "12",
+      "longName": "12",
+      "odds": 1.16,
+      "previousOdds": 1.12,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-00"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-002-00",
+      "marketId": "ufo:mkt:1xn-0bo-002",
+      "name": "02",
+      "longName": "02",
+      "odds": 2.85,
+      "previousOdds": 2.9,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-01"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02f",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0j",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok 2. tretiny",
+    "marketTypeName": "Výsledok 2. tretiny",
+    "marketTypeDesc": null,
+    "order": 1160029999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02f-02",
+      "marketId": "ufo:mkt:1xn-0bo-02f",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 1.42,
+      "previousOdds": 1.45,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02f-00",
+      "marketId": "ufo:mkt:1xn-0bo-02f",
+      "name": "0",
+      "longName": "Remíza",
+      "odds": 3.5,
+      "previousOdds": 3.45,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2d"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02f-01",
+      "marketId": "ufo:mkt:1xn-0bo-02f",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 8.8,
+      "previousOdds": 8.5,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2c"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02b",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0l",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v 2. tretine 2",
+    "marketTypeName": "Počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1190035007,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02b-01",
+      "marketId": "ufo:mkt:1xn-0bo-02b",
+      "name": "Menej ako 2",
+      "longName": "Menej ako 2",
+      "odds": 1.78,
+      "previousOdds": 1.82,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2j"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02b-00",
+      "marketId": "ufo:mkt:1xn-0bo-02b",
+      "name": "Viac ako 2",
+      "longName": "Viac ako 2",
+      "odds": 1.86,
+      "previousOdds": 1.82,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2i"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-02a",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0n",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits: počet gólov 2. tretine 1.5",
+    "marketTypeName": "Yokohama Grits: počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1220035005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period__yokohama_grits_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-02a-01",
+      "marketId": "ufo:mkt:1xn-0bo-02a",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 1.47,
+      "previousOdds": 1.5,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2n"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-02a-00",
+      "marketId": "ufo:mkt:1xn-0bo-02a",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 2.31,
+      "previousOdds": 2.25,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2m"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-01l",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 7",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015027,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-01l-00",
+      "marketId": "ufo:mkt:1xn-0bo-01l",
+      "name": "Viac ako 7",
+      "longName": "Viac ako 7",
+      "odds": 2.8,
+      "previousOdds": 2.67,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01l-01",
+      "marketId": "ufo:mkt:1xn-0bo-01l",
+      "name": "Menej ako 7",
+      "longName": "Menej ako 7",
+      "odds": 1.32,
+      "previousOdds": 1.35,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-01h",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0c",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00017"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu a počet gólov v zápase 3.5",
+    "marketTypeName": "Výsledok zápasu a počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 300015013,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match_result/total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-01h-02",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "2/+ 3.5",
+      "longName": "Yokohama Grits/+ 3.5",
+      "odds": 7.0,
+      "previousOdds": 6.8,
+      "order": {
+       "rowOrder": 6,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1z"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-05",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "2/- 3.5",
+      "longName": "Yokohama Grits/- 3.5",
+      "odds": 1.0,
+      "previousOdds": 45.0,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1y"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-04",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "X/+ 3.5",
+      "longName": "X/+ 3.5",
+      "odds": 3.95,
+      "previousOdds": 4.0,
+      "order": {
+       "rowOrder": 5,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1x"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-01",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "X/- 3.5",
+      "longName": "X/- 3.5",
+      "odds": 1.0,
+      "previousOdds": 21.0,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1w"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-00",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "1/+ 3.5",
+      "longName": "Anyang Halla/+ 3.5",
+      "odds": 1.35,
+      "previousOdds": 1.32,
+      "order": {
+       "rowOrder": 4,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1v"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01h-03",
+      "marketId": "ufo:mkt:1xn-0bo-01h",
+      "name": "1/- 3.5",
+      "longName": "Anyang Halla/- 3.5",
+      "odds": 20.0,
+      "previousOdds": 21.0,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1u"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-01g",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-04",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Handicap v zápase -2",
+    "marketTypeName": "Handicap v zápase",
+    "marketTypeDesc": null,
+    "order": 260014991,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match:_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-01g-00",
+      "marketId": "ufo:mkt:1xn-0bo-01g",
+      "name": "1 (-2)",
+      "longName": "Anyang Halla (-2)",
+      "odds": 2.1,
+      "previousOdds": 2.05,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0c"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01g-01",
+      "marketId": "ufo:mkt:1xn-0bo-01g",
+      "name": "2 (+2)",
+      "longName": "Yokohama Grits (+2)",
+      "odds": 1.58,
+      "previousOdds": 1.62,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0d"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00x",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-04",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Handicap v zápase -1.5",
+    "marketTypeName": "Handicap v zápase",
+    "marketTypeDesc": null,
+    "order": 260014993,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match:_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00x-01",
+      "marketId": "ufo:mkt:1xn-0bo-00x",
+      "name": "1 (-1.5)",
+      "longName": "Anyang Halla (-1.5)",
+      "odds": 1.74,
+      "previousOdds": 1.7,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0c"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00x-00",
+      "marketId": "ufo:mkt:1xn-0bo-00x",
+      "name": "2 (+1.5)",
+      "longName": "Yokohama Grits (+1.5)",
+      "odds": 1.9,
+      "previousOdds": 1.95,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0d"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00w",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-00",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu",
+    "marketTypeName": "Výsledok zápasu",
+    "marketTypeDesc": null,
+    "order": 10009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match",
+    "stakeSplit": true,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00w-00",
+      "marketId": "ufo:mkt:1xn-0bo-00w",
+      "name": "0",
+      "longName": "Remíza",
+      "odds": 4.65,
+      "previousOdds": 4.5,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1k"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00w-01",
+      "marketId": "ufo:mkt:1xn-0bo-00w",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 1.33,
+      "previousOdds": 1.32,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1j"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00w-02",
+      "marketId": "ufo:mkt:1xn-0bo-00w",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 8.1,
+      "previousOdds": 7.8,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1l"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-028",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0m",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov 2. tretine 0.5",
+    "marketTypeName": "Anyang Halla počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1200035001,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period__anyang_halla_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-028-01",
+      "marketId": "ufo:mkt:1xn-0bo-028",
+      "name": "Menej ako 0.5",
+      "longName": "Menej ako 0.5",
+      "odds": 1.74,
+      "previousOdds": 1.78,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2l"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-028-00",
+      "marketId": "ufo:mkt:1xn-0bo-028",
+      "name": "Viac ako 0.5",
+      "longName": "Viac ako 0.5",
+      "odds": 1.9,
+      "previousOdds": 1.86,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2k"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-01e",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0c",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00017"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu a počet gólov v zápase 7.5",
+    "marketTypeName": "Výsledok zápasu a počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 300015029,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match_result/total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-01e-04",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "X/+ 7.5",
+      "longName": "X/+ 7.5",
+      "odds": 16.5,
+      "previousOdds": 16.0,
+      "order": {
+       "rowOrder": 5,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1x"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-00",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "X/- 7.5",
+      "longName": "X/- 7.5",
+      "odds": 4.8,
+      "previousOdds": 4.85,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1w"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-03",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "2/+ 7.5",
+      "longName": "Yokohama Grits/+ 7.5",
+      "odds": 22.0,
+      "previousOdds": 21.0,
+      "order": {
+       "rowOrder": 6,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1z"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-05",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "2/- 7.5",
+      "longName": "Yokohama Grits/- 7.5",
+      "odds": 9.3,
+      "previousOdds": 9.8,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1y"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-01",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "1/+ 7.5",
+      "longName": "Anyang Halla/+ 7.5",
+      "odds": 4.1,
+      "previousOdds": 4.05,
+      "order": {
+       "rowOrder": 4,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1v"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-01e-02",
+      "marketId": "ufo:mkt:1xn-0bo-01e",
+      "name": "1/- 7.5",
+      "longName": "Anyang Halla/- 7.5",
+      "odds": 1.57,
+      "previousOdds": 1.6,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1u"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00m",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 6",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015023,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00m-00",
+      "marketId": "ufo:mkt:1xn-0bo-00m",
+      "name": "Viac ako 6",
+      "longName": "Viac ako 6",
+      "odds": 1.66,
+      "previousOdds": 1.62,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00m-01",
+      "marketId": "ufo:mkt:1xn-0bo-00m",
+      "name": "Menej ako 6",
+      "longName": "Menej ako 6",
+      "odds": 2.0,
+      "previousOdds": 2.05,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00l",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0f",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov do rozhodnutia 5.5",
+    "marketTypeName": "Počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 130015021,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00l-01",
+      "marketId": "ufo:mkt:1xn-0bo-00l",
+      "name": "Menej ako 5.5",
+      "longName": "Menej ako 5.5",
+      "odds": 2.47,
+      "previousOdds": 2.56,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-25"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00l-00",
+      "marketId": "ufo:mkt:1xn-0bo-00l",
+      "name": "Viac ako 5.5",
+      "longName": "Viac ako 5.5",
+      "odds": 1.41,
+      "previousOdds": 1.38,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-24"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00k",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0f",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov do rozhodnutia 7.5",
+    "marketTypeName": "Počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 130015029,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00k-00",
+      "marketId": "ufo:mkt:1xn-0bo-00k",
+      "name": "Menej ako 7.5",
+      "longName": "Menej ako 7.5",
+      "odds": 1.23,
+      "previousOdds": 1.26,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-25"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00k-01",
+      "marketId": "ufo:mkt:1xn-0bo-00k",
+      "name": "Viac ako 7.5",
+      "longName": "Viac ako 7.5",
+      "odds": 3.3,
+      "previousOdds": 3.1,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-24"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00j",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-08",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits počet gólov v zápase 2.5",
+    "marketTypeName": "Yokohama Grits počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 210015009,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "yokohama_grits_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00j-00",
+      "marketId": "ufo:mkt:1xn-0bo-00j",
+      "name": "Menej ako 2.5",
+      "longName": "Menej ako 2.5",
+      "odds": 1.5,
+      "previousOdds": 1.54,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1n"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00j-01",
+      "marketId": "ufo:mkt:1xn-0bo-00j",
+      "name": "Viac ako 2.5",
+      "longName": "Viac ako 2.5",
+      "odds": 2.25,
+      "previousOdds": 2.18,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-1m"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00h",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 6.5",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015025,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00h-01",
+      "marketId": "ufo:mkt:1xn-0bo-00h",
+      "name": "Menej ako 6.5",
+      "longName": "Menej ako 6.5",
+      "odds": 1.58,
+      "previousOdds": 1.62,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00h-00",
+      "marketId": "ufo:mkt:1xn-0bo-00h",
+      "name": "Viac ako 6.5",
+      "longName": "Viac ako 6.5",
+      "odds": 2.1,
+      "previousOdds": 2.05,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00g",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0g",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov do rozhodnutia 3.5 ",
+    "marketTypeName": "Anyang Halla počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 190015013,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "anyang_halla_total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00g-00",
+      "marketId": "ufo:mkt:1xn-0bo-00g",
+      "name": "Viac ako 3.5",
+      "longName": "Viac ako 3.5",
+      "odds": 1.44,
+      "previousOdds": 1.41,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-26"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00g-01",
+      "marketId": "ufo:mkt:1xn-0bo-00g",
+      "name": "Menej ako 3.5",
+      "longName": "Menej ako 3.5",
+      "odds": 2.38,
+      "previousOdds": 2.47,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-27"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-027",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0m",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Anyang Halla: počet gólov 2. tretine 1.5",
+    "marketTypeName": "Anyang Halla počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1200035005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period__anyang_halla_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-027-01",
+      "marketId": "ufo:mkt:1xn-0bo-027",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 1.1,
+      "previousOdds": 1.12,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2l"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-027-00",
+      "marketId": "ufo:mkt:1xn-0bo-027",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 5.1,
+      "previousOdds": 4.7,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2k"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00u",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-04",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Handicap v zápase -2.5",
+    "marketTypeName": "Handicap v zápase",
+    "marketTypeDesc": null,
+    "order": 260014989,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match:_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00u-01",
+      "marketId": "ufo:mkt:1xn-0bo-00u",
+      "name": "1 (-2.5)",
+      "longName": "Anyang Halla (-2.5)",
+      "odds": 2.47,
+      "previousOdds": 2.38,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0c"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00u-00",
+      "marketId": "ufo:mkt:1xn-0bo-00u",
+      "name": "2 (+2.5)",
+      "longName": "Yokohama Grits (+2.5)",
+      "odds": 1.41,
+      "previousOdds": 1.44,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0d"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-026",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0t",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok 2. tretiny - dvojtip",
+    "marketTypeName": "Výsledok 2. tretiny - dvojtip",
+    "marketTypeDesc": null,
+    "order": 1170029999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_double_chance",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-026-02",
+      "marketId": "ufo:mkt:1xn-0bo-026",
+      "name": "12",
+      "longName": "12",
+      "odds": 1.22,
+      "previousOdds": 1.25,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2z"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-026-01",
+      "marketId": "ufo:mkt:1xn-0bo-026",
+      "name": "10",
+      "longName": "10",
+      "odds": 2.5,
+      "previousOdds": 2.45,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-31"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-026-00",
+      "marketId": "ufo:mkt:1xn-0bo-026",
+      "name": "02",
+      "longName": "02",
+      "odds": 1.01,
+      "previousOdds": 1.02,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-30"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00t",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-02",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Výsledok zápasu bez remízy",
+    "marketTypeName": "Výsledok zápasu bez remízy",
+    "marketTypeDesc": null,
+    "order": 70009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "draw_no_bet",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00t-01",
+      "marketId": "ufo:mkt:1xn-0bo-00t",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 5.6,
+      "previousOdds": 5.5,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-04"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00t-00",
+      "marketId": "ufo:mkt:1xn-0bo-00t",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 1.1,
+      "previousOdds": 1.09,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-03"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00s",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0h",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits: počet gólov do rozhodnutia 1.5",
+    "marketTypeName": "Yokohama Grits počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 230015005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "yokohama_grits_total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00s-00",
+      "marketId": "ufo:mkt:1xn-0bo-00s",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 1.26,
+      "previousOdds": 1.23,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-28"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00s-01",
+      "marketId": "ufo:mkt:1xn-0bo-00s",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 3.1,
+      "previousOdds": 3.3,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-29"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00r",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-05",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v zápase 5.5",
+    "marketTypeName": "Počet gólov v zápase",
+    "marketTypeDesc": null,
+    "order": 110015021,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00r-00",
+      "marketId": "ufo:mkt:1xn-0bo-00r",
+      "name": "Viac ako 5.5",
+      "longName": "Viac ako 5.5",
+      "odds": 1.41,
+      "previousOdds": 1.38,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0e"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00r-01",
+      "marketId": "ufo:mkt:1xn-0bo-00r",
+      "name": "Menej ako 5.5",
+      "longName": "Menej ako 5.5",
+      "odds": 2.47,
+      "previousOdds": 2.56,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0f"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-024",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0l",
+    "chips": [
+     "ufo:tag:00011",
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Počet gólov v 2. tretine 1.5",
+    "marketTypeName": "Počet gólov v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1190035005,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_total_goals",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-024-00",
+      "marketId": "ufo:mkt:1xn-0bo-024",
+      "name": "Viac ako 1.5",
+      "longName": "Viac ako 1.5",
+      "odds": 1.38,
+      "previousOdds": 1.35,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2i"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-024-01",
+      "marketId": "ufo:mkt:1xn-0bo-024",
+      "name": "Menej ako 1.5",
+      "longName": "Menej ako 1.5",
+      "odds": 2.56,
+      "previousOdds": 2.67,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2j"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-023",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0o",
+    "chips": [
+     "ufo:tag:00014"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Každý z tímov dá gól v 2. tretine",
+    "marketTypeName": "Každý z tímov dá gól v 2. tretine",
+    "marketTypeDesc": null,
+    "order": 1240029999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "2nd_period_-_both_teams_to_score",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-023-01",
+      "marketId": "ufo:mkt:1xn-0bo-023",
+      "name": "Áno",
+      "longName": "Áno",
+      "odds": 1.9,
+      "previousOdds": 1.86,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2o"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-023-00",
+      "marketId": "ufo:mkt:1xn-0bo-023",
+      "name": "Nie",
+      "longName": "Nie",
+      "odds": 1.74,
+      "previousOdds": 1.78,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-2p"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00p",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0d",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Víťaz zápasu do rozhodnutia",
+    "marketTypeName": "Víťaz zápasu do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 50009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "winner(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": true,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00p-00",
+      "marketId": "ufo:mkt:1xn-0bo-00p",
+      "name": "1",
+      "longName": "Anyang Halla",
+      "odds": 1.16,
+      "previousOdds": 1.14,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-20"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00p-01",
+      "marketId": "ufo:mkt:1xn-0bo-00p",
+      "name": "2",
+      "longName": "Yokohama Grits",
+      "odds": 4.05,
+      "previousOdds": 4.35,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-21"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-019",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-04",
+    "chips": [
+     "ufo:tag:00010"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Handicap v zápase -1",
+    "marketTypeName": "Handicap v zápase",
+    "marketTypeDesc": null,
+    "order": 260014995,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "match:_handicap",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-019-01",
+      "marketId": "ufo:mkt:1xn-0bo-019",
+      "name": "1 (-1)",
+      "longName": "Anyang Halla (-1)",
+      "odds": 1.44,
+      "previousOdds": 1.41,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0c"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-019-00",
+      "marketId": "ufo:mkt:1xn-0bo-019",
+      "name": "2 (+1)",
+      "longName": "Yokohama Grits (+1)",
+      "odds": 2.38,
+      "previousOdds": 2.47,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-0d"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-018",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-3m",
+    "chips": [],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Presný výsledok zápasu",
+    "marketTypeName": "Presný výsledok zápasu",
+    "marketTypeDesc": null,
+    "order": 21474836470009999,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "correct_score",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-018-03",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:4",
+      "longName": "1:4",
+      "odds": 1.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 29,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f9"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-04",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:3",
+      "longName": "4:3",
+      "odds": 15.0,
+      "previousOdds": 14.5,
+      "order": {
+       "rowOrder": 13,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fq"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0d",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:3",
+      "longName": "3:3",
+      "odds": 9.3,
+      "previousOdds": 9.5,
+      "order": {
+       "rowOrder": 19,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fk"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-05",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:4",
+      "longName": "0:4",
+      "odds": 1.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 25,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f3"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0f",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:3",
+      "longName": "5:3",
+      "odds": 18.5,
+      "previousOdds": 18.0,
+      "order": {
+       "rowOrder": 14,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fw"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0g",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:3",
+      "longName": "0:3",
+      "odds": 1.0,
+      "previousOdds": 80.0,
+      "order": {
+       "rowOrder": 24,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f2"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0n",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:2",
+      "longName": "5:2",
+      "odds": 9.3,
+      "previousOdds": 9.0,
+      "order": {
+       "rowOrder": 12,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fv"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0a",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:3",
+      "longName": "2:3",
+      "odds": 26.0,
+      "previousOdds": 27.0,
+      "order": {
+       "rowOrder": 31,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fe"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-06",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:3",
+      "longName": "1:3",
+      "odds": 1.0,
+      "previousOdds": 95.0,
+      "order": {
+       "rowOrder": 28,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f8"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-01",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:2",
+      "longName": "2:2",
+      "odds": 11.0,
+      "previousOdds": 11.5,
+      "order": {
+       "rowOrder": 18,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fd"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-02",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:2",
+      "longName": "1:2",
+      "odds": 1.0,
+      "previousOdds": 50.0,
+      "order": {
+       "rowOrder": 27,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f7"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0k",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:4",
+      "longName": "3:4",
+      "odds": 32.0,
+      "previousOdds": 33.0,
+      "order": {
+       "rowOrder": 34,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fl"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-08",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:4",
+      "longName": "2:4",
+      "odds": 45.0,
+      "previousOdds": 50.0,
+      "order": {
+       "rowOrder": 32,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-ff"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0m",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:2",
+      "longName": "3:2",
+      "odds": 9.3,
+      "previousOdds": 9.8,
+      "order": {
+       "rowOrder": 10,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fj"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0s",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:1",
+      "longName": "4:1",
+      "odds": 9.0,
+      "previousOdds": 9.3,
+      "order": {
+       "rowOrder": 8,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fo"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0y",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:1",
+      "longName": "3:1",
+      "odds": 13.5,
+      "previousOdds": 14.0,
+      "order": {
+       "rowOrder": 7,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fi"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0b",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:2",
+      "longName": "0:2",
+      "odds": 1.0,
+      "previousOdds": 60.0,
+      "order": {
+       "rowOrder": 23,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f1"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0j",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:1",
+      "longName": "5:1",
+      "odds": 16.0,
+      "previousOdds": 15.5,
+      "order": {
+       "rowOrder": 9,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fu"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0l",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:1",
+      "longName": "0:1",
+      "odds": 1.0,
+      "previousOdds": 50.0,
+      "order": {
+       "rowOrder": 22,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f0"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-09",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:1",
+      "longName": "2:1",
+      "odds": 21.0,
+      "previousOdds": 22.0,
+      "order": {
+       "rowOrder": 6,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fc"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0i",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:1",
+      "longName": "1:1",
+      "odds": 1.0,
+      "previousOdds": 23.0,
+      "order": {
+       "rowOrder": 17,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f6"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-00",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:5",
+      "longName": "3:5",
+      "odds": 70.0,
+      "previousOdds": 65.0,
+      "order": {
+       "rowOrder": 35,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fm"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0c",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:5",
+      "longName": "2:5",
+      "odds": 95.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 33,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fg"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0w",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:5",
+      "longName": "5:5",
+      "odds": 100.0,
+      "previousOdds": 95.0,
+      "order": {
+       "rowOrder": 21,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fy"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0e",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:5",
+      "longName": "4:5",
+      "odds": 100.0,
+      "previousOdds": 95.0,
+      "order": {
+       "rowOrder": 36,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fs"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0r",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:4",
+      "longName": "5:4",
+      "odds": 50.0,
+      "previousOdds": 45.0,
+      "order": {
+       "rowOrder": 15,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fx"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0p",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:4",
+      "longName": "4:4",
+      "odds": 22.0,
+      "previousOdds": 21.0,
+      "order": {
+       "rowOrder": 20,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fr"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0h",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:5",
+      "longName": "1:5",
+      "odds": 1.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 30,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fa"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0v",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:5",
+      "longName": "0:5",
+      "odds": 1.0,
+      "previousOdds": 100.0,
+      "order": {
+       "rowOrder": 26,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f4"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0x",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "iný",
+      "longName": "iný",
+      "odds": 4.95,
+      "previousOdds": 4.9,
+      "order": {
+       "rowOrder": 37,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fz"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0t",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "3:0",
+      "longName": "3:0",
+      "odds": 1.0,
+      "previousOdds": 12.0,
+      "order": {
+       "rowOrder": 3,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fh"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-07",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "2:0",
+      "longName": "2:0",
+      "odds": 1.0,
+      "previousOdds": 40.0,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fb"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-10",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:2",
+      "longName": "4:2",
+      "odds": 9.0,
+      "previousOdds": 9.3,
+      "order": {
+       "rowOrder": 11,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fp"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0q",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "5:0",
+      "longName": "5:0",
+      "odds": 1.0,
+      "previousOdds": 16.0,
+      "order": {
+       "rowOrder": 5,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-ft"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0u",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "4:0",
+      "longName": "4:0",
+      "odds": 1.0,
+      "previousOdds": 11.5,
+      "order": {
+       "rowOrder": 4,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-fn"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0z",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "1:0",
+      "longName": "1:0",
+      "odds": 1.0,
+      "previousOdds": 45.0,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-f5"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-018-0o",
+      "marketId": "ufo:mkt:1xn-0bo-018",
+      "name": "0:0",
+      "longName": "0:0",
+      "odds": 1.0,
+      "previousOdds": 60.0,
+      "order": {
+       "rowOrder": 16,
+       "columnOrder": 0
+      },
+      "displayType": "SUSPENDED",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-ez"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   },
+   {
+    "id": "ufo:mkt:1xn-0bo-00b",
+    "fixtureId": "ufo:mtch:1xn-0bo",
+    "marketTypeId": "ufo:mtyp:0w-0h",
+    "chips": [
+     "ufo:tag:00010",
+     "ufo:tag:00011"
+    ],
+    "tournamentStageIds": [],
+    "kind": "LIVE",
+    "variant": "STANDARD",
+    "specifiers": null,
+    "name": "Yokohama Grits: počet gólov do rozhodnutia 2.5",
+    "marketTypeName": "Yokohama Grits počet gólov do rozhodnutia",
+    "marketTypeDesc": null,
+    "order": 230015009,
+    "supportGroup": 0,
+    "supportGroupEx": 0,
+    "syntheticGroupKey": "yokohama_grits_total_goals(incl._ot_and_decisive_so)",
+    "stakeSplit": false,
+    "orderByFirstOdds": false,
+    "overview": false,
+    "outcomes": [
+     {
+      "id": "ufo:opt:1xn-0bo-00b-00",
+      "marketId": "ufo:mkt:1xn-0bo-00b",
+      "name": "Menej ako 2.5",
+      "longName": "Menej ako 2.5",
+      "odds": 1.58,
+      "previousOdds": 1.62,
+      "order": {
+       "rowOrder": 1,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-29"
+     },
+     {
+      "id": "ufo:opt:1xn-0bo-00b-01",
+      "marketId": "ufo:mkt:1xn-0bo-00b",
+      "name": "Viac ako 2.5",
+      "longName": "Viac ako 2.5",
+      "odds": 2.1,
+      "previousOdds": 2.05,
+      "order": {
+       "rowOrder": 2,
+       "columnOrder": 0
+      },
+      "displayType": "OPEN",
+      "specifiers": null,
+      "badges": [],
+      "features": [
+       "OFFER"
+      ],
+      "optionTypeId": "ufo:otyp:0w-28"
+     }
+    ],
+    "features": [
+     "OFFER"
+    ]
+   }
+  ]
+ }
+}

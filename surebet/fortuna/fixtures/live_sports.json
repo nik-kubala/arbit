@@ -1,0 +1,170 @@
+[
+ {
+  "id": "ufo:sprt:0q",
+  "name": "Baseball",
+  "seoName": "baseball",
+  "icon": "ufo-sprt-0q.png",
+  "type": "baseball",
+  "order": 19,
+  "fixturesCount": 1,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:02",
+  "name": "E-šport Counter Strike",
+  "seoName": "e-sport-counter-strike",
+  "icon": "ufo-sprt-02.png",
+  "type": "csgo",
+  "order": 11,
+  "fixturesCount": 5,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0r",
+  "name": "Badminton",
+  "seoName": "badminton",
+  "icon": "ufo-sprt-0r.png",
+  "type": "badminton",
+  "order": 20,
+  "fixturesCount": 8,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:04",
+  "name": "Ešport DOTA2",
+  "seoName": "e-sport-dota2",
+  "icon": "ufo-sprt-04.png",
+  "type": "dota",
+  "order": 12,
+  "fixturesCount": 3,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0w",
+  "name": "Hokej",
+  "seoName": "hokej",
+  "icon": "ufo-sprt-0w.png",
+  "type": "ice-hockey",
+  "order": 2,
+  "fixturesCount": 5,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0x",
+  "name": "Tenis",
+  "seoName": "tenis",
+  "icon": "ufo-sprt-0x.png",
+  "type": "tennis",
+  "order": 3,
+  "fixturesCount": 57,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:3l",
+  "name": "Zábavné stávky",
+  "seoName": "zabavne-stavky",
+  "icon": "ufo-sprt-3l.png",
+  "type": "unknown",
+  "order": 101,
+  "fixturesCount": 1,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:35",
+  "name": "eHokej",
+  "seoName": "ehokej",
+  "icon": "1772102536489-1.png",
+  "type": "unknown",
+  "order": 10,
+  "fixturesCount": 1,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0c",
+  "name": "eFutbal",
+  "seoName": "efutbal",
+  "icon": "ufo-sprt-0c.png",
+  "type": "esoccer",
+  "order": 8,
+  "fixturesCount": 8,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0e",
+  "name": "eBasketbal",
+  "seoName": "ebasketball",
+  "icon": "ufo-sprt-0e.png",
+  "type": "ebasketball",
+  "order": 9,
+  "fixturesCount": 4,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0i",
+  "name": "Basketbal",
+  "seoName": "basketbal",
+  "icon": "ufo-sprt-0i.png",
+  "type": "basketball",
+  "order": 4,
+  "fixturesCount": 12,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0j",
+  "name": "Stolný tenis",
+  "seoName": "stolny-tenis",
+  "icon": "ufo-sprt-0j.png",
+  "type": "table-tennis",
+  "order": 5,
+  "fixturesCount": 16,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:0m",
+  "name": "Volejbal",
+  "seoName": "volejbal",
+  "icon": "ufo-sprt-0m.png",
+  "type": "volleyball",
+  "order": 84,
+  "fixturesCount": 4,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ {
+  "id": "ufo:sprt:00",
+  "name": "Futbal",
+  "seoName": "futbal",
+  "icon": "ufo-sprt-00.png",
+  "type": "soccer",
+  "order": 1,
+  "fixturesCount": 20,
+  "features": [
+   "MATCHES"
+  ]
+ }
+]

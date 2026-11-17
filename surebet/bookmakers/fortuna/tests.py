@@ -1,0 +1,1219 @@
+"""Offline testy adaptéra Fortuna (PRE-MATCH aj LIVE), mapovania na kontrakt a zhody so starou cestou.
+
+    venv/bin/python -m surebet.bookmakers.fortuna.tests
+
+Všetko je offline a deterministické: dáta sú zachytené HAR telá v `surebet/fortuna/fixtures`, čas je
+injektovaný, engine aj LIVE runtime sú fake objekty (len jeden test spúšťa vlákno – aby dokázal, že mŕtve
+vlákno zdroj zneplatní). `recorded()` vydáva kontraktné zápasy zo všetkých zachytení pre
+`python -m surebet.ingestion evidence fortuna` – bez siete a bez čítania hodín.
+
+Tri testy starého providera (`providers/fortuna.py`) sú prepísané sem: `test_provider_freshness_and_partial`,
+`test_scanner_integration`, `test_verify_before_alert`.
+"""
+from __future__ import annotations
+
+import gzip
+import json
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from ...arbitrage import find_surebets, required_outcomes
+from ...fortuna import model as fm
+from ...fortuna.api import FortunaHTTP
+from ...fortuna.live import LiveSync
+from ...fortuna.normalize import Diagnostics, build_event, normalize
+from ...fortuna.parse import parse_fixture, parse_markets
+from ...fortuna.prematch import PrematchConfig
+from ...ingestion import bridge, testkit
+from ...ingestion.adapter import BatchBuilder, Item
+from ...ingestion.contract import (MATCH, NOT_APPLICABLE, OPEN, OVERTIME, SUSPENDED, TOTALS, WINNER,
+                                   Fixture as ContractFixture, Health, Semantics, bad_markets, batch_problems,
+                                   fixture_problems)
+from ...ingestion.semantics import engine_market
+from ...ingestion.store import OddsStore
+from ...ingestion.transport import stomp
+from ...matcher import merge_sources
+from ...models import Event, Quote
+from ...providers import fortuna as production
+from . import mapping
+from .adapter import FortunaAdapter, build, sport_ids
+
+FIX = Path(__file__).resolve().parents[2] / "fortuna" / "fixtures"
+FID = "ufo:mtch:1xn-0bo"
+CAPTURE_AT = 1.0            # HAR telá bez času odpovede: pevný čas zachytenia namiesto hodín
+CAPTURE_MAX_AGE = 900.0     # konzervatívny max. vek kurzu offline zachytenia (v prevádzke ho počíta engine)
+NOW = 1_794_400_000.0       # pevné „teraz“ offline scenárov (HAR 12. 11. 2026)
+DETAIL_FILES = (("detail_1xn-014.json.gz", "ufo:mtch:1xn-014"), ("detail_1xn-022.json", "ufo:mtch:1xn-022"),
+                ("detail_1xn-027.json", "ufo:mtch:1xn-027"), ("detail_live_1xn-28z.json", "ufo:mtch:1xn-28z"))
+# Kľúče, ktoré má nová cesta navyše oproti OBOM starým, hoci je trh plne v ponuke: label -> {kľúč}.
+# Prázdne = jediný povolený prírastok sú čiastočne ponúkané trhy (staré cesty chceli obe strany).
+EXPECTED_EXTRA: dict[str, set[str]] = {}
+
+
+# ------------------------------------------------------------------ zachytené vstupy
+
+def load(name: str):
+    path = FIX / name
+    if name.endswith(".gz"):
+        return json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _listing_fixtures() -> dict:
+    """Telá zápasov zo záznamu štruktúry (`structure_tournament_matches.json`, `live_tournament_matches.json`)."""
+    out: dict = {}
+    for name in ("structure_tournament_matches.json", "live_tournament_matches.json"):
+        data = load(name)
+        groups = data.get("matches", data) if isinstance(data, dict) else {}
+        for group in groups.values():
+            for raw in (group or {}).get("fixtures") or ():
+                if raw.get("id"):
+                    out.setdefault(raw["id"], raw)
+    return out
+
+
+_LISTED: dict | None = None
+
+
+def listed_fixture(fid: str, at: float = CAPTURE_AT):
+    """Zápas zo záznamu štruktúry; None = záznam ho neobsahuje (HAR malo iba telo trhov)."""
+    global _LISTED
+    if _LISTED is None:
+        _LISTED = _listing_fixtures()
+    raw = _LISTED.get(fid)
+    return parse_fixture(raw, fm.REST, at) if raw else None
+
+
+def derived_fixture(fid: str, markets, at: float = CAPTURE_AT) -> fm.Fixture:
+    """Zápas odvodený z HAR tela trhov (štruktúra sa nezachytila): šport podľa prefixu marketTypeId, mená
+    z longName výsledkov 1/2 trhu „Výsledok zápasu“, začiatok +3 h od času zachytenia."""
+    prefixes = {m.market_type_id[:11] for m in markets if m.market_type_id}
+    sport = {"ufo:mtyp:00": "ufo:sprt:00", "ufo:mtyp:0w": "ufo:sprt:0w"}.get(prefixes.pop())         if len(prefixes) == 1 else None
+    main = next((m for m in markets if m.market_type_id in ("ufo:mtyp:00-00", "ufo:mtyp:0w-00")), None)
+    names = {o.name: o.long_name for o in main.outcomes} if main else {}
+    home, away = names.get("1") or "Domáci", names.get("2") or "Hostia"
+    kinds = {m.kind for m in markets if m.kind}
+    return fm.Fixture(id=fid, sport_id=sport, category_id=None, tournament_id=None,
+                      kind="LIVE" if kinds == {"LIVE"} else "PREMATCH", name=f"{home} - {away}",
+                      participants=(fm.Participant(None, home, "HOME"), fm.Participant(None, away, "AWAY")),
+                      start_ms=int((at + 3 * 3600) * 1000), status="ACTIVE",
+                      has_markets=True, total_market_count=len(markets), sport_seo=None, category_seo=None,
+                      tournament_seo=None, seo=None, features=(), market_type_ids=(), sportradar_ids=(),
+                      received_at=at, source=fm.REST)
+
+
+def fixture_for(fid: str, markets, at: float = CAPTURE_AT) -> fm.Fixture:
+    """Zápas k zachytenému telu trhov. Zoznam zápasov vznikol v inom okamihu než telá trhov (ws_354:
+    hasMarkets False v 1428.787 -> True v 1462.744), preto telo s trhmi dokladá hasMarkets=True samo;
+    zápas bez trhov si príznak zo zoznamu ponechá."""
+    fx = listed_fixture(fid, at)
+    if fx is None:
+        return derived_fixture(fid, markets, at)
+    return replace(fx, has_markets=True) if markets and fx.has_markets is False else fx
+
+
+def contract_fixture(fid: str, markets, at: float = CAPTURE_AT, *, live: bool | None = None,
+                     channel: str = "detail", league: str | None = None, complete: bool | None = None,
+                     score: str | None = None, clock: str | None = None,
+                     fixture: fm.Fixture | None = None) -> ContractFixture:
+    """Kontraktný zápas pre offline zachytenie: vek kurzu je konštanta, LIVE trhy dedia potvrdenie zápasu.
+    `fixture` = zápas, ktorý zdroj sám drží (prehratá WS session); inak sa dohľadá v zázname štruktúry."""
+    fx = fixture or fixture_for(fid, markets, at)
+    if live is None:
+        live = fx.kind == "LIVE"
+    time_fn = None if live else (lambda m: (m.received_at if m.received_at and m.received_at > 0 else None,
+                                            CAPTURE_MAX_AGE))
+    return mapping.fixture(fx, league, markets, live=live, confirmed_at=at, max_age=CAPTURE_MAX_AGE,
+                           complete=(channel in ("detail", "ws")) if complete is None else complete,
+                           market_time=time_fn, score=score, clock=clock)
+
+
+def is_live(markets) -> bool:
+    return {m.kind for m in markets if m.kind} == {"LIVE"}
+
+
+def detail_markets(key: str = "896"):
+    """Trhy detailu LIVE#896/1371 tak, ako ich parsuje engine (bez chýb)."""
+    data = load("detail_1xn-0bo.json")[key]
+    at = data.get("t_resp") or CAPTURE_AT
+    markets, issues = parse_markets(data["body"], fm.REST, "detail", at)
+    assert issues.invalid_markets == issues.invalid_outcomes == issues.invalid_odds == 0, issues.as_dict()
+    return markets, at
+
+
+def live_fixture(fid: str = FID) -> fm.Fixture:
+    """Zápas zo zachyteného LIVE zoznamu (rovnako ako staré testy providera)."""
+    for group in load("live_tournament_matches.json")["matches"].values():
+        for raw in group["fixtures"]:
+            if raw["id"] == fid:
+                # zoznam zachytil zápas s hasMarkets False; testy ho používajú s trhmi (stav po 1462.744)
+                return replace(parse_fixture(raw, fm.REST, CAPTURE_AT), has_markets=True)
+    raise KeyError(fid)
+
+
+# ------------------------------------------------------------------ recorded() pre `ingestion evidence`
+
+def recorded_captures() -> list[tuple[str, list[tuple]]]:
+    """[(label, [(fid, markets, at, live, channel, zápas zdroja | None)])] pre každý zachytený súbor s trhmi
+    (bez siete, bez hodín)."""
+    groups: list[tuple[str, list[tuple]]] = []
+    for name, fid in DETAIL_FILES:
+        markets, _ = parse_markets(load(name), fm.REST, "detail", CAPTURE_AT)
+        groups.append((name, [(fid, markets, CAPTURE_AT, is_live(markets), "detail", None)]))
+    for key in sorted(load("detail_1xn-0bo.json")):     # dve snímky toho istého zápasu = dva záznamy
+        markets, at = detail_markets(key)
+        groups.append((f"detail_1xn-0bo.json[{key}]", [(FID, markets, at, True, "detail", None)]))
+    for name in ("overview_prematch.json", "overview_live.json"):
+        items = []
+        for fid, body in load(name).items():
+            markets, _ = parse_markets(body, fm.REST, "overview", CAPTURE_AT)
+            items.append((fid, markets, CAPTURE_AT, is_live(markets), "overview", None))
+        groups.append((name, items))
+    for n, body in enumerate(load("overview_batching.json").values(), 1):   # 5 tvarov tej istej otázky
+        items = []
+        for fid, raw_markets in body.items():
+            markets, _ = parse_markets(raw_markets, fm.REST, "overview", CAPTURE_AT)
+            items.append((fid, markets, CAPTURE_AT, False, "overview", None))
+        groups.append((f"overview_batching.json[{n}]", items))
+    for name, capture in (("ws_354.jsonl", "354"), ("ws_1310.jsonl", "1310")):
+        sync, now = replay(capture)
+        groups.append((f"{name} (final state)",
+                       [(v.fixture.id, v.markets, v.confirmed_at, True, "ws", v.fixture) for v in sync.views(now)]))
+    return groups
+
+
+def recorded() -> list[tuple[str, list[ContractFixture]]]:
+    """Kontraktné zápasy zo všetkých zachytení vo `surebet/fortuna/fixtures` (pre `ingestion evidence`).
+
+    Potvrdenie = čas zachytenia (t_resp, inak CAPTURE_AT), max_age = CAPTURE_MAX_AGE. Zápasy, ktorých
+    štruktúra sa nezachytila, sú odvodené z trhov (`derived_fixture`)."""
+    out = []
+    for label, items in recorded_captures():
+        out.append((label, [contract_fixture(fid, markets, at, live=live, channel=channel, fixture=fixture)
+                            for fid, markets, at, live, channel, fixture in items]))
+    return out
+
+
+# ------------------------------------------------------------------ prehratie zachytenej WS session
+
+TOPIC_FIXTURES = "/topic/offer/sk/fixtures"
+
+
+def _messages(name: str):
+    """(t, destination, telo) všetkých STOMP MESSAGE rámcov v zachytenom WS súbore."""
+    for line in (FIX / name).read_text(encoding="utf-8").splitlines():
+        frame = json.loads(line)
+        if frame.get("dir") != "recv" or not str(frame.get("data", "")).startswith("a"):
+            continue
+        for item in json.loads(frame["data"][1:]):
+            for fr in stomp.parse_stomp(item):
+                if fr.command == "MESSAGE":
+                    yield frame["t"], fr.headers["destination"], (json.loads(fr.body) if fr.body.strip() else None)
+
+
+def _fixture_body(name: str, fid: str, has_markets: bool) -> dict:
+    for _t, destination, body in _messages(name):
+        if destination == TOPIC_FIXTURES and body.get("id") == fid                 and (body.get("data") or {}).get("hasMarkets") is has_markets:
+            return body
+    raise AssertionError(f"{name}: chýba FIXTURE UPDATE {fid} hasMarkets={has_markets}")
+
+
+def replay(capture: str):
+    """Prehratie zachytenej WS session cez LiveSync (rovnako ako `surebet/fortuna/tests_live.py`) -> (sync, now)."""
+    clock = Clock(0.0)
+    sync = LiveSync(clock=lambda: clock.t, stale_after=25.0, reconcile_sec=3600.0, sports=("ufo:sprt:0w",))
+    if capture == "1310":
+        now = 1794481486.3
+        sync.on_frame(1794481462.744)
+        sync.on_message(TOPIC_FIXTURES, _fixture_body("ws_354.jsonl", FID, True), 1794481462.744)
+        sync.on_session_start("s-1310", 1794481469.514)
+        sync.on_frame(1794481469.514)
+        sync.on_subscribed(FID, 1794481469.771)
+        sync.apply_snapshot(FID, load("detail_1xn-0bo.json")["1371"]["body"], 1794481469.80, 1794481469.85)
+        for t, destination, body in _messages("ws_1310.jsonl"):
+            sync.on_frame(t)
+            sync.on_message(destination, body, t)
+    else:
+        now = 1794481473.0
+        for t, destination, body in _messages("ws_354.jsonl"):
+            sync.on_frame(t)
+            sync.on_message(destination, body, t)
+        sync.on_session_start("s-354", 1794481468.0)
+        sync.on_frame(1794481468.0)
+        sync.on_subscribed(FID, 1794481468.246)
+        sync.apply_snapshot(FID, load("detail_1xn-0bo.json")["896"]["body"], 1794481466.175, 1794481466.231)
+    clock.t = now
+    return sync, now
+
+
+# ------------------------------------------------------------------ stará vs. nová cesta
+
+def _old_prices(fx: fm.Fixture, markets) -> dict:
+    norm = normalize(fx, markets, Diagnostics())
+    return {key: {side: price for side, (price, _m, _o) in sides.items()} for key, sides in norm.items() if sides}
+
+
+def _old_event(fx: fm.Fixture, markets, *, live: bool, league: str | None = None, at: float = CAPTURE_AT,
+               score: str | None = None, clock: str | None = None):
+    updated = (lambda m, t=at: t) if live else (lambda m: m.received_at)
+    return build_event(fx, league, markets, updated, live, Diagnostics(), score=score, clock=clock)
+
+
+def _event_prices(ev: Event) -> dict:
+    return {key: {o: qs[0].price for o, qs in outs.items()} for key, outs in ev.markets.items()}
+
+
+def _explained_prices(row) -> dict:
+    """Kľúče a kurzy jedného zápasu z `bridge.explain` (bez vyradených trhov a bez nedostupných výsledkov)."""
+    out = {}
+    for m in (row or {}).get("markets", ()):
+        if not m["key"] or m["rejection"]:
+            continue
+        sides = {s[2]: s[3] for s in m["selections"] if s[2] and s[4] == OPEN and s[3] is not None}
+        if sides:
+            out[m["key"]] = sides
+    return out
+
+
+def _production_prices(fx: fm.Fixture, markets) -> dict | None:
+    """Kurzy podľa produkčného zdroja z `main` (`providers/fortuna.py`), ktorý adaptér nahrádza.
+
+    None = produkčný zdroj tento šport vôbec nezbieral. Surové trhy sa skladajú späť z parsovaných
+    (pôvodné názvy vrátane nedeliteľných medzier), aby oba pohľady čítali to isté zachytenie."""
+    sport = production.SPORTS.get(fx.sport_id or "")
+    if sport is None or not fx.home or not fx.away:
+        return None
+    listed = {"id": fx.id, "_sport": sport, "_start": datetime.fromtimestamp(0, tz=timezone.utc),
+              "participants": [{"type": "HOME", "name": fx.home}, {"type": "AWAY", "name": fx.away}]}
+    raw = [{"marketTypeName": m.market_type_name, "name": m.raw_name or m.name,
+            "outcomes": [{"name": o.raw_name or o.name, "odds": o.raw_odds, "displayType": o.display_type}
+                         for o in m.outcomes]} for m in markets]
+    ev = production.Fortuna._parse(listed, raw)
+    return {} if ev is None else _event_prices(ev)
+
+
+def _partial(key: str, sides: dict) -> bool:
+    """Trh, z ktorého je v ponuke len časť výsledkov (staré cesty ho pre to vynechali celý)."""
+    return len(sides) < len(required_outcomes(key, set(sides)) or ())
+
+
+def equivalence(label: str, fid: str, markets, at: float = CAPTURE_AT, *, live: bool, channel: str = "detail",
+                league: str | None = None, sports=None, score: str | None = None, clock: str | None = None):
+    """Nová cesta (`mapping` -> dávka -> store -> `bridge.export`) oproti dvom starým nad tým istým záznamom:
+
+    * referenčná vetva (`fortuna.normalize` / `build_event`) – čo vedela pôvodná integrácia,
+    * produkčný zdroj z `main` (`providers/fortuna.py`) – čo adaptér v scanneri nahrádza.
+
+    Každý kurz ktorejkoľvek starej cesty musí nová dať rovnako (žiadna strata, žiadna iná cena). Navyše smie
+    mať len čiastočne ponúkané trhy alebo kľúče vymenované v `EXPECTED_EXTRA[label]`.
+    -> (kľúče novej, trhy, kľúče referenčnej, kľúče produkčnej)
+    """
+    fx = fixture_for(fid, markets, at)
+    old_prices = _old_prices(fx, markets)
+    prod_prices = _production_prices(fx, markets)
+    sport = mapping.SPORTS.get(fx.sport_id or "")
+    old_event = _old_event(fx, markets, live=live, league=league, at=at,
+                           score=score if sport in mapping.SCORE_SPORTS else None, clock=clock)
+    contract = contract_fixture(fid, markets, at, live=live, channel=channel, league=league, score=score, clock=clock)
+    store = OddsStore(clock=lambda: at)
+    batch = BatchBuilder("FortunaSK", "live" if live else "prematch", clock=lambda: at).build(
+        [Item(contract.id, (label, at), at, lambda: contract)], Health(True, "ok", (), CAPTURE_MAX_AGE))
+    applied = store.apply(batch)
+    assert applied.status == "applied" and batch_problems(batch) == [], (label, applied, batch_problems(batch))
+    assert fixture_problems(contract) == [] and bad_markets(contract) == {}, label
+    events, report = bridge.export(store, "FortunaSK", live, at, frozenset(sports) if sports else None)
+    new_prices = _explained_prices(bridge.explain(store, "FortunaSK", fid, at))
+    for name, prices in (("referenčná", old_prices), ("produkčná", prod_prices or {})):
+        lost = {key: (sides, new_prices.get(key)) for key, sides in prices.items() if new_prices.get(key) != sides}
+        assert not lost, f"{label}: {name} cesta má kurzy, ktoré nová nedáva rovnako: {lost}"
+    extra = {key for key, sides in new_prices.items()
+             if key not in old_prices and key not in (prod_prices or {}) and not _partial(key, sides)}
+    assert extra == EXPECTED_EXTRA.get(label, set()), f"{label}: nová cesta má nevysvetlené kľúče navyše: {extra}"
+    hits = [ev for ev in events if ev.id == f"FortunaSK:{fid}"]
+    assert len(hits) == (1 if new_prices else 0), f"{label}: Event nezodpovedá trhom ({len(hits)})"
+    assert old_event is None or hits, f"{label}: referenčná cesta Event má, nová nie"
+    for ev in hits:
+        if old_event is not None:
+            assert (ev.sport, ev.league, ev.home, ev.away, ev.start, ev.live, ev.score, ev.clock) == (
+                old_event.sport, old_event.league, old_event.home, old_event.away, old_event.start, old_event.live,
+                old_event.score, old_event.clock), f"{label}: zápas sa rozchádza"
+        assert _event_prices(ev) == new_prices, f"{label}: export a vysvetlenie sa rozchádzajú"
+        for key, outs in ev.markets.items():
+            for outcome, quotes in outs.items():
+                for q in quotes:
+                    assert (q.bookmaker, q.ref) == ("FortunaSK", fid), (label, key, outcome)
+                    assert q.updated and q.expires == q.updated + CAPTURE_MAX_AGE, (label, key, outcome, q)
+    return len(new_prices), len(markets), len(old_prices), None if prod_prices is None else len(prod_prices)
+
+
+# ------------------------------------------------------------------ mapovanie: pravidlá a bezpečnosť
+
+def _tiny_fixture(sport_id: str | None, fid: str = "f") -> fm.Fixture:
+    return fm.Fixture(id=fid, sport_id=sport_id, category_id=None, tournament_id=None, kind="PREMATCH",
+                      name="A - B", participants=(), start_ms=0, status="ACTIVE", has_markets=True,
+                      total_market_count=1, sport_seo=None, category_seo=None, tournament_seo=None, seo=None,
+                      features=(), market_type_ids=(), sportradar_ids=(), received_at=CAPTURE_AT, source=fm.REST)
+
+
+def _parsed_market(name: str, outcomes, *, sport_id: str | None = "ufo:sprt:00",
+                   mtype: str = "ufo:mtyp:xx-00", variant: str = "STANDARD"):
+    """Jeden syntetický trh tvarom ako z Fortuny (+ zápas so športom) cez skutočný parser."""
+    raw = {"id": "ufo:mkt:f-1", "fixtureId": "f", "marketTypeId": mtype, "name": name, "variant": variant,
+           "outcomes": [{"id": f"ufo:opt:f-1-{i}", "name": n, "odds": price, "displayType": "OPEN"}
+                         for i, (n, price) in enumerate(outcomes)]}
+    markets, issues = parse_markets([raw], fm.REST, "overview", CAPTURE_AT)
+    assert len(markets) == 1 and issues.invalid_markets == 0 and issues.invalid_outcomes == 0
+    return _tiny_fixture(sport_id), markets[0]
+
+
+def _key(fixture: fm.Fixture, market: fm.Market) -> str | None:
+    """Kľúč scannera pre jeden trh (None = bez významu alebo ho scanner neporovnáva)."""
+    contract = mapping.market(fixture, market, confirmed_at=CAPTURE_AT, max_age=CAPTURE_MAX_AGE)
+    if contract.semantics is None:
+        return None
+    key, _why = engine_market(mapping.SPORTS.get(fixture.sport_id or ""), contract.semantics)
+    return key
+
+
+def test_mapping_name_rules_per_sport():
+    """Názvy trhov sa mapujú len pre overené športy (mirror starého testu legacy pravidiel)."""
+    assert _key(*_parsed_market("Výsledok zápasu", [("1", 2.0), ("0", 3.2), ("2", 3.9)])) == "h2h"
+    # futbalový 2-cestný „Víťaz zápasu“ (postup/predĺženie) NIE je 1X2 a hádzaná nemá pravidlá
+    assert _key(*_parsed_market("Víťaz zápasu", [("1", 1.5), ("2", 2.6)])) is None
+    assert _key(*_parsed_market("Výsledok zápasu", [("1", 2.0), ("0", 3.2), ("2", 3.9)],
+                                sport_id="ufo:sprt:0y")) is None
+    assert _key(*_parsed_market("Víťaz zápasu", [("1", 1.5), ("2", 2.6)], sport_id="ufo:sprt:0x")) == "h2h"
+    assert _key(*_parsed_market("Výsledok zápasu", [("1", 1.6), ("0", 12.0), ("2", 2.4)],
+                                sport_id="ufo:sprt:0i")) == "h2h_regtime"
+    assert _key(*_parsed_market("Víťaz zápasu (vrátane predĺženia)", [("1", 1.5), ("2", 2.6)],
+                                sport_id="ufo:sprt:0i")) == "h2h"
+    # typové ID trhu je dôveryhodné nezávisle od športu zápasu (rovnako ako stará cesta `normalize`);
+    # nezmyselnú kombináciu (napr. hokejové ID u futbalu) vyradí až `semantics.engine_market`
+    assert _key(*_parsed_market("Výsledok zápasu", [("1", 1.6), ("0", 4.2), ("2", 3.4)],
+                                mtype="ufo:mtyp:0w-00")) == "h2h"
+    assert _key(*_parsed_market("Počet gólov do rozhodnutia 6.5", [("Viac ako 6.5", 1.78), ("Menej ako 6.5", 1.86)],
+                                sport_id="ufo:sprt:0w", mtype="ufo:mtyp:0w-0f")) == "totals_6.5"
+    # eHokej (iný šport, vlastné typy trhov) sa nemapuje ani podľa názvu
+    body = load("overview_live.json")["ufo:mtch:1xn-2g0"]
+    markets, _ = parse_markets(body, fm.REST, "overview", CAPTURE_AT)
+    eh = listed_fixture("ufo:mtch:1xn-2g0")
+    assert len(markets) == 3
+    assert [mapping.market(eh, m, confirmed_at=CAPTURE_AT, max_age=CAPTURE_MAX_AGE).semantics for m in markets] ==         [None, None, None]
+
+
+def _teams(fixture: fm.Fixture, home: str = "Turecko U20", away: str = "Belgicko U20") -> fm.Fixture:
+    return replace(fixture, participants=(fm.Participant("h", home, "HOME"), fm.Participant("a", away, "AWAY")))
+
+
+def _typed(name: str, outcomes, mtype: str, type_name: str | None = None, **kw):
+    fixture, market = _parsed_market(name, outcomes, mtype=mtype, **kw)
+    return _teams(fixture), replace(market, market_type_name=type_name or name)
+
+
+def test_mapping_production_rules_fail_closed():
+    """Pravidlá prenesené z produkčného `providers/fortuna.py`: správny kľúč pri presnom tvare, inak bez významu."""
+    assert _key(*_typed("Každý z tímov dá gól", [("Áno", 1.8), ("Nie", 1.9)], "ufo:mtyp:00-1c")) == "btts"
+    assert _key(*_typed("Každý z tímov dá gól", [("Áno", 1.8), ("Možno", 1.9)], "ufo:mtyp:00-1c")) is None
+    assert _key(*_typed("Výsledok 1. polčasu", [("1", 2.8), ("0", 2.1), ("2", 4.0)], "ufo:mtyp:00-2d")) == "1h_h2h"
+    assert _key(*_typed("Počet gólov v 1. polčase 1.5", [("Viac ako 1.5", 2.6), ("Menej ako 1.5", 1.5)],
+                        "ufo:mtyp:00-2i")) == "1h_totals_1.5"
+    # tímové góly: názov typu musí sedieť s tímom zápasu, inak by sa domáci a hostia mohli zameniť
+    over_under = [("Viac ako 1.5", 1.9), ("Menej ako 1.5", 1.9)]
+    assert _key(*_typed("Turecko U20 počet gólov 1.5", over_under, "ufo:mtyp:00-10",
+                        "Turecko U20 počet gólov")) == "home_totals_1.5"
+    assert _key(*_typed("Belgicko U20 počet gólov 1.5", over_under, "ufo:mtyp:00-13",
+                        "Belgicko U20 počet gólov")) == "away_totals_1.5"
+    assert _key(*_typed("Belgicko U20 počet gólov 1.5", over_under, "ufo:mtyp:00-10",
+                        "Belgicko U20 počet gólov")) is None
+    # handicap: domáci podľa presného mena tímu, čiara z názvu trhu musí sedieť so stranou domácich
+    hcp = [("Turecko U20 (-1)", 2.1), ("Belgicko U20 (+1)", 1.7)]
+    assert _key(*_typed("Handicap -1", hcp, "ufo:mtyp:00-0b", "Handicap")) is None      # celá čiara = push
+    hcp = [("Turecko U20 (-1.5)", 2.9), ("Belgicko U20 (+1.5)", 1.4)]
+    assert _key(*_typed("Handicap -1.5", hcp, "ufo:mtyp:00-0b", "Handicap")) == "ah_-1.5"
+    assert _key(*_typed("Handicap +1.5", hcp, "ufo:mtyp:00-0b", "Handicap")) is None    # názov ≠ strana domácich
+    assert _key(*_typed("Handicap -1.5", [("Turecko (-1.5)", 2.9), ("Belgicko (+1.5)", 1.4)],
+                        "ufo:mtyp:00-0b", "Handicap")) is None                         # iné mená tímov
+    assert _key(*_typed("Handicap -1.5", [("Turecko U20 (-1.5)", 2.9), ("Belgicko U20 (-1.5)", 1.4)],
+                        "ufo:mtyp:00-0b", "Handicap")) is None                         # strany nie sú zrkadlové
+    # hokejové handicapy zostávajú bez významu (produkčné pravidlo na reálnych dátach nikdy nezabralo)
+    for mtype in ("ufo:mtyp:0w-04", "ufo:mtyp:0w-0e"):
+        fixture, market = _typed("Handicap v zápase 1.5", [("1 (+1.5)", 1.3), ("2 (-1.5)", 3.4)], mtype,
+                                 sport_id="ufo:sprt:0w")
+        contract = mapping.market(fixture, market, confirmed_at=CAPTURE_AT, max_age=CAPTURE_MAX_AGE)
+        assert contract.semantics is None and "bez prevádzkovej histórie" in contract.note, contract.note
+    # volejbal (bez záznamu): neznámy tvar výsledkov sa nehádže na kľúč
+    assert _key(*_typed("Víťaz 1. setu", [("1", 1.7), ("2", 2.1)], "ufo:mtyp:0m-77",
+                        sport_id="ufo:sprt:0m")) == "set1_h2h"
+    assert _key(*_typed("Víťaz 1. setu", [("1", 1.7), ("X", 9.0), ("2", 2.1)], "ufo:mtyp:0m-77",
+                        sport_id="ufo:sprt:0m")) is None
+
+
+def test_mapping_fixture_status_blocks_prematch_quotes():
+    """Natívny stav zápasu: neaktívny, bez trhov alebo už LIVE (prematch kanál) -> zápas SUSPENDED s dôvodom."""
+    fixture, market = _parsed_market("Výsledok zápasu", [("1", 2.0), ("0", 3.2), ("2", 3.9)])
+    fixture = _teams(fixture)
+
+    def mapped(fx, markets=(market,), live=False):
+        return mapping.fixture(fx, "Liga", list(markets), live=live, confirmed_at=CAPTURE_AT, max_age=60.0)
+
+    assert mapped(fixture).status == OPEN
+    for fx, markets, why in ((replace(fixture, status="SUSPENDED"), (market,), "status_SUSPENDED"),
+                             (replace(fixture, has_markets=False), (market,), "has_markets_false"),
+                             (replace(fixture, kind="LIVE"), (market,), "kind_live"),
+                             (fixture, (replace(market, kind="LIVE"),), "kind_live")):
+        out = mapped(fx, markets)
+        assert out.status == SUSPENDED and out.extra["closed_reason"] == why, (why, out.status, out.extra)
+    assert mapped(replace(fixture, kind="LIVE"), live=True).status == OPEN    # LIVE kanál LIVE zápas nesie
+
+
+def test_mapping_keeps_every_market_with_reason():
+    """Trhy, ktoré stará cesta odmietla, ostávajú v kontrakte s `semantics=None` a dôvodom v `note`."""
+    fixture = live_fixture(FID)
+    by_id = {m.id: m for m in detail_markets()[0]}
+    base = by_id["ufo:mkt:1xn-0bo-013"]           # počet gólov do rozhodnutia 6.5 (typ 0w-0f)
+    result = by_id["ufo:mkt:1xn-0bo-00w"]         # výsledok zápasu (typ 0w-00)
+
+    def note(m) -> str:
+        contract = mapping.market(fixture, m, confirmed_at=CAPTURE_AT, max_age=CAPTURE_MAX_AGE)
+        assert contract.semantics is None and contract.note, (m.id, contract.semantics, contract.note)
+        assert len(contract.selections) == len(m.outcomes)          # nič sa nezahodí
+        return contract.note
+
+    whole = replace(base, name="Počet gólov do rozhodnutia 6", params={"line": 6.0}, outcomes=tuple(
+        replace(o, name=o.name.replace("6.5", "6"), params={**o.params, "line": 6.0}) for o in base.outcomes))
+    line_mismatch = replace(base, params={"line": 5.5})
+    wrong_group = replace(base, synthetic_group_key="total_goals")
+    specifiers = replace(base, specifiers={"total": "6.5"})
+    variant = replace(base, variant="ASIAN")
+    shorter = replace(result, outcomes=result.outcomes[:2])
+    duplicated = replace(result, outcomes=tuple(replace(o, name="1") for o in result.outcomes))
+    foreign = replace(result, fixture_id="ufo:mtch:iny")
+    assert "syntheticGroupKey" in note(wrong_group)
+    assert "neočakávaná sada výsledkov" in note(shorter) and "neočakávaná sada výsledkov" in note(duplicated)
+    assert "specifiers" in note(specifiers) and "specifiers" in note(variant)
+    assert "čiara v názve trhu" in note(line_mismatch)
+    assert "iného zápasu" in note(foreign)
+    # celá čiara: tvar trhu je správny (význam sa prizná), ale engine taký trh neporovná – vyradí ho most
+    contract = mapping.market(fixture, whole, confirmed_at=CAPTURE_AT, max_age=CAPTURE_MAX_AGE)
+    assert contract.semantics == Semantics(TOTALS, 2, MATCH, OVERTIME, "goals", 6.0) and contract.note is None
+    key, why = engine_market("icehockey", contract.semantics)
+    assert key is None and "čiara" in why
+    # SUSPENDED výsledok sa vynechá, ostatné výsledky trhu ostanú
+    suspended = replace(result, outcomes=tuple(replace(o, display_type="SUSPENDED", odds=None)
+                                                if o.name == "0" else o for o in result.outcomes))
+    live_markets = [suspended]
+    contract = mapping.fixture(fixture, "Ázijská liga", live_markets, live=True, confirmed_at=CAPTURE_AT,
+                               max_age=CAPTURE_MAX_AGE)
+    store = OddsStore(clock=lambda: CAPTURE_AT)
+    store.apply(BatchBuilder("FortunaSK", "live", clock=lambda: CAPTURE_AT).build(
+        [Item(contract.id, "t", CAPTURE_AT, lambda: contract)], Health(True, "ok", (), CAPTURE_MAX_AGE)))
+    events, _report = bridge.export(store, "FortunaSK", True, CAPTURE_AT)
+    assert len(events) == 1 and _event_prices(events[0]) == {"h2h_regtime": {"home": 1.33, "away": 8.1}}
+    # OPEN výsledok bez platného kurzu (1.0) sa zachová s price None a surovou hodnotou v extra
+    tennis, market = _parsed_market("Víťaz zápasu", [("1", 1.5), ("2", 1.0)], sport_id="ufo:sprt:0x")
+    contract = mapping.market(tennis, market, confirmed_at=CAPTURE_AT, max_age=CAPTURE_MAX_AGE)
+    second = next(s for s in contract.selections if s.name == "2")
+    assert contract.semantics == Semantics(WINNER, 2, MATCH, NOT_APPLICABLE)
+    assert second.status == OPEN and second.price is None and second.extra["raw_odds"] == 1.0
+    # všetky tieto trhy v jednom zápase prejdú kontrolou kontraktu (žiadny z nich nezablokuje zápas)
+    all_markets = [replace(m, id=f"{m.id}-{i}") for i, m in
+                   enumerate((whole, line_mismatch, wrong_group, specifiers, variant, shorter, duplicated,
+                              foreign))]          # rôzne ID, aby ich kontrakt nevidel ako duplicity
+    everything = mapping.fixture(fixture, "Ázijská liga", all_markets, live=True, confirmed_at=CAPTURE_AT,
+                                max_age=CAPTURE_MAX_AGE)
+    assert fixture_problems(everything) == [] and bad_markets(everything) == {}
+
+
+# ------------------------------------------------------------------ stará vs. nová cesta: zachytenia
+
+def test_equivalence_recorded_details():
+    """Všetky zachytené detaily (vrátane 1 706 trhov): nová cesta dá každý kurz oboch starých ciest rovnako.
+
+    Hodnoty: (trhy, kľúče novej, kľúče referenčnej vetvy, kľúče produkčného zdroja z main)."""
+    expected = {"detail_1xn-014.json.gz": (1706, 27, 1, 26), "detail_1xn-022.json": (166, 17, 9, 16),
+                "detail_1xn-027.json": (214, 27, 1, 24), "detail_live_1xn-28z.json": (26, 15, 1, 15),
+                "detail_1xn-0bo.json[896]": (41, 9, 6, 8), "detail_1xn-0bo.json[1371]": (41, 9, 6, 8)}
+    got = {}
+    for name, fid in DETAIL_FILES:
+        markets, _ = parse_markets(load(name), fm.REST, "detail", CAPTURE_AT)
+        keys, n, old, prod = equivalence(name, fid, markets, live=is_live(markets))
+        got[name] = (n, keys, old, prod)
+    for key in sorted(load("detail_1xn-0bo.json")):
+        markets, at = detail_markets(key)
+        keys, n, old, prod = equivalence(f"detail_1xn-0bo.json[{key}]", FID, markets, at, live=True)
+        got[f"detail_1xn-0bo.json[{key}]"] = (n, keys, old, prod)
+    assert got == expected, got
+
+
+def test_equivalence_recorded_overviews():
+    """PREMATCH aj LIVE prehľady: rovnaké kurzy aj zápasy, trhy bez detailu ostávajú ako čiastočné."""
+    for name in ("overview_prematch.json", "overview_live.json"):
+        fixtures = markets_total = keys = 0
+        for fid, body in load(name).items():
+            markets, _ = parse_markets(body, fm.REST, "overview", CAPTURE_AT)
+            k, n, _old, _prod = equivalence(f"{name} {fid}", fid, markets, live=is_live(markets),
+                                            channel="overview")
+            keys, markets_total, fixtures = keys + k, markets_total + n, fixtures + 1
+        assert (fixtures, markets_total, keys) == ((59, 177, 176) if name.endswith("prematch.json")
+                                                   else (5, 9, 6)), (name, fixtures, markets_total, keys)
+
+
+def test_equivalence_live_replay():
+    """Konečný stav zachytených WS session (354 aj 1310) = rovnaké kurzy, skóre a čas zápasu."""
+    for name, capture in (("ws_354.jsonl", "354"), ("ws_1310.jsonl", "1310")):
+        sync, now = replay(capture)
+        views = sync.views(now)
+        assert len(views) == 1 and views[0].fixture.id == FID
+        view = views[0]
+        keys, markets, old, prod = equivalence(f"{name} (final state)", FID, view.markets, view.confirmed_at,
+                                               live=True, channel="ws", league=view.league, score=view.score,
+                                               clock=view.clock)
+        assert (markets, keys, old, prod) == (41, 9, 6, 8), (name, markets, keys, old, prod)
+
+# ------------------------------------------------------------------ adaptér: fake engine a LIVE runtime
+
+class Clock:
+    """Injektovaný čas (nikdy `time.time()` v offline scenároch)."""
+
+    def __init__(self, t: float = 0.0):
+        self.t = float(t)
+
+    def __call__(self) -> float:
+        return self.t
+
+
+@dataclass(frozen=True)
+class View:
+    """Snímka zápasu s atribútmi `prematch.FixtureView`."""
+    fixture: fm.Fixture
+    league: str | None
+    markets: tuple
+    markets_at: float | None
+    markets_endpoint: str | None = "detail"
+    detail_at: float | None = None
+    overview_at: float | None = None
+
+
+def hockey_view(received_at: float, at: float = NOW, endpoint: str = "detail") -> View:
+    """Detail LIVE#896 ako PRE-MATCH zápas (starý `hockey_view`); trhy nesú čas prijatia `received_at`."""
+    fixture = replace(live_fixture(FID), kind="PREMATCH", start_ms=int((at + 3 * 3600) * 1000))
+    markets = tuple(replace(m, received_at=received_at, endpoint=endpoint, kind="PREMATCH") for m in detail_markets()[0])
+    return View(fixture, "Ázijská liga", markets, received_at, endpoint,
+                received_at if endpoint == "detail" else None,
+                received_at if endpoint == "overview" else None)
+
+
+def engine_status(complete: bool = True, **over) -> dict:
+    status = {"state": "OK", "complete": complete,
+              "coverage": {"discovery_complete": complete, "eligible": 1, "covered": 1,
+                           "first_complete_sec": 1.0 if complete else None},
+              "sports": {"with_matches": 1}, "tournaments": {"listed": 1, "filtered": 0, "non_match": 0},
+              "fixtures": {"prematch": 1, "never_fetched": 0},
+              "markets": {"mode": "detail", "detail_supported": True}}
+    status.update(over)
+    return status
+
+
+class FakeEngine:
+    """Minimálny PRE-MATCH engine pre adaptér (skutočný engine testuje `surebet/fortuna/tests_prematch.py`)."""
+
+    def __init__(self, views=(), interval: float = 120.0, intervals: dict | None = None, status: dict | None = None,
+                 cfg=None, http=None):
+        self._views, self.interval, self.intervals = list(views), float(interval), intervals or {}
+        self._status = status or engine_status()
+        self.cfg, self.http = cfg, http
+        self.cycles: list[tuple] = []               # (deadline, until_idle)
+        self.refreshed: list[str] = []
+        self.boosted: list[set] = []
+        self.next_refresh: list | None = None
+        self.crash: BaseException | None = None
+        self.closed = 0
+        self.cycle_pause = 0.02
+
+    def run_cycle(self, deadline, on_progress=None, until_idle=True):
+        if self.crash is not None:
+            raise self.crash
+        self.cycles.append((deadline, until_idle))
+        time.sleep(self.cycle_pause)                # aby vlákno v teste nešliapalo naprázdno
+        return {"stopped": "deadline", "complete": self._status.get("complete")}
+
+    def views(self):
+        return list(self._views)
+
+    def refresh_interval(self, fixture, now, endpoint=None, hot=True):
+        assert hot is False, "max. vek kurzu nesmie sprísniť boost"
+        return self.intervals.get(endpoint, self.interval)
+
+    def status(self, now=None):
+        return dict(self._status)
+
+    def refresh_fixture(self, fid):
+        self.refreshed.append(fid)
+        if self.next_refresh is None:
+            return False
+        self._views = list(self.next_refresh)
+        return True
+
+    def boost(self, fixture_ids):
+        self.boosted.append(set(fixture_ids))
+
+    def close(self):
+        self.closed += 1
+
+
+class FakeLive:
+    """LIVE runtime pre adaptér (obal nad LiveSync): views/status/ready/start/stop bez siete."""
+
+    def __init__(self, sync: LiveSync, clock, *, running: bool = True, terminal: str | None = None,
+                 ready: bool = True, discovery: dict | None = None, max_fixtures: int = 50, overflow: int = 0,
+                 subscriptions: int = 1):
+        self.sync, self.clock = sync, clock
+        self.running, self.terminal, self.ready_value = running, terminal, ready
+        self.discovery, self.max_fixtures = discovery, max_fixtures
+        self.overflow, self.subscriptions = overflow, subscriptions
+        self.started = self.stopped = 0
+
+    def start(self):
+        self.started += 1
+        self.running = True
+
+    def stop(self):
+        self.stopped += 1
+        self.running = False
+
+    def views(self):
+        return self.sync.views(self.clock())
+
+    def ready(self):
+        return self.ready_value
+
+    def status(self):
+        state = self.sync.status(self.clock())
+        tracked = state["fixtures"]["tracked"]
+        return {"running": self.running,
+                "ws": {"state": state["state"], "terminal_reason": self.terminal, "last_error": None,
+                       "subscriptions": {"total": self.subscriptions, "market": self.subscriptions, "pending": 0,
+                                         "overflow": self.overflow, "max_fixtures": self.max_fixtures}},
+                "sync": state, "discovery": self.discovery or {"runs": 1, "complete": True, "fixtures": tracked},
+                "snapshots": state["snapshots"], "queue": {"snapshots_in_flight": 0},
+                "sports": list(self.sync.sports)}
+
+
+@dataclass
+class FakeResp:
+    status_code: int
+    payload: object = None
+    headers: dict | None = None
+
+    def json(self):
+        return self.payload
+
+
+class FakeSession:
+    """HTTP session podľa skriptu (rovnako ako v `surebet/fortuna/tests.py`)."""
+
+    def __init__(self, script):
+        self.headers: dict = {}
+        self.script = list(script)
+        self.calls: list = []
+
+    def get(self, url, params=None, timeout=None, stream=False):
+        self.calls.append(url)
+        return self.script.pop(0)
+
+
+def _wait(cond, timeout: float = 5.0, step: float = 0.01) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(step)
+    return cond()
+
+
+def prematch_adapter(views=(), *, clock=None, **kwargs) -> tuple[FortunaAdapter, FakeEngine, OddsStore]:
+    clock = clock or Clock(NOW)
+    engine = FakeEngine(views, interval=kwargs.pop("interval", 120.0), intervals=kwargs.pop("intervals", None),
+                        status=kwargs.pop("status", None), cfg=kwargs.pop("cfg", None), http=kwargs.pop("http", None))
+    adapter = FortunaAdapter(engine, clock=clock, threads=False, **kwargs)
+    store = OddsStore(clock=clock)
+    adapter.start()
+    return adapter, engine, store
+
+
+# ------------------------------------------------------------------ adaptér: správanie
+
+def test_prematch_snapshot_delta_and_mapping_cache():
+    """Snímka -> delta bez zmien -> snímka po resync (bez premapovania) -> delta po zmene trhu."""
+    clock = Clock(NOW)
+    view = hockey_view(NOW - 100)
+    adapter, engine, store = prematch_adapter([view], clock=clock)
+    first = adapter.collect()[0]
+    assert first.kind == "snapshot" and [f.id for f in first.fixtures] == [FID]
+    assert batch_problems(first) == [] and store.apply(first).status == "applied"
+    second = adapter.collect()[0]
+    assert second.kind == "delta" and second.fixtures == () and second.removed == () and second.after == second.seq
+    assert store.apply(second).status == "applied"
+    # strata kontinuity (resync) = ďalšia dávka je snímka, ale kontrakt zápasu ostáva ten istý objekt
+    adapter.resync("prematch")
+    third = adapter.collect()[0]
+    assert third.kind == "snapshot" and third.fixtures[0] is first.fixtures[0]
+    store.apply(third)
+    # zmena jedného trhu = delta s celým zápasom; nezmenené trhy si nesú pôvodný čas prijatia
+    market = next(m for m in view.markets if m.id == "ufo:mkt:1xn-0bo-00w")
+    clock.t = NOW + 1
+    bumped = replace(market, received_at=clock.t,
+                     outcomes=tuple(replace(o, odds=1.99) if o.name == "1" else o for o in market.outcomes))
+    engine._views = [replace(view, markets=tuple(bumped if m.id == bumped.id else m for m in view.markets),
+                             markets_at=clock.t, detail_at=clock.t)]
+    fourth = adapter.collect()[0]
+    assert fourth.kind == "delta" and [f.id for f in fourth.fixtures] == [FID]
+    assert fourth.fixtures[0] is not third.fixtures[0]
+    store.apply(fourth)
+    events, _report = bridge.export(store, "FortunaSK", False, clock.t)
+    assert len(events) == 1
+    assert events[0].markets["h2h_regtime"]["home"][0].price == 1.99
+    assert events[0].markets["h2h_regtime"]["home"][0].updated == clock.t        # zmenený trh = nový čas
+    assert events[0].markets["totals_6.5"]["over"][0].updated == NOW - 100      # ostatné bez falošného obnovenia
+
+
+def test_provider_freshness_and_partial():
+    """Vek kurzu podľa kanála trhu a priebežné dáta (starý `test_provider_freshness_and_partial`)."""
+    clock = Clock(NOW)
+    adapter, engine, store = prematch_adapter([hockey_view(NOW - 100)], clock=clock, cycle_sec=1.0,
+                                              status=engine_status(complete=False))
+    batch = adapter.collect()[0]
+    assert batch.health.ttl == 30.0                                               # mlčiaci adaptér = stale po 30 s
+    assert batch.coverage.complete is False and adapter.ready(False) is False      # prvý prechod nie je úplný
+    assert batch.fixtures[0].complete is True          # trhy pochadzaju z detailu
+    store.apply(batch)
+    events, report = bridge.export(store, "FortunaSK", False, NOW)
+    assert len(events) == 1 and report.events == 1                                # dáta sú aj tak použiteľné
+    ev = events[0]
+    assert (ev.id, ev.sport, ev.league, ev.home, ev.live) == ("FortunaSK:" + FID, "icehockey", "Ázijská liga",
+                                                             "Anyang Halla", False)
+    q = ev.markets["h2h"]["home"][0]
+    assert (q.bookmaker, q.price, q.updated, q.ref) == ("FortunaSK", 1.16, NOW - 100, FID)
+    # platnosť = skôr z dvoch: potvrdenie + 2 × interval kanála (NOW + 140) a lehota zdroja (NOW + ttl 30 s)
+    assert q.expires == NOW + 30.0
+    assert q.link.endswith("/hokej/medzinarodne-9/azijska-liga/anyang-halla-yokohama-grits")
+    # kolo zberu riadi adaptér len s `threads=True`; v prevádzke beží priebežne (`until_idle=False`)
+    assert engine.cycles == [] and adapter.status()["cycle"]["cycles"] == 0
+    engine._status = engine_status()
+    adapter.collect()
+    assert adapter.ready(False) is True            # úplný prechod potvrdený engine.status()
+    # kurz starší ako 2 × interval obnovy nemá nový čas a nepoužije sa
+    engine._views = [hockey_view(NOW - 241)]
+    store.apply(adapter.collect()[0])
+    stale, report = bridge.export(store, "FortunaSK", False, NOW)
+    assert stale == [] and report.market_rejections["stale"] == 9     # 6 pôvodných + 3× počet gólov v riadnom čase
+    assert report.fixture_rejections["no_engine_markets"] == 1
+    # vek sa posudzuje podľa kanála trhu: hlavné trhy z dávkového prehľadu starnú skôr než trhy z detailu
+    main_types = {"ufo:mtyp:0w-00", "ufo:mtyp:0w-0d", "ufo:mtyp:0w-01"}
+    mixed = hockey_view(NOW - 300)
+    mixed = replace(mixed, markets=tuple(replace(m, endpoint="overview") if m.market_type_id in main_types else m
+                                         for m in mixed.markets), markets_endpoint="overview")
+    engine._views, engine.intervals = [mixed], {"detail": 900.0, "overview": 60.0}
+    store.apply(adapter.collect()[0])
+    partial, _report = bridge.export(store, "FortunaSK", False, NOW)
+    detail_only = {k for k in partial[0].markets if k not in ("h2h", "h2h_regtime", "dc")}
+    assert detail_only == set(partial[0].markets) and {"totals_5.5", "totals_6.5", "totals_7.5"} <= detail_only
+    assert all(k.startswith(("totals_", "rt_totals_")) for k in detail_only), detail_only
+    engine.intervals = {"detail": 900.0, "overview": 600.0}
+    store.apply(adapter.collect()[0])
+    full, _report = bridge.export(store, "FortunaSK", False, NOW)
+    assert {"h2h", "h2h_regtime", "dc"} <= set(full[0].markets)
+    engine.intervals = {}
+    # overenie pred odoslaním: neúspech = False, úspech = čerstvý Event (rovnako ako v prevádzke cez Runner)
+    from ...ingestion.runtime import Runner
+    runner = Runner(adapter, store)
+    assert adapter.refresh(FID) is False and engine.refreshed == [FID]
+    engine.next_refresh = [hockey_view(NOW)]
+    ok, fresh = runner.refreshed(FID)
+    assert ok and fresh is not None and fresh.markets["h2h"]["home"][0].updated == NOW
+    assert json.dumps(adapter.status())            # diagnostika ide do ingest_status.json
+
+
+def test_prematch_coverage_gaps_list_every_restriction():
+    """Každé obmedzenie zberu musí byť vidieť v `Coverage.gaps` (inak je neúplnosť neviditeľná)."""
+    cfg = PrematchConfig(mode="light", markets="overview", sports=("ufo:sprt:0w",), tournaments=("ufo:tour:x",))
+    # záznam LIVE zoznamu uvádza totalMarketCount=0, preto deklarovaný počet trhov dosadíme;
+    # trhy prichádzajú z dávkového prehľadu (kanál overview), takže zápas nemá úplný zoznam trhov
+    base = hockey_view(NOW - 10, endpoint="overview")
+    view = replace(base, fixture=replace(base.fixture, total_market_count=41))
+    adapter, engine, store = prematch_adapter([view], cfg=cfg,
+                                              status=engine_status(complete=False, sports={"with_matches": 3},
+                                                                   tournaments={"listed": 4, "filtered": 1, "non_match": 1},
+                                                                   fixtures={"prematch": 2, "never_fetched": 1}))
+    batch = adapter.collect()[0]
+    assert batch.fixtures[0].complete is False        # len hlavné trhy z prehľadu (bez detailu)
+    gaps = " | ".join(batch.coverage.gaps)
+    for text in ("FORTUNA_MODE=light", "FORTUNA_MARKETS=overview", "FORTUNA_SPORTS=ufo:sprt:0w",
+                 "FORTUNA_TOURNAMENTS", "FORTUNA_LIVE=0"):
+        assert text in gaps, (text, gaps)
+    assert batch.coverage.declared == {"sports": 3, "competitions": 2, "fixtures": 2, "markets": 41}
+    assert batch.coverage.pending == {"fixtures": 1} and batch.coverage.complete is False
+    engine._status = engine_status(markets={"mode": "overview", "detail_supported": False})
+    assert any("detail Fortuny nefunguje" in g for g in adapter.collect()[0].coverage.gaps)
+    # adaptér s LIVE runtime medzeru FORTUNA_LIVE=0 nehlási
+    sync, now = replay("354")
+    live_adapter = FortunaAdapter(FakeEngine(), FakeLive(sync, Clock(now)), clock=Clock(now), threads=False)
+    assert not any("FORTUNA_LIVE=0" in g for g in live_adapter.collect()[-1].coverage.gaps)
+
+
+def test_prematch_unusable_when_thread_dies_or_http_is_blocked():
+    """Mŕtve vlákno alebo blokovaná HTTP komunikácia = zdroj nepoužiteľný (most nič neexportuje)."""
+    clock = Clock(NOW)
+    engine = FakeEngine([hockey_view(NOW - 10)])
+    adapter = FortunaAdapter(engine, clock=clock, cycle_sec=0.5)                  # vlákno zberu
+    store = OddsStore(clock=clock)
+    adapter.start()
+    assert _wait(lambda: engine.cycles)
+    assert all(until_idle is False for _deadline, until_idle in engine.cycles)   # priebežný beh, nie --once
+    store.apply(adapter.collect()[0])
+    assert store.sources("FortunaSK", NOW)[0].usable
+    engine.crash = SystemExit("testovné zlyhanie vlákna")
+    assert _wait(lambda: not adapter._prematch_running())
+    dead = adapter.collect()[0]
+    assert not dead.health.usable and dead.health.state == "stopped" and "skončilo" in dead.health.reasons[0]
+    store.apply(dead)
+    events, report = bridge.export(store, "FortunaSK", False, NOW)
+    assert events == [] and report.fixture_rejections["source_unusable"] == 1
+    assert report.sources[0]["usable"] is False and report.sources[0]["reasons"]
+    adapter.stop()
+    assert engine.closed == 1
+    # HTTP klient v blokovacej pauze (401/403/429) – dôvod ide z PoliteHTTP pauzy
+    http = FortunaHTTP("https://x/offer", 0.5, "test", session=FakeSession([FakeResp(403)]), clock=clock,
+                       rate_wait=lambda k, i: None)
+    assert http.get("/x").error == "blocked" and http.paused()
+    blocked, engine2, _store = prematch_adapter([hockey_view(NOW - 10)], clock=clock, http=http)
+    batch = blocked.collect()[0]
+    assert not batch.health.usable and batch.health.state == "paused" and "403" in batch.health.reasons[0]
+
+
+def test_prematch_ready_refresh_boost_and_removal():
+    clock = Clock(NOW)
+    adapter, engine, store = prematch_adapter([hockey_view(NOW - 10)], clock=clock,
+                                              status=engine_status(complete=False))
+    assert adapter.ready(False) is False
+    store.apply(adapter.collect()[0])
+    assert adapter.ready(False) is False           # jednorazový sken ešte nesmie pokračovať
+    engine._status = engine_status()
+    adapter.collect()
+    assert adapter.ready(False) is True
+    assert adapter.refresh(FID) is False and engine.refreshed == [FID]
+    adapter.boost([FID, "ufo:mtch:iny"])
+    assert engine.boosted == [{FID, "ufo:mtch:iny"}]
+    engine._views = []
+    gone = adapter.collect()[0]
+    assert gone.kind == "delta" and gone.removed == (FID,) and gone.fixtures == ()
+    store.apply(gone)
+    events, report = bridge.export(store, "FortunaSK", False, NOW)
+    assert events == [] and report.fixtures == 0
+    assert adapter.status()["cycle"]["cycles"] == 0 and json.dumps(adapter.status())
+
+
+def test_live_snapshot_heartbeat_and_session_loss():
+    """LIVE: srdcový tep posúva `updated` bez poslania zápasu; výpadok session zdroj zneplatní."""
+    clock = Clock(0.0)
+    sync, now = replay("1310")
+    clock.t = now
+    live, engine = FakeLive(sync, clock), FakeEngine()
+    adapter = FortunaAdapter(engine, live, clock=clock, threads=False, live_stale_sec=25.0)
+    adapter.start()
+    assert live.started == 1 and adapter.info.live is True
+    store = OddsStore(clock=clock)
+    batch = adapter.collect()[-1]
+    assert store.apply(batch).status == "applied"
+    assert batch.fixtures[0].complete is True                                     # LIVE snímka = úplný zoznam trhov
+    events, report = bridge.export(store, "FortunaSK", True, clock.t, frozenset({"icehockey"}))
+    assert len(events) == 1 and report.events == 1
+    ev = events[0]
+    # skóre sa posiela len tam, kde je jeho tvar overený (`mapping.SCORE_SPORTS`), čas zápasu nie
+    assert (ev.sport, ev.live, ev.score, ev.clock) == ("icehockey", True, None, "2. tretina < 11 min.")
+    q = ev.markets["h2h"]["home"][0]
+    assert (q.price, q.updated) == (1.2, 1794481486.242)
+    assert q.expires == 1794481486.242 + 25.0 and q.trace.startswith("live|ufo:mkt:1xn-0bo-00p|")
+    # srdcový tep: nový rám bez zmeny trhov = potvrdenie zápasu, nie nový obsah
+    clock.t = now + 1
+    sync.on_frame(clock.t)
+    beat = adapter.collect()[-1]
+    assert beat.kind == "delta" and beat.fixtures == () and beat.confirmed == ((FID, clock.t),)
+    assert beat.health.usable and store.apply(beat).status == "applied"
+    events, _report = bridge.export(store, "FortunaSK", True, clock.t, frozenset({"icehockey"}))
+    assert events[0].markets["h2h"]["home"][0].updated == clock.t
+    # výpadok session: prázdne views nesmie vyzerať ako zdravé odstránenie všetkých zápasov
+    live.terminal = "ws_http_403"
+    sync.on_session_end(clock.t, "ws_http_403")
+    drop = adapter.collect()[-1]
+    assert not drop.health.usable and drop.health.state == "blocked"
+    assert "ws_http_403" in drop.health.reasons[0] and drop.removed == (FID,)
+    store.apply(drop)
+    gone, report = bridge.export(store, "FortunaSK", True, clock.t, frozenset({"icehockey"}))
+    assert gone == [] and report.events == 0 and report.sources[0]["usable"] is False
+    # obnova: nová session a nová snímka = dáta sú znovu použiteľné
+    clock.t += 10
+    live.terminal = None
+    sync.on_session_start("s-2", clock.t)
+    sync.on_frame(clock.t)
+    sync.on_subscribed(FID, clock.t)
+    sync.apply_snapshot(FID, load("detail_1xn-0bo.json")["1371"]["body"], clock.t, clock.t + 0.05)
+    back = adapter.collect()[-1]
+    assert back.health.usable and [f.id for f in back.fixtures] == [FID]
+    store.apply(back)
+    again, _report = bridge.export(store, "FortunaSK", True, clock.t, frozenset({"icehockey"}))
+    assert len(again) == 1 and again[0].markets["h2h"]["home"][0].price == 1.16
+    adapter.stop()
+    assert live.stopped == 1 and engine.closed == 1          # stop() zastaví oba zdroje
+
+
+def test_live_coverage_gaps_and_unusable_states():
+    """Strop odberov, filtre športov a stavy WS (ticho, terminálne zastavenie, vypnutý runtime)."""
+    sync, now = replay("354")
+    clock = Clock(now)
+    live = FakeLive(sync, clock, overflow=3, max_fixtures=50,
+                    discovery={"runs": 2, "complete": False, "fixtures": 4})
+    adapter = FortunaAdapter(FakeEngine(), live, clock=clock, threads=False)
+    adapter.start()
+    batch = adapter.collect()[-1]
+    gaps = " | ".join(batch.coverage.gaps)
+    assert "FORTUNA_LIVE_SPORTS=ufo:sprt:0w" in gaps and "FORTUNA_LIVE_MAX_FIXTURES=50" in gaps
+    assert batch.coverage.declared == {"fixtures": 4, "markets": 41}
+    assert batch.coverage.pending == {"fixtures": 2, "markets": 0} and batch.coverage.complete is False
+    assert batch.health.usable and adapter.ready(True) is True
+    live.running = False
+    off = adapter.collect()[-1]
+    assert not off.health.usable and off.health.state == "stopped" and "nebeží" in off.health.reasons[0]
+    live.running, live.terminal = True, "ws_http_429"
+    terminal = adapter.collect()[-1]
+    assert not terminal.health.usable and terminal.health.state == "blocked"
+    assert "ws_http_429" in terminal.health.reasons[0]
+    # ticho na WS = STALE (views prázdne, zdroj nepoužiteľný)
+    later = Clock(now + 100)
+    quiet = FortunaAdapter(FakeEngine(), FakeLive(sync, later), clock=later, threads=False)
+    quiet.start()
+    silent = quiet.collect()[-1]
+    assert silent.kind == "snapshot" and silent.fixtures == ()
+    assert not silent.health.usable and "STALE" in silent.health.reasons[0]
+
+
+def test_sport_ids_and_build_from_config():
+    """Konfigurácia scannera: filtre športov a zostavenie adaptéra (bez siete, bez spustenia)."""
+    from ... import config
+    assert sport_ids(["icehockey", "ufo:sprt:00", "esports", "nope"]) == (
+        "ufo:sprt:0w", "ufo:sprt:00", "ufo:sprt:02", "ufo:sprt:03", "ufo:sprt:04")
+    assert sport_ids(()) == ()
+    adapter = build()
+    assert (adapter.info.key, adapter.info.bookmaker, adapter.info.family) == ("fortuna", "FortunaSK", "Fortuna")
+    assert adapter.info.replaces == ("provider:fortuna", "ext:fortuna", "pulsescore:fortuna-sk")
+    assert adapter.info.live is config.FORTUNA_LIVE
+    cfg, http = adapter._engine.cfg, adapter._engine.http
+    assert (cfg.mode, cfg.markets, cfg.workers) == (config.FORTUNA_MODE, config.FORTUNA_MARKETS,
+                                                     config.FORTUNA_WORKERS)
+    assert cfg.sports == sport_ids(config.FORTUNA_SPORTS)
+    assert cfg.tournaments == tuple(config.FORTUNA_TOURNAMENTS)
+    assert cfg.overview_batch == config.FORTUNA_OVERVIEW_BATCH and cfg.adaptive == config.FORTUNA_ADAPTIVE
+    assert (http.lane, http.max_in_flight) == ("prematch", config.FORTUNA_WORKERS)
+    if config.FORTUNA_LIVE:
+        live = adapter._live
+        assert (live.http.lane, live.max_fixtures) == ("live", config.FORTUNA_LIVE_MAX_FIXTURES)
+        assert (live.sync.stale_after, live.sync.reconcile_sec) == (config.FORTUNA_LIVE_STALE_SEC,
+                                                                    config.FORTUNA_LIVE_RECONCILE_SEC)
+        assert live.sync.sports == sport_ids(config.FORTUNA_LIVE_SPORTS)
+    else:
+        assert adapter._live is None
+    json.dumps(adapter.status())
+
+# ------------------------------------------------------------------ scanner: migrované testy providera
+
+def b365_event(start, swapped: bool = False, **quotes) -> Event:
+    home, away = ("Yokohama Grits", "Anyang Halla") if swapped else ("Anyang Halla", "Yokohama Grits")
+    event = Event("b365:1", "icehockey", "Asia League", home, away, start)
+    for key, (outcome, price) in quotes.items():
+        event.add_quote(key.replace("__", "."), outcome, Quote("Bet365", price, updated=time.time()))
+    return event
+
+
+def _pumped(adapter: FortunaAdapter, store: OddsStore, now: float, live: bool = False, sports=None) -> list:
+    """Dávky adaptéra do store a export pre scanner (skratka pre migrované testy)."""
+    for batch in adapter.collect():
+        store.apply(batch)
+    return bridge.export(store, adapter.info.bookmaker, live, now, frozenset(sports) if sports else None)[0]
+
+
+def test_scanner_integration():
+    """Zber -> kontrakt -> most -> arbitráž (starý `test_scanner_integration`)."""
+    now = time.time()
+    clock = Clock(now)
+    adapter, engine, store = prematch_adapter([hockey_view(now - 30, at=now)], clock=clock)
+    fortuna = _pumped(adapter, store, now)
+    assert len(fortuna) == 1
+    start = fortuna[0].start + timedelta(minutes=5)
+    # hokej: víťaz do rozhodnutia (Fortuna) + X2 v riadnom čase (Bet365) = CROSS_OT
+    b365 = b365_event(start, dc=("X2", 9.0))
+    merged = merge_sources([[b365], fortuna])
+    assert len(merged) == 1 and merged[0].id == "b365:1"
+    sbs = find_surebets(merged, 100, 0.5, 30)
+    cross = [sb for sb in sbs if sb.market == "crossot_home"]
+    assert cross and {(l.bookmaker, l.outcome, l.price) for l in cross[0].legs} == {
+        ("FortunaSK", "home", 1.16), ("Bet365", "X2", 9.0)}, sbs
+    # prehodení domáci/hostia u Bet365 – matcher otočí strany, ceny sedia
+    merged = merge_sources([[b365_event(start, swapped=True, h2h=("home", 9.0))], fortuna])
+    assert merged[0].home == "Yokohama Grits" and len(merged) == 1
+    assert {(q.bookmaker, q.price) for q in merged[0].markets["h2h"]["away"]} == {("FortunaSK", 1.16)}
+    assert {(q.bookmaker, q.price) for q in merged[0].markets["h2h"]["home"]} == {("Bet365", 9.0),
+                                                                                ("FortunaSK", 4.05)}
+    assert {(q.bookmaker, q.price) for q in merged[0].markets["dc"]["1X"]} == {("FortunaSK", 2.85)}
+    # riadny čas (0w-05) sa nesmie spárovať s hokejovými totals vrátane predĺženia
+    view = engine.views()[0]
+    reg = next(m for m in view.markets if m.id == "ufo:mkt:1xn-0bo-00h")
+    reg = replace(reg, outcomes=tuple(replace(o, odds=2.0) if o.name.startswith("Menej") else o
+                                     for o in reg.outcomes))
+    engine._views = [replace(view, markets=tuple(reg if m.id == reg.id else m for m in view.markets))]
+    fortuna2 = _pumped(adapter, store, now)
+    merged = merge_sources([[b365_event(start, totals_6__5=("over", 2.1))], fortuna2])
+    assert not [sb for sb in find_surebets(merged, 100, 0.0, 30) if sb.market.startswith("totals")]
+    # starý kurz Fortuny odfiltruje aj scanner (`_fresh`), ak je nastavené MAX_ODDS_AGE
+    old_clock = Clock(now - 1000)
+    old_adapter, _old_engine, old_store = prematch_adapter([hockey_view(now - 1000, at=now - 1000)], clock=old_clock,
+                                                           interval=600.0)
+    old = _pumped(old_adapter, old_store, now)
+    merged = merge_sources([[b365], old])
+    assert find_surebets(merged, 100, 0.5, 30, max_age_sec=120) == []
+
+
+def test_verify_before_alert():
+    """Overenie pred odoslaním (starý `test_verify_before_alert`) cez runtime.Runner a `main._verify_ingest`."""
+    from ... import config, main
+    from ...ingestion import runtime
+
+    now = time.time()               # scanner aj `_verify_ingest` čítajú reálne hodiny (Quote.updated/expires)
+    clock = Clock(now)
+    adapter, engine, store = prematch_adapter([hockey_view(now - 1000, at=now)], clock=clock, interval=3600.0)
+    runner = runtime.Runner(adapter, store)
+    saved = runtime._RUNNERS.get("fortuna")
+    keep = config.BOOKMAKERS, config.INGEST_VERIFY_AGE_SEC, config.INGEST_VERIFY_MAX
+
+    def stale(seconds: float = 600.0) -> None:
+        for event in events:
+            for outs in event.markets.values():
+                for quotes in outs.values():
+                    for quote in quotes:
+                        quote.updated = time.time() - seconds
+
+    try:
+        runtime._RUNNERS["fortuna"] = runner
+        config.BOOKMAKERS, config.INGEST_VERIFY_AGE_SEC, config.INGEST_VERIFY_MAX = ["fortuna"], 120, 5
+        runner.pump()                                    # spustí adaptér a prenesie dávky
+        assert engine.cycles == []                       # threads=False: kolo riadi volajúci, nie adaptér
+        fortuna = bridge.export(store, "FortunaSK", False, now)[0]
+        assert len(fortuna) == 1
+        events = merge_sources([[b365_event(fortuna[0].start, dc=("X2", 9.0))], fortuna])
+
+        def compute():
+            return find_surebets(events, 100, 0.5, 30)
+
+        sbs = compute()
+        assert any(sb.market == "crossot_home" for sb in sbs)
+        # čerstvé kurzy (a prepočítané surebety): zápas dostane prednosť v plánovači, ale bez requestu navyše
+        stale(0.0)
+        fresh = compute()
+        assert main._verify_ingest(fresh, compute) == fresh and engine.refreshed == []
+        assert engine.boosted == [{FID}]
+        # kurzy predsa len staré a request zlyhal: surebety ostávajú (odoslanie zablokuje INGEST_MAX_SEND_AGE_SEC)
+        stale()
+        cross = next(sb for sb in compute() if sb.market == "crossot_home")
+        out = main._verify_ingest([cross], compute)
+        assert out == [cross] and engine.refreshed == [FID]
+        # čerstvé trhy: víťaz do rozhodnutia už nie je v ponuke -> starý kurz zmizne aj surebet
+        t = time.time()
+        fresh_view = hockey_view(t, at=t)              # čerstvé trhy bez „víťaza do rozhodnutia“ (0w-0d)
+        no_h2h = replace(fresh_view, markets=tuple(m for m in fresh_view.markets
+                                                  if m.market_type_id != "ufo:mtyp:0w-0d"))
+        engine.next_refresh = [no_h2h]
+        out = main._verify_ingest([cross], compute)
+        assert not any(sb.market.startswith("crossot") for sb in out), out
+        assert all(q.updated > time.time() - 5 for outs in events[0].markets.values() for quotes in outs.values()
+                   for q in quotes if q.bookmaker == "FortunaSK")
+        # strop na sken: INGEST_VERIFY_MAX=1 obnoví najviac jeden zápas, ale boost dostanú všetky
+        config.INGEST_VERIFY_MAX = 1
+        stale()
+        engine.refreshed.clear()
+        engine.next_refresh = None                    # druhý refresh už v teste netreba
+        twin = replace(cross, event=replace(events[0], id="b365:2"))
+        main._verify_ingest([cross, twin], compute)
+        assert len(engine.refreshed) == 1, engine.refreshed
+        assert engine.boosted[-1] == {FID}
+        # INGEST_VERIFY_AGE_SEC=0 overovanie vypína (nie „over všetko“): žiadny request, boost ostáva
+        config.INGEST_VERIFY_MAX, config.INGEST_VERIFY_AGE_SEC = 5, 0
+        engine.refreshed.clear()
+        assert main._verify_ingest([cross], compute) == [cross] and engine.refreshed == []
+        assert engine.boosted[-1] == {FID}
+    finally:
+        config.BOOKMAKERS, config.INGEST_VERIFY_AGE_SEC, config.INGEST_VERIFY_MAX = keep
+        if saved is None:
+            runtime._RUNNERS.pop("fortuna", None)
+        else:
+            runtime._RUNNERS["fortuna"] = saved
+
+
+def test_recorded_is_offline_and_valid():
+    """`recorded()` pre `ingestion evidence`: všetky zachytenia, platný kontrakt, opakovateľné bez hodín."""
+    recording = dict(recorded())
+    assert set(recording) == {"detail_1xn-014.json.gz", "detail_1xn-022.json", "detail_1xn-027.json",
+                             "detail_1xn-0bo.json[896]", "detail_1xn-0bo.json[1371]", "detail_live_1xn-28z.json",
+                             "overview_prematch.json", "overview_live.json",
+                             *(f"overview_batching.json[{n}]" for n in range(1, 6)),
+                             "ws_354.jsonl (final state)", "ws_1310.jsonl (final state)"}, sorted(recording)
+    assert testkit.recorded_problems(recorded()) == []
+    assert len(recording["overview_prematch.json"]) == 59           # 59 zapasov struktury
+    assert [len(recording[f"overview_batching.json[{n}]"]) for n in range(1, 6)] == [1, 1, 2, 2, 2]
+    for label, fixtures in recording.items():
+        assert fixtures, label
+        for fx in fixtures:
+            assert fixture_problems(fx) == [] and bad_markets(fx) == {} and fx.max_age > 0, (label, fx.id)
+    gold = recording["detail_1xn-014.json.gz"][0]
+    assert len(gold.markets) == 1706 and sum(len(m.selections) for m in gold.markets) == 2796
+    # `recorded()` nesmie nikde siahnuť na hodiny (ani na sieť): dôkaz vyhodením výnimky z `time.time`
+    real_time = time.time
+
+    def boom():
+        raise AssertionError("recorded() nesmie čítať hodiny")
+
+    time.time = boom
+    try:
+        again = dict(recorded())
+    finally:
+        time.time = real_time
+    assert again == recording      # deterministické: rovnaké zápasy aj hodnoty, bez hodín
+
+
+def run() -> None:
+    test_mapping_name_rules_per_sport()
+    test_mapping_production_rules_fail_closed()
+    test_mapping_fixture_status_blocks_prematch_quotes()
+    test_mapping_keeps_every_market_with_reason()
+    test_equivalence_recorded_details()
+    test_equivalence_recorded_overviews()
+    test_equivalence_live_replay()
+    test_recorded_is_offline_and_valid()
+    test_prematch_snapshot_delta_and_mapping_cache()
+    test_provider_freshness_and_partial()
+    test_prematch_coverage_gaps_list_every_restriction()
+    test_prematch_unusable_when_thread_dies_or_http_is_blocked()
+    test_prematch_ready_refresh_boost_and_removal()
+    test_live_snapshot_heartbeat_and_session_loss()
+    test_live_coverage_gaps_and_unusable_states()
+    test_sport_ids_and_build_from_config()
+    test_scanner_integration()
+    test_verify_before_alert()
+    labels = [label for label, _fixtures in recorded()]
+    print(f"Fortuna adaptér (kontrakt, zhoda so starou cestou, správanie): testy prešli – OK; "
+          f"`recorded()` pokrýva {len(labels)} zachytení")
+
+
+if __name__ == "__main__":
+    run()
+

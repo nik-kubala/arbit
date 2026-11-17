@@ -1,0 +1,1145 @@
+"""Offline testy PRE-MATCH engine Fortuny: python -m surebet.fortuna.tests_prematch
+
+Dáta: očistené snímky offer API v surebet/fortuna/fixtures (HAR 12. 11. 2026), žiadna sieť.
+Testy sú black-box na rozhranie PrematchEngine: run_cycle / refresh_fixture / views / refresh_interval / status.
+"""
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import threading
+import time
+
+import requests
+
+from .api import FortunaHTTP
+from .model import REST
+from .parse import parse_markets
+from .prematch import (MATCHES_PATH, OVERVIEW_PATH, SPORTS_PATH, FixtureView, PrematchConfig, PrematchEngine,
+                       _FetchOutcome)
+
+FIX = pathlib.Path(__file__).parent / "fixtures"
+BASE = "https://fake-fortuna.test"
+HOCKEY = "ufo:sprt:0w"
+EHOKEJ_SPORT = "ufo:sprt:35"
+EHOKEJ_TOUR = "ufo:tour:35-001"
+CESKO = "ufo:tour:0w-00l"
+AHL = "ufo:tour:0w-01n"
+NCAA = "ufo:tour:0w-014"
+FIX_1XO = "ufo:mtch:1xo-01h"
+FIX_EHOKEJ = "ufo:mtch:1xn-2g0"
+FIX_1XN = "ufo:mtch:1xn-0bo"
+T0 = 1_794_400_000.0
+
+_RE_TOURNAMENTS = re.compile(r"^/structure/api/v1_0/sport/([^/]+)/tournaments$")
+_RE_MATCHES = re.compile(r"^/structure/api/v1_0/tournament/([^/]+)/matches$")
+_RE_DETAIL = re.compile(r"^/markets/api/v1_0/fixture/([^/]+)/markets$")
+
+
+def _load(name: str):
+    with (FIX / name).open(encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+RECORDED = frozenset(_load("structure_tournament_matches.json"))
+
+
+# ------------------------------------------------------------------ pomocníci dát
+
+def _sports_only_hockey(hockey_fc=None):
+    """Reálny zoznam 38 športov, ale hokej je jediný s fixturesCount > 0 (ostatné = non-match)."""
+    data = _load("structure_sports_all.json")
+    for sport in data:
+        if sport["id"] == HOCKEY:
+            if hockey_fc is not None:
+                sport["fixturesCount"] = hockey_fc
+        else:
+            sport["fixturesCount"] = 0
+    return data
+
+
+def _tournaments(ids=None, counts=None, sport_fc=None):
+    """Reálny zoznam turnajov hokeja (33), prípadne len vybrané ID."""
+    data = _load("structure_sport_0w_tournaments.json")
+    if ids is not None:
+        data["tournaments"] = [t for t in data["tournaments"] if t["id"] in ids]
+    total = 0
+    for t in data["tournaments"]:
+        if counts and t["id"] in counts:
+            t["fixturesCount"] = counts[t["id"]]
+        total += t["fixturesCount"]
+    data["sport"]["fixturesCount"] = sport_fc if sport_fc is not None else total
+    return data
+
+
+def _tournaments_payload(items):
+    """items = [(tid, názov, fixturesCount, features, sportId)]"""
+    return {
+        "sport": {"id": items[0][4], "fixturesCount": sum(i[2] for i in items)},
+        "categories": [],
+        "tournaments": [{"id": tid, "sportId": sid, "categoryId": None, "name": name,
+                          "fixturesCount": count, "features": list(features), "seoName": tid.split(":")[-1]}
+                         for tid, name, count, features, sid in items],
+    }
+
+
+def _matches_payload(tid, fixtures, declared=None, features=("MATCHES",), sport=HOCKEY):
+    return {"tournament": {"id": tid, "sportId": sport, "name": "Test turnaj",
+                            "fixturesCount": len(fixtures) if declared is None else declared,
+                            "features": list(features)},
+            "fixtures": fixtures}
+
+
+def _fixture(fid, name, home, away, start_ms, tid, sport=HOCKEY, kind="PREMATCH"):
+    return {"id": fid, "sportId": sport, "categoryId": "ufo:ctgr:test", "tournamentId": tid,
+            "kind": kind, "name": name, "participants": [{"id": None, "name": home, "type": "HOME"},
+                                                           {"id": None, "name": away, "type": "AWAY"}],
+            "startDatetime": start_ms, "status": "ACTIVE", "hasMarkets": True, "totalMarketCount": 4,
+            "sportSeoName": "hokej", "categorySeoName": "test", "tournamentSeoName": "test-t",
+            "seoName": fid.rsplit("-", 1)[-1], "features": [], "marketTypeIds": [], "sportradarIds": []}
+
+
+def _market(mid, fid, name="Výsledok zápasu", outcomes=(("1", 1.5), ("0", 3.0), ("2", 2.0)),
+            kind="PREMATCH", market_type="ufo:mtyp:0w-00"):
+    """Syntetický trh; outcomes = (názov, kurz[, displayType])."""
+    rows = []
+    for i, item in enumerate(outcomes):
+        sel, odds = item[0], item[1]
+        rows.append({"id": f"{mid}-{sel}", "marketId": mid, "name": sel, "odds": odds,
+                     "displayType": item[2] if len(item) > 2 else "OPEN", "longName": None,
+                     "previousOdds": None, "optionTypeId": None, "badges": None,
+                     "order": {"rowOrder": i, "columnOrder": 0}, "specifiers": None})
+    return {"id": mid, "fixtureId": fid, "marketTypeId": market_type, "marketTypeName": name, "name": name,
+            "kind": kind, "variant": "STANDARD", "specifiers": None, "syntheticGroupKey": None,
+            "order": 1, "overview": True, "outcomes": rows}
+
+
+def _ehokej_fixture():
+    """Reálny LIVE zápas eHokeja z HAR, ale ako PREMATCH (šport zápasu ufo:sprt:35)."""
+    fx = dict(_load("live_tournament_matches.json")["matches"][EHOKEJ_TOUR]["fixtures"][0])
+    fx["kind"] = "PREMATCH"
+    return fx
+
+
+# ------------------------------------------------------------------ fake klient
+
+class _Resp:
+    def __init__(self, status, body=None, headers=None):
+        self.status_code = status
+        self._body = body
+        self.headers = headers or {}
+
+    def json(self):
+        if isinstance(self._body, (dict, list)):
+            return self._body
+        raise ValueError("invalid json")
+
+
+class Clock:
+    def __init__(self, t=T0):
+        self.t = float(t)
+
+    def __call__(self):
+        return self.t
+
+    def tick(self, dt=1.0):
+        self.t += dt
+
+
+class FakeFortuna:
+    """Falošné offer API: routovanie podľa cesty, žiadna sieť.
+
+    Hodnota payloadu: JSON = 200, int = HTTP kód, None = 404, `http_codes`/`raise_exc` pre presnú cestu.
+    """
+
+    def __init__(self, sports=None, tournaments=None, matches=None, overview=None, detail=None):
+        self.sports = sports
+        self.tournaments = dict(tournaments or {})   # sportId -> payload
+        self.matches = dict(matches or {})           # tournamentId -> payload
+        self.overview = dict(overview or {})         # fixtureId -> [markets]
+        self.detail = dict(detail or {})             # fixtureId -> [markets]
+        self.overview_batch_first_only = False
+        self.http_codes = {}                         # presná cesta -> (kód, hlavičky)
+        self.raise_exc = {}                          # presná cesta -> výnimka alebo trieda
+        self.calls = []
+        self.lock = threading.Lock()
+        self.clock = None
+        self.tick = 0.0
+        self.headers = {}
+
+    def paths(self):
+        with self.lock:
+            return [p for p, _ in self.calls]
+
+    def params_for(self, prefix):
+        with self.lock:
+            return [dict(q) for p, q in self.calls if p.startswith(prefix)]
+
+    def get(self, url, params=None, timeout=None, stream=False):
+        path = url[len(BASE):]
+        params = dict(params or {})
+        with self.lock:
+            self.calls.append((path, params))
+        if self.clock is not None and self.tick:
+            self.clock.tick(self.tick)
+        if path in self.http_codes:
+            status, headers = self.http_codes[path]
+            return _Resp(status, None, headers)
+        if path in self.raise_exc:
+            exc = self.raise_exc[path]
+            raise exc() if isinstance(exc, type) else exc
+        if path == SPORTS_PATH:
+            return _Resp(200, self.sports)
+        m = _RE_TOURNAMENTS.match(path)
+        if m:
+            return self._payload(self.tournaments.get(m.group(1)))
+        m = _RE_MATCHES.match(path)
+        if m:
+            return self._payload(self.matches.get(m.group(1), 404))
+        if path == OVERVIEW_PATH:
+            ids = [x for x in (params.get("fixtureIds") or "").split(",") if x]
+            if len(ids) > 1 and self.overview_batch_first_only:
+                ids = ids[:1]
+            data = {}
+            for fid in ids:
+                payload = self.overview.get(fid)
+                if isinstance(payload, int):
+                    return _Resp(payload)
+                if payload is not None:
+                    data[fid] = payload
+            return _Resp(200, data)
+        m = _RE_DETAIL.match(path)
+        if m:
+            return self._payload(self.detail.get(m.group(1)))
+        return _Resp(500, {"error": f"neznáma cesta {path}"})
+
+    @staticmethod
+    def _payload(value):
+        if isinstance(value, int):
+            return _Resp(value)
+        if value is None:
+            return _Resp(404)
+        return _Resp(200, value)
+
+
+def engine_for(fake, clock, cfg=None, http_kw=None):
+    http = FortunaHTTP(BASE, min_interval=0.0, session=fake, clock=clock,
+                       rate_wait=lambda key, interval: None, **(http_kw or {}))
+    return PrematchEngine(http, cfg or PrematchConfig(), clock=clock)
+
+
+def _check_json(obj):
+    json.dumps(obj, ensure_ascii=False)
+
+
+def _check_partition(status):
+    """Počty v status musia dávať zmysel: každý známy turnaj/šport je práve v jednej skupine."""
+    t = status["tournaments"]
+    assert t["listed"] == t["fetched_ok"] + t["failed"] + t["pending"] + t["non_match"] + t["filtered"], t
+    s = status["sports"]
+    assert s["listed"] == s["with_matches"] + s["non_match"], s
+    f = status["fixtures"]
+    assert f["known"] == f["prematch"] + f["other_kind"], f
+    assert f["prematch"] == f["never_fetched"] + f["fresh"] + f["overdue"], f
+    m, o = status["markets"], status["outcomes"]
+    assert m["total"] == m["open"] + m["suspended"] + m["invalid"], m
+    assert o["total"] == o["open"] + o["suspended"] + o["invalid"], o
+
+
+def _check_status(status):
+    """Status musí byť JSON-serializovateľný a počty musia dávať zmysel."""
+    _check_json(status)
+    _check_partition(status)
+
+
+# ------------------------------------------------------------------ scenáre
+
+def test_discovery_and_coverage():
+    """38 športov, 9 turnajov -> 59 PREMATCH zápasov, 6x outrights, pokrytie úplné."""
+    fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    report = eng.run_cycle(clock.t + 10_000)
+    assert report["stopped"] == "idle", report
+    assert report["complete"] is True and report["state"] == "OK", report
+    status = eng.status()
+    assert status["sports"]["listed"] == 38
+    assert status["sports"]["with_matches"] == 1 and status["sports"]["non_match"] == 37
+    assert status["sports"]["tournaments"] == {"ok": 1, "failed": 0, "pending": 0}
+    assert status["tournaments"]["listed"] == 9 and status["tournaments"]["fetched_ok"] == 9
+    assert status["fixtures"]["known"] == 59 and status["fixtures"]["prematch"] == 59
+    assert status["fixtures"]["other_kind"] == 0
+    views = eng.views()
+    assert len(views) == 59 and len({v.fixture.id for v in views}) == 59
+    assert all(v.fixture.kind == "PREMATCH" and v.markets_endpoint == "overview" for v in views)
+    assert all(v.markets and v.markets_at is not None for v in views)
+    # rekoncilácia deklarované vs. prijaté: 6 turnajov s OUTRIGHTS
+    mismatches = status["tournaments"]["count_mismatches"]
+    assert len(mismatches) == 6, mismatches
+    assert {m["classification"] for m in mismatches} == {"outrights_suspected"}
+    assert {m["tournament"] for m in mismatches} == {"ufo:tour:0w-00l", "ufo:tour:0w-00k", "ufo:tour:0w-00i",
+            "ufo:tour:0w-00j", "ufo:tour:0w-005", "ufo:tour:0w-01f"}
+    assert all(m["declared"] == m["received"] + 1 for m in mismatches)
+    # súčet fixturesCount turnajov == fixturesCount športu (65 == 65)
+    sums = [s for s in status["tournaments"]["sport_sums"] if s["sport"] == HOCKEY]
+    assert len(sums) == 1 and sums[0]["ok"] is True
+    assert sums[0]["declared"] == sums[0]["sum_tournaments"] == 65
+    # trhy a výsledky z prehľadu
+    assert status["markets"]["total"] >= 59 and status["markets"]["open"] > 0
+    assert status["outcomes"]["total"] > status["markets"]["total"]
+    assert status["issues"]["invalid_markets"] == 0 and status["issues"]["invalid_outcomes"] == 0
+    assert status["guaranteed_full_refresh_sec"] > 0
+    _check_status(status)
+    # druhý cyklus: nič nie je splatné, žiadna požiadavka
+    before = len(fake.calls)
+    report2 = eng.run_cycle(clock.t + 10_000)
+    assert report2["requests"] == 0 and len(fake.calls) == before, report2
+    assert eng.status()["complete"] is True
+
+
+def _matches_all(only=None):
+    data = _load("structure_tournament_matches.json")
+    return {k: v for k, v in data.items() if only is None or k in only}
+
+
+def test_failed_tournaments_incomplete():
+    """Turnaje bez fixtures -> 500: pokrytie je neúplné, dáta sa nemažú, backoff sa drží."""
+    failing = ("ufo:tour:0w-001", "ufo:tour:0w-002", "ufo:tour:0w-003")
+    matches = _matches_all()
+    for tid in failing:
+        matches[tid] = 500
+    fake = FakeFortuna(sports=_sports_only_hockey(173), tournaments={HOCKEY: _tournaments()}, matches=matches,
+                       overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    report = eng.run_cycle(clock.t + 10_000)
+    assert report["structure"]["failures"] == 3, report
+    status = eng.status()
+    assert status["tournaments"]["listed"] == 33
+    assert status["tournaments"]["non_match"] == 1          # OUTRIGHTS-only turnaj sa nefetchuje
+    assert status["tournaments"]["fetched_ok"] == 29 and status["tournaments"]["failed"] == 3
+    assert "/structure/api/v1_0/tournament/ufo:tour:0w-00e/matches" not in fake.paths()
+    # 33 turnajov, súčet 173 == fixturesCount športu
+    sums = [s for s in status["tournaments"]["sport_sums"] if s["sport"] == HOCKEY][0]
+    assert sums["declared"] == 173 and sums["sum_tournaments"] == 173 and sums["ok"] is True
+    # 9 reálnych turnajov -> 59 PREMATCH zápasov (24 chýbajúcich = 404 = prázdno)
+    assert status["fixtures"]["prematch"] == 59
+    assert status["complete"] is False and status["state"] == "DEGRADED"
+    assert any("matches turnajov zlyhali: 3" in r for r in status["reasons"]), status["reasons"]
+    assert any("0w-001" in r for r in status["reasons"]), status["reasons"]
+    # zlyhanie sa skúsi znova až po backoffe (~60 s), nie hneď; TTL 900 čakať netreba
+    before = len(fake.calls)
+    eng.run_cycle(clock.t + 10_000)
+    assert len(fake.calls) == before
+    clock.tick(61)
+    eng.run_cycle(clock.t + 3_000)
+    attempts = [p for p in fake.paths() if p.endswith("/matches")]
+    # štruktúra beží paralelne (workers) – poradie štartov v rámci kola nie je dané
+    assert sorted(attempts[-3:]) == [f"/structure/api/v1_0/tournament/{tid}/matches" for tid in failing]
+    assert status["fixtures"]["prematch"] == eng.status()["fixtures"]["prematch"]
+    _check_status(eng.status())
+
+
+def test_other_sports_incomplete():
+    """Zlyhané turnaje iných športov -> neúplné pokrytie s dôvodmi (nikdy ticho)."""
+    fake = FakeFortuna(sports=_load("structure_sports_all.json"),
+                       tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    fake.tournaments["ufo:sprt:01"] = 500                     # Box
+    fake.tournaments["ufo:sprt:0r"] = 500                     # Badminton
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    report = eng.run_cycle(clock.t + 10_000)
+    assert report["stopped"] == "idle", report
+    status = eng.status()
+    assert status["sports"]["listed"] == 38
+    assert status["sports"]["with_matches"] == 30 and status["sports"]["non_match"] == 8
+    assert status["sports"]["tournaments"] == {"ok": 1, "failed": 29, "pending": 0}
+    assert status["state"] == "DEGRADED" and status["complete"] is False
+    assert any("turnaje športov zlyhali: 29" in r for r in status["reasons"]), status["reasons"]
+    assert status["http"]["pause_reason"] is None             # 404/500 bez pauzy
+    # hokej prešel -> jeho 59 zápasov ostáva; iné športy nemajú ani matches požiadavky
+    assert status["fixtures"]["prematch"] == 59 and len(eng.views()) == 59
+    assert all("ufo:tour:0w-" in p for p in fake.paths() if p.endswith("/matches"))
+    _check_status(status)
+
+
+def test_fixture_fields_dedupe_ehokej():
+    """Deduplikácia podľa ID naprieč turnajmi; eHokej zápas si drží šport ufo:sprt:35."""
+    real = _matches_all()
+    cesko = [dict(f) for f in real[CESKO]["fixtures"]]
+    dup = dict(cesko[0])                                   # 1xo-01h (Třinec - Liberec)
+    cesko_rest = [f for f in cesko if f["id"] != dup["id"]]
+    ahl_own = [dict(f) for f in real[AHL]["fixtures"]]
+    ehokej = _ehokej_fixture()
+    tid2 = "ufo:tour:test-d"
+    items = [(CESKO, "1. Česko", 14, ("MATCHES", "OUTRIGHTS"), HOCKEY),
+             (tid2, "Test turnaj D", 3, ("MATCHES",), HOCKEY),
+             (EHOKEJ_TOUR, "ESports Battle", 1, ("MATCHES",), HOCKEY)]
+    fake = FakeFortuna(
+        sports=_sports_only_hockey(18),
+        tournaments={HOCKEY: _tournaments_payload(items)},
+        matches={
+            CESKO: _matches_payload(CESKO, cesko_rest + [dup, ehokej], declared=14),
+            tid2: _matches_payload(tid2, ahl_own + [dup], declared=3),
+            EHOKEJ_TOUR: _matches_payload(EHOKEJ_TOUR, [ehokej], declared=1, sport=EHOKEJ_SPORT),
+        },
+        overview=_load("overview_prematch.json"))
+    fake.overview[FIX_EHOKEJ] = [_market(f"ufo:mkt:{FIX_EHOKEJ}-01", FIX_EHOKEJ)]
+    for fx in cesko_rest + ahl_own + [dup]:
+        fake.overview.setdefault(fx["id"], [_market(f"ufo:mkt:{fx['id']}-00", fx["id"])])
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    eng.run_cycle(clock.t + 10_000)
+    views = eng.views()
+    ids = [v.fixture.id for v in views]
+    assert len(ids) == len(set(ids)) == len(cesko_rest) + 1 + 1 + len(ahl_own), (len(ids), len(set(ids)))
+    by_id = {v.fixture.id: v for v in views}
+    td = by_id[FIX_1XO]
+    assert td.fixture.home == "Třinec" and td.fixture.away == "Liberec"
+    assert td.fixture.start_ms == 1794585600000
+    assert td.fixture.link == "https://www.ifortuna.sk/stavkovanie/hokej/cesko-2/1-cesko/trinec-liberec"
+    assert td.league == "1. Česko"
+    assert by_id[FIX_EHOKEJ].fixture.sport_id == EHOKEJ_SPORT
+    assert by_id[FIX_EHOKEJ].fixture.kind == "PREMATCH"
+    assert sum(1 for c in fake.params_for(OVERVIEW_PATH) if c["fixtureIds"] == FIX_1XO) == 1
+    # zmizne z jedného turnaja (v druhom zostáva) -> zápas zostáva
+    fake.matches[tid2] = _matches_payload(tid2, ahl_own, declared=2)
+    clock.tick(1_000)
+    eng.run_cycle(clock.t + 10_000)
+    assert FIX_1XO in {v.fixture.id for v in eng.views()}
+    # zmizne zo všetkých -> odstráni sa
+    fake.matches[CESKO] = _matches_payload(CESKO, cesko_rest, declared=13, features=("MATCHES", "OUTRIGHTS"))
+    clock.tick(1_000)
+    eng.run_cycle(clock.t + 10_000)
+    assert FIX_1XO not in {v.fixture.id for v in eng.views()}
+    assert eng.status()["fixtures"]["removed"] >= 1
+
+
+def test_other_kinds_counted_not_scheduled():
+    """LIVE/neznámy druh sa počíta, ale neplánuje na trhy a nie je vo views()."""
+    tid = "ufo:tour:test-k"
+    fixtures = [_fixture("ufo:mtch:test-k1", "A - B", "A", "B", 1_794_585_600_000, tid),
+                _fixture("ufo:mtch:test-k2", "C - D", "C", "D", 1_794_585_600_000, tid, kind="LIVE"),
+                _fixture("ufo:mtch:test-k3", "E - F", "E", "F", 1_794_585_600_000, tid, kind=None)]
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test K", 3, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, fixtures)},
+                       overview={"ufo:mtch:test-k1": [_market("ufo:mkt:test-k1-01", "ufo:mtch:test-k1")]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    eng.run_cycle(clock.t + 10_000)
+    status = eng.status()
+    assert status["fixtures"]["known"] == 3
+    assert status["fixtures"]["prematch"] == 1 and status["fixtures"]["other_kind"] == 2
+    views = eng.views()
+    assert [v.fixture.id for v in views] == ["ufo:mtch:test-k1"]
+    assert len(fake.params_for(OVERVIEW_PATH)) == 1
+
+
+def test_market_counts_and_issues():
+    """Počty open/suspended/invalid vrátane chýb parsovania (nič sa nestratí ticho)."""
+    tid = "ufo:tour:test-m"
+    fid = "ufo:mtch:test-m1"
+    good = _market(f"ufo:mkt:{fid}-01", fid)
+    mixed = _market(f"ufo:mkt:{fid}-02", fid, name="Víťaz zápasu",
+                    outcomes=(("1", 1.8), ("2", 1.0, "SUSPENDED"), ("X", None, "OPEN")))
+    broken = {"fixtureId": fid, "name": "Bez ID", "outcomes": []}
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test M", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     1_794_585_600_000, tid)])},
+                       overview={fid: [good, mixed, broken]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    eng.run_cycle(clock.t + 10_000)
+    view = eng.views()[0]
+    assert len(view.markets) == 2                       # trh bez ID sa nezaradí
+    status = eng.status()
+    assert status["markets"]["total"] == 2 and status["markets"]["open"] == 2
+    assert status["outcomes"]["total"] == 6
+    assert status["outcomes"]["open"] == 4 and status["outcomes"]["suspended"] == 1
+    assert status["outcomes"]["invalid"] == 1           # OPEN bez platného kurzu
+    assert status["issues"]["invalid_markets"] == 1 and status["issues"]["invalid_odds"] == 1
+    _check_status(status)
+
+
+def test_detail_success_and_authoritative_replace():
+    """Detail vráti plný zoznam (41 trhov / 135 výsledkov); kratší zoznam chýbajúce trhy vymaže."""
+    body = _load("detail_1xn-0bo.json")["1371"]["body"]
+    tid = "ufo:tour:test-1"
+    fx = _ehokej_fixture()
+    fx["id"] = FIX_1XN
+    fx["tournamentId"] = tid
+    fx["sportId"] = HOCKEY
+    fx["seoName"] = "test-1xn"
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test 1", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [fx])}, detail={FIX_1XN: body})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1))
+    eng.run_cycle(clock.t + 10_000)
+    view = eng.views()[0]
+    assert view.fixture.id == FIX_1XN and view.markets_endpoint == "detail"
+    assert len(view.markets) == 41 and sum(len(m.outcomes) for m in view.markets) == 135
+    status = eng.status()
+    assert status["markets"]["total"] == 41 and status["outcomes"]["total"] == 135
+    assert status["outcomes"]["open"] == 117 and status["outcomes"]["suspended"] == 18
+    assert status["outcomes"]["invalid"] == 0
+    assert status["markets"]["mode"] == "detail" and status["markets"]["detail_supported"] is True
+    assert status["complete"] is True
+    # autoritatívna náhrada: kratší detail -> zmiznú trhy, ktoré v odpovedi nie sú
+    keep = body[:5]
+    fake.detail[FIX_1XN] = keep
+    clock.tick(4_000)
+    eng.run_cycle(clock.t + 10_000)
+    markets = eng.views()[0].markets
+    assert len(markets) == 5 and {m.id for m in markets} == {m["id"] for m in keep}
+    assert eng.status()["markets"]["total"] == 5
+
+
+def test_detail_404_fallback_and_global_switch():
+    """404 na detaile -> per-zápas prehľad hneď; po N pokusoch globálne prepnutie a jeden re-probe."""
+    cfg = PrematchConfig(markets="detail", workers=1, detail_probe_failures=3, detail_reprobe_sec=600)
+    fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, cfg)
+    eng.run_cycle(clock.t + 10_000)
+    detail_calls = [p for p in fake.paths() if p.startswith("/markets/api/v1_0/fixture/")]
+    assert len(detail_calls) == 3, detail_calls
+    status = eng.status()
+    assert status["markets"]["detail_supported"] is False and status["markets"]["mode"] == "overview"
+    assert status["markets"]["unsupported_streak"] == 3
+    views = eng.views()
+    assert len(views) == 59 and all(v.markets_endpoint == "overview" and v.markets for v in views)
+    assert status["complete"] is True
+    # po detail_reprobe_sec (a po intervale obnovy) jeden probe (znova 404) a ďalej prehľad
+    clock.tick(4_000)
+    eng.run_cycle(clock.t + 10_000)
+    detail_calls = [p for p in fake.paths() if p.startswith("/markets/api/v1_0/fixture/")]
+    assert len(detail_calls) == 4, detail_calls
+    assert eng.status()["markets"]["mode"] == "overview"
+
+
+def test_overview_batching_mismatch():
+    """Dávka s chýbajúcim kľúčom: prítomné zápasy sa aplikujú, chýbajúci sa overí samostatne; keď samostatná
+    odpoveď kľúč má, dávka vynechala existujúci zápas -> dávka sa zmenší (2 -> 1 = vypnuté), nič sa nestratí."""
+    tid = "ufo:tour:test-b"
+    f1, f2 = "ufo:mtch:test-b1", "ufo:mtch:test-b2"
+    fixtures = [_fixture(f1, "A - B", "A", "B", 1_794_585_600_000, tid),
+                _fixture(f2, "C - D", "C", "D", 1_794_589_200_000, tid)]
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test B", 2, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, fixtures)},
+                       overview={f1: [_market("ufo:mkt:test-b1-01", f1)],
+                                 f2: [_market("ufo:mkt:test-b2-01", f2)]})
+    fake.overview_batch_first_only = True
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1, overview_batch=2))
+    eng.run_cycle(clock.t + 10_000)
+    status = eng.status()
+    assert status["markets"]["batching_disabled"] is True
+    assert status["markets"]["batching_mismatches"] == 1
+    calls = fake.params_for(OVERVIEW_PATH)
+    assert sum(1 for c in calls if "," in c["fixtureIds"]) == 1, calls
+    assert {c["fixtureIds"] for c in calls if "," not in c["fixtureIds"]} == {f2}
+    assert all(len(v.markets) == 1 and v.markets[0].received_at is not None for v in eng.views())
+    # ďalší cyklus už iba samostatne
+    clock.tick(4_000)
+    before = len(calls)
+    eng.run_cycle(clock.t + 10_000)
+    new_calls = fake.params_for(OVERVIEW_PATH)[before:]
+    assert new_calls and all("," not in c["fixtureIds"] for c in new_calls), new_calls
+
+
+def test_batch_missing_vanished_fixture_keeps_batch():
+    """Zápas chýba v dávke aj v samostatnej odpovedi (zmizol z ponuky): dávka sa nezmenší, zoznam turnaja
+    sa načíta znova a zápas bez snímky trhov bráni stavu complete."""
+    tid = "ufo:tour:test-g"
+    f1, f2, f3 = "ufo:mtch:test-g1", "ufo:mtch:test-g2", "ufo:mtch:test-g3"
+    fixtures = [_fixture(fid, "A - B", "A", "B", 1_794_585_600_000 + i * 60_000, tid)
+                for i, fid in enumerate((f1, f2, f3))]
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test G", 3, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, fixtures)},
+                       overview={f1: [_market("ufo:mkt:test-g1-01", f1)], f2: [_market("ufo:mkt:test-g2-01", f2)]})
+    clock = Clock()
+    fake.clock, fake.tick = clock, 1.0                 # každá požiadavka posunie čas
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1, overview_batch=4))
+    eng.run_cycle(clock.t + 10_000)
+    status = eng.status()
+    assert status["markets"]["batching_mismatches"] == 1 and status["markets"]["batching_disabled"] is False
+    assert status["markets"]["overview_batch"] == 4, status["markets"]
+    calls = fake.params_for(OVERVIEW_PATH)
+    assert [c["fixtureIds"] for c in calls] == [f"{f1},{f2},{f3}", f3], calls
+    assert len(fake.params_for(MATCHES_PATH.format(tid=tid))) == 2   # pôvodný zoznam + overenie po zmiznutí
+    assert {v.fixture.id for v in eng.views() if v.markets} == {f1, f2}
+    assert status["complete"] is False and status["coverage"]["covered"] == 2, status["coverage"]
+
+
+def test_out_of_order_guard():
+    """Staršia odpoveď (menší started_at) nesmie prepísať novšiu množinu trhov."""
+    tid, fid = "ufo:tour:test-o", "ufo:mtch:test-o1"
+    old_market = _market(f"ufo:mkt:{fid}-old", fid)
+    new_market = _market(f"ufo:mkt:{fid}-new", fid)
+
+    class RacingFake(FakeFortuna):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.detail_calls = 0
+
+        def get(self, url, params=None, timeout=None, stream=False):
+            if _RE_DETAIL.match(url[len(BASE):]) and self.detail_calls == 0:
+                self.detail_calls = 1
+                self.entered.set()
+                assert self.release.wait(5.0)
+                return _Resp(200, [old_market])
+            if _RE_DETAIL.match(url[len(BASE):]):
+                self.detail_calls += 1
+            return super().get(url, params, timeout)
+
+    fake = RacingFake(sports=_sports_only_hockey(1),
+                      tournaments={HOCKEY: _tournaments_payload([(tid, "Test O", 1, ("MATCHES",), HOCKEY)])},
+                      matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                    1_794_585_600_000, tid)])},
+                      detail={fid: [new_market]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1))
+    out: dict = {}
+
+    def cycle():
+        out["report"] = eng.run_cycle(clock.t + 100)
+
+    thread = threading.Thread(target=cycle, daemon=True)
+    thread.start()
+    try:
+        assert fake.entered.wait(5.0), "cyklus sa nedostal k detailu"
+        clock.tick(50)                                  # novšia požiadavka má väčší started_at
+        assert eng.refresh_fixture(fid) is True         # refresh_fixture z iného vlákna
+    finally:
+        fake.release.set()
+        thread.join(10.0)
+    assert not thread.is_alive()
+    assert out["report"]["markets"]["skipped_outdated"] == 1, out["report"]
+    assert eng.status()["outdated_skips"] == 1
+    markets = eng.views()[0].markets
+    assert [m.id for m in markets] == [new_market["id"]]
+    assert markets[0].received_at == clock.t          # použila sa novšia odpoveď
+    assert fake.detail_calls == 2, fake.detail_calls   # stará odpoveď prišla po novšej a zahodila sa
+    assert out["report"]["stopped"] == "idle"
+
+
+def test_overview_drops_vanished_overview_markets():
+    """Prehľad je autoritatívny pre trhy z prehľadu: zmena línie (nové ID) alebo prázdne `[]` hneď odstráni
+    starý trh. Trh z detailu s jednolíniovým overview typom zmizne tiež; trh z detailu, ktorého typ v prehľade
+    nie je, ostáva so svojím pôvodným časom."""
+    tid, fid = "ufo:tour:test-v", "ufo:mtch:test-v1"
+    detail_only = _market(f"ufo:mkt:{fid}-det", fid, name="Počet gólov v zápase 5.5",
+                          outcomes=(("Menej ako 5.5", 1.9), ("Viac ako 5.5", 1.9)), market_type="ufo:mtyp:0w-05")
+    line_old = _market(f"ufo:mkt:{fid}-l35", fid, name="Handicap v zápase -1.5",
+                       outcomes=(("1 (-1.5)", 2.1), ("2 (+1.5)", 1.7)), market_type="ufo:mtyp:0w-04")
+    line_new = _market(f"ufo:mkt:{fid}-l25", fid, name="Handicap v zápase -0.5",
+                       outcomes=(("1 (-0.5)", 1.6), ("2 (+0.5)", 2.3)), market_type="ufo:mtyp:0w-04")
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test V", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     1_794_585_600_000, tid)])},
+                       detail={fid: [detail_only, line_old]}, overview={fid: [line_old]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1))
+    eng.run_cycle(clock.t + 100)
+    t_detail = clock.t
+    assert {m.id for m in eng.views()[0].markets} == {detail_only["id"], line_old["id"]}
+    # detail prestane fungovať -> prehľad: línia sa zmenila (nové ID)
+    fake.detail[fid] = 404
+    fake.overview[fid] = [line_new]
+    clock.tick(500)
+    assert eng.refresh_fixture(fid) is True
+    markets = {m.id: m for m in eng.views()[0].markets}
+    # line_old (z detailu) má rovnaký jednolíniový typ ako line_new -> línia sa zmenila, starý kurz nesmie žiť ďalej
+    assert set(markets) == {detail_only["id"], line_new["id"]}, set(markets)
+    assert markets[detail_only["id"]].received_at == t_detail and markets[line_new["id"]].received_at == clock.t
+    # ďalší prehľad: línia sa znova zmenila -> predchádzajúci trh z prehľadu zmizne hneď
+    fake.overview[fid] = [line_old]
+    clock.tick(500)
+    assert eng.refresh_fixture(fid) is True
+    markets = {m.id: m for m in eng.views()[0].markets}
+    assert set(markets) == {detail_only["id"], line_old["id"]}, set(markets)
+    assert markets[line_old["id"]].received_at == clock.t and markets[line_old["id"]].endpoint == "overview"
+    # prázdny prehľad: zmiznú všetky trhy z prehľadu, trh z detailu ostáva so starým časom
+    fake.overview[fid] = []
+    clock.tick(500)
+    assert eng.refresh_fixture(fid) is True
+    markets = {m.id: m for m in eng.views()[0].markets}
+    assert set(markets) == {detail_only["id"]} and markets[detail_only["id"]].received_at == t_detail
+
+
+def test_removal_only_after_successful_relist():
+    """Odstránenie len po úspešnej autoritatívnej odpovedi; zlyhanie nič nemaže."""
+    matches = _matches_all()
+    fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=matches, overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    eng.run_cycle(clock.t + 10_000)
+    assert len(eng.views()) == 59
+    ahl_ids = {f["id"] for f in matches[AHL]["fixtures"]}
+    # (a) turnaj zmizne z úspešného zoznamu -> aj jeho zápasy
+    fake.tournaments[HOCKEY] = _tournaments(RECORDED - {AHL})
+    clock.tick(200)
+    eng.run_cycle(clock.t + 10_000)
+    ids = {v.fixture.id for v in eng.views()}
+    assert len(ids) == 57 and not (ids & ahl_ids)
+    # (b) zlyhaný zoznam turnajov nesmie nič zmazať
+    fake.tournaments[HOCKEY] = 500
+    clock.tick(200)
+    eng.run_cycle(clock.t + 10_000)
+    assert len(eng.views()) == 57
+    status = eng.status()
+    assert status["complete"] is False and status["sports"]["tournaments"]["failed"] == 1
+    assert any("turnaje športov zlyhali" in r for r in status["reasons"]), status["reasons"]
+    # (c) turnaj zostáva v zozname, ale jeho matches už zápasy neobsahujú -> odstránia sa
+    fake.tournaments[HOCKEY] = _tournaments(RECORDED - {AHL})
+    fake.matches[NCAA] = _matches_payload(NCAA, [])          # autoritatívne prázdno
+    clock.tick(1_000)
+    eng.run_cycle(clock.t + 10_000)
+    assert len(eng.views()) == 55
+    # (c2) 404 = tiež prázdno: zápasy sa vrátia a potom zmiznú
+    fake.matches[NCAA] = _matches_all()[NCAA]
+    clock.tick(1_000)
+    eng.run_cycle(clock.t + 10_000)
+    assert len(eng.views()) == 57
+    fake.matches[NCAA] = 404
+    clock.tick(1_000)
+    eng.run_cycle(clock.t + 10_000)
+    assert len(eng.views()) == 55
+    # (d) šport zmizne z úspešného zoznamu športov -> zmiznú všetky jeho dáta
+    fake.sports = [s for s in _sports_only_hockey() if s["id"] != HOCKEY]
+    clock.tick(400)
+    eng.run_cycle(clock.t + 10_000)
+    assert eng.views() == []
+    status = eng.status()
+    assert status["fixtures"]["known"] == 0 and status["tournaments"]["listed"] == 0
+    assert status["sports"]["listed"] == 37
+    _check_status(status)
+
+
+def test_timeout_keeps_old_markets():
+    """Timeout pri obnove: staré trhy aj staré časy zostávajú, čerstvosť sa nepredstiera."""
+    class TimeoutOne(FakeFortuna):
+        """Timeout pre jeden určený zápas, ale až od zapnutia `fail`."""
+        def __init__(self, slow_fid, **kw):
+            super().__init__(**kw)
+            self.slow_fid = slow_fid
+            self.fail = False
+
+        def get(self, url, params=None, timeout=None, stream=False):
+            if (self.fail and url[len(BASE):] == OVERVIEW_PATH
+                    and (params or {}).get("fixtureIds") == self.slow_fid):
+                with self.lock:
+                    self.calls.append((OVERVIEW_PATH, dict(params)))
+                raise requests.exceptions.Timeout("test")
+            return super().get(url, params, timeout)
+
+    slow = FIX_1XO
+    fake = TimeoutOne(slow, sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                      matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    eng.run_cycle(clock.t + 10_000)
+    before = {v.fixture.id: (v.markets_at, tuple((m.id, m.received_at) for m in v.markets))
+              for v in eng.views()}
+    assert before[slow][0] is not None
+    fake.fail = True
+    clock.tick(4_000)
+    report = eng.run_cycle(clock.t + 10_000)
+    assert report["markets"]["failed"] == 1, report
+    views = {v.fixture.id: v for v in eng.views()}
+    assert len(views) == 59
+    slow_view = views[slow]
+    assert (slow_view.markets_at, tuple((m.id, m.received_at) for m in slow_view.markets)) == before[slow]
+    others = [fid for fid in views if fid != slow]
+    assert all(views[fid].markets_at > before[fid][0] for fid in others)
+    status = eng.status()
+    assert status["fixtures"]["overdue"] == 1 and status["fixtures"]["fresh"] == 58
+    # okamžite sa neopakuje (retry backoff)
+    requests_before = len(fake.calls)
+    eng.run_cycle(clock.t + 10_000)
+    assert len(fake.calls) == requests_before
+    _check_status(status)
+
+
+def test_matches_refetch_on_count_change():
+    """Zmena fixturesCount v zozname turnajov vynúti matches aj pred TTL; delta bez OUTRIGHTS = incomplete."""
+    fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    eng.run_cycle(clock.t + 10_000)
+    before = [p for p in fake.paths() if p.endswith("/matches")]
+    fake.tournaments[HOCKEY] = _tournaments(RECORDED, counts={AHL: 3})
+    fake.matches[AHL] = _matches_payload(AHL, _matches_all()[AHL]["fixtures"], declared=3)
+    clock.tick(200)                                    # obnoví sa len zoznam turnajov
+    eng.run_cycle(clock.t + 10_000)
+    match_calls = [p for p in fake.paths() if p.endswith("/matches")][len(before):]
+    assert match_calls == [f"/structure/api/v1_0/tournament/{AHL}/matches"], match_calls
+    status = eng.status()
+    mismatch = [m for m in status["tournaments"]["count_mismatches"] if m["tournament"] == AHL]
+    assert mismatch and mismatch[0]["classification"] == "incomplete"
+    assert mismatch[0]["declared"] == 3 and mismatch[0]["received"] == 2
+    assert status["complete"] is False
+    assert any("nedoručil všetky zápasy" in r for r in status["reasons"]), status["reasons"]
+
+
+def test_config_filters():
+    """Filter športov/turnajov: ostatné sa nefetchujú a pokrytie ostáva úplné."""
+    fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    cfg = PrematchConfig(markets="overview", sports=(HOCKEY,), tournaments=(AHL,))
+    eng = engine_for(fake, clock, cfg)
+    eng.run_cycle(clock.t + 10_000)
+    status = eng.status()
+    assert status["sports"]["filtered"] == 37 and status["sports"]["with_matches"] == 1
+    assert status["tournaments"]["listed"] == 9 and status["tournaments"]["filtered"] == 8
+    assert status["tournaments"]["fetched_ok"] == 1
+    assert len(eng.views()) == 2 and status["complete"] is True
+    assert [p for p in fake.paths() if p.endswith("/tournaments")] == \
+        [f"/structure/api/v1_0/sport/{HOCKEY}/tournaments"]
+    assert [p for p in fake.paths() if p.endswith("/matches")] == \
+        [f"/structure/api/v1_0/tournament/{AHL}/matches"]
+
+
+def test_tiers_priority_and_no_starvation():
+    """Poradie obnovy podľa (splatnosť, štart): blízke zápasy prvé, žiadne vyhladovanie."""
+    tid = "ufo:tour:test-t"
+    start_ms = int(T0 * 1000)
+    f1, f2, f3 = "ufo:mtch:test-t1", "ufo:mtch:test-t2", "ufo:mtch:test-t3"
+    fixtures = [_fixture(f1, "A - B", "A", "B", start_ms + 30 * 60_000, tid),
+                _fixture(f2, "C - D", "C", "D", start_ms + 12 * 3_600_000, tid),
+                _fixture(f3, "E - F", "E", "F", None, tid)]
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test T", 3, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, fixtures)},
+                       overview={fid: [_market(f"ufo:mkt:{fid}-01", fid)] for fid in (f1, f2, f3)})
+    clock = Clock(T0)
+    fake.clock, fake.tick = clock, 1.0                 # každá požiadavka posunie čas
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    eng.run_cycle(clock.t + 5_000)
+    order = [c["fixtureIds"] for c in fake.params_for(OVERVIEW_PATH)]
+    assert order == [f1, f2, f3], order
+    views = {v.fixture.id: v for v in eng.views()}
+    assert eng.refresh_interval(views[f1].fixture, clock.t) == 120
+    assert eng.refresh_interval(views[f2].fixture, clock.t) == 900
+    assert eng.refresh_interval(views[f3].fixture, clock.t) == 3600
+    # časy: t1 (30 min) -> 120 s, t2 (12 h) -> 900 s, t3 (bez štartu) -> 3600 s
+    clock.tick(200)
+    eng.run_cycle(clock.t + 5_000)
+    assert [c["fixtureIds"] for c in fake.params_for(OVERVIEW_PATH)][3:] == [f1]
+    clock.tick(800)                                    # t1 aj t2 sú splatné, t1 je viac zmeškaný
+    eng.run_cycle(clock.t + 5_000)
+    assert [c["fixtureIds"] for c in fake.params_for(OVERVIEW_PATH)][4:] == [f1, f2]
+    clock.tick(3_000)                                  # splatné t2 aj t3: nikto nevyhladuje
+    matches_before = len(fake.params_for(MATCHES_PATH.format(tid=tid)))
+    eng.run_cycle(clock.t + 5_000)
+    # t1 už začal (štart T0+30 min): PRE-MATCH obnova ho vynechá a zoznam turnaja sa načíta znova (LIVE/odklad)
+    assert [c["fixtureIds"] for c in fake.params_for(OVERVIEW_PATH)][6:] == [f2, f3]
+    assert len(fake.params_for(MATCHES_PATH.format(tid=tid))) == matches_before + 1
+    # light = dvojnásobné intervaly, max = odhad kola (nikdy 0)
+    light = PrematchEngine(eng.http, PrematchConfig(mode="light", markets="overview"), clock=clock)
+    assert light.refresh_interval(views[f1].fixture, clock.t) == 240
+    assert light.refresh_interval(views[f2].fixture, clock.t) == 1800
+    mx = PrematchEngine(eng.http, PrematchConfig(mode="max", markets="overview"), clock=clock)
+    r1 = mx.refresh_interval(views[f1].fixture, clock.t)
+    assert r1 > 0 and r1 == mx.refresh_interval(views[f2].fixture, clock.t)
+    # max: všetko stále splatné, čistý round robin podľa najstaršej obnovy (začatý t1 vynechaný)
+    eng_max = engine_for(fake, clock, PrematchConfig(mode="max", markets="overview", workers=1))
+    eng_max.run_cycle(clock.t + 10_000)
+    first = [c["fixtureIds"] for c in fake.params_for(OVERVIEW_PATH)][-2:]
+    assert first == [f2, f3], first
+    eng_max.run_cycle(clock.t + 10_000)
+    second = [c["fixtureIds"] for c in fake.params_for(OVERVIEW_PATH)][-2:]
+    assert second == [f2, f3], second
+
+
+def test_deadline_and_resume():
+    """Deadline zastaví cyklus; ďalší cyklus pokračuje bez straty dát."""
+    fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    fake.clock, fake.tick = clock, 2.0
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    report = eng.run_cycle(clock.t + 6.0)
+    assert report["stopped"] == "deadline" and report["requests"] == 3, report
+    assert report["structure"] == {"sports": 1, "tournaments": 1, "matches": 1, "failures": 0}
+    assert report["complete"] is False and eng.status()["complete"] is False
+    report2 = eng.run_cycle(clock.t + 5_000)
+    assert report2["stopped"] == "idle" and report2["requests"] > 0, report2
+    assert len(eng.views()) == 59 and eng.status()["complete"] is True
+    # trhy len pre časť zápasov: discovery je úplné, dataset nie -> nikdy „complete“
+    eng2 = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    eng2.run_cycle(clock.t + 6.0)
+    eng2.run_cycle(clock.t + 20.0)
+    status = eng2.status()
+    cov = status["coverage"]
+    assert cov["discovery_complete"] is True and 0 < cov["covered"] < cov["eligible"] == 59, cov
+    assert status["complete"] is False and any("snímk" in r for r in status["reasons"]), status["reasons"]
+
+
+class _SlowFake(FakeFortuna):
+    """Fake s reálnou latenciou: jeden pomalý zápas, meria súbežnosť a prácu počas pomalej požiadavky."""
+
+    def __init__(self, *args, slow=None, **kw):
+        super().__init__(*args, **kw)
+        self.slow, self.active, self.peak, self.during_slow, self.slow_active = slow, 0, 0, 0, False
+
+    def get(self, url, params=None, timeout=None, stream=False):
+        is_slow = (params or {}).get("fixtureIds") == self.slow
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            self.slow_active |= is_slow
+        try:
+            time.sleep(0.4 if is_slow else 0.01)
+            with self.lock:
+                if is_slow:
+                    self.slow_active = False
+                elif self.slow_active and url.endswith(OVERVIEW_PATH):
+                    self.during_slow += 1
+            return super().get(url, params, timeout, stream)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+
+def test_pipeline_bounded_concurrency_without_barrier():
+    """Kĺzavé okno: najviac `workers` súbežných požiadaviek a pomalá odpoveď neblokuje ostatné sloty."""
+    matches = _matches_all()
+    first = min((f for p in matches.values() for f in p["fixtures"] if f["kind"] == "PREMATCH"),
+                key=lambda f: (f["startDatetime"], f["id"]))["id"]
+    fake = _SlowFake(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                     matches=matches, overview=_load("overview_prematch.json"), slow=first)
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=3), http_kw={"max_in_flight": 3})
+    try:
+        report = eng.run_cycle(clock.t + 10_000)
+    finally:
+        eng.close()
+    assert report["complete"] is True and len(eng.views()) == 59
+    assert fake.peak == 3, fake.peak
+    assert fake.during_slow >= 10, fake.during_slow       # bariéra dávky by tu dala najviac 2
+
+
+def test_detail_mode_with_batched_overview_side_channel():
+    """Detail mód + dávkové overview: prvé hlavné kurzy všetkých zápasov dávkami pred detailmi; neskôr sa hlavné
+    trhy obnovujú dávkami častejšie než detail a ďalšie trhy z detailu ostávajú so svojím časom."""
+    tid = "ufo:tour:test-s"
+    fids = [f"ufo:mtch:test-s{i:02d}" for i in range(12)]
+    start = int((T0 + 48 * 3600) * 1000)                # > 24 h: detail 3600 s, overview 600 s
+    fixtures = [_fixture(fid, "A - B", "A", "B", start + i * 60_000, tid) for i, fid in enumerate(fids)]
+    main = {fid: _market(f"ufo:mkt:{fid}-00", fid) for fid in fids}
+    extra = {fid: _market(f"ufo:mkt:{fid}-05", fid, name="Počet gólov v zápase 5.5",
+                          outcomes=(("Menej ako 5.5", 1.9), ("Viac ako 5.5", 1.9)), market_type="ufo:mtyp:0w-05")
+             for fid in fids}
+    fake = FakeFortuna(sports=_sports_only_hockey(12),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test S", 12, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, fixtures)},
+                       overview={fid: [main[fid]] for fid in fids},
+                       detail={fid: [main[fid], extra[fid]] for fid in fids})
+    clock = Clock()
+    fake.clock, fake.tick = clock, 1.0
+    eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1, overview_batch=10))
+    eng.run_cycle(clock.t + 10_000)
+    market_calls = [(p, q.get("fixtureIds")) for p, q in fake.calls if p.startswith("/markets/")]
+    assert [len(ids.split(",")) for p, ids in market_calls[:2]] == [10, 2], market_calls[:3]
+    assert sum(1 for p, _ in market_calls[2:] if p != OVERVIEW_PATH) == 12 == len(market_calls) - 2
+    status = eng.status()
+    assert status["coverage"]["with_detail"] == 12 and status["coverage"]["with_overview"] == 12
+    assert status["complete"] is True and status["markets"]["overview_refresh"] is True
+    t_detail = {v.fixture.id: v.detail_at for v in eng.views()}
+    # o 700 s: overview (600 s) splatné, detail (3600 s) nie -> iba 2 dávky overview, nový kurz hlavného trhu
+    fake.overview[fids[0]] = [_market(f"ufo:mkt:{fids[0]}-00", fids[0], outcomes=(("1", 1.77), ("0", 3.0),
+                                                                                   ("2", 2.0)))]
+    clock.tick(700)
+    before = len(fake.calls)
+    eng.run_cycle(clock.t + 10_000)
+    new = [(p, q.get("fixtureIds")) for p, q in fake.calls[before:] if p.startswith("/markets/")]
+    assert [p for p, _ in new] == [OVERVIEW_PATH, OVERVIEW_PATH], new
+    view = next(v for v in eng.views() if v.fixture.id == fids[0])
+    by_id = {m.id: m for m in view.markets}
+    assert by_id[main[fids[0]]["id"]].endpoint == "overview"
+    assert by_id[main[fids[0]]["id"]].outcomes[0].odds == 1.77
+    assert by_id[extra[fids[0]]["id"]].received_at == t_detail[fids[0]] == view.detail_at
+    assert view.overview_at > view.detail_at
+    # dávka 2: overview kanál popri detailoch je vypnutý (bench: pri preťažení zhoršuje čerstvosť)
+    fake2 = FakeFortuna(sports=fake.sports, tournaments=fake.tournaments, matches=fake.matches,
+                        overview=dict(fake.overview), detail=dict(fake.detail))
+    clock2 = Clock()
+    fake2.clock, fake2.tick = clock2, 1.0
+    eng2 = engine_for(fake2, clock2, PrematchConfig(markets="detail", workers=1, overview_batch=2))
+    eng2.run_cycle(clock2.t + 10_000)
+    clock2.tick(700)
+    eng2.run_cycle(clock2.t + 10_000)
+    assert fake2.params_for(OVERVIEW_PATH) == [] and eng2.status()["markets"]["overview_refresh"] is False
+    assert eng2.status()["coverage"]["with_detail"] == 12
+
+
+def test_hot_boost_shortens_interval():
+    """boost() (surebet/overenie) skráti interval hlavného kanála na hot_interval, po hot_sec sa vráti."""
+    tid = "ufo:tour:test-h"
+    f1, f2 = "ufo:mtch:test-h1", "ufo:mtch:test-h2"
+    start = int((T0 + 48 * 3600) * 1000)
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test H", 2, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(f1, "A - B", "A", "B", start, tid),
+                                                            _fixture(f2, "C - D", "C", "D", start, tid)])},
+                       overview={f1: [_market("ufo:mkt:test-h1-01", f1)], f2: [_market("ufo:mkt:test-h2-01", f2)]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    eng.run_cycle(clock.t + 10_000)
+    eng.boost([f2])
+    views = {v.fixture.id: v for v in eng.views()}
+    assert eng.refresh_interval(views[f2].fixture, clock.t) == 30
+    assert eng.refresh_interval(views[f1].fixture, clock.t) == 3600
+    clock.tick(40)
+    before = len(fake.params_for(OVERVIEW_PATH))
+    eng.run_cycle(clock.t + 10_000)
+    assert [c["fixtureIds"] for c in fake.params_for(OVERVIEW_PATH)[before:]] == [f2]
+    clock.tick(1_000)                                  # hot_sec 900 uplynulo, tier 3600 s ešte nie
+    before = len(fake.params_for(OVERVIEW_PATH))
+    eng.run_cycle(clock.t + 10_000)
+    assert fake.params_for(OVERVIEW_PATH)[before:] == []
+
+
+def test_stale_detail_does_not_override_newer_overview():
+    """Detail začatý pred aplikovaným overview: hlavné trhy z novšieho overview ostávajú, detail doplní ostatné."""
+    tid, fid = "ufo:tour:test-r", "ufo:mtch:test-r1"
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test R", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     1_794_585_600_000, tid)])},
+                       overview={fid: [_market(f"ufo:mkt:{fid}-00", fid, outcomes=(("1", 1.5), ("0", 3.0),
+                                                                                  ("2", 2.0)))]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    eng.run_cycle(clock.t + 10_000)                    # overview v čase T0
+    old_main = _market(f"ufo:mkt:{fid}-00", fid, outcomes=(("1", 9.0), ("0", 3.0), ("2", 2.0)))
+    extra = _market(f"ufo:mkt:{fid}-05", fid, name="Počet gólov v zápase 5.5",
+                    outcomes=(("Menej ako 5.5", 1.9), ("Viac ako 5.5", 1.9)), market_type="ufo:mtyp:0w-05")
+    markets, _issues = parse_markets([old_main, extra], REST, "detail", clock.t, fixture_id=fid)
+    applied, _failed, skipped = eng._apply_outcomes(
+        [_FetchOutcome(fid, True, tuple(markets), "detail", clock.t - 5, clock.t, None, replace=True)])
+    assert (applied, skipped) == (1, 0)
+    by_id = {m.id: m for m in eng.views()[0].markets}
+    assert by_id[old_main["id"]].outcomes[0].odds == 1.5 and by_id[old_main["id"]].endpoint == "overview"
+    assert extra["id"] in by_id
+
+
+def test_pause_429_and_403():
+    """429 s Retry-After a 403 zastavia requesty; po vypršaní pauzy engine pokračuje."""
+    def build():
+        fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                           matches=_matches_all(), overview=_load("overview_prematch.json"))
+        clock = Clock()
+        return fake, clock, engine_for(fake, clock, PrematchConfig(markets="overview"))
+
+    fake, clock, eng = build()
+    fake.http_codes[SPORTS_PATH] = (429, {"Retry-After": "120"})
+    report = eng.run_cycle(clock.t + 60)
+    assert report["stopped"] == "paused" and report["paused"] is True and report["requests"] == 1, report
+    status = eng.status()
+    assert status["state"] == "PAUSED"
+    assert status["http"]["pause_reason"] and "429" in status["http"]["pause_reason"]
+    n = len(fake.calls)
+    eng.run_cycle(clock.t + 60)
+    assert len(fake.calls) == n                              # počas pauzy sa neposiela nič
+    clock.tick(121)
+    del fake.http_codes[SPORTS_PATH]
+    eng.run_cycle(clock.t + 5_000)
+    assert len(fake.calls) > n and eng.status()["state"] == "OK"
+    fake2, clock2, eng2 = build()
+    fake2.http_codes[SPORTS_PATH] = (403, {})
+    report2 = eng2.run_cycle(clock2.t + 60)
+    assert report2["stopped"] == "paused" and report2["requests"] == 1
+    status2 = eng2.status()
+    assert status2["state"] == "PAUSED" and status2["http"]["pause_reason"] == \
+        "HTTP 403 – zastavené, žiadne obchádzanie"
+    n2 = len(fake2.calls)
+    eng2.run_cycle(clock2.t + 60)
+    assert len(fake2.calls) == n2
+    clock2.tick(901)
+    del fake2.http_codes[SPORTS_PATH]
+    eng2.run_cycle(clock2.t + 5_000)
+    assert len(fake2.calls) > n2 and len(eng2.views()) == 59
+    # (c) zoznam športov trvalo zlyháva (500, bez pauzy) -> ERROR, nič sa nevymyslí
+    fake3, clock3, eng3 = build()
+    fake3.http_codes[SPORTS_PATH] = (500, {})
+    eng3.run_cycle(clock3.t + 60)
+    status3 = eng3.status()
+    assert status3["state"] == "ERROR" and status3["complete"] is False, status3
+    assert status3["reasons"] and "zoznam športov zlyhal" in status3["reasons"][0], status3["reasons"]
+    assert eng3.views() == []
+
+
+def test_views_thread_safety_and_progress():
+    """views()/status() z iného vlákna počas cyklu; on_progress sa volá priebežne."""
+    fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=4))
+    errors: list = []
+    stop = threading.Event()
+
+    def reader():
+        try:
+            while not stop.is_set():
+                for view in eng.views():
+                    assert isinstance(view, FixtureView)
+                    assert isinstance(view.markets, tuple)
+                    assert all(isinstance(m.received_at, float) for m in view.markets)
+                _check_status(eng.status())
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    progress: list = []
+    try:
+        report = eng.run_cycle(clock.t + 10_000, on_progress=lambda: progress.append(clock.t))
+        clock.tick(4_000)
+        eng.run_cycle(clock.t + 10_000, on_progress=lambda: progress.append(clock.t))
+    finally:
+        stop.set()
+        thread.join(10.0)
+    assert not errors, errors
+    assert progress and len(progress) >= 10, progress
+    assert report["complete"] is True and len(eng.views()) == 59
+    assert eng.status()["fixtures"]["fresh"] == 59
+
+
+def run():
+    tests = [test_discovery_and_coverage, test_failed_tournaments_incomplete, test_other_sports_incomplete,
+             test_fixture_fields_dedupe_ehokej, test_other_kinds_counted_not_scheduled,
+             test_market_counts_and_issues, test_detail_success_and_authoritative_replace,
+             test_detail_404_fallback_and_global_switch, test_overview_batching_mismatch,
+             test_batch_missing_vanished_fixture_keeps_batch,
+             test_out_of_order_guard, test_overview_drops_vanished_overview_markets,
+             test_removal_only_after_successful_relist,
+             test_timeout_keeps_old_markets, test_matches_refetch_on_count_change,
+             test_config_filters, test_tiers_priority_and_no_starvation,
+             test_deadline_and_resume, test_pause_429_and_403,
+             test_views_thread_safety_and_progress, test_pipeline_bounded_concurrency_without_barrier,
+             test_detail_mode_with_batched_overview_side_channel, test_hot_boost_shortens_interval,
+             test_stale_detail_does_not_override_newer_overview]
+    for test in tests:
+        test()
+    print(f"tests_prematch: OK – {len(tests)} scenárov offline")
+
+
+if __name__ == "__main__":
+    run()

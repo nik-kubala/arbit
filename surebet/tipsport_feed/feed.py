@@ -168,13 +168,16 @@ class TipsportFeed:
             if match_id in matches:
                 raise ValueError(f"duplicitné id zápasu {match_id}")
             score = m.get("score") or {}
+            declared = m.get("countEventTables")
             matches[match_id] = TipsportMatch(
                 match_id=match_id, name=m["nameFull"], short_name=m.get("nameAbbr"),
                 competition_id=m.get("competitionId"), competition=competitions.get(m.get("competitionId")),
                 sport_id=m.get("sportId"), sport=sports.get(m.get("sportId")),
                 super_sport_id=m.get("superSportId"), super_sport=super_sports.get(m.get("superSportId")),
                 start=_start(m.get("dateStart")), score=score.get("scoreOffer"), status=score.get("statusOffer"),
-                not_started=m.get("notStarted"), ended=m.get("ended"), url=m.get("url"))
+                not_started=m.get("notStarted"), ended=m.get("ended"), url=m.get("url"),
+                declared_markets=(declared if isinstance(declared, int) and not isinstance(declared, bool)
+                                  and declared > 0 else None))
         return matches
 
     def _index_odds(self, doc: dict, version: int, received_at: float | None) -> tuple[OddsChange, ...]:

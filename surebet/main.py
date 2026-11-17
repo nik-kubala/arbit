@@ -71,10 +71,12 @@ def _write_json_atomic(path: Path, data) -> None:
     os.replace(tmp, path)
 
 
-def build_providers(demo: bool):
+def build_providers(demo: bool, once: bool = False):
     if demo:
         from .providers.demo import DemoSourceA, DemoSourceB
         return [DemoSourceA(), DemoSourceB()]
+    from .ingestion import registry, runtime
+    owned = registry.replaced(config.BOOKMAKERS)   # staršie zdroje stávkovky, ktorú dodáva adaptér z BOOKMAKERS
     providers = []
     if config.BET365_CHROME_HYBRID and ("extension" not in config.PROVIDERS or not config.PULSESCORE_KEY
                                        or not {"bet365", "bet365detail"}.intersection(config.PROVIDERS)):
@@ -110,13 +112,18 @@ def build_providers(demo: bool):
         if config.STAKE_FEED and "stake" not in extension_books:
             extension_books.append("stake")      # 13. 11. 2026: Stake zo samostatného zberača (tipy len súkromne)
         for book in extension_books:
+            if f"ext:{book}" in owned:
+                log.info("Chrome zdroj %s preskočený – stávkovku dodáva adaptér z BOOKMAKERS", book)
+                continue
             if config.PULSESCORE_KEY and not config.HYBRID_ENABLED and (
                     (book == "fortuna" and "fortuna-sk" in ps_real) or (book == "doxxbet" and "doxxbet-sk" in ps_real)
                     or (book == "nike" and "nike-sk" in ps_real)):
                 continue   # jeden aktívny zdroj stávkovky; nemiešať staré a nové kurzy tej istej stávkovky
             f = ExtensionFeed(book, config.INGEST_MAX_AGE_MIN, config.MAX_HOURS_AHEAD)
             providers.append(Throttled(f, 2, f.name, group=f.group))   # 9. 11.: 5 -> 2 s (tipy zo SK o ~3 s skôr)
-    if "fortuna" in config.PROVIDERS and not ("fortuna-sk" in ps_real and config.PULSESCORE_KEY):
+    if "provider:fortuna" in owned and "fortuna" in config.PROVIDERS:
+        log.info("Starý zdroj Fortuna preskočený – stávkovku dodáva adaptér z BOOKMAKERS")
+    elif "fortuna" in config.PROVIDERS and not ("fortuna-sk" in ps_real and config.PULSESCORE_KEY):
         from .providers import Throttled
         from .providers.fortuna import Fortuna
         providers.append(Throttled(Fortuna(max_hours=config.MAX_HOURS_AHEAD, detail_max=config.FORTUNA_DETAIL_MAX),
@@ -171,6 +178,9 @@ def build_providers(demo: bool):
     if ps_books and config.PULSESCORE_KEY:
         from .providers.pulsescore import PulseScoreBook
         for book in ps_books:
+            if f"pulsescore:{book}" in owned:
+                log.info("PulseScore %s preskočený – stávkovku dodáva adaptér z BOOKMAKERS", book)
+                continue
             _mkt = book in config.MARKET_FETCH
             p = PulseScoreBook(config.PULSESCORE_KEY, book,
                                config.MARKET_SPORTS if _mkt else config.PULSESCORE_BOOKS_SPORTS,
@@ -193,32 +203,46 @@ def build_providers(demo: bool):
             raise SystemExit("Chýba ODDS_API_KEY v .env.")
         from .providers.the_odds_api import TheOddsAPI
         providers.append(TheOddsAPI(config.ODDS_API_KEY, config.SPORTS, config.REGIONS, config.MARKETS))
+    # stávkovky cez spoločnú ingestion vrstvu (surebet/bookmakers/<kľúč>); pri --once počkajú na prvý úplný zber
+    providers += [Throttled(p, 2, p.name, group=p.group) for p in runtime.providers(
+        config.BOOKMAKERS, live=False, ready_timeout=config.INGEST_ONCE_SEC if once else 0)]
     if not providers:
         raise SystemExit("Žiadny zdroj v PROVIDERS (alebo spusti s --demo).")
     return providers
 
 
-def build_live_providers():
+def build_live_providers(once: bool = False):
     if not config.LIVE_ENABLED:
         return []
+    from .ingestion import registry, runtime
+    owned = registry.replaced(config.BOOKMAKERS)
     providers = []
-    if config.TIPSPORT_SK_LIVE:
+    if config.TIPSPORT_SK_LIVE and "provider:tipsport-sk-live" in owned:
+        log.info("Starý zdroj Tipsport SK LIVE preskočený – stávkovku dodáva adaptér z BOOKMAKERS")
+    elif config.TIPSPORT_SK_LIVE:
         from .providers.tipsport_sk_live import TipsportSKLive
         providers.append(TipsportSKLive(config.TIPSPORT_SK_LIVE_URL, config.LIVE_SPORTS))
-    if not config.PULSESCORE_KEY:
-        return providers
-    try:
-        import websocket  # noqa: F401 – WebSocket = čerstvé dáta každú sekundu
-        from .providers.live_ws import Bet365LiveWS, BookLiveWS, TipsportLiveWS
-        log.info("LIVE cez WebSocket")
-        return providers + [TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS),
-                            Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS)] + \
-            [BookLiveWS(config.PULSESCORE_KEY, b, config.LIVE_SPORTS) for b in config.LIVE_BOOKS]
-    except ImportError:
-        log.warning("Chýba balík websocket-client – LIVE ide cez pomalšie REST API")
-        from .providers.live import Bet365Live, TipsportLive
-        return providers + [TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS),
-                            Bet365Live(config.PULSESCORE_KEY, config.LIVE_SPORTS)]
+    if config.PULSESCORE_KEY:
+        try:
+            import websocket  # noqa: F401 – WebSocket = čerstvé dáta každú sekundu
+            from .providers.live_ws import Bet365LiveWS, BookLiveWS, TipsportLiveWS
+            log.info("LIVE cez WebSocket")
+            books = [b for b in config.LIVE_BOOKS if f"pulsescore:{b}" not in owned]
+            if len(books) != len(config.LIVE_BOOKS):
+                log.info("LIVE_BOOKS: %s preskočené – stávkovku dodáva adaptér z BOOKMAKERS",
+                         ", ".join(b for b in config.LIVE_BOOKS if b not in books))
+            providers += [TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS),
+                          Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS)] + \
+                [BookLiveWS(config.PULSESCORE_KEY, b, config.LIVE_SPORTS) for b in books]
+        except ImportError:
+            log.warning("Chýba balík websocket-client – LIVE ide cez pomalšie REST API")
+            from .providers.live import Bet365Live, TipsportLive
+            providers += [TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS),
+                          Bet365Live(config.PULSESCORE_KEY, config.LIVE_SPORTS)]
+    # posledné: pri zlúčení má prednosť skóre z ostatných zdrojov (adaptér ho nemusí mať pre každý šport)
+    providers += runtime.providers(config.BOOKMAKERS, live=True, sports=config.LIVE_SPORTS,
+                                   ready_timeout=config.INGEST_LIVE_ONCE_SEC if once else 0)
+    return providers
 
 
 def live_loop(providers, notifier, sent) -> None:
@@ -573,6 +597,66 @@ def _start_b365_workers(n: int = 2) -> None:
 
 
 _ps_verifier = None
+
+
+def _replace_quotes(ev, fresh, bookmaker: str) -> None:
+    """Vymení kurzy jednej stávkovky v zlúčenom zápase za čerstvé (fresh=None = stávkovka už nič neponúka)."""
+    from .matcher import _copy, _swap_sides, similarity
+    for outs in ev.markets.values():
+        for o in list(outs):
+            outs[o] = [q for q in outs[o] if q.bookmaker != bookmaker]
+    if fresh is None:
+        return
+    fresh = _copy(fresh)
+    if similarity(fresh.home, ev.away) > similarity(fresh.home, ev.home):
+        _swap_sides(fresh)
+    for market, outs in fresh.markets.items():
+        for o, qs in outs.items():
+            for q in qs:
+                ev.add_quote(market, o, q)
+
+
+def _ingest_owned(bookmaker: str) -> bool:
+    from .ingestion import runtime
+    return runtime.find(bookmaker) is not None
+
+
+def _verify_ingest(surebets: list, recompute) -> list:
+    """Prematch, stávkovky z BOOKMAKERS: vzdialené zápasy adaptér obnovuje zriedka. Zápasy so surebetom na chvíľu
+    uprednostní (boost). Pred odoslaním surebetu s kurzom starším ako INGEST_VERIFY_AGE_SEC si adaptér zápas znovu
+    overí u stávkovky (refresh), jej kurzy sa vymenia a surebety sa prepočítajú. Max. INGEST_VERIFY_MAX zápasov za sken."""
+    from .ingestion import runtime
+    if not surebets or not config.BOOKMAKERS:
+        return surebets
+    now = time.time()
+    boost: dict[str, set] = {}
+    todo, seen = [], set()
+    for sb in sorted(surebets, key=lambda x: -x.profit_pct):
+        for leg in sb.legs:
+            runner = runtime.find(leg.bookmaker)
+            fid = runner and next((q.ref for outs in sb.event.markets.values() for qs in outs.values() for q in qs
+                                   if q.bookmaker == leg.bookmaker and q.ref), None)
+            if not fid:
+                continue
+            boost.setdefault(leg.bookmaker, set()).add(fid)
+            if (sb.event.id, leg.bookmaker) in seen or len(todo) >= config.INGEST_VERIFY_MAX \
+                    or not config.INGEST_VERIFY_AGE_SEC \
+                    or (leg.updated and now - leg.updated < config.INGEST_VERIFY_AGE_SEC):
+                continue
+            seen.add((sb.event.id, leg.bookmaker))
+            todo.append((sb.event, leg.bookmaker, fid, runner))
+    for book, ids in boost.items():
+        runtime.find(book).adapter.boost(ids)
+    changed = 0
+    for ev, book, fid, runner in todo:
+        ok, fresh = runner.refreshed(fid)
+        if ok:                      # neúspešné overenie: kurzy ostanú staré a odoslanie zablokuje vek
+            _replace_quotes(ev, fresh, book)
+            changed += 1
+    if todo:
+        log.info("Overenie adaptérov: %d/%d zápasov s čerstvými trhmi", changed, len(todo))
+    # prepočet aj po neúspešných pokusoch: overovanie trvá a kurz medzitým mohol prekročiť svoju platnosť
+    return recompute() if todo else surebets
 
 
 def _verify_books(surebets: list, recompute) -> list:
@@ -1963,6 +2047,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                         _tipsport_near(near)
                 except Exception:  # noqa: BLE001
                     log.exception("Tipsport near zlyhal")
+        if surebets:                           # stávkovky z BOOKMAKERS (aj pri --once): čerstvý stav priamo z adaptéra
+            surebets = _verify_ingest(surebets, compute)
         _safe(_track, events, False)                  # po overení Bet365 = najčerstvejšie kurzy
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
@@ -2017,6 +2103,13 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         drop_edit, edit_mid = what == "drop", (prev["mid"] if what in ("drop", "edit") else None)
         # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
         if live and time.time() - first_seen.get(best.key, time.time()) < config.LIVE_CONFIRM_SEC:
+            continue
+        # PREMATCH: kurz stávkovky z BOOKMAKERS starší ako INGEST_MAX_SEND_AGE_SEC neposielať – overí ho ďalší sken
+        if not live and config.INGEST_MAX_SEND_AGE_SEC and config.BOOKMAKERS and any(
+                _ingest_owned(l.bookmaker) and (not l.updated or time.time() - l.updated > config.INGEST_MAX_SEND_AGE_SEC)
+                for l in best.legs):
+            if not silent:
+                _blocked("starý kurz adaptéra", best)
             continue
         # PREMATCH: kurz Bet365 starší ako BET365_MAX_SEND_AGE_MIN neposielať – počkať na overenie čerstvým
         # detailom v ďalšom skene (overuje sa max. pár zápasov za sken, tento sa dostane na rad)
@@ -2259,9 +2352,9 @@ def main():
         except Exception:  # noqa: BLE001
             log.exception("Telegram kalkulačka vkladov sa nespustila")
     if args.live_once:
-        scan_once(build_live_providers(), notifier, load_sent(), live=True)
+        scan_once(build_live_providers(once=True), notifier, load_sent(), live=True)
         return
-    providers = build_providers(args.demo)
+    providers = build_providers(args.demo, once=args.once)
     sent = {} if args.demo else load_sent()
     log.info("Načítaných %d už odoslaných zápasov (neposielajú sa znova)", len(sent))
     first_seen: dict[str, float] = {}
@@ -2270,6 +2363,9 @@ def main():
     if live:
         threading.Thread(target=live_loop, args=(live, build_notifier(live=True), sent), daemon=True,
                          name="live").start()
+    if config.INGEST_SERVE and config.BOOKMAKERS and not (args.demo or args.once):
+        from .ingestion import runtime, wire     # ladenie (`python -m surebet.ingestion explain`) a ďalší čitatelia
+        wire.serve(runtime.STORE, config.INGEST_HOST, config.INGEST_PORT, config.INGEST_REMOTE_TOKEN)
 
     global _FEED
     feed = None if args.once else BackgroundFeed(providers)

@@ -11,7 +11,7 @@ import json
 import re
 from typing import Any
 
-from .jsonpatch import apply_patch
+from ..ingestion.transport.jsonpatch import apply_patch
 
 # Pozorované názvy: LEIsk/LMEGIsk (zoznam), MID<id>sk (kurzy zápasu), LMSID<id>sk (skóre),
 # LMJPID<id>sk (live detail), F_MATCH<id> (live zápas), S<uuid> (session), B (bus).

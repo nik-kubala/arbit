@@ -40,7 +40,60 @@ def _sports(name: str, default: str) -> list[str]:
 
 
 PROVIDERS = _list("PROVIDERS", "fortuna,oddspapi,pulsescore")
-FORTUNA_TOURNAMENTS = _list("FORTUNA_TOURNAMENTS")    # napr. ufo:tour:0x-0p1
+# Adaptéry stávkoviek nad jednotným kontraktom (surebet/bookmakers/<kľúč>, docs/ingestion-architecture.md),
+# napr. "fortuna". Zapnutý adaptér nahrádza staršie zdroje tej istej stávkovky (INFO.replaces).
+BOOKMAKERS = _list("BOOKMAKERS")
+# Zber na inom procese/stroji: "fortuna=http://10.0.0.2:8770" – scanner potom adaptér nespúšťa, len číta
+# jeho export (python -m surebet.ingestion serve). Mimo localhost je povinný INGEST_REMOTE_TOKEN
+# (iné tajomstvo než INGEST_TOKEN rozšírenia v paneli).
+INGEST_REMOTE = dict(s.split("=", 1) for s in _list("INGEST_REMOTE") if "=" in s)
+INGEST_REMOTE_TOKEN = os.getenv("INGEST_REMOTE_TOKEN", "")
+# Export kontraktu na /odds/v1: vždy pri `python -m surebet.ingestion serve`; scanner ho vystaví s INGEST_SERVE=1
+INGEST_SERVE = os.getenv("INGEST_SERVE", "0") == "1"
+INGEST_HOST = os.getenv("INGEST_HOST", "127.0.0.1")
+INGEST_PORT = int(os.getenv("INGEST_PORT", "8770"))
+INGEST_ONCE_SEC = int(os.getenv("INGEST_ONCE_SEC", "900"))    # --once: max. čakanie na prvý úplný prechod zberu
+INGEST_LIVE_ONCE_SEC = int(os.getenv("INGEST_LIVE_ONCE_SEC", "180"))   # --live-once: čakanie na prvý LIVE stav
+# Pred odoslaním tipu znovu overiť nohy z adaptérov, ktorých kurz je starší ako X s (0 = neoverovať);
+# kurz starší ako INGEST_MAX_SEND_AGE_SEC sa po neúspešnom overení neodošle
+INGEST_VERIFY_AGE_SEC = int(os.getenv("INGEST_VERIFY_AGE_SEC", "120"))
+INGEST_VERIFY_MAX = int(os.getenv("INGEST_VERIFY_MAX", "5"))          # max. zápasov na jeden sken
+INGEST_MAX_SEND_AGE_SEC = int(os.getenv("INGEST_MAX_SEND_AGE_SEC", "300"))
+
+# --- Fortuna (adaptér surebet/bookmakers/fortuna; staršie FORTUNA_INTERVAL_SEC/FORTUNA_DETAIL_MAX nižšie
+# patria pôvodnému provideru providers/fortuna.py) ---
+# Voliteľné filtre (prázdne = VŠETKY športy a turnaje, objavujú sa dynamicky).
+# Športy: ID Fortuny (ufo:sprt:0w) alebo názvy scannera (icehockey); turnaje: ufo:tour:…
+FORTUNA_SPORTS = _list("FORTUNA_SPORTS")
+FORTUNA_TOURNAMENTS = _list("FORTUNA_TOURNAMENTS")
+# PRE-MATCH: min. odstup štartov requestov (s) – vlastný pruh, LIVE má FORTUNA_LIVE_MIN_INTERVAL.
+# Priepustnosť = min(1/FORTUNA_MIN_INTERVAL, FORTUNA_WORKERS / latencia). Zvyšovať až podľa merania (probe r9).
+# Pri 429/503/timeoutoch sa odstup sám zdvojnásobí, po sérii úspechov pomaly vráti (nikdy pod toto minimum).
+FORTUNA_MIN_INTERVAL = float(os.getenv("FORTUNA_MIN_INTERVAL", "0.5"))
+FORTUNA_MODE = os.getenv("FORTUNA_MODE", "balanced")          # light | balanced | max (max. pokrytie)
+FORTUNA_MARKETS = os.getenv("FORTUNA_MARKETS", "detail")       # detail (fallback prehľad) | overview
+FORTUNA_WORKERS = int(os.getenv("FORTUNA_WORKERS", "4"))       # max. súbežných requestov (pool spojení)
+# Dávka ID pre prehľad hlavných trhov: overené 2 ID (čiarka/opakovaný/[] parameter); 10/20 až po probe r2
+FORTUNA_OVERVIEW_BATCH = int(os.getenv("FORTUNA_OVERVIEW_BATCH", "2"))
+# balanced + detail, dávka >= 5: hlavné trhy všetkých zápasov sa navyše obnovujú dávkovým prehľadom
+FORTUNA_OVERVIEW_REFRESH = os.getenv("FORTUNA_OVERVIEW_REFRESH", "1") == "1"
+FORTUNA_ADAPTIVE = os.getenv("FORTUNA_ADAPTIVE", "0") == "1"   # interval detailu podľa rýchlosti zmien (0.5×–2×)
+FORTUNA_CYCLE_SEC = int(os.getenv("FORTUNA_CYCLE_SEC", "120"))          # okno priebežného plánovača
+# Kurz platí najviac FORTUNA_MAX_AGE_FACTOR × očakávaný interval obnovy daného zápasu
+FORTUNA_MAX_AGE_FACTOR = float(os.getenv("FORTUNA_MAX_AGE_FACTOR", "2"))
+FORTUNA_API_BASE = os.getenv("FORTUNA_API_BASE", "https://api.ifortuna.sk/offer")
+FORTUNA_WS_BASE = os.getenv("FORTUNA_WS_BASE", "wss://ws-offer.ifortuna.sk/stomp")
+# LIVE: REST snímka + WebSocket (SockJS/STOMP). Predvolene vypnuté do overenia na reálnom webe.
+FORTUNA_LIVE = os.getenv("FORTUNA_LIVE", "0") == "1"
+FORTUNA_LIVE_MIN_INTERVAL = float(os.getenv("FORTUNA_LIVE_MIN_INTERVAL", "0.5"))   # min. odstup LIVE requestov
+FORTUNA_LIVE_SPORTS = _list("FORTUNA_LIVE_SPORTS")       # zber: prázdne = všetky športy (scanner filtruje LIVE_SPORTS)
+FORTUNA_LIVE_RECONCILE_SEC = int(os.getenv("FORTUNA_LIVE_RECONCILE_SEC", "90"))   # REST dorovnanie zápasu
+FORTUNA_LIVE_DISCOVERY_SEC = int(os.getenv("FORTUNA_LIVE_DISCOVERY_SEC", "120"))
+FORTUNA_LIVE_MAX_FIXTURES = int(os.getenv("FORTUNA_LIVE_MAX_FIXTURES", "500"))   # strop odberov market.* (probe r10)
+FORTUNA_LIVE_SNAPSHOT_WORKERS = int(os.getenv("FORTUNA_LIVE_SNAPSHOT_WORKERS", "2"))   # súbežné REST snímky LIVE
+FORTUNA_LIVE_STALE_SEC = float(os.getenv("FORTUNA_LIVE_STALE_SEC", "25"))         # ticho na WS = STALE
+# Zber z bežného Chrome (rozšírenie surebet/fortuna_feed + dashboard na 8768) vystavuje ten istý kontrakt
+# na /odds/v1 – scanner ho číta cez INGEST_REMOTE=fortuna=http://127.0.0.1:8768 (žiadna vlastná voľba).
 ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
 ODDSPAPI_TOURNAMENTS = [int(x) for x in _list("ODDSPAPI_TOURNAMENTS")]
 ODDSPAPI_BOOKMAKERS = _list("ODDSPAPI_BOOKMAKERS", "bet365")

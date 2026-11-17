@@ -11,11 +11,16 @@ Python scanner arbitráží: získava kurzy, páruje zápasy medzi stávkovkami,
 - Scanner je synchronný s vláknami, nie `asyncio`: `BackgroundFeed`, `ThreadPoolExecutor`, samostatná live slučka a WebSocket rotátor. Providery poskytujú `fetch() -> list[Event]`; `Throttled` uchováva cache.
 - `surebet/web.py` je samostatný Flask/Waitress proces. Číta stavové JSON súbory a ovláda scanner cez `systemctl`/`journalctl`; nezdieľa jeho pamäť. Na serveri služby `surebet` a `surebet-web` potrebujú rovnaký pracovný adresár.
 - `state.json`/`live_state.json` sú snapshoty, `sent.json` deduplikácia, `surebets_history.jsonl` história a `live_research.jsonl` výskum. Sú to ignorované prevádzkové dáta, nie fixtures. Zachovaj atómové zápisy cez dočasný súbor a `os.replace`.
+- Nové stávkovky idú cez `surebet/ingestion/` (návrh a dôvody: `docs/ingestion-architecture.md`): adaptér v `surebet/bookmakers/<kľúč>/` posiela dávky kontraktu `surebet-odds/1` (`contract.py`) → `OddsStore` stráži kontinuitu (medzera alebo ticho = zdroj nepoužiteľný) → `bridge.py` prevedie `Semantics` na kľúče `markets.py` a každé vyradenie spočíta s dôvodom → `IngestProvider.fetch()` dá scanneru bežné `Event`/`Quote`. Zapína sa cez `BOOKMAKERS=fortuna`; staršie zdroje tej istej identity sa vypnú podľa `INFO.replaces`. Zber v inom procese/stroji číta scanner cez `INGEST_REMOTE=<kľúč>=<url>` (`/odds/v1`).
+- `Quote.expires` vyradí kurz v `arbitrage._fresh` vždy, aj pri vypnutom limite veku; `Quote.trace` nesie natívne ID (`zdroj|trh|výber`). `ingest_status.json` je prevádzkový stav zberu (pokrytie, dôvody vyradenia).
 
 ## Key Directories
 
 - `surebet/`: aplikačný balík vrátane CLI, výpočtov, konfigurácie, panela a jednoduchého testovacieho modulu.
 - `surebet/providers/`: prevod dát zdrojov do spoločných modelov; `live_ws.py` je live WebSocket, `live.py` REST záloha, `demo.py` offline ukážkové dáta.
+- `surebet/ingestion/`: spoločný kontrakt, store, most do arbitráže, pokrytie, sieťový export a `transport/` (SockJS/STOMP, Socket.IO rámce, JSON Patch, slušný HTTP klient). Neobsahuje nič špecifické pre stávkovku.
+- `surebet/bookmakers/<kľúč>/`: adaptér stávkovky (`INFO`, `mapping.py`, `adapter.build()`, `tests.py` s `recorded()`, `INTEGRATION.md`, `COVERAGE.md`, `VERIFICATION.md`). Vnútornosti Fortuny ostávajú v `surebet/fortuna*`, Tipsportu v `surebet/tipsport_feed`.
+- `.omp/skills/bookmaker-integration/`: postup integrácie ďalšej stávkovky (`/skill:bookmaker-integration <názov> <web> [záznamy]`), šablóny a kontrolné skripty.
 - `.github/`: CI a šablóna pull requestov. Nepridávaj závislosť aplikácie od týchto súborov.
 
 ## Development Commands
@@ -31,13 +36,17 @@ Odporúčaný vývojový runtime: Python 3.11 alebo 3.14; použi `venv/` a pip. 
 | Trvalý scanner | `python -m surebet.main` |
 | Panel s nastaveným heslom | `python -m surebet.web` |
 | Analýza live výskumu | `python -m surebet.live_analysis` |
+| Stav a pokrytie zberu adaptérov | `python -m surebet.ingestion status` (kód 1 pri probléme) |
+| Prečo trh (ne)ide do arbitráže | `python -m surebet.ingestion explain <kľúč> <id zápasu>` |
+| Pokrytie zo záznamov (tabuľky do COVERAGE.md) | `python -m surebet.ingestion evidence <kľúč>` |
+| Kontrola integrácie stávkovky | `python .omp/skills/bookmaker-integration/scripts/check_integration.py <kľúč>` |
 
 Samostatný build ani nakonfigurovaný lint/formátovač neexistuje. `web_setup` vytvára Linux systemd službu panela; `preset server`/`preset mac` menia `.env`. Nie sú to bezpečné testovacie príkazy.
 
 ## Code Conventions & Common Patterns
 
 - Zachovaj štýl okolia: 4 medzery, `snake_case` funkcie/premenné, `PascalCase` triedy, konštanty `UPPER_SNAKE_CASE`, typové anotácie a `from __future__ import annotations`. Texty pre používateľa a komentáre sú prevažne slovenské.
-- Nového providera registruj v `main.build_providers()` a podľa potreby vo voľbách panela. Závislosti odovzdávaj jednoducho ako provider/notifikátor do existujúcich funkcií; nezavádzaj druhú infraštruktúru. Pri párovaní nemutuj vstupné eventy z cache.
+- Novú stávkovku pridávaj ako adaptér podľa skillu `bookmaker-integration`, nie ako ďalší provider: balík v `surebet/bookmakers/` sa zaregistruje sám (`ingestion/registry.py`), jeho testy spustí `python -m surebet.tests` bez úpravy. Adaptér zbiera všetky trhy; význam (`Semantics`) dostane len trh s dôkazom pravidiel vyhodnotenia, ostatné nesú `note`. Kľúče `markets.py` v balíku stávkovky neskladaj – vznikajú iba v `ingestion/semantics.py`. Existujúce providery (`main.build_providers()`) ostávajú pre staršie zdroje; závislosti odovzdávaj jednoducho a pri párovaní nemutuj vstupné eventy z cache.
 - PulseScore: **max. 1 HTTP request/s a 1 WebSocket spojenie na stávkovku**. Použi zdieľaný `RateLimiter` a `WSRotator`. Limity platia len v jednom procese: nespúšťaj ďalší reálny scanner s tým istým kľúčom popri serveri.
 - Nové trhy pridávaj cez `markets.py`; iba čiary končiace na `.5`, bez push/refund. Over zhodný význam u všetkých zdrojov: 90 min vs. predĺženie, poradie výsledkov, znamienko handicapu a prehodenie strán. Prispôsob parsery, výpočet, popisky a behaviorálne testy.
 - HTTP chyby loguj cez `logging`, zachovaj timeouty a existujúce obmedzené retry/cache správanie. Neúspešnú notifikáciu neoznačuj ako odoslanú. Nikdy neloguj tajné hodnoty ani neobchádzaj CAPTCHA, anti-bot či geoblokáciu.
@@ -58,7 +67,7 @@ Pracuj na krátkej vetve, napr. `fix/live-matching` alebo `feat/new-market`, nie
 
 ## Testing & QA
 
-`surebet/tests.py` používa obyčajné `assert` vo funkcii `run()`, nie pytest/unittest. Testy sú offline; pokrývajú vklady a zaokrúhľovanie, párovanie mien, nemennosť cache pri merge, niektoré parsovanie Polymarketu a cross-market arbitráž. Nové regresie pridávaj v existujúcom štýle s deterministickými `Event`/`Quote` dátami; nepoužívaj reálne API ani secrets. Coverage prah ani meranie nie sú zavedené; providery a panel vyžadujú cielené overenie zmeneného správania.
+`surebet/tests.py` používa obyčajné `assert` vo funkcii `run()`, nie pytest/unittest. Testy sú offline; pokrývajú vklady a zaokrúhľovanie, párovanie mien, nemennosť cache pri merge, niektoré parsovanie Polymarketu a cross-market arbitráž, kontrakt a store zberu (`surebet.ingestion.tests`: kontinuita, strata delty, falošné arbitráže), balíky stávkoviek (`surebet.bookmakers.*.tests*`, vrátane zhody starej a novej cesty Fortuny na záznamoch) a sady `surebet.fortuna*`. `python -m surebet.fortuna_validation.tests` sa spúšťa samostatne. Nové regresie pridávaj v existujúcom štýle s deterministickými `Event`/`Quote` dátami; nepoužívaj reálne API ani secrets. Arbitrážne testy adaptérov potrebujú skutočný čas (`confirmed_at=time.time()`), lebo engine číta systémové hodiny. Coverage prah kódu nie je zavedený; providery a panel vyžadujú cielené overenie zmeneného správania.
 
 Po každej zmene spusti **testy aj demo**. Pred publikovaním over Python 3.11 a 3.14 lokálne; CI konfigurácia pre tieto verzie je zatiaľ v PR #1. Demo nie je sandbox: načíta `.env`, môže odoslať Telegram a zapisuje stav/históriu do CWD. Použi dočasný pracovný adresár, `PYTHONPATH` na koreň projektu a prázdne všetky štyri `TELEGRAM_*` premenné; kompletný bezpečný príkaz je v README. Nikdy nepúšťaj demo nad produkčnými JSON súbormi.
 

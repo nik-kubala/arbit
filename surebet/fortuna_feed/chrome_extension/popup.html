@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="sk">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font: 13px system-ui, sans-serif; width: 340px; margin: 0; padding: 10px; color: #1c1c1c; }
+    h1 { font-size: 14px; margin: 0 0 8px; }
+    h2 { font-size: 12px; margin: 12px 0 4px; text-transform: uppercase; letter-spacing: .04em; color: #555; }
+    .row { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+    .row label { flex: 0 0 92px; color: #444; }
+    input[type=text], input[type=password] { flex: 1 1 auto; min-width: 0; padding: 3px 5px; font: inherit; }
+    button { padding: 3px 9px; font: inherit; }
+    .state { font-weight: 600; }
+    .ok { color: #1a7f37; } .bad { color: #b42318; } .warn { color: #b54708; }
+    .banner { border: 1px solid #f0c36d; background: #fff8e1; padding: 5px 7px; margin-bottom: 8px; }
+    small { color: #555; display: block; margin-top: 2px; }
+    dl { margin: 0; display: grid; grid-template-columns: 116px 1fr; gap: 2px 6px; }
+    dt { color: #555; } dd { margin: 0; overflow-wrap: anywhere; }
+    ul { margin: 2px 0 0; padding-left: 16px; } li { overflow-wrap: anywhere; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Surebet – Fortuna browser zber</h1>
+  <div id="override" class="banner hidden">
+    <b>Testovací override je aktívny.</b>
+    <div id="overrideText"></div>
+    <div class="row" style="margin-top:4px"><button id="clearOverride">Odstrániť override</button></div>
+  </div>
+
+  <h2>Párovanie</h2>
+  <div class="row">
+    <label for="extensionId">Extension ID</label>
+    <input id="extensionId" type="text" readonly>
+    <button id="copyId" type="button">Kopírovať</button>
+  </div>
+  <div class="row">
+    <label for="token">Token</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="row">
+    <label for="receiverUrl">Receiver</label>
+    <input id="receiverUrl" type="text" spellcheck="false">
+  </div>
+  <div class="row">
+    <button id="save" type="button">Uložiť a overiť</button>
+    <button id="forget" type="button">Zabudnúť token</button>
+  </div>
+  <small>Token zobrazí dashboard raz pri párovaní; posiela sa iba na loopback receiver v hlavičke, nikdy nie do URL ani logu.</small>
+
+  <h2>Stav</h2>
+  <dl>
+    <dt>Stav</dt><dd id="state" class="state">…</dd>
+    <dt>Receiver</dt><dd id="receiver">…</dd>
+    <dt>Príkaz</dt><dd id="command">–</dd>
+    <dt>Beh</dt><dd id="run">–</dd>
+    <dt>Karty / fronta</dt><dd id="tabs">–</dd>
+    <dt>Zachytené</dt><dd id="captures">–</dd>
+    <dt>Tempo</dt><dd id="pace">–</dd>
+    <dt>Adaptivita</dt><dd id="adaptive">–</dd>
+    <dt>Chyby</dt><dd id="errors">–</dd>
+    <dt>Posledný dôvod</dt><dd id="reason">–</dd>
+  </dl>
+
+  <h2>Vlastné karty</h2>
+  <ul id="tabsList"><li>–</li></ul>
+
+  <h2>Ovládanie behu</h2>
+  <div class="row">
+    <button id="stop" type="button">Zastaviť zber</button>
+    <button id="dashboard" type="button">Otvoriť dashboard</button>
+  </div>
+  <small>Štart je iba z dashboardu (explicitné potvrdenie). Zastavenie tu funguje aj bez receivera a zavrie len vlastné karty.</small>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

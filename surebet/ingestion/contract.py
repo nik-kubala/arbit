@@ -1,0 +1,365 @@
+"""Jednotný kontrakt kurzov medzi adaptérom stávkovky a zvyškom scannera – `surebet-odds/1`.
+
+Adaptér odovzdáva VŠETKO, čo u stávkovky našiel (šport, súťaž, zápas, trh, výsledok, kurz), aj trhy,
+ktorým scanner nerozumie. Význam trhu (`Semantics`) je voliteľný a explicitný: kto ho nevie doložiť,
+nechá `semantics=None` a dôvod napíše do `note`. Arbitráž porovnáva výhradne trhy s rovnakým významom,
+nikdy podľa podobného názvu (prevod na kľúče scannera je v `semantics.py`, export v `bridge.py`).
+
+Jednotka prenosu je `Batch`:
+  snapshot  úplný stav zdroja – zápas, ktorý v ňom nie je, prestal existovať
+  delta     zmeny od `after` (seq predchádzajúcej dávky): celé zápasy (`fixtures`), zrušené zápasy
+            (`removed`) a potvrdenia bez zmeny obsahu (`confirmed`)
+Kontinuitu stráži `store.OddsStore` cez (epoch, after, seq); strata dávky = zdroj je nepoužiteľný až do
+ďalšej snímky. Zápas sa vždy posiela celý (nahrádza predchádzajúci stav), takže čitateľ nikdy nevidí
+polovičnú zmenu.
+
+Verzia: `rodina/major`. Nové nepovinné polia major nemenia (čitateľ neznáme kľúče ignoruje); zmena
+významu existujúceho poľa = nový major a `store` takú dávku odmietne.
+"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+SCHEMA_FAMILY, SCHEMA_MAJOR = "surebet-odds", 1
+SCHEMA = f"{SCHEMA_FAMILY}/{SCHEMA_MAJOR}"
+
+OPEN, SUSPENDED, CLOSED = "open", "suspended", "closed"
+STATUSES = (OPEN, SUSPENDED, CLOSED)
+SNAPSHOT, DELTA = "snapshot", "delta"
+
+# Rodiny trhov, ktorých význam vie kontrakt opísať. Rola výsledku je z pohľadu DOMÁCICH (prvý účastník).
+WINNER, DOUBLE_CHANCE, DRAW_NO_BET, TOTALS, HANDICAP, BTTS = (
+    "winner", "double_chance", "draw_no_bet", "totals", "handicap", "btts")
+ROLES: dict[str, dict[int, tuple[str, ...]]] = {
+    WINNER: {2: ("home", "away"), 3: ("home", "draw", "away")},
+    DOUBLE_CHANCE: {3: ("1X", "X2", "12")},
+    DRAW_NO_BET: {2: ("home", "away")},
+    TOTALS: {2: ("over", "under")},
+    HANDICAP: {2: ("home", "away"), 3: ("home", "draw", "away")},
+    BTTS: {2: ("yes", "no")},
+}
+# Čo sa počíta do výsledku: riadny hrací čas / vrátane predĺženia a rozstrelu / šport predĺženie nemá
+REGULATION, OVERTIME, NOT_APPLICABLE = "regulation", "overtime", "na"
+SCOPES = (REGULATION, OVERTIME, NOT_APPLICABLE)
+UNITS = ("goals", "points", "sets", "games", "maps")
+MATCH = "match"
+_PERIOD = re.compile(r"^(match|[a-z]+[0-9]{1,2})$")      # match, half1, period2, set1, quarter3, map1 …
+_LINED = (TOTALS, HANDICAP)
+
+
+class ContractError(ValueError):
+    """Dávka alebo jej časť nezodpovedá kontraktu."""
+
+
+@dataclass(frozen=True, slots=True)
+class Semantics:
+    """Význam trhu nezávislý od stávkovky. Dva trhy sú porovnateľné len pri ZHODE všetkých polí."""
+    family: str
+    way: int                        # počet výsledkov trhu (2 alebo 3)
+    period: str = MATCH             # match / half1 / set1 …
+    scope: str = REGULATION         # regulation / overtime / na
+    unit: str | None = None         # totals a handicap: čo sa počíta (goals / points / sets / games / maps)
+    line: float | None = None       # totals: čiara; handicap: čiara DOMÁCICH
+    side: str | None = None         # totals jedného tímu: home / away
+
+    def problems(self) -> list[str]:
+        out = []
+        ways = ROLES.get(self.family)
+        if ways is None:
+            return [f"neznáma rodina trhu {self.family!r}"]
+        if self.way not in ways:
+            out.append(f"{self.family} nemôže mať {self.way} výsledky")
+        if not isinstance(self.period, str) or not _PERIOD.match(self.period):
+            out.append(f"neplatné obdobie {self.period!r}")
+        if self.scope not in SCOPES:
+            out.append(f"neplatný rozsah {self.scope!r}")
+        if self.family in _LINED:
+            if self.unit not in UNITS:
+                out.append(f"{self.family} bez jednotky")
+            if not _finite(self.line):
+                out.append(f"{self.family} bez čiary")
+        elif self.unit is not None or self.line is not None:
+            out.append(f"{self.family} nesmie mať čiaru ani jednotku")
+        if self.side is not None and (self.family != TOTALS or self.side not in ("home", "away")):
+            out.append(f"neplatná strana {self.side!r}")
+        return out
+
+    def roles(self) -> tuple[str, ...]:
+        return ROLES[self.family][self.way]
+
+
+@dataclass(frozen=True, slots=True)
+class Selection:
+    id: str                         # ID výsledku u stávkovky
+    name: str                       # pôvodný popis
+    price: float | None             # desatinný kurz > 1; None = stávkovka kurz neponúka (pôvodná hodnota v extra)
+    status: str = OPEN
+    role: str | None = None         # home/draw/away/over/under/yes/no/1X/X2/12 – len pri trhu so Semantics
+    extra: Mapping[str, Any] = field(default_factory=dict, compare=False)
+
+    @property
+    def offered(self) -> bool:
+        return self.status == OPEN and self.price is not None
+
+
+@dataclass(frozen=True, slots=True)
+class Market:
+    id: str                         # ID trhu u stávkovky (stabilné počas života trhu)
+    name: str                       # pôvodný názov
+    selections: tuple[Selection, ...]
+    type_id: str | None = None      # ID/kód typu trhu u stávkovky (kľúč pre pravidlá a štatistiku pokrytia)
+    status: str = OPEN
+    semantics: Semantics | None = None
+    note: str | None = None         # prečo trh nemá Semantics (neoverený typ, neočakávané výsledky…)
+    observed_at: float = 0.0        # kedy tento obsah prišiel (lokálny čas prijatia)
+    source_ts: float | None = None  # čas zmeny podľa stávkovky, ak ho uvádza
+    transport: str = ""             # rest / ws / browser … (odkiaľ obsah je)
+    confirmed_at: float | None = None   # trh potvrdzovaný iným tempom než zápas; None = platí Fixture.confirmed_at
+    max_age: float | None = None        # None = platí Fixture.max_age
+    extra: Mapping[str, Any] = field(default_factory=dict, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Fixture:
+    id: str                         # ID zápasu u stávkovky
+    name: str
+    sport_raw: str                  # šport podľa stávkovky (ID alebo názov)
+    confirmed_at: float             # kedy adaptér naposledy potvrdil, že tento stav platí
+    max_age: float                  # ako dlho po confirmed_at smie scanner kurzy použiť (s)
+    markets: tuple[Market, ...] = ()
+    sport: str | None = None        # šport scannera (soccer, icehockey…); None = scanner ho nepozná
+    competition: str = ""
+    competition_id: str | None = None
+    home: str | None = None
+    away: str | None = None
+    start: float | None = None      # unix čas začiatku
+    live: bool = False
+    status: str = OPEN
+    complete: bool = True           # markets = úplný zoznam trhov zápasu (detail), nie len výber z prehľadu
+    declared_markets: int | None = None   # počet trhov, ktorý stávkovka pri zápase sama uvádza
+    observed_at: float = 0.0
+    source_ts: float | None = None
+    url: str | None = None
+    score: str | None = None
+    clock: str | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Health:
+    usable: bool                    # smie scanner kurzy tohto zdroja použiť?
+    state: str                      # connected / syncing / stale / blocked / stopped (text pre človeka)
+    reasons: tuple[str, ...] = ()
+    ttl: float = 60.0               # ďalšia dávka príde najneskôr o toľkoto sekúnd, inak je zdroj stale
+
+
+@dataclass(frozen=True, slots=True)
+class Coverage:
+    """Čo stávkovka podľa objavovania ponúka (strana „známe“); čo sa naozaj zozbieralo, počíta store."""
+    declared: Mapping[str, int] = field(default_factory=dict)   # sports / competitions / fixtures / markets
+    pending: Mapping[str, int] = field(default_factory=dict)    # známe, ale ešte nestiahnuté
+    complete: bool | None = None    # adaptér tvrdí, že objavovanie prešlo celé (None = nevie)
+    gaps: tuple[str, ...] = ()      # známe medzery slovne (neprístupné športy, limity odberov…)
+
+
+@dataclass(frozen=True, slots=True)
+class Batch:
+    bookmaker: str                  # identita stávkovky v scanneri (FortunaSK)
+    source: str                     # zdroj v rámci stávkovky (prematch / live / browser)
+    epoch: str                      # mení sa pri reštarte zdroja; delta platí len v epoche svojej snímky
+    seq: int
+    kind: str
+    at: float
+    health: Health
+    after: int | None = None        # delta: seq dávky, na ktorú nadväzuje
+    fixtures: tuple[Fixture, ...] = ()
+    removed: tuple[str, ...] = ()
+    confirmed: tuple[tuple[str, float], ...] = ()
+    coverage: Coverage | None = None
+    schema: str = SCHEMA
+
+
+def _finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def valid_price(v) -> bool:
+    return _finite(v) and v > 1
+
+
+def compatible(schema) -> bool:
+    """Rovnaká rodina a major; nižší/vyšší major sa nečíta naslepo."""
+    family, _, major = str(schema).partition("/")
+    return family == SCHEMA_FAMILY and major == str(SCHEMA_MAJOR)
+
+
+def market_problems(m: Market) -> list[str]:
+    out = []
+    if not isinstance(m.id, str) or not m.id:
+        return ["trh bez ID"]
+    if m.status not in STATUSES:
+        out.append(f"neplatný stav trhu {m.status!r}")
+    seen = set()
+    for s in m.selections:
+        if not isinstance(s.id, str) or not s.id or s.id in seen:
+            out.append(f"výsledok bez ID alebo duplicitné ID {s.id!r}")
+        seen.add(s.id)
+        if s.status not in STATUSES:
+            out.append(f"neplatný stav výsledku {s.status!r}")
+        if s.price is not None and not valid_price(s.price):
+            out.append(f"neplatný kurz {s.price!r}")
+        if s.role is not None and m.semantics is None:
+            out.append("rola výsledku bez významu trhu")
+    if m.semantics is not None:
+        bad = m.semantics.problems()
+        if bad:
+            return out + bad
+        roles = [s.role for s in m.selections]
+        if len(set(roles)) != len(roles) or not set(roles) <= set(m.semantics.roles()):
+            out.append(f"výsledky {roles} nezodpovedajú {m.semantics.roles()}")
+    if m.confirmed_at is not None and (not _finite(m.confirmed_at) or m.confirmed_at <= 0):
+        out.append("neplatné confirmed_at trhu")
+    if m.max_age is not None and (not _finite(m.max_age) or m.max_age <= 0):
+        out.append("neplatné max_age trhu")
+    return out
+
+
+def fixture_problems(fx: Fixture) -> list[str]:
+    """Chyby samotného zápasu (bez trhov) – taký zápas store odmietne celý."""
+    if not isinstance(fx.id, str) or not fx.id:
+        return ["zápas bez ID"]
+    out = []
+    if fx.status not in STATUSES:
+        out.append(f"neplatný stav zápasu {fx.status!r}")
+    if not _finite(fx.confirmed_at) or fx.confirmed_at <= 0:
+        out.append("chýba confirmed_at")
+    if not _finite(fx.max_age) or fx.max_age <= 0:
+        out.append("chýba max_age")
+    if fx.start is not None and not _finite(fx.start):
+        out.append("neplatný začiatok")
+    return out
+
+
+def bad_markets(fx: Fixture) -> dict[str, list[str]]:
+    """ID trhu -> chyby. Chybný trh store vyradí a zapíše; zvyšok zápasu ostáva."""
+    out: dict[str, list[str]] = {}
+    seen = set()
+    for m in fx.markets:
+        bad = market_problems(m)
+        if m.id in seen:
+            bad = bad + ["duplicitné ID trhu"]
+        seen.add(m.id)
+        if bad:
+            out.setdefault(str(m.id), []).extend(bad)
+    return out
+
+
+def batch_problems(b: Batch) -> list[str]:
+    """Chyby obálky (celá dávka sa odmietne). Chyby jednotlivých zápasov rieši store po jednom."""
+    out = []
+    if not compatible(b.schema):
+        out.append(f"nepodporovaná schéma {b.schema!r}")
+    if not b.bookmaker or not b.source or not b.epoch:
+        out.append("chýba bookmaker/source/epoch")
+    if not isinstance(b.seq, int) or isinstance(b.seq, bool) or b.seq < 0:
+        out.append("neplatné seq")
+    if b.kind == SNAPSHOT:
+        if b.after is not None or b.removed or b.confirmed:
+            out.append("snapshot nesmie mať after/removed/confirmed")
+    elif b.kind == DELTA:
+        if not isinstance(b.after, int) or isinstance(b.after, bool) or not 0 <= b.after <= b.seq:
+            out.append("delta bez platného after")
+        elif b.after == b.seq and (b.fixtures or b.removed or b.confirmed):
+            out.append("delta s after == seq nesmie niesť zmeny")
+    else:
+        out.append(f"neznámy druh dávky {b.kind!r}")
+    if not _finite(b.at):
+        out.append("chýba čas dávky")
+    if not _finite(b.health.ttl) or b.health.ttl <= 0:
+        out.append("neplatné health.ttl")
+    return out
+
+
+# ------------------------------------------------------------------ JSON (prenos medzi procesmi a strojmi)
+
+def _sem_out(s: Semantics | None) -> dict | None:
+    return None if s is None else {"family": s.family, "way": s.way, "period": s.period, "scope": s.scope,
+                                   "unit": s.unit, "line": s.line, "side": s.side}
+
+
+def _market_out(m: Market) -> dict:
+    return {"id": m.id, "name": m.name, "type_id": m.type_id, "status": m.status, "semantics": _sem_out(m.semantics),
+            "note": m.note, "observed_at": m.observed_at, "source_ts": m.source_ts, "transport": m.transport,
+            "confirmed_at": m.confirmed_at, "max_age": m.max_age, "extra": dict(m.extra),
+            "selections": [{"id": s.id, "name": s.name, "price": s.price, "status": s.status, "role": s.role,
+                            "extra": dict(s.extra)} for s in m.selections]}
+
+
+def _fixture_out(f: Fixture) -> dict:
+    return {"id": f.id, "name": f.name, "sport_raw": f.sport_raw, "sport": f.sport, "competition": f.competition,
+            "competition_id": f.competition_id, "home": f.home, "away": f.away, "start": f.start, "live": f.live,
+            "status": f.status, "complete": f.complete, "declared_markets": f.declared_markets,
+            "confirmed_at": f.confirmed_at, "max_age": f.max_age, "observed_at": f.observed_at,
+            "source_ts": f.source_ts, "url": f.url, "score": f.score, "clock": f.clock, "extra": dict(f.extra),
+            "markets": [_market_out(m) for m in f.markets]}
+
+
+def to_json(b: Batch) -> dict:
+    return {"schema": b.schema, "bookmaker": b.bookmaker, "source": b.source, "epoch": b.epoch, "seq": b.seq,
+            "kind": b.kind, "after": b.after, "at": b.at,
+            "health": {"usable": b.health.usable, "state": b.health.state, "reasons": list(b.health.reasons),
+                       "ttl": b.health.ttl},
+            "coverage": None if b.coverage is None else {
+                "declared": dict(b.coverage.declared), "pending": dict(b.coverage.pending),
+                "complete": b.coverage.complete, "gaps": list(b.coverage.gaps)},
+            "fixtures": [_fixture_out(f) for f in b.fixtures], "removed": list(b.removed),
+            "confirmed": [[i, t] for i, t in b.confirmed]}
+
+
+def _pick(cls, data: Mapping, **override):
+    """Známe polia triedy z JSON objektu; neznáme kľúče sa ignorujú (dopredná kompatibilita v rámci majoru)."""
+    if not isinstance(data, Mapping):
+        raise ContractError(f"{cls.__name__}: očakávaný objekt")
+    names = cls.__dataclass_fields__
+    try:
+        return cls(**{k: v for k, v in data.items() if k in names and k not in override}, **override)
+    except TypeError as e:
+        raise ContractError(f"{cls.__name__}: {e}") from None
+
+
+def _market_in(d: Mapping) -> Market:
+    sem = d.get("semantics") if isinstance(d, Mapping) else None
+    sels = d.get("selections") if isinstance(d, Mapping) else None
+    if not isinstance(sels, list):
+        raise ContractError("Market: chýba selections")
+    return _pick(Market, d, semantics=None if sem is None else _pick(Semantics, sem),
+                 selections=tuple(_pick(Selection, s) for s in sels))
+
+
+def from_json(d: Mapping) -> Batch:
+    """JSON -> Batch. ContractError pri nekompatibilnej schéme alebo chýbajúcej povinnej časti obálky."""
+    if not isinstance(d, Mapping) or not compatible(d.get("schema")):
+        raise ContractError(f"nepodporovaná schéma {d.get('schema') if isinstance(d, Mapping) else d!r}")
+    fixtures = d.get("fixtures", [])
+    confirmed = d.get("confirmed", [])
+    if not isinstance(fixtures, list) or not isinstance(confirmed, list) or not isinstance(d.get("removed", []), list):
+        raise ContractError("Batch: fixtures/removed/confirmed musia byť zoznamy")
+    try:
+        pairs = tuple((str(i), float(t)) for i, t in confirmed)
+    except (TypeError, ValueError):
+        raise ContractError("Batch: neplatné confirmed") from None
+    out = []
+    for f in fixtures:
+        markets = f.get("markets", []) if isinstance(f, Mapping) else None
+        if not isinstance(markets, list):
+            raise ContractError("Fixture: chýba markets")
+        out.append(_pick(Fixture, f, markets=tuple(_market_in(m) for m in markets)))
+    cov, health = d.get("coverage"), d.get("health")
+    if not isinstance(health, Mapping) or (cov is not None and not isinstance(cov, Mapping)):
+        raise ContractError("Batch: chýba health alebo neplatné coverage")
+    return _pick(Batch, d, health=_pick(Health, health, reasons=tuple(health.get("reasons", ()))),
+                 coverage=None if cov is None else _pick(Coverage, cov, gaps=tuple(cov.get("gaps", ()))),
+                 fixtures=tuple(out), removed=tuple(str(i) for i in d.get("removed", [])), confirmed=pairs)

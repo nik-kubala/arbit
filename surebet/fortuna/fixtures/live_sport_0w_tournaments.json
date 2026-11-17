@@ -1,0 +1,164 @@
+{
+ "sport": {
+  "id": "ufo:sprt:0w",
+  "name": "Hokej",
+  "seoName": "hokej",
+  "icon": "ufo-sprt-0w.png",
+  "type": "ice-hockey",
+  "order": 2,
+  "fixturesCount": 5,
+  "features": [
+   "MATCHES"
+  ]
+ },
+ "categories": [
+  {
+   "id": "ufo:ctgr:35-00",
+   "sportId": "ufo:sprt:0w",
+   "name": "eHokej",
+   "sportSeoName": "hokej",
+   "seoName": "ehokej",
+   "sportOrder": 2,
+   "order": 2000000,
+   "icon": "1772102536489-1.png",
+   "fixturesCount": 1,
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0i",
+   "sportId": "ufo:sprt:0w",
+   "name": "Kazachstan",
+   "sportSeoName": "hokej",
+   "seoName": "kazachstan",
+   "sportOrder": 2,
+   "order": 1000000,
+   "icon": "645c9e997e6087328a9b0be2-1.png",
+   "fixturesCount": 1,
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0f",
+   "sportId": "ufo:sprt:0w",
+   "name": "Medzinárodné",
+   "sportSeoName": "hokej",
+   "seoName": "medzinarodne-9",
+   "sportOrder": 2,
+   "order": 1,
+   "icon": "645c9e8c7e6087328a9b0bd2-1.png",
+   "fixturesCount": 1,
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-00",
+   "sportId": "ufo:sprt:0w",
+   "name": "Rusko",
+   "sportSeoName": "hokej",
+   "seoName": "russia-1",
+   "sportOrder": 2,
+   "order": 9,
+   "icon": "645c9e8c7e6087328a9b0bd2-1.png",
+   "fixturesCount": 2,
+   "features": [
+    "MATCHES"
+   ]
+  }
+ ],
+ "tournaments": [
+  {
+   "id": "ufo:tour:0w-00f",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0f",
+   "name": "Ázijská liga",
+   "sportSeoName": "hokej",
+   "categorySeoName": "medzinarodne-9",
+   "seoName": "azijska-liga",
+   "icon": "default.png",
+   "sportOrder": 2,
+   "categoryOrder": 1,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-002",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-00",
+   "name": "MHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "russia-1",
+   "seoName": "mhl",
+   "icon": "default.png",
+   "sportOrder": 2,
+   "categoryOrder": 9,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-02p",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0i",
+   "name": "Kazachstan U20",
+   "sportSeoName": "hokej",
+   "categorySeoName": "kazachstan",
+   "seoName": "kazachstan-u20",
+   "icon": "default.png",
+   "sportOrder": 2,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-02u",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-00",
+   "name": "RHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "russia-1",
+   "seoName": "nmhl",
+   "icon": "default.png",
+   "sportOrder": 2,
+   "categoryOrder": 9,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:35-001",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:35-00",
+   "name": "ESports Battle - Western Conference (3x4 min.)",
+   "sportSeoName": "hokej",
+   "categorySeoName": "ehokej",
+   "seoName": "esports-battle-western-conference-3x4-min",
+   "icon": "default.png",
+   "sportOrder": 2,
+   "categoryOrder": 2000000,
+   "order": 2000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "features": [
+    "MATCHES"
+   ]
+  }
+ ]
+}

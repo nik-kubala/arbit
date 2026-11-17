@@ -4,7 +4,7 @@ Použitie: feed = TipsportFeed(); feed.load(source.snapshots()); feed.handle(mes
 Protokol, neisté časti a rozhranie live zdroja: README.md v tomto adresári.
 """
 from .feed import MarketCatalog, TipsportFeed
-from .jsonpatch import PatchError, apply_patch
+from ..ingestion.transport.jsonpatch import PatchError, apply_patch
 from .models import (FeedMessage, FeedSnapshot, OddsChange, SnapshotBundle, StreamStatus, TipsportMarket,
                      TipsportMatch, TipsportSelection, UpdateResult)
 from .source import (RECORDED_DIR, RecordedTipsportSource, ReplayReport, TipsportFeedSource, parse_socketio_frame,

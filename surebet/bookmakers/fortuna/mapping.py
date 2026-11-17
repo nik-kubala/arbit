@@ -1,0 +1,276 @@
+"""Fortuna -> kontrakt zbernej vrstvy: každý zápas, trh a výsledok, význam len tam, kde je doložený.
+
+Do kontraktu ide VŠETKO, čo parser Fortuny pozná (aj trhy, ktoré scanner nepočíta). `Semantics` dostane
+trh iba vtedy, keď sedí overené pravidlo, presná sada výsledkov a kontrolné polia; inak ostane bez významu
+s dôvodom v `note` a most ho vykáže ako `unclassified`. Radšej žiadny kurz ako falošný surebet.
+
+Pravidlá sú tu zapísané významom (rodina, počet ciest, riadny čas vs. predĺženie), nie kľúčom scannera.
+Dva nezávislé orákulá strážia v `tests.py` nad všetkými záznamami, že každý ich kurz dáva nová cesta
+rovnako: `surebet/fortuna/normalize.py` (pravidlá referenčnej vetvy, používa ich aj validačný panel) a
+`surebet/providers/fortuna.py` (produkčný provider). Nová cesta smie mať navyše len čiastočne ponúkané trhy.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from typing import Callable, Iterable
+
+from ...fortuna import model as fm
+from ...ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OPEN, OVERTIME,
+                                   REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection, Semantics)
+
+# ID športu Fortuny -> šport scannera. Podľa ID, nie podľa `type` (Kriket má type "baseball", eHokej
+# "unknown"). Virtuálne/e-varianty klasických športov tu zámerne nie sú: ostanú `sport_unmapped`,
+# aby sa nespárovali s reálnymi zápasmi.
+SPORTS = {
+    "ufo:sprt:00": "soccer", "ufo:sprt:0x": "tennis", "ufo:sprt:0i": "basketball", "ufo:sprt:0j": "tabletennis",
+    "ufo:sprt:0w": "icehockey", "ufo:sprt:0m": "volleyball", "ufo:sprt:0y": "handball",
+    "ufo:sprt:02": "esports", "ufo:sprt:03": "esports", "ufo:sprt:04": "esports",
+}
+SCORE_SPORTS = {"soccer"}      # skóre posielame len tam, kde je jeho tvar overený proti iným zdrojom
+ACTIVE, LIVE_KIND = "ACTIVE", "LIVE"   # natívne hodnoty `status` a `kind` (zápas aj trh)
+
+
+NAMES, OVER_UNDER, TEAM_HANDICAP = "names", "over_under", "team_handicap"
+
+
+@dataclass(frozen=True)
+class Rule:
+    semantics: Semantics             # bez čiary; over/under a handicap ju doplnia z výsledkov
+    roles: dict[str, str] | None     # NAMES: presný názov výsledku -> rola; inak None
+    group: str | None                # očakávaný syntheticGroupKey (None = nekontroluje sa)
+    evidence: str
+    shape: str = NAMES               # ako sa určia roly: NAMES / OVER_UNDER / TEAM_HANDICAP
+    team: str | None = None          # home/away: názov typu trhu musí byť „<tím> počet gólov“
+
+
+_WIN3_REG = Semantics(WINNER, 3, MATCH, REGULATION)
+_WIN2_OT = Semantics(WINNER, 2, MATCH, OVERTIME)
+_WIN2_NA = Semantics(WINNER, 2, MATCH, NOT_APPLICABLE)
+_DC_REG = Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION)
+_GOALS_REG = Semantics(TOTALS, 2, MATCH, REGULATION, "goals")
+_1X2 = {"1": "home", "0": "draw", "2": "away"}
+_1X2_X = {"1": "home", "X": "draw", "2": "away"}
+_12 = {"1": "home", "2": "away"}
+_DC = {"10": "1X", "02": "X2", "12": "12"}
+
+
+def _prod(line: int, shape: str) -> str:
+    """Dôkaz pravidiel prevzatých z produkčného zdroja: význam (riadny čas, strany) potvrdzuje len jeho
+    doterajšia prevádzka, pravidlá vyhodnotenia na webe overené neboli; tvar dát je zo záznamov."""
+    return f"legacy: surebet/providers/fortuna.py:{line}, vyhodnotenie neoverené; tvar: {shape}"
+
+
+_SOCCER_REC = "detail_1xn-014, detail_1xn-027, detail_live_1xn-28z"
+_HOCKEY_REC = "detail_1xn-022, detail_1xn-0bo"
+TYPE_RULES: dict[str, Rule] = {
+    # hokej ufo:sprt:0w – overené na HAR (live#896, live#1371, 59 PRE-MATCH prehľadov)
+    "ufo:mtyp:0w-00": Rule(_WIN3_REG, _1X2, "match", "Výsledok zápasu – riadny čas, 1/0/2"),
+    "ufo:mtyp:0w-0d": Rule(_WIN2_OT, _12, "winner(incl._ot_and_decisive_so)",
+                           "Víťaz zápasu do rozhodnutia – vrátane predĺženia a nájazdov"),
+    "ufo:mtyp:0w-01": Rule(_DC_REG, _DC, "match_-_double_chance", "Výsledok zápasu - dvojtip – riadny čas"),
+    "ufo:mtyp:0w-0f": Rule(Semantics(TOTALS, 2, MATCH, OVERTIME, "goals"), None,
+                           "total_goals(incl._ot_and_decisive_so)",
+                           "Počet gólov do rozhodnutia – vrátane predĺženia a rozhodujúceho nájazdu", OVER_UNDER),
+    # hokej – prevzaté z produkčného zdroja; riadny čas vs. predĺženie rozlišuje aj syntheticGroupKey
+    # (`total_goals` ≠ `total_goals(incl._ot_and_decisive_so)`)
+    "ufo:mtyp:0w-05": Rule(_GOALS_REG, None, "total_goals", _prod(213, _HOCKEY_REC), OVER_UNDER),
+    # futbal ufo:sprt:00 – prevzaté z produkčného zdroja (ten ich mapoval podľa názvu typu)
+    "ufo:mtyp:00-2d": Rule(Semantics(WINNER, 3, "half1", REGULATION), _1X2, "1st_half",
+                           _prod(191, "detail_1xn-014, detail_1xn-027")),
+    "ufo:mtyp:00-03": Rule(Semantics(DRAW_NO_BET, 2, MATCH, REGULATION), _12, "draw_no_bet",
+                           _prod(194, _SOCCER_REC)),
+    "ufo:mtyp:00-01": Rule(_DC_REG, _DC, "match_-_double_chance", _prod(203, _SOCCER_REC)),
+    "ufo:mtyp:00-0u": Rule(_GOALS_REG, None, "total_goals_/_asian_total_goals", _prod(260, _SOCCER_REC),
+                           OVER_UNDER),
+    "ufo:mtyp:00-2i": Rule(Semantics(TOTALS, 2, "half1", REGULATION, "goals"), None, "1st_half_total_goals",
+                           _prod(260, "detail_1xn-014, detail_1xn-027"), OVER_UNDER),
+    "ufo:mtyp:00-10": Rule(replace(_GOALS_REG, side="home"), None, None, _prod(196, _SOCCER_REC), OVER_UNDER,
+                           "home"),
+    "ufo:mtyp:00-13": Rule(replace(_GOALS_REG, side="away"), None, None, _prod(196, _SOCCER_REC), OVER_UNDER,
+                           "away"),
+    "ufo:mtyp:00-1c": Rule(Semantics(BTTS, 2, MATCH, REGULATION), {"Áno": "yes", "Nie": "no"},
+                           "both_teams_to_score", _prod(272, _SOCCER_REC)),
+    "ufo:mtyp:00-0b": Rule(Semantics(HANDICAP, 2, MATCH, REGULATION, "goals"), None, "handicap_/_asian_handicap",
+                           _prod(275, _SOCCER_REC), TEAM_HANDICAP),
+}
+# Známe, zámerne neklasifikované typy: význam nie je doložený, preto nedostanú Semantics.
+KNOWN_UNMAPPED: dict[str, str] = {
+    "ufo:mtyp:0w-02": "stávka bez remízy – neoverené, či platí len riadny čas",
+    # Produkčné pravidlo (surebet/providers/fortuna.py:230) na reálnych dátach nikdy nezabralo: názvy
+    # výsledkov majú nedeliteľnú medzeru („1\xa0(+0.5)“). Handicap teda nemá prevádzkovú históriu.
+    "ufo:mtyp:0w-04": "handicap v zápase – bez prevádzkovej histórie, vyhodnotenie neoverené",
+    "ufo:mtyp:0w-0e": "handicap do rozhodnutia – bez prevádzkovej histórie, vyhodnotenie neoverené",
+}
+# Mapovanie podľa presného názvu (overené 3. 11. 2026 na webe, nie v HAR) – len pre tieto športy.
+# Futbalový 2-cestný „Víťaz zápasu“ tu zámerne nie je (postup/predĺženie ≠ 1X2).
+NAME_RULES: dict[str, dict[str, tuple[Rule, ...]]] = {
+    "ufo:sprt:00": {"Výsledok zápasu": (Rule(_WIN3_REG, _1X2, None, "názov"), Rule(_WIN3_REG, _1X2_X, None, "názov"))},
+    "ufo:sprt:0x": {"Víťaz zápasu": (Rule(_WIN2_NA, _12, None, "názov"),)},
+    "ufo:sprt:0j": {"Víťaz zápasu": (Rule(_WIN2_NA, _12, None, "názov"),)},
+    "ufo:sprt:0i": {
+        "Výsledok zápasu": (Rule(_WIN3_REG, _1X2, None, "názov"), Rule(_WIN3_REG, _1X2_X, None, "názov")),
+        "Víťaz zápasu": (Rule(_WIN2_OT, _12, None, "názov"),),
+        "Víťaz zápasu (vrátane predĺženia)": (Rule(_WIN2_OT, _12, None, "názov"),),
+    },
+}
+# Mapovanie podľa názvu TYPU trhu (názov trhu nesie aj čiaru): volejbal z produkčného zdroja. Žiadny
+# volejbalový záznam nemáme, preto typové ID ani tvar výsledkov nie sú doložené – pri inom tvare, než
+# čakáme, trh ostane bez významu. (názov typu, stačí začiatok?, pravidlo)
+_VOLLEY = "žiadny volejbalový záznam"
+TYPE_NAME_RULES: dict[str, tuple[tuple[str, bool, Rule], ...]] = {
+    "ufo:sprt:0m": (
+        ("Víťaz zápasu", False, Rule(_WIN2_NA, _12, None, _prod(208, _VOLLEY))),
+        ("Víťaz 1. setu", False, Rule(Semantics(WINNER, 2, "set1", NOT_APPLICABLE), _12, None, _prod(220, _VOLLEY))),
+        ("Počet bodov v zápase", False, Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "points"), None, None,
+                                             _prod(222, _VOLLEY), OVER_UNDER)),
+        ("Počet setov v zápase", True, Rule(Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "sets"), None, None,
+                                            _prod(226, _VOLLEY), OVER_UNDER)),
+        ("Handicap setov v zápase", True, Rule(Semantics(HANDICAP, 2, MATCH, NOT_APPLICABLE, "sets"), None, None,
+                                               _prod(243, _VOLLEY), TEAM_HANDICAP)),
+    ),
+}
+UNVERIFIED = "typ trhu nie je overený"
+_TEAM_LINE = re.compile(r"^(.+?)\s*\(?\s*([+-]?\d+(?:[.,]\d+)?)\s*\)?$")
+
+
+def _norm(text: str | None) -> str:
+    return re.sub(r"\s+", " ", (text or "").replace("\xa0", " ")).strip().casefold()
+
+
+def _rules(fx: fm.Fixture, m: fm.Market) -> tuple[tuple[Rule, ...] | None, str | None]:
+    """-> (pravidlá, dôvod odmietnutia)."""
+    rule = TYPE_RULES.get(m.market_type_id or "")
+    if rule is not None:
+        if rule.group and m.synthetic_group_key and m.synthetic_group_key != rule.group:
+            return None, f"syntheticGroupKey {m.synthetic_group_key!r} ≠ {rule.group!r}"
+        return (rule,), None
+    rules = NAME_RULES.get(fx.sport_id or "", {}).get(m.name)
+    if rules:
+        return rules, None
+    type_name = (m.market_type_name or "").replace("\xa0", " ").strip()
+    for name, prefix, rule in TYPE_NAME_RULES.get(fx.sport_id or "", ()):
+        if type_name == name or (prefix and type_name.startswith(name)):
+            return (rule,), None
+    return None, KNOWN_UNMAPPED.get(m.market_type_id or "", UNVERIFIED)
+
+
+def classify(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """-> (význam, id výsledku -> rola, dôvod chýbajúceho významu)."""
+    rules, why = _rules(fx, m)
+    if not rules:
+        return None, {}, why
+    if m.specifiers is not None or m.variant not in (None, "STANDARD"):
+        return None, {}, "neznáme specifiers/variant"
+    first = rules[0]
+    if first.team:
+        team = _norm(fx.home if first.team == "home" else fx.away)
+        if not team or _norm(fx.home) == _norm(fx.away) or _norm(m.market_type_name) != f"{team} počet gólov":
+            return None, {}, "názov typu trhu nesedí s tímom zápasu"
+    if first.shape == OVER_UNDER:
+        return _over_under(m, first)
+    if first.shape == TEAM_HANDICAP:
+        return _team_handicap(fx, m, first)
+    names = [o.name for o in m.outcomes]
+    rule = next((r for r in rules if set(names) == set(r.roles)), None)
+    if rule is None or len(set(names)) != len(names):
+        return None, {}, "neočakávaná sada výsledkov"
+    return rule.semantics, {o.id: rule.roles[o.name] for o in m.outcomes}, None
+
+
+def _team_handicap(fx: fm.Fixture, m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """Výsledky „Tím (-1.5)“ / „Tím +1.5“: stranu určí presná zhoda názvu tímu so zápasom."""
+    teams = {_norm(fx.home): "home", _norm(fx.away): "away"}
+    if len(teams) != 2 or "" in teams:
+        return None, {}, "tímy zápasu sa nedajú rozlíšiť"
+    roles: dict[str, str] = {}
+    lines: dict[str, float] = {}
+    for o in m.outcomes:
+        hit = _TEAM_LINE.match(_norm(o.name))
+        who = teams.get(hit.group(1)) if hit else None
+        if who is None or who in lines:
+            return None, {}, "neočakávané výsledky handicapu"
+        roles[o.id], lines[who] = who, float(hit.group(2).replace(",", "."))
+    return _handicap(m, rule, roles, lines)
+
+
+def _handicap(m: fm.Market, rule: Rule, roles: dict[str, str],
+              lines: dict[str, float]) -> tuple[Semantics | None, dict[str, str], str | None]:
+    if set(lines) != {"home", "away"} or lines["home"] != -lines["away"]:
+        return None, {}, "handicap strán nie je zrkadlový"
+    if m.params.get("line") is not None and m.params["line"] != lines["home"]:
+        return None, {}, "čiara v názve trhu ≠ handicap domácich"
+    return replace(rule.semantics, line=lines["home"]), roles, None
+
+
+def _over_under(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:
+    roles: dict[str, str] = {}
+    lines = set()
+    for o in m.outcomes:
+        side, line = o.params.get("direction"), o.params.get("line")
+        if side not in ("over", "under") or line is None or side in roles.values():
+            return None, {}, "neočakávané výsledky over/under"
+        roles[o.id] = side
+        lines.add(line)
+    if set(roles.values()) != {"over", "under"} or len(lines) != 1:
+        return None, {}, "chýba strana alebo rôzne čiary"
+    line = lines.pop()
+    if m.params.get("line") is not None and m.params["line"] != line:
+        return None, {}, "čiara v názve trhu ≠ čiara výsledkov"
+    return replace(rule.semantics, line=float(line)), roles, None
+
+
+def _selection(o: fm.Outcome, role: str | None) -> Selection:
+    extra = {k: v for k, v in (("display_type", o.display_type), ("raw_odds", o.raw_odds if o.odds is None else None),
+                               ("option_type_id", o.option_type_id), ("long_name", o.long_name)) if v is not None}
+    # všetko okrem OPEN sa nedá staviť; neznámy stav sa zachová v extra a správa sa ako pozastavený
+    return Selection(o.id, o.name, o.odds, OPEN if o.display_type == fm.OPEN else SUSPENDED, role, extra)
+
+
+def market(fixture: fm.Fixture, m: fm.Market, confirmed_at: float | None = None,
+           max_age: float | None = None) -> Market:
+    if m.fixture_id != fixture.id:
+        sem, roles, note = None, {}, "trh iného zápasu"
+    else:
+        sem, roles, note = classify(fixture, m)
+    extra = {k: v for k, v in (("type_name", m.market_type_name), ("kind", m.kind), ("variant", m.variant),
+                               ("specifiers", m.specifiers), ("group", m.synthetic_group_key),
+                               ("overview", m.overview)) if v is not None}
+    return Market(m.id, m.name, tuple(_selection(o, roles.get(o.id)) for o in m.outcomes),
+                  type_id=m.market_type_id, semantics=sem, note=note, observed_at=m.received_at,
+                  transport=f"{m.source}:{m.endpoint}", confirmed_at=confirmed_at, max_age=max_age, extra=extra)
+
+
+def _closed_reason(fx: fm.Fixture, markets: tuple[fm.Market, ...], live: bool) -> str | None:
+    """Prečo sa na zápas nedá staviť, hoci ho zdroj ešte drží. Neznámy stav (None) sa berie ako otvorený –
+    rovnako ako v `fortuna.live.LiveSync`; všetko iné než ACTIVE zatvára."""
+    if fx.status is not None and fx.status != ACTIVE:
+        return f"status_{fx.status}"
+    if fx.has_markets is False:
+        return "has_markets_false"
+    if not live and (fx.kind == LIVE_KIND or any(m.kind == LIVE_KIND for m in markets)):
+        return "kind_live"                  # predzápasový zdroj drží zápas, ktorý Fortuna už vedie ako LIVE
+    return None
+
+
+def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *, live: bool, confirmed_at: float,
+            max_age: float, complete: bool = True, source: str = fm.REST,
+            market_time: Callable[[fm.Market], tuple[float | None, float | None]] | None = None,
+            score: str | None = None, clock: str | None = None) -> Fixture:
+    """`market_time(trh) -> (confirmed_at, max_age)` pre zdroje, ktoré trhy potvrdzujú v inom rytme než
+    zápas (PREMATCH prehľad vs. detail); None = platí potvrdenie zápasu."""
+    markets = tuple(markets)
+    sport = SPORTS.get(fx.sport_id or "")
+    closed = _closed_reason(fx, markets, live)
+    extra = {k: v for k, v in (("category_id", fx.category_id), ("kind", fx.kind), ("status", fx.status),
+                               ("has_markets", fx.has_markets), ("closed_reason", closed),
+                               ("sportradar_ids", list(fx.sportradar_ids) or None)) if v is not None}
+    return Fixture(
+        id=fx.id, name=fx.name, sport_raw=fx.sport_id or fx.sport_seo or "unknown", confirmed_at=confirmed_at,
+        max_age=max_age,
+        markets=tuple(market(fx, m, *(market_time(m) if market_time else (None, None))) for m in markets),
+        sport=sport, competition=league or fx.tournament_seo or "", competition_id=fx.tournament_id,
+        home=fx.home, away=fx.away, start=None if fx.start_ms is None else fx.start_ms / 1000, live=live,
+        status=SUSPENDED if closed else OPEN,
+        complete=complete, declared_markets=fx.total_market_count, observed_at=fx.received_at, url=fx.link,
+        score=score if sport in SCORE_SPORTS else None, clock=clock, extra=extra)

@@ -1,0 +1,360 @@
+{
+ "matches": {
+  "ufo:tour:35-001": {
+   "tournament": {
+    "id": "ufo:tour:35-001",
+    "sportId": "ufo:sprt:35",
+    "categoryId": "ufo:ctgr:35-00",
+    "name": "ESports Battle - Western Conference (3x4 min.)",
+    "sportSeoName": "ehokej",
+    "categorySeoName": "ehokej",
+    "seoName": "esports-battle-western-conference-3x4-min",
+    "icon": "default.png",
+    "sportOrder": 10,
+    "categoryOrder": 2000000,
+    "order": 2000000,
+    "fixturesCount": 1,
+    "listUnderSport": false,
+    "features": [
+     "MATCHES"
+    ]
+   },
+   "fixtures": [
+    {
+     "id": "ufo:mtch:1xn-2g0",
+     "sportId": "ufo:sprt:35",
+     "categoryId": "ufo:ctgr:35-00",
+     "tournamentId": "ufo:tour:35-001",
+     "kind": "LIVE",
+     "name": "Edmonton Oilers (Killer_77) - Colorado Avalanche (Smolik)",
+     "sportSeoName": "ehokej",
+     "categorySeoName": "ehokej",
+     "tournamentSeoName": "esports-battle-western-conference-3x4-min",
+     "seoName": "edmonton-oilers-killer-77-colorado-avalanche-smolik",
+     "sportOrder": 10,
+     "categoryOrder": 2000000,
+     "tournamentOrder": 2000000,
+     "order": 2000000,
+     "participants": [
+      {
+       "id": "ufo:plyr:35-0000d",
+       "name": "Colorado Avalanche (Smolik)",
+       "type": "AWAY",
+       "icon": "63cad1c5f805404012422511-1.png"
+      },
+      {
+       "id": "ufo:plyr:35-00007",
+       "name": "Edmonton Oilers (Killer_77)",
+       "type": "HOME",
+       "icon": "63cad1c6f805404012422515-1.png"
+      }
+     ],
+     "startDatetime": 1794481200000,
+     "totalMarketCount": 1,
+     "features": [
+      "STREAM",
+      "CHAT",
+      "LIVE_TRANSITION",
+      "SCOREBOARD"
+     ],
+     "marketTypeIds": [
+      "ufo:mtyp:35-01",
+      "ufo:mtyp:35-04",
+      "ufo:mtyp:35-08"
+     ],
+     "hasMarkets": true,
+     "status": "ACTIVE"
+    }
+   ]
+  },
+  "ufo:tour:0w-00f": {
+   "tournament": {
+    "id": "ufo:tour:0w-00f",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0f",
+    "name": "Ázijská liga",
+    "sportSeoName": "hokej",
+    "categorySeoName": "medzinarodne-9",
+    "seoName": "azijska-liga",
+    "icon": "default.png",
+    "sportOrder": 2,
+    "categoryOrder": 1,
+    "order": 1000000,
+    "fixturesCount": 1,
+    "listUnderSport": false,
+    "features": [
+     "MATCHES"
+    ]
+   },
+   "fixtures": [
+    {
+     "id": "ufo:mtch:1xn-0bo",
+     "sportId": "ufo:sprt:0w",
+     "categoryId": "ufo:ctgr:0w-0f",
+     "tournamentId": "ufo:tour:0w-00f",
+     "sportradarIds": [
+      "72416538"
+     ],
+     "kind": "LIVE",
+     "name": "Anyang Halla - Yokohama Grits",
+     "sportSeoName": "hokej",
+     "categorySeoName": "medzinarodne-9",
+     "tournamentSeoName": "azijska-liga",
+     "seoName": "anyang-halla-yokohama-grits",
+     "sportOrder": 2,
+     "categoryOrder": 1,
+     "tournamentOrder": 1000000,
+     "order": 1000000,
+     "participants": [
+      {
+       "id": "ufo:team:0w-00p4",
+       "name": "Yokohama Grits",
+       "type": "AWAY",
+       "icon": "default_icehockey_away.png"
+      },
+      {
+       "id": "ufo:team:0w-009f",
+       "name": "Anyang Halla",
+       "type": "HOME",
+       "icon": "default_icehockey_home.png"
+      }
+     ],
+     "startDatetime": 1794477600000,
+     "totalMarketCount": 0,
+     "features": [
+      "STATISTICS",
+      "TRACKER",
+      "CHAT",
+      "LIVE_TRANSITION",
+      "SCOREBOARD"
+     ],
+     "hasMarkets": false,
+     "status": "ACTIVE"
+    }
+   ]
+  },
+  "ufo:tour:0w-02p": {
+   "tournament": {
+    "id": "ufo:tour:0w-02p",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0i",
+    "name": "Kazachstan U20",
+    "sportSeoName": "hokej",
+    "categorySeoName": "kazachstan",
+    "seoName": "kazachstan-u20",
+    "icon": "default.png",
+    "sportOrder": 2,
+    "categoryOrder": 1000000,
+    "order": 1000000,
+    "fixturesCount": 1,
+    "listUnderSport": false,
+    "features": [
+     "MATCHES"
+    ]
+   },
+   "fixtures": [
+    {
+     "id": "ufo:mtch:1xn-1i7",
+     "sportId": "ufo:sprt:0w",
+     "categoryId": "ufo:ctgr:0w-0i",
+     "tournamentId": "ufo:tour:0w-02p",
+     "sportradarIds": [
+      "76678360"
+     ],
+     "kind": "LIVE",
+     "name": "Torpedo Ust-Kamenogorsk U20 - Turan Tigers U20",
+     "sportSeoName": "hokej",
+     "categorySeoName": "kazachstan",
+     "tournamentSeoName": "kazachstan-u20",
+     "seoName": "torpedo-ust-kamenogorsk-u20-turan-tigers-u20-1",
+     "sportOrder": 2,
+     "categoryOrder": 1000000,
+     "tournamentOrder": 1000000,
+     "order": 1000000,
+     "participants": [
+      {
+       "id": "ufo:team:0w-012x",
+       "name": "Turan Tigers U20",
+       "type": "AWAY",
+       "icon": "default_icehockey_away.png"
+      },
+      {
+       "id": "ufo:team:0w-00va",
+       "name": "Torpedo Ust-Kamenogorsk U20",
+       "type": "HOME",
+       "icon": "default_icehockey_home.png"
+      }
+     ],
+     "startDatetime": 1794474000000,
+     "totalMarketCount": 0,
+     "features": [
+      "STATISTICS",
+      "TRACKER",
+      "CHAT",
+      "LIVE_TRANSITION",
+      "SCOREBOARD"
+     ],
+     "hasMarkets": false,
+     "status": "ACTIVE"
+    }
+   ]
+  },
+  "ufo:tour:0w-002": {
+   "tournament": {
+    "id": "ufo:tour:0w-002",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-00",
+    "name": "MHL",
+    "sportSeoName": "hokej",
+    "categorySeoName": "russia-1",
+    "seoName": "mhl",
+    "icon": "default.png",
+    "sportOrder": 2,
+    "categoryOrder": 9,
+    "order": 1000000,
+    "fixturesCount": 1,
+    "listUnderSport": false,
+    "features": [
+     "MATCHES"
+    ]
+   },
+   "fixtures": [
+    {
+     "id": "ufo:mtch:1xn-00b",
+     "sportId": "ufo:sprt:0w",
+     "categoryId": "ufo:ctgr:0w-00",
+     "tournamentId": "ufo:tour:0w-002",
+     "sportradarIds": [
+      "73686902"
+     ],
+     "kind": "LIVE",
+     "name": "Taifun U20 - SKA 1946 U20",
+     "sportSeoName": "hokej",
+     "categorySeoName": "russia-1",
+     "tournamentSeoName": "mhl",
+     "seoName": "taifun-u20-ska-1946-u20-1",
+     "sportOrder": 2,
+     "categoryOrder": 9,
+     "tournamentOrder": 1000000,
+     "order": 1000000,
+     "participants": [
+      {
+       "id": "ufo:team:0w-00o2",
+       "name": "SKA 1946 U20",
+       "type": "AWAY",
+       "icon": "63d9135d4a5f295eb66840c6-1.png"
+      },
+      {
+       "id": "ufo:team:0w-004y",
+       "name": "Taifun U20",
+       "type": "HOME",
+       "icon": "default_icehockey_home.png"
+      }
+     ],
+     "startDatetime": 1794474000000,
+     "totalMarketCount": 1,
+     "features": [
+      "STATISTICS",
+      "TRACKER",
+      "STREAM",
+      "CHAT",
+      "LIVE_TRANSITION",
+      "SCOREBOARD"
+     ],
+     "marketTypeIds": [
+      "ufo:mtyp:0w-00",
+      "ufo:mtyp:0w-05",
+      "ufo:mtyp:0w-0d",
+      "ufo:mtyp:0w-0j"
+     ],
+     "hasMarkets": true,
+     "status": "ACTIVE"
+    }
+   ]
+  },
+  "ufo:tour:0w-02u": {
+   "tournament": {
+    "id": "ufo:tour:0w-02u",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-00",
+    "name": "RHL",
+    "sportSeoName": "hokej",
+    "categorySeoName": "russia-1",
+    "seoName": "nmhl",
+    "icon": "default.png",
+    "sportOrder": 2,
+    "categoryOrder": 9,
+    "order": 1000000,
+    "fixturesCount": 1,
+    "listUnderSport": false,
+    "features": [
+     "MATCHES"
+    ]
+   },
+   "fixtures": [
+    {
+     "id": "ufo:mtch:1xn-090",
+     "sportId": "ufo:sprt:0w",
+     "categoryId": "ufo:ctgr:0w-00",
+     "tournamentId": "ufo:tour:0w-02u",
+     "sportradarIds": [
+      "76168364"
+     ],
+     "kind": "LIVE",
+     "name": "Angarsk - Sokol Novocheboksarsk",
+     "sportSeoName": "hokej",
+     "categorySeoName": "russia-1",
+     "tournamentSeoName": "nmhl",
+     "seoName": "angarsk-sokol-novocheboksarsk-1",
+     "sportOrder": 2,
+     "categoryOrder": 9,
+     "tournamentOrder": 1000000,
+     "order": 1000000,
+     "participants": [
+      {
+       "id": "ufo:team:0w-00wn",
+       "name": "Sokol Novocheboksarsk",
+       "type": "AWAY",
+       "icon": "default_icehockey_away.png"
+      },
+      {
+       "id": "ufo:team:0w-00vx",
+       "name": "Angarsk",
+       "type": "HOME",
+       "icon": "default_icehockey_home.png"
+      }
+     ],
+     "startDatetime": 1794481200000,
+     "totalMarketCount": 1,
+     "features": [
+      "STATISTICS",
+      "TRACKER",
+      "CHAT",
+      "LIVE_TRANSITION",
+      "SCOREBOARD"
+     ],
+     "marketTypeIds": [
+      "ufo:mtyp:0w-00",
+      "ufo:mtyp:0w-05",
+      "ufo:mtyp:0w-0d"
+     ],
+     "hasMarkets": true,
+     "status": "ACTIVE"
+    }
+   ]
+  }
+ },
+ "not_found": [
+  "ufo:tour:0w-003",
+  "ufo:tour:0w-005",
+  "ufo:tour:0w-00i",
+  "ufo:tour:0w-00j",
+  "ufo:tour:0w-00k",
+  "ufo:tour:0w-00l",
+  "ufo:tour:0w-00u",
+  "ufo:tour:0w-014",
+  "ufo:tour:0w-01f",
+  "ufo:tour:0w-01n",
+  "ufo:tour:0w-02e"
+ ]
+}

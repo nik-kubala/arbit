@@ -12,7 +12,7 @@ import json
 import re
 from collections import Counter
 
-from .jsonpatch import apply_patch, PatchError
+from ..ingestion.transport.jsonpatch import apply_patch, PatchError
 from .match_experiment import (
     _causal_rows, _before, _in_window, _int, _num, _pos_int, _text,
     _source_identity, _matches_bound_source, _lm_state, _opportunity_map,

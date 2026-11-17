@@ -12,7 +12,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Iterator
 
-from .jsonpatch import PatchError, apply_patch
+from ..ingestion.transport.jsonpatch import PatchError, apply_patch
 from .models import StreamStatus, UpdateResult
 
 APPLIED, OUTDATED, BUFFERED, GAP, INVALID, SNAPSHOT = "applied", "outdated", "buffered", "gap", "invalid", "snapshot"

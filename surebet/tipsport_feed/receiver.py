@@ -7,6 +7,8 @@ LiveReceiver je jednosmerný interný parser jedného LIVE odberu s vlastnými s
 Predzápasové REST snímky spracúva prematch.PrematchFeed, nie LIVE parser ani scanner.
 
 GET /status (JSON), GET /snapshot (normalizované kurzy pre scanner), GET / (prehľad v prehliadači).
+GET /odds/v1/sources a /odds/v1/changes = kontrakt zbernej vrstvy pre scanner (`ingestion/wire.py`);
+ten istý stav prekladá `surebet/bookmakers/tipsport/hub_source.py`.
 Počúva len na 127.0.0.1; /ingest prijme len Origin chrome-extension://, nie webové stránky.
 """
 from __future__ import annotations
@@ -1058,6 +1060,11 @@ def make_server(receiver: FeedReceiver, host: str = "127.0.0.1", port: int = DEF
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("receiver smie počúvať len na 127.0.0.1")
     allowed = set(extension_ids or ())
+    # Kontrakt pre scanner je súčasť balíka adaptéra (docs/ingestion-architecture.md §3); receiver nemá
+    # vlastný preklad stavu na kurz(y) scannera.
+    from ..bookmakers.tipsport.hub_source import HubExport
+
+    export = HubExport(receiver)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "surebet-tipsport-receiver"
@@ -1152,6 +1159,11 @@ def make_server(receiver: FeedReceiver, host: str = "127.0.0.1", port: int = DEF
                 return self._send(403, {"error": "nepovolený Host"})
             parsed = urlsplit(self.path)
             path = parsed.path
+            if path.startswith("/odds/v1/"):
+                query = {key: values[0] for key, values in
+                         parse_qs(parsed.query, keep_blank_values=True).items() if values}
+                status, body = export.respond(path, query)
+                return self._send(status, body)
             if path == "/status":
                 return self._send(200, receiver.status())
             if path == "/snapshot":

@@ -9,7 +9,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from .feed import TipsportFeed
-from .jsonpatch import PatchError, apply_patch
+from ..ingestion.transport.jsonpatch import PatchError, apply_patch
 from .models import FeedMessage, SnapshotMessage
 from .source import RECORDED_DIR as FIXTURES
 from .source import RecordedTipsportSource, parse_socketio_frame, replay

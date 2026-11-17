@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Surebet \u2013 Fortuna browser zber",
+  "version": "0.3.3",
+  "description": "Fortuna kurzy do lokálneho scannera: vlastné karty hľadajú zápasy, zberová karta odoberá LIVE trhy cez WebSocket a sťahuje verejné detaily zápasov. Bez cookies, prihlásenia a stávok.",
+  "permissions": ["debugger", "storage", "alarms", "tabs", "scripting"],
+  "host_permissions": [
+    "https://www.ifortuna.sk/*",
+    "https://api.ifortuna.sk/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_popup": "popup.html" },
+  "minimum_chrome_version": "125"
+}

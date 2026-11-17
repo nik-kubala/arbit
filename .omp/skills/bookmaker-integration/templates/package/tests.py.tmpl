@@ -1,0 +1,103 @@
+"""Testy adaptéra {{BOOKMAKER_ID}} – offline nad zaznamenanými odpoveďami vo `fixtures/`.
+
+Spúšťa ich `python -m surebet.tests` (registry nájde tests.py aj tests_*.py) a samostatne
+`python -m surebet.bookmakers.{{KEY}}.tests`. Štýl repozitára: obyčajné `assert`, žiadna sieť, žiadne
+tajné údaje, injektovaný čas. Povinná matica je v skille: references/testing.md.
+"""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from ...ingestion import testkit
+from ...ingestion.contract import Fixture
+from ...ingestion.store import APPLIED, GAP, OddsStore
+from . import INFO, mapping
+from .adapter import {{CLASS}}Adapter
+
+FIX = Path(__file__).parent / "fixtures"   # ak sanitizované záznamy už ležia inde v repozitári, ukáž sem, nekopíruj
+CAPTURE_AT = None           # NAHRAĎ: čas zachytenia záznamov (unix, > 0, napr. z HAR); nikdy time.time()
+CAPTURE_MAX_AGE = 3600.0
+
+
+def load(name: str):
+    return json.loads((FIX / name).read_text(encoding="utf-8"))
+
+
+def recorded() -> list[tuple[str, list[Fixture]]]:
+    """[(názov záznamu, [contract.Fixture])] pre KAŽDÝ záznam so zápasmi a trhmi – bez siete a hodín.
+    Číta to `python -m surebet.ingestion evidence {{KEY}}` (tabuľky do COVERAGE.md)."""
+    raise NotImplementedError("recorded: premapuj všetky záznamy z fixtures/ cez mapping.fixture()")
+
+
+# ------------------------------------------------------------------------------------------ mapovanie
+
+def test_recorded_is_valid_and_keeps_everything():
+    """Kontrakt platí a nič sa nestratilo: počty zápasov/trhov/výberov = počty v surových záznamoch."""
+    rows = recorded()
+    assert not testkit.recorded_problems(rows), testkit.recorded_problems(rows)[:10]
+    raise NotImplementedError("porovnaj počty s pevnými číslami spočítanými zo surových záznamov")
+
+
+def test_sports_come_from_catalogue():
+    """Každý šport z katalógu stávkovky je buď v mapping.SPORTS, alebo vedome nezmapovaný (uvedený v COVERAGE.md)."""
+    raise NotImplementedError
+
+
+def test_semantics_rules():
+    """Pre každé pravidlo v mapping.RULES: skutočný trh zo záznamu -> očakávaný význam a roly; pozmenený trh
+    (iná sada výsledkov, variant, nesúhlasná čiara) -> bez významu s dôvodom."""
+    raise NotImplementedError
+
+
+# ------------------------------------------------------------------------------------------ adaptér
+
+def test_snapshot_delta_removal_resync():
+    """Snímka -> zmena kurzu ako delta -> zrušený zápas ako `removed` -> resync() dá znovu snímku."""
+    raise NotImplementedError
+
+
+def test_unusable_states():
+    """Blokovanie (401/403/429/challenge), mŕtve vlákno, neúplný prvý prechod = Health.usable False
+    a most nič neexportuje (`testkit.prices(...) == {}`)."""
+    raise NotImplementedError
+
+
+def test_coverage_reports_declared_pending_and_gaps():
+    """Coverage.declared zodpovedá katalógu, pending klesá na 0, každý filter/strop je v gaps."""
+    raise NotImplementedError
+
+
+def test_update_stream_replay():
+    """Len ak má stávkovka priebežné aktualizácie: prehratie zaznamenaného prúdu dá známy konečný stav;
+    duplicitná správa nič nezmení; správa mimo poradia a vynechaná správa urobia zdroj nepoužiteľným
+    až do novej snímky; nové spojenie začína snímkou. Ak adaptér prúd nemá, test zmaž a uveď to v COVERAGE.md."""
+    raise NotImplementedError
+
+
+# ------------------------------------------------------------------------------------------ arbitráž
+
+def test_valid_arbitrage_and_false_positives():
+    """Cez celú cestu (testkit.pump -> bridge -> testkit.surebets) s `confirmed_at=time.time()`:
+    skutočná príležitosť proti `testkit.rival(...)` sa nájde; a NENÁJDE sa pre každý trh tejto stávkovky,
+    ktorý sa na porovnateľný iba podobá (riadny čas vs. predĺženie, iná čiara, polčas vs. zápas,
+    2-cestný vs. 3-cestný, pozastavený alebo stiahnutý kurz, starý kurz, LIVE vs. PREMATCH)."""
+    raise NotImplementedError
+
+
+def test_equivalence_with_legacy_source():
+    """Len ak v repozitári existuje starší zdroj tej istej stávkovky: nad tými istými záznamami dá nová
+    cesta rovnaké kurzy pre trhy, ktoré starý zdroj poznal. Inak test zmaž."""
+    raise NotImplementedError
+
+
+def run() -> None:
+    tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
+    for test in tests:
+        test()
+    print(f"{INFO.bookmaker} adaptér: OK – {len(tests)} testov")
+
+
+if __name__ == "__main__":
+    run()

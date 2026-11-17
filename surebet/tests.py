@@ -535,6 +535,22 @@ def run():
     run_live_export()
     run_lmjpid_experiment()
     run_lmjpid_stream()
+    # Zberná vrstva stávkoviek: kontrakt, store, most do arbitráže + testy každého adaptéra v surebet/bookmakers
+    # (nový adaptér sa sem nedopisuje – registry nájde jeho tests.py / tests_*.py) a Fortuna pod adaptérom
+    from importlib import import_module as _imp
+    from .ingestion import registry as _reg
+    from .ingestion.tests import run as run_ingestion
+    from .fortuna.tests import run as run_fortuna
+    from .fortuna.tests_prematch import run as run_fortuna_prematch
+    from .fortuna.tests_live import run as run_fortuna_live
+    from .fortuna_feed.tests import run as run_fortuna_feed
+    run_ingestion()
+    for _name in _reg.test_modules():
+        _imp(_name).run()
+    run_fortuna()
+    run_fortuna_prematch()
+    run_fortuna_live()
+    run_fortuna_feed()
     # Do Telegramu len od SEND_MIN_PROFIT (3 %): 2 % surebet nejde, 4 % ide
     import tempfile as _tf4
     from . import main as _m4, config as _c4

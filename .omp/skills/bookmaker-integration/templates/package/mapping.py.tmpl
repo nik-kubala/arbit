@@ -1,0 +1,56 @@
+"""{{BOOKMAKER_ID}} -> kontrakt zbernej vrstvy: každý zápas, trh a výsledok; význam len tam, kde je doložený.
+
+Čisté funkcie bez siete a hodín. Do kontraktu ide VŠETKO, čo stávkovka poslala. `Semantics` dostane trh
+iba vtedy, keď sedí overené pravidlo aj presná sada výsledkov; inak `semantics=None` + dôvod v `note`.
+Kľúče scannera (h2h, totals_2.5 …) sem nepatria – vznikajú v surebet/ingestion/semantics.py.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any, Iterable, Mapping
+
+from ...ingestion.contract import (MATCH, NOT_APPLICABLE, OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER,
+                                   Fixture, Market, Selection, Semantics)
+
+# Natívne ID športu -> šport scannera (soccer, tennis, basketball, tabletennis, icehockey, volleyball,
+# handball, esports). Vyplň z KATALÓGU ŠPORTOV STÁVKOVKY (záznam vo fixtures), nie z iného zdroja v repozitári.
+# Šport, ktorý tu nie je, sa stále zbiera; most ho vykáže ako `sport_unmapped`. Virtuálne/e-varianty
+# klasických športov nemapuj na reálny šport.
+SPORTS: dict[str, str] = {}
+
+
+@dataclass(frozen=True)
+class Rule:
+    semantics: Semantics             # bez čiary; pri totals/handicape ju doplní classify() z dát trhu
+    roles: Mapping[str, str] | None  # presný natívny kód/názov výsledku -> rola; None = čiara + strany z dát
+    evidence: str                    # KDE je doložené vyhodnotenie (pravidlá stávkovky, pole v dátach, záznam)
+
+
+# Natívny typ trhu (ID/kód, nie preložený názov) -> pravidlo. Pravidlo pridaj až s dôkazom o vyhodnotení:
+# riadny čas vs. predĺženie, celé obdobie vs. časť, jednotka a znamienko čiary. Pozri references/semantics.md.
+RULES: dict[str, Rule] = {}
+# Typy, ktoré poznáme, ale zámerne neklasifikujeme – dôvod sa objaví v prehľade pokrytia.
+KNOWN_UNMAPPED: dict[str, str] = {}
+UNVERIFIED = "typ trhu nie je overený"
+
+
+def classify(sport_id: str | None, raw: Mapping[str, Any]) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """-> (význam, ID výsledku -> rola, dôvod chýbajúceho významu). Pri každej pochybnosti vráť dôvod."""
+    raise NotImplementedError("classify: doplň podľa natívneho tvaru trhu (typ, výsledky, čiara, varianty)")
+
+
+def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
+    """Kurz mimo ponuky: price=None alebo status SUSPENDED/CLOSED; pôvodné hodnoty ulož do `extra`."""
+    raise NotImplementedError("selection: doplň ID, názov, kurz, stav")
+
+
+def market(fixture_raw: Mapping[str, Any], raw: Mapping[str, Any], observed_at: float, transport: str) -> Market:
+    raise NotImplementedError("market: doplň ID, názov, natívny typ, stav; význam z classify()")
+
+
+def fixture(raw: Mapping[str, Any], markets: Iterable[Mapping[str, Any]], *, live: bool, confirmed_at: float,
+            max_age: float, complete: bool, observed_at: float, transport: str) -> Fixture:
+    """`confirmed_at` = kedy zdroj naposledy potvrdil, že stav platí (čas odpovede/rámca, nie čas mapovania).
+    `max_age` = ako dlho potom smie scanner kurzy použiť. `complete=False`, ak `markets` nie je celý zoznam
+    trhov zápasu. `declared_markets` vyplň, ak stávkovka počet trhov sama uvádza."""
+    raise NotImplementedError("fixture: doplň identitu, šport, súťaž, účastníkov (domáci prvý), začiatok, URL")

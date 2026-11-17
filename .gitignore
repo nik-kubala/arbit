@@ -9,6 +9,8 @@
 
 # prostredie a cache
 venv/
+venv3*/
+.DS_Store
 __pycache__/
 *.pyc
 *.tmp
@@ -49,3 +51,4 @@ tools/bet365-cdp/record/
 surebets_seen.jsonl
 surebets_seen_open.json
 alerts_state.json
+ingest_status.json

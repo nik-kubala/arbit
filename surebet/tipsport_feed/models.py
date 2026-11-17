@@ -93,6 +93,7 @@ class TipsportMatch:
     not_started: bool | None
     ended: bool | None
     url: str | None                   # relatívna cesta na tipsport.sk
+    declared_markets: int | None = None   # countEventTables: koľko trhov (event tables) stávkovka uvádza
     markets: tuple[TipsportMarket, ...] = ()
 
 

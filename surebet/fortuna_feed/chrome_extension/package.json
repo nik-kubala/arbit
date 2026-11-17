@@ -1,0 +1,10 @@
+{
+  "name": "surebet-fortuna-browser-extension",
+  "version": "0.3.3",
+  "private": true,
+  "type": "module",
+  "description": "MV3 rozšírenie Fortuna browser zberu; package.json je tu len kvôli ESM pre offline selftest (node selftest.mjs).",
+  "scripts": {
+    "test": "node selftest.mjs"
+  }
+}

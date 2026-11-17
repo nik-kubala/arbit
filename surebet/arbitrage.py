@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from functools import lru_cache
 
+from .ingestion import registry
 from .models import Event, Leg, Quote, Surebet
 
 # Ktoré výsledky musí trh mať, aby pokrýval všetky možnosti
@@ -96,7 +97,8 @@ DNB_CROSS = (("home", "X2"), ("away", "1X"))
 
 
 # Rôzne zdroje tej istej stávkovky (Tipsport .cz cez PulseScore = .sk priamo) nesmú tvoriť surebet medzi sebou.
-BOOK_FAMILY = {"TipsportCZ": "Tipsport", "TipsportSK": "Tipsport"}
+# Adaptéry v surebet/bookmakers svoju rodinu deklarujú samy (INFO.family).
+BOOK_FAMILY = {"TipsportCZ": "Tipsport", "TipsportSK": "Tipsport", **registry.families()}
 
 
 def book_family(bookmaker: str) -> str:
@@ -105,7 +107,9 @@ def book_family(bookmaker: str) -> str:
 
 def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
            books: list[str] | None = None, exclude: list[str] | None = None) -> list[Quote]:
-    quotes = [q for q in quotes if valid_price(q.price)]
+    # expires stráži zdroj sám (potvrdenie + jeho max. vek) a platí aj pri vypnutom max_age_sec: zoznamy
+    # eventov žijú v cache providerov dlhšie než jednotlivé kurzy
+    quotes = [q for q in quotes if valid_price(q.price) and (q.expires is None or now <= q.expires)]
     if books:
         quotes = [q for q in quotes if book_ok(q.bookmaker, books)]
     if exclude:

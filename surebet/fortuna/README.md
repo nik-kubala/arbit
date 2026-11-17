@@ -1,0 +1,153 @@
+# iFortuna.sk – kompletný zdroj kurzov
+
+Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z verejného offer API webu
+(`https://api.ifortuna.sk/offer`, `wss://ws-offer.ifortuna.sk/stomp`). Bez prihlásenia, bez obchádzania
+ochrany: pri 403 sa sťahovanie zastaví (`block_pause` 15 min), pri 429/503 sa čaká podľa `Retry-After`.
+
+## Vrstvy
+
+| Modul | Úloha |
+|---|---|
+| `model.py` | nemenné `Fixture`, `Market`, `Outcome` (`slots`), `Sport`, `Tournament`; neznáme polia v `extra` |
+| `parse.py` | JSON (REST aj WS) → model; neplatný kurz = `odds=None`, problémy v `Issues` (nič sa nestratí potichu); opakujúce sa hodnoty zdieľa `ValuePool` (pamäť) |
+| `normalize.py` | overené trhy → kľúče scannera; ostatné ostávajú v surovej vrstve s dôvodom (`Diagnostics`) |
+| `api.py` | HTTP: keep-alive pool, strop súbežných požiadaviek, spoločný `providers.RateLimiter` na pruh, adaptívne spomalenie, `Retry-After`, strop veľkosti odpovede, metriky (req/s, MB/s, latencia p50/p95/p99) |
+| `prematch.py` | objavovanie Športy → Turnaje → Zápasy → Trhy, priebežný plánovač s trvalým poolom, kontrola počtov, pokrytie a čerstvosť |
+| `../ingestion/transport/stomp.py`, `live.py` | SockJS/STOMP, `LiveSync` (snímka + WS, okná nejednoznačnosti, STALE), runtime s reconnectom |
+| `../bookmakers/fortuna/` | adaptér zbernej vrstvy pre scanner: `adapter.FortunaAdapter` (PRE-MATCH engine + LIVE runtime) a `mapping.py` (kontrakt `surebet-odds/1`) |
+| `probe.py` | kontrolované overenie na reálnom webe (spúšťa človek) |
+| `har_extract.py` | z HAR vytiahne len telá odpovedí a WS rámce do `fixtures/` |
+| `benchmock.py`, `bench.py` | offline benchmark stratégií proti škálovateľnému mocku (syntetických 2 500 zápasov z HAR šablón) a kapacitný model |
+
+## PRE-MATCH
+
+1. `sports?timeFilter=all` (každých 5 min) → pre každý šport s `MATCHES` a `fixturesCount > 0`
+   `sport/{id}/tournaments?categories=true&timeFilter=all` (3 min) → pre turnaj s `MATCHES`
+   `tournament/{id}/matches?timeFilter=all` (pri zmene `fixturesCount`, inak 15 min).
+2. Šport sa berie zo zápasu (`ufo:sprt:35` eHokej v hokejovom turnaji ostáva eHokej). Mapovanie na
+   šport scannera je podľa ID (nie `type` – Kriket má `baseball`); ostatné športy `fortuna-<seo>`.
+3. Kontrola počtov: deklarované `fixturesCount` vs. prijaté zápasy. Rozdiel pri turnaji s `OUTRIGHTS`
+   je podľa HAR outright položka (hypotéza), inak `complete=False` s dôvodom.
+4. Trhy majú dva kanály s vlastným časom snímky:
+   - **detail** `fixture/{id}/markets` – všetky trhy zápasu, nahradí celú sadu (PRE-MATCH overené: 166, 214
+     aj 1 704 trhov); pri 404/neplatnej odpovedi automatický prechod na prehľad,
+   - **prehľad** `fixtures/markets/overview?fixtureIds=a,b,…` – hlavné trhy viacerých zápasov jednou
+     požiadavkou (`FORTUNA_OVERVIEW_BATCH`). Popri detailoch beží až od dávky 5 (pri dávke 2 a preťažení
+     bench ukázal horšiu čerstvosť). Je autoritatívny pre trhy z prehľadu a pre jednočiarové typy,
+     ktoré prehľad pozná (zmena čiary = nové ID, chýbajúci trh hneď zmizne); ostatné trhy z detailu
+     ostanú so svojím časom a vypadnú vekom. Starší detail neprepíše novší prehľad.
+   Ak dávka vynechá zápas, ten sa hneď overí samostatne; dávka sa zmenší na polovicu, len keď samostatná
+   požiadavka zápas vráti (zmiznutý zápas dávku nezmenší, spustí obnovu zoznamu turnaja).
+5. Plánovač (`run_cycle`): trvalý pool `FORTUNA_WORKERS` vlákien, posuvné okno bez bariér, jedna fronta
+   pre štruktúru aj trhy, rozpracovaný zápas sa neplánuje druhýkrát. Interval podľa času do začiatku
+   (`balanced` detail: ≤1 h 2 min, ≤6 h 5 min, ≤24 h 15 min, inak 60 min; prehľad 0,5/1/3/10 min).
+   Poradie: zápasy bez snímky (podľa začiatku), potom najväčšie normalizované meškanie
+   `(teraz − snímka)/interval − 1` → pri preťažení sa všetci spomalia rovnomerne, nikto nehladuje.
+   Zápas zo surebetu dostane na `hot_sec` interval `hot_interval` (`boost`). Začatý zápas sa ďalej
+   neobnovuje (prechádza do LIVE) a jeho turnaj sa načíta znova. `FORTUNA_ADAPTIVE=1` mení interval
+   detailu 0,5–2× podľa nameranej rýchlosti zmien (benchmark: bez merateľného prínosu, preto vypnuté).
+   `light` = len prehľad a 2× dlhšie intervaly, `max` = dokola všetko podľa reálnej kapacity.
+6. Kurz pre scanner: len do `FORTUNA_MAX_AGE_FACTOR` × interval kanála, z ktorého trh pochádza; čas =
+   odpoveď, ktorá ho priniesla. Pred odoslaním surebetu so starším kurzom (`INGEST_VERIFY_AGE_SEC`)
+   1 request na čerstvé trhy (len pri adaptéri v procese; vzdialený export `INGEST_REMOTE` nemá `refresh`).
+
+Úplnosť a aktuálnosť sú oddelené. `complete` = objavovanie bez chýb a nesúladov **a** každý PRE-MATCH
+zápas má aspoň jednu snímku trhov; čiastočný beh je vždy `complete=False` s dôvodom. `status()` ďalej hlási
+`coverage` (objavené, so snímkou, s detailom, `first_complete_sec`), `freshness` (vek detailu/prehľadu
+p50/p95/p99/max, meškanie, nameraný čas plného prechodu detailov) a `schedule` (dopyt vs. kapacita
+req/s, `overloaded`, odhad plného prechodu) + `http.metrics` (req/s, MB/s, latencia, 429/5xx).
+
+### Výkon a kapacita
+
+Priepustnosť = min(strop rýchlosti `1/FORTUNA_MIN_INTERVAL`, `FORTUNA_WORKERS`/latencia, CPU parsera
+≈ 300 detailov/s na jedno jadro). Pri predvolenom `FORTUNA_MIN_INTERVAL=0.5` rozhoduje strop 2 req/s:
+plný prechod detailov 2 500 zápasov ≈ 21 min bez ohľadu na súbežnosť. Zrýchlenie prinesie až zvýšenie
+rýchlosti po meraní R9 a väčšia dávka prehľadu po R2. Kapacitný model (`python -m surebet.fortuna.bench
+model`, 2 500 zápasov, mix 60 % malých / 35 % stredných / 5 % veľkých detailov):
+
+| rýchlosť | plný prechod detailov | prechod prehľadu, dávka 10 | preťaženie `balanced` (dávka 10) |
+|---|---|---|---|
+| 2 req/s | 1 250 s | 125 s | 2,7× |
+| 5 req/s | 500 s | 50 s | 1,1× |
+| 10 req/s | 250 s | 25 s | 0,54× |
+| 20 req/s | 125 s | 12,5 s | 0,27× |
+
+Jeden prechod: ≈ 500 MB JSON, ≈ 47 MB po kompresii, ≈ 8 s parsovania, objekty ≈ 230 MB (zdieľané
+hodnoty `ValuePool` + `slots`). Preťaženie > 1 znamená, že všetky intervaly sa rovnomerne natiahnu
+približne tým faktorom; cieľová čerstvosť je vtedy objektívne nedosiahnuteľná a `schedule.overloaded`
+to hlási. Benchmark stratégií proti mocku: `python -m surebet.fortuna.bench run --scenario fast
+--strategy new-default` (scenáre `fast`/`strict`/`harsh`; `legacy*` = pôvodné nastavenia, porovnanie
+pred/po sa spúšťa v kópii pôvodného kódu s `FORTUNA_BENCH_FIXTURES` na tieto fixtures).
+
+## LIVE
+
+Poradie: SUBSCRIBE `market.{fid}` → buffer → REST snímka `fixture/{fid}/markets` → zlúčenie.
+WS nemá poradové číslo trhu, preto: správa doručená po `t_req − margin` má prednosť pred snímkou;
+ak sa obsah líši, trh je **nejednoznačný** a do scannera nejde, kým nepríde ďalšia správa alebo
+dorovnanie (`FORTUNA_LIVE_RECONCILE_SEC`). `MARKET UPDATE` = celý trh, `DELETE` = trh preč, zmena čiary
+= nové ID trhu. DELETE na topicu prehľadu sa ignoruje (neznamená zatvorený trh). `hasMarkets=false`
+alebo status ≠ ACTIVE = bez kurzov, po návrate nová snímka. Ticho na spojení > `FORTUNA_LIVE_STALE_SEC`,
+koniec session alebo chyba = žiadne kurzy; nová session = nové odbery aj snímky. Jednorazový sken
+(`--live-once`) čaká na objav, odbery a snímky všetkých odoberaných zápasov (`FortunaLive.wait_ready`).
+
+REST snímky bežia súbežne (`FORTUNA_LIVE_SNAPSHOT_WORKERS`, trvalý pool, zápas nikdy dvakrát naraz):
+najprv prvé snímky (športy z `LIVE_SPORTS`, potom podľa času odberu), potom dorovnania od najstaršieho.
+Pod stropom `FORTUNA_LIVE_MAX_FIXTURES` sa odoberané zápasy nemenia (žiadny churn); voľné miesta dostanú
+najprv športy z `LIVE_SPORTS`, potom najskorší štart. Zápas nad stropom nemá kurzy (REST polling LIVE
+kurzov sa zámerne nepoužíva) a je v `ws.subscriptions.overflow`. Metriky `status()['sync']['metrics']`:
+latencia snímky, čas odberu → použiteľné kurzy, správy/min podľa typu, reconnecty/h, ticho na spojení,
+opravy pri dorovnaní (= stratené WS správy).
+
+## Offline testy
+
+```
+python -m surebet.tests                                    # všetko vrátane Fortuny
+python -c "from surebet.fortuna.tests import run; run()"   # parser, normalizácia, HTTP, provider, scanner
+python -c "from surebet.fortuna.tests_prematch import run; run()"
+python -c "from surebet.fortuna.tests_live import run; run()"
+python -m surebet.fortuna.e2e                              # runtime proti lokálnemu mocku (HTTP + WebSocket)
+python -m surebet.fortuna.bench run --help                 # benchmark stratégií proti škálovateľnému mocku
+```
+
+Fixtures (`fixtures/`) sú len telá odpovedí z `assets/*.har` (hokej, 12. 11. 2026) bez hlavičiek a cookies;
+`user-name` zo STOMP CONNECTED je vynulované. Obnova: `python -m surebet.fortuna.har_extract --pre … --live …`.
+
+## Overené vs. neoverené
+
+Overené na HAR (offline): štruktúra a polia REST/WS, 41 trhov / 135 výsledkov detailu, OPEN/SUSPENDED,
+STOMP (escaping, `content-length` v bajtoch), prehratie WS nad snímkou, hokejové ID trhov a ich význam.
+
+Overené na reálnom webe (HAR z 12. 11. 2026, `fixtures/detail_1xn-022.json`, `detail_1xn-027.json`,
+`detail_1xn-014.json.gz`, `overview_batching.json`):
+- PRE-MATCH detail `fixture/{id}/markets`: NHL 166 trhov / 418 výsledkov, futbal 214 / 612 aj 1 704 / 2 790
+  (1,8 MB JSON, po brotli 66 KB),
+- prehľad pre 2 ID: `fixtureIds=a,b`, opakovaný parameter aj `fixtureIds[]` dávajú rovnakú odpoveď ako
+  samostatné požiadavky (2 zápasy, 6 trhov, 16 výsledkov); odpoveď je slovník podľa ID zápasu,
+- LIVE `market.{id}`: UPDATE/DELETE všetkých typov trhov vrátane `overview=false` (307 UPDATE, 2 DELETE / 4 min),
+- web na stránke PRE-MATCH zápasu `market.{id}` neodoberá; vlastný odber PRE-MATCH zápasu nedostal
+  za 21 min ani jednu správu, hoci sa kurzy v REST zmenili → PRE-MATCH ide len cez REST,
+- `/topic/offer/sk/fixtures` a `sport/{id}/overview-markets` nesú len LIVE zápasy,
+- frontend nemá hromadný endpoint úplných detailov (iba `fixture/{id}/markets`).
+
+Neoverené (vyžaduje reálny web alebo nový HAR):
+- maximálna veľkosť dávky prehľadu (overené len 2 ID; pri vynechanom zápase sa dávka sama zmenší),
+- bezpečná súbežnosť a rýchlosť REST (bez hlavičiek limitov; postupné meranie R9),
+- kapacita WebSocketu (počet odberov `market.*` na spojenie, R10), správanie heartbeatov servera pri tichu,
+- ID typov trhov a pravidlá vyhodnotenia mimo hokeja (futbal/tenis/basketbal/st. tenis: názov z produkcie),
+- `0w-04` handicap (riadny čas?), význam `fixturesCount` rozdielu (outrighty), skóre futbalu v miniscoreboarde.
+
+## Kontrolované overenie na reálnom webe (po schválení)
+
+Spúšťa človek, každý krok s limitom požiadaviek, pri 403/429 okamžitý koniec. Mimo produkčného
+servera a nie súčasne s bežiacim scannerom (zdieľaný limit platí len v jednom procese).
+
+| Krok | Príkaz | Požiadavky | Rozhodnutie |
+|---|---|---|---|
+| R1 objavovanie | `python -m surebet.fortuna.probe r1 --top 5 --out /tmp/fortuna-r1.json` | ≈ 11 | počty sedia s webom; rozdiel = outrighty? |
+| R2 batching | `python -m surebet.fortuna.probe r2 --n 20 --out /tmp/fortuna-r2.json` (+ `--max-batch 50`) | ≈ 25 | dávky 2/10/20 vs. samostatné; `recommendation.overview_batch` → `FORTUNA_OVERVIEW_BATCH` |
+| R3 inventár | `python -m surebet.fortuna.probe r3 --top 5 --out /tmp/fortuna-r3.json` | ≈ 20 | typy trhov naprieč športmi (PRE-MATCH detail je už overený) |
+| R4 nové HAR | ručne v Chrome: detail zápasu futbal, tenis, basketbal, st. tenis, volejbal, hádzaná (PRE-MATCH aj LIVE) | – | `probe har súbor.har` → nové pravidlá + testy |
+| R5 LIVE | `python -m surebet.fortuna.probe r5 --minutes 10 --sports ufo:sprt:0w --max-fixtures 10 --out /tmp/fortuna-r5.json` | ≈ 15 + snímky | CONNECTED, snímky OK, `reconcile_diffs` ≈ 0; vypnúť sieť → STALE → obnova |
+| R9 kapacita REST | `python -m surebet.fortuna.probe r9 --per-step 6 --out /tmp/fortuna-r9.json` | ≤ 60 | rampa (súbežnosť, odstup) 1/0,5 s → 2/0,25 → 4/0,125 → 8/0,0625; stop pri 429/403/5xx/timeout alebo p95 > 2× prvý krok; odporúčanie = polovica posledného čistého kroku → `FORTUNA_WORKERS`, `FORTUNA_MIN_INTERVAL` |
+| R10 kapacita WS | `python -m surebet.fortuna.probe r10 --sports ufo:sprt:0w --hold 60 --max-subs 200 --out /tmp/fortuna-r10.json` | 1 spojenie | 10/25/50/100/200 odberov na jednom spojení; stop pri ERROR/odpojení/tichu → `FORTUNA_LIVE_MAX_FIXTURES` |
+| R7 tieňový režim | scanner s prázdnymi `TELEGRAM_*`, `FORTUNA_LIVE=1`, 1–2 h | bežná | surebety s Fortunou ručne overiť na webe |

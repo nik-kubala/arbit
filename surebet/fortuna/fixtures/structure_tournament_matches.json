@@ -1,0 +1,3593 @@
+{
+ "ufo:tour:0w-00l": {
+  "tournament": {
+   "id": "ufo:tour:0w-00l",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0d",
+   "name": "1. Česko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "cesko-2",
+   "seoName": "1-cesko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 4,
+   "order": 1000000,
+   "fixturesCount": 14,
+   "listUnderSport": true,
+   "filters": [
+    "tomorrow",
+    "tomorrow_2",
+    "all"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xo-01h",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019340"
+    ],
+    "kind": "PREMATCH",
+    "name": "Třinec - Liberec",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "trinec-liberec",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00dp",
+      "name": "Liberec",
+      "type": "AWAY",
+      "icon": "63cad1cbf80540401242251e-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dg",
+      "name": "Třinec",
+      "type": "HOME",
+      "icon": "63cad1d6f805404012422534-1.png"
+     }
+    ],
+    "startDatetime": 1794585600000,
+    "sportcastId": 602097,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-01w",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019342"
+    ],
+    "kind": "PREMATCH",
+    "name": "Litvínov - České Budějovice",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "litvinov-ceske-budejovice",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-000m",
+      "name": "České Budějovice",
+      "type": "AWAY",
+      "icon": "63cad1cef805404012422523-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00db",
+      "name": "Litvínov",
+      "type": "HOME",
+      "icon": "63cad1ccf80540401242251f-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "sportcastId": 602098,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-01e",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019346"
+    ],
+    "kind": "PREMATCH",
+    "name": "Pardubice - Kometa Brno",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "pardubice-kometa-brno",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-007b",
+      "name": "Kometa Brno",
+      "type": "AWAY",
+      "icon": "63cad1caf80540401242251b-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dl",
+      "name": "Pardubice",
+      "type": "HOME",
+      "icon": "1774621531017-1.png"
+     }
+    ],
+    "startDatetime": 1794589200000,
+    "sportcastId": 602103,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-01d",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019348"
+    ],
+    "kind": "PREMATCH",
+    "name": "Olomouc - Kladno",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "olomouc-kladno",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00dh",
+      "name": "Kladno",
+      "type": "AWAY",
+      "icon": "63d913564a5f295eb66840b8-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00ah",
+      "name": "Olomouc",
+      "type": "HOME",
+      "icon": "63cad1d0f805404012422528-1.png"
+     }
+    ],
+    "startDatetime": 1794589200000,
+    "sportcastId": 602102,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-01g",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019344"
+    ],
+    "kind": "PREMATCH",
+    "name": "Mladá Boleslav - Vítkovice",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "mlada-boleslav-vitkovice",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00dc",
+      "name": "Vítkovice",
+      "type": "AWAY",
+      "icon": "63cad1d7f805404012422536-1.png"
+     },
+     {
+      "id": "ufo:team:0w-0039",
+      "name": "Mladá Boleslav",
+      "type": "HOME",
+      "icon": "63cad1cdf805404012422521-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "sportcastId": 602099,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-01f",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019352"
+    ],
+    "kind": "PREMATCH",
+    "name": "Hradec Králové - Plzeň",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "hradec-kralove-plzen",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00dd",
+      "name": "Plzeň",
+      "type": "AWAY",
+      "icon": "63e0ba49778b5d3e3fe272d1-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dn",
+      "name": "Hradec Králové",
+      "type": "HOME",
+      "icon": "63cad1c7f805404012422517-1.png"
+     }
+    ],
+    "startDatetime": 1794589200000,
+    "sportcastId": 602101,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-01c",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019350"
+    ],
+    "kind": "PREMATCH",
+    "name": "Karlovy Vary - Sparta Praha",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "karlovy-vary-sparta-praha",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00dm",
+      "name": "Sparta Praha",
+      "type": "AWAY",
+      "icon": "63cad1d4f805404012422530-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dk",
+      "name": "Karlovy Vary",
+      "type": "HOME",
+      "icon": "63cad1d4f80540401242252f-1.png"
+     }
+    ],
+    "startDatetime": 1794589200000,
+    "sportcastId": 602100,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xq-039",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019360"
+    ],
+    "kind": "PREMATCH",
+    "name": "Plzeň - Mladá Boleslav",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "plzen-mlada-boleslav",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-0039",
+      "name": "Mladá Boleslav",
+      "type": "AWAY",
+      "icon": "63cad1cdf805404012422521-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dd",
+      "name": "Plzeň",
+      "type": "HOME",
+      "icon": "63e0ba49778b5d3e3fe272d1-1.png"
+     }
+    ],
+    "startDatetime": 1794760200000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xq-03a",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019356"
+    ],
+    "kind": "PREMATCH",
+    "name": "Kladno - Třinec",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "kladno-trinec",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00dg",
+      "name": "Třinec",
+      "type": "AWAY",
+      "icon": "63cad1d6f805404012422534-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dh",
+      "name": "Kladno",
+      "type": "HOME",
+      "icon": "63d913564a5f295eb66840b8-1.png"
+     }
+    ],
+    "startDatetime": 1794754800000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xq-03c",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019362"
+    ],
+    "kind": "PREMATCH",
+    "name": "Vítkovice - Olomouc",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "vitkovice-olomouc",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00ah",
+      "name": "Olomouc",
+      "type": "AWAY",
+      "icon": "63cad1d0f805404012422528-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dc",
+      "name": "Vítkovice",
+      "type": "HOME",
+      "icon": "63cad1d7f805404012422536-1.png"
+     }
+    ],
+    "startDatetime": 1794758400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xq-03b",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019364"
+    ],
+    "kind": "PREMATCH",
+    "name": "České Budějovice - Pardubice",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "ceske-budejovice-pardubice",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00dl",
+      "name": "Pardubice",
+      "type": "AWAY",
+      "icon": "1774621531017-1.png"
+     },
+     {
+      "id": "ufo:team:0w-000m",
+      "name": "České Budějovice",
+      "type": "HOME",
+      "icon": "63cad1cef805404012422523-1.png"
+     }
+    ],
+    "startDatetime": 1794758400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xq-03e",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019354"
+    ],
+    "kind": "PREMATCH",
+    "name": "Sparta Praha - Hradec Králové",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "sparta-praha-hradec-kralove",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00dn",
+      "name": "Hradec Králové",
+      "type": "AWAY",
+      "icon": "63cad1c7f805404012422517-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dm",
+      "name": "Sparta Praha",
+      "type": "HOME",
+      "icon": "63cad1d4f805404012422530-1.png"
+     }
+    ],
+    "startDatetime": 1794754800000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xq-03d",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0d",
+    "tournamentId": "ufo:tour:0w-00l",
+    "sportradarIds": [
+     "72019358"
+    ],
+    "kind": "PREMATCH",
+    "name": "Liberec - Litvínov",
+    "sportSeoName": "hokej",
+    "categorySeoName": "cesko-2",
+    "tournamentSeoName": "1-cesko",
+    "seoName": "liberec-litvinov",
+    "sportOrder": 4,
+    "categoryOrder": 4,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00db",
+      "name": "Litvínov",
+      "type": "AWAY",
+      "icon": "63cad1ccf80540401242251f-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00dp",
+      "name": "Liberec",
+      "type": "HOME",
+      "icon": "63cad1cbf80540401242251e-1.png"
+     }
+    ],
+    "startDatetime": 1794754800000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ },
+ "ufo:tour:0w-00k": {
+  "tournament": {
+   "id": "ufo:tour:0w-00k",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0k",
+   "name": "1. Slovensko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "slovakia-2",
+   "seoName": "1-slovensko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 2,
+   "order": 1,
+   "fixturesCount": 9,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "tomorrow_1",
+    "tomorrow_2",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xo-029",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-00k",
+    "sportradarIds": [
+     "72709896"
+    ],
+    "kind": "PREMATCH",
+    "name": "Spišská Nová Ves - Trenčín",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko",
+    "seoName": "spisska-nova-ves-trencin",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00f9",
+      "name": "Trenčín",
+      "type": "AWAY",
+      "icon": "6659709217c6377f27b20e75-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00f2",
+      "name": "Spišská Nová Ves",
+      "type": "HOME",
+      "icon": "63e0ba44778b5d3e3fe272cf-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "ADVANTAGE",
+     "BB_EPS"
+    ],
+    "badges": [
+     {
+      "id": "ufo:tag:0005w",
+      "shortId": "59_00_pl_void",
+      "title": "59:00",
+      "description": "Safe bet – ak tvoj tip na „Výsledok zápasu“ vychádza v čase 59:00 a výsledok sa počas 60. minúty zmení v neprospech tvojej stávky, stávka sa vráti (vyhodnotí sa kurzom 1.00)."
+     }
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-028",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-00k",
+    "sportradarIds": [
+     "72709888"
+    ],
+    "kind": "PREMATCH",
+    "name": "Poprad - Banská Bystrica",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko",
+    "seoName": "poprad-banska-bystrica",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-004a",
+      "name": "Banská Bystrica",
+      "type": "AWAY",
+      "icon": "63e0b8d4778b5d3e3fe27285-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00f8",
+      "name": "Poprad",
+      "type": "HOME",
+      "icon": "63e0ba05778b5d3e3fe272c3-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "ADVANTAGE",
+     "BB_EPS"
+    ],
+    "badges": [
+     {
+      "id": "ufo:tag:0005w",
+      "shortId": "59_00_pl_void",
+      "title": "59:00",
+      "description": "Safe bet – ak tvoj tip na „Výsledok zápasu“ vychádza v čase 59:00 a výsledok sa počas 60. minúty zmení v neprospech tvojej stávky, stávka sa vráti (vyhodnotí sa kurzom 1.00)."
+     }
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-027",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-00k",
+    "sportradarIds": [
+     "72709890"
+    ],
+    "kind": "PREMATCH",
+    "name": "Košice - Liptovský Mikuláš",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko",
+    "seoName": "kosice-liptovsky-mikulas",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00f4",
+      "name": "Liptovský Mikuláš",
+      "type": "AWAY",
+      "icon": "63e0b99d778b5d3e3fe272b3-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00f7",
+      "name": "Košice",
+      "type": "HOME",
+      "icon": "1774621531091-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "ADVANTAGE",
+     "BB_EPS"
+    ],
+    "badges": [
+     {
+      "id": "ufo:tag:0005w",
+      "shortId": "59_00_pl_void",
+      "title": "59:00",
+      "description": "Safe bet – ak tvoj tip na „Výsledok zápasu“ vychádza v čase 59:00 a výsledok sa počas 60. minúty zmení v neprospech tvojej stávky, stávka sa vráti (vyhodnotí sa kurzom 1.00)."
+     }
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-05v",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-00k",
+    "sportradarIds": [
+     "72709892"
+    ],
+    "kind": "PREMATCH",
+    "name": "Nitra - Michalovce",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko",
+    "seoName": "nitra-michalovce",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-001r",
+      "name": "Michalovce",
+      "type": "AWAY",
+      "icon": "63e0b916778b5d3e3fe27293-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00k7",
+      "name": "Nitra",
+      "type": "HOME",
+      "icon": "63e0b9e8778b5d3e3fe272be-1.png"
+     }
+    ],
+    "startDatetime": 1794589200000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "ADVANTAGE",
+     "BB_EPS"
+    ],
+    "badges": [
+     {
+      "id": "ufo:tag:0005w",
+      "shortId": "59_00_pl_void",
+      "title": "59:00",
+      "description": "Safe bet – ak tvoj tip na „Výsledok zápasu“ vychádza v čase 59:00 a výsledok sa počas 60. minúty zmení v neprospech tvojej stávky, stávka sa vráti (vyhodnotí sa kurzom 1.00)."
+     }
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-02a",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-00k",
+    "sportradarIds": [
+     "72709894"
+    ],
+    "kind": "PREMATCH",
+    "name": "Prešov - Zvolen",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko",
+    "seoName": "presov-zvolen",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00ez",
+      "name": "Zvolen",
+      "type": "AWAY",
+      "icon": "63e0ba8e778b5d3e3fe272de-1.png"
+     },
+     {
+      "id": "ufo:team:0w-001t",
+      "name": "Prešov",
+      "type": "HOME",
+      "icon": "63e0ba0a778b5d3e3fe272c4-1.png"
+     }
+    ],
+    "startDatetime": 1794589200000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "ADVANTAGE",
+     "BB_EPS"
+    ],
+    "badges": [
+     {
+      "id": "ufo:tag:0005w",
+      "shortId": "59_00_pl_void",
+      "title": "59:00",
+      "description": "Safe bet – ak tvoj tip na „Výsledok zápasu“ vychádza v čase 59:00 a výsledok sa počas 60. minúty zmení v neprospech tvojej stávky, stávka sa vráti (vyhodnotí sa kurzom 1.00)."
+     }
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xp-03l",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-00k",
+    "sportradarIds": [
+     "72709900"
+    ],
+    "kind": "PREMATCH",
+    "name": "Trenčín - Prešov",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko",
+    "seoName": "trencin-presov",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-001t",
+      "name": "Prešov",
+      "type": "AWAY",
+      "icon": "63e0ba0a778b5d3e3fe272c4-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00f9",
+      "name": "Trenčín",
+      "type": "HOME",
+      "icon": "6659709217c6377f27b20e75-1.png"
+     }
+    ],
+    "startDatetime": 1794679200000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "ADVANTAGE",
+     "BB_EPS"
+    ],
+    "badges": [
+     {
+      "id": "ufo:tag:0005w",
+      "shortId": "59_00_pl_void",
+      "title": "59:00",
+      "description": "Safe bet – ak tvoj tip na „Výsledok zápasu“ vychádza v čase 59:00 a výsledok sa počas 60. minúty zmení v neprospech tvojej stávky, stávka sa vráti (vyhodnotí sa kurzom 1.00)."
+     }
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xq-04q",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-00k",
+    "sportradarIds": [
+     "75108030"
+    ],
+    "kind": "PREMATCH",
+    "name": "Slovan Bratislava - Spišská Nová Ves",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko",
+    "seoName": "slovan-bratislava-spisska-nova-ves",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00f2",
+      "name": "Spišská Nová Ves",
+      "type": "AWAY",
+      "icon": "63e0ba44778b5d3e3fe272cf-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00f5",
+      "name": "Slovan Bratislava",
+      "type": "HOME",
+      "icon": "1774621531166-1.png"
+     }
+    ],
+    "startDatetime": 1794754800000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xq-04s",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-00k",
+    "sportradarIds": [
+     "72709908"
+    ],
+    "kind": "PREMATCH",
+    "name": "Banská Bystrica - Žilina",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko",
+    "seoName": "banska-bystrica-zilina",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00f6",
+      "name": "Žilina",
+      "type": "AWAY",
+      "icon": "1774621531240-1.png"
+     },
+     {
+      "id": "ufo:team:0w-004a",
+      "name": "Banská Bystrica",
+      "type": "HOME",
+      "icon": "63e0b8d4778b5d3e3fe27285-1.png"
+     }
+    ],
+    "startDatetime": 1794753000000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ },
+ "ufo:tour:0w-00i": {
+  "tournament": {
+   "id": "ufo:tour:0w-00i",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0c",
+   "name": "1. Nemecko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "nemecko-2",
+   "seoName": "1-nemecko-1",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 6,
+   "order": 1000000,
+   "fixturesCount": 8,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xo-008",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0c",
+    "tournamentId": "ufo:tour:0w-00i",
+    "sportradarIds": [
+     "72484090"
+    ],
+    "kind": "PREMATCH",
+    "name": "Augsburg - München",
+    "sportSeoName": "hokej",
+    "categorySeoName": "nemecko-2",
+    "tournamentSeoName": "1-nemecko-1",
+    "seoName": "augsburg-munchen",
+    "sportOrder": 4,
+    "categoryOrder": 6,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00j7",
+      "name": "München",
+      "type": "AWAY",
+      "icon": "63e0b9dc778b5d3e3fe272bc-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00cz",
+      "name": "Augsburg",
+      "type": "HOME",
+      "icon": "63e0b8ce778b5d3e3fe27284-1.png"
+     }
+    ],
+    "startDatetime": 1794594600000,
+    "sportcastId": 568724,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-007",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0c",
+    "tournamentId": "ufo:tour:0w-00i",
+    "sportradarIds": [
+     "72484092"
+    ],
+    "kind": "PREMATCH",
+    "name": "Ingolstadt - Straubing",
+    "sportSeoName": "hokej",
+    "categorySeoName": "nemecko-2",
+    "tournamentSeoName": "1-nemecko-1",
+    "seoName": "ingolstadt-straubing",
+    "sportOrder": 4,
+    "categoryOrder": 6,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00je",
+      "name": "Straubing",
+      "type": "AWAY",
+      "icon": "63e0ba49778b5d3e3fe272d1-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00da",
+      "name": "Ingolstadt",
+      "type": "HOME",
+      "icon": "63e0b975778b5d3e3fe272a6-1.png"
+     }
+    ],
+    "startDatetime": 1794594600000,
+    "sportcastId": 568726,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-006",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0c",
+    "tournamentId": "ufo:tour:0w-00i",
+    "sportradarIds": [
+     "72484088"
+    ],
+    "kind": "PREMATCH",
+    "name": "Frankfurt - Bremerhaven",
+    "sportSeoName": "hokej",
+    "categorySeoName": "nemecko-2",
+    "tournamentSeoName": "1-nemecko-1",
+    "seoName": "frankfurt-bremerhaven",
+    "sportOrder": 4,
+    "categoryOrder": 6,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00jf",
+      "name": "Bremerhaven",
+      "type": "AWAY",
+      "icon": "63e0b8f1778b5d3e3fe2728b-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00d2",
+      "name": "Frankfurt",
+      "type": "HOME",
+      "icon": "63e0b940778b5d3e3fe2729b-1.png"
+     }
+    ],
+    "startDatetime": 1794594600000,
+    "sportcastId": 568725,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-05l",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0c",
+    "tournamentId": "ufo:tour:0w-00i",
+    "sportradarIds": [
+     "72484084"
+    ],
+    "kind": "PREMATCH",
+    "name": "Wolfsburg - Eisbären",
+    "sportSeoName": "hokej",
+    "categorySeoName": "nemecko-2",
+    "tournamentSeoName": "1-nemecko-1",
+    "seoName": "wolfsburg-eisbaren",
+    "sportOrder": 4,
+    "categoryOrder": 6,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00d3",
+      "name": "Eisbären",
+      "type": "AWAY",
+      "icon": "63e0b91c778b5d3e3fe27295-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00jb",
+      "name": "Wolfsburg",
+      "type": "HOME",
+      "icon": "63e0ba87778b5d3e3fe272dc-1.png"
+     }
+    ],
+    "startDatetime": 1794594600000,
+    "sportcastId": 568729,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-05k",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0c",
+    "tournamentId": "ufo:tour:0w-00i",
+    "sportradarIds": [
+     "72484094"
+    ],
+    "kind": "PREMATCH",
+    "name": "Schwenninger - Köln",
+    "sportSeoName": "hokej",
+    "categorySeoName": "nemecko-2",
+    "tournamentSeoName": "1-nemecko-1",
+    "seoName": "schwenninger-koln",
+    "sportOrder": 4,
+    "categoryOrder": 6,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00cx",
+      "name": "Köln",
+      "type": "AWAY",
+      "icon": "63e0b994778b5d3e3fe272b0-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00d4",
+      "name": "Schwenninger",
+      "type": "HOME",
+      "icon": "63e0ba32778b5d3e3fe272cb-1.png"
+     }
+    ],
+    "startDatetime": 1794594600000,
+    "sportcastId": 568728,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03v",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0c",
+    "tournamentId": "ufo:tour:0w-00i",
+    "sportradarIds": [
+     "72484086"
+    ],
+    "kind": "PREMATCH",
+    "name": "Krefeld - Nürnberg",
+    "sportSeoName": "hokej",
+    "categorySeoName": "nemecko-2",
+    "tournamentSeoName": "1-nemecko-1",
+    "seoName": "krefeld-nurnberg",
+    "sportOrder": 4,
+    "categoryOrder": 6,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00d5",
+      "name": "Nürnberg",
+      "type": "AWAY",
+      "icon": "63e0b9ee778b5d3e3fe272c1-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00d0",
+      "name": "Krefeld",
+      "type": "HOME",
+      "icon": "default_icehockey_home.png"
+     }
+    ],
+    "startDatetime": 1794594600000,
+    "sportcastId": 568727,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xn-010",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0c",
+    "tournamentId": "ufo:tour:0w-00i",
+    "sportradarIds": [
+     "72484082"
+    ],
+    "kind": "PREMATCH",
+    "name": "Iserlohn - Mannheim",
+    "sportSeoName": "hokej",
+    "categorySeoName": "nemecko-2",
+    "tournamentSeoName": "1-nemecko-1",
+    "seoName": "iserlohn-mannheim",
+    "sportOrder": 4,
+    "categoryOrder": 6,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00d1",
+      "name": "Mannheim",
+      "type": "AWAY",
+      "icon": "63e0b8b3778b5d3e3fe27280-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00d8",
+      "name": "Iserlohn",
+      "type": "HOME",
+      "icon": "63e0b97a778b5d3e3fe272a7-1.png"
+     }
+    ],
+    "startDatetime": 1794508200000,
+    "sportcastId": 568723,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ },
+ "ufo:tour:0w-00j": {
+  "tournament": {
+   "id": "ufo:tour:0w-00j",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-08",
+   "name": "NHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "usa-2",
+   "seoName": "nhl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 3,
+   "order": 1,
+   "fixturesCount": 14,
+   "listUnderSport": true,
+   "filters": [
+    "today",
+    "tomorrow",
+    "tomorrow_1",
+    "all"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xo-039",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909452"
+    ],
+    "kind": "PREMATCH",
+    "name": "Chicago Blackhawks - Buffalo Sabres",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "chicago-blackhawks-buffalo-sabres",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-007l",
+      "name": "Buffalo Sabres",
+      "type": "AWAY",
+      "icon": "63cad1c3f80540401242250e-1.png"
+     },
+     {
+      "id": "ufo:team:0w-007o",
+      "name": "Chicago Blackhawks",
+      "type": "HOME",
+      "icon": "63cad1c8f805404012422518-1.png"
+     }
+    ],
+    "startDatetime": 1794532020000,
+    "sportcastId": 602780,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-038",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909440"
+    ],
+    "kind": "PREMATCH",
+    "name": "Boston Bruins - Montreal Canadiens",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "boston-bruins-montreal-canadiens",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-007z",
+      "name": "Montreal Canadiens",
+      "type": "AWAY",
+      "icon": "63cad1cdf805404012422522-1.png"
+     },
+     {
+      "id": "ufo:team:0w-007k",
+      "name": "Boston Bruins",
+      "type": "HOME",
+      "icon": "63cad1c3f80540401242250d-1.png"
+     }
+    ],
+    "startDatetime": 1794528420000,
+    "sportcastId": 602778,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03a",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909450"
+    ],
+    "kind": "PREMATCH",
+    "name": "Columbus Blue Jackets - Tampa Bay Lightning",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "columbus-blue-jackets-tampa-bay-lightning",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-0083",
+      "name": "Tampa Bay Lightning",
+      "type": "AWAY",
+      "icon": "63cad1d5f805404012422532-1.png"
+     },
+     {
+      "id": "ufo:team:0w-007q",
+      "name": "Columbus Blue Jackets",
+      "type": "HOME",
+      "icon": "63cad1c5f805404012422512-1.png"
+     }
+    ],
+    "startDatetime": 1794528420000,
+    "sportcastId": 602773,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03g",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909446"
+    ],
+    "kind": "PREMATCH",
+    "name": "Florida Panthers - Detroit Red Wings",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "florida-panthers-detroit-red-wings-1",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-007s",
+      "name": "Detroit Red Wings",
+      "type": "AWAY",
+      "icon": "63cad1c6f805404012422514-1.png"
+     },
+     {
+      "id": "ufo:team:0w-007w",
+      "name": "Florida Panthers",
+      "type": "HOME",
+      "icon": "63cad1c7f805404012422516-1.png"
+     }
+    ],
+    "startDatetime": 1794530220000,
+    "sportcastId": 602774,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03f",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909454"
+    ],
+    "kind": "PREMATCH",
+    "name": "Dallas Stars - Winnipeg Jets",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "dallas-stars-winnipeg-jets-1",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-007j",
+      "name": "Winnipeg Jets",
+      "type": "AWAY",
+      "icon": "63cad1d8f805404012422538-1.png"
+     },
+     {
+      "id": "ufo:team:0w-007r",
+      "name": "Dallas Stars",
+      "type": "HOME",
+      "icon": "63cad1c5f805404012422513-1.png"
+     }
+    ],
+    "startDatetime": 1794532020000,
+    "sportcastId": 602779,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03h",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909444"
+    ],
+    "kind": "PREMATCH",
+    "name": "Ottawa Senators - Colorado Avalanche",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "ottawa-senators-colorado-avalanche",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-007p",
+      "name": "Colorado Avalanche",
+      "type": "AWAY",
+      "icon": "63cad1c5f805404012422511-1.png"
+     },
+     {
+      "id": "ufo:team:0w-008a",
+      "name": "Ottawa Senators",
+      "type": "HOME",
+      "icon": "63cad1d1f805404012422529-1.png"
+     }
+    ],
+    "startDatetime": 1794528420000,
+    "sportcastId": 602776,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03c",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909448"
+    ],
+    "kind": "PREMATCH",
+    "name": "New Jersey Devils - Washington Capitals",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "new-jersey-devils-washington-capitals",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-0080",
+      "name": "Washington Capitals",
+      "type": "AWAY",
+      "icon": "63cad1d8f805404012422537-1.png"
+     },
+     {
+      "id": "ufo:team:0w-008d",
+      "name": "New Jersey Devils",
+      "type": "HOME",
+      "icon": "63cad1cef805404012422524-1.png"
+     }
+    ],
+    "startDatetime": 1794528420000,
+    "sportcastId": 602777,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03b",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909458"
+    ],
+    "kind": "PREMATCH",
+    "name": "Los Angeles Kings - NY Islanders",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "los-angeles-kings-ny-islanders",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-008c",
+      "name": "NY Islanders",
+      "type": "AWAY",
+      "icon": "63cad1cff805404012422526-1.png"
+     },
+     {
+      "id": "ufo:team:0w-007x",
+      "name": "Los Angeles Kings",
+      "type": "HOME",
+      "icon": "63cad1caf80540401242251c-1.png"
+     }
+    ],
+    "startDatetime": 1794539220000,
+    "sportcastId": 602782,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03e",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909456"
+    ],
+    "kind": "PREMATCH",
+    "name": "Utah Mammoth - St. Louis Blues",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "utah-mammoth-st-louis-blues",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-0084",
+      "name": "St. Louis Blues",
+      "type": "AWAY",
+      "icon": "63cad1d5f805404012422531-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00r0",
+      "name": "Utah Mammoth",
+      "type": "HOME",
+      "icon": "default_icehockey_home.png"
+     }
+    ],
+    "startDatetime": 1794535620000,
+    "sportcastId": 602781,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03d",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909442"
+    ],
+    "kind": "PREMATCH",
+    "name": "Toronto Maple Leafs - Minnesota Wild",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "toronto-maple-leafs-minnesota-wild",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-007y",
+      "name": "Minnesota Wild",
+      "type": "AWAY",
+      "icon": "63cad1ccf805404012422520-1.png"
+     },
+     {
+      "id": "ufo:team:0w-0082",
+      "name": "Toronto Maple Leafs",
+      "type": "HOME",
+      "icon": "63cad1d6f805404012422533-1.png"
+     }
+    ],
+    "startDatetime": 1794528420000,
+    "sportcastId": 602775,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "ANALYSIS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xp-04u",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909462"
+    ],
+    "kind": "PREMATCH",
+    "name": "Vancouver Canucks - NY Rangers",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "vancouver-canucks-ny-rangers",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-008b",
+      "name": "NY Rangers",
+      "type": "AWAY",
+      "icon": "63cad1d0f805404012422527-1.png"
+     },
+     {
+      "id": "ufo:team:0w-0081",
+      "name": "Vancouver Canucks",
+      "type": "HOME",
+      "icon": "63cad1d7f805404012422535-1.png"
+     }
+    ],
+    "startDatetime": 1794622020000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-05"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xp-04v",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909464"
+    ],
+    "kind": "PREMATCH",
+    "name": "Vegas Golden Knights - Nashville Predators",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "vegas-golden-knights-nashville-predators",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-008e",
+      "name": "Nashville Predators",
+      "type": "AWAY",
+      "icon": "63cad1cff805404012422525-1.png"
+     },
+     {
+      "id": "ufo:team:0w-006a",
+      "name": "Vegas Golden Knights",
+      "type": "HOME",
+      "icon": "63cad1cbf80540401242251d-1.png"
+     }
+    ],
+    "startDatetime": 1794625620000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-05"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xn-022",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-00j",
+    "sportradarIds": [
+     "72909460"
+    ],
+    "kind": "PREMATCH",
+    "name": "Seattle Kraken - Carolina Hurricanes",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "nhl",
+    "seoName": "seattle-kraken-carolina-hurricanes",
+    "note": "Global Series (Helsinki)",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-007n",
+      "name": "Carolina Hurricanes",
+      "type": "AWAY",
+      "icon": "63cad1c4f805404012422510-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00nh",
+      "name": "Seattle Kraken",
+      "type": "HOME",
+      "icon": "63cad1d4f80540401242252f-1.png"
+     }
+    ],
+    "startDatetime": 1794503220000,
+    "sportcastId": 602772,
+    "totalMarketCount": 1,
+    "features": [
+     "BETBUILDER",
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ },
+ "ufo:tour:0w-005": {
+  "tournament": {
+   "id": "ufo:tour:0w-005",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0b",
+   "name": "1. Fínsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "finland",
+   "seoName": "1-finsko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 5,
+   "order": 1000000,
+   "fixturesCount": 8,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xo-00x",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0b",
+    "tournamentId": "ufo:tour:0w-005",
+    "sportradarIds": [
+     "72116496"
+    ],
+    "kind": "PREMATCH",
+    "name": "KalPa - Kiekko Espoo",
+    "sportSeoName": "hokej",
+    "categorySeoName": "finland",
+    "tournamentSeoName": "1-finsko",
+    "seoName": "kalpa-kiekko-espoo",
+    "sportOrder": 4,
+    "categoryOrder": 5,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00jt",
+      "name": "Kiekko Espoo",
+      "type": "AWAY",
+      "icon": "default_icehockey_away.png"
+     },
+     {
+      "id": "ufo:team:0w-00ju",
+      "name": "KalPa",
+      "type": "HOME",
+      "icon": "63e0b98a778b5d3e3fe272ab-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-00z",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0b",
+    "tournamentId": "ufo:tour:0w-005",
+    "sportradarIds": [
+     "72116502"
+    ],
+    "kind": "PREMATCH",
+    "name": "SaiPa - Ilves",
+    "sportSeoName": "hokej",
+    "categorySeoName": "finland",
+    "tournamentSeoName": "1-finsko",
+    "seoName": "saipa-ilves",
+    "sportOrder": 4,
+    "categoryOrder": 5,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00cr",
+      "name": "Ilves",
+      "type": "AWAY",
+      "icon": "63e0b972778b5d3e3fe272a5-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00cv",
+      "name": "SaiPa",
+      "type": "HOME",
+      "icon": "63e0ba21778b5d3e3fe272c9-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-00y",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0b",
+    "tournamentId": "ufo:tour:0w-005",
+    "sportradarIds": [
+     "72116494"
+    ],
+    "kind": "PREMATCH",
+    "name": "Hameenlinna - Jukurit",
+    "sportSeoName": "hokej",
+    "categorySeoName": "finland",
+    "tournamentSeoName": "1-finsko",
+    "seoName": "hameenlinna-jukurit",
+    "sportOrder": 4,
+    "categoryOrder": 5,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00ba",
+      "name": "Jukurit",
+      "type": "AWAY",
+      "icon": "63e0b981778b5d3e3fe272a9-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00co",
+      "name": "Hameenlinna",
+      "type": "HOME",
+      "icon": "63e0b95b778b5d3e3fe272a1-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-011",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0b",
+    "tournamentId": "ufo:tour:0w-005",
+    "sportradarIds": [
+     "72116506"
+    ],
+    "kind": "PREMATCH",
+    "name": "Tappara - IFK Helsinki",
+    "sportSeoName": "hokej",
+    "categorySeoName": "finland",
+    "tournamentSeoName": "1-finsko",
+    "seoName": "tappara-ifk-helsinki",
+    "sportOrder": 4,
+    "categoryOrder": 5,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00cp",
+      "name": "IFK Helsinki",
+      "type": "AWAY",
+      "icon": "63e0b963778b5d3e3fe272a3-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00cl",
+      "name": "Tappara",
+      "type": "HOME",
+      "icon": "63e0ba52778b5d3e3fe272d4-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-010",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0b",
+    "tournamentId": "ufo:tour:0w-005",
+    "sportradarIds": [
+     "72116500"
+    ],
+    "kind": "PREMATCH",
+    "name": "Pelicans - Assat",
+    "sportSeoName": "hokej",
+    "categorySeoName": "finland",
+    "tournamentSeoName": "1-finsko",
+    "seoName": "pelicans-assat",
+    "sportOrder": 4,
+    "categoryOrder": 5,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00cw",
+      "name": "Assat",
+      "type": "AWAY",
+      "icon": "63e0b8c4778b5d3e3fe27283-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00cu",
+      "name": "Pelicans",
+      "type": "HOME",
+      "icon": "63e0b99f778b5d3e3fe272b4-1.png"
+     }
+    ],
+    "startDatetime": 1794591000000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-013",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0b",
+    "tournamentId": "ufo:tour:0w-005",
+    "sportradarIds": [
+     "72116498"
+    ],
+    "kind": "PREMATCH",
+    "name": "KooKoo - JYP",
+    "sportSeoName": "hokej",
+    "categorySeoName": "finland",
+    "tournamentSeoName": "1-finsko",
+    "seoName": "kookoo-jyp",
+    "sportOrder": 4,
+    "categoryOrder": 5,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00cs",
+      "name": "JYP",
+      "type": "AWAY",
+      "icon": "63e0b985778b5d3e3fe272aa-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00b8",
+      "name": "KooKoo",
+      "type": "HOME",
+      "icon": "63e0b997778b5d3e3fe272b1-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-012",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0b",
+    "tournamentId": "ufo:tour:0w-005",
+    "sportradarIds": [
+     "72116504"
+    ],
+    "kind": "PREMATCH",
+    "name": "TPS Turku - Jokerit",
+    "sportSeoName": "hokej",
+    "categorySeoName": "finland",
+    "tournamentSeoName": "1-finsko",
+    "seoName": "tps-turku-jokerit",
+    "sportOrder": 4,
+    "categoryOrder": 5,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00cq",
+      "name": "Jokerit",
+      "type": "AWAY",
+      "icon": "63d913594a5f295eb66840bd-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00cn",
+      "name": "TPS Turku",
+      "type": "HOME",
+      "icon": "63e0ba5e778b5d3e3fe272d6-1.png"
+     }
+    ],
+    "startDatetime": 1794587400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ },
+ "ufo:tour:0w-01n": {
+  "tournament": {
+   "id": "ufo:tour:0w-01n",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-08",
+   "name": "AHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "usa-2",
+   "seoName": "ahl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 3,
+   "order": 1000000,
+   "fixturesCount": 2,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xo-03o",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-01n",
+    "sportradarIds": [
+     "72733752"
+    ],
+    "kind": "PREMATCH",
+    "name": "Henderson - Calgary Wranglers",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "ahl",
+    "seoName": "henderson-calgary-wranglers",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00pg",
+      "name": "Calgary Wranglers",
+      "type": "AWAY",
+      "icon": "default_icehockey_away.png"
+     },
+     {
+      "id": "ufo:team:0w-00mw",
+      "name": "Henderson",
+      "type": "HOME",
+      "icon": "default_icehockey_home.png"
+     }
+    ],
+    "startDatetime": 1794538800000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-03p",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-01n",
+    "sportradarIds": [
+     "72733754"
+    ],
+    "kind": "PREMATCH",
+    "name": "Coachella Valley - San Jose Barracuda",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "ahl",
+    "seoName": "coachella-valley-san-jose-barracuda",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00hr",
+      "name": "San Jose Barracuda",
+      "type": "AWAY",
+      "icon": "default_icehockey_away.png"
+     },
+     {
+      "id": "ufo:team:0w-00pf",
+      "name": "Coachella Valley",
+      "type": "HOME",
+      "icon": "default_icehockey_home.png"
+     }
+    ],
+    "startDatetime": 1794538800000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ },
+ "ufo:tour:0w-02e": {
+  "tournament": {
+   "id": "ufo:tour:0w-02e",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0k",
+   "name": "1. Slovensko - juniori",
+   "sportSeoName": "hokej",
+   "categorySeoName": "slovakia-2",
+   "seoName": "1-slovensko-juniori",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 2,
+   "order": 1000000,
+   "fixturesCount": 2,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xn-08z",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-02e",
+    "sportradarIds": [
+     "74700924"
+    ],
+    "kind": "PREMATCH",
+    "name": "HK Vlci Zilina U20 - Slovan Bratislava U20",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko-juniori",
+    "seoName": "hk-vlci-zilina-u20-slovan-bratislava-u20",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00sz",
+      "name": "Slovan Bratislava U20",
+      "type": "AWAY",
+      "icon": "default_icehockey_away.png"
+     },
+     {
+      "id": "ufo:team:0w-00sv",
+      "name": "HK Vlci Zilina U20",
+      "type": "HOME",
+      "icon": "default_icehockey_home.png"
+     }
+    ],
+    "startDatetime": 1794495600000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xn-097",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0k",
+    "tournamentId": "ufo:tour:0w-02e",
+    "sportradarIds": [
+     "74700928"
+    ],
+    "kind": "PREMATCH",
+    "name": "HK Spisska Nova Ves U20 - Hc 05 Banska Bystrica U20",
+    "sportSeoName": "hokej",
+    "categorySeoName": "slovakia-2",
+    "tournamentSeoName": "1-slovensko-juniori",
+    "seoName": "hk-spisska-nova-ves-u20-hc-05-banska-bystrica-u20",
+    "sportOrder": 4,
+    "categoryOrder": 2,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00tb",
+      "name": "Hc 05 Banska Bystrica U20",
+      "type": "AWAY",
+      "icon": "default_icehockey_away.png"
+     },
+     {
+      "id": "ufo:team:0w-00sx",
+      "name": "HK Spisska Nova Ves U20",
+      "type": "HOME",
+      "icon": "default_icehockey_home.png"
+     }
+    ],
+    "startDatetime": 1794499200000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ },
+ "ufo:tour:0w-01f": {
+  "tournament": {
+   "id": "ufo:tour:0w-01f",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0f",
+   "name": "MS-ženy",
+   "sportSeoName": "hokej",
+   "categorySeoName": "medzinarodne-9",
+   "seoName": "ms-zeny-8",
+   "description": "2026 Dánsko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 9,
+   "order": 2,
+   "fixturesCount": 6,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xo-0rm",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0f",
+    "tournamentId": "ufo:tour:0w-01f",
+    "sportradarIds": [
+     "76710878"
+    ],
+    "kind": "PREMATCH",
+    "name": "Japonsko - Rakúsko",
+    "sportSeoName": "hokej",
+    "categorySeoName": "medzinarodne-9",
+    "tournamentSeoName": "ms-zeny-8",
+    "seoName": "japonsko-rakusko",
+    "note": "o udržanie",
+    "sportOrder": 4,
+    "categoryOrder": 9,
+    "tournamentOrder": 2,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00pv",
+      "name": "Rakúsko",
+      "type": "AWAY",
+      "icon": "63e0ba0c778b5d3e3fe272c5-1.png"
+     },
+     {
+      "id": "ufo:team:0w-003c",
+      "name": "Japonsko",
+      "type": "HOME",
+      "icon": "64197405ec8630175cb84136-1.png"
+     }
+    ],
+    "startDatetime": 1794564000000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-0ri",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0f",
+    "tournamentId": "ufo:tour:0w-01f",
+    "sportradarIds": [
+     "76710838"
+    ],
+    "kind": "PREMATCH",
+    "name": "USA - Dánsko",
+    "sportSeoName": "hokej",
+    "categorySeoName": "medzinarodne-9",
+    "tournamentSeoName": "ms-zeny-8",
+    "seoName": "usa-dansko",
+    "note": "štvrťfinále",
+    "sportOrder": 4,
+    "categoryOrder": 9,
+    "tournamentOrder": 2,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00pw",
+      "name": "Dánsko",
+      "type": "AWAY",
+      "icon": "63e0b90d778b5d3e3fe2728f-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00kg",
+      "name": "USA",
+      "type": "HOME",
+      "icon": "63e0ba6e778b5d3e3fe272d7-1.png"
+     }
+    ],
+    "startDatetime": 1794592800000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-0rk",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0f",
+    "tournamentId": "ufo:tour:0w-01f",
+    "sportradarIds": [
+     "76710840"
+    ],
+    "kind": "PREMATCH",
+    "name": "Švédsko - Švajčiarsko",
+    "sportSeoName": "hokej",
+    "categorySeoName": "medzinarodne-9",
+    "tournamentSeoName": "ms-zeny-8",
+    "seoName": "svedsko-svajciarsko",
+    "note": "štvrťfinále",
+    "sportOrder": 4,
+    "categoryOrder": 9,
+    "tournamentOrder": 2,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00kf",
+      "name": "Švajčiarsko",
+      "type": "AWAY",
+      "icon": "63e0ba51778b5d3e3fe272d3-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00ke",
+      "name": "Švédsko",
+      "type": "HOME",
+      "icon": "63e0ba50778b5d3e3fe272d2-1.png"
+     }
+    ],
+    "startDatetime": 1794592800000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-0rh",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0f",
+    "tournamentId": "ufo:tour:0w-01f",
+    "sportradarIds": [
+     "76710836"
+    ],
+    "kind": "PREMATCH",
+    "name": "Nemecko - Finsko",
+    "sportSeoName": "hokej",
+    "categorySeoName": "medzinarodne-9",
+    "tournamentSeoName": "ms-zeny-8",
+    "seoName": "nemecko-finsko",
+    "note": "štvrťfinále",
+    "sportOrder": 4,
+    "categoryOrder": 9,
+    "tournamentOrder": 2,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00ki",
+      "name": "Finsko",
+      "type": "AWAY",
+      "icon": "63e0b939778b5d3e3fe27299-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00kh",
+      "name": "Nemecko",
+      "type": "HOME",
+      "icon": "63e0b9e3778b5d3e3fe272bd-1.png"
+     }
+    ],
+    "startDatetime": 1794578400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-0rg",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-0f",
+    "tournamentId": "ufo:tour:0w-01f",
+    "sportradarIds": [
+     "76710834"
+    ],
+    "kind": "PREMATCH",
+    "name": "Kanada - Česko",
+    "sportSeoName": "hokej",
+    "categorySeoName": "medzinarodne-9",
+    "tournamentSeoName": "ms-zeny-8",
+    "seoName": "kanada-cesko",
+    "note": "štvrťfinále",
+    "sportOrder": 4,
+    "categoryOrder": 9,
+    "tournamentOrder": 2,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-00mi",
+      "name": "Česko",
+      "type": "AWAY",
+      "icon": "1768923373821-1.png"
+     },
+     {
+      "id": "ufo:team:0w-00kc",
+      "name": "Kanada",
+      "type": "HOME",
+      "icon": "63e0b98a778b5d3e3fe272ac-1.png"
+     }
+    ],
+    "startDatetime": 1794578400000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION",
+     "BB_EPS"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t",
+     "ufo:mtyp:0w-57"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ },
+ "ufo:tour:0w-014": {
+  "tournament": {
+   "id": "ufo:tour:0w-014",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-08",
+   "name": "NCAA",
+   "sportSeoName": "hokej",
+   "categorySeoName": "usa-2",
+   "seoName": "ncaa",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 3,
+   "order": 1000000,
+   "fixturesCount": 2,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  "fixtures": [
+   {
+    "id": "ufo:mtch:1xo-0fb",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-014",
+    "sportradarIds": [
+     "74780570"
+    ],
+    "kind": "PREMATCH",
+    "name": "Air Force Falcons - Bentley Falcons",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "ncaa",
+    "seoName": "air-force-falcons-bentley-falcons",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-006m",
+      "name": "Bentley Falcons",
+      "type": "AWAY",
+      "icon": "default_icehockey_away.png"
+     },
+     {
+      "id": "ufo:team:0w-0061",
+      "name": "Air Force Falcons",
+      "type": "HOME",
+      "icon": "default_icehockey_home.png"
+     }
+    ],
+    "startDatetime": 1794535500000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   },
+   {
+    "id": "ufo:mtch:1xo-0fd",
+    "sportId": "ufo:sprt:0w",
+    "categoryId": "ufo:ctgr:0w-08",
+    "tournamentId": "ufo:tour:0w-014",
+    "sportradarIds": [
+     "74832500"
+    ],
+    "kind": "PREMATCH",
+    "name": "Notre Dame Fighting Iris - Michigan State Spartans",
+    "sportSeoName": "hokej",
+    "categorySeoName": "usa-2",
+    "tournamentSeoName": "ncaa",
+    "seoName": "notre-dame-fighting-iris-michigan-state-spartans",
+    "sportOrder": 4,
+    "categoryOrder": 3,
+    "tournamentOrder": 1000000,
+    "order": 1000000,
+    "participants": [
+     {
+      "id": "ufo:team:0w-0073",
+      "name": "Michigan State Spartans",
+      "type": "AWAY",
+      "icon": "default_icehockey_away.png"
+     },
+     {
+      "id": "ufo:team:0w-003y",
+      "name": "Notre Dame Fighting Iris",
+      "type": "HOME",
+      "icon": "default_icehockey_home.png"
+     }
+    ],
+    "startDatetime": 1794528000000,
+    "totalMarketCount": 1,
+    "features": [
+     "STATISTICS",
+     "LIVE_TRANSITION"
+    ],
+    "marketTypeIds": [
+     "ufo:mtyp:0w-00",
+     "ufo:mtyp:0w-01",
+     "ufo:mtyp:0w-02",
+     "ufo:mtyp:0w-04",
+     "ufo:mtyp:0w-05",
+     "ufo:mtyp:0w-0b",
+     "ufo:mtyp:0w-0d",
+     "ufo:mtyp:0w-0f",
+     "ufo:mtyp:0w-0j",
+     "ufo:mtyp:0w-0l",
+     "ufo:mtyp:0w-0t"
+    ],
+    "hasMarkets": true,
+    "status": "ACTIVE"
+   }
+  ]
+ }
+}

@@ -1,0 +1,1170 @@
+{
+ "sport": {
+  "id": "ufo:sprt:0w",
+  "name": "Hokej",
+  "seoName": "hokej",
+  "icon": "ufo-sprt-0w.png",
+  "type": "ice-hockey",
+  "order": 4,
+  "fixturesCount": 173,
+  "filters": [
+   "3h",
+   "all",
+   "today",
+   "1h",
+   "tomorrow_1",
+   "tomorrow_2",
+   "tomorrow",
+   "live"
+  ],
+  "features": [
+   "MATCHES",
+   "OUTRIGHTS"
+  ]
+ },
+ "categories": [
+  {
+   "id": "ufo:ctgr:35-00",
+   "sportId": "ufo:sprt:0w",
+   "name": "eHokej",
+   "sportSeoName": "hokej",
+   "seoName": "ehokej",
+   "sportOrder": 4,
+   "order": 2000000,
+   "icon": "1772102536489-1.png",
+   "fixturesCount": 1,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "1h",
+    "live"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0a",
+   "sportId": "ufo:sprt:0w",
+   "name": "Švédsko",
+   "sportSeoName": "hokej",
+   "seoName": "sweden",
+   "sportOrder": 4,
+   "order": 7,
+   "icon": "645c9ec97e6087328a9b0c1c-1.png",
+   "fixturesCount": 16,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0c",
+   "sportId": "ufo:sprt:0w",
+   "name": "Nemecko",
+   "sportSeoName": "hokej",
+   "seoName": "nemecko-2",
+   "sportOrder": 4,
+   "order": 6,
+   "icon": "645c9e837e6087328a9b0bc4-1.png",
+   "fixturesCount": 8,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0b",
+   "sportId": "ufo:sprt:0w",
+   "name": "Fínsko",
+   "sportSeoName": "hokej",
+   "seoName": "finland",
+   "sportOrder": 4,
+   "order": 5,
+   "icon": "645c9e7f7e6087328a9b0bc0-1.png",
+   "fixturesCount": 10,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0i",
+   "sportId": "ufo:sprt:0w",
+   "name": "Kazachstan",
+   "sportSeoName": "hokej",
+   "seoName": "kazachstan",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9e997e6087328a9b0be2-1.png",
+   "fixturesCount": 2,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "1h",
+    "live"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0h",
+   "sportId": "ufo:sprt:0w",
+   "name": "Rakúsko",
+   "sportSeoName": "hokej",
+   "seoName": "rakusko-1",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9e5d7e6087328a9b0b9c-1.png",
+   "fixturesCount": 7,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0k",
+   "sportId": "ufo:sprt:0w",
+   "name": "Slovensko",
+   "sportSeoName": "hokej",
+   "seoName": "slovakia-2",
+   "sportOrder": 4,
+   "order": 2,
+   "icon": "645c9ec57e6087328a9b0c17-1.png",
+   "fixturesCount": 11,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow_1",
+    "tomorrow_2",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0e",
+   "sportId": "ufo:sprt:0w",
+   "name": "Švajčiarsko",
+   "sportSeoName": "hokej",
+   "seoName": "svajciarsko",
+   "sportOrder": 4,
+   "order": 8,
+   "icon": "645c9ec97e6087328a9b0c1d-1.png",
+   "fixturesCount": 14,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow_1",
+    "tomorrow_2",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0d",
+   "sportId": "ufo:sprt:0w",
+   "name": "Česko",
+   "sportSeoName": "hokej",
+   "seoName": "cesko-2",
+   "sportOrder": 4,
+   "order": 4,
+   "icon": "645c9e6c7e6087328a9b0bae-1.png",
+   "fixturesCount": 21,
+   "filters": [
+    "all",
+    "tomorrow_1",
+    "tomorrow_2",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0g",
+   "sportId": "ufo:sprt:0w",
+   "name": "Dánsko",
+   "sportSeoName": "hokej",
+   "seoName": "dansko-4",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9e6e7e6087328a9b0bb1-1.png",
+   "fixturesCount": 4,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0f",
+   "sportId": "ufo:sprt:0w",
+   "name": "Medzinárodné",
+   "sportSeoName": "hokej",
+   "seoName": "medzinarodne-9",
+   "sportOrder": 4,
+   "order": 9,
+   "icon": "645c9e8c7e6087328a9b0bd2-1.png",
+   "fixturesCount": 12,
+   "filters": [
+    "all",
+    "3h",
+    "today",
+    "1h",
+    "tomorrow",
+    "live"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-0s",
+   "sportId": "ufo:sprt:0w",
+   "name": "Maďarsko",
+   "sportSeoName": "hokej",
+   "seoName": "madarsko-2",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9e887e6087328a9b0bcc-1.png",
+   "fixturesCount": 3,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-01",
+   "sportId": "ufo:sprt:0w",
+   "name": "Poľsko",
+   "sportSeoName": "hokej",
+   "seoName": "polsko-1",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9eb77e6087328a9b0c07-1.png",
+   "fixturesCount": 3,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-00",
+   "sportId": "ufo:sprt:0w",
+   "name": "Rusko",
+   "sportSeoName": "hokej",
+   "seoName": "russia-1",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9e8c7e6087328a9b0bd2-1.png",
+   "fixturesCount": 29,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "1h",
+    "tomorrow_1",
+    "tomorrow_2",
+    "tomorrow",
+    "live"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-03",
+   "sportId": "ufo:sprt:0w",
+   "name": "Kanada",
+   "sportSeoName": "hokej",
+   "seoName": "kanada-1",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9e987e6087328a9b0be0-1.png",
+   "fixturesCount": 8,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-09",
+   "sportId": "ufo:sprt:0w",
+   "name": "Nórsko",
+   "sportSeoName": "hokej",
+   "seoName": "norsko-2",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9eaf7e6087328a9b0bfd-1.png",
+   "fixturesCount": 5,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-08",
+   "sportId": "ufo:sprt:0w",
+   "name": "USA",
+   "sportSeoName": "hokej",
+   "seoName": "usa-2",
+   "sportOrder": 4,
+   "order": 3,
+   "icon": "645c9ed57e6087328a9b0c2a-1.png",
+   "fixturesCount": 18,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow_1",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:ctgr:0w-06",
+   "sportId": "ufo:sprt:0w",
+   "name": "Lotyšsko",
+   "sportSeoName": "hokej",
+   "seoName": "lotyssko-1",
+   "sportOrder": 4,
+   "order": 1000000,
+   "icon": "645c9e9f7e6087328a9b0bea-1.png",
+   "fixturesCount": 1,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  }
+ ],
+ "tournaments": [
+  {
+   "id": "ufo:tour:0w-01n",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-08",
+   "name": "AHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "usa-2",
+   "seoName": "ahl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 3,
+   "order": 1000000,
+   "fixturesCount": 2,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-01l",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0d",
+   "name": "2. Česko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "cesko-2",
+   "seoName": "2-cesko-1",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 4,
+   "order": 1000000,
+   "fixturesCount": 7,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "tomorrow_1",
+    "tomorrow_2"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-01f",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0f",
+   "name": "MS-ženy",
+   "sportSeoName": "hokej",
+   "categorySeoName": "medzinarodne-9",
+   "seoName": "ms-zeny-8",
+   "description": "2026 Dánsko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 9,
+   "order": 2,
+   "fixturesCount": 6,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-01d",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0a",
+   "name": "2. Švédsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "sweden",
+   "seoName": "2-svedsko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 7,
+   "order": 1000000,
+   "fixturesCount": 7,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00n",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-01",
+   "name": "1. Poľsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "polsko-1",
+   "seoName": "1-polsko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 3,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00l",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0d",
+   "name": "1. Česko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "cesko-2",
+   "seoName": "1-cesko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 4,
+   "order": 1000000,
+   "fixturesCount": 14,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "tomorrow_2",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00k",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0k",
+   "name": "1. Slovensko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "slovakia-2",
+   "seoName": "1-slovensko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 2,
+   "order": 1,
+   "fixturesCount": 9,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "tomorrow_1",
+    "tomorrow_2",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00j",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-08",
+   "name": "NHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "usa-2",
+   "seoName": "nhl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 3,
+   "order": 1,
+   "fixturesCount": 14,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow_1",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00i",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0c",
+   "name": "1. Nemecko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "nemecko-2",
+   "seoName": "1-nemecko-1",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 6,
+   "order": 1000000,
+   "fixturesCount": 8,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00g",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-06",
+   "name": "1. Lotyšsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "lotyssko-1",
+   "seoName": "1-lotyssko-1",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00f",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0f",
+   "name": "Ázijská liga",
+   "sportSeoName": "hokej",
+   "categorySeoName": "medzinarodne-9",
+   "seoName": "azijska-liga",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 9,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "1h",
+    "live"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00e",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0a",
+   "name": "1. Švédsko - ženy",
+   "sportSeoName": "hokej",
+   "categorySeoName": "sweden",
+   "seoName": "1-svedsko-zeny-3",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 7,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "filters": [
+    "all"
+   ],
+   "features": [
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00b",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-03",
+   "name": "OHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "kanada-1",
+   "seoName": "ohl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 5,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00w",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-00",
+   "name": "KHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "russia-1",
+   "seoName": "khl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1,
+   "fixturesCount": 18,
+   "listUnderSport": false,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "tomorrow_1",
+    "tomorrow_2",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00u",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0a",
+   "name": "1. Švédsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "sweden",
+   "seoName": "1-svedsko-3",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 7,
+   "order": 1000000,
+   "fixturesCount": 8,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00t",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-09",
+   "name": "1. Nórsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "norsko-2",
+   "seoName": "1-norsko-2",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 5,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00s",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0b",
+   "name": "2. Fínsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "finland",
+   "seoName": "2-finsko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 5,
+   "order": 1000000,
+   "fixturesCount": 2,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00r",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0g",
+   "name": "1. Dánsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "dansko-4",
+   "seoName": "1-dansko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 4,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES",
+    "OUTRIGHTS"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-00q",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0h",
+   "name": "1. Rakúsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "rakusko-1",
+   "seoName": "1-rakusko-1",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 7,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-019",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0f",
+   "name": "Priateľské zápasy - ženy",
+   "sportSeoName": "hokej",
+   "categorySeoName": "medzinarodne-9",
+   "seoName": "priatelske-zapasy-zeny",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 9,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-014",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-08",
+   "name": "NCAA",
+   "sportSeoName": "hokej",
+   "categorySeoName": "usa-2",
+   "seoName": "ncaa",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 3,
+   "order": 1000000,
+   "fixturesCount": 2,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-013",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-03",
+   "name": "QMJHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "kanada-1",
+   "seoName": "qmjhl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 3,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-012",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0i",
+   "name": "1. Kazachstan",
+   "sportSeoName": "hokej",
+   "categorySeoName": "kazachstan",
+   "seoName": "1-kazachstan",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "filters": [
+    "3h",
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-008",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0s",
+   "name": "Erste Liga",
+   "sportSeoName": "hokej",
+   "categorySeoName": "madarsko-2",
+   "seoName": "1-madarsko-3",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 3,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-007",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0f",
+   "name": "Alpská liga",
+   "sportSeoName": "hokej",
+   "categorySeoName": "medzinarodne-9",
+   "seoName": "alpska-liga",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 9,
+   "order": 1000000,
+   "fixturesCount": 4,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-005",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0b",
+   "name": "1. Fínsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "finland",
+   "seoName": "1-finsko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 5,
+   "order": 1000000,
+   "fixturesCount": 8,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-003",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0e",
+   "name": "1. Švajčiarsko",
+   "sportSeoName": "hokej",
+   "categorySeoName": "svajciarsko",
+   "seoName": "1-svajciarsko",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 8,
+   "order": 1000000,
+   "fixturesCount": 14,
+   "listUnderSport": true,
+   "filters": [
+    "all",
+    "today",
+    "tomorrow_1",
+    "tomorrow_2",
+    "tomorrow"
+   ],
+   "features": [
+    "OUTRIGHTS",
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-002",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-00",
+   "name": "MHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "russia-1",
+   "seoName": "mhl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 4,
+   "fixturesCount": 6,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "3h",
+    "today",
+    "1h",
+    "tomorrow",
+    "live"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-001",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-00",
+   "name": "VHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "russia-1",
+   "seoName": "vhl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 3,
+   "fixturesCount": 3,
+   "listUnderSport": false,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "1h"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-02p",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0i",
+   "name": "Kazachstan U20",
+   "sportSeoName": "hokej",
+   "categorySeoName": "kazachstan",
+   "seoName": "kazachstan-u20",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 1000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "1h",
+    "live"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-02e",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-0k",
+   "name": "1. Slovensko - juniori",
+   "sportSeoName": "hokej",
+   "categorySeoName": "slovakia-2",
+   "seoName": "1-slovensko-juniori",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 2,
+   "order": 1000000,
+   "fixturesCount": 2,
+   "listUnderSport": false,
+   "filters": [
+    "all",
+    "today"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:0w-02u",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:0w-00",
+   "name": "RHL",
+   "sportSeoName": "hokej",
+   "categorySeoName": "russia-1",
+   "seoName": "nmhl",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 1000000,
+   "order": 5,
+   "fixturesCount": 2,
+   "listUnderSport": false,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "1h",
+    "live"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  },
+  {
+   "id": "ufo:tour:35-001",
+   "sportId": "ufo:sprt:0w",
+   "categoryId": "ufo:ctgr:35-00",
+   "name": "ESports Battle - Western Conference (3x4 min.)",
+   "sportSeoName": "hokej",
+   "categorySeoName": "ehokej",
+   "seoName": "esports-battle-western-conference-3x4-min",
+   "icon": "default.png",
+   "sportOrder": 4,
+   "categoryOrder": 2000000,
+   "order": 2000000,
+   "fixturesCount": 1,
+   "listUnderSport": false,
+   "filters": [
+    "3h",
+    "all",
+    "today",
+    "1h",
+    "live"
+   ],
+   "features": [
+    "MATCHES"
+   ]
+  }
+ ]
+}
