@@ -94,7 +94,7 @@ class ArbSearch:
                 sports = frozenset(config.LIVE_SPORTS) if live and config.LIVE_SPORTS else None
                 exports, families = [], set()
                 for bk in books:
-                    events, _report = bridge.export(self.hub.store, bk, live, now, sports)
+                    events, _report = bridge.export(self.hub.lane(bk).store, bk, live, now, sports)
                     counts["events"][f"{bk}/{'live' if live else 'prematch'}"] = len(events)
                     if events:
                         exports.append(events)
@@ -140,7 +140,7 @@ class ArbSearch:
             q = next((q for q in quotes if q.bookmaker == leg.bookmaker and q.price == leg.price), None)
             src, mid, sid = (q.trace.split("|", 2) if q is not None and q.trace else (None, None, None))
             fid = q.ref if q is not None else None
-            tr = self.hub.tracker.get((leg.bookmaker, src, fid)) if src else None
+            tr = self.hub.track((leg.bookmaker, src, fid)) if src else None
             m = next((x for x in tr.fx.markets if x.id == mid), None) if tr else None
             s = next((x for x in m.selections if x.id == sid), None) if m else None
             legs.append({"outcome": leg.outcome, "bookmaker": leg.bookmaker, "family": book_family(leg.bookmaker),
@@ -166,13 +166,13 @@ class ArbSearch:
 
     def _why(self, opp: dict, now: float) -> str:
         """Prečo predtým platná príležitosť zmizla – podľa aktuálneho stavu nôh v store a trackeri."""
-        views = {(v.bookmaker, v.source): v for v in self.hub.store.sources(None, now)}
+        views = {(v.bookmaker, v.source): v for v in self.hub.sources(now)}
         for leg in opp["legs"]:
             who = f"{leg['bookmaker']}"
             v = views.get((leg["bookmaker"], leg["source"]))
             if v is None or not v.usable:
                 return f"{who}: zdroj nepoužiteľný ({'; '.join(v.reasons) if v else 'neznámy'})"
-            tr = self.hub.tracker.get((leg["bookmaker"], leg["source"], leg["fixture"]))
+            tr = self.hub.track((leg["bookmaker"], leg["source"], leg["fixture"]))
             if tr is None or tr.removed_at is not None:
                 return f"{who}: zápas zmizol z ponuky"
             fx = tr.fx

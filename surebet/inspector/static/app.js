@@ -19,10 +19,11 @@ const S = {
   route: { view: "", bk: null, src: null, fid: null },
   tree: null, treeVer: null, treeBk: null,
   nav: { q: "", mode: "all", removed: true, open: new Set(), limits: {}, init: false },
-  feed: [], feedBk: null, feedEpoch: null, lastQ: 0, feedCap: FEED_MAX, unseen: 0, paused: false, oldestDone: false,
+  feed: [], feedBk: null, feedEpoch: null, lastQ: 0, feedCap: FEED_MAX, unseen: 0, paused: false, oldestDone: false, floor: 1, behind: false,
+  feeds: {},                          // uložený kanál a filtre ostatných stávkoviek (prepnutie karty ich nemaže)
   ff: { sport: "", mode: "all", group: "", onlyEv: false },
   es: null,
-  ev: null, evKey: null, evMissing: false, prices: new Map(),
+  ev: null, evKey: null, evMissing: false, prices: new Map(), evOld: [], evOldDone: false,
   mk: { q: "", f: "all", closed: new Set() }, lower: "hist", raw: null,
   right: "detail", diag: null,
   arb: null, af: { state: "active", mode: "all", min: "", sort: "profit" },
@@ -174,7 +175,7 @@ function onRoute() {
     buildWorkspace(r.bk);
   }
   if (prev.fid !== r.fid || prev.src !== r.src || prev.bk !== r.bk) {
-    S.ev = null; S.raw = null; S.evMissing = false; S.mk.closed = new Set();
+    S.ev = null; S.raw = null; S.evMissing = false; S.mk.closed = new Set(); S.evOld = []; S.evOldDone = false;
     if (S.right !== "detail") { S.right = "detail"; renderWsBar(); }
     renderRightShell();
     if (r.fid) {
@@ -241,11 +242,17 @@ python -m surebet.inspector.devsource                          # lokálne testov
 
 function buildWorkspace(bk) {
   closeStream();
+  if (S.feedBk && S.feedBk !== bk) {
+    S.feeds[S.feedBk] = { feed: S.feed, epoch: S.feedEpoch, lastQ: S.lastQ, cap: S.feedCap, oldestDone: S.oldestDone, floor: S.floor, ff: S.ff, nav: S.nav, behind: S.behind };
+  }
+  const c = S.feeds[bk];
+  delete S.feeds[bk];
   S.tree = null; S.treeVer = null; S.treeBk = bk;
-  S.nav = { q: "", mode: "all", removed: true, open: new Set(), limits: {}, init: false };
-  S.feed = []; S.feedBk = bk; S.lastQ = 0; S.unseen = 0; S.feedCap = FEED_MAX; S.oldestDone = false;
-  S.ff = { sport: "", mode: "all", group: "", onlyEv: false };
-  S.diag = null;
+  S.nav = c ? c.nav : { q: "", mode: "all", removed: true, open: new Set(), limits: {}, init: false };
+  S.feed = c ? c.feed : []; S.feedBk = bk; S.feedEpoch = c ? c.epoch : null; S.lastQ = c ? c.lastQ : 0; S.unseen = 0; S.behind = c ? c.behind : false;
+  S.feedCap = c ? c.cap : FEED_MAX; S.oldestDone = c ? c.oldestDone : false; S.floor = c ? c.floor : 1;
+  S.ff = c ? c.ff : { sport: "", mode: "all", group: "", onlyEv: false };
+  S.diag = null; domQ = []; domFull = false;
   $("#app").innerHTML = `<section class="ws">
     <div class="ws-bar" id="wsbar"></div>
     <div class="cols" id="cols" data-pane="${S.pane}">
@@ -279,6 +286,9 @@ function buildWorkspace(bk) {
       <section class="col detail"><div class="scroll" id="detailscroll"><div id="right"></div></div></section>
     </div></section>`;
   wireWorkspace();
+  // obnovené filtre karty: ovládacie prvky musia ukazovať uložený stav
+  $("#navq").value = S.nav.q; segSet($("#navmode"), S.nav.mode); $("#navrem").checked = S.nav.removed;
+  segSet($("#feedmode"), S.ff.mode); $("#feedgroup").value = S.ff.group; $("#feedev").checked = S.ff.onlyEv;
   renderWsBar();
   renderRightShell();
   loadTree(true);
@@ -344,21 +354,21 @@ function wireWorkspace() {
     const th = e.target.closest(".th");
     if (th) { const k = th.dataset.k; S.nav.open.has(k) ? S.nav.open.delete(k) : S.nav.open.add(k); renderTree(); }
   });
-  $("#feedmode").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.ff.mode = b.dataset.v; segSet(e.currentTarget, S.ff.mode); renderFeed(); });
-  $("#feedgroup").addEventListener("change", (e) => { S.ff.group = e.target.value; renderFeed(); });
-  $("#feedsport").addEventListener("change", (e) => { S.ff.sport = e.target.value; renderFeed(); });
-  $("#feedev").addEventListener("change", (e) => { S.ff.onlyEv = e.target.checked; renderFeed(); });
+  $("#feedmode").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.ff.mode = b.dataset.v; segSet(e.currentTarget, S.ff.mode); feedFilterChanged(); });
+  $("#feedgroup").addEventListener("change", (e) => { S.ff.group = e.target.value; feedFilterChanged(); });
+  $("#feedsport").addEventListener("change", (e) => { S.ff.sport = e.target.value; feedFilterChanged(); });
+  $("#feedev").addEventListener("change", (e) => { S.ff.onlyEv = e.target.checked; feedFilterChanged(); });
   $("#feedpause").addEventListener("click", () => {
     S.paused = !S.paused;
     $("#feedpause").innerHTML = S.paused ? `${I.play}Pokračovať` : `${I.pause}Pauza`;
-    if (!S.paused) renderFeed();
+    if (!S.paused) backToLive();
   });
   $("#feedolder").addEventListener("click", loadOlder);
   $("#feed").addEventListener("click", (e) => {
     const r = e.target.closest(".fe[data-f]");
     if (r) go(r.dataset.b, r.dataset.s, r.dataset.f);
   });
-  $("#feedscroll").addEventListener("scroll", (e) => { if (e.target.scrollTop < 8 && S.unseen && !S.paused) renderFeed(); });
+  $("#feedscroll").addEventListener("scroll", (e) => { if (e.target.scrollTop < 8 && (S.unseen || S.behind) && !S.paused) backToLive(); });
 }
 
 // ------------------------------------------------------------------ strom zápasov
@@ -485,12 +495,19 @@ function closeStream() { if (S.es) { S.es.close(); S.es = null; } }
 
 async function startFeed() {
   const bk = S.route.bk;
+  if (S.feedEpoch) {
+    // návrat na kartu: kanál pokračuje od posledného prijatého záznamu, server doplní zmeškané
+    S.behind ? backToLive() : renderFeed();
+    openStream(bk, S.lastQ);
+    return;
+  }
   try {
     const d = await api(`/api/feed?bk=${enc(bk)}&limit=300`);
     if (bk !== S.route.bk) return;
     S.feedEpoch = d.epoch;
     S.feed = d.entries;                              // od najnovších
     S.lastQ = d.seq;
+    S.floor = d.entries.length ? d.entries[d.entries.length - 1].q : d.seq + 1;
     renderFeed();
     openStream(bk, d.seq);
   } catch (e) {
@@ -506,15 +523,17 @@ function openStream(bk, after) {
   es.addEventListener("hello", (m) => {
     const d = JSON.parse(m.data);
     setConn("live", "živý kanál");
-    if (S.feedEpoch && d.epoch !== S.feedEpoch) {
-      // inšpektor bol reštartovaný: starý kanál neplatí, história sa načíta znova
-      sysEntry("Inšpektor bol reštartovaný – kanál zmien začína odznova; staršie záznamy boli z predošlého behu.");
+    if (d.epoch && d.epoch !== S.feedEpoch) {
+      // iná história (zmazaný alebo iný adresár histórie): seq starých záznamov neplatia, kanál sa načíta znova
+      if (S.feedEpoch) sysEntry("História inšpektora pre túto stávkovku je iná než pri poslednom načítaní (zmazaná alebo iný adresár histórie) – kanál sa načítal odznova.");
       S.feedEpoch = d.epoch;
       S.lastQ = d.after;
-      // záznamy starého behu majú iné seq: ostanú len správy klienta; história nového behu = seq ≤ after
       S.feed = S.feed.filter((x) => x.k === "client");
+      S.floor = d.after + 1; S.oldestDone = false;
       api(`/api/feed?bk=${enc(bk)}&before=${d.after + 1}&limit=300`).then((f) => {
+        if (f.epoch !== S.feedEpoch || bk !== S.route.bk) return;
         S.feed = S.feed.concat(f.entries);
+        if (f.entries.length) S.floor = f.entries[f.entries.length - 1].q;
         renderFeed();
       });
       loadTree(true);
@@ -524,7 +543,11 @@ function openStream(bk, after) {
   es.addEventListener("entries", (m) => onEntries(JSON.parse(m.data)));
   es.addEventListener("gap", (m) => {
     const d = JSON.parse(m.data);
-    sysEntry(`Medzera v kanáli: záznamy po #${d.after} až pred #${d.oldest} už server nemá (prehliadač nestíhal alebo bol odpojený). Aktuálny stav zápasov je správny, chýba len história zmien.`);
+    // prehliadač bol pozadu: kanál preskočí na novšie záznamy; staršie zobrazené by za dierou klamali o súvislosti
+    S.feed = S.feed.filter((x) => x.k === "client" || x.q >= d.oldest);
+    S.lastQ = Math.max(S.lastQ, d.oldest - 1);
+    S.floor = d.oldest; S.oldestDone = false;
+    sysEntry(`Kanál preskočil záznamy #${d.after + 1} – #${d.oldest - 1} (prehliadač bol pozadu alebo odpojený). Ak ich retencia ešte nezmazala, sú v histórii – „Načítať staršie“. Aktuálny stav zápasov je správny.`);
     loadTree(true);
     if (S.route.fid) loadEvent();
   });
@@ -548,19 +571,38 @@ function onEntries(rows) {
     if (r.f && r.f === S.route.fid && r.s === S.route.src) touchEv = true;
     if (r.k.startsWith("event_") || r.k.startsWith("src_") || r.k === "market_new" || r.k === "market_removed") touchTree = true;
   }
-  fresh.reverse();
-  S.feed = fresh.concat(S.feed);
-  if (S.feed.length > S.feedCap) S.feed.length = S.feedCap;
   if (touchEv) scheduleEvent();
   if (touchTree) scheduleTree();
   if (S.right === "diag" && fresh.some((r) => r.k.startsWith("src_"))) scheduleDiag();
   const sc = $("#feedscroll");
   if (S.paused || (sc && sc.scrollTop > 8)) {
+    // používateľ číta staršie záznamy: zoznam sa nemení (inak by živý tok odrezal práve načítané staršie);
+    // po návrate hore sa načíta najnovšia strana z histórie servera
+    S.behind = true;
     S.unseen += fresh.filter(feedPass).length;
     showPill();
     return;
   }
-  prependFeed(fresh);
+  fresh.reverse();
+  S.feed = fresh.concat(S.feed);
+  if (S.feed.length > S.feedCap) {
+    S.feed.length = S.feedCap;
+    const real = S.feed.filter((e) => e.q > 0);
+    if (real.length) S.floor = Math.max(S.floor, real[real.length - 1].q);
+    S.oldestDone = false;
+  }
+  queueFeed(fresh);
+}
+
+// vysoký LIVE tok: DOM sa mení najviac raz za snímku; pri veľkom náskoku (skrytá karta) jedno úplné vykreslenie
+let domQ = [], domFull = false, domFrame = 0;
+function queueFeed(fresh) {
+  if (!domFull) { domQ = fresh.concat(domQ); if (domQ.length > S.feedCap) { domFull = true; domQ = []; } }
+  if (!domFrame) domFrame = requestAnimationFrame(() => {
+    const full = domFull, q = domQ;
+    domFrame = 0; domQ = []; domFull = false;
+    full ? renderFeed() : prependFeed(q);
+  });
 }
 
 function feedPass(e) {
@@ -605,6 +647,7 @@ function renderFeed() {
   if (!el) return;
   S.unseen = 0;
   hidePill();
+  domQ = []; domFull = false;          // S.feed už obsahuje všetko čakajúce
   const rows = S.feed.filter(feedPass);
   el.innerHTML = rows.length ? rows.map(feRow).join("")
     : `<div class="feed-foot">${S.feed.length ? "Filter neponecháva žiadnu zmenu." : "Zatiaľ žiadne zmeny. Kanál zobrazí každú novú zmenu kurzu, trhu, zápasu alebo zdroja."}</div>`;
@@ -628,21 +671,58 @@ function showPill() {
   if (!p) {
     p = document.createElement("button");
     p.id = "feedpill"; p.className = "fe-pill";
-    p.addEventListener("click", () => { $("#feedscroll").scrollTop = 0; if (S.paused) $("#feedpause").click(); else renderFeed(); });
+    p.addEventListener("click", () => { $("#feedscroll").scrollTop = 0; if (S.paused) $("#feedpause").click(); else backToLive(); });
     $("#feedscroll").prepend(p);
   }
   p.textContent = `${S.unseen} ${S.paused ? "nových počas pauzy" : "nových zmien"} ↑`;
 }
 function hidePill() { const p = $("#feedpill"); if (p) p.remove(); }
 
+// návrat k živému toku po pauze/čítaní starších: najnovšia strana z histórie (zmeškané sú tam, nie v pamäti prehliadača)
+async function backToLive() {
+  if (!S.behind) return renderFeed();
+  const bk = S.route.bk, epoch = S.feedEpoch;
+  S.behind = false;
+  const d = await api(`/api/feed?bk=${enc(bk)}&limit=300`);
+  if (d.epoch !== epoch || epoch !== S.feedEpoch || bk !== S.route.bk) return;
+  S.feed = S.feed.filter((e) => e.k === "client").concat(d.entries);
+  S.lastQ = Math.max(S.lastQ, d.seq);
+  S.floor = d.entries.length ? d.entries[d.entries.length - 1].q : d.seq + 1;
+  S.feedCap = FEED_MAX; S.oldestDone = false;
+  const b = $("#feedolder");
+  if (b) b.textContent = "Načítať staršie";
+  renderFeed();
+}
+
+// filtre kanála v tvare /api/feed (zdrojové záznamy nemajú šport ani LIVE, server ich pri týchto filtroch vynechá)
+function feedQuery() {
+  const f = S.ff, p = [];
+  if (f.group) p.push("kinds=" + Object.keys(K).filter((k) => K[k][2] === f.group).join(","));
+  if (f.mode !== "all") p.push("live=" + (f.mode === "live" ? 1 : 0));
+  if (f.sport) p.push("sp=" + enc(f.sport));
+  if (f.onlyEv && S.route.fid) p.push(`fid=${enc(S.route.fid)}&src=${enc(S.route.src)}`);
+  return p.join("&");
+}
+
+// záznamy pod S.floor boli načítané s filtrom: pri inom filtri by v zozname chýbali ostatné typy
+function feedFilterChanged() {
+  S.feed = S.feed.filter((e) => e.q === 0 || e.q >= S.floor);
+  S.oldestDone = false;
+  const b = $("#feedolder");
+  if (b) b.textContent = "Načítať staršie";
+  renderFeed();
+}
+
 async function loadOlder() {
+  const bk = S.route.bk, filt = feedQuery();
   const real = S.feed.filter((e) => e.q > 0);
-  const before = real.length ? real[real.length - 1].q : S.lastQ + 1;
-  const d = await api(`/api/feed?bk=${enc(S.route.bk)}&before=${before}&limit=300`);
-  if (d.epoch !== S.feedEpoch) return;
-  if (!d.entries.length) { S.oldestDone = true; $("#feedolder").textContent = "Staršie záznamy server nemá"; }
+  const before = real.length ? Math.min(real[real.length - 1].q, S.floor) : S.floor;
+  const d = await api(`/api/feed?bk=${enc(bk)}&before=${before}&limit=300${filt ? "&" + filt : ""}`);
+  if (d.epoch !== S.feedEpoch || bk !== S.route.bk) return;
+  if (!d.entries.length) { S.oldestDone = true; $("#feedolder").textContent = filt ? "Staršie záznamy s týmto filtrom server nemá" : "Staršie záznamy server nemá"; }
   S.feedCap = Math.min(FEED_HARD_MAX, Math.max(S.feedCap, S.feed.length + d.entries.length));
   S.feed = S.feed.concat(d.entries).slice(0, S.feedCap);
+  if (!filt && d.entries.length) S.floor = d.entries[d.entries.length - 1].q;
   renderFeed();
 }
 
@@ -689,6 +769,7 @@ function renderRightShell() {
     h.parentElement.classList.toggle("open");
   });
   $("#lowtabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.lower = b.dataset.v; renderLower(); });
+  $("#lowbody").addEventListener("click", (e) => { if (e.target.closest("#evolder")) loadEvOlder(); });
   $("#evhead").addEventListener("click", (e) => {
     const a = e.target.closest("[data-go]");
     if (a) go(S.route.bk, a.dataset.go, S.route.fid);
@@ -895,6 +976,22 @@ function goneCard(m) {
     <div class="why">Posledný známy stav pred odstránením – nie je to aktívny kurz. ID ${esc(m.id)}${m.type_id ? ` · typ ${esc(m.type_id)}` : ""}</div></div>`;
 }
 
+const EV_HIST = 200;                // najnovších zmien zápasu v detaile (hub.event); staršie na požiadanie
+// detail sa obnovuje pri každej zmene: ručne načítané staršie zmeny sa držia zvlášť a pripájajú pod najnovšie
+function evHistory(d) {
+  const low = d.history.length ? d.history[d.history.length - 1].q : Infinity;
+  return d.history.concat(S.evOld.filter((e) => e.q < low));
+}
+async function loadEvOlder() {
+  const { bk, src, fid } = S.route, rows = evHistory(S.ev);
+  if (!rows.length) return;
+  const d = await api(`/api/feed?bk=${enc(bk)}&fid=${enc(fid)}&src=${enc(src)}&before=${rows[rows.length - 1].q}&limit=${EV_HIST}`);
+  if (fid !== S.route.fid || src !== S.route.src) return;
+  S.evOld = S.evOld.concat(d.entries);
+  if (d.entries.length < EV_HIST) S.evOldDone = true;
+  renderLower();
+}
+
 const LOWER = [["hist", "Zmeny zápasu"], ["norm", "Normalizácia a arbitráž"], ["ids", "Identita a časy"], ["raw", "Kontrakt (surové)"]];
 function renderLower() {
   const d = S.ev;
@@ -902,8 +999,11 @@ function renderLower() {
   $("#lowtabs").innerHTML = LOWER.map(([v, l]) => `<button data-v="${v}" class="${S.lower === v ? "on" : ""}">${l}</button>`).join("");
   const el = $("#lowbody");
   if (S.lower === "hist") {
-    el.innerHTML = d.history.length ? `<div class="feed-list">${d.history.map(feRow).join("")}</div>`
-      : `<div class="feed-foot">Od začiatku sledovania inšpektorom sa na zápase nič nezmenilo (prvý stav zo snímky sa nepočíta ako zmena).</div>`;
+    const rows = evHistory(d);
+    const more = S.evOldDone ? `<div class="feed-foot">Staršie zmeny zápasu server nemá.</div>`
+      : rows.length >= EV_HIST ? `<div class="feed-foot"><button class="btn" id="evolder">Načítať staršie zmeny zápasu</button></div>` : "";
+    el.innerHTML = rows.length ? `<div class="feed-list">${rows.map(feRow).join("")}</div>${more}`
+      : `<div class="feed-foot">V histórii inšpektora sa na zápase nič nezmenilo (prvý stav zo snímky sa nepočíta ako zmena).</div>`;
   } else if (S.lower === "norm") {
     el.innerHTML = `<p class="note">Tri vrstvy: <b>pôvodný trh</b> (ako ho pomenoval zdroj) → <b>normalizovaný význam</b> (Semantics z adaptéra) →
       <b>kľúč a kurzy pre arbitráž</b> (rozhodnutie <span class="mono">bridge.describe</span> v tejto chvíli). Prítomnosť trhu neznamená, že jeho cena a pravidlá vyhodnotenia boli nezávisle overené.</p>
@@ -978,9 +1078,15 @@ function renderDiag() {
     <p><b>Neklasifikované typy trhov</b> (typ | názov | poznámka)</p>${counter(r.unclassified)}
     <p><b>Význam známy, scanner neporovnáva</b></p>${counter(r.unsupported)}
     ${Object.keys(r.unmapped_sports || {}).length ? `<p><b>Nemapované športy</b></p>${counter(r.unmapped_sports)}` : ""}</div>`;
+  const r = d.resources, h = r && r.history;
+  const res = r ? `<div class="card"><h3>Prúd a história tejto stávkovky <span class="dim mono" style="font-weight:400;font-size:11px">${esc(h.path)}</span></h3>
+    <div class="dgrid">${stat("Dávky", r.batches)}${stat("Zápasy v dávkach", r.fixtures_in)}${stat("Prijaté MB", (r.bytes_in / 1048576).toFixed(1))}${stat("Spracovanie dávky", r.ingest_ms_avg === null ? "–" : `${r.ingest_ms_avg} ms`)}
+      ${stat("Spätný tlak", `${r.backpressure_sec} s`, r.backpressure_sec ? "warn" : "")}${stat("Sledované zápasy", r.tracked_fixtures)}${stat("Záznamy v histórii", h.rows)}${stat("Disk MB", (h.bytes / 1048576).toFixed(1))}
+      ${stat("Čaká na zápis", h.pending, h.pending > 10000 ? "warn" : "")}${stat("Zápis dávky", h.flush_ms === null ? "–" : `${h.flush_ms} ms`)}${stat("Zmazané retenciou", h.deleted)}${stat("RAM procesu (špička)", `${r.process_rss_peak_mb} MB`)}</div>
+    <p class="note">Záznamy #${h.first_q ?? "–"} – #${h.last_q ?? "–"}${h.first_t ? ` od ${fmtFull(h.first_t)}` : ""} · retencia ${h.retain_days} dní / ${h.retain_mb} MB${h.restored_q ? ` · do #${h.restored_q} z predošlého behu inšpektora` : ""}</p></div>` : "";
   el.innerHTML = `<div class="banner info">${I.warn}<div>Diagnostika opisuje, čo inšpektor <b>prijal a ako to klasifikoval</b>. Nie je to nezávislý dôkaz správnosti kurzov –
       cenu over porovnaním so stránkou stávkovky (tlačidlo v detaile zápasu) alebo s nezávislým záznamom.</div></div>
-    ${src || '<div class="feed-foot">Store zatiaľ nepozná žiadny zdroj tejto stávkovky.</div>'}
+    ${src || '<div class="feed-foot">Store zatiaľ nepozná žiadny zdroj tejto stávkovky.</div>'}${res}
     ${rep(d.reports.prematch, "PREMATCH")}${rep(d.reports.live, "LIVE")}
     <div class="card"><h3>Udalosti prenosu</h3>${d.transport.length ? `<div class="feed-list">${d.transport.map(feRow).join("")}</div>` : '<span class="dim">žiadne</span>'}</div>`;
 }

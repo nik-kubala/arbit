@@ -1,10 +1,13 @@
 """Offline testy inšpektora kurzov: objavenie stávkoviek, kanál zmien, životný cyklus trhov, reštart/medzera
-zdroja, ručná arbitráž a prístup k HTTP serveru. Export /odds/v1 sa volá priamo cez `wire.respond`
-(bez siete); server sa testuje na náhodnom porte localhostu."""
+zdroja, oddelené a trvalé histórie stávkoviek, ručná arbitráž a HTTP server (API, SSE). Export /odds/v1 sa volá
+priamo cez `wire.respond` (bez siete); server sa testuje na náhodnom porte localhostu."""
 from __future__ import annotations
 
 import http.client
 import json
+import os
+import shutil
+import tempfile
 import threading
 import time
 from dataclasses import replace
@@ -15,6 +18,7 @@ from ..ingestion import registry, wire
 from ..ingestion.contract import SUSPENDED, Fixture, Semantics, from_json
 from .arb import ArbSearch
 from .devsource import A, B, Demo, DevSource, _totals, _x12, pump
+from .history import History
 from .hub import Endpoint, Hub, _endpoint_for
 from .server import make_server
 from .tracker import Tracker
@@ -53,22 +57,39 @@ def _fx(fid: str, markets, now: float, **kw) -> Fixture:
                    start=START, **kw)
 
 
-def _kinds(hub: Hub, after: int = 0) -> list[str]:
-    return [e["k"] for e in hub.tracker.since(after, None, 10_000)[0]]
+_HUBS: list[Hub] = []
 
 
-def _hub(clock, dev: DevSource, enabled=None) -> tuple[Hub, Endpoint]:
+def _mkhub(*a, **kw) -> Hub:
+    hub = Hub(*a, **kw)
+    _HUBS.append(hub)                   # run() ich zavrie a zmaže dočasné histórie
+    return hub
+
+
+def _rows(hub: Hub, after: int = 0, bk: str = "BookA") -> list[dict]:
+    return [json.loads(j) for j in hub.lane(bk).tracker.since(after, 10_000)[0]]
+
+
+def _kinds(hub: Hub, after: int = 0, bk: str = "BookA") -> list[str]:
+    return [e["k"] for e in _rows(hub, after, bk)]
+
+
+def _seq(hub: Hub, bk: str = "BookA") -> int:
+    return hub.lane(bk).tracker.seq
+
+
+def _hub(clock, dev: DevSource, enabled=None, **kw) -> tuple[Hub, Endpoint]:
     ep = Endpoint(DEV, "test")
-    return Hub([ep], enabled or {}, clock=clock, http=_HTTP({DEV: dev})), ep
+    return _mkhub([ep], enabled or {}, clock=clock, http=_HTTP({DEV: dev}), **kw), ep
 
 
 def test_books_discovery() -> None:
     # žiadna stávkovka: prázdne záložky
-    assert Hub([], {}, http=_HTTP({})).books()["books"] == []
+    assert _mkhub([], {}, http=_HTTP({})).books()["books"] == []
     # zapnutá stávkovka s nedostupným exportom je viditeľná ako „nedostupná“, nie ako vypnutá
     info = registry.infos()["fortuna"]
     ep = Endpoint(_endpoint_for(info), "test")
-    hub = Hub([ep], {info.bookmaker: info}, http=_HTTP({}))
+    hub = _mkhub([ep], {info.bookmaker: info}, http=_HTTP({}))
     hub.poll(ep)
     (row,) = hub.books()["books"]
     assert (row["bookmaker"], row["enabled"], row["state"]) == (info.bookmaker, True, "unreachable"), row
@@ -104,12 +125,12 @@ def test_changes_and_lifecycle() -> None:
     assert _kinds(hub) == ["src_snapshot"], _kinds(hub)
     ev = hub.event("BookA", "prematch", "a1")
     assert ev["markets"][0]["new_at"] is None and ev["link"]["kind"] is None
-    seq = hub.tracker.seq
+    seq = _seq(hub)
 
     clock.t += 5
     pub(_x12(2.2, 3.0, 3.8), _totals(2.5, 1.9, 1.9))
     hub.poll(ep)
-    rows = hub.tracker.since(seq, None, 100)[0]
+    rows = _rows(hub, seq)
     up = next(e for e in rows if e["k"] == "price_up")
     down = next(e for e in rows if e["k"] == "price_down")
     assert (up["si"], up["o"], up["n"]) == ("1x2-1", 2.0, 2.2) and (down["o"], down["n"]) == (4.0, 3.8)
@@ -124,7 +145,7 @@ def test_changes_and_lifecycle() -> None:
     assert mk["1x2"]["key"] == "h2h" and mk["ou2.5"]["key"] == "totals_2.5"
 
     # pozastavenie: zdrojom potvrdený stav, trh mimo arbitráže
-    seq = hub.tracker.seq
+    seq = _seq(hub)
     clock.t += 5
     pub(replace(_x12(2.2, 3.0, 3.8), status=SUSPENDED), _totals(2.5, 1.9, 1.9))
     hub.poll(ep)
@@ -132,7 +153,7 @@ def test_changes_and_lifecycle() -> None:
     mk = {m["id"]: m for m in hub.event("BookA", "prematch", "a1")["markets"]}
     assert mk["1x2"]["status"] == "suspended" and mk["1x2"]["key"] is None and mk["1x2"]["why"] == "market_suspended"
     clock.t += 5
-    seq = hub.tracker.seq
+    seq = _seq(hub)
     pub(_x12(2.2, 3.0, 3.8), _totals(2.5, 1.9, 1.9))
     hub.poll(ep)
     assert "market_reopened" in _kinds(hub, seq)
@@ -140,7 +161,7 @@ def test_changes_and_lifecycle() -> None:
     assert mk["1x2"]["status_change"]["from"] == "suspended"
 
     # odstránený trh ostane v nedávnej histórii ako odstránený, nie ako aktívny kurz
-    seq = hub.tracker.seq
+    seq = _seq(hub)
     clock.t += 5
     pub(_x12(2.2, 3.0, 3.8))
     hub.poll(ep)
@@ -151,14 +172,14 @@ def test_changes_and_lifecycle() -> None:
 
     # odstránené ID sa vráti s inou čiarou = nový trh; potom zmena významu pod tým istým ID = redefinícia,
     # v oboch prípadoch bez porovnania cien (2.5 → 3.5 nie je pohyb kurzu)
-    seq = hub.tracker.seq
+    seq = _seq(hub)
     clock.t += 5
     pub(_x12(2.2, 3.0, 3.8), replace(_totals(3.5, 2.6, 1.5), id="ou2.5"))
     hub.poll(ep)
     k = _kinds(hub, seq)
     assert "market_new" in k and "price_up" not in k and "price_down" not in k, k
     clock.t += 5
-    seq = hub.tracker.seq
+    seq = _seq(hub)
     pub(_x12(2.2, 3.0, 3.8), replace(_totals(3.5, 2.7, 1.5), id="ou2.5", semantics=Semantics("totals", 2, unit="goals",
                                                                                            line=4.5)))
     hub.poll(ep)
@@ -176,9 +197,9 @@ def test_restart_and_gap() -> None:
     dev.restart()
     clock.t += 2
     dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.1, 3.0, 4.0)], clock())])
-    seq = hub.tracker.seq
+    seq = _seq(hub)
     hub.poll(ep)
-    rows = hub.tracker.since(seq, None, 100)[0]
+    rows = _rows(hub, seq)
     assert rows[0]["k"] == "src_resync", rows
     assert any(e["k"] == "price_up" and e.get("rs") for e in rows)
     assert any(e["k"] == "event_removed" and e["f"] == "a2" for e in rows)
@@ -190,10 +211,11 @@ def test_restart_and_gap() -> None:
     bad = from_json(wire.respond(dev.store, "/odds/v1/changes", {"bookmaker": "BookA", "source": "prematch",
                                                                  "epoch": epoch, "after": str(after)})[1])
     bad = replace(bad, after=after - 1)
-    seq = hub.tracker.seq
-    with hub.tracker.lock:
-        st = hub.store.apply(bad)
-        hub.tracker.ingest(bad, st.status)
+    seq = _seq(hub)
+    ln = hub.lane("BookA")
+    with ln.tracker.lock:
+        st = ln.store.apply(bad)
+        ln.tracker.ingest(bad, st.status)
     assert st.resync and _kinds(hub, seq) == ["src_gap"]
     assert hub.books()["books"][0]["state"] != "ok"
     ep.cursor[("BookA", "prematch")] = None                     # ako hub po resync: ďalšie čítanie = snímka
@@ -202,22 +224,124 @@ def test_restart_and_gap() -> None:
     assert hub.books()["books"][0]["state"] == "ok"
     # nedostupný export: prechod sa zapíše raz, nie pri každom pokuse
     hub._http = _HTTP({})
-    seq = hub.tracker.seq
+    seq = _seq(hub)
     hub.poll(ep)
     hub.poll(ep)
     assert _kinds(hub, seq) == ["src_unreachable"]
 
 
-def test_feed_ring() -> None:
-    tr = Tracker(_Clock(), feed_max=5)
-    for i in range(8):
-        tr.source_event("BookA", "s", "src_error", f"e{i}")
-    rows, lost, upto = tr.since(0)
-    assert lost and [r["q"] for r in rows] == [4, 5, 6, 7, 8] and upto == 8   # strata je ohlásená, nie tichá
-    rows, lost, upto = tr.since(6)
-    assert not lost and [r["q"] for r in rows] == [7, 8]
-    assert [r["q"] for r in tr.page("BookA", 8, 2)] == [7, 6]                 # stránkovanie od najnovších
-    assert tr.since(8) == ([], False, 8)
+def test_history() -> None:
+    d = tempfile.mkdtemp(prefix="inspector-test-")
+    path = os.path.join(d, "BookA.sqlite")
+    clock = _Clock()
+    try:
+        tr = Tracker(History(path, clock=clock), clock, recent=3)
+        for i in range(8):
+            tr.source_event("BookA", "s", "src_error", f"e{i}")
+        q = lambda rows: [json.loads(r)["q"] for r in rows]                      # noqa: E731
+        # pamäť drží len 3 záznamy, staršie sa dočítajú z disku – nič sa nestratí
+        rows, lost, upto = tr.since(0)
+        assert not lost and q(rows) == list(range(1, 9)) and upto == 8
+        tr.history.flush()
+        rows, lost, upto = tr.since(2, limit=3)
+        assert not lost and q(rows) == [3, 4, 5] and upto == 5
+        assert q(tr.page(8, 2)) == [7, 6]                                          # stránkovanie od najnovších
+        assert tr.since(8) == ([], False, 8)
+        epoch = tr.epoch
+        tr.history.close()
+        # reštart inšpektora: rovnaká epocha, seq pokračuje, stará história je čitateľná
+        h = History(path, retain_days=1, clock=clock)
+        tr = Tracker(h, clock, recent=3)
+        assert (tr.epoch, tr.seq, h.restored) == (epoch, 8, 8)
+        clock.t += 2 * 86400
+        tr.source_event("BookA", "s", "src_error", "po reštarte")
+        assert tr.seq == 9
+        h.flush()
+        # retencia podľa času zmaže staré záznamy a čitateľ sa o strate dozvie (nie tichá medzera)
+        h.prune()
+        rows, lost, upto = tr.since(0)
+        assert lost and q(rows) == [9] and upto == 9 and h.oldest() == 9
+        h.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _churn(dev: DevSource, clock: _Clock, heavy: int, light_every: int, rounds: int, hub: Hub, ep: Endpoint) -> None:
+    """Heavy = veľa LIVE zmien v každom kole (ako TIPOS), Light = občasná zmena PREMATCH (ako Fortuna)."""
+    for r in range(rounds):
+        clock.t += 1
+        p = 2.0 + (r % 2) / 10
+        dev.publish("Heavy", "live", [_fx(f"h{i}", [_x12(p, 3.0 + i / 100, 4.0 - (r % 2) / 10)], clock(), live=True)
+                                      for i in range(heavy)])
+        lp = 2.0 + (r // light_every % 2) / 10
+        dev.publish("Light", "prematch", [_fx("l1", [_x12(lp, 3.0, 4.0)], clock())])
+        hub.poll(ep)
+
+
+def test_lane_isolation() -> None:
+    clock = _Clock()
+    dev = DevSource(clock)
+    hub, ep = _hub(clock, dev, retain_mb=0.25)
+    _churn(dev, clock, heavy=40, light_every=10, rounds=60, hub=hub, ep=ep)
+    heavy, light = hub.lane("Heavy"), hub.lane("Light")
+    light_before = _rows(hub, 0, "Light")
+    assert heavy.tracker.seq > 4000 and len(light_before) == light.tracker.seq == 6, (heavy.tracker.seq, light_before)
+    hub.flush()
+    for ln in hub.lanes():
+        ln.history.prune()
+    # rozpočet disku dosiahla len Heavy – maže sa v jej súbore, história Light ostáva celá
+    assert heavy.history.oldest() > 1 and heavy.history.size() < 2 * 0.25 * 1024 * 1024
+    rows, lost, _ = light.tracker.since(0, 10_000)
+    assert not lost and [json.loads(r) for r in rows] == light_before
+    assert all(e["b"] == "Light" for e in light_before)
+    # číslovanie a epochy sú vlastné každej stávkovke
+    assert heavy.tracker.epoch != light.tracker.epoch
+    # výpadok exportu jednej stávkovky nezmení stav ani históriu druhej
+    dev_b = DevSource(clock)
+    dev_b.publish("Other", "live", [_fx("o1", [_x12(2.0, 3.0, 4.0)], clock(), live=True)])
+    ep_a, ep_b = Endpoint(DEV, "test"), Endpoint("http://other.test", "test")
+    hub2 = _mkhub([ep_a, ep_b], {}, clock=clock, http=_HTTP({DEV: dev, "http://other.test": dev_b}))
+    hub2.poll(ep_a)
+    hub2.poll(ep_b)
+    seq_light = _seq(hub2, "Light")
+    hub2._http = _HTTP({DEV: dev})                                      # druhý export zomrie
+    clock.t += 1
+    hub2.poll(ep_a)
+    hub2.poll(ep_b)
+    rows = {r["bookmaker"]: r["state"] for r in hub2.books()["books"]}
+    assert rows["Light"] == "ok" and rows["Heavy"] == "ok", rows
+    assert _seq(hub2, "Light") == seq_light and _kinds(hub2, 0, "Other")[-1] == "src_unreachable"
+
+
+def test_persistent_restart() -> None:
+    d = tempfile.mkdtemp(prefix="inspector-test-")
+    try:
+        clock = _Clock()
+        dev = DevSource(clock)
+        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
+        hub, ep = _hub(clock, dev, history_dir=d)
+        hub.poll(ep)
+        clock.t += 1
+        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.2, 3.0, 4.0)], clock())])
+        hub.poll(ep)
+        before = _rows(hub)
+        epoch = hub.lane("BookA").tracker.epoch
+        hub.close()
+        # nový proces inšpektora nad tým istým adresárom: história ostáva, seq pokračuje
+        clock.t += 60
+        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.4, 3.0, 4.0)], clock())])
+        hub, ep = _hub(clock, dev, history_dir=d)
+        assert hub.lane("BookA").tracker.epoch == epoch
+        assert [e for e in _rows(hub)] == before
+        hub.poll(ep)
+        after = _rows(hub, before[-1]["q"])
+        # stav pred reštartom sa neporovnáva: 2.2 → 2.4 počas vypnutia nie je zaznamenaný pohyb, len poctivá snímka
+        assert [e["k"] for e in after] == ["src_snapshot"] and "predošlého behu" in after[0]["x"], after
+        price = hub.feed("BookA", None, 10, kinds={"price_up"})
+        assert [(e["o"], e["n"]) for e in price] == [(2.0, 2.2)]
+        hub.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_arbitrage() -> None:
@@ -290,6 +414,53 @@ def test_server_access() -> None:
         assert call("GET", "/api/event?bk=BookA&src=prematch&fid=nie")[0] == 404
         code, feed = call("GET", "/api/feed?bk=BookA&limit=10")
         assert code == 200 and feed["entries"][0]["k"] == "src_snapshot"
+        assert call("GET", "/api/feed?bk=Nikto")[1]["entries"] == []
+
+        # SSE: dobehnutie od kurzora, nové záznamy prúdom, obnova cez Last-Event-ID bez duplicít
+        def sse(path, **headers):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", path, headers={"Host": f"127.0.0.1:{port}", **headers})
+            r = c.getresponse()
+
+            def events(n):
+                out, ev = [], {}
+                while len(out) < n:
+                    line = r.fp.readline().decode().rstrip("\n")
+                    if not line:
+                        if ev:
+                            out.append(ev)
+                            ev = {}
+                    elif not line.startswith(":"):
+                        k, _, v = line.partition(": ")
+                        ev[k] = v
+                return out
+            return c, events
+
+        epoch = hub.lane("BookA").tracker.epoch
+        c, events = sse(f"/api/stream?bk=BookA&epoch={epoch}&after=0")
+        hello, first = events(2)
+        assert json.loads(hello["data"])["after"] == 0 and first["event"] == "entries"
+        assert [e["k"] for e in json.loads(first["data"])] == ["src_snapshot"]
+        clock.t += 1
+        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.3, 3.0, 4.0)], clock())])
+        hub.poll(ep)
+        (nxt,) = events(1)
+        assert [e["k"] for e in json.loads(nxt["data"])] == ["price_up"] and int(nxt["id"]) == _seq(hub)
+        c.close()
+        clock.t += 1
+        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.1, 3.0, 4.0)], clock())])
+        hub.poll(ep)                                         # zmena počas odpojenia klienta
+        c, events = sse(f"/api/stream?bk=BookA&epoch={epoch}", **{"Last-Event-ID": nxt["id"]})
+        hello, caught = events(2)
+        assert [(e["k"], e["o"], e["n"]) for e in json.loads(caught["data"])] == [("price_down", 2.3, 2.1)]
+        c.close()
+        # iná epocha (iný adresár histórie) = klient začne od teraz, nie od cudzích čísel
+        c, events = sse("/api/stream?bk=BookA&epoch=iny&after=0")
+        assert json.loads(events(1)[0]["data"])["after"] == _seq(hub)
+        c.close()
+        # filtrované stránkovanie histórie
+        code, feed = call("GET", f"/api/feed?bk=BookA&kinds=price_up,price_down&limit=1&before={_seq(hub)}")
+        assert [e["k"] for e in feed["entries"]] == ["price_up"] and feed["seq"] == _seq(hub)
         # cudzí Origin nesmie spustiť hľadanie; s jednou stávkovkou je štart odmietnutý
         assert call("POST", "/api/arb/start", {}, Origin="http://evil.example")[0] == 403
         code, res = call("POST", "/api/arb/start", {}, Origin=f"http://127.0.0.1:{port}")
@@ -300,12 +471,19 @@ def test_server_access() -> None:
 
 
 def run() -> None:
-    test_books_discovery()
-    test_changes_and_lifecycle()
-    test_restart_and_gap()
-    test_feed_ring()
-    test_arbitrage()
-    test_server_access()
+    try:
+        test_books_discovery()
+        test_changes_and_lifecycle()
+        test_restart_and_gap()
+        test_history()
+        test_lane_isolation()
+        test_persistent_restart()
+        test_arbitrage()
+        test_server_access()
+    finally:
+        for hub in _HUBS:
+            hub.close()
+        _HUBS.clear()
     print("inspector: OK")
 
 

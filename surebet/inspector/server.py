@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -22,6 +23,7 @@ FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", 
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 SSE_WAIT_SEC = 15.0
 SSE_BATCH = 500
+SSE_CATCHUP = 2000
 
 
 def _num(q: dict, key: str, default=None, cast=int):
@@ -67,18 +69,26 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if path == "/api/books":
                 return self._json(200, hub.books())
             if path == "/api/tree":
-                if _num(q, "version") == hub.tracker.version:
-                    return self._json(200, {"same": True, "version": hub.tracker.version})
-                return self._json(200, hub.tree(q.get("bk", "")))
+                bk = q.get("bk", "")
+                if _num(q, "version") == hub.version(bk):
+                    return self._json(200, {"same": True, "version": hub.version(bk)})
+                return self._json(200, hub.tree(bk))
             if path in ("/api/event", "/api/raw"):
                 fn = hub.event if path == "/api/event" else hub.raw
                 data = fn(q.get("bk", ""), q.get("src", ""), q.get("fid", ""))
                 return self._json(200, data) if data is not None else self._json(404, {"error": "unknown_event"})
             if path == "/api/feed":
-                kinds = set(q["kinds"].split(",")) if q.get("kinds") else None
-                rows = hub.tracker.page(q.get("bk") or None, _num(q, "before"), min(_num(q, "limit", 200), 2000),
-                                        kinds, q.get("fid") or None)
-                return self._json(200, {"epoch": hub.tracker.epoch, "seq": hub.tracker.seq, "entries": rows})
+                ln = hub.lane(q.get("bk", ""), create=False)
+                if ln is None:
+                    return self._json(200, {"epoch": None, "seq": 0, "entries": []})
+                live = {"1": True, "0": False}.get(q.get("live", ""))
+                rows = ln.tracker.page(_num(q, "before"), max(1, min(_num(q, "limit", 200), 2000)),
+                                       kinds=set(q["kinds"].split(",")) if q.get("kinds") else None,
+                                       fixture=q.get("fid") or None, sport=q.get("sp") or None, live=live,
+                                       source=q.get("src") or None)
+                head = json.dumps({"epoch": ln.tracker.epoch, "seq": ln.tracker.seq})[:-1]
+                # záznamy sú uložené ako hotový JSON – neserializujú sa znova
+                return self._send(200, (head + ',"entries":[' + ",".join(rows) + "]}").encode())
             if path == "/api/diag":
                 return self._json(200, hub.diag(q.get("bk", "")))
             if path == "/api/arb":
@@ -114,17 +124,10 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             return self._json(404, {"error": "not_found"})
 
         def _stream(self, q: dict) -> None:
-            """SSE: `hello` (epocha + seq), `entries` (dávky záznamov, id = posledné seq), `gap` (časť záznamov
-            vypadla z kanála – klient má dočítať /api/feed), komentár ako ping. Obnova cez Last-Event-ID."""
-            bk = q.get("bk") or None
-            tr = hub.tracker
-            last = self.headers.get("Last-Event-ID") or q.get("after")
-            try:
-                after = int(last) if last not in (None, "") else tr.seq
-            except ValueError:
-                after = tr.seq
-            if q.get("epoch") and q["epoch"] != tr.epoch:
-                after = tr.seq                       # klient pozná iný beh inšpektora: začne od teraz
+            """SSE jednej stávkovky: `hello` (epocha + seq), `entries` (dávky záznamov, id = posledné seq), `gap`
+            (časť záznamov klient nedostane prúdom – dočíta ich cez /api/feed), komentár ako ping.
+            Obnova cez Last-Event-ID; epocha je stabilná aj cez reštart inšpektora (história na disku)."""
+            bk = q.get("bk", "")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -132,14 +135,33 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             self.end_headers()
             self.close_connection = True
             try:
-                self._event("hello", {"epoch": tr.epoch, "seq": tr.seq, "after": after}, None)
+                waited = 0.0
+                while (ln := hub.lane(bk, create=False)) is None:   # stávkovka sa ešte neobjavila v exporte
+                    time.sleep(1.0)
+                    waited += 1.0
+                    if waited >= SSE_WAIT_SEC:
+                        waited = 0.0
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                tr = ln.tracker
+                last = self.headers.get("Last-Event-ID") or q.get("after")
+                try:
+                    after = int(last) if last not in (None, "") else tr.seq
+                except ValueError:
+                    after = tr.seq
+                if q.get("epoch") != tr.epoch or after > tr.seq:
+                    after = tr.seq                   # iná história (napr. zmazaný adresár): začne od teraz
+                self._event("hello", json.dumps({"epoch": tr.epoch, "seq": tr.seq, "after": after}), None)
+                if tr.seq - after > SSE_CATCHUP:     # dlhý výpadok: prúdom len koniec, staršie stránkovaním
+                    self._event("gap", json.dumps({"after": after, "oldest": tr.seq - SSE_CATCHUP + 1}), None)
+                    after = tr.seq - SSE_CATCHUP
                 while True:
-                    rows, lost, upto = tr.since(after, bk, SSE_BATCH)
+                    rows, lost, upto = tr.since(after, SSE_BATCH)
                     if lost:
-                        self._event("gap", {"after": after, "oldest": rows[0]["q"] if rows else upto}, None)
-                    after = upto                        # aj záznamy iných stávkoviek posunú kurzor
+                        self._event("gap", json.dumps({"after": after, "oldest": upto - len(rows) + 1}), None)
+                    after = upto
                     if rows:
-                        self._event("entries", rows, after)
+                        self._event("entries", "[" + ",".join(rows) + "]", after)
                         continue
                     if not tr.wait(after, SSE_WAIT_SEC):
                         self.wfile.write(b": ping\n\n")
@@ -147,10 +169,9 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                 return
 
-        def _event(self, name: str, data, eid) -> None:
+        def _event(self, name: str, data: str, eid) -> None:
             head = f"event: {name}\n" + (f"id: {eid}\n" if eid is not None else "")
-            self.wfile.write((head + "data: " + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-                              + "\n\n").encode())
+            self.wfile.write((head + "data: " + data + "\n\n").encode())
             self.wfile.flush()
 
     if host not in ("127.0.0.1", "localhost", "::1"):

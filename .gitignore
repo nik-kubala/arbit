@@ -33,6 +33,7 @@ tips_tracking.jsonl
 blocked_stats.jsonl
 surebet-rozsirenie.zip
 ingest/
+inspector_history/
 # 🪙 krypto backtest – zber na serveri
 crypto_backtest.jsonl
 crypto_snapshots/

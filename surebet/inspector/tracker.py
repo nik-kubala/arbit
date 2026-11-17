@@ -1,24 +1,26 @@
-"""Zrkadlo prijatých dávok: z po sebe idúcich stavov zápasu odvodí kanál zmien, pohyby kurzov,
-nové a odstránené trhy a históriu udalosti.
+"""Zrkadlo prijatých dávok jednej stávkovky: z po sebe idúcich stavov zápasu odvodí kanál zmien, pohyby kurzov,
+nové a odstránené trhy.
 
 Kontrakt `surebet-odds/1` je stavový (delta nesie celý zmenený zápas), preto sa tu porovnáva starý a nový
 stav. Medziľahlé tiky medzi dvoma stiahnutiami sa zlejú do jednej zmeny – inšpektor nevidí viac, než
-koľko zberač exportuje. Pamäť je ohraničená: kanál FEED_MAX záznamov, história zápasu HIST_MAX, odstránené
-trhy a zápasy GONE_SEC (max. GONE_MAX trhov na zápas).
+koľko zberač exportuje. Každý záznam sa serializuje raz: ide do pamäťového okna RECENT_MAX (rýchle SSE)
+a do trvalej histórie stávkovky (history.History). Odstránené trhy a zápasy drží GONE_SEC (max. GONE_MAX
+trhov na zápas).
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 
 from ..ingestion.contract import CLOSED, OPEN, SNAPSHOT, SUSPENDED, Batch, Fixture, Market, Selection, \
-    bad_markets, fixture_problems, valid_price
+    fixture_problems, market_problems, valid_price
 from ..ingestion.store import APPLIED, GAP, REJECTED
+from .history import History
 
-FEED_MAX = 50_000
-HIST_MAX = 150
+RECENT_MAX = 5000
 GONE_SEC = 1800.0
 GONE_MAX = 300
 
@@ -37,7 +39,6 @@ class Track:
     mstat: dict[str, tuple[str, float]] = field(default_factory=dict)  # trh -> (predošlý stav, kedy sa zmenil)
     gone: dict[str, tuple[Market, float]] = field(default_factory=dict)
     sgone: dict[tuple[str, str], tuple[Selection, float]] = field(default_factory=dict)
-    hist: deque = field(default_factory=lambda: deque(maxlen=HIST_MAX))
     raw_at: float = 0.0                     # kedy prišla posledná dávka s týmto zápasom
 
 
@@ -58,15 +59,17 @@ def _label(fx: Fixture) -> str:
 
 
 class Tracker:
-    def __init__(self, clock=time.time, feed_max: int = FEED_MAX):
+    def __init__(self, history: History, clock=time.time, recent: int = RECENT_MAX):
         self._clock = clock
-        self.epoch = f"{int(clock() * 1000):x}"     # mení sa reštartom inšpektora: klient vtedy začne odznova
+        self.history = history
+        self.epoch = history.epoch                  # stabilné aj po reštarte inšpektora (kanál pokračuje)
         self._cond = threading.Condition()          # RLock: hub pod ním zapisuje store aj tracker naraz
         self.lock = self._cond
-        self._feed: deque[dict] = deque(maxlen=feed_max)
-        self._seq = 0
+        self._recent: deque[tuple[int, str]] = deque(maxlen=recent)
+        self._seq = history.last_q
         self.tracks: dict[Key, Track] = {}
         self.sources: dict[tuple[str, str], SourceState] = {}
+        self._valid: dict[tuple[str, str], dict[str, Market]] = {}  # (zdroj, zápas) -> už overené trhy
         self.version = 0                    # zmena štruktúry (zápas pribudol/zmizol/LIVE/stav) – strom stačí obnoviť vtedy
 
     # ------------------------------------------------------------------ kanál
@@ -76,8 +79,7 @@ class Tracker:
         return self._seq
 
     def _emit(self, kind: str, t: float, bk: str, src: str, fx: Fixture | None = None, m: Market | None = None,
-              s: Selection | None = None, old=None, new=None, rs: bool = False, msg: str | None = None,
-              track: Track | None = None) -> None:
+              s: Selection | None = None, old=None, new=None, rs: bool = False, msg: str | None = None) -> None:
         self._seq += 1
         e = {"q": self._seq, "t": round(t, 3), "k": kind, "b": bk, "s": src}
         if fx is not None:
@@ -99,49 +101,34 @@ class Tracker:
             e["rs"] = True
         if msg:
             e["x"] = msg
-        self._feed.append(e)
-        if track is not None:
-            track.hist.append(e)
+        j = json.dumps(e, ensure_ascii=False, separators=(",", ":"), default=str)
+        self._recent.append((self._seq, j))
+        self.history.add((self._seq, e["t"], kind, src, e.get("f"), e.get("sp"),
+                          None if fx is None else int(bool(fx.live)), j))
 
-    def since(self, after: int, bookmaker: str | None = None, limit: int = 500) -> tuple[list[dict], bool, int]:
-        """Záznamy so seq > after (najstaršie prvé), či časť požadovaných už vypadla z kanála, a seq, po ktoré
-        sa prehľadávalo (ďalší kurzor – posunú ho aj záznamy iných stávkoviek)."""
+    def since(self, after: int, limit: int = 500) -> tuple[list[str], bool, int]:
+        """Záznamy (JSON) so seq > after, najstaršie prvé; či časť už zmazala retencia; seq, po ktoré sa čítalo.
+        Nedávne idú z pamäte, staršie (dobiehanie po odpojení) z trvalej histórie."""
         with self._cond:
-            if not self._feed:
-                return [], False, max(after, self._seq)
-            oldest = self._feed[0]["q"]
-            lost = after + 1 < oldest
-            out = []
-            for i in range(max(0, after + 1 - oldest), len(self._feed)):
-                e = self._feed[i]
-                if bookmaker is None or e["b"] == bookmaker:
-                    out.append(e)
-                    if len(out) >= limit:
-                        return out, lost, e["q"]
-            return out, lost, max(after, self._seq)
+            if after >= self._seq:
+                return [], False, self._seq
+            if self._recent and after + 1 >= self._recent[0][0]:
+                i = after + 1 - self._recent[0][0]
+                rows = [self._recent[k][1] for k in range(i, min(len(self._recent), i + limit))]
+                return rows, False, after + len(rows)
+        oldest = self.history.oldest()
+        rows = self.history.since(after, limit)
+        lost = oldest is not None and after + 1 < oldest
+        return [j for _q, j in rows], lost, rows[-1][0] if rows else max(after, oldest - 1 if oldest else after)
 
     def wait(self, after: int, timeout: float) -> bool:
         with self._cond:
             return self._cond.wait_for(lambda: self._seq > after, timeout)
 
-    def page(self, bookmaker: str | None, before: int | None, limit: int, kinds: set[str] | None = None,
-             fixture: str | None = None) -> list[dict]:
-        """Staršia história kanála od najnovších (stránkovanie posúvaním `before`)."""
-        with self._cond:
-            out = []
-            for e in reversed(self._feed):
-                if before is not None and e["q"] >= before:
-                    continue
-                if bookmaker is not None and e["b"] != bookmaker:
-                    continue
-                if kinds and e["k"] not in kinds:
-                    continue
-                if fixture is not None and e.get("f") != fixture:
-                    continue
-                out.append(e)
-                if len(out) >= limit:
-                    break
-            return out
+    def page(self, before: int | None, limit: int, kinds: set[str] | None = None, fixture: str | None = None,
+             sport: str | None = None, live: bool | None = None, source: str | None = None) -> list[str]:
+        """História od najnovších (stránkovanie posúvaním `before`), z trvalej histórie stávkovky."""
+        return [j for _q, j in self.history.page(before, limit, kinds, fixture, sport, live, source)]
 
     # ------------------------------------------------------------------ príjem dávok
 
@@ -190,20 +177,31 @@ class Tracker:
             st.epoch, st.seq = b.epoch, b.seq
             self._cond.notify_all()
 
-    @staticmethod
-    def _clean(fx: Fixture) -> Fixture | None:
-        """Rovnaké vyradenie ako v OddsStore: chybný zápas zmizne, chybné trhy sa vynechajú."""
+    def _clean(self, src: str, fx: Fixture) -> Fixture | None:
+        """Rovnaké vyradenie ako v OddsStore (fixture_problems, bad_markets): chybný zápas zmizne, chybné trhy
+        sa vynechajú. Nezmenené trhy (ten istý objekt z cache parsera) sa znova neoverujú."""
         if fixture_problems(fx):
+            self._valid.pop((src, fx.id), None)
             return None
-        bad = bad_markets(fx)
-        return replace(fx, markets=tuple(m for m in fx.markets if str(m.id) not in bad)) if bad else fx
+        known = self._valid.get((src, fx.id), {})
+        bad, seen = set(), set()
+        for m in fx.markets:
+            if m.id in seen:
+                bad.add(str(m.id))
+            seen.add(m.id)
+            if known.get(m.id) is not m and market_problems(m):
+                bad.add(str(m.id))
+        if bad:
+            fx = replace(fx, markets=tuple(m for m in fx.markets if str(m.id) not in bad))
+        self._valid[(src, fx.id)] = {m.id: m for m in fx.markets}
+        return fx
 
     def _snapshot(self, b: Batch, st: SourceState, t: float) -> None:
         bk, src = b.bookmaker, b.source
         st.counters["snapshots"] += 1
         fresh = {}
         for fx in b.fixtures:
-            fx = self._clean(fx)
+            fx = self._clean(src, fx)
             if fx is not None:
                 fresh[fx.id] = fx
         self.version += 1
@@ -212,7 +210,9 @@ class Tracker:
             st.baseline = True
             for fid, fx in fresh.items():
                 self.tracks[(bk, src, fid)] = Track(fx, None, raw_at=t)
-            self._emit("src_snapshot", t, bk, src, msg=f"prvá snímka: {len(fresh)} zápasov, epocha {b.epoch}")
+            note = (f"; história do #{self.history.restored} je z predošlého behu inšpektora – zmeny počas jeho "
+                    f"vypnutia nie sú známe" if self.history.restored else "")
+            self._emit("src_snapshot", t, bk, src, msg=f"prvá snímka: {len(fresh)} zápasov, epocha {b.epoch}{note}")
             return
         st.counters["resyncs"] += 1
         why = "reštart zdroja (nová epocha)" if b.epoch != st.epoch else "obnova po medzere / novom kurzore"
@@ -235,7 +235,7 @@ class Tracker:
             if tr is not None and tr.removed_at is None and at > tr.fx.confirmed_at:
                 tr.fx = replace(tr.fx, confirmed_at=at)
         for fx in b.fixtures:
-            clean = self._clean(fx)
+            clean = self._clean(src, fx)
             if clean is None:
                 tr = self.tracks.get((bk, src, fx.id)) if isinstance(fx.id, str) else None
                 if tr is not None and tr.removed_at is None:
@@ -245,8 +245,9 @@ class Tracker:
 
     def _remove(self, tr: Track, bk: str, src: str, t: float, why: str, rs: bool = False) -> None:
         tr.removed_at, tr.removed_why = t, why
+        self._valid.pop((src, tr.fx.id), None)
         self.version += 1
-        self._emit("event_removed", t, bk, src, tr.fx, rs=rs, msg=why, track=tr)
+        self._emit("event_removed", t, bk, src, tr.fx, rs=rs, msg=why)
 
     def _upsert(self, bk: str, src: str, fx: Fixture, t: float, rs: bool = False) -> None:
         key = (bk, src, fx.id)
@@ -257,7 +258,7 @@ class Tracker:
                 tr, fx=fx, removed_at=None, removed_why=None, raw_at=t)
             self.version += 1
             self._emit("event_new", t, bk, src, fx, rs=rs, msg="znovu v ponuke" if back else
-                       f"{len(fx.markets)} trhov", track=tr)
+                       f"{len(fx.markets)} trhov")
             return
         old, tr.fx, tr.raw_at = tr.fx, fx, t
         self._diff(tr, old, fx, bk, src, t, rs)
@@ -266,7 +267,7 @@ class Tracker:
 
     def _diff(self, tr: Track, old: Fixture, new: Fixture, bk: str, src: str, t: float, rs: bool) -> None:
         emit = lambda kind, m=None, s=None, o=None, n=None, msg=None: self._emit(  # noqa: E731
-            kind, t, bk, src, new, m, s, o, n, rs, msg, tr)
+            kind, t, bk, src, new, m, s, o, n, rs, msg)
         if old.live != new.live:
             self.version += 1
             emit("event_live", o="PREMATCH" if not old.live else "LIVE", n="LIVE" if new.live else "PREMATCH")
@@ -289,7 +290,7 @@ class Tracker:
                 tr.gone.pop(m.id, None)
                 emit("market_new", m, msg=f"{len(m.selections)} výberov")
                 continue
-            if o == m:
+            if o is m or o == m:            # `is`: nezmenený trh z cache parsera
                 continue
             if (o.semantics, o.type_id, o.name) != (m.semantics, m.type_id, m.name):
                 # iný význam pod tým istým ID = iný trh; kurzy sa neporovnávajú (nie je to pohyb ceny)
@@ -359,7 +360,7 @@ class Tracker:
             return [(k, tr) for k, tr in self.tracks.items() if k[0] == bookmaker]
 
     def prune(self, now: float | None = None) -> None:
-        """Odstránené zápasy a trhy po GONE_SEC zabudne (história ostáva v kanáli, kým ju nevytlačia novšie)."""
+        """Odstránené zápasy a trhy po GONE_SEC zabudne (ich záznamy ostávajú v trvalej histórii)."""
         now = self._clock() if now is None else now
         with self._cond:
             for key, tr in list(self.tracks.items()):
