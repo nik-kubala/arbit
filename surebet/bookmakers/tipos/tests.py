@@ -992,6 +992,12 @@ def test_hub_refused_event_without_offer():
     live = adapter.collect()[1]
     assert not {f.id: f for f in live.fixtures}["3025507"].complete
     assert live.coverage.pending == {"fixtures": 1} and adapter._list_every() == adapter.live_sec
+    # každá polovica podmienky sama: zoznam deklaruje trhy bez skupín, alebo nesie skupiny pri DetailsCount 0
+    for half in (dict(DetailsCount=5, GameGroups=[]), dict(DetailsCount=0)):
+        _relist(client, dict(snaps, **{"3025507": dict(snaps["3025507"], **half)}))
+        adapter.poll()
+        live = adapter.collect()[1]
+        assert not {f.id: f for f in live.fixtures}["3025507"].complete and live.coverage.pending == {"fixtures": 1}
 
 
 def test_signalr_protocol():
