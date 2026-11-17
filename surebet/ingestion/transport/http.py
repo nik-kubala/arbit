@@ -193,6 +193,15 @@ class PoliteHTTP:
 
     # ------------------------------------------------------------------ požiadavka
     def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
+        return self._request(endpoint, lambda: self.session.get(self.base + path, params=params,
+                                                                timeout=self.timeout, stream=True))
+
+    def post(self, path: str, body: Any, endpoint: str = "other", headers: dict | None = None) -> Result:
+        """POST s JSON telom (API, ktoré čítanie ponuky robí POSTom); rovnaké limity, pauzy a stropy ako get()."""
+        return self._request(endpoint, lambda: self.session.post(self.base + path, json=body, headers=headers,
+                                                                 timeout=self.timeout, stream=True))
+
+    def _request(self, endpoint: str, send) -> Result:
         now = self.clock()
         if now < self.paused_until:
             return self._paused(endpoint, now)
@@ -205,7 +214,7 @@ class PoliteHTTP:
                 self.total += 1
                 self.in_flight += 1
             try:
-                return self._send(path, params, endpoint, started)
+                return self._send(send, endpoint, started)
             finally:
                 with self._lock:
                     self.in_flight -= 1
@@ -215,9 +224,9 @@ class PoliteHTTP:
             self.counts[(endpoint, "paused")] += 1
         return Result(False, None, None, "paused", 0.0, now, now)
 
-    def _send(self, path: str, params: dict | list | None, endpoint: str, started: float) -> Result:
+    def _send(self, send, endpoint: str, started: float) -> Result:
         try:
-            r = self.session.get(self.base + path, params=params, timeout=self.timeout, stream=True)
+            r = send()
         except requests.Timeout:
             return self._fail(endpoint, None, "timeout", started)
         except requests.RequestException as e:

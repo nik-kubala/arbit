@@ -1,0 +1,236 @@
+"""Tipos (tipkurz.etipos.sk) – verejné API ponuky: HTTP klient a dekóder odpovedí.
+
+Všetko sú POST požiadavky s JSON telom bez cookies; anonymný token vydá `GetLiveInitData` (reCAPTCHA je
+v nastaveniach webu vypnutá, token server pri čítaní ponuky nekontroluje, len ho vyžaduje). Odpoveď má obálku
+`{Result, Token, ReturnValue}`; PREMATCH metódy nesú v `ReturnValue` base64 protobuf (schéma z app.min.js webu),
+LIVE zoznam je čistý JSON. Server nekomprimuje – bajty na drôte = telo. Postup objavenia: INTEGRATION.md.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import logging
+import struct
+import threading
+from typing import Any, Iterator
+
+log = logging.getLogger("surebet.bookmakers.tipos")
+
+BASE = "https://tipkurz.etipos.sk/WebServices"
+INIT = "/ApiSession/SportsBettingSessionService.svc/GetLiveInitData"
+CATEGORIES = "/Api/SportsBettingService.svc/GetWebStandardCategories"
+EVENTS = "/Api/SportsBettingService.svc/GetWebStandardEvents"
+EVENT = "/Api/SportsBettingService.svc/GetWebStandardEventExt"
+LIVE = "/Api/webapi/GetLiveEventsWL"
+HEADERS = {"Accept": "application/json, text/plain, */*"}     # bez Accept vracia server XML
+LANGUAGE = 17                                                   # slovenčina
+PREMATCH_APP, LIVE_APP = 1, 0                                   # AppType tokenu (web ich rozlišuje)
+FAILED, SUCCESS, NO_CHANGE, SESSION_EXPIRED = 0, 1, 2, 3        # enum Result z app.min.js
+# AvailableGames obsahuje syntetické „Zápasy“ 18446744073709551517 (uint64); server ho v GameIds odmietne (HTTP 400)
+MAX_GAME_ID = 2**31 - 1
+
+# Podmnožina protobuf schémy webu: pole -> (meno, podsúčasť). "s" = reťazec, None = číslo, "*" = opakované.
+_SCHEMA: dict[str, dict[int, tuple[str, str | None]]] = {
+    "Cats": {1: ("Categories", "L1"), 2: ("TimeStamp", None)},
+    "Events": {1: ("EventTree", "L1"), 2: ("AvailableGames*", "GameFilter"), 3: ("UnpaginatedEventCount", None)},
+    "Ext": {1: ("Event", "EventResp"), 2: ("IsLiveAvailable", None)},
+    "EventResp": {1: ("EventTree", "L1"), 2: ("TimeStamp", None)},
+    "L1": {1: ("Categories*", "L2")},
+    "L2": {1: ("Base", "Base"), 4: ("Categories*", "L3"), 5: ("IsVirtual", None)},
+    "L3": {1: ("Base", "Base"), 2: ("Categories*", "L4")},
+    "L4": {1: ("Base", "Base")},
+    "Base": {1: ("Id", "s"), 2: ("Name", "s"), 5: ("Events*", "Event")},
+    "Event": {1: ("Id", None), 2: ("Name", "s"), 4: ("Date", "Timestamp"), 5: ("StatisticsExternalId", "s"),
+              6: ("GameGroups*", "GameGroup"), 7: ("CategoryId", "s"), 10: ("DetailCount", None),
+              13: ("CategoryPath", "s"), 14: ("IsLive", None)},
+    "Timestamp": {1: ("Value", None)},
+    "GameGroup": {1: ("ID", None), 2: ("Name", "s"), 3: ("Games*", "Game")},
+    "Game": {1: ("ID", "s"), 2: ("Name", "s"), 6: ("Details*", "Detail"), 7: ("TemplateID", None),
+             13: ("Info", "s")},
+    "Detail": {1: ("ID", None), 2: ("Name", "s"), 3: ("LineNumber", None), 4: ("OddsList*", "Odds"),
+               9: ("State", None), 10: ("Suspended", None)},
+    "Odds": {1: ("TipID", "s"), 2: ("Name", "s"), 3: ("Rate", None), 6: ("State", None)},
+    "GameFilter": {1: ("Id", None), 2: ("Name", "s")},
+}
+
+
+class ApiError(Exception):
+    """Odpoveď sa nedá použiť; `blocked` = server odmietol prístup (401/403) – zber sa zastaví."""
+
+    def __init__(self, message: str, blocked: bool = False):
+        super().__init__(message)
+        self.blocked = blocked
+
+
+def _varint(b: bytes, pos: int) -> tuple[int, int]:
+    out = shift = 0
+    while True:
+        byte = b[pos]
+        pos += 1
+        out |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return out, pos
+        shift += 7
+
+
+def _message(b: bytes, msg: str, pos: int, end: int) -> dict:
+    schema, out = _SCHEMA[msg], {}
+    while pos < end:
+        key, pos = _varint(b, pos)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value, pos = _varint(b, pos)
+        elif wire == 2:
+            size, pos = _varint(b, pos)
+            value, pos = (pos, pos + size), pos + size
+        elif wire == 5:
+            value, pos = struct.unpack_from("<f", b, pos)[0], pos + 4
+        elif wire == 1:
+            value, pos = struct.unpack_from("<d", b, pos)[0], pos + 8
+        else:
+            raise ValueError(f"protobuf: neznámy typ poľa {wire}")
+        if pos > end:
+            raise ValueError("protobuf: useknutá správa")
+        spec = schema.get(field)
+        if spec is None:
+            continue
+        name, sub = spec
+        if wire == 2:
+            start, stop = value
+            value = b[start:stop].decode("utf-8") if sub in ("s", None) else _message(b, sub, start, stop)
+        if name.endswith("*"):
+            out.setdefault(name[:-1], []).append(value)
+        else:
+            out[name] = value
+    return out
+
+
+def decode(data: dict, msg: str) -> dict | None:
+    """`ReturnValue` obálky (base64 protobuf) -> slovník podľa schémy; None = server nič neposlal (NoChange)."""
+    raw = data.get("ReturnValue")
+    if raw is None:
+        return None
+    try:
+        b = base64.b64decode(raw, validate=True)
+        return _message(b, msg, 0, len(b))
+    except (binascii.Error, ValueError, IndexError, struct.error, TypeError, RecursionError) as e:
+        raise ApiError(f"nečitateľný protobuf {msg}: {type(e).__name__}") from e
+
+
+def walk(tree: dict | None) -> Iterator[tuple[tuple[dict, ...], dict]]:
+    """Strom kategórií -> (cesta kategórií [šport, krajina, súťaž …], zápas). Zápasy môžu visieť na ktorejkoľvek úrovni."""
+    def rec(node: dict, path: tuple[dict, ...]):
+        base = node.get("Base") or {}
+        here = path + (base,)
+        for event in base.get("Events", ()):
+            yield here, event
+        for child in node.get("Categories", ()):
+            yield from rec(child, here)
+    for sport in (tree or {}).get("Categories", ()):
+        yield from rec(sport, ())
+
+
+def available(data: dict) -> set[int]:
+    """Typy trhov z filtra športu (AvailableGames); syntetické 18446744073709551517 „Zápasy“ server v GameIds odmietne."""
+    return {int(g["Id"]) for g in data.get("AvailableGames", ()) if 0 < int(g.get("Id") or 0) <= MAX_GAME_ID}
+
+
+def game_ids(data: dict) -> set[int]:
+    """Typy trhov, ktoré odpoveď zoznamu pozná: AvailableGames + typy trhov v zápasoch (hlavný typ športu,
+    napr. 19 „Zápas“, v AvailableGames nie je a bez neho by ho server pri zadaných GameIds vynechal)."""
+    out = available(data)
+    for _path, event in walk(data.get("EventTree")):
+        for group in event.get("GameGroups", ()):
+            for game in group.get("Games", ()):
+                head = str(game.get("ID") or "").split("d", 1)[0]
+                if head.isdigit() and 0 < int(head) <= MAX_GAME_ID:
+                    out.add(int(head))
+    return out
+
+
+class TiposClient:
+    """Tenká vrstva nad `PoliteHTTP` (POST): token, obálka `Result`, dekódovanie. Vlákno-bezpečná.
+    `http` číta PREMATCH, `live_http` LIVE zoznam (vlastný pruh limitov, aby ho dlhý prechod neblokoval)."""
+
+    def __init__(self, http, live_http=None):
+        self.http, self.live_http = http, live_http or http
+        self._tokens: dict[int, str] = {}
+        self._lock = threading.Lock()
+
+    def _lane(self, app: int):
+        return self.live_http if app == LIVE_APP else self.http
+
+    @staticmethod
+    def _body(r, endpoint: str) -> dict:
+        if not r.ok:
+            raise ApiError(f"{endpoint}: {r.error} {r.status or ''}".strip(), blocked=r.error == "blocked")
+        if not isinstance(r.data, dict):
+            raise ApiError(f"{endpoint}: odpoveď nie je objekt")
+        return r.data
+
+    def _token(self, app: int) -> str:
+        with self._lock:
+            token = self._tokens.get(app)
+        if token:
+            return token
+        r = self._lane(app).post(INIT, {"Version": "SK-I", "LanguageID": LANGUAGE, "AppType": app,
+                                        "CanGetRightBanner": False, "RecaptchaResponse": None}, "session")
+        data = self._body(r, "session")
+        token = data.get("Token")
+        if data.get("Result") != SUCCESS or not isinstance(token, str) or not token:
+            raise ApiError(f"session: Result {data.get('Result')!r}, bez tokenu")
+        with self._lock:
+            self._tokens[app] = token
+        return token
+
+    def call(self, path: str, body: dict, endpoint: str, app: int = PREMATCH_APP) -> tuple[dict, float]:
+        """-> (obálka odpovede, čas prijatia). Vypršaná session (Result 3) sa raz obnoví."""
+        for attempt in (0, 1):
+            token = self._token(app)
+            headers = {"Verify": f"sport {token}"} if app == LIVE_APP else None   # LIVE API to vyžaduje
+            r = self._lane(app).post(path, {**body, "LanguageID": LANGUAGE, "Token": token}, endpoint, headers)
+            data = self._body(r, endpoint)
+            result = data.get("Result")
+            if result == SESSION_EXPIRED and attempt == 0:
+                with self._lock:
+                    if self._tokens.get(app) == token:
+                        del self._tokens[app]
+                continue
+            if result not in (SUCCESS, NO_CHANGE):
+                raise ApiError(f"{endpoint}: Result {result!r}")
+            return data, r.finished_at
+        raise ApiError(f"{endpoint}: session opakovane vypršala")
+
+    def categories(self) -> tuple[list[dict], float]:
+        """-> (športy prvej úrovne vrátane virtuálnych skratiek `IsVirtual`, čas prijatia)."""
+        data, at = self.call(CATEGORIES, {}, "categories")
+        return ((decode(data, "Cats") or {}).get("Categories") or {}).get("Categories", []), at
+
+    def events(self, category: str, games: list[int] | None, top: int, skip: int) -> tuple[dict, float]:
+        body: dict[str, Any] = {"CategoryID": str(category), "Top": top, "Skip": skip, "IncludeLiveCategories": False}
+        if games:
+            body["GameIds"] = games
+        data, at = self.call(EVENTS, body, "events")
+        return decode(data, "Events") or {}, at
+
+    def event(self, event_id: str) -> tuple[dict, float]:
+        data, at = self.call(EVENT, {"EventID": int(event_id), "UseLongPolling": False, "TimeStamp": 0}, "event")
+        return decode(data, "Ext") or {}, at
+
+    def live(self) -> tuple[list, float]:
+        # ako web: TimeStamp 0 = celý zoznam; server nečaká (long-polling sa neprejavil, každá odpoveď je úplná)
+        data, at = self.call(LIVE, {"ActualEvents": True, "UseLongPolling": True, "TimeStamp": 0}, "live", LIVE_APP)
+        sports = data.get("ReturnValue")
+        if not isinstance(sports, list):
+            raise ApiError("live: ReturnValue nie je zoznam")
+        return sports, at
+
+    def live_token(self) -> str:
+        """Token LIVE session (AppType 0) – web ho posiela aj v SignalR odberoch detailu."""
+        return self._token(LIVE_APP)
+
+    def stats(self) -> dict:
+        out = {"prematch": self.http.stats()}
+        if self.live_http is not self.http:
+            out["live"] = self.live_http.stats()
+        return out

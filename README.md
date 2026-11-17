@@ -46,6 +46,7 @@ S reálnymi dátami:
 | `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
 | `surebet/ingestion/` | Spoločný zber cez adaptéry: kontrakt kurzov, kontrola strát, most do arbitráže, pokrytie |
 | `surebet/bookmakers/fortuna/` | iFortuna.sk ako adaptér (`BOOKMAKERS=fortuna`): všetky športy a trhy, PREMATCH aj LIVE |
+| `surebet/bookmakers/tipos/` | Tipos (tipkurz.etipos.sk) ako adaptér (`BOOKMAKERS=tipos`): všetky športy a trhy, PREMATCH aj LIVE (SignalR detail) |
 | `surebet/providers/fortuna.py` | iFortuna.sk – pôvodný scraper hlavných trhov (`PROVIDERS=fortuna`, bez `BOOKMAKERS`) |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |
 | `surebet/tipsport_feed/` | Tipsport.sk – LIVE parser, pasívne predzápasové REST snímky, dynamický katalóg, Chrome rozšírenie a receiver |
@@ -71,7 +72,8 @@ python -m surebet.ingestion evidence fortuna             # pokrytie zo zaznamena
 python -m surebet.ingestion explain fortuna <id zápasu>  # prečo trhy zápasu (ne)idú do arbitráže
 ```
 
-Zapnutie v `.env`: `BOOKMAKERS=fortuna` (voliteľne `FORTUNA_LIVE=1`). Staršie zdroje Fortuny sa tým vypnú samy.
+Zapnutie v `.env`: `BOOKMAKERS=fortuna` (voliteľne `FORTUNA_LIVE=1`), `BOOKMAKERS=tipos` alebo oba čiarkou.
+Staršie zdroje tej istej stávkovky sa tým vypnú samy (Fortuna: `PROVIDERS=fortuna`; Tipos: zberač `TIPOS_FEED`).
 Ak kurzy zbiera iný proces alebo stroj (napr. dashboard Fortuny v Chrome na porte 8768), scanner ich číta cez
 `INGEST_REMOTE=fortuna=http://127.0.0.1:8768`. Podrobnosti každej stávkovky sú v jej `INTEGRATION.md` a
 `COVERAGE.md` (`surebet/bookmakers/<kľúč>/`).
