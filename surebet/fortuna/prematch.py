@@ -63,6 +63,13 @@ ADAPT_MIN, ADAPT_MAX = 0.5, 2.0
 ADAPT_MIN_SAMPLES = 10       # minimálny počet zápasov s odhadom rýchlosti zmien pre adaptívne intervaly
 RATE_ALPHA = 0.3             # váha novej vzorky v EWMA rýchlosti zmien
 INF = float("inf")
+# Obnova štruktúry podľa TTL nesmie vyhladovať trhy (reálny beh 17. 11. 2026: 360 zoznamov zápasov s rovnakým
+# TTL zabralo 118 zo 119 požiadaviek za minútu). Kým sú splatné trhy, obyčajná obnova počká do DEFER × TTL;
+# potom ide pred trhy, ale rozložená žetónmi (SLACK × dopyt štruktúry, najviac BURST naraz).
+STRUCTURE_DEFER = 1.5
+STRUCTURE_SLACK = 1.5
+STRUCTURE_BURST = 2.0
+STRUCTURE_GRACE = 2.0        # zoznam je pre úplnosť objavovania aktuálny do GRACE × TTL (obnova sa odkladá)
 
 _COUNT_KEYS = ("markets", "outcomes", "open", "suspended", "invalid",
                "markets_open", "markets_suspended", "markets_invalid")
@@ -214,6 +221,17 @@ def _counts_shift(total: dict, removed: dict, added: dict) -> dict:
     return total
 
 
+def _list_state(ok_at: float | None, error: str | None, attempt_at: float | None, ttl: float, now: float) -> str:
+    """'ok' / 'failed' / 'pending' štruktúrneho zoznamu. Novšie zlyhanie po TTL je 'failed' ako doteraz;
+    obmedzená obnova (bez zlyhania) smie meškať do STRUCTURE_GRACE × TTL bez straty úplnosti."""
+    age = None if ok_at is None else now - ok_at
+    if age is not None and age <= ttl:
+        return "ok"
+    if error and (attempt_at or 0) >= (ok_at or -1):
+        return "failed"
+    return "ok" if age is not None and age <= ttl * STRUCTURE_GRACE else "pending"
+
+
 def _reason(text: str, items: list[str], max_show: int = 3) -> list[str]:
     """Skrátený dôvod neúplnosti: počet + pár vzoriek."""
     if not items:
@@ -312,6 +330,8 @@ class PrematchEngine:
         self._round_robin: tuple[float, float] | None = None   # (vypočítané kedy, s) – max režim volá často
         self._first_run_at: float | None = None
         self._first_complete_at: float | None = None
+        self._structure_tokens = STRUCTURE_BURST
+        self._structure_tokens_at: float | None = None
 
     # ---------------------------------------------------------------- verejné API
     def views(self) -> list[FixtureView]:
@@ -459,7 +479,8 @@ class PrematchEngine:
             if self._sports_ok_at is None:
                 reasons += [f"zoznam športov zlyhal ({self._sports_error})" if self._sports_error
                             else "zoznam športov ešte nebol stiahnutý"]
-            elif now - self._sports_ok_at > cfg.sports_ttl:
+            elif _list_state(self._sports_ok_at, self._sports_error, self._sports_attempt_at,
+                             cfg.sports_ttl, now) != "ok":
                 reasons.append(f"zoznam športov je starší ako {cfg.sports_ttl:.0f} s")
             # --- turnaje podľa športov ---
             sport_failed: list[str] = []
@@ -469,16 +490,17 @@ class PrematchEngine:
                 st = self._sports[sid]
                 if not self._sport_eligible(st):
                     continue
-                if st.ok_at is not None and now - st.ok_at <= cfg.tournaments_ttl:
+                state = _list_state(st.ok_at, st.error, st.attempt_at, cfg.tournaments_ttl, now)
+                if state == "ok":
                     sport_ok += 1
-                elif st.error and (st.attempt_at or 0) >= (st.ok_at or -1):
+                elif state == "failed":
                     sport_failed.append(f"{st.sport.name} ({sid}): {st.error}")
                 else:
                     sport_pending.append(f"{st.sport.name} ({sid})")
             reasons += _reason("turnaje športov zlyhali", sport_failed)
             reasons += _reason("turnaje športov čakajú na obnovu", sport_pending)
             # --- turnaje ---
-            t_ok = t_failed = t_pending = t_non_match = t_filtered = 0
+            t_ok = t_failed = t_pending = t_non_match = t_filtered = t_never = 0
             mismatches: list[dict] = []
             t_failed_names: list[str] = []
             t_pending_names: list[str] = []
@@ -490,10 +512,12 @@ class PrematchEngine:
                 if ts.non_match:
                     t_non_match += 1
                     continue
-                fresh = ts.ok_at is not None and now - ts.ok_at <= cfg.matches_ttl
+                t_never += ts.ok_at is None
+                state = _list_state(ts.ok_at, ts.error, ts.attempt_at, cfg.matches_ttl, now)
+                fresh = state == "ok"
                 if fresh:
                     t_ok += 1
-                elif ts.error and (ts.attempt_at or 0) >= (ts.ok_at or -1):
+                elif state == "failed":
                     t_failed += 1
                     t_failed_names.append(f"{ts.tournament.name} ({tid}): {ts.error}")
                 else:
@@ -536,11 +560,15 @@ class PrematchEngine:
             demand = 0.0
             batch = self._effective_batch()
             intervals: list[float] = []
+            pre_sports: set[str] = set()
+            pre_tournaments: set[str] = set()
             for st in self._fixtures.values():
                 if st.fixture.kind != "PREMATCH":
                     f_other += 1
                     continue
                 f_pre += 1
+                pre_sports.add(st.fixture.sport_id or st.fixture.sport_seo or "unknown")
+                pre_tournaments.add(st.fixture.tournament_id or st.fixture.tournament_seo or "")
                 started = self._started(st, now)
                 ep = self._plan_unit_endpoint(st, now)[0]
                 interval = self._interval(st, ep, now)
@@ -619,11 +647,12 @@ class PrematchEngine:
                 },
                 "tournaments": {
                     "listed": len(self._tournaments), "fetched_ok": t_ok, "failed": t_failed,
-                    "pending": t_pending, "non_match": t_non_match, "filtered": t_filtered,
+                    "pending": t_pending, "never_fetched": t_never, "non_match": t_non_match, "filtered": t_filtered,
                     "count_mismatches": mismatches, "sport_sums": sport_sums,
                 },
                 "fixtures": {
                     "known": f_known, "prematch": f_pre, "other_kind": f_other,
+                    "prematch_sports": len(pre_sports), "prematch_tournaments": len(pre_tournaments),
                     "never_fetched": f_never, "fresh": f_fresh, "overdue": f_overdue,
                     "max_overdue_sec": max_overdue, "oldest_markets_age_sec": oldest_age,
                     "removed": self._removed_fixtures, "started": f_started,
@@ -804,27 +833,52 @@ class PrematchEngine:
             return True
         return now >= ts.next_due
 
-    def _structure_tasks(self, now: float, limit: int) -> list[_Task]:
-        """Štruktúrne úlohy majú prednosť pred trhmi: športy -> turnaje -> zápasy (bez rozpracovaných)."""
+    def _structure_tasks(self, now: float, limit: int, refresh_limit: int | None = None) -> tuple[list[_Task], int]:
+        """(úlohy, z toho obnov). Objavovanie (prvé načítanie, chyba, zmena počtu zápasov, vynútené znovunačítanie
+        po štarte zápasu) má vždy prednosť. Obyčajná obnova podľa TTL ide od najstaršej splatnosti; s
+        `refresh_limit` (splatné trhy čakajú) len zoznamy staršie ako DEFER × TTL a najviac `refresh_limit`."""
         if limit <= 0:
-            return []
-        out: list[_Task] = []
+            return [], 0
+        discovery: list[_Task] = []
+        refresh: list[tuple[float, _Task]] = []
         busy = self._inflight_structure
+        cfg = self.cfg
+
+        def add(task: _Task, ok_at: float | None, error: str | None, next_due: float, ttl: float,
+                changed: bool = False) -> None:
+            if ok_at is None or error is not None or changed:
+                discovery.append(task)
+            elif refresh_limit is None or now - ok_at >= ttl * STRUCTURE_DEFER:
+                refresh.append((next_due, task))
+
         if ("sports", None) not in busy and self._sports_due(now):
-            out.append(_Task("sports"))
+            add(_Task("sports"), self._sports_ok_at, self._sports_error, self._sports_next_due, cfg.sports_ttl)
         for sid in self._sport_order:
-            if len(out) >= limit:
-                return out
             st = self._sports[sid]
             if (self._sport_eligible(st) and ("tournaments", sid) not in busy
                     and self._structure_due(st.ok_at, st.next_due, st.retry_at, st.error, now)):
-                out.append(_Task("tournaments", sid))
+                add(_Task("tournaments", sid), st.ok_at, st.error, st.next_due, cfg.tournaments_ttl)
         for tid in sorted(self._tournaments):
-            if len(out) >= limit:
-                return out
-            if ("matches", tid) not in busy and self._matches_due(self._tournaments[tid], now):
-                out.append(_Task("matches", tid))
-        return out[:limit]
+            ts = self._tournaments[tid]
+            if ("matches", tid) not in busy and self._matches_due(ts, now):
+                count = ts.tournament.fixtures_count
+                changed = count is not None and ts.fetched_count is not None and count != ts.fetched_count
+                forced = ts.ok_at is not None and ts.next_due < ts.ok_at + cfg.matches_ttl   # _relist_soon
+                add(_Task("matches", tid), ts.ok_at, ts.error, ts.next_due, cfg.matches_ttl, changed or forced)
+        out = discovery[:limit]
+        room = limit - len(out) if refresh_limit is None else min(limit - len(out), refresh_limit)
+        refresh.sort(key=lambda r: r[0])
+        taken = [task for _due, task in refresh[:max(0, room)]]
+        return out + taken, len(taken)
+
+    def _structure_budget(self, now: float) -> float:
+        """Žetóny na obnovu štruktúry pri splatných trhoch (dopĺňajú sa rýchlosťou SLACK × dopyt štruktúry)."""
+        last = self._structure_tokens_at
+        if last is not None:
+            rate = self._structure_demand() * STRUCTURE_SLACK
+            self._structure_tokens = min(STRUCTURE_BURST, self._structure_tokens + max(0.0, now - last) * rate)
+        self._structure_tokens_at = now
+        return self._structure_tokens
 
     def _take_tasks(self, now: float, slots: int, until_idle: bool = True) -> list[_Task]:
         """Ďalšie úlohy do voľných miest okna; označí ich ako rozpracované."""
@@ -835,7 +889,10 @@ class PrematchEngine:
                 fid = task.fixtures[0]
                 if fid in self._fixtures and not self._inflight_fx[fid]:
                     tasks.append(task)
-            tasks += self._structure_tasks(now, slots - len(tasks))
+            structure, refreshed = self._structure_tasks(now, slots - len(tasks),
+                                                         int(self._structure_budget(now)))
+            tasks += structure
+            self._inflight_structure.update((t.kind, t.key) for t in structure)
             if len(tasks) < slots:
                 tasks += self._market_tasks(now, slots - len(tasks))
                 if (not tasks and not until_idle and self.cfg.mode == "max" and self._cycle_seen
@@ -843,6 +900,11 @@ class PrematchEngine:
                     self._cycle_seen = set()             # priebežný beh: ďalšie kolo round robinu
                     self._rank_dirty = True
                     tasks += self._market_tasks(now, slots)
+            if len(tasks) < slots:                       # trhy nič nepotrebujú: obnova štruktúry bez stropu
+                idle, more = self._structure_tasks(now, slots - len(tasks))
+                tasks += idle
+                refreshed += more
+            self._structure_tokens = max(0.0, self._structure_tokens - refreshed)
             for task in tasks:
                 if task.kind in STRUCTURE:
                     self._inflight_structure.add((task.kind, task.key))

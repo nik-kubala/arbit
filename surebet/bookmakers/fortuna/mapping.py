@@ -262,8 +262,10 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
     markets = tuple(markets)
     sport = SPORTS.get(fx.sport_id or "")
     closed = _closed_reason(fx, markets, live)
+    # `totalMarketCount` je v záznamoch iba 0/1 (príznak ponuky), nie počet trhov – nesie sa len ako provenance
     extra = {k: v for k, v in (("category_id", fx.category_id), ("kind", fx.kind), ("status", fx.status),
                                ("has_markets", fx.has_markets), ("closed_reason", closed),
+                               ("total_market_count", fx.total_market_count),
                                ("sportradar_ids", list(fx.sportradar_ids) or None)) if v is not None}
     return Fixture(
         id=fx.id, name=fx.name, sport_raw=fx.sport_id or fx.sport_seo or "unknown", confirmed_at=confirmed_at,
@@ -272,5 +274,5 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
         sport=sport, competition=league or fx.tournament_seo or "", competition_id=fx.tournament_id,
         home=fx.home, away=fx.away, start=None if fx.start_ms is None else fx.start_ms / 1000, live=live,
         status=SUSPENDED if closed else OPEN,
-        complete=complete, declared_markets=fx.total_market_count, observed_at=fx.received_at, url=fx.link,
+        complete=complete, observed_at=fx.received_at, url=fx.link,
         score=score if sport in SCORE_SPORTS else None, clock=clock, extra=extra)

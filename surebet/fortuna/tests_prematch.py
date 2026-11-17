@@ -5,6 +5,7 @@ Testy sú black-box na rozhranie PrematchEngine: run_cycle / refresh_fixture / v
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import pathlib
 import re
@@ -271,6 +272,8 @@ def test_discovery_and_coverage():
     assert status["tournaments"]["listed"] == 9 and status["tournaments"]["fetched_ok"] == 9
     assert status["fixtures"]["known"] == 59 and status["fixtures"]["prematch"] == 59
     assert status["fixtures"]["other_kind"] == 0
+    assert status["fixtures"]["prematch_sports"] == 1 and status["tournaments"]["never_fetched"] == 0
+    assert status["fixtures"]["prematch_tournaments"] == len({v.fixture.tournament_id for v in eng.views()})
     views = eng.views()
     assert len(views) == 59 and len({v.fixture.id for v in views}) == 59
     assert all(v.fixture.kind == "PREMATCH" and v.markets_endpoint == "overview" for v in views)
@@ -297,6 +300,9 @@ def test_discovery_and_coverage():
     report2 = eng.run_cycle(clock.t + 10_000)
     assert report2["requests"] == 0 and len(fake.calls) == before, report2
     assert eng.status()["complete"] is True
+    # obnova štruktúry je obmedzená, preto zoznam platí pre úplnosť objavovania do 2× TTL (športy 300 s)
+    assert eng.status(clock.t + 350)["coverage"]["discovery_complete"] is True
+    assert eng.status(clock.t + 700)["coverage"]["discovery_complete"] is False
 
 
 def _matches_all(only=None):
@@ -867,6 +873,73 @@ def test_tiers_priority_and_no_starvation():
     assert second == [f2, f3], second
 
 
+def _kind(path):
+    return "m" if path.startswith(("/markets/",)) else "s"
+
+
+def test_structure_refresh_does_not_starve_markets():
+    """Reálny beh 17. 11. 2026: synchronizované TTL zoznamov zápasov zabrali 118 zo 119 požiadaviek za minútu.
+    Objavovanie ide pred trhy, obyčajná obnova štruktúry len v dávke STRUCTURE_BURST, zvyšok po trhoch."""
+    start_ms = int((T0 + 48 * 3600) * 1000)
+    tids = [f"ufo:tour:test-s{i}" for i in range(4)]
+    matches, overview = {}, {}
+    for tid in tids:
+        fixtures = [_fixture(f"{tid}-{n}".replace("tour", "mtch"), "A - B", "A", "B", start_ms, tid) for n in (1, 2)]
+        matches[tid] = _matches_payload(tid, fixtures)
+        overview.update({f["id"]: [_market(f"ufo:mkt:{f['id']}-01", f["id"])] for f in fixtures})
+    fake = FakeFortuna(sports=_sports_only_hockey(8),
+                       tournaments={HOCKEY: _tournaments_payload([(t, t, 2, ("MATCHES",), HOCKEY) for t in tids])},
+                       matches=matches, overview=overview)
+    clock = Clock(T0)
+    fake.clock, fake.tick = clock, 1.0
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1, overview_batch=1))
+    eng.run_cycle(clock.t + 5_000)
+    first = [_kind(p) for p in fake.paths()]
+    assert first == ["s"] * 6 + ["m"] * 8, first          # objavovanie (športy, turnaje, 4× zápasy) má prednosť
+    before = len(fake.calls)
+    clock.tick(3_601)                                      # splatné všetko: 6 zoznamov aj 8 zápasov
+    report = eng.run_cycle(clock.t + 5_000)
+    kinds = [_kind(p) for p in fake.paths()[before:]]
+    assert kinds == ["s"] * 2 + ["m"] * 8 + ["s"] * 4, kinds
+    assert report["complete"] is True and eng.status()["fixtures"]["fresh"] == 8
+    # zmena počtu zápasov turnaja je objavovanie, nie obnova: ide pred splatné trhy aj bez žetónov
+    fake.matches[tids[0]] = _matches_payload(tids[0], [_fixture("ufo:mtch:test-new", "C - D", "C", "D", start_ms,
+                                                                tids[0])] + matches[tids[0]]["fixtures"])
+    fake.overview["ufo:mtch:test-new"] = [_market("ufo:mkt:test-new-01", "ufo:mtch:test-new")]
+    fake.tournaments[HOCKEY] = _tournaments_payload([(t, t, 3 if t == tids[0] else 2, ("MATCHES",), HOCKEY)
+                                                     for t in tids])
+    eng._structure_tokens = 0.0
+    eng._tournaments[tids[0]].tournament = replace(eng._tournaments[tids[0]].tournament, fixtures_count=3)
+    before = len(fake.calls)
+    clock.tick(3_601)
+    eng.run_cycle(clock.t + 5_000)
+    assert fake.paths()[before] == MATCHES_PATH.format(tid=tids[0]), fake.paths()[before:]
+    assert "ufo:mtch:test-new" in {v.fixture.id for v in eng.views()}
+
+
+def test_ttl_refresh_waits_behind_due_markets_until_defer():
+    """Zoznam zápasov starší ako TTL (900 s), ale mladší ako DEFER × TTL, počká za splatnými trhmi;
+    zoznamy športov/turnajov po DEFER × TTL idú pred trhy (najviac BURST naraz)."""
+    tid = "ufo:tour:test-d"
+    fids = [f"ufo:mtch:test-d{i}" for i in range(3)]
+    fixtures = [_fixture(f, "A - B", "A", "B", int((T0 + 3 * 3600) * 1000), tid) for f in fids]   # interval 300 s
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "D", 3, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, fixtures)},
+                       overview={f: [_market(f"ufo:mkt:{f}-01", f)] for f in fids})
+    clock = Clock(T0)
+    fake.clock, fake.tick = clock, 1.0
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1, overview_batch=1))
+    eng.run_cycle(clock.t + 5_000)
+    before = len(fake.calls)
+    clock.tick(1_000)
+    eng.run_cycle(clock.t + 5_000)
+    paths = fake.paths()[before:]
+    assert set(paths[:2]) == {SPORTS_PATH, f"/structure/api/v1_0/sport/{HOCKEY}/tournaments"}, paths
+    assert [_kind(p) for p in paths[2:]] == ["m"] * 3 + ["s"], paths
+    assert paths[-1] == MATCHES_PATH.format(tid=tid), paths
+
+
 def test_deadline_and_resume():
     """Deadline zastaví cyklus; ďalší cyklus pokračuje bez straty dát."""
     fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
@@ -1132,6 +1205,7 @@ def run():
              test_removal_only_after_successful_relist,
              test_timeout_keeps_old_markets, test_matches_refetch_on_count_change,
              test_config_filters, test_tiers_priority_and_no_starvation,
+             test_structure_refresh_does_not_starve_markets, test_ttl_refresh_waits_behind_due_markets_until_defer,
              test_deadline_and_resume, test_pause_429_and_403,
              test_views_thread_safety_and_progress, test_pipeline_bounded_concurrency_without_barrier,
              test_detail_mode_with_batched_overview_side_channel, test_hot_boost_shortens_interval,

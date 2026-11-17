@@ -92,13 +92,9 @@ class HubSource:
                       Same((view.fixture, *view.markets), (view.league, view.score, view.clock)),
                       view.confirmed_at, partial(self._live_fixture, view))
                  for view in best.values()]
-        declared = {"sports": len(self.hub._sports), "competitions": len(self.hub._tournaments),
-                    "fixtures": 0, "markets": 0}
-        for fixture in self.hub._fixtures.values():
-            model = fixture["model"]
-            if not fixture["deleted"] and model is not None and model.kind == "LIVE":
-                declared["fixtures"] += 1
-                declared["markets"] += _count(model.total_market_count)
+        known = [fixture["model"] for fixture in self.hub._fixtures.values()
+                 if not fixture["deleted"] and fixture["model"] is not None and fixture["model"].kind == "LIVE"]
+        declared = _declared(known)
         pending = {"fixtures": max(0, declared["fixtures"] - len(items))}
         gaps = ("LIVE trhy platia až po potvrdenej snímke vlastného socketu",) if pending["fixtures"] else ()
         return items, Coverage(declared, pending, None, gaps)
@@ -110,15 +106,13 @@ class HubSource:
 
     def _prematch(self, now: float) -> tuple[list[Item], Coverage]:
         items: list[Item] = []
-        declared = {"sports": len(self.hub._sports), "competitions": len(self.hub._tournaments),
-                    "fixtures": 0, "markets": 0}
+        known = []
         pending = 0
         for fid, fixture in self.hub._fixtures.items():
             model = fixture["model"]
             if fixture["deleted"] or model is None or model.kind == "LIVE":
                 continue
-            declared["fixtures"] += 1
-            declared["markets"] += _count(model.total_market_count)
+            known.append(model)
             detail, at = fixture["detail"], fixture["detail_at"]
             if detail is None or at is None:
                 pending += 1
@@ -133,11 +127,19 @@ class HubSource:
         queue = _count(self.hub._scheduler.get("inventory_size")) + _count(self.hub._scheduler.get("queue_size"))
         if queue:
             gaps.append(f"navigácia ešte neskončila: {queue} cieľov vo fronte")
-        return items, Coverage(declared, {"fixtures": pending} if pending else {}, None, tuple(gaps))
+        return items, Coverage(_declared(known), {"fixtures": pending} if pending else {}, None, tuple(gaps))
 
     def _prematch_fixture(self, model, league, markets, at: float, max_age: float) -> Fixture:
         # Staré dáta sa neposielajú ako neprítomné: nesú `max_age`, takže most ich vykáže ako `stale`.
         return mapping.fixture(model, league, markets, live=False, confirmed_at=at, max_age=max_age)
+
+
+def _declared(models: list) -> dict[str, int]:
+    """Menovateľ kanála = známe zápasy jeho druhu a ich športy/turnaje (katalóg hubu obsahuje aj druhý kanál).
+    `totalMarketCount` je iba príznak 0/1, preto sa počet trhov nedeklaruje."""
+    return {"sports": len({m.sport_id or m.sport_seo or "unknown" for m in models}),
+            "competitions": len({m.tournament_id or m.tournament_seo or "" for m in models}),
+            "fixtures": len(models)}
 
 
 class HubExport:

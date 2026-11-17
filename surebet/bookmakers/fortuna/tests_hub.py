@@ -296,7 +296,8 @@ def test_coverage_reports_pending_detail_and_navigation_queue() -> None:
     batches = HubSource(hub, clock).collect()
     prematch = next(batch for batch in batches if batch.source == PREMATCH)
     assert prematch.fixtures == () and prematch.coverage.pending == {"fixtures": 1}
-    assert prematch.coverage.declared["fixtures"] == 1 and prematch.coverage.declared["markets"] == 1
+    # totalMarketCount je príznak 0/1, nie počet trhov: deklarované sú len športy, súťaže a zápasy
+    assert prematch.coverage.declared == {"sports": 1, "competitions": 1, "fixtures": 1}
     assert prematch.coverage.complete is None
     assert "1 zápasov bez potvrdeného detailu" in prematch.coverage.gaps
     assert "navigácia ešte neskončila: 5 cieľov vo fronte" in prematch.coverage.gaps

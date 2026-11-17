@@ -839,22 +839,31 @@ def test_provider_freshness_and_partial():
 def test_prematch_coverage_gaps_list_every_restriction():
     """Každé obmedzenie zberu musí byť vidieť v `Coverage.gaps` (inak je neúplnosť neviditeľná)."""
     cfg = PrematchConfig(mode="light", markets="overview", sports=("ufo:sprt:0w",), tournaments=("ufo:tour:x",))
-    # záznam LIVE zoznamu uvádza totalMarketCount=0, preto deklarovaný počet trhov dosadíme;
-    # trhy prichádzajú z dávkového prehľadu (kanál overview), takže zápas nemá úplný zoznam trhov
+    # `totalMarketCount` je v reálnom behu aj v záznamoch len 0/1 (príznak), nie počet trhov: nesmie
+    # vyrobiť deklarovaný počet ani falošný „menej trhov, než stávkovka uvádza“
     base = hockey_view(NOW - 10, endpoint="overview")
-    view = replace(base, fixture=replace(base.fixture, total_market_count=41))
+    view = replace(base, fixture=replace(base.fixture, total_market_count=1))
     adapter, engine, store = prematch_adapter([view], cfg=cfg,
                                               status=engine_status(complete=False, sports={"with_matches": 3},
-                                                                   tournaments={"listed": 4, "filtered": 1, "non_match": 1},
-                                                                   fixtures={"prematch": 2, "never_fetched": 1}))
+                                                                   tournaments={"listed": 4, "filtered": 1, "non_match": 1,
+                                                                                "never_fetched": 1},
+                                                                   fixtures={"prematch": 3, "never_fetched": 2,
+                                                                             "started": 1,
+                                                                             "prematch_sports": 1,
+                                                                             "prematch_tournaments": 2},
+                                                                   coverage={"discovery_complete": False,
+                                                                             "eligible": 2, "covered": 1}))
     batch = adapter.collect()[0]
     assert batch.fixtures[0].complete is False        # len hlavné trhy z prehľadu (bez detailu)
     gaps = " | ".join(batch.coverage.gaps)
     for text in ("FORTUNA_MODE=light", "FORTUNA_MARKETS=overview", "FORTUNA_SPORTS=ufo:sprt:0w",
                  "FORTUNA_TOURNAMENTS", "FORTUNA_LIVE=0"):
         assert text in gaps, (text, gaps)
-    assert batch.coverage.declared == {"sports": 3, "competitions": 2, "fixtures": 2, "markets": 41}
-    assert batch.coverage.pending == {"fixtures": 1} and batch.coverage.complete is False
+    # menovateľ = známe PREMATCH zápasy a ich športy/turnaje, nie katalóg s čisto LIVE ponukou
+    # začatý zápas bez snímky (3 známe, 1 začatý) už nečaká na stiahnutie
+    assert batch.coverage.declared == {"sports": 1, "competitions": 2, "fixtures": 3}
+    assert batch.coverage.pending == {"fixtures": 1, "competitions": 1} and batch.coverage.complete is False
+    assert batch.fixtures[0].declared_markets is None and batch.fixtures[0].extra["total_market_count"] == 1
     engine._status = engine_status(markets={"mode": "overview", "detail_supported": False})
     assert any("detail Fortuny nefunguje" in g for g in adapter.collect()[0].coverage.gaps)
     # adaptér s LIVE runtime medzeru FORTUNA_LIVE=0 nehlási
@@ -990,6 +999,11 @@ def test_live_coverage_gaps_and_unusable_states():
     terminal = adapter.collect()[-1]
     assert not terminal.health.usable and terminal.health.state == "blocked"
     assert "ws_http_429" in terminal.health.reasons[0]
+    # reálny beh 17. 11. 2026: po 403 runtime skončí (running=False) – dôvod nesmie zakryť „nebeží“
+    live.running, live.terminal = False, "ws_http_403"
+    rejected = adapter.collect()[-1]
+    assert not rejected.health.usable and rejected.health.state == "blocked"
+    assert "ws_http_403" in rejected.health.reasons[0], rejected.health.reasons
     # ticho na WS = STALE (views prázdne, zdroj nepoužiteľný)
     later = Clock(now + 100)
     quiet = FortunaAdapter(FakeEngine(), FakeLive(sync, later), clock=later, threads=False)
