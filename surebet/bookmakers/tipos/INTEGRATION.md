@@ -196,19 +196,26 @@ Voľby sú aj v paneli (`web.py` `SETTINGS`); zmena vyžaduje reštart procesu.
   z `https://tipkurz.etipos.sk/zapas/<id>`.
 - `status()` adaptéra (v `ingest_status.json`): `passes`, `live_polls`, `errors` po pruhoch, `blocked`,
   `game_types`, `http` (požiadavky, bajty, pauzy) a `hub`: `up`, `frame_age`, `subscribed`, `detail`
-  (zápasy z detailu), `in_flight`, `connects`, `frames`, `chars`, `pushes`, `refused`, `errors`, `timeouts`,
-  `resubscribes`, `lagging` (stratené správy odhalené zoznamom), `ignored`.
+  (zápasy z detailu), `no_offer` (odmietnuté zápasy bez trhu aj v zozname), `in_flight`, `connects`, `frames`,
+  `chars`, `pushes`, `refused`, `errors`, `timeouts`, `resubscribes`, `lagging` (stratené správy odhalené
+  zoznamom), `ignored`.
 - `blocked` = server vrátil 401/403 – adaptér už nič neposiela; nezvyšuj frekvenciu, zisti príčinu a reštartuj.
 - Veľa `fixture_suspended` v LIVE = zápasy v prestávke (`State 3`), nie chyba.
 
 ## Známe obmedzenia
 
 - Limit počtu odberov na spojenie servera nie je známy; meranie: všetky LIVE zápasy naraz (~70) bez plošného
-  odmietnutia. Ojedinelý zápas zoznamu (beh 2: 1 zo 73) dostáva `R: null` opakovane (nový pokus každých 30 s,
-  počíta `refused`) a ide len so zoznamovými trhmi – príčina NEOVERENÁ. Web sám odoberá len otvorený zápas.
+  odmietnutia. Server vracia `R: null` (počíta `refused`, nový pokus každých 30 s) pre zápasy, ktoré LIVE zoznam
+  ešte nesie, ale web pri nich píše „Udalosť už nie je aktívna“ (skončené, mŕtve snookerové zápasy; 17. 11. 2026
+  3033578 takto 21 min 45 s, 3026294 13 min a opakovane). Taký zápas bez trhu aj v zozname (`DetailsCount` 0, bez skupín) je
+  úplný s 0 trhmi (`no_offer`) a nedrží `pending`; odmietnutý zápas s trhmi v zozname ostáva neúplný
+  (`test_hub_refused_event_without_offer`). Web sám odoberá len otvorený zápas.
+- 17. 11. 2026 17:03–17:08:40 Tipos odmietal odber všetkých zápasov, `GetLiveInitData` vracal `Result 0` bez
+  tokenu a web hlásil „Chyba otvorenia webu“. Zber išiel zo zoznamu (`complete=False`, `pending`) a po výpadku
+  sa detail obnovil sám na tom istom spojení a s tým istým tokenom.
 - `GetLiveEventsWL` (~100 KB, bez kompresie) sa volá každé `TIPOS_LIVE_SEC=3` s (~1 200× za hodinu ≈ 120 MB/h);
-  15 s platí len keď detail pokrýva všetky zápasy, čo je zriedka – server odber niektorých zápasov zoznamu
-  odmieta (beh 2: 80 volaní za 5 min 25 s). Stránka sama volá rovnaký endpoint ~každé 2 s.
+  15 s platí, keď detail pokrýva všetky zápasy okrem `no_offer` (pred opravou ho trvalo blokovali neaktívne
+  zápasy zo zoznamu: beh 2 80 volaní za 5 min 25 s). Stránka sama volá rovnaký endpoint ~každé 2 s.
 - SignalR so všetkými LIVE zápasmi (~70) prenesie ~70 KB/s ≈ 250 MB/h (meranie 17. 11. 2026, 1 555 rámcov
   za 5 min 25 s). Limit servera ani dlhý beh (hodiny) NEOVERENÉ.
 - PRE-MATCH prechod ≈ 40 MB a ~70 požiadaviek; pri `TIPOS_CYCLE_SEC=180` ≈ 0,8 GB/h prenosu.

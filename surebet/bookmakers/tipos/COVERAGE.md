@@ -189,7 +189,7 @@ všetky úspešné.
 | Typy trhov | bez `GameIds` server posiela len hlavný trh; s typmi len vlastného športu chýbal „Zápas“ amerického futbalu → zjednotenie naprieč športmi; nový typ v `AvailableGames` spustí nové stiahnutie športu (test `test_paging_and_new_market_types`) |
 | Zrušené zápasy | odstránia sa len po úplnom prechode športu (test `test_snapshot_delta_removal_resync`, neúplný šport nič neodstráni) |
 | LIVE zápasy | jeden zoznam `GetLiveEventsWL` so všetkými LIVE zápasmi všetkých športov; žiadne stránkovanie |
-| LIVE trhy | odpoveď na `subscribeToEventDetail` je celý zápas; v zázname 5/5 zápasov `DetailsCount` = počet trhov v detaile (261), v behu 1 819 / 1 819; zápas, ktorého odber server odmietne (`R: null`), má len zoznamové trhy, `complete=False` a počíta sa v `pending.fixtures` |
+| LIVE trhy | odpoveď na `subscribeToEventDetail` je celý zápas; v zázname 5/5 zápasov `DetailsCount` = počet trhov v detaile (261), v behu 1 819 / 1 819; zápas, ktorého odber server odmietne (`R: null`), má len zoznamové trhy, `complete=False` a počíta sa v `pending.fixtures` – okrem zápasu bez trhu aj v zozname (web „Udalosť už nie je aktívna“), ten je úplný s 0 trhmi (`no_offer`) |
 | Nezávislé porovnanie | počty zápasov v HAR (hokej 173 = `UnpaginatedEventCount` 173, 12. 11. 2026) sedia s tým, čo zobrazuje web; vizuálne porovnanie počtov na webe so živým behom NEOVERENÉ |
 
 ## Dostupné verzus zbierané
@@ -251,8 +251,12 @@ všetky úspešné.
 
 ## Neznáme, medzery a nepodporované
 
-- Strop počtu SignalR odberov na spojenie neznámy (~70 naraz bez plošného odmietnutia); ojedinelé zápasy
-  server odmieta (`R: null`) z neznámeho dôvodu – idú so zoznamovými trhmi.
+- Strop počtu SignalR odberov na spojenie neznámy (~70 naraz bez plošného odmietnutia). `R: null` dostávajú
+  zápasy, ktoré LIVE zoznam ešte nesie, ale Tipos ich už neponúka (web „Udalosť už nie je aktívna“, overené
+  pri 3033578 a 3026294 17. 11. 2026; v starom kóde neúplné 21 min 45 s nepretržite, kým ho zoznam nevyradil,
+  resp. 13 min a znova); bez trhu v zozname sú
+  `no_offer` (úplné, 0 trhov). 17:03–17:08:40 Tipos odmietal všetky odbery (výpadok session služby, web
+  „Chyba otvorenia webu“) – zápasy išli zo zoznamu ako neúplné, detail sa obnovil sám.
 - Limit servera pri LIVE zozname každé 3 s, SignalR ~65 KB/s (~235–250 MB/h) a PRE-MATCH ~0,8–1 GB/h overený
   len behmi do 6 minút (0 chýb, 0 × 429/403). Stránka sama volá LIVE zoznam ~každé 2 s.
 - Či Tipos zráža daň/poplatok z výhry (vplyv na skutočný zisk surebetu) – NEOVERENÉ (aj `CLAUDE.md`).

@@ -947,6 +947,53 @@ def test_hub_refused_timeout_stale_and_reconnect():
     assert adapter._wake.is_set()
 
 
+def test_hub_refused_event_without_offer():
+    """Server odber odmietne (null) a zoznam nemá žiadny trh (DetailsCount 0, bez skupín; reálne: snooker
+    „Udalosť už nie je aktívna“ ostáva v LIVE zozname hodiny) -> nie je čo zbierať: zápas je úplný a nedrží pokrytie
+    ani zoznam na live_sec. Nové pokusy o RETRY_SEC bežia ďalej; keď server detail dá, použije sa; keď zoznam trh
+    znova ponúkne, zápas je opäť neúplný. Odmietnutý zápas s trhmi v zozname ostáva neúplný (test vyššie)."""
+    adapter, client, ws, conn, clock, snaps = _hub_setup()
+    states = dict(snaps)
+    states["3025507"] = dict(snaps["3025507"], DetailsCount=0, GameGroups=[])
+    _relist(client, states)
+    adapter.poll()
+    ws.refuse = {"3025507"}
+    _drain(adapter, conn)
+    store = OddsStore(clock=clock)
+    live = _pump(adapter, store)["live"][0]
+    by = {f.id: f for f in live.fixtures}
+    assert by["3025507"].complete and by["3025507"].markets == ()
+    assert all(f.complete for f in live.fixtures) and live.coverage.complete and not live.coverage.gaps
+    assert live.coverage.pending == {"fixtures": 0}
+    hub = adapter.status()["hub"]
+    assert hub["refused"] == 1 and hub["no_offer"] == 1 and hub["detail"] == 4
+    assert adapter._list_every() == HUB_LIST_SEC
+    # ďalší odber stále null -> stav sa nemení; server detail znova dá -> SignalR detail
+    sent = len(ws.sent)
+    _tick(adapter, client, conn, ws, clock, RETRY_SEC + 5, states)
+    assert [a[2] for m, a in ws.sent[sent:] if m == SUBSCRIBE] == [3025507]
+    assert adapter.status()["hub"]["no_offer"] == 1 and adapter.collect()[1].coverage.complete
+    ws.refuse = set()
+    _tick(adapter, client, conn, ws, clock, RETRY_SEC + 5, states)
+    fx = {f.id: f for f in _pump(adapter, store)["live"][0].fixtures}["3025507"]
+    assert fx.complete and {m.transport for m in fx.markets} == {"signalr"}
+    assert adapter.status()["hub"]["no_offer"] == 0
+    # opäť null, ale zoznam trh ponúka -> neúplný zápas zo zoznamu
+    adapter, client, ws, conn, clock, snaps = _hub_setup()
+    states = dict(snaps)
+    states["3025507"] = dict(snaps["3025507"], DetailsCount=0, GameGroups=[])
+    _relist(client, states)
+    adapter.poll()
+    ws.refuse = {"3025507"}
+    _drain(adapter, conn)
+    assert adapter.collect()[1].coverage.complete
+    _relist(client, snaps)
+    adapter.poll()
+    live = adapter.collect()[1]
+    assert not {f.id: f for f in live.fixtures}["3025507"].complete
+    assert live.coverage.pending == {"fixtures": 1} and adapter._list_every() == adapter.live_sec
+
+
 def test_signalr_protocol():
     """Rámce SignalR 2 (záznam aj syntetické chyby), handshake negotiate -> connect -> start, 401/403 = koniec,
     vlákno hubu po zablokovaní skončí bez ďalšieho pokusu a po bežnej chybe sa spojí znova."""

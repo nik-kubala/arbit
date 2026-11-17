@@ -104,6 +104,7 @@ class TiposAdapter(Adapter):
         self._subs: set[str] = set()
         self._inflight: dict[str, tuple[str, str | None, float]] = {}   # I volania -> (metóda, zápas, odoslané)
         self._retry: dict[str, float] = {}
+        self._refused: set[str] = set()          # posledný odber vrátil null (server detail zápasu nemá)
         self._suspect: dict[str, float] = {}     # zápas -> prvý zoznam, ktorý nesedel s detailom
         self._hub_stats: collections.Counter = collections.Counter()
 
@@ -271,8 +272,9 @@ class TiposAdapter(Adapter):
             covered = self._covered(self.clock()) and not self._suspect   # nezhodu overiť skôr
             return max(self.live_sec, HUB_LIST_SEC) if covered else self.live_sec
 
-    def _live_fixture(self, sport: str, event: dict, at: float) -> Fixture:
-        return mapping.live(sport, event, confirmed_at=at, max_age=self.live_max_age, observed_at=at)
+    def _live_fixture(self, sport: str, event: dict, at: float, no_offer: bool = False) -> Fixture:
+        fixture = mapping.live(sport, event, confirmed_at=at, max_age=self.live_max_age, observed_at=at)
+        return replace(fixture, complete=True) if no_offer else fixture
 
     def _detail_fixture(self, sport: str, event: dict, at: float, confirmed_at: float) -> Fixture:
         return mapping.live(sport, event, confirmed_at=confirmed_at, max_age=self.live_max_age, observed_at=at,
@@ -322,7 +324,8 @@ class TiposAdapter(Adapter):
         """Spojenie skončilo: detail bez živého spojenia sa nedá potvrdiť -> zápasy hneď zo zoznamu."""
         with self._lock:
             self._hub_up = False
-            for state in (self._detail, self._proof, self._subs, self._inflight, self._retry, self._suspect):
+            for state in (self._detail, self._proof, self._subs, self._inflight, self._retry, self._suspect,
+                          self._refused):
                 state.clear()
         self._wake.set()
 
@@ -370,6 +373,7 @@ class TiposAdapter(Adapter):
             plan.append((UNSUBSCRIBE, fid))
         for fid in [f for f in self._retry if f not in self._list]:
             del self._retry[fid]
+        self._refused &= self._list.keys()
         room -= len(plan)
         for fid in self._list:
             if room <= 0:
@@ -399,6 +403,8 @@ class TiposAdapter(Adapter):
                     self._hub_stats["errors" if error else "refused"] += 1
                     self._drop(fid)
                     self._retry[fid] = now + RETRY_SEC
+                    if not error and value is None:
+                        self._refused.add(fid)
             return
         _kind, method, args = m
         name = method.casefold()
@@ -419,6 +425,7 @@ class TiposAdapter(Adapter):
     def _set_detail(self, fid: str, event: dict, now: float) -> None:
         self._detail[fid] = Detail(event, now, mapping.live_declared(event, detail=True))
         self._proof[fid] = now
+        self._refused.discard(fid)
 
     def _drop(self, fid: str) -> None:
         self._subs.discard(fid)
@@ -442,8 +449,14 @@ class TiposAdapter(Adapter):
             return None
         return self._detail.get(fid)
 
+    def _no_offer(self, fid: str, event: dict) -> bool:
+        """Server odber odmietol (null) a ani zoznam nemá trh: nie je čo zbierať (web: „Udalosť už nie je aktívna“;
+        skončené zápasy a mŕtve snookerové zápasy, ktoré zoznam ešte nesie). Nový odber o RETRY_SEC to overuje."""
+        return fid in self._refused and not event.get("DetailsCount") and not event.get("GameGroups")
+
     def _covered(self, now: float) -> bool:
-        return self.hub is not None and self._hub_fresh(now) and all(self._usable(f, now) for f in self._list)
+        return self.hub is not None and self._hub_fresh(now) and all(
+            self._usable(f, now) or self._no_offer(f, e) for f, (_s, e, _a) in self._list.items())
 
     def _live_items(self, now: float) -> list[Item]:
         out = []
@@ -453,8 +466,9 @@ class TiposAdapter(Adapter):
                 out.append(Item(fid, ("detail", sid, mapping.live_key(d.event)), self._hub_at,
                                 functools.partial(self._detail_fixture, sid, d.event, d.at, self._hub_at)))
             else:
-                out.append(Item(fid, ("list", sid, mapping.live_key(event)), at,
-                                functools.partial(self._live_fixture, sid, event, at)))
+                empty = self._no_offer(fid, event)
+                out.append(Item(fid, ("list", sid, empty, mapping.live_key(event)), at,
+                                functools.partial(self._live_fixture, sid, event, at, empty)))
         return out
 
     # ------------------------------------------------------------------ rozhranie adaptéra
@@ -508,6 +522,7 @@ class TiposAdapter(Adapter):
         with self._lock:
             hub = {"up": self._hub_up, "frame_age": round(now - self._hub_at, 1) if self._hub_at else None,
                    "subscribed": len(self._subs), "detail": sum(1 for f in self._list if self._usable(f, now)),
+                   "no_offer": sum(1 for f, (_s, e, _a) in self._list.items() if self._no_offer(f, e)),
                    "in_flight": len(self._inflight), **self._hub_stats} if self.hub is not None else None
             return {"passes": self._passes, "last_pass_at": self._pass_at or None, "live_polls": self._polls,
                     "last_live_at": self._poll_at or None, "errors": dict(self._errors), "blocked": self._blocked,
@@ -572,7 +587,7 @@ class TiposAdapter(Adapter):
         for fid, (_sid, event, _at) in self._list.items():
             d = self._usable(fid, now)
             if d is None:
-                missing += 1
+                missing += not self._no_offer(fid, event)
                 markets += int(event.get("DetailsCount") or 0)
             else:
                 markets += int(d.declared or 0)
