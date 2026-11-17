@@ -20,6 +20,7 @@ Python scanner arbitráží: získava kurzy, páruje zápasy medzi stávkovkami,
 - `surebet/providers/`: prevod dát zdrojov do spoločných modelov; `live_ws.py` je live WebSocket, `live.py` REST záloha, `demo.py` offline ukážkové dáta.
 - `surebet/ingestion/`: spoločný kontrakt, store, most do arbitráže, pokrytie, sieťový export a `transport/` (SockJS/STOMP, Socket.IO rámce, JSON Patch, slušný HTTP klient). Neobsahuje nič špecifické pre stávkovku.
 - `surebet/bookmakers/<kľúč>/`: adaptér stávkovky (`INFO`, `mapping.py`, `adapter.build()`, `tests.py` s `recorded()`, `INTEGRATION.md`, `COVERAGE.md`, `VERIFICATION.md`). Vnútornosti Fortuny ostávajú v `surebet/fortuna*`, Tipsportu v `surebet/tipsport_feed`.
+- `surebet/inspector/`: lokálny inšpektor kurzov (`docs/odds-inspector.md`): číta iba exporty `/odds/v1` do vlastného `OddsStore` + `Tracker` (kanál zmien), SSE a vanilla JS v `static/` bez buildu, ručná arbitráž cez `bridge.export` → `merge_sources` → `find_surebets`. Nič nezbiera a nevolá stávkovky; `devsource.py` dáva lokálne testovacie dáta (`--demo`, `--replay <kľúč>`). Frontend nesmie obsahovať logiku konkrétnej stávkovky.
 - `.omp/skills/bookmaker-integration/`: postup integrácie ďalšej stávkovky (`/skill:bookmaker-integration <názov> <web> [záznamy]`), šablóny a kontrolné skripty.
 - `.github/`: CI a šablóna pull requestov. Nepridávaj závislosť aplikácie od týchto súborov.
 
@@ -40,6 +41,8 @@ Odporúčaný vývojový runtime: Python 3.11 alebo 3.14; použi `venv/` a pip. 
 | Prečo trh (ne)ide do arbitráže | `python -m surebet.ingestion explain <kľúč> <id zápasu>` |
 | Pokrytie zo záznamov (tabuľky do COVERAGE.md) | `python -m surebet.ingestion evidence <kľúč>` |
 | Kontrola integrácie stávkovky | `python .omp/skills/bookmaker-integration/scripts/check_integration.py <kľúč>` |
+| Inšpektor kurzov (dashboard, :8790) | `python -m surebet.inspector [--export URL]` |
+| Testovacie dáta pre inšpektor (:8771) | `python -m surebet.inspector.devsource --demo` |
 
 Samostatný build ani nakonfigurovaný lint/formátovač neexistuje. `web_setup` vytvára Linux systemd službu panela; `preset server`/`preset mac` menia `.env`. Nie sú to bezpečné testovacie príkazy.
 

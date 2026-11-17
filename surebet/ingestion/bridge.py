@@ -243,16 +243,22 @@ def one(store: OddsStore, bookmaker: str, fixture_id: str, live: bool, now: floa
     return _event(fx, source, bookmaker, now, Report(bookmaker, live, now), deadline=deadline)
 
 
+def describe(fx: Fixture, now: float) -> tuple[str | None, list[tuple[Market, str | None, str | None, str | None]]]:
+    """Rozhodnutie mosta pre jeden zápas bez väzby na store: (dôvod vyradenia zápasu, [(trh, kľúč, dôvod, detail)])."""
+    return _fixture_reason(fx, now), _decide(fx, now)
+
+
 def explain(store: OddsStore, bookmaker: str, fixture_id: str, now: float) -> dict | None:
     """Prečo sa zápas / jeho trhy (ne)dostali do arbitráže – na ladenie jedného prípadu."""
     hit = _chosen(store, bookmaker, now).get(fixture_id)
     if hit is None:
         return None
     fx, source, _deadline = hit
+    reason, rows = describe(fx, now)
     return {"fixture": fx.id, "name": fx.name, "source": source, "sport": fx.sport, "sport_raw": fx.sport_raw,
             "live": fx.live, "confirmed_age": round(now - fx.confirmed_at, 1), "max_age": fx.max_age,
-            "fixture_rejection": _fixture_reason(fx, now),
+            "fixture_rejection": reason,
             "markets": [{"id": m.id, "type_id": m.type_id, "name": m.name, "status": m.status, "key": key,
                          "rejection": why, "detail": detail,
                          "selections": [[s.id, s.name, s.role, s.price, s.status] for s in m.selections]}
-                        for m, key, why, detail in _decide(fx, now)]}
+                        for m, key, why, detail in rows]}

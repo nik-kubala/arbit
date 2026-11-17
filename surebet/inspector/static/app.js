@@ -1,0 +1,1152 @@
+"use strict";
+// Inšpektor kurzov – klient bez buildu. Stav drží server (inšpektor); prehliadač si pamätá len ohraničený
+// výrez kanála zmien (FEED_MAX) a práve otvorený zápas. Časy sú unix sekundy servera (S.off = posun hodín).
+
+const FEED_MAX = 1500;            // záznamov kanála v pamäti prehliadača (staršie: „Načítať staršie“)
+const FEED_HARD_MAX = 5000;       // strop aj po ručnom načítaní staršej histórie
+const TREE_GROUP_LIMIT = 200;     // zápasov na súťaž, kým používateľ nerozbalí viac
+const SEARCH_LIMIT = 300;
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
+const enc = encodeURIComponent;
+const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
+const norm = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+
+const S = {
+  off: 0, books: [], endpoints: [], configured: [], booksLoaded: false,
+  route: { view: "", bk: null, src: null, fid: null },
+  tree: null, treeVer: null, treeBk: null,
+  nav: { q: "", mode: "all", removed: true, open: new Set(), limits: {}, init: false },
+  feed: [], feedBk: null, feedEpoch: null, lastQ: 0, feedCap: FEED_MAX, unseen: 0, paused: false, oldestDone: false,
+  ff: { sport: "", mode: "all", group: "", onlyEv: false },
+  es: null,
+  ev: null, evKey: null, evMissing: false, prices: new Map(),
+  mk: { q: "", f: "all", closed: new Set() }, lower: "hist", raw: null,
+  right: "detail", diag: null,
+  arb: null, af: { state: "active", mode: "all", min: "", sort: "profit" },
+  pane: "nav",
+};
+const now = () => Date.now() / 1000 + S.off;
+
+// ------------------------------------------------------------------ formátovanie
+
+const SPORTS = { soccer: "Futbal", icehockey: "Hokej", tennis: "Tenis", basketball: "Basketbal", handball: "Hádzaná",
+  volleyball: "Volejbal", esports: "E-šport", tabletennis: "Stolný tenis", baseball: "Baseball", americanfootball: "Am. futbal",
+  mma: "MMA", boxing: "Box", darts: "Šípky", snooker: "Snooker", rugby: "Rugby", cricket: "Kriket", futsal: "Futsal" };
+const sportName = (sp, raw) => (sp && SPORTS[sp]) || sp || (raw ? `${raw} (nemapovaný)` : "Neznámy šport");
+const STATUS = { open: "aktívny", suspended: "pozastavený", closed: "uzavretý" };
+const FAMILIES = { winner: "Víťaz / 1X2", double_chance: "Dvojitá šanca", draw_no_bet: "Stávka bez remízy",
+  totals: "Počty (viac/menej)", handicap: "Handicap", btts: "Oba tímy skórujú" };
+const WHY = {
+  unclassified: "Bez overeného významu (Semantics) – trh sa len zbiera, do arbitráže nejde",
+  engine_unsupported: "Význam je opísaný, ale scanner takýto trh neporovnáva",
+  duplicate_key: "Viac trhov zápasu má ten istý kľúč scannera – vyradené pre nejednoznačnosť",
+  market_suspended: "Trh pozastavil zdroj",
+  market_closed: "Trh uzavrel zdroj",
+  stale: "Kurz je starší ako max_age (odvodené z času potvrdenia, nie hlásenie zdroja)",
+  clock_ahead: "Čas potvrdenia je v budúcnosti – hodiny zberača nesedia",
+  no_offered_selection: "Žiadny výber nemá ponúkaný kurz s rolou",
+};
+const FIXTURE_WHY = { started: "zápas už začal (PREMATCH kurzy sa po začiatku nepoužijú)", sport_unmapped: "šport nie je namapovaný na šport scannera",
+  no_participants: "chýbajú účastníci", no_start: "chýba čas začiatku", fixture_suspended: "zápas pozastavený zdrojom",
+  fixture_closed: "zápas uzavretý zdrojom" };
+const BOOK_STATE = { ok: "všetky zdroje použiteľné", partial: "časť zdrojov nepoužiteľná", degraded: "žiadny zdroj nie je použiteľný",
+  unreachable: "export zberača je nedostupný", waiting: "zapnutá, čaká sa na prvé dáta zo zberača" };
+
+// [popis, trieda farby, skupina filtra]
+const K = {
+  price_up: ["Kurz ↑", "up", "price"], price_down: ["Kurz ↓", "down", "price"],
+  price_offered: ["Kurz ponúknutý", "new", "price"], price_withdrawn: ["Kurz stiahnutý", "gone", "price"],
+  market_new: ["Nový trh", "new", "market"], market_removed: ["Trh odstránený", "gone", "market"],
+  market_suspended: ["Trh pozastavený", "lock", "market"], market_closed: ["Trh uzavretý", "gone", "market"],
+  market_reopened: ["Trh obnovený", "src", "market"], market_status: ["Stav trhu", "info", "market"],
+  market_redefined: ["Zmena významu", "lock", "market"],
+  sel_new: ["Nový výber", "new", "market"], sel_removed: ["Výber odstránený", "gone", "market"],
+  sel_status: ["Stav výberu", "lock", "market"], sel_redefined: ["Výber zmenený", "info", "market"],
+  event_new: ["Nový zápas", "new", "event"], event_removed: ["Zápas odstránený", "gone", "event"],
+  event_status: ["Stav zápasu", "info", "event"], event_live: ["Prechod do LIVE", "bad", "event"],
+  event_score: ["Skóre", "info", "event"], event_start: ["Zmena začiatku", "info", "event"],
+  src_snapshot: ["Snímka zdroja", "src", "src"], src_resync: ["Resynchronizácia", "src", "src"],
+  src_gap: ["Medzera v dávkach", "bad", "src"], src_error: ["Chyba čítania", "bad", "src"],
+  src_unreachable: ["Export nedostupný", "bad", "src"], src_reachable: ["Export dostupný", "src", "src"],
+  src_usable: ["Zdroj použiteľný", "src", "src"], src_unusable: ["Zdroj nepoužiteľný", "bad", "src"],
+  client: ["Klient", "bad", "src"],
+};
+
+function ago(sec) {
+  if (!isFinite(sec)) return "–";
+  sec = Math.max(0, sec);
+  if (sec < 60) return `${Math.floor(sec)}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ${String(Math.floor(sec % 60)).padStart(2, "0")}s`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ${String(Math.floor((sec % 3600) / 60)).padStart(2, "0")}m`;
+  return `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h`;
+}
+const agoEl = (ts, prefix = "pred ") => (ts ? `${prefix}<span data-ago="${ts}">${ago(now() - ts)}</span>` : "–");
+const pad = (n) => String(n).padStart(2, "0");
+function fmtT(ts, ms = false) {
+  if (!ts) return "–";
+  const d = new Date(ts * 1000);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${ms ? "." + Math.floor((ts % 1) * 10) : ""}`;
+}
+function fmtDate(ts) {
+  if (!ts) return "–";
+  const d = new Date(ts * 1000), t = new Date();
+  const day = d.toDateString() === t.toDateString() ? "dnes" : `${d.getDate()}.${d.getMonth() + 1}.`;
+  return `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+const fmtFull = (ts) => (ts ? new Date(ts * 1000).toLocaleString("sk-SK") : "–");
+function price(p) {
+  if (p === null || p === undefined || p === "") return "—";
+  if (typeof p !== "number") return esc(p);
+  return Math.abs(p * 100 - Math.round(p * 100)) > 1e-6 ? p.toFixed(3) : p.toFixed(2);
+}
+const fmtVal = (v) => (typeof v === "number" ? price(v) : STATUS[v] || (v === null || v === undefined ? "—" : String(v)));
+function semText(s) {
+  if (!s) return "—";
+  const bits = [`${FAMILIES[s.family] || s.family} (${s.way}-cestný)`, s.period, s.scope];
+  if (s.unit) bits.push(s.unit);
+  if (s.line !== null && s.line !== undefined) bits.push(`čiara ${s.line}`);
+  if (s.side) bits.push(`tím ${s.side}`);
+  return bits.join(" · ");
+}
+
+const I = {
+  search: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  ext: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
+  lock: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
+  car: '<svg class="car" width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5l9 7-9 7z"/></svg>',
+  up: '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><path d="M12 4l9 14H3z"/></svg>',
+  down: '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><path d="M12 20 3 6h18z"/></svg>',
+  bolt: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>',
+  pause: '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>',
+  play: '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4l13 8-13 8z"/></svg>',
+  warn: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3 2 21h20z"/><path d="M12 10v5M12 18v.5"/></svg>',
+};
+
+// ------------------------------------------------------------------ API
+
+async function api(path) {
+  const r = await fetch(path, { cache: "no-store" });
+  if (!r.ok) {
+    const err = new Error(`${r.status} ${path}`);
+    err.status = r.status;
+    throw err;
+  }
+  return r.json();
+}
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  return { status: r.status, data: await r.json() };
+}
+
+// ------------------------------------------------------------------ smerovanie
+
+function parseHash() {
+  const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (p[0] === "arb") return { view: "arb", bk: null, src: null, fid: null };
+  if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
+  return { view: "", bk: null, src: null, fid: null };
+}
+const go = (bk, src, fid) => { location.hash = `#/b/${enc(bk)}` + (src && fid ? `/${enc(src)}/${fid.split("/").map(enc).join("/")}` : ""); };
+
+function onRoute() {
+  const r = parseHash();
+  if (!r.view) {
+    if (!S.booksLoaded) return;
+    if (S.books.length) return go(S.books[0].bookmaker);
+    S.route = r;
+    closeStream();
+    renderTabs();
+    return renderEmpty();
+  }
+  const prev = S.route;
+  S.route = r;
+  renderTabs();
+  if (r.view === "arb") {
+    closeStream();
+    renderArbShell();
+    loadArb();
+    return;
+  }
+  if (prev.view !== "b" || prev.bk !== r.bk || !$(".ws")) {
+    buildWorkspace(r.bk);
+  }
+  if (prev.fid !== r.fid || prev.src !== r.src || prev.bk !== r.bk) {
+    S.ev = null; S.raw = null; S.evMissing = false; S.mk.closed = new Set();
+    if (S.right !== "detail") { S.right = "detail"; renderWsBar(); }
+    renderRightShell();
+    if (r.fid) {
+      loadEvent();
+      if (window.innerWidth <= 1180) setPane("detail");
+    }
+    markSelected();
+  }
+}
+
+// ------------------------------------------------------------------ stávkovky (záložky)
+
+async function loadBooks() {
+  try {
+    const d = await api("/api/books");
+    S.off = d.now - Date.now() / 1000;
+    S.books = d.books; S.endpoints = d.endpoints; S.configured = d.configured;
+    const first = !S.booksLoaded;
+    S.booksLoaded = true;
+    renderTabs();
+    if (first || !S.route.view) onRoute();
+    else if (S.route.view === "b") renderWsBar();
+    else if (S.route.view === "arb" && !S.arb) renderArbBody();
+    if (S.route.view === "" && !S.books.length) renderEmpty();
+  } catch (e) {
+    setConn("bad", "inšpektor nedostupný");
+  }
+}
+
+function bookState(b) { return b ? b.state : "waiting"; }
+
+function renderTabs() {
+  const el = $("#tabs");
+  const html = S.books.map((b) => {
+    const on = S.route.view === "b" && S.route.bk === b.bookmaker;
+    const tip = `${b.bookmaker} – ${BOOK_STATE[b.state] || b.state}${b.enabled ? "" : " (objavená v exporte, nie je v BOOKMAKERS)"}`;
+    return `<button class="tab${on ? " on" : ""}" role="tab" data-bk="${esc(b.bookmaker)}" title="${esc(tip)}">
+      <i class="dot ${esc(b.state)}"></i>${esc(b.name)}<span class="cnt">${b.fixtures}</span></button>`;
+  }).join("") + `<button class="tab arb${S.route.view === "arb" ? " on" : ""}" role="tab" data-arb="1">${I.bolt}Arbitráž</button>`;
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+$("#tabs").addEventListener("click", (e) => {
+  const t = e.target.closest(".tab");
+  if (!t) return;
+  if (t.dataset.arb) location.hash = "#/arb";
+  else go(t.dataset.bk);
+});
+
+function renderEmpty() {
+  const eps = S.endpoints.map((e) => `<tr><td class="mono">${esc(e.url)}</td><td>${esc(e.origin)}</td><td>${e.reachable === true ? '<span class="up">dostupný</span>' : e.reachable === false ? `<span class="down">nedostupný</span> <span class="muted">${esc(e.error || "")}</span>` : "čaká sa"}</td></tr>`).join("");
+  $("#app").innerHTML = `<div class="empty">
+    <h2>Žiadna stávkovka nie je aktívna</h2>
+    <p>Inšpektor zobrazuje len stávkovky zapnuté v <span class="mono">BOOKMAKERS</span> a zdroje, ktoré hlási pripojený export
+    <span class="mono">/odds/v1</span>. Sám nič nezbiera ani nesťahuje zo stávkoviek.</p>
+    <p class="muted">BOOKMAKERS: <span class="mono">${esc(S.configured.join(", ") || "(prázdne)")}</span></p>
+    ${eps ? `<table><tr><th>Export</th><th>Pôvod</th><th>Stav</th></tr>${eps}</table>` : "<p>Nie je nastavený žiadny export.</p>"}
+    <pre>BOOKMAKERS=fortuna INGEST_SERVE=1 python -m surebet.main      # scanner + export na :8770
+python -m surebet.inspector --export http://127.0.0.1:8771    # ďalší zberač
+python -m surebet.inspector.devsource                          # lokálne testovacie dáta</pre>
+    <p class="muted">Návod: docs/odds-inspector.md</p></div>`;
+}
+
+// ------------------------------------------------------------------ pracovná plocha stávkovky
+
+function buildWorkspace(bk) {
+  closeStream();
+  S.tree = null; S.treeVer = null; S.treeBk = bk;
+  S.nav = { q: "", mode: "all", removed: true, open: new Set(), limits: {}, init: false };
+  S.feed = []; S.feedBk = bk; S.lastQ = 0; S.unseen = 0; S.feedCap = FEED_MAX; S.oldestDone = false;
+  S.ff = { sport: "", mode: "all", group: "", onlyEv: false };
+  S.diag = null;
+  $("#app").innerHTML = `<section class="ws">
+    <div class="ws-bar" id="wsbar"></div>
+    <div class="cols" id="cols" data-pane="${S.pane}">
+      <aside class="col nav">
+        <div class="col-head">
+          <div class="row"><span class="col-title">Športy a zápasy</span><span class="spacer"></span><span id="navcount" class="muted mono"></span></div>
+          <label class="search">${I.search}<input id="navq" placeholder="Hľadať zápas, tím, súťaž, ID…" autocomplete="off"></label>
+          <div class="row">
+            <div class="seg" id="navmode"><button data-v="all" class="on">Všetko</button><button data-v="prematch">PREMATCH</button><button data-v="live">LIVE</button></div>
+            <label class="chk"><input type="checkbox" id="navrem" checked> odstránené</label>
+          </div>
+        </div>
+        <div class="scroll" id="navscroll"><div class="tree" id="tree"><div class="feed-foot">Načítavam zápasy…</div></div></div>
+      </aside>
+      <section class="col feed">
+        <div class="col-head">
+          <div class="row"><span class="col-title">Zmeny v reálnom čase</span><span class="spacer"></span>
+            <span id="feedrate" class="muted mono"></span>
+            <button class="btn" id="feedpause" title="Pozastaviť vykresľovanie (záznamy sa ďalej prijímajú)">${I.pause}Pauza</button></div>
+          <div class="row">
+            <div class="seg" id="feedmode"><button data-v="all" class="on">Všetko</button><button data-v="prematch">PRE</button><button data-v="live">LIVE</button></div>
+            <select class="sel" id="feedgroup" title="Typ zmeny"><option value="">Všetky typy</option><option value="price">Kurzy</option>
+              <option value="market">Trhy a výbery</option><option value="event">Zápasy</option><option value="src">Zdroj a spojenie</option></select>
+            <select class="sel" id="feedsport" title="Šport"><option value="">Všetky športy</option></select>
+            <label class="chk"><input type="checkbox" id="feedev"> len vybraný zápas</label>
+          </div>
+        </div>
+        <div class="scroll" id="feedscroll"><div class="feed-list" id="feed"></div>
+          <div class="feed-foot"><button class="btn" id="feedolder">Načítať staršie</button></div></div>
+      </section>
+      <section class="col detail"><div class="scroll" id="detailscroll"><div id="right"></div></div></section>
+    </div></section>`;
+  wireWorkspace();
+  renderWsBar();
+  renderRightShell();
+  loadTree(true);
+  startFeed();
+}
+
+function renderWsBar() {
+  const el = $("#wsbar");
+  if (!el) return;
+  const b = S.books.find((x) => x.bookmaker === S.route.bk);
+  if (!b) {
+    el.innerHTML = `<h1>${esc(S.route.bk)}</h1><span class="chip bad">stávkovka nie je zapnutá ani ju nehlási žiadny export</span>`;
+    return;
+  }
+  const srcs = b.sources.map((s) => {
+    const cls = s.usable ? "ok" : s.reachable === false ? "bad" : "warn";
+    const tip = [`stav: ${s.state}`, ...s.reasons, `epocha ${s.epoch || "–"} · seq ${s.seq ?? "–"}`, s.endpoint ? `export ${s.endpoint}` : ""].filter(Boolean).join("\n");
+    return `<span class="chip ${cls}" title="${esc(tip)}"><i class="dot ${s.usable ? "ok" : cls === "bad" ? "unreachable" : "partial"}"></i><b>${esc(s.source)}</b>
+      ${s.fixtures} zápasov${s.live ? ` · ${s.live} LIVE` : ""} · ${s.usable ? "použiteľný" : esc(s.state)}${s.age !== null ? ` · dávka pred ${ago(s.age)}` : ""}</span>`;
+  }).join("");
+  const right = S.right;
+  el.innerHTML = `<h1>${esc(b.name)}</h1>
+    <span class="chip" title="Identita v scanneri / rodina stávkovky">${esc(b.bookmaker)}${b.family !== b.bookmaker ? ` · rodina ${esc(b.family)}` : ""}</span>
+    <span class="chip ${b.enabled ? "" : "warn"}">${b.enabled ? `zapnutá (BOOKMAKERS: ${esc(b.key)})` : "objavená v exporte"}</span>
+    ${srcs || `<span class="chip warn"><i class="dot waiting"></i>${esc(BOOK_STATE[b.state] || b.state)}</span>`}
+    ${b.endpoint_error ? `<span class="chip bad" title="${esc(b.endpoint_error)}">export: ${esc(b.endpoint_error.slice(0, 60))}</span>` : ""}
+    <span class="spacer"></span>
+    <div class="seg mswitch" id="mswitch"><button data-v="nav" class="${S.pane === "nav" ? "on" : ""}">Zápasy</button><button data-v="feed" class="${S.pane === "feed" ? "on" : ""}">Zmeny</button><button data-v="detail" class="${S.pane === "detail" ? "on" : ""}">Detail</button></div>
+    <div class="seg" id="rightmode"><button data-v="detail" class="${right === "detail" ? "on" : ""}">Zápas</button><button data-v="diag" class="${right === "diag" ? "on" : ""}">Diagnostika</button></div>`;
+}
+
+function setPane(p) {
+  S.pane = p;
+  const c = $("#cols");
+  if (c) { c.dataset.pane = p; c.classList.toggle("show-feed", p === "feed"); }
+  $$("#mswitch button").forEach((b) => b.classList.toggle("on", b.dataset.v === p));
+}
+
+function segSet(seg, v) { $$("button", seg).forEach((b) => b.classList.toggle("on", b.dataset.v === v)); }
+
+function wireWorkspace() {
+  $("#wsbar").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.parentElement.id === "mswitch") setPane(b.dataset.v);
+    if (b.parentElement.id === "rightmode") {
+      S.right = b.dataset.v;
+      segSet(b.parentElement, S.right);
+      if (window.innerWidth <= 1180) setPane("detail");
+      renderRightShell();
+      if (S.right === "diag") loadDiag(); else if (S.route.fid) loadEvent();
+    }
+  });
+  let qT;
+  $("#navq").addEventListener("input", (e) => { clearTimeout(qT); qT = setTimeout(() => { S.nav.q = e.target.value.trim(); renderTree(); }, 120); });
+  $("#navmode").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.nav.mode = b.dataset.v; segSet(e.currentTarget, S.nav.mode); renderTree(); });
+  $("#navrem").addEventListener("change", (e) => { S.nav.removed = e.target.checked; renderTree(); });
+  $("#tree").addEventListener("click", (e) => {
+    const ev = e.target.closest(".ev");
+    if (ev) return go(S.route.bk, ev.dataset.src, ev.dataset.fid);
+    const more = e.target.closest("[data-more]");
+    if (more) { S.nav.limits[more.dataset.more] = (S.nav.limits[more.dataset.more] || TREE_GROUP_LIMIT) + 500; return renderTree(); }
+    const th = e.target.closest(".th");
+    if (th) { const k = th.dataset.k; S.nav.open.has(k) ? S.nav.open.delete(k) : S.nav.open.add(k); renderTree(); }
+  });
+  $("#feedmode").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.ff.mode = b.dataset.v; segSet(e.currentTarget, S.ff.mode); renderFeed(); });
+  $("#feedgroup").addEventListener("change", (e) => { S.ff.group = e.target.value; renderFeed(); });
+  $("#feedsport").addEventListener("change", (e) => { S.ff.sport = e.target.value; renderFeed(); });
+  $("#feedev").addEventListener("change", (e) => { S.ff.onlyEv = e.target.checked; renderFeed(); });
+  $("#feedpause").addEventListener("click", () => {
+    S.paused = !S.paused;
+    $("#feedpause").innerHTML = S.paused ? `${I.play}Pokračovať` : `${I.pause}Pauza`;
+    if (!S.paused) renderFeed();
+  });
+  $("#feedolder").addEventListener("click", loadOlder);
+  $("#feed").addEventListener("click", (e) => {
+    const r = e.target.closest(".fe[data-f]");
+    if (r) go(r.dataset.b, r.dataset.s, r.dataset.f);
+  });
+  $("#feedscroll").addEventListener("scroll", (e) => { if (e.target.scrollTop < 8 && S.unseen && !S.paused) renderFeed(); });
+}
+
+// ------------------------------------------------------------------ strom zápasov
+
+async function loadTree(force = false) {
+  const bk = S.route.bk;
+  if (!bk || S.route.view !== "b") return;
+  try {
+    const d = await api(`/api/tree?bk=${enc(bk)}${!force && S.treeVer !== null ? `&version=${S.treeVer}` : ""}`);
+    if (bk !== S.route.bk) return;
+    if (d.same) return;
+    S.tree = d.events; S.treeVer = d.version;
+    if (!S.nav.init && S.tree.length) {
+      S.nav.init = true;
+      const sports = new Set(S.tree.map(sportKey));
+      if (S.tree.length <= 80) sports.forEach((s) => S.nav.open.add("S:" + s));
+      else S.nav.open.add("S:" + sportKey(S.tree[0]));
+    }
+    renderTree();
+    fillSportFilter();
+  } catch (e) {
+    if ($("#tree") && !S.tree) $("#tree").innerHTML = `<div class="feed-foot">Strom sa nepodarilo načítať (${esc(e.message)}).</div>`;
+  }
+}
+let treeTimer = null;
+function scheduleTree() { if (!treeTimer) treeTimer = setTimeout(() => { treeTimer = null; loadTree(); }, 1000); }
+
+const sportKey = (e) => e.sport || "raw:" + e.sport_raw;
+function evPass(e) {
+  if (S.nav.mode === "live" && !e.live) return false;
+  if (S.nav.mode === "prematch" && e.live) return false;
+  if (!S.nav.removed && e.removed) return false;
+  return true;
+}
+function evOrder(a, b) {
+  return (!!a.removed - !!b.removed) || (b.live - a.live) || ((a.start || 9e12) - (b.start || 9e12)) || a.name.localeCompare(b.name);
+}
+
+function evRow(e, ctx) {
+  const on = S.route.fid === e.id && S.route.src === e.src;
+  const n = now();
+  const t = e.live ? '<span class="live-b">LIVE</span>' : e.start ? `${fmtDate(e.start).replace(" ", "<br>")}` : "–";
+  const sub = ctx ? `${esc(sportName(e.sport, e.sport_raw))} · ${esc(e.comp)}`
+    : e.live ? `${esc(e.score || "")}${e.clock ? ` · ${esc(e.clock)}` : ""}${e.status !== "open" ? ` · ${STATUS[e.status] || e.status}` : ""}`
+    : `${e.status !== "open" ? `${STATUS[e.status] || e.status} · ` : ""}${e.start ? fmtFull(e.start) : "bez začiatku"}`;
+  const isNew = e.new && n - e.new < 120;
+  return `<div class="ev${on ? " on" : ""}${e.removed ? " removed" : ""}" data-src="${esc(e.src)}" data-fid="${esc(e.id)}" title="${esc(`${e.name}\nID ${e.id} · zdroj ${e.src}`)}">
+    <span class="ev-t">${t}</span>
+    <div style="min-width:0"><div class="ev-n">${esc(e.name)}</div><div class="ev-s">${sub || "&nbsp;"}</div></div>
+    <div class="ev-r"><span>${e.markets} tr.</span><span>${isNew ? `<span class="tag new" data-until="${e.new + 120}">NOVÝ</span>` : e.removed ? '<span class="tag gone">odstr.</span>' : `<span class="dim">${esc(e.src)}</span>`}</span></div></div>`;
+}
+
+function renderTree() {
+  const el = $("#tree");
+  if (!el || !S.tree) return;
+  const list = S.tree.filter(evPass);
+  $("#navcount").textContent = `${list.filter((e) => !e.removed).length} zápasov`;
+  if (!S.tree.length) {
+    el.innerHTML = `<div class="feed-foot">Zdroj zatiaľ nehlási žiadne zápasy.</div>`;
+    return;
+  }
+  const q = norm(S.nav.q);
+  if (q) {
+    const hits = list.filter((e) => norm(`${e.name} ${e.home || ""} ${e.away || ""} ${e.comp} ${e.id} ${e.sport_raw} ${sportName(e.sport, e.sport_raw)}`).includes(q)).sort(evOrder);
+    el.innerHTML = hits.length
+      ? hits.slice(0, SEARCH_LIMIT).map((e) => evRow(e, true)).join("") + (hits.length > SEARCH_LIMIT ? `<div class="feed-foot">a ďalších ${hits.length - SEARCH_LIMIT} – spresni hľadanie</div>` : "")
+      : `<div class="feed-foot">Nič sa nenašlo pre „${esc(S.nav.q)}“.</div>`;
+    return;
+  }
+  const sports = new Map();
+  for (const e of list) {
+    const sk = sportKey(e);
+    let sp = sports.get(sk);
+    if (!sp) sports.set(sk, (sp = { name: sportName(e.sport, e.sport_raw), comps: new Map(), n: 0, live: 0 }));
+    sp.n++; sp.live += e.live && !e.removed ? 1 : 0;
+    const ck = e.comp || "(bez súťaže)";
+    if (!sp.comps.has(ck)) sp.comps.set(ck, []);
+    sp.comps.get(ck).push(e);
+  }
+  const sel = S.tree.find((e) => e.id === S.route.fid && e.src === S.route.src);
+  if (sel) { S.nav.open.add("S:" + sportKey(sel)); S.nav.open.add(`C:${sportKey(sel)}|${sel.comp || "(bez súťaže)"}`); }
+  const out = [];
+  for (const [sk, sp] of [...sports.entries()].sort((a, b) => b[1].n - a[1].n)) {
+    const so = S.nav.open.has("S:" + sk);
+    out.push(`<div class="tg"><div class="th${so ? " open" : ""}" data-k="S:${esc(sk)}">${I.car}${esc(sp.name)}<span class="n">${sp.live ? `<span class="lv">${sp.live} LIVE</span>` : ""}${sp.n}</span></div>`);
+    if (so) {
+      for (const [ck, evs] of [...sp.comps.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const key = `C:${sk}|${ck}`;
+        const co = S.nav.open.has(key) || sp.comps.size === 1;
+        const live = evs.filter((e) => e.live && !e.removed).length;
+        out.push(`<div class="th comp${co ? " open" : ""}" data-k="${esc(key)}">${I.car}${esc(ck)}<span class="n">${live ? `<span class="lv">${live} LIVE</span>` : ""}${evs.length}</span></div>`);
+        if (co) {
+          const lim = S.nav.limits[key] || TREE_GROUP_LIMIT;
+          evs.sort(evOrder);
+          out.push(evs.slice(0, lim).map((e) => evRow(e, false)).join(""));
+          if (evs.length > lim) out.push(`<div class="more"><button data-more="${esc(key)}">Zobraziť ďalších ${Math.min(500, evs.length - lim)} z ${evs.length - lim}</button></div>`);
+        }
+      }
+    }
+    out.push("</div>");
+  }
+  el.innerHTML = out.join("") || `<div class="feed-foot">Filter neponecháva žiadny zápas.</div>`;
+}
+
+function markSelected() {
+  $$("#tree .ev.on").forEach((x) => x.classList.remove("on"));
+  if (S.route.fid) $$("#tree .ev").forEach((x) => { if (x.dataset.fid === S.route.fid && x.dataset.src === S.route.src) x.classList.add("on"); });
+  if (S.tree) renderTree();
+  if (S.ff.onlyEv) renderFeed();
+  else $$("#feed .fe[data-f]").forEach((x) => x.classList.toggle("sel", x.dataset.f === S.route.fid && x.dataset.s === S.route.src));
+}
+
+function fillSportFilter() {
+  const sel = $("#feedsport");
+  if (!sel || !S.tree) return;
+  const sports = [...new Set(S.tree.map((e) => e.sport || e.sport_raw))].sort();
+  const html = `<option value="">Všetky športy</option>` + sports.map((s) => `<option value="${esc(s)}"${s === S.ff.sport ? " selected" : ""}>${esc(sportName(s, s))}</option>`).join("");
+  if (sel.dataset.h !== html) { sel.innerHTML = html; sel.dataset.h = html; }
+}
+
+// ------------------------------------------------------------------ kanál zmien
+
+function closeStream() { if (S.es) { S.es.close(); S.es = null; } }
+
+async function startFeed() {
+  const bk = S.route.bk;
+  try {
+    const d = await api(`/api/feed?bk=${enc(bk)}&limit=300`);
+    if (bk !== S.route.bk) return;
+    S.feedEpoch = d.epoch;
+    S.feed = d.entries;                              // od najnovších
+    S.lastQ = d.seq;
+    renderFeed();
+    openStream(bk, d.seq);
+  } catch (e) {
+    setConn("bad", "kanál nedostupný");
+    setTimeout(() => { if (S.route.bk === bk && !S.es) startFeed(); }, 3000);
+  }
+}
+
+function openStream(bk, after) {
+  closeStream();
+  const es = new EventSource(`/api/stream?bk=${enc(bk)}&epoch=${enc(S.feedEpoch || "")}&after=${after}`);
+  S.es = es;
+  es.addEventListener("hello", (m) => {
+    const d = JSON.parse(m.data);
+    setConn("live", "živý kanál");
+    if (S.feedEpoch && d.epoch !== S.feedEpoch) {
+      // inšpektor bol reštartovaný: starý kanál neplatí, história sa načíta znova
+      sysEntry("Inšpektor bol reštartovaný – kanál zmien začína odznova; staršie záznamy boli z predošlého behu.");
+      S.feedEpoch = d.epoch;
+      S.lastQ = d.after;
+      // záznamy starého behu majú iné seq: ostanú len správy klienta; história nového behu = seq ≤ after
+      S.feed = S.feed.filter((x) => x.k === "client");
+      api(`/api/feed?bk=${enc(bk)}&before=${d.after + 1}&limit=300`).then((f) => {
+        S.feed = S.feed.concat(f.entries);
+        renderFeed();
+      });
+      loadTree(true);
+      if (S.route.fid) loadEvent();
+    }
+  });
+  es.addEventListener("entries", (m) => onEntries(JSON.parse(m.data)));
+  es.addEventListener("gap", (m) => {
+    const d = JSON.parse(m.data);
+    sysEntry(`Medzera v kanáli: záznamy po #${d.after} až pred #${d.oldest} už server nemá (prehliadač nestíhal alebo bol odpojený). Aktuálny stav zápasov je správny, chýba len história zmien.`);
+    loadTree(true);
+    if (S.route.fid) loadEvent();
+  });
+  es.onerror = () => setConn("wait", "obnovuje spojenie…");
+}
+
+function sysEntry(msg) {
+  S.feed.unshift({ q: 0, t: now(), k: "client", b: S.route.bk, s: "", x: msg });
+  renderFeed();
+}
+
+const rateWin = [];
+function onEntries(rows) {
+  const fresh = rows.filter((r) => r.q > S.lastQ);
+  if (!fresh.length) return;
+  S.lastQ = fresh[fresh.length - 1].q;
+  let touchEv = false, touchTree = false;
+  const t = now();
+  for (const r of fresh) {
+    rateWin.push(t);
+    if (r.f && r.f === S.route.fid && r.s === S.route.src) touchEv = true;
+    if (r.k.startsWith("event_") || r.k.startsWith("src_") || r.k === "market_new" || r.k === "market_removed") touchTree = true;
+  }
+  fresh.reverse();
+  S.feed = fresh.concat(S.feed);
+  if (S.feed.length > S.feedCap) S.feed.length = S.feedCap;
+  if (touchEv) scheduleEvent();
+  if (touchTree) scheduleTree();
+  if (S.right === "diag" && fresh.some((r) => r.k.startsWith("src_"))) scheduleDiag();
+  const sc = $("#feedscroll");
+  if (S.paused || (sc && sc.scrollTop > 8)) {
+    S.unseen += fresh.filter(feedPass).length;
+    showPill();
+    return;
+  }
+  prependFeed(fresh);
+}
+
+function feedPass(e) {
+  const f = S.ff;
+  const sys = e.k.startsWith("src_") || e.k === "client";
+  if (f.group && (K[e.k] || [])[2] !== f.group) return false;
+  if (sys) return !f.onlyEv;
+  if (f.mode === "live" && !e.l) return false;
+  if (f.mode === "prematch" && e.l) return false;
+  if (f.sport && e.sp !== f.sport) return false;
+  if (f.onlyEv && !(e.f === S.route.fid && e.s === S.route.src)) return false;
+  return true;
+}
+
+function feRow(e) {
+  const [label, cls] = K[e.k] || [e.k, "info"];
+  const tip = `#${e.q} · prijaté inšpektorom ${fmtFull(e.t)}${e.ot ? `\npozorované zberačom ${fmtFull(e.ot)}` : ""}${e.st ? `\nčas zdroja ${fmtFull(e.st)}` : ""}`;
+  if (e.k.startsWith("src_") || e.k === "client") {
+    return `<div class="fe sys${cls === "bad" ? " bad" : ""}" title="${esc(tip)}"><span class="fe-t">${fmtT(e.t, true)}</span>
+      <div class="fe-main"><span class="fe-k k-${cls}" style="display:inline-flex"><i></i>${label}</span>
+      ${e.s ? `<span class="tag">${esc(e.s)}</span>` : ""} ${esc(e.x || "")}</div></div>`;
+  }
+  let val = "";
+  if (e.k === "price_up" || e.k === "price_down") {
+    const d = e.n - e.o;
+    val = ` <span class="num">${price(e.o)}</span> → <b class="num ${cls}">${price(e.n)}</b> <span class="num ${cls}">${d > 0 ? "+" : ""}${d.toFixed(2)}</span>`;
+  } else if ("o" in e || "n" in e) {
+    val = ` ${"o" in e ? `<span class="num">${esc(fmtVal(e.o))}</span> → ` : ""}<b class="num">${esc(fmtVal(e.n))}</b>`;
+  }
+  const mk = [e.mn, e.sn].filter(Boolean).map(esc).join(" › ");
+  const sel = e.f === S.route.fid && e.s === S.route.src ? " sel" : "";
+  return `<div class="fe${sel}" data-b="${esc(e.b)}" data-s="${esc(e.s)}" data-f="${esc(e.f)}" title="${esc(tip)}">
+    <span class="fe-t">${fmtT(e.t, true)}</span>
+    <span class="fe-k k-${cls}"><i></i>${label}</span>
+    <div class="fe-main"><div class="fe-ev">${e.l ? '<span class="live-b">LIVE</span> ' : ""}${esc(e.e || e.f)}
+      <span class="ctx">· ${esc(sportName(e.sp, e.sp))}${e.c ? ` · ${esc(e.c)}` : ""}${e.rs ? ' · <span class="tag rs" title="Zmena zistená porovnaním po resynchronizácii – medzikroky nie sú známe">resync</span>' : ""}</span></div>
+      <div class="fe-mk">${mk || ""}${val}${e.x ? ` <span class="dim">${esc(e.x)}</span>` : ""}</div></div></div>`;
+}
+
+function renderFeed() {
+  const el = $("#feed");
+  if (!el) return;
+  S.unseen = 0;
+  hidePill();
+  const rows = S.feed.filter(feedPass);
+  el.innerHTML = rows.length ? rows.map(feRow).join("")
+    : `<div class="feed-foot">${S.feed.length ? "Filter neponecháva žiadnu zmenu." : "Zatiaľ žiadne zmeny. Kanál zobrazí každú novú zmenu kurzu, trhu, zápasu alebo zdroja."}</div>`;
+  const older = $("#feedolder");
+  if (older) older.disabled = S.oldestDone || S.feed.length >= FEED_HARD_MAX;
+}
+
+function prependFeed(fresh) {
+  const el = $("#feed");
+  if (!el) return;
+  const rows = fresh.filter(feedPass);
+  if (!rows.length) return;
+  if (!el.querySelector(".fe")) return renderFeed();
+  el.insertAdjacentHTML("afterbegin", rows.map(feRow).join(""));
+  while (el.childElementCount > S.feedCap) el.lastElementChild.remove();
+}
+
+function showPill() {
+  let p = $("#feedpill");
+  if (!S.unseen) return;
+  if (!p) {
+    p = document.createElement("button");
+    p.id = "feedpill"; p.className = "fe-pill";
+    p.addEventListener("click", () => { $("#feedscroll").scrollTop = 0; if (S.paused) $("#feedpause").click(); else renderFeed(); });
+    $("#feedscroll").prepend(p);
+  }
+  p.textContent = `${S.unseen} ${S.paused ? "nových počas pauzy" : "nových zmien"} ↑`;
+}
+function hidePill() { const p = $("#feedpill"); if (p) p.remove(); }
+
+async function loadOlder() {
+  const real = S.feed.filter((e) => e.q > 0);
+  const before = real.length ? real[real.length - 1].q : S.lastQ + 1;
+  const d = await api(`/api/feed?bk=${enc(S.route.bk)}&before=${before}&limit=300`);
+  if (d.epoch !== S.feedEpoch) return;
+  if (!d.entries.length) { S.oldestDone = true; $("#feedolder").textContent = "Staršie záznamy server nemá"; }
+  S.feedCap = Math.min(FEED_HARD_MAX, Math.max(S.feedCap, S.feed.length + d.entries.length));
+  S.feed = S.feed.concat(d.entries).slice(0, S.feedCap);
+  renderFeed();
+}
+
+// ------------------------------------------------------------------ detail zápasu
+
+function renderRightShell() {
+  const el = $("#right");
+  if (!el) return;
+  if (S.right === "diag") {
+    el.innerHTML = `<div class="detail-body" id="diag"><div class="feed-foot">Načítavam diagnostiku…</div></div>`;
+    return;
+  }
+  if (!S.route.fid) {
+    el.innerHTML = `<div class="empty"><h2>Vyber zápas</h2><p>Klikni na zápas v strome vľavo alebo na ľubovoľnú zmenu v kanáli.
+      Detail ukáže všetky trhy a kurzy, ich pohyb, vek, stav a prečo (ne)idú do arbitráže.</p></div>`;
+    return;
+  }
+  el.innerHTML = `<div class="detail-body">
+    <div id="evhead"><div class="feed-foot">Načítavam zápas…</div></div>
+    <div class="mk-tools hidden" id="mktools">
+      <label class="search">${I.search}<input id="mkq" placeholder="Hľadať trh, výber, typ, ID…" autocomplete="off" value="${esc(S.mk.q)}"></label>
+      <div class="seg" id="mkf"></div>
+      <button class="btn" id="mkall" title="Rozbaliť / zbaliť skupiny">±</button>
+    </div>
+    <div id="mkgroups"></div>
+    <div id="lower" class="hidden">
+      <div class="subtabs" id="lowtabs"></div>
+      <div id="lowbody" style="padding-top:8px"></div>
+    </div></div>`;
+  let qT;
+  $("#mkq").addEventListener("input", (e) => { clearTimeout(qT); qT = setTimeout(() => { S.mk.q = e.target.value.trim(); renderMarkets(); }, 120); });
+  $("#mkf").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.mk.f = b.dataset.v; renderMarkets(); });
+  $("#mkall").addEventListener("click", () => {
+    const keys = $$("#mkgroups .grp").map((g) => g.dataset.g);
+    const allClosed = keys.every((k) => S.mk.closed.has(k));
+    S.mk.closed = allClosed ? new Set() : new Set(keys);
+    renderMarkets();
+  });
+  $("#mkgroups").addEventListener("click", (e) => {
+    const h = e.target.closest(".grp-h");
+    if (!h) return;
+    const g = h.parentElement.dataset.g;
+    S.mk.closed.has(g) ? S.mk.closed.delete(g) : S.mk.closed.add(g);
+    h.parentElement.classList.toggle("open");
+  });
+  $("#lowtabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.lower = b.dataset.v; renderLower(); });
+  $("#evhead").addEventListener("click", (e) => {
+    const a = e.target.closest("[data-go]");
+    if (a) go(S.route.bk, a.dataset.go, S.route.fid);
+  });
+}
+
+let evTimer = null, evLast = 0, evBusy = false;
+function scheduleEvent() {
+  if (evTimer) return;
+  const wait = Math.max(250, 800 - (Date.now() - evLast));
+  evTimer = setTimeout(() => { evTimer = null; loadEvent(); }, wait);
+}
+async function loadEvent() {
+  const { bk, src, fid } = S.route;
+  if (!fid || S.right !== "detail" || evBusy) return;
+  evBusy = true; evLast = Date.now();
+  try {
+    const d = await api(`/api/event?bk=${enc(bk)}&src=${enc(src)}&fid=${enc(fid)}`);
+    if (fid !== S.route.fid || src !== S.route.src) return;
+    S.off = d.now - Date.now() / 1000;
+    S.ev = d; S.evMissing = false;
+    renderEvent();
+  } catch (e) {
+    if (e.status === 404 && fid === S.route.fid) {
+      S.evMissing = true;
+      $("#evhead").innerHTML = `<div class="banner warn">${I.warn}<div>Zápas <span class="mono">${esc(fid)}</span> (zdroj ${esc(src)}) inšpektor nepozná:
+        zdroj ho odstránil pred viac než 30 min, zberač bol reštartovaný, alebo odkaz patrí inému behu.</div></div>`;
+      $("#mktools").classList.add("hidden"); $("#mkgroups").innerHTML = ""; $("#lower").classList.add("hidden");
+    }
+  } finally { evBusy = false; }
+}
+
+function linkBlock(l) {
+  if (l.url && l.kind === "source") return `<a class="btn primary" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${I.ext}Otvoriť u stávkovky</a><span class="note">${esc(l.note)}</span>`;
+  if (l.url) return `<a class="btn" href="${esc(l.url)}" target="_blank" rel="noopener noreferrer">${I.ext}Hlavná stránka stávkovky</a><span class="note">${esc(l.note)}</span>`;
+  return `<button class="btn" disabled>${I.ext}Odkaz nie je k dispozícii</button><span class="note">${esc(l.note)}</span>`;
+}
+
+function renderEvent() {
+  const d = S.ev;
+  if (!d) return;
+  const n = now();
+  const ss = d.source_state;
+  const banners = [];
+  if (d.removed_at) banners.push(`<div class="banner bad">${I.warn}<div>Zdroj zápas odstránil ${agoEl(d.removed_at)}${d.removed_why ? ` (${esc(d.removed_why)})` : ""}. Zobrazený je posledný známy stav – kurzy nie sú aktívne.</div></div>`);
+  if (ss && !ss.usable) banners.push(`<div class="banner bad">${I.warn}<div>Zdroj <b>${esc(d.source)}</b> je nepoužiteľný (${esc(ss.state)}${ss.reasons.length ? ": " + esc(ss.reasons.join("; ")) : ""}). Kurzy nie sú potvrdené a do arbitráže nejdú.</div></div>`);
+  if (!ss && !d.removed_at) banners.push(`<div class="banner warn">${I.warn}<div>Store inšpektora zdroj momentálne nepozná (resynchronizácia alebo reštart zberača).</div></div>`);
+  if (d.fixture_rejection && !d.removed_at) banners.push(`<div class="banner warn">${I.warn}<div>Zápas nejde do arbitráže: ${esc(FIXTURE_WHY[d.fixture_rejection] || d.fixture_rejection)}.</div></div>`);
+  const also = d.also_in.length ? `<span class="note">Aj v zdroji: ${d.also_in.map((s) => `<a href="javascript:void 0" data-go="${esc(s)}">${esc(s)}</a>`).join(", ")}</span>` : "";
+  $("#evhead").innerHTML = `<div class="hero">
+      <div class="meta">${d.live ? '<span class="live-b">LIVE</span>' : '<span class="tag">PREMATCH</span>'}
+        <span>${esc(sportName(d.sport, d.sport_raw))}</span><span>·</span><span>${esc(d.competition || "bez súťaže")}</span>
+        ${d.status !== "open" ? `<span class="tag lock">zápas ${esc(STATUS[d.status] || d.status)}</span>` : ""}
+        ${d.first_seen && n - d.first_seen < d.new_sec ? `<span class="tag new" data-until="${d.first_seen + d.new_sec}">NOVÝ</span>` : ""}</div>
+      <h2>${esc(d.home && d.away ? `${d.home} – ${d.away}` : d.name)}</h2>
+      <div class="meta">${d.score ? `<span class="score">${esc(d.score)}</span>` : ""}${d.clock ? `<span class="mono">${esc(d.clock)}</span>` : ""}
+        <span>začiatok ${esc(fmtFull(d.start))}</span></div>
+      <div class="acts">${linkBlock(d.link)}${also}</div></div>
+    ${banners.join("")}
+    <div class="kv">
+      <div><span>Stávkovka</span><b>${esc(d.bookmaker)}</b></div>
+      <div><span>Zdroj</span><b>${esc(d.source)}</b></div>
+      <div><span>ID zápasu</span><b>${esc(d.id)}</b></div>
+      <div><span>Súťaž ID</span><b>${esc(d.competition_id || "–")}</b></div>
+      <div><span>Šport zdroja</span><b>${esc(d.sport_raw)}</b></div>
+      <div><span>Potvrdené zberačom</span><b>${agoEl(d.confirmed_at)} · max ${esc(d.max_age)}s</b></div>
+      <div><span>Obsah pozorovaný</span><b>${d.observed_at ? agoEl(d.observed_at) : "–"}</b></div>
+      <div><span>Čas zdroja</span><b>${d.source_ts ? esc(fmtFull(d.source_ts)) : "zdroj neuvádza"}</b></div>
+      <div><span>Prijaté inšpektorom</span><b>${agoEl(d.received_at)}</b></div>
+      <div><span>Trhy</span><b>${d.markets.length}${d.declared_markets !== null ? ` / ${d.declared_markets} hlásených` : ""}${d.complete ? "" : " · len prehľad"}</b></div>
+    </div>`;
+  $("#mktools").classList.remove("hidden");
+  $("#lower").classList.remove("hidden");
+  renderMarkets();
+  renderLower();
+}
+
+function mkState(m, n) {
+  return {
+    locked: m.status !== "open",
+    stale: n > m.expires,
+    isNew: m.new_at && n - m.new_at < S.ev.new_sec,
+    arb: !!m.key,
+  };
+}
+
+const MK_FILTERS = [["all", "Všetky"], ["arb", "Do arbitráže"], ["out", "Vyradené"], ["lock", "Pozastavené"], ["new", "Nové"], ["gone", "Odstránené"]];
+
+function renderMarkets() {
+  const d = S.ev;
+  if (!d) return;
+  const n = now();
+  const q = norm(S.mk.q);
+  const match = (m) => !q || norm(`${m.name} ${m.type_id || ""} ${m.id} ${m.key || ""} ${(m.selections || []).map((s) => s.name).join(" ")}`).includes(q);
+  const counts = { all: d.markets.length, arb: 0, out: 0, lock: 0, new: 0, gone: d.gone.length };
+  for (const m of d.markets) {
+    const st = mkState(m, n);
+    counts[st.arb ? "arb" : "out"]++;
+    if (st.locked) counts.lock++;
+    if (st.isNew) counts.new++;
+  }
+  $("#mkf").innerHTML = MK_FILTERS.map(([v, l]) => `<button data-v="${v}" class="${S.mk.f === v ? "on" : ""}">${l} <span class="dim">${counts[v]}</span></button>`).join("");
+  const pass = (m) => {
+    const st = mkState(m, n);
+    return match(m) && (S.mk.f === "all" || (S.mk.f === "arb" && st.arb) || (S.mk.f === "out" && !st.arb) || (S.mk.f === "lock" && st.locked) || (S.mk.f === "new" && st.isNew));
+  };
+  const groups = new Map();
+  if (S.mk.f !== "gone") {
+    for (const m of d.markets) {
+      if (!pass(m)) continue;
+      const g = m.semantics ? m.semantics.family : "_none";
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(m);
+    }
+  }
+  const out = [];
+  const order = [...groups.keys()].sort((a, b) => (a === "_none") - (b === "_none") || Object.keys(FAMILIES).indexOf(a) - Object.keys(FAMILIES).indexOf(b));
+  for (const g of order) {
+    const ms = groups.get(g);
+    const title = g === "_none" ? "Bez overeného významu (len zber)" : FAMILIES[g] || g;
+    out.push(grp(g, title, ms.length, ms.map((m) => marketCard(m, n)).join("")));
+  }
+  const gone = d.gone.filter(match);
+  if ((S.mk.f === "all" || S.mk.f === "gone") && gone.length) {
+    out.push(grp("_gone", "Odstránené trhy (posledných 30 min)", gone.length, gone.map((m) => goneCard(m)).join("")));
+  }
+  $("#mkgroups").innerHTML = out.join("") || `<div class="feed-foot">${d.markets.length ? "Filter neponecháva žiadny trh." : "Zápas nemá žiadne trhy."}</div>`;
+  // ceny na porovnanie pri ďalšom vykreslení (blik pri zmene)
+  const key = `${d.source}|${d.id}`;
+  const prev = S.prices.get(key) || new Map();
+  const cur = new Map();
+  for (const m of d.markets) for (const s of m.selections) cur.set(`${m.id}|${s.id}`, s.price);
+  if (S.prices.has(key)) {
+    for (const el of $$("#mkgroups .sel[data-k]")) {
+      const p0 = prev.get(el.dataset.k), p1 = cur.get(el.dataset.k);
+      if (p0 && p1 && p0 !== p1) el.classList.add(p1 > p0 ? "flash-up" : "flash-down");
+    }
+  }
+  S.prices = new Map([[key, cur]]);
+}
+
+function grp(g, title, n, body) {
+  const open = !S.mk.closed.has(g);
+  return `<div class="grp${open ? " open" : ""}" data-g="${esc(g)}"><div class="grp-h">${I.car}${esc(title)}<span class="n">${n}</span></div><div class="grp-b">${body}</div></div>`;
+}
+// zbalená skupina: telo skryté cez CSS triedu
+document.head.insertAdjacentHTML("beforeend", "<style>.grp:not(.open) .grp-b{display:none}</style>");
+
+function marketCard(m, n) {
+  const st = mkState(m, n);
+  const tags = [];
+  if (m.status === "suspended") tags.push(`<span class="tag lock" title="Stav hlásený zdrojom">${I.lock} pozastavený (zdroj)</span>`);
+  else if (m.status === "closed") tags.push(`<span class="tag gone" title="Stav hlásený zdrojom">uzavretý (zdroj)</span>`);
+  if (st.isNew) tags.push(`<span class="tag new" data-until="${m.new_at + S.ev.new_sec}" title="Prvýkrát pozorovaný ${fmtFull(m.new_at)}">NOVÝ</span>`);
+  tags.push(`<span class="tag stale stale-only" title="Odvodené: od potvrdenia uplynulo viac než max_age (${m.max_age}s). Nie je to hlásenie zdroja.">neaktuálny (odvodené)</span>`);
+  if (m.status_change && n - m.status_change.at < 600) {
+    tags.push(`<span class="tag ${m.status === "open" ? "ok" : "lock"}" title="${esc(fmtFull(m.status_change.at))}">${esc(STATUS[m.status_change.from] || m.status_change.from)} → ${esc(STATUS[m.status] || m.status)} ${agoEl(m.status_change.at, "")}</span>`);
+  }
+  tags.push(m.key ? `<span class="tag ok" title="Kľúč trhu scannera">arbitráž: ${esc(m.key)}</span>`
+    : `<span class="tag bad" title="${esc(WHY[m.why] || m.why || "")}">mimo arbitráže: ${esc(m.why || "—")}</span>`);
+  const sels = m.selections.map((s) => selTile(m, s, n)).join("") + m.removed_selections.map((s) =>
+    `<div class="sel removed" title="Výber odstránený ${esc(fmtFull(s.removed_at))}"><span class="sn">${esc(s.name)}</span><span class="pr">${price(s.price)}</span><span class="ag">odstránený ${agoEl(s.removed_at, "pred ")}</span></div>`).join("");
+  const why = m.why ? `<div class="why">${esc(WHY[m.why] || m.why)}${m.detail ? ` – <b>${esc(m.detail)}</b>` : ""}${m.note ? ` · poznámka adaptéra: ${esc(m.note)}` : ""}</div>`
+    : m.note ? `<div class="why">poznámka adaptéra: ${esc(m.note)}</div>` : "";
+  return `<div class="mk${st.stale ? " stale" : ""}" data-exp="${m.expires}">
+    <div class="mk-h"><span class="name">${esc(m.name)}</span>${tags.join("")}
+      <span class="ages"><span title="Posledná zmena obsahu trhu (pozorované zberačom)">zmena ${agoEl(m.observed_at)}</span><span title="Posledné potvrdenie platnosti zberačom">potvrdené ${agoEl(m.confirmed_at)}</span></span></div>
+    <div class="sels">${sels}</div>${why}</div>`;
+}
+
+function selTile(m, s, n) {
+  const locked = m.status !== "open" || s.status !== "open";
+  const mv = s.move;
+  const cls = ["sel"];
+  let body;
+  if (locked) {
+    cls.push("locked");
+    const lbl = m.status === "suspended" ? "Pozastavené" : m.status === "closed" ? "Uzavreté" : s.status === "suspended" ? "Zamknuté" : "Uzavreté";
+    body = `<span class="pr">${I.lock}${lbl}</span><span class="ag">posledný kurz ${price(s.price)} – neplatí</span>`;
+  } else if (s.price === null) {
+    body = `<span class="pr dim">—</span><span class="ag">zdroj kurz neponúka</span>`;
+  } else {
+    body = `<span class="pr">${price(s.price)}</span>`;
+    if (mv) {
+      const up = mv[1] > mv[0];
+      cls.push(up ? "up" : "down");
+      if (n - mv[2] > 120) cls.push("old");
+      body += `<span class="mv ${up ? "up" : "down"}">${up ? I.up : I.down}${price(mv[0])} → ${price(mv[1])} (${up ? "+" : ""}${(mv[1] - mv[0]).toFixed(2)})</span>
+        <span class="ag">zmena ${agoEl(mv[2])}</span>`;
+    } else {
+      body += `<span class="ag" title="Predchádzajúci kurz nie je známy – inšpektor nezaznamenal zmenu od začiatku sledovania">bez zaznamenanej zmeny</span>`;
+    }
+  }
+  const isNew = s.new_at && n - s.new_at < S.ev.new_sec && !(m.new_at && Math.abs(m.new_at - s.new_at) < 1);
+  return `<div class="${cls.join(" ")}" data-k="${esc(m.id + "|" + s.id)}" title="${esc(`${s.name}\nID výberu ${s.id}${s.role ? ` · rola ${s.role}` : ""} · stav ${s.status}`)}">
+    <span class="sn">${esc(s.name)}</span>${s.role ? `<span class="role">${esc(s.role)}</span>` : ""}${body}
+    ${isNew ? `<span class="tag new newb" data-until="${s.new_at + S.ev.new_sec}">NOVÝ</span>` : ""}</div>`;
+}
+
+function goneCard(m) {
+  return `<div class="mk removed"><div class="mk-h"><span class="name">${esc(m.name)}</span><span class="tag gone">odstránený</span>
+    <span class="ages"><span>odstránený ${agoEl(m.removed_at)}</span></span></div>
+    <div class="sels">${m.selections.map((s) => `<div class="sel removed"><span class="sn">${esc(s.name)}</span><span class="pr">${price(s.price)}</span><span class="ag">posledný známy stav</span></div>`).join("")}</div>
+    <div class="why">Posledný známy stav pred odstránením – nie je to aktívny kurz. ID ${esc(m.id)}${m.type_id ? ` · typ ${esc(m.type_id)}` : ""}</div></div>`;
+}
+
+const LOWER = [["hist", "Zmeny zápasu"], ["norm", "Normalizácia a arbitráž"], ["ids", "Identita a časy"], ["raw", "Kontrakt (surové)"]];
+function renderLower() {
+  const d = S.ev;
+  if (!d) return;
+  $("#lowtabs").innerHTML = LOWER.map(([v, l]) => `<button data-v="${v}" class="${S.lower === v ? "on" : ""}">${l}</button>`).join("");
+  const el = $("#lowbody");
+  if (S.lower === "hist") {
+    el.innerHTML = d.history.length ? `<div class="feed-list">${d.history.map(feRow).join("")}</div>`
+      : `<div class="feed-foot">Od začiatku sledovania inšpektorom sa na zápase nič nezmenilo (prvý stav zo snímky sa nepočíta ako zmena).</div>`;
+  } else if (S.lower === "norm") {
+    el.innerHTML = `<p class="note">Tri vrstvy: <b>pôvodný trh</b> (ako ho pomenoval zdroj) → <b>normalizovaný význam</b> (Semantics z adaptéra) →
+      <b>kľúč a kurzy pre arbitráž</b> (rozhodnutie <span class="mono">bridge.describe</span> v tejto chvíli). Prítomnosť trhu neznamená, že jeho cena a pravidlá vyhodnotenia boli nezávisle overené.</p>
+      <table class="tbl"><tr><th>Pôvodný trh</th><th>Normalizovaný význam</th><th>Výbery → roly</th><th>Arbitráž</th></tr>
+      ${d.markets.map((m) => `<tr><td>${esc(m.name)}<div class="dim mono">${esc(m.id)}${m.type_id ? ` · ${esc(m.type_id)}` : ""}</div></td>
+        <td>${esc(semText(m.semantics))}${m.note ? `<div class="dim">${esc(m.note)}</div>` : ""}</td>
+        <td>${m.selections.map((s) => `${esc(s.name)} → <span class="mono">${esc(s.role || "bez roly")}</span>`).join("<br>")}</td>
+        <td>${m.key ? `<span class="tag ok">${esc(m.key)}</span><div class="mono">${m.selections.filter((s) => s.offered && s.role).map((s) => `${esc(s.role)} @ ${price(s.price)}`).join("<br>")}</div>`
+          : `<span class="tag bad">${esc(m.why || "—")}</span><div class="dim">${esc(WHY[m.why] || "")}${m.detail ? ` – ${esc(m.detail)}` : ""}</div>`}</td></tr>`).join("")}</table>`;
+  } else if (S.lower === "ids") {
+    el.innerHTML = `<table class="tbl"><tr><th>Trh</th><th>Prenos</th><th>Pozorované</th><th>Čas zdroja</th><th>Potvrdené</th><th class="num">max_age</th><th>Platí do</th></tr>
+      ${d.markets.map((m) => `<tr><td>${esc(m.name)}<div class="dim mono">${esc(m.id)}</div></td><td>${esc(m.transport || "–")}</td>
+        <td class="mono">${fmtT(m.observed_at, true)}</td><td class="mono">${m.source_ts ? fmtT(m.source_ts, true) : "–"}</td>
+        <td class="mono">${fmtT(m.confirmed_at, true)}</td><td class="num mono">${esc(m.max_age)}</td><td class="mono">${fmtT(m.expires)}</td></tr>`).join("")}</table>
+      <p class="note">Pozorované = kedy zberač prijal tento obsah; čas zdroja = čas zmeny podľa stávkovky (ak ho uvádza); potvrdené = posledné potvrdenie, že stav platí.
+      „Neaktuálny“ je odvodený stav (potvrdené + max_age &lt; teraz), nie hlásenie stávkovky.</p>`;
+  } else {
+    el.innerHTML = `<p class="note">Zápas presne tak, ako ho zberač poslal v kontrakte <span class="mono">surebet-odds/1</span> (natívne polia v <span class="mono">extra</span>).
+      Pôvodné odpovede stávkovky inšpektor nevidí – tie má len adaptér.</p><pre class="json" id="rawjson">Načítavam…</pre>`;
+    const { bk, src, fid } = S.route;
+    api(`/api/raw?bk=${enc(bk)}&src=${enc(src)}&fid=${enc(fid)}`).then((r) => { const p = $("#rawjson"); if (p) p.textContent = JSON.stringify(r, null, 2); })
+      .catch((e) => { const p = $("#rawjson"); if (p) p.textContent = `Nepodarilo sa načítať: ${e.message}`; });
+  }
+}
+
+// ------------------------------------------------------------------ diagnostika
+
+let diagTimer = null;
+function scheduleDiag() { if (!diagTimer) diagTimer = setTimeout(() => { diagTimer = null; loadDiag(); }, 1500); }
+async function loadDiag() {
+  if (S.right !== "diag" || S.route.view !== "b") return;
+  const bk = S.route.bk;
+  try {
+    const d = await api(`/api/diag?bk=${enc(bk)}`);
+    if (bk === S.route.bk && S.right === "diag") { S.diag = d; renderDiag(); }
+  } catch (e) {
+    const el = $("#diag"); if (el) el.innerHTML = `<div class="banner bad">Diagnostika zlyhala: ${esc(e.message)}</div>`;
+  }
+}
+const stat = (label, v, cls = "") => `<div class="stat ${cls}"><span>${esc(label)}</span><b>${esc(v ?? "–")}</b></div>`;
+const counter = (obj, limit = 15) => {
+  const rows = Object.entries(obj || {}).sort((a, b) => b[1] - a[1]);
+  return rows.length ? `<table class="tbl">${rows.slice(0, limit).map(([k, v]) => `<tr><td>${esc(WHY[k] ? `${k} – ${WHY[k]}` : FIXTURE_WHY[k] ? `${k} – ${FIXTURE_WHY[k]}` : k)}</td><td class="num mono">${v}</td></tr>`).join("")}${rows.length > limit ? `<tr><td class="dim">… ďalších ${rows.length - limit}</td><td></td></tr>` : ""}</table>` : '<span class="dim">žiadne</span>';
+};
+function renderDiag() {
+  const el = $("#diag");
+  const d = S.diag;
+  if (!el || !d) return;
+  const src = d.sources.map((s) => {
+    const c = s.collected || {};
+    const mk = s.markets || {};
+    return `<div class="card"><h3>${esc(s.source)} <span class="tag ${s.usable ? "ok" : "bad"}">${s.usable ? "použiteľný" : esc(s.state)}</span>
+      <span class="dim mono" style="font-weight:400;font-size:11px">epocha ${esc(s.epoch)} · seq ${esc(s.seq)}</span></h3>
+      ${s.reasons.length ? `<div class="banner bad" style="margin-bottom:8px">${esc(s.reasons.join("; "))}</div>` : ""}
+      <div class="dgrid">${stat("Zápasy", c.fixtures)}${stat("LIVE", c.live)}${stat("Trhy", c.markets)}${stat("Výbery", c.selections)}${stat("S kurzom", c.offered)}
+        ${stat("S významom", s.classified_markets)}${stat("Bez významu", mk.unclassified, mk.unclassified ? "warn" : "")}${stat("Pozastavené", mk.suspended, mk.suspended ? "warn" : "")}
+        ${stat("Uzavreté", mk.closed)}${stat("Neaktuálne", mk.stale, mk.stale ? "bad" : "")}${stat("Odstránené (30 min)", mk.removed_recent)}
+        ${stat("Neúplné zápasy", s.partial_fixtures, s.partial_fixtures ? "warn" : "")}${stat("Expirované", s.expired, s.expired ? "bad" : "")}
+        ${stat("Potvrdenie medián", s.confirmed_age ? `${s.confirmed_age.median}s` : "–")}${stat("Potvrdenie max", s.confirmed_age ? `${s.confirmed_age.max}s` : "–")}
+        ${stat("Duplicitné zápasy", s.duplicate_fixture_count, s.duplicate_fixture_count ? "bad" : "")}
+        ${stat("Snímky / resync", `${s.transport.snapshots || 0} / ${s.transport.resyncs || 0}`)}${stat("Medzery", s.transport.gaps || 0, s.transport.gaps ? "bad" : "")}
+        ${stat("Delty", s.transport.deltas || 0)}${stat("Nedostupnosť", s.transport.unreachable || 0, s.transport.unreachable ? "warn" : "")}</div>
+      ${s.declared ? `<p class="note">Zdroj hlási rozsah: ${esc(JSON.stringify(s.declared))}${s.pending ? ` · čaká: ${esc(JSON.stringify(s.pending))}` : ""}${s.discovery_complete === null ? "" : ` · objavovanie ${s.discovery_complete ? "úplné" : "neúplné"}`}</p>` : ""}
+      ${s.problems.length ? `<p><b>Problémy pokrytia</b></p><ul class="plain">${s.problems.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : ""}
+      ${s.duplicate_fixtures.length ? `<p><b>Možné duplicitné zápasy</b> (rovnaký šport, názov a začiatok s rôznym ID)</p><ul class="plain">${s.duplicate_fixtures.map((x) => `<li>${esc(x.key)} – <span class="mono">${esc(x.ids.join(", "))}</span></li>`).join("")}</ul>` : ""}
+      ${s.rejects.length ? `<p><b>Odmietnuté dávky / zápasy</b></p><table class="tbl">${s.rejects.map((r) => `<tr><td class="mono">${fmtT(r[0])}</td><td>${esc(r[1])}</td><td>${esc(r[2])}</td></tr>`).join("")}</table>` : ""}
+    </div>`;
+  }).join("");
+  const rep = (r, title) => `<div class="card"><h3>${title} – čo ide do arbitráže</h3>
+    <div class="dgrid">${stat("Zápasy", r.fixtures)}${stat("Exportované", r.events)}${stat("Trhy", r.markets)}${stat("Exportované trhy", r.markets_exported)}${stat("Kurzy", r.quotes)}</div>
+    <p><b>Vyradené zápasy</b></p>${counter(r.fixture_rejections)}<p><b>Vyradené trhy</b></p>${counter(r.market_rejections)}
+    <p><b>Neklasifikované typy trhov</b> (typ | názov | poznámka)</p>${counter(r.unclassified)}
+    <p><b>Význam známy, scanner neporovnáva</b></p>${counter(r.unsupported)}
+    ${Object.keys(r.unmapped_sports || {}).length ? `<p><b>Nemapované športy</b></p>${counter(r.unmapped_sports)}` : ""}</div>`;
+  el.innerHTML = `<div class="banner info">${I.warn}<div>Diagnostika opisuje, čo inšpektor <b>prijal a ako to klasifikoval</b>. Nie je to nezávislý dôkaz správnosti kurzov –
+      cenu over porovnaním so stránkou stávkovky (tlačidlo v detaile zápasu) alebo s nezávislým záznamom.</div></div>
+    ${src || '<div class="feed-foot">Store zatiaľ nepozná žiadny zdroj tejto stávkovky.</div>'}
+    ${rep(d.reports.prematch, "PREMATCH")}${rep(d.reports.live, "LIVE")}
+    <div class="card"><h3>Udalosti prenosu</h3>${d.transport.length ? `<div class="feed-list">${d.transport.map(feRow).join("")}</div>` : '<span class="dim">žiadne</span>'}</div>`;
+}
+
+// ------------------------------------------------------------------ arbitráž
+
+function renderArbShell() {
+  $("#app").innerHTML = `<div class="arb"><div class="arb-in">
+    <div class="card" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
+    <div class="ctl" id="arbflt">
+      <div class="seg" id="afstate"><button data-v="active">Platné</button><button data-v="invalid">Zaniknuté</button><button data-v="all">Všetky</button></div>
+      <div class="seg" id="afmode"><button data-v="all">Všetko</button><button data-v="prematch">PREMATCH</button><button data-v="live">LIVE</button></div>
+      <label class="field">Min. marža %<input id="afmin" type="number" step="0.1" min="0" value="${esc(S.af.min)}" placeholder="0"></label>
+      <label class="field">Zoradiť<select class="sel" id="afsort"><option value="profit">podľa marže</option><option value="fresh">podľa čerstvosti</option><option value="new">najnovšie</option></select></label>
+      <span class="spacer"></span><span class="muted" id="afcount"></span>
+    </div>
+    <div id="arblist" style="display:flex;flex-direction:column;gap:10px"></div></div></div>`;
+  segSet($("#afstate"), S.af.state); segSet($("#afmode"), S.af.mode); $("#afsort").value = S.af.sort;
+  $("#afstate").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.af.state = b.dataset.v; segSet(e.currentTarget, b.dataset.v); renderArbList(); });
+  $("#afmode").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.af.mode = b.dataset.v; segSet(e.currentTarget, b.dataset.v); renderArbList(); });
+  $("#afmin").addEventListener("input", (e) => { S.af.min = e.target.value; renderArbList(); });
+  $("#afsort").addEventListener("change", (e) => { S.af.sort = e.target.value; renderArbList(); });
+  $("#arbctl").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-act]");
+    if (!b || b.disabled) return;
+    b.disabled = true;
+    if (b.dataset.act === "start") {
+      const r = await post("/api/arb/start", { min_profit: $("#arbmin").value, stake: $("#arbstake").value });
+      S.arb = r.data.state || S.arb;
+      if (!r.data.ok) S.arbMsg = r.data.message || r.data.error;
+      else S.arbMsg = "";
+    } else {
+      const r = await post("/api/arb/stop");
+      S.arb = r.data.state;
+    }
+    renderArbBody();
+  });
+  if (S.arb) renderArbBody();
+}
+
+async function loadArb() {
+  if (S.route.view !== "arb") return;
+  try {
+    const d = await api("/api/arb");
+    S.off = d.now - Date.now() / 1000;
+    S.arb = d;
+    renderArbBody();
+  } catch (e) {
+    const el = $("#arbctl"); if (el) el.innerHTML = `<div class="banner bad">Stav arbitráže sa nepodarilo načítať: ${esc(e.message)}</div>`;
+  }
+}
+
+function renderArbBody() {
+  const a = S.arb, el = $("#arbctl");
+  if (!a || !el) return;
+  const el2 = a.eligibility;
+  const fams = Object.entries(el2.families);
+  const canStart = el2.ok && !a.running;
+  const keepInputs = document.activeElement && ["arbmin", "arbstake"].includes(document.activeElement.id);
+  if (keepInputs) { renderArbStatus(); renderArbList(); return; }
+  const minv = $("#arbmin") ? $("#arbmin").value : (a.params.min_profit ?? "");
+  const stakev = $("#arbstake") ? $("#arbstake").value : (a.params.stake ?? "");
+  el.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
+      <div style="flex:1;min-width:280px"><h3>Ručné hľadanie arbitráží</h3>
+        <p class="note" style="margin:0">Používa existujúci reťazec scannera: <span class="mono">bridge.export</span> (len overený význam trhov, len použiteľné zdroje, expirácia)
+        → <span class="mono">matcher.merge_sources</span> → <span class="mono">arbitrage.find_surebets</span>. Rovnaká rodina stávkovky sa nikdy nepočíta proti sebe.
+        Nič neodosiela (Telegram, tikety) a nezávisí od produkčného scannera. Spúšťa sa len tlačidlom.</p>
+        <div class="fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}</div>
+        ${!el2.ok ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${esc(el2.reason)}</div></div>` : ""}
+        ${S.arbMsg ? `<div class="banner bad" style="margin-top:8px">${esc(S.arbMsg)}</div>` : ""}
+      </div>
+      <div class="ctl">
+        <label class="field">Min. zisk %<input id="arbmin" type="number" step="0.1" value="${esc(minv)}" placeholder="${esc(a.config.min_profit)} / LIVE ${esc(a.config.live_min_profit)}"></label>
+        <label class="field">Vklad spolu<input id="arbstake" type="number" step="1" min="1" value="${esc(stakev)}" placeholder="${esc(a.config.stake)}"></label>
+        <button class="btn primary" data-act="start" ${canStart ? "" : "disabled"} title="${esc(canStart ? "Spustiť hľadanie" : a.running ? "Hľadanie už beží" : el2.reason || "")}">${I.play}Spustiť hľadanie</button>
+        <button class="btn danger" data-act="stop" ${a.running ? "" : "disabled"}>${I.pause}Zastaviť</button>
+      </div></div>
+    <div id="arbstatus" style="margin-top:10px"></div>`;
+  renderArbStatus();
+  renderArbList();
+}
+
+function renderArbStatus() {
+  const a = S.arb, el = $("#arbstatus");
+  if (!el) return;
+  const c = a.counts || {};
+  const ev = Object.entries(c.events || {}).map(([k, v]) => `${esc(k)}: ${v}`).join(" · ");
+  el.innerHTML = a.running
+    ? `<div class="banner info"><span class="conn live"><i></i></span><div>Beží od ${esc(fmtT(a.started_at))} · ${a.runs} behov · posledný ${agoEl(a.last_run)}
+        · nájdené PREMATCH ${c.prematch ?? 0}, LIVE ${c.live ?? 0}${ev ? `<div class="dim">zápasy v exporte: ${ev}</div>` : ""}
+        <div class="dim">limity: PREMATCH min ${esc(a.params.min_profit ?? a.config.min_profit)} %, vek ${esc(a.config.max_age_prematch_sec ?? "bez limitu")}; LIVE min ${esc(a.params.min_profit ?? a.config.live_min_profit)} %, vek ${esc(a.config.max_age_live_sec ?? "bez limitu")} s, športy ${esc(a.config.live_sports.join(", ") || "všetky")}</div></div></div>`
+    : a.runs ? `<div class="banner warn">${I.warn}<div>Hľadanie je zastavené ${agoEl(a.stopped_at)} – zobrazené výsledky sa už neaktualizujú (posledný beh ${esc(fmtT(a.last_run))}).</div></div>`
+    : `<div class="note">Hľadanie ešte nebolo spustené.</div>`;
+  if (a.error) el.innerHTML += `<div class="banner bad" style="margin-top:6px">Chyba behu: ${esc(a.error)}</div>`;
+}
+
+function renderArbList() {
+  const a = S.arb, el = $("#arblist");
+  if (!a || !el) return;
+  const n = now();
+  const min = parseFloat(S.af.min);
+  let list = a.opportunities.filter((o) => (S.af.state === "all" || o.state === S.af.state)
+    && (S.af.mode === "all" || (S.af.mode === "live") === o.live) && (isNaN(min) || o.profit >= min));
+  const freshness = (o) => Math.min(...o.legs.map((l) => l.updated || 0));
+  if (S.af.sort === "profit") list.sort((x, y) => (x.state !== "active") - (y.state !== "active") || y.profit - x.profit);
+  else if (S.af.sort === "fresh") list.sort((x, y) => freshness(y) - freshness(x));
+  else list.sort((x, y) => y.first_seen - x.first_seen);
+  $("#afcount").textContent = `${list.length} z ${a.opportunities.length}`;
+  if (!list.length) {
+    el.innerHTML = `<div class="card note">${a.runs ? (a.opportunities.length ? "Filter neponecháva žiadnu príležitosť." : "Žiadna platná arbitráž medzi použiteľnými zdrojmi.") : "Po spustení sa tu zobrazia nájdené príležitosti."}</div>`;
+    return;
+  }
+  el.innerHTML = list.map((o) => {
+    const ev = o.event;
+    const stale = !a.running && o.state === "active";
+    return `<div class="opp ${o.state}">
+      <div class="opp-h"><span class="pct">${o.profit.toFixed(2)} %</span>
+        <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
+          <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b> <span class="mono dim">${esc(o.market)}</span></div></div>
+        ${o.state === "active" ? `<span class="tag ${stale ? "stale" : "ok"}">${stale ? "neaktualizované (zastavené)" : "platná"}</span>` : `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>`}
+        <span class="note">nájdená ${agoEl(o.first_seen)} · max ${o.best_profit.toFixed(2)} %</span></div>
+      ${o.state !== "active" ? `<div class="banner bad" style="margin:0 14px 8px">${I.warn}<div>${esc(o.reason || "")}</div></div>` : ""}
+      <table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber (pôvodný názov)</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Vek kurzu</th><th>Platnosť</th><th></th></tr>
+      ${o.legs.map((l) => `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b>${l.family !== l.bookmaker ? `<div class="dim">${esc(l.family)}</div>` : ""}</td>
+        <td>${l.fixture ? `<a href="#/b/${enc(l.bookmaker)}/${enc(l.source)}/${enc(l.fixture)}">${esc(l.market_name || "?")} › ${esc(l.selection_name || "?")}</a>` : "?"}
+          <div class="dim mono">${esc(l.trace || "")}${l.fixture ? ` · zápas ${esc(l.fixture)}` : ""}</div></td>
+        <td class="num mono"><b>${price(l.price)}</b></td><td class="num mono">${esc(l.stake)}</td>
+        <td class="mono">${agoEl(l.updated, "")}</td><td class="mono">${l.expires ? `<span data-left="${l.expires}"></span>` : "–"}</td>
+        <td>${l.link ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : '<span class="dim" title="Zdroj nedodal odkaz na zápas">bez odkazu</span>'}</td></tr>`).join("")}</table>
+      <div class="opp-f"><span class="tag ok">rovnaký kľúč scannera: ${esc(o.equivalence.engine_key)}</span>
+        <span>obdobie/rozsah: <span class="mono">${esc(o.equivalence.period_scope.join(", ") || "–")}</span></span>
+        <span>${o.equivalence.verified ? "všetky nohy majú význam z pravidiel semantics.py" : '<span class="down">niektorá noha bez dohľadaného významu</span>'}</span>
+        <span>vklad ${esc(o.stake)} · zmien marže ${o.changes}</span></div></div>`;
+  }).join("");
+}
+
+// ------------------------------------------------------------------ hodiny a obnovy
+
+function setConn(cls, text) {
+  const el = $("#conn");
+  el.className = `conn ${cls}`;
+  el.querySelector("span").textContent = text;
+}
+
+function tick() {
+  const n = now();
+  for (const el of $$("[data-ago]")) el.textContent = ago(n - +el.dataset.ago);
+  for (const el of $$("[data-until]")) if (n > +el.dataset.until) el.remove();
+  for (const el of $$("[data-exp]")) el.classList.toggle("stale", n > +el.dataset.exp);
+  for (const el of $$("[data-left]")) {
+    const l = +el.dataset.left - n;
+    el.textContent = l > 0 ? `ešte ${ago(l)}` : "expirované";
+    el.classList.toggle("down", l <= 0);
+  }
+  $("#clock").textContent = new Date(n * 1000).toLocaleTimeString("sk-SK");
+  while (rateWin.length && rateWin[0] < n - 60) rateWin.shift();
+  const r = $("#feedrate");
+  if (r) r.textContent = `${rateWin.length}/min`;
+}
+
+window.addEventListener("hashchange", onRoute);
+setInterval(tick, 1000);
+setInterval(loadBooks, 3000);
+setInterval(() => { if (S.route.view === "b") loadTree(); }, 5000);
+// potvrdenia (confirmed_at) neprichádzajú v kanáli zmien – detail sa preto obnoví aj periodicky
+setInterval(() => { if (S.route.view === "b" && S.route.fid && S.right === "detail" && !document.hidden) loadEvent(); }, 5000);
+setInterval(() => { if (S.route.view === "b" && S.right === "diag" && !document.hidden) loadDiag(); }, 5000);
+setInterval(() => { if (S.route.view === "arb" && !document.hidden) loadArb(); }, 2000);
+loadBooks();
