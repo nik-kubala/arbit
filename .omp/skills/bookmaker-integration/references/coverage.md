@@ -54,6 +54,23 @@ shortfall, expired confirmations, store gaps/rejections). `python -m surebet.ing
 while any problem exists. An adapter that reports no `declared` gets the standing problem
 "adaptér nehlási známy rozsah ponuky – úplnosť sa nedá overiť" — that is intentional.
 
+### Scope of a comprehensive claim
+
+Report PREMATCH and LIVE separately, with the acquisition shape (native or browser exception),
+date, run duration and configuration. Compare independently declared vs collected sports, competitions,
+events, markets, selections and prices wherever a reference exists; a missing denominator remains
+unverified, never inferred from the collected set. Explain differing catalogue/detail timestamps.
+
+Prove automated root-to-detail discovery, every pagination branch, and how new/removed events and markets
+are incorporated without manual navigation. Distinguish all accessible offer data from subsets restricted
+by confirmed access limits, unsupported branches or configuration; keep each gap visible.
+Collecting all markets in one capture or every manually opened tab is not comprehensive site coverage.
+
+Native operation does not imply complete coverage, and a browser collector does not imply it either.
+Keep these verdicts separate in VERIFICATION.md (`testing.md`). A short real run establishes only its
+measured scope/interval, not future capacity or lossless continuity. Do not add hand-written comparison
+rows to the generated recorded-evidence table; put runtime comparisons in “Dôkazy úplnosti”.
+
 ## Sports and competitions
 
 The sport map comes from the bookmaker's catalogue capture: list every native sport id/name found, map the

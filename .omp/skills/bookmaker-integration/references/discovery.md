@@ -6,17 +6,36 @@ Goal: a written, evidence-backed answer to "how do I enumerate every sport → c
 ## Rules that are not negotiable
 
 - Read-only, public offer data only. No login, no betting, no account endpoints.
-- Never bypass or defeat protection: no CAPTCHA solving, no header/cookie/token forging, no fingerprint
-  spoofing, no proxy rotation, no replaying someone's session. 401/403/challenge page/refused WebSocket
-  = stop that path and record it as a limitation.
-- 429 or `Retry-After` = slow down and wait; never retry in a tight loop.
-- Automated traffic against the real site (scripts, headless browsers, repeated curl) needs the user's
-  explicit consent in this conversation. Without it, work from captures and existing fixtures only.
-  One manual look at public documentation or a robots/terms page is fine.
+- Traffic against the real site is permitted without restrictions — the user granted standing permission
+  (OMP relay or any other means). Measure what the site actually does; do not assume a cap.
 - Never commit cookies, tokens, session ids, account data, or raw HAR files. Run
   `python .omp/skills/bookmaker-integration/scripts/capture_summary.py <file> --strict` before a capture
   becomes a fixture, and extract only response bodies.
 - Never state that you inspected the site when you only read a capture or code. Say which one.
+
+## Native acquisition investigation — before architecture selection
+
+HAR, Chrome Relay, DevTools and browser recordings are **browser-assisted research**. They reveal routes,
+payloads and protocols; they do not establish a **browser-dependent production** requirement.
+Research may use a browser while the chosen collector remains entirely native.
+
+Using documentation, existing captures/code and direct requests, record evidence for each:
+
+- Public or authorized REST APIs: catalogue, batch, full event detail, snapshot and incremental endpoints;
+  pagination/caps, PREMATCH/LIVE scope and how new events are discovered without opening their pages.
+- Native WebSocket clients and the supported protocol/version (SignalR, STOMP/SockJS, SSE, Socket.IO,
+  or another evidenced protocol); initialization, subscriptions, limits and recovery, not just handshake.
+- Legitimate API authentication and collector-owned session creation/renewal requirements. An anonymous
+  protocol token is not proof of a browser requirement. Do not copy browser cookies or replay sessions;
+  login/account endpoints remain outside this discovery scope. Record an unavailable authorization as
+  a prerequisite, not a route to probe.
+- Native polling or hybrid snapshot/push alternatives: can they cover the full catalogue at an acceptable
+  measured freshness? Record tradeoffs rather than assuming push is mandatory.
+
+For each approach use *supported by evidence*, *confirmed unavailable/blocked*, *not applicable*, or
+*unverified*, with the source and reason. An untested route is not a confirmed blocker. Do not invent
+endpoints, exhaust every protocol, pursue unavailable/unauthorized routes indefinitely or retry a
+rejected route. Hand the record to the decision/exception gate in `architecture.md` before implementation.
 
 ## Step 0 — what the repository already knows
 
@@ -33,11 +52,12 @@ evidence of field meaning, not of completeness), `surebet/<name>*/`, `extension/
 files, and `docs/scraper-status.md`. Legacy code tells you what someone managed to parse; it is usually
 restricted to a handful of sports and markets — never copy its sport or market allowlist as the scope.
 
-## Mode A — autonomous (browser/network tools available AND user consent for the real site)
+## Mode A — autonomous (browser/network tools available)
 
-1. Open the site in the available browser tool with network recording. Visit: home, a sport page, a
-   competition page, a prematch event detail, the live overview, a live event detail. Scroll/expand
-   "all markets" tabs once.
+1. Start from documentation, prior captures and the native investigation above. Open the site with network
+   recording: home, sport, competition, prematch
+   detail, live overview and live detail; scroll/expand "all markets" once. This is research, not a
+   prescription for production acquisition.
 2. Export/inspect requests. For each JSON/WS endpoint record: URL template, parameters, who triggers it
    (navigation, scroll, timer, socket), response size, cache headers.
 3. Find the catalogue root (sports list/tree). Enumeration must start there, not from the home page.
@@ -106,7 +126,8 @@ Answer each item with evidence (file/frame reference) or mark it unknown. Unknow
 **Limits**
 - [ ] Observed rate limits, `Retry-After`, block pages, required pacing for one full pass.
 - [ ] Cost of a full pass: requests × size × interval → achievable refresh interval per fixture tier.
-- [ ] Anything only reachable from a real browser session (→ collector process + `/odds/v1`).
+- [ ] Claimed browser-only dependency: what native approaches and confirmed limitations support it?
+      Record unknowns separately; apply `architecture.md`'s exception gate, never infer browser necessity.
 
 ## Protocol recipes
 
@@ -125,6 +146,7 @@ per site and copying one site's assumptions onto another loses data silently.
 
 ## Output of discovery
 
-Write the findings into the package's INTEGRATION.md (sections "Objavovanie zápasov a trhov", "Transport a
-protokoly", "Úvodný stav a priebežné aktualizácie") as you go, each claim tagged *fact (source)* or
-*hypothesis*. Unknowns go to COVERAGE.md "Neznáme, medzery a nepodporované".
+Write findings into INTEGRATION.md ("Objavovanie zápasov a trhov", "Transport a protokoly",
+"Úvodný stav a priebežné aktualizácie"), each tagged *fact (source)* or *hypothesis*. Include the native
+investigation and architecture decision record under "Prečo táto stratégia", with browser research
+separate from runtime dependencies. Unknowns go to COVERAGE.md "Neznáme, medzery a nepodporované".

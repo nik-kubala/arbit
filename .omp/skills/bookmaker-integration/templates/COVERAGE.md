@@ -19,17 +19,22 @@ Posledné meranie: {{DÁTUM}} · zdroj čísel: {{záznamy vo fixtures | živý 
 
 ## Dôkazy úplnosti
 
-<!-- Ako vieme, že enumerácia nič nevynecháva: deklarované počty stávkovky (Coverage.declared) vs.
-     zozbierané, stránkovanie do konca, porovnanie s nezávislým zdrojom. Pre každý krok: dôkaz alebo NEOVERENÉ. -->
+<!-- Samostatne PREMATCH/LIVE: deklarované počty stávkovky vs. zozbierané športy, súťaže, zápasy,
+     trhy, výbery a ceny (ak menovateľ chýba, NEOVERENÉ); dátum, trvanie a konfigurácia reálneho behu.
+     Automatická enumerácia od katalógu, stránkovanie do konca, nové/zrušené udalosti,
+     porovnanie s nezávislým zdrojom. Pre každý krok dôkaz alebo NEOVERENÉ.
+     Úplnosť záznamu ani otvorených kariet nie je úplnosť ponuky; meranie platí iba pre uvedený rozsah. -->
 
 ## Dostupné verzus zbierané
 
-<!-- Tabuľka rozdielov: čo stávkovka ponúka a adaptér nezbiera (športy, typy zápasov, trhy, varianty)
-     a prečo. Patria sem aj filtre z konfigurácie (Coverage.gaps). -->
+<!-- Rozdiely: čo stávkovka ponúka a adaptér nezbiera (športy, typy zápasov, trhy, varianty) a prečo.
+     Patria sem filtre, capy, zakázané/nedostupné cesty a ručne otvorené pohľady (Coverage.gaps).
+     Uveď natívny alebo schválený browser-dependent režim; tento verdikt nie je dôkaz úplnosti. -->
 
 ## PREMATCH a LIVE
 
-<!-- Zvlášť pre každý režim: zbiera sa? odkiaľ? čo je overené záznamom, čo živým behom? -->
+<!-- Zvlášť pre každý režim: automaticky objavuje a zbiera? odkiaľ? čo je overené záznamom,
+     čo reálnym behom? Dôkazy cien a ich zmien, nie iba HTTP úspech, handshake či subscription ACK. -->
 
 ## Čerstvosť a obnova
 

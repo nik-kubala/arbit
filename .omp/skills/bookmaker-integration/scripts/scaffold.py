@@ -67,7 +67,8 @@ def main() -> int:
     print(f"\nnext: implement mapping.py -> adapter.py -> tests.py, then\n"
           f"  python -m surebet.bookmakers.{a.key}.tests\n"
           f"  python -m surebet.ingestion evidence {a.key}\n"
-          f"  python .omp/skills/bookmaker-integration/scripts/check_integration.py {a.key}")
+          f"  python .omp/skills/bookmaker-integration/scripts/check_inspector.py {a.key} [--inspector <worktree>]\n"
+          f"  python .omp/skills/bookmaker-integration/scripts/check_integration.py {a.key} [--inspector <worktree>]")
     return 0
 
 

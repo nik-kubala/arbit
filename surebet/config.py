@@ -94,6 +94,13 @@ FORTUNA_LIVE_SNAPSHOT_WORKERS = int(os.getenv("FORTUNA_LIVE_SNAPSHOT_WORKERS", "
 FORTUNA_LIVE_STALE_SEC = float(os.getenv("FORTUNA_LIVE_STALE_SEC", "25"))         # ticho na WS = STALE
 # Zber z bežného Chrome (rozšírenie surebet/fortuna_feed + dashboard na 8768) vystavuje ten istý kontrakt
 # na /odds/v1 – scanner ho číta cez INGEST_REMOTE=fortuna=http://127.0.0.1:8768 (žiadna vlastná voľba).
+# --- Tipos (adaptér surebet/bookmakers/tipos; BOOKMAKERS=tipos nahradí zberač TIPOS_FEED) ---
+# PRE-MATCH: celá ponuka všetkých športov raz za TIPOS_CYCLE_SEC (štart–štart; ~70 požiadaviek, ~40 MB, server
+# nekomprimuje). Kurz platí 2 × cyklus. TIPOS_MIN_INTERVAL = min. odstup požiadaviek (s), pri 429/503 sa sám zväčší.
+TIPOS_CYCLE_SEC = int(os.getenv("TIPOS_CYCLE_SEC", "180"))
+TIPOS_MIN_INTERVAL = float(os.getenv("TIPOS_MIN_INTERVAL", "1.0"))
+# LIVE: zoznam LIVE zápasov s hlavnými trhmi každých X s (vlastný pruh); 0 = LIVE sa nezbiera
+TIPOS_LIVE_SEC = float(os.getenv("TIPOS_LIVE_SEC", "3"))
 ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
 ODDSPAPI_TOURNAMENTS = [int(x) for x in _list("ODDSPAPI_TOURNAMENTS")]
 ODDSPAPI_BOOKMAKERS = _list("ODDSPAPI_BOOKMAKERS", "bet365")

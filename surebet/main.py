@@ -78,8 +78,9 @@ def build_providers(demo: bool, once: bool = False):
     from .ingestion import registry, runtime
     owned = registry.replaced(config.BOOKMAKERS)   # staršie zdroje stávkovky, ktorú dodáva adaptér z BOOKMAKERS
     providers = []
-    if config.BET365_CHROME_HYBRID and ("extension" not in config.PROVIDERS or not config.PULSESCORE_KEY
-                                       or not {"bet365", "bet365detail"}.intersection(config.PROVIDERS)):
+    if config.BET365_CHROME_HYBRID and "pulsescore:bet365" not in owned and (
+            "extension" not in config.PROVIDERS or not config.PULSESCORE_KEY
+            or not {"bet365", "bet365detail"}.intersection(config.PROVIDERS)):
         raise SystemExit("Bet365 Chrome hybrid vyžaduje extension, bet365/bet365detail a PULSESCORE_KEY.")
     if config.HYBRID_ENABLED and ("extension" not in config.PROVIDERS or not config.PULSESCORE_KEY):
         raise SystemExit("Hybrid vyžaduje extension v PROVIDERS a PULSESCORE_KEY.")
@@ -158,7 +159,8 @@ def build_providers(demo: bool, once: bool = False):
                                                           max_pages=config.PULSESCORE_MAX_PAGES,
                                                           detail_leagues=config.PULSESCORE_DETAIL_LEAGUES),
                                        config.PULSESCORE_INTERVAL_SEC, "PulseScore"))
-    if ps_on and ("bet365" in config.PROVIDERS or "bet365detail" in config.PROVIDERS):
+    if ps_on and "pulsescore:bet365" not in owned and (
+            "bet365" in config.PROVIDERS or "bet365detail" in config.PROVIDERS):
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env (Bet365 ide cez PulseScore).")
         from .providers.bet365_pulsescore import Bet365Detail, Bet365Main
@@ -231,14 +233,16 @@ def build_live_providers(once: bool = False):
             if len(books) != len(config.LIVE_BOOKS):
                 log.info("LIVE_BOOKS: %s preskočené – stávkovku dodáva adaptér z BOOKMAKERS",
                          ", ".join(b for b in config.LIVE_BOOKS if b not in books))
-            providers += [TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS),
-                          Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS)] + \
-                [BookLiveWS(config.PULSESCORE_KEY, b, config.LIVE_SPORTS) for b in books]
+            providers.append(TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS))
+            if "pulsescore:bet365" not in owned:
+                providers.append(Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS))
+            providers += [BookLiveWS(config.PULSESCORE_KEY, b, config.LIVE_SPORTS) for b in books]
         except ImportError:
             log.warning("Chýba balík websocket-client – LIVE ide cez pomalšie REST API")
             from .providers.live import Bet365Live, TipsportLive
-            providers += [TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS),
-                          Bet365Live(config.PULSESCORE_KEY, config.LIVE_SPORTS)]
+            providers.append(TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS))
+            if "pulsescore:bet365" not in owned:
+                providers.append(Bet365Live(config.PULSESCORE_KEY, config.LIVE_SPORTS))
     # posledné: pri zlúčení má prednosť skóre z ostatných zdrojov (adaptér ho nemusí mať pre každý šport)
     providers += runtime.providers(config.BOOKMAKERS, live=True, sports=config.LIVE_SPORTS,
                                    ready_timeout=config.INGEST_LIVE_ONCE_SEC if once else 0)
@@ -372,7 +376,7 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     # vstup obsahuje aj "takmer surebety" (zisk pod MIN_PROFIT) – bez overenia sa NIKDY nesmú vrátiť ďalej
     # (9. 11. 11:03 chyba: tip so ziskom -1,33 % išiel do Telegramu)
     real = [sb for sb in surebets if sb.profit_pct >= config.MIN_PROFIT]
-    if not config.BET365_VERIFY or not config.PULSESCORE_KEY:
+    if _ingest_owned("Bet365") or not config.BET365_VERIFY or not config.PULSESCORE_KEY:
         return real
     if not config.BET365_VERIFY_FETCH or config.PULSESCORE_OFF:
         # 9. 11. (používateľ): žiadne požiadavky na overovanie Bet365 – kurz sa kontroluje porovnaním s trhom
@@ -473,7 +477,7 @@ _B365_OVERLAY = {"n": 0}
 def _b365_overlay(events: list) -> None:
     """9. 11.: čerstvý detail zápasu Bet365 z pamäte (overenie alebo predstih, max. 3 min starý) sa použije
     už pri hľadaní surebetov – nie len pri overení. Len keď je novší ako kurzy z výpisu ligy."""
-    if _b365_verifier is None or not config.BET365_OVERLAY:
+    if _ingest_owned("Bet365") or _b365_verifier is None or not config.BET365_OVERLAY:
         return
     now, n = time.time(), 0
     for ev in events:
@@ -498,7 +502,7 @@ _B365_NEAR: dict = {"targets": [], "at": 0.0, "done": {}, "started": False, "n":
 
 def _b365_near_update(events: list) -> None:
     """Zoznam zápasov blízko surebetu (pre predstih) – raz za 10 s. Bez requestov."""
-    if not (config.BET365_NEAR_PREFETCH and config.PULSESCORE_KEY and config.BET365_VERIFY):
+    if _ingest_owned("Bet365") or not (config.BET365_NEAR_PREFETCH and config.PULSESCORE_KEY and config.BET365_VERIFY):
         return
     now = time.time()
     if now - _B365_NEAR["at"] < 10:
@@ -1672,8 +1676,9 @@ def _ext_wanted(events: list) -> None:
         tmp = Path("ingest/wanted.json.tmp")
         from .hybrid import plan
         from .bet365_crawl import plan as bet365_plan, update_known
-        known = update_known(events, time.time()) if config.BET365_CHROME_HYBRID else None
-        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), config.BET365_CHROME_HYBRID, config.MAX_HOURS_AHEAD, _closeness, known, config.BET365_CHROME_LISTS + ([] if "tennis" in config._OFF else _bc_tennis_comps(events, time.time(), config.BET365_TENNIS_COMPS)), config.BET365_LIST_PERIOD, config.BET365_LIST_SEC)}), encoding="utf-8")
+        b365_hybrid = config.BET365_CHROME_HYBRID and not _ingest_owned("Bet365")
+        known = update_known(events, time.time()) if b365_hybrid else None
+        tmp.write_text(json.dumps({"at": time.time(), "wanted": want, "hot": hot, "hybrid": plan(), "bet365": bet365_plan(events, time.time(), b365_hybrid, config.MAX_HOURS_AHEAD, _closeness, known, config.BET365_CHROME_LISTS + ([] if "tennis" in config._OFF else _bc_tennis_comps(events, time.time(), config.BET365_TENNIS_COMPS)), config.BET365_LIST_PERIOD, config.BET365_LIST_SEC)}), encoding="utf-8")
         tmp.replace("ingest/wanted.json")
     except OSError:
         log.exception("Zápis wanted.json zlyhal")
@@ -1949,6 +1954,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
     started = time.time()
     first_seen = first_seen if first_seen is not None else {}
+    native_bet365 = _ingest_owned("Bet365")
     sources = feed.fetch_all() if feed else fetch_all(providers)
     t_fetch = time.time()
     if config._OFF:                              # vypnuté športy (napr. hokej) aj z ostatných zdrojov
@@ -1963,7 +1969,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     else:
         pair_sources = sources
     b365_lists = False
-    if not live and feed is not None and config.BET365_CHROME_HYBRID and config.BET365_CHROME_LISTS \
+    if not live and not native_bet365 and feed is not None and config.BET365_CHROME_HYBRID and config.BET365_CHROME_LISTS \
             and "extension" in config.PROVIDERS and "soccer" not in config._OFF:
         try:                                     # Bet365 1/X/2 zo zoznamov v Chrome – ďalší zdroj do párovania
             from .bet365_chrome import list_events
@@ -2023,7 +2029,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             except Exception:  # noqa: BLE001
                 log.exception("Tipsport overlay zlyhal")
 
-        if config.BET365_CHROME_HYBRID:
+        if config.BET365_CHROME_HYBRID and not native_bet365:
             from .bet365_chrome import apply as apply_bet365_chrome
             apply_bet365_chrome(events)
 
@@ -2115,7 +2121,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         # detailom v ďalšom skene (overuje sa max. pár zápasov za sken, tento sa dostane na rad)
         fair_ok = not live and feed is not None and bool(_safe(_b365_at_fair, best))
         b365_note = ""
-        if not live and feed is not None and config.BET365_VERIFY and config.BET365_MAX_SEND_AGE_MIN and any(
+        if not live and not native_bet365 and feed is not None and config.BET365_VERIFY and config.BET365_MAX_SEND_AGE_MIN and any(
                 l.bookmaker == "Bet365" and l.updated and time.time() - l.updated > (
                     config.BET365_FAIR_OK_MAX_AGE_MIN if fair_ok else config.BET365_MAX_SEND_AGE_MIN) * 60
                 for l in best.legs):
@@ -2129,7 +2135,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue
         # Bet365 kurz, ktorý nevieme overiť čerstvým detailom (volejbal, chýba vek kurzu) býva z výpisu líg
         # 20–40 min starý – 8. 11. volejbal Himeji: v tipe 1.7273, na Bet365 už 1.44. Taký tip neposielať.
-        if not live and not silent and feed is not None and config.BET365_VERIFY and not fair_ok and any(
+        if not live and not native_bet365 and not silent and feed is not None and config.BET365_VERIFY and not fair_ok and any(
                 l.bookmaker == "Bet365" and (l.updated is None or best.event.sport not in ("soccer", "tennis"))
                 for l in best.legs):
             if config.BET365_SEND_UNVERIFIED:
@@ -2144,7 +2150,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                              best.event.sport, best.event.home, best.event.away, best.profit_pct)
                 continue
         # Bet365 nad férovým kurzom trhu (Pinnacle/Betfair) = takmer isto starý kurz, ktorý Bet365 už zmenil
-        if not live and not silent and feed is not None:
+        if not live and not native_bet365 and not silent and feed is not None:
             off_info = _safe(_b365_off_market_info, best)
             off = off_info[1] if off_info else None
             if off_info and off_info[0] == "warn":
@@ -2160,7 +2166,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         verify_note = ""
         b365_web = ""
         pre_profit = best.profit_pct
-        if not live and not silent and feed is not None and config.BET365_WEB_VERIFY and config.BET365_CHROME_HYBRID \
+        if not live and not native_bet365 and not silent and feed is not None and config.BET365_WEB_VERIFY and config.BET365_CHROME_HYBRID \
                 and "extension" in config.PROVIDERS and any(l.bookmaker == "Bet365" for l in best.legs):
             st, best, b365_web = _bet365_web_check(best)
             if st in ("wait", "reject"):

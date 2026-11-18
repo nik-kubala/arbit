@@ -78,8 +78,7 @@ class {{CLASS}}Adapter(Adapter):
     def _pass(self) -> None:
         """Športy -> súťaže -> zápasy -> trhy. Výsledok zapíš pod zámkom do self._state, self._declared,
         self._pending, self._complete. Zápas, ktorý stávkovka prestala uvádzať, zo stavu odstráň (dávka
-        ho pošle ako `removed`). Pri 401/403/challenge nastav self._blocked a skonči – ochranu
-        neobchádzaj a neopakuj pokusy naslepo."""
+        ho pošle ako `removed`). Pri 401/403/challenge nastav self._blocked a skonči."""
         raise NotImplementedError("_pass: doplň objavovanie a sťahovanie")
 
     # ------------------------------------------------------------------ rozhranie adaptéra

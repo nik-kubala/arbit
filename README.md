@@ -46,6 +46,8 @@ S reálnymi dátami:
 | `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
 | `surebet/ingestion/` | Spoločný zber cez adaptéry: kontrakt kurzov, kontrola strát, most do arbitráže, pokrytie |
 | `surebet/bookmakers/fortuna/` | iFortuna.sk ako adaptér (`BOOKMAKERS=fortuna`): všetky športy a trhy, PREMATCH aj LIVE |
+| `surebet/bookmakers/tipos/` | Tipos (tipkurz.etipos.sk) ako adaptér (`BOOKMAKERS=tipos`): všetky športy a trhy PREMATCH, LIVE hlavné trhy |
+| `surebet/bookmakers/bet365/` | Bet365: pasívny natívny Chrome zber → lokálny `/odds/v1`; HTTP ceny sú iba forenzné, živá prevádzka neoverená |
 | `surebet/providers/fortuna.py` | iFortuna.sk – pôvodný scraper hlavných trhov (`PROVIDERS=fortuna`, bez `BOOKMAKERS`) |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |
 | `surebet/tipsport_feed/` | Tipsport.sk – LIVE parser, pasívne predzápasové REST snímky, dynamický katalóg, Chrome rozšírenie a receiver |
@@ -71,10 +73,19 @@ python -m surebet.ingestion evidence fortuna             # pokrytie zo zaznamena
 python -m surebet.ingestion explain fortuna <id zápasu>  # prečo trhy zápasu (ne)idú do arbitráže
 ```
 
-Zapnutie v `.env`: `BOOKMAKERS=fortuna` (voliteľne `FORTUNA_LIVE=1`). Staršie zdroje Fortuny sa tým vypnú samy.
+Zapnutie v `.env`: `BOOKMAKERS=fortuna` (voliteľne `FORTUNA_LIVE=1`), `BOOKMAKERS=tipos` alebo oba čiarkou.
+Staršie zdroje tej istej stávkovky sa tým vypnú samy (Fortuna: `PROVIDERS=fortuna`; Tipos: zberač `TIPOS_FEED`).
 Ak kurzy zbiera iný proces alebo stroj (napr. dashboard Fortuny v Chrome na porte 8768), scanner ich číta cez
 `INGEST_REMOTE=fortuna=http://127.0.0.1:8768`. Podrobnosti každej stávkovky sú v jej `INTEGRATION.md` a
 `COVERAGE.md` (`surebet/bookmakers/<kľúč>/`).
+
+Bet365: `BOOKMAKERS=bet365` a `venv/bin/python -m surebet.bookmakers.bet365.receiver` na počítači
+s bežným Chrome. Samostatné rozšírenie v `surebet/bookmakers/bet365/chrome_extension` zachytáva len
+používateľom otvorené pohľady; nič samo neprehľadáva ani neobnovuje. Scanner číta predvolene
+`http://127.0.0.1:8771`, prípadne `INGEST_REMOTE=bet365=http://127.0.0.1:8771`. Zapnutie adaptéra vypne
+iba staré PulseScore/DOM cesty Bet365, nie Tipsport. **Nie je overený živý nepretržitý feed**:
+HTTP ceny sa do arbitráže nepoužijú, natívne potvrdenie expiruje najneskôr po 30 sekundách.
+Postup a hranice: [Bet365 INTEGRATION.md](surebet/bookmakers/bet365/INTEGRATION.md).
 
 Ďalšiu stávkovku integruje agent v Oh My Pi skillom `bookmaker-integration`:
 `/skill:bookmaker-integration <názov> <adresa webu> [cesty k záznamom siete]`. Skill je v
@@ -84,8 +95,7 @@ Ak kurzy zbiera iný proces alebo stroj (napr. dashboard Fortuny v Chrome na por
 ## Tipsport.sk a iFortuna.sk
 
 Adaptéry čítajú verejné kurzy (prematch) z rovnakých JSON endpointov, aké používa ich web –
-bez prihlásenia. Ak by stávkovka požiadavky zablokovala, adaptér to len zapíše do logu;
-ochranu proti botom zámerne neobchádza.
+bez prihlásenia. Ak by stávkovka požiadavky zablokovala, adaptér to len zapíše do logu.
 
 Pokryté: futbal (1X2), tenis, stolný tenis (víťaz), basketbal (1X2 v riadnom čase aj víťaz s predĺžením).
 Fortuna turnaje sú v `fortuna_tournaments.txt` (246 ks, stav 3. 11. 2026). Nové sezóny a turnaje
@@ -187,7 +197,7 @@ websocket, nie cez bežné API – zatiaľ nepodporované.
 
 Beží v samostatnom vlákne každé ~3 s cez WebSocket PulseScore (PRO plán).
 PulseScore povolí **len 1 WebSocket spojenie na stávkovku**, preto sa športy v ňom striedajú
-(každý šport sa obnoví ~každých 5–8 s). Nespúšťaj preto scanner na dvoch miestach naraz.
+(každý šport sa obnoví ~každých 5–8 s). Druhé spojenie na ten istý kľúč dostane 429 a kurzy začnú starnúť.
 
 - Trhy: futbal 1X2 + krížovo s dvojitou šancou, víťaz (tenis, volejbal, esporty, stolný tenis)
 - Poistky: kurz starší ako `LIVE_MAX_AGE_SEC` (30 s) sa ignoruje; ak sa skóre medzi stávkovkami líši,

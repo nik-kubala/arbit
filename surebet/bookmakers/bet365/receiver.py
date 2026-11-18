@@ -1,0 +1,129 @@
+"""Lokálny receiver pasívneho Chrome zberu a štandardný export kurzov."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+from .hub_source import HubExport, HubSource
+
+DEFAULT_PORT = 8771
+MAX_BODY = 8 * 1024 * 1024
+log = logging.getLogger(__name__)
+_EXTENSION = re.compile(r"chrome-extension://([a-p]{32})\Z")
+
+
+def make_server(source: HubSource, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
+                extension_ids: frozenset[str] = frozenset()) -> ThreadingHTTPServer:
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError("receiver smie počúvať iba na loopback")
+    export = HubExport(source, source.clock)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "surebet-bet365-receiver"
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(5)
+
+        def log_message(self, *_):
+            return
+
+        def _host_ok(self):
+            port = self.server.server_address[1]
+            return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+        def _origin_ok(self):
+            match = _EXTENSION.fullmatch(self.headers.get("Origin", ""))
+            return bool(match and (not extension_ids or match[1] in extension_ids))
+
+        def _send(self, status, payload):
+            body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if self._origin_ok():
+                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+                self.send_header("Vary", "Origin")
+            self.end_headers()
+            self.wfile.write(body)
+            if status >= 400:
+                log.warning("Bet365 receiver HTTP %s", status)
+
+        def do_OPTIONS(self):
+            if not self._host_ok() or not self._origin_ok() or self.path != "/ingest":
+                return self._send(403, {"error": "nepovolený pôvod požiadavky"})
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+            self.send_header("Access-Control-Allow-Methods", "POST")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Vary", "Origin")
+            self.end_headers()
+
+        def do_GET(self):
+            if not self._host_ok():
+                return self._send(403, {"error": "nepovolený Host"})
+            parsed = urlsplit(self.path)
+            if parsed.path == "/status":
+                return self._send(200, source.status())
+            if parsed.path.startswith("/odds/v1/"):
+                query = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=True).items() if len(v) == 1}
+                status, payload = export.respond(parsed.path, query)
+                return self._send(status, payload)
+            self._send(404, {"error": "neznáma cesta"})
+
+        def do_POST(self):
+            if self.path != "/ingest":
+                return self._send(404, {"error": "neznáma cesta"})
+            if not self._host_ok() or not self._origin_ok():
+                return self._send(403, {"error": "príjem iba z povoleného Chrome rozšírenia"})
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip() != "application/json":
+                return self._send(415, {"error": "očakávam application/json"})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if not 0 < length <= MAX_BODY:
+                return self._send(413, {"error": "neplatná veľkosť dávky"})
+            try:
+                payload = json.loads(self.rfile.read(length))
+                reply = source.accept(payload)
+            except (ValueError, UnicodeError):
+                return self._send(400, {"error": "neplatná dávka; zber vyžaduje nové pripojenie a snímku"})
+            self._send(200, reply)
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m surebet.bookmakers.bet365.receiver",
+                                     description="Pasívny Bet365 zber: localhost príjem a /odds/v1 export.")
+    parser.add_argument("--host", choices=("127.0.0.1", "localhost"), default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--extension-id", action="append", default=[], help="povolené Chrome ID; možno zopakovať")
+    args = parser.parse_args(argv)
+    if any(not re.fullmatch(r"[a-p]{32}", value) for value in args.extension_id):
+        parser.error("neplatné ID Chrome rozšírenia")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    server = make_server(HubSource(), args.host, args.port, frozenset(args.extension_id))
+    log.info("Bet365 receiver http://127.0.0.1:%d/status", server.server_address[1])
+    if not args.extension_id:
+        log.warning("Príjem z ľubovoľného Chrome rozšírenia; odporúčané --extension-id.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

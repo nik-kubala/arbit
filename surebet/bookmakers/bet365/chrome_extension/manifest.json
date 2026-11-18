@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Surebet – Bet365 native capture",
+  "version": "1.0.0",
+  "minimum_chrome_version": "120",
+  "description": "Pasívne číta verejné natívne odpovede otvorenej Bet365 karty. Nevytvára stávkové požiadavky.",
+  "permissions": ["debugger", "tabs", "storage", "alarms"],
+  "host_permissions": ["https://www.bet365.com/*", "http://127.0.0.1/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_title": "Bet365: pasívny zber", "default_popup": "popup.html"}
+}
