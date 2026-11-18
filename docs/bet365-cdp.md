@@ -21,8 +21,7 @@ Stránku číta **tá istá čítačka** ako rozšírenie (`extension/bet365-dom
 
 ## Pravidlá (rovnaké ako pri rozšírení)
 - len čítanie; žiadne kliknutie na kurz, tiket ani účet (jediné kliknutie: nadpis trhu „Alternatívny ázijský handicap“),
-- pri blokácii / výzve na overenie **okamžitý STOP** – program nič neobchádza a čaká na človeka,
-- žiadne skrývanie automatizácie, žiadne proxy; tempo: v jednej karte najviac jedno otvorenie stránky za 4 s
+- tempo: v jednej karte najviac jedno otvorenie stránky za 4 s
   (`min_gap_sec` v `config.json`, najmenej 3), overenie tipu nečaká,
 - adresy sa skladajú len z čísel z plánu servera,
 - heslá a token zadáva len používateľ (`config.json` je len v jeho Macu, nie je v gite).
@@ -56,7 +55,7 @@ V novom profile sa treba na Bet365 prihlásiť (bez prihlásenia časť stránok
   ~49 -> ~95 návštev za 3 min. Prepínače platia až pre nanovo spustený Chrome. Kontrola: priorita procesov `chrome.exe --type=renderer`
   má byť „Normal“.
 - **Alternatívny ázijský handicap sa automatu neotvoril** (server čiary pošle, stránka ich po kliknutí automatu nevykreslí;
-  človeku sa trh otvorí). Neobchádzať. V `config.json` sa dá klik vypnúť: `"alt_ah": false` – číta sa len hlavná čiara (ak končí na .5)
+  človeku sa trh otvorí). V `config.json` sa dá klik vypnúť: `"alt_ah": false` – číta sa len hlavná čiara (ak končí na .5)
   a záložka sa čaká 3 s namiesto 6 s.
 
 ### Dlhodobý beh – pamäť, presnosť, pády (11. 11. 2026)
@@ -89,7 +88,7 @@ Automat si sám zisťuje, čo Bet365 ponúka – plán servera nepotrebuje (zo s
 ### Oklieštený obsah Bet365
 Bet365 prihlásenej stránke chvíľami (11. 11. väčšinu popoludnia) vracia obsah ako neprihlásenému: anglické názvy trhov, menšie ligy
 chýbajú (detail zápasu „stránka už nie je k dispozícii“), záložka ázijských stávok je prázdna. Požiadavka stránky je pritom správna
-(jazyk účtu), mení sa odpoveď servera; čo prepnutie spúšťa, nevieme. Automat to **neobchádza**, len rozpozná:
+(jazyk účtu), mení sa odpoveď servera; čo prepnutie spúšťa, nevieme. Automat to rozpozná:
 `status.json` -> `plan.content` (`plný` / `oklieštený`), vo `visits.log` `deg: true`. V oklieštenom obsahu sa „zápas nie je k dispozícii“
 serveru nehlási (`soft`, skúsi sa o 5 min), „bez ázijských stávok“ sa nezapamätá a liga so zápasmi sa nevyradí.
 

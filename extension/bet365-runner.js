@@ -70,7 +70,7 @@
     }
     visit(sender){if(sender.tab?.id!==this.s.tabId)return null;return {...this.s,target:this.s.target};}
     // 10. 11.: stránka sa nenačítala -> automat sa nezastaví natrvalo, ale počká 5 min a skúsi ďalší cieľ (max. 6× po sebe,
-    // potom STOP). Blokácia/overenie stránky (msg.blocked) ostáva okamžitý STOP – tú neobchádzame.
+    // potom STOP). Blokácia/overenie stránky (msg.blocked) ostáva okamžitý STOP.
     async pause(reason){
       this.s.fails=(this.s.fails||0)+1;
       if(this.s.fails<3){   // jedna nenačítaná stránka = vynechať cieľ a ísť ďalej; pauza až po 3 po sebe
@@ -147,7 +147,7 @@
     }
     // 10. 11. (používateľ: detaily majú ísť aj v minimalizovanom okne): karta automatu sa cez chrome.debugger správa ako
     // zobrazená a aktívna (rovnaké ako „Emulate a focused page“ v DevTools). Len vykresľovanie vo vlastnom Chrome –
-    // žiadne požiadavky navyše, žiadne obchádzanie overenia/blokácie Bet365 (tie automat ďalej zastavia).
+    // žiadne požiadavky navyše; blokáciu alebo overenie Bet365 automat ďalej zastaví.
     async keepAwake(){
       const d=this.api.debugger,id=this.s.tabId;
       if(!d||!Number.isInteger(id)||this.awake===id)return;

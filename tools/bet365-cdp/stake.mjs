@@ -1,8 +1,7 @@
 // Samostatný zberač Stake (prematch) – verejná ponuka stake.com, NEPRIHLÁSENÁ karta v okne automatu (13. 11. 2026).
 // Stránka má GraphQL (POST /_api/v1/graphql); každú požiadavku vykoná otvorená karta stake.com (fetch v jej kontexte), plánuje ich tento program.
 // Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz, tempo predvolene 2/s (strop 5/s, "stake_rps" v config.json),
-// pri 403/429 (aj pri ochrannej stránke namiesto JSON) zber na 30 min STOJÍ a tempo klesne na 75 %. Nič sa neobchádza (žiadne iné domény,
-// žiadne zrkadlá, žiadne obchádzanie ochrany). Zistí sa len to, čo ponúkajú aj slovenské stávkovky:
+// pri 403/429 (aj pri ochrannej stránke namiesto JSON) zber na 30 min stojí a tempo klesne na 75 %. Zistí sa len to, čo ponúkajú aj slovenské stávkovky:
 //   1. ľahký zoznam: všetky turnaje športu -> zápasy turnaja (mená a časy, bez kurzov) – raz za ~5 min
 //   2. plné kurzy: len turnaje, ktoré server označí v pláne (wanted.stake) – každých ~20 s
 // Na server ide už skrátený JSON (tvar popisuje surebet/providers/stake.py), takže zmena čítania trhov nevyžaduje novú verziu programu.

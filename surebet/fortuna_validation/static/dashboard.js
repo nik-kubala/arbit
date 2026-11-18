@@ -2729,7 +2729,7 @@ function renderBrowserStatus(b) {
     else { termEl.textContent = '– (beh nebol ukončený chybou)'; termEl.className = 'v'; }
   }
   setText('#browser-export-state', b
-    ? (b.scanner_export_enabled ? 'zapnutý (výslovné povolenie používateľa)' : 'vypnutý – diagnostický režim')
+    ? (b.scanner_export_enabled ? 'zapnutý' : 'vypnutý – diagnostický režim')
     : '–');
   var toggle = $('#browser-export-toggle');
   if (toggle) {

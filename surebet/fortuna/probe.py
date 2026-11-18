@@ -1,7 +1,7 @@
-"""Kontrolované overenie Fortuny na reálnom webe – spúšťa ČLOVEK až po schválení, nie testy.
+"""Kontrolované overenie Fortuny na reálnom webe – samostatný beh, nie testy.
 
 Každý krok má tvrdý limit požiadaviek, pri 403/429/5xx (a v rampách aj pri timeoute) okamžite končí
-(žiadne obchádzanie) a zapíše JSON report. Bez sieťových príkazov: `har` analyzuje nový HAR offline
+(žiadne ďalšie pokusy) a zapíše JSON report. Bez sieťových príkazov: `har` analyzuje nový HAR offline
 (inventár typov trhov). Rozhodovacie funkcie (verdikty, odporúčania, plán krokov) sú čisté a testované
 offline (`surebet/fortuna/tests_live.py`) – sem sa nič nedopĺňa odhadom.
 
@@ -718,7 +718,7 @@ def _ramp_steps(text: str) -> tuple[tuple[int, float], ...]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Kontrolované overenie Fortuny (spúšťa človek)")
+    ap = argparse.ArgumentParser(description="Kontrolované overenie Fortuny")
     ap.add_argument("step", choices=["r1", "r2", "r3", "r5", "r9", "r10", "har"])
     ap.add_argument("har_file", nargs="?", type=Path)
     ap.add_argument("--out", type=Path, required=True)

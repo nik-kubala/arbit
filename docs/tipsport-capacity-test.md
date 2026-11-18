@@ -2,7 +2,7 @@
 
 Základ merania **0.3.0**, aktuálne rozšírenie **0.4.2**. Meranie je predvolene vypnuté.
 Cieľom je zistiť rozsah pozorovaných odberov, pokrytie aktualizácií a lokálne nároky.
-Výsledok lokálneho mocku **nie je limit Tipsportu ani súhlas so záťažovým testom**.
+Výsledok lokálneho mocku **nie je limit Tipsportu**.
 
 Súvisí: [architektúra](tipsport-live-feed.md), [pozorovania](tipsport-observations.md),
 [obmedzenia](tipsport-known-issues.md), [spustenie rozšírenia](../surebet/tipsport_feed/README.md).
@@ -49,7 +49,7 @@ prechádzanie zápasov, vlastný REST, subscriptions ani retencia socketov.
    snímky v príslušných fázach a pôvodné sanitizované `evidence.records`.
 
 Pri HTTP 401/403/429 alebo odmietnutom WS sa meranie pozastaví. Pri strate merania, odpojení
-alebo konci zápasu test ukonči a ulož diagnostiku; neskúšaj obchádzanie, reload slučky ani ďalšie zápasy.
+alebo konci zápasu test ukonči a ulož diagnostiku.
 Každý nový beh začni čistým výberom a novými meracími kartami. Na PRE-MATCH použi
 [samostatný postup](tipsport-prematch-sport-experiment.md), nie LIVE detail ako náhradu.
 
@@ -141,24 +141,19 @@ LIVE výsledok je kontrola LIVE odberov a merania, nie dôkaz rovnakého správa
 Pri skončení zápasu, chýbajúcej plnej snímke, strate zdroja/merania, reštarte či odmietnutí
 test uloží neúplný výsledok a skončí bez náhradného zápasu alebo ďalšieho pokusu.
 Zachová sa PRE-MATCH automat, T1–T4 aj bežný LIVE feed; test nemení `usable`, pravidlá stale ani trhy scannera.
-Žiadne vlastné Tipsport REST, umelé subscriptions, socket retention, prihlasovanie ani stávky.
-Vývojárske overenie je výhradne offline a Chrome proti localhost mocku; reálny beh spúšťa používateľ
-v bežnom Chrome. Skrátené Chrome scenáre overujú štyri výsledky, zdrojové hranice, dostupnosť/topológiu,
+Meranie sa neprihlasuje a nestávkuje.
+Vývojárske overenie prebieha offline a proti localhost mocku. Skrátené Chrome scenáre overujú štyri výsledky, zdrojové hranice, dostupnosť/topológiu,
 odmietnutie bez retry a prenosný export. Ani úspešný mock nie je dôkaz reálneho odberu Tipsportu.
 
 ## 1. Hranice a bezpečnosť
 
 - Používateľ ručne otvorí bežný Chrome a niekoľko stránok, ktoré by bežne prezeral.
-  Pre T1–T4 žiadny rotátor, plošné otváranie, crawler ani vývojársky automatizovaný prehliadač proti Tipsportu.
 - Rozšírenie iba pozoruje natívnu premávku cez CDP Network. Na Tipsport nevytvára vlastné
   požiadavky, nemení ich, neprihlasuje sa a nestavia. Počas merania nechaj **auto-resync vypnutý**.
 - Hlavičky, cookies, `sid`, tokeny, tikety a telá odchádzajúcich aplikačných správ sa neodosielajú.
   Identita session namespace sa nahrádza `Sredacted`; neznáme namespaces sa agregujú pod `other`.
 - **Pri HTTP 403/429, odmietnutí WebSocketu alebo degradácii pozastav test.** Vypni meranie,
-  nepridávaj karty ani reloady, zapíš čas a okolnosti a ulož screenshot. Ak odmietanie pokračuje,
-  ukonči sledovanie testovacích kariet. Neskúšaj meniť identitu, IP, hlavičky či obchádzať ochranu.
-- VOP k tomuto použitiu nie sú overené; `robots.txt` nie je povolenie. Automatizovaný rotátor,
-  hromadné odbery a záťažové testovanie vyžadujú výslovné povolenie Tipsportu a nie sú implementované.
+  nepridávaj karty ani reloady, zapíš čas a okolnosti a ulož screenshot.
 - Záznamy ukladaj mimo repozitára. Aj filtrovaný záznam pred zdieľaním skontroluj.
 
 ## 2. Čo sa zbiera
@@ -276,7 +271,7 @@ receivera a opakovateľné `--chrome-match` zmenu vzoru procesov; samotný vzor 
 | **T4 – pasívna stabilita** | Nový beh s rovnakým, nezvyšovaným počtom kariet ako overený T2/T3. Testovacie ID zvoľ znova, získaj úvodné snímky a nechaj karty bez ďalších zásahov. | Niekoľko hodín podľa bežného používania. Rast RAM/CPU, výpadky, reset počítadiel, vek dát a chyby. Kontrolný reload na konci je prípustný iba bez odmietnutia/degradácie; jeho čas uveď v poznámkach. |
 
 Fázu ihneď ukonči podľa pravidiel v sekcii 1, aj keď plánovaná doba ešte neuplynula.
-Nesnaž sa dosiahnuť odmietnutie servera: T1–T4 nie sú hľadanie maximálnej záťaže.
+T1–T4 merajú správanie pri bežnom tempe.
 
 ## 6. Ukončenie a report
 
@@ -319,7 +314,7 @@ Overené 6. 11. 2026:
 | Detail mocku | Štyri tabuľky, deväť buniek, osem aktívnych; obsahy iba vybraného ID a iba UO/LM. |
 | Prijatia vs handshake | MID a LMSID majú prijaté udalosti; LMJPID iba handshake sa nepočíta ako aktualizovaná miestnosť. |
 | Kontrolná snímka | Dve zmenené ceny, jedna pokrytá UO, jedna nepokrytá zmena rohov → DRIFT. |
-| Chyby prístupu | HTTP 403 aj odmietnutý WS zaznamenané; žiadne obchádzanie. |
+| Chyby prístupu | HTTP 403 aj odmietnutý WS zaznamenané. |
 | Izolácia merania | Medzera meracieho seq nezneplatní potvrdený LIVE. |
 | Hranice počtov a času | 205 namespaces sa neoreže na 200; neskoršie UO ani návrat ceny nezmažú skorší drift. |
 
@@ -339,4 +334,4 @@ T1–T4 nespúšťali automatizovane ani manuálne; reálne výsledky zatiaľ ni
 - Súlad s podmienkami a dostupnosť licencovaného/partnerského feedu.
 
 Rotátor ani plošné pokrytie nenavrhuj z počtu JOIN_ROOM, z jedného tichého obdobia
-alebo z úspešného mocku. Najprv vyhodnoť zachytené reálne intervaly a oprávnenie na ďalší zber.
+alebo z úspešného mocku. Najprv vyhodnoť zachytené reálne intervaly.

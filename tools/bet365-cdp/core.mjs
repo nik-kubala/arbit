@@ -1,6 +1,6 @@
 // Logika samostatného Bet365 automatu (bez siete a bez Chrome – dá sa testovať samostatne).
 // Zásady ako pri rozšírení: len čítanie otvorenej stránky, žiadne kliknutie na kurz/tiket/účet, pri blokácii
-// alebo výzve na overenie okamžitý STOP (neobchádzať), adresy sa skladajú iba z čísel z plánu servera.
+// alebo výzve na overenie okamžitý STOP, adresy sa skladajú iba z čísel z plánu servera.
 const HOSTS = ['www.365365104.com', '365365104.com', 'www.bet365.com', 'bet365.com'];
 const ORIGIN = 'https://www.365365104.com/#';
 const digits = v => typeof v === 'string' && /^\d{1,12}$/.test(v);
@@ -680,7 +680,7 @@ async function visitLoop(job, d, url, isList, entered) {
     if (job.kind === 'detail' && d.preempt && d.preempt()) return {status: 'preempted'};
     // 11. 11. 2026 (Windows, naživo): po kliknutí automatu na nadpis „Alternatívne stávky - Ázijský hendikep“ Bet365 trh
     // nevykreslil (0 cien; skúšané: klik skriptom aj myšou, 3 kliky, šípka, karta bez zmenenej veľkosti), človeku sa otvoril.
-    // Neobchádzame to: `alt_ah: false` v config.json klik vypne (žiadne zbytočné požiadavky) a číta sa len hlavná čiara.
+    // `alt_ah: false` v config.json klik vypne (žiadne zbytočné požiadavky) a číta sa len hlavná čiara.
     const altAh = altOn;
     const clickAsian = altAh && stage === 'asian' && !asked;
     let r;

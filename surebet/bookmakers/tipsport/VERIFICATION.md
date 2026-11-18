@@ -4,7 +4,7 @@ Dátum: 16. 11. 2026 · Adaptér: `surebet/bookmakers/tipsport/` · Kontrakt: `s
 
 ## Rozsah a vstupy
 
-Zadané: stávkovka Tipsport SK (https://www.tipsport.sk), identita `TipsportSK`, rodina `Tipsport`, bez nových zachytení a bez súhlasu s automatickou premávkou na skutočnú stránku. Použité boli existujúce záznamy `surebet/tipsport_feed/fixtures/` (`entities_snapshot.json`, `odds_snapshot.json`, `updates_tezt.jsonl`, `live_capture_2026-11-05.jsonl`, `prematch/sports_tree_snapshot.json`, `prematch/top_matches_context.json`, `prematch/match_detail_8424987.json`, `prematch/offers/*.json`), balík `surebet/tipsport_feed/` (parser, receiver, hub, prematch), legacy provider `surebet/providers/tipsport_sk_live.py`, dokumenty `docs/tipsport-*.md` a read-only ref `origin/feat/tipsport-dashboard` (`git show`, nič sa nemergovalo).
+Zadané: stávkovka Tipsport SK (https://www.tipsport.sk), identita `TipsportSK`, rodina `Tipsport`, bez nových zachytení. Použité boli existujúce záznamy `surebet/tipsport_feed/fixtures/` (`entities_snapshot.json`, `odds_snapshot.json`, `updates_tezt.jsonl`, `live_capture_2026-11-05.jsonl`, `prematch/sports_tree_snapshot.json`, `prematch/top_matches_context.json`, `prematch/match_detail_8424987.json`, `prematch/offers/*.json`), balík `surebet/tipsport_feed/` (parser, receiver, hub, prematch), legacy provider `surebet/providers/tipsport_sk_live.py`, dokumenty `docs/tipsport-*.md` a read-only ref `origin/feat/tipsport-dashboard` (`git show`, nič sa nemergovalo).
 
 ## Spôsob objavovania
 

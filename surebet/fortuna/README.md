@@ -1,8 +1,7 @@
 # iFortuna.sk – kompletný zdroj kurzov
 
 Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z verejného offer API webu
-(`https://api.ifortuna.sk/offer`, `wss://ws-offer.ifortuna.sk/stomp`). Bez prihlásenia, bez obchádzania
-ochrany: pri 403 sa sťahovanie zastaví (`block_pause` 15 min), pri 429/503 sa čaká podľa `Retry-After`.
+(`https://api.ifortuna.sk/offer`, `wss://ws-offer.ifortuna.sk/stomp`). Bez prihlásenia: pri 403 sa sťahovanie zastaví (`block_pause` 15 min), pri 429/503 sa čaká podľa `Retry-After`.
 
 ## Vrstvy
 
@@ -15,7 +14,7 @@ ochrany: pri 403 sa sťahovanie zastaví (`block_pause` 15 min), pri 429/503 sa 
 | `prematch.py` | objavovanie Športy → Turnaje → Zápasy → Trhy, priebežný plánovač s trvalým poolom, kontrola počtov, pokrytie a čerstvosť |
 | `../ingestion/transport/stomp.py`, `live.py` | SockJS/STOMP, `LiveSync` (snímka + WS, okná nejednoznačnosti, STALE), runtime s reconnectom |
 | `../bookmakers/fortuna/` | adaptér zbernej vrstvy pre scanner: `adapter.FortunaAdapter` (PRE-MATCH engine + LIVE runtime) a `mapping.py` (kontrakt `surebet-odds/1`) |
-| `probe.py` | kontrolované overenie na reálnom webe (spúšťa človek) |
+| `probe.py` | kontrolované overenie na reálnom webe |
 | `har_extract.py` | z HAR vytiahne len telá odpovedí a WS rámce do `fixtures/` |
 | `benchmock.py`, `bench.py` | offline benchmark stratégií proti škálovateľnému mocku (syntetických 2 500 zápasov z HAR šablón) a kapacitný model |
 
@@ -136,10 +135,9 @@ Neoverené (vyžaduje reálny web alebo nový HAR):
 - ID typov trhov a pravidlá vyhodnotenia mimo hokeja (futbal/tenis/basketbal/st. tenis: názov z produkcie),
 - `0w-04` handicap (riadny čas?), význam `fixturesCount` rozdielu (outrighty), skóre futbalu v miniscoreboarde.
 
-## Kontrolované overenie na reálnom webe (po schválení)
+## Kontrolované overenie na reálnom webe
 
-Spúšťa človek, každý krok s limitom požiadaviek, pri 403/429 okamžitý koniec. Mimo produkčného
-servera a nie súčasne s bežiacim scannerom (zdieľaný limit platí len v jednom procese).
+Každý krok má uvedený počet požiadaviek a pri 403/429 okamžite končí. Limity platia len v jednom procese.
 
 | Krok | Príkaz | Požiadavky | Rozhodnutie |
 |---|---|---|---|

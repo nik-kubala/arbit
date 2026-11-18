@@ -1,6 +1,6 @@
 // Samostatný zberač Fortuny (prematch) – rovnaké verejné dáta a rovnaký tvar odosielania ako rozšírenie (extension/inject.js, roundFortuna).
 // Požiadavky vykoná OTVORENÁ STRÁNKA ifortuna.sk (fetch na api.ifortuna.sk, ako to robí web), plánuje ich tento program.
-// Zásady ako pri Niké: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri 403/429 zber 30 min STOJÍ a strop klesne na 75 %.
+// Zásady ako pri Niké: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri 403/429 zber 30 min stojí a strop klesne na 75 %.
 import {NikeCollector} from './nike.mjs';
 export const FORTUNA_ORIGIN = 'https://www.ifortuna.sk';
 export const FORTUNA_HOME = FORTUNA_ORIGIN + '/';

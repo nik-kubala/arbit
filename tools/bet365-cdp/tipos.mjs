@@ -2,10 +2,10 @@
 // Každú požiadavku vykoná otvorená stránka Tiposu (fetch v jej kontexte), plánuje ich tento program.
 // Stránka pri načítaní dostane kľúč relácie a posiela ho v každej svojej požiadavke; program ho číta z jej vlastnej
 // prevádzky (d.token()) a používa len v tej istej stránke. Tipos nemá zapnutú reCAPTCHA (recaptchaSiteKey je prázdny,
-// overené 11. 11. 2026) – žiadna ochrana sa neobchádza.
+// overené 11. 11. 2026).
 // Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz, tempo predvolene 5/s (strop 10/s ako Niké,
 // "tipos_rps" v config.json), pri 403/429 zber na 30 min STOJÍ a tempo klesne na 75 %. Keď API prestane kľúč prijímať, stránka sa načíta znova;
-// po troch takých pokusoch za sebou zber 30 min stojí (nič sa neskúša obchádzať).
+// po troch takých pokusoch za sebou zber 30 min stojí.
 //   zoznam športu: GetWebStandardEvents {CategoryID, From, To, Top: 1000} -> všetky zápasy športu s hlavným trhom v jednej odpovedi
 //   detail zápasu: GetWebStandardEventExt {EventID}                        -> všetky trhy zápasu (len spárované zápasy)
 // Odpoveď je JSON s poľom ReturnValue (base64, protobuf) – posiela sa na server tak, ako prišla; rozbalí ju server

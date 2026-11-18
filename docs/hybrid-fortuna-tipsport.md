@@ -15,7 +15,7 @@ je vypnutý (`HYBRID_ENABLED=0`).** Aktualizácia vetvou `feature/hybrid-aktualn
   `test_fortuna_pulsescore` (DOXX parser, továreň), `extension/test-hybrid.mjs`.
 
 - **Tipsport tempo (10. 11., na pokyn používateľa – účty má všade):** `HYBRID_TIPSPORT_PER_MIN` 10 -> 45 a nový `HYBRID_TIPSPORT_PER_SCAN` (5 nových
-  žiadostí za sken, bolo 1). Strop v Chrome ostáva ~1 požiadavka/s na kartu tipsport.sk, po 403/429 zber stojí 30 min. Návrat: 10 a 1.
+  žiadostí za sken, bolo 1). Po 403/429 zber stojí 30 min. Návrat: 10 a 1.
 - **Doplňanie starých kurzov z PulseScore (10. 11., vetva `feature/hybrid-doplnanie`):** server pri Fortune a DOXXbete nájde zápasy, ktorých PS kurzy
   sú staršie ako `HYBRID_PS_MAX_AGE_SEC`, zoradí ich podľa blízkosti k surebetu (`_closeness`, potom čas začiatku) a pošle rozšíreniu v pláne
   (`fortuna_fill`, `doxxbet_fill`, max. `HYBRID_FILL_FORTUNA`=120 / `HYBRID_FILL_DOXX`=50, interval `HYBRID_FILL_SEC`=60). Karta spustí `fillLoop`
@@ -109,7 +109,7 @@ nebol zastavený. Na test štruktúry sa použila už zachytená slovenská futb
 a jedna priama čítacia odpoveď v Chrome pre tenis Svajda Trevor – Rehberg Max Hans. Tá odhalila, že
 pôvodný trim zahadzoval `Víťaz zápasu`; oprava je v serveri aj rozšírení. Toto overuje parser a replay,
 nie celý živý reťazec PulseScore -> plán -> Chrome -> server -> Telegram. Ten ešte treba odmerať
-v skúšobnej prevádzke po schválení nasadenia, bez paralelného prekračovania API limitu.
+v skúšobnej prevádzke po schválení nasadenia.
 
 Budúce Niké a DOXXbet: pravidlo voľby zdroja je oddelené od adaptérov, ale ich pripojenie potrebuje
 skutočnú schému PulseScore, zhodné ID/mapovanie trhov a vlastné testy. Nie sú v hybride zapnuté.

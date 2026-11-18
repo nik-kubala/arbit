@@ -183,7 +183,7 @@ python -m surebet.tipsport_feed.monitor --phase T1 --out /tmp/tipsport-T1-series
 
 Grafy: **http://127.0.0.1:8767/**. JSON merania: `/status` → `capacity`.
 Auto-resync nechaj vypnutý. Pri 403/429, odmietnutom WS alebo degradácii pozastav test,
-ulož okolnosti a nezvyšuj záťaž. T1–T4 zostávajú ručné; výnimkou nie je rotátor, ale jeden nižšie uvedený test.
+ulož okolnosti. T1–T4 aj automatické varianty nižšie sú samostatné behy.
 
 Po ukončení vytvor report:
 
@@ -226,8 +226,7 @@ ani zhodné snímky nestačia. Bez kontroly sú porovnania `null`.
 kontrolného zberu sám neurčuje okamih straty odberu.
 
 [Postup, interpretácia a voliteľný ručný variant](../../docs/tipsport-prematch-sport-experiment.md).
-Ide iba o výslovne spustený test jedného odkazu v bežnom Chrome. Žiadne uchovávanie socketov,
-ďalšie zápasy, rotátor, priame Tipsport REST ani umelé subscriptions. Vývojárske overovanie je len localhost.
+Test beží ako jeden odkaz v bežnom Chrome. Vývojárske overovanie prebieha proti localhost mocku.
 
 ## Ručný LIVE LMJPID test (0.4.2)
 
@@ -266,7 +265,6 @@ Automat si vytvorí vlastný hlavný prehľad `/live`. Musí v ňom doložiť pr
 Ak sa úvodné `/live` ešte pred meraním natívne prepne na športovú cestu (napr. `/live/futbal-16`),
 0.4.1 prípravný prehľad zatvorí a raz vytvorí nový na tejto skutočne pozorovanej URL. Má čistú
 kartu/generáciu a musí sám dodať celé LE aj LMEG; staré rozčítané odpovede sa nepreznačujú.
-Ďalšia zmena, odmietnutie či strata dát nie sú dôvodom na ďalšie otváranie alebo retry.
 Pri čakaní popup uvedie konkrétny dôvod receivera (napr. `LMEG: čaká na snapshot`).
 Z vlastných detailov zachytí celé natívne LM REST odpovede; do predikcie po zatvorení vstupujú iba
 oprávnené MID/UO presne viazaného prehľadu. LE/LMEG určujú rozsah zoznamu, skóre ani LM websocketové
@@ -299,8 +297,7 @@ python -m surebet.tipsport_feed.devmock          # samotná napodobenina na http
 ```
 
 E2E potrebuje Chrome for Testing (bežný Chrome nevie `--load-extension`). Ak chýba:
-`npx @puppeteer/browsers install chrome@stable` alebo `--chrome CESTA`. Proti skutočnému Tipsportu sa
-nespúšťa žiadny automatizovaný prehliadač.
+`npx @puppeteer/browsers install chrome@stable` alebo `--chrome CESTA`.
 
 ## Moduly
 

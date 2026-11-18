@@ -8,7 +8,7 @@ Zmapované 3. 11. 2026:
            ("1" domáci, "0" remíza, "2" hostia, "10"/"02" dvojitá šanca – ignorujeme)
 
 Ak server odpovie blokovaním (403, CAPTCHA, ne-JSON), adaptér to len zaloguje
-a vráti prázdny zoznam. Ochranu proti botom zámerne neobchádza.
+a vráti prázdny zoznam.
 """
 from __future__ import annotations
 

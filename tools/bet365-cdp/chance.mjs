@@ -3,8 +3,8 @@
 // Neprihlásená karta chance.sk v okne automatu sťahuje časť DETAILOV spárovaných zápasov, aby ich Tipsport (strop 1/s) stíhal
 // obnovovať častejšie. Zoznamy, overenia tipov a zápasy blízko surebetu ostávajú na Tipsporte.
 // Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY jedna požiadavka naraz, opatrné tempo (predvolene 1 za 3 s, strop 1/s,
-// "chance_rps" v config.json). Pri 403/429 tento kanál 30 min STOJÍ a tempo klesne na 75 %. Keď stojí Tipsport (blok), stojí aj
-// tento kanál – blok jednej stránky sa neobchádza druhou.
+// "chance_rps" v config.json). Pri 403/429 tento kanál 30 min stojí a tempo klesne na 75 %. Keď stojí Tipsport (blok), stojí aj
+// tento kanál.
 // Odpoveď sa posiela na server pod adresou Tipsportu (rovnaké číslo zápasu, rovnaký tvar dát) – server netreba meniť.
 import {detailPath, trimDetail, fetchExpression, TIPSPORT_ORIGIN} from './tipsport.mjs';
 

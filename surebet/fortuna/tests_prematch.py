@@ -1068,7 +1068,7 @@ def test_pause_429_and_403():
     assert report2["stopped"] == "paused" and report2["requests"] == 1
     status2 = eng2.status()
     assert status2["state"] == "PAUSED" and status2["http"]["pause_reason"] == \
-        "HTTP 403 – zastavené, žiadne obchádzanie"
+        "HTTP 403 – zastavené"
     n2 = len(fake2.calls)
     eng2.run_cycle(clock2.t + 60)
     assert len(fake2.calls) == n2

@@ -45,7 +45,7 @@ Po reštarte Python servera sa mení receiver identita aj párovací token: spá
 
 ## 3. Zapni automatický zber
 
-V **Browser** ponechaj predvolené nastavenia, zaškrtni vedomé spustenie a klikni **Start**. Potvrď aj druhý bezpečnostný dialóg. Až toto je explicitné povolenie online prevádzky.
+V **Browser** ponechaj predvolené nastavenia, zaškrtni vedomé spustenie a klikni **Start**. Potvrď aj druhý bezpečnostný dialóg.
 
 Rozšírenie vytvorí vlastné navigačné karty a jednu zberovú kartu. Z domovskej stránky, natívneho katalógu a pozorovaných odkazov objavuje športy, kategórie, ligy a zápasy; stránky detailov nenavštevuje. **Nemusíš ručne otvárať jednotlivé zápasy.** Športový whitelist ani výberové maximum zápasov nie sú nastavenia tohto zberu.
 
@@ -94,7 +94,7 @@ Pre nezávislú kontrolu importuj v Compare samostatný raw REST/HAR/WEB_UI podk
 ## 6. Zastavenie, bezpečnosť a obmedzenia
 
 - **Stop** v dashboarde, alebo lokálny Stop v popupe, ukončí plánovanie a zatvorí iba vlastné karty. Cudzie karty ani kartu, v ktorej si ručne prešiel inde, nepreberá ani nezatvára.
-- **429 je brzda:** tempo detailov sa zníži na polovicu a nové požiadavky/navigácie sa pozastavia podľa celočíselného Retry-After (5–900 s, inak 60 s), potom pokračujú. **403**, bezpečnostná výzva, blocked, odmietnutie WS mimo 429 či STOMP ERROR zber terminálne zastavia. Žiadne ďalšie transporty ani obchádzanie; nový beh vyžaduje tvoje nové výslovné rozhodnutie.
+- **429 je brzda:** tempo detailov sa zníži na polovicu a nové požiadavky/navigácie sa pozastavia podľa celočíselného Retry-After (5–900 s, inak 60 s), potom pokračujú. **403**, bezpečnostná výzva, blocked, odmietnutie WS mimo 429 či STOMP ERROR zber terminálne zastavia.
 - Pri strate receivera/rozšírenia alebo capture kontinuity dáta prejdú do STALE. Staré ACK, iný fyzický socket ani oneskorený snapshot nedokazujú obnovenú kontinuitu.
 - Nový **Start** a reštart receivera zresetujú browser katalóg a detailné snímky v pamäti. Predtým exportuj potrebné výsledky. JSON/CSV sú reporty nezrovnalostí s debug kontextom, **nie úplná záloha všetkých capture dát**. História samostatných validačných behov zostáva v izolovanom úložisku.
 - Po Stop zostávajú browser dáta v dashboarde viditeľné ako STALE a scanner export sa vypne. Horný stav je neutrálne „zastavené“, nie „nestabilné pripojenie“; nejde o obnovenie použiteľnosti dát. Pre návrat k čistému historickému OFFLINE katalógu reštartuj dashboard.
@@ -104,7 +104,7 @@ Pre nezávislú kontrolu importuj v Compare samostatný raw REST/HAR/WEB_UI podk
 - Počet „zápasy s trhmi X z Y“ zahŕňa iba neukončené zápasy s modelom zo štruktúry. Ukončené LIVE a detaily bez modelu zostávajú uložené, ale vykazujú sa osobitne ako `fixtures_deleted` a `fixtures_detail_only`; panel dopĺňa „ukončené N“.
 - Receiver má bezpečnostný strop **20 000 zápasov**; dosiahnutie je vykázaný limit, nie úplné pokrytie. Katalóg natívnych odkazov uchováva najviac 4 000 položiek. Jeden plán obsahuje najviac 2 000 LIVE market topics plus globálne topics a 600 detailov; nejde o dôkaz pokrytia nad týmito hranicami.
 - Chrome môže karty na pozadí spomaliť; prejaví sa to vo freshness, timeoutoch a adaptívnom cieli.
-- Používateľov Python WS log dokladá handshake **403 od Cloudflare**. Nedokazuje jeho presnú príčinu ani to, že bežný browser bude vždy prijatý. Počas vývoja sa skutočná Fortuna nekontaktovala; reálny beh spúšťa až používateľ.
+- Používateľov Python WS log dokladá handshake **403 od Cloudflare**. Nedokazuje jeho presnú príčinu ani to, že bežný browser bude vždy prijatý.
 
 Export pre scanner je predvolene zatvorený (gate dashboardu) a zapína sa až samostatným, vedomým potvrdením v paneli. Scanner ho potom číta cez `BOOKMAKERS=fortuna` a `INGEST_REMOTE=fortuna=http://127.0.0.1:8768` (koncové body `/odds/v1/sources` a `/odds/v1/changes`). Získané sú oddelené LIVE a PREMATCH zdroje: LIVE prijme iba individuálne potvrdené použiteľné zápasy, PREMATCH všetky trhy potvrdeného detailu budúcich zápasov s detailom starým najviac dvojnásobok cieľa (60/180/600/1 800 s podľa času do začiatku). Tento návod export nezapína a nemení `.env`.
 

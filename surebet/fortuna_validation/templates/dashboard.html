@@ -375,7 +375,7 @@
     <div class="warnbox">
       <p><b>Pred štartom:</b> navigačné karty hľadajú zápasy v celej objavenej ponuke. Samostatná zberová karta odoberá LIVE trhy cez jeden WebSocket a sťahuje verejné REST detaily LIVE aj PRE-MATCH bez návštevy stránok zápasov.</p>
       <p>Počet navigačných kariet rastie adaptívne do nastaveného maxima. Tempo sťahovania detailov rastie pri zdravom dopyte bez pevného stropu; súbežnosť obmedzuje rozpočet fronty a technický limit 16 požiadaviek. HTTP prah je <b>pozorovaný stop-prah</b>, nie tvrdý limit: po dosiahnutí sa zruší plánovanie a zavrú vlastné karty, už rozbehnuté požiadavky sa vykážu ako prekročenie.</p>
-      <p>429 zníži tempo na polovicu a pozastaví nové požiadavky podľa Retry-After (5–900 s, inak 60 s). 403, bezpečnostná výzva, odmietnutie WS mimo 429 alebo STOMP ERROR zastaví beh nevratne – bez obchádzania a zmeny transportu. Stop zavrie iba vlastné karty; cudzie karty sa nemenia.</p>
+      <p>429 zníži tempo na polovicu a pozastaví nové požiadavky podľa Retry-After (5–900 s, inak 60 s). 403, bezpečnostná výzva, odmietnutie WS mimo 429 alebo STOMP ERROR zastaví beh nevratne. Stop zavrie iba vlastné karty; cudzie karty sa nemenia.</p>
       <p><b>Dáta aktuálneho zberu sú v pamäti behu:</b> nový Start (aj reštart aplikácie) resetuje katalóg, snímky a detaily browser zdroja. Výsledky kontrol a súvisiace raw payloady chýb môžeš pred novým štartom exportovať cez <b>Validation Results → Export JSON/CSV</b>; report nie je záloha celého zberu. Oddelená história validačných behov sa tým nemení.</p>
     </div>
     <div class="grid bsettings">

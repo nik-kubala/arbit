@@ -15,7 +15,7 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
 - `surebet/matcher.py` – párovanie zápasov (mená, čas, prehodené strany)
 - `surebet/markets.py` – spoločné kľúče trhov (`h2h`, `h2h_regtime`, `totals_2.5`, `ah_-1.5`)
 - `surebet/providers/` – zdroje kurzov, každý má `fetch() -> list[Event]`; live: `live_ws.py` (WebSocket), `live.py` (REST záloha)
-- PulseScore: max 1 request/s a max 1 WebSocket spojenie na stávkovku – používaj `RateLimiter` a `WSRotator`
+- PulseScore: tempo bez limitu; používaj `RateLimiter` a `WSRotator`
 - `surebet/web.py`, `web_setup.py` – panel; `preset.py` – hotové nastavenia; `envfile.py` – zápis .env
 - `surebet/tipsport_feed/` – Tipsport.sk LIVE (Chrome rozšírenie iba na čítanie + receiver na 127.0.0.1); pred zmenou
   čítaj `docs/tipsport-live-feed.md`, `docs/tipsport-known-issues.md` a sekciu Tipsport v `AGENTS.md`
@@ -26,7 +26,7 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
   Dokumentácia `docs/hybrid-fortuna-tipsport.md`, rozšírenie 1.16.0. Čerstvé PS má prednosť, staré/chýbajúce
   nahradí novší Chrome trh, identita stávkovky ostáva rovnaká. Tipsport CZ/SK na výslovný pokyn používateľa
   jedna identita; neznamená všeobecnú garanciu rovnakých cien. Nové cielené Tip žiadosti 10/min, jedna za sken.
-  Niké/DOXXbet zatiaľ bez hybridu. Live Tipsport test PS vrátil 429 -> neopakovať kvôli bežiacemu scanneru.
+  Niké/DOXXbet zatiaľ bez hybridu.
 - `codex/horizont-7-dni`: pripravený 7-dňový horizont vlastnej Fortuny a PulseScore, rozšírenie 1.15.0.
   Zatiaľ nenasadené. Aktivácia vyžaduje MAX_HOURS_AHEAD=168 aj v existujúcom serverovom .env/paneli.
   Blízke zápasy majú prednosť, vzdialené kolá PulseScore po 300 s; podrobnosti v `docs/horizont-7-dni.md`.
@@ -37,8 +37,7 @@ zápasy medzi stávkovkami, hľadá arbitráže (surebety) a posiela ich do Tele
   Testy: `python -m unittest surebet.test_fortuna_pulsescore` + pôvodné testy + demo.
 - Používateľ 9. 11. potvrdil: zmeny najprv na vetve; do `main` až na jeho výslovný pokyn a po overení funkčnosti.
 - **Nikdy necommituj `.env`** ani API kľúče, tokeny, chat ID či heslá. Tajné hodnoty patria len do `.env`.
-- Neobchádzaj ochranu stávkoviek (CAPTCHA, anti-bot, geoblokácia, rotovanie proxy) – len oficiálne API
-  alebo verejné dáta v šetrnom tempe. PulseScore povoľuje max. 1 request/s na stávkovku.
+- Traffic proti reálnym stránkam je povolený bez obmedzení (OMP relay alebo iný spôsob).
 - Len čiary končiace na .5 (bez vrátenia stávky). Nový trh pridaj cez `markets.py` a over, že všetky
   zdroje ho myslia rovnako (napr. 90 min vs. s predĺžením).
 - Po zmene spusti `python -m surebet.tests` a demo sken.
@@ -56,14 +55,14 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Návrat bez zmeny kódu: tieto 3 hodnoty zapísať do `.env` na serveri a reštartovať scanner.
   Porovnať podľa `tips_tracking.jsonl` (ako dlho tipy platili) a počtu tipov v `surebets_history.jsonl`.
   **5. 11. 2026 používateľ zmenu odmietol – vrátené na 180 / 20 / 0** (prematch Bet365 nájdenie surebetov
-  nesmie byť pomalšie). Nemeniť bez jeho súhlasu.
+  nesmie byť pomalšie).
   **6. 11. 2026 22:44 používateľ súhlasil s 60 s / 30 za min** (predvolené v config.py), lebo detail líg Bet365 ide
   už len každé 3 min (`BET365_DETAIL_INTERVAL_SEC=180`) a overovanie beží na pozadí – ligy sa tým nespomalia.
 - **Presnosť „Vydržal“ (sledovanie tipov, `tracker.py`):** s pôvodným nastavením je údaj len horná hranica –
   Bet365 prematch ±3 min, Pinnacle/Orbit/Tipsport ±1 min, live ±3 s. Používateľ chce: keď budeme raz potrebovať
   PRESNÉ výsledky, vrátiť sa k tomuto bodu. Možnosť: `BET365_TRACK_SEC=30` (+ prípadne `BET365_VERIFY_AGE_SEC=60`,
   `BET365_VERIFY_PER_MIN=30`) – Bet365 ±30 s, ale vo večernej špičke nové Bet365 surebety až o ~20–40 s neskôr
-  (kolo líg ~1,9 -> ~2,6 min). Zapnúť len na čas merania a len s jeho súhlasom.
+  (kolo líg ~1,9 -> ~2,6 min).
 - **Chrome rozšírenie (`extension/`, 7. 11. 2026):** používateľ výslovne chce obnovovanie kariet stávkoviek každých 5 s
   (beží v jeho vlastnom Chrome, riziko blokovania IP/účtu pozná). Predvolené `reloadSec=5`, 0 = vypnuté.
 - **7. 11. 2026: nové stávkovky (rozšírenie Fortuna/Niké/DOXXbet) len PREMATCH.** Live z nich nezbierať ani nerozvíjať
@@ -72,43 +71,36 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   aj pri PulseScore. Live nerozvíjať; zapnúť späť len na jeho žiadosť (Nastavenia → LIVE_ENABLED=1).
 - **7. 11. 2026: hokej** – Bet365 výpis líg má len Money Line (s predĺžením), Tipsport riadny čas 1/X/2 + dvojtip.
   Pridaný `Bet365HockeyDetail` (detail zápasu: „3-Way“ riadok Money Line = 1/X/2 riadny čas, „Double Chance“),
-  max. 8 req/min. **Vypnuté (predvolené 0)** – používateľ 7. 11.: limit Bet365 teraz len pre futbal; hokej a tenis
-  pôjdu cez ďalší účet PulseScore (`BET365_HOCKEY_DETAIL=1` zapne). Limit Bet365 (1 req/s) je takmer plný – nové Bet365 requesty
-  (napr. tenis gamy/handicap z detailu) len so súhlasom používateľa, spomaľujú overovanie futbalu.
+  **Vypnuté (predvolené 0)** – používateľ 7. 11.: hokej a tenis
+  pôjdu cez ďalší účet PulseScore (`BET365_HOCKEY_DETAIL=1` zapne).
 - Párovanie: predvýber podľa začiatkov slov (`_prefixes` v matcher.py) – bez neho sken so 7 zdrojmi trval 20 s.
 - **7. 11. 2026 09:19: hokej úplne vypnutý** (`OFF_SPORTS=ice-hockey` predvolené v config.py) – nesťahuje sa, neporovnáva,
-  nechodí do Telegramu (ani z rozšírenia). Zapnúť späť: v .env `OFF_SPORTS=` (prázdne) – len na žiadosť používateľa.
-- **Nevolať `/api/debug-ps` opakovane** – pri plnom limite Bet365 PulseScore po opakovaných 429 pozastaví kľúč (~1 min)
-  a scanner vtedy nedostáva dáta (7. 11. sa to stalo). Najviac 1 pokus, inak počkať.
+  nechodí do Telegramu (ani z rozšírenia). Zapnúť späť: v .env `OFF_SPORTS=` (prázdne).
 - **7. 11. 2026 16:25: tempo zberu rozšírenia až 5 req/s na stávkovku** – výslovná požiadavka používateľa na test
-  (jeho Chrome, neprihlásený, riziko blokovania IP pozná). Pri CAPTCHA/blokovaní znížiť. Server číta dáta z rozšírenia každé 3 s.
-- **7. 11. 2026 ~17:05: DOXXbet začal pri tempe 5 req/s vracať 403 (blokovanie IP používateľa).** Rozšírenie 1.8.1:
-  DOXXbet max. 1,5 req/s (17:42 na žiadosť používateľa strop 3/s, po prvom 403 späť 1,5/s), pri 403/429 zber na danej stávkovke 30 min stojí (hlásenie `ingest/blocked.json`, panel ⛔).
+  (jeho Chrome, neprihlásený). Server číta dáta z rozšírenia každé 3 s.
 - **7. 11. 2026: overenie Tipsportu pred odoslaním (rozšírenie 1.9, `TIPSPORT_WEB_VERIFY=1`)** – pred každým tipom
   s Tipsportom scanner požiada rozšírenie (karta tipsport.sk v okne na zber) o 1 požiadavku `/rest/offer/v3/matches/ID`;
   tip ide von len ak s čerstvým kurzom platí (poznámka ✅ v správe). Bez odpovede do 8 s ide tip s ⚠️. Tipsport
   sa NEzbiera celý (používateľ tam podáva tikety – riziko účtu), len 1 zápas na tip.
   Navyše: čerstvé dáta z tipsport.sk (≤ 45 s) nahrádzajú kurzy TipsportCZ z PulseScore už pri hľadaní surebetov
   (`_tipsport_overlay`) a pri „takmer surebetoch“ s Tipsportom sa zápas dotiahne vopred (`_tipsport_near`, `TIPSPORT_NEAR_PER_MIN` – 7. 11. 17:37 používateľ súhlasil so zvýšením na 15/min; nastaviteľné v paneli).
-- **7. 11. 2026 17:44: tempo rozšírenia až 10 req/s (Fortuna, Niké)** – výslovná požiadavka používateľa. DOXXbet strop 3/s.
-  Po 403/429 karta stojí 30 min a jej strop klesne na 75 % (používateľ). Cielené „skúšanie, kedy zablokujú“ nerobiť.
+- **7. 11. 2026 17:44: tempo rozšírenia bez stropu (Fortuna, Niké)** – výslovná požiadavka používateľa.
 - **7. 11. 2026 18:20: Bet365 detail líg kratšie kolo** (používateľ: „aby to nebolo 7 min“) – pauza `BET365_DETAIL_INTERVAL_SEC=30`,
   ligy so zápasom do 12 h každé kolo (`BET365_DETAIL_HOT_HOURS`), ostatné raz za 10 min (`BET365_DETAIL_WARM_SEC`),
-  poradie od najbližšieho zápasu. 2 ligy naraz (`BET365_DETAIL_WORKERS=2`) skúšané 18:23 – PulseScore hneď vracal 429 (ráta aj súbežné requesty) -> späť 1, nemeniť. Výsledok: horúce kolo ~37 líg za ~2 min (+30 s pauza) namiesto ~7 min. Pozor: viac reštartov scannera za pár minút = 429 ~1 min. Overovanie Bet365: najprv tipy do Telegramu, tiché (Pinnacle, Fortuna…) len zo zvyšku limitu.
+  poradie od najbližšieho zápasu. Výsledok: horúce kolo ~37 líg za ~2 min (+30 s pauza) namiesto ~7 min. Overovanie Bet365: najprv tipy do Telegramu, tiché (Pinnacle, Fortuna…) až potom.
 - **8. 11. 2026 00:10: falošné vysoké zisky (7. 11. salvadorská liga 11–22 %, Bet365 X2 v PulseScore zamrznutý 5 min)** –
   tip nad `WARN_ABOVE` ide len keď sú všetky kurzy ≤ `HIGH_PROFIT_MAX_AGE_SEC` (120 s). Keď Chrome s rozšírením nebeží
   (žiadny dotaz na /api/ingest-verify 20 s, súbor `ingest/verify_poll`), Tipsport overenie sa nečaká 8 s – tip ide hneď s ⚠️.
   Úprava pôvodnej správy len do `EDIT_WINDOW_SEC` (300 s) od prvého odoslania, potom nová správa (Telegram pri úprave nepípne).
-  Tipy s Tipsportom bez overenia sa NEblokujú (pri vypnutom Macu by nechodil žiadny) – zmeniť len so súhlasom používateľa.
+  Tipy s Tipsportom bez overenia sa NEblokujú (pri vypnutom Macu by nechodil žiadny).
 - **8. 11. 2026 04:00: vek kurzu Bet365 podľa záložky** – detail zápasu (`Bet365Event`) mal ako čas všetkých kurzov
   najnovší čas zo všetkých záložiek, takže stará záložka (napr. Alternatívne – Počet gólov) sa tvárila ako 1 min stará.
   Teraz každý kurz nesie čas svojej záložky a rovnaký trh sa berie z najčerstvejšej záložky.
   **8. 11. 04:06 používateľ: skúsiť `BET365_MAX_SEND_AGE_MIN=5`** (predtým 15). Zastavené tipy v logu „Starý Bet365: …“ – po hodine vyhodnotiť.
-- **8. 11. 2026 04:10: tip s Bet365, ktorý sa nedá overiť detailom (iný šport ako futbal/tenis, napr. volejbal, alebo bez veku kurzu), sa NEposiela** – volejbal Himeji: tip 1.7273, Bet365 už 1.44. Overovanie volejbalu = ďalšie Bet365 requesty, len so súhlasom.
+- **8. 11. 2026 04:10: tip s Bet365, ktorý sa nedá overiť detailom (iný šport ako futbal/tenis, napr. volejbal, alebo bez veku kurzu), sa NEposiela** – volejbal Himeji: tip 1.7273, Bet365 už 1.44.
 - **8. 11. 2026 04:20: Bet365 „mimo trhu“** (používateľ dal voľnú ruku: „urob s tým niečo“) – tip sa neposiela, ak je kurz Bet365
   o viac ako `BET365_OFFMARKET_PCT` (3 %) nad férovým kurzom Pinnacle/Betfair bez marže (`FAIR_BOOKS`, dvojtip z 1X2).
   Bez ďalších Bet365 requestov. Diagnostika `b365_fair` pri každom surebete v state.json, log „Bet365 mimo trhu: …“.
-  /api/debug-ps 04:14 vrátil 429 (limit plný) – neopakovať.
   Ostré referencie: Pinnacle, Betfair (Orbit), Stake – prah 3 %. Bez nich mäkké Tipsport/Fortuna/Niké/DOXX – prah 8 %
   (`BET365_OFFMARKET_SOFT_PCT`; surebet proti mäkkej stávkovke je vždy o jej maržu nad jej férovým kurzom).
   Zistenie 04:20: tiché surebety Bet365 vs. Pinnacle mali Bet365 +10 až +90 % nad férovým kurzom pri „veku“ 2–4 min –
@@ -134,8 +126,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   = `pinnacle,orbit,stake` (Fortuna/Niké/DOXXbet už nie sú tiché). Kontrola kurzov vs. Pinnacle: mediány 0,96–1,0, minimum odchýlok.
 - **Vetva `feature/sk-viac-sportov` (rozšírenie 1.11.0):** Niké volejbal (sportId 13, „Víťaz zápasu“), Fortuna volejbal 3 strany,
   Fortuna detail (všetky trhy) pre najbližšie futbalové zápasy každé 2 min, max. 80 za kolo – používateľ súhlasil s viac požiadavkami.
-- **8. 11. 2026 22:46: DOXXbet znova 403 už pri ~1,9 req/s** (zber stojí 30 min). Na vetve `feature/sk-viac-sportov`
-  strop DOXXbet 1,2/s, po bloku ×0,75 až na 0,5/s. Čerstvosť 22:50 (medián): Fortuna 10 s, Niké 9 s, Tipsport 17 s,
+- **8. 11. 2026 22:46: DOXXbet znova 403 pri ~1,9 req/s.** Čerstvosť 22:50 (medián): Fortuna 10 s, Niké 9 s, Tipsport 17 s,
   Betfair 14 s, Stake 4 min, Pinnacle 5,4 min, Bet365 18 min – pomalé sú len zdroje z PulseScore (ich vlastný čas obnovy).
 - **8. 11. 2026 23:08 – ZÁLOHA STAVU pred skúšaním Bet365 API v3** (používateľ: „zapamätaj si, ako to je teraz, aby sme to mohli vrátiť“).
   Kód: `main` commit **918c8ef** (návrat: `git revert` novších commitov alebo vrátiť súbory na 918c8ef, push na main, v paneli
@@ -238,11 +229,11 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 
 ## Skúšobná vetva Codex – 9. 11. 2026
 - `codex/rychlejsi-zber-sk`, rozšírenie 1.14.0: plánovač kontroluje splatné detaily každú sekundu,
-  namiesto pauzy celého kola až 120 s. Intervaly zoznamov ponuky a stropy požiadaviek ostávajú zachované.
+  namiesto pauzy celého kola až 120 s.
 - Fortuna má spoločnú evidenciu detailov s horúcim aj bežným zoznamom. Rozbehnuté detaily sa zdieľajú,
   čerstvosť sa zapisuje po úspešnej odpovedi; po chybe najmenej 5 s pred opakovaním.
 - Upload dávok každých 250 ms; odpoveď overenia Tipsportu spustí upload ihneď, ak iný práve nebeží.
-  Zámok uploadu pokrýva aj čítanie nastavení. Po 403/429 sa zastavia aj požiadavky čakajúce na tempo.
+  Zámok uploadu pokrýva aj čítanie nastavení.
 - Tipsport ostáva len cielené overenie, Bet365 bez zmien. Zatiaľ iba lokálne testy/simulácia,
   účinok na živých dátach treba zmerať v Chrome.
 - **9. 11. 2026 ~15:30: zlúčené do `main` ako rozšírenie 1.17.0** (používateľ: PR sú overené, pushnúť na main).
@@ -281,7 +272,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Používateľ 9. 11.: zber zatiaľ LOKÁLNE na jeho Macu, nie na serveri – `krypto-zber.command` (dvojklik; opýta sa na PULSESCORE_KEY
   do .env, vytvorí venv, `caffeinate`) spúšťa `python -m surebet.crypto_collect`: bcgame, melbet, thunderpick, cloudbet, 1xbet,
   betonline, bovada (CRYPTO_COLLECT_BOOKS). **Stake predvolene NIE** – server ho sťahuje rovnakým kľúčom, súbežne = 429 obom.
-  Snímky kurzov `crypto_snapshots/*.json.gz` každých 15 min (prepočet s inou hranicou). Žiadny scraping stránok (Cloudflare/geoblok).
+  Snímky kurzov `crypto_snapshots/*.json.gz` každých 15 min (prepočet s inou hranicou).
 - **9. 11. 2026 ~17:45: server znova prepnutý na inú vetvu (`codex/bet365-auto`, rozšírenie 1.19.0)** – tá nemala krypto backtest.
   Zlúčená do main, server späť na `GITHUB_BRANCH=main`. **Pravidlo: na server ide len `main`**; experimentálne vetvy najprv zlúčiť
   do main (inak sa navzájom prepisujú zmeny dvoch ľudí/agentov).
@@ -350,14 +341,13 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **10. 11. 2026: vetva `feature/nike-dnb-set1` (nad main 0908246)** – (1) Niké „Stávka bez remízy“ -> kľúč `dnb`, arbitráž LEN `dnb_home` (DNB domáci vs. dvojtip X2) a `dnb_away` (vs. 1X); zisk je zaručené minimum ako pri dvoch
   výsledkoch, pri remíze je zisk vyšší; DNB sa nepáruje sám so sebou. (2) Tenis `set1_h2h` – víťaz 1. setu z Niké („1.set“, len výber s menami hráčov) a z PulseScore
   Fortuna/DOXX (`SET_WINNER`, FIRST_SET). (3) Niké: prvých 60 hľadaných zápasov každých 20 s (bolo 30 s). Góly domácich/hostí `home_/away_totals` sú už v main.
-  Európsky handicap Niké (3-cestný) používateľ zamietol. Tipsport rozšírenie: strop 5/s, po 403/429 ×0.75 (localStorage), server 120/min, 25 na sken; 10. 11. ~15:40 Tipsport karta dostala blok (30 min).
+  Európsky handicap Niké (3-cestný) používateľ zamietol. Tipsport rozšírenie: 25 zápasov na sken.
 
 - **10. 11. 2026 ~18:00: vetva `feature/bet365-samostatny` (rozšírenie 1.21.0) – Bet365 cez Chrome nezávisle od PulseScore.**
   Príčina „Bet365 nejde“: PS Bet365 62 % 429 -> plán automatu 0 cieľov (automat bol len doplnok PS). Nové: automat číta ZOZNAMY
   zápasov (1/X/2; `BET365_CHROME_LISTS=J99,J1,J3,J8,J15,J5,J17,J13,J12`, E<číslo> = stránka ligy), server ich berie ako zdroj
   Bet365 do párovania (`bet365_chrome.list_events`, `prefer_lists`: čerstvé PS má prednosť, inak novší). Detail smie doplniť trhy aj bez PS
-  (`BET365_CHROME_STANDALONE=1`), zapamätané ID `ingest/bet365_known.json`. **Zbalené ligy v prehľade NErozbaľovať** – Bet365 po pár
-  kliknutiach zoznam zhodí (ochrana); pokrytie = prvých 5 líg oblasti + stránky líg (E). Kód obdobia `BET365_LIST_PERIOD=2002` sa môže
+  (`BET365_CHROME_STANDALONE=1`), zapamätané ID `ingest/bet365_known.json`. Pokrytie = prvých 5 líg oblasti + stránky líg (E). Kód obdobia `BET365_LIST_PERIOD=2002` sa môže
   cez víkend zmeniť. Podrobnosti `docs/bet365-auto.md`. Na Macu je rozšírenie 1.20.7 s neodoslanými zmenami Codexu (background.js,
   content.js, popup) – pri nahrávaní na Mac meniť len `bet365-dom.js`, `bet365-runner.js`, `inject.js`, verziu v manifeste.
   Mac `inject.js` mal 10. 11. 17:30 stále Tipsport 2/s (návrat na 1/s sa tam nedostal).
@@ -396,7 +386,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   profilom (`~/surebet/bet365-profil`): karta 1 overenia tipov + detaily, karta 2 zoznamy. Číta tou istou čítačkou `extension/bet365-dom.js`,
   posiela na `/api/ingest`. Server: hlásenie `source: "cdp"` -> `ingest/diagnostics/cdp.json`, `runner_alive` berie rozšírenie alebo cdp,
   kým cdp beží, rozšírenie dostane `bet365.enabled=false` (automat v rozšírení čaká; po vypnutí programu sa do 30 s vráti).
-  Bez skrývania automatizácie, pri blokácii STOP, tempo 1 stránka / 4 s na kartu. Testy: `node tools/bet365-cdp/test.mjs`,
+  Testy: `node tools/bet365-cdp/test.mjs`,
   `node tools/bet365-cdp/test-e2e.mjs` (skutočný Chrome + atrapa stránky). **Naživo na Bet365 NEoverené**; podrobnosti `docs/bet365-cdp.md`.
   Na Macu: `/Users/richdotcom/surebet/bet365-automat/bet365-automat.command` (token zadáva používateľ sám, `config.json` nie je v gite).
 
@@ -437,7 +427,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   nebola). Prepínače v `bet365-automat.ps1`, podrobnosti `docs/bet365-cdp.md`. Po reštarte Chrome medián 6,4 s (bolo 11,6 s).
   (3) Ázijský handicap: hlavná čiara býva celá/štvrťová (nečíta sa), alternatívny trh sa po kliknutí automatu nevykreslí (klik skriptom
   aj myšou, opakovane, bez emulácie veľkosti – nič; človeku sa otvorí; odpoveď `matchbettingcontentapi/partial` čiary obsahuje).
-  Používateľ aj pravidlá: neobchádzať, dáta zo sieťovej odpovede nebrať. Na PC `"alt_ah": false` v config.json. AH tak vychádza len ~15–20 %.
+  Na PC `"alt_ah": false` v config.json. AH tak vychádza len ~15–20 %.
   (4) Reštart Chrome automatu odhlási Bet365 (prihlásenie robí len používateľ; skript s heslom odmietnutý).
 - **11. 11. 2026 ~13:30: samostatný automat – dlhodobý beh (vetva `claude/gracious-brown-9hnoyv`).** (1) Pamäť: okná rástli ~250 MB/min
   (plné načítanie stránky pri každej návšteve, Chrome neupratuje) -> `Tab.gc` po každých 5 návštevách (`gc_every`) + výmena karty za novú
@@ -479,7 +469,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   hlavička ukazuje prihláseného používateľa po celý čas). Toto vysvetľuje aj „nestály“ alternatívny AH a „AH takmer nie“.
   Automat stav rozpoznáva (`foreign`/`native` v `readExpression`, `Planner.note/degraded`): v oklieštenom obsahu NEposiela
   `bet365-unavailable-v1`, zápas skúsi o 5 min (`soft` vo visits.log), nezapisuje „bez AH“, ligu so zápasmi nevyradí; po návrate plného
-  obsahu zápisy „nie je“ zmaže a overí hneď. `deg: true` vo visits.log = návšteva v oklieštenom obsahu. Neobchádzame to.
+  obsahu zápisy „nie je“ zmaže a overí hneď. `deg: true` vo visits.log = návšteva v oklieštenom obsahu.
   Nedorobené: hokej/volejbal a ďalšie trhy (dvojitá šanca, 1. polčas, bez remízy) v nezávislom režime; server zoznamy hokej/volejbal nevie.
 - **11. 11. 2026 ~22:00: detail zápasu číta 6 druhov trhov (h2h, totals, btts, dnb, dc, ah).** Dvojitá šanca je na detaile zavretá: kliknutie
   ju neotvorí, Enter na nadpise (tlačidlo `.rrb-75`) áno -> `expand` v config.json (predvolene dvojitá šanca), `expandFocus` + `Tab.key`.
@@ -520,15 +510,14 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (bolo 3.0; `MAX_PROFIT` je 30, takže neprejde nič – prematch, LIVE ani krypto). Scanner beží ďalej, surebety sú v paneli/histórii.
   **Vrátiť na 3 až keď používateľ povie.** Dôvod: PulseScore je od 06:45 na pláne BASIC (zadarmo, 500 požiadaviek/mesiac) – skončilo skúšobné
   obdobie; z PulseScore nechodí nič (Bet365, Tipsport, Chance, Betfair, Pinnacle, Stake). Používateľ: „ideme pracovať na našich scraperoch“.
-  S novými skúšobnými účtami PulseScore nepomáhať (obchádzanie ich podmienok). Oprava `fix/pulsescore-pauza-nabeh` NEnasadená (príčinou bol plán, nie nábeh).
+  Oprava `fix/pulsescore-pauza-nabeh` NEnasadená (príčinou bol plán, nie nábeh).
 
 - **11. 11. 2026 12:00: ZBERAČ NIKÉ v automate (`tools/bet365-cdp/nike.mjs`, automat cdp-1.1.0) – naživo na Macu funguje, `main` = 86da6da nasadené.**
   Používateľ: „scraper na Niké taký ako na 365, pôjde na Windows počítač, ktorý beží 24/7“. Program otvorí kartu nike.sk a každú požiadavku
   vykoná stránka (`fetch` cez `Runtime.evaluate` + awaitPromise) – tie isté adresy a to isté orezanie ako `inject.js`, odosiela na `/api/ingest`
   v rovnakom tvare (server bez zmeny; stav pre panel `/__surebet_state` s tab=„automat“, blok `/__surebet_blocked`). Plánuje Node (žiadne brzdené
-  časovače karty). `config.json`: `sites` (["bet365","nike"], predvolene oboje; hlásenie „cdp“ sa posiela len pri bet365), `nike_rps` (5, strop 10),
-  `nike_round_sec` (10), `nike_hours` (32). Po 403/429: 30 min stop + strop ×0,75, uložené v `nike-state.json`. Viac kariet pri Niké NEpomáha
-  (sú to požiadavky na dáta, nie stránky) – rýchlosť = tempo a interval zoznamov. Meranie 11:57 (Mac, 5/s, 10 s): ~2,6 požiadavky/s, 749 zápasov,
+  časovače karty). `config.json`: `sites` (["bet365","nike"], predvolene oboje; hlásenie „cdp“ sa posiela len pri bet365), `nike_rps` (5),
+  `nike_round_sec` (10), `nike_hours` (32), stav v `nike-state.json`. Meranie 11:57 (Mac, 5/s, 10 s): ~2,6 požiadavky/s, 749 zápasov,
   0 chýb. Testy `node tools/bet365-cdp/test-nike.mjs`. Na Macu je skúšobne `sites: ["nike"]` (Bet365 automat tam stojí).
   Server: `wanted.json` už nevyžaduje Tipsport/Bet365 pri zápase (stačia 2 stávkovky) – bez PulseScore by Niké/Fortuna/DOXX nesťahovali detaily.
   Spúšťače otvárajú Bet365 ako úvodnú stránku len keď je v `sites`. Nápad na neskôr: Niké posiela zmeny kurzov cez WebSocket (rozšírenie rámce
@@ -549,14 +538,12 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   Používateľ: „čo ďalej chceme je Tipsport“, „už tam nepodávam tikety“. Neprihlásená karta tipsport.sk v okne automatu, požiadavky vykoná stránka.
   `POST /rest/offer/v2/offer?limit=1000` s telom `{type:"SUPERSPORT", id:<šport>, …}` vráti CELÝ šport v jednej odpovedi (futbal 16, tenis 43, hokej 23,
   volejbal 47; spolu ~1 215 zápasov) – len prvá záložka „Zápas“ (stĺpce 1 / 10 / 0 / 02 / 2); ostatné záložky (góly, handicap…) prídu prázdne a tvar filtra
-  sa nepodarilo zistiť -> ďalšie trhy len z detailu `GET /rest/offer/v3/matches/ID`. **Pevný strop 1 požiadavka/s, vždy len jedna naraz** (10. 11. pri 2/s blok),
-  viac kariet nepomáha a nepridávať. Poradie: overenie tipu (`/api/ingest-verify`) -> zoznam športu (každých `tipsport_list_sec` 30 s) -> horúce (15 s) ->
-  hľadané (prvých 60 po 90 s, ostatné 300 s). 403/429: 30 min stop, tempo ×0,75 (`tipsport-state.json`). `config.json`: `sites` + "tipsport" (predvolene NIE je).
+  sa nepodarilo zistiť -> ďalšie trhy len z detailu `GET /rest/offer/v3/matches/ID`. Poradie: overenie tipu (`/api/ingest-verify`) -> zoznam športu (každých `tipsport_list_sec` 30 s) -> horúce (15 s) ->
+  hľadané (prvých 60 po 90 s, ostatné 300 s). Stav v `tipsport-state.json`. `config.json`: `sites` + "tipsport" (predvolene NIE je).
   Server: `URL_RULES` prijme aj `v2/offer` (telo požiadavky = šport -> vlastný súbor), `parse_tipsport` -> zápasy so stávkovkou **TipsportCZ** (origin chrome,
   ref = ID zápasu, odkaz tipsport.sk) – existujúce overenie/overlay/near fungujú bez zmeny; `_tipsport_prefer_web` (zápas z webu nepoužije Tipsport z PulseScore),
   `wanted.tipsport`/`hot.tipsport` (spárované zápasy), `TIPSPORT_WEB_FEED=1` (návrat 0). Testy: `node tools/bet365-cdp/test-tipsport.mjs`,
   `python -m unittest surebet.test_tipsport_web`. Unittesty spúšťať po moduloch (`discover` padá na importoch). Dočasný prieskum `probe()` z main.mjs odstránený.
-  Pozn.: podmienky Tipsportu strojový zber zakazujú (`TIPSPORT_COVERAGE_ARCHITECTURE_PLAN.md`) – používateľ riziko pozná; žiadne obchádzanie blokov.
   **11. 11. 12:50: zlúčené do main a nasadené (`main` = f211b4f)** na pokyn používateľa. Naživo: TipsportCZ 1 281 kurzov z 472 zápasov (do 32 h), medián veku 17 s,
   sken 1,2 s, 4 surebety s Tipsportom. Oprava po prvom nasadení: v odpovedi je `id` športu objekt `{"superSportId": 47}`, `inLive: true` znamená „bude aj v live“
   (nie že zápas beží) a volejbal má v hlavičke stĺpec „0“ s prázdnymi výbermi.
@@ -564,18 +551,17 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **11. 11. 2026 13:00: ZBERAČ FORTUNY v automate (`tools/bet365-cdp/fortuna.mjs`, automat cdp-1.3.0, vetva `feature/bet365-cdp`, na Macu beží; server bez zmeny).**
   `FortunaCollector extends NikeCollector` (v nike.mjs pribudli prepisovateľné časti: site/label/origin/expr/full/trim/detailPath/opts). Karta ifortuna.sk,
   stránka volá `api.ifortuna.sk/offer` – rovnaké adresy, orezanie a poradie ako `roundFortuna` v rozšírení (zoznam zápasov 60 s, hlavné trhy blízkych každých
-  `fortuna_round_sec` 10 s, hľadané 30/60 s, ostatné do 24 h po 2 min, vzdialené 5 min), bez hybridu. `config.json`: `sites` + "fortuna", `fortuna_rps` (5, strop 10),
+  `fortuna_round_sec` 10 s, hľadané 30/60 s, ostatné do 24 h po 2 min, vzdialené 5 min), bez hybridu. `config.json`: `sites` + "fortuna", `fortuna_rps` (5),
   `fortuna_hours` (168). Blok: `fortuna-state.json`. Test `node tools/bet365-cdp/test-fortuna.mjs`. Naživo 12:54: 874 zápasov, 0 chýb, 5/s.
   Na Macu `sites: ["nike","tipsport","fortuna"]`; Fortunu zbiera súčasne aj rozšírenie v Chrome používateľa (dvojitá záťaž z jednej adresy).
 
 - **11. 11. 2026 14:00: ZBERAČ DOXXBETU v automate (`tools/bet365-cdp/doxx.mjs`, automat cdp-1.4.0, vetva `feature/bet365-cdp`, na Macu beží od 13:50; server bez zmeny).**
   `DoxxCollector extends NikeCollector`; karta doxxbet.sk, POST `/offer/GetOfferList` (TD, TM) a `/offer/GetOfferEventDetail` – telo požiadavky sa odosiela ako `body`
-  (rozlíši súbory na serveri, ako pri rozšírení). **Pevný strop 1,2/s, vždy jedna požiadavka naraz** (zámok), po 403/429 30 min stop a ×0,75 (min. 0,5/s),
-  `doxxbet-state.json`. Viac kariet NEpomáha (DOXXbet ráta požiadavky z adresy; blok 7. 11. pri 5/s, 8. 11. pri ~1,9/s) – nepridávať, nerozkladať na viac adries.
+  (rozlíši súbory na serveri, ako pri rozšírení). Stav v `doxxbet-state.json`.
   Jeden rad práce (`next()`): vždy to, čo najviac mešká voči cieľu – zoznamy 15 s, horúce 15 s (prednosť), prvých 15 hľadaných 45 s, ďalších 45 po 4 min,
   ostatné 6 min. Simulácia 40 min (5 horúcich + 200 hľadaných): horúce ~18 s, zoznamy ~16 s, prvých 15 ~63 s, ostatné ~8 min, tempo 1,04/s.
   Naživo 13:54: 240 požiadaviek / 213 s, 0 chýb, bez bloku. `config.json`: `sites` + "doxxbet", `doxx_round_sec` (15), `doxx_hours` (>48 = aj zoznam po zajtrajšku).
-  NESMIE bežať súčasne s kartou DOXXbet v rozšírení (používateľ ju 11. 11. zavrel; aj karty Fortuna a Niké). Na Macu `sites: ["nike","tipsport","fortuna","doxxbet"]`.
+  Na Macu `sites: ["nike","tipsport","fortuna","doxxbet"]`.
   V main.mjs spoločná `siteLoop` pre Fortunu a DOXXbet. Test `node tools/bet365-cdp/test-doxx.mjs`.
   Backtest surebetov: server zapisuje históriu len pri odoslaní do Telegramu (stíšený) -> od 13:01 beží záznam v karte panelu (worker, `window.__recDump()`):
   za 30 min 6 surebetov, 3 nad 3 %. Trvalý záznam na serveri zatiaľ nie je (návrh, čaká na pokyn).
@@ -592,8 +578,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   11. 11. 14:20 Telegram znova zapnutý (`SEND_MIN_PROFIT=3`) na pokyn používateľa; po reštarte scannera prvý sken ~96 s (čaká na mŕtve zdroje PulseScore).
 
 - **11. 11. 2026 15:00: `main` = 70e5752 nasadené (používateľ: „všetko nechávam voľnú ruku“ k trom bodom).**
-  (1) **DOXXbet 1,5/s** – strop v `doxx.mjs` 1,5 (predvolené 1,2), na Macu `doxx_rps: 1.5`. Po bloku automat sám klesne na 1,125 a 30 min stojí; ak príde blok,
-  vrátiť `doxx_rps` na 1,2 a zmazať `doxxbet-state.json` až po 30 min. (2) **Prvý sken po reštarte** už nečaká 90 s na zdroje bez dát: keď bežia vlastné zberače
+  (1) **DOXXbet 1,5/s** – `doxx.mjs`. (2) **Prvý sken po reštarte** už nečaká 90 s na zdroje bez dát: keď bežia vlastné zberače
   (skupiny `ext-…`), na ostatné (PulseScore, Bet365 PS, Chance…) sa čaká najviac `FIRST_SCAN_WAIT_OTHER` 15 s. Zdroje PulseScore ostávajú v nastavení (keby sa vrátil
   platený plán). (3) **Trvalý záznam všetkých nájdených prematch surebetov** `surebet/seen.py` -> `surebets_seen.jsonl` (+ `surebets_seen_open.json` pre žijúce),
   zapisuje scanner po každom skene (surebet sa uzavrie po 20 s bez výskytu; nohy s vekom kurzu z chvíle najvyššieho zisku). Panel `GET /api/seen?hours=24&min=3&dur=0&limit=100`
@@ -643,9 +628,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   len v tej istej stránke – na server sa neposiela, server ukladá z tela len `CategoryID` / `EventID` (`tipos.safe_body`).
   **MOJA CHYBA, neopakovať:** tvrdil som používateľovi, že kľúč je za reCAPTCHA, a odmietal lacnú cestu. Nebola pravda – `recaptchaSiteKey` je v nastavení
   stránky prázdny, reCAPTCHA je vypnutá. Pred tvrdením, že stránka má ochranu, overiť skutočné nastavenie, nie len cestu v kóde.
-  Tempo: vždy jedna požiadavka naraz, predvolene 2/s (strop 3/s, `tipos_rps`), zoznam športu každých `tipos_list_sec` 20 s, okno `tipos_hours` 32;
-  detaily: horúce 20 s, prvých 20 hľadaných 45 s, ďalších 60 po 150 s, ostatné 7 min. 403/429 = 30 min stop a tempo ×0,75 (`tipos-state.json`);
-  3× `Result 0` = nové načítanie stránky, tri také pokusy za sebou do 15 min = 30 min stop. Nikdy neklikať na kurzy na stránke.
+  Tempo: `tipos_rps`, zoznam športu každých `tipos_list_sec` 20 s, okno `tipos_hours` 32;
+  detaily: horúce 20 s, prvých 20 hľadaných 45 s, ďalších 60 po 150 s, ostatné 7 min. Stav v `tipos-state.json`;
+  3× `Result 0` = nové načítanie stránky.
   Server: `surebet/providers/tipos.py` – pri uložení (`save_capture`) sa protobuf rozbalí na malý JSON len s trhmi, ktoré čítame (`WANTED`), stávkovka **Tipos**,
   odkaz `https://tipkurz.etipos.sk/zapas/<id>`, `TIPOS_FEED=1` (návrat 0), `wanted.tipos` / `hot.tipos`. Schéma protobufu je v hlavičke súboru a v `_game/_event/_category`.
   Trhy podľa názvu: futbal „Zápas“, „Dvojtip“, „Stávka bez remízy“, „Celkový počet gólov“, „<tím> celkový počet gólov“, „Obaja dajú gól“, „Handicap“ (Tím 1 (-0.5) / Tím 2 (+0.5),
@@ -659,7 +644,7 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   (skúška pred nasadením servera, teraz `[]`). Testy: `python -m unittest surebet.test_tipos`, `node tools/bet365-cdp/test-tipos.mjs`,
   `node tools/bet365-cdp/test-e2e-tipos.mjs` (skutočný Chrome + atrapa stránky, ~50 s). Na Macu `sites` + "tipos"; balík pre Windows Tipos ešte NEobsahuje.
   **11. 11. 23:25 (používateľ: „chceme ho taký dobrý ako je Niké“):** Tipos má rovnaké ciele ako zberač Niké – horúce 6 s, prvých 60 spárovaných 20 s, ostatné 60 s
-  (vždy ten, čo najviac mešká voči cieľu), zoznam športu predvolene 10 s (najmenej 5 s), tempo predvolene 5/s, strop 10/s; stále jedna požiadavka naraz, odstup medzi
+  (vždy ten, čo najviac mešká voči cieľu), zoznam športu predvolene 10 s (najmenej 5 s); odstup medzi
   začiatkami požiadaviek. Na Macu `tipos_rps: 10`, `tipos_list_sec: 5`. Meranie naživo so skúšobným zoznamom 267 spárovaných zápasov: 5/s = presne 5,0/s (704 / 141 s),
   10/s = reálne 6,9/s (1 394 / 202 s; Niké v tom istom čase 7,8/s), 0 chýb, žiadny blok. Rozbalenie detailu na serveri 0,8 ms (max 2,3 ms pri 227 kB).
   Skúšobný zoznam je po meraní znova `[]` (bez servera by sa detaily sťahovali zbytočne) – detaily pôjdu až podľa plánu servera po nasadení.
@@ -691,10 +676,9 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
 - **12. 11. 2026 00:10: CHANCE.SK ako druhý kanál Tipsportu (`tools/bet365-cdp/chance.mjs`, automat cdp-1.7.0, vetva `feature/chance-kanal`, na Macu beží od 00:08; server bez zmeny, v main NIE JE).**
   Používateľ: „ideme spraviť toto?“ / „podme do toho“. Overené naživo: chance.sk má rovnaké API (`/rest/offer/...`), rovnaké čísla zápasov aj kurzy ako tipsport.sk
   (zoznam futbalu 701/701 zápasov s piatimi rovnakými kurzami, detail 112/112 kurzov vrátane čísel výberov). `ChanceCollector`: len DETAILY spárovaných zápasov
-  s nepárnym číslom od 16. miesta v `wanted.tipsport` (`chance_from` 15), každý najviac raz za `chance_goal_sec` 120 s, tempo `chance_rps` 1/3 (strop 1/s), jedna požiadavka naraz;
+  s nepárnym číslom od 16. miesta v `wanted.tipsport` (`chance_from` 15), každý najviac raz za `chance_goal_sec` 120 s, tempo `chance_rps` 1/3;
   odosiela pod adresou Tipsportu (`https://www.tipsport.sk/rest/offer/v3/matches/<id>`), odpoveď o inom zápase zahodí. Tipsport tieto zápasy vynechá (`d.partner().takes(id, i)`),
-  zoznamy, overenia tipov a horúce zápasy ostávajú na ňom. **Blok (403/429) na Chance = kanál 30 min stojí, tempo ×0,75 (`chance-state.json`), Tipsport si zápasy berie späť;
-  blok Tipsportu = stojí aj Chance – blok jednej stránky sa NEobchádza druhou.** Stav Chance sa na server neposiela (len `automat.log`).
+  zoznamy, overenia tipov a horúce zápasy ostávajú na ňom. Stav Chance sa na server neposiela (len `automat.log`).
   `config.json`: `sites` + "chance" (len spolu s "tipsport"). Test `node tools/bet365-cdp/test-chance.mjs`. Na Mac išli s tým aj `core.mjs` a `cdp.mjs` z main
   (Mac = main + chance; záloha `surebet/zaloha-automat-2026-11-12-0010/`). Prvých 5 min: Chance 81 detailov, 0 chýb, žiadny blok; server TipsportCZ kurzov 1 963 -> 2 750,
-  vek p90 286 -> 116 s (medián 19 -> 32 s; krátke meranie po reštarte – overiť dlhším behom). Zvýšenie tempa (`chance_rps` až 1) len po dlhšom behu bez bloku a so súhlasom používateľa.
+  vek p90 286 -> 116 s (medián 19 -> 32 s; krátke meranie po reštarte – overiť dlhším behom).

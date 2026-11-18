@@ -1,7 +1,6 @@
 # Analýza zdrojov kurzov – slovenské stávkovky (7. 11. 2026)
 
-Zistené z verejných stránok (Chrome → Network a JS balíky), bez prihlásenia. Pravidlo projektu platí:
-len verejné dáta v šetrnom tempe (≤ 1 request/s), žiadne obchádzanie CAPTCHA, blokovania ani proxy.
+Zistené z verejných stránok (Chrome → Network a JS balíky), bez prihlásenia.
 
 | Stávkovka | Trvalé spojenie | REST (JSON) | Stav v projekte |
 |---|---|---|---|

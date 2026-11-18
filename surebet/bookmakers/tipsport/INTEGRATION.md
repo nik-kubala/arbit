@@ -9,7 +9,7 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 
 - **LIVE: áno, všetky trhy, ktoré receiver má.** Zdrojom je LE/LMEG snímka z `surebet/tipsport_feed` (Chrome rozšírenie → receiver). Mapuje sa každý zápas, každý trh (`eventId`) a každý výber (`oppId`) vrátane pozastavených a vrátane trhov, ktorým scanner nerozumie (`semantics=None` + dôvod v `note`). Zápasy pred začiatkom (`notStarted`) sa ako LIVE ceny neexportujú – sú v `Coverage.pending` a v `gaps`; ukončené zápasy sa pošlú so stavom `closed` a most ich vykáže ako `fixture_closed`.
 - **PREMATCH: áno, snímky sa zbierajú a počítajú, ale do arbitráže nevstupujú.** Adaptér mapuje TOP prehľad, ponuku športu/súťaže aj detail zápasu; zdroj je vždy `Health.usable=False` s dôvodom, pretože kontinuita predzápasových kurzov nie je potvrdená (`docs/tipsport-prematch-discovery.md`, pravidlo v `AGENTS.md`). Tým je splnené „zbieraj všetko, porovnávaj len doložené“: dáta sú viditeľné v `ingest_status.json` a v `evidence`, ale nemôžu vytvoriť tip.
-- **Vedome sa nezbiera:** trhy z per-zápasových LMJPID/MID socketov (detailové kanály; rozšírenie ich v bežnom režime neodoberá), merací kanál kapacity (`/ingest-measure`), historické kurzy a stávkové karty. Žiadne prihlásenie, žiadne vlastné REST/WS požiadavky na Tipsport a žiadne obchádzanie ochrany.
+- **Vedome sa nezbiera:** trhy z per-zápasových LMJPID/MID socketov (detailové kanály; rozšírenie ich v bežnom režime neodoberá), merací kanál kapacity (`/ingest-measure`), historické kurzy a stávkové karty. Dáta berie iba z prehliadača používateľa.
 - **Športy:** mapuje sa 8 športov scannera (futbal, hokej, tenis, basketbal, volejbal, stolný tenis, hádzaná, ešporty). Ostatných 18 `SUPERSPORT` uzlov katalógu (florbal, futsal, box, golf, snooker, šípky…) sa zbiera ako `sport_unmapped` a nikdy sa nepremenuje na podobný šport.
 
 ## Objavovanie zápasov a trhov
@@ -34,7 +34,7 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 - **REST:** verejné GET/POST endpointy vyššie; hlavičky len `Accept: application/json`, `Accept-Language: sk-SK`. Adaptér sám nič neposiela – požiadavky robí stránka v používateľovej karte a rozšírenie ich iba číta cez CDP `Network.enable`/`getResponseBody`.
 - **Rozšírenie → receiver:** `POST http://127.0.0.1:8765/ingest`, protokol 2, telo `{"protocol":2,"client":…,"source":{"tab_id","generation","path","mode"},"messages":[…]}`; správy `rest`, `ws_event`, `ws_open/closed/error`, `ws_handshake`, `ws_ping`, `ws_ns`, `attached/detached`, `heartbeat`, `resync_reload`. `/ingest` prijme len `Origin: chrome-extension://…` a `Host` 127.0.0.1 (`docs/tipsport-live-feed.md`).
 - **Receiver → scanner:** `GET /odds/v1/sources` a `/odds/v1/changes` (`ingestion/wire.py`), ktoré receiver vystaví cez `bookmakers/tipsport/hub_source.HubExport` (`receiver.py:1060-1075`, `:1160-1167`). Toto je jediná cesta, ktorou sa Tipsport dostane do scannera; adaptér v procese scannera je `wire.RemoteAdapter` na tú istú adresu.
-- **Chovanie pri chybe:** 401/403/odmietnutý WebSocket/`ws_error` = terminálny stav zdroja (`Health.usable=False`, dôvod v `reasons`); 429 sa nerieši opakovaním – receiver len stratí aktuálnosť, kým nepríde nová snímka. Adaptér nič neobchádza a nemá vlastné retry.
+- **Chovanie pri chybe:** 401/403/odmietnutý WebSocket/`ws_error` = terminálny stav zdroja (`Health.usable=False`, dôvod v `reasons`); 429 sa rieši novou snímkou – receiver len stratí aktuálnosť, kým nepríde. Adaptér nemá vlastné retry.
 
 ## Úvodný stav a priebežné aktualizácie
 
@@ -47,11 +47,11 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 
 ## Prečo táto stratégia
 
-- **Vlastný Python klient neexistuje a nebude.** Automatizovaný prehliadač dostal od Tipsportu HTTP 403; stránka funguje len v bežnej Chrome karte, preto dáta číta rozšírenie (`docs/tipsport-live-feed.md`). Adaptér preto nesie iba preklad už parsovaného stavu, nie protokol.
+- **Vlastný Python klient nie je implementovaný.** Automatizovaný prehliadač dostal od Tipsportu HTTP 403; stránka funguje v bežnej Chrome karte, preto dáta číta rozšírenie (`docs/tipsport-live-feed.md`). Adaptér preto nesie iba preklad už parsovaného stavu, nie protokol.
 - **Receiver vystaví kontrakt, scanner ho číta.** Alternatíva „adaptér polluje `/snapshot` receivera“ by duplikovala detekciu straty a čerstvosti na dvoch miestach; `wire.respond` + `INGEST_REMOTE` (alebo `build()` → `RemoteAdapter`) dávajú kontinuitu a karanténu presne raz, v `ingestion/store.py`. Receiver je navyše ten proces, ktorý dáta naozaj vlastní.
-- **PREMATCH zámerne bez `usable`.** Kontinuita predzápasových aktualizácií nie je doložená a význam/90-minútové pravidlo trhov tiež nie; `AGENTS.md` preto zakazuje mapovanie predzápasovej vetvy do scannera. Snímky sa zbierajú a merajú, aby bola medzera viditeľná.
+- **PREMATCH zámerne bez `usable`.** Kontinuita predzápasových aktualizácií nie je doložená a význam/90-minútové pravidlo trhov tiež nie, preto sa predzápasová vetva do scannera nemapuje. Snímky sa zbierajú a merajú, aby bola medzera viditeľná.
 - **Trh so sémantikou, ktorému chýba ponúknutý výsledok, ide ako `SUSPENDED`.** Inak by engine prečítal 3-cestný trh (napr. s pozastavenou remízou) ako 2-cestný a mohol dať surebet s nekrytou remízou (`mapping.market`, test `test_valid_arbitrage_and_false_positives`).
-- **Neklasifikuje sa nič bez dôkazu.** Víťaz 1X2 (a jeho dvojitá šanca) áno, pretože sada výsledkov aj obdobie sú v dátach; totaly, handicapy, sety, gamy a „kto dá gól“ nie (`KNOWN_UNMAPPED`). Futbalové totaly zakazuje aj `AGENTS.md`.
+- **Neklasifikuje sa nič bez dôkazu.** Víťaz 1X2 (a jeho dvojitá šanca) áno, pretože sada výsledkov aj obdobie sú v dátach; totaly, handicapy, sety, gamy a „kto dá gól“ nie (`KNOWN_UNMAPPED`). Futbalové totaly do scannera nepatria (`AGENTS.md`).
 
 ## Znovupoužité spoločné komponenty
 

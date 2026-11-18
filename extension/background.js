@@ -234,7 +234,7 @@ setInterval(reviveOrphans,60000);
 // 10. 11. 2026: USPÁVANIE KARIET. Diagnostika ukázala, že karty Fortuna/Niké/DOXXbet na pozadí Chrome ~30–40 s po načítaní
 // úplne zastaví (zmrazí) – skript v nich nebeží, kým na kartu neklikneš. Preto sa karta zberača cez chrome.debugger
 // správa ako zobrazená a aktívna (to isté ako pri karte Bet365; „Emulate a focused page“ v DevTools).
-// Len správanie vlastného prehliadača – žiadne požiadavky navyše a žiadne obchádzanie overení stávkovky.
+// Len správanie vlastného prehliadača – žiadne požiadavky navyše.
 const awakeTabs=new Set();
 async function keepCollectorsAwake(){
   if(!chrome.debugger)return;

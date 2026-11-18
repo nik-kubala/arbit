@@ -1,7 +1,7 @@
 // Samostatný zberač Niké (prematch) – rovnaké verejné dáta a rovnaký tvar odosielania ako rozšírenie (extension/inject.js),
 // len ho neriadi stránka, ale tento program: každú požiadavku vykoná OTVORENÁ STRÁNKA nike.sk (fetch v jej kontexte),
 // takže časovače nebrzdí uspatá karta a beží to aj bez rozšírenia (napr. na počítači, ktorý ide 24/7).
-// Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri 403/429 zber na 30 min STOJÍ a strop klesne na 75 %.
+// Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri 403/429 zber na 30 min stojí a strop klesne na 75 %.
 // Bez siete a bez Chrome sa dá testovať (všetko okolie prichádza cez `d`).
 export const NIKE_ORIGIN = 'https://www.nike.sk';
 export const NIKE_HOME = NIKE_ORIGIN + '/';

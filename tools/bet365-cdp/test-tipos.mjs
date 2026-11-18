@@ -93,7 +93,7 @@ const n429 = w.calls.length; w.t += 60;
 assert.equal(await c.get('GetWebStandardEvents', listBody(28, w.t * 1000, 32)), null); assert.equal(w.calls.length, n429);
 assert.ok(c.state().blocked_for > 1700 && c.state().site === 'tipos');
 
-// API kľúč neprijme (Result 0): po troch odmietnutiach sa stránka načíta znova; nič sa neskúša obchádzať
+// API kľúč neprijme (Result 0): po troch odmietnutiach sa stránka načíta znova
 w = world(() => ({Result: 0, ReturnValue: null}), {cfg: {tipos_sports: [28], tipos_list_sec: 10}}); c = new TiposCollector(w.d);
 let why = await c.run(() => false);
 assert.equal(why, 'page'); assert.equal(w.calls.length, 3); assert.equal(w.sent.filter(x => x.url === LIST).length, 0);

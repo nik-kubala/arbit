@@ -17,7 +17,7 @@ priame API požiadavky ani vlastné WebSocket odbery zatiaľ nevznikajú. Takto 
 Bežný web bol overený bez prihlásenia na `www.365365104.com` (doména existujúcich odkazov scannera).
 `www.bet365.com` odmietol spojenie; uvedený je v allowliste, ale jeho rozloženie ani dostupnosť overené neboli.
 Selektory sú závislé od aktuálneho DOM, nie od stabilného oficiálneho API. Zmena rozloženia alebo jazyka
-môže zastaviť zber. Pri 403/429, CAPTCHA alebo geoblokácii sa ochrana neobchádza.
+môže zastaviť zber.
 
 ## Výber zdroja
 

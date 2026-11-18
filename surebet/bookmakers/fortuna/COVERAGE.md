@@ -245,7 +245,7 @@ Neklasifikované trhy: v golden futbale 183 typov (najčastejšie hráčske trhy
 
 - **Plošná úplnosť reálnej ponuky NEOVERENÉ.** Deklarovaný rozsah stávkovky sa nedá porovnať so zozbieraným bez nezávislého menovateľa; `complete` dokazuje len dokončený prechod tým, čo sa objaviť dalo.
 - **Záznamy pokrývajú tri športy** (futbal, hokej, jeden nezmapovaný `ufo:sprt:35`), hoci `SPORTS` mapuje osem. O pokrytí ostatných šiestich športov (tenis, basketbal, stolný tenis, volejbal, hádzaná, esports) nie je z reálnej stránky nič – **NEOVERENÉ**.
-- **Natívny adaptér po portáži voči reálnej stránke NEOVERENÉ** – vrátane čerstvosti, súbežnosti REST (probe R9) a kapacity WS odberov (probe R10); spúšťa ich ručne človek (`surebet/fortuna/README.md`).
+- **Natívny adaptér po portáži voči reálnej stránke NEOVERENÉ** – vrátane čerstvosti, súbežnosti REST (probe R9) a kapacity WS odberov (probe R10); spúšťajú sa samostatne (`surebet/fortuna/README.md`).
 - **Maximálna veľkosť dávky prehľadu** – overené len 2 ID; pri vynechanom zápase sa dávka sama zmenší (`surebet/fortuna/README.md`).
 - **Vyhodnotenie trhov prenesených z produkcie** (futbal mimo 1X2, hokej `0w-05`, volejbal) nie je doložené pravidlami Fortuny; hokejové handicapy sa neporovnávajú; význam rozdielu `fixturesCount` (outrighty?) zostáva hypotéza.
 - **Vzdialený/browser režim nemá `refresh`/`boost`** – platí preň len `INGEST_MAX_SEND_AGE_SEC` (300 s).

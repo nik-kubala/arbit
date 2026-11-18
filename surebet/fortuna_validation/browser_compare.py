@@ -3,8 +3,7 @@
 Bez Playwrightu zostáva plne funkčný offline režim: HTML → DOM referencia a ručný/HAR/raw
 import patrí do reference.import_reference. Tento modul NIKDY neobsahuje predvolené
 selektory Fortuny – operátor ich musí výslovne zadať (Fortuna DOM nie je overený) a
-zachytáva sa len to, čo je zobrazené (innerText), bez prihlásenia, stávok a obchádzania
- ochrany. Reálna stránka sa nikdy neotvára automaticky: API vyžaduje allow_online=True a
+zachytáva sa len to, čo je zobrazené (innerText), bez prihlásenia a stávok. Reálna stránka sa nikdy neotvára automaticky: API vyžaduje allow_online=True a
 CLI --allow-online.
 
 CLI príklady:
@@ -48,7 +47,7 @@ DOM_WARNING_COMPLETENESS = 'DOM zachytáva len vykreslený/načítaný obsah; ú
 DOM_WARNING_SELECTORS = 'selektory sú konfigurované operátorom; DOM Fortuny nie je overený (žiadne predvolené selektory).'
 DEFAULT_MAX_REQUESTS = 100
 MAX_REQUEST_CEILING = 200
-CLI_WARNING_TERMS = ('Čítanie je read-only: len GET/HEAD, žiadne prihlásenie, stávky ani obchádzanie ochrany. '
+CLI_WARNING_TERMS = ('Čítanie je read-only: len GET/HEAD, žiadne prihlásenie ani stávky. '
                      'HTTP 403/429 zachytenie zastaví, počet požiadaviek je ohraničený (--max-requests ≤ '
                      f'{MAX_REQUEST_CEILING}). Povolená je len oficiálna Fortuna adresa (ifortuna.sk), loopback mock, '
                      'alebo výslovná výnimka --allow-host; allowlist sa overuje pri každej požiadavke. WebSocket '
@@ -579,7 +578,7 @@ def capture_url(url: str, *, selectors: Any, fixture_id: str, allow_online: bool
     (POST sa aboruje), počet je ohraničený (max_requests ≤ 200, predvolene 100) a HTTP 403/429 zachytenie
     okamžite zastaví. WebSocket spojenia sa blokujú pred navigáciou (handler ich zavrie a nikdy sa
     nepripája k serveru, takže sa neposielajú žiadne WS správy); vyžaduje sa Playwright ≥ 1.48 s
-    route_web_socket. Bez prihlásenia, stávok a obchádzania ochrany; scroll je ohraničený (max_scrolls)
+    route_web_socket. Bez prihlásenia a stávok; scroll je ohraničený (max_scrolls)
     a `captured_at` vzniká až v čase extrakcie DOM.
     """
     if not isinstance(url, str) or not re.match(r'^https?://', url, re.I):

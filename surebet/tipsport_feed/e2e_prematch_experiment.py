@@ -1,4 +1,4 @@
-"""Chrome E2E PRE-MATCH experimentu iba proti localhost devmocku; nikdy proti Tipsportu.
+"""Chrome E2E PRE-MATCH experimentu proti localhost devmocku.
 
 python -m surebet.tipsport_feed.e2e_prematch_experiment [--keep] [--headed]
 """
@@ -254,7 +254,7 @@ def run(chrome: str, headed: bool = False, keep: bool = False) -> None:
         assert denied["final"] is None and denied["summary"]["uncovered_changes"] is None
         capture_popup("popup-paused.png")
         browser.close_tab(denied_detail)
-        print("  ✓ HTTP 403 zastaví PRE-MATCH experiment bez obchádzania a bez automatického obnovenia")
+        print("  ✓ HTTP 403 zastaví PRE-MATCH experiment bez automatického obnovenia")
 
         # Fresh native navigation can prove absence; an old socket cannot.
         browser.close_tab(sport)

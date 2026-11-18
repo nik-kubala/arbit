@@ -31,7 +31,7 @@ console.log('OK Bet365 automat: jedna vlastná karta, hlavné → AH → ďalš�
 
 tab=null;await r.start();const unavailableId=r.s.target.event_id;await r.page({...page(),unavailable:true},sender());
 now+=4;p.at=now;await r.tick();assert.equal(r.s.active,true);assert.notEqual(r.s.target.event_id,unavailableId);assert.equal(r.s.skipped,1);
-console.log('OK Bet365: explicitne ukončený zápas sa vynechá; blokácia sa neobchádza.');
+console.log('OK Bet365: explicitne ukončený zápas sa vynechá; blokácia zastaví automat.');
 
 await r.stop();tab={id:7,url:'https://www.365365104.com/#/HO/',status:'complete'};
 const windowsBeforeAdoption=created;await r.useTab(7);assert.equal(created,windowsBeforeAdoption);assert.equal(r.s.tabId,7);assert.equal(r.s.active,true);

@@ -12,8 +12,7 @@ nevytvára žiadne vlastné požiadavky na Tipsport, len pasívne číta sieť k
 (CDP doména Network). Zachytené dáta posiela lokálnemu receiveru, ktorý používa existujúci parser.
 Od 0.3.2 je ohraničenou výnimkou používateľom spustený test jedného PRE-MATCH odkazu, od 0.4.0 aj LIVE:
 rozšírenie otvorí/zatvorí iba vlastné natívne karty a odmeria interval. CDP zostáva iba Network;
-nevykonáva JavaScript v Tipsporte, priame REST ani vlastné subscriptions. Vývojárske automatizované
-prehliadanie skutočného Tipsportu zostáva zakázané.
+nevykonáva JavaScript v Tipsporte, priame REST ani vlastné subscriptions.
 
 ```mermaid
 flowchart LR

@@ -148,8 +148,7 @@ Nepotvrdzujú protokol aktualizácií predzápasovej ponuky ani význam chýbaj�
    zhodné vyhodnotenie u druhého zdroja a aktuálne kurzy. Neznámy šport/trh sa nesmie
    potichu premenovať na podporovaný ani zahodiť zo samotného katalógu.
 7. Zachovať pasívny zber a súbežné, izolované karty pre prehľad, LIVE a vybrané detaily.
-   Objavenie všetkých URL neoprávňuje rozšírenie robiť vlastné HTTP požiadavky alebo
-   automaticky prechádzať celý web. Živý ping jednej karty nesmie omladiť kurzy inej.
+   Živý ping jednej karty nesmie omladiť kurzy inej.
 
 Tieto pravidlá realizuje `surebet/tipsport_feed/prematch.py`; `hub.py` izoluje zdroje
 a `/prematch` zobrazuje pozorované kurzy. `/catalog` poskytuje typované uzly a hrany.

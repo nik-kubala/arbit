@@ -60,7 +60,7 @@ tw.partner = null; tw.calls = []; tc = new TipsportCollector(td);
 for (let i = 0; i < 200; i++) if (!(await tc.step())) break;
 assert.equal(new Set(tw.calls).size, 60, 'bez druhého kanála ako doteraz – všetky zápasy');
 
-// blok Tipsportu = stojí aj druhý kanál (blok sa neobchádza); bez zberača Tipsportu tiež
+// blok Tipsportu = stojí aj druhý kanál; bez zberača Tipsportu tiež
 w = world(ok); w.plan.wanted.tipsport = ids; c = new ChanceCollector(w.d);
 w.primary = {blocked: () => true};
 assert.ok(!c.healthy() && !c.takes(ids[16], 16)); assert.equal(await c.step(), false); assert.equal(w.calls.length, 0);

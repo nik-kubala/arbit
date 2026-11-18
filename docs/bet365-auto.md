@@ -12,7 +12,7 @@ Na stránke zotrvá najmenej 4 s. Podľa starých PS trhov prejde hlavný detail
 
 Nezmenené ceny zo starého DOM sa neomladzujú. Nové pozorovanie vzniká až v novom dokumente alebo zmenou celého trhu. Najnovšie snímky hlavnej a ázijskej sekcie sa kombinujú, každá s vlastnými časmi; prázdna nová snímka ruší starú v tej istej sekcii. PS prednosť, 120 s čerstvosť, presné ID, dátum a konzervatívne mená zostávajú zachované. Nepridávajú sa trhy, ktoré PS vôbec nemá.
 
-Stop, vypnutie zberu, zatvorenie alebo ručná zmena vlastnej karty automat zastaví. Starý plán pozastaví navigáciu. Po reštarte rozšírenia treba znova stlačiť Spustiť. Blokácia/CAPTCHA alebo neznáma stránka s timeoutom automat zastaví, bez retry/obchádzania. Čitateľný detail s nezhodnými menami/dátumom sa vynechá a počíta osobitne; ochrany párovania sa neznižujú.
+Stop, vypnutie zberu, zatvorenie alebo ručná zmena vlastnej karty automat zastaví. Starý plán pozastaví navigáciu. Po reštarte rozšírenia treba znova stlačiť Spustiť. Blokácia/CAPTCHA alebo neznáma stránka s timeoutom automat zastaví. Čitateľný detail s nezhodnými menami/dátumom sa vynechá a počíta osobitne; ochrany párovania sa neznižujú.
 
 ## Kapacita a dôkazy
 
@@ -31,7 +31,7 @@ Automat bol len doplnok PulseScore. Teraz vie zbierať aj sám:
   Číta ligu, mená, čas a tri kurzy. ID zápasu v zozname nie je – server zápas páruje podľa mien a času ako každú inú stávkovku.
   Nastavenie `BET365_CHROME_LISTS` (panel), `BET365_LIST_SEC` (180 s), `BET365_LIST_MAX_AGE_SEC` (300 s).
 - **Obmedzenie – zbalené ligy:** prehľad oblasti má otvorených len prvých 5 líg. Rozbaľovanie ďalších skriptom Bet365
-  po pár kliknutiach celý zoznam zhodí (ochrana proti nadmerným požiadavkám, overené naživo). NEobchádzať, nerozbaľovať.
+  po pár kliknutiach celý zoznam zhodí (ochrana proti nadmerným požiadavkám, overené naživo).
   Úplné pokrytie ligy dá jej vlastná stránka (E-číslo z adresy) – pridať do `BET365_CHROME_LISTS`.
 - **Obdobie:** `F^2002` bolo 10. 11. „Midweek“. Bez F alebo s vymysleným číslom je stránka „už nie je k dispozícii“.
   Ak sa cez víkend kód zmení, automat zoznam vynechá (stav „nie je dostupný (iné obdobie?)“) – zmeniť `BET365_LIST_PERIOD`.
@@ -41,7 +41,7 @@ Automat bol len doplnok PulseScore. Teraz vie zbierať aj sám:
 - **Detail bez PulseScore** (`BET365_CHROME_STANDALONE=1`): keď PS zápas Bet365 vôbec nemá, detail z Chrome smie doplniť
   1/X/2, góly a AH, ak sedia obe mená (rovnaké strany) a presný dátum a čas. Pri zápase, ktorý PS pozná, platí pôvodné pravidlo.
 - **Zapamätané ID** (`ingest/bet365_known.json`): ID zápasov z kurzov, ktoré raz prišli; pri výpadku PS z nich server robí ciele detailov.
-- Zoznam nikdy nezastaví automat (okrem blokácie/CAPTCHA – tá zastaví vždy, bez obchádzania).
+- Zoznam nikdy nezastaví automat (okrem blokácie/CAPTCHA – tá zastaví vždy).
 
 Testy: `python -m unittest surebet.test_bet365_lists surebet.test_bet365_chrome`, `node extension/test-bet365-dom.mjs`,
 `node extension/test-bet365-runner.mjs`. Naživo overené len čítanie stránky (36/36 riadkov UK, 9/9 Európa); celý reťazec

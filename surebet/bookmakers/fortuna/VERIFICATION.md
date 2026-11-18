@@ -8,7 +8,7 @@ Overuje sa port Fortuny z vetvy `feat/fortuna-complete` @ 9dd4b90 na adaptér na
 
 ## Spôsob objavovania
 
-Autonómne, čítaním kódu, záznamov a dokumentácie a spúšťaním výhradne offline/localhost príkazov. Protokol a limity boli prevzaté z kódu (`ingestion/transport/http.py`, `fortuna/live.py`, `fortuna/prematch.py`) a z lokálnych záznamov, nie z reálnej premávky. Čo sa NEDALO preskúmať: žiadny prístup k reálnej Fortune (pravidlo repozitára zakazuje sieť na stávkovku bez súhlasu), preto správanie skutočnej stránky, jej limity a kapacita zostávajú na ručnom overení.
+Autonómne, čítaním kódu, záznamov a dokumentácie a spúšťaním výhradne offline/localhost príkazov. Protokol a limity boli prevzaté z kódu (`ingestion/transport/http.py`, `fortuna/live.py`, `fortuna/prematch.py`) a z lokálnych záznamov, nie z reálnej premávky. Správanie skutočnej stránky, jej limity a kapacita zostávajú na samostatnom meraní.
 
 ## Spustené overenia
 
@@ -36,7 +36,7 @@ Autonómne, čítaním kódu, záznamov a dokumentácie a spúšťaním výhradn
 
 ## Neoverené predpoklady
 
-- **Správanie reálnej stránky a limity** – žiadna požiadavka nešla na Fortunu. Overenie: probe `python -m surebet.fortuna.probe r1/r5/r9/r10` (spúšťa človek, mimo bežiaceho scannera, pri 403/429 okamžitý koniec) a tieňový beh `r7` so scannerom a prázdnymi `TELEGRAM_*`.
+- **Správanie reálnej stránky a limity** – žiadna požiadavka nešla na Fortunu. Overenie: probe `python -m surebet.fortuna.probe r1/r5/r9/r10` (pri 403/429 okamžitý koniec) a tieňový beh `r7` so scannerom a prázdnymi `TELEGRAM_*`.
 - **Chromium E2E browser zberu** – výsledok lokálneho behu proti mocku je v tabuľke vyššie; reálny Chrome proti Fortune nespúšťal nikto.
 - **Natívny REST/WS adaptér po portáži** – čerstvosť, súbežnosť REST a kapacita WS odberov sú z kódu a záznamov, nie z reálneho behu (NEOVERENÉ).
 - **Význam neklasifikovaných trhov** (presný výsledok, hráčske trhy, handicap `0w-04`, rozdiel `fixturesCount`/outrighty) stojí na úsudku; overil by ho nový HAR z reálnej stránky a nové pravidlá + testy (probe R4).
@@ -47,7 +47,7 @@ Autonómne, čítaním kódu, záznamov a dokumentácie a spúšťaním výhradn
 
 **Integrácia nie je pripravená na ostrú prevádzku, kým sa neoverí proti reálnej stránke.** Offline suity, demo a loopback beh scannera sú hotové (tabuľka vyššie). Zostáva:
 
-1. Ručné overenie proti Fortune (spúšťa človek, mimo bežiaceho scannera): probe `r9` (súbežnosť REST) → `FORTUNA_WORKERS`/`FORTUNA_MIN_INTERVAL`, `r10` (kapacita WS) → `FORTUNA_LIVE_MAX_FIXTURES`, `r1`/`r5` (objavovanie a LIVE).
+1. Meranie proti Fortune (samostatne, nie súbežne s bežiacim scannerom): probe `r9` (súbežnosť REST) → `FORTUNA_WORKERS`/`FORTUNA_MIN_INTERVAL`, `r10` (kapacita WS) → `FORTUNA_LIVE_MAX_FIXTURES`, `r1`/`r5` (objavovanie a LIVE).
 2. Tieňový beh scannera s `BOOKMAKERS=fortuna` a prázdnymi `TELEGRAM_*`; porovnať `python -m surebet.ingestion status` s validačným dashboardom.
 3. Doklady vyhodnotenia (pravidlá stávkovky) pre trhy prenesené z produkčného providera; potom zmeniť ich `evidence` z „neoverené“.
 4. Pred odoslaním tipov s Fortunou skontrolovať `ingest_status.json` (`python -m surebet.ingestion status`) a `python -m surebet.ingestion explain fortuna <ufo:mtch:…>`.

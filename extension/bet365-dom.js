@@ -455,7 +455,7 @@
       const lid = listId(location.href);
       if (lid) {
         // Zoznam iba čítame. Zbalené ligy NErozbaľujeme: pri rozbaľovaní za sebou Bet365 celý zoznam zhodí
-        // (ochrana proti nadmerným požiadavkám, overené 10. 11. 2026) – neobchádzať.
+        // (ochrana proti nadmerným požiadavkám, overené 10. 11. 2026).
         let list = readList(document, location.href, Date.now()/1000, previous);
         const pending = 0;
         // 10. 11. 2026: po prepnutí na iný zoznam (zmena adresy bez načítania stránky) Bet365 chvíľu – pri tenise aj natrvalo –

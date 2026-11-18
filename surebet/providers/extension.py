@@ -1,6 +1,6 @@
 """Kurzy zachytené Chrome rozšírením (priečinok extension/). Rozšírenie v prehliadači používateľa PASÍVNE
 číta odpovede, ktoré si stránka stávkovky sama načítala (fetch/XHR), a posiela ich na /api/ingest.
-Nič neobchádza – je to presne to, čo vidí používateľ vo svojom prehliadači.
+Nič neposiela stávkovke – je to presne to, čo vidí používateľ vo svojom prehliadači.
 
 Panel (web.py) ukladá každú odpoveď do ingest/<kniha>/<kľúč>.json; scanner (ExtensionFeed) ich číta
 a premieňa na zápasy. Staré súbory (INGEST_MAX_AGE_MIN) sa ignorujú a mažú.

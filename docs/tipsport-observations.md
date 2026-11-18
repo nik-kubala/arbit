@@ -152,7 +152,7 @@ Zdroje:
 - **Zdroj:** `read` robots.txt, webové vyhľadávanie 5. 11. 2026.
 - **Typ:** fakt (robots.txt); súlad s VOP neoverený.
 - **Zmena:** –
-- **Dopad:** riziko je v known-issues; riešenie nerobí vlastné požiadavky a nič neobchádza.
+- **Dopad:** riziko je v known-issues.
 
 ### 17. Stabilita počas ~10 minút živej prevádzky
 - **Zistenie:** od reštartu receivera s podporou `copy` (11:17:51) do 11:28 prišlo 1236 aktualizácií LE/LMEG.
@@ -556,11 +556,10 @@ Zdroje:
   sa nededuplikujú iba endpointom a dôkazy nikdy neprechádzajú medzi inštanciami workera.
 - **Overenie:** plná offline sada na Pythone 3.11, 3.14 a lokálnom 3.15, cielené PRE-MATCH Chrome
   E2E aj pôvodné LIVE/PRE-MATCH/kapacitné E2E prešli. Popup a rekonštruovaný report overené
-  proti skutočnému lokálnemu povrchu. Žiadny automatizovaný prehliadač proti Tipsportu.
+  proti skutočnému lokálnemu povrchu.
 - **Dopad:** [manuálny experiment](tipsport-prematch-sport-experiment.md) môže poskytnúť reálne
   záznamy pre rozhodnutie. Nesúlad s kontrolou sám nedatuje stratu odberu, najmä cez medzeru
-  pred kontrolným REST. PRE-MATCH ostáva `usable:false`; žiadne udržiavanie detailových
-  socketov, vlastné REST, umelé subscriptions ani rotátor sa nepridali.
+  pred kontrolným REST. PRE-MATCH ostáva `usable:false`.
 
 
 ### 40. Jednorazový automat 0.3.2: jeden odkaz, 15 minút, samostatne uložené dôkazy
@@ -653,8 +652,7 @@ Zdroje:
   Regresie pokrývajú aj chýbajúcu generáciu a neskoré metadáta; platný Chrome archív po sprísnení
   naďalej prešiel samostatným offline CLI. Pri vylúčenom UO nejde automaticky o stratu natívneho odberu.
 - **Dopad:** ďalší reálny test musí zachytiť konkrétnu číselnú detail-only zmenu. Reporty bez
-  pohybu nemenia rozhodnutie o architektúre. `continuity.proven=false`, `usable:false`,
-  žiadne vlastné Tipsport požiadavky, umelé subscriptions, retencia socketov ani rotátor.
+  pohybu nemenia rozhodnutie o architektúre. `continuity.proven=false`, `usable:false`.
 
 
 ### 42. Druhý skutočný PRE-MATCH archív zostáva bez rozhodujúcej zmeny
@@ -701,8 +699,6 @@ Zdroje:
 - **Interpretácia:** syntetické LIVE trhy a skrátené časovače overujú nástroj, nie Tipsport kapacitu
   ani schému všetkých reálnych trhov. `COVERED` potrebuje číselnú detail-only zmenu a zhodu
   porovnaného stavu; nulový pohyb nie je kontinuita. Medzera kontrolného REST neurčuje čas straty.
-  Reálny test spúšťa iba používateľ v bežnom Chrome; žiadna retencia socketov, rotátor, vlastné
-  Tipsport požiadavky, umelé subscriptions ani zmeny stale/usable pravidiel scannera.
 
 - **Spoločný engine:** aktuálny `match_experiment.py` nahradil pôvodný `prematch_experiment.py`;
   PRE-MATCH a LIVE majú oddelený režim, zdroj a cesty reportov. Historické názvy sú v starších
@@ -890,7 +886,7 @@ Zdroje:
 - **Výpadky a súkromie:** neznámy obsah, verzia s medzerou a odhlásenie sa zachytili
   aj počas pôvodnej automatickej vetvy; meranie nepovýšilo tieto správy na LIVE scanner feed.
   Reálny localhost HTTP 403 pri WS upgrade pozastaví aj ručný LIVE experiment, nielen
-  PRE-MATCH/automat. Zdravý samostatný LIVE prehľad zostane použiteľný; žiadne obchádzanie.
+  PRE-MATCH/automat. Zdravý samostatný LIVE prehľad zostane použiteľný.
 - **Export a diagnostika:** celý trojsnímkový výsledok vrátane pôvodných LM a meracích
   receipts je v prenosnom `report.json`. Server môže byť vypnutý; CLI prehratie so zakázanými
   `socket.connect`/`connect_ex` dá rovnaké fázy a ignoruje upravené koreňové súčty.

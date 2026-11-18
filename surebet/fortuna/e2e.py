@@ -1,4 +1,4 @@
-"""End-to-end overenie Fortuna PRE-MATCH aj LIVE runtime proti lokálnemu mocku (devmock.py) – nikdy proti Fortune.
+"""End-to-end overenie Fortuna PRE-MATCH aj LIVE runtime proti lokálnemu mocku (devmock.py).
 
     python -m surebet.fortuna.e2e
 

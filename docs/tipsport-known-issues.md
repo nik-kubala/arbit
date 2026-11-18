@@ -82,21 +82,20 @@ ani úplnosť nenačítaných stránok. Rozsah dôkazu je v zisteniach 32–34 v
   predzápasové namespaces sa merajú nezávisle. Zdrojové počty sa pri zániku karty/reštarte môžu znížiť.
   RAM/CPU z `ps` sú agregát Chrome a procesu receivera, nie samostatný profil rozšírenia.
   Ukážkový mock report preto nie je benchmark produkcie ani číselný limit Tipsportu.
-- **T1–T4 zostávajú pasívne.** Auto-resync vypni; pri 403/429, odmietnutom WS alebo degradácii
-  test pozastav a ulož okolnosti. Žiadne priame požiadavky ani rotátor.
-  [Postup T1–T4](tipsport-capacity-test.md). Výslovne spustený automat 0.3.2 je výnimka iba
-  pre jeden odkaz a vlastné natívne karty; nie automatické prechádzanie ponuky.
+- **T1–T4 meranie.** Auto-resync vypni; pri 403/429, odmietnutom WS alebo degradácii
+  test pozastav a ulož okolnosti.
+  [Postup T1–T4](tipsport-capacity-test.md). Výslovne spustený automat 0.3.2 meria jeden odkaz
+  a vlastné natívne karty, nie automatické prechádzanie ponuky.
 - **PRE-MATCH športová karta zatiaľ nemá dokázané všetky detailné aktualizácie.**
   Experiment od 0.3.1 (automat od 0.3.2, oprava dôkazov 0.3.3) zachytáva celé natívne detaily a porovnáva ich s UO iba z konkrétnej
   športovej karty po fyzickom zatvorení detailu. Iné zdroje a správy po konci intervalu
   sú vylúčené. Nula zmien je nejednoznačná, nie dôkaz úplnosti.
   Medzera medzi ukončením a kontrolným REST môže pridať cenový pohyb: nesúlad sám
-  nedatuje stratu odberu. Reálny výsledok zostáva otvorený; socket retention ani rotátor
-  nie sú implementované. [Postup a hranice dôkazu](tipsport-prematch-sport-experiment.md).
+  nedatuje stratu odberu. Reálny výsledok zostáva otvorený. [Postup a hranice dôkazu](tipsport-prematch-sport-experiment.md).
 - **LIVE nie je dôkaz PRE-MATCH.** Automat 0.4.1 prijme LIVE odkaz a meria vlastný LIVE prehľad.
   Potrebuje zápas už začatý, prítomný v jeho vlastných LE/LMEG dátach a neskončený do konca merania.
   Pri skončení sa zastaví bez náhrady. Úplná LM REST snímka je nutná; websocketové LM ani skóre
-  nie sú dôkazom MID/UO pre detail-only trhy. Žiadne socket retention, ďalšie zápasy ani priame REST.
+  nie sú dôkazom MID/UO pre detail-only trhy.
   [Postup LIVE](tipsport-capacity-test.md). Prvý reálny výsledok (zistenie 45) je negatívny pre
   MID/UO prehľadu jedného zápasu; všeobecná úplnosť ostatných kanálov zostáva otvorená.
   Otvorené LIVE detaily v tomto archíve pripájali `LMJPID…`/`F_MATCH…`, nie MID/ODDS.
@@ -144,9 +143,8 @@ ani úplnosť nenačítaných stránok. Rozsah dôkazu je v zisteniach 32–34 v
 ## Prevádzkové a právne riziká
 
 - **Obchodné podmienky Tipsportu** (VOP) k automatizovanému spracovaniu údajov sa nepodarilo overiť.
-  `robots.txt` nezakazuje `/rest/` ani `/live`, to však nie je súhlas. Riešenie len číta dáta, ktoré
-  stránka posiela do prehliadača používateľa. Nerobí vlastné požiadavky, neobchádza ochranu a
-  neautomatizuje prihlásenie ani stávky. Používanie na arbitráž môže viesť k obmedzeniu účtu.
+  Riešenie len číta dáta, ktoré stránka posiela do prehliadača používateľa. Používanie na arbitráž môže
+  viesť k obmedzeniu účtu.
 - **Oprávnený zdroj:** ak Tipsport ponúka oficiálne API alebo dátový feed (partnerský alebo licencovaný),
   dá sa napojiť cez to isté rozhranie `TipsportFeedSource`. Dodá REST snapshoty a udalosti LE/LMEG,
   prípadne ekvivalentné dáta mapované na `SnapshotMessage`/`FeedMessage`. Zvyšok (verzie, stav, scanner)

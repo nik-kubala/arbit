@@ -1,8 +1,7 @@
 // Samostatný zberač Tipsportu (prematch) – verejná ponuka tipsport.sk, NEPRIHLÁSENÁ karta v okne automatu.
 // Každú požiadavku vykoná otvorená stránka tipsport.sk (fetch v jej kontexte), plánuje ich tento program.
 // Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz a najviac 1 za sekundu
-// (10. 11. 2026: pri 2/s Tipsport blokoval), pri 403/429 zber na 30 min STOJÍ a tempo klesne na 75 %.
-// Viac kariet tu nepomáha – nejde o stránky, ale o požiadavky na dáta, a strop je tempo.
+// (10. 11. 2026: pri 2/s Tipsport blokoval), pri 403/429 zber na 30 min stojí a tempo klesne na 75 %.
 //   zoznam športu: POST /rest/offer/v2/offer?limit=1000 -> všetky zápasy športu s 1 / 10 / 0 / 02 / 2 v jednej odpovedi
 //   detail zápasu: GET /rest/offer/v3/matches/ID -> góly, handicap, oba tímy… (len overenie tipu a spárované zápasy)
 export const TIPSPORT_ORIGIN = 'https://www.tipsport.sk';

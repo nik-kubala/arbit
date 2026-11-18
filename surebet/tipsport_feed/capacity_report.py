@@ -1365,7 +1365,7 @@ def render_markdown(report: dict) -> str:
     lines += [f"- {note}" for note in report["notes"]]
     lines += ["- Prejdi rovnaký scenár s jednou, dvomi a tromi kartami a porovnaj odbery, rx a chyby.",
               "- Nechaj meranie bežať dlhšie (napr. hodinu) a sleduj rast chrome RAM a measure_lost.",
-              "- Výpadky a návrat dát simuluj iba proti localhost mocku; na Tipsporte sleduj výpadky pasívne a pri odmietnutí test pozastav."]
+              "- Výpadky a návrat dát simuluj proti localhost mocku; na Tipsporte sleduj výpadky pasívne."]
     return "\n".join(lines) + "\n"
 
 

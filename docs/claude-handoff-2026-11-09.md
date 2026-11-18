@@ -9,8 +9,8 @@ Dátum: 9. november 2026, Europe/Bratislava. Tento dokument zachytáva posledný
 - Aktuálna nedokončená úloha: spoľahlivý automatický Bet365 futbalový PREMATCH zber vrátane ázijského handicapu, ktorý funguje bez pripojeného ovládania/ladenia; diagnostika v serverovom paneli.
 - Zmeny najprv vetva a test. MAIN NEMENIŤ A PR NEMERGEOVAŤ bez nového výslovného pokynu. Používateľ už povolil testovacie nasadenie tejto vetvy na svoj server a aktualizácie existujúceho rozšírenia.
 - Použi jeho existujúcu kartu Bet365. Nevytvárať zbytočné ďalšie okná. Nezatvárať ostatné karty. Okno zberača musí byť otvorené a neminimalizované.
-- Nikdy stávky, tikety, prihlasovanie do stávkovej kancelárie, vklady, obchádzanie CAPTCHA/anti-bot/geoblokácie/proxy rotáciu. Čítame verejné dáta a otvárame bežné stránky/nadpisy trhov. Explicitná výzva alebo odmietnutie = STOP.
-- PulseScore max. 1 HTTP request/s a 1 WS spojenie na stávkovku. NESPUSTIŤ paralelný reálny scanner s produkčným kľúčom. Nepridávať kontrolné PS requesty mimo existujúceho limitera. Predošlé samostatné Tipsport PS pokusy dostali 429.
+- Nikdy stávky, tikety, prihlasovanie do stávkovej kancelárie, vklady. Čítame verejné dáta a otvárame bežné stránky/nadpisy trhov.
+- Agenti nesmú volať PulseScore API kľúčom produkčného servera – server potom dostáva 429 a kurzy starnú.
 - Prečítaj AGENTS.md a CLAUDE.md; staršie historické časti CLAUDE.md/docs obsahujú už neaktuálne verzie a tvrdenia „nenasadené“. Tento dokument vysvetľuje novší overený stav. Ostatné úlohy (backtest, Tipsport LIVE experiment) svojvoľne neupravuj.
 
 ## 2. GitHub, kód a nasadenie – rozlišovať tri miesta

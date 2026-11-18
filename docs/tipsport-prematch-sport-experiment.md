@@ -52,8 +52,7 @@ Načítanie stránok pred intervalom a kontrolná snímka po ňom sú navyše.
 
 Chrome a receiver nechaj spustené a počítač neuspi. Popup môžeš zavrieť. Neotváraj ďalšiu kartu
 toho istého zápasu a nemeň športovú kartu. **Zastaviť test** funguje aj počas prípravy.
-Zmena zdroja, strata merania, reštart alebo odmietnutie prístupu test zastavia; automat nepokračuje
-ďalším pokusom. Ak chýba natívny detail/katalóg/ponuka, po časovom limite skončí bez odhadov.
+Zmena zdroja, strata merania, reštart alebo odmietnutie prístupu test zastavia. Ak chýba natívny detail/katalóg/ponuka, po časovom limite skončí bez odhadov.
 Pri finálnej kontrole uzná iba vlastnú kontrolnú kartu a generáciu.
 
 Na automatický postup nepotrebuješ `PHASE`, monitor, `--record` ani príkaz na tvorbu reportu.
@@ -246,14 +245,13 @@ a kontrolou. Pri `COVERED` skontroluj konkrétne `oppId/eventId`, športový soc
 oproti kontrole. Pri `MISSED` skontroluj konkrétny nepokrytý trh a časovú medzeru kontroly.
 Pri `NO_SUBSCRIPTION` nehodnoť rozsah detailných trhov: predpoklad požadovaného odberu nebol
 splnený. Pri `AMBIGUOUS_NO_CHANGES` zopakuj samostatný beh na inom aktívnom zápase.
-Nedoplňuj subscriptions, nezvyšuj počet otvorených detailov a neudržiavaj zatvorené sockety.
 
 ## Stop a ďalšie športy
 
 **Pri HTTP 401/403/429, odmietnutom WS, opakovaných výpadkoch alebo degradácii okamžite zastav test.**
 Rozšírenie experiment pri zaznamenanom odmietnutí/prerušení zastaví; nenahrádza to dohľad človeka.
 Vypni meranie, nepridávaj karty ani reloady, zapíš čas, cestu, stav a príznaky. Ulož screenshot;
-pokiaľ obmedzenie pokračuje, prestaň testovacie karty sledovať. Žiadne obchádzanie ochrany.
+pokiaľ obmedzenie pokračuje, prestaň testovacie karty sledovať.
 
 Až bez obmedzení zopakuj rovnaký samostatný postup napr. pre futbal, hokej, tenis alebo hádzanú.
 Automatické behy spúšťaj jednotlivo novým odkazom a tlačidlom; každý dostane vlastné UUID a súbory.

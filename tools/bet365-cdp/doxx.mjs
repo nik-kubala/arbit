@@ -1,7 +1,7 @@
 // Samostatný zberač DOXXbetu (prematch) – rovnaké verejné dáta a tvar odosielania ako rozšírenie (extension/inject.js, roundDoxx).
 // Požiadavky vykoná OTVORENÁ STRÁNKA doxxbet.sk, plánuje ich tento program. DOXXbet je citlivý: 8. 11. 2026 blokoval (403) už pri ~1,9 požiadavky/s,
-// preto predvolene 1,2/s (strop 1,5/s cez doxx_rps), vždy len jedna požiadavka naraz, pri 403/429 zber 30 min STOJÍ a tempo klesne na 75 % (najmenej 0,5/s).
-// Nesmie bežať súčasne so zberom DOXXbetu v rozšírení na tej istej adrese (spolu by to bolo nad stropom).
+// preto predvolene 1,2/s (strop 1,5/s cez doxx_rps), vždy len jedna požiadavka naraz, pri 403/429 zber 30 min stojí a tempo klesne na 75 % (najmenej 0,5/s).
+// Beží oddelene od zberu DOXXbetu v rozšírení (spolu by to bolo nad stropom).
 import {NikeCollector} from './nike.mjs';
 export const DOXX_ORIGIN = 'https://www.doxxbet.sk';
 export const DOXX_HOME = DOXX_ORIGIN + '/sk/sportove-tipovanie-online';

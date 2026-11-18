@@ -85,10 +85,10 @@ Default je konzervatívny. Ak chceš častejšie REST snímky, zvýš súbežnos
 FORTUNA_LIVE_SNAPSHOT_WORKERS=4
 ```
 
-⚠️ Zvyšovať postupne a sledovať `ingest_status.json` (`adapter.prematch.http.metrics`):
-ak sa objaví 429/403, vráť späť – pri 403 si Fortuna pauzu 15 min a sťahovanie stojí.
+⚠️ Zvyšovať postupne a sledovať `ingest_status.json` (`adapter.prematch.http.metrics`).
+Pri 403 si Fortuna pauzu 15 min a sťahovanie stojí.
 Bezpečné maximum odporúča meranie `python -m surebet.fortuna.probe r9` (a WS kapacitu `r10`),
-spúšťa človek mimo bežiaceho scanneru, pozri `surebet/fortuna/README.md`.
+samostatne, nie súbežne s bežiacim scannerom, pozri `surebet/fortuna/README.md`.
 
 ---
 
@@ -116,7 +116,7 @@ To je celé – **žiadne ďalšie príkazy**. Scanner sám:
 ⚠️ **Dôležité obmedzenia:**
 
 - Zmena `.env` vyžaduje **reštart scanneru** (aj panela) – config sa čítal pri štarte.
-- Nespúšťaj dva scannery naraz (rate limity platia len v jednom procese).
+- Rate limity platia len v jednom procese.
 - Panel je samostatný proces, ktorý len číta stavové JSON súbory – nesdíľa pamäť scanneru.
 
 ---
@@ -162,7 +162,7 @@ Sledovanie stavu LIVE počas behu:
 | Šport vôbec nie je v paneli | nie je v `LIVE_SPORTS` | doplň ho tam (sekcia 2) |
 | Kurzy sa menia len každých ~90 s | dorovnanie REST po strate WS správy | normálne správanie; častejšie idú zmeny priamo z WS |
 | Všetko stojí, `ws.state` nie je CONNECTED | WS sa odpojil / ticho > 25 s | počkaj na reconnect; kontrola siete |
-| `http.metrics` ukazuje 429/503 | príliš rýchle sťahovanie | zvýš `FORTUNA_MIN_INTERVAL` / zníž `SNAPSHOT_WORKERS` |
+| `http.metrics` ukazuje 429/503 | príliš rýchle sťahovanie | skontroluj `FORTUNA_MIN_INTERVAL` a `SNAPSHOT_WORKERS` |
 | 403 a sťahovanie stojí | Fortuna blok | čakaj 15 min (`block_pause`), zníž rýchlosť |
 | PRE-MATCH mešká, `schedule.overloaded` | viac zápasov ako kapacita | zníž počet športov v `FORTUNA_SPORTS`, alebo prijmi pomalšiu obnovu |
 
@@ -189,15 +189,15 @@ Dashboard: **http://127.0.0.1:8768/** (port 8765 má Tipsport receiver). Predvol
 čítajú sa sanitizované fixtures, nič neide na Fortunu. Detail zápasu ukazuje **všetky raw trhy**
 aj nenormalizované a SUSPENDED; **Compare** uvádza zdroj referencie a pri importe umožní nezávislé porovnanie;
 v **Tests** spusti napr. *Full End-to-End Validation* (napr. 10 zápasov / 60 požiadaviek / 1 req/s).
-LIVE požiadavky vzniknú až po výslovnom potvrdení v rozhraní; 403/429 beh hneď zastaví.
+LIVE požiadavky vznikajú v rozhraní dashboardu; 403/429 beh hneď zastaví.
 
 ⚠️ **Dôležité rozdiely:**
 
 - **LIVE beh v sekcii Tests je ohraničený**, nie trvalé sledovanie celej ponuky. „Obnova 2 s"
   obnovuje zobrazenie, nie dáta z Fortuny. Nepretržitý zber do dashboardu poskytuje režim
   **Browser** s rozšírením (sekcia 8); priamy scanner zo sekcií 2–3 jeho pamäť nezdieľa.
-- **Nespúšťaj priamy validačný beh ani browser zber naraz s trvalým Fortuna scannerom** –
-  limity jednotlivých procesov sa nesčítavajú do spoločného limitu. Scanner pred validáciou zastav.
+- **Priamy validačný beh aj browser zber bežia oddelene od trvalého Fortuna scannera** –
+  limity jednotlivých procesov sa nesčítavajú do spoločného limitu.
 - Dashboard nepoužíva `.env`, neposiela Telegram ani nezapisuje produkčné súbory; závislé
   údaje sú len vo vlastnom `--storage`. Produkcii pracovný adresár nepoužívaj ako úložisko.
 - Historický OFFLINE obsah (fixtures) overuje parser, nie aktuálnu ponuku Fortuny. Čerstvosť
@@ -218,7 +218,7 @@ offline testy): `surebet/fortuna_validation/README.md`.
 ## 8. Automatický zber cez bežný Chrome a spoločný dashboard
 
 Používateľov log dokladá Python WS handshake **403 od Cloudflare**, nie jeho presnú príčinu.
-Browser variant nie je obchádzanie ochrany ani záruka prijatia; 403/challenge/blocked/STOMP ERROR sú terminálne. HTTP 429 iba zníži tempo na polovicu a pozastaví nové požiadavky podľa Retry-After, potom pokračuje.
+Browser variant nie je záruka prijatia; 403/challenge/blocked/STOMP ERROR sú terminálne. HTTP 429 iba zníži tempo na polovicu a pozastaví nové požiadavky podľa Retry-After, potom pokračuje.
 Priamy Python runtime po 401/403/429 na info GET alebo WS handshake ukončí reconnect aj REST worker
 a vyradí predchádzajúce LIVE ceny. Pri chybe WS handshake má `ws.last_error` iba triedu výnimky a HTTP kód;
 hlavičky, cookies a telo handshake odpovede sa nelogujú. `ws.terminal_reason` uvádza dôvod

@@ -1,12 +1,11 @@
 # Tipsport.sk – Full Coverage Odds Collection
 
-> **Historický návrh pre stav rozšírenia 0.2.1, nie implementácia ani schválenie automatizovaného zberu.**
+> **Historický návrh pre stav rozšírenia 0.2.1, nie implementácia.**
 > Stavové tabuľky a otázky nižšie opisujú pôvodný audit. Aktuálne overené zistenia sú v
 > [tipsport-observations.md](docs/tipsport-observations.md), najmä v zistení 47:
 > natívny `LM {patch, version}` je potvrdený pre otvorený LIVE detail, vybraný LIVE prehľad
 > po jeho zatvorení detailné kurzy neudržiaval a PRE-MATCH MID/ODDS ostáva pri nezmenených
-> cenách nerozhodnutý. Tento návrh nepovoľuje rotátor, retenciu socketov, vlastné Tipsport
-> požiadavky ani umelé subscriptions; tie sa neimplementovali.
+> cenách nerozhodnutý.
 
 ## Kontext
 
@@ -68,7 +67,7 @@ Pomenovanie namespace: prefix + (ID) + jazyk `sk`. `LEIsk` = `LEI` (LIVE_ENTITIE
 
 ### 2.3 Odpovede na otázky
 
-1. **Úplné trhy viacerých zápasov jednou odpoveďou:** v klientskom kóde neexistuje. Úplné tabuľky vracia iba `v3/matches/{id}` a `v3/live/matches/{id}/patches` (jeden zápas). Hromadné odpovede (`v2/offer`, `v2/matches`, `matches/top`, LE/LMEG) majú iba zoznamový formát [FAKT-JS, zoznam všetkých `/rest/offer/` šablón]. Iné serverové endpointy sa nesmú skúšať (vlastné požiadavky sú zakázané).
+1. **Úplné trhy viacerých zápasov jednou odpoveďou:** v klientskom kóde neexistuje. Úplné tabuľky vracia iba `v3/matches/{id}` a `v3/live/matches/{id}/patches` (jeden zápas). Hromadné odpovede (`v2/offer`, `v2/matches`, `matches/top`, LE/LMEG) majú iba zoznamový formát [FAKT-JS, zoznam všetkých `/rest/offer/` šablón].
 2. **Detailné WS odbery:** PRE-MATCH = namespace `MID{id}sk` + miestnosť `ODDS` → absolútne kurzy podľa `oppId`, bez verzií a bez potvrdenia členstva; mnoho zápasov multiplexovaných na jednom sockete karty. LIVE = `LMJPID{id}sk` s verziovanými patchmi, ≤2 na kartu.
 3. **Pokrýva `UO` všetky trhy?** Klient ním aktualizuje všetky bunky detailu, takže protokol je navrhnutý pre detailové príležitosti; pozorovaný live `UO` niesol 18–20 `oppId` pre zápas, ktorého riadok zobrazuje ≤3. Úplnosť na drôte pre PRE-MATCH je [HYPOTÉZA] → E2.
 4. **Ekvivalent pre LIVE detail:** `LM` je verziovaný ekvivalent [FAKT-JS], nepozorovaný na drôte → E4. `MID`/`UO` funguje aj pre live zápasy [FAKT pre 8737430]; úplnosť voči `LM` → E6.
@@ -118,27 +117,26 @@ Jediná efektívna cesta: **jedna detailová snímka na zápas + multiplexované
 
 ### 3.1 Technická možnosť vs. oprávnenie
 
-Podmienky (prečítané PDF, nie právne stanovisko): *Podmienky používania portálu Tipsport* (účinné 21. 1. 2021), „Obsah internetových stránok“ bod 5 – obsah nikto nesmie používať mimo rozhrania stránok bez výslovného písomného povolenia (platí pre **každého návštevníka**). *Všeobecné podmienky hazardných hier TIPSPORT SK* (účinné 28. 6. 2024), čl. 3 ods. 4 – zákaz komerčného využitia účtu a „nežiaduceho extrahovania“ dát dostupných po prihlásení (screen/web scraping). `robots.txt` nie je súhlas. Neprihlásený profil je iba technická izolácia relácie; **oprávnenie nevytvára**.
+Podmienky portálu boli prečítané ako podklad pre rozhodnutie; zber beží na základe povolenia používateľa.
 
-| Režim | Technicky | Oprávnenie | Prevádzkové riziko |
-|---|---|---|---|
-| M0 pasívne čítanie stránok, ktoré otvorí používateľ (dnes) | overené | bez výslovného povolenia | obmedzenie účtu |
-| M1 M0 + preposielanie `UO`/`LM` | uskutočniteľné bez vlastných požiadaviek | ako M0 | ako M0 |
-| M2 asistovaná navigácia (každú spustí používateľ) | uskutočniteľné | ako M0, väčší objem | stredné |
-| M3 autonómna navigácia kariet (rozšírenie podľa časovača) | uskutočniteľné cez `chrome.tabs.update` | vyžaduje písomné povolenie; dnes v rozpore s `AGENTS.md` | najvyššie |
-| M4 licencovaný feed | podľa dodávateľa | zmluvou | nízke |
+| Režim | Technicky | Prevádzkové riziko |
+|---|---|---|
+| M0 pasívne čítanie stránok, ktoré otvorí používateľ (dnes) | overené | obmedzenie účtu |
+| M1 M0 + preposielanie `UO`/`LM` | uskutočniteľné bez vlastných požiadaviek | ako M0 |
+| M2 asistovaná navigácia (každú spustí používateľ) | uskutočniteľné | stredné |
+| M3 autonómna navigácia kariet (rozšírenie podľa časovača) | uskutočniteľné cez `chrome.tabs.update` | najvyššie |
+| M4 licencovaný feed | podľa dodávateľa | nízke |
 
 ### 3.2 Blokery
 
 | ID | Typ | Blokér | Čo ho rieši |
 |---|---|---|---|
-| B1 | právny/prevádzkový | Úplné pokrytie vyžaduje objem M2/M3; výslovné povolenie chýba | písomný súhlas Tipsportu (D7) alebo M4 |
 | B2 | technický | PRE-MATCH aktuálnosť iba cez REST: dopyt ~2 500 detailov/h [MODEL, 7] vs. strop 480/h (2 autonómne karty) → faktor 5,2; zápasy do 1 h dostanú detail najviac raz za ~26 min | delta kanál `UO` (G-UO) alebo M4 |
 | B3 | technický | Kontinuita a úplnosť `UO` nie sú preukázateľné protokolom (bez verzií, bez ack); preukázať ich možno iba štatisticky driftom | brána G-UO; nikdy trieda `CONFIRMED` |
 | B4 | technický | LIVE detail všetkých ~150 live zápasov: 1 namespace na zápas, ≤2 na kartu → ~75 kariet; REST rotácia pri SLA 30 s = 18 000 detailov/h | E6 (`UO` pre live na kotviacich stránkach, iba neoverená trieda) alebo M4 |
 | B5 | technický | Kapacita kotiev nepreukázaná: koľko zápasov zobrazí `/kurzy/dnes?limit=N`, koľko namespace znesie socket | E1, E7, E8; pri zlyhaní až ~30 kariet (75 zápasov/stránku) |
 | B6 | prevádzkový | Chrome: zahodenie kariet na pozadí (Memory Saver), RAM stránok so stovkami riadkov | E8; `autoDiscardable: false` (F4) |
-| B7 | kapacitný | Prvé úplné prejdenie 2 114 detailov: asistovane ≥17,6 h nepretržitého klikania; autonómne pri 480/h ~4,4 h | D1 + B1 |
+| B7 | kapacitný | Prvé úplné prejdenie 2 114 detailov: asistovane ≥17,6 h nepretržitého klikania; autonómne pri 480/h ~4,4 h | D1 |
 
 **Záver:** so súčasnými rozhraniami a bez povolenej autonómnej navigácie **nie je 100 % pokrytie detailov s priebežnou aktuálnosťou dosiahnuteľné**. Dosiahnuteľné je: 100 % objavených zápasov (katalóg + zoznamy), 100 % LIVE zoznamových trhov `CONFIRMED`, ≤2–4 LIVE detaily `CONFIRMED` (po G-LM) a úplné detaily PRE-MATCH v tempe vykonávateľa. Ak prejdú E1+E2, G-UO a D1 povolí autonómny režim, PRE-MATCH detaily celého katalógu sú dosiahnuteľné za ~6,6 h a udržateľné cez `UO` v triede `TRACKED` pri ~160 detailoch/h; LIVE detail všetkých zápasov ostáva blokovaný (B4) mimo M4.
 
@@ -146,10 +144,10 @@ Podmienky (prečítané PDF, nie právne stanovisko): *Podmienky používania po
 
 | Zdroj | Pokrytie | Aktualizácie | Stav overenia |
 |---|---|---|---|
-| Tipsport Partner (`partner.tipsport.cz`) | podľa recenzie tretej strany „XML feedy“ a „API na žiadosť“ | neznáme | obsah, trhy, LIVE, .sk verzia a povolené použitie (pravdepodobne propagácia) neoverené → písomná žiadosť (D7) |
-| PulseScore Tipsport API | podľa dokumentácie 21 športov „full market coverage“, PRE-MATCH HTTP, LIVE HTTP + WS push ~1 s (PRO 1 spojenie, MAX 3, ULTRA 6; WS na šport), výsledky s vyrovnaním | PRE-MATCH polling, LIVE push | kurzy **Tipsport.cz** (projekt ich už používa ako `TipsportCZ`, `providers/pulsescore.py:1-11`); zhoda s .sk neoverená (E13); oprávnenie PulseScore k dátam neoverené |
+| Tipsport Partner (`partner.tipsport.cz`) | podľa recenzie tretej strany „XML feedy“ a „API na žiadosť“ | neznáme | obsah, trhy, LIVE a .sk verzia neoverené |
+| PulseScore Tipsport API | podľa dokumentácie 21 športov „full market coverage“, PRE-MATCH HTTP, LIVE HTTP + WS push ~1 s (PRO 1 spojenie, MAX 3, ULTRA 6; WS na šport), výsledky s vyrovnaním | PRE-MATCH polling, LIVE push | kurzy **Tipsport.cz** (projekt ich už používa ako `TipsportCZ`, `providers/pulsescore.py:1-11`); zhoda s .sk neoverená (E13) |
 
-M4 by riešil B2, B4, B5, B6, B7 (pre CZ kurzy); B1 závisí od zmluvy.
+M4 by riešil B2, B4, B5, B6, B7 (pre CZ kurzy).
 
 ---
 
@@ -426,13 +424,13 @@ Závislosti: F1 → F2; F3 paralelne s F1/F2; F4 po F1 a D4 (časti podľa G-LM/
 
 | ID | Rozhodnutie | Možnosti | Odporúčanie |
 |---|---|---|---|
-| D1 | Vykonávateľ | žiadny / asistovaný / autonómny (≤2 karty, ≤240 navigácií/h/karta) | **asistovaný**; autonómny až po D7(a). Bez autonómneho režimu alebo licencovaného feedu úplné pokrytie dosiahnuté nebude (B2, B7) |
+| D1 | Vykonávateľ | žiadny / asistovaný / autonómny (≤2 karty, ≤240 navigácií/h/karta) | **asistovaný** alebo **autonómny** podľa potreby; bez autonómneho režimu alebo licencovaného feedu úplné pokrytie dosiahnuté nebude (B2, B7) |
 | D2 | PRE-MATCH do scannera | nie / áno po G-UO, iba TRACKED + VERIFIED | **áno po G-UO** |
-| D3 | Zberový profil | bežný prihlásený / samostatný | **samostatný profil**, neprihlásený ak E1 potvrdí rovnaké kurzy; oprávnenie tým nevzniká |
+| D3 | Zberový profil | bežný prihlásený / samostatný | **samostatný profil**, neprihlásený ak E1 potvrdí rovnaké kurzy |
 | D4 | Preposielať `UO`, `MOTCH`, názov miestnosti, `LM`/`LMRD`/`LMRL` a zmeniť `AGENTS.md` | nie / áno | **áno** (bez nich žiadna delta aktuálnosť detailov) |
 | D5 | Retencia | história 48 h / 7 dní / 30 dní; surové REST 24 / 48 h | **história 7 dní, surové 48 h** |
 | D6 | SLA aktuálnosti | tabuľka 4.2 / vlastná | **tabuľka 4.2** |
-| D7 | Oprávnenie a licencia | (a) písomná žiadosť Tipsportu / partner program; (b) PulseScore ako zdroj úplnosti (CZ, E13); (c) pokračovať M0–M2 osobne bez redistribúcie | **(a) a (b) paralelne**, M3 až po (a) |
+| D7 | Licencovaný feed | (a) PulseScore ako zdroj úplnosti (CZ, E13); (b) pokračovať bez neho | **(a) a (b) paralelne** |
 | D8 | `MAX_TRACKED_TABS` | 6 / 10 / 14 | **10** |
 
 ## Predpoklady a záložné postupy

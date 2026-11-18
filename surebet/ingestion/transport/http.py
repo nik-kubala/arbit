@@ -1,7 +1,7 @@
 """Ohľaduplný HTTP klient pre verejné REST API stávkovky (pôvodne `surebet/fortuna/api.py`).
 
 Adaptér ho dedí alebo vytvorí s vlastnou základnou adresou, hlavičkami a menom (`name` je kľúč limitera
-a označenie v logu). Nerobí nič, čo by obchádzalo ochranu: žiadne cookies, tokeny ani falošné hlavičky.
+a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
 
 - jeden `requests.Session` na pruh s poolom keep-alive spojení (`pool_maxsize = max_in_flight`, gzip/deflate),
 - najviac `max_in_flight` súbežných požiadaviek (semafor) a centrálny odstup štartov cez providers.RateLimiter
@@ -10,7 +10,7 @@ a označenie v logu). Nerobí nič, čo by obchádzalo ochranu: žiadne cookies,
   sa postupne vracia k `min_interval` – nikdy nie pod neho (nakonfigurovaný limit je strop rýchlosti),
 - výsledok vždy `Result`: úspech s dátami (aj prázdny zoznam) je iné než zlyhanie,
 - 429/503: rešpektuje Retry-After (sekundy aj HTTP dátum), inak exponenciálny backoff s jitterom,
-- 401/403: zastaví všetky požiadavky na `block_pause` sekúnd (žiadne obchádzanie ochrany),
+- 401/403: zastaví všetky požiadavky na `block_pause` sekúnd,
 - pauza sa kontroluje aj po čakaní v limiteri (požiadavky čakajúce vo fronte po 429 už neodídu),
 - opakované 5xx/timeouty: krátka pauza s backoffom; jednotlivá požiadavka sa hneď neopakuje,
 - strop dekódovaného tela `max_bytes` (Result.error "too_large") a metriky: latencie p50/p95/p99, req/s,
@@ -193,6 +193,15 @@ class PoliteHTTP:
 
     # ------------------------------------------------------------------ požiadavka
     def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
+        return self._request(endpoint, lambda: self.session.get(self.base + path, params=params,
+                                                                timeout=self.timeout, stream=True))
+
+    def post(self, path: str, body: Any, endpoint: str = "other", headers: dict | None = None) -> Result:
+        """POST s JSON telom (API, ktoré čítanie ponuky robí POSTom); rovnaké limity, pauzy a stropy ako get()."""
+        return self._request(endpoint, lambda: self.session.post(self.base + path, json=body, headers=headers,
+                                                                 timeout=self.timeout, stream=True))
+
+    def _request(self, endpoint: str, send) -> Result:
         now = self.clock()
         if now < self.paused_until:
             return self._paused(endpoint, now)
@@ -205,7 +214,7 @@ class PoliteHTTP:
                 self.total += 1
                 self.in_flight += 1
             try:
-                return self._send(path, params, endpoint, started)
+                return self._send(send, endpoint, started)
             finally:
                 with self._lock:
                     self.in_flight -= 1
@@ -215,9 +224,9 @@ class PoliteHTTP:
             self.counts[(endpoint, "paused")] += 1
         return Result(False, None, None, "paused", 0.0, now, now)
 
-    def _send(self, path: str, params: dict | list | None, endpoint: str, started: float) -> Result:
+    def _send(self, send, endpoint: str, started: float) -> Result:
         try:
-            r = self.session.get(self.base + path, params=params, timeout=self.timeout, stream=True)
+            r = send()
         except requests.Timeout:
             return self._fail(endpoint, None, "timeout", started)
         except requests.RequestException as e:
@@ -242,7 +251,7 @@ class PoliteHTTP:
         if status in (401, 403):
             self.last_error = f"blocked {status}"
             self._record(endpoint, "blocked", started, finished, 0, 0, status)
-            self._pause(self.block_pause, f"HTTP {status} – zastavené, žiadne obchádzanie")
+            self._pause(self.block_pause, f"HTTP {status} – zastavené")
             return Result(False, status, None, "blocked", finished - started, started, finished)
         if status in (429, 503):
             with self._lock:

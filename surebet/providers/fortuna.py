@@ -1,6 +1,6 @@
 """iFortuna.sk – verejné kurzy (prematch), rovnaké endpointy, aké používa ich web. Bez prihlásenia,
-max. 1 request/s (RateLimiter "fortuna"). Ak server blokuje (403, CAPTCHA, ne-JSON), len sa to zaloguje –
-ochrana sa NEobchádza.
+max. 1 request/s (RateLimiter "fortuna"). Ak server blokuje (403, CAPTCHA, ne-JSON), len sa to zaloguje
+a kurz sa preskočí.
 
 Zmapované 7. 11. 2026 (base https://api.ifortuna.sk/offer):
   GET /structure/api/v1_0/sport/{sportId}/matches?timeFilter=all&pageSize=200&page=N
@@ -76,7 +76,7 @@ class Fortuna:
             return None
         if r.status_code in (401, 403, 429) or "json" not in r.headers.get("content-type", ""):
             self._blocked += 1
-            log.warning("Fortuna %s: odpoveď %s – neobchádzam, preskakujem", path, r.status_code)
+            log.warning("Fortuna %s: odpoveď %s – preskakujem", path, r.status_code)
             return None
         self._blocked = 0
         return r.json()
