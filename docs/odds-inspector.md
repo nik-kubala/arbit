@@ -32,7 +32,8 @@ python -m surebet.inspector --export http://127.0.0.1:8772
 
 Voľby: `--port` (8790), `--host` (len localhost; iná adresa vyžaduje vlastnú ochranu), `--export URL`
 (opakovateľné), `--only-export` (ignoruje `BOOKMAKERS`/`INGEST_REMOTE`, číta len zadané exporty),
-`--history-dir` (`inspector_history` v pracovnom adresári), `--retain-days` (30), `--retain-mb` (2048 na stávkovku).
+`--history-dir` (`inspector_history` v pracovnom adresári), `--retain-days` (30), `--retain-mb` (10 240 na stávkovku),
+`--min-free-mb` (5 120; rezerva voľného miesta na disku). Ako sa limity skladajú: „Uchovávanie dát“ nižšie.
 Token pre vzdialené exporty: `INGEST_REMOTE_TOKEN` (hlavička `X-Odds-Token`).
 
 ### Testovacie dáta bez stávkovky
@@ -110,16 +111,53 @@ flowchart LR
 
 | Čo | Limit |
 |---|---|
-| História zmien (disk) | SQLite (WAL) súbor na stávkovku v `--history-dir`; retencia `--retain-days` (30 dní) a `--retain-mb` (2 048 MB) pre každú stávkovku zvlášť – najstaršie záznamy sa mažú po dávkach raz za minútu |
+| História zmien (disk) | SQLite (WAL) súbor na stávkovku v `--history-dir`; `--retain-days` (30 dní) a `--retain-mb` (10 240 MB) platia pre každú stávkovku zvlášť – najstaršie záznamy tej stávkovky sa mažú raz za minútu |
 | Kanál v pamäti servera | 5 000 posledných záznamov na stávkovku (rýchly prúd; staršie sa čítajú z disku) |
-| Zápis na disk | dávkovo každých 0,25 s; fronta max. 200 000 záznamov na stávkovku, potom čítanie tej stávkovky počká (spätný tlak), ostatné nie |
+| Zápis na disk | dávkovo každých 0,25 s; pri 100 000 nezapísaných záznamoch čítanie tej stávkovky počká (spätný tlak), pri 200 000 sa ďalšie nezapíšu (diera v histórii, živý kanál beží) – strop RAM ~100–200 MB na stávkovku |
 | Kanál v prehliadači | 1 500 záznamov na stávkovku, po „Načítať staršie“ max. 5 000 |
 | Odstránené zápasy, trhy a výbery | 30 min, max. 300 trhov na zápas |
 | Zmeny jedného zápasu v detaile | 200 na stránku, staršie z disku |
 | Zaniknuté arbitrážne príležitosti | 10 min, max. 200 |
 
-Záznam má na disku približne 0,4–0,8 kB vrátane indexov (namerané na syntetickom LIVE zaťažení: 300 s,
-212 413 záznamov → 89,9 MB), teda 2 GB ≈ 2,5–5 mil. zmien.
+### Ako sa skladajú dni a MB
+
+Platí limit, ktorý nastane **skôr**. Najprv sa zmaže všetko staršie ako `--retain-days`; ak je potom súbor
+stávkovky stále nad `--retain-mb`, zmažú sa jej najstaršie záznamy až na 90 % limitu a uvoľnené stránky sa
+vrátia systému (`incremental_vacuum`, skrátenie WAL) – súbor sa na disku naozaj zmenší. Iné stávkovky sa
+tým nikdy nemenia: každá má vlastný súbor a vlastný limit, takže hlučná LIVE stávkovka nevytlačí históriu
+pokojnej. Keď limit MB zmaže záznamy mladšie ako `--retain-days`, inšpektor to raz za hodinu zapíše do logu
+(„limit … MB zmazal záznamy skôr ako po … dňoch – história siaha len … h dozadu“) a karta **Diagnostika**
+ukáže skutočnú dĺžku histórie namiesto 30 dní. Obidva limity sa dajú vypnúť hodnotou 0.
+Keďže sa maže raz za minútu, súbor môže limit krátko prekročiť o prírastok jednej minúty (+ WAL do ďalšieho
+mazania); pri 700 zmenách/s je to ~8 MB.
+
+Záznam zaberá na disku **~170–210 B** vrátane indexov (JSON je komprimovaný zlib so slovníkom natrénovaným
+na dátach tej stávkovky, pomer 4–8×; namerané na záznamoch Fortuny, Tipsportu a ukážkových dát; predtým
+0,4–0,5 kB). Dĺžka histórie pri 210 B/záznam a predvolených limitoch:
+
+| Zmien za sekundu (jedna stávkovka) | Disk za deň | Skutočná história | Disk spolu |
+|---|---|---|---|
+| 1 (pokojný prematch) | 17 MB | 30 dní (limit dní) | 0,5 GB |
+| 5 | 87 MB | 30 dní | 2,5 GB |
+| 10 (napr. LIVE detail TIPOS, ~8 /s) | 173 MB | 30 dní | 5,1 GB |
+| 20 | 346 MB | ~29,6 dňa (hranica, od ~19,7 /s rozhoduje MB) | 10 GB |
+| 50 | 865 MB | ~11,8 dňa (limit MB) | 10 GB |
+| 100 | 1,7 GB | ~5,9 dňa | 10 GB |
+| 200 | 3,5 GB | ~3 dni | 10 GB |
+| 700 (syntetická záťaž LIVE) | 12 GB | ~19 h | 10 GB |
+
+Diagnostika ukazuje skutočnú veľkosť záznamu a rýchlosť každej stávkovky a z nich odhad, kedy limit MB
+začne mazať. Dlhšiu históriu hlučnej stávkovky dá vyšší `--retain-mb`; disk spolu = súčet limitov stávkoviek.
+
+### Málo miesta na disku
+
+Ak voľné miesto na disku klesne pod `--min-free-mb`, história danej stávkovky sa prestane zapisovať
+(rezerva chráni systém a iné procesy); **nič sa kvôli tomu nemaže** – ani tej stávkovky, ani iných.
+Živý kanál, detail a arbitráž bežia ďalej. Nezapísaný úsek sa uloží ako diera: čítanie histórie aj SSE ho
+ohlási ako stratu, nič nedomýšľa. Zápis sa obnoví, keď je voľných aspoň rezerva + 256 MB. Diagnostika
+ukazuje „Zápis histórie pozastavený“, voľné MB a počet chýbajúcich záznamov; pri štarte inšpektor varuje, ak
+je voľné miesto nad rezervou menšie ako `--retain-mb`. Chyba zápisu (napr. plný disk) dávku vráti do fronty.
+
 Po reštarte inšpektora história zostáva a číslovanie pokračuje. Aktuálny stav sa načíta novou snímkou
 z exportov a porovná sa len so stavom po tejto snímke: zmeny počas vypnutia inšpektora nie sú známe a úvodný
 záznam to výslovne uvádza. História nikdy nie je zdrojom aktuálnych kurzov.

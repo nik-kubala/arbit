@@ -116,10 +116,12 @@ class Tracker:
                 i = after + 1 - self._recent[0][0]
                 rows = [self._recent[k][1] for k in range(i, min(len(self._recent), i + limit))]
                 return rows, False, after + len(rows)
-        oldest = self.history.oldest()
-        rows = self.history.since(after, limit)
-        lost = oldest is not None and after + 1 < oldest
-        return [j for _q, j in rows], lost, rows[-1][0] if rows else max(after, oldest - 1 if oldest else after)
+        rows = self.history.since(after, limit)     # súvislý úsek; prvý za stratou = retencia alebo diera
+        if rows:
+            return [j for _q, j in rows], rows[0][0] > after + 1, rows[-1][0]
+        with self._cond:                            # na disku ani vo fronte nič: zvyšok je len v pamäti alebo stratený
+            nxt = self._recent[0][0] - 1 if self._recent else self._seq
+        return [], nxt > after, max(after, nxt)
 
     def wait(self, after: int, timeout: float) -> bool:
         with self._cond:

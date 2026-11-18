@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -61,6 +62,7 @@ _HUBS: list[Hub] = []
 
 
 def _mkhub(*a, **kw) -> Hub:
+    kw.setdefault("min_free_mb", 0)     # výsledok testu nesmie závisieť od voľného miesta stroja
     hub = Hub(*a, **kw)
     _HUBS.append(hub)                   # run() ich zavrie a zmaže dočasné histórie
     return hub
@@ -235,7 +237,7 @@ def test_history() -> None:
     path = os.path.join(d, "BookA.sqlite")
     clock = _Clock()
     try:
-        tr = Tracker(History(path, clock=clock), clock, recent=3)
+        tr = Tracker(History(path, clock=clock, min_free_mb=0), clock, recent=3)
         for i in range(8):
             tr.source_event("BookA", "s", "src_error", f"e{i}")
         q = lambda rows: [json.loads(r)["q"] for r in rows]                      # noqa: E731
@@ -250,7 +252,7 @@ def test_history() -> None:
         epoch = tr.epoch
         tr.history.close()
         # reštart inšpektora: rovnaká epocha, seq pokračuje, stará história je čitateľná
-        h = History(path, retain_days=1, clock=clock)
+        h = History(path, retain_days=1, clock=clock, min_free_mb=0)
         tr = Tracker(h, clock, recent=3)
         assert (tr.epoch, tr.seq, h.restored) == (epoch, 8, 8)
         clock.t += 2 * 86400
@@ -264,6 +266,113 @@ def test_history() -> None:
         h.close()
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def _ev(h: History, q: int, t: float = 1_000_000.0) -> str:
+    j = json.dumps({"q": q, "t": t, "k": "price_up", "b": "BookA", "s": "live", "f": f"fx{q % 7}",
+                    "e": f"Zápas {q % 7} Domáci – Hostia", "m": "1x2", "mn": "Výsledok zápasu", "o": 2.0, "n": 2.1},
+                   ensure_ascii=False, separators=(",", ":"))
+    h.add((q, t, "price_up", "live", f"fx{q % 7}", "soccer", 1, j))
+    return j
+
+
+def test_history_storage() -> None:
+    """Kompresia so slovníkom a čítanie starého formátu; rezerva disku a diery; chyba zápisu nič nestratí."""
+    from . import history as hmod
+    d = tempfile.mkdtemp(prefix="inspector-test-")
+    path = os.path.join(d, "BookA.sqlite")
+    every = hmod.DICT_EVERY
+    try:
+        # súbor zo staršej verzie: JSON ako text, bez stĺpca z
+        con = sqlite3.connect(path)
+        con.executescript("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
+                          "INSERT INTO meta VALUES ('epoch', 'oldepoch');"
+                          "CREATE TABLE entries (q INTEGER PRIMARY KEY, t REAL NOT NULL, k TEXT NOT NULL, s TEXT, "
+                          "f TEXT, sp TEXT, l INTEGER, j TEXT NOT NULL);")
+        old = '{"q":1,"t":1000000.0,"k":"src_snapshot","b":"BookA","s":"live"}'
+        con.execute("INSERT INTO entries VALUES (1, 1000000.0, 'src_snapshot', 'live', NULL, NULL, NULL, ?)", (old,))
+        con.commit()
+        con.close()
+        hmod.DICT_EVERY = 300                       # viac slovníkov na malej vzorke
+        h = History(path, min_free_mb=0)
+        assert (h.epoch, h.last_q) == ("oldepoch", 1)
+        want = {1: old}
+        for q in range(2, 1202):
+            want[q] = _ev(h, q)
+            if q % 200 == 0:
+                h.flush()
+        h.flush()
+        assert h.since(0, 5000) == sorted(want.items())
+        assert [q for q, _ in h.page(None, 3, fixture="fx3")] == [1200, 1193, 1186]
+        s = h.stats()
+        assert s["json_ratio"] > 1.5 and s["rows"] == 1201, s
+        assert h._w.execute("SELECT count(*) FROM dicts").fetchone()[0] >= 3
+        h.close()
+        # reštart: slovníky z disku; retencia veľkosťou zmaže aj nepoužívané slovníky, zvyšok ostane čitateľný
+        h = History(path, retain_days=0, retain_mb=0.2, min_free_mb=0)
+        assert h.since(0, 5000) == sorted(want.items())
+        h.prune()
+        rest = h.since(0, 5000)
+        assert rest and rest == [(q, want[q]) for q, _ in rest] and rest[-1][0] == 1201 and rest[0][0] > 1, len(rest)
+        live = {r[0] for r in h._w.execute("SELECT DISTINCT z FROM entries")}
+        assert {r[0] for r in h._w.execute("SELECT id FROM dicts")} == live
+        h.close()
+
+        # rezerva disku: zápis stojí, nič sa nemaže, fronta má strop, chýbajúci úsek je diera (nie tichá súvislosť)
+        free = [10 ** 12]
+        h = History(os.path.join(d, "Disk.sqlite"), min_free_mb=1000, pending_max=5, disk_free=lambda: free[0])
+        tr = Tracker(h, _Clock(), recent=2)
+        for q in range(1, 4):
+            _ev(h, q)
+        assert h.flush() == 3
+        free[0] = 500 * 1024 * 1024
+        assert h.flush() == 0 and h.paused == "disk"
+        for q in range(4, 13):
+            _ev(h, q)
+        assert h.room(timeout=0) and h.stats()["pending"] == 5 and h.dropped == 4    # 4..8 vo fronte, 9..12 diera
+        assert h._w.execute("SELECT count(*) FROM entries").fetchone()[0] == 3      # pozastavenie nič nemaže
+        free[0] = 10 ** 12
+        assert h.flush() == 5 and h.paused is None
+        for q in range(13, 15):
+            _ev(h, q)
+        h.flush()
+        tr._seq = 14
+        rows, lost, upto = tr.since(0)
+        assert not lost and upto == 8 and len(rows) == 8
+        rows, lost, upto = tr.since(8)
+        assert lost and upto == 14 and [json.loads(r)["q"] for r in rows] == [13, 14]
+        st = h.stats()
+        assert (st["holes"], st["missing"], st["rows"]) == (1, 4, 10), st
+        h.close()
+        h = History(os.path.join(d, "Disk.sqlite"), min_free_mb=0)
+        assert h.last_q == 14 and h.stats()["holes"] == 1                 # diera a seq prežijú reštart
+        h.close()
+
+        # chyba SQLite uprostred zápisu: transakcia sa vráti, záznamy ostanú vo fronte a ďalší zápis prejde
+        h = History(os.path.join(d, "Err.sqlite"), min_free_mb=0)
+        real = h._w
+
+        class Failing:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def executemany(self, sql, rows):
+                raise sqlite3.OperationalError("database or disk is full")
+        h._w = Failing()
+        for q in range(1, 6):
+            _ev(h, q)
+        try:
+            h.flush()
+            raise AssertionError("chyba zápisu sa stratila")
+        except sqlite3.OperationalError:
+            pass
+        h._w = real
+        assert not real.in_transaction and h.flush() == 5 and [q for q, _ in h.since(0, 10)] == [1, 2, 3, 4, 5]
+        h.close()
+    finally:
+        hmod.DICT_EVERY = every
+        shutil.rmtree(d, ignore_errors=True)
+
 
 
 def _churn(dev: DevSource, clock: _Clock, heavy: int, light_every: int, rounds: int, hub: Hub, ep: Endpoint) -> None:
@@ -476,6 +585,7 @@ def run() -> None:
         test_changes_and_lifecycle()
         test_restart_and_gap()
         test_history()
+        test_history_storage()
         test_lane_isolation()
         test_persistent_restart()
         test_arbitrage()

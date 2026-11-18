@@ -86,7 +86,7 @@ Ak kurzy zbiera iný proces alebo stroj (napr. dashboard Fortuny v Chrome na por
 Kontrola zbieraných kurzov v prehliadači: záložky zapnutých stávkoviek, kanál zmien v reálnom čase, detail
 zápasu (pohyby, vek, pozastavené/odstránené/nové trhy, dôvody vyradenia z arbitráže) a ručné hľadanie arbitráží.
 Nič nezbiera – číta exporty `/odds/v1`. História zmien každej stávkovky sa ukladá zvlášť do `inspector_history/`
-(SQLite, predvolene 30 dní / 2 GB na stávkovku). Návod: [docs/odds-inspector.md](docs/odds-inspector.md).
+(SQLite, predvolene 30 dní alebo 10 GB na stávkovku – čo nastane skôr). Návod: [docs/odds-inspector.md](docs/odds-inspector.md).
 
 ```bash
 INGEST_SERVE=1 python -m surebet.main          # zber + export na 127.0.0.1:8770

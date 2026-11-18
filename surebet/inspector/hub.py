@@ -32,7 +32,7 @@ from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import SNAPSHOT, ContractError, Fixture, Health, Market, _market_in, _pick, from_json
 from ..ingestion.store import OddsStore
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER
-from .history import RETAIN_DAYS, RETAIN_MB, History
+from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB, History
 from .tracker import Track, Tracker
 
 log = logging.getLogger("surebet.inspector")
@@ -128,13 +128,14 @@ def rss_mb() -> float:
 class Hub:
     def __init__(self, endpoints: list[Endpoint], enabled: dict[str, BookmakerInfo], clock=time.time,
                  poll_sec: float = POLL_SEC, http=None, timeout: float = 5.0, history_dir: str | None = None,
-                 retain_days: float = RETAIN_DAYS, retain_mb: float = RETAIN_MB, fast_sec: float = FAST_SEC):
+                 retain_days: float = RETAIN_DAYS, retain_mb: float = RETAIN_MB, fast_sec: float = FAST_SEC,
+                 min_free_mb: float = MIN_FREE_MB):
         self.endpoints, self.enabled, self._clock = endpoints, enabled, clock
         self.poll_sec, self.fast_sec, self.timeout = poll_sec, fast_sec, timeout
         self._tmp = history_dir is None                 # testy: dočasná história, zmaže ju close()
         self.history_dir = tempfile.mkdtemp(prefix="inspector-history-") if self._tmp else history_dir
         os.makedirs(self.history_dir, exist_ok=True)
-        self.retain_days, self.retain_mb = retain_days, retain_mb
+        self.retain_days, self.retain_mb, self.min_free_mb = retain_days, retain_mb, min_free_mb
         self._lanes: dict[str, Lane] = {}
         self._owner: dict[tuple[str, str], Endpoint] = {}
         self._lock = threading.Lock()
@@ -152,7 +153,7 @@ class Hub:
             ln = self._lanes.get(bookmaker)
             if ln is None and create:
                 hist = History(os.path.join(self.history_dir, _filename(bookmaker)), self.retain_days,
-                               self.retain_mb, self._clock)
+                               self.retain_mb, self._clock, min_free_mb=self.min_free_mb)
                 ln = self._lanes[bookmaker] = Lane(bookmaker, OddsStore(self._clock), Tracker(hist, self._clock),
                                                    hist)
                 if self._started:

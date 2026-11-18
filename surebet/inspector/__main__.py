@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import shutil
 import signal
 
 from .. import config
 from .arb import ArbSearch
-from .history import RETAIN_DAYS, RETAIN_MB
+from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB
 from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
 from .server import make_server
 
@@ -33,9 +34,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--history-dir", default="inspector_history",
                     help="adresár histórie zmien (jeden SQLite súbor na stávkovku); predvolene ./inspector_history")
     ap.add_argument("--retain-days", type=float, default=RETAIN_DAYS,
-                    help=f"história staršia ako toľko dní sa maže (predvolene {RETAIN_DAYS:g})")
+                    help=f"história staršia ako toľko dní sa maže (predvolene {RETAIN_DAYS:g}; 0 = bez časového limitu)")
     ap.add_argument("--retain-mb", type=float, default=RETAIN_MB,
-                    help=f"strop veľkosti histórie jednej stávkovky v MB; maže sa najstaršie (predvolene {RETAIN_MB:g})")
+                    help=f"strop histórie jednej stávkovky v MB; platí, čo nastane skôr – dni alebo MB "
+                         f"(predvolene {RETAIN_MB:g}; 0 = bez limitu veľkosti)")
+    ap.add_argument("--min-free-mb", type=float, default=MIN_FREE_MB,
+                    help=f"pod toľko MB voľného miesta na disku sa história nezapisuje, nič sa nemaže "
+                         f"(predvolene {MIN_FREE_MB:g}; 0 = vypnuté)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if a.only_export:
@@ -43,14 +48,22 @@ def main(argv: list[str] | None = None) -> int:
         enabled = {}
     else:
         endpoints, enabled = endpoints_from_config(a.export), enabled_from_config()
-    hub = Hub(endpoints, enabled, history_dir=a.history_dir, retain_days=a.retain_days, retain_mb=a.retain_mb)
+    hub = Hub(endpoints, enabled, history_dir=a.history_dir, retain_days=a.retain_days, retain_mb=a.retain_mb,
+              min_free_mb=a.min_free_mb)
     arb = ArbSearch(hub)
     server = make_server(hub, arb, a.host, a.port)
     hub.start()
     signal.signal(signal.SIGTERM, _interrupt)       # aj `kill` dopíše históriu (finally nižšie)
-    logging.getLogger("surebet.inspector").info(
-        "Inšpektor kurzov: http://%s:%d  (zapnuté: %s; exporty: %s; história: %s)", a.host, server.server_address[1],
-        ", ".join(enabled) or "žiadne", ", ".join(e.url for e in endpoints) or "žiadne", a.history_dir)
+    log = logging.getLogger("surebet.inspector")
+    log.info("Inšpektor kurzov: http://%s:%d  (zapnuté: %s; exporty: %s; história: %s)", a.host, server.server_address[1],
+             ", ".join(enabled) or "žiadne", ", ".join(e.url for e in endpoints) or "žiadne", a.history_dir)
+    free = shutil.disk_usage(a.history_dir).free / 1024 ** 2
+    log.info("História na stávkovku: %s alebo %s – platí, čo nastane skôr; rezerva disku %.0f MB, voľných %.0f MB",
+             f"{a.retain_days:g} dní" if a.retain_days else "bez časového limitu",
+             f"{a.retain_mb:g} MB" if a.retain_mb else "bez limitu veľkosti", a.min_free_mb, free)
+    if a.retain_mb and free - a.min_free_mb < a.retain_mb:
+        log.warning("Voľné miesto nad rezervou (%.0f MB) je menšie ako limit jednej stávkovky (%g MB): história sa "
+                    "môže zastaviť na rezerve skôr, než ju obmedzí --retain-mb", free - a.min_free_mb, a.retain_mb)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

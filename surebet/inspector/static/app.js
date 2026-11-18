@@ -1079,11 +1079,19 @@ function renderDiag() {
     <p><b>Význam známy, scanner neporovnáva</b></p>${counter(r.unsupported)}
     ${Object.keys(r.unmapped_sports || {}).length ? `<p><b>Nemapované športy</b></p>${counter(r.unmapped_sports)}` : ""}</div>`;
   const r = d.resources, h = r && r.history;
+  // retencia: platí limit, ktorý nastane skôr; odhad podľa limitu MB len pri meranej rýchlosti
+  const days = h && h.retain_days > 0 ? h.retain_days : null, mbDays = h && h.retain_mb > 0 ? h.mb_limit_days : null;
+  const eff = h && (days === null && mbDays === null ? (h.retain_mb > 0 ? "do zaplnenia limitu MB (rýchlosť zatiaľ nemeraná)" : "bez limitu")
+    : mbDays !== null && (days === null || mbDays < days) ? `≈ ${mbDays} dní (limit ${h.retain_mb} MB pri ${h.rate_per_sec} zmien/s – skôr ako ${days ?? "∞"} dní)`
+    : `${days} dní${h.retain_mb > 0 ? ` (limit ${h.retain_mb} MB vystačí${mbDays !== null ? ` ≈ ${mbDays} dní` : ""})` : ""}`);
   const res = r ? `<div class="card"><h3>Prúd a história tejto stávkovky <span class="dim mono" style="font-weight:400;font-size:11px">${esc(h.path)}</span></h3>
     <div class="dgrid">${stat("Dávky", r.batches)}${stat("Zápasy v dávkach", r.fixtures_in)}${stat("Prijaté MB", (r.bytes_in / 1048576).toFixed(1))}${stat("Spracovanie dávky", r.ingest_ms_avg === null ? "–" : `${r.ingest_ms_avg} ms`)}
       ${stat("Spätný tlak", `${r.backpressure_sec} s`, r.backpressure_sec ? "warn" : "")}${stat("Sledované zápasy", r.tracked_fixtures)}${stat("Záznamy v histórii", h.rows)}${stat("Disk MB", (h.bytes / 1048576).toFixed(1))}
-      ${stat("Čaká na zápis", h.pending, h.pending > 10000 ? "warn" : "")}${stat("Zápis dávky", h.flush_ms === null ? "–" : `${h.flush_ms} ms`)}${stat("Zmazané retenciou", h.deleted)}${stat("RAM procesu (špička)", `${r.process_rss_peak_mb} MB`)}</div>
-    <p class="note">Záznamy #${h.first_q ?? "–"} – #${h.last_q ?? "–"}${h.first_t ? ` od ${fmtFull(h.first_t)}` : ""} · retencia ${h.retain_days} dní / ${h.retain_mb} MB${h.restored_q ? ` · do #${h.restored_q} z predošlého behu inšpektora` : ""}</p></div>` : "";
+      ${stat("Čaká na zápis", h.pending, h.pending > 10000 ? "warn" : "")}${stat("Zápis dávky", h.flush_ms === null ? "–" : `${h.flush_ms} ms`)}${stat("Zmazané retenciou", h.deleted)}${stat("Z toho limitom MB", h.deleted_by_mb, h.deleted_by_mb ? "warn" : "")}
+      ${stat("B na záznam", h.bytes_per_row ?? "–")}${stat("Kompresia JSON", h.json_ratio ? `${h.json_ratio}×` : "–")}${stat("Voľný disk MB", h.disk_free_mb ?? "–", h.paused ? "bad" : "")}${stat("Chýbajúce záznamy", h.missing, h.missing ? "bad" : "")}${stat("RAM procesu (špička)", `${r.process_rss_peak_mb} MB`)}</div>
+    ${h.paused ? `<div class="banner bad">${I.warn}<div>Zápis histórie je pozastavený: na disku je menej ako ${h.min_free_mb} MB voľných. Nič sa nemaže; zmeny nad ${h.dropped} sa nezapísali a v histórii sú označené ako medzera.</div></div>` : ""}
+    ${h.errors ? `<p class="note">Chyby zápisu: ${h.errors}${h.last_error ? ` – ${esc(h.last_error)}` : ""}</p>` : ""}
+    <p class="note">Záznamy #${h.first_q ?? "–"} – #${h.last_q ?? "–"}${h.first_t ? ` od ${fmtFull(h.first_t)}` : ""} · retencia ${eff}${h.mb_cut_age_h !== null && h.mb_cut_age_h !== undefined ? ` · limit MB už mazal, história siaha ${h.mb_cut_age_h} h dozadu` : ""}${h.restored_q ? ` · do #${h.restored_q} z predošlého behu inšpektora` : ""}</p></div>` : "";
   el.innerHTML = `<div class="banner info">${I.warn}<div>Diagnostika opisuje, čo inšpektor <b>prijal a ako to klasifikoval</b>. Nie je to nezávislý dôkaz správnosti kurzov –
       cenu over porovnaním so stránkou stávkovky (tlačidlo v detaile zápasu) alebo s nezávislým záznamom.</div></div>
     ${src || '<div class="feed-foot">Store zatiaľ nepozná žiadny zdroj tejto stávkovky.</div>'}${res}
