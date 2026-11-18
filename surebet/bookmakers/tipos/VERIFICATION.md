@@ -46,6 +46,8 @@ Dátum: 17. 11. 2026 · Adaptér: `surebet/bookmakers/tipos/` · Kontrakt: `sure
 | `python -m surebet.ingestion explain tipos 2968621 --url http://127.0.0.1:18770` | 3.11 | 109 trhov, napr. `19 Zápas → h2h_regtime 1.48/5.27/5.71`, 0 |
 | sledovanie bežiaceho zberača (starý kód) cez `/odds/v1` + `ingest_status.json`, každých 15 s, 16:59:33–17:24:19 | 3.11 | 100 snímok, 1 spojenie: neúplné natrvalo len zápasy bez trhu, ktoré server odmieta a web hlási „Udalosť už nie je aktívna“ (3033578 21 min 45 s, 3026294 13 min a opakovane); nové zápasy neúplné ≤ 1 snímku; 17:03–17:08:40 výpadok Tipos (všetky odbery `null`, session bez tokenu) a samovoľná obnova |
 | nový kód iba LIVE (PRE-MATCH vypnutý), 17:12:37–17:16:38 | 3.11 | 16 snímok: `complete=True` 15×, 1× prechodne 1 nový zápas; `no_offer` 2 → 1, zoznam aj na 15 s |
+| `check_inspector.py tipos --root <feat/tipos-ingestion> --inspector <feat/odds-inspector-history @ 5077ff8>` (skill `feat/bookmaker-skill-inspector @ b1595c2`), 18. 11. 2026 | 3.11.15, offline | `OK: tipos passes the Odds Inspector compatibility check (contract + inspector E2E, …)`, 0 |
+| `check_integration.py tipos --root … --inspector …` (rovnaký skill), 18. 11. 2026 | 3.11.15 | pred doplnením sekcie `MIGRATION PENDING`, 2 (evidence 13 riadkov, stale 0, inspector OK); po doplnení `OK: surebet/bookmakers/tipos passes the integration gate …`, 0 |
 
 ## Pokrytie
 
@@ -68,6 +70,39 @@ Dátum: 17. 11. 2026 · Adaptér: `surebet/bookmakers/tipos/` · Kontrakt: `sure
   iná čiara, pozastavený kurz, LIVE vs. PRE-MATCH, starý kurz, polčas – `test_valid_arbitrage_and_false_positives`.
 - Zhoda so starším zdrojom: 68 zápasov / 846 kľúčov zhodných s `surebet/providers/tipos.py`
   (`test_equivalence_with_legacy_source`).
+
+## Kompatibilita s inšpektorom kurzov
+
+Príkaz (18. 11. 2026, Python 3.11.15, offline, bez prevádzky k Tipos): `python .omp/skills/bookmaker-integration/scripts/check_inspector.py tipos --root <feat/tipos-ingestion> --inspector <feat/odds-inspector-history @ 5077ff8>` zo skillu `feat/bookmaker-skill-inspector @ b1595c2`. Výsledok: návrat 0. Poznámky skriptu:
+
+```
+note: identity Tipos family=Tipos
+note: prematch: 155 fixtures, 10730 markets (9396 unclassified) lossless over /odds/v1
+note: live: 66 fixtures, 421 markets (283 unclassified) lossless over /odds/v1
+note: contract: no-op delta empty, duplicate/out-of-order ignored, gap -> unusable -> snapshot, restart -> snapshot, suspended/unusable excluded from arbitrage
+note: burst: 40 rounds x 213 fixtures settled in 1.6 s
+note: inspector E2E: tab/family/sources/tree/event (552 markets, 492 unclassified) ok; price move, suspend, reopen, redefine, stale, removal, unusable, burst, outage, collector restart, inspector restart with history, 0 outbound connections
+```
+
+Časy záznamov skript posunul na „teraz“ a ceny menil deterministicky: dokazuje kompatibilitu kontraktu a inšpektora, nie správnosť ani aktuálnosť kurzov Tipos. Skutočný zber Tipos v tomto inšpektore (`feat/odds-inspector-history`) zatiaľ spustený nebol; živé behy 17. 11. sú v tabuľke vyššie.
+
+| # | Požiadavka | Stav a dôkaz |
+|---|---|---|
+| 1 | Karta sa objaví sama; `INFO.bookmaker` jedinečný, `INFO.family` = spoločnosť | overené: E2E tab + family (`Tipos`/`Tipos`) |
+| 2 | PREMATCH a LIVE ako samostatné zdroje; nepodporovaný/blokovaný režim hlásený | overené: oba zdroje v E2E; `blocked`/`stale`/vypnutý LIVE cez `Health` (`test_unusable_states`) |
+| 3 | Športy, súťaže, zápasy, trhy, výbery, ceny, natívne ID, `extra`, `url` iba zo zdroja | overené: kontrakt bezstratovo (počty vyššie) + E2E strom/detail; športy z katalógu (`test_sports_come_from_catalogue`) |
+| 4 | Pokrytie deklarované/čakajúce/úplné a `Health` po zdrojoch | overené: `test_coverage_reports_declared_pending_and_gaps` |
+| 5 | Snímka → delty → epocha/seq → resync | overené: kontrakt + E2E výpadok/reštart; `test_snapshot_delta_removal_resync`, `test_update_stream_replay` |
+| 6 | Pohyb ceny s predchádzajúcou/aktuálnou hodnotou a časom; bez umelej zmeny | overené offline: no-op delta prázdna, duplicitný push (`test_update_stream_replay`) + E2E price move |
+| 7 | Pozastavenie, znovuotvorenie, redefinícia, odstránenie, staroba ako samostatné stavy | overené E2E; natívne pozastavenie a ukončený zápas v `test_update_stream_replay`, odmietnutý zápas bez ponuky (`test_hub_refused_event_without_offer`) |
+| 8 | Stav hlásený zdrojom oddelený od odvodenej čerstvosti | overené: E2E stale vs. suspended/unusable |
+| 9 | Nezávislé stávkovky a technické zdroje jednej rodiny oddelené | overené: E2E kontrolná stávkovka v tom istom exporte; rodina `Tipos` |
+| 10 | Každý zozbieraný typ trhu zachovaný, neklasifikované s `note` | overené: kontrakt bezstratovo vrátane 9 679 neklasifikovaných + `test_recorded_is_valid_and_keeps_everything` |
+| 11 | Trhy bez overeného vyhodnotenia nejdú do arbitráže | overené: kontrola mostu + E2E `key=null`; `test_valid_arbitrage_and_false_positives` |
+| 12 | Samostatné pruhy a trvalá história | overené: E2E reštart inšpektora s históriou + pruh kontrolnej stávkovky |
+| 13 | Inšpektor nespôsobí žiadnu požiadavku na stávkovku | overené: E2E 0 odchádzajúcich spojení; `refresh` adaptéra volá iba scanner (`_verify_ingest`), `surebet/inspector` nie |
+| 14 | Veľký objem, prerušenia, reconnect bez stratených/vymyslených zmien | overené offline: burst 40 × 213 zápasov za 1,6 s + E2E burst/outage, `test_hub_refused_timeout_stale_and_reconnect`; dlhodobý beh neoverený |
+| 15 | Táto tabuľka a výstup skriptu sú vo VERIFICATION.md | overené po doplnení: `check_integration.py tipos --inspector …` |
 
 ## Neoverené predpoklady
 
