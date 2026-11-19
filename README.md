@@ -45,7 +45,7 @@ S reálnymi dátami:
 | `surebet/arbitrage.py` | Výpočet arbitráže a vkladov (2- aj 3-cestné trhy, over/under) |
 | `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
 | `surebet/ingestion/` | Spoločný zber cez adaptéry: kontrakt kurzov, kontrola strát, most do arbitráže, pokrytie |
-| `surebet/bookmakers/fortuna/` | iFortuna.sk ako adaptér (`BOOKMAKERS=fortuna`): všetky športy a trhy, PREMATCH aj LIVE |
+| `surebet/bookmakers/fortuna/` | Natívny adaptér iFortuna.sk (`BOOKMAKERS=fortuna`): PREMATCH vrátane outrightov a dostihov, voliteľný LIVE |
 | `surebet/providers/fortuna.py` | iFortuna.sk – pôvodný scraper hlavných trhov (`PROVIDERS=fortuna`, bez `BOOKMAKERS`) |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |
 | `surebet/tipsport_feed/` | Tipsport.sk – LIVE parser, pasívne predzápasové REST snímky, dynamický katalóg, Chrome rozšírenie a receiver |

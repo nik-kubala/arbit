@@ -276,33 +276,102 @@ Inspector rc 0. Toto meranie ešte neobsahovalo opravu obnovy pozitívneho MATCH
 Lokálne dôkazy: `assets/fortuna-operational/20261119-postfix/operational.jsonl` a
 `assets/fortuna-operational/20261119-postfix/inspector_history/FortunaSK.sqlite`.
 
-## Protokol pre dlhé meranie
+## Prerušený dlhý beh (19. 11. 2026)
 
-Zatiaľ nespustený; povolené krátke behy sa skončili.
+Na žiadosť používateľa zastavený po 30 min 4 s; nahrádza ho samostatný hodinový test.
+Prerušený úsek nie je výsledok 24-hodinovej skúšky. Záznam má 9 824 dokončených GET
+(6 340 PREMATCH a 3 484 LIVE; 9 812 × 200, 12 × 404) a jeden úspešný HTTP 101.
+Do zastavenia bez zaznamenaného odmietnutia, challenge alebo timeoutu; plánovaný reconnect
+neprebehol. Po zastavení oba lokálne porty prestali počúvať.
 
-- Jeden izolovaný natívny collector a čistá história najnovšieho Inspectora, bez druhého
-  collectora, PulseScore a Telegramu. Rovnaké stropy: 4 PREMATCH a 2 LIVE GET/s a 2 rozpracované
-  GET na pruh, vrátane nezávislých kontrol a SockJS `/info`. Pri 24 h je matematický strop
-  518 400 GET, nie schválený rozpočet ani odporúčaná prevádzková záťaž. Dĺžka a maximálny súčet
-  vyžadujú samostatný súhlas.
-- Každý interval účtovať podľa skutočného času a ID: prvý detail, medzery medzi úspešnými
-  úplnými detailmi po pásmach, starnutie, oneskorenia a expirácie. Každé úplné kolo vyhodnotiť na
-  množine udalostí, ktoré po celý interval zostali prístupné; prírastky, prechody a odstránenia
-  vykázať oddelene. Vyžadovať najmenej dve úplné obnovy, nie len dva prechody katalógu.
-- Časovo označená nezávislá enumerácia a kontrolné detaily v rôznych častiach dňa. Porovnať
-  natívne ID, trhy a výbery, ponúkané ceny, statusy a čas pred/po v Inspectore; chýbajúce aktívne
-  udalosti preveriť detailom. Prázdny alebo oneskorený detail nezamieňať za chybu mapovania.
-- Jeden aktívny WS. Overiť špičkový počet skutočne potrebných odberov, oneskorenie po ich odoslaní,
-  pretečenie a pokrytie REST snímkami. Jeden riadený reset iba v odsúhlasenom okne: stiahnutie
-  cien, nová session, nové snímky a návrat do Inspectora. Nevytvárať umelé odbery do čísla 500.
-- Pri odmietnutí, challenge, časovom limite požiadavky, 5xx, neplánovanom rozpade spojenia alebo
-  porušení rozpočtu zásah zastaviť; bez samovoľného opakovania behu. Po skončení skontrolovať
-  diery a retenciu histórie Inspectora, pamäť, rast dát a či boli dosiahnuté schválené trvanie
-  aj ciele. Predčasné STOP nie je úspešný test stability.
-- Bounded harness `assets/fortuna-operational/operational-short.py --authorized-soak-once`
-  je lokálny, ignorovaný audit. `--self-check` bez siete overil denný časový limit, celkový
-  rozpočet, rozostupy, súbežnosť a STOP. Plán: referencie po nábehu a po ~6, 12, 18 a 23 h,
-  per-ID čas aplikovaného detailu každých 60 s, riadený reset po 6 h, rezerva disku 8 GiB.
+Posledná vzorka (t+1 752,4 s): Inspector použiteľný v oboch režimoch, 0 expirovaných.
+PREMATCH 2 486 detailov z 2 486 vtedy oprávnených udalostí, ale `discovery_complete=false`
+pre rozpor počtov turnaja `ufo:tour:0w-00i`. LIVE 111 udalostí, 118 trhových odberov
+(vzorkovaná špička 128), bez lokálneho pretečenia.
+
+Nezávislé katalógové čítanie: PREMATCH v exporte 2 487/2 498 (34/34 športov a 468/468
+súťaží, 85/85 outrightov a 75/75 dostihov); 10 z 11 chýbajúcich ID malo neskôr prázdny
+detail HTTP 200, `ufo:mtch:1xv-21q` neskôr jeden trh / štyri výbery. LIVE objavených
+120/120 ID, v exporte 112/120 (14/15 športov a 66/71 súťaží). Všetkých osem chýbajúcich
+LIVE ID malo neskôr prázdny detail HTTP 200. Vzorka 20 PREMATCH detailov (473 trhov /
+1 374 výberov) a 8 LIVE (243 / 623) nemala chýbajúce referenčné ID trhu ani výberu. Ceny
+a stavy sa pri rôznych časoch čítania zhodovali v 1 365/1 374 PREMATCH a 583/584
+porovnateľných LIVE výberoch; 36 trhov bolo iba v LIVE Inspectore.
+
+Lokálne dôkazy: `assets/fortuna-operational/20261119-soak/operational.jsonl` a
+`assets/fortuna-operational/20261119-soak/inspector_history/FortunaSK.sqlite`.
+
+## Autorizovaný hodinový test (19. 11. 2026)
+
+Natívny collector vrátane `b342fa2` a neupravený Odds Inspector `5077ff8`. Rozpočet najviac
+21 600 GET, 4 PREMATCH + 2 LIVE req/s, najviac dve súbežné GET na režim a jeden aktívny WS.
+Koniec podľa plánu po 3 597,4 s: 16 844 GET (10 979 PREMATCH, 5 865 LIVE; 16 803 × 200,
+41 × 404, všetky 404 v katalógu), dva HTTP 101, jeden zámerný cut, bez odmietnutia, challenge
+alebo timeoutu. Collector aj Inspector rc 0, po skončení bez lokálnych poslucháčov.
+
+| Nezávislá kontrola | PREMATCH | LIVE pred cut | LIVE po cut |
+|---|---:|---:|---:|
+| Katalógové GET; referenčné ID daného režimu | 588; 2 494 | 87; 101 | 82; 104 |
+| Spoločné ID v exporte | 2 477 | 91 | 90 |
+| Športy v spoločných ID / v referencii | 34/34 | 15/15 | 12/14 |
+| Súťaže v spoločných ID / v referencii | 469/471 | 59/64 | 51/58 |
+| Oproti referencii chýba / navyše | 17 / 4 | 10 / 3 | 14 / 1 |
+| Kontrolné detaily; trhy / výbery v referencii | 20; 442 / 1 304 | 8; 263 / 687 | 8; 189 / 485 |
+| Trhy iba v referencii / iba v Inspectore | 1 / 30 | 11 / 18 | 0 / 7 |
+| Výbery iba v referencii | 2 | 24 | 0 |
+| Zhodná porovnateľná cena a stav | 1 263/1 302 | 524/578 | 410/410 |
+
+- **PREMATCH objavovanie a export:** všetkých 85 outrightov a 75 dostihov z referencie v exporte.
+  Z 17 chýbajúcich zápasov malo 13 pri neskoršej kontrole prázdny detail HTTP 200. Zvyšné štyri:
+  `ufo:mtch:1xr-0i1` (5 trhov / 12 výberov) a `ufo:mtch:1xu-0p5` (35 / 96) už boli LIVE;
+  `ufo:mtch:1xv-19e` (3 / 8) a `ufo:mtch:1xu-1x5` (1 / 2) chýbali v poslednom natívnom zozname
+  svojho turnaja (HTTP 200). Collector ich spracoval po ďalšej obnove, pri konci boli v exporte.
+  Dve katalógové 404 vo vlastnom referenčnom prechode obmedzujú jeho menovateľ. Pozitívny
+  `ufo:tour:0c-022` po natívnej 404 pri t+691,2 s v ďalšom čítaní vrátil 200 pri t+799,2 s.
+- **LIVE objavovanie a export:** collector poznal všetkých 101/101 a 104/104 referenčných ID.
+  Pri neskoršej kontrole chýbajúcich ID bolo 8/10 a 12/14 detailov prázdnych (HTTP 200);
+  neprázdne `ufo:mtch:1xu-2zd` (1 / 2), `ufo:mtch:1xu-05e` (37 / 127),
+  `ufo:mtch:1xr-08v` (18 / 48) a `ufo:mtch:1xu-16f` (1 / 2) sa všetky neskôr objavili
+  v Inspectore. `1xu-2zd` a `1xr-08v` v čase následného čítania ešte čakali na použiteľnú
+  snímku; ďalšie dve už mali použiteľný obraz. Prázdne čítania nevysvetľujú stav o desiatky
+  sekúnd skôr ani pôvodných sedem udalostí z 120/127, ku ktorým chýbajú natívne ID.
+- **Hĺbka a ceny:** všetkých 11 chýbajúcich LIVE trhov (24 otvorených výberov) bolo na
+  `ufo:mtch:1xu-010`. Boli aj v natívnej REST odpovedi približne 0,2 s pred referenciou;
+  v trvalej histórii Inspectora má každé z týchto ID záznam 2,3–11,5 s po porovnaní.
+  PREMATCH `ufo:mkt:1xu-004-00h` s dvomi otvorenými výbermi sa v Inspectore objavil o 674,4 s
+  neskôr. Toto sú konkrétne odchýlky v čase, nie trvalé straty parsera ani dôkaz zhody celého
+  inventára. Nebola zistená chýbajúca voľba v spoločnom trhu v týchto vzorkách.
+- **LIVE kapacita a reconnect:** 30 katalógových prechodov, 3 491 úspešných snímok,
+  2 854 REST dorovnaní (1 411 odstránených trhov), špička 117 odoslaných trhových odberov,
+  0 lokálnych pretečení. Nejde o počet individuálne potvrdených odberov; v kratšom meraní bola
+  špička 148. Po cut pri t+1 453,3 s collector nepoužiteľný do 0,33 s, Inspector do 1,38 s,
+  nový HTTP 101 po 6,60 s, prvá čerstvá udalosť v Inspectore do 9,62 s; po ~123 s export 97
+  LIVE udalostí. História: 278 773 zvýšení a 261 568 znížení ceny, 69 954 zmien stavu výberu,
+  537 odstránení udalosti a 38 859 odstránení trhu vrátane následkov obnovy. Jeden
+  `src_unusable`, dva `src_usable`, žiadna diera histórie. Napríklad `ufo:opt:1xu-02d-067-00`
+  4,10 → 4,15 a `ufo:opt:1xu-02d-07u-01` `open` → `suspended`.
+- **PREMATCH nábeh a čerstvosť:** prvý úspešný detail pri t+146,6 s, prvá úplnosť podľa
+  collectora pri 818,8 s; vzorka pri 852,4 s mala 2 491/2 491 známych oprávnených udalostí
+  s detailom a úplný katalóg (pri 793,2 s ešte nie). Do tej vzorky 2 587 GET na detaily
+  a 737 GET na katalóg collectora. Len 2 491 detailov bez navigácie a opakovaní stojí pri
+  4 req/s najmenej ~623 s. Na konci dopyt 2,946 req/s pri strope 4, 0 po termíne a 0
+  udalostí s expirovaným potvrdením (vzorkované maximum 158 počas nábehu). Vek detailu
+  p50/p95/max 2 853,8 / 3 161,4 / 3 445,1 s; medián celej ponuky ovplyvňuje najmä pásmo
+  hodinovej obnovy. Toto nie je latencia zmeny ceny ani priame porovnanie s 20-minútovým vekom.
+- **Opakovaná obnova rovnakých ID:** od vzorky v 852,4 s po poslednú v 3 591,9 s bolo
+  súvisle oprávnených 2 446 z 2 491 udalostí (vzorka približne každú minútu, rovnaké natívne
+  ID a prijatie do zberu). 891 dostalo aspoň dve nové aplikované snímky, dve jednu, 1 553
+  žiadnu – všetkých 1 553 bolo po celý čas v 3 600 s pásme. V stabilných pásmach 120/300/900 s
+  malo aspoň dve nové snímky 9/9, 173/173 a 653/653 ID; mediány pozorovaných medzier
+  boli 120,9 / 301,4 / 902,1 s. Tým nie sú overené dva úplné cykly celej ponuky.
+- **Posledná vzorka Inspectora:** PREMATCH 2 510 udalostí / 35 športov / 471 súťaží /
+  196 418 trhov / 440 588 výberov (všetkých 2 510 vtedy známych oprávnených s detailom);
+  LIVE 73 / 12 / 46 / 1 452 / 4 119. Oba zdroje použiteľné, 0 expirovaných; nejde o nezávislé
+  simultánne porovnanie celého katalógu. Nad rámec meranej záťaže nie sú overené kapacita
+  500 odberov, denná špička, každá WS zmena ani 24-hodinová stabilita.
+
+Lokálne dôkazy: `assets/fortuna-operational/20261119-hour/operational.jsonl` a
+`assets/fortuna-operational/20261119-hour/inspector_history/FortunaSK.sqlite`.
 
 ## Spustené overenia
 
@@ -403,7 +472,7 @@ Skript posunul časy záznamov na „teraz“ a ceny menil deterministicky – d
 
 **Natívny zber, aktualizácie a export do Odds Inspector boli overené proti reálnej stránke.** Nie je to dôkaz 100 % ponuky ani odporúčanie automaticky stávkovať. Zostáva:
 
-1. Po osobitne povolenom kratšom meraní finálnej verzie (medzery medzi LIVE snímkami, chýbajúce a zmenené ID, opakované PREMATCH obnovenia po pásmach) pripraviť celodenný tieňový beh so samostatným povolením, bez druhého collectora a bez odosielania Telegram správ.
+1. Celodenná variabilita ponuky a záťaže zostáva neoverená. Prerušený 24-hodinový beh sa neopakuje bez nového povolenia.
 2. Samostatné overenie najväčších detailov a vyššieho počtu WS odberov, ak to bude potrebné. R9 potvrdila svoju vzorku do 8 req/s; predvolené tempo má 2× rezervu a nesmie sa svojvoľne zvýšiť.
 3. Tieňový beh scannera s prázdnymi `TELEGRAM_*`; porovnať `python -m surebet.ingestion status` s validačným dashboardom.
 4. Doklady vyhodnotenia (pravidlá stávkovky) pre trhy prenesené z produkčného providera; potom zmeniť ich `evidence` z „neoverené“.
