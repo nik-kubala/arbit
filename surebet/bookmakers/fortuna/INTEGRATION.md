@@ -24,6 +24,9 @@ Reťazec (natívny engine `surebet/fortuna/prematch.py`):
    - **prehľad** `GET /markets/api/v1_0/fixtures/markets/overview?fixtureIds=…` – hlavné trhy viacerých zápasov jednou požiadavkou (`FORTUNA_OVERVIEW_BATCH`). Popri detailoch beží len od dávky 5 (`OVERVIEW_SIDE_MIN_BATCH`, `prematch.py:66`).
 
 Koniec zoznamu sa spozná podľa úspešnej autoritatívnej odpovede: odstránenie zápasu/trhu je dovolené len po úspešnej odpovedi, zlyhaná požiadavka nikdy nemaže dáta ani neposúva časy, a stará odpoveď (menší `Result.started_at`) nikdy neprepíše novšiu množinu trhov (`prematch.py:22-27`). Nový/zrušený zápas je vidieť zmenou `fixturesCount`, 404 na `matches` alebo `removed` v `status()`.
+Ak nový nadriadený katalóg stále deklaruje kladný počet v turnaji s jedinou vetvou `MATCHES`,
+predchádzajúca 404 sa eviduje ako rozpor pokrytia a zoznam zápasov sa preverí znova bez čakania
+na celé `matches_ttl`. Kladný súčet zmiešanej vetvy nehovorí, že turnaj má aj zápasy.
 
 Plánovač (`run_cycle`) drží jednu frontu úloh nad poolom `FORTUNA_WORKERS` vlákien bez bariéry dávky, dedupňuje rozpracovaný šport/turnaj/zápas a poradie určuje normalizovaným meškaním `(now − snímka)/interval − 1`; intervaly sú podľa času do štartu (`PrematchConfig.tiers` = ≤1 h 120 s, ≤6 h 300 s, ≤24 h 900 s, inak 3600 s; `prematch.py:82`, `:226-235`).
 

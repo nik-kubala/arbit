@@ -176,6 +176,9 @@ príčina neznáma). `ufo:mtch:1xv-0n0` medzi čítaním referencie a porovnaní
 časom štartu, čo je doklad prechodu v čase, nie dôkaz LIVE zaradenia. Pre `ufo:mtch:1xu-2vo`
 collector po 404 na `/tournament/ufo:tour:0x-0ir/matches` pri 116,3 s zoznam do konca znovu
 nenačítal; referencia dostala HTTP 200 pri 782 s. Tento prípad má medzeru v obnove katalógu.
+Offline regresia `test_positive_tournament_rechecks_empty_matches_on_parent_refresh` reprodukuje
+rovnaký rozpor aj bez zmeny počtu turnaja. Oprava po ďalšej kladnej odpovedi nadradeného katalógu
+zopakuje `matches` pri zachovaní pôvodného HTTP stropu. Nejde o dôkaz, že 404 sama bola chybná.
 Všetkých osem rozdielnych PREMATCH trhov bolo na `ufo:mtch:1xq-0zy`. Deväť kontrolných detailov z
 non-MATCHES (6 outrightov, 3 dostihy) malo zhodné ID trhov a výberov. V spoločných trhoch oboch
 režimov nechýbalo ID výberu; pri trhoch iba v referencii chýbalo 8 PREMATCH a 10 LIVE výberov.

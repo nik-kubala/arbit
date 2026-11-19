@@ -875,6 +875,27 @@ def test_timeout_keeps_old_markets():
     _check_status(status)
 
 
+def test_positive_tournament_rechecks_empty_matches_on_parent_refresh():
+    matches = _matches_all()
+    expected = {f["id"] for f in matches[AHL]["fixtures"]}
+    original = matches[AHL]
+    matches[AHL] = 404
+    fake = FakeFortuna(sports=_sports_only_hockey(len(expected)), tournaments={HOCKEY: _tournaments({AHL})},
+                       matches=matches, overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    eng.run_cycle(clock.t + 10_000)
+    assert not eng.views()
+    assert not eng.status()["coverage"]["discovery_complete"]
+    fake.matches[AHL] = original
+    clock.tick(61)
+    eng.run_cycle(clock.t + 10_000)
+    assert not eng.views()
+    clock.tick(140)
+    eng.run_cycle(clock.t + 10_000)
+    assert {v.fixture.id for v in eng.views()} == expected, "pozitívny turnaj zostal prázdny po obnove rodiča"
+
+
 def test_matches_refetch_on_count_change():
     """Zmena fixturesCount v zozname turnajov vynúti matches aj pred TTL; delta bez OUTRIGHTS = incomplete."""
     fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
@@ -1301,6 +1322,7 @@ def run():
              test_out_of_order_guard, test_overview_drops_vanished_overview_markets,
              test_removal_only_after_successful_relist,
              test_timeout_keeps_old_markets, test_matches_refetch_on_count_change,
+             test_positive_tournament_rechecks_empty_matches_on_parent_refresh,
              test_config_filters, test_tiers_priority_and_no_starvation,
              test_structure_refresh_does_not_starve_markets, test_ttl_refresh_waits_behind_due_markets_until_defer,
              test_deadline_and_resume, test_pause_429_and_403,

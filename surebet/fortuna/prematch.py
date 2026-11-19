@@ -561,7 +561,7 @@ class PrematchEngine:
                     if not self._non_match_complete(ts, observed, declared, conflict):
                         reasons.append(f"turnaj {ts.tournament.name} ({tid}): neúplné vetvy ponuky "
                                        f"(deklarované {declared}, prijaté {observed}, rozpor počtov {conflict})")
-                elif fresh and not ts.branches["matches"].not_found:
+                elif fresh:
                     ls = ts.branches["matches"]
                     received = len(ls.known_ids)
                     declared = ls.declared if ls.declared is not None else ts.tournament.fixtures_count
@@ -1330,6 +1330,12 @@ class PrematchEngine:
             branches = (kind for kind in TOURNAMENT_BRANCHES
                         if kind.upper() in tournament.features and tournament.fixtures_count != 0)
             ts.branches = {kind: ts.branches.get(kind) or _Listing() for kind in branches}
+            matches = ts.branches.get("matches")
+            if (matches is not None and matches.not_found and len(ts.branches) == 1
+                    and (tournament.fixtures_count or 0) > 0
+                    and matches.ok_at is not None and matches.ok_at < finished_at):
+                # Pozitívny nadradený katalóg potvrdzuje rozpor aj bez zmeny počtu.
+                matches.next_due = min(matches.next_due, finished_at)
             ts.filtered = bool(self._filtered_tournaments) and tournament.id not in self._filtered_tournaments
             sport.tournament_ids.add(tournament.id)
         sport.ok_at = finished_at
