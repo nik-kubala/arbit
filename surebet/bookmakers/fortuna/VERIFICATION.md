@@ -152,7 +152,7 @@ Natívny PREMATCH aj LIVE runner, `/odds/v1`, samostatný Odds Inspector `5077ff
 Koniec po 1 193,5 s: 6 797 z povolených 7 200 GET vrátane kontrol (4 616 PREMATCH, 2 181 LIVE;
 6 786 × HTTP 200, 11 katalógových 404), dva WS upgrady, najviac jeden súčasne. Bez odmietnutia,
 challenge, timeoutu alebo neplánovaného odpojenia. Živé meranie prebehlo **pred** opravou striedania
-LIVE katalógu a snímok a sprísnením validácie; tieto opravy majú offline dôkaz, nie druhý živý beh.
+LIVE katalógu a snímok a sprísnením validácie; druhý audit nižšie meral stav po týchto opravách.
 
 | Nezávislá kontrola | PREMATCH | LIVE |
 |---|---:|---:|
@@ -212,12 +212,97 @@ Celé opakované PREMATCH prechody, denná špička a 24 hodín neboli preukáza
 medzery 43,8–74,6 s. Nový plánovač posiela splatné snímky aj medzi katalógovými GET pri spoločnom
 strope 2 req/s; pri dvoch workeroch necháva kapacitu pre katalóg. Katalóg začatý pred novšou WS
 správou už nezvráti jej dostupnosť ani neodstráni udalosť. Dôkaz: `test_runtime_initial_snapshot_progresses_during_catalogue_refresh`,
-`test_older_catalogue_does_not_reverse_live_market_availability` a lokálny E2E; účinok na oneskorenie
-a pokrytie reálnej ponuky sa ešte nemeral. PREMATCH tempo ani TTL sa kvôli agregovanému mediánu nemenili.
+`test_older_catalogue_does_not_reverse_live_market_availability`, lokálny E2E a druhý audit pre časovanie.
+PREMATCH tempo ani TTL sa kvôli agregovanému mediánu nemenili.
 
 Lokálne dôkazy v ignorovanom `assets/fortuna-operational/20261119-short/`: `operational.jsonl`
 (fyzické požiadavky, natívne ID a kontroly pred/po exporte), `inspector_history/FortunaSK.sqlite`
 (trvalá história).
+
+## Druhý autorizovaný prevádzkový audit (19. 11. 2026)
+
+Collector `30fad35` a nezmenený Odds Inspector `5077ff8`, bez prehliadača. Za 1 193,3 s bolo
+6 928 GET (4 611 PREMATCH, 2 317 LIVE, vrátane kontrol: 6 907 × 200, 21 × 404) a dva plánované
+HTTP 101, najviac jeden aktívny WS. Koniec podľa rozpočtu, bez refusal/challenge/timeoutu,
+Inspector rc 0. Toto meranie ešte neobsahovalo opravu obnovy pozitívneho MATCHES turnaja `b342fa2`.
+
+| Nezávislá kontrola | PREMATCH | LIVE pred cut | LIVE po cut |
+|---|---:|---:|---:|
+| Katalógové GET; ID referencie | 587; 2 496 | 111; 136 | 103; 133 |
+| Referenčné športy / súťaže s udalosťou daného režimu | 34 / 465 | 14 / 88 | 14 / 80 |
+| Spoločné ID v exporte; spoločné športy / súťaže | 2 483; 34 / 465 | 123; 13 / 78 | 118; 13 / 75 |
+| Oproti referencii chýba / navyše | 13 / 2 | 13 / 2 | 15 / 3 |
+| Kontrolné detaily; trhy / výbery v referencii | 20; 454 / 1 331 | 8; 236 / 586 | 8; 294 / 777 |
+| Trhy iba v referencii / iba v Inspectore | 0 / 0 | 0 / 39 | 0 / 0 |
+| Zhodná porovnateľná cena a stav | 1 258 / 1 331 | 562 / 562 | 739 / 739 |
+
+- **Rozsah:** export obsahoval 85/85 outrightov a 75/75 dostihov. V kontrolných detailoch nebolo
+  chýbajúce referenčné ID výberu. Ide o vzorky, nie dôkaz úplnej zhody všetkých detailov, a
+  nezávislá enumerácia nie je simultánny snímok (približne 8–128 s od čítania LIVE udalosti,
+  255–440 s pri chýbajúcich PREMATCH ID). Po jednej katalógovej 404 v referencii LIVE po cut aj
+  PREMATCH nemožno z uvedených menovateľov odvodzovať neprístupnú ponuku.
+- **LIVE medzery:** objavené všetky ID 136/136 a 133/133. Pri kontrolných HTTP 200 bolo prázdnych
+  11/13 detailov pred cut a 13/15 po cut. Neprázdne: `ufo:mtch:1xu-2ii` (30 trhov / 64 výberov)
+  a `ufo:mtch:1xu-2x6` (27 / 80; pri porovnaní bez kvalifikovanej snímky) pred cut;
+  `ufo:mtch:1xu-2uc` (5 / 10; bez kvalifikovanej snímky) a `ufo:mtch:1xu-04f` (17 / 41;
+  `hasMarkets=false`) po cut. Prvý, tretí aj štvrtý sa objavili v neskoršom exporte;
+  `ufo:mtch:1xu-2x6` nie. Neskoršia dostupnosť nepripisuje stav v okamihu prvého porovnania
+  mapovaniu, odberu alebo upstreamu. Historických sedem z behu 120/127 naďalej nemá doložené ID.
+- **PREMATCH medzery:** z 13 kontrolovaných chýbajúcich ID bolo 11 detailov HTTP 200 prázdnych
+  (deväť už malo `hasMarkets=false` v referencii). `ufo:mtch:1xu-2sp` (6 / 14) bol pri porovnaní
+  v natívnom katalógu už LIVE. `ufo:mtch:1xu-01a` (77 / 166) mal skorší natívny PREMATCH detail,
+  ale po deklarovanom štarte ho už nemal v PREMATCH zozname a natívny collector čítal LIVE detail.
+  Samotný detail endpoint režim vo výsledku neoddeľuje; nejde o dôkaz trvalej chyby objavovania.
+  Natívna úplnosť katalógu zostala `false` pre rozpor počtov zmiešaného turnaja `ufo:tour:0w-00i`,
+  aj keď súčet prijatých ID v danej vzorke bol 8 a nadradený katalóg tiež hlásil 8.
+- **LIVE kapacita a obnova:** vrchol 148 trhových odberov bez overflow (odoslané odbery, nie
+  samostatné ACK), 1 076 úspešných REST snímok, 10 katalógových prechodov a 338 odstránení trhov
+  podľa REST. V desiatich meraných oknách prechodov už neboli pôvodné 44–75 s medzery: maximum
+  medzi štartmi snímok v jednotlivých oknách 1,9–4,0 s; prechody trvali 71–121 s vrátane
+  súbežného detailu a kontrol. Po cut pri t+432,1 s collector nepoužiteľný do 0,74 s, Inspector
+  do 1,92 s, nový HTTP 101 po 7,65 s, prvá nová udalosť v Inspectore do 9,78 s; 118 v collectore
+  po ~153 s. Bez dôkazu 500 odberov, doručenia každej WS zmeny a celodennej špičky.
+- **PREMATCH časovanie:** prvý detail ~149 s, medzi 914,7 s a 944,8 s dobehol prvý detail všetkých
+  vtedy oprávnených 2 484 ID. Do 944,8 s prebehlo 2 534 požiadaviek na detaily a 768 požiadaviek
+  na katalóg collectora. Počas nábehu Inspector vzorkoval až 243 udalostí so starším potvrdením
+  než `max_age`; na konci 0, ale collector ešte evidoval 76 po termíne obnovy. Koncový vek detailu
+  p50/p95/max 592,5 / 904,8 / 1 042,2 s, dopyt 3,051 req/s pri strope 4.
+  Opakovaný detail má 360 z 2 530 načítaných ID; 20 min nestačí na viac úplných cyklov.
+- **Inspector na konci:** PREMATCH 2 494 udalostí / 34 športov / 468 súťaží / 195 130 trhov /
+  437 447 výberov; LIVE 128 / 13 / 77 / 3 311 / 9 430. LIVE história zapísala 119 187 zvýšení,
+  113 337 znížení cien, 29 060 zmien stavu výberu, 352 odstránení udalosti a 15 223 odstránení
+  trhu vrátane následkov resnapshotu. Jeden `src_unusable`, dva `src_usable`, história bez diery.
+
+Lokálne dôkazy: `assets/fortuna-operational/20261119-postfix/operational.jsonl` a
+`assets/fortuna-operational/20261119-postfix/inspector_history/FortunaSK.sqlite`.
+
+## Protokol pre dlhé meranie
+
+Zatiaľ nespustený; povolené krátke behy sa skončili.
+
+- Jeden izolovaný natívny collector a čistá história najnovšieho Inspectora, bez druhého
+  collectora, PulseScore a Telegramu. Rovnaké stropy: 4 PREMATCH a 2 LIVE GET/s a 2 rozpracované
+  GET na pruh, vrátane nezávislých kontrol a SockJS `/info`. Pri 24 h je matematický strop
+  518 400 GET, nie schválený rozpočet ani odporúčaná prevádzková záťaž. Dĺžka a maximálny súčet
+  vyžadujú samostatný súhlas.
+- Každý interval účtovať podľa skutočného času a ID: prvý detail, medzery medzi úspešnými
+  úplnými detailmi po pásmach, starnutie, oneskorenia a expirácie. Každé úplné kolo vyhodnotiť na
+  množine udalostí, ktoré po celý interval zostali prístupné; prírastky, prechody a odstránenia
+  vykázať oddelene. Vyžadovať najmenej dve úplné obnovy, nie len dva prechody katalógu.
+- Časovo označená nezávislá enumerácia a kontrolné detaily v rôznych častiach dňa. Porovnať
+  natívne ID, trhy a výbery, ponúkané ceny, statusy a čas pred/po v Inspectore; chýbajúce aktívne
+  udalosti preveriť detailom. Prázdny alebo oneskorený detail nezamieňať za chybu mapovania.
+- Jeden aktívny WS. Overiť špičkový počet skutočne potrebných odberov, oneskorenie po ich odoslaní,
+  pretečenie a pokrytie REST snímkami. Jeden riadený reset iba v odsúhlasenom okne: stiahnutie
+  cien, nová session, nové snímky a návrat do Inspectora. Nevytvárať umelé odbery do čísla 500.
+- Pri odmietnutí, challenge, časovom limite požiadavky, 5xx, neplánovanom rozpade spojenia alebo
+  porušení rozpočtu zásah zastaviť; bez samovoľného opakovania behu. Po skončení skontrolovať
+  diery a retenciu histórie Inspectora, pamäť, rast dát a či boli dosiahnuté schválené trvanie
+  aj ciele. Predčasné STOP nie je úspešný test stability.
+- Bounded harness `assets/fortuna-operational/operational-short.py --authorized-soak-once`
+  je lokálny, ignorovaný audit. `--self-check` bez siete overil denný časový limit, celkový
+  rozpočet, rozostupy, súbežnosť a STOP. Plán: referencie po nábehu a po ~6, 12, 18 a 23 h,
+  per-ID čas aplikovaného detailu každých 60 s, riadený reset po 6 h, rezerva disku 8 GiB.
 
 ## Spustené overenia
 

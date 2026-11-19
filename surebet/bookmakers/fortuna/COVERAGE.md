@@ -1,6 +1,6 @@
 # Fortuna – pokrytie
 
-Posledné meranie: 18. 11. 2026 · fixture tabuľky: `surebet/fortuna/fixtures` cez `python -m surebet.ingestion evidence fortuna`; aktuálne natívne merania: `VERIFICATION.md`; historický browser beh: `docs/fortuna-spustenie.md` §13 (15. 11. 2026)
+Posledné natívne meranie: 19. 11. 2026 (`VERIFICATION.md`); fixture tabuľky: `surebet/fortuna/fixtures` cez `python -m surebet.ingestion evidence fortuna`; historický browser beh: `docs/fortuna-spustenie.md` §13 (15. 11. 2026).
 
 ## Zhrnutie
 
@@ -175,7 +175,7 @@ Enumerácia má dva kroky: štruktúra (športy → súťaže → udalosti) a de
 | 9 natívnych ID športov v `mapping.SPORTS` → 8 športov scannera | mapuje podľa ID, nie podľa `type` | Kriket má `type="baseball"`, eHokej `unknown`; virtuálne/e-varianty klasických športov v tabuľke zámerne nie sú, aby sa nespárovali s reálnymi zápasmi (`mapping.py:21-26`) |
 | ďalšie športy mimo `SPORTS` | `sport_raw` zostane, `sport=None` → `sport_unmapped` | `ufo:sprt:35` je v `overview_live.json` a most ho vykáže ako `sport_unmapped` (evidence vyššie); ostatné neznáme športy sa v záznamoch nevyskytli |
 | iný časový režim (`LIVE`, neznámy `kind`) v PREMATCH katalógu | spočíta sa (`fixtures.other_kind`), ale neplánuje sa na trhy a nie je vo `views()` | `views()` vracia len `kind == "PREMATCH"`; dokazuje `test_other_kinds_counted_not_scheduled` |
-| PREMATCH `OUTRIGHTS` a `RACES` | samostatné zoznamy, rovnaký natívny detail, bez `Semantics` | 91/91 outrightov, 67/67 dostihov v nezávislom prechode; zhodné ID trhov a výberov v 9 kontrolných detailoch (`VERIFICATION.md`, 19. 11. 2026) |
+| PREMATCH `OUTRIGHTS` a `RACES` | samostatné zoznamy, rovnaký natívny detail, bez `Semantics` | v druhom nezávislom prechode 85/85 outrightov, 75/75 dostihov; zhodné ID trhov a výberov v 12 non-MATCHES kontrolných detailoch (`VERIFICATION.md`, 19. 11. 2026) |
 | prehľadová odpoveď = len hlavné trhy (nie plný zoznam) | `Fixture.complete=False` (príznak `totalMarketCount` ostáva v `extra`) | evidence „Zápasy len s čiastočným zoznamom trhov“ (napr. 59 pri `overview_prematch`); v golden futbale prehľad neprinesie všetky trhy |
 | trhy, ktorým scanner nerozumie | zbierajú sa, `semantics=None` + `note` | evidence „Trhy bez sémantiky“ pri každom zázname |
 | filtre z `.env` | do `Coverage.gaps` ide dôvod | `FORTUNA_MODE=light`, `FORTUNA_MARKETS != detail`, `FORTUNA_SPORTS`, `FORTUNA_TOURNAMENTS`, nefunkčný detail, `FORTUNA_LIVE=0`, `FORTUNA_LIVE_SPORTS`, dosiahnutý `FORTUNA_LIVE_MAX_FIXTURES` (`adapter.py:214-246`, `:274-290`) |
@@ -186,7 +186,7 @@ Enumerácia má dva kroky: štruktúra (športy → súťaže → udalosti) a de
 - **PREMATCH – natívna aj browser cesta.** Verejné offer API (`prematch.py`) aj browser hub (`hub_source.py`) zostávajú dostupné. Historický natívny CLI pri 4 req/s dokončil prvý prechod 2 125/2 125 objavených oprávnených zápasov za 807,5 s; Inspector mal 128 462 trhov, 290 257 výberov a 0 čakajúcich či expirovaných. Tento beh bol pred rozšírením o outrighty a dostihy (`VERIFICATION.md`, 18. 11. 2026).
 - **LIVE – natívne s `FORTUNA_LIVE=1`.** Po zmene handshake na variant bez Origin s pravdivým UA prešli STOMP, odbery, REST detaily aj skutočné zmeny cien bez prehliadača. V autorizovanom 19,5-minútovom behu koncový Inspector prijímal použiteľný LIVE zdroj so 120 zo 127 známych zápasov, 2 167 trhmi a 5 909 výbermi; nejednoznačné/nepotvrdené dáta zostali vyradené. Historický beh 17. 11. skončil terminálnym `ws_http_403`; jeho presná príčina sa neizolovala a ďalšie odmietnutie sa stále neobchádza (`VERIFICATION.md`).
 - **LIVE – browser alternatíva.** Historický beh z `docs/fortuna-spustenie.md` §13 (15. 11. 2026): vek LIVE REST snímky 88 s pri cieli 90 s, vek poslednej per-fixture WS zmeny p50 11 s (nie latencia doručenia), 0× 403/429. Browser nie je podmienkou overeného natívneho CLI.
-- **Natívny audit 19. 11.** Na konci Inspector exportoval PREMATCH 2 469 udalostí, 183 665 trhov a 412 704 výberov; LIVE 112 udalostí, 2 284 trhov a 6 484 výberov. Reconnect bol overený výpadkom so skutočným WebSocketom. Medzi úplnosťou objavenia, kvalifikovanou snímkou a stavom exportu zostali merateľné rozdiely, nie všetky vysvetlené.
+- **Natívny audit po oprave plánovača 19. 11.** Koncový Inspector: PREMATCH 2 494 udalostí, 195 130 trhov a 437 447 výberov; LIVE 128 udalostí, 3 311 trhov a 9 430 výberov. LIVE objavil 136/136 pred odpojením a 133/133 po obnove; pri porovnaní exportoval 123 a 118 z týchto množín. Špička 148 odberov bez lokálneho pretečenia, nie dôkaz kapacity 500. Presné medzery a časovanie v `VERIFICATION.md`.
 - **Prenos a zmeny.** `HubSource` exportuje VŠETKY trhy potvrdeného detailu (nie pomenovaný výber); nepotvrdený detail je `pending` v `Coverage`, zmazaný zápas je `removed`, LIVE zápas bez použiteľného LiveSync pohľadu sa vynechá s dôvodom v `Health`/`Coverage` – nič nezmizne ticho (`hub_source.py:1-16`). Čerstvosť sa nevyraďuje v hube, ale nesie ju `confirmed_at`/`max_age`, takže neaktuálne dáta odmietne most scannera (`hub_source.py:9-11`).
 
 ## Čerstvosť a obnova
