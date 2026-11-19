@@ -1,24 +1,24 @@
 # Fortuna – integrácia
 
 Adaptér: `surebet/bookmakers/fortuna/` · identita kurzov `FortunaSK` (rodina `Fortuna`) · web https://www.ifortuna.sk
-Stav: overené na záznamoch a lokálnych mockoch; reálny beh v procese zo 17. 11. 2026 diagnostikovaný z jeho `ingest_status.json` a inšpektora (bez nových požiadaviek na Fortunu) · opravy po tomto behu voči reálnej stránke NEOVERENÉ · posledné overenie 17. 11. 2026
+Stav: overené na záznamoch, lokálnych mockoch aj autorizovaným natívnym PREMATCH/LIVE CLI s Odds Inspector · posledné reálne overenie 18. 11. 2026: R9 a 19,5-minútový beh bez prehliadača; podrobné počty a obmedzenia vo `VERIFICATION.md`. Historická diagnóza behu zo 17. 11. zostáva nižšie oddelená.
 
 Registrácia: `INFO = BookmakerInfo(key="fortuna", bookmaker="FortunaSK", family="Fortuna", site="https://www.ifortuna.sk", replaces=("provider:fortuna", "ext:fortuna", "pulsescore:fortuna-sk"))` (`__init__.py:6-10`). Zapojením `BOOKMAKERS=fortuna` sa staršie zdroje tej istej identity vypnú (`registry.replaced`, `main.py:79`).
 
 ## Čo adaptér zbiera
 
-- **PREMATCH: áno, predvolene všetko.** Bez filtrov sa objavujú všetky športy a turnaje dynamicky; `FORTUNA_SPORTS`/`FORTUNA_TOURNAMENTS` ich vedia zúžiť (`config.py:67-68`, `adapter.sport_ids` `adapter.py:41-53`). Pre každý PREMATCH zápas sa zbierajú všetky trhy a všetky výsledky, ktoré parser pozná – aj tie, ktorým scanner nerozumie; trh bez doloženého významu ide s `semantics=None` a `note` (`mapping.py:1-9`, `bridge.py:1-16`).
-- **LIVE: voliteľne, predvolene vypnuté.** `FORTUNA_LIVE=1` (`config.py:87`) zapne `FortunaLive` (WS + REST snímky, `adapter.py:16-18`, `:288-307`). Bez neho je LIVE zdroj v `Coverage.gaps` ako `FORTUNA_LIVE=0: LIVE zápasy sa nezbierajú` (`adapter.py:225`). **Reálny beh 17. 11. 2026: handshake WS z Pythonu dostal HTTP 403, runtime sa správne zastavil a LIVE z tejto cesty nezbiera nič** (pozri „Diagnóza reálneho behu“). Funkčná LIVE cesta je browser zber (režim 2 nižšie).
+- **PREMATCH: bez filtrov všetky doložené vetvy ponuky.** Dynamicky sa objavujú zápasy, outrighty a dostihy; `FORTUNA_SPORTS`/`FORTUNA_TOURNAMENTS` rozsah vedia zúžiť (`adapter.sport_ids`). Detail zachová všetky trhy a výbery, ktoré parser prečíta. Trh bez doloženého vyhodnotenia, vrátane outrightov a dostihov, ide s `semantics=None` a `note`.
+- **LIVE: voliteľne, predvolene vypnuté.** `FORTUNA_LIVE=1` zapne natívny `FortunaLive` (STOMP + REST snímky/dorovnanie). Bez neho `Coverage.gaps` uvádza `FORTUNA_LIVE=0: LIVE zápasy sa nezbierajú`. Odmietnutie spojenia je terminálne; historický 403 ani dnešný konfiguračný strop nie sú výsledkom merania kapacity.
 - **Browser zber (tretej cesty) nezapisuje adaptér, ale hub.** Rozšírenie v bežnom Chrome posiela natívne REST/WS capture do dashboardu na 8768; `HubSource` z toho skladá tie isté dávky kontraktu (`hub_source.py:1-16`). Scanner ich číta cez `INGEST_REMOTE=fortuna=http://127.0.0.1:8768` (`config.py:49`).
-- **Vedome sa nezbiera:** virtuálne/e-varianty klasických športov (zámerne ostávajú `sport_unmapped`, aby sa nespárovali s reálnymi zápasmi, `mapping.py:21-24`); trhy mimo doložených pravidiel dostanú význam až po overení (pozri tabuľku nižšie a `KNOWN_UNMAPPED`); skóre sa posiela len pre futbal, kde je jeho tvar overený (`SCORE_SPORTS`, `mapping.py:28`).
+- **Arbitráž je užšia než zber.** Virtuálne/e-varianty klasických športov môžu ostať `sport_unmapped`, aby sa nespárovali s reálnymi zápasmi (`mapping.py`). Surové športy a neklasifikované trhy ostávajú v kontrakte. Skóre sa posiela len pre futbal, kde je jeho tvar overený (`SCORE_SPORTS`).
 
 ## Objavovanie zápasov a trhov
 
 Reťazec (natívny engine `surebet/fortuna/prematch.py`):
 
-1. **Športy** – `GET /structure/api/v1_0/sports` (`prematch.py:35`, TTL `sports_ttl` 300 s). Berú sa len športy s `MATCHES` a `fixturesCount > 0`; ostatné sú `non_match` a nefetchujú sa (`prematch.py:110`, `:1165`).
-2. **Turnaje športu** – `GET /structure/api/v1_0/sport/{sid}/tournaments` (TTL `tournaments_ttl` 180 s). Turnaj s `MATCHES` a `fixturesCount > 0` sa plánuje, ostatné sú `non_match` (`prematch.py:36`, `:1206`).
-3. **Zápasy turnaja** – `GET /structure/api/v1_0/tournament/{tid}/matches` (TTL `matches_ttl` 900 s, obnova pri zmene `fixturesCount`). Deklarované `fixturesCount` sa porovnáva s prijatými zápasmi – rozdiel je viditeľný v `status()['tournaments']['count_mismatches']` a v `reasons` (nikdy nie ticho).
+1. **Športy** – `GET /structure/api/v1_0/sports` (`sports_ttl` 300 s). Pri kladnom `fixturesCount` sa pre `MATCHES` alebo `OUTRIGHTS` načíta `sport/{sid}/tournaments`; pre `RACES` samostatne `sport/{sid}/races` (oboje `tournaments_ttl` 180 s). Odpoveď dostihov obsahuje aj súťaže.
+2. **Ponuka turnaja** – `GET /structure/api/v1_0/tournament/{tid}/matches` a/alebo `…/outrights` podľa jeho `features` (`matches_ttl` 900 s, obnovuje sa aj pri zmene `fixturesCount`). Vetvy vlastnia svoje ID samostatne: úspech alebo zlyhanie jednej nemaže položky druhej. Pri kombinácii sa deklarovaný `fixturesCount` porovnáva so zjednotením oboch; rozdiel vidno v `count_mismatches` a `reasons`.
+3. **Typ udalosti** – PREMATCH outright alebo dostih ostáva oprávnený na obnovu, kým je v príslušnom autoritatívnom zozname, aj po uvedenom čase začiatku. Pre bežné zápasy ostáva doterajšie pravidlo časového prechodu. Neznáme aktívne vetvy sa hlásia ako medzera, nie ako prázdna ponuka.
 4. **Trhy** majú dva kanály s vlastným časom snímky (`prematch.py:41-50`):
    - **detail** `GET /markets/api/v1_0/fixture/{fid}/markets` – autoritatívna plná náhrada všetkých trhov zápasu; pri 404/neplatnej odpovedi automatický fallback na prehľad,
    - **prehľad** `GET /markets/api/v1_0/fixtures/markets/overview?fixtureIds=…` – hlavné trhy viacerých zápasov jednou požiadavkou (`FORTUNA_OVERVIEW_BATCH`). Popri detailoch beží len od dávky 5 (`OVERVIEW_SIDE_MIN_BATCH`, `prematch.py:66`).
@@ -30,10 +30,14 @@ Plánovač (`run_cycle`) drží jednu frontu úloh nad poolom `FORTUNA_WORKERS` 
 Štruktúrne úlohy (`_structure_tasks`, `_take_tasks`) sa delia na **objavovanie** – prvé načítanie, chyba, zmena `fixturesCount` turnaja, vynútené znovunačítanie po štarte zápasu – ktoré má vždy prednosť, a **obyčajnú obnovu podľa TTL**. Kým sú splatné trhy, obnova počká do `STRUCTURE_DEFER` (1,5) × TTL; potom ide pred trhy, ale rozložená žetónmi (`STRUCTURE_SLACK` 1,5 × dopyt štruktúry, najviac `STRUCTURE_BURST` 2 naraz), od najstaršej splatnosti. Keď trhy nič nepotrebujú, obnova beží bez stropu. Úplnosť objavovania (`status()['coverage']['discovery_complete']`) toleruje zoznam do `STRUCTURE_GRACE` (2) × TTL; novšie zlyhanie zoznamu je neúplnosť ako doteraz (`_list_state`).
 
 LIVE objavovanie (`fortuna/live.py`): `GET /structure/api/v1_0/live/sports?timeFilter=live` → `…/live/sport/{sid}/tournaments?categories=true&timeFilter=live` → `…/live/tournament/{tid}/matches?timeFilter=live` (404 = turnaj bez LIVE zápasu, `live.py:1290-1345`).
+LIVE plánovač strieda splatné snímky s katalógovými GET pod rovnakým stropom; katalógový prechod nemá
+výhradný prístup k HTTP. Neúplný katalóg nesmie odstrániť známe ID a výsledok prechodu neprepíše
+dostupnosť z novšej WS správy. Po reconnecte môže snímku aplikovať iba požiadavka rezervovaná
+v novej relácii. Meranie pôvodných medzier a rozsah offline dôkazu: `VERIFICATION.md`, audit 19. 11.
 
 ## Transport a protokoly
 
-- **REST API host:** `FORTUNA_API_BASE`, predvolene `https://api.ifortuna.sk/offer` (`config.py:84`). Klient `FortunaHTTP` dedí zdieľaný `PoliteHTTP` (`api.py:1-15`, `ingestion/transport/http.py`): jeden `requests.Session` s keep-alive poolom na pruh, najviac `max_in_flight` (=`FORTUNA_WORKERS`, LIVE `FORTUNA_LIVE_SNAPSHOT_WORKERS`) súbežných požiadaviek a centrálny odstup štartov cez `providers.RateLimiter` (PRE-MATCH a LIVE majú vlastný pruh). Hlavičky sú len `Accept: application/json` a `Accept-Language: sk-SK`; žiadne cookies, tokeny ani falošné hlavičky. PRE-MATCH `min_interval` = `FORTUNA_MIN_INTERVAL` 0,5 s, LIVE `FORTUNA_LIVE_MIN_INTERVAL` 0,5 s (`config.py:72`, `:88`).
+- **REST API host:** `FORTUNA_API_BASE`, predvolene `https://api.ifortuna.sk/offer` (`config.py:84`). Klient `FortunaHTTP` dedí zdieľaný `PoliteHTTP` (`api.py:1-15`, `ingestion/transport/http.py`): jeden `requests.Session` s keep-alive poolom na pruh, najviac `max_in_flight` (=`FORTUNA_WORKERS`, LIVE `FORTUNA_LIVE_SNAPSHOT_WORKERS`) súbežných požiadaviek a centrálny odstup štartov cez `providers.RateLimiter` (PRE-MATCH a LIVE majú vlastný pruh). Hlavičky sú len `Accept: application/json` a `Accept-Language: sk-SK`; žiadne cookies, tokeny ani falošné hlavičky. Predvolené PRE-MATCH `min_interval` = `FORTUNA_MIN_INTERVAL` 0,25 s a `FORTUNA_WORKERS=2`, LIVE `FORTUNA_LIVE_MIN_INTERVAL` 0,5 s (`config.py:72`, `:75`, `:88`); existujúca `.env` má prednosť pred novými predvolenými hodnotami.
 - **Reakcie servera (`http.py:1-20`, `:110-160`):**
   - **401/403** → zastaví VŠETKY požiadavky na `block_pause` (predvolene 900 s) a označí dôvod (`pause_reason`); nič sa neobchádza,
   - **429/503** → rešpektuje `Retry-After` (sekundy aj HTTP dátum), inak exponenciálny backoff s jitterom; pauza sa kontroluje aj po čakaní v limiteri,
@@ -59,13 +63,13 @@ LIVE objavovanie (`fortuna/live.py`): `GET /structure/api/v1_0/live/sports?timeF
 - LIVE: WS má `terminal_reason` (napr. `ws_http_403`) → `blocked` s dôvodom aj poslednou chybou – kontroluje sa **pred** „runtime nebeží“, lebo terminálne zastavenie runtime ukončí; runtime nebeží bez terminálneho dôvodu → `stopped`; WS stav ≠ `CONNECTED` (vrátane `STALE`) → `error` (`adapter._live_health`).
 - Zdroj bez dávky dlhšie ako `Health.ttl` (PREMATCH/LIVE `HEALTH_TTL` = 30 s, `adapter.py:46`) je v store stale; hub zdroj má `ttl = hub.stale_after` = 25 s (`hub_source.py:59-69`). Strata kontinuity (`epoch`/`after`) = zdroj nepoužiteľný až do ďalšej snímky (`contract.py:1-16`, `runtime.Runner.pump`).
 
-**Ako to vidí kontrakt:** vek kurzu nesie `confirmed_at` + `max_age` (`Fixture.confirmed_at`/`max_age`, voliteľne vlastné na trhu) a exportovaný kurz `Quote.expires = confirmed_at + max_age`. Čas potvrdenia PREMATCH = `markets_at` poslednej aplikovanej odpovede (trhy z detailu majú vlastný `received_at`); LIVE = čas posledného prijatého rámca, takže nezmenený zápas cestuje ako **heartbeat `confirmed`** (posunie len `confirmed_at` bez zmeny obsahu) (`adapter.py:12-18`, `adapter.py:270-285`, `adapter.py:600-620`).
+**Ako to vidí kontrakt:** vek kurzu nesie `confirmed_at` + `max_age` (`Fixture.confirmed_at`/`max_age`, voliteľne vlastné na trhu). `Quote.expires` je minimum z `confirmed_at + max_age` a lehoty použiteľnosti samotného zdroja (`bridge._event`); kurz preto neprežije zamlčaný zdroj ani vo vyrovnávacej pamäti scannera. Čas potvrdenia PREMATCH = `markets_at` poslednej aplikovanej odpovede (trhy z detailu majú vlastný `received_at`); LIVE = čas posledného prijatého rámca, takže nezmenený zápas cestuje ako **heartbeat `confirmed`** (posunie len `confirmed_at` bez zmeny obsahu).
 
 ## Diagnóza reálneho behu (17. 11. 2026)
 
 Vstup: `ingest_status.json` používateľovho behu v procese (`BOOKMAKERS=fortuna`, `FORTUNA_LIVE=1`, ~17 min po štarte) a inšpektor na 127.0.0.1:8790 (lokálne HTTP, žiadna požiadavka na Fortunu). Inšpektor hlásil PREMATCH 790/2 045 zápasov, 22/28 športov, 153/373 súťaží, 13 410 starých trhov, 154 expirovaných zápasov, 1 255 čakajúcich; LIVE 0 zápasov, runtime nepoužiteľný.
 
-**LIVE – potvrdená príčina:** `live.py` otvára WS cez `websocket.create_connection(url, timeout=10)` na `wss://ws-offer.ifortuna.sk/stomp/<server>/<session>/websocket`; status behu: `last_error = "WebSocketBadStatusException: HTTP 403"`, `terminal_reason = "ws_http_403"`, REST objavovanie LIVE fungovalo (178 zápasov, 84 turnajov, `complete`), `tracked 178 / synced 0`, `unusable no_session 178`. Server odmietol handshake HTTP 403 (dokumentácia browser zberu ho pripisuje Cloudflare; presné pravidlo sa offline dokázať nedá). Runtime sa podľa pravidiel zastaví bez opakovaní – to je správne a **neobchádza sa** (žiadne „prehliadačové“ hlavičky, cookies ani opakovanie). Chyba adaptéra: `_live_health` kontroloval `running` pred `terminal_reason`, takže inšpektor ukazoval len „LIVE runtime nebeží“ a 403 skryl – opravené, zdroj je `blocked` s dôvodom `ws_http_403`.
+**LIVE – potvrdené odmietnutie, príčina neznáma:** pôvodný `websocket.create_connection(url, timeout=10)` dostal pri HTTP upgrade `WebSocketBadStatusException: HTTP 403`, `terminal_reason = "ws_http_403"`. REST objavovanie LIVE fungovalo (178 zápasov, 84 turnajov, `complete`), `tracked 178 / synced 0`, `unusable no_session 178`. Historický záznam neobsahuje hlavičky ani telo odmietnutia; nedokazuje konkrétne pravidlo Origin, Cloudflare, autentifikácie ani závislosť od prehliadača. Runtime sa správne zastavil bez opakovania. `_live_health` teraz kontroluje terminálny dôvod pred `running`, takže zdroj je `blocked` s dôvodom `ws_http_403`, nie iba „LIVE runtime nebeží“.
 
 **LIVE – legitímna alternatíva:** browser zber (`surebet/fortuna_feed` rozšírenie 0.3.3 + `surebet.fortuna_validation` na 8768, `hub_source.py`). Zberová karta v bežnom Chrome používateľa drží vlastný SockJS/STOMP socket a REST detaily s explicitným súhlasom a štartom používateľa; 403/challenge/odmietnutý WS sú terminálne. Reálny beh 15. 11. 2026 (`docs/fortuna-spustenie.md` §13): ~8,2 úspešných detailov/s, 0× 403/429, LIVE REST vek 88/90 s. Export ide cez `/odds/v1` (zdroje `browser-live`, `browser-prematch`), takže ho scanner aj inšpektor čítajú bez úprav (`INGEST_REMOTE=fortuna=http://127.0.0.1:8768`).
 
@@ -75,14 +79,31 @@ Vstup: `ingest_status.json` používateľovho behu v procese (`BOOKMAKERS=fortun
 3. **Účtovanie.** `totalMarketCount` je v záznamoch aj v reálnom behu príznak 0/1, nie počet (deklarované „trhy“ 1 996 = počet zápasov); adaptér, hub aj `mapping.py` z neho robili `declared["markets"]`/`declared_markets` – odstránené, surová hodnota ostáva v `Fixture.extra["total_market_count"]`. Deklarované športy/súťaže boli z katalógu vrátane čisto LIVE ponuky (188 zápasov `other_kind`), ktorú PREMATCH kanál nezbiera – menovateľ je teraz počet rôznych športov/turnajov známych PREMATCH zápasov. Čakajúce zápasy sú nezačaté bez prvej snímky (`coverage.eligible − covered`).
 4. **„Zmeny za minútu“.** Odmerané na bežiacom inšpektore: Fortuna 191 záznamov/120 s = 95,5/min, z toho `event_new` 184, `event_start` 4, `event_removed` 3, žiadny pohyb kurzu. ~11 913/min Fortune nepatrí – globálny feed (~26–33 tis./min) tvorí takmer celý TIPOS LIVE. Tracker emituje len skutočné rozdiely; zmena `confirmed_at`/`max_age` nevytvára záznam.
 
-**Čo opravy nemenia:** 2 req/s zostáva (zvýšenie len po probe R9 so súhlasom, `docs/fortuna-runbook.md`); dopyt pri plnej ponuke je nad kapacitou, takže pri blízkych zápasoch zostane časť zápasov po 2 × interval expirovaná (pozri `VERIFICATION.md`, simulácia plánovača). Started PREMATCH zápas zostane v pohľadoch do znovunačítania zoznamu a expiruje poctivo.
+**Následné meranie 18. 11.:** autorizovaná R9 rampa 2/4/6/8 req/s prešla bez chyby (249 GET vrátane objavovania, všetky HTTP 200). Predvolený PREMATCH odstup je preto 0,25 s a 2 workery: polovica rýchlosti aj súbežnosti posledného čistého kroku. Nie je to záruka kapacity inej IP ani plošnej čerstvosti; presné merania sú v `VERIFICATION.md`. Started PREMATCH zápas zostane v pohľadoch do znovunačítania zoznamu a expiruje poctivo.
+
+## Natívny handshake bez prehliadača (17. 11. 2026)
+
+`surebet/fortuna/live.py:_default_ws_factory` otvára spojenie s `suppress_origin=True` a pravdivým `User-Agent: surebet-scanner (native Python collector)`. Neposiela falošný webový Origin, identitu Chrome, cookies ani prihlasovacie údaje. Rovnakú factory používa kapacitná sonda `probe.r10`; SockJS/STOMP, odbery, synchronizácia, mapovanie a kontrakt zostávajú nezmenené.
+
+Pri neúspešnom HTTP upgrade je v `status()["ws"]["handshake_failure"]` iba stav, povolené hlavičky `server`, `cf-ray`, `cf-mitigated`, `content-type` (krátke tlačiteľné ASCII hodnoty) a počet bajtov tela, nie telo ani text výnimky. `Set-Cookie`, autorizácia, presmerovania a ostatné hlavičky sa nezverejňujú. HTTP 401/403/429 alebo explicitné `CF-Mitigated: challenge` pri `info`/handshake sú terminálne; zber nevyskúša iné identity ani transport.
+
+**Natívny LIVE overený proti reálnej Fortune so súhlasom používateľa.** `stomp/info` vrátil HTTP 200; spojenie bez Origin a s pravdivým UA prijalo STOMP `CONNECTED`, odbery a skutočné aktualizácie aj odstránenia trhov. Po úvodnom päťminútovom overení prešiel aj celý 19,5-minútový beh CLI + Odds Inspector: PREMATCH detaily 2 125/2 125 objavených oprávnených zápasov, LIVE 120/127 v koncovom pohľade, oba zdroje použiteľné, bez prehliadača a prihlasovacej session. Nie je to dôkaz outrightov, bezstratového WS ani 100 % živého katalógu. Presné počty, vek dát a medzery sú v `VERIFICATION.md`.
+
+Úspech potvrdzuje použiteľnosť nového handshake, nie izolovanú príčinu starého HTTP 403: zmenili sa naraz Origin aj UA a historické odmietnutie nemá podrobné hlavičky. Starý handshake sa znova neskúšal; nie je dôkaz konkrétneho pravidla Origin, WAF ani autentifikácie. Reálny krátky beh nie je záruka neobmedzenej kapacity, úplnej ponuky alebo dlhodobej kontinuity. PREMATCH R9 bola následne povolená samostatne; LIVE REST limit zostáva 0,5 s.
+
+Overený príkaz (už existujúce zapojenie adaptéra, predvolene export na 127.0.0.1:8770):
+
+```bash
+BOOKMAKERS=fortuna FORTUNA_LIVE=1 python -m surebet.ingestion serve
+```
+
 
 ## Prečo táto stratégia
 
 - **PREMATCH len cez REST.** Web na stránke PREMATCH zápasu `market.{id}` neodoberá; vlastný odber PREMATCH zápasu nedostal za 21 min ani jednu správu, hoci sa kurzy v REST zmenili – PREMATCH preto ide len cez REST (`surebet/fortuna/README.md`, „Overené na reálnom webe“).
 - **Detail ako plná náhrada.** Frontend nemá hromadný endpoint úplných detailov; jediná autoritatívna snímka všetkých trhov je `fixture/{id}/markets`. Prehľad je len doplnkový kanál hlavných trhov (a je autoritatívny pre jednočiarové typy).
 - **LIVE konzervatívne kvôli chýbajúcemu poradovému číslu trhu.** Bez čísla sa nedá zistiť, či je snímka novšia než posledná WS správa; preto okno `±margin` a AMBIGUOUS blokovanie namiesto hádania.
-- **Tri zdroje tej istej stávkovky.** Natívny PREMATCH engine, natívny LIVE runtime a browser zber (rozšírenie) sa dopĺňajú: natívny PREMATCH je presný pre všetky trhy, natívny LIVE dáva push zmien, a browser zber je nezávislá cesta, keď Python handshake na WS dostane 403 od Cloudflare. Most (`bridge._chosen`) vyberie **jeden stav na zápas podľa id**: ak ho nesie viac použiteľných zdrojov, vyhrá LIVE a potom novšie `confirmed_at`; ostatné sa spočítajú ako `shadowed` (`bridge.py:157-170`). Dva trhy jedného zápasu, ktoré by dali rovnaký kľúč, sa vyradia oba (`duplicate_key`) – radšej nič než nesprávny kurz (`bridge.py:9-14`).
+- **Tri zdroje tej istej stávkovky.** Natívny PREMATCH engine, natívny LIVE runtime a browser zber (rozšírenie) sa dopĺňajú: natívny PREMATCH zbiera detaily, natívny LIVE spracúva push, a browser zber je nezávislá cesta pri odmietnutí natívneho WS (presný pôvod historického HTTP 403 nie je dokázaný). Most (`bridge._chosen`) vyberie **jeden stav na zápas podľa id**: ak ho nesie viac použiteľných zdrojov, vyhrá LIVE a potom novšie `confirmed_at`; ostatné sa spočítajú ako `shadowed`. Dva trhy jedného zápasu, ktoré by dali rovnaký kľúč, sa vyradia oba (`duplicate_key`) – radšej nič než nesprávny kurz.
 
 ## Znovupoužité spoločné komponenty
 
@@ -177,8 +198,8 @@ Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený
 | `FORTUNA_SPORTS` / `FORTUNA_TOURNAMENTS` | prázdne | filtre (ID Fortuny alebo názov športu scannera); prázdne = všetko |
 | `FORTUNA_MODE` | `balanced` | `light`\|`balanced`\|`max` |
 | `FORTUNA_MARKETS` | `detail` | `detail` (fallback prehľad) \| `overview` |
-| `FORTUNA_MIN_INTERVAL` | `0.5` | min. odstup štartov PRE-MATCH (s) |
-| `FORTUNA_WORKERS` | `4` | max. súbežných požiadaviek |
+| `FORTUNA_MIN_INTERVAL` | `0.25` | min. odstup štartov PRE-MATCH (s), R9 s 2× rezervou |
+| `FORTUNA_WORKERS` | `2` | max. súbežných požiadaviek |
 | `FORTUNA_OVERVIEW_BATCH` | `2` | max. dávka prehľadu |
 | `FORTUNA_OVERVIEW_REFRESH` | `1` | dávkový prehľad popri detailoch |
 | `FORTUNA_ADAPTIVE` | `0` | interval detailu podľa rýchlosti zmien |
@@ -236,10 +257,10 @@ Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený
 ## Známe obmedzenia
 
 - **Vyhodnotenie väčšiny klasifikovaných trhov nie je doložené zo stránky.** Overené záznamami a referenčnou vetvou sú len 4 hokejové typy a názvové pravidlá; futbalové typy mimo 1X2, hokej `0w-05` a volejbal sú prenesené z produkčného providera (rovnaké ceny ako on, ale pravidlá vyhodnotenia Fortuny – 90 min, predĺženie, push – neboli overené). Ak by produkčné pravidlo bolo chybné, adaptér chybu zdedí; preto sú v `COVERAGE.md` označené ako neoverené. Záznamy obsahujú tri športy (futbal, hokej + jeden nezmapovaný).
-- **Bez nového HAR nie je overený význam ďalších typov** (presný výsledok, hráčske trhy, rohy, 2. polčas…); `KNOWN_UNMAPPED` a `note` uvádzajú dôvod. Hokejové handicapy `0w-04`/`0w-0e` sa neporovnávajú (bez prevádzkovej histórie) a rozdiel `fixturesCount` (outrighty) zostáva neoverená hypotéza (`surebet/fortuna/README.md`, „Neoverené“).
+- **Bez ďalších dôkazov sa neklasifikujú nové typy** (presný výsledok, hráčske trhy, rohy, 2. polčas, outrighty a dostihy); `KNOWN_UNMAPPED` a `note` uvádzajú dôvod. Hokejové handicapy `0w-04`/`0w-0e` sa neporovnávajú.
 - **Vzdialený/browser režim nemá `refresh`/`boost`.** `RemoteAdapter` nevie požiadať zber o okamžité overenie zápasu ani o prednostné obnovenie, takže pre vzdialené kľúče platí len limit `INGEST_MAX_SEND_AGE_SEC` (predvolene 300 s); `INGEST_VERIFY_AGE_SEC`/`INGEST_VERIFY_MAX` sa uplatnia len pri adaptéri v procese (`docs/ingestion-architecture.md` §8, `main._verify_ingest` `main.py:620-655`, `wire.RemoteAdapter` naposledy bez `refresh`).
 - **Prenos je celý zápas pri každej zmene.** Nový detail zápasu sa pošle celý: pri golden zápase so 1706 trhmi je snapshot dávky 1 455 614 B; ďalšia dávka bez zmien je prázdna delta približne 400–440 B (merané lokálne nad `tests_hub._golden_hub` + `Wire`). Pri LIVE zápasoch s tisíckami trhov je to viac práce než zmena jedného trhu; záťaž pri veľa súčasne sa meniacich veľkých zápasoch **nebola meraná** (`docs/ingestion-architecture.md` §8). Plánovaná evolúcia v2 je zmena na úrovni trhu.
 - **PREMATCH aj LIVE trhy sú obmedzené stropmi:** `FORTUNA_LIVE_MAX_FIXTURES` (odbery nad strop nemajú kurzy), veľkosť dávky prehľadu (overené len 2 ID), `FORTUNA_WORKERS`/`FORTUNA_MIN_INTERVAL` pri neoťažení. Preťaženie plánovača sa hlási ako `schedule.overloaded`.
-- **Chovanie samotného adaptéra voči reálnej stránke nebolo po portáži znovu merané.** Všetky čísla a dôkazy v tomto dokumente pochádzajú zo záznamov vo `surebet/fortuna/fixtures`, lokálnych mockov a `surebet.ingestion evidence`, nie z čerstvého behu proti Fortune; reálne merania existujú len pre browser zber (`docs/fortuna-spustenie.md` §13). Maximálna čerstvosť a súbežnosť REST ani kapacita WS neboli znovu overené (probe R9/R10 sa spúšťa ručne, `surebet/fortuna/README.md`).
+- **Natívny zber bol overený krátkymi reálnymi behmi, nie celodennou záťažou.** STOMP, LIVE detaily/aktualizácie a kontrakt do inšpektora sú overené; R9 vzorka mala 12 PREMATCH zápasov z troch športov. Plošné pokrytie, čerstvosť a limity závisia od ponuky/IP; maximum WS odberov 500 nebolo záťažovo overené. Aktuálne reálne merania sú v `VERIFICATION.md`; fixture tabuľky v `COVERAGE.md` zostávajú dôkazom iba pre záznamy.
 - **Stav je len v pamäti.** Po reštarte sa čaká na prvý snapshot adaptéra; `ingest_status.json` je stav spred najviac 30 s a po smrti procesu zamrzne (starý súbor sa nedá odlíšiť od živého len podľa obsahu – `status` kontroluje jeho vek).
 - **Kľúč `h2h` má v scanneri podľa športu rôzny význam** (futbal 1X2 po 90 min, hokej/basketbal víťaz vrátane predĺženia). Adaptér preto význam opisuje cez `Semantics` (`scope` regulation/overtime) a kľúč vzniká až v `ingestion/semantics.py`; zámena týchto dvoch trhov je pokrytá regresiou falošných arbitráží (`surebet/ingestion/tests.py`).

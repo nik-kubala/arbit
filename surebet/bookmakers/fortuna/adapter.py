@@ -22,6 +22,7 @@ import time
 from dataclasses import replace
 from typing import Any, Callable, Iterable
 
+from ...fortuna.prematch import NON_MATCH_PREFIXES
 from ...ingestion.adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
 from ...ingestion.contract import Batch, Coverage, Fixture, Health
 from . import INFO
@@ -215,8 +216,15 @@ class FortunaAdapter(Adapter):
         return batch
 
     def _ages(self, view, now: float) -> dict[str, float]:
+        f = view.fixture
+        start = f.start_ms / 1000 if f.start_ms is not None else None
+        crossed = start is not None and now >= start and f.id.startswith(NON_MATCH_PREFIXES)
         endpoints = {"detail"} | {m.endpoint for m in view.markets if m.endpoint}
-        return {ep: self._max_age(view.fixture, now, ep) for ep in sorted(endpoints)}
+        if not crossed:
+            return {ep: self._max_age(f, now, ep) for ep in endpoints}
+        times = {"detail": view.detail_at, "overview": view.overview_at}
+        return {ep: self._max_age(f, start - 0.001 if 0 < (times.get(ep) or 0) < start else now, ep)
+                for ep in endpoints}
 
     def _map_prematch(self, view, ages: dict[str, float], token: Any) -> Fixture:
         """Kontrakt zápasu; hotový objekt sa znovu použije, kým sa token nezmenil."""

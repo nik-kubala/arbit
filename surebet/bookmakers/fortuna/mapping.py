@@ -231,6 +231,8 @@ def market(fixture: fm.Fixture, m: fm.Market, confirmed_at: float | None = None,
            max_age: float | None = None) -> Market:
     if m.fixture_id != fixture.id:
         sem, roles, note = None, {}, "trh iného zápasu"
+    elif fixture.id.startswith(("ufo:otrt:", "ufo:race:")):
+        sem, roles, note = None, {}, "vyhodnotenie nezápasovej ponuky neoverené"
     else:
         sem, roles, note = classify(fixture, m)
     extra = {k: v for k, v in (("type_name", m.market_type_name), ("kind", m.kind), ("variant", m.variant),

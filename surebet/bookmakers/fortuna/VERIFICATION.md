@@ -1,6 +1,6 @@
 # Fortuna – správa o overení integrácie
 
-Dátum: 17. 11. 2026 (doplnené po diagnóze reálneho behu v procese a oprave plánovača, účtovania pokrytia a LIVE zdravia; vetva `feat/fortuna-ingestion-fix`) · Adaptér: `surebet/bookmakers/fortuna/` · Kontrakt: `surebet-odds/1`
+Dátum: 17. 11. 2026 (pôvodné opravy: `feat/fortuna-ingestion-fix`; offline príprava natívneho handshake: `feat/fortuna-native`, baseline `4f9f63e`) · Adaptér: `surebet/bookmakers/fortuna/` · Kontrakt: `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -22,7 +22,225 @@ Vstup bez novej premávky na Fortunu: `ingest_status.json` používateľovho beh
 | menovateľ športov/súťaží s LIVE ponukou | 188 zápasov `other_kind` mimo PREMATCH kanála | menovateľ zo známych PREMATCH zápasov |
 | „~11 913 zmien/min“ | Fortuna 95,5/min (184 `event_new`, 4 `event_start`, 3 `event_removed`, 0 pohybov kurzu za 120 s); zvyšok globálneho feedu je TIPOS LIVE | žiadna (nie je to chyba Fortuny) |
 
+## Natívny handshake – nové offline overenie (17. 11. 2026)
+
+Zmena: `_default_ws_factory` vynechá Origin a odošle pravdivý UA; `probe.r10` používa tú istú factory. Stav a log neúspešného HTTP upgrade obsahujú iba allowlist verejných hlavičiek a veľkosť tela. Obsah odpovede, cookies, autorizácia a text výnimky sa nezapisujú. Explicitné `CF-Mitigated: challenge` zastaví runtime aj pri HTTP 200. V tejto prípravnej fáze sa limity PREMATCH/LIVE a zber/mapovanie nemenili.
+
+Regresie najprv zlyhali na pôvodnom správaní: automatický Origin, chýbajúca `handshake_failure` a pokračovanie z `info` HTTP 200 challenge na WS. Po oprave prešli. Lokálny HTTP server overuje skutočne odoslané hlavičky, jedno odmietnutie a zákaz opakovania; canary v tele a zakázaných hlavičkách sa nesmie dostať do stavu ani logu. Existujúca regresia stiahnutia cien teraz zahŕňa aj challenge na `info` a handshake.
+
+| Overenie tejto vetvy | Python | Pozorovaný výsledok |
+|---|---|---|
+| `python -m surebet.tests` | 3.11.15 aj 3.14.9 | rc 0; Fortuna LIVE 22 scenárov, vrátane nových regresií; aj existujúce testy inšpektora |
+| `python -m surebet.fortuna_validation.tests` | 3.11.15 aj 3.14.9 | rc 0, všetky offline regresie prešli |
+| `python .omp/skills/bookmaker-integration/scripts/check_integration.py fortuna` | 3.11.15 aj 3.14.9 | rc 0, 15 riadkov evidence, stale 0; mapovanie a tabuľka pokrytia sa nemenili |
+| izolované `python -m surebet.main --demo --once`, prázdne všetky štyri `TELEGRAM_*` | 3.11.15 aj 3.14.9 | rc 0, 4 zápasy / 4 surebety / 4 správy iba do konzoly |
+| `python -m surebet.fortuna.e2e`, HTTP a WS iba na localhost | 3.11.15 aj 3.14.9 | rc 0; PREMATCH 59 zápasov s detailom aj fallbackom; LIVE 41 trhov / 135 výsledkov / 19 suspendovaných, 88 zaznamenaných správ; reconnect vyžaduje novú snímku |
+| skutočné CLI `BOOKMAKERS=fortuna FORTUNA_LIVE=1 python -m surebet.ingestion serve` + samostatné `surebet.inspector --only-export`, transporty presmerované iba na `devmock` localhost; oba limity 0,5 s, posunutý iba čas zaznamenaných zápasov | 3.14.9 | PREMATCH použiteľný: 1 šport / 9 súťaží / 59 zápasov / 177 trhov / 472 výsledkov, pending 0, expirované trhy 0, vek potvrdenia medián 16,2 s / max 30,8 s. LIVE použiteľný: 1 zápas / 41 trhov / 135 výsledkov (116 ponúkaných), vek 1,2 s; 30 neklasifikovaných trhov zachovaných. Inšpektor exportuje 59 PREMATCH / 1 LIVE Event, LIVE finálne ceny `{1: 1.2, 2: 3.6}`; WS bez Origin; oba procesy rc 0 |
+
+Z `fortuna/e2e.py` odstránená zastaraná rovnosť `Quote.expires == updated + 120`: most už platnosť skracuje aj lehotou zdravia zdroja (`bridge._event`), preto nejde o všeobecnú záruku. Produkčné správanie expirácie sa nemenilo.
+
+Vyššie uvedená sada je offline/localhost overenie pred živým meraním. R9 v tejto fáze ešte nebola povolená; jej následné samostatné povolenie, výsledok a zmena predvoleného PREMATCH výkonu sú uvedené nižšie.
+
+
+## Natívny zber – autorizované živé overenie (17.–18. 11. 2026)
+
+Používateľ výslovne povolil reálne testovanie. Žiadne obchádzanie ochrany, Chrome, rozšírenie, browser UA ani prihlasovanie. Odmietnutie 401/403/429 alebo challenge znamená STOP; v tejto úvodnej fáze PREMATCH aj LIVE REST odstup zostal 0,5 s. R9 v nej ešte neprebehla.
+
+- **L1:** jeden `GET https://ws-offer.ifortuna.sk/stomp/info`, HTTP 200, 67,3 ms; verejné metadáta `websocket=true`, `cookie_needed=true`, `origins=["*:*"]`. Samotné `cookie_needed` nedokazuje potrebu prihlásenia.
+- **L2:** jeden natívny WS, STOMP `CONNECTED`, dva globálne odbery, prijaté správy. Potom čisté zastavenie bez opakovania či odmietnutia. Zámerne ešte nešlo o dôkaz detailných cien.
+- **Celý CLI:** 303,41 s vrátane zastavenia, Python 3.14.9; `BOOKMAKERS=fortuna FORTUNA_LIVE=1 python -m surebet.ingestion serve`, bez športových filtrov, plus samostatný `surebet.inspector --only-export`. Iba lokálne porty exportu/inšpektora boli zvolené voľné; upstreamy boli skutočné Fortuna REST/WS. Oba procesy rc 0.
+
+Posledné odčítanie **inšpektora** v tomto behu (približne t + 299 s; dynamická ponuka):
+
+| Metrika | PREMATCH | LIVE |
+|---|---:|---:|
+| Použiteľnosť zdroja | áno, degraded | áno, connected |
+| Zozbierané / známe zápasy | 172 / 1 979 | 104 / 114 |
+| Zozbierané športy / súťaže | 11 / 41 | 10 / 47 |
+| Trhy / výsledky | 5 448 / 13 174 | 4 159 / 8 309 |
+| Čakajúce zápasy | 1 807 | 2 |
+| Expirované trhy | 0 | 0 |
+| Vek potvrdenia: medián / maximum | 58,9 / 103,3 s | 1,4 / 1,4 s |
+| Event / Quote pre engine cez skutočný most | 156 / 1 211 | 82 / 584 |
+
+Vek LIVE potvrdenia vychádza z kontinuity prijímaného socketu, **nie** z času poslednej zmeny každej ceny ani z merania end-to-end latencie.
+
+Posledná uložená diagnostika runtime bola staršia než odčítanie inšpektora (približne t + 276 s): jeden WS, žiadny reconnect/terminálna chyba, 114 detailných odberov, 248 úspešných LIVE REST snímok a nula chybných; prijatých 44 381 `market_update`, 7 932 `market_delete`, 312 aktualizácií a 9 odstránení zápasu. Parser nehlásil neplatný LIVE trh/výsledok/kurz. Stav zahŕňal aj 10 zápasov `has_markets_false`, preto počet použiteľných nemusí dosiahnuť počet objavených. Neoverené významy zostali v kontrakte: inšpektor mal 3 844 neklasifikovaných LIVE trhov. Transport inšpektora: jedna snímka a 296 delt na zdroj, nula medzier/resyncov.
+
+REST reconciliácia odstránila 64 trhov v 108 obnovách. Nie je to dôkaz bezstratového WS ani presne zmeranej lehoty odstránenia: bez sekvencie trhu zostáva potrebná reconciliácia a konzervatívne blokovanie konfliktu REST/WS.
+
+PREMATCH diagnostika: dopyt 2,67 req/s oproti kapacite 2 req/s; predpoklad samotného prechodu 1 975 detailov 987,5 s **bez** objavovania a obnovy. Posledná minúta 119× HTTP 200, 1,983 req/s, p95 101,4 ms; za dovtedajší beh boli aj dve 404 zoznamov zápasov. Päťminútové meranie nepotvrdilo úplný prvý prechod ani plošnú čerstvosť. Ostatné nezbierateľné typy ponuky a významové medzery naďalej platia podľa `COVERAGE.md`.
+
+**Konkrétne ceny cez celý reťazec (18. 11.):** samostatný 125,73-sekundový CLI/inšpektor beh iba pre stolný tenis zachytil 4 579 zmien ceny rovnakého `(fixture_id, market_id, selection_id)` medzi lokálnymi odčítaniami kontraktu, pri otvorených výsledkoch a novom transporte `WS:ws-market`. Ide o pozorované prechody, nie počet jedinečných výsledkov ani všetkých správ. Napríklad `ufo:mtch:1xt-0w9` / `ufo:mkt:1xt-0w9-03l`: výsledok `ufo:opt:1xt-0w9-03l-00` sa zmenil z 1,75 na 1,95 a opačná strana z 1,95 na 1,75; `/api/raw` samostatného inšpektora potvrdilo nové ceny 1,95 / 1,75 aj WS pôvod. Na konci 128/128 PREMATCH a 15/16 známych LIVE zápasov, 494 LIVE trhov / 1 054 výsledkov, pending 0, žiadne expirované trhy; most dal 15 LIVE Event / 30 Quote. Oba procesy rc 0, žiadne odmietnutie. Toto je športovo ohraničený dôkaz aktualizácie, nie dôkaz plošného pokrytia.
+
+Verejné reporty mimo repozitára: `/tmp/fortuna-native-20261117-live-report.json` a `/tmp/fortuna-native-20261118-price-proof-final.json`. Dva skoršie pomocné price-observer behy používali nesprávny filter reprezentácie stavu/transportu; ich nulový výsledok nie je dôkaz ticha WS. Opravený pozorovateľ používa kontraktové `open` a natívny pôvod `WS:…`; produkčný collector sa kvôli tomu nemenil.
+
+**Záver 403:** nový spoločný variant „bez Origin + pravdivý UA“ fungoval. Historickú príčinu nemožno pripísať jednej z týchto zmien; nebol vykonaný ablačný test ani zopakované odmietnutie. Úplné a celodenné pokrytie zostáva neoverené; PREMATCH R9 následne prešla po samostatnom povolení (nižšie).
+
+## Autorizovaná PREMATCH kapacita – R9 (18. 11. 2026)
+
+Rozpočet bol najviac 20 objavovacích a 240 detailných GET, do 8 req/s / 4 súbežných požiadaviek. Žiadny ďalší collector nebežal. Skutočne 9 + 240 = **249 GET**, všetky HTTP 200, celkom 66,71 s, bez odmietnutia, challenge, timeoutu alebo degradácie p95. Vzorka: 12 zápasov, po štyri z futbalu, tenisu a basketbalu; opakované detaily mali priemer približne 22 kB, teda nejde o záťažový test najväčších detailov.
+
+| Strop req/s | Súbežnosť | Detaily | Nameraná rýchlosť štartov req/s | p50 ms | p95 ms |
+|---|---|---|---|---|---|
+| 2 | 1 | 60 | 1,987 | 85,863 | 115,622 |
+| 4 | 2 | 60 | 3,946 | 75,089 | 114,408 |
+| 6 | 4 | 60 | 5,881 | 75,384 | 112,319 |
+| 8 | 4 | 60 | 7,782 | 76,205 | 109,911 |
+
+Odporúčanie existujúcej sondy: polovica súbežnosti a dvojnásobný odstup posledného čistého kroku → `FORTUNA_WORKERS=2`, `FORTUNA_MIN_INTERVAL=0.25`, najviac 4 req/s. To sú nové predvolené hodnoty v `config.py`/`.env.example`; existujúca `.env` sa neprepisuje. Čistý posledný krok je strop merania, nie maximum servera ani povolenie automaticky ďalej zrýchľovať. LIVE REST zostáva najviac 2 req/s.
+
+Pred meraním sa opravila sonda: pôvodný `_ramp_step` odoslal celý vopred naplánovaný krok aj po odmietnutí. Deterministická regresia najprv zlyhala (po prvom 401 vykonala šesť volaní), po oprave prešla na oboch Python verziách pre 401/403/429/500/timeout/neplatný JSON. Teraz sa dopĺňa len okno rozbehnutých požiadaviek a po STOP sa fronta už nedopĺňa. Report: `/tmp/fortuna-native-20261118-r9-report.json`.
+
+## Autorizovaný celý natívny CLI – PREMATCH 4 req/s (18. 11. 2026)
+
+Skutočný `python -m surebet.ingestion serve` s `BOOKMAKERS=fortuna FORTUNA_LIVE=1`, bez filtrov športov, a samostatný `python -m surebet.inspector --only-export` bežali **1 172,86 s vrátane ukončenia**. PREMATCH: odstup 0,25 s / 2 workery; LIVE REST: 0,5 s / 2 workery; jeden natívny WebSocket, žiadny prehliadač ani prihlasovacia session. Obe aplikácie skončili riadnym SIGINT s kódom 0.
+
+Rozpočet dodržaný: **6 099 GET z povolených 7 500**, jeden WS upgrade; 6 089 HTTP 200 a 10 HTTP 404 na katalógových cestách športov/turnajov (nie na detailoch). Bez 401/403/429/5xx, challenge, timeoutu alebo iného STOP. Počítanie a okamžitý STOP vynucoval dočasný guard mimo aplikácie; pred behom bol offline overený pre vyčerpanie rozpočtu, odmietnutie/challenge aj druhý upgrade.
+
+Koncový pohľad **Odds Inspector** (`final_diag.sources` v reporte; natívny stavový súbor je o niekoľko sekúnd starší):
+
+| Ukazovateľ | PREMATCH | LIVE |
+|---|---|---|
+| Zdroj | usable, ok | usable, connected |
+| Športy so zozbieranými zápasmi | 24 | 11 |
+| Súťaže so zozbieranými zápasmi | 366 | 44 |
+| Zozbierané / známe zápasy | 2 125 / 2 125 | 120 / 127 |
+| Trhy | 128 462 | 2 167 |
+| Výbery | 290 257 | 5 909 |
+| Aktuálne ponúkané výbery | 290 029 | 5 387 |
+| Čakajúce zápasy | 0 | 3 |
+| Expirované zápasy / stale trhy | 0 / 0 | 0 / 0 |
+| Vek potvrdenia: medián / maximum | 606,6 / 902,8 s | 1,2 / 1,2 s |
+| Neklasifikované, ale zachované trhy | 111 801 | 1 992 |
+| Engine: použiteľné Event / Quote | 1 590 / 28 337 | 99 / 332 |
+| Snímky / delty na zdroj | 1 / 1 156 | 1 / 1 156 |
+| Medzery / resync / nedostupný export | 0 / 0 / 0 | 0 / 0 / 0 |
+
+Prvé pokrytie všetkých vtedy známych PREMATCH zápasov detailom: natívne **807,5 s**, inšpektor ho zachytil po **809,4 s** (približne 13,5 min). Posledný natívny stav: dopyt 3,284 req/s, kapacita 4 req/s, `overloaded=False`; za posledných 60 s 3,9 req/s a p95 HTTP 113,3 ms. Sedem detailov bolo tesne po plánovanom termíne obnovy (najviac 1,8 s), nie po expirácii. Celkové PREMATCH p95 veku detailu bolo 864,3 s; globálny vek je zmes obnovovacích pásiem a úvodného prechodu, nie latencia zmeny ceny.
+
+LIVE: jedno STOMP spojenie, žiadny reconnect, 1 256 úspešných REST snímok / 0 zlyhaní; 147 791 prijatých `market_update`, 15 669 `market_delete` a 39 `fixture_delete`. Ide o počty správ, nie jedinečných zmien cien. Reconcile odstránil ďalších 454 trhov; to **nepotvrdzuje bezstratový upstream** a REST dorovnanie zostáva potrebné. Natívny stav evidoval aj 23 AMBIGUOUS trhov a 6 zápasov s `has_markets_false`; tieto počty sú z iného okamihu než koncový Inspector a nevysvetľujú presným súčtom rozdiel 120/127. LIVE vek potvrdenia je potvrdenie kontinuity socketu, nie nezávisle zmeraná latencia zmeny ceny.
+
+**Rozsah tohto historického behu nebol celá Fortuna.** Katalóg mal 38 položiek športov, z nich 28 s `MATCHES`; vtedajšia cesta nezbierala 10 non-MATCHES športov a 29 non-MATCHES súťaží. PREMATCH 2 125/2 125 znamená objavené oprávnené zápasy, nie outright stávky ani nezávislý menovateľ celého webu. LIVE mal koncovú medzeru 7 položiek; do dnešného auditu sa nezachoval spoločný zoznam natívnych ID z REST a exportu, preto ju nemožno spätne priradiť jednotlivým zápasom.
+
+Report `/tmp/fortuna-native-20261118-capacity-report.json`, počítadlá `/tmp/fortuna-native-20261118-capacity-audit.json`, audit ciest/stavov `/tmp/fortuna-native-20261118-capacity-audit.jsonl`. Collector: 0 warnings / 0 errors; Inspector: 1 warning / 0 errors (text warningu pomocný report nezachoval), koncové transportné počítadlá bez medzery/resync/nedostupnosti. Aktuálna offline matica a historické výsledky baseline sú oddelené v nasledujúcej sekcii.
+
+## Autorizovaná kontrola vetiev PREMATCH (19. 11. 2026)
+
+Dve ohraničené kontroly vykonali spolu 16 GET (12 + 4), všetky HTTP 200, najviac 1 req/s,
+bez WebSocketu. Koreň PREMATCH katalógu mal 41 športov: 20 `MATCHES`, 9 `MATCHES`/`OUTRIGHTS`,
+1 iba `OUTRIGHTS` a 11 `RACES`. Súčet `fixturesCount` bol 2 579 položiek všetkých režimov,
+nie nezávislý počet spracovaných PREMATCH udalostí.
+
+| Odpoveď | Dôkaz |
+|---|---|
+| `/tournament/{id}/outrights` | `ufo:otrt:22d-000` v outright-only turnaji (1 trh, 15 výberov); `ufo:otrt:1vv-000` v zmiešanom (1 trh, 10 výberov, stále `PREMATCH` aj po čase začiatku). |
+| `/sport/{id}/races` | Hierarchia kategórií/súťaží a 2 PREMATCH dostihy v `ufo:sprt:29`; iný šport `ufo:sprt:13` vrátil 11 súťaží a 60 PREMATCH dostihov. |
+| `/markets/api/v1_0/fixture/{id}/markets` | Dva dostihové detaily mali 3 trhy/30 výberov a 2 trhy/14 výberov; v oboch boli aj trhy mimo overview. Rovnaká cesta fungovala pre oba outrighty. |
+| `/live/sports` | Všetkých 16 vtedy kladných športov (132 deklarovaných položiek) malo iba `MATCHES`. Neoveruje budúce LIVE outrighty alebo dostihy. |
+
+Natívny PREMATCH používa samostatné autoritatívne zoznamy a existujúci scheduler bez zmeny tempa.
+Outrighty a dostihy sa exportujú s dostupnosťou a cenami, ale bez sémantiky pre arbitráž.
+Offline regresia `test_non_match_catalogue_uses_independent_authoritative_lists` pokrýva aj odstránenie
+iba z vlastnej vetvy a bežný detail po čase začiatku. Pri LIVE je REST snímka viazaná na rezerváciu
+aktuálnej relácie: neskorý úspech ani chyba z predošlého socketu nemení nové dáta či backoff
+(`test_runtime_discards_snapshot_from_previous_session`).
+
+## Autorizovaný prevádzkový audit s nezávislými REST kontrolami (19. 11. 2026)
+
+Natívny PREMATCH aj LIVE runner, `/odds/v1`, samostatný Odds Inspector `5077ff8`, bez prehliadača.
+Koniec po 1 193,5 s: 6 797 z povolených 7 200 GET vrátane kontrol (4 616 PREMATCH, 2 181 LIVE;
+6 786 × HTTP 200, 11 katalógových 404), dva WS upgrady, najviac jeden súčasne. Bez odmietnutia,
+challenge, timeoutu alebo neplánovaného odpojenia. Živé meranie prebehlo **pred** opravou striedania
+LIVE katalógu a snímok a sprísnením validácie; tieto opravy majú offline dôkaz, nie druhý živý beh.
+
+| Nezávislá kontrola | PREMATCH | LIVE |
+|---|---:|---:|
+| Katalógové GET a udalosti daného režimu | 583; 2 472 (z 2 593 všetkých režimov) | 99; 137 |
+| Športy / súťaže s udalosťou daného režimu v referencii | 35 / 462 | 14 / 74 |
+| Z referencie v exporte pri porovnaní | 2 457 | 109 |
+| Chýbajúce referenčné / navyše v exporte | 15 / 12 | 28 / 2 |
+| Detailné vzorky; referenčné trhy / výbery | 17; 367 / 1 181 | 8; 224 / 612 |
+| Trhy iba v referencii / iba v Inspectore | 8 / 8 | 5 / 14 |
+| Zhoda porovnateľných ponúkaných cien a stavov | 1 163 / 1 173 | 512 / 530 |
+| Koncový Inspector: udalosti / športy / súťaže | 2 469 / 35 / 463 | 112 / 13 / 61 |
+| Koncový Inspector: trhy / výbery | 183 665 / 412 704 | 2 284 / 6 484 |
+
+Odlišné časy požiadaviek a exportu nie sú simultánny snímok. Nezávislá enumerácia používala rovnaké
+verejné rozhrania, nie interný stav collectora; neobíde obmedzenia ani nezistiteľné vetvy týchto rozhraní.
+PREMATCH referencia našla aj 121 položiek v LIVE režime, oddelených od menovateľa. Export obsahoval
+všetkých 91 outrightov, všetkých 67 dostihov a 35/35 športov s PREMATCH udalosťou; spoločných súťaží
+bolo 461/462. Z 15 chýbajúcich udalostí malo 11 katalógový `hasMarkets=false`. Štyri ACTIVE s trhmi:
+`ufo:mtch:1xv-1qx` a `ufo:mtch:1xv-1r5` dostali HTTP 200 na detaile (telo v audite nie je,
+príčina neznáma). `ufo:mtch:1xv-0n0` medzi čítaním referencie a porovnaním prešiel uvedeným
+časom štartu, čo je doklad prechodu v čase, nie dôkaz LIVE zaradenia. Pre `ufo:mtch:1xu-2vo`
+collector po 404 na `/tournament/ufo:tour:0x-0ir/matches` pri 116,3 s zoznam do konca znovu
+nenačítal; referencia dostala HTTP 200 pri 782 s. Tento prípad má medzeru v obnove katalógu.
+Všetkých osem rozdielnych PREMATCH trhov bolo na `ufo:mtch:1xq-0zy`. Deväť kontrolných detailov z
+non-MATCHES (6 outrightov, 3 dostihy) malo zhodné ID trhov a výberov. V spoločných trhoch oboch
+režimov nechýbalo ID výberu; pri trhoch iba v referencii chýbalo 8 PREMATCH a 10 LIVE výberov.
+
+LIVE collector objavil **137/137** referenčných ID. Na konci nezávislej enumerácie z 28 mimo exportu
+boli štyri už odstránené, osem bez kvalifikovanej snímky, štrnásť iba s `hasMarkets=false` a dve
+bez snímky aj s týmto príznakom. Deväť zo 74 referenčných súťaží v tomto porovnaní nebolo v exporte.
+Kontrolné REST detaily ukázali päť trhov iba v referencii (štyri na `ufo:mtch:1xs-07p`, jeden
+na `ufo:mtch:1xu-05m`). Rozdiely nevysvetľujeme automaticky ako chybu mapovania ani ako očakávanú
+zmenu ponuky. Krátky beh utiahol špičku **142 súčasných trhových odberov** bez dosiahnutia
+konfiguračného stropu; 10 prechodov LIVE katalógu, 1 239 REST snímok pre 184 rôznych ID a 800
+reconcile (338 odstránení trhov). Nejde o potvrdenie 500 odberov ani bezstratového streamu.
+
+**Obnova:** úmyselné lokálne odpojenie aktívneho WS pri t+433 s. Collector označil LIVE za
+nepoužiteľný do 0,71 s a pozorovaný Inspector do 1,71 s. Nový HTTP 101 po 6,11 s; dve čerstvé
+udalosti po 8,75 s v collectore a po 9,76 s v Inspectore. Po 122,6 s bolo v collectore 118
+použiteľných udalostí. Trvalá história Inspectora obsahovala 89 331 `price_up`, 83 651 `price_down`,
+28 060 `sel_status`, 281 `event_removed`, 14 383 `market_removed`, jeden `src_unusable` a dva
+`src_usable`. Počty zahŕňajú zmeny pri opätovnom snímkovaní; nie sú počtami nezávisle
+overených pohybov cien u stávkovky.
+
+**PREMATCH plánovanie:** prvý detail začal pri 144,9 s; prvá vzorka bez čakajúceho oprávneného
+detailu pri 916,3 s (predošlá pri 886,9 s ešte 31 čakala). Do 916,3 s začalo 2 536 detailov a
+761 katalógových GET collectora, vrátane opakovaní. Pri 2 472 položkách je dolná hranica iba
+pre detaily 618 s pri 4 req/s. V závere vek detailu p50 573,7 s, p95 875,8 s, max 1 040,2 s,
+0 po termíne, 0 expirovaných, dopyt 3,587 req/s. Z 2 499 rôznych detailov sa 443 čítalo aspoň
+dvakrát; globálny vek nie je interval obnovy ani priamo porovnateľný s historickými 606,6 s.
+Celé opakované PREMATCH prechody, denná špička a 24 hodín neboli preukázané.
+
+**Potvrdená brzda:** v piatich bežných LIVE prechodoch boli medzi štartmi plánovaných snímok
+medzery 43,8–74,6 s. Nový plánovač posiela splatné snímky aj medzi katalógovými GET pri spoločnom
+strope 2 req/s; pri dvoch workeroch necháva kapacitu pre katalóg. Katalóg začatý pred novšou WS
+správou už nezvráti jej dostupnosť ani neodstráni udalosť. Dôkaz: `test_runtime_initial_snapshot_progresses_during_catalogue_refresh`,
+`test_older_catalogue_does_not_reverse_live_market_availability` a lokálny E2E; účinok na oneskorenie
+a pokrytie reálnej ponuky sa ešte nemeral. PREMATCH tempo ani TTL sa kvôli agregovanému mediánu nemenili.
+
+Lokálne dôkazy v ignorovanom `assets/fortuna-operational/20261119-short/`: `operational.jsonl`
+(fyzické požiadavky, natívne ID a kontroly pred/po exporte), `inspector_history/FortunaSK.sqlite`
+(trvalá história).
+
 ## Spustené overenia
+
+### Aktuálna vetva – offline matica (19. 11. 2026)
+
+Na 3.11.15 aj 3.14.10 prešli `python -m surebet.tests`, `python -m surebet.fortuna_validation.tests`,
+`python -m surebet.fortuna.e2e`, integračná brána aktuálneho skillu s `--inspector` na `5077ff8`
+(15 riadkov evidence, 0 stale) aj izolované `python -m surebet.main --demo --once`
+(4 zápasy, 4 surebety, Telegram vypnutý). E2E použil len localhost: PREMATCH 59 udalostí / 177 trhov,
+LIVE 41 trhov / 135 výberov / 19 suspendovaných vrátane obnovy v druhej relácii.
+
+### Predchádzajúca offline matica (18. 11. 2026)
+
+| Príkaz | Interpret | Výsledok |
+|---|---|---|
+| `python -m surebet.tests` | 3.11.15 aj 3.14.9 | rc 0; vrátane Fortuna LIVE regresií handshake, bezpečnej diagnostiky, challenge/STOP a rampy pri 1 aj 4 súbežných požiadavkách |
+| `python -m surebet.fortuna_validation.tests` | 3.11.15 aj 3.14.9 | rc 0, offline regresie prešli |
+| `python -m surebet.fortuna.e2e` | 3.11.15 aj 3.14.9 | rc 0; HTTP/WS iba localhost, PREMATCH 59 zápasov / 177 trhov, LIVE 41 trhov / 135 výsledkov / 19 suspendovaných, reconnect s novou REST snímkou |
+| `python .omp/skills/bookmaker-integration/scripts/check_integration.py fortuna` | 3.11.15 aj 3.14.9 | rc 0, evidence 15 riadkov / stale 0; fixture tabuľky v `COVERAGE.md` sa nemenili |
+| izolované `python -m surebet.main --demo --once` | 3.11.15 aj 3.14.9 | rc 0; dočasný CWD, `PYTHONPATH` na repo, prázdne všetky štyri `TELEGRAM_*`; 4 zápasy / 4 surebety / 4 konzolové správy |
+| `check_inspector.py fortuna --root <tento strom> --inspector <feat/odds-inspector-history @ 5077ff8>` (skill `feat/bookmaker-skill-inspector @ b1595c2`) | 3.11.15, offline | `OK: fortuna passes the Odds Inspector compatibility check (contract + inspector E2E, …)`, rc 0 |
+| `check_integration.py fortuna --root … --inspector …` (rovnaký skill) | 3.11.15 | pred doplnením sekcie `MIGRATION PENDING`, rc 2 (evidence 15 riadkov, stale 0, inspector OK); po doplnení `OK: surebet/bookmakers/fortuna passes the integration gate …`, rc 0 |
+
+### Historické overenia baseline (do 17. 11. 2026)
+
+Nasledujúca tabuľka zachováva staršie výsledky vrátane browser mockov a simulácií; nie je novým overením poslednej verzie tejto vetvy.
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
@@ -45,27 +263,60 @@ Vstup bez novej premávky na Fortunu: `ingest_status.json` používateľovho beh
 
 ## Pokrytie
 
-- **Objavovanie:** deklarovaný rozsah sa porovnáva so zozbieraným cez `Coverage`/`coverage.measure`; proti reálnej ponuke je bez nezávislého menovateľa NEOVERENÉ (detaily v `COVERAGE.md`).
+- **Objavovanie:** krátky nezávislý REST prechod doložil konkrétny rozsah a rozdiely podľa natívnych ID (audit vyššie). Nepokrýva všetky časy a nepreukazuje úplnosť mimo známych rozhraní.
 - **Trhy:** zbierajú sa všetky trhy a výsledky, ktoré parser pozná; `Semantics` má 5 hokejových typov, 10 futbalových typov prenesených z produkčného providera (vyhodnotenie neoverené) a pravidlá podľa presného názvu (`COVERAGE.md`, „Sémantika trhov“). Hokejové handicapy `0w-04`/`0w-0e` zámerne bez sémantiky – produkčné pravidlo na reálnych dátach nikdy nezabralo.
 - **Aktualizácie:** PREMATCH detail je autoritatívna plná náhrada, prehľad doplnkový kanál; LIVE WS náhrada celého trhu s oknom a AMBIGUOUS blokovaním (`INTEGRATION.md`, „Úvodný stav a priebežné aktualizácie“).
 - **Obnova po výpadku:** `Health.usable=False` pri mŕtvom vlákne, HTTP pauze (401/403/429) a terminálnom WS; strata kontinuity (`epoch`/`after`) vyžaduje novú snímku (testy vymenované v `COVERAGE.md`, „Čerstvosť a obnova“).
 - **Falošné arbitráže:** trh bez doloženého významu sa neporovná, dva trhy s rovnakým kľúčom sa vyradia oba (`duplicate_key`); dôkaz je v `bridge.py` a v testoch `bookmakers/fortuna/tests.py`.
 
+## Kompatibilita s inšpektorom kurzov
+
+Príkaz (18. 11. 2026, Python 3.11.15, offline, bez prevádzky k Fortune): `python .omp/skills/bookmaker-integration/scripts/check_inspector.py fortuna --root <tento strom> --inspector <feat/odds-inspector-history @ 5077ff8>` zo skillu `feat/bookmaker-skill-inspector @ b1595c2`. Výsledok rc 0:
+
+```
+note: identity FortunaSK family=Fortuna
+note: prematch: 62 fixtures, 394 markets (176 unclassified) lossless over /odds/v1
+note: live: 5 fixtures, 76 markets (36 unclassified) lossless over /odds/v1
+note: contract: no-op delta empty, duplicate/out-of-order ignored, gap -> unusable -> snapshot, restart -> snapshot, suspended/unusable excluded from arbitrage
+note: burst: 40 rounds x 65 fixtures settled in 0.3 s
+note: inspector E2E: tab/family/sources/tree/event (214 markets, 176 unclassified) ok; price move, suspend, reopen, redefine, stale, removal, unusable, burst, outage, collector restart, inspector restart with history, 0 outbound connections
+```
+
+Skript posunul časy záznamov na „teraz“ a ceny menil deterministicky – dokazuje kompatibilitu kontraktu a inšpektora, nie správnosť kurzov Fortuny. Reálne behy 17.–18. 11. používali staršiu verziu; audit 19. 11. použil `feat/odds-inspector-history` @ `5077ff8` a porovnal natívne ID, ceny, stavy, odstránenia a obnovu s nezávislými požiadavkami.
+
+| # | Požiadavka | Stav a dôkaz |
+|---|---|---|
+| 1 | Karta sa objaví sama; `INFO.bookmaker` jedinečný, `INFO.family` = spoločnosť | overené: E2E tab + family (`FortunaSK`/`Fortuna`) |
+| 2 | PREMATCH a LIVE ako samostatné zdroje; nepodporovaný/blokovaný režim hlásený | overené: oba zdroje v E2E; 403 LIVE ako nepoužiteľný s problémom (localhost smoke vyššie), `test_prematch_unusable_when_thread_dies_or_http_is_blocked`, `test_live_coverage_gaps_and_unusable_states` |
+| 3 | Športy, súťaže, zápasy, trhy, výbery, ceny, natívne ID iba zo zdroja | overené: bezstratový kontrakt (počty vyššie), E2E strom/detail, reálne vzorky a rozdiely v audite 19. 11. |
+| 4 | Pokrytie deklarované/čakajúce/úplné a `Health` po zdrojoch | overené: `test_prematch_coverage_gaps_list_every_restriction`, `test_coverage_reports_pending_detail_and_navigation_queue` |
+| 5 | Snímka → delty → epocha/seq → resync | overené: kontrakt + E2E výpadok/reštart; `test_live_snapshot_heartbeat_and_session_loss`, `test_collector_restart_resnapshots_without_duplicates` |
+| 6 | Pohyb ceny s predchádzajúcou/aktuálnou hodnotou; bez umelej zmeny | offline no-op delta a E2E; reálne 18. 11. 1,75 → 1,95 cez `/api/raw`, 19. 11. trvalá história a nezávislé vzorky |
+| 7 | Pozastavenie, znovuotvorenie, redefinícia, odstránenie, staroba | overené E2E; `test_fixture_leaving_offer_is_removed_on_scanner_side`, `test_prematch_stale_beyond_double_tier_is_reported`, `test_started_prematch_is_rejected_with_reason` |
+| 8 | Stav hlásený zdrojom oddelený od odvodenej čerstvosti | overené: E2E stale vs. suspended/unusable |
+| 9 | Nezávislé stávkovky a technické zdroje jednej rodiny oddelené | overené: E2E kontrolná stávkovka; natívny (`prematch`/`live`) a browser zber (`browser-prematch`/`browser-live`) majú odlišné zdroje, súbežne sa nespúšťajú |
+| 10 | Každý zozbieraný typ trhu zachovaný, neklasifikované s `note` | overené: kontrakt bezstratovo vrátane 212 neklasifikovaných, `test_mapping_keeps_every_market_with_reason` |
+| 11 | Trhy bez overeného vyhodnotenia nejdú do arbitráže | overené: kontrola mostu + E2E `key=null`; `duplicate_key` v `bridge.py` |
+| 12 | Samostatné pruhy a trvalá história | overené: E2E reštart inšpektora s históriou + pruh kontrolnej stávkovky |
+| 13 | Inšpektor nespôsobí žiadnu požiadavku na stávkovku | overené: E2E 0 odchádzajúcich spojení; `surebet/inspector` nevolá `refresh` (`test_verify_before_alert` iba scanner) |
+| 14 | Veľký objem, prerušenia, reconnect bez stratených/vymyslených zmien | offline burst 40 × 65 za 0,3 s a E2E; reálny reconnect 19. 11. obnovil zdroj z nových snímok. Bezstratovosť upstreamu ani celodenná záťaž nepreukázané. |
+| 15 | Táto tabuľka a výstup skriptu sú vo VERIFICATION.md | overené po doplnení: `check_integration.py fortuna --inspector …` |
+
 ## Neoverené predpoklady
 
-- **Správanie reálnej stránky a limity po opravách** – po opravách nešla na Fortunu žiadna požiadavka. Overenie: nový beh v procese a porovnanie `python -m surebet.ingestion status` / inšpektora s diagnózou 17. 11.; probe `python -m surebet.fortuna.probe r1/r5/r9/r10` (spúšťa človek, mimo bežiaceho scannera, pri 403/429 okamžitý koniec) a tieňový beh `r7` so scannerom a prázdnymi `TELEGRAM_*`.
+- **Dlhodobá záťaž a iné prostredia** – krátke natívne behy aj R9 prešli, ale celodenná stabilita, najväčšie detaily, maximálny počet WS odberov a pravidlá prístupu z inej IP overené nie sú. Ďalšia kapacitná skúška vyžaduje vlastné povolenie a rozpočet.
 - **Chromium E2E browser zberu** – výsledok lokálneho behu proti mocku je v tabuľke vyššie; reálny beh browser zberu existuje z 15. 11. 2026 (`docs/fortuna-spustenie.md` §13), nie po týchto opravách.
-- **Natívny LIVE** – reálne odmietnutý (HTTP 403 na handshake WS); presné pravidlo Cloudflare/servera sa offline dokázať nedá. Natívny PREMATCH po oprave plánovača: čerstvosť a podiel expirovaných zápasov sú zo simulácie, nie z reálneho behu (NEOVERENÉ).
+- **Príčina pôvodného HTTP 403** – nový natívny handshake a dátová cesta fungujú; konkrétne pravidlo historického odmietnutia nebolo izolované. Nebol opakovaný odmietnutý variant ani použitá browser identita/session.
 - **Význam neklasifikovaných trhov** (presný výsledok, hráčske trhy, handicap `0w-04`, rozdiel `fixturesCount`/outrighty) stojí na úsudku; overil by ho nový HAR z reálnej stránky a nové pravidlá + testy (probe R4).
-- **Plošná úplnosť katalógu** – `complete=True` tvrdí len dokončený prechod tým, čo sa objaviť dalo; nezávislý menovateľ neexistuje.
+- **Plošná úplnosť katalógu** – `complete=True` tvrdí len dokončený prechod tým, čo sa objaviť dalo. Nezávislý prechod 19. 11. našiel konkrétne rozdiely; nie je globálnym ani celodenným menovateľom.
 - **Vzdialený režim nemá `refresh`/`boost`** – platí preň len `INGEST_MAX_SEND_AGE_SEC`.
 
 ## Obmedzenia a zostávajúca práca
 
-**Integrácia nie je pripravená na ostrú prevádzku, kým sa neoverí proti reálnej stránke.** Offline suity, demo a loopback beh scannera sú hotové (tabuľka vyššie). Zostáva:
+**Natívny zber, aktualizácie a export do Odds Inspector boli overené proti reálnej stránke.** Nie je to dôkaz 100 % ponuky ani odporúčanie automaticky stávkovať. Zostáva:
 
-1. Nový natívny PREMATCH beh po oprave (`BOOKMAKERS=fortuna`, `FORTUNA_LIVE=0`) a porovnanie pokrytia/čerstvosti s diagnózou; LIVE cez browser zber (`python -m surebet.fortuna_validation --port 8768 …` + rozšírenie, export zapnutý v paneli, `INGEST_REMOTE=fortuna=http://127.0.0.1:8768`) – oboje spúšťa človek so súhlasom.
-2. Ručné overenie kapacity (mimo bežiaceho scannera): probe `r9` (súbežnosť REST) → `FORTUNA_WORKERS`/`FORTUNA_MIN_INTERVAL` (pri 2 req/s je dopyt plnej ponuky ~3,2 req/s), `r10` (kapacita WS) → `FORTUNA_LIVE_MAX_FIXTURES`, `r1`/`r5`.
+1. Po osobitne povolenom kratšom meraní finálnej verzie (medzery medzi LIVE snímkami, chýbajúce a zmenené ID, opakované PREMATCH obnovenia po pásmach) pripraviť celodenný tieňový beh so samostatným povolením, bez druhého collectora a bez odosielania Telegram správ.
+2. Samostatné overenie najväčších detailov a vyššieho počtu WS odberov, ak to bude potrebné. R9 potvrdila svoju vzorku do 8 req/s; predvolené tempo má 2× rezervu a nesmie sa svojvoľne zvýšiť.
 3. Tieňový beh scannera s prázdnymi `TELEGRAM_*`; porovnať `python -m surebet.ingestion status` s validačným dashboardom.
 4. Doklady vyhodnotenia (pravidlá stávkovky) pre trhy prenesené z produkčného providera; potom zmeniť ich `evidence` z „neoverené“.
 5. Pred odoslaním tipov s Fortunou skontrolovať `ingest_status.json` (`python -m surebet.ingestion status`) a `python -m surebet.ingestion explain fortuna <ufo:mtch:…>`.

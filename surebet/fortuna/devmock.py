@@ -39,7 +39,10 @@ class MockData:
         self.live_tournament = live["tournament"]
         sports = _load("structure_sports_all.json")
         self.hockey = dict(next(s for s in sports if s["id"] == "ufo:sprt:0w"))
-        self.tournaments = [dict(m["tournament"]) for m in self.matches.values()]
+        # Nahrávka obsahuje iba zápasy; v tomto mocku nedeclarujeme nezachytené outright vetvy.
+        self.hockey["features"] = ["MATCHES"]
+        self.tournaments = [dict(m["tournament"], features=["MATCHES"], fixturesCount=len(m["fixtures"]))
+                            for m in self.matches.values()]
         self.hockey["fixturesCount"] = sum(t["fixturesCount"] for t in self.tournaments)
         frames = [json.loads(line) for line in (FIX / "ws_1310.jsonl").read_text(encoding="utf-8").splitlines()]
         self.market_bodies = []                          # STOMP telá MARKET správ pre 1xn-0bo v poradí
@@ -65,7 +68,8 @@ class MockData:
             return 200, {"sport": self.hockey, "categories": [], "tournaments": self.tournaments}
         if path.startswith(f"{p}/tournament/") and path.endswith("/matches"):
             tid = path.split("/")[5]
-            return (200, self.matches[tid]) if tid in self.matches else (404, None)
+            return (200, {"tournament": next(t for t in self.tournaments if t["id"] == tid),
+                          "fixtures": self.matches[tid]["fixtures"]}) if tid in self.matches else (404, None)
         if path == "/markets/api/v1_0/fixtures/markets/overview":
             ids = [i for v in query.get("fixtureIds", []) for i in v.split(",")]
             return 200, {fid: self.overview.get(fid, []) for fid in ids}

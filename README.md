@@ -72,9 +72,28 @@ python -m surebet.ingestion explain fortuna <id zápasu>  # prečo trhy zápasu 
 ```
 
 Zapnutie v `.env`: `BOOKMAKERS=fortuna` (voliteľne `FORTUNA_LIVE=1`). Staršie zdroje Fortuny sa tým vypnú samy.
-Ak kurzy zbiera iný proces alebo stroj (napr. dashboard Fortuny v Chrome na porte 8768), scanner ich číta cez
-`INGEST_REMOTE=fortuna=http://127.0.0.1:8768`. Podrobnosti každej stávkovky sú v jej `INTEGRATION.md` a
-`COVERAGE.md` (`surebet/bookmakers/<kľúč>/`).
+Natívny zber PREMATCH aj LIVE bez Chrome, rozšírenia či prihlásenia:
+
+```bash
+BOOKMAKERS=fortuna FORTUNA_LIVE=1 python -m surebet.ingestion serve
+```
+
+Proces sám spustí REST objavovanie, PREMATCH detaily, LIVE REST snímky a jeden SockJS/STOMP WebSocket.
+Kontrakt `/odds/v1` poskytuje na `http://127.0.0.1:8770`; ďalší natívny collector súčasne nespúšťaj.
+Odds Inspector sa pripojí bez vlastného zberu:
+
+```bash
+python -m surebet.inspector --only-export --export http://127.0.0.1:8770
+```
+
+Scanner číta ten istý proces cez `BOOKMAKERS=fortuna` a
+`INGEST_REMOTE=fortuna=http://127.0.0.1:8770`; bez `INGEST_REMOTE` by spustil ďalší zber.
+Natívny LIVE bol overený reálnymi aktualizáciami a exportom do inšpektora, nie iba HTTP handshake.
+PREMATCH má po autorizovanej rampe R9 predvolený strop 4 požiadavky/s a 2 workery
+(`FORTUNA_MIN_INTERVAL=0.25`, polovica čistej rampy 8 req/s). Existujúce hodnoty v `.env` majú prednosť
+a nemenia sa automaticky. Prvý prechod celej ponuky stále trvá minúty; plošnú čerstvosť nesľubuje samotný
+rate limit. Výsledky a medzery: `surebet/bookmakers/fortuna/INTEGRATION.md`, `VERIFICATION.md`, `COVERAGE.md`.
+Browser collector na porte 8768 zostáva samostatná alternatíva, nie závislosť natívneho zberu.
 
 Ďalšiu stávkovku integruje agent v Oh My Pi skillom `bookmaker-integration`:
 `/skill:bookmaker-integration <názov> <adresa webu> [cesty k záznamom siete]`. Skill je v
@@ -94,6 +113,9 @@ python -m surebet.inspector.devsource --demo   # testovacie dáta bez stávkovky
 ```
 
 ## Tipsport.sk a iFortuna.sk
+
+Nasledujúci starší návod opisuje pôvodné providery (`PROVIDERS`), nie natívny adaptér
+`BOOKMAKERS=fortuna` uvedený vyššie; ten objavuje katalóg automaticky.
 
 Adaptéry čítajú verejné kurzy (prematch) z rovnakých JSON endpointov, aké používa ich web –
 bez prihlásenia. Ak by stávkovka požiadavky zablokovala, adaptér to len zapíše do logu;
@@ -192,8 +214,9 @@ Bet365 aj Tipsport idú cez jeden PulseScore kľúč (`PULSESCORE_KEY`). OddsPap
 | Krížovo 1X2 × dvojitá šanca (1 vs X2, 2 vs 1X, X vs 12) | – | 1X2 | dvojitá šanca |
 | Volejbal, esporty (víťaz) | – | áno | áno |
 
-Len čiary končiace na .5 (bez vrátenia stávky). *Fortuna posiela plnú ponuku trhov cez
-websocket, nie cez bežné API – zatiaľ nepodporované.
+Len čiary končiace na .5 (bez vrátenia stávky). *Tabuľka opisuje staršie zdroje. Adaptér
+`BOOKMAKERS=fortuna` uchováva aj plné REST detaily a LIVE aktualizácie; do arbitráže pustí iba
+trhy s doloženým významom a podporovanou čiarou, ostatné zostávajú v kontrakte a inšpektore.
 
 ## LIVE surebety
 
