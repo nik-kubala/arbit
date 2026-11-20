@@ -30,6 +30,9 @@ S reálnymi dátami:
 2. `cp .env.example .env` a doplň `ODDS_API_KEY`.
 3. `python -m surebet.main --once` – jedno skenovanie, alebo bez `--once` dookola.
 
+Na samostatné diagnostické pozorovanie adaptérov bez scanneru a Telegramu použi
+[lokálny Odds Inspector](docs/odds-inspector-lab.md).
+
 ## Telegram bot
 
 1. V Telegrame napíš **@BotFather** → `/newbot` → dostaneš `TELEGRAM_TOKEN`.
