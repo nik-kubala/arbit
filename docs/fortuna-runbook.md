@@ -149,6 +149,13 @@ Sledovanie stavu LIVE počas behu:
 - `adapter.live.ws.subscriptions.overflow` = 0 (inak zvýš `FORTUNA_LIVE_MAX_FIXTURES`),
 - `adapter.live.sync.metrics` = latencia snímok a správy/min (tu vidíš, ako často sa to reálne obnovuje),
 - `adapter.prematch.http.metrics` = počet 429/5xx (tu spoznáš preťaženie).
+- `adapter.prematch.coverage.detail_results` (všetky oprávnené PREMATCH udalosti) a
+  `adapter.live.sync.snapshots.detail_results` (známe nezmazané LIVE udalosti v aktuálnej relácii)
+  rozlišujú posledný výsledok REST detailu: `empty` = HTTP úspech s doslova prázdnym zoznamom,
+  `nonempty` = neprázdny surový zoznam, `failed` = zlyhanie alebo nesprávny tvar detailu,
+  `unconfirmed` = bez výsledku. Úspešný PREMATCH prehľad nenahrádza potvrdenie detailu.
+  Počty nemenia menovateľ katalógu, nehovoria o počte stávkovateľných cien a LIVE `empty`
+  môže súbežne existovať s trhmi prijatými cez WS.
 
 ---
 

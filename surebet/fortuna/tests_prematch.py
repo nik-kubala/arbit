@@ -600,6 +600,34 @@ def test_detail_success_and_authoritative_replace():
     assert len(markets) == 5 and {m.id for m in markets} == {m["id"] for m in keep}
     assert eng.status()["markets"]["total"] == 5
 
+    def details():
+        return eng.status()["coverage"]["detail_results"]
+
+    assert details() == {"unconfirmed": 0, "nonempty": 1, "empty": 0, "failed": 0}
+    fake.detail[FIX_1XN] = []
+    clock.tick()
+    assert eng.refresh_fixture(FIX_1XN)
+    assert not eng.views()[0].markets and details()["empty"] == 1
+
+    fake.detail[FIX_1XN] = [{}]                  # surové trhy existujú, parser ich odmietne
+    clock.tick()
+    assert eng.refresh_fixture(FIX_1XN)
+    assert not eng.views()[0].markets and details()["empty"] == 0 and details()["nonempty"] == 1
+
+    fake.detail[FIX_1XN] = []
+    old = eng._fetch_detail(FIX_1XN)
+    fake.detail[FIX_1XN] = 500
+    clock.tick()
+    assert not eng.refresh_fixture(FIX_1XN)
+    eng._apply_outcomes(old)                     # neskoré dokončenie staršieho čítania
+    assert details() == {"unconfirmed": 0, "nonempty": 0, "empty": 0, "failed": 1}
+
+    fake.detail[FIX_1XN] = 404
+    fake.overview[FIX_1XN] = keep
+    clock.tick(1000)
+    assert eng.refresh_fixture(FIX_1XN)
+    assert eng.views()[0].markets and details()["failed"] == 1
+
 
 def test_detail_404_fallback_and_global_switch():
     """404 na detaile -> per-zápas prehľad hneď; po N pokusoch globálne prepnutie a jeden re-probe."""

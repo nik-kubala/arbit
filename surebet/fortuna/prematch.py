@@ -160,6 +160,7 @@ class _FixtureState:
     markets_endpoint: str | None = None
     detail_at: float | None = None                  # finished_at poslednej aplikovanej snímky detailu
     detail_started_at: float = -1.0                 # started_at tej istej odpovede (ochrana poradia)
+    detail_result: tuple[float, str] = (-1.0, "unconfirmed")  # started_at a výsledok posledného čítania
     detail_retry_at: float = 0.0                    # odklad po zlyhaní detailu
     overview_at: float | None = None
     overview_started_at: float = -1.0
@@ -196,6 +197,7 @@ class _FetchOutcome:
     issues: Issues | None = None
     replace: bool = False                           # detail = autoritatívna náhrada celej množiny
     unsupported_detail: bool = False                # detail vrátil 404 / ne-list
+    detail_result: tuple[float, str] | None = None
 
 
 def _market_counts(markets: Iterable[Market]) -> dict[str, int]:
@@ -606,6 +608,7 @@ class PrematchEngine:
             batch = self._effective_batch()
             intervals: list[float] = []
             non_match_counts: Counter = Counter()
+            detail_results = dict.fromkeys(("unconfirmed", "nonempty", "empty", "failed"), 0)
             pre_sports: set[str] = set()
             pre_tournaments: set[str] = set()
             for st in self._fixtures.values():
@@ -633,6 +636,7 @@ class PrematchEngine:
                     f_started += 1
                     continue
                 intervals.append(interval)
+                detail_results[st.detail_result[1]] += 1
                 hot += st.hot_until > now
                 if st.detail_at is not None:
                     with_detail += 1
@@ -711,6 +715,7 @@ class PrematchEngine:
                     "discovery_complete": discovery_complete,
                     "eligible": eligible, "covered": covered,
                     "with_detail": with_detail, "with_overview": with_overview,
+                    "detail_results": detail_results,
                     "detail_pct": round(100.0 * with_detail / eligible, 2) if eligible else None,
                     "covered_pct": round(100.0 * covered / eligible, 2) if eligible else None,
                     "first_complete_sec": (round(self._first_complete_at - first_run, 1)
@@ -1511,11 +1516,13 @@ class PrematchEngine:
         if res.ok and isinstance(res.data, list):
             markets, issues = parse_markets(res.data, REST, "detail", res.finished_at, fixture_id=fid)
             return [_FetchOutcome(fid, True, tuple(markets), "detail", res.started_at, res.finished_at,
-                                  None, issues, replace=True)]
+                                  None, issues, replace=True,
+                                  detail_result=(res.started_at, "nonempty" if res.data else "empty"))]
         if res.not_found or res.ok:                       # PRE-MATCH detail nefunguje -> hneď prehľad
             outcomes = self._fetch_overview([fid])
             for o in outcomes:
                 o.unsupported_detail = True
+                o.detail_result = (res.started_at, "failed")
             return outcomes
         return [self._fail_outcome(fid, res.error or f"http_{res.status}", res, "detail")]
 
@@ -1555,6 +1562,11 @@ class PrematchEngine:
                 st = self._fixtures.get(o.fixture_id)
                 if st is None:
                     continue                              # zápas medzitým zmizol
+                detail_result = o.detail_result
+                if o.endpoint == "detail" and not o.ok and o.error not in ("paused", "blocked"):
+                    detail_result = (o.started_at, "failed")
+                if detail_result is not None and detail_result[0] >= st.detail_result[0]:
+                    st.detail_result = detail_result
                 if o.unsupported_detail:
                     st.prefer_overview = True
                     self._note_detail_unsupported(o.finished_at)

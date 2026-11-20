@@ -1588,6 +1588,32 @@ def test_probe_ramp() -> None:
     assert empty["steps"] == [] and empty["recommendation"]["workers"] is None and empty["error"]
 
 
+def test_snapshot_detail_results():
+    fid, mid = "ufo:mtch:test-detail", "ufo:mkt:test-detail-1"
+    sync = LiveSync(stale_after=1000.0)
+
+    def details():
+        return sync.status(10.0)["snapshots"]["detail_results"]
+
+    _tracked(sync, fid, 1.0)
+    _live(sync, fid, 2.0)
+    assert details() == {"unconfirmed": 1, "nonempty": 0, "empty": 0, "failed": 0}
+    sync.apply_snapshot(fid, [{}], 2.5, 3.0)
+    assert not sync.views(3.0)[0].markets and details()["nonempty"] == 1
+
+    sync.on_message("/topic/offer/sk/market." + fid, _update_msg(_mk(fid, mid, 2.1)), 4.0)
+    sync.apply_snapshot(fid, {fid: []}, 4.1, 4.2)
+    assert sync.views(4.2)[0].markets and details()["empty"] == 1  # WS a REST sú nezávislé
+    sync.apply_snapshot(fid, {}, 5.0, 5.1)
+    assert sync.views(5.1)[0].markets and details()["failed"] == 1 and details()["empty"] == 0
+
+    sync.apply_snapshot(fid, [], 5.5, 5.6)
+    assert details()["empty"] == 1
+    sync.on_message(TOPIC_FIXTURES, _fx_msg(fid, has_markets=False), 6.0)
+    sync.on_message(TOPIC_FIXTURES, _fx_msg(fid), 7.0)
+    assert details()["unconfirmed"] == 1 and details()["empty"] == 0
+
+
 def _sub_count_ok(conn: _FakeWS, expected: int) -> bool:
     """Odoslané SUBSCRIBE rámce (každý topic práve raz)."""
     subs = [f for message in conn.sent for item in json.loads(message)
@@ -1601,6 +1627,7 @@ def run() -> float:
     tests = (test_stomp_codec, test_stomp_fixture_frames, test_replay_ws_1310, test_ws_354_lifecycle,
              test_ehokej_line_change, test_race_ambiguity, test_stale_and_session, test_snapshot_schedule,
              test_first_sync_done, test_filters_and_counts, test_snapshot_inflight_and_priority, test_metrics,
+             test_snapshot_detail_results,
              test_runtime, test_native_handshake_has_no_browser_identity, test_runtime_failure_diagnostics_are_public,
              test_runtime_refusal_stops_and_invalidates_prices, test_runtime_limits, test_runtime_concurrent_snapshots,
              test_runtime_discards_snapshot_from_previous_session,

@@ -161,6 +161,7 @@ class _Fx:
     subscribed_at: float = 0.0
     synced_session: int | None = None  # číslo session, v ktorej bola prijatá snímka
     synced_at: float = 0.0
+    detail_result: str = "unconfirmed"
     window_until: float = 0.0        # t_resp + margin poslednej snímky (okno spoľahlivosti)
     markets: dict[str, Market] = field(default_factory=dict)
     last_ws: dict[str, float] = field(default_factory=dict)
@@ -235,6 +236,7 @@ class LiveSync:
                 fx.subscribed_at = 0.0
                 fx.synced_session = None
                 fx.synced_at = 0.0
+                fx.detail_result = "unconfirmed"
                 fx.window_until = 0.0
                 fx.last_ws.clear()
                 fx.tombstones.clear()
@@ -257,6 +259,7 @@ class LiveSync:
                 fx.subscribed_at = 0.0
                 fx.synced_session = None
                 fx.synced_at = 0.0
+                fx.detail_result = "unconfirmed"
                 fx.window_until = 0.0
                 fx.last_ws.clear()
                 fx.tombstones.clear()
@@ -331,6 +334,7 @@ class LiveSync:
             fx.tombstones.clear()
             fx.ambiguous.clear()
             fx.synced_session = None
+            fx.detail_result = "unconfirmed"
             fx.subscribed = False
             fx.window_until = 0.0
             fx.in_flight = None
@@ -366,6 +370,7 @@ class LiveSync:
         if not was_ok and self._flags_ok(new):
             # zápas je opäť dostupný -> stará snímka sa nesmie použiť
             fx.synced_session = None
+            fx.detail_result = "unconfirmed"
             fx.window_until = 0.0
 
     def _market_message(self, fixture_id: str, body: Any, t: float) -> None:
@@ -513,6 +518,7 @@ class LiveSync:
                 self._reconcile.update(diffs)        # zmeškané WS správy = rozdiely proti snímke
             fx.synced_session = self._session_no
             fx.synced_at = t_resp
+            fx.detail_result = "nonempty" if items else "empty"
             fx.window_until = window_until
             fx.snapshot_error = None
             fx.snapshot_fail_count = 0
@@ -533,6 +539,7 @@ class LiveSync:
             if fx is None:
                 return
             fx.snapshot_error = str(error)
+            fx.detail_result = "failed"
             fx.snapshot_fail_at = t
             fx.snapshot_fail_count += 1
             fx.in_flight = None
@@ -645,6 +652,7 @@ class LiveSync:
                 fx.league = self._tournaments.get(fixture.tournament_id)
                 if not was_ok and self._flags_ok(fixture):
                     fx.synced_session = None
+                    fx.detail_result = "unconfirmed"
                     fx.window_until = 0.0
             if complete:
                 for fid in [fid for fid, fx in self._fx.items()
@@ -722,7 +730,10 @@ class LiveSync:
             markets = ambiguous = tombstones = 0
             in_flight = 0
             initial_pending = 0
+            detail_results = dict.fromkeys(("unconfirmed", "nonempty", "empty", "failed"), 0)
             for fx in self._fx.values():
+                if not fx.deleted:
+                    detail_results[fx.detail_result] += 1
                 markets += len(fx.markets)
                 ambiguous += len(fx.ambiguous)
                 tombstones += len(fx.tombstones)
@@ -759,7 +770,8 @@ class LiveSync:
                               "changed": self._reconcile["changed"], "added": self._reconcile["added"],
                               "removed": self._reconcile["removed"]},
                 "snapshots": {"ok": self._snapshots_ok, "failed": self._snapshots_failed,
-                              "in_flight": in_flight, "last_error": self._last_snapshot_error},
+                              "in_flight": in_flight, "last_error": self._last_snapshot_error,
+                              "detail_results": detail_results},
                 "discovery": {"runs": self._discovery_runs, "removed": self._discovery_removed},
                 "tournaments": len(self._tournaments),
                 "issues": self._issues.as_dict(),
@@ -838,6 +850,7 @@ class LiveSync:
             "synced": fx.synced_session == self._session_no, "synced_at": fx.synced_at or None,
             "window_until": fx.window_until or None, "usable": not reasons, "unusable": reasons,
             "score": fx.score, "clock": fx.game_time, "snapshot_error": fx.snapshot_error,
+            "detail_result": fx.detail_result,
             "snapshot_fail_count": fx.snapshot_fail_count, "in_flight_at": fx.in_flight[0] if fx.in_flight else None,
             "markets": {mid: _market_raw(m) for mid, m in fx.markets.items()},
             "tombstones": dict(fx.tombstones), "ambiguous": sorted(fx.ambiguous),

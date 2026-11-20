@@ -375,6 +375,19 @@ Lokálne dôkazy: `assets/fortuna-operational/20261119-hour/operational.jsonl` a
 
 ## Spustené overenia
 
+### Účtovanie REST detailov (20. 11. 2026)
+
+PREMATCH regresia ide cez platný detail, doslovné `[]`, neprázdny neparsovateľný detail,
+HTTP zlyhanie, staršiu oneskorene dokončenú odpoveď a fallback detailu na prehľad.
+LIVE regresia overuje prázdnu odpoveď popri trhu z WS, chybný tvar a opätovnú aktiváciu
+zápasu. Prázdny detail sa neodpočítava z katalógového menovateľa; stavy sú diagnostika
+posledného čítania, nie nezávislé sčítanie ponuky ani pravidlo pre export.
+
+Na 3.11.15 aj 3.14.10 prešli `python -m surebet.tests`, `python -m surebet.fortuna_validation.tests`,
+`python -m surebet.fortuna.e2e` cez localhost, brána aktuálneho skillu s `--inspector` na `5077ff8`
+(15 riadkov evidence, 0 stale) a izolované `python -m surebet.main --demo --once`
+(4 zápasy, 4 surebety, Telegram nenastavený).
+
 ### Aktuálna vetva – offline matica (19. 11. 2026)
 
 Na 3.11.15 aj 3.14.10 prešli `python -m surebet.tests`, `python -m surebet.fortuna_validation.tests`,
