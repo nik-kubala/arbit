@@ -251,6 +251,11 @@ Neklasifikované trhy: v golden futbale 183 typov (najčastejšie hráčske trhy
 ## Neznáme, medzery a nepodporované
 
 - **Plošná úplnosť reálnej ponuky NEOVERENÁ.** Rozdiely nezávislého REST porovnania podľa ID a monitoringu trhov/výberov sú v `VERIFICATION.md`; nejde o dôkaz celodennej úplnosti ani neznámych rozhraní.
+- **Katalógový a cenový menovateľ sú rôzne.** Audit 20. 11. našiel v aktívnom exporte
+  2 613/2 626 surových PREMATCH a 81/87 LIVE katalógových ID; pri následnej kontrole
+  otvorených cien 80/84 PREMATCH (4 už LIVE) v stratifikovanej vzorke a 76/76 LIVE
+  zo všetkých referenčných ID. Prázdne detaily nemenia pôvodný počet. Pozri
+  [operatívny audit](VERIFICATION.md#autorizovaný-audit-pokrytia-a-obnovy-20-11-2026).
 - **Sanitizované fixture záznamy pokrývajú tri športy** (futbal, hokej, jeden nezmapovaný `ufo:sprt:35`), hoci `SPORTS` mapuje osem. Koncový audit 19. 11. zozbieral 35 PREMATCH a 13 LIVE športov. Prevádzkové počty nenahrádzajú záznamy na offline regresiu ani dôkaz vyhodnotenia.
 - **LIVE udržateľnosť zostáva otvorená.** Krátky beh pozoroval najviac 142 trhových odberov, jeden reálny reconnect a 10 prechodov katalógu. Celodenná stabilita, limit 500 WS odberov, najväčšie detaily pri záťaži a prístup z inej IP neboli overené. Ďalšie reálne meranie vyžaduje osobitné povolenie.
 - **Maximálna veľkosť dávky prehľadu** – overené len 2 ID; pri vynechanom zápase sa dávka sama zmenší (`surebet/fortuna/README.md`).

@@ -373,6 +373,122 @@ alebo timeoutu. Collector aj Inspector rc 0, po skončení bez lokálnych posluc
 Lokálne dôkazy: `assets/fortuna-operational/20261119-hour/operational.jsonl` a
 `assets/fortuna-operational/20261119-hour/inspector_history/FortunaSK.sqlite`.
 
+## Autorizovaný audit pokrytia a obnovy (20. 11. 2026)
+
+Collector z `af6abdd`, neupravený Odds Inspector `5077ff8`. Nezmenený strop 4 PREMATCH + 2 LIVE GET/s,
+najviac dva súbežné GET v každom pruhu vrátane referencie, najviac jeden WS upgrade. Posledná
+vzorka bola pri t+2 283,1 s. Neplánovaný `ConnectionResetError` na LIVE spojení spustil dohodnutý
+STOP; meranie skončilo pri t+2 286,3 s bez ďalšieho pripojenia či zámerného cutu.
+Celkovo 10 798 GET (7 654 PREMATCH, 3 144 LIVE; 10 782 × 200,
+16 katalógových × 404), jeden HTTP 101, Inspector rc 0.
+
+### Katalóg a udalosti s kurzami
+
+Nezávislý priechod katalógom a prienik aktívnych ID v OddsStore a Inspectore po jeho skončení.
+Katalóg sa číta postupne, nie ako atomická snímka. Druhý menovateľ tvoria HTTP 200 detaily
+s aspoň jedným natívnym výberom `OPEN` a kurzom > 1; nie je to počet udalostí vhodných na arbitráž.
+
+| Metrika | PREMATCH | LIVE |
+|---|---:|---:|
+| Nezávislé katalógové GET (všetky HTTP 200) | 595 | 61 |
+| Surové referenčné ID tohto režimu | 2 626 | 87 |
+| Natívne známe ID v tom istom režime | 2 622/2 626 | 87/87 |
+| ID v aktívnom exporte | 2 613/2 626 | 81/87 |
+| Športy / súťaže v exporte oproti referencii | 35/36; 495/498 | 12/12; 40/41 |
+| Nezávisle prečítané detaily | 93 (13 chýbajúcich + 80 zo stratifikovanej vzorky exportu) | 87 (všetky referenčné ID) |
+| Detaily `[]` / neprázdne bez platného otvoreného kurzu / s kurzom | 9 / 0 / 84 | 9 / 2 / 76 |
+| Udalosti s kurzom v pôvodnom exporte a s aspoň jednou zhodnou otvorenou cenou pri kontrole | 80/84 | 76/76 |
+
+- **PREMATCH:** všetkých 86 outrightov a 72 dostihov bolo v exporte. Deväť z 13 chýbajúcich
+  zápasov malo `hasMarkets=false`, publikovaný štart v minulosti a pri kontrole HTTP 200 `[]`.
+  Žiadny nemal v zachytenom katalógu potvrdený koncový stav; nejde o dôkaz ukončenia.
+  Zvyšné štyri (`1xv-0ov`, `1xv-0ve`, `1xv-0xt`, `1xv-0xw`, všetky `ufo:mtch:`) už mali
+  LIVE záznam v Inspectore 27,6–95,5 s pred kontrolou detailu. Pri porovnaní v rovnakom režime teda
+  80/80 zmeraných PREMATCH udalostí s kurzom; neodpočítavajú sa zo surového katalógu.
+  `1xv-0xt` a `1xv-0xw` nezachytil export ako PREMATCH, hoci ich referenčný zoznam vrátil
+  ~33 s pred začiatkom; natívny zoznam turnaja bol pri kontrole starý ~361 s.
+  Toto je pozorovaná medzera objavovania PREMATCH; nemáme nezávislý detail zo zostávajúceho
+  intervalu pred prechodom, preto sa nedá dokázať strata vtedy otvorených cien.
+- **LIVE:** šesť chýbajúcich ID bolo známych collectoru a malo `hasMarkets=false`; pri neskoršej
+  kontrole všetkých šesť vrátilo `[]`. Dve sa neskôr objavili v exporte; napríklad
+  `ufo:mtch:1xv-0zw` vrátil natívny detail `[]` ešte 58,8 s po referenčnom čítaní
+  a 45 trhov o 11,1 s neskôr. Prázdna odpoveď opisuje okamih čítania, nie ukončenie ani trvalú absenciu.
+- **Trvajúca medzera katalógu:** NHL `ufo:tour:0w-00j` hlásila 32 deklarovaných aj nájdených ID,
+  no nezhodu medzi vetvami v každej vzorke od prvého úplného detailového pokrytia známych ID.
+  Pri konci Volta `ufo:tour:0c-00h` hlásila 4 deklarované, 0 nájdených. `discovery_complete`
+  sa nepozorovalo v žiadnej vzorke; príčina rozporu NHL ani počet chýbajúcich cien sa z týchto
+  počtov určiť nedajú.
+
+### Časové odchýlky trhov a výberov
+
+Detail nezávislého čítania má čas začiatku a konca. Porovnané sú tri obrazy Inspectora (pred,
+po a pri ďalšom čítaní o ≥1,1 s neskôr) a jeho história rozlišujúca prijatie trhov collectoru
+od času zobrazenia. História nemala lokálne diery; to nedokazuje bezstratový upstream.
+
+- **LIVE:** zo 2 542 trhov a 7 522 výberov nebolo v prvom obraze 18 trhov s 42 výbermi.
+  Collectoru už 16 dorazilo pred referenčnou požiadavkou: sedem pred prvým obrazom Inspectora
+  a deväť medzi ním a referenčnou požiadavkou. Pri týchto rozdieloch referencia zber nepredbehla.
+  Pri dvoch ďalších bola prvá zachytená natívna pečiatka až 0,049 s a 52,012 s po referencii,
+  v histórii Inspectora o 0,421 s a 52,723 s neskôr. V pomalšom prípade
+  (`ufo:mkt:1xv-0uy-002`) sa ID už predtým odstránilo; referenčný detail zachytil jeho prítomnosť
+  skôr než collector, no nemáme dôkaz o nepretržitej dostupnosti ani o strate konkrétnej WS správy.
+  Alespoň jeden z troch obrazov obsahoval 2 541/2 542 trhov, 7 520/7 522 výberov
+  a presne zhodnú cenu a stav 7 002/7 004 otvorených výberov s platnou cenou.
+- **PREMATCH:** po oddelení štyroch prechodov (110 trhov, 310 výberov) malo 89 detailov
+  2 636 trhov a 6 423 výberov; v prvom obraze chýbalo 96 trhov s 252 výbermi.
+  Dva trhy s ôsmimi výbermi `ufo:mtch:1xv-07v` sa získali ďalším natívnym detailom
+  6,603 s po referencii a zobrazili o 7,425 s. Pri `ufo:mtch:1xx-05g` (47,2 h do štartu)
+  naproti tomu referencia našla 97 trhov oproti 3 v detaile starom 757,3 s. Chýbajúcich
+  94 trhov / 244 výberov sa do STOP v Inspectore neobjavilo. Ďalší natívny detail ešte nebol
+  pri perióde 3 600 s splatný. Je to nameraná medzera v aktuálnosti snímky, nie dokázaná chyba parsera.
+  V žiadnom z oboch režimov nechýbal v prvom obraze samostatný výber v spoločnom trhu.
+
+### PREMATCH čerstvosť a obnovovacie cykly
+
+Vek aplikovaného REST detailu pri t+2 283,1 s (2 611/2 611 vtedy známych oprávnených ID), nie
+latencia zmeny ceny. Posledný stĺpec sú opakované pozorovania ID v 18 vzorkách po nábehu
+(t+1 213 až 2 283 s), nie počet unikátnych udalostí.
+
+| Čas do štartu | ID na konci | p50 / p95 / max na konci (s) | ≤ 300 s na konci | ≤ 300 s po nábehu |
+|---|---:|---:|---:|---:|
+| Do 1 h | 33 | 11,3 / 33,7 / 49,2 | 33/33 | 623/623 |
+| > 1–6 h | 96 | 100,7 / 141,2 / 194,1 | 96/96 | 1 636/1 785 |
+| > 6–24 h | 942 | 499,5 / 883,6 / 899,2 | 463/942 | 5 840/16 798 |
+| > 24 h | 1 465 | 1 630,5 / 1 810,4 / 1 829,2 | 0/1 465 | 38/26 394 |
+| Štart v minulosti, zber ponechaný (outrighty/dostihy) | 75 | 2 124,4 / 2 132,8 / 2 133,8 | 0/75 | 2/1 359 |
+
+Pri limite 4 GET/s sa 2 611 detailov nedá plošne udržať do 300 s: len detaily by vyžadovali
+8,70 GET/s bez katalógu. Predvolené pásma 120/300/900/3 600 s sú dobré pre blízke štarty,
+nie na priame oznamovanie vzdialených arbitráží. V jednom procese scanner pri kandidátovi od
+120 s môže skúsiť cielené obnovy (predvolene najviac 5 na sken); pri kurze staršom než
+300 s odoslanie nepovolí. `INGEST_REMOTE` cielené obnovenie nepodporuje.
+
+Model dopytu: súčet `počet ID / perióda` v existujúcich pásmach + katalóg. S reálnym tempom
+natívneho katalógu v 300 s oknách (bez GET nezávislej sondy) bol modelový p95 / max
+3,73 / 3,73 GET/s pri aktuálnych pásmach a 3,90 / 3,91 pri **90/240/900/3 600 s**.
+Súčasné skrátenie posledného pásma na 2 700 s by dalo maximum 4,05; aj skrátenie tretieho
+na 720 s maximum 4,31 GET/s. Prvý variant je kandidát na zrýchlenie blízkych štartov
+bez vypúšťania detailov, nie namerané zlepšenie ani dostatočná rezerva pre každú špičku.
+Predvolené pásma zostali nezmenené.
+
+Prvá minútová vzorka so všetkými známymi detailmi: t+913,7 s, 2 610/2 610.
+Do konca bolo súvisle oprávnených podľa minútových vzoriek 2 578 z nich (rovnaké ID aj generácia).
+578 dostalo ≥2 nové aplikované detaily, 469 jeden a 1 531 žiadny (všetkých 1 531
+v pásme 3 600 s). Dva úplné obnovovacie cykly ani druhý katalógový priechod nezávislej kontroly
+neboli dokončené. LIVE bol `CONNECTED` a použiteľný v 39 vzorkách pred spracovaním ukončenia
+relácie, 19 priechodov katalógu, 2 000 úspešných detailov, 1 676 dorovnaní a najviac 92
+trhových odberov bez pretečenia. V poslednom čítaní Inspector ešte videl 84 LIVE udalostí /
+3 013 trhov / 8 415 výberov; stav po resete sa tým nemeria.
+
+Ďalší beh len s novým súhlasom: oddelene odmerať PREMATCH od úplného nábehu cez dve aplikované
+obnovy rovnakých oprávnených ID vrátane 3 600 s pásma, zachytiť vetvy NHL/Volta a trh `1xx-05g`
+tesne pred aj po natívnom detaile. Súvislé LIVE pokrytie overiť nezávislými etapami bez
+plánovaného prerušenia, nie opakovaním už dokázaného reconnectu.
+
+Lokálne dáta: `assets/fortuna-operational/20261120-two-refresh.h5id0s/` (`operational.jsonl`,
+`inspector_history/FortunaSK.sqlite`, `operational-analysis.json`). Toto meranie nebežalo
+s následnou zmenou diagnostiky REST detailu; tá je overená offline nižšie.
+
 ## Spustené overenia
 
 ### Účtovanie REST detailov (20. 11. 2026)
