@@ -13,8 +13,9 @@ pohľad „čo stávkovka ponúka“ pre záložku Kurzy a arbitráž – determ
   trh     zjednotenie podľa ID trhu u stávkovky. Trh sa berie celý z jedného prúdu (výbery sa nemiešajú):
           najnovšie potvrdenie, potom priorita, potom ID prúdu. Čerstvosť má prednosť pred prioritou – starší
           kurz nesmie prebiť novší stav (napr. pozastavenie). Rozdielny význam (Semantics) alebo rola výberu
-          v kópiách = konflikt, trh sa vyradí. Trh, ktorý chýba v novšom ÚPLNOM zápase (`complete=True`) iného
-          prúdu, je tým popretý (`absent_in_newer_complete`) a vyradí sa.
+          v kópiách = konflikt, trh sa vyradí. Chýbajúci trh v inom prúde nič nedokazuje (prúd mohol zbierať
+          len časť ponuky ani pri `complete=True`); vyradí sa len trh, ktorý iný prúd preukázateľne STIAHOL
+          (zmazal ho dávkou) neskôr, než bola potvrdená víťazná kópia (`withdrawn_in_newer`).
   dostupnosť  skladajú sa len prúdy použiteľné podľa store (medzera, health, ttl) a zároveň dostupné podľa
           producenta (spojenie, bye, aktuálny beh). Nepoužiteľný prúd nič neprebije ani nedoplní.
 
@@ -23,6 +24,7 @@ Kurzy majú vždy bookmaker = stávkovka, takže dva prúdy tej istej stávkovky
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from typing import Callable, Mapping
 
 from ..ingestion import bridge
 from ..ingestion.contract import Fixture, Market
@@ -79,7 +81,12 @@ def _conflict(copies: list[tuple[Stream, Fixture, Market]]) -> tuple[str, str] |
     return None
 
 
-def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict | None = None) -> Resolution:
+# (prúd, zápas) -> trh -> (trh, kedy ho prúd zmazal); dôkaz stiahnutia z trackera
+Gone = Callable[[str, str], "Mapping[str, tuple[Market, float]] | None"]
+
+
+def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict | None = None,
+                    gone: Gone | None = None) -> Resolution:
     """`entries` = každý prúd, ktorý zápas nesie (aj nepoužiteľný – kvôli nevratnému LIVE a prehľadu)."""
     if len(entries) > 1:
         entries = sorted(entries, key=lambda e: e[0].id)
@@ -107,6 +114,7 @@ def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict 
     for s, fx in cands:
         for m in fx.markets:
             copies.setdefault(m.id, []).append((s, fx, m))
+    removed = {s.id: (gone(s.id, fid) or {}) for s, _fx in cands} if gone is not None else {}
     chosen = []
     for mid, cs in copies.items():
         ws, wfx, wm = min(cs, key=lambda c: _rank(c[2].confirmed_at or c[1].confirmed_at, c[0]))
@@ -115,10 +123,10 @@ def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict 
         res.markets[mid] = row
         bad = _conflict(cs)
         if bad is None:
-            denied = next((s for s, fx in cands if fx.complete and fx.confirmed_at > at
-                           and all(m.id != mid for m in fx.markets)), None)
-            if denied is not None:
-                bad = "absent_in_newer_complete", denied.id
+            mine = {c[0].id for c in cs}
+            later = [(g[mid][1], sid) for sid, g in removed.items() if sid not in mine and mid in g and g[mid][1] > at]
+            if later:
+                bad = "withdrawn_in_newer", max(later)[1]
         if bad:
             row["reason"], row["detail"] = bad
             continue
@@ -145,12 +153,12 @@ def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict 
     return res
 
 
-def resolve(streams: list[Stream], memo: dict | None = None) -> dict[str, Resolution]:
+def resolve(streams: list[Stream], memo: dict | None = None, gone: Gone | None = None) -> dict[str, Resolution]:
     by_fid: dict[str, list[tuple[Stream, Fixture]]] = {}
     for s in streams:
         for fx in s.view.fixtures:
             by_fid.setdefault(fx.id, []).append((s, fx))
-    out = {fid: resolve_fixture(fid, entries, memo) for fid, entries in by_fid.items()}
+    out = {fid: resolve_fixture(fid, entries, memo, gone) for fid, entries in by_fid.items()}
     if memo is not None:
         for fid in [f for f in memo if f not in out]:
             del memo[fid]

@@ -411,13 +411,20 @@ class Hub:
             out.append(resolve.Stream(v, v.usable and why is None, v.reasons + ((why,) if why else ()), prio))
         return out
 
+    def _gone(self, ln: Lane, bookmaker: str):
+        def gone(stream: str, fid: str):
+            with ln.tracker.lock:
+                tr = ln.tracker.tracks.get((bookmaker, stream, fid))
+                return dict(tr.gone) if tr is not None and tr.gone else None
+        return gone
+
     def resolved(self, bookmaker: str, now: float | None = None) -> dict[str, resolve.Resolution]:
         ln = self.lane(bookmaker, create=False)
         if ln is None:
             return {}
         streams = self.streams(bookmaker, now)
         with ln.rlock:
-            return resolve.resolve(streams, ln.memo)
+            return resolve.resolve(streams, ln.memo, self._gone(ln, bookmaker))
 
     def export(self, bookmaker: str, live: bool, now: float, sports: frozenset[str] | None = None):
         """Udalosti pre arbitráž zo zjednoteného pohľadu (bridge pravidlá + pôvod každého trhu v trace)."""
@@ -426,7 +433,7 @@ class Hub:
             return [], bridge.Report(bookmaker, live, now)
         streams = self.streams(bookmaker, now)
         with ln.rlock:
-            res = resolve.resolve(streams, ln.memo)
+            res = resolve.resolve(streams, ln.memo, self._gone(ln, bookmaker))
             return resolve.export(res, bookmaker, live, now, sports, ln.static.setdefault(live, {}))
 
     def family(self, bookmaker: str) -> dict:

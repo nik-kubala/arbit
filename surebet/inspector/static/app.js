@@ -27,6 +27,7 @@ const S = {
   mk: { q: "", f: "all", closed: new Set() }, lower: "hist", raw: null,
   right: "detail", diag: null,
   arb: null, af: { state: "active", mode: "all", min: "", sort: "profit" },
+  srv: null, ingest: false, odds: { bk: null, q: "", list: null, total: 0, res: null, resMissing: false },
   pane: "nav",
 };
 const now = () => Date.now() / 1000 + S.off;
@@ -73,6 +74,7 @@ const K = {
   src_gap: ["Medzera v dávkach", "bad", "src"], src_error: ["Chyba čítania", "bad", "src"],
   src_unreachable: ["Export nedostupný", "bad", "src"], src_reachable: ["Export dostupný", "src", "src"],
   src_usable: ["Zdroj použiteľný", "src", "src"], src_unusable: ["Zdroj nepoužiteľný", "bad", "src"],
+  src_forgotten: ["Prúd zabudnutý", "gone", "src"],
   client: ["Klient", "bad", "src"],
 };
 
@@ -146,7 +148,8 @@ async function post(path, body) {
 
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  if (p[0] === "arb") return { view: "arb", bk: null, src: null, fid: null };
+  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books") return { view: p[0], bk: null, src: null, fid: null };
+  if (p[0] === "odds") return { view: "odds", bk: p[1] || null, src: null, fid: p.slice(2).join("/") || null };
   if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
   return { view: "", bk: null, src: null, fid: null };
 }
@@ -156,7 +159,7 @@ function onRoute() {
   const r = parseHash();
   if (!r.view) {
     if (!S.booksLoaded) return;
-    if (S.books.length) return go(S.books[0].bookmaker);
+    if (S.books.length || S.ingest) return location.replace("#/books");
     S.route = r;
     closeStream();
     renderTabs();
@@ -165,6 +168,17 @@ function onRoute() {
   const prev = S.route;
   S.route = r;
   renderTabs();
+  if (r.view === "servers" || r.view === "books" || r.view === "odds") {
+    closeStream();
+    if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
+    else if (r.view === "books") renderBooksView();
+    else {
+      if (prev.view !== "odds" || prev.bk !== r.bk || !$("#oddslist")) renderOddsShell();
+      if (prev.fid !== r.fid) { S.odds.res = null; S.odds.resMissing = false; }
+      loadOdds();
+    }
+    return;
+  }
   if (r.view === "arb") {
     closeStream();
     renderArbShell();
@@ -192,13 +206,15 @@ async function loadBooks() {
   try {
     const d = await api("/api/books");
     S.off = d.now - Date.now() / 1000;
-    S.books = d.books; S.endpoints = d.endpoints; S.configured = d.configured;
+    S.books = d.books; S.endpoints = d.endpoints; S.configured = d.configured; S.ingest = !!d.ingest;
     const first = !S.booksLoaded;
     S.booksLoaded = true;
     renderTabs();
+    if (S.route.view !== "b") setConn("live", "inšpektor dostupný");   // kanál zmien má len pracovná plocha
     if (first || !S.route.view) onRoute();
     else if (S.route.view === "b") renderWsBar();
     else if (S.route.view === "arb" && !S.arb) renderArbBody();
+    else if (S.route.view === "books") renderBooksView();
     if (S.route.view === "" && !S.books.length) renderEmpty();
   } catch (e) {
     setConn("bad", "inšpektor nedostupný");
@@ -209,7 +225,10 @@ function bookState(b) { return b ? b.state : "waiting"; }
 
 function renderTabs() {
   const el = $("#tabs");
-  const html = S.books.map((b) => {
+  const v = S.route.view;
+  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"]]
+    .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
+  const html = fixed + S.books.map((b) => {
     const on = S.route.view === "b" && S.route.bk === b.bookmaker;
     const tip = `${b.bookmaker} – ${BOOK_STATE[b.state] || b.state}${b.enabled ? "" : " (objavená v exporte, nie je v BOOKMAKERS)"}`;
     return `<button class="tab${on ? " on" : ""}" role="tab" data-bk="${esc(b.bookmaker)}" title="${esc(tip)}">
@@ -221,6 +240,8 @@ $("#tabs").addEventListener("click", (e) => {
   const t = e.target.closest(".tab");
   if (!t) return;
   if (t.dataset.arb) location.hash = "#/arb";
+  else if (t.dataset.view === "odds") location.hash = `#/odds/${enc(S.odds.bk || (S.books[0] || {}).bookmaker || "")}`;
+  else if (t.dataset.view) location.hash = `#/${t.dataset.view}`;
   else go(t.dataset.bk);
 });
 
@@ -236,6 +257,189 @@ function renderEmpty() {
 python -m surebet.inspector --export http://127.0.0.1:8771    # ďalší zberač
 python -m surebet.inspector.devsource                          # lokálne testovacie dáta</pre>
     <p class="muted">Návod: docs/odds-inspector.md</p></div>`;
+}
+
+// ------------------------------------------------------------------ prehľady: servery, stávkovky, zjednotené kurzy
+
+const SRV_STATE = { online: ["online", "ok"], degraded: ["čiastočne", "partial"], stale: ["mlčí", "partial"], offline: ["offline", "unreachable"],
+  error: ["chyba", "degraded"], waiting: ["čaká na pripojenie", "waiting"] };
+const FAM_ORIGIN = { registry: "registry/arbitrage.BOOK_FAMILY", cli: "--family", producers_file: "dashboard_producers.json" };
+const OFFERING = { unknown: "neznáma (zdroj nehlási pokrytie)", incomplete: "zdroj hlási neúplné objavovanie",
+  unverified: "zdroj hlási úplnosť, chýbajú deklarované počty", matches_declared: "zhoda s rozsahom, ktorý zdroj sám deklaroval" };
+const RES_WHY = { no_available_stream: "žiadny prúd nie je dostupný", identity_conflict: "prúdy sa nezhodujú v identite zápasu",
+  live_elsewhere: "zápas je LIVE v inom (nedostupnom) prúde – PREMATCH kurzy sa nepoužijú", semantics_conflict: "rovnaké ID trhu, iný význam",
+  selection_conflict: "rovnaké ID výberu, iná rola", withdrawn_in_newer: "iný prúd trh stiahol neskôr, než bola táto kópia potvrdená" };
+const bytes = (n) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MiB` : n > 1024 ? `${(n / 1024).toFixed(0)} KiB` : `${n || 0} B`);
+
+function familyText(b) {
+  const f = b.family_info;
+  if (!f) return b.family !== b.bookmaker ? ` · rodina ${esc(b.family)}` : "";
+  if (f.problem === "conflict") return " · rodina: konflikt (mimo arbitráže)";
+  if (f.problem === "unknown") return " · rodina neoverená (mimo arbitráže)";
+  return f.family !== b.bookmaker ? ` · rodina ${esc(f.family)}` : "";
+}
+
+function renderServersShell() {
+  $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div id="srvhead"></div><div id="srvlist" class="stack"><div class="feed-foot">Načítavam…</div></div></div></div>`;
+}
+async function loadServers() {
+  if (S.route.view !== "servers") return;
+  try {
+    const d = await api("/api/servers");
+    if (d.now) S.off = d.now - Date.now() / 1000;
+    S.srv = d;
+    renderServers();
+  } catch (e) {
+    const el = $("#srvlist"); if (el) el.innerHTML = `<div class="banner bad">Servery sa nepodarilo načítať: ${esc(e.message)}</div>`;
+  }
+}
+function renderServers() {
+  const d = S.srv, el = $("#srvlist");
+  if (!d || !el) return;
+  if (d.ingest === false) {
+    $("#srvhead").innerHTML = "";
+    el.innerHTML = `<div class="card note">Príjem dávok zo serverov je vypnutý (<span class="mono">--no-ingest</span>). Zobrazujú sa len exporty z <span class="mono">--export</span>.</div>`;
+    return;
+  }
+  $("#srvhead").innerHTML = `<div class="card"><h3>Servery so zberačmi</h3><p class="note" style="margin:0">Pripojenie servera (posledná obálka, bye, beh) je oddelené od platnosti kurzov:
+    kurzy prúdu platia len kým platí jeho vlastná epocha/seq a TTL. Konfigurácia: <span class="mono">${esc(d.producers_file)}</span></p>
+    ${d.producers_error ? `<div class="banner bad" style="margin-top:8px">${I.warn}<div>Súbor producentov je neplatný, používa sa posledná platná verzia: ${esc(d.producers_error)}</div></div>` : ""}</div>`;
+  if (!d.servers.length) {
+    el.innerHTML = `<div class="card note">Žiadny producent nie je registrovaný. <pre class="codebox">python -m surebet.inspector producers add server-a --bookmakers fortuna</pre></div>`;
+    return;
+  }
+  el.innerHTML = d.servers.map((r) => {
+    const [label, dot] = SRV_STATE[r.state] || [r.state, "waiting"];
+    const streams = (r.streams || []).map((s) => `<tr><td><b>${esc(s.bookmaker)}</b></td><td class="mono">${esc(s.source)}</td>
+      <td>${s.available ? '<span class="tag ok">dostupný</span>' : '<span class="tag bad">nedostupný</span>'}${s.current_run ? "" : ' <span class="tag stale">starší beh</span>'}
+        <div class="dim">${esc(s.why.join(" · "))}</div></td>
+      <td class="num mono">${s.fixtures}${s.live ? ` <span class="dim">(${s.live} LIVE)</span>` : ""}</td>
+      <td class="mono">${esc((s.epoch || "–").slice(0, 10))} · ${s.seq ?? "–"}</td>
+      <td class="mono">${esc(s.last_status || "–")}${s.last_detail ? `<div class="dim">${esc(s.last_detail)}</div>` : ""}</td>
+      <td class="mono">${s.last_batch ? agoEl(s.last_batch, "") : "–"}</td>
+      <td><a href="#/b/${enc(s.bookmaker)}">inšpektor</a> · <a href="#/odds/${enc(s.bookmaker)}">kurzy</a></td></tr>`).join("");
+    return `<div class="card srv"><div class="srv-h"><i class="dot ${dot}"></i><b>${esc(r.server)}</b>${r.instance ? ` <span class="mono dim">/ ${esc(r.instance)}</span>` : ""}
+        <span class="tag">${esc(label)}</span>${r.bye ? '<span class="tag stale">ukončil sa (bye)</span>' : ""}<span class="spacer"></span>
+        <span class="note">priorita ${esc(r.priority ?? 0)} · povolené: <span class="mono">${esc((r.allowed || []).join(", ") || "–")}</span></span></div>
+      <div class="kv">
+        <div><span>Posledná obálka</span><b>${r.last_seen ? agoEl(r.last_seen, "") : "–"}</b></div>
+        <div><span>Beh (run)</span><b>${esc(r.run || "–")}</b></div>
+        <div><span>Agent</span><b>${esc(r.agent || "–")}</b></div>
+        <div><span>Adresa</span><b>${esc(r.addr || "–")}</b></div>
+        <div><span>Obálky / dávky</span><b>${r.envelopes ?? 0} / ${r.batches ?? 0}</b></div>
+        <div><span>Prijaté</span><b>${bytes(r.bytes)}</b></div>
+        <div><span>Konflikty inštancie</span><b>${r.conflicts ?? 0}</b></div>
+        <div><span>Deklarované rodiny</span><b>${esc(Object.entries(r.families || {}).map(([k, v]) => `${k}=${v}`).join(", ") || "–")}</b></div>
+      </div>
+      ${r.reasons && r.reasons.length ? `<div class="why">${esc(r.reasons.join(" · "))}</div>` : ""}
+      ${r.problems && r.problems.length ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${r.problems.map(esc).join("<br>")}</div></div>` : ""}
+      ${streams ? `<table class="tbl" style="margin-top:8px"><tr><th>Stávkovka</th><th>Zdroj</th><th>Dostupnosť</th><th class="num">Zápasy</th><th>Epocha · seq</th><th>Posledná dávka</th><th>Vek</th><th></th></tr>${streams}</table>` : ""}
+    </div>`;
+  }).join("");
+}
+
+function renderBooksView() {
+  if (S.route.view !== "books") return;
+  if (!$("#booklist")) $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div class="card"><h3>Stávkovky</h3><p class="note" style="margin:0">
+    <b>Prijaté</b> = čo dashboard naozaj má (zjednotené cez všetky prúdy). <b>Úplnosť ponuky stávkovky sa neoveruje</b>: pri prúde je len zhoda s rozsahom,
+    ktorý sám deklaroval. Rodina pre arbitráž platí len z registra, <span class="mono">--family</span> alebo súboru producentov; deklarácia servera sa len zobrazuje.</p></div>
+    <div class="card" style="padding:0"><table class="tbl" id="booklist"></table></div></div></div>`;
+  const rows = S.books.map((b) => {
+    const c = b.coverage || {}, f = b.family_info || {};
+    const claims = Object.entries(f.claims || {}).map(([k, v]) => `${v} (${FAM_ORIGIN[k] || k})`).join(", ");
+    const fam = f.problem ? `<span class="tag bad">${f.problem === "conflict" ? "konflikt" : "neoverená"}</span>` : `<b>${esc(f.family || b.family)}</b>`;
+    const srcs = b.sources.map((s) => `<div><i class="dot ${s.available ? "ok" : "partial"}"></i> <span class="mono">${esc(s.source)}</span>
+      <span class="dim">${s.kind === "push" ? "push" : "pull"} · ${s.fixtures} z. · ${esc(OFFERING[s.offering.state] || s.offering.state)}</span></div>`).join("");
+    return `<tr><td><a href="#/b/${enc(b.bookmaker)}"><b>${esc(b.name)}</b></a><div class="dim mono">${esc(b.bookmaker)}</div></td>
+      <td><i class="dot ${esc(b.state)}"></i> ${esc(BOOK_STATE[b.state] || b.state)}</td>
+      <td>${fam}<div class="dim">${esc(claims || "bez autoritatívneho zdroja")}</div>${f.declared && Object.keys(f.declared).length ? `<div class="dim">deklarované: ${esc(Object.entries(f.declared).map(([k, v]) => `${k}: ${v}`).join(", "))}</div>` : ""}${f.declared_mismatch && f.declared_mismatch.length ? '<div class="down">deklarácia servera nesúhlasí</div>' : ""}</td>
+      <td>${srcs || '<span class="dim">žiadny prúd</span>'}</td>
+      <td class="num mono">${c.fixtures ?? 0}<div class="dim">${c.live ?? 0} LIVE · ${c.prematch ?? 0} PRE</div></td>
+      <td class="num mono">${c.markets ?? 0}<div class="dim">z iných prúdov ${c.markets_from_other_streams ?? 0}</div></td>
+      <td class="num mono">${(c.excluded_fixtures ?? 0)} / ${(c.markets_excluded ?? 0)}<div class="dim">viac prúdov ${c.multi_stream ?? 0}</div></td>
+      <td><a class="btn" href="#/odds/${enc(b.bookmaker)}">Kurzy</a></td></tr>`;
+  }).join("");
+  const html = `<tr><th>Stávkovka</th><th>Stav</th><th>Rodina (arbitráž)</th><th>Prúdy · rozsah zdroja</th><th class="num">Zápasy</th><th class="num">Trhy</th><th class="num">Vyradené z./trhy</th><th></th></tr>${rows ||
+    '<tr><td colspan="8" class="note">Žiadna stávkovka – pripojte server alebo export.</td></tr>'}`;
+  const el = $("#booklist");
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+
+function renderOddsShell() {
+  const bk = S.route.bk;
+  if (S.odds.bk !== bk) S.odds = { bk, q: "", list: null, total: 0, res: null, resMissing: false };
+  const opts = S.books.map((b) => `<option value="${esc(b.bookmaker)}"${b.bookmaker === bk ? " selected" : ""}>${esc(b.name)}</option>`).join("");
+  $("#app").innerHTML = `<section class="ws"><div class="ws-bar"><h1>Zjednotené kurzy</h1>
+      <select class="sel" id="oddsbk">${bk ? "" : "<option>–</option>"}${opts}</select>
+      <label class="search" style="max-width:340px">${I.search}<input id="oddsq" placeholder="Hľadať zápas, tím, súťaž, ID…" autocomplete="off"></label>
+      <span class="muted" id="oddscount"></span><span class="spacer"></span>
+      <span class="note">trh vyberá najčerstejší dostupný prúd; priorita servera rozhoduje len pri rovnakom čase</span></div>
+    <div class="cols odds"><aside class="col"><div class="scroll"><div id="oddslist"><div class="feed-foot">Načítavam…</div></div></div></aside>
+      <section class="col"><div class="scroll"><div id="oddsres" class="detail-body"></div></div></section></div></section>`;
+  $("#oddsq").value = S.odds.q;
+  $("#oddsbk").addEventListener("change", (e) => { location.hash = `#/odds/${enc(e.target.value)}`; });
+  let t = null;
+  $("#oddsq").addEventListener("input", (e) => { S.odds.q = e.target.value; clearTimeout(t); t = setTimeout(loadOdds, 250); });
+  $("#oddslist").addEventListener("click", (e) => {
+    const r = e.target.closest("[data-fid]");
+    if (r) location.hash = `#/odds/${enc(S.odds.bk)}/${r.dataset.fid.split("/").map(enc).join("/")}`;
+  });
+  renderOddsRes();
+}
+async function loadOdds() {
+  const r = S.route;
+  if (r.view !== "odds" || !r.bk) { const el = $("#oddslist"); if (el) el.innerHTML = '<div class="feed-foot">Vyberte stávkovku.</div>'; return; }
+  try {
+    const [l, d] = await Promise.all([api(`/api/odds?bk=${enc(r.bk)}&q=${enc(S.odds.q)}&limit=500`),
+      r.fid ? api(`/api/resolution?bk=${enc(r.bk)}&fid=${enc(r.fid)}`).catch((e) => (e.status === 404 ? null : Promise.reject(e))) : null]);
+    if (S.route.view !== "odds" || S.route.bk !== r.bk) return;
+    S.off = l.now - Date.now() / 1000;
+    S.odds.list = l.events; S.odds.total = l.total;
+    S.odds.res = d; S.odds.resMissing = !!r.fid && !d;
+    renderOddsList(); renderOddsRes();
+  } catch (e) {
+    const el = $("#oddslist"); if (el) el.innerHTML = `<div class="banner bad">Kurzy sa nepodarilo načítať: ${esc(e.message)}</div>`;
+  }
+}
+function renderOddsList() {
+  const el = $("#oddslist");
+  if (!el || !S.odds.list) return;
+  $("#oddscount").textContent = `${S.odds.list.length} z ${S.odds.total}`;
+  const html = S.odds.list.map((x) => `<div class="ev${x.id === S.route.fid ? " on" : ""}" data-fid="${esc(x.id)}" style="padding-left:10px">
+    <div class="ev-t">${x.live ? '<span class="live-b">LIVE</span>' : esc(fmtDate(x.start))}</div>
+    <div style="min-width:0"><div class="ev-n">${esc(x.name || `${x.home} – ${x.away}`)}</div><div class="ev-s">${esc(sportName(x.sport))} · ${esc(x.comp || "")}</div></div>
+    <div class="ev-r"><span>${x.markets} trhov</span><span>${x.streams.length > 1 ? `${x.available_streams}/${x.streams.length} prúdov` : ""}${x.reason ? ` <span class="tag bad">${esc(x.reason)}</span>` : ""}</span></div></div>`).join("")
+    || '<div class="feed-foot">Žiadny zápas.</div>';
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+function renderOddsRes() {
+  const el = $("#oddsres");
+  if (!el) return;
+  const d = S.odds.res;
+  if (!S.route.fid) { el.innerHTML = '<div class="note">Vyberte zápas. Detail ukáže, z ktorého servera pochádza každý trh a prečo boli iné kópie vyradené.</div>'; return; }
+  if (S.odds.resMissing) { el.innerHTML = '<div class="banner warn">Zápas už v žiadnom prúde nie je.</div>'; return; }
+  if (!d) { el.innerHTML = '<div class="feed-foot">Načítavam…</div>'; return; }
+  const multi = d.carriers.length > 1;
+  const carriers = d.carriers.map((c) => `<tr><td class="mono">${c.stream === d.header ? "<b>" : ""}${esc(c.stream)}${c.stream === d.header ? "</b> <span class=\"tag rs\">hlavička</span>" : ""}</td>
+    <td>${c.available ? '<span class="tag ok">dostupný</span>' : `<span class="tag bad">nedostupný</span><div class="dim">${esc(c.why.join(" · "))}</div>`}</td>
+    <td>${c.live ? '<span class="live-b">LIVE</span>' : "PRE"}</td><td class="mono">${c.confirmed_at ? agoEl(c.confirmed_at, "") : "–"}</td>
+    <td class="num mono">${c.markets}${c.complete ? "" : ' <span class="dim">(neúplný)</span>'}</td><td class="num mono">${c.priority}</td>
+    <td><a href="#/b/${enc(d.bookmaker)}/${enc(c.stream)}/${d.id.split("/").map(enc).join("/")}">inšpektor</a></td></tr>`).join("");
+  const markets = d.markets.map((m) => `<div class="mk"><div class="mk-h"><span class="name">${esc(m.name)}</span>
+      ${m.key ? `<span class="tag ok">${esc(m.key)}</span>` : `<span class="tag stale" title="${esc(m.detail || "")}">${esc(WHY[m.why] ? m.why : m.why || "")}</span>`}
+      ${multi ? `<span class="tag${m.stream === d.header ? "" : " rs"}" title="kópie: ${esc(m.copies.join(", "))}">${esc(m.stream)}</span>` : ""}
+      <span class="ages">${m.confirmed_at ? agoEl(m.confirmed_at, "potvrdené ") : ""}</span></div>
+      <div class="sels">${m.selections.map((x) => `<div class="sel${x.status !== "open" ? " locked" : ""}"><span class="sn">${esc(x.name)}</span><span class="role">${esc(x.role || "")}</span>
+        <span class="pr">${x.status !== "open" ? `${I.lock}${esc(STATUS[x.status] || x.status)}` : price(x.price)}</span></div>`).join("")}</div></div>`).join("");
+  const excl = d.excluded_markets.map((m) => `<tr><td class="mono">${esc(m.id)}</td><td>${esc(RES_WHY[m.reason] || m.reason)}<div class="dim">${esc(m.detail || "")}</div></td>
+    <td class="mono">${esc((m.copies || []).join(", "))}</td></tr>`).join("");
+  el.innerHTML = `<div class="hero"><h2>${d.live ? '<span class="live-b">LIVE</span> ' : ""}${esc((d.carriers[0] || {}).name || d.id)}</h2>
+      <div class="meta"><span class="mono">${esc(d.bookmaker)} · ${esc(d.id)}</span>${d.header ? `<span>hlavička z <b class="mono">${esc(d.header)}</b></span>` : ""}</div></div>
+    ${d.reason ? `<div class="banner bad">${I.warn}<div><b>${esc(RES_WHY[d.reason] || d.reason)}</b> – zápas sa do arbitráže nepoužije.<div class="dim">${esc(d.detail || "")}</div></div></div>` : ""}
+    ${d.fixture_rejection ? `<div class="banner warn">${I.warn}<div>${esc(FIXTURE_WHY[d.fixture_rejection] || d.fixture_rejection)}</div></div>` : ""}
+    <div><div class="col-title">Prúdy so zápasom</div><table class="tbl"><tr><th>Prúd (server/inštancia/zdroj)</th><th>Dostupnosť</th><th></th><th>Potvrdené</th><th class="num">Trhy</th><th class="num">Priorita</th><th></th></tr>${carriers}</table></div>
+    ${excl ? `<div><div class="col-title">Vyradené trhy</div><table class="tbl"><tr><th>Trh</th><th>Dôvod</th><th>Kópie</th></tr>${excl}</table></div>` : ""}
+    <div><div class="col-title">Zjednotené trhy (${d.markets.length})</div><div class="grp open"><div class="grp-b" style="border:0">${markets || '<div class="mk note">žiadny trh</div>'}</div></div></div>`;
 }
 
 // ------------------------------------------------------------------ pracovná plocha stávkovky
@@ -304,14 +508,16 @@ function renderWsBar() {
     return;
   }
   const srcs = b.sources.map((s) => {
-    const cls = s.usable ? "ok" : s.reachable === false ? "bad" : "warn";
-    const tip = [`stav: ${s.state}`, ...s.reasons, `epocha ${s.epoch || "–"} · seq ${s.seq ?? "–"}`, s.endpoint ? `export ${s.endpoint}` : ""].filter(Boolean).join("\n");
-    return `<span class="chip ${cls}" title="${esc(tip)}"><i class="dot ${s.usable ? "ok" : cls === "bad" ? "unreachable" : "partial"}"></i><b>${esc(s.source)}</b>
-      ${s.fixtures} zápasov${s.live ? ` · ${s.live} LIVE` : ""} · ${s.usable ? "použiteľný" : esc(s.state)}${s.age !== null ? ` · dávka pred ${ago(s.age)}` : ""}</span>`;
+    const cls = s.available ? "ok" : s.reachable === false ? "bad" : "warn";
+    const who = s.kind === "push" ? `server ${s.server} · inštancia ${s.instance} · zdroj ${s.native}` : (s.endpoint ? `export ${s.endpoint}` : "");
+    const tip = [`stav: ${s.state}`, ...s.reasons, `epocha ${s.epoch || "–"} · seq ${s.seq ?? "–"}`, who].filter(Boolean).join("\n");
+    return `<span class="chip ${cls}" title="${esc(tip)}"><i class="dot ${s.available ? "ok" : cls === "bad" ? "unreachable" : "partial"}"></i><b>${esc(s.source)}</b>
+      ${s.fixtures} zápasov${s.live ? ` · ${s.live} LIVE` : ""} · ${s.available ? "dostupný" : esc(s.usable ? (s.reasons[s.reasons.length - 1] || "nedostupný") : s.state)}${s.age !== null ? ` · dávka pred ${ago(s.age)}` : ""}</span>`;
   }).join("");
   const right = S.right;
   el.innerHTML = `<h1>${esc(b.name)}</h1>
-    <span class="chip" title="Identita v scanneri / rodina stávkovky">${esc(b.bookmaker)}${b.family !== b.bookmaker ? ` · rodina ${esc(b.family)}` : ""}</span>
+    <span class="chip${b.family_info && b.family_info.problem ? " bad" : ""}" title="Identita v scanneri / rodina stávkovky">${esc(b.bookmaker)}${familyText(b)}</span>
+    <a class="chip" href="#/odds/${enc(b.bookmaker)}" title="Zjednotený pohľad cez všetky servery">zjednotené kurzy</a>
     <span class="chip ${b.enabled ? "" : "warn"}">${b.enabled ? `zapnutá (BOOKMAKERS: ${esc(b.key)})` : "objavená v exporte"}</span>
     ${srcs || `<span class="chip warn"><i class="dot waiting"></i>${esc(BOOK_STATE[b.state] || b.state)}</span>`}
     ${b.endpoint_error ? `<span class="chip bad" title="${esc(b.endpoint_error)}">export: ${esc(b.endpoint_error.slice(0, 60))}</span>` : ""}
@@ -1159,10 +1365,11 @@ function renderArbBody() {
   const stakev = $("#arbstake") ? $("#arbstake").value : (a.params.stake ?? "");
   el.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
       <div style="flex:1;min-width:280px"><h3>Ručné hľadanie arbitráží</h3>
-        <p class="note" style="margin:0">Používa existujúci reťazec scannera: <span class="mono">bridge.export</span> (len overený význam trhov, len použiteľné zdroje, expirácia)
+        <p class="note" style="margin:0">Používa existujúci reťazec scannera: zjednotenie prúdov všetkých serverov → <span class="mono">bridge</span> (len overený význam trhov, len dostupné prúdy, expirácia)
         → <span class="mono">matcher.merge_sources</span> → <span class="mono">arbitrage.find_surebets</span>. Rovnaká rodina stávkovky sa nikdy nepočíta proti sebe.
         Nič neodosiela (Telegram, tikety) a nezávisí od produkčného scannera. Spúšťa sa len tlačidlom.</p>
         <div class="fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}</div>
+        ${(el2.excluded || []).length ? `<div class="fams">${el2.excluded.map((x) => `<span class="chip bad" title="${esc(JSON.stringify(x.claims || {}))}"><b>${esc(x.bookmaker)}</b> mimo arbitráže: ${esc(x.reason)}</span>`).join("")}</div>` : ""}
         ${!el2.ok ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${esc(el2.reason)}</div></div>` : ""}
         ${S.arbMsg ? `<div class="banner bad" style="margin-top:8px">${esc(S.arbMsg)}</div>` : ""}
       </div>
@@ -1263,4 +1470,6 @@ setInterval(() => { if (S.route.view === "b") loadTree(); }, 5000);
 setInterval(() => { if (S.route.view === "b" && S.route.fid && S.right === "detail" && !document.hidden) loadEvent(); }, 5000);
 setInterval(() => { if (S.route.view === "b" && S.right === "diag" && !document.hidden) loadDiag(); }, 5000);
 setInterval(() => { if (S.route.view === "arb" && !document.hidden) loadArb(); }, 2000);
+setInterval(() => { if (S.route.view === "servers" && !document.hidden) loadServers(); }, 2000);
+setInterval(() => { if (S.route.view === "odds" && !document.hidden) loadOdds(); }, 3000);
 loadBooks();

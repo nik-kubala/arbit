@@ -91,13 +91,17 @@ def test_resolve_conflicts() -> None:
     swapped = replace(base, selections=(replace(base.selections[0], role="away"),) + base.selections[1:])
     r = resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [swapped], t + 1, complete=False))])
     assert r.markets["1x2"]["reason"] == "selection_conflict"
-    # novší ÚPLNÝ zápas bez trhu ho popiera; neúplný nie
+    # chýbajúci trh v novšom ani ÚPLNOM zápase iného prúdu nič nedokazuje (zbiera len svoj rozsah) -> zjednotenie
     ou = _totals(2.5, 1.9, 1.9)
     a = _fx("e1", [base, ou], t, complete=False)
     r = resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [base], t + 1, complete=True))])
-    assert "ou2.5" not in _mids(r.fixture) and r.markets["ou2.5"]["reason"] == "absent_in_newer_complete"
-    r = resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [base], t + 1, complete=False))])
-    assert "ou2.5" in _mids(r.fixture)
+    assert "ou2.5" in _mids(r.fixture) and r.markets["ou2.5"]["reason"] is None
+    # dôkaz stiahnutia: B trh zmazal dávkou PO potvrdení kópie v A -> vyradený; staršie stiahnutie nie
+    newer = lambda sid, fid: {"ou2.5": (ou, t + 2)} if sid == "B/i/s" else None  # noqa: E731
+    r = resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [base], t + 1))], gone=newer)
+    assert "ou2.5" not in _mids(r.fixture) and r.markets["ou2.5"]["reason"] == "withdrawn_in_newer"
+    older = lambda sid, fid: {"ou2.5": (ou, t - 1)} if sid == "B/i/s" else None  # noqa: E731
+    assert "ou2.5" in _mids(resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [base], t + 1))], gone=older).fixture)
     # to isté ID, iný zápas -> celý zápas vyradený; rôzne ID sa nikdy nezlučujú
     clash = replace(_fx("e1", [base], t + 1), home="Iný tím")
     r = resolve_fixture("e1", [(sa, a), (sb, clash)])
@@ -163,6 +167,20 @@ def test_fleet_union_availability_and_recovery() -> None:
     assert {q.bookmaker for ev in events for qs in ev.markets.values() for ql in qs.values() for q in ql} == {"BookA"}
     traces = {q.trace.split("|")[0] for ev in events for qs in ev.markets.values() for ql in qs.values() for q in ql}
     assert traces == {"srvA/main/pre", "srvB/main/pre"}          # pôvod každého kurzu
+    # srvB trh ou2.5 prevezme (novší) a potom ho dávkou stiahne -> staršia kópia srvA sa nepoužije, kým ju
+    # srvA znova nepotvrdí po stiahnutí
+    cur = lambda srv: hub.lane("BookA").store.cursor("BookA", f"{srv}/main/pre")  # noqa: E731
+    for mks in ([_totals(3.5, 2.2, 1.6), _totals(2.5, 1.8, 2.0)], [_totals(3.5, 2.2, 1.6)]):
+        clock.t += 1
+        db.publish("BookA", "pre", [_fx("e1", mks, clock(), complete=False)])
+        code, out = fleet.receive("srvB", _env(batches=[_batch(db, "BookA", "pre", cur("srvB"))]))
+        assert out["results"][0]["status"] == "applied", out
+    (r,) = hub.resolved("BookA").values()
+    assert "ou2.5" not in _mids(r.fixture) and r.markets["ou2.5"]["reason"] == "withdrawn_in_newer", r.markets
+    clock.t += 1
+    da.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0), _totals(2.5, 1.9, 1.9)], clock(), complete=False)])
+    assert fleet.receive("srvA", _env(batches=[_batch(da, "BookA", "pre", cur("srvA"))]))[0] == 200
+    assert sorted(_mids(next(iter(hub.resolved("BookA").values())).fixture)) == ["1x2", "ou2.5", "ou3.5"]
 
     # bye: prúd nedostupný hneď, dáta a kurzor ostanú (žiadna umelá dávka)
     cur = hub.lane("BookA").store.cursor("BookA", "srvB/main/pre")

@@ -282,6 +282,12 @@ pre.json { margin: 0; background: var(--panel); border: 1px solid var(--line); b
 
 /* ---------- arbitrage ---------- */
 .arb { flex: 1; min-height: 0; overflow-y: auto; }
+.stack { display: flex; flex-direction: column; gap: 10px; }
+.srv-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.srv-h b { font-size: 14px; }
+.cols.odds { grid-template-columns: minmax(300px, 420px) 1fr; }
+.tab.fixed { font-weight: 600; }
+.tab.fixed + .tab:not(.fixed) { margin-left: 10px; }
 .arb-in { max-width: 1280px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
 .card h3 { margin: 0 0 8px; font-size: 14px; }
@@ -324,6 +330,8 @@ ul.plain li { margin: 2px 0; }
   .cols { grid-template-columns: minmax(0, 1fr); }
   .cols .col { display: none !important; border-right: 0; }
   .cols[data-pane="nav"] .col.nav, .cols[data-pane="feed"] .col.feed, .cols[data-pane="detail"] .col.detail { display: flex !important; }
+  .cols.odds { grid-template-rows: 40vh minmax(0, 1fr); }
+  .cols.odds .col { display: flex !important; }
   .fe { grid-template-columns: 62px 1fr; }
   .fe .fe-k { grid-column: 2; }
   .fe .fe-main { grid-column: 1 / -1; }
