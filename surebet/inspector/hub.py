@@ -21,17 +21,19 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 
 import requests
 
 from .. import config
-from ..arbitrage import book_family
+from ..arbitrage import BOOK_FAMILY
 from ..ingestion import bridge, coverage, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import SNAPSHOT, ContractError, Fixture, Health, Market, _market_in, _pick, from_json
-from ..ingestion.store import OddsStore
+from ..ingestion.store import Applied, OddsStore
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER
+from . import resolve
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB, History
 from .tracker import Track, Tracker
 
@@ -41,7 +43,7 @@ FAST_SEC = 0.2                  # krátko po dávke so zmenami (lokálne, stávk
 FAST_HOLD_SEC = 5.0             # ako dlho po poslednej zmene sa číta rýchlo (živý zdroj mení kurzy priebežne)
 NEW_SEC = 120.0                 # „Nové“ trvá dve minúty od pozorovania (posiela sa čas, odpočet robí prehliadač)
 TRANSPORT_KINDS = {"src_snapshot", "src_resync", "src_gap", "src_error", "src_unreachable", "src_reachable",
-                   "src_usable", "src_unusable"}
+                   "src_usable", "src_unusable", "src_forgotten"}
 
 
 @dataclass(slots=True)
@@ -72,6 +74,9 @@ class Lane:
     ingest_sec: float = 0.0
     wait_sec: float = 0.0                           # spätný tlak: čakanie na zápis histórie
     last_batch: float | None = None
+    rlock: threading.Lock = field(default_factory=threading.Lock)   # pamäť zjednoteného pohľadu
+    memo: dict = field(default_factory=dict)        # resolve: zložené trhy zápasov
+    static: dict = field(default_factory=dict)      # live -> {fid: bridge._Static}
 
     def stats(self) -> dict:
         h = self.history.stats()
@@ -119,6 +124,22 @@ def _filename(bookmaker: str) -> str:
     return safe + ".sqlite"
 
 
+def coverage_scope(v) -> dict:
+    """Úplnosť jedného prúdu len voči rozsahu, ktorý sám deklaroval objavovaním – nikdy úplnosť stávkovky."""
+    cov, got = v.coverage, len(v.fixtures)
+    if cov is None or cov.complete is None:
+        state = "unknown"
+    elif not cov.complete or any(cov.pending.values()) or cov.gaps or got < cov.declared.get("fixtures", got):
+        state = "incomplete"
+    elif "fixtures" not in cov.declared or not v.usable:
+        state = "unverified"                        # tvrdí úplnosť bez počtu alebo prúd nie je použiteľný
+    else:
+        state = "matches_declared"
+    return {"state": state, "declared": dict(cov.declared) if cov else None,
+            "pending": dict(cov.pending) if cov else None, "gaps": list(cov.gaps) if cov else [],
+            "received_fixtures": got}
+
+
 def rss_mb() -> float:
     """Najvyššia pamäť procesu (ru_maxrss: macOS bajty, Linux KiB)."""
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -129,8 +150,10 @@ class Hub:
     def __init__(self, endpoints: list[Endpoint], enabled: dict[str, BookmakerInfo], clock=time.time,
                  poll_sec: float = POLL_SEC, http=None, timeout: float = 5.0, history_dir: str | None = None,
                  retain_days: float = RETAIN_DAYS, retain_mb: float = RETAIN_MB, fast_sec: float = FAST_SEC,
-                 min_free_mb: float = MIN_FREE_MB):
+                 min_free_mb: float = MIN_FREE_MB, families: dict[str, str] | None = None):
         self.endpoints, self.enabled, self._clock = endpoints, enabled, clock
+        self.cli_families = dict(families or {})       # --family BK=RODINA (autoritatívne, ako register)
+        self.fleet = None                               # príjem od producentov (Fleet), ak je zapnutý
         self.poll_sec, self.fast_sec, self.timeout = poll_sec, fast_sec, timeout
         self._tmp = history_dir is None                 # testy: dočasná história, zmaže ju close()
         self.history_dir = tempfile.mkdtemp(prefix="inspector-history-") if self._tmp else history_dir
@@ -222,6 +245,11 @@ class Hub:
         while not self._stop.wait(30):
             for ln in self.lanes():
                 ln.tracker.prune()
+            if self.fleet is not None:
+                try:
+                    self.fleet.maintain()
+                except Exception:  # noqa: BLE001 – údržba nesmie zastaviť čistenie histórie
+                    log.exception("údržba producentov zlyhala")
 
     def _get(self, ep: Endpoint, path: str, **params) -> tuple[object, int]:
         http = self._http
@@ -315,6 +343,13 @@ class Hub:
         if (b.bookmaker, b.source) != pair:
             self._source_error(ep, ln, pair, f"export vrátil iný zdroj {b.bookmaker}/{b.source}")
             return False
+        applied = self._apply(ln, b, size)
+        if applied.resync:
+            ln.cache.pop(pair[1], None)
+        ep.cursor[pair] = None if applied.resync else (b.epoch, b.seq)
+        return bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
+
+    def _apply(self, ln: Lane, b, size: int) -> Applied:
         skew = self._clock() - b.at
         if abs(skew) > MAX_CLOCK_SKEW_SEC:
             b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
@@ -330,10 +365,102 @@ class Hub:
             ln.wait_sec += waited
             ln.ingest_sec += time.perf_counter() - started - waited
             ln.last_batch = self._clock()
+        return applied
+
+    # ------------------------------------------------------------------ príjem od producentov (push)
+
+    def push(self, bookmaker: str, stream: str, data: dict, size: int = 0) -> Applied:
+        """Dávka producenta pod menom prúdu `server/inštancia/zdroj`. Epoch/seq/after ostávajú natívne;
+        nečitateľná dávka = odmietnutá (prúd čaká na snapshot), presne ako pri čítaní exportu."""
+        ln = self.lane(bookmaker)
+        try:
+            b = self._parse(ln, stream, {**data, "bookmaker": bookmaker, "source": stream})
+        except (ContractError, ValueError, KeyError, TypeError, AttributeError) as e:
+            ln.cache.pop(stream, None)
+            why = f"{type(e).__name__}: {e}"
+            with ln.tracker.lock:
+                applied = ln.store.reject(bookmaker, stream, why)
+            ln.tracker.source_event(bookmaker, stream, "src_error", f"dávka odmietnutá: {why}; čaká sa snapshot")
+            return applied
+        applied = self._apply(ln, b, size)
         if applied.resync:
-            ln.cache.pop(pair[1], None)
-        ep.cursor[pair] = None if applied.resync else (b.epoch, b.seq)
-        return bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
+            ln.cache.pop(stream, None)
+        return applied
+
+    def forget(self, bookmaker: str, stream: str, why: str) -> None:
+        ln = self.lane(bookmaker, create=False)
+        if ln is None:
+            return
+        with ln.tracker.lock:
+            ln.store.drop_source(bookmaker, stream)
+            ln.tracker.drop_source(bookmaker, stream, why)
+        ln.cache.pop(stream, None)
+
+    # ------------------------------------------------------------------ zjednotený pohľad stávkovky
+
+    def streams(self, bookmaker: str, now: float | None = None) -> list[resolve.Stream]:
+        """Prúdy stávkovky s dostupnosťou: store (medzera, health, ttl) a producent (spojenie, bye, beh)."""
+        ln = self.lane(bookmaker, create=False)
+        if ln is None:
+            return []
+        now = self._clock() if now is None else now
+        out = []
+        for v in ln.store.sources(bookmaker, now):
+            av = self.fleet.available(bookmaker, v.source, now) if self.fleet is not None else None
+            why, prio = av if av is not None else (None, 0)
+            out.append(resolve.Stream(v, v.usable and why is None, v.reasons + ((why,) if why else ()), prio))
+        return out
+
+    def resolved(self, bookmaker: str, now: float | None = None) -> dict[str, resolve.Resolution]:
+        ln = self.lane(bookmaker, create=False)
+        if ln is None:
+            return {}
+        streams = self.streams(bookmaker, now)
+        with ln.rlock:
+            return resolve.resolve(streams, ln.memo)
+
+    def export(self, bookmaker: str, live: bool, now: float, sports: frozenset[str] | None = None):
+        """Udalosti pre arbitráž zo zjednoteného pohľadu (bridge pravidlá + pôvod každého trhu v trace)."""
+        ln = self.lane(bookmaker, create=False)
+        if ln is None:
+            return [], bridge.Report(bookmaker, live, now)
+        streams = self.streams(bookmaker, now)
+        with ln.rlock:
+            res = resolve.resolve(streams, ln.memo)
+            return resolve.export(res, bookmaker, live, now, sports, ln.static.setdefault(live, {}))
+
+    def family(self, bookmaker: str) -> dict:
+        """Rodina pre arbitráž len z autoritatívnych zdrojov; nejednoznačná alebo neznáma = vyradenie."""
+        claims = {}
+        if bookmaker in BOOK_FAMILY:
+            claims["registry"] = BOOK_FAMILY[bookmaker]
+        if bookmaker in self.cli_families:
+            claims["cli"] = self.cli_families[bookmaker]
+        pf = self.fleet.producers.families() if self.fleet is not None else {}
+        if bookmaker in pf:
+            claims["producers_file"] = pf[bookmaker]
+        values = set(claims.values())
+        fam = next(iter(values)) if len(values) == 1 else None
+        declared = self.fleet.declared_families(bookmaker) if self.fleet is not None else {}
+        return {"family": fam, "claims": claims,
+                "problem": None if fam else ("conflict" if values else "unknown"),
+                "declared": declared,                   # od producentov: neoverené, len zobrazenie
+                "declared_mismatch": sorted(k for k, v in declared.items() if v != fam)}
+
+    def arb_books(self, now: float | None = None) -> tuple[dict[str, list[str]], list[dict]]:
+        """(rodina -> stávkovky s dostupným prúdom, vyradené stávkovky s dôvodom)."""
+        fams: dict[str, list[str]] = {}
+        excluded = []
+        for ln in self.lanes():
+            bk = ln.bookmaker
+            if not any(s.available for s in self.streams(bk, now)):
+                continue
+            f = self.family(bk)
+            if f["family"] is None:
+                excluded.append({"bookmaker": bk, "reason": f"family_{f['problem']}", "claims": f["claims"]})
+                continue
+            fams.setdefault(f["family"], []).append(bk)
+        return fams, excluded
 
     def _source_error(self, ep: Endpoint, ln: Lane, pair: tuple[str, str], why: str) -> None:
         ep.cursor[pair] = None                      # ďalšie čítanie začne snímkou
@@ -359,45 +486,60 @@ class Hub:
             for bk, _src in sorted(ep.listed):
                 if bk not in names:
                     names.append(bk)
+        for ln in self.lanes():                     # dráhy založené príjmom od producentov
+            if ln.bookmaker not in names:
+                names.append(ln.bookmaker)
         by_url = {ep.url: ep for ep in self.endpoints}
         family_count: dict[str, int] = {}
         rows = []
         for bk in names:
             info = self.enabled.get(bk)
-            ln = self.lane(bk, create=False)
             srcs = []
-            for v in sorted(ln.store.sources(bk, now) if ln else [], key=lambda v: v.source):
+            streams = sorted(self.streams(bk, now), key=lambda s: s.id)
+            for st in streams:
+                v = st.view
+                push = self.fleet.available(bk, v.source, now) if self.fleet is not None else None
                 ep = owners.get((bk, v.source))
                 listed = ep is not None and (bk, v.source) in ep.listed
-                if info is None and not listed:
+                if info is None and not listed and push is None:
                     continue                        # zdroj mimo BOOKMAKERS, ktorý export už neponúka
                 live = sum(1 for f in v.fixtures if f.live)
-                srcs.append({"source": v.source, "usable": v.usable, "state": v.state, "reasons": list(v.reasons),
+                server, instance, native = v.source.split("/", 2) if push is not None else (None, None, v.source)
+                srcs.append({"source": v.source, "kind": "push" if push is not None else "pull",
+                             "server": server, "instance": instance, "native": native,
+                             "usable": v.usable, "available": st.available, "state": v.state,
+                             "reasons": list(st.why), "priority": st.priority,
                              "age": None if v.age is None else round(v.age, 1), "fixtures": len(v.fixtures),
                              "live": live, "prematch": len(v.fixtures) - live, "epoch": v.epoch, "seq": v.seq,
                              "endpoint": ep.url if ep else None, "reachable": ep.reachable if ep else None,
-                             "listed": listed})
+                             "listed": listed, "offering": coverage_scope(v)})
             if info is None and not srcs:
                 continue
             ep = by_url.get(_endpoint_for(info)) if info else None
             if not srcs:
                 state = "unreachable" if ep is not None and ep.reachable is False else "waiting"
-            elif all(s["usable"] for s in srcs):
+            elif all(s["available"] for s in srcs):
                 state = "ok"
-            elif any(s["usable"] for s in srcs):
+            elif any(s["available"] for s in srcs):
                 state = "partial"
             else:
                 state = "unreachable" if all(s["reachable"] is False for s in srcs) else "degraded"
-            family = info.family if info else book_family(bk)
+            fam = self.family(bk)
+            family = fam["family"] or bk                # zobrazenie; arbitráž neznámu rodinu vyradí
             family_count[family] = family_count.get(family, 0) + 1
             site = (info.site if info else "") or next(
                 (i.site for i in registry.infos().values() if i.bookmaker == bk), "")
-            rows.append({"bookmaker": bk, "key": info.key if info else None, "family": family, "site": site,
-                         "enabled": info is not None, "state": state, "sources": srcs,
+            ln = self.lane(bk, create=False)
+            rows.append({"bookmaker": bk, "key": info.key if info else None, "family": family, "family_info": fam,
+                         "site": site, "enabled": info is not None, "state": state, "sources": srcs,
                          "endpoint": (ep.url if ep else None) or next((s["endpoint"] for s in srcs), None),
                          "endpoint_error": ep.error if ep else None,
                          "fixtures": sum(s["fixtures"] for s in srcs),
-                         "usable": any(s["usable"] for s in srcs),
+                         "usable": any(s["available"] for s in srcs),
+                         "coverage": self._received(bk, now) if srcs else None,
+                         "offering": {"state": "not_verified",
+                                      "note": "úplnosť ponuky stávkovky sa neoveruje; pri zdrojoch je len "
+                                              "zhoda s ich vlastným deklarovaným rozsahom"},
                          "feed": {"epoch": ln.tracker.epoch, "seq": ln.tracker.seq} if ln else None})
         for r in rows:                              # čitateľný názov: rodina, pri zhode rodín technická identita
             r["name"] = r["family"] if family_count[r["family"]] == 1 else r["bookmaker"]
@@ -405,17 +547,77 @@ class Hub:
                 "endpoints": [{"url": ep.url, "origin": ep.origin, "reachable": ep.reachable, "error": ep.error,
                                "last_ok": ep.last_ok, "sources": sorted(f"{b}/{s}" for b, s in ep.listed),
                                "mirrored": sorted(f"{b}/{s}" for b, s in ep.dupes)} for ep in self.endpoints],
-                "configured": list(config.BOOKMAKERS), "history_dir": os.path.abspath(self.history_dir)}
+                "configured": list(config.BOOKMAKERS), "history_dir": os.path.abspath(self.history_dir),
+                "ingest": self.fleet is not None}
+
+    def _received(self, bookmaker: str, now: float) -> dict:
+        """Čo dashboard naozaj prijal a zložil (nie tvrdenie o úplnosti ponuky stávkovky)."""
+        res = self.resolved(bookmaker, now)
+        out = Counter()
+        for r in res.values():
+            out["fixtures"] += 1
+            out["multi_stream"] += len(r.entries) > 1
+            if r.fixture is None:
+                out["excluded_fixtures"] += 1
+                continue
+            out["live" if r.fixture.live else "prematch"] += 1
+            out["markets"] += len(r.fixture.markets)
+            out["markets_excluded"] += sum(1 for m in r.markets.values() if m["reason"])
+            out["markets_from_other_streams"] += len(r.origin)
+        return dict(out)
 
     def usable_families(self) -> dict[str, list[str]]:
-        """rodina -> stávkovky s aspoň jedným použiteľným zdrojom (nezávislosť pre arbitráž)."""
-        out: dict[str, list[str]] = {}
-        for v in self.sources():
-            if v.usable:
-                fam = book_family(v.bookmaker)
-                if v.bookmaker not in out.setdefault(fam, []):
-                    out[fam].append(v.bookmaker)
-        return out
+        """rodina -> stávkovky s aspoň jedným dostupným prúdom (nezávislosť pre arbitráž)."""
+        return self.arb_books()[0]
+
+    # ------------------------------------------------------------------ záložka Kurzy (zjednotený pohľad)
+
+    def odds(self, bookmaker: str, query: str = "", limit: int = 500) -> dict:
+        now = self._clock()
+        res = self.resolved(bookmaker, now)
+        q = query.casefold()
+        rows = []
+        for fid, r in res.items():
+            fx = r.fixture or max((fx for _s, fx in r.entries), key=lambda f: f.confirmed_at)
+            if q and q not in f"{fx.name} {fx.home} {fx.away} {fx.competition} {fid}".casefold():
+                continue
+            rows.append({"id": fid, "name": fx.name, "home": fx.home, "away": fx.away, "sport": fx.sport,
+                         "comp": fx.competition, "start": fx.start, "live": r.live, "score": fx.score,
+                         "clock": fx.clock, "header": r.header, "reason": r.reason,
+                         "markets": len(r.fixture.markets) if r.fixture else 0,
+                         "excluded_markets": sum(1 for m in r.markets.values() if m["reason"]),
+                         "streams": [s.id for s, _f in r.entries],
+                         "available_streams": sum(1 for s, _f in r.entries if s.available)})
+        rows.sort(key=lambda x: (not x["live"], x["start"] or 0, x["id"]))
+        return {"now": now, "bookmaker": bookmaker, "total": len(rows), "events": rows[:limit]}
+
+    def resolution(self, bookmaker: str, fid: str) -> dict | None:
+        """Ako vznikol zjednotený zápas: nosiče, hlavička, pôvod a vyradenie každého trhu."""
+        now = self._clock()
+        r = self.resolved(bookmaker, now).get(fid)
+        if r is None:
+            return None
+        carriers = [{"stream": s.id, "available": s.available, "why": list(s.why), "priority": s.priority,
+                     "live": fx.live, "confirmed_at": fx.confirmed_at, "complete": fx.complete,
+                     "markets": len(fx.markets), "name": fx.name, "sport": fx.sport, "home": fx.home,
+                     "away": fx.away, "start": fx.start} for s, fx in r.entries]
+        markets = []
+        if r.fixture is not None:
+            origin = {m.id: r.origin.get(m.id, (r.header, r.deadline))[0] for m in r.fixture.markets}
+            reason, rows = bridge.describe(r.fixture, now)
+            for m, key, why, detail in rows:
+                info = r.markets.get(m.id, {})
+                markets.append({"id": m.id, "name": m.name, "status": m.status, "key": key, "why": why,
+                                "detail": detail, "stream": origin[m.id], "copies": info.get("copies", [r.header]),
+                                "confirmed_at": m.confirmed_at or r.fixture.confirmed_at,
+                                "selections": [{"id": s.id, "name": s.name, "role": s.role, "price": s.price,
+                                                "status": s.status, "offered": s.offered} for s in m.selections]})
+        else:
+            reason = None
+        excluded = [{"id": mid, **row} for mid, row in sorted(r.markets.items()) if row["reason"]]
+        return {"now": now, "bookmaker": bookmaker, "id": fid, "live": r.live, "header": r.header,
+                "reason": r.reason, "detail": r.detail, "fixture_rejection": reason, "carriers": carriers,
+                "markets": markets, "excluded_markets": excluded}
 
     # ------------------------------------------------------------------ strom a detail
 
@@ -536,8 +738,9 @@ class Hub:
                                         "unclassified": unclassified, "removed_recent": removed},
                             "duplicate_fixtures": dupes[:20], "duplicate_fixture_count": len(dupes),
                             "transport": dict(st.counters) if st else {}})
-        reports = {"prematch": bridge.export(ln.store, bookmaker, False, now)[1].as_dict(),
-                   "live": bridge.export(ln.store, bookmaker, True, now)[1].as_dict()}
+        # zjednotený pohľad = presne to, čo vidí arbitráž dashboardu (nie globálna pamäť mosta scannera)
+        reports = {"prematch": self.export(bookmaker, False, now)[1].as_dict(),
+                   "live": self.export(bookmaker, True, now)[1].as_dict()}
         events = self.feed(bookmaker, None, 60, kinds=TRANSPORT_KINDS)
         return {"now": now, "bookmaker": bookmaker, "sources": sources, "reports": reports, "transport": events,
                 "resources": {**ln.stats(), "process_rss_peak_mb": rss_mb()}}

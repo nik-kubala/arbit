@@ -34,6 +34,7 @@ blocked_stats.jsonl
 surebet-rozsirenie.zip
 ingest/
 inspector_history/
+dashboard_producers.json
 # 🪙 krypto backtest – zber na serveri
 crypto_backtest.jsonl
 crypto_snapshots/

@@ -1,0 +1,188 @@
+"""Zjednotený pohľad na jednu stávkovku z viacerých prúdov (zdroj × server × inštancia).
+
+Surové dáta každého prúdu ostávajú oddelené v store/trackeri (inšpekcia po prúdoch). Tu sa skladá iba
+pohľad „čo stávkovka ponúka“ pre záložku Kurzy a arbitráž – deterministicky a bez domýšľania identity:
+
+  zápas   kľúč = ID zápasu u stávkovky (kontrakt: ID dáva stávkovka, nie zberač). Rôzne ID sa nikdy nezlúčia
+          (možné duplicity len hlási diagnostika). To isté ID s rozdielnym športom/domácim/hosťom v dostupných
+          prúdoch = `identity_conflict` – zápas do arbitráže nejde vôbec.
+  LIVE    prechod do LIVE je nevratný (ako bridge): ak zápas ako živý hlási hociktorý prúd, prematch stav
+          ostatných sa nepoužije (`live_elsewhere`). Skladajú sa len prúdy v rovnakom režime.
+  hlavička  stav zápasu (skóre, čas, odkaz) z prúdu s najnovším potvrdením, potom vyššia priorita servera,
+          potom menšie ID prúdu.
+  trh     zjednotenie podľa ID trhu u stávkovky. Trh sa berie celý z jedného prúdu (výbery sa nemiešajú):
+          najnovšie potvrdenie, potom priorita, potom ID prúdu. Čerstvosť má prednosť pred prioritou – starší
+          kurz nesmie prebiť novší stav (napr. pozastavenie). Rozdielny význam (Semantics) alebo rola výberu
+          v kópiách = konflikt, trh sa vyradí. Trh, ktorý chýba v novšom ÚPLNOM zápase (`complete=True`) iného
+          prúdu, je tým popretý (`absent_in_newer_complete`) a vyradí sa.
+  dostupnosť  skladajú sa len prúdy použiteľné podľa store (medzera, health, ttl) a zároveň dostupné podľa
+          producenta (spojenie, bye, aktuálny beh). Nepoužiteľný prúd nič neprebije ani nedoplní.
+
+Kurzy majú vždy bookmaker = stávkovka, takže dva prúdy tej istej stávkovky nikdy netvoria arbitráž medzi sebou.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+
+from ..ingestion import bridge
+from ..ingestion.contract import Fixture, Market
+from ..ingestion.store import SourceView
+
+
+@dataclass(frozen=True, slots=True)
+class Stream:
+    view: SourceView
+    available: bool                 # store usable a producent dostupný
+    why: tuple[str, ...]            # prečo nie
+    priority: int = 0
+
+    @property
+    def id(self) -> str:
+        return self.view.source
+
+
+@dataclass(slots=True)
+class Resolution:
+    fid: str
+    live: bool
+    entries: list = field(default_factory=list)     # [(Stream, Fixture)] všetkých nosičov (aj nedostupných)
+    fixture: Fixture | None = None                  # zložený zápas pre arbitráž; None = vyradený celý
+    header: str | None = None                       # prúd hlavičky (a predvolený prúd trhov)
+    deadline: float | None = None                   # dokedy platí prúd hlavičky
+    reason: str | None = None                       # dôvod vyradenia zápasu
+    detail: str | None = None
+    origin: dict[str, tuple[str, float | None]] = field(default_factory=dict)   # trh z iného prúdu -> (prúd, deadline)
+    markets: dict[str, dict] = field(default_factory=dict)  # len pri viacerých nosičoch: trh -> {stream, reason, ...}
+
+
+def _ident(fx: Fixture) -> tuple:
+    return fx.sport, (fx.home or "").casefold(), (fx.away or "").casefold()
+
+
+def _identity_clash(a: tuple, b: tuple) -> bool:
+    return any(x and y and x != y for x, y in zip(a, b))
+
+
+def _rank(at: float, s: Stream) -> tuple:
+    return -at, -s.priority, s.id
+
+
+def _conflict(copies: list[tuple[Stream, Fixture, Market]]) -> tuple[str, str] | None:
+    first = copies[0][2]
+    roles = {}
+    for s, _fx, m in copies:
+        if m.semantics != first.semantics:
+            return "semantics_conflict", f"{copies[0][0].id} vs {s.id}"
+        for sel in m.selections:
+            if roles.setdefault(sel.id, sel.role) != sel.role:
+                return "selection_conflict", f"výber {sel.id}: {roles[sel.id]} vs {sel.role} ({s.id})"
+    return None
+
+
+def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict | None = None) -> Resolution:
+    """`entries` = každý prúd, ktorý zápas nesie (aj nepoužiteľný – kvôli nevratnému LIVE a prehľadu)."""
+    if len(entries) > 1:
+        entries = sorted(entries, key=lambda e: e[0].id)
+    res = Resolution(fid, any(fx.live for _s, fx in entries), entries)
+    usable = [(s, fx) for s, fx in entries if s.available]
+    if not usable:
+        res.reason, res.detail = "no_available_stream", "; ".join(f"{s.id}: {', '.join(s.why)}" for s, _f in entries)
+        return res
+    for i, (s, fx) in enumerate(usable):
+        for s2, fx2 in usable[i + 1:]:
+            if _identity_clash(_ident(fx), _ident(fx2)):
+                res.reason, res.detail = "identity_conflict", f"{s.id} {_ident(fx)} vs {s2.id} {_ident(fx2)}"
+                return res
+    live = any(fx.live for _s, fx in usable)
+    if res.live and not live:
+        res.reason = "live_elsewhere"
+        return res
+    cands = [(s, fx) for s, fx in usable if fx.live == live]
+    hs, hfx = min(cands, key=lambda c: _rank(c[1].confirmed_at, c[0]))
+    res.header, res.deadline = hs.id, hs.view.deadline
+    if len(cands) == 1:                              # bežný prípad: jediný nosič, zápas sa berie celý
+        res.fixture = hfx
+        return res
+    copies: dict[str, list[tuple[Stream, Fixture, Market]]] = {}
+    for s, fx in cands:
+        for m in fx.markets:
+            copies.setdefault(m.id, []).append((s, fx, m))
+    chosen = []
+    for mid, cs in copies.items():
+        ws, wfx, wm = min(cs, key=lambda c: _rank(c[2].confirmed_at or c[1].confirmed_at, c[0]))
+        at = wm.confirmed_at or wfx.confirmed_at
+        row = {"stream": ws.id, "reason": None, "detail": None, "copies": [c[0].id for c in cs]}
+        res.markets[mid] = row
+        bad = _conflict(cs)
+        if bad is None:
+            denied = next((s for s, fx in cands if fx.complete and fx.confirmed_at > at
+                           and all(m.id != mid for m in fx.markets)), None)
+            if denied is not None:
+                bad = "absent_in_newer_complete", denied.id
+        if bad:
+            row["reason"], row["detail"] = bad
+            continue
+        if ws is not hs:
+            res.origin[mid] = (ws.id, ws.view.deadline)
+        chosen.append((ws, wfx, wm))
+    head_ids = [m.id for m in hfx.markets]
+    if all(s is hs for s, _fx, _m in chosen) and len(chosen) == len(head_ids):
+        markets = hfx.markets                        # bežný prípad: jeden prúd, zápas sa nemení (cache mosta)
+    else:
+        order = {mid: i for i, mid in enumerate(head_ids)}
+        chosen.sort(key=lambda c: (c[2].id not in order, order.get(c[2].id, 0), c[0].id, c[2].id))
+        sig = tuple((s.id, id(m), fx.confirmed_at, fx.max_age) for s, fx, m in chosen)
+        hit = memo.get(fid) if memo is not None else None
+        if hit is not None and hit[0] == sig:
+            markets = hit[2]
+        else:
+            # trh z iného prúdu si nesie potvrdenie a max. vek svojho zápasu (hlavička patrí inému prúdu)
+            markets = tuple(m if s is hs else replace(m, confirmed_at=m.confirmed_at or fx.confirmed_at,
+                                                      max_age=m.max_age or fx.max_age) for s, fx, m in chosen)
+            if memo is not None:
+                memo[fid] = (sig, [m for _s, _f, m in chosen], markets)   # originály drží pamäť: id() ostane platné
+    res.fixture = hfx if markets is hfx.markets else replace(hfx, markets=markets)
+    return res
+
+
+def resolve(streams: list[Stream], memo: dict | None = None) -> dict[str, Resolution]:
+    by_fid: dict[str, list[tuple[Stream, Fixture]]] = {}
+    for s in streams:
+        for fx in s.view.fixtures:
+            by_fid.setdefault(fx.id, []).append((s, fx))
+    out = {fid: resolve_fixture(fid, entries, memo) for fid, entries in by_fid.items()}
+    if memo is not None:
+        for fid in [f for f in memo if f not in out]:
+            del memo[fid]
+    return out
+
+
+def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: float,
+           sports: frozenset[str] | None = None, static: dict | None = None):
+    """Ako bridge.export, ale nad zloženými zápasmi; každý kurz nesie prúd svojho trhu (trace) a jeho deadline."""
+    rep = bridge.Report(bookmaker, live, now)
+    events, memo = [], {}
+    old = static if static is not None else {}
+    for fid, r in resolutions.items():
+        if r.fixture is None:
+            if r.live == live:
+                rep.fixture_rejections[r.reason] += 1
+            continue
+        fx = r.fixture
+        if fx.live != live:
+            continue
+        rep.fixtures += 1
+        rep.market_rejections.update(row["reason"] for row in r.markets.values() if row["reason"])
+        if sports is not None and fx.sport and fx.sport not in sports:
+            rep.markets += len(fx.markets)
+            rep.fixture_rejections["sport_filtered"] += 1
+            continue
+        st = memo[fid] = bridge._static(fx, old.get(fid))
+        ev = bridge._event(fx, r.header, bookmaker, now, rep, st, r.deadline, origin=r.origin or None)
+        if ev is not None:
+            events.append(ev)
+    if static is not None:
+        static.clear()
+        static.update(memo)
+    rep.events = len(events)
+    return events, rep

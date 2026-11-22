@@ -470,6 +470,11 @@ def test_arbitrage() -> None:
     pump(dev, [demo], now=demo.t0)
     hub, ep = _hub(time.time, dev)
     hub.poll(ep)
+    # rodina neznáma registru ani konfigurácii: arbitráž stávkovky vyradí (fail closed), nič nehádá
+    elig = ArbSearch(hub).eligibility()
+    assert not elig["ok"] and {e["bookmaker"] for e in elig["excluded"]} == {A, B}, elig
+    hub, ep = _hub(time.time, dev, families={A: A, B: B})
+    hub.poll(ep)
     arb = ArbSearch(hub)
     assert arb.eligibility()["ok"]
     assert arb.state()["opportunities"] == [] and not arb.running   # otvorenie nič nespustí

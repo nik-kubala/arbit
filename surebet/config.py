@@ -52,6 +52,12 @@ INGEST_REMOTE_TOKEN = os.getenv("INGEST_REMOTE_TOKEN", "")
 INGEST_SERVE = os.getenv("INGEST_SERVE", "0") == "1"
 INGEST_HOST = os.getenv("INGEST_HOST", "127.0.0.1")
 INGEST_PORT = int(os.getenv("INGEST_PORT", "8770"))
+# Publisher do zjednoteného dashboardu (python -m surebet.ingestion publish, docs/unified-odds-dashboard.md)
+PUBLISH_URL = os.getenv("PUBLISH_URL", "")
+PUBLISH_TOKEN = os.getenv("PUBLISH_TOKEN", "")
+PUBLISH_INSTANCE = os.getenv("PUBLISH_INSTANCE", "main")
+PUBLISH_CA_FILE = os.getenv("PUBLISH_CA_FILE", "")
+PUBLISH_INTERVAL = float(os.getenv("PUBLISH_INTERVAL", "0.2"))
 INGEST_ONCE_SEC = int(os.getenv("INGEST_ONCE_SEC", "900"))    # --once: max. čakanie na prvý úplný prechod zberu
 INGEST_LIVE_ONCE_SEC = int(os.getenv("INGEST_LIVE_ONCE_SEC", "180"))   # --live-once: čakanie na prvý LIVE stav
 # Pred odoslaním tipu znovu overiť nohy z adaptérov, ktorých kurz je starší ako X s (0 = neoverovať);

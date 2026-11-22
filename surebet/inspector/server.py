@@ -91,6 +91,16 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._send(200, (head + ',"entries":[' + ",".join(rows) + "]}").encode())
             if path == "/api/diag":
                 return self._json(200, hub.diag(q.get("bk", "")))
+            if path == "/api/servers":
+                if hub.fleet is None:
+                    return self._json(200, {"now": None, "servers": [], "ingest": False})
+                return self._json(200, {**hub.fleet.view(), "ingest": True})
+            if path == "/api/odds":
+                limit = max(1, min(_num(q, "limit", 500), 5000))
+                return self._json(200, hub.odds(q.get("bk", ""), q.get("q", ""), limit))
+            if path == "/api/resolution":
+                data = hub.resolution(q.get("bk", ""), q.get("fid", ""))
+                return self._json(200, data) if data is not None else self._json(404, {"error": "unknown_event"})
             if path == "/api/arb":
                 return self._json(200, arb.state())
             if path == "/api/stream":

@@ -165,6 +165,12 @@ class OddsStore:
             src.gap = f"rejected_batch: {why}"     # odmietnutá dávka = stratená dávka
         return Applied(REJECTED, why)
 
+    def reject(self, bookmaker: str, source: str, why: str) -> Applied:
+        """Dávka, ktorá sa nedala ani prečítať (príjem dashboardu): ako odmietnutá – zdroj čaká na snapshot."""
+        with self._lock:
+            src = self._sources.setdefault((bookmaker, source), _Source(bookmaker, source))
+            return self._reject(src, self._clock(), why)
+
     def _drop(self, src: _Source, fid: str) -> None:
         if src.entries.pop(fid, None) is None:
             return
@@ -223,6 +229,17 @@ class OddsStore:
         with self._lock:
             src = self._sources.get((bookmaker, source))
             return src is None or bool(src.gap)
+
+    def cursor(self, bookmaker: str, source: str) -> tuple[str, int] | None:
+        """Posledná prijatá dávka (epoch, seq), na ktorú sa dá deltou nadviazať; None = čaká sa snapshot."""
+        with self._lock:
+            src = self._sources.get((bookmaker, source))
+            return None if src is None or src.gap or src.epoch is None else (src.epoch, src.seq)
+
+    def drop_source(self, bookmaker: str, source: str) -> bool:
+        """Zabudne zdroj celý (dashboard: dlho mlčiaci prúd, ktorý už žiadny producent neposiela)."""
+        with self._lock:
+            return self._sources.pop((bookmaker, source), None) is not None
 
     def changes(self, bookmaker: str, source: str, epoch: str | None = None, after: int | None = None,
                 now: float | None = None) -> Batch | None:

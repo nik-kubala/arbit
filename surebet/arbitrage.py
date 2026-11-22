@@ -140,11 +140,12 @@ def leg_market(market: str, outcome: str) -> str:
     return market
 
 
-def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profit, max_profit, round_to=0):
+def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profit, max_profit, round_to=0,
+          family=book_family):
     if not a_quotes or not b_quotes:
         return None
     # najlepšia dvojica z RÔZNYCH stávkoviek (nie len najlepší kurz z každej strany)
-    pairs = [(qa, qb) for qa in a_quotes for qb in b_quotes if book_family(qa.bookmaker) != book_family(qb.bookmaker)]
+    pairs = [(qa, qb) for qa in a_quotes for qb in b_quotes if family(qa.bookmaker) != family(qb.bookmaker)]
     if not pairs:
         return None
     qa, qb = min(pairs, key=lambda p: 1 / p[0].price + 1 / p[1].price)
@@ -158,7 +159,8 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
 
-def _best_mixed(outcomes: dict[str, list[Quote]], needed: tuple[str, ...], top: int = 4) -> dict | None:
+def _best_mixed(outcomes: dict[str, list[Quote]], needed: tuple[str, ...], top: int = 4,
+                family=book_family) -> dict | None:
     """Najlepšia kombinácia (najmenší súčet 1/kurz) s aspoň dvoma rôznymi stávkovkami.
     Z každého výsledku stačí najlepší kurz každej stávkovky a z nich prvé `top` – max. 4^3 = 64 kombinácií."""
     import itertools
@@ -166,11 +168,11 @@ def _best_mixed(outcomes: dict[str, list[Quote]], needed: tuple[str, ...], top: 
     for o in needed:
         per_family: dict[str, Quote] = {}
         for q in sorted(outcomes[o], key=lambda q: q.price, reverse=True):
-            per_family.setdefault(book_family(q.bookmaker), q)
+            per_family.setdefault(family(q.bookmaker), q)
         cands.append(list(per_family.values())[:top])
     best, best_inv = None, math.inf
     for combo in itertools.product(*cands):
-        if len({book_family(q.bookmaker) for q in combo}) < 2:
+        if len({family(q.bookmaker) for q in combo}) < 2:
             continue
         inv = sum(1 / q.price for q in combo)
         if inv < best_inv:
@@ -212,7 +214,9 @@ def find_surebets(
     round_to: float = 0,
     books: list[str] | None = None,
     exclude: list[str] | None = None,
+    family=book_family,
 ) -> list[Surebet]:
+    # `family`: rozlíšenie rodín pre volajúceho s vlastnou (užšou) autoritou – dashboard; scanner = book_family
     import time
     now = time.time()
     found: list[Surebet] = []
@@ -230,14 +234,14 @@ def find_surebets(
         if ev.sport == "icehockey" and h2h and dc and "draw" not in h2h:
             for single, double in CROSS_OT:
                 sb = _pair(ev, f"crossot_{single}", single, h2h.get(single), double, dc.get(double),
-                           total_stake, min_profit, max_profit, round_to)
+                           total_stake, min_profit, max_profit, round_to, family)
                 if sb:
                     found.append(sb)
         if ev.sport == "soccer" and "dnb" in ev.markets and "dc" in ev.markets:
             dnb_q, dc_q = filt("dnb"), filt("dc")
             for single, double in DNB_CROSS:
                 sb = _pair(ev, f"dnb_{single}", single, dnb_q.get(single), double, dc_q.get(double),
-                           total_stake, min_profit, max_profit, round_to)
+                           total_stake, min_profit, max_profit, round_to, family)
                 if sb:
                     found.append(sb)
         for market, raw in ev.markets.items():
@@ -262,8 +266,8 @@ def find_surebets(
 
             # Všetky najlepšie kurzy u jednej stávkovky (napr. Tipsport CZ + SK) – taký surebet neplatí, ale
             # trh nezahodiť: najlepšia kombinácia aspoň dvoch rôznych stávkoviek môže byť skutočný surebet
-            if len({book_family(q.bookmaker) for q in best.values()}) < 2:
-                best = _best_mixed(outcomes, needed)
+            if len({family(q.bookmaker) for q in best.values()}) < 2:
+                best = _best_mixed(outcomes, needed, family=family)
                 if best is None:
                     continue
 

@@ -545,6 +545,8 @@ def run():
     from .fortuna.tests_live import run as run_fortuna_live
     from .fortuna_feed.tests import run as run_fortuna_feed
     from .inspector.tests import run as run_inspector
+    from .inspector.tests_ingest import run as run_inspector_ingest
+    from .ingestion.tests_publish import run as run_publish
     run_ingestion()
     for _name in _reg.test_modules():
         _imp(_name).run()
@@ -553,6 +555,8 @@ def run():
     run_fortuna_live()
     run_fortuna_feed()
     run_inspector()
+    run_inspector_ingest()              # zjednotený dashboard: skladanie prúdov, producenti, príjem
+    run_publish()
     # Do Telegramu len od SEND_MIN_PROFIT (3 %): 2 % surebet nejde, 4 % ide
     import tempfile as _tf4
     from . import main as _m4, config as _c4

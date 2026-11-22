@@ -361,6 +361,18 @@ class Tracker:
         with self._cond:
             return [(k, tr) for k, tr in self.tracks.items() if k[0] == bookmaker]
 
+    def drop_source(self, bk: str, src: str, msg: str) -> None:
+        """Zabudnutý prúd: jeho zápasy zmiznú z pamäte (záznamy ostávajú v trvalej histórii)."""
+        with self._cond:
+            for key in [k for k in self.tracks if k[0] == bk and k[1] == src]:
+                del self.tracks[key]
+            for key in [k for k in self._valid if k[0] == src]:
+                del self._valid[key]
+            self.sources.pop((bk, src), None)
+            self._emit("src_forgotten", self._clock(), bk, src, msg=msg)
+            self.version += 1
+            self._cond.notify_all()
+
     def prune(self, now: float | None = None) -> None:
         """Odstránené zápasy a trhy po GONE_SEC zabudne (ich záznamy ostávajú v trvalej histórii)."""
         now = self._clock() if now is None else now

@@ -1,9 +1,10 @@
 """Ručne spúšťané vyhľadávanie arbitráží nad dátami inšpektora.
 
-Používa výhradne existujúci reťazec scannera: `bridge.export` (len overená sémantika, len použiteľné zdroje,
-expirácia kurzov) -> `matcher.merge_sources` -> `arbitrage.find_surebets` (rodiny stávkoviek, flipped tímy,
-vklady). Nič neodosiela, nestavia tikety a neovplyvňuje produkčný scanner – beží len v procese inšpektora,
-kým ho používateľ nezastaví.
+Používa existujúci reťazec scannera nad zjednoteným pohľadom stávkovky (`hub.export` = `resolve` + pravidlá
+`bridge`: len overená sémantika, len dostupné prúdy, expirácia kurzov) -> `matcher.merge_sources` ->
+`arbitrage.find_surebets` (flipped tímy, vklady). Rodiny stávkoviek dodáva len `hub.family` (register,
+--family, súbor producentov); stávkovka bez jednoznačnej rodiny sa nezúčastní. Nič neodosiela, nestavia
+tikety a neovplyvňuje produkčný scanner – beží len v procese inšpektora, kým ho používateľ nezastaví.
 """
 from __future__ import annotations
 
@@ -13,8 +14,7 @@ import time
 from dataclasses import asdict
 
 from .. import config
-from ..arbitrage import book_family, find_surebets, leg_market
-from ..ingestion import bridge
+from ..arbitrage import find_surebets, leg_market
 from ..matcher import merge_sources
 from ..notifier import market_label
 
@@ -41,12 +41,14 @@ class ArbSearch:
     # ------------------------------------------------------------------ ovládanie
 
     def eligibility(self) -> dict:
-        fams = self.hub.usable_families()
+        fams, excluded = self.hub.arb_books()
         ok = len(fams) >= 2
         reason = None if ok else (
-            "žiadna stávkovka nemá použiteľný zdroj" if not fams else
+            "žiadna stávkovka so známou rodinou nemá dostupný zdroj" if not fams else
             f"použiteľná je len rodina {next(iter(fams))} – arbitráž potrebuje aspoň dve nezávislé stávkovky")
-        return {"ok": ok, "families": fams, "reason": reason}
+        if not ok and excluded:
+            reason += "; bez overenej rodiny (vyradené): " + ", ".join(e["bookmaker"] for e in excluded)
+        return {"ok": ok, "families": fams, "excluded": excluded, "reason": reason}
 
     def start(self, min_profit: float | None = None, stake: float | None = None) -> tuple[bool, str]:
         el = self.eligibility()
@@ -89,16 +91,17 @@ class ArbSearch:
         found: list = []
         counts = {"prematch": 0, "live": 0, "events": {}}
         if el["ok"]:
-            books = [bk for members in el["families"].values() for bk in members]
+            family = {bk: fam for fam, members in el["families"].items() for bk in members}
+            books = list(family)
             for live in (False, True):
                 sports = frozenset(config.LIVE_SPORTS) if live and config.LIVE_SPORTS else None
                 exports, families = [], set()
                 for bk in books:
-                    events, _report = bridge.export(self.hub.lane(bk).store, bk, live, now, sports)
+                    events, _report = self.hub.export(bk, live, now, sports)
                     counts["events"][f"{bk}/{'live' if live else 'prematch'}"] = len(events)
                     if events:
                         exports.append(events)
-                        families.add(book_family(bk))
+                        families.add(family[bk])
                 if len(families) < 2:
                     continue
                 min_p = self.params.get("min_profit")
@@ -107,13 +110,13 @@ class ArbSearch:
                 max_age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
                 sbs = find_surebets(merge_sources(exports), self.params.get("stake") or config.TOTAL_STAKE, min_p,
                                     config.LIVE_MAX_PROFIT if live else config.MAX_PROFIT, max_age_sec=max_age,
-                                    round_to=config.STAKE_ROUND)
+                                    round_to=config.STAKE_ROUND, family=family.__getitem__)
                 counts["live" if live else "prematch"] = len(sbs)
                 found += [(sb, live, max_age) for sb in sbs]
         with self._lock:
             current = set()
             for sb, live, max_age in found:
-                rec = self._record(sb, live, max_age, now)
+                rec = self._record(sb, live, max_age, now, el["families"])
                 old = self.opps.get(rec["key"])
                 if old is not None:
                     rec["first_seen"] = old["first_seen"]
@@ -133,7 +136,8 @@ class ArbSearch:
                 del self.opps[o["key"]]
             self.last_run, self.runs, self.error, self.last_counts = now, self.runs + 1, None, counts
 
-    def _record(self, sb, live: bool, max_age, now: float) -> dict:
+    def _record(self, sb, live: bool, max_age, now: float, fams: dict[str, list[str]]) -> dict:
+        family = {bk: fam for fam, members in fams.items() for bk in members}
         legs = []
         for leg in sb.legs:
             quotes = sb.event.markets.get(leg_market(sb.market, leg.outcome), {}).get(leg.outcome, [])
@@ -143,7 +147,7 @@ class ArbSearch:
             tr = self.hub.track((leg.bookmaker, src, fid)) if src else None
             m = next((x for x in tr.fx.markets if x.id == mid), None) if tr else None
             s = next((x for x in m.selections if x.id == sid), None) if m else None
-            legs.append({"outcome": leg.outcome, "bookmaker": leg.bookmaker, "family": book_family(leg.bookmaker),
+            legs.append({"outcome": leg.outcome, "bookmaker": leg.bookmaker, "family": family.get(leg.bookmaker),
                          "price": leg.price, "stake": leg.stake, "link": leg.link, "updated": leg.updated,
                          "expires": q.expires if q is not None else None, "source": src, "fixture": fid,
                          "market_id": mid, "selection_id": sid, "trace": q.trace if q is not None else None,
@@ -166,12 +170,13 @@ class ArbSearch:
 
     def _why(self, opp: dict, now: float) -> str:
         """Prečo predtým platná príležitosť zmizla – podľa aktuálneho stavu nôh v store a trackeri."""
-        views = {(v.bookmaker, v.source): v for v in self.hub.sources(now)}
         for leg in opp["legs"]:
             who = f"{leg['bookmaker']}"
-            v = views.get((leg["bookmaker"], leg["source"]))
-            if v is None or not v.usable:
-                return f"{who}: zdroj nepoužiteľný ({'; '.join(v.reasons) if v else 'neznámy'})"
+            v = next((s for s in self.hub.streams(leg["bookmaker"], now) if s.id == leg["source"]), None)
+            if v is None or not v.available:
+                return f"{who}: zdroj {leg['source']} nedostupný ({'; '.join(v.why) if v else 'neznámy'})"
+            if self.hub.family(leg["bookmaker"])["family"] != leg["family"]:
+                return f"{who}: rodina stávkovky už nie je overená"
             tr = self.hub.track((leg["bookmaker"], leg["source"], leg["fixture"]))
             if tr is None or tr.removed_at is not None:
                 return f"{who}: zápas zmizol z ponuky"

@@ -139,9 +139,11 @@ def _static(fx: Fixture, old: _Static | None = None) -> _Static:
 
 
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
-           st: _Static | None = None, deadline: float | None = None) -> Event | None:
+           st: _Static | None = None, deadline: float | None = None,
+           origin: dict[str, tuple[str, float | None]] | None = None) -> Event | None:
     """`deadline` = dokedy je použiteľný samotný zdroj. Kurz v zozname, ktorý si scanner drží v cache,
-    nesmie platiť dlhšie než zdroj, z ktorého prišiel (mlčiaci zdroj = stiahnuté kurzy)."""
+    nesmie platiť dlhšie než zdroj, z ktorého prišiel (mlčiaci zdroj = stiahnuté kurzy).
+    `origin` (dashboard: zápas zložený z viacerých prúdov) = trh -> (prúd, jeho deadline); inak `source`."""
     rep.markets += len(fx.markets)
     why = _fixture_reason(fx, now)
     if why:
@@ -162,12 +164,13 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
             continue
         at = m.confirmed_at or fx.confirmed_at
         expires = at + (m.max_age or fx.max_age)
-        if deadline is not None:
-            expires = min(expires, deadline)
+        src, dl = origin.get(m.id, (source, deadline)) if origin else (source, deadline)
+        if dl is not None:
+            expires = min(expires, dl)
         for s in m.selections:
             if s.offered and s.role:        # výber bez roly (mimo významu trhu) sa nedá bezpečne porovnať
                 ev.add_quote(key, s.role, Quote(bookmaker, s.price, link=fx.url, updated=at, ref=fx.id,
-                                                expires=expires, trace=f"{source}|{m.id}|{s.id}"))
+                                                expires=expires, trace=f"{src}|{m.id}|{s.id}"))
                 rep.quotes += 1
         rep.markets_exported += 1
     if not ev.markets:

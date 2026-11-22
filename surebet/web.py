@@ -200,6 +200,7 @@ SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegr
            "MARKET_IT_CHAT_ID": "🌍 Italy – Telegram chat ID",
            "MARKET_IT_TOKEN": "🌍 Italy – Telegram token (prázdne = hlavný bot)",
            "INGEST_REMOTE_TOKEN": "Token exportu kurzov /odds/v1 (povinný pri zbere na inom stroji)",
+           "PUBLISH_TOKEN": "Token producenta pre zjednotený dashboard (python -m surebet.ingestion publish)",
            "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
 PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "extension", "polymarket", "fortuna", "oddspapi"]
 UPDATE_ALLOWED_TOP = {"surebet", "README.md", "requirements.txt", ".env.example", "fortuna_tournaments.txt",

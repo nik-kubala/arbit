@@ -1,0 +1,372 @@
+"""Offline testy zjednoteného dashboardu: skladanie prúdov jednej stávkovky (resolve), rodiny pre arbitráž,
+producenti a ich dostupnosť (Fleet), úplnosť a HTTP príjem /ingest/v1. Dávky vznikajú v DevSource a idú cez
+`wire.respond` – rovnaký JSON, aký posiela publisher. Server beží len na náhodnom porte localhostu."""
+from __future__ import annotations
+
+import gzip
+import http.client
+import json
+import os
+import shutil
+import stat
+import tempfile
+import threading
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+
+from ..ingestion import wire
+from ..ingestion.contract import Coverage, Semantics
+from .arb import ArbSearch
+from .devsource import DevSource, _totals, _x12
+from .fleet import FORGET_STREAM_SEC, STALE_SEC, Fleet
+from .hub import Hub, coverage_scope
+from .ingest import make_ingest_server
+from .producers import ProducersFile
+from .resolve import Stream, resolve, resolve_fixture
+from .tests import START, _Clock, _fx
+
+_TMP: list[str] = []
+_HUBS: list[Hub] = []
+
+
+def _tmpdir() -> str:
+    d = tempfile.mkdtemp(prefix="dashboard-test-")
+    _TMP.append(d)
+    return d
+
+
+# ---------------------------------------------------------------------------- resolve (čisté funkcie)
+
+def _st(sid: str, fixtures=(), available=True, priority=0, deadline=None) -> Stream:
+    view = SimpleNamespace(source=sid, deadline=deadline, fixtures=list(fixtures))
+    return Stream(view, available, () if available else ("nedostupný",), priority)
+
+
+def _mids(fx) -> list[str]:
+    return [m.id for m in fx.markets]
+
+
+def test_resolve_union_and_precedence() -> None:
+    t = 1_000_000.0
+    a = _fx("e1", [_x12(2.0, 3.0, 4.0), _totals(2.5, 1.9, 1.9)], t, complete=False)
+    b = _fx("e1", [_x12(2.1, 3.1, 4.1), _totals(3.5, 2.2, 1.6)], t + 5, complete=False)
+    sa, sb = _st("srvA/main/pre", [a]), _st("srvB/main/pre", [b])
+    r = resolve_fixture("e1", [(sa, a), (sb, b)])
+    # doplnkové trhy oboch serverov ostanú; spoločný trh celý z novšieho prúdu (výbery sa nemiešajú)
+    assert sorted(_mids(r.fixture)) == ["1x2", "ou2.5", "ou3.5"] and r.header == sb.id
+    by = {m.id: m for m in r.fixture.markets}
+    assert [s.price for s in by["1x2"].selections] == [2.1, 3.1, 4.1]
+    assert r.origin == {"ou2.5": (sa.id, None)} and r.markets["1x2"]["copies"] == [sa.id, sb.id]
+    # trh z iného prúdu si nesie potvrdenie svojho zápasu (nie hlavičky)
+    assert by["ou2.5"].confirmed_at == t and by["ou2.5"].max_age == a.max_age
+    # deterministické: poradie vstupu nemení výsledok
+    r2 = resolve_fixture("e1", [(sb, b), (sa, a)])
+    assert _mids(r2.fixture) == _mids(r.fixture) and r2.origin == r.origin
+
+    # čerstvosť má prednosť pred prioritou; pri rovnakom čase rozhodne priorita, potom ID prúdu
+    hi = _st("srvA/main/pre", [a], priority=10)
+    assert resolve_fixture("e1", [(hi, a), (sb, b)]).markets["1x2"]["stream"] == sb.id
+    a2 = replace(a, confirmed_at=t + 5)
+    assert resolve_fixture("e1", [(hi, a2), (sb, b)]).markets["1x2"]["stream"] == hi.id
+    assert resolve_fixture("e1", [(sa, a2), (sb, b)]).markets["1x2"]["stream"] == sa.id   # menšie ID
+
+    # nedostupný prúd nič nedoplní ani neprebije
+    r = resolve_fixture("e1", [(_st("srvA/main/pre", [a], available=False), a), (sb, b)])
+    assert _mids(r.fixture) == _mids(b) and r.fixture is b
+    r = resolve_fixture("e1", [(_st("srvA/main/pre", [a], available=False), a)])
+    assert r.fixture is None and r.reason == "no_available_stream"
+
+
+def test_resolve_conflicts() -> None:
+    t = 1_000_000.0
+    base = _x12(2.0, 3.0, 4.0)
+    a = _fx("e1", [base], t, complete=False)
+    sa, sb = _st("A/i/s", [a]), _st("B/i/s", [])
+    # rovnaké ID trhu, iný význam -> trh vyradený (nehádame, ktorý platí)
+    other = replace(base, semantics=Semantics("winner", 3, period="half1"))
+    r = resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [other], t + 1, complete=False))])
+    assert r.fixture.markets == () and r.markets["1x2"]["reason"] == "semantics_conflict"
+    # rovnaké ID výberu s inou rolou
+    swapped = replace(base, selections=(replace(base.selections[0], role="away"),) + base.selections[1:])
+    r = resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [swapped], t + 1, complete=False))])
+    assert r.markets["1x2"]["reason"] == "selection_conflict"
+    # novší ÚPLNÝ zápas bez trhu ho popiera; neúplný nie
+    ou = _totals(2.5, 1.9, 1.9)
+    a = _fx("e1", [base, ou], t, complete=False)
+    r = resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [base], t + 1, complete=True))])
+    assert "ou2.5" not in _mids(r.fixture) and r.markets["ou2.5"]["reason"] == "absent_in_newer_complete"
+    r = resolve_fixture("e1", [(sa, a), (sb, _fx("e1", [base], t + 1, complete=False))])
+    assert "ou2.5" in _mids(r.fixture)
+    # to isté ID, iný zápas -> celý zápas vyradený; rôzne ID sa nikdy nezlučujú
+    clash = replace(_fx("e1", [base], t + 1), home="Iný tím")
+    r = resolve_fixture("e1", [(sa, a), (sb, clash)])
+    assert r.fixture is None and r.reason == "identity_conflict"
+    res = resolve([_st("A/i/s", [a]), _st("B/i/s", [_fx("e2", [base], t)])])
+    assert sorted(res) == ["e1", "e2"] and all(len(x.entries) == 1 for x in res.values())
+    # LIVE je nevratný: živý stav kdekoľvek -> prematch kópie sa nepoužijú
+    live = _fx("e1", [base], t, live=True)
+    r = resolve_fixture("e1", [(_st("A/i/live", [live], available=False), live), (sb, a)])
+    assert r.fixture is None and r.reason == "live_elsewhere"
+    r = resolve_fixture("e1", [(_st("A/i/live", [live]), live), (sb, replace(a, confirmed_at=t + 9))])
+    assert r.fixture is live and r.header == "A/i/live"
+
+
+# ---------------------------------------------------------------------------- hub + fleet (push)
+
+def _dash(clock, families=None, bookmakers=("BookA", "BookB")):
+    d = _tmpdir()
+    pf = ProducersFile(os.path.join(d, "producers.json"))
+    tokens = {"srvA": pf.add("srvA", list(bookmakers)), "srvB": pf.add("srvB", list(bookmakers), priority=5)}
+    hub = Hub([], {}, clock=clock, history_dir=os.path.join(d, "hist"), min_free_mb=0, families=families)
+    _HUBS.append(hub)
+    fleet = Fleet(hub, pf, clock=clock, state_path=os.path.join(d, "hist", "servers.json"))
+    return hub, fleet, pf, tokens
+
+
+def _batch(dev: DevSource, bk: str, src: str, cursor=None) -> dict:
+    epoch, after = cursor or ("", "")
+    code, body = wire.respond(dev.store, "/odds/v1/changes",
+                              {"bookmaker": bk, "source": src, "epoch": epoch, "after": str(after)})
+    assert code == 200, body
+    return body
+
+
+def _env(run="r1", batches=(), instance="main", bye=False, **kw) -> dict:
+    return {"protocol": "surebet-ingest/1", "instance": instance, "run": run, "sent_at": time.time(),
+            "batches": list(batches), "bye": bye, **kw}
+
+
+def test_fleet_union_availability_and_recovery() -> None:
+    clock = _Clock()
+    hub, fleet, pf, _tok = _dash(clock, families={"BookA": "BookA", "BookB": "BookB"})
+    da, db = DevSource(clock), DevSource(clock)
+    da.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0), _totals(2.5, 1.9, 1.9)], clock(), complete=False)])
+    db.publish("BookA", "pre", [_fx("e1", [_totals(3.5, 2.2, 1.6)], clock(), complete=False)])
+    code, out = fleet.receive("srvA", _env(batches=[_batch(da, "BookA", "pre")]))
+    assert code == 200 and out["results"][0]["status"] == "applied", out
+    assert out["cursors"] == [{"bookmaker": "BookA", "source": "pre", "epoch": da.store.id, "seq": 1,
+                               "resync": False}]
+    assert fleet.receive("srvB", _env(batches=[_batch(db, "BookA", "pre")]))[0] == 200
+    # dva servery tej istej stávkovky: oddelené prúdy (inšpekcia), zjednotený zápas = zjednotenie trhov
+    ids = sorted(v.source for v in hub.lane("BookA").store.sources("BookA"))
+    assert ids == ["srvA/main/pre", "srvB/main/pre"]
+    (r,) = hub.resolved("BookA").values()
+    assert sorted(_mids(r.fixture)) == ["1x2", "ou2.5", "ou3.5"]
+    row = next(b for b in hub.books()["books"] if b["bookmaker"] == "BookA")
+    assert [(s["server"], s["instance"], s["native"], s["kind"]) for s in row["sources"]] == [
+        ("srvA", "main", "pre", "push"), ("srvB", "main", "pre", "push")]
+    assert row["offering"]["state"] == "not_verified" and row["coverage"]["multi_stream"] == 1
+    # dva prúdy jednej stávkovky sú pre arbitráž jedna stávkovka
+    assert hub.arb_books()[0] == {"BookA": ["BookA"]}
+    events, _rep = hub.export("BookA", False, clock())
+    assert {q.bookmaker for ev in events for qs in ev.markets.values() for ql in qs.values() for q in ql} == {"BookA"}
+    traces = {q.trace.split("|")[0] for ev in events for qs in ev.markets.values() for ql in qs.values() for q in ql}
+    assert traces == {"srvA/main/pre", "srvB/main/pre"}          # pôvod každého kurzu
+
+    # bye: prúd nedostupný hneď, dáta a kurzor ostanú (žiadna umelá dávka)
+    cur = hub.lane("BookA").store.cursor("BookA", "srvB/main/pre")
+    assert fleet.receive("srvB", _env(bye=True))[0] == 200
+    why = {s.id: s.why for s in hub.streams("BookA")}
+    assert "producer_bye" in why["srvB/main/pre"] and hub.lane("BookA").store.cursor("BookA", "srvB/main/pre") == cur
+    assert sorted(_mids(next(iter(hub.resolved("BookA").values())).fixture)) == ["1x2", "ou2.5"]
+    # ďalšia obálka toho istého behu (už bez bye) prúd vráti bez nových dát
+    assert fleet.receive("srvB", _env())[0] == 200
+    assert all(s.available for s in hub.streams("BookA"))
+
+    # ticho producenta > STALE_SEC: nedostupný. Prázdna obálka drží spojenie, nie platnosť kurzov (tú drží ttl
+    # natívnych dávok zdroja), preto srvA bez dávky stráca platnosť dát, ale nie spojenie.
+    clock.t += STALE_SEC + 1
+    assert fleet.receive("srvA", _env())[0] == 200
+    why = {s.id: s.why for s in hub.streams("BookA")}
+    assert any(w.startswith("producer_silent") for w in why["srvB/main/pre"])
+    assert not any(w.startswith("producer") for w in why["srvA/main/pre"]) and why["srvA/main/pre"]
+    # nový beh tej istej inštancie: počas STALE_SEC konflikt, po bye/tichu prevezme; prúd do prvej dávky nedostupný
+    code, out = fleet.receive("srvA", _env(run="r2"))
+    assert code == 409 and out["error"] == "instance_conflict"
+    clock.t += STALE_SEC + 1
+    code, out = fleet.receive("srvA", _env(run="r2"))
+    assert code == 200 and "previous_run" in {s.id: s.why for s in hub.streams("BookA")}["srvA/main/pre"]
+    da.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0), _totals(2.5, 1.9, 1.9)], clock(), complete=False)])
+    cur = (out["cursors"][0]["epoch"], out["cursors"][0]["seq"])
+    code, out = fleet.receive("srvA", _env(run="r2", batches=[_batch(da, "BookA", "pre", cur)]))
+    assert out["results"][0]["status"] == "applied" and hub.lane("BookA").store.sources("BookA")[0].counters[
+        "snapshots"] == 1                                         # beh sa zmenil, snapshot netreba
+    assert {s.id: s.available for s in hub.streams("BookA")}["srvA/main/pre"]
+
+    # stratená dávka: ďalšia nenadväzuje (after) -> odmietnutá, kurzor žiada snímku; nečitateľná dávka rovnako
+    seq = out["cursors"][0]["seq"]
+    for p in (2.2, 2.3):
+        da.publish("BookA", "pre", [_fx("e1", [_x12(p, 3.0, 4.0)], clock(), complete=False)])
+    bad = _batch(da, "BookA", "pre", (da.store.id, seq + 1))     # dávka seq+1 sa „stratila“
+    code, out = fleet.receive("srvA", _env(run="r2", batches=[bad]))
+    assert out["results"][0]["status"] == "gap" and out["results"][0]["resync"] and out["cursors"][0]["resync"]
+    code, out = fleet.receive("srvA", _env(run="r2", batches=[{"bookmaker": "BookA", "source": "pre", "x": 1}]))
+    assert out["results"][0]["status"] == "rejected" and not out["results"][0]["permanent"]
+    code, out = fleet.receive("srvA", _env(run="r2", batches=[_batch(da, "BookA", "pre")]))
+    assert out["results"][0]["status"] == "applied" and not out["cursors"][0]["resync"]
+
+    # povolenia: nepovolená stávkovka natrvalo odmietnutá; odobratý producent = prúdy nedostupné
+    code, out = fleet.receive("srvA", _env(run="r2", batches=[{**_batch(da, "BookA", "pre"), "bookmaker": "BookZ"}]))
+    assert out["results"][0]["status"] == "rejected" and out["results"][0]["permanent"]
+    pf.remove("srvB")
+    assert "producer_removed" in {s.id: s.why for s in hub.streams("BookA")}["srvB/main/pre"]
+    # dlho nedostupný a mlčiaci prúd sa zabudne (store aj tracker), ostatné ostanú
+    clock.t += FORGET_STREAM_SEC + 1
+    da.publish("BookA", "pre", [_fx("e1", [_x12(2.4, 3.0, 4.0)], clock(), complete=False)])
+    assert fleet.receive("srvA", _env(run="r2", batches=[_batch(da, "BookA", "pre")]))[0] == 200
+    fleet.maintain()
+    assert [v.source for v in hub.lane("BookA").store.sources("BookA")] == ["srvA/main/pre"]
+    # servers.json: po reštarte dashboardu sú známe servery offline (kurzory sa neobnovujú)
+    fleet2 = Fleet(hub, pf, clock=clock, state_path=fleet.state_path)
+    assert {r["server"]: r["state"] for r in fleet2.view()["servers"]}["srvA"] == "offline"
+
+
+def test_envelope_validation() -> None:
+    clock = _Clock()
+    _hub, fleet, _pf, _tok = _dash(clock)
+    assert fleet.receive("srvA", {"protocol": "x"})[1]["error"] == "unsupported_protocol"
+    assert fleet.receive("srvA", _env(run="bad run"))[1]["error"] == "invalid_envelope"
+    assert fleet.receive("srvA", _env(batches=[{}] * 513))[1]["error"] == "invalid_envelope"
+    assert fleet.receive("srvA", _env(problems=["x" * 301]))[0] == 400
+    assert fleet.receive("srvA", _env(server="srvB"))[0] == 403          # cudzie meno servera
+
+
+def test_families_fail_closed() -> None:
+    clock = _Clock()
+    hub, fleet, pf, _tok = _dash(clock, families={"BookA": "BookA", "TipsportCZ": "Iná"},
+                                 bookmakers=("BookA", "BookB", "TipsportCZ"))
+    dev = DevSource(clock)
+    for bk in ("BookA", "BookB", "TipsportCZ"):
+        dev.publish(bk, "pre", [_fx(bk, [_x12(2.0, 3.0, 4.0)], clock())])
+    fleet.receive("srvA", _env(batches=[_batch(dev, bk, "pre") for bk in ("BookA", "BookB", "TipsportCZ")],
+                               families={"BookB": "BookA"}))
+    assert hub.family("BookA")["family"] == "BookA"
+    # producentom deklarovaná rodina je neoverená: zobrazí sa, arbitráž ju nepoužije
+    fb = hub.family("BookB")
+    assert fb["family"] is None and fb["problem"] == "unknown" and fb["declared"] == {"srvA/main": "BookA"}
+    # rozpor autoritatívnych zdrojov (register vs. --family) = vyradenie, nie výber jednej strany
+    ft = hub.family("TipsportCZ")
+    assert ft["problem"] == "conflict" and ft["claims"] == {"registry": "Tipsport", "cli": "Iná"}
+    fams, excluded = hub.arb_books()
+    assert fams == {"BookA": ["BookA"]}
+    assert {e["bookmaker"]: e["reason"] for e in excluded} == {"BookB": "family_unknown",
+                                                               "TipsportCZ": "family_conflict"}
+    assert not ArbSearch(hub, clock=clock).eligibility()["ok"]
+    pf.set_family("BookB", "BookB")                      # autoritatívne zo súboru producentov
+    assert hub.family("BookB")["family"] == "BookB" and hub.family("BookB")["declared_mismatch"] == ["srvA/main"]
+    assert ArbSearch(hub, clock=clock).eligibility()["ok"]
+
+
+def test_coverage_scope() -> None:
+    def view(cov, n=2, usable=True):
+        return SimpleNamespace(coverage=cov, fixtures=[None] * n, usable=usable)
+    assert coverage_scope(view(None))["state"] == "unknown"
+    assert coverage_scope(view(Coverage({"fixtures": 2}, {}, None)))["state"] == "unknown"
+    assert coverage_scope(view(Coverage({"fixtures": 3}, {}, True)))["state"] == "incomplete"
+    assert coverage_scope(view(Coverage({"fixtures": 2}, {"sports": 1}, True)))["state"] == "incomplete"
+    assert coverage_scope(view(Coverage({}, {}, True)))["state"] == "unverified"
+    assert coverage_scope(view(Coverage({"fixtures": 2}, {}, True), usable=False))["state"] == "unverified"
+    assert coverage_scope(view(Coverage({"fixtures": 2}, {}, True)))["state"] == "matches_declared"
+
+
+def test_producers_file() -> None:
+    d = _tmpdir()
+    path = os.path.join(d, "p.json")
+    pf = ProducersFile(path)
+    tok = pf.add("srvA", ["BookA"], 3)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600 and tok not in open(path).read()
+    assert pf.auth(tok) == "srvA" and pf.auth("x" * 43) is None and pf.auth("") is None
+    assert pf.allowed("srvA", "BookA") and not pf.allowed("srvA", "BookB") and pf.priority("srvA") == 3
+    new = pf.rotate("srvA")
+    assert pf.auth(tok) is None and pf.auth(new) == "srvA"
+    # iný proces (CLI) zmení súbor -> dashboard ho načíta bez reštartu; poškodený súbor ponechá posledný platný
+    other = ProducersFile(path)
+    other.update("srvA", ["*"])
+    os.utime(path, (time.time() + 5, time.time() + 5))
+    assert pf.allowed("srvA", "BookZ")
+    with open(path, "w") as f:
+        f.write("{")
+    os.utime(path, (time.time() + 10, time.time() + 10))
+    assert pf.auth(new) == "srvA" and pf.error
+    pf2 = ProducersFile(os.path.join(d, "q.json"))
+    pf2.add("srvB", ["BookA"])
+    pf2.remove("srvB")
+    assert pf2.producers() == {}
+
+
+def test_ingest_http() -> None:
+    clock = time.time
+    hub, fleet, _pf, tok = _dash(clock)
+    srv = make_ingest_server(fleet, port=0, max_body=200_000)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+
+    def call(method, path, body=b"", **headers):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request(method, path, body=body, headers=headers)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, (json.loads(data) if data else None), r
+
+    auth = {"Authorization": f"Bearer {tok['srvA']}"}
+    js = {**auth, "Content-Type": "application/json"}
+    try:
+        assert call("GET", "/ingest/v1/hello")[0] == 401
+        code, hello, _ = call("GET", "/ingest/v1/hello", **auth)
+        assert code == 200 and hello["server"] == "srvA" and hello["protocol"] == "surebet-ingest/1"
+        assert call("POST", "/ingest/v1/batches", b"{}", Authorization="Bearer zly")[0] == 401
+        assert call("POST", "/ingest/v1/batches", b"{}", **auth)[0] == 415
+        assert call("POST", "/ingest/v1/batches", b"{", **js)[1]["error"] == "invalid_json"
+        assert call("POST", "/ingest/v1/batches", b"x" * 200_001, **js)[0] == 413
+        bomb = gzip.compress(b" " * 5_000_000)                     # malé telo, obrovské po rozbalení
+        assert call("POST", "/ingest/v1/batches", bomb, **js, **{"Content-Encoding": "gzip"})[0] == 413
+        assert call("GET", "/nic", **auth)[0] == 404
+        dev = DevSource()
+        dev.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0)], time.time())])
+        body = gzip.compress(json.dumps(_env(batches=[_batch(dev, "BookA", "pre")])).encode())
+        code, out, _ = call("POST", "/ingest/v1/batches", body, **js, **{"Content-Encoding": "gzip"})
+        assert code == 200 and out["results"][0]["status"] == "applied"
+        assert [s.available for s in hub.streams("BookA")] == [True]
+        code, out, r = call("POST", "/ingest/v1/batches", json.dumps(_env(run="iny")).encode(), **js)
+        assert code == 409 and r.getheader("Retry-After")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    full = make_ingest_server(fleet, port=0, max_conn=0)     # žiadny voľný slot -> 503 + Retry-After
+    threading.Thread(target=full.serve_forever, daemon=True).start()
+    port = full.server_address[1]
+    try:
+        code, out, r = call("POST", "/ingest/v1/batches", b"{}", **js)
+        assert code == 503 and r.getheader("Retry-After") == "1"
+    finally:
+        full.shutdown()
+        full.server_close()
+    try:
+        make_ingest_server(fleet, host="0.0.0.0", port=0)
+        raise AssertionError("príjem mimo loopbacku bez TLS musí zlyhať")
+    except SystemExit:
+        pass
+
+
+def run() -> None:
+    try:
+        test_resolve_union_and_precedence()
+        test_resolve_conflicts()
+        test_fleet_union_availability_and_recovery()
+        test_envelope_validation()
+        test_families_fail_closed()
+        test_coverage_scope()
+        test_producers_file()
+        test_ingest_http()
+    finally:
+        for hub in _HUBS:
+            hub.close()
+        for d in _TMP:
+            shutil.rmtree(d, ignore_errors=True)
+    print("inspector ingest: OK")
+
+
+if __name__ == "__main__":
+    run()

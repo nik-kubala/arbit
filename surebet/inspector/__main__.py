@@ -1,20 +1,30 @@
 """python -m surebet.inspector [--port 8790] [--export URL ...] [--only-export] [--history-dir DIR]
+                              [--ingest-port 8791] [--producers FILE] [--family BK=RODINA ...]
+python -m surebet.inspector producers add|rotate|update|remove|list|family …
 
-Spustí inšpektor kurzov na http://127.0.0.1:8790. Číta exporty /odds/v1 bežiacich zberačov (scanner
-s INGEST_SERVE=1, `python -m surebet.ingestion serve`, receiver rozšírenia, devsource); sám nič nezbiera.
-História zmien je na disku, samostatná pre každú stávkovku (SQLite v --history-dir). Návod: docs/odds-inspector.md.
+Spustí zjednotený dashboard kurzov na http://127.0.0.1:8790. Číta exporty /odds/v1 lokálnych zberačov
+(scanner s INGEST_SERVE=1, `python -m surebet.ingestion serve`, receiver rozšírenia, devsource) a prijíma
+dávky od vzdialených scraper serverov (`python -m surebet.ingestion publish`) na 127.0.0.1:8791 – sám nič
+nezbiera. História zmien je na disku, samostatná pre každú stávkovku (SQLite v --history-dir).
+Návod: docs/unified-odds-dashboard.md, docs/odds-inspector.md.
 """
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import shutil
 import signal
+import sys
+import threading
 
 from .. import config
 from .arb import ArbSearch
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB
+from .fleet import Fleet
 from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
+from .ingest import make_ingest_server
+from .producers import BOOKMAKER_RE, ProducersFile
 from .server import make_server
 
 
@@ -22,7 +32,64 @@ def _interrupt(*_):
     raise KeyboardInterrupt
 
 
+def _families(pairs: list[str]) -> dict[str, str]:
+    out = {}
+    for p in pairs:
+        bk, _, fam = p.partition("=")
+        if not (BOOKMAKER_RE.match(bk) and BOOKMAKER_RE.match(fam)):
+            raise SystemExit(f"--family {p!r}: očakávané STÁVKOVKA=RODINA")
+        out[bk] = fam
+    return out
+
+
+def _producers(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="python -m surebet.inspector producers",
+                                 description="Správa producentov (tokeny sa ukladajú len ako SHA-256).")
+    ap.add_argument("--producers", default="dashboard_producers.json")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("add", help="nový producent; vypíše token (len raz)")
+    p.add_argument("name")
+    p.add_argument("--bookmakers", required=True, help="povolené stávkovky oddelené čiarkou, alebo *")
+    p.add_argument("--priority", type=int, default=0)
+    p = sub.add_parser("rotate", help="nový token (starý prestane platiť hneď)")
+    p.add_argument("name")
+    p = sub.add_parser("update")
+    p.add_argument("name")
+    p.add_argument("--bookmakers")
+    p.add_argument("--priority", type=int)
+    p = sub.add_parser("remove")
+    p.add_argument("name")
+    sub.add_parser("list")
+    p = sub.add_parser("family", help="autoritatívna rodina stávkovky, ktorú register nepozná (bez RODINY = zmazať)")
+    p.add_argument("bookmaker")
+    p.add_argument("family", nargs="?")
+    a = ap.parse_args(argv)
+    pf = ProducersFile(a.producers)
+    split = (lambda v: [x.strip() for x in v.split(",") if x.strip()])
+    if a.cmd in ("add", "rotate"):
+        token = pf.add(a.name, split(a.bookmakers), a.priority) if a.cmd == "add" else pf.rotate(a.name)
+        print(f"Producent {a.name}: token (zobrazí sa len teraz, ulož ho na server ako PUBLISH_TOKEN):\n{token}")
+    elif a.cmd == "update":
+        pf.update(a.name, split(a.bookmakers) if a.bookmakers is not None else None, a.priority)
+    elif a.cmd == "remove":
+        pf.remove(a.name)
+    elif a.cmd == "family":
+        if a.family is not None and not BOOKMAKER_RE.match(a.family):
+            raise SystemExit("neplatná rodina")
+        pf.set_family(a.bookmaker, a.family)
+    if pf.error:
+        raise SystemExit(f"{a.producers}: {pf.error}")
+    for name, p in sorted(pf.producers().items()):
+        print(f"{name:20} priorita {p.get('priority', 0):3}  stávkovky {', '.join(p['bookmakers'])}")
+    for bk, fam in sorted(pf.families().items()):
+        print(f"rodina {bk} = {fam}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args[:1] == ["producers"]:
+        return _producers(args[1:])
     ap = argparse.ArgumentParser(prog="python -m surebet.inspector", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1")
@@ -41,7 +108,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-free-mb", type=float, default=MIN_FREE_MB,
                     help=f"pod toľko MB voľného miesta na disku sa história nezapisuje, nič sa nemaže "
                          f"(predvolene {MIN_FREE_MB:g}; 0 = vypnuté)")
-    a = ap.parse_args(argv)
+    ap.add_argument("--family", action="append", default=[], metavar="BK=RODINA",
+                    help="autoritatívna rodina stávkovky, ktorú register nepozná (arbitráž inak stávkovku vyradí)")
+    ap.add_argument("--no-ingest", action="store_true", help="neprijímať dávky od vzdialených serverov")
+    ap.add_argument("--ingest-host", default="127.0.0.1",
+                    help="adresa príjmu; mimo 127.0.0.1 len s --tls-cert/--tls-key (odporúčané: SSH tunel)")
+    ap.add_argument("--ingest-port", type=int, default=8791)
+    ap.add_argument("--producers", default="dashboard_producers.json", help="súbor producentov (tokeny, povolenia)")
+    ap.add_argument("--tls-cert")
+    ap.add_argument("--tls-key")
+    ap.add_argument("--max-body-mb", type=float, default=8.0)
+    a = ap.parse_args(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if a.only_export:
         endpoints = [Endpoint(u.rstrip("/"), "--export", config.INGEST_REMOTE_TOKEN) for u in dict.fromkeys(a.export)]
@@ -49,9 +126,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         endpoints, enabled = endpoints_from_config(a.export), enabled_from_config()
     hub = Hub(endpoints, enabled, history_dir=a.history_dir, retain_days=a.retain_days, retain_mb=a.retain_mb,
-              min_free_mb=a.min_free_mb)
+              min_free_mb=a.min_free_mb, families=_families(a.family))
     arb = ArbSearch(hub)
     server = make_server(hub, arb, a.host, a.port)
+    ingest = None
+    if not a.no_ingest:
+        pf = ProducersFile(a.producers)
+        fleet = Fleet(hub, pf, state_path=os.path.join(a.history_dir, "servers.json"))
+        ingest = make_ingest_server(fleet, a.ingest_host, a.ingest_port, a.tls_cert, a.tls_key,
+                                    int(a.max_body_mb * 1024 * 1024))
+        threading.Thread(target=ingest.serve_forever, daemon=True, name="inspector-ingest").start()
     hub.start()
     signal.signal(signal.SIGTERM, _interrupt)       # aj `kill` dopíše históriu (finally nižšie)
     log = logging.getLogger("surebet.inspector")
@@ -64,11 +148,18 @@ def main(argv: list[str] | None = None) -> int:
     if a.retain_mb and free - a.min_free_mb < a.retain_mb:
         log.warning("Voľné miesto nad rezervou (%.0f MB) je menšie ako limit jednej stávkovky (%g MB): história sa "
                     "môže zastaviť na rezerve skôr, než ju obmedzí --retain-mb", free - a.min_free_mb, a.retain_mb)
+    if ingest is not None:
+        log.info("Príjem od serverov: %s://%s:%d/ingest/v1/batches (producenti: %s, %d)",
+                 "https" if a.tls_cert else "http", a.ingest_host, ingest.server_address[1], a.producers,
+                 len(fleet.producers.producers()))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if ingest is not None:
+            ingest.shutdown()
+            fleet.maintain()             # uloží známe servery na zobrazenie po reštarte
         arb.stop()
         hub.close()                     # dopíše rozpracovanú históriu na disk
     return 0

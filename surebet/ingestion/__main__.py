@@ -141,6 +141,31 @@ def _evidence(key: str, as_json: bool) -> int:
     return 1 if not rows or any(r.get("error") for r in rows) else 0
 
 
+def _publish(a, config) -> int:
+    from .publish import ExportFeed, HttpSink, Publisher
+    families = {}
+    for p in a.family:
+        bk, _, fam = p.partition("=")
+        if not (bk and fam):
+            print(f"--family {p!r}: očakávané STÁVKOVKA=RODINA")
+            return 2
+        families[bk] = fam
+    try:
+        sink = HttpSink(a.dashboard, config.PUBLISH_TOKEN, a.ca_file or None)
+    except ValueError as e:
+        print(f"Publisher: {e}")
+        return 2
+    pub = Publisher(ExportFeed(a.export, config.INGEST_REMOTE_TOKEN), sink, a.instance,
+                    [b.strip() for b in a.bookmakers.split(",") if b.strip()], families, a.interval)
+    try:
+        pub.run_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        pub.stop()                      # bye: dashboard hneď označí prúdy ako nedostupné
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     from .. import config
     ap = argparse.ArgumentParser(prog="python -m surebet.ingestion", description=__doc__.split("\n")[0])
@@ -159,6 +184,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("evidence")
     p.add_argument("key")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("publish", help="posielať export do zjednoteného dashboardu (token v PUBLISH_TOKEN)")
+    p.add_argument("--dashboard", default=config.PUBLISH_URL, required=not config.PUBLISH_URL,
+                   help="adresa príjmu dashboardu, napr. http://127.0.0.1:8791 (SSH tunel)")
+    p.add_argument("--instance", default=config.PUBLISH_INSTANCE)
+    p.add_argument("--export", default=f"http://127.0.0.1:{config.INGEST_PORT}", help="lokálny export /odds/v1")
+    p.add_argument("--bookmakers", default="", help="len tieto stávkovky (čiarky); predvolene všetky z exportu")
+    p.add_argument("--family", action="append", default=[], metavar="BK=RODINA",
+                   help="deklarovaná rodina (dashboard ju len zobrazí, arbitráž sa riadi jeho konfiguráciou)")
+    p.add_argument("--ca-file", default=config.PUBLISH_CA_FILE)
+    p.add_argument("--interval", type=float, default=config.PUBLISH_INTERVAL)
     a = ap.parse_args(argv)
     if a.cmd == "list":
         return _list()
@@ -167,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "evidence":
         return _evidence(a.key, a.json)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if a.cmd == "publish":
+        return _publish(a, config)
     if a.cmd == "serve":
         return _serve(a.host, a.port, config.INGEST_REMOTE_TOKEN, [k for k in config.BOOKMAKERS
                                                                     if k not in config.INGEST_REMOTE])
