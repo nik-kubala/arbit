@@ -1,0 +1,378 @@
+"""Zrkadlo prijatých dávok jednej stávkovky: z po sebe idúcich stavov zápasu odvodí kanál zmien, pohyby kurzov,
+nové a odstránené trhy.
+
+Kontrakt `surebet-odds/1` je stavový (delta nesie celý zmenený zápas), preto sa tu porovnáva starý a nový
+stav. Medziľahlé tiky medzi dvoma stiahnutiami sa zlejú do jednej zmeny – inšpektor nevidí viac, než
+koľko zberač exportuje. Každý záznam sa serializuje raz: ide do pamäťového okna RECENT_MAX (rýchle SSE)
+a do trvalej histórie stávkovky (history.History). Odstránené trhy a zápasy drží GONE_SEC (max. GONE_MAX
+trhov na zápas).
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field, replace
+
+from ..ingestion.contract import CLOSED, OPEN, SNAPSHOT, SUSPENDED, Batch, Fixture, Market, Selection, \
+    fixture_problems, market_problems, valid_price
+from ..ingestion.store import APPLIED, GAP, REJECTED
+from .history import History
+
+RECENT_MAX = 5000
+GONE_SEC = 1800.0
+GONE_MAX = 300
+
+Key = tuple[str, str, str]          # (bookmaker, source, fixture_id)
+
+
+@dataclass(slots=True)
+class Track:
+    fx: Fixture
+    first_seen: float | None                # None = bol už v prvej snímke zdroja (kedy pribudol, nevieme)
+    removed_at: float | None = None
+    removed_why: str | None = None
+    mseen: dict[str, float] = field(default_factory=dict)              # trh pribudol neskôr -> čas pozorovania
+    sseen: dict[tuple[str, str], float] = field(default_factory=dict)
+    moves: dict[tuple[str, str], tuple] = field(default_factory=dict)  # (trh, výber) -> (starý, nový, kedy)
+    mstat: dict[str, tuple[str, float]] = field(default_factory=dict)  # trh -> (predošlý stav, kedy sa zmenil)
+    gone: dict[str, tuple[Market, float]] = field(default_factory=dict)
+    sgone: dict[tuple[str, str], tuple[Selection, float]] = field(default_factory=dict)
+    raw_at: float = 0.0                     # kedy prišla posledná dávka s týmto zápasom
+
+
+@dataclass(slots=True)
+class SourceState:
+    epoch: str | None = None
+    seq: int | None = None
+    baseline: bool = False
+    gap: bool = False
+    usable: bool | None = None
+    reachable: bool = True
+    counters: dict = field(default_factory=lambda: {"snapshots": 0, "resyncs": 0, "gaps": 0, "deltas": 0,
+                                                    "unreachable": 0})
+
+
+def _label(fx: Fixture) -> str:
+    return fx.name or " – ".join(x for x in (fx.home, fx.away) if x) or fx.id
+
+
+class Tracker:
+    def __init__(self, history: History, clock=time.time, recent: int = RECENT_MAX):
+        self._clock = clock
+        self.history = history
+        self.epoch = history.epoch                  # stabilné aj po reštarte inšpektora (kanál pokračuje)
+        self._cond = threading.Condition()          # RLock: hub pod ním zapisuje store aj tracker naraz
+        self.lock = self._cond
+        self._recent: deque[tuple[int, str]] = deque(maxlen=recent)
+        self._seq = history.last_q
+        self.tracks: dict[Key, Track] = {}
+        self.sources: dict[tuple[str, str], SourceState] = {}
+        self._valid: dict[tuple[str, str], dict[str, Market]] = {}  # (zdroj, zápas) -> už overené trhy
+        self.version = 0                    # zmena štruktúry (zápas pribudol/zmizol/LIVE/stav) – strom stačí obnoviť vtedy
+
+    # ------------------------------------------------------------------ kanál
+
+    @property
+    def seq(self) -> int:
+        return self._seq
+
+    def _emit(self, kind: str, t: float, bk: str, src: str, fx: Fixture | None = None, m: Market | None = None,
+              s: Selection | None = None, old=None, new=None, rs: bool = False, msg: str | None = None) -> None:
+        self._seq += 1
+        e = {"q": self._seq, "t": round(t, 3), "k": kind, "b": bk, "s": src}
+        if fx is not None:
+            e.update(f=fx.id, e=_label(fx), sp=fx.sport or fx.sport_raw, c=fx.competition, l=fx.live)
+            origin = m or fx
+            if origin.observed_at:
+                e["ot"] = origin.observed_at
+            if origin.source_ts:
+                e["st"] = origin.source_ts
+        if m is not None:
+            e.update(m=m.id, mn=m.name)
+        if s is not None:
+            e.update(si=s.id, sn=s.name)
+        if old is not None:
+            e["o"] = old
+        if new is not None:
+            e["n"] = new
+        if rs:
+            e["rs"] = True
+        if msg:
+            e["x"] = msg
+        j = json.dumps(e, ensure_ascii=False, separators=(",", ":"), default=str)
+        self._recent.append((self._seq, j))
+        self.history.add((self._seq, e["t"], kind, src, e.get("f"), e.get("sp"),
+                          None if fx is None else int(bool(fx.live)), j))
+
+    def since(self, after: int, limit: int = 500) -> tuple[list[str], bool, int]:
+        """Záznamy (JSON) so seq > after, najstaršie prvé; či časť už zmazala retencia; seq, po ktoré sa čítalo.
+        Nedávne idú z pamäte, staršie (dobiehanie po odpojení) z trvalej histórie."""
+        with self._cond:
+            if after >= self._seq:
+                return [], False, self._seq
+            if self._recent and after + 1 >= self._recent[0][0]:
+                i = after + 1 - self._recent[0][0]
+                rows = [self._recent[k][1] for k in range(i, min(len(self._recent), i + limit))]
+                return rows, False, after + len(rows)
+        rows = self.history.since(after, limit)     # súvislý úsek; prvý za stratou = retencia alebo diera
+        if rows:
+            return [j for _q, j in rows], rows[0][0] > after + 1, rows[-1][0]
+        with self._cond:                            # na disku ani vo fronte nič: zvyšok je len v pamäti alebo stratený
+            nxt = self._recent[0][0] - 1 if self._recent else self._seq
+        return [], nxt > after, max(after, nxt)
+
+    def wait(self, after: int, timeout: float) -> bool:
+        with self._cond:
+            return self._cond.wait_for(lambda: self._seq > after, timeout)
+
+    def page(self, before: int | None, limit: int, kinds: set[str] | None = None, fixture: str | None = None,
+             sport: str | None = None, live: bool | None = None, source: str | None = None) -> list[str]:
+        """História od najnovších (stránkovanie posúvaním `before`), z trvalej histórie stávkovky."""
+        return [j for _q, j in self.history.page(before, limit, kinds, fixture, sport, live, source)]
+
+    # ------------------------------------------------------------------ príjem dávok
+
+    def source_event(self, bk: str, src: str, kind: str, msg: str) -> None:
+        """Udalosť prenosu bez dávky (nedostupný export, chyba čítania)."""
+        with self._cond:
+            st = self.sources.setdefault((bk, src), SourceState())
+            if kind == "src_unreachable":
+                if not st.reachable:
+                    return
+                st.reachable = False
+                st.counters["unreachable"] += 1
+            elif kind == "src_reachable":
+                if st.reachable:
+                    return
+                st.reachable = True
+            self._emit(kind, self._clock(), bk, src, msg=msg)
+            self.version += 1
+            self._cond.notify_all()
+
+    def ingest(self, b: Batch, status: str) -> None:
+        with self._cond:
+            t = self._clock()
+            st = self.sources.setdefault((b.bookmaker, b.source), SourceState())
+            if status in (GAP, REJECTED):
+                if not st.gap:
+                    st.gap = True
+                    st.counters["gaps"] += 1
+                    self._emit("src_gap", t, b.bookmaker, b.source,
+                               msg=f"{'odmietnutá dávka' if status == REJECTED else 'medzera v sekvencii'} "
+                                   f"{b.epoch}/{b.after}->{b.seq}; čaká sa na novú snímku")
+                    self._cond.notify_all()
+                return
+            if status != APPLIED:
+                return
+            if b.kind == SNAPSHOT:
+                self._snapshot(b, st, t)
+            else:
+                st.counters["deltas"] += 1
+                self._delta(b, t)
+            if st.usable is not None and st.usable != b.health.usable:
+                kind = "src_usable" if b.health.usable else "src_unusable"
+                self._emit(kind, t, b.bookmaker, b.source, msg="; ".join(b.health.reasons) or b.health.state)
+                self.version += 1
+            st.usable = b.health.usable
+            st.epoch, st.seq = b.epoch, b.seq
+            self._cond.notify_all()
+
+    def _clean(self, src: str, fx: Fixture) -> Fixture | None:
+        """Rovnaké vyradenie ako v OddsStore (fixture_problems, bad_markets): chybný zápas zmizne, chybné trhy
+        sa vynechajú. Nezmenené trhy (ten istý objekt z cache parsera) sa znova neoverujú."""
+        if fixture_problems(fx):
+            self._valid.pop((src, fx.id), None)
+            return None
+        known = self._valid.get((src, fx.id), {})
+        bad, seen = set(), set()
+        for m in fx.markets:
+            if m.id in seen:
+                bad.add(str(m.id))
+            seen.add(m.id)
+            if known.get(m.id) is not m and market_problems(m):
+                bad.add(str(m.id))
+        if bad:
+            fx = replace(fx, markets=tuple(m for m in fx.markets if str(m.id) not in bad))
+        self._valid[(src, fx.id)] = {m.id: m for m in fx.markets}
+        return fx
+
+    def _snapshot(self, b: Batch, st: SourceState, t: float) -> None:
+        bk, src = b.bookmaker, b.source
+        st.counters["snapshots"] += 1
+        fresh = {}
+        for fx in b.fixtures:
+            fx = self._clean(src, fx)
+            if fx is not None:
+                fresh[fx.id] = fx
+        self.version += 1
+        st.gap = False
+        if not st.baseline:
+            st.baseline = True
+            for fid, fx in fresh.items():
+                self.tracks[(bk, src, fid)] = Track(fx, None, raw_at=t)
+            note = (f"; história do #{self.history.restored} je z predošlého behu inšpektora – zmeny počas jeho "
+                    f"vypnutia nie sú známe" if self.history.restored else "")
+            self._emit("src_snapshot", t, bk, src, msg=f"prvá snímka: {len(fresh)} zápasov, epocha {b.epoch}{note}")
+            return
+        st.counters["resyncs"] += 1
+        why = "reštart zdroja (nová epocha)" if b.epoch != st.epoch else "obnova po medzere / novom kurzore"
+        self._emit("src_resync", t, bk, src, msg=f"{why}: snímka {len(fresh)} zápasov; zmeny nižšie sú rozdiel "
+                                                   f"voči poslednému známemu stavu")
+        for fid, fx in fresh.items():
+            self._upsert(bk, src, fx, t, rs=True)
+        for (kb, ks, fid), tr in list(self.tracks.items()):
+            if kb == bk and ks == src and tr.removed_at is None and fid not in fresh:
+                self._remove(tr, bk, src, t, "chýba v novej snímke", rs=True)
+
+    def _delta(self, b: Batch, t: float) -> None:
+        bk, src = b.bookmaker, b.source
+        for fid in b.removed:
+            tr = self.tracks.get((bk, src, fid))
+            if tr is not None and tr.removed_at is None:
+                self._remove(tr, bk, src, t, "zdroj zápas odstránil")
+        for fid, at in b.confirmed:
+            tr = self.tracks.get((bk, src, fid))
+            if tr is not None and tr.removed_at is None and at > tr.fx.confirmed_at:
+                tr.fx = replace(tr.fx, confirmed_at=at)
+        for fx in b.fixtures:
+            clean = self._clean(src, fx)
+            if clean is None:
+                tr = self.tracks.get((bk, src, fx.id)) if isinstance(fx.id, str) else None
+                if tr is not None and tr.removed_at is None:
+                    self._remove(tr, bk, src, t, "zápas porušuje kontrakt – store ho vyradil")
+                continue
+            self._upsert(bk, src, clean, t)
+
+    def _remove(self, tr: Track, bk: str, src: str, t: float, why: str, rs: bool = False) -> None:
+        tr.removed_at, tr.removed_why = t, why
+        self._valid.pop((src, tr.fx.id), None)
+        self.version += 1
+        self._emit("event_removed", t, bk, src, tr.fx, rs=rs, msg=why)
+
+    def _upsert(self, bk: str, src: str, fx: Fixture, t: float, rs: bool = False) -> None:
+        key = (bk, src, fx.id)
+        tr = self.tracks.get(key)
+        if tr is None or tr.removed_at is not None:
+            back = tr is not None
+            tr = self.tracks[key] = Track(fx, t, raw_at=t) if not back else replace(
+                tr, fx=fx, removed_at=None, removed_why=None, raw_at=t)
+            self.version += 1
+            self._emit("event_new", t, bk, src, fx, rs=rs, msg="znovu v ponuke" if back else
+                       f"{len(fx.markets)} trhov")
+            return
+        old, tr.fx, tr.raw_at = tr.fx, fx, t
+        self._diff(tr, old, fx, bk, src, t, rs)
+
+    # ------------------------------------------------------------------ porovnanie stavov
+
+    def _diff(self, tr: Track, old: Fixture, new: Fixture, bk: str, src: str, t: float, rs: bool) -> None:
+        emit = lambda kind, m=None, s=None, o=None, n=None, msg=None: self._emit(  # noqa: E731
+            kind, t, bk, src, new, m, s, o, n, rs, msg)
+        if old.live != new.live:
+            self.version += 1
+            emit("event_live", o="PREMATCH" if not old.live else "LIVE", n="LIVE" if new.live else "PREMATCH")
+        if old.status != new.status:
+            self.version += 1
+            emit("event_status", o=old.status, n=new.status)
+        if old.score != new.score:
+            emit("event_score", o=old.score, n=new.score)
+        if old.start != new.start:
+            emit("event_start", o=old.start, n=new.start)
+        if old.markets is new.markets:
+            return
+        om = {m.id: m for m in old.markets}
+        seen = set()
+        for m in new.markets:
+            seen.add(m.id)
+            o = om.get(m.id)
+            if o is None:
+                tr.mseen[m.id] = m.observed_at or t
+                tr.gone.pop(m.id, None)
+                emit("market_new", m, msg=f"{len(m.selections)} výberov")
+                continue
+            if o is m or o == m:            # `is`: nezmenený trh z cache parsera
+                continue
+            if (o.semantics, o.type_id, o.name) != (m.semantics, m.type_id, m.name):
+                # iný význam pod tým istým ID = iný trh; kurzy sa neporovnávajú (nie je to pohyb ceny)
+                for sid in [k for k in tr.moves if k[0] == m.id]:
+                    del tr.moves[sid]
+                tr.mseen[m.id] = m.observed_at or t
+                emit("market_redefined", m, msg=f"{o.type_id}|{o.name}|{o.semantics} -> {m.type_id}|{m.name}|{m.semantics}")
+                continue
+            if o.status != m.status:
+                tr.mstat[m.id] = (o.status, t)
+                kind = ("market_suspended" if m.status == SUSPENDED else "market_closed" if m.status == CLOSED
+                        else "market_reopened" if o.status == SUSPENDED and m.status == OPEN else "market_status")
+                emit(kind, m, o=o.status, n=m.status)
+            self._diff_selections(tr, o, m, t, emit)
+        for mid, o in om.items():
+            if mid not in seen:
+                tr.gone[mid] = (o, t)
+                tr.mseen.pop(mid, None)
+                emit("market_removed", o, msg=f"{len(o.selections)} výberov")
+        while len(tr.gone) > GONE_MAX:
+            tr.gone.pop(next(iter(tr.gone)))
+
+    @staticmethod
+    def _diff_selections(tr: Track, o: Market, m: Market, t: float, emit) -> None:
+        os_ = {s.id: s for s in o.selections}
+        seen = set()
+        for s in m.selections:
+            seen.add(s.id)
+            p = os_.get(s.id)
+            k = (m.id, s.id)
+            if p is None:
+                tr.sseen[k] = m.observed_at or t
+                tr.sgone.pop(k, None)
+                emit("sel_new", m, s, n=s.price)
+                continue
+            if (p.role, p.name) != (s.role, s.name):
+                tr.moves.pop(k, None)
+                tr.sseen[k] = m.observed_at or t
+                emit("sel_redefined", m, s, msg=f"{p.name}/{p.role} -> {s.name}/{s.role}")
+                continue
+            if p.status != s.status:
+                emit("sel_status", m, s, o=p.status, n=s.status)
+            if p.price != s.price:
+                if valid_price(p.price) and valid_price(s.price):
+                    tr.moves[k] = (p.price, s.price, t)
+                    emit("price_up" if s.price > p.price else "price_down", m, s, o=p.price, n=s.price)
+                elif valid_price(s.price):
+                    emit("price_offered", m, s, n=s.price)
+                else:
+                    tr.moves.pop(k, None)
+                    emit("price_withdrawn", m, s, o=p.price)
+        for sid, p in os_.items():
+            if sid not in seen:
+                tr.sgone[(m.id, sid)] = (p, t)
+                emit("sel_removed", m, p, o=p.price)
+        while len(tr.sgone) > GONE_MAX:
+            tr.sgone.pop(next(iter(tr.sgone)))
+
+    # ------------------------------------------------------------------ čítanie a údržba
+
+    def get(self, key: Key) -> Track | None:
+        with self._cond:
+            return self.tracks.get(key)
+
+    def of(self, bookmaker: str) -> list[tuple[Key, Track]]:
+        with self._cond:
+            return [(k, tr) for k, tr in self.tracks.items() if k[0] == bookmaker]
+
+    def prune(self, now: float | None = None) -> None:
+        """Odstránené zápasy a trhy po GONE_SEC zabudne (ich záznamy ostávajú v trvalej histórii)."""
+        now = self._clock() if now is None else now
+        with self._cond:
+            for key, tr in list(self.tracks.items()):
+                if tr.removed_at is not None and now - tr.removed_at > GONE_SEC:
+                    del self.tracks[key]
+                    self.version += 1
+                    continue
+                for d in (tr.gone, tr.sgone):
+                    for k in [k for k, (_x, at) in d.items() if now - at > GONE_SEC]:
+                        del d[k]
+                for d in (tr.mseen, tr.sseen):
+                    for k in [k for k, at in d.items() if now - at > GONE_SEC]:
+                        del d[k]

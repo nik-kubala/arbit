@@ -95,6 +95,19 @@ Postup a hranice: [Bet365 INTEGRATION.md](surebet/bookmakers/bet365/INTEGRATION.
 `.omp/skills/bookmaker-integration/`; výsledok kontroluje
 `python .omp/skills/bookmaker-integration/scripts/check_integration.py <kľúč>`.
 
+### Inšpektor kurzov (lokálny dashboard)
+
+Kontrola zbieraných kurzov v prehliadači: záložky zapnutých stávkoviek, kanál zmien v reálnom čase, detail
+zápasu (pohyby, vek, pozastavené/odstránené/nové trhy, dôvody vyradenia z arbitráže) a ručné hľadanie arbitráží.
+Nič nezbiera – číta exporty `/odds/v1`. História zmien každej stávkovky sa ukladá zvlášť do `inspector_history/`
+(SQLite, predvolene 30 dní alebo 10 GB na stávkovku – čo nastane skôr). Návod: [docs/odds-inspector.md](docs/odds-inspector.md).
+
+```bash
+INGEST_SERVE=1 python -m surebet.main          # zber + export na 127.0.0.1:8770
+python -m surebet.inspector                    # http://127.0.0.1:8790
+python -m surebet.inspector.devsource --demo   # testovacie dáta bez stávkovky (+ --only-export --export http://127.0.0.1:8771)
+```
+
 ## Tipsport.sk a iFortuna.sk
 
 Adaptéry čítajú verejné kurzy (prematch) z rovnakých JSON endpointov, aké používa ich web –
