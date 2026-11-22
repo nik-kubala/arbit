@@ -18,7 +18,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 
 from .markets import swapped_key
-from .models import Event
+from .models import Event, Resolution
 
 STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk", "ofk", "tj", "sc",
              "sv", "ssc", "us", "ud", "cd", "sd", "ca", "rc", "rcd", "calcio", "club", "esports", "team",
@@ -550,3 +550,13 @@ def merge_sources(
                     for q in quotes:
                         target.add_quote(market, outcome, q)
     return merged
+
+
+def resolve(
+    sources: list[list[Event]],
+    threshold: float = 0.8,
+    time_tol: timedelta = timedelta(minutes=15),
+    v2: bool | None = None,
+) -> Resolution:
+    """Párovanie s tromi výsledkami (D1/D2): potvrdené zápasy, neisté hypotézy, rozhodnutia o pároch."""
+    return Resolution(confirmed=merge_sources(sources, threshold, time_tol, v2))
