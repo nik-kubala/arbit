@@ -35,13 +35,16 @@ Voľby: `--port` (8790), `--host` (len localhost; iná adresa vyžaduje vlastnú
 `--history-dir` (`inspector_history` v pracovnom adresári), `--retain-days` (30), `--retain-mb` (10 240 na stávkovku),
 `--min-free-mb` (5 120; rezerva voľného miesta na disku). Ako sa limity skladajú: „Uchovávanie dát“ nižšie.
 Token pre vzdialené exporty: `INGEST_REMOTE_TOKEN` (hlavička `X-Odds-Token`).
+Viac scraper serverov naraz (push, publisher, záložky Servery/Stávkovky/Kurzy): `docs/unified-odds-dashboard.md`.
+Arbitráž používa len stávkovky s overenou rodinou (register, `--family`, súbor producentov); inak fail closed.
 
 ### Testovacie dáta bez stávkovky
 
 ```bash
 python -m surebet.inspector.devsource --demo                 # syntetické DemoBetA/DemoBetB na :8771
 python -m surebet.inspector.devsource --replay tipsport      # zaznamenané dáta adaptéra, posunuté do „teraz“
-python -m surebet.inspector --only-export --export http://127.0.0.1:8771
+python -m surebet.inspector --only-export --export http://127.0.0.1:8771 \
+    --family DemoBetA=DemoBetA --family DemoBetB=DemoBetB   # demo stávkovky nemajú overenú rodinu
 kill -HUP <pid devsource>                                    # simulovaný reštart zberača (nová epocha)
 ```
 
@@ -60,7 +63,7 @@ flowchart LR
   H --> L2[dráha Fortuna: OddsStore + Tracker + SQLite]
   L1 & L2 -- "/api/stream?bk (SSE, id = seq dráhy)" --> UI[prehliadač]
   L1 & L2 -- "/api/feed (stránkovanie z disku), /api/tree, /api/event, /api/diag" --> UI
-  L1 & L2 --> R[ArbSearch: bridge.export → merge_sources → find_surebets]
+  L1 & L2 --> R[ArbSearch: resolve → bridge._event → merge_sources → find_surebets]
 ```
 
 - **Záložky stávkoviek**: `BOOKMAKERS` (identita z `INFO.bookmaker`) ∪ stávkovky, ktoré práve hlási niektorý
@@ -70,7 +73,7 @@ flowchart LR
   číslovanie záznamov (seq), históriu na disku a štatistiky. Každý zdroj (export × stávkovka × zdroj) číta
   vlastné vlákno s vlastným kurzorom; záplava zmien jednej stávkovky nezdrží čítanie ani nezmaže históriu inej,
   výpadok exportu jednej stávkovky nemení stav ostatných. Technické zdroje jednej stávkovky (napr. PREMATCH
-  a LIVE) zostávajú v jej dráhe oddelené menom zdroja; rodina (`book_family`) rozhoduje len v arbitráži.
+  a LIVE) zostávajú v jej dráhe oddelené menom zdroja; overená rodina (`Hub.family`) rozhoduje len v arbitráži.
 - **Čítanie exportov**: lokálne, bez limitov stávkoviek a bez požiadaviek na stávkovky. Do 5 s od poslednej
   zmeny sa zdroj číta každých 0,2 s, inak raz za 1 s. Kontrakt je stavový: kurzor `changes` vráti posledný stav
   zmenených zápasov, takže viac tikov medzi dvoma čítaniami je jedna zmena (nie dôkaz medzistavov). Nezmenené
@@ -101,8 +104,8 @@ flowchart LR
   identita a časy, surový zápas v tvare kontraktu.
 - **Odkaz na stávkovku**: len `Fixture.url` od zdroja. Ak chýba, zobrazí sa hlavná stránka z `BookmakerInfo.site`
   s vysvetlením, inak nič. Odkazy sa nikdy neskladajú.
-- **Arbitráž**: len ručne tlačidlom, ak majú aspoň dve rôzne rodiny (`arbitrage.book_family`) použiteľný zdroj.
-  Každé 2 s: `bridge.export` (len overené trhy, použiteľné zdroje, expirácia) → `matcher.merge_sources` →
+- **Arbitráž**: len ručne tlačidlom, ak majú aspoň dve rôzne overené rodiny (`Hub.family`) dostupný zdroj.
+  Každé 2 s: `Hub.export` (zjednotenie prúdov `resolve.py`, len overené trhy, dostupné zdroje, expirácia) → `matcher.merge_sources` →
   `arbitrage.find_surebets` s limitmi scannera (`MIN_PROFIT`/`LIVE_MIN_PROFIT`, `MAX_PROFIT`, `MAX_ODDS_AGE_MIN`,
   `LIVE_MAX_AGE_SEC`, `LIVE_SPORTS`, `STAKE_ROUND`). Príležitosť, ktorá zmizne, ostane 10 min ako „zaniknutá“
   s dôvodom (zmena kurzu, pozastavenie, odstránenie, expirácia, nepoužiteľný zdroj).

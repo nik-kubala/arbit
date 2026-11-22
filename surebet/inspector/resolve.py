@@ -87,9 +87,29 @@ Gone = Callable[[str, str], "Mapping[str, tuple[Market, float]] | None"]
 
 def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict | None = None,
                     gone: Gone | None = None) -> Resolution:
-    """`entries` = každý prúd, ktorý zápas nesie (aj nepoužiteľný – kvôli nevratnému LIVE a prehľadu)."""
+    """`entries` = každý prúd, ktorý zápas nesie (aj nepoužiteľný – kvôli nevratnému LIVE a prehľadu).
+    `memo` (fid -> (kľúč, Resolution)): nezmenené vstupy = ten istý výsledok aj ten istý objekt zápasu (cache mosta).
+    Dôkaz stiahnutia pribúda len s novou dávkou prúdu (nový objekt zápasu); jeho vypršanie v trackeri výsledok
+    nezmení, kým sa niečo nezmení – vyradenie trvá dlhšie, nikdy kratšie."""
     if len(entries) > 1:
         entries = sorted(entries, key=lambda e: e[0].id)
+    key = tuple((s.id, id(fx), s.available, s.why, s.priority) for s, fx in entries)
+    hit = memo.get(fid) if memo is not None else None
+    if hit is not None and hit[0] == key:       # Resolution drží zápasy -> id() z kľúča ostanú platné
+        res = hit[1]
+        res.entries = entries
+        if res.header is not None:              # deadline sa posúva s každou dávkou (aj prázdnou) – obnoviť
+            dl = {s.id: s.view.deadline for s, _fx in entries}
+            res.deadline = dl[res.header]
+            res.origin = {mid: (sid, dl[sid]) for mid, (sid, _d) in res.origin.items()}
+        return res
+    res = _resolve(fid, entries, gone)
+    if memo is not None:
+        memo[fid] = (key, res)
+    return res
+
+
+def _resolve(fid: str, entries: list[tuple[Stream, Fixture]], gone: Gone | None) -> Resolution:
     res = Resolution(fid, any(fx.live for _s, fx in entries), entries)
     usable = [(s, fx) for s, fx in entries if s.available]
     if not usable:
@@ -139,16 +159,9 @@ def resolve_fixture(fid: str, entries: list[tuple[Stream, Fixture]], memo: dict 
     else:
         order = {mid: i for i, mid in enumerate(head_ids)}
         chosen.sort(key=lambda c: (c[2].id not in order, order.get(c[2].id, 0), c[0].id, c[2].id))
-        sig = tuple((s.id, id(m), fx.confirmed_at, fx.max_age) for s, fx, m in chosen)
-        hit = memo.get(fid) if memo is not None else None
-        if hit is not None and hit[0] == sig:
-            markets = hit[2]
-        else:
-            # trh z iného prúdu si nesie potvrdenie a max. vek svojho zápasu (hlavička patrí inému prúdu)
-            markets = tuple(m if s is hs else replace(m, confirmed_at=m.confirmed_at or fx.confirmed_at,
-                                                      max_age=m.max_age or fx.max_age) for s, fx, m in chosen)
-            if memo is not None:
-                memo[fid] = (sig, [m for _s, _f, m in chosen], markets)   # originály drží pamäť: id() ostane platné
+        # trh z iného prúdu si nesie potvrdenie a max. vek svojho zápasu (hlavička patrí inému prúdu)
+        markets = tuple(m if s is hs else replace(m, confirmed_at=m.confirmed_at or fx.confirmed_at,
+                                                  max_age=m.max_age or fx.max_age) for s, fx, m in chosen)
     res.fixture = hfx if markets is hfx.markets else replace(hfx, markets=markets)
     return res
 

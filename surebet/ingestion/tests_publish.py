@@ -22,10 +22,10 @@ EXPORT = "http://export.test"
 
 
 class _Dashboard:
-    def __init__(self, clock, pf: ProducersFile, d: str):
+    def __init__(self, clock, pf: ProducersFile, d: str, max_body: int | None = None):
         self.hub = Hub([], {}, clock=clock, history_dir=os.path.join(d, "hist"), min_free_mb=0)
         self.fleet = Fleet(self.hub, pf, clock=clock)
-        self.srv = make_ingest_server(self.fleet, port=0)
+        self.srv = make_ingest_server(self.fleet, port=0, **({"max_body": max_body} if max_body else {}))
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
@@ -148,6 +148,31 @@ def test_publisher() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_oversized_batch_mutes_only_its_stream() -> None:
+    """Snímku nemožno deliť: ak je nad limitom dashboardu, stojí len jej prúd (s problémom), ostatné idú."""
+    d = tempfile.mkdtemp(prefix="publish-test-")
+    clock = _Clock()
+    pf = ProducersFile(os.path.join(d, "p.json"))
+    token = pf.add("srvA", ["BookA"])
+    dash = _Dashboard(clock, pf, d, max_body=20_000)
+    try:
+        dev = DevSource(clock)
+        dev.publish("BookA", "big", [_fx(f"e{i}", [_x12(2.0, 3.0, 4.0)], clock()) for i in range(60)])
+        dev.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0)], clock())])
+        pub = _pub(dev, dash.url, token, clock)
+        assert pub.step() == 1                          # obálka s oboma -> 413 -> po jednej: prejde len "pre"
+        assert set(dash.view()) == {"srvA/main/pre"}
+        big = pub.streams[("BookA", "big")]
+        assert big.muted_until > clock() and big.counters["too_large"] == 1 and "nad limitom" in big.mute_why
+        clock.t += 1.0
+        pub.step()
+        assert any("nad limitom" in p for p in pub.problems)   # problém ide v obálke na dashboard
+        assert dash.fleet.view(clock())["servers"][0]["problems"]
+    finally:
+        dash.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def test_sink_rules() -> None:
     for url in ("http://10.0.0.5:8791", "ftp://127.0.0.1", "nic"):
         try:
@@ -166,6 +191,7 @@ def test_sink_rules() -> None:
 def run() -> None:
     test_sink_rules()
     test_publisher()
+    test_oversized_batch_mutes_only_its_stream()
     print("publish: OK")
 
 

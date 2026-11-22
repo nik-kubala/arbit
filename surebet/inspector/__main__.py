@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--producers", default="dashboard_producers.json", help="súbor producentov (tokeny, povolenia)")
     ap.add_argument("--tls-cert")
     ap.add_argument("--tls-key")
-    ap.add_argument("--max-body-mb", type=float, default=8.0)
+    ap.add_argument("--max-body-mb", type=float, default=64.0)
     a = ap.parse_args(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if a.only_export:

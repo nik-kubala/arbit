@@ -99,6 +99,7 @@ class _Stream:
     sent_at: float = 0.0                    # posledná preposlaná dávka (aj prázdna)
     health: object = None
     muted_until: float = 0.0
+    mute_why: str = ""                      # prečo je prúd v pauze (hlási sa v problems obálky)
     counters: dict = field(default_factory=dict)
 
 
@@ -142,6 +143,7 @@ class Publisher:
             st.counters[r.get("status")] = st.counters.get(r.get("status"), 0) + 1
             if r.get("permanent"):
                 st.muted_until = now + MUTE_SEC
+                st.mute_why = f"{r.get('bookmaker')}/{r.get('source')}: odmietnuté natrvalo ({r.get('detail')})"[:300]
                 log.warning("%s/%s: dashboard odmietol natrvalo (%s) – %0.fs pauza", r.get("bookmaker"),
                             r.get("source"), r.get("detail"), MUTE_SEC)
             elif r.get("status") in ("gap", "rejected"):
@@ -178,7 +180,10 @@ class Publisher:
         for key in sorted(keys):
             st = self.streams.setdefault(key, _Stream())
             if st.muted_until > now:
+                if st.mute_why:
+                    self.problems.append(st.mute_why)
                 continue
+            st.mute_why = ""
             try:
                 b = self.feed.changes(key[0], key[1], st.cursor)
             except (requests.RequestException, ValueError) as e:
@@ -186,14 +191,30 @@ class Publisher:
                 continue
             if self._due(key, st, b, now):
                 pending.append((key, b, len(json.dumps(b, separators=(",", ":")))))
-        sent = 0
+        sent, single = 0, False
         while pending or (not sent and now - (self.last_ok or 0) >= self.heartbeat):
             chunk, size = [], 0
-            while pending and len(chunk) < MAX_BATCHES and (not chunk or size + pending[0][2] <= self.max_envelope):
+            limit = 1 if single else MAX_BATCHES
+            while pending and len(chunk) < limit and (not chunk or size + pending[0][2] <= self.max_envelope):
                 item = pending.pop(0)
                 chunk.append(item)
                 size += item[2]
-            self._send([b for _k, b, _s in chunk])  # prázdna obálka = spojenie, nie dávka kurzov
+            try:
+                self._send([b for _k, b, _s in chunk])  # prázdna obálka = spojenie, nie dávka kurzov
+            except SinkError as e:
+                if e.status != 413 or not chunk:
+                    raise
+                if len(chunk) > 1:          # obálka nad limit dashboardu: znova po jednej dávke
+                    pending[:0], single = chunk, True
+                    continue
+                # jedna dávka (snímka sa deliť nesmie) je nad limitom: len tento prúd do pauzy, ostatné idú ďalej
+                (key, _b, n), = chunk
+                st = self.streams[key]
+                st.muted_until = now + MUTE_SEC
+                st.mute_why = f"{key[0]}/{key[1]}: dávka {n} B je nad limitom dashboardu ({e.detail})"[:300]
+                st.counters["too_large"] = st.counters.get("too_large", 0) + 1
+                log.error("%s – zvýš --max-body-mb dashboardu; prúd stojí %.0fs", st.mute_why, MUTE_SEC)
+                continue
             for key, b, _s in chunk:
                 st = self.streams[key]
                 st.sent_at = now
@@ -211,9 +232,6 @@ class Publisher:
                 self.step()
             except SinkError as e:
                 self._failed(e, e.retry_after)
-                if e.status == 413 and self.max_envelope > 65536:
-                    self.max_envelope //= 2
-                    log.warning("dashboard odmietol veľkosť obálky – zmenšujem na %d B", self.max_envelope)
                 continue
             except requests.RequestException as e:
                 self.unsure = True          # dávka mohla prísť aj nemusela – overí sa synchronizáciou

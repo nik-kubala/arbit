@@ -41,6 +41,7 @@ log = logging.getLogger("surebet.inspector")
 POLL_SEC = 1.0                  # zdroj bez zmien
 FAST_SEC = 0.2                  # krátko po dávke so zmenami (lokálne, stávkovku to nezaťaží)
 FAST_HOLD_SEC = 5.0             # ako dlho po poslednej zmene sa číta rýchlo (živý zdroj mení kurzy priebežne)
+PUSH_ROOM_SEC = 10.0            # push: spätný tlak histórie čaká kratšie než timeout publishera (30 s)
 NEW_SEC = 120.0                 # „Nové“ trvá dve minúty od pozorovania (posiela sa čas, odpočet robí prehliadač)
 TRANSPORT_KINDS = {"src_snapshot", "src_resync", "src_gap", "src_error", "src_unreachable", "src_reachable",
                    "src_usable", "src_unusable", "src_forgotten"}
@@ -349,12 +350,12 @@ class Hub:
         ep.cursor[pair] = None if applied.resync else (b.epoch, b.seq)
         return bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
 
-    def _apply(self, ln: Lane, b, size: int) -> Applied:
+    def _apply(self, ln: Lane, b, size: int, room_sec: float = 30.0) -> Applied:
         skew = self._clock() - b.at
         if abs(skew) > MAX_CLOCK_SKEW_SEC:
             b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
         started = time.perf_counter()
-        ln.history.room()                           # spätný tlak len pre túto stávkovku
+        ln.history.room(room_sec)                   # spätný tlak len pre túto stávkovku
         waited = time.perf_counter() - started
         with ln.tracker.lock:                       # dávka sa do store a trackera zapíše atomicky
             applied = ln.store.apply(b)
@@ -382,7 +383,8 @@ class Hub:
                 applied = ln.store.reject(bookmaker, stream, why)
             ln.tracker.source_event(bookmaker, stream, "src_error", f"dávka odmietnutá: {why}; čaká sa snapshot")
             return applied
-        applied = self._apply(ln, b, size)
+        # prázdny heartbeat nepridá riadky histórie: nečaká za záplavou iného producenta tej istej stávkovky
+        applied = self._apply(ln, b, size, PUSH_ROOM_SEC if b.fixtures or b.removed or b.kind != "delta" else 0.0)
         if applied.resync:
             ln.cache.pop(stream, None)
         return applied

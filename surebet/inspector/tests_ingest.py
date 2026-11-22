@@ -63,6 +63,16 @@ def test_resolve_union_and_precedence() -> None:
     # deterministické: poradie vstupu nemení výsledok
     r2 = resolve_fixture("e1", [(sb, b), (sa, a)])
     assert _mids(r2.fixture) == _mids(r.fixture) and r2.origin == r.origin
+    # pamäť: rovnaké vstupy = ten istý výsledok (objekt pre cache mosta), deadline sa obnoví; zmena = prepočet
+    memo: dict = {}
+    r1 = resolve_fixture("e1", [(sa, a), (sb, b)], memo)
+    sa2 = _st("srvA/main/pre", [a], deadline=t + 99)
+    r2 = resolve_fixture("e1", [(sa2, a), (sb, b)], memo)
+    assert r2 is r1 and r2.fixture is r1.fixture and r2.origin == {"ou2.5": (sa.id, t + 99)}
+    a3 = replace(a, markets=a.markets[:1])
+    r3 = resolve_fixture("e1", [(sa2, a3), (sb, b)], memo)
+    assert r3 is not r1 and "ou2.5" not in _mids(r3.fixture)
+    assert resolve_fixture("e1", [(_st("srvA/main/pre", [a3], available=False), a3), (sb, b)], memo).fixture is b
 
     # čerstvosť má prednosť pred prioritou; pri rovnakom čase rozhodne priorita, potom ID prúdu
     hi = _st("srvA/main/pre", [a], priority=10)
@@ -240,6 +250,19 @@ def test_fleet_union_availability_and_recovery() -> None:
     assert {r["server"]: r["state"] for r in fleet2.view()["servers"]}["srvA"] == "offline"
 
 
+def test_heartbeat_skips_history_backpressure() -> None:
+    """Plná fronta histórie (záplava srvA) nesmie zdržať prázdny heartbeat srvB – inak by srvB falošne zastaral."""
+    hub, fleet, _pf, _tok = _dash(time.time, bookmakers=("BookA",))
+    dev = DevSource()
+    dev.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0)], time.time())])
+    assert fleet.receive("srvB", _env(batches=[_batch(dev, "BookA", "pre")]))[1]["results"][0]["status"] == "applied"
+    hub.lane("BookA").history.pending_max = 0          # zapisovač „nestíha“: dávka s obsahom by čakala
+    cur = hub.lane("BookA").store.cursor("BookA", "srvB/main/pre")
+    t = time.perf_counter()
+    out = fleet.receive("srvB", _env(batches=[_batch(dev, "BookA", "pre", cur)]))[1]
+    assert out["results"][0]["status"] == "applied" and time.perf_counter() - t < 1.0
+
+
 def test_envelope_validation() -> None:
     clock = _Clock()
     _hub, fleet, _pf, _tok = _dash(clock)
@@ -373,6 +396,7 @@ def run() -> None:
         test_resolve_union_and_precedence()
         test_resolve_conflicts()
         test_fleet_union_availability_and_recovery()
+        test_heartbeat_skips_history_backpressure()
         test_envelope_validation()
         test_families_fail_closed()
         test_coverage_scope()
