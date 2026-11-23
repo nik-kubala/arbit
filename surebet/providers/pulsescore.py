@@ -24,7 +24,11 @@ from datetime import datetime, timezone
 
 import requests
 
-from ..markets import ah_key, totals_key
+from collections import Counter
+
+from ..ingestion.contract import BTTS, DOUBLE_CHANCE, HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME, REGULATION, \
+    TOTALS, WINNER, Semantics
+from ..ingestion.semantics import engine_market
 from . import PulseScorePause, RateLimiter, fast_json
 from .. import config
 from ..models import Event, Quote
@@ -38,7 +42,23 @@ SPORTS = {"soccer": "soccer", "tennis": "tennis", "basketball": "basketball",
 DC = {"HOME_DRAW": "1X", "DRAW_AWAY": "X2", "HOME_AWAY": "12"}
 HOME_VIEW_BOOKS = {"Cloudbet"}   # ázijský handicap: obe strany s čiarou domácich aj v rebríku čiar
 OUTCOME = {"HOME": "home", "DRAW": "draw", "AWAY": "away", "OVER": "over", "UNDER": "under"}
+# Celý zápas: riadny čas alebo vrátane predĺženia – WHOLE_MATCH dnes mieša oboje (K1).
+# FULL_TIME_INCL_OT / INCLUDING_OVERTIME sú trhy "do rozhodnutia" = OVERTIME rozsah; ostatné = REGULATION.
+SCOPE_OT = {"FULL_TIME_INCL_OT", "INCLUDING_OVERTIME"}
 WHOLE_MATCH = {"FULL_TIME", "MATCH", "FULL_MATCH", "FULL_TIME_INCL_OT", "INCLUDING_OVERTIME"}
+
+# Významy, ktoré scanner neporovnáva, sa nezverejňujú, ale POČÍTAJÚ (WP3.1/K6): zdroj -> dôvod -> počet.
+UNMAPPED: Counter = Counter()
+
+
+def _key(sem: Semantics, sport: str, where: str) -> str | None:
+    """Kľúč z engine_market; None = význam scanner neporovnáva (započíta sa, aby nič nezmizlo)."""
+    got, why = engine_market(sport, sem)
+    if got is None:
+        UNMAPPED[f"{sport}|{sem.family}/{sem.way} {sem.period} {sem.scope}"
+                f"{' ' + sem.unit if sem.unit else ''} | {where}"] += 1
+        return None
+    return got
 
 
 # Slovenské názvy športov v adrese Tipsport.sk (Tipsport.cz má české: fotbal, stolni-tenis…)
@@ -173,74 +193,102 @@ class PulseScoreTipsport:
                                if m.get("marketId") else f"https://www.orbitxch.com{raw['slug']}")
             canon = (m.get("canonicalMarket") or "").upper()
             period = (m.get("period") or "").upper()
-            if sport == "soccer" and period == "FIRST_HALF" and m.get("isActive", True):
+            if sport == "soccer" and period == "FIRST_HALF":
                 # 1. polčas: 1X2 a góly – rovnaké pravidlá vo všetkých stávkovkách (len polčas)
                 hs = [x for x in m.get("selections", [])
                       if x.get("canonicalOutcome") in OUTCOME and x.get("isActive", True) and x.get("odds")]
-                if canon in ("MATCH_RESULT",) and "1h_h2h" not in ev.markets:
+                if canon == "MATCH_RESULT":
                     by = {OUTCOME[x["canonicalOutcome"]]: x for x in hs}
                     if set(by) == {"home", "draw", "away"}:
-                        for outcome, x in by.items():
-                            ev.add_quote("1h_h2h", outcome, q(x["odds"]))
+                        key = _key(Semantics(WINNER, 3, "half1", REGULATION), sport, canon)
+                        if key and key not in ev.markets:
+                            for outcome, x in by.items():
+                                ev.add_quote(key, outcome, q(x["odds"]))
                 elif canon == "OVER_UNDER":
                     for x in hs:
-                        key = totals_key(x.get("line"))
-                        if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
-                            ev.add_quote("1h_" + key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
+                        if OUTCOME[x["canonicalOutcome"]] not in ("over", "under"):
+                            continue
+                        key = _key(Semantics(TOTALS, 2, "half1", REGULATION, "goals", x.get("line")),
+                                   sport, canon)
+                        if key:
+                            ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
                 continue
             if period not in WHOLE_MATCH:
+                UNMAPPED[f"{sport}|period {period or 'bez'} {canon}"] += 1
                 continue
             sels = [x for x in m.get("selections", [])
                     if x.get("canonicalOutcome") in OUTCOME and x.get("isActive", True) and x.get("odds")]
-            if sport == "icehockey" and "do rozhodnut" in (m.get("rawName") or "").lower():
+            # Rozsah celého zápasu (K1): INCL_OT/INCLUDING_OVERTIME = vrátane predĺženia,
+            # ostatné "celé zápasy" = riadny čas. Doteraz sa obe varianty miešali v jednom kľúči.
+            scope = OVERTIME if period in SCOPE_OT else REGULATION
+            do_roz = "do rozhodnut" in (m.get("rawName") or "").lower()
+            if sport == "icehockey" and do_roz:
                 # "do rozhodnutí" = vrátane predĺženia a nájazdov (ako Money Line / Total na Bet365)
                 if canon == "OVER_UNDER":
                     for x in sels:
-                        key = totals_key(x.get("line"))
-                        if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
+                        if OUTCOME[x["canonicalOutcome"]] not in ("over", "under"):
+                            continue
+                        key = _key(Semantics(TOTALS, 2, MATCH, OVERTIME, "goals", x.get("line")),
+                                   sport, canon)
+                        if key:
                             ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
                 elif {x["canonicalOutcome"] for x in sels} == {"HOME", "AWAY"} and "h2h" not in ev.markets:
-                    for x in sels:
-                        ev.add_quote("h2h", OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
+                    key = _key(Semantics(WINNER, 2, MATCH, OVERTIME), sport, canon)
+                    if key:
+                        for x in sels:
+                            ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
                 continue
             if sport == "icehockey" and canon == "OVER_UNDER" and book == "TipsportCZ":
-                # Tipsport: hokej bez "do rozhodnutí" = riadny čas (60 min) -> rt_totals_ (nemiešať s totals_
-                # s predĺžením). Pinnacle/Stake majú hokejové góly väčšinou S predĺžením – tie sa sem nedostanú.
+                # Tipsport: hokej bez "do rozhodnutí" = riadny čas (60 min) -> rt_totals_ (nemiešať s
+                # totals_ s predĺžením). Ostatné knihy bez označenia: rozsah neznámy -> započíta sa.
                 for x in sels:
-                    key = totals_key(x.get("line"))
-                    if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
-                        ev.add_quote("rt_" + key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
+                    if OUTCOME[x["canonicalOutcome"]] not in ("over", "under"):
+                        continue
+                    key = _key(Semantics(TOTALS, 2, MATCH, scope, "goals", x.get("line")), sport, canon)
+                    if key:
+                        ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
                 continue
             if canon in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
                 by = {OUTCOME[x["canonicalOutcome"]]: x for x in sels}
-                if "draw" in by:
-                    key = "h2h" if sport == "soccer" else "h2h_regtime"
+                if "draw" in by and set(by) == {"home", "draw", "away"}:
+                    # trojcestný výsledok: futbal = 90 min, inak riadny čas (hokej, basketbal, hádzaná)
+                    sem = Semantics(WINNER, 3, MATCH, scope)
                 elif set(by) == {"home", "away"} and sport != "soccer":
                     if sport == "icehockey" and book in ("TipsportCZ", "TipsportSK"):
-                        # 10. 11.: Tipsport hokej bez „do rozhodnutí“ v názve = riadny čas / bez remízy, NIE s predĺžením
-                        # (Toronto 3.29 vs. Niké 1.61 s predĺžením -> falošné surebety). Len explicitné „do rozhodnutí“.
+                        # 10. 11.: Tipsport hokej bez „do rozhodnutí“ v názve = riadny čas / bez remízy,
+                        # NIE s predĺžením (Toronto 3.29 vs. Niké 1.61 -> falošné surebety). Len explicitné.
                         continue
-                    key = "h2h"        # futbal bez remízy = postup / s predĺžením, nie 1X2
+                    # dvojcestný víťaz mimo futbalu = vrátane predĺženia (ako Money Line na Bet365)
+                    sem = Semantics(WINNER, 2, MATCH, OVERTIME if sport in ("icehockey", "basketball")
+                                    else NOT_APPLICABLE)
                 else:
+                    UNMAPPED[f"{sport}|{canon} výsledky {sorted(by)}"] += 1
                     continue
-                if key in ev.markets:
+                key = _key(sem, sport, canon)
+                if key is None or key in ev.markets:
                     continue
                 for outcome, x in by.items():
                     ev.add_quote(key, outcome, q(x["odds"]))
             elif sport in ("soccer", "icehockey") and canon == "DOUBLE_CHANCE":   # hokej: riadny čas
-                for x in m.get("selections", []):
-                    if x.get("canonicalOutcome") in DC and x.get("isActive", True) and x.get("odds"):
-                        ev.add_quote("dc", DC[x["canonicalOutcome"]], q(x["odds"]))
+                dc_key = _key(Semantics(DOUBLE_CHANCE, 3, MATCH, scope), sport, canon)
+                if dc_key:
+                    for x in m.get("selections", []):
+                        if x.get("canonicalOutcome") in DC and x.get("isActive", True) and x.get("odds"):
+                            ev.add_quote(dc_key, DC[x["canonicalOutcome"]], q(x["odds"]))
             elif sport == "soccer" and canon == "BOTH_TEAMS_TO_SCORE" and m.get("line") in (1, None) \
                     and period == "FULL_TIME":
-                for x in m.get("selections", []):
-                    side = {"YES": "yes", "NO": "no"}.get(x.get("canonicalOutcome"))
-                    if side and x.get("isActive", True) and x.get("odds"):
-                        ev.add_quote("btts", side, q(x["odds"]))
+                btts_key = _key(Semantics(BTTS, 2, MATCH, REGULATION), sport, canon)
+                if btts_key:
+                    for x in m.get("selections", []):
+                        side = {"YES": "yes", "NO": "no"}.get(x.get("canonicalOutcome"))
+                        if side and x.get("isActive", True) and x.get("odds"):
+                            ev.add_quote(btts_key, side, q(x["odds"]))
             elif sport == "soccer" and canon == "OVER_UNDER":
                 for x in sels:
-                    key = totals_key(x.get("line"))
-                    if key and OUTCOME[x["canonicalOutcome"]] in ("over", "under"):
+                    if OUTCOME[x["canonicalOutcome"]] not in ("over", "under"):
+                        continue
+                    key = _key(Semantics(TOTALS, 2, MATCH, scope, "goals", x.get("line")), sport, canon)
+                    if key:
                         ev.add_quote(key, OUTCOME[x["canonicalOutcome"]], q(x["odds"]))
             elif sport == "soccer" and canon == "ASIAN_HANDICAP":
                 lines = {OUTCOME[x["canonicalOutcome"]]: float(x["line"]) for x in sels
@@ -266,9 +314,11 @@ class PulseScoreTipsport:
                         continue
                     own = float(x["line"])
                     home_line = own if side == "home" or home_view else -own
-                    key = ah_key(home_line)
+                    key = _key(Semantics(HANDICAP, 2, MATCH, scope, "goals", home_line), sport, canon)
                     if key:
                         ev.add_quote(key, side, q(x["odds"]))
+            else:
+                UNMAPPED[f"{sport}|{canon}"] += 1
         drop_stale_dc(ev)
         return ev if ev.markets else None
 

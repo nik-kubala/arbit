@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from ..markets import ah_key, points_key, totals_key
+from ..ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME,
+                                  REGULATION, TOTALS, WINNER, Semantics)
+from ..ingestion.semantics import engine_market
 from ..models import Event, Quote
 
 BOOK = "Stake"
@@ -67,54 +70,73 @@ def _map(outs: list, names: dict) -> dict:
     return res
 
 
+# Významy, ktoré scanner neporovnáva, sa nezverejňujú, ale POČÍTAJÚ (WP3.1/K6): dôvod -> počet.
+UNMAPPED: Counter = Counter()
+
+
+def _key(sem: Semantics, sport: str, tpl: int) -> str | None:
+    """Kľúč z engine_market; None = význam scanner neporovnáva (započíta sa, aby nič nezmizlo)."""
+    got, why = engine_market(sport, sem)
+    if got is None:
+        UNMAPPED[f"{sport}|{why} | tpl {tpl}"] += 1
+        return None
+    return got
+
+
 def market_of(sport: str, tpl: int, spec: str, outs: list):
-    """(kľúč trhu, {výsledok: kurz}) alebo None. Len čiary .5 (kľúče z surebet/markets.py)."""
+    """(kľúč trhu, {výsledok: kurz}) alebo None. Kľúč vzniká z významu cez engine_market
+    (WP3.1); len čiary .5, lebo engine nepripustí push(refund) čiaru."""
     sp = _spec(spec)
+    sem = None
     if sport == "soccer":
         if tpl == 1:
-            return "h2h", _map(outs, _X12)
-        if tpl == 60:
-            return "1h_h2h", _map(outs, _X12)
-        if tpl == 10:
-            return "dc", _map(outs, _DC)
-        if tpl == 11:
-            return "dnb", _map(outs, _HA)
-        if tpl == 29:
-            return "btts", _map(outs, _YN)
-        if tpl in (18, 68, 19, 20):
-            k = totals_key(sp.get("total"))
-            pre = {18: "", 68: "1h_", 19: "home_", 20: "away_"}[tpl]
-            return (pre + k, _map(outs, _OU)) if k else None
-        if tpl == 16:
-            k = ah_key(_num(sp.get("hcp")))
-            return (k, _map(outs, _AH)) if k else None
+            sem = Semantics(WINNER, 3, MATCH, REGULATION)
+        elif tpl == 60:
+            sem = Semantics(WINNER, 3, "half1", REGULATION)
+        elif tpl == 10:
+            sem = Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION)
+        elif tpl == 11:
+            sem = Semantics(DRAW_NO_BET, 2, MATCH, REGULATION)
+        elif tpl == 29:
+            sem = Semantics(BTTS, 2, MATCH, REGULATION)
+        elif tpl in (18, 68, 19, 20):
+            sem = Semantics(TOTALS, 2, "half1" if tpl == 68 else MATCH, REGULATION, "goals",
+                             _num(sp.get("total")),
+                             "home" if tpl == 19 else "away" if tpl == 20 else None)
+        elif tpl == 16:
+            sem = Semantics(HANDICAP, 2, MATCH, REGULATION, "goals", _num(sp.get("hcp")))
     elif sport == "icehockey":
         if tpl == 406:
-            return "h2h", _map(outs, _HA)                 # víťaz vrátane predĺženia a nájazdov
-        if tpl == 1:
-            return "h2h_regtime", _map(outs, _X12)        # 1X2 v riadnom čase
-        if tpl == 412:
-            k = totals_key(sp.get("total"))
-            return (k, _map(outs, _OU)) if k else None    # góly vrátane predĺženia
-        if tpl == 410:
-            k = ah_key(_num(sp.get("hcp")))
-            return (k, _map(outs, _AH)) if k else None
+            sem = Semantics(WINNER, 2, MATCH, OVERTIME)    # víťaz vrátane predĺženia a nájazdov
+        elif tpl == 1:
+            sem = Semantics(WINNER, 3, MATCH, REGULATION)  # 1X2 v riadnom čase
+        elif tpl == 412:
+            sem = Semantics(TOTALS, 2, MATCH, OVERTIME, "goals", _num(sp.get("total")))
+        elif tpl == 410:
+            sem = Semantics(HANDICAP, 2, MATCH, OVERTIME, "goals", _num(sp.get("hcp")))
     elif sport in ("tennis", "volleyball"):
         if tpl == 186:
-            return "h2h", _map(outs, _HA)
-        if tpl == 202:
-            return ("set1_h2h", _map(outs, _HA)) if sp.get("setnr") == "1" else None
-        if sport == "volleyball":
+            sem = Semantics(WINNER, 2, MATCH, NOT_APPLICABLE)
+        elif tpl == 202 and sp.get("setnr") == "1":
+            sem = Semantics(WINNER, 2, "set1", NOT_APPLICABLE)
+        elif sport == "volleyball":
             if tpl == 314:
-                k = totals_key(sp.get("total"))
-                return ("sets_" + k, _map(outs, _OU)) if k else None
-            if tpl == 188:
-                k = ah_key(_num(sp.get("hcp")))
-                return ("sets_" + k, _map(outs, _AH)) if k else None
-            if tpl == 238:
-                k = points_key(sp.get("total"))
-                return (k, _map(outs, _OU)) if k else None
-    return None
+                sem = Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "sets", _num(sp.get("total")))
+            elif tpl == 188:
+                sem = Semantics(HANDICAP, 2, MATCH, NOT_APPLICABLE, "sets", _num(sp.get("hcp")))
+            elif tpl == 238:
+                sem = Semantics(TOTALS, 2, MATCH, NOT_APPLICABLE, "points", _num(sp.get("total")))
+    if sem is None:
+        # šablóna mimo zoznamu WANTED_TPL/známych významov – započíta sa, nevydá sa (K6)
+        UNMAPPED[f"{sport}|tpl {tpl} bez významu"] += 1
+        return None
+    key = _key(sem, sport, tpl)
+    if key is None:
+        return None
+    # výbery podľa významu: pre každú rodinu/cestu tabuľka čísel výberov Stake/Betradar
+    names = {(WINNER, 3): _X12, (WINNER, 2): _HA, (DOUBLE_CHANCE, 3): _DC, (DRAW_NO_BET, 2): _HA,
+             (BTTS, 2): _YN, (TOTALS, 2): _OU, (HANDICAP, 2): _AH}[(sem.family, sem.way)]
+    return key, _map(outs, names)
 
 
 def _need(key: str, sport: str) -> set:

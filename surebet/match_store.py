@@ -1,0 +1,1294 @@
+"""Trvalý register párovacích rozhodnutí (WP2.B1, plán 8.5 / D3).
+
+Jeden SQLite súbor v pracovnom adresári scanneru (git-ignored; nikdy kurzy ani
+tajomstvá). Vrstva 2 resolvera (integrácia do matcher.resolve príde neskôr) tu
+nachádza cachované rozhodnutia: kľúč (stávkovka, ID zápasu, fáza), platné len
+kým sa nezmení identity_hash a verzia pravidiel.
+
+Pravidlá z plánu 8.5:
+- WAL + busy_timeout, krátke transakcie; scanner zapisuje z JEDNOHO vlákna na
+  pozadí (write-behind, jedna dávková transakcia za cyklus) – sken nikdy
+  nečaká na disk (S5: ≤ 50 ms na cyklus mimo skenového vlákna).
+- Migrácie len vpred, číslované, podľa PRAGMA user_version; pred migráciou
+  denná online záloha (Connection.backup) vedľa registra. Panel nikdy
+  nemigruje a odmieta zapisovať do novšej schémy než pozná.
+- PRAGMA quick_check pri štarte; pri zlyhaní sa súbor presunie bokom (NIKDY
+  sa nemaže), obnoví sa posledná záloha; bez použiteľného registra beží
+  resolver stateless a `different` verdikty sa stále aplikujú z JSON zrkadla.
+- Retencia: fixture_link/pair_decision 14 dní po štarte, review_item/audit
+  180 dní; entity a aliasy sa nemažú.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import shutil
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+from . import identity as _identity
+from .matcher import normalize as _normalize
+from .models import Event, canonical_event_id
+
+# bucket začiatku v identity hashi: malý posun času nezmení identitu zápasu,
+# posun cez bucket áno (zápas „niekde inde“ = nové rozhodnutie)
+START_BUCKET_SEC = 300
+
+# schéma v1: presne tabuľky plánu 8.5 vrátane čiastočných unikátnych indexov
+_SCHEMA = [
+    "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    """CREATE TABLE entity(
+      id INTEGER PRIMARY KEY,
+      kind TEXT NOT NULL CHECK(kind IN ('team','person','pair')),
+      sport TEXT NOT NULL,
+      squad_gender TEXT NOT NULL DEFAULT 'unknown',
+      squad_age TEXT NOT NULL DEFAULT 'unknown',
+      squad_reserve TEXT NOT NULL DEFAULT 'unknown',
+      country TEXT,
+      merged_into INTEGER REFERENCES entity(id))""",
+    """CREATE TABLE participant_alias(
+      id INTEGER PRIMARY KEY,
+      family TEXT NOT NULL, sport TEXT NOT NULL, norm_name TEXT NOT NULL,
+      squad_key TEXT NOT NULL DEFAULT 'unknown',
+      entity_id INTEGER NOT NULL REFERENCES entity(id),
+      source TEXT NOT NULL CHECK(source IN ('seed','anchor','corroborated','review')),
+      confidence REAL, evidence_json TEXT,
+      first_seen REAL, last_seen REAL, hits INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','revoked')))""",
+    "CREATE UNIQUE INDEX ux_alias_active ON participant_alias(family, sport, norm_name, squad_key) WHERE status='active'",
+    "CREATE INDEX ix_alias_entity ON participant_alias(entity_id)",
+    """CREATE TABLE competition_alias(
+      family TEXT NOT NULL, sport TEXT NOT NULL, competition_key TEXT NOT NULL,
+      name TEXT, country TEXT,
+      PRIMARY KEY(family, sport, competition_key))""",
+    """CREATE TABLE fixture_link(
+      bookmaker TEXT NOT NULL, fixture_id TEXT NOT NULL, phase TEXT NOT NULL,
+      identity_hash TEXT NOT NULL,
+      canonical_event_id TEXT,
+      orientation TEXT NOT NULL DEFAULT 'unknown' CHECK(orientation IN ('same','swapped','unknown')),
+      status TEXT NOT NULL CHECK(status IN ('match','ambiguous','distinct','unmatched')),
+      tier INTEGER, confidence REAL, rule_version TEXT,
+      alias_ids TEXT, evidence_json TEXT, decided_at REAL, last_seen REAL,
+      start_ts REAL,
+      PRIMARY KEY(bookmaker, fixture_id, phase))""",
+    "CREATE INDEX ix_link_canonical ON fixture_link(canonical_event_id)",
+    "CREATE INDEX ix_link_start ON fixture_link(start_ts)",
+    """CREATE TABLE pair_decision(
+      a_bookmaker TEXT NOT NULL, a_fixture TEXT NOT NULL,
+      b_bookmaker TEXT NOT NULL, b_fixture TEXT NOT NULL,
+      a_hash TEXT, b_hash TEXT,
+      outcome TEXT NOT NULL CHECK(outcome IN ('ambiguous','distinct')),
+      tier INTEGER, reasons TEXT, evidence_json TEXT, decided_at REAL, start_ts REAL,
+      PRIMARY KEY(a_bookmaker, a_fixture, b_bookmaker, b_fixture),
+      CHECK((a_bookmaker, a_fixture) < (b_bookmaker, b_fixture)))""",
+    """CREATE TABLE override(
+      id INTEGER PRIMARY KEY,
+      scope TEXT NOT NULL CHECK(scope IN ('pair','alias','fixture')),
+      scope_key TEXT NOT NULL,
+      verdict TEXT NOT NULL CHECK(verdict IN ('same','same_swapped','different')),
+      author TEXT, reason TEXT,
+      created_at REAL NOT NULL, revoked_at REAL)""",
+    "CREATE UNIQUE INDEX ux_override_active ON override(scope, scope_key) WHERE revoked_at IS NULL",
+    """CREATE TABLE review_item(
+      id INTEGER PRIMARY KEY,
+      pair_key TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','confirmed','rejected','expired','superseded')),
+      reasons TEXT, evidence_json TEXT, opp_json TEXT,
+      opened_at REAL NOT NULL, resolved_at REAL, resolver TEXT)""",
+    "CREATE UNIQUE INDEX ux_review_open ON review_item(pair_key) WHERE status='open'",
+    """CREATE TABLE audit(
+      id INTEGER PRIMARY KEY, at REAL NOT NULL, subject TEXT NOT NULL, action TEXT NOT NULL, detail TEXT)""",
+    "CREATE INDEX ix_audit_subject ON audit(subject, at)",
+    """CREATE TABLE alias_corroboration(
+      sport TEXT NOT NULL, na TEXT NOT NULL, nb TEXT NOT NULL,
+      pair_key TEXT NOT NULL, tier INTEGER, first_seen REAL NOT NULL, last_seen REAL NOT NULL,
+      PRIMARY KEY(sport, na, nb, pair_key))""",
+]
+
+
+class SchemaTooNew(RuntimeError):
+    """Register má novšiu schému, než tento kód pozná – zdravý súbor sa
+    NESMIE presúvať bokom ani prepisovať (starý kód musí odísť do stateless)."""
+
+
+def _conn(path) -> sqlite3.Connection:
+    c = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def identity_hash(ev: Event, v2: bool | None = None) -> str:
+    """Hash identity zápasu (plán 8.5 bod 1): šport, fáza (live flag),
+    normalizované mená, bucket začiatku, súťaž (ID, inak meno), súťažná trieda
+    oboch strán, druh účastníka a referencie tretích strán. Normalizácia a
+    trieda sa berú z existujúcich matcher/identity (len čítanie)."""
+    if v2 is None:
+        from . import config
+        v2 = bool(getattr(config, "MATCH_V2", False))
+    kind, hcls, acls = _identity.participant_class(ev.home, ev.away, ev.sport, ev.league or "")
+    comp = (ev.competition_id or _normalize(ev.league or "", v2)).strip()
+    refs = "|".join(f"{k}={v}" for k, v in sorted((ev.refs or {}).items()))
+    parts = [ev.sport, "live" if ev.live else "pre",
+             _normalize(ev.home, v2), _normalize(ev.away, v2),
+             str(int(ev.start.timestamp() // START_BUCKET_SEC)), comp,
+             str(hcls), str(acls), kind, refs]
+    return hashlib.sha1("\x1f".join(parts).encode()).hexdigest()
+
+
+def order_pair(a_book: str, a_fix: str, b_book: str, b_fix: str) -> tuple:
+    """Usporiadaný kľúč páru – CHECK v pair_decision ho vynucuje."""
+    return (a_book, a_fix, b_book, b_fix) if (a_book, a_fix) < (b_book, b_fix) else (b_book, b_fix, a_book, a_fix)
+
+
+def open_default() -> "MatchStore | None":
+    """Register podľa MATCH_STORE=1, inak None (integrácia do resolvera)."""
+    from . import config as cfg
+    return MatchStore() if cfg.MATCH_STORE else None
+
+
+class MatchStore:
+    """Register pre resolver (vrstva 2) + zápis override/revízií z panelu."""
+
+    def __init__(self, path: str | None = None, panel: bool = False):
+        from . import config as cfg
+        self._file = Path(path) if path else Path(cfg.MATCH_STORE_FILE)
+        self._mirror = self._file.with_name(self._file.stem + "_overrides.json")
+        self._panel = panel
+        self._busy_ms = int(cfg.MATCH_STORE_BUSY_MS)
+        self._link_days = float(cfg.MATCH_STORE_LINK_DAYS)
+        self._archive_days = float(cfg.MATCH_STORE_ARCHIVE_DAYS)
+        self.rule_version = cfg.MATCH_RULE_VERSION
+        self.health = {"ok": False, "stateless": True, "warning": None, "moved_aside": None,
+                       "restored_from": None, "unsaved": 0, "last_cycle_ms": None,
+                       "last_retention_ts": None, "schema": len(_SCHEMA)}
+        self._links: dict[tuple, dict] = {}
+        self._pairs: dict[tuple, dict] = {}
+        self._overrides: dict[tuple, dict] = {}
+        self._aliases: dict[tuple[str, str], dict] = {}     # (sport, norm_name) -> alias row (aktívne)
+        self._corrob: dict[tuple[str, str, str], dict] = {}  # (sport, na, nb) -> {pair_key: (first,last,tier)}
+        self._corrob_dirty: set = set()
+        self._alias_hits: dict[tuple, int] = {}
+        self._conn: sqlite3.Connection | None = None
+        self._writer_conn: sqlite3.Connection | None = None
+        self._writer: threading.Thread | None = None
+        self._q: "queue.Queue" = queue.Queue()
+        self._dv: int | None = None        # PRAGMA data_version pri otvorení
+        self._dv_own = 0                   # vlastné commity od poslednej kontroly
+        self._newer_schema = False
+        self._pending_audit: list[tuple] = []
+        self._mirror_mtime: float | None = (
+            os.path.getmtime(self._mirror) if os.path.exists(self._mirror) else None)   # baseline zrkadla
+        self.open()
+
+    # ---------- otvorenie, migrácie, obnova ----------
+
+    def open(self) -> None:
+        if self._panel:
+            self._open_panel()
+        else:
+            self._open_scanner()
+
+    def _tune(self, c: sqlite3.Connection) -> None:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute(f"PRAGMA busy_timeout={self._busy_ms}")
+        c.execute("PRAGMA synchronous=NORMAL")
+
+    def _quick_ok(self, c: sqlite3.Connection) -> bool:
+        row = c.execute("PRAGMA quick_check").fetchone()
+        return bool(row) and str(row[0]).lower().startswith("ok")
+
+    def _backups(self) -> list[Path]:
+        try:
+            found = list(self._file.parent.glob(self._file.name + ".backup-*"))
+            return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            return []
+
+    def _backup(self) -> bool:
+        """Denná online záloha vedľa registra (plán 8.5); pri chybe len False."""
+        if not self._conn or not os.path.exists(self._file):
+            return False
+        target = Path(str(self._file) + ".backup-" + time.strftime("%Y%m%d"))
+        try:
+            dst = _conn(target)
+            self._conn.backup(dst)
+            dst.close()
+            for side in self._backups()[1:]:        # držíme ~30 denných záloh
+                if time.time() - side.stat().st_mtime > 30 * 86400:
+                    side.unlink(missing_ok=True)
+            return True
+        except sqlite3.Error:
+            return False
+
+    def _apply_migrations(self, c: sqlite3.Connection) -> None:
+        ver = c.execute("PRAGMA user_version").fetchone()[0]
+        if not isinstance(ver, int):
+            return
+        if ver > len(_SCHEMA):
+            raise SchemaTooNew(f"register má schému v{ver}, tento kód pozná v{len(_SCHEMA)}")
+        pending = _SCHEMA[ver:]
+        if not pending:
+            return
+        if os.path.exists(self._file) and self._file.stat().st_size > 0:
+            self._backup()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in pending:
+                c.execute(stmt)                     # každá položka = jeden príkaz
+            c.execute(f"PRAGMA user_version = {len(_SCHEMA)}")
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)", (str(len(_SCHEMA)),))
+            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('migrated_at', ?)", (f"{time.time():.0f}",))
+            c.execute("COMMIT")
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
+        self._audit_standalone("store", "migrate", f"v{ver} -> v{ver + len(pending)}")
+
+
+    def _open_scanner(self) -> None:
+        err: str | None = None
+        while True:                                  # 2. kolo len po obnove zo zálohy
+            try:
+                self._conn = _conn(self._file)
+                self._tune(self._conn)
+                ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                if isinstance(ver, int) and ver > len(_SCHEMA):
+                    raise SchemaTooNew(f"v{ver}")
+                if not self._quick_ok(self._conn):
+                    raise sqlite3.DatabaseError("quick_check zlyhal")
+            except SchemaTooNew as e:                # zdravý súbor, len novší: NIKDY bokom
+                self._close_main()
+                self.health.update(ok=False, stateless=True, warning=f"novšia schéma ({e}) – bez migrácie dozadu")
+                return
+            except sqlite3.DatabaseError as e:       # poškodený súbor: bokom + obnova
+                self._close_main()
+                if err is not None:
+                    self.health.update(ok=False, stateless=True, warning=f"register nedostupný: {err}")
+                    return
+                err = str(e)
+                if not self._recover(err):
+                    self.health.update(ok=False, stateless=True, warning=f"register nedostupný: {err}")
+                    return
+                continue
+            self._apply_migrations(self._conn)
+            self._conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('rule_version', ?)", (self.rule_version,))
+            for subject, action, detail in self._pending_audit:
+                self._audit_standalone(subject, action, detail)
+            self._pending_audit = []
+            self._backup()                    # denná záloha aj pri bežnom štarte (vždy svieža)
+            self._dv = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            self.health.update(ok=True, stateless=False, warning=None,
+                               schema=self._conn.execute("PRAGMA user_version").fetchone()[0])
+            self.health["last_retention_ts"] = time.time()   # automatická retencia až o hodinu
+            return
+
+    def _open_panel(self) -> None:
+        """Panel nikdy nemigruje; do novšej schémy odmieta zapisovať (plán 8.5)."""
+        if not os.path.exists(self._file):
+            self.health.update(ok=False, stateless=True, warning="register neexistuje (scanner ešte nebežal)")
+            return
+        try:
+            self._conn = _conn(self._file)
+            self._tune(self._conn)
+            if not self._quick_ok(self._conn):
+                raise sqlite3.DatabaseError("quick_check zlyhal")
+            ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if isinstance(ver, int) and ver > len(_SCHEMA):
+                self._newer_schema = True
+                self.health.update(ok=True, stateless=False, warning=f"novšia schéma v{ver} – iba čítanie")
+            else:
+                self.health.update(ok=True, stateless=False, warning=None, schema=ver)
+            self._dv = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        except sqlite3.DatabaseError as e:
+            self._close_main()
+            self.health.update(ok=False, stateless=True, warning=f"panel: register nedostupný: {e}")
+
+    def _close_main(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            self._conn = None
+
+    def _sidecars(self, f: Path) -> list[Path]:
+        return [Path(str(f) + "-wal"), Path(str(f) + "-shm")]
+
+    def _move_aside(self, f: Path) -> Path:
+        """Presunie súbor bokom – nikdy nemaže (plán 8.5)."""
+        aside = Path(str(f) + ".corrupt-" + time.strftime("%Y%m%dT%H%M%S"))
+        os.replace(f, aside)
+        for s in self._sidecars(f):
+            if s.exists():
+                os.replace(s, Path(str(aside) + str(s)[len(str(f)):]))
+        return aside
+
+    def _recover(self, why: str) -> bool:
+        """Poškodený register presunieme bokom (nikdy nemaž), obnovíme poslednú
+        použiteľnú zálohu. Zálohy sa nemažú; o udalosti sa audituje po obnove."""
+        if not os.path.exists(self._file):
+            self._pending_audit = [("store", "recover_no_file", why)]
+            return False                      # súbor neexistuje: netreba nič presúvať
+        aside = self._move_aside(self._file)
+        self.health["moved_aside"] = str(aside)
+        events: list[tuple] = [("store", "moved_aside", f"{aside}: {why}")]
+        for b in self._backups():
+            tmp = Path(str(self._file) + ".restore.tmp")
+            try:
+                shutil.copyfile(b, tmp)
+                probe = _conn(tmp)
+                ok = self._quick_ok(probe)
+                probe.close()
+                if not ok:
+                    raise sqlite3.DatabaseError("quick_check zálohy zlyhal")
+                os.replace(tmp, self._file)
+                # záloha je kompletný obraz vrátane -wal? Nie: copyfile len jedného
+                # súboru; WAL sa do zálohy zalomil checkpointom pri backup().
+                self.health["restored_from"] = str(b)
+                events.append(("store", "restored", str(b)))
+                self._pending_audit = events
+                return True
+            except (OSError, sqlite3.Error) as e:
+                tmp.unlink(missing_ok=True)
+                events.append(("store", "restore_failed", f"{b}: {e}"))
+        self._pending_audit = events
+        return False
+
+    def _audit_standalone(self, subject: str, action: str, detail: str = "") -> None:
+        """Záznam do auditu mimo bežnej transakcie – vytvára tabuľku len vtedy,
+        keď ešte neexistuje (nemôže predbehnúť migráciu)."""
+        target = self._file if os.path.exists(self._file) else ":memory:"
+        try:
+            c = _conn(target)
+            c.execute("INSERT INTO audit(at, subject, action, detail) VALUES(?, ?, ?, ?)",
+                      (time.time(), subject, action, detail[:400]))
+            c.close()
+        except sqlite3.Error:
+            pass                       # bez tabuľky audit: obnova registra nesmie zlyhať
+
+    # ---------- write-behind: JEDNO vlákno, jedna transakcia za cyklus ----------
+
+    def record_decisions(self, batch: list[dict]) -> int:
+        """Zapíše rozhodnutia cyklu: pamäť hneď, disk na pozadí (sk nečaká).
+        Položka linku: bookmaker, fixture_id, phase, identity_hash, status,
+        orientation, canonical_event_id, rule_version, start_ts, tier,
+        confidence, alias_ids, evidence. Položka páru: {'pair': (aB,aF,bB,bF)},
+        'a_hash', 'b_hash', 'outcome', 'reasons', 'start_ts'…"""
+        if not batch:
+            return 0
+        mem: list[dict] = []
+        now = time.time()
+        for item in batch:
+            if "pair" in item:
+                key = order_pair(*item["pair"])
+                m = {"a_bookmaker": key[0], "a_fixture": key[1],
+                     "b_bookmaker": key[2], "b_fixture": key[3],
+                     "a_hash": item.get("a_hash"), "b_hash": item.get("b_hash"),
+                     "outcome": item["outcome"], "tier": item.get("tier"),
+                     "reasons": "|".join(item.get("reasons") or []),
+                     "evidence_json": json.dumps(item.get("evidence") or {}, ensure_ascii=False),
+                     "decided_at": item.get("decided_at") or now,
+                     "start_ts": item.get("start_ts")}
+                self._pairs[key] = m
+            else:
+                key = (item["bookmaker"], str(item["fixture_id"]), item["phase"])
+                m = {"bookmaker": key[0], "fixture_id": key[1], "phase": key[2],
+                     "identity_hash": item["identity_hash"],
+                     "canonical_event_id": item.get("canonical_event_id"),
+                     "orientation": item.get("orientation") or "unknown",
+                     "status": item["status"],
+                     "tier": item.get("tier"), "confidence": item.get("confidence"),
+                    "alias_ids": json.dumps(item["alias_ids"], ensure_ascii=False)
+                    if isinstance(item.get("alias_ids"), (list, tuple)) else item.get("alias_ids"),
+                    "rule_version": item.get("rule_version") or self.rule_version,
+                     "evidence_json": json.dumps(item.get("evidence") or {}, ensure_ascii=False),
+                     "decided_at": item.get("decided_at") or now, "last_seen": now,
+                     "start_ts": item.get("start_ts")}
+                self._links[key] = m
+            mem.append(m)
+        if self.health["stateless"]:
+            self.health["unsaved"] += len(mem)
+            return len(mem)
+        if self._writer is None:
+            self._writer = threading.Thread(target=self._writer_loop, name="match-store-writer", daemon=True)
+            self._writer.start()
+        for m in mem:
+            self._q.put(m)
+        return len(mem)
+
+    def _writer_loop(self) -> None:
+        while True:
+            first = self._q.get()
+            if first is None:
+                return
+            batch: list[dict] = []
+            markers: list[threading.Event] = []
+            stop = False
+            if isinstance(first, threading.Event):
+                markers.append(first)
+            else:
+                batch.append(first)
+            while len(batch) < 20000:
+                try:
+                    nxt = self._q.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(nxt, threading.Event):
+                    markers.append(nxt)
+                elif nxt is None:
+                    stop = True
+                else:
+                    batch.append(nxt)
+            if batch:
+                t0 = time.monotonic()
+                try:
+                    self._write_batch(batch)
+                except Exception as e:             # noqa: BLE001 – zápis nesmie zrútiť sken
+                    self.health["warning"] = f"write-behind: {e}"
+                    self.health["unsaved"] += len(batch)
+                self.health["last_cycle_ms"] = (time.monotonic() - t0) * 1000
+            for m in markers:
+                m.set()
+            if stop:
+                return
+            # retencia najviac raz za hodinu – DELETE-y netreba robiť každý cyklus
+            last = self.health.get("last_retention_ts") or 0
+            if time.time() - last > 3600:
+                try:
+                    self.retention()
+                except Exception as e:             # noqa: BLE001
+                    self.health["warning"] = f"retencia: {e}"
+
+    def _writer_connect(self) -> sqlite3.Connection:
+        if self._writer_conn is None:
+            self._writer_conn = _conn(self._file)
+            self._tune(self._writer_conn)
+        return self._writer_conn
+
+    def _write_batch(self, batch: list[dict]) -> None:
+        c = self._writer_connect()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            for m in batch:
+                if "a_bookmaker" in m:
+                    c.execute("""INSERT INTO pair_decision(a_bookmaker, a_fixture, b_bookmaker, b_fixture,
+                        a_hash, b_hash, outcome, tier, reasons, evidence_json, decided_at, start_ts)
+                        VALUES(:a_bookmaker, :a_fixture, :b_bookmaker, :b_fixture, :a_hash, :b_hash,
+                        :outcome, :tier, :reasons, :evidence_json, :decided_at, :start_ts)
+                        ON CONFLICT(a_bookmaker, a_fixture, b_bookmaker, b_fixture) DO UPDATE SET
+                        a_hash=excluded.a_hash, b_hash=excluded.b_hash, outcome=excluded.outcome,
+                        tier=excluded.tier, reasons=excluded.reasons, evidence_json=excluded.evidence_json,
+                        decided_at=excluded.decided_at, start_ts=excluded.start_ts""", m)
+                else:
+                    c.execute("""INSERT INTO fixture_link(bookmaker, fixture_id, phase, identity_hash,
+                        canonical_event_id, orientation, status, tier, confidence, rule_version,
+                        alias_ids, evidence_json, decided_at, last_seen, start_ts)
+                        VALUES(:bookmaker, :fixture_id, :phase, :identity_hash, :canonical_event_id,
+                        :orientation, :status, :tier, :confidence, :rule_version, :alias_ids,
+                        :evidence_json, :decided_at, :last_seen, :start_ts)
+                        ON CONFLICT(bookmaker, fixture_id, phase) DO UPDATE SET
+                        identity_hash=excluded.identity_hash, canonical_event_id=excluded.canonical_event_id,
+                        orientation=excluded.orientation, status=excluded.status, tier=excluded.tier,
+                        confidence=excluded.confidence, rule_version=excluded.rule_version,
+                        alias_ids=excluded.alias_ids, evidence_json=excluded.evidence_json,
+                        decided_at=excluded.decided_at, last_seen=excluded.last_seen,
+                        start_ts=COALESCE(excluded.start_ts, fixture_link.start_ts)""", m)
+            c.execute("COMMIT")
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
+        self._dv_own += 1                       # vlastný commit neznamená cudzí zásah
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Počka, kým write-behind zapíše všetko doteraz odoslané (testy, ukončenie)."""
+        if self.health["stateless"] or self._writer is None:
+            return True
+        marker = threading.Event()
+        self._q.put(marker)
+        return marker.wait(timeout)
+
+    # ---------- načítanie a vyhľadávanie (horúca cesta) ----------
+
+    def load(self) -> int:
+        """Studene načítanie fixture_link / pair_decision / override do pamäti.
+        Vráti počet linkov (cieľ S5: 100 000 ≤ 2 s)."""
+        t0 = time.monotonic()
+        self._links.clear()
+        self._pairs.clear()
+        self._overrides.clear()
+        if self.health["stateless"] or not self._conn:
+            self._load_mirror()
+            return 0
+        for r in self._conn.execute("SELECT * FROM fixture_link"):
+            self._links[(r["bookmaker"], r["fixture_id"], r["phase"])] = dict(r)
+        for r in self._conn.execute("SELECT * FROM pair_decision"):
+            key = (r["a_bookmaker"], r["a_fixture"], r["b_bookmaker"], r["b_fixture"])
+            self._pairs[key] = dict(r)
+        self.load_aliases()
+        dt = time.monotonic() - t0
+        if dt > 2.0:
+            self.health["warning"] = f"load trval {dt:.1f} s (cieľ ≤ 2 s)"
+        return len(self._links)
+
+    def lookup(self, bookmaker: str, fixture_id: str, phase: str,
+               identity_hash: str, rule_version: str | None = None) -> dict | None:
+        """Rozhodnutie z pamäti (O(1)), LEN kým sa nezmenil identity hash
+        ani verzia pravidiel – inak None a fixture ide znova vrstvami 0–3."""
+        row = self._links.get((bookmaker, fixture_id, phase))
+        if not row:
+            return None
+        if row.get("identity_hash") != identity_hash:
+            return None
+        if (rule_version or self.rule_version) != row.get("rule_version"):
+            return None
+        return self._link_view(row)
+
+    def lookup_pair(self, a_book: str, a_fix: str, b_book: str, b_fix: str,
+                    rule_version: str | None = None) -> dict | None:
+        """Rozhodnutie o konkrétnom páre (ambiguous/distinct) z pamäti."""
+        row = self._pairs.get(order_pair(a_book, a_fix, b_book, b_fix))
+        if not row:
+            return None
+        if (rule_version or self.rule_version) != row.get("rule_version"):
+            return None
+        try:
+            evidence = json.loads(row.get("evidence_json") or "{}")
+        except json.JSONDecodeError:
+            evidence = {}
+        return {"outcome": row.get("outcome"), "tier": row.get("tier"),
+                "reasons": [r for r in (row.get("reasons") or "").split("|") if r],
+                "evidence": evidence, "decided_at": row.get("decided_at")}
+
+    @staticmethod
+    def _link_view(row: dict) -> dict:
+        try:
+            evidence = json.loads(row.get("evidence_json") or "{}")
+        except json.JSONDecodeError:
+            evidence = {}
+        return {k: row.get(k) for k in ("status", "orientation", "canonical_event_id",
+                                        "tier", "confidence", "decided_at", "last_seen")} | {"evidence": evidence}
+
+    # ---------- aliasy účastníkov (WP2.B3, plán 8.5 entity/participant_alias) ----------
+
+    #shortcut: N=3 nezávislých dôkazov na rozlíšenie koroborácie; kalibruje sa podľa gold recall
+    _alias_min_corrob = 3
+
+    def alias_lookup(self, sport: str, name: str) -> dict | None:
+        """Aktívny alias z PAMÄTI (horúca cesta E4): (šport, normálne meno) -> riadok.
+        Vracia None, keď register nie je načítaný alebo alias neexistuje."""
+        return self._aliases.get((sport, name)) if self._aliases else None
+    def links_by_canonical(self) -> dict:
+        """canonical_event_id -> {(bookmaker, fixture_id, phase)} aktívnych 'match'
+        linkov z PAMÄTI (vrstva 2 overuje celistvosť skupiny, WP2.B1)."""
+        out: dict = {}
+        for (b, f, p), row in self._links.items():
+            if row.get("status") != "match":
+                continue
+            out.setdefault(row.get("canonical_event_id"), set()).add((b, f, p))
+        return out
+
+    def alias_family(self, sport: str, name: str) -> dict[str, dict]:
+        """Aktívne normované mená entity daného mena (rovnaké entity_id, rovnaký šport):
+        norm_name -> alias row. Dvojica mien je alias-equal ⟺ obe sú v jednej rodine."""
+        me = self.alias_lookup(sport, name)
+        if me is None:
+            return {}
+        eid = me.get("entity_id")
+        return {a["norm_name"]: a for a in self._aliases.values()
+                if a.get("entity_id") == eid and a.get("sport") == sport}
+
+    def alias_e4(self, sport: str, x: str, y: str) -> bool:
+        """Alias-equal (plán 6.C E4): obe mená patria do jednej entity; každý zásah
+        sa počíta k hits aliasu (provenance, WP2.B3 – flush ide cez persist_corrob)."""
+        if not self._aliases:
+            return False
+        fx = self.alias_family(sport, x)
+        hit = bool(fx) and y in fx
+        if hit:
+            self._alias_hits[(sport, x)] = self._alias_hits.get((sport, x), 0) + 1
+        return hit
+
+    def alias_ids(self, sport: str, names: tuple) -> list[int] | None:
+        """ID aliasových riadkov strán (pre fixture_link.alias_ids pri tier 2 zásahu)."""
+        if not self._aliases:
+            return None
+        out = []
+        for n in names:
+            r = self.alias_lookup(sport, n)
+            if r is not None:
+                out.append(int(r["id"]))
+        return out or None
+
+    def note_pair_evidence(self, sport: str, na: str, nb: str, pair_key: str,
+                           tier: int | None = None, alias_hit: bool = False) -> None:
+        """Zapíše dôkaz páru do koroboračnej pamäti (vrátane alias-hit, tie nesvedčia
+        o NOVOM aliase, len hydra hits existujúceho). Učí sa len z MATCH rozhodnutí
+        tierov 0/1/3 (WP2.B3); AMBIGUOUS nikdy (tu už len zaznamenávame, rozhoduje volajúci)."""
+        if not na or not nb:
+            return
+        if na > nb:
+            na, nb = nb, na
+        slf = self._corrob.setdefault((sport, na, nb), {})
+        self._corrob_dirty.add((sport, na, nb))   # write-behind perzistencia len zmenených
+        row = slf.get(pair_key)
+        now = time.time()
+        if row is None:
+            slf[pair_key] = {"first_seen": now, "last_seen": now, "tier": tier, "alias": alias_hit}
+        else:
+            row["last_seen"] = now
+            row["tier"] = tier if tier is not None else row["tier"]
+
+    def learn_alias_from_corrob(self, touched=None) -> int:
+        """Učenie aliasov z koroborácie (WP2.B3): dvojica s ≥ _alias_min_corrob NEZÁVISLÝCH
+        pair_keys (cyklov/zápasov) sa zjednotí do entity (source='corroborated').
+        touched = obmedzenie na kľúče (sport, na, nb), ktoré tento cyklus uvideli nový
+        dôkaz (bez neho sa prejdu všetky). Po konlikte triedy sa dvojica zahodí
+        (alias poisoning guard); AMBIGUOUS sa sem nikdy nedostane (učí len MATCH)."""
+        if self.health["stateless"]:
+            return 0
+        n = 0
+        keys = self._corrob.items() if touched is None \
+            else ((k, self._corrob[k]) for k in touched if k in self._corrob)
+        for (sport, na, nb), slf in list(keys):
+            if self.alias_e4(sport, na, nb):
+                continue                          # už sú jedna entita
+            if len([1 for r in slf.values() if not r.get("alias")]) < self._alias_min_corrob:
+                continue
+            if self._recheck_squad_conflict(na, nb):
+                continue
+            n += self._learn_alias(sport, na, nb, "corroborated")
+        return n
+
+    def _recheck_squad_conflict(self, na: str, nb: str) -> bool:
+        """WP2.B3 alias poisoning guard: porovnajú sa RANKY ako v párovači
+        (_squad_conflict_ev) – neznačené meno = SENIOR; u19/b/youth vs senior
+        je KONFLIKT. Naviac: ženy vs neoznačení (seniori) sú pre ALIAS tiež
+        konflikt – ellen by to zlúčilo ženský tím s mužským (plán 6.0: ženy
+        sú v párovači AMBIGUOUS, alias ale spája natrvalo). Jeden zlý dôkaz
+        (kotva/override) teda NEMÔŽE aliasovať cudziu súťažnú triedu."""
+        from . import identity as _id, matcher as _m
+        ca, cb = _id.squad_class_from_text(na), _id.squad_class_from_text(nb)
+        if _m._squad_conflict_ev(ca, cb):
+            return True
+        return (ca.gender != "unknown" or cb.gender != "unknown") and ca.gender != cb.gender
+
+    def _learn_alias(self, sport: str, na: str, nb: str, source: str) -> int:
+        """Zjednotenie mien do JEDNEJ entity (existujúcej alebo novej) a zápis oboch
+        participant_alias riadkov; pri konflikte entity (alias už v inej) sa nič nemení."""
+        ent_a = self._alias_entity(sport, na)
+        ent_b = self._alias_entity(sport, nb)
+        if ent_a is not None and ent_b is not None and ent_a != ent_b:
+            return 0                        # obaja aliasovaní inde: konflikt, fail closed
+        eid = ent_a or ent_b
+        if eid is None:
+            eid = self._new_entity(sport, na)
+        evid = {"pairs": [k for k, r in (self._corrob.get((sport, na, nb)) or {}).items()
+                          if r and not r.get("alias")][:16]} if source == "corroborated" else {}
+        ok = self._write_alias_row(sport, na, eid, source, evid) and \
+            self._write_alias_row(sport, nb, eid, source, evid)
+        return 1 if ok else 0
+
+    def _alias_entity(self, sport: str, name: str) -> int | None:
+        row = self.alias_lookup(sport, name)
+        return int(row["entity_id"]) if row else None
+
+    def _new_entity(self, sport: str, name: str) -> int:
+        """Nová entity pre meno (kind + triedy z identity, len čítanie) – krátka transakcia."""
+        from . import identity as _id
+        self._require_writable()
+        kind = _id.participant_kind(name, name, sport)
+        sc = _id.squad_class_from_text(name)
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            cur = c.execute("INSERT INTO entity(kind, sport, squad_gender, squad_age, squad_reserve) "
+                            "VALUES(?, ?, ?, ?, ?)", (kind, sport, sc.gender, sc.age, sc.reserve))
+            eid = int(cur.lastrowid)
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        self._dv_owned = getattr(self, "_dv_owned", 0) + 1
+        self._dv_own += 1
+        return eid
+
+    def _write_alias_row(self, sport: str, name: str, entity_id: int, source: str,
+                         evidence: dict | None = None) -> bool:
+        """INSERT ... ON CONFLICT (family, sport, norm_name, squad_key) DO UPDATE; konflikt
+        s aktívnym aliasom INEJ entity vracia False (fail closed). Aktualizuje pamäť."""
+        from . import identity as _id
+        self._require_writable()
+        ex = self.alias_lookup(sport, name)
+        if ex is not None and int(ex["entity_id"]) != entity_id:
+            return False
+        sc = _id.squad_class_from_text(name)
+        squad_key = f"{sc.gender}/{sc.age}/{sc.reserve}"
+        evid = evidence or {"source": source, "at": time.time()}
+        row = {"family": "book", "sport": sport, "norm_name": name, "squad_key": squad_key,
+               "entity_id": entity_id, "source": source, "confidence": None,
+               "evidence_json": json.dumps(evid, ensure_ascii=False),
+               "first_seen": time.time(), "last_seen": time.time(), "hits": 0, "status": "active"}
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.execute("""INSERT INTO participant_alias(family, sport, norm_name, squad_key,
+                    entity_id, source, confidence, evidence_json, first_seen, last_seen, hits, status)
+                    VALUES(:family, :sport, :norm_name, :squad_key, :entity_id, :source, :confidence,
+                    :evidence_json, :first_seen, :last_seen, :hits, 'active')""", row)
+            except sqlite3.IntegrityError:
+                c.execute("""UPDATE participant_alias SET entity_id=:entity_id, source=:source,
+                    confidence=:confidence, evidence_json=:evidence_json, last_seen=:last_seen,
+                    status='active' WHERE family='book' AND sport=:sport
+                    AND norm_name=:norm_name AND squad_key=:squad_key""", row)
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        self._aliases[(sport, name)] = row
+        self._dv_own += 1
+        return True
+
+    def load_aliases(self) -> int:
+        """Načítanie aktívnych aliasov a koroborovanej pamäti do PAMÄTI (štart/cudzí zápis)."""
+        self._aliases.clear()
+        self._corrob.clear()
+        if self.health["stateless"] or not self._conn:
+            return 0
+        try:
+            for r in self._conn.execute("SELECT * FROM participant_alias WHERE status='active'"):
+                row = dict(r)
+                self._aliases[(row["sport"], row["norm_name"])] = row
+            for r in self._conn.execute("SELECT sport, na, nb, pair_key, tier, first_seen, last_seen "
+                                        "FROM alias_corroboration"):
+                row = dict(r)
+                self._corrob.setdefault((row["sport"], row["na"], row["nb"]), {})[row["pair_key"]] = {
+                    "first_seen": row["first_seen"], "last_seen": row["last_seen"],
+                    "tier": row["tier"], "alias": False}
+        except sqlite3.Error:
+            pass                       # ešte bez tabuliek (migrácia beží pri otvorení)
+        return len(self._aliases)
+
+    def add_alias(self, sport: str, na: str, nb: str, source: str = "review",
+                  author: str = "reviewer") -> int:
+        """Alias z review (tier 0 „rozšírený verdikt na mená", plán 8.8) alebo seed.
+        Nekontrolá koroborácie – autorizácia je na volajúcom (review Caller)."""
+        got = self._learn_alias(sport, na, nb, source)
+        return got
+
+    def revoke_alias(self, sport: str, name: str, author: str = "reviewer") -> bool:
+        """Zrušenie aliasu mena (status='revoked', audit, pamäť). Závislé fixture_linky
+        (alias_ids obsahuje zrušený alias) sa zmažú z pamäte aj disku, takže ich ďalší
+        cyklus znova rozhodne vrstvami 0/1/3 bez aliasu (plán 8.5 bod 3)."""
+        row = self.alias_lookup(sport, name)
+        if row is None:
+            return False
+        self._require_writable()
+        dep = self.alias_dependants(row["id"])
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("UPDATE participant_alias SET status='revoked' WHERE id=?", (row["id"],))
+            c.executemany("DELETE FROM fixture_link WHERE bookmaker=? AND fixture_id=? AND phase=?", dep)
+            self._audit(c, f"alias:{sport}/{name}", "revoke",
+                        f"{author}; entity {row['entity_id']}; re-resolve {len(dep)} linkov")
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        self._aliases.pop((sport, name), None)
+        for key in dep:
+            self._links.pop(key, None)
+        self._dv_own += 1
+        return True
+
+    def alias_dependants(self, alias_id: int) -> list[tuple]:
+        """Kľúče fixture_link, ktorých alias_ids obsahuje daný alias (presne, z pamäte)."""
+        out = []
+        for key, r in self._links.items():
+            ids = r.get("alias_ids")
+            if isinstance(ids, str):
+                try:
+                    ids = json.loads(ids)
+                except ValueError:
+                    ids = None
+            if ids and alias_id in ids:
+                out.append(key)
+        return out
+
+    def persist_corrob(self) -> int:
+        """Zápis ZMENENEJ koroboračnej pamäti a hits aliasov na disk (write-behind,
+        jedna krátka transakcia – v steady-state S5 je to pár riadkov za cyklus)."""
+        if self.health["stateless"]:
+            return 0
+        rows = [{"sport": s, "na": a, "nb": b, "pair_key": pk, "tier": r.get("tier"),
+                 "first_seen": r["first_seen"], "last_seen": r["last_seen"]}
+                for (s, a, b) in list(self._corrob_dirty)
+                for pk, r in (self._corrob.get((s, a, b)) or {}).items()]
+        hits = dict(self._alias_hits)
+        if not rows and not hits:
+            return 0
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            for row in rows:
+                c.execute("""INSERT INTO alias_corroboration(sport, na, nb, pair_key, tier,
+                    first_seen, last_seen) VALUES(:sport, :na, :nb, :pair_key, :tier,
+                    :first_seen, :last_seen) ON CONFLICT(sport, na, nb, pair_key) DO UPDATE SET
+                    tier=excluded.tier, last_seen=excluded.last_seen""", row)
+            for (sport, name), n in hits.items():
+                c.execute("UPDATE participant_alias SET hits = hits + ?, last_seen = ? "
+                          "WHERE sport = ? AND norm_name = ? AND status='active'",
+                          (n, time.time(), sport, name))
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        self._corrob_dirty.clear()
+        self._alias_hits.clear()
+        self._dv_own += 1
+        return len(rows)
+
+    # ---------- zrkadlo override (stateless režim) ----------
+
+    def _write_mirror(self) -> None:
+        """Atómický zápis aktívnych override do JSON (tmp + os.replace)."""
+        rows = sorted(self._overrides.values(),
+                      key=lambda r: (r.get("scope", ""), r.get("scope_key", "")))
+        tmp = Path(str(self._mirror) + ".tmp")
+        tmp.write_text(json.dumps({"at": time.time(), "overrides": rows}, ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, self._mirror)
+        self._mirror_mtime = os.path.getmtime(self._mirror)
+
+    def _load_mirror(self) -> None:
+        if not os.path.exists(self._mirror):
+            return
+        try:
+            data = json.loads(self._mirror.read_text(encoding="utf-8"))
+            for r in data.get("overrides", []):
+                self._overrides[(r["scope"], r["scope_key"])] = r
+        except (json.JSONDecodeError, KeyError, TypeError, OSError) as e:
+            self.health["warning"] = f"zrkadlo override nečitateľné: {e}"
+        self._mirror_mtime = os.path.getmtime(self._mirror)
+
+    def _db_overrides(self) -> dict[tuple, dict]:
+        out: dict[tuple, dict] = {}
+        if not self._conn:
+            return out
+        try:
+            for r in self._conn.execute("SELECT * FROM override WHERE revoked_at IS NULL"):
+                out[(r["scope"], r["scope_key"])] = dict(r)
+        except sqlite3.Error:
+            pass                            # ešte bez tabuľky override (v0 súbor)
+        return out
+
+    def active_overrides(self) -> dict[tuple, dict]:
+        """Aktívne verdikty – platné aj v stateless režime (zo zrkadla)."""
+        if not self._overrides:
+            if self.health["stateless"]:
+                self._load_mirror()
+            else:
+                self._overrides = self._db_overrides()
+        return dict(self._overrides)
+
+    def different_pairs(self) -> set[str]:
+        """Kľúče párov s verdiktom `different` – „strata registra nikdy nestratí
+        revízorovo NIE“ (plán 8.5)."""
+        return {k for (scope, k), o in self.active_overrides().items()
+                if scope == "pair" and o.get("verdict") == "different"}
+
+    # ---------- audit ----------
+
+    @staticmethod
+    def _audit(c: sqlite3.Connection, subject: str, action: str, detail: str = "") -> None:
+        c.execute("INSERT INTO audit(at, subject, action, detail) VALUES(?, ?, ?, ?)",
+                  (time.time(), subject, action, detail[:400]))
+
+    # ---------- krátke transakcie (použiteľné aj z iného procesu) ----------
+
+    def _short_conn(self) -> sqlite3.Connection:
+        c = _conn(self._file)
+        self._tune(c)
+        return c
+
+    def _own_commit(self) -> None:
+        self._dv_own += 1
+
+    def _require_writable_panel(self) -> None:
+        """Override a revízie sú jediné zápisy, ktoré musia fungovať aj bez
+        registra – v stateless režime idú do JSON zrkadla (plán 8.5)."""
+        if self._newer_schema:
+            raise SchemaTooNew(f"register má novšiu schému – zápis zamietnutý (poznám v{len(_SCHEMA)})")
+
+    def _require_writable(self) -> None:
+        if self._newer_schema:
+            raise SchemaTooNew(f"register má novšiu schému – zápis zamietnutý (poznám v{len(_SCHEMA)})")
+        if self.health["stateless"]:
+            raise RuntimeError("register nedostupný (stateless režim) – zápis možný len do zrkadla")
+
+    def add_override(self, scope: str, scope_key: str, verdict: str,
+                     author: str = "reviewer", reason: str = "") -> int | None:
+        """Nový verdikt (vrstva 0): jedna krátka transakcia, audit, JSON zrkadlo."""
+        if verdict not in ("same", "same_swapped", "different") or scope not in ("pair", "alias", "fixture"):
+            raise ValueError(f"neplatný override {scope}/{verdict}")
+        self._require_writable_panel()
+        row = {"scope": scope, "scope_key": scope_key, "verdict": verdict,
+               "author": author, "reason": reason, "created_at": time.time(), "revoked_at": None}
+        if self.health["stateless"]:
+            self._overrides[(scope, scope_key)] = row
+            self._write_mirror()
+            return None
+        if not self._panel and (scope, scope_key) in self._overrides:
+            return None                      # už aktívny, nič nemeníme
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            cur = c.execute("INSERT INTO override(scope, scope_key, verdict, author, reason, created_at) "
+                            "VALUES(?, ?, ?, ?, ?, ?)",
+                            (scope, scope_key, verdict, author, reason, row["created_at"]))
+            oid = cur.lastrowid
+            self._audit(c, f"override:{scope_key}", verdict, f"{author}: {reason}")
+            c.execute("COMMIT")
+        except sqlite3.IntegrityError:
+            return None                      # medzitím zapísal iný proces – nič nemeníme
+        finally:
+            c.close()
+        self._overrides[(scope, scope_key)] = row
+        self._write_mirror()
+        self._own_commit()
+        return oid
+
+    def revoke_override(self, scope: str, scope_key: str, author: str = "reviewer") -> bool:
+        """Zrušenie verdiktu: riadok ostáva v histórii, doplní sa revoked_at."""
+        self._require_writable_panel()
+        if self.health["stateless"]:
+            if not self._overrides:
+                self._load_mirror()
+            if (scope, scope_key) not in self._overrides:
+                return False
+            del self._overrides[(scope, scope_key)]
+            self._write_mirror()
+            return True
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            cur = c.execute("UPDATE override SET revoked_at = ? WHERE scope = ? AND scope_key = ? "
+                            "AND revoked_at IS NULL", (time.time(), scope, scope_key))
+            if not cur.rowcount:
+                c.execute("COMMIT")
+                return False
+            self._audit(c, f"override:{scope_key}", "revoke", author)
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        self._overrides.pop((scope, scope_key), None)
+        self._write_mirror()
+        self._own_commit()
+        return True
+
+    def open_review(self, pair_key: str, reasons: list[str] | None = None,
+                    evidence: dict | None = None, opp: dict | None = None,
+                    resolver: str = "resolver") -> int:
+        """Otvorí revíziu páru; už otvorený pár frontu nezaplaví (partial unique)."""
+        self._require_writable()
+        if self.health["stateless"]:
+            return 0
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            cur = c.execute("INSERT OR IGNORE INTO review_item(pair_key, reasons, evidence_json, "
+                            "opp_json, opened_at, resolver) VALUES(?, ?, ?, ?, ?, ?)",
+                            (pair_key, "|".join(reasons or []),
+                             json.dumps(evidence or {}, ensure_ascii=False),
+                             json.dumps(opp or {}, ensure_ascii=False),
+                             time.time(), resolver))
+            changed = bool(cur.rowcount)
+            rid = cur.lastrowid or 0
+            if changed:
+                self._audit(c, f"review:{pair_key}", "open", "|".join(reasons or []))
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        if changed:
+            self._own_commit()
+        return rid if changed else 0
+
+    def resolve_review(self, review_id: int, status: str, resolver: str = "reviewer") -> bool:
+        """Zatvorenie revízie (confirmed/rejected/expired/superseded)."""
+        if status not in ("confirmed", "rejected", "expired", "superseded"):
+            raise ValueError(f"neplatný status revízie: {status}")
+        self._require_writable()
+        if self.health["stateless"]:
+            return False
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            cur = c.execute("UPDATE review_item SET status = ?, resolved_at = ?, resolver = ? "
+                            "WHERE id = ? AND status = 'open'", (status, time.time(), resolver, review_id))
+            if not cur.rowcount:
+                c.execute("COMMIT")
+                return False
+            self._audit(c, f"review:{review_id}", status, resolver)
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        self._own_commit()
+        return True
+
+    def expire_reviews(self, max_age_days: float = 30.0) -> int:
+        """Otvorené revízie staršie než X dní sa uzavrú ako expired."""
+        self._require_writable()
+        if self.health["stateless"]:
+            return 0
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            cur = c.execute("UPDATE review_item SET status = 'expired', resolved_at = ? "
+                            "WHERE status = 'open' AND opened_at < ?",
+                            (time.time(), time.time() - max_age_days * 86400))
+            n = cur.rowcount
+            if n:
+                self._audit(c, "review", "expire", f"{n} revízií po {max_age_days} dňoch")
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        return n
+
+    # ---------- retencia ----------
+
+    def retention(self, now: float | None = None) -> dict:
+        """Plán 8.5 bod 4: linky/páry 14 dní po štarte, revízie/audit 180 dní.
+        Entity a aliasy sa nemažú."""
+        now = time.time() if now is None else now
+        self.health["last_retention_ts"] = now
+        if self.health["stateless"]:
+            return {}
+        link_max = now - self._link_days * 86400
+        arch_max = now - self._archive_days * 86400
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            links = c.execute("DELETE FROM fixture_link WHERE start_ts IS NOT NULL AND start_ts < ?",
+                              (link_max,)).rowcount
+            pairs = c.execute("DELETE FROM pair_decision WHERE start_ts IS NOT NULL AND start_ts < ?",
+                              (link_max,)).rowcount
+            reviews = c.execute("DELETE FROM review_item WHERE COALESCE(resolved_at, opened_at) < ?",
+                                (arch_max,)).rowcount
+            audits = c.execute("DELETE FROM audit WHERE at < ?", (arch_max,)).rowcount
+            self._audit(c, "store", "retention",
+                        f"links={links} pairs={pairs} reviews={reviews} audits={audits}")
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        for key, row in list(self._links.items()):        # pamäť drží rovnaký stav ako disk
+            ts = row.get("start_ts")
+            if ts is not None and ts < link_max:
+                del self._links[key]
+        for key, row in list(self._pairs.items()):
+            ts = row.get("start_ts")
+            if ts is not None and ts < link_max:
+                del self._pairs[key]
+        self._own_commit()
+        return {"links": links, "pairs": pairs, "reviews": reviews, "audits": audits}
+
+    # ---------- kanonické ID (plán 8.5 / WP1.7) ----------
+
+    def split_canonical(self, canonical_id: str, winners: list[tuple], losers: list[tuple]) -> str:
+        """Rozdelenie skupiny: väčšia časť si ponechá ID, menšia dostane nové;
+        zmena sa audituje. winners/losers: (stávkovka, zápas, fáza)."""
+        new_id = canonical_event_id([f"{b}:{f}" for b, f, _ in losers])
+        if not self.health["stateless"] and not self._newer_schema:
+            c = self._short_conn()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                for b, f, phase in winners:
+                    c.execute("UPDATE fixture_link SET canonical_event_id = ? "
+                              "WHERE bookmaker = ? AND fixture_id = ? AND phase = ?",
+                              (canonical_id, b, f, phase))
+                for b, f, phase in losers:
+                    c.execute("UPDATE fixture_link SET canonical_event_id = ? "
+                              "WHERE bookmaker = ? AND fixture_id = ? AND phase = ?",
+                              (new_id, b, f, phase))
+                self._audit(c, f"canonical:{canonical_id}", "split",
+                            f"ostáva {len(winners)}, nové {new_id} pre {len(losers)}")
+                c.execute("COMMIT")
+            finally:
+                c.close()
+            self._own_commit()
+        for b, f, phase in winners + losers:
+            row = self._links.get((b, f, phase))
+            if row:
+                row["canonical_event_id"] = canonical_id if (b, f, phase) in winners else new_id
+        return new_id
+
+    # ---------- cudzie zápisy (panel / Telegram z iného procesu) ----------
+
+    def changed_externally(self) -> bool:
+        """Zistí zápis iného procesu: PRAGMA data_version (v stateless režime
+        mtime zrkadla). Vlastné commity sa odpočítajú; pri cudzej zmene sa
+        override prečítajú znova do pamäti."""
+        if self.health["stateless"] or not self._conn:
+            m = os.path.getmtime(self._mirror) if os.path.exists(self._mirror) else None
+            if m == self._mirror_mtime:
+                return False
+            self._mirror_mtime = m
+            self._overrides.clear()
+            self._load_mirror()
+            return True
+        own = self._dv_own
+        self._dv_own = 0
+        dv = self._conn.execute("PRAGMA data_version").fetchone()[0]
+        if self._dv is None:
+            self._dv = dv
+            return False
+        external = dv - self._dv > own
+        self._dv = dv
+        if external:
+            self._overrides = self._db_overrides()
+            self.load_aliases()      # cudzí zásah môže zrušiť/pridať alias (WP2.B3)
+        return external
+
+    # ---------- stav a ukončenie ----------
+
+    def status(self) -> dict:
+        """Zdravie registra pre diagnostics (state.json / panel)."""
+        out = dict(self.health)
+        out.update({"file": str(self._file), "links": len(self._links), "pairs": len(self._pairs),
+                    "aliases": len(self._aliases), "corrob_pairs": len(self._corrob),
+                    "rule_version": self.rule_version})
+        return out
+
+    def close(self) -> None:
+        if self._writer is not None:
+            self._q.put(None)
+            self._writer.join(timeout=5)
+            self._writer = None
+        for c in (self._writer_conn, self._conn):
+            if c is not None:
+                try:
+                    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
+        self._writer_conn = None
+        self._close_main()
+
+    # ---------- revízie: čítanie (panel) ----------
+
+    def open_reviews(self) -> list[dict]:
+        """Otvorené revízie (panel): id, pár, dôvody, dôkazy, snapshot príležitosti."""
+        if self.health["stateless"] or not self._conn:
+            return []
+        try:
+            rows = self._conn.execute(
+                "SELECT i.id, i.pair_key, i.reasons, i.evidence_json, i.opp_json, i.opened_at, "
+                "i.resolver FROM review_item i WHERE i.status='open' ORDER BY i.opened_at").fetchall()
+        except sqlite3.Error:
+            return []
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["evidence"] = json.loads(d.pop("evidence_json") or "{}")
+            except json.JSONDecodeError:
+                d["evidence"] = {}
+            try:
+                d["opp"] = json.loads(d.pop("opp_json") or "{}")
+            except json.JSONDecodeError:
+                d["opp"] = {}
+            out.append(d)
+        return out
+
+    def review_history(self, limit: int = 100) -> list[dict]:
+        """Vyriešené revízie + kdo ich vyriešil (panel: história s možnosťou zrušiť verdikt)."""
+        if self.health["stateless"] or not self._conn:
+            return []
+        try:
+            rows = self._conn.execute(
+                "SELECT i.id, i.pair_key, i.reasons, i.status, i.opened_at, i.resolved_at, i.resolver, "
+                "o.id AS override_id, o.verdict AS override_verdict, o.author AS override_author, "
+                "o.revoked_at AS override_revoked_at "
+                "FROM review_item i LEFT JOIN override o ON o.scope='pair' AND o.scope_key=i.pair_key "
+                "AND o.created_at=(SELECT MAX(o2.created_at) FROM override o2 WHERE o2.scope='pair' "
+                "AND o2.scope_key=i.pair_key) "
+                "WHERE i.status!='open' ORDER BY COALESCE(i.resolved_at, i.opened_at) DESC LIMIT ?",
+                (max(1, int(limit)),)).fetchall()
+        except sqlite3.Error:
+            return []
+        return [dict(r) for r in rows]
+
+    def review_by_id(self, rid: int) -> dict | None:
+        """Jedna revízia podľa id (Telegram callback: pár, status)."""
+        if self.health["stateless"] or not self._conn:
+            return None
+        try:
+            r = self._conn.execute("SELECT id, pair_key, status, reasons, opened_at, resolved_at, "
+                                    "resolver FROM review_item WHERE id = ?", (rid,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return dict(r) if r else None
+
+    def expire_stale_reviews(self, events=None, live: bool = False) -> int:
+        """Plán 8.8: otvorená revízia sa uzavrie (expired), keď jej zápas začal (prematch)
+        alebo už v LIVE feede nie je (skončil). Expired riadky ostanú audítované.
+        `events` = zápasy aktuálneho skenu (ak člen v ňom chýba, zápas už bežal/skončil)."""
+        if self.health["stateless"] or not self._conn:
+            return 0
+        now = time.time()
+        current = {e.id for e in (events or [])}
+        expired = 0
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute("SELECT i.id, i.pair_key, i.evidence_json FROM review_item i "
+                             "WHERE i.status='open'").fetchall()
+            for r in rows:
+                members = r["pair_key"].split("|")
+                try:
+                    evid = json.loads(r["evidence_json"] or "{}")
+                except json.JSONDecodeError:
+                    evid = {}
+                starts = [s.get("start") for s in (evid.get("sources") or {}).values()
+                          if isinstance(s, dict) and s.get("start")]
+                start = _parse_iso(starts[0]) if starts else None
+                gone = [m for m in members if m not in current]
+                # prematch: začiatok prešiel -> expired; LIVE: člen z feedu zmizol (skončil)
+                if (not live and start is not None and start <= now) or (live and gone):
+                    c.execute("UPDATE review_item SET status='expired', resolved_at=? "
+                              "WHERE id=? AND status='open'", (now, r["id"]))
+                    self._audit(c, f"review:{r['id']}", "expire",
+                                "zápas začal" if not live else "zápas skončil (člen zmizol)")
+                    expired += 1
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        if expired:
+            self._own_commit()
+        return expired
+
+
+    def review_by_pair(self, pair_key: str) -> dict | None:
+        """Otvorená revízia páru (tlačidlá neistého tipu hľadajú ju podľa páru)."""
+        if self.health["stateless"] or not self._conn:
+            return None
+        try:
+            r = self._conn.execute("SELECT id, pair_key, status FROM review_item "
+                                   "WHERE pair_key = ? AND status='open'", (pair_key,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return dict(r) if r else None
+
+
+def _parse_iso(s) -> float | None:
+    """ISO čas z dôkazov revízie -> unix (start sa zapisuje ako isoformat())."""
+    if not s:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(s)).timestamp()
+    except (ValueError, TypeError):
+        return None

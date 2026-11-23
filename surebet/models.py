@@ -1,9 +1,13 @@
 """Dátové modely: zápas, trh, kurz."""
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from .identity import SquadClass
 
 @dataclass
 class Quote:
@@ -40,10 +44,12 @@ class Event:
     score: str | None = None      # "1-0" (futbal, esporty) – kontrola, že obe stávkovky majú rovnaký stav
     clock: str | None = None      # napr. "67'" alebo "3. mapa"
     competition_id: str | None = None   # ID súťaže u stávkovky (ak ho zdroj dáva)
-    refs: dict[str, str] = field(default_factory=dict)  # ID zápasu u tretích strán, menný priestor -> ID (napr. sportradar)
     start_real: bool = False      # začiatok je skutočný čas výkopu, nie odhad ani čas stiahnutia (LIVE okno)
+    squad: "SquadClass | None" = None      # trieda účastníka podľa adaptéra (WP2.0); None = adaptér nevie
+    refs: dict[str, str] = field(default_factory=dict)  # ID zápasu u tretích strán, menný priestor -> ID (napr. sportradar)
     members: list[str] = field(default_factory=list)   # ID zdrojových zápasov zlúčených do tohto (vypĺňa párovanie)
     canonical_id: str | None = None   # stabilné ID potvrdenej skupiny (nezávisí od poradia zdrojov)
+    orient: dict[str, str] = field(default_factory=dict)   # ID člena -> 'same'/'swapped' (párovanie, WP1.1/K8)
 
     def add_quote(self, market: str, outcome: str, quote: Quote) -> None:
         self.markets.setdefault(market, {}).setdefault(outcome, []).append(quote)
@@ -75,9 +81,13 @@ class Surebet:
 
     @property
     def key(self) -> str:
-        """Identifikátor na deduplikáciu (aby bot neposielal to isté stále dookola)."""
+        """Identifikátor na deduplikáciu (aby bot neposielal to isté stále dookola).
+        Triedy majú oddelený menný priestor: prov kľúč nikdy nie je potvrdený kľúč (plán 8.6)."""
         parts = "|".join(f"{l.outcome}@{l.bookmaker}" for l in self.legs)
-        return f"{self.event.id}|{self.market}|{parts}"
+        if self.klass == PROVISIONAL:
+            members = getattr(self, "prov_members", None) or self.event.members or [self.event.id]
+            return f"prov:{'+'.join(sorted(members))}|{self.market}|{parts}"
+        return f"{self.event.canonical_id or self.event.id}|{self.market}|{parts}"
 
 
 CONFIRMED, PROVISIONAL, INVALID = "confirmed", "provisional", "invalid"
@@ -99,3 +109,9 @@ class Resolution:
     confirmed: list[Event]
     provisional: list[ProvisionalGroup] = field(default_factory=list)
     decisions: list[dict] = field(default_factory=list)
+
+
+def canonical_event_id(members: list[str]) -> str:
+    """Stabilné ID potvrdenej skupiny: \"ev:\" + 16 znakov sha1 zoradených ID členov (WP1.7).
+    Nezávisí od poradia zdrojov ani od toho, ktorá stávkovka skupinu založila."""
+    return "ev:" + hashlib.sha1("|".join(sorted(members)).encode()).hexdigest()[:16]

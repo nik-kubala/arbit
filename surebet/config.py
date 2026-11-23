@@ -260,6 +260,31 @@ CRYPTO_INTERVAL_SEC = int(os.getenv("CRYPTO_INTERVAL_SEC", "60"))  # starší ku
 TAP_BOOKS = [b.lower() for b in _list("TAP_BOOKS")] or [b.lower() for b in _list("CRYPTO_BOOKS")]
 TAP_EVERY_SEC = float(os.getenv("TAP_EVERY_SEC", "300"))
 TAP_KEEP_HOURS = float(os.getenv("TAP_KEEP_HOURS", "24"))
+# ZÁZNAM IDENTÍT (WP0.7, plán 11.3): dáta UŽ stiahnuté v skene sa zapisujú do identity_records/
+# (gzip JSONL, súbor na hodinu) na validáciu párovania – bez jediného requestu navyše.
+# Vypnuté predvolene (zapína majiteľ). Prematch najviac každých X s, LIVE najviac každých Y s;
+# pri dosiahnutí MAX_MB (súčet adresára) sa záznam zastaví (dôvod v surebet.identity_recorder.status()).
+IDENTITY_RECORDER = os.getenv("IDENTITY_RECORDER", "0") == "1"
+IDENTITY_RECORDER_DIR = os.getenv("IDENTITY_RECORDER_DIR", "identity_records")
+IDENTITY_RECORDER_PREMATCH_SEC = float(os.getenv("IDENTITY_RECORDER_PREMATCH_SEC", "300"))
+IDENTITY_RECORDER_LIVE_SEC = float(os.getenv("IDENTITY_RECORDER_LIVE_SEC", "60"))
+IDENTITY_RECORDER_KEEP_DAYS = float(os.getenv("IDENTITY_RECORDER_KEEP_DAYS", "7"))
+IDENTITY_RECORDER_MAX_MB = float(os.getenv("IDENTITY_RECORDER_MAX_MB", "1024"))
+
+# TRVALÝ REGISTER PÁROVANIA (WP2.B1, plán 8.5 / D3): jedno SQLite v pracovnom adresári.
+# 1 = resolver číta cachované rozhodnutia (vrstva 2); 0 = bez registra (stateless).
+MATCH_STORE = os.getenv("MATCH_STORE", "0") == "1"
+MATCH_STORE_FILE = os.getenv("MATCH_STORE_FILE", "match_registry.sqlite3")
+MATCH_STORE_BUSY_MS = int(os.getenv("MATCH_STORE_BUSY_MS", "2000"))   # čakanie na zápis (WAL)
+MATCH_STORE_LINK_DAYS = float(os.getenv("MATCH_STORE_LINK_DAYS", "14"))    # linky/páry po štarte
+MATCH_STORE_ARCHIVE_DAYS = float(os.getenv("MATCH_STORE_ARCHIVE_DAYS", "180"))  # revízie/audit
+MATCH_RULE_VERSION = os.getenv("MATCH_RULE_VERSION", "1")              # zmena = re-evaluácia rozhodnutí
+# VYHODNOTENIE STÁVOK (D5 fáza 3 / WP3.5): rozsahy „šport:rodina“ (napr. tennis:h2h), v ktorých sa kompatibilita
+# pravidiel vynucuje (unverified -> PROVISIONAL, incompatible -> INVALID; rozhoduje settlement.py).
+# Rozsah bez schválenia vlastníka (APPROVALS v surebet/settlement_profiles.py) sa odmietne s varovaním do logu.
+# Prázdne = nič sa nevynucuje (predvolené; „zbierať všetko, triediť málo“). Zmena vyžaduje reštart procesu
+# (číta sa pri štarte ako ostatné nastavenia; panel uvádza „zmena vyžaduje reštart“).
+SETTLEMENT_ENFORCED = _list("SETTLEMENT_ENFORCED", "")
 # 1 = 🪙 tipy posielať do Telegramu; 0 = len zber do crypto_backtest.jsonl (backtest, 9. 11. 2026 predvolené)
 CRYPTO_SEND = os.getenv("CRYPTO_SEND", "0") == "1"
 # Telegram kalkulačka vkladov: tlačidlo „🧮 Môj vklad“ pod tipmi + príkaz /vklad <suma> (bot číta getUpdates). 0 = vypnuté
@@ -312,6 +337,13 @@ PULSESCORE_FAR_INTERVAL_SEC = max(30, float(os.getenv("PULSESCORE_FAR_INTERVAL_S
 HYBRID_ENABLED = os.getenv("HYBRID_ENABLED", "0") == "1"
 # 11. 11. 2026: párovanie zápasov v2 (ženy „ž.“, HC/AD/štáty, krátke názvy, posunutý čas) – 0 = pôvodné, kým sa neoverí
 MATCH_V2 = os.getenv("MATCH_V2", "0") == "1"
+
+# WP2.C: vrstva 3 (dôkazový model E4..E0 + priradenie) rozhoduje aktívne (1) alebo beží len
+# v tieni a aktívne zostáva fáza 1 (0). Default 0, kým brána 11.6.2 (confirmed recall) neprejde.
+MATCH_TIER3 = os.getenv("MATCH_TIER3", "0") == "1"
+# WP2.0 tieň vrstvy 3 v každom cykle (1) – stojí CPU na skenovacom vlákne; rozdiel inak počíta
+# `python -m surebet.match_eval shadow` offline. Default 0.
+MATCH_TIER3_SHADOW = os.getenv("MATCH_TIER3_SHADOW", "0") == "1"
 # Hybrid "v tieni" (10. 11.): bežný sken ostáva nezmenený (Fortuna/DOXXbet z Chrome), vedľa neho sa z rovnakých dát
 # spočíta aj hybrid (PulseScore + Chrome) a porovná sa, čo by našiel navyše/menej. Nič sa neposiela.
 HYBRID_SHADOW = os.getenv("HYBRID_SHADOW", "0") == "1"
@@ -339,6 +371,7 @@ VERIFY_BOOKS_MAX = int(os.getenv("VERIFY_BOOKS_MAX", "4"))            # max. zá
 MAX_PROFIT = float("inf")
 WARN_ABOVE = float(os.getenv("WARN_ABOVE", "10.0"))   # nad tým poslať s varovaním
 INTERVAL_SEC = int(os.getenv("INTERVAL_SEC", "60"))  # sken Fortuny + prepočet
+DIAG_INTERVAL_SEC = max(0, float(os.getenv("DIAG_INTERVAL_SEC", "300")))  # diagnostiky (state.json) na pozadí (WP4.2), 0 = vypnuté
 RESEND_DELTA = float(os.getenv("RESEND_DELTA", "0.5"))
 RESEND_BIG = float(os.getenv("RESEND_BIG", "2.0"))   # zlepšenie o 2 p.b.+ = nová správa, menšie = úprava pôvodnej
 EDIT_WINDOW_SEC = int(os.getenv("EDIT_WINDOW_SEC", "300"))   # správu upravovať len do X s od odoslania, potom nová (pípne)
@@ -359,6 +392,7 @@ LIVE_MAX_AGE_SEC = int(os.getenv("LIVE_MAX_AGE_SEC", "30"))   # starší kurz = 
 LIVE_TIPSPORT_MAX_AGE_SEC = int(os.getenv("LIVE_TIPSPORT_MAX_AGE_SEC", "15"))   # Tipsport live mešká 10–25 s
 LIVE_GOAL_COOLDOWN_SEC = int(os.getenv("LIVE_GOAL_COOLDOWN_SEC", "30"))         # po zmene skóre pauza
 LIVE_CONFIRM_SEC = float(os.getenv("LIVE_CONFIRM_SEC", "10"))                    # surebet musí vydržať
+PROV_QUEUE_MAX = int(os.getenv("PROV_QUEUE_MAX", "100"))   # #7: fronta doručenia neistých tipov (ohraničená)
 LIVE_RESEARCH = os.getenv("LIVE_RESEARCH", "1") == "1"    # zbierať live dáta na vyhodnotenie (live_research.jsonl)
 # Polymarket (len čítanie kurzov, bez účtu) – zapni pridaním "polymarket" do PROVIDERS
 POLYMARKET_DAYS = int(os.getenv("POLYMARKET_DAYS", "7"))              # zápasy na X dní dopredu

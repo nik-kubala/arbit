@@ -42,6 +42,8 @@ def _rows(since: float) -> list[dict]:
                     continue
                 if r.get("silent") or (r.get("sent_at") or 0) < since:
                     continue
+                if r.get("klass") not in (None, "confirmed"):
+                    continue     # denný prehľad ukazuje len odoslané potvrdené tipy (D2)
                 out.append(r)
     except OSError:
         pass

@@ -18,7 +18,8 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from .arbitrage import CROSS_DC, book_family, book_ok, required_outcomes, valid_price
+from .arbitrage import book_family, book_ok, required_outcomes, valid_price
+from .markets import parse
 
 FILE = Path("crypto_backtest.jsonl")
 MAX_OPEN_SEC = 6 * 3600     # dlhšie otvorený surebet uzavrieť (zamrznuté dáta) – report ho aj tak ukáže
@@ -71,9 +72,10 @@ def find_all(events, names, min_profit, max_profit=float("inf"), max_age_sec=Non
             best[market] = per
             out.extend(_combos(ev, market, needed, per, min_profit, max_profit))
         if ev.sport == "soccer" and "h2h" in ev.markets and "dc" in ev.markets:
+            # kríž 1X2 + opačná dvojitá šanca (tabuľka CROSS_DC z arbitrage.py, K7 – jediný spotrebič je tu)
             dc = {o: _best_per_book(q, names, max_age_sec, now) for o, q in ev.markets["dc"].items()}
             h2h = best.get("h2h") or {o: _best_per_book(q, names, max_age_sec, now) for o, q in ev.markets["h2h"].items()}
-            for single, double, _label in CROSS_DC:
+            for single, double in (("home", "X2"), ("away", "1X"), ("draw", "12")):
                 per = {single: h2h.get(single) or {}, double: dc.get(double) or {}}
                 out.extend(_combos(ev, f"cross_{single}", (single, double), per, min_profit, max_profit))
     return out
@@ -128,11 +130,22 @@ def load(path: Path = FILE) -> list[dict]:
     return rows
 
 
+_FAM = {("totals", "half1"): "1h_totals", ("totals", "regtime"): "rt", ("totals", "sets"): "sets",
+         ("ah", "match"): "ah", ("ah", "regtime"): "rt", ("ah", "sets"): "sets",
+         ("h2h", "match"): "h2h", ("h2h", "regtime"): "h2h_regtime", ("h2h", "set1"): "set1_h2h"}
+
+
 def _fam(market: str) -> str:
-    for pre in ("cross_", "totals_", "1h_totals_", "ah_", "rt_", "sets_"):
-        if market.startswith(pre):
-            return pre.rstrip("_")
-    return market
+    """Rodina trhu pre report (približná skupina, ne identita): cross_home -> cross,
+    rt_totals_5.5 -> rt, sets_ah_-1.5 -> sets – čo najbližšie k pôvodnému zoskupeniu."""
+    mk = parse(market)
+    if mk.way == 0:
+        return market
+    if mk.family.startswith("cross"):
+        return "cross"
+    if mk.family == "dnb" or mk.family.startswith("dnb_"):
+        return "dnb"
+    return _FAM.get((mk.family, mk.period), mk.family)
 
 
 def summary(rows: list[dict], min_duration: float = 0) -> dict:

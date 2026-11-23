@@ -102,6 +102,7 @@ Zdieľané (`surebet/ingestion/`):
 | `ufo:sprt:02` / `03` / `04` | esports |
 
 - **Čas, účastníci, stav.** `start` = `start_ms/1000`, `home`/`away` z účastníkov v poradí stávkovky, `competition` = názov turnaja alebo `tournament_seo`, `url` = odkaz zápasu; `extra` nesie `category_id`, `kind`, `status`, `has_markets`, `sportradar_ids`. Natívny stav ≠ `ACTIVE`, `hasMarkets=false` alebo LIVE zápas/trh v PREMATCH kanáli → kontraktný `status=SUSPENDED` a `extra.closed_reason` (`status_<x>` / `has_markets_false` / `kind_live`), takže most zápas odmietne ako `fixture_suspended` (`mapping._closed_reason`, `mapping.fixture`).
+- **Kotva párovania (WP2.A).** `Fixture.refs` = `{"fortuna_sportradar": <prvé ID>}` zo `sportradar_ids` (dôkaz: `tests.py::recorded()`, 72/80 zápasov nesie práve jedno ID). Vlastný menný priestor: zhoda čísel s Tipos/Synottip `sportradar` je neoverená (plán 13.3/2; v záznamoch žiadny prekryv) – kotva teda nikdy nespojí Fortunu s Tipos/Synottip, len ak budúci záznam preukáže rovnaký priestor.
 - **Vek kurzu.** `Fixture.confirmed_at`/`max_age` (+ voliteľné na trhu) → `Quote.expires`; arbitráž expirovaný kurz nepoužije ani v cache (`docs/ingestion-architecture.md` §5).
 
 **Klasifikované trhy.** Typ trhu dostane `Semantics` len pri presnej zhode pravidla, sady výsledkov a kontrolných polí (`specifiers is None`, `variant in (None, "STANDARD")`, zhoda `synthetic_group_key`); inak ostane bez významu s dôvodom (`classify`, `mapping.py:110-124`).

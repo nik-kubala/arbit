@@ -1,0 +1,152 @@
+"""Trieda účastníka podľa zápisu (WP1.2 / plán 6.0): druh účastníka (tím / osoba / dvojica)
+a súťažná trieda (pohlavie, veková skupina, rezerva) parsovaná vzormi z mena AJ zo súťaže.
+
+Súťažná trieda je bezpečnostná brzda: „Slavia Praha U-21“ nesmie byť nikdy potvrdená ako
+„Slavia Praha“. Tri nezávislé dimenzie, každá hodnota alebo UNKNOWN:
+
+  gender   women / unknown
+  age      u15…u23 / unknown
+  reserve  b / reserves / youth / unknown
+
+Zápisy z plánu: U-21/U21/Under 21/Sub-21/do 21, Jong, II/B/2, ženské slovníky
+(W, Women, Ženy, Feminino, Femenino, Ladies, WFC, LFC, DFF), rezervy (Reserves,
+Amateure, Castilla). Súťaž dopĺňa len dimenzie, ktoré meno nevie (88 zo 1 567
+tímových zápasov v záznamoch má značku žien LEN v názve súťaže, plán M3).
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+
+UNKNOWN = "unknown"
+
+# vekové skupiny: U-21 / U21 / U 21 / Under 21 / Sub-21 / do 21 / (U21) / Belgicko 19
+_AGE = re.compile(r"(?:^|\s)(?:u[\s-]*|under[\s-]*|sub[\s-]*|do[\s-]*)(1[5-9]|2[0-3])(?=$|[\s.)])", re.I)
+
+_GENDER_WORDS = {"women", "woman", "zeny", "fem", "feminino", "femenino", "feminin",
+                 "ladies", "wfc", "lfc", "dff", "frauen", "fraun", "damen", "damy", "dames", "female", "zednaci"}
+# „w“ a „z“ len ako samostatné slovo na konci alebo v zátvorke: „Real Madrid W“, „(W)“;
+# iniciály „K.W.“ a mená „Zenit“/„Zacatecoluca“ ženy nie sú
+_B_WORDS = {"b", "c", "ii", "iii", "2", "jong", "amateure", "amateur", "amateurs", "castilla", "rezervy2"}
+_RESERVE_WORDS = {"res", "reserves", "reserve", "rezerva", "rezervy", "rez"}
+_YOUTH_WORDS = {"youth", "juniors", "dorost", "juniorka", "mladez", "mladsi", "jr",
+                "junior", "academy", "acad"}   # „NaVi Junior“ / „EBL Academy“ = akadémia (R3, WP1.2);
+# „Acad.“ = skrátená „Academy“ – ROVNAKÁ trieda (inak by „Sport Academy“ vs „Acad.“
+# vyzeralo ako youth vs senior; kurátorský alias test 12. 11.)
+
+
+@dataclass(frozen=True)
+class SquadClass:
+    """Súťažná trieda tímu: každý rozmer hodnota alebo UNKNOWN."""
+    gender: str = UNKNOWN
+    age: str = UNKNOWN
+    reserve: str = UNKNOWN
+
+    def known(self) -> bool:
+        return self != SquadClass()
+
+    def conflict(self, other: "SquadClass") -> bool:
+        """Známy nesúlad ľubovoľnej dimenzie = veto (DISTINCT, WP1.2)."""
+        return any(getattr(self, f) != UNKNOWN and getattr(other, f) != UNKNOWN
+                   and getattr(self, f) != getattr(other, f) for f in ("gender", "age", "reserve"))
+
+    def fill(self, other: "SquadClass") -> "SquadClass":
+        """Známe dimenzie druhej strany, tam kde táto nevie nič (súťaž dopĺňa meno)."""
+        return SquadClass(*(a if a != UNKNOWN else b for a, b in zip(
+            (self.gender, self.age, self.reserve), (other.gender, other.age, other.reserve))))
+
+    def __str__(self):
+        return "/".join(getattr(self, f) for f in ("gender", "age", "reserve"))
+
+    __repr__ = __str__
+
+
+def _words(text: str) -> list[str]:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).split()
+
+
+@lru_cache(maxsize=100_000)
+def squad_class_from_text(text: str) -> SquadClass:
+    """Trieda z mena alebo názvu súťaže. „Slavia U-21“ -> age=u21; „Juventus ž.“ -> gender=women."""
+    if not text:
+        return SquadClass()
+    gender = age = reserve = UNKNOWN
+    m = _AGE.search(" " + text + " ") or _AGE.search(text)
+    if m:
+        age, reserve = f"u{m.group(1)}", "youth"
+    words = set(_words(text))
+    # „Chemik Police Ž“ má diakritiku; slová sú bez nej (z bez ž), preto aj prípona ž.:
+    if words & _GENDER_WORDS or re.search(r"(?:^|\s)(?:[wzž]|ž)\.?(?:$|\s)|(?:\(\s*[wzž]\s*\))", text.lower()):
+        gender = "women"
+    elif words & _B_WORDS and age == UNKNOWN and not words & _RESERVE_WORDS \
+            and (_words(text)[-1] in _B_WORDS or "jong" in words):
+        reserve = "b"     # „Slavia B“, „Kolos 2“, „Jong Ajax“; „B 93“ ostáva tím bez značky
+    elif words & _RESERVE_WORDS:
+        reserve = "reserves"
+    elif not m and words & _YOUTH_WORDS:
+        reserve = "youth"
+    return SquadClass(gender, age, reserve)
+
+
+_PAIR_MARK = "/"
+
+
+@lru_cache(maxsize=100_000)
+def participant_kind(home: str, away: str, sport: str) -> str:
+    """team / pair / person (druh účastníka podľa zápisu a športu); čistá funkcia -> cache."""
+    if _PAIR_MARK in home or _PAIR_MARK in away:
+        return "pair"
+    if sport in ("tennis", "tabletennis", "badminton") and _looks_person(home) and _looks_person(away):
+        return "person"
+    return "team"
+
+
+def _looks_person(name: str) -> bool:
+    """„Zverev A.“ / „Pliskova Ka.“ / „S.W.Hsieh“: 1–3 slová, iniciála alebo bodka na konci."""
+    words = _words(name)
+    if not 1 <= len(words) <= 3:
+        return False
+    return any(w.endswith(".") or len(w) == 1 for w in words) or len(words[-1]) <= 2
+
+
+def split_doubles(name: str) -> list[str]:
+    """„Krawietz K./Puetz T.“ -> dvaja ľudia; prázdne časti vypadnú (WP1.3)."""
+    return [p.strip() for p in name.split(_PAIR_MARK) if p.strip()]
+
+
+_DIVISION_WORDS = {"deux", "trois", "quatre", "primera", "segunda", "tercera", "divizia"}
+
+@lru_cache(maxsize=100_000)
+def strip_division(text: str) -> str:
+    """Nález 11: divízie súťaže („France Ligue 2“ vs „Ligue Deux“, „Druhá liga“) sa
+    parsujú OSOBITE od triedy tímu – z názvu súťaže sa pred triedou odstránia, aby
+    „2“/„Deux“ nikdy neurobilo rezervu B (Ligue 2 nie je B-tím)."""
+    if not text:
+        return ""
+    words = re.split(r"(\s+)", text)
+    out = []
+    for w in words:
+        plain = re.sub(r"[^a-z0-9]", "", w.lower())
+        if plain and (plain in _DIVISION_WORDS or (plain.isdigit() and len(plain) <= 2)):
+            continue
+        out.append(w)
+    return "".join(out).strip()
+
+
+def participant_class(home: str, away: str, sport: str, league: str = "") -> tuple[str, SquadClass, SquadClass]:
+    """(druh, trieda domácich, trieda hostí); súťaž dopĺňa len to, čo meno nevie.
+    Divízie súťaže („Ligue 2“) sa pred triedou odstránia (nález 11)."""
+    kind = participant_kind(home, away, sport)
+    comp = squad_class_from_text(strip_division(league))
+    return (kind, squad_class_from_text(home).fill(comp), squad_class_from_text(away).fill(comp))
+
+
+def compat(left: SquadClass, right: SquadClass) -> str:
+    """match/ambiguous/distinct pre jednu dimenzionálnu dvojicu tried (WP1.2):
+    konflikt = distinct, jednoznacne známe a rovnaké = match, neznáme = ambiguous."""
+    if left.conflict(right):
+        return "distinct"
+    if left == right or (left.known() and right.known()):
+        return "match"
+    return "ambiguous"

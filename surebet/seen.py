@@ -33,6 +33,8 @@ class Observer:
             k, p = sb.get("key"), sb.get("profit")
             if not k or p is None or sb.get("live"):
                 continue
+            if sb.get("klass") not in (None, "confirmed"):
+                continue           # neisté príležitosti (D2) idú do vlastného súboru, nie medzi nájdené surebety
             cur = self.open.get(k)
             if cur is None:
                 self.open[k] = {"key": k, "home": sb.get("home"), "away": sb.get("away"), "sport": sb.get("sport"),

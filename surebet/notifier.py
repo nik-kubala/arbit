@@ -6,7 +6,9 @@ import time
 import logging
 
 import requests
+from dataclasses import replace
 
+from .markets import format, parse
 from .models import Surebet
 
 log = logging.getLogger(__name__)
@@ -23,50 +25,46 @@ def _book_label(label: str, bookmaker: str) -> str:
 
 
 def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
-    if market.startswith("1h_"):
-        return "1. polčas – " + _label(market[3:], outcome, sport, home, away)
-    if market.startswith("pts_totals_"):   # volejbal: počet bodov v celom zápase
-        return f"Počet bodov v zápase: {'Viac' if outcome == 'over' else 'Menej'} ako {market[11:]}"
-    if market.startswith("set1_"):         # tenis, volejbal: víťaz 1. setu
-        team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+    """Popis výsledku do správy. Štruktúru kľúča (predpony, rodina, čiara) rozoberá jediný
+    kodek markets.parse/format (WP3.2); h2h_regtime je výnimočný kľúč bez rt_ predpony,
+    takže ide chvostom, rovnako ako v pôvodnej reťazcovej verzii."""
+    mk = parse(market)
+    base = format(replace(mk, period="match", unit="", side=""))   # trh bez predpôn obdobia/jednotky/strany
+    team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+    if mk.unit == "pts":                    # volejbal: počet bodov v celom zápase
+        return f"Počet bodov v zápase: {'Viac' if outcome == 'over' else 'Menej'} ako {mk.line or 0}"
+    if mk.period == "set1":                 # tenis, volejbal: víťaz 1. setu
         return f"Víťaz 1. setu: {team}"
-    if market.startswith("rt_"):           # hokej, riadny čas (bez predĺženia)
-        base = market[3:]
-        if base.startswith("ah_"):
-            line = float(base[3:]) if outcome == "home" else -float(base[3:])
-            team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+    if mk.period == "half1":
+        return "1. polčas – " + _label(base, outcome, sport, home, away)
+    if mk.period == "regtime" and mk.family != "h2h":   # hokej, riadny čas (bez predĺženia)
+        if mk.family == "ah":
+            line = (mk.line or 0) if outcome == "home" else -(mk.line or 0)
             return f"Handicap (riadny čas): {team} {line:+.1f}"
-        if base.startswith("totals_"):
-            return f"Počet gólov (riadny čas): {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
+        if mk.family == "totals":
+            return f"Počet gólov (riadny čas): {'Viac' if outcome == 'over' else 'Menej'} ako {mk.line or 0}"
         return _label(base, outcome, sport, home, away) + " (riadny čas)"
-    if market.startswith(("home_", "away_")):    # góly len jedného tímu
-        who = (home if market.startswith("home_") else away) or ("domácich" if market.startswith("home_") else "hostí")
-        base = market.split("_", 1)[1]
-        if base.startswith("totals_"):
-            return f"Počet gólov tímu {who}: {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
-    if market.startswith("sets_"):         # volejbal: sety
-        base = market[5:]
-        if base.startswith("ah_"):
-            line = float(base[3:]) if outcome == "home" else -float(base[3:])
-            team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+    if mk.side:                             # góly len jedného tímu (prežije len totals, inak padá nižšie)
+        who = (home if mk.side == "home" else away) or ("domácich" if mk.side == "home" else "hostí")
+        if mk.family == "totals":
+            return f"Počet gólov tímu {who}: {'Viac' if outcome == 'over' else 'Menej'} ako {mk.line or 0}"
+    if mk.period == "sets":                 # volejbal: sety
+        if mk.family == "ah":
+            line = (mk.line or 0) if outcome == "home" else -(mk.line or 0)
             return f"Handicap setov: {team} {line:+.1f}"
-        if base.startswith("totals_"):
-            return f"Počet setov: {'Viac' if outcome == 'over' else 'Menej'} ako {base[7:]}"
-    if market.startswith("dnb_") and outcome in ("home", "away"):
-        team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+        if mk.family == "totals":
+            return f"Počet setov: {'Viac' if outcome == 'over' else 'Menej'} ako {mk.line or 0}"
+    if mk.family in ("dnb_home", "dnb_away") and outcome in ("home", "away"):
         return f"Stávka bez remízy: {team} (pri remíze sa stávka vráti)"
     if outcome in DC_LABELS:
-        return DC_LABELS[outcome] + (" – riadny čas" if market.startswith("crossot_") else "")
-    if market.startswith("crossot_"):
+        return DC_LABELS[outcome] + (" – riadny čas" if mk.family.startswith("crossot_") else "")
+    if mk.family.startswith("crossot_"):
         return f"{'Team1' if outcome == 'home' else 'Team2'} Win (vrátane predĺženia)"
-    if market.startswith("ah_"):
-        line = float(market[3:])
-        line = line if outcome == "home" else -line
-        team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+    if mk.family == "ah":
+        line = (mk.line or 0) if outcome == "home" else -(mk.line or 0)
         return f"Handicap v zápase: {team} {line:+.1f}"
-    if market.startswith("totals_"):
-        line = market.split("_", 1)[1]
-        label = f"Počet gólov: {'Viac' if outcome == 'over' else 'Menej'} ako {line}"
+    if mk.family == "totals":
+        label = f"Počet gólov: {'Viac' if outcome == 'over' else 'Menej'} ako {mk.line or 0}"
         if sport == "icehockey":
             label += " – do rozhodnutia (vrátane predĺženia)"
         return label
@@ -86,30 +84,67 @@ DC_LABELS = {"1X": "1X (domáci/remíza)", "X2": "X2 (remíza/hostia)", "12": "1
 
 
 def market_label(market: str) -> str:
-    if market.startswith("1h_"):
-        return "1. polčas " + market_label(market[3:])
-    if market.startswith("rt_"):
-        return market_label(market[3:]) + " (riadny čas)"
-    if market.startswith("set1_"):
+    """Krátky názov trhu (panel, história, „ďalšie čiary“). Kľúč rozoberá markets.parse (WP3.2);
+    kombinované trhy (cross_home…) nesú celý kľúč v family – slovníky zostávajú bez zmeny."""
+    mk = parse(market)
+    base = format(replace(mk, period="match", unit="", side=""))   # trh bez predpôn ako kedysi rekurzia
+    if mk.family == "h2h" and mk.period == "regtime":
+        return "1X2 riadny čas"          # kľúč bez rt_ predpony – ako kedysi koniec reťazca
+    if mk.period == "half1":
+        return "1. polčas " + market_label(base)
+    if mk.period == "regtime":
+        return market_label(base) + " (riadny čas)"
+    if mk.period == "set1":
         return "1. set víťaz"
-    if market.startswith("pts_totals_"):
-        return f"Body O/U {market[11:]}"
-    if market.startswith("sets_"):
-        return "Sety " + market_label(market[5:])
-    if market.startswith(("home_", "away_")):
-        return ("Domáci " if market.startswith("home_") else "Hostia ") + market_label(market.split("_", 1)[1])
-    if market.startswith("dnb_"):
+    if mk.unit == "pts":
+        return f"Body O/U {mk.line or 0}"
+    if mk.period == "sets":
+        return "Sety " + market_label(base)
+    if mk.side:
+        return ("Domáci " if mk.side == "home" else "Hostia ") + market_label(base)
+    if mk.family.startswith("dnb_"):
         return {"dnb_home": "Bez remízy 1 vs X2", "dnb_away": "Bez remízy 2 vs 1X"}.get(market, market)
-    if market.startswith("crossot_"):
+    if mk.family.startswith("crossot_"):
         return {"crossot_home": "1 (s predĺž.) vs X2", "crossot_away": "2 (s predĺž.) vs 1X"}[market]
-    if market.startswith("cross_"):
+    if mk.family.startswith("cross_"):
         return {"cross_home": "1 vs X2", "cross_away": "2 vs 1X", "cross_draw": "X vs 12"}[market]
-    if market.startswith("totals_"):
-        return f"O/U {market[7:]}"
-    if market.startswith("ah_"):
-        return f"AH {float(market[3:]):+.1f}"
+    if mk.family == "totals":
+        return f"O/U {mk.line or 0}"
+    if mk.family == "ah":
+        return f"AH {(mk.line or 0):+.1f}"
     return {"h2h": "1X2/víťaz", "h2h_regtime": "1X2 riadny čas", "btts": "Oba tímy dajú gól"}.get(market, market)
 
+
+# Dôvody neistoty / neplatnosti po slovensky (D2, plán 8.3) – do správy operátorovi a do panelu
+REASON_SK = {
+    "ambiguous_event": "možno iný zápas (párovanie si nie isté)",
+    "ambiguous_orientation": "neznáme poradie strán (možno prehodení domáci/hostia)",
+    "override_conflict": "ručné rozhodnutie odporuje dátam",
+    "price_inconsistent": "kurzy medzi stávkovkami nie sú konzistentné",
+    "settlement_unverified": "pravidlá vyhodnotenia stávky neboli overené",
+    "settlement_incompatible": "pravidlá vyhodnotenia stávky sa líšia",
+    "distinct": "istý iný zápas",
+    "same_family": "obe stávkovky sú jedna stávkovka",
+    "stale": "kurz bez známeho veku / starý",
+    "suspended": "kurz pozastavený",
+    "duplicate_key": "trh sa mapuje na jeden kľúč dvakrát",
+}
+
+
+def reason_sk(code: str) -> str:
+    return REASON_SK.get(code, code)
+
+
+def settlement_line(sb: Surebet) -> str:
+    """Riadok o vyhodnotení stávky (D5, stage 1). „Overená arbitráž / zaručený zisk“ len pri verified."""
+    if sb.settlement == "verified":
+        return ("✅ <i>Overená arbitráž – pravidlá vyhodnotenia stávkoviek sú kompatibilné, "
+                "zaručený zisk pri kurzoch z tipu.</i>")
+    risks = " · ".join(reason_sk(r) for r in (sb.risks or []))
+    # Dnes nič nie je verified (D5 stage 1) – každý potvrdený tip nesie krátke varovanie o vyhodnotení
+    return ("⚠️ <i>Pravidlá vyhodnotenia neboli overené (odstúpenie, Skonto, predĺženie x riadny čas) – "
+            "pri rozdielnych pravidlách stávkoviek zisk nemusí byť zaručený.</i>"
+            + (f" Otvorené riziká: {html.escape(risks)}." if risks else ""))
 
 DAYS = ("po", "ut", "st", "št", "pi", "so", "ne")
 
@@ -181,6 +216,7 @@ def format_message(sb: Surebet, currency: str = "€", warn_above: float = 10.0)
     payout = min(l.stake * l.price for l in sb.legs)     # garantovaná výplata (aj po zaokrúhlení)
     lines += ["", f"Vklad spolu: {sb.total_stake:.2f} {currency} → výplata min. {payout:.2f} {currency}"
                   f" (zisk {payout - sb.total_stake:+.2f} {currency})"]
+    lines.append(settlement_line(sb))      # stav vyhodnotenia stávky (D5 stage 1, WP1.8)
     return "\n".join(lines)
 
 
@@ -234,8 +270,9 @@ class TelegramNotifier:
         """Prepíše už odoslanú správu (bez nového upozornenia na mobile)."""
         return bool(self.send(text, message_id=message_id))
 
-    def send(self, text: str, message_id: int | None = None):
+    def send(self, text: str, message_id: int | None = None, markup: dict | None = None):
         """Pošle (alebo s message_id prepíše) správu; pri chybe formátovania skúsi obyčajný text.
+        markup = vlastná inline klávesnica (revízne tlačidlá, 8.7) – len pri novej správe.
         Vráti ID správy (číslo), ak ju Telegram prijal, inak False."""
         import re
         text = fit_telegram(text)
@@ -245,7 +282,8 @@ class TelegramNotifier:
                         {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
             for attempt in range(3):
                 try:
-                    markup = {"reply_markup": _calc_markup(self.chat_id, getattr(self, "token", ""))} if getattr(self, "calc_button", False) else {}
+                    markup = markup or ({"reply_markup": _calc_markup(self.chat_id, getattr(self, "token", ""))}
+                                         if getattr(self, "calc_button", False) else {})
                     r = requests.post(url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
                                                  **extra, **markup, **payload}, timeout=15)
                 except requests.RequestException as ex:
@@ -273,7 +311,7 @@ class ConsoleNotifier:
         print("[ÚPRAVA správy]")
         return self.send(text)
 
-    def send(self, text: str, message_id=None) -> bool:
+    def send(self, text: str, message_id=None, markup=None) -> bool:
         import re
         print(re.sub(r"<[^>]+>", "", html.unescape(text)))
         print("-" * 50)
@@ -291,3 +329,32 @@ def format_alt(sb: Surebet, title: str, currency: str = "€") -> str:
         legs.append(f"▪️ {e(name)}: {_book_label(_label(sb.market, l.outcome, ev.sport, ev.home, ev.away), l.bookmaker)}"
                     f" → {l.price} · <code>{l.stake:.2f}</code> {currency}{link}")
     return f"<b>{title}: {sb.profit_pct:.2f}%</b>\n" + "\n".join(legs)
+
+
+def format_provisional(sb: Surebet, rows: list[dict] | None = None, currency: str = "€") -> str:
+    """Správa o neistom tipe do chatu operátora (D2, plán 8.7): varovanie ako prvý riadok,
+    zápasy oboch stávkoviek vedľa seba, dôvody neistoty po slovensky a zisk označený ako nezaručený.
+    rows = [{'book': stávkovka, 'event': Event}] – každý zdroj svojím menom zápasu (bez mena = len zlúčený)."""
+    e = html.escape
+    ev = sb.event
+    lines = ["⚠️ <b>NEOVERENÝ TIP – možno iný zápas</b>"]
+    lines.append(f"{e(SPORT_NAMES.get(ev.sport, ev.sport.title()))} · {e(ev.league or 'súťaž nespárovaná')}")
+    if rows:
+        for row in rows:
+            ev2 = row.get("event") or ev
+            start2 = f"{ev2.start:%H:%M}" if getattr(ev2, "start", None) else ""
+            lines.append(f"{e(str(row.get('book', '?')))}: {e(ev2.home)} – {e(ev2.away)} · {start2}")
+    else:
+        start = f"{ev.start:%d.%m %H:%M}" if ev.start else ""
+        lines.append(f"{e(ev.home)} – {e(ev.away)} · {start}"
+                     + (" · LIVE" if ev.live else ""))
+    reasons = [reason_sk(r) for r in (sb.reasons or [])]
+    if reasons:
+        lines.append("Prečo neisté: " + "; ".join(e(r) for r in reasons))
+    lines.append(f"Trh: {e(market_label(sb.market))}")
+    for leg in _ordered(sb.legs):
+        name = "Tipsport" if leg.bookmaker in ("TipsportCZ", "TipsportSK") else leg.bookmaker
+        lines.append(f"▪️ {e(name)}: {_book_label(_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away), leg.bookmaker)}"
+                     f" → {leg.price} · <code>{leg.stake:.2f}</code> {currency}")
+    lines.append(f"Možný zisk {sb.profit_pct:.2f} % – <b>NIE JE ZARUČENÝ</b>, kurzy neoverené pred odoslaním")
+    return "\n".join(lines)

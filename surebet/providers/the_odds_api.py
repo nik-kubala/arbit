@@ -9,14 +9,30 @@ Kredity: každý request = (počet trhov) x (počet regiónov).
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from datetime import datetime
 
 import requests
 
+from ..ingestion.contract import MATCH, NOT_APPLICABLE, OVERTIME, REGULATION, TOTALS, WINNER, Semantics
+from ..ingestion.semantics import engine_market
 from ..models import Event, Quote
 
 log = logging.getLogger(__name__)
 BASE = "https://api.the-odds-api.com/v4"
+
+# Významy, ktoré scanner neporovnáva, sa nezverejňujú, ale POČÍTAJÚ (WP3.1/K6): dôvod -> počet.
+UNMAPPED: Counter = Counter()
+
+
+def _key(sem: Semantics, sport: str, where: str) -> str | None:
+    """Kľúč z engine_market; None = význam scanner neporovnáva (započíta sa, aby nič nezmizlo)."""
+    got, why = engine_market(sport, sem)
+    if got is None:
+        UNMAPPED[f"{sport}|{why} | {where}"] += 1
+        return None
+    return got
+
 
 
 class TheOddsAPI:
@@ -65,18 +81,42 @@ class TheOddsAPI:
             away=away,
             start=datetime.fromisoformat(raw["commence_time"].replace("Z", "+00:00")),
         )
+        sport = ev.sport
         for bm in raw.get("bookmakers", []):
             for mk in bm.get("markets", []):
-                for oc in mk.get("outcomes", []):
-                    link = oc.get("link") or mk.get("link") or bm.get("link")
-                    q = Quote(bm["title"], float(oc["price"]), link)
-                    if mk["key"] == "h2h":
+                if mk["key"] == "h2h":
+                    # h2h podľa The Odds API = víťaz celého zápasu: futbal 1X2 po 90 min (s
+                    # remízou), hokej/basketbal vrátane predĺženia (dvojcestný), tenis a pod.
+                    # bez rozsahu. Remíza mimo futbalu = neštandardný trh -> započíta sa (K1).
+                    has_draw = any(oc.get("name", "").lower() == "draw" for oc in mk.get("outcomes", []))
+                    if sport == "soccer" or not has_draw:
+                        sem = Semantics(WINNER, 3, MATCH, REGULATION) if sport == "soccer" else \
+                              Semantics(WINNER, 2, MATCH, OVERTIME if sport in ("icehockey", "basketball")
+                                        else NOT_APPLICABLE)
+                    else:
+                        UNMAPPED[f"{sport}|h2h s remízou mimo futbalu"] += 1
+                        continue
+                    h2h = _key(sem, sport, "h2h")
+                    for oc in mk.get("outcomes", []):
+                        link = oc.get("link") or mk.get("link") or bm.get("link")
+                        q = Quote(bm["title"], float(oc["price"]), link)
                         name = oc["name"]
                         outcome = ("home" if name == home else
                                    "away" if name == away else
                                    "draw" if name.lower() == "draw" else None)
-                        if outcome:
-                            ev.add_quote("h2h", outcome, q)
-                    elif mk["key"] == "totals" and "point" in oc:
-                        ev.add_quote(f"totals_{oc['point']}", oc["name"].lower(), q)
+                        if outcome and h2h:
+                            ev.add_quote(h2h, outcome, q)
+                elif mk["key"] == "totals":
+                    # totals: hokej = góly vrátane predĺženia (totals_), futbal = 90 min;
+                    # len čiary .5 – celé/štvrťové (K5) sa započítajú do UNMAPPED.
+                    for oc in mk.get("outcomes", []):
+                        if oc.get("point") is None:
+                            continue
+                        sem = Semantics(TOTALS, 2, MATCH, OVERTIME if sport == "icehockey" else REGULATION,
+                                        "goals", oc.get("point"))
+                        key = _key(sem, sport, "totals")
+                        link = oc.get("link") or mk.get("link") or bm.get("link")
+                        if key:
+                            ev.add_quote(key, oc["name"].lower(),
+                                         Quote(bm["title"], float(oc["price"]), link))
         return ev

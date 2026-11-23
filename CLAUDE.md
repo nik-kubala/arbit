@@ -682,3 +682,13 @@ kliknúť **Aktualizácia → Aktualizovať z GitHubu**. `.env` na serveri sa pr
   `config.json`: `sites` + "chance" (len spolu s "tipsport"). Test `node tools/bet365-cdp/test-chance.mjs`. Na Mac išli s tým aj `core.mjs` a `cdp.mjs` z main
   (Mac = main + chance; záloha `surebet/zaloha-automat-2026-11-12-0010/`). Prvých 5 min: Chance 81 detailov, 0 chýb, žiadny blok; server TipsportCZ kurzov 1 963 -> 2 750,
   vek p90 286 -> 116 s (medián 19 -> 32 s; krátke meranie po reštarte – overiť dlhším behom).
+
+- **23. 11. 2026: vetva `feat/arbitrage-resolver` (z `feat/bookmaker-ingestion`, nie v main, server bez zmeny) – plán `ARBITRAGE_ENGINE_IMPROVEMENT_PLAN.md` (fázy 0–4).**
+  Párovanie vracia `Resolution` (potvrdené + neisté hypotézy); neisté tipy (PROVISIONAL) idú LEN operátorom v `ALERT_CHAT_IDS` cez frontu
+  (`provisional_sent.json`, `surebets_provisional.jsonl`), nikdy do platenej skupiny ani histórie/trackera. Nové voľby (všetky predvolene vypnuté
+  alebo bez vplyvu): `MATCH_STORE` (SQLite register, review tlačidlá, aliasy), `MATCH_TIER3` (dôkazový model – 0, brána recall na gold
+  neprešla: 33/48), `MATCH_TIER3_SHADOW`, `IDENTITY_RECORDER`, `DIAG_INTERVAL_SEC` (300, diagnostiky mimo sken), `PROV_QUEUE_MAX`,
+  `SETTLEMENT_ENFORCED` (prázdne; rozsah sa prijme len so schválením v `settlement_profiles.py`). Merania a známe nesplnené rozpočty
+  (S2/S3) sú v `docs/matching-baseline.md` §6–8, inventár starých providerov `docs/legacy-provider-inventory.md`, pravidlá vyhodnotenia
+  `docs/settlement-profiles.md`. Čaká na vlastníka: 24 h produkčné časy (WP0.4), kalibrácia D7 (WP1.5b/c), schválenia a podpisy
+  vyhodnotenia (WP3.5), vyradenie starých providerov (WP3.6), zapnutie `MATCH_TIER3`.

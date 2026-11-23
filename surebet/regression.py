@@ -34,6 +34,8 @@ def _tips(now: float, since: float) -> tuple[int, int]:
                     r = json.loads(line)
                 except ValueError:
                     continue
+                if r.get("klass") not in (None, "confirmed"):
+                    continue      # neisté tipy (D2) sa do štatistiky potvrdených nerátajú
                 if since <= r.get("sent_at", 0) <= now:
                     silent += 1 if r.get("silent") else 0
                     loud += 0 if r.get("silent") else 1

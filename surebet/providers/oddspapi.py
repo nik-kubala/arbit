@@ -23,7 +23,10 @@ from pathlib import Path
 
 import requests
 
-from ..markets import ah_key, totals_key
+from collections import Counter
+
+from ..ingestion.contract import HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME, REGULATION, TOTALS, WINNER, Semantics
+from ..ingestion.semantics import engine_market
 from ..models import Event, Quote
 
 log = logging.getLogger(__name__)
@@ -122,25 +125,45 @@ class OddsPapi:
             name = self._participants(sport_id).get(str(pid))
         return name
 
+    # Významy, ktoré scanner neporovnáva, sa nezverejňujú, ale POČÍTAJÚ (WP3.1/K6): dôvod -> počet.
+    UNMAPPED: Counter = Counter()
+
     def _market_key(self, market_id: str, sport: str) -> str | None:
+        """Kľúč z významu (Semantics) cez engine_market – WP3.1.
+
+        Perioda `result` = celý zápas vrátane predĺženia (Money Line, OVERTIME);
+        `fulltime` = riadny hrací čas: futbal = 1X2 po 90 min, basketbal/hokej = 1X2
+        v riadnom čase, tenis/stolný tenis bez remízy = víťaz zápasu (NOT_APPLICABLE).
+        """
         m = self.cache["markets"].get(str(market_id))
         if not m:
             return None
+        sem = self._semantics(m, sport)
+        if sem is None:
+            return None
+        key, why = engine_market(sport, sem)
+        if key is None:
+            OddsPapi.UNMAPPED[f"{sport}|{why} | {m.get('type')}/{m.get('period')}"] += 1
+        return key
+
+    @staticmethod
+    def _semantics(m: dict, sport: str) -> Semantics | None:
         if m["type"] == "1x2" and not m.get("handicap"):
             three_way = "x" in m["outcomes"].values()
-            if m["period"] == "result":                    # celý zápas vrátane predĺženia
-                return "h2h"
+            if m["period"] == "result":
+                # celý zápas vrátane predĺženia; bez remízy = Money Line, s remízou = víťaz s OT
+                return Semantics(WINNER, 3 if three_way else 2, MATCH, OVERTIME)
             if m["period"] == "fulltime":
                 if not three_way:                          # tenis, stolný tenis…
-                    return "h2h"
-                return "h2h" if sport == "soccer" else "h2h_regtime"
+                    return Semantics(WINNER, 2, MATCH, NOT_APPLICABLE)
+                return Semantics(WINNER, 3, MATCH, REGULATION)
             return None
         # Over/under a handicap zatiaľ len futbal, 90 minút (jasne definovaná jednotka: góly)
         if sport == "soccer" and m["period"] == "fulltime":
             if m["type"] == "totals":
-                return totals_key(m.get("handicap"))
+                return Semantics(TOTALS, 2, MATCH, REGULATION, "goals", m.get("handicap"))
             if m["type"] == "spreads":                     # handicap = čiara pre participant1 (domáci)
-                return ah_key(m.get("handicap"))
+                return Semantics(HANDICAP, 2, MATCH, REGULATION, "goals", m.get("handicap"))
         return None
 
     def _parse(self, fx: dict, book: str, refreshed: set[str]) -> Event | None:

@@ -19,6 +19,7 @@ from .contract import (BTTS, CLOSED, DELTA, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP
                        REGULATION, SCHEMA, SNAPSHOT, SUSPENDED, TOTALS, WINNER, Batch, ContractError, Coverage,
                        Fixture, Health, Market, Selection, Semantics, bad_markets, batch_problems, compatible,
                        fixture_problems, from_json, market_problems, to_json)
+from ..identity import SquadClass
 from .semantics import engine_market
 from .store import APPLIED, DUPLICATE, GAP, REJECTED, OddsStore
 
@@ -160,7 +161,8 @@ def test_contract_json() -> None:
                    Market("m3", "Presný výsledok", (sel("a", 7.5), sel("b", None, status=SUSPENDED)),
                           type_id="t9", note="neoverený typ", extra={"group": "cs"})],
             1000.0, sport="icehockey", live=True, score="1-0", clock="2. tretina", url="https://x/y",
-            declared_markets=40, complete=False, competition_id="c1", extra={"sr": "sr:1"})
+            declared_markets=40, complete=False, competition_id="c1", extra={"sr": "sr:1"},
+            refs={"sportradar": "72909460"}, squad=SquadClass("women", "u19"))
     b = delta(1001.0, 5, 4, [f], removed=("gone",), confirmed=(("f2", 1000.5),),
               coverage=Coverage({"fixtures": 10}, {"fixtures": 2}, False, ("FORTUNA_SPORTS=icehockey",)))
     wire_form = json.loads(json.dumps(to_json(b)))
@@ -180,6 +182,37 @@ def test_contract_json() -> None:
             continue
         raise AssertionError(f"neplatná dávka prešla: {str(bad)[:80]}")
 
+
+def test_contract_identity_fields() -> None:
+    """WP2.0: refs (menný priestor -> ID tretej strany) a squad (trieda účastníka) sú
+    voliteľné polia zápasu; dávka bez nich sa číta s defaultmi (kompatibilita oboma smermi)."""
+    m = [winner3("m1", 2.1, 3.4, 3.6, type_id="t1", confirmed_at=990.0, max_age=30.0)]
+    new = fix("f1", m, 1000.0, competition_id="c1", refs={"sportradar": "72909460"},
+              squad=SquadClass("women"))
+    b = snap([new], 1000.0)
+    wire_form = json.loads(json.dumps(to_json(b)))
+    assert from_json(wire_form) == b                    # dopredu a späť bez straty
+    assert wire_form["fixtures"][0]["refs"] == {"sportradar": "72909460"}
+    assert wire_form["fixtures"][0]["squad"] == {"gender": "women", "age": "unknown", "reserve": "unknown"}
+    # starý adaptér: dávka bez nových polí -> Fixture s defaultmi {} / None
+    old_wire = dict(wire_form)
+    old_wire["fixtures"] = [{k: v for k, v in wire_form["fixtures"][0].items() if k not in ("refs", "squad")}]
+    restored = from_json(old_wire)
+    assert restored.fixtures[0].refs == {} and restored.fixtures[0].squad is None
+    assert restored.fixtures[0].markets == new.markets
+    # dávka, ktorá polia nikdy nemala: round-trip zostáva identický
+    legacy = fix("f1", m, 1000.0, competition_id="c1")
+    # odpad na drôte: refs/squad v nekompatibilnom tvare odmietne kontrakt (ContractError),
+    # nie AttributeError – chyba adaptéra sa nesmie tváriť ako naše padnutie
+    for bad in ({"fixtures": [{**wire_form["fixtures"][0], "refs": "x"}]},
+                {"fixtures": [{**wire_form["fixtures"][0], "squad": 7}]}):
+        full = {k: v for k, v in wire_form.items() if k != "fixtures"}
+        full["fixtures"] = bad["fixtures"]
+        try:
+            from_json(full)
+        except ContractError:
+            continue
+        raise AssertionError("surové refs/squad prešlo kontraktom")
 
 def test_semantics_keys() -> None:
     goals = dict(unit="goals", line=5.5)
@@ -381,6 +414,20 @@ def test_bridge_rejections() -> None:
     assert bridge.one(store, "BookA", "livefx", False, now) is None    # prematch dotaz na už LIVE zápas
 
 
+def test_bridge_refs() -> None:
+    """WP2.A: most nesmie zahodiť ani jedno ID tretej strany (refs) – párovanie
+    podľa kotiev (anchors) z nich žije. Bez refs zostáva Event.refs prázdny."""
+    store = OddsStore(Clock(1000.0))
+    store.apply(snap([fix("f1", [winner3("w", 2.1, 3.4, 3.6)], 1000.0, refs={"sportradar": "72909460"}),
+                      fix("f2", [winner3("w", 1.4, 4.4, 7.0)], 999.0)], 1000.0))   # f2 zámerne bez refs
+    events, _ = bridge.export(store, "BookA", False, 1000.0)
+    assert {e.id: e.refs for e in events} == {"BookA:f1": {"sportradar": "72909460"}, "BookA:f2": {}}
+    # trieda účastníka ide cez most rovnako: SquadClass z kontraktu -> Event.squad (WP2.0)
+    store.apply(snap([fix("f3", [winner3("w", 1.9, 3.5, 4.0)], 1000.0, squad=SquadClass("women"))], 1000.0))
+    events, _ = bridge.export(store, "BookA", False, 1000.0)
+    assert [(e.id, e.squad) for e in events if e.id == "BookA:f3"] == [("BookA:f3", SquadClass("women"))]
+
+
 def test_bridge_sources() -> None:
     clock = Clock(1000.0)
     store = OddsStore(clock)
@@ -404,6 +451,21 @@ def test_bridge_sources() -> None:
     assert [e.id for e in events] == ["BookA:f2"] and rep.fixture_rejections["live_elsewhere"] == 1
     assert bridge.one(store, "BookA", "f1", False, 1001.0) is None
 
+
+
+def test_bridge_identity_fields() -> None:
+    """WP1.2/1.4: most nesmie zahodiť ID súťaže ani skutočnosť, že začiatok je reálny.
+    Adaptéry držia reálny čas (contract.py: Fixture.start), takže cez most vyexportované
+    zápasy majú vždy start_real=True – LIVE časové okno párovača dostáva platné brány.
+    Legacy zdroje cez most nejdú a zostávajú na defaulte False (fabrikovaný čas)."""
+    store = OddsStore(Clock(1000.0))
+    store.apply(snap([fix("f1", [winner3("w", 2.1, 3.4, 3.6)], 1000.0, competition_id="liga-47")], 1000.0))
+    store.apply(snap([fix("f2", [winner3("w", 1.4, 4.4, 7.0)], 999.0, live=True, start=900.0,
+                           competition_id="liga-47")], 1000.0, source="live"))
+    events, _ = bridge.export(store, "BookA", False, 1000.0)
+    assert [(e.id, e.competition_id, e.start_real) for e in events] == [("BookA:f1", "liga-47", True)]
+    live, _ = bridge.export(store, "BookA", True, 1000.0)
+    assert [(e.id, e.competition_id, e.start_real) for e in live] == [("BookA:f2", "liga-47", True)]
 
 # ---------------------------------------------------------------------------------------------- arbitráž
 def test_arbitrage_valid() -> None:
@@ -775,6 +837,35 @@ def test_coverage_report() -> None:
         assert data["bookmakers"]["booka"]["export"]["prematch"]["events"] == 1
         assert data["bookmakers"]["booka"]["coverage"][0]["collected"]["fixtures"] == 1
         assert not list(Path(tmp).glob("*.tmp"))
+        # WP3.4/K6: súhrn UNMAPPED legacy providerov ide do stavového súboru a nič nepadne
+        # (každému zdroju naseť počítadlo a po zápise ho v dvojkroku vráť – nie len porovnanie
+        # s tou istou funkciou, čo by prehliadlo vynechaný modul)
+        import surebet.providers.pulsescore as _ps
+        import surebet.providers.stake as _st
+        import surebet.providers.the_odds_api as _toa
+        import surebet.providers.oddspapi as _oa
+        import surebet.providers.live as _lv
+        from collections import Counter
+        seeded = {"ps:parita": [(_ps.UNMAPPED, "parita_ps")], "stake:parita": [(_st.UNMAPPED, "parita_st")],
+                  "toa:parita": [(_toa.UNMAPPED, "parita_toa")], "oa:parita": [(_oa.OddsPapi.UNMAPPED, "parita_oa")],
+                  "lv:parita": [(_lv.BOOK_UNMAPPED, "parita_lv")]}
+        try:
+            for holders in seeded.values():
+                for ctr, key in holders:
+                    ctr[key] = ctr.get(key, 0) + 1
+            runtime.write_status(now, path, force=True)
+            data2 = json.loads(path.read_text(encoding="utf-8"))
+            assert data2["legacy_unmapped"]["parita_ps"] >= 1 and data2["legacy_unmapped"]["parita_st"] >= 1
+            assert data2["legacy_unmapped"]["parita_toa"] >= 1 and data2["legacy_unmapped"]["parita_oa"] >= 1
+            assert data2["legacy_unmapped"]["parita_lv"] >= 1, data2.get("legacy_unmapped")
+            assert isinstance(data2["legacy_unmapped"], dict)
+        finally:
+            for holders in seeded.values():
+                for ctr, key in holders:
+                    if ctr.get(key) == 1:
+                        del ctr[key]
+                    else:
+                        ctr[key] -= 1
 
 
 def run() -> None:

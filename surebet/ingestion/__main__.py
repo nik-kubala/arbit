@@ -5,6 +5,7 @@
   python -m surebet.ingestion serve                      zber adaptérov z BOOKMAKERS v tomto procese + export /odds/v1
   python -m surebet.ingestion explain <kľúč> <zápas>     prečo trhy zápasu (ne)idú do arbitráže; číta bežiaci export
   python -m surebet.ingestion evidence <kľúč> [--json]   pokrytie zaznamenaných dát stávkovky (tabuľky do COVERAGE.md)
+  python -m surebet.ingestion eval <príkaz match_eval>    vyhodnotenie párovania: identities/silver/curated/blind/report
 
 `status` končí kódom 1, ak niektorý zdroj hlási problém (nepoužiteľný zdroj, medzera, neúplné pokrytie).
 """
@@ -141,6 +142,12 @@ def _evidence(key: str, as_json: bool) -> int:
     return 1 if not rows or any(r.get("error") for r in rows) else 0
 
 
+def _eval(args: list[str]) -> int:
+    """`python -m surebet.ingestion eval ...` = `python -m surebet.match_eval ...` (WP0.2)."""
+    from .. import match_eval
+    return match_eval.main(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     from .. import config
     ap = argparse.ArgumentParser(prog="python -m surebet.ingestion", description=__doc__.split("\n")[0])
@@ -159,7 +166,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("evidence")
     p.add_argument("key")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("eval", help="vyhodnotenie párovania (match_eval): identities/silver/curated/blind/report")
+    p.add_argument("args", nargs=argparse.REMAINDER,
+                   help="argumenty python -m surebet.match_eval, napr. `identities -o i.jsonl`")
     a = ap.parse_args(argv)
+    if a.cmd == "eval":
+        return _eval(a.args)
     if a.cmd == "list":
         return _list()
     if a.cmd == "status":

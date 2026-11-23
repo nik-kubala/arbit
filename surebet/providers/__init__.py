@@ -12,6 +12,39 @@ import time
 log = logging.getLogger(__name__)
 
 
+# Rodiny stávkoviek LEGACY zdrojov (WP3.4/K9): zdroje tej istej rodiny nesmú tvoriť surebet
+# medzi sebou. Adaptéry deklarujú rodinu samy (INFO.family, ingestion..registry); tu žijú len
+# legacy identity. Chance beží na rovnakej platforme ako Tipsport (K9) – adaptér na
+# feat/chance-ingestion deklaruje rodinu Tipsport tiež.
+def unmapped_status() -> dict[str, int]:
+    """Súčet WP3.1 počítadiel UNMAPPED (významy, ktoré scanner neporovnáva – K1/K6) naprieč
+    legacy providermi; volá to hlavný proces pri zápise ingest_status.json (WP3.4)."""
+    from collections import Counter
+    import importlib
+    out: Counter = Counter()
+    for mod, holder in (("surebet.providers.pulsescore", None),
+                        ("surebet.providers.stake", None),
+                        ("surebet.providers.the_odds_api", None),
+                        ("surebet.providers.oddspapi", "OddsPapi"),
+                        ("surebet.providers.live", None)):
+        try:
+            m = importlib.import_module(mod)
+        except Exception:  # noqa: BLE001 – diagnostika nesmie zlyhať na chýbajúcom module
+            continue
+        counter = getattr(getattr(m, holder, m) if holder else m, "BOOK_UNMAPPED"
+                          if mod.endswith("live") else "UNMAPPED", None)
+        if isinstance(counter, Counter):
+            out.update(counter)
+    return dict(out)
+
+
+LEGACY_FAMILIES = {
+    "TipsportCZ": "Tipsport",   # PulseScore (cz)
+    "TipsportSK": "Tipsport",   # web / tipsport_sk_live
+    "Chance": "Tipsport",       # rovnaká platforma ako Tipsport (K9)
+}
+
+
 class Throttled:
     """Obal pre platené/free API s limitom: reálne sa pýta najviac raz za `interval` sekúnd,
     medzitým vracia posledné stiahnuté dáta. Šetrí mesačné requesty."""

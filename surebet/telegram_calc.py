@@ -382,6 +382,10 @@ def _callback(token: str, cb: dict, background: bool) -> None:
         private = is_private(chat)
         qid = cb.get("id")
         tip = _tip(chat, mid) if chat is not None else None
+        parsed = _review_parse(data)
+        if parsed is not None:
+            _review_verdict(token, cb, parsed, qid, chat, mid)
+            return
         if data.startswith("amt:") or data == "mine":
             v = parse_amount(data[4:]) if data.startswith("amt:") else (chat_amount(chat) if private else user_amount(uid))
             if not tip:
@@ -411,6 +415,94 @@ def _callback(token: str, cb: dict, background: bool) -> None:
                          reply_markup={"force_reply": True, "selective": True, "input_field_placeholder": "250"})
         else:
             _api(token, "answerCallbackQuery", callback_query_id=qid)
+
+
+# ---------- revízie párov (WP2.B2, plán 8.7): tlačidlá ✅/🔁/❌ pod neistým tipom ----------
+
+def _review_store(reset: bool = False):
+    """Register (rovnaký súbor ako scanner, WAL): panelový mód, nijaké migrácie, len krátke
+    zápisy override/revízie. Pri neexistujúcom/chybnom súbore je stateless a verdikt ide
+    aspoň do JSON zrkadla. reset=True otvorí znova (testy menia cestu súboru)."""
+    from . import match_store
+    try:
+        st = getattr(_review_store, "_st", None)
+        if st is None or reset:
+            if st is not None:
+                try:
+                    st.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            st = _review_store._st = match_store.MatchStore(panel=True)
+    except Exception:  # noqa: BLE001 – klik nesmie spadnúť na registri
+        st = None
+    return st
+
+
+def _review_parse(data: str):
+    """'rv<id>.<kód>' -> (rid, verdict); None pre všetko ostatné (kalkulačka má svoje callbacky)."""
+    from . import review as _review
+    try:
+        return _review.parse_callback(data)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _review_verdict(token: str, cb: dict, parsed, qid, chat, mid) -> None:
+    """Verdikt operátora (8.7): len chat z ALERT_CHAT_IDS; override + uzavreté revízie;
+    správa sa upraví na výsledok. Idempotentné – druhý klik už nič nezmení."""
+    from . import review as _review
+    rid, verdict = parsed
+    user = cb.get("from") or {}
+    name = user.get("first_name") or user.get("username") or str(user.get("id") or "?")
+    def say(text, alert=False):
+        _api(token, "answerCallbackQuery", callback_query_id=qid, show_alert=alert, text=text)
+    if not _review.allowed_chat(chat):          # O-3: cudzí človek nemá čo rozhodovať
+        log.warning("Verdikt od neautorizovaného chatu %s (user %s)", chat, user.get("id"))
+        say("Toto nie je tvoj tip na rozhodnutie.", alert=True)
+        return
+    st = _review_store()
+    if st is None:
+        say("Register párovania nie je dostupný – verdikt sa nedá zapísať.", alert=True)
+        return
+    author = f"tg:{user.get('id') or '?'} ({name})"
+    res = _review.apply_verdict(st, rid, verdict, author=author, reason=f"telegram chat {chat}")
+    if res == "gone":
+        say("Táto revízia už je vyriešená.", alert=True)
+        _review_edit_msg(token, chat, mid, None, "ℹ️ Revízia už bola vyriešená.")
+        return
+    if res == "error":
+        say("Verdikt sa nepodarilo zapísať – skús to znova.", alert=True)
+        return
+    say({"same": "✅ Potvrdené: rovnaký zápas.",
+         "same_swapped": "🔁 Potvrdené: rovnaký zápas, opačné strany.",
+         "different": "❌ Označené ako iný zápas – pár je zablokovaný."}[verdict])
+    _review_edit_msg(token, chat, mid, mid and parsed, None)
+
+
+def _review_edit_msg(token: str, chat, mid, parsed, note: str | None) -> None:
+    """Upraví správu neistého tipu: odstráni tlačidlá a pripojí verdikt (8.7).
+    Telegram editMessageText bez textu nie je možný – správa sa prečíta z našej mapy
+    prov_buttons.json (uchováva pôvodný text zaslaný operátorovi)."""
+    from . import review as _review
+    if not isinstance(mid, int) or chat is None:
+        return
+    rec = _review.lookup_msg(chat, mid)
+    text = (rec or {}).get("text") or ""
+    verdict_line = note or _verdict_line(parsed[1] if parsed else None)
+    if not text:
+        # bez pôvodného textu nemôžeme editovať (Telegram by správu vymazal) – len odstránime tlačidlá
+        _api(token, "editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup={"inline_keyboard": []})
+        return
+    _api(token, "editMessageText", chat_id=chat, message_id=mid,
+         text=text + "\n\n" + verdict_line, parse_mode="HTML",
+         reply_markup={"inline_keyboard": []})
+
+
+def _verdict_line(verdict: str | None) -> str:
+    return {"same": "✅ <b>POTVRDENÉ OPERÁTOROM</b> – rovnaký zápas.",
+            "same_swapped": "🔁 <b>POTVRDENÉ OPERÁTOROM</b> – rovnaký zápas, opačné strany.",
+            "different": "❌ <b>INÝ ZÁPAS</b> – pár je zablokovaný, kým sa verdikt nezruší.",
+            None: "ℹ️ Revízia bola vyriešená."}[verdict]
 
 
 def _message(token: str, upd: dict, background: bool) -> None:
