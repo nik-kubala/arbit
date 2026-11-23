@@ -123,6 +123,8 @@ Nič nezbiera – číta exporty `/odds/v1`. História zmien každej stávkovky 
 (SQLite, predvolene 30 dní alebo 10 GB na stávkovku – čo nastane skôr). Návod: [docs/odds-inspector.md](docs/odds-inspector.md).
 Viac scraper serverov do jedného dashboardu (publisher `python -m surebet.ingestion publish`, ingest :8791,
 zjednotené kurzy): [docs/unified-odds-dashboard.md](docs/unified-odds-dashboard.md).
+Samostatné zberače Fortuna + Tipos, scanner a dashboard na jednom Linux serveri:
+[docs/fortuna-tipos-linux.md](docs/fortuna-tipos-linux.md).
 
 ```bash
 INGEST_SERVE=1 python -m surebet.main          # zber + export na 127.0.0.1:8770

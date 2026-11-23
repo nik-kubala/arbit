@@ -276,7 +276,7 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
         sport=sport, competition=league or fx.tournament_seo or "", competition_id=fx.tournament_id,
         home=fx.home, away=fx.away, start=None if fx.start_ms is None else fx.start_ms / 1000, live=live,
         status=SUSPENDED if closed else OPEN,
-        complete=complete, declared_markets=fx.total_market_count, observed_at=fx.received_at, url=fx.link,
+        complete=complete, observed_at=fx.received_at, url=fx.link,
         score=score if sport in SCORE_SPORTS else None, clock=clock, extra=extra,
         # Menný priestor `sportradar` je overený reálnym zberom 23. 11. 2026 (docs/matching-learning-
         # validation.md §2): každé spoločné ID s Tipos StatisticsExternalId malo rovnaký šport aj presný
