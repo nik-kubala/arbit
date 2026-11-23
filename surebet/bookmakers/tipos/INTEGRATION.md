@@ -154,16 +154,24 @@ kde `ReturnValue` je base64 protobuf (PRE-MATCH) alebo JSON (LIVE). Schéma prot
 | futbal, hokej, basketbal, hádzaná | 19 | Zápas | winner 3, regulation | herný plán čl. 11 (1/X/2 riadny čas, ak ponuka neuvádza inak), čl. 14 písm. a |
 | futbal, hokej | 20 | Dvojtip | double_chance 3, regulation | čl. 11 dvojtip |
 | futbal | 21 | Stávka bez remízy | draw_no_bet 2, regulation | legacy `surebet/providers/tipos.py:299`, neoverené (herný plán ju nedefinuje) |
-| futbal, hokej | 24 | Handicap | handicap 2, regulation, line = domáci | čl. 11 písm. c/d, čl. 14 |
-| futbal, hokej | 25 | Celkový počet gólov | totals 2, regulation | čl. 14 (góly len v riadnom čase) |
-| futbal | 27 / 28 | „<domáci/hostia> celkový počet gólov“ | totals 2, side home/away | čl. 14 + presný názov tímu (legacy `:312`) |
-| futbal | 36 | Obaja dajú gól | btts 2 | čl. 11 písm. h, čl. 14 |
-| futbal | 64 / 69 | 1. polčas / 1. polčas - Počet gólov | winner 3 / totals, half1 | čl. 11 písm. e |
+| futbal, hokej, basketbal, hádzaná | 24 | Handicap | handicap 2, regulation, line = domáci | čl. 11 písm. c/d, čl. 14 |
+| futbal, hokej, basketbal, hádzaná | 25 | Celkový počet gólov / bodov | totals 2, regulation | čl. 14 (góly/body len v riadnom čase) |
+| futbal, hokej, hádzaná, volejbal | 27 / 28 | „<domáci/hostia> celkový počet gólov/bodov“ | totals 2, side home/away | čl. 14 + presný názov tímu (legacy `:312`) |
+| futbal, hokej | 36 | Obaja dajú gól | btts 2, regulation | čl. 11 písm. h, čl. 14 |
+| futbal, basketbal, hádzaná | 64 / 81 | 1./2. polčas | winner 3, half1/half2, regulation | čl. 11 písm. e (úsek) |
+| futbal | 74 / 94 | 1./2. polčas - Obaja dajú gól | btts 2, half1/half2 | čl. 11 písm. e/h |
+| futbal, basketbal, hádzaná | 68 / 69 / 85 / 89 / 70 / 71 (futbal aj 90 / 91) | 1./2. polčas - Handicap / Počet (gólov/bodov) / TímX počet gólov/bodov | handicap/totals, half1/half2, regulation; 70/71/90/91 domáci/hostia | čl. 11 písm. e + čl. 14; Tím1 = domáci podľa kurzov/čiar proti pomenovaným tímom 27/28 (futbal 38/38) a 184/185 (basketbal 9/9) |
+| volejbal, stolný tenis | 196 / 265–266, 279–280 | Body - Handicap / 1. set - Body handicap / Počet bodov | handicap/totals points, set{p} | čl. 11 písm. e, čl. 14 písm. b; E_HC_MONO záznamy |
+| tenis | 3 / 4 / 7 / 9 / 175 | Gemy - Handicap / Celkový počet gemov / 1. set - Počet gemov / Sety - Handicap / 1. set - Gemy handicap | handicap/totals games/sets, set1, na | čl. 11 písm. c/d, čl. 14 písm. b; monotonie záznamov |
+| basketbal | 182 / 183 / 184 / 185 | Handicap / Počet bodov / „<tím> počet bodov“ (vrátane predĺženia) | handicap 2, totals 2, overtime | názov typu; E_OT |
+| basketbal | 187 / 189–192 / 243–246 | 1.–4. štvrtina / - Handicap / - Počet bodov | winner 3 / handicap / totals, quarter{p}, regulation (189/191, 243/244/245 pripevnené na konkrétny názov typu) | úsek zápasu, názov typu |
+| futbal, hokej, basketbal | 22 | Handicap a:b | handicap 3 (európsky), line = a−b, regulation (futbal/hokej), hokej rt_ prefix | čl. 11 písm. c; záznamy: kurz Tím 1(a:b) vs 1X2 |
+| futbal | 169 / 487 | 1./2. polčas - Handicap a:b | handicap 3, half1/half2 | čl. 11 písm. c + úsek |
+| hokej | 105 / 107–109 / 110 / 113–115 | 1.–3. tretina / - Počet gólov / - Obaja dajú gól / - Handicap | winner 3 / totals / btts / handicap, period{p}, regulation (107–109, 113–115 pripevnené na konkrétny názov typu) | čl. 11 písm. e/h + čl. 14 |
+| tenis, volejbal, stolný tenis | 6 / 277 | 1.–N. set - Víťaz / set | winner 2, set{p}, na | čl. 11 písm. e; typ 6 nesie všetky sety |
 | hokej | 100 / 101 / 102 | Víťaz / Handicap / Počet gólov (vrátane predĺženia a nájazdov) | overtime | názov typu = výslovná výnimka; z nájazdov len rozhodujúci gól (čl. 14 písm. g) |
 | basketbal | 13 | Víťaz (vrátane predĺženia) | winner 2, overtime | názov typu |
 | tenis, volejbal, stolný tenis | 2 | Víťaz zápasu | winner 2, na | čl. 11 (dva výsledky), čl. 14 písm. b |
-| tenis, volejbal | 6 | 1. set - Víťaz (len 1. set) | winner 2, set1 | čl. 11 písm. e |
-| volejbal | 9 / 350 / 197 | Sety - Handicap / Počet setov / Celkový počet bodov | handicap sets / totals sets / totals points | čl. 11 písm. c, čl. 14 písm. b |
 
 Herný plán: https://hp.etipos.sk/kurzove-stavky (Herný plán kurzových stávok, rovnaký text na tipos.sk).
 Každý typ mimo tabuľky sa zbiera s `note` („typ trhu nie je overený“, prípadne dôvod z `KNOWN_UNMAPPED`).

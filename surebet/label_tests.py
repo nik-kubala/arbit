@@ -17,8 +17,10 @@ _OUTCOMES = ("home", "draw", "away", "over", "under", "yes", "no", "1X", "X2")
 
 def _labels_ok() -> bool:
     from .market_key_tests import _rules_keys
-    assert set(_rules_keys()) <= set(GOLDEN_LABELS), \
-        "RULES vydali kľúč, ktorý nie je v zlatej sade labelov – doplň label_golden.py"
+    from .markets import parse
+    legacy = {k for k in _rules_keys() if not notifier._generic(parse(k))}   # nové tvary: _generic_labels_ok
+    assert legacy <= set(GOLDEN_LABELS), \
+        f"RULES vydali kľúč, ktorý nie je v zlatej sade labelov – doplň label_golden.py: {legacy - set(GOLDEN_LABELS)}"
     assert len(GOLDEN_LABELS) >= 40, "zlatá sada labelov je príliš malá (chybný import?)"
     bad = []
     for market, expected in GOLDEN_LABELS.items():
@@ -28,6 +30,45 @@ def _labels_ok() -> bool:
             bad.append((market, expected, got))
     assert not bad, f"popisy trhov sa zmenili ({len(bad)}): {bad[:3]}"
     return True
+
+
+# nové tvary kľúčov (úseky, gemy, európsky handicap, celé/štvrtinové čiary, páry čiar „~“)
+_GENERIC = [
+    ("2h_totals_1.5", "over", "soccer", "2. polčas: Počet gólov: Viac ako 1.5", "2. polčas O/U 1.5"),
+    ("totals_2.25", "under", "soccer", "Počet gólov: Menej ako 2.25", "O/U 2.25"),
+    ("eh_-1.0", "draw", "soccer", "Európsky handicap domácich -1.0: X – Remíza", "EH -1.0"),
+    ("eh_-1.0", "away", "soccer", "Európsky handicap domácich -1.0: 2 – Host", "EH -1.0"),
+    ("rt_eh_+1.0", "home", "icehockey", "Európsky handicap domácich +1.0 (riadny čas): 1 – Dom",
+     "EH +1.0 (riadny čas)"),
+    ("p2_h2h", "home", "icehockey", "2. tretina: Víťaz: Dom", "2. tretina víťaz"),
+    ("q3_pts_ah_-2.5", "away", "basketball", "3. štvrtina: Handicap bodov: Host +2.5", "3. štvrtina Body AH -2.5"),
+    ("pts_totals_180.5", "over", "basketball", "Počet bodov v zápase: Viac ako 180.5 (vrátane predĺženia)",
+     "Body O/U 180.5"),
+    ("games_totals_22.5", "over", "tennis", "Počet gemov: Viac ako 22.5", "Gemy O/U 22.5"),
+    ("set1_games_ah_-2.5", "home", "tennis", "1. set: Handicap gemov: Dom -2.5", "1. set Gemy AH -2.5"),
+    ("home_rt_totals_2.5", "under", "icehockey", "Počet gólov tímu Dom (riadny čas): Menej ako 2.5",
+     "Domáci O/U 2.5 (riadny čas)"),
+    ("away_1h_totals_0.5", "over", "soccer", "1. polčas: Počet gólov tímu Host: Viac ako 0.5",
+     "1. polčas Hostia O/U 0.5"),
+    ("totals_2.0~totals_3.0", "under", "soccer", "Počet gólov: Menej ako 3.0", "O/U 2.0 viac + O/U 3.0 menej"),
+    ("ah_-0.75~ah_-1.5", "away", "soccer", "Handicap v zápase: Host +1.5", "AH -0.75 domáci + AH -1.5 hostia"),
+    ("set2_h2h", "away", "tennis", "2. set: Víťaz: Host", "2. set víťaz"),
+]
+
+
+def _generic_labels_ok() -> bool:
+    for market, outcome, sport, label, mlabel in _GENERIC:
+        assert notifier._label(market, outcome, sport, "Dom", "Host") == label, \
+            (market, notifier._label(market, outcome, sport, "Dom", "Host"))
+        assert notifier.market_label(market) == mlabel, (market, notifier.market_label(market))
+    # žiadny vydateľný kľúč nesmie skončiť surovým kľúčom namiesto popisu
+    from .market_key_tests import _rules_keys
+    from .markets import parse
+    for k in _rules_keys():
+        if notifier._generic(parse(k)):
+            assert notifier.market_label(k) != k and k not in notifier._label(k, "home", "soccer", "Dom", "Host"), k
+    return True
+
 
 
 def _league_gaps_parity() -> bool:
@@ -56,6 +97,7 @@ def _league_gaps_parity() -> bool:
 
 def run() -> None:
     assert _labels_ok()
+    assert _generic_labels_ok()
     assert _league_gaps_parity()
-    print(f"notifier labely: {len(GOLDEN_LABELS)} kľúčov nezmenených; "
+    print(f"notifier labely: {len(GOLDEN_LABELS)} kľúčov nezmenených, {len(_GENERIC)} nových tvarov; "
           "league_gaps: holé vs predponované totals OK")

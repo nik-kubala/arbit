@@ -4,7 +4,7 @@ Posledné natívne meranie: 19. 11. 2026 (`VERIFICATION.md`); fixture tabuľky: 
 
 ## Zhrnutie
 
-Zaznamenané odpovede dokazujú, že adaptér vie rozparsovať a normalizovať tri športy (futbal `ufo:sprt:00`, hokej `ufo:sprt:0w` a jeden nezmapovaný `ufo:sprt:35`), že nič nezahadzuje ticho (každý trh má `semantics` alebo `note`) a že veľký detail (1 706 trhov / 2 796 výsledkov) prejde celý vrátane LIVE prehratia WS. Význam (Semantics) má užšia množina trhov: 5 hokejových typov, 10 futbalových typov prenesených z produkčného `surebet/providers/fortuna.py` (1X2, 1. polčas, dvojtip, bez remízy, góly, góly v 1. polčase, góly domácich/hostí, oba dajú gól, handicap) a pravidlá podľa presného názvu; z 1 706 trhov golden futbalového detailu ide do arbitráže 27 trhov (56 kurzov), 38 trhov má význam a 11 z nich scanner nevie porovnať (celé čiary = push). Fixture záznamy dokazujú parsovanie a normalizáciu, nie plošné pokrytie Fortuny. Autorizovaný natívny REST/WS beh z 18. 11. 2026 porovnal zber s objavenými oprávnenými PREMATCH zápasmi (2 125/2 125), nie s nezávislým menovateľom celého webu. PREMATCH aj LIVE a prenos do Odds Inspector sú reálne overené; zostávajúce medzery, čerstvosť a rozsah merania uvádza `VERIFICATION.md`.
+Zaznamenané odpovede dokazujú, že adaptér vie rozparsovať a normalizovať tri športy (futbal `ufo:sprt:00`, hokej `ufo:sprt:0w` a jeden nezmapovaný `ufo:sprt:35`), že nič nezahadzuje ticho (každý trh má `semantics` alebo `note`) a že veľký detail (1 706 trhov / 2 796 výsledkov) prejde celý vrátane LIVE prehratia WS. Význam (Semantics) má užšia množina trhov: hokejové typy overené na HAR, futbalové typy prenesené z produkčného `surebet/providers/fortuna.py` (1X2, 1. polčas, dvojtip, bez remízy, góly, góly v 1. polčase, góly domácich/hostí, oba dajú gól, handicap), pravidlá podľa presného názvu, záznamami doložené typy (futbalové polčasy 2./tretinové trhy, tímové góly, európsky handicap; hokejové tretiny, tímové góly riadny čas/OT, hokejové handicapy) a volejbalové typovo-názvové pravidlá z produkcie; z 1 706 trhov golden futbalového detailu ide do arbitráže 67 trhov (140 kurzov), 67 trhov má význam. Fixture záznamy dokazujú parsovanie a normalizáciu, nie plošné pokrytie Fortuny. Autorizovaný natívny REST/WS beh z 18. 11. 2026 porovnal zber s objavenými oprávnenými PREMATCH zápasmi (2 125/2 125), nie s nezávislým menovateľom celého webu. PREMATCH aj LIVE a prenos do Odds Inspector sú reálne overené; zostávajúce medzery, čerstvosť a rozsah merania uvádza `VERIFICATION.md`.
 
 ## Overené športy, súťaže, zápasy a trhy
 
@@ -12,21 +12,21 @@ Výstup `./venv/bin/python -m surebet.ingestion evidence fortuna` (bez ručných
 
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
 |---|---|---|---|---|---|---|---|---|
-| detail_1xn-014.json.gz | 1 (0) | 1 | 1 | 1706 | 193 | 2796 (2791) | 38 (10) | 1 / 27 / 56 |
-| detail_1xn-022.json | 1 (0) | 1 | 1 | 166 | 55 | 418 (418) | 20 (5) | 1 / 17 / 36 |
-| detail_1xn-027.json | 1 (0) | 1 | 1 | 214 | 95 | 612 (607) | 38 (10) | 1 / 27 / 54 |
-| detail_live_1xn-28z.json | 1 (1) | 1 | 1 | 26 | 11 | 57 (57) | 23 (8) | 1 / 15 / 32 |
-| detail_1xn-0bo.json[1371] | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 11 (5) | 1 / 9 / 20 |
-| detail_1xn-0bo.json[896] | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 11 (5) | 1 / 9 / 20 |
-| overview_prematch.json | 59 (0) | 1 | 9 | 177 | 4 | 472 (466) | 177 (4) | 59 / 176 / 464 |
+| detail_1xn-014.json.gz | 1 (0) | 1 | 1 | 1706 | 193 | 2796 (2791) | 73 (23) | 1 / 73 / 158 |
+| detail_1xn-022.json | 1 (0) | 1 | 1 | 166 | 55 | 418 (418) | 70 (16) | 1 / 70 / 145 |
+| detail_1xn-027.json | 1 (0) | 1 | 1 | 214 | 95 | 612 (607) | 67 (21) | 1 / 67 / 141 |
+| detail_live_1xn-28z.json | 1 (1) | 1 | 1 | 26 | 11 | 57 (57) | 23 (8) | 1 / 23 / 48 |
+| detail_1xn-0bo.json[1371] | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 33 (16) | 1 / 33 / 69 |
+| detail_1xn-0bo.json[896] | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 33 (16) | 1 / 33 / 69 |
+| overview_prematch.json | 59 (0) | 1 | 9 | 177 | 4 | 472 (466) | 177 (4) | 59 / 177 / 466 |
 | overview_live.json | 5 (3) | 2 | 5 | 9 | 6 | 21 (21) | 6 (3) | 2 / 6 / 14 |
 | overview_batching.json[1] | 1 (0) | 1 | 1 | 3 | 3 | 8 (8) | 3 (3) | 1 / 3 / 8 |
 | overview_batching.json[2] | 1 (0) | 1 | 1 | 3 | 3 | 8 (8) | 3 (3) | 1 / 3 / 8 |
 | overview_batching.json[3] | 2 (0) | 2 | 2 | 6 | 6 | 16 (16) | 6 (6) | 2 / 6 / 16 |
 | overview_batching.json[4] | 2 (0) | 2 | 2 | 6 | 6 | 16 (16) | 6 (6) | 2 / 6 / 16 |
 | overview_batching.json[5] | 2 (0) | 2 | 2 | 6 | 6 | 16 (16) | 6 (6) | 2 / 6 / 16 |
-| ws_354.jsonl (final state) | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 11 (5) | 1 / 9 / 20 |
-| ws_1310.jsonl (final state) | 1 (1) | 1 | 1 | 41 | 22 | 135 (116) | 11 (5) | 1 / 9 / 20 |
+| ws_354.jsonl (final state) | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 33 (16) | 1 / 33 / 69 |
+| ws_1310.jsonl (final state) | 1 (1) | 1 | 1 | 41 | 22 | 135 (116) | 33 (16) | 1 / 33 / 69 |
 
 ### detail_1xn-014.json.gz
 
@@ -224,12 +224,12 @@ Klasifikované trhy (s `Semantics`) a celkové trhy podľa evidence:
 
 | Záznam | Trhy | Typy trhov | Trhy so sémantikou (typy) |
 |---|---:|---:|---:|
-| detail_1xn-014.json.gz | 1706 | 193 | 38 (10) |
-| detail_1xn-022.json | 166 | 55 | 20 (5) |
-| detail_1xn-027.json | 214 | 95 | 38 (10) |
+| detail_1xn-014.json.gz | 1706 | 193 | 73 (23) |
+| detail_1xn-022.json | 166 | 55 | 70 (16) |
+| detail_1xn-027.json | 214 | 95 | 67 (21) |
 | detail_live_1xn-28z.json | 26 | 11 | 23 (8) |
-| detail_1xn-0bo.json[1371] | 41 | 22 | 11 (5) |
-| detail_1xn-0bo.json[896] | 41 | 22 | 11 (5) |
+| detail_1xn-0bo.json[1371] | 41 | 22 | 33 (16) |
+| detail_1xn-0bo.json[896] | 41 | 22 | 33 (16) |
 | overview_prematch.json | 177 | 4 | 177 (4) |
 | overview_live.json | 9 | 6 | 6 (3) |
 | overview_batching.json[1] | 3 | 3 | 3 (3) |
@@ -237,16 +237,17 @@ Klasifikované trhy (s `Semantics`) a celkové trhy podľa evidence:
 | overview_batching.json[3] | 6 | 6 | 6 (6) |
 | overview_batching.json[4] | 6 | 6 | 6 (6) |
 | overview_batching.json[5] | 6 | 6 | 6 (6) |
-| ws_354.jsonl (final state) | 41 | 22 | 11 (5) |
-| ws_1310.jsonl (final state) | 41 | 22 | 11 (5) |
+| ws_354.jsonl (final state) | 41 | 22 | 33 (16) |
+| ws_1310.jsonl (final state) | 41 | 22 | 33 (16) |
 
 Klasifikované pravidlá (`mapping.TYPE_RULES`, `mapping.NAME_RULES`, `mapping.TYPE_NAME_RULES`) a ich kľúče sú v `INTEGRATION.md` (sekcia „Mapovanie na kontrakt“). Dôkazná úroveň sa líši:
 
 - **Overené na záznamoch aj referenčnou vetvou:** hokej `0w-00`, `0w-0d`, `0w-01`, `0w-0f` (HAR live#896/live#1371/59 PRE-MATCH prehľadov); názvové pravidlá pre futbal `ufo:sprt:00`, tenis `0x`, stolný tenis `0j` a basketbal `0i` (overené 3. 11. 2026 na webe, nie v HAR).
+- **Doložené záznamami 23. 11. 2026** (detail_1xn-014/027/022/0bo; názov typu + `syntheticGroupKey` alebo tvar výsledkov overený proti starým cestám): futbal `00-2w` (2. polčas 1X2), `00-3b` (góly v 2. polčase), `00-2h`/`00-37` (polčasové handicapy), `00-61` (európsky handicap – orientácia: „0:1“ má cenu „2“ rovnakú ako dvojtip X2 v riadnom čase; 1xn-014 obe 1,32, 1xn-027 obe 1,72), `00-2j`/`00-2k`/`00-3c`/`00-3d` (tímové góly polčasov), `00-2n`/`00-3g` (polčasové BTTS); hokej `0w-0j` (tretinové 1X2), `0w-0o` (tretinové BTTS), `0w-0l` (góly v tretine), `0w-0m`/`0w-0n` (tímové góly v tretine), `0w-0r` (handicap v tretine), `0w-06`/`0w-08` (tímové góly zápasu, riadny čas) a `0w-0g`/`0w-0h` (tímové góly do rozhodnutia = vrátane predĺženia/nájazdov; ceny na rovnakých čiarach sa líšia od riadneho času), `0w-04` (handicap v zápase = riadny čas, group bez prípony incl.) a `0w-0e` (handicap do rozhodnutia = vrátane predĺženia; ceny na rovnakých čiarach rovnaké ako 0w-04, rozsah rozhoduje skupina).
 - **Prenesené z produkcie, vyhodnotenie neoverené** (`evidence = "legacy: surebet/providers/fortuna.py:<riadok>, vyhodnotenie neoverené"`): hokej `0w-05` (góly v riadnom čase → `rt_totals`), futbal `00-2d`, `00-03`, `00-01`, `00-0u`, `00-2i`, `00-10`, `00-13`, `00-1c`, `00-0b` a volejbalové pravidlá podľa názvu typu (`TYPE_NAME_RULES`, žiadny volejbalový záznam). Na záznamoch dávajú tie isté ceny ako produkčný provider (test `test_equivalence_recorded_details` s dvoma orákulami), no pravidlá vyhodnotenia stávkovky (90 min, predĺženie, push) neboli doložené zo stránky Fortuny. Tvar je kontrolovaný prísne: tímové góly len pri zhode názvu typu s tímom zápasu, handicap len pri presnom mene tímu, zrkadlovej čiare a zhode čiary v názve trhu (`test_mapping_production_rules_fail_closed`).
-- **Zámerne bez významu:** hokejové handicapy `0w-04`, `0w-0e` – produkčné pravidlo (`surebet/providers/fortuna.py:230`) na reálnych dátach nikdy nezabralo (NBSP v názvoch výsledkov), takže nemajú prevádzkovú históriu; `0w-02` bez remízy.
+- **Zámerne bez významu:** hokej `0w-02` stávka bez remízy – neoverené, či platí len riadny čas (engine hokejové DNB neporovnáva, preto otvoriť otázku dôkazu).
 
-Neklasifikované trhy: v golden futbale 183 typov (najčastejšie hráčske trhy `ufo:mtyp:00-ev`, `00-he`, `00-hf` … po 44×), v hokeji 50 typov. Hokejové `0w-04`, `0w-0e`, `0w-02` majú dôvod priamo v `KNOWN_UNMAPPED`; zvyšok nesie `note="typ trhu nie je overený"`. Také trhy sa zbierajú a počítajú, ale neporovnávajú. Na ich overenie treba nový HAR z reálnej stránky (detail futbal, tenis, basketbal, st. tenis, volejbal, hádzaná; PRE-MATCH aj LIVE) a nové pravidlá + testy (probe R4, `surebet/fortuna/README.md`) – **NEOVERENÉ**.
+Neklasifikované trhy: v golden futbale 172 typov (najčastejšie hráčske trhy `ufo:mtyp:00-ev`, `00-he`, `00-hf` ... po 44×), v hokeji 41 typov. Známe prípady s dôvodom v `KNOWN_UNMAPPED` (len `0w-02`); zvyšok nesie `note="typ trhu nie je overený"`. Také trhy sa zbierajú a počítajú, ale neporovnávajú. Na ich overenie treba nový HAR z reálnej stránky (detail futbal, tenis, basketbal, st. tenis, volejbal, hádzaná; PRE-MATCH aj LIVE) a nové pravidlá + testy (probe R4, `surebet/fortuna/README.md`) – **NEOVERENÉ**.
 
 ### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
 

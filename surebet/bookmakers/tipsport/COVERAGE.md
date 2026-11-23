@@ -1,18 +1,18 @@
 # Tipsport SK – pokrytie
 
-Posledné meranie: 16. 11. 2026 · zdroj čísel: záznamy vo `surebet/tipsport_feed/fixtures` (5. 11. 2026), `python -m surebet.ingestion evidence tipsport`
+Posledné meranie: 23. 11. 2026 · zdroj čísel: záznamy vo `surebet/tipsport_feed/fixtures` (5. 11. 2026), `python -m surebet.ingestion evidence tipsport`
 
 ## Zhrnutie
 
-Mapovanie je dokázané na záznamoch: všetkých 113 zápasov LE snímky, 111 po prehratí 65 udalostí, 286 trhov a 622 výberov prejde do kontraktu bez straty a 39 trhov dostane doložený význam (8 typov). Do arbitráže sa z LIVE záznamu dostane 32 zápasov / 34 trhov / 74 kurzov, v druhej nezávislej LIVE relácii 63 / 65 / 138. Predzápasové snímky (detail, TOP, päť ponúk) sa mapujú tiež bez straty, ale zdroj je zámerne nepoužiteľný, takže z nich do arbitráže nevstúpi nič. Proti skutočnej stránke nebolo nič z tohto overené a LIVE snímka LMEG obsahuje len 2–6 z desiatok trhov, ktoré stávkovka pri zápase uvádza – to je nameraná medzera, nie úplnosť.
+Mapovanie je dokázané na záznamoch: všetkých 113 zápasov LE snímky, 111 po prehratí 65 udalostí, 286 trhov a 622 výberov prejde do kontraktu bez straty a 118 trhov dostane doložený význam (17 typov). Do arbitráže sa z LIVE záznamu dostane 35 zápasov / 104 trhov / 215 kurzov, v druhej nezávislej LIVE relácii 67 / 207 / 425. Predzápasové snímky (detail, TOP, päť ponúk) sa mapujú tiež bez straty, ale zdroj je zámerne nepoužiteľný, takže z nich do arbitráže nevstúpi nič. Proti skutočnej stránke nebolo nič z tohto overené a LIVE snímka LMEG obsahuje len 2–6 z desiatok trhov, ktoré stávkovka pri zápase uvádza – to je nameraná medzera, nie úplnosť.
 
 ## Overené športy, súťaže, zápasy a trhy
 
 Tabuľka je výstup `python -m surebet.ingestion evidence tipsport` bez úprav (jeden riadok = jeden súbor záznamu):
 
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
-| live/entities_snapshot + odds_snapshot + updates_tezt.jsonl | 68 (68) | 9 | 35 | 207 | 36 | 451 (409) | 39 (8) | 32 / 34 / 74 |
-| live/live_capture_2026-11-05.jsonl | 100 (100) | 9 | 53 | 328 | 39 | 691 (618) | 75 (7) | 63 / 65 / 138 |
+| live/entities_snapshot + odds_snapshot + updates_tezt.jsonl | 68 (68) | 9 | 35 | 207 | 36 | 451 (409) | 118 (17) | 35 / 104 / 215 |
+| live/live_capture_2026-11-05.jsonl | 100 (100) | 9 | 53 | 328 | 39 | 691 (618) | 225 (18) | 67 / 207 / 425 |
 | prematch/match_detail_8424987.json | 1 (0) | 1 | 1 | 14 | 9 | 40 (40) | 2 (1) | 1 / 1 / 3 |
 | prematch/top_matches_context.json | 29 (0) | 3 | 7 | 56 | 3 | 139 (139) | 0 (0) | 0 / 0 / 0 |
 | prematch/offers/competition_6021.json | 8 (0) | 1 | 1 | 16 | 1 | 40 (39) | 8 (1) | 8 / 8 / 24 |
@@ -23,8 +23,8 @@ Tabuľka je výstup `python -m surebet.ingestion evidence tipsport` bez úprav (
 
 Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
 
-- LIVE `entities+odds+updates`: 9 natívnych športov, z toho `16`→soccer, `188`→esports, `23`→icehockey, `40`→tabletennis, `43`→tennis, `7`→basketball a `18`/`37`/`88` nezmapované (golf, snooker, bedminton). Kľúče v arbitráži: `h2h` 30, `1h_h2h` 2, `h2h_regtime` 2. Vyradené zápasy: `no_engine_markets` 27, `sport_unmapped` 5, `fixture_closed` 4. Vyradené trhy: `unclassified` 155, `market_suspended` 4, `engine_unsupported` 1 (basketbalový polčas – scanner ho neporovnáva). Najčastejšie neklasifikované typy: `WINNER_2W_SET` 28×, `WINNER_GAME` 22×, `ASIAN_TOTAL_WHOLE_MATCH_GAMS` 21×, `ASIAN_TOTAL_SET_GAMS` 17×, `ASIAN_TOTAL_WHOLE_MATCH_GOALS` 15×, `XTH_GOAL` 13×.
-- Druhá LIVE relácia `live_capture_2026-11-05.jsonl`: 100 zápasov, 328 trhov, 691 výberov, 75 trhov so sémantikou, do arbitráže 63/65/138. Nezávislá od prvej snímky (iný čas, iné zápasy) – potvrdzuje, že mapovanie nie je našité na jednu snímku.
+- LIVE `entities+odds+updates`: 9 natívnych športov, z toho `16`→soccer, `188`→esports, `23`→icehockey, `40`→tabletennis, `43`→tennis, `7`→basketball a `18`/`37`/`88` nezmapované (golf, snooker, bedminton). Kľúče v arbitráži: `h2h` 30, `games_totals` 20, `set1_h2h` 11, `set2_h2h` 10, `set1_games_totals` 8, `set2_games_totals` 8, `set2_pts_totals` 3, `1h_h2h` 2, `h2h_regtime` 2, `set1_pts_totals` 2, `set4_pts_totals` 2, `pts_ah` 1, `pts_totals` 1, `q2_h2h` 1, `q2_pts_totals` 1, `set3_h2h` 1, `set3_pts_totals` 1. Vyradené zápasy: `no_engine_markets` 24, `sport_unmapped` 5, `fixture_closed` 4. Vyradené trhy: `unclassified` 76, `market_suspended` 14. Najčastejšie neklasifikované typy: `WINNER_GAME` 22×, `ASIAN_TOTAL_WHOLE_MATCH_GOALS` 15×, `XTH_GOAL` 13×, `WINNER_3W_2W_2W_3U` 12× (ešporty majú len 1/2), `ASIAN_TOTAL_QUARTER_POINTS` 5× a `ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS` 5× (ešporty bez jednotky).
+- Druhá LIVE relácia `live_capture_2026-11-05.jsonl`: 100 zápasov, 328 trhov, 691 výberov, 225 trhov so sémantikou, do arbitráže 67/207/425. Nezávislá od prvej snímky (iný čas, iné zápasy) – potvrdzuje, že mapovanie nie je našité na jednu snímku (volleyball setové trhy má len táto relácia).
 - Detail `8424987` (hádzaná): 9 tabuliek → 14 trhov / 40 buniek; klasifikované 2 trhy (typ `WINNER_3W`: 1X2 a dvojitá šanca), do arbitráže 1 trh / 3 kurzy (`h2h_regtime`), dvojitá šanca je `engine_unsupported` (hádzaná ju scanner neporovnáva).
 - Ponuky: hádzaná `competition_6021` 8 zápasov → 8 trhov v arbitráži, `competition_9703` 5 → 5, `supersport_20` 21 → 17, ešporty `esporty_188` 54 zápasov → 49, florbal `florbal_14` 8 zápasov → 0 (`sport_unmapped`). TOP 29 zápasov → 0 (nemá identitu typu trhu).
 
@@ -44,7 +44,7 @@ Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
 | LIVE zápasy z LE snímky | áno, všetky (okrem pred začiatkom a ukončených ako LIVE cien) | `notStarted` nie sú LIVE ceny; ukončené sa posielajú ako `closed` a most ich vyradí |
 | LIVE trhy zobrazené na stránke | áno, všetky z LMEG snímky | detailové kanály (`LMJPID`, MID/UO) rozšírenie v bežnom režime neodoberá |
 | Ostatné LIVE event tables (server ich deklaruje) | **nie** | vyžadujú per-zápasový detail/socket; meraná medzera, nie tichý výpadok |
-| Prémiové trhy (totaly, handicapy, sety, gamy, hráčske) | áno, ale bez významu | chýba dôkaz o vyhodnotení; `KNOWN_UNMAPPED` pri každom type |
+| Prémiové trhy (totaly, handicapy, sety, gamy, hráčske) | čiastočne: sety/gamy/štvrtiny a basketbalové body vč. predĺženia majú význam; ostatné bez | chýba dôkaz o rozsahu (riadny čas vs. predĺženie) alebo o jednotke; `KNOWN_UNMAPPED`/`note` pri každom type |
 | 18 nemapovaných športov | áno, `sport_unmapped` | scanner ich nemá (florbal, futsal, box, golf, snooker…) |
 | PREMATCH katalóg, ponuky, TOP, detail | áno, snímky | zdroj je nepoužiteľný, do arbitráže nevstupuje |
 | Stávkové karty, tikety, prihlásenie | **nie** | mimo verejných dát a mimo pravidiel repozitára |
@@ -64,10 +64,14 @@ Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
 
 ## Sémantika trhov
 
-- **Klasifikované (4 pravidlá):** `WINNER_3W_2W_2W_3U`/`WINNER_3W`/`WINNER_WHOLE_MATCH` s výsledkami 1/0/2 → winner/3/match/regulation (`h2h` pri futbale, `h2h_regtime` pri hokeji, basketbale a hádzanej); `WINNER_3W_2W_2W_2U` a dvojcestná ponuka → winner/2/match/na (`h2h` pri tenise, stolnom tenise, ešportoch); `WINNER_HALFTIME` → winner/3/half1/regulation (`1h_h2h` pri futbale); sady 10/12/02 → double_chance/3/match/regulation (`dc` pri futbale a hokeji).
-- **Dôkaz:** sada výsledkov v dátach (1/0/2 alebo 1/2 alebo 10/12/02), kód trhu a pri polčase label `1.pol`/názov tabuľky. Futbalový 1X2 a dvojitú šancu prevzal legacy provider (`providers/tipsport_sk_live.py:1-10`) – voči pravidlám Tipsportu **NEOVERENÉ**.
-- **Neklasifikované (14 typov v LIVE zázname, 8 v detaile):** najčastejšie `WINNER_2W_SET` (28×), `WINNER_GAME` (22×), `ASIAN_TOTAL_WHOLE_MATCH_GAMS` (21×), `ASIAN_TOTAL_SET_GAMS` (17×), `ASIAN_TOTAL_WHOLE_MATCH_GOALS` (15×), `XTH_GOAL` (13×); v detaile `ASIAN_TOTAL-1/1` (3×), `TOTAL_PARTICIPANT-1/1` (2×), `WINNER_3W-1/2` (2× – polčas detailu nesie poradové čísla ponuky, nie kódy výsledkov). Každý typ má dôvod v `mapping.KNOWN_UNMAPPED` a v `note` trhu.
-- Na overenie by bolo treba: pravidlá Tipsportu pre riadny čas/obdobie (futbalové totaly a handicapy), vyhodnotenie setu/gamu, a druhý zdroj s rovnakým kľúčom. Trhy bez sémantiky sa zbierajú a počítajú, len sa neporovnávajú.
+- **Klasifikované (5 rodín pravidiel):**
+  1. Víťaz zápasu/segmentu: `WINNER_3W_2W_2W_3U`/`WINNER_3W`/`WINNER_WHOLE_MATCH` s výsledkami 1/0/2 → winner/3/match/regulation (`h2h` pri futbale, `h2h_regtime` pri hokeji, basketbale a hádzanej); `WINNER_3W_2W_2W_2U` a dvojcestná ponuka → winner/2/match/na (`h2h` pri tenise, stolnom tenise, ešportoch); `WINNER_HALFTIME` → winner/3/half1/regulation (`1h_h2h` pri futbale).
+  2. Dvojitá šanca: sady 10/12/02 → double_chance/3/match/regulation (`dc` pri futbale a hokeji).
+  3. Víťaz setu/štvrtiny: `WINNER_2W_SET` (tennis, tabletennis, volleyball) → winner/2/setN/na (`setN_h2h`); `WINNER_QUARTER` (basketbal, 3-cestný s remízou) → winner/3/quarterN/regulation (`qN_h2h`). Obdobie je z natívneho `label` („2.s“/„2.št“), nie z čísla skupiny.
+  4. Čiarové trhy: `ASIAN_TOTAL_WHOLE_MATCH_GAMS`/`ASIAN_TOTAL_SET_GAMS` (tenis, gamy), `ASIAN_TOTAL_SET_POINTS` (stolný tenis, volejbal, body), `ASIAN_TOTAL_QUARTER_POINTS` (basketbal, body štvrtiny), `ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS` (basketbal, body vrátane predĺženia) a `ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME` (basketbal, handicap vrátane predĺženia). Bunky nesú rolu a čiaru (`- N`/`+ N`, `1 (+ N)`/`2 (- N)`); obe strany musia dať zrkadlovú čiaru.
+- **Dôkaz:** sada výsledkov v dátach (1/0/2, 1/2 alebo 10/12/02), kód typu trhu, natívny `label` segmentu a tvar buniek (`- N`/`+ N`, `1 (+ N)`/`2 (- N)`, zrkadlo). Predĺženie sa berie len z typu/názvu („…WITH_OVERTIME…“, „vrátane predĺženia“). Futbalový 1X2 a dvojitú šancu prevzal legacy provider (`providers/tipsport_sk_live.py:1-10`) – voči pravidlám Tipsportu **NEOVERENÉ**.
+- **Neklasifikované (8 typov v LIVE zázname, 8 v detaile):** najčastejšie `WINNER_GAME` (22×, vyhodnotenie gamu nie je doložené), `ASIAN_TOTAL_WHOLE_MATCH_GOALS` (15× – futbal zakázaný `AGENTS.md`, hokej bez doloženého rozsahu, ešporty bez jednotky), `XTH_GOAL` (13×), `WINNER_3W_2W_2W_3U` s výsledkami 1/2 (12×, ešporty), `ASIAN_TOTAL_QUARTER_POINTS` a `ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS` pre ešporty (po 5×). V detaile `ASIAN_TOTAL-1/1`/`TOTAL_PARTICIPANT-1/1`/`ASIAN_HANDICAP_2W_AWAY-1/1` (hádzaná, rozsah riadny čas vs. predĺženie nie je doložený), `WINNER_3W-1/2` (polčas nesie poradové čísla ponuky) a `WINNER_WHOLE_MATCH` s výsledkami `10/02` (neúplná dvojitá šanca – chýba `12`). Každý typ má dôvod v `mapping.KNOWN_UNMAPPED` alebo v `note` trhu.
+- Na overenie by bolo treba: pravidlá Tipsportu pre rozsah (riadny čas vs. predĺženie) hokejových/hádzaných totalov a handicapov, vyhodnotenie setu/gamu a druhý zdroj s rovnakým kľúčom. Trhy bez sémantiky sa zbierajú a počítajú, len sa neporovnávajú.
 
 ### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
 
@@ -88,7 +92,7 @@ Všetkých 5 profilov Tipsportu zostáva na `unverified`; žiadna kombinácia ni
 ## Neznáme, medzery a nepodporované
 
 - **NEOVERENÉ:** správanie živej stránky (limity, 401/403/429, WS handshake), rýchlosť a úplnosť LIVE snímky v čase, či zápas prejde PREMATCH→LIVE s tým istým `matchId`, či PREMATCH `pagination.nextPage` niekedy platí, význam `count`/`treeAvailable` v katalógu, `dateClosed` pri LIVE (začiatok vs. uzávierka).
-- **Nepodporované:** per-zápasové detailové kanály, merací režim kapacity,historické kurzy, stávkové karty; PREMATCH v arbitráži; totaly/handicapy/sety/hráčske trhy; `refresh`/`boost` pred odoslaním tipu.
+- **Nepodporované:** per-zápasové detailové kanály, merací režim kapacity,historické kurzy, stávkové karty; PREMATCH v arbitráži; futbalové/hokejové totaly a handicapy, hráčske trhy; `refresh`/`boost` pred odoslaním tipu.
 - **Medzery, ktoré adaptér hlási v `gaps`:** LIVE snímka obsahuje len trhy zobrazené na stránke (nie všetky `countEventTables`), zápasy pred začiatkom sa neexportujú, PREMATCH je nepoužiteľný, TOP nemá identitu typu trhu, stránkovanie ponuky nie je overené.
 - **Predzápasový detail bez `countEventTables`:** detail odpoveď počet trhov neuvádza, preto `declared_markets=None` a úplnosť sa opiera o to, že detail je autoritatívny zoznam tabuliek.
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 
-from .markets import split_prefix
+from .markets import leg_key, parse
 
 log = logging.getLogger("surebet.settlement")
 
@@ -40,15 +40,15 @@ _EXTENSION = frozenset({"icehockey", "basketball", "handball", "esports"})
 
 
 def market_family(market: str) -> str:
-    """Rodina trhu pre rozsahy D5: crossot_home -> crossot, h2h_regtime -> h2h, rt_ah_-1.5 -> ah."""
-    _, base = split_prefix(market)
-    return base.split("_", 1)[0]
+    """Rodina trhu pre rozsahy D5: crossot_home -> crossot, h2h_regtime -> h2h, rt_ah_-1.5 -> ah,
+    2h_totals_1.5 -> totals, totals_2.0~totals_3.0 -> totals (pár čiar má obe nohy v jednej rodine)."""
+    return parse(leg_key(market, "over")).family.split("_", 1)[0]
 
 
 def risk_lines(market: str, sport: str) -> list[str]:
     """Kódy rizík, ktoré sa otvárajú pri kombinácii dvoch stávkoviek na jednej rodine trhu."""
     fam = market_family(market)
-    if sport in _INDIVIDUAL and fam in ("h2h", "set1"):     # víťaz / víťaz setu bez remízy
+    if sport in _INDIVIDUAL:                                # odstúpenie: víťaz, sety, gemy aj body
         return ["retirement", "player_not_starting", "min_duration"]
     if sport in _EXTENSION and fam == "h2h":                # h2h bez rt_ = víťaz aj s OT, podľa stávkovky
         return ["regulation_vs_overtime"]

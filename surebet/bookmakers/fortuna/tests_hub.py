@@ -125,15 +125,18 @@ def test_golden_detail_reaches_remote_store_in_full() -> None:
     events, report = wire.export_events(live=False, now=clock())
     assert len(events) == 1, report.as_dict()
     assert report.markets == feed.GOLDEN_MARKETS
-    # 21 trhov má doložený význam (1X2, polčas, dvojtip, bez remízy, BTTS, počty gólov); 14 z nich porovná
-    # engine, 7 celých čiar vyradí ako engine_unsupported. Tímové trhy sa NEzaradia: syntetický zápas má
-    # iné mená tímov než telo detailu (Turecko – Belgicko) a mapovanie vtedy zlyhá do bezpečného stavu.
+    # 44 trhov má doložený význam (1X2, polčasy 1./2., dvojtip, bez remízy, BTTS, počty gólov,
+    # polčasové handicapy a tímové góly, európske handicapy vrátane polčasov); všetky exportuje.
+    # Tímové trhy sa NEzaradia: syntetický zápas má iné mená tímov než telo detailu (Turecko – Belgicko)
+    # a mapovanie zlyhá do bezpečného stavu.
     classified = sum(1 for market in fixture.markets if market.semantics is not None)
-    assert classified == 21 and report.market_rejections["engine_unsupported"] == 7, dict(report.market_rejections)
-    assert report.markets_exported == 14 and report.quotes == 31
-    assert set(events[0].markets) >= {"h2h", "1h_h2h", "dc", "dnb", "btts", "totals_2.5", "1h_totals_0.5"}
+    assert classified == 44 and "engine_unsupported" not in report.market_rejections, dict(report.market_rejections)
+    assert report.markets_exported == 44 and report.quotes == 101
+    assert set(events[0].markets) >= {"h2h", "1h_h2h", "dc", "dnb", "btts", "totals_2.5", "1h_totals_0.5",
+                                      "totals_2.0", "2h_totals_1.5", "1h_btts", "eh_-1.0", "1h_ah_+0.5",
+                                      "1h_eh_-1.0", "2h_eh_+1.0"}
     assert sum(report.unclassified.values()) == feed.GOLDEN_MARKETS - classified
-    assert not any(key.startswith(("home_", "away_", "ah_")) for key in events[0].markets)
+    assert not any(key.startswith(("home_", "away_")) for key in events[0].markets)
     assert report.markets_exported + sum(report.market_rejections.values()) == report.markets
 
 
@@ -266,8 +269,8 @@ def test_prematch_stale_beyond_double_tier_is_reported() -> None:
     clock.set(1000.0 + fixture.max_age + 1)
     feed.Flow(feed._source(tab=9), at=clock()).connect(at=clock()).heartbeat(at=clock()).ingest(hub)
     events, report = wire.export_events(live=False, now=clock())
-    assert events == [] and report.market_rejections["stale"] == 14     # všetky porovnateľné trhy (pozri vyššie)
-    assert sum(report.unclassified.values()) == feed.GOLDEN_MARKETS - 21
+    assert events == [] and report.market_rejections["stale"] == 44     # všetky porovnateľné trhy (pozri vyššie)
+    assert sum(report.unclassified.values()) == feed.GOLDEN_MARKETS - 44
     # zápas ostáva v zdroji, len jeho trhy nesú dôvod – nie tiché zmiznutie
     assert next(view for view in wire.store.sources(INFO.bookmaker) if view.source == PREMATCH).fixtures
     assert hub.status()["fixtures_total"] == 1

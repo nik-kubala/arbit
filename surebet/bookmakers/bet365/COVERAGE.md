@@ -443,6 +443,33 @@ Jediné pravidlo je natívny futbalový typ 40, presne výsledky 1/X/2, celkový
 
 [Pravidlá hokeja](https://help.bet365.com/s/en/sportsrules/ice-hockey) rozlišujú predĺženie, nájazdy aj súťažné výnimky. Chýba doložené spojenie konkrétnych nepomenovaných stĺpcov s týmto vyhodnotením; samotný názov „víťaz“ nestačí. Pred rozšírením pravidiel treba doplniť dôkaz pre konkrétny natívny typ, poradie tímov a výnimky. Odmietnutia a najčastejšie neklasifikované typy sú vyššie bez prepisovania počtov.
 
+Cieľavedomé preskúmanie (23. 11. 2026, iba offline záznamy) ďalších natívnych futbalových typov skončilo bez
+nového pravidla – každý dôvod odmietnutia je presný v `KNOWN_UNMAPPED` (`mapping.py`) a v dôvodoch trhov v
+tabuľkách vyššie:
+
+- **981 góly Over/Under** – stĺpce `Over` a `Under` sú v ZAP strome dva samostatné trhy (každý s jediným
+  výberom); čiara je len v zástupnom riadku `PC148397568;NA=2.5` viazanom na ID výberu. Zároveň v repozitári
+  niet doložených bet365 pravidiel pre vyhodnotenie gólov (rules dôkaz pokrýva len výsledok zápasu).
+  Klasifikácia by si vyžadovala spojenie stĺpcov do jedného trhu a dôkaz 90-minútového rozsahu – obe chýbajú.
+- **10150 oba tímy skórujú, 10544 stávka bez remízy** – kódy `N2` v riadkoch chýbajú (roly by boli len z mena
+  výberu); pri 10544 navyše niet doloženého pravidla vrátenia vkladu pri remíze. Rules dôkaz v repozitári
+  pokrýva výhradne výsledok zápasu (typ 40), nie tieto rodiny.
+- **10114 dvojitá šanca** – kódy `N2` 1X/X2/12 sú v zázname `/partial`, ale snímka nemá viazanie trhu na súťaž
+  (`EV` bez `CC`; súťaž vieznie len v `CL.L3`, ktoré classify dnes nedostáva) ani účastníkov, a vyhodnotenie
+  dvojitej šance pre bet365 nie je v repozitári doložené.
+- **171 / 10204 / 178002 / 178004 handicapy** – 171 sú tri samostatné stĺpce (Wales/Tie/Portugal, každý s
+  vlastnou čiarou v `HD`), 10204 má viac čiar na stĺpec, 178002/178004 sú stĺpce tímov s rôznymi čiarami
+  bez zrkadlového dôkazu. Konvencia `HD` remízového stĺpca ani zrkadlovosť čiar nie sú záznamom doložené
+  a žiadny z nich nie je jeden trh s kompletnou sadou výsledkov. Cenová koherencia nie je dôkaz.
+
+Strata zápasov z LIVE prehľadov (`no_participants`, `no_start`) z existujúcich polí opraviteľná nie je:
+v `OVInPlay` snímke nemá ani jeden zo 188 riadkov `EV` pole `BC` (začiatok) ani `N2`/`N3` (účastníci) –
+0/188 s obomi; mená sú len vo formáte „A v B“ v `NA`, ktorého rozdelenie na domáceho/hosta sa nedomýšľa
+(môže závisieť od miestnych nastavení/súťaže a most aj tak takéto zápasy odmietne pre `no_start`).
+Hokejový InPlay: 19/145 riadkov `EV` má `BC`, ale 0/145 `N2`+`N3`, čiže ani tu účastníkov niet.
+Prematch `/partial` snímky nemajú identitu účastníkov zámerne – za behu ich dopĺňa hub `_merge` z HTTP
+metadát rovnakého zápasu, čo izolované meranie nereprezentuje.
+
 ### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
 
 | Šport | Rodina | Doložené faktory | Dôkaz |

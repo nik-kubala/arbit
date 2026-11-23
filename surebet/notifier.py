@@ -8,7 +8,8 @@ import logging
 import requests
 from dataclasses import replace
 
-from .markets import format, parse
+from .ingestion.semantics import SPORTS
+from .markets import MarketKey, format, is_half, leg_key, line_text, parse
 from .models import Surebet
 
 log = logging.getLogger(__name__)
@@ -24,15 +25,80 @@ def _book_label(label: str, bookmaker: str) -> str:
     return label
 
 
+# Pôvodné tvary kľúčov majú pinované popisy (label_golden); ostatné tvary popisuje _generic_label.
+_LEGACY_PERIODS = frozenset({"match", "half1", "regtime", "sets", "set1"})
+_SEGMENT = {"half1": "1. polčas", "half2": "2. polčas", **{f"quarter{i}": f"{i}. štvrtina" for i in range(1, 5)},
+            **{f"period{i}": f"{i}. tretina" for i in range(1, 4)}, **{f"set{i}": f"{i}. set" for i in range(1, 8)},
+            **{f"map{i}": f"{i}. mapa" for i in range(1, 6)}}
+_NOUN = {"": "gólov", "pts": "bodov", "games": "gemov"}
+
+
+def _generic(mk: MarketKey) -> bool:
+    """Tvar kľúča mimo pôvodných popisov: nové úseky, gemy, európsky handicap, celá/štvrtinová čiara, viac predpôn."""
+    if mk.way == 0:
+        return False
+    return (mk.family == "eh" or mk.unit == "games" or mk.period not in _LEGACY_PERIODS
+            or (mk.line is not None and not is_half(mk.line))
+            or (mk.unit == "pts" and (mk.family != "totals" or mk.period != "match" or bool(mk.side)))
+            or (bool(mk.side) and mk.period != "match"))
+
+
+def _scope(mk: MarketKey, sport: str) -> str:
+    if mk.period == "regtime":
+        return " (riadny čas)"
+    sp = SPORTS.get(sport)
+    return " (vrátane predĺženia)" if mk.period == "match" and sp and sp.overtime else ""
+
+
+def _generic_label(mk: MarketKey, outcome: str, sport: str, home: str, away: str) -> str:
+    team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
+    seg = _SEGMENT.get(mk.period, "")
+    seg = f"{seg}: " if seg else ""
+    scope = _scope(mk, sport)
+    if mk.family == "totals":
+        noun = "setov" if mk.period == "sets" else _NOUN.get(mk.unit, "")
+        who = ""
+        if mk.side:
+            who = " tímu " + ((home if mk.side == "home" else away) or ("domácich" if mk.side == "home" else "hostí"))
+        return (f"{seg}Počet {noun}{who}{scope}: {'Viac' if outcome == 'over' else 'Menej'} ako "
+                f"{line_text(mk.line or 0)}")
+    if mk.family == "ah":
+        noun = "setov" if mk.period == "sets" else {"pts": "bodov", "games": "gemov"}.get(mk.unit, "")
+        line = (mk.line or 0) if outcome == "home" else -(mk.line or 0)
+        return f"{seg}Handicap{' ' + noun if noun else ''}{scope}: {team} {line_text(line, True)}"
+    if mk.family == "eh":
+        pick = {"home": f"1 – {team}", "draw": "X – Remíza", "away": f"2 – {team}"}.get(outcome, outcome)
+        return f"{seg}Európsky handicap domácich {line_text(mk.line or 0, True)}{scope}: {pick}"
+    if mk.family == "btts":
+        return seg + OUTCOME_LABELS.get(outcome, outcome)
+    if mk.family == "h2h":
+        return f"{seg}{'Remíza' if outcome == 'draw' else 'Víťaz: ' + team}"
+    return seg + OUTCOME_LABELS.get(outcome, outcome)
+
+
+def _generic_market(mk: MarketKey) -> str:
+    side = {"home": "Domáci ", "away": "Hostia "}.get(mk.side, "")
+    noun = "Sety " if mk.period == "sets" else {"pts": "Body ", "games": "Gemy "}.get(mk.unit, "")
+    fam = {"totals": f"O/U {line_text(mk.line or 0)}", "ah": f"AH {line_text(mk.line or 0, True)}",
+           "eh": f"EH {line_text(mk.line or 0, True)}", "h2h": "víťaz", "btts": "Oba tímy dajú gól"}
+    seg = _SEGMENT.get(mk.period, "")
+    rt = " (riadny čas)" if mk.period == "regtime" else ""
+    return f"{seg + ' ' if seg else ''}{side}{noun}{fam.get(mk.family, mk.family)}{rt}"
+
+
 def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
     """Popis výsledku do správy. Štruktúru kľúča (predpony, rodina, čiara) rozoberá jediný
     kodek markets.parse/format (WP3.2); h2h_regtime je výnimočný kľúč bez rt_ predpony,
     takže ide chvostom, rovnako ako v pôvodnej reťazcovej verzii."""
-    mk = parse(market)
+    mk = parse(leg_key(market, outcome))   # pár čiar `a~b`: popis nohy v jej vlastnom trhu
+    if _generic(mk):
+        return _generic_label(mk, outcome, sport, home, away)
+    market = leg_key(market, outcome)
     base = format(replace(mk, period="match", unit="", side=""))   # trh bez predpôn obdobia/jednotky/strany
     team = (home if outcome == "home" else away) or ("Domáci" if outcome == "home" else "Hostia")
     if mk.unit == "pts":                    # volejbal: počet bodov v celom zápase
-        return f"Počet bodov v zápase: {'Viac' if outcome == 'over' else 'Menej'} ako {mk.line or 0}"
+        return (f"Počet bodov v zápase: {'Viac' if outcome == 'over' else 'Menej'} ako {mk.line or 0}"
+                + _scope(mk, sport))
     if mk.period == "set1":                 # tenis, volejbal: víťaz 1. setu
         return f"Víťaz 1. setu: {team}"
     if mk.period == "half1":
@@ -79,14 +145,20 @@ def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str
 
 
 SPORT_NAMES = {"soccer": "Futbal", "tennis": "Tenis", "icehockey": "Hokej", "tabletennis": "Stolný tenis",
-               "volleyball": "Volejbal", "esports": "Esporty", "basketball": "Basketbal"}
+               "volleyball": "Volejbal", "esports": "Esporty", "basketball": "Basketbal", "handball": "Hádzaná"}
 DC_LABELS = {"1X": "1X (domáci/remíza)", "X2": "X2 (remíza/hostia)", "12": "12 (bez remízy)"}
 
 
 def market_label(market: str) -> str:
     """Krátky názov trhu (panel, história, „ďalšie čiary“). Kľúč rozoberá markets.parse (WP3.2);
     kombinované trhy (cross_home…) nesú celý kľúč v family – slovníky zostávajú bez zmeny."""
+    if "~" in market:                # pár čiar: horná noha (over/domáci) + dolná noha (under/hostia)
+        upper, lower = market.split("~", 1)
+        hi, lo = ("viac", "menej") if parse(upper).family == "totals" else ("domáci", "hostia")
+        return f"{market_label(upper)} {hi} + {market_label(lower)} {lo}"
     mk = parse(market)
+    if _generic(mk):
+        return _generic_market(mk)
     base = format(replace(mk, period="match", unit="", side=""))   # trh bez predpôn ako kedysi rekurzia
     if mk.family == "h2h" and mk.period == "regtime":
         return "1X2 riadny čas"          # kľúč bez rt_ predpony – ako kedysi koniec reťazca

@@ -13,12 +13,13 @@ a dôvod v `note`. Kľúče scannera (h2h, totals_2.5 …) sem nepatria – vzni
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping
 
-from ...ingestion.contract import (CLOSED, DOUBLE_CHANCE, MATCH, NOT_APPLICABLE, OPEN, REGULATION, SUSPENDED,
-                                   WINNER, Fixture, Market, Selection, Semantics)
+from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, HANDICAP, MATCH, NOT_APPLICABLE, OPEN, OVERTIME,
+                                   REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection, Semantics)
 
 SITE = "https://www.tipsport.sk"
 
@@ -43,6 +44,14 @@ LABELS_DOUBLE_CHANCE = frozenset({"10", "12", "02"})
 ROLES_3WAY = {"1": "home", "0": "draw", "2": "away"}
 ROLES_2WAY = {"1": "home", "2": "away"}
 ROLES_DOUBLE_CHANCE = {"10": "1X", "12": "12", "02": "X2"}
+
+# Bunky čiarových trhov LIVE nesú rolu v labeli, nie v mene tímu:
+# `- 2.5` / `+ 2.5` = under/over, `1 (+ 15.5)` / `2 (- 15.5)` = domáci/hostia + čiara domácich.
+# Obe bunky musia po prečítaní dať tú istú čiaru so zrkadlovým znamienkom, inak trh nemá význam.
+_TOTALS_LABEL = re.compile(r"^([+-])\s*([0-9]+(?:\.[0-9]+)?)$")
+_HANDICAP_LABEL = re.compile(r"^([12])\s*\(\s*([+-])\s*([0-9]+(?:\.[0-9]+)?)\s*\)$")
+# Segment trhu je v `label` ("2.s" -> set2, "1.št" -> quarter1); nezachytený tvar = bez významu.
+_SEGMENT = {"set": re.compile(r"^([1-7])\.s$"), "quarter": re.compile(r"^([1-4])\.št$")}
 
 _CONTACT = frozenset({"soccer", "icehockey", "basketball", "handball"})   # športy s remízou v riadnom čase
 _HALF = frozenset({"soccer", "basketball", "handball"})                   # športy s doloženým polčasom
@@ -76,6 +85,66 @@ _RHALF = Rule(LABELS_3WAY, _WINNER_3_HALF, _HALF, ROLES_3WAY,
               "natívny typ WINNER_HALFTIME / tabuľka „Výsledok 1. polčasu“ s labelom 1.pol; "
               "obdobie je v kóde trhu, nie odvodené z poradia")
 
+
+@dataclass(frozen=True)
+class LinedRule:
+    """Čiarový trh (totaly/handicap): rodina natívneho typu -> jednotka, šport, rozsah a obdobie."""
+    family: str              # TOTALS / HANDICAP
+    unit: str                # games / points
+    sports: frozenset[str]
+    scope: str               # REGULATION / OVERTIME / NOT_APPLICABLE
+    period_from: str         # "match" (bez segmentu) / "set" / "quarter" (z `label`)
+    evidence: str
+
+
+@dataclass(frozen=True)
+class WinnerSetRule:
+    """Víťaz segmentu (set/štvrtina): presná sada labelov -> dvoj-/trojcestný význam s obdobím zo segmentu."""
+    labels: frozenset[str]
+    way: int
+    sports: frozenset[str]
+    period_from: str
+    scope: str
+    evidence: str
+
+
+# Čiarové trhy: kľúč = rodina natívneho typu (`family(code)`). Dôkaz je v type, názve trhu a bunkách;
+# jednotka a rozsah sa neodhadujú. Predĺženie sa klasifikuje len tam, kde ho typ/názov výslovne uvádza.
+LINED: dict[str, LinedRule] = {
+    "ASIAN_TOTAL_WHOLE_MATCH_GAMS": LinedRule(
+        TOTALS, "games", frozenset({"tennis"}), NOT_APPLICABLE, "match",
+        "typ …WHOLE_MATCH_GAMS a názov „Počet gamov v zápase“; bunky „- N“/„+ N“ (Menej/Viac), tenis "
+        "nemá predĺženie → rozsah na"),
+    "ASIAN_TOTAL_SET_GAMS": LinedRule(
+        TOTALS, "games", frozenset({"tennis"}), NOT_APPLICABLE, "set",
+        "typ …SET_GAMS, bunky „- N“/„+ N“; obdobie z `label` „N.s“ (long_label „Počet gamov v N. sete“)"),
+    "ASIAN_TOTAL_SET_POINTS": LinedRule(
+        TOTALS, "points", frozenset({"tabletennis", "volleyball"}), NOT_APPLICABLE, "set",
+        "typ …SET_POINTS, bunky „- N“/„+ N“; obdobie z `label` „N.s“ (long_label „Počet bodov v N. sete“)"),
+    "ASIAN_TOTAL_QUARTER_POINTS": LinedRule(
+        TOTALS, "points", frozenset({"basketball"}), REGULATION, "quarter",
+        "typ …QUARTER_POINTS, bunky „- N“/„+ N“; obdobie z `label` „N.št“ (long_label „Počet bodov v N. "
+        "štvrtine“); štvrtina je vždy riadny čas (segment nemôže obsahovať predĺženie)"),
+    "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS": LinedRule(
+        TOTALS, "points", frozenset({"basketball"}), OVERTIME, "match",
+        "typ aj názov „Počet bodov vrátane predĺženia“ → rozsah predĺženie (OVERTIME); bunky „- N“/„+ N“"),
+    "ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME": LinedRule(
+        HANDICAP, "points", frozenset({"basketball"}), OVERTIME, "match",
+        "typ …HANDICAP_WHOLE_MATCH_WITH_OVERTIME, názov „Handicap vrátane predĺženia“; bunky "
+        "„1 (+ N)“/„2 (- N)“ = domáci/hostia so zrkadlovou čiarou → rozsah predĺženie"),
+}
+
+# Víťaz segmentu: kľúč = rodina natívneho typu; obdobie zo segmentu, nie z čísla skupiny.
+WINNER_SEGMENTS: dict[str, WinnerSetRule] = {
+    "WINNER_2W_SET": WinnerSetRule(
+        LABELS_2WAY, 2, frozenset({"tennis", "tabletennis", "volleyball"}), "set", NOT_APPLICABLE,
+        "typ WINNER_2W_SET a bunky 1/2 (bez remízy); obdobie z `label` „N.s“ (long_label „Víťaz N. setu“)"),
+    "WINNER_QUARTER": WinnerSetRule(
+        LABELS_3WAY, 3, frozenset({"basketball"}), "quarter", REGULATION,
+        "typ WINNER_QUARTER, bunky 1/0/2 vrátane „Remíza“; obdobie z `label` „N.št“ (long_label „Výsledok "
+        "N. štvrtiny“); remíza v štvrtine existuje len v riadnom čase, preto 3-cestný"),
+}
+
 # Kľúč = (rodina natívneho typu trhu, presný názov trhu alebo None). Rodina vzniká z kódu odrezaním
 # čísla skupiny/tabuľky ("WINNER_3W-1/1" -> "WINNER_3W"); číslo skupiny sa v záznamoch mení rovnako pre
 # celý zápas aj pre polčas, preto sa ním obdobie nedá určiť (rozhoduje názov tabuľky).
@@ -87,37 +156,38 @@ RULES: dict[tuple[str, str | None], tuple[Rule, ...]] = {
     ("WINNER_3W", "Výsledok zápasu"): (_R3, _RDC),              # PREMATCH detail eventStatId
 }
 # Typy, ktoré poznáme a zámerne neklasifikujeme – konkrétny dôvod namiesto všeobecného „neoverené“.
+# Typy s pravidlom (RULES/LINED/WINNER_SEGMENTS) tu nie sú: keby dáta mali inú sadu výsledkov, classify
+# vráti konkrétny dôvod sám (neočakávaná/neúplná sada), nikdy tichý preklep.
 KNOWN_UNMAPPED: dict[str, str] = {
-    "ASIAN_TOTAL": "počet gólov/bodov s čiarou v labeli; pravidlo 90 minút ani jednotka pre scanner "
-                   "nie sú doložené (AGENTS.md: futbalové totals sa neposielajú)",
-    "ASIAN_HANDICAP_2W_AWAY": "handicap s čiarou a znamienkom v mene výberu; smer a rozsah nie sú doložené",
-    "TOTAL_PARTICIPANT": "počet gólov jedného tímu; tímové totaly scanner porovnáva len pri futbale, "
-                         "ktorý tu nie je doložený",
+    "ASIAN_TOTAL": "detail hádzanej: počet gólov s čiarou v mene bunky; rozsah (riadny čas vs. predĺženie) "
+                   "nie je doložený",
+    "ASIAN_HANDICAP_2W_AWAY": "detail hádzanej: handicap s čiarou v mene výberu; rozsah riadny čas vs. "
+                              "predĺženie nie je doložený",
+    "TOTAL_PARTICIPANT": "detail hádzanej: počet gólov jedného tímu; rozsah riadny čas vs. predĺženie nie je "
+                         "doložený",
     "BOTH_SHOOTS_X_GOALS": "obaja dajú aspoň X gólov (prah je v názve boxu), nie štandardné „obaja dajú“",
+    "BOTH_SHOOT_GOALS": "každý tím dá aspoň 1 gól (= „obaja dajú“); pre futbal to kriticky závisí od "
+                        "nepotvrdeného 90-minútového pravidla (AGENTS.md), pre hokej taký trh v záznamoch nie je",
     "HALFTIME_VS_FULLTIME": "polčas a výsledok zápasu spolu; scanner takú rodinu nepozná",
     "HALFTIME_OR_FULLTIME": "polčas alebo výsledok zápasu; scanner takú rodinu nepozná",
-    "WINNER_2W_SET": "víťaz konkrétneho setu (label 1.s…4.s); vyhodnotenie setu vrátane tajbrejku "
-                     "nie je v repozitári doložené",
-    "WINNER_2W_FRAME": "víťaz framu v snookri; setová rodina pre snooker neexistuje",
+    "WINNER_2W_FRAME": "víťaz framu v snookri; snooker nie je šport scannera",
     "WINNER_2W_MAP": "víťaz mapy; mapy sú jednotka, ktorú scanner neporovnáva",
     "WINNER_GAME": "víťaz gamu v tenise; vyhodnotenie gamu nie je doložené",
-    "WINNER_QUARTER": "víťaz štvrtiny; scanner neporovnáva štvrtiny",
     "WINNER_RACE": "víťaz turnaja (golf, 9 účastníkov), nie zápas dvoch strán",
     "XTH_GOAL": "kto dá N-tý gól zápasu; nie je víťaz zápasu",
-    "ASIAN_TOTAL_QUARTER_POINTS": "počet bodov v štvrtine; scanner neporovnáva štvrtiny",
-    "ASIAN_TOTAL_SET_POINTS": "počet bodov v sete; scanner porovnáva len celozápasové jednotky",
-    "ASIAN_TOTAL_SET_GAMS": "počet gamov v sete; scanner porovnáva len celozápasové jednotky",
-    "ASIAN_TOTAL_WHOLE_MATCH_GAMS": "počet gamov za zápas; pravidlo (setová jednotka) nie je pre scanner doložené",
-    "ASIAN_TOTAL_WHOLE_MATCH_FRAMES": "počet framov za zápas; scanner framy neporovnáva",
-    "ASIAN_TOTAL_WHOLE_MATCH_POINTS": "počet bodov za zápas; scanner túto jednotku neporovnáva",
-    "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS": "počet bodov vrátane predĺženia; kombinácia s predĺžením "
-                                                   "nie je pre scanner doložená",
-    "ASIAN_TOTAL_HALFTIME_POINTS": "počet bodov v polčase; polčasový total nie je pre scanner doložený",
-    "ASIAN_TOTAL_HALFTIME_GOALS": "počet gólov v polčase; polčasový total nie je pre scanner doložený",
-    "ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME": "handicap vrátane predĺženia; typ to síce hovorí, ale "
-                                                "znamienko ani rozsah nie sú doložené",
+    "ASIAN_TOTAL_WHOLE_MATCH_FRAMES": "počet framov za zápas (snooker); scanner framy neporovnáva",
+    "ASIAN_TOTAL_WHOLE_MATCH_POINTS": "počet bodov za zápas; jednotka bodov pre tento typ nie je pre scanner doložená",
+    "TOTAL_ROUNDS_MAP_ROUNDS": "počet kôl v mape (ešporty); esporty spájajú hry s rôznymi pravidlami a mapy "
+                               "scanner neporovnáva",
+    "ASIAN_TOTAL_HALFTIME_POINTS": "počet bodov v polčase (basketbal); polčasový total nie je pre scanner doložený",
+    "ASIAN_TOTAL_HALFTIME_GOALS": "futbalový polčasový total gólov; spadá pod AGENTS.md pravidlo o futbalových "
+                                  "totaloch (90-minútové pravidlo nepotvrdené), preto sa neposiela",
+    "ASIAN_TOTAL_WHOLE_MATCH_GOALS": "futbal: zakázané AGENTS.md (90-minútové pravidlo); hokej: rozsah riadny "
+                                     "čas vs. predĺženie nie je doložený; ešporty: bez jednotky",
+    "WINNER_WHOLE_MATCH_DOUBLE_CHANCE_INCOMPLETE": "hádzaná z ponuky nesie len 2 z 3 výberov dvojitej šance "
+                                                   "(10/02, chýba 12); neúplná sada sa neklasifikuje",
     "TOP_MATCHES": "TOP prehľad nemá identitu typu trhu (len bunky 1/0/2/10/02), preto sa neklasifikuje",
-    "WINNER_3W": "víťaz 1. polčasu z detailu nesie v bunkách poradové čísla ponuky (10001…), nie kódy "
+    "WINNER_3W": "víťaz 1. polčasu z detailu nesie v bunkách poradové čísla ponuky (10001...), nie kódy "
                  "výsledkov 1/0/2, preto sa rola nedá určiť; LIVE trh WINNER_HALFTIME kódy má",
     "WINNER_FIRST_GAME_PART": "ponuka 1. časti hry (polčas/tretina) je v záznamoch prázdna, sadu výsledkov "
                               "preto nepoznáme",
@@ -144,14 +214,85 @@ def _labels(raw_market: Mapping[str, Any]) -> list[str]:
     return [str(sel.get("label") or "") for sel in raw_market.get("selections") or ()]
 
 
-def classify(sport_name: str | None, code: str, name: str | None,
-             labels: Iterable[str]) -> tuple[Semantics | None, dict[str, str], str | None]:
-    """-> (význam, label výsledku -> rola, dôvod chýbajúceho významu). Pri pochybnosti vždy dôvod."""
+def _period(period_from: str, segment: Any) -> str | None:
+    """Obdobie trhu: "match" vyžaduje segment None; "set"/"quarter" čítajú číslo z `label`."""
+    if period_from == "match":
+        return MATCH if segment in (None, "") else None
+    match = _SEGMENT[period_from].match(str(segment or ""))
+    return f"{period_from}{match.group(1)}" if match else None
+
+
+def _totals_labels(labels: list[str]) -> tuple[float, dict[str, str]] | None:
+    """Dve bunky „- N“/„+ N“ s rovnakým N -> (čiara, roly). Iný tvar alebo nezhoda = None."""
+    values: dict[str, float] = {}
+    roles: dict[str, str] = {}
+    for label in labels:
+        match = _TOTALS_LABEL.match(label)
+        if match is None or match.group(1) in values:
+            return None
+        values[match.group(1)] = float(match.group(2))
+        roles[label] = "over" if match.group(1) == "+" else "under"
+    if set(values) != {"+", "-"} or values["+"] != values["-"]:
+        return None
+    return values["+"], roles
+
+
+def _handicap_labels(labels: list[str]) -> tuple[float, dict[str, str]] | None:
+    """Dve bunky „1 (+ N)“/„2 (- N)“ -> (čiara domácich, roly). Čiara hostí musí byť zrkadlo."""
+    sides: dict[str, float] = {}
+    roles: dict[str, str] = {}
+    for label in labels:
+        match = _HANDICAP_LABEL.match(label)
+        if match is None or match.group(1) in sides:
+            return None
+        value = float(match.group(3))
+        sides[match.group(1)] = -value if match.group(2) == "-" else value
+        roles[label] = "home" if match.group(1) == "1" else "away"
+    if set(sides) != {"1", "2"} or sides["1"] != -sides["2"]:
+        return None
+    return sides["1"], roles
+
+
+def _lined(rule: LinedRule, sport_name: str | None, labels: list[str],
+           segment: Any) -> tuple[Semantics | None, dict[str, str], str | None]:
+    if sport_name not in rule.sports:
+        return None, {}, (f"čiarový typ pre šport {sport_name!r} nie je doložený")
+    period = _period(rule.period_from, segment)
+    if period is None:
+        return None, {}, f"obdobie {segment!r} nie je doložené pre čiarový trh"
+    parsed = _totals_labels(labels) if rule.family == TOTALS else _handicap_labels(labels)
+    if parsed is None:
+        return None, {}, f"neočakávané bunky {sorted(labels)} pre čiarový trh ({rule.family})"
+    line, roles = parsed
+    return Semantics(rule.family, 2, period, rule.scope, rule.unit, line), roles, None
+
+
+def _segment_winner(rule: WinnerSetRule, sport_name: str | None, labels: list[str],
+                    segment: Any) -> tuple[Semantics | None, dict[str, str], str | None]:
+    if frozenset(labels) != rule.labels:
+        return None, {}, f"neočakávaná sada výsledkov {sorted(labels)} pre typ víťaza segmentu"
+    if sport_name not in rule.sports:
+        return None, {}, f"víťaz segmentu pre šport {sport_name!r} nie je doložený"
+    period = _period(rule.period_from, segment)
+    if period is None:
+        return None, {}, f"obdobie {segment!r} nie je doložené pre víťaza segmentu"
+    roles = ROLES_2WAY if rule.way == 2 else ROLES_3WAY
+    return Semantics(WINNER, rule.way, period, rule.scope), {label: roles[label] for label in labels}, None
+
+
+def classify(sport_name: str | None, code: str, name: str | None, labels: Iterable[str],
+             *, segment: Any = None) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """-> (význam, label výsledku -> rola, dôvod chýbajúceho významu). Pri pochybnosti vždy dôvod.
+
+    `segment` = natívny `label` trhu ("1.s", "2.št", "1.pol"); obdobie segmentových trhov sa číta len
+    z neho, nikdy z čísla skupiny v kóde. Čiarové a segmentové trhy majú vlastné pravidlá (LINED,
+    WINNER_SEGMENTS) – aj tie fail-closed pri akejkoľvek nezhode, s konkrétnym dôvodom.
+    """
     got = [str(label) for label in labels]
     if len(set(got)) != len(got):
         return None, {}, f"nejednoznačné labely výsledkov {sorted(got)} – rola by nebola jednoznačná"
-    key = (family(code), name)
-    rules = RULES.get(key) or RULES.get((key[0], None), ())
+    fam = family(code)
+    rules = RULES.get((fam, name)) or RULES.get((fam, None), ())
     wanted = frozenset(got)
     for rule in rules:
         if rule.labels != wanted:
@@ -160,9 +301,17 @@ def classify(sport_name: str | None, code: str, name: str | None,
             return None, {}, (f"typ {code!r} a sada {sorted(got)} sú doložené, ale pre šport "
                               f"{sport_name!r} pravidlo nie je overené")
         return rule.semantics, {label: rule.roles[label] for label in got}, None
-    if RULES.get(key) or RULES.get((key[0], None)):
+    if rules:
+        for rule in rules:
+            if wanted and wanted < rule.labels:      # napr. neúplná dvojitá šanca z ponuky
+                return None, {}, (f"neúplná sada výsledkov {sorted(got)} pre typ {code!r} – "
+                                  f"chýba {sorted(rule.labels - wanted)}")
         return None, {}, f"neočakávaná sada výsledkov {sorted(got)} pre typ {code!r}"
-    return None, {}, KNOWN_UNMAPPED.get(key[0]) or UNVERIFIED
+    if fam in LINED:
+        return _lined(LINED[fam], sport_name, got, segment)
+    if fam in WINNER_SEGMENTS:
+        return _segment_winner(WINNER_SEGMENTS[fam], sport_name, got, segment)
+    return None, {}, KNOWN_UNMAPPED.get(fam) or UNVERIFIED
 
 
 def _timestamp(value: Any) -> float | None:
@@ -216,7 +365,8 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
     """Jeden natívny trh -> kontrakt; význam z `classify`, nič sa nezahadzuje."""
     code = str(raw.get("event_group_id") or "")
     name = str(raw.get("name") or code)
-    semantics, role_by_label, note = classify(sport_name, code, raw.get("name"), _labels(raw))
+    semantics, role_by_label, note = classify(sport_name, code, raw.get("name"), _labels(raw),
+                                              segment=raw.get("label"))
     selections = tuple(selection(sel, role_by_label.get(str(sel.get("label") or "")))
                        for sel in raw.get("selections") or ())
     endpoint = (raw.get("source") or {}).get("endpoint")

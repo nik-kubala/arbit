@@ -44,12 +44,12 @@ whose meaning is documented or visible in at least two recorded markets.
 | Which part of the event | `period` | match vs 1st half / 1st set / a period; "rest of match" is not `match` |
 | Regulation vs extra time | `scope` | hockey/basketball/handball: 1X2 is regulation, moneyline includes OT/SO; soccer cup ties: 90 min vs "to qualify" (do not classify "to qualify") |
 | What is counted | `unit` | goals vs points vs sets vs games vs maps; corners/cards are not goals — leave unclassified |
-| The line | `line` | take it from a numeric field; confirm sign convention for handicaps (line belongs to home); Asian quarter/whole lines can push → the engine only accepts `.5`, others are reported as unsupported |
+| The line | `line` | take it from a numeric field; confirm sign convention for handicaps (line belongs to home); Asian quarter/whole lines can push → the engine prices them only in a conservative line pair (`arbitrage._line_pairs`, push = zero payout), so the exact line and sign still have to be right |
 | Team scope | `side` | team totals ≠ match totals |
 | Selection roles | `roles` | role order from codes, never from display order; the outcome set must match exactly |
 | Participants order | `Fixture.home/away` | some feeds list away first (US sports) or swap on neutral venues |
 
-Sports whose scanner name does not exist (`semantics.RULES` keys are the scanner sports) stay
+Sports whose scanner name does not exist (`semantics.SPORTS` keys are the scanner sports) stay
 `sport=None`; e-sport or virtual versions of real sports are never mapped to the real sport.
 
 ## Refuse to classify when
@@ -86,5 +86,5 @@ markets on the right side of each line.
 
 `semantics.engine_market` returns a reason (shown as `engine_unsupported`) for meanings without a scanner
 key. That is the correct end state for a new bookmaker. Extending the engine vocabulary is a separate
-change: new row in `ingestion/semantics.RULES`, support in `markets.py` / `arbitrage.required_outcomes`,
+change: new period/unit/family in `ingestion/semantics.SPORTS` / `engine_market`, support in `markets.py` / `arbitrage.required_outcomes`,
 and false-positive tests across every source that could emit that key.

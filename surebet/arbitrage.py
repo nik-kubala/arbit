@@ -10,34 +10,62 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 from . import consistency, settlement
 from . import providers
 from .ingestion import registry
-from .markets import parse, side_free
+from .markets import is_half, leg_key, parse, side_free
 from .models import CONFIRMED, PROVISIONAL, Event, Leg, ProvisionalGroup, Quote, Surebet
 
 # Ktoré výsledky musí trh mať, aby pokrýval všetky možnosti
 TWO_WAY_TOTALS = ("over", "under")
+# Úseky v riadnom čase, ktoré môžu skončiť nerozhodne: víťaz je vždy 1X2 (way je v kľúči, K5)
+_LEVEL = frozenset({"regtime", "half1", "half2", *(f"quarter{i}" for i in range(1, 5)),
+                    *(f"period{i}" for i in range(1, 4))})
 
 
 def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[str, ...] | None:
-    mk = parse(market)               # jediný kodek kľúča (WP3.2); predpony nemenia výsledky trhu
+    """Výsledky, ktoré spolu pokrývajú každý koniec trhu bez vrátenia vkladu; None = trh sa sám nepočíta."""
+    mk = parse(market)               # jediný kodek kľúča (WP3.2)
     if mk.family == "h2h":
-        # 1X2 v riadnom čase aj celý zápas; ak niekto ponúka remízu, je to 3-cestný trh a remíza je povinná.
-        # h2h_regtime je pri hokeji vždy 1X2 – remíza je povinná aj bez dát (K5: way je v kľúči)
-        if mk.period == "regtime":
+        # 1X2 v riadnom čase / v úseku zápasu: remíza je povinná aj bez dát (h2h_regtime, 1h_h2h, q1_h2h…);
+        # celý zápas a set: ak niekto ponúka remízu, je to 3-cestný trh a remíza je povinná.
+        if mk.period in _LEVEL:
             return ("home", "draw", "away")
         return ("home", "draw", "away") if "draw" in outcomes else ("home", "away")
-    if mk.family == "totals":
+    if mk.family == "eh" and mk.line is not None and mk.line.is_integer():   # domáci / remíza / hostia
+        return ("home", "draw", "away")
+    # celá a štvrtinová čiara môže vrátiť vklad – sama sa nepočíta, len cez čiary (_line_pairs)
+    if mk.family == "totals" and is_half(mk.line):
         return TWO_WAY_TOTALS
-    if mk.family == "ah":
+    if mk.family == "ah" and is_half(mk.line):
         return ("home", "away")
     if mk.family == "btts":          # oba tímy dajú gól: áno / nie
         return ("yes", "no")
     return None  # neznámy trh -> preskočiť
+
+
+def full_win(market: str, outcome: str) -> tuple[float, float] | None:
+    """Celé stavy, v ktorých noha totals/handicapu vyhrá CELÁ: (od, do) vrátane.
+    Stav = počet gólov/bodov/gemov (totals), resp. rozdiel domáci − hostia (ah). Štvrtinová čiara sú dve
+    polovičné stávky (x ± 0.25). Vrátenie vkladu aj polovičná výhra sa rátajú ako 0 – výnos je preto
+    dolná hranica pri ázijskom aj európskom spôsobe vyhodnotenia celých čiar."""
+    mk = parse(market)
+    if mk.line is None or mk.family not in ("totals", "ah"):
+        return None
+    x = mk.line
+    parts = (x,) if (2 * x).is_integer() else (x - 0.25, x + 0.25)
+    if (mk.family, outcome) == ("totals", "over"):
+        return math.floor(max(parts)) + 1, math.inf
+    if (mk.family, outcome) == ("totals", "under"):
+        return -math.inf, math.ceil(min(parts)) - 1
+    if (mk.family, outcome) == ("ah", "home"):              # domáci + čiara > hostia pre každú časť
+        return math.floor(-min(parts)) + 1, math.inf
+    if (mk.family, outcome) == ("ah", "away"):              # hostia − čiara > domáci pre každú časť
+        return -math.inf, math.ceil(-max(parts)) - 1
+    return None
 
 
 def best_quote(quotes: list[Quote]) -> Quote:
@@ -136,7 +164,9 @@ def _book_ok(bookmaker: str, books: tuple) -> bool:
 
 
 def leg_market(market: str, outcome: str) -> str:
-    """Kombinované trhy (víťaz vs. dvojitá šanca) majú nohy v dvoch rôznych trhoch."""
+    """Kombinované trhy (víťaz vs. dvojitá šanca, pár čiar `horná~dolná`) majú nohy v dvoch rôznych trhoch."""
+    if "~" in market:
+        return leg_key(market, outcome)
     mk = parse(market)            # kombinované trhy nesú celý kľúč v family (cross_home, dnb_home)
     if mk.family.startswith(("cross_", "crossot_")):
         return "h2h" if outcome in ("home", "away", "draw") else "dc"
@@ -208,6 +238,42 @@ def flipped_books(ev: Event) -> set[str]:
                 return home_fav | away_fav
             return home_fav if len(home_fav) < len(away_fav) else away_fav
     return set()
+
+
+def _line_pairs(ev: Event, filt, total_stake, min_profit, max_profit, round_to, family) -> list[Surebet]:
+    """Over/home na jednej čiare + under/away na inej čiare toho istého trhu (rovnaký šport, úsek, rozsah,
+    jednotka aj tím – kľúč bez čiary). Dvojica platí, len keď v KAŽDOM celom stave vyhrá aspoň jedna noha
+    celá (full_win): stávky s rovnakou výplatou potom dajú v každom stave aspoň R, takže calc_stakes
+    (štandardný vzorec) je dolná hranica zisku – aj pri celých a štvrtinových čiarach s vrátením vkladu.
+    Rovnaká celá/štvrtinová čiara (over 2.0 + under 2.0) pokrytie nesplní: stav 2 nevyhrá nikto celý.
+    Zo skupiny ide najlepšia dvojica; trh `horná~dolná` (leg_market vráti kľúč nohy)."""
+    groups: dict = {}
+    for market in ev.markets:
+        mk = parse(market)
+        if mk.family in ("totals", "ah") and mk.line is not None:
+            groups.setdefault(replace(mk, line=None), []).append(market)
+    found = []
+    for dim, keys in groups.items():
+        if len(keys) < 2:
+            continue
+        up, down = ("over", "under") if dim.family == "totals" else ("home", "away")
+        best = None
+        for ka in keys:
+            lo = full_win(ka, up)[0]
+            top_a = max((q.price for q in ev.markets[ka].get(up, ()) if valid_price(q.price)), default=0)
+            for kb in keys:
+                if ka == kb or lo > full_win(kb, down)[1] + 1:
+                    continue                 # rovnaký kľúč počíta hlavná slučka; medzera = stav bez výhry
+                top_b = max((q.price for q in ev.markets[kb].get(down, ()) if valid_price(q.price)), default=0)
+                if top_a <= 1 or top_b <= 1 or _quick_profit([top_a, top_b]) < min_profit:
+                    continue
+                sb = _pair(ev, f"{ka}~{kb}", up, filt(ka).get(up), down, filt(kb).get(down),
+                           total_stake, min_profit, max_profit, round_to, family)
+                if sb and (best is None or sb.profit_pct > best.profit_pct):
+                    best = sb
+        if best:
+            found.append(best)
+    return found
 
 
 def find_surebets(
@@ -289,6 +355,7 @@ def find_surebets(
                 for o, s in zip(needed, stakes)
             ]
             found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))
+        found.extend(_line_pairs(ev, filt, total_stake, min_profit, max_profit, round_to, family))
 
     found.sort(key=lambda s: s.profit_pct, reverse=True)
     return found

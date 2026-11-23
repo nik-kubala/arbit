@@ -51,7 +51,7 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 - **Receiver vystaví kontrakt, scanner ho číta.** Alternatíva „adaptér polluje `/snapshot` receivera“ by duplikovala detekciu straty a čerstvosti na dvoch miestach; `wire.respond` + `INGEST_REMOTE` (alebo `build()` → `RemoteAdapter`) dávajú kontinuitu a karanténu presne raz, v `ingestion/store.py`. Receiver je navyše ten proces, ktorý dáta naozaj vlastní.
 - **PREMATCH zámerne bez `usable`.** Kontinuita predzápasových aktualizácií nie je doložená a význam/90-minútové pravidlo trhov tiež nie, preto sa predzápasová vetva do scannera nemapuje. Snímky sa zbierajú a merajú, aby bola medzera viditeľná.
 - **Trh so sémantikou, ktorému chýba ponúknutý výsledok, ide ako `SUSPENDED`.** Inak by engine prečítal 3-cestný trh (napr. s pozastavenou remízou) ako 2-cestný a mohol dať surebet s nekrytou remízou (`mapping.market`, test `test_valid_arbitrage_and_false_positives`).
-- **Neklasifikuje sa nič bez dôkazu.** Víťaz 1X2 (a jeho dvojitá šanca) áno, pretože sada výsledkov aj obdobie sú v dátach; totaly, handicapy, sety, gamy a „kto dá gól“ nie (`KNOWN_UNMAPPED`). Futbalové totaly do scannera nepatria (`AGENTS.md`).
+- **Neklasifikuje sa nič bez dôkazu.** Víťaz 1X2 (a jeho dvojitá šanca) áno, pretože sada výsledkov aj obdobie sú v dátach; rovnako sety/štvrtiny a čiarové trhy, ktorých jednotka a rozsah sú zjavné z typu/názvu a buniek (tenis gamy, stolný tenis/volejbal body, basketbal body a handicap vrátane predĺženia). Futbalové a hokejové totaly/handicapy, gamy a „kto dá gól“ nie (`KNOWN_UNMAPPED`). Futbalové totaly do scannera nepatria (`AGENTS.md`).
 
 ## Znovupoužité spoločné komponenty
 
@@ -84,8 +84,15 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 | `WINNER_3W_2W_2W_2U` (LIVE), `WINNER_WHOLE_MATCH` s `1/2` | tennis, tabletennis, esports | winner/2/match/na | `h2h` | dva výsledky 1/2, remíza v týchto športoch neexistuje |
 | `WINNER_HALFTIME` (LIVE), výsledky `1/0/2` | soccer, basketball, handball | winner/3/half1/regulation | `1h_h2h` (futbal) | kód trhu a label `1.pol`; polčas je súčasť trhu, nie odvodenina z poradia |
 | `WINNER_3W*`/`WINNER_WHOLE_MATCH` s výsledkami `10/12/02` | soccer, icehockey, basketball, handball | double_chance/3/match/regulation | `dc` (futbal, hokej) | labely sú presne doplnky 1/X/2 v tom istom trhu/riadku ako 1X2 |
+| `WINNER_2W_SET` (LIVE), výsledky `1/2`, `label` „N.s“ | tennis, tabletennis, volleyball | winner/2/setN/na | `setN_h2h` | kód typu a segment z `label` („2.s“, long_label „Víťaz 2. setu“); remíza v sete neexistuje |
+| `WINNER_QUARTER` (LIVE), výsledky `1/0/2`, `label` „N.št“ | basketball | winner/3/quarterN/regulation | `qN_h2h` | trojcestný s „Remíza“ (remíza v štvrtine len v riadnom čase); dvojcestný variant sa neklasifikuje |
+| `ASIAN_TOTAL_WHOLE_MATCH_GAMS` / `ASIAN_TOTAL_SET_GAMS` (LIVE), bunky „- N“/„+ N“ | tennis | totals/2/match/na (games), setN/na (games) | `games_totals_N`, `setN_games_totals_N` | kód typu + názov + tvar buniek (Menej/Viac); tenis nemá predĺženie |
+| `ASIAN_TOTAL_SET_POINTS` (LIVE), bunky „- N“/„+ N“, `label` „N.s“ | tabletennis, volleyball | totals/2/setN/na (points) | `setN_pts_totals_N` | kód typu + segment z `label` + tvar buniek |
+| `ASIAN_TOTAL_QUARTER_POINTS` (LIVE), bunky „- N“/„+ N“, `label` „N.št“ | basketball | totals/2/quarterN/regulation (points) | `qN_pts_totals_N` | kód typu + segment; štvrtina je segment bez predĺženia |
+| `ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS` (LIVE), bunky „- N“/„+ N“ | basketball | totals/2/match/overtime (points) | `pts_totals_N` | typ aj názov „Počet bodov vrátane predĺženia“ → rozsah predĺženie |
+| `ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME` (LIVE), bunky „1 (+ N)“/„2 (- N)“ | basketball | handicap/2/match/overtime (points), čiara domácich | `pts_ah_±N` | názov „Handicap vrátane predĺženia“; bunky nesú stranu a zrkadlovú čiaru domácich/hostí |
 
-Pozastavená remíza v 3-cestnom trhu robí trh `SUSPENDED` (viď „Prečo táto stratégia“). Všetko ostatné (`ASIAN_TOTAL*`, `ASIAN_HANDICAP*`, `TOTAL_PARTICIPANT`, `BOTH_SHOOTS_X_GOALS*`, `WINNER_2W_SET`, `WINNER_GAME`, `WINNER_QUARTER`, `XTH_GOAL`, `HALFTIME_VS_FULLTIME`, `HALFTIME_OR_FULLTIME`, `TOP_MATCHES`, …) ide s `semantics=None` a dôvodom z `mapping.KNOWN_UNMAPPED`. Zdrojom pravdy o význame nikdy nie je názov trhu: ten sa používa len na rozlíšenie tabuliek detailu, kde je obdobie v dátach.
+Pozastavená remíza v 3-cestnom trhu robí trh `SUSPENDED` (viď „Prečo táto stratégia“). Trhy bez významu (`ASIAN_TOTAL-1/1`, `TOTAL_PARTICIPANT`, `ASIAN_HANDICAP_2W_AWAY`, `BOTH_SHOOTS*`, `WINNER_GAME`, `XTH_GOAL`, `ASIAN_TOTAL_WHOLE_MATCH_GOALS`, `HALFTIME_VS_FULLTIME`, `HALFTIME_OR_FULLTIME`, `TOP_MATCHES`, ...) idú s `semantics=None` a dôvodom z `mapping.KNOWN_UNMAPPED` alebo z `note` (neočakávaná/neúplná sada výsledkov, nepodložený rozsah). Zdrojom pravdy o význame nikdy nie je názov trhu: ten sa používa na rozlíšenie tabuliek detailu a (pri čiarových/segmentových trhoch) natívny `label` na obdobie; jednotka a rozsah idú z typu/názvu.
 
 ## Konfigurácia, spustenie, testy
 
@@ -100,7 +107,7 @@ BOOKMAKERS=tipsport ./venv/bin/python -m surebet.main          # build() -> Remo
 `TIPSPORT_SK_LIVE_URL` (predvolene `http://127.0.0.1:8765`) je adresa receivera; žiadna nová voľba v `config.py` nebola potrebná. Bez bežiaceho receivera adaptér nič nevymyslí: `status()` hlási chybu a store zdroj po `ttl` označí za nepoužiteľný.
 
 ```bash
-./venv/bin/python -m surebet.bookmakers.tipsport.tests   # 11 testov, offline
+./venv/bin/python -m surebet.bookmakers.tipsport.tests   # 12 testov, offline
 ./venv/bin/python -m surebet.ingestion evidence tipsport # tabuľky do COVERAGE.md
 ./venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py tipsport
 ```
@@ -117,7 +124,7 @@ BOOKMAKERS=tipsport ./venv/bin/python -m surebet.main          # build() -> Remo
 - **Voči skutočnej stránke nič z tohto nebolo overené.** Všetky čísla a správanie pochádzajú zo záznamov z 5. 11. 2026 (`surebet/tipsport_feed/fixtures`), z kódu parsera a z dokumentácie; proti Tipsportu nešla v tejto práci žiadna automatizovaná požiadavka.
 - **LIVE snímka LMEG nie je úplný zoznam trhov.** Server deklaruje napr. 44 `eventTables`, snímka má 2–6 trhov na zápas; chýbajúce trhy sú viditeľné iba ako market shortfall a `partial_fixtures`. Detailové kanály (`LMJPID`, per-zápasové sockety) adaptér neodoberá.
 - **Predzápasové trhy sa neporovnávajú** (Health nepoužiteľný), takže aj správne klasifikovaný 1X2 z detailu ostáva mimo arbitráže. Zapnutie je samostatné rozhodnutie s dôkazom kontinuity a 90-minútových pravidiel.
-- **Klasifikácia je úzka** (4 pravidlá, 8 športov): víťaz zápasu, jeho 1. polčas a dvojitá šanca. Totaly, handicapy, sety, gamy a hráčske trhy sa zbierajú, ale neporovnávajú; `KNOWN_UNMAPPED` uvádza dôvod pri každom type.
+- **Klasifikácia je úzka** (5 rodín pravidiel, 8 športov): víťaz zápasu/segmentu, jeho 1. polčas, dvojitá šanca, setové gamy/body a basketbalové body/handicap. Hokejové a futbalové totaly/handicapy, hráčske a „kto dá gól“ trhy sa zbierajú, ale neporovnávajú; `KNOWN_UNMAPPED`/`note` uvádza dôvod pri každom type.
 - **Futbalový 1X2 je prevzatý z legacy providera** a nie je doložený pravidlami Tipsportu (riadny čas vs. predĺženie v pohárových zápasoch). Rovnaké riziko nesie aj `dc` a `1h_h2h`.
 - **PREMATCH `countEventTables` meria tabuľky, nie trhy** – jedna tabuľka môže niesť dva trhy (1X2 + dvojitá šanca), preto porovnanie `declared_markets` vs. počet trhov nie je presná rovnica; detail ani neuvádza počet trhov.
 - **Ponuka PREMATCH je neoverená za prvou stránkou** (`nextPage=false` vždy), takže `Coverage.declared` pre zápasy sa nepočíta z `matchesTotalCount` a `gaps` to hovorí.

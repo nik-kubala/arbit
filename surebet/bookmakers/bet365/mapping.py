@@ -53,6 +53,21 @@ KNOWN_UNMAPPED: dict[str, str] = {
     "972": "hokej: či sa výsledok počíta s predĺžením, nie je v zázname doložené",
     "1530": "hokej: či sa výsledok počíta s predĺžením, nie je v zázname doložené",
     "973": "hokej: či sa výsledok počíta s predĺžením, nie je v zázname doložené",
+    "981": "góly Over/Under: stĺpce Over a Under sú samostatné trhy jednej ponuky; vyhodnotenie (90 min / "
+           "predĺženie) bet365 pre tento typ v repozitári doložené nie je",
+    "10202": "alternatívne góly: viac samostatných čiar v jednom stĺpci; ani jedna čiara nie je samostatný trh",
+    "10150": "oba tímy skórujú: vyhodnotenie pre bet365 nie je v repozitári doložené (rules dôkaz "
+             "pokrýva len výsledok zápasu typu 40)",
+    "10114": "dvojitá šanca: kódy N2 1X/X2/12 sú v zázname, ale trh je v snímke /partial bez viazania na "
+             "súťaž (EV bez CC) a bez účastníkov; vyhodnotenie bez súťaže nemožno doložiť",
+    "10544": "stávka bez remízy: roly domáci/hostia niesú v riadkoch kódované (N2 chýba) a vklad-pri-remíze "
+             "pravidlo bet365 nie je v repozitári doložené",
+    "171": "handicap výsledok: tri samostatné stĺpce (domáci/remíza/hostia) s HD čiarami; konvencia čiary "
+           "remízového stĺpca nie je záznamom doložená a stĺpce treba spájať do jedného trhu",
+    "10204": "alternatívny handicap výsledok: viac čiar na stĺpec a rovnaký nedoložený tvar ako typ 171",
+    "178002": "handicap 2 možnosti: samostatné stĺpce tímov s rôznymi čiarami; zrkadlová čiara jedného "
+              "trhu nie je záznamom doložená",
+    "178004": "handicap 1. polčas 2 možnosti: rovnaký nedoložený stĺpcový tvar ako typ 178002",
 }
 UNVERIFIED = "typ trhu nie je overený"
 ANNOUNCED = "stávkovka trh ohlásila, ale neposlala k nemu výsledky (doplní sa v /partial)"

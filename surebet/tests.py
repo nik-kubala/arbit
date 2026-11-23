@@ -556,10 +556,12 @@ def run():
     from .ingestion.tests_publish import run as run_publish
     from .eval_tests import run as run_eval
     from .engine_tests import run as run_engine
+    from .market_coverage_tests import run as run_market_coverage
     from .settlement_tests import run as run_settlement
     run_ingestion()
     run_eval()
     run_engine()
+    run_market_coverage()
     run_settlement()
 
     for _name in _reg.test_modules():

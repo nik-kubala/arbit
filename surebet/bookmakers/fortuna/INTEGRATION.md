@@ -156,6 +156,15 @@ Zdieľané (`surebet/ingestion/`):
 | `ufo:mtyp:0w-01` | double_chance/3/match/regulation | `dc` | „Výsledok zápasu - dvojtip – riadny čas“, role `10/02/12`; HAR |
 | `ufo:mtyp:0w-0f` | totals/2/match/overtime/unit=goals | `totals_<line>` | „Počet gólov do rozhodnutia – vrátane predĺženia a rozhodujúceho nájazdu“, čiara z `params.line`; HAR |
 | `ufo:mtyp:0w-05` | totals/2/match/regulation/unit=goals | `rt_totals_<line>` | „Počet gólov v zápase“, group `total_goals`; **prenesené z produkcie** (`surebet/providers/fortuna.py:213`), vyhodnotenie neoverené |
+| `ufo:mtyp:0w-0j` | winner/3/period<k>/regulation | `p<k>_h2h` | „Výsledok <k>. tretiny“, group `1st_period`/`2nd_period`/`3rd_period`; záznamy detail_1xn-022/0bo |
+| `ufo:mtyp:0w-0o` | btts/2/period<k>/regulation | `p<k>_btts` | „Každý z tímov dá gól v <k>. tretine“, group `<n>th_period_-_both_teams_to_score`; záznamy |
+| `ufo:mtyp:0w-0l` | totals/2/period<k>/regulation/goals | `p<k>_totals_<line>` | „Počet gólov v <k>. tretine“, group `<n>th_period_-_total_goals`; záznamy |
+| `ufo:mtyp:0w-0m` / `0w-0n` | totals/2/period<k>/regulation/side | `home_p<k>_totals_<line>` / `away_p<k>_totals_<line>` | „<tím> počet gólov v <k>. tretine“ – názov typu + group; záznamy |
+| `ufo:mtyp:0w-0r` | handicap/2/period<k>/regulation/goals | `p<k>_ah_<line>` | „Handicap v <k>. tretine“, group `<n>th_period_-_handicap`, výsledky 1/2 (±x); záznamy |
+| `ufo:mtyp:0w-06` / `0w-08` | totals/2/match/regulation/side | `home_rt_totals_<line>` / `away_rt_totals_<line>` | „<tím> počet gólov v zápase“ – názov typu; záznamy (detail_1xn-022/0bo) |
+| `ufo:mtyp:0w-0g` / `0w-0h` | totals/2/match/overtime/side | `home_totals_<line>` / `away_totals_<line>` | „<tím> počet gólov do rozhodnutia“ – group `(incl._ot_and_decisive_so)`; ceny sa na rovnakých čiarach líšia od riadneho času |
+| `ufo:mtyp:0w-04` | handicap/2/match/regulation/goals | `rt_ah_<line>` | „Handicap v zápase“, group `match:_handicap` (bez prípony incl.) = riadny čas; záznamy |
+| `ufo:mtyp:0w-0e` | handicap/2/match/overtime/goals | `ah_<line>` | „Handicap do rozhodnutia“, group `handicap(incl._ot_and_decisive_so)`; záznamy |
 
 | Pravidlo (podľa typu trhu, futbal `ufo:sprt:00`) – **prenesené z produkčného `surebet/providers/fortuna.py`, vyhodnotenie neoverené** | Semantics | Kľúč scannera |
 |---|---|---|
@@ -168,7 +177,21 @@ Zdieľané (`surebet/ingestion/`):
 | `00-1c` „Každý z tímov dá gól“ (Áno/Nie) | btts/2 | `btts` |
 | `00-0b` „Handicap“ – výsledky „<tím> (±x)“ s presným menom tímu, zrkadlová čiara, `params.line` = čiara domácich | handicap/2/match/regulation/goals | `ah_<line>` |
 
-Na všetkých záznamoch dávajú tieto pravidlá tie isté ceny ako produkčný provider aj referenčná cesta `normalize.py` (`tests.equivalence`, dve orákulá); navyše pridávajú len čiastočne ponúknuté trhy. Volejbal (`ufo:sprt:0m`) má pravidlá podľa názvu typu z produkcie (`TYPE_NAME_RULES`: víťaz, víťaz 1. setu, počet bodov, počet setov, handicap setov) bez akéhokoľvek záznamu – neznámy tvar výsledkov ostane bez významu.
+| Pravidlo (podľa typu trhu, futbal `ufo:sprt:00`) – **doložené záznamami 23. 11. 2026** (detail_1xn-014/027) | Semantics | Kľúč scannera |
+|---|---|---|
+| `00-2w` „Výsledok 2. polčasu“ (group `2nd_half`) | winner/3/half2/regulation | `2h_h2h` |
+| `00-3b` „Počet gólov v 2. polčase“ (group `2nd_half_total_goals/…`) | totals/2/half2/regulation/goals | `2h_totals_<line>` |
+| `00-2h` „1. polčas: handicap“ (group `1st_half_handicap`) | handicap/2/half1/regulation/goals | `1h_ah_<line>` |
+| `00-37` „2. polčas: handicap“ (group `2nd_half_handicap`) | handicap/2/half2/regulation/goals | `2h_ah_<line>` |
+| `00-5z` „1. polčas: handicap H:A“ – európsky 3-cestný, čiara domácich = H−A (orientácia ako 00-61) | handicap/3/half1/regulation/goals | `1h_eh_<line>` |
+| `00-60` „2. polčas: handicap H:A“ – európsky 3-cestný, čiara domácich = H−A | handicap/3/half2/regulation/goals | `2h_eh_<line>` |
+| `00-61` „Handicap v zápase H:A“ – európsky 3-cestný (1/0/2), čiara domácich = H−A (orientácia „0:1“ = x2 cena) | handicap/3/match/regulation/goals | `eh_<line>` |
+| `00-2j` / `00-2k` „1. polčas: <tím> počet gólov“ | totals/2/half1/regulation/side | `home_1h_totals_<line>` / `away_1h_totals_<line>` |
+| `00-3c` / `00-3d` „2. polčas: <tím> počet gólov“ | totals/2/half2/regulation/side | `home_2h_totals_<line>` / `away_2h_totals_<line>` |
+| `00-2n` „1. polčas: oba tímy dajú gól“ (group `both_teams_to_score_in_1st_half`) | btts/2/half1/regulation | `1h_btts` |
+| `00-3g` „2. polčas: oba tímy dajú gól“ (group `both_teams_to_score_in_2nd_half`) | btts/2/half2/regulation | `2h_btts` |
+
+Na všetkých záznamoch dávajú tieto pravidlá tie isté ceny ako produkčný provider aj referenčná cesta `normalize.py` (`tests.equivalence`, dve orákulá); navyše pridávajú len čiastočne ponúknuté trhy, a nové záznamové pravidlá pridávajú kľúče vymenované v `EXPECTED_EXTRA` (každý je dôkazom overeným tvarom z detailov). Volejbal (`ufo:sprt:0m`) má pravidlá podľa názvu typu z produkcie (`TYPE_NAME_RULES`: víťaz, víťaz 1. setu, počet bodov, počet setov, handicap setov) bez akéhokoľvek záznamu – neznámy tvar výsledkov ostane bez významu.
 
 | Pravidlo (podľa presného názvu, overené 3. 11. 2026 na webe, nie v HAR) | Semantics | Kľúč scannera |
 |---|---|---|
@@ -184,10 +207,7 @@ Preťažený kľúč `h2h`: futbal = 1X2 po 90 min, hokej/basketbal = víťaz vr
 
 | Typ | Dôvod |
 |---|---|
-| `ufo:mtyp:0w-04` | handicap v zápase – produkčné pravidlo (`surebet/providers/fortuna.py:230`) na reálnych dátach nikdy nezabralo (NBSP v názvoch výsledkov `1 (+0.5)`), bez prevádzkovej histórie, vyhodnotenie neoverené |
-| `ufo:mtyp:0w-0e` | handicap do rozhodnutia – rovnaký dôvod |
-| `ufo:mtyp:0w-02` | stávka bez remízy – neoverené, či platí len riadny čas |
-
+| `ufo:mtyp:0w-02` | stávka bez remízy – neoverené, či platí len riadny čas (engine hokejové DNB neporovnáva) |
 Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený"` a most ich vykáže ako `unclassified`; zbierajú a počítajú sa, len sa neporovnávajú.
 
 ## Konfigurácia, spustenie, testy
@@ -260,8 +280,8 @@ Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený
 
 ## Známe obmedzenia
 
-- **Vyhodnotenie väčšiny klasifikovaných trhov nie je doložené zo stránky.** Overené záznamami a referenčnou vetvou sú len 4 hokejové typy a názvové pravidlá; futbalové typy mimo 1X2, hokej `0w-05` a volejbal sú prenesené z produkčného providera (rovnaké ceny ako on, ale pravidlá vyhodnotenia Fortuny – 90 min, predĺženie, push – neboli overené). Ak by produkčné pravidlo bolo chybné, adaptér chybu zdedí; preto sú v `COVERAGE.md` označené ako neoverené. Záznamy obsahujú tri športy (futbal, hokej + jeden nezmapovaný).
-- **Bez ďalších dôkazov sa neklasifikujú nové typy** (presný výsledok, hráčske trhy, rohy, 2. polčas, outrighty a dostihy); `KNOWN_UNMAPPED` a `note` uvádzajú dôvod. Hokejové handicapy `0w-04`/`0w-0e` sa neporovnávajú.
+- **Vyhodnotenie väčšiny klasifikovaných trhov nie je doložené zo stránky.** Overené záznamami a referenčnou vetvou sú hokejové typy HAR, futbalové typy mimo 1X2 sú prenesené z produkčného providera (rovnaké ceny ako on, ale pravidlá vyhodnotenia Fortuny – 90 min, predĺženie, push – neboli overené). Nové typy z 23. 11. 2026 sú doložené názvom typu a `syntheticGroupKey`, vyhodnotenie (90 min, push) ale zostáva neoverené. Ak by produkčné pravidlo bolo chybné, adaptér chybu zdedí; preto sú v `COVERAGE.md` označené ako neoverené. Záznamy obsahujú tri športy (futbal, hokej + jeden nezmapovaný).
+- **Bez ďalších dôkazov sa neklasifikujú nové typy** (presný výsledok, hráčske trhy, rohy, outrighty a dostihy); `KNOWN_UNMAPPED` a `note` uvádzajú dôvod.
 - **Vzdialený/browser režim nemá `refresh`/`boost`.** `RemoteAdapter` nevie požiadať zber o okamžité overenie zápasu ani o prednostné obnovenie, takže pre vzdialené kľúče platí len limit `INGEST_MAX_SEND_AGE_SEC` (predvolene 300 s); `INGEST_VERIFY_AGE_SEC`/`INGEST_VERIFY_MAX` sa uplatnia len pri adaptéri v procese (`docs/ingestion-architecture.md` §8, `main._verify_ingest` `main.py:620-655`, `wire.RemoteAdapter` naposledy bez `refresh`).
 - **Prenos je celý zápas pri každej zmene.** Nový detail zápasu sa pošle celý: pri golden zápase so 1706 trhmi je snapshot dávky 1 455 614 B; ďalšia dávka bez zmien je prázdna delta približne 400–440 B (merané lokálne nad `tests_hub._golden_hub` + `Wire`). Pri LIVE zápasoch s tisíckami trhov je to viac práce než zmena jedného trhu; záťaž pri veľa súčasne sa meniacich veľkých zápasoch **nebola meraná** (`docs/ingestion-architecture.md` §8). Plánovaná evolúcia v2 je zmena na úrovni trhu.
 - **PREMATCH aj LIVE trhy sú obmedzené stropmi:** `FORTUNA_LIVE_MAX_FIXTURES` (odbery nad strop nemajú kurzy), veľkosť dávky prehľadu (overené len 2 ID), `FORTUNA_WORKERS`/`FORTUNA_MIN_INTERVAL` pri neoťažení. Preťaženie plánovača sa hlási ako `schedule.overloaded`.

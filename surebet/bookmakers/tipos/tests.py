@@ -23,8 +23,9 @@ from pathlib import Path
 import websocket
 
 from ...ingestion import bridge, testkit
-from ...ingestion.contract import (CLOSED, HANDICAP, OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER,
-                                   Fixture, Health)
+from ...ingestion.contract import (BTTS, CLOSED, HANDICAP, NOT_APPLICABLE, OPEN, OVERTIME, REGULATION,
+                                   SUSPENDED, TOTALS, WINNER, Fixture, Health)
+from ...ingestion.semantics import engine_market
 from ...ingestion.store import APPLIED, OddsStore
 from . import INFO, api, mapping, signalr
 from . import adapter as tipos_adapter
@@ -281,7 +282,9 @@ def test_sports_come_from_catalogue():
 
 
 # pravidlá bez trhu v záznamoch (Top 20 zápasov na šport); ich tvar je overený rovnakými typmi v iných športoch
-NOT_IN_RECORDINGS: set[tuple[str, str]] = set()
+# basketbal: 2./4. štvrtina (190/192 handicap, 246 body) – záznamy majú len 1. a 3. štvrtinu tých istých typov
+# s rovnakým tvarom výsledkov aj čiar
+NOT_IN_RECORDINGS: set[tuple[str, str]] = {("5", "190"), ("5", "192"), ("5", "246")}
 
 
 def test_semantics_rules():
@@ -296,7 +299,10 @@ def test_semantics_rules():
     assert set(mapping.RULES) - set(found) == NOT_IN_RECORDINGS, set(mapping.RULES) - set(found)
     for key, (f, m) in found.items():
         rule = mapping.RULES[key]
-        assert replace(m.semantics, line=None) == rule.semantics, (key, m.semantics)
+        want = rule.semantics
+        if "{p}" in want.period:                 # obdobie nesie názov typu (1./2./3. tretina, set, štvrtina)
+            want = replace(want, period=want.period.format(p=m.semantics.period.lstrip("abcdefghijklmnopqrstuvwxyz")[-1]))
+        assert replace(m.semantics, line=None) == want, (key, m.semantics)
         assert all(s.role for s in m.selections), (key, m.name)
     hockey = FakeClient(("31",)).event_of("31", HOCKEY_MATCH)
     home, away = "Slovan Bratislava", "Banská Bystrica"
@@ -322,6 +328,16 @@ def test_semantics_rules():
     sem, roles, _ = cls("24", "Handicap", hc)
     assert (sem.family, sem.line, roles) == (HANDICAP, -1.5, {"a": "home", "b": "away"})
     assert cls("24", "Handicap", [{"TipID": "a", "Name": "Tím 1 (0)"}, {"TipID": "b", "Name": "Tím 2 (0)"}])[0].line == 0.0
+    # európsky handicap: čiaru nesie názov typu, výsledky musia mať tú istú čiaru
+    eh_odds = [{"TipID": "a", "Name": "Tím 1(0:2)"}, {"TipID": "b", "Name": "X (0:2)"},
+               {"TipID": "c", "Name": "Tím 2 (0:2)"}]
+    eh_sem, eh_roles, eh_note = cls("22", "Handicap 0:2", eh_odds, sport="28")
+    assert (eh_sem.family, eh_sem.way, eh_sem.line, eh_sem.unit) == (HANDICAP, 3, -2.0, "goals") and not eh_note
+    assert sorted(eh_roles.values()) == ["away", "draw", "home"]
+    # opačná orientácia: „1:0“ = domáci +1
+    mate = [{"TipID": "a", "Name": "Tím 1(1:0)"}, {"TipID": "b", "Name": "X (1:0)"},
+            {"TipID": "c", "Name": "Tím 2 (1:0)"}]
+    assert cls("22", "Handicap 1:0", mate, sport="28")[0].line == 1.0
     # pozmenené trhy -> bez významu s dôvodom
     bad = [
         (cls("19", "Zápas", reg[:2]), "neočakávaná sada výsledkov"),                       # chýba výsledok
@@ -333,14 +349,14 @@ def test_semantics_rules():
          "handicap strán nie je zrkadlový"),
         (cls("24", "Handicap", [{"TipID": "a", "Name": "Tím 1 (-1.5)"}, {"TipID": "a", "Name": "Tím 2 (+1.5)"}]),
          "duplicitné výsledky"),
-        (cls("6", "2. set - Víťaz", [{"TipID": "a", "Name": "1"}, {"TipID": "b", "Name": "2"}], sport="2"),
-         "názov typu trhu nesedí s pravidlom"),                                             # typ 6 = každý set
+        (cls("6", "8. set - Víťaz", [{"TipID": "a", "Name": "1"}, {"TipID": "b", "Name": "2"}], sport="2"),
+         "názov typu trhu nesedí s pravidlom"),                        # set8: mimo rozsahu setov scannera
         (cls("27", "Iný tím celkový počet gólov", tot["OddsList"], sport="28"), "názov typu trhu nesedí s pravidlom"),
         (cls("27", f"{home} celkový počet gólov", tot["OddsList"], sport="28", teams=(home, home)),
          "tímy zápasu sa nedajú rozlíšiť"),
         (cls("21", "Stávka bez remízy", [{"TipID": "a", "Name": "1"}, {"TipID": "b", "Name": "2"}]),
          mapping.KNOWN_UNMAPPED["21"]),                                                     # hokej: bez pravidla
-        (cls("22", "Handicap 0:1", reg, sport="28"), mapping.UNVERIFIED),
+        (cls("22", "Handicap 0:1", eh_odds, sport="28"), "neočakávané výsledky"),   # čiara názvu ≠ výsledkov
         (cls("19", "Zápas", reg, sport="42"), mapping.UNVERIFIED),                         # nezmapovaný šport
     ]
     for (sem, roles, note), why in bad:
@@ -350,6 +366,178 @@ def test_semantics_rules():
     team = next(m for f in soccer for m in f.markets if m.type_id == "28" and m.semantics)
     assert team.semantics.side == "away"
 
+
+def _first(tid, sport, name=None):
+    """(fixture, market) prvého zaznamenaného trhu typu `tid` športu `sport` s obsahom `name`."""
+    for _label, fixtures in recorded():
+        for f in fixtures:
+            if f.sport_raw != sport:
+                continue
+            for m in f.markets:
+                if m.type_id == tid and m.semantics is not None and (name is None or m.name == name):
+                    return f, m
+    raise AssertionError((tid, sport, name))
+
+
+def _odds(names):
+    return [{"TipID": chr(ord("a") + i), "Name": n} for i, n in enumerate(names)]
+
+
+def test_new_market_families():
+    """Nové pravidlá 2026-11-23: skutočný zaznamenaný trh -> očakávaný Semantics a kľúč scannera;
+    pozmenené trhy -> bez významu s dôvodom (obdobie/čiara/rozsah/verzia názvu)."""
+    from ...ingestion.contract import Semantics, BTTS as _B, DOUBLE_CHANCE, DRAW_NO_BET  # noqa: F401
+
+    def key(f, m):
+        return engine_market(f.sport, m.semantics)[0]
+
+    # basketbal: body/základ vs. predĺženie (semantics.scope = overtime/regulation)
+    f, m = _first("183", "5")
+    assert m.name == "Počet bodov (vrátane predĺženia)" and m.semantics.scope == OVERTIME
+    assert key(f, m).startswith("pts_totals_"), key(f, m)
+    f, m = _first("182", "5")
+    assert key(f, m).startswith("pts_ah_"), key(f, m)
+    f, m = _first("25", "5")                       # „Celkový počet bodov“ = riadny čas (čl. 14)
+    assert m.semantics.scope == REGULATION and key(f, m).startswith("rt_pts_totals_"), key(f, m)
+    f, m = _first("24", "5")                       # „Handicap“ bez OT v názve = riadny čas
+    assert m.semantics.scope == REGULATION and key(f, m).startswith("rt_pts_ah_"), key(f, m)
+    # basketbal 1. polčas: body, handicap, víťaz, tímové body
+    f, m = _first("69", "5")
+    assert key(f, m).startswith("1h_pts_totals_"), key(f, m)
+    f, m = _first("68", "5")
+    assert key(f, m).startswith("1h_pts_ah_"), key(f, m)
+    f, m = _first("70", "5")
+    assert m.semantics.side == "home" and key(f, m).startswith("home_1h_pts_totals_"), key(f, m)
+    f, m = _first("71", "5")
+    assert m.semantics.side == "away" and key(f, m).startswith("away_1h_pts_totals_"), key(f, m)
+    f, m = _first("89", "5")
+    assert key(f, m).startswith("2h_pts_totals_"), key(f, m)
+    f, m = _first("64", "5")
+    assert key(f, m) == "1h_h2h" and m.semantics.way == 3, key(f, m)
+    # štvrtiny: víťaz, body, handicap (obdobie podľa názvu)
+    q = {(t, n): _first(t, "5", n) for t, n in [("187", "1. štvrtina"), ("187", "4. štvrtina"),
+                                                  ("243", "1. štvrtina - Počet bodov"), ("245", "3. štvrtina - Počet bodov"),
+                                                  ("189", "1. štvrtina - Handicap"), ("191", "3. štvrtina - Handicap")]}
+    assert q[("187", "1. štvrtina")][1].semantics.period == "quarter1" and key(q[("187", "1. štvrtina")][0], q[("187", "1. štvrtina")][1]) == "q1_h2h"
+    assert q[("187", "4. štvrtina")][1].semantics.period == "quarter4"
+    assert q[("243", "1. štvrtina - Počet bodov")][1].semantics.period == "quarter1"
+    assert q[("245", "3. štvrtina - Počet bodov")][1].semantics.period == "quarter3"
+    assert q[("191", "3. štvrtina - Handicap")][1].semantics.period == "quarter3"
+    assert key(q[("243", "1. štvrtina - Počet bodov")][0], q[("243", "1. štvrtina - Počet bodov")][1]).startswith("q1_pts_totals_")
+    # futbal: 2. polčas totals + polčasové AH + európske handicapy
+    f, m = _first("89", "28")
+    assert key(f, m) == "2h_totals_0.5", key(f, m)
+    f, m = _first("81", "28")
+    assert key(f, m) == "2h_h2h" and m.semantics.way == 3, key(f, m)
+    f, m = _first("74", "28")
+    assert key(f, m) == "1h_btts" and m.semantics.family == _B, key(f, m)
+    f, m = _first("94", "28")
+    assert key(f, m) == "2h_btts" and m.semantics.family == _B, key(f, m)
+    for tid, side, period in (("70", "home", "1h"), ("71", "away", "1h"), ("90", "home", "2h"), ("91", "away", "2h")):
+        f, m = _first(tid, "28")
+        assert m.semantics.side == side and key(f, m).startswith(f"{side}_{period}_totals_"), (tid, key(f, m))
+    # zámena Tím1/Tím2 v názve typu: pravidlo typu 70 ho neprijme (strana sa nikdy neodvodí z iného typu)
+    f, m = _first("70", "28")
+    odds = [{"TipID": s.id, "Name": s.name} for s in m.selections]
+    assert mapping.classify("28", "70", "1. polčas - Tím2 počet gólov", odds, f.home, f.away)[0] is None
+    f, m = _first("68", "28")
+    assert key(f, m) == "1h_ah_-1.0", key(f, m)
+    f, m = _first("85", "28")
+    assert key(f, m) == "2h_ah_-1.0", key(f, m)
+    f, m = _first("22", "28")
+    assert m.semantics.way == 3 and key(f, m) == "eh_-1.0", (m.name, key(f, m))
+    f, m = _first("169", "28")
+    assert key(f, m) == "1h_eh_-1.0" and m.semantics.period == "half1", key(f, m)
+    f, m = _first("487", "28")
+    assert key(f, m) == "2h_eh_-1.0" and m.semantics.period == "half2", key(f, m)
+    # hokej: tretiny, BTTS, tímové góly (scope riadny čas)
+    f, m = _first("105", "31")
+    assert m.semantics.period == "period1" and key(f, m) == "p1_h2h", key(f, m)
+    f, m = _first("107", "31")
+    assert key(f, m).startswith("p1_totals_"), key(f, m)
+    f, m = _first("110", "31")
+    assert key(f, m) == "p1_btts" and m.semantics.family == _B, key(f, m)
+    f, m = _first("113", "31")
+    assert key(f, m).startswith("p1_ah_"), key(f, m)
+    f, m = _first("27", "31")
+    assert m.semantics.side == "home" and key(f, m).startswith("home_rt_totals_"), key(f, m)
+    f, m = _first("28", "31")
+    assert m.semantics.side == "away" and key(f, m).startswith("away_rt_totals_"), key(f, m)
+    f, m = _first("22", "31")
+    assert key(f, m) == "rt_eh_-1.0", key(f, m)
+    # hádzaná: základné trhy + 1. polčas
+    f, m = _first("25", "54")
+    assert key(f, m).startswith("rt_totals_"), key(f, m)
+    f, m = _first("24", "54")
+    assert key(f, m).startswith("rt_ah_") and m.semantics.line == 0.5, key(f, m)
+    f, m = _first("69", "54")
+    assert key(f, m).startswith("1h_totals_"), key(f, m)
+    f, m = _first("27", "54")
+    assert m.semantics.side == "home", m.semantics
+    # tenis: gemy a sety
+    f, m = _first("3", "2")
+    assert m.semantics.unit == "games" and key(f, m).startswith("games_ah_"), key(f, m)
+    f, m = _first("4", "2")
+    assert key(f, m).startswith("games_totals_"), key(f, m)
+    f, m = _first("7", "2")
+    assert key(f, m).startswith("set1_games_totals_"), key(f, m)
+    f, m = _first("175", "2")
+    assert key(f, m).startswith("set1_games_ah_"), key(f, m)
+    f, m = _first("9", "2")
+    assert key(f, m).startswith("sets_ah_"), key(f, m)
+    # volejbal / stolný tenis: body + sety
+    f, m = _first("265", "41")
+    assert m.semantics.period == "set1" and key(f, m).startswith("set1_pts_ah_"), key(f, m)
+    f, m = _first("266", "41")
+    assert key(f, m).startswith("set1_pts_totals_"), key(f, m)
+    f, m = _first("196", "41")
+    assert key(f, m).startswith("pts_ah_"), key(f, m)
+    f, m = _first("27", "41")
+    assert key(f, m).startswith("home_pts_totals_"), key(f, m)
+    f, m = _first("6", "41")
+    assert key(f, m) == "set1_h2h" and m.semantics.period == "set1", key(f, m)
+    f, m = _first("277", "43")
+    assert key(f, m) == "set1_h2h", key(f, m)
+    f, m = _first("279", "43")
+    assert key(f, m).startswith("set1_pts_ah_"), key(f, m)
+    f, m = _first("280", "43")
+    assert key(f, m).startswith("set1_pts_totals_"), key(f, m)
+    f, m = _first("196", "43")
+    assert key(f, m).startswith("pts_ah_"), key(f, m)
+
+    # ------------- negatíva: pozmenené skutočné trhy
+    hockey = FakeClient(("31",)).event_of("31", HOCKEY_MATCH)
+    home, away = "Slovan Bratislava", "Banská Bystrica"
+
+    def cls(type_id, name, odds, sport="31", teams=(home, away)):
+        return mapping.classify(sport, type_id, name, odds, *teams)
+
+    pric = {"Pod (1.5)": "0", "Nad (1.5)": "0"}
+    u = _odds(["Pod (1.5)", "Nad (1.5)"])
+    neg = [
+        # iná čiara / iné znamienko v AH
+        (cls("113", "1. tretina - Handicap", _odds(["Tím 1 (0.5)", "Tím 2 (+0.5)"]), sport="31"),
+         "handicap strán nie je zrkadlový"),
+        (cls("182", "Handicap (vrátane predĺženia)", _odds(["Tím 1 (-1.5)", "Tím 2 (+1.5)"]), sport="5")[0].scope
+         if False else cls("182", "Handicap (vrátane predĺženia)", _odds(["Tím 1 (-2.5)", "Tím 2 (-2.5)"]), sport="5"),
+         "handicap strán nie je zrkadlový"),
+        # chybajúca strana pri over/under
+        (cls("25", "Celkový počet bodov", u[:1], sport="5"), "chýba strana alebo rôzne čiary"),
+        # typ 105 bez zodpovedajúcej sady výsledkov (tu totals-podoba), iný tvar
+        (cls("105", "1. tretina", u, sport="31"), "neočakávaná sada výsledkov"),
+        # pripevnené obdobie: typ 107 je len 1. tretina – názov 2. tretiny nesmie prejsť ako period2
+        (cls("107", "2. tretina - Počet gólov", u, sport="31"), "názov typu trhu nesedí s pravidlom"),
+        (cls("189", "3. štvrtina - Handicap",
+             [{"TipID": "a", "Name": "Tím 1 (-7.5)"}, {"TipID": "b", "Name": "Tím 2 (+7.5)"}], sport="5"),
+         "názov typu trhu nesedí s pravidlom"),
+        # neznámy variant názvu počtu bodov
+        (cls("25", "Celkový počet bodov (vrátane predĺženia)", u, sport="5"), "názov typu trhu nesedí s pravidlom"),
+        # „2. set a zápas“ je kombinácia, nie samostatný set
+        (cls("6", "2. set a zápas", [{"TipID": "a", "Name": "1"}, {"TipID": "b", "Name": "2"}], sport="41"),
+         "názov typu trhu nesedí s pravidlom"),
+    ]
+    for (sem, roles, note), why in neg:
+        assert sem is None and roles == {} and note == why, (sem, note, why)
 
 # ------------------------------------------------------------------------------------------ adaptér
 

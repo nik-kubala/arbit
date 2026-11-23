@@ -17,6 +17,7 @@ import time
 from ... import config
 from ...ingestion import bridge, coverage as coverage_module, registry, testkit
 from ...ingestion.contract import SUSPENDED, Fixture
+from ...ingestion.semantics import engine_market
 from ...ingestion.store import OddsStore
 from ...providers.tipsport_sk_live import parse_snapshot
 from ...tipsport_feed.feed import TipsportFeed
@@ -415,8 +416,9 @@ def test_semantics_rules():
                                (("1", "0", "2"), "WINNER_3W-1/1", "Výsledok zápasu (predĺženie)")):
         semantics, role_map, note = classified("soccer", code, name, labels)
         assert semantics is None and note and not role_map, (code, name, labels, note)
-    assert "90 minút" in (classified("soccer", "ASIAN_TOTAL-1/1", "Počet gólov v zápase",
-                                     ["- 2.5", "+ 2.5"])[2] or "")
+    # Detail hádzanej: rozsah (riadny čas vs. predĺženie) nie je doložený, preto trh zostáva bez významu.
+    assert "rozsah" in (classified("soccer", "ASIAN_TOTAL-1/1", "Počet gólov v zápase",
+                                   ["- 2.5", "+ 2.5"])[2] or "")
     # Reálne trhy zo záznamov, nie vymyslené: hodnoty sedia s fixtures.
     detail = _body("prematch/match_detail_8424987.json")["match"]
     table = next(t for t in detail["eventTables"] if t["eventStatId"] == "WINNER_3W-1/1")
@@ -427,6 +429,125 @@ def test_semantics_rules():
     group = next(g for g in odds[0]["eventGroups"] if g["eventGroupId"] == "WINNER_3W_2W_2W_3U")
     assert classified("soccer", group["eventGroupId"], None, [c["info"]["label"] for c in group["cells"]])[0] == (
         mapping.Semantics("winner", 3, "match", "regulation"))
+
+
+def test_lined_and_segment_semantics():
+    """Čiarové a segmentové rodiny: reálny zaznamenaný trh -> význam, roly a kľúč scannera; každá
+    mutácia (zlá čiara, nemirrorovaná strana, zlý segment, zlý šport) skončí bez významu s dôvodom."""
+    snap = _live_snapshot(_Clock(CAPTURE_AT))
+    clock = _Clock(CAPTURE_AT)
+    rx = _capture_receiver(clock)
+    try:
+        capture = json.loads(json.dumps(rx.snapshot_json()))
+    finally:
+        rx.stop()
+    matches = [*snap["matches"], *capture["matches"]]   # dve nezávislé LIVE relácie (volleyball len v druhej)
+
+    def real(sport, type_id):
+        for match in matches:
+            if mapping.sport(match.get("super_sport_id"))[0] != sport:
+                continue
+            for mk in match["markets"]:
+                if mk["event_group_id"] == type_id:
+                    return mk
+        raise AssertionError(f"záznam nemá {type_id} pre {sport}")
+
+    def classified(sport, mk):
+        labels = [s["label"] for s in mk["selections"]]
+        return mapping.classify(sport, mk["event_group_id"], mk.get("name"), labels, segment=mk.get("label"))
+
+    def segment(period_from, number):
+        return f"{period_from}{number}"
+
+    # WINNER_2W_SET: obdobie zo segmentu (label "N.s"), dvojcestný víťaz bez remízy.
+    mk = real("tennis", "WINNER_2W_SET")
+    number = mk["label"].split(".")[0]
+    sem, roles, note = classified("tennis", mk)
+    assert note is None and sem == mapping.Semantics("winner", 2, segment("set", number), "na"), (mk, sem)
+    assert set(roles.values()) == set(sem.roles()) == {"home", "away"}
+    assert engine_market("tennis", sem)[0] == f"set{number}_h2h"
+    # ... a tabuľkový tenis/volejbal, kde je tabuľka setov iná (set7).
+    assert classified("tabletennis", real("tabletennis", "WINNER_2W_SET"))[0] is not None
+    assert classified("volleyball", real("volleyball", "WINNER_2W_SET"))[0] is not None
+
+    # Celozápasové gamy tenisu, setové gamy a setové body: rovnaká stavba, rôzny druh/obdobie.
+    mk = real("tennis", "ASIAN_TOTAL_WHOLE_MATCH_GAMS")
+    line = float(mk["selections"][0]["label"].split()[1])
+    sem, roles, note = classified("tennis", mk)
+    assert note is None and sem == mapping.Semantics("totals", 2, "match", "na", "games", line), sem
+    assert set(roles.values()) == {"over", "under"} and engine_market("tennis", sem)[0] == f"games_totals_{line}"
+    mk = real("tennis", "ASIAN_TOTAL_SET_GAMS")
+    number = mk["label"].split(".")[0]
+    line = float(mk["selections"][0]["label"].split()[1])
+    sem, roles, note = classified("tennis", mk)
+    assert note is None and sem == mapping.Semantics("totals", 2, segment("set", number), "na", "games", line), sem
+    assert engine_market("tennis", sem)[0] == f"set{number}_games_totals_{line}"
+    mk = real("tabletennis", "ASIAN_TOTAL_SET_POINTS")
+    number = mk["label"].split(".")[0]
+    line = float(mk["selections"][0]["label"].split()[1])
+    sem, roles, note = classified("tabletennis", mk)
+    assert note is None and sem == mapping.Semantics("totals", 2, segment("set", number), "na", "points", line), sem
+    assert engine_market("tabletennis", sem)[0] == f"set{number}_pts_totals_{line}"
+
+    # Basketbal: body štvrtiny (riadny čas), body zápasu vrátane predĺženia a handicap vrátane predĺženia.
+    mk = real("basketball", "ASIAN_TOTAL_QUARTER_POINTS")
+    number = mk["label"].split(".")[0]
+    line = float(mk["selections"][0]["label"].split()[1])
+    sem, _, note = classified("basketball", mk)
+    assert note is None and sem == mapping.Semantics("totals", 2, segment("quarter", number), "regulation", "points", line)
+    assert engine_market("basketball", sem)[0] == f"q{number}_pts_totals_{line}"
+    mk = real("basketball", "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS")
+    line = float(mk["selections"][0]["label"].split()[1])
+    sem, _, note = classified("basketball", mk)
+    assert note is None and sem == mapping.Semantics("totals", 2, "match", "overtime", "points", line), sem
+    assert engine_market("basketball", sem)[0] == f"pts_totals_{line}"
+    mk = real("basketball", "ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME")
+    home_line = float(mk["selections"][0]["label"].split("(")[1].rstrip(")").replace(" ", ""))
+    sem, roles, note = classified("basketball", mk)
+    assert note is None and sem == mapping.Semantics("handicap", 2, "match", "overtime", "points", home_line), sem
+    assert set(roles.values()) == {"home", "away"} and engine_market("basketball", sem)[0] is not None
+
+    # WINNER_QUARTER: trojcestný víťaz štvrtiny; dvojcestný variant (bez remízy) sa neklasifikuje.
+    mk = real("basketball", "WINNER_QUARTER")
+    number = mk["label"].split(".")[0]
+    sem, roles, note = classified("basketball", mk)
+    assert note is None and sem == mapping.Semantics("winner", 3, segment("quarter", number), "regulation"), sem
+    assert set(roles.values()) == {"home", "draw", "away"}
+    assert engine_market("basketball", sem)[0] == f"q{number}_h2h"
+
+    # Negatívy: každá mutácia reálneho trhu skončí bez významu a s konkrétnym dôvodom.
+    def mutate(mk, **changes):
+        out = json.loads(json.dumps(mk))
+        out.update(changes)
+        return out
+
+    base = real("tennis", "ASIAN_TOTAL_SET_GAMS")
+    assert classified("tennis", mutate(base, label=None))[0] is None                  # chýbajúci segment
+    assert classified("tennis", mutate(base, label="9.s"))[0] is None                 # neplatný set
+    assert classified("esports", base)[0] is None                                     # šport bez gám
+    bad = mutate(base)
+    bad["selections"][1]["label"] = bad["selections"][0]["label"]                     # zhodné čiary
+    assert classified("tennis", bad)[0] is None
+    extra = mutate(base)
+    extra["selections"].append({**base["selections"][0], "opp_id": 999, "label": "+ 11.5"})
+    assert classified("tennis", extra)[0] is None                                     # tretia bunka
+    ah = real("basketball", "ASIAN_HANDICAP_WHOLE_MATCH_WITH_OVERTIME")
+    nonmirror = json.loads(json.dumps(ah))
+    side, inner = nonmirror["selections"][1]["label"].split("(", 1)
+    inner = inner.rstrip(")").strip()
+    nonmirror["selections"][1]["label"] = f"{side.strip()} ({inner[0]} {float(inner[1:]) + 1.0})"
+    assert classified("basketball", nonmirror)[0] is None                             # nemirrorovaná čiara
+    assert classified("basketball", mutate(real("basketball", "WINNER_QUARTER"), label="5.št"))[0] is None
+    # Sutiny: hokejové góly celého zápasu (rozsah nepodložený), futbalové totaly (AGENTS.md) a ešporty.
+    assert classified("icehockey", next(it for m in matches
+                                        if mapping.sport(m.get("super_sport_id"))[0] == "icehockey"
+                                        for it in m["markets"] if it["event_group_id"] == "ASIAN_TOTAL_WHOLE_MATCH_GOALS"))[0] is None
+    assert classified("soccer", next(it for m in matches
+                                     if mapping.sport(m.get("super_sport_id"))[0] == "soccer"
+                                     for it in m["markets"] if it["event_group_id"] == "ASIAN_TOTAL_WHOLE_MATCH_GOALS"))[0] is None
+    assert classified("esports", next(it for m in matches
+                                      if mapping.sport(m.get("super_sport_id"))[0] == "esports"
+                                      for it in m["markets"] if it["event_group_id"] == "ASIAN_TOTAL_WHOLE_MATCH_GOALS"))[0] is None
 
 
 # ------------------------------------------------------------------ adaptér
@@ -613,7 +734,9 @@ def test_valid_arbitrage_and_false_positives():
     finally:
         rx.stop()
     events, report = bridge.export(store, INFO.bookmaker, True, now, SPORTS)
-    assert len(events) == 32, len(events)   # 68 použiteľných - 4 ukončené - 5 nezmapovaných - 27 bez trhu
+    # 35 = 68 použiteľných - 4 ukončené - 5 nezmapovaných - 24 bez trhu. Bolo 32: tri zápasy (tenis,
+    # basketbal) mali predtým len neklasifikované trhy a teraz majú prvý kľúč scannera (set/gamy/štvrtina).
+    assert len(events) == 35, len(events)
     assert report.quotes > 0
     soccer = next(ev for ev in events if ev.sport == "soccer")
     assert set(soccer.markets["h2h"]) == {"home", "draw", "away"}, soccer.markets
@@ -634,8 +757,29 @@ def test_valid_arbitrage_and_false_positives():
     for ev in regtime:
         assert "h2h" not in ev.markets
         assert not testkit.surebets([ev], [testkit.rival(ev, "OtherBook", {"h2h": {"home": 9.9, "away": 9.9}})])
-    # Totaly a handicapy sa nehádajú: bez doloženého pravidla nemajú kľúč scannera.
-    assert not [key for ev in events for key in ev.markets if key.startswith(("totals", "ah", "btts"))]
+    # Futbal a hokej stále nevyvážajú totaly ani handicapy: hokejový rozsah (riadny čas vs. predĺženie)
+    # nie je doložený a futbal zakazuje AGENTS.md. Tenis/basketbal teraz majú doložené gamy/body.
+    assert not [key for ev in events if ev.sport in ("soccer", "icehockey")
+                for key in ev.markets if "totals" in key or "_ah_" in key]
+    # Čiarové rodiny sa nehádajú cez hranicu obdobia: tenis celozápasové gamy vs. setové gamy a basketbal
+    # body zápasu (vč. predĺženia) vs. štvrtinové body sú rôzne kľúče, preto protihráč v inom období
+    # nevytvorí príležitosť; ten istý kľúč s prehnaným kurzom ju vytvorí (kontrola, že kľúč je naozaj použitý).
+    tennis = next(ev for ev in events if ev.sport == "tennis"
+                  and any(k.startswith("games_totals_") for k in ev.markets)
+                  and any(k.startswith("set") and "_games_totals_" in k for k in ev.markets))
+    match_key = next(k for k in tennis.markets if k.startswith("games_totals_"))
+    set_key = next(k for k in tennis.markets if k.startswith("set") and "_games_totals_" in k)
+    ours = testkit.rival(tennis, "BookA", {match_key: {r: q[0].price for r, q in tennis.markets[match_key].items()}})
+    assert not testkit.surebets([ours], [testkit.rival(tennis, "BookB", {set_key: {"over": 99.0, "under": 99.0}})])
+    assert testkit.surebets([ours], [testkit.rival(tennis, "BookB", {match_key: {"over": 99.0, "under": 99.0}})])
+    hoops = next(ev for ev in events if ev.sport == "basketball" and "pts_totals_164.5" in ev.markets
+                 and "q2_pts_totals_38.5" in ev.markets)
+    ours = testkit.rival(hoops, "BookA",
+                         {"pts_totals_164.5": {r: q[0].price for r, q in hoops.markets["pts_totals_164.5"].items()}})
+    assert not testkit.surebets([ours], [testkit.rival(hoops, "BookB",
+                                  {"q2_pts_totals_38.5": {"over": 99.0, "under": 99.0}})])
+    assert testkit.surebets([ours], [testkit.rival(hoops, "BookB",
+                              {"pts_totals_164.5": {"over": 99.0, "under": 99.0}})])
     # Pozastavená remíza: trh so sémantikou bez ponúknutého výsledku sa vyradí, nie prepočíta na 2 cesty.
     snapshot = _live_snapshot(clock)
     target = next(m for m in snapshot["matches"] if m["super_sport_id"] == 16 and m["not_started"] is False)

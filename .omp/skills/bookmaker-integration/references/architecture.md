@@ -27,7 +27,7 @@ name. An adapter that needs an engine change to work is a design error — stop 
 |---|---|
 | `ingestion/contract.py` | `Batch`, `Fixture`, `Market`, `Selection`, `Semantics`, `Health`, `Coverage`; `batch_problems`, `fixture_problems`, `bad_markets` |
 | `ingestion/adapter.py` | `BookmakerInfo`, `Adapter`, `BatchBuilder`, `Item`, `Same` |
-| `ingestion/semantics.py` | `RULES[sport][(family, way, period, scope, unit)]` → scanner key. The ONLY place scanner keys are produced |
+| `ingestion/semantics.py` | `SPORTS[sport]` (periods, units, overtime, draw) + `engine_market()` → scanner key. The ONLY place scanner keys are produced |
 | `ingestion/store.py` | `OddsStore.apply/sources/changes` |
 | `ingestion/bridge.py` | `export`, `one`, `explain`; rejection reasons |
 | `ingestion/coverage.py`, `evidence.py` | live coverage (`ingest_status.json`) and recorded-data coverage (COVERAGE.md tables) |

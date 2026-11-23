@@ -1084,16 +1084,12 @@ def _market_families(events: list) -> dict:
     """Diagnostika: koľko kurzov má každá stávkovka v každom druhu trhu a športe (napr. icehockey rt_totals).
     Rodina cez typový kľúč (markets.parse, WP3.2) – kombinované trhy (cross_home, dnb_home…) po prvom
     tokene ako kedysi reťazcové delenie; h2h_regtime patrí do rodiny h2h."""
-    from .markets import parse
+    from .markets import parse, prefix
     out: dict = {}
     for ev in events:
         for key, outs in ev.markets.items():
             mk = parse(key)
-            pre = ({"half1": "1h_", "regtime": "rt_", "sets": "sets_", "set1": "set1_"}.get(mk.period, "")
-                   if mk.unit != "pts" else "pts_")
-            if mk.side:
-                pre = f"{mk.side}_"
-            fam = "h2h" if (mk.family == "h2h" and mk.period == "regtime") else pre + mk.family.split("_")[0]
+            fam = "h2h" if (mk.family == "h2h" and mk.period == "regtime") else prefix(mk) + mk.family.split("_")[0]
             for qs in outs.values():
                 for q in qs:
                     d = out.setdefault(q.bookmaker, {}).setdefault(ev.sport, {})

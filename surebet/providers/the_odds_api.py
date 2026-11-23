@@ -107,8 +107,11 @@ class TheOddsAPI:
                         if outcome and h2h:
                             ev.add_quote(h2h, outcome, q)
                 elif mk["key"] == "totals":
-                    # totals: hokej = góly vrátane predĺženia (totals_), futbal = 90 min;
-                    # len čiary .5 – celé/štvrťové (K5) sa započítajú do UNMAPPED.
+                    # totals: hokej = góly vrátane predĺženia (totals_), futbal = 90 min; iné športy rozsah
+                    # nepoznáme. Celé/štvrtinové čiary páruje arbitrage._line_pairs (len istá výhra).
+                    if sport not in ("soccer", "icehockey"):
+                        UNMAPPED[f"{sport}|totals bez overeného rozsahu a jednotky"] += 1
+                        continue
                     for oc in mk.get("outcomes", []):
                         if oc.get("point") is None:
                             continue

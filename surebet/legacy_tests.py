@@ -220,7 +220,8 @@ STAKE_FROZEN = [
      ("sets_ah_-1.5", ["away", "home"])),
     ("volley_pts", "volleyball", 238, "total=180.5", [[12, 1.9], [13, 1.9]],
      ("pts_totals_180.5", ["over", "under"])),
-    ("soccer_ah_integer_line", "soccer", 16, "hcp=-2", [[1714, 2.8], [1715, 1.4]], None),   # celá čiara = nie
+    # celá čiara: kľúč áno, počíta sa však len cez páry čiar s istou výhrou (arbitrage._line_pairs)
+    ("soccer_ah_integer_line", "soccer", 16, "hcp=-2", [[1714, 2.8], [1715, 1.4]], ("ah_-2.0", ["away", "home"])),
     ("tennis_202_set2", "tennis", 202, "setnr=2", [[4, 1.9], [5, 1.9]], None),              # len 1. set
 ]
 
@@ -315,7 +316,9 @@ def test_the_odds_api() -> None:
                                              {"name": "under", "price": 1.9, "point": 2.5},
                                              {"name": "over", "price": 1.7, "point": 3.0}]}]}]}
     got = _keys(TheOddsAPI._parse(raw))
-    assert got == [("h2h", ["away", "draw", "home"]), ("totals_2.5", ["over", "under"])], got   # totals_3.0 = K1 č. 3
+    # totals_3.0 (celá čiara) má vlastný kľúč, sama sa nepočíta (len páry čiar); predtým UNMAPPED (K5)
+    assert got == [("h2h", ["away", "draw", "home"]), ("totals_2.5", ["over", "under"]),
+                   ("totals_3.0", ["over"])], got
 
     def _toa(sport_key: str, markets: list) -> list:
         return _keys(TheOddsAPI._parse({"id": "e1", "sport_key": sport_key,
@@ -339,9 +342,13 @@ def test_the_odds_api() -> None:
         {"name": "over", "price": 1.9, "point": 155.5}, {"name": "under", "price": 1.9, "point": 155.5}]}]) == []
     assert _toa("tennis_atp", [{"key": "totals", "outcomes": [
         {"name": "over", "price": 1.9, "point": 22.5}, {"name": "under", "price": 1.9, "point": 22.5}]}]) == []
-    # celá čiara (6.0) aj na hokeji: HEAD totals_6.0 (K5 push/refund), teraz započítané
+    # celá čiara (6.0) aj na hokeji: vlastný kľúč totals_6.0, počíta sa len cez páry čiar
     assert _toa("icehockey_nhl", [{"key": "totals", "outcomes": [
-        {"name": "over", "price": 1.9, "point": 6.0}, {"name": "under", "price": 1.9, "point": 6.0}]}]) == []
+        {"name": "over", "price": 1.9, "point": 6.0}, {"name": "under", "price": 1.9, "point": 6.0}]}]) \
+        == [("totals_6.0", ["over", "under"])]
+    # hádzaná: rozsah (predĺženie?) a jednotka The Odds API totals neoverené -> UNMAPPED
+    assert _toa("handball_germany_bundesliga", [{"key": "totals", "outcomes": [
+        {"name": "over", "price": 1.9, "point": 55.5}, {"name": "under", "price": 1.9, "point": 55.5}]}]) == []
     # K1 oprava č. 4: remíza mimo futbalu v h2h – dnes „h2h“, teraz UNMAPPED
     assert _toa("icehockey_nhl", [{"key": "h2h", "outcomes": draw3}]) == []
     assert _toa("basketball_nba", [{"key": "h2h", "outcomes": draw3}]) == []
@@ -398,14 +405,14 @@ def test_unmapped_counters() -> None:
                                                      _sel(("HOME", None, 1.9), ("AWAY", None, 1.8)))]),
                                       "handball", "Pinnacle (PS3838)", "ps-test")
     assert ev is None and sum(ps.UNMAPPED.values()) == ps_before + 1, dict(ps.UNMAPPED)
-    # Stake: celá čiara handicapu sa započíta
-    assert st.market_of("soccer", 16, "hcp=-2", [[1714, 2.8], [1715, 1.4]]) is None \
+    # Stake: šablóna mimo zoznamu (2. set tenisu) sa započíta
+    assert st.market_of("tennis", 202, "setnr=2", [[4, 1.9], [5, 1.9]]) is None \
         and sum(st.UNMAPPED.values()) == st_before + 1, dict(st.UNMAPPED)
-    # The Odds API: ne-polová čiara totals sa započíta
-    raw = {"id": "e2", "sport_key": "soccer_epl", "commence_time": "2030-01-01T18:00:00Z",
-           "home_team": "A", "away_team": "B", "sport_title": "EPL",
+    # The Odds API: totals mimo futbalu/hokeja (neoverený rozsah) sa započíta
+    raw = {"id": "e2", "sport_key": "basketball_nba", "commence_time": "2030-01-01T18:00:00Z",
+           "home_team": "A", "away_team": "B", "sport_title": "NBA",
            "bookmakers": [{"key": "p", "title": "P", "markets": [
-               {"key": "totals", "outcomes": [{"name": "over", "price": 1.9, "point": 3.0}]}]}]}
+               {"key": "totals", "outcomes": [{"name": "over", "price": 1.9, "point": 155.5}]}]}]}
     toa_before = sum(toa.UNMAPPED.values())
     TheOddsAPI = toa.TheOddsAPI
     assert not TheOddsAPI._parse(raw).markets and sum(toa.UNMAPPED.values()) == toa_before + 1, dict(toa.UNMAPPED)
@@ -420,10 +427,10 @@ def test_unmapped_counters() -> None:
                         _sel(("HOME", None, 2.9), ("DRAW", None, 3.2), ("AWAY", None, 3.4)))], "basketball")
     ev = lv.parse_live_book(raw, "basketball", "Pinnacle (PS3838)", "test")
     assert ev is None and sum(lv.BOOK_UNMAPPED.values()) == lv_before + 1, dict(lv.BOOK_UNMAPPED)
-    # polymarket: celá čiara spreadu (nie .5) sa započíta (K5); všetky ostatné významy futbalu má engine
+    # polymarket: neplatná čiara spreadu (nie násobok 0.25) sa započíta; celé čiary už majú kľúč
     import surebet.providers.polymarket as pm
     pm_before = sum(pm.Polymarket.UNMAPPED.values())
-    leg = pm.Polymarket._leg({"sportsMarketType": "spreads", "line": -2, "question": "Spread: A (-2)",
+    leg = pm.Polymarket._leg({"sportsMarketType": "spreads", "line": -2.1, "question": "Spread: A (-2.1)",
                               "clobTokenIds": '["1","2"]', "outcomes": '["A","B"]'},
                              {"home": "A", "away": "B"})
     assert leg is None and sum(pm.Polymarket.UNMAPPED.values()) == pm_before + 1, dict(pm.Polymarket.UNMAPPED)

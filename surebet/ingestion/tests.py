@@ -232,6 +232,29 @@ def test_semantics_keys() -> None:
         ("tennis", W2, "h2h"), ("tennis", Semantics(WINNER, 2, period="set1", scope=NOT_APPLICABLE), "set1_h2h"),
         ("volleyball", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="sets", line=3.5), "sets_totals_3.5"),
         ("volleyball", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="points", line=181.5), "pts_totals_181.5"),
+        # všeobecné kľúče: každé pole významu je v kľúči (úsek, rozsah, jednotka, tím, čiara)
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=2.0), "totals_2.0"),             # celá čiara (push)
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=2.25), "totals_2.25"),           # ázijská štvrťčiara
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=12.5), "totals_12.5"),
+        ("soccer", Semantics(TOTALS, 2, period="half2", unit="goals", line=0.5), "2h_totals_0.5"),
+        ("soccer", Semantics(TOTALS, 2, period="half1", unit="goals", line=0.5, side="away"), "away_1h_totals_0.5"),
+        ("soccer", Semantics(HANDICAP, 3, unit="goals", line=-1.0), "eh_-1.0"),             # európsky 1X2 handicap
+        ("soccer", Semantics(WINNER, 3, period="half2"), "2h_h2h"),
+        ("icehockey", Semantics(TOTALS, 2, period="period1", unit="goals", line=1.5), "p1_totals_1.5"),
+        ("icehockey", Semantics(WINNER, 3, period="period2"), "p2_h2h"),
+        ("icehockey", Semantics(TOTALS, 2, scope=OVERTIME, unit="goals", line=2.5, side="home"), "home_totals_2.5"),
+        ("icehockey", Semantics(TOTALS, 2, unit="goals", line=2.5, side="home"), "home_rt_totals_2.5"),
+        ("icehockey", Semantics(HANDICAP, 3, unit="goals", line=1.0), "rt_eh_+1.0"),
+        ("basketball", Semantics(TOTALS, 2, scope=OVERTIME, unit="points", line=180.5), "pts_totals_180.5"),
+        ("basketball", Semantics(HANDICAP, 2, period="quarter3", unit="points", line=-2.5), "q3_pts_ah_-2.5"),
+        ("basketball", Semantics(WINNER, 3, period="half1"), "1h_h2h"),
+        ("handball", Semantics(TOTALS, 2, period="half1", unit="goals", line=28.5), "1h_totals_28.5"),
+        ("tennis", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="games", line=22.5), "games_totals_22.5"),
+        ("tennis", Semantics(HANDICAP, 2, period="set1", scope=NOT_APPLICABLE, unit="games", line=-2.5),
+         "set1_games_ah_-2.5"),
+        ("tennis", Semantics(WINNER, 2, period="set2", scope=NOT_APPLICABLE), "set2_h2h"),
+        ("volleyball", Semantics(TOTALS, 2, period="set1", scope=NOT_APPLICABLE, unit="points", line=45.5),
+         "set1_pts_totals_45.5"),
     ]
     for sport, sem, key in cases:
         assert sem.problems() == [], (sport, sem, sem.problems())
@@ -240,14 +263,24 @@ def test_semantics_keys() -> None:
     for sport, sem in [
         ("soccer", Semantics(WINNER, 2, scope=NOT_APPLICABLE)),                # „víťaz“ bez remízy pri futbale
         ("soccer", Semantics(WINNER, 3, scope=OVERTIME)),                      # postup vrátane predĺženia
-        ("soccer", Semantics(TOTALS, 2, unit="goals", line=2.0)),              # celá čiara = push
-        ("soccer", Semantics(TOTALS, 2, unit="goals", line=2.25)),             # ázijská štvrťčiara
-        ("soccer", Semantics(TOTALS, 2, unit="goals", line=12.5)),             # mimo rozsahu scannera
-        ("soccer", Semantics(TOTALS, 2, period="half2", unit="goals", line=0.5)),
-        ("soccer", Semantics(TOTALS, 2, period="half1", unit="goals", line=0.5, side="away")),
-        ("icehockey", Semantics(TOTALS, 2, period="period1", unit="goals", line=1.5)),
-        ("icehockey", Semantics(TOTALS, 2, scope=OVERTIME, unit="goals", line=2.5, side="home")),
-        ("tennis", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="games", line=22.5)),
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=2.1)),              # nie je násobok 0.25
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=0.0)),
+        ("soccer", Semantics(TOTALS, 2, unit="goals", line=150.5)),            # mimo rozsahu jednotky
+        ("soccer", Semantics(HANDICAP, 3, unit="goals", line=-1.5)),           # trojcestný handicap len na celé číslo
+        ("soccer", Semantics(TOTALS, 2, period="period1", unit="goals", line=0.5)),   # futbal nemá tretiny
+        ("soccer", Semantics(TOTALS, 2, unit="points", line=0.5)),             # jednotka iná ako góly
+        ("soccer", Semantics(DOUBLE_CHANCE, 3, period="half1")),              # dvojitá šanca len krížovo, celý zápas
+        ("icehockey", Semantics(TOTALS, 2, period="period1", scope=OVERTIME, unit="goals", line=1.5)),
+        ("icehockey", Semantics(WINNER, 2, period="period1", scope=OVERTIME)),
+        ("icehockey", Semantics(DRAW_NO_BET, 2)),                              # DNB len futbal (krížovo)
+        ("icehockey", Semantics(HANDICAP, 3, scope=OVERTIME, unit="goals", line=1.0)),   # s predĺžením niet remízy
+        ("basketball", Semantics(WINNER, 2, period="half1")),                  # polčas môže skončiť remízou
+        ("handball", Semantics(DOUBLE_CHANCE, 3)),
+        ("tennis", Semantics(TOTALS, 2, period="set1", scope=NOT_APPLICABLE, unit="sets", line=1.5)),
+        ("tennis", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="sets", line=2.5, side="home")),
+        ("tennis", Semantics(TOTALS, 2, scope=REGULATION, unit="games", line=22.5)),
+        ("esports", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="maps", line=2.5)),
+        ("esports", Semantics(WINNER, 2, period="map1", scope=NOT_APPLICABLE)),
         ("darts", W2), (None, W3),
     ]:
         key, why = engine_market(sport, sem)
@@ -362,7 +395,7 @@ def test_bridge_rejections() -> None:
     full = fix("ok", [
         winner3("w", 2.1, 3.4, 3.6),
         Market("cs", "Presný výsledok", (sel("a", 7.5), sel("b", 9.0)), type_id="t-cs", note="neoverený typ"),
-        two("ah", Semantics(HANDICAP, 2, unit="goals", line=-1.0), 1.9, 1.9),                  # celá čiara
+        two("ah", Semantics(HANDICAP, 2, unit="goals", line=-1.1), 1.9, 1.9),                  # čiara nie je násobok 0.25
         two("t1", Semantics(TOTALS, 2, unit="goals", line=2.5), 1.9, 1.9),
         two("t2", Semantics(TOTALS, 2, unit="goals", line=2.5), 1.8, 2.0),                     # ten istý význam 2×
         two("bt", Semantics(BTTS, 2), 1.8, 2.0, status=SUSPENDED),
@@ -398,7 +431,7 @@ def test_bridge_rejections() -> None:
                                            "market_suspended": 1, "stale": 2, "no_offered_selection": 1,
                                            "clock_ahead": 1}
     assert dict(rep.unclassified) == {"t-cs | Presný výsledok | neoverený typ": 1}
-    assert len(rep.unsupported) == 1 and "push" in next(iter(rep.unsupported))
+    assert len(rep.unsupported) == 1 and "násobok 0.25" in next(iter(rep.unsupported))
     assert rep.markets == sum(len(f.markets) for f in (full, *others[:-1]))
     # LIVE a PREMATCH sú oddelené exporty; filter športov sa vykazuje a zber neobmedzuje
     live, lrep = bridge.export(store, "BookA", True, now)
@@ -507,10 +540,11 @@ def test_arbitrage_false_positives() -> None:
         "regulation_vs_overtime_totals": (
             fix("a", [two("t", Semantics(TOTALS, 2, scope=REGULATION, **goals), 2.30, 1.60)], now, **hockey),
             fix("b", [two("t", Semantics(TOTALS, 2, scope=OVERTIME, **goals), 1.60, 2.30)], now, **hockey)),
-        # rôzne čiary totals
+        # rôzne čiary totals: Menej 2.5 + Viac 3.5 by „dalo“ 39 %, ale pri 3 góloch prehrajú obe stávky
+        # (krytie Viac 2.5 + Menej 3.5 je skutočná arbitráž – tu ho ceny nedávajú; test_line_pairs)
         "different_total_lines": (
-            fix("a", [two("t", Semantics(TOTALS, 2, unit="goals", line=2.5), 2.30, 1.60)], now),
-            fix("b", [two("t", Semantics(TOTALS, 2, unit="goals", line=3.5), 3.50, 2.30)], now)),
+            fix("a", [two("t", Semantics(TOTALS, 2, unit="goals", line=2.5), 1.60, 2.30)], now),
+            fix("b", [two("t", Semantics(TOTALS, 2, unit="goals", line=3.5), 3.50, 1.20)], now)),
         # handicap domácich -1.5 proti +1.5 (opačné znamienko)
         "handicap_sign": (
             fix("a", [two("h", Semantics(HANDICAP, 2, unit="goals", line=-1.5), 2.40, 1.50)], now),

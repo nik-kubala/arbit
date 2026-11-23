@@ -20,22 +20,23 @@ import random
 
 
 def _rules_keys() -> list[str]:
-    """Všetky kľúče, ktoré engine_market dnes vie vydať: pre každý šport a pravidlá RULES
-    vyskúšame reálne Semantics vrátane línií (aj mimo rozsah -> dôvod, nie kľúč)."""
+    """Všetky kľúče, ktoré engine_market dnes vie vydať: pre každý šport (semantics.SPORTS) vyskúšame
+    reálne Semantics vrátane úsekov, jednotiek, strán a polových/celých/štvrtinových čiar
+    (aj mimo rozsah -> dôvod, nie kľúč)."""
     from .ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE,
                                      OVERTIME, REGULATION, TOTALS, WINNER, Semantics)
     from .ingestion import semantics
     out = set()
     combos = []
     for family, way in ((WINNER, 2), (WINNER, 3), (DOUBLE_CHANCE, 3), (DRAW_NO_BET, 2),
-                        (BTTS, 2), (TOTALS, 2), (HANDICAP, 2)):
-        for period in (MATCH, "half1", "set1"):
+                        (BTTS, 2), (TOTALS, 2), (HANDICAP, 2), (HANDICAP, 3)):
+        for period in (MATCH, "half1", "half2", "quarter1", "period1", "set1", "set2"):
             for scope in (REGULATION, OVERTIME, NOT_APPLICABLE):
-                for unit in (None, "goals", "points", "sets"):
+                for unit in (None, "goals", "points", "sets", "games", "maps"):
                     for side in (None, "home", "away"):
-                        for line in (None, 1.5, -1.5, 5.5, 180.5):
+                        for line in (None, 1.5, -1.5, 180.5, 2.0, -1.0, 2.25, -0.75):
                             combos.append(Semantics(family, way, period, scope, unit, line, side))
-    for sport in semantics.RULES:
+    for sport in semantics.SPORTS:
         for sem in combos:
             key, _why = semantics.engine_market(sport, sem)
             if key:
@@ -65,16 +66,23 @@ def test_legacy_roundtrip() -> None:
 
 
 def test_one_required_outcome_set() -> None:
-    """Každý kľúč RULES má práve jednu sadu povinných výsledkov – pre h2h s remízou aj bez nej.
-    dc/dnb sa neparujú priamo (len krížovo), takže sada nemusí existovať – to je tiež jedno
-    pravidlo."""
-    from .arbitrage import required_outcomes
+    """Každý kľúč RULES má práve jednu sadu povinných výsledkov – pre h2h celého zápasu/setu s remízou
+    aj bez nej, úsek v riadnom čase vždy 1X2. dc/dnb (len krížovo) a celé/štvrtinové čiary (len cez
+    páry čiar) sadu nemajú – to je tiež jedno pravidlo."""
+    from .arbitrage import _LEVEL, required_outcomes
+    from .markets import is_half, parse
     for k in _rules_keys():
+        mk = parse(k)
         with_draw = required_outcomes(k, {"draw": []})
         without = required_outcomes(k, {})
-        assert with_draw == without or k in ("h2h", "1h_h2h", "set1_h2h"), f"{k}: dve sady výsledkov"
-        if k in ("h2h", "1h_h2h", "set1_h2h"):
+        if mk.family == "h2h" and mk.period not in _LEVEL:
             assert with_draw == ("home", "draw", "away") and without == ("home", "away"), k
+            continue
+        assert with_draw == without, f"{k}: dve sady výsledkov"
+        if mk.family in ("totals", "ah"):
+            assert (with_draw is not None) == is_half(mk.line), f"{k}: celá/štvrtinová čiara sa nesmie počítať sama"
+        if mk.family in ("h2h", "eh"):
+            assert with_draw == ("home", "draw", "away"), k
         elif with_draw is not None:
             assert len(set(with_draw)) == len(with_draw), k
 

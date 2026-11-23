@@ -28,7 +28,7 @@ TEXT_SUFFIXES = {".json", ".jsonl", ".txt", ".har", ".md"}
 INSPECTOR_SECTION = "## Kompatibilita s inšpektorom kurzov"
 # Adapters integrated before the inspector gate (2026-11). For them only, a MISSING inspector section is a pending
 # documentation migration (exit 2), never a pass: check_inspector.py must still succeed. Delete a key once migrated.
-INSPECTOR_DOCS_MIGRATION = frozenset({"tipsport"})
+INSPECTOR_DOCS_MIGRATION: frozenset[str] = frozenset()
 
 
 def headings(text: str) -> list[str]:
