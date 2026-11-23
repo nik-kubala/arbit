@@ -241,6 +241,23 @@ Klasifikované pravidlá (`mapping.TYPE_RULES`, `mapping.NAME_RULES`, `mapping.T
 
 Neklasifikované trhy: v golden futbale 183 typov (najčastejšie hráčske trhy `ufo:mtyp:00-ev`, `00-he`, `00-hf` … po 44×), v hokeji 50 typov. Hokejové `0w-04`, `0w-0e`, `0w-02` majú dôvod priamo v `KNOWN_UNMAPPED`; zvyšok nesie `note="typ trhu nie je overený"`. Také trhy sa zbierajú a počítajú, ale neporovnávajú. Na ich overenie treba nový HAR z reálnej stránky (detail futbal, tenis, basketbal, st. tenis, volejbal, hádzaná; PRE-MATCH aj LIVE) a nové pravidlá + testy (probe R4, `surebet/fortuna/README.md`) – **NEOVERENÉ**.
 
+### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
+
+| Šport | Rodina | Doložené faktory | Dôkaz |
+|---|---|---|---|
+| futbal | h2h | postponement: neznáme, regulation_vs_overtime: **regulation** | `INTEGRATION.md:112` (0w-00 „riadny čas, 1/0/2“; HAR) |
+| futbal | dc | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:114,123` (0w-01 dvojtip riadny čas; HAR) |
+| futbal | dnb | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:121` (00-03; prenesené z produkcie, vyhodnotenie neoverené) |
+| futbal | totals | regulation_vs_overtime: neznáme (00-0u z produkcie), postponement: neznáme | `INTEGRATION.md:122` |
+| futbal | btts | postponement: neznáme | `INTEGRATION.md:125` (00-1c z produkcie, vyhodnotenie neoverené) |
+| hokej | h2h | regulation_vs_overtime: neznáme (rodina mieša 0w-00 riadny čas a 0w-0d vrátane predĺženia) | `INTEGRATION.md:112-113` |
+| hokej | crossot | regulation_vs_overtime: **overtime**, postponement: neznáme | `INTEGRATION.md:113` (0w-0d „vrátane predĺženia a rozhodujúceho nájazdu“; HAR) |
+| tenis | h2h | retirement: neznáme, player_not_starting: neznáme, min_duration: neznáme | `INTEGRATION.md:133-137` (0x/0j „Víťaz zápasu“ winner/2/match/na; overené 3. 11. 2026 na webe) |
+
+Riadny čas futbalu/hokeja a hokej vrátane predĺženia sú doložené z HAR; životné udalosti
+(odstúpenie, skreč, odloženie) zostávajú neznáme, takže všetky páry sú `unverified`.
+Detaily a postup schvaľovania: `docs/settlement-profiles.md`.
+
 ## Neznáme, medzery a nepodporované
 
 - **Plošná úplnosť reálnej ponuky NEOVERENÉ.** Deklarovaný rozsah stávkovky sa nedá porovnať so zozbieraným bez nezávislého menovateľa; `complete` dokazuje len dokončený prechod tým, čo sa objaviť dalo.

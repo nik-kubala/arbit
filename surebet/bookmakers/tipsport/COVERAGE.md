@@ -69,6 +69,22 @@ Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
 - **Neklasifikované (14 typov v LIVE zázname, 8 v detaile):** najčastejšie `WINNER_2W_SET` (28×), `WINNER_GAME` (22×), `ASIAN_TOTAL_WHOLE_MATCH_GAMS` (21×), `ASIAN_TOTAL_SET_GAMS` (17×), `ASIAN_TOTAL_WHOLE_MATCH_GOALS` (15×), `XTH_GOAL` (13×); v detaile `ASIAN_TOTAL-1/1` (3×), `TOTAL_PARTICIPANT-1/1` (2×), `WINNER_3W-1/2` (2× – polčas detailu nesie poradové čísla ponuky, nie kódy výsledkov). Každý typ má dôvod v `mapping.KNOWN_UNMAPPED` a v `note` trhu.
 - Na overenie by bolo treba: pravidlá Tipsportu pre riadny čas/obdobie (futbalové totaly a handicapy), vyhodnotenie setu/gamu, a druhý zdroj s rovnakým kľúčom. Trhy bez sémantiky sa zbierajú a počítajú, len sa neporovnávajú.
 
+### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
+
+Rodiny trhov, pre ktoré existuje profil vyhodnotenia pre Tipsport (význam trhu je doložený,
+vyhodnotenie pri odstúpení/skreči, minimalnej dobe apod. **nie**):
+
+| Šport | Rodina | Doložené faktory | Dôkaz |
+|---|---|---|---|
+| tenis | h2h | retirement: neznáme, player_not_starting: neznáme, min_duration: neznáme | `COVERAGE.md:67` (winner/2/match/na); rev. 2026-11-17 |
+| stolný tenis | h2h | retirement: neznáme, player_not_starting: neznáme, min_duration: neznáme | `COVERAGE.md:67`; rev. 2026-11-17 |
+| esports | h2h | regulation_vs_overtime: neznáme | `COVERAGE.md:67`; rev. 2026-11-17 |
+| hokej | h2h | regulation_vs_overtime: neznáme (3-way = riadny čas, 2-way nemapovaný) | `COVERAGE.md:67` + `docs/tipsport-known-issues.md:137-138`; rev. 2026-11-18 |
+| futbal | h2h | postponement: neznáme, regulation_vs_overtime: neznáme (legacy, NEOVERENÉ) | `COVERAGE.md:68`; rev. 2026-11-17 |
+
+Všetkých 5 profilov Tipsportu zostáva na `unverified`; žiadna kombinácia nie je schválená
+(`APPROVALS` prázdne). Zoznam otvorených rizík: `docs/settlement-profiles.md`.
+
 ## Neznáme, medzery a nepodporované
 
 - **NEOVERENÉ:** správanie živej stránky (limity, 401/403/429, WS handshake), rýchlosť a úplnosť LIVE snímky v čase, či zápas prejde PREMATCH→LIVE s tým istým `matchId`, či PREMATCH `pagination.nextPage` niekedy platí, význam `count`/`treeAvailable` v katalógu, `dateClosed` pri LIVE (začiatok vs. uzávierka).

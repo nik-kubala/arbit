@@ -29,7 +29,10 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from ..markets import ah_key, totals_key
+from collections import Counter
+
+from ..ingestion.contract import BTTS, DOUBLE_CHANCE, HANDICAP, MATCH, REGULATION, TOTALS, WINNER, Semantics
+from ..ingestion.semantics import engine_market
 from ..models import Event, Quote
 from .matcher_names import norm_name
 
@@ -105,9 +108,25 @@ class Polymarket:
         self._games, self._legs, self._loaded = games, legs, time.time()
         log.info("Polymarket: %d zápasov, %d trhov", len(games), len(legs))
 
+    # Významy, ktoré scanner neporovnáva, sa nezverejňujú, ale POČÍTAJÚ (WP3.1/K6): dôvod -> počet.
+    UNMAPPED: Counter = Counter()
+
     @staticmethod
-    def _leg(m: dict, g: dict) -> tuple | None:
-        """Vráti (token, druh, a, b): kurz na 1. token -> a, kurz na opak -> b."""
+    def _key(sem: Semantics, where: str) -> str | None:
+        """Kľúč z engine_market (futbal = jediný šport Polymarketu, vyhodnocuje sa po 90 min)."""
+        key, why = engine_market("soccer", sem)
+        if key is None:
+            Polymarket.UNMAPPED[f"soccer|{why} | {where}"] += 1
+            return None
+        return key
+
+    @classmethod
+    def _leg(cls, m: dict, g: dict) -> tuple | None:
+        """Vráti (token, druh, a, b): kurz na 1. token -> a, kurz na opak -> b.
+
+        Kľúče trhov vznikajú z významu (Semantics) cez engine_market – WP3.1. „Vyhrá
+        domáci?" dá aj odvodenú dvojitú šancu: NIE = remíza alebo hostia.
+        """
         kind = m.get("sportsMarketType")
         if kind not in TYPES or not m.get("acceptingOrders", True) or m.get("closed"):
             return None
@@ -119,26 +138,39 @@ class Polymarket:
         q = norm_name(m.get("question") or "")
         if kind == "moneyline":
             if "draw" in q:
-                return token, "h2h", ("h2h", "draw"), ("dc", "12")
+                h2h = cls._key(Semantics(WINNER, 3, MATCH, REGULATION), "moneyline draw")
+                dc12 = cls._key(Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION), "moneyline dc12")
+                if h2h and dc12:
+                    return token, "h2h", (h2h, "draw"), (dc12, "12")
             home, away = norm_name(g["home"]), norm_name(g["away"])
             if home and home in q and away not in q:
-                return token, "h2h", ("h2h", "home"), ("dc", "X2")
+                h2h = cls._key(Semantics(WINNER, 3, MATCH, REGULATION), "moneyline home")
+                dcx2 = cls._key(Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION), "moneyline X2")
+                if h2h and dcx2:
+                    return token, "h2h", (h2h, "home"), (dcx2, "X2")
             if away and away in q and home not in q:
-                return token, "h2h", ("h2h", "away"), ("dc", "1X")
+                h2h = cls._key(Semantics(WINNER, 3, MATCH, REGULATION), "moneyline away")
+                dc1x = cls._key(Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION), "moneyline 1X")
+                if h2h and dc1x:
+                    return token, "h2h", (h2h, "away"), (dc1x, "1X")
             return None
         if kind == "totals":
-            key = totals_key(m.get("line"))
+            key = cls._key(Semantics(TOTALS, 2, MATCH, REGULATION, "goals", m.get("line")), "totals")
             return (token, "tot", (key, "over"), (key, "under")) if key and outcomes[:1] == ["Over"] else None
         if kind == "both_teams_to_score":
-            return (token, "btts", ("btts", "yes"), ("btts", "no")) if outcomes[:1] == ["Yes"] else None
+            key = cls._key(Semantics(BTTS, 2, MATCH, REGULATION), "btts")
+            return (token, "btts", (key, "yes"), (key, "no")) if key and outcomes[:1] == ["Yes"] else None
         if kind == "spreads" and len(outcomes) == 2:
             line = m.get("line")
             first = norm_name(outcomes[0])
             if first == norm_name(g["home"]):
-                key = ah_key(line)                     # domáci s handicapom line
+                key = cls._key(Semantics(HANDICAP, 2, MATCH, REGULATION, "goals", line),
+                               "spreads home")   # domáci s handicapom line
                 return (token, "ah", (key, "home"), (key, "away")) if key else None
             if first == norm_name(g["away"]):
-                key = ah_key(-float(line)) if line is not None else None   # hostia line = domáci -line
+                key = cls._key(Semantics(HANDICAP, 2, MATCH, REGULATION, "goals",
+                                         -float(line) if line is not None else None),
+                               "spreads away")    # hostia line = domáci -line
                 return (token, "ah", (key, "away"), (key, "home")) if key else None
         return None
 

@@ -7,13 +7,20 @@ import json
 
 
 def run():
+    # scan_once v starších testoch presmeruje len sent/history/state – neisté tipy (D2) by inak
+    # zapisovali provisional_sent.json / surebets_provisional.jsonl do pracovného adresára
+    import tempfile as _tfp
+    from pathlib import Path as _Pp
+    from . import main as _mp
+    _dp = _Pp(_tfp.mkdtemp(prefix="surebet-tests-prov-"))
+    _mp.PROV_SENT_FILE, _mp.PROV_HISTORY_FILE = _dp / "provisional_sent.json", _dp / "surebets_provisional.jsonl"
     # Hodnoty zo screenshotov BetBurger bota
     p, s = calc_stakes([2.375, 1.86], 100)
     assert round(p, 2) == 4.31 and s == [43.92, 56.08], (p, s)
     p, s = calc_stakes([2.62, 1.85], 100)
     assert round(p, 2) == 8.43 and s == [41.39, 58.61], (p, s)
     p, s = calc_stakes([2.2, 2.73], 100)
-    assert round(p, 2) == 21.83 and s == [55.38, 44.62], (p, s)
+    assert round(p, 2) == 21.81 and s == [55.38, 44.62], (p, s)   # najhorší prípad centov (plan 11.9), nie teoretický 21.83
     # Zaokrúhlenie vkladov na celé eurá
     p, s = calc_stakes([2.375, 1.86], 100, round_to=1)
     assert s == [44, 56], s
@@ -84,7 +91,7 @@ def run():
     h.add_quote("h2h", "away", Quote("Bet365", 2.10))
     h.add_quote("dc", "X2", Quote("TipsportCZ", 2.40))
     sbs = find_surebets([h], 100, 1, 30)
-    assert [x.market for x in sbs] == ["crossot_home"] and round(sbs[0].profit_pct, 2) == 2.86, sbs
+    assert [x.market for x in sbs] == ["crossot_home"] and round(sbs[0].profit_pct, 2) == 2.85, sbs   # najhorší prípad centov (plan 11.9)
     # Handicap: obe konvencie zápisu (vlastná čiara hostí / čiara domácich pri oboch – BC.Game)
     from .providers.pulsescore import PulseScoreTipsport as PT
     base = {"eventId": "1", "home": "A", "away": "B", "startTime": "2030-01-01T00:00:00Z"}
@@ -547,7 +554,14 @@ def run():
     from .inspector.tests import run as run_inspector
     from .inspector.tests_ingest import run as run_inspector_ingest
     from .ingestion.tests_publish import run as run_publish
+    from .eval_tests import run as run_eval
+    from .engine_tests import run as run_engine
+    from .settlement_tests import run as run_settlement
     run_ingestion()
+    run_eval()
+    run_engine()
+    run_settlement()
+
     for _name in _reg.test_modules():
         _imp(_name).run()
     run_fortuna()
@@ -1355,6 +1369,56 @@ def run():
     assert _m23._prev_by_refs(_snt, "tennis|b365:1111") is None                     # iné ID (podreťazec) nie
     assert _m23._prev_by_refs(_snt, "tennis|Sun|Harris|2026") is None
     assert _m23._resend_decision(_m23._prev_by_refs(_snt, "tennis|b365:111"), 7.97, False, False, 200.0) == "skip"
+    # Záznam identít zápasov (WP0.7, plán 11.3) – validácia párovania bez jediného requestu
+    from .recorder_tests import run as run_recorder
+    run_recorder()
+    # Životný cyklus príležitostí (D2, plán 11.7): confirmed vs provisional, dedup, degradácia, zatváranie
+    from .lifecycle_tests import run as run_lifecycle
+    run_lifecycle()
+    # Adversariálne párovanie (WP0.1) + kurátorské sady test_matcher_* / test_match_* (T2, plán 11.10)
+    from .matching_tests import run as run_matching
+    run_matching()
+    from . import test_matcher_near, test_matcher_age, test_match_names_1211, test_match_pairs_1212
+    import unittest as _u
+    _suite = _u.TestLoader().loadTestsFromModule(test_matcher_near)
+    for _mod in (test_matcher_age, test_match_names_1211, test_match_pairs_1212):
+        _suite.addTests(_u.TestLoader().loadTestsFromModule(_mod))
+    _res = _u.TextTestRunner(verbosity=0).run(_suite)
+    assert _res.wasSuccessful(), f"kurátorské testy párovania: {_res.errors + _res.failures}"
+    # Kotvy párovania (WP2.A, plán 6.A/8.1): tier 1 – spoločné ID tretej strany,
+    # sanity kontrola, duplicita v rámci jednej stávkovky, oddelené menné priestory
+    from .anchor_tests import run as run_anchors
+    run_anchors()
+    # Trvalý register párovania (WP2.B1, plán 8.5): schéma, migrácie, invalidácia,
+    # obnova zo zálohy, stateless zrkadlo, cudzie zápisy, retencia, výkonnosť
+    from .store_tests import run as run_store
+    run_store()
+    # Legacy parsery cez engine_market (WP3.1, plán 11.9): oracle zmrznutých kľúčov + počítadlá
+    from .legacy_tests import run as run_legacy
+    run_legacy()
+    # Typový kľúč trhu + kodek (WP3.2, plán 11.9) + počítadlá WP3.4: roundtrip kľúčov
+    # RULES/legacy, jedna sada výsledkov a pravidlo prehodenia, vlastnosti calc_stakes,
+    # K2 stale regresia, rodiny z jedného registra, role-less výber sa počíta
+    from .market_key_tests import run as run_market_key
+    run_market_key()
+    # Revízie párov a tier 0 overrides (WP2.B2, plán 11.7): verdikty, idempotentný
+    # callback, autorizácia, cudzí zápis panelu, stateless fallback, panel review view
+    from .review_tests import run as run_review
+    # Aliasy účastníkov + vrstva 2 (WP2.B1/B3, plán 8.5/10.4): učenie len z MATCH,
+    # poisoning guard, zrušenie + re-resolve, koroborácia, identita skupín s cache,
+    # strata registra = stateless so zrkadlom override
+    from .alias_tests import run as run_alias
+    run_alias()
+    # Diagnostiky mimo skenovacieho vlákna (WP4.2, plán 10.3 bod 4): snapshot skenu,
+    # vlastný timer (DIAG_INTERVAL_SEC), zámok pri zápise do state.json
+    from .diag_tests import run as run_diag
+    run_diag()
+    # Jeden priechod hľadania main+near (WP4.3, plán 10.3 bod 5): sety identické s dvomi behmi
+    from .find_split_tests import run as run_find_split
+    run_find_split()
+    # Popisy trhov (A3/WP3.2): labely cez markets.parse musia ostať bytovo rovnaké
+    from .label_tests import run as run_labels
+    run_labels()
     print("Všetky testy prešli ✅")
 
 

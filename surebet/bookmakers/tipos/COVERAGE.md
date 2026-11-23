@@ -223,6 +223,27 @@ stávky bez súperov (`no_participants`) alebo zápasy bez porovnateľného trhu
 - Stávka bez remízy (futbal 21) má iba legacy dôkaz (`surebet/providers/tipos.py:299`) – herný plán ju
   nedefinuje. Hokejová a hádzanárska DNB sa preto neklasifikuje (`KNOWN_UNMAPPED`).
 
+### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
+
+| Šport | Rodina | Doložené faktory | Dôkaz |
+|---|---|---|---|
+| tenis | h2h | retirement: **at_odds** (skreč = kurz 1,00), player_not_starting: neznáme, min_duration: neznáme | `INTEGRATION.md:127,137,182` (herný plán čl. 11, 14 písm. b, čl. 14); rev. 2026-11-18 |
+| stolný tenis | h2h | retirement: **at_odds**, player_not_starting: neznáme, min_duration: neznáme | `INTEGRATION.md:127,137,182`; rev. 2026-11-18 |
+| hokej | h2h | regulation_vs_overtime: neznáme (rodina mieša h2h vrátane predĺženia aj h2h_regtime) | `INTEGRATION.md:127,137` (typy 19, 100–102); rev. 2026-11-18 |
+| hokej | crossot | regulation_vs_overtime: **overtime**, postponement: neznáme | `INTEGRATION.md:137` („vrátane predĺženia a nájazdov“, čl. 14 písm. g); rev. 2026-11-18 |
+| basketbal | h2h | regulation_vs_overtime: neznáme (typ 19 riadnyčas vs. typ 13 vrátane predĺženia) | `INTEGRATION.md:127,138`; rev. 2026-11-18 |
+| hádzaná | h2h | regulation_vs_overtime: neznáme (riadny čas doložený, predĺženie nie) | `INTEGRATION.md:127` (čl. 11); rev. 2026-11-18 |
+| futbal | h2h | postponement: neznáme, regulation_vs_overtime: **regulation** | `INTEGRATION.md:127` (typ 19, čl. 11 + 14 písm. a); rev. 2026-11-18 |
+| futbal | dc | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:127` (typ 20, čl. 11); rev. 2026-11-18 |
+| futbal | dnb | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:129` (typ 21, legacy kód); rev. 2026-11-18 |
+| futbal | totals | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:131` (typ 25, čl. 14 góly len v riadnom čase); rev. 2026-11-18 |
+| futbal | ah | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:130` (typ 24, čl. 11 písm. c/d); rev. 2026-11-18 |
+| futbal | btts | postponement: neznáme | `INTEGRATION.md:133` (typ 36, čl. 11 písm. h); rev. 2026-11-18 |
+
+Jeden faktor Tiposu je doložený jednoznačne (skreč tenisu/stolného tenisu = kurz 1,00 a hokej
+vrátane predĺženia), všetky ostatné zostávajú neznáme, takže každý pár je `unverified` (žiadne
+schválenie `APPROVALS` zatiaľ neexistuje). Detaily: `docs/settlement-profiles.md`.
+
 ## Neznáme, medzery a nepodporované
 
 - LIVE detail cez SignalR (`subscribeToEventDetail`) – neimplementované, limity odberov neznáme.

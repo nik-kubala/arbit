@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+from .. import providers as _providers   # legacy UNMAPPED počítadlá do ingest_status.json (WP3.4/K6)
 from . import bridge, coverage, registry
 from .adapter import Adapter
 from .store import OddsStore
@@ -149,7 +150,9 @@ def write_status(now: float, path: Path | None = None, force: bool = False) -> N
         _written.clear()
         _written.update(seen)
         path = path or STATUS_FILE
-        data = {"updated": now, "bookmakers": {k: r.status(now) for k, r in runners}}
+        data = {"updated": now,
+                "legacy_unmapped": _providers.unmapped_status(),   # WP3.4/K6: významy, čo scanner neporovnáva
+                "bookmakers": {k: r.status(now) for k, r in runners}}
         tmp = path.with_suffix(".tmp")
         try:
             tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")

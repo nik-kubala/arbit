@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import Counter
 from datetime import datetime, timezone
 
 import requests
 
 from . import PulseScorePause, RateLimiter
+from ..ingestion.contract import DOUBLE_CHANCE, MATCH, NOT_APPLICABLE, OVERTIME, REGULATION, WINNER, Semantics
+from ..ingestion.semantics import engine_market
 from ..models import Event, Quote
 from .pulsescore import DC, OUTCOME, _parse_time, tipsport_link
 
@@ -29,12 +32,79 @@ log = logging.getLogger(__name__)
 TIP = "https://api.pulsescore.net/api/tipsport"
 B365 = "https://api.pulsescore.net/api/v2/bet365"
 
+# Významy, ktoré scanner neporovnáva, sa nezverejňujú, ale POČÍTAJÚ (WP3.1/K6): dôvod -> počet.
+SCORE_SPORTS = {"soccer", "esports"}   # tu kontrolujeme zhodu skóre medzi stávkovkami
+BOOK_UNMAPPED: Counter = Counter()
+
+
+def _book_key(sem: Semantics, sport: str, book: str, where: str) -> str | None:
+    """Kľúč z engine_market pre LIVE knihy (BookLiveWS); None = význam scanner neporovnáva."""
+    got, why = engine_market(sport, sem)
+    if got is None:
+        BOOK_UNMAPPED[f"{sport}|{why} | {book} {where}"] += 1
+        return None
+    return got
+
+
+def parse_live_book(raw: dict, sport: str, book: str, prefix: str) -> Event | None:
+    """LIVE zápas z PulseScore v tvare Tipsportu pre LIVE_BOOKS (ps3838 a pod.) – WP3.1.
+
+    Rovnaké pravidlá ako TipsportLive._parse (celý zápas vrátane dohraného času; futbal 1X2
+    + dvojitá šanca, ostatné športy dvojcestný víťaz), ale kľúče vznikajú z významu
+    (Semantics) cez engine_market. TipsportLive/TipsportLiveWS ostáva bez zmeny
+    (klasifikácia „unknown“ podľa docs/legacy-provider-inventory.md §2).
+    """
+    if not raw.get("home") or not raw.get("away"):
+        return None
+    sc = raw.get("score") or {}
+    clock = raw.get("matchClock") or {}
+    ev = Event(id=f"{prefix}:{raw.get('eventId')}", sport=sport, league=raw.get("league", ""),
+               home=raw["home"], away=raw["away"],
+               start=_parse_time(raw["startTime"]) if raw.get("startTime") else datetime.now(timezone.utc),
+               live=True,
+               score=f"{sc.get('home')}-{sc.get('away')}" if sport in SCORE_SPORTS and sc.get("home") is not None else None,
+               clock=(f"{clock['minute']}'" if clock.get("minute") else clock.get("period") or sc.get("info")))
+    upd = _parse_time(raw["updatedAt"]).timestamp() if raw.get("updatedAt") else time.time()
+    for m in raw.get("markets", []):
+        if not m.get("isActive", True) or (m.get("period") or "").upper() != "FULL_TIME":
+            continue
+        canon = (m.get("canonicalMarket") or "").upper()
+        sels = [x for x in m.get("selections", []) if x.get("isActive", True) and x.get("odds")]
+        if canon in ("MATCH_RESULT", "MATCH_WINNER", "MONEYLINE"):
+            by = {OUTCOME[x["canonicalOutcome"]]: x for x in sels if x.get("canonicalOutcome") in OUTCOME}
+            if set(by) == {"home", "draw", "away"}:
+                # futbal 1X2 vrátane strelených gólov; 3-cestné mimo futbalu v LIVE dnes scanner
+                # nevyhodnocuje (Bet365 live ho nemá) – len sa započíta (K1: parita s predchádzajúcim stavom)
+                if sport != "soccer":
+                    BOOK_UNMAPPED[f"{sport}|winner 3-way | {canon}"] += 1
+                    continue
+                sem = Semantics(WINNER, 3, MATCH, REGULATION)
+            elif set(by) == {"home", "away"}:
+                # dvojcestný víťaz: hokej/basketbal vrátane predĺženia, tenis/esporty bez rozsahu
+                sem = Semantics(WINNER, 2, MATCH, OVERTIME if sport in ("icehockey", "basketball")
+                                else NOT_APPLICABLE)
+            else:
+                BOOK_UNMAPPED[f"{sport}|winner {sorted(by)} | {canon}"] += 1
+                continue
+            key = _book_key(sem, sport, book, canon)
+            if not key or key in ev.markets:
+                continue
+            for side, x in by.items():
+                ev.add_quote(key, side, Quote(book, float(x["odds"]), None, upd))
+        elif sport == "soccer" and canon == "DOUBLE_CHANCE" and "dc" not in ev.markets:
+            dc = _book_key(Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION), sport, book, canon)
+            for x in sels:
+                if x.get("canonicalOutcome") in DC and dc:
+                    ev.add_quote(dc, DC[x["canonicalOutcome"]], Quote(book, float(x["odds"]), None, upd))
+    return ev if ev.markets else None
+
+
 TIP_SPORTS = {"soccer": "soccer", "tennis": "tennis", "table_tennis": "tabletennis", "table-tennis": "tabletennis",
               "volleyball": "volleyball", "esports": "esports", "basketball": "basketball"}
 B365_SPORTS = {"soccer": "soccer", "tennis": "tennis", "volleyball": "volleyball", "esports": "esports",
                "table-tennis": "tabletennis"}
 B365_MAIN = {"Fulltime Result", "Match Winner", "Match Winner 2-Way", "Money Line", "To Win", "Winner"}
-SCORE_SPORTS = {"soccer", "esports"}      # tu kontrolujeme zhodu skóre medzi stávkovkami
+
 
 
 class _Http:

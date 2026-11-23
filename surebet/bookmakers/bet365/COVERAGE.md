@@ -443,6 +443,20 @@ Jediné pravidlo je natívny futbalový typ 40, presne výsledky 1/X/2, celkový
 
 [Pravidlá hokeja](https://help.bet365.com/s/en/sportsrules/ice-hockey) rozlišujú predĺženie, nájazdy aj súťažné výnimky. Chýba doložené spojenie konkrétnych nepomenovaných stĺpcov s týmto vyhodnotením; samotný názov „víťaz“ nestačí. Pred rozšírením pravidiel treba doplniť dôkaz pre konkrétny natívny typ, poradie tímov a výnimky. Odmietnutia a najčastejšie neklasifikované typy sú vyššie bez prepisovania počtov.
 
+### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
+
+| Šport | Rodina | Doložené faktory | Dôkaz |
+|---|---|---|---|
+| futbal | h2h | postponement: neznáme, regulation_vs_overtime: **regulation** (90 min) | `COVERAGE.md:442` (natívny typ 40; pravidlá výsledku zápasu) |
+| futbal | dc | regulation_vs_overtime: neznáme (pravidlá dvojitej šance nedoložené osobitne), postponement: neznáme | `COVERAGE.md:442` |
+| futbal | totals | regulation_vs_overtime: neznáme, postponement: neznáme | `COVERAGE.md:442` |
+| futbal | ah | regulation_vs_overtime: neznáme, postponement: neznáme | `COVERAGE.md:442` |
+| hokej | h2h | regulation_vs_overtime: neznáme (typy bez doloženého spojenia s pravidlami predĺženia) | `COVERAGE.md:444` (hokejové pravidlá, chýba spojenie s typom) |
+| tenis | h2h | retirement: neznáme, player_not_starting: neznáme, min_duration: neznáme | `COVERAGE.md:444` (žiadne iné doložené pravidlá) |
+
+Futbalový riadny čas (1X2 90 min) je jediný doložený faktor Bet365; všetky páry sú preto
+`unverified` (žiadne schválenie v `APPROVALS`). Detaily: `docs/settlement-profiles.md`.
+
 ## Neznáme, medzery a nepodporované
 
 - Integrácia nie je overená úspešným cenovým zberom zo živého webu. Verejný web bol dostupný, jeho skúšané cenové sockety však skončili bez cien; dôvod nie je určený.

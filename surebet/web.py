@@ -164,6 +164,17 @@ SETTINGS = {
     "TIPSPORT_LINK_DOMAIN": ("Tipsport – odkazy vedú na (https://www.tipsport.sk alebo .cz)", "text"),
     "GITHUB_REPO": ("GitHub repozitár (vlastník/názov)", "text"),
     "GITHUB_BRANCH": ("GitHub vetva", "text"),
+    "IDENTITY_RECORDER": ("Záznam identít na validáciu párovania (1 = zapnuté, 0 = vypnuté; bez ďalších requestov)", "number"),
+    "IDENTITY_RECORDER_PREMATCH_SEC": ("Záznam identít – prematch najviac každých X s", "number"),
+    "IDENTITY_RECORDER_LIVE_SEC": ("Záznam identít – LIVE najviac každých X s", "number"),
+    "IDENTITY_RECORDER_KEEP_DAYS": ("Záznam identít – koľko dní uchovávať", "number"),
+    "IDENTITY_RECORDER_MAX_MB": ("Záznam identít – limit veľkosti (MB); pri dosiahnutí sa zastaví", "number"),
+    "MATCH_STORE": ("Register párovania SQLite – cache rozhodnutí, review, aliasy (1 = zapnuté, 0 = bez registra)", "number"),
+    "MATCH_TIER3": ("Párovanie vrstvou 3 – dôkazový model aktívne (1); 0 = pôvodné pravidlá, kým brána recall neprejde", "number"),
+    "MATCH_TIER3_SHADOW": ("Tieň vrstvy 3 v každom cykle (1 = počítať rozdiely, stojí CPU; 0 = len offline report)", "number"),
+    "DIAG_INTERVAL_SEC": ("Diagnostiky do state.json na pozadí každých X s (0 = vypnuté)", "number"),
+    "PROV_QUEUE_MAX": ("Neisté tipy – max. dĺžka fronty doručenia operátorom", "number"),
+    "SETTLEMENT_ENFORCED": ("Vynucované pravidlá vyhodnotenia – rozsahy šport:rodina, 1 na riadok (len so schválením vlastníka v settlement_profiles.py)", "list"),
 }
 # Výber stávkoviek zaškrtávaním (slug PulseScore, názov). Kľúč = nastavenie, ktoré sa tým plní.
 BOOK_CHOICES = {
@@ -420,6 +431,8 @@ def create_app() -> Flask:
                         r = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if r.get("klass") not in (None, "confirmed"):
+                        continue      # neisté tipy (D2) sa do kontroly zdravia nerátajú
                     if r.get("sent_at", 0) > now - 86400:
                         rows.append(r)
         except FileNotFoundError:
@@ -1126,6 +1139,106 @@ def create_app() -> Flask:
         return Response(data, mimetype="application/zip",
                         headers={"Content-Disposition": f"attachment; filename=tap-{int(time.time())}.zip"})
 
+    # ---------- revízie párovania (WP2.B2, plán 8.7): register, panel nikdy nemigruje ----------
+
+    def _panel_store():
+        """Register otvorený z panelu (panel=True): nijaké migrácie, len krátke zápisy
+        override/review_item. Cache spojku pre požiadavky; zdravie sa nereštartuje."""
+        st = getattr(_panel_store, "_st", None)
+        if st is None:
+            from .match_store import MatchStore
+            st = _panel_store._st = MatchStore(panel=True)
+        return st
+
+    @app.get("/api/review")
+    def review_view():
+        """Otvorené revízie s dôkazmi (tier, súťaž, rozdiel začiatku, ID, konzistencia kurzov),
+        história vrátane verdiktov + možnosti zrušenia, zdravie registra."""
+        st = _panel_store()
+        open_rows = [_review_row(r) for r in st.open_reviews()]
+        return jsonify(open=open_rows, history=_history_rows(st), health=st.status())
+
+    @app.post("/api/review/<int:rid>/resolve")
+    def review_resolve(rid):
+        """Verdikt z panelu (prihlásený používateľ = anonymný autor 'panel'): confirm,
+        confirm_swapped, reject. Idempotentné – dva kliky napíšu jeden override."""
+        from . import review as _review
+        st = _panel_store()
+        data = request.get_json(force=True) or {}   # X-Panel hlavičku si stráži guard
+        verdict = {"confirm": "same", "confirm_swapped": "same_swapped", "reject": "different"}.get(str(data.get("verdict") or ""))
+        if not verdict:
+            return jsonify(ok=False, error="Neznámy verdikt."), 400
+        res = _review.apply_verdict(st, rid, verdict, author="panel",
+                                    reason=str(data.get("reason") or "")[:200], resolver="panel")
+        if res == "error":
+            return jsonify(ok=False, error="Verdikt sa nepodarilo zapísať."), 500
+        return jsonify(ok=True, already=res == "gone")
+
+    @app.post("/api/review/override/revoke")
+    def review_revoke():
+        """Zrušenie verdiktu (override) – pár sa v ďalšom cyklu znova otvára (plán 8.6)."""
+        st = _panel_store()
+        data = request.get_json(force=True) or {}
+        key = str(data.get("pair_key") or "").strip()
+        if "|" not in key or len(key) > 500:
+            return jsonify(ok=False, error="pair_key?"), 400
+        try:
+            ok = st.revoke_override("pair", key, author="panel")
+        except Exception:  # noqa: BLE001 – zrkadlo/stateless: revoke prebehne tam
+            return jsonify(ok=False, error="Zrušenie sa nepodarilo."), 500
+        return jsonify(ok=ok, revoked=bool(ok))
+
+    @app.get("/api/diagnostics")
+    def diagnostics():
+        """D2 diagnostika (8.7): DISTINCT podľa veto, AMBIGUOUS podľa dôvodu, INVALID podľa
+        dôvodu, objem neistých príležitostí podľa športu a páru stávkoviek."""
+        def load(name):
+            try:
+                return json.loads(Path(name).read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                return {}
+        out = {"distinct": {}, "ambiguous": {}, "invalid": {}, "provisional": {}}
+        for name in ("state.json", "live_state.json"):
+            s = load(name)
+            ic = s.get("invalid_counts") or {}
+            for k, v in ic.items():
+                if k.startswith("ambiguous"):
+                    out["ambiguous"][k] = out["ambiguous"].get(k, 0) + v
+                else:
+                    out["distinct"][k] = out["distinct"].get(k, 0) + v
+        s = load("state.json")
+        for k, v in (s.get("invalid_counts") or {}).items():
+            out["invalid"][k] = out["invalid"].get(k, 0) + v
+        for name in ("state.json", "live_state.json"):
+            for p in (load(name).get("provisional") or []):
+                key = f"{p.get('sport', '?')} · {' × '.join(sorted({(l.get('bookmaker') or '?') for l in (p.get('legs') or [])}))}"
+                out["provisional"][key] = out["provisional"].get(key, 0) + 1
+        return jsonify(out)
+
+    def _history_rows(st, limit=100):
+        rows = []
+        for r in st.review_history(limit):
+            rows.append({"id": r["id"], "pair_key": r["pair_key"],
+                         "status": r["status"], "reasons": (r["reasons"] or "").split("|"),
+                         "resolver": r["resolver"],
+                         "resolved_at": r["resolved_at"], "opened_at": r["opened_at"],
+                         "verdict": r.get("override_verdict"),
+                         "author": r.get("override_author"),
+                         "revoked": bool(r.get("override_revoked_at"))})
+        return rows
+
+    def _review_row(r):
+        """Otvorená revízia s dôkazmi – všetok text od stávkoviek ESKAPOVANÝ na klientovi (esc())."""
+        evid = r.get("evidence") or {}
+        srcs = evid.get("sources") or {}
+        evs = [{"id": k, "home": (v or {}).get("home"), "away": (v or {}).get("away"),
+                "league": (v or {}).get("league"), "start": (v or {}).get("start"),
+                "book": (v or {}).get("book"), "live": (v or {}).get("live")}
+               for k, v in sorted(srcs.items())]
+        return {"id": r["id"], "pair_key": r["pair_key"], "reasons": (r["reasons"] or "").split("|"),
+                "opened_at": r["opened_at"], "evidence": {k: v for k, v in evid.items() if k != "sources"},
+                "sources": evs, "opp": r.get("opp") or {}}
+
     @app.get("/api/version")
     def version():
         try:
@@ -1247,7 +1360,7 @@ th{color:var(--muted);font-weight:500}td.num{text-align:right;font-variant-numer
 <nav id="nav"></nav><span style="flex:1"></span><a class="btn" href="/scrapers" style="text-decoration:none">🧩 Zberače</a> <a class="btn" href="/surebety" style="text-decoration:none">📊 Surebety</a> <a class="btn" href="/backtest" style="text-decoration:none">🧪 Backtest</a> <a class="btn" href="/kontrola" style="text-decoration:none">📈 Verzie</a> <button class="btn" onclick="logout()">Odhlásiť</button></div></header>
 <main id="main"></main><div id="toast"></div>
 <script>
-const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];
+const TABS=[["prehlad","Prehľad"],["surebety","Surebety"],["revizia","Revízie"],["historia","História"],["log","Log"],["nastavenia","Nastavenia"],["aktualizacia","Aktualizácia"]];
 let tab=location.hash.slice(1)||"prehlad",timer=null,lastStatus=null,gen=0;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1273,6 +1386,23 @@ function sbCard(sb,cur){const hi=sb.profit>10;
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
  <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div>
  <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?`${safeUrl(l.link)?" · ":""}<a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
+function provCard(p,cur){const badge='<span class="pill bad">⚠️ NEOVERENÉ</span> ';
+ const evs=(p.sources||[]).map(x=>`<div class="leg"><div class="bk">${esc(x.id||"")}</div>
+  <div>${esc(x.home)} – ${esc(x.away)}</div><div class="meta">${esc(x.league||"?")} · ${x.start?fmtStart(x.start):"?"}</div></div>`).join("");
+ const evd=p.evidence&&Object.keys(p.evidence).length?`<div class="meta">Dôkazy: ${esc(JSON.stringify(p.evidence).slice(0,300))}</div>`:"";
+ return `<div class="sbc" style="border-color:#ca8a04"><div class="sbh"><div>${badge}<b>${esc(p.home)} – ${esc(p.away)}</b>
+ <div class="meta">${esc(p.sport)} · ${esc(p.league)} · ${p.live?"LIVE":fmtStart(p.start)} · <b>${esc(p.market)}</b></div>
+ ${(p.reasons||[]).map(r=>`<div class="meta">• ${esc(r)}</div>`).join("")}${evd}</div>
+ <div class="profit" style="color:#ca8a04">~ ${p.profit.toFixed(2)} % <span class="meta">nezaručené</span></div></div>
+ <div class="legs">${(p.legs||[]).map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker)}</div><div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div><div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)} (hypoteticky)</div></div>`).join("")}</div>
+ <div class="legs">${evs||'<div class="meta">Zdrojové zápasy nie sú k dispozícii</div>'}</div>
+ <div class="meta">Možný zisk NIE JE ZARUČENÝ – kurzy neboli pred odoslaním overené.</div></div>`}
+function diagCounts(s){const ic=s.invalid_counts||{},ac=s.ambiguous_counts||{};
+ const ks=Object.entries({...ic});if(!ks.length&&!Object.keys(ac).length)return"";
+ return `<div class="tw"><table><tr><th>Dôvod</th><th class="num">Počet</th></tr>
+ ${ks.map(([k,n])=>`<tr><td>⛔ ${esc(k)}</td><td class="num">${n}</td></tr>`).join("")}
+ ${Object.entries(ac).map(([k,n])=>`<tr><td>❓ ${esc(k)}</td><td class="num">${n}</td></tr>`).join("")}</table></div>`}
+
 async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main");
  if(tab==="prehlad"){const draw=async()=>{const j=await status();if(g!==gen||!j)return;const s=j.state||{};
    if(!$("#hc"))healthCheck(false);
@@ -1303,8 +1433,49 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    ${(L.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Teraz žiadne live surebety</div>'}</div>`:""}
    <div class="row" style="justify-content:space-between"><h2 style="margin:0">Prematch surebety (${s.surebets_count??0})</h2>
    <span class="meta">obnovené pred ${ago(s.updated)}</span></div><div class="sb" style="margin-top:12px">
-   ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
+   ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>
+   ${((s.provisional||[]).length)?`<div class="row" style="justify-content:space-between;margin-top:22px"><h2 style="margin:0">⚠️ Neisté príležitosti (${s.provisional.length})</h2>
+   <span class="meta">možno iný zápas – idú len operátorovi, nikdy do skupiny</span></div><div class="sb" style="margin-top:12px">
+   ${(s.provisional||[]).map(x=>provCard(x,s.settings?.currency||"€")).join("")}</div>`:""}
+   ${((L.provisional||[]).length)?`<div class="row" style="justify-content:space-between;margin-top:22px"><h2 style="margin:0">⚠️ LIVE neisté príležitosti (${L.provisional.length})</h2>
+   <span class="meta">možno iný zápas – LIVE kandidáti, čaká sa na doručenie operátorovi</span></div><div class="sb" style="margin-top:12px">
+   ${(L.provisional||[]).map(x=>provCard(x,(s.settings?.currency||"€"))).join("")}</div>`:""}
+   ${diagCounts(s)?`<h2>Diagnostika párovania</h2>${diagCounts(s)}`:""}`};
   await draw();if(g===gen)timer=setInterval(draw,5000)}
+ if(tab==="revizia"){const draw=async()=>{const j=await api("/api/review");if(!j.open&&!j.history)return;
+   const h=j.health||{};
+   const card=r=>{const ev=(r.sources||[]).map(s=>`<div class="leg"><div class="bk">${esc(s.book)}</div>
+     <div>${esc(s.home)} – ${esc(s.away)}</div><div class="meta">${esc(s.league||"?")} · ${s.start?fmtStart(s.start):"?"}${s.live?" · LIVE":""}</div></div>`).join("");
+    const evid=r.evidence&&Object.keys(r.evidence).length?`<div class="meta">Dôkazy: ${esc(JSON.stringify(r.evidence).slice(0,300))}</div>`:"";
+    return `<div class="sbc" style="border-color:#ca8a04"><div class="sbh"><div>
+     <b>${esc((r.sources||[]).map(s=>(s.home||"?")+" – "+(s.away||"?")).join(" ⚔️ "))}</b>
+     <div class="meta">#${r.id} · otvorené pred ${ago(r.opened_at)}</div>
+     ${(r.reasons||[]).map(x=>`<div class="meta">• ${esc(x)}</div>`).join("")}${evid}</div></div>
+     <div class="legs">${ev}</div>
+     <div class="row" style="margin-top:10px">
+      <button class="btn primary" onclick="rvResolve(${r.id},'confirm')">✅ Potvrdiť</button>
+      <button class="btn" onclick="rvResolve(${r.id},'confirm_swapped')">🔁Potvr</button>
+      <button class="btn danger" onclick="rvResolve(${r.id},'reject')">❌ Iný zápas</button></div></div>`};
+   const hist=r=>`<tr><td>${esc(r.status)}</td><td>${esc((r.verdict||"?"))}</td><td>${esc(r.resolver||r.author||"?")}</td>
+     <td>${esc(r.pair_key.slice(0,60))}</td><td>${ago(r.resolved_at||r.opened_at)}</td>
+     <td>${r.verdict&&!r.revoked?`<button class="btn" onclick="rvRevoke('${encodeURIComponent(r.pair_key)}')">Zrušiť</button>`:""}</td></tr>`;
+   m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Revízie párovania (${(j.open||[]).length} otvorených)</h2>
+    <span class="meta">${h.ok===false?'<span class="pill bad">register nedostupný</span>':(h.stateless?'<span class="pill warn">stateless</span>':'<span class="pill ok">register OK</span>')}</span></div>
+   <div class="sb" style="margin-top:12px">${(j.open||[]).map(card).join("")||'<div class="empty">Žiadne otvorené revízie</div>'}</div>
+   <h2>Diagnostika párovania</h2><div id="diag"></div>
+   <h2>História (posledných ${(j.history||[]).length})</h2>
+   <div class="tw"><table><tr><th>Status</th><th>Verdikt</th><th>Vyriešil</th><th>Pár</th><th>Kedy</th><th></th></tr>
+   ${(j.history||[]).map(hist).join("")}</table></div>`;
+   api("/api/diagnostics").then(d=>{const diag=$("#diag");if(!diag||!d)return;
+    const tbl=(t,o)=>Object.keys(o||{}).length?`<h3 style="margin:14px 0 6px">${t}</h3><div class="tw"><table>
+     ${Object.entries(o).map(([k,n])=>`<tr><td>${esc(k)}</td><td class="num">${n}</td></tr>`).join("")}</table></div>`:"";
+    diag.innerHTML=tbl("⛔ DISTINCT podľa veto",d.distinct)+tbl("❓ AMBIGUOUS podľa dôvodu",d.ambiguous)
+     +tbl(" Invalid podľa dôvodu",d.invalid)+tbl("⚠️ Neisté príležitosti (šport × stávkovky)",d.provisional)})}
+   if(!window.rvResolve){window.rvResolve=async(rid,v)=>{const j=await post("/api/review/"+rid+"/resolve",{verdict:v});
+    toast(j.error||((j.already?"Už bolo vyriešené: ":"Zapísané: ")+v));draw()}
+    window.rvRevoke=async pk=>{const j=await post("/api/review/override/revoke",{pair_key:decodeURIComponent(pk)});
+    toast(j.error||(j.revoked?"Verdikt zrušený – pár sa znova otvorí":"Nič na zrušenie"));draw()}}
+   await draw()}
  if(tab==="historia"){const j=await api("/api/history?limit=5000");if(g!==gen)return;const all=j.rows||[],rows=all.slice(0,500);
   m.innerHTML=`<div class="row" style="justify-content:space-between"><h2 style="margin:0">Odoslané notifikácie (${all.length})</h2>
   <div class="row"><button class="btn primary" onclick="tipsReport()">⏱️ Ako dlho tipy platili</button>

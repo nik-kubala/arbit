@@ -19,17 +19,73 @@ from pathlib import Path
 from . import config
 from .hybrid import stats as hybrid_stats
 from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_tennis_comps
-from .arbitrage import alternative, book_ok, find_surebets
-from .matcher import merge_sources
-from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, market_label
+from dataclasses import replace
+
+from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
+from .models import canonical_event_id
+from .matcher import member_orientation, merge_sources, resolve
+from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, format_provisional, market_label, reason_sk
 from .tracker import TipTracker
 
 log = logging.getLogger("surebet")
 STATE_FILE = Path("state.json")            # posledný sken – číta ho webový panel
 LIVE_STATE_FILE = Path("live_state.json")  # posledný live sken
-HISTORY_FILE = Path("surebets_history.jsonl")  # každý odoslaný surebet (1 riadok = 1 JSON)
+HISTORY_FILE = Path("surebets_history.jsonl")      # každý odoslaný surebet (1 riadok = 1 JSON)
 SENT_FILE = Path("sent.json")              # čo už bolo odoslané – prežije reštart
+PROV_SENT_FILE = Path("provisional_sent.json")      # neisté tipy (D2): vlastný dedup, nikdy nezmiešaný s confirmed
+PROV_HISTORY_FILE = Path("surebets_provisional.jsonl")   # história neistých tipov – vidí ju len operátor/panel
 TRACKER = TipTracker()                     # ako dlho odoslané tipy ešte platia (tips_tracking.jsonl)
+
+MATCH_STORE = None            # trvalý register párovania (WP2.B1/B2); None = vypnutý
+_STORE_WARNED = [False]      # chorý register: upozornenie operátorovi LEN RAZ
+
+def store_open() -> None:
+    """Otvorí register podľa MATCH_STORE (WP2.B2): pri chybe jeden operátorský alert a fallback."""
+    global MATCH_STORE
+    from . import match_store
+    try:
+        MATCH_STORE = match_store.open_default()
+        if MATCH_STORE is None:
+            return
+        MATCH_STORE.load()
+        if not MATCH_STORE.health["ok"] or MATCH_STORE.health["stateless"]:
+            _store_warn()
+    except Exception:  # noqa: BLE001 – register nikdy nesmie zrútiť štart scannera
+        log.exception("Register párovania sa neotvoril – bežím stateless")
+        MATCH_STORE = None
+        try:
+            from .match_store import MatchStore
+            MATCH_STORE = MatchStore()   # stateless inštancia: aspoň zrkadlo override
+            MATCH_STORE.load()
+        except Exception:  # noqa: BLE001
+            MATCH_STORE = None
+        _store_warn()
+
+def _store_warn() -> None:
+    global MATCH_STORE
+    if _STORE_WARNED[0] or MATCH_STORE is None:
+        return
+    _STORE_WARNED[0] = True
+    log.error("Register párovania nedostupný: %s", MATCH_STORE.health)
+    try:
+        from .alerts import _targets
+        for n in _targets():
+            n.send("⚠️ <b>Register párovania nedostupný</b> – bežím bez neho "
+                   f"({MATCH_STORE.status().get('warning') or 'chyba'}). "
+                   "Párovanie beží z pamäte, verdikty prežijú v JSON zrkadle.")
+    except Exception:  # noqa: BLE001
+        pass
+
+def store_close() -> None:
+    global MATCH_STORE
+    if MATCH_STORE is not None:
+        try:
+            MATCH_STORE.flush(5)
+            MATCH_STORE.close()
+        except Exception:  # noqa: BLE001
+            log.exception("Zatvorenie registra zlyhalo")
+        MATCH_STORE = None
+
 
 
 def load_sent() -> dict[str, dict]:
@@ -54,15 +110,29 @@ def save_sent(sent: dict[str, dict]) -> None:
 
 def _sb_dict(sb, first_seen: float | None = None) -> dict:
     ev = sb.event
-    return {
+    d = {
         "key": sb.key, "profit": sb.profit_pct, "sport": ev.sport, "league": ev.league,
         "live": ev.live, "score": ev.score, "clock": ev.clock,
         "home": ev.home, "away": ev.away, "start": ev.start.isoformat(),
         "market": market_label(sb.market), "total_stake": sb.total_stake,
+        "klass": getattr(sb, "klass", "confirmed"),
+        "reasons": [reason_sk(r) for r in (getattr(sb, "reasons", None) or [])],
+        "settlement": getattr(sb, "settlement", "unverified"),
+        "risks": [reason_sk(r) for r in (getattr(sb, "risks", None) or [])],
+        "canonical_id": getattr(ev, "canonical_id", None),
         "legs": [{"bookmaker": l.bookmaker, "outcome": l.outcome, "price": l.price,
                   "stake": l.stake, "link": l.link, "updated": l.updated, "slip": l.slip} for l in sb.legs],
         "first_seen": first_seen,
     }
+    if getattr(sb, "klass", "confirmed") != "confirmed":
+        # neistý tip: dôvody aj v pôvodných kódoch (panel rozhranie / testy) a zdrojové zápasy skupiny
+        d["reason_codes"] = list(getattr(sb, "reasons", None) or [])
+        g = getattr(sb, "prov_group", None)
+        if g is not None:
+            d["members"] = list(getattr(g, "members", None) or [])
+            d["evidence"] = getattr(g, "evidence", None) or {}
+            d["orientation_free"] = bool(getattr(g, "orientation_free", False))
+    return d
 
 
 def _write_json_atomic(path: Path, data) -> None:
@@ -70,6 +140,80 @@ def _write_json_atomic(path: Path, data) -> None:
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
 
+
+# WP4.2 (plán 10.3 bod 4): diagnostiky mimo skenovacieho vlákna – sken len uverejní snapshot (odkazy; objekty
+# sa po skene už nijako nemenia), vlastné vlákno ich raz za DIAG_INTERVAL_SEC prepočíta a pripojí do state.json.
+# Sken tak nestrávi čas drahými preskúmaniami (P5: druhé celé zlúčenie v _match_diff, _near_misses, audity).
+_DIAG_LOCK = threading.Lock()
+_DIAG: dict = {"snaps": {"pre": None, "live": None}, "last_pre": 0.0, "last_live": 0.0}
+
+
+def _state_write(path: Path, payload: dict) -> None:
+    """Jediný zapisovateľ state.json (pod _DIAG_LOCK): k existujúcemu obsahu pripojí payload – kľúče
+    diagnostík z ich vlákna tak sken nesmaže a naopak (inak by sa navzájom prepisovali, WP4.2)."""
+    with _DIAG_LOCK:
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):        # neexistuje / porušený JSON -> čistý zápis payloadu
+            current = {}
+        current.update(payload)
+        _write_json_atomic(path, current)
+
+
+def _diag_publish(events: list, pair_sources: list | None = None, live: bool = False) -> None:
+    """Sken odovzdá výsledok diagnostikám (WP4.2) – len odkazy (kontrakt scanneru: zdroje ani
+    spárované zápasy sa po skene nijako nemenia, kurzy sú immutable objekty)."""
+    if not config.DIAG_INTERVAL_SEC:
+        return
+    with _DIAG_LOCK:
+        _DIAG["snaps"]["live" if live else "pre"] = (time.time(), pair_sources, events, live)
+
+
+def _diag_run(snapshot) -> dict:
+    """Čisto diagnostické výpočty nad snapshotom skenu (WP4.2) – bežia mimo skenovacieho vlákna.
+    Vráti patch do state.json; LIVE snapshot zapisuje live_research.jsonl (štúdia live surebetov)."""
+    _, pair_sources, events, live = snapshot
+    if live:
+        _research(events)
+        return {}
+    t0 = time.time()
+    _safe(_match_diff, pair_sources, events)    # naplní _MDIFF (vnútorná cache raz za 5 min)
+    out = {"pairs": _safe(_pair_stats, events), "coverage": _safe(_coverage, events),
+           "pair_audit": _safe(_pair_audit, events), "league_gaps": _safe(_league_gaps, events),
+           "market_families": _safe(_market_families, events), "near_misses": _safe(_near_misses, events),
+           "match_diff": _MDIFF["data"], "ext_check": _safe(_ext_check, events),
+           "b365_budget": _safe(_b365_budget),
+           "diag": {"at": time.time(), "sec": round(time.time() - t0, 1)}}
+    log.info("Diagnostiky: %d zápasov za %.1f s", len(events), time.time() - t0)
+    return out
+
+
+def _diag_tick(now: float | None = None) -> bool:
+    """Jedno kolo diagnostík (prematch aj LIVE majú vlastný snapshot aj interval). Vráti True, ak sa niečo počítalo."""
+    now = now if now is not None else time.time()
+    ran = False
+    for kind in ("pre", "live"):
+        with _DIAG_LOCK:
+            snap = _DIAG["snaps"][kind]
+            if (snap is None or snap[0] <= _DIAG[f"last_{kind}"]
+                    or now - _DIAG[f"last_{kind}"] < config.DIAG_INTERVAL_SEC):
+                continue
+            _DIAG[f"last_{kind}"] = now     # nárok sa berie pred behom: po chybe sa kolo nezacyklí
+        ran = True
+        try:
+            patch = _diag_run(snap)
+            if patch:
+                _state_write(STATE_FILE, patch)
+        except Exception:  # noqa: BLE001 – diagnostiky nesmú zhodiť scanner
+            log.exception("Diagnostiky zlyhali")
+    return ran
+
+
+def diag_loop() -> None:
+    log.info("Diagnostiky na vlastnom vlákne (raz za %.0f s)", config.DIAG_INTERVAL_SEC)
+    while True:
+        time.sleep(2)
+        _diag_tick()
 
 def build_providers(demo: bool, once: bool = False):
     if demo:
@@ -390,7 +534,9 @@ def _verify_bet365(events: list, surebets: list, recompute) -> list:
     todo, seen = [], set()
     # odoslané tipy, ktoré sa práve sledujú, majú prednosť a overujú sa častejšie (BET365_TRACK_SEC)
     tracked = TRACKER.tracked(False) if config.BET365_TRACK_SEC else set()   # 0 = bez prednosti (ako pred 5. 11.)
-    is_tracked = lambda sb: f"{sb.event.sport}|{sb.event.home}|{sb.event.away}" in tracked  # noqa: E731
+    is_tracked = lambda sb: (getattr(sb.event, "canonical_id", None) or sb.event.id) in tracked \
+        or any(str(m) in tracked for m in getattr(sb.event, "members", None) or []) \
+        or f"{sb.event.sport}|{sb.event.home}|{sb.event.away}" in tracked    # noqa: E731 – kanonické ID (WP1.7) alias mená
     # Poradie: sledované tipy -> tipy do Telegramu (Tipsport/Bet365) -> tiché (Pinnacle, Fortuna…);
     # v rámci skupiny najprv skutočné surebety, potom takmer surebety, od najvyššieho zisku.
     # Tiché dostanú len zvyšok minútového limitu.
@@ -604,16 +750,28 @@ _ps_verifier = None
 
 
 def _replace_quotes(ev, fresh, bookmaker: str) -> None:
-    """Vymení kurzy jednej stávkovky v zlúčenom zápase za čerstvé (fresh=None = stávkovka už nič neponúka)."""
-    from .matcher import _copy, _swap_sides, similarity
+    """Vymení kurzy jednej stávkovky v zlúčenom zápase za čerstvé (fresh=None = stávkovka už nič neponúka).
+    Orientáciu strán berie z párovania (WP1.1/K8) – nededukuje sa znova z mien; neznáme (None) = záchrana.
+    #2 (11. 11.): ak zdroj v čerstvom výpise vymenil poradie účastníkov, uložená orientácia
+    už neplatí – kurzy so stranami sa zahodia (zostanú len bezstranné), kým párovanie nerozhodne znova."""
+    from .matcher import _copy, _swap_sides
     for outs in ev.markets.values():
         for o in list(outs):
             outs[o] = [q for q in outs[o] if q.bookmaker != bookmaker]
     if fresh is None:
         return
     fresh = _copy(fresh)
-    if similarity(fresh.home, ev.away) > similarity(fresh.home, ev.home):
+    rel = member_orientation(ev, fresh.id)
+    if rel is not None:
+        sig = (getattr(ev, "orient_sig", None) or {}).get(fresh.id)
+        if sig is not None and (fresh.home, fresh.away) != sig:
+            rel = None               # #2: ID sedí, ale zápas v ňom je iný (prehorené mená) – orientácia neplatí
+    if rel == "swapped":
         _swap_sides(fresh)
+    elif rel is None:
+        # člen s neznámou orientáciou: kurzy so stranami nesmieme vložiť otočene ani naraz – len bezstranné
+        from .markets import side_free
+        fresh.markets = {k: o for k, o in fresh.markets.items() if side_free(k)}
     for market, outs in fresh.markets.items():
         for o, qs in outs.items():
             for q in qs:
@@ -923,13 +1081,19 @@ def _pair_audit(events: list, book: str = "Bet365", limit: int = 120) -> dict:
 
 
 def _market_families(events: list) -> dict:
-    """Diagnostika: koľko kurzov má každá stávkovka v každom druhu trhu a športe (napr. icehockey rt_totals)."""
-    from .markets import split_prefix
+    """Diagnostika: koľko kurzov má každá stávkovka v každom druhu trhu a športe (napr. icehockey rt_totals).
+    Rodina cez typový kľúč (markets.parse, WP3.2) – kombinované trhy (cross_home, dnb_home…) po prvom
+    tokene ako kedysi reťazcové delenie; h2h_regtime patrí do rodiny h2h."""
+    from .markets import parse
     out: dict = {}
     for ev in events:
         for key, outs in ev.markets.items():
-            pre, base = split_prefix(key)
-            fam = pre + base.split("_")[0]
+            mk = parse(key)
+            pre = ({"half1": "1h_", "regtime": "rt_", "sets": "sets_", "set1": "set1_"}.get(mk.period, "")
+                   if mk.unit != "pts" else "pts_")
+            if mk.side:
+                pre = f"{mk.side}_"
+            fam = "h2h" if (mk.family == "h2h" and mk.period == "regtime") else pre + mk.family.split("_")[0]
             for qs in outs.values():
                 for q in qs:
                     d = out.setdefault(q.bookmaker, {}).setdefault(ev.sport, {})
@@ -1025,6 +1189,7 @@ def _near_misses(events: list) -> list:
 def _league_gaps(events: list) -> dict:
     """Futbal: ligy Bet365, kde Tipsport má góly (totals) a Bet365 nie (nie je v detaile líg) – kandidáti
     na BET365_DETAIL_LEAGUES. Plus využitie líg, ktoré v detaile sú."""
+    from .markets import parse             # jediný kodek kľúča (WP3.2)
     from .providers.bet365_pulsescore import LEAGUE_OF_FI
     detail = set(config.BET365_DETAIL_LEAGUES)
     gaps: dict[str, int] = {}
@@ -1036,7 +1201,10 @@ def _league_gaps(events: list) -> dict:
         lg = next((LEAGUE_OF_FI.get(str(f)) for f in fis if LEAGUE_OF_FI.get(str(f))), None)
         if not lg:
             continue
-        has = lambda b: any(q.bookmaker == b for k, outs in ev.markets.items() if k.startswith("totals_")
+        # len holé totals_ (bez 1h_/home_/pts_ predpôn) – presne ako kedysi startswith("totals_")
+        has = lambda b: any(q.bookmaker == b for k, outs in ev.markets.items()
+                            if (mk := parse(k)).family == "totals" and mk.period == "match"
+                            and not mk.side and not mk.unit
                             for qs in outs.values() for q in qs)
         tip, b365 = has("TipsportCZ"), has("Bet365")
         if tip and not b365:
@@ -1949,14 +2117,600 @@ def _resend_decision(prev, profit, live, silent, now):
         return "edit"
     return "new"
 
+def _evkey(ev) -> str:
+    """Stabilný kľúč zápasu: kanonické ID párovania, ak existuje (WP1.7)."""
+    return getattr(ev, "canonical_id", None) or ""
+
+
+def _store_cycle() -> dict:
+    """Vrstva 0 do resolve() (WP2.B2): aktívne pair-overrides; cudzí zápis (panel/Telegram)
+    sa zistí cez data_version a prečíta NOVÝ – verdikt platí od najbližšieho cyklu."""
+    if MATCH_STORE is None:
+        return {}
+    try:
+        if MATCH_STORE.changed_externally():
+            MATCH_STORE.load()            # cudzí zásah: overrides aj cache linkov znova do pamäti
+            log.info("Register: cudzí zápis (panel/Telegram) – verdikty sa aplikujú")
+        return {k: o.get("verdict") for (scope, k), o in MATCH_STORE.active_overrides().items()
+                if scope == "pair" and o.get("verdict")}
+    except Exception:  # noqa: BLE001 – register nesmie zrútiť sken
+        log.exception("Overrides sa nepodarilo prečítať – sken beží bez vrstvy 0")
+        _store_warn()
+        return {}
+
+
+def _review_source(ev) -> dict:
+    """Snapshot jedného zdroja hypotézy do dôkazov revízie (meno, súťaž, začiatok, ID)."""
+    return {"book": (ev.id or "").split(":", 1)[0], "home": ev.home, "away": ev.away,
+            "league": ev.league, "start": ev.start.isoformat() if getattr(ev, "start", None) else None,
+            "live": bool(getattr(ev, "live", False)), "id": ev.id}
+
+
+def _pair_ids(ida: str, idb: str) -> tuple:
+    """Dve ID ('kniha:fixtures') -> 4-tica pre pair_decision: (knihaA, fixturesA, knihaB, fixturesB).
+    ID sa delí na POSLEDNEJ dvojbode – fixtures môže obsahovať ':' (kniha nikdy nie)."""
+    ab, _, af = str(ida).rpartition(":")
+    bb, _, bf = str(idb).rpartition(":")
+    return ab, af, bb, bf
+
+
+def _store_record(resolution, events_reg: dict | None = None) -> dict:
+    """Zápis rozhodnutí cyklu write-behind (jedna transakcia za cyklus, plán 8.5) a otvorenie
+    revízií (plán 8.8): pár s neistou hypotézou alebo override_conflict; páry bez príležitosti
+    sa len počítajú (diagnostika, do state.json). Vráti diagnostiku {'opened','counted_only'}."""
+    diag = {"opened": 0, "counted_only": 0}
+    if MATCH_STORE is None or not resolution:
+        return diag
+    events_reg = events_reg or {}
+    try:
+        batch = [{"pair": _pair_ids(str(d.get("a")), str(d.get("b"))), "outcome": "ambiguous",
+                  "reasons": list(d.get("reasons") or []), "evidence": dict(d.get("evidence") or {})}
+                 for d in resolution.decisions or []]
+        batch += [{"pair": _pair_ids(*sorted(g.members or [])), "outcome": "ambiguous",
+                   "reasons": list(g.reasons or []),
+                   "evidence": dict(getattr(g, "evidence", None) or {})}
+                  for g in resolution.provisional or [] if len(g.members or []) == 2]
+        if batch:
+            MATCH_STORE.record_decisions(batch)
+    except Exception:  # noqa: BLE001
+        log.exception("Zápis rozhodnutí registra zlyhal")
+        _store_warn()
+        return diag
+    seen: set[str] = set()
+    for g in resolution.provisional or []:
+        if len(g.members or []) != 2:
+            continue
+        key = "|".join(sorted(g.members))
+        seen.add(key)
+        evid = dict(getattr(g, "evidence", None) or {})
+        for m in g.members:
+            ev = events_reg.get(m)
+            if ev is not None:
+                evid.setdefault("sources", {})[m] = _review_source(ev)
+        _open_review(key, list(g.reasons or []), evid)
+        diag["opened"] += 1
+    for d in resolution.decisions or []:
+        if not isinstance(d, dict):
+            continue
+        key = "|".join(sorted((str(d.get("a")), str(d.get("b")))))
+        if key in seen:
+            continue
+        reasons = [r for r in (d.get("reasons") or []) if r]
+        if "override_conflict" in reasons:
+            seen.add(key)
+            evid = dict(d.get("evidence") or {})
+            for m in key.split("|"):
+                ev = events_reg.get(m)
+                if ev is not None:
+                    evid.setdefault("sources", {})[m] = _review_source(ev)
+            _open_review(key, reasons or ["ambiguous_event"], evid)
+            diag["opened"] += 1
+        else:
+            diag["counted_only"] += 1      # 8.8: páry bez príležitosti sa len počítajú
+    return diag
+
+
+def _store_expire(events_reg: dict, live: bool) -> None:
+    """Expirácia revízií (plán 8.8): prematch expiruje, keď zápas začal;
+    LIVE, keď člen z feedu zmizol (zápas skončil)."""
+    if MATCH_STORE is None:
+        return
+    try:
+        MATCH_STORE.expire_stale_reviews(list(events_reg.values()), live)
+    except Exception:  # noqa: BLE001
+        log.exception("Expirácia revízií zlyhala")
+
+
+def _open_review(key: str, reasons: list[str], evidence: dict | None = None) -> None:
+    if MATCH_STORE is None or not key or "|" not in key:
+        return
+    try:
+        MATCH_STORE.open_review(key, reasons=list(reasons or ["ambiguous_event"]),
+                                evidence=evidence or {}, opp={}, resolver="scanner")
+    except Exception:  # noqa: BLE001 – revízia nesmie zhodiť sken
+        log.exception("Otvorenie revízie %s zlyhalo", key)
+
+
+def _match_invalid_counts(decisions, events) -> dict:
+    """Počty odmietavých rozhodnutí párovania (D2 diagnostika): rozhodnutie sa ráta len,
+    keď aspoň jeden z jeho zápasov v tomto skene ostáva (inak ide o odpad po filtroch)."""
+    ids = {getattr(e, "id", None) for e in events}
+    out: dict[str, int] = {}
+    for d in decisions or []:
+        if not isinstance(d, dict):
+            continue
+        if d.get("outcome") == "distinct":
+            if not ({str(d.get("a")), str(d.get("b"))} & ids):
+                continue
+            key = (d.get("reasons") or ["distinct"])[0] or "distinct"
+            out[key] = out.get(key, 0) + 1
+        elif d.get("outcome") == "ambiguous":
+            out["ambiguous_event"] = out.get("ambiguous_event", 0) + 1
+    return out
+
+
+def _prov_groups_live(groups, events) -> list:
+    """LIVE: hypotéza prežije ochrany, až keď ich prežije KAŽDÝ člen (nie len jeden, #12) a jej
+    kurzy sú filtrované rovnako ako v potvrdenom skene (_live_filter: vek, skóre, Tipsport CZ);
+    zápas, ktorý už začal (prematch strih), v LIVE hypotéze nerozhoduje."""
+    kept = {e.id: e for e in events}
+    out = []
+    for g in groups or []:
+        members = getattr(g, "members", None) or []
+        if not members or not all(m in kept for m in members):
+            continue                     # #12: vyhodený člen = celá hypotéza mimo (jeho kurz by bol nepravý)
+        src = [_PROV_EVENTS.get(m) for m in members]
+        rebuilt = g if all(kept[m] is s for m, s in zip(members, src)) else _prov_group_rebuild(g, [kept[m] for m in members])
+        if rebuilt is not None:
+            out.append(rebuilt)
+    return out
+
+
+def _prov_group_rebuild(g, member_events: list) -> object:
+    """Kópia hypotézy postavená ZNOVU z filtrovaných členov (#12): kurzy odfiltrované stávkovky
+    sa do výpočtu nedostanú z neprefiltrovanej kópie."""
+    from .matcher import _copy
+    from .markets import side_free
+    from .models import ProvisionalGroup
+    ev = _copy(member_events[0])
+    ev.members, ev.canonical_id = list(g.members), None
+    if getattr(g, "orientation_free", False):
+        ev.markets = {m: outs for m, outs in ev.markets.items() if side_free(m)}
+    for e2 in member_events[1:]:
+        for market, outs in e2.markets.items():
+            if getattr(g, "orientation_free", False) and not side_free(market):
+                continue
+            for o, qs in outs.items():
+                for q in qs:
+                    ev.add_quote(market, o, q)
+    if not ev.markets:
+        return None
+    return ProvisionalGroup(event=ev, reasons=list(g.reasons), members=list(g.members),
+                            evidence=dict(getattr(g, "evidence", None) or {}),
+                            orientation_free=bool(getattr(g, "orientation_free", False)))
+
+
+def _prov_key(sb) -> str:
+    """Kľúč neistého tipu (D2, plán 8.6): členovia hypotézy + trh + nohy – nikdy sa nesmie
+    zhodovať s kľúčom potvrdeného tipu (confirmed nikdy nezahradí provisional a naopak)."""
+    g = getattr(sb, "prov_group", None)
+    members = "+".join(sorted(getattr(g, "members", None) or [sb.event.id])) if g is not None else sb.event.id
+    parts = "|".join(f"{l.outcome}@{l.bookmaker}" for l in sb.legs)
+    return f"prov|{'live|' if sb.event.live else ''}{members}|{sb.market}|{parts}"
+
+def _timer_key(sb) -> str:
+    """#5: oneskorenie LIVE potvrdenia kľúčované PRÍLEŽITOSTI (zápas+trh+nohy), nielen zápasu –
+    nová čiara na starom zápase čaká svojich LIVE_CONFIRM_SEC; triedy majú oddelený priestor."""
+    ev = sb.event
+    base = getattr(ev, "canonical_id", None) or f"{ev.sport}|{ev.home}|{ev.away}|{ev.start.isoformat()}"
+    legs = "|".join(f"{l.outcome}@{l.bookmaker}" for l in sb.legs)
+    pre = "prov|" if getattr(sb, "klass", "confirmed") != "confirmed" else "c|"
+    return f"{pre}{base}|{sb.market}|{legs}"
+
+
+_DEST_NOTIFIERS: dict = {}
+
+
+def _dest_notifier(notifier, dest):
+    """#14: úprava potvrdeného tipu ide do jeho PÔVODNEJ destinácie (chat kanála záznamu)."""
+    if not dest or isinstance(dest, str) and dest == getattr(notifier, "chat_id", None):
+        return notifier
+    n = _DEST_NOTIFIERS.get(dest)
+    if n is None:
+        if not config.TELEGRAM_TOKEN:
+            return notifier
+        n = _DEST_NOTIFIERS[dest] = TelegramNotifier(config.TELEGRAM_TOKEN, dest)
+    return n
+
+
+def _sent_lookup(sent: dict, ev, live: bool, canon: str | None = None):
+    """#3/#14: odoslaný potvrdený tip sa hľadá ROVNAKÝMI (fázovo ohraničenými) kľúčmi, akými sa
+    zapisoval – aj so starými tvarmi bez predpôn; vráti (kľúč|None, záznam|None)."""
+    canon = canon or getattr(ev, "canonical_id", None)
+    stable = _stable_ekey(ev, live)
+    stable_body = stable[len("live|"):] if live and stable.startswith("live|") else stable
+    phase = "live|" if live else ""
+    cands: list[str] = []
+    if stable_body:
+        cands += [phase + stable_body, "silent|" + phase + stable_body, stable_body]
+    if canon:
+        cands += [phase + canon, "silent|" + phase + canon, canon]
+    old_key = (f"live|{ev.sport}|{ev.home}|{ev.away}|{ev.start.date()}" if live
+               else f"{ev.sport}|{ev.home}|{ev.away}|{ev.start.isoformat()}")
+    cands += [old_key, "silent|" + old_key]
+    for k in cands:
+        v = sent.get(k)
+        if isinstance(v, dict):
+            return k, v
+    if stable_body:
+        for head in (phase + stable_body, "silent|" + phase + stable_body, stable_body):
+            v = _prev_by_refs(sent, head)
+            if v is not None:
+                return None, v
+    return None, None
+
+
+def _is_private_chat(cid) -> bool:
+    """#8: existujúce pravidlo súkromných chatov (telegram_calc.is_private): kladné ID = súkromný,
+    záporné = skupina/kanál – neisté tipy do spoločných chatov nepatria (O-2)."""
+    try:
+        from .telegram_calc import is_private
+        return bool(is_private(cid))
+    except Exception:  # noqa: BLE001 – telegram_calc nemusí byť použiteľný
+        try:
+            return int(str(cid).strip()) > 0
+        except (TypeError, ValueError):
+            return False
+
+
+def _prov_chat_ids() -> list:
+    """#8: len SÚKROMNÉ chaty operátorov; platená skupina/kanál zo zoznamu vypadne."""
+    return [cid for cid in config.ALERT_CHAT_IDS if _is_private_chat(cid)]
+
+
+def _prov_notifier(cid):
+    n = _PROV_NOTIFIERS.get(cid)
+    if n is None:
+        n = _PROV_NOTIFIERS[cid] = TelegramNotifier(config.TELEGRAM_TOKEN, cid)
+    return n
+
+
+def load_prov_sent() -> dict:
+    try:
+        return json.loads(PROV_SENT_FILE.read_text(encoding="utf-8")) or {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+
+_PROV_SENT: dict[str, dict] = {}
+_PROV_NOTIFIERS: dict = {}
+_PROV_EVENTS: dict[str, object] = {}   # member id -> zdrojový Event hypotézy (na zobrazenie oboch zápasov)
+_PROV_LOADED = False
+
+
+def _prov_send(provisional: list, first_seen: dict, live: bool, sent: dict | None = None,
+                notifier=None) -> int:
+    """Neisté tipy (D2): len SÚKROMNÉ chaty operátorov (ALERT_CHAT_IDS, #8), nikdy platená skupina
+    (O-2). Vlastná história (surebets_provisional.jsonl) a vlastný dedup (provisional_sent.json);
+    jedna správa na skupinu+trh, ďalšie zmeny sú úpravy – zvlášť v každom chate (#8). Bez
+    overovania kurzov (žiadny rozpočet INGEST_VERIFY_* / _verify_*). #7: samotné doručenie a jeho
+    retrí bežia na ohraničenej fronte na pozadí – potvrdené tipy na neistých nikdy nečakajú."""
+    global _PROV_LOADED
+    if not _PROV_LOADED:
+        _PROV_SENT.update(load_prov_sent())
+        _PROV_LOADED = True
+    if not provisional:
+        return 0
+    now = time.time()
+    min_send = max(config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT, config.SEND_MIN_PROFIT)
+    chats = _prov_chat_ids()
+    changed = 0
+    for sb in provisional:
+        if sb.profit_pct < min_send:
+            continue
+        key = _prov_key(sb)
+        # #5: LIVE oneskorenie kľúčované PRÍLEŽITOSTI (zápas+trh+nohy), nielen zápasu – nová čiara
+        # na starom zápase čaká svojich LIVE_CONFIRM_SEC; kľúč sa zasieťuje aj pred odoslaním.
+        tkey = _timer_key(sb)
+        first_seen.setdefault(tkey, now)
+        if live and now - first_seen[tkey] < config.LIVE_CONFIRM_SEC:
+            continue
+        prev = _PROV_SENT.get(key) or {}
+        first = prev.get("first_at") or now
+        mids = {c: m for c, m in (prev.get("mids") or {}).items() if c in chats and m}
+        if mids and sb.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
+            continue                    # flood control: zmena pod RESEND_DELTA sa neposiela
+        # demotion (plán 8.6) cez spoločný fázový kľúč (#14), v pôvodnej destinácii
+        _prov_demote_edit(sent, sb, live, notifier)
+        rows = _prov_rows(sb)
+        text = format_provisional(sb, rows, config.CURRENCY)
+        if not (config.TELEGRAM_TOKEN and chats):
+            if mids:
+                _PROV_SENT.pop(key, None)      # chaty sa zmenili – záznam by odkazoval do nikde
+            continue                     # kamene pre operátora nie sú nastavené – nič neposielať
+        rid = _prov_review_id(sb)
+        kb = review.keyboard(rid) if rid else None   # 8.7: tri tlačidlá verdiktu
+        job = ("send" if not mids else "edit", key, mids or {c: None for c in chats}, text,
+               sb.profit_pct, first, (now + 3 * 3600) if live else sb.event.start.timestamp(), kb)
+        if not _prov_enqueue(job):
+            continue                    # fronta odmietla (plná) – neposlané sa neoznačí ako poslané
+        changed += 1
+        try:
+            with PROV_HISTORY_FILE.open("a", encoding="utf-8") as fh:
+                rec = _sb_dict(sb, first)
+                rec.update(sent_at=now, reason_codes=list(getattr(sb, "reasons", None) or []))
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            log.exception("Zápis histórie neistých tipov zlyhal")
+    return changed
+
+
+def _prov_reconcile(provisional: list, live: bool, sent: dict | None, notifier=None) -> None:
+    """#15: sent neistých tipov ↔ aktívne hypotézy v KAŽDOM skene (aj prázdnom). Zmiznutý tip
+    sa zavrie jednou úpravou v každom súkromnom chate; povýšenie sa označí až keď potvrdený
+    tip tej istej skupiny SKUTOČNE odišiel (rozhodnutie + odoslanie = záznam v `sent`)."""
+    if not _PROV_LOADED:
+        return
+    now = time.time()
+    active = {_prov_key(sb) for sb in provisional or []}
+    chats = _prov_chat_ids()
+    for key, rec in list(_PROV_SENT.items()):
+        if not isinstance(rec, dict) or rec.get("closed") or key in active:
+            continue
+        mids = {c: m for c, m in (rec.get("mids") or {}).items() if m}
+        if not mids:
+            _PROV_SENT.pop(key, None)      # bez ID správ niet čo zatvárať
+            continue
+        # povýšenie (#15): rozhodnutie bolo potvrdené A tip naozaj odišiel – v sent je záznam
+        # ROVNAKEJ FÁZY s prekrývajúcimi sa členmi skupiny (members zapísané pri odoslaní)
+        promoted = False
+        try:
+            parts = key.split("prov|")[-1].split("|")
+            members = set((parts[1] if parts and parts[0] == "live" else parts[0]).split("+"))
+            promoted = any(bool(members & set(r.get("members") or []))
+                           for r in (sent or {}).values()
+                           if isinstance(r, dict) and r.get("mid") and bool(r.get("live")) == bool(live))
+        except (IndexError, ValueError):
+            promoted = False
+        note = (f"\n\n✅ <b>POTVRDENÉ ({datetime.now().strftime('%H:%M')})</b> – príležitosť bola povýšená "
+                "medzi potvrdené tipy; sleduj kanál s tipmi." if promoted else
+                f"\n\n🏁 <i>Neistý tip už neplatí ({datetime.now().strftime('%H:%M')}) – príležitosť skončila"
+                " (zisk preč, kurz sa zmenil alebo zápas začal).</i>")
+        if not (config.TELEGRAM_TOKEN and chats):
+            _PROV_SENT.pop(key, None)
+            continue
+        body = (rec.get("text") or "") + note
+        if not rec.get("text"):
+            # bez uloženého textu by úprava vymazala správu – nemažeme, len zatvoríme záznam
+            log.warning("Záver neistého tipu %s bez pôvodného textu – správa ostáva bez zmeny", key)
+        else:
+            job = ("edit", "close|" + key, mids, body, rec.get("profit", 0), rec.get("first_at"), rec.get("start"))
+            _prov_enqueue(job)               # #7: žiadne volanie Telegramu na vlákne skenu
+        rec["closed"], rec["closed_at"] = True, now
+        rec["closing"] = "promoted" if promoted else "gone"
+    save_prov_sent(_PROV_SENT)
+
+
+def _prov_review_id(sb) -> int | None:
+    """Review id pre neistý tip (8.7): páru hypotézy musí zodpovedať otvorená revízia;
+    hľadá ju v registri podľa pair_key (usporiadané ID členov)."""
+    if MATCH_STORE is None:
+        return None
+    g = getattr(sb, "prov_group", None)
+    members = sorted(getattr(g, "members", None) or [sb.event.id])
+    if len(members) != 2:
+        return None
+    try:
+        row = MATCH_STORE.review_by_pair("|".join(members))
+        return row["id"] if row else None
+    except Exception:  # noqa: BLE001 – tlačidlá nesmjú zhodiť doručenie
+        return None
+
+
+def _prov_remember_review(key: str, mids: dict, text: str = "") -> None:
+    """Po doručení: chat:message_id -> review id + text (callback podľa správy nájde revíziu)."""
+    if MATCH_STORE is None:
+        return
+    try:
+        parts = key.split("prov|")[-1].split("|")
+        members = (parts[1] if parts and parts[0] == "live" else parts[0]).split("+")
+        if len(members) != 2:
+            return
+        row = MATCH_STORE.review_by_pair("|".join(sorted(members)))
+        if row:
+            from . import review as _review
+            _review.remember(mids, row["id"], key, text)
+    except Exception:  # noqa: BLE001 – tlačidlá nesmjú zhodiť doručenie
+        log.exception("Tlačidlá revízie sa nezapamätali")
+
+
+def _prov_demote_edit(sent, sb, live: bool, notifier=None) -> None:
+    """Degradácia (plán 8.6): potvrdený tip tej istej skupiny je teraz neistý – pôvodná správa sa
+    upraví s dôvodom v pôvodnej destinácii (hľadanie rovnakým fázovým kľúčom ako pri posielaní, #14)."""
+    if not isinstance(sent, dict):
+        return
+    g_ = getattr(sb, "prov_group", None)
+    canon = canonical_event_id(list(getattr(g_, "members", None) or [])) \
+        or getattr(sb.event, "canonical_id", None) or None
+    with _sent_lock:
+        _, prev_conf = _sent_lookup(sent, sb.event, live, canon)
+        if not isinstance(prev_conf, dict) or not prev_conf.get("mid") or prev_conf.get("demoted"):
+            return
+        base = prev_conf.get("text") or ""
+        if not base:
+            log.warning("Degradácia tipu: chýba pôvodný text – správa ostáva bez zmeny")
+            return
+        n_ed = _dest_notifier(notifier, prev_conf.get("dest"))
+        if n_ed is None or not hasattr(n_ed, "edit"):
+            return
+        note = (base + f"\n\n⚠️ <b>DEGRADOVANÝ na neistý tip ({datetime.now().strftime('%H:%M')})</b> – "
+                + ", ".join(reason_sk(r) for r in (getattr(sb, "reasons", None) or []))
+                + ". Príležitosť je teraz medzi neistými (operátor ju overí).")
+        try:
+            if n_ed.edit(prev_conf["mid"], note) is not False:
+                prev_conf["demoted"], prev_conf["demoted_at"] = True, time.time()
+        except Exception:  # noqa: BLE001 – degradácia nesmie zhodiť sken
+            log.exception("Degradácia tipu zlyhala")
+
+
+_PROV_DELIVERY = None
+
+
+def _prov_enqueue(job) -> bool:
+    """#7: práca doručenia ide na ohraničenú frontu pozadného vlákna; sken nikdy nespí na
+    Telegram retrí. Vráti False, keď je fronta plná (staršie nedoručené práce zahodíme)."""
+    import queue
+    global _PROV_DELIVERY
+    if _PROV_DELIVERY is None:
+        q = queue.Queue()
+        _PROV_DELIVERY = q
+        threading.Thread(target=_prov_delivery_worker, args=(q,), daemon=True, name="prov-delivery").start()
+    dropped = 0
+    while _PROV_DELIVERY.qsize() >= config.PROV_QUEUE_MAX:
+        _PROV_DELIVERY.get_nowait()
+        dropped += 1
+    if dropped:
+        log.warning("Fronta neistých tipov plná – zahodených %d najstarších", dropped)
+    _PROV_DELIVERY.put(job)
+    return True
+
+
+def _prov_delivery_worker(q):
+    while True:
+        *job, = q.get()
+        kind, key, m, text, profit, first, start = job[:7]
+        kb = job[7] if len(job) > 7 else None
+        try:
+            if kind == "send":
+                mids = {}
+                for cid in m:
+                    res = _prov_deliver_chat(cid, text, None, kb)
+                    mids[cid] = res if isinstance(res, int) and not isinstance(res, bool) else None
+            else:
+                mids = dict(m)
+                for cid, mid in m.items():
+                    if mid and _prov_deliver_chat(cid, text, mid) is False:
+                        mids[cid] = None      # úprava zlyhala (správa zmazaná) – nová správa v ďalšom skene
+            ok = [v for v in mids.values() if v]
+            if ok and not key.startswith("close|"):
+                # close| práce sú ZÁVERE NEISTÝCH tipov – záznam už je zavretý v _PROV_SENT,
+                # nesmie vzniknuť nový dedup záznam z kľúča close|…
+                with _sent_lock:
+                    _PROV_SENT[key] = {"profit": profit, "at": time.time(), "first_at": first,
+                                       "start": start, "mids": mids, "text": text}   # text: reconcile k nemu pripája poznámku
+                save_prov_sent(_PROV_SENT)   # označí sa len to, čo sa SKUTOČNE doručilo
+            if kb is not None:
+                _prov_remember_review(key, mids, text)
+        except Exception:  # noqa: BLE001 – doručenie nesmie zhodiť nič
+            log.exception("Doručenie neistého tipu zlyhalo")
+
+
+def _prov_deliver_chat(cid, text, mid, markup=None):
+    """Pošle (alebo s mid upraví) správu neistého tipu v jednom chate; None/False = nezdar.
+    markup = inline klávesnica revízie (8.7) – posiela sa len pri novej správe."""
+    n = _prov_notifier(cid)
+    try:
+        return n.edit(mid, text) if mid else n.send(text, markup=markup)
+    except Exception:  # noqa: BLE001 – doručenie nesmie zhodiť sken
+        log.exception("Doručenie neistého tipu v chate %s zlyhalo", cid)
+        return False
+
+
+def _prov_rows(sb) -> list:
+    """Oba zápasy hypotézy tak, ako ich vidia zdroje (správa operátorovi + panel, plán 8.7)."""
+    g = getattr(sb, "prov_group", None)
+    if g is None:
+        return []
+    rows = []
+    for m in getattr(g, "members", None) or []:
+        book, _, _fid = str(m).partition(":")
+        ev2 = _PROV_EVENTS.get(str(m))
+        rows.append({"book": book or str(m), "event": ev2} if ev2 is not None else {"book": book or str(m)})
+    return rows
+
+
+def save_prov_sent(prov_sent: dict) -> None:
+    now = time.time()
+    keep = {k: v for k, v in prov_sent.items() if isinstance(v, dict) and v.get("start", now) > now - 3 * 3600}
+    prov_sent.clear()
+    prov_sent.update(keep)
+    try:
+        _write_json_atomic(PROV_SENT_FILE, prov_sent)
+    except OSError:
+        log.exception("Zápis provisional_sent.json zlyhal")
+
+
+def _prov_sources(sb) -> list[dict]:
+    """Oba zápasy neistej hypotézy vedľa seba (panel): meno, súťaž, začiatok, ID zdroja."""
+    out = []
+    for m in sorted(set(getattr(getattr(sb, "prov_group", None), "members", None) or [sb.event.id])):
+        ev2 = _PROV_EVENTS.get(str(m))
+        out.append({"id": m,
+                    "home": ev2.home if ev2 is not None else None,
+                    "away": ev2.away if ev2 is not None else None,
+                    "league": ev2.league if ev2 is not None else None,
+                    "start": ev2.start.isoformat() if ev2 is not None else None,
+                    "live": bool(ev2.live) if ev2 is not None else None})
+    return out
+
+
+def _close_stale_sent(sent: dict, notifier, live: bool, active_keys: set | None = None) -> None:
+    """L2 (plán 8.6): odoslaný tip, ktorého príležitosť v tomto skene už neplatí (zisk preč, noha
+    zmizla, zápas začal/foot), sa JEDENKRÁT upraví záverečnou poznámkou – nikdy sa nemaže potichu.
+    active_keys = kľúče tipov, ktoré v tomto skene stále platí. Poistka `closed` bráni opakovaniu;
+    neúspešná úprava sa zaloguje a viac sa neskúša. #3: fáza a cieľ sú súčasť záznamu – LIVE sken
+    nikdy nezatvára prematch správu; identické záznamy pod aliasmi (old_key aj nový kľúč) sa
+    rátajú raz – aliasy sa zhltnú NAJPRV a úprava ide do pôvodnej destinácie."""
+    now = time.time()
+    with _sent_lock:
+        # #3: old_key alias ukazuje na TEN ISTÝ záznam – kľúče aliasu zhltneme pred testom aktivity,
+        # aby jeden tip (jeden mid) nekončil dvakrát; prov záznamy tu nemajú čo hľadať.
+        aliases: dict[int, list[str]] = {}
+        recs: dict[int, dict] = {}
+        for k, v in list(sent.items()):
+            if not isinstance(v, dict) or k.startswith("prov|"):
+                continue
+            recs.setdefault(id(v), v)
+            aliases.setdefault(id(v), []).append(k)
+    dest = getattr(notifier, "chat_id", None) or "console"
+    done: set = set()
+    for rec in recs.values():
+        mid = rec.get("mid")
+        if rec.get("closed") or not mid or mid in done:
+            continue
+        if bool(rec.get("live")) != bool(live):
+            continue                     # #3: LIVE sken zatvára len LIVE správy, prematch len prematch
+        if rec.get("dest") not in (None, dest):
+            continue                     # #3/#14: úprava ide len do pôvodnej destinácie správy
+        if active_keys is not None and any(k in active_keys for k in aliases.get(id(rec), ())):
+            continue                   # príležitosť v tomto skene stále existuje (podľa akéhokoľvek aliasu)
+        if now - rec.get("at", 0) > (3 * 3600 if live else 6 * 3600):
+            continue                     # staré správy nechaj na pokoji (LIVE 3 h, prematch 6 h)
+        # Telegram edit nahradí CELÝ text – pôvodný tip musí ostať, poznámka sa pripojí za neho
+        body = rec.get("text")
+        if not body or not hasattr(notifier, "edit"):
+            continue                     # bez pôvodného textu (starý záznam) nezatváraj – nemaž tip
+        note = (f"\n\n🏁 <i>TIP UŽ NEPLATÍ ({datetime.now().strftime('%H:%M')}) – príležitosť skončila"
+                " (zisk preč, kurz sa zmenil alebo zápas začal). Nastavuj len podľa pôvodných kurzov.</i>")
+        with _sent_lock:
+            if rec.get("closed"):
+                continue
+            rec["closed"], rec["closed_at"] = True, now
+        if notifier.edit(mid, body + note) is False:
+            log.warning("Záverečná úprava tipu %s sa nepodarila – viac to neskúšam", mid)
+        done.add(mid)                    # #3: jedna záverečná úprava na jedno ID správy (aj po JSON round-trip)
+
 
 def scan_once(providers, notifier, sent: dict[str, dict],
               first_seen: dict[str, float] | None = None, live: bool = False, feed=None) -> int:
     started = time.time()
     first_seen = first_seen if first_seen is not None else {}
+    store_diag: dict = {}
     native_bet365 = _ingest_owned("Bet365")
     sources = feed.fetch_all() if feed else fetch_all(providers)
     t_fetch = time.time()
+    from . import identity_recorder
+    identity_recorder.capture(sources, "live" if live else "prematch")   # WP0.7: už stiahnuté dáta, žiadny request
     if config._OFF:                              # vypnuté športy (napr. hokej) aj z ostatných zdrojov
         sources = [[e for e in src if e.sport.replace("-", "") not in config._OFF] for src in sources]
     shadow_events = None
@@ -1977,9 +2731,15 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             b365_lists = True
         except Exception:  # noqa: BLE001
             log.exception("Bet365 zoznamy z Chrome zlyhali")
-    events = merge_sources(pair_sources)
-    if not live and feed is not None:
-        _safe(_match_diff, pair_sources, events)    # porovnanie párovania v1/v2 (diagnostika, raz za 5 min)
+    _PROV_EVENTS.clear()
+    for src in pair_sources:
+        for e in src:
+            _PROV_EVENTS[e.id] = e           # zdrojové zápasy – na zobrazenie oboch strán neistej hypotézy
+    if MATCH_STORE:
+        _safe(_store_expire, _PROV_EVENTS, live)
+    ov = _store_cycle()
+    resolution = resolve(pair_sources, overrides=ov, store=MATCH_STORE)   # D1/D2 + tier 2 register (WP2.B1)
+    events, prov_groups = resolution.confirmed, resolution.provisional
     _tipsport_prefer_web(events)
     market_events = None
     if not live and config.MARKET_DEFS:          # regionálne trhy: vlastný sken; ich stávkovky nejdú do hlavného
@@ -2008,14 +2768,39 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             _hybrid_shadow_run(events, pair_sources, shadow_events)
         except Exception:  # noqa: BLE001 – tieň nesmie zhodiť ostrý sken
             log.exception("Hybrid tieň zlyhal")
+    invalid_counts: dict[str, int] = {}
+
+    def classify(pair_events, groups, count=False, **kw):
+        """Klasifikácia (D2, plán 8.3) s dnešným rozdelením tichých stávkoviek (_with_silent):
+        dve behy – bez SILENT_BOOKS (do Telegramu) + plný (z neho len varianty so silent stávkovkou).
+        count=True len pri prvom (hlavnom) behu skenu – prepočty počas overovania (compute) nesmú
+        počítadlá INVALID sčítať viackrát."""
+        ops = classify_opportunities(pair_events, groups, config.TOTAL_STAKE, **kw)
+        if config.SILENT_BOOKS:
+            # quiet beh si prepočítava sám: confirmed_raw z find_split je BEZ exclude (WP4.3)
+            kw.pop("confirmed_raw", None)
+            quiet = classify_opportunities(pair_events, groups, config.TOTAL_STAKE,
+                                           exclude=config.SILENT_BOOKS, **kw)
+            # Opportunities je (zmrazená) dataclass – nový objekt cez replace, žiadne priradenie atribútu
+            ops = replace(ops, confirmed=quiet.confirmed + [x for x in ops.confirmed if _is_silent(x)])
+        if count:
+            ops.invalid.update(_match_invalid_counts(resolution.decisions, pair_events))
+            for reason, n in ops.invalid.items():
+                invalid_counts[reason] = invalid_counts.get(reason, 0) + n
+        return ops
+
     if live:
-        _research(events)                      # pred filtrom: zapíše aj kandidátov, ktorých ochrany zahodia
+        _diag_publish(events, live=True)    # WP4.2: _research beží v diag vlákne; sem patria aj kandidáti, ktorých ochrany zahodia
         _safe(_track, events, True)
         events = _live_filter(events)
-        surebets = _with_silent(lambda **kw: find_surebets(
-            events, config.TOTAL_STAKE, config.LIVE_MIN_PROFIT, config.LIVE_MAX_PROFIT,
-            max_age_sec=config.LIVE_MAX_AGE_SEC or None, round_to=config.STAKE_ROUND,
-            books=config.MY_BOOKS or None, **kw))
+        live_groups = _prov_groups_live(prov_groups, events)
+        ops = classify(events, live_groups, count=True, min_profit=config.LIVE_MIN_PROFIT,
+                       max_profit=config.LIVE_MAX_PROFIT,
+                       max_age_sec=config.LIVE_MAX_AGE_SEC or None, round_to=config.STAKE_ROUND,
+                       books=config.MY_BOOKS or None)
+        surebets = ops.confirmed
+        store_diag = _store_record(resolution, _PROV_EVENTS)   # WP2.B2: revízie + write-behind (PRED odoslaním – prvé tlačidlá)
+        _prov_send(ops.provisional, first_seen, True, sent, notifier)   # LIVE neisté tipy: chat operátora
     else:
         if feed is not None:
             try:                               # čerstvé detaily zápasov Bet365 (overenie / predstih)
@@ -2033,20 +2818,29 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             from .bet365_chrome import apply as apply_bet365_chrome
             apply_bet365_chrome(events)
 
-        def compute():
-            return _with_silent(lambda **kw: find_surebets(
-                events, config.TOTAL_STAKE, config.MIN_PROFIT, config.MAX_PROFIT,
-                max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
-                books=config.MY_BOOKS or None, **kw))
-        surebets = compute()
+        # WP4.3: jeden priechod hľadania pre hlavné aj takmer-surebety (BET365_VERIFY_NEAR);
+        # klasifikácia preberá hotový main, near ide len na overenie Bet365
+        found_main, near = find_split(events, config.TOTAL_STAKE, config.MIN_PROFIT,
+                                      config.BET365_VERIFY_NEAR, config.MAX_PROFIT,
+                                      config.MAX_ODDS_AGE_MIN * 60 or None, config.STAKE_ROUND,
+                                      config.MY_BOOKS or None)
+        ops = classify(events, prov_groups, count=True, min_profit=config.MIN_PROFIT,
+                       max_profit=config.MAX_PROFIT,
+                       max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
+                       books=config.MY_BOOKS or None, confirmed_raw=found_main)
+
+        def compute(**kw):
+            return classify(events, prov_groups, min_profit=config.MIN_PROFIT, max_profit=config.MAX_PROFIT,
+                            max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
+                            books=config.MY_BOOKS or None, **kw).confirmed
+        surebets = ops.confirmed
         if feed is not None:                   # bežiaci scanner (nie --once/demo): over kurzy Bet365
-            # aj "takmer surebety": starý kurz Bet365 môže skrývať surebet, ktorý čerstvý kurz odhalí
-            near = find_surebets(events, config.TOTAL_STAKE, config.BET365_VERIFY_NEAR, config.MAX_PROFIT,
-                                 max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, books=config.MY_BOOKS or None)
+            # aj "takmer surebety" (z find_split): starý kurz Bet365 môže skrývať surebet
+            # near z find_split je celý starý beh (aj ≥ MIN): do overovania ide ako kedysi len < MIN
             surebets = _verify_bet365(events, surebets + [x for x in near if x.profit_pct < config.MIN_PROFIT],
-                                      compute) if near else surebets
+                                      lambda: compute()) if near else surebets
             if surebets:                       # posledná kontrola: čerstvý kurz Tipsportu (a ďalších) pre zápas
-                surebets = _verify_books(surebets, compute)
+                surebets = _verify_books(surebets, lambda: compute())
             if config.TIPSPORT_WEB_VERIFY and "extension" in config.PROVIDERS:
                 try:                           # takmer surebety s Tipsportom: dotiahnuť čerstvý kurz z tipsport.sk
                     if not config.HYBRID_ENABLED:
@@ -2054,8 +2848,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 except Exception:  # noqa: BLE001
                     log.exception("Tipsport near zlyhal")
         if surebets:                           # stávkovky z BOOKMAKERS (aj pri --once): čerstvý stav priamo z adaptéra
-            surebets = _verify_ingest(surebets, compute)
+            surebets = _verify_ingest(surebets, lambda: compute())
         _safe(_track, events, False)                  # po overení Bet365 = najčerstvejšie kurzy
+        store_diag = _store_record(resolution, _PROV_EVENTS)   # WP2.B2: revízie + write-behind (PRED odoslaním – prvé tlačidlá)
+        _prov_send(ops.provisional, first_seen, False, sent, notifier)   # neisté tipy: chat operátora
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
@@ -2076,6 +2872,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             groups.append((quiet, True))
 
     new = 0
+    active_ekeys: set = set()      # L2: kľúče tipov, ktoré v tomto skene stále platia
     for group, silent in groups:
         group = [x for x in group if x.profit_pct >= (config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT)]
         if not silent:                     # do Telegramu len od SEND_MIN_PROFIT (3 %) – prematch aj LIVE; tiché od MIN_PROFIT
@@ -2086,21 +2883,26 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         best = group[0]
         if silent and config.PRIVATE_BOOKS:
             _private_send(group, live)         # 13. 11.: Stake len súkromne (vlastná deduplikácia)
-        # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA
+        # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA.
+        # Menový kľúč zápasu ostáva ako záložný (old_key): nájdu sa aj záznamy odoslané pred WP1.7
+        # a jeho alias sa prepíše, aby jeden zápas nemal dva aktívne kľúče.
         if live:
-            ekey = f"live|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.date()}"
+            old_key = f"live|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.date()}"
         else:
-            ekey = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
+            old_key = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
         if silent:
-            ekey = "silent|" + ekey
-        # Mená a čas zlúčeného zápasu berie prvý zdroj – keď Niké/DOXX zápas raz má a raz nie, mení sa
-        # („Jasika O.“ / „Jasika Omar“) a ten istý tip šiel 2× (8. 11.). Stabilný kľúč = ID zápasu na Bet365/Tipsporte.
-        # Bez ID z Bet365/Tipsportu (napr. Pinnacle vs. Fortuna) ostáva pôvodný kľúč – predtým tiché tipy
-        # dostali všetky spoločný kľúč "silent|" a do histórie sa zapísal len jeden naraz.
+            old_key = "silent|" + old_key
+        # WP1.7: stabilný kľúč z ID Bet365/Tipsportu je nezávislý od poradia zdrojov – mená/čas
+        # zlúčeného zápasu berie prvý zdroj a tie sa medzi skenmi menia.
+        # #4: fáza (live|) a viditeľnosť (silent|) patria do každého tvaru kľúča; kanonické ID
+        # skupiny kľúčom odoslaného tipu nie je (dva zápasy bez refov by sa zlúčili do jedného).
         stable = _stable_ekey(best.event, live)
-        old_key, ekey = ekey, (("silent|" if silent else "") + stable) if stable else ekey
+        base = stable[len("live|"):] if live and stable.startswith("live|") else (stable or None)
+        ekey = ("silent|" if silent else "") + ("live|" if live else "") + base if base else old_key
+        active_ekeys.update((ekey, old_key))   # L2: tip v tomto skene stále platí – nezatvára sa
         with _sent_lock:
-            prev = sent.get(ekey) or sent.get(old_key) or (_prev_by_refs(sent, ekey) if stable else None)
+            prev = sent.get(ekey) or sent.get(old_key) or _prev_by_refs(sent, ekey) \
+                or _prev_by_refs(sent, old_key)
         # Už odoslaný tip: znova len pri zlepšení o RESEND_DELTA (malé -> úprava správy, veľké RESEND_BIG -> nová správa);
         # 10. 11. 2026 (používateľ): keď tip stále platí, ale zisk klesol -> prepísať pôvodnú správu na nový zisk a vklady.
         what = _resend_decision(prev, best.profit_pct, live, silent, time.time())
@@ -2108,7 +2910,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue
         drop_edit, edit_mid = what == "drop", (prev["mid"] if what in ("drop", "edit") else None)
         # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
-        if live and time.time() - first_seen.get(best.key, time.time()) < config.LIVE_CONFIRM_SEC:
+        if live and time.time() - first_seen.get(_evkey(best.event) or best.key, time.time()) < config.LIVE_CONFIRM_SEC:
             continue
         # PREMATCH: kurz stávkovky z BOOKMAKERS starší ako INGEST_MAX_SEND_AGE_SEC neposielať – overí ho ďalší sken
         if not live and config.INGEST_MAX_SEND_AGE_SEC and config.BOOKMAKERS and any(
@@ -2234,10 +3036,16 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             sent[ekey] = {"profit": best.profit_pct, "at": time.time(),
                           "first_at": prev.get("first_at", prev.get("at")) if (edit_mid and prev) else time.time(),
                           "start": (time.time() + 3 * 3600) if live else best.event.start.timestamp(),
-                          "mid": res if isinstance(res, int) and not isinstance(res, bool) else None}
+                          "mid": res if isinstance(res, int) and not isinstance(res, bool) else None,
+                          "text": text,
+                          "live": bool(live),                 # #3: fáza+cieľ patria do záznamu,
+                          "dest": getattr(notifier, "chat_id", None) or "console",
+                          "members": list(getattr(best.event, "members", None) or [])}   # #15: povýšenie neistého tipu
             # Uložiť aj pod záložným kľúčom (mená + čas). 9. 11. Barrientos/Gomez prišiel 2× (22:19 a 22:49, 3,52 %):
             # prvý raz mal Bet365 ID zápasu (stabilný kľúč), po reštarte servera ešte nie (detail Bet365 nenačítaný) ->
             # hľadal sa len záložný kľúč, ktorý uložený nebol.
+            # #3: alias (old_key) je migrácia – zápis sa dá nájsť aj po reštarte, keď detail
+            # Bet365/Tipsportu ešte nevrátil ID; _close_stale_sent ho zhltnú (jeden záznam = jedna úprava).
             if old_key != ekey:
                 sent[old_key] = sent[ekey]
         new += 1
@@ -2254,6 +3062,18 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             log.exception("Zápis histórie zlyhal")
+    # #15: zosúlaď neisté sent s aktívnymi hypotézami PO odoslaní potvrdených tipov – zatvorí
+    # zmiznuté a povýšené označí v správnom poradí (rozhodnutie + odoslanie najprv).
+    try:
+        _prov_reconcile(ops.provisional, live, sent, notifier)
+    except Exception:  # noqa: BLE001 – zosúlaženie nesmie zhodiť sken
+        log.exception("Zosúlaženie neistých tipov zlyhalo")
+    # L2: odoslaný tip, ktorého príležitosť skončila (zisk preč / noha zmizla / zápas začal) –
+    # jedna záverečná úprava pôvodnej správy; poistka `closed` zabraňuje opakovaniu.
+    try:
+        _close_stale_sent(sent, notifier, live, active_ekeys)
+    except Exception:  # noqa: BLE001 – zatváranie nesmie zhodiť sken
+        log.exception("Zatváranie odoslaných tipov zlyhalo")
     if not live and config.CRYPTO_BOOKS:
         try:
             new += _crypto_scan(events, notifier, sent, first_seen)
@@ -2279,10 +3099,18 @@ def scan_once(providers, notifier, sent: dict[str, dict],
 
     now = time.time()
     current = {sb.key for sb in surebets}
-    for k in [k for k in first_seen if k not in current]:   # zmiznuté surebety zabudni (pamäť)
-        del first_seen[k]
+    # #5: časovače LIVE potvrdenia sa SEJÚ a UCHOVÁVAJÚ pre aktívne príležitosti oboch tried
+    # (prov aj confirmed) – kľúčované príležitosti (zápas+trh+nohy), nielen zápasu.
+    timer_keys = {_timer_key(sb) for sb in surebets} | {_timer_key(sb) for sb in (ops.provisional or [])}
+    for k in [k for k in first_seen if k not in current and k not in timer_keys]:
+        del first_seen[k]  # zmiznuté príležitosti zabudni (pamäť), aktívne časovače ostaňú
     for sb in surebets:
         first_seen.setdefault(sb.key, now)
+        first_seen.setdefault(_timer_key(sb), now)          # #5: aj confirmed časovač príležitosti
+        if sb.event.canonical_id:
+            first_seen.setdefault(sb.event.canonical_id, first_seen[sb.key])   # LIVE oneskorenie podľa zápasu (WP1.7)
+    for sb in ops.provisional or []:
+        first_seen.setdefault(_timer_key(sb), now)          # #5: prov časovač sa drží, kým je príležitosť aktívna
     if not live and feed is not None:          # 11. 11.: denný prehľad do verejného uvítacieho kanála
         try:
             from . import info_channel
@@ -2305,7 +3133,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         except Exception:  # noqa: BLE001 – záznam nesmie zhodiť sken
             log.exception("Záznam surebetov zlyhal")
     try:
-        _write_json_atomic(LIVE_STATE_FILE if live else STATE_FILE, {
+        _state_write(LIVE_STATE_FILE if live else STATE_FILE, {
             "updated": now, "scan_seconds": round(now - started, 1),
             "timing": {"fetch": round(t_fetch - started, 1), "merge": round(t_merge - t_fetch, 1),
                        "rest": round(now - t_merge, 1)},
@@ -2316,6 +3144,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                         for p, src in zip(providers, sources)],
             "surebets": [dict(_sb_dict(sb, first_seen.get(sb.key)), b365_fair=_safe(_b365_fair_info, sb))
                          for sb in surebets[:200]],
+            # D2: neisté príležitosti (vlastná sekcia panelu) + počty INVALID podľa dôvodu (diagnostika)
+            "provisional": [dict(_sb_dict(sb), sources=_prov_sources(sb)) for sb in (ops.provisional or [])[:100]],
+            "invalid_counts": invalid_counts,
+            "match_store": (_safe(MATCH_STORE.status) if MATCH_STORE else {"enabled": False}),
+            "store_diag": store_diag,
+            "ambiguous_counts": {k: v for k, v in invalid_counts.items() if k.startswith("ambiguous")},
             "settings": {"min_profit": config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT,
                          "max_profit": None,          # bez stropu (inf nie je platné JSON)
                          "total_stake": config.TOTAL_STAKE, "currency": config.CURRENCY,
@@ -2326,19 +3160,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "pulsescore_books": config.PULSESCORE_BOOKS, "tipsport_sports": config.PULSESCORE_SPORTS,
                           "pulsescore_interval": config.PULSESCORE_INTERVAL_SEC,
                           "books_interval": config.PULSESCORE_BOOKS_INTERVAL_SEC},
-            "books": _safe(_book_stats, events),
-            "b365_budget": _safe(_b365_budget),
-            "pairs": _safe(_pair_stats, events) if not live else None,
-            "coverage": _safe(_coverage, events) if not live else None,
-            "pair_audit": _safe(_pair_audit, events) if not live else None,
-            "league_gaps": _safe(_league_gaps, events) if not live else None,
-            "market_families": _safe(_market_families, events) if not live else None,
-            "near_misses": _safe(_near_misses, events) if not live else None,
-            "match_diff": _MDIFF["data"] if not live else None,
-            "ext_check": _safe(_ext_check, events) if not live else None,
+            "books": _safe(_book_stats, events),   # čerstvo zo skenu (panel + alerty); zvyšné diagnostiky pripája _diag_tick (WP4.2)
         })
     except OSError:
         log.exception("Zápis stavu zlyhal")
+    if not live:
+        _diag_publish(events, pair_sources)   # WP4.2: diagnostiky spočíta vlastné vlákno z tohto snapshotu
     return new
 
 
@@ -2351,6 +3178,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     notifier = build_notifier()
+    store_open()   # WP2.B2: register podľa MATCH_STORE (health do state.json)
     if not (args.demo or args.once or args.live_once):
         try:
             from . import telegram_calc
@@ -2359,6 +3187,8 @@ def main():
             log.exception("Telegram kalkulačka vkladov sa nespustila")
     if args.live_once:
         scan_once(build_live_providers(once=True), notifier, load_sent(), live=True)
+        _diag_tick()   # jednorazový beh: diagnostiky hneď (v trvalom režime bežia na vlastnom vlákne)
+        store_close()
         return
     providers = build_providers(args.demo, once=args.once)
     sent = {} if args.demo else load_sent()
@@ -2369,6 +3199,8 @@ def main():
     if live:
         threading.Thread(target=live_loop, args=(live, build_notifier(live=True), sent), daemon=True,
                          name="live").start()
+    if config.DIAG_INTERVAL_SEC:
+        threading.Thread(target=diag_loop, daemon=True, name="diag").start()  # WP4.2: diagnostiky mimo skenovacieho vlákna
     if config.INGEST_SERVE and config.BOOKMAKERS and not (args.demo or args.once):
         from .ingestion import runtime, wire     # ladenie (`python -m surebet.ingestion explain`) a ďalší čitatelia
         wire.serve(runtime.STORE, config.INGEST_HOST, config.INGEST_PORT, config.INGEST_REMOTE_TOKEN)
@@ -2402,6 +3234,9 @@ def main():
         (log.warning if elapsed > 60 else log.debug)("Sken trval %.1f s", elapsed)
         time.sleep(max(0, 3 - elapsed))           # najviac 1 sken za 3 s
         feed.wait(max(0, config.INTERVAL_SEC - (time.time() - started)))   # nové dáta = sken hneď
+    if args.once:
+        _diag_tick()   # jednorazový beh: diagnostiky hneď (trvalý režim: vlastné vlákno, WP4.2)
+    store_close()   # jednorazový beh: register sa korektne zavrie (flush WAL)
 
 
 if __name__ == "__main__":

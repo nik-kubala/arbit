@@ -1,9 +1,11 @@
 """Párovanie zápasov na skutočných dvojiciach, ktoré sa 11. 11. 2026 nespojili (panel → near_misses).
-T = ten istý zápas (musí sa spojiť), F = iný zápas (nesmie sa spojiť). Spustenie: python -m unittest surebet.test_matcher_near"""
+T = ten istý zápas (musí sa spojiť), F = iný zápas (nesmie sa spojiť),
+P = neisté (WP1.2/D2: smie dať len provizórnu hypotézu ambiguous_event, nikdy potvrdené spojenie;
+WP2.C dorozumie cez súťaž a potvrdí ich). Spustenie: python -m unittest surebet.test_matcher_near"""
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from .matcher import merge_sources
+from .matcher import merge_sources, resolve
 from .models import Event, Quote
 
 P = [  # (label, sport, dt_min, a, b)
@@ -38,29 +40,29 @@ P = [  # (label, sport, dt_min, a, b)
  ("F","tennis",270,"Romanova, Leticia – Gudelj, Vanja","Romanova L. – Ristola E."),
  ("F","volleyball",0,"Guangdong – Shandong","Guangdong – Qingdao"),
  ("F","volleyball",0,"Shenzhen Baoan – Qingdao","Guangdong – Qingdao"),
- ("T","soccer",0,"Oud Heverlee Leuven – Koge","OH Leuven ž. – HB Koge ž."),      # Fortuna ženy neoznačí – rovnaký čas = ten istý zápas
+ ("P","soccer",0,"Oud Heverlee Leuven – Koge","OH Leuven ž. – HB Koge ž."),      # WP1.2: ženy označené len na jednej strane – nikdy nie je potvrdené, len hypotéza (D2)
  ("F","soccer",0,"Sparta Praha – Slavia Praha","Sparta Praha B – Slavia Praha B"),
  ("F","soccer",30,"Inter – Roma","Inter Miami – Roma"),
- ("T","soccer",0,"Real Madrid – Barcelona","Real Madrid ž. – Barcelona ž."),   # „mäkké ženy“: rovnaký čas = ten istý zápas
+ ("P","soccer",0,"Real Madrid – Barcelona","Real Madrid ž. – Barcelona ž."),   # WP1.2: mäkké ženy zrušené – provisional ambiguous_event
  ("F","soccer",60,"Real Madrid – Barcelona","Real Madrid ž. – Barcelona ž."),  # iný čas: muži vs. ženy nespájať
  ("F","soccer",0,"Real Madrid U19 – Barcelona U19","Real Madrid ž. – Barcelona ž."),
  # 11. 11. match_diff zo servera (živé dáta): rovnaké zápasy
- ("T","soccer",0,"Juventus – Olympique Lyon","Juventus ž. – Ol. Lyon ž."),
- ("T","soccer",0,"Hammarby IF DFF – Spartak Myjava","Hammarby – Myjava"),
- ("T","soccer",0,"Barcelona – Arsenal WFC","FC Barcelona ž. – Arsenal ž."),
- ("T","soccer",0,"Barcelona – Arsenal WFC","FC Barcelona Ž – Arsenal Ž"),
- ("T","soccer",0,"Birmingham WFC – Sunderland AFC","Birmingham (Ž) – Sunderland (Ž)"),
+ ("P","soccer",0,"Juventus – Olympique Lyon","Juventus ž. – Ol. Lyon ž."),
+ ("P","soccer",0,"Hammarby IF DFF – Spartak Myjava","Hammarby – Myjava"),
+ ("P","soccer",0,"Barcelona – Arsenal WFC","FC Barcelona ž. – Arsenal ž."),
+ ("P","soccer",0,"Barcelona – Arsenal WFC","FC Barcelona Ž – Arsenal Ž"),
+ ("P","soccer",0,"Birmingham WFC – Sunderland AFC","Birmingham (Ž) – Sunderland (Ž)"),
  ("T","soccer",0,"Liverpool WFC – Aston Villa WFC","Liverpool Ž – Aston Villa Ž"),
- ("T","soccer",0,"Flamengo RJ – Internacional RS","CR Flamengo RJ ž. – Internacional RS ž."),
+ ("P","soccer",0,"Flamengo RJ – Internacional RS","CR Flamengo RJ ž. – Internacional RS ž."),
  ("T","soccer",0,"CF Atletas do Tirol CE – Fortaleza CE","CEFAT CE – Fortaleza CE"),
- ("T","soccer",0,"CF America – Toluca","Club América ž. – Deportivo Toluca ž."),
- ("T","soccer",0,"Hearts WFC – Montrose FC","Hearts – Montrose"),
+ ("P","soccer",0,"CF America – Toluca","Club América ž. – Deportivo Toluca ž."),
+ ("P","soccer",0,"Hearts WFC – Montrose FC","Hearts – Montrose"),
  ("T","tennis",0,"Matsuda Rinko – Ma Y.","Matsuda Rinko – Ma Yexin"),
- ("T","volleyball",0,"Noorderkempen – HVC Helchteren","Noorderkempen ž. – Helchteren ž."),
- ("T","volleyball",0,"Chelyabinsk – Din.Krasnodar","Metar Čeľabinsk ž. – Dinamo Krasnodar ž."),
+ ("P","volleyball",0,"Noorderkempen – HVC Helchteren","Noorderkempen ž. – Helchteren ž."),
+ ("P","volleyball",0,"Chelyabinsk – Din.Krasnodar","Metar Čeľabinsk ž. – Dinamo Krasnodar ž."),
  ("T","volleyball",0,"Praia Clube – Goias EC","Praia Uberlandia – Goias Clube"),
  ("T","volleyball",0,"Marignano ž. – Scandicci ž.","Omag Consolini San Giovanni Ž – Scandicci Ž"),
- ("T","soccer",0,"Malmo FF – AFC Ajax","Malmö Ž – Ajax Ž"),
+ ("P","soccer",0,"Malmo FF – AFC Ajax","Malmö Ž – Ajax Ž"),
  ("F","icehockey",0,"Slovan Bratislava – Trenčín","Slovan Bratislava U20 – Trenčín U20"),
  ("F","soccer",45,"Leotar – Sutjeska","Leotar Trebinje – Zrinjski"),
 
@@ -86,29 +88,40 @@ class NearMissPairs(unittest.TestCase):
         for i, (lab, sport, dt, a, b) in enumerate(P):
             if a in OPEN:
                 continue
-            got = "T" if len(merge_sources([[_ev(sport, a, 0, 2 * i)], [_ev(sport, b, dt, 2 * i + 1)]], v2=True)) == 1 else "F"
-            if got != lab:
-                wrong.append(f"{lab}->{got}: {a} ~ {b}")
+            src = [[_ev(sport, a, 0, 2 * i)], [_ev(sport, b, dt, 2 * i + 1)]]
+            confirmed = len(merge_sources(src, v2=True)) == 1
+            if lab == "P":
+                # WP1.2/D2: nikdy potvrdené; párovač musí dať hypotézu ambiguous_event
+                res = resolve(src, v2=True)
+                hyp = any(m.reasons == ["ambiguous_event"] for m in res.provisional)
+                if confirmed or not hyp:
+                    wrong.append(f"P->{'confirmed' if confirmed else 'no-hypothesis'}: {a} ~ {b}")
+            elif lab == "T":
+                if not confirmed:
+                    wrong.append(f"T->F: {a} ~ {b}")
+            elif confirmed:
+                wrong.append(f"F->T: {a} ~ {b}")   # F = iný zápas: nesmie sa spojiť
         self.assertEqual(wrong, [])
 
     def test_women_marked_vs_men_marked(self):
-        """Obe strany označené rozdielne (ženy vs. U19 / B) sa nespoja nikdy; ženy vs. bez označenia len v rovnakom čase."""
+        """Obe strany označené rozdielne (ženy vs. U19 / B) sa nespoja nikdy; ženy vs. bez označenia už ani v rovnakom čase (WP1.2: mäkké ženy zrušené)."""
         ev = lambda n, dt, i: _ev("soccer", n, dt, i)
         self.assertEqual(len(merge_sources([[ev("Real Madrid U19 – Barcelona U19", 0, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 2)
         self.assertEqual(len(merge_sources([[ev("Real Madrid B – Barcelona B", 0, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 2)
         self.assertEqual(len(merge_sources([[ev("Real Madrid – Barcelona", 30, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 2)
-        self.assertEqual(len(merge_sources([[ev("Real Madrid – Barcelona", 0, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 1)
+        # WP1.2: v2 „mäkké ženy“ zrušené – ani pri rovnakom čase to nie je potvrdené spojenie
+        self.assertEqual(len(merge_sources([[ev("Real Madrid – Barcelona", 0, 1)], [ev("Real Madrid ž. – Barcelona ž.", 0, 2)]], v2=True)), 2)
 
 
     def test_v1_unchanged(self):
         """Bez MATCH_V2 platia pôvodné pravidlá: z týchto dvojíc sa spoja len tie, ktoré sa spájali aj predtým (12/37 správne)."""
         merged = [a for i, (lab, sport, dt, a, b) in enumerate(P)
                   if len(merge_sources([[_ev(sport, a, 0, 2 * i)], [_ev(sport, b, dt, 2 * i + 1)]], v2=False)) == 1]
-        # stav pôvodného kódu 11. 11. (overené zhodné s kódom pred zmenou na 15 035 prípadoch)
-        self.assertEqual(merged, ["Real Madrid – Barcelona", "Juventus – Olympique Lyon", "Hammarby IF DFF – Spartak Myjava",
-                                  "Barcelona – Arsenal WFC", "Birmingham WFC – Sunderland AFC", "Flamengo RJ – Internacional RS",
-                                  "CF Atletas do Tirol CE – Fortaleza CE", "CF America – Toluca", "Hearts WFC – Montrose FC",
-                                  "Matsuda Rinko – Ma Y.", "Noorderkempen – HVC Helchteren", "Chelyabinsk – Din.Krasnodar"])
+        # WP1.2: ženy vs. neoznačení sa nespájajú v žiadnej verzii pravidiel (M3/R7);
+        # pôvodných 12 v1 spojení bolo 9 prípadmi ženy-vs-neoznačení (falošné tipy 15,2 %).
+        # Zostávajúce v1 spojenia: dvojice (WP1.3), aliasy bez značiek a iniciály.
+        self.assertEqual(merged, ["Liu L.Y. / Lu J.J. – Cao Y. / Tikhonova A.", "CF Atletas do Tirol CE – Fortaleza CE",
+                                 "Matsuda Rinko – Ma Y."])
 
     def test_match_diff(self):
         from . import main as m

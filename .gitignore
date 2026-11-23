@@ -27,6 +27,9 @@ oddspapi_cache.json
 VERSION.json
 sent.json
 private_sent.json
+# neisté tipy (D2): dedup + história, nikdy v repo (gitignore nepozná komentár za vzorom)
+provisional_sent.json
+surebets_provisional.jsonl
 live_state.json
 live_research*.jsonl
 tips_tracking.jsonl
@@ -40,6 +43,8 @@ crypto_backtest.jsonl
 crypto_snapshots/
 # záznam dát na backtest (server)
 tap/
+# záznam identít na validáciu párovania (server, WP0.7)
+identity_records/
 backtests/
 regression_history.jsonl
 regression_baseline.json
@@ -54,3 +59,6 @@ surebets_seen.jsonl
 surebets_seen_open.json
 alerts_state.json
 ingest_status.json
+# trvalý register párovania (WP2.B1): súbor, denné zálohy, zrkadlo override, poškodené kópie
+match_registry.sqlite3*
+*_overrides.json

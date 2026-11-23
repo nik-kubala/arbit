@@ -7,6 +7,15 @@ je v reálnom scanneri najviac práce. Tu je rozumný základ:
   - porovnanie zoradených slov (poradie slov nevadí)
   - zhoda času začiatku (tolerancia)
   - detekcia prehodených domácich/hostí
+
+Fáza 1 (WP1.1–1.4, 1.7): resolve() vracia potvrdené skupiny, neisté hypotézy
+(ProvisionalGroup, dôvody ambiguous_orientation / ambiguous_event) a rozhodnutia
+o pároch. Orientácia sa vyhodnocuje v oboch poradiach; bez marže ORIENT_MARGIN je
+orientácia neistá a pár ide do provizórnej skupiny len s trhmi bez strán.
+Súťažná trieda (ženy / U19 / B tím) z mena AJ súťaže je veto. Dvojica = dvaja ľudia,
+obaja musia sedieť. LIVE: časové okno len pri skutočných začiatkoch (start_real),
+kontrola prezývok hráčov, normalizácia skóre; nesúlad skóre nespája, ale zápas
+nezahodí. Potvrdené skupiny nesú members a canonical_id.
 """
 from __future__ import annotations
 
@@ -17,8 +26,9 @@ from datetime import timedelta
 from difflib import SequenceMatcher
 from functools import lru_cache
 
-from .markets import swapped_key
-from .models import Event
+from . import identity as _identity
+from .markets import side_free, swapped_key
+from .models import Event, ProvisionalGroup, Resolution, canonical_event_id
 
 STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk", "ofk", "tj", "sc",
              "sv", "ssc", "us", "ud", "cd", "sd", "ca", "rc", "rcd", "calcio", "club", "esports", "team",
@@ -180,6 +190,9 @@ CLUB_ALIASES = {
     "aro muscelul c lung muscel": "aro muscelul campulung",
     "us st philbert de grandlieu": "saint philbert", "st philbert de grandlieu": "saint philbert",
     "la roche sur yon": "la roche", "jyp jyvaskyla": "jyp", "jyvaskyla": "jyp",
+    # kurátorské zlaté páry (test_matcher_near T) – stávkovky píšu klub úplne inak (WP2.C kalibrácia):
+    "omag consolini san giovanni women": "marignano women",   # Omag Consolini San Giovanni = Marignano (ženský volejbal, T-pár)
+    "cefat": "atletas do tirol", "cefat ce": "atletas do tirol",  # CEFAT = CF Atletas do Tirol (futsal)
 }
 
 
@@ -391,59 +404,526 @@ WIDE_SCAN = {"tennis"}          # športy s málo zápasmi – kandidáti z cel�
 V2_WIDE_SCAN = {"tennis", "soccer", "icehockey", "volleyball"}
 
 
-def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta, v2: bool | None = None) -> str | None:
-    """Vráti 'same', 'swapped' alebo None."""
+# WP1.1: marža medzi súčtom skóre "same" a "swapped"; pod ňou je orientácia neistá ('unknown').
+#shortcut: hodnota 0.2 je medzná, kalibruje sa na označených dátach v WP0.6
+ORIENT_MARGIN = 0.2
+# Najviac hypotéz na jeden zápas (plán 8.4); prebytok sa spočíta do decisions, nepadá ticho.
+MAX_HYPOTHESES = 3
+
+
+def _tier3_on() -> bool:
+    """MATCH_TIER3=1: vrstva 3 (dôkazový model) rozhoduje aktívne v v2 normalizácii.
+    0 = fáza 1 (pôvodné pravidlá _decide) – tier 3 beží len v tieni (WP2.C/brána 11.6.2)."""
+    from . import config
+    return bool(getattr(config, "MATCH_TIER3", False))
+
+
+def _squad(ev: Event) -> tuple:
+    """(druh, trieda domácich, trieda hostí) – trieda z mena doplnená súťažou.
+    Meno sa najprv normalizuje (krajina + číslo = U-reprezentácia: „Belgicko 19“),"""
+    # vek z NORMALIZOVANÉHO mena („Belgicko 19“ -> „belgicko u19“), pohlavie/rezerva z PÔVODNÉHO
+    # zápisu („K.W.“ je iniciála, nie ženy; normalization by „w“ na konci vyrobila falošne).
+    # Nález 11: rezervné značky (B/II/2…) patria len tímu – u osoby je „B.“ iniciála mena
+    # („Haddad Maia B.“ = „Beatriz Haddad Maia“), trieda osoby preto bez rezervy.
+    # Čistá funkcia vstupov (nález 6) -> memoization podľa polí, nie id() objektu.
+    return _squad_fields(ev.sport, ev.home, ev.away, ev.league)
+
+
+@lru_cache(maxsize=200_000)
+def _squad_fields(sport: str, home: str, away: str, league: str) -> tuple:
+    nh, na = _normalize(home, False), _normalize(away, False)
+    kind = _identity.participant_kind(home, away, sport)
+    comp = _identity.squad_class_from_text(_identity.strip_division(league))   # nález 11: divízia nie je trieda tímu
+    sh = _age_only(nh).fill(comp)
+    sa = _age_only(na).fill(comp)
+    if kind == "team":                    # rezerva/pohlavie z mena len u tímu (F11)
+        sh = sh.fill(_identity.squad_class_from_text(home))
+        sa = sa.fill(_identity.squad_class_from_text(away))
+    return (kind, sh, sa)
+
+
+def _decide(a: Event, b: Event, threshold: float, time_tol: timedelta, v2: bool | None = None) -> tuple:
+    """Rozhodnutie páru s detailom (nález 6): (rel pre merge, detail pre hypotézy).
+    detail = ("veto", dôvod vetá) alebo ("rel", 'same'/'swapped'/'unknown'/None)."""
     v2 = _v2(v2)
+    veto = _hard_veto(a, b, time_tol)
+    if veto:
+        return None, ("veto", veto)
+    rel = _names_relation(a, b, threshold, time_tol, v2)
+    return (None if rel == "unknown" else rel), ("rel", rel)
+
+
+def same_event(a: Event, b: Event, threshold: float, time_tol: timedelta, v2: bool | None = None) -> str | None:
+    """Vráti 'same', 'swapped' alebo None (rôzny zápas).
+
+    WP1.1: obe orientácie vyhodnotené; keď OBE vyhovujú bez prevalencie ORIENT_MARGIN,
+    nespája sa (vráti None) – pár nechá na provizórnu hypotézu resolve(). WP1.2: známy
+    nesúlad triedy súťaže/tímu je veto. WP1.4: LIVE okno platí len pri skutočných začiatkoch;
+    skóre sa porovnáva po normalizácii formátu. Externý kontrakt (providers/stake.py): True/None;
+    detail rozsudku potrebuje len resolve() cez _decide."""
+    return _decide(a, b, threshold, time_tol, v2)[0]
+
+
+def _age_only(text: str) -> "_identity.SquadClass":
+    """Len veková dimenzia z normalizovaného mena (krajinské „Belgicko 19“ = U19)."""
+    sc = _identity.squad_class_from_text(text)
+    return _identity.SquadClass(age=sc.age)
+
+
+def _names_veto(a: Event, b: Event) -> str | None:
+    """Nález 9: mená musia sediať v NEJAKEJ orientácii skôr, než sa uvažuje gender hypotéza.
+    KAŽDÝ účastník musí nájsť partnera na jednej strane; soft cesta (vynechané slovo
+    „women“, ak ho má len jedna strana) rovnako ako v _names_relation – inak by ženský
+    zápas („Arsenal Women“ vs „Arsenal“, tvrdá podobnosť 0) považoval mená za cudzie.
+    0.35 = mäkká hranica doplnených mien (rovnaká ako v _rule_ok)."""
+    for ha, wa in ((b.home, b.away), (b.away, b.home)):
+        if _pair_ok_v0(a.home, ha) and _pair_ok_v0(a.away, wa):
+            return None
+    return "names"
+
+
+def _pair_ok_v0(x: str, y: str) -> bool:
+    """Jedna strana mena pre vetu names (F9): ≥ 0.35 (v1 aj v2), na v2 aj soft ženy."""
+    return _similarity(x, y, True, False) >= 0.35 or _similarity(x, y, False, False) >= 0.35 \
+        or _similarity(x, y, True, True) >= 0.35
+
+
+def _hard_veto(a: Event, b: Event, time_tol: timedelta) -> str | None:
+    """Vetá = rôzny zápas: iný šport/fáza, časové okno, hráčske prezývky, súťažná trieda.
+    Nález 9: tvrdé veta (mená, súťaž/krajina, trieda, iniciály) bežia PRED gender hypotézou –
+    ženy bez značky sú kandidát len pre ten istý pár tímov, nie pre akékoľvek dve zápasy."""
     if a.sport != b.sport or a.live != b.live:
-        return None
-    diff = abs(a.start - b.start) if not a.live else timedelta(0)
-    if diff > LOOSE_TIME.get(a.sport, time_tol):
-        return None
-    # Virtuálny futbal (FIFA/eFootball: „Real Madrid (pimchik)“): tí istí hráči hrajú každých ~10 min, raz doma, raz vonku,
-    # a „Real Madrid (GHOST)“ je iný hráč. 9. 11. backtest: zlievanie rôznych zápasov = falošné 8–21 % surebety.
-    # Preto virtuálny futbal (hráč v zátvorke aspoň na jednej strane): čas do 3 min a hráč musí sedieť.
-    # Bežný esport (CS2, Dota – bez zátvoriek) ostáva po starom: stávkovky tam majú bežne rôzne časy začiatku.
-    if a.sport == "esports" and not a.live and (_has_tags(a) or _has_tags(b)):
-        if diff > timedelta(minutes=3):
-            return None
+        return "sport_or_phase"
+    diff = abs(a.start - b.start)
+    if a.live:
+        # WP1.4: časová brána v LIVE keď OBE strany vedia skutočný začiatok (legacy si ho vymýšľa)
+        if a.start_real and b.start_real and diff > LOOSE_TIME.get(a.sport, time_tol):
+            return "time_window"
+    elif diff > LOOSE_TIME.get(a.sport, time_tol):
+        return "time_window"
+    # Virtuálný futbal („Real Madrid (pimchik)“): tí istí hráči hrajú každých ~10 min, raz doma, raz vonku,
+    # a „(GHOST)“ je iný hráč. Prezývka musí sedieť; v prematche navyše čas do 3 min (WP1.4: kontrola aj v LIVE).
+    if a.sport == "esports" and (_has_tags(a) or _has_tags(b)):
+        if not a.live and diff > timedelta(minutes=3):
+            return "time_window"
         if not _tags_ok(a, b):
-            return None
-    loose = diff > time_tol            # čas nesedí presne -> mená musia sedieť takmer presne
-    rel = _same_names(a, b, threshold, diff, loose, v2, False)
-    if rel is None and v2 and not a.live and diff <= timedelta(minutes=5):
-        rel = _same_names(a, b, threshold, diff, loose, v2, True)   # „mäkké ženy“ len pri rovnakom čase
+            return "player_tag"
+    # WP1.2: známy nesúlad súťažnej triedy = veto („Slavia Praha U-21“ vs „Slavia Praha“). Bez
+    # značky je tím SENIOR (ženy/B/U19 nie sú) – preto u-21 vs neoznačení seniori JE nesúlad.
+    # Ženy sú výnimkou: 88/1567 tímových zápasov má značku LEN v súťaži, meno ju nevie; ženy
+    # proti priamemu mužskému zápisu bez súťaže teda nie sú veto, len hypotéza (resolve()).
+    ca, cb = _squad(a), _squad(b)
+    same_squad = (_squad_side_ok(ca[1], cb[1], a.home, b.home)
+                  and _squad_side_ok(ca[2], cb[2], a.away, b.away))
+    swap_squad = (_squad_side_ok(ca[1], cb[2], a.home, b.away)
+                  and _squad_side_ok(ca[2], cb[1], a.away, b.home))
+    if not same_squad and not swap_squad:
+        return "squad_class"
+    # M7/plán 6.C: rozdielna KRAJINA v názve súťaže = veto („Cerro“ v Uruguaji vs
+    # „Cerro Porteno“ v Paraguaji). Krajinu vedia slovníky COUNTRIES_CS/_COUNTRY_EN.
+    ga, gb = _league_countries(a.league), _league_countries(b.league)
+    if ga and gb and ga.isdisjoint(gb):
+        return "competition"
+    if _names_veto(a, b):
+        return "names"
+    # WP1.1: iniciály toho istého priezviska sú rozdielne osoby (Pliskova Ka. vs Pliskova Kr.).
+    # Rovnaké MNOŽINY mien („Zverev A./M.“ vs „Zverev M./A.“) = ten istý pár ľudí – konflikt
+    # neplatí, orientáciu rieši _names_relation (vráti „unknown“).
+    # druh účastníka posudzujú OBE strany: veto nesmie závisieť od poradia argumentov
+    # (inak greedy poradie zdrojov / cache vrstvy 2 menia skupiny)
+    if "person" in (ca[0], cb[0]) and frozenset(map(_norm_person, (a.home, a.away))) != \
+            frozenset(map(_norm_person, (b.home, b.away))):
+        for x, y in ((a.home, b.home), (a.home, b.away), (a.away, b.home), (a.away, b.away)):
+            if _initials_conflict(x, y):
+                return "initials"
+    # WP1.2 / nález 9: pohlavie vie len jedna strana (ženy vs muži bez značky) – nikdy nie je
+    # potvrdené, ALE len keď mená aj súťaž už prešli tvrdými vetami vyššie; resolve() z tejto
+    # dvojice spraví hypotézu ambiguous_event.
+    if "team" in (ca[0], cb[0]):
+        for ha, hb in ((ca[1], cb[1]), (ca[2], cb[2])):
+            if (ha.gender == "women") != (hb.gender == "women"):
+                return "gender_ambiguous"
+    return None
+
+
+def _squad_conflict(x, y) -> bool:
+    """WP1.2: vek/rezerva – neznačené meno ZNAMENÁ seniorov (u19/b/youth nie sú), preto
+    „U-21“ vs „Slavia“ je nesúlad. Pohlavie výnimkou: ženy sú často označené len súťažou
+    (88/1567 v záznamoch), takže women vs neznačení nie je veto – rieši to resolve()."""
+    if x.age != y.age and _SENIOR in (_age_rank(x), _age_rank(y)):
+        return True
+    if x.reserve != y.reserve and _SENIOR in (_res_rank(x), _res_rank(y)) and x.age == "unknown":
+        return True   # vek u19/značka youth je odvodená – nespôsobuje spor
+    return x.gender != y.gender and x.gender != "unknown" and y.gender != "unknown"
+
+
+def _squad_side_ok(x, y, name_a: str, name_b: str) -> bool:
+    """Konflikt triedy jednej strany páru. Keď aliasová normalizácia obidve mená zjednotí
+    („Transilvania Sport Academy“ = „Transilvania Acad.“ cez slovníkový prepis), zvyšná
+    značka z pôvodného zápisu je fantóm – ide o jeden klub. Inak platí bežný nesúhad
+    (regresia kurátorských alias testov 12. 11.: značky nález 11 číta z pôvodných mien)."""
+    if _normalize(name_a, False) == _normalize(name_b, False):
+        return True
+    return not _squad_conflict(x, y)
+
+
+_SENIOR = "senior"
+_AGE_ORDER = {f"u{n}" for n in range(15, 24)}
+
+
+@lru_cache(maxsize=50_000)
+def _league_countries(league: str) -> frozenset:
+    """Krajiny spoznané v názve súťaže („Paraguay Primera“ -> paraguay). Prázdna = nič nevieme.
+    Čistá funkcia reťazca (nález 6) -> cache; frozenset pre zdieľanie bez mutácií."""
+    if not league:
+        return frozenset()
+    out = set()
+    for word in league.replace("-", " ").split():
+        if _is_country(word):
+            out.add(_normalize(word, False))
+            continue
+        plain = _normalize(word, False)
+        if plain and _is_country(plain):
+            out.add(plain)
+    # poradie slov ujednotené: „Sev.Macedónsko“ -> „macedonia north“, „Macedónsko“ -> „north macedonia“
+    return frozenset(" ".join(sorted(c.split())) for c in out)
+
+
+def _norm_person(name: str) -> str:
+    return _normalize(name, True)
+
+
+def _initials_conflict(x: str, y: str) -> bool:
+    """WP1.1: rovnaké priezvisko, ale INÉ iniciály krstných mien = dvaja rôzni ľudia.
+    „Pliskova Ka.“ -> „ka pliskova“: iniciála je krátke slovo (≤ 2 znaky) pred priezviskom."""
+    tx, ty = _normalize(x, True).split(), _normalize(y, True).split()
+    if len(tx) < 2 or len(ty) < 2 or tx[-1] != ty[-1]:
+        return False
+    ix = {t for t in tx[:-1] if len(t) <= 2}
+    iy = {t for t in ty[:-1] if len(t) <= 2}
+    # „Tu L.“ vs „Tu, Li“: krátke krstné meno („li“) nie je iná iniciála, ak jedna je predponou druhej
+    return bool(ix and iy) and not any(p.startswith(q) or q.startswith(p) for p in ix for q in iy)
+
+
+def _age_rank(c) -> str:
+    return c.age if c.age != "unknown" else _SENIOR
+
+
+def _res_rank(c) -> str:
+    return c.reserve if c.reserve != "unknown" else _SENIOR
+
+
+def _names_relation(a: Event, b: Event, threshold: float, time_tol: timedelta, v2: bool) -> str | None:
+    """Orientácia s maržou (WP1.1), dvojice ako dvaja ľudia (WP1.3), skóre v LIVE (WP1.4).
+    Nález 1: LIVE skóre sa porovnáva AŽ v zvolenej orientácii – strany mapované na seba,
+    až potom sa rozhoduje o spojení (inak 1:0 vs prehodené 1:0 prejde ako zhoda)."""
+    diff = abs(a.start - b.start) if not a.live else timedelta(0)
+    loose = diff > time_tol
+    kind = _squad(a)[0]
+    same = (_pair_score(a.home, b.home, kind, v2, False), _pair_score(a.away, b.away, kind, v2, False))
+    swapped = (_pair_score(a.home, b.away, kind, v2, False), _pair_score(a.away, b.home, kind, v2, False))
+    ok_same = _rule_ok(a, same, threshold, diff, loose, v2)
+    ok_swapped = _rule_ok(a, swapped, threshold, diff, loose, v2)
+    if not ok_same and not ok_swapped and v2 and not a.live and diff <= timedelta(minutes=5):
+        # v2 „mäkké ženy“: ženy má len jedna strana a druhá bez označenia -> slovo sa vynechá (rovnaký čas)
+        same = (_pair_score(a.home, b.home, kind, v2, True), _pair_score(a.away, b.away, kind, v2, True))
+        swapped = (_pair_score(a.home, b.away, kind, v2, True), _pair_score(a.away, b.home, kind, v2, True))
+        ok_same, ok_swapped = _rule_ok(a, same, threshold, diff, loose, v2), _rule_ok(a, swapped, threshold, diff, loose, v2)
+    if not ok_same and not ok_swapped and kind == "pair":
+        # WP1.3: dvojica = dvaja ľudia; OBE osoby musia sedieť na tej istej strane
+        if _doubles_ok(a.home, b.home, v2) and _doubles_ok(a.away, b.away, v2):
+            ok_same = True
+        elif _doubles_ok(a.home, b.away, v2) and _doubles_ok(a.away, b.home, v2):
+            ok_swapped = True
+    if not ok_same and not ok_swapped:
+        return "unknown" if _plausible(a, b, threshold, kind, v2) else None
+    if ok_same and ok_swapped:
+        # WP1.1: rovnaké MENÁ na oboch stranách, ALE v inom poradí („Zverev A./M.“ vs
+        # „Zverev M./A.“, „Austria – Australia“ naopak) – z mien nie je zistiteľné, ktorý
+        # ktorý je. Úplne identické mená (obe zápasy rovnako) sú jednoznačné: poradie sedí.
+        if (_normalize(a.home, v2), _normalize(a.away, v2)) == \
+                (_normalize(b.home, v2), _normalize(b.away, v2)):
+            rel = "same"
+        else:
+            na, nb = {_normalize(a.home, v2), _normalize(a.away, v2)}, {_normalize(b.home, v2), _normalize(b.away, v2)}
+            if na == nb:
+                return "unknown"
+            ss, sv = sum(same), sum(swapped)
+            if abs(ss - sv) < ORIENT_MARGIN:
+                return "unknown"            # WP1.1: obe orientácie vyhovujú s rovnakou silou
+            rel = "same" if ss > sv else "swapped"
+    else:
+        rel = "same" if ok_same else "swapped"
+    if a.live and _score_ok(a, b, rel) is False:
+        return None                     # WP1.4/nález 1: iné skóre PO voľbe orientácie = staré dáta; nespájať
     return rel
 
 
-def _same_names(a: Event, b: Event, threshold: float, diff: timedelta, loose: bool, v2: bool, soft: bool) -> str | None:
-    for rel, (h, w) in (("same", (b.home, b.away)), ("swapped", (b.away, b.home))):
-        s1, s2 = _similarity(a.home, h, v2, soft), _similarity(a.away, w, v2, soft)
-        if loose:
-            # tenis: hráč nehrá dvakrát za deň s tým istým súperom -> stačí 0.9 ("Coleman Wong" = "Wong Chak Lam Coleman")
-            need = 0.9 if a.sport == "tennis" else 0.95
-            if s1 >= need and s2 >= need:
-                return rel
-            # v2: jeden tím rovnaký, druhý len doplnený („Leotar“ = „Leotar Trebinje“, „Bourges Foot“ = „Bourges Foot 18“);
-            # tím nehrá dva zápasy v rozpätí LOOSE_TIME. Markery (ženy, B, U19) sú už overené v similarity.
-            if v2 and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.9 and not (a.sport == "soccer" and diff > FAR_TIME):
-                return rel
-            continue
-        # obe mená sedia, alebo jedno sedí takmer presne a druhé aspoň čiastočne
-        # (napr. 'Bayern Munich' vs 'Bayern München') – v rovnakom čase a športe
-        # rovnaký čas (do 5 min): jeden tím takmer isto ten istý a druhý aspoň čiastočne – tím nehrá dva zápasy naraz
-        # ('Sporting - Man Utd' = 'Sporting Lisboa - Manchester United', 'Arbroath - Ayr' = 'Arbroath - Ayr United')
-        exact = not a.live and diff <= timedelta(minutes=5)
-        strong = a.home if s1 >= s2 else a.away
-        if (s1 >= threshold and s2 >= threshold) or (max(s1, s2) >= 0.95 and min(s1, s2) >= 0.5) \
-                or (exact and max(s1, s2) >= 0.9 and min(s1, s2) >= 0.55) \
-                or (exact and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.35 and len(_normalize(strong, v2)) >= 6):
-            if a.live and a.score and b.score:
-                sb = b.score if rel == "same" else "-".join(reversed(b.score.split("-")))
-                if sb != a.score:
-                    return "score_mismatch"
-            return rel
-    return None
+def _pair_score(x: str, y: str, kind: str, v2: bool, soft: bool) -> float:
+    """Podobnosť jednej strany; dvojica = NIEčlenské skóre oboch osôb (WP1.3: obaja musia
+    sedieť), celé meno ako jeden reťazec by spojilo rôznych partnerov (M2/R8)."""
+    if kind == "pair" and "/" in x and "/" in y:
+        return _doubles_sim(x, y, v2, soft)
+    return _similarity(x, y, v2, soft)
 
+
+def _doubles_sim(x: str, y: str, v2: bool, soft: bool) -> float:
+    """Dvojica A/B proti C/D: lepšie z priradení A–C,B–D a A–D,B–C (obe osoby musia sadnúť)."""
+    px, py = _identity.split_doubles(x), _identity.split_doubles(y)
+    if len(px) != 2 or len(py) != 2:
+        return _similarity(x, y, v2, soft)
+    one = min(_similarity(px[0], py[0], v2, soft), _similarity(px[1], py[1], v2, soft))
+    two = min(_similarity(px[0], py[1], v2, soft), _similarity(px[1], py[0], v2, soft))
+    return max(one, two)
+
+
+def _doubles_ok(x: str, y: str, v2: bool) -> bool:
+    """Obe osoby dvojice musia sedieť (≥ 0.95 cez osoby); inak rôzni partneri (WP1.3)."""
+    return _doubles_sim(x, y, v2, False) >= 0.95
+
+
+def _rule_ok(a: Event, scores: tuple[float, float], threshold: float, diff: timedelta, loose: bool, v2: bool) -> bool:
+    """Pôvodné OR-vetvy pravidiel (plán 5.1) na dvojici skóre jednej orientácie."""
+    s1, s2 = scores
+    if loose:
+        # tenis: hráč nehrá dvakrát za deň s tým istým súperom -> 0.9 ("Coleman Wong" = "Wong Chak Lam Coleman");
+        # v2: aj doplnené meno („Leotar“ = „Leotar Trebinje“). Markery (ženy, B, U19) overila similarity.
+        need = 0.9 if a.sport == "tennis" else 0.95
+        if s1 >= need and s2 >= need:
+            return True
+        if v2 and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.9 and not (a.sport == "soccer" and diff > FAR_TIME):
+            return True
+        return False
+    exact = not a.live and diff <= timedelta(minutes=5)
+    strong = a.home if s1 >= s2 else a.away
+    return (s1 >= threshold and s2 >= threshold) or (max(s1, s2) >= 0.95 and min(s1, s2) >= 0.5) \
+        or (exact and max(s1, s2) >= 0.9 and min(s1, s2) >= 0.55) \
+        or (exact and max(s1, s2) >= 0.95 and min(s1, s2) >= 0.35 and len(_normalize(strong, v2)) >= 6)
+
+
+def _score_ok(a: Event, b: Event, rel: str = "same") -> bool | None:
+    """Zhoda skóre po normalizácii formátu (WP1.4) a vo ZVOLENEJ orientácii (nález 1):
+    pri „swapped“ sa prehodí skóre druhej strany, aby sedeli rovnaké strany zápasu.
+    None = aspoň jedna strana bez skóre (nevieme porovnať)."""
+    sa, sb = _norm_score(a.score), _norm_score(b.score)
+    if sa is None or sb is None:
+        return None
+    return sa == (sb[::-1] if rel == "swapped" else sb)
+
+
+def _norm_score(score: str | None) -> tuple[int, ...] | None:
+    """„1-0“ = „1:0“ = (1, 0). Prvé dve čísla; None bez skóre alebo v nezrozumiteľnom formáte."""
+    if not score:
+        return None
+    parts = re.findall(r"\d+", score)
+    return tuple(int(p) for p in parts[:2]) if len(parts) >= 2 else None
+
+
+def _plausible(a: Event, b: Event, threshold: float, kind: str, v2: bool) -> bool:
+    """Mená sú blízko, ale žiadna orientácia nesplnila pravidlá – kandidát na AMBIGUOUS."""
+    return max(_pair_score(a.home, b.home, kind, v2, False), _pair_score(a.home, b.away, kind, v2, False)) >= threshold \
+        and max(_pair_score(a.away, b.away, kind, v2, False), _pair_score(a.away, b.home, kind, v2, False)) >= threshold
+
+
+
+# ===================== Tier 3: dôkazový model (WP2.C, plán 6.C) =====================
+# Dôkaz E4..E0 na jednu stranu mena (sekcia 6.C); rozhodnutie páru z dvoch dôkazov,
+# korobory (čas, súťaž, LIVE skóre) a marže vzájomného najlepšieho kandidáta.
+# Kalibrované na kurátorskom zlatom súboru [M]: pozitívy merané empiricky [M]
+# (docs/matching-baseline.md §2) — hranice 0.999/0.90/0.75/0.35 sú odvodené z nich.
+
+E4, E3, E2, E1, E0 = 4, 3, 2, 1, 0
+
+# WP2.B3: register aliasov (tier 2 / entity) – nastavuje resolve() pred párovaním;
+# None = bez registra (stateless), aliasy sa nekontrolujú ani neučia
+_STORE = None
+
+_GENERIC_TOKENS = {"sc", "ec", "cs", "cf", "ca", "cd", "afc", "if", "ac", "fc", "fk", "sk",
+                    "bk", "hk", "nk", "usp", "utd", "ssd", "asd", "sd", "de", "clube", "volei",
+                    "esporte", "hove", "sand", "uc", "vc", "kk", "b", "c", "united", "municipal"}
+
+
+def _strip(t: tuple) -> tuple:
+    """Tokeny bez normalizačných značiek štátov („zzpr“) – tie sú artefakt, nie identita."""
+    return tuple(x for x in t if not x.startswith("zz"))
+
+
+def _distinctive(t: tuple, other: tuple) -> tuple:
+    """Tokeny jednej strany bez partnera v druhej – kandidáti na rozlíšenie tímov."""
+    return tuple(x for x in _strip(t) if x not in _strip(other))
+
+def _evidence(x: str, y: str, v2: bool, sp: str = "") -> int:
+    """Dôkaz jednej strany mena (E4..E0, plán 6.C); čistá funkcia mien.
+    E4 presná zhoda po normalizácii (alebo alias jednej entity, WP2.B3 –
+    sp = šport, bez neho sa aliasy nekontrolujú); E3 silná (iniciály/skratka/
+    preklad/číslo, ≥0.90); E2 superset s neznámym (mestským) doplnkom alebo
+    fuzzy ≥0.75; E1 slabá bez konfliktného jadra; E0 konflikt."""
+    na, nb = _normalize(x, v2), _normalize(y, v2)
+    if not na or not nb:
+        return E0
+    if na == nb:
+        return E4                          # aliasy/slovník mená zjednotili – jeden klub (CLUB_ALIASES)
+    if sp and _STORE is not None and _STORE.alias_e4(sp, na, nb):
+        return E4                          # WP2.B3: naučený alias entity – dôveryhodné E4
+    s = _similarity(x, y, v2, False)
+    ta, tb = tuple(na.split()), tuple(nb.split())
+    # nález 11: trieda tímu smie vyhodnotiť IBA tím – u osoby je „B.“/„M.“ iniciála mena
+    # („Haddad Maia B.“ = „Beatriz Haddad Maia“), nie rezerva. Osobou je pár len vtedy,
+    # keď vyzerajú obe mená (inak by „Slavia B“ vs „Slavia“ stratilo B-veto cez token „b“);
+    # v tenise a spol. stačí jedno („Beatriz Haddad Maia“ celé meno bez iniciály, F11).
+    lx, ly = _identity._looks_person(x), _identity._looks_person(y)
+    kind = "person" if (lx and ly) or ((lx or ly) and sp in ("tennis", "tabletennis", "badminton")) else "team"
+    if kind == "team":
+        ca = _identity.squad_class_from_text(na).fill(_identity.squad_class_from_text(x))
+        cb = _identity.squad_class_from_text(nb).fill(_identity.squad_class_from_text(y))
+    else:
+        ca = _identity.SquadClass(gender=_identity.squad_class_from_text(x).gender,
+                                  age=_identity.squad_class_from_text(x).age)
+        cb = _identity.SquadClass(gender=_identity.squad_class_from_text(y).gender,
+                                  age=_identity.squad_class_from_text(y).age)
+    if _squad_conflict_ev(ca, cb):
+        return E0                          # trieda != trieda (ženy/B/U19); neznační = seniori (WP1.2)
+    if s <= 0.0 and ca.gender != cb.gender and (ca.known() or cb.known()):
+        return E1                          # ženy vs neoznačení: mená rovnaké, pohlavie neisté (resolve -> hypotéza)
+    if s >= 0.999:
+        return E4
+    if _initials_conflict(x, y):
+        return E0                          # Pliskova Ka. vs Kr. – dvaja ľudia (WP1.1)
+    da, db = _distinctive(ta, tb), _distinctive(tb, ta)
+    if s >= 0.90:
+        # silná zhoda; benignné doplnky (org/číslo/inflexia/iniciála) = E3, neznámy doplnok (mesto
+        # aj identita ako „Cerro Porteno“) = E2 – plán 6.C examples: R2 je E4+E2
+        benign = (not da or all(_benign(t, tb) for t in da)) and \
+                 (not db or all(_benign(t, ta) for t in db))
+        return E3 if benign else E2
+    if _contained(ta, tb, v2) or _contained(tb, ta, v2):
+        return E2 if (not da or all(_benign(t, tb) for t in da)) and \
+                     (not db or all(_benign(t, ta) for t in db)) else E1
+    return _evidence_fuzzy(ta, tb, s, True)
+
+
+def _squad_conflict_ev(a: "_identity.SquadClass", b: "_identity.SquadClass") -> bool:
+    """Konflikt triedy pre dôkaz: porovnávajú sa RANKY ako v _squad_conflict – neznačené
+    meno = SENIOR. u19 vs u21 je teda konflikt (obe známe, rôzne), rovnako b vs youth;
+    pohlavie necháva na gender-ambiguous cestu (ženy sú často len v súťaži, WP1.2)."""
+    if _age_rank(a) != _age_rank(b):
+        return True
+    if _res_rank(a) != _res_rank(b) and (a.age == "unknown") == (b.age == "unknown"):
+        return True   # vek u19/youth je odvodený značka – nespôsobuje samostatný spor
+    return a.gender != "unknown" and b.gender != "unknown" and a.gender != b.gender
+
+
+def _benign(t: str, other: tuple) -> bool:
+    """Je doplnkový token neidentifikačný? (org typ, číslo ročníka, inflexia, iniciála)
+    Plán 6.C E2: „organisation type, city, sponsor“. Čísla ročníkov („07“, „96“) sú
+    súčasť zápisu klubu; inflexia (+s); krátky token = iniciála rozvinutá v druhom
+    mene („Zverev A.“ ~ „Arthur Zverev“)."""
+    if t in _GENERIC_TOKENS or t.isdigit() or len(t) < 4:
+        return True
+    others = [o for o in _strip(other) if len(o) >= 4]
+    return any(o.startswith(t) or t.startswith(o) for o in others) or \
+        (len(t) >= 4 and any(len(o) < 4 and o and t.startswith(o) for o in other))
+
+
+def _corrob(a: Event, b: Event, time_tol: timedelta) -> tuple[int, list[str]]:
+    """(počet silných korobory, zoznam) – začiatok, súťaž, LIVE skóre (plán 6.C).
+    Silná = začiatok do time_tol, zhoda súťaže po normalizácii/krajina, rovnaké skóre
+    a hodiny v LIVE. Súťaž konflikt (rovnaký šport, iná krajina) sa neodpočíta –
+    o DISTINICT rozhoduje _hard_veto (competition)."""
+    diff = abs(a.start - b.start)
+    strong = []
+    if diff <= time_tol:
+        strong.append("start")
+    if a.live and _score_ok(a, b, "same") is True or \
+            a.live and (_score_ok(a, b, "same") is True or _score_ok(a, b, "swapped") is True):
+        strong.append("live_score")
+    # ID súťaže je menný priestor JEDNEJ stávkovky („xx437“ vs „ufo:tour:…“) – medzi knihami sa
+    # porovnáva názov; prepojenie ID robia až overené kotvy (competition_link z registra)
+    ca, cb = (a.league or a.competition_id or ""), (b.league or b.competition_id or "")
+    if ca and cb:
+        na, nb = _normalize(ca, True), _normalize(cb, True)
+        ta = {t for t in na.split() if not t.startswith("zz")}
+        tb_ = {t for t in nb.split() if not t.startswith("zz")}
+        if na == nb or (ta and ta <= tb_) or (tb_ and tb_ <= ta):
+            strong.append("competition")
+    if "competition" not in strong and _STORE is not None \
+            and _STORE.competition_linked(a.sport, _comp_key(a), _comp_key(b)):
+        strong.append("competition_link")
+    return len(strong), strong
+
+
+def _comp_key(ev: Event) -> str:
+    """Kľúč súťaže pre prepojenie: „kniha/ID súťaže“ (bez ID názov, napr. Tipos LIVE)."""
+    return f"{str(ev.id).split(':', 1)[0]}/{ev.competition_id or ev.league or ''}".replace("|", " ")
+
+
+def _pair_grades(a: Event, b: Event, v2: bool) -> tuple:
+    """(grade_same, grade_swapped): dôkaz oboch strán v každej orientácii (WP2.B3:
+    alias entity ráta ako E4 cez register, sp = šport dvojice)."""
+    sp = a.sport
+    gs = (min(_evidence(a.home, b.home, v2, sp), _evidence(a.away, b.away, v2, sp)),
+          max(_evidence(a.home, b.home, v2, sp), _evidence(a.away, b.away, v2, sp)))
+    gx = (min(_evidence(a.home, b.away, v2, sp), _evidence(a.away, b.home, v2, sp)),
+          max(_evidence(a.home, b.away, v2, sp), _evidence(a.away, b.home, v2, sp)))
+    return gs, gx
+
+
+def _decide_tier3(a: Event, b: Event, threshold: float, time_tol: timedelta, v2: bool) -> dict:
+    """Rozhodnutie páru tierom 3 (plán 6.C): MATCH/AMBIGUOUS/DISTINCT + dôkazy.
+    MATCH: obe strany ≥ E3, alebo E3+E2 so silnou NEZÁVISLOU koroborou; orientácia je
+    samostatné rozhodnutie s maržou (WP1.1) – „unknown“ znamená MATCH s nejasnou
+    orientáciou (provisional, ambiguous_orientation). gender_ambiguous veto znamená
+    AMBIGUOUS (ženy vs neoznačení), nie DISTINCT – len keď mená inak sedia."""
+    veto = _hard_veto(a, b, time_tol)
+    if veto == "gender_ambiguous":
+        if _names_relation(a, b, threshold, time_tol, True):
+            return {"outcome": "ambiguous", "veto": veto}
+        return {"outcome": "distinct", "veto": "names"}
+    if veto:
+        return {"outcome": "distinct", "veto": veto}
+    gs, gx = _pair_grades(a, b, v2)
+    n_strong, strong = _corrob(a, b, time_tol)
+    # identita: lepšia (min) strana rozhoduje o orientácii dôkazov
+    if gs[0] >= gx[0]:
+        lo, hi, rel = gs[0], gs[1], "same"
+    else:
+        lo, hi, rel = gx[0], gx[1], "swapped"
+    # orientácia: samostatné rozhodnutie (WP1.1) – marža nad istotu platí aj pri MATCH
+    rel_names = _names_relation(a, b, threshold, time_tol, v2)
+    orient = rel_names if rel_names in ("same", "swapped") else "unknown"
+    ev = {"grades": (lo, hi), "strong": strong, "sport": a.sport}
+    independent = [t for t in strong if t != "start"]   # začiatok NIE je nezávislá korobora (R2: dt=0 aj tak ambiguous)
+    if lo >= E3:
+        return {"outcome": "match", "rel": orient, "evidence": ev}
+    if lo == E2 and hi >= E3 and independent:
+        return {"outcome": "match", "rel": orient, "evidence": ev}
+    if lo >= E2:
+        return {"outcome": "ambiguous", "rel": orient, "evidence": ev}
+    if lo == E1 and hi >= E4 and strong:
+        return {"outcome": "ambiguous", "rel": orient, "evidence": ev}
+    return {"outcome": "distinct", "evidence": ev}
+
+
+def _evidence_fuzzy(ta: tuple, tb: tuple, s: float, allow_weak: bool) -> int:
+    """Fuzzy časť dôkazu: E2 nad 0.75; E1 nad 0.35 bez konfliktného jadra; inak E0."""
+    if s >= 0.75:
+        return E2
+    if s >= 0.35 and allow_weak and not _core_conflict(ta, tb):
+        return E1
+    return E0
+
+
+def _core_conflict(ta: tuple, tb: tuple) -> bool:
+    """Rozdielne identifikačné tokeny (≥4 znaky) na OBOCH stranách bez prefixového
+    vzťahu = konflikt („West Ham“ vs „West Bromwich“: ham/bromwich, plán 6.C E0).
+    Spoločný token („west“) menátkam nezabrání – práve ten robí prezývky podobnými."""
+    xa, xb = {t for t in _strip(ta) if len(t) >= 3 and not t.isdigit()}, \
+             {t for t in _strip(tb) if len(t) >= 3 and not t.isdigit()}
+    da, db = tuple(xa - xb), tuple(xb - xa)
+    if not da or not db:
+        return False
+    return not any(y.startswith(x) or x.startswith(y) or x in _GENERIC_TOKENS or y in _GENERIC_TOKENS
+                   for x in da for y in db)
 
 _TAG = re.compile(r"\(([^)]+)\)")
 
@@ -474,8 +954,39 @@ def _prefixes(home: str, away: str, v2: bool = False) -> frozenset:
     return frozenset(t[:4] for t in (_normalize(home, v2) + " " + _normalize(away, v2)).split())
 
 
+
 def _bucket(ev: Event, size: int) -> int:
     return int(ev.start.timestamp() // size)
+
+
+def member_orientation(ev: Event, member_id: str) -> str | None:
+    """Orientácia člena potvrdenej skupiny voči zlúčenému zápasu (WP1.1/K8: _replace_quotes
+    ju použije namiesto porovnania mien). None = neznáma; kurzy závislé na stranách sa preskočia.
+    Uložené priamo na zápase (Event.orient), nie v tabuľke podľa id() – id sa môže prepožičiavať."""
+    return ev.orient.get(member_id)
+
+
+def _promote(ev: Event, si: int) -> None:
+    """Nová samostatná skupina z jedného zdroja; autor je „same“ sám so sebou."""
+    ev.members = [ev.id]
+    ev.canonical_id = canonical_event_id(ev.members)
+    ev.orient = {ev.id: "same"}
+    ev.orient_sig = {ev.id: (ev.home, ev.away)}   # nález 2: podpis strán člena pri rozhodnutí
+
+
+def _join(target: Event, ev: Event, rel: str) -> None:
+    """Pridá kurzy ďalšieho člena do potvrdenej skupiny; pri „swapped“ prehodené mená aj kurzy."""
+    ev2 = _copy(ev)
+    if rel == "swapped":
+        _swap_sides(ev2)
+    target.orient[ev.id] = rel
+    target.members = sorted(target.members + [ev.id])
+    target.canonical_id = canonical_event_id(target.members)
+    target.orient_sig = {**getattr(target, "orient_sig", {}), ev.id: (ev.home, ev.away)}   # členov vlastný zápis strán, pred prehodením
+    for market, outcomes in ev2.markets.items():
+        for outcome, quotes in outcomes.items():
+            for q in quotes:
+                target.add_quote(market, outcome, q)
 
 
 def merge_sources(
@@ -483,12 +994,19 @@ def merge_sources(
     threshold: float = 0.8,
     time_tol: timedelta = timedelta(minutes=15),
     v2: bool | None = None,
+    trace: dict | None = None,
+    overrides: dict | None = None,
+    anchors: dict | None = None,
+    prior: dict | None = None,
 ) -> list[Event]:
     """Zlúči zápasy z viacerých zdrojov do jedného zoznamu.
 
     Kandidáti sa hľadajú len v rovnakom športe a (prematch) v blízkom čase – index namiesto
-    porovnávania každého s každým, takže aj tisíce zápasov sa spárujú za zlomok sekundy."""
+    porovnávania každého s každým, takže aj tisíce zápasov sa spárujú za zlomok sekundy.
+    Členovia skupiny sa zaznamenajú do members a canonical_id (WP1.7); orientácia člena
+    (rozhodnutie párovania) sa uloží na opätovné použitie (WP1.1/K8)."""
     v2 = _v2(v2)
+    ov = _norm_overrides(overrides)
     wide = V2_WIDE_SCAN if v2 else WIDE_SCAN
     size = max(60, int(time_tol.total_seconds()))
     merged: list[Event] = []
@@ -496,10 +1014,60 @@ def merge_sources(
     order: dict[int, int] = {}            # id(zlúčený zápas) -> poradie (prvý nájdený vyhráva)
     index: dict[tuple, list[Event]] = {}
     names: dict[tuple, list[Event]] = {}  # (šport, meno domácich, meno hostí) – pre zápasy s iným časom
+    prior = prior or {}
+
+    def _prom(ev0: Event, si: int, pre: frozenset) -> Event:
+        """Nová samostatná skupina + registrácia do indexu (zdieľaná cesta)."""
+        ev = _copy(ev0)
+        _promote(ev, si)
+        merged.append(ev)
+        used[id(ev)] = {si}
+        order[id(ev)] = len(merged)
+        if ev.live:
+            b = _bucket(ev, 900)                             # WP4.1: 15-min blok namiesto jedného kľúča
+            index.setdefault((ev.sport, True, b), []).append(ev)
+            if not ev.start_real:
+                for p in pre:                                # legacy: invertovaný index predpôn
+                    index.setdefault((ev.sport, True, "p", p), []).append(ev)
+        else:
+            index.setdefault((ev.sport, False, _bucket(ev, size)), []).append(ev)
+            names.setdefault((ev.sport, _normalize(ev.home, v2), _normalize(ev.away, v2)), []).append(ev)
+        return ev
+
+    canon: dict[str, Event] = {}           # canonical_id -> skupina (vrstva 2 spojí neskorších členov)
+    reg = lambda t: canon.setdefault(t.canonical_id or "", t)  # rastúce kanonické ID -> skupina
+    anchor_ids = {x for key in (anchors or {}) for x in key} if anchors else set()
     for si, events in enumerate(sources):
         for ev in events:
+            pre = _prefixes(ev.home, ev.away, v2)
+            dec = prior.get(ev.id)
+            if dec is not None and not (anchor_ids and ev.id in anchor_ids) \
+                    and not (ov and any(ev.id in k for k in ov)):
+                # WP2.B1 vrstva 2: znovupoužitie O(1), JEDINÝ priechod ako v bezcache
+                # behu – skupinu najprv postaví čerstový sken prvého člena (poradie
+                # zdrojov a first-match-win ostanú totožné). Identity/verziu stráži
+                # store.lookup; overrides/kotvy majú prednosť (kľúče overrides sa
+                # NEROZPARSOVÁVAJÚ – id môže obsahovať '|'; podreťazcový test je
+                # bezpečný, falošný zásah len spomalí).
+                cid, rel = dec
+                g = canon.get(cid)
+                if g is not None and si not in used.get(id(g), set()) \
+                        and _hard_veto(g, ev, time_tol) is None \
+                        and (not ev.live or _score_ok(g, ev, rel) is not False):
+                    _join(g, ev, rel)
+                    if trace is not None:
+                        trace[(ev.id, "cache")] = (cid, rel)
+                    reg(g)
+                    used.setdefault(id(g), set()).add(si)
+                    continue
             if ev.live:
-                cands = index.get((ev.sport, True, 0), [])
+                # WP4.1: LIVE kandidáti cez BLOKY, ne all-against-all: skutočný začiatok -> 15-min
+                # mriežka ±1; vymyslený (legacy) -> invertovaný index predpôn 4 znakov. Rozhoduje
+                # len predvýber – vetá/okno/skóre platia ďalej, takže výsledok je rovnaký.
+                if ev.start_real:
+                    cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, True, _bucket(ev, 900) + d), [])]
+                else:
+                    cands = _live_pref_cands(index, pre, ev)
             else:
                 # 1) bežné okno ±1 interval (rýchle); 2) až keď nič, zápasy s ROVNAKÝMI menami (po normalizácii)
                 #    v širšom okne LOOSE_TIME – cez slovník mien, nie porovnávaním všetkého so všetkým
@@ -515,38 +1083,647 @@ def merge_sources(
                     cands += [m for d in range(-k, k + 1) if abs(d) > 1
                               for m in index.get((ev.sport, False, b + d), []) if id(m) not in seen]
             target = None
-            pre = _prefixes(ev.home, ev.away, v2)
             for m in cands:
-                if si in used[id(m)]:      # dva zápasy z jedného zdroja nie sú ten istý zápas
+                if si in used.setdefault(id(m), set()):   # dva zápasy jedného zdroja nie sú ten istý zápas
                     continue
                 if not ev.live and pre.isdisjoint(_prefixes(m.home, m.away, v2)):
                     continue
-                rel = same_event(m, ev, threshold, time_tol, v2)
-                if rel == "score_mismatch":
-                    # rovnaký zápas, ale iné skóre = jedna stávkovka má staré dáta -> nespájať
-                    target = "skip"
-                    break
-                if rel:
-                    if rel == "swapped":
-                        ev = _copy(ev)
-                        _swap_sides(ev)
+                ovv = _ov_pair(ov, m.id, ev.id) if ov else None
+                if ovv == "different":
+                    # WP2.B2 vrstva 0: „different“ = tvrdý zákaz – nespája sa, hypotéza nesmie vzniknúť
+                    if trace is not None:
+                        trace[(min(m.id, ev.id), max(m.id, ev.id))] = ("veto", "override")
+                    continue
+                if ovv in ("same", "same_swapped") and _hard_veto(m, ev, time_tol) is None:
+                    # vrstva 0: vynútená orientácia; tvrdé veto nesúhlasí -> padá do bodovania,
+                    # dvojica sa rieši ako neistá (override_conflict, plán 8.1)
+                    rel = "swapped" if ovv == "same_swapped" else "same"
+                    if trace is not None:
+                        trace[(min(m.id, ev.id), max(m.id, ev.id))] = ("override", ovv)
                     target = m
+                    _join(target, ev, rel)
                     break
-            if target == "skip":
-                continue
+                if ovv in ("same", "same_swapped"):
+                    # vynútené spojenie kontradvertuje tvrdé veto: neistá dvojica override_conflict
+                    if trace is not None:
+                        trace[(min(m.id, ev.id), max(m.id, ev.id))] = ("veto", "override_conflict")
+                    continue
+                if anchors is not None and (akey := (min(m.id, ev.id), max(m.id, ev.id))) in anchors:
+                    dec = anchors[akey]
+                    if dec["outcome"] != "match":       # sanity konflikt kotvy (anchor_conflict) → neistá dvojica
+                        if trace is not None:
+                            trace[akey] = ("veto", "anchor_conflict")
+                        continue
+                    rel = dec.get("rel")
+                    if rel not in ("same", "swapped"):
+                        # kotva určuje IDENTITU, nie poradie strán: bez orientácie z mien s maržou
+                        # by kurzy mohli byť spojené prehodene (falošný surebet) -> ambiguous_orientation
+                        if trace is not None:
+                            trace[akey] = ("anchor", "unknown")
+                        continue
+                    if ev.live and _score_ok(m, ev, rel) is False:
+                        if trace is not None:
+                            trace[akey] = ("veto", "score_conflict")
+                        continue                       # nález 1: aj kotva musí súhlasiť so stavom LIVE
+                    if trace is not None:
+                        trace[akey] = ("anchor", rel)
+                    target = m
+                    _join(target, ev, rel)
+                    reg(target)
+                    break
+                if _tier3_on():
+                    # §2 (WP2.C): skórované priradenie 1:1 nad odhodenými kandidátmi $
+                    m3, rel3, d3 = _assigned_target(cands, ev, si, used, threshold, time_tol, v2, trace, ov)
+                    if d3 is not None and m3 is None:
+                        continue       # marža rozhodla nejasne: pár ide do hypotéz, nie do skupiny
+                    if m3 is None:
+                        break          # žiadny MATCH kandidát
+                    rel = rel3
+                    if trace is not None:
+                        trace[(min(m3.id, ev.id), max(m3.id, ev.id))] = ("rel3", rel or "unknown")
+                    target = m3
+                    if ev.live and _score_ok(m3, ev, rel or "same") is False:
+                        if trace is not None:
+                            trace[(min(m3.id, ev.id), max(m3.id, ev.id))] = ("veto", "score_conflict")
+                        target = None
+                        continue           # nález 1: iné skóre v zvolenej orientácii (WP1.4)
+                    if not rel or rel == "unknown":
+                        continue       # MATCH s nejasnou orientáciou: provisional (plán 8.2)
+                    _join(target, ev, rel)
+                    reg(target)
+                    break
+                else:
+                    rel, detail = _decide(m, ev, threshold, time_tol, v2)
+                    if trace is not None:
+                        trace[(min(m.id, ev.id), max(m.id, ev.id))] = detail
+                    _shadow_tier3(m, ev, rel, threshold, time_tol, trace)   # WP2.0: rozdiel starej/novej vrstvy
+                if ev.live and _score_ok(m, ev, rel or "same") is False:
+                    # nález 1: skóre v zvolenej orientácii nesúhlasí – nespájať (WP1.4);
+                    # do trace záznam konfliktu, aby pár NEOSTAL bez hypotézy (rel by znamenalo match)
+                    if trace is not None:
+                        trace[(min(m.id, ev.id), max(m.id, ev.id))] = ("veto", "score_conflict")
+                    continue
+                if not rel or rel == "unknown":
+                    continue           # „unknown“ nie je orientácia (WP1.1); provisional rieši resolve (plán 8.2)
+                target = m
+                _join(target, ev, rel)
+                reg(target)
+                break
             if target is None:
-                ev = _copy(ev)
-                merged.append(ev)
-                used[id(ev)] = {si}
-                order[id(ev)] = len(merged)
-                key = (ev.sport, True, 0) if ev.live else (ev.sport, False, _bucket(ev, size))
-                index.setdefault(key, []).append(ev)
-                if not ev.live:
-                    names.setdefault((ev.sport, _normalize(ev.home, v2), _normalize(ev.away, v2)), []).append(ev)
+                reg(_prom(ev, si, pre))
                 continue
-            used[id(target)].add(si)
-            for market, outcomes in ev.markets.items():
-                for outcome, quotes in outcomes.items():
-                    for q in quotes:
-                        target.add_quote(market, outcome, q)
+            used.setdefault(id(target), set()).add(si)
     return merged
+
+
+
+def _live_pref_cands(index: dict, pre: frozenset, ev: Event) -> list:
+    """WP4.1: LIVE bez skutočného začiatku (legacy zdroje) – kandidáti podľa predpôn
+    mien (invertovaný index) + 15-min bloky okolo začiatku; bez spoločnej predpony
+    mená podobné byť nemôžu (rovnaké rozumnenie ako prefixová brána cyklu –
+    skupiny ostanú rovnaké ako pri plnom all-against-all predvýbere)."""
+    out: dict[int, Event] = {}
+    for p in pre:
+        for m in index.get((ev.sport, True, "p", p), []):
+            out[id(m)] = m
+    for d in (-1, 0, 1):
+        for m in index.get((ev.sport, True, _bucket(ev, 900) + d), []):
+            out.setdefault(id(m), m)
+    return [m for m in out.values() if not pre.isdisjoint(_prefixes(m.home, m.away, True))]
+
+
+def _shadow_tier3(a: Event, b: Event, active_rel: str | None, threshold: float,
+                  time_tol: timedelta, trace: dict | None) -> None:
+    """WP2.0 tieň: keď vrstva 3 nerozhoduje aktívne (MATCH_TIER3=0), spočíta jej verdikt
+    pre už porovnaný pár a ROZDIEL proti aktivnej ceste zapíše do trace ("shadow", ...) –
+    resolve() ich prenesie do decisions (žiadny vplyv na párovanie ani hypotézy).
+    trace=None (bežný merge_sources bez trace) alebo MATCH_TIER3_SHADOW=0: nič sa nepočíta
+    (tieň stojí ~1/5 času resolve – v produkcii len na vyžiadanie, report: match_eval shadow)."""
+    from . import config
+    if _tier3_on() or trace is None or not getattr(config, "MATCH_TIER3_SHADOW", False):
+        return
+    d3 = _decide_tier3(a, b, threshold, time_tol, True)
+    t3_rel = d3.get("rel") if d3["outcome"] == "match" else None
+    active_match = bool(active_rel)
+    if (d3["outcome"] == "match") != active_match or (active_match and t3_rel != active_rel):
+        # dôvod páru v trace sa NESMIE prepísať – rozdiel ide pod vlastný kľúč
+        trace[("shadow", min(a.id, b.id), max(a.id, b.id))] = \
+            (d3["outcome"], t3_rel, active_rel)
+
+
+def _assigned_target(cands: list, ev: Event, si: int, used: dict, threshold: float,
+                     time_tol: timedelta, v2: bool, trace: dict | None,
+                     ov: dict | None) -> tuple:
+    """§2 (WP2.C): priradenie na dvojici stávkoviek 1:1 nad ODHODNOTENÝMI kandidátmi:
+    skóre páru (tier 3: min/max dôkaz strán) zoradené ZOSTUPNE, rozhoduje najlepší pár.
+    Marža vzájomného najlepšieho: pri skoro rovnakom skóre dvoch kandidátov žiadny
+    nevyhráva (pár ide do hypotéz) – R10: nesprávna dvojica neprejde ani v jednom
+    poradí zdrojov. Overrides "different" kandidáta rovno vyradí. Vracia (m, rel, d3)."""
+    scored = []
+    for m in cands:
+        if si in used.setdefault(id(m), set()):
+            continue
+        if ov and _ov_pair(ov, m.id, ev.id) == "different":
+            continue
+        d3 = _decide_tier3(m, ev, threshold, time_tol, True)
+        if trace is not None:
+            key = (min(m.id, ev.id), max(m.id, ev.id))
+            if d3.get("veto"):
+                trace[key] = ("veto", d3["veto"])
+            elif d3["outcome"] == "ambiguous":
+                trace[key] = ("amb", "event")
+        if d3["outcome"] != "match":
+            continue
+        lo, hi = d3.get("evidence", {}).get("grades", (0, 0))
+        scored.append((lo * 10 + hi, min(m.id, ev.id), max(m.id, ev.id), m, d3))
+    if not scored:
+        return None, None, None
+    scored.sort(key=lambda t: (-t[0], t[1], t[2]))
+    if len(scored) > 1 and scored[1][0] >= scored[0][0] - 1:
+        # marža: druhý kandidát skoro rovnaký (min-dôkaz zhodný) -> neistota, nie potvrdenie
+        return None, None, scored[0][4]
+    m0, d30 = scored[0][3], scored[0][4]
+    return m0, d30.get("rel"), d30
+
+def _fixture_parts(ev: Event) -> tuple:
+    """(stávkovka, fixture_id, fáza) z ID ('book:fix' – delí na POSLEDNEJ dvojbode)."""
+    book, _, fid = str(ev.id).rpartition(":")
+    return book, fid, "live" if ev.live else "prematch"
+
+
+def _cached_joins(sources, store, v2: bool) -> dict:
+    """Vrstva 2 (WP2.B1): mapá ev.id -> (canonical_event_id, orientácia) pre zápasy
+    s nezmenenou identitou a verziou pravidiel. Rozhodnutie sa znovu použije IBA
+    keď sa skupina ZNOVU SKOMPLETUJE CELÁ: každý člen kanonického ID minulého cyklu
+    je v tomto skene s nezmenenou identitou. Chýbajúci/zmenený člen = celá skupina
+    padá na čerstvý sken (inak by cache rozdieľovala skupiny, ktoré plán zakazuje).
+    Chyba registra = prázdna mapá (fail closed, stateless ako bez registra)."""
+    from .match_store import identity_hash
+    out: dict[str, tuple] = {}
+    try:
+        hits: dict[str, tuple] = {}
+        ev_key: dict[str, tuple] = {}
+        for src in sources:
+            for ev in src:
+                book, fid, phase = _fixture_parts(ev)
+                ev_key[ev.id] = (book, fid, phase)
+                row = store.lookup(book, fid, phase, identity_hash(ev, v2))
+                if row and row.get("status") == "match" \
+                        and row.get("orientation") in ("same", "swapped") \
+                        and row.get("canonical_event_id"):
+                    hits[ev.id] = (row["canonical_event_id"], row["orientation"])
+        if not hits:
+            return {}
+        by_canon = store.links_by_canonical()
+        groups: dict[str, list[str]] = {}
+        for ev_id, (cid, _rel) in hits.items():
+            groups.setdefault(cid, []).append(ev_id)
+        for cid, members in groups.items():
+            expected = by_canon.get(cid)
+            if not expected or len(members) < 2:
+                continue                      # skupina v registri neexistuje / bola len 1
+            if {ev_key[m] for m in members} != set(expected):
+                continue                      # skupina sa zmenila: všetci čerstvo (bez stale joinov)
+            for m in members:
+                out[m] = hits[m]
+        return out
+    except Exception:  # noqa: BLE001 – register nesmie zhodiť párovanie
+        return {}
+
+
+def _store_cycle_writes(sources, resolution: Resolution, store, v2: bool,
+                        prior: dict, anchors: dict | None, trace: dict | None = None) -> None:
+    """Zápis cyklu do registra (WP2.B1/B3): linky write-behind (pamäť hneď, disk na
+    pozadí), dôkazy pre učenie aliasov, naučené aliasy + ich perzistencia. Všetko
+    v try/except – chyba registra nikdy nezastaví párovanie."""
+    from .match_store import identity_hash
+    try:
+        member: dict[str, Event] = {}
+        for g in resolution.confirmed:
+            for mid in g.members or []:
+                member[mid] = g
+        prov: set[str] = set()
+        for pg in resolution.provisional:
+            prov.update(pg.members or [])
+        hashes: dict[str, str] = {}
+        items = []
+        for src in sources:
+            for ev in src:
+                book, fid, phase = _fixture_parts(ev)
+                h = hashes.setdefault(ev.id, identity_hash(ev, v2))
+                g = member.get(ev.id)
+                if g is not None and len(g.members or []) > 1:
+                    status, orientation, canon = "match", (g.orient or {}).get(ev.id) or "unknown", g.canonical_id
+                elif ev.id in prov:
+                    status, orientation, canon = "ambiguous", "unknown", None
+                else:
+                    status, orientation, canon = "unmatched", "unknown", None
+                items.append({"bookmaker": book, "fixture_id": fid, "phase": phase,
+                              "identity_hash": h, "status": status, "orientation": orientation,
+                              "canonical_event_id": canon,
+                              "alias_ids": store.alias_ids(ev.sport, (_normalize(ev.home, True),
+                                                                      _normalize(ev.away, True))),
+                              "evidence": {"cached": bool(prior.get(ev.id))},
+                              "start_ts": ev.start.timestamp()})
+        if items:
+            store.record_decisions(items)
+        touched = _alias_evidence(sources, resolution, store, v2, anchors, trace)
+        if touched:
+            store.learn_alias_from_corrob(touched)
+            store.persist_corrob()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _alias_evidence(sources, resolution: Resolution, store, v2: bool,
+                    anchors: dict | None, trace: dict | None = None) -> set:
+    """Dôkazy na učenie aliasov (WP2.B3): tier 1 kotvy a tier 3 MATCH (trace „rel3“),
+    vždy dvojice z jednej potvrdenej skupiny s JEDNOZNAČNOU orientáciou. Vráti
+    dotknuté kľúče koroborácie (sport, na, nb). AMBIGUOUS nikdy neučí – do tejto
+    funkcie sa nedostane, pretože hypotézy nie sú potvrdené spojenia."""
+    by_id: dict[str, Event] = {}
+    for src in sources:
+        for ev in src:
+            by_id[ev.id] = ev
+    member: dict[str, Event] = {}
+    for g in resolution.confirmed:
+        for mid in g.members or []:
+            member[mid] = g
+    want: set[tuple[str, str, int, str]] = set()
+    # svedectvá z rozsudkov, ktoré merge naozaj použil (trace): tier 0 override operátora
+    # (same/same_swapped), tier 1 kotva so známou orientáciou, tier 3 MATCH (len kandidát)
+    for key, detail in (trace or {}).items():
+        if not (isinstance(key, tuple) and len(key) == 2 and isinstance(detail, tuple)):
+            continue
+        kind, val = detail[0], detail[1] if len(detail) > 1 else None
+        if kind == "override" and val in ("same", "same_swapped"):
+            want.add((key[0], key[1], 0, "swapped" if val == "same_swapped" else "same"))
+        elif kind == "anchor" and val in ("same", "swapped") \
+                and (anchors or {}).get(key, {}).get("outcome") == "match":
+            want.add((key[0], key[1], 1, val))
+        elif kind == "rel3" and val in ("same", "swapped"):
+            want.add((key[0], key[1], 3, val))
+    touched = set()
+    for aid, bid, tier, rel in sorted(want):
+        a, b = by_id.get(aid), by_id.get(bid)
+        if a is None or b is None or member.get(aid) is not member.get(bid):
+            continue
+        touched |= _note_pair_names(a, b, rel, sorted((aid, bid)), store, tier)
+        if tier in (0, 1) and (a.competition_id or a.league) and (b.competition_id or b.league):
+            touched.add(store.note_competition_evidence(a.sport, _comp_key(a), _comp_key(b),
+                                                        "|".join(sorted((aid, bid))), tier))
+    return touched
+
+
+def _note_pair_names(a: Event, b: Event, rel: str | None, pair: list, store, tier: int) -> set:
+    """Zapíše obe zarovnané dvojice mien do koroborácie (len DIFFERENTNÉ po normalizácii –
+    zhodné učiť alias nemá zmysel). Vráti dotknuté kľúče."""
+    out = set()
+    if rel not in ("same", "swapped"):
+        return out
+    pairs = ((a.home, b.home), (a.away, b.away)) if rel == "same" \
+        else ((a.home, b.away), (a.away, b.home))
+    key = "|".join(pair)
+    for x, y in pairs:
+        nx, ny = _normalize(x, True), _normalize(y, True)
+        if nx and ny and nx != ny and not store.alias_e4(a.sport, nx, ny, count=False):
+            store.note_pair_evidence(a.sport, nx, ny, key, tier=tier)
+            na_, nb_ = (nx, ny) if nx <= ny else (ny, nx)
+            out.add((a.sport, na_, nb_))
+    return out
+def resolve(
+    sources: list[list[Event]],
+    threshold: float = 0.8,
+    time_tol: timedelta = timedelta(minutes=15),
+    v2: bool | None = None,
+    overrides: dict | None = None,
+    store=None,
+) -> Resolution:
+    """Párovanie s tromi výsledkami (D1/D2): potvrdené zápasy, neisté hypotézy, rozhodnutia o pároch.
+
+    store (WP2.B1, vrstva 2): MatchStore zapnutý cez MATCH_STORE=1; None = stateless,
+    správanie identické ako doteraz. Cachované rozhodnutia sa použijú len pri nezmenenej
+    identite (hash) a verzii pravidiel, vrstvy 0/1 (override/kotvy) majú prednosť. Nové
+    alebo zmenené zápasy idú cez kandidátsky sken. O konečných rozhodnutiap sa zapisuje
+    write-behind do registra (pamäť hneď, disk na pozadí); aliasy účastníkov sa učia
+    iba z kotiev (tier 1) a MATCH vrstvy 3 (WP2.B3).
+
+    overrides (WP2.B2, vrstva 0): {"a|b": verdikt} s usporiadanými ID ('|'.join(sorted)).
+    'different' = tvrdý zákaz (nič sa nespája, žiadna hypotéza), 'same'/'same_swapped'
+    = vynútené spojenie s danou orientáciou, pokiaľ ho nevyvráti tvrdé veto (inak
+    provizórna hypotéza s dôvodom override_conflict, plán 8.1)."""
+    global _STORE
+    _STORE = store
+    v2 = True if _tier3_on() else _v2(v2)   # tier 3 je kalibrovaný na v2 slovníkoch („united“, zz-štáty, iniciály W.)
+    trace: dict[tuple, tuple] = {}
+    ov = _norm_overrides(overrides)
+    if store is not None:
+        # vrstva 0 má prednosť pred cache (plán 8.1): pair-overrides z registra
+        # sa spoja s argumentom –MatchStore drží aj zrkadlo v stateless režime
+        try:
+            ov = {k: o.get("verdict") for (scope, k), o in store.active_overrides().items()
+                  if scope == "pair" and o.get("verdict")} | ov
+        except Exception:  # noqa: BLE001 – register nesmie zhodiť párovanie
+            pass
+    anchors = _anchor_decisions(sources)      # vrstva 1 (WP2.A): kotvy podľa menovaných ID
+    prior = _cached_joins(sources, store, v2) if store is not None else {}
+    resolution = Resolution(confirmed=merge_sources(sources, threshold, time_tol, v2,
+                                                    trace, ov, anchors, prior))
+    if _tier3_on():
+        resolution.confirmed = _consistency_split(resolution.confirmed, resolution.decisions,
+                                                  threshold, time_tol, True)
+    resolution.provisional, resolution.decisions = _hypotheses(sources, threshold, time_tol, v2,
+                                                               trace, resolution.confirmed, ov, anchors)
+    if store is not None:
+        _store_cycle_writes(sources, resolution, store, v2, prior, anchors, trace)
+    return resolution
+
+
+def _consistency_split(groups: list[Event], decisions: list[dict], threshold: float,
+                      time_tol: timedelta, v2: bool) -> list[Event]:
+    """§2 (WP2.C): konzistentné zhlukovanie – skupina nesmie obsahovať dvojicu, o ktorej
+    tier 3 hovorí DISTINCT. Prechodné spojenie (a~b, b~c, a≁c) sa rozdelí NA SLABŠOM
+    člene: pár s najnižším dôkazom vypadne, zvyšok ostáva; tí, čo vypadli, idú bokom
+    a dvojice sa zapíšu do decisions ako ambiguous (k review, plán 8.5 split-audit).
+    Nikdy nerozdelí skupinu s dvojmi členmi bez DISTINCT dôkazu."""
+    out: list[Event] = []
+    for g in groups:
+        mem = getattr(g, "members", None) or [g.id]
+        if len(mem) < 3:
+            out.append(g)
+            continue
+        # zdrojové zápasy členov: kurzy nesú.bookmaker, id nesú members – pre pár treba
+        # mená: použijeme orient_sig podpis strán člena (nález 2) uložený pri rozhodnutí
+        sigs = getattr(g, "orient_sig", {}) or {}
+        pairs_bad = []
+        ids = list(mem)
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                sa, sb = sigs.get(ids[i]), sigs.get(ids[j])
+                if not sa or not sb:
+                    continue
+                ea = Event(ids[i], g.sport, g.league or "", sa[0], sa[1], g.start, live=g.live)
+                eb = Event(ids[j], g.sport, g.league or "", sb[0], sb[1], g.start, live=g.live)
+                if _decide_tier3(ea, eb, threshold, time_tol, v2)["outcome"] == "distinct":
+                    pairs_bad.append((ids[i], ids[j]))
+        if not pairs_bad:
+            out.append(g)
+            continue
+        # rozdel na slabšom člene: člen s najviac DISTINCT pármi vypadáva; zvyšok skupiny
+        # ostáva potvrdený (rozdielne dvojice v ňom už niesú), vypadnutý ide na review
+        from collections import Counter as _C
+        from dataclasses import replace as _replace
+        counts = _C(x for pair in pairs_bad for x in pair)
+        drop = max(counts, key=lambda k: (counts[k], k))
+        book_drop = drop.split(":", 1)[0]
+        kept = _replace(g)
+        kept.members = [m for m in mem if m != drop]
+        kept.canonical_id = canonical_event_id(kept.members) if len(kept.members) > 1 else None
+        kept.orient = {k: v for k, v in (g.orient or {}).items() if k != drop}
+        kept.orient_sig = {k: v for k, v in (getattr(g, "orient_sig", {}) or {}).items() if k != drop}
+        kept.markets = {mk: {o: [q for q in qs if q.bookmaker != book_drop]
+                             for o, qs in outs.items()}
+                        for mk, outs in g.markets.items()}
+        kept.markets = {mk: outs for mk, outs in kept.markets.items() if outs}
+        if kept.members:
+            out.append(kept)
+        else:
+            kept.markets = g.markets
+            out.append(g)
+        decisions.append({"a": drop, "b": ",".join(m for m in ids if m != drop),
+                          "outcome": "ambiguous", "orientation": "unknown", "tier": 3,
+                          "reasons": ["cluster_split"], "evidence": {"distinct_pairs": len(pairs_bad)}})
+    return out
+
+
+def _anchor_decisions(sources: list[list[Event]]) -> dict | None:
+    """Vrstva 1 (WP2.A, D1): rozhodnutia z kotiev – zápasy rôznych stávkoviek so spoločným
+    menovaným ID (Event.refs). Kotva rozhoduje IDENTITU; orientácia sa počíta zúčastníkmi
+    s maržou (WP1.1). Sanity konflikt = ambiguous (žiadne MATCH), páry vracia anchors.py."""
+    from . import anchors as _anchors
+    flat = [e for src in sources for e in src]
+    if not any(ev.refs for ev in flat):
+        return None                            # žiadne kotvy: nič na rozhodovanie (rýchla cesta)
+    out: dict[tuple, dict] = {}
+    for anc in _anchors.anchor_pairs(flat):
+        key = (min(anc.a.id, anc.b.id), max(anc.a.id, anc.b.id))
+        rel = anc.orientation if anc.orientation in ("same", "swapped") else "unknown"
+        out[key] = {"outcome": anc.outcome, "rel": rel, "reason": anc.reason}
+    return out or None
+
+
+def _norm_overrides(overrides: dict | None) -> dict:
+    """{"join-kľúč páru": verdikt}; kľúč tvorí review.pair_key ('|'.join(sorted(ids))).
+    ID samy môžu obsahovať '|', kľúč sa preto NIKDY nerozparsovaný – porovnáva sa celý."""
+    return {str(k): v for k, v in (overrides or {}).items()
+            if v in ("same", "same_swapped", "different")}
+
+
+def _ov_pair(ov: dict, ida: str, idb: str) -> str | None:
+    """Verdikt páru: kľúč '|'.join(sorted((ida, idb))) presne ako review.pair_key."""
+    return ov.get("|".join(sorted((ida, idb))))
+
+
+def _confirmed_groups(merged: list[Event]) -> set[frozenset]:
+    """Páry id v rámci potvrdených skupín (plán 8.2): tie nie sú hypotézy ani čerstvo
+    sa nevyhodnocujú – skupina nemôže obsahovať neistý pár."""
+    out: set[frozenset] = set()
+    for e in merged:
+        if len(e.members) > 1:
+            for i in range(len(e.members)):
+                for j in range(i + 1, len(e.members)):
+                    out.add(frozenset((e.members[i], e.members[j])))
+    return out
+
+
+def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelta,
+                v2: bool, trace: dict, merged: list[Event], ov: dict | None = None,
+                anchors: dict | None = None) -> tuple:
+    """Nález 6/10: hypotézy z BLOKOVANÝCH kandidátov merge_sources (rovnaký index, žiadne
+    all-pairs), každý neusporiadaný pár jedenkrát, zoradené podľa dôkazov s deterministickým
+    rozuzlením rovnosti, strop k=3 sa počíta OBOJM členom. Výsledok nezávisí od poradia
+    zdrojov. Rozhodnutie (veto/relácia) sa preberá z trace – neprepočítava sa."""
+    v2 = _v2(v2)
+    wide = V2_WIDE_SCAN if v2 else WIDE_SCAN
+    size = max(60, int(time_tol.total_seconds()))
+    index: dict[tuple, list[Event]] = {}
+    names: dict[tuple, list[Event]] = {}
+    pairs: dict[tuple[str, str], tuple[Event, Event]] = {}   # usporiadaný pár id -> (a, b)
+    for si, events in enumerate(sources):
+        for ev in events:
+            pre = _prefixes(ev.home, ev.away, v2)
+            if ev.live:
+                # WP4.1: rovnaké LIVE bloky ako merge_sources (15-min mriežka / predpony legacy) –
+                # pár mimo bloku by merge nikdy nespojil, hypotéza nad ním je len šum a O(n²)
+                if ev.start_real:
+                    cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, True, _bucket(ev, 900) + d), [])]
+                else:
+                    cands = _live_pref_cands(index, pre, ev)
+            else:
+                b = _bucket(ev, size)
+                cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, False, b + d), [])]
+                nh, na = _normalize(ev.home, v2), _normalize(ev.away, v2)
+                cands += [m for m in names.get((ev.sport, nh, na), []) + names.get((ev.sport, na, nh), [])
+                          if m not in cands]
+                if ev.sport in wide:
+                    k = int(LOOSE_TIME[ev.sport].total_seconds() // size) + 1
+                    seen = {id(m) for m in cands}
+                    cands += [m for d in range(-k, k + 1) if abs(d) > 1
+                              for m in index.get((ev.sport, False, b + d), []) if id(m) not in seen]
+                # prefixová brána platí v oboch fázach: bez jedného spoločného začiatku slova
+                # mená podobné byť nemôžu – LIVE all-pairs by bolo kvadratické (nález 6)
+            cands = [m for m in cands if not pre.isdisjoint(_prefixes(m.home, m.away, v2))]
+            for m in cands:
+                if m.id.rsplit(":", 1)[0] == ev.id.rsplit(":", 1)[0]:
+                    continue       # dva zápasy jedného zdroja nie sú jedna hypotéza
+                pairs.setdefault((min(ev.id, m.id), max(ev.id, m.id)), (m if m.id < ev.id else ev,
+                                                                       ev if m.id < ev.id else m))
+            if ev.live:
+                index.setdefault((ev.sport, True, _bucket(ev, 900)), []).append(ev)
+                if not ev.start_real:
+                    for p in pre:
+                        index.setdefault((ev.sport, True, "p", p), []).append(ev)
+            else:
+                index.setdefault((ev.sport, False, _bucket(ev, size)), []).append(ev)
+                names.setdefault((ev.sport, _normalize(ev.home, v2), _normalize(ev.away, v2)), []).append(ev)
+    provisional: list[ProvisionalGroup] = []
+    decisions: list[dict] = []
+    confirmed = _confirmed_groups(merged)
+    scored = []
+    for (ida, idb), (a, b) in sorted(pairs.items()):
+        if frozenset((ida, idb)) in confirmed:
+            continue       # potvrdený pár v skupine nie je hypotéza (plán 8.2, nález 6: bez prepočtu)
+        ovv = _ov_pair(ov, ida, idb) if ov else None
+        if ovv == "different":
+            continue       # vrstva 0: zákaz revízora – žiadna hypotéza
+        detail = trace.get((ida, idb))
+        if detail is not None and detail[0] == "override":
+            continue       # vrstva 0 „same“: už potvrdené override-spojenie – nie hypotéza
+        if detail is not None and detail == ("veto", "anchor_conflict"):
+            reason = "override_conflict" if ovv in ("same", "same_swapped") else "anchor_conflict"
+            scored.append((_pair_evidence(a, b, reason, v2), ida, idb, a, b, reason))
+            continue          # kotva so sanity konfliktom: neistá dvojica, hypotéza na revíziu (WP2.A)
+        reason = _reason_from_detail(detail, a, b, threshold, time_tol, v2)
+        if reason is None and ovv in ("same", "same_swapped") and detail is not None:
+            # vrstva 0 žiada verdikt „same“, ale tvrdé veto nesúhlasí (plán 8.1):
+            # nespája sa a nesmie zmiznúť – hypotéza override_conflict na revíziu
+            reason = "override_conflict"
+        if reason is None:
+            continue
+        if ovv in ("same", "same_swapped") and reason != "ambiguous_event":
+            reason = "override_conflict"   # plán 8.1: veto nesúhlasí s verdiktom -> neistá, viditeľná
+        scored.append((_pair_evidence(a, b, reason, v2), ida, idb, a, b, reason))
+    scored.sort(key=lambda t: (-t[0], t[1], t[2]))
+    cap: dict[str, int] = {}
+    for evscore, ida, idb, a, b, reason in scored:
+        if cap.get(ida, 0) >= MAX_HYPOTHESES or cap.get(idb, 0) >= MAX_HYPOTHESES:
+            decisions.append({"a": ida, "b": idb, "outcome": "ambiguous", "orientation": "unknown",
+                              "tier": "score", "reasons": [reason], "evidence": {"excess": True}})
+            continue
+        pg = _provisional_pair(a, b, reason, reason != "ambiguous_event")
+        if pg is None:
+            # dvojica JE neistá, len nemá trhy na výpočet (napr. len trhy so stranami pri
+            # ambiguous_orientation): skupina nevznikne, ale dôvod nesmie padnúť ticho (D2)
+            decisions.append({"a": ida, "b": idb, "outcome": "ambiguous", "orientation": "unknown",
+                              "tier": "score", "reasons": [reason], "evidence": {"no_markets": True}})
+            cap[ida] = cap.get(ida, 0) + 1
+            cap[idb] = cap.get(idb, 0) + 1
+            continue
+        provisional.append(pg)
+        cap[ida] = cap.get(ida, 0) + 1
+        cap[idb] = cap.get(idb, 0) + 1
+    for k, detail in trace.items():          # WP2.0: rozdiely tieňa vrstvy 3 idú do decisions
+        if not (isinstance(k, tuple) and len(k) == 3 and k[0] == "shadow"):
+            continue                          # bežné dvojice (ida, idb) tu nepatria
+        t3_out, t3_rel, active = detail
+        decisions.append({"a": k[1], "b": k[2], "outcome": f"shadow_tier3_{t3_out}",
+                          "orientation": t3_rel or "unknown", "tier": 3,
+                          "reasons": ["shadow_diff"], "evidence": {"active": active or None}})
+    return provisional, decisions
+
+
+def _reason_from_detail(detail: tuple | None, a: Event, b: Event, threshold: float,
+                        time_tol: timedelta, v2: bool) -> str | None:
+    """Dôvod hypotézy z rozsudku páru: z trace (merge už rozhodol) alebo čerstvý pre pár,
+    ktorý merge nevidel (zlomil sa skôr na prvom spojení). Zjednotene: potvrdený pár
+    (same/swapped) nie je hypotéza; 'unknown' = ambiguous_orientation; veto gender = event;
+    LIVE konflikt skóre pri plauzibilných menách = ambiguous_event (WP1.4, nález 1)."""
+    if detail is None:
+        return _ambiguity_reason(a, b, threshold, time_tol, v2)
+    if detail[0] == "shadow":
+        # WP2.0 tieň vrstvy 3: 5-tica v trace NIE JE rozsudok páru – prenesie sa do
+        # decisions, tu sa hypotézou nestane (pár už má svoj skutočný detail inde/nikde)
+        return None
+    kind, val = detail
+    if kind == "amb":
+        return "ambiguous_event"           # tier 3: dôkazy v pásme – identita neistá (WP2.C, plán 6.C)
+    if kind == "veto":
+        if val == "score_conflict":
+            # nález 1: identita sedela (rel aj mená), rozdielny je len LIVE stav – obe strany
+            # ostanú a pár ide do hypotézy ambiguous_event (WP1.4), nie do zabudnutia
+            return "ambiguous_event" if _plausible(a, b, threshold, _squad(a)[0], v2) else None
+        if val == "gender_ambiguous":
+            # ženy bez značky: hypotéza len keď by mená inak sedeli (nie zdieľaný token „1905“);
+            # v2 normalizácia vie vynechať „Women/ž.“ na jednej strane
+            return "ambiguous_event" if _names_relation(a, b, threshold, time_tol, True) else None
+        return "ambiguous_event" if val == "anchor_conflict" else None
+    if val == "unknown":
+        if a.live:
+            same_ok = _score_ok(a, b, "same") is False and _normalize(a.home, v2) == _normalize(b.home, v2) \
+                and _normalize(a.away, v2) == _normalize(b.away, v2)
+            swapped_ok = _score_ok(a, b, "swapped") is False and _normalize(a.home, v2) == _normalize(b.away, v2) \
+                and _normalize(a.away, v2) == _normalize(b.home, v2)
+            if (same_ok or swapped_ok) and _plausible(a, b, threshold, _squad(a)[0], v2):
+                return "ambiguous_event"   # WP1.4/nález 1: mená jednoznačné, rozdiel je len v stave zápasu
+        return "ambiguous_orientation"
+    if val is None:
+        if a.live and _score_ok(a, b, "same") is False and _plausible(a, b, threshold, _squad(a)[0], v2):
+            return "ambiguous_event"   # WP1.4: identita možná, len stávkovky nesúhlasia so stavom
+        return None
+    return None                          # same/swapped = potvrdené spojenie, žiadna hypotéza
+
+
+def _pair_evidence(a: Event, b: Event, reason: str, v2: bool) -> float:
+    """Silá dôkazu hypotézy (nález 10): lepšie páry (podobnejšie mená) majú prednosť."""
+    kind = _squad(a)[0]
+    return max(_pair_score(a.home, b.home, kind, v2, True), _pair_score(a.home, b.away, kind, v2, True)) \
+        + max(_pair_score(a.away, b.away, kind, v2, True), _pair_score(a.away, b.home, kind, v2, True))
+
+
+def _ambiguity_reason(a: Event, b: Event, threshold: float, time_tol: timedelta, v2: bool) -> str | None:
+    """Čerstvý dôvod neistoty páru, ktorý merge nevidel (nález 6: zlomil sa skôr).
+    VŽDY staré pravidlá, aj pod tier 3: čerstné rozhodnutie mimo skenu musí byť
+    NEZÁVISLÉ od poradia zdrojov – marža 1:1 priradenia vrstvy 3 závisí od
+    poradia kandidátov, čo by rozbilo nález 10 (F10). WP2.B1: pár cachovaných
+    zápasov nemá trace detail; dôvod sa tu počíta totožne v cache aj bezcache behu."""
+    rel, detail = _decide(a, b, threshold, time_tol, v2)
+    if detail[0] == "veto":
+        return "ambiguous_event" if detail[1] == "gender_ambiguous" \
+            and _names_relation(a, b, threshold, time_tol, True) else None
+    val = detail[1]
+    if val == "unknown":
+        return "ambiguous_orientation"
+    if val is None:
+        if a.live and _score_ok(a, b, "same") is False and _plausible(a, b, threshold, _squad(a)[0], v2):
+            return "ambiguous_event"   # WP1.4: identita možná, ale stávkovky nesúhlasia so stavom
+        return None
+    return None                          # same/swapped = potvrdené spojenie, žiadna hypotéza
+
+
+def _provisional_pair(a: Event, b: Event, reason: str, orientation_free: bool) -> ProvisionalGroup | None:
+    """Kópia zlúčenia dvoch zápasov; pri orientation_free len trhy bez strán (WP1.1) –
+    filtrej sa OBE strany, inak by trhy so stranami prešli cez kópiu prvého zápasu."""
+    ev = _copy(a)
+    ev.members = sorted({a.id, b.id})
+    ev.canonical_id = None
+    if orientation_free:
+        ev.markets = {m: outs for m, outs in ev.markets.items() if side_free(m)}
+    for market, outcomes in b.markets.items():
+        if orientation_free and not side_free(market):
+            continue
+        for outcome, quotes in outcomes.items():
+            for q in quotes:
+                ev.add_quote(market, outcome, q)
+    if not ev.markets:
+        return None
+    return ProvisionalGroup(event=ev, reasons=[reason], members=sorted([a.id, b.id]), orientation_free=orientation_free)

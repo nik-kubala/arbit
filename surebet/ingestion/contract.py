@@ -23,6 +23,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from ..identity import SquadClass, UNKNOWN
+
 SCHEMA_FAMILY, SCHEMA_MAJOR = "surebet-odds", 1
 SCHEMA = f"{SCHEMA_FAMILY}/{SCHEMA_MAJOR}"
 
@@ -146,6 +148,9 @@ class Fixture:
     score: str | None = None
     clock: str | None = None
     extra: Mapping[str, Any] = field(default_factory=dict, compare=False)
+    refs: Mapping[str, str] = field(default_factory=dict, compare=False)   # ID tretej strany: menný priestor -> ID ("sportradar" -> "123")
+    # trieda účastníka ( gender/age/reserve ) podľa mena a súťaže (identity.SquadClass); None = adaptér nevie
+    squad: "SquadClass | None" = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,10 +186,21 @@ class Batch:
     coverage: Coverage | None = None
     schema: str = SCHEMA
 
+def _squad_out(s) -> dict | None:
+    """SquadClass -> JSON (tri dimenzie, každá hodnota alebo unknown)."""
+    if s is None:
+        return None
+    return {"gender": s.gender, "age": s.age, "reserve": s.reserve}
+
+
+def _squad_in(d) -> "SquadClass | None":
+    """JSON -> SquadClass; chýbajúci/neplatný objekt = None (fail closed, nikdy hádanka)."""
+    if not isinstance(d, Mapping):
+        return None
+    return SquadClass(*(str(d.get(k) or UNKNOWN) for k in ("gender", "age", "reserve")))
 
 def _finite(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-
 
 def valid_price(v) -> bool:
     return _finite(v) and v > 1
@@ -217,7 +233,10 @@ def market_problems(m: Market) -> list[str]:
         bad = m.semantics.problems()
         if bad:
             return out + bad
-        roles = [s.role for s in m.selections]
+        # K6/WP3.4: výber BEZ roly v trhu so významom nie je porušenie kontraktu – adaptér ho
+        # nemapoval; most ho preskočí a spočíta (Report.role_less). Prísne zostáva všetko ostatné:
+        # duplicitné aj neznáme roly trh vyradia celý.
+        roles = [r for r in (s.role for s in m.selections) if r is not None]
         if len(set(roles)) != len(roles) or not set(roles) <= set(m.semantics.roles()):
             out.append(f"výsledky {roles} nezodpovedajú {m.semantics.roles()}")
     if m.confirmed_at is not None and (not _finite(m.confirmed_at) or m.confirmed_at <= 0):
@@ -303,7 +322,8 @@ def _fixture_out(f: Fixture) -> dict:
             "competition_id": f.competition_id, "home": f.home, "away": f.away, "start": f.start, "live": f.live,
             "status": f.status, "complete": f.complete, "declared_markets": f.declared_markets,
             "confirmed_at": f.confirmed_at, "max_age": f.max_age, "observed_at": f.observed_at,
-            "source_ts": f.source_ts, "url": f.url, "score": f.score, "clock": f.clock, "extra": dict(f.extra),
+            "source_ts": f.source_ts, "url": f.url, "score": f.score, "clock": f.clock,
+            "refs": dict(f.refs), "squad": _squad_out(f.squad), "extra": dict(f.extra),
             "markets": [_market_out(m) for m in f.markets]}
 
 
@@ -356,7 +376,15 @@ def from_json(d: Mapping) -> Batch:
         markets = f.get("markets", []) if isinstance(f, Mapping) else None
         if not isinstance(markets, list):
             raise ContractError("Fixture: chýba markets")
-        out.append(_pick(Fixture, f, markets=tuple(_market_in(m) for m in markets)))
+        raw_refs = f.get("refs") if isinstance(f, Mapping) else None
+        if raw_refs is not None and not isinstance(raw_refs, Mapping):
+            raise ContractError("Fixture: refs musí byť objekt")
+        raw_squad = f.get("squad") if isinstance(f, Mapping) else None
+        if raw_squad is not None and not isinstance(raw_squad, Mapping):
+            raise ContractError("Fixture: squad musí byť objekt")
+        out.append(_pick(Fixture, f, markets=tuple(_market_in(m) for m in markets),
+                        refs={str(k): str(v) for k, v in (raw_refs or {}).items()},
+                        squad=_squad_in(raw_squad)))
     cov, health = d.get("coverage"), d.get("health")
     if not isinstance(health, Mapping) or (cov is not None and not isinstance(cov, Mapping)):
         raise ContractError("Batch: chýba health alebo neplatné coverage")

@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 
 from ..models import Event, Quote
-from .live import SCORE_SPORTS, TipsportLive
+from .live import SCORE_SPORTS, TipsportLive, parse_live_book
 from .bet365_pulsescore import link as b365_link, slip as b365_slip
 from .matcher_names import norm_name
 
@@ -129,7 +129,7 @@ class BookLiveWS:
                     from .. import config
                     raw = exchange_prices(json.loads(json.dumps(raw)), config.EXCHANGE_COMMISSION,
                                           config.EXCHANGE_MIN_LIQUIDITY)
-                ev = TipsportLive._parse(raw, sport, self.label, f"{self.book}ws")
+                ev = parse_live_book(raw, sport, self.label, f"{self.book}ws")
                 if ev:
                     out.append(ev)
         return out

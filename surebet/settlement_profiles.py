@@ -1,0 +1,230 @@
+"""Profily vyhodnotenia stávok (WP3.3, D5 fáza 2) + deterministická tabuľka kompatibility.
+
+Profil = jeden riadok: (rodina stávkovky, šport, rodina trhu) + hodnoty rizikových faktorov
+(taxonómia settlement.RISKS) + dôkazy. Rodina trhu = settlement.market_family, teda rovnaká
+vec ako v rozsahoch fázy 1/3 („h2h_regtime“ aj „set1_h2h“ patria do rodiny „h2h“).
+
+Pravidlá dát (iba fakty doložené v repozitári; žiaden web):
+- hodnota faktora sa zapíše LEN z doloženého textu v repozitári (INTEGRATION.md / COVERAGE.md /
+  docs/, s revíziou/dátumom), inak None = neznáme – riziko ostáva otvorené;
+- rodina, v ktorej stávkovka emituje VIAC období s rôznym doloženým vyhodnotením toho istého
+  faktora (hokej:  h2h = vrátane predĺženia, h2h_regtime = riadny čas), dostáva None – profil
+  je zrno rodiny a jednoznačná hodnota neexistuje (fáza 3 to vyžaduje vyriešiť, kým sa vynúti).
+
+Odvodenie kompatibility (deterministické – tie isté dáta dávajú ten istý výsledok):
+- menej ako 2 rodiny, alebo pre scope neexistuje žiadny profil -> UNVERIFIED (štandard fázy 1);
+- dva rôzne doložené hodnoty toho istého faktora medzi zúčastnenými stávkovkami -> INCOMPATIBLE;
+- hociktorý relevantný faktor neznámy (None) -> UNVERIFIED;
+- zhoda na všetkých relevantných faktoroch + schválenie recenzenta (APPROVALS) -> VERIFIED;
+  bez schválenia UNVERIFIED (dnes nič nie je schválené).
+
+APPROVALS schvaľuje kompatibilitu páru (fáza 2); SIGNOFFS je prevádzkové schválenie vlastníka
+na vynútenie rozsahu (fáza 3, WP3.5). Obe dnes prázdne.
+"""
+from __future__ import annotations
+
+import itertools
+import logging
+from dataclasses import dataclass
+
+log = logging.getLogger("surebet.settlement")
+
+VERIFIED, UNVERIFIED, INCOMPATIBLE = "verified", "unverified", "incompatible"
+
+# Kanonický trh každej rodiny: na ňom sa počítajú otvorené riziká pre odvodenie tabuľky
+# (settlement.risk_lines). Musí zodpovedať rodine cez settlement.market_family.
+CANONICAL_MARKETS: dict[str, str] = {
+    "h2h": "h2h", "dc": "dc", "dnb": "dnb_home", "btts": "btts",
+    "totals": "totals_2.5", "ah": "ah_1.5", "cross": "cross_home", "crossot": "crossot_home",
+}
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Jeden riadok dôkazovej bázy: stávkovka × šport × rodina trhu + dôkazy."""
+    book: str          # rodina stávkovky (BOOK_FAMILY), tak ako ju vidí engine
+    sport: str
+    family: str
+    factors: tuple[tuple[str, str | None], ...]   # kód rizika -> doložená hodnota alebo None
+    evidence: tuple[str, ...] = ()                # cesta:riadky/dôkaz + revízia (dátum)
+    note: str = ""
+
+    def val(self, factor: str) -> str | None:
+        return dict(self.factors).get(factor)
+
+
+def _p(book: str, sport: str, family: str, evidence: tuple[str, ...],
+       note: str = "", **factors: str | None) -> Profile:
+    return Profile(book, sport, family, tuple(sorted(factors.items())), evidence, note)
+
+
+# --- Dôkazy: cesta v repozitári : riadky, + revízia (dátum) dokumentu --------------------------------
+# Tipos, herný plán https://hp.etipos.sk/kurzove-stavky (prevzaté z INTEGRATION.md, offline repozitár)
+_TIPOS_EVID = ("surebet/bookmakers/tipos/INTEGRATION.md:127,137 (herný plán čl. 11 „dva výsledky – víťaz“, "
+               "čl. 14 písm. b); rev. 2026-11-18")
+_TIPOS_SKREC = ("surebet/bookmakers/tipos/INTEGRATION.md:182 (tenis: skreč/diskvalifikácia = stávka kurzom 1,00, "
+                "herný plán čl. 14); rev. 2026-11-18")
+_TIPOS_HOCKEY_OT = ("surebet/bookmakers/tipos/INTEGRATION.md:137 (hokej typy 100–102 „vrátane predlženia a nájazdov“, "
+                    "z nájazdov len rozhodujúci gól – čl. 14 písm. g); rev. 2026-11-18")
+_TIPOS_DNB = ("surebet/bookmakers/tipos/INTEGRATION.md:129 (futbal typ 21 „Stávka bez remízy“, draw_no_bet/2/match/"
+              "regulation, riadny čas; legacy kód – herný plán nedefinuje); rev. 2026-11-18")
+# Fortuna (HAR, adaptér)
+_FORT_HOCKEY_RT = "surebet/bookmakers/fortuna/INTEGRATION.md:112 (0w-00 „riadny čas, 1/0/2“; HAR); rev. 2026-11-18"
+_FORT_HOCKEY_OT = ("surebet/bookmakers/fortuna/INTEGRATION.md:113 (0w-0d „Víťaz zápasu do rozhodnutia – vrátane "
+                   "predlženia a nájazdov“; HAR); rev. 2026-11-18")
+_FORT_WINNER_NA = ("surebet/bookmakers/fortuna/INTEGRATION.md:133-137 (0x/0j/0i „Víťaz zápasu“ → winner/2/match/na; "
+                   "overené 3. 11. 2026 na webe, nie v HAR); rev. 2026-11-18")
+_FORT_DNB = ("surebet/bookmakers/fortuna/INTEGRATION.md:121 (00-03 „Výsledok zápasu bez remízy“ → draw_no_bet/2/"
+             "match/regulation; prenesené z produkcie, vyhodnotenie neoverené); rev. 2026-11-18")
+# Tipsport
+_TIPS_WIN2 = ("surebet/bookmakers/tipsport/COVERAGE.md:67 (WINNER_3W_2W_2W_2U → winner/2/match/na pri tenise, "
+              "stolnom tenise, ešportoch); rev. 2026-11-17")
+_TIPS_HOCKEY = ("surebet/bookmakers/tipsport/COVERAGE.md:67 + docs/tipsport-known-issues.md:137-138 (3-way s remízou = "
+                "riadny čas; dvojcestný hokej sa nemapuje – zahŕňa predlženie?); rev. 2026-11-18")
+# Bet365 – jediné doložené pravidlo je futbal typ 40; hokej bez spojenia s pravidlami
+_B365_SOCCER = ("surebet/bookmakers/bet365/COVERAGE.md:442 (natívny typ 40 = 1/X/2 celý riadny čas; "
+                "https://help.bet365.com/s/en/sportsrules/soccer/result-event-half-time); rev. 2026-11-18")
+_B365_UNKNOWN = "surebet/bookmakers/bet365/COVERAGE.md:444 (žiadne iné doložené pravidlá); rev. 2026-11-18"
+
+
+# Možné hodnoty faktorov: regulation / overtime / void / at_odds (1,00) / walkover – konzervatívne
+PROFILES: tuple[Profile, ...] = (
+    # --- Tenis: víťaz zápasu (2-way) – rodina h2h -----------------------------------------------
+    _p("Tipos", "tennis", "h2h", (_TIPOS_EVID, _TIPOS_SKREC),
+       retirement="at_odds", player_not_starting=None, min_duration=None),
+    _p("Tipsport", "tennis", "h2h", (_TIPS_WIN2,),
+       note="význam trhu doložený, pravidlá vyhodnotenie pri skreči/odstúpení nedoložené",
+       retirement=None, player_not_starting=None, min_duration=None),
+    _p("Fortuna", "tennis", "h2h", (_FORT_WINNER_NA,),
+       note="význam trhu doložený, vyhodnotenie pri skreči/odstúpení nedoložené",
+       retirement=None, player_not_starting=None, min_duration=None),
+    _p("Bet365", "tennis", "h2h", (_B365_UNKNOWN,),
+       retirement=None, player_not_starting=None, min_duration=None),
+    # --- Stolný tenis: víťaz zápasu ---------------------------------------------------------------
+    _p("Tipos", "tabletennis", "h2h", (_TIPOS_EVID, _TIPOS_SKREC),
+       retirement="at_odds", player_not_starting=None, min_duration=None),
+    _p("Tipsport", "tabletennis", "h2h", (_TIPS_WIN2,),
+       retirement=None, player_not_starting=None, min_duration=None),
+    # --- Esporty: 2-way víťaz ---------------------------------------------------------------------
+    _p("Tipsport", "esports", "h2h", (_TIPS_WIN2,), regulation_vs_overtime=None),
+    # --- Hokej: rodina h2h = dve obdobia s rôznym doloženým vyhodnotením -> None -----------------
+    _p("Tipos", "icehockey", "h2h", (_TIPOS_HOCKEY_OT, _TIPOS_EVID),
+       note="h2h je „vrátane predlženia a nájazdov“, h2h_regtime riadný čas – rodina nemá jednotnú hodnotu",
+       regulation_vs_overtime=None),
+    _p("Fortuna", "icehockey", "h2h", (_FORT_HOCKEY_RT, _FORT_HOCKEY_OT),
+       note="h2h je „vrátane predlženia a nájazdov“, h2h_regtime riadný čas – rodina nemá jednotnú hodnotu",
+       regulation_vs_overtime=None),
+    _p("Bet365", "icehockey", "h2h", (_B365_UNKNOWN,), regulation_vs_overtime=None),
+    _p("Tipsport", "icehockey", "h2h", (_TIPS_HOCKEY,), regulation_vs_overtime=None),
+    # --- Basketbal: Tipos emituje riadny čas (19) aj „vrátane predlženia“ (13) -> None ------------
+    _p("Tipos", "basketball", "h2h", ("surebet/bookmakers/tipos/INTEGRATION.md:127,138 (typ 19 = riadny čas; "
+                                      "typ 13 „Víťaz (vrátane predlženia)“); rev. 2026-11-18",),
+       regulation_vs_overtime=None),
+    # --- Hádzaná: 3-way riadny čas, predlženie nedoložené ----------------------------------------
+    _p("Tipos", "handball", "h2h", ("surebet/bookmakers/tipos/INTEGRATION.md:127 (typ 19 = 1/X/2 riadny čas, herný plán čl. 11); rev. 2026-11-18",),
+       regulation_vs_overtime=None),
+    # --- Hokej crossot: noha h2h je vrátane predlženia, porovnáva sa s dc riadneho času -----------
+    _p("Tipos", "icehockey", "crossot", (_TIPOS_HOCKEY_OT,), regulation_vs_overtime="overtime", postponement=None),
+    _p("Fortuna", "icehockey", "crossot", (_FORT_HOCKEY_OT,), regulation_vs_overtime="overtime", postponement=None),
+    # --- Futbal bez remízy (riadny čas) ----------------------------------------------------------
+    _p("Tipos", "soccer", "dnb", (_TIPOS_DNB,), regulation_vs_overtime="regulation", postponement=None),
+    _p("Fortuna", "soccer", "dnb", (_FORT_DNB,), regulation_vs_overtime="regulation", postponement=None),
+    # --- Futbal: dvjitá šanca (riadny čas) --------------------------------------------------------
+    _p("Tipos", "soccer", "dc", ("surebet/bookmakers/tipos/INTEGRATION.md:127 (typ 20 „Dvojtip“ → "
+                                "double_chance/3/match/regulation, čl. 11); rev. 2026-11-18",),
+       regulation_vs_overtime="regulation", postponement=None),
+    _p("Fortuna", "soccer", "dc", ("surebet/bookmakers/fortuna/INTEGRATION.md:114 (0w-01 „dvojtip – riadny čas“; HAR) + 123 (00-01); rev. 2026-11-18",),
+       regulation_vs_overtime="regulation", postponement=None),
+    _p("Bet365", "soccer", "dc", (_B365_SOCCER,), regulation_vs_overtime=None, postponement=None),
+    # --- Futbal: totals (riadny čas) -------------------------------------------------------------
+    _p("Tipos", "soccer", "totals", ("surebet/bookmakers/tipos/INTEGRATION.md:131 (typ 25 „Celkový počet gólov“, "
+                                    "góly len v riadnom čase – čl. 14); rev. 2026-11-18",),
+       regulation_vs_overtime="regulation", postponement=None),
+    _p("Fortuna", "soccer", "totals", ("surebet/bookmakers/fortuna/INTEGRATION.md:122 (00-0u Počet gólov, "
+                                      "totals/2/match/regulation; prenesené z produkcie, vyhodnotenie neoverené); rev. 2026-11-18",),
+       regulation_vs_overtime=None, postponement=None),
+    _p("Bet365", "soccer", "totals", (_B365_SOCCER,), regulation_vs_overtime=None, postponement=None),
+    # --- Futbal: handicap (riadny čas) -----------------------------------------------------------
+    _p("Tipos", "soccer", "ah", ("surebet/bookmakers/tipos/INTEGRATION.md:130 (typ 24 „Handicap“, čl. 11 písm. c/d); rev. 2026-11-18",),
+       regulation_vs_overtime="regulation", postponement=None),
+    _p("Bet365", "soccer", "ah", (_B365_SOCCER,), regulation_vs_overtime=None, postponement=None),
+    # --- Futbal: oba tímy dajú gól (90 min) ------------------------------------------------------
+    _p("Tipos", "soccer", "btts", ("surebet/bookmakers/tipos/INTEGRATION.md:133 (typ 36 „Obaja dajú gól“, čl. 11 písm. h); rev. 2026-11-18",),
+       postponement=None),
+    _p("Fortuna", "soccer", "btts", ("surebet/bookmakers/fortuna/INTEGRATION.md:125 (00-1c) + 123 (každý z tímov dá gól, totals/2/match/regulation); rev. 2026-11-18",),
+       postponement=None),
+    # --- Futbal: 1X2 viďh2h (90 min) — tretí profil pre páry so soccer dc/totals/ah/btts ---------
+    _p("Tipos", "soccer", "h2h", ("surebet/bookmakers/tipos/INTEGRATION.md:127 (typ 19 „Zápas“ = 1/X/2 riadny čas, "
+                                  "herný plán čl. 11 + čl. 14 písm. a); rev. 2026-11-18",),
+       postponement=None, regulation_vs_overtime="regulation"),
+    _p("Fortuna", "soccer", "h2h", (_FORT_HOCKEY_RT,),  # 0w-00 – futbal i hokej „riadny čas 1/0/2“
+       postponement=None, regulation_vs_overtime="regulation"),
+    _p("Bet365", "soccer", "h2h", (_B365_SOCCER,), postponement=None, regulation_vs_overtime="regulation"),
+    _p("Tipsport", "soccer", "h2h", ("surebet/bookmakers/tipsport/COVERAGE.md:68 (futbal 1X2 prevzatý z legacy providera – NEOVERENÉ voči pravidlám Tipsportu); rev. 2026-11-17",),
+       postponement=None, regulation_vs_overtime=None),
+)
+
+# Schválenia kompatibility (fáza 2): (šport, rodina, utriedená n.-tica rodín) -> {approved_by, approved_at}.
+# VERIFIED vyžaduje zhodu dôkazov AJ záznam tu. Dnes prázdne – nič nie je schválené.
+APPROVALS: dict[tuple[str, str, tuple[str, ...]], dict] = {}
+
+# Prevádzkové potvrdenie vynútenia rozsahu (fáza 3 / WP3.5): (šport, rodina) -> {by, at}.
+# Rozsah v SETTLEMENT_ENFORCED bez záznamu tu sa odmietne s varovaním do logu. Dnes prázdne.
+SIGNOFFS: dict[tuple[str, str], dict] = {}
+
+
+def pair_status(sport: str, family: str, fams: tuple[str, ...], factors: tuple[str, ...]) -> str:
+    """Odvodená kompatibilita zúčastnených rodín stávkoviek na jednej rodine trhu."""
+    if len(fams) < 2 or not factors:
+        return UNVERIFIED
+    profs = [p for p in PROFILES if p.sport == sport and p.family == family and p.book in fams]
+    if len(profs) < 2:
+        return UNVERIFIED
+    for f in factors:                      # rozpor dvoch doložených hodnôt = dokumentovaná nezlučiteľnosť
+        if len({p.val(f) for p in profs} - {None}) > 1:
+            return INCOMPATIBLE
+    if any(p.val(f) is None for p in profs for f in factors):   # neznámy relevantný faktor
+        return UNVERIFIED
+    rec = APPROVALS.get((sport, family, fams), {})
+    return VERIFIED if rec.get("approved_by") and rec.get("approved_at") else UNVERIFIED
+
+
+def compatibility_table() -> dict[tuple[str, str, tuple[str, ...]], str]:
+    """Deterministická tabuľka pre všetky páry rodín v rámci každého (šport, rodina) profilov.
+
+    Otvorené faktory určuje settlement.risk_lines na kanonickom trhu rodiny (CANONICAL_MARKETS).
+    Importuje sa až tu (lazy): settlement pri inicializácii číta compatibility_table().
+    Páry bez profilu (rngstné rodiny) sú UNVERIFIED a v tabuľke nie sú – fáza 1 ich necháva tak.
+    """
+    from .settlement import market_family, risk_lines
+
+    out: dict[tuple[str, str, tuple[str, ...]], str] = {}
+    for sport, family in sorted({(p.sport, p.family) for p in PROFILES}):
+        market = CANONICAL_MARKETS[family]
+        assert market_family(market) == family, (family, market)
+        factors = tuple(risk_lines(market, sport))
+        books = sorted({p.book for p in PROFILES if p.sport == sport and p.family == family})
+        for a, b in itertools.combinations(books, 2):
+            out[(sport, family, (a, b))] = pair_status(sport, family, (a, b), factors)
+    return out
+
+
+# Varovanie o rozsahu raz za proces (python -m vykoná settlement.py dvakrát: __main__ + import)
+_warned: set[tuple[str, str]] = set()
+
+
+def warn_scope(scope: tuple[str, str], msg: str, *args) -> None:
+    if scope in _warned:
+        return
+    _warned.add(scope)
+    logging.getLogger("surebet.settlement").warning("SETTLEMENT_ENFORCED: " + msg, *args)
+
+
+def signoff_ok(scope: tuple[str, str]) -> bool:
+    """True, keď SIGNOFFS nesie pre rozsah záznam s approved_by aj approved_at (kto/kedy)."""
+    rec = SIGNOFFS.get(scope)
+    if not (isinstance(rec, dict) and rec.get("approved_by") and rec.get("approved_at")):
+        log.warning("SETTLEMENT_ENFORCED: rozsah %s:%s bez záznamu schválenia "
+                    "(approved_by/approved_at v SIGNOFFS) – nie je vynútený", *scope)
+        return False
+    return True

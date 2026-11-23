@@ -9,29 +9,33 @@ Tým pádom je výplata rovnaká nech skončí zápas akokoľvek.
 from __future__ import annotations
 
 import math
+from collections import Counter
+from dataclasses import dataclass, field
 from functools import lru_cache
 
+from . import consistency, settlement
+from . import providers
 from .ingestion import registry
-from .models import Event, Leg, Quote, Surebet
+from .markets import parse, side_free
+from .models import CONFIRMED, PROVISIONAL, Event, Leg, ProvisionalGroup, Quote, Surebet
 
 # Ktoré výsledky musí trh mať, aby pokrýval všetky možnosti
 TWO_WAY_TOTALS = ("over", "under")
 
 
 def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[str, ...] | None:
-    for pre in ("1h_", "rt_", "sets_", "home_", "away_", "set1_", "pts_"):   # 1. polčas / riadny čas / sety: rovnaké výsledky ako základný trh
-        if market.startswith(pre):
-            market = market[len(pre):]
-    if market == "h2h_regtime":   # 1X2 v riadnom čase (hokej, basketbal…)
-        return ("home", "draw", "away")
-    if market == "h2h":
-        # Ak niekto ponúka remízu, je to 3-cestný trh (1X2) a remíza je povinná
+    mk = parse(market)               # jediný kodek kľúča (WP3.2); predpony nemenia výsledky trhu
+    if mk.family == "h2h":
+        # 1X2 v riadnom čase aj celý zápas; ak niekto ponúka remízu, je to 3-cestný trh a remíza je povinná.
+        # h2h_regtime je pri hokeji vždy 1X2 – remíza je povinná aj bez dát (K5: way je v kľúči)
+        if mk.period == "regtime":
+            return ("home", "draw", "away")
         return ("home", "draw", "away") if "draw" in outcomes else ("home", "away")
-    if market.startswith("totals_"):
+    if mk.family == "totals":
         return TWO_WAY_TOTALS
-    if market.startswith("ah_"):
+    if mk.family == "ah":
         return ("home", "away")
-    if market == "btts":          # oba tímy dajú gól: áno / nie
+    if mk.family == "btts":          # oba tímy dajú gól: áno / nie
         return ("yes", "no")
     return None  # neznámy trh -> preskočiť
 
@@ -77,16 +81,14 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
             stakes = best
             break
     stakes = [round(s, 2) for s in stakes]
-    if stakes != [round(x, 2) for x in exact]:
-        # 10. 11. 2026: zisk v % pre ZAOKRÚHLENÉ vklady, nie teoretický pre presné centy. Cordova – Dillon: 5,19 % v správe,
-        # ale 68 / 32 € dávali len +4,26 € (4,26 %); Bidan – Nara 3,66 % -> reálne 2,73 % prešlo cez filter 3 %.
+    if stakes != exact:
+        # 10. 11. 2026: zisk v % pre ZAOKRUHLENE vklady, nie teoreticky presne. Cordova - Dillon: 5,19 % v sprave,
+        # ale 68/32 dávalo len +4,26 (4,26 %); Bidan - Nara 3,66 % -> realne 2,73 % presla cez filter 3 %.
+        # Aj same centy (442,26 miesto 442,2564) posuvaju vyplatu -> hlaseny zisk = najhorsí pripad (plan 11.9).
         profit_pct = sure(stakes) / sum(stakes) * 100
     return profit_pct, stakes
 
 
-# Krížové 2-cestné kombinácie: výsledok z 1X2 + opačná dvojitá šanca pokryjú všetky možnosti
-#   domáci (1)  + X2  |  hostia (2) + 1X  |  remíza (X) + 12
-CROSS_DC = (("home", "X2", "1 vs X2"), ("away", "1X", "2 vs 1X"), ("draw", "12", "X vs 12"))
 # Hokej: víťaz vrátane predĺženia (h2h, Bet365 Money Line) + opačná dvojitá šanca v riadnom čase (Tipsport).
 # Pokryje každý výsledok: domáci v 60 min -> h2h; remíza po 60 min -> X2 (a možno aj h2h); hostia -> X2.
 CROSS_OT = (("home", "X2"), ("away", "1X"))
@@ -96,9 +98,10 @@ CROSS_OT = (("home", "X2"), ("away", "1X"))
 DNB_CROSS = (("home", "X2"), ("away", "1X"))
 
 
-# Rôzne zdroje tej istej stávkovky (Tipsport .cz cez PulseScore = .sk priamo) nesmú tvoriť surebet medzi sebou.
-# Adaptéry v surebet/bookmakers svoju rodinu deklarujú samy (INFO.family).
-BOOK_FAMILY = {"TipsportCZ": "Tipsport", "TipsportSK": "Tipsport", **registry.families()}
+# Rodiny stávkoviek na jednom mieste (WP3.4/K9): adaptéry (INFO.family) + legacy deklarácie
+# (providers.LEGACY_FAMILIES), bez duplicitných literálov inde. TipsportSK deklaruje adaptér
+# aj legacy rovnakú rodinu; pri spore vyhráva adaptér (registry), preto je v mapie druhý.
+BOOK_FAMILY = {**providers.LEGACY_FAMILIES, **registry.families()}
 
 
 def book_family(bookmaker: str) -> str:
@@ -116,8 +119,9 @@ def _fresh(quotes: list[Quote], max_age_sec: float | None, now: float,
         quotes = [q for q in quotes if not book_ok(q.bookmaker, exclude)]
     if not max_age_sec:
         return quotes
-    return [q for q in quotes if q.updated is None or (isinstance(q.updated, (int, float))
-            and math.isfinite(q.updated) and now - q.updated <= max_age_sec)]
+    # WP1.6 (K2): vekový limit znamená POZNANÝ vek – kurz bez updated aj expires je nepoužiteľný
+    return [q for q in quotes if isinstance(q.updated, (int, float)) and math.isfinite(q.updated)
+            and now - q.updated <= max_age_sec]
 
 
 def book_ok(bookmaker: str, books: list[str] | None) -> bool:
@@ -133,9 +137,10 @@ def _book_ok(bookmaker: str, books: tuple) -> bool:
 
 def leg_market(market: str, outcome: str) -> str:
     """Kombinované trhy (víťaz vs. dvojitá šanca) majú nohy v dvoch rôznych trhoch."""
-    if market.startswith(("cross_", "crossot_")):
+    mk = parse(market)            # kombinované trhy nesú celý kľúč v family (cross_home, dnb_home)
+    if mk.family.startswith(("cross_", "crossot_")):
         return "h2h" if outcome in ("home", "away", "draw") else "dc"
-    if market.startswith("dnb_"):
+    if mk.family.startswith("dnb_"):
         return "dnb" if outcome in ("home", "away") else "dc"
     return market
 
@@ -288,11 +293,38 @@ def find_surebets(
     found.sort(key=lambda s: s.profit_pct, reverse=True)
     return found
 
+def find_split(events: list[Event], total_stake: float, main_min: float, near_min: float,
+               max_profit: float = float("inf"), max_age_sec: float | None = None,
+               round_to: float = 0, books: list[str] | None = None) -> tuple[list[Surebet], list[Surebet]]:
+    """Jeden priechod hľadania (WP4.3, plán 10.3 bod 5): spodný prah near_min, triedenie až
+    v pamäti. Vráti (main, near):
+    - main = zisk od main_min, vklady zaokrúhlené (round_to) – identické so starým samostatným
+      behom find_surebets(min_profit=main_min, round_to=round_to): zaokrúhlenie zisk len uberá,
+      takže rýchly filter (_quick_profit) aj presný test calc_stakes rozhodnú presne ako v ňom;
+    - near = celý výsledok starého behu find_surebets(min_profit=near_min, round_to=0) –
+      voliteľ (scan) si ho zafiltruje na zisk < main_min sám, lebo _tipsport_near konzumuje
+      aj "takmer surebety" NAD main (tie v starom behu boli tiež). max_profit sa testuje na
+      presnom (nezaokrúhlenom) zisku ako v ňom – dnešní volitelia dávajú inf."""
+    raw = find_surebets(events, total_stake, min(main_min, near_min), max_profit, max_age_sec, 0, books)
+    near = [sb for sb in raw if sb.profit_pct >= near_min]
+    main = []
+    for sb in raw:
+        if sb.profit_pct < main_min:
+            continue
+        profit, stakes = calc_stakes([l.price for l in sb.legs], total_stake, round_to)
+        if not (main_min <= profit <= max_profit):
+            continue          # zaokrúhlenie uberá zisk pod minimum – ako kedysi hlavný beh nenašiel
+        legs = [Leg(l.outcome, l.bookmaker, l.price, s, l.link, l.updated, l.slip, l.where)
+                for l, s in zip(sb.legs, stakes)]
+        main.append(Surebet(sb.event, sb.market, round(profit, 2), round(sum(stakes), 2), legs))
+    main.sort(key=lambda s: s.profit_pct, reverse=True)
+    return main, near
+
 
 def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | None = None,
                 round_to: float = 0, books: list[str] | None = None) -> Surebet | None:
-    """Záložná kombinácia na ten istý trh: najlepší surebet, ktorý aspoň v jednej nohe použije
-    inú stávkovku (keď hlavný tip nevyjde – kurz sa zmenil, stávku neprijali, nemáš tam účet)."""
+    """Zalozna kombinacia na ten isty trh: najlepsi surebet, ktory aspon v jednej nohe pouzije
+    inu stavkovku (ked hlavny tip nevyjde - kurz sa zmenil, stavku neprijali, nemas tam uchet)."""
     ev = sb.event
     mks = {leg_market(sb.market, l.outcome) for l in sb.legs}
     best = None
@@ -310,3 +342,130 @@ def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | No
                 best = alt
     return best
 
+
+# --- Triedy prilezitosti (WP1.0, D2; plan 8.3) -----------------------------------------------
+
+@dataclass
+class Opportunities:
+    """confirmed + provisional tipy a pocitadla INVALID: INVALID nie je objekt,
+    iba dovod -> pocet (diagnostika, plan 8.3)."""
+    confirmed: list[Surebet]
+    provisional: list[Surebet]
+    invalid: Counter = field(default_factory=Counter)
+
+
+def _dated(q: Quote) -> bool:
+    """WP1.6 (K2): kurz ma POZNANY vek (finite updated); bez neho nie je pri vekovom limite pouzitelny."""
+    return isinstance(q.updated, (int, float)) and math.isfinite(q.updated)
+
+
+def _undated(events, max_age_sec, books, exclude) -> int:
+    """Kolko kurzov, ktore by prezily cenzus knih/exclude a este platia, nema znamy vek
+    (finite updated) -> invalid `stale` (WP1.6). Taky kurz uz podla _fresh nepouzije
+    zaden pas hladania, takze invalid prilezitost vyrasta len tu."""
+    import time
+    now = time.time()
+    n = 0
+    for ev in events:
+        for outs in ev.markets.values():
+            for quotes in outs.values():
+                for q in quotes:
+                    if exclude and book_ok(q.bookmaker, exclude):
+                        continue
+                    if books and not book_ok(q.bookmaker, books):
+                        continue
+                    if valid_price(q.price) and (q.expires is None or now <= q.expires) and not _dated(q):
+                        n += 1
+    return n
+
+
+def _finish(sb: Surebet, invalid: Counter, provisional: list[Surebet],
+            base_reasons: list[str] = ()) -> bool:
+    """Predvolena politika jedneho tipu: settlement/risks/shadow doplni a podla vynutenych
+    policiek rozhodne triedu. False = INVALID (tip sa zahodi, povie sa detail v invalid pocitadle)."""
+    ev = sb.event
+    fams = tuple(sorted({book_family(l.bookmaker) for l in sb.legs}))
+    status, risks = settlement.settlement_status(sb.market, ev.sport, fams)
+    sb.settlement, sb.risks = status, risks
+    reasons = list(base_reasons)
+    if consistency.exceeds(getattr(sb, "sb_shadow", None)):
+        reasons.append("price_inconsistent")
+    if (ev.sport, settlement.market_family(sb.market)) in settlement.ENFORCED_SCOPES:
+        if status == settlement.INCOMPATIBLE:
+            invalid["settlement_incompatible"] += 1
+            return False
+        if status == settlement.UNVERIFIED and "settlement_unverified" not in reasons:
+            reasons.append("settlement_unverified")
+    sb.reasons = reasons
+    if reasons:
+        sb.klass = PROVISIONAL
+        provisional.append(sb)
+        return False
+    sb.klass = CONFIRMED
+    return True
+
+
+def classify_opportunities(
+    confirmed_events: list[Event],
+    provisional_groups: list | None = None,
+    total_stake: float = 100.0,
+    min_profit: float = 1.0,
+    max_profit: float = float("inf"),
+    max_age_sec: float | None = None,
+    round_to: float = 0,
+    books: list[str] | None = None,
+    exclude: list[str] | None = None,
+    confirmed_raw: list[Surebet] | None = None,   # WP4.3: hotový výsledok find_surebets (find_split)
+) -> Opportunities:
+    """Tri triedy prilezitosti (D2, plan 8.3).
+
+    - potvrdene skupiny klasicke cestou (find_surebets); kazdy tip dostane settlement/risks
+      a tienovu kontrolu cien (sb_shadow), ktora sama o sebe nic nezmeni (WP1.5a);
+    - kazda ProvisionalGroup ako hypoteticky zapas nad kopiou zlucenia: trieda PROVISIONAL,
+      dovody skupiny, ukazovatel na nu (sb.prov_group); orientacne volne skupiny hodnotia
+      len trhy bez stran (markets.side_free);
+    - demotovany kandidat (price_inconsistent, settlement_unverified) ide do provisional so
+      svojim dovodom a nikdy neostava v potvrdenych;
+    - INVALID sa nikdy nevracia ako objekt, len pocita: stale (WP1.6), settlement_incompatible,
+      orientation (trh so stranami v orientačnevoľnej skupine).
+    """
+    invalid: Counter = Counter()
+    if max_age_sec:
+        invalid["stale"] = _undated(confirmed_events, max_age_sec, books, exclude)
+    if confirmed_raw is None:               # WP4.3: hotový výsledok find_split ide bez prepočtu
+        confirmed_raw = find_surebets(confirmed_events, total_stake, min_profit, max_profit,
+                                      max_age_sec, round_to, books, exclude)
+    shadow = {ev.id: consistency.shadow(ev, book_family) for ev in confirmed_events}
+
+    confirmed: list[Surebet] = []
+    provisional: list[Surebet] = []
+    for sb in confirmed_raw:
+        sb.sb_shadow = shadow.get(sb.event.id)
+        if _finish(sb, invalid, provisional):
+            confirmed.append(sb)
+
+    for group in provisional_groups or []:
+        src = group.event
+        ev = src
+        if group.orientation_free:
+            # kopia bez trhov so stranami: prehodené strany niesu iste (h2h by zaviedlo
+            # flipped_books vyradovanie) -> zostavaju len trhy bez stran (plan 8.3)
+            ev = Event(src.id, src.sport, src.league, src.home, src.away, src.start, live=src.live,
+                       score=src.score, clock=src.clock, members=src.members)
+            for market, outs in src.markets.items():
+                if not side_free(market):
+                    continue
+                for o, qs in outs.items():
+                    for q in qs:
+                        ev.add_quote(market, o, q)
+        gsh = None if group.orientation_free else consistency.shadow(ev, book_family)
+        for sb in find_surebets([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
+                                books, exclude):
+            sb.klass = PROVISIONAL
+            sb.prov_group = group
+            sb.prov_members = list(group.members)
+            sb.sb_shadow = gsh
+            _finish(sb, invalid, provisional, list(group.reasons))
+    confirmed.sort(key=lambda s: s.profit_pct, reverse=True)
+    provisional.sort(key=lambda s: s.profit_pct, reverse=True)
+    return Opportunities(confirmed=confirmed, provisional=provisional, invalid=invalid)

@@ -32,7 +32,8 @@ EVENT_MISSING_SEC = 300                        # celý zápas chýba v dátach (
 
 
 def _ev_key(ev) -> str:
-    return f"{ev.sport}|{ev.home}|{ev.away}"
+    """Identita zápasu pre sledovanie: kanonické ID z párovania (ak ho dá), inak mená (WP1.7)."""
+    return ev.canonical_id or f"{ev.sport}|{ev.home}|{ev.away}"
 
 
 class TipTracker:
@@ -42,6 +43,9 @@ class TipTracker:
         self._lock = threading.Lock()
 
     def add(self, sb, live: bool, sent_at: float | None = None) -> None:
+        from .models import CONFIRMED
+        if getattr(sb, "klass", CONFIRMED) != CONFIRMED:
+            return                      # neisté tipy (D2) sa medzi odoslanými nesledujú
         now = sent_at or time.time()
         ev = sb.event
         rec = {
@@ -51,7 +55,8 @@ class TipTracker:
             "legs": [{"mk": _leg_market(sb.market, l.outcome), "o": l.outcome, "book": l.bookmaker,
                       "price": l.price, "age": round(now - l.updated) if l.updated else None,
                       "ts": l.updated} for l in sb.legs],
-            "_ek": _ev_key(ev), "_start_ts": ev.start.timestamp(), "_seen": now, "_miss": 0,
+            "_ek": _ev_key(ev), "_members": list(getattr(ev, "members", None) or []),
+            "_start_ts": ev.start.timestamp(), "_seen": now, "_miss": 0,
             "pmax": sb.profit_pct, "pmin": sb.profit_pct, "checks": {}, "changes": [],
         }
         with self._lock:
@@ -59,18 +64,32 @@ class TipTracker:
                 self.active[rec["id"]] = rec
 
     def tracked(self, live: bool) -> set[str]:
-        """Zápasy (šport|domáci|hostia) s práve sledovaným tipom."""
+        """Identity sledovaných zápasov (kanonické ID / mená) AJ ID členov ich skupín (#13) –
+        verifikátor (is_tracked) tak pozná tip aj po tom, čo sa skupine zmení canonical_id."""
         with self._lock:
-            return {r["_ek"] for r in self.active.values() if r["live"] == live}
+            out = {r["_ek"] for r in self.active.values() if r["live"] == live}
+            out.update(str(m) for r in self.active.values() if r["live"] == live
+                       for m in r.get("_members") or [])
+            return out
 
     def update(self, events: list, live: bool) -> None:
         now = time.time()
         index = {_ev_key(e): e for e in events}
+        by_member: dict[str, list] = {}
+        for e in events:                        # identita cez ID členov: tretí zdroj do skupiny nič nepokazí (13. 11.)
+            for m in getattr(e, "members", None) or []:
+                by_member.setdefault(str(m), []).append(e)
         with self._lock:
             recs = [r for r in self.active.values() if r["live"] == live]
         for r in recs:
             age = now - r["sent_at"]
             ev = index.get(r["_ek"])
+            if ev is None and r["_members"]:          # kľúč sa zmenil (nový zdroj v skupine) – člen ostal rovnaký
+                cand = [e for m in r["_members"] for e in by_member.get(m, [])
+                         if e.sport == r["sport"] and abs(e.start.timestamp() - r["_start_ts"]) < 3600]
+                if len(cand) == 1 or (cand and all(c.start == cand[0].start and c.home == cand[0].home
+                                                 and c.away == cand[0].away for c in cand[1:])):
+                    ev = cand[0]
             if not live and now >= r["_start_ts"]:
                 self._finish(r, now, "zápas začal (stále platil)", alive=True)
                 continue

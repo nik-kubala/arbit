@@ -243,7 +243,9 @@ def prematch(sport_id: str, path: tuple[Mapping[str, Any], ...], event: Mapping[
         competition_id=str(league[-1]["Id"]) if league and league[-1].get("Id") else None,
         home=home, away=away, start=date / 1000 if isinstance(date, int) else None, live=False,
         complete=True, declared_markets=event.get("DetailCount"), observed_at=observed_at,
-        url=URL.format(event.get("Id")), extra=extra)
+        # StatisticsExternalId = Sportradar match id (evidencia: events_*.json.gz, 119/155 zápasov)
+        url=URL.format(event.get("Id")), extra=extra,
+        refs={"sportradar": str(event.get("StatisticsExternalId"))} if event.get("StatisticsExternalId") else {})
 
 
 # Polia LIVE zápasu, z ktorých fixture vzniká; StateTime/Stats/MatchTracker sa menia stále a nepoužívajú sa.
@@ -272,4 +274,7 @@ def live(sport_id: str, event: Mapping[str, Any], *, confirmed_at: float, max_ag
         competition=str(event.get("CategoryPath") or ""), home=home, away=away, start=_start(event.get("Date")),
         live=True, status=_status(event.get("State")), complete=False, declared_markets=event.get("DetailsCount"),
         observed_at=observed_at, url=URL.format(event.get("ID")), score=score,
-        clock=str(event.get("StateName") or "") or None, extra=extra)
+        # ExternalID v LIVE = Sportradar; rovnosť s prematch statistics_id potvrdzuje 25 zhôd
+        # so Synottip (docs/matching-baseline.md §1, plánove [M] šedé páry)
+        clock=str(event.get("StateName") or "") or None, extra=extra,
+        refs={"sportradar": str(event.get("ExternalID"))} if event.get("ExternalID") else {})

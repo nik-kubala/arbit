@@ -5,6 +5,7 @@
   python -m surebet.ingestion serve                      zber adaptérov z BOOKMAKERS v tomto procese + export /odds/v1
   python -m surebet.ingestion explain <kľúč> <zápas>     prečo trhy zápasu (ne)idú do arbitráže; číta bežiaci export
   python -m surebet.ingestion evidence <kľúč> [--json]   pokrytie zaznamenaných dát stávkovky (tabuľky do COVERAGE.md)
+  python -m surebet.ingestion eval <príkaz match_eval>    vyhodnotenie párovania: identities/silver/curated/blind/report
 
 `status` končí kódom 1, ak niektorý zdroj hlási problém (nepoužiteľný zdroj, medzera, neúplné pokrytie).
 """
@@ -164,6 +165,10 @@ def _publish(a, config) -> int:
     finally:
         pub.stop()                      # bye: dashboard hneď označí prúdy ako nedostupné
     return 0
+def _eval(args: list[str]) -> int:
+    """`python -m surebet.ingestion eval ...` = `python -m surebet.match_eval ...` (WP0.2)."""
+    from .. import match_eval
+    return match_eval.main(args)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -194,7 +199,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="deklarovaná rodina (dashboard ju len zobrazí, arbitráž sa riadi jeho konfiguráciou)")
     p.add_argument("--ca-file", default=config.PUBLISH_CA_FILE)
     p.add_argument("--interval", type=float, default=config.PUBLISH_INTERVAL)
+    p = sub.add_parser("eval", help="vyhodnotenie párovania (match_eval): identities/silver/curated/blind/report")
+    p.add_argument("args", nargs=argparse.REMAINDER,
+                   help="argumenty python -m surebet.match_eval, napr. `identities -o i.jsonl`")
     a = ap.parse_args(argv)
+    if a.cmd == "eval":
+        return _eval(a.args)
     if a.cmd == "list":
         return _list()
     if a.cmd == "status":

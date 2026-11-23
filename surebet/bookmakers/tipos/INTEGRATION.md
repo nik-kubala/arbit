@@ -110,6 +110,10 @@ kde `ReturnValue` je base64 protobuf (PRE-MATCH) alebo JSON (LIVE). Schéma prot
   `competition` = cesta krajina / liga (LIVE `CategoryPath`), `competition_id` = ID ligy, `url` =
   `https://tipkurz.etipos.sk/zapas/{id}`, `declared_markets` = `DetailCount`/`DetailsCount`. LIVE stav
   `State 3` → `suspended`, `4` → `closed`; skóre `MainResult` sa posiela iba pre futbal (`SCORE_SPORTS`).
+- Kotva párovania (WP2.A): PRE-MATCH `refs = {"sportradar": StatisticsExternalId}` (dôkaz:
+  `tests.py::recorded()`, 120/156 prematch zápasov), LIVE `refs = {"sportradar": ExternalID}`
+  (dôkaz: 190/190 LIVE zápasov). Rovnaký menný priestor potvrdzuje 25 zhôd
+  so Synottip `external_id` (docs/matching-baseline.md §1, [M]).
 - Trh: `id` = `Detail.ID` (jedinečné naprieč ponukou; kópie v skupine „NOVÉ“ sa zlúčia), `type_id` =
   `Game.ID.split("d")[0]` (napr. `19d429529976` → `19`), `name` = názov hry; stav = najhorší z hry, detailu a
   `Suspended` (`OfferItemState` 0/2 otvorený, 1/3 pozastavený, 4 uzavretý – enum zo skriptu stránky).

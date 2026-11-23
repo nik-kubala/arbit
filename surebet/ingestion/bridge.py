@@ -9,6 +9,7 @@ a význam, až potom dostupnosť a čerstvosť:
   trh    unclassified (bez Semantics) · engine_unsupported (význam scanner neporovnáva) ·
          duplicate_key (dva trhy s rovnakým významom = chyba klasifikácie, vyradia sa oba) ·
          market_<stav> · stale · clock_ahead · no_offered_selection
+  výber   role_less (ponúkaný, ale bez roly – K6/WP3.4, počítadlo v Report)
 
 Každý exportovaný kurz nesie `expires` (potvrdenie + max. vek podľa zdroja) a `trace` (zdroj|trh|výsledok
 u stávkovky); arbitráž expirovaný kurz nepoužije ani keď event ostane v cache providera.
@@ -43,6 +44,7 @@ class Report:
     unmapped_sports: Counter = field(default_factory=Counter)
     unclassified: Counter = field(default_factory=Counter)      # "type_id | názov" -> počet
     unsupported: Counter = field(default_factory=Counter)       # dôvod zo semantics.engine_market -> počet
+    role_less: Counter = field(default_factory=Counter)          # K6: výber ponúkaný, ale bez roly vo významu trhu
 
     def as_dict(self, top: int = 40) -> dict:
         return {"bookmaker": self.bookmaker, "live": self.live, "at": self.at, "sources": self.sources,
@@ -52,6 +54,7 @@ class Report:
                 "market_rejections": dict(self.market_rejections),
                 "unmapped_sports": dict(self.unmapped_sports.most_common(top)),
                 "unclassified": dict(self.unclassified.most_common(top)),
+                "role_less": dict(self.role_less.most_common(top)),
                 "unsupported": dict(self.unsupported.most_common(top))}
 
 
@@ -156,7 +159,9 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     rep.unclassified.update(st.unclassified)
     rep.unsupported.update(st.unsupported)
     ev = Event(id=f"{bookmaker}:{fx.id}", sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
-               start=datetime.fromtimestamp(fx.start, tz=timezone.utc), live=fx.live, score=fx.score, clock=fx.clock)
+               start=datetime.fromtimestamp(fx.start, tz=timezone.utc), live=fx.live, score=fx.score, clock=fx.clock,
+               competition_id=fx.competition_id, refs=dict(fx.refs), squad=fx.squad,
+               start_real=fx.start is not None)   # adaptéry držia reálny začiatok (contract.py); legacy live si ho vymýšľa
     for m, key in st.supported:
         why = _availability(fx, m, now)
         if why:
@@ -168,10 +173,14 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         if dl is not None:
             expires = min(expires, dl)
         for s in m.selections:
-            if s.offered and s.role:        # výber bez roly (mimo významu trhu) sa nedá bezpečne porovnať
-                ev.add_quote(key, s.role, Quote(bookmaker, s.price, link=fx.url, updated=at, ref=fx.id,
-                                                expires=expires, trace=f"{src}|{m.id}|{s.id}"))
-                rep.quotes += 1
+            if not s.offered:
+                continue
+            if not s.role:                  # K6 (WP3.4): ponúkaný výber bez roly = nezistený význam; spočíta sa, nezmizne
+                rep.role_less[f"{fx.sport}|{m.type_id or '-'} | {s.id}"] += 1
+                continue
+            ev.add_quote(key, s.role, Quote(bookmaker, s.price, link=fx.url, updated=at, ref=fx.id,
+                                            expires=expires, trace=f"{src}|{m.id}|{s.id}"))
+            rep.quotes += 1
         rep.markets_exported += 1
     if not ev.markets:
         rep.fixture_rejections["no_engine_markets"] += 1
