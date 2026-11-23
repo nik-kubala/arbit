@@ -585,7 +585,8 @@ def _league_countries(league: str) -> frozenset:
         plain = _normalize(word, False)
         if plain and _is_country(plain):
             out.add(plain)
-    return frozenset(out)
+    # poradie slov ujednotené: „Sev.Macedónsko“ -> „macedonia north“, „Macedónsko“ -> „north macedonia“
+    return frozenset(" ".join(sorted(c.split())) for c in out)
 
 
 def _norm_person(name: str) -> str:
@@ -600,7 +601,8 @@ def _initials_conflict(x: str, y: str) -> bool:
         return False
     ix = {t for t in tx[:-1] if len(t) <= 2}
     iy = {t for t in ty[:-1] if len(t) <= 2}
-    return bool(ix and iy and ix.isdisjoint(iy))
+    # „Tu L.“ vs „Tu, Li“: krátke krstné meno („li“) nie je iná iniciála, ak jedna je predponou druhej
+    return bool(ix and iy) and not any(p.startswith(q) or q.startswith(p) for p in ix for q in iy)
 
 
 def _age_rank(c) -> str:
@@ -767,8 +769,10 @@ def _evidence(x: str, y: str, v2: bool, sp: str = "") -> int:
     ta, tb = tuple(na.split()), tuple(nb.split())
     # nález 11: trieda tímu smie vyhodnotiť IBA tím – u osoby je „B.“/„M.“ iniciála mena
     # („Haddad Maia B.“ = „Beatriz Haddad Maia“), nie rezerva. Osobou je pár len vtedy,
-    # keď vyzerajú obe mená (inak by „Slavia B“ vs „Slavia“ stratilo B-veto cez token „b“).
-    kind = "person" if _identity._looks_person(x) and _identity._looks_person(y) else "team"
+    # keď vyzerajú obe mená (inak by „Slavia B“ vs „Slavia“ stratilo B-veto cez token „b“);
+    # v tenise a spol. stačí jedno („Beatriz Haddad Maia“ celé meno bez iniciály, F11).
+    lx, ly = _identity._looks_person(x), _identity._looks_person(y)
+    kind = "person" if (lx and ly) or ((lx or ly) and sp in ("tennis", "tabletennis", "badminton")) else "team"
     if kind == "team":
         ca = _identity.squad_class_from_text(na).fill(_identity.squad_class_from_text(x))
         cb = _identity.squad_class_from_text(nb).fill(_identity.squad_class_from_text(y))
@@ -833,14 +837,24 @@ def _corrob(a: Event, b: Event, time_tol: timedelta) -> tuple[int, list[str]]:
     if a.live and _score_ok(a, b, "same") is True or \
             a.live and (_score_ok(a, b, "same") is True or _score_ok(a, b, "swapped") is True):
         strong.append("live_score")
-    ca, cb = (a.competition_id or a.league or ""), (b.competition_id or b.league or "")
+    # ID súťaže je menný priestor JEDNEJ stávkovky („xx437“ vs „ufo:tour:…“) – medzi knihami sa
+    # porovnáva názov; prepojenie ID robia až overené kotvy (competition_link z registra)
+    ca, cb = (a.league or a.competition_id or ""), (b.league or b.competition_id or "")
     if ca and cb:
         na, nb = _normalize(ca, True), _normalize(cb, True)
         ta = {t for t in na.split() if not t.startswith("zz")}
         tb_ = {t for t in nb.split() if not t.startswith("zz")}
         if na == nb or (ta and ta <= tb_) or (tb_ and tb_ <= ta):
             strong.append("competition")
+    if "competition" not in strong and _STORE is not None \
+            and _STORE.competition_linked(a.sport, _comp_key(a), _comp_key(b)):
+        strong.append("competition_link")
     return len(strong), strong
+
+
+def _comp_key(ev: Event) -> str:
+    """Kľúč súťaže pre prepojenie: „kniha/ID súťaže“ (bez ID názov, napr. Tipos LIVE)."""
+    return f"{str(ev.id).split(':', 1)[0]}/{ev.competition_id or ev.league or ''}".replace("|", " ")
 
 
 def _pair_grades(a: Event, b: Event, v2: bool) -> tuple:
@@ -1100,7 +1114,17 @@ def merge_sources(
                         if trace is not None:
                             trace[akey] = ("veto", "anchor_conflict")
                         continue
-                    rel = dec.get("rel") or "same"
+                    rel = dec.get("rel")
+                    if rel not in ("same", "swapped"):
+                        # kotva určuje IDENTITU, nie poradie strán: bez orientácie z mien s maržou
+                        # by kurzy mohli byť spojené prehodene (falošný surebet) -> ambiguous_orientation
+                        if trace is not None:
+                            trace[akey] = ("anchor", "unknown")
+                        continue
+                    if ev.live and _score_ok(m, ev, rel) is False:
+                        if trace is not None:
+                            trace[akey] = ("veto", "score_conflict")
+                        continue                       # nález 1: aj kotva musí súhlasiť so stavom LIVE
                     if trace is not None:
                         trace[akey] = ("anchor", rel)
                     target = m
@@ -1326,20 +1350,28 @@ def _alias_evidence(sources, resolution: Resolution, store, v2: bool,
         for mid in g.members or []:
             member[mid] = g
     want: set[tuple[str, str, int, str]] = set()
-    for (aid, bid), dec in (anchors or {}).items():
-        if dec.get("outcome") == "match" and dec.get("rel") in ("same", "swapped"):
-            want.add((aid, bid, 1, dec["rel"]))
+    # svedectvá z rozsudkov, ktoré merge naozaj použil (trace): tier 0 override operátora
+    # (same/same_swapped), tier 1 kotva so známou orientáciou, tier 3 MATCH (len kandidát)
     for key, detail in (trace or {}).items():
-        # tier 3 MATCH: trace záznam páru (a, b) -> ("rel3", rel); rel = zarovnanie mien páru
-        if isinstance(key, tuple) and len(key) == 2 and detail[:1] == ("rel3",) \
-                and detail[1] in ("same", "swapped"):
-            want.add((key[0], key[1], 3, detail[1]))
+        if not (isinstance(key, tuple) and len(key) == 2 and isinstance(detail, tuple)):
+            continue
+        kind, val = detail[0], detail[1] if len(detail) > 1 else None
+        if kind == "override" and val in ("same", "same_swapped"):
+            want.add((key[0], key[1], 0, "swapped" if val == "same_swapped" else "same"))
+        elif kind == "anchor" and val in ("same", "swapped") \
+                and (anchors or {}).get(key, {}).get("outcome") == "match":
+            want.add((key[0], key[1], 1, val))
+        elif kind == "rel3" and val in ("same", "swapped"):
+            want.add((key[0], key[1], 3, val))
     touched = set()
     for aid, bid, tier, rel in sorted(want):
         a, b = by_id.get(aid), by_id.get(bid)
         if a is None or b is None or member.get(aid) is not member.get(bid):
             continue
         touched |= _note_pair_names(a, b, rel, sorted((aid, bid)), store, tier)
+        if tier in (0, 1) and (a.competition_id or a.league) and (b.competition_id or b.league):
+            touched.add(store.note_competition_evidence(a.sport, _comp_key(a), _comp_key(b),
+                                                        "|".join(sorted((aid, bid))), tier))
     return touched
 
 
@@ -1354,7 +1386,7 @@ def _note_pair_names(a: Event, b: Event, rel: str | None, pair: list, store, tie
     key = "|".join(pair)
     for x, y in pairs:
         nx, ny = _normalize(x, True), _normalize(y, True)
-        if nx and ny and nx != ny:
+        if nx and ny and nx != ny and not store.alias_e4(a.sport, nx, ny, count=False):
             store.note_pair_evidence(a.sport, nx, ny, key, tier=tier)
             na_, nb_ = (nx, ny) if nx <= ny else (ny, nx)
             out.add((a.sport, na_, nb_))
@@ -1475,7 +1507,7 @@ def _anchor_decisions(sources: list[list[Event]]) -> dict | None:
     out: dict[tuple, dict] = {}
     for anc in _anchors.anchor_pairs(flat):
         key = (min(anc.a.id, anc.b.id), max(anc.a.id, anc.b.id))
-        rel = anc.orientation if anc.orientation in ("same", "swapped") else "same"
+        rel = anc.orientation if anc.orientation in ("same", "swapped") else "unknown"
         out[key] = {"outcome": anc.outcome, "rel": rel, "reason": anc.reason}
     return out or None
 

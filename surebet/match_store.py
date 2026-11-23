@@ -37,6 +37,8 @@ from .models import Event, canonical_event_id
 # bucket začiatku v identity hashi: malý posun času nezmení identitu zápasu,
 # posun cez bucket áno (zápas „niekde inde“ = nové rozhodnutie)
 START_BUCKET_SEC = 300
+# svedectvá prepojenia súťaží v alias_corroboration: šport s touto predponou
+COMP_PREFIX = "comp:"
 
 # schéma v1: presne tabuľky plánu 8.5 vrátane čiastočných unikátnych indexov
 _SCHEMA = [
@@ -171,6 +173,7 @@ class MatchStore:
         self._aliases: dict[tuple[str, str], dict] = {}     # (sport, norm_name) -> alias row (aktívne)
         self._corrob: dict[tuple[str, str, str], dict] = {}  # (sport, na, nb) -> {pair_key: (first,last,tier)}
         self._corrob_dirty: set = set()
+        self._comp_links: set = set()                       # (šport, kľúč súťaže A, kľúč B) prepojené kotvami
         self._alias_hits: dict[tuple, int] = {}
         self._conn: sqlite3.Connection | None = None
         self._writer_conn: sqlite3.Connection | None = None
@@ -574,8 +577,61 @@ class MatchStore:
 
     # ---------- aliasy účastníkov (WP2.B3, plán 8.5 entity/participant_alias) ----------
 
-    #shortcut: N=3 nezávislých dôkazov na rozlíšenie koroborácie; kalibruje sa podľa gold recall
-    _alias_min_corrob = 3
+    # Učenie aliasov len z OVERENÝCH dôkazov (zadanie 23. 11.): tier 0 = výslovné potvrdenie
+    # operátora (override same/same_swapped), tier 1 = kotva v overenom mennom priestore.
+    # Tier 3 (podobnosť mien + korobora) sa eviduje len ako KANDIDÁT – opakovanie nič nepovýši.
+    _VERIFIED_TIERS = (0, 1)
+    #shortcut: 2 rôzne kotvené zápasy pre mená bez lexikálnej väzby (E0); kalibrácia z dlhších behov
+    _alias_min_anchor = 2
+    _alias_min_corrob = _alias_min_anchor          # spätná kompatibilita názvu (testy, diagnostika)
+    #shortcut: 2 rôzne kotvené zápasy na prepojenie súťaží dvoch stávkoviek; kalibrácia z dlhších behov
+    _comp_min_anchor = 2
+
+    # ---------- prepojenie súťaží (korobora tieru 3) ----------
+    # Súťaže stávkoviek majú vlastné ID a názvy („1. Rumunsko“ vs „Rumunsko / Superliga“),
+    # textové porovnanie ich často nespojí. Overené kotvy (tier 0/1) z RÔZNYCH zápasov
+    # spoja kľúče „kniha/súťaž“; prepojenie je len nezávislá korobora pre E2 stranu –
+    # samo nikdy nespojí zápas. Svedectvá zdieľajú tabuľku alias_corroboration so
+    # športom s predponou COMP_PREFIX (rovnaká perzistencia, revokácia cez override).
+
+    def note_competition_evidence(self, sport: str, ka: str, kb: str, pair_key: str, tier: int) -> tuple:
+        self.note_pair_evidence(COMP_PREFIX + sport, ka, kb, pair_key, tier=tier)
+        return (COMP_PREFIX + sport, *sorted((ka, kb)))
+
+    def competition_linked(self, sport: str, ka: str, kb: str) -> bool:
+        return bool(self._comp_links) and (sport, *sorted((ka, kb))) in self._comp_links
+
+    def _refresh_comp_link(self, key: tuple, blocked: set) -> None:
+        sport, a, b = key
+        ver = {pk for pk, r in (self._corrob.get(key) or {}).items() if r.get("tier") in self._VERIFIED_TIERS}
+        plain = (sport[len(COMP_PREFIX):], a, b)
+        if key not in blocked and len(ver) >= self._comp_min_anchor:
+            self._comp_links.add(plain)
+        else:
+            self._comp_links.discard(plain)
+
+    def revoke_competition_link(self, sport: str, ka: str, kb: str, author: str = "reviewer") -> bool:
+        """Zrušenie prepojenia súťaží: svedectvá preč + zákaz (rovnaké kotvy ho nevzkriesia)."""
+        key = (COMP_PREFIX + sport, *sorted((ka, kb)))
+        if key not in self._corrob:
+            return False
+        self._require_writable()
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("DELETE FROM alias_corroboration WHERE sport=? AND na=? AND nb=?", key)
+            self._audit(c, f"competition:{sport}/{key[1]}~{key[2]}", "revoke", author)
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        self._corrob.pop(key, None)
+        self._corrob_dirty.discard(key)
+        self._comp_links.discard((sport, key[1], key[2]))
+        self.add_override("alias", self.alias_block_key(*key), "different", author,
+                          "revokácia prepojenia súťaží")
+        self._dv_own += 1
+        return True
+
 
     def alias_lookup(self, sport: str, name: str) -> dict | None:
         """Aktívny alias z PAMÄTI (horúca cesta E4): (šport, normálne meno) -> riadok.
@@ -601,14 +657,15 @@ class MatchStore:
         return {a["norm_name"]: a for a in self._aliases.values()
                 if a.get("entity_id") == eid and a.get("sport") == sport}
 
-    def alias_e4(self, sport: str, x: str, y: str) -> bool:
-        """Alias-equal (plán 6.C E4): obe mená patria do jednej entity; každý zásah
-        sa počíta k hits aliasu (provenance, WP2.B3 – flush ide cez persist_corrob)."""
+    def alias_e4(self, sport: str, x: str, y: str, count: bool = True) -> bool:
+        """Alias-equal (plán 6.C E4): obe mená patria do jednej entity; zásah párovača
+        sa počíta k hits aliasu (provenance, WP2.B3 – flush ide cez persist_corrob).
+        count=False = interná kontrola registra (učenie), nie použitie aliasu."""
         if not self._aliases:
             return False
         fx = self.alias_family(sport, x)
         hit = bool(fx) and y in fx
-        if hit:
+        if hit and count:
             self._alias_hits[(sport, x)] = self._alias_hits.get((sport, x), 0) + 1
         return hit
 
@@ -640,28 +697,84 @@ class MatchStore:
             slf[pair_key] = {"first_seen": now, "last_seen": now, "tier": tier, "alias": alias_hit}
         else:
             row["last_seen"] = now
-            row["tier"] = tier if tier is not None else row["tier"]
+            if tier is not None and (row.get("tier") is None or tier < row["tier"]):
+                row["tier"] = tier            # najsilnejšie (najnižšie) overenie páru sa nezhorší
 
     def learn_alias_from_corrob(self, touched=None) -> int:
-        """Učenie aliasov z koroborácie (WP2.B3): dvojica s ≥ _alias_min_corrob NEZÁVISLÝCH
-        pair_keys (cyklov/zápasov) sa zjednotí do entity (source='corroborated').
-        touched = obmedzenie na kľúče (sport, na, nb), ktoré tento cyklus uvideli nový
-        dôkaz (bez neho sa prejdu všetky). Po konlikte triedy sa dvojica zahodí
-        (alias poisoning guard); AMBIGUOUS sa sem nikdy nedostane (učí len MATCH)."""
+        """Povýšenie kandidáta na alias (WP2.B3, sprísnené 23. 11.). Rozhodujú len OVERENÉ
+        svedectvá (_VERIFIED_TIERS) z rôznych zápasov (pair_key):
+        - operátor (tier 0): jedno potvrdenie stačí,
+        - kotva (tier 1): jedna, keď mená majú lexikálnu väzbu bez konfliktu (E1+),
+          inak _alias_min_anchor rôznych zápasov.
+        Tier 3 svedectvá ostávajú kandidátmi. Blokované dvojice (override scope=alias,
+        napr. po revokácii), konflikt triedy a krátke podmnožinové mená sa nepovýšia."""
         if self.health["stateless"]:
             return 0
         n = 0
         keys = self._corrob.items() if touched is None \
             else ((k, self._corrob[k]) for k in touched if k in self._corrob)
+        blocked = self._alias_blocks()
         for (sport, na, nb), slf in list(keys):
-            if self.alias_e4(sport, na, nb):
+            if sport.startswith(COMP_PREFIX):
+                self._refresh_comp_link((sport, na, nb), blocked)
+                continue                          # súťaže sa neučia ako aliasy účastníkov
+            if self.alias_e4(sport, na, nb, count=False):
                 continue                          # už sú jedna entita
-            if len([1 for r in slf.values() if not r.get("alias")]) < self._alias_min_corrob:
+            if (sport, na, nb) in blocked:
+                continue                          # operátor alias zrušil/zakázal
+            ver = [r for r in slf.values() if not r.get("alias") and r.get("tier") in self._VERIFIED_TIERS]
+            if not ver:
                 continue
+            if not any(r.get("tier") == 0 for r in ver):
+                need = 1 if self._lexical_link(sport, na, nb) else self._alias_min_anchor
+                if len(ver) < need or self._short_subset(na, nb):
+                    continue
             if self._recheck_squad_conflict(na, nb):
                 continue
-            n += self._learn_alias(sport, na, nb, "corroborated")
+            n += self._learn_alias(sport, na, nb, "anchor" if not any(r.get("tier") == 0 for r in ver)
+                                   else "review")
         return n
+
+    def candidate_aliases(self) -> list[dict]:
+        """Nepovýšené dvojice mien s počtom svedectiev podľa tieru (diagnostika/review)."""
+        out = []
+        for (sport, na, nb), slf in self._corrob.items():
+            if sport.startswith(COMP_PREFIX) or self.alias_e4(sport, na, nb, count=False):
+                continue
+            tiers: dict = {}
+            for r in slf.values():
+                tiers[r.get("tier")] = tiers.get(r.get("tier"), 0) + 1
+            out.append({"sport": sport, "na": na, "nb": nb, "witnesses": tiers})
+        return out
+
+    @staticmethod
+    def _lexical_link(sport: str, na: str, nb: str) -> bool:
+        """Mená majú aspoň slabú väzbu bez konfliktu (E1+, bez registra) – jedna overená kotva stačí."""
+        from . import matcher as _m
+        return _m._evidence(na, nb, True) >= _m.E1
+
+    @staticmethod
+    def _short_subset(na: str, nb: str) -> bool:
+        """Jednoslovné meno ako podmnožina dlhšieho („cerro“ ⊂ „cerro porteno“, R2): jedno
+        slovo často nesie viac klubov – z jednej kotvy sa alias neučí (fail closed)."""
+        ta, tb = na.split(), nb.split()
+        short, other = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+        return len(short) == 1 and len(other) > 1 and short[0] in other
+
+    def _alias_blocks(self) -> set:
+        """(šport, na, nb) zakázané operátorom (override scope='alias', verdict='different')."""
+        out = set()
+        for (scope, key), o in self.active_overrides().items():
+            if scope == "alias" and o.get("verdict") == "different":
+                parts = key.split("|")
+                if len(parts) == 3:
+                    out.add(tuple(parts))
+        return out
+
+    @staticmethod
+    def alias_block_key(sport: str, a: str, b: str) -> str:
+        a, b = sorted((a, b))
+        return f"{sport}|{a}|{b}"
 
     def _recheck_squad_conflict(self, na: str, nb: str) -> bool:
         """WP2.B3 alias poisoning guard: porovnajú sa RANKY ako v párovači
@@ -678,19 +791,41 @@ class MatchStore:
 
     def _learn_alias(self, sport: str, na: str, nb: str, source: str) -> int:
         """Zjednotenie mien do JEDNEJ entity (existujúcej alebo novej) a zápis oboch
-        participant_alias riadkov; pri konflikte entity (alias už v inej) sa nič nemení."""
+        participant_alias riadkov; pri konflikte entity (alias už v inej) sa nič nemení.
+        Pripojenie k existujúcej entite (tranzitivita A~B, B~C ⇒ A~C) mimo operátora vyžaduje,
+        aby nové meno malo s KAŽDÝM členom priame overené svedectvo alebo dôkaz E2+."""
         ent_a = self._alias_entity(sport, na)
         ent_b = self._alias_entity(sport, nb)
         if ent_a is not None and ent_b is not None and ent_a != ent_b:
             return 0                        # obaja aliasovaní inde: konflikt, fail closed
         eid = ent_a or ent_b
+        if eid is not None and source != "review":
+            newcomer = nb if ent_a is not None else na
+            anchor_name = na if ent_a is not None else nb
+            if not self._transitive_ok(sport, newcomer, anchor_name):
+                self._audit_standalone(f"alias:{sport}/{newcomer}", "transitive_blocked",
+                                       f"entity {eid}")
+                return 0
         if eid is None:
             eid = self._new_entity(sport, na)
-        evid = {"pairs": [k for k, r in (self._corrob.get((sport, na, nb)) or {}).items()
-                          if r and not r.get("alias")][:16]} if source == "corroborated" else {}
+        evid = {"pairs": [k for k, r in (self._corrob.get((sport, min(na, nb), max(na, nb))) or {}).items()
+                          if r and not r.get("alias")][:16],
+                "tiers": sorted({r.get("tier") for r in (self._corrob.get((sport, min(na, nb), max(na, nb)))
+                                                         or {}).values() if r and r.get("tier") is not None})}
         ok = self._write_alias_row(sport, na, eid, source, evid) and \
             self._write_alias_row(sport, nb, eid, source, evid)
         return 1 if ok else 0
+
+    def _transitive_ok(self, sport: str, newcomer: str, partner: str) -> bool:
+        from . import matcher as _m
+        for member in self.alias_family(sport, partner):
+            if member == partner:
+                continue
+            k = (sport, min(member, newcomer), max(member, newcomer))
+            direct = [r for r in (self._corrob.get(k) or {}).values() if r.get("tier") in self._VERIFIED_TIERS]
+            if not direct and _m._evidence(newcomer, member, True) < _m.E2:
+                return False
+        return True
 
     def _alias_entity(self, sport: str, name: str) -> int | None:
         row = self.alias_lookup(sport, name)
@@ -740,10 +875,15 @@ class MatchStore:
                     VALUES(:family, :sport, :norm_name, :squad_key, :entity_id, :source, :confidence,
                     :evidence_json, :first_seen, :last_seen, :hits, 'active')""", row)
             except sqlite3.IntegrityError:
+                # len aktívny riadok – revokované riadky sú história a nesmú sa oživiť
                 c.execute("""UPDATE participant_alias SET entity_id=:entity_id, source=:source,
-                    confidence=:confidence, evidence_json=:evidence_json, last_seen=:last_seen,
-                    status='active' WHERE family='book' AND sport=:sport
-                    AND norm_name=:norm_name AND squad_key=:squad_key""", row)
+                    confidence=:confidence, evidence_json=:evidence_json, last_seen=:last_seen
+                    WHERE family='book' AND sport=:sport AND norm_name=:norm_name
+                    AND squad_key=:squad_key AND status='active'""", row)
+            # pamäťový riadok potrebuje id (alias_ids / alias_dependants / revokácia)
+            row["id"] = c.execute("SELECT id FROM participant_alias WHERE family='book' AND sport=? "
+                                  "AND norm_name=? AND squad_key=? AND status='active'",
+                                  (sport, name, squad_key)).fetchone()[0]
             c.execute("COMMIT")
         finally:
             c.close()
@@ -769,37 +909,62 @@ class MatchStore:
                     "tier": row["tier"], "alias": False}
         except sqlite3.Error:
             pass                       # ešte bez tabuliek (migrácia beží pri otvorení)
+        self._comp_links.clear()
+        blocked = self._alias_blocks() if self._corrob else set()
+        for key in self._corrob:
+            if key[0].startswith(COMP_PREFIX):
+                self._refresh_comp_link(key, blocked)
         return len(self._aliases)
 
     def add_alias(self, sport: str, na: str, nb: str, source: str = "review",
                   author: str = "reviewer") -> int:
         """Alias z review (tier 0 „rozšírený verdikt na mená", plán 8.8) alebo seed.
-        Nekontrolá koroborácie – autorizácia je na volajúcom (review Caller)."""
-        got = self._learn_alias(sport, na, nb, source)
-        return got
+        Nekontroluje koroboráciu – autorizácia je na volajúcom. Výslovné potvrdenie
+        operátora ruší skorší zákaz (override scope=alias) tej istej dvojice."""
+        key = self.alias_block_key(sport, na, nb)
+        if ("alias", key) in self.active_overrides():
+            self.revoke_override("alias", key, author)
+        return self._learn_alias(sport, na, nb, source)
 
     def revoke_alias(self, sport: str, name: str, author: str = "reviewer") -> bool:
-        """Zrušenie aliasu mena (status='revoked', audit, pamäť). Závislé fixture_linky
-        (alias_ids obsahuje zrušený alias) sa zmažú z pamäte aj disku, takže ich ďalší
-        cyklus znova rozhodne vrstvami 0/1/3 bez aliasu (plán 8.5 bod 3)."""
+        """Zrušenie aliasu mena (status='revoked', audit, pamäť). Bez zvyškov:
+        - fixture_linky závislé od ktoréhokoľvek aliasu entity sa zmažú (ďalší cyklus ich
+          rozhodne znova vrstvami 0/1/3 bez aliasu, plán 8.5 bod 3),
+        - svedectvá dvojíc meno × členovia entity sa zmažú a dvojice dostanú zákaz
+          (override scope=alias, verdict=different) – rovnaké kotvy alias nevzkriesia,
+        - osamotený zvyšný člen entity sa tiež zruší (entita bez dvojice nič nespája)."""
         row = self.alias_lookup(sport, name)
         if row is None:
             return False
         self._require_writable()
-        dep = self.alias_dependants(row["id"])
+        family = self.alias_family(sport, name)
+        others = [m for m in family if m != name]
+        drop = [row] + ([family[others[0]]] if len(others) == 1 else [])
+        dep = sorted({k for r in family.values() for k in self.alias_dependants(r["id"])})
+        pairs = [(sport, min(name, m), max(name, m)) for m in others]
         c = self._short_conn()
         try:
             c.execute("BEGIN IMMEDIATE")
-            c.execute("UPDATE participant_alias SET status='revoked' WHERE id=?", (row["id"],))
+            c.executemany("UPDATE participant_alias SET status='revoked' WHERE id=?",
+                          [(r["id"],) for r in drop])
             c.executemany("DELETE FROM fixture_link WHERE bookmaker=? AND fixture_id=? AND phase=?", dep)
+            c.executemany("DELETE FROM alias_corroboration WHERE sport=? AND na=? AND nb=?", pairs)
             self._audit(c, f"alias:{sport}/{name}", "revoke",
-                        f"{author}; entity {row['entity_id']}; re-resolve {len(dep)} linkov")
+                        f"{author}; entity {row['entity_id']}; re-resolve {len(dep)} linkov; "
+                        f"zákaz {len(pairs)} dvojíc")
             c.execute("COMMIT")
         finally:
             c.close()
-        self._aliases.pop((sport, name), None)
+        for r in drop:
+            self._aliases.pop((sport, r["norm_name"]), None)
         for key in dep:
             self._links.pop(key, None)
+        for p in pairs:
+            self._corrob.pop(p, None)
+            self._corrob_dirty.discard(p)
+        for p in pairs:
+            self.add_override("alias", self.alias_block_key(*p), "different", author,
+                              f"revokácia aliasu {name}")
         self._dv_own += 1
         return True
 
@@ -1156,7 +1321,7 @@ class MatchStore:
         out = dict(self.health)
         out.update({"file": str(self._file), "links": len(self._links), "pairs": len(self._pairs),
                     "aliases": len(self._aliases), "corrob_pairs": len(self._corrob),
-                    "rule_version": self.rule_version})
+                    "comp_links": len(self._comp_links), "rule_version": self.rule_version})
         return out
 
     def close(self) -> None:

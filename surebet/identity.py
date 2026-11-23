@@ -16,6 +16,7 @@ tímových zápasov v záznamoch má značku žien LEN v názve súťaže, plán
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -63,7 +64,9 @@ class SquadClass:
 
 
 def _words(text: str) -> list[str]:
-    return re.sub(r"[^a-z0-9]+", " ", text.lower()).split()
+    # bez diakritiky: „ženy“ v súťaži Tipos/Fortuna („Čína / WCBA, ženy“) inak nikdy nezodpovedá „zeny“
+    plain = unicodedata.normalize("NFKD", text.lower()).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", " ", plain).split()
 
 
 @lru_cache(maxsize=100_000)
@@ -97,14 +100,24 @@ def participant_kind(home: str, away: str, sport: str) -> str:
     """team / pair / person (druh účastníka podľa zápisu a športu); čistá funkcia -> cache."""
     if _PAIR_MARK in home or _PAIR_MARK in away:
         return "pair"
-    if sport in ("tennis", "tabletennis", "badminton") and _looks_person(home) and _looks_person(away):
+    # tenis/stolný tenis sú osoby: stačí jedna strana v tvare osoby („Willwerth B.“ vs
+    # „De Carvalho Cardoso Alves M.“ – 4 slová), inak by sa iniciála „B.“ čítala ako B-tím
+    if sport in ("tennis", "tabletennis", "badminton") and (_looks_person(home) or _looks_person(away)):
         return "person"
     return "team"
 
 
 def _looks_person(name: str) -> bool:
-    """„Zverev A.“ / „Pliskova Ka.“ / „S.W.Hsieh“: 1–3 slová, iniciála alebo bodka na konci."""
+    """„Zverev A.“ / „Pliskova Ka.“ / „S.W.Hsieh“: 1–3 slová, iniciála alebo bodka na konci.
+    Tipos zapisuje osoby „Priezvisko, Krstné mená“ („Couto Loureiro, Joao Victor“)."""
+    if name.count(",") == 1:
+        return all(1 <= len(_words(p)) <= 3 for p in name.split(","))
     words = _words(name)
+    n = len(words)
+    while n > 1 and len(words[n - 1]) == 1:
+        n -= 1
+    if n < len(words):
+        return n <= 3                  # „Fuentes Vasquez J.C.“: 1–3 slová priezviska + iniciály
     if not 1 <= len(words) <= 3:
         return False
     return any(w.endswith(".") or len(w) == 1 for w in words) or len(words[-1]) <= 2
@@ -139,6 +152,9 @@ def participant_class(home: str, away: str, sport: str, league: str = "") -> tup
     Divízie súťaže („Ligue 2“) sa pred triedou odstránia (nález 11)."""
     kind = participant_kind(home, away, sport)
     comp = squad_class_from_text(strip_division(league))
+    if comp.reserve == "b":
+        # „Serie B“ / „Serie C, skupina B“ / „3. Taliansko B“ je divízia, nie B-tím (živé dáta 23. 11.)
+        comp = SquadClass(comp.gender, comp.age, UNKNOWN)
     return (kind, squad_class_from_text(home).fill(comp), squad_class_from_text(away).fill(comp))
 
 

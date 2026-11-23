@@ -274,7 +274,8 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
         status=SUSPENDED if closed else OPEN,
         complete=complete, declared_markets=fx.total_market_count, observed_at=fx.received_at, url=fx.link,
         score=score if sport in SCORE_SPORTS else None, clock=clock, extra=extra,
-        # Vlastný menný priestor: zhoda Fortuna sportradarIds s Tipos/Synottip je [U] (plán 13.3/2,
-        # v záznamoch žiadny prekryv); rovnaké číselné rozsahy by pri kolízii dali falošnú kotvu.
+        # Menný priestor `sportradar` je overený reálnym zberom 23. 11. 2026 (docs/matching-learning-
+        # validation.md §2): každé spoločné ID s Tipos StatisticsExternalId malo rovnaký šport aj presný
+        # začiatok a zhodných účastníkov. Kotvy aj tak prechádzajú sanity vetom (anchors._decide).
         # V záznamoch nesie každý zápas práve jedno ID (72/80, žiadne s viacerými – recorded()).
-        refs={"fortuna_sportradar": str(ids[0])} if (ids := list(fx.sportradar_ids)) else {})
+        refs={"sportradar": str(ids[0])} if (ids := list(fx.sportradar_ids)) else {})

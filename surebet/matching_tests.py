@@ -648,6 +648,80 @@ class Tier3Evidence(unittest.TestCase):
         self.assertNotIn(decisions[0]["a"], out[0].members, "slabší člen vypadáva zo skupiny")
 
 
+class RealDataRegressions(unittest.TestCase):
+    """Nálezy zo živých dát Fortuna × Tipos (docs/matching-learning-validation.md §4)."""
+
+    def _t3(self, a, b):
+        from .matcher import _decide_tier3
+        return _decide_tier3(a, b, 0.8, timedelta(minutes=15), True)
+
+    def test_comma_person_names_match(self):
+        """Tipos „Priezvisko, Meno“ vs Fortuna „Priezvisko M.W.“: osoba, nie tím s rezervou."""
+        a = ev("F", "Donald M.W.", "Ilkel C.", "tennis", W2(1.8, 2.0), league="M - ATP Chall. Ankara, dvojhra")
+        b = ev("T", "Donald, Matthew William", "Ilkel, Cem", "tennis", W2(1.8, 2.0),
+               league="Challenger, muži / Ankara (TUR, tvrdý p.)")
+        self.assertEqual(self._t3(a, b)["outcome"], "match")
+
+    def test_women_marker_in_league_with_diacritics(self):
+        """„…, ženy“ len v lige na OBOCH stranách = ženy-ženy, nie gender_ambiguous."""
+        a = ev("F", "Ilkel C.", "Arias B.", "tennis", W2(1.8, 2.0), league="Ž - UTR Ankara")
+        b = ev("T", "Ilkel, Cem", "Arias, Boris", "tennis", W2(1.8, 2.0), league="UTR, ženy / Ankara")
+        self.assertEqual(self._t3(a, b)["outcome"], "match")
+
+    def test_women_league_vs_men_never_confirmed(self):
+        """Tipos ženský tím označený iba ligou vs mužský tím rovnakého mena: nikdy confirmed."""
+        src = [[ev("A", "Shandong Taishan", "Wuhan Jiangda", "soccer", X12(2.0, 3.3, 3.5), league="Čína / Super liga")],
+               [ev("B", "Shandong Taishan", "Wuhan Jiangda", "soccer", X12(2.1, 3.3, 3.4),
+                   league="Čína / Super liga, ženy")]]
+        from unittest.mock import patch
+        for t3 in (False, True):
+            with patch("surebet.config.MATCH_TIER3", t3):
+                res, _ = _run(src)
+            self.assertFalse(any(len(e.members) > 1 for e in res.confirmed), f"tier3={t3}: ženy spojené s mužmi")
+
+    def test_country_word_order_no_competition_veto(self):
+        """„1. Sev.Macedónsko“ vs „Severné Macedónsko / 1. liga“ = rovnaká krajina, nie veto súťaže."""
+        from .matcher import _league_countries
+        self.assertEqual(_league_countries("1. Sev.Macedónsko"), _league_countries("Severné Macedónsko / 1. liga"))
+        a = ev("F", "Shkendija", "Sileks", "soccer", X12(1.5, 4.0, 6.0), league="1. Sev.Macedónsko")
+        b = ev("T", "Shkendija", "Sileks", "soccer", X12(1.5, 4.0, 6.0), league="Severné Macedónsko / 1. liga")
+        self.assertEqual(self._t3(a, b)["outcome"], "match")
+
+    def test_cross_book_league_text_corroborates(self):
+        """Súťaž sa porovnáva názvom (ID súťaže je menný priestor jednej knihy): E2 pár s rovnakou
+        ligou textom je MATCH, s inou ligou len AMBIGUOUS (R2 bezpečnosť)."""
+        a = ev("F", "Henan Songshan Longmen", "Qingdao", "soccer", X12(2.0, 3.3, 3.5), league="KHL")
+        b = ev("T", "Henan", "Qingdao", "soccer", X12(2.0, 3.3, 3.5), league="Rusko / KHL")
+        a.competition_id, b.competition_id = "ufo:tour:1", "xx437"
+        self.assertEqual(self._t3(a, b)["outcome"], "match")
+        b2 = ev("T", "Henan", "Qingdao", "soccer", X12(2.0, 3.3, 3.5), league="Čína / Super liga")
+        b2.competition_id = "xx437"
+        self.assertEqual(self._t3(a, b2)["outcome"], "ambiguous")
+
+    def test_division_letter_in_league_is_not_b_team(self):
+        """„Taliansko / Serie B“ je divízia: Mantova – Arezzo sa spojí; „Slavia Praha B“ stále B-tím."""
+        a = ev("F", "Mantova", "Arezzo", "soccer", X12(2.0, 3.2, 3.6), league="2. Taliansko")
+        b = ev("T", "Mantova", "Arezzo", "soccer", X12(2.0, 3.2, 3.6), league="Taliansko / Serie B")
+        self.assertEqual(self._t3(a, b)["outcome"], "match")
+        self.assertEqual(len(merge_sources([[a], [b]])), 1, "legacy: Serie B nespojené")
+        c = ev("T", "Slavia Praha B", "Sparta Praha B", "soccer", X12(2.0, 3.2, 3.6), league="Česko / 3. liga")
+        d = ev("F", "Slavia Praha", "Sparta Praha", "soccer", X12(2.0, 3.2, 3.6), league="1. Česko")
+        self.assertEqual(self._t3(c, d)["outcome"], "distinct")
+
+    def test_tennis_short_given_name_and_long_surname(self):
+        """„Tu L.“ ~ „Tu, Li“ (krátke meno nie je iná iniciála); 4-slovné priezvisko s iniciálou
+        je osoba, nie B-tím; iné iniciály zostávajú konfliktom."""
+        a = ev("F", "Winter E.", "Tu L.", "tennis", W2(1.8, 2.0))
+        b = ev("T", "Winter, Edward", "Tu, Li", "tennis", W2(1.8, 2.0))
+        self.assertEqual(self._t3(a, b)["outcome"], "match")
+        a = ev("F", "Willwerth B.", "De Carvalho Cardoso Alves M.", "tennis", W2(1.8, 2.0))
+        b = ev("T", "Willwerth, Benjamin", "Alves, Mateus", "tennis", W2(1.8, 2.0))
+        self.assertNotEqual(self._t3(a, b).get("veto"), "squad_class")
+        from .matcher import _initials_conflict
+        self.assertTrue(_initials_conflict("Pliskova Ka.", "Pliskova Kr."))
+        self.assertTrue(_initials_conflict("Zverev A.", "Zverev M."))
+
+
 class Tier2CacheIdentity(unittest.TestCase):
     """WP2.B1: vrstva 2 (register rozhodnutí) NESMIE zmeniť skupiny – cachované
     spojenia sú identické s bezcache behom, churn ide čerstvým skenom (plán 10.4)."""

@@ -150,6 +150,32 @@ def test_anchor_orientation_hint() -> None:
         _ev("FortunaSK", "3", "Baskonia", "Bayern München", {"sportradar": "5"})])
     assert {x.orientation for x in unknown} == {"same", "swapped"}
 
+def test_anchor_unknown_orientation_never_joins_odds() -> None:
+    """Oprava 23. 11.: kotva s neznámou orientáciou sa predtým spájala ako 'same' – pri
+    prehodených stranách falošný surebet. Teraz neistá dvojica ambiguous_orientation
+    v legacy aj tier 3 (kurzy sa nespoja, dvojica ostane na review)."""
+    from surebet import config, matcher
+    from surebet.models import Quote
+    old = config.MATCH_TIER3
+    try:
+        for t3 in (False, True):
+            config.MATCH_TIER3 = t3
+            a = _ev("Tipos", "1", "Lokomotiv Moskva", "Lokomotiv Plovdiv", {"sportradar": "5"})
+            b = _ev("FortunaSK", "2", "Lokomotiv", "Lokomotiv", {"sportradar": "5"})
+            for e, bk in ((a, "Tipos"), (b, "FortunaSK")):
+                e.add_quote("h2h", "home", Quote(bk, 2.0))
+                e.add_quote("h2h", "away", Quote(bk, 3.0))
+                e.add_quote("totals_2.5", "over", Quote(bk, 1.9))   # trh bez strán -> provizórna skupina
+                e.add_quote("totals_2.5", "under", Quote(bk, 1.9))
+            assert anchors.anchor_pairs([a, b])[0].orientation == "unknown"
+            r = matcher.resolve([[a], [b]])
+            assert not any(len(e.members or []) > 1 for e in r.confirmed), f"tier3={t3}: spojené"
+            assert [list(g.reasons) for g in r.provisional] == [["ambiguous_orientation"]], \
+                (t3, [g.reasons for g in r.provisional])
+    finally:
+        config.MATCH_TIER3 = old
+
+
 
 def test_anchor_does_not_mutate_inputs() -> None:
     """Vstupné zápasy (cache zdrojov) ani ich refs sa nesmú zmeniť."""
@@ -161,26 +187,39 @@ def test_anchor_does_not_mutate_inputs() -> None:
     assert _snapshot(evs) == before
 
 
-def test_anchor_unverified_namespace_pair_stays_separate() -> None:
-    """Fortuna vs Tipos: rovnaké ČÍSLO v rozdielnych menných priestoroch sa nikdy
-    nespojí (plán 13.3/2: zhoda priestorov je [U], preto Fortuna má vlastný)."""
+def test_anchor_foreign_namespace_pair_stays_separate() -> None:
+    """Rovnaké ČÍSLO v rozdielnych menných priestoroch sa nikdy nespojí – kotva
+    vzniká len v spoločnom priestore (Fortuna/Tipos/Synottip: overený `sportradar`)."""
     a = _ev("FortunaSK", "ufo:mtch:1xn-022", "Seattle Kraken", "Carolina Hurricanes",
-            {"fortuna_sportradar": "68932630"}, sport="icehockey")
+            {"betradar_ctx": "68932630"}, sport="icehockey")
     b = _ev("Tipos", "2973805", "Bosna a Hercegovina", "Rumunsko", {"sportradar": "68932630"})
     c = _ev("Synottip", "58601", "Bosna a Hercegovina", "Rumunsko", {"sportradar": "68932630"})
     out = anchors.anchor_pairs([a, b, c])
-    # lenTipos×Synottip sa spoja; Fortuna má vlastný priestor – číselná kolízia kotvu nedá
     assert len(out) == 1 and {out[0].a.id, out[0].b.id} == {"Tipos:2973805", "Synottip:58601"}
     assert out[0].namespace == "sportradar"
 
 
+def test_fortuna_tipos_shared_namespace_anchor_and_sanity() -> None:
+    """Reálny pár zo zberu 23. 11. 2026 (ID 77059332): Fortuna a Tipos sa spoja kotvou;
+    rovnaké ID na zápase iného športu je konflikt (ambiguous), nie MATCH."""
+    a = _ev("FortunaSK", "ufo:mtch:1xz-0jk", "Ovcharenko O.", "Malirz K.",
+            {"sportradar": "77059332"}, sport="tennis")
+    b = _ev("Tipos", "3040001", "Ovcharenko, Oleksandr", "Malirz, Karol",
+            {"sportradar": "77059332"}, sport="tennis")
+    out = anchors.anchor_pairs([a, b])
+    assert len(out) == 1 and out[0].outcome == "match" and out[0].orientation == "same"
+    c = _ev("Tipos", "3040001", "Ovcharenko, Oleksandr", "Malirz, Karol",
+            {"sportradar": "77059332"}, sport="icehockey")
+    bad = anchors.anchor_pairs([a, c])
+    assert len(bad) == 1 and bad[0].outcome == "ambiguous" and bad[0].reason == anchors.AMBIGUOUS_REASON
+
+
 def test_recorded_namespace_isolation() -> None:
-    """Adaptéry exportujú oprávnené priestory: Tipos športradar, Fortuna vlastný
-    (fortuna_sportradar); nič iného dnes nikto nevie doložiť."""
+    """Adaptéry exportujú len overený priestor `sportradar` (Tipos, Fortuna)."""
     from surebet.bookmakers.fortuna.tests import recorded as fortuna_rec
     from surebet.bookmakers.tipos.tests import recorded as tipos_rec
     fortuna_ns = {ns for label, fx in fortuna_rec() for f in fx for ns in f.refs}
-    assert fortuna_ns <= {"fortuna_sportradar"}, fortuna_ns
+    assert fortuna_ns <= {"sportradar"}, fortuna_ns
     assert any(f.refs for label, fx in fortuna_rec() for f in fx)          # nie je len deklarácia
     tipos_ns = {ns for label, fx in tipos_rec() for f in fx for ns in f.refs}
     assert tipos_ns <= {"sportradar"}, tipos_ns

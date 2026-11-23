@@ -181,7 +181,8 @@ this corpus forces a change.
 - **Silver hardness**: all 25 silver positives are national-team/Euroliga fixtures typed
   nearly identically by both bookmakers (plan §5.4 already noted this) [M]. Silver says
   nothing about names with divergent spellings.
-- **Fortuna's Sportradar namespace** is still [U] (zero overlap in captures).
+- **Fortuna's Sportradar namespace** was [U] here; resolved 2026-11-23 by live collection
+  (shared with Tipos, see `docs/matching-learning-validation.md` §2).
 - **Live matching** quality: R9 is the only live adversarial case; live candidate volume
   and behaviour of legacy live sources are unmeasured (M5).
 - **S3 at target scale**: prematch S3 measured (12.3 s cold; budget exceeded — expected
