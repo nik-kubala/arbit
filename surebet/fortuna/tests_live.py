@@ -12,6 +12,7 @@ import json
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import probe
@@ -855,6 +856,43 @@ def test_runtime() -> None:
     assert conns[0].closed and conns[1].closed   # ukončené session runtime zavrel
 
 
+def test_native_handshake_has_no_browser_identity() -> None:
+    """Skutočný HTTP upgrade na loopback: natívny klient neposiela cudzí Origin ani session."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from .live import _default_ws_factory
+
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append(self.headers)
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server.timeout = 2.0
+    worker = threading.Thread(target=server.handle_request, daemon=True)
+    worker.start()
+    live = FortunaLive(None, info_url=None, ws_base=f"ws://127.0.0.1:{server.server_port}/stomp",
+                       ws_factory=_default_ws_factory)
+    try:
+        live._ws_loop()
+        assert len(received) == 1, "Odmietnutie musí ukončiť pokusy."
+        headers = received[0]
+        assert headers.get("Origin") is None, "Natívny klient nesmie predstierať pôvod webovej stránky."
+        assert (headers.get("User-Agent") or "").startswith("surebet-scanner"), "Klient sa musí pravdivo identifikovať."
+        assert headers.get("Cookie") is None and headers.get("Authorization") is None
+        assert live.status()["ws"]["terminal_reason"] == "ws_http_403"
+    finally:
+        live.stop()
+        worker.join(timeout=3)
+        server.server_close()
+
+
 def test_runtime_failure_diagnostics_are_public() -> None:
     """Handshake výnimka môže niesť cookies, telo aj URL; nič z toho nesmie skončiť v diagnostike."""
     import io
@@ -862,19 +900,24 @@ def test_runtime_failure_diagnostics_are_public() -> None:
 
     secret = "private-handshake-cookie-canary"
     logger = logging.getLogger("surebet.fortuna.live")
-    for status in (None, 403, 503):
+    for status in (None, 401, 403, 429, 503):
         fake = _FakeTime()
         http = _FakeHTTP(fake, {}, {}, sports=[])
         failure = (ConnectionError("wss://test/?token=" + secret) if status is None else
                    WebSocketBadStatusException(
                        f"Handshake status {status} -+-+- Set-Cookie: session={secret} -+-+- {secret}",
-                       status_code=status, resp_headers={"set-cookie": secret}, resp_body=secret.encode()))
+                       status_code=status, resp_headers={
+                           "set-cookie": secret, "authorization": secret, "location": "?token=" + secret,
+                           "X-Private": secret, "Server": "cloudflare", "CF-Ray": "0123456789abcdef-BTS",
+                           "CF-Mitigated": "challenge", "Content-Type": "text/html",
+                       }, resp_body=secret.encode()))
 
         def factory(_url):
             live._stop.set()            # jeden pokus, nezávisle od testovaného pravidla retry
             raise failure
 
         live = FortunaLive(http, info_url=None, ws_factory=factory, clock=fake.clock, sleep=fake.sleep)
+        live._handshake_failure = {"status": 503, "headers": {}, "body_bytes": 0}
         output = io.StringIO()
         handler = logging.StreamHandler(output)
         level = logger.level
@@ -886,6 +929,15 @@ def test_runtime_failure_diagnostics_are_public() -> None:
             assert secret not in public, "WS diagnostika nesmie zverejniť autentifikačné dáta."
             if status is not None:
                 assert str(status) in live.status()["ws"]["last_error"], "HTTP kód musí zostať diagnostikovateľný."
+                diagnostic = live.status()["ws"]["handshake_failure"]
+                assert diagnostic == {
+                    "status": status, "headers": {
+                        "server": "cloudflare", "cf-ray": "0123456789abcdef-BTS",
+                        "cf-mitigated": "challenge", "content-type": "text/html",
+                    }, "body_bytes": len(secret.encode()),
+                }
+            else:
+                assert live.status()["ws"]["handshake_failure"] is None
         finally:
             logger.removeHandler(handler)
             logger.setLevel(level)
@@ -893,11 +945,12 @@ def test_runtime_failure_diagnostics_are_public() -> None:
 
 
 def test_runtime_refusal_stops_and_invalidates_prices() -> None:
-    """401/403/429 na info GET aj handshake ukončia pokusy a vyradia predchádzajúce použiteľné ceny."""
+    """401/403/429 aj explicitná challenge ukončia pokusy a vyradia predchádzajúce použiteľné ceny."""
     from websocket import WebSocketBadStatusException
+    from types import SimpleNamespace
 
     for transport in ("info", "handshake"):
-        for status in (401, 403, 429):
+        for status in (401, 403, 429, 200):
             fake = _FakeTime()
             sync = LiveSync(clock=fake.clock)
             fid, mid = "ufo:mtch:test-1", "ufo:mkt:stop-1"
@@ -912,12 +965,16 @@ def test_runtime_refusal_stops_and_invalidates_prices() -> None:
                 attempts["handshake"] += 1
                 if attempts["handshake"] > 1 or transport == "info":
                     live._stop.set()         # ohraničí chybnú implementáciu bez nekonečného testu
-                raise WebSocketBadStatusException("local refusal", status_code=status)
+                raise WebSocketBadStatusException(
+                    "local refusal", status_code=status,
+                    resp_headers={"cf-mitigated": "challenge"} if status == 200 else {})
 
             def info(_url):
                 attempts["info"] += 1
                 if attempts["info"] > 1:
                     live._stop.set()
+                if status == 200:
+                    return SimpleNamespace(status_code=200, headers={"cf-mitigated": "challenge"})
                 return Result(False, status, None, "blocked")
 
             live = FortunaLive(http, sync, info_url="https://test/info" if transport == "info" else None,
@@ -930,7 +987,8 @@ def test_runtime_refusal_stops_and_invalidates_prices() -> None:
                     assert attempts["handshake"] == 0
                 assert live._stop.is_set(), "REST worker musí vidieť ten istý stop signál."
                 assert live.views() == [], "Odmietnutá session nesmie exportovať staré použiteľné kurzy."
-                assert str(status) in live.status()["ws"]["terminal_reason"]
+                reason = live.status()["ws"]["terminal_reason"]
+                assert ("challenge" if status == 200 else str(status)) in reason
             finally:
                 live.stop()
 
@@ -1121,6 +1179,137 @@ def test_runtime_concurrent_snapshots() -> None:
         _jsonable(status)
     finally:
         live.stop()
+
+
+def test_runtime_discards_snapshot_from_previous_session() -> None:
+    fid, mid = "ufo:mtch:test-reconnect", "ufo:mkt:test-reconnect-001"
+    for failed in (False, True):
+        manual = _ManualTime(100.0)
+        sync = LiveSync(clock=manual.clock)
+        _tracked(sync, fid, 100.0)
+        _live(sync, fid, 100.0)
+
+        class ReconnectHTTP:
+            def get(self, path, *, endpoint):
+                if manual.t == 101.0:
+                    sync.on_session_end(102.0, "close")
+                    sync.on_session_start("s2", 103.0)
+                    sync.on_subscribed(fid, 103.1)
+                    manual.t = 104.0
+                    if failed:
+                        return Result(False, 404, None, "not_found", 3.0, 101.0, 104.0)
+                    return Result(True, 200, [_mk(fid, mid, 2.0)], None, 3.0, 101.0, 104.0)
+                return Result(True, 200, [_mk(fid, mid, 2.6)], None, 0.1, 104.0, 104.1)
+
+        runtime = FortunaLive(ReconnectHTTP(), sync, clock=manual.clock)
+        manual.t = 101.0
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            runtime._pool = pool
+            runtime._snapshots()
+        assert runtime.views() == [], "snímka zo starej session obnovila kurz"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            runtime._pool = pool
+            runtime._snapshots()
+        assert [_odds(view, mid) for view in runtime.views()] == [{"1": 2.6, "2": 2.0}], (
+            "stará požiadavka zablokovala novú snímku"
+        )
+
+
+def test_runtime_reconnect_does_not_queue_behind_old_request() -> None:
+    fid = "ufo:mtch:test-busy"
+    manual = _ManualTime(100.0)
+    sync = LiveSync(clock=manual.clock)
+    _tracked(sync, fid, 100.0)
+    _live(sync, fid, 100.0)
+    started, finish = threading.Event(), threading.Event()
+
+    class BlockingHTTP:
+        def get(self, path, *, endpoint):
+            started.set()
+            assert finish.wait(2.0)
+            return Result(True, 200, [], None, 1.0, 100.0, 101.0)
+
+    runtime = FortunaLive(BlockingHTTP(), sync, clock=manual.clock, snapshot_workers=1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        runtime._pool = pool
+        try:
+            runtime._snapshots()
+            assert started.wait(2.0)
+            sync.on_session_end(100.1, "close")
+            sync.on_session_start("s2", 100.2)
+            sync.on_subscribed(fid, 100.3)
+            manual.t = 100.4
+            assert runtime._snapshots() == 0, "nová snímka čaká vo fronte za starou session"
+        finally:
+            finish.set()
+
+
+def test_runtime_incomplete_catalogue_does_not_remove_known_fixture() -> None:
+    fake = _ManualTime(100.0)
+    tid = "ufo:tour:0w-00f"
+    match = _load("live_tournament_matches.json")["matches"][tid]
+    fixtures = [dict(match["fixtures"][0], hasMarkets=True)]
+    for partial_endpoint in ("sports", "tournaments", "matches"):
+        http = _FakeHTTP(fake, {tid: {"fixtures": fixtures}}, {})
+        runtime = FortunaLive(http, sports=("ufo:sprt:0w",), clock=fake.clock)
+        runtime._discover()
+        assert fixtures[0]["id"] in runtime.sync.raw()["fixtures"]
+        if partial_endpoint == "sports":
+            http.sports = {}
+        elif partial_endpoint == "tournaments":
+            http.tournaments = {"incomplete": []}
+        else:
+            http.matches[tid] = {"tournament": match["tournament"]}
+        runtime._discover()
+        assert runtime.status()["discovery"]["complete"] is False, partial_endpoint
+        assert not runtime.sync.raw()["fixtures"][fixtures[0]["id"]]["deleted"], partial_endpoint
+
+    http = _FakeHTTP(fake, {tid: {"fixtures": fixtures}}, {})
+    runtime = FortunaLive(http, sports=("ufo:sprt:0w",), clock=fake.clock)
+    runtime._discover()
+    http.matches[tid] = {"fixtures": []}
+    runtime._discover()
+    assert runtime.status()["discovery"]["complete"] is True
+    assert fixtures[0]["id"] not in runtime.sync.raw()["fixtures"]
+
+
+
+def test_runtime_initial_snapshot_progresses_during_catalogue_refresh() -> None:
+    fid = "ufo:mtch:discover-busy"
+    fake = _ManualTime(100.0)
+    sync = LiveSync(clock=fake.clock)
+    _tracked(sync, fid, 100.0)
+    _live(sync, fid, 100.0)
+    detail_started = threading.Event()
+
+    class HTTP:
+        def get(self, path, params=None, *, endpoint):
+            if endpoint == "detail":
+                detail_started.set()
+                return Result(True, 200, [_mk(fid, "new", 1.5)], None, 0.1, 100.0, 100.1)
+            assert detail_started.wait(1.0), "objavovanie blokuje splatnú LIVE snímku"
+            return Result(True, 200, [], None, 1.0, 100.0, 101.0)
+
+    runtime = FortunaLive(HTTP(), sync, clock=fake.clock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        runtime._pool = pool
+        runtime._discover()
+    assert [_odds(view, "new") for view in runtime.views()] == [{"1": 1.5, "2": 2.0}]
+
+
+def test_older_catalogue_does_not_reverse_live_market_availability() -> None:
+    fid = "ufo:mtch:catalogue-flags"
+    sync = LiveSync(clock=lambda: 105.0)
+    _tracked(sync, fid, 100.0)
+    _live(sync, fid, 100.0)
+    snapshot = [_mk(fid, "m", 2.4)]
+    sync.apply_snapshot(fid, snapshot, 100.2, 101.0)
+    sync.on_frame(103.0)
+    for rest_flag, ws_flag in ((False, True), (True, False)):
+        rest = parse_fixture(_fx_dict(fid, has_markets=rest_flag), REST, 102.0)
+        sync.on_message(TOPIC_FIXTURES, _fx_msg(fid, has_markets=ws_flag), 103.0)
+        sync.apply_fixtures([rest], 104.0, complete=True)
+        assert bool(sync.views()) is ws_flag
 
 
 def test_runtime_subscription_priority() -> None:
@@ -1373,6 +1562,23 @@ def test_probe_ramp() -> None:
     assert "rate_limited" in report["stopped"]
     assert report["recommendation"]["last_clean"] == {"in_flight": 1, "min_interval": 0.5}
 
+    # Po STOP smú dobehnúť len už rozbehnuté requesty, nie zvyšok kroku či ďalší krok rampy.
+    for in_flight in (1, 4):
+        for status, error in ((401, "blocked"), (403, "blocked"), (429, "rate_limited"),
+                              (500, "server_error"), (None, "timeout"), (200, "invalid_json")):
+            calls = []
+
+            class RefusingHTTP:
+                def get(self, path, params=None, endpoint="other"):
+                    calls.append(path)
+                    return Result(False, status, None, error, 0.1, 0.0, 0.1)
+
+            report = probe.run_ramp(["ufo:mtch:p-1"], per_step=6,
+                                    steps=((in_flight, 0.5), (8, 0.25)), max_requests=12,
+                                    http_factory=lambda n, i: RefusingHTTP())
+            assert 1 <= len(calls) <= in_flight, (in_flight, status, error, calls)
+            assert len(report["steps"]) == 1 and error in report["stopped"]
+
     # tvrdý strop požiadaviek a prázdny vstup
     report = probe.run_ramp(["ufo:mtch:p-1"], per_step=5, steps=((1, 0.5), (2, 0.25), (4, 0.125)),
                             max_requests=6, http_factory=lambda n, i: _StepHTTP(0.1), clock=lambda: 1.0)
@@ -1380,6 +1586,32 @@ def test_probe_ramp() -> None:
     assert "limit" in report["stopped"]
     empty = probe.run_ramp([], per_step=5)
     assert empty["steps"] == [] and empty["recommendation"]["workers"] is None and empty["error"]
+
+
+def test_snapshot_detail_results():
+    fid, mid = "ufo:mtch:test-detail", "ufo:mkt:test-detail-1"
+    sync = LiveSync(stale_after=1000.0)
+
+    def details():
+        return sync.status(10.0)["snapshots"]["detail_results"]
+
+    _tracked(sync, fid, 1.0)
+    _live(sync, fid, 2.0)
+    assert details() == {"unconfirmed": 1, "nonempty": 0, "empty": 0, "failed": 0}
+    sync.apply_snapshot(fid, [{}], 2.5, 3.0)
+    assert not sync.views(3.0)[0].markets and details()["nonempty"] == 1
+
+    sync.on_message("/topic/offer/sk/market." + fid, _update_msg(_mk(fid, mid, 2.1)), 4.0)
+    sync.apply_snapshot(fid, {fid: []}, 4.1, 4.2)
+    assert sync.views(4.2)[0].markets and details()["empty"] == 1  # WS a REST sú nezávislé
+    sync.apply_snapshot(fid, {}, 5.0, 5.1)
+    assert sync.views(5.1)[0].markets and details()["failed"] == 1 and details()["empty"] == 0
+
+    sync.apply_snapshot(fid, [], 5.5, 5.6)
+    assert details()["empty"] == 1
+    sync.on_message(TOPIC_FIXTURES, _fx_msg(fid, has_markets=False), 6.0)
+    sync.on_message(TOPIC_FIXTURES, _fx_msg(fid), 7.0)
+    assert details()["unconfirmed"] == 1 and details()["empty"] == 0
 
 
 def _sub_count_ok(conn: _FakeWS, expected: int) -> bool:
@@ -1395,8 +1627,14 @@ def run() -> float:
     tests = (test_stomp_codec, test_stomp_fixture_frames, test_replay_ws_1310, test_ws_354_lifecycle,
              test_ehokej_line_change, test_race_ambiguity, test_stale_and_session, test_snapshot_schedule,
              test_first_sync_done, test_filters_and_counts, test_snapshot_inflight_and_priority, test_metrics,
-             test_runtime, test_runtime_failure_diagnostics_are_public,
+             test_snapshot_detail_results,
+             test_runtime, test_native_handshake_has_no_browser_identity, test_runtime_failure_diagnostics_are_public,
              test_runtime_refusal_stops_and_invalidates_prices, test_runtime_limits, test_runtime_concurrent_snapshots,
+             test_runtime_discards_snapshot_from_previous_session,
+             test_runtime_reconnect_does_not_queue_behind_old_request,
+             test_runtime_incomplete_catalogue_does_not_remove_known_fixture,
+             test_runtime_initial_snapshot_progresses_during_catalogue_refresh,
+             test_older_catalogue_does_not_reverse_live_market_availability,
              test_runtime_subscription_priority, test_probe_decisions, test_probe_ramp,
              test_probe_ws_capacity)
     logger = logging.getLogger("surebet.fortuna.live")

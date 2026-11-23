@@ -32,7 +32,7 @@ import random
 import threading
 import time
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
@@ -161,6 +161,7 @@ class _Fx:
     subscribed_at: float = 0.0
     synced_session: int | None = None  # číslo session, v ktorej bola prijatá snímka
     synced_at: float = 0.0
+    detail_result: str = "unconfirmed"
     window_until: float = 0.0        # t_resp + margin poslednej snímky (okno spoľahlivosti)
     markets: dict[str, Market] = field(default_factory=dict)
     last_ws: dict[str, float] = field(default_factory=dict)
@@ -171,7 +172,7 @@ class _Fx:
     snapshot_error: str | None = None
     snapshot_fail_at: float = 0.0
     snapshot_fail_count: int = 0
-    in_flight_at: float = 0.0            # rezervovaná snímka (žiadne duplicitné požiadavky)
+    in_flight: tuple[float, object] | None = None  # čas a vlastník rezervácie
 
 
 class LiveSync:
@@ -235,6 +236,7 @@ class LiveSync:
                 fx.subscribed_at = 0.0
                 fx.synced_session = None
                 fx.synced_at = 0.0
+                fx.detail_result = "unconfirmed"
                 fx.window_until = 0.0
                 fx.last_ws.clear()
                 fx.tombstones.clear()
@@ -242,7 +244,7 @@ class LiveSync:
                 fx.snapshot_error = None
                 fx.snapshot_fail_at = 0.0
                 fx.snapshot_fail_count = 0
-                fx.in_flight_at = 0.0
+                fx.in_flight = None
 
     def on_session_end(self, t: float, reason: str) -> None:
         """Spojenie skončilo: nič nie je použiteľné (surové dáta zostávajú pre raw())."""
@@ -257,11 +259,12 @@ class LiveSync:
                 fx.subscribed_at = 0.0
                 fx.synced_session = None
                 fx.synced_at = 0.0
+                fx.detail_result = "unconfirmed"
                 fx.window_until = 0.0
                 fx.last_ws.clear()
                 fx.tombstones.clear()
                 fx.ambiguous.clear()
-                fx.in_flight_at = 0.0
+                fx.in_flight = None
 
     def on_frame(self, t: float) -> None:
         """Prijetie akéhokoľvek rámu = dôkaz života spojenia."""
@@ -331,8 +334,10 @@ class LiveSync:
             fx.tombstones.clear()
             fx.ambiguous.clear()
             fx.synced_session = None
+            fx.detail_result = "unconfirmed"
             fx.subscribed = False
             fx.window_until = 0.0
+            fx.in_flight = None
             return
         if operation not in ("UPDATE", "CREATE"):
             self._skip["fixture_unknown_operation"] += 1
@@ -365,6 +370,7 @@ class LiveSync:
         if not was_ok and self._flags_ok(new):
             # zápas je opäť dostupný -> stará snímka sa nesmie použiť
             fx.synced_session = None
+            fx.detail_result = "unconfirmed"
             fx.window_until = 0.0
 
     def _market_message(self, fixture_id: str, body: Any, t: float) -> None:
@@ -446,7 +452,8 @@ class LiveSync:
             fx.game_time = game_time
 
     # ------------------------------------------------------------------ snímky
-    def apply_snapshot(self, fixture_id: str, body: Any, t_req: float, t_resp: float) -> None:
+    def apply_snapshot(self, fixture_id: str, body: Any, t_req: float, t_resp: float,
+                       *, reservation: object | None = None) -> None:
         """REST snímka trhov (subscribe -> buffer -> snímka) zlúčená s tým, čo prišlo cez WS."""
         with self._lock:
             fx = self._fx.get(fixture_id)
@@ -455,6 +462,9 @@ class LiveSync:
                 return
             if self._phase != "active" or not fx.subscribed:
                 self._skip["snapshot_before_subscribe"] += 1
+                return
+            if reservation is not None and (fx.in_flight is None or fx.in_flight[1] is not reservation):
+                self._skip["snapshot_superseded"] += 1
                 return
             if isinstance(body, list):
                 items: Any = body
@@ -508,39 +518,45 @@ class LiveSync:
                 self._reconcile.update(diffs)        # zmeškané WS správy = rozdiely proti snímke
             fx.synced_session = self._session_no
             fx.synced_at = t_resp
+            fx.detail_result = "nonempty" if items else "empty"
             fx.window_until = window_until
             fx.snapshot_error = None
             fx.snapshot_fail_count = 0
-            fx.in_flight_at = 0.0
+            fx.in_flight = None
             self._snapshots_ok += 1
             self._snapshot_latency.add(t_resp, max(0.0, (t_resp - t_req) * 1000.0))
             if first and fx.subscribed_at:
                 self._first_usable.add(t_resp, max(0.0, (t_resp - fx.subscribed_at) * 1000.0))
 
-    def snapshot_failed(self, fixture_id: str, t: float, error: str) -> None:
+    def snapshot_failed(self, fixture_id: str, t: float, error: str, *, reservation: object | None = None) -> None:
         with self._lock:
+            fx = self._fx.get(fixture_id)
+            if reservation is not None and (fx is None or fx.in_flight is None or fx.in_flight[1] is not reservation):
+                self._skip["snapshot_superseded"] += 1
+                return
             self._snapshots_failed += 1
             self._last_snapshot_error = f"{fixture_id}: {error}"
-            fx = self._fx.get(fixture_id)
             if fx is None:
                 return
             fx.snapshot_error = str(error)
+            fx.detail_result = "failed"
             fx.snapshot_fail_at = t
             fx.snapshot_fail_count += 1
-            fx.in_flight_at = 0.0
+            fx.in_flight = None
 
-    def snapshot_started(self, fixture_id: str, t: float) -> bool:
-        """Rezervácia snímky: kým sa nedokončí, ``snapshot_due`` ju preskočí (žiadne duplicity)."""
+    def snapshot_started(self, fixture_id: str, t: float) -> object | None:
+        """Rezervácia platí iba do zániku session, zápasu alebo vypršania snímky."""
         with self._lock:
             fx = self._fx.get(fixture_id)
             if fx is None or fx.deleted or not fx.subscribed or self._phase != "active":
                 self._skip["snapshot_start_unavailable"] += 1
-                return False
+                return None
             if self._inflight(fx, t):
                 self._skip["snapshot_start_duplicate"] += 1
-                return False
-            fx.in_flight_at = t
-            return True
+                return None
+            reservation = object()
+            fx.in_flight = (t, reservation)
+            return reservation
 
     def snapshots_in_flight(self, now: float | None = None) -> int:
         """Počet rozbehnutých (rezervovaných) snímok."""
@@ -550,11 +566,11 @@ class LiveSync:
 
     def _inflight(self, fx: _Fx, now: float) -> bool:
         """Drží zápas rezervovanú snímku? Po ``inflight_timeout`` sa rezervácia uvoľní (mŕtve vlákno)."""
-        if not fx.in_flight_at:
+        if fx.in_flight is None:
             return False
-        if now - fx.in_flight_at <= self.inflight_timeout:
+        if now - fx.in_flight[0] <= self.inflight_timeout:
             return True
-        fx.in_flight_at = 0.0
+        fx.in_flight = None
         self._skip["snapshot_inflight_timeout"] += 1
         return False
 
@@ -607,7 +623,7 @@ class LiveSync:
                     self._tournaments[tournament.id] = tournament.name
 
     def apply_fixtures(self, fixtures: list[Fixture], t: float, complete: bool) -> None:
-        """REST objavovanie LIVE zápasov. complete=True smie odstrániť zápasy, ktoré v objave chýbajú."""
+        """REST objavovanie od času t; novšiu zmenu z WS nesmie prepísať ani odstrániť."""
         with self._lock:
             self._discovery_runs += 1
             seen: set[str] = set()
@@ -628,15 +644,20 @@ class LiveSync:
                     continue
                 if fx.deleted:
                     continue                          # zmazaný cez WS zostáva zmazaný
+                fx.from_discovery = True
+                if fx.fixture.source == WS and fx.fixture.received_at > min(t, fixture.received_at or t):
+                    continue
                 was_ok = self._flags_ok(fx.fixture)
                 fx.fixture = fixture
-                fx.from_discovery = True
                 fx.league = self._tournaments.get(fixture.tournament_id)
                 if not was_ok and self._flags_ok(fixture):
                     fx.synced_session = None
+                    fx.detail_result = "unconfirmed"
                     fx.window_until = 0.0
             if complete:
-                for fid in [fid for fid, fx in self._fx.items() if fx.from_discovery and fid not in seen]:
+                for fid in [fid for fid, fx in self._fx.items()
+                            if fx.from_discovery and fid not in seen
+                            and (fx.fixture.source != WS or fx.fixture.received_at <= t)]:
                     del self._fx[fid]
                     self._discovery_removed += 1
 
@@ -709,7 +730,10 @@ class LiveSync:
             markets = ambiguous = tombstones = 0
             in_flight = 0
             initial_pending = 0
+            detail_results = dict.fromkeys(("unconfirmed", "nonempty", "empty", "failed"), 0)
             for fx in self._fx.values():
+                if not fx.deleted:
+                    detail_results[fx.detail_result] += 1
                 markets += len(fx.markets)
                 ambiguous += len(fx.ambiguous)
                 tombstones += len(fx.tombstones)
@@ -746,7 +770,8 @@ class LiveSync:
                               "changed": self._reconcile["changed"], "added": self._reconcile["added"],
                               "removed": self._reconcile["removed"]},
                 "snapshots": {"ok": self._snapshots_ok, "failed": self._snapshots_failed,
-                              "in_flight": in_flight, "last_error": self._last_snapshot_error},
+                              "in_flight": in_flight, "last_error": self._last_snapshot_error,
+                              "detail_results": detail_results},
                 "discovery": {"runs": self._discovery_runs, "removed": self._discovery_removed},
                 "tournaments": len(self._tournaments),
                 "issues": self._issues.as_dict(),
@@ -825,7 +850,8 @@ class LiveSync:
             "synced": fx.synced_session == self._session_no, "synced_at": fx.synced_at or None,
             "window_until": fx.window_until or None, "usable": not reasons, "unusable": reasons,
             "score": fx.score, "clock": fx.game_time, "snapshot_error": fx.snapshot_error,
-            "snapshot_fail_count": fx.snapshot_fail_count, "in_flight_at": fx.in_flight_at or None,
+            "detail_result": fx.detail_result,
+            "snapshot_fail_count": fx.snapshot_fail_count, "in_flight_at": fx.in_flight[0] if fx.in_flight else None,
             "markets": {mid: _market_raw(m) for mid, m in fx.markets.items()},
             "tombstones": dict(fx.tombstones), "ambiguous": sorted(fx.ambiguous),
             "last_ws": {mid: t for mid, t in fx.last_ws.items()},
@@ -910,6 +936,7 @@ class FortunaLive:
         self._running = False
         self._conn: Any = None
         self._pool: ThreadPoolExecutor | None = None
+        self._pending_snapshots: set[Future] = set()   # iba REST plánovač; del/session reset neuvoľní worker
         self._threads: list[threading.Thread] = []
         self._sub_lock = threading.Lock()
         self._subs: dict[str, str] = {}       # topic -> subscription id (aktuálna session)
@@ -924,6 +951,7 @@ class FortunaLive:
         self._terminal_reason: str | None = None
         self._last_frame = 0.0
         self._last_error: str | None = None
+        self._handshake_failure: dict | None = None
         self._last_diag = 0.0
         self._stats: Counter = Counter()
         self._discovery: dict[str, Any] = {"runs": 0, "failed": 0, "fixtures": 0, "tournaments": 0,
@@ -983,6 +1011,7 @@ class FortunaLive:
                 "url": self._current_url,
                 "state": state["state"],
                 "last_error": self._last_error,
+                "handshake_failure": self._handshake_failure,
                 "terminal_reason": self._terminal_reason,
                 "counters": dict(self._stats),
                 "subscriptions": {"total": len(subs), "market": market_subs, "overflow": overflow,
@@ -1031,13 +1060,28 @@ class FortunaLive:
                 self._last_error = type(exc).__name__
                 if isinstance(status, int) and 100 <= status <= 599:
                     self._last_error += f": HTTP {status}"
+                    headers = getattr(exc, "resp_headers", None) or {}
+                    allowed = {"server", "cf-ray", "cf-mitigated", "content-type"}
+                    safe_headers = {key.lower(): value for key, value in headers.items()
+                                    if key.lower() in allowed and isinstance(value, str)
+                                    and len(value) <= 160 and value.isascii() and value.isprintable()}
+                    body = getattr(exc, "resp_body", None)
+                    self._handshake_failure = {
+                        "status": status, "headers": safe_headers,
+                        "body_bytes": len(body.encode("utf-8")) if isinstance(body, str)
+                        else len(body) if isinstance(body, bytes) else None,
+                    }
                     if status in (401, 403, 429):
                         self._session_end_reason = f"ws_http_{status}"
+                        self._terminal_reason = self._session_end_reason
+                    elif safe_headers.get("cf-mitigated", "").lower() == "challenge":
+                        self._session_end_reason = "ws_challenge"
                         self._terminal_reason = self._session_end_reason
                 self._stats["ws_errors"] += 1
                 fails = self._stats["ws_errors"]
                 if fails in (1, 5) or fails % 50 == 0:      # prvý výskyt + periodické zhrnutie
-                    log.warning("Fortuna LIVE WS: %s (%d. výskyt)", self._last_error, fails)
+                    log.warning("Fortuna LIVE WS: %s (%d. výskyt), handshake=%s",
+                                self._last_error, fails, self._handshake_failure)
             reason = self._session_end_reason or "error"
             self.sync.on_session_end(self.clock(), reason)
             self._withdraw_all()
@@ -1059,17 +1103,21 @@ class FortunaLive:
 
     def _ws_session(self) -> None:
         self._session_end_reason: str | None = None
+        self._handshake_failure = None
         if self.info_url and self.info_fetch is not None:
             try:
                 info = self.info_fetch(f"{self.info_url}?t={int(self.clock() * 1000)}")
                 status = info.status if isinstance(info, Result) else getattr(info, "status_code", None)
                 error = info.error if isinstance(info, Result) else None
-                if status in (401, 403, 429) or error in ("blocked", "stopped"):
+                challenge = (getattr(info, "headers", None) or {}).get("cf-mitigated", "").lower() == "challenge"
+                if status in (401, 403, 429) or error in ("blocked", "stopped") or challenge:
                     if error != "stopped":     # vyčerpaný rozpočet nie je neúspešný HTTP pokus
                         self._stats["info_failed"] += 1
-                    self._session_end_reason = f"info_http_{status}" if status else f"info_{error}"
+                    self._session_end_reason = ("info_challenge" if challenge else
+                                                f"info_http_{status}" if status else f"info_{error}")
                     self._terminal_reason = self._session_end_reason
-                    self._last_error = f"info GET: HTTP {status}" if status else f"info GET: {error}"
+                    self._last_error = ("info GET: challenge" if challenge else
+                                        f"info GET: HTTP {status}" if status else f"info GET: {error}")
                     return
                 if isinstance(info, Result) and not info.ok:
                     self._stats["info_failed"] += 1
@@ -1260,7 +1308,7 @@ class FortunaLive:
 
     # ------------------------------------------------------------------ REST vlákno
     def _worker_loop(self) -> None:
-        """Objavovanie a plánovanie snímok; samotné požiadavky robí pool (nie toto vlákno)."""
+        """Snímky majú pri objavovaní priestor v tom istom HTTP pruhu."""
         last_discovery: float | None = None
         while not self._stop.is_set():
             try:
@@ -1287,13 +1335,21 @@ class FortunaLive:
                 self._last_error = f"worker {type(exc).__name__}: {exc}"
                 log.warning("Fortuna LIVE worker: %s", self._last_error)
                 scheduled = 0
-            if not scheduled and not self.sync.snapshots_in_flight():
+            if not scheduled and not self._pending_snapshots:
                 break
         self._wait(left)
 
+    def _discover_get(self, path: str, params: dict, *, endpoint: str) -> Result:
+        # Jeden slot zostáva pre katalóg; pri jednom workeri sa obidve úlohy striedajú.
+        self._snapshots(max_pending=max(1, self.snapshot_workers - 1))
+        if self.snapshot_workers == 1 and self._pending_snapshots:
+            wait(self._pending_snapshots)
+        return self.http.get(path, params=params, endpoint=endpoint)
+
     def _discover(self) -> None:
-        result = self.http.get("/structure/api/v1_0/live/sports", params={"timeFilter": "live"},
-                               endpoint="live-sports")
+        started = self.clock()
+        result = self._discover_get("/structure/api/v1_0/live/sports", params={"timeFilter": "live"},
+                                    endpoint="live-sports")
         self._discovery["runs"] += 1
         self._discovery["last_at"] = self.clock()
         if not result.ok:
@@ -1301,53 +1357,76 @@ class FortunaLive:
             self._discovery["last_error"] = f"live sports: {result.error}"
             self._discovery["complete"] = False
             return
-        raw_sports = result.data if isinstance(result.data, list) else []
-        sports = [sport for sport in (parse_sport(item) for item in raw_sports) if sport is not None]
+        if not isinstance(result.data, list):
+            self._discovery["failed"] += 1
+            self._discovery["last_error"] = "live sports: neplatný zoznam"
+            self._discovery["complete"] = False
+            return
+        sports = [sport for sport in (parse_sport(item) for item in result.data) if sport is not None]
+        complete = len(sports) == len(result.data)
+        self._discovery["last_error"] = None if complete else "live sports: neplatná položka"
         if self.sports:
             sports = [sport for sport in sports if sport.id in self.sports]
         tournaments: dict[str, Any] = {}
-        complete = True
         for sport in sports:
+            if self._stop.is_set():
+                return
             if sport.fixtures_count == 0:
                 continue
-            listed = self.http.get(f"/structure/api/v1_0/live/sport/{sport.id}/tournaments",
-                                   params={"categories": "true", "timeFilter": "live"},
-                                   endpoint="live-tournaments")
+            listed = self._discover_get(f"/structure/api/v1_0/live/sport/{sport.id}/tournaments",
+                                        params={"categories": "true", "timeFilter": "live"},
+                                        endpoint="live-tournaments")
             if not listed.ok:
                 complete = False
                 self._discovery["last_error"] = f"turnaje {sport.id}: {listed.error}"
                 continue
-            data = listed.data if isinstance(listed.data, dict) else {}
-            for item in data.get("tournaments") or []:
+            data = listed.data.get("tournaments") if isinstance(listed.data, dict) else None
+            if not isinstance(data, list):
+                complete = False
+                self._discovery["last_error"] = f"turnaje {sport.id}: neplatný zoznam"
+                continue
+            for item in data:
                 tournament = parse_tournament(item)
-                if tournament is not None:
+                if tournament is None:
+                    complete = False
+                    self._discovery["last_error"] = f"turnaje {sport.id}: neplatná položka"
+                else:
                     tournaments.setdefault(tournament.id, tournament)
         fixtures: list[Fixture] = []
         issues = Issues()
         for tournament in tournaments.values():
+            if self._stop.is_set():
+                return
             if not tournament.fixtures_count:
                 continue                     # prázdne turnaje (len outrighty) sa neťahajú
-            matches = self.http.get(f"/structure/api/v1_0/live/tournament/{tournament.id}/matches",
-                                    params={"timeFilter": "live"}, endpoint="live-matches")
+            matches = self._discover_get(f"/structure/api/v1_0/live/tournament/{tournament.id}/matches",
+                                         params={"timeFilter": "live"}, endpoint="live-matches")
             if matches.not_found:
                 continue                     # 404 = turnaj nemá žiadny LIVE zápas
             if not matches.ok:
                 complete = False
                 self._discovery["last_error"] = f"zápasy {tournament.id}: {matches.error}"
                 continue
-            data = matches.data if isinstance(matches.data, dict) else {}
+            data = matches.data.get("fixtures") if isinstance(matches.data, dict) else None
+            if not isinstance(data, list):
+                complete = False
+                self._discovery["last_error"] = f"zápasy {tournament.id}: neplatný zoznam"
+                continue
             at = matches.finished_at or self.clock()
-            for item in data.get("fixtures") or []:
+            for item in data:
                 fixture = parse_fixture(item, REST, at, issues)
-                if fixture is not None:
+                if fixture is None:
+                    complete = False
+                    self._discovery["last_error"] = f"zápasy {tournament.id}: neplatná položka"
+                else:
                     fixtures.append(fixture)
         self.sync.apply_tournaments(list(tournaments.values()))
-        self.sync.apply_fixtures(fixtures, self.clock(), complete=complete)
+        self.sync.apply_fixtures(fixtures, started, complete=complete)
         self.sync.merge_issues(issues)
         self._discovery.update({"fixtures": len(fixtures), "tournaments": len(tournaments), "complete": complete})
         self._stats["discovery_ok"] += 1
 
-    def _snapshots(self) -> int:
+    def _snapshots(self, *, max_pending: int | None = None) -> int:
         """Naplánuje snímky do poolu: najviac ``snapshot_workers`` naraz a bez duplicít.
 
         Vracia počet naplánovaných snímok (0 = nič voľné alebo nič splatné).
@@ -1355,20 +1434,26 @@ class FortunaLive:
         pool = self._pool
         if pool is None:
             return 0
+        pending = self._pending_snapshots
+        pending.difference_update(tuple(job for job in pending if job.done()))
+        free = (self.snapshot_workers if max_pending is None else max_pending) - len(pending)
+        if free <= 0:
+            return 0
         now = self.clock()
-        free = self.snapshot_workers - self.sync.snapshots_in_flight(now)
         scheduled = 0
         for fixture_id in self.sync.snapshot_due(now):
             if free <= 0 or self._stop.is_set():
                 break
-            if not self.sync.snapshot_started(fixture_id, now):
+            reservation = self.sync.snapshot_started(fixture_id, now)
+            if reservation is None:
                 continue
             try:
-                future = pool.submit(self._snapshot_one, fixture_id)
+                future = pool.submit(self._snapshot_one, fixture_id, reservation)
             except RuntimeError:              # pool už je zatvorený (stop)
-                self.sync.snapshot_failed(fixture_id, now, "stopped")
+                self.sync.snapshot_failed(fixture_id, now, "stopped", reservation=reservation)
                 break
-            future.add_done_callback(lambda fut, fid=fixture_id: self._snapshot_done(fid, fut))
+            pending.add(future)
+            future.add_done_callback(lambda fut, fid=fixture_id, token=reservation: self._snapshot_done(fid, fut, token))
             self._count("snapshots_scheduled")
             free -= 1
             scheduled += 1
@@ -1379,29 +1464,31 @@ class FortunaLive:
         with self._stats_lock:
             self._stats[key] += n
 
-    def _snapshot_one(self, fixture_id: str) -> None:
+    def _snapshot_one(self, fixture_id: str, reservation: object) -> None:
         """Jedna REST snímka (beží v poole; stav mení výlučne cez LiveSync pod jeho zámkom)."""
         result = self.http.get(f"/markets/api/v1_0/fixture/{fixture_id}/markets", endpoint="detail")
         if result.ok:
             started = result.started_at or self.clock()
             finished = result.finished_at or self.clock()
-            self.sync.apply_snapshot(fixture_id, result.data, started, finished)
+            self.sync.apply_snapshot(fixture_id, result.data, started, finished, reservation=reservation)
             self._count("snapshots_ok")
         else:
-            self.sync.snapshot_failed(fixture_id, self.clock(), result.error or f"http {result.status}")
+            self.sync.snapshot_failed(fixture_id, self.clock(), result.error or f"http {result.status}",
+                                      reservation=reservation)
             self._count("snapshots_failed")
 
-    def _snapshot_done(self, fixture_id: str, future: Any) -> None:
+    def _snapshot_done(self, fixture_id: str, future: Any, reservation: object) -> None:
         """Neočakávaná chyba snímky = okamžité uvoľnenie rezervácie (inak by čakala na inflight_timeout)."""
         if future.cancelled():
-            self.sync.snapshot_failed(fixture_id, self.clock(), "cancelled")
+            self.sync.snapshot_failed(fixture_id, self.clock(), "cancelled", reservation=reservation)
             return
         exc = future.exception()
         if exc is None:
             return
         self._count("snapshot_errors")
         log.warning("Fortuna LIVE snímka %s: %s: %s", fixture_id, type(exc).__name__, exc)
-        self.sync.snapshot_failed(fixture_id, self.clock(), f"internal: {type(exc).__name__}")
+        self.sync.snapshot_failed(fixture_id, self.clock(), f"internal: {type(exc).__name__}",
+                                  reservation=reservation)
 
     # ------------------------------------------------------------------ pomocné
     def _touch(self) -> None:
@@ -1443,7 +1530,9 @@ class FortunaLive:
 def _default_ws_factory(url: str) -> Any:
     if _websocket is None:                    # pragma: no cover
         raise RuntimeError("chýba websocket-client (pip install websocket-client)")
-    return _websocket.create_connection(url, timeout=10)
+    return _websocket.create_connection(
+        url, timeout=10, suppress_origin=True,
+        header={"User-Agent": "surebet-scanner (native Python collector)"})
 
 
 def _http_info(url: str) -> Any:

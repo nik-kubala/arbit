@@ -20,13 +20,15 @@ Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z ver
 
 ## PRE-MATCH
 
-1. `sports?timeFilter=all` (každých 5 min) → pre každý šport s `MATCHES` a `fixturesCount > 0`
-   `sport/{id}/tournaments?categories=true&timeFilter=all` (3 min) → pre turnaj s `MATCHES`
-   `tournament/{id}/matches?timeFilter=all` (pri zmene `fixturesCount`, inak 15 min).
+1. `sports?timeFilter=all` (5 min) → pre kladný `fixturesCount` a `MATCHES`/`OUTRIGHTS`
+   `sport/{id}/tournaments?categories=true&timeFilter=all` (3 min). Podľa `features` turnaja
+   sa načíta `tournament/{id}/matches` a/alebo `tournament/{id}/outrights` (15 min alebo zmena počtu).
+   `RACES` sa objavujú cez `sport/{id}/races` (3 min), aj s hierarchiou súťaží.
 2. Šport sa berie zo zápasu (`ufo:sprt:35` eHokej v hokejovom turnaji ostáva eHokej). Mapovanie na
    šport scannera je podľa ID (nie `type` – Kriket má `baseball`); ostatné športy `fortuna-<seo>`.
-3. Kontrola počtov: deklarované `fixturesCount` vs. prijaté zápasy. Rozdiel pri turnaji s `OUTRIGHTS`
-   je podľa HAR outright položka (hypotéza), inak `complete=False` s dôvodom.
+3. Kontrola počtov: deklarované `fixturesCount` vs. zjednotenie zoznamov turnaja. Vetvy sa obnovujú
+   samostatne, takže zmena v `/matches` neodstráni outright. Chyby alebo nesúlad sú viditeľné v stave.
+   Outright/dostih s minulým časom štartu zostáva v ponuke, kým ho zdroj ešte uvádza ako PREMATCH.
 4. Trhy majú dva kanály s vlastným časom snímky:
    - **detail** `fixture/{id}/markets` – všetky trhy zápasu, nahradí celú sadu (PRE-MATCH overené: 166, 214
      aj 1 704 trhov); pri 404/neplatnej odpovedi automatický prechod na prehľad,
@@ -59,10 +61,13 @@ req/s, `overloaded`, odhad plného prechodu) + `http.metrics` (req/s, MB/s, late
 ### Výkon a kapacita
 
 Priepustnosť = min(strop rýchlosti `1/FORTUNA_MIN_INTERVAL`, `FORTUNA_WORKERS`/latencia, CPU parsera
-≈ 300 detailov/s na jedno jadro). Pri predvolenom `FORTUNA_MIN_INTERVAL=0.5` rozhoduje strop 2 req/s:
-plný prechod detailov 2 500 zápasov ≈ 21 min bez ohľadu na súbežnosť. Zrýchlenie prinesie až zvýšenie
-rýchlosti po meraní R9 a väčšia dávka prehľadu po R2. Kapacitný model (`python -m surebet.fortuna.bench
-model`, 2 500 zápasov, mix 60 % malých / 35 % stredných / 5 % veľkých detailov):
+≈ 300 detailov/s na jedno jadro). Po autorizovanej R9 rampe 18. 11. 2026 sú predvolené hodnoty adaptéra
+`FORTUNA_MIN_INTERVAL=0.25`, `FORTUNA_WORKERS=2`: najviac 4 req/s, polovica čistej rampy 8 req/s.
+Samotných 2 500 detailov tak potrebuje najmenej 625 s, bez objavovania a obnovy. Existujúca `.env` môže
+ponechať staré tempo; ďalšie zvýšenie alebo väčšia dávka prehľadu potrebujú vlastné meranie R9/R2.
+Výsledky reálneho zberu sú v `surebet/bookmakers/fortuna/VERIFICATION.md`. Nasleduje starší syntetický
+kapacitný model (`python -m surebet.fortuna.bench model`, 2 500 zápasov, mix 60 % malých / 35 % stredných /
+5 % veľkých detailov); nie nameraná kapacita Fortuny:
 
 | rýchlosť | plný prechod detailov | prechod prehľadu, dávka 10 | preťaženie `balanced` (dávka 10) |
 |---|---|---|---|
@@ -133,7 +138,7 @@ Neoverené (vyžaduje reálny web alebo nový HAR):
 - bezpečná súbežnosť a rýchlosť REST (bez hlavičiek limitov; postupné meranie R9),
 - kapacita WebSocketu (počet odberov `market.*` na spojenie, R10), správanie heartbeatov servera pri tichu,
 - ID typov trhov a pravidlá vyhodnotenia mimo hokeja (futbal/tenis/basketbal/st. tenis: názov z produkcie),
-- `0w-04` handicap (riadny čas?), význam `fixturesCount` rozdielu (outrighty), skóre futbalu v miniscoreboarde.
+- `0w-04` handicap (riadny čas?), vyhodnotenie outrightov a dostihov, skóre futbalu v miniscoreboarde.
 
 ## Kontrolované overenie na reálnom webe
 
@@ -141,7 +146,7 @@ Každý krok má uvedený počet požiadaviek a pri 403/429 okamžite končí. L
 
 | Krok | Príkaz | Požiadavky | Rozhodnutie |
 |---|---|---|---|
-| R1 objavovanie | `python -m surebet.fortuna.probe r1 --top 5 --out /tmp/fortuna-r1.json` | ≈ 11 | počty sedia s webom; rozdiel = outrighty? |
+| R1 objavovanie | `python -m surebet.fortuna.probe r1 --top 5 --out /tmp/fortuna-r1.json` | ≈ 11 | kontrola počtov zápasovej vetvy (staršia sonda, nie audit všetkých vetiev) |
 | R2 batching | `python -m surebet.fortuna.probe r2 --n 20 --out /tmp/fortuna-r2.json` (+ `--max-batch 50`) | ≈ 25 | dávky 2/10/20 vs. samostatné; `recommendation.overview_batch` → `FORTUNA_OVERVIEW_BATCH` |
 | R3 inventár | `python -m surebet.fortuna.probe r3 --top 5 --out /tmp/fortuna-r3.json` | ≈ 20 | typy trhov naprieč športmi (PRE-MATCH detail je už overený) |
 | R4 nové HAR | ručne v Chrome: detail zápasu futbal, tenis, basketbal, st. tenis, volejbal, hádzaná (PRE-MATCH aj LIVE) | – | `probe har súbor.har` → nové pravidlá + testy |

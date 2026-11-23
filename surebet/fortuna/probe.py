@@ -39,14 +39,14 @@ import sys
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..ingestion.transport import stomp
 from ..ingestion.transport.http import Result
 from .api import BASE, FortunaHTTP
-from .live import latency_stats
+from .live import _default_ws_factory, latency_stats
 from .parse import parse_markets
 
 try:                                       # websocket-client je voliteľný (injektovaný ws_factory ho nepotrebuje)
@@ -410,13 +410,23 @@ def _ramp_step(http: Any, ids: Sequence[str], count: int, in_flight: int, interv
     results: list[Result] = []
     stopped: str | None = None
     with ThreadPoolExecutor(max_workers=max(1, in_flight)) as pool:
-        futures = [pool.submit(http.get, f"/markets/api/v1_0/fixture/{ids[i % len(ids)]}/markets",
-                               None, "detail") for i in range(count)]
-        for future in as_completed(futures):
-            result = future.result()
-            results.append(result)
-            if stopped is None:
-                stopped = stop_reason(result, timeouts=True)
+        submitted = min(count, max(1, in_flight))
+        pending = {pool.submit(http.get, f"/markets/api/v1_0/fixture/{ids[i % len(ids)]}/markets",
+                               None, "detail") for i in range(submitted)}
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                result = future.result()
+                results.append(result)
+                if stopped is None:
+                    stopped = stop_reason(result, timeouts=True) or (result.error if not result.ok else None)
+            if stopped:
+                continue                 # dobehnú len už rozbehnuté požiadavky, frontu nedopĺňame
+            for _ in range(min(len(done), count - submitted)):
+                pending.add(pool.submit(http.get,
+                                        f"/markets/api/v1_0/fixture/{ids[submitted % len(ids)]}/markets",
+                                        None, "detail"))
+                submitted += 1
     latencies = [r.elapsed * 1000.0 for r in results if r.ok]
     stats = latency_stats(latencies)
     return {"in_flight": in_flight, "min_interval": interval, "requests": len(results),
@@ -660,13 +670,6 @@ def _stomp_frames(raw: Any) -> list:
     return out
 
 
-def _ws_connect(url: str) -> Any:
-    """Predvolené spojenie pre r10 (proti 127.0.0.1 ju použijú len testy s injektovanou továrňou)."""
-    if _websocket is None:                # pragma: no cover
-        raise RuntimeError("chýba websocket-client (pip install websocket-client)")
-    return _websocket.create_connection(url, timeout=10)
-
-
 def r10(p: Probe, sports: list[str], max_subs: int, hold: float, ws_base: str,
         ws_factory: Callable[[str], Any] | None = None, clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep) -> dict:
@@ -680,7 +683,7 @@ def r10(p: Probe, sports: list[str], max_subs: int, hold: float, ws_base: str,
         return report
     url = (ws_base.rstrip("/") + f"/{random.randint(100, 999)}/"
            + "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8)) + "/websocket")
-    report.update(ws_capacity(ids, url, steps, hold, ws_factory or _ws_connect, clock, sleep))
+    report.update(ws_capacity(ids, url, steps, hold, ws_factory or _default_ws_factory, clock, sleep))
     return report
 
 

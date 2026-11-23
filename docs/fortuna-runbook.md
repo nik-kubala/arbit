@@ -22,8 +22,8 @@ odbery a snímky až ako druhé, takže obnova bola menej častá.
 Ďalšie dôvody pomalšej obnovy LIVE (všetky sú v kóde zámerne):
 
 - **WS posúva len zmeny** – Fortuna tlačí nový kurz okamžite, ale len keď sa zmenil.
-- **REST snímky/dorovnanie** majú strop: `FORTUNA_LIVE_MIN_INTERVAL` (0,5 s) ×
-  `FORTUNA_LIVE_SNAPSHOT_WORKERS` (2) ≈ 4 snímky/s. Pri veľa zápasoch celé kolo trvá dlhšie.
+- **REST snímky/dorovnanie** zdieľajú tempo LIVE katalógu: `FORTUNA_LIVE_MIN_INTERVAL` (0,5 s)
+  znamená najviac 2 GET/s; `FORTUNA_LIVE_SNAPSHOT_WORKERS=2` kryje súbežnosť, nie 4 GET/s.
 - **Dorovnanie** po strate WS správy čaká do `FORTUNA_LIVE_RECONCILE_SEC` (90 s).
 - **Ticho na WS dlhšie ako 25 s** (`FORTUNA_LIVE_STALE_SEC`) = kurz sa nepoužije,
   kým príde nová správa alebo snímka. To je poistka proti starým kurzom, chyba to nie je.
@@ -42,8 +42,8 @@ BOOKMAKERS=fortuna
 FORTUNA_SPORTS=
 FORTUNA_TOURNAMENTS=
 FORTUNA_MODE=balanced
-FORTUNA_MIN_INTERVAL=0.5
-FORTUNA_WORKERS=4
+FORTUNA_MIN_INTERVAL=0.25
+FORTUNA_WORKERS=2
 FORTUNA_OVERVIEW_BATCH=2
 FORTUNA_OVERVIEW_REFRESH=1
 
@@ -59,6 +59,11 @@ FORTUNA_LIVE_MAX_FIXTURES=500
 LIVE_ENABLED=1
 LIVE_SPORTS=soccer,esports,icehockey,tennis,basketball,table-tennis,volleyball,handball
 ```
+
+Natívny PREMATCH zahŕňa doložené vetvy zápasov, outrightov a dostihov. Outrighty a dostihy sa
+zobrazujú v Inspectore, ale bez sémantiky sa nepoužijú v arbitráži. `FORTUNA_LIVE_MAX_FIXTURES=500`
+je konfiguračný strop počtu odberov, nie nameraná kapacita. Pozri
+[`VERIFICATION.md`](../surebet/bookmakers/fortuna/VERIFICATION.md) pre pokrytie a výsledky meraní.
 
 Dostupné názvy športov pre `LIVE_SPORTS` (a ich ID Fortuny pre `FORTUNA_LIVE_SPORTS`,
 ak by si niekedy predsa len chcel zúžiť zber):
@@ -144,6 +149,13 @@ Sledovanie stavu LIVE počas behu:
 - `adapter.live.ws.subscriptions.overflow` = 0 (inak zvýš `FORTUNA_LIVE_MAX_FIXTURES`),
 - `adapter.live.sync.metrics` = latencia snímok a správy/min (tu vidíš, ako často sa to reálne obnovuje),
 - `adapter.prematch.http.metrics` = počet 429/5xx (tu spoznáš preťaženie).
+- `adapter.prematch.coverage.detail_results` (všetky oprávnené PREMATCH udalosti) a
+  `adapter.live.sync.snapshots.detail_results` (známe nezmazané LIVE udalosti v aktuálnej relácii)
+  rozlišujú posledný výsledok REST detailu: `empty` = HTTP úspech s doslova prázdnym zoznamom,
+  `nonempty` = neprázdny surový zoznam, `failed` = zlyhanie alebo nesprávny tvar detailu,
+  `unconfirmed` = bez výsledku. Úspešný PREMATCH prehľad nenahrádza potvrdenie detailu.
+  Počty nemenia menovateľ katalógu, nehovoria o počte stávkovateľných cien a LIVE `empty`
+  môže súbežne existovať s trhmi prijatými cez WS.
 
 ---
 
@@ -161,9 +173,9 @@ Sledovanie stavu LIVE počas behu:
 |---|---|---|
 | Šport vôbec nie je v paneli | nie je v `LIVE_SPORTS` | doplň ho tam (sekcia 2) |
 | Kurzy sa menia len každých ~90 s | dorovnanie REST po strate WS správy | normálne správanie; častejšie idú zmeny priamo z WS |
-| Všetko stojí, `ws.state` nie je CONNECTED | WS sa odpojil / ticho > 25 s | počkaj na reconnect; kontrola siete |
-| `http.metrics` ukazuje 429/503 | príliš rýchle sťahovanie | skontroluj `FORTUNA_MIN_INTERVAL` a `SNAPSHOT_WORKERS` |
-| 403 a sťahovanie stojí | Fortuna blok | čakaj 15 min (`block_pause`), zníž rýchlosť |
+| Všetko stojí, `ws.state` nie je CONNECTED, bez `terminal_reason` | WS sa odpojil / ticho > 25 s | kontrola siete; prechodná chyba umožní reconnect a nové REST snímky |
+| `http.metrics` ukazuje 429/503 | odmietnutie alebo preťaženie servera | zastav meranie; nezvyšuj tempo, rešpektuj `Retry-After`, pred ďalším behom vyhodnoť príčinu |
+| 401/403/challenge alebo `ws.terminal_reason` | terminálne odmietnutie prístupu | zastav beh; žiadne opakované varianty handshake, iné identity ani obchádzanie |
 | PRE-MATCH mešká, `schedule.overloaded` | viac zápasov ako kapacita | zníž počet športov v `FORTUNA_SPORTS`, alebo prijmi pomalšiu obnovu |
 
 ---

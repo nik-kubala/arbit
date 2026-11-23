@@ -231,6 +231,8 @@ def market(fixture: fm.Fixture, m: fm.Market, confirmed_at: float | None = None,
            max_age: float | None = None) -> Market:
     if m.fixture_id != fixture.id:
         sem, roles, note = None, {}, "trh iného zápasu"
+    elif fixture.id.startswith(("ufo:otrt:", "ufo:race:")):
+        sem, roles, note = None, {}, "vyhodnotenie nezápasovej ponuky neoverené"
     else:
         sem, roles, note = classify(fixture, m)
     extra = {k: v for k, v in (("type_name", m.market_type_name), ("kind", m.kind), ("variant", m.variant),
@@ -262,8 +264,10 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
     markets = tuple(markets)
     sport = SPORTS.get(fx.sport_id or "")
     closed = _closed_reason(fx, markets, live)
+    # `totalMarketCount` je v záznamoch iba 0/1 (príznak ponuky), nie počet trhov – nesie sa len ako provenance
     extra = {k: v for k, v in (("category_id", fx.category_id), ("kind", fx.kind), ("status", fx.status),
                                ("has_markets", fx.has_markets), ("closed_reason", closed),
+                               ("total_market_count", fx.total_market_count),
                                ("sportradar_ids", list(fx.sportradar_ids) or None)) if v is not None}
     return Fixture(
         id=fx.id, name=fx.name, sport_raw=fx.sport_id or fx.sport_seo or "unknown", confirmed_at=confirmed_at,

@@ -22,6 +22,7 @@ import time
 from dataclasses import replace
 from typing import Any, Callable, Iterable
 
+from ...fortuna.prematch import NON_MATCH_PREFIXES
 from ...ingestion.adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
 from ...ingestion.contract import Batch, Coverage, Fixture, Health
 from . import INFO
@@ -199,10 +200,8 @@ class FortunaAdapter(Adapter):
     def _prematch_batch(self, status: dict, now: float) -> Batch:
         views = self._engine.views()
         items: list[Item] = []
-        declared_markets = 0
         seen: set[str] = set()
         for view in views:
-            declared_markets += int(getattr(view.fixture, "total_market_count", 0) or 0)
             if view.markets_at is None:                 # zápas bez prvej snímky trhov – nie je čo poslať
                 continue
             ages = self._ages(view, now)
@@ -212,14 +211,20 @@ class FortunaAdapter(Adapter):
             seen.add(view.fixture.id)
             items.append(Item(view.fixture.id, token, view.markets_at,
                               functools.partial(self._map_prematch, view, ages, token)))
-        batch = self._prematch.build(items, self._prematch_health(status),
-                                     self._prematch_coverage(status, declared_markets))
+        batch = self._prematch.build(items, self._prematch_health(status), self._prematch_coverage(status))
         self._mapped = {i: v for i, v in self._mapped.items() if i in seen}
         return batch
 
     def _ages(self, view, now: float) -> dict[str, float]:
+        f = view.fixture
+        start = f.start_ms / 1000 if f.start_ms is not None else None
+        crossed = start is not None and now >= start and f.id.startswith(NON_MATCH_PREFIXES)
         endpoints = {"detail"} | {m.endpoint for m in view.markets if m.endpoint}
-        return {ep: self._max_age(view.fixture, now, ep) for ep in sorted(endpoints)}
+        if not crossed:
+            return {ep: self._max_age(f, now, ep) for ep in endpoints}
+        times = {"detail": view.detail_at, "overview": view.overview_at}
+        return {ep: self._max_age(f, start - 0.001 if 0 < (times.get(ep) or 0) < start else now, ep)
+                for ep in endpoints}
 
     def _map_prematch(self, view, ages: dict[str, float], token: Any) -> Fixture:
         """Kontrakt zápasu; hotový objekt sa znovu použije, kým sa token nezmenil."""
@@ -236,7 +241,7 @@ class FortunaAdapter(Adapter):
         self._mapped[view.fixture.id] = (token, out)
         return out
 
-    def _prematch_coverage(self, status: dict, declared_markets: int) -> Coverage:
+    def _prematch_coverage(self, status: dict) -> Coverage:
         cfg = getattr(self._engine, "cfg", None)
         mode, markets = getattr(cfg, "mode", None), getattr(cfg, "markets", None)
         sports = tuple(getattr(cfg, "sports", ()) or ())
@@ -254,12 +259,16 @@ class FortunaAdapter(Adapter):
             gaps.append("detail Fortuny nefunguje – zbierajú sa len hlavné trhy z dávkového prehľadu")
         if self._live is None:
             gaps.append("FORTUNA_LIVE=0: LIVE zápasy sa nezbierajú")
-        sstat, tstat, fstat = status.get("sports") or {}, status.get("tournaments") or {}, status.get("fixtures") or {}
-        declared = {"sports": int(sstat.get("with_matches") or 0),
-                    "competitions": max(0, int(tstat.get("listed") or 0) - int(tstat.get("filtered") or 0)
-                                        - int(tstat.get("non_match") or 0)),
-                    "fixtures": int(fstat.get("prematch") or 0), "markets": declared_markets}
-        pending = {"fixtures": int(fstat.get("never_fetched") or 0)}
+        tstat, fstat = status.get("tournaments") or {}, status.get("fixtures") or {}
+        cov = status.get("coverage") or {}
+        # Menovateľ = známe PREMATCH zápasy a ich športy/turnaje. Katalóg športov a turnajov počíta aj čisto LIVE
+        # ponuku, ktorú PREMATCH kanál nezbiera; neprejdené zoznamy sú v `pending` a v `complete`.
+        declared = {"sports": int(fstat.get("prematch_sports") or 0),
+                    "competitions": int(fstat.get("prematch_tournaments") or 0),
+                    "fixtures": int(fstat.get("prematch") or 0)}
+        # čaká = nezačatý zápas bez prvej snímky; začatý PREMATCH sa už nesťahuje (čaká na znovunačítanie zoznamu)
+        pending = {"fixtures": max(0, int(cov.get("eligible") or 0) - int(cov.get("covered") or 0)),
+                   "competitions": int(tstat.get("never_fetched") or 0)}
         return Coverage(declared, pending, bool(status.get("complete")), tuple(gaps))
 
     # ------------------------------------------------------------------ LIVE
@@ -288,12 +297,14 @@ class FortunaAdapter(Adapter):
     def _live_health(self, status: dict) -> Health:
         if self._live is None:
             return Health(False, "stopped", ("LIVE runtime nie je nastavený",), HEALTH_TTL)
-        if not status.get("running"):
-            return Health(False, "stopped", ("LIVE runtime nebeží",), HEALTH_TTL)
         ws = status.get("ws") or {}
         terminal = ws.get("terminal_reason")
-        if terminal:
-            return Health(False, "blocked", (f"WS spojenie bolo zastavené ({terminal})",), HEALTH_TTL)
+        if terminal:                                 # zastavený runtime: dôvod (napr. ws_http_403) má prednosť
+            error = ws.get("last_error")
+            return Health(False, "blocked", (f"WS spojenie bolo zastavené ({terminal})",)
+                          + ((f"posledná chyba: {error}",) if error else ()), HEALTH_TTL)
+        if not status.get("running"):
+            return Health(False, "stopped", ("LIVE runtime nebeží",), HEALTH_TTL)
         state = str(ws.get("state") or "CONNECTING")
         if state != "CONNECTED":
             return Health(False, state.lower(), (f"WS spojenie nie je aktívne ({state})",), HEALTH_TTL)

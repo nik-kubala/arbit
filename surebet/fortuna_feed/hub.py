@@ -484,7 +484,6 @@ class FeedHub:
                 fixture.synced_session = None
                 fixture.synced_at = 0.0
                 fixture.window_until = 0.0
-                fixture.in_flight_at = 0.0
                 fixture.ambiguous.clear()
 
     # ------------------------------------------------------------------ smerovanie správ
@@ -707,7 +706,6 @@ class FeedHub:
             fixture.synced_session = None
             fixture.synced_at = 0.0
             fixture.window_until = 0.0
-            fixture.in_flight_at = 0.0
 
     # ------------------------------------------------------------------ WS rámce
     def _do_frame(self, record: dict, message: dict, at: float) -> None:

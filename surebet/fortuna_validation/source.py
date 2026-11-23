@@ -37,7 +37,7 @@ from ..fortuna.model import Fixture, Market, Outcome, Participant, REST
 from ..fortuna.normalize import KNOWN_UNMAPPED, Diagnostics, normalize
 from ..fortuna.normalize import sport_name as scanner_sport_name
 from ..fortuna.parse import Issues, parse_fixture, parse_markets, parse_sport, parse_tournament
-from ..fortuna.prematch import DETAIL_PATH, PrematchConfig, PrematchEngine
+from ..fortuna.prematch import DETAIL_PATH, STRUCTURE, PrematchConfig, PrematchEngine
 
 log = logging.getLogger(__name__)
 
@@ -62,13 +62,12 @@ PROGRESS_SEC = 1.0
 STALL_CYCLES = 3
 LIVE_POLL_SEC = 0.25
 
-STRUCTURE_ENDPOINTS = ("sports", "tournaments", "matches")
 MARKET_ENDPOINTS = ("detail", "overview")
 
 
 def _is_structure_endpoint(endpoint: str) -> bool:
     key = str(endpoint or "").lower()
-    return key in STRUCTURE_ENDPOINTS or key.startswith("live-")
+    return key in STRUCTURE or key.startswith("live-")
 
 
 def _is_market_endpoint(endpoint: str) -> bool:

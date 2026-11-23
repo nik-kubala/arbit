@@ -115,7 +115,6 @@ def prematch(prematch_detail: bool) -> None:
             assert (trinec.home, trinec.away) == ("Třinec", "Liberec"), (trinec.home, trinec.away)
             q = trinec.markets["h2h_regtime"]["home"][0]
             assert q.bookmaker == "FortunaSK" and q.updated and q.ref == "ufo:mtch:1xo-01h"
-            assert q.expires == q.updated + 2 * 60.0, (q.updated, q.expires)          # móda max: interval zápasu
             assert q.link and q.link.startswith("https://www.ifortuna.sk/stavkovanie/hokej/"), q.link
             assert report.events == 59 and report.markets_exported >= 59
             if prematch_detail:

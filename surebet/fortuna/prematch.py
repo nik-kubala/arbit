@@ -39,13 +39,17 @@ log = logging.getLogger(__name__)
 SPORTS_PATH = "/structure/api/v1_0/sports"
 TOURNAMENTS_PATH = "/structure/api/v1_0/sport/{sid}/tournaments"
 MATCHES_PATH = "/structure/api/v1_0/tournament/{tid}/matches"
+OUTRIGHTS_PATH = "/structure/api/v1_0/tournament/{tid}/outrights"
+RACES_PATH = "/structure/api/v1_0/sport/{sid}/races"
+TOURNAMENT_BRANCHES = {"matches": MATCHES_PATH, "outrights": OUTRIGHTS_PATH}
 DETAIL_PATH = "/markets/api/v1_0/fixture/{fid}/markets"
 OVERVIEW_PATH = "/markets/api/v1_0/fixtures/markets/overview"
 
 MODES = ("light", "balanced", "max")
 MARKETS_MODES = ("detail", "overview")
 SUSPENDED = "SUSPENDED"
-STRUCTURE = ("sports", "tournaments", "matches")
+STRUCTURE = ("sports", "tournaments", *TOURNAMENT_BRANCHES, "races")
+NON_MATCH_PREFIXES = ("ufo:otrt:", "ufo:race:")
 
 STRUCTURE_RETRY_SEC = 60.0   # ako skoro skúsiť znovu zlyhanú štruktúrnu požiadavku
 MARKET_RETRY_SEC = 60.0      # najdlhší odklad obnovy kurzov po zlyhaní
@@ -63,6 +67,13 @@ ADAPT_MIN, ADAPT_MAX = 0.5, 2.0
 ADAPT_MIN_SAMPLES = 10       # minimálny počet zápasov s odhadom rýchlosti zmien pre adaptívne intervaly
 RATE_ALPHA = 0.3             # váha novej vzorky v EWMA rýchlosti zmien
 INF = float("inf")
+# Obnova štruktúry podľa TTL nesmie vyhladovať trhy (reálny beh 17. 11. 2026: 360 zoznamov zápasov s rovnakým
+# TTL zabralo 118 zo 119 požiadaviek za minútu). Kým sú splatné trhy, obyčajná obnova počká do DEFER × TTL;
+# potom ide pred trhy, ale rozložená žetónmi (SLACK × dopyt štruktúry, najviac BURST naraz).
+STRUCTURE_DEFER = 1.5
+STRUCTURE_SLACK = 1.5
+STRUCTURE_BURST = 2.0
+STRUCTURE_GRACE = 2.0        # zoznam je pre úplnosť objavovania aktuálny do GRACE × TTL (obnova sa odkladá)
 
 _COUNT_KEYS = ("markets", "outcomes", "open", "suspended", "invalid",
                "markets_open", "markets_suspended", "markets_invalid")
@@ -104,10 +115,23 @@ class FixtureView:
 
 
 @dataclass
+class _Listing:
+    known_ids: set[str] = field(default_factory=set)
+    ok_at: float | None = None
+    observed_ids: set[str] | None = None
+    attempt_at: float | None = None
+    error: str | None = None
+    next_due: float = 0.0
+    retry_at: float = 0.0
+    fetched_count: int | None = None
+    declared: int | None = None
+    not_found: bool = False
+
+
+@dataclass
 class _SportState:
     sport: Sport
     has_matches: bool = False
-    non_match: bool = False             # nemá MATCHES alebo fixturesCount == 0 -> nefetchuje sa
     filtered: bool = False
     tournament_ids: set = field(default_factory=set)
     ok_at: float | None = None          # posledný úspech zoznamu turnajov
@@ -115,24 +139,15 @@ class _SportState:
     error: str | None = None
     next_due: float = 0.0               # úspech + tournaments_ttl
     retry_at: float = 0.0               # skorší pokus po zlyhaní
+    races: _Listing | None = None
 
 
 @dataclass
 class _TournamentState:
     tournament: Tournament
     sport_ids: set = field(default_factory=set)    # pod ktorými športmi je turnaj zaradený
-    non_match: bool = False
+    branches: dict[str, _Listing] = field(default_factory=dict)
     filtered: bool = False
-    known_ids: set = field(default_factory=set)    # zápasy z poslednej úspešnej odpovede matches
-    ok_at: float | None = None                     # posledný úspech matches (aj 404 = prázdno)
-    attempt_at: float | None = None
-    error: str | None = None
-    next_due: float = 0.0                          # úspech + matches_ttl
-    retry_at: float = 0.0
-    declared: int | None = None                    # fixturesCount z odpovede
-    received: int = 0                              # počet prijatých zápasov
-    classification: str = "unknown"                # ok / outrights_suspected / incomplete / flagged / empty / unknown
-    fetched_count: int | None = None               # fixturesCount zoznamu v čase posledného fetchu
 
 
 @dataclass
@@ -145,6 +160,7 @@ class _FixtureState:
     markets_endpoint: str | None = None
     detail_at: float | None = None                  # finished_at poslednej aplikovanej snímky detailu
     detail_started_at: float = -1.0                 # started_at tej istej odpovede (ochrana poradia)
+    detail_result: tuple[float, str] = (-1.0, "unconfirmed")  # started_at a výsledok posledného čítania
     detail_retry_at: float = 0.0                    # odklad po zlyhaní detailu
     overview_at: float | None = None
     overview_started_at: float = -1.0
@@ -181,6 +197,7 @@ class _FetchOutcome:
     issues: Issues | None = None
     replace: bool = False                           # detail = autoritatívna náhrada celej množiny
     unsupported_detail: bool = False                # detail vrátil 404 / ne-list
+    detail_result: tuple[float, str] | None = None
 
 
 def _market_counts(markets: Iterable[Market]) -> dict[str, int]:
@@ -214,6 +231,17 @@ def _counts_shift(total: dict, removed: dict, added: dict) -> dict:
     return total
 
 
+def _list_state(ok_at: float | None, error: str | None, attempt_at: float | None, ttl: float, now: float) -> str:
+    """'ok' / 'failed' / 'pending' štruktúrneho zoznamu. Novšie zlyhanie po TTL je 'failed' ako doteraz;
+    obmedzená obnova (bez zlyhania) smie meškať do STRUCTURE_GRACE × TTL bez straty úplnosti."""
+    age = None if ok_at is None else now - ok_at
+    if age is not None and age <= ttl:
+        return "ok"
+    if error and (attempt_at or 0) >= (ok_at or -1):
+        return "failed"
+    return "ok" if age is not None and age <= ttl * STRUCTURE_GRACE else "pending"
+
+
 def _reason(text: str, items: list[str], max_show: int = 3) -> list[str]:
     """Skrátený dôvod neúplnosti: počet + pár vzoriek."""
     if not items:
@@ -227,7 +255,7 @@ def _tier(tiers: tuple, fixture: Fixture, now: float) -> float:
     """Interval podľa hodín do štartu (posledný stupeň platí aj pre zápas bez času štartu)."""
     if not tiers:
         return 3600.0
-    if fixture.start_ms is None:
+    if fixture.start_ms is None or (fixture.id.startswith(NON_MATCH_PREFIXES) and fixture.start_ms / 1000.0 <= now):
         return float(tiers[-1][1])
     hours = (fixture.start_ms / 1000.0 - now) / 3600.0
     for limit, seconds in tiers:
@@ -293,7 +321,6 @@ class PrematchEngine:
         self._paused_skips = 0
         self._ok_structure_runs = 0
         self._fail_structure_runs = 0
-        self._structure_runs = Counter()             # sports / tournaments / matches
         self._cycle_no = 0
         self._last_cycle: dict | None = None
         self._last_progress = 0.0
@@ -312,6 +339,8 @@ class PrematchEngine:
         self._round_robin: tuple[float, float] | None = None   # (vypočítané kedy, s) – max režim volá často
         self._first_run_at: float | None = None
         self._first_complete_at: float | None = None
+        self._structure_tokens = STRUCTURE_BURST
+        self._structure_tokens_at: float | None = None
 
     # ---------------------------------------------------------------- verejné API
     def views(self) -> list[FixtureView]:
@@ -394,7 +423,7 @@ class PrematchEngine:
         report: dict = {
             "cycle": cycle_no, "started_at": t0, "finished_at": None, "duration": None,
             "stopped": "idle", "requests": 0, "paused": False,
-            "structure": {"sports": 0, "tournaments": 0, "matches": 0, "failures": 0},
+            "structure": dict.fromkeys((*STRUCTURE, "failures"), 0),
             "markets": {"units": 0, "fixtures": 0, "applied": 0, "failed": 0, "skipped_outdated": 0},
             "batching_mismatches": 0, "complete": False, "state": "OK",
         }
@@ -459,7 +488,8 @@ class PrematchEngine:
             if self._sports_ok_at is None:
                 reasons += [f"zoznam športov zlyhal ({self._sports_error})" if self._sports_error
                             else "zoznam športov ešte nebol stiahnutý"]
-            elif now - self._sports_ok_at > cfg.sports_ttl:
+            elif _list_state(self._sports_ok_at, self._sports_error, self._sports_attempt_at,
+                             cfg.sports_ttl, now) != "ok":
                 reasons.append(f"zoznam športov je starší ako {cfg.sports_ttl:.0f} s")
             # --- turnaje podľa športov ---
             sport_failed: list[str] = []
@@ -469,16 +499,34 @@ class PrematchEngine:
                 st = self._sports[sid]
                 if not self._sport_eligible(st):
                     continue
-                if st.ok_at is not None and now - st.ok_at <= cfg.tournaments_ttl:
+                state = _list_state(st.ok_at, st.error, st.attempt_at, cfg.tournaments_ttl, now)
+                if state == "ok":
                     sport_ok += 1
-                elif st.error and (st.attempt_at or 0) >= (st.ok_at or -1):
+                elif state == "failed":
                     sport_failed.append(f"{st.sport.name} ({sid}): {st.error}")
                 else:
                     sport_pending.append(f"{st.sport.name} ({sid})")
             reasons += _reason("turnaje športov zlyhali", sport_failed)
             reasons += _reason("turnaje športov čakajú na obnovu", sport_pending)
+            race_failed: list[str] = []
+            race_pending: list[str] = []
+            race_ok = 0
+            for sid in self._sport_order:
+                st = self._sports[sid]
+                ls = st.races
+                if st.filtered or ls is None:
+                    continue
+                state = "failed" if ls.error else _list_state(ls.ok_at, None, ls.attempt_at, cfg.tournaments_ttl, now)
+                if state == "failed":
+                    race_failed.append(f"{st.sport.name} ({sid}): {ls.error}")
+                elif state == "pending":
+                    race_pending.append(f"{st.sport.name} ({sid})")
+                else:
+                    race_ok += 1
+            reasons += _reason("zoznamy dostihov zlyhali", race_failed)
+            reasons += _reason("zoznamy dostihov čakajú na obnovu", race_pending)
             # --- turnaje ---
-            t_ok = t_failed = t_pending = t_non_match = t_filtered = 0
+            t_ok = t_failed = t_pending = t_non_match = t_filtered = t_never = 0
             mismatches: list[dict] = []
             t_failed_names: list[str] = []
             t_pending_names: list[str] = []
@@ -487,27 +535,50 @@ class PrematchEngine:
                 if ts.filtered:
                     t_filtered += 1
                     continue
-                if ts.non_match:
+                if not ts.branches:
                     t_non_match += 1
                     continue
-                fresh = ts.ok_at is not None and now - ts.ok_at <= cfg.matches_ttl
+                t_never += any(ls.ok_at is None for ls in ts.branches.values())
+                has_outrights = "outrights" in ts.branches
+                states = {("failed" if has_outrights and ls.error else
+                           _list_state(ls.ok_at, ls.error, ls.attempt_at, cfg.matches_ttl, now))
+                          for ls in ts.branches.values()}
+                fresh = states == {"ok"}
                 if fresh:
                     t_ok += 1
-                elif ts.error and (ts.attempt_at or 0) >= (ts.ok_at or -1):
+                elif "failed" in states:
                     t_failed += 1
-                    t_failed_names.append(f"{ts.tournament.name} ({tid}): {ts.error}")
+                    errors = ", ".join(f"{branch}: {ls.error}" for branch, ls in ts.branches.items() if ls.error)
+                    t_failed_names.append(f"{ts.tournament.name} ({tid}): {errors}")
                 else:
                     t_pending += 1
                     t_pending_names.append(f"{ts.tournament.name} ({tid})")
-                if ts.classification in ("outrights_suspected", "incomplete", "flagged"):
-                    mismatches.append({"tournament": tid, "name": ts.tournament.name,
-                                       "declared": ts.declared, "received": ts.received,
-                                       "classification": ts.classification, "ok_at": ts.ok_at})
-                    if fresh and ts.classification in ("incomplete", "flagged"):
+                if has_outrights:
+                    observed, declared, conflict = self._non_match_count(ts)
+                    if observed is not None and declared is not None and (observed != declared or conflict):
+                        latest = max(ls.ok_at for ls in ts.branches.values() if ls.ok_at is not None)
+                        mismatches.append({"tournament": tid, "name": ts.tournament.name, "declared": declared,
+                                           "received": observed, "ok_at": latest,
+                                           "classification": "incomplete" if observed < declared else "flagged"})
+                    if not self._non_match_complete(ts, observed, declared, conflict):
+                        reasons.append(f"turnaj {ts.tournament.name} ({tid}): neúplné vetvy ponuky "
+                                       f"(deklarované {declared}, prijaté {observed}, rozpor počtov {conflict})")
+                elif fresh:
+                    ls = ts.branches["matches"]
+                    received = len(ls.known_ids)
+                    declared = ls.declared if ls.declared is not None else ts.tournament.fixtures_count
+                    if declared is not None and received != declared:
+                        mismatches.append({"tournament": tid, "name": ts.tournament.name, "declared": declared,
+                                           "received": received, "ok_at": ls.ok_at,
+                                           "classification": "incomplete" if received < declared else "flagged"})
                         reasons.append(f"turnaj {ts.tournament.name} ({tid}) nedoručil všetky zápasy "
-                                       f"(deklarované {ts.declared}, prijaté {ts.received})")
+                                       f"(deklarované {declared}, prijaté {received})")
             reasons += _reason("matches turnajov zlyhali", t_failed_names)
             reasons += _reason("matches turnajov čakajú na obnovu", t_pending_names)
+            reasons += _reason("športy s neznámou vetvou ponuky", [
+                f"{st.sport.name} ({sid}): {', '.join(st.sport.features)}"
+                for sid, st in self._sports.items() if not st.filtered and (st.sport.fixtures_count or 0) > 0
+                and not (self._sport_eligible(st) or st.races is not None)])
             discovery_complete = not reasons
             # --- súčty turnajov vs. šport ---
             sport_sums: list[dict] = []
@@ -536,11 +607,17 @@ class PrematchEngine:
             demand = 0.0
             batch = self._effective_batch()
             intervals: list[float] = []
+            non_match_counts: Counter = Counter()
+            detail_results = dict.fromkeys(("unconfirmed", "nonempty", "empty", "failed"), 0)
+            pre_sports: set[str] = set()
+            pre_tournaments: set[str] = set()
             for st in self._fixtures.values():
                 if st.fixture.kind != "PREMATCH":
                     f_other += 1
                     continue
                 f_pre += 1
+                pre_sports.add(st.fixture.sport_id or st.fixture.sport_seo or "unknown")
+                pre_tournaments.add(st.fixture.tournament_id or st.fixture.tournament_seo or "")
                 started = self._started(st, now)
                 ep = self._plan_unit_endpoint(st, now)[0]
                 interval = self._interval(st, ep, now)
@@ -559,6 +636,7 @@ class PrematchEngine:
                     f_started += 1
                     continue
                 intervals.append(interval)
+                detail_results[st.detail_result[1]] += 1
                 hot += st.hot_until > now
                 if st.detail_at is not None:
                     with_detail += 1
@@ -575,6 +653,8 @@ class PrematchEngine:
                 demand += 1.0 / interval if ep == "detail" else 1.0 / (interval * batch)
                 if side_on and ep == "detail":
                     demand += 1.0 / (self._interval(st, "overview", now) * batch)
+                if st.fixture.id.startswith(NON_MATCH_PREFIXES):
+                    non_match_counts[st.fixture.id.split(":")[1]] += 1
             eligible = f_pre - f_started
             if uncovered:
                 reasons += _reason("zápasy ešte nemajú snímku trhov", sorted(uncovered))
@@ -616,22 +696,26 @@ class PrematchEngine:
                     "filtered": sum(1 for st in self._sports.values() if st.filtered),
                     "ok_at": self._sports_ok_at, "error": self._sports_error,
                     "tournaments": {"ok": sport_ok, "failed": len(sport_failed), "pending": len(sport_pending)},
+                    "races": {"ok": race_ok, "failed": len(race_failed), "pending": len(race_pending)},
                 },
                 "tournaments": {
                     "listed": len(self._tournaments), "fetched_ok": t_ok, "failed": t_failed,
-                    "pending": t_pending, "non_match": t_non_match, "filtered": t_filtered,
+                    "pending": t_pending, "never_fetched": t_never, "non_match": t_non_match, "filtered": t_filtered,
                     "count_mismatches": mismatches, "sport_sums": sport_sums,
                 },
                 "fixtures": {
                     "known": f_known, "prematch": f_pre, "other_kind": f_other,
+                    "prematch_sports": len(pre_sports), "prematch_tournaments": len(pre_tournaments),
                     "never_fetched": f_never, "fresh": f_fresh, "overdue": f_overdue,
                     "max_overdue_sec": max_overdue, "oldest_markets_age_sec": oldest_age,
                     "removed": self._removed_fixtures, "started": f_started,
+                    "outrights": non_match_counts["otrt"], "races": non_match_counts["race"],
                 },
                 "coverage": {
                     "discovery_complete": discovery_complete,
                     "eligible": eligible, "covered": covered,
                     "with_detail": with_detail, "with_overview": with_overview,
+                    "detail_results": detail_results,
                     "detail_pct": round(100.0 * with_detail / eligible, 2) if eligible else None,
                     "covered_pct": round(100.0 * covered / eligible, 2) if eligible else None,
                     "first_complete_sec": (round(self._first_complete_at - first_run, 1)
@@ -715,7 +799,8 @@ class PrematchEngine:
         """Požiadavky/s potrebné na štruktúru (zoznamy športov, turnajov a zápasov podľa TTL)."""
         cfg = self.cfg
         sports = sum(1 for st in self._sports.values() if self._sport_eligible(st))
-        tournaments = sum(1 for ts in self._tournaments.values() if not (ts.filtered or ts.non_match))
+        sports += sum(1 for st in self._sports.values() if st.races is not None and not st.filtered)
+        tournaments = sum(len(ts.branches) for ts in self._tournaments.values() if not ts.filtered)
         return (1.0 / max(cfg.sports_ttl, 1.0) + sports / max(cfg.tournaments_ttl, 1.0)
                 + tournaments / max(cfg.matches_ttl, 1.0))
 
@@ -753,7 +838,8 @@ class PrematchEngine:
 
     @staticmethod
     def _started(st: _FixtureState, now: float) -> bool:
-        return st.fixture.start_ms is not None and st.fixture.start_ms / 1000.0 <= now
+        return (not st.fixture.id.startswith(NON_MATCH_PREFIXES)
+                and st.fixture.start_ms is not None and st.fixture.start_ms / 1000.0 <= now)
 
     def _plan_unit_endpoint(self, st: _FixtureState, now: float) -> tuple[str, bool]:
         """(endpoint hlavného kanála, je to ojedinelý probe detailu po globálnom prepnutí na prehľad)?"""
@@ -770,7 +856,8 @@ class PrematchEngine:
         return "detail", False
 
     def _sport_eligible(self, st: _SportState) -> bool:
-        return not st.filtered and st.has_matches and (st.sport.fixtures_count or 0) > 0
+        return (not st.filtered and (st.sport.fixtures_count or 0) > 0
+                and any(f in st.sport.features for f in ("MATCHES", "OUTRIGHTS")))
 
     def _state(self, reasons: list[str]) -> str:
         if self.http.paused():
@@ -794,37 +881,67 @@ class PrematchEngine:
         return self._structure_due(self._sports_ok_at, self._sports_next_due, self._sports_retry_at,
                                    self._sports_error, now)
 
-    def _matches_due(self, ts: _TournamentState, now: float) -> bool:
-        if ts.non_match or ts.filtered or now < ts.retry_at:
-            return False
-        if ts.ok_at is None or ts.error is not None:
-            return True
-        count = ts.tournament.fixtures_count
-        if count is not None and ts.fetched_count is not None and count != ts.fetched_count:
-            return True
-        return now >= ts.next_due
+    def _listing_due(self, ls: _Listing, count: int | None, now: float) -> tuple[bool, bool]:
+        changed = count is not None and ls.fetched_count is not None and count != ls.fetched_count
+        due = now >= ls.retry_at and (changed or ls.ok_at is None or now >= ls.next_due or ls.error is not None)
+        return due, changed
 
-    def _structure_tasks(self, now: float, limit: int) -> list[_Task]:
-        """Štruktúrne úlohy majú prednosť pred trhmi: športy -> turnaje -> zápasy (bez rozpracovaných)."""
+    def _structure_tasks(self, now: float, limit: int, refresh_limit: int | None = None) -> tuple[list[_Task], int]:
+        """(úlohy, z toho obnov). Objavovanie (prvé načítanie, chyba, zmena počtu zápasov, vynútené znovunačítanie
+        po štarte zápasu) má vždy prednosť. Obyčajná obnova podľa TTL ide od najstaršej splatnosti; s
+        `refresh_limit` (splatné trhy čakajú) len zoznamy staršie ako DEFER × TTL a najviac `refresh_limit`."""
         if limit <= 0:
-            return []
-        out: list[_Task] = []
+            return [], 0
+        discovery: list[_Task] = []
+        refresh: list[tuple[float, _Task]] = []
         busy = self._inflight_structure
+        cfg = self.cfg
+
+        def add(task: _Task, ok_at: float | None, error: str | None, next_due: float, ttl: float,
+                changed: bool = False) -> None:
+            if ok_at is None or error is not None or changed:
+                discovery.append(task)
+            elif refresh_limit is None or now - ok_at >= ttl * STRUCTURE_DEFER:
+                refresh.append((next_due, task))
+
         if ("sports", None) not in busy and self._sports_due(now):
-            out.append(_Task("sports"))
+            add(_Task("sports"), self._sports_ok_at, self._sports_error, self._sports_next_due, cfg.sports_ttl)
         for sid in self._sport_order:
-            if len(out) >= limit:
-                return out
             st = self._sports[sid]
             if (self._sport_eligible(st) and ("tournaments", sid) not in busy
                     and self._structure_due(st.ok_at, st.next_due, st.retry_at, st.error, now)):
-                out.append(_Task("tournaments", sid))
+                add(_Task("tournaments", sid), st.ok_at, st.error, st.next_due, cfg.tournaments_ttl)
+            ls = st.races
+            if not st.filtered and ls is not None and ("races", sid) not in busy:
+                due, changed = self._listing_due(ls, st.sport.fixtures_count, now)
+                if due:
+                    forced = ls.ok_at is not None and ls.next_due < ls.ok_at + cfg.tournaments_ttl
+                    add(_Task("races", sid), ls.ok_at, ls.error, ls.next_due, cfg.tournaments_ttl, changed or forced)
         for tid in sorted(self._tournaments):
-            if len(out) >= limit:
-                return out
-            if ("matches", tid) not in busy and self._matches_due(self._tournaments[tid], now):
-                out.append(_Task("matches", tid))
-        return out[:limit]
+            ts = self._tournaments[tid]
+            if ts.filtered:
+                continue
+            for kind, ls in ts.branches.items():
+                if (kind, tid) in busy:
+                    continue
+                due, changed = self._listing_due(ls, ts.tournament.fixtures_count, now)
+                if due:
+                    forced = ls.ok_at is not None and ls.next_due < ls.ok_at + cfg.matches_ttl
+                    add(_Task(kind, tid), ls.ok_at, ls.error, ls.next_due, cfg.matches_ttl, changed or forced)
+        out = discovery[:limit]
+        room = limit - len(out) if refresh_limit is None else min(limit - len(out), refresh_limit)
+        refresh.sort(key=lambda r: r[0])
+        taken = [task for _due, task in refresh[:max(0, room)]]
+        return out + taken, len(taken)
+
+    def _structure_budget(self, now: float) -> float:
+        """Žetóny na obnovu štruktúry pri splatných trhoch (dopĺňajú sa rýchlosťou SLACK × dopyt štruktúry)."""
+        last = self._structure_tokens_at
+        if last is not None:
+            rate = self._structure_demand() * STRUCTURE_SLACK
+            self._structure_tokens = min(STRUCTURE_BURST, self._structure_tokens + max(0.0, now - last) * rate)
+        self._structure_tokens_at = now
+        return self._structure_tokens
 
     def _take_tasks(self, now: float, slots: int, until_idle: bool = True) -> list[_Task]:
         """Ďalšie úlohy do voľných miest okna; označí ich ako rozpracované."""
@@ -835,7 +952,10 @@ class PrematchEngine:
                 fid = task.fixtures[0]
                 if fid in self._fixtures and not self._inflight_fx[fid]:
                     tasks.append(task)
-            tasks += self._structure_tasks(now, slots - len(tasks))
+            structure, refreshed = self._structure_tasks(now, slots - len(tasks),
+                                                         int(self._structure_budget(now)))
+            tasks += structure
+            self._inflight_structure.update((t.kind, t.key) for t in structure)
             if len(tasks) < slots:
                 tasks += self._market_tasks(now, slots - len(tasks))
                 if (not tasks and not until_idle and self.cfg.mode == "max" and self._cycle_seen
@@ -843,6 +963,11 @@ class PrematchEngine:
                     self._cycle_seen = set()             # priebežný beh: ďalšie kolo round robinu
                     self._rank_dirty = True
                     tasks += self._market_tasks(now, slots)
+            if len(tasks) < slots:                       # trhy nič nepotrebujú: obnova štruktúry bez stropu
+                idle, more = self._structure_tasks(now, slots - len(tasks))
+                tasks += idle
+                refreshed += more
+            self._structure_tokens = max(0.0, self._structure_tokens - refreshed)
             for task in tasks:
                 if task.kind in STRUCTURE:
                     self._inflight_structure.add((task.kind, task.key))
@@ -1018,9 +1143,16 @@ class PrematchEngine:
 
     def _relist_soon(self, st: _FixtureState, since: float, now: float | None = None) -> None:
         """Ak je zoznam zápasov turnaja starší než udalosť `since`, načíta sa hneď znova."""
-        ts = self._tournaments.get(st.fixture.tournament_id) if st.fixture.tournament_id else None
-        if ts is not None and ts.ok_at is not None and ts.ok_at < since:
-            ts.next_due = min(ts.next_due, since if now is None else now)
+        fid = st.fixture.id
+        if fid.startswith("ufo:race:"):
+            ss = self._sports.get(st.fixture.sport_id)
+            ls = ss.races if ss is not None else None
+        else:
+            ts = self._tournaments.get(st.fixture.tournament_id)
+            kind = "outrights" if fid.startswith("ufo:otrt:") else "matches"
+            ls = ts.branches.get(kind) if ts is not None else None
+        if ls is not None and ls.ok_at is not None and ls.ok_at < since:
+            ls.next_due = min(ls.next_due, since if now is None else now)
 
     def _release_fixtures(self, fids: Iterable[str]) -> None:
         for fid in fids:
@@ -1041,8 +1173,11 @@ class PrematchEngine:
         if task.kind == "tournaments":
             return self.http.get(TOURNAMENTS_PATH.format(sid=task.key), {"categories": "true", "timeFilter": "all"},
                                  endpoint="tournaments")
-        if task.kind == "matches":
-            return self.http.get(MATCHES_PATH.format(tid=task.key), {"timeFilter": "all"}, endpoint="matches")
+        if task.kind in TOURNAMENT_BRANCHES:
+            return self.http.get(TOURNAMENT_BRANCHES[task.kind].format(tid=task.key),
+                                 {"timeFilter": "all"}, endpoint=task.kind)
+        if task.kind == "races":
+            return self.http.get(RACES_PATH.format(sid=task.key), {"timeFilter": "all"}, endpoint=task.kind)
         return self._fetch_unit(task)
 
     def _finish(self, task: _Task, fut: Future, report: dict) -> bool:
@@ -1098,7 +1233,6 @@ class PrematchEngine:
             if res.ok and isinstance(res.data, list):
                 with self._lock:
                     self._apply_sports(res.data, res.finished_at)
-                    self._structure_runs["sports"] += 1
                     self._ok_structure_runs += 1
                 report["structure"]["sports"] += 1
             else:
@@ -1109,28 +1243,19 @@ class PrematchEngine:
             if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("tournaments"), list):
                 with self._lock:
                     self._apply_tournaments(key, res.data, res.finished_at)
-                    self._structure_runs["tournaments"] += 1
                     self._ok_structure_runs += 1
                 report["structure"]["tournaments"] += 1
             else:
                 self._fail_tournaments(key, res)
                 report["structure"]["failures"] += 1
             return
-        if res.not_found:
-            with self._lock:
-                self._apply_matches(key, None, res.finished_at)
-                self._structure_runs["matches"] += 1
+        with self._lock:
+            if self._apply_listing(kind, key, res):
                 self._ok_structure_runs += 1
-            report["structure"]["matches"] += 1
-        elif res.ok and isinstance(res.data, dict) and isinstance(res.data.get("fixtures"), list):
-            with self._lock:
-                self._apply_matches(key, res.data, res.finished_at)
-                self._structure_runs["matches"] += 1
-                self._ok_structure_runs += 1
-            report["structure"]["matches"] += 1
-        else:
-            self._fail_matches(key, res)
-            report["structure"]["failures"] += 1
+                report["structure"][kind] += 1
+            else:
+                self._fail_structure_runs += 1
+                report["structure"]["failures"] += 1
 
     def _paused_result(self, res: Result, report: dict) -> bool:
         """Pauza (403/429) alebo práve začatá pauza: nič sa nemení, cyklus sa zastaví."""
@@ -1162,9 +1287,13 @@ class PrematchEngine:
             else:
                 st.sport = sport
             st.has_matches = "MATCHES" in sport.features
-            st.non_match = not (st.has_matches and (sport.fixtures_count or 0) > 0)
+            if "RACES" in sport.features and sport.fixtures_count != 0:
+                if st.races is None:
+                    st.races = _Listing()
+            else:
+                st.races = None
             st.filtered = bool(self._filtered_sports) and sport.id not in self._filtered_sports
-            if not st.has_matches and st.tournament_ids:   # šport už MATCHES nemá -> turnaje zrušiť
+            if not self._sport_eligible(st) and st.tournament_ids:
                 self._drop_sport_tournaments(sport.id, st)
         self._sport_order = sorted(self._sports)
         self._sports_ok_at = finished_at
@@ -1203,7 +1332,15 @@ class PrematchEngine:
             else:
                 ts.tournament = tournament
             ts.sport_ids.add(sid)
-            ts.non_match = not ("MATCHES" in tournament.features and (tournament.fixtures_count or 0) > 0)
+            branches = (kind for kind in TOURNAMENT_BRANCHES
+                        if kind.upper() in tournament.features and tournament.fixtures_count != 0)
+            ts.branches = {kind: ts.branches.get(kind) or _Listing() for kind in branches}
+            matches = ts.branches.get("matches")
+            if (matches is not None and matches.not_found and len(ts.branches) == 1
+                    and (tournament.fixtures_count or 0) > 0
+                    and matches.ok_at is not None and matches.ok_at < finished_at):
+                # Pozitívny nadradený katalóg potvrdzuje rozpor aj bez zmeny počtu.
+                matches.next_due = min(matches.next_due, finished_at)
             ts.filtered = bool(self._filtered_tournaments) and tournament.id not in self._filtered_tournaments
             sport.tournament_ids.add(tournament.id)
         sport.ok_at = finished_at
@@ -1212,61 +1349,106 @@ class PrematchEngine:
         sport.error = None
         self._gc_fixtures()
 
-    def _apply_matches(self, tid: str, data: dict | None, finished_at: float) -> None:
-        ts = self._tournaments.get(tid)
-        if ts is None:
-            return                                        # turnaj medzitým zmizol, nič sa nemení
-        if data is None:                                  # 404 = prázdno (autoritatívne)
-            ts.known_ids = set()
-            ts.declared, ts.received, ts.classification = 0, 0, "empty"
-            ts.ok_at = ts.attempt_at = finished_at
-            ts.error = None
-            ts.next_due = finished_at + self.cfg.matches_ttl
-            ts.retry_at = 0.0
-            ts.fetched_count = ts.tournament.fixtures_count
-            self._gc_fixtures()
-            return
+    @staticmethod
+    def _non_match_count(ts: _TournamentState) -> tuple[int | None, int | None, bool]:
+        """fixturesCount zahŕňa obe vetvy; staršia odpoveď nesmie prebiť nový nadriadený zoznam."""
         declared = ts.tournament.fixtures_count
-        raw_tournament = data.get("tournament")
-        features = ts.tournament.features
-        if isinstance(raw_tournament, dict):
-            response_tournament = parse_tournament(raw_tournament)
-            if response_tournament is not None:
-                if response_tournament.fixtures_count is not None:
-                    declared = response_tournament.fixtures_count
-                features = response_tournament.features or features
+        listings = [ls for ls in ts.branches.values() if ls.observed_ids is not None]
+        if not listings:
+            return None, declared, False
+        observed = len(set().union(*(ls.observed_ids for ls in listings)))
+        conflict = any(ls.declared is not None and ls.declared != declared for ls in listings)
+        return observed, declared, conflict
+
+    @staticmethod
+    def _non_match_complete(ts: _TournamentState, observed: int | None, declared: int | None,
+                            conflict: bool) -> bool:
+        return (declared is not None and observed == declared and not conflict
+                and all(ls.observed_ids is not None and ls.error is None and ls.fetched_count == declared
+                        for ls in ts.branches.values()))
+
+    def _apply_listing(self, kind: str, key: str, res: Result) -> bool:
+        if kind == "races":
+            sport = self._sports.get(key)
+            if sport is None or sport.races is None:
+                return True
+            ls, ttl, count = sport.races, self.cfg.tournaments_ttl, sport.sport.fixtures_count
+        else:
+            ts = self._tournaments.get(key)
+            if ts is None or kind not in ts.branches:
+                return True
+            ls, ttl, count = ts.branches[kind], self.cfg.matches_ttl, ts.tournament.fixtures_count
+
+        data = res.data if res.ok and isinstance(res.data, dict) else {}
+        empty = res.not_found and kind == "matches"
+        raw = [] if empty else data.get("fixtures")
+        tournaments = data.get("tournaments") if kind == "races" else None
+        parsed = []
+        error = res.error or "invalid_payload"
+        if isinstance(raw, list) and (kind != "races" or isinstance(tournaments, list)):
+            for row in raw:
+                fixture = parse_fixture(row, REST, res.finished_at, self._issues)
+                if fixture is None or not fixture.id:
+                    self._invalid["fixtures"] += 1
+                else:
+                    parsed.append(fixture)
+            if len(parsed) == len(raw):
+                error = None
+        race_tours: dict[str, Tournament] = {}
+        if kind == "races" and isinstance(tournaments, list):
+            race_tours = {t.id: t for row in tournaments if (t := parse_tournament(row)) is not None}
+            declared_sport = parse_sport(data.get("sport"))
+            if len(race_tours) != len(tournaments) or any(f.tournament_id not in race_tours for f in parsed):
+                error = "invalid_races_catalogue"
+                parsed = [f for f in parsed if f.tournament_id in race_tours]
+            elif sport.sport.features == ("RACES",):
+                declared = (declared_sport.fixtures_count if declared_sport is not None
+                            and declared_sport.fixtures_count is not None else count)
+                if declared is None or len({f.id for f in parsed}) != declared:
+                    error = "incomplete_races_catalogue"
+
         new_ids: set[str] = set()
-        for d in data.get("fixtures") or []:
-            fixture = parse_fixture(d, REST, finished_at, self._issues)
-            if fixture is None or not fixture.id:
-                self._invalid["fixtures"] += 1
+        for fixture in parsed:
+            if kind == "races" and self._filtered_tournaments and fixture.tournament_id not in self._filtered_tournaments:
                 continue
             new_ids.add(fixture.id)
             st = self._fixtures.get(fixture.id)
             if st is None:
-                st = _FixtureState(fixture=fixture, seen_at=finished_at)
+                st = _FixtureState(fixture=fixture, seen_at=res.finished_at)
                 self._fixtures[fixture.id] = st
             else:
                 st.fixture = fixture
-            owner = self._tournaments.get(fixture.tournament_id) if fixture.tournament_id else None
-            st.league = (owner.tournament.name if owner is not None else None) or ts.tournament.name
-        ts.known_ids = new_ids
-        ts.received = len(new_ids)
-        ts.declared = declared
-        if declared is None:
-            ts.classification = "unknown"
-        elif ts.received == declared:
-            ts.classification = "ok"
-        elif ts.received < declared:
-            ts.classification = "outrights_suspected" if "OUTRIGHTS" in features else "incomplete"
+            owner = self._tournaments.get(fixture.tournament_id)
+            if kind == "races":
+                st.league = race_tours[fixture.tournament_id].name
+            else:
+                st.league = (owner.tournament.name if owner is not None else None) or ts.tournament.name
+        ls.attempt_at = res.finished_at
+        ls.error = error
+        if error is not None:
+            ls.known_ids.update(new_ids)
+            ls.observed_ids = None
+            ls.retry_at = res.finished_at + min(ttl, STRUCTURE_RETRY_SEC)
+            log.debug("Fortuna PREMATCH: %s %s zlyhalo: %s", kind, key, error)
+            return False
+
+        t = parse_tournament(data.get("tournament"))
+        ls.declared = t.fixtures_count if t is not None else None
+        ls.not_found = empty
+        ls.ok_at = res.finished_at
+        ls.next_due = res.finished_at + ttl
+        ls.retry_at = 0.0
+        ls.fetched_count = count
+        if kind != "races" and "outrights" in ts.branches:
+            ls.observed_ids = new_ids
+            ls.known_ids.update(new_ids)
+            if self._non_match_complete(ts, *self._non_match_count(ts)):
+                for branch in ts.branches.values():
+                    branch.known_ids = branch.observed_ids.copy()
         else:
-            ts.classification = "flagged"
-        ts.ok_at = ts.attempt_at = finished_at
-        ts.error = None
-        ts.next_due = finished_at + self.cfg.matches_ttl
-        ts.retry_at = 0.0
-        ts.fetched_count = ts.tournament.fixtures_count
+            ls.known_ids = new_ids
         self._gc_fixtures()
+        return True
 
     def _drop_sport_tournaments(self, sid: str, st: _SportState) -> None:
         for tid in sorted(st.tournament_ids):
@@ -1278,10 +1460,14 @@ class PrematchEngine:
         st.tournament_ids = set()
 
     def _gc_fixtures(self) -> None:
-        """Zápas zostáva, len kým je aspoň v jednom úspešne stiahnutom turnaji."""
+        """Udalosť zostáva, kým patrí aspoň do jednej úspešne načítanej vetvy."""
         live: set[str] = set()
         for ts in self._tournaments.values():
-            live |= ts.known_ids
+            for ls in ts.branches.values():
+                live.update(ls.known_ids)
+        for st in self._sports.values():
+            if st.races is not None:
+                live.update(st.races.known_ids)
         empty = {k: 0 for k in _COUNT_KEYS}
         for fid in list(self._fixtures):
             if fid not in live:
@@ -1307,16 +1493,6 @@ class PrematchEngine:
             self._fail_structure_runs += 1
         log.debug("Fortuna PREMATCH: turnaje športu %s zlyhali: %s", sid, res.error or "invalid_payload")
 
-    def _fail_matches(self, tid: str, res: Result) -> None:
-        with self._lock:
-            ts = self._tournaments.get(tid)
-            if ts is not None:
-                ts.attempt_at = res.finished_at
-                ts.error = res.error or "invalid_payload"
-                ts.retry_at = res.finished_at + min(self.cfg.matches_ttl, STRUCTURE_RETRY_SEC)
-            self._fail_structure_runs += 1
-        log.debug("Fortuna PREMATCH: matches turnaja %s zlyhali: %s", tid, res.error or "invalid_payload")
-
     # ---------------------------------------------------------------- trhy
     def _fetch_unit(self, task: _Task) -> tuple[list[_FetchOutcome], list[str]]:
         """Vykoná požiadavky trhovej úlohy (beží v pracovnom vlákne, nesmie meniť stav).
@@ -1340,11 +1516,13 @@ class PrematchEngine:
         if res.ok and isinstance(res.data, list):
             markets, issues = parse_markets(res.data, REST, "detail", res.finished_at, fixture_id=fid)
             return [_FetchOutcome(fid, True, tuple(markets), "detail", res.started_at, res.finished_at,
-                                  None, issues, replace=True)]
+                                  None, issues, replace=True,
+                                  detail_result=(res.started_at, "nonempty" if res.data else "empty"))]
         if res.not_found or res.ok:                       # PRE-MATCH detail nefunguje -> hneď prehľad
             outcomes = self._fetch_overview([fid])
             for o in outcomes:
                 o.unsupported_detail = True
+                o.detail_result = (res.started_at, "failed")
             return outcomes
         return [self._fail_outcome(fid, res.error or f"http_{res.status}", res, "detail")]
 
@@ -1384,6 +1562,11 @@ class PrematchEngine:
                 st = self._fixtures.get(o.fixture_id)
                 if st is None:
                     continue                              # zápas medzitým zmizol
+                detail_result = o.detail_result
+                if o.endpoint == "detail" and not o.ok and o.error not in ("paused", "blocked"):
+                    detail_result = (o.started_at, "failed")
+                if detail_result is not None and detail_result[0] >= st.detail_result[0]:
+                    st.detail_result = detail_result
                 if o.unsupported_detail:
                     st.prefer_overview = True
                     self._note_detail_unsupported(o.finished_at)

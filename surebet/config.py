@@ -75,10 +75,10 @@ FORTUNA_TOURNAMENTS = _list("FORTUNA_TOURNAMENTS")
 # PRE-MATCH: min. odstup štartov requestov (s) – vlastný pruh, LIVE má FORTUNA_LIVE_MIN_INTERVAL.
 # Priepustnosť = min(1/FORTUNA_MIN_INTERVAL, FORTUNA_WORKERS / latencia). Zvyšovať až podľa merania (probe r9).
 # Pri 429/503/timeoutoch sa odstup sám zdvojnásobí, po sérii úspechov pomaly vráti (nikdy pod toto minimum).
-FORTUNA_MIN_INTERVAL = float(os.getenv("FORTUNA_MIN_INTERVAL", "0.5"))
+FORTUNA_MIN_INTERVAL = float(os.getenv("FORTUNA_MIN_INTERVAL", "0.25"))
 FORTUNA_MODE = os.getenv("FORTUNA_MODE", "balanced")          # light | balanced | max (max. pokrytie)
 FORTUNA_MARKETS = os.getenv("FORTUNA_MARKETS", "detail")       # detail (fallback prehľad) | overview
-FORTUNA_WORKERS = int(os.getenv("FORTUNA_WORKERS", "4"))       # max. súbežných requestov (pool spojení)
+FORTUNA_WORKERS = int(os.getenv("FORTUNA_WORKERS", "2"))       # max. súbežných requestov (pool spojení)
 # Dávka ID pre prehľad hlavných trhov: overené 2 ID (čiarka/opakovaný/[] parameter); 10/20 až po probe r2
 FORTUNA_OVERVIEW_BATCH = int(os.getenv("FORTUNA_OVERVIEW_BATCH", "2"))
 # balanced + detail, dávka >= 5: hlavné trhy všetkých zápasov sa navyše obnovujú dávkovým prehľadom
