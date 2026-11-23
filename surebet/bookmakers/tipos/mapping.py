@@ -245,23 +245,37 @@ def prematch(sport_id: str, path: tuple[Mapping[str, Any], ...], event: Mapping[
         complete=True, declared_markets=event.get("DetailCount"), observed_at=observed_at,
         # StatisticsExternalId = Sportradar match id (evidencia: events_*.json.gz, 119/155 zápasov)
         url=URL.format(event.get("Id")), extra=extra,
-        refs={"sportradar": str(event.get("StatisticsExternalId"))} if event.get("StatisticsExternalId") else {})
+        refs={"sportradar": str(event["StatisticsExternalId"])} if event.get("StatisticsExternalId") else {})
 
 
 # Polia LIVE zápasu, z ktorých fixture vzniká; StateTime/Stats/MatchTracker sa menia stále a nepoužívajú sa.
-LIVE_KEYS = ("Name", "Date", "State", "StateName", "CategoryPath", "DetailsCount", "Results", "GameGroups")
+LIVE_KEYS = ("Name", "Date", "State", "StateName", "CategoryPath", "DetailsCount", "Results", "GameGroups", "ExternalID")
 
 
 def live_key(event: Mapping[str, Any]) -> tuple:
     return tuple(event.get(k) for k in LIVE_KEYS)
 
 
+def live_declared(event: Mapping[str, Any], detail: bool = False) -> int | None:
+    """Deklarovaný počet trhov LIVE zápasu. DetailsCount SignalR detailu počíta aj opakovania toho istého detailu
+    v skupine „NOVÉ“ (overené 62/62 zápasov 17. 11. 2026) -> pri detaile DetailsCount − opakovania."""
+    declared = event.get("DetailsCount")
+    if not detail or not isinstance(declared, int):
+        return declared
+    ids = [d.get("ID") for group in event.get("GameGroups") or () for game in group.get("Games") or ()
+           for d in game.get("Details") or ()]
+    return declared - (len(ids) - len(set(ids) - {None}))
+
+
 def live(sport_id: str, event: Mapping[str, Any], *, confirmed_at: float, max_age: float,
-         observed_at: float) -> Fixture:
-    """Zápas z LIVE zoznamu (JSON). Zoznam nesie len hlavné trhy (DetailsCount je viac) -> complete=False."""
+         observed_at: float, detail: bool = False) -> Fixture:
+    """Zápas z LIVE zoznamu (JSON; len hlavné trhy, DetailsCount je viac -> complete=False) alebo zo SignalR
+    detailu (`detail`: celá ponuka zápasu v rovnakom tvare -> complete=True)."""
     name = str(event.get("Name") or "")
     home, away = _teams(name)
     sport = SPORTS.get(sport_id)
+    markets = _markets(sport_id, event, home, away, observed_at, "signalr" if detail else "rest:live")
+    declared = live_declared(event, detail)
     main = next((r for r in event.get("Results") or () if isinstance(r, dict) and r.get("MainResult")), {})
     score = main.get("Score")
     score = score.replace(":", "-", 1) if sport in SCORE_SPORTS and isinstance(score, str) and ":" in score else None
@@ -270,11 +284,10 @@ def live(sport_id: str, event: Mapping[str, Any], *, confirmed_at: float, max_ag
                                ("sport_ext_id", event.get("SportExtId"))) if v is not None}
     return Fixture(
         id=str(event.get("ID")), name=name, sport_raw=sport_id, confirmed_at=confirmed_at, max_age=max_age,
-        markets=_markets(sport_id, event, home, away, observed_at, "rest:live"), sport=sport,
+        markets=markets, sport=sport,
         competition=str(event.get("CategoryPath") or ""), home=home, away=away, start=_start(event.get("Date")),
-        live=True, status=_status(event.get("State")), complete=False, declared_markets=event.get("DetailsCount"),
+        live=True, status=_status(event.get("State")), complete=detail, declared_markets=declared,
         observed_at=observed_at, url=URL.format(event.get("ID")), score=score,
-        # ExternalID v LIVE = Sportradar; rovnosť s prematch statistics_id potvrdzuje 25 zhôd
-        # so Synottip (docs/matching-baseline.md §1, plánove [M] šedé páry)
+        # ExternalID v LIVE = Sportradar; pozri docs/matching-baseline.md §1.
         clock=str(event.get("StateName") or "") or None, extra=extra,
-        refs={"sportradar": str(event.get("ExternalID"))} if event.get("ExternalID") else {})
+        refs={"sportradar": str(event["ExternalID"])} if event.get("ExternalID") else {})

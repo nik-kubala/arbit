@@ -2,7 +2,7 @@ Zaznamenané odpovede stávkovky pre offline testy. Pred pridaním súboru spust
 `python .omp/skills/bookmaker-integration/scripts/capture_summary.py <súbor> --strict` – záznam nesmie
 obsahovať cookies, tokeny, session ani osobné údaje. Ku každému súboru sem napíš, kedy a ako vznikol.
 
-Všetky súbory vznikli 17. 11. 2026 o 14:06 SEČ priamo z `https://tipkurz.etipos.sk/WebServices` cez
+Súbory okrem `hub_stream.json.gz` vznikli 17. 11. 2026 o 14:06 SEČ priamo z `https://tipkurz.etipos.sk/WebServices` cez
 `TiposClient` (`api.py`) nad `PoliteHTTP` s odstupom požiadaviek 1 s (44 požiadaviek PRE-MATCH, všetky
 HTTP 200, bez cookies). Každý súbor je gzip (mtime 0) s JSON `{"t", "path", "body", "response"}`:
 `t` = čas prijatia odpovede (unix s), `path` = endpoint, `body` = telo požiadavky **bez** `Token`,
@@ -17,6 +17,7 @@ podobné prihlasovacím údajom.
 | `events_<šport>.json.gz` | `GetWebStandardEvents` | prvých 20 zápasov športu (`Top 20, Skip 0`) so všetkými trhmi (`GameIds` = 334 typov zo všetkých športov); športy 28 futbal, 31 hokej, 2 tenis, 5 basketbal, 41 volejbal, 43 stolný tenis, 54 hádzaná, 42 šípky |
 | `event_2968621.json.gz` | `GetWebStandardEventExt` | detail zápasu Slovan Bratislava – Banská Bystrica (109 trhov = `DetailCount`) |
 | `live_1..3.json.gz` | `webapi/GetLiveEventsWL` | tri po sebe idúce LIVE odpovede s odstupom ~3 s (64/63/63 zápasov, 11 športov) |
+| `hub_stream.json.gz` | `webapi/GetLiveEventsWL` + SignalR `livehub` | 17. 11. 2026 14:54:25–14:55:24 SEČ: LIVE zoznam (59 zápasov), 8 odoslaných volaní (`subscribeToLiveEventsCount`, 5× `subscribeToEventDetail` – futbal 3007974, hokej 3021842, tenis 3023135, basketbal 3025507, volejbal 2956538 –, odber PRE-MATCH 2969936 = `null`, `unsubscribeFromEventDetail`) a 41 prijatých rámcov (úplné `R`, 16× `eventDetailChanged`, `liveEventsCountChanged`, keepalive `{}` každých 10 s). Formát `{"list", "sent": [[t, json]], "frames": [[t, raw]]}`; anonymný token relácie v argumentoch volaní aj `G` (groups token) nahradený `null` |
 
-Záznamy sú výrez (Top 20 na šport), nie celá ponuka – celá PRE-MATCH ponuka má ~1 800 zápasov a ~40 MB.
+Záznamy sú výrez (Top 20 na šport, 5 LIVE detailov), nie celá ponuka – celá PRE-MATCH ponuka má ~1 800 zápasov a ~40 MB.
 Čísla živého behu sú v `../COVERAGE.md`.

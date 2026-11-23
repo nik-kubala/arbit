@@ -225,6 +225,10 @@ class TiposClient:
             raise ApiError("live: ReturnValue nie je zoznam")
         return sports, at
 
+    def live_token(self) -> str:
+        """Token LIVE session (AppType 0) – web ho posiela aj v SignalR odberoch detailu."""
+        return self._token(LIVE_APP)
+
     def stats(self) -> dict:
         out = {"prematch": self.http.stats()}
         if self.live_http is not self.http:

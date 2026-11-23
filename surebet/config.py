@@ -105,7 +105,8 @@ FORTUNA_LIVE_STALE_SEC = float(os.getenv("FORTUNA_LIVE_STALE_SEC", "25"))       
 # nekomprimuje). Kurz platí 2 × cyklus. TIPOS_MIN_INTERVAL = min. odstup požiadaviek (s), pri 429/503 sa sám zväčší.
 TIPOS_CYCLE_SEC = int(os.getenv("TIPOS_CYCLE_SEC", "180"))
 TIPOS_MIN_INTERVAL = float(os.getenv("TIPOS_MIN_INTERVAL", "1.0"))
-# LIVE: zoznam LIVE zápasov s hlavnými trhmi každých X s (vlastný pruh); 0 = LIVE sa nezbiera
+# LIVE: zoznam LIVE zápasov každých X s (vlastný pruh; 15 s, keď všetko pokrýva SignalR detail so všetkými trhmi);
+# 0 = LIVE sa nezbiera (ani SignalR)
 TIPOS_LIVE_SEC = float(os.getenv("TIPOS_LIVE_SEC", "3"))
 ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
 ODDSPAPI_TOURNAMENTS = [int(x) for x in _list("ODDSPAPI_TOURNAMENTS")]

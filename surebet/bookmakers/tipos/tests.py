@@ -4,9 +4,9 @@ Spúšťa ich `python -m surebet.tests` (registry nájde tests.py aj tests_*.py)
 `python -m surebet.bookmakers.tipos.tests`. Štýl repozitára: obyčajné `assert`, žiadna sieť, žiadne
 tajné údaje, injektovaný čas. Povinná matica je v skille: references/testing.md.
 
-Priebežný prúd zmien (test_update_stream_replay zo šablóny) adaptér nemá: každá PRE-MATCH stránka aj LIVE
-odpoveď je úplný stav, nie rozdiel (COVERAGE.md). Postupnosť troch LIVE odpovedí overuje
-test_snapshot_delta_removal_resync.
+PRE-MATCH stránka aj LIVE zoznam sú úplný stav, nie rozdiel (test_snapshot_delta_removal_resync). Priebežný prúd
+je SignalR `livehub` (každá správa = celý zápas): test_update_stream_replay prehrá zaznamenaný prúd
+`hub_stream.json.gz` vrátane duplicity, neskorej správy, stratenej správy a nového spojenia.
 """
 from __future__ import annotations
 
@@ -16,21 +16,27 @@ import gzip
 import json
 import threading
 import time
+from collections import deque
 from dataclasses import replace
 from pathlib import Path
+
+import websocket
 
 from ...ingestion import bridge, testkit
 from ...ingestion.contract import (CLOSED, HANDICAP, OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER,
                                    Fixture, Health)
 from ...ingestion.store import APPLIED, OddsStore
-from . import INFO, api, mapping
-from .adapter import LIVE_GAP, TiposAdapter
+from . import INFO, api, mapping, signalr
+from . import adapter as tipos_adapter
+from .adapter import (COUNT, HUB_LIST_SEC, INVOKE_TIMEOUT, LIST_LAG_SEC, LIVE_GAP, REFRESH_SEC, RETRY_SEC, SUBSCRIBE,
+                      UNSUBSCRIBE, TiposAdapter)
 
 FIX = Path(__file__).parent / "fixtures"
 CAPTURE_AT = 1794920764.98      # categories.json.gz (2026-11-17); každý záznam nesie vlastný čas prijatia "t"
 CAPTURE_MAX_AGE = 3600.0
 LISTS = ("events_28", "events_31", "events_2", "events_5", "events_41", "events_43", "events_54", "events_42")
 LIVES = ("live_1", "live_2", "live_3")
+HUB = "hub_stream"              # SignalR: list + odoslané volania + prijaté rámce (17. 11. 2026, fixtures/README.md)
 HOCKEY_MATCH = "2968621"        # Slovan Bratislava - Banská Bystrica (event_2968621 = detail toho istého zápasu)
 
 
@@ -73,7 +79,21 @@ def recorded() -> list[tuple[str, list[Fixture]]]:
         rows.append((f"{name}.json.gz", [
             mapping.live(str(sport["ID"]), event, confirmed_at=rec["t"], max_age=CAPTURE_MAX_AGE, observed_at=rec["t"])
             for sport in rec["response"]["ReturnValue"] for event in sport["Events"]]))
+    rows.append((f"{HUB}.json.gz", [
+        mapping.live(str(event["DisciplineID"]), event, confirmed_at=t, max_age=CAPTURE_MAX_AGE, observed_at=t,
+                     detail=True) for t, event in hub_snapshots()]))
     return rows
+
+
+def hub_frames() -> list[tuple[float, list[tuple]]]:
+    """Zaznamenané rámce SignalR -> [(čas, správy)] cez skutočný dekodér `signalr.messages`."""
+    return [(t, signalr.messages(raw)) for t, raw in load(HUB)["frames"]]
+
+
+def hub_snapshots() -> list[tuple[float, dict]]:
+    """Výsledky subscribeToEventDetail (celý LIVE zápas); null = zápas, ktorý server neodoberá (PRE-MATCH)."""
+    return [(t, m[2]) for t, msgs in hub_frames() for m in msgs
+            if m[0] == "result" and isinstance(m[2], dict) and "ID" in m[2]]
 
 
 # ------------------------------------------------------------------------------------------ falošný klient
@@ -109,6 +129,7 @@ class FakeClient:
         self.declared: dict[str, int] = {}          # šport -> UnpaginatedEventCount (inak počet zápasov)
         self.extra_games: dict[str, list] = {}      # šport -> AvailableGames navyše v plnej stránke
         self.live_sports = load(live)["response"]["ReturnValue"] if live else []
+        self.token = "L"
         self.details: dict[str, dict] = {}
         self.fail: api.ApiError | None = None
         self.calls: list[tuple] = []
@@ -144,6 +165,9 @@ class FakeClient:
 
     def stats(self):
         return {}
+
+    def live_token(self):
+        return self.token
 
     # pomocníci testov
     def event_of(self, sport: str, event_id: str) -> dict:
@@ -181,6 +205,8 @@ def _raw_counts(name: str) -> tuple[int, int, int]:
     """(zápasy, trhy = unikátne detaily, výbery) priamo zo surovej odpovede, bez mapping.py."""
     if name.startswith("live_"):
         events = [e for s in _load(name)["response"]["ReturnValue"] for e in s["Events"]]
+    elif name == HUB:
+        events = [e for _t, e in hub_snapshots()]
     else:
         tree = _decoded(name)
         events = [e for _p, e in api.walk(tree["Event"]["EventTree"] if name.startswith("event_") else tree["EventTree"])]
@@ -201,7 +227,7 @@ RECORDED = {
     "events_28": (20, 4941, 33208), "events_31": (20, 1286, 3775), "events_2": (20, 491, 1657),
     "events_5": (20, 2527, 7941), "events_41": (20, 462, 1044), "events_43": (20, 283, 566),
     "events_54": (20, 487, 1377), "events_42": (15, 253, 805), f"event_{HOCKEY_MATCH}": (1, 109, 279),
-    "live_1": (64, 166, 370), "live_2": (63, 169, 378), "live_3": (63, 169, 378),
+    "live_1": (64, 166, 370), "live_2": (63, 169, 378), "live_3": (63, 169, 378), HUB: (5, 261, 686),
 }
 
 
@@ -225,6 +251,13 @@ def test_recorded_is_valid_and_keeps_everything():
     live = by_label["live_1.json.gz"]
     assert all(not f.complete and f.live for f in live)
     assert sum(f.declared_markets or 0 for f in live) > sum(len(f.markets) for f in live)
+    # SignalR detail = celá ponuka: trhov presne toľko, koľko server deklaruje (DetailsCount bez opakovaní)
+    hub = by_label[f"{HUB}.json.gz"]
+    assert all(f.complete and f.live and f.declared_markets == len(f.markets) for f in hub)
+    assert all(m.transport == "signalr" for f in hub for m in f.markets)
+    listed = {str(e["ID"]): e for s in load(HUB)["list"]["response"]["ReturnValue"] for e in s["Events"]}
+    assert sum(len(f.markets) for f in hub) > 2 * sum(
+        len(mapping.live(f.sport_raw, listed[f.id], confirmed_at=0, max_age=1, observed_at=0).markets) for f in hub)
     # dlhodobé stávky (bez „ - “) ostávajú v kontrakte, len bez domácich/hostí
     outright = [f for label, fx in rows for f in fx if f.home is None]
     assert outright and all(" - " not in f.name for f in outright)
@@ -584,6 +617,468 @@ def test_client_protocol_and_http_post():
         pass
 
 
+# ------------------------------------------------------------------------------------------ SignalR (LIVE detail)
+
+class FakeWS:
+    """WebSocket `livehub` nad záznamom: odber vráti zaznamenaný celý zápas (R), neznámy/odmietnutý zápas null.
+    Ďalšie rámce (zmeny, keepalive) dáva test do fronty; prázdna fronta = timeout ako vo websocket-client."""
+
+    def __init__(self, details: dict[str, dict], first: list[str] = ()):
+        self.details = details
+        self.queue: deque = deque(first)
+        self.sent: list[tuple[str, list]] = []
+        self.refuse: set[str] = set()
+        self.hold = False                        # server na volania neodpovedá
+        self.closed = False
+
+    def settimeout(self, timeout):
+        pass
+
+    def send(self, raw):
+        msg = json.loads(raw)
+        self.sent.append((msg["M"], msg["A"]))
+        if self.hold:
+            return
+        if msg["M"] == SUBSCRIBE:
+            fid = str(msg["A"][2])
+            value = None if fid in self.refuse else copy.deepcopy(self.details.get(fid))
+        elif msg["M"] == COUNT:
+            value = {"Count": len(self.details)}  # záznam: {"Count": 59} = všetky LIVE zápasy
+        else:
+            value = None                          # odhlásenie vracia null (záznam)
+        self.queue.append(json.dumps({"R": value, "I": msg["I"]}))
+
+    def recv(self):
+        if not self.queue:
+            raise websocket.WebSocketTimeoutException("timed out")
+        return self.queue.popleft()
+
+    def push(self, method: str, *args):
+        self.queue.append(json.dumps({"C": "d-1", "M": [{"H": "liveHub", "M": method, "A": list(args)}]}))
+
+    def close(self):
+        self.closed = True
+
+
+def _relist(client: FakeClient, states: dict[str, dict]) -> None:
+    """LIVE zoznam s tými istými kurzami ako detail (ustálený stav; skutočný zoznam sa líši najviac pár sekúnd)."""
+    client.live_sports = [dict(s, Events=[copy.deepcopy(states[str(e["ID"])]) for e in s["Events"]
+                                          if str(e["ID"]) in states]) for s in client.live_sports]
+    client.live_sports = [s for s in client.live_sports if s["Events"]]
+
+
+def _hub_setup():
+    """Adaptér + skutočné `signalr.Connection` nad FakeWS; LIVE zoznam = 5 zápasov, ktorých detail je v záznamoch."""
+    rec = load(HUB)
+    snaps = {str(e["ID"]): e for _t, e in hub_snapshots()}
+    clock = Clock(rec["list"]["t"])
+    client = FakeClient(("31",), clock, live=None)
+    client.live_sports = rec["list"]["response"]["ReturnValue"]
+    _relist(client, snaps)
+    ws = FakeWS(snaps)
+    conn = signalr.Connection(ws, keepalive=20.0)
+    adapter = adapter_for(client, clock, hub=lambda: conn)
+    adapter.poll()
+    adapter.hub_open(conn)
+    return adapter, client, ws, conn, clock, snaps
+
+
+def _drain(adapter, conn, steps: int = 12) -> None:
+    for _ in range(steps):
+        adapter.hub_step(conn, wait=0)
+
+
+def _tick(adapter, client, conn, ws, clock, sec: float, states: dict) -> None:
+    """Čas beží po 5 s: keepalive rámec servera, zoznam každých 15 s (ako vlákno), kolo hubu."""
+    end = clock.t + sec
+    while clock.t < end:
+        clock.t = min(end, clock.t + 5)
+        ws.queue.append("{}")
+        if clock.t - adapter._poll_at >= 15:
+            _relist(client, states)
+            adapter.poll()
+        _drain(adapter, conn, 3)
+
+
+def _state(store) -> dict[str, list]:
+    return {f.id: [(m.id, [(s.id, s.price, s.status) for s in m.selections]) for m in f.markets]
+            for f in store.changes("Tipos", "live").fixtures}
+
+
+def test_update_stream_replay():
+    """Zaznamenaný SignalR prúd cez skutočný dekodér a adaptér: odber = úplná snímka (všetky trhy, complete),
+    eventDetailChanged = nový celý stav (delta len so zmenenými zápasmi), duplicitná správa nič nemení,
+    pozastavený trh vypadne z arbitráže, stratená správa (zoznam má iný kurz než starší detail) vráti zápas
+    na zoznam a pošle nový odber, skončený zápas odíde ako removed a neskorá správa oň sa ignoruje."""
+    adapter, client, ws, conn, clock, snaps = _hub_setup()
+    store = OddsStore(clock=clock)
+    _drain(adapter, conn)
+    assert [m for m, _a in ws.sent] == [COUNT] + [SUBSCRIBE] * 5
+    assert all(a[:2] == [api.LANGUAGE, "L"] and str(a[2]) in snaps for m, a in ws.sent if m == SUBSCRIBE)
+    live, applied = _pump(adapter, store)["live"]
+    assert live.kind == "snapshot" and applied.status == APPLIED and {f.id for f in live.fixtures} == set(snaps)
+    assert all(f.complete and f.declared_markets == len(f.markets) for f in live.fixtures)
+    assert live.coverage.complete and live.coverage.pending == {"fixtures": 0} and live.coverage.gaps == ()
+    assert live.coverage.declared["markets"] == sum(len(f.markets) for f in live.fixtures) == 261
+    assert live.health.usable and adapter.status()["hub"]["detail"] == 5
+    # rámce zo záznamu v pôvodnom poradí a čase (zmeny, keepalive, zmena počtu LIVE zápasov)
+    rec = load(HUB)
+    subscribed = max(t for t, msgs in hub_frames() if any(m[0] == "result" for m in msgs) and t < rec["sent"][-1][0])
+    states = dict(snaps)
+    deltas = []
+    for t, raw in rec["frames"]:
+        if t <= subscribed or t >= rec["sent"][-1][0]:      # po odhlásení 3007974 (vlastný scenár nižšie)
+            continue
+        clock.t = t
+        ws.queue.append(raw)
+        pushed = {str(m[2][1]): m[2][2] for m in signalr.messages(raw) if m[0] == "push" and m[1] == "eventDetailChanged"}
+        before = {fid: mapping.live_key(states[fid]) for fid in pushed}
+        states.update(pushed)
+        adapter.hub_step(conn, wait=0)
+        if clock.t - adapter._poll_at >= 15:        # zoznam po detaile (skutočný zaostáva o ~0,3 s)
+            _relist(client, states)
+            adapter.poll()
+        live, applied = _pump(adapter, store)["live"]
+        assert live.kind == "delta" and applied.status == APPLIED and live.health.usable, (live.kind, live.health)
+        changed = {fid for fid in pushed if mapping.live_key(pushed[fid]) != before[fid]}
+        assert {f.id for f in live.fixtures} == changed, (t, changed)
+        deltas.append(len(changed))
+    # 16 správ eventDetailChanged, z toho 1 bez zmeny trhov (republish) -> 15 zápasov v deltách
+    assert sum(deltas) == 15 and adapter.status()["hub"]["pushes"] == 16 and adapter._wake.is_set()
+    # konečný stav store = priame mapovanie posledného stavu každého zápasu
+    expected = {fid: mapping.live(str(e["DisciplineID"]), e, confirmed_at=clock.t, max_age=60, observed_at=clock.t,
+                                  detail=True) for fid, e in states.items()}
+    assert _state(store) == {fid: [(m.id, [(s.id, s.price, s.status) for s in m.selections]) for m in f.markets]
+                             for fid, f in expected.items()}
+    # duplicitná správa (ten istý stav ešte raz) -> žiadny zápas v dávke, len potvrdenie
+    clock.t += 1
+    ws.push("eventDetailChanged", 17, 3021842, states["3021842"])
+    adapter.hub_step(conn, wait=0)
+    live = _pump(adapter, store)["live"][0]
+    assert live.fixtures == () and ("3021842", clock.t) in live.confirmed
+    # pozastavenie: víťaz vrátane predĺženia (typ 100) so stavom 3 -> h2h zmizne z exportu
+    assert "h2h" in testkit.prices(store, "Tipos", True, clock.t)["3021842"]
+    hockey = copy.deepcopy(states["3021842"])
+    for o in detail(hockey, "100")["OddsList"]:
+        o["State"] = 3
+    states["3021842"] = hockey
+    ws.push("eventDetailChanged", 17, 3021842, hockey)
+    adapter.hub_step(conn, wait=0)
+    _pump(adapter, store)
+    assert "h2h" not in testkit.prices(store, "Tipos", True, clock.t)["3021842"]
+    # zoznam (o 3 s neskôr) má pri tom istom trhu iný kurz: zatiaľ len podozrenie, zoznam býva aj pred detailom
+    def raised(event):
+        event = copy.deepcopy(event)
+        odds = next(d for g in event["GameGroups"] for game in g["Games"] for d in game["Details"] if d["OddsList"])
+        odds["OddsList"][0]["Rate"] = round(odds["OddsList"][0]["Rate"] + 0.5, 2)
+        return event
+
+    tennis = raised(states["3023135"])
+    clock.t += 3
+    _relist(client, dict(states, **{"3023135": tennis}))
+    adapter.poll()
+    assert "lagging" not in adapter.status()["hub"] and adapter._list_every() == adapter.live_sec
+    # detail zmenu dorovná (push prišiel po zozname) -> nie je to strata, zoznam opäť zriedka
+    states["3023135"] = tennis
+    ws.push("eventDetailChanged", 17, 3023135, tennis)
+    adapter.hub_step(conn, wait=0)
+    clock.t += LIST_LAG_SEC
+    _relist(client, states)
+    adapter.poll()
+    assert "lagging" not in adapter.status()["hub"] and adapter._list_every() == max(adapter.live_sec, HUB_LIST_SEC)
+    # stratená správa: nezhoda trvá LIST_LAG_SEC a server o zápase nič neposlal -> zápas zo zoznamu
+    lost = dict(states, **{"3023135": raised(tennis)})
+    for step in (3, LIST_LAG_SEC):
+        clock.t += step
+        _relist(client, lost)
+        adapter.poll()
+    live = _pump(adapter, store)["live"][0]
+    (fallback,) = [f for f in live.fixtures if f.id == "3023135"]
+    assert not fallback.complete and adapter.status()["hub"]["lagging"] == 1
+    sent = len(ws.sent)
+    _drain(adapter, conn, 2)
+    assert ws.sent[sent:] == [(SUBSCRIBE, [api.LANGUAGE, "L", 3023135])] and adapter.status()["hub"]["resubscribes"] == 1
+    live = _pump(adapter, store)["live"][0]
+    assert [f.complete for f in live.fixtures if f.id == "3023135"] == [True]
+    # skončený zápas: zmizne zo zoznamu -> removed + odhlásenie; neskorá správa oň sa ignoruje
+    del states["3007974"]
+    _relist(client, states)
+    adapter.poll()
+    sent = len(ws.sent)
+    _drain(adapter, conn, 2)
+    assert ws.sent[sent:] == [(UNSUBSCRIBE, [api.LANGUAGE, "L", 3007974])]
+    ws.push("eventDetailChanged", 17, 3007974, snaps["3007974"])
+    adapter.hub_step(conn, wait=0)
+    live = _pump(adapter, store)["live"][0]
+    assert live.removed == ("3007974",) and adapter.status()["hub"]["ignored"] == 1
+    assert "3007974" not in testkit.prices(store, "Tipos", True, clock.t)
+
+
+def test_hub_lost_state_and_subscription_bookkeeping():
+    """Stratené pozastavenie (rovnaké kurzy, iný stav) aj stratený nový trh odhalí zoznam -> nový odber; zápas,
+    ktorý zmizne zo zoznamu počas rozpracovaného obnovenia, sa odhlási po vypršaní volania; MAX_IN_FLIGHT platí
+    aj pre odhlásenia a neposlané ostanú evidované na ďalšie kolo."""
+    adapter, client, ws, conn, clock, snaps = _hub_setup()
+    _drain(adapter, conn)
+    assert adapter.status()["hub"]["detail"] == 5
+    hockey = copy.deepcopy(snaps["3021842"])
+    detail(hockey, "100")["Suspended"] = True
+    for step in (3, LIST_LAG_SEC):                        # nezhoda musí trvať LIST_LAG_SEC
+        clock.t += step
+        _relist(client, dict(snaps, **{"3021842": hockey}))
+        adapter.poll()
+    assert adapter.status()["hub"]["lagging"] == 1 and "3021842" not in adapter._proof
+    tennis = copy.deepcopy(snaps["3023135"])
+    game = next(game for g in tennis["GameGroups"] for game in g["Games"] if game["Details"])
+    game["Details"].append(dict(game["Details"][0], ID=-1))
+    for step in (3, LIST_LAG_SEC):
+        clock.t += step
+        _relist(client, dict(snaps, **{"3023135": tennis}))
+        adapter.poll()
+    assert adapter.status()["hub"]["lagging"] == 2 and "3023135" not in adapter._proof
+    # obnovenie oboch visí; tenis medzitým zo zoznamu zmizne -> odhlásenie až po vypršaní volania
+    ws.hold = True
+    sent = len(ws.sent)
+    _drain(adapter, conn, 2)
+    assert sorted((m, a[2]) for m, a in ws.sent[sent:]) == [(SUBSCRIBE, 3021842), (SUBSCRIBE, 3023135)]
+    _relist(client, {k: v for k, v in snaps.items() if k != "3023135"})
+    adapter.poll()
+    sent = len(ws.sent)
+    _drain(adapter, conn, 2)
+    assert ws.sent[sent:] == [] and "3023135" in adapter._subs
+    for _ in range(3):                                    # 21 s > INVOKE_TIMEOUT, keepalive drží spojenie
+        clock.t += 7
+        ws.queue.append("{}")
+        _drain(adapter, conn, 2)
+    assert ws.sent[sent:] == [(UNSUBSCRIBE, [api.LANGUAGE, "L", 3023135])] and "3023135" not in adapter._subs
+    # všetky zápasy skončia naraz: pri limite 3 a jednom rozpracovanom volaní odídu len 2 odhlásenia
+    saved = tipos_adapter.MAX_IN_FLIGHT
+    tipos_adapter.MAX_IN_FLIGHT = 3
+    try:
+        _relist(client, {})
+        adapter.poll()
+        sent = len(ws.sent)
+        _drain(adapter, conn, 2)
+        assert [m for m, _a in ws.sent[sent:]] == [UNSUBSCRIBE] * 2 and adapter.status()["hub"]["in_flight"] == 3
+        assert len(adapter._subs) == 2
+        for _ in range(3):
+            clock.t += 7
+            ws.queue.append("{}")
+            _drain(adapter, conn, 2)
+        assert sorted(a[2] for m, a in ws.sent[sent:] if m == UNSUBSCRIBE) == sorted(int(f) for f in snaps
+                                                                                       if f != "3023135")
+        assert adapter._subs == set()
+    finally:
+        tipos_adapter.MAX_IN_FLIGHT = saved
+
+
+def test_hub_refused_timeout_stale_and_reconnect():
+    """Odmietnutý odber (null) = zápas zo zoznamu a nový pokus po RETRY_SEC; tichý zápas sa po REFRESH_SEC odoberie
+    znova a kým odpoveď nepríde, detail ešte platí; nezodpovedané volanie vyprší a neskorý výsledok sa zahodí;
+    spojenie bez rámca dlhšie než max_age = zápasy zo zoznamu, dlhšie než KeepAliveTimeout = HubError; nové
+    spojenie obnoví všetky odbery; zmena počtu LIVE zápasov zobudí zoznam."""
+    adapter, client, ws, conn, clock, snaps = _hub_setup()
+    states = dict(snaps)
+    ws.refuse = {"3025507"}
+    _drain(adapter, conn)
+    live = adapter.collect()[1]
+    by = {f.id: f for f in live.fixtures}
+    assert not by["3025507"].complete and {m.transport for m in by["3025507"].markets} == {"rest:live"}
+    assert sum(f.complete for f in live.fixtures) == 4 and adapter.status()["hub"]["refused"] == 1
+    assert live.coverage.pending == {"fixtures": 1} and not live.coverage.complete
+    assert live.coverage.gaps == ("LIVE zápasy bez SignalR detailu majú len hlavné trhy zo zoznamu "
+                                  "(odber detailu čaká alebo ho server odmietol)",)
+    ws.refuse = set()
+    sent = len(ws.sent)
+    _tick(adapter, client, conn, ws, clock, RETRY_SEC - 5, states)
+    assert len(ws.sent) == sent                                     # pred RETRY_SEC žiadny nový pokus
+    _tick(adapter, client, conn, ws, clock, 10, states)
+    assert ws.sent[sent:] == [(SUBSCRIBE, [api.LANGUAGE, "L", 3025507])] and adapter.collect()[1].coverage.complete
+    # REFRESH_SEC bez správy o zápase -> nový odber; server mlčí -> detail platí ešte INVOKE_TIMEOUT.
+    # Čas od prvých odberov: teraz 35 s, štyri zápasy sa odoberú znova pri 125 s (3025507 má odber z 30 s).
+    ws.hold = True
+    _tick(adapter, client, conn, ws, clock, REFRESH_SEC - 30, states)
+    assert adapter.status()["hub"]["resubscribes"] == 4 and adapter.status()["hub"]["detail"] == 5
+    _tick(adapter, client, conn, ws, clock, INVOKE_TIMEOUT + 10, states)
+    hub = adapter.status()["hub"]
+    assert hub["timeouts"] >= 4 and hub["detail"] < 5 and not adapter.collect()[1].coverage.complete
+    # neskorý výsledok vypršaného volania (I "1") sa zahodí
+    ws.queue.append(json.dumps({"R": snaps["3007974"], "I": "1"}))
+    detail_before = hub["detail"]
+    adapter.hub_step(conn, wait=0)
+    assert adapter.status()["hub"]["detail"] == detail_before
+    ws.hold = False                                                 # nový pokus o RETRY_SEC po vypršaní
+    _tick(adapter, client, conn, ws, clock, RETRY_SEC + 30, states)
+    assert adapter.status()["hub"]["detail"] == 5 and adapter.collect()[1].coverage.complete
+    # ticho dlhšie než max_age (keepalive je ~10 s): detail sa neposiela, zápasy zo zoznamu
+    store = OddsStore(clock=clock)
+    adapter.resync("live")
+    _pump(adapter, store)
+    clock.t += adapter.live_max_age + 1
+    adapter.hub_step(conn, wait=0)
+    live = _pump(adapter, store)["live"][0]
+    assert not any(f.complete for f in live.fixtures) and len(live.fixtures) == 5
+    assert "SignalR spojenie nie je otvorené" in live.coverage.gaps[0]
+    clock.t += conn.keepalive
+    try:
+        adapter.hub_step(conn, wait=0)
+        raise AssertionError("spojenie bez rámca dlhšie než KeepAliveTimeout musí byť HubError")
+    except signalr.HubError:
+        pass
+    # nové spojenie: stav sa zahodí, odbery sa pošlú znova
+    adapter.hub_closed()
+    assert adapter.status()["hub"]["up"] is False and adapter.status()["hub"]["subscribed"] == 0
+    ws2 = FakeWS(snaps)
+    conn2 = signalr.Connection(ws2, keepalive=20.0)
+    _relist(client, states)
+    adapter.poll()
+    adapter.hub_open(conn2)
+    _drain(adapter, conn2)
+    assert [m for m, _a in ws2.sent] == [COUNT] + [SUBSCRIBE] * 5 and adapter.status()["hub"]["connects"] == 2
+    live = _pump(adapter, store)["live"][0]
+    assert all(f.complete for f in live.fixtures) and live.coverage.complete
+    # liveEventsCountChanged s iným počtom než zoznam -> zoznam hneď
+    adapter._wake.clear()
+    ws2.push("liveEventsCountChanged", {"Count": 5})
+    adapter.hub_step(conn2, wait=0)
+    assert not adapter._wake.is_set()
+    ws2.push("liveEventsCountChanged", {"Count": 6})
+    adapter.hub_step(conn2, wait=0)
+    assert adapter._wake.is_set()
+
+
+def test_hub_refused_event_without_offer():
+    """Server odber odmietne (null) a zoznam nemá žiadny trh (DetailsCount 0, bez skupín; reálne: snooker
+    „Udalosť už nie je aktívna“ ostáva v LIVE zozname hodiny) -> nie je čo zbierať: zápas je úplný a nedrží pokrytie
+    ani zoznam na live_sec. Nové pokusy o RETRY_SEC bežia ďalej; keď server detail dá, použije sa; keď zoznam trh
+    znova ponúkne, zápas je opäť neúplný. Odmietnutý zápas s trhmi v zozname ostáva neúplný (test vyššie)."""
+    adapter, client, ws, conn, clock, snaps = _hub_setup()
+    states = dict(snaps)
+    states["3025507"] = dict(snaps["3025507"], DetailsCount=0, GameGroups=[])
+    _relist(client, states)
+    adapter.poll()
+    ws.refuse = {"3025507"}
+    _drain(adapter, conn)
+    store = OddsStore(clock=clock)
+    live = _pump(adapter, store)["live"][0]
+    by = {f.id: f for f in live.fixtures}
+    assert by["3025507"].complete and by["3025507"].markets == ()
+    assert all(f.complete for f in live.fixtures) and live.coverage.complete and not live.coverage.gaps
+    assert live.coverage.pending == {"fixtures": 0}
+    hub = adapter.status()["hub"]
+    assert hub["refused"] == 1 and hub["no_offer"] == 1 and hub["detail"] == 4
+    assert adapter._list_every() == HUB_LIST_SEC
+    # ďalší odber stále null -> stav sa nemení; server detail znova dá -> SignalR detail
+    sent = len(ws.sent)
+    _tick(adapter, client, conn, ws, clock, RETRY_SEC + 5, states)
+    assert [a[2] for m, a in ws.sent[sent:] if m == SUBSCRIBE] == [3025507]
+    assert adapter.status()["hub"]["no_offer"] == 1 and adapter.collect()[1].coverage.complete
+    ws.refuse = set()
+    _tick(adapter, client, conn, ws, clock, RETRY_SEC + 5, states)
+    fx = {f.id: f for f in _pump(adapter, store)["live"][0].fixtures}["3025507"]
+    assert fx.complete and {m.transport for m in fx.markets} == {"signalr"}
+    assert adapter.status()["hub"]["no_offer"] == 0
+    # opäť null, ale zoznam trh ponúka -> neúplný zápas zo zoznamu
+    adapter, client, ws, conn, clock, snaps = _hub_setup()
+    states = dict(snaps)
+    states["3025507"] = dict(snaps["3025507"], DetailsCount=0, GameGroups=[])
+    _relist(client, states)
+    adapter.poll()
+    ws.refuse = {"3025507"}
+    _drain(adapter, conn)
+    assert adapter.collect()[1].coverage.complete
+    _relist(client, snaps)
+    adapter.poll()
+    live = adapter.collect()[1]
+    assert not {f.id: f for f in live.fixtures}["3025507"].complete
+    assert live.coverage.pending == {"fixtures": 1} and adapter._list_every() == adapter.live_sec
+    # každá polovica podmienky sama: zoznam deklaruje trhy bez skupín, alebo nesie skupiny pri DetailsCount 0
+    for half in (dict(DetailsCount=5, GameGroups=[]), dict(DetailsCount=0)):
+        _relist(client, dict(snaps, **{"3025507": dict(snaps["3025507"], **half)}))
+        adapter.poll()
+        live = adapter.collect()[1]
+        assert not {f.id: f for f in live.fixtures}["3025507"].complete and live.coverage.pending == {"fixtures": 1}
+
+
+def test_signalr_protocol():
+    """Rámce SignalR 2 (záznam aj syntetické chyby), handshake negotiate -> connect -> start, 401/403 = koniec,
+    vlákno hubu po zablokovaní skončí bez ďalšieho pokusu a po bežnej chybe sa spojí znova."""
+    from ...ingestion.transport.http import Result
+
+    frames = hub_frames()
+    results = {m[1]: m[2] for _t, msgs in frames for m in msgs if m[0] == "result"}
+    assert results["0"] == {"Count": 59} and results["6"] is None       # počet LIVE zápasov / PRE-MATCH zápas: null
+    assert sum(1 for _t, msgs in frames if msgs == []) >= 5               # {} keepalive a rámce so skupinami
+    for raw in ('{"T":1}', '{"D":1}', 'nie je json', '[]'):
+        try:
+            signalr.messages(raw)
+            raise AssertionError(raw)
+        except signalr.HubError:
+            pass
+    assert signalr.messages('{"I":"3","P":{"x":1}}') == [] and signalr.messages("{}") == []
+
+    class HTTP:
+        def __init__(self, *results):
+            self.results, self.calls = list(results), []
+
+        def get(self, path, params=None, endpoint="other"):
+            self.calls.append((path, params, endpoint))
+            return self.results.pop(0)
+
+    neg = Result(True, 200, {"ConnectionToken": "c/t", "TryWebSockets": True, "KeepAliveTimeout": 20.0})
+    started = Result(True, 200, {"Response": "started"})
+    opened = []
+
+    def factory(first):
+        def make(url, timeout):
+            opened.append(url)
+            return FakeWS({}, [first])
+        return make
+
+    http = HTTP(neg, started)
+    conn = signalr.connect(http, factory('{"C":"d-1","S":1,"M":[]}'))
+    assert conn.keepalive == 20.0 and [c[0] for c in http.calls] == ["/Api/signalr/negotiate", "/Api/signalr/start"]
+    assert opened[0].startswith(signalr.WS_BASE + "/Api/signalr/connect?transport=webSockets&clientProtocol=1.5")
+    assert "connectionToken=c%2Ft" in opened[0] and http.calls[1][1]["connectionToken"] == "c/t"
+    for http, make, error in (
+            (HTTP(Result(False, 403, error="blocked")), factory("{}"), api.ApiError),
+            (HTTP(neg), lambda url, timeout: (_ for _ in ()).throw(
+                websocket.WebSocketBadStatusException("Handshake status %d", 403)), api.ApiError),
+            (HTTP(neg, started), factory('{"C":"d-1","M":[]}'), signalr.HubError),       # bez S=1
+            (HTTP(neg, Result(True, 200, {"Response": "x"})), factory('{"S":1}'), signalr.HubError)):
+        try:
+            signalr.connect(http, make)
+            raise AssertionError(error)
+        except error as e:
+            assert not isinstance(e, api.ApiError) or e.blocked
+    # vlákno hubu: 403 -> zber zastavený, žiadny ďalší pokus; HubError -> nové spojenie po RECONNECT_SEC
+    for failure, blocked in ((api.ApiError("signalr connect: HTTP 403", blocked=True), True),
+                             (signalr.HubError("spojenie zatvorené serverom"), False)):
+        calls = []
+
+        def hub(failure=failure):
+            calls.append(1)
+            raise failure
+
+        saved = tipos_adapter.RECONNECT_SEC
+        tipos_adapter.RECONNECT_SEC = 0.01
+        clock = Clock(CAPTURE_AT)
+        adapter = TiposAdapter(FakeClient(("31",), clock), clock=clock, cycle_sec=3600, live_sec=3600, hub=hub)
+        try:
+            adapter.start()
+            deadline = time.time() + 5
+            while time.time() < deadline and (len(calls) < 3 if not blocked else
+                                              any(t.name == "tipos-hub" and t.is_alive() for t in adapter._workers)):
+                time.sleep(0.01)
+            if blocked:
+                assert calls == [1] and adapter.collect()[1].health.state == "blocked"
+            else:
+                assert len(calls) >= 3 and adapter.status()["errors"]["hub"] == "spojenie zatvorené serverom"
+        finally:
+            tipos_adapter.RECONNECT_SEC = saved
+            adapter.stop()
+
+
 # ------------------------------------------------------------------------------------------ arbitráž
 
 def _live_now_adapter(**changes):
@@ -705,10 +1200,11 @@ def test_build_from_config():
         a = build()
         assert (a.cycle_sec, a.live_sec, a.info.live, a.prematch_max_age, a.live_max_age) == (240, 5, True, 480, 20)
         assert a.client.http.min_interval == 2.0 and a.client.live_http.lane == "live"
+        assert a.hub.func is signalr.connect and a.hub.args == (a.client.live_http,)   # SignalR cez LIVE pruh
         assert a.collect()[0].health.state == "stopped" and not a.ready()
         config.TIPOS_LIVE_SEC = 0
         a = build()
-        assert a.info.live is False and a.client.live_http is a.client.http
+        assert a.info.live is False and a.client.live_http is a.client.http and a.hub is None
     finally:
         config.TIPOS_CYCLE_SEC, config.TIPOS_MIN_INTERVAL, config.TIPOS_LIVE_SEC = saved
     assert INFO.replaces == ("ext:tipos",) and INFO.live and INFO.prematch

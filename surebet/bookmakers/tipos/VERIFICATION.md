@@ -15,44 +15,94 @@ Dátum: 17. 11. 2026 · Adaptér: `surebet/bookmakers/tipos/` · Kontrakt: `sure
 
 ## Spôsob objavovania
 
-- Autonómne cez OMP Browser Relay: stránka otvorená
+- Autonómne so súhlasom používateľa („Môžeš neobmedzene pomocou OMP Browser Relay“): stránka otvorená
   v Chrome používateľa cez browser relay, požiadavky iba z kontextu stránky na verejné endpointy
   (relácia, katalóg, zoznam, detail zápasu).
 - Potom priamo z Pythonu (`requests`, bez cookies a prehliadača): `GetLiveInitData`, `GetWebStandardCategories`,
   `GetWebStandardEvents` (všetky športy, so `GameIds` aj bez), `GetWebStandardEventExt`, `GetLiveEventsWL`;
   odstup ≥ 1 s okrem krátkych jednotlivých sond, žiadne 401/403/429. Rovnakou cestou vznikli `fixtures/`
   (44 požiadaviek) a živý beh adaptéra (4 min 27 s, 198 požiadaviek).
-- Nepreskúmané: SignalR `livehub` (LIVE detail) – iba zo skriptu stránky a HAR, nepripájal som sa;
-  limity servera pri dlhom behu; prihlásené funkcie (nie sú potrebné).
+- SignalR `livehub` priamo z Pythonu (`websocket-client`, jedno spojenie, protokol zo skriptu stránky a HAR):
+  záznam `hub_stream.json.gz` (5 odberov, 63 s), sonda opätovného odberu (nový odber na tom istom spojení
+  vráti nové úplné R), dve merania doručenia (12 a 63 odberov, 150 s, zoznam každé 3 s: všetkých 183 resp.
+  1 266 zmien kurzov zo zoznamu prišlo aj cez SignalR, detail predbieha zoznam o medián 1,5–1,8 s, ~10 % zmien
+  ukáže zoznam skôr, najviac o 2,3 s) a to isté meranie cez vlákno adaptéra (bez zaostávania spracovania:
+  `hub_step` s rámcom medián 3 ms).
+- Nepreskúmané: limity servera pri dlhom behu (hodiny) a strop počtu odberov; prihlásené funkcie (nie sú potrebné).
 
 ## Spustené overenia
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `python -m surebet.bookmakers.tipos.tests` | 3.11.15 | `Tipos adaptér: OK – 12 testov`, 0 |
-| `python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅`, 0 (vrátane `Tipos adaptér: OK – 12 testov`) |
+| `python -m surebet.bookmakers.tipos.tests` | 3.11.15 | `Tipos adaptér: OK – 17 testov`, 0 |
+| `python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅`, 0 (vrátane `Tipos adaptér: OK – 17 testov`) |
 | `python -m surebet.tests` | 3.14 | `Všetky testy prešli ✅`, 0 (Python 3.14.9) |
-| `python -m surebet.ingestion evidence tipos` | 3.11 | tabuľka 12 záznamov, 0; zhodná s `COVERAGE.md` |
-| `python .omp/skills/bookmaker-integration/scripts/check_integration.py tipos` | 3.11 | `OK: surebet/bookmakers/tipos passes the integration gate`, 0 (`evidence rows: 12, stale: 0`) |
+| `python -m surebet.ingestion evidence tipos` | 3.11 | tabuľka 13 záznamov (vrátane `hub_stream.json.gz`), 0; zhodná s `COVERAGE.md` |
+| `python .omp/skills/bookmaker-integration/scripts/check_integration.py tipos` | 3.11 | `OK: surebet/bookmakers/tipos passes the integration gate`, 0 (`evidence rows: 13, stale: 0`) |
 | izolované demo (`README.md`) | 3.11 | `Zápasov: 4, surebetov: 4, nových správ: 4`, 0 (dočasný adresár, prázdne `TELEGRAM_*`) |
-| `capture_summary.py --strict fixtures/*` | 3.11 | „nothing credential-like found“, 0 |
-| živý beh `python -m surebet.ingestion serve` (`BOOKMAKERS=tipos`, izolovaný adresár) | 3.11 | 2 úplné PRE-MATCH prechody, 81 LIVE odpovedí, 0 chýb; čísla v `COVERAGE.md` |
+| `capture_summary.py --strict fixtures/*.gz` | 3.11 | „nothing credential-like found“, 0 |
+| živý beh `python -m surebet.ingestion serve` (`BOOKMAKERS=tipos`, izolovaný adresár), 15:36:54–15:42:53 | 3.11 | 2 úplné PRE-MATCH prechody, 122 LIVE odpovedí, SignalR 1 470 pushov, `lagging` 0, 0 chýb; čísla v `COVERAGE.md` (skoršie behy 14:18 a 15:10 pred opravami) |
+| `python -m surebet.ingestion status` (po behu, rovnaký adresár) | 3.11 | PRE-MATCH a LIVE `použiteľný (ok)`; problémy: 4 trhy chýbajú aj v detaile stávkovky, 1 LIVE zápas bez detailu (odber odmietnutý) |
 | `python -m surebet.ingestion explain tipos 2968621 --url http://127.0.0.1:18770` | 3.11 | 109 trhov, napr. `19 Zápas → h2h_regtime 1.48/5.27/5.71`, 0 |
+| sledovanie bežiaceho zberača (starý kód) cez `/odds/v1` + `ingest_status.json`, každých 15 s, 16:59:33–17:24:19 | 3.11 | 100 snímok, 1 spojenie: neúplné natrvalo len zápasy bez trhu, ktoré server odmieta a web hlási „Udalosť už nie je aktívna“ (3033578 21 min 45 s, 3026294 13 min a opakovane); nové zápasy neúplné ≤ 1 snímku; 17:03–17:08:40 výpadok Tipos (všetky odbery `null`, session bez tokenu) a samovoľná obnova |
+| nový kód iba LIVE (PRE-MATCH vypnutý), 17:12:37–17:16:38 | 3.11 | 16 snímok: `complete=True` 15×, 1× prechodne 1 nový zápas; `no_offer` 2 → 1, zoznam aj na 15 s |
+| `check_inspector.py tipos --root <feat/tipos-ingestion> --inspector <feat/odds-inspector-history @ 5077ff8>` (skill `feat/bookmaker-skill-inspector @ b1595c2`), 18. 11. 2026 | 3.11.15, offline | `OK: tipos passes the Odds Inspector compatibility check (contract + inspector E2E, …)`, 0 |
+| `check_integration.py tipos --root … --inspector …` (rovnaký skill), 18. 11. 2026 | 3.11.15 | pred doplnením sekcie `MIGRATION PENDING`, 2 (evidence 13 riadkov, stale 0, inspector OK); po doplnení `OK: surebet/bookmakers/tipos passes the integration gate …`, 0 |
 
 ## Pokrytie
 
-- Objavovanie: PRE-MATCH úplné voči deklarácii stávkovky (31/31 športov, 1 801/1 801 zápasov,
-  132 975/132 978 trhov); LIVE všetky zápasy, len hlavné trhy (158/1 639) – `COVERAGE.md`.
-- Trhy: zbierajú sa všetky (333 typov); 28 pravidiel s dôkazom pokrýva všetky kombinácie, ktoré scanner
+- Objavovanie: PRE-MATCH úplné voči deklarácii stávkovky (31/31 športov, 1 839/1 839 zápasov,
+  134 964/134 968 trhov); LIVE všetky zápasy (67/67), 66 s úplným SignalR detailom, 1 819/1 819 trhov –
+  `COVERAGE.md`.
+- Trhy: zbierajú sa všetky (342 typov v behu); 28 pravidiel s dôkazom pokrýva všetky kombinácie, ktoré scanner
   porovnáva a Tipos ponúka; ostatné nesú `note`.
-- Aktualizácie: každá odpoveď je úplný stav, delta/confirmed/removed skladá `BatchBuilder`; overené
-  záznamom troch LIVE odpovedí a testom `test_snapshot_delta_removal_resync`.
-- Obnova po výpadku: `stale` po `max_age`, 401/403 trvalo `blocked`, `Result 3` nový token, `resync`
-  nová snímka – `test_unusable_states`, `test_client_protocol_and_http_post`.
+- Aktualizácie: PRE-MATCH a LIVE zoznam – každá odpoveď je úplný stav, delta/confirmed/removed skladá
+  `BatchBuilder` (`test_snapshot_delta_removal_resync`, tri LIVE odpovede). LIVE detail – zaznamenaný SignalR
+  prúd cez skutočný dekodér a adaptér (`test_update_stream_replay`: delta len zmenených zápasov, duplicitný push,
+  pozastavenie, zoznam pred detailom bez falošnej straty, stratená správa, ukončený zápas), odmietnutie/timeout/
+  reconnect (`test_hub_refused_timeout_stale_and_reconnect`), odmietnutý zápas bez ponuky
+  (`test_hub_refused_event_without_offer`), protokol (`test_signalr_protocol`) a evidencia odberov
+  (`test_hub_lost_state_and_subscription_bookkeeping`).
+- Obnova po výpadku: `stale` po `max_age`, 401/403 trvalo `blocked` (HTTP aj WebSocket), `Result 3` nový token,
+  `resync` nová snímka, spadnuté SignalR spojenie → zápasy hneď zo zoznamu a nové spojenie o 10 s –
+  `test_unusable_states`, `test_client_protocol_and_http_post`, `test_hub_refused_timeout_stale_and_reconnect`.
 - Falošné arbitráže: prehodené tímy, znamienko handicapu, 3- vs. 2-cestný víťaz, riadny čas vs. predĺženie,
   iná čiara, pozastavený kurz, LIVE vs. PRE-MATCH, starý kurz, polčas – `test_valid_arbitrage_and_false_positives`.
 - Zhoda so starším zdrojom: 68 zápasov / 846 kľúčov zhodných s `surebet/providers/tipos.py`
   (`test_equivalence_with_legacy_source`).
+
+## Kompatibilita s inšpektorom kurzov
+
+Príkaz (18. 11. 2026, Python 3.11.15, offline, bez prevádzky k Tipos): `python .omp/skills/bookmaker-integration/scripts/check_inspector.py tipos --root <feat/tipos-ingestion> --inspector <feat/odds-inspector-history @ 5077ff8>` zo skillu `feat/bookmaker-skill-inspector @ b1595c2`. Výsledok: návrat 0. Poznámky skriptu:
+
+```
+note: identity Tipos family=Tipos
+note: prematch: 155 fixtures, 10730 markets (9396 unclassified) lossless over /odds/v1
+note: live: 66 fixtures, 421 markets (283 unclassified) lossless over /odds/v1
+note: contract: no-op delta empty, duplicate/out-of-order ignored, gap -> unusable -> snapshot, restart -> snapshot, suspended/unusable excluded from arbitrage
+note: burst: 40 rounds x 213 fixtures settled in 1.6 s
+note: inspector E2E: tab/family/sources/tree/event (552 markets, 492 unclassified) ok; price move, suspend, reopen, redefine, stale, removal, unusable, burst, outage, collector restart, inspector restart with history, 0 outbound connections
+```
+
+Časy záznamov skript posunul na „teraz“ a ceny menil deterministicky: dokazuje kompatibilitu kontraktu a inšpektora, nie správnosť ani aktuálnosť kurzov Tipos. Skutočný zber Tipos v tomto inšpektore (`feat/odds-inspector-history`) zatiaľ spustený nebol; živé behy 17. 11. sú v tabuľke vyššie.
+
+| # | Požiadavka | Stav a dôkaz |
+|---|---|---|
+| 1 | Karta sa objaví sama; `INFO.bookmaker` jedinečný, `INFO.family` = spoločnosť | overené: E2E tab + family (`Tipos`/`Tipos`) |
+| 2 | PREMATCH a LIVE ako samostatné zdroje; nepodporovaný/blokovaný režim hlásený | overené: oba zdroje v E2E; `blocked`/`stale`/vypnutý LIVE cez `Health` (`test_unusable_states`) |
+| 3 | Športy, súťaže, zápasy, trhy, výbery, ceny, natívne ID, `extra`, `url` iba zo zdroja | overené: kontrakt bezstratovo (počty vyššie) + E2E strom/detail; športy z katalógu (`test_sports_come_from_catalogue`) |
+| 4 | Pokrytie deklarované/čakajúce/úplné a `Health` po zdrojoch | overené: `test_coverage_reports_declared_pending_and_gaps` |
+| 5 | Snímka → delty → epocha/seq → resync | overené: kontrakt + E2E výpadok/reštart; `test_snapshot_delta_removal_resync`, `test_update_stream_replay` |
+| 6 | Pohyb ceny s predchádzajúcou/aktuálnou hodnotou a časom; bez umelej zmeny | overené offline: no-op delta prázdna, duplicitný push (`test_update_stream_replay`) + E2E price move |
+| 7 | Pozastavenie, znovuotvorenie, redefinícia, odstránenie, staroba ako samostatné stavy | overené E2E; natívne pozastavenie a ukončený zápas v `test_update_stream_replay`, odmietnutý zápas bez ponuky (`test_hub_refused_event_without_offer`) |
+| 8 | Stav hlásený zdrojom oddelený od odvodenej čerstvosti | overené: E2E stale vs. suspended/unusable |
+| 9 | Nezávislé stávkovky a technické zdroje jednej rodiny oddelené | overené: E2E kontrolná stávkovka v tom istom exporte; rodina `Tipos` |
+| 10 | Každý zozbieraný typ trhu zachovaný, neklasifikované s `note` | overené: kontrakt bezstratovo vrátane 9 679 neklasifikovaných + `test_recorded_is_valid_and_keeps_everything` |
+| 11 | Trhy bez overeného vyhodnotenia nejdú do arbitráže | overené: kontrola mostu + E2E `key=null`; `test_valid_arbitrage_and_false_positives` |
+| 12 | Samostatné pruhy a trvalá história | overené: E2E reštart inšpektora s históriou + pruh kontrolnej stávkovky |
+| 13 | Inšpektor nespôsobí žiadnu požiadavku na stávkovku | overené: E2E 0 odchádzajúcich spojení; `refresh` adaptéra volá iba scanner (`_verify_ingest`), `surebet/inspector` nie |
+| 14 | Veľký objem, prerušenia, reconnect bez stratených/vymyslených zmien | overené offline: burst 40 × 213 zápasov za 1,6 s + E2E burst/outage, `test_hub_refused_timeout_stale_and_reconnect`; dlhodobý beh neoverený |
+| 15 | Táto tabuľka a výstup skriptu sú vo VERIFICATION.md | overené po doplnení: `check_integration.py tipos --inspector …` |
 
 ## Neoverené predpoklady
 
@@ -60,21 +110,26 @@ Dátum: 17. 11. 2026 · Adaptér: `surebet/bookmakers/tipos/` · Kontrakt: `sure
   alebo u podpory Tipos.
 - Hokej „vrátane predĺženia a nájazdov“ = význam `totals`/`ah`/`h2h` ostatných zdrojov (z nájazdov len
   rozhodujúci gól, herný plán čl. 14 písm. g) – overiť porovnaním vyhodnotených tiketov.
-- Server znesie LIVE zoznam každé 3 s a celú ponuku každé 3 min dlhodobo – overiť niekoľkohodinovým behom
-  (`python -m surebet.ingestion serve`, sledovať `errors`/`blocked` v `ingest_status.json`).
+- Server znesie LIVE zoznam každé 3 s, SignalR so všetkými LIVE zápasmi (~250 MB/h) a celú ponuku každé 3 min
+  dlhodobo – overiť niekoľkohodinovým behom (`python -m surebet.ingestion serve`, sledovať `errors`/`blocked`
+  a `hub` v `ingest_status.json`).
+- Prečo server odber odmieta (`R: null`): overené pri zápasoch, ktoré web označuje „Udalosť už nie je aktívna“
+  (zoznam ich ešte nesie); či `null` môže dostať aj aktívny zápas s ponukou, neznáme – taký ide so zoznamovými
+  trhmi ako neúplný.
 - Zrážky z výhry Tipos (vplyv na zisk) – neznáme, overiť podmienky účtu.
-- Scanner so zberom Tipos reálne nájde a pošle upozornenie – neoverené (PulseScore kľúč patrí
-  produkčnému serveru); overiť na serveri po nasadení.
+- Scanner so zberom Tipos reálne nájde a pošle upozornenie – neoverené (scanner s PulseScore kľúčom
+  agent spúšťať nesmie); overiť na serveri po nasadení.
 
 ## Obmedzenia a zostávajúca práca
 
 Integrácia je pripravená na skúšobnú prevádzku na serveri (`BOOKMAKERS=tipos`), nie je overená dlhým behom.
 
-- LIVE detail cez SignalR `livehub` (`subscribeToEventDetail`) – samostatná práca; najprv zmerať limity
-  odberov na jednom zápase.
+- Strop počtu odberov na spojenie nie je známy (~70 naraz bez plošného odmietnutia); pri raste LIVE ponuky
+  sledovať `refused`/`timeouts` v `hub`.
 - Nové kľúče scannera pre časté typy (2. polčas, tretiny, basketbal body/handicap, tenis gemy) vyžadujú
   zmenu `markets.py`/`semantics.py` a overenie u všetkých zdrojov.
-- Po nasadení: `python -m surebet.ingestion status` (pre Tipos kód 1 je očakávaný – LIVE čiastočné trhy
-  a známa medzera), skontrolovať, že `ext:tipos` (TIPOS_FEED) sa vypol a Tipos kurzy idú do upozornení.
+- Po nasadení: `python -m surebet.ingestion status` (pre Tipos je kód 1 bežný – 3–4 trhy chýbajú aj v detaile
+  stávkovky), skontrolovať `hub` (`up`, `refused`, `no_offer`, `lagging`),
+  že `ext:tipos` (TIPOS_FEED) sa vypol a Tipos kurzy idú do upozornení.
 - Všeobecná zmena mimo balíka: `surebet/ingestion/transport/http.py` dostal `PoliteHTTP.post()` (rovnaké
   správanie ako `get()`); pokrýva ju `test_client_protocol_and_http_post`.

@@ -49,7 +49,7 @@ Na samostatné diagnostické pozorovanie adaptérov bez scanneru a Telegramu pou
 | `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
 | `surebet/ingestion/` | Spoločný zber cez adaptéry: kontrakt kurzov, kontrola strát, most do arbitráže, pokrytie |
 | `surebet/bookmakers/fortuna/` | Natívny adaptér iFortuna.sk (`BOOKMAKERS=fortuna`): PREMATCH vrátane outrightov a dostihov, voliteľný LIVE |
-| `surebet/bookmakers/tipos/` | Tipos (tipkurz.etipos.sk) ako adaptér (`BOOKMAKERS=tipos`): všetky športy a trhy PREMATCH, LIVE hlavné trhy |
+| `surebet/bookmakers/tipos/` | Natívny adaptér Tipos (`BOOKMAKERS=tipos`): PREMATCH a voliteľný LIVE (REST zoznam + SignalR detail) |
 | `surebet/bookmakers/bet365/` | Bet365: pasívny natívny Chrome zber → lokálny `/odds/v1`; HTTP ceny sú iba forenzné, živá prevádzka neoverená |
 | `surebet/providers/fortuna.py` | iFortuna.sk – pôvodný scraper hlavných trhov (`PROVIDERS=fortuna`, bez `BOOKMAKERS`) |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |

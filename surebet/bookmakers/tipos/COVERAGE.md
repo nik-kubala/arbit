@@ -1,26 +1,28 @@
 # Tipos – pokrytie
 
-Posledné meranie: 17. 11. 2026 · zdroj čísel: záznamy vo fixtures (14:06 SEČ) a živý beh 4 min 27 s
-(14:18:23–14:22:50 SEČ, `python -m surebet.ingestion serve`, `BOOKMAKERS=tipos`, predvolené
-`TIPOS_CYCLE_SEC=180`, `TIPOS_MIN_INTERVAL=1.0`, `TIPOS_LIVE_SEC=3`, izolovaný adresár bez `.env`)
+Posledné meranie: 17. 11. 2026 · zdroj čísel: záznamy vo fixtures (14:06 a 14:54 SEČ) a živý beh 5 min 59 s
+(15:36:54–15:42:53 SEČ, `python -m surebet.ingestion serve`, `BOOKMAKERS=tipos`, predvolené
+`TIPOS_CYCLE_SEC=180`, `TIPOS_MIN_INTERVAL=1.0`, `TIPOS_LIVE_SEC=3`, izolovaný adresár bez `.env`);
+časovanie PRE-MATCH prechodov z prvého behu (14:18:23–14:22:50)
 
 ## Zhrnutie
 
 - PRE-MATCH je úplný voči tomu, čo stávkovka sama deklaruje: živý beh zozbieral 31/31 športov,
-  1 801/1 801 zápasov (`UnpaginatedEventCount`) a 132 975 zo 132 978 trhov (`DetailCount`); zvyšné 3 trhy
+  1 839/1 839 zápasov (`UnpaginatedEventCount`) a 134 964 zo 134 968 trhov (`DetailCount`); zvyšné 4 trhy
   chýbajú aj v detaile zápasu (nezhoda servera, nie adaptéra).
-- LIVE zbiera všetky LIVE zápasy (59/59), ale len hlavné trhy zo zoznamu: 158 z 1 639 trhov, ktoré web
-  uvádza. Úplný LIVE detail (SignalR `livehub`) nie je implementovaný – známa medzera v `Coverage.gaps`.
+- LIVE zbiera všetky LIVE zápasy zo zoznamu a ich celú ponuku cez SignalR `livehub`: 66 zo 67 zápasov
+  s detailom, 1 819/1 819 trhov, ktoré web uvádza. Zápas, ktorého odber server odmietne (tu 1), má len
+  hlavné trhy zo zoznamu – hlásené v `Coverage.gaps` a `pending.fixtures`.
 - Klasifikované sú všetky kombinácie, ktoré scanner vie porovnať a Tipos ich ponúka (28 pravidiel
-  v 7 športoch); 21 934 zo 132 975 PRE-MATCH trhov má význam, zvyšok sa zbiera s `note`.
-- Overené na záznamoch (offline testy) a 4,5-minútovým živým behom; dlhodobá prevádzka, limity servera
-  pri LIVE každé 3 s a skutočné upozornenia scannera NEOVERENÉ.
+  v 7 športoch); 21 760 zo 134 964 PRE-MATCH trhov má význam, zvyšok sa zbiera s `note`.
+- Overené na záznamoch (offline testy) a troch živých behoch (4,5 až 6 min); dlhodobá prevádzka, limity
+  servera (LIVE každé 3 s, SignalR ~250 MB/h) a skutočné upozornenia scannera NEOVERENÉ.
 
 ## Overené športy, súťaže, zápasy a trhy
 
 Tabuľka a detaily: výstup `python -m surebet.ingestion evidence tipos` (záznamy vo `fixtures/`, Top 20
-zápasov na šport + detail zápasu 2968621 + tri po sebe idúce LIVE odpovede). Záznam je výber – úplnosť
-dokazuje živý beh v ďalšej sekcii.
+zápasov na šport + detail zápasu 2968621 + tri po sebe idúce LIVE odpovede + SignalR prúd piatich LIVE
+detailov `hub_stream.json.gz`). Záznam je výber – úplnosť dokazuje živý beh v ďalšej sekcii.
 
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
 |---|---|---|---|---|---|---|---|---|
@@ -36,6 +38,7 @@ dokazuje živý beh v ďalšej sekcii.
 | live_1.json.gz | 64 (64) | 11 | 31 | 166 | 31 | 370 (361) | 108 (12) | 49 / 103 / 230 |
 | live_2.json.gz | 63 (63) | 10 | 30 | 169 | 31 | 378 (369) | 108 (12) | 49 / 104 / 232 |
 | live_3.json.gz | 63 (63) | 10 | 30 | 169 | 31 | 378 (369) | 108 (12) | 49 / 104 / 232 |
+| hub_stream.json.gz | 5 (5) | 5 | 5 | 261 | 174 | 686 (657) | 36 (20) | 5 / 30 / 59 |
 
 ### events_28.json.gz
 
@@ -144,32 +147,49 @@ dokazuje živý beh v ďalšej sekcii.
 - Zápasy len s čiastočným zoznamom trhov: 63
 - Menej trhov, než stávkovka uvádza: [{'fixture': '3019423', 'declared': 119, 'collected': 3}, {'fixture': '3019421', 'declared': 119, 'collected': 3}, {'fixture': '3007974', 'declared': 119, 'collected': 3}, {'fixture': '3017299', 'declared': 114, 'collected': 3}, {'fixture': '3025115', 'declared': 67, 'collected': 3}, {'fixture': '3031815', 'declared': 53, 'collected': 3}, {'fixture': '3031810', 'declared': 53, 'collected': 3}, {'fixture': '3028854', 'declared': 53, 'collected': 3}, {'fixture': '3007979', 'declared': 53, 'collected': 3}, {'fixture': '3007976', 'declared': 53, 'collected': 3}]
 
-Živý beh (17. 11. 2026, 4 min 27 s, čísla z `ingest_status.json` a `RemoteAdapter` + `testkit.prices`):
+### hub_stream.json.gz
 
-| Zdroj | Športy | Súťaže | Zápasy (deklarované) | Trhy (deklarované) | Výbery | Trhy so sémantikou | Do arbitráže: zápasy / kľúče / kurzy |
+- Športy (natívny → scanner): `2` → tennis, `28` → soccer, `31` → icehockey, `41` → volleyball, `5` → basketball
+- Kľúče trhov v arbitráži: `h2h` 5, `home_totals` 4, `ah` 3, `away_totals` 3, `totals` 3, `dc` 2, `h2h_regtime` 2, `rt_totals` 2, `set1_h2h` 2, `btts` 1, `dnb` 1, `pts_totals` 1, `rt_ah` 1
+- Vyradené zápasy: –
+- Vyradené trhy: `unclassified` 225, `engine_unsupported` 6
+- So sémantikou, ale scanner ich neporovnáva: `čiara -3.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara -4.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 1.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 2.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 3.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 7.0 nie je polová v povolenom rozsahu (push/refund)` 1
+- Trhy bez sémantiky: 149 typov; najčastejšie (typ, počet, príklad – dôvod): `3` 9× (Gemy - Handicap – typ trhu nie je overený), `4` 9× (Celkový počet gemov – typ trhu nie je overený), `24` 5× (Handicap – typ trhu nie je overený), `245` 4× (3. štvrtina - Počet bodov – typ trhu nie je overený), `54` 4× (Dvojtip a počet gólov – typ trhu nie je overený), `170` 3× (Fils, Arthur počet gemov – typ trhu nie je overený), `171` 3× (Jodar, Rafael počet gemov – typ trhu nie je overený), `191` 3× (3. štvrtina - Handicap – typ trhu nie je overený), `211` 3× (Rohy - Handicap – typ trhu nie je overený), `212` 3× (Počet rohov – typ trhu nie je overený), `25` 3× (Celkový počet bodov – typ trhu nie je overený), `27` 3× (Ukrajina celkový počet bodov – góly/body jedného tímu: scanner ich porovnáva len vo futbale)
+
+Živý beh (17. 11. 2026, 15:36:54–15:42:53, čísla z `ingest_status.json` a `RemoteAdapter` + `testkit.prices`
+na konci behu):
+
+| Zdroj | Športy | Súťaže | Zápasy (deklarované) | Trhy (deklarované) | Výbery (v ponuke) | Trhy so sémantikou | Do arbitráže: zápasy / kľúče / kurzy |
 |---|---|---|---|---|---|---|---|
-| PRE-MATCH, 1. prechod | 31 (31) | 371 | 1 803 (1 803) | 133 001 (133 004) | 574 569 | 21 934 | – |
-| PRE-MATCH, 2. prechod | 31 (31) | 371 | 1 801 (1 801) | 132 975 (132 978) | 574 654 | – | 1 238 / 15 135 / 32 206 |
-| LIVE (po 81 odpovediach) | 8 (8) | 27 | 59 (59) | 158 (1 639) | 354 | – | 47 / 99 / 221 |
+| PRE-MATCH (po 2 úplných prechodoch) | 31 (31) | 374 | 1 839 (1 839) | 134 964 (134 968) | 579 413 (579 413) | 21 760 | 1 261 / 15 006 / 31 949 |
+| LIVE (122 odpovedí zoznamu + SignalR) | 10 (10) | 33 | 67 (67), 66 s detailom | 1 819 (1 819) | 6 123 (5 169) | 410 | 51 / 368 / 735 |
 
-Kľúče v arbitráži (živý beh, PRE-MATCH): `totals` 3 128, `ah` 2 122, `home_totals` 1 694, `away_totals` 1 564,
-`1h_totals` 1 282, `h2h` 1 145, `rt_totals` 973, `dc` 608, `rt_ah` 559, `dnb` 445, `btts` 442, `1h_h2h` 436,
-`h2h_regtime` 435, `set1_h2h` 227, `pts_totals` 37, `sets_ah` 24, `sets_totals` 14.
-LIVE: `h2h` 41, `ah` 28, `totals` 21, `h2h_regtime` 3, `set1_h2h` 3, `dc` 2, `rt_ah` 1.
-Zvyšných 563 PRE-MATCH zápasov nejde do arbitráže: nezmapované športy (`sport_unmapped`), dlhodobé
+Pre porovnanie prvý beh (14:18, LIVE iba zo zoznamu): LIVE 158 z 1 639 trhov, do arbitráže 47 / 99 / 221.
+
+Kľúče v arbitráži (živý beh, PRE-MATCH): `totals` 3 080, `ah` 2 089, `home_totals` 1 686, `away_totals` 1 551,
+`1h_totals` 1 279, `h2h` 1 167, `rt_totals` 938, `dc` 602, `rt_ah` 537, `h2h_regtime` 447, `dnb` 445,
+`btts` 440, `1h_h2h` 435, `set1_h2h` 236, `pts_totals` 37, `sets_ah` 23, `sets_totals` 14.
+LIVE: `totals` 52, `h2h` 47, `rt_totals` 46, `rt_ah` 40, `home_totals` 34, `ah` 30, `dc` 29, `away_totals` 28,
+`dnb` 15, `btts` 14, `h2h_regtime` 14, `set1_h2h` 10, `1h_totals` 6, `1h_h2h` 2, `pts_totals` 1.
+Zvyšných 578 PRE-MATCH zápasov nejde do arbitráže: nezmapované športy (`sport_unmapped`), dlhodobé
 stávky bez súperov (`no_participants`) alebo zápasy bez porovnateľného trhu.
+
+SignalR v behu: 1 spojenie, 1 598 rámcov, 23,5 mil. znakov (~65 KB/s), 1 470 pushov, 14 obnovených odberov
+tichých zápasov, 18 odmietnutých pokusov (opakované po 30 s), 0 stratených správ (`lagging`), 0 timeoutov,
+0 chýb. HTTP: PRE-MATCH 123 požiadaviek / 101 MB, LIVE 125 (zoznam 122, negotiate + start 2) / 14,6 MB,
+všetky úspešné.
 
 ## Dôkazy úplnosti
 
 | Krok | Dôkaz |
 |---|---|
 | Športy | katalóg `GetWebStandardCategories` – 31 športov s ponukou stiahnutých, `pending.sports = 0`; vynechaných 6 `IsVirtual` skratiek sú duplikáty skutočných športov (rovnaké zápasy pod iným ID) |
-| Zápasy | stránkovanie po 100 až po `UnpaginatedEventCount`; súčet 1 801 = 1 801 zozbieraných (1. prechod 1 803 = 1 803) |
-| Trhy zápasu | `GetWebStandardEvents` so `GameIds` = zjednotenie všetkých typov (333) vráti pri zápase 2968621 tých istých 109 trhov ako detail `GetWebStandardEventExt` a ako `DetailCount`; v behu 132 975 / 132 978 `DetailCount` |
+| Zápasy | stránkovanie po 100 až po `UnpaginatedEventCount`; súčet 1 839 = 1 839 zozbieraných (prvý beh 1 801 = 1 801) |
+| Trhy zápasu | `GetWebStandardEvents` so `GameIds` = zjednotenie všetkých typov (342 v behu) vráti pri zápase 2968621 tých istých 109 trhov ako detail `GetWebStandardEventExt` a ako `DetailCount`; v behu 134 964 / 134 968 `DetailCount` |
 | Typy trhov | bez `GameIds` server posiela len hlavný trh; s typmi len vlastného športu chýbal „Zápas“ amerického futbalu → zjednotenie naprieč športmi; nový typ v `AvailableGames` spustí nové stiahnutie športu (test `test_paging_and_new_market_types`) |
 | Zrušené zápasy | odstránia sa len po úplnom prechode športu (test `test_snapshot_delta_removal_resync`, neúplný šport nič neodstráni) |
 | LIVE zápasy | jeden zoznam `GetLiveEventsWL` so všetkými LIVE zápasmi všetkých športov; žiadne stránkovanie |
-| LIVE trhy | NEÚPLNÉ: `DetailsCount` 1 639 vs. 158 zozbieraných; `complete=False` na každom LIVE zápase |
+| LIVE trhy | odpoveď na `subscribeToEventDetail` je celý zápas; v zázname 5/5 zápasov `DetailsCount` = počet trhov v detaile (261), v behu 1 819 / 1 819; zápas, ktorého odber server odmietne (`R: null`), má len zoznamové trhy, `complete=False` a počíta sa v `pending.fixtures` – okrem zápasu bez trhu aj v zozname (web „Udalosť už nie je aktívna“), ten je úplný s 0 trhmi (`no_offer`) |
 | Nezávislé porovnanie | počty zápasov v HAR (hokej 173 = `UnpaginatedEventCount` 173, 12. 11. 2026) sedia s tým, čo zobrazuje web; vizuálne porovnanie počtov na webe so živým behom NEOVERENÉ |
 
 ## Dostupné verzus zbierané
@@ -177,11 +197,11 @@ stávky bez súperov (`no_participants`) alebo zápasy bez porovnateľného trhu
 | Ponuka Tipos | Zbiera sa? | Prečo |
 |---|---|---|
 | všetky PRE-MATCH športy, súťaže, zápasy | áno | katalóg + stránkovanie |
-| všetky PRE-MATCH typy trhov (333 v behu), vrátane hráčskych štatistík | áno | `GameIds` = zjednotenie |
+| všetky PRE-MATCH typy trhov (342 v behu), vrátane hráčskych štatistík | áno | `GameIds` = zjednotenie |
 | propagačné skratky katalógu (`IsVirtual=1`, 6×) | nie | duplikáty skutočných športov |
 | dlhodobé stávky (víťaz súťaže) | áno, bez `home/away` | bridge ich vyradí (`no_participants`) |
-| LIVE zápasy, hlavné trhy | áno | `GetLiveEventsWL` |
-| LIVE ostatné trhy (detail) | nie | len SignalR `livehub`; vedomá medzera (`Coverage.gaps`) |
+| LIVE zápasy, hlavné trhy (objavovanie, záloha) | áno | `GetLiveEventsWL` |
+| LIVE všetky trhy zápasu | áno | SignalR `livehub` `subscribeToEventDetail`; zápas s odmietnutým odberom len hlavné trhy |
 | vlastné kombinácie (`CanCustomBet`), Tip dňa, super kurzy | nie | nie sú to trhy jedného zápasu |
 | šípky, baseball, e-futbal (164) a ďalšie športy bez pravidiel | áno, `sport=None` | scanner ich neporovnáva |
 | `TIPOS_LIVE_SEC=0` | LIVE sa nezbiera | uvedené v `Coverage.gaps` |
@@ -189,11 +209,12 @@ stávky bez súperov (`no_participants`) alebo zápasy bez porovnateľného trhu
 ## PREMATCH a LIVE
 
 - **PRE-MATCH:** zbiera sa; `GetWebStandardEvents` po športoch. Záznamom overené mapovanie 8 športov
-  (Top 20 zápasov), živým behom dva úplné prechody celej ponuky (74 s s objavovaním typov, 43 s bez neho;
+  (Top 20 zápasov), prvým živým behom dva úplné prechody celej ponuky (74 s s objavovaním typov, 43 s bez neho;
   ~40 MB a 72 resp. 41 stránok na prechod, všetky HTTP 200).
-- **LIVE:** zbiera sa; `GetLiveEventsWL` každé 3 s. Záznamom overené tri po sebe idúce odpovede (zmena
-  kurzov, pribudnutý a ukončený zápas), živým behom 81 odpovedí za 243 s (priemerný odstup 2,98 s,
-  8,7 MB, ~107 KB/odpoveď), bez chyby.
+- **LIVE:** zbiera sa; `GetLiveEventsWL` (objavovanie zápasov, kontrola detailu, záloha) a SignalR detail
+  každého LIVE zápasu. Záznamom overené tri po sebe idúce odpovede zoznamu (zmena kurzov, pribudnutý
+  a ukončený zápas) a 63 s SignalR prúdu piatich zápasov; živým behom 122 odpovedí zoznamu a 1 470 pushov
+  za 6 min, bez chyby.
 - Rovnaký zápas môže byť chvíľu v oboch zdrojoch (zápas tesne po začiatku); ID je rovnaké, bridge
   uprednostní LIVE.
 
@@ -202,10 +223,15 @@ stávky bez súperov (`no_participants`) alebo zápasy bez porovnateľného trhu
 - PRE-MATCH: začiatky prechodov presne po 180 s (14:18:23, 14:21:23), prechod trvá 43–74 s → kurz je pri
   odoslaní starý najviac ~250 s; `max_age` 360 s (2 × cyklus) – jeden vynechaný prechod kurzy vyradí.
   Vek potvrdenia v behu: medián 51,7 s, max 60,4 s (20 s po konci prechodu).
-- LIVE: odstup 2,98 s, vek potvrdenia 2,0 s, `max_age` 12 s.
+- LIVE: zoznam každé 3 s (každých 15 s, keď sú všetky zápasy pokryté detailom a nič nie je podozrivé),
+  detail SignalR pushom (celý zápas pri každej zmene), `max_age` 12 s.
 - Výpadok: chyba pozastaví pruh ≥ 10 s a health prejde na `stale` po `max_age`; 401/403 → `blocked`
   bez ďalšieho pokusu (test `test_unusable_states`); `Result 3` → nový token (`test_client_protocol_and_http_post`).
-- Medzera ani duplicita nemôžu nastať: neexistuje prúd delt, každá odpoveď je úplný stav rozsahu.
+  Ticho SignalR dlhšie ako `KeepAliveTimeout` (20 s), chyba alebo zatvorenie spojenia → zápasy hneď zo zoznamu,
+  nové spojenie o 10 s (`test_hub_refused_timeout_stale_and_reconnect`).
+- PRE-MATCH a LIVE zoznam: každá odpoveď je úplný stav rozsahu, medzera ani duplicita nemôžu nastať.
+  SignalR push je celý nový stav zápasu (duplicita nič nezmení); stratený push odhalí zoznam – nesúlad
+  kurzu/stavu/trhu trvajúci ≥ 5 s vráti zápas na zoznam a znovu ho odoberie (`test_update_stream_replay`).
   `resync` → nová snímka (`test_snapshot_delta_removal_resync`). Pred upozornením `refresh()` znovu
   stiahne zápas (`test_refresh_before_alert`).
 
@@ -223,37 +249,21 @@ stávky bez súperov (`no_participants`) alebo zápasy bez porovnateľného trhu
 - Stávka bez remízy (futbal 21) má iba legacy dôkaz (`surebet/providers/tipos.py:299`) – herný plán ju
   nedefinuje. Hokejová a hádzanárska DNB sa preto neklasifikuje (`KNOWN_UNMAPPED`).
 
-### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
-
-| Šport | Rodina | Doložené faktory | Dôkaz |
-|---|---|---|---|
-| tenis | h2h | retirement: **at_odds** (skreč = kurz 1,00), player_not_starting: neznáme, min_duration: neznáme | `INTEGRATION.md:127,137,182` (herný plán čl. 11, 14 písm. b, čl. 14); rev. 2026-11-18 |
-| stolný tenis | h2h | retirement: **at_odds**, player_not_starting: neznáme, min_duration: neznáme | `INTEGRATION.md:127,137,182`; rev. 2026-11-18 |
-| hokej | h2h | regulation_vs_overtime: neznáme (rodina mieša h2h vrátane predĺženia aj h2h_regtime) | `INTEGRATION.md:127,137` (typy 19, 100–102); rev. 2026-11-18 |
-| hokej | crossot | regulation_vs_overtime: **overtime**, postponement: neznáme | `INTEGRATION.md:137` („vrátane predĺženia a nájazdov“, čl. 14 písm. g); rev. 2026-11-18 |
-| basketbal | h2h | regulation_vs_overtime: neznáme (typ 19 riadnyčas vs. typ 13 vrátane predĺženia) | `INTEGRATION.md:127,138`; rev. 2026-11-18 |
-| hádzaná | h2h | regulation_vs_overtime: neznáme (riadny čas doložený, predĺženie nie) | `INTEGRATION.md:127` (čl. 11); rev. 2026-11-18 |
-| futbal | h2h | postponement: neznáme, regulation_vs_overtime: **regulation** | `INTEGRATION.md:127` (typ 19, čl. 11 + 14 písm. a); rev. 2026-11-18 |
-| futbal | dc | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:127` (typ 20, čl. 11); rev. 2026-11-18 |
-| futbal | dnb | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:129` (typ 21, legacy kód); rev. 2026-11-18 |
-| futbal | totals | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:131` (typ 25, čl. 14 góly len v riadnom čase); rev. 2026-11-18 |
-| futbal | ah | regulation_vs_overtime: **regulation**, postponement: neznáme | `INTEGRATION.md:130` (typ 24, čl. 11 písm. c/d); rev. 2026-11-18 |
-| futbal | btts | postponement: neznáme | `INTEGRATION.md:133` (typ 36, čl. 11 písm. h); rev. 2026-11-18 |
-
-Jeden faktor Tiposu je doložený jednoznačne (skreč tenisu/stolného tenisu = kurz 1,00 a hokej
-vrátane predĺženia), všetky ostatné zostávajú neznáme, takže každý pár je `unverified` (žiadne
-schválenie `APPROVALS` zatiaľ neexistuje). Detaily: `docs/settlement-profiles.md`.
-
 ## Neznáme, medzery a nepodporované
 
-- LIVE detail cez SignalR (`subscribeToEventDetail`) – neimplementované, limity odberov neznáme.
-- Limit servera pri LIVE každé 3 s a PRE-MATCH ~0,8 GB/h overený len 4,5 minúty (0 chýb, 0 × 429/403).
-  Stránka sama volá LIVE zoznam ~každé 2 s.
+- Strop počtu SignalR odberov na spojenie neznámy (~70 naraz bez plošného odmietnutia). `R: null` dostávajú
+  zápasy, ktoré LIVE zoznam ešte nesie, ale Tipos ich už neponúka (web „Udalosť už nie je aktívna“, overené
+  pri 3033578 a 3026294 17. 11. 2026; v starom kóde neúplné 21 min 45 s nepretržite, kým ho zoznam nevyradil,
+  resp. 13 min a znova); bez trhu v zozname sú
+  `no_offer` (úplné, 0 trhov). 17:03–17:08:40 Tipos odmietal všetky odbery (výpadok session služby, web
+  „Chyba otvorenia webu“) – zápasy išli zo zoznamu ako neúplné, detail sa obnovil sám.
+- Limit servera pri LIVE zozname každé 3 s, SignalR ~65 KB/s (~235–250 MB/h) a PRE-MATCH ~0,8–1 GB/h overený
+  len behmi do 6 minút (0 chýb, 0 × 429/403). Stránka sama volá LIVE zoznam ~každé 2 s.
 - Či Tipos zráža daň/poplatok z výhry (vplyv na skutočný zisk surebetu) – NEOVERENÉ (aj `CLAUDE.md`).
 - Tenis: skreč = kurz 1,00 (herný plán čl. 14); iné stávkovky môžu postupovať inak.
 - Hokej „vrátane predĺženia a nájazdov“: z nájazdov sa započíta len rozhodujúci gól (čl. 14 písm. g) –
   zhoda s významom `totals`/`ah` ostatných zdrojov predpokladaná podľa `markets.py`, nie overená na tikete.
-- `DetailCount` občas nesedí so skutočným počtom trhov ani v detaile zápasu (3 zápasy v behu).
+- `DetailCount` občas nesedí so skutočným počtom trhov ani v detaile zápasu (3–4 zápasy v behu).
 - Prvý prechod po štarte trvá ~75 s (31 sond typov); dovtedy je PRE-MATCH `syncing`.
 
 ## Ako meranie zopakovať
