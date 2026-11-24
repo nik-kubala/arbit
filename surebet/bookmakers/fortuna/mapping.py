@@ -11,13 +11,15 @@ rovnako: `surebet/fortuna/normalize.py` (pravidlá referenčnej vetvy, používa
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, replace
 from typing import Callable, Iterable
 
 from ...fortuna import model as fm
-from ...ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OPEN, OVERTIME,
-                                   REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection, Semantics)
+from ...ingestion.contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH, NOT_APPLICABLE,
+                                   OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market,
+                                   Selection, Semantics, interval_role)
 
 # ID športu Fortuny -> šport scannera. Podľa ID, nie podľa `type` (Kriket má type "baseball", eHokej
 # "unknown"). Virtuálne/e-varianty klasických športov tu zámerne nie sú: ostanú `sport_unmapped`,
@@ -35,6 +37,9 @@ NAMES, OVER_UNDER, TEAM_HANDICAP = "names", "over_under", "team_handicap"
 PERIOD_NAMES, PERIOD_OVER_UNDER, PERIOD_TEAM = "period_names", "period_over_under", "period_team"
 EURO_HANDICAP = "euro_handicap"
 SIDE_HANDICAP = "side_handicap"
+INTERVAL = "interval"              # roly sú intervaly „od:do“ z názvov výsledkov (multigóly, presné/náskok)
+COMBO_NAMES = "combo_names"        # kombinovaný trh: roly z názvov výsledkov, čiara totálov z názvu trhu/výberov
+
 # Obdobie z `syntheticGroupKey` („1st_half…“, „2nd_period…“): pri typoch, ktoré majú jeden typ pre všetky
 # polčasy/tretiny, je to jediné pole, ktoré obdobie nesie.
 PERIODS = {"1st_half": "half1", "2nd_half": "half2", "1st_period": "period1", "2nd_period": "period2",
@@ -63,6 +68,74 @@ _1X2 = {"1": "home", "0": "draw", "2": "away"}
 _1X2_X = {"1": "home", "X": "draw", "2": "away"}
 _12 = {"1": "home", "2": "away"}
 _DC = {"10": "1X", "02": "X2", "12": "12"}
+
+_RANGE_REG = Semantics(RANGE, 1, MATCH, REGULATION, "goals")
+_MARGIN_REG = Semantics(MARGIN, 1, MATCH, REGULATION, "goals")
+# Herný plán FORTUNA SK (rozhodnutie ÚRHH 000884/2025, schválený 23. 12. 2025, účinný 3. 1. 2026):
+# § 15.2 oficiálny výsledok zápasu = výsledok v základnom hracom čase (nie po predĺžení/rozstrele);
+# § 14.11 pomenovanie „v zápase“ znamená len základný hrací čas; § 14.14 handicap = náskok pripočítaný
+# k výsledku v predom stanovenom čase; § 13.1.k stávky „víťaz zápasu do rozhodnutia“ sú void pri remíze.
+# OT-inclusive trhy Fortuna vždy výslovne pomenováva „do rozhodnutia“.
+_RULES_EVIDENCE = ("herný plán FORTUNA SK (ÚRHH 000884/2025): § 15.2 výsledok = základný hrací čas, "
+                   "§ 14.11 „v zápase“ = len základný hrací čas")
+_COUNT_INT = re.compile(r"^(\d+)(?:\s*-\s*(\d+)|\s*\+)?$")
+_MARGIN_INT = re.compile(r"^(1\.tím|2\.tím|[12])\s+o\s+(\d+)\s*(\+|a viac)?$")
+
+# Kombinované trhy (jedna stávka = výsledok v súčine častí; časti v kanonickom poradí kontraktu).
+# Dôkaz: normalizované implikované pravdepodobnosti kombinovaného trhu marginalizované cez druhú časť
+# sedia na samostatné trhy toho istého zápasu (detail_1xn-014/022/027/0bo, 24. 11. 2026): výsledok×počet
+# gólov max |ΔP| 0,0149 oproti 1X2 a 0,0164 oproti počtu gólov; polčas/zápas max 0,0114 oproti 1X2
+# a 1X2 1. polčasu; oba tímy dajú gól max 0,0244 oproti BTTS a polčasovým BTTS.
+_COMBO_W = {"1": "home", "0": "draw", "2": "away", "X": "draw"}
+_COMBO_B = {"Áno": "yes", "Ano": "yes", "Nie": "no"}
+_WIN3 = Semantics(WINNER, 3, MATCH, REGULATION)
+_H1WIN3 = Semantics(WINNER, 3, "half1", REGULATION)
+_H2WIN3 = Semantics(WINNER, 3, "half2", REGULATION)
+_GOALS_T = Semantics(TOTALS, 2, MATCH, REGULATION, "goals")
+_H1GOALS = Semantics(TOTALS, 2, "half1", REGULATION, "goals")
+_H2GOALS = Semantics(TOTALS, 2, "half2", REGULATION, "goals")
+_BTTS_M = Semantics(BTTS, 2, MATCH, REGULATION)
+_BTTS_H1 = Semantics(BTTS, 2, "half1", REGULATION)
+_BTTS_H2 = Semantics(BTTS, 2, "half2", REGULATION)
+_LINE = r"(\d+(?:[.,]\d+)?)"
+
+
+def _count_interval(name: str) -> str | None:
+    """Názov výsledku multigólov/presných gólov -> intervalová rola počtu gólov; neznámy tvar = None."""
+    s = _norm(name)
+    if s == "bez gólu":
+        return interval_role(0, 0)
+    if (m := _COUNT_INT.match(s)) is not None:
+        lo = int(m.group(1))
+        return interval_role(lo, int(m.group(2)) if m.group(2) else (math.inf if m.group(0).endswith("+")
+                                                                    else lo))
+    return None
+
+
+def _margin_interval(name: str) -> str | None:
+    """Názov výsledku víťazného náskoku -> intervalová rola rozdielu domáci − hostia; neznámy tvar = None."""
+    s = _norm(name)
+    if s == "0":
+        return interval_role(0, 0)
+    if (m := _MARGIN_INT.match(s)) is None:
+        return None
+    n, plus = int(m.group(2)), m.group(3) is not None
+    lo, hi = (n, math.inf) if plus else (n, n)
+    if m.group(1).startswith("2"):           # „2.tím“/„2“ = hostia, longName dokazuje mená tímov
+        lo, hi = -hi, -lo
+    return interval_role(lo, hi)
+
+
+def _interval(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """Roly výberov intervalového trhu z ich názvov; presná sada, žiadne duplicitné roly (fail closed)."""
+    parse = _margin_interval if rule.semantics.family == MARGIN else _count_interval
+    roles: dict[str, str] = {}
+    for o in m.outcomes:
+        role = parse(o.name)
+        if role is None or role in roles.values():
+            return None, {}, "neočakávaná sada výsledkov"
+        roles[o.id] = role
+    return rule.semantics, roles, None
 
 
 def _prod(line: int, shape: str) -> str:
@@ -186,12 +259,124 @@ TYPE_RULES: dict[str, Rule] = {
                            "handicap(incl._ot_and_decisive_so)",
                            "Handicap do rozhodnutia – group „handicap(incl._ot_and_decisive_so)“ = vrátane "
                            f"predĺženia a nájazdov ({_P})", SIDE_HANDICAP),
+    # --- hokej: stávka bez remízy a víťazný náskok v riadnom čase (§ 15.2/§ 14.11 herného plánu) ---
+    "ufo:mtyp:0w-02": Rule(Semantics(DRAW_NO_BET, 2, MATCH, REGULATION), _12, "draw_no_bet",
+                           "Výsledok zápasu bez remízy – názov bez „do rozhodnutia“ (tak pomenúva Fortuna "
+                           "trhy vrátane predĺženia: 0w-0d/0e/0f/0g/0h), group „draw_no_bet“ bez "
+                           "„(incl._ot…)“; ceny sa líšia od 0w-0d Víťaz zápasu do rozhodnutia "
+                           f"(detail_1xn-022: 3,75/1,28 vs. 3,30/1,34 → iný trh); remíza v riadnom čase "
+                           f"= vrátenie vkladu (§ 13.1.k sa vzťahuje na „do rozhodnutia“); {_RULES_EVIDENCE}"),
+    "ufo:mtyp:0w-03": Rule(_MARGIN_REG, None, "winning_margin",
+                           "Víťazný náskok v zápase – výsledky „0“/„1 o 2“/„2 o 3 a viac“; longName = mená "
+                           "tímov zápasu a „Remíza“ (1. tím = domáci, 2. tím = hostia; detail_1xn-022); "
+                           f"{_RULES_EVIDENCE}", INTERVAL),
+    "ufo:mtyp:0w-0t": Rule(Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION), _DC, None,
+                           f"Výsledok tretiny - dvojtip – group „<n>th_period_-_double_chance“, výsledky "
+                           f"10/02/12; tretina nemá predĺženie ({_P})", PERIOD_NAMES),
+    "ufo:mtyp:0w-0q": Rule(Semantics(DRAW_NO_BET, 2, MATCH, REGULATION), _12, None,
+                           f"Výsledok tretiny bez remízy – group „<n>th_period_-_draw_no_bet“, výsledky 1/2; "
+                           f"remíza tretiny = vrátenie vkladu ({_P})", PERIOD_NAMES),
+    # --- futbal: multigóly, presné góly, víťazný náskok, polčasové dvojtipy/bez remízy ---
+    "ufo:mtyp:00-24": Rule(_RANGE_REG, None, "multigoals",
+                           "Multigóly – group „multigoals“, výsledky „Bez gólu“/„1-3“/„7+“ = počty gólov "
+                           "v zápase (detail_1xn-014, detail_1xn-027)", INTERVAL),
+    "ufo:mtyp:00-29": Rule(replace(_RANGE_REG, period="half1"), None, "1st_half:_multigoals",
+                           f"1. poločas: multigóly – group „1st_half:_multigoals“ ({_H1})", INTERVAL),
+    "ufo:mtyp:00-2a": Rule(replace(_RANGE_REG, period="half2"), None, "2nd_half:_multigoals",
+                           f"2. poločas: multigóly – group „2nd_half:_multigoals“ ({_H2})", INTERVAL),
+    "ufo:mtyp:00-25": Rule(replace(_RANGE_REG, side="home"), None, None,
+                           f"Tím multigóly – názov typu „<tím> multigóly“ musí presne sedieť s domácim ({_H1})",
+                           INTERVAL, "home", suffix="multigóly"),
+    "ufo:mtyp:00-27": Rule(replace(_RANGE_REG, side="away"), None, None,
+                           f"Tím multigóly – názov typu „<tím> multigóly“ musí presne sedieť s hosťom ({_H2})",
+                           INTERVAL, "away", suffix="multigóly"),
+    "ufo:mtyp:00-16": Rule(replace(_RANGE_REG, side="home"), None, None,
+                           f"Tím presne gólov – názov typu „<tím> presne gólov“ musí presne sedieť s domácim ({_H1})",
+                           INTERVAL, "home", suffix="presne gólov"),
+    "ufo:mtyp:00-17": Rule(replace(_RANGE_REG, side="away"), None, None,
+                           f"Tím presne gólov – názov typu „<tím> presne gólov“ musí presne sedieť s hosťom ({_H2})",
+                           INTERVAL, "away", suffix="presne gólov"),
+    "ufo:mtyp:00-3e": Rule(replace(_RANGE_REG, period="half2"), None, "2nd_half:_exact_goals",
+                           f"2. polčas: presne gólov – group „2nd_half:_exact_goals“, výsledky 0/1/2+ ({_H1})",
+                           INTERVAL),
+    "ufo:mtyp:00-09": Rule(_MARGIN_REG, None, "winning_margin",
+                           "Víťazný náskok – výsledky „0“/„1.tím o 2“/„2.tím o 3+“; longName = mená tímov "
+                           "zápasu a „Remíza“ (1. tím = domáci, 2. tím = hostia; detail_1xn-014/027); "
+                           f"bez „do rozhodnutia“ = futbal, celý zápas = 90 min; {_RULES_EVIDENCE}", INTERVAL),
+    "ufo:mtyp:00-2f": Rule(Semantics(DOUBLE_CHANCE, 3, "half1", REGULATION), _DC,
+                           "1st_half_-_double_chance",
+                           "Výsledok 1. polčasu - dvojtip – group „1st_half_-_double_chance“, výsledky "
+                           f"10/02/12, polčas nemá predĺženie ({_H1})"),
+    "ufo:mtyp:00-2y": Rule(Semantics(DOUBLE_CHANCE, 3, "half2", REGULATION), _DC,
+                           "2nd_half_-_double_chance",
+                           f"Výsledok 2. polčasu - dvojtip – group „2nd_half_-_double_chance“ ({_H2})"),
+    "ufo:mtyp:00-2g": Rule(Semantics(DRAW_NO_BET, 2, "half1", REGULATION), _12, "1st_half:_draw_no_bet",
+                           "1. polčas bez remízy – group „1st_half:_draw_no_bet“, výsledky 1/2, remíza "
+                           f"polčasu = vrátenie vkladu ({_H1})"),
+    "ufo:mtyp:00-2z": Rule(Semantics(DRAW_NO_BET, 2, "half2", REGULATION), _12, "2nd_half:_draw_no_bet",
+                           f"2.polčas bez remízy – group „2nd_half:_draw_no_bet“ ({_H2})"),
+    # --- kombinované trhy (dôkaz: mená častí v názve typu aj výsledkov; § 15.2/§ 14.11 základný
+    # hrací čas; cenová konzistencia detail_1xn-014/027/022/0bo 24. 11. 2026, komentár pri _COMBO_W) ---
+    "ufo:mtyp:00-1l": Rule(Semantics(COMBO, 6, parts=(_WIN3, _GOALS_T)), None, "match_result/total_goals",
+                          "Výsledok zápasu a počet gólov v zápase – výsledky „1|0|2 / +|- <čiara>“: "
+                          "výsledok zápasu × počet gólov; „v zápase“ = len základný hrací čas (§ 14.11); "
+                          "P(výsledok combo) ~ 1X2 max |ΔP| 0,0149, P(totály combo) ~ počet gólov max |ΔP| "
+                          "0,0164 (10 trhov: 014 čiary 2,5/3,5/4,5, 027 čiary 1,5/2,5/3,5/4,5; 24. 11. 2026)",
+                          COMBO_NAMES),
+    "ufo:mtyp:0w-0c": Rule(Semantics(COMBO, 6, parts=(_WIN3, _GOALS_T)), None, "match_result/total_goals",
+                          "Výsledok zápasu a počet gólov v zápase – výsledky „1|X|2 / +|- <čiara>“: "
+                          "výsledok zápasu (X = remíza, riadny čas – predĺženie nekončí remízou) × počet "
+                          "gólov v zápase (§ 14.11, § 15.2); P(výsledok combo) ~ 1X2 max |ΔP| 0,0149, "
+                          "P(totály combo) ~ počet gólov v zápase max |ΔP| 0,0148 (číry 5,5/7,5 v "
+                          "detail_1xn-022/0bo a WS replays; 0bo 3,5 má chýbajúce kurzy – do cenovej "
+                          "kontroly nevstupuje; 24. 11. 2026)", COMBO_NAMES),
+    "ufo:mtyp:00-20": Rule(Semantics(COMBO, 6, parts=(_H2WIN3, _H2GOALS)), None, None,
+                          "2. polčas: výsledok/počet gólov – výsledky „1|0|2 / +|-“, čiara z názvu trhu "
+                          "(group nesie čiaru, preto sa nekontroluje): výsledok 2. polčasu × počet gólov "
+                          "v 2. polčase; P(2H výsledok combo) ~ 1X2 2. polčasu max |ΔP| 0,0035, "
+                          "P(2H totály combo) ~ počet gólov v 2. polčase max |ΔP| 0,0044 (1 trh, čiara "
+                          "1,5, detail_1xn-014; 24. 11. 2026)", COMBO_NAMES),
+    "ufo:mtyp:00-1j": Rule(Semantics(COMBO, 6, parts=(_WIN3, _BTTS_M)), None, "match/both_teams_to_score",
+                          "Zápas/oba tímy dajú gól – výsledky „1|0|2 / Áno|Ano|Nie“: výsledok zápasu × "
+                          "oba tímy dajú gól (obe hláskovania Áno/Ano = áno; záznamy detail_1xn-014/027); "
+                          "P(výsledok combo) ~ 1X2 max |ΔP| 0,0102, P(btts combo) ~ BTTS max |ΔP| 0,0080 "
+                          "(2 trhy; 24. 11. 2026)", COMBO_NAMES),
+    "ufo:mtyp:00-2q": Rule(Semantics(COMBO, 6, parts=(_H1WIN3, _BTTS_H1)), None,
+                          "1st_half_result/both_teams_to_score_in_1st_half",
+                          "1.polčas: výsledok/oba tímy dajú gól – výsledky „1|0|2 / Áno|Ano|Nie“: výsledok "
+                          "1. polčasu × oba tímy dajú gól v 1. polčase; P(výsledok combo) ~ 1X2 1. polčasu "
+                          "max |ΔP| 0,0038, P(btts combo) ~ polčasové BTTS max |ΔP| 0,0244 (2 trhy, "
+                          "detail_1xn-014/027; 24. 11. 2026)", COMBO_NAMES),
+    "ufo:mtyp:00-1k": Rule(Semantics(COMBO, 4, parts=(_GOALS_T, _BTTS_M)), None,
+                          "both_teams_to_score_&_total_goals",
+                          "Oba tímy dajú gól/počet gólov – výsledky „Áno|Nie / +|- <čiara>“: počet gólov × "
+                          "oba tímy dajú gól (kanonické poradie: totály pred BTTS, rola „over+yes“); "
+                          "P(btts combo) ~ BTTS max |ΔP| 0,0095, P(totály combo) ~ počet gólov max |ΔP| "
+                          "0,0078 (2 trhy, čiara 2,5, detail_1xn-014/027; 24. 11. 2026)", COMBO_NAMES),
+    "ufo:mtyp:00-26": Rule(Semantics(COMBO, 4, parts=(_BTTS_H1, _BTTS_H2)), None,
+                          "1st_half/2nd_half_both_teams_to_score",
+                          "1.polčas/2.polčas Oba tímy dajú gól – výsledky „Áno|Ano|Nie / Áno|Ano|Nie“: oba "
+                          "tímy dajú gól v 1. polčase × v 2. polčase (rola „no+yes“ = 1. polčas nie); "
+                          "P(1H combo) ~ BTTS 1. polčasu max |ΔP| 0,0050, P(2H combo) ~ BTTS 2. polčasu "
+                          "max |ΔP| 0,0039 (2 trhy, detail_1xn-014/027; 24. 11. 2026)", COMBO_NAMES),
+    "ufo:mtyp:00-1n": Rule(Semantics(COMBO, 9, parts=(_H1WIN3, _WIN3)), None, "1st_half/match",
+                          "Výsledok 1. polčasu a výsledok zápasu – výsledky „<1. polčas>/<zápas>“ z 1/0/2: "
+                          "výsledok 1. polčasu × výsledok zápasu (rola „away+draw“ = hosťia v polčase, "
+                          "remíza v zápase); P(HT combo) ~ 1X2 1. polčasu max |ΔP| 0,0038, P(FT combo) "
+                          "~ 1X2 max |ΔP| 0,0114 (2 trhy, detail_1xn-014/027; 24. 11. 2026)", COMBO_NAMES),
+    "ufo:mtyp:00-2v": Rule(Semantics(COMBO, 18, parts=(_H1WIN3, _WIN3, _H1GOALS)), None,
+                          "1st_half/match_&_1st_half_total_goals",
+                          "Polčas/zápas a 1.polčas počet gólov 0.5 – výsledky „<1. polčas>/<zápas> a "
+                          "+|-0.5“: výsledok 1. polčasu × výsledok zápasu × počet gólov v 1. polčase "
+                          "(0,5); ponuka smie vynechať nemožné kombinácie (záznam 12 z 18: chýba "
+                          "„1/* a -0.5“ – keď domáci vyhrali 1. polčas, aspoň jeden gól padol, takže pod "
+                          "0,5 je nemožné); celý súčin sa vyhodnocuje len pri úplnej ponuke; P(HT combo) "
+                          "~ 1X2 1. polčasu max |ΔP| 0,0102, P(FT combo) ~ 1X2 max |ΔP| 0,0153, "
+                          "P(totály combo) ~ počet gólov v 1. polčase 0,5 max |ΔP| 0,0154 (1 trh, "
+                          "detail_1xn-014; 24. 11. 2026)", COMBO_NAMES),
 }
 # Známe, zámerne neklasifikované typy: význam nie je doložený, preto nedostanú Semantics.
-KNOWN_UNMAPPED: dict[str, str] = {
-    "ufo:mtyp:0w-02": "stávka bez remízy – neoverené, či platí len riadny čas",
-    # 0w-04 a 0w-0e sú odteraz v TYPE_RULES (dôkaz zo skupiny; 0w-04 = riadny čas, 0w-0e = vrátane).
-}
+KNOWN_UNMAPPED: dict[str, str] = {}
 # Mapovanie podľa presného názvu (overené 3. 11. 2026 na webe, nie v HAR) – len pre tieto športy.
 # Futbalový 2-cestný „Víťaz zápasu“ tu zámerne nie je (postup/predĺženie ≠ 1X2).
 NAME_RULES: dict[str, dict[str, tuple[Rule, ...]]] = {
@@ -286,6 +471,10 @@ def classify(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, 
         return _team_handicap(fx, m, first)
     if first.shape == EURO_HANDICAP:
         return _euro_handicap(m, first)
+    if first.shape == COMBO_NAMES:
+        return _combo(m, first)
+    if first.shape == INTERVAL:
+        return _interval(m, first)
     names = [o.name for o in m.outcomes]
     rule = next((r for r in rules if set(names) == set(r.roles)), None)
     if rule is None or len(set(names)) != len(names):
@@ -310,6 +499,87 @@ def _euro_handicap(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str
         return None, {}, "neočakávaná sada výsledkov"
     line = float(int(hit.group(1)) - int(hit.group(2)))
     return replace(rule.semantics, line=line), {o.id: rule.roles[o.name] for o in m.outcomes}, None
+
+
+# Tvar názvu výsledku kombinovaného trhu: (regex s skupinami, index časti pravidla pre každú skupinu;
+# None = skupina nesie čiaru totálov). „Áno|Ano|Nie“ prijímame v oboch hláskovaniach (záznamy
+# detail_1xn-014/027 obsahujú obe podoby tých istých typov). Skupiny sú v poradí stávkovky;
+# roly sa skladajú v kanonickom poradí častí pravidla (00-1k: „Áno/+ 2.5“ -> „over+yes“;
+# 00-1n: „2/0“ -> „away+draw“ = hosťia v polčase, remíza v zápase).
+_W = r"([012X])"
+_B = r"(Áno|Ano|Nie)"
+_SGN = r"([+-])"
+COMBO_SHAPES: dict[str, tuple[str, tuple[int | None, ...]]] = {
+    "ufo:mtyp:00-1l": (rf"^{_W}/{_SGN} {_LINE}$", (0, 1, None)),
+    "ufo:mtyp:0w-0c": (rf"^{_W}/{_SGN} {_LINE}$", (0, 1, None)),
+    "ufo:mtyp:00-20": (rf"^{_W}/{_SGN}$", (0, 1)),
+    "ufo:mtyp:00-1j": (rf"^{_W}/{_B}$", (0, 1)),
+    "ufo:mtyp:00-2q": (rf"^{_W}/{_B}$", (0, 1)),
+    "ufo:mtyp:00-1k": (rf"^{_B}/{_SGN} {_LINE}$", (1, 0, None)),     # názov: btts, totály, čiara
+    "ufo:mtyp:00-26": (rf"^{_B}/{_B}$", (0, 1)),
+    "ufo:mtyp:00-1n": (rf"^{_W}/{_W}$", (0, 1)),
+    "ufo:mtyp:00-2v": (rf"^{_W}/{_W} a {_SGN}{_LINE}$", (0, 1, 2, None)),
+}
+
+
+def _role_of(part: Semantics, token: str) -> str | None:
+    """Role jednej časti z tokenu názvu výsledku (1/0/2/X, Áno/Ano/Nie, +/−); neznámy token = None."""
+    if part.family == WINNER:
+        return _COMBO_W.get(token)
+    if part.family == BTTS:
+        return _COMBO_B.get(token)
+    if part.family == TOTALS:
+        return {"+": "over", "-": "under"}.get(token)
+    return None
+
+
+def _combo(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """Význam a roly kombinovaného trhu z názvov výsledkov; fail closed pri neznámom tvare.
+
+    Každý názov výsledku musí presne sedieť na tvar typu. Roly sa skladajú v kanonickom poradí
+    častí (ďalšia skupina = čiara totálov). Celá čiara = odmietnutie: skončila by vrátením
+    vkladu a kontrakt kombinovaného trhu polovičnú čiaru vyžaduje. Neúplná ponuka (00-2v
+    vynecháva nemožné kombinácie) neznamená chybu: roly sú podmnožinou súčinu a arbitráž
+    taký trh nevyhodnotí, kým nie je ponuka celá."""
+    shape = COMBO_SHAPES.get(m.market_type_id or "")
+    if shape is None:
+        return None, {}, UNVERIFIED
+    pattern, group_parts = shape
+    parts = rule.semantics.parts
+    roles: dict[str, str] = {}
+    lines: set[float] = set()
+    for o in m.outcomes:
+        hit = re.match(pattern, o.name.replace("\xa0", " "))
+        if hit is None or len(hit.groups()) != len(group_parts):
+            return None, {}, "neočakávaná sada výsledkov"
+        by_part: dict[int, str | None] = {}
+        line: float | None = None
+        for g, index in zip(hit.groups(), group_parts):
+            if index is None:
+                line = float(g.replace(",", "."))
+            else:
+                by_part[index] = _role_of(parts[index], g)
+        if line is not None:
+            lines.add(line)
+        if len(by_part) != len(parts) or None in by_part.values():
+            return None, {}, "neočakávaná sada výsledkov"
+        role = "+".join(by_part[i] for i in range(len(parts)))
+        if role in roles.values():
+            return None, {}, "duplicitné roly"
+        roles[o.id] = role
+    if any(p.family == TOTALS for p in parts):
+        if not lines and len(group_parts) < len(parts) + 1:
+            # 00-20: čiara totálov je len v názve trhu („…počet gólov 1.5“)
+            hit = re.search(rf" {_LINE}$", (m.name or "").replace("\xa0", " "))
+            if hit is None:
+                return None, {}, "čiara nie je v názve trhu"
+            lines.add(float(hit.group(1).replace(",", ".")))
+        if len(lines) != 1 or next(iter(lines)) % 1 == 0:
+            return None, {}, "výsledky nesú rôzne alebo celé čiary"
+        if not set(roles.values()) <= set(rule.semantics.roles()):
+            return None, {}, "roly nezodpovedajú častiam"
+        parts = tuple(replace(p, line=next(iter(lines))) if p.family == TOTALS else p for p in parts)
+    return replace(rule.semantics, parts=parts), roles, None
 
 
 def _side_handicap(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:

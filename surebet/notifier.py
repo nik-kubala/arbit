@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import html
+import math
 import time
 import logging
 
 import requests
 from dataclasses import replace
 
+from . import settlement_rules
 from .ingestion.semantics import SPORTS
-from .markets import MarketKey, format, is_half, leg_key, line_text, parse
+from .markets import MarketKey, combo_parts, format, is_half, leg_key, line_text, parse, role_interval
 from .models import Surebet
 
 log = logging.getLogger(__name__)
@@ -37,7 +39,8 @@ def _generic(mk: MarketKey) -> bool:
     """Tvar kľúča mimo pôvodných popisov: nové úseky, gemy, európsky handicap, celá/štvrtinová čiara, viac predpôn."""
     if mk.way == 0:
         return False
-    return (mk.family == "eh" or mk.unit == "games" or mk.period not in _LEGACY_PERIODS
+    return (mk.family in ("eh", "range", "margin") or mk.unit == "games" or mk.period not in _LEGACY_PERIODS
+            or (mk.family in ("dc", "dnb") and mk.period != "match")
             or (mk.line is not None and not is_half(mk.line))
             or (mk.unit == "pts" and (mk.family != "totals" or mk.period != "match" or bool(mk.side)))
             or (bool(mk.side) and mk.period != "match"))
@@ -73,23 +76,63 @@ def _generic_label(mk: MarketKey, outcome: str, sport: str, home: str, away: str
         return seg + OUTCOME_LABELS.get(outcome, outcome)
     if mk.family == "h2h":
         return f"{seg}{'Remíza' if outcome == 'draw' else 'Víťaz: ' + team}"
+    if mk.family == "dnb":
+        return f"{seg}Stávka bez remízy{scope}: {team} (pri remíze sa stávka vráti)"
+    if mk.family == "dc":
+        return f"{seg}{DC_LABELS.get(outcome, outcome)}{scope}"
+    if mk.family in ("range", "margin"):
+        return f"{seg}{_interval_text(mk, outcome, home, away)}{scope}"
     return seg + OUTCOME_LABELS.get(outcome, outcome)
+
+
+def _interval_text(mk: MarketKey, outcome: str, home: str = "", away: str = "") -> str:
+    """Výsledok intervalového trhu: počet („2 – 3 góly“) alebo víťazný rozdiel domáci − hostia."""
+    lo, hi = role_interval(outcome) or (None, None)
+    if lo is None:
+        return outcome
+    noun = _NOUN.get(mk.unit, "")
+    if mk.family == "range":
+        who = ""
+        if mk.side:
+            who = " tímu " + ((home if mk.side == "home" else away) or ("domácich" if mk.side == "home" else "hostí"))
+        span = (f"presne {lo:g}" if lo == hi else f"{lo:g} a viac" if hi == math.inf
+                else f"najviac {hi:g}" if lo == 0 else f"{lo:g} – {hi:g}")
+        return f"Počet {noun}{who}: {span}"
+    if lo == hi == 0:
+        return "Víťazný rozdiel: remíza"
+    if lo >= 1 or hi <= -1:
+        team = (home or "Domáci") if lo >= 1 else (away or "Hostia")
+        a, b = (lo, hi) if lo >= 1 else (-hi, -lo)
+        span = f"o {a:g}" if a == b else f"o {a:g} a viac" if b == math.inf else f"o {a:g} – {b:g}"
+        return f"Víťazný rozdiel: {team} vyhrá {span} {noun}"
+    return f"Rozdiel {noun} domáci − hostia: {outcome}"
 
 
 def _generic_market(mk: MarketKey) -> str:
     side = {"home": "Domáci ", "away": "Hostia "}.get(mk.side, "")
     noun = "Sety " if mk.period == "sets" else {"pts": "Body ", "games": "Gemy "}.get(mk.unit, "")
     fam = {"totals": f"O/U {line_text(mk.line or 0)}", "ah": f"AH {line_text(mk.line or 0, True)}",
-           "eh": f"EH {line_text(mk.line or 0, True)}", "h2h": "víťaz", "btts": "Oba tímy dajú gól"}
+           "eh": f"EH {line_text(mk.line or 0, True)}", "h2h": "víťaz", "btts": "Oba tímy dajú gól",
+           "dc": "dvojtip", "dnb": "bez remízy", "range": "počet (rozpätie)", "margin": "víťazný rozdiel"}
     seg = _SEGMENT.get(mk.period, "")
     rt = " (riadny čas)" if mk.period == "regtime" else ""
     return f"{seg + ' ' if seg else ''}{side}{noun}{fam.get(mk.family, mk.family)}{rt}"
+
+
+def _short_outcome(key: str, outcome: str) -> str:
+    """Výsledok nohy v krátkom názve pokrytia osi."""
+    if role_interval(outcome) is not None:
+        return outcome
+    return {"home": "domáci", "away": "hostia", "draw": "remíza", "over": "viac", "under": "menej"}.get(outcome, outcome)
 
 
 def _label(market: str, outcome: str, sport: str = "", home: str = "", away: str = "") -> str:
     """Popis výsledku do správy. Štruktúru kľúča (predpony, rodina, čiara) rozoberá jediný
     kodek markets.parse/format (WP3.2); h2h_regtime je výnimočný kľúč bez rt_ predpony,
     takže ide chvostom, rovnako ako v pôvodnej reťazcovej verzii."""
+    parts = combo_parts(market)           # kombinovaný trh: popis po častiach „Team1 Win + Počet gólov: …“
+    if parts and len(outcome.split("+")) == len(parts):
+        return " + ".join(_label(p, t, sport, home, away) for p, t in zip(parts, outcome.split("+")))
     mk = parse(leg_key(market, outcome))   # pár čiar `a~b`: popis nohy v jej vlastnom trhu
     if _generic(mk):
         return _generic_label(mk, outcome, sport, home, away)
@@ -152,6 +195,11 @@ DC_LABELS = {"1X": "1X (domáci/remíza)", "X2": "X2 (remíza/hostia)", "12": "1
 def market_label(market: str) -> str:
     """Krátky názov trhu (panel, história, „ďalšie čiary“). Kľúč rozoberá markets.parse (WP3.2);
     kombinované trhy (cross_home…) nesú celý kľúč v family – slovníky zostávajú bez zmeny."""
+    if combo_parts(market):
+        return " + ".join(market_label(p) for p in combo_parts(market))
+    if "=" in market:                # pokrytie osi: noha po nohe „kľúč=výsledok~…“
+        return " + ".join(f"{market_label(k)} {_short_outcome(k, o)}"
+                          for k, _, o in (p.rpartition("=") for p in market.split("~")))
     if "~" in market:                # pár čiar: horná noha (over/domáci) + dolná noha (under/hostia)
         upper, lower = market.split("~", 1)
         hi, lo = ("viac", "menej") if parse(upper).family == "totals" else ("domáci", "hostia")
@@ -200,11 +248,16 @@ REASON_SK = {
     "stale": "kurz bez známeho veku / starý",
     "suspended": "kurz pozastavený",
     "duplicate_key": "trh sa mapuje na jeden kľúč dvakrát",
+    "settlement_assumption": "zisk platí len za predpokladu o pravidlách vyhodnotenia",
+    "reference_only": "stávkovka len na porovnanie (nie je na zozname legálnych webov ÚRHH)",
 }
+_BASIS_SK = {"strict": "herné plány stávkoviek výplatu potvrdzujú v každom výsledku",
+             "conditional": "herné plány: zisk platí len za predpokladov",
+             "unknown": "herný plán niektorej stávkovky nie je overený"}
 
 
 def reason_sk(code: str) -> str:
-    return REASON_SK.get(code, code)
+    return REASON_SK.get(code) or settlement_rules.text(code) or code
 
 
 def settlement_line(sb: Surebet) -> str:
@@ -216,7 +269,17 @@ def settlement_line(sb: Surebet) -> str:
     # Dnes nič nie je verified (D5 stage 1) – každý potvrdený tip nesie krátke varovanie o vyhodnotení
     return ("⚠️ <i>Pravidlá vyhodnotenia neboli overené (odstúpenie, Skonto, predĺženie x riadny čas) – "
             "pri rozdielnych pravidlách stávkoviek zisk nemusí byť zaručený.</i>"
-            + (f" Otvorené riziká: {html.escape(risks)}." if risks else ""))
+            + (f" Otvorené riziká: {html.escape(risks)}." if risks else "") + _basis_line(sb))
+
+
+def _basis_line(sb: Surebet) -> str:
+    """Posúdenie podľa herných plánov (settlement_rules) – nikdy netvrdí zaručený zisk."""
+    basis = getattr(sb, "basis", "unknown")
+    if basis not in _BASIS_SK:
+        return ""
+    assumptions = " · ".join(reason_sk(a) for a in (getattr(sb, "assumptions", None) or []))
+    return f" <i>{_BASIS_SK[basis]}{html.escape(': ' + assumptions) if assumptions else ''}.</i>"
+
 
 DAYS = ("po", "ut", "st", "št", "pi", "so", "ne")
 

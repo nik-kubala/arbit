@@ -9,15 +9,20 @@ opíše význam (a doloží ho) a kľúč vznikne tu.
 Pozor na preťažený kľúč `h2h`: futbal = 1X2 po 90 min, hokej/basketbal/hádzaná = víťaz vrátane predĺženia
 (dvojcestný), tenis = víťaz zápasu. Trojcestný výsledok v riadnom čase mimo futbalu je `h2h_regtime`.
 Úsek zápasu (polčas, štvrtina, tretina) je vždy bez predĺženia – rozsah iný ako riadny čas sa odmietne.
+Dvojitá šanca a stávka bez remízy sú vždy výsledok v riadnom čase (úseku): `dc`, `dnb`, `p1_dnb`, `1h_dc`.
+Intervalové trhy (`range` počet, `margin` rozdiel) s predĺžením len v basketbale – v hokeji a hádzanej
+rozhodujú nájazdy/sedemmetrové hody, ktoré stávkovky do počtu gólov rátajú rôzne.
+Kombinovaný výsledkový trh (`x:h2h&totals_2.5`) má kľúč z kľúčov častí; každá časť musí byť sama
+porovnateľná, 1X2 trojcestné (úsek s remízou) a totals s polovou čiarou – súčin výsledkov je potom rozklad.
 """
 from __future__ import annotations
 
 import math
 from typing import NamedTuple
 
-from ..markets import MarketKey, format
-from .contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME, REGULATION,
-                       TOTALS, WINNER, Semantics)
+from ..markets import MarketKey, combo_parts, format, is_half
+from .contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH, NOT_APPLICABLE, OVERTIME,
+                       RANGE, REGULATION, TOTALS, WINNER, Semantics)
 
 
 class Sport(NamedTuple):
@@ -42,13 +47,14 @@ SPORTS: dict[str, Sport] = {
     "volleyball": _sport("set1 set2 set3 set4 set5", "sets points"),
     "esports": _sport("", ""),          # len víťaz zápasu: esporty spájajú hry s rôznymi pravidlami
 }
-# Dvojitá šanca a stávka bez remízy sa nepárujú samé (DNB pri remíze vráti vklad) – len krížovo
-# v arbitrage (CROSS_OT hokej, DNB_CROSS futbal), preto kľúč dostanú len tam.
-CROSS_ONLY = {(DOUBLE_CHANCE, "soccer"), (DOUBLE_CHANCE, "icehockey"), (DRAW_NO_BET, "soccer")}
+# Dvojitá šanca a stávka bez remízy sa nepárujú samé (DNB pri remíze vráti vklad, dvojtipy sa prekrývajú) –
+# len krížovo v arbitrage (CROSS_OT, DNB_CROSS, pokrytie osi rozdielu), kľúč majú v každom športe s remízou.
 BTTS_SPORTS = {"soccer", "icehockey"}
+OT_INTERVAL = {"basketball"}         # intervaly vrátane predĺženia: predĺženie len pridá bežné body
 _UNIT = {"goals": "", "points": "pts", "games": "games", "sets": ""}
 _LINE_LIMIT = {"goals": 100, "points": 400, "games": 80, "sets": 7}
-_FAMILY = {WINNER: "h2h", DOUBLE_CHANCE: "dc", DRAW_NO_BET: "dnb", BTTS: "btts", TOTALS: "totals"}
+_FAMILY = {WINNER: "h2h", DOUBLE_CHANCE: "dc", DRAW_NO_BET: "dnb", BTTS: "btts", TOTALS: "totals",
+           RANGE: "range", MARGIN: "margin"}
 
 
 def engine_market(sport: str | None, sem: Semantics) -> tuple[str | None, str | None]:
@@ -56,13 +62,17 @@ def engine_market(sport: str | None, sem: Semantics) -> tuple[str | None, str | 
     sp = SPORTS.get(sport or "")
     if sp is None:
         return None, f"šport {sport!r} nemá pravidlá trhov"
+    if sem.family == COMBO:
+        return _combo(sport, sem)
     no = None, (f"{sport}: {sem.family}/{sem.way} {sem.period} {sem.scope}"
                 f"{' ' + sem.unit if sem.unit else ''} scanner neporovnáva")
     if sem.period not in sp.periods:
         return no
     lined = sem.family in (TOTALS, HANDICAP)
-    if (sem.side and sem.family != TOTALS) or (not lined and (sem.unit or sem.line is not None)):
-        return no                                    # strana len pri totals, jednotka a čiara len pri čiarových trhoch
+    interval = sem.family in (RANGE, MARGIN)
+    if (sem.side and sem.family not in (TOTALS, RANGE)) or (not lined and sem.line is not None) or \
+            (not (lined or interval) and sem.unit):
+        return no                                    # strana len pri počtoch, čiara len pri čiarových trhoch
     if not sp.draw:                                  # setové športy a esporty: bez remízy aj predĺženia
         if sem.scope != NOT_APPLICABLE:
             return no
@@ -75,9 +85,12 @@ def engine_market(sport: str | None, sem: Semantics) -> tuple[str | None, str | 
         if way != (3 if level else 2):
             return no
     elif fam in (DOUBLE_CHANCE, DRAW_NO_BET):
-        if (fam, sport) not in CROSS_ONLY or sem.period != MATCH or not level:
+        if not level:
             return no
         rt = False                                   # dc/dnb sú vždy riadny čas, kľúč bez predpony
+    elif interval:
+        if sem.unit not in sp.units or sem.unit == "sets" or (not level and sp.draw and sport not in OT_INTERVAL):
+            return no                                # sety = presný výsledok (2-rozmerný), nájazdy hokej/hádzaná
     elif fam == BTTS:
         if sport not in BTTS_SPORTS:
             return no
@@ -95,5 +108,18 @@ def engine_market(sport: str | None, sem: Semantics) -> tuple[str | None, str | 
     family = ("eh" if way == 3 else "ah") if fam == HANDICAP else _FAMILY[fam]
     period = "regtime" if rt else "sets" if sem.unit == "sets" else sem.period
     key = format(MarketKey(family, way, period, _UNIT.get(sem.unit or "", ""), sem.side or "",
-                           sem.line if fam in (TOTALS, HANDICAP) else None))
+                           sem.line if lined else None))
     return key, None
+
+
+def _combo(sport: str, sem: Semantics) -> tuple[str | None, str | None]:
+    keys = []
+    for p in sem.parts:
+        key, why = engine_market(sport, p)
+        if key is None:
+            return None, f"combo: {why}"
+        if (p.family == WINNER and p.way != 3) or (p.family == TOTALS and not is_half(p.line)):
+            return None, f"{sport}: combo potrebuje 1X2 s remízou a polovú čiaru (časť {key})"
+        keys.append(key)
+    key = "x:" + "&".join(keys)
+    return (key, None) if combo_parts(key) else (None, f"{sport}: combo {key} scanner neporovnáva")

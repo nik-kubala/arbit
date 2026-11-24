@@ -21,8 +21,12 @@ Všeobecný tvar (kľúče z `ingestion/semantics.engine_market`):  [strana_][ob
             – úsek je vždy bez predĺženia; rt_ = celý zápas v riadnom čase (šport s predĺžením)
   jednotka  pts_ (body), games_ (gemy); sets_ = sety celého zápasu; bez jednotky = góly
   trh       h2h, dc, dnb, btts, totals_<čiara>, ah_<čiara domácich>, eh_<čiara domácich> (európsky
-            trojcestný handicap: domáci / remíza / hostia po pripočítaní čiary)
-Príklady: 2h_totals_1.5, q3_pts_totals_44.5, rt_pts_ah_-5.5, home_1h_totals_0.5, games_ah_-3.5, eh_-1.0.
+            trojcestný handicap: domáci / remíza / hostia po pripočítaní čiary), range / margin (intervaly:
+            výsledok je „od:do“ počtu, resp. rozdielu domáci − hostia, napr. „2:3“, „5:“, „:-3“, „0:0“)
+Príklady: 2h_totals_1.5, q3_pts_totals_44.5, rt_pts_ah_-5.5, home_1h_totals_0.5, games_ah_-3.5, eh_-1.0,
+          range (presný počet / rozpätie gólov), rt_margin (víťazný rozdiel v riadnom čase), pts_margin.
+Kombinácie: x:<časť>&<časť> – súčin výsledkov 1X2 s remízou, polových súčtov a BTTS (x:h2h&totals_2.5,
+  x:1h_h2h&h2h = polčas/zápas, x:totals_2.5&btts); výsledok „home+over“, „draw+away“ atď. v poradí častí.
 
 Čiary .5 sa počítajú po kľúčoch (žiadny výsledok sa nevracia). Celé (2.0) a štvrtinové (2.25)
 čiary môžu vrátiť vklad celý alebo z polovice; tie arbitráž páruje len cez čiary (`arbitrage._line_pairs`)
@@ -30,6 +34,9 @@ a ráta iba stavy, v ktorých noha vyhrá CELÁ – výnos je preto dolná hrani
 """
 from __future__ import annotations
 
+import functools
+import itertools
+import math
 import re
 from dataclasses import dataclass, replace
 
@@ -93,8 +100,8 @@ def split_prefix(key: str) -> tuple[str, str]:
 # (arbitrage.required_outcomes), lebo dvojcestný víťaz nie je v kľúči od 1X2 odlíšený.
 @dataclass(frozen=True, slots=True)
 class MarketKey:
-    family: str = ""             # h2h / totals / ah / eh / dc / dnb / btts / cross_home… ; neznámy = celý kľúč
-    way: int = 2                 # počet výsledkov trhu (2 alebo 3); 0 = neznámy trh
+    family: str = ""             # h2h / totals / ah / eh / dc / dnb / btts / range / margin / cross_home… ; neznámy = celý kľúč
+    way: int = 2                 # počet výsledkov trhu (2 alebo 3; 1 = intervalový trh); 0 = neznámy trh
     period: str = "match"        # match / regtime / sets / half1-2 / quarter1-4 / period1-3 / set1-7 / map1-5
     unit: str = ""               # "" = góly (sety kóduje perioda "sets"); pts = body; games = gemy
     side: str = ""               # home / away pri totals jedného tímu
@@ -111,6 +118,55 @@ _UNIT_PRE = {"pts": "pts_", "games": "games_"}
 _HEAD = re.compile(r"(home_|away_)?(1h_|2h_|rt_|sets_|q[1-4]_|p[1-3]_|set[1-7]_|map[1-5]_)?(pts_|games_)?")
 _LINE_RE = re.compile(r"(totals|ah|eh)_([+-]?[0-9]+(?:\.[0-9]+)?)\Z")
 _COMBINED = ("cross_", "crossot_", "dnb_")     # kombinované trhy: nohy v dvoch trhoch (leg_market)
+_INT = re.compile(r"(0|-?[1-9][0-9]*)\Z")      # kanonické celé číslo v hranici intervalu
+# Kombinovaný výsledkový trh `x:časť&časť…` (1X2 a počet gólov, polčas/zápas…): časti sú kľúče trhov
+# s úplnou sadou výsledkov (1X2 vždy trojcestné, totals iba polová čiara, btts), výsledok „home+over“.
+_COMBO = "x:"
+_COMBO_WAYS = {"h2h": 3, "totals": 2, "btts": 2}
+_COMBO_OUT = {"h2h": ("home", "draw", "away"), "totals": ("over", "under"), "btts": ("yes", "no")}
+
+
+def combo_parts(key: str) -> list[str] | None:
+    """Kľúče častí kombinovaného trhu; None, ak kľúč nie je platný kombinovaný trh."""
+    if not key.startswith(_COMBO):
+        return None
+    parts = key[len(_COMBO):].split("&")
+    mks = [parse(p) for p in parts]
+    ok = len(parts) >= 2 and len(set(parts)) == len(parts) and all(
+        mk.family in _COMBO_WAYS and not mk.side and format(mk) == p and (mk.family != "totals" or is_half(mk.line))
+        for p, mk in zip(parts, mks))
+    return parts if ok else None
+
+
+_SCORE_PERIODS = ("match", "regtime", "half1", "half2")
+
+
+def _combo_token(mk: MarketKey, score: tuple[int, int, int, int]) -> str:
+    """Výsledok časti pri skóre (domáci 1. polčas, hostia 1. polčas, domáci 2. polčas, hostia 2. polčas)."""
+    h1, a1, h2, a2 = score
+    h, a = {"half1": (h1, a1), "half2": (h2, a2)}.get(mk.period, (h1 + h2, a1 + a2))
+    if mk.family == "h2h":
+        return "home" if h > a else "away" if h < a else "draw"
+    if mk.family == "totals":
+        return "over" if h + a > mk.line else "under"
+    return "yes" if h and a else "no"
+
+
+@functools.lru_cache(maxsize=None)
+def combo_outcomes(key: str) -> tuple[str, ...] | None:
+    """Možné výsledky kombinovaného trhu: súčin výsledkov častí bez logicky nemožných kombinácií (polčas
+    domáci + zápas remíza + menej ako 1.5 gólu). Stávkovky nemožné kombinácie nevypisujú; možné sa hľadajú
+    prechodom gólových skóre po polčasoch. Bez gólového modelu (iný úsek, body, čiara nad 10) celý súčin."""
+    parts = combo_parts(key)
+    if parts is None:
+        return None
+    mks = [parse(p) for p in parts]
+    full = tuple("+".join(c) for c in itertools.product(*(_COMBO_OUT[mk.family] for mk in mks)))
+    if any(mk.period not in _SCORE_PERIODS or mk.unit or (mk.line or 0) > 10 for mk in mks):
+        return full
+    top = int(max(mk.line or 0 for mk in mks)) + 4       # stačí: každá podmienka sa splní najviac čiarou + 3 gólmi
+    seen = {"+".join(_combo_token(mk, s) for mk in mks) for s in itertools.product(range(top), repeat=4)}
+    return tuple(o for o in full if o in seen)
 
 
 def line_text(x: float, signed: bool = False) -> str:
@@ -132,6 +188,9 @@ def prefix(mk: MarketKey) -> str:
 
 def parse(key: str) -> MarketKey:
     """Kľúč trhu -> typové polia. Neznámy tvar -> family=key, way=0 (neznámy trh)."""
+    if key.startswith(_COMBO):
+        parts = combo_parts(key)
+        return MarketKey(key, math.prod(_COMBO_WAYS[parse(p).family] for p in parts) if parts else 0)
     head = _HEAD.match(key)
     side, pre, unit = (g[:-1] if g else "" for g in head.groups())
     period = _PRE_PERIOD[pre + "_"] if pre else "match"
@@ -141,6 +200,8 @@ def parse(key: str) -> MarketKey:
     if rest in ("h2h", "dc", "dnb", "btts") and not (side or unit) and \
             (pre not in ("rt", "sets") or rest == "btts" and pre == "rt"):
         return MarketKey(rest, 3 if rest in ("h2h", "dc") else 2, period)
+    if rest in ("range", "margin") and pre != "sets" and not (side and rest == "margin"):
+        return MarketKey(rest, 1, period, unit, side)
     m = _LINE_RE.match(rest)
     if m:
         fam, x = m.group(1), float(m.group(2))
@@ -154,7 +215,7 @@ def format(mk: MarketKey) -> str:
     """Typové polia -> kľúč. format(parse(k)) == k pre každý kľúč, ktorý scanner vydáva."""
     if mk.family == "h2h":
         return "h2h_regtime" if mk.period == "regtime" else prefix(mk) + "h2h"
-    if mk.family in ("dc", "dnb", "btts"):
+    if mk.family in ("dc", "dnb", "btts", "range", "margin"):
         return prefix(mk) + mk.family
     if mk.family == "totals":
         return f"{prefix(mk)}totals_{line_text(abs(mk.line or 0))}"
@@ -163,9 +224,30 @@ def format(mk: MarketKey) -> str:
     return mk.family            # kombinované a neznáme trhy: family nesie celý kľúč
 
 
+def role_interval(role: str) -> tuple[float, float] | None:
+    """Výsledok intervalového trhu „od:do“ -> (od, do) vrátane; prázdna hranica = nekonečno.
+    Len kanonický zápis (bez núl navyše a „+“), aby rovnaký interval mal vždy rovnaký text."""
+    lo, sep, hi = role.partition(":") if isinstance(role, str) else ("", "", "")
+    if not sep or not (lo or hi) or not all(_INT.match(x) for x in (lo, hi) if x):
+        return None
+    a, b = (int(lo) if lo else -math.inf), (int(hi) if hi else math.inf)
+    return (a, b) if a <= b else None
+
+
+def interval_role(lo: float, hi: float) -> str:
+    return f"{'' if lo == -math.inf else int(lo)}:{'' if hi == math.inf else int(hi)}"
+
+
 def leg_key(market: str, outcome: str) -> str:
-    """Pár čiar `horná~dolná` (over/home v prvom kľúči, under/away v druhom) -> kľúč jednej nohy."""
+    """Kľúč jednej nohy kombinovaného trhu. Pár čiar `horná~dolná`: over/home v prvom kľúči, under/away
+    v druhom. Pokrytie osi `kľúč=výsledok~kľúč=výsledok~…`: kľúč časti s týmto výsledkom."""
     if "~" not in market:
+        return market
+    if "=" in market:
+        for part in market.split("~"):
+            key, _, out = part.rpartition("=")
+            if out == outcome:
+                return key
         return market
     upper, lower = market.split("~", 1)
     return upper if outcome in ("over", "home") else lower
@@ -173,6 +255,9 @@ def leg_key(market: str, outcome: str) -> str:
 
 def swapped_key(key: str) -> str:
     """Kľúč trhu po prehodení domácich a hostí (home_ <-> away_, znamienko handicapu)."""
+    parts = combo_parts(key)
+    if parts:
+        return _COMBO + "&".join(swapped_key(p) for p in parts)
     mk = parse(key)
     if mk.way == 0:
         return key
@@ -183,9 +268,26 @@ def swapped_key(key: str) -> str:
     return format(mk)
 
 
+_SWAP_OUT = {"home": "away", "away": "home", "1X": "X2", "X2": "1X"}
+
+
+def swapped_outcome(key: str, outcome: str) -> str:
+    """Výsledok po prehodení domácich a hostí: home <-> away, 1X <-> X2, interval rozdielu so zmeneným znamienkom;
+    kombinovaný trh po častiach („home+over“ -> „away+over“)."""
+    parts = combo_parts(key)
+    if parts:
+        toks = outcome.split("+")
+        return "+".join(swapped_outcome(p, t) for p, t in zip(parts, toks)) if len(toks) == len(parts) else outcome
+    if parse(key).family == "margin":
+        iv = role_interval(outcome)
+        return interval_role(-iv[1], -iv[0]) if iv else outcome
+    return _SWAP_OUT.get(outcome, outcome)
+
+
 def side_free(key: str) -> bool:
     """Trh, na ktorom NEzáleží na poradí strán (WP1.1: hypotéza s nejasnou orientáciou
-    smie rátať len tieto). totals/btts áno (pts_ je totals s unit=pts, sets_totals sú sety);
-    h2h, ah_, dc, dnb, home_/away_ (góly jedného tímu) nie; cross_ sa viaže na strany. Pár čiar `a~b` podľa nôh."""
-    mks = [parse(k) for k in key.split("~")]
-    return all(mk.way != 0 and not mk.side and mk.family in ("totals", "btts") for mk in mks)
+    smie rátať len tieto). totals/btts/range áno (pts_ je totals s unit=pts, sets_totals sú sety);
+    h2h, ah_, dc, dnb, margin, home_/away_ (góly jedného tímu) nie; cross_ sa viaže na strany.
+    Kombinovaný trh `a~b` podľa nôh."""
+    mks = [parse(k.rpartition("=")[0] or k) for k in key.split("~")]
+    return all(mk.way != 0 and not mk.side and mk.family in ("totals", "btts", "range") for mk in mks)

@@ -78,6 +78,8 @@ class Surebet:
     reasons: list[str] = field(default_factory=list)   # dôvody neistoty alebo neplatnosti
     settlement: str = "unverified"   # verified / unverified / incompatible (D5)
     risks: list[str] = field(default_factory=list)     # otvorené riziká vyhodnotenia stávky
+    basis: str = "unknown"     # strict / conditional / unknown podľa herných plánov (settlement_rules)
+    assumptions: list[str] = field(default_factory=list)   # predpoklady, za ktorých zisk platí
 
     @property
     def key(self) -> str:

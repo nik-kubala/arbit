@@ -152,8 +152,8 @@ kde `ReturnValue` je base64 protobuf (PRE-MATCH) alebo JSON (LIVE). Schéma prot
 | Šport | Typ | Názov | Semantics | Dôkaz |
 |---|---|---|---|---|
 | futbal, hokej, basketbal, hádzaná | 19 | Zápas | winner 3, regulation | herný plán čl. 11 (1/X/2 riadny čas, ak ponuka neuvádza inak), čl. 14 písm. a |
-| futbal, hokej | 20 | Dvojtip | double_chance 3, regulation | čl. 11 dvojtip |
-| futbal | 21 | Stávka bez remízy | draw_no_bet 2, regulation | legacy `surebet/providers/tipos.py:299`, neoverené (herný plán ju nedefinuje) |
+| futbal, hokej, hádzaná | 20 / 66 / 82 / 117 | Dvojtip (zápas, polčas, tretina) | double_chance 3, regulation | čl. 11/6 (riadny čas, ak ponuka neuvádza inak) |
+| futbal, hokej, hádzaná | 21 / 67 / 83 / 112 / 188 | Stávka bez remízy (zápas, polčas, tretina, štvrtina) | draw_no_bet 2, regulation (period podľa názvu) | herný plán ju nedefinuje; stavy plnej výhry = víťazstvo v riadnom čase (čl. 14/2a + 14/7; OT trhy majú „vrátane predĺženia“ v názve; záznamy: kurz DNB < kurz 1/X/2 tej istej strany 104/104, hokej ±2,5 %); legacy `providers/tipos.py:299` |
 | futbal, hokej, basketbal, hádzaná | 24 | Handicap | handicap 2, regulation, line = domáci | čl. 11 písm. c/d, čl. 14 |
 | futbal, hokej, basketbal, hádzaná | 25 | Celkový počet gólov / bodov | totals 2, regulation | čl. 14 (góly/body len v riadnom čase) |
 | futbal, hokej, hádzaná, volejbal | 27 / 28 | „<domáci/hostia> celkový počet gólov/bodov“ | totals 2, side home/away | čl. 14 + presný názov tímu (legacy `:312`) |
@@ -172,9 +172,37 @@ kde `ReturnValue` je base64 protobuf (PRE-MATCH) alebo JSON (LIVE). Schéma prot
 | hokej | 100 / 101 / 102 | Víťaz / Handicap / Počet gólov (vrátane predĺženia a nájazdov) | overtime | názov typu = výslovná výnimka; z nájazdov len rozhodujúci gól (čl. 14 písm. g) |
 | basketbal | 13 | Víťaz (vrátane predĺženia) | winner 2, overtime | názov typu |
 | tenis, volejbal, stolný tenis | 2 | Víťaz zápasu | winner 2, na | čl. 11 (dva výsledky), čl. 14 písm. b |
+| futbal, hokej, hádzaná | 23 | Víťazný rozdiel | margin 1, match, regulation, goals; roly „X“=0:0, „Tím 1 o N“=N:N, „Tím 2 o N“=-N:-N, „o A-B“, „o N+“ | čl. 11/8/a + 14/2a + 14/7; záznamy: lacnejšia strana „o 1“/„o 1-5“ = favorit 1/X/2 v 53/53, kurz „X“ ≈ kurz „X“ typu 19 (Δ≤0,45); Tím1=domáci (E_TIM) |
+| basketbal | 495 | Víťazný rozdiel (vrátane predĺženia) | margin 1, match, overtime, points; residuálne „Iný“ bez roly | čl. 11/8/a; „vrátane predĺženia“ v názve (ako 13/182/183); záznamy: favorit „o 1-5“/„o 6+“ sedí s typom 19 v 10/10 |
+| futbal | 29 / 32 | Presný počet gólov / Rozpätie gólov | range 1, match, regulation, goals; roly „0“=0:0, „A-B“=A:B, „N+“=N: | čl. 11/8/h + 14/7; záznamy: kurz „0“ == „Pod (0.5)“ typu 25 v 57/57; „0-1“ == „Pod (1.5)“ v 38/38 |
+| futbal | 72 / 92 | 1./2. polčas - Presný počet gólov | range 1, half1/half2, regulation, goals | čl. 11/8/h + 14/7 + úsek; záznamy: kurz „0“ == polčasový „Pod (0.5)“ v 38 (1.) a 19 (2.) |
+| futbal | 30 / 31 | „<domáci>/<hostia> presný počet gólov“ | range 1, match, regulation, goals, side home/away | čl. 11/8/h; názov = meno tímu (ako 27/28); záznamy: kurz „0“ == tímový „Pod (0.5)“ v 19+19 trhoch |
+| futbal, hokej, hádzaná, basketbal | 44 | 1x2 a celkový počet gólov/bodov | combo (winner 3 × totals), regulation; hokej/hádzaná/basketbal kľúč `x:h2h_regtime&rt_…` | čl. 11 (jeden trh ponuky) + 11/6 + 14/2a + 14/7; kurzová konzistencia (nižšie) |
+| futbal | 78 / 248 | 1./2. polčas - výsledok a počet gólov | combo (winner 3 × totals), half1/half2 | ako 44 + čl. 11 písm. e |
+| futbal | 42 / 77 / 247 | (1./2. polčas -) výsledok a obaja dajú gól | combo (winner 3 × btts) | ako 44 + čl. 11 písm. h |
+| futbal | 43 | Počet gólov v zápase a obaja dajú gól | combo (totals × btts) | ako 42 |
+| futbal | 484 / 485 | 1. polčas / zápas a počet gólov (v zápase / v 1. polčase) | combo (winner half1 × winner × totals match/half1); 12–18 výsledkov | ako 78; Tipos vynecháva presne logicky nemožné kombinácie (overené v 133/133 trhoch) |
 
 Herný plán: https://hp.etipos.sk/kurzove-stavky (Herný plán kurzových stávok, rovnaký text na tipos.sk).
 Každý typ mimo tabuľky sa zbiera s `note` („typ trhu nie je overený“, prípadne dôvod z `KNOWN_UNMAPPED`).
+
+Intervalové trhy (víťazný rozdiel, presný počet/rozpätie gólov) nesú význam v každom výbere: rola
+„od:do“ podľa názvu výsledku (`mapping._interval_of`). Bez roly smie ostať iba reziduálny výber
+(„Iný“/„Iné‘ z `mapping._RESIDUAL`); akýkoľvek iný nerozpoznaný názov odmieta celý trh (fail closed).
+Most reziduál spočíta ako `role_less` a do arbitráže neposiela; trh bez jediného intervalu = bez významu. Viac variantov jedného typu (hrubá/jemná granularita, napr. tri „Presný počet gólov“) zlučuje
+most: spoločný interval dvoch trhov = ten istý trh, kurzy sa zrazia na vyšší (`bridge._rows`).
+
+Kombinované trhy (44, 78, 248, 42, 77, 247, 43, 484, 485) sú jeden trh ponuky, nie BetBuilder (čl. 14/16/q
+sa na ne nevzťahuje). Názov výsledku = tokeny častí v poradí častí oddelené „/“ alebo „ a “ („X / Tím 1 a pod
+(1.5)“); neznámy token, iný počet tokenov, dve rôzne čiary alebo celá čiara odmietnu celý trh. Rola = tokeny
+spojené „+“ (`draw+home+under`), kľúč `x:<časť>&<časť>`. Engine žiada presne logicky možné výsledky
+(`markets.combo_outcomes`); trh s chýbajúcim možným výsledkom sa neporovnáva. Dôkaz významu
+(`tests.test_combo_price_consistency`): marginála normalizovaných implied pravdepodobností sa zhoduje so
+samostatným trhom toho istého zápasu (1/X/2, počet gólov pri rovnakej čiare, BTTS, polčasy) do 3,1 p. b.;
+prehodené strany alebo nad/pod by dali 87–89 p. b. Dvojtip × góly/BTTS (53, 54, 246, 249, 482, 483) sú
+prekrývajúce sa výsledky, nie rozklad – `KNOWN_UNMAPPED`; rovnako 486 (polčas/zápas × presný počet), 481
+(polčas/zápas presné skóre), 26 (1. gól a výsledok), 45 (presné skóre bez reziduálu) a 55 (Multigóly: kurzy
+nesedia s typom 29).
 
 ## Konfigurácia, spustenie, testy
 

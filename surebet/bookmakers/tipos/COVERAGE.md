@@ -13,8 +13,12 @@ Posledné meranie: 17. 11. 2026 · zdroj čísel: záznamy vo fixtures (14:06 a 
 - LIVE zbiera všetky LIVE zápasy zo zoznamu a ich celú ponuku cez SignalR `livehub`: 66 zo 67 zápasov
   s detailom, 1 819/1 819 trhov, ktoré web uvádza. Zápas, ktorého odber server odmietne (tu 1), má len
   hlavné trhy zo zoznamu – hlásené v `Coverage.gaps` a `pending.fixtures`.
-- Klasifikované sú všetky kombinácie, ktoré scanner vie porovnať a Tipos ich ponúka (28 pravidiel
-  v 7 športoch); 21 760 zo 134 964 PRE-MATCH trhov má význam, zvyšok sa zbiera s `note`.
+- Klasifikované sú všetky kombinácie, ktoré scanner vie porovnávať a Tipos ich ponúka (117 pravidiel
+  v 7 športoch; 24. 11. 2026 pribudli intervalové trhy – víťazný rozdiel, presný počet/rozpätie
+  gólov, tímový presný počet – a stávka bez remízy/dvojtip v hokeji, hádzanej, basketbale a
+  polčasoch/tretinách/štvrtinách); v záznamoch z 17. 11. 2026 tak pribudlo 639 trhov so sémantikou
+  (5 376 → 6 015) a 2 041 kurzov do arbitrážneho exportu (11 479 → 13 520 kurzov), zvyšok sa
+  zbiera s `note`.
 - Overené na záznamoch (offline testy) a troch živých behoch (4,5 až 6 min); dlhodobá prevádzka, limity
   servera (LIVE každé 3 s, SignalR ~250 MB/h) a skutočné upozornenia scannera NEOVERENÉ.
 
@@ -26,35 +30,35 @@ detailov `hub_stream.json.gz`). Záznam je výber – úplnosť dokazuje živý 
 
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
 |---|---|---|---|---|---|---|---|---|
-| events_28.json.gz | 20 (0) | 1 | 2 | 4941 | 182 | 33208 (33208) | 1618 (23) | 19 / 1618 / 3556 |
-| events_31.json.gz | 20 (0) | 1 | 4 | 1286 | 42 | 3775 (3775) | 825 (19) | 18 / 825 / 1834 |
+| events_28.json.gz | 20 (0) | 1 | 2 | 4941 | 182 | 33208 (33208) | 2226 (43) | 19 / 2226 / 7774 |
+| events_31.json.gz | 20 (0) | 1 | 4 | 1286 | 42 | 3775 (3775) | 987 (24) | 18 / 987 / 2374 |
 | events_2.json.gz | 20 (0) | 1 | 11 | 491 | 24 | 1657 (1657) | 283 (7) | 12 / 283 / 566 |
-| events_5.json.gz | 20 (0) | 1 | 2 | 2527 | 57 | 7941 (7941) | 1254 (21) | 19 / 1254 / 2604 |
+| events_5.json.gz | 20 (0) | 1 | 2 | 2527 | 57 | 7941 (7941) | 1359 (26) | 19 / 1359 / 2954 |
 | events_41.json.gz | 20 (0) | 1 | 9 | 462 | 24 | 1044 (1044) | 262 (10) | 19 / 262 / 524 |
 | events_43.json.gz | 20 (0) | 1 | 2 | 283 | 7 | 566 (566) | 263 (6) | 20 / 263 / 526 |
-| events_54.json.gz | 20 (0) | 1 | 4 | 487 | 23 | 1377 (1377) | 289 (9) | 17 / 289 / 625 |
+| events_54.json.gz | 20 (0) | 1 | 4 | 487 | 23 | 1377 (1377) | 405 (17) | 17 / 405 / 1035 |
 | events_42.json.gz | 15 (0) | 1 | 3 | 253 | 21 | 805 (805) | 0 (0) | 0 / 0 / 0 |
-| event_2968621.json.gz | 1 (0) | 1 | 1 | 109 | 40 | 279 (279) | 62 (19) | 1 / 62 / 134 |
+| event_2968621.json.gz | 1 (0) | 1 | 1 | 109 | 40 | 279 (279) | 71 (24) | 1 / 71 / 164 |
 | live_1.json.gz | 64 (64) | 11 | 31 | 166 | 31 | 370 (361) | 146 (19) | 51 / 146 / 315 |
 | live_2.json.gz | 63 (63) | 10 | 30 | 169 | 31 | 378 (369) | 146 (19) | 51 / 146 / 315 |
 | live_3.json.gz | 63 (63) | 10 | 30 | 169 | 31 | 378 (369) | 146 (19) | 51 / 146 / 315 |
-| hub_stream.json.gz | 5 (5) | 5 | 5 | 261 | 174 | 686 (657) | 82 (35) | 5 / 82 / 165 |
+| hub_stream.json.gz | 5 (5) | 5 | 5 | 261 | 174 | 686 (657) | 90 (43) | 5 / 90 / 202 |
 
 ### events_28.json.gz
 
 - Športy (natívny → scanner): `28` → soccer
-- Kľúče trhov v arbitráži: `totals` 264, `ah` 201, `2h_totals` 147, `1h_totals` 140, `eh` 104, `1h_ah` 84, `2h_ah` 83, `2h_eh` 74, `away_totals` 70, `1h_eh` 66, `home_totals` 62, `away_2h_totals` 48, `home_2h_totals` 44, `away_1h_totals` 41, `home_1h_totals` 38, `1h_btts` 19, `1h_h2h` 19, `2h_btts` 19, `2h_h2h` 19, `btts` 19, `dc` 19, `dnb` 19, `h2h` 19
+- Kľúče trhov v arbitráži: `totals` 264, `ah` 201, `2h_totals` 147, `1h_totals` 140, `eh` 104, `1h_ah` 84, `2h_ah` 83, `x:1h_h2h&h2h&totals` 76, `x:h2h&totals` 76, `2h_eh` 74, `away_totals` 70, `1h_eh` 66, `home_totals` 62, `x:1h_h2h&h2h&1h_totals` 57, `away_2h_totals` 48, `home_2h_totals` 44, `away_1h_totals` 41, `home_1h_totals` 38, `1h_btts` 19, `1h_dc` 19, `1h_dnb` 19, `1h_h2h` 19, `1h_range` 19, `2h_btts` 19, `2h_dc` 19, `2h_dnb` 19, `2h_h2h` 19, `2h_range` 19, `away_range` 19, `btts` 19, `dc` 19, `dnb` 19, `h2h` 19, `home_range` 19, `margin` 19, `range` 19, `x:1h_h2h&1h_btts` 19, `x:1h_h2h&1h_totals` 19, `x:2h_h2h&2h_btts` 19, `x:2h_h2h&2h_totals` 19, `x:h2h&btts` 19, `x:totals_2.5&btts` 19
 - Vyradené zápasy: `no_participants` 1
-- Vyradené trhy: `unclassified` 3320
-- Trhy bez sémantiky: 169 typov; najčastejšie (typ, počet, príklad – dôvod): `3146` 77× (ŠH - hráč dostane kartu (vrátane predĺženia) – typ trhu nie je overený), `2329` 76× (ŠH - góly hráča (vrátane predĺženia) – typ trhu nie je overený), `44` 76× (1x2 a celkový počet gólov – typ trhu nie je overený), `484` 76× (1. polčas / zápas a počet gólov – typ trhu nie je overený), `54` 76× (Dvojtip a počet gólov – typ trhu nie je overený), `2328` 74× (ŠH - asistencie hráča (vrátane predĺženia) – typ trhu nie je overený), `2330` 74× (ŠH - strely hráča (vrátane predĺženia) – typ trhu nie je overený), `2331` 74× (ŠH - strely hráča na bránu (vrátane predĺženia) – typ trhu nie je overený), `2332` 74× (ŠH - odobratie lopty hráčom (tackles) (vrátane predĺženia)  – typ trhu nie je overený), `29` 57× (Presný počet gólov – typ trhu nie je overený), `485` 57× (1. polčas / zápas a počet gólov v 1. polčase – typ trhu nie je overený), `22` 46× (Handicap 0:4 – európsky handicap: chýba výsledok)
+- Vyradené trhy: `unclassified` 2712
+- Trhy bez sémantiky: 149 typov; najčastejšie (typ, počet, príklad – dôvod): `3146` 77× (ŠH - hráč dostane kartu (vrátane predĺženia) – typ trhu nie je overený), `2329` 76× (ŠH - góly hráča (vrátane predĺženia) – typ trhu nie je overený), `54` 76× (Dvojtip a počet gólov – kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva), `2328` 74× (ŠH - asistencie hráča (vrátane predĺženia) – typ trhu nie je overený), `2330` 74× (ŠH - strely hráča (vrátane predĺženia) – typ trhu nie je overený), `2331` 74× (ŠH - strely hráča na bránu (vrátane predĺženia) – typ trhu nie je overený), `2332` 74× (ŠH - odobratie lopty hráčom (tackles) (vrátane predĺženia)  – typ trhu nie je overený), `22` 46× (Handicap 0:4 – európsky handicap: chýba výsledok), `212` 40× (Počet rohov – typ trhu nie je overený), `2823` 40× (Počet bodov za udelené karty – typ trhu nie je overený), `445` 40× (Celkový počet udelených kariet (ŽK=1, ŽK/ČK=2, ČK=2) – typ trhu nie je overený), `27` 32× (Bosna a Hercegovina celkový počet gólov – chýba strana alebo rôzne čiary)
 
 ### events_31.json.gz
 
 - Športy (natívny → scanner): `31` → icehockey
-- Kľúče trhov v arbitráži: `rt_totals` 111, `rt_eh` 94, `home_rt_totals` 91, `away_rt_totals` 90, `totals` 61, `rt_ah` 58, `ah` 40, `dc` 18, `h2h_regtime` 18, `p1_ah` 18, `p1_btts` 18, `p1_h2h` 18, `p1_totals` 18, `p2_ah` 18, `p2_btts` 18, `p2_h2h` 18, `p2_totals` 18, `p3_ah` 18, `p3_btts` 18, `p3_h2h` 18, `p3_totals` 18, `rt_btts` 18, `h2h` 10
+- Kľúče trhov v arbitráži: `rt_totals` 111, `rt_eh` 94, `home_rt_totals` 91, `away_rt_totals` 90, `totals` 61, `rt_ah` 58, `ah` 40, `dc` 18, `dnb` 18, `h2h_regtime` 18, `p1_ah` 18, `p1_btts` 18, `p1_dc` 18, `p1_dnb` 18, `p1_h2h` 18, `p1_totals` 18, `p2_ah` 18, `p2_btts` 18, `p2_dc` 18, `p2_dnb` 18, `p2_h2h` 18, `p2_totals` 18, `p3_ah` 18, `p3_btts` 18, `p3_dc` 18, `p3_dnb` 18, `p3_h2h` 18, `p3_totals` 18, `rt_btts` 18, `rt_margin` 18, `x:h2h_regtime&rt_totals` 18, `h2h` 10
 - Vyradené zápasy: `no_participants` 2
-- Vyradené trhy: `unclassified` 458
-- Trhy bez sémantiky: 26 typov; najčastejšie (typ, počet, príklad – dôvod): `112` 54× (1. tretina - Stávka bez remízy – typ trhu nie je overený), `116` 54× (1. tretina - Nepár/Pár (počet gólov) – typ trhu nie je overený), `117` 54× (1. tretina - Dvojtip – typ trhu nie je overený), `106` 42× (1. tretina - 1. gól – typ trhu nie je overený), `111` 42× (1. tretina - Posledný dá gól – typ trhu nie je overený), `104` 18× (Tretina s najviac gólmi – typ trhu nie je overený), `21` 18× (Stávka bez remízy – stávka bez remízy: herný plán ju nedefinuje, legacy pravidlo existuje len pre futbal), `23` 18× (Víťazný rozdiel – typ trhu nie je overený), `33` 18× (Nepár/Pár (počet gólov) – typ trhu nie je overený), `44` 18× (1x2 a celkový počet gólov – typ trhu nie je overený), `5` 18× (Presný výsledok – typ trhu nie je overený), `79` 14× (1. gól – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 296
+- Trhy bez sémantiky: 21 typov; najčastejšie (typ, počet, príklad – dôvod): `116` 54× (1. tretina - Nepár/Pár (počet gólov) – typ trhu nie je overený), `106` 42× (1. tretina - 1. gól – typ trhu nie je overený), `111` 42× (1. tretina - Posledný dá gól – typ trhu nie je overený), `104` 18× (Tretina s najviac gólmi – typ trhu nie je overený), `33` 18× (Nepár/Pár (počet gólov) – typ trhu nie je overený), `5` 18× (Presný výsledok – typ trhu nie je overený), `79` 14× (1. gól – typ trhu nie je overený), `88` 14× (Posledný gól – typ trhu nie je overený), `103` 10× (Nepár/Pár (vrátane predĺženia a nájazdov) – typ trhu nie je overený), `99` 10× (Bude predĺženie – typ trhu nie je overený), `430` 8× (1. tretina - Slovan Bratislava počet gólov – typ trhu nie je overený), `431` 8× (1. tretina - Banská Bystrica počet gólov – typ trhu nie je overený)
 
 ### events_2.json.gz
 
@@ -67,10 +71,10 @@ detailov `hub_stream.json.gz`). Záznam je výber – úplnosť dokazuje živý 
 ### events_5.json.gz
 
 - Športy (natívny → scanner): `5` → basketball
-- Kľúče trhov v arbitráži: `pts_totals` 245, `pts_ah` 237, `1h_pts_totals` 113, `1h_pts_ah` 73, `away_1h_pts_totals` 55, `home_1h_pts_totals` 55, `2h_pts_ah` 53, `2h_pts_totals` 53, `away_pts_totals` 50, `home_pts_totals` 50, `q2_pts_totals` 50, `q3_pts_totals` 50, `q1_pts_ah` 33, `h2h` 19, `h2h_regtime` 19, `1h_h2h` 11, `2h_h2h` 11, `q1_h2h` 11, `q1_pts_totals` 11, `q2_h2h` 11, `q3_h2h` 11, `q4_h2h` 11, `rt_pts_eh` 11, `rt_pts_totals` 11
+- Kľúče trhov v arbitráži: `pts_totals` 245, `pts_ah` 237, `1h_pts_totals` 113, `1h_pts_ah` 73, `away_1h_pts_totals` 55, `home_1h_pts_totals` 55, `2h_pts_ah` 53, `2h_pts_totals` 53, `away_pts_totals` 50, `home_pts_totals` 50, `q2_pts_totals` 50, `q3_pts_totals` 50, `q1_pts_ah` 33, `h2h` 19, `h2h_regtime` 19, `1h_h2h` 11, `2h_dnb` 11, `2h_h2h` 11, `q1_dnb` 11, `q1_h2h` 11, `q1_pts_totals` 11, `q2_dnb` 11, `q2_h2h` 11, `q3_dnb` 11, `q3_h2h` 11, `q4_dnb` 11, `q4_h2h` 11, `rt_pts_eh` 11, `rt_pts_totals` 11, `1h_dnb` 10, `pts_margin` 10, `x:h2h_regtime&rt_pts_totals` 10
 - Vyradené zápasy: `no_participants` 1
-- Vyradené trhy: `unclassified` 1265
-- Trhy bez sémantiky: 35 typov; najčastejšie (typ, počet, príklad – dôvod): `3168` 146× (ŠH - Bacon, Dwayne počet bodov (vrátane predĺženia) – typ trhu nie je overený), `3170` 146× (ŠH - body hráča (vrátane predĺženia)  – typ trhu nie je overený), `3173` 108× (ŠH - doskoky hráča (vrátane predĺženia) – typ trhu nie je overený), `3179` 108× (ŠH - Bacon, Dwayne počet doskokov (vrátane predĺženia) – typ trhu nie je overený), `3177` 103× (ŠH - úspešné 3-bodové pokusy hráča (vrátane predĺženia) – typ trhu nie je overený), `3180` 103× (ŠH - Bacon, Dwayne počet úspešných 3-bodových pokusov (vrátane predĺženia) – typ trhu nie je overený), `2328` 85× (ŠH - asistencie hráča (vrátane predĺženia) – typ trhu nie je overený), `3178` 85× (ŠH - Bacon, Dwayne počet asistencií (vrátane predĺženia) – typ trhu nie je overený), `188` 44× (1. štvrtina - Stávka bez remízy – typ trhu nie je overený), `194` 33× (1. štvrtina - Slovan Bratislava počet bodov – typ trhu nie je overený), `195` 33× (1. štvrtina - BK Iskra Svit počet bodov – typ trhu nie je overený), `495` 30× (Víťazný rozdiel (vrátane predĺženia) – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 1160
+- Trhy bez sémantiky: 30 typov; najčastejšie (typ, počet, príklad – dôvod): `3168` 146× (ŠH - Bacon, Dwayne počet bodov (vrátane predĺženia) – typ trhu nie je overený), `3170` 146× (ŠH - body hráča (vrátane predĺženia)  – typ trhu nie je overený), `3173` 108× (ŠH - doskoky hráča (vrátane predĺženia) – typ trhu nie je overený), `3179` 108× (ŠH - Bacon, Dwayne počet doskokov (vrátane predĺženia) – typ trhu nie je overený), `3177` 103× (ŠH - úspešné 3-bodové pokusy hráča (vrátane predĺženia) – typ trhu nie je overený), `3180` 103× (ŠH - Bacon, Dwayne počet úspešných 3-bodových pokusov (vrátane predĺženia) – typ trhu nie je overený), `2328` 85× (ŠH - asistencie hráča (vrátane predĺženia) – typ trhu nie je overený), `3178` 85× (ŠH - Bacon, Dwayne počet asistencií (vrátane predĺženia) – typ trhu nie je overený), `194` 33× (1. štvrtina - Slovan Bratislava počet bodov – typ trhu nie je overený), `195` 33× (1. štvrtina - BK Iskra Svit počet bodov – typ trhu nie je overený), `193` 21× (1. štvrtina - Nepár/Pár (počet bodov) – typ trhu nie je overený), `46` 11× (1. polčas / zápas – typ trhu nie je overený)
 
 ### events_41.json.gz
 
@@ -91,10 +95,10 @@ detailov `hub_stream.json.gz`). Záznam je výber – úplnosť dokazuje živý 
 ### events_54.json.gz
 
 - Športy (natívny → scanner): `54` → handball
-- Kľúče trhov v arbitráži: `rt_totals` 47, `1h_ah` 45, `away_rt_totals` 45, `home_rt_totals` 45, `rt_ah` 45, `h2h_regtime` 17, `1h_h2h` 15, `1h_totals` 15, `2h_h2h` 15
+- Kľúče trhov v arbitráži: `rt_totals` 47, `1h_ah` 45, `away_rt_totals` 45, `home_rt_totals` 45, `rt_ah` 45, `h2h_regtime` 17, `1h_dc` 15, `1h_dnb` 15, `1h_h2h` 15, `1h_totals` 15, `2h_dc` 15, `2h_dnb` 15, `2h_h2h` 15, `rt_margin` 15, `x:h2h_regtime&rt_totals` 15, `dc` 13, `dnb` 13
 - Vyradené zápasy: `no_participants` 3
-- Vyradené trhy: `unclassified` 195
-- Trhy bez sémantiky: 13 typov; najčastejšie (typ, počet, príklad – dôvod): `20` 15× (Dvojtip – typ trhu nie je overený), `21` 15× (Stávka bez remízy – stávka bez remízy: herný plán ju nedefinuje, legacy pravidlo existuje len pre futbal), `23` 15× (Víťazný rozdiel – typ trhu nie je overený), `33` 15× (Nepár/Pár (počet gólov) – typ trhu nie je overený), `44` 15× (1x2 a celkový počet gólov – typ trhu nie je overený), `46` 15× (1. polčas / zápas – typ trhu nie je overený), `50` 15× (Polčas s viac gólmi – typ trhu nie je overený), `66` 15× (1. polčas - Dvojtip – typ trhu nie je overený), `67` 15× (1. polčas - Stávka bez remízy – typ trhu nie je overený), `73` 15× (1. polčas - Nepár/Pár (počet gólov) – typ trhu nie je overený), `82` 15× (2. polčas - Dvojtip – typ trhu nie je overený), `83` 15× (2. polčas - Stávka bez remízy – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 79
+- Trhy bez sémantiky: 7 typov; najčastejšie (typ, počet, príklad – dôvod): `33` 15× (Nepár/Pár (počet gólov) – typ trhu nie je overený), `46` 15× (1. polčas / zápas – typ trhu nie je overený), `50` 15× (Polčas s viac gólmi – typ trhu nie je overený), `73` 15× (1. polčas - Nepár/Pár (počet gólov) – typ trhu nie je overený), `93` 15× (2. polčas - Nepár/Pár (počet gólov) – typ trhu nie je overený), `20` 2× (Dvojtip – neočakávaná sada výsledkov), `21` 2× (Stávka bez remízy – neočakávaná sada výsledkov)
 
 ### events_42.json.gz
 
@@ -106,10 +110,10 @@ detailov `hub_stream.json.gz`). Záznam je výber – úplnosť dokazuje živý 
 ### event_2968621.json.gz
 
 - Športy (natívny → scanner): `31` → icehockey
-- Kľúče trhov v arbitráži: `rt_totals` 10, `totals` 9, `rt_ah` 7, `home_rt_totals` 6, `away_rt_totals` 5, `rt_eh` 5, `ah` 4, `dc` 1, `h2h` 1, `h2h_regtime` 1, `p1_ah` 1, `p1_btts` 1, `p1_h2h` 1, `p1_totals` 1, `p2_ah` 1, `p2_btts` 1, `p2_h2h` 1, `p2_totals` 1, `p3_ah` 1, `p3_btts` 1, `p3_h2h` 1, `p3_totals` 1, `rt_btts` 1
+- Kľúče trhov v arbitráži: `rt_totals` 10, `totals` 9, `rt_ah` 7, `home_rt_totals` 6, `away_rt_totals` 5, `rt_eh` 5, `ah` 4, `dc` 1, `dnb` 1, `h2h` 1, `h2h_regtime` 1, `p1_ah` 1, `p1_btts` 1, `p1_dc` 1, `p1_dnb` 1, `p1_h2h` 1, `p1_totals` 1, `p2_ah` 1, `p2_btts` 1, `p2_dc` 1, `p2_dnb` 1, `p2_h2h` 1, `p2_totals` 1, `p3_ah` 1, `p3_btts` 1, `p3_dc` 1, `p3_dnb` 1, `p3_h2h` 1, `p3_totals` 1, `rt_btts` 1, `rt_margin` 1, `x:h2h_regtime&rt_totals` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 47
-- Trhy bez sémantiky: 25 typov; najčastejšie (typ, počet, príklad – dôvod): `106` 3× (1. tretina - 1. gól – typ trhu nie je overený), `111` 3× (1. tretina - Posledný dá gól – typ trhu nie je overený), `112` 3× (1. tretina - Stávka bez remízy – typ trhu nie je overený), `116` 3× (1. tretina - Nepár/Pár (počet gólov) – typ trhu nie je overený), `117` 3× (1. tretina - Dvojtip – typ trhu nie je overený), `430` 3× (1. tretina - Slovan Bratislava počet gólov – typ trhu nie je overený), `431` 3× (1. tretina - Banská Bystrica počet gólov – typ trhu nie je overený), `438` 3× (2. tretina - Slovan Bratislava počet gólov – typ trhu nie je overený), `439` 3× (2. tretina - Banská Bystrica počet gólov – typ trhu nie je overený), `441` 3× (3. tretina - Slovan Bratislava počet gólov – typ trhu nie je overený), `442` 3× (3. tretina - Banská Bystrica počet gólov – typ trhu nie je overený), `103` 1× (Nepár/Pár (vrátane predĺženia a nájazdov) – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 38
+- Trhy bez sémantiky: 20 typov; najčastejšie (typ, počet, príklad – dôvod): `106` 3× (1. tretina - 1. gól – typ trhu nie je overený), `111` 3× (1. tretina - Posledný dá gól – typ trhu nie je overený), `116` 3× (1. tretina - Nepár/Pár (počet gólov) – typ trhu nie je overený), `430` 3× (1. tretina - Slovan Bratislava počet gólov – typ trhu nie je overený), `431` 3× (1. tretina - Banská Bystrica počet gólov – typ trhu nie je overený), `438` 3× (2. tretina - Slovan Bratislava počet gólov – typ trhu nie je overený), `439` 3× (2. tretina - Banská Bystrica počet gólov – typ trhu nie je overený), `441` 3× (3. tretina - Slovan Bratislava počet gólov – typ trhu nie je overený), `442` 3× (3. tretina - Banská Bystrica počet gólov – typ trhu nie je overený), `103` 1× (Nepár/Pár (vrátane predĺženia a nájazdov) – typ trhu nie je overený), `104` 1× (Tretina s najviac gólmi – typ trhu nie je overený), `22` 1× (Handicap 3:0 – európsky handicap: chýba výsledok)
 
 ### live_1.json.gz
 
@@ -144,10 +148,11 @@ detailov `hub_stream.json.gz`). Záznam je výber – úplnosť dokazuje živý 
 ### hub_stream.json.gz
 
 - Športy (natívny → scanner): `2` → tennis, `28` → soccer, `31` → icehockey, `41` → volleyball, `5` → basketball
-- Kľúče trhov v arbitráži: `games_ah` 9, `games_totals` 9, `totals` 6, `h2h` 5, `rt_pts_ah` 5, `home_totals` 4, `q3_pts_totals` 4, `ah` 3, `away_totals` 3, `q3_pts_ah` 3, `rt_ah` 3, `rt_pts_totals` 3, `rt_totals` 3, `dc` 2, `h2h_regtime` 2, `set1_games_ah` 2, `set1_games_totals` 2, `set1_h2h` 2, `sets_ah` 2, `btts` 1, `dnb` 1, `p1_ah` 1, `p1_h2h` 1, `p1_totals` 1, `pts_ah` 1, `pts_totals` 1, `q3_h2h` 1, `rt_btts` 1, `set2_h2h` 1
+- Kľúče trhov v arbitráži: `games_ah` 9, `games_totals` 9, `totals` 6, `h2h` 5, `rt_pts_ah` 5, `home_totals` 4, `q3_pts_totals` 4, `ah` 3, `away_totals` 3, `q3_pts_ah` 3, `rt_ah` 3, `rt_pts_totals` 3, `rt_totals` 3, `dc` 2, `dnb` 2, `h2h_regtime` 2, `set1_games_ah` 2, `set1_games_totals` 2, `set1_h2h` 2, `sets_ah` 2, `away_range` 1, `btts` 1, `home_range` 1, `p1_ah` 1, `p1_h2h` 1, `p1_totals` 1, `pts_ah` 1, `pts_totals` 1, `q3_dnb` 1, `q3_h2h` 1, `range` 1, `rt_btts` 1, `rt_margin` 1, `set2_h2h` 1, `x:h2h&btts` 1, `x:h2h&totals` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 179
-- Trhy bez sémantiky: 133 typov; najčastejšie (typ, počet, príklad – dôvod): `54` 4× (Dvojtip a počet gólov – typ trhu nie je overený), `170` 3× (Fils, Arthur počet gemov – typ trhu nie je overený), `171` 3× (Jodar, Rafael počet gemov – typ trhu nie je overený), `211` 3× (Rohy - Handicap – typ trhu nie je overený), `212` 3× (Počet rohov – typ trhu nie je overený), `27` 3× (Ukrajina celkový počet bodov – góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len tímy týchto športov), `28` 3× (Francúzsko celkový počet bodov – góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len tímy týchto športov), `3238` 3× (1. set -  Fils, Arthur počet es – typ trhu nie je overený), `3239` 3× (1. set - Jodar, Rafael počet es – typ trhu nie je overený), `3246` 3× (Fils, Arthur počet es – typ trhu nie je overený), `3247` 3× (Jodar, Rafael počet es – typ trhu nie je overený), `3266` 3× (1.set - celkový počet es – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 171
+- Trhy bez sémantiky: 125 typov; najčastejšie (typ, počet, príklad – dôvod): `54` 4× (Dvojtip a počet gólov – kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva), `170` 3× (Fils, Arthur počet gemov – typ trhu nie je overený), `171` 3× (Jodar, Rafael počet gemov – typ trhu nie je overený), `211` 3× (Rohy - Handicap – typ trhu nie je overený), `212` 3× (Počet rohov – typ trhu nie je overený), `27` 3× (Ukrajina celkový počet bodov – góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len tímy týchto športov), `28` 3× (Francúzsko celkový počet bodov – góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len tímy týchto športov), `3238` 3× (1. set -  Fils, Arthur počet es – typ trhu nie je overený), `3239` 3× (1. set - Jodar, Rafael počet es – typ trhu nie je overený), `3246` 3× (Fils, Arthur počet es – typ trhu nie je overený), `3247` 3× (Jodar, Rafael počet es – typ trhu nie je overený), `3266` 3× (1.set - celkový počet es – typ trhu nie je overený)
+
 Živý beh (17. 11. 2026, 15:36:54–15:42:53, čísla z `ingest_status.json` a `RemoteAdapter` + `testkit.prices`
 na konci behu):
 
@@ -229,22 +234,30 @@ všetky úspešné.
 
 ## Sémantika trhov
 
-- Klasifikované (89 pravidiel, dôkazy v `INTEGRATION.md` a `mapping.RULES`): futbal 19, 20, 21, 24, 25,
-  27, 28, 36, 64, 69, 89, 68, 85, 22, 169, 487; hokej 19, 20, 24, 25, 100, 101, 102, 105, 107–115,
-  36, 27, 28, 22; basketbal 13, 19, 24, 25, 182, 183, 184, 185, 64, 81, 68, 69, 70, 71, 85, 89,
-  187, 189–191, 243–245, 22; hádzaná 19, 24, 25, 27, 28, 64, 68, 69, 81; tenis 2, 6, 3, 4, 7, 9, 175;
-  stolný tenis 2, 196, 197, 277, 279, 280; volejbal 2, 6, 9, 196, 197, 265, 266, 27, 350.
+- Klasifikované (138 pravidiel, dôkazy v `INTEGRATION.md` a `mapping.RULES`): futbal 19, 20, 21, 23, 24, 25,
+  27, 28, 29, 30, 31, 32, 36, 64, 66, 67, 69, 72, 82, 83, 89, 92, 68, 85, 22, 169, 487; hokej 19, 20, 21,
+  23, 24, 25, 100, 101, 102, 105, 107–115, 112, 117, 36, 27, 28, 22; basketbal 13, 19, 24, 25, 67, 83,
+  182, 183, 184, 185, 188, 64, 81, 68, 69, 70, 71, 85, 89, 187, 189–191, 243–245, 22; hádzaná 19, 20, 21,
+  23, 24, 25, 27, 28, 64, 66, 67, 68, 69, 81, 82, 83; tenis 2, 6, 3, 4, 7, 9, 175; stolný tenis 2, 196,
+  197, 277, 279, 280; volejbal 2, 6, 9, 196, 197, 265, 266, 27, 350. Kombinované trhy: futbal 42, 43, 44, 77,
+  78, 247, 248, 484, 485; hokej, hádzaná, basketbal 44.
   Známych pravidiel bez trhu v Top-20 záznamoch: basketbal 190, 192, 246 (tvar overený 1./3. štvršinou).
-  Obdobie nesie názov typu (`{p}`), európsky handicap čiaru `a:b` (forma výsledku aj číta názov typu).
-- Čiary .0/.25/.75 sú klasifikované, ale scanner ich neporovnáva (`engine_unsupported`, push/refund).
-- Neklasifikované (s `note`): propy hráčov (`ŠH ...`, `Hráč ...`), presné skóre/výsledok, spočítanie
-  hendocupových pásov (`Multigóly`, `Rozpätie gólov`, `Počet gólov v zápase`), rohy/karty, strelu/
-  asistencie, 1./posledný strelec, „kto dá gól“, odd/even (`Nepár/Pár`), kombí (1x2+a góly, dvojtip+
-  góly), presný počet gólov, rem? DNB mimo futbalu, dvojitá šanca okrem futbal/hokeja, športy bez
-  `mapping.SPORTS` (šípky, baseball, snooker, squash, e-futbal). Scanner pre ne nemá kľúč; na
-  zaradenie treba nový kľúč v `markets.py`/`semantics.py` a overenie pravidiel u všetkých zdrojov.
-- Stávka bez remízy (futbal 21) má iba legacy dôkaz (`surebet/providers/tipos.py:299`) – herný plán ju
-  nedefinuje. Hokejová a hádzanárska DNB sa preto neklasifikuje (`KNOWN_UNMAPPED`).
+  Obdobie nesie názov typu (`{p}`), európsky handicap čiaru `a:b` (forma výsledku aj číta názov typu),
+  intervalové trhy roly výsledkov „od:do“ (reziduálny výber „Iný“ ostáva bez roly), kombinované trhy roly
+  „tokeny častí spojené +“ (iba logicky možné výsledky; kurzová konzistencia s marginálami do 3,1 p. b.).
+- Čiary .0/.25/.75: per-kľúč sa neporovnávajú (push/refund); vstupujú iba do párov čiar a pokrytia osi, kde
+  sa ráta len plná výhra. Handicap 2-cesta (čl. 11/8/d): stav domácich Δ+H = +0,5 je v texte v rozpore
+  (bod 1 výhra vs bod 2 polovičná výhra) a Δ+H = +0,25 pre domácich chýba → `settlement_rules` počíta
+  domácu nohu prísne a príležitosť, ktorá stojí na výklade, ide len ako neistá (`tipos_ah_half`).
+- Neklasifikované (s `note`): propy hráčov (`ŠH ...`, `Hráč ...` – jednostranné „1+/2+“, žiadna noha
+  nevyhrá pri nule), presné skóre/výsledok, rohy/karty (karty Tipos = trestné body 11/8/l, rohy len
+  zahrané 14/7), strely/asistencie, 1./posledný strelec, „kto dá gól“, odd/even (`Nepár/Pár`), dvojtip ×
+  góly/BTTS (prekrývajúce sa výsledky), polčas/zápas × presný počet (486), multigóly 55 (kurzy nesedia
+  s typom 29), športy bez `mapping.SPORTS` (šípky, baseball, snooker, squash, e-futbal).
+- Stávka bez remízy: herný plán ju nedefinuje; klasifikuje sa vo všetkých športoch s remízou pretože
+  scanner potrebuje len stavy plnej výhry (tím vyhrá v riadnom čase – čl. 14/2a + 14/7; OT trhy má
+  Tipos v názve výslovne „vrátane predlženia“), dôkaz kurzov v záznamoch (DNB < 1/X/2 tej istej
+  strany 104/104; hokej: odchýlka podmienenej pravdepodobnosti ±2,5 %, 19 zápasov) v `mapping.E_DNB`.
 
 ## Neznáme, medzery a nepodporované
 

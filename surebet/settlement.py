@@ -39,10 +39,18 @@ _INDIVIDUAL = frozenset({"tennis", "tabletennis"})
 _EXTENSION = frozenset({"icehockey", "basketball", "handball", "esports"})
 
 
+def market_families(market: str) -> list[str]:
+    """Rodiny nôh: crossot_home -> [crossot], h2h_regtime -> [h2h], rt_ah_-1.5 -> [ah], 2h_totals_1.5 ->
+    [totals], totals_2.0~totals_3.0 -> [totals] (pár čiar), pokrytie osi `dc=X2~rt_margin=1:1~…` -> [dc, margin],
+    kombinovaný trh `x:h2h&totals_2.5` -> [combo]."""
+    parts = market.split("~") if "=" in market else [leg_key(market, "over")]
+    fams = (parse(p.rpartition("=")[0] or p).family for p in parts)
+    return sorted({"combo" if f.startswith("x:") else f.split("_", 1)[0] for f in fams})
+
+
 def market_family(market: str) -> str:
-    """Rodina trhu pre rozsahy D5: crossot_home -> crossot, h2h_regtime -> h2h, rt_ah_-1.5 -> ah,
-    2h_totals_1.5 -> totals, totals_2.0~totals_3.0 -> totals (pár čiar má obe nohy v jednej rodine)."""
-    return parse(leg_key(market, "over")).family.split("_", 1)[0]
+    """Rodina trhu pre rozsahy D5 (tabuľka dôkazov, riziká); pokrytie osi z viacerých rodín = „dc+margin“."""
+    return "+".join(market_families(market))
 
 
 def risk_lines(market: str, sport: str) -> list[str]:

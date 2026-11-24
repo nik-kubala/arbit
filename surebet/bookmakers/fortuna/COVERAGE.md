@@ -9,15 +9,14 @@ Zaznamenané odpovede dokazujú, že adaptér vie rozparsovať a normalizovať t
 ## Overené športy, súťaže, zápasy a trhy
 
 Výstup `./venv/bin/python -m surebet.ingestion evidence fortuna` (bez ručných úprav):
-
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
 |---|---|---|---|---|---|---|---|---|
-| detail_1xn-014.json.gz | 1 (0) | 1 | 1 | 1706 | 193 | 2796 (2791) | 73 (23) | 1 / 73 / 158 |
-| detail_1xn-022.json | 1 (0) | 1 | 1 | 166 | 55 | 418 (418) | 70 (16) | 1 / 70 / 145 |
-| detail_1xn-027.json | 1 (0) | 1 | 1 | 214 | 95 | 612 (607) | 67 (21) | 1 / 67 / 141 |
+| detail_1xn-014.json.gz | 1 (0) | 1 | 1 | 1706 | 193 | 2796 (2791) | 96 (44) | 1 / 96 / 285 |
+| detail_1xn-022.json | 1 (0) | 1 | 1 | 166 | 55 | 418 (418) | 79 (21) | 1 / 79 / 175 |
+| detail_1xn-027.json | 1 (0) | 1 | 1 | 214 | 95 | 612 (607) | 86 (37) | 1 / 86 / 248 |
 | detail_live_1xn-28z.json | 1 (1) | 1 | 1 | 26 | 11 | 57 (57) | 23 (8) | 1 / 23 / 48 |
-| detail_1xn-0bo.json[1371] | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 33 (16) | 1 / 33 / 69 |
-| detail_1xn-0bo.json[896] | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 33 (16) | 1 / 33 / 69 |
+| detail_1xn-0bo.json[1371] | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 38 (19) | 1 / 38 / 90 |
+| detail_1xn-0bo.json[896] | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 38 (19) | 1 / 38 / 90 |
 | overview_prematch.json | 59 (0) | 1 | 9 | 177 | 4 | 472 (466) | 177 (4) | 59 / 177 / 466 |
 | overview_live.json | 5 (3) | 2 | 5 | 9 | 6 | 21 (21) | 6 (3) | 2 / 6 / 14 |
 | overview_batching.json[1] | 1 (0) | 1 | 1 | 3 | 3 | 8 (8) | 3 (3) | 1 / 3 / 8 |
@@ -25,70 +24,63 @@ Výstup `./venv/bin/python -m surebet.ingestion evidence fortuna` (bez ručných
 | overview_batching.json[3] | 2 (0) | 2 | 2 | 6 | 6 | 16 (16) | 6 (6) | 2 / 6 / 16 |
 | overview_batching.json[4] | 2 (0) | 2 | 2 | 6 | 6 | 16 (16) | 6 (6) | 2 / 6 / 16 |
 | overview_batching.json[5] | 2 (0) | 2 | 2 | 6 | 6 | 16 (16) | 6 (6) | 2 / 6 / 16 |
-| ws_354.jsonl (final state) | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 33 (16) | 1 / 33 / 69 |
-| ws_1310.jsonl (final state) | 1 (1) | 1 | 1 | 41 | 22 | 135 (116) | 33 (16) | 1 / 33 / 69 |
+| ws_354.jsonl (final state) | 1 (1) | 1 | 1 | 41 | 22 | 135 (117) | 38 (19) | 1 / 38 / 90 |
+| ws_1310.jsonl (final state) | 1 (1) | 1 | 1 | 41 | 22 | 135 (116) | 38 (19) | 1 / 38 / 89 |
 
 ### detail_1xn-014.json.gz
 
 - Športy (natívny → scanner): `ufo:sprt:00` → soccer
-- Kľúče trhov v arbitráži: `totals` 6, `away_totals` 5, `home_totals` 5, `1h_totals` 3, `ah` 3, `1h_h2h` 1, `btts` 1, `dc` 1, `dnb` 1, `h2h` 1
+- Kľúče trhov v arbitráži: `totals` 11, `ah` 7, `1h_totals` 5, `2h_totals` 5, `away_totals` 5, `home_totals` 5, `1h_ah` 3, `1h_eh` 3, `2h_ah` 3, `2h_eh` 3, `away_1h_totals` 3, `away_2h_totals` 3, `eh` 3, `home_1h_totals` 3, `home_2h_totals` 3, `x:h2h&totals` 3, `1h_btts` 1, `1h_dc` 1, `1h_dnb` 1, `1h_h2h` 1, `1h_range` 1, `2h_btts` 1, `2h_dc` 1, `2h_dnb` 1, `2h_h2h` 1, `2h_range` 1, `away_range` 1, `btts` 1, `dc` 1, `dnb` 1, `h2h` 1, `home_range` 1, `margin` 1, `range` 1, `x:1h_btts&2h_btts` 1, `x:1h_h2h&1h_btts` 1, `x:1h_h2h&h2h` 1, `x:1h_h2h&h2h&1h_totals` 1, `x:2h_h2h&2h_totals` 1, `x:h2h&btts` 1, `x:totals_2.5&btts` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 1668, `engine_unsupported` 11
-- So sémantikou, ale scanner ich neporovnáva: `čiara 2.0 nie je polová v povolenom rozsahu (push/refund)` 3, `čiara 1.0 nie je polová v povolenom rozsahu (push/refund)` 2, `čiara -1.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 0.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 3.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 4.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 5.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 6.0 nie je polová v povolenom rozsahu (push/refund)` 1
-- Trhy bez sémantiky: 183 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:00-ev` 44× (Raskin, Nicolas - Hráč alebo jeho náhradník dá gól (90 min) – typ trhu nie je overený), `ufo:mtyp:00-he` 44× (Seys, Joaquin alebo jeho náhradník Supersub zaznamená asistenciu – typ trhu nie je overený), `ufo:mtyp:00-hf` 44× (Raskin, Nicolas strelí gól (prvý) – typ trhu nie je overený), `ufo:mtyp:00-hh` 44× (Aydin, Oguz strelí gól (prvý alebo posledný) – typ trhu nie je overený), `ufo:mtyp:00-hm` 44× (Vanaken, Hans strelí gól alebo asistuje – typ trhu nie je overený), `ufo:mtyp:00-la` 44× (Cuypers, Hugo zaznamená asistenciu – typ trhu nie je overený), `ufo:mtyp:00-ld` 44× (Seys, Joaquin - počet striel na bránku – typ trhu nie je overený), `ufo:mtyp:00-lf` 44× (Lukebakio, Dodi - počet striel – typ trhu nie je overený), `ufo:mtyp:00-lg` 44× (Kokcu, Orkun celkový počet faulov – typ trhu nie je overený), `ufo:mtyp:00-lj` 44× (Eskihellac, Mustafa (alebo jeho náhradník) počet faulov – typ trhu nie je overený), `ufo:mtyp:00-lk` 44× (Topcu, Emir Han dostane žltú kartu (Nepočíta sa - druhá ŽK pre hráča, po zápase a pre hráča na lavičke) – typ trhu nie je overený), `ufo:mtyp:00-ln` 44× (Sabbe, Kyriani počet gólov v zápase – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 1610
+- Trhy bez sémantiky: 149 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:00-ev` 44× (Raskin, Nicolas - Hráč alebo jeho náhradník dá gól (90 min) – typ trhu nie je overený), `ufo:mtyp:00-he` 44× (Seys, Joaquin alebo jeho náhradník Supersub zaznamená asistenciu – typ trhu nie je overený), `ufo:mtyp:00-hf` 44× (Raskin, Nicolas strelí gól (prvý) – typ trhu nie je overený), `ufo:mtyp:00-hh` 44× (Aydin, Oguz strelí gól (prvý alebo posledný) – typ trhu nie je overený), `ufo:mtyp:00-hm` 44× (Vanaken, Hans strelí gól alebo asistuje – typ trhu nie je overený), `ufo:mtyp:00-la` 44× (Cuypers, Hugo zaznamená asistenciu – typ trhu nie je overený), `ufo:mtyp:00-ld` 44× (Seys, Joaquin - počet striel na bránku – typ trhu nie je overený), `ufo:mtyp:00-lf` 44× (Lukebakio, Dodi - počet striel – typ trhu nie je overený), `ufo:mtyp:00-lg` 44× (Kokcu, Orkun celkový počet faulov – typ trhu nie je overený), `ufo:mtyp:00-lj` 44× (Eskihellac, Mustafa (alebo jeho náhradník) počet faulov – typ trhu nie je overený), `ufo:mtyp:00-lk` 44× (Topcu, Emir Han dostane žltú kartu (Nepočíta sa - druhá ŽK pre hráča, po zápase a pre hráča na lavičke) – typ trhu nie je overený), `ufo:mtyp:00-ln` 44× (Sabbe, Kyriani počet gólov v zápase – typ trhu nie je overený)
 
 ### detail_1xn-022.json
 
 - Športy (natívny → scanner): `ufo:sprt:0w` → icehockey
-- Kľúče trhov v arbitráži: `rt_totals` 8, `totals` 6, `dc` 1, `h2h` 1, `h2h_regtime` 1
+- Kľúče trhov v arbitráži: `rt_totals` 11, `rt_ah` 7, `totals` 6, `ah` 5, `away_rt_totals` 5, `away_totals` 5, `home_rt_totals` 5, `home_totals` 5, `away_p1_totals` 4, `home_p1_totals` 3, `p1_totals` 3, `dc` 1, `dnb` 1, `h2h` 1, `h2h_regtime` 1, `p1_btts` 1, `p1_dc` 1, `p1_dnb` 1, `p1_h2h` 1, `p2_btts` 1, `p2_dc` 1, `p2_dnb` 1, `p2_h2h` 1, `p2_totals` 1, `p3_btts` 1, `p3_dc` 1, `p3_dnb` 1, `p3_h2h` 1, `p3_totals` 1, `rt_margin` 1, `x:h2h_regtime&rt_totals` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 146, `engine_unsupported` 3
-- So sémantikou, ale scanner ich neporovnáva: `čiara 10.5 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 6.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 7.0 nie je polová v povolenom rozsahu (push/refund)` 1
-- Trhy bez sémantiky: 50 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-hk` 16× (Berkly Catton dá 2+ gólov – typ trhu nie je overený), `ufo:mtyp:zz-03` 12× (Carolina vyhrá, viac ako 6.5 gólov , Jackson Blake dá gól – typ trhu nie je overený), `ufo:mtyp:zz-04` 12× (Seattle vyhrá , Bobby McMann dá gól – typ trhu nie je overený), `ufo:mtyp:0w-hj` 10× (Bobby McMann zaznamená 2+ striel na bránku v zápase – typ trhu nie je overený), `ufo:mtyp:0w-04` 7× (Handicap v zápase 0.5 – handicap v zápase – bez prevádzkovej histórie, vyhodnotenie neoverené), `ufo:mtyp:0w-06` 5× (Seattle Kraken: počet gólov v zápase 3.5 – typ trhu nie je overený), `ufo:mtyp:0w-08` 5× (Carolina Hurricanes počet gólov v zápase 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0e` 5× (Handicap do rozhodnutia 3.5 – handicap do rozhodnutia – bez prevádzkovej histórie, vyhodnotenie neoverené), `ufo:mtyp:0w-0g` 5× (Seattle Kraken: počet gólov do rozhodnutia 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0h` 5× (Carolina Hurricanes: počet gólov do rozhodnutia 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-0l` 5× (Počet gólov v 1. tretine 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-0n` 4× (Carolina Hurricanes: počet gólov 1. tretine 1.5 – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 87
+- Trhy bez sémantiky: 34 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-hk` 16× (Berkly Catton dá 2+ gólov – typ trhu nie je overený), `ufo:mtyp:zz-03` 12× (Carolina vyhrá, viac ako 6.5 gólov , Jackson Blake dá gól – typ trhu nie je overený), `ufo:mtyp:zz-04` 12× (Seattle vyhrá , Bobby McMann dá gól – typ trhu nie je overený), `ufo:mtyp:0w-hj` 10× (Bobby McMann zaznamená 2+ striel na bránku v zápase – typ trhu nie je overený), `ufo:mtyp:0w-0k` 3× (Ktorý tým dá 1. gól v 2. tretine – typ trhu nie je overený), `ufo:mtyp:0w-4r` 3× (Počet dvojminútových vylúčení v zápase 6.5 – typ trhu nie je overený), `ufo:mtyp:0w-4u` 3× (Počet striel na bránu v zápase 55.5 – typ trhu nie je overený), `ufo:mtyp:0w-4o` 2× (Počet gólov v presilovej hre v zápase 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-07` 1× (Presný výsledok zápasu – typ trhu nie je overený), `ufo:mtyp:0w-0a` 1× (Súčet gólov v zápase – typ trhu nie je overený), `ufo:mtyp:0w-0b` 1× (Každý z tímov dá gól – typ trhu nie je overený), `ufo:mtyp:0w-0u` 1× (Ktorý tím dá 1. gól v zápase – typ trhu nie je overený)
 
 ### detail_1xn-027.json
 
 - Športy (natívny → scanner): `ufo:sprt:00` → soccer
-- Kľúče trhov v arbitráži: `totals` 6, `away_totals` 5, `home_totals` 5, `1h_totals` 3, `ah` 3, `1h_h2h` 1, `btts` 1, `dc` 1, `dnb` 1, `h2h` 1
+- Kľúče trhov v arbitráži: `totals` 11, `ah` 7, `1h_totals` 5, `2h_totals` 5, `away_totals` 5, `home_totals` 5, `x:h2h&totals` 4, `1h_ah` 3, `1h_eh` 3, `away_1h_totals` 3, `away_2h_totals` 3, `eh` 3, `home_1h_totals` 3, `home_2h_totals` 3, `1h_btts` 1, `1h_dc` 1, `1h_dnb` 1, `1h_h2h` 1, `1h_range` 1, `2h_btts` 1, `2h_dc` 1, `2h_dnb` 1, `2h_h2h` 1, `2h_range` 1, `away_range` 1, `btts` 1, `dc` 1, `dnb` 1, `h2h` 1, `home_range` 1, `margin` 1, `range` 1, `x:1h_btts&2h_btts` 1, `x:1h_h2h&1h_btts` 1, `x:1h_h2h&h2h` 1, `x:h2h&btts` 1, `x:totals_2.5&btts` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 176, `engine_unsupported` 11
-- So sémantikou, ale scanner ich neporovnáva: `čiara 1.0 nie je polová v povolenom rozsahu (push/refund)` 3, `čiara 2.0 nie je polová v povolenom rozsahu (push/refund)` 2, `čiara -1.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara -2.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 0.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 3.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 4.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 5.0 nie je polová v povolenom rozsahu (push/refund)` 1
-- Trhy bez sémantiky: 85 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:00-6z` 31× (Oba tímy dajú gól , Daniel Hakans dá gól – typ trhu nie je overený), `ufo:mtyp:00-76` 16× (Daniel Hakans bude vylúčený – typ trhu nie je overený), `ufo:mtyp:00-70` 12× (Fínsko vyhrá , Fredrik Jensen dá gól – typ trhu nie je overený), `ufo:mtyp:00-0i` 5× (Počet rohových kopov v zápase 6.5 – typ trhu nie je overený), `ufo:mtyp:00-3b` 5× (Počet gólov v 2. polčase 1.5 – typ trhu nie je overený), `ufo:mtyp:00-1l` 4× (Výsledok zápasu a počet gólov v zápase 3.5 – typ trhu nie je overený), `ufo:mtyp:00-23` 4× (Dvojtip/počet gólov 4.5 – typ trhu nie je overený), `ufo:mtyp:00-0t` 3× (1.polčas: počet rohových kopov 4.5 – typ trhu nie je overený), `ufo:mtyp:00-2h` 3× (1.polčas: handicap – typ trhu nie je overený), `ufo:mtyp:00-2j` 3× (1.poločas: Albánsko počet gólov 1.5 – typ trhu nie je overený), `ufo:mtyp:00-2k` 3× (1.polčas: Fínsko počet gólov 0.5 – typ trhu nie je overený), `ufo:mtyp:00-3c` 3× (2.polčas: Albánsko počet gólov 1.5 – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 128
+- Trhy bez sémantiky: 58 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:00-6z` 31× (Oba tímy dajú gól , Daniel Hakans dá gól – typ trhu nie je overený), `ufo:mtyp:00-76` 16× (Daniel Hakans bude vylúčený – typ trhu nie je overený), `ufo:mtyp:00-70` 12× (Fínsko vyhrá , Fredrik Jensen dá gól – typ trhu nie je overený), `ufo:mtyp:00-0i` 5× (Počet rohových kopov v zápase 6.5 – typ trhu nie je overený), `ufo:mtyp:00-23` 4× (Dvojtip/počet gólov 4.5 – typ trhu nie je overený), `ufo:mtyp:00-0t` 3× (1.polčas: počet rohových kopov 4.5 – typ trhu nie je overený), `ufo:mtyp:00-gr` 3× (Počet žltých kariet v zápase (Nepočíta sa - druhá ŽK pre hráča, po zápase, pre hráča na lavičke a realizačný tím) 4.5 – typ trhu nie je overený), `ufo:mtyp:00-gt` 2× (Fínsko Počet žltých kariet v zápase 1.5 – typ trhu nie je overený), `ufo:mtyp:00-gu` 2× (1.polčas: počet žltých kariet v zápase (Žlté karty pre trenérov a členov realizačného tímu sa nezapočítavajú.) 0.5 – typ trhu nie je overený), `ufo:mtyp:00-p1` 2× (Vyhrá zápas alebo povedie o 2 gól(y) – typ trhu nie je overený), `ufo:mtyp:00-04` 1× (Dvojitá šanca – typ trhu nie je overený), `ufo:mtyp:00-06` 1× (Červená karta (Nepočíta sa - ČK po zápase, pre hráčov na lavičke a realizačný tím) – typ trhu nie je overený)
 
 ### detail_live_1xn-28z.json
 
 - Športy (natívny → scanner): `ufo:sprt:00` → soccer
-- Kľúče trhov v arbitráži: `ah` 3, `home_totals` 3, `totals` 3, `away_totals` 2, `btts` 1, `dc` 1, `dnb` 1, `h2h` 1
+- Kľúče trhov v arbitráži: `totals` 6, `ah` 5, `home_totals` 5, `away_totals` 3, `btts` 1, `dc` 1, `dnb` 1, `h2h` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `engine_unsupported` 8, `unclassified` 3
-- So sémantikou, ale scanner ich neporovnáva: `čiara 2.0 nie je polová v povolenom rozsahu (push/refund)` 3, `čiara 1.0 nie je polová v povolenom rozsahu (push/refund)` 2, `čiara 0.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 3.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 4.0 nie je polová v povolenom rozsahu (push/refund)` 1
+- Vyradené trhy: `unclassified` 3
 - Trhy bez sémantiky: 3 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:00-19` 1× (zápas: súčet gólov – typ trhu nie je overený), `ufo:mtyp:00-2s` 1× (2. gól – typ trhu nie je overený), `ufo:mtyp:00-jo` 1× (Rozmedzie gólov – typ trhu nie je overený)
 
 ### detail_1xn-0bo.json[1371]
 
 - Športy (natívny → scanner): `ufo:sprt:0w` → icehockey
-- Kľúče trhov v arbitráži: `rt_totals` 3, `totals` 3, `dc` 1, `h2h` 1, `h2h_regtime` 1
+- Kľúče trhov v arbitráži: `rt_ah` 5, `rt_totals` 5, `p2_totals` 3, `totals` 3, `x:h2h_regtime&rt_totals` 3, `away_p2_totals` 2, `away_rt_totals` 2, `away_totals` 2, `home_p2_totals` 2, `home_rt_totals` 2, `home_totals` 2, `dc` 1, `dnb` 1, `h2h` 1, `h2h_regtime` 1, `p2_btts` 1, `p2_dc` 1, `p2_h2h` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 30, `engine_unsupported` 2
-- So sémantikou, ale scanner ich neporovnáva: `čiara 6.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 7.0 nie je polová v povolenom rozsahu (push/refund)` 1
-- Trhy bez sémantiky: 17 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-04` 4× (Handicap v zápase -2 – handicap v zápase – bez prevádzkovej histórie, vyhodnotenie neoverené), `ufo:mtyp:0w-0c` 3× (Výsledok zápasu a počet gólov v zápase 5.5 – typ trhu nie je overený), `ufo:mtyp:0w-0l` 3× (Počet gólov v 2. tretine 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-06` 2× (Anyang Halla: počet gólov v zápase 3.5 – typ trhu nie je overený), `ufo:mtyp:0w-08` 2× (Yokohama Grits počet gólov v zápase 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0g` 2× (Anyang Halla: počet gólov do rozhodnutia 4.5 – typ trhu nie je overený), `ufo:mtyp:0w-0h` 2× (Yokohama Grits: počet gólov do rozhodnutia 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0m` 2× (Anyang Halla: počet gólov 2. tretine 0.5 – typ trhu nie je overený), `ufo:mtyp:0w-0n` 2× (Yokohama Grits: počet gólov 2. tretine 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-02` 1× (Výsledok zápasu bez remízy – stávka bez remízy – neoverené, či platí len riadny čas), `ufo:mtyp:0w-0j` 1× (Výsledok 2. tretiny – typ trhu nie je overený), `ufo:mtyp:0w-0k` 1× (Ktorý tým dá 2. gól v 2. tretine – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 3
+- Trhy bez sémantiky: 3 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-0k` 1× (Ktorý tým dá 2. gól v 2. tretine – typ trhu nie je overený), `ufo:mtyp:0w-0u` 1× (Ktorý tím dá 4. gól v zápase – typ trhu nie je overený), `ufo:mtyp:0w-3m` 1× (Presný výsledok zápasu – typ trhu nie je overený)
 
 ### detail_1xn-0bo.json[896]
 
 - Športy (natívny → scanner): `ufo:sprt:0w` → icehockey
-- Kľúče trhov v arbitráži: `rt_totals` 3, `totals` 3, `dc` 1, `h2h` 1, `h2h_regtime` 1
+- Kľúče trhov v arbitráži: `rt_ah` 5, `rt_totals` 5, `p2_totals` 3, `totals` 3, `x:h2h_regtime&rt_totals` 3, `away_p2_totals` 2, `away_rt_totals` 2, `away_totals` 2, `home_p2_totals` 2, `home_rt_totals` 2, `home_totals` 2, `dc` 1, `dnb` 1, `h2h` 1, `h2h_regtime` 1, `p2_btts` 1, `p2_dc` 1, `p2_h2h` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 30, `engine_unsupported` 2
-- So sémantikou, ale scanner ich neporovnáva: `čiara 6.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 7.0 nie je polová v povolenom rozsahu (push/refund)` 1
-- Trhy bez sémantiky: 17 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-04` 4× (Handicap v zápase -2 – handicap v zápase – bez prevádzkovej histórie, vyhodnotenie neoverené), `ufo:mtyp:0w-0c` 3× (Výsledok zápasu a počet gólov v zápase 5.5 – typ trhu nie je overený), `ufo:mtyp:0w-0l` 3× (Počet gólov v 2. tretine 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-06` 2× (Anyang Halla: počet gólov v zápase 3.5 – typ trhu nie je overený), `ufo:mtyp:0w-08` 2× (Yokohama Grits počet gólov v zápase 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0g` 2× (Anyang Halla: počet gólov do rozhodnutia 4.5 – typ trhu nie je overený), `ufo:mtyp:0w-0h` 2× (Yokohama Grits: počet gólov do rozhodnutia 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0m` 2× (Anyang Halla: počet gólov 2. tretine 0.5 – typ trhu nie je overený), `ufo:mtyp:0w-0n` 2× (Yokohama Grits: počet gólov 2. tretine 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-02` 1× (Výsledok zápasu bez remízy – stávka bez remízy – neoverené, či platí len riadny čas), `ufo:mtyp:0w-0j` 1× (Výsledok 2. tretiny – typ trhu nie je overený), `ufo:mtyp:0w-0k` 1× (Ktorý tým dá 2. gól v 2. tretine – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 3
+- Trhy bez sémantiky: 3 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-0k` 1× (Ktorý tým dá 2. gól v 2. tretine – typ trhu nie je overený), `ufo:mtyp:0w-0u` 1× (Ktorý tím dá 4. gól v zápase – typ trhu nie je overený), `ufo:mtyp:0w-3m` 1× (Presný výsledok zápasu – typ trhu nie je overený)
 
 ### overview_prematch.json
 
 - Športy (natívny → scanner): `ufo:sprt:0w` → icehockey
-- Kľúče trhov v arbitráži: `dc` 59, `h2h_regtime` 59, `h2h` 56, `rt_totals` 2
+- Kľúče trhov v arbitráži: `dc` 59, `h2h_regtime` 59, `h2h` 56, `rt_totals` 3
 - Vyradené zápasy: –
-- Vyradené trhy: `engine_unsupported` 1
-- So sémantikou, ale scanner ich neporovnáva: `čiara 10.5 nie je polová v povolenom rozsahu (push/refund)` 1
+- Vyradené trhy: –
 - Zápasy len s čiastočným zoznamom trhov: 59
 
 ### overview_live.json
@@ -142,20 +134,19 @@ Výstup `./venv/bin/python -m surebet.ingestion evidence fortuna` (bez ručných
 ### ws_354.jsonl (final state)
 
 - Športy (natívny → scanner): `ufo:sprt:0w` → icehockey
-- Kľúče trhov v arbitráži: `rt_totals` 3, `totals` 3, `dc` 1, `h2h` 1, `h2h_regtime` 1
+- Kľúče trhov v arbitráži: `rt_ah` 5, `rt_totals` 5, `p2_totals` 3, `totals` 3, `x:h2h_regtime&rt_totals` 3, `away_p2_totals` 2, `away_rt_totals` 2, `away_totals` 2, `home_p2_totals` 2, `home_rt_totals` 2, `home_totals` 2, `dc` 1, `dnb` 1, `h2h` 1, `h2h_regtime` 1, `p2_btts` 1, `p2_dc` 1, `p2_h2h` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 30, `engine_unsupported` 2
-- So sémantikou, ale scanner ich neporovnáva: `čiara 6.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 7.0 nie je polová v povolenom rozsahu (push/refund)` 1
-- Trhy bez sémantiky: 17 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-04` 4× (Handicap v zápase -1 – handicap v zápase – bez prevádzkovej histórie, vyhodnotenie neoverené), `ufo:mtyp:0w-0c` 3× (Výsledok zápasu a počet gólov v zápase 7.5 – typ trhu nie je overený), `ufo:mtyp:0w-0l` 3× (Počet gólov v 2. tretine 2 – typ trhu nie je overený), `ufo:mtyp:0w-06` 2× (Anyang Halla: počet gólov v zápase 4.5 – typ trhu nie je overený), `ufo:mtyp:0w-08` 2× (Yokohama Grits počet gólov v zápase 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-0g` 2× (Anyang Halla: počet gólov do rozhodnutia 4.5 – typ trhu nie je overený), `ufo:mtyp:0w-0h` 2× (Yokohama Grits: počet gólov do rozhodnutia 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0m` 2× (Anyang Halla: počet gólov 2. tretine 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0n` 2× (Yokohama Grits: počet gólov 2. tretine 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-02` 1× (Výsledok zápasu bez remízy – stávka bez remízy – neoverené, či platí len riadny čas), `ufo:mtyp:0w-0j` 1× (Výsledok 2. tretiny – typ trhu nie je overený), `ufo:mtyp:0w-0k` 1× (Ktorý tým dá 2. gól v 2. tretine – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 3
+- Trhy bez sémantiky: 3 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-0k` 1× (Ktorý tým dá 2. gól v 2. tretine – typ trhu nie je overený), `ufo:mtyp:0w-0u` 1× (Ktorý tím dá 4. gól v zápase – typ trhu nie je overený), `ufo:mtyp:0w-3m` 1× (Presný výsledok zápasu – typ trhu nie je overený)
 
 ### ws_1310.jsonl (final state)
 
 - Športy (natívny → scanner): `ufo:sprt:0w` → icehockey
-- Kľúče trhov v arbitráži: `rt_totals` 3, `totals` 3, `dc` 1, `h2h` 1, `h2h_regtime` 1
+- Kľúče trhov v arbitráži: `rt_ah` 5, `rt_totals` 5, `p2_totals` 3, `totals` 3, `x:h2h_regtime&rt_totals` 3, `away_p2_totals` 2, `away_rt_totals` 2, `away_totals` 2, `home_p2_totals` 2, `home_rt_totals` 2, `home_totals` 2, `dc` 1, `dnb` 1, `h2h` 1, `h2h_regtime` 1, `p2_btts` 1, `p2_dc` 1, `p2_h2h` 1
 - Vyradené zápasy: –
-- Vyradené trhy: `unclassified` 30, `engine_unsupported` 2
-- So sémantikou, ale scanner ich neporovnáva: `čiara 6.0 nie je polová v povolenom rozsahu (push/refund)` 1, `čiara 7.0 nie je polová v povolenom rozsahu (push/refund)` 1
-- Trhy bez sémantiky: 17 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-04` 4× (Handicap v zápase -1 – handicap v zápase – bez prevádzkovej histórie, vyhodnotenie neoverené), `ufo:mtyp:0w-0c` 3× (Výsledok zápasu a počet gólov v zápase 7.5 – typ trhu nie je overený), `ufo:mtyp:0w-0l` 3× (Počet gólov v 2. tretine 2 – typ trhu nie je overený), `ufo:mtyp:0w-06` 2× (Anyang Halla: počet gólov v zápase 4.5 – typ trhu nie je overený), `ufo:mtyp:0w-08` 2× (Yokohama Grits počet gólov v zápase 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-0g` 2× (Anyang Halla: počet gólov do rozhodnutia 4.5 – typ trhu nie je overený), `ufo:mtyp:0w-0h` 2× (Yokohama Grits: počet gólov do rozhodnutia 2.5 – typ trhu nie je overený), `ufo:mtyp:0w-0m` 2× (Anyang Halla: počet gólov 2. tretine 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-0n` 2× (Yokohama Grits: počet gólov 2. tretine 1.5 – typ trhu nie je overený), `ufo:mtyp:0w-02` 1× (Výsledok zápasu bez remízy – stávka bez remízy – neoverené, či platí len riadny čas), `ufo:mtyp:0w-0j` 1× (Výsledok 2. tretiny – typ trhu nie je overený), `ufo:mtyp:0w-0k` 1× (Ktorý tým dá 2. gól v 2. tretine – typ trhu nie je overený)
+- Vyradené trhy: `unclassified` 3
+- Trhy bez sémantiky: 3 typov; najčastejšie (typ, počet, príklad – dôvod): `ufo:mtyp:0w-0k` 1× (Ktorý tým dá 2. gól v 2. tretine – typ trhu nie je overený), `ufo:mtyp:0w-0u` 1× (Ktorý tím dá 4. gól v zápase – typ trhu nie je overený), `ufo:mtyp:0w-3m` 1× (Presný výsledok zápasu – typ trhu nie je overený)
+
 
 ## Dôkazy úplnosti
 
@@ -224,12 +215,12 @@ Klasifikované trhy (s `Semantics`) a celkové trhy podľa evidence:
 
 | Záznam | Trhy | Typy trhov | Trhy so sémantikou (typy) |
 |---|---:|---:|---:|
-| detail_1xn-014.json.gz | 1706 | 193 | 73 (23) |
-| detail_1xn-022.json | 166 | 55 | 70 (16) |
-| detail_1xn-027.json | 214 | 95 | 67 (21) |
+| detail_1xn-014.json.gz | 1706 | 193 | 96 (44) |
+| detail_1xn-022.json | 166 | 55 | 79 (21) |
+| detail_1xn-027.json | 214 | 95 | 86 (37) |
 | detail_live_1xn-28z.json | 26 | 11 | 23 (8) |
-| detail_1xn-0bo.json[1371] | 41 | 22 | 33 (16) |
-| detail_1xn-0bo.json[896] | 41 | 22 | 33 (16) |
+| detail_1xn-0bo.json[1371] | 41 | 22 | 38 (19) |
+| detail_1xn-0bo.json[896] | 41 | 22 | 38 (19) |
 | overview_prematch.json | 177 | 4 | 177 (4) |
 | overview_live.json | 9 | 6 | 6 (3) |
 | overview_batching.json[1] | 3 | 3 | 3 (3) |
@@ -237,17 +228,18 @@ Klasifikované trhy (s `Semantics`) a celkové trhy podľa evidence:
 | overview_batching.json[3] | 6 | 6 | 6 (6) |
 | overview_batching.json[4] | 6 | 6 | 6 (6) |
 | overview_batching.json[5] | 6 | 6 | 6 (6) |
-| ws_354.jsonl (final state) | 41 | 22 | 33 (16) |
-| ws_1310.jsonl (final state) | 41 | 22 | 33 (16) |
+| ws_354.jsonl (final state) | 41 | 22 | 38 (19) |
+| ws_1310.jsonl (final state) | 41 | 22 | 38 (19) |
 
 Klasifikované pravidlá (`mapping.TYPE_RULES`, `mapping.NAME_RULES`, `mapping.TYPE_NAME_RULES`) a ich kľúče sú v `INTEGRATION.md` (sekcia „Mapovanie na kontrakt“). Dôkazná úroveň sa líši:
 
 - **Overené na záznamoch aj referenčnou vetvou:** hokej `0w-00`, `0w-0d`, `0w-01`, `0w-0f` (HAR live#896/live#1371/59 PRE-MATCH prehľadov); názvové pravidlá pre futbal `ufo:sprt:00`, tenis `0x`, stolný tenis `0j` a basketbal `0i` (overené 3. 11. 2026 na webe, nie v HAR).
 - **Doložené záznamami 23. 11. 2026** (detail_1xn-014/027/022/0bo; názov typu + `syntheticGroupKey` alebo tvar výsledkov overený proti starým cestám): futbal `00-2w` (2. polčas 1X2), `00-3b` (góly v 2. polčase), `00-2h`/`00-37` (polčasové handicapy), `00-61` (európsky handicap – orientácia: „0:1“ má cenu „2“ rovnakú ako dvojtip X2 v riadnom čase; 1xn-014 obe 1,32, 1xn-027 obe 1,72), `00-2j`/`00-2k`/`00-3c`/`00-3d` (tímové góly polčasov), `00-2n`/`00-3g` (polčasové BTTS); hokej `0w-0j` (tretinové 1X2), `0w-0o` (tretinové BTTS), `0w-0l` (góly v tretine), `0w-0m`/`0w-0n` (tímové góly v tretine), `0w-0r` (handicap v tretine), `0w-06`/`0w-08` (tímové góly zápasu, riadny čas) a `0w-0g`/`0w-0h` (tímové góly do rozhodnutia = vrátane predĺženia/nájazdov; ceny na rovnakých čiarach sa líšia od riadneho času), `0w-04` (handicap v zápase = riadny čas, group bez prípony incl.) a `0w-0e` (handicap do rozhodnutia = vrátane predĺženia; ceny na rovnakých čiarach rovnaké ako 0w-04, rozsah rozhoduje skupina).
 - **Prenesené z produkcie, vyhodnotenie neoverené** (`evidence = "legacy: surebet/providers/fortuna.py:<riadok>, vyhodnotenie neoverené"`): hokej `0w-05` (góly v riadnom čase → `rt_totals`), futbal `00-2d`, `00-03`, `00-01`, `00-0u`, `00-2i`, `00-10`, `00-13`, `00-1c`, `00-0b` a volejbalové pravidlá podľa názvu typu (`TYPE_NAME_RULES`, žiadny volejbalový záznam). Na záznamoch dávajú tie isté ceny ako produkčný provider (test `test_equivalence_recorded_details` s dvoma orákulami), no pravidlá vyhodnotenia stávkovky (90 min, predĺženie, push) neboli doložené zo stránky Fortuny. Tvar je kontrolovaný prísne: tímové góly len pri zhode názvu typu s tímom zápasu, handicap len pri presnom mene tímu, zrkadlovej čiare a zhode čiary v názve trhu (`test_mapping_production_rules_fail_closed`).
-- **Zámerne bez významu:** hokej `0w-02` stávka bez remízy – neoverené, či platí len riadny čas (engine hokejové DNB neporovnáva, preto otvoriť otázku dôkazu).
+- **Doložené záznamami a herným plánom 24. 11. 2026** (kombinované trhy): futbal `00-1l` (výsledok×počet gólov), `00-20` (2. polčas výsledok×góly), `00-1j` (zápas×BTTS), `00-2q` (1. polčas×BTTS), `00-1k` (BTTS×góly), `00-26` (BTTS 1. polčasu×BTTS 2. polčasu), `00-1n` (1. polčas×zápas), `00-2v` (1. polčas×zápas×góly 1. polčasu 0,5); hokej `0w-0c` (výsledok×počet gólov). Časti v riadnom čase (§ 15.2/§ 14.11); dôkaz tvaru výsledkov + cenová konzistencia marginalizovaných kurzov proti samostatným trhom toho istého zápasu (0,0033–0,0244; detaily v `mapping.py` pri `_COMBO_W` a evidence jednotlivých pravidiel). DC kombinácie (`00-23`, `00-22`, `00-21`, `00-1y`, `00-1w`), multiskóre `00-28`, correct scores a trhy „prvý gól“ zostávajú neklasifikované (význam nie je doložený).
+- **Doložené záznamami a herným plánom 24. 11. 2026** (intervaly, dvojtip/bez remízy úsekov): futbal `00-24`/`00-29`/`00-2a` (multigóly), `00-25`/`00-27`/`00-16`/`00-17` (tímové multigóly a presné góly, názov typu = tím zápasu), `00-3e` (presne gólov v 2. polčase), `00-09` (víťazný náskok), `00-2f`/`00-2y`/`00-2g`/`00-2z` (polčasový dvojtip/bez remízy); hokej `0w-02` (bez remízy, riadny čas), `0w-03` (víťazný náskok, riadny čas), `0w-0t`/`0w-0q` (tretinový dvojtip/bez remízy). Rozsah: herný plán Fortuna § 15.2 a § 14.11 (oficiálny výsledok = základný hrací čas).
 
-Neklasifikované trhy: v golden futbale 172 typov (najčastejšie hráčske trhy `ufo:mtyp:00-ev`, `00-he`, `00-hf` ... po 44×), v hokeji 41 typov. Známe prípady s dôvodom v `KNOWN_UNMAPPED` (len `0w-02`); zvyšok nesie `note="typ trhu nie je overený"`. Také trhy sa zbierajú a počítajú, ale neporovnávajú. Na ich overenie treba nový HAR z reálnej stránky (detail futbal, tenis, basketbal, st. tenis, volejbal, hádzaná; PRE-MATCH aj LIVE) a nové pravidlá + testy (probe R4, `surebet/fortuna/README.md`) – **NEOVERENÉ**.
+Neklasifikované trhy: v golden futbale 149 typov (najčastejšie hráčske trhy `ufo:mtyp:00-ev`, `00-he`, `00-hf` ... po 44×), v hokeji 34 typov. `KNOWN_UNMAPPED` je prázdny; zvyšok nesie `note="typ trhu nie je overený"`. Také trhy sa zbierajú a počítajú, ale neporovnávajú. DC kombinácie, correct scores, multiskóre `00-28` a trhy „prvý gól“ sú v nich zámerne aj po pridaní kombinovaných pravidiel. Na ich overenie treba nový HAR z reálnej stránky (detail futbal, tenis, basketbal, st. tenis, volejbal, hádzaná; PRE-MATCH aj LIVE) a nové pravidlá + testy (probe R4, `surebet/fortuna/README.md`) – **NEOVERENÉ**.
 
 ### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
 

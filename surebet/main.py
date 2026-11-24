@@ -119,6 +119,8 @@ def _sb_dict(sb, first_seen: float | None = None) -> dict:
         "reasons": [reason_sk(r) for r in (getattr(sb, "reasons", None) or [])],
         "settlement": getattr(sb, "settlement", "unverified"),
         "risks": [reason_sk(r) for r in (getattr(sb, "risks", None) or [])],
+        "basis": getattr(sb, "basis", "unknown"),
+        "assumptions": [reason_sk(a) for a in (getattr(sb, "assumptions", None) or [])],
         "canonical_id": getattr(ev, "canonical_id", None),
         "legs": [{"bookmaker": l.bookmaker, "outcome": l.outcome, "price": l.price,
                   "stake": l.stake, "link": l.link, "updated": l.updated, "slip": l.slip} for l in sb.legs],
@@ -1089,7 +1091,8 @@ def _market_families(events: list) -> dict:
     for ev in events:
         for key, outs in ev.markets.items():
             mk = parse(key)
-            fam = "h2h" if (mk.family == "h2h" and mk.period == "regtime") else prefix(mk) + mk.family.split("_")[0]
+            fam = "h2h" if (mk.family == "h2h" and mk.period == "regtime") else \
+                "combo" if mk.family.startswith("x:") else prefix(mk) + mk.family.split("_")[0]
             for qs in outs.values():
                 for q in qs:
                     d = out.setdefault(q.bookmaker, {}).setdefault(ev.sport, {})
@@ -1265,10 +1268,9 @@ _TS_FAMILIES = ("h2h", "dc", "totals_", "1h_totals_", "ah_", "btts", "dnb", "1h_
 
 def _swap_leg(key: str, out: str) -> tuple[str, str]:
     """Kľúč a výsledok z pohľadu stávkovky, ktorá má domácich a hostí naopak."""
-    o = {"home": "away", "away": "home", "1X": "X2", "X2": "1X"}.get(out, out)
-    from .markets import swapped_key
-    key = swapped_key(key)    # ah_, rt_ah_, sets_ah_ aj home_/away_totals_
-    return key, o
+    from .markets import swapped_key, swapped_outcome
+    # ah_, rt_ah_, sets_ah_ aj home_/away_totals_; víťazný rozdiel „1:2“ -> „-2:-1“
+    return swapped_key(key), swapped_outcome(key, out)
 
 
 def _tipsport_web_check(best):

@@ -13,10 +13,11 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
-from . import consistency, settlement
+from . import consistency, settlement, settlement_rules
 from . import providers
 from .ingestion import registry
-from .markets import is_half, leg_key, parse, side_free
+from .ingestion.semantics import SPORTS
+from .markets import combo_outcomes, is_half, leg_key, parse, role_interval, side_free
 from .models import CONFIRMED, PROVISIONAL, Event, Leg, ProvisionalGroup, Quote, Surebet
 
 # Ktoré výsledky musí trh mať, aby pokrýval všetky možnosti
@@ -44,6 +45,8 @@ def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[st
         return ("home", "away")
     if mk.family == "btts":          # oba tímy dajú gól: áno / nie
         return ("yes", "no")
+    if mk.way and mk.family.startswith("x:"):      # kombinovaný trh: celý súčin výsledkov častí
+        return combo_outcomes(market)
     return None  # neznámy trh -> preskočiť
 
 
@@ -66,6 +69,63 @@ def full_win(market: str, outcome: str) -> tuple[float, float] | None:
     if (mk.family, outcome) == ("ah", "away"):              # hostia − čiara > domáci pre každú časť
         return -math.inf, math.ceil(-max(parts)) - 1
     return None
+
+
+_EH = {"home": lambda h: (1 - h, math.inf), "draw": lambda h: (-h, -h), "away": lambda h: (-math.inf, -h - 1)}
+_RESULT = {"h2h": {"home": (1, math.inf), "draw": (0, 0), "away": (-math.inf, -1)},
+           "dnb": {"home": (1, math.inf), "away": (-math.inf, -1)},
+           "dc": {"1X": (0, math.inf), "X2": (-math.inf, 0)}}
+
+
+def leg_interval(market: str, outcome: str) -> tuple[float, float] | None:
+    """Celé stavy (počet, resp. rozdiel domáci − hostia), v ktorých noha vyhrá CELÁ; None = noha nie je na osi.
+    1X2/DNB/dvojtip a európsky handicap sú intervaly rozdielu, intervalové trhy nesú interval vo výsledku.
+    DNB pri remíze vracia vklad -> remíza (0) nie je výhra; dvojtip „12“ nie je interval."""
+    mk = parse(market)
+    if mk.family in ("totals", "ah"):
+        return full_win(market, outcome)
+    if mk.family in ("range", "margin"):
+        return role_interval(outcome)
+    if mk.family == "eh" and mk.line is not None and mk.line.is_integer() and outcome in _EH:
+        return _EH[outcome](mk.line)
+    return _RESULT.get(mk.family, {}).get(outcome)
+
+
+def covers(intervals, count: bool) -> bool:
+    """Pokrývajú intervaly každý celý stav? Počet od 0, rozdiel od −∞ po +∞."""
+    reach = -1 if count else -math.inf
+    for lo, hi in sorted(intervals):
+        if lo > reach + 1:
+            return False
+        reach = max(reach, hi)
+    return reach == math.inf
+
+
+_COUNT = ("totals", "range")
+_MARGIN = ("ah", "eh", "margin", "dnb", "dc", "h2h")
+_NATURAL_UNIT = {"basketball": "pts"}     # víťaz/dvojtip/DNB nemajú jednotku v kľúči, rozdiel je v bodoch
+MAX_LEGS = 4
+
+
+def axis_dim(sport: str, market: str) -> tuple | None:
+    """Os, na ktorej sa trh kombinuje s inými trhmi toho istého zápasu: (os, úsek, jednotka, tím).
+    Kľúče s rovnakou osou merajú to isté číslo (počet / rozdiel) v rovnakom úseku a rozsahu.
+    Bez osi: futbalový 1X2 a dvojtip (posielame len samostatné 1 / X / 2 – rozhodnutie 6608ac0),
+    dvojcestný víťaz, hokej a hádzaná vrátane predĺženia (nájazdy/sedemmetrovky rátajú stávkovky rôzne)."""
+    mk, sp = parse(market), SPORTS.get(sport)
+    if sp is None or mk.family not in _COUNT + _MARGIN or (mk.family in ("totals", "ah") and mk.line is None):
+        return None
+    if mk.family in ("h2h", "dc") and sport == "soccer":
+        return None
+    period = mk.period
+    if mk.family in ("dc", "dnb") and period == "match" and sp.overtime:
+        period = "regtime"                       # bare dc/dnb = riadny čas (semantics.engine_market)
+    if mk.family == "h2h" and period not in _LEVEL:
+        return None
+    if period == "match" and sp.overtime and sport not in _NATURAL_UNIT:
+        return None
+    unit = mk.unit or (_NATURAL_UNIT.get(sport, "") if mk.family in ("h2h", "dc", "dnb") else "")
+    return ("count" if mk.family in _COUNT else "margin", period, unit, mk.side)
 
 
 def best_quote(quotes: list[Quote]) -> Quote:
@@ -97,7 +157,7 @@ def calc_stakes(prices: list[float], total_stake: float, round_to: float = 0) ->
     # ak ani to nevyjde, ostanú centy.
     import itertools
     for step in ((round_to, round_to / 2, round_to / 10) if round_to else ()):
-        if not all(x >= step for x in exact):
+        if not all(x >= step for x in exact) or len(exact) > 10:     # 2^n kandidátov; nad 10 nôh ostanú centy
             continue
         cands = [[round((math.floor(x / step + 1e-9) + u) * step, 2) for x, u in zip(exact, ups)]
                  for ups in itertools.product((0, 1), repeat=len(exact))]
@@ -194,25 +254,23 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
 
-def _best_mixed(outcomes: dict[str, list[Quote]], needed: tuple[str, ...], top: int = 4,
-                family=book_family) -> dict | None:
-    """Najlepšia kombinácia (najmenší súčet 1/kurz) s aspoň dvoma rôznymi stávkovkami.
-    Z každého výsledku stačí najlepší kurz každej stávkovky a z nich prvé `top` – max. 4^3 = 64 kombinácií."""
-    import itertools
-    cands = []
-    for o in needed:
-        per_family: dict[str, Quote] = {}
-        for q in sorted(outcomes[o], key=lambda q: q.price, reverse=True):
-            per_family.setdefault(family(q.bookmaker), q)
-        cands.append(list(per_family.values())[:top])
-    best, best_inv = None, math.inf
-    for combo in itertools.product(*cands):
-        if len({family(q.bookmaker) for q in combo}) < 2:
-            continue
-        inv = sum(1 / q.price for q in combo)
-        if inv < best_inv:
-            best, best_inv = dict(zip(needed, combo)), inv
-    return best
+def _best_mixed(outcomes: dict[str, list[Quote]], needed: tuple[str, ...], family=book_family) -> dict | None:
+    """Najlepšia kombinácia (najmenší súčet 1/kurz) s aspoň dvoma rôznymi stávkovkami. Volá sa, keď sú
+    najlepšie kurzy všetkých výsledkov u jednej stávkovky F: optimum vymení presne jeden výsledok za jeho
+    najlepší kurz inej stávkovky (každá ďalšia výmena súčet len zvýši) – lineárne aj pri 18 výsledkoch."""
+    ranked = {o: sorted(outcomes[o], key=lambda q: q.price, reverse=True) for o in needed}
+    if not all(ranked.values()):
+        return None
+    best = {o: qs[0] for o, qs in ranked.items()}
+    fams = {family(q.bookmaker) for q in best.values()}
+    if len(fams) > 1:
+        return best
+    swap, cost = None, math.inf
+    for o, qs in ranked.items():
+        alt = next((q for q in qs if family(q.bookmaker) not in fams), None)
+        if alt is not None and 1 / alt.price - 1 / best[o].price < cost:
+            swap, cost = (o, alt), 1 / alt.price - 1 / best[o].price
+    return None if swap is None else {**best, swap[0]: swap[1]}
 
 
 FLIP_RATIO = 1.5          # o koľko musí byť jeden tím jasný favorit, aby sa strana brala ako „istá“
@@ -274,6 +332,97 @@ def _line_pairs(ev: Event, filt, total_stake, min_profit, max_profit, round_to, 
         if best:
             found.append(best)
     return found
+
+
+def _axis_covers(ev: Event, filt, total_stake, min_profit, max_profit, round_to, family) -> list[Surebet]:
+    """Pokrytie osi nohami z rôznych trhov: napr. under 1.5 + presne 2 góly + over 2.5, alebo X2 + víťazný
+    rozdiel o 1 + AH −1.5. Noha = interval stavov, v ktorých vyhrá celá (leg_interval); reťaz intervalov musí
+    pokryť každý celý stav bez medzery, každá noha je nutná a výsledky sú v reťazi jedinečné. Stávky
+    s rovnakou výplatou dajú v každom stave aspoň R -> calc_stakes je dolná hranica zisku. Hľadá sa najlacnejšia
+    reťaz (max. MAX_LEGS nôh, aspoň dve rodiny stávkoviek) na osi; čo počíta hlavná slučka (jeden trh so
+    všetkými výsledkami) alebo _line_pairs (dve čiary jedného trhu), sa tu znova neposiela.
+    Trh `kľúč=výsledok~kľúč=výsledok…` od najvyššieho intervalu; leg_market vráti kľúč nohy."""
+    groups: dict = {}
+    for market, outs in ev.markets.items():
+        dim = axis_dim(ev.sport, market)
+        if dim is None:
+            continue
+        for o, quotes in outs.items():
+            iv = leg_interval(market, o)
+            top = max((q.price for q in quotes if valid_price(q.price)), default=0)
+            if iv and top > 1:
+                groups.setdefault(dim, []).append((market, o, iv, top))
+    found = []
+    for dim, raw in groups.items():
+        count = dim[0] == "count"
+        ceiling = _chain([(lo_hi, top, "*", (m, o, None)) for m, o, lo_hi, top in raw], count, mixed=False)
+        if ceiling is None or _quick_profit([p for _, p, _, _ in ceiling]) < min_profit:
+            continue                         # ani najlepšie kurzy bez filtra nedajú min. zisk (väčšina osí)
+        items = []
+        for m, o, lo_hi, _ in raw:
+            per_family: dict[str, Quote] = {}
+            for q in sorted(filt(m).get(o, ()), key=lambda q: q.price, reverse=True):
+                per_family.setdefault(family(q.bookmaker), q)
+            items += [(lo_hi, q.price, fam, (m, o, q)) for fam, q in per_family.items()]
+        chain = _chain(items, count, mixed=True)
+        if chain is None:
+            continue
+        markets = {m for _, _, _, (m, _, _) in chain}
+        fams = {parse(m).family for m in markets}
+        if len(markets) == 1 and required_outcomes(next(iter(markets)), ev.markets[next(iter(markets))]):
+            continue                         # celý trh počíta hlavná slučka
+        if len(chain) == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
+            continue                         # dve čiary jedného trhu počíta _line_pairs
+        prices = [p for _, p, _, _ in chain]
+        if not (min_profit <= _quick_profit(prices) <= max_profit):
+            continue
+        profit, stakes = calc_stakes(prices, total_stake, round_to)
+        if not (min_profit <= profit <= max_profit):
+            continue
+        legs = [Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where)
+                for (_, _, _, (m, o, q)), s in zip(chain, stakes)]
+        market = "~".join(f"{m}={o}" for _, _, _, (m, o, _) in chain)
+        found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))
+    return found
+
+
+def _chain(items, count: bool, mixed: bool):
+    """Najlacnejšia (min. súčet 1/kurz) reťaz intervalov pokrývajúca os; items = ((od, do), kurz, rodina, dáta).
+    Stav DP: (dosah, dosah pred poslednou nohou, rodina/„*“, počet nôh, použité výsledky). Nová noha musí
+    nadviazať (od <= dosah + 1), posunúť dosah a byť nutná (od > dosah pred poslednou + 1).
+    mixed=True: aspoň dve rodiny stávkoviek. Vráti nohy od najvyššieho intervalu, alebo None."""
+    start = -1 if count else -math.inf
+    items = [it for it in items if not (it[0][0] <= start + 1 and it[0][1] == math.inf)]   # noha, čo vyhrá vždy = chyba dát
+    states = {}
+    for it in items:
+        (lo, hi), price, fam, data = it
+        if lo <= start + 1:
+            _relax(states, (hi, start, fam, 1, frozenset([data[1]])), 1 / price, (it,))
+    best, best_cost = None, math.inf
+    while states:
+        reach = min(k[0] for k in states)
+        for key in [k for k in states if k[0] == reach]:
+            cost, path = states.pop(key)
+            _, prev, tag, n, used = key
+            if n >= MAX_LEGS:
+                continue
+            for it in items:
+                (lo, hi), price, fam, data = it
+                if lo > reach + 1 or hi <= reach or lo <= prev + 1 or data[1] in used:
+                    continue
+                new_tag = tag if tag == fam else "*"
+                c = cost + 1 / price
+                if hi == math.inf:
+                    if (not mixed or new_tag == "*") and c < best_cost:
+                        best, best_cost = path + (it,), c
+                elif c < best_cost:
+                    _relax(states, (hi, reach, new_tag, n + 1, used | {data[1]}), c, path + (it,))
+    return None if best is None else sorted(best, key=lambda it: it[0], reverse=True)
+
+
+def _relax(states, key, cost, path):
+    if key not in states or cost < states[key][0]:
+        states[key] = (cost, path)
 
 
 def find_surebets(
@@ -356,6 +505,7 @@ def find_surebets(
             ]
             found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))
         found.extend(_line_pairs(ev, filt, total_stake, min_profit, max_profit, round_to, family))
+        found.extend(_axis_covers(ev, filt, total_stake, min_profit, max_profit, round_to, family))
 
     found.sort(key=lambda s: s.profit_pct, reverse=True)
     return found
@@ -449,20 +599,31 @@ def _undated(events, max_age_sec, books, exclude) -> int:
 def _finish(sb: Surebet, invalid: Counter, provisional: list[Surebet],
             base_reasons: list[str] = ()) -> bool:
     """Predvolena politika jedneho tipu: settlement/risks/shadow doplni a podla vynutenych
-    policiek rozhodne triedu. False = INVALID (tip sa zahodi, povie sa detail v invalid pocitadle)."""
+    policiek rozhodne triedu. False = INVALID (tip sa zahodi, povie sa detail v invalid pocitadle).
+    Herné plány (settlement_rules): nezlučiteľné vyhodnotenie = INVALID; predpoklad o výplate v bežnom
+    priebehu zápasu alebo stávkovka len na porovnanie (bez SK licencie) = PROVISIONAL."""
     ev = sb.event
     fams = tuple(sorted({book_family(l.bookmaker) for l in sb.legs}))
     status, risks = settlement.settlement_status(sb.market, ev.sport, fams)
     sb.settlement, sb.risks = status, risks
+    rules = settlement_rules.assess(sb, book_family)
+    sb.basis, sb.assumptions = rules.basis, list(rules.assumptions)
+    if rules.incompatible:
+        invalid["settlement_incompatible"] += 1
+        return False
     reasons = list(base_reasons)
     if consistency.exceeds(getattr(sb, "sb_shadow", None)):
         reasons.append("price_inconsistent")
-    if (ev.sport, settlement.market_family(sb.market)) in settlement.ENFORCED_SCOPES:
+    if any((ev.sport, f) in settlement.ENFORCED_SCOPES for f in settlement.market_families(sb.market)):
         if status == settlement.INCOMPATIBLE:
             invalid["settlement_incompatible"] += 1
             return False
         if status == settlement.UNVERIFIED and "settlement_unverified" not in reasons:
             reasons.append("settlement_unverified")
+    if rules.payoff:
+        reasons.append("settlement_assumption")
+    if rules.reference_only:
+        reasons.append("reference_only")
     sb.reasons = reasons
     if reasons:
         sb.klass = PROVISIONAL

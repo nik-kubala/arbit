@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from ..models import Event, Quote
-from .contract import OPEN, Fixture, Market
+from .contract import INTERVAL, OPEN, Fixture, Market
 from .semantics import engine_market
 from .store import OddsStore
 
@@ -94,11 +94,13 @@ def _availability(fx: Fixture, m: Market, now: float) -> str | None:
 
 
 def _rows(fx: Fixture) -> list[tuple[Market, str | None, str | None, str | None]]:
-    """Význam každého trhu zápasu: (trh, kľúč, dôvod vyradenia, detail). Nezávisí od času."""
+    """Význam každého trhu zápasu: (trh, kľúč, dôvod vyradenia, detail). Nezávisí od času.
+    Dva trhy s jedným kľúčom sa vyradia oba – okrem intervalových (multigóly + presný počet gólov): rovnaký
+    kľúč aj interval znamená rovnaké vyhodnotenie, zlúčia sa a pri spoločnom výsledku ostane vyšší kurz (`_event`)."""
     rows = [(m, *_classify(fx, m)) for m in fx.markets]
     count = Counter(key for _, key, _, _ in rows if key)
-    return [(m, None, "duplicate_key", key) if key and count[key] > 1 else (m, key, why, detail)
-            for m, key, why, detail in rows]
+    return [(m, None, "duplicate_key", key) if key and count[key] > 1 and m.semantics.family not in INTERVAL
+            else (m, key, why, detail) for m, key, why, detail in rows]
 
 
 def _decide(fx: Fixture, now: float) -> list[tuple[Market, str | None, str | None, str | None]]:
@@ -182,6 +184,11 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
                                             expires=expires, trace=f"{src}|{m.id}|{s.id}"))
             rep.quotes += 1
         rep.markets_exported += 1
+    for key in {key for m, key in st.supported if m.semantics.family in INTERVAL} & ev.markets.keys():
+        for qs in ev.markets[key].values():         # spoločný interval dvoch trhov: jeden kurz, ten vyšší
+            if len(qs) > 1:
+                rep.quotes -= len(qs) - 1
+                qs[:] = [max(qs, key=lambda q: q.price)]
     if not ev.markets:
         rep.fixture_rejections["no_engine_markets"] += 1
         return None

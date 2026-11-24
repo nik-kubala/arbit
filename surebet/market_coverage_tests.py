@@ -33,6 +33,14 @@ def _scan(sport: str, quotes, min_profit: float = 0.01):
 def _settle(market: str, outcome: str, state: int, price: float, strict: bool) -> float:
     """Násobok vkladu, ktorý noha vráti v celom stave (góly/body/gemy, resp. rozdiel domáci − hostia)."""
     mk = parse(market)
+    if mk.family in ("range", "margin"):                    # interval „od:do“, prázdna hranica = otvorená
+        lo, _, hi = outcome.partition(":")
+        return price if (not lo or state >= int(lo)) and (not hi or state <= int(hi)) else 0.0
+    if mk.family in ("h2h", "dc", "dnb"):
+        if mk.family == "dnb" and state == 0:               # remíza: vklad sa vráti
+            return 0.0 if strict else 1.0
+        won = {"home": state > 0, "away": state < 0, "draw": state == 0, "1X": state >= 0, "X2": state <= 0}
+        return price if won[outcome] else 0.0
     if mk.family == "eh":                                   # 3-cestný: domáci + čiara proti hosťom
         d = state + mk.line
         won = {"home": d > 0, "draw": d == 0, "away": d < 0}[outcome]
@@ -225,6 +233,270 @@ def test_classify_line_pair() -> None:
     assert [s.market for s in ops.provisional] == ["totals_2.0~totals_2.5"], [s.market for s in ops.provisional]
 
 
+# ------------------------------------------------------------------ pokrytie osi (počet / rozdiel)
+def test_axis_count_cover() -> None:
+    """Menej 1.5 + presne 2 góly + Viac 2.5 z dvoch stávkoviek pokryje každý počet gólov."""
+    quotes = [("totals_1.5", "under", "BookA", 3.6), ("range", "2:2", "BookB", 3.8),
+              ("totals_2.5", "over", "BookA", 2.4), ("totals_2.5", "under", "BookB", 1.5)]
+    found = _scan("soccer", quotes)
+    assert [s.market for s in found] == ["totals_2.5=over~range=2:2~totals_1.5=under"], [s.market for s in found]
+    sb = found[0]
+    assert sorted((leg.outcome, leg.bookmaker) for leg in sb.legs) == \
+        [("2:2", "BookB"), ("over", "BookA"), ("under", "BookA")], sb.legs
+    assert abs(sb.profit_pct - (1 / (1 / 3.6 + 1 / 3.8 + 1 / 2.4) - 1) * 100) < 0.05, sb.profit_pct
+    _guaranteed(sb, TOTAL_STATES)
+    # rozpätia Tipos (0-1, 2-3, 4-6, 7+) z dvoch stávkoviek – celá partícia
+    buckets = [("range", "0:1", "BookA", 3.7), ("range", "2:3", "BookB", 2.3), ("range", "4:6", "BookA", 4.4),
+               ("range", "7:", "BookB", 41.0)]
+    found = _scan("soccer", buckets)
+    assert len(found) == 1 and len(found[0].legs) == 4, [(s.market, s.legs) for s in found]
+    _guaranteed(found[0], TOTAL_STATES)
+
+
+def test_axis_margin_cover() -> None:
+    """Hokej, riadny čas: X2 + domáci o 1 + AH −1.5 domácich – každý rozdiel skóre má celú výhru."""
+    quotes = [("dc", "X2", "BookA", 2.6), ("rt_margin", "1:1", "BookB", 4.6), ("rt_ah_-1.5", "home", "BookB", 3.9)]
+    found = _scan("icehockey", quotes)
+    assert [(s.market, s.profit_pct) for s in found] == [("rt_ah_-1.5=home~rt_margin=1:1~dc=X2", 16.47)], \
+        [(s.market, s.profit_pct) for s in found]
+    _guaranteed(found[0], MARGIN_STATES)
+    # remíza z víťazného rozdielu + DNB oboch strán (pri remíze DNB vráti vklad, výhru nesie „0:0“)
+    quotes = [("rt_margin", "0:0", "BookA", 5.0), ("dnb", "home", "BookB", 2.4), ("dnb", "away", "BookA", 3.2)]
+    found = _scan("icehockey", quotes)
+    assert [s.market for s in found] == ["dnb=home~rt_margin=0:0~dnb=away"], [s.market for s in found]
+    _guaranteed(found[0], MARGIN_STATES)
+
+
+def test_axis_false_positives() -> None:
+    """Pokrytie s dierou, iný úsek/rozsah/tím, futbalový 1X2 + dvojtip, vrátenie pri DNB ani jedna stávkovka."""
+    cases = {
+        "gap_two_goals": ("soccer", [("totals_1.5", "under", "BookA", 3.6), ("range", "3:3", "BookB", 6.0),
+                                     ("totals_2.5", "over", "BookA", 2.4)]),
+        "buckets_without_tail": ("soccer", [("range", "0:1", "BookA", 3.7), ("range", "2:3", "BookB", 2.3),
+                                            ("range", "4:6", "BookA", 4.4)]),
+        "half_vs_match": ("soccer", [("totals_1.5", "under", "BookA", 3.6), ("1h_range", "2:2", "BookB", 9.0),
+                                     ("totals_2.5", "over", "BookA", 2.4)]),
+        "team_vs_match": ("soccer", [("totals_1.5", "under", "BookA", 3.6), ("home_range", "2:2", "BookB", 9.0),
+                                     ("totals_2.5", "over", "BookA", 2.4)]),
+        # futbalový výsledok posielame len ako samostatné 1 / X / 2 (6608ac0)
+        "soccer_result_dc": ("soccer", [("h2h", "home", "BookA", 2.6), ("dc", "X2", "BookB", 2.3)]),
+        "soccer_result_margin": ("soccer", [("h2h", "home", "BookA", 2.6), ("margin", "0:0", "BookB", 4.0),
+                                            ("h2h", "away", "BookB", 4.0)]),
+        # AH s predĺžením (ah_) nie je na osi riadneho času (rt_margin, dvojtip)
+        "overtime_vs_regulation": ("icehockey", [("dc", "X2", "BookA", 2.6), ("rt_margin", "1:1", "BookB", 4.6),
+                                                 ("ah_-1.5", "home", "BookB", 3.9)]),
+        "period_vs_match": ("icehockey", [("dc", "X2", "BookA", 2.6), ("p1_margin", "1:1", "BookB", 4.6),
+                                          ("rt_ah_-1.5", "home", "BookB", 3.9)]),
+        "dnb_draw_refund": ("soccer", [("dnb", "home", "BookA", 2.2), ("dnb", "away", "BookB", 2.2)]),
+        "quarter_vs_match": ("basketball", [("pts_margin", "1:5", "BookA", 4.0), ("q1_dnb", "home", "BookB", 9.0),
+                                            ("pts_ah_-5.5", "home", "BookB", 2.4), ("pts_ah_+0.5", "away", "BookA", 2.4)]),
+        "same_family": ("icehockey", [("dc", "X2", "TipsportSK", 2.6), ("rt_margin", "1:1", "TipsportCZ", 4.6),
+                                      ("rt_ah_-1.5", "home", "TipsportCZ", 3.9)]),
+    }
+    for name, (sport, quotes) in cases.items():
+        found = [s for s in _scan(sport, quotes) if "=" in s.market]
+        assert found == [], (name, [(s.market, s.profit_pct) for s in found])
+
+
+def test_axis_random_never_false() -> None:
+    """Náhodné trhy troch stávkoviek na oboch osiach: každé nájdené pokrytie je zaručené nezávislým
+    vyhodnotením (ázijsky aj prísne) v každom stave."""
+    rnd = random.Random(20261124)
+    totals = [x / 4 for x in range(2, 21)]
+    hcps = [x / 4 for x in range(-12, 13)]
+    partitions = (("0:1", "2:3", "4:6", "7:"), ("0:0", "1:1", "2:2", "3:3", "4:4", "5:"))
+    margins = ("0:0", "1:1", "2:2", "3:", "-1:-1", "-2:-2", ":-3")
+    checked = 0
+    for i in range(200):
+        count, margin = [], []
+        for book in ("BookA", "BookB", "BookC"):
+            for x in rnd.sample(totals, 3):
+                count.append((_tk(x), rnd.choice(("over", "under")), book, round(rnd.uniform(1.3, 3.6), 2)))
+            for o in rnd.sample(rnd.choice(partitions), 3):
+                count.append(("range", o, book, round(rnd.uniform(2.0, 12.0), 2)))
+            for x in rnd.sample(hcps, 3):
+                margin.append(("rt_" + _ak(x), rnd.choice(("home", "away")), book, round(rnd.uniform(1.3, 3.6), 2)))
+            for o in rnd.sample(margins, 3):
+                margin.append(("rt_margin", o, book, round(rnd.uniform(2.0, 12.0), 2)))
+            margin.append(("dc", rnd.choice(("1X", "X2")), book, round(rnd.uniform(1.1, 3.0), 2)))
+            margin.append(("h2h_regtime", rnd.choice(("home", "draw", "away")), book, round(rnd.uniform(1.8, 6.0), 2)))
+        for sport, quotes, states in (("soccer", count, TOTAL_STATES), ("icehockey", margin, MARGIN_STATES)):
+            for sb in _scan(sport, quotes):
+                _guaranteed(sb, states)
+                checked += "=" in sb.market
+    assert checked > 30, checked
+
+
+def test_swap_interval_outcomes() -> None:
+    """Stávkovka s prehodenými stranami: víťazný rozdiel sa zrkadlí, počet gólov nie."""
+    from .markets import swapped_outcome
+    from .matcher import _swap_sides
+    e = _ev("icehockey", [("rt_margin", "1:2", "BookA", 5.0), ("dc", "1X", "BookA", 1.3), ("range", "2:3", "BookA", 2.0),
+                          ("rt_ah_-1.5", "home", "BookA", 3.0)])
+    _swap_sides(e)
+    assert {k: sorted(v) for k, v in e.markets.items()} == \
+        {"rt_margin": ["-2:-1"], "dc": ["X2"], "range": ["2:3"], "rt_ah_+1.5": ["away"]}, e.markets
+    assert swapped_outcome("rt_margin", ":-3") == "3:" and swapped_outcome("margin", "0:0") == "0:0"
+
+
+# ------------------------------------------------------------------ kombinované trhy (súčin výsledkov)
+def _combo_won(market: str, outcome: str, score: tuple[int, int, int, int]) -> bool:
+    """Nezávislé vyhodnotenie: skóre (domáci 1. polčas, hostia 1. polčas, domáci 2. polčas, hostia 2. polčas)."""
+    h1, a1, h2, a2 = score
+    goals = {"": (h1 + h2, a1 + a2), "1h_": (h1, a1), "2h_": (h2, a2)}
+    for part, tok in zip(market[2:].split("&"), outcome.split("+"), strict=True):
+        pre = part[:3] if part[:3] in ("1h_", "2h_") else ""
+        h, a = goals[pre]
+        base = part[len(pre):]
+        if base == "h2h":
+            ok = {"home": h > a, "draw": h == a, "away": h < a}[tok]
+        elif base == "btts":
+            ok = (h > 0 and a > 0) == (tok == "yes")
+        else:                                               # totals_x.5
+            ok = (h + a > float(base.split("_")[1])) == (tok == "over")
+        if not ok:
+            return False
+    return True
+
+
+_SCORES = [(h1, a1, h2, a2) for h1 in range(4) for a1 in range(4) for h2 in range(4) for a2 in range(4)]
+
+
+def _combo_guaranteed(sb) -> None:
+    floor = sb.total_stake * (1 + sb.profit_pct / 100) - 0.02
+    for s in _SCORES:
+        won = [leg for leg in sb.legs if _combo_won(sb.market, leg.outcome, s)]
+        assert len(won) == 1, (sb.market, s, won)           # úplný súčin = presne jedna výherná noha
+        assert won[0].stake * won[0].price >= floor and floor > sb.total_stake, (sb.market, s)
+
+
+def _combo_quotes(market: str, fair: dict[str, float], sharp: dict[str, set[str]]) -> list:
+    """Kurzy dvoch stávkoviek: lepšia (1.03/p) na výsledkoch zo `sharp[book]`, inak horšia (0.9/p)."""
+    return [(market, o, book, round((1.03 if o in sharp[book] else 0.9) / p, 2))
+            for book in sharp for o, p in fair.items()]
+
+
+def test_combo_partitions() -> None:
+    """Výsledok × počet gólov (6) a polčas/zápas (9): istý zisk pri každom skóre, ak nohy pokryjú celý súčin."""
+    from .markets import combo_outcomes
+    six = dict(zip(combo_outcomes("x:h2h&totals_2.5"), (0.2, 0.25, 0.1, 0.2, 0.15, 0.1)))
+    sbs = _scan("soccer", _combo_quotes("x:h2h&totals_2.5", six,
+                                        {"BookA": set(list(six)[:3]), "BookB": set(list(six)[3:])}))
+    assert [sb.market for sb in sbs] == ["x:h2h&totals_2.5"] and 2.5 < sbs[0].profit_pct < 3.1, sbs
+    assert {leg.bookmaker for leg in sbs[0].legs} == {"BookA", "BookB"}
+    _combo_guaranteed(sbs[0])
+    nine = dict(zip(combo_outcomes("x:1h_h2h&h2h"), (0.25, 0.04, 0.02, 0.12, 0.2, 0.1, 0.03, 0.04, 0.2)))
+    sbs = _scan("soccer", _combo_quotes("x:1h_h2h&h2h", nine,
+                                        {"BookA": set(list(nine)[::2]), "BookB": set(list(nine)[1::2])}))
+    assert [sb.market for sb in sbs] == ["x:1h_h2h&h2h"] and len(sbs[0].legs) == 9, sbs
+    _combo_guaranteed(sbs[0])
+    four = dict(zip(combo_outcomes("x:totals_2.5&btts"), (0.3, 0.2, 0.05, 0.45)))
+    sbs = _scan("soccer", _combo_quotes("x:totals_2.5&btts", four, {"BookA": {"over+yes", "under+no"},
+                                                                       "BookB": {"over+no", "under+yes"}}))
+    assert [sb.market for sb in sbs] == ["x:totals_2.5&btts"], sbs
+    _combo_guaranteed(sbs[0])
+
+
+def test_combo_false_positives() -> None:
+    """Neúplný súčin, iná čiara, iná časť zápasu, samostatné trhy ani tá istá rodina stávkoviek nevytvoria surebet."""
+    from .markets import combo_outcomes
+    six = dict(zip(combo_outcomes("x:h2h&totals_2.5"), (0.2, 0.25, 0.1, 0.2, 0.15, 0.1)))
+    split = {"BookA": set(list(six)[:3]), "BookB": set(list(six)[3:])}
+    full = _combo_quotes("x:h2h&totals_2.5", six, split)
+    assert _scan("soccer", full), "kontrola: celý súčin je surebet"
+    cases = {
+        "missing_outcome": [q for q in full if q[1] != "draw+over"],
+        "other_line": [(q[0] if q[2] == "BookA" else "x:h2h&totals_3.5", *q[1:]) for q in full],
+        "half_vs_match": [(q[0] if q[2] == "BookA" else "x:1h_h2h&1h_totals_2.5", *q[1:]) for q in full],
+        "same_family": [(*q[:2], {"BookA": "TipsportSK", "BookB": "TipsportCZ"}[q[2]], q[3]) for q in full],
+        # samostatné 1X2 + O/U s lepšími kurzami sa s kombináciami nemiešajú
+        "plain_markets": [q for q in full if q[2] == "BookB"] + [
+            ("h2h", "home", "BookA", 2.5), ("totals_2.5", "over", "BookA", 2.2), ("totals_2.5", "under", "BookA", 2.2)],
+    }
+    for name, quotes in cases.items():
+        assert _scan("soccer", quotes) == [], name
+
+
+def test_combo_reachable_outcomes() -> None:
+    """Stávkovky vynechávajú nemožné kombinácie (Tipos 484 má 14 zo 16/18): engine žiada presne možné výsledky,
+    nezávisle overené prechodom skóre; chýbajúci možný výsledok surebet nedá."""
+    import itertools
+    from .markets import combo_outcomes
+    for market, n in (("x:1h_h2h&h2h&totals_1.5", 14), ("x:1h_h2h&h2h&1h_totals_0.5", 12),
+                      ("x:1h_h2h&h2h&totals_2.5", 16), ("x:1h_h2h&h2h&totals_3.5", 18), ("x:h2h&totals_2.5", 6),
+                      ("x:2h_h2h&2h_btts", 6)):
+        tokens = [("home", "draw", "away") if p.endswith("h2h") else ("yes", "no") if p.endswith("btts")
+                  else ("over", "under") for p in market[2:].split("&")]
+        product = ["+".join(t) for t in itertools.product(*tokens)]
+        reachable = {o for o in product if any(_combo_won(market, o, s) for s in _SCORES)}
+        assert set(combo_outcomes(market)) == reachable and len(reachable) == n, (market, combo_outcomes(market))
+    market = "x:1h_h2h&h2h&totals_1.5"
+    outs = combo_outcomes(market)
+    fair = dict(zip(outs, [1 / len(outs)] * len(outs)))
+    quotes = _combo_quotes(market, fair, {"BookA": set(outs[::2]), "BookB": set(outs[1::2])})
+    sbs = _scan("soccer", quotes)
+    assert [sb.market for sb in sbs] == [market] and len(sbs[0].legs) == 14, sbs
+    _combo_guaranteed(sbs[0])
+    assert _scan("soccer", [q for q in quotes if q[1] != "draw+home+over"]) == []
+
+
+def test_combo_contract_and_swap() -> None:
+    """Kontrakt: časti v kanonickom poradí, bez strany a celých čiar; prehodenie strán mení iba výsledok zápasu."""
+    from .ingestion import contract
+    from .ingestion.contract import BTTS, COMBO, TOTALS, WINNER, Semantics
+    from .ingestion.semantics import engine_market
+    from .markets import swapped_key, swapped_outcome
+    from .matcher import _swap_sides
+    w, t = Semantics(WINNER, 3), Semantics(TOTALS, 2, unit="goals", line=2.5)
+    ht = Semantics(WINNER, 3, period="half1")
+    assert engine_market("soccer", Semantics(COMBO, 6, parts=(w, t))) == ("x:h2h&totals_2.5", None)
+    assert engine_market("soccer", Semantics(COMBO, 9, parts=(ht, w)))[0] == "x:1h_h2h&h2h"
+    assert engine_market("icehockey", Semantics(COMBO, 6, parts=(w, Semantics(TOTALS, 2, unit="goals", line=5.5))))[0] \
+        == "x:h2h_regtime&rt_totals_5.5"
+    assert Semantics(COMBO, 6, parts=(t, w)).problems(), "zlé poradie"
+    assert Semantics(COMBO, 9, parts=(w, w)).problems(), "duplicitná časť"
+    assert Semantics(COMBO, 6, parts=(w, Semantics(TOTALS, 2, unit="goals", line=2.5, side="home"))).problems()
+    assert Semantics(COMBO, 4, parts=(w, t)).problems(), "way = počet kombinácií"
+    assert Semantics(WINNER, 3, parts=(w,)).problems(), "časti len pri combo"
+    assert engine_market("soccer", Semantics(COMBO, 6, parts=(w, Semantics(TOTALS, 2, unit="goals", line=2.0))))[0] is None
+    assert engine_market("soccer", Semantics(COMBO, 4, parts=(Semantics(TOTALS, 2, unit="goals", line=2.5),
+                                                         Semantics(BTTS, 2))))[0] == "x:totals_2.5&btts"
+    c = Semantics(COMBO, 9, parts=(ht, w))
+    assert contract._sem_in(contract._sem_out(c)) == c
+    assert parse("x:h2h&totals_2.0").way == 0 and parse("x:totals_2.5").way == 0 and parse("x:h2h&h2h").way == 0
+    assert swapped_outcome("x:1h_h2h&h2h", "draw+home") == "draw+away" and swapped_key("x:h2h&totals_2.5") == "x:h2h&totals_2.5"
+    e = _ev("soccer", [("x:h2h&totals_2.5", "home+over", "BookA", 5.0), ("x:totals_2.5&btts", "over+yes", "BookA", 2.0)])
+    _swap_sides(e)
+    assert {k: sorted(v) for k, v in e.markets.items()} == {"x:h2h&totals_2.5": ["away+over"],
+                                                           "x:totals_2.5&btts": ["over+yes"]}, e.markets
+
+
+def test_best_mixed_exact() -> None:
+    """Keď má jedna stávkovka najlepšie kurzy všade, výber s ≥ 2 rodinami = hrubá sila cez všetky priradenia."""
+    import itertools
+    from .arbitrage import _best_mixed
+    rng = random.Random(7)
+    for _ in range(40):
+        outs = [f"o{i}" for i in range(6)]
+        books = {"BookA": [rng.uniform(3.0, 9.0) for _ in outs]}
+        books["BookB"] = [p * rng.uniform(0.7, 0.99) for p in books["BookA"]]
+        books["BookC"] = [p * rng.uniform(0.7, 0.99) for p in books["BookA"]]
+        quotes = {o: [Quote(b, ps[i], updated=NOW) for b, ps in books.items()] for i, o in enumerate(outs)}
+        got = _best_mixed(quotes, tuple(outs))
+        brute = min(sum(1 / books[b][i] for i, b in enumerate(pick))
+                    for pick in itertools.product(books, repeat=len(outs)) if len(set(pick)) > 1)
+        assert abs(sum(1 / q.price for q in got.values()) - brute) < 1e-12
+
+
+def test_many_legs_stakes() -> None:
+    """Nad 10 nôh sa vklady nezaokrúhľujú na eurá (2^n kandidátov); vykázaný zisk je najhorší prípad po centoch."""
+    from .arbitrage import calc_stakes
+    prices = [12.0 + i * 0.37 for i in range(12)]
+    profit, stakes = calc_stakes(prices, 100.0, round_to=1)
+    assert all(round(s, 2) == s for s in stakes) and any(s != int(s) for s in stakes)
+    assert min(s * p for s, p in zip(stakes, prices)) >= sum(stakes) * (1 + profit / 100) - 1e-9
+
+
 def run() -> None:
     test_whole_and_half_line_pair()
     test_middle_half_lines()
@@ -234,7 +506,18 @@ def run() -> None:
     test_line_pair_false_positives()
     test_random_ladders_never_false()
     test_classify_line_pair()
-    print("market_coverage_tests: páry čiar, úseky, EH a falošné príležitosti OK")
+    test_axis_count_cover()
+    test_axis_margin_cover()
+    test_axis_false_positives()
+    test_axis_random_never_false()
+    test_swap_interval_outcomes()
+    test_combo_partitions()
+    test_combo_false_positives()
+    test_combo_reachable_outcomes()
+    test_combo_contract_and_swap()
+    test_best_mixed_exact()
+    test_many_legs_stakes()
+    print("market_coverage_tests: páry čiar, úseky, EH, pokrytie osi, kombinácie a falošné príležitosti OK")
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 
 from . import identity as _identity
-from .markets import side_free, swapped_key
+from .markets import side_free, swapped_key, swapped_outcome
 from .models import Event, ProvisionalGroup, Resolution, canonical_event_id
 
 STOPWORDS = {"fc", "fk", "sk", "cf", "cfc", "ac", "afc", "bc", "as", "mfk", "msk", "ofk", "tj", "sc",
@@ -378,14 +378,8 @@ def _copy(ev: Event) -> Event:
 def _swap_sides(ev: Event) -> None:
     """Prehodí domácich a hostí vrátane kurzov (pre prípad, že zdroj ich má naopak)."""
     ev.home, ev.away = ev.away, ev.home
-    new = {}
-    for key, out in ev.markets.items():
-        if "home" in out or "away" in out:
-            out = {**out, "home": out.get("away", []), "away": out.get("home", [])}
-        if "1X" in out or "X2" in out:
-            out = {**out, "1X": out.get("X2", []), "X2": out.get("1X", [])}
-        new[swapped_key(key)] = out
-    ev.markets = new
+    ev.markets = {swapped_key(key): {swapped_outcome(key, o): qs for o, qs in out.items()}
+                  for key, out in ev.markets.items()}
 
 
 # Tenis: Tipsport má odhadovaný čas podľa poradia na kurte (často ±30–60 min od ostatných);

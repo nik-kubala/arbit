@@ -15,7 +15,8 @@ from ..arbitrage import find_surebets
 from ..matcher import merge_sources
 from . import bridge, coverage, runtime, wire
 from .adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
-from .contract import (BTTS, CLOSED, DELTA, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, NOT_APPLICABLE, OPEN, OVERTIME,
+from .contract import (BTTS, CLOSED, DELTA, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, NOT_APPLICABLE, OPEN,
+                       OVERTIME, RANGE,
                        REGULATION, SCHEMA, SNAPSHOT, SUSPENDED, TOTALS, WINNER, Batch, ContractError, Coverage,
                        Fixture, Health, Market, Selection, Semantics, bad_markets, batch_problems, compatible,
                        fixture_problems, from_json, market_problems, to_json)
@@ -255,6 +256,16 @@ def test_semantics_keys() -> None:
         ("tennis", Semantics(WINNER, 2, period="set2", scope=NOT_APPLICABLE), "set2_h2h"),
         ("volleyball", Semantics(TOTALS, 2, period="set1", scope=NOT_APPLICABLE, unit="points", line=45.5),
          "set1_pts_totals_45.5"),
+        # dvojtip/DNB: riadny čas úseku v každom športe s remízou; intervalové trhy (presný počet, víťazný rozdiel)
+        ("soccer", Semantics(DOUBLE_CHANCE, 3, period="half1"), "1h_dc"),
+        ("icehockey", Semantics(DRAW_NO_BET, 2), "dnb"),
+        ("icehockey", Semantics(DRAW_NO_BET, 2, period="period1"), "p1_dnb"),
+        ("handball", Semantics(DOUBLE_CHANCE, 3), "dc"),
+        ("soccer", Semantics(RANGE, 1, unit="goals"), "range"),
+        ("soccer", Semantics(RANGE, 1, period="half1", unit="goals", side="home"), "home_1h_range"),
+        ("soccer", Semantics(MARGIN, 1, unit="goals"), "margin"),
+        ("icehockey", Semantics(MARGIN, 1, unit="goals"), "rt_margin"),
+        ("basketball", Semantics(MARGIN, 1, scope=OVERTIME, unit="points"), "pts_margin"),
     ]
     for sport, sem, key in cases:
         assert sem.problems() == [], (sport, sem, sem.problems())
@@ -269,13 +280,15 @@ def test_semantics_keys() -> None:
         ("soccer", Semantics(HANDICAP, 3, unit="goals", line=-1.5)),           # trojcestný handicap len na celé číslo
         ("soccer", Semantics(TOTALS, 2, period="period1", unit="goals", line=0.5)),   # futbal nemá tretiny
         ("soccer", Semantics(TOTALS, 2, unit="points", line=0.5)),             # jednotka iná ako góly
-        ("soccer", Semantics(DOUBLE_CHANCE, 3, period="half1")),              # dvojitá šanca len krížovo, celý zápas
+        ("soccer", Semantics(MARGIN, 1, unit="goals", side="home")),          # víťazný rozdiel nemá tím
+        ("soccer", Semantics(RANGE, 1, unit="goals", line=2.5)),              # interval je vo výsledku, nie čiara
         ("icehockey", Semantics(TOTALS, 2, period="period1", scope=OVERTIME, unit="goals", line=1.5)),
         ("icehockey", Semantics(WINNER, 2, period="period1", scope=OVERTIME)),
-        ("icehockey", Semantics(DRAW_NO_BET, 2)),                              # DNB len futbal (krížovo)
+        ("icehockey", Semantics(DRAW_NO_BET, 2, scope=OVERTIME)),             # s predĺžením niet remízy
+        ("icehockey", Semantics(MARGIN, 1, scope=OVERTIME, unit="goals")),    # rozdiel s predĺžením len basketbal
         ("icehockey", Semantics(HANDICAP, 3, scope=OVERTIME, unit="goals", line=1.0)),   # s predĺžením niet remízy
         ("basketball", Semantics(WINNER, 2, period="half1")),                  # polčas môže skončiť remízou
-        ("handball", Semantics(DOUBLE_CHANCE, 3)),
+        ("tennis", Semantics(RANGE, 1, scope=NOT_APPLICABLE, unit="sets")),   # sety: len súčty (sets_)
         ("tennis", Semantics(TOTALS, 2, period="set1", scope=NOT_APPLICABLE, unit="sets", line=1.5)),
         ("tennis", Semantics(TOTALS, 2, scope=NOT_APPLICABLE, unit="sets", line=2.5, side="home")),
         ("tennis", Semantics(TOTALS, 2, scope=REGULATION, unit="games", line=22.5)),
@@ -445,6 +458,23 @@ def test_bridge_rejections() -> None:
     assert bridge.explain(store, "BookA", "missing", now) is None
     assert bridge.one(store, "BookA", "ok", False, now).id == "BookA:ok"
     assert bridge.one(store, "BookA", "livefx", False, now) is None    # prematch dotaz na už LIVE zápas
+
+
+def test_bridge_interval_merge() -> None:
+    """Multigóly + presný počet gólov s jedným kľúčom sa zlúčia; spoločný interval nesie vyšší kurz
+    (ten istý význam u tej istej stávkovky). Iné rodiny s jedným kľúčom ostávajú `duplicate_key`."""
+    now = 1000.0
+    store = OddsStore(Clock(now))
+    goals = Semantics(RANGE, 1, unit="goals")
+    multi = Market("mg", "Multigóly", (sel("a", 9.0, "0:0"), sel("b", 1.9, "1:3"), sel("c", 3.0, "4:")),
+                   semantics=goals)
+    exact = Market("ex", "Presne gólov", (sel("d", 9.5, "0:0"), sel("e", 4.0, "1:1")), semantics=goals)
+    assert store.apply(snap([fix("ok", [multi, exact], now)], now)).status == APPLIED
+    (ev,), rep = bridge.export(store, "BookA", False, now)
+    out = ev.markets["range"]
+    assert {o: [q.price for q in qs] for o, qs in out.items()} == {"0:0": [9.5], "1:3": [1.9], "4:": [3.0],
+                                                                  "1:1": [4.0]}, out
+    assert out["0:0"][0].trace.endswith("|ex|d") and rep.quotes == 4 and not rep.market_rejections, rep
 
 
 def test_bridge_refs() -> None:

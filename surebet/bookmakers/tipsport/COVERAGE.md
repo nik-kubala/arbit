@@ -13,7 +13,7 @@ Tabuľka je výstup `python -m surebet.ingestion evidence tipsport` bez úprav (
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
 | live/entities_snapshot + odds_snapshot + updates_tezt.jsonl | 68 (68) | 9 | 35 | 207 | 36 | 451 (409) | 118 (17) | 35 / 104 / 215 |
 | live/live_capture_2026-11-05.jsonl | 100 (100) | 9 | 53 | 328 | 39 | 691 (618) | 225 (18) | 67 / 207 / 425 |
-| prematch/match_detail_8424987.json | 1 (0) | 1 | 1 | 14 | 9 | 40 (40) | 2 (1) | 1 / 1 / 3 |
+| prematch/match_detail_8424987.json | 1 (0) | 1 | 1 | 14 | 9 | 40 (40) | 2 (1) | 1 / 2 / 6 |
 | prematch/top_matches_context.json | 29 (0) | 3 | 7 | 56 | 3 | 139 (139) | 0 (0) | 0 / 0 / 0 |
 | prematch/offers/competition_6021.json | 8 (0) | 1 | 1 | 16 | 1 | 40 (39) | 8 (1) | 8 / 8 / 24 |
 | prematch/offers/competition_9703.json | 5 (0) | 1 | 1 | 10 | 1 | 25 (24) | 5 (1) | 5 / 5 / 15 |
@@ -25,7 +25,7 @@ Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
 
 - LIVE `entities+odds+updates`: 9 natívnych športov, z toho `16`→soccer, `188`→esports, `23`→icehockey, `40`→tabletennis, `43`→tennis, `7`→basketball a `18`/`37`/`88` nezmapované (golf, snooker, bedminton). Kľúče v arbitráži: `h2h` 30, `games_totals` 20, `set1_h2h` 11, `set2_h2h` 10, `set1_games_totals` 8, `set2_games_totals` 8, `set2_pts_totals` 3, `1h_h2h` 2, `h2h_regtime` 2, `set1_pts_totals` 2, `set4_pts_totals` 2, `pts_ah` 1, `pts_totals` 1, `q2_h2h` 1, `q2_pts_totals` 1, `set3_h2h` 1, `set3_pts_totals` 1. Vyradené zápasy: `no_engine_markets` 24, `sport_unmapped` 5, `fixture_closed` 4. Vyradené trhy: `unclassified` 76, `market_suspended` 14. Najčastejšie neklasifikované typy: `WINNER_GAME` 22×, `ASIAN_TOTAL_WHOLE_MATCH_GOALS` 15×, `XTH_GOAL` 13×, `WINNER_3W_2W_2W_3U` 12× (ešporty majú len 1/2), `ASIAN_TOTAL_QUARTER_POINTS` 5× a `ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS` 5× (ešporty bez jednotky).
 - Druhá LIVE relácia `live_capture_2026-11-05.jsonl`: 100 zápasov, 328 trhov, 691 výberov, 225 trhov so sémantikou, do arbitráže 67/207/425. Nezávislá od prvej snímky (iný čas, iné zápasy) – potvrdzuje, že mapovanie nie je našité na jednu snímku (volleyball setové trhy má len táto relácia).
-- Detail `8424987` (hádzaná): 9 tabuliek → 14 trhov / 40 buniek; klasifikované 2 trhy (typ `WINNER_3W`: 1X2 a dvojitá šanca), do arbitráže 1 trh / 3 kurzy (`h2h_regtime`), dvojitá šanca je `engine_unsupported` (hádzaná ju scanner neporovnáva).
+- Detail `8424987` (hádzaná): 9 tabuliek → 14 trhov / 40 buniek; klasifikované 2 trhy (typ `WINNER_3W`: 1X2 a dvojitá šanca), do arbitráže 2 trhy / 6 kurzov (`h2h_regtime`, `dc` – dvojtip riadneho času; engine ho od 24. 11. 2026 berie vo všetkých športoch s remízou, samostatne iba v pokrytí osi rozdielu skóre).
 - Ponuky: hádzaná `competition_6021` 8 zápasov → 8 trhov v arbitráži, `competition_9703` 5 → 5, `supersport_20` 21 → 17, ešporty `esporty_188` 54 zápasov → 49, florbal `florbal_14` 8 zápasov → 0 (`sport_unmapped`). TOP 29 zápasov → 0 (nemá identitu typu trhu).
 
 ## Dôkazy úplnosti

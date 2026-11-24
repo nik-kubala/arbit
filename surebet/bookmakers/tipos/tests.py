@@ -23,8 +23,10 @@ from pathlib import Path
 import websocket
 
 from ...ingestion import bridge, testkit
-from ...ingestion.contract import (BTTS, CLOSED, HANDICAP, NOT_APPLICABLE, OPEN, OVERTIME, REGULATION,
-                                   SUSPENDED, TOTALS, WINNER, Fixture, Health)
+from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH,
+                                   market_problems as contract_market_problems,
+                                   NOT_APPLICABLE, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER,
+                                   Fixture, Health, Semantics)
 from ...ingestion.semantics import engine_market
 from ...ingestion.store import APPLIED, OddsStore
 from . import INFO, api, mapping, signalr
@@ -302,8 +304,19 @@ def test_semantics_rules():
         want = rule.semantics
         if "{p}" in want.period:                 # obdobie nesie názov typu (1./2./3. tretina, set, štvrtina)
             want = replace(want, period=want.period.format(p=m.semantics.period.lstrip("abcdefghijklmnopqrstuvwxyz")[-1]))
-        assert replace(m.semantics, line=None) == want, (key, m.semantics)
-        assert all(s.role for s in m.selections), (key, m.name)
+        got = m.semantics
+        if want.family == "combo":               # pravidlo nesie časti bez čiary; trh čiaru a počet kombinácií
+            got = replace(got, way=0, parts=tuple(replace(p, line=None) for p in got.parts))
+        assert replace(got, line=None) == want, (key, m.semantics)
+        roles = [s.role for s in m.selections]
+        if want.family in ("margin", "range"):
+            # intervalové trhy: jediné bez roly je reziduálne „iný“; ostatné role sú platné intervaly
+            assert all((r is None and mapping._norm(sel.name) in mapping._RESIDUAL)
+                       or want.role_ok(r) for r, sel in zip(roles, m.selections)), (key, m.name)
+            assert any(r is not None for r in roles), (key, m.name)
+        else:
+            assert all(s.role for s in m.selections), (key, m.name)
+        assert contract_market_problems(m) == [], (key, m.name)
     hockey = FakeClient(("31",)).event_of("31", HOCKEY_MATCH)
     home, away = "Slovan Bratislava", "Banská Bystrica"
 
@@ -354,8 +367,7 @@ def test_semantics_rules():
         (cls("27", "Iný tím celkový počet gólov", tot["OddsList"], sport="28"), "názov typu trhu nesedí s pravidlom"),
         (cls("27", f"{home} celkový počet gólov", tot["OddsList"], sport="28", teams=(home, home)),
          "tímy zápasu sa nedajú rozlíšiť"),
-        (cls("21", "Stávka bez remízy", [{"TipID": "a", "Name": "1"}, {"TipID": "b", "Name": "2"}]),
-         mapping.KNOWN_UNMAPPED["21"]),                                                     # hokej: bez pravidla
+        (cls("21", "Stávka bez remízy", _odds(["1", "X", "2"])), "neočakávaná sada výsledkov"),
         (cls("22", "Handicap 0:1", eh_odds, sport="28"), "neočakávané výsledky"),   # čiara názvu ≠ výsledkov
         (cls("19", "Zápas", reg, sport="42"), mapping.UNVERIFIED),                         # nezmapovaný šport
     ]
@@ -379,6 +391,20 @@ def _first(tid, sport, name=None):
     raise AssertionError((tid, sport, name))
 
 
+def _markets(tid, sport, name=None):
+    """Všetky zaznamenané trhy typu `tid` športu `sport` so sémantikou (voliteľne s obsahom `name`)."""
+    out = []
+    for _label, fixtures in recorded():
+        for f in fixtures:
+            if f.sport_raw != sport:
+                continue
+            for m in f.markets:
+                if m.type_id == tid and m.semantics is not None and (name is None or m.name == name):
+                    out.append((f, m))
+    assert out, (tid, sport, name)
+    return out
+
+
 def _odds(names):
     return [{"TipID": chr(ord("a") + i), "Name": n} for i, n in enumerate(names)]
 
@@ -386,7 +412,8 @@ def _odds(names):
 def test_new_market_families():
     """Nové pravidlá 2026-11-23: skutočný zaznamenaný trh -> očakávaný Semantics a kľúč scannera;
     pozmenené trhy -> bez významu s dôvodom (obdobie/čiara/rozsah/verzia názvu)."""
-    from ...ingestion.contract import Semantics, BTTS as _B, DOUBLE_CHANCE, DRAW_NO_BET  # noqa: F401
+    _B = BTTS
+
 
     def key(f, m):
         return engine_market(f.sport, m.semantics)[0]
@@ -538,6 +565,209 @@ def test_new_market_families():
     ]
     for (sem, roles, note), why in neg:
         assert sem is None and roles == {} and note == why, (sem, note, why)
+
+
+def test_intervals_dnb_dc_markets():
+    """Nové intervalové/DNB/dvojtipové pravidlá 2026-11-24: zaznamenané trhy -> presné Semantics, roly
+    „od:do“ a kľúč scannera; reziduálny výber bez roly; pozmenené trhy -> bez významu s dôvodom."""
+    def key(f, m):
+        return engine_market(f.sport, m.semantics)[0]
+
+    def first(tid, sport, name=None):
+        return _first(tid, sport, name)
+
+    # víťazný rozdiel: futbal/hokej/hádzaná = góly v riadnom čase; roly podľa názvov výsledkov
+    f, m = first("23", "28")
+    assert (m.semantics.family, m.semantics.way, m.semantics.scope, m.semantics.unit) == (MARGIN, 1, REGULATION,
+                                                                                           "goals")
+    assert key(f, m) == "margin"
+    roles = {s.name: s.role for s in m.selections}
+    assert roles["X"] == "0:0" and roles["Tím 1 o 1"] == "1:1" and roles["Tím 1 o 3+"] == "3:"
+    assert roles["Tím 2 o 2"] == "-2:-2" and roles["Tím 2 o 3+"] == ":-3"
+    f, m = first("23", "31")
+    assert key(f, m) == "rt_margin" and m.semantics.period == "match"
+    f, m = first("23", "54")
+    assert key(f, m) == "rt_margin"
+    assert {s.name: s.role for s in m.selections}["Tím 1 o 1-5"] == "1:5"
+    f, m = first("23", "54")
+    # basketbal: len varianta „vrátane predĺženia“; hrubá má reziduálne „Iný“ bez roly, jemná pásma
+    b495 = [(f, m) for f, m in _markets("495", "5")]
+    coarse = next(m for f, m in b495 if "Iný" in {s.name for s in m.selections})
+    fine = max((m for f, m in b495), key=lambda m: len(m.selections))
+    assert (m.semantics.family for m in (coarse,)) and coarse.semantics.scope == OVERTIME
+    sel = {s.name: s.role for s in coarse.selections}
+    assert sel["Iný"] is None and sel["Tím 1 o 6+"] == "6:" and sel["Tím 2 o 6+"] == ":-6"
+    sel = {s.name: s.role for s in fine.selections}
+    assert sel["Tím 1 o 11-15"] == "11:15" and sel["Tím 2 o 21-25"] == "-25:-21" and sel["Tím 1 o 26+"] == "26:"
+    bf = next(f for f, m in b495 if m is fine)
+    assert engine_market(bf.sport, fine.semantics)[0] == "pts_margin"
+    # presný počet / rozpätie gólov futbal (riadny čas)
+    f, m = first("29", "28")
+    assert (m.semantics.family, m.semantics.way, m.semantics.scope, m.semantics.unit) == (RANGE, 1, REGULATION,
+                                                                                           "goals")
+    assert key(f, m) == "range"
+    assert {s.name: s.role for s in m.selections}["5+"] == "5:"
+    f, m = first("32", "28")
+    assert key(f, m) == "range" and {s.name: s.role for s in m.selections}["0-1"] == "0:1"
+    f, m = first("72", "28")
+    assert key(f, m) == "1h_range"
+    f, m = first("92", "28")
+    assert key(f, m) == "2h_range" and m.semantics.period == "half2"
+    # tímový presný počet gólov: názov nesie meno tímu, side podľa typu 30/31
+    f, m = first("30", "28")
+    assert m.semantics.side == "home" and key(f, m) == "home_range" and m.name == f"{f.home} presný počet gólov"
+    f, m = first("31", "28")
+    assert m.semantics.side == "away" and key(f, m) == "away_range" and m.name == f"{f.away} presný počet gólov"
+    # stávka bez remízy a dvojtip: hokej, hádzaná, polčasy, tretiny, štvrtiny
+    f, m = first("21", "31")
+    assert m.semantics.family == DRAW_NO_BET and m.semantics.scope == REGULATION and key(f, m) == "dnb"
+    assert sorted(s.role for s in m.selections) == ["away", "home"]
+    f, m = first("21", "54")
+    assert key(f, m) == "dnb"
+    f, m = _first("112", "31")
+    assert m.semantics.period == "period1" and key(f, m) == "p1_dnb", key(f, m)
+    f, m = first("117", "31")
+    assert m.semantics.family == DOUBLE_CHANCE and m.semantics.period == "period1" and key(f, m) == "p1_dc"
+    f, m = first("20", "54")
+    assert key(f, m) == "dc" and sorted(s.role for s in m.selections) == ["12", "1X", "X2"]
+    f, m = _first("66", "28")
+    assert m.semantics.period == "half1" and key(f, m) == "1h_dc", key(f, m)
+    f, m = first("67", "28")
+    assert key(f, m) == "1h_dnb" and m.semantics.family == DRAW_NO_BET
+    f, m = first("82", "54")
+    assert key(f, m) == "2h_dc"
+    f, m = first("83", "54")
+    assert key(f, m) == "2h_dnb"
+    f, m = first("188", "5")
+    assert m.semantics.period == "quarter1" and key(f, m) == "q1_dnb", key(f, m)
+    f, m = first("67", "5")
+    assert key(f, m) == "1h_dnb"
+
+    # ------------- negatíva
+    soccer = dict(recorded())["events_28.json.gz"]
+    home = next(f.home for f in soccer if f.home)
+    away = next(f.away for f in soccer if f.away and f.away != f.home)
+
+    def cls(type_id, name, odds, sport="28", teams=(home, away)):
+        return mapping.classify(sport, type_id, name, odds, *teams)
+
+    marg = _odds(["X", "Tím 1 o 1", "Tím 2 o 1"])
+    rng = _odds(["0", "1", "2+"])
+    neg = [
+        # OT-variant nesmie prejsť cez pravidlo riadneho času: basketbal nemá typ 23 vôbec
+        (cls("23", "Víťazný rozdiel (vrátane predĺženia)", marg, sport="5"),
+         mapping.UNVERIFIED),
+        (cls("495", "Víťazný rozdiel", _odds(["Tím 1 o 1-5", "Tím 2 o 1-5", "X"]), sport="5"),
+         "názov typu trhu nesedí s pravidlom"),
+        # dva výsledky s rovnakým intervalom -> trhy odmietnuté
+        (cls("29", "Presný počet gólov", _odds(["1", "1-1"]), "28"), "duplicitné výsledky"),
+        (cls("23", "Víťazný rozdiel", _odds(["Tím 1 o 1", "Tím 1 o 1-1"]), "28"), "duplicitné výsledky"),
+        # neznámy tvar výsledku: interval bez roly, trh bez intervalov vôbec = bez významu
+        (cls("29", "Presný počet gólov", _odds(["málo", "veľa"])),
+         "neočakávané výsledky"),
+        # reziduálny/neznámy výber zostáva bez roly, ostatným rola zostáva
+        (cls("32", "Rozpätie gólov", _odds(["0-1", "2-3", "4-5", "6+", "Iné"])),
+         None),
+        # hokejové DNB s troma výsledkami (1/X/2) nesedí na 2-cestu
+        (cls("21", "Stávka bez remízy", _odds(["1", "X", "2"]), sport="31"),
+         "neočakávaná sada výsledkov"),
+        # obdobie podľa názvu: tretina bez čísla nesedí
+        (cls("112", "tretina - Stávka bez remízy", _odds(["1", "2"]), sport="31"),
+         "názov typu trhu nesedí s pravidlom"),
+        (cls("188", ". štvrtina - Stávka bez remízy", _odds(["1", "2"]), sport="5"),
+         "názov typu trhu nesedí s pravidlom"),
+        # tímový presný počet gólov s cudzím menom tímu
+        (cls("30", "Nikto presný počet gólov", rng, "28"), "názov typu trhu nesedí s pravidlom"),
+        (cls("31", f"{home} presný počet gólov", rng, "28"), "názov typu trhu nesedí s pravidlom"),
+    ]
+    for res, why in neg:
+        sem, roles, note = res
+        if why is None:                       # reziduálny výber: význam aj roly ostanú, „Iný“ bez roly
+            assert sem is not None and roles and set(roles.values()) == {"0:1", "2:3", "4:5", "6:"}, (sem, roles)
+            continue
+        assert sem is None and roles == {} and note == why, (sem, note, why)
+    # hokej: DNB v riadnom čase (101/102 sú OT varianty, tie zostávajú overené ako overtime)
+    f, m = first("101", "31")
+    assert m.semantics.scope == OVERTIME and key(f, m).startswith("ah_"), key(f, m)
+
+
+_COMBO_KEYS = {("28", "44"): "x:h2h&totals_", ("31", "44"): "x:h2h_regtime&rt_totals_",
+               ("54", "44"): "x:h2h_regtime&rt_totals_", ("5", "44"): "x:h2h_regtime&rt_pts_totals_",
+               ("28", "78"): "x:1h_h2h&1h_totals_", ("28", "248"): "x:2h_h2h&2h_totals_",
+               ("28", "42"): "x:h2h&btts", ("28", "77"): "x:1h_h2h&1h_btts", ("28", "247"): "x:2h_h2h&2h_btts",
+               ("28", "43"): "x:totals_", ("28", "484"): "x:1h_h2h&h2h&totals_",
+               ("28", "485"): "x:1h_h2h&h2h&1h_totals_"}
+
+
+def test_combo_markets():
+    """Kombinované trhy (jeden trh ponuky, nie BetBuilder): každý zaznamenaný trh dá kľúč scannera a presne
+    možné výsledky (Tipos vynecháva nemožné, napr. 484 s 14 výsledkami); pozmenené trhy -> bez významu."""
+    from ...markets import combo_outcomes
+    seen = set()
+    for (sport, tid), prefix in _COMBO_KEYS.items():
+        for f, m in _markets(tid, sport):
+            k = engine_market(f.sport, m.semantics)[0]
+            assert k and k.startswith(prefix), (tid, sport, k)
+            assert {s.role for s in m.selections} == set(combo_outcomes(k)), (tid, k, m.name)
+            seen.add((sport, tid))
+    assert seen == set(_COMBO_KEYS), set(_COMBO_KEYS) - seen
+    m = next(m for f, m in _markets("484", "28") if len(m.selections) == 14)
+    roles = {s.name: s.role for s in m.selections}
+    assert len(roles) == 14 and roles["X / Tím 1 a pod (1.5)"] == "draw+home+under", roles
+    assert "Tím 1 / Tím 2 a pod (1.5)" not in roles      # nemožné: polčas domáci, zápas hostia, najviac 1 gól
+    f, m = _first("43", "28")
+    assert {s.name: s.role for s in m.selections}["Pod (2.5) a nie"] == "under+no"
+
+    def cls(type_id, name, names, sport="28"):
+        return mapping.classify(sport, type_id, name, _odds(names), "Domáci", "Hostia")
+
+    six = ["Tím 1 a pod (2.5)", "Tím 1 a nad (2.5)", "X a pod (2.5)", "X a nad (2.5)", "Tím 2 a pod (2.5)",
+           "Tím 2 a nad (2.5)"]
+    sem, roles, note = cls("44", "1x2 a celkový počet gólov", six)
+    assert engine_market("soccer", sem)[0] == "x:h2h&totals_2.5" and roles["c"] == "draw+under", (sem, note)
+    neg = [
+        (cls("44", "1x2 a celkový počet gólov", six[:5] + ["Tím 2 a nad (3.5)"]), "rôzne čiary alebo nie polová čiara"),
+        (cls("44", "1x2 a celkový počet gólov", [n.replace("2.5", "2") for n in six]),
+         "rôzne čiary alebo nie polová čiara"),
+        (cls("44", "1x2 a celkový počet gólov", six[:5] + ["Tím 3 a nad (2.5)"]), "neočakávané výsledky"),
+        (cls("44", "1x2 a celkový počet gólov", six[:5] + ["Tím 1 a pod (2.5)"]), "duplicitné výsledky"),
+        (cls("42", "výsledok a obaja dajú gól", ["Tím 1 / áno / nie"]), "neočakávané výsledky"),
+        (cls("43", "počet gólov v zápase a obaja dajú gól", ["áno a Nad (2.5)"]), "neočakávané výsledky"),
+        (cls("44", "1x2 a celkový počet bodov", six), "názov typu trhu nesedí s pravidlom"),
+        # dvojtip × góly/BTTS sú prekrývajúce sa výsledky, nie rozklad -> zostávajú bez významu
+        (cls("54", "Dvojtip a počet gólov", ["1X a pod (2.5)", "X2 a nad (2.5)"]), None),
+        (cls("53", "Dvojtip a obaja dajú gól", ["1X / áno", "12 / nie"]), None),
+    ]
+    for (sem, roles, note), why in neg:
+        assert sem is None and roles == {} and (why is None or note == why), (sem, note, why)
+
+
+def test_combo_price_consistency():
+    """Dôkaz významu kombinácií: marginála normalizovaných implied pravdepodobností kombinovaného trhu sa zhoduje
+    so samostatným trhom toho istého zápasu (1/X/2, počet gólov pri rovnakej čiare, BTTS, polčasy) do 3,1 p. b.
+    Prehodené strany alebo nad/pod by dali desiatky p. b."""
+    from ...markets import combo_parts
+    worst, checked = 0.0, 0
+    for _label, fixtures in recorded():
+        for f in fixtures:
+            plain, combos = {}, []
+            for m in f.markets:
+                k = m.semantics and engine_market(f.sport, m.semantics)[0]
+                if not k:
+                    continue
+                sel = {s.role: s.price for s in m.selections if s.role and s.price and s.price > 1}
+                (combos.append((k, sel)) if k.startswith("x:") else plain.setdefault(k, sel))
+            for k, sel in combos:
+                tot = sum(1 / p for p in sel.values())
+                for i, part in enumerate(combo_parts(k)):
+                    ref = plain.get(part)
+                    if not ref:
+                        continue
+                    rtot = sum(1 / p for p in ref.values())
+                    for role, p in ref.items():
+                        marg = sum(1 / q for o, q in sel.items() if o.split("+")[i] == role) / tot
+                        worst, checked = max(worst, abs(marg - 1 / p / rtot)), checked + 1
+    assert checked > 1500 and worst < 0.031, (checked, worst)
 
 # ------------------------------------------------------------------------------------------ adaptér
 

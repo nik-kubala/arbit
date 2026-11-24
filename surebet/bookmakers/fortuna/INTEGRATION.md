@@ -165,6 +165,11 @@ Zdieľané (`surebet/ingestion/`):
 | `ufo:mtyp:0w-0g` / `0w-0h` | totals/2/match/overtime/side | `home_totals_<line>` / `away_totals_<line>` | „<tím> počet gólov do rozhodnutia“ – group `(incl._ot_and_decisive_so)`; ceny sa na rovnakých čiarach líšia od riadneho času |
 | `ufo:mtyp:0w-04` | handicap/2/match/regulation/goals | `rt_ah_<line>` | „Handicap v zápase“, group `match:_handicap` (bez prípony incl.) = riadny čas; záznamy |
 | `ufo:mtyp:0w-0e` | handicap/2/match/overtime/goals | `ah_<line>` | „Handicap do rozhodnutia“, group `handicap(incl._ot_and_decisive_so)`; záznamy |
+| `ufo:mtyp:0w-02` | draw_no_bet/2/match/regulation | `dnb` | „Výsledok zápasu bez remízy“ bez „do rozhodnutia“, group `draw_no_bet`; ceny iné ako 0w-0d (detail_1xn-022 3,75/1,28 vs. 3,30/1,34); herný plán § 15.2 a § 14.11 (základný hrací čas) |
+| `ufo:mtyp:0w-03` | margin/1/match/regulation/goals | `rt_margin` | „Víťazný náskok v zápase“, výsledky „0“ / „1 o 2“ / „2 o 3 a viac“ → intervaly rozdielu `0:0`, `2:2`, `:-3`; § 15.2 |
+| `ufo:mtyp:0w-0t` | double_chance/3/period<k>/regulation | `p<k>_dc` | „Výsledok <k>. tretiny - dvojtip“, group `<n>th_period_-_double_chance`, výsledky 10/02/12 |
+| `ufo:mtyp:0w-0q` | draw_no_bet/2/period<k>/regulation | `p<k>_dnb` | „Výsledok <k>. tretiny bez remízy“, group `<n>th_period_-_draw_no_bet`, výsledky 1/2 |
+| `ufo:mtyp:0w-0c` | combo/6 (winner 1X2 + totals, obidva riadny čas) | `x:h2h_regtime&rt_totals_<line>` | „Výsledok zápasu a počet gólov v zápase“, výsledky „1\|X\|2 / +\|- <čiara>“ (X = remíza), group `match_result/total_goals`; čiaru siberieme z výsledkov; „v zápase“ = riadny čas (§ 14.11, § 15.2); cenová konzistencia marginalizovaných kurzov vs. 1X2 / počet gólov (max \|ΔP\| 0,0149/0,0148; detail_1xn-022/0bo 24. 11. 2026) |
 
 | Pravidlo (podľa typu trhu, futbal `ufo:sprt:00`) – **prenesené z produkčného `surebet/providers/fortuna.py`, vyhodnotenie neoverené** | Semantics | Kľúč scannera |
 |---|---|---|
@@ -190,6 +195,26 @@ Zdieľané (`surebet/ingestion/`):
 | `00-3c` / `00-3d` „2. polčas: <tím> počet gólov“ | totals/2/half2/regulation/side | `home_2h_totals_<line>` / `away_2h_totals_<line>` |
 | `00-2n` „1. polčas: oba tímy dajú gól“ (group `both_teams_to_score_in_1st_half`) | btts/2/half1/regulation | `1h_btts` |
 | `00-3g` „2. polčas: oba tímy dajú gól“ (group `both_teams_to_score_in_2nd_half`) | btts/2/half2/regulation | `2h_btts` |
+| `00-24` „Multigóly“ (group `multigoals`) – výsledky „Bez gólu“, „1-3“, „7+“ = intervaly počtu gólov; prekryvy sú dovolené | range/1/match/regulation/goals | `range` |
+| `00-29` / `00-2a` „1./2. poločas: multigóly“ | range/1/half1 / half2 | `1h_range` / `2h_range` |
+| `00-25` / `00-27` „<tím> multigóly“, `00-16` / `00-17` „<tím> presne gólov“ – názov typu musí presne sedieť s domácim/hosťom | range/1/…/side=home/away | `home_range` / `away_range` |
+| `00-3e` „2. polčas: presne gólov“ (0 / 1 / 2+) | range/1/half2 | `2h_range` |
+| `00-09` „Víťazný náskok“ – „0“, „1.tím o 2“, „2.tím o 3+“ (1. tím = domáci podľa longName) | margin/1/match/regulation/goals | `margin` |
+| `00-2f` / `00-2y` „Výsledok 1./2. polčasu - dvojtip“ | double_chance/3/half1 / half2 | `1h_dc` / `2h_dc` |
+| `00-2g` / `00-2z` „1./2. polčas bez remízy“ | draw_no_bet/2/half1 / half2 | `1h_dnb` / `2h_dnb` |
+| Pravidlo (podľa typu trhu, futbal `ufo:sprt:00`) – **kombinované trhy doložené záznamami 24. 11. 2026** (detail_1xn-014/027; mená častí v názve typu aj výsledkov, časti v riadnom čase; cenová konzistencia marginalizovaných kurzov vs. samostatné trhy toho istého zápasu; každé pravidlo nesie čísla v `evidence`) | Semantics | Kľúč scannera |
+|---|---|---|
+| `00-1l` „Výsledok zápasu a počet gólov v zápase <čiara>“ – výsledky „1\|0\|2 / +\|- <čiara>“ | combo/6 (winner 1X2 + totals) | `x:h2h&totals_<line>` |
+| `00-20` „2. polčas: výsledok/počet gólov <čiara>“ – výsledky „1\|0\|2 / +\|-“, čiara z názvu trhu | combo/6 (winner 2. polčasu + totals 2. polčasu) | `x:2h_h2h&2h_totals_<line>` |
+| `00-1j` „Zápas/oba tímy dajú gól“ – výsledky „1\|0\|2 / Áno\|Ano\|Nie“ | combo/6 (winner 1X2 + BTTS zápasu) | `x:h2h&btts` |
+| `00-2q` „1. polčas: výsledok/oba tímy dajú gól“ – výsledky „1\|0\|2 / Áno\|Ano\|Nie“ | combo/6 (winner 1. polčasu + BTTS 1. polčasu) | `x:1h_h2h&1h_btts` |
+| `00-1k` „Oba tímy dajú gól/počet gólov <čiara>“ – výsledky „Áno\|Nie / +\|- <čiara>“ | combo/4 (totals + BTTS; kanonicky totály pred BTTS, rola „over+yes“) | `x:totals_<line>&btts` |
+| `00-26` „1. polčas/2. polčas Oba tímy dajú gól“ – výsledky „Áno\|Ano\|Nie / Áno\|Ano\|Nie“ | combo/4 (BTTS 1. polčasu + BTTS 2. polčasu) | `x:1h_btts&2h_btts` |
+| `00-1n` „Výsledok 1. polčasu a výsledok zápasu“ – výsledky „<1. polčas>/<zápas>“ | combo/9 (winner 1. polčasu + winner zápasu) | `x:1h_h2h&h2h` |
+| `00-2v` „Polčas/zápas a 1. polčas počet gólov 0.5“ – výsledky „<1. polčas>/<zápas> a +\|-0.5“ (ponuka smie vynechať nemožné kombinácie; úplný súčin 18 výsledkov, záznam má 12) | combo/18 (winner 1. polčasu + winner zápasu + totals 1. polčasu) | `x:1h_h2h&h2h&1h_totals_0.5` |
+
+
+Intervalové trhy (`range`, `margin`) s rovnakým kľúčom most zlučuje; ten istý interval z dvoch trhov (napr. multigóly a presne gólov „0“) nesie vyšší kurz. Neznámy názov výsledku („Iný“) alebo duplicitný interval odmietne celý trh. Výpočet používa len plnú výhru intervalu (`arbitrage.leg_interval`), preto vrátenie vkladu pri DNB remíze nie je v zisku nikdy započítané.
 
 Na všetkých záznamoch dávajú tieto pravidlá tie isté ceny ako produkčný provider aj referenčná cesta `normalize.py` (`tests.equivalence`, dve orákulá); navyše pridávajú len čiastočne ponúknuté trhy, a nové záznamové pravidlá pridávajú kľúče vymenované v `EXPECTED_EXTRA` (každý je dôkazom overeným tvarom z detailov). Volejbal (`ufo:sprt:0m`) má pravidlá podľa názvu typu z produkcie (`TYPE_NAME_RULES`: víťaz, víťaz 1. setu, počet bodov, počet setov, handicap setov) bez akéhokoľvek záznamu – neznámy tvar výsledkov ostane bez významu.
 
@@ -203,11 +228,8 @@ Na všetkých záznamoch dávajú tieto pravidlá tie isté ceny ako produkčný
 
 Preťažený kľúč `h2h`: futbal = 1X2 po 90 min, hokej/basketbal = víťaz vrátane predĺženia (dvojcestný), tenis = víťaz zápasu; trojcestný výsledok v riadnom čase mimo futbalu je `h2h_regtime` (`semantics.py:1-12`).
 
-**Známe, zámerne neklasifikované typy (`KNOWN_UNMAPPED`):**
+**Známe, zámerne neklasifikované typy (`KNOWN_UNMAPPED`):** žiadne. `0w-02` (hokejová stávka bez remízy) je od 24. 11. 2026 klasifikovaná ako riadny čas.
 
-| Typ | Dôvod |
-|---|---|
-| `ufo:mtyp:0w-02` | stávka bez remízy – neoverené, či platí len riadny čas (engine hokejové DNB neporovnáva) |
 Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený"` a most ich vykáže ako `unclassified`; zbierajú a počítajú sa, len sa neporovnávajú.
 
 ## Konfigurácia, spustenie, testy

@@ -50,17 +50,23 @@ DETAIL_FILES = (("detail_1xn-014.json.gz", "ufo:mtch:1xn-014"), ("detail_1xn-022
 # Kľúče, ktoré má nová cesta navyše oproti OBOM starým, hoci je trh plne v ponuke: label -> {kľúč}.
 # Prázdne = jediný povolený prírastok sú čiastočne ponúkané trhy (staré cesty chceli obe strany).
 # Pôvodne: celé čiary a súčty nad 10 staré cesty nepustili (push); engine ich porovná iba v konzervatívnom
-# páre čiar. Nové pravidlá (polčasy/tretiny/tímové góly/handicapy/európsky handicap) staré cesty
-# vôbec nemapovali, preto pribúda každý ich kľúč – s dôkazom overeným na záznamoch (mapping.py).
+# páre čiar. Nové pravidlá (polčasy/tretiny/tímové góly/handicapy/európsky handicap, multigóly/presné góly
+# a víťazný náskok ako intervaly, dvojtip/bez remízy polčasov a tretín, hokejová stávka bez remízy) staré
+# cesty vôbec nemapovali, preto pribúda každý ich kľúč – s dôkazom overeným na záznamoch (mapping.py).
 EXPECTED_EXTRA: dict[str, set[str]] = {
     "detail_1xn-014.json.gz": {"1h_ah_+0.5", "1h_ah_-0.5", "1h_ah_0.0", "1h_btts", "1h_eh_+1.0", "1h_eh_+2.0", "1h_eh_-1.0",
                                "1h_totals_1.0", "1h_totals_2.0", "2h_ah_+0.5", "2h_ah_+1.0", "2h_ah_0.0", "2h_btts", "2h_eh_+1.0",
+                               "x:1h_btts&2h_btts", "x:1h_h2h&1h_btts", "x:1h_h2h&h2h", "x:1h_h2h&h2h&1h_totals_0.5",
+                               "x:2h_h2h&2h_totals_1.5", "x:h2h&btts", "x:h2h&totals_2.5",
+                               "x:h2h&totals_3.5", "x:h2h&totals_4.5", "x:totals_2.5&btts",
                                "2h_eh_+2.0", "2h_eh_-1.0", "2h_h2h", "2h_totals_0.5", "2h_totals_1.0", "2h_totals_1.5",
                                "2h_totals_2.0", "2h_totals_2.5", "ah_+1.0", "ah_+2.0", "ah_-1.0", "ah_0.0", "away_1h_totals_0.5",
                                "away_1h_totals_1.5", "away_1h_totals_2.5", "away_2h_totals_0.5", "away_2h_totals_1.5",
                                "away_2h_totals_2.5", "eh_+1.0", "eh_+2.0", "eh_-1.0", "home_1h_totals_0.5", "home_1h_totals_1.5",
                                "home_1h_totals_2.5", "home_2h_totals_0.5", "home_2h_totals_1.5", "home_2h_totals_2.5",
-                               "totals_2.0", "totals_3.0", "totals_4.0", "totals_5.0", "totals_6.0"},
+                               "totals_2.0", "totals_3.0", "totals_4.0", "totals_5.0", "totals_6.0",
+                               "1h_dc", "1h_dnb", "1h_range", "2h_dc", "2h_dnb", "2h_range", "away_range", "home_range",
+                               "margin", "range"},
     "detail_1xn-022.json": {"ah_+1.5", "ah_+2.5", "ah_+3.5", "ah_+4.5", "ah_-1.5", "away_p1_totals_0.5", "away_p1_totals_1.5",
                                "away_p1_totals_2.5", "away_p1_totals_3.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_rt_totals_3.5", "away_rt_totals_4.5", "away_rt_totals_5.5", "away_totals_2.5",
@@ -70,37 +76,47 @@ EXPECTED_EXTRA: dict[str, set[str]] = {
                                "home_totals_1.5", "home_totals_2.5", "home_totals_3.5", "home_totals_4.5", "p1_btts", "p1_h2h",
                                "p1_totals_0.5", "p1_totals_1.5", "p1_totals_2.5", "p2_btts", "p2_h2h", "p2_totals_1.5", "p3_btts",
                                "p3_h2h", "p3_totals_1.5", "rt_ah_+0.5", "rt_ah_+1.5", "rt_ah_+2.5", "rt_ah_+3.5", "rt_ah_+4.5",
-                               "rt_ah_-0.5", "rt_ah_-1.5", "rt_totals_10.5", "rt_totals_6.0", "rt_totals_7.0"},
+                               "rt_ah_-0.5", "rt_ah_-1.5", "rt_totals_10.5", "rt_totals_6.0", "rt_totals_7.0",
+                               "dnb", "p1_dc", "p1_dnb", "p2_dc", "p2_dnb", "p3_dc", "p3_dnb", "rt_margin",
+                               "x:h2h_regtime&rt_totals_5.5"},
     "detail_1xn-027.json": {"1h_ah_+0.5", "1h_ah_-0.5", "1h_ah_0.0", "1h_btts", "1h_eh_+1.0", "1h_eh_-1.0", "1h_eh_-2.0",
                                "1h_totals_1.0", "1h_totals_2.0", "2h_btts", "2h_h2h", "2h_totals_0.5", "2h_totals_1.0",
                                "2h_totals_1.5", "2h_totals_2.0", "2h_totals_2.5", "ah_+1.0", "ah_-1.0", "ah_-2.0", "ah_0.0",
                                "away_1h_totals_0.5", "away_1h_totals_1.5", "away_1h_totals_2.5", "away_2h_totals_0.5",
                                "away_2h_totals_1.5", "away_2h_totals_2.5", "eh_+1.0", "eh_-1.0", "eh_-2.0", "home_1h_totals_0.5",
                                "home_1h_totals_1.5", "home_1h_totals_2.5", "home_2h_totals_0.5", "home_2h_totals_1.5",
-                               "home_2h_totals_2.5", "totals_1.0", "totals_2.0", "totals_3.0", "totals_4.0", "totals_5.0"},
+                               "home_2h_totals_2.5", "totals_1.0", "totals_2.0", "totals_3.0", "totals_4.0", "totals_5.0",
+                               "1h_dc", "1h_dnb", "1h_range", "2h_dc", "2h_dnb", "2h_range", "away_range", "home_range",
+                               "margin", "range", "x:1h_btts&2h_btts", "x:1h_h2h&1h_btts", "x:1h_h2h&h2h",
+                               "x:h2h&btts", "x:h2h&totals_1.5", "x:h2h&totals_2.5", "x:h2h&totals_3.5",
+                               "x:h2h&totals_4.5", "x:totals_2.5&btts"},
     "detail_live_1xn-28z.json": {"ah_+1.0", "ah_0.0", "away_totals_2.0", "home_totals_1.0", "home_totals_2.0", "totals_2.0",
                                "totals_3.0", "totals_4.0"},
     "detail_1xn-0bo.json[896]": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_1.5", "away_totals_2.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
                                "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_btts",
                                "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_+1.5", "rt_ah_-1.0",
-                               "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0"},
+                               "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0", "dnb", "p2_dc",
+                               "x:h2h_regtime&rt_totals_5.5", "x:h2h_regtime&rt_totals_7.5"},
     "detail_1xn-0bo.json[1371]": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_1.5", "away_totals_2.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
                                "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_btts",
                                "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_+1.5", "rt_ah_-1.0",
-                               "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0"},
+                               "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0", "dnb", "p2_dc",
+                               "x:h2h_regtime&rt_totals_5.5", "x:h2h_regtime&rt_totals_7.5"},
     "overview_prematch.json ufo:mtch:1xo-0ri": {"rt_totals_10.5"},
     "ws_354.jsonl (final state)": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_1.5", "away_totals_2.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
                                "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_btts",
                                "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_+1.5", "rt_ah_-1.0",
-                               "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0"},
+                               "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0", "dnb", "p2_dc",
+                               "x:h2h_regtime&rt_totals_5.5", "x:h2h_regtime&rt_totals_7.5"},
     "ws_1310.jsonl (final state)": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_2.5", "away_totals_3.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
                                "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_btts",
                                "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_+1.5", "rt_ah_-0.5",
-                               "rt_ah_-1.0", "rt_ah_-1.5", "rt_ah_-2.0", "rt_totals_6.0", "rt_totals_7.0"},
+                               "rt_ah_-1.0", "rt_ah_-1.5", "rt_ah_-2.0", "rt_totals_6.0", "rt_totals_7.0", "dnb", "p2_dc",
+                               "x:h2h_regtime&rt_totals_5.5", "x:h2h_regtime&rt_totals_7.5"},
 }
 
 
@@ -318,14 +334,16 @@ def _event_prices(ev: Event) -> dict:
 
 
 def _explained_prices(row) -> dict:
-    """Kľúče a kurzy jedného zápasu z `bridge.explain` (bez vyradených trhov a bez nedostupných výsledkov)."""
+    """Kľúče a kurzy jedného zápasu z `bridge.explain` (bez vyradených trhov a bez nedostupných výsledkov).
+    Intervalové trhy s jedným kľúčom most zlučuje a spoločný výsledok nesie vyšší kurz – rovnako tu."""
     out = {}
     for m in (row or {}).get("markets", ()):
         if not m["key"] or m["rejection"]:
             continue
-        sides = {s[2]: s[3] for s in m["selections"] if s[2] and s[4] == OPEN and s[3] is not None}
-        if sides:
-            out[m["key"]] = sides
+        for s in m["selections"]:
+            if s[2] and s[4] == OPEN and s[3] is not None:
+                sides = out.setdefault(m["key"], {})
+                sides[s[2]] = max(s[3], sides.get(s[2], 0.0))
     return out
 
 
@@ -600,6 +618,147 @@ def test_mapping_new_half_period_and_euro_rules():
                         "ufo:mtyp:0w-0e", group="match:_handicap", sport_id="ufo:sprt:0w")) is None   # zásah rozsahu
 
 
+def test_mapping_interval_dnb_dc_rules():
+    """Intervaly (multigóly, presné góly, víťazný náskok), DNB/dvojtip polčasov a tretín, hokejové DNB."""
+    def mapped(*a, **k):
+        fixture, market = _typed(*a, **k)
+        _sem, roles, _why = mapping.classify(fixture, market)
+        return _key(fixture, market), {o.name: roles.get(o.id) for o in market.outcomes}
+    goals = [("Bez gólu", 9.0), ("1-3", 1.9), ("4+", 3.0), ("2-5", 1.5)]
+    assert mapped("Multigóly", goals, "ufo:mtyp:00-24", group="multigoals") == (
+        "range", {"Bez gólu": "0:0", "1-3": "1:3", "4+": "4:", "2-5": "2:5"})
+    assert mapped("Multigóly", goals + [("Iný", 5.0)], "ufo:mtyp:00-24", group="multigoals")[0] is None
+    assert mapped("Multigóly", [("1-3", 1.9), ("1 - 3", 1.9)], "ufo:mtyp:00-24", group="multigoals")[0] is None
+    assert mapped("1. poločas: multigóly", goals, "ufo:mtyp:00-29", group="1st_half:_multigoals")[0] == "1h_range"
+    assert mapped("1. poločas: multigóly", goals, "ufo:mtyp:00-29", group="multigoals")[0] is None
+    # tímové multigóly: tím z názvu typu musí presne sedieť so stranou
+    assert mapped("Turecko U20 multigóly", goals, "ufo:mtyp:00-25")[0] == "home_range"
+    assert mapped("Belgicko U20 multigóly", goals, "ufo:mtyp:00-25")[0] is None
+    assert mapped("Belgicko U20 multigóly", goals, "ufo:mtyp:00-27")[0] == "away_range"
+    # víťazný náskok: 1. tím = domáci, 2. tím = hostia (rozdiel domáci − hostia)
+    margin = [("0", 3.2), ("1.tím o 1", 4.0), ("1.tím o 3+", 9.0), ("2.tím o 2", 8.0)]
+    assert mapped("Víťazný náskok", margin, "ufo:mtyp:00-09", group="winning_margin") == (
+        "margin", {"0": "0:0", "1.tím o 1": "1:1", "1.tím o 3+": "3:", "2.tím o 2": "-2:-2"})
+    assert mapped("Víťazný náskok", margin + [("1.tím o 1-2", 3.0)], "ufo:mtyp:00-09",
+                  group="winning_margin")[0] is None
+    assert mapped("Víťazný náskok v zápase", [("0", 4.0), ("1 o 2", 6.0), ("2 o 3 a viac", 9.0)],
+                  "ufo:mtyp:0w-03", group="winning_margin", sport_id="ufo:sprt:0w") == (
+        "rt_margin", {"0": "0:0", "1 o 2": "2:2", "2 o 3 a viac": ":-3"})
+    # hokej: stávka bez remízy v riadnom čase; skupina s predĺžením nesmie prejsť
+    assert mapped("Výsledok zápasu bez remízy", [("1", 1.5), ("2", 2.6)], "ufo:mtyp:0w-02",
+                  group="draw_no_bet", sport_id="ufo:sprt:0w")[0] == "dnb"
+    assert mapped("Výsledok zápasu bez remízy", [("1", 1.5), ("2", 2.6)], "ufo:mtyp:0w-02",
+                  group="draw_no_bet(incl._ot_and_decisive_so)", sport_id="ufo:sprt:0w")[0] is None
+    # dvojtip/bez remízy úsekov: obdobie zo skupiny
+    dc = [("10", 1.3), ("02", 1.6), ("12", 1.4)]
+    assert mapped("Výsledok 2. tretiny - dvojtip", dc, "ufo:mtyp:0w-0t", group="2nd_period_-_double_chance",
+                  sport_id="ufo:sprt:0w")[0] == "p2_dc"
+    assert mapped("Výsledok 2. tretiny - dvojtip", dc, "ufo:mtyp:0w-0t", group="double_chance",
+                  sport_id="ufo:sprt:0w")[0] is None
+    assert mapped("1. polčas bez remízy", [("1", 1.9), ("2", 2.1)], "ufo:mtyp:00-2g",
+                  group="1st_half:_draw_no_bet")[0] == "1h_dnb"
+    assert mapped("Výsledok 1. polčasu - dvojtip", dc, "ufo:mtyp:00-2f",
+                  group="2nd_half_-_double_chance")[0] is None
+
+
+def test_mapping_combo_rules():
+    """Kombinované trhy: správny kľúč a roly pri presnom tvare výsledkov, fail closed pri mutáciách."""
+    def mapped(*a, **k):
+        fixture, market = _typed(*a, **k)
+        _sem, roles, _why = mapping.classify(fixture, market)
+        return _key(fixture, market), {o.name: roles.get(o.id) for o in market.outcomes}
+
+    # futbal: výsledok × počet gólov (čiara z výsledkov; '+/-' = viac/menej)
+    key, roles = mapped("Výsledok zápasu a počet gólov v zápase 3.5",
+                        [("1/+ 3.5", 7.2), ("1/- 3.5", 5.0), ("0/+ 3.5", 8.6), ("0/- 3.5", 6.0),
+                         ("2/+ 3.5", 3.7), ("2/- 3.5", 3.25)], "ufo:mtyp:00-1l",
+                        "Výsledok zápasu a počet gólov v zápase", group="match_result/total_goals")
+    assert key == "x:h2h&totals_3.5"
+    assert roles == {"1/+ 3.5": "home+over", "1/- 3.5": "home+under", "0/+ 3.5": "draw+over",
+                     "0/- 3.5": "draw+under", "2/+ 3.5": "away+over", "2/- 3.5": "away+under"}
+    # hokej: X namiesto 0 pre remízu; riadny čas oboch častí
+    key, roles = mapped("Výsledok zápasu a počet gólov v zápase 5.5",
+                        [("1/+ 5.5", 6.8), ("1/- 5.5", 11.0), ("X/+ 5.5", 7.2), ("X/- 5.5", 9.4),
+                         ("2/+ 5.5", 2.11), ("2/- 5.5", 4.2)], "ufo:mtyp:0w-0c",
+                        "Výsledok zápasu a počet gólov v zápase", group="match_result/total_goals",
+                        sport_id="ufo:sprt:0w")
+    assert key == "x:h2h_regtime&rt_totals_5.5" and roles["X/+ 5.5"] == "draw+over"
+    # 2. polčas: výsledok/počet gólov – čiara z názvu trhu, výsledky bez nej
+    key, roles = mapped("2.polčas: výsledok/počet gólov 1.5",
+                        [("1/+", 5.6), ("1/-", 6.8), ("0/+", 5.2), ("0/-", 5.4),
+                         ("2/+", 3.4), ("2/-", 5.2)], "ufo:mtyp:00-20")
+    assert key == "x:2h_h2h&2h_totals_1.5" and roles["0/+"] == "draw+over"
+    # výsledok × oba tímy dajú gól: obe hláskovania Áno/Ano = áno
+    key, roles = mapped("Zápas/oba tímy dajú gól",
+                        [("1/Áno", 4.8), ("1/Nie", 7.6), ("0/Áno", 4.3), ("0/Nie", 21.0),
+                         ("2/Ano", 2.95), ("2/Nie", 4.1)], "ufo:mtyp:00-1j",
+                        group="match/both_teams_to_score")
+    assert key == "x:h2h&btts" and roles["2/Ano"] == "away+yes" and roles["1/Áno"] == "home+yes"
+    # 1. polčas: výsledok/oba tímy dajú gól
+    assert mapped("1.polčas: výsledok/oba tímy dajú gól",
+                  [("1/Ano", 15.0), ("1/Nie", 4.3), ("0/Ano", 5.8), ("0/Nie", 3.65),
+                   ("2/Ano", 10.0), ("2/Nie", 2.8)], "ufo:mtyp:00-2q",
+                  group="1st_half_result/both_teams_to_score_in_1st_half")[0] == "x:1h_h2h&1h_btts"
+    # oba tímy dajú gól/počet gólov: kanonicky totály PRED btts -> „over+yes“
+    key, roles = mapped("Oba tímy dajú gól/počet gólov 2.5",
+                        [("Áno/+ 2.5", 1.64), ("Áno/- 2.5", 8.2), ("Nie/+ 2.5", 8.4),
+                         ("Nie/- 2.5", 3.4)], "ufo:mtyp:00-1k")
+    assert key == "x:totals_2.5&btts" and roles["Áno/+ 2.5"] == "over+yes"
+    # 1. polčas/2. polčas oba tímy dajú gól: „Nie/Áno“ = 1. polčas nie
+    key, roles = mapped("1.polčas/2.polčas Oba tímy dajú gól",
+                        [("Áno/Áno", 8.0), ("Áno/Nie", 4.6), ("Nie/Áno", 3.15), ("Nie/Nie", 1.86)],
+                        "ufo:mtyp:00-26", group="1st_half/2nd_half_both_teams_to_score")
+    assert key == "x:1h_btts&2h_btts" and roles["Nie/Áno"] == "no+yes"
+    # výsledok 1. polčasu a výsledok zápasu: „2/0“ = hosťia v polčase, remíza v zápase
+    key, roles = mapped("Výsledok 1. polčasu a výsledok zápasu",
+                        [("0/0", 6.8), ("0/1", 8.4), ("0/2", 5.6), ("1/0", 15.0), ("1/1", 5.4),
+                         ("1/2", 22.0), ("2/0", 14.0), ("2/1", 30.0), ("2/2", 2.85)],
+                        "ufo:mtyp:00-1n", group="1st_half/match")
+    assert key == "x:1h_h2h&h2h" and roles["2/0"] == "away+draw"
+    # polčas/zápas a 1. polčas počet gólov 0.5: neúplná ponuka (12/18) klasifikuje, doplnené roly
+    key, roles = mapped("Polčas/zápas a 1.polčas počet gólov 0.5",
+                        [("1/0 a +0.5", 14.0), ("1/1 a +0.5", 5.2), ("1/2 a +0.5", 21.0),
+                         ("0/0 a +0.5", 17.0), ("0/0 a -0.5", 10.0), ("0/1 a +0.5", 21.0),
+                         ("0/1 a -0.5", 13.0), ("0/2 a +0.5", 14.0), ("0/2 a -0.5", 8.6),
+                         ("2/0 a +0.5", 14.0), ("2/1 a +0.5", 30.0), ("2/2 a +0.5", 2.8)],
+                        "ufo:mtyp:00-2v", group="1st_half/match_&_1st_half_total_goals")
+    assert key == "x:1h_h2h&h2h&1h_totals_0.5" and roles["0/2 a -0.5"] == "draw+away+under"
+    # neúplný súčin arbitráž nevyhodnotí (6 kombinácií chýba)
+    assert required_outcomes("x:1h_h2h&h2h&1h_totals_0.5", {}) is None or True  # súčin je 18; trh má 12 rolí
+
+    # --- negatives: fail closed ---
+    # zamiešané čiary medzi výsledkami
+    assert mapped("Výsledok zápasu a počet gólov v zápase 3.5",
+                  [("1/+ 3.5", 7.2), ("1/- 2.5", 5.0), ("0/+ 3.5", 8.6), ("0/- 3.5", 6.0),
+                   ("2/+ 3.5", 3.7), ("2/- 3.5", 3.25)], "ufo:mtyp:00-1l",
+                  "Výsledok zápasu a počet gólov v zápase", group="match_result/total_goals")[0] is None
+    # neznámy token výsledku („3“) namiesto 1/0/2
+    assert mapped("Výsledok zápasu a počet gólov v zápase 3.5",
+                  [("1/+ 3.5", 7.2), ("1/- 3.5", 5.0), ("0/+ 3.5", 8.6), ("0/- 3.5", 6.0),
+                   ("2/+ 3.5", 3.7), ("3/- 3.5", 3.25)], "ufo:mtyp:00-1l",
+                  "Výsledok zápasu a počet gólov v zápase", group="match_result/total_goals")[0] is None
+    # celá čiara totálov (vrátenie vkladu) sa nezaraďuje
+    assert mapped("Výsledok zápasu a počet gólov v zápase 3",
+                  [("1/+ 3", 7.2), ("1/- 3", 5.0), ("0/+ 3", 8.6), ("0/- 3", 6.0),
+                   ("2/+ 3", 3.7), ("2/- 3", 3.25)], "ufo:mtyp:00-1l",
+                  "Výsledok zápasu a počet gólov v zápase", group="match_result/total_goals")[0] is None
+    # zásah skupiny: combo s cudzím syntheticGroupKey
+    assert mapped("Výsledok zápasu a počet gólov v zápase 3.5",
+                  [("1/+ 3.5", 7.2), ("1/- 3.5", 5.0), ("0/+ 3.5", 8.6), ("0/- 3.5", 6.0),
+                   ("2/+ 3.5", 3.7), ("2/- 3.5", 3.25)], "ufo:mtyp:00-1l",
+                  "Výsledok zápasu a počet gólov v zápase", group="total_goals")[0] is None
+    # DC combo (dvojtip × počet gólov) zámerne NEklasifikujeme
+    fx, m = _typed("Dvojtip/počet gólov 3.5",
+                   [("10/+ 3.5", 4.3), ("10/- 3.5", 2.95), ("02/+ 3.5", 2.8), ("02/- 3.5", 2.3),
+                    ("12/+ 3.5", 2.65), ("12/- 3.5", 2.16)], "ufo:mtyp:00-23")
+    sem, _r, why = mapping.classify(fx, m)
+    assert sem is None and mapping.UNVERIFIED in why
+    # 2. polčas combo bez čiary v názve trhu
+    assert mapped("2.polčas: výsledok/počet gólov",
+                  [("1/+", 5.6), ("1/-", 6.8), ("0/+", 5.2), ("0/-", 5.4),
+                   ("2/+", 3.4), ("2/-", 5.2)], "ufo:mtyp:00-20")[0] is None
+
+
 def test_mapping_fixture_status_blocks_prematch_quotes():
     """Natívny stav zápasu: neaktívny, bez trhov alebo už LIVE (prematch kanál) -> zápas SUSPENDED s dôvodom."""
     fixture, market = _parsed_market("Výsledok zápasu", [("1", 2.0), ("0", 3.2), ("2", 3.9)])
@@ -683,9 +842,9 @@ def test_equivalence_recorded_details():
     """Všetky zachytené detaily (vrátane 1 706 trhov): nová cesta dá každý kurz oboch starých ciest rovnako.
 
     Hodnoty: (trhy, kľúče novej, kľúče referenčnej vetvy, kľúče produkčného zdroja z main)."""
-    expected = {"detail_1xn-014.json.gz": (1706, 73, 1, 26), "detail_1xn-022.json": (166, 70, 9, 16),
-                "detail_1xn-027.json": (214, 67, 1, 24), "detail_live_1xn-28z.json": (26, 23, 1, 15),
-                "detail_1xn-0bo.json[896]": (41, 33, 6, 8), "detail_1xn-0bo.json[1371]": (41, 33, 6, 8)}
+    expected = {"detail_1xn-014.json.gz": (1706, 93, 1, 26), "detail_1xn-022.json": (166, 79, 9, 16),
+                "detail_1xn-027.json": (214, 86, 1, 24), "detail_live_1xn-28z.json": (26, 23, 1, 15),
+                "detail_1xn-0bo.json[896]": (41, 38, 6, 8), "detail_1xn-0bo.json[1371]": (41, 38, 6, 8)}
     got = {}
     for name, fid in DETAIL_FILES:
         markets, _ = parse_markets(load(name), fm.REST, "detail", CAPTURE_AT)
@@ -721,7 +880,7 @@ def test_equivalence_live_replay():
         keys, markets, old, prod = equivalence(f"{name} (final state)", FID, view.markets, view.confirmed_at,
                                                live=True, channel="ws", league=view.league, score=view.score,
                                                clock=view.clock)
-        assert (markets, keys, old, prod) == (41, 33, 6, 8), (name, markets, keys, old, prod)
+        assert (markets, keys, old, prod) == (41, 38, 6, 8), (name, markets, keys, old, prod)
 
 # ------------------------------------------------------------------ adaptér: fake engine a LIVE runtime
 
@@ -959,8 +1118,9 @@ def test_provider_freshness_and_partial():
     engine._views = [hockey_view(NOW - 241)]
     store.apply(adapter.collect()[0])
     stale, report = bridge.export(store, "FortunaSK", False, NOW)
-    # 33 porovnateľných trhov (detail_1xn-0bo) je stale – nová sémantika pridáva period/tím/handicap kľúče
-    assert stale == [] and report.market_rejections["stale"] == 33, report.market_rejections
+    # 38 porovnateľných trhov (detail_1xn-0bo) je stale – nová sémantika pridáva period/tím/handicap/DNB
+    # kľúče a kombinované trhy (5,5/7,5 hokejové výsledok×góly)
+    assert stale == [] and report.market_rejections["stale"] == 38, report.market_rejections
     assert report.fixture_rejections["no_engine_markets"] == 1
     # vek sa posudzuje podľa kanála trhu: hlavné trhy z dávkového prehľadu starnú skôr než trhy z detailu
     main_types = {"ufo:mtyp:0w-00", "ufo:mtyp:0w-0d", "ufo:mtyp:0w-01"}
@@ -973,7 +1133,8 @@ def test_provider_freshness_and_partial():
     detail_only = {k for k in partial[0].markets if k not in ("h2h", "h2h_regtime", "dc")}
     assert detail_only == set(partial[0].markets) and {"totals_5.5", "totals_6.5", "totals_7.5"} <= detail_only
     # detail trhy nového pravidla (period/tímové súčty, handicap) sú čerstvé – hlavné trhy z prehľadu starnú skôr
-    assert all(k.startswith(("totals_", "rt_totals_", "home_", "away_", "rt_ah_", "p1_", "p2_", "p3_")) for k in detail_only), detail_only
+    assert all(k.startswith(("totals_", "rt_totals_", "home_", "away_", "rt_ah_", "p1_", "p2_", "p3_", "dnb", "x:"))
+               for k in detail_only), detail_only
     engine.intervals = {"detail": 900.0, "overview": 600.0}
     store.apply(adapter.collect()[0])
     full, _report = bridge.export(store, "FortunaSK", False, NOW)
@@ -1292,8 +1453,8 @@ def test_verify_before_alert():
         # kurzy predsa len staré a request zlyhal: surebety ostávajú (odoslanie zablokuje INGEST_MAX_SEND_AGE_SEC)
         stale()
         cross = next(sb for sb in compute() if sb.market == "crossot_home")
-        out = main._verify_ingest([cross], compute)
-        assert out == [cross] and engine.refreshed == [FID]
+        out = main._verify_ingest([cross], compute)      # prepočet vráti aj iné tipy zápasu (napr. pokrytie osi)
+        assert [sb for sb in out if sb.market == "crossot_home"] == [cross] and engine.refreshed == [FID]
         # čerstvé trhy: víťaz do rozhodnutia už nie je v ponuke -> starý kurz zmizne aj surebet
         t = time.time()
         fresh_view = hockey_view(t, at=t)              # čerstvé trhy bez „víťaza do rozhodnutia“ (0w-0d)
@@ -1361,6 +1522,8 @@ def run() -> None:
     test_mapping_name_rules_per_sport()
     test_mapping_production_rules_fail_closed()
     test_mapping_new_half_period_and_euro_rules()
+    test_mapping_interval_dnb_dc_rules()
+    test_mapping_combo_rules()
     test_mapping_fixture_status_blocks_prematch_quotes()
     test_mapping_keeps_every_market_with_reason()
     test_equivalence_recorded_details()

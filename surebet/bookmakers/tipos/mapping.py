@@ -10,14 +10,15 @@ Pravidlá vyhodnotenia: herný plán kurzových stávok (https://hp.etipos.sk/ku
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Mapping
 
-from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE,
-                                   OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market,
-                                   Selection, Semantics)
+from ...ingestion.contract import (BTTS, CLOSED, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH,
+                                   NOT_APPLICABLE, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS,
+                                   WINNER, Fixture, Market, Selection, Semantics, interval_role)
 
 # ID športu z katalógu GetWebStandardCategories (= DisciplineID v LIVE). 164 Elektronický futbal zámerne nie.
 SPORTS: dict[str, str] = {"28": "soccer", "31": "icehockey", "2": "tennis", "5": "basketball", "41": "volleyball",
@@ -25,6 +26,7 @@ SPORTS: dict[str, str] = {"28": "soccer", "31": "icehockey", "2": "tennis", "5":
 SCORE_SPORTS = {"soccer"}       # skóre „1:2“ -> „1-2“ len tam, kde sa porovnáva s inými zdrojmi (matcher)
 URL = "https://tipkurz.etipos.sk/zapas/{}"
 NAMES, OVER_UNDER, LINES, EU_LINE = "names", "over_under", "handicap", "handicap_3"
+INTERVALS = "intervals"       # intervalový trh: rolu výsledku nesie parser „od:do“; zvyšok = bez roly
 # OfferItemState z app.min.js: 0 None, 1 Created, 2 Opened, 3 Suspended, 4 Closed (zápas, typ, detail aj kurz)
 _OPEN_STATES, _CLOSED_STATE = (0, 2), 4
 
@@ -39,7 +41,26 @@ E_BTTS = f"{_HP} čl. 11 písm. h: gól oboch súperov; čl. 14: riadny čas"
 E_OT = (f"názov typu výslovne „vrátane predĺženia (a nájazdov)“ = výnimka podľa {_HP} čl. 11/14; "
         f"z nájazdov sa počíta len rozhodujúci gól (čl. 14 písm. g)")
 E_SETS = f"{_HP} čl. 14 písm. b: šport bez pevného času – po predpísanom počte setov/bodov"
-E_DNB = "legacy: surebet/providers/tipos.py:299, vyhodnotenie neoverené (herný plán stávku bez remízy nedefinuje)"
+E_DNB = ("herný plán „Stávku bez remízy“ nedefinuje (čl. 11/6 hovorí len o 1/X/2 a dvojtype); pre scanner sú "
+         "rozhodujúce stavy plnej výhry = víťazstvo tímu v riadnom čase (čl. 14/2a + 14/7; trhy s predĺžením "
+         "má Tipos v názve výslovne „vrátane predĺženia“, tu taký nie je); legacy "
+         "surebet/providers/tipos.py:299; záznamy 17. 11. 2026: kurz DNB < kurz 1/X/2 tej istej strany "
+         "v 104/104 prípadoch; hokej 19 zápasov: DNB kurzy konzistentné s kurzmami 1/X/2 tej istej "
+         "stávkovky po odčítaní remízy (±2,5 %; obe strany zdieľajú remízovú nohu – kontrola "
+         "konzistencie ponuky, nie nezávislé vyhodnotenie)")
+E_MARGIN = (f"{_HP} čl. 11/8/a (víťazný rozdiel: o minimálne alebo presne N gólov), čl. 14/2a + 14/7 (riadny "
+            f"čas); „Tím1/Tím2“ = domáci/hostia (E_TIM nižšie); záznamy 17. 11. 2026: lacnejšia strana "
+            f"„o 1“/„o 1-5“ sedí s favoritom 1/X/2 v 53/53 kontextoch; kurz „X“ sa od „X“ typu 19 "
+            f"neodlišuje viac než o 0,45")
+E_MARGIN_OT = (f"{_HP} čl. 11/8/a; názov typu výslovne „vrátane predlženia“ (ako typy 13/182/183); záznamy "
+               f"17. 11. 2026: lacnejšia strana „o 1-5“/„o 6+“ sedí s favoritom typu 19 v 10/10 basketbalových "
+               f"zápasoch")
+E_RANGE = (f"{_HP} čl. 11/8/h (stávky na počet gólov), čl. 14/7 (riadny čas); záznamy 17. 11. 2026: kurz "
+           f"„Presný počet gólov“ „0“ == kurz „Celkový počet gólov“ „Pod (0.5)“ v 57/57 trhoch, "
+           f"„Rozpätie gólov“ „0-1“ == „Pod (1.5)“ v 38/38")
+E_RANGE_TEAM = (f"{_HP} čl. 11/8/h; názov typu = presné meno tímu zo zápasu (ako typy 27/28); záznamy "
+                f"17. 11. 2026: kurz „0“ == kurz „<tím> celkový počet gólov“ „Pod (0.5)“ v 19 domácich "
+                f"+ 19 hosťujúcich trhoch")
 E_TEAM = f"{E_COUNT}; názov typu = presné meno tímu zo zápasu (legacy surebet/providers/tipos.py:312)"
 _EHC = re.compile(r"^(tím 1|tím 2) ?\((\d+):(\d+)\)$|^x \((\d+):(\d+)\)$")  # „Tím 1(0:1)“/„X (0:1)“/„Tím 2 (0:1)“
 E_EH = "európsky handicap: herný plán čl. 11 písm. c; záznamy 17. 11. 2026 – kurz „Tím 1(a:b)“ je" \
@@ -57,6 +78,44 @@ _OU_RE = re.compile(r"^(pod|nad) \(([+-]?\d+(?:\.\d+)?)\)$")      # „Pod (5.5)
 _HC_RE = re.compile(r"^tím ([12]) \(([+-]?\d+(?:\.\d+)?)\)$")    # „Tím 1 (-1.5)“ / „Tím 2 (+1.5)“
 _SIDE = {"pod": "under", "nad": "over", "1": "home", "2": "away"}
 _SEGMENT_RE = re.compile(r"^(\d+)\. ")      # „1. tretina“, „2. set - Víťaz“: poradové číslo úseku na začiatku názvu
+_MARGIN_RE = re.compile(r"^tím ([12]) o (\d+)(?:-(\d+))?\+?$")   # „Tím 1 o 1“ / „Tím 2 o 1-5“ / „Tím 1 o 11+“
+_COUNT_RE = re.compile(r"^(\d+)(?:-(\d+))?\+?$")                 # „0“ / „2-3“ / „5+“ intervalového počtu gólov
+_RESIDUAL = ("iný", "iné")        # zvyškové doplnenie („Iný“/„Iné“): bez roly; iný neznámy tvar = odmietnutý trh
+# Kombinované trhy (combo): názov výsledku = tokeny častí v poradí častí, oddelené „/“ alebo „ a “
+# („Tím 1 a pod (1.5)“, „Tím 1 / áno“, „Nad (2.5) a áno“, „X / Tím 1 a pod (1.5)“); čiara jedna a polová.
+COMBO_SHAPE = "combo"
+_W3 = {"tím 1": "home", "x": "draw", "tím 2": "away"}
+_YN_ROLE = {"áno": "yes", "nie": "no"}
+_COMBO_SPLIT = re.compile(r"\s*/\s*| a ")
+E_COMBO = (f"{_HP} čl. 11: opis ponuky; {E_3WAY}; {E_COUNT}; kombinovaný trh = jeden trh ponuky (nie "
+           "BetBuilder), kombinácie sú jeho výsledky (čl. 14/2a, 14/7)")
+E_COMBO_BTTS = f"{E_COMBO}; {E_BTTS}"
+E_COMBO_PART = f"{E_COMBO}; {E_PART}"
+# Kurzová konzistencia záznamov (tests.test_combo_price_consistency): marginála normalizovaných implied
+# pravdepodobností kombinovaného trhu = samostatný trh toho istého zápasu (1/X/2, počet gólov pri tej istej čiare,
+# BTTS, polčasy) do 3,1 p. b. vo všetkých zaznamenaných trhoch; prehodené strany alebo nad/pod dajú 87–89 p. b.
+INFTY = float("inf")
+
+
+def _interval_of(text: str, family: str) -> str | None:
+    """Názov výsledku intervalového trhu -> rola „od:do“; None = reziduálny/neznámy výber (bez roly).
+    Rozdiel: „X“ = remíza, „Tím 1 o 2“ = domáci o presne 2, „Tím 2 o 1-5“ = hostia o 1 až 5, „Tím 1 o 3+“
+    = domáci o 3 a viac, „Tím 2 o 3+“ = hostia o 3 a viac (od -∞). Počet: „0“/„2-3“/„5+“."""
+    if family == MARGIN:
+        if text == "x":
+            return interval_role(0, 0)
+        hit = _MARGIN_RE.match(text)
+        if hit is None:
+            return None
+        side, lo, hi = hit.group(1), int(hit.group(2)), int(hit.group(3) or hit.group(2))
+        if text.endswith("+"):
+            return interval_role(lo, INFTY) if side == "1" else interval_role(-INFTY, -lo)
+        return interval_role(lo, hi) if side == "1" else interval_role(-hi, -lo)
+    hit = _COUNT_RE.match(text)
+    if hit is None:
+        return None
+    lo, hi = int(hit.group(1)), int(hit.group(2) or hit.group(1))
+    return interval_role(lo, INFTY if text.endswith("+") else hi)
 
 @dataclass(frozen=True)
 class Rule:
@@ -70,6 +129,23 @@ class Rule:
 def _r(family: str, way: int, evidence: str, name: str, roles: Mapping[str, str] | None = None, shape: str = NAMES,
        period: str = MATCH, scope: str = REGULATION, unit: str | None = None, side: str | None = None) -> Rule:
     return Rule(Semantics(family, way, period, scope, unit, side=side), name, evidence, roles, shape)
+
+
+def _c(evidence: str, name: str, *parts: Semantics) -> Rule:
+    """Kombinovaný trh: časti v kanonickom poradí (víťaz, počet, BTTS; úsek pred zápasom); čiaru počtu doplní classify()."""
+    return Rule(Semantics(COMBO, 0, parts=parts), name, evidence, None, COMBO_SHAPE)
+
+
+def _w(period: str = MATCH) -> Semantics:
+    return Semantics(WINNER, 3, period)
+
+
+def _t(unit: str, period: str = MATCH) -> Semantics:
+    return Semantics(TOTALS, 2, period, unit=unit)
+
+
+def _b(period: str = MATCH) -> Semantics:
+    return Semantics(BTTS, 2, period)
 
 
 # (ID športu, natívny typ) -> pravidlo. Len kombinácie, ktoré scanner porovnáva a majú doložené vyhodnotenie.
@@ -241,13 +317,74 @@ RULES: dict[tuple[str, str], Rule] = {
                      period="set{p}", scope=NOT_APPLICABLE, unit="points"),
     ("43", "280"): _r(TOTALS, 2, f"{E_PART}; {E_SETS}", "{p}. set - počet bodov", shape=OVER_UNDER,
                      period="set{p}", scope=NOT_APPLICABLE, unit="points"),
+    # --- nové: intervalové trhy (počet/rozdiel gólov; basketbal rozdiel bodov vrátane predĺženia)
+    ("28", "23"):  _r(MARGIN, 1, E_MARGIN, "víťazný rozdiel", shape=INTERVALS, unit="goals"),
+    ("31", "23"):  _r(MARGIN, 1, E_MARGIN, "víťazný rozdiel", shape=INTERVALS, unit="goals"),
+    ("54", "23"):  _r(MARGIN, 1, E_MARGIN, "víťazný rozdiel", shape=INTERVALS, unit="goals"),
+    ("5", "495"):  _r(MARGIN, 1, E_MARGIN_OT, "víťazný rozdiel (vrátane predĺženia)", shape=INTERVALS,
+                     scope=OVERTIME, unit="points"),
+    ("28", "29"):  _r(RANGE, 1, E_RANGE, "presný počet gólov", shape=INTERVALS, unit="goals"),
+    ("28", "32"):  _r(RANGE, 1, E_RANGE, "rozpätie gólov", shape=INTERVALS, unit="goals"),
+    ("28", "72"):  _r(RANGE, 1, f"{E_PART}; {E_RANGE}", "1. polčas - presný počet gólov", shape=INTERVALS,
+                     period="half1", unit="goals"),
+    ("28", "92"):  _r(RANGE, 1, f"{E_PART}; {E_RANGE}", "2. polčas - presný počet gólov", shape=INTERVALS,
+                     period="half2", unit="goals"),
+    ("28", "30"):  _r(RANGE, 1, E_RANGE_TEAM, "{home} presný počet gólov", shape=INTERVALS, unit="goals",
+                     side="home"),
+    ("28", "31"):  _r(RANGE, 1, E_RANGE_TEAM, "{away} presný počet gólov", shape=INTERVALS, unit="goals",
+                     side="away"),
+    # --- nové: stávka bez remízy a dvojtip vo všetkých športoch s remízou (riadny čas)
+    ("31", "21"):  _r(DRAW_NO_BET, 2, E_DNB, "stávka bez remízy", _12),
+    ("54", "21"):  _r(DRAW_NO_BET, 2, E_DNB, "stávka bez remízy", _12),
+    ("31", "112"): _r(DRAW_NO_BET, 2, f"{E_PART}; {E_DNB}", "{p}. tretina - stávka bez remízy", _12,
+                     period="period{p}"),
+    ("31", "117"): _r(DOUBLE_CHANCE, 3, f"{E_PART}; {E_DC}", "{p}. tretina - dvojtip", _DC, period="period{p}"),
+    ("54", "20"):  _r(DOUBLE_CHANCE, 3, E_DC, "dvojtip", _DC),
+    ("28", "66"):  _r(DOUBLE_CHANCE, 3, f"{E_PART}; {E_DC}", "1. polčas - dvojtip", _DC, period="half1"),
+    ("28", "82"):  _r(DOUBLE_CHANCE, 3, f"{E_PART}; {E_DC}", "2. polčas - dvojtip", _DC, period="half2"),
+    ("28", "67"):  _r(DRAW_NO_BET, 2, f"{E_PART}; {E_DNB}", "1. polčas - stávka bez remízy", _12, period="half1"),
+    ("28", "83"):  _r(DRAW_NO_BET, 2, f"{E_PART}; {E_DNB}", "2. polčas - stávka bez remízy", _12, period="half2"),
+    ("54", "66"):  _r(DOUBLE_CHANCE, 3, f"{E_PART}; {E_DC}", "1. polčas - dvojtip", _DC, period="half1"),
+    ("54", "82"):  _r(DOUBLE_CHANCE, 3, f"{E_PART}; {E_DC}", "2. polčas - dvojtip", _DC, period="half2"),
+    ("54", "67"):  _r(DRAW_NO_BET, 2, f"{E_PART}; {E_DNB}", "1. polčas - stávka bez remízy", _12, period="half1"),
+    ("54", "83"):  _r(DRAW_NO_BET, 2, f"{E_PART}; {E_DNB}", "2. polčas - stávka bez remízy", _12, period="half2"),
+    ("5", "67"):   _r(DRAW_NO_BET, 2, f"{E_PART}; {E_DNB}", "1. polčas - stávka bez remízy", _12, period="half1"),
+    ("5", "83"):   _r(DRAW_NO_BET, 2, f"{E_PART}; {E_DNB}", "2. polčas - stávka bez remízy", _12, period="half2"),
+    ("5", "188"):  _r(DRAW_NO_BET, 2, f"{E_PART}; {E_DNB}", "{p}. štvrtina - stávka bez remízy", _12,
+                     period="quarter{p}"),
+    # --- nové: kombinované trhy (súčin 1/X/2, počtu gólov/bodov a BTTS; polčas/zápas), riadny čas
+    ("28", "44"): _c(E_COMBO, "1x2 a celkový počet gólov", _w(), _t("goals")),
+    ("31", "44"): _c(E_COMBO, "1x2 a celkový počet gólov", _w(), _t("goals")),
+    ("54", "44"): _c(E_COMBO, "1x2 a celkový počet gólov", _w(), _t("goals")),
+    ("5", "44"):  _c(E_COMBO, "1x2 a celkový počet bodov", _w(), _t("points")),
+    ("28", "78"): _c(E_COMBO_PART, "1. polčas - výsledok a počet gólov", _w("half1"), _t("goals", "half1")),
+    ("28", "248"): _c(E_COMBO_PART, "2. polčas - výsledok a počet gólov", _w("half2"), _t("goals", "half2")),
+    ("28", "42"): _c(E_COMBO_BTTS, "výsledok a obaja dajú gól", _w(), _b()),
+    ("28", "77"): _c(f"{E_COMBO_BTTS}; {E_PART}", "1. polčas - výsledok a obaja dajú gól", _w("half1"), _b("half1")),
+    ("28", "247"): _c(f"{E_COMBO_BTTS}; {E_PART}", "2. polčas - výsledok a obaja dajú gól", _w("half2"), _b("half2")),
+    ("28", "43"): _c(E_COMBO_BTTS, "počet gólov v zápase a obaja dajú gól", _t("goals"), _b()),
+    ("28", "484"): _c(E_COMBO_PART, "1. polčas / zápas a počet gólov", _w("half1"), _w(), _t("goals")),
+    ("28", "485"): _c(E_COMBO_PART, "1. polčas / zápas a počet gólov v 1. polčase", _w("half1"), _w(),
+                      _t("goals", "half1")),
 }
 KNOWN_UNMAPPED: dict[str, str] = {
-    "21": "stávka bez remízy: herný plán ju nedefinuje, legacy pravidlo existuje len pre futbal",
     "27": "góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len"
           " tímy týchto športov",
     "28": "góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len"
           " tímy týchto športov",
+    "53": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
+    "54": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
+    "246": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
+    "249": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
+    "482": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
+    "483": "kombinovaný trh s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
+    "55": "multigóly: cenová konzistencia NEPREŠLA – intervaly „a-b“ nie sú súčtom implied kurzov "
+          "presných gólov typu 29 (záznamy 17. 11. 2026: 19 zápasov, odchýlka až 96 %, priemer 70 %; "
+          "„7+“ lacnejší než „5-6“, takže pásma nie sú intervaly jedného rozdelenia počtu gólov)",
+    "486": "presný počet gólov v kombinácii – scanner presné skóre v súčine výsledkov neporovnáva",
+    "481": "presný výsledok polčasu/zápasu v kombinácii – scanner presné skóre neporovnáva",
+    "26": "prvý gól a výsledok – scanner poradie gólov neporovnáva",
+    "45": "presný výsledok – scanner presné skóre neporovnáva",
 }
 UNVERIFIED = "typ trhu nie je overený"
 
@@ -300,6 +437,48 @@ def classify(sport_id: str, type_id: str, name: str, odds: list[Mapping[str, Any
         if set(names) != set(rule.roles or ()):
             return None, {}, "neočakávaná sada výsledkov"
         return sem, {i: rule.roles[n] for i, n in zip(ids, names)}, None
+    if rule.shape == INTERVALS:                 # roly podľa názvov výsledkov; zvyšok = bez roly
+        roles: dict[str, str] = {}
+        for tip, text in zip(ids, names):
+            role = _interval_of(text, sem.family)
+            if role is None:
+                if text not in _RESIDUAL:        # len reziduálne „iný“ smie ostať bez roly;
+                    return None, {}, "neočakávané výsledky"    # neznámy tvar = neznáma varianta celého trhu
+                continue
+            if role in roles.values():
+                return None, {}, "duplicitné výsledky"
+            roles[tip] = role
+        if not roles:
+            return None, {}, "neočakávané výsledky"
+        return sem, roles, None
+    if rule.shape == COMBO_SHAPE:               # „X / Tím 1 a pod (1.5)“: jeden token na časť, v poradí častí
+        roles: dict[str, str] = {}
+        lines: set[float] = set()
+        for tip, text in zip(ids, names):
+            tokens = _COMBO_SPLIT.split(text)
+            if len(tokens) != len(sem.parts):
+                return None, {}, "neočakávané výsledky"
+            role = []
+            for tok, part in zip(tokens, sem.parts):
+                if part.family == TOTALS:
+                    hit = _OU_RE.match(tok)
+                    if hit is None:
+                        return None, {}, "neočakávané výsledky"
+                    role.append(_SIDE[hit.group(1)])
+                    lines.add(float(hit.group(2)))
+                elif (r := (_W3 if part.family == WINNER else _YN_ROLE).get(tok)) is None:
+                    return None, {}, "neočakávané výsledky"
+                else:
+                    role.append(r)
+            if "+".join(role) in roles.values():
+                return None, {}, "duplicitné výsledky"
+            roles[tip] = "+".join(role)
+        has_line = any(p.family == TOTALS for p in sem.parts)
+        if has_line and (len(lines) != 1 or (2 * next(iter(lines))) % 2 != 1):
+            return None, {}, "rôzne čiary alebo nie polová čiara"
+        line = next(iter(lines)) if has_line else None
+        parts = tuple(replace(p, line=line) if p.family == TOTALS else p for p in sem.parts)
+        return replace(sem, way=math.prod(p.way for p in parts), parts=parts), roles, None
     if rule.shape == EU_LINE:
         roles: dict[str, str] = {}
         for tip, text in zip(ids, names):

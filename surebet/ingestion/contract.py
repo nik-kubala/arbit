@@ -18,12 +18,14 @@ významu existujúceho poľa = nový major a `store` takú dávku odmietne.
 """
 from __future__ import annotations
 
+import itertools
 import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from ..identity import SquadClass, UNKNOWN
+from ..markets import interval_role, role_interval   # interval_role: adaptéry skladajú roly „od:do“
 
 SCHEMA_FAMILY, SCHEMA_MAJOR = "surebet-odds", 1
 SCHEMA = f"{SCHEMA_FAMILY}/{SCHEMA_MAJOR}"
@@ -35,6 +37,17 @@ SNAPSHOT, DELTA = "snapshot", "delta"
 # Rodiny trhov, ktorých význam vie kontrakt opísať. Rola výsledku je z pohľadu DOMÁCICH (prvý účastník).
 WINNER, DOUBLE_CHANCE, DRAW_NO_BET, TOTALS, HANDICAP, BTTS = (
     "winner", "double_chance", "draw_no_bet", "totals", "handicap", "btts")
+# Intervalové rodiny (way 1): každý výber je interval celých čísel „od:do“ (prázdna hranica = otvorená),
+# výbery sa smú prekrývať aj nepokryť všetko. RANGE = počet (gólov/bodov…, voliteľne jedného tímu):
+# presný počet „2:2“, rozpätie „2:3“, „5+“ = „5:“. MARGIN = rozdiel domáci − hostia: „X“ = „0:0“,
+# „domáci o 2“ = „2:2“, „hostia o 3+“ = „:-3“. Zvyšok („iný“) nie je interval -> výber bez roly.
+RANGE, MARGIN = "range", "margin"
+INTERVAL = (RANGE, MARGIN)
+# Kombinovaný výsledkový trh (1X2 a počet gólov, výsledok a obaja dajú gól, polčas/zápas…): `parts` sú
+# úplné významy častí v kanonickom poradí (_COMBO_PARTS, obdobie pred zápasom), výsledok je spojenie
+# rolí častí znakom „+“ v tom istom poradí („home+over“, „draw+home“ = remíza v polčase, domáci v zápase).
+COMBO = "combo"
+_COMBO_PARTS = (WINNER, TOTALS, BTTS)
 ROLES: dict[str, dict[int, tuple[str, ...]]] = {
     WINNER: {2: ("home", "away"), 3: ("home", "draw", "away")},
     DOUBLE_CHANCE: {3: ("1X", "X2", "12")},
@@ -42,6 +55,9 @@ ROLES: dict[str, dict[int, tuple[str, ...]]] = {
     TOTALS: {2: ("over", "under")},
     HANDICAP: {2: ("home", "away"), 3: ("home", "draw", "away")},
     BTTS: {2: ("yes", "no")},
+    RANGE: {1: ()},
+    MARGIN: {1: ()},
+    COMBO: {},                       # počet výsledkov = súčin častí (Semantics.roles)
 }
 # Čo sa počíta do výsledku: riadny hrací čas / vrátane predĺženia a rozstrelu / šport predĺženie nemá
 REGULATION, OVERTIME, NOT_APPLICABLE = "regulation", "overtime", "na"
@@ -66,12 +82,17 @@ class Semantics:
     unit: str | None = None         # totals a handicap: čo sa počíta (goals / points / sets / games / maps)
     line: float | None = None       # totals: čiara; handicap: čiara DOMÁCICH
     side: str | None = None         # totals jedného tímu: home / away
+    parts: tuple[Semantics, ...] = ()   # combo: významy častí (ostatné polia combo trhu ostávajú predvolené)
 
     def problems(self) -> list[str]:
         out = []
         ways = ROLES.get(self.family)
         if ways is None:
             return [f"neznáma rodina trhu {self.family!r}"]
+        if self.family == COMBO:
+            return self._combo_problems()
+        if self.parts:
+            return [f"{self.family} nesmie mať časti"]
         if self.way not in ways:
             out.append(f"{self.family} nemôže mať {self.way} výsledky")
         if not isinstance(self.period, str) or not _PERIOD.match(self.period):
@@ -83,13 +104,39 @@ class Semantics:
                 out.append(f"{self.family} bez jednotky")
             if not _finite(self.line):
                 out.append(f"{self.family} bez čiary")
+        elif self.family in INTERVAL:
+            if self.unit not in UNITS:
+                out.append(f"{self.family} bez jednotky")
+            if self.line is not None:
+                out.append(f"{self.family} nesmie mať čiaru")
         elif self.unit is not None or self.line is not None:
             out.append(f"{self.family} nesmie mať čiaru ani jednotku")
-        if self.side is not None and (self.family != TOTALS or self.side not in ("home", "away")):
+        if self.side is not None and (self.family not in (TOTALS, RANGE) or self.side not in ("home", "away")):
             out.append(f"neplatná strana {self.side!r}")
         return out
 
+    def _combo_problems(self) -> list[str]:
+        parts = self.parts if isinstance(self.parts, tuple) else ()
+        if len(parts) < 2 or not all(isinstance(p, Semantics) and p.family in _COMBO_PARTS and p.side is None
+                                     and not p.problems() for p in parts):
+            return ["combo: aspoň dve platné časti 1X2 / totals / btts bez strany"]
+        order = [(_COMBO_PARTS.index(p.family), p.period == MATCH, p.period) for p in parts]
+        out = [] if order == sorted(set(order)) else ["combo: časti v kanonickom poradí bez duplicít"]
+        if (self.way, self.period, self.scope, self.unit, self.line, self.side) != \
+                (len(self.roles()), MATCH, REGULATION, None, None, None):
+            out.append("combo: way = počet kombinácií, ostatné polia predvolené (význam nesú časti)")
+        return out
+
+    def role_ok(self, role: str) -> bool:
+        """Intervalové rodiny: rola je interval „od:do“ (počet nezáporný); ostatné: pevný zoznam rolí."""
+        if self.family not in INTERVAL:
+            return role in self.roles()
+        iv = role_interval(role)
+        return iv is not None and (self.family == MARGIN or iv[0] >= 0)
+
     def roles(self) -> tuple[str, ...]:
+        if self.family == COMBO:
+            return tuple("+".join(c) for c in itertools.product(*(ROLES[p.family][p.way] for p in self.parts)))
         return ROLES[self.family][self.way]
 
 
@@ -237,7 +284,7 @@ def market_problems(m: Market) -> list[str]:
         # nemapoval; most ho preskočí a spočíta (Report.role_less). Prísne zostáva všetko ostatné:
         # duplicitné aj neznáme roly trh vyradia celý.
         roles = [r for r in (s.role for s in m.selections) if r is not None]
-        if len(set(roles)) != len(roles) or not set(roles) <= set(m.semantics.roles()):
+        if len(set(roles)) != len(roles) or not all(m.semantics.role_ok(r) for r in roles):
             out.append(f"výsledky {roles} nezodpovedajú {m.semantics.roles()}")
     if m.confirmed_at is not None and (not _finite(m.confirmed_at) or m.confirmed_at <= 0):
         out.append("neplatné confirmed_at trhu")
@@ -306,7 +353,15 @@ def batch_problems(b: Batch) -> list[str]:
 
 def _sem_out(s: Semantics | None) -> dict | None:
     return None if s is None else {"family": s.family, "way": s.way, "period": s.period, "scope": s.scope,
-                                   "unit": s.unit, "line": s.line, "side": s.side}
+                                   "unit": s.unit, "line": s.line, "side": s.side,
+                                   **({"parts": [_sem_out(p) for p in s.parts]} if s.parts else {})}
+
+
+def _sem_in(d: Mapping) -> Semantics:
+    parts = d.get("parts") if isinstance(d, Mapping) else None
+    if parts is not None and not isinstance(parts, list):
+        raise ContractError("Semantics: parts musí byť zoznam")
+    return _pick(Semantics, d, parts=tuple(_sem_in(p) for p in parts or ()))
 
 
 def _market_out(m: Market) -> dict:
@@ -355,7 +410,7 @@ def _market_in(d: Mapping) -> Market:
     sels = d.get("selections") if isinstance(d, Mapping) else None
     if not isinstance(sels, list):
         raise ContractError("Market: chýba selections")
-    return _pick(Market, d, semantics=None if sem is None else _pick(Semantics, sem),
+    return _pick(Market, d, semantics=None if sem is None else _sem_in(sem),
                  selections=tuple(_pick(Selection, s) for s in sels))
 
 

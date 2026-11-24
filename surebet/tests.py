@@ -14,6 +14,10 @@ def run():
     from . import main as _mp
     _dp = _Pp(_tfp.mkdtemp(prefix="surebet-tests-prov-"))
     _mp.PROV_SENT_FILE, _mp.PROV_HISTORY_FILE = _dp / "provisional_sent.json", _dp / "surebets_provisional.jsonl"
+    # staršie testy berú Bet365 ako bežnú stávkovku; referenčný režim (REFERENCE_ONLY_BOOKS) overuje
+    # settlement_rules_tests s vlastným nastavením
+    from . import settlement_rules as _sr
+    _sr.REFERENCE_ONLY = frozenset()
     # Hodnoty zo screenshotov BetBurger bota
     p, s = calc_stakes([2.375, 1.86], 100)
     assert round(p, 2) == 4.31 and s == [43.92, 56.08], (p, s)
@@ -558,11 +562,13 @@ def run():
     from .engine_tests import run as run_engine
     from .market_coverage_tests import run as run_market_coverage
     from .settlement_tests import run as run_settlement
+    from .settlement_rules_tests import run as run_settlement_rules
     run_ingestion()
     run_eval()
     run_engine()
     run_market_coverage()
     run_settlement()
+    run_settlement_rules()
 
     for _name in _reg.test_modules():
         _imp(_name).run()

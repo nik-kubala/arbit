@@ -292,6 +292,9 @@ MATCH_RULE_VERSION = os.getenv("MATCH_RULE_VERSION", "1")              # zmena =
 # Prázdne = nič sa nevynucuje (predvolené; „zbierať všetko, triediť málo“). Zmena vyžaduje reštart procesu
 # (číta sa pri štarte ako ostatné nastavenia; panel uvádza „zmena vyžaduje reštart“).
 SETTLEMENT_ENFORCED = _list("SETTLEMENT_ENFORCED", "")
+# Rodiny stávkoviek len na porovnanie (nie sú na zozname legálnych webov ÚRHH, 14. 1. 2026): tip s ich nohou
+# ide medzi neisté (dôvod reference_only), nikdy ako potvrdená SK stávka. Prázdne = všetky stávkovky hrateľné.
+REFERENCE_ONLY_BOOKS = _list("REFERENCE_ONLY_BOOKS", "bet365")
 # 1 = 🪙 tipy posielať do Telegramu; 0 = len zber do crypto_backtest.jsonl (backtest, 9. 11. 2026 predvolené)
 CRYPTO_SEND = os.getenv("CRYPTO_SEND", "0") == "1"
 # Telegram kalkulačka vkladov: tlačidlo „🧮 Môj vklad“ pod tipmi + príkaz /vklad <suma> (bot číta getUpdates). 0 = vypnuté

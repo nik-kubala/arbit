@@ -25,6 +25,10 @@ DEMO_DIR="$(mktemp -d)"
 rm -r "$DEMO_DIR"
 ```
 
+Ukážkové tipy majú nohu Bet365, ktorá je predvolene len na porovnanie (`REFERENCE_ONLY_BOOKS=bet365`,
+nie je na zozname legálnych webov ÚRHH). Demo ich preto zapíše do `state.json` pod `provisional`, nie
+`surebets`. Ak ich chceš vidieť ako potvrdené, pridaj k premenným `REFERENCE_ONLY_BOOKS=`.
+
 S reálnymi dátami:
 1. Zaregistruj sa na https://the-odds-api.com (free kľúč).
 2. `cp .env.example .env` a doplň `ODDS_API_KEY`.

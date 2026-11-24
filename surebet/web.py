@@ -175,6 +175,7 @@ SETTINGS = {
     "DIAG_INTERVAL_SEC": ("Diagnostiky do state.json na pozadí každých X s (0 = vypnuté)", "number"),
     "PROV_QUEUE_MAX": ("Neisté tipy – max. dĺžka fronty doručenia operátorom", "number"),
     "SETTLEMENT_ENFORCED": ("Vynucované pravidlá vyhodnotenia – rozsahy šport:rodina, 1 na riadok (len so schválením vlastníka v settlement_profiles.py)", "list"),
+    "REFERENCE_ONLY_BOOKS": ("Stávkovky len na porovnanie (nie na zozname legálnych webov ÚRHH) – tip s ich nohou ide medzi neisté, 1 na riadok (predvolené bet365; prázdne = všetky hrateľné)", "list"),
 }
 # Výber stávkoviek zaškrtávaním (slug PulseScore, názov). Kľúč = nastavenie, ktoré sa tým plní.
 BOOK_CHOICES = {
