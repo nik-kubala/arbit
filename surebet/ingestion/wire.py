@@ -31,6 +31,15 @@ from .store import OddsStore
 
 log = logging.getLogger("surebet.ingestion")
 MAX_CLOCK_SKEW_SEC = 5.0
+
+
+def clock_skew(at: float, sent: float, received: float) -> float:
+    """Rozdiel hodín producenta voči čitateľovi (+ = čitateľ ide napred). Producent pečiatkuje dávku pri
+    odpovedi, takže `at` musí ležať v okne [odoslanie, prijatie]; čas prenosu veľkej snímky (živý test
+    25. 11.: Tipos 577 tis. kurzov ~34 s pri plnom CPU) nie je rozídenie hodín. Vek kurzov stráži max_age."""
+    return sent - at if at < sent else received - at if at > received else 0.0
+
+
 TOKEN_HEADER = "X-Odds-Token"
 
 
@@ -123,6 +132,7 @@ class RemoteAdapter(Adapter):
             base = bases[0]
             dup = (f"duplicate_producer: {name} ponúka {', '.join(bases)}",) if len(bases) > 1 else ()
             epoch, after = self._cursor.get(name) or (None, None)
+            sent = self._clock()
             try:
                 b = from_json(self._get(base, "/odds/v1/changes", bookmaker=self.info.bookmaker, source=name,
                                         epoch=epoch or "", after="" if after is None else after))
@@ -133,7 +143,7 @@ class RemoteAdapter(Adapter):
                     out.append(Batch(self.info.bookmaker, name, "duplicate_producer", 0, SNAPSHOT, self._clock(),
                                      Health(False, "duplicate_producer", dup + (f"changes: {type(e).__name__}",))))
                 continue
-            skew = self._clock() - b.at
+            skew = clock_skew(b.at, sent, self._clock())
             if dup:
                 b = replace(b, health=Health(False, "duplicate_producer", dup, b.health.ttl))
             elif abs(skew) > MAX_CLOCK_SKEW_SEC:

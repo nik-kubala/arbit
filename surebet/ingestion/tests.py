@@ -818,6 +818,19 @@ def test_wire_remote() -> None:
     skewed = wire.RemoteAdapter(info, "http://collector:8770", clock=near_clock, http=http)
     b = skewed.collect()[0]
     assert not b.health.usable and b.health.state == "clock_skew"
+    # pomalý prenos veľkej snímky (at v okne požiadavky) nie je rozídenie hodín; budúce at mimo okna áno
+    assert wire.clock_skew(1000.0, 990.0, 1034.0) == 0.0
+    assert wire.clock_skew(980.0, 990.0, 1034.0) == 10.0 and wire.clock_skew(1040.0, 990.0, 1034.0) == -6.0
+    slow = Clock(clock.t)
+
+    class SlowHttp:
+        def get(self, url, params=None, headers=None, timeout=None):
+            r = http.get(url, params=params, headers=headers, timeout=timeout)
+            if url.endswith("/changes"):
+                slow.t += 30.0                              # snímka prišla o 30 s neskôr
+            return r
+    b = wire.RemoteAdapter(info, "http://collector:8770", clock=slow, http=SlowHttp()).collect()[0]
+    assert b.health.usable, b.health
     # server: neznámy zdroj / zlá cesta / zlý kurzor
     assert wire.respond(far2, "/odds/v1/changes", {"bookmaker": "X", "source": "y"})[0] == 404
     assert wire.respond(far2, "/odds/v1/nope", {})[0] == 404

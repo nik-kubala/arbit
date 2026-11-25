@@ -25,6 +25,8 @@ ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/var/lib/surebet-server/x11
 MemoryMax=1G
+MemorySwapMax=0
+CPUWeight=20
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=500
 

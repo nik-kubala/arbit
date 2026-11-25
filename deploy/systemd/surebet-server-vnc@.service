@@ -24,5 +24,7 @@ ProtectHome=yes
 PrivateTmp=yes
 ReadOnlyPaths=/var/lib/surebet-server/vnc /var/lib/surebet-server/x11
 MemoryMax=512M
+MemorySwapMax=0
+CPUWeight=20
 CPUQuota=50%
 # Bez [Install]: VNC sa nespúšťa pri štarte servera, iba na požiadanie operátora.

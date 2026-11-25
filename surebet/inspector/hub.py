@@ -32,7 +32,7 @@ from ..ingestion import bridge, coverage, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, Market, _market_in, _pick, from_json
 from ..ingestion.store import Applied, OddsStore
-from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER
+from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew
 from . import resolve
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB, History
 from .tracker import Track, Tracker
@@ -358,6 +358,7 @@ class Hub:
         """Jedno čítanie zdroja; True ak dávka niečo menila (ďalšie čítanie hneď)."""
         epoch, after = ep.cursor.get(pair) or (None, None)
         ln = self.lane(pair[0])
+        sent = self._clock()
         try:
             data, size = self._get(ep, "/odds/v1/changes", bookmaker=pair[0], source=pair[1], epoch=epoch or "",
                                    after="" if after is None else after)
@@ -373,14 +374,15 @@ class Hub:
         if (b.bookmaker, b.source) != pair:
             self._source_error(ep, ln, pair, f"export vrátil iný zdroj {b.bookmaker}/{b.source}")
             return False
-        applied = self._apply(ln, b, size)
+        applied = self._apply(ln, b, size, sent=sent)
         if applied.resync:
             ln.cache.pop(pair[1], None)
         ep.cursor[pair] = None if applied.resync else (b.epoch, b.seq)
         return bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
 
-    def _apply(self, ln: Lane, b, size: int, room_sec: float = 30.0) -> Applied:
-        skew = self._clock() - b.at
+    def _apply(self, ln: Lane, b, size: int, room_sec: float = 30.0, sent: float | None = None) -> Applied:
+        now = self._clock()
+        skew = clock_skew(b.at, now if sent is None else sent, now)   # čítanie: okno požiadavky; push: teraz
         if abs(skew) > MAX_CLOCK_SKEW_SEC:
             b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
         started = time.perf_counter()

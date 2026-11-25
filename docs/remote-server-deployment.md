@@ -336,8 +336,12 @@ Tipos 1,5 GB / 6 CPU-min, scanner 1,2 GB / ~54 % jadra, dashboard ~2,06 GB, hist
 Historicky (Windows, docs/bet365-cdp.md): Bet365 Chrome 4 okná ≈ 3 jadrá, 3,4 → 6,6 GB za 40 min.
 
 Limity v jednotkách (`MemoryHigh`/`MemoryMax`/`CPUQuota`): browser@bet365 a @prematch 3G/5G/150 %,
-@tipsport-live 1,5G/2,5G/100 %, xvfb@ –/1G, automat@ 512M/1G, brána 1G/2G, receivery 512M/1G,
-Fortuna 1G/2G, Tipos 2G/3G, scanner 2G/3G, Inspector 3G/4G, monitor 256M/512M.
+@tipsport-live 1,5G/2,5G/100 %, xvfb@ –/1G, automat@ 512M/1G, brána 2G/3G, receivery 512M/1G,
+Fortuna 1,5G/2,5G, Tipos 4G/5G, scanner 2G/3G, Inspector 3G/4G, monitor 256M/512M.
+Všetky služby majú `MemorySwapMax=0` a `CPUWeight=20`: živý test 25. 11. ukázal, že Tipos pri štarte
+narazí na `MemoryHigh=2G` (2,2 GB), cgroup sa začne swapovať (5–8 tis. strán/s) a dusí cudzie záťaže
+hostiteľa. Bez swapu služba radšej narazí na `MemoryMax` (OOM → reštart) a pri zaťaženom CPU ustúpi
+cudzím službám.
 
 **Odhad** (nie meranie) plnej prevádzky: 8–14 GB RAM a 3–4 jadrá v ustálenom stave; súčet všetkých
 `MemoryMax` (~33 GB) prevyšuje voľnú pamäť hostiteľa (31 GiB, z toho 16–19 GB cudzie záťaže), preto

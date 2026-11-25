@@ -138,14 +138,26 @@ def classify(sport: str, tpl: int, spec: Mapping[str, str],
     return sem, {oid: rule.roles[oid] for oid in ids}, None
 
 
+def _ext(v: Any) -> int | str:
+    """extId Stake: číslo → int; iné (text, null zo staršieho zberača) → text. Pravidlá poznajú len čísla, takže
+    nečíselná šablóna/výber ostane trhom bez významu (UNKNOWN_TPL/BAD_OUTCOMES), nie odmietnutou stránkou."""
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    return str(v).replace("|", "/")             # „|“ je oddeľovač v trace „zdroj|trh|výber“
+
+
 def market(sport: str, row: Iterable[Any], transport: str, uid: str = "") -> Market:
     """Jedna položka `m` zberača -> trh; neklasifikovaný trh ostáva so `semantics=None` a dôvodom.
     `uid` = identita zápasu v ID trhu: `trace` kurzu je „zdroj|trh|výber“, takže ID trhu musí byť
     v rámci zdroja jedinečné (číslo šablóny sa medzi zápasmi opakuje)."""
     tpl_raw, spec_raw, outs_raw = row
-    tpl = int(tpl_raw)
+    tpl = _ext(tpl_raw)
     spec_text = str(spec_raw or "")
-    outcomes = [(int(oid), float(odds)) for oid, odds in outs_raw]
+    outcomes = [(_ext(oid), float(odds)) for oid, odds in outs_raw]
     sem, roles, note = classify(sport, tpl, specifiers(spec_text), outcomes)
     rule = RULES.get((sport, tpl))
     name = f"{rule.name} ({spec_text})" if rule and spec_text else (rule.name if rule else f"šablóna {tpl}")

@@ -23,6 +23,8 @@ PrivateDevices=yes
 ReadWritePaths=/var/lib/surebet-server/monitor
 MemoryHigh=256M
 MemoryMax=512M
+MemorySwapMax=0
+CPUWeight=20
 CPUQuota=25%
 
 [Install]

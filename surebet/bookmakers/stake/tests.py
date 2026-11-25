@@ -363,6 +363,19 @@ def test_paginated_metadata_must_be_sane():
     assert set(src._full) == {"4700m004-alpha-beta"}
 
 
+def test_non_numeric_ext_ids_keep_the_page():
+    """Živý test 25. 11.: nečíselné extId (staršia verzia zberača z nich spravila null) zhodilo celú stránku
+    `parse_error`. Teraz trh ostane bez významu a ostatné trhy aj zápas sa prijmú."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    row = {**_row("4700x001-alpha-beta"), "m": [[1, "", [[1, 2.0], [2, 3.4], [3, 3.9]]],
+                                                 ["ab|c", "", [["x", 1.9], [None, 1.9]]], [None, "", [[1, 2.0]]]]}
+    assert src.accept(_page(0, [row], False)) is None
+    fx = src._full["4700x001-alpha-beta"][1]
+    assert len(fx.markets) == 3 and fx.markets[0].semantics is not None
+    assert all(m.semantics is None and "|" not in m.id for m in fx.markets[1:])
+    assert src.status()["rejected"] == {}
+
+
 def test_paginated_pass_end_to_end_arbitrage():
     """Dvojstránkový prechod prejde cez store a most: kurzy z oboch stránok sú v arbitráži."""
     now = time.time()

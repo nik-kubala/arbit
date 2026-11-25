@@ -35,6 +35,8 @@ export const fetchExpression = (query, variables) => `(async () => { try {
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
 // Tvar, ktorý čaká server: {slug, start (ms), h, a, m: [[šablóna, špecifikátory, [[výber, kurz], …]], …]}
+// extId je väčšinou číslo; nečíselné (živý test 25. 11.: Number() → NaN → JSON null) ostáva textom.
+const extId = v => (v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : String(v));
 export function fixtures(tour, sport, light, all = false) {
   const keep = all ? null : new Set(KEEP[sport] || []);        // collect_all: bez zoznamu trhov, ktoré sa majú poslať
   const out = [];
@@ -47,12 +49,12 @@ export function fixtures(tour, sport, light, all = false) {
     const m = [];
     if (!light) {
       for (const g of f.group || []) for (const t of g.templates || []) {
-        const id = Number(t.extId);
+        const id = extId(t.extId);
         if (keep && !keep.has(id)) continue;
         for (const k of t.markets || []) {
           // trh musí byť otvorený a mať všetky výbery aktívne (inak sa nepoužije)
           if (k.status !== 'active' || !(k.outcomes || []).length || (k.outcomes || []).some(o => !o.active || !(Number(o.odds) > 1))) continue;
-          m.push([id, String(k.specifiers || ''), k.outcomes.map(o => [Number(o.extId), Number(o.odds)])]);
+          m.push([id, String(k.specifiers || ''), k.outcomes.map(o => [extId(o.extId), Number(o.odds)])]);
         }
       }
     }
