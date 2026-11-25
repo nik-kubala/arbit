@@ -183,8 +183,8 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
     """Ako bridge.export, ale nad zloženými zápasmi; každý kurz nesie prúd svojho trhu (trace) a jeho deadline."""
     rep = bridge.Report(bookmaker, live, now)
     events, memo = [], {}
-    old = static if static is not None else {}
-    for fid, r in resolutions.items():
+    cache = static if static is not None else {}, memo
+    for r in resolutions.values():
         if r.fixture is None:
             if r.live == live:
                 rep.fixture_rejections[r.reason] += 1
@@ -198,8 +198,7 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
             rep.markets += len(fx.markets)
             rep.fixture_rejections["sport_filtered"] += 1
             continue
-        st = memo[fid] = bridge._static(fx, old.get(fid))
-        ev = bridge._event(fx, r.header, bookmaker, now, rep, st, r.deadline, origin=r.origin or None)
+        ev = bridge._event(fx, r.header, bookmaker, now, rep, r.deadline, origin=r.origin or None, cache=cache)
         if ev is not None:
             events.append(ev)
     if static is not None:

@@ -2230,8 +2230,10 @@ def _open_review(key: str, reasons: list[str], evidence: dict | None = None) -> 
 
 
 def _match_invalid_counts(decisions, events) -> dict:
-    """Počty odmietavých rozhodnutí párovania (D2 diagnostika): rozhodnutie sa ráta len,
-    keď aspoň jeden z jeho zápasov v tomto skene ostáva (inak ide o odpad po filtroch)."""
+    """Počty odmietavých rozhodnutí párovania (D2 diagnostika): `distinct` sa ráta len,
+    keď aspoň jeden z jeho zápasov v tomto skene ostáva (inak ide o odpad po filtroch).
+    `ambiguous` je hypotéza tohto skenu – jej členovia nie sú v potvrdených zápasoch,
+    preto sa počíta vždy a nesie svoj konkrétny dôvod (nielen „ambiguous_event“)."""
     ids = {getattr(e, "id", None) for e in events}
     out: dict[str, int] = {}
     for d in decisions or []:
@@ -2243,7 +2245,8 @@ def _match_invalid_counts(decisions, events) -> dict:
             key = (d.get("reasons") or ["distinct"])[0] or "distinct"
             out[key] = out.get(key, 0) + 1
         elif d.get("outcome") == "ambiguous":
-            out["ambiguous_event"] = out.get("ambiguous_event", 0) + 1
+            key = (d.get("reasons") or ["ambiguous_event"])[0] or "ambiguous_event"
+            out[key] = out.get(key, 0) + 1
     return out
 
 

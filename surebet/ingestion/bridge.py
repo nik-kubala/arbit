@@ -144,8 +144,8 @@ def _static(fx: Fixture, old: _Static | None = None) -> _Static:
 
 
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
-           st: _Static | None = None, deadline: float | None = None,
-           origin: dict[str, tuple[str, float | None]] | None = None) -> Event | None:
+           deadline: float | None = None, origin: dict[str, tuple[str, float | None]] | None = None,
+           *, cache: tuple[dict[str, _Static], dict[str, _Static]] | None = None) -> Event | None:
     """`deadline` = dokedy je použiteľný samotný zdroj. Kurz v zozname, ktorý si scanner drží v cache,
     nesmie platiť dlhšie než zdroj, z ktorého prišiel (mlčiaci zdroj = stiahnuté kurzy).
     `origin` (dashboard: zápas zložený z viacerých prúdov) = trh -> (prúd, jeho deadline); inak `source`."""
@@ -156,7 +156,11 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         if why == "sport_unmapped":
             rep.unmapped_sports[fx.sport_raw] += 1
         return None
-    st = st or _static(fx)
+    if cache is None:
+        st = _static(fx)
+    else:
+        old, memo = cache
+        st = memo[fx.id] = _static(fx, old.get(fx.id))
     rep.market_rejections.update(st.rejections)
     rep.unclassified.update(st.unclassified)
     rep.unsupported.update(st.unsupported)
@@ -237,6 +241,7 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
     rep = Report(bookmaker, live, now)
     events = []
     old, memo = _STATIC.get((bookmaker, live), {}), {}
+    cache = old, memo
     for fx, source, deadline in _chosen(store, bookmaker, now, rep).values():
         if fx.live != live:
             continue
@@ -245,8 +250,7 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
             rep.markets += len(fx.markets)
             rep.fixture_rejections["sport_filtered"] += 1
             continue
-        st = memo[fx.id] = _static(fx, old.get(fx.id))
-        ev = _event(fx, source, bookmaker, now, rep, st, deadline)
+        ev = _event(fx, source, bookmaker, now, rep, deadline, cache=cache)
         if ev is not None:
             events.append(ev)
     _STATIC[(bookmaker, live)] = memo      # zaniknuté zápasy z pamäte vypadnú samy

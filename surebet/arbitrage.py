@@ -277,12 +277,13 @@ FLIP_RATIO = 1.5          # o koľko musí byť jeden tím jasný favorit, aby s
 _MAIN_MARKETS = ("h2h_regtime", "h2h")
 
 
-def flipped_books(ev: Event) -> set[str]:
+def flipped_books(ev: Event, quotes_of=None) -> set[str]:
     """Stávkovky, ktoré majú pri zápase favorita na OPAČNEJ strane než ostatné – tímy sú u nich prehodené
     (12. 11. 2026: hokej ženy Japonsko – Rakúsko, Tipsport domáci 3.89 vs Fortuna hostia 4.2 = falošný surebet 36 %).
-    Skutočný trh sa v tom, kto je jasný favorit, nelíši; pri nerozhodnom pomere (1 : 1) sa vyradia obe strany."""
+    Skutočný trh sa v tom, kto je jasný favorit, nelíši; pri nerozhodnom pomere (1 : 1) sa vyradia obe strany.
+    `quotes_of` = kurzy po filtroch hľadania (čerstvosť, stávkovky); hlasovať smie len to, čo by hľadanie použilo."""
     for market in _MAIN_MARKETS:
-        out = ev.markets.get(market) or {}
+        out = (quotes_of(market) if quotes_of else ev.markets.get(market)) or {}
         side: dict[str, int] = {}
         for book in {q.bookmaker for q in out.get("home", [])} & {q.bookmaker for q in out.get("away", [])}:
             h = max((q.price for q in out["home"] if q.bookmaker == book and valid_price(q.price)), default=0)
@@ -435,19 +436,48 @@ def find_surebets(
     books: list[str] | None = None,
     exclude: list[str] | None = None,
     family=book_family,
+    now: float | None = None,
+    stats: Counter | None = None,
 ) -> list[Surebet]:
     # `family`: rozlíšenie rodín pre volajúceho s vlastnou (užšou) autoritou – dashboard; scanner = book_family
+    # `now`: zamrznutý čas pre reprodukovateľný prehratie (None = skutočné hodiny, ako v skene)
+    # `stats`: lievikové počítadlá (bez neho sa nič nemení): markets, markets_evaluated,
+    #          market_no_outcomes, market_no_fresh, market_single_family, market_profit_out_of_band,
+    #          market_dnb_self, quotes_candidate, events_flipped, surebets
     import time
-    now = time.time()
+    now = time.time() if now is None else now
+
+    def bump_unused(key: str, n: int = 1) -> None:
+        pass
+
+    def bump_used(key: str, n: int = 1) -> None:
+        stats[key] += n
+
+    bump = bump_unused if stats is None else bump_used      # bez stats: žiadna práca ani alokácia
+
     found: list[Surebet] = []
     for ev in events:
         cache: dict[str, dict] = {}
-        bad = flipped_books(ev)           # stávkovky s prehodenými tímami – ich kurzy sa pri tomto zápase nepoužijú
+        fresh_cache: dict[str, dict] = {}
 
-        def filt(m, ev=ev, cache=cache, bad=bad):
+        def fresh(m, ev=ev):
+            """Kurzy trhu po rovnakých filtroch, aké používa hľadanie (čerstvosť, stávkovky)."""
+            if m not in fresh_cache:
+                fresh_cache[m] = {o: _fresh(q, max_age_sec, now, books, exclude)
+                                  for o, q in ev.markets.get(m, {}).items()}
+                if stats is not None:
+                    stats["quotes_candidate"] += sum(len(qs) for qs in fresh_cache[m].values())
+            return fresh_cache[m]
+
+        # stávkovky s prehodenými tímami – ich kurzy sa pri tomto zápase nepoužijú; hlasujú len
+        # kurzy, ktoré by hľadanie aj tak použilo (expired/stale kurz nesmie nikoho vylúčiť)
+        bad = flipped_books(ev, fresh)
+        if bad:
+            bump("events_flipped")
+
+        def filt(m, cache=cache, bad=bad):
             if m not in cache:
-                cache[m] = {o: [x for x in _fresh(q, max_age_sec, now, books, exclude) if x.bookmaker not in bad]
-                            for o, q in ev.markets.get(m, {}).items()}
+                cache[m] = {o: [x for x in qs if x.bookmaker not in bad] for o, qs in fresh(m).items()}
             return cache[m]
         h2h, dc = (filt("h2h"), filt("dc")) if "h2h" in ev.markets and "dc" in ev.markets else ({}, {})
         # Futbalový výsledok posielame výhradne ako tri samostatné stávky 1 / X / 2.
@@ -457,6 +487,7 @@ def find_surebets(
                            total_stake, min_profit, max_profit, round_to, family)
                 if sb:
                     found.append(sb)
+                    bump("surebets")
         if ev.sport == "soccer" and "dnb" in ev.markets and "dc" in ev.markets:
             dnb_q, dc_q = filt("dnb"), filt("dc")
             for single, double in DNB_CROSS:
@@ -464,24 +495,32 @@ def find_surebets(
                            total_stake, min_profit, max_profit, round_to, family)
                 if sb:
                     found.append(sb)
+                    bump("surebets")
         for market, raw in ev.markets.items():
+            bump("markets")
             if market == "dnb":
+                bump("market_dnb_self")
                 continue          # DNB sa nepáruje sám so sebou (pri remíze by bol zisk 0)
             needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
             if not needed or any(o not in raw or not raw[o] for o in needed):
+                bump("market_no_outcomes")
                 continue
             # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
             # najlepšie kurzy nedajú min. zisk, trh netreba filtrovať ani počítať (99 % trhov)
             ceilings = [max((q.price for q in raw[o] if valid_price(q.price)), default=0) for o in needed]
             if any(p <= 1 for p in ceilings) or _quick_profit(ceilings) < min_profit:
+                bump("market_profit_out_of_band")
                 continue
+            bump("markets_evaluated")
             outcomes = filt(market)
             needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes)
             if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
+                bump("market_no_fresh")
                 continue
 
             best = {o: best_quote(outcomes[o]) for o in needed}
             if any(q is None for q in best.values()):
+                bump("market_no_fresh")
                 continue
 
             # Všetky najlepšie kurzy u jednej stávkovky (napr. Tipsport CZ + SK) – taký surebet neplatí, ale
@@ -489,13 +528,16 @@ def find_surebets(
             if len({family(q.bookmaker) for q in best.values()}) < 2:
                 best = _best_mixed(outcomes, needed, family=family)
                 if best is None:
+                    bump("market_single_family")
                     continue
 
             prices = [best[o].price for o in needed]
             if not (min_profit <= _quick_profit(prices) <= max_profit):
+                bump("market_profit_out_of_band")
                 continue
             profit, stakes = calc_stakes(prices, total_stake, round_to)
             if not (min_profit <= profit <= max_profit):
+                bump("market_profit_out_of_band")
                 continue
 
             legs = [
@@ -504,15 +546,20 @@ def find_surebets(
                 for o, s in zip(needed, stakes)
             ]
             found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))
-        found.extend(_line_pairs(ev, filt, total_stake, min_profit, max_profit, round_to, family))
-        found.extend(_axis_covers(ev, filt, total_stake, min_profit, max_profit, round_to, family))
+            bump("surebets")
+        lines = _line_pairs(ev, filt, total_stake, min_profit, max_profit, round_to, family)
+        axes = _axis_covers(ev, filt, total_stake, min_profit, max_profit, round_to, family)
+        found.extend(lines)
+        found.extend(axes)
+        bump("surebets", len(lines) + len(axes))
 
     found.sort(key=lambda s: s.profit_pct, reverse=True)
     return found
 
 def find_split(events: list[Event], total_stake: float, main_min: float, near_min: float,
                max_profit: float = float("inf"), max_age_sec: float | None = None,
-               round_to: float = 0, books: list[str] | None = None) -> tuple[list[Surebet], list[Surebet]]:
+               round_to: float = 0, books: list[str] | None = None,
+               now: float | None = None, stats: Counter | None = None) -> tuple[list[Surebet], list[Surebet]]:
     """Jeden priechod hľadania (WP4.3, plán 10.3 bod 5): spodný prah near_min, triedenie až
     v pamäti. Vráti (main, near):
     - main = zisk od main_min, vklady zaokrúhlené (round_to) – identické so starým samostatným
@@ -522,7 +569,8 @@ def find_split(events: list[Event], total_stake: float, main_min: float, near_mi
       voliteľ (scan) si ho zafiltruje na zisk < main_min sám, lebo _tipsport_near konzumuje
       aj "takmer surebety" NAD main (tie v starom behu boli tiež). max_profit sa testuje na
       presnom (nezaokrúhlenom) zisku ako v ňom – dnešní volitelia dávajú inf."""
-    raw = find_surebets(events, total_stake, min(main_min, near_min), max_profit, max_age_sec, 0, books)
+    raw = find_surebets(events, total_stake, min(main_min, near_min), max_profit, max_age_sec, 0, books,
+                        now=now, stats=stats)
     near = [sb for sb in raw if sb.profit_pct >= near_min]
     main = []
     for sb in raw:
@@ -576,12 +624,12 @@ def _dated(q: Quote) -> bool:
     return isinstance(q.updated, (int, float)) and math.isfinite(q.updated)
 
 
-def _undated(events, max_age_sec, books, exclude) -> int:
+def _undated(events, max_age_sec, books, exclude, now: float | None = None) -> int:
     """Kolko kurzov, ktore by prezily cenzus knih/exclude a este platia, nema znamy vek
     (finite updated) -> invalid `stale` (WP1.6). Taky kurz uz podla _fresh nepouzije
-    zaden pas hladania, takze invalid prilezitost vyrasta len tu."""
+    zaden pas hladania, takze invalid prilezitost vyrasta len tu. `now` = zamrznutý čas."""
     import time
-    now = time.time()
+    now = time.time() if now is None else now
     n = 0
     for ev in events:
         for outs in ev.markets.values():
@@ -644,6 +692,8 @@ def classify_opportunities(
     books: list[str] | None = None,
     exclude: list[str] | None = None,
     confirmed_raw: list[Surebet] | None = None,   # WP4.3: hotový výsledok find_surebets (find_split)
+    now: float | None = None,                     # zamrznutý čas pre reprodukovateľný prehratie
+    stats: Counter | None = None,                 # počítadlá lievika do find_surebets
 ) -> Opportunities:
     """Tri triedy prilezitosti (D2, plan 8.3).
 
@@ -659,10 +709,10 @@ def classify_opportunities(
     """
     invalid: Counter = Counter()
     if max_age_sec:
-        invalid["stale"] = _undated(confirmed_events, max_age_sec, books, exclude)
+        invalid["stale"] = _undated(confirmed_events, max_age_sec, books, exclude, now)
     if confirmed_raw is None:               # WP4.3: hotový výsledok find_split ide bez prepočtu
         confirmed_raw = find_surebets(confirmed_events, total_stake, min_profit, max_profit,
-                                      max_age_sec, round_to, books, exclude)
+                                      max_age_sec, round_to, books, exclude, now=now, stats=stats)
     shadow = {ev.id: consistency.shadow(ev, book_family) for ev in confirmed_events}
 
     confirmed: list[Surebet] = []
@@ -688,7 +738,7 @@ def classify_opportunities(
                         ev.add_quote(market, o, q)
         gsh = None if group.orientation_free else consistency.shadow(ev, book_family)
         for sb in find_surebets([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
-                                books, exclude):
+                                books, exclude, now=now, stats=stats):
             sb.klass = PROVISIONAL
             sb.prov_group = group
             sb.prov_members = list(group.members)
