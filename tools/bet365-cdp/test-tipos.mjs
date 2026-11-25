@@ -1,6 +1,6 @@
 // Testy zberača Tiposu bez siete a bez Chrome: atrapa stránky odpovedá na výrazy fetch.
 import assert from 'node:assert/strict';
-import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITES, GAME_IDS, wcfDate, listBody, detailBody, isOurs, tokenOf, fetchExpression, eventCount} from './tipos.mjs';
+import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITES, GAME_IDS, wcfDate, listBody, detailBody, isOurs, tokenOf, fetchExpression, eventCount, pageEvents} from './tipos.mjs';
 
 const LIST = TIPOS_ORIGIN + API + 'GetWebStandardEvents', DETAIL = TIPOS_ORIGIN + API + 'GetWebStandardEventExt';
 // odpoveď zoznamu: pole 1 (strom, tu prázdny) + pole 3 = počet zápasov
@@ -155,5 +155,68 @@ await c.step();
 assert.ok(w.sent.at(-1).url.startsWith('https://sport.synottip.sk/WebServices/'), 'Synottip odosiela pod svojou adresou');
 assert.equal(c.state().site, 'synottip');
 assert.ok(fetchExpression('X', {}, SITES.synottip.host).includes('sport\\.synottip\\.sk') && fetchExpression('X', {}).includes('tipkurz\\.etipos\\.sk'));
+
+// ---- stránkovanie SynotTipu (SYNTETICKÉ odpovede: obal aj počty sú vymyslené, schéma je z app.min.js) ----
+const vint = n => { const a = []; do { let b = n & 127; n = Math.floor(n / 128); if (n) b |= 128; a.push(b); } while (n); return Buffer.from(a); };
+const pb = (f, p) => Buffer.isBuffer(p) ? Buffer.concat([vint(f * 8 + 2), vint(p.length), p]) : Buffer.concat([vint(f * 8), vint(p)]);
+const pbEvent = i => Buffer.concat([pb(1, 900 + i), pb(2, Buffer.from('T' + i))]);
+const listPage = (n, declared, {sportEvents = 0} = {}) => {          // n zápasov v súťaži, declared = UnpaginatedEventCount
+  const leagues = Buffer.concat(Array.from({length: n}, (_, i) => pb(5, pbEvent(i))));
+  const country = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from('21')), pb(2, Buffer.from('Krajina')),
+    ...Array.from({length: sportEvents}, (_, i) => pb(5, pbEvent(50 + i)))])), pb(2, pb(1, Buffer.concat([pb(1, Buffer.from('10')), pb(2, Buffer.from('Liga')), leagues])))]);
+  const sport = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from('28')), pb(2, Buffer.from('Futbal'))])), pb(4, country)]);
+  return Buffer.concat([pb(1, pb(1, sport)), pb(3, declared)]).toString('base64');
+};
+assert.equal(pageEvents(listPage(0, 0)), 0);
+assert.equal(pageEvents(listPage(2, 5)), 2);
+assert.equal(pageEvents(listPage(1, 1, {sportEvents: 2})), 3, 'zápasy visia aj na úrovni športu/krajiny');
+assert.equal(pageEvents('%%'), -1);
+assert.equal(pageEvents(Buffer.from([0x0f]).toString('base64')), -1);
+// stránkovaný zoznam pozná isOurs (GameIds / Skip > 0, nie Top), kľúč sa z neho nečíta
+const pagedBody = listBody(28, 1000000, 32, true, 500, 500);
+assert.ok(isOurs(pagedBody) && pagedBody.Top === 500 && pagedBody.Skip === 500);
+assert.ok(isOurs({CategoryID: '28', Top: 500, Skip: 0, GameIds: [19]}), 'plný zoznam = naša požiadavka');
+assert.ok(isOurs({CategoryID: '28', Top: 500, Skip: 500}), 'ďalšia stránka = naša požiadavka');
+assert.equal(tokenOf(JSON.stringify({LanguageID: 17, Token: 'abcdef0123456789abcdef0123456789', ...pagedBody})), null);
+assert.ok(!isOurs({CategoryID: '28', Top: 50, Skip: 0}), 'požiadavka stránky (50 zápasov, bez GameIds) nie je naša');
+assert.deepEqual(tokenOf(JSON.stringify({LanguageID: 17, Token: 'abcdef0123456789abcdef0123456789', CategoryID: '28',
+  From: '/Date(1+0100)/', To: '/Date(2+0100)/', Top: 50, Skip: 0})), {tok: 'abcdef0123456789abcdef0123456789', lang: 17},
+  'kľúč sa číta z požiadavky stránky aj keď nesie From/To');
+
+// dávka: plná stránka (2 = Top) pokračuje, kratšia (1) ju ukončí; na server ide každá stránka s Skip/Top/page/pass
+w = world((ep, body) => ({Result: 1, Token: body.Token, ReturnValue: body.Skip === 0 ? listPage(2, 5) : listPage(1, 5)}),
+  {cfg: {synottip_rps: 5, synottip_sports: [28], synottip_page_size: 2, synottip_max_pages: 3, synottip_list_sec: 1000}});
+w.d.site = SITES.synottip;
+c = new TiposCollector(w.d);
+assert.equal(c.paged, true); assert.equal(c.pageSize, 2); assert.equal(c.maxPages, 3); assert.equal(c.details, false);
+assert.equal(await c.step(), true);
+assert.deepEqual(w.calls.map(x => [x.body.Skip, x.body.Top, x.body.CategoryID]), [[0, 2, '28'], [2, 2, '28']], 'Skip sa posúva o počet zápasov stránky');
+assert.ok(w.calls.every(x => x.body.GameIds && x.body.GameIds.length), 'plné zoznamy (GameIds) aj pri stránkovaní');
+const ups = w.sent.filter(x => /GetWebStandardEvents$/.test(x.url)).map(x => JSON.parse(x.body));
+assert.deepEqual(ups.map(x => [x.CategoryID, x.Skip, x.Top, x.page]), [['28', 0, 2, 0], ['28', 2, 2, 1]]);
+assert.equal(ups[0].pass, ups[1].pass, 'jedna dávka = jedno pass');
+assert.ok(Number.isInteger(ups[0].pass) && ups[0].pass > 0);
+assert.equal(c.events, 5, 'počet zápasov športu = UnpaginatedEventCount');
+assert.equal(await c.step(), false, 'ďalšia dávka až po listSec');
+
+// plné stránky až do stropu: najviac maxPages požiadaviek, žiadna „posledná" stránka -> zberač to hlási
+w = world((ep, body) => ({Result: 1, Token: body.Token, ReturnValue: listPage(2, 99)}),
+  {cfg: {synottip_sports: [28], synottip_page_size: 2, synottip_max_pages: 3, synottip_list_sec: 1000}});
+w.d.site = SITES.synottip;
+c = new TiposCollector(w.d);
+await c.step();
+assert.equal(w.calls.length, 3, 'najviac maxPages požiadaviek na dávku');
+assert.deepEqual(w.calls.map(x => x.body.Skip), [0, 2, 4]);
+assert.equal(w.sent.filter(x => /GetWebStandardEvents$/.test(x.url)).length, 3, 'každá stránka ide na server (brána nič neodstráni)');
+assert.match(c.stat.err, /nedokončený/);
+
+// Tipos zostáva na jednej požiadavke: Top 1000, Skip 0, telo na server len CategoryID
+w = world(ok, {cfg: {tipos_sports: [28], tipos_list_sec: 1000}});
+c = new TiposCollector(w.d);
+assert.equal(c.paged, false); assert.equal(c.pageSize, 1000); assert.equal(c.maxPages, 1);
+await c.step();
+assert.deepEqual(w.calls.map(x => [x.body.Skip, x.body.Top]), [[0, 1000]]);
+assert.deepEqual(JSON.parse(w.sent.at(-1).body), {CategoryID: '28'});
+assert.equal(listBody(28, 0, 32, false, 500, 400).Skip, 500);
 
 console.log('tipos: všetky testy prešli ✅');

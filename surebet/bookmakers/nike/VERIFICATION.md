@@ -23,15 +23,28 @@ CDP), takže „natívna“ aj „browser“ prevádzka sú posudzované oddelen
 
 Reálny beh tejto stávkovky v tejto práci: **žiadny**. Záznam z 18. 11. 2026 je jediný vstup.
 
+**Kolo zberu (25. 11. 2026, offline).** Objavovanie katalógu a stránkovanie sa prepracovalo podľa dvoch
+zdrojov, ktoré sa len čítali: archív kolegu
+(`assets/scrapery-porovnavac-20261124/src/providers/browser/nike.js`: zoznam menu, `limit=100`,
+kurzor `maxBoxOrder`, strop strán, `push.nike.sk` snímky) a vetva `feat/nike-ingestion`
+(`git show`: `prematch.py` – katalóg z `init-data/portal`, pravidlá kurzora a `MAX_PAGES=50`; `push.py`,
+`live.py` – WS protokol). Z archívu sa prevzali **len techniky získavania** (endpointy, telá, stránkovanie,
+ukončenie), nie jeho model trhov ani heuristiky. Syntetické v testoch je len to, čo je tak označené:
+strany zoznamu v `test-nike.mjs` (`page(...)`, `catOf(...)`) a dve strany v `test_incomplete_pass_no_removals`;
+katalóg menu v `test_catalogue_declares_menus` a v `menuSlugs` je **reálny záznam**
+(`fixtures/prematch.json.gz`, časť `catalogue`).
+
 ## Spustené overenia
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `venv/bin/python -m surebet.bookmakers.nike.tests` | Python 3.11.15 | `Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK` (rc 0); 7 testov vrátane `test_newest_capture_wins` (requeue staršieho detailu/zoznamu neprepíše čerstvejšie ceny) |
 | `venv/bin/python -m surebet.tests` | Python 3.11.15 | `Všetky testy prešli ✅` (rc 0, 70,9 s). Prvý beh padol na `TypeError: '>' not supported between instances of 'NoneType' and 'int'` v `surebet/inspector/hub.py:669` (`ops_view`, cudzí súbor); poruchu opravil vlastník inšpektora a druhý beh prešiel |
 | `python -m surebet.tests` (3.14) | 3.14 | NEPOUŽITÉ – `/opt/homebrew/bin/python3.14` nemá `requests`/`yaml`; do prostredia sa v tejto práci nič nedopĺňalo |
 | `venv/bin/python -c "from surebet.ingestion import registry; …"` | Python 3.11.15 | `RemoteAdapter NikeSK live= False`, `families: Nike`, `replaced: ['ext:nike', 'pulsescore:nike-sk']` (rc 0) – registrácia a `replaces` sedia s `main.build_providers` |
+| `node tools/bet365-cdp/test-nike.mjs` | Node 22.23.4 | `nike: všetky testy prešli ✅` (rc 0) – katalóg menu z init-data (32 koreňových menu z reálneho záznamu), záložný zoznam, rotácia okien, konce reťazcov `done`/`no-cursor`/`repeat`/`cap`, chyba = reťazec bez `end`, značky `pass`/`page`/`chains`/`end` len v uploade |
+| `node tools/bet365-cdp/test-flush.mjs`, `test-plan.mjs`, `test-fortuna.mjs`, `test-doxx.mjs` | Node 22.23.4 | všetky OK (rc 0) – základná trieda sa zmenila, podtriedy (DOXXbet, Fortuna) a fronta uploadov sú bez zmeny správania |
 | `venv/bin/python -m surebet.bookmakers.nike.tests_prematch` | Python 3.11.15 | `NikeSK prematch klient: OK – 26 testov` (rc 0) |
+| `venv/bin/python -m surebet.bookmakers.nike.tests` | Python 3.11.15 | `Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK` (rc 0), 12 testov – pribudli `test_catalogue_declares_menus`, `test_pass_termination_and_diagnostics`, `test_incomplete_pass_no_removals`, `test_unknown_sport_collected` |
 | `venv/bin/python -m surebet.ingestion evidence nike` | Python 3.11.15 | tabuľka `prematch | 4 (0) | 1 | 2 | 172 | 54 | 575 (573) | 21 (5) | 3 / 18 / 47` (rc 0) |
 | `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_inspector.py nike --inspector .` | Python 3.11.15 | `OK: nike passes the Odds Inspector compatibility check (contract + inspector E2E, …)` (rc 0) |
 | `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py nike --inspector .` | Python 3.11.15 | viď `check_integration` beh nižšie: 3 chýbajúce dokumenty pred zápisom; po zápise OK (rc 0) |
@@ -43,10 +56,10 @@ Reálny beh tejto stávkovky v tejto práci: **žiadny**. Záznam z 18. 11. 2026
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEPOUŽITÉ | Táto vetva natívny adaptér neobsahuje (`live.py`/`push.py` sa sem nez transplantovali); natívna vetva `feat/nike-ingestion` je nezlúčený WIP s otvorenou otázkou §13.3 bod 5. |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Kód cesty je hotový a testovaný offline; reálny beh (Xvfb + Chrome + `tools/bet365-cdp/main.mjs` + brána + scanner) sa v tejto práci nespúšťal. Overiť: štart automatu, `GET /api/status` brány, rast `sites.nike.accepted`, export do arbitráže. |
-| Offline implementačná správnosť | OVERENÉ | `surebet.bookmakers.nike.tests` (rc 0): záznamy, plan, odmietnutia, čerstvosť, arbitráž cez `RemoteAdapter`; `check_inspector.py nike` (rc 0) – kontrakt aj E2E inšpektora. |
+| Offline implementačná správnosť | OVERENÉ | `surebet.bookmakers.nike.tests` (rc 0): záznamy, katalóg menu, prechod katalógom a odstraňovanie, plan, odmietnutia, čerstvosť, arbitráž cez `RemoteAdapter`; `node tools/bet365-cdp/test-nike.mjs` (rc 0): katalóg, rotácia okien, konce reťazcov; `check_inspector.py nike` (rc 0) – kontrakt aj E2E inšpektora. |
 | Reálny PREMATCH zber | NEOVERENÉ | Záznam z 18. 11. 2026 dokazuje tvar odpovedí a mapovanie, nie živý zber; žiadne požiadavky na nike.sk v tejto práci. |
 | Reálny LIVE zber | NEPOUŽITÉ | `INFO.live=False`; CDP zberač číta len PREMATCH endpointy; test overuje, že `bridge.export(..., live=True)` je prázdny. |
-| Komplexné pokrytie dostupnej ponuky | NESPLNENÉ | `Coverage.complete=False` a `complete=True` len pri zhode `betCount`; zberač prechádza 4 z 13 menu v `SPORTS`, pokrytie ponuky nebolo porovnané s nezávislým zdrojom. Čísla: `COVERAGE.md`. |
+| Komplexné pokrytie dostupnej ponuky | NESPLNENÉ | `Coverage.complete=False` a `complete=True` len pri zhode `betCount`; zberač prechádza menu z katalógu stránky (32 koreňových v zázname, okno `ceil(rate)` = 5 menu za kolo), ale ponuka nebola porovnaná s nezávislým zdrojom a úplnosť jedného menu nie je dokázaná. Čísla: `COVERAGE.md`. |
 | Zostávajúce neoverené správanie (živý zber, obnova po 403/429, úplnosť katalógu, riziko §13.3) | NEOVERENÉ | Offline testy obnovy (`resync` → snapshot, expirácia po 120 s) **nie sú** dôkazom reálnej obnovy; riziko vyrovnania je právne, nie technické – pozri `INTEGRATION.md`. |
 
 ## Kompatibilita s inšpektorom kurzov

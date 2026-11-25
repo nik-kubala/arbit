@@ -21,19 +21,48 @@ LIVE sa v tejto ceste nezbiera (`INFO.live=False`): CDP zberač `nike.mjs` čít
 
 ## Objavovanie zápasov a trhov
 
-Zberač `nike.mjs` prechádza dni × menu (`MENUS = ['%2Ffutbal', '%2Ftenis', '%2Fvolejbal', '%2Fhokej']`,
-`days(now, hours)`) a stránkuje `GET /api-gw/nikeone/v1/boxes/search/portal?...&order=<maxBoxOrder>`,
-kým `hasMoreBets` neprestane platiť alebo sa kurzor nezopakuje. Plán servera (`/api/ingest-wanted`)
-dodáva `wanted` = ID zápasov, ktorým treba obnoviť detail; zberač ich radi podľa poradia v pláne
-(najbližšie k surebetu prvé) a stiahne `GET /api-gw/nikeone/v1/boxes/extended/sport-event-id?
-sportEventId=<id>`.
+Katalóg menu objavuje zberač **z vlastného katalógu stránky**: `GET /api-gw/nikeone/v1/init-data/portal`
+(verejný endpoint, ktorý si web sám načítava; rovnaký zdroj ako natívna vetva `prematch.py`) a z neho
+koreňové položky `menu.items[]` s `slug` + `sportId` (na zázname z 18. 11. 2026 to je 32 športových menu:
+`/futbal`, `/hokej`, `/tenis`, `/basketbal`, `/hadzana`, `/volejbal`, `/stolny-tenis`, `/sipky`, esport hry
+`/counter-strike`, `/dota-2`…). Katalóg sa obnovuje raz za 10 minút; keď nepríde (HTTP chyba, blok),
+platí **záložný zoznam**: `nike_menus` z `config.json`, inak archívny zoznam `MENUS`
+(`tools/bet365-cdp/nike.mjs`; futbal, hokej, tenis, basketbal, hádzaná, volejbal, stolný tenis + šesť
+esport hier). Ligy z katalógu sa ako menu neotvárajú – koreňové menu vracia celý šport.
 
-Package `cdp_source.py` z toho skladá dva druhy vstupov:
+Menu sa **otáčajú v oknách** (`ceil(rate)` menu za kolo, teda 5 pri `nike_rps=5`), aby katalóg nenaťahoval
+kolo: pri 32 menu sa celý katalóg obíde za 7 kôl (~70 s pri `nike_round_sec=10`). Ceny nevisia na zozname
+– tie obnovuje plán detailov – takže pomalší obeh katalógu oneskorí len objavenie nových zápasov.
 
+Reťazec = deň × menu (`days(now, hours)`, predvolene 32 h dopredu). Stránkuje sa
+`GET /api-gw/nikeone/v1/boxes/search/portal?...&order=<maxBoxOrder>&limit=100`, kým nenastane jeden
+z koncov: `hasMoreBets != true` (`done`), chýbajúci kurzor (`no-cursor`), zopakovaný kurzor (`repeat`)
+alebo strop 40 strán (`cap`). Žiadne trhové filtre: `collect_all: true` posiela surové telo, takže
+`cdp_source.py` vidí všetky trhy a výbery.
+
+Každá strana zoznamu nesie v URL diagnostické značky pre bránu (do požiadavky na Niké nejdú):
+`pass` (jeden prechod katalógom), `page` (poradie strany v reťazci), `chains` (koľko reťazcov prechod má)
+a na poslednej strane reťazca `end` (dôvod konca). Plán servera (`/api/ingest-wanted`) dodáva `wanted` =
+ID zápasov, ktorým treba obnoviť detail; zberač ich radi podľa poradia v pláne (najbližšie k surebetu prvé)
+a stiahne `GET /api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=<id>`.
+
+Package `cdp_source.py` z toho skladá tri druhy vstupov:
+
+- **katalóg** (`init-data/portal`) = deklarácia ponuky: koreňové menu so `sportId`. Nemerí sa z nej
+  úplnosť, ale čo posledný prechod zozbieral – `status()["menus_declared"]` vs `menus_listed`,
+  `pages` (strany per menu) a `ends` (dôvody konca reťazcov).
 - **zoznam** (`boxes/search/portal`) = objav: zápas + jeho bety z tej istej stránky. Zápas sa publikuje
-  ako `complete=False` (bez sémantiky) – stránka nie je úplný detail.
+  ako `complete=False` (bez sémantiky) – stránka nie je úplný detail. Zápas z menu, ktoré sa v `mapping.py`
+  nepozná (napr. nová esport hra), sa **zbiera** s `sport=None` a trhmi bez sémantiky.
 - **detail** (`boxes/extended/sport-event-id`) = ceny: `complete=True` práve vtedy, keď sa počet stávok
   zhoduje s natívnym `betCount` a event nie je `isLive`.
+
+**Odstraňovanie (fail closed).** Prechod katalógom je úplný len vtedy, keď prišiel počet reťazcov, aký
+strana deklaruje (`chains`), a každý reťazec skončil na `done`. Iba z menu úplného prechodu sa maže zápas,
+ktorý v ňom nebol a ktorého posledný capture je starší než štart prechodu (a ktorý nemá čerstvý detail –
+ten dokazuje, že zápas existuje). Neúplný prechod (chýbajúci `end`, `error`, `cap`, `repeat`, iný počet
+reťazcov) nemení nič; menu mimo okna rotácie sa tiež nemazže. Starší zberač bez značiek sa správa ako predtým
+– nič sa nemaže.
 
 Detail má prednosť pred zoznamom. `plan()` vracia `{"wanted": [...]}`: všetky známe zápasy bez detailu
 alebo so detailom starším než `PRE_MAX_AGE`, zoradené podľa začiatku (najskôr začínajúce prvé) –
@@ -50,6 +79,39 @@ surové telo API, takže `cdp_source.py` vidí všetky trhy, nie len `KEEP` zozn
 Rýchlosť: `nike_rps` (predvolene 5/s, strop 10/s), pri 403/429 zberač na 30 minút zastaví a zníži strop
 na 75 %; hlásenie `__surebet_blocked` ide do brány ako stav stránky (`denied`/`rate_limited`), nie do
 balíka. Bez prihlásenia, bez cookies v repozitári.
+
+### push.nike.sk (LIVE) – čo je overené a čo by mala budúca integrácia použiť
+
+LIVE kurzy Niké nejdú v `boxes/search/portal`; web ich číta z `push.nike.sk`. Táto vetva tam **neposiela
+ani jeden request** a `INFO.live=False`.
+
+- **Archív** (`assets/.../browser/nike.js`, `collectLive`): polling obyčajných snímok
+  `GET https://push.nike.sk/snapshot?format=v2&path=<path>&ts=<ms>` z karty nike.sk (s cookie stránky),
+  postupne `/n1/overview/sports/`, `/n1/overview<slug>/bets/<marketId>/` a `/n1/match/<id>/scoreboard/`
+  (čas začiatku). Odpoveď je pole, ktorého prvok `[0][1]` je telo; trh sa hľadá v prvých štyroch
+  stĺpcoch prehľadu a kurzor na trh sa cachuje hodinu. Je to snímkovanie, nie prúd – každý takt je nová
+  požiadavka a medzi nimi sa zmena nedá zachytiť.
+- **Natívna vetva** (`feat/nike-ingestion`, `push.py` + `live.py`): WS `wss://push.nike.sk/ws/push`,
+  rámce `["", "H", seq]`, `["", "ACK", seq, topic]`, `["", "P", seq, topic, base64-CBOR]`; telo P je CBOR
+  mapa s verziami a patchmi (`C`/`U`/`D`), sekvencia je fail-closed (opakovanie/medzera/neznámy tvar =
+  `ProtocolError` a resync novej epochy). Odber tém `/n1/match/<id>/bets/portal/`, objav cez REST
+  `/n1/live/matches/` a `/n1/overview/sports/`, snímka po ACK, potom delty.
+- **Dôkazy zo záznamov:** `feat/nike-ingestion:fixtures/push.json` (jedna sanitizovaná sekvencia
+  server→klient rámcov z HAR `log.entries[29]`: `H`, `ACK /n1/status/`, tri `P` pre
+  `/n1/match/1019927448/bets/portal/` s pohybom 1.14/4.50 → 1.12/4.95) a `fixtures/live.json.gz`
+  (telesá REST snímok prehľadu a dvoch detailov). Tie súbory v tejto vetve zámerne nie sú
+  (`fixtures/README.md`); protokol je v nich dokázaný len pre **tie** rámce – nie je dôkaz, že sa
+  sekvencia správa rovnako pri reštarte, zmene verzie alebo výpadku.
+- **Odporúčanie:** budúca LIVE integrácia má prevziať `push.py` (a `live.py`) z natívnej vetvy, **nie**
+  snímkovací kód archívu: prúd dá každú zmenu s verziou a stratí sa len to, čo povie sekvencia, kým
+  snímkovanie vyžaduje odhad intervalu a zmenu medzi dvoma snímkami nevidí. Snímky z archívu ostávajú
+  užitočné ako záložný objav (ktoré LIVE zápasy existujú a aké majú `startTime`).
+- **Čo na LIVE treba ešte zmerať (NEOVERENÉ):** reálna WS epocha proti `push.nike.sk` (prijatie ACK,
+  spojitosť `seq` aspoň 10 minút, dekódovanie CBOR vrátane `D`), telo `/n1/match/<id>/scoreboard/`
+  pre čas začiatku, správanie pri 403/429/Cloudflare a pri reconnecte, a či kurz z P rámca sedí s
+  kurzom z REST detailu v tom istom čase.
+- **Aktuálny stav:** CDP cesta **neposkytuje žiadny LIVE**. URL `push.nike.sk` (aj `n1/...`) balík
+  odmieta ako `unknown_url` – overuje to `test_rejections_never_raise`.
 
 ## Úvodný stav a priebežné aktualizácie
 
@@ -126,6 +188,11 @@ v `mapping.py` doložené, ale prevádzkové riziko ostáva otvorené.
 Táto vetva je browser-dependent výnimka podľa `references/architecture.md`: zber stojí na Chrome
 (Xvfb + CDP) a na `tools/bet365-cdp/main.mjs`. Bez nich adaptér nemá dáta.
 
+Kľúče v `config.json` zberača: `nike_rps` (strop požiadaviek, default 5/s, max 10), `nike_round_sec`
+(dĺžka kola), `nike_hours` (ako ďaleko do ponuky sa chodí, 6–168 h) a `nike_menus` – záložný zoznam menu
+v tvare čistých slugov (`["/futbal", "/hokej"]`); použije sa len vtedy, keď katalóg stránky nepríde.
+Okno rotácie sa nekonfiguruje: je `ceil(rps)` menu za kolo.
+
 ```bash
 # server: brána pre prematch stránky (Niké je jedna z nich)
 CDP_INGEST_TOKEN=… INGEST_REMOTE_TOKEN=… python -m surebet.cdp_gateway serve \
@@ -142,7 +209,8 @@ BOOKMAKERS=nike python -m surebet.main
 config.INGEST_REMOTE_TOKEN)`. Testy:
 
 ```bash
-venv/bin/python -m surebet.bookmakers.nike.tests          # CDP cesta: záznamy, plan, odmietnutia, arbitráž
+node tools/bet365-cdp/test-nike.mjs                        # katalóg/rotácia/stránkovanie zberača (bez Chrome)
+venv/bin/python -m surebet.bookmakers.nike.tests          # CDP cesta: záznamy, katalóg, prechod, plan, arbitráž
 venv/bin/python -m surebet.bookmakers.nike.tests_prematch # referenčné parsovanie NikeOne (z vetvy)
 venv/bin/python -m surebet.ingestion evidence nike
 venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py nike --inspector .
@@ -156,7 +224,8 @@ sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
 - `python -m surebet.ingestion status` – pokrytie, použiteľnosť zdroja, dôvody vyradenia trhov.
 - `python -m surebet.ingestion explain nike <fixture_id>` – prečo konkrétny trh (ne)ide do arbitráže.
 - `GET /api/status` brány: `sites.nike.state`, `accepted`, `rejected{code}`, `source.age/fixtures/markets`
-  a `package` (stav z `CaptureSource.status()`: `listed`, `detailed`, `last_error`).
+  a `package` (stav z `CaptureSource.status()`: `listed`, `detailed`, `last_error`, `menus_declared` vs
+  `menus_listed`, `pages` per menu, `ends` = dôvody konca reťazcov, `swept` = menu, z ktorých sa smie mazať).
 - `python -m surebet.cdp_gateway sites list --state-dir …` ukáže, či stránka nie je vypnutá;
   po ručnom vypnutí ju vráti `sites enable nike --state-dir …`, odmietnutie prístupu (403/429/…)
   zmaže iba `sites resume nike --state-dir …` po vyriešení príčiny (bežiaca brána zmenu načíta do ~1 s).
@@ -173,8 +242,15 @@ sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
   a jeho trhy nedostanú sémantiku (fail closed).
 - Šport sa určuje z `menu` parametra zoznamovej URL; detail bez predošlého zoznamu (napr. po reštarte
   brány) ostane so `sport=None`, kým nepríde zoznam.
-- Úplnosť katalógu nie je dokázaná: zberač prechádza štyri menu a stránkuje po `maxBoxOrder`, ale
-  `hasMoreBets` na poslednej strane nie je dôkazom, že Niké neponúka aj iné menu. `Coverage.complete=False`.
+- Úplnosť katalógu nie je dokázaná: menu sa berú z `init-data/portal` (32 koreňových menu v zázname),
+  ale `hasMoreBets` na poslednej strane nie je dôkazom, že v tom menu nič nechýba, a ligy sa ako menu
+  neotvárajú. `Coverage.complete=False`, `Coverage.gaps` vypisuje menu, ktoré v prechode chýbali.
+- **Menu sa otáčajú:** jedno kolo obíde `ceil(rate)` menu (5 pri `nike_rps=5`), takže pri 32 menu sa
+  každé menu obnoví raz za ~7 kôl. Nový zápas sa preto objaví o niekoľko desiatok sekúnd neskôr; ceny
+  to neovplyvňuje (tie riadi plán detailov, `PRE_MAX_AGE = 120 s`).
+- Odstraňovanie je obmedzené na menu úplného prechodu: zápas v menu, ktoré práve nebolo v okne rotácie
+  alebo ktorého reťazec nedobehol, sa drží (a vyprší cez `max_age`), kým ho neprejde úplný prechod.
+- Zberač neposiela hlavičky ani cookies; všetko sú verejné JSON telá. Sanitizácia: `capture_summary.py --strict`.
 - Promo-only event (box `superchance`) sa nesie ako špeciál/variant – zberá sa, ale bez sémantiky.
 - Zberač neposiela hlavičky ani cookies; všetko sú verejné JSON telá. Sanitizácia: `capture_summary.py --strict`.
 - Reálny beh na serveri (Xvfb + Chrome + brána + scanner) NEOVERENÝ – táto vetva ho neabsolvovala.

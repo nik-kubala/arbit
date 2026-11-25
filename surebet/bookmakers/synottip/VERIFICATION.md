@@ -20,13 +20,15 @@ S pomocou používateľa (história ветve a HAR záznamy) – žiadny nový v
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `venv/bin/python -m surebet.bookmakers.synottip.tests` | 3.11 aj 3.14 | `Synottip adaptér: OK – 10 testov` |
+| `venv/bin/python -m surebet.bookmakers.synottip.tests` | 3.11 (2026-11-25) | `Synottip adaptér: OK – 15 testov` |
 | `venv/bin/python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅`, návrat 0 (25. 11. 2026) |
 | `venv314/bin/python -m surebet.tests` | 3.14 | `Všetky testy prešli ✅`, návrat 0 (25. 11. 2026) |
 | `venv/bin/python -m surebet.ingestion evidence synottip` | 3.11 | 1 záznam, `46 (7)` trhov so sémantikou |
-| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py synottip --inspector .` | 3.11 | návrat 0 |
+| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py synottip --inspector .` | 3.11 (2026-11-25, po stránkovaní) | `OK: surebet/bookmakers/synottip passes the integration gate`, návrat 0 |
 | `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_inspector.py synottip --inspector .` | 3.11 | OK |
-| `venv/bin/python -m surebet.cdp_gateway.e2e --chance` | automat `tipos.mjs` (`SITES.synottip`, Chrome for Testing) → brána → Inspector → scanner, mock na localhost | `E2E OK`: 4 uploady, 80 zápasov, 39 684 výberov s cenou, Inspector `ingesting`, 68 zápasov pre arbitráž, scanner 68 udalostí (12 bez účastníkov) |
+| `node --check tools/bet365-cdp/tipos.mjs && node tools/bet365-cdp/test-tipos.mjs` | Node 22 (2026-11-25) | `tipos: všetky testy prešli ✅` (vrátane stránkovania SynotTipu a `pageEvents`) |
+| `node tools/bet365-cdp/test-e2e-tipos.mjs` | Chrome for Testing 149 (2026-11-25) | `tipos e2e: prešlo ✅ (požiadaviek na stránku 11, z toho odmietnutých 3, načítaní stránky 2, trvanie 36 s)` – spustené z dočasnej kópie mimo repo (skript hľadá len linuxové cesty k Chrome), `SITES=tipos`: požiadavky Tiposu nezmenené (`Top 1000`, `Skip 0`, telo na server `{CategoryID}`) |
+| `venv/bin/python -m surebet.cdp_gateway.e2e --sites synottip` | automat `tipos.mjs` (`SITES.synottip`, Chrome for Testing) → brána → Inspector → scanner, mock na localhost (2026-11-25, po stránkovaní) | `E2E OK – mock, brána aj zberače spolu fungujú (offline)`: 4 uploady (1 stránka na šport, záznam má 20 zápasov < Top 500), 80 zápasov, 39 684 výberov s cenou, Inspector `ingesting` (68 eligible), scanner 68 udalostí (12 bez účastníkov), 403 test `denied` |
 | izolované demo (`README.md`) | 3.11 | návrat 0 – demo nepoužíva Synottip; nič neodoslalo |
 
 ## Pokrytie
@@ -35,11 +37,11 @@ S pomocou používateľa (história ветve a HAR záznamy) – žiadny nový v
 |---|---|---|
 | Natívna prevádzková pripravenosť | NESPLNENÉ | Natívna vetva skončila denied – prevádzka ide CDP cestou, nie natívne (INTEGRATION.md „Prečo táto stratégia“). |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | CDP automat a brána bežali iba proti localhost mocku (`surebet.cdp_gateway.e2e`); reálna stránka nespustená. |
-| Offline implementačná správnosť | OVERENÉ | `tests.py` 10 testov (recorded, classify, CDP accept/reject/plan/resync/orezanie skončených, E2E arbitrage a false look-alikes) + gate evidence + mock E2E. |
+| Offline implementačná správnosť | OVERENÉ | `tests.py` 15 testov (recorded, classify, CDP accept/reject/plan/resync/orezanie skončených, stránkovaná dávka: skladanie stránok, dedup a novší capture, kratšia stránka, diera v `Skip`, strop strán, deklarovaný počet, E2E arbitrage a false look-alikes) + gate evidence + mock E2E. Stránky zoznamu v testoch sú SYNTETICKÉ (telo zápasu z reálneho záznamu, obal a počty vymyslené) – reálny stránkovaný zoznam v zázname nie je. |
 | Reálny PREMATCH zber | NEOVERENÉ | Žiadne spojenie s reálnou stránkou (pravidlom práce). |
 | Reálny LIVE zber | NESPLNENÉ | LIVE sa vedome nezbiera (`info.live=False`) – pre CDP cestu neponúkaný; natívny LIVE hub zostáva na vetve. |
-| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Len jeden historický detail (futbal, 194 trhov); rozsah katalógu/stránkovania nie je známy (COVERAGE.md). |
-| Zostávajúce neoverené správanie | NEOVERENÉ | Živý automat (403/429/challenge/silent), úplnosť zoznamov. Overenie: etapa 4 runbooku `docs/remote-server-deployment.md` so súhlasom. |
+| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Len jeden historický detail (futbal, 194 trhov); skutočná veľkosť stránky zoznamu a počet zápasov športu naživo nie sú zmerané (COVERAGE.md). |
+| Zostávajúce neoverené správanie | NEOVERENÉ | Živý automat (403/429/challenge/silent), úplnosť zoznamov a stránkovanie voči reálnemu serveru. Overenie: etapa 4 runbooku `docs/remote-server-deployment.md` so súhlasom. |
 
 ## Kompatibilita s inšpektorom kurzov
 
@@ -52,10 +54,18 @@ S pomocou používateľa (história ветve a HAR záznamy) – žiadny nový v
 - CDP automat skutočne získane tokeny z webu a udržuje tempo bez blokovania stránkou – overiť naživo (so súhlasom).
 - Plné GameIds zoznamy štyroch športov postačujú pre spotrebný plán (hot/wanted) – overiť naživo.
 - `UnpaginatedEventCount` je spoľahlivá horná hranica – overiť naživo.
+- Stránkovanie: server vráti najviac `Top` zápasov a `Skip` posúva o doručené zápasy (tak to robí archív
+  `synottip.js:278-302`); veľkosť stránky 500 a strop 6 strán nie sú zmerané. **Chýbajúci dôkaz**: jeden
+  živý beh `GetWebStandardEvents {CategoryID: 28, From, To, Top: 500, Skip: 0, IncludeLiveCategories: false,
+  GameIds}` + ten istý s `Skip: 500` v karte SynotTipu – porovnať počet zápasov v odpovediach s
+  `UnpaginatedEventCount` a s počtom zápasov, ktorý vidí web. Ak stránky nedajú deklarovaný počet, zdroj
+  hlási `complete=False` a nič neodstraňuje (fail closed) – to je zámer, nie chyba.
 - `max_age = 360 s` postačuje pre interval zoznamov (~10 s) – časť, overiť frekvenciou potvrdení.
 
 ## Obmedzenia a zostávajúca práca
 
-Integrácia nie je pripravená na ostrú prevádzku: živý zber neoverený. Offline sú zelené modulové testy,
-celá sada na 3.11 aj 3.14 a mock E2E automat → brána → Inspector → scanner. Ďalší krok: etapa 4
-runbooku so súhlasom, potom prvé meranie `surebetctl status` / Inspector „Prevádzka“.
+Integrácia nie je pripravená na ostrú prevádzku: živý zber neoverený. Offline sú zelené modulové testy
+(15, vrátane stránkovanej dávky), celá sada na 3.11 aj 3.14 a mock E2E automat → brána → Inspector → scanner.
+Stránkovanie zoznamu je implementované podľa archívu, ale jeho správanie voči reálnemu serveru (veľkosť
+stránky, počet zápasov športu) je NEOVERENÉ – záznam obsahuje len jeden detail zápasu. Ďalší krok: etapa 4
+runbooku so súhlasom (zmerať stránky zoznamu), potom prvé meranie `surebetctl status` / Inspector „Prevádzka“.

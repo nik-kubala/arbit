@@ -50,16 +50,22 @@ Stake ponúka omnoho viac než štyri športy (basketbal, MMA, esporty, hokejbal
 S `collect_all: true` v konfigurácii automatu zberač pošle všetky šablóny a `mapping` ich zobrazí, ale
 bez významu (dôvod v `note`) – zámerne, lebo vyhodnotenie iných šablón nemáme doložené.
 
-Capy: `categoryList(limit: 200)`, `tournamentList(limit: 100)`, `fixtureList(limit: 50)`, odpoveď
-väčšia než 6 MB sa zahodí. Ručne otvorené karty nie sú komplexné pokrytie; rozsah výnimky je automatický
+Capy: `categoryList(limit: 200)`, `tournamentList(limit: 100)` (discovery sa nestránkuje),
+`fixtureList(limit: 50)` po stránkach s `offset` – prechod turnaja najviac `stake_pages` (default 4 = 200
+zápasov), odpoveď väčšia než 6 MB sa zahodí. Ručne otvorené karty nie sú komplexné pokrytie; rozsah výnimky je automatický
 zber v automate.
 
 ## PREMATCH a LIVE
 
-PREMATCH: objavuje automaticky zberač – najprv `Q_DISCOVER` pre šport, potom ľahký zoznam turnajov
-z plánu, plné kurzy len pre turnaje z `wanted`. Dôkaz na zázname: `test_cdp_source_light_then_full`
-(katalóg bez cien → ocenené zápasy) a `test_plan_ranks_tournaments_by_peer_overlap` (plán vzniká len zo
-zhody s iným zdrojom). Reálny beh: NEOVERENÉ (žiadne dáta zo stake.com).
+PREMATCH: objavuje automaticky zberač – najprv `Q_DISCOVER` pre šport, potom ľahký zoznam turnajov,
+potom plné kurzy: turnaje z plánu (`wanted`) každých `stake_full_sec` (20 s) a **všetky ostatné objavené
+turnaje vlastnou rotáciou** (najstaršie prvé, najviac `stake_full_batch` turnajov za okno `stake_all_sec`).
+Plán je teda len priorita – bez peerov sa plné kurzy nezastavia. Obnova turnaja =
+`max(stake_full_sec, ceil(N / stake_full_batch) × stake_all_sec)` pre N objavených turnajov.
+Dôkaz na zázname: `test_cdp_source_light_then_full` (katalóg bez cien → ocenené zápasy),
+`test_plan_ranks_tournaments_by_peer_overlap` (poradie priority zo zhody s iným zdrojom) a node test
+`tools/bet365-cdp/test-stake.mjs` (rotácia bez `wanted`, strop `stake_full_batch` za okno). Reálny beh:
+NEOVERENÉ (žiadne dáta zo stake.com).
 
 LIVE: nie je podporované. Zberač je prematch automat; `INFO.live=False`, v inšpektorovi sa LIVE zdroj
 nezobrazí.
@@ -77,6 +83,14 @@ nezobrazí.
   ani snímka so zahodeným či odrezaným riadkom sa za úplnú nepovažuje (`test_full_snapshot_at_cap_does_not_remove`,
   `test_partial_full_snapshot_does_not_remove`, `test_truncated_page_does_not_remove`). Úplnosť dokazuje
   surový počet riadkov `rows`, ktorý zberač posiela pred filtrovaním; bez neho sa stav turnaja nenahrádza.
+- Stránkovaný prechod: stránky jedného prechodu (`page`/`more`/`pass`) sa spoja do jednej snímky len
+  vtedy, keď prišli všetky a posledná bola krátka (`< 50`); chýbajúca stránka alebo prechod ukončený
+  stropom `stake_pages` = žiadne odstránenia a otvorený prechod v `status.partial_passes`
+  (`test_paginated_pass_merges_into_one_snapshot`, `test_partial_paginated_pass_never_removes`,
+  `test_paginated_light_pass_merges_catalogue`, `test_paginated_metadata_must_be_sane`).
+- Mimo plánu platí `max_age` 120 s, takže turnaj z rotácie je ocenený len 120 s po každej obnove
+  (`max(stake_full_sec, ceil(N / stake_full_batch) × stake_all_sec)`); zvyšok času sa do arbitráže dostane
+  len jeho katalóg bez cien.
 - `resync` → ďalšia dávka je snapshot (`test_resync_returns_snapshot`).
 - Obnova po medzere a správanie pri výpadku sú overené offline cez `check_inspector.py`
   (gap → unusable → snapshot, restart → snapshot); reálny výpadok siete NEOVERENÉ.

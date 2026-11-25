@@ -88,6 +88,39 @@ def _fresh_list(now: float) -> dict:
     return item
 
 
+# ------------------------------------------------------------------------------- syntetický bulk pohľad
+BULK_URL = f"{ORIGIN}/rest/offer/v3/offer?limit=3000"
+BULK_VIEW = "SYNTH_ASIAN_TOTAL_25"
+
+
+def _stamp(moment: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    return datetime.fromtimestamp(moment, tz=timezone(timedelta(hours=1))).strftime("%Y-%m-%dT%H:%M:%S.000+01:00")
+
+
+def _bulk(view: str = BULK_VIEW, at: float = CAPTURE_AT + 3.0, eids: tuple[str, ...] = (EID, "9555001"),
+          odd: float = 1.9, start: float | None = None, via: str | None = None) -> dict:
+    """SYNTETICKÉ telo `POST /rest/offer/v3/offer` (žiadny záznam z reálnej stránky).
+
+    Tvar je z archívneho zberača: telo `refreshBulkView` (`tipsport.js:876-940`) a odpoveď
+    `offerSuperSports[].tabs[].offerCompetitionAnnuals[].matches[].oppRows[].oppsTab[]` s `oppHeaders`
+    (`tipsport.js:377-398`). Meno pohľadu je `SYNTH_…`, aby sa syntetický trh nedal zameniť za reálny.
+    """
+    when = _stamp(start) if start is not None else "2026-11-05T20:00:00.000+01:00"
+    matches = [{"id": int(eid), "url": f"/kurzy/zapas/a-b/{eid}", "dateClosed": when,
+                "participantHome": "Viborg Ž", "participantVisiting": "Esbjerg Ž",
+                "oppRows": [{"oppsTab": [
+                    {"id": 990001, "eventId": 990000, "type": "o", "label": "Viac ako 25.5", "odd": odd,
+                     "bettingEnabled": True},
+                    {"id": 990002, "eventId": 990000, "type": "u", "label": "Menej ako 25.5", "odd": odd,
+                     "bettingEnabled": True}]}]} for eid in eids]
+    data = {"offerSuperSports": [{"id": {"superSportId": 20}, "name": "Hádzaná", "tabs": [{
+        "matchView": view, "offerCompetitionAnnuals": [{"name": "Liga", "oppHeaders": ["viac", "menej"],
+                                                        "matches": matches}]}]}]}
+    return {"url": BULK_URL, "host": "www.tipsport.sk",
+            "body": json.dumps({"matchView": view, "sports": [20]}), "data": data, "captured_at": at, "via": via}
+
+
 def _fixture(src: CaptureSource, eid: str = EID):
     batch, = src.collect()
     return next(fx for fx in batch.fixtures if fx.id == eid)
@@ -206,7 +239,78 @@ def test_cdp_trimmed_detail_rejected_trimmed_list_registers_metadata():
     assert len(wanted) == 21, "bez cien si plán vypýta detail každého zápasu"
 
 
-def test_cdp_chance_is_detail_confirmation_only():
+def test_cdp_bulk_view_parses_native_identity_and_keeps_every_cell():
+    """Syntetický bulk pohľad: trh má identitu pohľadu a buniek, nie odhadnutý význam."""
+    src = CaptureSource(clock=_clock())
+    assert src.accept(_bulk()) is None
+    status = src.status()
+    assert status["bulk_views"] == {BULK_VIEW: CAPTURE_AT + 3.0}
+    assert status["bulk_markets"] == 2 and status["bulk_only"] == 2
+    batch, = src.collect()
+    known = next(fx for fx in batch.fixtures if fx.id == EID)
+    market = next(m for m in known.markets if m.id.startswith(f"{BULK_VIEW}/"))
+    assert market.type_id == BULK_VIEW and market.status == "open"
+    assert market.semantics is None and market.note.startswith(f"bulk view {BULK_VIEW}")
+    assert (market.confirmed_at, market.max_age) == (CAPTURE_AT + 3.0, 300.0)
+    assert [(s.id, s.price, s.role) for s in market.selections] == [("990001", 1.9, None), ("990002", 1.9, None)]
+    assert market.transport == "CDP:v3/offer" and market.extra["view"] == BULK_VIEW
+    assert not known.complete, "bulk nikdy netvrdí complete"
+    stranger = next(fx for fx in batch.fixtures if fx.id == "9555001")
+    assert (stranger.sport, stranger.home, stranger.away) == ("handball", "Viborg Ž", "Esbjerg Ž")
+    assert not stranger.complete and len(stranger.markets) == 1, "neznámy zápas sa z bulk doplní, nie stratí"
+
+
+def test_cdp_bulk_older_capture_never_overwrites_newer():
+    src = CaptureSource(clock=_clock())
+    assert src.accept(_bulk(at=CAPTURE_AT + 5.0, odd=1.9)) is None
+    assert src.accept(_bulk(at=CAPTURE_AT + 4.0, odd=9.9)) is None, "starší capture sa prijme, ale nezapíše"
+    fx = _fixture(src)
+    assert [s.price for m in fx.markets for s in m.selections] == [1.9, 1.9]
+    assert fx.confirmed_at == CAPTURE_AT + 5.0
+    assert src.status()["bulk_views"] == {BULK_VIEW: CAPTURE_AT + 5.0}
+
+
+def test_cdp_bulk_newer_reply_without_row_removes_that_view_market():
+    src = CaptureSource(clock=_clock())
+    assert src.accept(_bulk(at=CAPTURE_AT + 3.0)) is None
+    assert src._fixture(EID, CAPTURE_AT + 10.0).markets
+    assert src.accept(_bulk(at=CAPTURE_AT + 4.0, eids=("9555001",))) is None
+    assert not src._fixture(EID, CAPTURE_AT + 10.0).markets, "novšia odpoveď pohľadu riadok zápasu nemá = trh zmizol"
+    assert src.status()["bulk_markets"] == 1
+    assert src.accept(_bulk(at=CAPTURE_AT + 3.5)) is None, "staršia odpoveď trh nevráti"
+    assert not src._fixture(EID, CAPTURE_AT + 10.0).markets and src.status()["bulk_markets"] == 1
+
+
+def test_cdp_newer_detail_supersedes_older_bulk_and_old_detail_does_not_resurrect():
+    src = CaptureSource(clock=_clock())
+    assert src.accept(_bulk(at=CAPTURE_AT + 5.0)) is None
+    assert src.accept(_detail(at=CAPTURE_AT + 6.0)) is None, "detail tie trhy neobsahuje = pozamykané"
+    fx = _fixture(src)
+    assert fx.complete and len(fx.markets) == 14
+    assert all((m.type_id or "") != BULK_VIEW for m in fx.markets), "detail je autoritatívny pre celý zápas"
+    assert src.accept(_detail(at=CAPTURE_AT + 4.0)) is None, "starší detail sa ticho zahodí"
+    assert len(src._fixture(EID, CAPTURE_AT + 10.0).markets) == 14 and src.status()["bulk_markets"] == 2
+
+
+def test_cdp_bulk_newer_than_detail_survives_without_claiming_complete():
+    src = CaptureSource(clock=_clock())
+    assert src.accept(_detail(at=CAPTURE_AT + 1.0)) is None
+    assert src.accept(_bulk(at=CAPTURE_AT + 2.0)) is None
+    fx = _fixture(src)
+    assert len(fx.markets) == 15 and not fx.complete, "bulk iná snímka -> complete=False"
+    assert fx.confirmed_at == CAPTURE_AT + 2.0
+    market = next(m for m in fx.markets if m.type_id == BULK_VIEW)
+    assert market.confirmed_at == CAPTURE_AT + 2.0
+    assert EID not in src.plan(CAPTURE_AT + 10.0)["wanted"], "čerstvý detail ostáva čerstvý aj s bulkom"
+
+
+def test_cdp_bulk_is_not_chance_channel():
+    src = CaptureSource(clock=_clock())
+    assert src.accept(_bulk(via="chance")) == "chance_list"
+    assert not src.collect() and src.status()["rejected"] == {"chance_list": 1}
+
+
+
     src = CaptureSource(clock=_clock())
     assert src.accept(_detail(via="chance")) is None
     fx = _fixture(src)
@@ -309,6 +413,28 @@ def test_cdp_arbitrage_against_rival():
     assert found, "doložený prekryv 1X2 a dvojitej šance musí dať arbitráž"
     assert any("h2h_regtime" in s.market for s in found), [s.market for s in found]
     assert all(s.profit_pct > 0 for s in found)
+
+
+def test_cdp_bulk_keeps_detail_arbitrage_through_remote_adapter():
+    """Bulk trhy (bez sémantiky) nesmú vytlačiť detailové ceny ani rozbiť prevoz cez `/odds/v1`."""
+    now = time.time()
+    src = CaptureSource(clock=lambda: now)
+    src.accept(_fresh(now))
+    assert src.accept(_bulk(at=now + 1.0, start=now + 7200.0)) is None
+    store = OddsStore(clock=lambda: now)
+    testkit.pump(src, store)
+    merged = OddsStore(clock=lambda: now)
+    for batch in RemoteAdapter(INFO, "http://127.0.0.1:9000", clock=lambda: now,
+                               http=_Loopback([store])).collect():
+        merged.apply(batch)
+    events, _ = bridge.export(merged, INFO.bookmaker, False, now)
+    assert len(events) == 1
+    assert sum(len(markets) for markets in events[0].markets.values()) == 6, "detail trhy ostávajú"
+    rival = testkit.rival(events[0], "RivalBook",
+                          {"h2h_regtime": {"home": 2.6, "draw": 4.6, "away": 2.6},
+                           "dc": {"1X": 1.9, "12": 1.9, "X2": 1.9}}, updated=now)
+    found = testkit.surebets(events, [rival])
+    assert any("h2h_regtime" in s.market for s in found), [s.market for s in found]
 
 
 def test_cdp_remote_adapter_merges_live_and_cdp_producer():

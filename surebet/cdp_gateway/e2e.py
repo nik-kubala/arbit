@@ -117,6 +117,10 @@ class Fixtures:
             markets += det.get("markets") or []
         self.nike_list = {"hasMoreBets": False, "maxBoxOrder": "", "boxes": [], "sportEvents": events,
                           "bets": bets, "markets": markets}
+        # Syntetický výrez katalógu `init-data/portal` v tvare reálneho záznamu (menu.items[] koreňových športov):
+        # dve menu = zberač prejde objav katalógu aj rotáciu, prázdne menu vráti prázdnu stranu (nike_page).
+        self.nike_catalogue = {"menu": {"items": [{"slug": "/futbal", "sportId": 1, "items": []},
+                                                   {"slug": "/hokej", "sportId": 3, "items": []}]}}
         self.nike_detail = {str((det.get("sportEvents") or [{}])[0].get("sportEventId")): det for det in details}
         self.note.append(f"nike: fixtures prematch.json.gz ({len(events)} zápasov, {len(bets)} stávok v zozname)")
 
@@ -325,6 +329,9 @@ class MockServer(ThreadingHTTPServer):
                 sid = (parse_qs(query).get("sportEventId") or [""])[0]
                 det = (fx.nike_detail or {}).get(str(sid))
                 return (200, "application/json", det) if det else (404, "application/json", {"error": "no_fixture"})
+            if path.startswith("/api-gw/nikeone/v1/init-data/portal"):
+                cat = getattr(fx, "nike_catalogue", None)
+                return (200, "application/json", cat) if cat else (404, "application/json", {})
             if path.startswith("/api-gw/nikeone/v1/boxes/search/portal"):
                 menu = (parse_qs(query).get("menu") or [""])[0]
                 page = fx.nike_page(menu)
@@ -352,6 +359,21 @@ class MockServer(ThreadingHTTPServer):
         if host.endswith("tipsport.sk") or host.endswith("chance.sk"):
             if path.startswith("/rest/offer/v2/offer"):
                 return (200, "application/json", _tipsport_body(fx.tp_list)) if fx.tp_list else (404, "application/json", {})
+            if path.startswith("/rest/offer/v3/offer"):
+                # Bulk pohľad (matchViewFilters): reálny živý tvar nie je zaznamenaný – SYNTETICKY sa vráti zoznam
+                # zo záznamu v tvare odpovede archívneho zberača (tabs[].matchView + offerCompetitionAnnuals), len pre
+                # jeden pohľad; ostatné pohľady sú prázdne (nič neponúkajú). Overuje to cestu zberač → brána → export.
+                try:
+                    view = (json.loads(body or b"{}").get("matchViewFilters") or [{}])[0].get("matchView")
+                except (ValueError, AttributeError, IndexError):
+                    view = None
+                if view != "ASIAN_TOTAL_25" or not fx.tp_list:
+                    return (200, "application/json", {"offerSuperSports": []})
+                out = _tipsport_body(fx.tp_list)
+                for ss in out.get("offerSuperSports") or []:
+                    tabs = ss.get("tabs") or [{}]
+                    ss["tabs"] = [{"matchView": view, "offerCompetitionAnnuals": tabs[0].get("offerCompetitionAnnuals") or []}]
+                return (200, "application/json", out)
             if path.startswith("/rest/offer/v3/matches/"):
                 mid = path.rsplit("/", 1)[-1].split("?")[0]
                 det = _tipsport_body(fx.tp_detail, mid)
@@ -561,7 +583,7 @@ def run(args) -> int:
                "nike_rps": 10, "nike_round_sec": 5, "nike_hours": 6,
                "doxx_rps": 1.5, "doxx_round_sec": 5, "doxx_hours": 6,
                "synottip_rps": 10, "synottip_list_sec": 5, "synottip_hours": 6,
-               "tipsport_rps": 1, "tipsport_list_sec": 15,
+               "tipsport_rps": 1, "tipsport_list_sec": 15, "tipsport_bulk_views": ["ASIAN_TOTAL_25"], "tipsport_bulk_sec": 60,
                "chance_rps": 1, "chance_from": 0, "chance_goal_sec": 60,
                "stake_rps": 5, "stake_disc_sec": 120, "stake_light_sec": 120, "stake_full_sec": 8}
         (tmp / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
@@ -588,6 +610,10 @@ def run(args) -> int:
                 # vyvážané zápasy s cenami priamo z /odds/v1/changes (nie z hlášky brány)
                 got = _changes_fixtures(gw_base, str(site.get("bookmaker") or ""), src.get("name") or "prematch")
                 ready[s] = (site.get("accepted", 0) > 0) and got["fixtures"] > 0 and got["priced"] > 0
+                if s == "tipsport":         # bulk pohľad (v3/offer, matchViewFilters) musí prejsť až do balíka
+                    pkg = site.get("package") or {}
+                    per_site[s]["bulk_markets"] = pkg.get("bulk_markets")
+                    ready[s] = ready[s] and bool(pkg.get("bulk_markets"))
                 per_site[s]["exported"] = got
             if all(ready.get(s) for s in sites):
                 break

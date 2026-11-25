@@ -2,6 +2,7 @@
   "sites": ["nike", "doxxbet", "tipsport", "synottip", "stake", "chance"],
   "standalone": false,
   "collect_all": true,
+  "tipsport_bulk_views": [],
   "min_gap_sec": 4,
   "tabs": 4,
   "gc_every": 0,

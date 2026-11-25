@@ -35,12 +35,18 @@ stávkovka v danom čase reálne ponúkala. LIVE sa v tejto ceste nezbiera vôbe
   detailu, nie úplnosť ponuky (koľko zápasov a trhov Niké celkovo má).
 - **PREMATCH – zozbierané:** 4 zápasy / 172 trhov / 575 výberov z jedného záznamu; šport `1` → `soccer`,
   2 súťaže (`/futbal`). Dátum záznamu 18. 11. 2026, trvanie nezmerané (HAR), konfigurácia:
-  `collect_all=true`, 4 menu (`/futbal`, `/tenis`, `/volejbal`, `/hokej`), stránkovanie po `maxBoxOrder`.
-- **Automatická enumerácia od katalógu:** NEOVERENÉ – zberač prechádza pevne dané menu, nie katalóg
-  športov z API.
-- **Stránkovanie do konca:** čiastočne overené na zázname (`hasMoreBets` + `maxBoxOrder` sa v HAR
-  opakujú), NEOVERENÉ naživo.
-- **Nové/zrušené udalosti:** NEOVERENÉ – záznam je jeden rez v čase, bez druhého merania.
+  `collect_all=true`, menu z katalógu stránky (`init-data/portal`, v zázname 32 koreňových menu),
+  stránkovanie po `maxBoxOrder` s `limit=100`.
+- **Automatická enumerácia od katalógu:** OVERENÉ OFFLINE – zberač číta koreňové menu z
+  `init-data/portal` (záznam: 32 menu, `init-data` časť `fixtures/prematch.json.gz`; `menuSlugs`
+  v `tools/bet365-cdp/test-nike.mjs`, `test_catalogue_declares_menus` v `tests.py`); pri výpadku
+  katalógu platí záložný zoznam. Reálna ponuka Niké sa s ním NEPOROVNALA – deklarované menu sú tie,
+  ktoré uvádza sám web.
+- **Stránkovanie do konca:** OVERENÉ OFFLINE na tvaroch (`hasMoreBets`, kurzor `maxBoxOrder`, konce
+  `done`/`no-cursor`/`repeat`/`cap`, strop 40 strán) – testy `test-nike.mjs`; NEOVERENÉ naživo.
+- **Nové/zrušené udalosti:** OVERENÉ OFFLINE na syntetických stranách – zápas, ktorý v úplnom prechode
+  menu chýba, sa odošle ako `removed`; neúplný prechod nemaže (`test_incomplete_pass_no_removals`).
+  NEOVERENÉ naživo (dvoch rezov v čase z reálnej ponuky niet).
 - **Nezávislý zdroj:** NEOVERENÉ – nebolo porovnané s webom Niké ani s inou stávkovkou.
 - **LIVE:** NEPOUŽITÉ – CDP cesta LIVE nezbiera.
 
@@ -52,11 +58,13 @@ stávkovka v danom čase reálne ponúkala. LIVE sa v tejto ceste nezbiera vôbe
   s `collect_all: true` ide do brány surové telo API. Preto 151 trhov (`unclassified`) a 3
   (`engine_unsupported`) ostávajú v kontrakte a len sa neporovnávajú.
 - **Nezbierané – LIVE:** `INFO.live=False`; LIVE push/REST endpointy sa odmietajú ako `unknown_url`.
-- **Nezbierané – iné menu než štyri:** `/basketbal`, `/hadzana`, `/stolny-tenis`, esport menu
-  (`SPORTS` ich pozná) zberač v tejto konfigurácii neotvára. Sú to dostupné športy Niké, ktoré
-  adaptér nevidí.
+- **Menu:** zberač otvára menu z katalógu stránky (v zázname 32 koreňových: futbal, hokej, tenis,
+  basketbal, hádzaná, volejbal, stolný tenis, šípky, šach, esport hry…), otáčanie po `ceil(rate)`
+  menu za kolo. Menu mimo katalógu ani ligy sa neotvárajú; mapovanie pozná 13 slugov, ostatné sa
+  zbierajú so `sport=None` (bez porovnávania).
 - **Ručne otvorené pohľady:** žiadne – zberač otvára stránky sám podľa plánu.
-- **`Coverage.gaps`:** „úplnosť katalógu nie je overená…“ a „LIVE sa nezameriava (INFO.live=False)“.
+- **`Coverage.gaps`:** „úplnosť katalógu nie je overená…“, „LIVE sa nezameriava (INFO.live=False)“
+  a dynamicky menu, ktoré v poslednom prechode chýbali, plus reťazce, ktoré nedobehli celé.
 
 ## PREMATCH a LIVE
 
@@ -67,7 +75,8 @@ Zmena ceny medzi dvoma capture nie je v zázname – NEOVERENÉ.
 
 **LIVE** – NEPOUŽITÉ. CDP zberač číta len PREMATCH endpointy a balík LIVE položky odmieta; test
 `test_real_engine_through_remote_adapter` overuje, že `bridge.export(..., live=True)` je prázdny.
-Nezamieňať s tvrdením, že Niké LIVE nemá – má, ale táto vetva ho nezbiera.
+Nezamieňať s tvrdením, že Niké LIVE nemá – má, ale táto vetva ho nezbiera. Protokol `push.nike.sk`
+(WS CBOR rámce vs. snímkovanie) a čo na LIVE chýba je v `INTEGRATION.md`.
 
 ## Čerstvosť a obnova
 
@@ -99,7 +108,9 @@ varianty. Na ich overenie treba pravidlá pre konkrétny typ + dôkaz v Hernom p
 
 - Úplnosť katalógu (koľko zápasov/trhov Niké ponúka) – NEOVERENÉ, `complete=False` všade.
 - LIVE – neimplementované v tejto ceste.
-- Štyri menu zo štrnástich v `SPORTS` – chýbajúce športy sa nevidia.
+- Úplnosť jedného menu (či `hasMoreBets` naozaj znamená koniec) – NEOVERENÉ naživo.
+- Mapovanie pozná 13 menu slugov; ostatné športy z katalógu sa zbierajú so `sport=None`
+  (v kontrakte sú, do arbitráže nejdú) – chýba im dôkaz významu trhov.
 - Čas obnovy detailu naživo a správanie pri 403/429 (zníženie `nike_rps`) – NEOVERENÉ naživo.
 - Riziko vyrovnania §13.3 bod 5 (vrátenie TIP-u v kombinácii s istou výhrou) – právne otvorené,
   pozri `INTEGRATION.md`.

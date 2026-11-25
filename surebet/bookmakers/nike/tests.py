@@ -255,6 +255,105 @@ def test_pruning_last_event_still_emits_removed():
     assert src.collect()[0].removed == (), "po výmaze už nie je čo odstraňovať"
 
 
+
+# ------------------------------------------------------------------ katalóg menu a prechod katalógom
+
+CATALOGUE = ("https://www.nike.sk/api-gw/nikeone/v1/init-data/portal"
+             "?live=false&prematch=true&results=false")
+
+
+def list_url(menu: str = "%2Ffutbal", day: str = "2026-11-18", *, pid: str | None = None,
+             page: int = 0, chains: int = 1, end: str | None = None) -> str:
+    """Zoznamová URL so značkami, aké posiela `tools/bet365-cdp/nike.mjs` po úpravách."""
+    url = ("https://www.nike.sk/api-gw/nikeone/v1/boxes/search/portal"
+           f"?date={day}&limit=100&live=false&menu={menu}&minutes&order=&prematch=true&results=false")
+    if pid is not None:
+        url += f"&pass={pid}&page={page}&chains={chains}" + (f"&end={end}" if end else "")
+    return url
+
+
+def page(data: dict, at: float = AT, **kw) -> dict:
+    return {"url": list_url(**kw), "host": "nike.sk", "body": None,
+            "data": {"sportEvents": data["sportEvents"], "bets": data["bets"]}, "captured_at": at, "via": None}
+
+
+def test_catalogue_declares_menus():
+    """init-data/portal = deklarácia ponuky: koreňové menu (reálny záznam), staršie capture neprepíše."""
+    src = CaptureSource(clock=lambda: AT)
+    catalogue = {"url": CATALOGUE, "host": "nike.sk", "body": None,
+                 "data": load()["catalogue"], "captured_at": AT, "via": None}
+    assert src.accept(catalogue) is None
+    assert src.status()["menus_declared"] == 32, "záznam z 18. 11. 2026: 32 koreňových menu"
+    assert len(src._declared) == 32 and all(slug.count("/") == 1 for slug in src._declared)
+    assert src._declared["/stolny-tenis"] == "61" and "/futbal/slovensko/nike-liga" not in src._declared
+    stale = dict(catalogue, captured_at=AT - 60,
+                 data={"menu": {"items": [{"slug": "/futbal", "sportId": 1}]}})
+    assert src.accept(stale) is None and src.status()["menus_declared"] == 32, "requeue nemaže deklaráciu"
+    assert src.accept(dict(catalogue, captured_at=AT + 1, data={"menu": "nie"})) == "parse_error"
+    assert src.status()["menus_declared"] == 32, "nezmyselné init-data deklaráciu nemení"
+
+
+def test_pass_termination_and_diagnostics():
+    """Prechod katalógom: strany per menu, dôvody konca reťazcov, neúplný prechod sa prizná."""
+    src = CaptureSource(clock=lambda: AT)
+    data = load()["details"][0]
+    assert src.accept(page(data, pid="1000", chains=4)) is None            # prebieha: bez `end`
+    st = src.status()
+    assert (st["chains"], st["chains_declared"], st["ends"]) == (1, 4, {}), st
+    assert src.accept(page(data, pid="1000", menu="%2Fhokej", chains=4, end="done")) is None
+    assert src.accept(page(data, pid="1000", menu="%2Ftenis", chains=4, end="repeat")) is None
+    st = src.status()
+    assert st["pages"] == {"/futbal": 1, "/hokej": 1, "/tenis": 1} and st["menus_listed"] == 3
+    assert st["ends"] == {"done": 1, "repeat": 1}, st["ends"]
+    assert st["chains_open"] == 1, "reťazec bez `end` = prerušený (chyba/blok), nepočíta sa ako koniec"
+    assert st["swept"] == [], "neúplný prechod (chýba tretí reťazec, jeden sa zacyklil) nič neodsúdi"
+    gaps = src.collect()[0].coverage.gaps
+    assert any("nedobehol celý" in g and "repeat" in g for g in gaps), gaps
+    assert any("3 z 4 reťazcov" in g for g in gaps), gaps
+    # strana staršieho prechodu (requeue) diagnostiku novšieho neprepíše
+    assert src.accept(page(data, pid="999", chains=1, end="done")) is None
+    assert src.status()["chains_declared"] == 4
+
+
+def test_incomplete_pass_no_removals():
+    """Odstraňuje sa len z menu, ktoré prechod prešiel celé; neúplný prechod nemení stav."""
+    clock = {"now": AT + 5}
+    src = CaptureSource(clock=lambda: clock["now"])
+    details = load()["details"]
+    both = {"sportEvents": [d["sportEvents"][0] for d in details[:2]],
+            "bets": [b for d in details[:2] for b in d["bets"]]}
+    first, second = (str(d["sportEvents"][0]["sportEventId"]) for d in details[:2])
+    one = {"sportEvents": details[0]["sportEvents"], "bets": details[0]["bets"]}
+
+    assert src.accept(page(both, at=clock["now"], pid="1000", end="done")) is None
+    (snapshot,) = src.collect()
+    assert {fx.id for fx in snapshot.fixtures} == {first, second} and not snapshot.removed
+    assert src.status()["swept"] == ["/futbal"]
+
+    clock["now"] = AT + 15
+    assert src.accept(page(one, at=clock["now"], pid="2000", chains=2)) is None   # neúplný: 1 z 2
+    (delta,) = src.collect()
+    assert delta.removed == () and set(src._listed) == {first, second}, \
+        "neúplný prechod nesmie vyhodiť zápas, ktorý v ňom chýba"
+
+    clock["now"] = AT + 30
+    assert src.accept(page(one, at=clock["now"], pid="3000", end="done")) is None
+    (delta,) = src.collect()
+    assert set(delta.removed) == {second} and set(src._listed) == {first}, \
+        "úplne prejdené menu bez zápasu = zápas zo zdroja zmizol"
+
+
+def test_unknown_sport_collected():
+    """Menu mimo mapovania (napr. nová esport hra) sa zbiera: sport=None, trhy bez sémantiky."""
+    src = CaptureSource(clock=lambda: AT)
+    data = load()["details"][0]
+    assert src.accept(page(data, menu="%2Fleague-of-legends", pid="1000", end="done")) is None
+    (batch,) = src.collect()
+    fx = batch.fixtures[0]
+    assert fx.sport is None and fx.extra["sports_slug"] == "/league-of-legends"
+    assert fx.markets and all(m.semantics is None for m in fx.markets)
+    assert src.status()["menus_listed"] == 1
+
 def run():
     test_recordings()
     test_accept_list_then_detail_confirmed_at()
@@ -263,6 +362,10 @@ def run():
     test_pruning_last_event_still_emits_removed()
     test_freshness_stale_and_resync()
     test_plan_wanted_sorted_and_fresh_excluded()
+    test_catalogue_declares_menus()
+    test_pass_termination_and_diagnostics()
+    test_incomplete_pass_no_removals()
+    test_unknown_sport_collected()
     test_real_engine_through_remote_adapter()
     print("Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK")
 

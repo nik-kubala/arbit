@@ -1,6 +1,6 @@
 // Testy zberača Tipsportu bez siete a bez Chrome: atrapa stránky odpovedá na výrazy fetch.
 import assert from 'node:assert/strict';
-import {TipsportCollector, trimList, trimDetail, listBody, detailPath, fetchExpression, countMatches, LIST_PATH, TIPSPORT_ORIGIN} from './tipsport.mjs';
+import {TipsportCollector, trimList, trimDetail, trimBulk, listBody, bulkBody, detailPath, fetchExpression, countMatches, LIST_PATH, BULK_PATH, DEFAULT_BULK_VIEWS, TIPSPORT_ORIGIN} from './tipsport.mjs';
 
 function world(handler, extra = {}) {
   const w = {t: 1000, sent: [], calls: [], saved: null, busy: 0, maxBusy: 0, plan: {at: 1000, wanted: {tipsport: []}, hot: {tipsport: []}}, verify: {}};
@@ -114,4 +114,71 @@ assert.equal(await c.run(() => false), 'page');
   assert.ok(r.rate <= 1); assert.equal(r.maxBusy, 1);
   assert.ok(r.list <= 36 && r.hot <= 40 && r.top15 <= 80 && r.mid <= 420, JSON.stringify(r));
 }
+// --- bulk pohľady (v3/offer): jeden pohľad = jeden trh všetkých zápasov, len brána/collect_all
+const bulkRaw = view => ({junk: 1, offerSuperSports: [{id: {superSportId: 16}, name: 'Futbal', x: 1, tabs: [
+  {matchView: view, offerCompetitionAnnuals: [{name: 'Liga', oppHeaders: ['viac', 'menej'], y: 1, matches: [
+    {id: 100, url: '/kurzy/a', dateClosed: 'x', participantHome: 'A', participantVisiting: 'B', extra: 1,
+     oppRows: [{name: 'A', participant: 'A', oppsTab: [{id: 7, eventId: 8, type: 'o', label: 'Viac ako 2.5', odd: 2.1, bettingEnabled: true, x: 1}, null]}]}]}],
+   subTabs: [{matchView: view, offerCompetitionAnnuals: []}]}]}]});
+const bulkHandler = (path, body) => path === BULK_PATH ? bulkRaw(body.matchViewFilters[0].matchView)
+  : path === LIST_PATH ? offer(body.id, 1) : 404;
+
+const bulkTrim = trimBulk(bulkRaw('ASIAN_TOTAL_25')), bulkMatch = bulkTrim.offerSuperSports[0].tabs[0].offerCompetitionAnnuals[0].matches[0];
+assert.deepEqual(bulkMatch.oppRows[0].oppsTab[0], {id: 7, eventId: 8, type: 'o', label: 'Viac ako 2.5', odd: 2.1, bettingEnabled: true});
+assert.ok(!('junk' in bulkTrim) && !('extra' in bulkMatch) && !('x' in bulkMatch.oppRows[0].oppsTab[0]), 'trimBulk zachová ID, zahodí zvyšok');
+assert.deepEqual(trimBulk({a: 1}), {a: 1});
+assert.deepEqual(bulkBody('V', [16, 23]).matchViewFilters, [{matchView: 'V', id: {superSportId: 16}}, {matchView: 'V', id: {superSportId: 23}}]);
+assert.equal(bulkBody('V', [16]).limit, 3000); assert.equal(bulkBody('V', [16]).filterByDate, false);
+assert.ok(DEFAULT_BULK_VIEWS.includes('ASIAN_TOTAL_25') && DEFAULT_BULK_VIEWS.length > 1);
+
+// brána: zoznamy -> bulk pohľady -> detaily; jeden pohľad = všetky športy naraz, vždy jedna požiadavka
+let bw = world(bulkHandler, {cfg: {tipsport_bulk_sec: 60, tipsport_bulk_views: ['V1', 'V2'], tipsport_list_sec: 1000}});
+bw.plan = {at: bw.t, disabled: [], wanted: {tipsport: []}, hot: {tipsport: []}};         // plán brány
+let bc = new TipsportCollector(bw.d);
+assert.equal(bc.bulkMode(), true);
+for (let i = 0; i < 4; i++) await bc.step();
+assert.ok(bw.calls.slice(0, 4).every(x => x.path === LIST_PATH), 'najprv zoznamy športov');
+await bc.step();
+assert.equal(bw.calls.at(-1).path, BULK_PATH);
+assert.deepEqual(bw.calls.at(-1).body, bulkBody('V1', bc.sports), 'jeden pohľad pre všetky športy');
+const bulkSent = bw.sent.at(-1);
+assert.equal(bulkSent.url, TIPSPORT_ORIGIN + BULK_PATH);
+assert.deepEqual(JSON.parse(bulkSent.body), {matchView: 'V1', sports: bc.sports});
+assert.equal(bulkSent.data.offerSuperSports[0].tabs[0].offerCompetitionAnnuals[0].matches[0].oppRows[0].oppsTab[0].id, 7);
+assert.ok(!('junk' in bulkSent.data) && bulkSent.captured_at > 0);
+await bc.step();
+assert.equal(bw.calls.at(-1).body.matchViewFilters[0].matchView, 'V2');
+assert.equal(await bc.step(), false, 'po oboch pohľadoch nič nie je splatné');
+bw.t += 61; bw.plan.at = bw.t; await bc.step();
+assert.equal(bw.calls.at(-1).body.matchViewFilters[0].matchView, 'V1', 'po tipsport_bulk_sec sa pohľad obnoví');
+assert.equal(bw.maxBusy, 1);
+for (let i = 1; i < bw.calls.length; i++) assert.ok(bw.calls[i].t - bw.calls[i - 1].t >= 1.12, 'medzera ≥ 1 s');
+
+// starý panel (plán bez `disabled`) bulk nepošle, ani keď má zoznam pohľadov v konfigurácii
+bw = world(bulkHandler, {cfg: {tipsport_bulk_views: ['V1']}});
+bc = new TipsportCollector(bw.d);
+assert.equal(bc.bulkMode(), false);
+for (let i = 0; i < 4; i++) assert.equal(await bc.step(), true);
+assert.ok(bw.calls.every(x => x.path !== BULK_PATH), 'starý panel sa nezmenil');
+
+// collect_all bez plánu brány bulk zapne a posiela surovú odpoveď
+bw = world(bulkHandler, {cfg: {collect_all: true, tipsport_bulk_views: ['V1']}});
+bc = new TipsportCollector(bw.d);
+for (let i = 0; i < 4; i++) await bc.step();
+await bc.step();
+assert.equal(bw.calls.at(-1).path, BULK_PATH);
+assert.ok('junk' in bw.sent.at(-1).data, 'collect_all: bez orezania');
+
+// 429 na bulk: rovnaká 30 min stopa a hlásenie ako pri zozname, žiadny retry
+bw = world((path, body) => path === LIST_PATH ? offer(body.id, 1) : path === BULK_PATH ? 429 : 404,
+  {cfg: {tipsport_bulk_sec: 60, tipsport_bulk_views: ['V1']}});
+bw.plan = {at: bw.t, disabled: [], wanted: {tipsport: []}, hot: {tipsport: []}};
+bc = new TipsportCollector(bw.d);
+for (let i = 0; i < 4; i++) await bc.step();
+await bc.step();
+assert.ok(bc.blocked()); assert.equal(bc.cap, 0.75);
+assert.ok(bw.sent.some(x => x.url.endsWith('/__surebet_blocked') && x.data.status === 429));
+const callsBefore = bw.calls.length; await bc.step(); await bc.step();
+assert.equal(bw.calls.length, callsBefore, 'po bloku žiadna požiadavka');
+
 console.log('tipsport: všetky testy prešli');

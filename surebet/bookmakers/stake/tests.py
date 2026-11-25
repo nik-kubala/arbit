@@ -283,6 +283,106 @@ def test_truncated_page_does_not_remove():
         src._full_at[("soccer", "england/premier-league")] = 0.0     # ďalšia iterácia musí prejsť cez ingest
 
 
+PASS = 1795500040000.0        # id prechodu zberača (ms); stránky jedného prechodu majú rovnaký
+
+
+def _row(slug: str, *, start: int = 1795542300000, home: str = "Home", away: str = "Away") -> dict:
+    """Riadok `fixtureList` bez cien (na test snímky turnaja stačí identita zápasu)."""
+    return {"slug": slug, "start": start, "h": home, "a": away, "m": []}
+
+
+def _page(page: int, rows: list[dict], more: bool, *, light: bool = False, token: float = PASS,
+          at: float = FULL_AT + 10.0) -> dict:
+    """Odovzdávka jednej stránky stránkovaného prechodu (`page`/`more`/`pass` ako ich posiela zberač)."""
+    item = _item(light=light)
+    item["data"] = {**item["data"], "rows": len(rows), "fx": copy.deepcopy(rows),
+                    "page": page, "more": more, "pass": token}
+    item["captured_at"] = at
+    return item
+
+
+def test_paginated_pass_merges_into_one_snapshot():
+    """Stránky jedného prechodu sa spoja do jednej snímky turnaja; ďalší úplný prechod nahrádza stav
+    (zápas, ktorý v ňom nie je, zmizne)."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    first = [_row("4700p001-alpha-beta"), _row("4700p002-gamma-delta"), _row("4700p003-omega")]
+    assert src.accept(_page(0, first[:2], True)) is None
+    assert src.accept(_page(1, first[2:], False)) is None
+    assert set(src._full) == {r["slug"] for r in first} and not src._pages
+    assert src.status()["fixtures"] == 3
+    second = [_row("4700p003-omega")]
+    assert src.accept(_page(0, second, False, token=PASS + 20000, at=FULL_AT + 40.0)) is None
+    assert set(src._full) == {"4700p003-omega"}
+
+
+def test_partial_paginated_pass_never_removes():
+    """Neúplný prechod (chýbajúca stránka, posledná stránka plná = strop strán) sa nespojí: nič sa nemaže
+    a prechod ostane otvorený v `partial_passes`."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    assert src.accept(_item()) is None
+    src.collect()
+    full_page = [_row(f"4700c{i:03d}-home-away") for i in range(_FULL_LIMIT)]
+    assert src.accept(_page(0, full_page, True, token=PASS + 1000, at=FULL_AT + 20.0)) is None
+    assert src.accept(_page(0, full_page[:2], True, token=PASS + 2000, at=FULL_AT + 21.0)) is None
+    assert src.accept(_page(1, [], False, token=PASS + 3000, at=FULL_AT + 22.0)) is None   # chýba strana 0
+    assert src.accept(_page(0, full_page, False, token=PASS + 4000, at=FULL_AT + 23.0)) is None  # plná "posledná"
+    assert SLUG in src._full and not src.collect()[0].removed
+    assert src.status()["partial_passes"] == 4
+    # ceny stránok neúplného prechodu platia (ako jedna požiadavka predtým), len sa nič nemaže
+    assert {r["slug"] for r in full_page} <= set(src._full)
+
+
+def test_paginated_light_pass_merges_catalogue():
+    """Stránkovaný ľahký prechod spojí katalóg turnaja (bez cien) a nikdy neodstráni ocenený zápas."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    assert src.accept(_item()) is None
+    assert src.accept(_page(0, [_row("4700l001-alpha-beta"), _row("4700l002-gamma")], True, light=True)) is None
+    assert src.accept(_page(1, [_row("4700l003-delta")], False, light=True)) is None
+    assert {s for s in src._light if s.startswith("4700l")} == {"4700l001-alpha-beta", "4700l002-gamma", "4700l003-delta"}
+    assert all(not fx.markets for _at, fx in src._light.values() if fx.home != "Alpha FC")
+    batch, = src.collect()
+    assert not batch.removed and SLUG in src._full
+
+
+def test_paginated_metadata_must_be_sane():
+    """`page`/`more`/`pass` mimo tvaru = `parse_error` (nič sa neberie); chýbajúce `rows` v ktorejkoľvek
+    stránke = prechod sa nespojí."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    good = _page(0, [_row("4700m001-alpha-beta")], False)
+    for bad in ({**good["data"], "page": -1}, {**good["data"], "page": 99}, {**good["data"], "page": True},
+                {**good["data"], "more": "no"}, {**good["data"], "pass": 0}, {**good["data"], "pass": "x"}):
+        assert src.accept({**good, "data": bad}) == "parse_error"
+    assert src.status()["partial_passes"] == 0
+    assert src.accept(_page(0, [_row("4700m002-alpha-beta")], True)) is None
+    last = _page(1, [_row("4700m003-alpha-beta")], False)
+    del last["data"]["rows"]
+    assert src.accept(last) is None                    # bez `rows` nie je dôkaz úplnosti prechodu
+    assert set(src._full) == {"4700m002-alpha-beta", "4700m003-alpha-beta"}     # ceny áno, spojenie nie
+    assert src.status()["partial_passes"] == 1
+    assert src.accept(_page(0, [_row("4700m004-alpha-beta")], False, token=PASS + 9)) is None
+    assert set(src._full) == {"4700m004-alpha-beta"}
+
+
+def test_paginated_pass_end_to_end_arbitrage():
+    """Dvojstránkový prechod prejde cez store a most: kurzy z oboch stránok sú v arbitráži."""
+    now = time.time()
+    base = prematch_fixture()
+    row = next(f for f in _item()["data"]["fx"] if f["slug"] == SLUG)
+    row = {**row, "start": int((now + 3600) * 1000)}
+    src = CaptureSource(clock=lambda: now)
+    assert src.accept(_page(0, [row], True, at=now)) is None
+    assert src.accept(_page(1, [_row("4700e001-omega", start=int((now + 7200) * 1000))], False, at=now)) is None
+    fixtures = {fx.id: fx for b in src.collect() for fx in b.fixtures}
+    assert set(fixtures) == {SLUG, "4700e001-omega"} and fixtures[SLUG].markets
+    store = OddsStore(clock=lambda: now)
+    store.apply(BatchBuilder(INFO.bookmaker, SOURCE, lambda: now).build(
+        [Item.of(fixtures[SLUG])], Health(True, "ok", (), 30)))
+    events, _ = bridge.export(store, INFO.bookmaker, False, now)
+    rival = testkit.rival(events[0], "Rival", {"h2h": {"home": 2.6, "draw": 3.9, "away": 3.6}}, updated=now)
+    assert testkit.surebets(events, [rival])
+    assert not base.markets or fixtures[SLUG].markets          # kurzové trhy prešli mapovaním
+
+
 def test_light_list_never_removes_fixtures():
     """Ľahký katalóg nie je dôkaz stiahnutia: ani prázdny zoznam nechá ocenené zápasy v stave."""
     src = CaptureSource(clock=lambda: FULL_AT)

@@ -1,6 +1,8 @@
 // Samostatný zberač Niké (prematch) – rovnaké verejné dáta a rovnaký tvar odosielania ako rozšírenie (extension/inject.js),
 // len ho neriadi stránka, ale tento program: každú požiadavku vykoná OTVORENÁ STRÁNKA nike.sk (fetch v jej kontexte),
 // takže časovače nebrzdí uspatá karta a beží to aj bez rozšírenia (napr. na počítači, ktorý ide 24/7).
+// Katalóg menu si zberač objaví z init-data/portal (ten istý verejný endpoint, ktorý si načítava web); bez neho platí
+// záložný zoznam MENUS / `nike_menus` z config.json. Menu sa otáčajú v oknách, aby katalóg nenaťahoval kolo.
 // Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min
 // stojí a strop klesne na 75 %.
 // Bez siete a bez Chrome sa dá testovať (všetko okolie prichádza cez `d`).
@@ -20,10 +22,28 @@ export function trimNike(d) {
     markets: d.markets.filter(m => keep.has(String(m.marketId))).map(m => pick(m, ['marketId', 'name'])),
     bets: (d.bets || []).filter(b => keep.has(String(b.marketId))).map(b => pick(b, ['betId', 'marketId', 'sportEventId', 'header', 'selectionGrid']))};
 }
+export const PAGE_LIMIT = 100;      // archív nike.js:5,471: limit 100 prejde, >~100 = HTTP 400; 100 = polovica strán proti 50
+export const MAX_PAGES = 40;        // strop strán jedného reťazca (archív nike.js:472); natívna vetva má 50
+export const CATALOGUE_SEC = 600;   // katalóg menu (init-data) sa obnovuje raz za 10 min
 export const listPath = (day, menu, order) =>
-  `/api-gw/nikeone/v1/boxes/search/portal?date=${day}&limit=50&live=false&menu=${menu}&minutes&order=${order}&prematch=true&results=false`;
+  `/api-gw/nikeone/v1/boxes/search/portal?date=${day}&limit=${PAGE_LIMIT}&live=false&menu=${menu}&minutes&order=${order}&prematch=true&results=false`;
+export const cataloguePath = () => '/api-gw/nikeone/v1/init-data/portal?live=false&prematch=true&results=false';
 export const detailPath = id => `/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=${encodeURIComponent(id)}`;
-export const MENUS = ['%2Ffutbal', '%2Ftenis', '%2Fvolejbal', '%2Fhokej'];
+// Záložný zoznam menu, keď init-data nepríde (archív nike.js:24-34 – 7 športov + esport hry ako vlastné športy).
+export const MENUS = ['%2Ffutbal', '%2Fhokej', '%2Ftenis', '%2Fbasketbal', '%2Fhadzana', '%2Fvolejbal', '%2Fstolny-tenis',
+  '%2Fcounter-strike', '%2Fdota-2', '%2Fleague-of-legends', '%2Fcall-of-duty', '%2Fmobile-legends', '%2Frainbow-six'];
+// Koreňové menu (športy) z katalógu stránky: tvar `menu.items[]` s `slug`/`sportId`/`items` (HAR 18. 11. 2026,
+// natívna vetva `prematch.py`, `_nodes` + `leaf_slugs`). Vracia zakódované slugy, aké čaká `listPath`.
+export function menuSlugs(body) {
+  const out = [], seen = new Set();
+  for (const it of Array.isArray(body && body.menu && body.menu.items) ? body.menu.items : []) {
+    if (!it || typeof it !== 'object' || it.sportId === null || it.sportId === undefined) continue;
+    const slug = typeof it.slug === 'string' ? it.slug.trim() : '';
+    if (!/^\/[^/]+$/.test(slug) || seen.has(slug)) continue;
+    seen.add(slug); out.push(encodeURIComponent(slug));
+  }
+  return out;
+}
 const ymd = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 export function days(nowMs, hours) {
   const out = [], mid = new Date(nowMs); mid.setHours(0, 0, 0, 0);
@@ -66,24 +86,29 @@ export class NikeCollector {
     const st = (d.load && d.load()) || {};
     this.cap = Math.min(this.rpsMax, Math.max(this.minCap, Number(st.cap) || this.rpsMax));
     this.blockedUntil = Number(st.blockedUntil) || 0;
-    this.last = 0; this.chain = Promise.resolve();
+    this.last = 0; this.seq = Promise.resolve();      // rad tempa (nie `chain` – to je metóda reťazca zoznamu)
     this.lastDetail = new Map(); this.attempt = new Map(); this.pending = new Map(); this.listAt = 0;
+    this.menus = this.fallbackMenus; this.menuAt = 0; this.menuCursor = 0;      // katalóg menu a jeho rotácia
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
-      lists: 0, details: 0, events: 0};
+      lists: 0, details: 0, events: 0, ends: {}, cut: 0};
     this.wrongHost = 0;
+  }
+  get fallbackMenus() {       // záložný zoznam menu: `nike_menus` z config.json, inak archívny zoznam
+    const m = this.d.cfg && this.d.cfg.nike_menus;
+    return Array.isArray(m) && m.length ? m.map(s => encodeURIComponent(String(s))) : MENUS;
   }
   get rate() { return Math.min(this.cap, this.rpsMax); }
   get K() { return Math.max(1, Math.min(10, Math.ceil(this.rate))); }
   blocked() { return this.d.now() < this.blockedUntil || siteOff(this.d, this.site); }
   get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
   pace() {       // začiatky požiadaviek po rade, najviac `rate` za sekundu (aj pri súbežných)
-    return (this.chain = this.chain.then(async () => {
+    return (this.seq = this.seq.then(async () => {
       const w = 1.1 / this.rate - (this.d.now() - this.last);
       if (w > 0) await this.d.sleep(w * 1000);
       this.last = this.d.now();
     }));
   }
-  async get(path) {
+  async get(path, note) {
     if (this.blocked()) return null;
     await this.pace();
     if (this.blocked()) return null;
@@ -106,7 +131,8 @@ export class NikeCollector {
     catch (_) { this.stat.fail++; if (looksHtml(r.t)) await reportChallenge(this.d, this.origin); return null; }
     this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
     const out = this.collectAll ? data : this.trim(path, data);
-    await this.d.upload({url: this.full(path), body: this.body(path), data: out, captured_at: this.d.now()});
+    // `note(out)` = diagnostické značky pre bránu (pass/strana/počet reťazcov/koniec); do požiadavky nejdú
+    await this.d.upload({url: this.full(path) + (note ? note(out) : ''), body: this.body(path), data: out, captured_at: this.d.now()});
     return out;
   }
   async pool(items, fn, k) {
@@ -114,19 +140,56 @@ export class NikeCollector {
     const worker = async () => { while (q.length) { const it = q.shift(); try { await fn(it); } catch (_) {} } };
     await Promise.all(Array.from({length: Math.max(1, Math.min(k, q.length))}, worker));
   }
-  async lists() {       // každý deň a šport je samostatný reťazec strán – reťazce súbežne, strany v reťazci po rade
+  // Katalóg menu: vlastný zoznam stránky (init-data/portal, verejný endpoint, ktorý web sám načítava),
+  // inak záložný zoznam (`nike_menus` z konfigurácie alebo archívny MENUS). Odpoveď ide do brány, aby
+  // cdp_source vedel porovnať deklarované menu so zozbieranými.
+  async catalogue() {
+    const n = this.d.now();
+    if (this.menuAt && n - this.menuAt < CATALOGUE_SEC) return this.menus;
+    this.menuAt = n;
+    const found = menuSlugs(await this.get(cataloguePath()));
+    if (found.length) this.menus = found;                    // chyba/starší katalóg: ostáva posledný známy
+    return this.menus;
+  }
+  // Dôvod konca reťazca: 'done' = hasMoreBets=false, 'no-cursor', 'repeat' = server vrátil ten istý kurzor, 'cap'.
+  step(d, order, page) {
+    if (!d || typeof d !== 'object' || d.hasMoreBets !== true) return 'done';
+    const next = d.maxBoxOrder;
+    if (next === undefined || next === null || String(next) === '') return 'no-cursor';
+    if (String(next) === order) return 'repeat';
+    return page + 1 >= MAX_PAGES ? 'cap' : 'more';
+  }
+  // Reťazec = jedna dvojica deň × menu; strany idú po rade. Každá strana nesie `pass`, `page` a `chains`
+  // (koľko reťazcov prechod má), posledná aj `end` – bez `end` je reťazec nedokončený a brána z neho nemaže.
+  async chain(day, menu, pass, total) {
+    let order = '', events = 0;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      let end = 'more';
+      const d = await this.get(listPath(day, menu, order), out => {
+        end = this.step(out, order, page);
+        return `&pass=${pass}&page=${page}&chains=${total}` + (end === 'more' ? '' : '&end=' + end);
+      });
+      if (!d) { this.stat.cut++; return events; }
+      this.stat.lists++;
+      events += Array.isArray(d.sportEvents) ? d.sportEvents.length : 0;
+      if (end !== 'more') { this.stat.ends[end] = (this.stat.ends[end] || 0) + 1; return events; }
+      order = String(d.maxBoxOrder);
+    }
+  }
+  // Menu sa otáčajú v oknách (`rate` menu za kolo), aby katalóg nerástol do dĺžky kola: reťazce súbežne,
+  // strany v reťazci po rade. Ceny nevisia na zozname – tie obnovuje plán detailov, takže pomalší prechod
+  // katalógom oneskorí len objavenie nových zápasov.
+  async lists() {
+    const menus = await this.catalogue();
+    const window = [];
+    const take = Math.min(menus.length, Math.max(1, Math.ceil(this.rate)));
+    for (let i = 0; i < take; i++) window.push(menus[(this.menuCursor + i) % menus.length]);
+    this.menuCursor = (this.menuCursor + take) % menus.length;
     const chains = [];
-    for (const day of days(this.d.now() * 1000, this.hours)) for (const menu of MENUS) chains.push([day, menu]);
+    for (const day of days(this.d.now() * 1000, this.hours)) for (const menu of window) chains.push([day, menu]);
+    const pass = String(Math.round(this.d.now() * 1000));
     let events = 0;
-    await this.pool(chains, async ([day, menu]) => {
-      let order = '';
-      for (let page = 0; page < 20; page++) {
-        const d = await this.get(listPath(day, menu, order));
-        if (d) { this.stat.lists++; events += (d.sportEvents || []).length; }
-        if (!d || !d.hasMoreBets || !d.maxBoxOrder || String(d.maxBoxOrder) === order) break;
-        order = String(d.maxBoxOrder);
-      }
-    }, this.K);
+    await this.pool(chains, async ([day, menu]) => { events += await this.chain(day, menu, pass, chains.length); }, this.K);
     this.stat.events = events;
   }
   due(id, sec) {

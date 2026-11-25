@@ -29,6 +29,15 @@ PREMATCH: záznam má `DetailCount=194` a 194 trhov – detail zápasu je úpln�
 súťaží a zápasov katalógu, stránkovanie zoznamov do konca a existencia nového/zrušeného zápasu
 sú NEOVERENÉ (jeden záznam). CDP `UnpaginatedEventCount` je horná hranica, nie dôkaz.
 
+Stránkovanie zoznamu (offline, 2026-11-25): zberač pýta `Top = synottip_page_size` (predvolene 500)
+a posúva `Skip` o počet zápasov stránky, najviac `synottip_max_pages` (6) strán; brána skladá
+stránky podľa `(CategoryID, pass)` a odstráni zápasy len z **ukončenej** dávky. Overené testami
+`test_cdp_source_paged_*` (SYNTETICKÉ stránky: telo zápasu z reálneho záznamu, obal a počty
+vymyslené) – 1 dávka = 2 strany, dedup, diera v `Skip`, strop strán, kratšia stránka vs.
+deklarovaný počet. **Skutočné veľkosti stránok a počty zápasov športu naživo zmerané nie sú**
+(požiadavka: `GetWebStandardEvents {CategoryID, From, To, Top: 500, Skip: 0, IncludeLiveCategories:
+false, GameIds}` v karte SynotTipu; sledovať `UnpaginatedEventCount` a počet zápasov v odpovedi).
+
 ## Dostupné verzus zbierané
 
 Záznam obsahuje 110 typov trhov; sémantiku nesie 46 trhov (typy 19, 24, 25, 27, 28, 64, 69 –
@@ -63,7 +72,13 @@ však bez porovnania, dôvod v `note`.
 
 - Plné zoznamy s GameIds: CDP automat číta športy 28, 31, 2, 41 (`tipos.mjs` SPORTS); ostatné
   športy katalógu sú do zberu vstupujú, keď ich automat žiada – NEOVERENÉ.
-- Úplnosť stránkovania `GetWebStandardEvents` (Top=1000/skip) a `UnpaginatedEventCount`: NEOVERENÉ.
+- Stránkovanie `GetWebStandardEvents` je implementované (Top/Skip/pass, dedup, koniec dávky), ale
+  skutočná veľkosť stránky a počet zápasov športu naživo NEOVERENÉ; `UnpaginatedEventCount` je
+  horná hranica. Ak stránky s deklarovaným počtom nesedia, zdroj hlási `complete=False`, `pending`
+  a medzeru v `gaps` a nič neodstraňuje (fail closed).
+- Strop `synottip_max_pages` (6) × `synottip_page_size` (500) = 3 000 zápasov na šport a dávku;
+  väčší katalóg sa nedovezie a prejaví sa ako neukončená dávka (medzera v `gaps`), nie ako tiché
+  chýbajúce zápasy.
 - Proporcie zoznam vs. detail: plné GameIds nahradzujú detaily, takže `DetailCount` denníkovky
   nie je dostupný pre každý zápas; `complete=False` u zoznamových zápasov je možné.
 - Synottip vs. Tipos identita: rôzne stávkovky, zdieľaný systém – most ich nikdy nespája;

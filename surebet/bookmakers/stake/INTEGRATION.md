@@ -14,7 +14,10 @@ Dva režimy jedného zdroja `prematch`:
 
 - **ľahký zoznam** (`|l`, raz za ~5 min): všetky turnaje športu a ich zápasy – slug, začiatok, mená.
   Vznikne katalóg bez kurzov (`markets=()`, `complete=False`).
-- **plné kurzy** (`|f`, každých ~20 s pre turnaje z plánu): trhy a kurzy tých istých zápasov. Zberač
+- **plné kurzy** (`|f`): trhy a kurzy tých istých zápasov. Turnaje z plánu (`wanted.stake`) sa obnovujú
+  každých ~20 s (`stake_full_sec`); ostatné objavené turnaje číta zberač **sám** vlastnou rotáciou
+  (najstaršie prvé, najviac `stake_full_batch` turnajov za okno `stake_all_sec`) – plán je priorita, nie
+  podmienka. Zberač
   posiela len skupiny a šablóny z `GROUPS`/`KEEP` (rovnaké čísla ako `WANTED_TPL` v legacy
   `surebet/providers/stake.py`), preto je odpoveď **podmnožina** ponuky – `complete=False` aj tu.
 
@@ -28,21 +31,32 @@ Reťazec je v zberači, nie v Pythone (adaptér dostáva hotové odpovede):
 
 1. `Q_DISCOVER`: `slugSport(sport){categoryList(type:active,limit:200){slug tournamentList(type:active,limit:100){slug fixtureCount}}}`
    – zoznam turnajov; stránkovanie nie je, koniec = prázdny `categoryList`/`tournamentList`.
-2. `Q_LIGHT`: `slugTournament(sport,category,tournament){fixtureList(type:active,limit:50){slug data{...}}}` –
-   zápasy turnaja. Limit 50 na turnaj je cap, ktorý sa neprekračuje; viac zápasov v turnaji sa nestratí
-   len tak – je to známy strop (`COVERAGE.md`, `Coverage.gaps`).
+2. `Q_LIGHT`/`Q_FULL`: `slugTournament(sport,category,tournament){fixtureList(type:active,limit:50,offset:N){…}}`
+   – zápasy turnaja. Prechod stránkuje po 50 (`offset`), koniec = stránka kratšia než 50 alebo strop
+   `stake_pages` (default 4 = 200 zápasov/turnaj); strop ukončený plnou stránkou znamená **neúplný
+   prechod** (nič sa nemaže, diera v `Coverage.gaps`). Každá stránka ide do brány s `{page, more, pass}`;
+   ceny každej stránky `cdp_source` prevezme hneď (najnovšie capture vyhráva), ale **odstránenia** (nahradenie
+   turnaja) urobí až po celom prechode 0..page (`_page`/`_merge`). Panel (bez plánu brány) posiela dnešný tvar:
+   jedna požiadavka, bez `offset`.
+   Aj v bráne ide **prvá stránka overeným dotazom bez `offset`** (`Q_LIGHT`/`Q_FULL`); `offset` sa pridá až od
+   druhej stránky (`Q_*_P`). Ak by schéma `offset` pri `slugTournament.fixtureList` odmietla, zlyhajú len ďalšie
+   stránky – prechod sa nespojí a nič sa nemaže, prvých 50 zápasov sa zbiera ako doteraz.
 3. `Q_FULL`: to isté plus `groups(groups:$groups){name templates(includeEmpty:false){extId markets{extId specifiers
    status outcomes{extId odds active}}}}` – trhy a kurzy.
 
-Ktoré turnaje sa čítajú plnými kurzmi, určuje **plán** (`GET /api/ingest-wanted?source=cdp`): adaptér
-posiela `{"wanted": ["<šport>|<kategória>/<turnaj>", …]}`. Turnaj sa do plánu dostane len vtedy, keď
-obsahuje zápas, ktorý má iný zdroj (peers) s rovnakými domácimi a hosťami a začiatkom do ±3 h
-(`cdp_source.plan`, normalizácia mien bez diakritiky). Poradie = najskorší začiatok, strop 120 turnajov.
-Bez peerov je plán prázdny (`{}`) – plné kurzy nemá prečo čítať.
+**Plán je priorita, nie podmienka.** `GET /api/ingest-wanted?source=cdp` posiela
+`{"wanted": ["<šport>|<kategória>/<turnaj>", …]}`: turnaj sa doň dostane, keď obsahuje zápas, ktorý má iný
+zdroj (peers) s rovnakými domácimi a hosťami a začiatkom do ±3 h (`cdp_source.plan`, normalizácia mien bez
+diakritiky). Poradie = najskorší začiatok, strop 120 turnajov. Turnaje z plánu sa obnovujú každých
+`stake_full_sec` (20 s). Ostatné objavené turnaje číta zberač bez plánu: najstaršie prvé, najviac
+`stake_full_batch` (default 12) turnajov za okno `stake_all_sec` (default 600 s), takže obnova turnaja je
+najviac `max(stake_full_sec, ceil(N / stake_full_batch) × stake_all_sec)` pre N objavených turnajov.
+Prázdny plán (žiadni peeri) teda plné kurzy nezastaví – len sa obnovujú pomalšie.
 
-Zrušený zápas alebo trh: úspešná plná snímka turnaja je jeho nový ocenený stav – zápas, ktorý v nej
+Zrušený zápas alebo trh: úspešná (úplná) plná snímka turnaja je jeho nový ocenený stav – zápas, ktorý v nej
 nie je, zmizne (`BatchBuilder` z chýbajúceho zápasu odvodí `removed`; `cdp_source._replace_tournament`).
-Ľahký katalóg nič neodstraňuje a snímka na strope `fixtureList(limit: 50)` (môže byť odrezaná) tiež nie.
+Ľahký katalóg nič neodstraňuje, snímka na strope `limit: 50` tiež nie a neúplný stránkovaný prechod
+(chýbajúca stránka alebo strop `stake_pages`) sa do snímky nespája vôbec.
 
 ## Transport a protokoly
 
@@ -173,18 +187,27 @@ scanner cez `RemoteAdapter` z brány. Zberateľskú stranu spúšťa brána: `py
   `light`, `full`, `fixtures`, `markets`, `selections`.
 - Typické poruchy: `unknown_url` = upload z iného hosta/cesty (zberač posiela aj markery, tie sú `ok`);
   `unknown_sport` = šport mimo štyroch; `bad_capture_time` = chýbajúci/neplatný `captured_at`;
-  `Health "syncing"` = zatiaľ len katalóg bez kurzov (plán nenašiel zhodu s peerom, alebo zberač čaká);
-  prázdny plán = žiadny peer zápas sa nezhoduje (mená/čas) – skontroluj `plan` v `/api/ingest-wanted`.
+  `Health "syncing"` = zatiaľ len katalóg bez kurzov (turnaj ešte nebol na rade v rotácii, alebo zberač čaká);
+  prázdny plán = žiadny peer zápas sa nezhoduje (mená/čas) – plné kurzy sa potom obnovujú len rotáciou
+  (`stake_all_sec`), skontroluj `plan` v `/api/ingest-wanted` a `all_batch`/`tours` v `__surebet_state`.
 
 ## Známe obmedzenia
 
 - Browser-dependent: bez otvorenej karty stake.com v automate niet dát; karta musí ostať na `stake.com`.
 - Plné kurzy sú podmnožina ponuky (`GROUPS` + `KEEP`), `complete=False` vždy.
-- Limit 50 zápasov na turnaj a 200 kategórií / 100 turnajov v discovery – väčší katalóg sa neskontroluje.
+- Capy zberača: `categoryList(limit: 200)`, `tournamentList(limit: 100)`, stránka `fixtureList(limit: 50)`,
+  prechod najviac `stake_pages` (default 4) strán; discovery sa nestránkuje (koniec = prázdny zoznam).
+- Autonómna rotácia má strop: obnova turnaja `max(stake_full_sec, ceil(N / stake_full_batch) × stake_all_sec)`
+  a turnaj s viac než `stake_pages × 50` zápasmi sa nikdy nespojí do snímky (bez odstránení).
+- Kurz mimo plánu platí `max_age` = 120 s, takže turnaj obnovený raz za 45 min je „ocenený“ len 120 s z toho
+  okna (duty cycle `120 / obnova`). Pre arbitráž to znamená: mimo plánu sa zápas porovná len v okne po
+  obnove; plán (peers) ostáva najhustejšia cesta. Zrýchliť sa to dá `stake_all_sec`/`stake_full_batch`,
+  ale len do stropu tempa 2 požiadavky/s (a `stake_pages` na prechod).
 - Len štyri športy; ostatné ponuky stake.com (basketbal, MMA, esporty…) sa nezbierajú.
 - Výbery nemajú mená (skrátené telo), takže `Selection.name` = `extId`; identita výberu je číselná.
 - Vyhodnotenie trhov je doložené len legacy tabuľkou; vlastné pravidlá stake.com NEOVERENÉ.
-- Plný cyklus a čerstvosť sú prevzaté z legacy konfigurácie (`stake_full_sec` 20 s, `max_age` 120 s);
-  reálne intervaly naživo NEOVERENÉ.
+- Čerstvosť je prevzatá z legacy konfigurácie (`stake_full_sec` 20 s, `max_age` 120 s, nové `stake_all_sec`
+  600 s / `stake_full_batch` 12 / `stake_pages` 4 sú náš odhad); reálne intervaly a či `slugTournament.fixtureList`
+  prijíma `offset` naživo NEOVERENÉ.
 - `pulsescore:stake` sa nepridáva (iba ak ho operátor zapne cez `PULSESCORE_BOOKS`); `ext:stake` je
   nahradený týmto adaptérom (`INFO.replaces`).

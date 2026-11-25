@@ -31,17 +31,34 @@ Nedalo sa preskúmať: skutočné tvary GraphQL odpovedí, reálne tempo a čers
 | `python .omp/skills/bookmaker-integration/scripts/check_inspector.py stake --inspector .` | 3.11 | `stake passes the Odds Inspector compatibility check (contract + inspector E2E)` |
 | izolované demo (`README.md`) | – | NEPOUŽITÉ – adaptér nemá vlastný server, číta z CDP brány |
 
+### Zmena 25. 11. 2026 – autonómna rotácia plných kurzov a stránkovanie `fixtureList`
+
+Nové overenia (spustené v tejto zmene, offline, bez siete):
+
+| Príkaz | Interpret | Výsledok |
+|---|---|---|
+| `venv/bin/python -m surebet.bookmakers.stake.tests` | 3.11 | `Stake adaptér: OK – 21 testov` (rc 0); nové: `test_paginated_pass_merges_into_one_snapshot`, `test_partial_paginated_pass_never_removes`, `test_paginated_light_pass_merges_catalogue`, `test_paginated_metadata_must_be_sane`, `test_paginated_pass_end_to_end_arbitrage` |
+| `venv314/bin/python -m surebet.bookmakers.stake.tests` | 3.14 | `Stake adaptér: OK – 21 testov` (rc 0) |
+| `node tools/bet365-cdp/test-flush.mjs` | node 22 | `test-flush.mjs: OK` (rc 0) – staré správanie zberača v zásobníku/flushi nezmenené |
+| `node --check tools/bet365-cdp/stake.mjs` + `node --check tools/bet365-cdp/test-stake.mjs` | node 22 | syntakticky OK (rc 0) |
+| `node tools/bet365-cdp/test-stake.mjs` | node 22 | `stake: všetky testy prešli ✅` (rc 0) – rotácia bez plánu, strop `stake_full_batch` za okno `stake_all_sec`, `offset` stránky, strop `stake_pages`, dnešný tvar odovzdávky pre panel |
+| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .` | 3.11 | `OK: surebet/bookmakers/stake passes the integration gate` (rc 0, 8,0 s) |
+
+Syntetické je všetko: stránky GraphQL odpovedí v node teste aj v `fixtures/prematch.json`; žiadna
+požiadavka na stake.com neprebehla. Celý `python -m surebet.tests` aj bránový E2E (Chrome + mock) spúšťa vedúci
+vetvy – v tejto zmene sa nespúšťali.
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEPOUŽITÉ | stake.com nemá doložené verejné API pre ponuku; legacy cesta je GraphQL v karte. Dôkaz: `stake.mjs`, `surebet/providers/stake.py`. |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Zberač `stake.mjs` bežal iba proti localhost mocku so syntetickými odpoveďami (`surebet.cdp_gateway.e2e`); beh proti reálnemu stake.com chýba. |
-| Offline implementačná správnosť | OVERENÉ | 15 testov (`python -m surebet.bookmakers.stake.tests`, rc 0) + `check_inspector.py` E2E + mock E2E: bezstratový prenos, delty, medzery, snapshot, náhrada stavu turnaja plným snapshotom, pozastavené trhy mimo arbitráže. |
+| Offline implementačná správnosť | OVERENÉ | 21 testov (`python -m surebet.bookmakers.stake.tests`, rc 0; 25. 11. 2026) + `check_inspector.py` E2E + mock E2E: bezstratový prenos, delty, medzery, snapshot, náhrada stavu turnaja plným snapshotom, pozastavené trhy mimo arbitráže. |
 | Reálny PREMATCH zber | NEOVERENÉ | Žiadne dáta zo stake.com; všetky záznamy sú syntetické. |
 | Reálny LIVE zber | NEPOUŽITÉ | `INFO.live=False`, zberač je prematch automat. |
-| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Capy zberača (4 športy, `KEEP` šablóny, 50 zápasov/turnaj, 6 MB odpoveď) a žiadny menovateľ z reálnej ponuky. |
-| Zostávajúce neoverené správanie | tvary GraphQL odpovedí, reálne tempo/čerstvosť, správanie pri 401/403/429, vyhodnotenie šablón mimo legacy tabuľky | Overiť behom automatu s otvorenou kartou stake.com a uložením odpovedí do `fixtures/`; potom `python -m surebet.ingestion evidence stake` a porovnanie s legacy `stake.py`. |
+| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Capy zberača (4 športy, `KEEP` šablóny, stránkovanie po 50 s krokom `stake_pages`, 6 MB odpoveď), obnova mimo plánu najviac `ceil(N / stake_full_batch) × stake_all_sec`; žiadny menovateľ z reálnej ponuky. |
+| Zostávajúce neoverené správanie | tvary GraphQL odpovedí, či `slugTournament.fixtureList(type, limit, offset)` prijíma `offset`, reálne tempo/čerstvosť, reálny počet turnajov (N) pre rotáciu, správanie pri 401/403/429, vyhodnotenie šablón mimo legacy tabuľky | Overiť behom automatu s otvorenou kartou stake.com a uložením odpovedí do `fixtures/`; potom `python -m surebet.ingestion evidence stake` a porovnanie s legacy `stake.py`. |
 
 ## Kompatibilita s inšpektorom kurzov
 

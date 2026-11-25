@@ -2,10 +2,17 @@
 na dávky `surebet-odds/1`. Iba PREMATCH (zdroj `prematch`).
 
 Odovzdávky nástroja (tipos.mjs `TiposCollector`):
-  zoznam   `{url: origin + API + 'GetWebStandardEvents', body: {"CategoryID": "<id>"},
-            data: {ReturnValue: "<base64 protobuf>"}, captured_at}` – šport s plnými trhmi (GameIds)
+  zoznam   `{url: origin + API + 'GetWebStandardEvents', body: {"CategoryID": "<id>", "Skip": <od>,
+            "Top": <veľkosť stránky>, "page": <index>, "pass": <ms>}, data: {ReturnValue: "<base64 protobuf>"},
+            captured_at}` – stránka zoznamu športu s plnými trhmi (GameIds); `body` chodí z brány ako JSON reťazec
   detail   `{url: origin + API + 'GetWebStandardEventExt', body: {"EventID": <id>},
             data: {ReturnValue: "<base64 protobuf>"}}`
+
+Stránkovaná dávka (`pass`) platí len ako celok: stránky sa skladajú podľa `(CategoryID, pass)`, duplikát zápasu
+medzi stránkami sa počíta a platí novší capture, `Skip` musí na seba nadväzovať. Dávka je úplná len vtedy, keď
+ju ukončila kratšia/prázdna stránka (alebo `Skip` dosiahol `UnpaginatedEventCount`) a nič nechýbalo – iba vtedy
+sa odstránia zápasy, ktoré v nej neboli. Neukončená alebo dierovaná dávka (chýbajúca stránka, prerušenie,
+maximálny počet strán, starší zberač bez `Skip`) nič neodstraňuje, hlási `complete=False` a medzeru v `gaps`.
 Protobuf rozbaľuje zdieľaný dekóder `surebet.bookmakers.tipos.api` (`decode`/`walk`). Šport
 (meno z katalógu) berie `mapping.prematch` z cesty kategórií v strome (prvý prvok = šport).
 
@@ -16,6 +23,7 @@ sa tu nikdy neprijmú; ID zápasov zostávajú natívne a most ich nikdy nespáj
 """
 from __future__ import annotations
 
+import json
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -45,6 +53,33 @@ _EXT = "GetWebStandardEventExt"
 _API = "/WebServices/Api/SportsBettingService.svc/"
 
 
+def _body(item: Mapping[str, Any]) -> Mapping[str, Any]:
+    """`body` položky: brána ho doručuje ako reťazec (JSON, ktorý zberač odoslal), offline testy ako slovník."""
+    raw = item.get("body")
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return {}
+        return value if isinstance(value, Mapping) else {}
+    return {}
+
+
+def _int(value: Any) -> int | None:
+    return value if type(value) is int else None
+
+
+def _page(body: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Stránka stránkovanej dávky: `{CategoryID, Skip, Top, page, pass}` v `body` zberača (tipos.mjs `list`)."""
+    skip, top, page = _int(body.get("Skip")), _int(body.get("Top")), _int(body.get("page"))
+    passed = body.get("pass")
+    if skip is None or top is None or top <= 0 or passed is None:
+        return None
+    return {"skip": skip, "top": top, "page": page if page is not None else 0, "pass": str(passed)}
+
+
 class CaptureSource:
     """Rozhranie `cdp_source` (kontrakt): accept -> collect -> plan -> status."""
 
@@ -54,8 +89,11 @@ class CaptureSource:
         self._clock = clock
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
         self._fixtures: dict[str, Fixture] = {}
-        self._declared: dict[str, int] = {}
-        self._pending: dict[str, int] = {}
+        self._cats: dict[str, set[str]] = {}                 # Fixture.id -> CategoryID, v ktorých bol v zozname
+        self._passes: dict[str, dict[str, Any]] = {}         # CategoryID -> posledná dávka stránok zoznamu
+        self._aborted: Counter[str] = Counter()              # CategoryID -> dávky, ktoré sa neukončili
+        self._dupes: Counter[str] = Counter()                # CategoryID -> zápas videný vo viacerých stránkach
+        self._declared_cat: dict[str, int] = {}              # CategoryID -> UnpaginatedEventCount
         self._sports: Counter[str] = Counter()
         self._markets = 0
         self._selections = 0
@@ -63,7 +101,6 @@ class CaptureSource:
         self._accepted = 0
         self._last_accept: float | None = None
         self._last_error: str | None = None
-        self._complete: bool | None = None
 
     # ------------------------------------------------------------------ vstup
     def accept(self, item: Mapping[str, Any]) -> str | None:
@@ -116,16 +153,65 @@ class CaptureSource:
         if data is None:
             raise ApiError("Events: chýba protobuf snímka")
         rows = list(walk(data.get("EventTree")))
-        body = item.get("body")
-        sport_filter = str(body.get("CategoryID")) if isinstance(body, Mapping) else ""
-        # športy stromu: prvý prvok cesty je šport
+        body = _body(item)
+        cat = str(body.get("CategoryID") or "")
+        page = _page(body)
+        state = self._page_state(cat, page)
+        seen: set[str] = set()
+        # športy stromu: prvok cesty je šport; ten istý zápas v dvoch stránkach = duplikát (novší capture platí)
         for path, event in rows:
+            fid = str(event.get("Id"))
+            if state is not None and fid in state["seen"]:
+                self._dupes[cat] += 1
+            seen.add(fid)
             if event.get("IsLive"):
                 continue
-            self._ingest(path, event, at, transport="rest:event")
-        count = data.get("UnpaginatedEventCount")
-        if isinstance(count, int) and count >= 0:
-            self._declared["fixtures"] = max(self._declared.get("fixtures", 0), count)
+            self._ingest(path, event, at, transport="rest:event", cat=cat)
+        total = data.get("UnpaginatedEventCount")
+        if isinstance(total, int) and total >= 0:
+            self._declared_cat[cat] = total
+        if state is None:
+            return                       # zberač bez stránkovania: jedna odpoveď, úplnosť sa nedá potvrdiť
+        n = len(rows)                    # zápasy stránky vrátane LIVE: podľa nich sa posúva Skip (archív synottip.js:299)
+        if page["skip"] != state["next"]:
+            state["gap"] = True          # chýba stránka (alebo sa stratila): dávka sa nedá pokladať za úplnú
+            state["gap_at"] = state["next"]
+        state["seen"] |= seen
+        state["pages"] = max(state["pages"], page["page"] + 1)
+        state["next"] = page["skip"] + n
+        if isinstance(total, int) and total > state["declared"]:
+            state["declared"] = total
+        done = n < page["top"] or (state["declared"] > 0 and state["next"] >= state["declared"])
+        # Kratšia stránka je podľa archívu koniec zoznamu, ale ak stávkovka deklaruje viac zápasov, než
+        # stránky dali, úplnosť sa potvrdiť nedá (server zoznam orezal) – nič sa neodstraňuje.
+        state["short"] = bool(done) and state["declared"] > 0 and len(state["seen"]) < state["declared"]
+        state["complete"] = bool(not state["gap"] and not state["short"]) if done else None
+        if state["complete"]:            # len ukončená dávka odstraňuje zápasy, ktoré v nej neboli
+            self._drop_missing(cat, state["seen"])
+
+    def _page_state(self, cat: str, page: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Stav dávky `(CategoryID, pass)`; nová dávka starú neukončenú zruší (bez odstraňovania)."""
+        if page is None:                 # starší zberač (Top 1000, jedna požiadavka): úplnosť nepotvrdená
+            self._passes[cat] = {"pass": "", "next": 0, "seen": set(), "pages": 1, "declared": 0,
+                                 "complete": False, "gap": True, "gap_at": 0, "short": False}
+            return None
+        state = self._passes.get(cat)
+        if state is None or state["pass"] != page["pass"]:
+            if state is not None and state["complete"] is not True:
+                self._aborted[cat] += 1
+            state = {"pass": page["pass"], "next": 0, "seen": set(), "pages": 0, "declared": 0,
+                     "complete": None, "gap": False, "gap_at": 0, "short": False}
+            self._passes[cat] = state
+        return state
+
+    def _drop_missing(self, cat: str, seen: set[str]) -> None:
+        """Úplná dávka športu: zápas, ktorý v nej nebol, sa zo stavu odstráni (builder z neho spraví `removed`).
+        Zápas, ktorý nikdy nebol v zozname (prišiel len detailom), sa neodstraňuje – dožije sa časového orezu."""
+        for fid in [fid for fid, cats in self._cats.items() if cat in cats and fid not in seen]:
+            self._cats[fid].discard(cat)
+            if not self._cats[fid]:
+                del self._cats[fid]
+                self._fixtures.pop(fid, None)
 
     def _detail(self, value: str, item: Mapping[str, Any], at: float) -> None:
         data = decode({"ReturnValue": value}, "Ext")
@@ -138,13 +224,15 @@ class CaptureSource:
             self._ingest(path, event, at, transport="rest:event", complete=True)
 
     def _ingest(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float,
-                transport: str, complete: bool = True) -> None:
+                transport: str, complete: bool = True, cat: str = "") -> None:
         sport_raw = str((path[0].get("Name") if path else "") or "")
         old = self._fixtures.get(str(event.get("Id")))
         if old is not None and at < old.confirmed_at:
             return                                              # staršie potvrdenie nespíše novšie
         fx = mapping.prematch(sport_raw, path, event, confirmed_at=at, max_age=MAX_AGE, complete=complete)
         self._fixtures[fx.id] = fx
+        if cat:
+            self._cats.setdefault(fx.id, set()).add(cat)        # zápas patrí do kategórie zoznamu, ktorý ho priniesol
         self._sports[fx.sport_raw] += 1
 
     # ------------------------------------------------------------------ výstup
@@ -155,14 +243,15 @@ class CaptureSource:
         for fid in [fid for fid, fx in self._fixtures.items()
                     if fx.start is not None and fx.start < horizon]:
             del self._fixtures[fid]
+            self._cats.pop(fid, None)
 
     def collect(self) -> list[Batch]:
         self._prune()
         items = [Item.of(fx) for fx in self._fixtures.values()]
         health = Health(bool(self._fixtures), "ok" if self._fixtures else "syncing",
                         () if self._fixtures else ("zatiaľ žiadna spotrebovaná odpoveď",), 30.0)
-        declared = dict(self._declared) or {"fixtures": len(self._fixtures)}
-        coverage = Coverage(declared, dict(self._pending), self._complete, self._gaps())
+        declared = {"fixtures": sum(self._declared_cat.values())} if self._declared_cat else {"fixtures": len(self._fixtures)}
+        coverage = Coverage(declared, self._pending(), self._complete_flag(), self._gaps())
         return [self._builder.build(items, health, coverage)]
 
     def resync(self, source: str) -> None:
@@ -186,11 +275,45 @@ class CaptureSource:
                 "markets": sum(len(f.markets) for f in self._fixtures.values()),
                 "selections": sum(len(m.selections) for f in self._fixtures.values() for m in f.markets),
                 "sports": {k: v for k, v in self._sports.most_common()},
+                "passes": {cat: {"pass": s["pass"], "pages": s["pages"], "complete": s["complete"]}
+                           for cat, s in sorted(self._passes.items())},
+                "dupes": dict(self._dupes),
                 "last_error": self._last_error, "site": SITE, "source": SOURCE, "bookmaker": INFO.bookmaker}
+
+    def _pending(self) -> dict[str, int]:
+        """Zápasy, ktoré stávkovka deklaruje a v neukončenej dávke ešte neprišli."""
+        n = sum(max(0, s["declared"] - len(s["seen"])) for s in self._passes.values() if s["complete"] is not True)
+        return {"fixtures": n} if n else {}
+
+    def _complete_flag(self) -> bool | None:
+        """True = každá dávka zoznamu sa ukončila krátkou/prázdnou stránkou a nič nechýba; None = bez zoznamu."""
+        if not self._passes:
+            return None
+        return all(s["complete"] is True for s in self._passes.values())
 
     def _gaps(self) -> tuple[str, ...]:
         gaps = ["CDP cesta: zoznamy športov s GameIds + detaily len pre wanted/hot; LIVE sa nezbiera",
                 "pokrytie z UnpaginatedEventCount je horná hranica; kompletnosť jednotlivých zápasov z DetailCount"]
         if any(True for _ in self._fixtures.values() if not _.complete):
             gaps.append("časť zápasov nemusí mať úplné trhy (plné zoznamy vs. detail)")
+        for cat, s in sorted(self._passes.items()):
+            if s["complete"] is True:
+                continue
+            if not s["pass"]:
+                gaps.append(f"šport {cat}: zoznam bez stránkovania (jedna požiadavka) – úplnosť sa nedá potvrdiť, "
+                            "zápasy sa neodstraňujú")
+            elif s["gap"]:
+                gaps.append(f"šport {cat}: v dávke {s['pass']} chýba stránka (ďalšia sa čakala na Skip {s['gap_at']}) "
+                            "– zápasy sa neodstraňujú")
+            elif s["short"]:
+                gaps.append(f"šport {cat}: stávkovka deklaruje {s['declared']} zápasov, stránky dali {len(s['seen'])} "
+                            f"(dávka {s['pass']} sa ukončila kratšou stránkou) – zápasy sa neodstraňujú")
+            else:
+                gaps.append(f"šport {cat}: dávka {s['pass']} neukončená po {s['pages']} stránkach "
+                            "(chýba kratšia/prázdna stránka) – zápasy sa neodstraňujú")
+        for cat, n in sorted(self._aborted.items()):
+            gaps.append(f"šport {cat}: {n} predošlých dávok sa neukončilo – zápasy z nich sa neodstraňovali")
+        if self._dupes:
+            gaps.append("zápas videný vo viacerých stránkach tej istej dávky: "
+                        + ", ".join(f"šport {c} ×{n}" for c, n in sorted(self._dupes.items())))
         return tuple(gaps)

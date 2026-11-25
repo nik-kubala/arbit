@@ -35,7 +35,15 @@ a tempo/prekrytie jednotlivých zberačov: `nike_rps`, `nike_round_sec`, `nike_h
 `doxx_hours`, `fortuna_rps`, `fortuna_round_sec`, `fortuna_hours`, `tipsport_rps`, `tipsport_list_sec`,
 `tipsport_sports`, `chance_rps`, `chance_from`, `chance_goal_sec`, `tipos_*`/`synottip_*`
 (`_rps`, `_list_sec`, `_hours`, `_sports`, `_full`, `_details`), `stake_rps`, `stake_disc_sec`, `stake_light_sec`,
-`stake_full_sec`, `stake_sports`.
+`stake_full_sec`, `stake_all_sec`, `stake_full_batch`, `stake_pages`, `stake_sports`, `synottip_page_size`
+(predvolene 500), `synottip_max_pages` (6), `tipsport_bulk_views` (zoznam `matchView`; `[]` = bulk vypnutý),
+`tipsport_bulk_sec` (120), `nike_menus` (záložný zoznam menu, keď `init-data/portal` zlyhá).
+
+Režim brány (plán s `disabled`): Synottip stránkuje zoznam športu (`Top`/`Skip`, koniec kratšou stránkou alebo
+`UnpaginatedEventCount`), Stake zbiera plné kurzy všetkých turnajov v ohraničenej rotácii (plán = priorita) so
+stránkovaním `fixtureList`, Niké objavuje menu z `init-data/portal` (rotácia `ceil(rate)` menu za kolo,
+`limit=100`, strop 40 strán), Tipsport voliteľne číta bulk pohľady `POST /rest/offer/v3/offer` (jeden pohľad pre
+všetky športy). Starý panel dostáva presne pôvodné požiadavky.
 
 Nové:
 
@@ -65,6 +73,12 @@ Zberače čítajú:
 | Tipsport, Chance | `wanted.tipsport`, `hot.tipsport` | zoznam čísel zápasov |
 | Tipos, Synottip | `wanted.tipos` / `wanted.synottip` (+ `hot`) | zoznam čísel zápasov |
 | Stake | `wanted.stake` | `"šport|kategória/turnaj"` |
+
+Stake: `wanted.stake` je **priorita**, nie podmienka – plné kurzy číta zberač aj pre turnaje mimo plánu
+vlastnou rotáciou (`stake_all_sec` okno, `stake_full_batch` turnajov za okno, `stake_pages` strán
+`fixtureList` s `offset`). V režime brány nesie každá odovzdávka stránky `{page, more, pass}`, aby brána
+spojila len celý prechod turnaja; bez plánu s `disabled` (panel) ide jedna požiadavka bez `offset`
+a bez týchto polí, teda presne dnešný tvar.
 
 `hot` sa použije len keď je plán čerstvý (`at` do 60 s). `disabled` (napr. `["nike","stake"]`) = stránka je
 zakázaná (403/429/prihlásenie/overenie alebo operátor): zberač ju nechá tak, neposiela ani jednu požiadavku

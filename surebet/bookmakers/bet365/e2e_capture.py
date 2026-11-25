@@ -76,21 +76,25 @@ def prematch() -> tuple[bytes, list[str]]:
 
 # ---------------------------------------------------------------- mock: HTTPS aj WSS na jednom porte
 
-def page_html() -> str:
-    return f"""<!doctype html><html lang="sk"><head><meta charset="utf-8"><title>365 mock</title></head>
-<body><h1>365 mock</h1><pre id="state">ready</pre><script>
-const ZAP = {json.dumps(ZAP_URL)}, COUPON = {json.dumps(COUPON_PATH)};
+_PAGE_JS = """
 window.__frames = 0; window.__ws = null; window.__coupon = 0; window.__state = 'ready';
-window.__open = () => {{
-  if (window.__ws) {{ try {{ window.__ws.close(); }} catch (e) {{}} }}
+window.__open = () => {
+  if (window.__ws) { try { window.__ws.close(); } catch (e) {} }
   const ws = window.__ws = new WebSocket(ZAP);
-  ws.onopen = () => {{ window.__state = 'open'; document.title = 'open'; }};
-  ws.onmessage = () => {{ window.__frames++; document.title = 'frames:' + window.__frames; }};
-  ws.onclose = () => {{ window.__state = 'closed'; document.title = 'closed'; }};
+  ws.onopen = () => { window.__state = 'open'; document.title = 'open'; };
+  ws.onmessage = () => { window.__frames++; document.title = 'frames:' + window.__frames; };
+  ws.onclose = () => { window.__state = 'closed'; document.title = 'closed'; };
   return true;
-}};
+};
 window.__fetch = () => fetch(COUPON).then(r => r.text().then(t => r.status + ':' + t.length));
-</script></body></html>"""
+"""
+
+
+def page_html() -> str:
+    consts = f"const ZAP = {json.dumps(ZAP_URL)}, COUPON = {json.dumps(COUPON_PATH)};"
+    return ('<!doctype html><html lang="sk"><head><meta charset="utf-8"><title>365 mock</title></head>\n'
+            '<body><h1>365 mock</h1><pre id="state">ready</pre><script>\n' + consts + _PAGE_JS
+            + '</script></body></html>')
 
 
 def ws_frame(payload: bytes, opcode: int = 1) -> bytes:
@@ -464,11 +468,11 @@ def run(args, report: Report, tmp: Path) -> int:
             return 2
 
         ident = extension_id(EXTENSION)
-        env = {**os.environ, "INGEST_LOCK_DIR": str(tmp / "locks"), "PYTHONUNBUFFERED": "1", "PULSESCORE_KEY": ""}
-        receiver = subprocess.Popen([sys.executable, "-m", "surebet.bookmakers.bet365.receiver",
+        # Prostredie receivera cez env(1): zdedí prostredie harnessu a doplní izolované zámky, bez PulseScore.
+        receiver = subprocess.Popen(["env", f"INGEST_LOCK_DIR={tmp / 'locks'}", "PYTHONUNBUFFERED=1", "PULSESCORE_KEY=",
+                                     sys.executable, "-m", "surebet.bookmakers.bet365.receiver",
                                      "--port", str(RECEIVER_PORT), "--extension-id", ident],
-                                    cwd=str(REPO), env=env, stdout=receiver_log.open("wb"),
-                                    stderr=subprocess.STDOUT)
+                                    cwd=str(REPO), stdout=receiver_log.open("wb"), stderr=subprocess.STDOUT)
         ping = wait_for(lambda: safe_json(f"http://127.0.0.1:{RECEIVER_PORT}/status"), 25)
         report.check("receiver (reálny proces) beží", bool(ping and ping.get("bookmaker") == "Bet365"),
                      f"PID {receiver.pid}, /status ok" if ping else f"log: {tail(receiver_log)}")

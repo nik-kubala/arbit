@@ -395,12 +395,21 @@ Každú etapu spúšťa až schválenie používateľa. Pri 403/429/výzve etapu
 2. **Prehliadač bez stávkovky**: `systemctl start surebet-server-browser@prematch`, VNC, over sandbox
    (`chrome://sandbox`), CDP len na loopbacku (`ss -tlnp`).
 3. **Jedna stránka brány** (napr. `nike`): `surebetctl enable nike`, sleduj `/api/status`, Prevádzku,
-   odmietnuté dáta a CPU/RAM 30 min.
+   odmietnuté dáta a CPU/RAM 30 min. Niké: v `status.package` porovnaj `menus_declared`/`menus_listed` a
+   konce reťazcov (`ends`) – overí objav katalógu z `init-data/portal`, `limit=100` a či koreňové menu nesie
+   celý šport (porovnaj počty s ligami).
 4. **Ostatné PREMATCH stránky** postupne: `doxxbet`, `tipsport` (+`chance`), `synottip`, `stake`.
+   Synottip: `status.package.passes` – úplné dávky so `Skip`, `pending` 0 (inak server `Top` oreže a zdroj ostane
+   `complete=False`). Stake: druhá strana `fixtureList` s `offset: 50` (veľký turnaj) bez GraphQL chyby a obnova
+   turnajov mimo plánu podľa `stake_all_sec`. Tipsport bulk pohľady sú v predvolenom `config.json` vypnuté
+   (`"tipsport_bulk_views": []`): ich trhy zatiaľ nemajú doložený význam (do arbitráže nejdú), berú ~36 %
+   rozpočtu 1 req/s a znižujú prietok detailov. Zapni najprv jeden pohľad (`["ASIAN_TOTAL_25"]`), ulož jednu
+   odpoveď `POST /rest/offer/v3/offer` a over tvar (`docs` balíka tipsport, VERIFICATION.md); až potom zvyšok.
 5. **Bet365**: `surebetctl enable bet365`, `surebetctl vnc bet365 on`, ručné prihlásenie, zapni
    automatický režim rozšírenia, over `curl 127.0.0.1:8771/status` (Zap rámce, PREMATCH potvrdenia)
-   a že karty automatu majú v popup označenie „(auto)“ – súbeh `chrome.debugger` a CDP klienta
-   automatu na tej istej karte nie je overený (offline len logika rozšírenia s atrapou `chrome` API).
+   a že karty automatu majú v popup označenie „(auto)“. Súbeh `chrome.debugger` a cudzieho CDP klienta na
+   tej istej karte je overený offline aj na serveri (Chromium 156, mock, `surebet.bookmakers.bet365.e2e_capture`);
+   naživo ostáva overiť skutočnú stránku a prihlásenie.
 6. **Tipsport LIVE**: `surebetctl enable tipsport-live`, VNC → `/live`, receiver `CONNECTED`.
 7. **Scanner LIVE** (`LIVE_ENABLED=1` v `scanner.env`) a nakoniec Telegram (`TELEGRAM_*`), až po
    samostatnom schválení.

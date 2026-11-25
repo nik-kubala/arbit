@@ -48,6 +48,7 @@ Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
 | 18 nemapovaných športov | áno, `sport_unmapped` | scanner ich nemá (florbal, futsal, box, golf, snooker…) |
 | PREMATCH katalóg, ponuky, TOP, detail (natívna vetva) | áno, snímky | zdroj je nepoužiteľný, do arbitráže nevstupuje |
 | PREMATCH detail a ponuka (CDP zdroj `prematch-cdp`) | áno, celé trhy detailu aj ceny ponuky | detail je úplný (`complete=True`, `prices` pre všetky trhy); ponuka je prehľad (`complete=False`, len jeden trh na zápas), takže jej ceny vstupujú do arbitráže, ale nesmú sa považovať za úplnú ponuku |
+| Bulk pohľady (CDP zdroj `prematch-cdp`, `v3/offer`) | áno, jeden pohľad = jeden trh všetkých zápasov (predvolene 43 názvov, obnova 120 s) | trh nesie identitu pohľadu a buniek, nie doložený význam (`semantics=None` + `note`); ceny zvyšujú pokrytie, ale `complete` nikdy nenasadzujú a novší detail ich pre zápas prekrýva |
 | Stávkové karty, tikety, prihlásenie | **nie** | mimo verejných dát a mimo pravidiel repozitára |
 | Historické kurzy | **nie** | adaptér drží len posledný stav |
 
@@ -55,7 +56,7 @@ Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
 
 - **LIVE:** zbiera sa z LE/LMEG snímok a verziovaných LE/LMEG udalostí cez receiver; záznam je dôkaz pre mapovanie aj pre kontinuitu (medzera verzie → STALE, test `test_update_stream_replay`). Živý beh nebol meraný.
 - **PREMATCH:** zbiera sa z REST snímok (`v6/sports`, `v1/matches/top`, `v2/offer`, `v3/matches/<id>`); záznamy dokazujú tvary a počty, nie kontinuitu. Zdroj je preto vždy `usable=false` a do arbitráže nevstúpi ani jeden predzápasový kurz.
-- **PREMATCH cez CDP (`prematch-cdp`):** tie isté endpointy (`v2/offer`, `v3/matches/{id}`) čítané Chrome kartou zberača. Každý detail je úplná snímka trhov zápasu, preto je zdroj použiteľný, `complete=True`, `max_age` 300 s a do arbitráže vstupujú jeho klasifikované trhy. Zoznam ponuky je prehľad (`complete=False`, `declared_markets` z `countEventTables`), takže sám o sebe ceny do arbitráže neprinesie. Živý beh nebol meraný.
+- **PREMATCH cez CDP (`prematch-cdp`):** tie isté endpointy (`v2/offer`, `v3/matches/{id}`) čítané Chrome kartou zberača. Každý detail je úplná snímka trhov zápasu, preto je zdroj použiteľný, `complete=True`, `max_age` 300 s a do arbitráže vstupujú jeho klasifikované trhy. Zoznam ponuky je prehľad (`complete=False`, `declared_markets` z `countEventTables`), takže sám o sebe ceny do arbitráže neprinesie. Bulk pohľady (`v3/offer`, jeden `matchView` pre všetky zápasy a športy, predvolene 43 názvov, obnova `tipsport_bulk_sec` = 120 s) nesú ceny mnohých zápasov naraz, ale trh je identifikovaný pohľadom (`semantics=None`, `note` meno pohľadu), preto zvyšujú pokrytie cien, nie počet porovnateľných trhov; `complete` nikdy nenasadia a novší detail je pre celý zápas autoritatívny. Živý beh nebol meraný a reálna odpoveď `v3/offer` v repozitári nie je – testy používajú syntetické telo.
 
 ## Čerstvosť a obnova
 
@@ -95,8 +96,9 @@ Všetkých 5 profilov Tipsportu zostáva na `unverified`; žiadna kombinácia ni
 
 - **NEOVERENÉ:** správanie živej stránky (limity, 401/403/429, WS handshake), rýchlosť a úplnosť LIVE snímky v čase, či zápas prejde PREMATCH→LIVE s tým istým `matchId`, či PREMATCH `pagination.nextPage` niekedy platí, význam `count`/`treeAvailable` v katalógu, `dateClosed` pri LIVE (začiatok vs. uzávierka).
 - **Nepodporované:** per-zápasové detailové kanály, merací režim kapacity, historické kurzy, stávkové karty; futbalové/hokejové totaly a handicapy, hráčske trhy; `refresh`/`boost` pred odoslaním tipu. Natívna predzápasová vetva receivera do arbitráže nevstupuje (kontinuita nepotvrdená); predzápasové ceny do arbitráže dodáva iba `prematch-cdp`.
-- **Medzery, ktoré adaptér hlási v `gaps`:** LIVE snímka obsahuje len trhy zobrazené na stránke (nie všetky `countEventTables`), zápasy pred začiatkom sa neexportujú, natívny PREMATCH je nepoužiteľný, TOP nemá identitu typu trhu, stránkovanie ponuky nie je overené. CDP zdroj hlási vlastné medzery: zoznam je len prvý tab a stránka, úplné trhy dáva len detail, LIVE sa v ňom nezbiera (patrí receiveru).
+- **Medzery, ktoré adaptér hlási v `gaps`:** LIVE snímka obsahuje len trhy zobrazené na stránke (nie všetky `countEventTables`), zápasy pred začiatkom sa neexportujú, natívny PREMATCH je nepoužiteľný, TOP nemá identitu typu trhu, stránkovanie ponuky nie je overené. CDP zdroj hlási vlastné medzery: zoznam je len prvý tab a stránka, úplné trhy dáva len detail, LIVE sa v ňom nezbiera (patrí receiveru); pri bulk pohľadoch hlási počet pohľadov, vek najstaršieho a počet zápasov s cenami len zo zoznamu/bulk. Bulk trhy sú bez sémantiky a `complete=True` nedostanú nikdy.
 - **CDP: NEOVERENÉ** – správanie živej stránky pri `v2/offer`/`v3/matches/{id}` (limity, 401/403, či detail niekedy vráti menej tabuliek než `countEventTables`), kontinuita predzápasových detailov a to, či Chance posiela tie isté trhy. V zázname `8424987` sedí 9 tabuliek detailu s `countEventTables` 9 v ponuke.
+- **Bulk pohľady: len syntetické.** Reálna odpoveď `POST /rest/offer/v3/offer?limit=3000` nie je v repozitári; telo aj tvar odpovede sú z archívneho zberača (`tipsport.js:377-398`, `:876-940`), testy stavajú syntetické telo (`tests_cdp._bulk`). Chýba jedna živá odpoveď na každý pohľad: či `tabs[].matchView` sedí s požiadavkou, či `oppHeaders`/`oppsTab[].id` majú overený tvar a či prázdna odpoveď znamená „nič sa neponúka“.
 - **Predzápasový detail bez `countEventTables`:** detail odpoveď počet trhov neuvádza, preto `declared_markets=None` a úplnosť sa opiera o to, že detail je autoritatívny zoznam tabuliek.
 
 ## Ako meranie zopakovať
@@ -104,7 +106,8 @@ Všetkých 5 profilov Tipsportu zostáva na `unverified`; žiadna kombinácia ni
 ```bash
 cd <repo>
 ./venv/bin/python -m surebet.bookmakers.tipsport.tests      # mapovanie, kontinuita, arbitráž, legacy zhoda
-./venv/bin/python -m surebet.bookmakers.tipsport.tests_cdp  # CDP zdroj: zoznam/detail, čerstvosť, proveniencia, most, dva producenti, zámok
+./venv/bin/python -m surebet.bookmakers.tipsport.tests_cdp  # CDP zdroj: zoznam/detail/bulk, čerstvosť, proveniencia, most, dva producenti, zámok
+node tools/bet365-cdp/test-tipsport.mjs                     # zberač: poradie, tempo, bulk pohľady, 429, orezanie
 ./venv/bin/python -m surebet.ingestion evidence tipsport    # tabuľka vyššie
 ./venv/bin/python -m surebet.ingestion evidence tipsport | diff - /tmp/tipsport-evidence.txt   # kontrola, či sa nič nezmenilo
 cd <repo> && ./venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py tipsport --inspector .

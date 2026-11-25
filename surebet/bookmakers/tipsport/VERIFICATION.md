@@ -15,8 +15,9 @@ Autonómne, iba nad záznamami a kódom – bez prehliadača a bez siete. Tvary 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
 | `python -m surebet.bookmakers.tipsport.tests` | 3.11 (`./venv/bin/python`) | `TipsportSK adaptér: OK – 12 testov`, rc 0 |
-| `python -m surebet.bookmakers.tipsport.tests_cdp` | 3.11 (`./venv/bin/python`) | `TipsportSK CDP zdroj: OK – 15 testov`, rc 0 |
-| `python -m surebet.bookmakers.tipsport.tests_cdp` | 3.14 (`./venv314/bin/python`) | `TipsportSK CDP zdroj: OK – 15 testov`, rc 0 |
+| `python -m surebet.bookmakers.tipsport.tests_cdp` | 3.11 (`./venv/bin/python`) | `TipsportSK CDP zdroj: OK – 22 testov`, rc 0 |
+| `python -m surebet.bookmakers.tipsport.tests_cdp` | 3.14 (`./venv314/bin/python`) | `TipsportSK CDP zdroj: OK – 22 testov`, rc 0 |
+| `node tools/bet365-cdp/test-tipsport.mjs` | Node 22 | `tipsport: všetky testy prešli`, rc 0 (zoznamy, detail, bulk pohľady, 1 req/s, 429, orezanie) |
 | `python -m surebet.tipsport_feed.tests` | 3.11 | `Tipsport live parser: testy prešli ✅`, rc 0 |
 | `python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅`, rc 0 (72 s) |
 | `python -m surebet.tests` | 3.14 | `Všetky testy prešli ✅`, rc 0 (68 s) |
@@ -35,10 +36,10 @@ Demo prebehne (`Zápasov: 4`), ale `surebetov: 0`. Príčina je politika základ
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEOVERENÉ | Receiver LIVE cesty je hotový a testovaný offline (`tipsport_feed/tests.py`), ale proti reálnej stránke nešiel ani jeden beh. |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | CDP zdroj aj receiver vyžadujú Chrome kartu; rozsah zberu je nad záznamami, nie na živej stránke. |
-| Offline implementačná správnosť | OVERENÉ | 27 offline testov (12 natívnych + 15 CDP) pokrýva mapovanie, kontinuitu, čerstvosť, odmietnutia, most, arbitráž aj zámok producenta; `check_integration.py tipsport --inspector .` rc 0. |
+| Offline implementačná správnosť | OVERENÉ | 34 offline testov (12 natívnych + 22 CDP vrátane bulk pohľadov) a node testy zberača pokrývajú mapovanie, kontinuitu, čerstvosť, odmietnutia, most, arbitráž, zámok producenta aj poradie/tempo bulk požiadaviek; `check_integration.py tipsport --inspector .` rc 0. |
 | Reálny PREMATCH zber | NEOVERENÉ | Záznamy dokazujú tvary a počty (detail 14/40, ponuky 16–105 buniek), nie kontinuitu ani živé ceny. |
 | Reálny LIVE zber | NEOVERENÉ | Dve zaznamenané LIVE relácie (35/104/215 a 67/207/425 kurzov do arbitráže), žiadny živý beh. |
-| Komplexné pokrytie dostupnej ponuky | NESPLNENÉ | LIVE snímka LMEG má 2–6 trhov z desiatok deklarovaných `countEventTables`; CDP zoznam je len prvý tab a prvá stránka. Medzera je vykázaná v `gaps`. |
+| Komplexné pokrytie dostupnej ponuky | NESPLNENÉ | LIVE snímka LMEG má 2–6 trhov z desiatok deklarovaných `countEventTables`; CDP zoznam je len prvý tab a prvá stránka; bulk pohľady nesú ceny, ale bez sémantiky a bez `complete`. Medzery sú vykázané v `gaps`. |
 | Zostávajúce neoverené správanie | kontinuita predzápasových detailov, `pagination.nextPage`, význam `count`, prechod PREMATCH→LIVE s tým istým `matchId` | Overí sa dvoma po sebe idúcimi detailmi toho istého zápasu proti živej stránke a porovnaním `matchId` medzi zdrojmi. |
 
 ## Kompatibilita s inšpektorom kurzov
@@ -63,6 +64,13 @@ Demo prebehne (`Zápasov: 4`), ale `surebetov: 0`. Príčina je politika základ
 | 14 | Veľký objem a výpadky bez straty alebo vymyslených zmien | overené – burst 40 kôl × 243 zápasov za 0,4 s, výpadok exportu `src_unreachable`/`src_reachable`, reštart zberača bez falošných pohybov |
 
 Režim PREMATCH v inšpektore: natívna vetva je zámerne nepoužiteľná (kontinuita nepotvrdená), takže inšpektor ju zobrazí ako nepoužiteľný zdroj, nie ako prázdnu ponuku. Živé PREMATCH dáta (CDP zdroj) sa v tomto worktree v inšpektore neukázali, lebo E2E používa iba `recorded()`; overí sa behom proti nasadenému serveru (`tools/dashboard_fleet.py --check`).
+
+## Bulk pohľady (nové, synteticky overené)
+
+- **Čo je hotové:** `tipsport.mjs` pýta jeden `matchView` pre všetky športy naraz (`POST /rest/offer/v3/offer?limit=3000`, telo z archívneho zberača), len pri pláne brány alebo `collect_all`; poradie overenie → zoznamy → bulk → horúce → ostatné detaily, v tom istom 1 req/s a jednom-vláknovom tempe. `cdp_source` z odpovede skladá trhy s identitou pohľadu a buniek, `semantics=None` + `note`, `confirmed_at = captured_at`; novší detail je autoritatívny pre celý zápas, novšia odpoveď pohľadu bez riadku trh zruší a starší capture neprepíše novší. Testy: `tests_cdp.py` (7 nových testov), `test-tipsport.mjs` (orezanie, telo a tempo, brána/collect_all/starý panel, 429).
+- **Čo je syntetické:** všetky bulk dáta v testoch (`tests_cdp._bulk`, pohľad `SYNTH_ASIAN_TOTAL_25`; `test-tipsport.mjs` `bulkRaw`). Tvar je prevzatý z archívneho zberača (`tipsport.js:377-398` `trimBulk`, `:876-940` `refreshBulkView`), nie z reálnej odpovede.
+- **Čo chýba (presná požiadavka):** jedna živá odpoveď `POST https://www.tipsport.sk/rest/offer/v3/offer?limit=3000` s telom `{"filterByDate":false,"results":false,"limit":3000,"matchViewFilters":[{"matchView":"ASIAN_TOTAL_25","id":{"superSportId":16}}]}` (a potom pre každý ďalší pohľad z `DEFAULT_BULK_VIEWS`) v otvorenej karte tipsport.sk bez prihlásenia. Overiť: (1) `tabs[].matchView` sa zhoduje s požadovaným pohľadom (alebo chýba a treba ho brať z tela), (2) `offerCompetitionAnnuals[].oppHeaders` a `matches[].oppRows[].oppsTab[].{id,eventId,label,odd,bettingEnabled}` majú ten istý tvar ako v ponuke, (3) či `match.id`/`oppsTab[].id` sedia s tým istým zápasom v `v3/matches/{id}`, (4) správanie pri pohľade bez zápasov (prázdne `offerSuperSports` = dnes „nič sa neponúka“) a (5) veľkosť odpovede voči stropu `4e7`. Odpoveď treba očistiť a pridať do `surebet/tipsport_feed/fixtures/prematch/bulk/` (s popisom v `fixtures/README.md`), aby sa dala použiť v testoch namiesto syntetiky.
+- **Overené nebolo ani poradie/tempo na živej stránke:** node testy používajú atrapu stránky; reálne trvanie jedného bulk pohľadu a správanie 401/403/429 na `v3/offer` nie je odmerané (kód chyby spracúva `get()` rovnako ako pri zozname a detaile).
 
 ## Neoverené predpoklady
 

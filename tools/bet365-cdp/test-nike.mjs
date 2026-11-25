@@ -1,6 +1,15 @@
 // Testy zberača Niké bez siete a bez Chrome: atrapa stránky odpovedá na výrazy fetch.
 import assert from 'node:assert/strict';
-import {NikeCollector, trimNike, listPath, detailPath, days, fetchExpression, NIKE_ORIGIN} from './nike.mjs';
+import fs from 'node:fs';
+import zlib from 'node:zlib';
+import {NikeCollector, trimNike, listPath, detailPath, days, fetchExpression, menuSlugs, PAGE_LIMIT, MAX_PAGES, MENUS,
+  NIKE_ORIGIN} from './nike.mjs';
+
+// Katalóg menu z reálneho záznamu (HAR 18. 11. 2026, vetva feat/nike-ingestion): init-data/portal má tvar
+// {menu: {items: [{slug, sportId, items: [...]}, …]}}. Bez siete; slúži len na tvar, nie na kurzy.
+const FIX = JSON.parse(zlib.gunzipSync(fs.readFileSync(new URL('../../surebet/bookmakers/nike/fixtures/prematch.json.gz', import.meta.url))));
+const CAT = FIX.catalogue;
+const catOf = slots => ({menu: {items: slots.map(([slug, sportId]) => ({slug, sportId, items: [{slug: slug + '/liga', sportId}]}))}});
 
 function world(handler, extra = {}) {
   const w = {t: 1000, sent: [], calls: [], saved: null, plan: {at: 1000, wanted: {nike: []}, hot: {nike: []}}};
@@ -24,22 +33,98 @@ let t = trimNike(page(2, true, 7));
 assert.deepEqual(t.markets, [{marketId: 1, name: 'Zápas'}]); assert.equal(t.bets.length, 1); assert.ok(!('junk' in t.bets[0]) && !('junk' in t.sportEvents[0]) && !('extra' in t));
 assert.deepEqual(trimNike({a: 1}), {a: 1});
 assert.deepEqual(trimNike({markets: [{marketId: 1, name: '1. polčas'}, {marketId: 2, name: '2.polčas'}], bets: [{betId: 'a', marketId: 1}, {betId: 'b', marketId: 2}]}).bets.map(b => b.betId), ['a']);   // 11. 11. 2026: výsledok 1. polčasu
-assert.ok(listPath('2026-11-11', '%2Ffutbal', '').includes('date=2026-11-11&limit=50&live=false&menu=%2Ffutbal&minutes&order=&prematch=true'));
+assert.ok(listPath('2026-11-11', '%2Ffutbal', '').includes(
+  `date=2026-11-11&limit=${PAGE_LIMIT}&live=false&menu=%2Ffutbal&minutes&order=&prematch=true`));
+assert.equal(PAGE_LIMIT, 100);            // archív nike.js:5: limit 100 prejde, >~100 = HTTP 400 (polovica strán proti 50)
 assert.equal(detailPath('a b'), '/api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=a%20b');
 assert.ok(fetchExpression('/x').includes('nike\\.sk'));
 const d0 = new Date(2026, 10, 11, 10, 0, 0).getTime();
 assert.deepEqual(days(d0, 32), ['2026-11-11', '2026-11-12']); assert.equal(days(d0, 40).length, 3);
 
-// zoznamy: stránkovanie reťazca podľa maxBoxOrder, odoslanie v tvare rozšírenia, tempo najviac 5/s
-let w = world(path => /search\/portal/.test(path) ? (/menu=%2Ffutbal/.test(path) && /order=&/.test(path) ? page(50, true, 50)
-  : /order=50&/.test(path) ? page(10, false, 60) : page(0, false, 0)) : 404);
+// katalóg menu: koreňové športy z init-data (reálny záznam), hlbšie vetvy a uzly bez sportId sa preskočia
+const real = menuSlugs(CAT);
+assert.equal(real.length, 32, 'záznam z 18. 11. 2026: 32 koreňových menu (4 pôvodné + basketbal, hádzaná, šach…)' );
+assert.deepEqual(real.slice(0, 3), ['%2Ffutbal', '%2Fhokej', '%2Ftenis']);
+assert.ok(real.includes('%2Fbasketbal') && real.includes('%2Fstolny-tenis') && real.includes('%2Fcounter-strike'));
+assert.ok(real.every(s => /^%2F[a-z0-9-]+$/.test(s)), 'iba koreňové slugy – ligy nie sú menu');
+assert.deepEqual(menuSlugs(catOf([['/futbal', 1], ['/hadzana', 11]])), ['%2Ffutbal', '%2Fhadzana']);
+assert.deepEqual(menuSlugs({menu: {items: [{slug: '/promo'}, {slug: 'x', sportId: 1}, {slug: '/golf', sportId: 92}]}}), ['%2Fgolf']);
+assert.deepEqual(menuSlugs({menu: 'nie-objekt'}), []);
+
+// zoznamy: menu z katalógu stránky, značky pre bránu (pass/page/chains/end), tempo najviac 5/s
+let w = world(path => /init-data\/portal/.test(path) ? catOf([['/futbal', 1], ['/hokej', 3], ['/hadzana', 11], ['/efutbal', 183]])
+  : /search\/portal/.test(path) ? (/menu=%2Ffutbal/.test(path) && /order=&/.test(path) ? page(50, true, 50)
+    : /menu=%2Ffutbal/.test(path) ? page(10, false, 60) : page(0, false, 0)) : 404);
 let c = new NikeCollector(w.d);
 await c.lists();
 const nDays = days(1000 * 1000, 32).length;
-assert.equal(w.calls.length, nDays * 4 + nDays, 'každý deň × 4 športy + druhá strana futbalu');
-assert.ok(w.sent.every(x => x.url.startsWith(NIKE_ORIGIN + '/api-gw/nikeone/v1/boxes/search/portal') && x.body === null && x.captured_at > 0 && x.data.sportEvents));
+const lists = w.sent.filter(x => /search\/portal/.test(x.url));
+assert.deepEqual(c.menus, ['%2Ffutbal', '%2Fhokej', '%2Fhadzana', '%2Fefutbal'], 'menu objaví init-data, nie konštanta');
+assert.equal(w.calls.filter(x => /init-data/.test(x.path)).length, 1);
+assert.equal(lists.length, nDays * 4 + nDays, 'každý deň × 4 menu + druhá strana futbalu');
+assert.equal(new Set(lists.map(x => /[?&]pass=(\d+)/.exec(x.url)[1])).size, 1, 'jedno kolo = jeden pass');
+assert.ok(lists.every(x => /&chains=\d+/.test(x.url) && /&page=\d+/.test(x.url)), 'strana nesie pass/page/chains');
+assert.equal(lists.filter(x => /&end=done$/.test(x.url)).length, nDays * 4, 'štyri reťazce na deň skončili na hasMoreBets=false');
+assert.ok(lists.some(x => /menu=%2Ffutbal/.test(x.url) && /&page=1&/.test(x.url) && /&end=done$/.test(x.url)), 'druhá strana futbalu');
+assert.ok(w.calls.every(x => !/pass=|page=|chains=|end=/.test(x.path)), 'značky idú len do uploadu, nie do požiadavky');
+assert.ok(w.sent.every(x => x.url.startsWith(NIKE_ORIGIN + '/api-gw/nikeone/v1/') && x.body === null && x.captured_at > 0));
+assert.equal(c.stat.ends.done, nDays * 4);
 const ts = w.calls.map(x => x.t).sort((a, b) => a - b);
 assert.ok(ts.every((x, i) => !i || x - ts[i - 1] >= 0.2), 'začiatky požiadaviek najmenej 0,2 s od seba (5/s)');
+
+// záložný zoznam, keď katalóg nepríde, a rotácia okien: 13 menu sa otočí za 3 kolá
+w = world(path => /init-data\/portal/.test(path) ? 404 : /search\/portal/.test(path) ? page(0, false, 0) : 404);
+c = new NikeCollector(w.d);
+await c.lists();
+assert.deepEqual(c.menus, MENUS, 'bez katalógu platí záložný zoznam (nike_menus / archívny)');
+const menusOf = (from, to) => [...new Set(w.calls.slice(from, to).filter(x => /search/.test(x.path))
+  .map(x => /menu=([^&]*)/.exec(x.path)[1]))];
+const windowAt = start => [...new Set(Array.from({length: Math.min(5, MENUS.length)}, (_, i) => MENUS[(start + i) % MENUS.length]))];
+assert.deepEqual(menusOf(0, w.calls.length), windowAt(0), 'okno = ceil(rate) = 5 menu za kolo');
+for (let cyc = 1; cyc < 3; cyc++) {
+  const from = w.calls.length;
+  await c.lists();
+  assert.deepEqual(menusOf(from, w.calls.length), windowAt(cyc * 5), `kolo ${cyc + 1}: ďalšie okno katalógu`);
+}
+assert.equal(w.calls.filter(x => /init-data/.test(x.path)).length, 1, 'katalóg sa obnovuje raz za 10 min, nie každé kolo');
+
+// nike_menus z config.json prepíše záložný zoznam (bez katalógu stránky)
+w = world(path => /init-data\/portal/.test(path) ? 404 : /search\/portal/.test(path) ? page(0, false, 0) : 404,
+  {cfg: {nike_menus: ['/sipky', '/golf']}});
+c = new NikeCollector(w.d);
+await c.lists();
+assert.deepEqual(c.menus, ['%2Fsipky', '%2Fgolf']);
+assert.deepEqual(menusOf(0, w.calls.length), ['%2Fsipky', '%2Fgolf']);
+
+// koniec reťazca: opakovaný kurzor / chýbajúci kurzor / strop strán / chyba = reťazec bez `end` (brána nemaže)
+const cat1 = catOf([['/futbal', 1]]);
+w = world(path => /init-data\/portal/.test(path) ? cat1 : /search\/portal/.test(path) ? page(1, true, 50) : 404);
+c = new NikeCollector(w.d); await c.lists();
+assert.equal(c.stat.ends.repeat, nDays, 'ten istý kurzor = koniec (nezacykliť sa)');
+assert.equal(w.calls.filter(x => /search/.test(x.path)).length, 2 * nDays);
+const rup = w.sent.filter(x => /search/.test(x.url));
+assert.equal(rup.filter(x => /&page=0&chains=\d+$/.test(x.url)).length, nDays, 'prvá strana bez `end` – čaká sa ďalšia');
+assert.equal(rup.filter(x => /&page=1&chains=\d+&end=repeat$/.test(x.url)).length, nDays);
+
+w = world(path => /init-data\/portal/.test(path) ? cat1 : /search\/portal/.test(path) ? page(1, true, null) : 404);
+c = new NikeCollector(w.d); await c.lists();
+assert.equal(c.stat.ends['no-cursor'], nDays, 'hasMoreBets bez kurzora = koniec');
+
+w = world(path => /init-data\/portal/.test(path) ? cat1 : /search\/portal/.test(path)
+  ? page(1, true, Number((/order=(\d+)/.exec(path) || [0, 0])[1]) + 1) : 404);     // kurzor stále rastie
+c = new NikeCollector(w.d); await c.lists();
+assert.equal(w.calls.filter(x => /search/.test(x.path)).length, nDays * MAX_PAGES, 'strop strán na reťazec');
+assert.equal(c.stat.ends.cap, nDays);
+const cup = w.sent.filter(x => /search/.test(x.url));
+assert.equal(cup.filter(x => /&end=cap$/.test(x.url)).length, nDays, 'posledná strana nesie `end=cap`');
+assert.equal(cup.length, nDays * MAX_PAGES, 'každá strana ide do brány, posledná s dôvodom konca');
+
+w = world(path => /init-data\/portal/.test(path) ? catOf([['/futbal', 1], ['/hokej', 3]])
+  : /menu=%2Fhokej/.test(path) ? 500 : /search\/portal/.test(path) ? page(0, false, 0) : 404);
+c = new NikeCollector(w.d); await c.lists();
+assert.equal(c.stat.cut, nDays, 'chyba = reťazec bez `end` – brána z prechodu nemaže');
+assert.equal(c.stat.ends.done, nDays);
+assert.equal(w.sent.filter(x => /hokej/.test(x.url)).length, 0);
 
 // detaily: hľadané zo servera, čerstvý sa neopakuje, horúci po 6 s
 w = world(path => /extended/.test(path) ? page(1, false, 0) : page(0, false, 0));

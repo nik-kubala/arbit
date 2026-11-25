@@ -2,6 +2,7 @@
 HAR z 17. 11. 2026 (fixtures/README.md). Bez siete a hodín."""
 from __future__ import annotations
 
+import base64
 import copy
 import functools
 import gzip
@@ -61,6 +62,89 @@ def _item(url_path: str, body: dict, rv: str, host: str = "sport.synottip.sk", a
     return {"url": "https://sport.synottip.sk" + url_path, "host": host, "body": body,
             "data": {"ReturnValue": rv}, "captured_at": at if at is not None else _load(PREMATCH)["t"],
             "via": None}
+
+
+# --------------------------------------------- syntetické stránky zoznamu (SYNTETICKÉ, nie záznam)
+# Záznam má len detail zápasu, nie stránkovaný zoznam. Telo zápasu sa preto berie bajt po baji
+# z reálnej odpovede a obal (šport/krajina/súťaž, počty) je vymyslený – trhy a kurzy sú skutočné,
+# poradie, príslušnosť k športu ani počty dôkazom nie sú.
+LIST = "/WebServices/Api/SportsBettingService.svc/GetWebStandardEvents"
+
+
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        b, value = value & 0x7F, value >> 7
+        out.append(b | (0x80 if value else 0))
+        if not value:
+            return bytes(out)
+
+
+def _read_varint(buf: bytes, p: int) -> tuple[int, int]:
+    out = shift = 0
+    while True:
+        b = buf[p]
+        p += 1
+        out |= (b & 0x7F) << shift
+        shift += 7
+        if not b & 0x80:
+            return out, p
+
+
+def _pb(field: int, payload: bytes | int) -> bytes:
+    if isinstance(payload, int):
+        return _varint(field << 3) + _varint(payload)
+    return _varint(field << 3 | 2) + _varint(len(payload)) + payload
+
+
+def _fields(buf: bytes) -> list[tuple[int, bytes | int]]:
+    out: list[tuple[int, bytes | int]] = []
+    p = 0
+    while p < len(buf):
+        key, p = _read_varint(buf, p)
+        field, wire = key >> 3, key & 7
+        if wire == 2:
+            n, p = _read_varint(buf, p)
+            out.append((field, buf[p:p + n]))
+            p += n
+        elif wire == 0:
+            value, p = _read_varint(buf, p)
+            out.append((field, value))
+        else:
+            raise AssertionError(f"test helper: neočakávaný wire {wire}")
+    return out
+
+
+def _sub(buf: bytes, *path: int) -> bytes:
+    for field in path:
+        buf = next(v for f, v in _fields(buf) if f == field and isinstance(v, bytes))
+    return buf
+
+
+@functools.lru_cache(maxsize=None)
+def _event_bytes() -> bytes:
+    """Zápas z nahratého detailu: Ext(1) -> EventResp(1) -> EventTree(1) -> šport(1) -> krajina(4) -> súťaž(2) -> Base(1) -> Event(5)."""
+    return _sub(base64.b64decode(_load(PREMATCH)["response"]["ReturnValue"]), 1, 1, 1, 4, 2, 1, 5)
+
+
+def _event(fid: int) -> bytes:
+    """Ten istý nahratý zápas s iným natívnym Id (ostatné polia ostávajú bajt po baji)."""
+    return b"".join(_pb(1, fid) if f == 1 else _pb(f, v) for f, v in _fields(_event_bytes()))
+
+
+def list_page(fids: list[int], declared: int) -> str:
+    """SYNTETICKÁ stránka zoznamu (schéma Events): obal šport 28 / krajina / súťaž + zápasy z reálneho záznamu."""
+    league = _pb(1, _pb(1, b"10") + _pb(2, b"Liga") + b"".join(_pb(5, _event(fid)) for fid in fids))
+    country = _pb(1, _pb(1, b"21") + _pb(2, b"Krajina")) + _pb(2, league)
+    sport = _pb(1, _pb(1, b"28") + _pb(2, b"Futbal")) + _pb(4, country)
+    return base64.b64encode(_pb(1, _pb(1, sport)) + _pb(3, declared)).decode()
+
+
+def page_item(rv: str, *, skip: int, top: int, page: int = 0, pass_: int = 1, cat: str = "28",
+              at: float | None = None, as_json: bool = True) -> dict:
+    """Položka, ako ju na bránu posiela tipos.mjs (body = JSON reťazec; `as_json=False` = slovník)."""
+    body = {"CategoryID": cat, "Skip": skip, "Top": top, "page": page, "pass": pass_}
+    return _item(LIST, json.dumps(body) if as_json else body, rv, at=at)
 
 
 # ------------------------------------------------------------------------------------------ mapovanie
@@ -227,6 +311,101 @@ def test_cdp_source_list_snapshot_schema():
     src = CaptureSource(clock=lambda: 1_000_000.0)
     assert src.accept(_item("/WebServices/Api/SportsBettingService.svc/GetWebStandardEvents",
                             {"CategoryID": "28"}, "AAAA", at=999_999.0)) in ("parse_error", "unknown_url", None)
+
+
+def test_cdp_source_paged_pass_completes_and_removes_missing():
+    """Stránkovaná dávka (SYNTETICKÉ stránky z reálneho tela zápasu): stránky sa skladajú do jednej dávky
+    podľa (CategoryID, pass), kratšia stránka ju ukončí a až vtedy sa odstránia zápasy, ktoré v nej neboli."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102], 3), skip=0, top=2, page=0, pass_=7, at=t)) is None
+    assert src.status()["passes"]["28"] == {"pass": "7", "pages": 1, "complete": None}
+    assert src.accept(page_item(list_page([103], 3), skip=2, top=2, page=1, pass_=7, at=t + 1)) is None
+    assert src.status()["passes"]["28"] == {"pass": "7", "pages": 2, "complete": True}
+    batch, = src.collect()
+    assert sorted(f.id for f in batch.fixtures) == ["101", "102", "103"]
+    assert batch.coverage.complete is True and batch.coverage.declared == {"fixtures": 3}
+    assert batch.coverage.pending == {} and not any("neodstraňuje" in g for g in batch.coverage.gaps)
+    # nová dávka bez 102 a 103: tie sa odstránia (builder z nich spraví `removed`), 101 ostane
+    assert src.accept(page_item(list_page([101], 1), skip=0, top=2, page=0, pass_=8, at=t + 10)) is None
+    delta, = src.collect()
+    assert delta.kind == "delta" and sorted(delta.removed) == ["102", "103"] and not delta.fixtures
+    assert src.status()["fixtures"] == 1 and "101" in src._fixtures
+    # ukončenie podľa deklarovaného počtu (Skip dosiahol UnpaginatedEventCount) – nie je to krátka stránka
+    assert src.accept(page_item(list_page([101, 102], 2), skip=0, top=2, page=0, pass_=9, at=t + 20)) is None
+    batch, = src.collect()
+    assert batch.coverage.complete is True and sorted(batch.removed) == [] and src.status()["fixtures"] == 2
+
+
+def test_cdp_source_paged_pass_incomplete_keeps_events():
+    """Neukončená dávka (plná stránka, žiadna kratšia) nič neodstraňuje, hlási complete=False a pending."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102], 5), skip=0, top=2, page=0, pass_=1, at=t)) is None
+    assert src.accept(page_item(list_page([103, 104], 5), skip=2, top=2, page=1, pass_=1, at=t + 1)) is None
+    cov = src.collect()[0].coverage
+    assert cov.complete is False and cov.declared == {"fixtures": 5} and cov.pending == {"fixtures": 1}
+    assert any("neukončená po 2 stránkach" in g for g in cov.gaps), cov.gaps
+    # nedokončená dávka sa pri ďalšej dávke zruší bez odstraňovania; úplná nová dávka odstráni, čo v nej nie je
+    assert src.accept(page_item(list_page([101], 1), skip=0, top=2, page=0, pass_=2, at=t + 10)) is None
+    delta, = src.collect()
+    assert sorted(delta.removed) == ["102", "103", "104"] and "101" in src._fixtures
+    assert any("1 predošlých dávok sa neukončilo" in g for g in delta.coverage.gaps), delta.coverage.gaps
+
+
+def test_cdp_source_paged_missing_middle_page_never_removes():
+    """Chýbajúca stredná stránka (Skip nenasleduje) = diera v dávke: bez odstraňovania, complete=False."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102], 4), skip=0, top=2, page=0, pass_=3, at=t)) is None
+    assert src.accept(page_item(list_page([105], 4), skip=6, top=2, page=2, pass_=3, at=t + 1)) is None
+    cov = src.collect()[0].coverage
+    assert cov.complete is False and src.status()["fixtures"] == 3
+    assert any("chýba stránka (ďalšia sa čakala na Skip 2)" in g for g in cov.gaps), cov.gaps
+    # dávka sa „ukončí" kratšou stránkou, diera ju aj tak uzatvára bez odstraňovania
+    assert src.accept(page_item(list_page([], 4), skip=7, top=2, page=3, pass_=3, at=t + 2)) is None
+    assert sorted(src._fixtures) == ["101", "102", "105"] and src.collect()[0].coverage.complete is False
+
+
+def test_cdp_source_paged_dedupe_newest_wins():
+    """Ten istý zápas v dvoch stránkach: jedna fixture, duplikát sa počíta a platí novší capture."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102], 3), skip=0, top=2, page=0, pass_=5, at=t)) is None
+    assert src.accept(page_item(list_page([102], 3), skip=2, top=2, page=1, pass_=5, at=t + 5)) is None
+    assert src.status()["dupes"] == {"28": 1} and src.status()["fixtures"] == 2
+    assert src._fixtures["102"].confirmed_at == t + 5       # novší capture platí
+    # znovu doručená staršia stránka nesmie prepísať novšie potvrdenie
+    assert src.accept(page_item(list_page([102], 3), skip=2, top=2, page=1, pass_=5, at=t + 1)) is None
+    assert src._fixtures["102"].confirmed_at == t + 5
+    cov = src.collect()[0].coverage
+    assert any("zápas videný vo viacerých stránkach" in g for g in cov.gaps), cov.gaps
+
+
+def test_cdp_source_paged_declared_shortfall_blocks_removal_and_legacy_single_page():
+    """Stávkovka deklaruje viac zápasov, než stránky dali (server zoznam oreže) -> dávka sa neuzatvára.
+    Starší zberač bez Skip/Top/pass (`body` = len CategoryID) tiež nikdy neodstraňuje."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102], 5), skip=0, top=2, page=0, pass_=1, at=t)) is None
+    assert src.accept(page_item(list_page([103], 5), skip=2, top=2, page=1, pass_=1, at=t + 1)) is None
+    cov = src.collect()[0].coverage
+    assert cov.complete is False and cov.declared == {"fixtures": 5} and cov.pending == {"fixtures": 2}
+    assert any("deklaruje 5 zápasov, stránky dali 3" in g for g in cov.gaps), cov.gaps
+    # starší zberač: jedna odpoveď bez stránkovania, úplnosť nepotvrdená, nič sa neodstraňuje
+    legacy = CaptureSource(clock=lambda: t)
+    assert legacy.accept(_item(LIST, {"CategoryID": "28"}, list_page([101, 102, 103], 3), at=t)) is None
+    assert legacy.accept(_item(LIST, {"CategoryID": "28"}, list_page([101], 3), at=t + 1)) is None
+    cov = legacy.collect()[0].coverage
+    assert cov.complete is False and sorted(legacy._fixtures) == ["101", "102", "103"]
+    assert any("zoznam bez stránkovania" in g for g in cov.gaps), cov.gaps
+    # iné športy sa do odstraňovania nemiešajú: dávka športu 31 nechá zápasy športu 28
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101], 1), skip=0, top=2, page=0, pass_=1, cat="28", at=t)) is None
+    assert src.accept(page_item(list_page([201], 1), skip=0, top=2, page=0, pass_=1, cat="31", at=t)) is None
+    assert sorted(src._fixtures) == ["101", "201"] and sorted(src._declared_cat) == ["28", "31"]
+    assert src.collect()[0].coverage.declared == {"fixtures": 2}
+
 
 
 def test_valid_arbitrage_and_false_lookalikes():

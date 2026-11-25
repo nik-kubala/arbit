@@ -16,19 +16,33 @@ podľa herného plánu SYNOTtip 2026 č. 000347/2026).
 ## Objavovanie zápasov a trhov
 
 `GetWebStandardEvents` s `GameIds` (športy 28 futbal, 31 hokej, 2 tenis, 41 volejbal; `tipos.mjs`
-`SPORTS`/`GAME_IDS`) vracia všetky zápasy športu s vybranými trhmi naraz (plná ponuka bez detailov).
+`SPORTS`/`GAME_IDS`) vracia zápasy športu s vybranými trhmi naraz (plná ponuka bez detailov).
+SynotTip stránkuje: `Top = synottip_page_size` (predvolene 500), ďalšia stránka sa pýta cez
+`Skip += počet zápasov stránky`, najviac `synottip_max_pages` (predvolene 6) strán; koniec je
+kratšia/prázdna stránka alebo `Skip >= UnpaginatedEventCount` (archív `synottip.js:278-302`,
+`synottip.js:312`). Tipos ostáva na jednej požiadavke `Top 1000` – jeho požiadavky sa nemenia.
 Detaily (`GetWebStandardEventExt`) sa žiadajú len pre zápasy z plánu (`wanted`/`hot` – zápasy blízko
 surebetu každých 6 s, prvých 60 každých 20 s, ostatné 60 s; `tipos.mjs` `ids(kind)` číta
-`plan[kind]['synottip']`, ktoré tvorí `cdp_source.plan()`). Koniec stránky: `UnpaginatedEventCount`
-poľa 3 odpovede. Nové/zrušené zápasy = rozdiel medzi zoznamami. Trvalosť je ohraničená: zápas začatý
-viac než 6 h pred najnovším capture sa zo stavu odreže (`removed`) a začaté zápasy sa neplánujú na
-detail (`cdp_source._prune`/`plan`; horizont = čas posledného capture, nie hodiny steny).
+`plan[kind]['synottip']`, ktoré tvorí `cdp_source.plan()`).
+
+Brána skladá stránky jednej dávky podľa `(CategoryID, pass)` z tela uploadu
+`{CategoryID, Skip, Top, page, pass}`: `Skip` musí nadväzovať, duplikát zápasu medzi stránkami sa
+počíta a platí novší capture. Odstrániť zápasy, ktoré v dávke neboli, smie iba **ukončená** dávka
+(kratšia/prázdna stránka alebo `Skip` po `UnpaginatedEventCount`) bez diery a bez rozdielu proti
+deklarovanému počtu. Neukončená dávka (plný počet strán, chýbajúca stránka, prerušenie, starší
+zberač bez `Skip`) nič neodstraňuje a hlási `Coverage.complete=False` + medzeru v `gaps`
+(`cdp_source._events`/`_drop_missing`/`_gaps`). Nové/zrušené zápasy = rozdiel medzi zoznamami.
+Trvalosť je ohraničená: zápas začatý viac než 6 h pred najnovším capture sa zo stavu odreže
+(`removed`) a začaté zápasy sa neplánujú na detail (`cdp_source._prune`/`plan`; horizont = čas
+posledného capture, nie hodiny steny).
 
 ## Transport a protokoly
 
 Dva diely: (1) zber v prehliadači – stránka SynotTipu vykonáva POST požiadavky vlastným fetchom,
 relácia z jej vlastnej prevádzky (anonymný token, `LanguageID=17`), odpovede sa posielajú na
-bránu ako `{url, body, data: {ReturnValue}, captured_at}`; (2) prevod v `cdp_source.py` –
+bránu ako `{url, body, data: {ReturnValue}, captured_at}`; `body` zoznamu nesie
+`{CategoryID, Skip, Top, page, pass}` (JSON reťazec, brána ho parsuje), `body` detailu len
+`{EventID}`; (2) prevod v `cdp_source.py` –
 protobuf base64 `ReturnValue` rozbaľuje zdieľaný dekóder `surebet.bookmakers.tipos.api.decode`/
 `walk` (schéma prepísaná z `app.min.js` webu). Previdávkovanie, brána ani Scanner žiadne
 prihlasovanie nevykonávajú. Pri HTTP 403/429 zber na 30 min stojí (`tipos.mjs`) a brána
@@ -75,6 +89,9 @@ Scanner číta vzdialené dávky z brány: `BOOKMAKERS=synottip`, `INGEST_REMOTE
 (alebo predvolená `CDP_GATEWAY_URL=http://127.0.0.1:8780`), voľiteľný `INGEST_REMOTE_TOKEN`.
 Príkaz štartu zberača na serveri: `node tools/bet365-cdp/main.mjs` (SUREBET_NAME=prematch,
 sites vrátane synottip) + `python -m surebet.cdp_gateway serve --host 127.0.0.1 --port 8780 --sites synottip`.
+Nastavenia zberača (`config.json`): `synottip_page_size` (predvolene 500, 1–1000),
+`synottip_max_pages` (predvolene 6, 1–30), `synottip_rps`, `synottip_list_sec`, `synottip_hours`,
+`synottip_sports`, `synottip_full`, `synottip_details`.
 Testy: `W/venv/bin/python -m surebet.bookmakers.synottip.tests`; brána /odds/v1:
 `http://127.0.0.1:8780/odds/v1`.
 
@@ -82,12 +99,16 @@ Testy: `W/venv/bin/python -m surebet.bookmakers.synottip.tests`; brána /odds/v1
 
 `python -m surebet.ingestion status` (zdroj `prematch`, stav brány z `/api/status`), `python -m
 surebet.ingestion explain synottip <id>`. `cdp_source.status()`: accepted, rejected kódy,
-fixtures, markets, selections, športy, last_error. Pri `denied`/`silent` treba skontrolovať
-automat a stránku SynotTipu (ochrana pred botmi, relácia).
+fixtures, markets, selections, športy, `passes` (posledná dávka športu: `pass`, `pages`,
+`complete`), `dupes` (zápas vo viacerých stránkach), last_error. Pri `denied`/`silent` treba
+skontrolovať automat a stránku SynotTipu (ochrana pred botmi, relácia).
 
 ## Známe obmedzenia
 
 Všetko je overené len na 1 historickom zázname (futbal detail); CDP cesta naživo neoverená.
-Plčné zoznamy s GameIds sa nesťahujú pre všetky športy GT (tipos.mjs SPORTS = 4 športy);
-detaily len pre plánované zápasy. UnpaginatedEventCount je horná hranica zoznamu, nie dôkaz
-úplnosti pre konkrétny šport. LIVE vôbec; pôvodný LIVE hub zostáva na vetve.
+Plné zoznamy s GameIds sa nesťahujú pre všetky športy GT (tipos.mjs SPORTS = 4 športy);
+detaily len pre plánované zápasy. Stránkovanie zoznamu je hotové podľa archívu (Top 500 / 6 strán),
+ale **skutočná veľkosť stránky a počet zápasov športu naživo nie sú zmerané** – prvý beh má
+overiť, či stránky sedia s `UnpaginatedEventCount` (bez toho zdroj hlási `complete=False` a nič
+neodstraňuje). `UnpaginatedEventCount` je horná hranica zoznamu, nie dôkaz úplnosti pre konkrétny
+šport. LIVE sa nezbiera; pôvodný LIVE hub zostáva na vetve.

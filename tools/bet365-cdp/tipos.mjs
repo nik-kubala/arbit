@@ -8,6 +8,8 @@
 // Keď API prestane kľúč prijímať, stránka sa načíta znova;
 // po troch takých pokusoch za sebou zber 30 min stojí.
 //   zoznam športu: GetWebStandardEvents {CategoryID, From, To, Top: 1000} -> všetky zápasy športu s hlavným trhom v jednej odpovedi
+//     Synottip: stránkuje sa (Top = synottip_page_size, predvolene 500, Skip += počet zápasov stránky, najviac
+//     synottip_max_pages = 6 strán) – archív synottip.js:278-302; Tipos ostáva na jednej požiadavke Top 1000.
 //   detail zápasu: GetWebStandardEventExt {EventID}                        -> všetky trhy zápasu (len spárované zápasy)
 // Odpoveď je JSON s poľom ReturnValue (base64, protobuf) – posiela sa na server tak, ako prišla; rozbalí ju server
 // (surebet/providers/tipos.py), takže zmena čítania trhov nevyžaduje novú verziu tohto programu.
@@ -23,7 +25,7 @@ export const wcfDate = ms => `/Date(${Math.round(ms)}+0100)/`;        // čas je
 // 27 / 28 góly tímu 1 / 2, 36 Obaja dajú gól, 64 1. polčas, 69 1. polčas - Počet gólov; hokej 100 / 101 / 102 = víťaz / handicap / góly
 // vrátane predĺženia; tenis a volejbal 2 Víťaz zápasu, 6 X. set - Víťaz, 9 Sety - Handicap, 197 Celkový počet bodov.
 export const GAME_IDS = {28: [19, 20, 21, 24, 25, 27, 28, 36, 64, 69], 31: [19, 20, 24, 25, 100, 101, 102], 2: [2, 6], 41: [2, 6, 9, 197]};
-export const listBody = (id, nowMs, hours, full = true) => ({CategoryID: String(id), From: wcfDate(nowMs), To: wcfDate(nowMs + hours * 3600e3), Top: 1000, Skip: 0, IncludeLiveCategories: false,
+export const listBody = (id, nowMs, hours, full = true, skip = 0, top = 1000) => ({CategoryID: String(id), From: wcfDate(nowMs), To: wcfDate(nowMs + hours * 3600e3), Top: top, Skip: skip, IncludeLiveCategories: false,
   ...(full && GAME_IDS[id] ? {GameIds: GAME_IDS[id]} : {})});
 // Stránky s týmto systémom ponuky: Tipos a Synottip (rovnaké API aj čísla športov a trhov).
 export const SITES = {
@@ -31,7 +33,9 @@ export const SITES = {
   synottip: {site: 'synottip', label: 'Synottip', origin: 'https://sport.synottip.sk', host: 'sport.synottip.sk'}};
 export const detailBody = id => ({EventID: Number(id), UseLongPolling: false, TimeStamp: 0});
 // Naše požiadavky sa od požiadaviek stránky líšia (stránka pýta 50 zápasov a detail s dlhým čakaním) – kľúč sa číta len z jej vlastných.
-export const isOurs = b => !!b && (b.Top === 1000 || (b.UseLongPolling === false && 'EventID' in b));
+// Stránkovaný zoznam Synottipu nemá Top 1000; naše ho pozná podľa GameIds (plné zoznamy) alebo Skip > 0 (ďalšie stránky).
+export const isOurs = b => !!b && (b.Top === 1000 || Array.isArray(b.GameIds) || (typeof b.Skip === 'number' && b.Skip > 0)
+  || (b.UseLongPolling === false && 'EventID' in b));
 export const tokenOf = postData => {
   try {
     const b = JSON.parse(postData);
@@ -67,6 +71,42 @@ export function eventCount(b64) {
   } catch (_) { return -1; }
 }
 
+// Počet zápasov v jednej stránke zoznamu (pole 5 „Events“ v Base každej úrovne stromu) – podľa neho sa posúva Skip.
+// Miesta, kde zápasy visia, sú tie isté, ktoré prechádza serverový `walk()`; -1 = nedá sa prečítať.
+export function pageEvents(b64) {
+  const msg = b => {                       // pole správy -> [[číslo, Buffer | číslo]]
+    const out = []; let p = 0;
+    const vi = () => { let r = 0, s = 1, x; do { if (p >= b.length) throw new Error('pb'); x = b[p++]; r += (x & 127) * s; s *= 128; } while (x & 128); return r; };
+    while (p < b.length) {
+      const tag = vi(), f = tag >> 3, w = tag & 7;
+      if (w === 0) out.push([f, vi()]);
+      else if (w === 2) { const n = vi(); if (p + n > b.length) throw new Error('pb'); out.push([f, b.subarray(p, p + n)]); p += n; }
+      else if (w === 5) { out.push([f, 0]); p += 4; }
+      else if (w === 1) { out.push([f, 0]); p += 8; }
+      else throw new Error('pb');
+    }
+    return out;
+  };
+  const kids = (m, f) => m.filter(x => x[0] === f).map(x => x[1]);
+  const events = node => {                 // zápasy jednej úrovne: Base (pole 1) -> Events (pole 5)*
+    const base = kids(node, 1)[0];
+    return Buffer.isBuffer(base) ? kids(msg(base), 5).length : 0;
+  };
+  try {
+    const tree = kids(msg(Buffer.from(b64, 'base64')), 1)[0];
+    if (!Buffer.isBuffer(tree)) return -1;
+    let n = 0;
+    for (const sport of kids(msg(tree), 1)) {                    // L2 šport
+      n += events(msg(sport));
+      for (const country of kids(msg(sport), 4)) {               // L3 krajina
+        n += events(msg(country));
+        for (const league of kids(msg(country), 2)) n += events(msg(league));   // L4 súťaž
+      }
+    }
+    return n;
+  } catch (_) { return -1; }
+}
+
 export class TiposCollector {
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, token() -> {tok, lang} | null, say(...), cfg, load(), save(obj)}
   constructor(d) {
@@ -81,6 +121,11 @@ export class TiposCollector {
     this.full = c[k + '_full'] !== false;
     // Detaily zápasov: pri plných zoznamoch ich netreba (všetko je v zozname); true ich zapne navyše.
     this.details = c[k + '_details'] === true || !this.full;
+    // Stránkovanie zoznamu: Synottip vracia najviac `Top` zápasov a ďalšie sa pýtajú cez Skip (archív synottip.js:278-302,
+    // tam predvolene Top 500 / 6 strán). Tipos ostáva na jednej požiadavke Top 1000 ako doteraz.
+    this.paged = k === 'synottip';
+    this.pageSize = this.paged ? Math.min(1000, Math.max(1, Number(c.synottip_page_size) || 500)) : 1000;
+    this.maxPages = this.paged ? Math.min(30, Math.max(1, Number(c.synottip_max_pages) || 6)) : 1;
     const st = (d.load && d.load()) || {};
     this.cap = Math.min(this.rpsMax, Math.max(0.2, Number(st.cap) || this.rpsMax));
     this.blockedUntil = Number(st.blockedUntil) || 0;
@@ -136,14 +181,26 @@ export class TiposCollector {
   }
   async list(id) {
     this.listAt.set(id, this.d.now());
-    const rv = await this.get('GetWebStandardEvents', listBody(id, this.d.now() * 1000, this.hours, this.full));
-    if (!rv) return null;
-    const n = eventCount(rv);
-    if (n >= 0) this.counts[id] = n;
-    this.stat.lists++;
-    // body = čo sme sa pýtali (šport) – server podľa neho rozlišuje súbory jednotlivých športov; kľúč relácie sa neposiela
-    await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', body: JSON.stringify({CategoryID: String(id)}), data: {ReturnValue: rv}, captured_at: this.d.now()});
-    return rv;
+    // Jedna dávka (pass) = všetky stránky športu po sebe; stránkuje sa len Synottip (Tipos má jednu požiadavku Top 1000).
+    // Koniec: stránka kratšia ako Top (aj prázdna) alebo Skip >= UnpaginatedEventCount; najviac `maxPages`.
+    // Prerušená dávka sa neposiela ako úplná – brána podľa chýbajúcej poslednej stránky nič neodstraňuje.
+    const pass = Math.round(this.d.now() * 1000);
+    let skip = 0;
+    for (let page = 0; page < this.maxPages; page++) {
+      const rv = await this.get('GetWebStandardEvents', listBody(id, this.d.now() * 1000, this.hours, this.full, skip, this.pageSize));
+      if (!rv) { if (page) this.stat.err = 'zoznam prerušený na stránke ' + (page + 1) + '/' + this.maxPages; return null; }
+      if (!page) this.stat.lists++;
+      const n = this.paged ? pageEvents(rv) : -1, total = eventCount(rv);
+      if (total >= 0) this.counts[id] = total;
+      // body = čo sme sa pýtali (šport + stránka dávky) – server podľa neho rozlišuje súbory jednotlivých športov
+      // a brána podľa Skip/Top/pass skladá dávku; kľúč relácie sa neposiela
+      await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.d.now(), data: {ReturnValue: rv},
+        body: JSON.stringify(this.paged ? {CategoryID: String(id), Skip: skip, Top: this.pageSize, page, pass} : {CategoryID: String(id)})});
+      if (!this.paged || n < 0 || n < this.pageSize || (total > 0 && skip + n >= total)) return rv;
+      skip += n;
+    }
+    this.stat.err = 'zoznam nedokončený (' + this.maxPages + ' strán)';
+    return null;
   }
   async detail(id) {
     id = String(id);

@@ -13,6 +13,13 @@ Odovzdávky zberača (GraphQL `POST https://stake.com/_api/v1/graphql`, odpoveď
 len vtedy, keď je stránka preukázateľne úplná: `rows < 50`, `rows` sa rovná počtu odoslaných riadkov
 a všetky riadky prešli validáciou. Bez `rows` (starý zberač) sa nenahrádza nič.
 
+Stránkovaný prechod (brána): zberač posiela `fixtureList(limit: 50, offset: N)` po stránkach a každá
+odovzdávka nesie `{page: <index od 0>, more: <stránka bola plná>, pass: <id prechodu>}`. Stavy turnaja sa
+nahrádzajú až keď prišli **všetky** stránky jedného prechodu (0..page, posledná krátka a každá s `rows`
+rovným počtu riadkov): vtedy sa stránky spoja do jednej snímky. Chýbajúca stránka alebo prechod ukončený
+stropom strán = neúplný prechod: nič sa nenahrádza (žiadne odstránenia) a rozdiel je priznaná diera
+v `_gaps`. Ľahký zoznam sa stránkuje rovnako, ale nikdy nič neodstraňuje.
+
 Ľahký zoznam robí katalóg (zápas bez cien, `complete=False`), plné kurzy ho zaplatia. Odpoveď s `groups`
 a `KEEP` je vždy **podmnožina** ponuky, preto ani plný zápas nie je `complete` – diera sa priznáva v `_gaps`.
 
@@ -50,6 +57,8 @@ _NEAR = 3 * 3600.0           # legacy `targets()` prefilter ±3 h
 # Q_LIGHT/Q_FULL zberača: `fixtureList(type: active, limit: 50)`. Plná snímka s týmto počtom môže byť
 # odrezaná a riadok, ktorý server zahodil, nie je dôkaz stiahnutia – vtedy sa stav turnaja nenahrádza.
 _FULL_LIMIT = 50
+_PAGES_MAX = 32              # strop indexu stránky jedného prechodu (zberač posiela najviac 20)
+_PASS_KEEP = 600.0           # neúplný prechod sa po 10 min zahodí (nikdy sa nespojí, nič nemazal)
 
 
 def _norm(text: Any) -> frozenset[str]:
@@ -77,6 +86,7 @@ class CaptureSource:
         self._full: dict[str, tuple[float, Fixture]] = {}    # slug -> (captured_at, ocenený zápas)
         self._light_at: dict[tuple[str, str], float] = {}    # (šport, turnaj) -> najnovšie capture
         self._full_at: dict[tuple[str, str], float] = {}
+        self._pages: dict[tuple[str, str, bool, float], list[Any]] = {}   # prechod -> [prvé capture, {stránka: …}]
         self._rejected: Counter[str] = Counter()
         self._accepted = 0
         self._last_accept: float | None = None
@@ -121,8 +131,19 @@ class CaptureSource:
             total = data.get("rows")
             if isinstance(total, bool) or not isinstance(total, int) or total < 0:
                 total = None
+            # Stránkovaný prechod: `page`/`more`/`pass` chýbajú pri starom zberači aj pri paneli (jedna stránka).
+            page, more, token = data.get("page"), data.get("more"), data.get("pass")
+            if page is None and more is None and token is None:
+                with self._lock:
+                    self._ingest(sport, path, rows, at, light, total)
+                return self._ok(at)
+            if (isinstance(page, bool) or not isinstance(page, int) or not 0 <= page < _PAGES_MAX
+                    or not isinstance(more, bool)
+                    or isinstance(token, bool) or not isinstance(token, (int, float))
+                    or not math.isfinite(token) or token <= 0):
+                return self._reject("parse_error")
             with self._lock:
-                self._ingest(sport, path, rows, at, light, total)
+                self._page(sport, path, rows, at, light, total, page, more, float(token))
             return self._ok(at)
         except Exception as exc:                        # noqa: BLE001 – zlá dávka nespadne
             return self._reject("parse_error", f"{type(exc).__name__}: {exc}"[:120])
@@ -144,10 +165,20 @@ class CaptureSource:
                 total: int | None = None) -> None:
         key = (sport, path)
         seen = self._light_at if light else self._full_at
-        target = self._light if light else self._full
         if seen.get(key, 0.0) > at:
             return                                      # staršie capture neprepíše novšie kurzy
         seen[key] = max(seen.get(key, 0.0), at)
+        kept = self._add_rows(sport, path, rows, at, light)
+        # Snímka je úplná len ak: stránka nebola na strope (total < _FULL_LIMIT), zberač poslal presne toľko
+        # riadkov, koľko ich `fixtureList` vrátil (total == len(rows)), a každý riadok prešel filtrom.
+        complete = (total is not None and total == len(rows) and total < _FULL_LIMIT
+                    and len(kept) == len(rows))
+        if not light and complete:
+            self._replace_tournament(sport, path, kept)
+
+    def _add_rows(self, sport: str, path: str, rows: Sequence[Any], at: float, light: bool) -> set[str]:
+        """Riadky jednej odpovede do stavu (najnovšie capture vyhráva); vráti id prijatých zápasov."""
+        target = self._light if light else self._full
         transport = "cdp:graphql-light" if light else "cdp:graphql"
         kept: set[str] = set()
         for item in rows:
@@ -166,11 +197,40 @@ class CaptureSource:
             if old is None or old[0] <= at:
                 target[fx.id] = (at, fx)
             kept.add(fx.id)
-        # Snímka je úplná len ak: stránka nebola na strope (total < _FULL_LIMIT), zberač poslal presne toľko
-        # riadkov, koľko ich `fixtureList` vrátil (total == len(rows)), a každý riadok prešel filtrom.
-        complete = (total is not None and total == len(rows) and total < _FULL_LIMIT
-                    and len(kept) == len(rows))
-        if not light and complete:
+        return kept
+
+    def _page(self, sport: str, path: str, rows: Sequence[Any], at: float, light: bool,
+              total: int | None, page: int, more: bool, token: float) -> None:
+        """Jedna stránka prechodu. Ceny stránky platia hneď (najnovšie capture vyhráva) – inak by pri
+        neúplnom prechode (chýbajúca ďalšia stránka, strop strán) zmizlo aj prvých 50 zápasov, ktoré jedna
+        požiadavka zbierala doteraz. Odstránenia (nahradenie turnaja) až po celom prechode 0..page: chýbajúca
+        stránka, chýbajúce `rows` alebo posledná plná stránka (strop strán) = neúplný prechod, nič sa nemaže."""
+        kept = self._add_rows(sport, path, rows, at, light)
+        slot = self._pages.setdefault((sport, path, light, token), [at, {}])
+        slot[0] = min(slot[0], at)
+        slot[1][page] = (at, rows, total, kept)
+        if more:
+            return
+        parts = [slot[1].get(i) for i in range(page + 1)]
+        if (any(p is None for p in parts) or any(p[2] is None for p in parts)
+                or any(p[2] != len(p[1]) for p in parts) or parts[-1][2] >= _FULL_LIMIT):
+            return                                      # prechod neúplný: stránka chýba/odrezaná, bez odstránení
+        del self._pages[(sport, path, light, token)]
+        self._merge(sport, path, parts, light)
+
+    def _merge(self, sport: str, path: str, parts: Sequence[tuple[float, Sequence[Any], int, set[str]]],
+               light: bool) -> None:
+        """Celý prechod: ak všetky riadky prešli filtrom a prechod je najnovší, je to plná snímka turnaja
+        (odstránenia povolené); ceny jednotlivých stránok už pridal `_page`."""
+        at = max(p[0] for p in parts)
+        key = (sport, path)
+        seen = self._light_at if light else self._full_at
+        if seen.get(key, 0.0) > at:
+            return
+        seen[key] = max(seen.get(key, 0.0), at)
+        kept: set[str] = set().union(*(p[3] for p in parts))
+        total = sum(p[2] for p in parts)
+        if not light and len(kept) == total:
             self._replace_tournament(sport, path, kept)
 
     def _replace_tournament(self, sport: str, path: str, kept: set[str]) -> None:
@@ -194,6 +254,8 @@ class CaptureSource:
         for store in (self._light, self._full):
             for slug in [s for s, (_at, fx) in store.items() if fx.start is not None and fx.start < now - _PRUNE_AGE]:
                 del store[slug]
+        for key in [k for k, (first, _pages) in self._pages.items() if now - first > _PASS_KEEP]:
+            del self._pages[key]                        # neúplný prechod: nikdy sa nespojí, nič nemazal
 
     def collect(self) -> list[Batch]:
         with self._lock:
@@ -221,9 +283,10 @@ class CaptureSource:
                 self._builder.reset()
 
     def plan(self, now: float, peers: Sequence[Fixture] = ()) -> dict[str, list]:
-        """Turnaje, ktoré majú zmysel čítať plnými kurzmi: `"<šport>|<kategória>/<turnaj>"`.
-        Poradie = najskorší začiatok zápasu, ktorý sa zhoduje so zápasom iného zdroja (rovnaké
-        domáce/hostia, začiatok do ±3 h). Bez peerov prázdny plán – plné kurzy nemá prečo čítať."""
+        """Priorita obnovy plných kurzov: `"<šport>|<kategória>/<turnaj>"`. Poradie = najskorší začiatok
+        zápasu, ktorý sa zhoduje so zápasom iného zdroja (rovnaké domáce/hostia, začiatok do ±3 h). Plán je
+        len **priorita**: zberač číta plné kurzy aj bez neho vlastnou rotáciou (`stake_all_sec`), takže prázdny
+        plán (žiadni peeri) nezastaví plné kurzy, len sa obnovujú pomalšie."""
         with self._lock:
             peer_fx = [p for p in peers if p.home and p.away and p.start is not None and p.sport]
             if not peer_fx:
@@ -252,10 +315,17 @@ class CaptureSource:
                     "selections": sum(len(m.selections) for fx in fixtures.values() for m in fx.markets),
                     "sports": {k: v for k, v in Counter(fx.sport_raw for fx in fixtures.values()).most_common()},
                     "last_error": self._last_error, "site": SITE, "source": SOURCE,
-                    "bookmaker": INFO.bookmaker, "light": len(self._light), "full": len(self._full)}
+                    "bookmaker": INFO.bookmaker, "light": len(self._light), "full": len(self._full),
+                    "partial_passes": len(self._pages)}
 
     def _gaps(self) -> tuple[str, ...]:
         gaps = ["plné kurzy sú podmnožina ponuky (skupiny a KEEP zberača), preto complete=False",
-                "ľahký zoznam má len katalóg zápasov bez cien a najviac 50 zápasov na turnaj",
+                "ľahký zoznam má len katalóg zápasov bez cien",
+                # Obnova turnaja = max(stake_full_sec pre turnaje z plánu, ceil(N / stake_full_batch) × stake_all_sec),
+                # N = objavené turnaje športov; strop strán na prechod (stake_pages) je druhá hranica.
+                "plné kurzy: autonómna rotácia zberača, obnova turnaja ≈ max(plán: stake_full_sec,"
+                " ceil(N / stake_full_batch) × stake_all_sec) pre N objavených turnajov – v medziach tempa zberača",
+                "prechod ukončený stropom strán (stake_pages) alebo s chýbajúcou stránkou sa nespojí:"
+                " turnaj bez odstránení, kým nepríde celý prechod",
                 "LIVE sa nezbiera (INFO.live=False)"]
         return tuple(gaps)
