@@ -1,0 +1,44 @@
+#!/bin/bash
+# Headed Chromium pre jeden profil: surebet-browser INŠTANCIA (env z browser-INŠTANCIA.env).
+# Sandbox ostáva zapnutý (žiadne --no-sandbox). CDP len na 127.0.0.1 a len keď BROWSER_CDP_PORT > 0.
+set -euo pipefail
+inst="${1:?inštancia}"
+LIB=/var/lib/surebet-server
+export DISPLAY=":${XVFB_DISPLAY:?XVFB_DISPLAY chýba v browser-$inst.env}"
+export XAUTHORITY="$LIB/x11/$inst.xauth"
+export HOME="$LIB/profiles/$inst/home"
+mkdir -p "$HOME" "$LIB/profiles/$inst/chromium"
+args=(
+  --user-data-dir="$LIB/profiles/$inst/chromium"
+  --no-first-run --no-default-browser-check --password-store=basic
+  --window-size=1280,1000
+  --disk-cache-size="${BROWSER_CACHE_BYTES:-268435456}"
+  --disable-backgrounding-occluded-windows --disable-renderer-backgrounding
+  --disable-background-timer-throttling
+)
+port="${BROWSER_CDP_PORT:-0}"
+if [ "$port" != 0 ]; then
+  args+=(--remote-debugging-port="$port" --remote-debugging-address=127.0.0.1)
+fi
+if [ -n "${BROWSER_EXTENSION:-}" ]; then
+  [ -f "$BROWSER_EXTENSION/manifest.json" ] || { echo "Rozšírenie $BROWSER_EXTENSION chýba (surebet-release ho kopíruje)." >&2; exit 1; }
+  args+=(--load-extension="$BROWSER_EXTENSION")
+fi
+# shellcheck disable=SC2206  # BROWSER_EXTRA_FLAGS = medzerami oddelené prepínače operátora
+extra=(${BROWSER_EXTRA_FLAGS:-})
+# Sandbox Chromia na Debiane = neprivilegované user namespaces (SUID chromium-sandbox pod NoNewPrivileges
+# nefunguje). Bez nich radšej nespustiť, než bežať bez sandboxu – a vypnutý sandbox neprijmeme vôbec.
+for a in "${extra[@]}"; do
+  case "$a" in
+    --no-sandbox|--no-sandbox=*|--disable-setuid-sandbox|--disable-seccomp-filter-sandbox|--disable-namespace-sandbox)
+      echo "Odmietam $a: prehliadač musí bežať so sandboxom (docs/remote-server-deployment.md)." >&2
+      echo "Odstráň prepínač z BROWSER_EXTRA_FLAGS v /etc/surebet-server/browser-$inst.env." >&2
+      exit 1 ;;
+  esac
+done
+if ! unshare -U true 2>/dev/null; then
+  echo "Sandbox nedostupný: používateľ $(id -un) nevie vytvoriť user namespace (sysctl user.max_user_namespaces," >&2
+  echo "kernel.unprivileged_userns_clone, AppArmor). Prehliadač sa nespustí; --no-sandbox nepoužívame." >&2
+  exit 1
+fi
+exec "${BROWSER_BIN:-/usr/bin/chromium}" "${args[@]}" "${extra[@]}" "${BROWSER_START_URL:-about:blank}"

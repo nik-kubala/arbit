@@ -1,0 +1,84 @@
+# Stake – správa o overení integrácie
+
+Dátum: 24. 11. 2026 · Adaptér: `surebet/bookmakers/stake/` · Kontrakt: `surebet-odds/1`
+
+## Rozsah a vstupy
+
+Zadaná stávkovka: stake.com, prematch ponuka. Vstupom bol existujúci zberač
+`tools/bet365-cdp/stake.mjs` (GraphQL v karte) a legacy provider `surebet/providers/stake.py`
+(mapovanie trhov). Reálne dáta stake.com sa v tejto práci nezbierali (zákaz prevádzky na stake.com),
+preto sú všetky záznamy vo `fixtures/prematch.json` syntetické a kopírujú presne tvar, ktorý zberač
+posiela (`stake.mjs fixtures()`).
+
+## Spôsob objavovania
+
+Autonómne, z repozitára: čítal sa zberač `stake.mjs` (dotazy, `GROUPS`, `KEEP`, tvar uploadu), legacy
+provider `stake.py` (tabuľky šablón a rolí) a kontrakt `surebet/ingestion/*`. Proti stake.com sa
+neuskutočnila ani jedna požiadavka. Browser-assisted výskum nebol – karta stake.com sa neotvárala.
+Nedalo sa preskúmať: skutočné tvary GraphQL odpovedí, reálne tempo a čerstvosť, správanie pri blokovaní.
+
+## Spustené overenia
+
+| Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
+|---|---|---|
+| `python -m surebet.bookmakers.stake.tests` | 3.11 (venv) | `Stake adaptér: OK – 15 testov` (rc 0) |
+| `python -m surebet.bookmakers.stake.tests` | 3.14 (venv314) | `Stake adaptér: OK – 15 testov` (rc 0) |
+| `python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅` (rc 0, 25. 11. 2026) |
+| `python -m surebet.tests` | 3.14 | `Všetky testy prešli ✅` (rc 0, 25. 11. 2026) |
+| `python -m surebet.cdp_gateway.e2e --chance` | 3.11 | `E2E OK`: `stake.mjs` (Chrome for Testing) proti syntetickému GraphQL mocku → brána → Inspector → scanner; 6 uploadov, 3 zápasy v exporte, 27 výberov s cenou, 1 zápas pre arbitráž (plán žiadal 1 turnaj) |
+| `python -m surebet.ingestion evidence stake` | 3.11 | tabuľka 1 záznamu, 6 zápasov / 24 trhov / 52 výberov (rc 0) |
+| `python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .` | 3.11 | `OK: surebet/bookmakers/stake passes the integration gate (still required: python -m surebet.tests on 3.11 and 3.14, isolated demo)` (rc 0, 8,1 s) |
+| `python .omp/skills/bookmaker-integration/scripts/check_inspector.py stake --inspector .` | 3.11 | `stake passes the Odds Inspector compatibility check (contract + inspector E2E)` |
+| izolované demo (`README.md`) | – | NEPOUŽITÉ – adaptér nemá vlastný server, číta z CDP brány |
+
+## Pokrytie
+
+| Oblasť | Verdikt | Dôkaz, rozsah a medzery |
+|---|---|---|
+| Natívna prevádzková pripravenosť | NEPOUŽITÉ | stake.com nemá doložené verejné API pre ponuku; legacy cesta je GraphQL v karte. Dôkaz: `stake.mjs`, `surebet/providers/stake.py`. |
+| Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Zberač `stake.mjs` bežal iba proti localhost mocku so syntetickými odpoveďami (`surebet.cdp_gateway.e2e`); beh proti reálnemu stake.com chýba. |
+| Offline implementačná správnosť | OVERENÉ | 15 testov (`python -m surebet.bookmakers.stake.tests`, rc 0) + `check_inspector.py` E2E + mock E2E: bezstratový prenos, delty, medzery, snapshot, náhrada stavu turnaja plným snapshotom, pozastavené trhy mimo arbitráže. |
+| Reálny PREMATCH zber | NEOVERENÉ | Žiadne dáta zo stake.com; všetky záznamy sú syntetické. |
+| Reálny LIVE zber | NEPOUŽITÉ | `INFO.live=False`, zberač je prematch automat. |
+| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Capy zberača (4 športy, `KEEP` šablóny, 50 zápasov/turnaj, 6 MB odpoveď) a žiadny menovateľ z reálnej ponuky. |
+| Zostávajúce neoverené správanie | tvary GraphQL odpovedí, reálne tempo/čerstvosť, správanie pri 401/403/429, vyhodnotenie šablón mimo legacy tabuľky | Overiť behom automatu s otvorenou kartou stake.com a uložením odpovedí do `fixtures/`; potom `python -m surebet.ingestion evidence stake` a porovnanie s legacy `stake.py`. |
+
+## Kompatibilita s inšpektorom kurzov
+
+`python .omp/skills/bookmaker-integration/scripts/check_inspector.py stake --inspector .` →
+`note: prematch: 6 fixtures, 24 markets (3 unclassified) lossless over /odds/v1`,
+`note: contract: no-op delta empty, duplicate/out-of-order ignored, gap -> unusable -> snapshot, restart -> snapshot,
+suspended/unusable excluded from arbitrage`, verdikt OK (rc 0).
+
+Kontrolný zoznam:
+
+- Identita a rodina (`Stake`/`Stake`) – overené, žiadny iný adaptér ju nepoužíva.
+- PREMATCH režim – overený na 6 syntetických zápasoch; LIVE nepodporované (`INFO.live=False`), v
+  inšpektorovi sa nezobrazí.
+- Bezstratový prenos všetkých trhov a výberov cez `/odds/v1` – overené (`_plain` porovnanie všetkých polí
+  vrátane `extra`).
+- Delta, duplicita, správa mimo poradia, medzera → nepoužiteľný zdroj → snapshot, reštart → snapshot –
+  overené offline.
+- Pozastavený trh a `Health.usable=False` sa do arbitráže nedostanú – overené.
+- Reálny beh inšpektora proti živému zdroju – NEOVERENÉ (žiadny reálny Stake zdroj neexistuje).
+
+## Neoverené predpoklady
+
+- Tvar GraphQL odpovedí (`slugTournament.fixtureList`, `group.templates`, `specifiers`) – vychádza len zo
+  zberača; zmena na strane stake.com sa prejaví prázdnym zoznamom.
+- Význam šablón 202 (len `setnr=1`), 60 (1. polčas), 19/20 (tímové totals) – prevzaté z legacy providera,
+  vlastné pravidlá stake.com NEOVERENÉ.
+- `max_age=120 s` a cyklus 20 s – z legacy konfigurácie, nie z merania.
+- Zhoda turnajov s peerom cez normalizované mená a ±3 h – heuristika z legacy `targets()`; reálne
+  správanie na živých menách NEOVERENÉ.
+- Stabilita slugu zápasu medzi ľahkým a plným čítaním – predpoklad z tvaru `f.slug`.
+
+## Obmedzenia a zostávajúca práca
+
+Integrácia **nie je pripravená na ostrú prevádzku**: chýba reálny beh proti stake.com (zákaz v tejto
+úlohe) a tým aj dôkaz, že zberač naozaj dostane ponuku a že mapovanie sedí na živé dáta.
+
+Ďalšie kroky: (1) spustiť prematch automat s otvorenou kartou stake.com a uložiť odpovede do
+`fixtures/`, (2) `python -m surebet.ingestion evidence stake` a porovnať počty s legacy `stake.py`,
+(3) zmerať reálne intervaly a čerstvosť, (4) overiť plán turnajov proti reálnym menám tímov,
+(5) zvážiť rozšírenie `KEEP`/`GROUPS` podľa toho, čo scanner potrebuje.

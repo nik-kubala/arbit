@@ -1,0 +1,35 @@
+[Unit]
+Description=Surebet CDP brána 127.0.0.1:8780 (nike, doxxbet, tipsport prematch, synottip, stake)
+PartOf=surebet-server.target
+After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=surebet-server
+Group=surebet-server
+Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/surebet-server/gateway.env
+EnvironmentFile=/etc/surebet-server/secrets.env
+WorkingDirectory=/var/lib/surebet-server/gateway
+ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.cdp_gateway serve --host 127.0.0.1 --port 8780 --state-dir /var/lib/surebet-server/gateway --sites ${GATEWAY_SITES}
+ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait http http://127.0.0.1:8780/healthz 30
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/surebet-server/gateway /var/lib/surebet-server/locks
+MemoryHigh=1G
+MemoryMax=2G
+CPUQuota=100%
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+
+[Install]
+WantedBy=surebet-server.target

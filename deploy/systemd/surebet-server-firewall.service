@@ -1,0 +1,21 @@
+[Unit]
+Description=Surebet loopback firewall (CDP/VNC/receivery/brána len pre root a surebet-server; voliteľné)
+Before=surebet-server-browser@bet365.service surebet-server-browser@prematch.service surebet-server-gateway.service surebet-server-bet365-receiver.service surebet-server-tipsport-receiver.service
+# Host, ktorý vlastný ruleset znovu načíta `flush ruleset`, zmaže aj tabuľku surebet_server. Preto
+# závislosť na nftables.service (After/PartOf/ReloadPropagatedFrom) a ExecReload – funguje len ak hostiteľ
+# používa nftables.service; pri pve-firewall/docker/tailscale treba pravidlo overiť po ich reloade
+# (docs/remote-server-deployment.md → Firewall).
+After=nftables.service
+PartOf=surebet-server.target nftables.service
+ReloadPropagatedFrom=nftables.service
+ConditionPathExists=/etc/surebet-server/firewall.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/surebet-server/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/surebet-server/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet surebet_server
+
+[Install]
+WantedBy=surebet-server.target

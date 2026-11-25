@@ -1,9 +1,10 @@
 // Samostatný zberač Tipsportu (prematch) – verejná ponuka tipsport.sk, NEPRIHLÁSENÁ karta v okne automatu.
 // Každú požiadavku vykoná otvorená stránka tipsport.sk (fetch v jej kontexte), plánuje ich tento program.
 // Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz a najviac 1 za sekundu
-// (10. 11. 2026: pri 2/s Tipsport blokoval), pri 403/429 zber na 30 min stojí a tempo klesne na 75 %.
+// (10. 11. 2026: pri 2/s Tipsport blokoval), pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min stojí a tempo klesne na 75 %.
 //   zoznam športu: POST /rest/offer/v2/offer?limit=1000 -> všetky zápasy športu s 1 / 10 / 0 / 02 / 2 v jednej odpovedi
 //   detail zápasu: GET /rest/offer/v3/matches/ID -> góly, handicap, oba tímy… (len overenie tipu a spárované zápasy)
+import {siteOff, looksHtml, reportChallenge} from './plan.mjs';
 export const TIPSPORT_ORIGIN = 'https://www.tipsport.sk';
 export const TIPSPORT_HOME = TIPSPORT_ORIGIN + '/kurzy';
 export const SPORTS = {16: 'futbal', 43: 'tenis', 23: 'hokej', 47: 'volejbal'};
@@ -55,19 +56,21 @@ export class TipsportCollector {
     this.wrongHost = 0; this.pageFail = 0;
   }
   get rate() { return Math.min(this.cap, this.rpsMax); }
-  blocked() { return this.d.now() < this.blockedUntil; }
+  blocked() { return this.d.now() < this.blockedUntil || siteOff(this.d, 'tipsport'); }
+  get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
   get events() { return Object.values(this.counts).reduce((a, b) => a + b, 0); }
   async get(path, body) {       // jedna požiadavka; volá sa len z jednej slučky, takže nikdy nebežia dve naraz
     if (this.blocked()) return null;
     const w = 1.05 / this.rate - (this.d.now() - this.last);
     if (w > 0) await this.d.sleep(w * 1000);
+    if (this.blocked()) return null;          // zákaz mohol prísť počas čakania (miestny blok, plán)
     let r;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(path, body))); }
     catch (e) { this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++; return null; }
     this.last = this.d.now();                 // medzera sa ráta od KONCA požiadavky
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
-    if (r.s === 403 || r.s === 429) {
+    if (r.s === 401 || r.s === 403 || r.s === 407 || r.s === 429) {
       this.blockedUntil = this.d.now() + 30 * 60;
       this.cap = Math.max(0.2, this.rate * 0.75);
       this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
@@ -77,7 +80,8 @@ export class TipsportCollector {
     }
     if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
     let data;
-    try { data = JSON.parse(r.t); } catch (_) { this.stat.fail++; return null; }
+    try { data = JSON.parse(r.t); }
+    catch (_) { this.stat.fail++; if (looksHtml(r.t)) await reportChallenge(this.d, TIPSPORT_ORIGIN); return null; }
     this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
     return data;
   }
@@ -88,7 +92,7 @@ export class TipsportCollector {
     const trimmed = trimList(data);
     this.counts[id] = countMatches(trimmed); this.stat.lists++;
     // body = čo sme sa pýtali (šport) – server podľa neho rozlišuje súbory jednotlivých športov
-    await this.d.upload({url: TIPSPORT_ORIGIN + LIST_PATH, body: JSON.stringify({type: body.type, id: body.id}), data: trimmed, captured_at: this.d.now()});
+    await this.d.upload({url: TIPSPORT_ORIGIN + LIST_PATH, body: JSON.stringify({type: body.type, id: body.id}), data: this.collectAll ? data : trimmed, captured_at: this.d.now()});
     return trimmed;
   }
   async detail(id) {
@@ -97,7 +101,7 @@ export class TipsportCollector {
     const data = await this.get(detailPath(id));
     if (!data || !data.match) return null;
     this.lastDetail.set(id, this.d.now()); this.stat.details++;
-    await this.d.upload({url: TIPSPORT_ORIGIN + '/rest/offer/v3/matches/' + id, body: null, data: trimDetail(data), captured_at: this.d.now()});
+    await this.d.upload({url: TIPSPORT_ORIGIN + '/rest/offer/v3/matches/' + id, body: null, data: this.collectAll ? data : trimDetail(data), captured_at: this.d.now()});
     return data;
   }
   ids(kind) {
@@ -147,7 +151,7 @@ export class TipsportCollector {
   state() {
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
     return {site: 'tipsport', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
-      blocked_for: this.blocked() ? Math.round(this.blockedUntil - n) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
+      blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
   }

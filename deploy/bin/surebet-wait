@@ -1,0 +1,22 @@
+#!/bin/bash
+# Pripravenosť pre ExecStartPost:
+#   surebet-wait http URL [s] | surebet-wait socket CESTA [s] | surebet-wait cdp PORT [s] (PORT 0/prázdny = bez CDP)
+# Neúspech = jednotka zlyhá a systemd ju reštartuje podľa Restart=.
+set -euo pipefail
+kind="${1:?http|socket|cdp}"; target="${2:-}"; limit="${3:-30}"
+if [ "$kind" = cdp ]; then
+  [ -z "$target" ] || [ "$target" = 0 ] && exit 0
+  kind=http; target="http://127.0.0.1:$target/json/version"
+fi
+[ -n "$target" ] || { echo "surebet-wait: chýba cieľ" >&2; exit 2; }
+end=$((SECONDS + limit))
+while [ "$SECONDS" -lt "$end" ]; do
+  case "$kind" in
+    http) curl -fsS -o /dev/null --max-time 2 "$target" 2>/dev/null && exit 0 ;;
+    socket) [ -S "$target" ] && exit 0 ;;
+    *) echo "surebet-wait: neznámy druh $kind" >&2; exit 2 ;;
+  esac
+  sleep 0.2
+done
+echo "surebet-wait: $target nie je pripravený do ${limit} s" >&2
+exit 1

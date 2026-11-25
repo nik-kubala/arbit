@@ -1,0 +1,194 @@
+"""Natívne ID stávok a tipov sa zachovajú; nepodložený význam zostáva bez exportu do arbitráže."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Iterable
+
+from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, OPEN,
+                                   OVERTIME, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection,
+                                   Semantics, valid_price)
+
+PRE_MAX_AGE = 120.0
+SPORTS = {
+    "/futbal": "soccer", "/hokej": "icehockey", "/tenis": "tennis", "/basketbal": "basketball",
+    "/hadzana": "handball", "/volejbal": "volleyball", "/stolny-tenis": "tabletennis",
+    "/efutbal": "esports", "/ehokej": "esports", "/ebasketbal": "esports", "/eamericky-futbal": "esports",
+    "/counter-strike": "esports", "/dota-2": "esports",
+}
+PLAN = "https://prod-static.nike.sk/nike/cms_uploads/HP-KS_1.7.2025.pdf"
+_RESULT = {"49": "home", "88": "draw", "50": "away"}
+_DOUBLE = {"52": "1X", "51": "12", "53": "X2"}
+_TEAMS = {"49": "home", "50": "away"}
+_TOTAL = {"49": "under", "50": "over"}
+_GOAL = {"49": "yes", "50": "no"}
+_TRAILING_NUMBER = re.compile(r"\s([+-]?\d+(?:[.,]\d+)?)$")
+
+
+@dataclass(frozen=True, slots=True)
+class Rule:
+    family: str
+    roles: dict[str, str]
+    evidence: str
+    period: str = MATCH
+    side: str | None = None
+    double: bool = False
+
+
+_OUTCOME = f"{PLAN} §8.2.1–2, §15.1; natívne kódy tipov"
+_DNB = f"{PLAN} §14 bod 10: pri remíze je výherný kurz 1,00"
+_GOALS = f"{PLAN} §15.1; betParams a popis tipov dokazujú čiaru a rozsah"
+RULES = {
+    "361": Rule(WINNER, _RESULT, _OUTCOME, double=True),
+    "223": Rule(WINNER, _RESULT, _OUTCOME, "half1", double=True),
+    "627": Rule(DRAW_NO_BET, _TEAMS, _DNB),
+    "122": Rule(BTTS, _GOAL, _GOALS),
+    "3675": Rule(TOTALS, _TOTAL, _GOALS),
+    "507": Rule(TOTALS, _TOTAL, _GOALS, "half1"),
+    "623": Rule(TOTALS, _TOTAL, _GOALS, side="home"),
+    "624": Rule(TOTALS, _TOTAL, _GOALS, side="away"),
+    "458": Rule(HANDICAP, _TEAMS, f"{PLAN} §14.3; betParams a opačné čiary účastníkov"),
+}
+
+
+def text(value) -> str:
+    if isinstance(value, dict):
+        value = value.get("sk") or value.get("en")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _start(value) -> float | None:
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+            return parsed.timestamp() if parsed.tzinfo is not None else None
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _price_status(bet: dict) -> str:
+    state = str(bet.get("bettingState", "")).lower()
+    if state == "running":
+        return OPEN
+    return CLOSED if state in ("closed", "cancelled", "finished", "resulted") else SUSPENDED
+
+
+def _selection(cell: dict, code: str, status: str) -> Selection:
+    price = cell.get("odds")
+    if status == OPEN and (cell.get("enabled") is not True or cell.get("locked") is not False or not valid_price(price)):
+        status = SUSPENDED
+    return Selection(code, text(cell.get("name")), float(price) if valid_price(price) else None, status,
+                     extra={"odds": price, "enabled": cell.get("enabled"), "locked": cell.get("locked")})
+
+
+def _line(name: str) -> float | None:
+    m = _TRAILING_NUMBER.search(name)
+    return float(m[1].replace(",", ".")) if m else None
+
+
+def _semantics(rule: Rule, codes: dict[str, Selection], params,
+               teams: tuple[str | None, str | None]) -> Semantics | None:
+    unit = side = line = None
+    family = rule.family
+    home, away = teams
+    if family in (TOTALS, HANDICAP):
+        if len(params) != 1:
+            return None
+        try:
+            line = float(params[0])
+        except (ValueError, TypeError):
+            return None
+        if abs(line) % 1 != 0.5 or (family == TOTALS and line < 0):
+            return None
+        unit, side = "goals", rule.side
+        n1, n2 = codes["49"].name, codes["50"].name
+        if family == TOTALS:
+            if (not n1.startswith("menej ako ") or not n2.startswith("viac ako ") or
+                    _line(n1) != line or _line(n2) != line):
+                return None
+        elif n1.rsplit(" ", 1)[0].strip() != home or n2.rsplit(" ", 1)[0].strip() != away or (
+                _line(n1) != line or _line(n2) != -line):
+            return None
+    elif params:
+        return None
+    elif family in (WINNER, DRAW_NO_BET) and (codes["49"].name != home or codes["50"].name != away or
+                                             ("88" in rule.roles and codes["88"].name != "remíza")):
+        return None
+    elif family == BTTS and (codes["49"].name, codes["50"].name) != ("áno", "nie"):
+        return None
+    if rule.double and any(codes[k].name != role for k, role in _DOUBLE.items()):
+        return None
+    return Semantics(family, len(rule.roles), rule.period, unit=unit, line=line, side=side)
+
+
+def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
+             teams: tuple[str | None, str | None], special_bets: frozenset[str] = frozenset(),
+             transport: str, classify: bool) -> Iterable[Market]:
+    for b in bets:
+        bid = str(b["betId"])
+        typ = str(b["marketId"])
+        state, name = _price_status(b), text(b.get("header")) or typ
+        cells = [c for row in b["selectionGrid"] for c in row if c.get("type") == "selection"]
+        pairs = [(str(c["tip"]), c) for c in cells]
+        ids = [code for code, _ in pairs]
+        dup = len(set(ids)) != len(ids)
+        selections = tuple(_selection(c, f"{code}/{i}" if dup else code, state) for i, (code, c) in enumerate(pairs))
+        params, extras = b.get("betParams", []), b.get("extras", [])
+        special = bool(extras or bid in special_bets or b.get("special") or b.get("variant"))
+        base = Market(bid, name, selections, typ, state, observed_at=at, transport=transport,
+                      extra={"bet_id": bid, "channel": b.get("channelId"), "game": b.get("game"),
+                             "params": params, "flags": extras, "special": special})
+        if special:
+            yield replace(base, note="špeciál/variant nemá overené pravidlá")
+            continue
+        if not classify:
+            yield replace(base, note="neúplný natívny detail")
+            continue
+        rule = RULES.get(typ) if sport == "soccer" and all(teams) else None
+        if rule is None:
+            if sport == "soccer" and all(teams) and typ == "109" and set(ids) == _TEAMS.keys() and not dup and not params:
+                yield replace(base, semantics=Semantics(WINNER, 2, scope=OVERTIME),
+                              selections=tuple(replace(s, role=_TEAMS[s.id]) for s in selections),
+                              extra={**base.extra, "evidence": f"{PLAN} §14 bod 6; do rozhodnutia"})
+            else:
+                yield replace(base, note="natívny typ pre tento šport nemá overený význam")
+            continue
+        expected = rule.roles.keys() | _DOUBLE.keys() if rule.double else rule.roles.keys()
+        if dup or set(ids) != expected:
+            yield replace(base, note="neočakávané natívne výbery")
+            continue
+        codes = {s.id: s for s in selections}
+        sem = _semantics(rule, codes, params, teams) if isinstance(params, (tuple, list)) else None
+        if sem is None:
+            yield replace(base, note="nepodporovaná čiara alebo nesúlad parametrov a tipov")
+            continue
+        yield _classified(base, sem, rule.roles, rule.evidence)
+        if rule.double:
+            double = replace(base, id=f"{bid}/double", name=f"{name} – dvojtip")
+            yield _classified(double, Semantics(DOUBLE_CHANCE, 3, sem.period), _DOUBLE, rule.evidence)
+
+
+def _classified(market: Market, sem: Semantics, roles: dict[str, str], evidence: str) -> Market:
+    return replace(market, semantics=sem, extra={**market.extra, "evidence": evidence},
+                   selections=tuple(replace(s, role=roles[s.id]) for s in market.selections if s.id in roles))
+
+
+def prematch_fixture(event: dict, bets: Iterable[dict], at: float, slug: str = "", *, complete: bool = True,
+                     special_bets: frozenset[str] = frozenset(), max_age: float = PRE_MAX_AGE,
+                     transport: str = "REST:detail") -> Fixture:
+    eid = str(event["sportEventId"])
+    participants = [text(p) for p in event.get("participants", [])]
+    teams = tuple(participants) if event.get("matchTemplate") == "H2H" and len(participants) == 2 else (None, None)
+    home, away = teams
+    sport = SPORTS.get(slug)
+    markets = tuple(_markets(bets, at=at, sport=sport, teams=teams,
+                             special_bets=special_bets, transport=transport, classify=complete))
+    count = event.get("betCount")
+    return Fixture(eid, " – ".join(participants) or f"Niké {eid}", str(event["sportId"]), at, max_age, markets,
+                   sport, text(event.get("tournamentName")), str(event["tournamentId"]) if event.get("tournamentId") is not None else None,
+                   home, away, _start(event.get("expiration")), status=CLOSED if event.get("isLive") is True else OPEN,
+                   complete=complete, declared_markets=count if type(count) is int else None, observed_at=at,
+                   url=f"https://www.nike.sk/tipovanie{slug}" if slug else "https://www.nike.sk/tipovanie",
+                   extra={"template": event.get("matchTemplate"), "sports_slug": slug})

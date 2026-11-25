@@ -15,12 +15,13 @@ from dataclasses import replace
 
 import requests
 
+from .. import config
 from ..ingestion import registry, wire
-from ..ingestion.contract import SUSPENDED, Fixture, Semantics, from_json
+from ..ingestion.contract import SUSPENDED, Fixture, Health, Semantics, from_json
 from .arb import ArbSearch
 from .devsource import A, B, Demo, DevSource, _totals, _x12, pump
 from .history import History
-from .hub import Endpoint, Hub, _endpoint_for
+from .hub import Endpoint, Hub, _endpoint_for, endpoints_from_config
 from .server import make_server
 from .tracker import Tracker
 
@@ -529,6 +530,10 @@ def test_server_access() -> None:
         code, feed = call("GET", "/api/feed?bk=BookA&limit=10")
         assert code == 200 and feed["entries"][0]["k"] == "src_snapshot"
         assert call("GET", "/api/feed?bk=Nikto")[1]["entries"] == []
+        code, ops = call("GET", "/api/ops")
+        assert code == 200 and ops["modes"]["BookA/prematch"]["ingesting"] is True, ops
+        assert call("GET", "/api/ops")[1]["host"] == {"configured": False, "host": None, "error": None}
+        assert call("GET", "/api/host")[1]["configured"] is False
 
         # SSE: dobehnutie od kurzora, nové záznamy prúdom, obnova cez Last-Event-ID bez duplicít
         def sse(path, **headers):
@@ -584,6 +589,263 @@ def test_server_access() -> None:
         srv.server_close()
 
 
+def test_remote_split() -> None:
+    """INGEST_REMOTE jednej stávkovky s viacerými producentmi ("|") = viac exportov; `_endpoint_for` berie prvý
+    (rovnaké pravidlo ako scanner, aby `books()` nemiešal adresy)."""
+    from unittest.mock import patch
+    info = registry.infos()["fortuna"]
+    with patch.object(config, "INGEST_REMOTE", {info.key: "http://a.test|http://b.test/"}), \
+            patch.object(config, "BOOKMAKERS", [info.key]):
+        eps = endpoints_from_config()
+        assert [e.url for e in eps] == ["http://a.test", "http://b.test"], [e.url for e in eps]
+        assert {e.origin for e in eps} == {f"INGEST_REMOTE {info.key}"}
+        assert _endpoint_for(info) == "http://a.test"
+    # prázdna hodnota = žiadny vzdialený export, ostáva lokálny port scannera
+    with patch.object(config, "INGEST_REMOTE", {info.key: " | "}), patch.object(config, "BOOKMAKERS", [info.key]):
+        local = f"http://127.0.0.1:{config.INGEST_PORT}"
+        assert [e.url for e in endpoints_from_config()] == [local]
+        assert _endpoint_for(info) == local
+
+
+def test_producer_conflicts() -> None:
+    """Dva exporty s ten istým (stávkovka, zdroj): číta prvý, druhý hlási duplicate_producer; dva rôzne
+    použiteľné zdroje tej istej stávkovky s rovnakým režimom hlásia multiple_producers."""
+    clock = _Clock()
+    dev1, dev2 = DevSource(clock), DevSource(clock)
+    dev1.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())],
+                 health=Health(True, "connected", (), ttl=10))
+    dev2.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())],
+                 health=Health(True, "connected", (), ttl=10))
+    dev2.publish("BookA", "prematch-live", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())],
+                  health=Health(True, "connected", (), ttl=10))
+    ep1, ep2 = Endpoint("http://one.test", "test1"), Endpoint("http://two.test", "test2")
+    hub = _mkhub([ep1, ep2], {}, clock=clock, http=_HTTP({"http://one.test": dev1, "http://two.test": dev2}))
+    hub.poll(ep1)
+    hub.poll(ep2)
+    conf = hub.conflicts()
+    assert any(c["kind"] == "duplicate_producer" and c["bookmaker"] == "BookA" and c["source"] == "prematch"
+               and c["duplicate_export"] == ep2.url and c["owner_export"] == ep1.url for c in conf), conf
+    assert not [c for c in conf if c["kind"] == "multiple_producers" and c["bookmaker"] != "BookA"], conf
+    # duplicitný zdroj je pre dashboard nepoužiteľný: dve epochy toho istého zdroja sa nesmú striedať
+    prem = next(s for s in hub.streams("BookA") if s.id == "prematch")
+    assert not prem.available and any("duplicate_producer" in w for w in prem.why), prem.why
+    assert next(s for s in hub.streams("BookA") if s.id == "prematch-live").available
+    # zápas, ktorý nesie LEN duplicitný zdroj, sa do arbitráže nedostane (fail closed)
+    dev1.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock()),
+                                       _fx("a9", [_x12(2.0, 3.0, 4.0)], clock())],
+                 health=Health(True, "connected", (), ttl=10))
+    hub.poll(ep1)
+    events, rep = hub.export("BookA", False, clock())
+    assert "a9" not in [e.id.split(":", 1)[1] for e in events], [(e.id, rep.fixture_rejections)]
+    res = hub.resolved("BookA")["a9"]
+    assert res.fixture is None and res.reason == "no_available_stream", (res.reason, res.detail)
+    # prematch + prematch-live obe s prematch zápasmi = rovnaký režim -> multiple_producers
+    dev2.publish("BookA", "prematch-live", [_fx("a2", [_x12(2.0, 3.0, 4.0)], clock())],
+                 health=Health(True, "connected", (), ttl=10))
+    ep3 = Endpoint("http://three.test", "test3")
+    dev3 = DevSource(clock)
+    dev3.publish("BookA", "prematch-cdp", [_fx("a3", [_x12(2.0, 3.0, 4.0)], clock())],
+                 health=Health(True, "connected", (), ttl=10))
+    hub.endpoints.append(ep3)
+    hub._http = _HTTP({"http://one.test": dev1, "http://two.test": dev2, "http://three.test": dev3})
+    hub.poll(ep3)
+    conf = hub.conflicts()
+    multi = next(c for c in conf if c["kind"] == "multiple_producers" and c["bookmaker"] == "BookA"
+                 and c["mode"] == "prematch")
+    # identita producenta = export, nie vetva zdroja; duplicitný zdroj sa neráta vôbec
+    assert multi["producers"] == sorted([ep2.url, ep3.url]), multi
+    assert multi["sources"] == ["prematch-cdp", "prematch-live"], multi
+    # po vypadnutí zdroja z ponuky duplicitná flag zmizne (dupes sa prepisujú, nie len pridávajú)
+    dev2.restart()
+    hub.poll(ep2)
+    conf = hub.conflicts()
+    assert not [c for c in conf if c["kind"] == "duplicate_producer"], conf
+
+
+def test_producer_identity() -> None:
+    """multiple_producers počíta producentov, nie zdroje: dve vetvy jedného exportu ani jednej inštancie
+    (push prúdy `server/inštancia/zdroj`) nie sú dva producenti."""
+    clock = _Clock()
+    dev = DevSource(clock)
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())],
+                health=Health(True, "connected", (), ttl=10))
+    dev.publish("BookA", "capture-x", [_fx("a2", [_x12(2.0, 3.0, 4.0)], clock())],
+                health=Health(True, "connected", (), ttl=10))
+    hub, ep = _hub(clock, dev)
+    hub.poll(ep)
+    assert not [c for c in hub.conflicts() if c["kind"] == "multiple_producers"], hub.conflicts()
+    # push: dve vetvy jednej inštancie = ten istý producent
+    def batch(source: str, fid: str, live: bool = False):
+        from ..ingestion.adapter import BatchBuilder, Item
+        from ..ingestion.contract import to_json
+        builder = BatchBuilder("BookC", source, clock)
+        fx = _fx(fid, [_x12(2.0, 3.0, 4.0)], clock(), live=live)
+        return to_json(builder.build([Item.of(fx)], Health(True, "connected", (), ttl=10)))
+    hub.push("BookC", "srvA/main/prematch", batch("srvA/main/prematch", "c1"))
+    hub.push("BookC", "srvA/main/capture", batch("srvA/main/capture", "c2"))
+    assert not [c for c in hub.conflicts() if c["kind"] == "multiple_producers"], hub.conflicts()
+    # druhá inštancia (iný server) s tým istým režimom = skutočný konflikt producentov
+    hub.push("BookC", "srvB/main/prematch", batch("srvB/main/prematch", "c3"))
+    multi = next(c for c in hub.conflicts() if c["kind"] == "multiple_producers" and c["bookmaker"] == "BookC")
+    assert multi["producers"] == ["srvA/main", "srvB/main"], multi
+
+
+def test_ops_monitor() -> None:
+    """--ops s bránou (surebet-collector-status/1) + generický JSON + --host-status; ingesting len s platným kurzom."""
+
+    import tempfile
+    from .ops import OpsMonitor, parse_ops, read_host, summarize
+    clock = _Clock()
+    gateway = {"schema": "surebet-collector-status/1", "role": "cdp-gateway", "at": clock.t,
+               "started_at": clock.t - 100,
+               "automats": {"prematch": {"last_contact_at": clock.t - 2, "last_upload_at": clock.t - 3,
+                                        "uploads": 10, "items": 500, "heartbeat": {}, "version": "cdp-1"}},
+               "sites": {"nike": {"bookmaker": "NikeSK", "state": "enabled", "reason": None, "since": None,
+                                  "accepted": 42, "rejected": {}, "last_accept_at": clock.t - 3,
+                                  "collector_state": {"fixtures": 2}, "collector_state_at": clock.t - 3,
+                                  "source": {"name": "prematch", "usable": True, "state": "ok", "reasons": [],
+                                             "age": 1.0, "fixtures": 2, "markets": 6, "selections": 18},
+                                  "package": {}}},
+               "telemetry": {}, "unrouted": {}}
+    generic = {"status": "ok", "uptime": 123}
+
+    def fake_get(url, timeout):
+        if "gateway" in url:
+            return gateway
+        if "other" in url:
+            return generic
+        raise RuntimeError("connection refused")
+
+    host_file = tempfile.mktemp(prefix="host-status-", suffix=".json")
+    with open(host_file, "w") as f:
+        json.dump({"schema": "surebet-host-status/1", "at": clock.t,
+                   "host": {"hostname": "srv", "cpu_count": 4, "load": [0.5, 0.3, 0.2],
+                            "mem_total_mb": 4096, "mem_available_mb": 2048, "swap_used_mb": 0,
+                            "disks": [{"path": "/var/lib/surebet-server", "total_mb": 100000,
+                                       "free_mb": 50000, "used_pct": 50.0}]},
+                   "units": {"surebet-server-gateway.service": {"active": "active", "sub": "running", "main_pid": 1,
+                    "since": clock.t - 100, "restarts": 0, "memory_mb": 128, "memory_peak_mb": None,
+                    "memory_max_mb": None, "cpu_pct": 12.5, "cpu_seconds": 10.0, "tasks": 5}},
+                   "alerts": []}, f)
+    assert parse_ops(["a=http://x"]) == [("a", "http://x")]
+    ops = OpsMonitor(parse_ops(["gateway=http://gateway/api/status", "other=http://other/status",
+                                "down=http://down/status"]), host_status=host_file, clock=clock,
+                     http_get=fake_get)
+    ops.poll_once()
+    rows = {r["name"]: r for r in ops.snapshot()}
+    assert rows["gateway"]["reachable"] and rows["gateway"]["summary"]["schema"] == "surebet-collector-status/1"
+    assert rows["gateway"]["summary"]["sites"]["nike"]["accepted"] == 42
+    assert rows["other"]["summary"]["raw"] == generic
+    assert rows["down"]["reachable"] is False and "connection refused" in rows["down"]["error"]
+    h = read_host(host_file)
+    assert h["host"]["host"]["hostname"] == "srv" and h["host"]["units"]["surebet-server-gateway.service"]["cpu_pct"] == 12.5
+    assert read_host(None)["configured"] is False
+    assert read_host("/nonexistent/host.json")["error"] is not None
+    # hub: ingesting len s použiteľným zdrojom a čerstvými zápasmi
+    dev = DevSource(clock)
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())],
+                health=Health(True, "connected", (), ttl=10))
+    hub, ep = _hub(clock, dev)
+    hub.ops = ops
+    hub.poll(ep)
+    view = hub.ops_view()
+    assert view["host"]["host"]["host"]["hostname"] == "srv"
+    assert view["modes"]["BookA/prematch"]["ingesting"] is True
+    assert view["modes"]["BookA/prematch"]["fixtures"] == 1
+    assert view["ingestion"]["per_source"]["BookA/prematch"]["markets"] == 1
+    # bez zápasov len heartbeat -> ingesting False
+    dev.restart()
+    dev.publish("BookA", "prematch", [], health=Health(True, "connected", (), ttl=10))
+    hub.poll(ep)
+    view = hub.ops_view()
+    assert view["modes"].get("BookA/prematch", {}).get("fixtures", 0) == 0
+    import os
+    os.unlink(host_file)
+
+
+def test_ingesting_and_last_batch() -> None:
+    """`ingesting` = použiteľný zdroj a aspoň jeden práve platný kurz (nie len prijaté zápasy/heartbeat);
+    `last_batch` je čas poslednej dávky práve toho zdroja, nie celej stávkovky."""
+    from ..ingestion.adapter import BatchBuilder, Item
+    from ..ingestion.contract import to_json
+    clock = _Clock()
+    dev = DevSource(clock)
+    t0 = clock.t
+
+    def odds(now: float):
+        return [_fx("a1", [replace(_x12(2.0, 3.0, 4.0), confirmed_at=t0)], now)]
+
+    dev.publish("BookA", "prematch", odds(t0), health=Health(True, "connected", (), ttl=10))
+    hub, ep = _hub(clock, dev)
+    hub.poll(ep)
+    view = hub.ops_view()
+    mode = view["modes"]["BookA/prematch"]
+    assert mode["ingesting"] is True and (mode["available"], mode["fixtures"], mode["eligible"]) == (True, 1, 1), mode
+    assert mode["last_batch"] == t0 and view["ingestion"]["per_source"]["BookA/prematch"]["last_batch"] == t0
+    # heartbeat po max_age: zdroj aj zápas sú čerstvé, ale trh nie -> kurz sa nesmie použiť, ingesting False
+    clock.t = t0 + 31
+    dev.publish("BookA", "prematch", odds(clock.t), health=Health(True, "connected", (), ttl=10))
+    hub.poll(ep)
+    mode = hub.ops_view()["modes"]["BookA/prematch"]
+    assert (mode["available"], mode["fixtures"], mode["ingesting"]) == (True, 1, False), mode
+    assert mode["last_batch"] == clock.t
+    events, _rep = hub.export("BookA", False, clock.t)
+    assert events == [], [e.id for e in events]                    # starý kurz sa neponúkne ani do arbitráže
+    # pozastavený trh tiež nie je príjem kurzov
+    clock.t += 1
+    dev.publish("BookA", "prematch", [_fx("a1", [replace(_x12(2.0, 3.0, 4.0), status=SUSPENDED)], clock.t)],
+                health=Health(True, "connected", (), ttl=10))
+    hub.poll(ep)
+    assert hub.ops_view()["modes"]["BookA/prematch"]["ingesting"] is False
+    # neklasifikovaný trh s platnou cenou = príjem kurzov (collect all), ale arbitráž ho nepoužije
+    clock.t += 1
+    raw = _x12(2.0, 3.0, 4.0)
+    raw = replace(raw, semantics=None, selections=tuple(replace(s, role=None) for s in raw.selections))
+    dev.publish("BookA", "prematch", [_fx("a1", [raw], clock.t)], health=Health(True, "connected", (), ttl=10))
+    hub.poll(ep)
+    mode = hub.ops_view()["modes"]["BookA/prematch"]
+    assert (mode["ingesting"], mode["eligible"]) == (True, 0), mode
+    # druhý zdroj s vlastným časom dávky: last_batch sa nemieša medzi zdrojmi tej istej stávkovky
+    pushed = clock.t + 7
+    clock.t = pushed
+    fx = _fx("c1", [_x12(2.0, 3.0, 4.0)], pushed)
+    data = to_json(BatchBuilder("BookA", "srvA/main/capture", clock).build(
+        [Item.of(fx)], Health(True, "connected", (), ttl=10)))
+    hub.push("BookA", "srvA/main/capture", data)
+    view = hub.ops_view()
+    assert view["modes"]["BookA/srvA/main/capture"]["last_batch"] == pushed, view["modes"]
+    assert view["modes"]["BookA/prematch"]["last_batch"] < pushed, view["modes"]
+    assert view["ingestion"]["per_source"]["BookA/srvA/main/capture"]["last_batch"] == pushed
+    assert view["ingestion"]["per_source"]["BookA/prematch"]["last_batch"] < pushed
+
+
+def test_ops_redaction() -> None:
+    """Token v URL `--ops` sa nesmie dostať do API ani do logov (URL sa rediguje aj v texte výnimky)."""
+    from .ops import OpsMonitor, parse_ops, redact_url
+    clock = _Clock()
+    assert redact_url("http://user:pass@h.test:8781/api/status?token=tajne#x") == "http://h.test:8781/api/status"
+    assert redact_url("http://[::1") == "?"
+
+    secret = "http://user:pass@h.test:8781/api/status?token=tajne"
+    ops = OpsMonitor(parse_ops([f"a={secret}"]), clock=clock, http_get=lambda url, timeout: {"status": "ok"})
+    ops.poll_once()
+    row = ops.snapshot()[0]
+    assert row["reachable"] and row["url"] == "http://h.test:8781/api/status", row
+    assert "tajne" not in json.dumps(row) and "pass@" not in json.dumps(row)
+    # ešte nečítaný riadok je tiež bez tajomstva
+    fresh = OpsMonitor(parse_ops(["b=http://tok:secret@h.test/x?k=1"]), clock=clock)
+    assert fresh.snapshot()[0]["url"] == "http://h.test/x"
+    # knižnica zopakuje celú URL v texte výnimky – nahradí sa redigovanou podobou
+    def bad_get(url, timeout):
+        raise RuntimeError(f"connection refused {url}")
+
+    bad = OpsMonitor(parse_ops([f"c={secret}"]), clock=clock, http_get=bad_get)
+    bad.poll_once()
+    row = bad.snapshot()[0]
+    assert row["reachable"] is False and "connection refused" in row["error"], row
+    assert "tajne" not in row["error"] and "pass@" not in row["error"], row["error"]
+
+
 def run() -> None:
     try:
         test_books_discovery()
@@ -595,6 +857,12 @@ def run() -> None:
         test_persistent_restart()
         test_arbitrage()
         test_server_access()
+        test_remote_split()
+        test_producer_conflicts()
+        test_producer_identity()
+        test_ops_monitor()
+        test_ingesting_and_last_batch()
+        test_ops_redaction()
     finally:
         for hub in _HUBS:
             hub.close()

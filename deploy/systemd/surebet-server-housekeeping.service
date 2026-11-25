@@ -1,0 +1,17 @@
+[Unit]
+Description=Surebet upratovanie (dumpy/screenshoty/záznamy automatov, rotácia ich logov)
+
+[Service]
+Type=oneshot
+User=surebet-server
+Group=surebet-server
+ExecStart=/opt/surebet-server/current/deploy/housekeeping.sh
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/surebet-server/automat /var/lib/surebet-server/scanner /var/lib/surebet-server/fortuna \
+  /var/lib/surebet-server/tipos /var/lib/surebet-server/gateway /var/lib/surebet-server/receivers
+Nice=10
+IOSchedulingClass=idle

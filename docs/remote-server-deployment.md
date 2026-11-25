@@ -1,0 +1,415 @@
+# Remote-server nasadenie zberačov (Debian 13, `surebet-server`)
+
+Návod na samostatný Linux server, na ktorom bežia zberače kurzov, scanner a Inspector bez MacBooku.
+Vetva: `feat/remote-server-deployment` (ďalšie súvisiace vetvy `feat/remote-server-*`).
+
+> Stav dôkazov: všetko tu je **implementované a offline overené** (testy, mocky, kontajner Debian trixie),
+> ale **nič z toho ešte nebežalo na skutočnom serveri ani proti skutočným stávkovkám**. Čo treba overiť
+> naživo, je v časti [Živé overenie](#čo-treba-overiť-naživo). Trial `surebet-trial-*` z
+> `docs/fortuna-tipos-linux.md` ostáva nedotknutý; nový strom má vlastné cesty, používateľa a jednotky.
+
+## Architektúra
+
+```mermaid
+flowchart LR
+  subgraph prehliadače [Xvfb + Chromium, každý vlastný profil]
+    B1[browser@bet365<br/>CDP 9222 + Zap rozšírenie]
+    B2[browser@prematch<br/>CDP 9223]
+    B3[browser@tipsport-live<br/>bez CDP, feed rozšírenie]
+  end
+  A1[automat@bet365<br/>node main.mjs] -- CDP --> B1
+  A2[automat@prematch<br/>node main.mjs] -- CDP --> B2
+  B1 -- Zap rámce --> R1[bet365-receiver :8771]
+  A1 -- DOM telemetria / odmietnutie --> G
+  A2 -- odpovede stávkoviek --> G[cdp_gateway :8780]
+  B3 -- LE/LMEG --> R2[tipsport-receiver :8765]
+  F[fortuna :8770] & T[tipos :8772] & R1 & R2 & G -- /odds/v1 --> S[scanner]
+  F & T & R1 & R2 & G -- /odds/v1 + /api/status --> I[Inspector :8790]
+  M[monitor] -- status.json --> I
+```
+
+| Rola | Jednotka | Port (len 127.0.0.1) | Stávkovka / zdroj |
+|---|---|---|---|
+| Fortuna (natívne, bez zmeny) | `surebet-server-fortuna` | 8770 | `Fortuna` |
+| Tipos (natívne, bez zmeny) | `surebet-server-tipos` | 8772 | `Tipos` |
+| Bet365 prehliadač | `xvfb@bet365`, `browser@bet365` | CDP 9222, VNC 5901, displej :91 | – |
+| Bet365 automat (navigácia) | `automat@bet365` | – | DOM = len telemetria |
+| Bet365 príjem Zap | `surebet-server-bet365-receiver` | 8771 | `Bet365` LIVE + PREMATCH |
+| PREMATCH prehliadač | `xvfb@prematch`, `browser@prematch` | CDP 9223, VNC 5902, :92 | – |
+| PREMATCH automat | `automat@prematch` | – | Niké, DOXXbet, Tipsport, Synottip, Stake, (Chance) |
+| CDP brána | `surebet-server-gateway` | 8780 | `NikeSK`, `DOXXbet`, `TipsportSK/prematch-cdp`, `Synottip`, `Stake` |
+| Tipsport LIVE prehliadač | `xvfb@tipsport-live`, `browser@tipsport-live` | bez CDP, VNC 5903, :93 | – |
+| Tipsport LIVE príjem | `surebet-server-tipsport-receiver` | 8765 | `TipsportSK/live` |
+| Scanner | `surebet-server-scanner` | – | číta všetkých cez `/odds/v1` |
+| Inspector | `surebet-server-inspector` | 8790 | prehľad + záložka **Prevádzka** |
+| Monitor CPU/RAM | `surebet-server-monitor` | – | `/var/lib/surebet-server/monitor/status.json` |
+| Upratovanie | `surebet-server-housekeeping.timer` | – | dumpy a logy automatov, rotácia append-only súborov služieb |
+| VNC na požiadanie | `surebet-server-vnc@<inštancia>` | 5901–5903 | – |
+| Firewall (voliteľný) | `surebet-server-firewall` | – | loopback porty len root + služba |
+
+Jednotky (okrem `vnc@`) majú `PartOf=` a `WantedBy=surebet-server.target`: `surebetctl stop|start|restart`
+pôsobí na celý strom. Poradie: `xvfb@ → browser@ → automat@` (automat `Requires=` aj bránu, lebo bez nej
+nepozná zakázané stránky), receivery a brána pred scannerom a Inspectorom. Každá služba má
+pripravenosť `ExecStartPost=surebet-wait …` (X socket, CDP `/json/version`, HTTP `/healthz`,
+`/status`), takže závislá služba sa nespustí skôr. Fortuna/Tipos aj brána preto čakajú na
+neautentifikovaný `GET /healthz` (readiness), nie na `/odds/v1/sources` – ten by s `INGEST_REMOTE_TOKEN`
+vrátil 403 a systemd by zabil funkčný zberač. Receivery (`bet365`, `tipsport-live`) majú `/status`
+bez tokenu (kontroluje sa iba `Host`).
+
+### Prečo práve takto (overené voči kódu)
+
+- **Natívne Fortuna/Tipos ostávajú, ako sú** (`python -m surebet.ingestion serve`, ten istý príkaz ako v triale).
+- **Zber ostatných stávkoviek = existujúci Node/CDP automat z `main`** (`tools/bet365-cdp/main.mjs`).
+  Nepísali sme nové scrapery: automat dostal iba izolovaný dátový adresár (`SUREBET_DATA_DIR`,
+  `SUREBET_CONFIG`), `collect_all` (bez orezávania odpovedí), rešpektovanie `plan.disabled`, hlásenie
+  401/407/challenge a 413 ako chybu. Pôvodný panelový endpoint `/api/ingest` nahrádza
+  **CDP brána** (`surebet/cdp_gateway`), ktorá rovnaké volania prijme, smeruje ich podľa hostiteľa do
+  balíčkov `surebet/bookmakers/<kľúč>/cdp_source.py` a exportuje kontrakt `surebet-odds/1` na `/odds/v1`.
+- **Bet365 má vlastný profil**: prihlásenie, `standalone` plánovač a Zap rozšírenie; v histórii 4 okná
+  ≈ 3 jadrá (docs/bet365-cdp.md). Kurzy Bet365 berieme **len zo Zap rámcov** cez receiver 8771
+  (nie z DOM, nie z PulseScore). DOM odpovede automatu brána iba počíta (telemetria) a z
+  `__surebet_blocked` ukladá odmietnutie. Automat naviguje na `https://www.bet365.com`
+  (`SUREBET_BET365_ORIGIN` v `automat-bet365.env`; predvolene by išiel na `www.365365104.com`, kde
+  rozšírenie nezbiera) a rozšírenie má **automatický režim**: operátor ho raz zapne v popup okne
+  (uloží sa v profile), potom sa pasívny zber sám pripojí ku každej Bet365 karte, aj po recyklácii
+  kariet automatu. Po 401/403/429 alebo blokácii sa automaticky znova nepripojí, kým ho operátor
+  ručne nevypne a nezapne.
+- **Ostatné PREMATCH stránky zdieľajú jeden profil 9223**: jeden automat, pravidlá tempa sú v
+  zberačoch (≤ 1 req/s na stránku). Ak sa ukáže nespoľahlivosť, druhý profil = ďalšia inštancia
+  `browser@/automat@` s vlastným `browser-<meno>.env` a `automat-<meno>.env`.
+- **Tipsport LIVE**: tretí profil bez CDP portu (rozšírenie číta pasívne cez `chrome.debugger`
+  otvorenú kartu `/live`), receiver 8765. PREMATCH Tipsportu ide cez bránu ako zdroj `prematch-cdp`;
+  receiver vlastný PREMATCH exportuje ako nepoužiteľný, takže nevznikajú dvaja aktívni producenti.
+- **Xvfb + headed Chromium** (Debian balík `chromium`, ktorý stále podporuje `--load-extension`;
+  značkový Chrome 137+ ho zrušil). X server má MIT cookie (`/var/lib/surebet-server/x11/<inštancia>.xauth`),
+  žiadne `-ac` ani TCP.
+- **systemd, nie Docker**: trial už dokázal model (UMask, NoNewPrivileges, env 0600), prehliadač
+  potrebuje vlastný sandbox (Docker by ho vypol alebo vyžadoval privilegovaný kontajner).
+
+## Rozloženie na serveri
+
+| Cesta | Vlastník | Obsah |
+|---|---|---|
+| `/opt/surebet-server/releases/<rev>/` | root, len na čítanie | kód z `git archive`, vlastný `venv/`, `REVISION`, `pip-freeze.txt` |
+| `/opt/surebet-server/current` → `releases/<rev>` | root | aktívna verzia (atómový symlink) |
+| `/opt/surebet-server/previous` | root | rev na rollback |
+| `/opt/surebet-server/node/current` | root | Node 22.21.1 (SHA256 pin v `install.sh`) |
+| `/etc/surebet-server/*.env` | root 0600 | konfigurácia rolí (šablóny z `deploy/env`, nikdy sa neprepisujú) |
+| `/etc/surebet-server/secrets.env` | root 0600 | `CDP_INGEST_TOKEN` = `SUREBET_TOKEN` (vygenerované raz) |
+| `/etc/surebet-server/sources.conf` | root | zapnuté zdroje (jeden na riadok) – prežije reštart aj nasadenie |
+| `/etc/surebet-server/scanner-sources.env` | root | generuje `surebetctl` (`BOOKMAKERS`, `INGEST_REMOTE`) |
+| `/etc/surebet-server/extensions.env` | root | ID rozbalených rozšírení (`BET365_EXT_ID`, `TIPSPORT_EXT_ID`) |
+| `/var/lib/surebet-server/` | `surebet-server` 0700 | stav: `gateway/sites.json`, `locks/`, `profiles/<inštancia>/`, `automat/<meno>/`, `inspector/history`, `monitor/`, `fortuna/`, `tipos/`, `scanner/`, `x11/`, `vnc/` |
+| `/opt/surebet-server/extensions/` | root 0755 | kópie rozšírení z aktívnej verzie (stabilná cesta = stabilné ID); mimo stavu služby, lebo Chromium ich načíta s prihlásením |
+
+Kód je root-owned a služby ho nemôžu meniť (`ProtectSystem=strict`, zapisovať smú len svoj
+`ReadWritePaths`). Profily prehliadačov obsahujú prihlásenie – sú to tajomstvá.
+
+## Inštalácia (root, idempotentná)
+
+Lokálne (Mac, v tomto worktree) pripraví balík a vypíše presné príkazy; **server nekontaktuje**:
+
+```bash
+deploy/deploy.sh            # alebo deploy/deploy.sh <commit>; necommitnuté zmeny v balíku nie sú
+```
+
+Na serveri (prvýkrát):
+
+```bash
+scp /tmp/surebet-server-<rev>.tgz root@<server>:/root/
+ssh root@<server>
+sha256sum /root/surebet-server-<rev>.tgz          # porovnaj s výpisom deploy.sh
+mkdir -p /root/surebet-src && tar -xzf /root/surebet-server-<rev>.tgz -C /root/surebet-src
+bash /root/surebet-src/deploy/install.sh --firewall  # apt balíky, používateľ, adresáre, Node, šablóny
+bash /root/surebet-src/deploy/bin/surebet-release deploy <rev> /root/surebet-server-<rev>.tgz
+```
+
+`install.sh` voľby: `--skip-apt` (balíky už sú), `--skip-node` (bez automatov), `--firewall`
+(pripraví `/etc/surebet-server/firewall.nft`; aktivuje sa až `systemctl enable --now surebet-server-firewall`).
+Opakované spustenie nemení existujúce `.env`, `secrets.env`, `sources.conf` ani profily.
+
+Balíky: `python3 python3-venv chromium xvfb xauth x11vnc fonts-liberation fonts-dejavu-core curl
+ca-certificates xz-utils nftables`. Python ≥ 3.11 (Debian 13 má 3.13).
+
+## Nasadenie, aktualizácia, rollback
+
+```bash
+surebet-release deploy <rev> <balík.tgz>   # build do releases/.build-<rev>, venv, compileall,
+                                           # node --check, offline testy ako surebet-server → aktivácia
+surebet-release deploy <rev> <tgz> --no-self-test   # len núdzovo
+surebet-release releases                   # zoznam, * = current
+surebet-release rollback                   # na /opt/surebet-server/previous
+surebet-release rollback <rev>             # na konkrétnu verziu
+surebetctl deploy|rollback|releases …      # to isté cez surebetctl
+```
+
+Aktivácia: nainštaluje jednotky z `deploy/systemd` (zmaže zastarané `surebet-server-*`), skopíruje
+rozšírenia do `/opt/surebet-server/extensions` (do dočasného adresára, overí `manifest.json`, až potom
+atómovo prepne; pri chybe ostane stará kópia), prepíše `extensions.env`, atómovo prepne `current`,
+`daemon-reload` a reštartuje jednotky, ktoré sú `active`, a **vždy** aj tie, ktoré sú `failed` a zároveň
+`enabled` (`reset-failed` pred reštartom) – takže rollback vráti aj služby, ktoré zlá verzia nechala v
+`failed`, vrátane prehliadača a Xvfb (výnimky „nereštartuj“ platia len pre zdravé jednotky, inak by
+prehliadač ostal dole). Keď beží `surebet-server.target`, spustí aj zapnuté (`enabled`) jednotky, ktoré
+sú `inactive` – napr. automat, ktorý systemd zastavil cez `Requires=` po páde prehliadača; po
+`surebetctl stop` (target neaktívny) sa neaktívne jednotky nespúšťajú. `vnc@` (`static`, zapína ho len operátor)
+sa nikdy nevzkriesi; zlyhanie jednotky, ktorá sa nereštartuje (`vnc@`, vypnutá služba), sa nemaže a
+aktiváciu zastaví ako chyba (oprav ju alebo `systemctl reset-failed JEDNOTKA`). Zdravé prehliadače sa
+reštartujú len keď sa zmenilo ich rozšírenie (inak ostanú prihlásené). Aktivácia skončí chybou, ak je po
+5 s niektorá jednotka `failed`, nie je `active` (napr.
+`Type=simple` proces spadol a jednotka je v `activating (auto-restart)`) alebo má `NRestarts` > 0 (ručný
+reštart počítadlo vynuluje, takže každý automatický reštart v okne je pád); vtedy sa `prune` nespustí.
+`Type=oneshot` jednotky sa v tomto kroku nekontrolujú podľa `is-active` (po úspechu sú `inactive`), ich
+zlyhanie odhalí kontrola `failed`.
+Neúspešný build alebo test sa neaktivuje. Ponechá posledných 5 verzií, nikdy nezmaže `current` ani
+`previous`; revízia začínajúca bodkou sa odmietne (pracovné adresáre `.build-*`). Súbežné nasadenia
+blokuje `flock`.
+
+## Konfigurácia
+
+- Role: `/etc/surebet-server/<rola>.env` (šablóny `deploy/env/*.env.example`). Zmena = reštart danej jednotky.
+- Automaty: `/var/lib/surebet-server/automat/<meno>/config.json` (predvolené `deploy/automat/*.json`
+  sa skopírujú iba ak chýbajú). PREMATCH automat **musí mať `"collect_all": true`** – orezané odpovede
+  balíčky odmietnu (`parse_error`). `ExecStartPre` overí `SUREBET_REQUIRE_PLAN=1` (bez neho jednotka
+  odmietne štart – fail closed), JSON, neprázdne `sites` a token.
+- `SUREBET_REQUIRE_PLAN=1` (v oboch `automat-*.env`): automat sa vopred hlási do režimu brány – do
+  prvého platného plánu (max. 30 s starý, so zoznamom `disabled`) nezbiera **nič** a bez čerstvého
+  plánu zakáže všetko. Bez premennej sa do režimu brány prepne až plánom, ktorý `disabled` obsahuje
+  (starý panel sa správa ako doteraz). Miestne odmietnutia si automat pamätá v
+  `automat/<meno>/denied.json`; zruší ich až plán brány postavený po tom, čo brána hlásenie naozaj
+  prevzala (`accepted`/`site_disabled` v odpovedi `__surebet_blocked`), teda operátor cez
+  `surebetctl resume <stránka>`. Neprevzaté hlásenie zákaz neruší ani keď stránka v `disabled` je –
+  hlásenie sa doručuje ďalej a zber sa bez vedomia brány neobnoví.
+- Scanner: `scanner.env` drží bezpečné predvoľby (PulseScore vypnutý, `LIVE_ENABLED=0`, všetky
+  `TELEGRAM_*` prázdne, `MATCH_*=0`, `INGEST_REQUIRE_REMOTE=1`); `BOOKMAKERS`/`INGEST_REMOTE` prepisuje
+  `scanner-sources.env`. `INGEST_REQUIRE_REMOTE=1` = scanner odmietne (log + adaptér sa nespustí) každú
+  stávkovku v `BOOKMAKERS`, ktorá nemá `INGEST_REMOTE` a zbierala by priamo v procese scanneru – na
+  serveri tak nevznikne druhý producent popri službe `fortuna`/`tipos`.
+- `INGEST_REMOTE` podporuje viac producentov jednej stávkovky oddelených `|`
+  `tipsport=http://127.0.0.1:8765|http://127.0.0.1:8780`). Rovnaký zdroj (`bookmaker/source`) z dvoch
+  URL scanner aj Inspector označia `duplicate_producer` a zdroj je nepoužiteľný. Vlastníctvo zdroja drží
+  posledná úspešná odpoveď `/sources` daného producenta: jeho výpadok (timeout, 503) duplicitu nezruší,
+  takže sa kurzy druhého producenta nevrátia do arbitráže – vyvráti ju až úspešná odpoveď bez zdroja.
+- Jeden aktívny producent na stávkovku a režim: brána (`serve --state-dir /var/lib/surebet-server/gateway`),
+  receivery aj in-process adaptéry držia `flock` v `INGEST_LOCK_DIR=/var/lib/surebet-server/locks`;
+  názov zámku je `<Stávkovka>-<prematch|live>.lock` (napr. `TipsportSK-live.lock` drží tipsport receiver,
+  `Bet365-live.lock` a `Bet365-prematch.lock` bet365 receiver). Scanner berie režimy z postaveného adaptéra
+  (konfigurácia), takže `FORTUNA_LIVE=0`/`TIPOS_LIVE_SEC=0` nedrží `FortunaSK-live.lock`/`Tipos-live.lock`
+  a LIVE receiver tej istej stávkovky môže bežať popri ňom. Druhý proces skončí kódom 1 a
+  `StartLimitBurst` zastaví nekonečné reštarty.
+- Tipsport PREMATCH: kurzy pre arbing idú **len** z brány ako zdroj `prematch-cdp`; natívny PREMATCH
+  snapshot receivera 8765 je označený `usable=false`, takže nevzniká konflikt `multiple_producers`.
+- `REFERENCE_ONLY_BOOKS` (predvolene `bet365`): tip s nohou Bet365 je len **predbežný**
+  (`reference_only`), nikdy potvrdený – kým operátor `REFERENCE_ONLY_BOOKS` v `scanner.env` nevyprázdni.
+  `PRIVATE_BOOKS` (predvolene `stake`) chodia len do súkromných chatov (`ALERT_CHAT_IDS`), nikdy do
+  platenej skupiny.
+
+## Zapnutie a vypnutie zdrojov
+
+Želaný stav je v `/etc/surebet-server/sources.conf` a platí aj po reštarte servera.
+
+```bash
+surebetctl sources                      # čo je zapnuté
+surebetctl enable fortuna tipos         # natívne (jednotka na zdroj)
+surebetctl enable nike doxxbet          # stránky CDP brány (spustí aj prehliadač/automat prematch)
+surebetctl enable tipsport              # Tipsport PREMATCH cez bránu
+surebetctl enable chance                # doplnok Tipsportu (len s tipsport; identita TipsportSK)
+surebetctl enable tipsport-live         # Tipsport LIVE profil + receiver
+surebetctl enable bet365                # Bet365 profil + automat + receiver
+surebetctl disable stake                # vypne a zapíše stav (odmietnutie brány ponechá)
+surebetctl resume nike                  # jediná cesta z odmietnutia (denied/rate_limited/auth_required/challenge)
+surebetctl apply                        # zosúladí jednotky, stavy brány a scanner-sources.env
+surebetctl core on                      # monitor, Inspector, housekeeping
+surebetctl scanner on|off
+surebetctl start|stop|restart           # celý surebet-server.target (graceful: SIGINT/SIGTERM, TimeoutStopSec)
+surebetctl status                       # jednotky + stav stránok + ingest podľa Inspectora + alarmy
+surebetctl logs surebet-server-gateway.service 200
+```
+
+Zdroje: `fortuna tipos bet365 tipsport-live` (jednotky) a `nike doxxbet tipsport synottip stake chance`
+(stránky brány). Vypnutá stránka brány ide do `plan.disabled` a automat na ňu nepošle ani jednu požiadavku.
+
+Semantika (každá zmena beží pod jedným `flock` – `sources.conf` → stav brány → jednotky →
+`scanner-sources.env` – takže súbežné `enable`/`disable` sa neprepíšu):
+
+| Príkaz | Stránka `enabled`/`disabled`/bez záznamu | Stránka v odmietnutí (`denied`, `rate_limited`, `auth_required`, `challenge`) |
+|---|---|---|
+| `enable` | prepne na `enabled` | **nemení**, vypíše upozornenie a vráti kód 3 → použi `resume` |
+| `disable` | prepne na `disabled` | ponechá odmietnutie (vypísané na stderr), kód 0 |
+| `resume` | `enabled` = no-op; `disabled` = kód 3 → použi `enable` | prepne na `enabled` (jediná cesta) |
+
+`enable` teda nikdy nezmaže čerstvé odmietnutie (403/429/výzva), ktoré zberač práve nahlásil.
+Odmietnutie, ktoré automat doručí až po `disable`, sa zapíše aj do vypnutej stránky; neskorší
+`enable` ho preto tiež nezmaže.
+
+## Odmietnutie prístupu (403/429/challenge/prihlásenie)
+
+Zberače rozlišujú technické chyby (timeout, 5xx, zatvorená karta → bežné opakovanie a
+`Restart=on-failure`) od odmietnutia. Odmietnutie automat nahlási bráne značkou `__surebet_blocked`:
+
+| Signál | Stav stránky | Čo sa deje |
+|---|---|---|
+| HTTP 403 / neznámy | `denied` | stránka v `plan.disabled`, zdroj nepoužiteľný, žiadne ďalšie požiadavky |
+| HTTP 429 | `rate_limited` | to isté |
+| HTTP 401/407, prihlásenie | `auth_required` | to isté |
+| HTML namiesto API, výzva/CAPTCHA | `challenge` | to isté; Bet365 automat sa zastaví a čaká |
+
+Stav sa ukladá do `/var/lib/surebet-server/gateway/sites.json` (atómovo) a platí po reštarte
+služby aj servera. Zberač zapíše odmietnutie aj stránke vypnutej operátorom (`disabled`), aby ho
+neskorší `enable` bez `resume` nezmazal; už zapísané odmietnutie neprepíše. Ak sa súbor nedá
+zapísať, brána odmietnutie drží len v pamäti (do reštartu, aj keď operátor medzitým obnoví zálohu
+bez tejto stránky) a odpovie `503 {"error": "denial_not_persisted"}` – automat si svoj miestny záznam
+ponechá a hlásenie opakuje; po oprave súboru sa ďalší pokus uloží bez reštartu brány, a to prvé
+podržané odmietnutie (neskoršie 429 neprepíše pôvodné 403). Nič sa neobchádza (žiadne proxy, rotácia,
+rýchlejšie tempo). Návrat po ručnej kontrole (VNC):
+
+```bash
+surebetctl resume nike      # stránka brány
+surebetctl resume bet365    # + reštart automat@bet365
+```
+
+## Prehliadače, profily, rozšírenia, VNC
+
+- Profil: `/var/lib/surebet-server/profiles/<inštancia>/chromium`, `HOME` tiež v profile.
+- Rozšírenia: aktívna verzia sa kopíruje do `/opt/surebet-server/extensions/{bet365-zap,tipsport-feed}`
+  (`root 0755`, mimo stavu služby – strom v `/var/lib/surebet-server` by služba mohla vymeniť, hoci ho
+  Chromium načíta s prihlásením);
+  ID = sha256 cesty (`extensions.env`) a receivery prijímajú iba tento `Origin`. V kontajneri Debian 13
+  (Chromium 156 z Debianu, bez siete) overené: `--load-extension` načíta rozšírenie a jeho ID sa zhoduje
+  s výpočtom `surebet-release`; CDP aj VNC počúvajú iba na 127.0.0.1; X bez cookie odmietne klienta.
+- Sandbox Chromium ostáva zapnutý. Deployed `surebet-browser` **odmietne** akýkoľvek
+  `--no-sandbox`, `--disable-setuid-sandbox`, `--disable-seccomp-filter-sandbox` či
+  `--disable-namespace-sandbox` v `BROWSER_EXTRA_FLAGS` (skončí kódom 1 so slovenskou hláškou), takže
+  sa nedá obísť ani konfiguráciou. Na Debiane sandbox využíva neprivilegované user namespaces (SUID
+  balík `chromium-sandbox` pod `NoNewPrivileges` nefunguje, preto sa neinštaluje).
+  `surebet-browser` pred štartom skúsi `unshare -U true` a bez user namespaces prehliadač nespustí.
+  Kontrola na serveri: `runuser -u surebet-server -- unshare -U true && echo ok`, potom `chrome://sandbox`
+  cez VNC. (Proxmox jadro ich kvôli neprivilegovaným LXC bežne povoľuje – predpoklad, neoverené.)
+- VNC na požiadanie (heslo náhodné, vypíše sa raz, počúva iba 127.0.0.1):
+
+```bash
+surebetctl vnc bet365 on            # vypíše heslo a tunel
+ssh -N -L 5901:127.0.0.1:5901 root@<server>   # na Macu; potom VNC klient na localhost:5901
+surebetctl vnc bet365 off
+```
+
+  S aktívnym firewallom sa na loopback porty dostane iba root a `surebet-server` – tunel teda
+  otváraj ako `root@`. Bet365 prihlásenie robí iba operátor ručne cez VNC; heslá sa nikam neukladajú.
+  V tom istom VNC sedení raz zapni v popup okne Bet365 rozšírenia „Automatický režim (server)“.
+  Tipsport LIVE: cez VNC otvor `https://www.tipsport.sk/live` v profile `tipsport-live`.
+
+## Monitoring
+
+- **Inspector** `ssh -N -L 8790:127.0.0.1:8790 root@<server>` → `http://127.0.0.1:8790`, záložka
+  **Prevádzka** (`/api/ops`): stav zberačov a stránok brány, PREMATCH/LIVE po stávkovkách, posledný
+  úspešný zber a prijatie, vek dát, počty športov/zápasov/trhov/kurzov, odmietnuté dáta, konflikty
+  producentov a CPU/RAM jednotiek z monitora (`/api/host`).
+- `ingesting` = zdroj je použiteľný **a** má aspoň jeden práve platný kurz (otvorený trh, ktorý nie je po
+  `max_age`, s aspoň jedným ponúkaným výsledkom). Bežiaca služba, `/healthz`, heartbeat ani prijaté zápasy
+  nie sú dôkaz kurzov. `last_batch` v Prevádzke je čas poslednej dávky práve toho zdroja.
+- Monitor (`surebet-host-status/1`) každých 15 s číta zo systemd `MemoryCurrent/Peak/Max`, CPU
+  (% jedného jadra), stav jednotiek, disk `/var/lib/surebet-server`, záťaž hosta; alarmy pri blízkom
+  `MemoryMax`, málo disku, `failed` jednotke.
+- Priamo: `curl -s 127.0.0.1:8780/api/status` (brána), `python -m surebet.ingestion status`.
+
+## Zdroje: namerané vs. odhad
+
+Namerané (2 h PREMATCH trial na tomto serveri, 50ee906): Fortuna 719 MB špička / 16 CPU-min,
+Tipos 1,5 GB / 6 CPU-min, scanner 1,2 GB / ~54 % jadra, dashboard ~2,06 GB, história 1,3 MB/min.
+Historicky (Windows, docs/bet365-cdp.md): Bet365 Chrome 4 okná ≈ 3 jadrá, 3,4 → 6,6 GB za 40 min.
+
+Limity v jednotkách (`MemoryHigh`/`MemoryMax`/`CPUQuota`): browser@bet365 a @prematch 3G/5G/150 %,
+@tipsport-live 1,5G/2,5G/100 %, xvfb@ –/1G, automat@ 512M/1G, brána 1G/2G, receivery 512M/1G,
+Fortuna 1G/2G, Tipos 2G/3G, scanner 2G/3G, Inspector 3G/4G, monitor 256M/512M.
+
+**Odhad** (nie meranie) plnej prevádzky: 8–14 GB RAM a 3–4 jadrá v ustálenom stave; súčet všetkých
+`MemoryMax` (~33 GB) prevyšuje voľnú pamäť hostiteľa (31 GiB, z toho 16–19 GB cudzie záťaže), preto
+zapínaj zdroje postupne podľa etáp nižšie a sleduj `MemoryPeak` v Prevádzke. Disk: história Inspectora
+≤ 256 MB/stávkovku a 7 dní, pod 1 GB voľna sa nezapisuje; profily prehliadačov 0,5–2 GB každý (odhad).
+
+## Logy a disk
+
+journald (hostiteľ `SystemMaxUse=200M`), jednotky `LogRateLimitIntervalSec=30s`/`Burst=1000`.
+`housekeeping.timer` (každú hodinu): v `automat/*` maže `dumps/ shots/ record/` staršie ako 3 dni,
+drží ich pod `SUREBET_AUTOMAT_LIMIT_MB` (200 MB) a rotuje `*.log` nad 20 MB. Ďalej rotuje append-only
+`*.jsonl` a `*.log` v pracovných adresároch služieb (`scanner/`, `fortuna/`, `tipos/`, `gateway/`,
+`receivers/*`): nad `SUREBET_JSONL_LIMIT_MB` (50 MB) premenuje na `<súbor>.1` (jedna kópia). Súbory
+stavu (`sent.json`, `state.json`, `sites.json`, `ingest_status.json`, `*.lock`) sa nedotýka. Rotácia
+premenovaním je bezpečná, lebo tieto zápisy otvárajú súbor v režime `a` pri každom zápise (napr.
+`blocked_stats.jsonl` v `main.py`, `tips_tracking.jsonl` v `tracker.py`) – držaný deskriptor by inak
+písal do zmazaného súboru. Ale `live_research.jsonl` si scanner rotuje sám pri 80 MB a Inspector
+históriu drží inde (`--retain-*`).
+Cache prehliadača `--disk-cache-size` 256 MB.
+
+## Bezpečnosť
+
+- Všetko počúva na `127.0.0.1`; brána odmietne štart bez `CDP_INGEST_TOKEN` (prehliadač navštevuje cudzie
+  stránky, ktoré by inak mohli poslať falošné kurzy na localhost). `/odds/v1` mimo loopbacku iba s tokenom.
+- Voliteľný nftables firewall: loopback porty 5901–5903, 8765, 8770–8772, 8780, 8790, 9222, 9223 smú
+  použiť iba root a `surebet-server` (CDP port by inak dal ktorémukoľvek lokálnemu procesu ovládanie
+  prihláseného prehliadača).
+
+  Jednotka je `After=nftables.service`, `PartOf=nftables.service` a
+  `ReloadPropagatedFrom=nftables.service`, takže `systemctl reload nftables` (a štart `nftables.service`)
+  pravidlo znovu aplikuje (`ExecReload`). To funguje **len ak hostiteľ používa `nftables.service`**.
+  Ak hostiteľský ruleset spravuje niečo iné (Proxmox `pve-firewall`/`proxmox-firewall`, Docker,
+  Tailscale) a pri reloade robí `flush ruleset`, tabuľka `inet surebet_server` zmizne aj keď je naša
+  oneshot jednotka `active` (systemd ju neznovu spustí). Vtedy po každom takom reloade over
+  `nft list table inet surebet_server` a obnov ju `systemctl reload surebet-server-firewall` (alebo
+  pravidlo vlož priamo do hostiteľského rulesetu). **Live overenie na serveri.**
+- `UMask=0077`, `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`
+  (X jednotky zdieľajú `/tmp` cez `JoinsNamespaceOf`; `xvfb@` si v súkromnom `/tmp` vytvorí
+  `/tmp/.X11-unix` cez `ExecStartPre=!/usr/bin/install -d -m 1777 …` – `!` elevuje iba credentials,
+  namespace ostáva súkromný, kým `+` by ho opustil), tajomstvá 0600, žiadne tokeny v logoch.
+
+## Etapové testovanie na serveri
+
+Každú etapu spúšťa až schválenie používateľa. Pri 403/429/výzve etapu zastav a zapíš okolnosti.
+
+0. **Bez stávkoviek**: `install.sh`, `surebet-release deploy` (vrátane offline testov na serveri),
+   `systemd-analyze verify /etc/systemd/system/surebet-server*`. Ak beží trial `surebet-trial-*`,
+   najprv ho zastav (porty 8770/8772/8790). Potom `surebetctl core on`, Inspector cez tunel, monitor
+   alarmy. Replay bez stávkoviek: `python -m surebet.inspector.devsource --port 18770 --replay fortuna`
+   (voľný port, dočasný pracovný adresár).
+1. **Fortuna + Tipos** (natívne, už overené v triale): trial `surebet-trial-*` najprv zastaviť
+   (dva producenti tej istej stávkovky = konflikt), potom `surebetctl enable fortuna tipos`,
+   `surebetctl scanner on`; skontroluj Prevádzku (`ingesting`, vek, počty).
+2. **Prehliadač bez stávkovky**: `systemctl start surebet-server-browser@prematch`, VNC, over sandbox
+   (`chrome://sandbox`), CDP len na loopbacku (`ss -tlnp`).
+3. **Jedna stránka brány** (napr. `nike`): `surebetctl enable nike`, sleduj `/api/status`, Prevádzku,
+   odmietnuté dáta a CPU/RAM 30 min.
+4. **Ostatné PREMATCH stránky** postupne: `doxxbet`, `tipsport` (+`chance`), `synottip`, `stake`.
+5. **Bet365**: `surebetctl enable bet365`, `surebetctl vnc bet365 on`, ručné prihlásenie, zapni
+   automatický režim rozšírenia, over `curl 127.0.0.1:8771/status` (Zap rámce, PREMATCH potvrdenia)
+   a že karty automatu majú v popup označenie „(auto)“ – súbeh `chrome.debugger` a CDP klienta
+   automatu na tej istej karte nie je overený (offline len logika rozšírenia s atrapou `chrome` API).
+6. **Tipsport LIVE**: `surebetctl enable tipsport-live`, VNC → `/live`, receiver `CONNECTED`.
+7. **Scanner LIVE** (`LIVE_ENABLED=1` v `scanner.env`) a nakoniec Telegram (`TELEGRAM_*`), až po
+   samostatnom schválení.
+
+## Čo treba overiť naživo
+
+Prístup zo serverovej IP (geoblokácia, podmienky, výzvy), Chromium sandbox na Proxmox jadre,
+`--load-extension` v Debian `chromium` na x86_64 serveri (lokálne overené iba arm64 v kontajneri), správanie Bet365 prihlásenia po reštarte (profil), súbeh Zap
+rozšírenia s CDP automatom na kartách `www.bet365.com`, skutočná
+spotreba prehliadačov, rýchlosť zberu a pokrytie pri 1 req/s, Tipsport LIVE na Linuxe, reálny formát
+odpovedí stávkoviek voči nahratým fixtures, Node SHA256 pre `linux-x64` pri prvej inštalácii.
+
+## Riešenie problémov
+
+- `Address already in use` → `ss -tlnp`; cudzí proces nezabíjaj (napr. 0.0.0.0:8787 patrí inej službe).
+- Druhý producent: v logu `producent už beží (PID …, zámok …)` → zastav duplicitnú jednotku. Trial
+  `surebet-trial-*` zámky nepoužíva a obsadzuje porty 8770/8772/8790 (`Address already in use`) – pred
+  etapou 1 ho zastav.
+- Automat sa nespustí (`ExecStartPre`) → skontroluj `automat/<meno>/config.json` a `secrets.env`.
+  Po upgrade z verzie bez `SUREBET_REQUIRE_PLAN` doplň do `/etc/surebet-server/automat-<meno>.env`
+  `SUREBET_REQUIRE_PLAN=1` – jednotka bez neho zámerne neštartuje (zber bez plánu brány by obchádzal zákazy).
+- Stránka v `denied/challenge` → VNC, kontrola, `surebetctl resume <stránka>`; neobchádzaj.
+  `surebetctl enable` odmietnutie nezmaže (vráti kód 3 a povie použiť `resume`) – to je zámer.
+- Po rollbacku ostala služba `failed` → nová verzia reštartuje aj `failed`+`enabled` jednotky; ak
+  zlyháva na obsadenom porte, pozri `ss -tlnp` a log jednotky. `surebetctl apply` zosúladí zvyšok.
+- X socket po štarte `xvfb@`: `journalctl -u surebet-server-xvfb@<inštancia>`; jednotka si vytvára
+  `/tmp/.X11-unix` v súkromnom `/tmp` – ak v logu chýba, skontroluj `ExecStartPre` (`install -d`).
+- `BROWSER_EXTRA_FLAGS` s `--no-sandbox` → `surebet-browser` odmietne štart (kód 1). Odstráň prepínač;
+  sandbox je podmienka prevádzky.
+- Pomalé stránky v prekrytých oknách → prepínače proti throttlingu sú v `surebet-browser`.
+- SQLite chyba → vlastník, práva, disk; databázu nemaž.

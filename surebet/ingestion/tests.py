@@ -6,6 +6,7 @@ Spustenie: python -m surebet.ingestion.tests
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 from dataclasses import replace
@@ -824,6 +825,188 @@ def test_wire_remote() -> None:
     assert wire.respond(far2, "/odds/v1/sources", {}) == (200, [{"bookmaker": "BookA", "source": "prematch"}])
 
 
+def test_wire_multi_producer() -> None:
+    """Viac producentov jednej stávkovky ("a|b"): rôzne zdroje sa sčítajú, výpadok jedného nezastaví
+    druhý a ten istý zdroj od dvoch producentov je nepoužiteľný (duplicate_producer)."""
+    clock = Clock(1000.0)
+    live_store, cdp_store = OddsStore(clock), OddsStore(clock)
+    live_store.apply(snap([fix("lv", [winner3("w", 2.0, 3.0, 4.0)], 1000.0, live=True)], 1000.0, source="live"))
+    cdp_store.apply(snap([fix("pm", [winner3("w", 2.1, 3.4, 3.6)], 1000.0)], 1000.0, source="prematch-cdp"))
+    routes = {"receiver": Loopback(live_store), "gateway": Loopback(cdp_store)}
+
+    class Router:
+        def get(self, url, **kw):
+            return routes[url.split("/")[2].split(":")[0]].get(url, **kw)
+    info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+    near = OddsStore(clock)
+    remote = runtime.Runner(wire.RemoteAdapter(info, "http://receiver:8765|http://gateway:8780", clock=clock,
+                                               http=Router()), near)
+    remote.pump()
+    views = {v.source: v for v in near.sources("BookA")}
+    assert set(views) == {"live", "prematch-cdp"} and all(v.usable for v in views.values())
+    # brána padla: LIVE z receivera tečie ďalej, chyba je v stave adaptéra
+    routes["gateway"].down = True
+    live_store.apply(snap([fix("lv", [winner3("w", 2.2, 3.0, 4.0)], 1001.0, live=True)], 1001.0, seq=2,
+                          source="live"))
+    clock.t = 1001.0
+    remote.pump()
+    assert near.sources("BookA")
+    assert {v.source: v for v in near.sources("BookA")}["live"].fixtures[0].markets[0].selections[0].price == 2.2
+    assert "gateway:8780" in remote.adapter.status()["error"]
+    # chybná konfigurácia: aj brána vyrába "live" -> zdroj sa nepoužije, kým duplicita trvá
+    routes["gateway"].down = False
+    cdp_store.apply(snap([fix("lv", [winner3("w", 9.0, 9.0, 9.0)], 1001.0, live=True)], 1001.0, source="live"))
+    remote.pump()
+    dup = {v.source: v for v in near.sources("BookA")}["live"]
+    assert not dup.usable and any("duplicate_producer" in r for r in dup.reasons)
+    assert dup.fixtures[0].markets[0].selections[0].price == 2.2      # číta sa len prvý producent
+    assert bridge.export(near, "BookA", True, clock.t)[0] == []
+    # duplicita oprávnená, LIVE znova použiteľný; potom duplicita + prvý producent na /changes neodpovedá:
+    # stará použiteľná dávka nesmie prežiť do ttl, zdroj sa hneď vyprázdni a po náprave príde snímka
+    import requests
+    clean = OddsStore(clock)
+    clean.apply(snap([fix("pm", [winner3("w", 2.1, 3.4, 3.6)], 1001.0)], 1001.0, source="prematch-cdp"))
+    routes["gateway"] = Loopback(clean)
+    remote.pump()
+    assert {v.source: v for v in near.sources("BookA")}["live"].usable
+    receiver = routes["receiver"]
+
+    class Flaky(Loopback):
+        def get(self, url, **kw):
+            if url.endswith("/changes"):
+                raise requests.ReadTimeout("pomalý receiver")
+            return super().get(url, **kw)
+    routes["receiver"], routes["gateway"] = Flaky(live_store), Loopback(cdp_store)
+    remote.pump()
+    dup = {v.source: v for v in near.sources("BookA")}["live"]
+    assert not dup.usable and not dup.fixtures and any("duplicate_producer" in r for r in dup.reasons), dup
+    routes["receiver"], routes["gateway"] = receiver, Loopback(clean)
+    remote.pump()
+    live = {v.source: v for v in near.sources("BookA")}["live"]
+    assert live.usable and live.fixtures[0].markets[0].selections[0].price == 2.2, live
+
+
+def test_wire_duplicate_survives_source_error() -> None:
+    """Duplicita zdroja sa nesmie vytratiť výpadkom `/sources` jedného z producentov: vlastníctvo drží
+    posledná úspešná odpoveď, takže kurzy druhého producenta nejdú do arbitráže, kým ju nevyvráti."""
+    import requests
+    clock = Clock(1000.0)
+    live_store, cdp_store = OddsStore(clock), OddsStore(clock)
+    live_store.apply(snap([fix("lv", [winner3("w", 2.0, 3.0, 4.0)], 1000.0, live=True)], 1000.0, source="live"))
+    cdp_store.apply(snap([fix("lv", [winner3("w", 9.0, 9.0, 9.0)], 1000.0, live=True)], 1000.0, source="live"))
+    routes = {"receiver": Loopback(live_store), "gateway": Loopback(cdp_store)}
+
+    class Router:
+        def get(self, url, **kw):
+            return routes[url.split("/")[2].split(":")[0]].get(url, **kw)
+
+    class NoSources(Loopback):
+        def get(self, url, **kw):
+            if url.endswith("/odds/v1/sources"):
+                raise requests.ReadTimeout("pomalý receiver")
+            return super().get(url, **kw)
+
+    info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+    near = OddsStore(clock)
+    remote = runtime.Runner(wire.RemoteAdapter(info, "http://receiver:8765|http://gateway:8780", clock=clock,
+                                               http=Router()), near)
+    view = lambda: {v.source: v for v in near.sources("BookA")}["live"]      # noqa: E731
+    remote.pump()
+    assert not view().usable and any("duplicate_producer" in r for r in view().reasons), view().reasons
+    routes["receiver"] = NoSources(live_store)      # /sources jedného producenta raz nevypovie
+    remote.pump()
+    assert not view().usable and any("duplicate_producer" in r for r in view().reasons), view().reasons
+    assert bridge.export(near, "BookA", True, clock.t)[0] == []
+    assert view().fixtures[0].markets[0].selections[0].price == 2.0      # číta sa len prvý vlastník
+    routes["receiver"] = Loopback(live_store)
+    remote.pump()
+    assert not view().usable, "duplicita platí, kým ju úspešná odpoveď nevyvráti"
+    clean = OddsStore(clock)                        # brána už "live" nevyrába
+    clean.apply(snap([fix("pm", [winner3("w", 2.1, 3.4, 3.6)], 1000.0)], 1000.0, source="prematch-cdp"))
+    routes["gateway"] = Loopback(clean)
+    remote.pump()
+    assert view().usable and view().fixtures[0].markets[0].selections[0].price == 2.0, view()
+    assert [e.id for e in bridge.export(near, "BookA", True, clock.t)[0]] == ["BookA:lv"]
+
+
+def test_producer_lock() -> None:
+    """Druhý proces s tou istou stávkovkou a režimom sa nespustí; iný režim/stávkovka áno."""
+    import subprocess
+    import sys
+    from . import locks
+    probe = ("import sys; from surebet.ingestion import locks\n"
+             "try:\n    locks.hold(sys.argv[2], sys.argv[3], sys.argv[1])\nexcept SystemExit as e:\n"
+             "    print(e); sys.exit(3)\n")
+    root = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory() as tmp:
+        assert locks.hold("BookA", "prematch", "") is None                  # bez adresára = bez zámku
+        try:
+            path = locks.hold("BookA", "prematch", tmp)
+            assert path is not None and path.read_text() == str(os.getpid())
+            run_probe = lambda *a: subprocess.run([sys.executable, "-c", probe, tmp, *a], cwd=root,  # noqa: E731
+                                                  capture_output=True, text=True, timeout=30)
+            busy = run_probe("BookA", "prematch")
+            assert busy.returncode == 3 and str(os.getpid()) in busy.stdout, busy
+            assert run_probe("BookA", "live").returncode == 0
+            assert run_probe("BookB", "prematch").returncode == 0
+            try:
+                locks.hold("BookA", "both", tmp)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("neznámy režim musí zlyhať")
+        finally:
+            locks.release_all()
+        assert run_probe("BookA", "prematch").returncode == 0                # po uvoľnení voľné
+
+
+def test_runner_locks_only_producers() -> None:
+    """Scanner ako čitateľ exportu nedrží zámok producenta (inak by zhodil bránu/receiver tej stávkovky);
+    s INGEST_REQUIRE_REMOTE sa natívny adaptér bez INGEST_REMOTE v scanneri vôbec nespustí. Zámky berie
+    z režimov postaveného adaptéra (konfigurácia): FORTUNA_LIVE=0 / TIPOS_LIVE_SEC=0 nesmie držať LIVE
+    zámok, ten patrí LIVE receiveru tej istej stávkovky (zámky kľúčované stávkovkou – Tipos, FortunaSK)."""
+    from .. import config
+    from . import locks
+    saved = (config.INGEST_LOCK_DIR, config.INGEST_REMOTE, config.INGEST_REQUIRE_REMOTE, config.FORTUNA_LIVE,
+             config.TIPOS_LIVE_SEC, dict(runtime._RUNNERS))
+    real_hold = locks.hold
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            config.INGEST_LOCK_DIR, config.INGEST_REMOTE, config.INGEST_REQUIRE_REMOTE = tmp, {}, True
+            runtime._RUNNERS.clear()
+            r = runtime.runner("nike")                       # build() = RemoteAdapter na CDP bránu
+            assert isinstance(r.adapter, wire.RemoteAdapter) and not list(Path(tmp).glob("*.lock"))
+            try:
+                runtime.runner("fortuna")                    # natívny producent by bežal v scanneri
+            except SystemExit as e:
+                assert "INGEST_REQUIRE_REMOTE" in str(e)
+            else:
+                raise AssertionError("INGEST_REQUIRE_REMOTE=1 musí odmietnuť adaptér v procese")
+            assert "fortuna" not in runtime._RUNNERS and not list(Path(tmp).glob("*.lock"))
+            config.INGEST_REQUIRE_REMOTE = False
+            requested = []
+            locks.hold = lambda bm, mode, d=None: requested.append((bm, mode))    # len zámky, ktoré si runner vypýta
+            config.FORTUNA_LIVE = False
+            runtime.runner("fortuna")
+            assert runtime.registry.infos()["fortuna"].live                       # statické INFO LIVE hlási
+            assert requested == [("FortunaSK", "prematch")], requested            # adaptér LIVE nevyrába
+            config.TIPOS_LIVE_SEC = 0.0
+            runtime.runner("tipos")
+            assert requested == [("FortunaSK", "prematch"), ("Tipos", "prematch")], requested
+            config.TIPOS_LIVE_SEC = 3.0
+            runtime._RUNNERS.clear()
+            requested.clear()
+            runtime.runner("tipos")
+            assert requested == [("Tipos", "prematch"), ("Tipos", "live")], requested
+        finally:
+            locks.hold = real_hold
+            locks.release_all()
+            config.INGEST_LOCK_DIR, config.INGEST_REMOTE, config.INGEST_REQUIRE_REMOTE = saved[:3]
+            config.FORTUNA_LIVE, config.TIPOS_LIVE_SEC = saved[3], saved[4]
+            runtime._RUNNERS.clear()
+            runtime._RUNNERS.update(saved[5])
+
+
 def test_wire_http() -> None:
     """Skutočný HTTP server na localhoste (náhodný port) vrátane tokenu."""
     import requests
@@ -834,6 +1017,7 @@ def test_wire_http() -> None:
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}"
         assert requests.get(url + "/odds/v1/sources", timeout=5).status_code == 403
+        assert requests.get(url + "/healthz", timeout=5).json() == {"ok": True}    # bez tokenu, bez kurzov
         info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
         near = OddsStore()
         runtime.Runner(wire.RemoteAdapter(info, url, token="s3cret"), near).pump()

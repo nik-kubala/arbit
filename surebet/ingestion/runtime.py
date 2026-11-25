@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from .. import providers as _providers   # legacy UNMAPPED počítadlá do ingest_status.json (WP3.4/K6)
-from . import bridge, coverage, registry
+from . import bridge, coverage, locks, registry
 from .adapter import Adapter
 from .store import OddsStore
 
@@ -112,8 +112,21 @@ def runner(key: str) -> Runner:
             url = config.INGEST_REMOTE.get(key)
             if url and key not in registry.infos():
                 raise SystemExit(f"INGEST_REMOTE: neznámy adaptér {key!r}")
-            adapter = (RemoteAdapter(registry.infos()[key], url, config.INGEST_REMOTE_TOKEN) if url
-                       else registry.build(key))
+            if url:
+                adapter = RemoteAdapter(registry.infos()[key], url, config.INGEST_REMOTE_TOKEN)
+            else:
+                adapter = registry.build(key)
+                # Čitateľ cudzieho exportu (balíky so zberom mimo procesu vracajú RemoteAdapter) nie je
+                # producent; zámok drží len adaptér, ktorý zbiera priamo tu – na stroji smie byť jeden.
+                if not isinstance(adapter, RemoteAdapter):
+                    if config.INGEST_REQUIRE_REMOTE:
+                        raise SystemExit(f"INGEST_REQUIRE_REMOTE=1: {key} nemá INGEST_REMOTE a zbieral by v "
+                                         f"tomto procese – nastav INGEST_REMOTE={key}=http://... (služba producenta)")
+                    # Režimy ber z postaveného adaptéra (konfigurácia), nie zo statického INFO: vypnutý LIVE
+                    # (FORTUNA_LIVE=0, TIPOS_LIVE_SEC=0) nesmie držať zámok LIVE, ktorý patrí receiveru.
+                    for mode, on in (("prematch", adapter.info.prematch), ("live", adapter.info.live)):
+                        if on:
+                            locks.hold(adapter.info.bookmaker, mode)
             _RUNNERS[key] = Runner(adapter, STORE)
         return _RUNNERS[key]
 

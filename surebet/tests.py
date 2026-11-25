@@ -579,6 +579,10 @@ def run():
     run_inspector()
     run_inspector_ingest()              # zjednotený dashboard: skladanie prúdov, producenti, príjem
     run_publish()
+    from .cdp_gateway.tests import run as run_cdp_gateway
+    from .server.tests import run as run_server_monitor
+    run_cdp_gateway()                   # CDP brána: smerovanie, trvalé stavy stránok, plán, /odds/v1
+    run_server_monitor()                # monitor CPU/RAM jednotiek a hosta
     # Do Telegramu len od SEND_MIN_PROFIT (3 %): 2 % surebet nejde, 4 % ide
     import tempfile as _tf4
     from . import main as _m4, config as _c4

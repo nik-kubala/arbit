@@ -1,0 +1,25 @@
+[Unit]
+Description=Surebet VNC profilu %i (len 127.0.0.1, na požiadanie: surebetctl vnc %i on)
+PartOf=surebet-server.target
+Requires=surebet-server-xvfb@%i.service
+After=surebet-server-xvfb@%i.service
+JoinsNamespaceOf=surebet-server-xvfb@%i.service
+
+[Service]
+Type=simple
+User=surebet-server
+Group=surebet-server
+EnvironmentFile=/etc/surebet-server/browser-%i.env
+ExecStart=/opt/surebet-server/current/deploy/bin/surebet-vnc %i
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/var/lib/surebet-server/vnc /var/lib/surebet-server/x11
+MemoryMax=512M
+CPUQuota=50%
+# Bez [Install]: VNC sa nespúšťa pri štarte servera, iba na požiadanie operátora.

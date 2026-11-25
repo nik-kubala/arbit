@@ -248,6 +248,46 @@ def test_inserted_subtree_deletes_like_a_full_snapshot():
     assert stream.snapshots["detail"].records == [("EV", {"IT": "e", "FI": "11"})]
 
 
+def test_recorded_catalogue_applies_typed_updates_and_fixture_insertions():
+    initial = next(r for r in load("hockey-catalogue")
+                   if r["type"] == "ws" and r["data"].startswith("\x14InPlay"))
+    stream = ZapStream()
+    topic, = stream.receive(initial["data"], initial["at"])
+    for record in load("hockey-catalogue-deltas"):
+        stream.receive(record["data"], record["at"])
+        assert stream.snapshots[topic].usable
+        if "FI;FI;IT=L-CF1-204747435C1_26_0;" in record["data"]:
+            break
+    rows = {d.get("IT"): (kind, d) for kind, d in stream.snapshots[topic].records}
+    assert rows["L-CF1-204747435C1_26_0"][0] == "FI"
+    assert rows["L204729095-475335633_26_0"][1]["OD"] == "2/5"
+
+
+def test_unusable_overview_insertions_do_not_invalidate_independent_detail():
+    stream = ZapStream()
+    overview = ("\x14overview\x01F|CL;IT=overview-class;|PA;IT=ambiguous;ID=1;OD=1/1;|"
+                "PA;IT=ambiguous;ID=2;OD=2/1;|")
+    stream.receive(overview + "\x08" + FULL, 100)
+    stream.receive("\x15overview-class/new-event\x01I|EV;IT=new-event;FI=12;|", 101)
+    stream.receive("\x15new-event/new-market\x01I|MA;IT=new-market;ID=40;|", 102)
+    stream.receive("\x15new-market\x01U|SU=1;|", 103)
+    stream.receive("\x15pick\x01U|OD=3/1;|", 104)
+    assert not stream.snapshots["overview"].usable
+    assert stream.snapshots["detail"].usable
+    assert [d["OD"] for k, d in stream.snapshots["detail"].records if k == "PA"] == ["3/1"]
+    stream.receive("\x14overview\x01F|CL;IT=overview-class;|", 105)
+    stream.receive("\x14other\x01F|PA;IT=new-market;ID=3;OD=4/1;|", 106)
+    assert stream.snapshots["overview"].usable and stream.snapshots["other"].usable
+
+
+def test_typed_patch_cannot_change_kind_or_address():
+    for body in ("MA;OD=9/1;|", "PA;IT=another-pick;OD=9/1;|"):
+        stream = ZapStream()
+        stream.receive(FULL, 100)
+        with raises_value_error():
+            stream.receive("\x15pick\x01U|" + body, 101)
+        assert [d["OD"] for kind, d in stream.snapshots["detail"].records if kind == "PA"] == ["1/1"]
+
 
 def run():
     for name, fn in sorted(globals().copy().items()):

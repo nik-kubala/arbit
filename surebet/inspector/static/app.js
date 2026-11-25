@@ -148,7 +148,7 @@ async function post(path, body) {
 
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books") return { view: p[0], bk: null, src: null, fid: null };
+  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops") return { view: p[0], bk: null, src: null, fid: null };
   if (p[0] === "odds") return { view: "odds", bk: p[1] || null, src: null, fid: p.slice(2).join("/") || null };
   if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
   return { view: "", bk: null, src: null, fid: null };
@@ -168,10 +168,11 @@ function onRoute() {
   const prev = S.route;
   S.route = r;
   renderTabs();
-  if (r.view === "servers" || r.view === "books" || r.view === "odds") {
+  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops") {
     closeStream();
     if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
     else if (r.view === "books") renderBooksView();
+    else if (r.view === "ops") renderOpsView();
     else {
       if (prev.view !== "odds" || prev.bk !== r.bk || !$("#oddslist")) renderOddsShell();
       if (prev.fid !== r.fid) { S.odds.res = null; S.odds.resMissing = false; }
@@ -226,7 +227,7 @@ function bookState(b) { return b ? b.state : "waiting"; }
 function renderTabs() {
   const el = $("#tabs");
   const v = S.route.view;
-  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"]]
+  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"]]
     .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
   const html = fixed + S.books.map((b) => {
     const on = S.route.view === "b" && S.route.bk === b.bookmaker;
@@ -338,6 +339,56 @@ function renderServers() {
   }).join("");
 }
 
+async function loadOps() {
+  if (S.route.view !== "ops") return;
+  try {
+    const d = await api("/api/ops");
+    renderOpsBody(d);
+  } catch (e) {
+    const el = $("#opsbody"); if (el) el.innerHTML = `<div class="banner bad">Prevádzku sa nepodarilo načítať: ${esc(e.message)}</div>`;
+  }
+}
+function renderOpsView() {
+  if (S.route.view !== "ops") return;
+  if (!$("#opsbody")) $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div id="opsbody" class="stack"><div class="feed-foot">Načítavam...</div></div></div></div>`;
+  loadOps();
+}
+function renderOpsBody(d) {
+  const el = $("#opsbody");
+  if (!d || !el) return;
+  const host = d.host || {};
+  const h = host.host || {};
+  const units = Object.entries(h.units || {}).map(([n, u]) => `<div><span>${esc(n)}</span><b>${esc(u.active || "")} ${esc(u.sub || "")} · ${esc(u.cpu_pct ?? "–")} % · ${esc(u.memory_mb ?? "–")} MB · ${esc(u.cpu_seconds ?? "")} s</b></div>`).join("");
+  // h = telo surebet-host-status/1; samotný host je h.host. null = stav sa nedá zistiť (nie 0 MB!)
+  const disks = ((h.host && h.host.disks) || []).map((x) => x.free_mb == null
+    ? `<div><span>${esc(x.path)}</span><b class="down">neznáme${x.error ? ` (${esc(x.error)})` : ""}</b></div>`
+    : `<div><span>${esc(x.path)}</span><b>voľných ${esc(x.free_mb)} / ${esc(x.total_mb)} MB (${esc(x.used_pct)} %)</b></div>`).join("");
+  const collectors = (d.collectors || []).map((c) => {
+    const rej = Object.entries(c.rejected || {}).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(", ");
+    const cs = c.collector_state || {};
+    const csLine = Object.entries(cs).slice(0, 6).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", ");
+    return `<tr><td class="mono">${esc(c.name || "")}</td><td>${esc(c.site || c.automat || "")}</td>
+      <td><b>${esc(c.state || (c.reachable ? "dostupný" : c.reachable === false ? "nedostupný" : "–"))}</b>${c.reason ? `<div class="dim">${esc(c.reason)}</div>` : ""}${c.error ? `<div class="down">${esc(c.error)}</div>` : ""}</td>
+      <td class="mono">${c.last_accept_at ? agoEl(c.last_accept_at, "") : (c.last_upload_at ? agoEl(c.last_upload_at, "") : "–")}</td>
+      <td class="num mono">${esc(c.accepted ?? c.uploads ?? "–")}<div class="dim">${esc(c.items ?? "")}</div></td>
+      <td class="mono">${rej || csLine || "–"}</td></tr>`;
+  }).join("");
+  const srcRows = Object.values(d.modes || {}).filter((m) => m.source).map((m) => `<tr><td><b>${esc(m.bookmaker)}</b></td>
+    <td class="mono">${esc(m.source)}</td>
+    <td>${m.ingesting ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${m.available ? '<span class="tag ok">dostupný</span>' : '<span class="tag bad">nedostupný</span>'}${(m.reasons || []).length ? `<div class="dim">${esc(m.reasons.join(" · "))}</div>` : ""}</td>
+    <td class="num mono">${esc(m.fixtures ?? 0)}<div class="dim">${esc(m.prematch ?? 0)} PRE · ${esc(m.live ?? 0)} LIVE · pre arbitráž ${esc(m.eligible ?? 0)}</div></td>
+    <td class="num mono">${esc(m.markets ?? 0)}<div class="dim">výberov ${esc(m.selections ?? 0)}</div></td>
+    <td class="mono">${m.last_batch ? agoEl(m.last_batch, "") : "–"}</td></tr>`).join("");
+  const conf = (d.conflicts || []).map((c) => `<div><b>${esc(c.kind)}</b> · ${esc(c.bookmaker)} · <span class="mono">${esc(c.conflict || c.mode || "")}</span> <span class="dim">${esc(c.duplicate_export || c.owner_export || (c.sources || []).join(", "))}</span></div>`).join("");
+  const counts = (d.ingestion && d.ingestion.per_source && Object.values(d.ingestion.per_source).map((p) => `<tr><td><b>${esc(p.bookmaker)}</b></td><td class="mono">${esc(p.source)}</td><td class="mono">${esc((p.sports || []).join(", "))}</td><td class="num mono">${esc(p.fixtures)} z. · ${esc(p.markets)} trhov · ${esc(p.selections)} výberov</td><td class="mono">odmietnuté: ${esc(p.rejected_batches)}/${esc(p.rejected_fixtures)}/${esc(p.rejected_markets)}</td><td class="mono">${p.last_batch ? agoEl(p.last_batch, "") : "–"}</td></tr>`).join("")) || "";
+  const apps = (d.ops || []).map((o) => `<div><span>${esc(o.name)}</span><b>${o.reachable ? '<span class="up">dostupný</span>' : o.reachable === false ? `<span class="down">nedostupný</span> ${esc(o.error || "")}` : "–"}</b></div>`).join("");
+  el.innerHTML = `<div class="card"><h3>Prevádzka (statusové endpointy --ops)</h3>${apps || '<p class="note">Žiadny --ops endpoint nakonfigurovaný.</p>'}
+    ${d.ops && d.ops.length ? `<table class="tbl" style="margin-top:8px"><tr><th>Endpoint</th><th>Stránka/automat</th><th>Stav</th><th>Posledný upload/accept</th><th class="num">Prijaté</th><th>Odmietnuté / stav</th></tr>${collectors || '<tr><td colspan="6" class="dim">brána nehlási žiadne stránky/automaty</td></tr>'}</table>` : ""}</div>
+    <div class="card"><h3>Zdroje (príjem kurzov)</h3><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Posledná dávka</th></tr>${srcRows || '<tr><td colspan="6" class="dim">žiadny zdroj</td></tr>'}</table>
+    ${counts ? `<table class="tbl" style="margin-top:8px"><tr><th>Stávkovka</th><th>Zdroj</th><th>Športy</th><th class="num">Zápasy · trhy · výbery</th><th>Odmietnuté dávky/zápasy/trhy</th><th>Posledná dávka</th></tr>${counts}</table>` : ""}</div>
+    <div class="card"><h3>Konflikty producentov</h3>${conf || '<p class="note">Žiadny duplicate_producer ani multiple_producers.</p>'}</div>
+    <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>`;
+}
 function renderBooksView() {
   if (S.route.view !== "books") return;
   if (!$("#booklist")) $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div class="card"><h3>Stávkovky</h3><p class="note" style="margin:0">
@@ -1472,4 +1523,5 @@ setInterval(() => { if (S.route.view === "b" && S.right === "diag" && !document.
 setInterval(() => { if (S.route.view === "arb" && !document.hidden) loadArb(); }, 2000);
 setInterval(() => { if (S.route.view === "servers" && !document.hidden) loadServers(); }, 2000);
 setInterval(() => { if (S.route.view === "odds" && !document.hidden) loadOdds(); }, 3000);
+setInterval(() => { if (S.route.view === "ops" && !document.hidden) loadOps(); }, 5000);
 loadBooks();

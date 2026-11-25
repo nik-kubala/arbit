@@ -1,0 +1,113 @@
+# NikeSK – správa o overení integrácie
+
+Dátum: 24. 11. 2026 · Adaptér: `surebet/bookmakers/nike/` · Kontrakt: `surebet-odds/1`
+
+## Rozsah a vstupy
+
+Zadané: prevádzkovať Niké v tejto vetve (`feat/remote-server-deployment`) cez existujúce CDP zberače
+z main (`tools/bet365-cdp/nike.mjs` → `surebet/cdp_gateway`), s mapovaním a pravidlami z vetvy
+`feat/nike-ingestion`. Použité vstupy: commitnuté súbory vetvy `feat/nike-ingestion`
+(`mapping.py`, `prematch.py`, `tests_prematch.py`, `fixtures/prematch.json.gz` – HAR z 18. 11. 2026)
+a rozhranie brány (`surebet/cdp_gateway/gateway.py`, formát položky `{url, host, body, data, captured_at, via}`).
+
+Nič sa nesťahovalo z reálneho webu: žiadne požiadavky na nike.sk, žiadne cookies, žiadny PulseScore.
+Všetky čísla pochádzajú zo záznamu alebo zo syntetických položiek v testoch.
+
+## Spôsob objavovania
+
+Autonómne, offline. Objavovanie protokolu: čítanie záznamu `fixtures/prematch.json.gz` (telo odpovedí
+`boxes/search/portal` a `boxes/extended/sport-event-id`), existujúceho zberača `tools/bet365-cdp/nike.mjs`
+a rozhrania brány. Browser-assisted výskum (otvorená karta, CDP) sa v tejto práci **nerobil** – nebolo
+trafiku na nike.sk. Produkčná architektúra je browser-dependent podľa zadania tejto vetvy (Chrome + Xvfb +
+CDP), takže „natívna“ aj „browser“ prevádzka sú posudzované oddelene (tabuľka nižšie).
+
+Reálny beh tejto stávkovky v tejto práci: **žiadny**. Záznam z 18. 11. 2026 je jediný vstup.
+
+## Spustené overenia
+
+| Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
+|---|---|---|
+| `venv/bin/python -m surebet.bookmakers.nike.tests` | Python 3.11.15 | `Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK` (rc 0); 7 testov vrátane `test_newest_capture_wins` (requeue staršieho detailu/zoznamu neprepíše čerstvejšie ceny) |
+| `venv/bin/python -m surebet.tests` | Python 3.11.15 | `Všetky testy prešli ✅` (rc 0, 70,9 s). Prvý beh padol na `TypeError: '>' not supported between instances of 'NoneType' and 'int'` v `surebet/inspector/hub.py:669` (`ops_view`, cudzí súbor); poruchu opravil vlastník inšpektora a druhý beh prešiel |
+| `python -m surebet.tests` (3.14) | 3.14 | NEPOUŽITÉ – `/opt/homebrew/bin/python3.14` nemá `requests`/`yaml`; do prostredia sa v tejto práci nič nedopĺňalo |
+| `venv/bin/python -c "from surebet.ingestion import registry; …"` | Python 3.11.15 | `RemoteAdapter NikeSK live= False`, `families: Nike`, `replaced: ['ext:nike', 'pulsescore:nike-sk']` (rc 0) – registrácia a `replaces` sedia s `main.build_providers` |
+| `venv/bin/python -m surebet.bookmakers.nike.tests_prematch` | Python 3.11.15 | `NikeSK prematch klient: OK – 26 testov` (rc 0) |
+| `venv/bin/python -m surebet.ingestion evidence nike` | Python 3.11.15 | tabuľka `prematch | 4 (0) | 1 | 2 | 172 | 54 | 575 (573) | 21 (5) | 3 / 18 / 47` (rc 0) |
+| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_inspector.py nike --inspector .` | Python 3.11.15 | `OK: nike passes the Odds Inspector compatibility check (contract + inspector E2E, …)` (rc 0) |
+| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py nike --inspector .` | Python 3.11.15 | viď `check_integration` beh nižšie: 3 chýbajúce dokumenty pred zápisom; po zápise OK (rc 0) |
+| izolované demo (`README.md`) | – | NEPOUŽITÉ – vyžaduje Chrome a Node zberač; v tejto práci sa nespúšťal |
+
+## Pokrytie
+
+| Oblasť | Verdikt | Dôkaz, rozsah a medzery |
+|---|---|---|
+| Natívna prevádzková pripravenosť | NEPOUŽITÉ | Táto vetva natívny adaptér neobsahuje (`live.py`/`push.py` sa sem nez transplantovali); natívna vetva `feat/nike-ingestion` je nezlúčený WIP s otvorenou otázkou §13.3 bod 5. |
+| Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Kód cesty je hotový a testovaný offline; reálny beh (Xvfb + Chrome + `tools/bet365-cdp/main.mjs` + brána + scanner) sa v tejto práci nespúšťal. Overiť: štart automatu, `GET /api/status` brány, rast `sites.nike.accepted`, export do arbitráže. |
+| Offline implementačná správnosť | OVERENÉ | `surebet.bookmakers.nike.tests` (rc 0): záznamy, plan, odmietnutia, čerstvosť, arbitráž cez `RemoteAdapter`; `check_inspector.py nike` (rc 0) – kontrakt aj E2E inšpektora. |
+| Reálny PREMATCH zber | NEOVERENÉ | Záznam z 18. 11. 2026 dokazuje tvar odpovedí a mapovanie, nie živý zber; žiadne požiadavky na nike.sk v tejto práci. |
+| Reálny LIVE zber | NEPOUŽITÉ | `INFO.live=False`; CDP zberač číta len PREMATCH endpointy; test overuje, že `bridge.export(..., live=True)` je prázdny. |
+| Komplexné pokrytie dostupnej ponuky | NESPLNENÉ | `Coverage.complete=False` a `complete=True` len pri zhode `betCount`; zberač prechádza 4 z 13 menu v `SPORTS`, pokrytie ponuky nebolo porovnané s nezávislým zdrojom. Čísla: `COVERAGE.md`. |
+| Zostávajúce neoverené správanie (živý zber, obnova po 403/429, úplnosť katalógu, riziko §13.3) | NEOVERENÉ | Offline testy obnovy (`resync` → snapshot, expirácia po 120 s) **nie sú** dôkazom reálnej obnovy; riziko vyrovnania je právne, nie technické – pozri `INTEGRATION.md`. |
+
+## Kompatibilita s inšpektorom kurzov
+
+`check_inspector.py nike --inspector .` → rc 0, posledný riadok:
+`OK: nike passes the Odds Inspector compatibility check (contract + inspector E2E, /…/feat/remote-server-deployment)`.
+Poznámky behu: `identity NikeSK family=Nike`; `live not supported (INFO.live=False) – the inspector shows no
+live source`; `prematch: 4 fixtures, 172 markets (151 unclassified) lossless over /odds/v1`; `contract: no-op
+delta empty, duplicate/out-of-order ignored, gap -> unusable -> snapshot, restart -> snapshot, suspended/
+unusable excluded from arbitrage`; `burst: 40 rounds x 3 fixtures settled in 0.2 s`; `inspector E2E:
+tab/family/sources/tree/event (27 markets, 20 unclassified) ok; price move, suspend, reopen, redefine, stale,
+removal, unusable, burst, outage, collector restart, inspector restart with history, 0 outbound connections`.
+
+Kontrolný zoznam `references/inspector.md` (15 bodov):
+
+| # | Požiadavka | Stav a dôkaz |
+|---|---|---|
+| 1 | Karta sa objaví sama, `INFO.bookmaker` unikátne, `family` = spoločnosť | OVERENÉ – E2E `tab/family`; `INFO.bookmaker='NikeSK'`, `family='Nike'` |
+| 2 | PREMATCH a LIVE ako oddelené zdroje; nepodporovaný režim hlásený, nie prázdny | OVERENÉ – `live=False` + `Coverage.gaps`; inšpektor vypíše `live not supported`, žiadny prázdny LIVE zdroj |
+| 3 | Športy, súťaže, zápasy, trhy, výbery, kurzy, natívne ID, `extra` zachované | OVERENÉ – `lossless over /odds/v1`, E2E `tree/event` (27 trhov) |
+| 4 | `Coverage` declared/pending/complete a `Health` na zdroj | OVERENÉ – `collect()` skladá `Coverage` s pending detailmi; testy kontrolujú `coverage` |
+| 5 | Snapshot → delty → epochy/seq → resync | OVERENÉ – kontrakt (`gap -> unusable -> snapshot`, `restart -> snapshot`) + `test_freshness_stale_and_resync` |
+| 6 | Zmena ceny s predošlou/novou hodnotou a časom, žiadna umelá zmena | OVERENÉ – `no-op delta empty`, E2E `price move` |
+| 7 | Suspendácia, otvorenie, redefinícia, odstránenie, stagnácia ako vlastné stavy | OVERENÉ – E2E `suspend, reopen, redefine, stale, removal` |
+| 8 | Stav hlásený zdrojom oddelený od odvodenej čerstvosti | OVERENÉ – E2E `stale vs suspended`; `confirmed_at`/`max_age` vs `Health` |
+| 9 | Nezávislé stávkovky a viac zdrojov jednej rodiny oddelene, rodina nikdy proti sebe | OVERENÉ – E2E kontrolná stávkovka, `family='Nike'`; `replaces` nemení rodinu |
+| 10 | Každý zozbieraný typ trhu zachovaný, neklasifikované s `note` | OVERENÉ – 172 trhov, 151 `unclassified` s dôvodom; `recorded_problems` prázdne |
+| 11 | Trhy bez overenej sémantiky nikdy do arbitráže | OVERENÉ – kontrakt `key=null`; E2E `0` falošných kľúčov, `test_real_engine_through_remote_adapter` overuje PREMATCH-only export |
+| 12 | Prúdy po stávkovkách a trvalá história (reštart zachová, cudzie nevymaže) | OVERENÉ – E2E `inspector restart with history` + kontrolná jazda |
+| 13 | Inšpektor nespôsobí požiadavku na stávkovku | OVERENÉ – E2E proxy pasca `0 outbound connections`; adaptér na čítanie nič nesťahuje |
+| 14 | Veľký objem, výpadky, reconnecty bez straty/výmyslu zmien | OVERENÉ – E2E `burst` 40 kôl × 3 zápasy, `outage`, `collector restart` |
+| 15 | Táto tabuľka aj výstup skriptu sú vo `VERIFICATION.md` | OVERENÉ – tento dokument |
+
+Režim, ktorý stávkovka v tejto ceste nemá: **LIVE** – nepodporovaný (`INFO.live=False`), inšpektor ho
+zobrazí ako nepodporovaný zdroj, nie ako prázdny.
+
+## Neoverené predpoklady
+
+- **Živý zber cez CDP** – že Chrome na serveri naozaj vráti rovnaké JSON tvary ako záznam; overiť jedným
+  behom `node tools/bet365-cdp/main.mjs` so `sites: ["nike"]` a porovnaním `Captures` s `nike.mjs`.
+- **`menu` parametre** – že `/futbal`, `/tenis`, `/volejbal`, `/hokej` sú stabilné slugy a že `menu`
+  v zoznamovej URL je vždy koreň športu. Dôkaz: 4 zápasy jedného menu v zázname.
+- **`betCount`** – že naozaj znamená počet stávok v detaile (zhoda 92/92, 27/27, 26/26 v zázname je
+  zhoda, nie dôkaz sémantiky). Overiť na zápase s viac ako jednou stránkou detailu.
+- **Čerstvosť 120 s** – zvolená z natívnej vetvy pre ten istý NikeOne API; reálne oneskorenie zberača
+  (CDP fetch + upload) nebolo zmerané.
+- **Riziko §13.3 bod 5** – právny predpoklad, nie meranie: bez písomného potvrdenia Niké sa produkčná
+  arbitráž nepredpokladá.
+- **`nike_rps` 5/s a 30-min stop pri 403/429** – prevzaté z main, v tejto práci sa netestovalo.
+
+## Obmedzenia a zostávajúca práca
+
+**Integrácia nie je pripravená na ostrú prevádzku**: chýba reálny beh na serveri a úplnosť ponuky nie je
+dokázaná. Ďalšie kroky:
+
+1. Server: `CDP_INGEST_TOKEN=… python -m surebet.cdp_gateway serve --sites nike --port 8780 --state-dir …`,
+   `SUREBET_NAME=prematch node tools/bet365-cdp/main.mjs`, potom `GET /api/status` – očakávať rast
+   `sites.nike.accepted` a `source.fixtures > 0`.
+2. `BOOKMAKERS=nike INGEST_REMOTE=nike=http://127.0.0.1:8780 python -m surebet.main` a kontrola
+   `python -m surebet.ingestion status`.
+3. Zmerať obnovu detailu naživo (koľko zápasov stihne 120 s) a správanie pri 403/429.
+4. Rozšíriť menu v `nike.mjs` (chýba `/basketbal`, `/hadzana`, `/stolny-tenis`, esporty) alebo zdôvodniť,
+   prečo nie – zmena patrí do `tools/bet365-cdp/nike.mjs` (vlastník `Automat`).
+5. Doriešiť §13.3 bod 5 písomne s Niké pred zapnutím arbitráže.

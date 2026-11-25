@@ -1,0 +1,203 @@
+{
+  "synthetic": true,
+  "note": "Syntetické odovzdávky zberača tools/bet365-cdp/stake.mjs; žiadne reálne dáta stake.com.",
+  "items": [
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "soccer|england/premier-league|l",
+      "data": {
+        "sport": "soccer",
+        "path": "england/premier-league",
+        "light": true,
+        "rows": 2,
+        "fx": [
+          {"slug": "47005898-alpha-beta", "start": 1795542300000, "h": "Alpha FC", "a": "Beta FC", "m": []},
+          {"slug": "47005899-gamma-delta", "start": 1795553100000, "h": "Gamma United", "a": "Delta Town", "m": []}
+        ]
+      },
+      "captured_at": 1795500000.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "soccer|spain/la-liga|l",
+      "data": {
+        "sport": "soccer",
+        "path": "spain/la-liga",
+        "light": true,
+        "rows": 1,
+        "fx": [
+          {"slug": "47006001-epsilon-zeta", "start": 1795560300000, "h": "Epsilon CF", "a": "Zeta CF", "m": []}
+        ]
+      },
+      "captured_at": 1795500005.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "ice-hockey|finland/liiga|l",
+      "data": {
+        "sport": "ice-hockey",
+        "path": "finland/liiga",
+        "light": true,
+        "rows": 1,
+        "fx": [
+          {"slug": "47007001-eta-theta", "start": 1795545900000, "h": "Eta IFK", "a": "Theta TPS", "m": []}
+        ]
+      },
+      "captured_at": 1795500010.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "tennis|atp/atp-250|l",
+      "data": {
+        "sport": "tennis",
+        "path": "atp/atp-250",
+        "light": true,
+        "rows": 1,
+        "fx": [
+          {"slug": "47008001-iota-kappa", "start": 1795549500000, "h": "Iota Novy", "a": "Kappa Stary", "m": []}
+        ]
+      },
+      "captured_at": 1795500015.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "volleyball|italy/serie-a|l",
+      "data": {
+        "sport": "volleyball",
+        "path": "italy/serie-a",
+        "light": true,
+        "rows": 1,
+        "fx": [
+          {"slug": "47009001-lambda-mu", "start": 1795556700000, "h": "Lambda Perugia", "a": "Mu Modena", "m": []}
+        ]
+      },
+      "captured_at": 1795500020.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "soccer|england/premier-league|f",
+      "data": {
+        "sport": "soccer",
+        "path": "england/premier-league",
+        "light": false,
+        "rows": 1,
+        "fx": [
+          {
+            "slug": "47005898-alpha-beta",
+            "start": 1795542300000,
+            "h": "Alpha FC",
+            "a": "Beta FC",
+            "m": [
+              [1, "", [[1, 2.1], [2, 3.6], [3, 3.4]]],
+              [60, "", [[1, 2.6], [2, 2.2], [3, 4.4]]],
+              [10, "", [[9, 1.35], [10, 2.25], [11, 1.45]]],
+              [11, "", [[4, 1.6], [5, 2.35]]],
+              [29, "", [[74, 1.85], [76, 1.95]]],
+              [18, "total=2.5", [[12, 1.95], [13, 1.85]]],
+              [68, "total=1.5", [[12, 1.6], [13, 2.3]]],
+              [19, "total=1.5", [[12, 2.05], [13, 1.75]]],
+              [20, "total=1.5", [[12, 2.4], [13, 1.55]]],
+              [16, "hcp=-1.5", [[1714, 2.6], [1715, 2.0]]],
+              [202, "setnr=2", [[4, 1.9], [5, 1.9]]],
+              [9, "total=10.5", [[12, 1.85], [13, 1.95]]]
+            ]
+          }
+        ]
+      },
+      "captured_at": 1795500030.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "ice-hockey|finland/liiga|f",
+      "data": {
+        "sport": "ice-hockey",
+        "path": "finland/liiga",
+        "light": false,
+        "rows": 1,
+        "fx": [
+          {
+            "slug": "47007001-eta-theta",
+            "start": 1795545900000,
+            "h": "Eta IFK",
+            "a": "Theta TPS",
+            "m": [
+              [406, "", [[4, 1.75], [5, 2.1]]],
+              [1, "", [[1, 2.05], [2, 4.2], [3, 4.1]]],
+              [412, "total=5.5", [[12, 1.9], [13, 1.9]]],
+              [410, "hcp=-1.5", [[1714, 2.75], [1715, 1.9]]]
+            ]
+          }
+        ]
+      },
+      "captured_at": 1795500035.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "tennis|atp/atp-250|f",
+      "data": {
+        "sport": "tennis",
+        "path": "atp/atp-250",
+        "light": false,
+        "rows": 1,
+        "fx": [
+          {
+            "slug": "47008001-iota-kappa",
+            "start": 1795549500000,
+            "h": "Iota Novy",
+            "a": "Kappa Stary",
+            "m": [
+              [186, "", [[4, 1.55], [5, 2.45]]],
+              [202, "setnr=1", [[4, 1.7], [5, 2.1]]],
+              [202, "setnr=2", [[4, 2.3], [5, 1.6]]]
+            ]
+          }
+        ]
+      },
+      "captured_at": 1795500040.0,
+      "via": null
+    },
+    {
+      "url": "https://stake.com/_api/v1/graphql",
+      "host": "stake.com",
+      "body": "volleyball|italy/serie-a|f",
+      "data": {
+        "sport": "volleyball",
+        "path": "italy/serie-a",
+        "light": false,
+        "rows": 1,
+        "fx": [
+          {
+            "slug": "47009001-lambda-mu",
+            "start": 1795556700000,
+            "h": "Lambda Perugia",
+            "a": "Mu Modena",
+            "m": [
+              [186, "", [[4, 1.5], [5, 2.6]]],
+              [202, "setnr=1", [[4, 1.65], [5, 2.2]]],
+              [314, "total=3.5", [[12, 1.8], [13, 2.0]]],
+              [188, "hcp=-1.5", [[1714, 2.1], [1715, 1.7]]],
+              [238, "total=180.5", [[12, 1.85], [13, 1.95]]]
+            ]
+          }
+        ]
+      },
+      "captured_at": 1795500045.0,
+      "via": null
+    }
+  ]
+}

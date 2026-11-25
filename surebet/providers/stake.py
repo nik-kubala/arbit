@@ -2,9 +2,12 @@
 
 Stránka Stake má GraphQL (POST /_api/v1/graphql). Zberač ho volá z otvorenej karty stake.com a posiela už skrátený JSON:
 
-  {"sport": "soccer", "path": "<kategória>/<turnaj>", "light": false,
+  {"sport": "soccer", "path": "<kategória>/<turnaj>", "light": false, "rows": <počet riadkov fixtureList>,
    "fx": [{"slug": "47005898-moldova-kazakhstan", "start": <ms>, "h": "Moldova", "a": "Kazakhstan",
            "m": [[<číslo trhu>, "hcp=-0.5", [[<číslo výberu>, 2.34], [1715, 1.51]]], ...]}]}
+
+`rows` je surový počet riadkov odpovede `fixtureList(limit: 50)` pred filtrovaním zberača; chýba pri
+starom zberači a vtedy sa odrezaná stránka za úplnú snímku nepovažuje.
 
 light = true: len zoznam zápasov turnaja (mená a časy, bez kurzov) – slúži na zistenie, ktoré turnaje má zmysel čítať naplno
 (len tie, kde sú zápasy aj u slovenských stávkoviek). Trhy sú šablóny Betradar (rovnaké čísla pre všetky zápasy);
@@ -181,7 +184,11 @@ def compact(url: str, data):
                 if tpl in keep and all(p and 1.0 < p < 1000 for _, p in outs):
                     ms.append([tpl, spec, outs])
         fx.append({"slug": slug, "start": st, "h": h, "a": a, "m": ms})
-    return {"sport": data["sport"], "path": path, "light": bool(data.get("light")), "fx": fx}
+    out = {"sport": data["sport"], "path": path, "light": bool(data.get("light")), "fx": fx}
+    total = data.get("rows")                       # surový počet riadkov stránky; bez neho sa snímka nenahrádza
+    if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+        out["rows"] = total
+    return out
 
 
 def safe_body(body):

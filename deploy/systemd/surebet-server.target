@@ -1,0 +1,9 @@
+[Unit]
+Description=Surebet server (zberače, brána, scanner, Inspector)
+# Členovia: jednotky zapnuté cez `surebetctl enable` (WantedBy=surebet-server.target) a PartOf=,
+# takže stop/restart cieľa sa šíri na všetky bežiace služby. Nič sa nezapína pri inštalácii.
+After=network-online.target
+Wants=network-online.target
+
+[Install]
+WantedBy=multi-user.target

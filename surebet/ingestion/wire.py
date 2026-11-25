@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from .adapter import Adapter, BookmakerInfo
-from .contract import Batch, ContractError, Health, from_json, to_json
+from .contract import SNAPSHOT, Batch, ContractError, Health, from_json, to_json
 from .store import OddsStore
 
 log = logging.getLogger("surebet.ingestion")
@@ -60,10 +60,12 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
             pass
 
         def do_GET(self):
-            if token and not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
+            url = urlparse(self.path)
+            if url.path == "/healthz":      # pripravenosť procesu pre systemd (nie dôkaz, že tečú kurzy)
+                code, data = 200, {"ok": True}
+            elif token and not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
                 code, data = 403, {"error": "forbidden"}
             else:
-                url = urlparse(self.path)
                 code, data = respond(store, url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
             body = json.dumps(data, ensure_ascii=False).encode()
             self.send_response(code)
@@ -80,37 +82,66 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
 
 
 class RemoteAdapter(Adapter):
-    """Adaptér stávkovky bežiaci inde; tu sa len preberajú jeho dávky."""
+    """Adaptér stávkovky bežiaci inde; tu sa len preberajú jeho dávky.
+
+    `url` môže niesť viac producentov oddelených "|" (napr. LIVE receiver + CDP brána tej istej stávkovky).
+    Každý zdroj (bookmaker, source) smie vyrábať len jeden z nich: ak ho ponúkajú dvaja, berie sa prvý
+    a jeho dávky sa označia za nepoužiteľné (`duplicate_producer`) – dve epochy toho istého zdroja by
+    sa inak striedali a nebolo by jasné, ktorej kurzom veriť. Vlastníctvo zdroja drží posledná úspešná
+    odpoveď `/sources` každého producenta: jeho výpadok (timeout, 503) nesmie z druhého urobiť
+    samostatného producenta a pustiť duplicitné kurzy do arbitráže – duplicita sa vyvráti až úspešnou
+    odpoveďou, ktorá zdroj naozaj neuvádza."""
 
     def __init__(self, info: BookmakerInfo, url: str, token: str = "", timeout: float = 5.0, clock=time.time,
                  http=requests):
-        self.info, self.url, self._clock, self._http, self._timeout = info, url.rstrip("/"), clock, http, timeout
+        self.urls = [u.strip().rstrip("/") for u in url.split("|") if u.strip()]
+        self.info, self.url, self._clock, self._http, self._timeout = info, "|".join(self.urls), clock, http, timeout
         self._headers = {TOKEN_HEADER: token} if token else {}
         self._cursor: dict[str, tuple[str, int] | None] = {}
+        self._known: dict[str, list[str]] = {}      # posledná úspešná ponuka /sources na endpoint
         self._error: str | None = None
 
-    def _get(self, path: str, **params):
-        r = self._http.get(self.url + path, params=params, headers=self._headers, timeout=self._timeout)
+    def _get(self, base: str, path: str, **params):
+        r = self._http.get(base + path, params=params, headers=self._headers, timeout=self._timeout)
         r.raise_for_status()
         return r.json()
 
     def collect(self) -> list[Batch]:
-        out = []
-        try:
-            for s in self._get("/odds/v1/sources"):
-                if s.get("bookmaker") != self.info.bookmaker:
-                    continue
-                epoch, after = self._cursor.get(s["source"]) or (None, None)
-                b = from_json(self._get("/odds/v1/changes", bookmaker=self.info.bookmaker, source=s["source"],
+        out, errors, owner = [], [], {}
+        for base in self.urls:
+            try:
+                names = [s["source"] for s in self._get(base, "/odds/v1/sources")
+                         if s.get("bookmaker") == self.info.bookmaker]
+            except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+                errors.append(f"{base}: {type(e).__name__}: {e}")   # bez dávky zdroj po ttl sám prejde do stale
+                names = self._known.get(base, [])   # nedostupný producent si drží posledné vlastníctvo (fail closed)
+            else:
+                self._known[base] = names           # len úspešná odpoveď vie zdroj odobrať
+            for name in names:
+                owner.setdefault(name, []).append(base)
+        for name, bases in owner.items():
+            base = bases[0]
+            dup = (f"duplicate_producer: {name} ponúka {', '.join(bases)}",) if len(bases) > 1 else ()
+            epoch, after = self._cursor.get(name) or (None, None)
+            try:
+                b = from_json(self._get(base, "/odds/v1/changes", bookmaker=self.info.bookmaker, source=name,
                                         epoch=epoch or "", after="" if after is None else after))
-                skew = self._clock() - b.at
-                if abs(skew) > MAX_CLOCK_SKEW_SEC:
-                    b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
-                self._cursor[s["source"]] = (b.epoch, b.seq)
-                out.append(b)
-            self._error = None
-        except (requests.RequestException, ContractError, ValueError, KeyError) as e:
-            self._error = f"{type(e).__name__}: {e}"      # bez dávky zdroj po ttl sám prejde do stale
+            except (requests.RequestException, ContractError, ValueError, KeyError, TypeError) as e:
+                errors.append(f"{base}: {type(e).__name__}: {e}")
+                if dup:     # duplicita z /sources platí hneď, aj keď /changes neodpovedá: zdroj sa vyprázdni
+                    self._cursor[name] = None
+                    out.append(Batch(self.info.bookmaker, name, "duplicate_producer", 0, SNAPSHOT, self._clock(),
+                                     Health(False, "duplicate_producer", dup + (f"changes: {type(e).__name__}",))))
+                continue
+            skew = self._clock() - b.at
+            if dup:
+                b = replace(b, health=Health(False, "duplicate_producer", dup, b.health.ttl))
+            elif abs(skew) > MAX_CLOCK_SKEW_SEC:
+                b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
+            self._cursor[name] = (b.epoch, b.seq)
+            out.append(b)
+        self._error = "; ".join(errors) or None
+        if self._error:
             log.warning("%s: vzdialený zber nedostupný (%s)", self.info.key, self._error)
         return out
 

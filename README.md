@@ -37,6 +37,9 @@ S reálnymi dátami:
 Na samostatné diagnostické pozorovanie adaptérov bez scanneru a Telegramu použi
 [lokálny Odds Inspector](docs/odds-inspector-lab.md).
 
+Samostatný Linux server so všetkými zberačmi (Xvfb + Chromium, Node/CDP automaty, CDP brána, receivery,
+systemd, Inspector, monitor CPU/RAM, nasadenie a rollback): [docs/remote-server-deployment.md](docs/remote-server-deployment.md).
+
 ## Telegram bot
 
 1. V Telegrame napíš **@BotFather** → `/newbot` → dostaneš `TELEGRAM_TOKEN`.
@@ -54,7 +57,14 @@ Na samostatné diagnostické pozorovanie adaptérov bez scanneru a Telegramu pou
 | `surebet/ingestion/` | Spoločný zber cez adaptéry: kontrakt kurzov, kontrola strát, most do arbitráže, pokrytie |
 | `surebet/bookmakers/fortuna/` | Natívny adaptér iFortuna.sk (`BOOKMAKERS=fortuna`): PREMATCH vrátane outrightov a dostihov, voliteľný LIVE |
 | `surebet/bookmakers/tipos/` | Natívny adaptér Tipos (`BOOKMAKERS=tipos`): PREMATCH a voliteľný LIVE (REST zoznam + SignalR detail) |
-| `surebet/bookmakers/bet365/` | Bet365: pasívny natívny Chrome zber → lokálny `/odds/v1`; HTTP ceny sú iba forenzné, živá prevádzka neoverená |
+| `surebet/bookmakers/bet365/` | Bet365: pasívne Zap rozšírenie (voliteľný automatický režim) → receiver 8771 `/odds/v1`; Node automat iba naviguje (DOM = telemetria brány), bez PulseScore; HTTP ceny sú iba forenzné, živá prevádzka neoverená |
+| `surebet/bookmakers/nike/` | Niké SK (`BOOKMAKERS=nike`): PREMATCH z Node/CDP automatu cez CDP bránu (`INGEST_REMOTE=nike=http://127.0.0.1:8780`), LIVE nie |
+| `surebet/bookmakers/doxxbet/` | DOXXbet (`BOOKMAKERS=doxxbet`): PREMATCH cez CDP bránu, LIVE nie |
+| `surebet/bookmakers/synottip/` | Synottip (`BOOKMAKERS=synottip`): PREMATCH cez CDP bránu (zberač zdieľaný s Tiposom, vlastná identita), LIVE nie |
+| `surebet/bookmakers/stake/` | Stake (`BOOKMAKERS=stake`): PREMATCH cez CDP bránu, detaily len pre turnaje z plánu, LIVE nie |
+| `surebet/bookmakers/tipsport/` | Tipsport SK: LIVE z rozšírenia (receiver 8765) + PREMATCH cez CDP bránu (`prematch-cdp`, doplnok chance.sk), `INGEST_REMOTE=tipsport=URL1\|URL2` |
+| `surebet/cdp_gateway/` | CDP brána (8780): prijíma odpovede Node automatu `tools/bet365-cdp`, trvalé stavy stránok (403/429/výzva), `/odds/v1` |
+| `deploy/`, `surebet/server/` | Linux server: inštalácia, systemd jednotky, `surebetctl`, `surebet-release`, monitor CPU/RAM |
 | `surebet/providers/fortuna.py` | iFortuna.sk – pôvodný scraper hlavných trhov (`PROVIDERS=fortuna`, bez `BOOKMAKERS`) |
 | `surebet/providers/tipsport.py` | Tipsport.sk – blokuje skripty (403), zatiaľ nepoužiteľné |
 | `surebet/tipsport_feed/` | Tipsport.sk – LIVE parser, pasívne predzápasové REST snímky, dynamický katalóg, Chrome rozšírenie a receiver |

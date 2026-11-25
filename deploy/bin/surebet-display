@@ -1,0 +1,10 @@
+#!/bin/bash
+# Xvfb pre jeden profil: surebet-display INŠTANCIA (env XVFB_DISPLAY z browser-INŠTANCIA.env).
+# X prístup len s náhodným MIT cookie (bez -ac), bez TCP; cookie číta prehliadač a VNC tej istej inštancie.
+set -euo pipefail
+inst="${1:?inštancia}"; disp="${XVFB_DISPLAY:?XVFB_DISPLAY chýba v browser-$inst.env}"
+auth="/var/lib/surebet-server/x11/$inst.xauth"
+umask 077
+rm -f "$auth"
+xauth -q -f "$auth" add ":$disp" MIT-MAGIC-COOKIE-1 "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+exec Xvfb ":$disp" -screen 0 "${XVFB_SCREEN:-1280x1024x24}" -nolisten tcp -auth "$auth"

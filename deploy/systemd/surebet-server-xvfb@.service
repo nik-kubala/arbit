@@ -1,0 +1,32 @@
+[Unit]
+Description=Surebet Xvfb displej (%i)
+PartOf=surebet-server.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=surebet-server
+Group=surebet-server
+EnvironmentFile=/etc/surebet-server/browser-%i.env
+# PrivateTmp= skryje hostiteľský /tmp/.X11-unix; v súkromnom /tmp ho vytvorí root (install),
+# ale `!` (nie `+`) – jednotka ostáva v súkromnom namespace, ktorý zdieľa browser@/vnc@ (JoinsNamespaceOf=).
+ExecStartPre=!/usr/bin/install -d -m 1777 -o root -g root /tmp/.X11-unix
+ExecStart=/opt/surebet-server/current/deploy/bin/surebet-display %i
+ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait socket /tmp/.X11-unix/X${XVFB_DISPLAY} 15
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# Súkromné /tmp zdieľa prehliadač a VNC tej istej inštancie (JoinsNamespaceOf=); X socket nie je v /tmp hostiteľa.
+PrivateTmp=yes
+ReadWritePaths=/var/lib/surebet-server/x11
+MemoryMax=1G
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=500
+
+[Install]
+WantedBy=surebet-server.target

@@ -3,10 +3,11 @@
 // Neprihlásená karta chance.sk v okne automatu sťahuje časť DETAILOV spárovaných zápasov, aby ich Tipsport (strop 1/s) stíhal
 // obnovovať častejšie. Zoznamy, overenia tipov a zápasy blízko surebetu ostávajú na Tipsporte.
 // Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY jedna požiadavka naraz, opatrné tempo (predvolene 1 za 3 s, strop 1/s,
-// "chance_rps" v config.json). Pri 403/429 tento kanál 30 min stojí a tempo klesne na 75 %. Keď stojí Tipsport (blok), stojí aj
-// tento kanál.
+// "chance_rps" v config.json). Pri 401/403/407/429 tento kanál 30 min stojí a tempo klesne na 75 %; svoje položky aj hlásenie
+// o blokácii posiela s "via": "chance", aby brána nechala celý Tipsport bežať. Keď stojí Tipsport (blok), stojí aj tento kanál.
 // Odpoveď sa posiela na server pod adresou Tipsportu (rovnaké číslo zápasu, rovnaký tvar dát) – server netreba meniť.
 import {detailPath, trimDetail, fetchExpression, TIPSPORT_ORIGIN} from './tipsport.mjs';
+import {siteOff, gatewayPlan, looksHtml, reportChallenge} from './plan.mjs';
 
 export const CHANCE_ORIGIN = 'https://www.chance.sk';
 export const CHANCE_HOME = CHANCE_ORIGIN + '/kurzy';
@@ -27,7 +28,8 @@ export class ChanceCollector {
     this.failStreak = 0; this.wrongHost = 0; this.pageFail = 0; this.stopped = false;
   }
   get rate() { return Math.min(this.cap, this.rpsMax); }
-  blocked() { return this.d.now() < this.blockedUntil; }
+  blocked() { return this.d.now() < this.blockedUntil || siteOff(this.d, 'chance'); }
+  get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
   primaryDown() { const p = this.d.primary && this.d.primary(); return !p || p.blocked(); }
   // Ktoré zápasy patria tomuto kanálu: nepárne čísla zápasov od (from + 1). miesta v zozname spárovaných (prvé miesta sú najbližšie
   // k surebetu a ostávajú na Tipsporte). Podľa čísla zápasu, aby sa delenie nemenilo pri každej zmene poradia.
@@ -57,6 +59,7 @@ export class ChanceCollector {
     if (!this.healthy()) return null;
     const w = 1 / this.rate - (this.d.now() - this.last);
     if (w > 0) await this.d.sleep(w * 1000);
+    if (!this.healthy()) return null;         // zákaz mohol prísť počas čakania (miestny blok, plán, Tipsport)
     this.attempt.set(id, this.d.now());
     let r;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(detailPath(id), null, 'chance.sk'))); }
@@ -64,22 +67,26 @@ export class ChanceCollector {
     this.last = this.d.now();                 // medzera sa ráta od KONCA požiadavky
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
-    if (r.s === 403 || r.s === 429) {
+    if (r.s === 401 || r.s === 403 || r.s === 407 || r.s === 429) {
       this.blockedUntil = this.d.now() + 30 * 60;
       this.cap = Math.max(0.1, this.rate * 0.75);
       this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
+      // via: 'chance' – brána vie, že blokuje pomocný kanál, nie celý Tipsport; starý panel `via` nepozná,
+      // preto by hlásenie zastavilo celý Tipsport, a tak sa mu neposiela (kanál sa len lokálne zastaví nižšie).
+      if (gatewayPlan(this.d.plan())) await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}, via: 'chance'});
       this.d.say && this.d.say('Chance: HTTP ' + r.s + ' – druhý kanál 30 min stojí (Tipsport si jeho zápasy berie späť), potom tempo ' + this.cap.toFixed(2) + '/s');
       return null;
     }
     if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); this.failStreak++; if (r.s === 0) this.pageFail++; return null; }
     let data;
-    try { data = JSON.parse(r.t); } catch (_) { this.stat.fail++; this.stat.lastFail = this.d.now(); this.failStreak++; return null; }
+    try { data = JSON.parse(r.t); }
+    catch (_) { this.stat.fail++; this.stat.lastFail = this.d.now(); this.failStreak++; if (looksHtml(r.t)) await reportChallenge(this.d, TIPSPORT_ORIGIN, 'chance'); return null; }
     this.pageFail = 0;
     // poistka: odpoveď musí byť o tom istom zápase, inak sa na server neposiela
     if (!data || !data.match || String(data.match.id) !== id) { this.stat.mismatch++; this.stat.fail++; this.stat.lastFail = this.d.now(); this.failStreak++; return null; }
     this.failStreak = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.stat.details++;
     this.lastDetail.set(id, this.d.now());
-    await this.d.upload({url: TIPSPORT_ORIGIN + '/rest/offer/v3/matches/' + id, body: null, data: trimDetail(data), captured_at: this.d.now()});
+    await this.d.upload({url: TIPSPORT_ORIGIN + '/rest/offer/v3/matches/' + id, body: null, data: this.collectAll ? data : trimDetail(data), via: 'chance', captured_at: this.d.now()});
     return data;
   }
   async step() {

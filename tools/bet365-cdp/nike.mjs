@@ -1,8 +1,10 @@
 // Samostatný zberač Niké (prematch) – rovnaké verejné dáta a rovnaký tvar odosielania ako rozšírenie (extension/inject.js),
 // len ho neriadi stránka, ale tento program: každú požiadavku vykoná OTVORENÁ STRÁNKA nike.sk (fetch v jej kontexte),
 // takže časovače nebrzdí uspatá karta a beží to aj bez rozšírenia (napr. na počítači, ktorý ide 24/7).
-// Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri 403/429 zber na 30 min stojí a strop klesne na 75 %.
+// Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min
+// stojí a strop klesne na 75 %.
 // Bez siete a bez Chrome sa dá testovať (všetko okolie prichádza cez `d`).
+import {siteOff, looksHtml, reportChallenge} from './plan.mjs';
 export const NIKE_ORIGIN = 'https://www.nike.sk';
 export const NIKE_HOME = NIKE_ORIGIN + '/';
 const KEEP = new Set(['Zápas', '1. polčas', '1.set', 'Stávka bez remízy', 'Počet gólov dom.', 'Počet gólov hos.', 'Počet gólov v zápase', 'Počet gólov 1.polčas',
@@ -72,7 +74,8 @@ export class NikeCollector {
   }
   get rate() { return Math.min(this.cap, this.rpsMax); }
   get K() { return Math.max(1, Math.min(10, Math.ceil(this.rate))); }
-  blocked() { return this.d.now() < this.blockedUntil; }
+  blocked() { return this.d.now() < this.blockedUntil || siteOff(this.d, this.site); }
+  get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
   pace() {       // začiatky požiadaviek po rade, najviac `rate` za sekundu (aj pri súbežných)
     return (this.chain = this.chain.then(async () => {
       const w = 1.1 / this.rate - (this.d.now() - this.last);
@@ -89,7 +92,7 @@ export class NikeCollector {
     catch (e) { this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail = (this.pageFail || 0) + 1; return null; }
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }                  // karta nie je na stránke stávkovky -> hlavná slučka ju otvorí znova
-    if (r.s === 403 || r.s === 429) {       // stávkovka blokuje / priveľa požiadaviek: 30 min nič, potom pomalšie
+    if (r.s === 401 || r.s === 403 || r.s === 407 || r.s === 429) {     // blokácia / limit / prihlásenie: 30 min nič, potom pomalšie
       this.blockedUntil = this.d.now() + 30 * 60;
       this.cap = Math.max(this.minCap, this.rate * 0.75);
       this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
@@ -99,11 +102,12 @@ export class NikeCollector {
     }
     if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail = (this.pageFail || 0) + 1; return null; }
     let data;
-    try { data = JSON.parse(r.t); } catch (_) { this.stat.fail++; return null; }
+    try { data = JSON.parse(r.t); }
+    catch (_) { this.stat.fail++; if (looksHtml(r.t)) await reportChallenge(this.d, this.origin); return null; }
     this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
-    const trimmed = this.trim(path, data);
-    await this.d.upload({url: this.full(path), body: this.body(path), data: trimmed, captured_at: this.d.now()});
-    return trimmed;
+    const out = this.collectAll ? data : this.trim(path, data);
+    await this.d.upload({url: this.full(path), body: this.body(path), data: out, captured_at: this.d.now()});
+    return out;
   }
   async pool(items, fn, k) {
     const q = items.slice();
@@ -162,7 +166,7 @@ export class NikeCollector {
   state() {       // rovnaký tvar ako hlásenie karty rozšírenia -> panel ukáže stav bez zmeny servera
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
     return {site: this.site, tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
-      blocked_for: this.blocked() ? Math.round(this.blockedUntil - n) : 0, wanted: this.wanted().length, hot: this.hot().length, hybrid: false, fill: 0,
+      blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.wanted().length, hot: this.hot().length, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(s.roundAt), round_end: ago(s.roundEnd), running: s.roundAt > s.roundEnd, ok: s.ok, fail: s.fail, timeout: s.timeout,
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
   }

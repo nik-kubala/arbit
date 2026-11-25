@@ -96,7 +96,9 @@ SETTINGS = {
     "TIPSPORT_SK_LIVE": ("LIVE – Tipsport.sk z Chrome rozšírenia cez lokálny receiver (1 = áno, 0 = nie)", "number"),
     "TIPSPORT_SK_LIVE_URL": ("LIVE – adresa Tipsport receivera (len tento počítač)", "text"),
     "BOOKMAKERS": ("Adaptéry stávkoviek nad jednotným kontraktom (napr. fortuna); zapnutý adaptér nahradí staršie zdroje tej istej stávkovky", "text"),
-    "INGEST_REMOTE": ("Adaptéry – zber v inom procese/stroji (napr. fortuna=http://127.0.0.1:8768; prázdne = zbiera scanner)", "text"),
+    "INGEST_REMOTE": ("Adaptéry – zber v inom procese/stroji (napr. fortuna=http://127.0.0.1:8768; viac producentov oddeľ |; prázdne = zbiera scanner)", "text"),
+    "INGEST_LOCK_DIR": ("Adaptéry – adresár zámkov producentov (server; prázdne = bez zámkov)", "text"),
+    "CDP_GATEWAY_URL": ("CDP brána zberačov – adresa exportu /odds/v1 (len tento počítač)", "text"),
     "INGEST_VERIFY_AGE_SEC": ("Adaptéry – pred odoslaním overiť kurz starší ako (s)", "number"),
     "INGEST_MAX_SEND_AGE_SEC": ("Adaptéry – neposlať tip s neovereným kurzom starším ako (s; 0 = vypnuté)", "number"),
     "FORTUNA_MODE": ("Fortuna – režim (light = len prehľad, balanced, max = max. pokrytie)", "text"),
@@ -211,7 +213,8 @@ SECRETS = {"PULSESCORE_KEY": "PulseScore API kľúč", "TELEGRAM_TOKEN": "Telegr
            "MARKET_FR_TOKEN": "🌍 France – Telegram token (prázdne = hlavný bot)",
            "MARKET_IT_CHAT_ID": "🌍 Italy – Telegram chat ID",
            "MARKET_IT_TOKEN": "🌍 Italy – Telegram token (prázdne = hlavný bot)",
-           "INGEST_REMOTE_TOKEN": "Token exportu kurzov /odds/v1 (povinný pri zbere na inom stroji)",
+          "INGEST_REMOTE_TOKEN": "Token exportu kurzov /odds/v1 (povinný pri zbere na inom stroji)",
+          "CDP_INGEST_TOKEN": "Token uploadu CDP zberača do brány (SUREBET_TOKEN zberača)",
            "PUBLISH_TOKEN": "Token producenta pre zjednotený dashboard (python -m surebet.ingestion publish)",
            "GITHUB_TOKEN": "GitHub token (len čítanie repozitára)"}
 PROVIDER_CHOICES = ["pulsescore", "bet365", "bet365detail", "extension", "polymarket", "fortuna", "oddspapi"]

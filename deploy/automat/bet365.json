@@ -1,0 +1,14 @@
+{
+  "sites": ["bet365"],
+  "standalone": true,
+  "collect_all": true,
+  "min_gap_sec": 4,
+  "tabs": 3,
+  "gc_every": 5,
+  "recycle_min": 45,
+  "alt_ah": true,
+  "sports": ["soccer", "tennis"],
+  "detail_hours": 48,
+  "skip": "esoccer|virtu",
+  "server_targets": true
+}

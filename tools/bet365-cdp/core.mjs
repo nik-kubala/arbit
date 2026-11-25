@@ -2,7 +2,15 @@
 // Zásady ako pri rozšírení: len čítanie otvorenej stránky, žiadne kliknutie na kurz/tiket/účet, pri blokácii
 // alebo výzve na overenie okamžitý STOP, adresy sa skladajú iba z čísel z plánu servera.
 const HOSTS = ['www.365365104.com', '365365104.com', 'www.bet365.com', 'bet365.com'];
-const ORIGIN = 'https://www.365365104.com/#';
+// Server: SUREBET_BET365_ORIGIN=https://www.bet365.com, aby karty automatu spadali pod Zap rozšírenie (allowedPage).
+export function bet365Origin(v) {
+  if (!v) return 'https://www.365365104.com/#';
+  const u = new URL(v);
+  if (u.protocol !== 'https:' || !HOSTS.includes(u.hostname) || u.pathname !== '/' || u.search || u.hash)
+    throw new Error('SUREBET_BET365_ORIGIN musí byť https://<' + HOSTS.join('|') + '>');
+  return u.origin + '/#';
+}
+const ORIGIN = bet365Origin(process.env.SUREBET_BET365_ORIGIN);
 const digits = v => typeof v === 'string' && /^\d{1,12}$/.test(v);
 
 export const freshPlan = (p, now) => p?.bet365?.enabled === true && p.bet365.version === 2 && Number.isFinite(p.at)
@@ -207,7 +215,9 @@ export class Planner {
   take(job) { this.inflight.add(this.key(job)); return job; }
   finish(job, status) {
     this.inflight.delete(this.key(job));
-    if (status === 'preempted' || status === 'closed') { if (job.kind === 'verify') this.verifyTried.delete(job.target.event_id); return; }
+    // `denied` (plán/miestny zákaz) návštevu neprerušuje kvôli karte, ale tiež nie je dokončená: čakajúce overenie
+    // sa musí skúsiť znova, keď brána povolí zber (inak by ostalo navždy „vyriešené“ bez jedinej požiadavky).
+    if (status === 'preempted' || status === 'closed' || status === 'denied') { if (job.kind === 'verify') this.verifyTried.delete(job.target.event_id); return; }
     this.count++;
     // Zoznam, ktorý Bet365 neukázal (skončený turnaj, prázdna oblasť), skúsiť znova až o 10 min – nie každé kolo.
     if (job.kind === 'list') this.listVisited.set(this.key(job), this.now() + (status === 'skip' || status === 'fail' ? Math.max(0, 600 - this.listSec()) : 0)); else this.visited.set(job.target.event_id, this.now());
@@ -437,7 +447,9 @@ export class StandalonePlanner extends Planner {
   }
   finish(job, status, res) {
     this.inflight.delete(this.key(job));
-    if (status === 'preempted' || status === 'closed') { if (job.kind === 'verify') this.verifyTried.delete(job.target.event_id); return; }
+    // `denied` = zákaz prišiel počas behu (nič sa nečítalo): nie je to neúspešná návšteva, liga sa preto neodkladá
+    // o 5 min a čakajúce overenie sa skúsi znova, keď brána zber povolí.
+    if (status === 'preempted' || status === 'closed' || status === 'denied') { if (job.kind === 'verify') this.verifyTried.delete(job.target.event_id); return; }
     this.count++;
     const n = this.now();
     if (job.kind === 'catalog') return;
@@ -507,19 +519,28 @@ export class StandalonePlanner extends Planner {
 }
 
 // Jedna návšteva stránky. d: {tab, domSrc, now(), sleep(ms), upload(item), period, preempt?()}.
-// Vráti {status: 'done'|'skip'|'fail'|'blocked'|'preempted'|'closed', reason?, rows?}.
+// Vráti {status: 'done'|'skip'|'fail'|'blocked'|'denied'|'preempted'|'closed', reason?, rows?}.
+// `blocked` = stránka sama žiada overenie (hlási sa bráne), `denied` = plán/miestny zákaz (bráne sa nehlási).
 export const CATALOG_URL = CATALOGS.soccer.url;       // futbal -> záložka „Súťaže“ (všetky ligy)
+// Zákaz (plán brány / miestny / ukončenie) sa kontroluje pred čakaním aj po ňom: počas čakania mohol prísť a stránka
+// sa potom nesmie už ani čítať – `evaluate` vie kliknúť na záložku a rozbaliť trh, teda urobiť požiadavku kancelárii.
+const deniedNow = d => !!(d.denied && d.denied());
 export async function visit(job, d) {
+  // Zákaz, ktorý prišiel počas behu (plán brány / miestny zákaz): nič neotvárať. Nie je to blokácia stránky.
+  if (deniedNow(d)) return {status: 'denied'};
   const isList = job.kind === 'list', isCatalog = job.kind === 'catalog';
   const url = isCatalog ? (job.url || CATALOG_URL) : isList ? (job.url || listRoute(job.target, d.period)) : detailRoute(job.target, 'main');
-  try { await d.tab.navigate(url); }
+  let went;
+  try { went = await d.tab.navigate(url, () => deniedNow(d)); }
   catch (e) { return {status: d.tab.closed ? 'closed' : 'fail', reason: 'stránka sa neotvorila'}; }
+  if (went === false) return {status: 'denied'};
   const entered = d.now();
   const res = isCatalog ? await visitCatalog(job, d, url, entered) : isList ? await visitList(job, d, url, entered) : await visitLoop(job, d, url, isList, entered);
   if (d.dump && res.status === 'done' && res.t && res.t.ah != null) {       // dočasná diagnostika: HTML záložiek na doplnenie čítačky
     try {
       await d.dump(job.target.event_id + '-asian');
       for (const [nm, re] of [['goals', 'góly|goals'], ['result', 'výsledok|result'], ['half', '1\\.\\/2\\. polčas|half']]) {
+        if (deniedNow(d)) break;
         if (await d.tab.evaluate(tabExpression(re, 0)) !== 'clicked') continue;
         await d.sleep(1800); await d.dump(job.target.event_id + '-' + nm);
       }
@@ -547,7 +568,9 @@ async function visitCatalog(job, d, url, entered) {
   const t = {};
   let n = -1, at = 0, last = [];
   for (;;) {
+    if (deniedNow(d)) return {status: 'denied'};
     await d.sleep(500);
+    if (deniedNow(d)) return {status: 'denied'};       // zákaz počas čakania: katalóg sa už nečíta
     const now = d.now(), age = now - entered;
     let r;
     try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev: [], catalog: job.sport || 'soccer'}))); }
@@ -594,10 +617,13 @@ async function visitList(job, d, url, entered) {
   let lim = 5;       // koľko sekúnd čakať na ďalší trh (po priamom načítaní adresy dlhšie ako po prepnutí záložky)
   const advance = async now => {       // ďalší trh, ktorého záložka na stránke je; null = hotovo
     for (mi++; mi < markets.length && !dead; mi++) {
+      // Pred ďalším prepnutím trhu (navigate aj klik) znova zákaz: tesne predtým mohol bežať `await flush(…)`.
+      if (deniedNow(d)) return {status: 'denied'};
       // Hokej, riadny čas: popisy záložiek chodia v rôznych jazykoch („3 možnosti“, „3-Way“, „3 esélyes“ – naživo 11. 11.),
       // adresa je však vždy rovnaká -> stránka sa otvorí priamo adresou, žiadne hľadanie podľa textu.
       if (markets[mi] === 'regtime' && job.target[0] === 'H' && typeof d.tab.navigate === 'function') {
-        try { await d.tab.navigate(ORIGIN + '/AC/B17/C' + job.target.slice(1) + '/D48/E170008/F20/'); } catch (_) { if (d.tab.closed) return {status: 'closed'}; continue; }
+        try { if (await d.tab.navigate(ORIGIN + '/AC/B17/C' + job.target.slice(1) + '/D48/E170008/F20/', () => deniedNow(d)) === false) return {status: 'denied'}; }
+        catch (_) { if (d.tab.closed) return {status: 'closed'}; continue; }
         rows = -1; last = null; stageAt = d.now(); lim = 12; return null;
       }
       lim = 5;
@@ -607,7 +633,9 @@ async function visitList(job, d, url, entered) {
     return {status: 'done', rows: counts.h2h || 0, extra: counts, en, t: {...t, lists: +(d.now() - entered).toFixed(2)}};
   };
   for (;;) {
+    if (deniedNow(d)) return {status: 'denied'};
     await d.sleep(mi ? 250 : 500);
+    if (deniedNow(d)) return {status: 'denied'};       // zákaz počas čakania: stránka sa už nečíta (ani sa nekliká na trh)
     const now = d.now(), age = now - entered, sAge = now - stageAt, market = markets[mi];
     let r;
     try { r = JSON.parse(await d.tab.evaluate(readExpression(d.domSrc, {now, prev, mem: !!d.onList && !mi}))); }
@@ -625,7 +653,7 @@ async function visitList(job, d, url, entered) {
       }
       // Záložka sa neprepla (naživo 12. 11.: pri pomalšom načítaní stránka na prvé kliknutie ešte nereaguje a zberač potom hodinu
       // nečítal góly, oba dajú gól ani dvojitú šancu) -> po 1,5 s kliknúť znova, najviac dvakrát.
-      if (mi && lim === 5 && sAge >= 1.5 && tabTries < 1) { tabTries++; try { await d.tab.evaluate(tabExpression(LIST_TABS[market], 0)); } catch (_) {} stageAt = d.now(); continue; }
+      if (mi && lim === 5 && sAge >= 1.5 && tabTries < 1) { if (deniedNow(d)) return {status: 'denied'}; tabTries++; try { await d.tab.evaluate(tabExpression(LIST_TABS[market], 0)); } catch (_) {} stageAt = d.now(); continue; }
       // Ani druhé kliknutie záložku neprepne = záložky na tejto stránke teraz nereagujú (oklieštený obsah): ďalšie trhy tejto
       // návštevy už neskúšať (každý by stál ďalších 6 s).
       if (mi && sAge >= Math.min(lim, 3)) { if (lim === 5) dead = true; const fin = await advance(now); if (fin) return fin; }
@@ -675,7 +703,9 @@ async function visitLoop(job, d, url, isList, entered) {
   const altOn = d.altAh !== false && (!S || S.fails < 8 || (S.probe = (S.probe || 0) + 1) % 15 === 0);
   const altDone = n => { if (S && asked) { if (n >= 2) S.fails = 0; else S.fails++; } };
   for (;;) {
+    if (deniedNow(d)) return {status: 'denied'};      // zákaz prišiel počas návštevy: nič ďalšie neklikať
     await d.sleep(stage === 'asian' ? 250 : 500);
+    if (deniedNow(d)) return {status: 'denied'};       // zákaz počas čakania: nič nečítať (evaluate vie klikať a rozbaliť trh)
     const now = d.now(), age = now - entered;
     if (job.kind === 'detail' && d.preempt && d.preempt()) return {status: 'preempted'};
     // 11. 11. 2026 (Windows, naživo): po kliknutí automatu na nadpis „Alternatívne stávky - Ázijský hendikep“ Bet365 trh
@@ -694,6 +724,7 @@ async function visitLoop(job, d, url, isList, entered) {
       continue;       // počas načítavania stránky čítanie občas zlyhá
     }
     if (r.blocked) return {status: 'blocked'};
+    if (deniedNow(d)) return {status: 'denied'};       // zákaz počas čítania: ďalej nič neklikať ani nerozbaľovať
     const onRoute = matchesRoute(r.href, url) || (tabAt > 0 && sameEvent(r.href, id));
     if (!onRoute) {      // stránka (ešte) nie je na našej adrese – nič z nej nečítať
       if (age >= 10) {      // do správy aj skutočná adresa (len časť za #), aby sa dalo zistiť, v čom sa líši od očakávanej
@@ -718,7 +749,7 @@ async function visitLoop(job, d, url, isList, entered) {
     if (data && data.event_id === id) {
       if (r.clicked) { asked = true; askedAt = now; }      // až keď sa nadpis alternatívnych čiar naozaj rozbalil (hneď po prepnutí záložky ešte nie je)
       // Nadpis má zameranie -> jeden Enter (len rozbalenie trhu; nikdy kurz, tiket ani účet).
-      if (r.altFocus && !asked && d.tab.key) { asked = true; askedAt = now; t.alt = +age.toFixed(2); try { await d.tab.key('Enter'); } catch (_) {} }
+      if (r.altFocus && !asked && d.tab.key && !deniedNow(d)) { asked = true; askedAt = now; t.alt = +age.toFixed(2); try { await d.tab.key('Enter'); } catch (_) {} }
       if (!matchedAt) { matchedAt = now; t.data = +age.toFixed(2); }
       const sig = JSON.stringify(data), mk = data.markets || [];
       // Odoslať hneď, ako sú ceny na stránke (overenie tipu nečaká); pri zmene ceny počas návštevy znova.
@@ -739,6 +770,7 @@ async function visitLoop(job, d, url, isList, entered) {
         if (ahAt && now - ahAt >= 1 && (!askedAt || now - askedAt >= 1.5)) { const nah = mk.filter(m => m.key.startsWith('ah_')).length; altDone(nah); return fin({n: mk.length, ah: nah}); }
         // Záložka sa neprepla (kliknutý bol neaktívny prvok): skúsiť ďalšieho kandidáta, najviac 3.
         if (!ahAt && matchesRoute(r.href, url) && now - tabAt >= 1.2 && tabTry < 3) {
+          if (deniedNow(d)) return {status: 'denied'};       // po `await d.upload` vyššie
           let c = 'none'; try { c = await d.tab.evaluate(asianTabExpression(++tabTry)); } catch (_) {}
           if (c !== 'clicked') return fin({noAsian: true}); tabAt = now;
         }
@@ -752,6 +784,7 @@ async function visitLoop(job, d, url, isList, entered) {
       if (readyAt && age >= (wantAsian ? 1.5 : 2.5) && now - readyAt >= SETTLE_SEC && (!expandedAt || now - expandedAt >= 0.8 || mk.some(m => m.key === 'dc'))) {
         if (!wantAsian) return fin({n: mk.length, en: r.en});
         if (d.dump) { try { await d.dump(id + '-main'); } catch (_) {} }
+        if (deniedNow(d)) return {status: 'denied'};       // po `await d.upload`/`dump` vyššie
         let c = 'none'; try { c = await d.tab.evaluate(asianTabExpression(0)); } catch (_) {}
         if (c !== 'clicked') return fin({n: mk.length, noAsian: true, diag: r.diag});
         stage = 'asian'; tabAt = now; t.tab = +age.toFixed(2); continue;
@@ -798,7 +831,7 @@ export async function runLane(d) {
     lastNav = d.now();
     try {
       res = await visit(cur, {tab: d.tab, domSrc: d.domSrc(), now: d.now, sleep: d.sleep, upload: d.upload, period: d.planner.period(),
-        expand: d.expand, preempt: () => !!d.planner.pendingVerify(), shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t), altAh: d.altAh, altStat: d.altStat,
+        expand: d.expand, preempt: () => !!d.planner.pendingVerify(), denied: d.denied, shot: d.shot && (n => d.shot(d.tab, n)), dump: d.dump && d.dump() ? (n => d.dumpWrite(d.tab, n)) : null, dumpDone: d.dumpDone, asianOff: t => d.planner.asianOff(t), altAh: d.altAh, altStat: d.altStat,
         onList: P0.observeList ? (id, list, mem) => P0.observeList(id, list, mem) : null, onCatalog: P0.setCatalog ? (rows, sport) => P0.setCatalog(rows, sport) : null,
         merge: P0.mergeList ? (j, market, list, at) => P0.mergeList(j, market, list, at) : null,
         note: P0.note ? r => P0.note(r) : null, degraded: P0.degraded ? () => P0.degraded() : null});
@@ -815,6 +848,9 @@ export async function runLane(d) {
     d.planner.finish(job, res.status, res);
     try { d.log && d.log({lane: d.name, kind: job.kind, id: page(job) ? job.target : job.target.event_id, sport: job.target.sport,
       home: job.target.home, start: job.target.start, phase: cur.phase, ...res}); } catch (_) {}
+    // Zákaz z plánu brány alebo miestny zákaz nie je blokácia stránky: bráne sa nehlási (inak by si automat
+    // sám natrvalo zakázal Bet365) a po povolení sa pokračuje bez zásahu človeka.
+    if (res.status === 'denied') return 'stopped';
     if (res.status === 'blocked') { d.stopAll('Stránka žiada overenie alebo blokuje prístup; skontroluj okno Bet365'); return 'blocked'; }
     if (res.status === 'closed') return 'closed';
     if (res.status === 'preempted') continue;

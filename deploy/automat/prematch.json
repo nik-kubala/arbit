@@ -1,0 +1,10 @@
+{
+  "sites": ["nike", "doxxbet", "tipsport", "synottip", "stake", "chance"],
+  "standalone": false,
+  "collect_all": true,
+  "min_gap_sec": 4,
+  "tabs": 4,
+  "gc_every": 0,
+  "recycle_min": 0,
+  "alt_ah": true
+}

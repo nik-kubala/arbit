@@ -1,0 +1,37 @@
+[Unit]
+Description=Surebet Tipos ingestion 127.0.0.1:8772 (natívny producent, nezmenený)
+PartOf=surebet-server.target
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=surebet-server
+Group=surebet-server
+Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/surebet-server/tipos.env
+WorkingDirectory=/var/lib/surebet-server/tipos
+ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.ingestion serve --host 127.0.0.1 --port 8772
+# /healthz je neautentifikovaný (pripravenosť procesu); /odds/v1 by s INGEST_REMOTE_TOKEN vrátil 403.
+ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait http http://127.0.0.1:8772/healthz 60
+Restart=on-failure
+RestartSec=15s
+KillSignal=SIGINT
+TimeoutStopSec=45s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/surebet-server/tipos /var/lib/surebet-server/locks
+MemoryHigh=2G
+MemoryMax=3G
+CPUQuota=100%
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+
+[Install]
+WantedBy=surebet-server.target

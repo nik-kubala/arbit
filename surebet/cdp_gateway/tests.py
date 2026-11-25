@@ -1,0 +1,469 @@
+"""Offline testy CDP brány: python -m surebet.cdp_gateway.tests"""
+from __future__ import annotations
+
+import contextlib
+import gzip
+import io
+import logging
+import socket
+import json
+import tempfile
+import threading
+import time
+import types
+from pathlib import Path
+
+import requests
+
+from ..ingestion import locks
+from ..ingestion.adapter import BatchBuilder, BookmakerInfo, Item
+from ..ingestion.contract import Fixture, Health, Market, Selection
+from ..ingestion.wire import RemoteAdapter
+from . import __main__ as cli
+from . import gateway as mod
+from .gateway import MAX_BODY, MAX_NODES, SILENT_SEC, Gateway, make_server
+
+INFO = BookmakerInfo("fakebook", "FakeBook", "FakeBook", "https://fake.example/", True, False)
+TOKEN = "t0k3n"
+
+
+class _Clock:
+    def __init__(self, t: float = 1_800_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _fake_module(site: str = "fakebook", hosts=("fake.example",)) -> types.ModuleType:
+    """Minimálny cdp_source: každý upload `{id, price}` = jeden zápas s jedným trhom."""
+    mod = types.ModuleType("fake_cdp_source")
+    mod.SITE, mod.HOSTS, mod.SOURCE = site, hosts, "prematch"
+
+    class CaptureSource:
+        info = INFO
+
+        def __init__(self, clock=None):
+            self.builder = BatchBuilder(INFO.bookmaker, "prematch", clock)
+            self.fx: dict[str, Fixture] = {}
+            self.items: list[dict] = []
+            self.resyncs = 0
+
+        def accept(self, item):
+            self.items.append(item)
+            d = item["data"]
+            if not isinstance(d, dict) or "id" not in d:
+                return "parse_error"
+            at = item["captured_at"]
+            m = Market("1x2", "Zápas", (Selection("1", "A", d["price"]), Selection("2", "B", 2.0)))
+            self.fx[str(d["id"])] = Fixture(str(d["id"]), "A - B", "football", at, 300.0, (m,),
+                                            sport="football", home="A", away="B", start=at + 3600)
+            return None
+
+        def collect(self):
+            if not self.fx:
+                return []
+            return [self.builder.build([Item.of(f) for f in self.fx.values()], Health(True, "ok", (), 60.0))]
+
+        def resync(self, source):
+            self.resyncs += 1
+            self.builder.reset()
+
+        def plan(self, now, peers):
+            return {"wanted": sorted(self.fx), "peers": len(peers)}
+
+        def status(self):
+            return {"fixtures": len(self.fx)}
+
+    mod.CaptureSource = CaptureSource
+    return mod
+
+
+def _gw(tmp: str, clock: _Clock, **kw) -> Gateway:
+    return Gateway(["fakebook"], tmp, clock=clock, lock_dir="", modules={"fakebook": _fake_module()}, **kw)
+
+
+def _item(fid="e1", price=2.1, at=None, host="fake.example", path="/api/x", **extra):
+    return {"url": f"https://{host}{path}", "body": None, "data": {"id": fid, "price": price},
+            "captured_at": at, **extra}
+
+
+def test_routing_and_export() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        r = gw.ingest([
+            _item(at=clock.t * 1000),                                           # ms -> s
+            _item(at=clock.t + 60),                                             # budúcnosť
+            {"url": "https://www.ifortuna.sk/x", "data": {}, "captured_at": clock.t},
+            {"url": "https://www.etipos.sk/x", "data": {}, "captured_at": clock.t},
+            {"url": "https://www.bet365.com/x", "data": {}, "captured_at": clock.t},
+            {"url": "https://evil.example/x", "data": {}, "captured_at": clock.t},
+            {"url": "https://fake.example/x", "data": "zlé", "captured_at": clock.t},
+            _item(via="nieco", at=clock.t),
+            "nie slovník",
+        ], "prematch")
+        assert r["accepted"] == 1, r
+        assert r["rejected"] == {"future_capture": 1, "owned_by_native_producer": 2, "telemetry": 1, "unrouted": 1,
+                                 "parse_error": 1, "unknown_via": 1, "bad_item": 1}, r
+        src = gw.sites["fakebook"].source
+        assert src.items[0]["captured_at"] == clock.t and src.items[0]["host"] == "fake.example"
+        gw.pump()
+        (v,) = gw.store.sources("FakeBook")
+        assert v.usable and len(v.fixtures) == 1, v
+        st = gw.status()
+        site = st["sites"]["fakebook"]
+        assert st["schema"] == "surebet-collector-status/1" and site["state"] == "enabled"
+        assert site["source"]["usable"] and site["source"]["priced"] == 2 and site["source"]["fresh_fixtures"] == 1
+        assert st["telemetry"]["bet365_dom"]["items"] == 1 and st["unrouted"] == {"evil.example": 1}
+        plan = gw.plan()
+        assert plan["wanted"] == {"fakebook": ["e1"]} and "fortuna" in plan["disabled"] and "tipos" in plan["disabled"]
+        assert "fakebook" not in plan["disabled"]
+
+
+def test_blocked_persists_and_operator_wins() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        gw.ingest([_item(at=clock.t)], "prematch")
+        gw.pump()
+        gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 403}, "captured_at": clock.t}])
+        gw.pump()
+        (v,) = gw.store.sources("FakeBook")
+        assert not v.usable and v.state == "denied", v
+        assert "fakebook" in gw.plan()["disabled"]
+        assert gw.ingest([_item(at=clock.t)])["rejected"] == {"site_disabled": 1}
+        # reštart brány: stav ostáva, kým ho operátor nepovolí
+        locks.release_all()
+        gw2 = _gw(tmp, clock)
+        assert gw2.status()["sites"]["fakebook"]["state"] == "denied"
+        gw2.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 429}, "captured_at": clock.t}])
+        assert gw2.states.get("fakebook")["state"] == "denied", "druhé hlásenie neprepisuje prvé"
+        gw2.states.set("fakebook", "enabled", None, "operator")
+        assert gw2.ingest([_item(at=clock.t)])["accepted"] == 1
+        for status, state in ((429, "rate_limited"), (401, "auth_required"), ("challenge", "challenge"),
+                              ("teapot", "denied")):
+            gw2.states.set("fakebook", "enabled", None, "operator")
+            gw2.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": status},
+                         "captured_at": clock.t}])
+            assert gw2.states.get("fakebook")["state"] == state, (status, gw2.states.get("fakebook"))
+        # hlásenie doručené až po `disable` sa nesmie stratiť: inak by `enable` obnovil zber bez `resume`
+        gw2.states.set("fakebook", "disabled", "údržba", "operator")
+        r = gw2.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 403},
+                         "captured_at": clock.t}])
+        assert r["accepted"] == 1 and gw2.states.get("fakebook")["state"] == "denied", (r, gw2.states.get("fakebook"))
+        assert not gw2.states.set("fakebook", "enabled", None, "operator", allowed_from=("enabled", "disabled")), \
+            "enable (bez resume) odmietnutie nezmaže"
+        # Bet365 (len DOM telemetria): odmietnutie sa uloží trvalo a automat ho dostane v plan.disabled
+        assert "bet365" not in gw2.plan()["disabled"]
+        gw2.ingest([{"url": "https://www.bet365.com/__surebet_blocked", "data": {"status": "challenge"},
+                     "captured_at": clock.t}], "bet365")
+        assert gw2.states.get("bet365")["state"] == "challenge" and "bet365" in gw2.plan()["disabled"]
+        assert gw2.status()["telemetry"]["bet365_dom"]["state"] == "challenge"
+        # poškodený súbor pri štarte = odmietnutie štartu, nie ticho „všetko povolené"
+        Path(tmp, "sites.json").write_text("{zlé")
+        locks.release_all()
+        try:
+            _gw(tmp, clock)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("poškodený sites.json musí zastaviť štart")
+
+
+def test_silent_and_resync() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        gw.ingest([_item(at=clock.t)])
+        gw.pump()
+        gw.store.reject("FakeBook", "prematch", "test: stratená dávka")
+        gw.pump()
+        src = gw.sites["fakebook"].source
+        (v,) = gw.store.sources("FakeBook")
+        assert src.resyncs == 1 and v.usable, (src.resyncs, v)
+        clock.t += SILENT_SEC + 1
+        gw.pump()
+        (v,) = gw.store.sources("FakeBook")
+        assert not v.usable and gw.status()["sites"]["fakebook"]["state"] == "silent", v
+        assert "fakebook" not in gw.plan()["disabled"], "mlčiaca stránka sa má dál zbierať"
+
+
+def test_chance_aux() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = _fake_module("tipsport", ("tipsport.sk",))
+        gw = Gateway(["tipsport"], tmp, clock=clock, lock_dir="", modules={"tipsport": mod})
+        url = "https://www.tipsport.sk/rest/offer/v3/matches/1"
+        ok = {"url": url, "data": {"id": "1", "price": 2.0}, "captured_at": clock.t, "via": "chance"}
+        assert gw.ingest([ok])["accepted"] == 1
+        assert gw.sites["tipsport"].source.items[-1]["via"] == "chance"
+        gw.ingest([{"url": "https://www.tipsport.sk/__surebet_blocked", "data": {"status": 403},
+                    "captured_at": clock.t, "via": "chance"}])
+        assert gw.states.get("chance")["state"] == "denied" and gw.states.get("tipsport")["state"] == "enabled"
+        plan = gw.plan()
+        assert "chance" in plan["disabled"] and "tipsport" not in plan["disabled"]
+        assert gw.ingest([ok])["rejected"] == {"site_disabled": 1}
+        assert gw.ingest([{**ok, "via": None}])["accepted"] == 1, "Tipsport ide ďalej"
+        assert gw.status()["aux"]["chance"]["rejected"] == {"site_disabled": 1}
+        # bez Tipsportu Chance neexistuje
+        gw2 = _gw(tempfile.mkdtemp(), clock)
+        assert "chance" in gw2.plan()["disabled"]
+
+
+def test_lock_prevents_second_producer() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            Gateway(["fakebook"], tmp, clock=clock, lock_dir=tmp, modules={"fakebook": _fake_module()})
+            try:
+                locks._HELD.clear()     # simulácia druhého procesu: vlastný deskriptor bez zámku
+                Gateway(["fakebook"], tmp, clock=clock, lock_dir=tmp, modules={"fakebook": _fake_module()})
+            except SystemExit as e:
+                assert "producent už beží" in str(e)
+            else:
+                raise AssertionError("druhý producent FakeBook prematch musí skončiť")
+        finally:
+            locks.release_all()
+
+
+def _cli(*argv) -> tuple[int, str]:
+    """CLI v teste; jeho logging.basicConfig nesmie presmerovať logy ďalších testov do zahodeného bufferu."""
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.main(["sites", *argv])
+    finally:
+        for h in [h for h in root.handlers if h not in handlers]:
+            root.removeHandler(h)
+        root.setLevel(level)
+    return rc, err.getvalue()
+
+
+def test_operator_cli_semantics() -> None:
+    """Odmietnutie prístupu zmaže iba `resume`; `enable`/`disable` ho nesmú potichu prepísať."""
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, _Clock())
+        gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 429}, "captured_at": None}])
+        d = ("--state-dir", tmp)
+        rc, err = _cli("enable", "nike", *d)          # nike: bez záznamu = enabled -> enable je no-op OK
+        assert rc == 0, err
+        Path(tmp, "sites.json").write_text(json.dumps({"version": 1, "sites": {"nike": {"state": "denied"}}}))
+        rc, err = _cli("enable", "nike", *d)
+        assert rc == 3 and "resume" in err, (rc, err)
+        rc, err = _cli("disable", "nike", *d)
+        assert rc == 0 and "ponechávam" in err, (rc, err)
+        gw.states.reload()
+        assert gw.states.get("nike")["state"] == "denied", "disable nesmie zmazať odmietnutie"
+        assert _cli("resume", "nike", *d)[0] == 0
+        assert _cli("disable", "nike", *d)[0] == 0
+        gw.states.reload()
+        assert gw.states.get("nike")["state"] == "disabled"
+        assert _cli("resume", "nike", *d)[0] == 3, "resume nepovolí ručne vypnutú stránku"
+        assert _cli("enable", "nike", *d)[0] == 0
+        gw.states.reload()
+        assert gw.states.get("nike")["state"] == "enabled"
+        try:
+            _cli("enable", "bogus", *d)
+        except SystemExit as e:
+            assert e.code == 2
+        else:
+            raise AssertionError("neznáma stránka musí skončiť chybou")
+        Path(tmp, "sites.json").write_text("{zlé")
+        rc, err = _cli("list", *d)
+        assert rc == 2 and "poškodený" in err, (rc, err)
+
+
+def test_corrupt_runtime_holds_denial() -> None:
+    """sites.json sa pokazí za behu: odmietnutie sa nezapíše, ale stránka aj tak ostane zastavená."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        gw.ingest([_item(at=clock.t)])
+        Path(tmp, "sites.json").write_text("{zlé")
+        r = gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 403}, "captured_at": clock.t}])
+        assert r["accepted"] == 0 and r["rejected"] == {"denial_not_persisted": 1}, r
+        assert gw.states.get("fakebook")["state"] == "denied" and "neuložené" in gw.states.get("fakebook")["reason"]
+        assert Path(tmp, "sites.json").read_text() == "{zlé", "poškodený súbor sa neprepisuje"
+        assert "fakebook" in gw.plan()["disabled"]
+        assert gw.ingest([_item(at=clock.t)])["rejected"] == {"site_disabled": 1}
+        r = gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 429}, "captured_at": clock.t}])
+        assert r["rejected"] == {"denial_not_persisted": 1}, r
+        assert gw.states.get("fakebook")["state"] == "denied", "neskoršie 429 neprepíše neuložené 403"
+        # operátor opraví súbor: zopakované hlásenie sa uloží bez reštartu brány a pamäťový záznam zmizne;
+        # uloží sa prvé (podržané) 403, aj keď po oprave ako prvé dorazí neskoršie 429
+        Path(tmp, "sites.json").write_text('{"version": 1, "sites": {}}')
+        r = gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 429},
+                        "captured_at": clock.t}])
+        assert r["accepted"] == 1 and not r["rejected"], r
+        s = gw.states.get("fakebook")
+        assert s["state"] == "denied" and "neuložené" not in s["reason"], s
+        locks.release_all()
+        gw2 = _gw(tmp, clock)       # reštart brány: zákaz je v súbore
+        assert gw2.states.get("fakebook")["state"] == "denied"
+        locks.release_all()
+
+
+def test_unsaved_denial_survives_file_restore() -> None:
+    """Neuložené odmietnutie drží pamäť, nie posledný načítaný obsah súboru: obnova zálohy bez stránky ho nezruší."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        gw.ingest([_item(at=clock.t)])
+        assert gw.states.set("fakebook", "rate_limited", "staré", "test")
+        Path(tmp, "sites.json").write_text("{zlé")
+        r = gw.ingest([{"url": "https://fake.example/__surebet_blocked", "data": {"status": 403}, "captured_at": clock.t}])
+        assert r["rejected"] == {"denial_not_persisted": 1}, r
+        Path(tmp, "sites.json").write_text('{"version": 1, "sites": {}}')
+        gw.states.reload()
+        assert gw.states.get("fakebook")["state"] == "denied", gw.states.get("fakebook")
+        assert "fakebook" in gw.plan()["disabled"], "neuložené 403 platí aj po obnove súboru"
+        locks.release_all()
+
+
+def test_plan_disabled_is_fresh_and_complete() -> None:
+    """Zákaz platí hneď (nie po vypršaní cache plánu) a nenakonfigurované stránky automat nezbiera."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        gw.ingest([_item(at=clock.t)])
+        gw.pump()
+        plan = gw.plan()
+        assert plan["wanted"] == {"fakebook": ["e1"]}
+        assert {"nike", "doxxbet", "tipsport", "synottip", "stake"} <= set(plan["disabled"]), plan["disabled"]
+        gw.states.set("fakebook", "disabled", "údržba", "operator")      # do 5 s cache
+        plan = gw.plan()
+        assert "fakebook" in plan["disabled"] and "fakebook" not in plan.get("wanted", {}), plan
+
+
+def test_bad_urls_do_not_break_upload() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        r = gw.ingest([
+            {"url": "https://fake.example:99999/x", "data": {"id": 1, "price": 2}, "captured_at": clock.t},
+            {"url": "ftp://fake.example/x", "data": {"id": 1, "price": 2}, "captured_at": clock.t},
+            {"url": "https://[zlé/x", "data": {}, "captured_at": clock.t},
+            _item(via=["chance"], at=clock.t),
+            _item(at=float("nan")),
+            _item(at=clock.t),
+        ])
+        assert r["accepted"] == 1 and r["rejected"] == {"bad_url": 3, "bad_item": 1, "bad_captured_at": 1}, r
+
+
+def test_http() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        try:
+            make_server(gw, "127.0.0.1", 0, "")
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("brána bez CDP_INGEST_TOKEN nesmie štartovať")
+        srv = make_server(gw, "127.0.0.1", 0, TOKEN)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        hdr = {"X-Ingest-Token": TOKEN, "X-Surebet-Automat": "prematch"}
+        try:
+            body = gzip.compress(json.dumps({"items": [_item(at=clock.t)]}).encode())
+            assert requests.post(base + "/api/ingest", data=body, headers={"X-Gzip": "1"}).status_code == 403
+            r = requests.post(base + "/api/ingest", data=body, headers={**hdr, "X-Gzip": "1"})
+            assert r.status_code == 200 and r.json()["accepted"] == 1, r.text
+            many = json.dumps({"items": [_item(str(i), at=clock.t) for i in range(201)]})
+            assert requests.post(base + "/api/ingest", data=many, headers=hdr).status_code == 413
+            assert requests.post(base + "/api/ingest", data=b"{x", headers=hdr).status_code == 400
+            whole = gzip.compress(json.dumps({"items": [_item("cut", at=clock.t)]}).encode())
+            for bad in (whole[:-8], whole + b"\x1f\x8b-rest"):        # useknutý / zlepený gzip
+                r = requests.post(base + "/api/ingest", data=bad, headers={**hdr, "X-Gzip": "1"})
+                assert r.status_code == 400 and r.json()["error"] in ("incomplete_gzip", "bad_body"), r.text
+            with socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=10) as s:
+                s.sendall(f"POST /api/ingest HTTP/1.1\r\nHost: x\r\nX-Ingest-Token: {TOKEN}\r\n"
+                          f"Content-Length: 100\r\n\r\n".encode() + b'{"items": [')
+                s.shutdown(socket.SHUT_WR)          # spojenie padlo uprostred tela
+                assert b" 400 " in s.recv(4096).split(b"\r\n", 1)[0]
+            assert "cut" not in gw.sites["fakebook"].source.fx, "neúplný upload sa nesmie čiastočne prijať"
+            assert requests.post(base + "/api/extension-heartbeat", json={"version": "cdp-1.10.0"},
+                                 headers=hdr).status_code == 200
+            assert requests.get(base + "/api/ingest-wanted?source=cdp").status_code == 403
+            plan = requests.get(base + "/api/ingest-wanted?source=cdp", headers=hdr).json()
+            assert plan["wanted"] == {"fakebook": ["e1"]} and plan["at"] == clock.t
+            assert requests.get(base + "/healthz").json()["ok"]
+            gw.pump()
+            st = requests.get(base + "/api/status").json()
+            assert st["automats"]["prematch"]["version"] == "cdp-1.10.0" and st["automats"]["prematch"]["items"] == 1
+            ra = RemoteAdapter(INFO, base, clock=clock)
+            (b,) = ra.collect()
+            assert b.health.usable and [f.id for f in b.fixtures] == ["e1"], b
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_http_limits_and_denial_persistence() -> None:
+    """Strop tela/uzlov, koncový čas čítania a neuložené odmietnutie (503, aby automat zopakoval)."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        srv = make_server(gw, "127.0.0.1", 0, TOKEN)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        hdr = {"X-Ingest-Token": TOKEN, "X-Surebet-Automat": "prematch"}
+        port = srv.server_address[1]
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+                s.sendall(f"POST /api/ingest HTTP/1.1\r\nHost: x\r\nX-Ingest-Token: {TOKEN}\r\n"
+                          f"Content-Length: {MAX_BODY + 1}\r\n\r\n".encode() + b"{}")
+                assert b" 413 " in s.recv(4096).split(b"\r\n", 1)[0]
+            # málo bajtov, veľa uzlov: bajtový strop by ho pustil, pamäťový nie
+            dense = b'{"items":[' + b",".join([b"[1.5,2.5]"] * (MAX_NODES // 2 + 1000)) + b"]}"
+            assert len(dense) < MAX_BODY // 2
+            r = requests.post(base + "/api/ingest", data=gzip.compress(dense), headers={**hdr, "X-Gzip": "1"})
+            assert r.status_code == 413 and r.json()["error"] == "too_many_nodes", r.text
+            assert requests.post(base + "/api/ingest", json=[_item(at=clock.t)], headers=hdr).status_code == 200
+            Path(tmp, "sites.json").write_text("{zlé")
+            blocked = {"url": "https://fake.example/__surebet_blocked", "data": {"status": 403},
+                       "captured_at": clock.t}
+            r = requests.post(base + "/api/ingest", json={"items": [blocked]}, headers=hdr)
+            assert r.status_code == 503 and r.json()["error"] == "denial_not_persisted", r.text
+            assert r.json()["accepted"] == 0 and "fakebook" in gw.plan()["disabled"]
+            r = requests.post(base + "/api/ingest", json={"items": [_item(at=clock.t)]}, headers=hdr)
+            assert r.status_code == 200 and r.json()["rejected"] == {"site_disabled": 1}, r.text
+            # posledné čítanie tela dostane len zvyšok limitu – nie celý READ_TIMEOUT_SEC
+            old, mod.READ_TIMEOUT_SEC = mod.READ_TIMEOUT_SEC, 0.3
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall(f"POST /api/ingest HTTP/1.1\r\nHost: x\r\nX-Ingest-Token: {TOKEN}\r\n"
+                              "Content-Length: 100\r\n\r\n".encode() + b'{"items": [')
+                    t0 = time.monotonic()
+                    head = s.recv(4096)
+                    took = time.monotonic() - t0
+                assert b" 400 " in head.split(b"\r\n", 1)[0], head
+                assert took < 1.5, f"neúplné telo sa prijalo až po {took:.1f} s (limit 0.3 s)"
+            finally:
+                mod.READ_TIMEOUT_SEC = old
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def run() -> None:
+    test_routing_and_export()
+    test_blocked_persists_and_operator_wins()
+    test_silent_and_resync()
+    test_chance_aux()
+    test_lock_prevents_second_producer()
+    test_operator_cli_semantics()
+    test_corrupt_runtime_holds_denial()
+    test_unsaved_denial_survives_file_restore()
+    test_plan_disabled_is_fresh_and_complete()
+    test_bad_urls_do_not_break_upload()
+    test_http()
+    test_http_limits_and_denial_persistence()
+    print("cdp_gateway: OK")
+
+
+if __name__ == "__main__":
+    run()

@@ -21,6 +21,8 @@ Python scanner arbitráží: získava kurzy, páruje zápasy medzi stávkovkami,
 - `surebet/ingestion/`: spoločný kontrakt, store, most do arbitráže, pokrytie, sieťový export a `transport/` (SockJS/STOMP, Socket.IO rámce, JSON Patch, slušný HTTP klient). Neobsahuje nič špecifické pre stávkovku.
 - `surebet/bookmakers/<kľúč>/`: adaptér stávkovky (`INFO`, `mapping.py`, `adapter.build()`, `tests.py` s `recorded()`, `INTEGRATION.md`, `COVERAGE.md`, `VERIFICATION.md`). Vnútornosti Fortuny ostávajú v `surebet/fortuna*`, Tipsportu v `surebet/tipsport_feed`.
 - `surebet/inspector/`: lokálny inšpektor kurzov (`docs/odds-inspector.md`): číta iba exporty `/odds/v1`; každá stávkovka má vlastnú dráhu (`hub.Lane`: `OddsStore` + `Tracker` + história v SQLite `history.py` v `inspector_history/`, vlastné vlákna na zdroj), SSE na stávkovku a vanilla JS v `static/` bez buildu, ručná arbitráž cez `Hub.export` (zjednotenie prúdov `resolve.py`) → `merge_sources` → `find_surebets(family=…)` len pre overené rodiny. Push od viacerých serverov: `fleet.py`/`ingest.py`/`producers.py` + publisher `surebet/ingestion/publish.py` (`docs/unified-odds-dashboard.md`); epoch/seq zostávajú natívne, dostupnosť producenta je samostatná vrstva, nikdy syntetické dávky; globálnu `BOOK_FAMILY` nemeň. Nič nezbiera a nevolá stávkovky; `devsource.py` dáva lokálne testovacie dáta (`--demo`, `--replay <kľúč>`). Frontend nesmie obsahovať logiku konkrétnej stávkovky; jedna stávkovka nesmie zdieľať históriu ani kurzor s inou.
+- `surebet/cdp_gateway/`: CDP brána (`python -m surebet.cdp_gateway serve`, 8780) namiesto panelového `/api/ingest` pre Node automat `tools/bet365-cdp`; smeruje odpovede podľa hostiteľa do `surebet/bookmakers/<kľúč>/cdp_source.py`, drží trvalé stavy stránok (`sites.json`: denied/rate_limited/auth_required/challenge) a exportuje `/odds/v1`. Stav sa po odmietnutí nikdy neobnoví sám.
+- `deploy/`, `surebet/server/`: Linux server (`docs/remote-server-deployment.md`): `install.sh`, `surebet-release` (verzie + rollback), `surebetctl` (zdroje), systemd jednotky `surebet-server-*`, monitor CPU/RAM. Súvisiace vetvy `feat/remote-server-*`; na server nasadzuje iba používateľ.
 - `.omp/skills/bookmaker-integration/`: postup integrácie ďalšej stávkovky (`/skill:bookmaker-integration <názov> <web> [záznamy]`), šablóny a kontrolné skripty.
 - `.github/`: CI a šablóna pull requestov. Nepridávaj závislosť aplikácie od týchto súborov.
 
@@ -96,4 +98,9 @@ Po každej zmene spusti **testy aj demo**. Pred publikovaním over Python 3.11 a
 - **Agenti (Codex, Claude) NESMÚ volať PulseScore API rovnakým kľúčom** – ani testovacie requesty, ani lokálny scanner.
   Server potom dostáva 429 („Bet365 /events: opakovane 429 – iný scanner na rovnakom kľúči?“) a kurzy Bet365 starnú.
 - Na testy používať záznam dát zo servera (panel /api/tap.zip, `python -m surebet.replay`) alebo samostatný kľúč.
+
+## Remote server (`feat/remote-server-*`)
+- Jeden aktívny producent na stávkovku a režim: `surebet/ingestion/locks.py` (`INGEST_LOCK_DIR`) + `duplicate_producer` v `RemoteAdapter`. Nespúšťaj druhú bránu/receiver tej istej stávkovky.
+- Automat na serveri potrebuje `collect_all: true`; orezané odpovede balíčky odmietnu. Kurzy Bet365 iba zo Zap receivera 8771, DOM uploady sú telemetria.
+- Vývojové overenie výhradne offline: `python -m surebet.cdp_gateway.tests`, `python -m surebet.cdp_gateway.e2e` (Chrome for Testing iba proti localhost mocku), `python -m surebet.server.tests`.
 

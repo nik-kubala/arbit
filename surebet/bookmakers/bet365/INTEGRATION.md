@@ -58,6 +58,8 @@ LIVE detail v dodaných dátach nemá spoľahlivý čas začiatku. `TU` nie je k
 
 ## Konfigurácia, spustenie, testy
 
+### Vývoj / jeden počítač
+
 1. Z koreňa projektu spusti receiver:
 
    ```bash
@@ -66,24 +68,130 @@ LIVE detail v dodaných dátach nemá spoľahlivý čas začiatku. `TU` nie je k
 
 2. V bežnom Chrome otvor `chrome://extensions`, zapni vývojársky režim a načítaj rozbalené `surebet/bookmakers/bet365/chrome_extension`. Voliteľne receiver reštartuj s `--extension-id <ID-vlastného-rozšírenia>`.
 3. Ručne otvor verejný Bet365 pohľad. V popupe rozšírenia explicitne zapni zber príslušnej karty; potom ju raz ručne obnov, aby sa zachytil jej vlastný úvodný HTTP aj WS stav. Pri ukončení zber explicitne vypni. Zachytávanie nie je prísľub čerstvých arbitrážnych cien.
-4. V scannerovom `.env` pridaj `bet365` k existujúcemu `BOOKMAKERS`, napríklad `BOOKMAKERS=fortuna,bet365`. Na tom istom počítači stačí predvolená adresa; explicitná konfigurácia je `INGEST_REMOTE=bet365=http://127.0.0.1:8771`. Existujúce položky iných adaptérov zachovaj. Reštartuj scanner, nespúšťaj druhý scanner so spoločným PulseScore kľúčom.
+4. V scannerovom `.env` pridaj `bet365` k existujúcemu `BOOKMAKERS`, napríklad `BOOKMAKERS=fortuna,bet365`. Na tom istom počítači stačí predvolená adresa; **bez** `INGEST_REMOTE=bet365=…` adaptér zámerne zlyhá (`SystemExit`), aby sa omylom nepoužil neoverený localhost receiver. Explicitná konfigurácia je `INGEST_REMOTE=bet365=http://127.0.0.1:8771`. Existujúce položky iných adaptérov zachovaj. Reštartuj scanner, nespúšťaj druhý scanner so spoločným PulseScore kľúčom.
 5. Receiver a scanner na rozdielnych strojoch prepoj dôveryhodným SSH tunelom; loopback receiver nevystavuj zmenou listen adresy na verejný port. Napríklad `ssh -N -L 8771:127.0.0.1:8771 <používateľ>@<počítač-s-Chrome>` spustené na stroji scanneru sprístupní jeho lokálny port collectorovi.
+
+### Server (systemd, Xvfb, vlastný profil)
+
+Receiver nepotrebuje PulseScore ani žiadny serverový plán. Na serveri beží ako samostatná jednotka
+a `--extension-id` dostáva **vždy** – jednotka ho nevynechá, ani keď je ID prázdne:
+
+```bash
+/opt/surebet-server/current/venv/bin/python -m surebet.bookmakers.bet365.receiver \
+    --host 127.0.0.1 --port 8771 --extension-id "$BET365_EXT_ID"
+```
+
+`BET365_EXT_ID` je povinný vstup: `surebet-release` ho generuje do `/etc/surebet-server/extensions.env`
+a jednotka ho načíta cez `EnvironmentFile`. Keď premenná chýba alebo je prázdna, systemd ju nahradí prázdnym
+argumentom (`${…}` sa v `ExecStart` nikdy nevynechá) a receiver skončí s
+`error: neplatné ID Chrome rozšírenia` skôr, než otvorí port – štart zlyhá (fail closed), príjem sa
+neotvorí pre ľubovoľné rozšírenie. Rovnako zlyhá `--extension-id` bez hodnoty
+(`error: argument --extension-id: expected one argument`).
+
+`--extension-id` je voliteľný len pri ručnom ladení v `INTEGRATION.md` → „Vývoj / jeden počítač“: bez neho
+receiver prijme dávky z hocijakého `chrome-extension://<a-p>{32}` pôvodu a do logu vypíše varovanie
+(`Príjem z ľubovoľného Chrome rozšírenia`). Preto ho serverová jednotka nikdy nevynecháva.
+
+- `INGEST_LOCK_DIR=/var/lib/surebet-server/locks` (z `bet365-receiver.env`). Receiver pri štarte volá
+  `locks.hold("Bet365", "live")` a `locks.hold("Bet365", "prematch")` – vyrába oba zdroje. Druhá kópia na tom
+  istom stroji skončí `SystemExit` s PID držiteľa ešte pred otvorením portu (`flock` na
+  `<stávkovka>-<režim>.lock`). Jednotka nemá `RestartPreventExitStatus`, preto opakovaný reštart zastaví až
+  `StartLimitBurst=5` / `StartLimitIntervalSec=120`; jadro zámok uvoľní pri páde procesu, takže bežný reštart
+  nič neblokuje.
+- `SIGTERM`/`SIGINT` ukončí HTTP server korektne (`server.shutdown()`), takže `systemctl stop` nezanechá port.
+- Chromium: dedikovaný profil `/var/lib/surebet-server/profiles/bet365`, CDP `127.0.0.1:9222`, beží pod Xvfb
+  na `:91` (`surebet-server-browser@bet365.service`, env `browser-bet365.env`). Rozšírenie sa načítava cez
+  `--load-extension=/opt/surebet-server/extensions/bet365-zap` (`deploy/bin/surebet-browser`, Debian
+  balík `chromium` na `/usr/bin/chromium` – ten ešte podporuje `--load-extension`, značkový Chrome 137+ nie).
+- **ID rozbaleného rozšírenia** je deterministické: Chromium počíta `sha256(absolútna cesta k adresáru
+  rozšírenia)`, prvých 32 hex znakov prevedie na `a`–`p`. Preto musí byť adresár stabilný (nie
+  `releases/<rev>/…`). `deploy/bin/surebet-release` ho počíta a zapisuje do
+  `/etc/surebet-server/extensions.env` (`BET365_EXT_ID`; receiver ho číta cez `EnvironmentFile`, kým
+  `browser-bet365.env` používa priamo cestu `BROWSER_EXTENSION`); ručný výpočet:
+
+  ```bash
+  python3 -c "import hashlib,sys; h=hashlib.sha256(sys.argv[1].encode()).hexdigest()[:32]; \
+  print(''.join(chr(ord('a')+int(c,16)) for c in h))" /opt/surebet-server/extensions/bet365-zap
+  ```
+
+- **Prihlásenie a prístup:** manuálne, cez VNC tunel (`surebetctl vnc bet365 on`, potom
+  `ssh -N -L 5901:127.0.0.1:5901 …`). Automat ani receiver sa neprihlasujú, neobchádzajú challenge ani
+  neopakujú po 403/429.
+- Automat `node main.mjs` (`surebet-server-automat-bet365.service`, `SUREBET_NAME=bet365`,
+  `config.json`: `sites:["bet365"]`, `standalone:true`) si plán zostavuje sám (`StandalonePlanner`); serverový
+  plán nepotrebuje. Jeho DOM riadky idú do brány `127.0.0.1:8780` len ako **telemetria**
+  (`telemetry.bet365_dom`), nikdy sa necenia ani neexportujú do `/odds/v1`. Odmietnutie prístupu z DOM cesty
+  (`/__surebet_blocked`) brána uloží trvalo a automat Bet365 ďalej nič nenavštevuje.
+- Zdrojom cien je výhradne Zap rozšírenie → receiver `8771` → `/odds/v1`. PulseScore sa v tejto ceste
+  nepoužíva: `BOOKMAKERS=bet365` + `INGEST_REMOTE=bet365=http://127.0.0.1:8771` nahradí staré
+  `pulsescore:bet365` a `ext:bet365`.
+- **Zber sa zapína raz – automatickým režimom rozšírenia.** Rozšírenie pripája `chrome.debugger` ku
+  konkrétnej karte (`tabs` v `background.js`). Na serveri operátor raz cez VNC zapne v popupe
+  „Automatický režim (server)“ (`chrome.storage.local.auto`), a tým je nastavenie hotové natrvalo – prežije
+  reštart prehliadača aj reštart profilu:
+  - pri štarte service workera rozšírenie prejde už otvorené karty (`sweep`), potom sa pripája na
+    `chrome.tabs.onCreated` aj `onUpdated` (už pri `loading`), takže každá nová alebo recyklovaná karta
+    automatu sa začne zbierať sama;
+  - pripája sa len na adresy, ktoré prejdú `allowedPage()` (`https://www.bet365.com` a lokálny
+    `/bet365-mock`); iné karty necháva na pokoji a nič na nich nerobí (žiadne navigácie, reloady ani
+    vlastné požiadavky);
+  - **adresa kariet automatu:** `core.mjs` má `ORIGIN` konfigurovateľný cez `SUREBET_BET365_ORIGIN`
+    (povolené sú len hosty z `HOSTS`); server nastaví `https://www.bet365.com`, takže karty automatu
+    spadnú do `allowedPage()` a zber je autonómny. Bez tejto premennej automat naviguje na
+    `www.365365104.com`, ktoré `allowedPage()` neprijme – vtedy treba samostatnú kartu na
+    `www.bet365.com` a zber nie je autonómny;
+  - **odmietnutie prístupu je trvalé:** po `401/403/429` (HTTP aj WS) alebo po blokácii z DOM cesty sa
+    karta odpojí, dôvod sa uloží do `chrome.storage.local.autoBlock` a auto režim sa **znova nepripája** –
+    ani na nových kartách, ani po reštarte. Blokáciu zruší len operátor vypnutím a zapnutím auto režimu
+    v popupe (popup pritom zobrazí výstrahu);
+  - ručné vypnutie zberu v popupe (`toggle`) sa rešpektuje do zatvorenia karty – auto režim ju hneď
+    znova nezapne; zoznam je v `chrome.storage.local.off`, takže platí aj po reštarte service workera.
+    Nová karta (recyklácia) sa pripojí normálne; prepnutie auto režimu zoznam vyčistí;
+  - externé odpojenie debuggera (`chrome.debugger.onDetach`, napr. otvorené DevTools) sa pri tej istej
+    adrese znova neskúša, aby nevznikla slučka pripájania; skúsi sa až po zmene adresy. Zlyhanie
+    `Network.enable` sa tiež nevyhodnocuje ako blokácia – karta sa odpojí bez trvalého zákazu a ďalšie
+    karty auto režim skúša ďalej;
+  - vypnutie auto režimu odpojí všetky automaticky zberané karty (ručne zapnuté karty necháva);
+  - `chrome.tabs.onRemoved` pošle `stop`, receiver zneplatní ceny a export skončí `usable=false`
+    s dôvodom `stop` (fail closed, žiadne staré kurzy). Pri recyklácii karty automatom sa nová karta
+    pripojí sama. Ukončený zber zároveň **uvoľní kontext karty** (v `HubSource.views` nezostáva),
+    takže recyklácia kariet nespotrebuje limit 32 kontextov; stop sa prejaví v `/status.finished[]`
+    a zdroje sa po `EXPORT_GRACE` (30 s) zahodia z `/odds/v1/sources`.
+- **Súbeh dvoch debuggerov je potrebné overiť naživo.** Automat pripája svoj CDP klient priamo na
+  `127.0.0.1:9222` a rozšírenie používa `chrome.debugger`; to sú dva nezávislé mechanizmy, ale nie je
+  zaručené, že prehliadač dovolí oba súčasne na tej istej karte (DevTools a `chrome.debugger` sú vzájomne
+  výlučné). Preto sa ponad automatom overuje ručne: `curl 127.0.0.1:9222/json/list`, pripojenie
+  `chrome.debugger` a kontrola `views[].state == "connected"` vo `8771/status`. Ak sa pripájanie nedarí
+  (`attach` zlyhá), test to nezachytí – je to vec live overenia na serveri.
+- **Manuálne zapnutie auto režimu cez VNC** (raz, po prvom nasadení): `surebetctl vnc bet365 on`,
+  `ssh -N -L 5901:127.0.0.1:5901 …`, v prehliadači otvoriť `www.bet365.com`, prihlásiť sa, kliknúť na ikonu
+  rozšírenia a zaškrtnúť „Automatický režim (server)“. V popupe sa potom karty označujú „(auto)“.
+- Zdravie Zap cesty sa overuje cez `curl 127.0.0.1:8771/status` (`views[].state` = `connected`,
+  `contact_age`, `pm_fixtures`, `live_fixtures`). `connected` so starým `contact_age` znamená ticho, nie
+  čerstvé kurzy.
+- Jednotky: `surebet-server-browser@bet365.service`, `surebet-server-automat-bet365.service`,
+  `surebet-server-bet365-receiver.service`; spoločný `surebet-server.target`.
 
 Offline kontroly:
 
 ```bash
 venv/bin/python -m surebet.bookmakers.bet365.tests
+venv/bin/python -m surebet.bookmakers.bet365.tests_hub
+venv/bin/python -m surebet.bookmakers.bet365.tests_zap
+venv/bin/python -m surebet.bookmakers.bet365.tests_cutover
+venv/bin/python -m surebet.bookmakers.bet365.tests_receiver
+(cd surebet/bookmakers/bet365/chrome_extension && node --test test-auto.mjs)
 venv/bin/python -m surebet.ingestion evidence bet365
 venv/bin/python -m surebet.tests
-venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py bet365
+venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py bet365 --inspector <worktree-s-Inspectorom>
 ```
 
 ## Ladenie
 
-`http://127.0.0.1:8771/status` ukazuje generáciu, kontakt, počty pozorovaných a natívnych zápasov, zneplatnenia a medzery. `/odds/v1/sources` je spoločný export so zdrojovým zdravím a pokrytím. Scanner zapisuje `ingest_status.json`; `venv/bin/python -m surebet.ingestion status` a `venv/bin/python -m surebet.ingestion explain bet365 <natívne-ID>` rozlišujú zber od prijatia trhov do arbitráže.
+`http://127.0.0.1:8771/status` ukazuje generáciu, kontakt, počty pozorovaných a natívnych zápasov, zneplatnenia a medzery. Ukončené zbery už v `views[]` nie sú (uvoľnili kontext karty); drží ich `finished[]` s `state` = `stop`/`blocked` a vekom, aby operátor videl, prečo zber skončil. `/odds/v1/sources` je spoločný export so zdrojovým zdravím a pokrytím; uvoľnený zber z neho po `EXPORT_GRACE` (30 s) zmizne (predtým ešte raz pošle `removed` pre všetky zápasy, aby scanner nezachoval staré kurzy). Scanner zapisuje `ingest_status.json`; `venv/bin/python -m surebet.ingestion status` a `venv/bin/python -m surebet.ingestion explain bet365 <natívne-ID>` rozlišujú zber od prijatia trhov do arbitráže.
 
-`unconfirmed_http` je zámerne nepoužiteľná forenzná ponuka. `capture_silence`, `capture_sequence_gap`, `invalid_native_ws`, `socket_closed` a `expired` neznamenajú nulové kurzy na webe, ale nedostatok platného dôkazu v tomto zberači. Po reštarte receivera/rozšírenia alebo strate zberu ručne obnov zachytávanú kartu; nepreberaj starú snímku len pre obnovenie zeleného stavu.
+`unconfirmed_http` je zámerne nepoužiteľná forenzná ponuka. `capture_silence`, `capture_sequence_gap`, `invalid_native_ws`, `socket_closed` a `expired` neznamenajú nulové kurzy na webe, ale nedostatok platného dôkazu v tomto zberači. Vlastné dôvody majú aj `blocked` (odmietnutie prístupu – brána ani automat sa už nepokúšajú), `stop` (zber vypnutý operátorom alebo debugger odpojený) a `waiting_snapshot` (pripojené, prvá snímka ešte neprišla). Zdroj sa vždy exportuje ako `usable=false` s príčinou v `Health.reason`; prázdny a zelený stav neexistuje. Po reštarte receivera/rozšírenia alebo strate zberu ručne obnov zachytávanú kartu; nepreberaj starú snímku len pre obnovenie zeleného stavu.
 
 ## Známe obmedzenia
 
-Nie je overená živá prevádzka, úplný katalóg športov, automatická enumerácia ani dlhodobá kapacita webu. Použiteľný rozsah je menší než zozbieraná ponuka: nepreukázané významy, chybná dostupnosť a chýbajúca identita/čas zostávajú mimo arbitráže. HTTP nie je čerstvostný fallback. Prirodzené PREMATCH cenové aktualizácie a spoľahlivá obnova zo skutočného nového socketu vyžadujú ďalší záznam z bežného Chrome. Syntetický replay ani localhost mock nie sú dôkazmi kapacity Bet365.
+Nie je overená živá prevádzka, úplný katalóg športov, automatická enumerácia ani dlhodobá kapacita webu. Použiteľný rozsah je menší než zozbieraná ponuka: nepreukázané významy, chybná dostupnosť a chýbajúca identita/čas zostávajú mimo arbitráže. HTTP nie je čerstvostný fallback. Prirodzené PREMATCH cenové aktualizácie a spoľahlivá obnova zo skutočného nového socketu vyžadujú ďalší záznam z bežného Chrome. Syntetický replay ani localhost mock nie sú dôkazmi kapacity Bet365. Auto režim rozšírenia je overený len logickým testom s atrapou `chrome` API (`test-auto.mjs`); súbeh `chrome.debugger` s CDP klientom automatu, skutočné Zap rámce a recyklácia kariet automatu vyžadujú live overenie na serveri.

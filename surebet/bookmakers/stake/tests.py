@@ -1,0 +1,409 @@
+"""Offline testy Stake (CDP cesta, stake.mjs StakeCollector) nad syntetickými odovzdávkami
+(fixtures/README.md). Bez siete a bez hodín steny okrem E2E, kde si arbitráž vyžaduje reálny čas."""
+from __future__ import annotations
+
+import copy
+import functools
+import json
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from ...ingestion import bridge, testkit, wire
+from ...ingestion.adapter import BatchBuilder, Item
+from ...ingestion.contract import OPEN, REGULATION, SUSPENDED, Fixture, Health, Semantics
+from ...ingestion.semantics import engine_market
+from ...ingestion.store import OddsStore
+from . import INFO, mapping
+from .cdp_source import SOURCE, CaptureSource, _FULL_LIMIT
+
+FIX = Path(__file__).parent / "fixtures"
+RECORD = "prematch.json"
+SLUG = "47005898-alpha-beta"          # Alpha FC - Beta FC, futbal s plnými kurzmi
+TENNIS = "47008001-iota-kappa"
+VOLLEY = "47009001-lambda-mu"
+LIGHT_AT = 1795500000.0
+FULL_AT = 1795500030.0
+
+
+@functools.lru_cache(maxsize=None)
+def _raw() -> dict:
+    return json.loads((FIX / RECORD).read_text(encoding="utf-8"))
+
+
+def items() -> list[dict]:
+    """Odovzdávky zberača; vždy nová kópia (ako sieť)."""
+    return copy.deepcopy(_raw()["items"])
+
+
+def _item(slug: str = SLUG, *, light: bool = False, at: float | None = None) -> dict:
+    for item in items():
+        data = item.get("data") or {}
+        if data.get("light") is light and any(f["slug"] == slug for f in data.get("fx") or []):
+            return item if at is None else {**item, "captured_at": at}
+    raise AssertionError(f"záznam pre {slug} light={light} chýba")
+
+
+def prematch_fixture(*, light: bool = False, at: float | None = None) -> Fixture:
+    """Jeden zápas prejdený cez CaptureSource (rovnaká cesta ako brána)."""
+    item = _item(at=at)
+    src = CaptureSource(clock=lambda: float(item["captured_at"]))
+    assert src.accept(item) is None
+    slug = SLUG
+    return {fx.id: fx for b in src.collect() for fx in b.fixtures}[slug]
+
+
+def recorded() -> list[tuple[str, list[Fixture]]]:
+    """[(názov záznamu, [contract.Fixture])] pre každý syntetický záznam – bez siete a hodín.
+    Číta to `python -m surebet.ingestion evidence stake` (tabuľky do COVERAGE.md)."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    for item in items():
+        assert src.accept(item) is None
+    return [(f"{RECORD} (zberač stake.mjs, syntetické)", [fx for b in src.collect() for fx in b.fixtures])]
+
+
+# ------------------------------------------------------------------------------------------ mapovanie
+def test_mapping_roles_and_semantics():
+    """Tabuľka šablón z legacy `market_of`: role, obdobie, rozsah, jednotka, čiara."""
+    fx = prematch_fixture()
+    assert fx.id == SLUG and fx.home == "Alpha FC" and fx.away == "Beta FC"
+    assert fx.sport == "soccer" and fx.sport_raw == "soccer" and fx.start == 1795542300.0
+    assert fx.confirmed_at == FULL_AT and fx.max_age == mapping.MAX_AGE == 120.0
+    assert fx.competition == "england/premier-league" and not fx.complete
+    assert fx.url == "https://stake.com/sports/soccer/england/premier-league/47005898-alpha-beta"
+
+    by_tpl = {m.type_id: m for m in fx.markets}
+    winner = by_tpl["1"]
+    assert winner.semantics == Semantics("winner", 3, "match", REGULATION)
+    assert [s.role for s in winner.selections] == ["home", "draw", "away"]
+    assert [(s.id, s.price) for s in winner.selections] == [("1", 2.1), ("2", 3.6), ("3", 3.4)]
+    assert engine_market("soccer", winner.semantics) == ("h2h", None)
+
+    half = by_tpl["60"]
+    assert half.semantics.period == "half1" and half.id == f"{SLUG}:60:"
+    totals = by_tpl["18"]
+    assert (totals.semantics.family, totals.semantics.unit, totals.semantics.line) == ("totals", "goals", 2.5)
+    assert engine_market("soccer", totals.semantics) == ("totals_2.5", None)
+    team = by_tpl["19"]
+    assert (team.semantics.side, team.semantics.line) == ("home", 1.5)
+    assert [s.role for s in team.selections] == ["over", "under"]
+    handicap = by_tpl["16"]
+    assert handicap.semantics.family == "handicap" and handicap.semantics.line == -1.5
+    assert [s.role for s in handicap.selections] == ["home", "away"]
+    assert by_tpl["10"].semantics.family == "double_chance"
+    assert by_tpl["11"].semantics.family == "draw_no_bet"
+    assert by_tpl["29"].semantics.family == "btts"
+
+
+def test_mapping_unjustified_markets_stay_untranslated():
+    """Neočakávané výbery, cudzia šablóna a `setnr=2` (legacy ho vedome nemapuje) = bez významu s dôvodom."""
+    fx = prematch_fixture()
+    unclassified = {m.id: m for m in fx.markets if m.semantics is None}
+    assert set(unclassified) == {f"{SLUG}:202:setnr=2", f"{SLUG}:9:total=10.5"}, sorted(unclassified)
+    assert all(m.note for m in unclassified.values())
+    assert all(all(s.role is None for s in m.selections) for m in unclassified.values())
+
+    sem, roles, note = mapping.classify("soccer", 18, {"total": "2,5"}, [(12, 1.9), (13, 1.9)])
+    assert sem is not None and sem.line == 2.5 and roles == {12: "over", 13: "under"} and note is None
+    sem, roles, note = mapping.classify("soccer", 18, {}, [(12, 1.9), (13, 1.9)])
+    assert sem is None and roles == {} and note == mapping.MISSING_LINE
+    sem, roles, note = mapping.classify("soccer", 18, {"total": "2.5"}, [(12, 1.9), (13, 1.9), (4, 2.0)])
+    assert sem is None and roles == {} and note == mapping.BAD_OUTCOMES
+    sem, roles, note = mapping.classify("soccer", 999, {}, [(1, 1.5)])
+    assert sem is None and note == mapping.UNKNOWN_TPL
+    sem, roles, note = mapping.classify("tennis", 202, {"setnr": "2"}, [(4, 1.5), (5, 2.5)])
+    assert sem is None and note == mapping.BAD_SPEC
+
+
+def test_other_sports_map_to_scanner_sports():
+    """Hokej (víťaz vrátane predĺženia), tenis a volejbal majú iné tabuľky než futbal."""
+    ice = prematch_fixture_other("47007001-eta-theta")
+    assert ice.sport == "icehockey" and ice.start == 1795545900.0
+    by_tpl = {m.type_id: m for m in ice.markets}
+    assert by_tpl["406"].semantics.scope == "overtime" and by_tpl["406"].semantics.way == 2
+    assert by_tpl["1"].semantics.way == 3 and by_tpl["1"].semantics.scope == REGULATION
+    assert engine_market("icehockey", by_tpl["412"].semantics) == ("totals_5.5", None)
+
+    tennis = prematch_fixture_other("47008001-iota-kappa")
+    tby = {m.id: m for m in tennis.markets}
+    assert tennis.sport == "tennis"
+    assert tby[f"{TENNIS}:186:"].semantics == Semantics("winner", 2, "match", "na")
+    assert tby[f"{TENNIS}:202:setnr=1"].semantics.period == "set1"
+    assert f"{TENNIS}:202:setnr=2" in {m.id for m in tennis.markets if m.semantics is None}
+    assert engine_market("tennis", tby[f"{TENNIS}:186:"].semantics) == ("h2h", None)
+
+    volley = prematch_fixture_other("47009001-lambda-mu")
+    vby = {m.id: m for m in volley.markets}
+    assert engine_market("volleyball", vby[f"{VOLLEY}:314:total=3.5"].semantics) == ("sets_totals_3.5", None)
+    assert engine_market("volleyball", vby[f"{VOLLEY}:238:total=180.5"].semantics) == ("pts_totals_180.5", None)
+
+
+def prematch_fixture_other(slug: str) -> Fixture:
+    item = _item(slug)
+    src = CaptureSource(clock=lambda: float(item["captured_at"]))
+    assert src.accept(item) is None
+    return {fx.id: fx for b in src.collect() for fx in b.fixtures}[slug]
+
+
+def test_recorded_is_valid_and_keeps_everything():
+    """Kontrakt platí a nič sa nestratilo: počty zápasov/trhov/výberov = počty v surových odovzdávkach."""
+    rows = recorded()
+    problems = testkit.recorded_problems(rows)
+    assert not problems, problems[:10]
+    fixtures = rows[0][1]
+    want = {}
+    for item in items():
+        if item["data"]["light"]:
+            continue
+        for f in item["data"]["fx"]:
+            want[f["slug"]] = len(f["m"])
+    got = {fx.id: len(fx.markets) for fx in fixtures if fx.markets}
+    assert got == want, got
+    assert len(fixtures) == 6
+    priced = next(fx for fx in fixtures if fx.id == SLUG)
+    assert all(m.status == OPEN for m in priced.markets)
+    assert sum(len(m.selections) for m in priced.markets) == 27
+
+
+# ------------------------------------------------------------------------------------------ cdp_source
+def test_cdp_source_light_then_full():
+    """Ľahký zoznam = katalóg bez cien, plné kurzy ho zaplatia; katalóg sám nevyrobí ceny."""
+    light = CaptureSource(clock=lambda: LIGHT_AT)
+    for item in items():
+        if item["data"]["light"]:
+            assert light.accept(item) is None
+    batch, = light.collect()
+    assert batch.health.usable is False and batch.health.state == "syncing"
+    assert {fx.id for fx in batch.fixtures} == {"47005898-alpha-beta", "47005899-gamma-delta",
+                                                "47006001-epsilon-zeta", "47007001-eta-theta",
+                                                "47008001-iota-kappa", "47009001-lambda-mu"}
+    assert all(not fx.markets and fx.complete is False for fx in batch.fixtures)
+    assert next(fx for fx in batch.fixtures if fx.id == SLUG).confirmed_at == LIGHT_AT
+
+    src = CaptureSource(clock=lambda: FULL_AT)
+    for item in items():
+        assert src.accept(item) is None
+    batch, = src.collect()
+    assert batch.health.usable and batch.health.state == "ok"
+    by_id = {fx.id: fx for fx in batch.fixtures}
+    assert len(by_id) == 6
+    assert len(by_id[SLUG].markets) == len([r for r in _item()["data"]["fx"][0]["m"]])
+    assert by_id[SLUG].max_age == mapping.MAX_AGE
+    status = src.status()
+    assert status["accepted"] == len(items()) and status["fixtures"] == 6 and status["full"] == 4
+    assert status["light"] == 6 and status["sports"]["soccer"] == 3 and status["source"] == SOURCE
+
+
+def test_newest_capture_wins():
+    """Staršie capture (requeue) neprepíše novšie kurzy – ani plné, ani ľahké."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    full = _item()
+    assert src.accept(full) is None
+    stale = copy.deepcopy(full)
+    stale["captured_at"] = FULL_AT - 60
+    stale["data"]["fx"][0]["m"][0][2][0][1] = 9.99
+    assert src.accept(stale) is None
+    fi = next(b for b in src.collect() for fx in b.fixtures if fx.id == SLUG for b in [b])
+    fx = next(f for f in fi.fixtures if f.id == SLUG)
+    assert next(m for m in fx.markets if m.type_id == "1").selections[0].price == 2.1
+
+    src2 = CaptureSource(clock=lambda: LIGHT_AT)
+    assert src2.accept(_item(light=True)) is None
+    stale_light = {**_item(light=True), "captured_at": LIGHT_AT - 1}
+    stale_light["data"] = {"sport": "soccer", "path": "england/premier-league", "light": True,
+                           "fx": [{"slug": "47009999-omega", "start": 1795542300000, "h": "X", "a": "Y",
+                                   "m": []}]}
+    assert src2.accept(stale_light) is None
+    ids = {fx.id for b in src2.collect() for fx in b.fixtures}
+    assert ids == {f["slug"] for f in _item(light=True)["data"]["fx"]}
+
+
+def test_full_snapshot_replaces_tournament_state():
+    """Plná snímka turnaja nahradí jeho ocenený stav: zápas v novej snímke nie je -> zmizne (`removed`);
+    prázdna snímka je úplný výmaz a cudzí turnaj ostáva."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    assert src.accept(_item()) is None and src.accept(_item(TENNIS)) is None
+    snapshot, = src.collect()
+    assert {fx.id for fx in snapshot.fixtures} == {SLUG, TENNIS}
+    empty = _item()
+    empty["data"] = {**empty["data"], "fx": [], "rows": 0}
+    empty["captured_at"] = FULL_AT + 20.0
+    assert src.accept(empty) is None
+    delta, = src.collect()
+    assert delta.kind == "delta" and delta.removed == (SLUG,) and not delta.fixtures
+    assert TENNIS in src._full and SLUG not in src._full
+
+
+def test_full_snapshot_at_cap_does_not_remove():
+    """Odpoveď na strope `fixtureList(limit: 50)` môže byť odrezaná – nie je dôkaz úplnosti, nič nemaže."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    assert src.accept(_item()) is None
+    src.collect()
+    capped = _item()
+    capped["data"] = {**capped["data"], "rows": _FULL_LIMIT, "fx": [
+        {"slug": f"4700{i:04d}-home-away", "start": 1795542300000 + i, "h": "H", "a": "A", "m": []}
+        for i in range(_FULL_LIMIT)]}
+    capped["captured_at"] = FULL_AT + 20.0
+    assert src.accept(capped) is None
+    assert SLUG in src._full and not src.collect()[0].removed
+
+
+def test_partial_full_snapshot_does_not_remove():
+    """Plná snímka, v ktorej server riadok zahodil (neplatný slug), nie je dôkaz úplnosti – nič nemaže."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    assert src.accept(_item()) is None
+    src.collect()
+    partial = _item()
+    partial["data"] = {**partial["data"], "rows": 2, "fx": [
+        {"slug": "47009999-omega", "start": 1795542300000, "h": "X", "a": "Y", "m": []},
+        {"slug": "BAD SLUG", "start": 1795542300000, "h": "X", "a": "Y", "m": []}]}
+    partial["captured_at"] = FULL_AT + 20.0
+    assert src.accept(partial) is None
+    assert SLUG in src._full and not src.collect()[0].removed
+
+
+def test_truncated_page_does_not_remove():
+    """Zberač pošle menej riadkov, než vrátil `fixtureList` (limit 50 odrezal stránku): nie je dôkaz
+    úplnosti, zápasy za hranicou stránky sa nemažú. Rovnako bez `rows` (starý zberač)."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    assert src.accept(_item()) is None
+    src.collect()
+    for total in (_FULL_LIMIT, None):
+        cut = _item()
+        data = {**cut["data"], "fx": [{"slug": "47009999-omega", "start": 1795542300000,
+                                       "h": "X", "a": "Y", "m": []}]}
+        if total is None:
+            del data["rows"]                     # starý zberač `rows` neposiela
+        else:
+            data["rows"] = total
+        cut["data"] = data
+        cut["captured_at"] = FULL_AT + 20.0
+        assert src.accept(cut) is None
+        assert SLUG in src._full and not src.collect()[0].removed
+        src._full_at[("soccer", "england/premier-league")] = 0.0     # ďalšia iterácia musí prejsť cez ingest
+
+
+def test_light_list_never_removes_fixtures():
+    """Ľahký katalóg nie je dôkaz stiahnutia: ani prázdny zoznam nechá ocenené zápasy v stave."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    assert src.accept(_item()) is None
+    assert {fx.id for fx in src.collect()[0].fixtures} == {SLUG}
+    light = _item(light=True)
+    light["data"] = {**light["data"], "fx": []}
+    light["captured_at"] = FULL_AT + 10.0
+    assert src.accept(light) is None
+    batch, = src.collect()
+    assert not batch.removed and SLUG in src._full and SLUG in src._fixtures(FULL_AT + 10.0)
+
+
+def test_cdp_source_rejects_bad_items():
+    """Cudzí host, zlý tvar cesty, neznámy šport, zlý čas a markery; nič nespadne."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    good = _item()
+    assert src.accept({**good, "host": "stake.example.com"}) == "unknown_url"
+    assert src.accept({**good, "host": "bet365.com"}) == "unknown_url"
+    assert src.accept({**good, "url": "https://stake.com/api/other"}) == "unknown_url"
+    assert src.accept({**good, "data": {**good["data"], "sport": "basketball"}}) == "unknown_sport"
+    assert src.accept({**good, "data": {**good["data"], "path": "England/Premier"}}) == "unknown_url"
+    assert src.accept({**good, "data": {**good["data"], "fx": {}}}) == "parse_error"
+    assert src.accept({**good, "data": {**good["data"], "light": "no"}}) == "parse_error"
+    assert src.accept({**good, "captured_at": 0}) == "bad_capture_time"
+    assert src.accept({**good, "captured_at": "1795500030"}) == "bad_capture_time"
+    assert src.accept({**good, "data": None}) == "not_json"
+    assert src.accept({**good, "url": "https://stake.com/__surebet_state"}) is None
+    assert src.accept({**good, "url": "https://stake.com/__surebet_blocked"}) is None
+    assert src.status()["fixtures"] == 0
+    assert src.status()["rejected"] == {"unknown_url": 4, "unknown_sport": 1, "parse_error": 2,
+                                        "bad_capture_time": 2, "not_json": 1}
+    assert src.status()["accepted"] == 2
+
+
+def test_plan_ranks_tournaments_by_peer_overlap():
+    """Plán = turnaje s dvojicou tímov iného zdroja a začiatkom do ±3 h, najskôr začínajúce."""
+    src = CaptureSource(clock=lambda: LIGHT_AT)
+    for item in items():
+        if item["data"]["light"]:
+            src.accept(item)
+    assert src.plan(LIGHT_AT, []) == {}
+    peer = Fixture(id="peer:1", name="Alpha FC - Beta FC", sport_raw="Futbal", sport="soccer",
+                   confirmed_at=LIGHT_AT, max_age=60, home="Alpha  FC", away="BETA fc",
+                   start=1795542300.0 + 3600)
+    plan = src.plan(LIGHT_AT, [peer])
+    assert plan == {"wanted": ["soccer|england/premier-league"]}
+    far = replace(peer, start=1795542300.0 + 4 * 3600)
+    assert src.plan(LIGHT_AT, [far]) == {}
+    other = replace(peer, home="Someone", away="Else")
+    assert src.plan(LIGHT_AT, [other]) == {}
+    swapped = replace(peer, home="Beta FC", away="Alpha FC")
+    assert src.plan(LIGHT_AT, [swapped]) == {}
+
+
+def test_resync_returns_snapshot():
+    src = CaptureSource(clock=lambda: FULL_AT)
+    assert src.accept(_item()) is None
+    assert src.collect()[0].kind == "snapshot"
+    assert src.collect()[0].kind == "delta"
+    src.resync(SOURCE)
+    assert src.collect()[0].kind == "snapshot"
+
+
+def test_remote_adapter_roundtrip_via_wire():
+    """Dávky prejdú `wire.respond` a /odds/v1 ich vráti tak, ako ich prečíta RemoteAdapter."""
+    now = max(item["captured_at"] for item in items())   # reálne hodiny by historické zápasy odrezali
+    src = CaptureSource(clock=lambda: now)
+    for item in items():
+        assert src.accept(item) is None
+    store = OddsStore(clock=lambda: now)
+    for batch in src.collect():
+        store.apply(batch)
+    status, payload = wire.respond(store, "/odds/v1/sources", {})
+    assert status == 200 and payload == [{"bookmaker": INFO.bookmaker, "source": SOURCE}]
+    code, body = wire.respond(store, "/odds/v1/changes",
+                              {"bookmaker": INFO.bookmaker, "source": SOURCE, "epoch": "", "after": ""})
+    assert code == 200 and {f["id"] for f in body["fixtures"]} == {fx.id for fx in recorded()[0][1]}
+
+
+# ------------------------------------------------------------------------------------------ E2E arbitráž
+def test_valid_arbitrage_and_false_lookalikes():
+    """E2E cez store a most: 1X2 s rivalom prejde; bez významu, pozastavené a expirované nie."""
+    now = time.time()
+    base = replace(prematch_fixture(), confirmed_at=now, start=now + 3600)
+    store = OddsStore(clock=lambda: now)
+    store.apply(BatchBuilder(INFO.bookmaker, SOURCE, lambda: now)
+                .build([Item.of(base)], Health(True, "ok", (), 30)))
+    events, _ = bridge.export(store, INFO.bookmaker, False, now)
+    event, = events
+    prices = testkit.prices(store, INFO.bookmaker, False, now)[SLUG]
+    assert prices["h2h"] == {"home": 2.1, "draw": 3.6, "away": 3.4}
+    assert prices["totals_2.5"] == {"over": 1.95, "under": 1.85}
+    assert any(k.startswith("totals_pts_") is False for k in prices)
+
+    rival = testkit.rival(event, "Rival", {"h2h": {"home": 2.6, "draw": 3.9, "away": 3.6}}, updated=now)
+    assert testkit.surebets(events, [rival])
+
+    # trh bez významu (setnr=2, šablóna 9) sa do arbitráže nedostane
+    assert "totals_10.5" not in prices
+
+    look = next(m for m in base.markets if m.id == f"{SLUG}:202:setnr=2")
+    assert look.semantics is None and look.note
+    for bad in (replace(base, status=SUSPENDED), replace(base, confirmed_at=now - 400,
+                                                         max_age=mapping.MAX_AGE)):
+        s2 = OddsStore(clock=lambda: now)
+        s2.apply(BatchBuilder(INFO.bookmaker, SOURCE, lambda: now)
+                 .build([Item.of(bad)], Health(True, "ok", (), 30)))
+        ev2, _ = bridge.export(s2, INFO.bookmaker, False, now)
+        assert not testkit.surebets(ev2, [testkit.rival(ev2[0], "Rival",
+                                                        {"h2h": {"home": 2.6, "draw": 3.9, "away": 3.6}},
+                                                        updated=now)] if ev2 else [])
+
+
+def run() -> None:
+    tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
+    for test in tests:
+        test()
+        print(f"  {test.__name__}: OK")
+    print(f"{INFO.bookmaker} adaptér: OK – {len(tests)} testov")
+
+
+if __name__ == "__main__":
+    run()

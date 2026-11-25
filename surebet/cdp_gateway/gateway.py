@@ -1,0 +1,699 @@
+"""CDP brána: smerovanie uploadov, trvalé stavy stránok, plán zberu a export /odds/v1.
+
+Zásady:
+- Kurz sa do exportu dostane len cez balík `cdp_source` danej stávkovky (fail closed): Fortuna a Tipos
+  majú vlastných natívnych producentov (`owned_by_native_producer`), DOM riadky Bet365 sú len telemetria
+  (ceny bez potvrdenia), neznámy hostiteľ sa len počíta.
+- Odmietnutie prístupu (403), limit (429), prihlásenie (401/407) a výzva (captcha/bot stránka) zastavia
+  stránku trvalo: je v `plan.disabled` (automat ju nechá tak), jej zdroj sa exportuje s nepoužiteľným
+  zdravím a stav prežije reštart, kým ho operátor výslovne neobnoví (`sites resume`). Nič sa neobchádza.
+- Bežiaca brána ani čerstvý heartbeat nie sú dôkazom zberu: použiteľnosť určuje zdroj v store
+  (snapshot, kontinuita, ttl) a čerstvosť jednotlivých kurzov (`confirmed_at` + `max_age`).
+"""
+from __future__ import annotations
+
+import gzip
+import hmac
+import importlib
+import json
+import logging
+import math
+import os
+import re
+import threading
+import time
+import zlib
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable, Iterable
+from urllib.parse import parse_qs, urlparse
+
+from ..ingestion import locks, wire
+from ..ingestion.contract import Health
+from ..ingestion.store import OddsStore
+
+log = logging.getLogger("surebet.cdp_gateway")
+
+SCHEMA = "surebet-collector-status/1"
+ENABLED, DISABLED, SILENT = "enabled", "disabled", "silent"
+DENIALS = ("denied", "rate_limited", "auth_required", "challenge")     # zmaže ich iba `sites resume`
+STATES = (ENABLED, DISABLED) + DENIALS
+KNOWN_SITES = ("nike", "doxxbet", "tipsport", "synottip", "stake")     # stránky automatu s balíkom cdp_source
+# Hlásenie zberača `__surebet_blocked` {status} -> stav; čokoľvek iné = odmietnutý prístup (fail closed).
+BLOCKED = {"403": "denied", "429": "rate_limited", "401": "auth_required", "407": "auth_required",
+           "login": "auth_required", "auth": "auth_required", "challenge": "challenge", "captcha": "challenge"}
+SILENT_SEC = 120.0              # povolená stránka bez jediného uploadu/stavu = zberač nebeží
+PUMP_SEC = 1.0
+PLAN_CACHE_SEC = 5.0
+MAX_BODY = 32 * 1024 * 1024     # prijaté (zabalené) telo; 30× najväčšia položka ≈ 17 MiB gzip
+MAX_JSON = 96 * 1024 * 1024     # rozbalené telo (gzip bomba); 30× najväčšia položka ≈ 70 MiB JSON
+MAX_NODES = 2_000_000           # JSON uzly (čiarky+zátvorky): najhustejšie dáta ~96 B/uzol → ~190 MB na parsovanie
+MAX_ITEMS = 200
+READ_TIMEOUT_SEC = 30.0         # pomalý/nedokončený upload nedrží vlákno donekonečna
+MAX_UPLOADS = 4                 # súbežne spracúvané POST (zvyšok 503, automat zopakuje)
+MAX_PARSE = 2                   # 2 × ~310 MB (MAX_NODES, merané 99–155 B/uzol) + 4 × 32 MiB tiel ≈ 750 MB < 1G
+FUTURE_SEC = 5.0
+MAX_STATE_BYTES = 16384
+NATIVE = {"ifortuna.sk": "fortuna", "etipos.sk": "tipos"}           # vlastní natívni producenti
+TELEMETRY = {"bet365.com": "bet365_dom", "365365104.com": "bet365_dom"}
+TELEMETRY_SITE = "bet365"      # DOM automatu Bet365 sa neexportuje, ale jeho odmietnutie prístupu sa ukladá trvalo
+AUX = {"chance.sk": ("chance", "tipsport")}                         # pomocný kanál -> stránka, ktorej slúži
+MARKERS = ("/__surebet_blocked", "/__surebet_state")
+_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+
+
+def _host_in(host: str, suffixes: Iterable[str]) -> str | None:
+    for s in suffixes:
+        if host == s or host.endswith("." + s):
+            return s
+    return None
+
+
+def _bounded(data: Any) -> Any:
+    """Stav/heartbeat zberača do statusu – nanajvýš MAX_STATE_BYTES, inak len značka."""
+    try:
+        return data if len(json.dumps(data, ensure_ascii=False, default=str)) <= MAX_STATE_BYTES \
+            else {"_truncated": True}
+    except (TypeError, ValueError):
+        return {"_invalid": True}
+
+
+class StatesCorrupt(ValueError):
+    """`sites.json` sa nedá platne načítať – nič sa do neho nezapisuje, kým ho operátor neopraví."""
+
+
+class SiteStates:
+    """Trvalé stavy stránok `<state-dir>/sites.json` (atómový zápis, flock, načítanie pri zmene mtime).
+
+    Zapisuje brána (blokovanie hlásené zberačom) aj operátor (CLI `sites`); chýbajúca stránka = enabled.
+    Každá zmena je kontrola-a-zápis pod zámkom súboru (`allowed_from`), aby sa súbežné rozhodnutia neprepísali."""
+
+    def __init__(self, path: Path, clock: Callable[[], float] = time.time):
+        self.path, self._clock = Path(path), clock
+        self._mtime: int | None = None
+        self._sites: dict[str, dict] = {}
+        self._volatile: dict[str, dict] = {}    # odmietnutia, ktoré sa nepodarilo uložiť (platia do reštartu)
+        self._bad_mtime: int | None = None
+        try:
+            self.reload(strict=True)
+        except StatesCorrupt as e:
+            raise SystemExit(f"{self.path}: poškodený súbor stavov ({e}) – oprav ho alebo zmaž") from None
+
+    def reload(self, strict: bool = False) -> None:
+        try:
+            mtime = self.path.stat().st_mtime_ns
+        except FileNotFoundError:
+            self._sites, self._mtime = {}, None
+            return
+        if mtime == self._mtime:
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("sites"), dict):
+                raise ValueError("očakávam {\"version\": 1, \"sites\": {...}}")
+        except (OSError, ValueError) as e:
+            if strict:
+                raise StatesCorrupt(str(e)) from None
+            if mtime != self._bad_mtime:     # raz na verziu súboru, nie každú sekundu
+                self._bad_mtime = mtime
+                log.error("%s: poškodený súbor stavov (%s), ponechávam predošlé stavy", self.path, e)
+            return
+        sites = {}
+        for name, s in data["sites"].items():
+            s = s if isinstance(s, dict) else {}
+            if s.get("state") not in STATES:        # neznámy stav nikdy neznamená „povolené"
+                s = {**s, "state": DISABLED, "reason": f"neznámy stav {s.get('state')!r} v súbore"}
+            sites[str(name)] = s
+        self._sites, self._mtime = sites, mtime
+
+    def get(self, site: str) -> dict:
+        s = self._volatile.get(site) or self._sites.get(site) or {}
+        return {"state": s.get("state", ENABLED), "reason": s.get("reason"), "since": s.get("since"), "by": s.get("by")}
+
+    def all(self) -> dict[str, dict]:
+        return {k: self.get(k) for k in {**self._sites, **self._volatile}}
+
+    def hold(self, site: str, state: str, reason: str | None, by: str) -> None:
+        """Odmietnutie len v pamäti (súbor sa nedá zapísať): stránka ostane zastavená aspoň do reštartu.
+
+        Prvé neuložené odmietnutie sa neprepisuje (neskoršie 429 neprepíše prvé 403). Rozhoduje pamäť, nie
+        posledný načítaný obsah poškodeného súboru: obnova zálohy bez stránky ho inak potichu zrušila."""
+        if site not in self._volatile:
+            self._volatile[site] = {"state": state, "reason": f"{reason} (neuložené – sites.json)", "raw": reason,
+                                    "since": round(self._clock(), 3), "by": by}
+
+    def unsaved(self, site: str) -> tuple[str, str | None, str] | None:
+        """Podržané neuložené odmietnutie (stav, pôvodný dôvod, autor) – po oprave súboru sa uloží práve ono."""
+        v = self._volatile.get(site)
+        return (v["state"], v["raw"], v["by"]) if v else None
+
+    def persisted_block(self, site: str) -> bool:
+        """Drží súbor odmietnutie (nie enabled/disabled)? Potom je pamäťový `hold` zbytočný a zahodí sa."""
+        if (self._sites.get(site) or {}).get("state", ENABLED) in (ENABLED, DISABLED):
+            return False
+        self._volatile.pop(site, None)
+        return True
+
+    def set(self, site: str, state: str, reason: str | None, by: str,
+            allowed_from: Iterable[str] | None = None) -> bool:
+        """Zapíše stav, ak je terajší stav v `allowed_from` (None = z ľubovoľného); inak vráti False.
+
+        Pod zámkom sa súbor načíta striktne: poškodený súbor vyhodí `StatesCorrupt` a nič sa neprepíše."""
+        if state not in STATES:
+            raise ValueError(f"neznámy stav {state!r}")
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        owner = os.stat(self.path.parent)
+        with open(self.path.with_suffix(".lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._mtime = None
+            self.reload(strict=True)
+            # Rozhoduje stav v súbore (ten sa prepisuje), nie neuložený `hold` v pamäti: po oprave súboru sa tak
+            # zopakované odmietnutie uloží bez reštartu brány.
+            if allowed_from is not None and (self._sites.get(site) or {}).get("state", ENABLED) not in tuple(allowed_from):
+                return False
+            sites = {k: dict(v) for k, v in self._sites.items()}
+            if state == ENABLED:
+                sites.pop(site, None)
+            else:
+                sites[site] = {"state": state, "reason": reason, "since": round(self._clock(), 3), "by": by}
+            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(json.dumps({"version": 1, "sites": sites}, ensure_ascii=False, indent=1))
+                    f.flush()
+                    os.fsync(f.fileno())
+                if os.geteuid() == 0:   # operátor ako root: súbor musí ostať čitateľný pre používateľa brány
+                    os.chown(tmp, owner.st_uid, owner.st_gid)
+                    os.chown(lock.name, owner.st_uid, owner.st_gid)
+                os.replace(tmp, self.path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            self._volatile.pop(site, None)
+            self._mtime = None
+            self.reload()
+        return True
+
+
+@dataclass
+class _Site:
+    name: str
+    module: ModuleType
+    source: Any                         # cdp_source.CaptureSource
+    contact_at: float | None = None
+    accepted: int = 0
+    rejected: Counter = field(default_factory=Counter)
+    last_accept_at: float | None = None
+    collector_state: Any = None
+    collector_state_at: float | None = None
+    error: str | None = None
+
+
+@dataclass
+class _Aux:
+    """Pomocný kanál (Chance): nie je samostatná stávkovka, jeho položky idú pod rodičovskú stránku."""
+    host: str
+    parent: str
+    contact_at: float | None = None
+    items: int = 0
+    rejected: Counter = field(default_factory=Counter)
+    collector_state: Any = None
+    collector_state_at: float | None = None
+
+
+@dataclass
+class _Automat:
+    last_contact_at: float | None = None
+    last_upload_at: float | None = None
+    uploads: int = 0
+    items: int = 0
+    heartbeat: Any = None
+    version: str | None = None
+
+
+class Gateway:
+    def __init__(self, sites: Iterable[str], state_dir: str | Path, clock: Callable[[], float] = time.time,
+                 lock_dir: str | None = None, modules: dict[str, ModuleType] | None = None):
+        self._clock = clock
+        self.started_at = clock()
+        self.store = OddsStore(clock)
+        self.states = SiteStates(Path(state_dir) / "sites.json", clock)
+        self._lock = threading.RLock()
+        self.sites: dict[str, _Site] = {}
+        self.aux: dict[str, _Aux] = {}              # chance: kontakt a stav pomocného kanála
+        self.automats: dict[str, _Automat] = {}
+        self.telemetry: dict[str, dict] = {}
+        self.unrouted: Counter = Counter()
+        self._plan: dict | None = None
+        self._plan_disabled: list[str] = []
+        self._plan_at = -math.inf
+        for name in sites:
+            mod = (modules or {}).get(name) or importlib.import_module(f"surebet.bookmakers.{name}.cdp_source")
+            if getattr(mod, "SITE", None) != name:
+                raise SystemExit(f"{name}: balík nemá cdp_source.SITE == {name!r}")
+            src = mod.CaptureSource(clock=clock)
+            locks.hold(src.info.bookmaker, "prematch", lock_dir)
+            self.sites[name] = _Site(name, mod, src)
+        for host, (aux, parent) in AUX.items():
+            if parent in self.sites:
+                self.aux[aux] = _Aux(host, parent)
+
+    # ------------------------------------------------------------------ stav stránok
+
+    def site_state(self, name: str, now: float) -> tuple[str, str | None]:
+        st = self.states.get(name)
+        if st["state"] != ENABLED:
+            return st["state"], st["reason"]
+        site = self.sites.get(name)
+        if site is not None:
+            quiet = now - (site.contact_at or self.started_at)
+            if quiet > SILENT_SEC:
+                return SILENT, f"zberač {quiet:.0f} s bez uploadu ({'nikdy' if site.contact_at is None else 'naposledy'})"
+        return ENABLED, None
+
+    def disabled(self) -> list[str]:
+        """Stránky, ktoré automat nesmie zbierať: nie povolené, nenakonfigurované alebo s natívnym producentom."""
+        out = set(NATIVE.values()) | (set(KNOWN_SITES) - set(self.sites))     # vynechaná z --sites = nezbierať
+        for name in self.sites:
+            if self.states.get(name)["state"] != ENABLED:
+                out.add(name)
+        for aux in (a for a, _ in AUX.values()):
+            if aux not in self.aux or self.states.get(aux)["state"] != ENABLED \
+                    or self.states.get(self.aux[aux].parent)["state"] != ENABLED:
+                out.add(aux)
+        if self.states.get(TELEMETRY_SITE)["state"] != ENABLED:     # automat Bet365 po odmietnutí nič nenavštívi
+            out.add(TELEMETRY_SITE)
+        return sorted(out)
+
+    def _block(self, site: str, data: Any, automat: str) -> bool:
+        """Zastaví stránku; vráti True len keď je odmietnutie v súbore (inak platí len v pamäti do reštartu)."""
+        status = str((data or {}).get("status", "")).strip().lower() if isinstance(data, dict) else ""
+        state = BLOCKED.get(status, "denied")
+        reason, by = f"zberač hlási {status or 'neznámy stav'}", f"automat:{automat}"
+        held = self.states.unsaved(site)
+        if held:    # prvé odmietnutie čakajúce na zápis má prednosť pred neskorším hlásením (429 po 403)
+            state, reason, by = held
+        try:    # aj zo stavu disabled: inak by hlásenie doručené po `disable` zmizlo a `enable` by bez `resume`
+                # obnovil zber stránky, ktorá odmietla prístup; existujúce odmietnutie sa neprepisuje
+            changed = self.states.set(site, state, reason, by, allowed_from=(ENABLED, DISABLED))
+        except (StatesCorrupt, OSError) as e:    # neuložené odmietnutie aj tak platí – v pamäti do reštartu
+            log.error("%s: odmietnutie %s sa nedá uložiť (%s) – drží sa len v pamäti; oprav sites.json "
+                      "(automat hlásenie zopakuje)", site, state, e)
+            self.states.hold(site, state, reason, by)
+            self._plan_at = -math.inf
+            return False
+        if changed:
+            log.warning("%s: %s (HTTP/stav %s) – stránka zastavená do obnovenia operátorom", site, state, status)
+            self._plan_at = -math.inf
+        return self.states.persisted_block(site)
+
+    # ------------------------------------------------------------------ príjem
+
+    def ingest(self, items: list, automat: str = "unknown") -> dict:
+        now = self._clock()
+        out: Counter = Counter()
+        with self._lock:
+            self.states.reload()
+            a = self.automats.setdefault(automat, _Automat())
+            a.last_contact_at = a.last_upload_at = now
+            a.uploads += 1
+            a.items += len(items)
+            for raw in items:
+                try:
+                    code = self._route(raw, now, automat)
+                except Exception:       # jedna chybná položka nesmie prerušiť zvyšok uploadu
+                    log.exception("chybná položka uploadu")
+                    code = "bad_item"
+                out[code or "accepted"] += 1
+        return {"ok": True, "accepted": out.pop("accepted", 0), "rejected": dict(out)}
+
+    def _route(self, raw: Any, now: float, automat: str) -> str | None:
+        if not isinstance(raw, dict) or not isinstance(raw.get("url"), str):
+            return "bad_item"
+        via = raw.get("via")
+        if via is not None and not isinstance(via, str):
+            return "bad_item"
+        try:
+            url = urlparse(raw["url"])
+            url.port        # neplatný port vyhodí ValueError
+        except ValueError:
+            return "bad_url"
+        host = (url.hostname or "").lower()
+        if url.scheme not in ("http", "https") or not host:
+            return "bad_url"
+        marker = next((m for m in MARKERS if url.path.endswith(m)), None)
+        at = raw.get("captured_at", now)
+        if not marker:      # hlásenie zákazu/stavu platí bez ohľadu na čas zachytenia (fail closed)
+            if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+                return "bad_captured_at"
+            at = at / 1000.0 if at > 1e11 else float(at)            # zberač posiela s, staršie verzie ms
+            if at > now + FUTURE_SEC:
+                return "future_capture"
+        if name := next((n for n, s in self.sites.items() if _host_in(host, s.module.HOSTS)), None):
+            site = self.sites[name]
+            if marker:      # hlásenie Chance (via) patrí pomocnému kanálu, nie celej stránke Tipsportu
+                return self._marker(via if via in self.aux else name, marker, raw.get("data"), now, automat)
+            if via is not None and via not in self.aux:
+                site.rejected["unknown_via"] += 1
+                return "unknown_via"
+            gate = [name] + ([via] if via else [])
+            if any(self.states.get(g)["state"] != ENABLED for g in gate):
+                (self.aux[via] if via else site).rejected["site_disabled"] += 1
+                return "site_disabled"
+            site.contact_at = now
+            if via:
+                self.aux[via].contact_at = now
+                self.aux[via].items += 1
+            item = {"url": raw["url"], "host": host, "body": raw.get("body"), "data": raw.get("data"),
+                    "captured_at": at, "via": via}
+            try:
+                code = site.source.accept(item)
+            except Exception as e:      # balík nesmie zhodiť bránu; položka sa počíta ako odmietnutá
+                log.exception("%s: accept zlyhal", name)
+                site.error, code = f"{type(e).__name__}: {e}", "package_error"
+            if code:
+                site.rejected[str(code)] += 1
+                return str(code)
+            site.accepted += 1
+            site.last_accept_at = now
+            self._plan_at = min(self._plan_at, now - PLAN_CACHE_SEC + 1)    # nové dáta -> plán čoskoro znova
+            return None
+        if aux := next((a for h, (a, _) in AUX.items() if _host_in(host, (h,))), None):
+            if aux not in self.aux:
+                return "site_not_configured"
+            if marker:
+                return self._marker(aux, marker, raw.get("data"), now, automat)
+            self.aux[aux].rejected["aux_not_exported"] += 1
+            return "aux_not_exported"
+        if key := next((k for h, k in TELEMETRY.items() if _host_in(host, (h,))), None):
+            t = self.telemetry.setdefault(key, {"items": 0, "last_at": None, "blocked": None})
+            t["items"] += 1
+            t["last_at"] = now
+            if marker == "/__surebet_blocked":       # odmietnutie Bet365 platí trvalo, ako pri stránkach brány
+                t["blocked"] = _bounded(raw.get("data"))
+                return None if self._block(TELEMETRY_SITE, raw.get("data"), automat) else "denial_not_persisted"
+            return "telemetry"
+        if _host_in(host, NATIVE):
+            return "owned_by_native_producer"
+        if len(self.unrouted) < 64 or host in self.unrouted:
+            self.unrouted[host] += 1
+        return "unrouted"
+
+    def _marker(self, name: str, marker: str, data: Any, now: float, automat: str) -> str | None:
+        """`__surebet_blocked` zastaví stránku (trvalo), `__surebet_state` je len prevádzkový stav zberača."""
+        rec = self.sites.get(name) or self.aux[name]
+        rec.contact_at = now
+        if marker == "/__surebet_blocked":
+            return None if self._block(name, data, automat) else "denial_not_persisted"
+        rec.collector_state, rec.collector_state_at = _bounded(data), now
+        return None
+
+    def heartbeat(self, automat: str, data: Any) -> None:
+        with self._lock:
+            a = self.automats.setdefault(automat, _Automat())
+            a.last_contact_at = self._clock()
+            a.heartbeat = _bounded(data)
+            if isinstance(data, dict) and isinstance(data.get("version"), str):
+                a.version = data["version"][:40]
+
+    def touch(self, automat: str) -> None:
+        with self._lock:
+            self.automats.setdefault(automat, _Automat()).last_contact_at = self._clock()
+
+    # ------------------------------------------------------------------ dávky a plán
+
+    def pump(self) -> None:
+        """Zozbiera dávky balíkov do store; nepovolenej/mlčiacej stránke prekryje zdravie nepoužiteľným."""
+        with self._lock:
+            self.states.reload()
+            now = self._clock()
+            for name, site in self.sites.items():
+                state, reason = self.site_state(name, now)
+                try:
+                    for _ in range(2):                  # strata dávky -> resync -> hneď nová snímka
+                        lost = []
+                        for b in site.source.collect():
+                            if state != ENABLED:
+                                b = replace(b, health=Health(False, state, (f"{state}: {reason or name}",),
+                                                             b.health.ttl))
+                            if self.store.apply(b).resync:
+                                lost.append(b.source)
+                        if not lost:
+                            break
+                        for s in lost:
+                            site.source.resync(s)
+                except Exception as e:
+                    log.exception("%s: collect zlyhal", name)
+                    site.error = f"{type(e).__name__}: {e}"
+
+    def plan(self) -> dict:
+        """Plán automatu. `disabled` sa skladá pri každej požiadavke (zákaz platí hneď), kešujú sa iba
+        drahé časti (`wanted`, `hot`, …) a aj tie len pre stránky, ktoré sú práve povolené."""
+        now = self._clock()
+        with self._lock:
+            self.states.reload()
+            disabled = self.disabled()
+            if self._plan is None or now - self._plan_at >= PLAN_CACHE_SEC or disabled != self._plan_disabled:
+                views = self.store.sources()
+                frags: dict[str, Any] = {}
+                for name, site in self.sites.items():
+                    if name in disabled:
+                        continue
+                    peers = [f for v in views if v.bookmaker != site.source.info.bookmaker for f in v.fixtures]
+                    try:
+                        frag = site.source.plan(now, peers) or {}
+                    except Exception as e:
+                        log.exception("%s: plan zlyhal", name)
+                        site.error, frag = f"{type(e).__name__}: {e}", {}
+                    for kind, value in frag.items():
+                        if kind not in ("at", "disabled"):
+                            frags.setdefault(kind, {})[name] = value
+                self._plan, self._plan_at, self._plan_disabled = frags, now, disabled
+            plan: dict[str, Any] = {"at": now, "disabled": disabled}
+            for kind, per_site in self._plan.items():
+                plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}
+            return plan
+
+    # ------------------------------------------------------------------ status
+
+    def status(self) -> dict:
+        now = self._clock()
+        with self._lock:
+            self.states.reload()
+            views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
+            sites = {}
+            for name, site in self.sites.items():
+                state, reason = self.site_state(name, now)
+                st = self.states.get(name)
+                v = views.get((site.source.info.bookmaker, site.module.SOURCE))
+                try:
+                    pkg = site.source.status()
+                except Exception as e:
+                    pkg = {"error": f"{type(e).__name__}: {e}"}
+                sites[name] = {
+                    "bookmaker": site.source.info.bookmaker, "state": state, "reason": reason,
+                    "since": st["since"], "by": st["by"],
+                    "collector_state": site.collector_state, "collector_state_at": site.collector_state_at,
+                    "contact_at": site.contact_at, "accepted": site.accepted, "rejected": dict(site.rejected),
+                    "last_accept_at": site.last_accept_at, "error": site.error,
+                    "source": _source_summary(site.module.SOURCE, v, now), "package": _bounded(pkg)}
+            aux = {}
+            for name, a in self.aux.items():
+                st = self.states.get(name)
+                aux[name] = {"parent": a.parent, "state": st["state"], "reason": st["reason"],
+                             "since": st["since"], "contact_at": a.contact_at, "items": a.items,
+                             "rejected": dict(a.rejected), "collector_state": a.collector_state,
+                             "collector_state_at": a.collector_state_at}
+            return {"schema": SCHEMA, "role": "cdp-gateway", "at": now, "started_at": self.started_at,
+                    "automats": {k: vars(a).copy() for k, a in self.automats.items()},
+                    "sites": sites, "aux": aux, "disabled": self.disabled(),
+                    "telemetry": {k: {**t, "state": self.states.get(TELEMETRY_SITE)["state"],
+                                      "reason": self.states.get(TELEMETRY_SITE)["reason"]}
+                                  for k, t in self.telemetry.items()},
+                    "unrouted": dict(self.unrouted)}
+
+
+def _source_summary(name: str, v, now: float) -> dict:
+    """Čo naozaj je v exporte: použiteľnosť, vek poslednej dávky a čerstvosť samotných kurzov."""
+    if v is None:
+        return {"name": name, "usable": False, "state": "no_data", "reasons": [], "age": None, "fixtures": 0,
+                "fresh_fixtures": 0, "markets": 0, "selections": 0, "priced": 0, "newest_confirmed_at": None,
+                "sports": {}}
+    markets = selections = priced = fresh = 0
+    newest = None
+    sports: Counter = Counter()
+    for f in v.fixtures:
+        sports[f.sport or f.sport_raw or "?"] += 1
+        newest = f.confirmed_at if newest is None else max(newest, f.confirmed_at)
+        if f.confirmed_at + f.max_age >= now:
+            fresh += 1
+        for m in f.markets:
+            markets += 1
+            selections += len(m.selections)
+            priced += sum(1 for s in m.selections if s.offered)
+    return {"name": name, "usable": v.usable, "state": v.state, "reasons": list(v.reasons),
+            "age": None if v.age is None else round(v.age, 1), "fixtures": len(v.fixtures), "fresh_fixtures": fresh,
+            "markets": markets, "selections": selections, "priced": priced, "newest_confirmed_at": newest,
+            "sports": dict(sports), "counters": v.counters, "rejects": [list(r) for r in v.rejects[-10:]]}
+
+
+# ---------------------------------------------------------------------- HTTP
+
+_LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_token: str = "",
+                odds_token: str = "") -> ThreadingHTTPServer:
+    """HTTP rozhranie brány. Upload/plán vyžadujú `X-Ingest-Token` vždy: automatizovaný prehliadač
+    navštevuje cudzie stránky a tie by inak mohli na localhost podstrčiť vymyslené kurzy."""
+    if not ingest_token:
+        raise SystemExit("CDP_INGEST_TOKEN je povinný (zberač posiela X-Ingest-Token).")
+    if host not in _LOOPBACK and not odds_token:
+        raise SystemExit("Brána mimo localhost vyžaduje INGEST_REMOTE_TOKEN.")
+
+    def ok(given: str | None, want: str) -> bool:
+        return not want or hmac.compare_digest((given or "").encode(), want.encode())
+
+    uploads = threading.BoundedSemaphore(MAX_UPLOADS)
+    parses = threading.BoundedSemaphore(MAX_PARSE)
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "surebet-cdp-gateway"
+        timeout = READ_TIMEOUT_SEC          # socket: hlavičky aj každé čítanie tela
+
+        def log_message(self, *a):
+            pass
+
+        def _body(self, size: int) -> bytes | None:
+            """Telo presne `size` bajtov do celkového limitu READ_TIMEOUT_SEC; inak None (neúplné/pomalé)."""
+            deadline, chunks, left = time.monotonic() + READ_TIMEOUT_SEC, [], size
+            try:
+                while left > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    # každé čítanie dostane len zvyšok času – inak sa dá limit prekročiť o celý timeout
+                    self.connection.settimeout(remaining)
+                    try:
+                        chunk = self.rfile.read1(min(left, 1 << 16))
+                    except OSError:     # vrátane socket timeoutu
+                        return None
+                    if not chunk:
+                        return None
+                    chunks.append(chunk)
+                    left -= len(chunk)
+                return b"".join(chunks) if time.monotonic() <= deadline else None
+            finally:
+                self.connection.settimeout(self.timeout)    # odpoveď sa nesmie odosielať so zvyškom limitu
+
+        def _send(self, code: int, data: Any) -> None:
+            body = json.dumps(data, ensure_ascii=False, default=str).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _automat(self) -> str:
+            name = self.headers.get("X-Surebet-Automat", "")
+            return name if _NAME.match(name) else "unknown"
+
+        def _collector(self) -> bool:
+            if ok(self.headers.get("X-Ingest-Token"), ingest_token):
+                return True
+            self._send(403, {"error": "Zlý token"})
+            return False
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(url.query).items()}
+            if url.path == "/healthz":
+                return self._send(200, {"ok": True, "role": "cdp-gateway", "note": "readiness, nie dôkaz zberu"})
+            if url.path in ("/api/ingest-wanted", "/api/ingest-verify"):
+                if self._collector():
+                    gw.touch(self._automat())
+                    self._send(200, gw.plan() if url.path == "/api/ingest-wanted" else {})
+                return
+            if not ok(self.headers.get(wire.TOKEN_HEADER), odds_token):
+                return self._send(403, {"error": "forbidden"})
+            if url.path == "/api/status":
+                return self._send(200, gw.status())
+            code, data = wire.respond(gw.store, url.path, q)
+            self._send(code, data)
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            if path not in ("/api/ingest", "/api/extension-heartbeat"):
+                return self._send(404, {"error": "not_found"})
+            if not self._collector():
+                return
+            try:
+                size = int(self.headers.get("Content-Length") or "-1")
+            except ValueError:
+                size = -1
+            if size < 0 or size > MAX_BODY:
+                self.close_connection = True
+                return self._send(413 if size > MAX_BODY else 411, {"error": "size"})
+            if not uploads.acquire(timeout=2.0):    # preťaženie: automat dávku zopakuje, nič sa nestratí
+                self.close_connection = True
+                return self._send(503, {"error": "busy"})
+            try:
+                self._upload(path, size)
+            finally:
+                uploads.release()
+
+        def _upload(self, path: str, size: int) -> None:
+            raw = self._body(size)
+            if raw is None:
+                self.close_connection = True
+                return self._send(400, {"error": "incomplete_body"})
+            if not parses.acquire(timeout=2.0):     # pamäť viazaná počtom súbežných spracovaní, nie len týmto telom
+                self.close_connection = True
+                return self._send(503, {"error": "busy"})
+            try:    # povolenie platí až do odpovede: `body` žije aj počas čakania na zámok v `gw.ingest`
+                try:
+                    if self.headers.get("X-Gzip") == "1" or self.headers.get("Content-Encoding") == "gzip":
+                        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        raw = d.decompress(raw, MAX_JSON)
+                        if d.unconsumed_tail:
+                            return self._send(413, {"error": "decompressed_size"})
+                        if not d.eof or d.unused_data:      # useknutý alebo zlepený gzip = neúplný upload
+                            return self._send(400, {"error": "incomplete_gzip"})
+                    nodes = raw.count(b",") + raw.count(b"[") + raw.count(b"{")
+                    if nodes > MAX_NODES:   # bajtový strop nestačí: husté malé hodnoty žerú pamäť násobne
+                        return self._send(413, {"error": "too_many_nodes", "max": MAX_NODES})
+                    body = json.loads(raw)
+                except (zlib.error, gzip.BadGzipFile, ValueError, UnicodeDecodeError):
+                    return self._send(400, {"error": "bad_body"})
+                del raw     # surové (aj rozbalené) bajty počas spracovania položiek netreba
+                automat = self._automat()
+                if path == "/api/extension-heartbeat":
+                    gw.heartbeat(automat, body)
+                    return self._send(200, {"ok": True})
+                items = body["items"] if isinstance(body, dict) and isinstance(body.get("items"), list) else [body]
+                if len(items) > MAX_ITEMS:      # starý panel by zvyšok ticho zahodil; tu je strata viditeľná
+                    return self._send(413, {"error": "too_many_items", "max": MAX_ITEMS})
+                res = gw.ingest(items, automat)
+                if res["rejected"].get("denial_not_persisted"):     # 2xx by automatovi dovolilo zmazať záznam
+                    res["ok"] = False
+                    return self._send(503, {"error": "denial_not_persisted", **res})
+                self._send(200, res)
+            finally:
+                parses.release()
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def run_pump(gw: Gateway, stop: threading.Event, every: float = PUMP_SEC) -> threading.Thread:
+    def loop():
+        while not stop.wait(every):
+            gw.pump()
+
+    t = threading.Thread(target=loop, daemon=True, name="cdp-gateway-pump")
+    t.start()
+    return t

@@ -1,68 +1,77 @@
-# Tipsport SK – správa o overení integrácie
+# TipsportSK – správa o overení integrácie
 
-Dátum: 16. 11. 2026 · Adaptér: `surebet/bookmakers/tipsport/` · Kontrakt: `surebet-odds/1`
+Dátum: 24. 11. 2026 · Adaptér: `surebet/bookmakers/tipsport/` · Kontrakt: `surebet-odds/1`
 
 ## Rozsah a vstupy
 
-Zadané: stávkovka Tipsport SK (https://www.tipsport.sk), identita `TipsportSK`, rodina `Tipsport`, bez nových zachytení. Použité boli existujúce záznamy `surebet/tipsport_feed/fixtures/` (`entities_snapshot.json`, `odds_snapshot.json`, `updates_tezt.jsonl`, `live_capture_2026-11-05.jsonl`, `prematch/sports_tree_snapshot.json`, `prematch/top_matches_context.json`, `prematch/match_detail_8424987.json`, `prematch/offers/*.json`), balík `surebet/tipsport_feed/` (parser, receiver, hub, prematch), legacy provider `surebet/providers/tipsport_sk_live.py`, dokumenty `docs/tipsport-*.md` a read-only ref `origin/feat/tipsport-dashboard` (`git show`, nič sa nemergovalo).
+Zadaním bolo pridať predzápasový CDP zdroj (`prematch-cdp`, uploady z `tools/bet365-cdp/tipsport.mjs` a `chance.mjs`), overiť, že jeho identity sú tie isté ako v natívnej vetve receivera, a doplniť zámok producenta LIVE do `surebet/tipsport_feed/receiver.py`. Vstupy: záznamy vo `surebet/tipsport_feed/fixtures` (5. 11. 2026), kód receivera a parsera, `tools/bet365-cdp/*.mjs`, kontrakt `ingestion/`. Žiadne reálne požiadavky na Tipsport ani na Chance nešli; všetko je offline nad záznamami. Nemenné ostali: natívna LIVE/PREMATCH vetva receivera (`hub_source.py`), mapovanie (`mapping.py`) a celý zvyšok balíka okrem nových súborov nižšie.
 
 ## Spôsob objavovania
 
-S pomocou používateľa: žiadna požiadavka na Tipsport nešla. Záznamy prešli tou istou cestou ako za behu v testoch (protokol 2 správ rozšírenia → `FeedReceiver` → `hub_source.HubSource` → kontrakt), takže testy overujú aj hub a parser, nie iba mapovanie. Čo sa nedalo preskúmať: živé chovanie stránky (limity, 401/403/429, WS handshake), ďalšie stránky predzápasovej ponuky, per-zápasové detailové kanály a merací režim kapacity.
+Autonómne, iba nad záznamami a kódom – bez prehliadača a bez siete. Tvary uploadov sú z `tools/bet365-cdp/tipsport.mjs` (GET `v2/offer` s telom ako JSON text, GET `v3/matches/{id}`), proveniencia Chance z `chance.mjs` (`via: "chance"`). Reálny beh tejto stávkovky v tejto práci nebol.
 
 ## Spustené overenia
 
-Rev. 23. 11. 2026 (rozšírenie klasifikácie) bežala na interprete worktree venv (3.15). Plnú sadu
-`python -m surebet.tests` a druhý interpret spúšťa vedúci behu, nie táto revízia.
-
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `python -m surebet.bookmakers.tipsport.tests` | 3.15 (worktree venv) | `TipsportSK adaptér: OK – 12 testov`, rc 0 |
-| `python -m surebet.tests` | – | neopakované v tejto revízii (spúšťa vedúci); predchádzajúca revízia hlásila **rc 1** na cudzom `surebet/bookmakers/fortuna/tests_hub.py:128` |
-| `python -m surebet.ingestion evidence tipsport` | 3.15 | 9 riadkov tabuľky + detaily záznamov, rc 0 (tabuľka je v `COVERAGE.md`) |
-| `python .omp/skills/bookmaker-integration/scripts/check_integration.py tipsport` | 3.15 | `OK: surebet/bookmakers/tipsport passes the integration gate`, rc 0 |
-| `check_inspector.py tipsport` (cez `check_integration.py`) | 3.15 | `OK: tipsport passes the Odds Inspector compatibility check (contract + inspector E2E)`, rc 0 |
+| `python -m surebet.bookmakers.tipsport.tests` | 3.11 (`./venv/bin/python`) | `TipsportSK adaptér: OK – 12 testov`, rc 0 |
+| `python -m surebet.bookmakers.tipsport.tests_cdp` | 3.11 (`./venv/bin/python`) | `TipsportSK CDP zdroj: OK – 15 testov`, rc 0 |
+| `python -m surebet.bookmakers.tipsport.tests_cdp` | 3.14 (`./venv314/bin/python`) | `TipsportSK CDP zdroj: OK – 15 testov`, rc 0 |
+| `python -m surebet.tipsport_feed.tests` | 3.11 | `Tipsport live parser: testy prešli ✅`, rc 0 |
+| `python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅`, rc 0 (72 s) |
+| `python -m surebet.tests` | 3.14 | `Všetky testy prešli ✅`, rc 0 (68 s) |
+| `python -m surebet.ingestion evidence tipsport` | 3.11 | 9 riadkov tabuľky bez zmeny (`evidence rows: 9, stale: 0` v gate), rc 0 |
+| `python .omp/skills/bookmaker-integration/scripts/check_integration.py tipsport --inspector .` | 3.11 | `OK: surebet/bookmakers/tipsport passes the integration gate (still required: python -m surebet.tests on 3.11 and 3.14, isolated demo)`, rc 0 |
+| `python .omp/skills/bookmaker-integration/scripts/check_inspector.py tipsport --inspector .` | 3.11 | `OK: tipsport passes the Odds Inspector compatibility check (contract + inspector E2E, …)`, rc 0 |
+| izolované demo (`README.md`, dočasný CWD, prázdne štyri `TELEGRAM_*`) | 3.11 aj 3.14 | `Zápasov: 4, surebetov: 0, nových správ: 0`, rc 0 – tipy s nohou Bet365 sú v `state.json` pod `provisional` (pozri nižšie); s `REFERENCE_ONLY_BOOKS=` `surebetov: 3` |
 
-Doplnkové moduly spustené samostatne (3.11 aj 3.14), aby bolo vidieť rozsah: `surebet.ingestion.tests` (`ingestion.tests: OK – 15 scenárov offline`), `surebet.bookmakers.fortuna.tests` (OK), `surebet.fortuna.tests` / `tests_prematch` / `tests_live` (OK), `surebet.fortuna_feed.tests` (`OK: fortuna_feed – 30 testov`), `surebet.tipsport_feed.tests`, `tests_live`, `tests_hub`, `tests_prematch` (všetky OK po úpravách modelu, feedu, prematch a receivera). Jediný padajúci modul je `surebet.bookmakers.fortuna.tests_hub`, a to aj s odstráneným balíkom Tipsport (overené kópiou `surebet/` v `/tmp` bez `bookmakers/tipsport`) – príčinou je nesúlad starého očakávania s aktuálnymi pravidlami `ingestion/semantics.py`, ktoré pre golden Fortuna zápas exportujú 14 trhov / 31 kurzov namiesto 1 / 3.
+### Zistená odchýlka dema (mimo balíka Tipsport)
+
+Demo prebehne (`Zápasov: 4`), ale `surebetov: 0`. Príčina je politika základu, nie táto vetva: od `d7e1d38` (pravidlá vyhodnotenia) platí `REFERENCE_ONLY_BOOKS=bet365`, takže ukážkové tipy s nohou Bet365 idú do `state.json` pod `provisional` (README, sekcia demo). Rovnaký výsledok dáva čistý `d7e1d38`; s `REFERENCE_ONLY_BOOKS=` dáva tento strom `surebetov: 3` ako nasadená revízia `7bdd292` (overené 25. 11. 2026). Balík Tipsportu sa na demo dátach neuplatní (`--demo` nevytvára adaptéry `BOOKMAKERS`).
 
 ## Pokrytie
 
-Objavovanie: LIVE deklaruje server 111 zápasov a zozbieraných je 68 exportovateľných; trhy sú čiastočné (2–6 z 44 deklarovaných na zápas) a `coverage.measure` to hlási. Trhy: 36 typov, 5 rodín pravidiel sémantiky (17 typov má význam), zvyšok sa zbiera bez porovnávania. Aktualizácie: verziovaný LE/LMEG prúd, duplicita a medzera majú testy. Obnova po výpadku: nová snímka, inak nepoužiteľný zdroj. Falošné arbitráže: pozastavená remíza, polčas vs. zápas, riadny čas vs. predĺženie a dvojcestný protihráč majú regresie. Čísla sú v `COVERAGE.md`.
+| Oblasť | Verdikt | Dôkaz, rozsah a medzery |
+|---|---|---|
+| Natívna prevádzková pripravenosť | NEOVERENÉ | Receiver LIVE cesty je hotový a testovaný offline (`tipsport_feed/tests.py`), ale proti reálnej stránke nešiel ani jeden beh. |
+| Browser-dependent prevádzková pripravenosť | NEOVERENÉ | CDP zdroj aj receiver vyžadujú Chrome kartu; rozsah zberu je nad záznamami, nie na živej stránke. |
+| Offline implementačná správnosť | OVERENÉ | 27 offline testov (12 natívnych + 15 CDP) pokrýva mapovanie, kontinuitu, čerstvosť, odmietnutia, most, arbitráž aj zámok producenta; `check_integration.py tipsport --inspector .` rc 0. |
+| Reálny PREMATCH zber | NEOVERENÉ | Záznamy dokazujú tvary a počty (detail 14/40, ponuky 16–105 buniek), nie kontinuitu ani živé ceny. |
+| Reálny LIVE zber | NEOVERENÉ | Dve zaznamenané LIVE relácie (35/104/215 a 67/207/425 kurzov do arbitráže), žiadny živý beh. |
+| Komplexné pokrytie dostupnej ponuky | NESPLNENÉ | LIVE snímka LMEG má 2–6 trhov z desiatok deklarovaných `countEventTables`; CDP zoznam je len prvý tab a prvá stránka. Medzera je vykázaná v `gaps`. |
+| Zostávajúce neoverené správanie | kontinuita predzápasových detailov, `pagination.nextPage`, význam `count`, prechod PREMATCH→LIVE s tým istým `matchId` | Overí sa dvoma po sebe idúcimi detailmi toho istého zápasu proti živej stránke a porovnaním `matchId` medzi zdrojmi. |
 
 ## Kompatibilita s inšpektorom kurzov
 
-`check_inspector.py tipsport` (spúšťa ho aj `check_integration.py`): posledný riadok
-`OK: tipsport passes the Odds Inspector compatibility check (contract + inspector E2E)`, rc 0.
-Kontrolný zoznam (references/inspector.md):
+`python .omp/skills/bookmaker-integration/scripts/check_inspector.py tipsport --inspector .` → `OK: tipsport passes the Odds Inspector compatibility check (contract + inspector E2E, …)`, rc 0. Reálny inšpektor bežal offline nad záznamami (`tests.recorded()`) plus kontrolnou stávkovkou; proti živej stránke nešiel a žiadnu požiadavku na Tipsport nevykonal (proxy pasca: 0 odchádzajúcich spojení). Poznámky skriptu: `prematch: 112 fixtures, 166 markets (95 unclassified) lossless over /odds/v1`; `burst: 40 rounds x 243 fixtures settled in 0.4 s`; `inspector E2E: tab/family/sources/tree/event (7 markets, 1 unclassified) ok; price move, suspend, reopen, redefine, stale, removal, unusable, burst, outage, collector restart, inspector restart with history, 0 outbound connections`.
 
-- **Kontrakt `surebet-odds/1`:** overené – `test_export_serves_the_contract` vystaví `/odds/v1/sources` a
-  `/odds/v1/changes` (snapshot aj delta) a inšpektor si na tých istých dátach postaví dráhu.
-- **LIVE režim:** podporovaný – knihy sa čítajú cez `/odds/v1`; kontinuita a čerstvosť sú na strane store.
-- **PREMATCH režim:** nepodporované zámerne – predzápasový zdroj je vždy `usable=False`, do arbitráže
-  nevstupuje (viď `COVERAGE.md`), takže inšpektor nemá čo zobraziť.
-- **Natívne ID a provenance:** overené – `Fixture.id`/`Market.id`/`Selection.id` sú natívne, `Quote.trace`
-  nesie `zdroj|trh|výber` (`test_equivalence_with_legacy_source`, `INTEGRATION.md`).
-- **Presné mená účastníkov vs. prezývky:** overené – používa sa `nameFull` (celé mená), nikdy `oppName`.
-- **Zápas bez kurzu / pozastavený trh:** overené – pozastavená remíza robí trh `SUSPENDED` a neexportuje
-  sa (`test_valid_arbitrage_and_false_positives`).
-- **Vlastné kurzy v procese vs. vzdialený export:** overené – `build()` vracia `RemoteAdapter` na `/odds/v1`
-  toho istého receivera (`test_build_from_config`).
+| # | Požiadavka | Stav |
+|---|---|---|
+| 1 | Tab a rodina | overené – E2E našiel tab `TipsportSK` s `family=Tipsport` a kontrolná stávkovka rodinu nedostala |
+| 2 | PREMATCH a LIVE ako samostatné zdroje, blokovaný režim hlásený | overené pre LIVE (`live`); natívny predzápas je zámerne `usable=False` a je taký aj v E2E. `prematch-cdp` ako druhý producent je overený offline v `tests_cdp` (dve adresy `INGEST_REMOTE`, `RemoteAdapter` vidí LIVE aj `prematch-cdp`), v E2E inšpektora nevystupuje, lebo `recorded()` CDP zdroj neobsahuje |
+| 3 | Športy, súťaže, zápasy, trhy, výbery, ceny, natívne ID, `extra`, `url` | overené – kontrakt lossless (rovnaké počty pred/po `wire`), E2E strom a detail udalosti sedia s `Fixture` |
+| 4 | `Coverage` declared/pending/complete a `Health` na zdroj | overené – `Coverage` sa posiela z `collect()` (`declared` zoznam + `pending`), E2E Diagnostics ich zobrazí |
+| 5 | Snímka → delty → epoch/seq → resync | overené – kontrakt: prázdna delta, duplicita, správa mimo poradia, strata delty (nepoužiteľný zdroj), reštart zberača = snímka |
+| 6 | Zmena ceny s pôvodnou/novou hodnotou, žiadna umelá zmena | overené – no-op publish dáva prázdnu deltu, E2E price move nesie predchádzajúcu aj novú cenu |
+| 7 | Pozastavenie, obnovenie, redefinícia, odstránenie, zostarnutie ako vlastné stavy | overené – E2E suspend/reopen/redefine/removal/stale; natívne signály (`market.suspended`, `removed`, nová verzia) majú testy v `tests.py` |
+| 8 | Stav hlásený zdrojom oddelený od odvodenej čerstvosti | overené – `Health` vs. `confirmed_at` + `max_age` (30 s LIVE, 300 s CDP) |
+| 9 | Nezávislé stávkovky a viac technických zdrojov jednej rodiny oddelene | overené – `TipsportSK/live` a `TipsportSK/prematch-cdp` sú dva zdroje, rodina `Tipsport` sa proti sebe nearbitruje (`test_two_producers_merge`) |
+| 10 | Každý zbieraný typ trhu zachovaný, neklasifikované s `note` | overené – 166 trhov lossless, 95 neklasifikovaných nesie dôvod |
+| 11 | Trhy bez doloženej sémantiky sa nedostanú do arbitráže | overené – most exportuje len trhy so `Semantics` z použiteľných zdrojov; E2E `key=null` pri neklasifikovanom trhu |
+| 12 | Vlastná história na stávkovku, prežíva reštart | overené – E2E reštart inšpektora zachová epochu histórie a kontrolnej stávkovke nič nemení |
+| 13 | Inšpektor nespôsobí požiadavku na stávkovku | overené – proxy pasca 0 spojení, `refresh`/`boost` čítajú len export |
+| 14 | Veľký objem a výpadky bez straty alebo vymyslených zmien | overené – burst 40 kôl × 243 zápasov za 0,4 s, výpadok exportu `src_unreachable`/`src_reachable`, reštart zberača bez falošných pohybov |
+
+Režim PREMATCH v inšpektore: natívna vetva je zámerne nepoužiteľná (kontinuita nepotvrdená), takže inšpektor ju zobrazí ako nepoužiteľný zdroj, nie ako prázdnu ponuku. Živé PREMATCH dáta (CDP zdroj) sa v tomto worktree v inšpektore neukázali, lebo E2E používa iba `recorded()`; overí sa behom proti nasadenému serveru (`tools/dashboard_fleet.py --check`).
 
 ## Neoverené predpoklady
 
-- **Správanie skutočnej stránky** (limity, 401/403/429, handshake WS, úplnosť LIVE snímky v čase) – overiť jedným meraným behom receivera s používateľovou kartou a porovnaním `countEventTables` proti tomu, čo LMEG naozaj posiela.
-- **Futbalový 1X2 = 90 minút** – pravidlo je prevzaté z legacy providera, nie z pravidiel Tipsportu. Overiť citáciou pravidiel Tipsportu pre „Zápas“ a pohárové zápasy.
-- **Dvojitá šanca a 1. polčas** – dôkaz je tvar dát (labely 10/12/02, `1.pol`); overiť tým istým spôsobom ako 1X2 a doplniť falošnú arbitráž proti zdroju s iným obdobím.
-- **Identita zápasu naprieč PREMATCH→LIVE** – neoverené, či `matchId` ostáva; dnes to nič neovplyvňuje, lebo PREMATCH sa neporovnáva.
-- **`countEventTables` ako počet trhov** – meria tabuľky, nie trhy (jedna tabuľka môže mať 1X2 aj dvojitú šancu); v hodnote `declared_markets` je to použitá aproximácia.
-- **Miešanie predzápasových snímok** – novšia ponuka prepíše starší detail toho istého `eventId`; overiť, či je to pre budúce použitie správne, alebo má detail vyhrať.
+- **CDP detail = úplný cenový stav.** Predpoklad stojí na tom, že `GET v3/matches/{id}` vráti celý zoznam trhov zápasu; záznam `8424987` to potvrdzuje (9 tabuliek, 14 trhov, 40 buniek). Overilo by sa porovnaním s počtom `countEventTables` v ponuke toho istého zápasu (v zázname 9 vs. 9).
+- **Kontinuita predzápasových detailov.** Nevieme, či server medzi dvoma detailmi mení ceny bez záznamu; preto `max_age` 300 s. Overilo by sa dvoma detailmi po 60 s a porovnaním `odd`/`active`.
+- **Chance je len potvrdenie.** Predpoklad, že `chance.mjs` posiela tie isté zápasy a trhy; overené len tvarovo (rovnaká URL a `match.id`). Overilo by sa paralelným behom oboch kanálov a porovnaním `eventId`.
+- **Orezané uploady.** Predpoklad, že `trimList`/`trimDetail` sú jediné transformácie; package to deteguje (`trimmed_detail`, `parse_error`) namiesto tichého mapovania.
+- **Poradie `plan.wanted`.** Predpoklad, že `tipsport.mjs` berie `plan.wanted.tipsport` a filtruje číselné ID; overené čítaním kódu, nie behom.
 
 ## Obmedzenia a zostávajúca práca
 
-Integrácia **nie je pripravená na ostrú prevádzku**: všetko je overené len na záznamoch z 5. 11. 2026 a proti skutočnej stránke nešla ani jedna požiadavka. Ďalšie kroky:
-
-1. Opraviť cudzí padajúci test `surebet/bookmakers/fortuna/tests_hub.py:128` (očakáva 1 trh / 3 kurzy, súčasné `semantics.py` dávajú 14 / 31), inak `python -m surebet.tests` neskončí s 0. Tento balík to neovplyvňuje – padá aj bez neho.
-2. Spustiť receiver s používateľovou kartou a zmerať skutočnú úplnosť LMEG snímky (podiel `countEventTables`), čím sa potvrdí alebo vyvráti medzera hlásená v `COVERAGE.md`.
-3. Doplniť dôkazy pravidiel Tipsportu pre 1X2/DC/1. polčas (citácia pravidiel) a pre totaly, handicapy a sety, ak sa majú niekedy porovnávať.
-4. Rozhodnúť o PREMATCH: potvrdiť kontinuitu predzápasových aktualizácií a 90-minútové pravidlo, až potom zdvihnúť `Health.usable`. Dovtedy sa snímky len zbierajú a merajú.
-5. Overiť chovanie receivera pri 401/403/429 a pri odmietnutom WS (dnes len preberá stav z `tipsport_feed`).
+Integrácia nie je pripravená na ostrú prevádzku bez živého behu: chýba overenie proti reálnej stránke, meranie kontinuity a E2E inšpektora s reálnymi dátami. Demo `surebetov: 0` je očakávané (Bet365 len na porovnanie, pozri vyššie). Ďalšie kroky: (1) spustiť bránu s Chrome kartou (`python -m surebet.cdp_gateway serve --state-dir … --sites tipsport` + `tools/bet365-cdp/main.mjs` s `collect_all: true`), (2) porovnať dva po sebe idúce detaily toho istého zápasu, (3) `tools/dashboard_fleet.py --check` proti nasadenému serveru, (4) doplniť záznamy z reálneho behu do `surebet/tipsport_feed/fixtures` a obnoviť tabuľku v `COVERAGE.md`.

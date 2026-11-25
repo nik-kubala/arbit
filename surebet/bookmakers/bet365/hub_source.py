@@ -22,7 +22,10 @@ PROTOCOL = "bet365-capture/1"
 MAX_AGE = 30.0
 CONTACT_TTL = 15.0
 MAX_VIEWS = 32
+MAX_FINISHED = 256
+EXPORT_GRACE = 30.0       # uvoľnený zdroj ostane v /sources ešte túto dobu, aby si ho čitateľ stihol vyzdvihnúť
 MAX_MARKETS = 12000
+_SUFFIXES = ("observed", "prematch", "live")
 _PM = re.compile(r"PM([0-9]+)-([0-9]+)\Z")
 _PRIVATE = re.compile(r"(?:^|[;|])(?:authorization|cookie|set-cookie|sid|session|token|access_token)=", re.I)
 _TYPES = frozenset(("start", "navigation", "contact", "gap", "stop", "blocked", "http", "socket_open", "socket_closed", "socket_error", "ws"))
@@ -84,6 +87,11 @@ class HubSource:
         self.retired: dict[str, set[str]] = {}
         self.builders: dict[str, BatchBuilder] = {}
         self.fences: dict[str, float] = {}
+        # Ukončené zbery (client, karta, generácia) -> dôvod. Držia sa obmedzene, aby oneskorená správa
+        # uvoľneného zberu neobnovila kontext, ale nepočítajú sa do limitu MAX_VIEWS.
+        self.finished: dict[tuple[str, int], tuple[float, str]] = {}
+        self.released: dict[str, str] = {}          # zdroj -> dôvod záverečnej prázdnej dávky
+        self.forgotten: dict[str, float] = {}       # uvoľnený zdroj -> kedy ho smie /sources zabudnúť
 
     def _invalidate(self, view: _View, reason: str, at: float) -> None:
         view.fence = max(view.fence, at)
@@ -99,6 +107,43 @@ class HubSource:
         for view in self.views.values():
             if view.client == client:
                 self._invalidate(view, reason, at)
+
+    @staticmethod
+    def _prefix(view: _View) -> str:
+        return "capture-" + hashlib.sha256(view.client.encode()).hexdigest()[:12] + "-" + str(view.tab)
+
+    def _release(self, view: _View, reason: str, at: float) -> None:
+        """Ukončený zber uvoľní kontext karty; export dostane záverečnú prázdnu dávku so zdravím `reason`."""
+        self._invalidate(view, reason, at)
+        self.views.pop((view.client, view.tab), None)
+        self.finished.pop((view.client, view.tab), None)   # čerstvý záznam musí byť na konci, inak ho FIFO zmaže skôr
+        self.finished[(view.client, view.tab)] = (at, reason)
+        while len(self.finished) > MAX_FINISHED:       # oneskorené správy starých zberov nesmú rásť donekonečna
+            self.finished.pop(next(iter(self.finished)))
+        for suffix in _SUFFIXES:
+            name = self._prefix(view) + ":" + suffix
+            if name in self.builders:                  # zdroj, ktorý sa nikdy neexportoval, netreba uvoľňovať
+                self.released[name] = reason
+
+    def _flush_released(self) -> list[Batch]:
+        batches, released = [], self.released
+        self.released = {}
+        for name, reason in released.items():
+            # záverečná prázdna dávka: BatchBuilder vyhlási všetky skôr exportované fixtures za `removed`
+            batches.append(self.builders.pop(name).build([], Health(False, reason, (reason,), CONTACT_TTL)))
+            self.forgotten[name] = self.clock() + EXPORT_GRACE
+        return batches
+
+    def forget_released(self, now: float) -> list[str]:
+        """Zdroje, ktoré už čitateľ mal šancu vyzdvihnúť; držať ich v /odds/v1/sources je len balast."""
+        gone = []
+        for name, at in list(self.forgotten.items()):
+            if name in self.builders:            # karta sa medzitým znova rozbehla pod tým istým menom
+                del self.forgotten[name]
+            elif now >= at:
+                del self.forgotten[name]
+                gone.append(name)
+        return gone
 
     def accept(self, payload: object) -> dict:
         if not isinstance(payload, dict) or payload.get("protocol") != PROTOCOL:
@@ -145,12 +190,15 @@ class HubSource:
         if kind in ("start", "navigation"):
             if kind == "navigation" and view and generation < view.generation:
                 return
+            done = self.finished.get(key)
+            if done and at <= done[0]:
+                return                                  # oneskorený štart uvoľneného zberu nesmie obnoviť kontext
             if view is None and len(self.views) >= MAX_VIEWS:
                 self._invalidate_client(client, "capture_context_limit", now)
                 raise ValueError("prekročený ochranný limit kontextov kariet")
             if view:
                 self._invalidate(view, "navigation", at)
-            fence = max(at, self.fences.get(client, 0.0), view.fence if view else 0.0)
+            fence = max(at, self.fences.get(client, 0.0), view.fence if view else (done[0] if done else 0.0))
             self.views[key] = _View(client, message["tab"], generation, fence, now)
             return
         if view is None or generation != view.generation:
@@ -160,10 +208,12 @@ class HubSource:
         view.contact = now
         if kind == "contact":
             return
-        if kind in ("gap", "stop", "blocked"):
+        if kind in ("stop", "blocked"):
+            # Generácia už je overená vyššie, takže stop starej karty nemôže uvoľniť novší zber.
+            self._release(view, kind, at)
+            return
+        if kind == "gap":
             self._invalidate(view, kind, at)
-            if kind != "gap":
-                view.attached = False
             return
         if not view.attached or at < view.fence or (at == view.fence and kind not in ("socket_open", "socket_closed", "socket_error")):
             return
@@ -222,9 +272,9 @@ class HubSource:
                         for fixture in mapped:
                             markets = []
                             for market in fixture.markets:
-                                times = [snapshot.record_times[s.extra.get("native", {}).get("IT")]
-                                         for s in market.selections if s.extra.get("native", {}).get("IT") in snapshot.record_times]
-                                markets.append(replace(market, confirmed_at=min(times) if times else snapshot.confirmed_at))
+                                times = (snapshot.price_times.get(s.extra["native"].get("IT"), snapshot.loaded_at)
+                                         for s in market.selections if s.price is not None)
+                                markets.append(replace(market, confirmed_at=min(times, default=snapshot.loaded_at)))
                             timed.append(replace(fixture, markets=tuple(markets)))
                         view.live_raw[(socket, topic)] = tuple(timed)
             except ValueError:
@@ -249,7 +299,7 @@ class HubSource:
                             pair = (match[1], match[2])
                             previous = confirmed.get(pair)
                             if at > view.fence and (previous is None or at > previous[0]):
-                                confirmed[pair] = (at, raw)
+                                confirmed[pair] = (at, snapshot.price_times.get(raw["IT"], snapshot.loaded_at), raw)
                 if topic.startswith(("InPlay", "OVInPlay", "6V")):
                     for fixture in view.live_raw.get((socket, topic), ()):
                         if fixture.live:
@@ -265,10 +315,10 @@ class HubSource:
                 for selection in market.selections:
                     pair = (selection.extra.get("native", {}).get("FI") or fixture.id, selection.id)
                     state = confirmed.get(pair)
-                    if (state is None or state[1].get("SU") not in ("0", "1")
-                            or not 0 <= self.clock() - state[0] <= MAX_AGE):
+                    if (state is None or state[2].get("SU") not in ("0", "1")
+                            or not 0 <= self.clock() - state[1] <= MAX_AGE):
                         continue
-                    at, raw = state
+                    _, at, raw = state
                     selections.append(replace(selection, price=decimal_price(raw),
                                               status=OPEN if raw["SU"] == "0" else SUSPENDED,
                                               extra={**selection.extra, "context_native": selection.extra.get("native", {}),
@@ -285,7 +335,7 @@ class HubSource:
             if markets:
                 pm[fixture.id] = replace(fixture, markets=tuple(markets), confirmed_at=max(m.confirmed_at for m in markets),
                                          max_age=MAX_AGE, complete=False)
-        for (fid, sid), (at, raw) in confirmed.items():
+        for (fid, sid), (_, at, raw) in confirmed.items():
             if (fid, sid) in used:
                 continue
             market = Market(raw["IT"], "", (Selection(sid, raw.get("NA", ""), decimal_price(raw),
@@ -302,12 +352,13 @@ class HubSource:
     def collect(self) -> list[Batch]:
         with self.lock:
             now, batches = self.clock(), []
+            batches.extend(self._flush_released())
             for view in self.views.values():
                 if (any(f.start is not None and f.start <= now for f in view.pm)
                         or any(m.semantics is not None and now - (m.confirmed_at or f.confirmed_at) > MAX_AGE
                                for f in view.pm for m in f.markets)):
                     self._rebuild(view)
-                prefix = "capture-" + hashlib.sha256(view.client.encode()).hexdigest()[:12] + "-" + str(view.tab)
+                prefix = self._prefix(view)
                 contact = view.attached and 0 <= now - view.contact < CONTACT_TTL
                 if not contact and view.attached and view.reason != "capture_silence":
                     self._invalidate(view, "capture_silence", now)
@@ -324,8 +375,18 @@ class HubSource:
                     fresh = any(0 <= now - (m.confirmed_at or f.confirmed_at) <= min(MAX_AGE, m.max_age or f.max_age)
                                 for f in fixtures for m in f.markets)
                     usable = allowed and fresh
-                    reason = "unconfirmed_http" if suffix == "observed" else ("connected" if usable else
-                             "capture_silence" if not contact else view.reason if view.reason != "connected" else "expired")
+                    if suffix == "observed":
+                        reason = "unconfirmed_http"
+                    elif usable:
+                        reason = "connected"
+                    elif view.reason not in ("connected", "capture_silence"):
+                        # waiting_snapshot, blocked, stop, gap, navigation a pod. sú príčina zberača,
+                        # nesmú sa maskovať ako ticho ani ako expirácia
+                        reason = view.reason
+                    elif not contact:
+                        reason = "capture_silence"
+                    else:
+                        reason = "expired"
                     builder = self.builders.get(name)
                     if builder is None:
                         builder = self.builders[name] = BatchBuilder(INFO.bookmaker, name, self.clock)
@@ -342,12 +403,16 @@ class HubSource:
 
     def status(self) -> dict:
         with self.lock:
+            now = self.clock()
             return {"bookmaker": INFO.bookmaker, "protocol": PROTOCOL,
                     "views": [{"tab": v.tab, "generation": v.generation, "attached": v.attached,
-                               "state": v.reason, "contact_age": max(0, self.clock() - v.contact),
+                               "state": v.reason, "contact_age": max(0, now - v.contact),
                                "http_fixtures": len(v.observed), "pm_fixtures": len(v.pm),
                                "live_fixtures": len(v.live), "declared": v.declared,
                                "invalidations": dict(v.invalidations)} for v in self.views.values()],
+                    # ukončené zbery už nedržia kontext karty; ostávajú len ako dôkaz v /status
+                    "finished": [{"tab": tab, "state": reason, "age": max(0, now - at)}
+                                 for (_, tab), (at, reason) in self.finished.items()],
                     "gaps": list(_GAPS)}
 
     @staticmethod
@@ -402,6 +467,10 @@ class HubExport:
             if lost:
                 for batch in self.source.collect():
                     self.store.apply(batch)
+            with self.source.lock:                  # kontext je uvoľnený, zdroj nesmie strašiť v /odds/v1/sources
+                gone = self.source.forget_released(now)
+            for name in gone:
+                self.store.drop_source(INFO.bookmaker, name)
 
     def respond(self, path: str, query: Mapping[str, str]) -> tuple[int, object]:
         self.pump()

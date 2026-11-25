@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 from ...ingestion.store import OddsStore
 from ...ingestion.testkit import prices, pump
-from .hub_source import HubSource
+from .hub_source import EXPORT_GRACE, HubExport, HubSource
 from .tests_mapping import load, response
 
 
@@ -225,6 +225,124 @@ def test_new_start_resets_generation_and_same_time_socket_is_registered():
     assert prices(store, "Bet365", False, clock())["202407734"]["h2h"]["home"] == 7
 
 
+def test_status_only_updates_do_not_renew_old_prices():
+    clock, hub, send = setup()
+    confirm(send)
+    store = OddsStore(clock=clock)
+    pump(hub, store)
+    assert prices(store, "Bet365", False, clock())["202407734"]["h2h"]["home"] == 7
+    topic = "\x15PM202407734-148397563\x01U|"
+    send("ws", socket="s1", data=topic + "SU=1;|")
+    pump(hub, store)
+    assert "home" not in prices(store, "Bet365", False, clock())["202407734"]["h2h"]
+    for _ in range(4):
+        clock.now += 8
+        send("contact")
+    send("ws", socket="s1", data=topic + "SU=0;|")
+    pump(hub, store)
+    assert not prices(store, "Bet365", False, clock())
+    send("ws", socket="s1", data=topic + "OD=3/1;|")
+    pump(hub, store)
+    assert prices(store, "Bet365", False, clock())["202407734"]["h2h"] == {"home": 4}
+
+
+def test_recorded_live_price_updates_reach_the_store():
+    clock, hub, send = setup()
+    store = OddsStore(clock=clock)
+    initial = next(r for r in load("hockey-live") if r["type"] == "ws" and r["data"].startswith("\x14InPlay"))
+    send("ws", socket="s1", data=initial["data"])
+
+    def selections():
+        pump(hub, store)
+        source = next(s for s in store.sources() if s.source.endswith(":live") and s.usable)
+        fixture = next(f for f in source.fixtures if f.id == "204630463")
+        return [(s.id, s.price, s.status) for m in fixture.markets for s in m.selections]
+
+    assert selections() == [("474735786", 6.5, "open"), ("474735787", 1.1, "open")]
+    for record in load("hockey-live-deltas"):
+        send("ws", socket="s1", data=record["data"])
+        if "L204724355-474735787_26_0\x01U|OD=9/100;" in record["data"]:
+            break
+    assert selections() == [("474735786", 6.75, "open"), ("474735787", 1.09, "open")]
+
+
+def test_live_price_without_address_cannot_age_with_a_sibling_update():
+    clock, hub, send = setup()
+    store = OddsStore(clock=clock)
+    initial = next(r for r in load("hockey-live") if r["type"] == "ws" and r["data"].startswith("\x14InPlay"))
+    send("ws", socket="s1", data=initial["data"].replace("IT=L204724355-474735786_26_0;", ""))
+    snapshot_at = clock()
+    send("ws", socket="s1", data="\x15L204724355-474735787_26_0\x01U|OD=9/100;|")
+    pump(hub, store)
+    source = next(s for s in store.sources() if s.source.endswith(":live") and s.usable)
+    market, = next(f for f in source.fixtures if f.id == "204630463").markets
+    assert {s.id: s.price for s in market.selections} == {"474735786": 6.5, "474735787": 1.09}
+    assert market.confirmed_at == snapshot_at
+
+
+def test_access_denial_marks_sources_unusable_with_explicit_reason():
+    clock, hub, send = setup()
+    confirm(send)
+    store = OddsStore(clock=clock)
+    pump(hub, store)
+    assert prices(store, "Bet365", False, clock())["202407734"]["h2h"]["home"] == 7
+    send("blocked")
+    pump(hub, store)
+    assert prices(store, "Bet365", False, clock()) == {}
+    sources = [s for s in store.sources() if s.bookmaker == "Bet365"]
+    assert sources and all(not s.usable for s in sources), [(s.source, s.usable) for s in sources]
+    priced = [s for s in sources if not s.source.endswith(":observed")]
+    assert priced and all("blocked" in s.reasons for s in priced), [(s.source, s.reasons) for s in priced]
+    assert hub.status()["views"] == [] and hub.status()["finished"][0]["state"] == "blocked"
+
+
+def test_recycled_tabs_do_not_exhaust_capture_contexts():
+    clock, hub, send = setup()
+    confirm(send)
+    sequence = [send("contact")["messages"][0]["seq"]]
+
+    def post(tab, kind, **values):
+        clock.now += 0.1
+        sequence[0] += 1
+        message = dict(seq=sequence[0], at=clock.now, tab=tab, generation=1, type=kind, **values)
+        hub.accept(dict(protocol="bet365-capture/1", client="test-client", instance="test-instance",
+                        messages=[message]))
+
+    coupon = response("prematch", "/coupon")["data"]
+    for tab in range(100, 140):            # 3 automatu karty denne recyklované = desiatky nových ID kariet
+        post(tab, "start")
+        post(tab, "http", path="/contentdata/matchbettingcontentapi/coupon", data=coupon,
+             request_at=clock.now)
+        post(tab, "stop")
+    assert [v.tab for v in hub.views.values()] == [7], hub.status()   # drží len práve bežiaci zber
+    assert len(hub.finished) == 40, hub.status()
+
+
+def test_late_message_of_released_capture_cannot_resurrect_or_export_it():
+    clock, hub, send = setup()
+    confirm(send)
+    export = HubExport(hub, clock)           # skutočná exportná cesta receivera, nielen vlastný store v teste
+    export.pump(force=True)
+    store = export.store
+    assert prices(store, "Bet365", False, clock())["202407734"]["h2h"]["home"] == 7
+    send("stop")
+    export.pump(force=True)
+    assert prices(store, "Bet365", False, clock()) == {}
+    assert all("stop" in s.reasons for s in store.sources() if not s.source.endswith(":observed"))
+    listed = [row["source"] for row in export.respond("/odds/v1/sources", {})[1]]
+    assert any(not name.endswith(":observed") for name in listed), listed
+    frame = next(frame for record in load("prematch") if record["type"] == "ws"
+                 for frame in record["data"].split("\x08") if frame.startswith("\x14PM202407734-148397563\x01"))
+    send("ws", socket="s1", data=frame)
+    send("http", path="/contentdata/matchbettingcontentapi/coupon",
+         data=response("prematch", "/coupon")["data"], request_at=clock.now + 0.05)
+    export.pump(force=True)
+    assert hub.status()["views"] == []
+    assert prices(store, "Bet365", False, clock()) == {}
+    # uvoľnený zdroj ostane v /sources, kým si ho čitateľ nevyzdvihne, potom zmizne (nezaplaví zoznam)
+    clock.now += EXPORT_GRACE + 1
+    export.pump(force=True)
+    assert export.respond("/odds/v1/sources", {})[1] == [], export.respond("/odds/v1/sources", {})[1]
 
 
 def run():

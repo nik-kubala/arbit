@@ -2,7 +2,13 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
-import {Planner, StandalonePlanner, STANDALONE_MARKETS, visit, runLane, readExpression, detailRoute, listRoute, listKey, listMarketOf, matchesRoute, freshPlan, safeTarget} from './core.mjs';
+import {Planner, StandalonePlanner, STANDALONE_MARKETS, visit, runLane, readExpression, detailRoute, listRoute, listKey, listMarketOf, matchesRoute, freshPlan, safeTarget, bet365Origin} from './core.mjs';
+
+// --- origin automatu: len https Bet365 hosty, bez cesty
+assert.equal(bet365Origin(''), 'https://www.365365104.com/#');
+assert.equal(bet365Origin('https://www.bet365.com'), 'https://www.bet365.com/#');
+for (const bad of ['http://www.bet365.com', 'https://evil.com', 'https://www.bet365.com/x', 'https://www.bet365.com/#/AC'])
+  assert.throws(() => bet365Origin(bad));
 
 // --- adresy: len z čísel
 const T = {event_id: '123', start: 5000, markets: ['h2h'], home: 'A', away: 'B'};
@@ -40,6 +46,9 @@ assert.equal(pl.next('fast').kind, 'verify', 'nová žiadosť o overenie toho is
 pl = new Planner(() => plan, () => t);
 const first = pl.next('fast'); pl.finish(first, 'preempted');
 assert.equal(pl.next('fast').target.event_id, '9', 'overenie prerušené zatvorením karty sa skúsi znova');
+pl = new Planner(() => plan, () => t);
+const deniedV = pl.next('fast'); pl.finish(deniedV, 'denied');
+assert.equal(pl.next('fast').target.event_id, '9', '`denied` (zákaz počas behu) nie je vybavené overenie – po povolení zberu sa skúsi znova');
 plan.bet365.verify = [];
 
 // zoznamy aj pre ďalšie trhy: jedna stránka (1/X/2) a potom klik na záložku trhu (adresa sa zmení na iný kód G); tenis len víťaz
@@ -152,6 +161,62 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
   assert.equal(res, 'blocked'); assert.ok(stopped.includes('blokuje'));
   assert.deepEqual(tab.urls.map(u => u.slice(-10)), ['/E5/F3/I1/', '/E6/F3/I1/']);
   assert.equal(stats.done, 1); assert.equal(sent.length, 2);
+}
+
+// --- zákaz z plánu/miestny zákaz počas návštevy = 'denied' (nie 'blocked'): bráne sa nič nehlási,
+// karta len čaká na povolenie (skutočná blokácia stránky musí ostať 'blocked' – inak by sa bráne neohlásila).
+{
+  const d = deps(fakeTab((n, url) => ({href: url, visible: true, data: mk('123', ['h2h']), prev: []})), {denied: () => true});
+  assert.equal((await visit({kind: 'detail', target: T, phase: 'main'}, d)).status, 'denied');
+  // zákaz prišiel počas čítania stránky: stránka sama blokuje -> aj tak sa ohlási (`blocked`), nie ticho 'denied'
+  let once = false;
+  const d2 = deps(fakeTab((n, url) => { once = true; return {href: url, visible: true, blocked: true}; }), {denied: () => once});
+  assert.equal((await visit({kind: 'detail', target: T, phase: 'main'}, d2)).status, 'blocked');
+}
+{
+  let clock = 2500, stopped = '';
+  const p = {at: 2500, bet365: {enabled: true, version: 2, lists: [], targets: [{...T, event_id: '7', start: 9000, markets: ['h2h']}]}};
+  const tab = fakeTab((n, url) => ({href: url, visible: true, data: mk('7', ['h2h']), prev: []}));
+  const res = await runLane({name: 'fast', planner: new Planner(() => p, () => clock), plan: () => ({...p, at: clock}), tab, domSrc: () => '', now: () => clock,
+    sleep: async ms => { clock += ms / 1000; }, upload: async () => {}, stats: {done: 0, skipped: 0, verifies: 0, lists_done: 0, lanes: {}}, minGap: 4,
+    stopped: () => !!stopped, stopAll: x => { stopped = x; }, denied: () => true});
+  assert.equal(res, 'stopped');
+  assert.equal(stopped, '', 'zákaz z plánu sa nehlási ako blokácia stránky');
+  assert.equal(tab.urls.length, 0, 'zakázaná karta sa ani neotvorí');
+}
+// zákaz, ktorý príde počas čakania (`await d.sleep`), musí zastaviť čítanie stránky: `evaluate` vie kliknúť na
+// záložku trhu a rozbaliť zavretý trh, teda urobiť požiadavku stávkovej kancelárii.
+{
+  for (const job of [{kind: 'detail', target: T, phase: 'main'}, {kind: 'list', target: 'J99'}]) {
+    let denied = false, evals = 0;
+    const tab = {closed: false, urls: [], async navigate(u) { this.urls.push(u); },
+      async evaluate() { evals++; return JSON.stringify({href: '', visible: true, data: mk('123', ['h2h']), prev: []}); }};
+    const d = deps(tab, {sleep: async ms => { d.clock += ms / 1000; denied = true; }, denied: () => denied});
+    assert.equal((await visit(job, d)).status, 'denied', 'zákaz počas čakania (' + job.kind + ')');
+    assert.equal(evals, 0, 'zákaz počas čakania: stránka sa už nečíta (' + job.kind + ')');
+    assert.equal(d.sent.length, 0, 'nič sa neposiela (' + job.kind + ')');
+  }
+}
+// zákaz, ktorý príde počas `navigate` (prázdna stránka + pauza), musí zastaviť cieľovú adresu – karta kancelárie sa neotvorí
+{
+  let denied = false, evals = 0;
+  const tab = {closed: false, urls: [], async navigate(u, stop) { denied = true; if (stop && stop()) return false; this.urls.push(u); return true; },
+    async evaluate() { evals++; return JSON.stringify({href: '', visible: true, prev: []}); }};
+  const d = deps(tab, {denied: () => denied});
+  assert.equal((await visit({kind: 'detail', target: T, phase: 'main'}, d)).status, 'denied');
+  assert.deepEqual(tab.urls, [], 'cieľová adresa sa po zákaze neotvorí');
+  assert.equal(evals, 0);
+}
+// zákaz počas odoslania prvého trhu zoznamu (`await flush`) – ďalšia záložka trhu sa už nepreklikne
+{
+  let denied = false, clicks = 0;
+  const job = {kind: 'list', target: 'J99', markets: ['totals']};
+  const tab = fakeTab((n, url) => ({href: url, visible: true, prev: [], list: {schema: 'bet365-list-v1', list: listKey(url), rows: [{home: 'A', away: 'B', league: 'L'}]}}));
+  tab.onClick = () => { clicks++; return 'clicked'; };
+  const d = deps(tab, {denied: () => denied, upload: async it => { d.sent.push(it); denied = true; }});
+  assert.equal((await visit(job, d)).status, 'denied');
+  assert.equal(d.sent.length, 1, '1/X/2 sa odoslal');
+  assert.equal(clicks, 0, 'po zákaze žiadny klik na záložku trhu');
 }
 
 // --- pamäť: upratanie po každých gcEvery návštevách, výmena karty za novú po recycleSec
@@ -360,6 +425,16 @@ assert.equal(ft.tabbed, 0); assert.ok(!r.noAsian);
     assert.equal(HK.leagues.get(j.target).state, 'ok'); assert.equal(HK.fixtures.size, 0, 'hokej: bez detailov zápasov'); assert.equal(HK.stats().hockey, 1);
     const HK2 = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: ['hockey']}); HK2.load(JSON.parse(JSON.stringify(HK.dump())));
     assert.equal(HK2.leagues.get(j.target).route, HK.leagues.get(j.target).route, 'adresa súťaže prežije reštart');
+  }
+  // zákaz (`denied`) prerušil návštevu ligy – nie je to neúspešná návšteva, liga sa nesmie odložiť o 5 min
+  {
+    const SD = new StandalonePlanner(() => noPlan, () => clock, {regions: [], sports: []});
+    SD.leagues.set('E700', {lid: 'E700', name: 'Liga', region: '', state: 'new', next: 0, visited: 0, n: 0, hold: 0, added: clock});
+    const l = SD.next('lists');
+    assert.equal(l.target, 'E700');
+    SD.finish(l, 'denied');
+    const again = SD.next('lists');
+    assert.ok(again && again.target === 'E700', 'zákaz nie je neúspešná návšteva: liga sa neodkladá o 5 min');
   }
   // pamäť stránky menuje iný zoznam -> riadky sa neodošlú
   const wrong = fakeTab((n, url) => ({href: url, visible: true, prev: [], list: {list: 'E200', rows: [{home: 'A', away: 'B'}]}, mem: {key: '#AC#B1#C1#D1002#E999#G40#', rows: [['1', 'A', 'B', '', '']]}}));

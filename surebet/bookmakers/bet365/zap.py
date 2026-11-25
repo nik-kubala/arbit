@@ -11,14 +11,17 @@ from dataclasses import dataclass
 _RANK = {"CL": 0, "CT": 1, "EV": 2, "MG": 3, "TG": 3, "ES": 3,
          "MA": 4, "TE": 4, "SC": 4, "CO": 5, "PA": 6, "SL": 6}
 _CONTROL = "__"        # __time a spol. nesú čas rámca, nie kurz
+_ADDRESS_LIMIT = 50_000
 
 
 @dataclass
 class Snapshot:
     topic: str
     records: list[tuple[str, dict[str, str]]]
+    loaded_at: float
     confirmed_at: float
     record_times: dict[str, float]
+    price_times: dict[str, float]
     usable: bool
 
 
@@ -78,7 +81,7 @@ class ZapStream:
     def __init__(self) -> None:
         self.snapshots: dict[str, Snapshot] = {}
         self.reason: str | None = None
-        self._index: dict[str, dict[str, int]] = {}
+        self._index: dict[str, dict[str, int | None]] = {}
         self._parents: dict[str, dict[str, str | None]] = {}
         self._children: dict[str, dict[str, list[str]]] = {}
         self._owner: dict[str, set[str]] = {}
@@ -126,7 +129,19 @@ class ZapStream:
                 snapshot.usable = False
             return set()
         snapshot = self.snapshots[topic]
+        if op == "I" and body.startswith("FI;FI;"):
+            body = body[3:]     # zachytený vnorený marker v LIVE vložení FI
         if not snapshot.usable:
+            index = self._index[topic]
+            if (op == "I" and len(path) == 2 and header == "/".join(path) and at >= snapshot.confirmed_at
+                    and (path[0] == topic or path[0] in index) and path[1] not in index):
+                rows = _rows(body)
+                if len(rows) == 1 and rows[0][1].get("IT") == path[1]:
+                    if len(index) >= _ADDRESS_LIMIT:
+                        raise ValueError("prekročený limit ZAP adries")
+                    # Uchovaj iba smerovanie potomkov, nie stav ani potvrdenie neplatnej témy.
+                    index[path[1]] = None
+                    self._claim(topic, path[1])
             return set()
         if at < snapshot.confirmed_at:
             snapshot.usable = False
@@ -136,9 +151,14 @@ class ZapStream:
             if position is None:
                 snapshot.usable = False      # U dokazuje riadok, ktorý nemáme; súrodenci zostávajú
                 return set()
-            row = snapshot.records[position][1]
-            row.update(_fields(body.partition("|")[0]))
+            kind, row = snapshot.records[position]
+            fields = _fields(body.partition("|")[0].removeprefix(kind + ";"))
+            if fields.get("IT", header) != header:
+                raise ValueError("ZAP aktualizácia mení adresu")
+            row.update(fields)
             snapshot.record_times[header] = at
+            if "OD" in fields:
+                snapshot.price_times[header] = at
             snapshot.confirmed_at = at
             return {topic}
         if op == "D":
@@ -168,7 +188,7 @@ class ZapStream:
 
     def _load(self, topic: str, rows: list[tuple[str, dict[str, str]]], at: float) -> None:
         records: list[tuple[str, dict[str, str]]] = []
-        index: dict[str, int] = {}
+        index: dict[str, int | None] = {}
         parents: dict[str, str | None] = {}
         children: dict[str, list[str]] = {}
         stack: list[tuple[int, str]] = []
@@ -191,7 +211,8 @@ class ZapStream:
         for owner, kids in children.items():
             children[owner] = list(dict.fromkeys(kid for kid in kids if parents.get(kid) == owner))
         previous = self._index.get(topic, {})
-        self.snapshots[topic] = Snapshot(topic, records, at, {it: at for it in index}, not ambiguous)
+        self.snapshots[topic] = Snapshot(topic, records, at, at, dict.fromkeys(index, at),
+                                         {d["IT"]: at for _, d in records if "IT" in d and "OD" in d}, not ambiguous)
         self._index[topic] = index
         self._parents[topic] = parents
         self._children[topic] = children
@@ -200,11 +221,14 @@ class ZapStream:
             if not self._owner[it]:
                 del self._owner[it]
         for it in index:
-            owners = self._owner.setdefault(it, set())
-            owners.add(topic)
-            if len(owners) > 1:
-                for owner in owners:
-                    self.snapshots[owner].usable = False
+            self._claim(topic, it)
+
+    def _claim(self, topic: str, it: str) -> None:
+        owners = self._owner.setdefault(it, set())
+        owners.add(topic)
+        if len(owners) > 1:
+            for owner in owners:
+                self.snapshots[owner].usable = False
 
     def _insert(self, topic: str, kind: str, fields: dict[str, str], parent: str | None, at: float) -> None:
         snapshot = self.snapshots[topic]
@@ -231,11 +255,11 @@ class ZapStream:
         index.update((d["IT"], i) for i, (_k, d) in enumerate(snapshot.records) if "IT" in d)
         if it is not None:
             snapshot.record_times[it] = at
-            owners = self._owner.setdefault(it, set())
-            owners.add(topic)
-            if len(owners) > 1:
-                for owner in owners:
-                    self.snapshots[owner].usable = False
+            if "OD" in fields:
+                snapshot.price_times[it] = at
+            else:
+                snapshot.price_times.pop(it, None)
+            self._claim(topic, it)
 
     def _relink(self, topic: str, it: str, parent: str | None) -> None:
         old = self._parents[topic].get(it)
@@ -274,6 +298,7 @@ class ZapStream:
             children.pop(dead, None)
             parents.pop(dead, None)
             snapshot.record_times.pop(dead, None)
+            snapshot.price_times.pop(dead, None)
             self._owner[dead].discard(topic)
             if not self._owner[dead]:
                 del self._owner[dead]

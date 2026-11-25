@@ -89,7 +89,7 @@ const cleanup = () => { try { prog?.kill(); } catch (_) {} try { browser.kill();
 try {
   for (let i = 0; i < 50; i++) { try { if ((await fetch('http://127.0.0.1:' + cdpPort + '/json/version')).ok) break; } catch (_) {} await new Promise(r => setTimeout(r, 200)); }
   prog = spawn(process.execPath, [path.join(HERE, 'main.mjs')], {env: {...process.env, SUREBET_SERVER: 'http://127.0.0.1:' + apiPort, SUREBET_TOKEN: 'tajny-test', SUREBET_SITES: 'tipos',
-    SUREBET_CDP_PORT: String(cdpPort), SUREBET_STATE: tmp + '/state.json'}});
+    SUREBET_CDP_PORT: String(cdpPort), SUREBET_DATA_DIR: tmp, SUREBET_STATE: tmp + '/state.json'}});
   prog.stdout.on('data', d => { out += d; }); prog.stderr.on('data', d => { out += d; });
   const t0 = Date.now(), LIST = 'https://tipkurz.etipos.sk' + API + 'GetWebStandardEvents', DETAIL = 'https://tipkurz.etipos.sk' + API + 'GetWebStandardEventExt';
   const lists = id => got.items.filter(i => i.url === LIST && i.body === JSON.stringify({CategoryID: String(id)}));

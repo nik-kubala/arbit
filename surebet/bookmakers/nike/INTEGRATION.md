@@ -1,0 +1,180 @@
+# NikeSK – integrácia
+
+Adaptér: `surebet/bookmakers/nike/` · identita kurzov `NikeSK` (rodina `Nike`) · web https://www.nike.sk/
+Stav: overené na záznamoch a cez lokálnu bránu; reálny beh na serveri NEOVERENÝ · posledné overenie 24. 11. 2026
+Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md` (súhrnný stav ich nenahrádza).
+
+Táto vetva (`feat/remote-server-deployment`) prevádzkuje Niké **cez existujúci CDP zberač**
+(`tools/bet365-cdp/nike.mjs` → `surebet/cdp_gateway`), nie cez vlastný natívny adaptér. Mapovanie
+a parsovanie pochádzajú z vetvy `feat/nike-ingestion` (commitnuté súbory, `mapping.py`, `prematch.py`),
+ktorá ostáva referenciou pre neskorší návrat k natívnemu zberu.
+
+## Čo adaptér zbiera
+
+Anonymná PREMATCH ponuka NikéOne JSON API: športy, súťaže, zápasy, stávky a výbery vrátane
+zamknutých, promo a neklasifikovaných trhov. Zberá sa **každý** trh a výber z odpovede; sémantiku
+dostávajú iba futbalové trhy s dôkazom pravidiel v `mapping.py` (`RULES`). Neznámy šport alebo
+pravidlo nie je dôvod na vyradenie z kontraktu – trh ostáva s `semantics=None` a `note`.
+
+LIVE sa v tejto ceste nezbiera (`INFO.live=False`): CDP zberač `nike.mjs` číta len PREMATCH endpointy
+(`live=false&prematch=true`). LIVE push/REST vetva žije iba na `feat/nike-ingestion`.
+
+## Objavovanie zápasov a trhov
+
+Zberač `nike.mjs` prechádza dni × menu (`MENUS = ['%2Ffutbal', '%2Ftenis', '%2Fvolejbal', '%2Fhokej']`,
+`days(now, hours)`) a stránkuje `GET /api-gw/nikeone/v1/boxes/search/portal?...&order=<maxBoxOrder>`,
+kým `hasMoreBets` neprestane platiť alebo sa kurzor nezopakuje. Plán servera (`/api/ingest-wanted`)
+dodáva `wanted` = ID zápasov, ktorým treba obnoviť detail; zberač ich radi podľa poradia v pláne
+(najbližšie k surebetu prvé) a stiahne `GET /api-gw/nikeone/v1/boxes/extended/sport-event-id?
+sportEventId=<id>`.
+
+Package `cdp_source.py` z toho skladá dva druhy vstupov:
+
+- **zoznam** (`boxes/search/portal`) = objav: zápas + jeho bety z tej istej stránky. Zápas sa publikuje
+  ako `complete=False` (bez sémantiky) – stránka nie je úplný detail.
+- **detail** (`boxes/extended/sport-event-id`) = ceny: `complete=True` práve vtedy, keď sa počet stávok
+  zhoduje s natívnym `betCount` a event nie je `isLive`.
+
+Detail má prednosť pred zoznamom. `plan()` vracia `{"wanted": [...]}`: všetky známe zápasy bez detailu
+alebo so detailom starším než `PRE_MAX_AGE`, zoradené podľa začiatku (najskôr začínajúce prvé) –
+presne tvar, ktorý `nike.mjs` číta (`wanted()[this.site]`, poradie = priorita detailu).
+
+## Transport a protokoly
+
+`GET` na `https://www.nike.sk/api-gw/nikeone/v1/...` vykonáva otvorená karta v Chrome for Testing
+(CDP `Runtime.evaluate` s `fetch` v kontexte stránky), nie samostatný HTTP klient. Zberač posiela
+položky `{"url", "body": null, "data", "captured_at"}` na `POST /api/ingest` brány, gzip, hlavička
+`X-Ingest-Token`. `collect_all: true` znamená **bez orezania** (`trimNike` sa nepoužije) – do brány ide
+surové telo API, takže `cdp_source.py` vidí všetky trhy, nie len `KEEP` zoznam z `nike.mjs`.
+
+Rýchlosť: `nike_rps` (predvolene 5/s, strop 10/s), pri 403/429 zberač na 30 minút zastaví a zníži strop
+na 75 %; hlásenie `__surebet_blocked` ide do brány ako stav stránky (`denied`/`rate_limited`), nie do
+balíka. Bez prihlásenia, bez cookies v repozitári.
+
+## Úvodný stav a priebežné aktualizácie
+
+Brána drží jeden `OddsStore` pre všetky stránky; package dodáva dávky cez vlastný `BatchBuilder`
+(`INFO.bookmaker`, `SOURCE="prematch"`). Prvá dávka je snapshot, ďalšie delty; `resync("prematch")`
+vynúti nový snapshot (`builder.reset()`). Zápas sa vždy posiela celý.
+
+Cena platí `PRE_MAX_AGE = 120 s` od `captured_at` odpovede, ktorá ju priniesla; `confirmed_at` je vždy
+`captured_at` (čas fetchu v prehliadači), nikdy čas spracovania v Pythone. Po `max_age` cena z arbitráže
+zmizne; `plan()` ju začne znovu chcieť. Starší capture, ktorý príde neskôr (requeue uploadu), ceny
+neprepíše – platí `captured_at` (najnovší capture na zápas/detail).
+
+## Prečo táto stratégia
+
+**Rozhodovací záznam (browser exception).** Cieľ tejto vetvy je nasadiť **existujúcich zberačov
+z main** (`tools/bet365-cdp/*.mjs`) na server spolu s bránou a inšpektorom; Niké je jednou z piatich
+stránok, ktoré ten zberač obsluhuje. Preto je v tejto vetve zber browser-dependent zámerne.
+
+Fakty, ktoré rozhodnutie podopierajú (a čo z nich nevyplýva):
+
+- Natívny adaptér pre Niké **existuje** na vetve `feat/nike-ingestion` a je tam **zdokumentovaný ako
+  funkčný anonymne** (`INTEGRATION.md`, `VERIFICATION.md` tej vetvy: NikeOne REST pre PREMATCH, push WS
+  pre LIVE, bez prihlásenia). To je dôkaz, že natívna cesta je možná – nie že je v tejto vetve hotová.
+- Vetva `feat/nike-ingestion` je **nezlúčený WIP** a má otvorenú otázku vyrovnania: Herný plán Niké
+  účinný od 1. 7. 2025, §13.3 bod 5 – vrátenie TIP-u v kombinácii s istou výhrou. Kým to nie je
+  písomne doriešené, natívna vetva nie je pripravená na produkčnú arbitráž.
+- Zber cez CDP nepotrebuje nový protokolový klient ani nové pravidlá vyrovnania: číta tie isté JSON
+  odpovede, ktoré už mapovanie pozná. Zmenšuje riziko a rozsah tejto vetvy.
+
+**Ako sa prepne na natívny zber neskôr** (bez zmeny zvyšku scannera): keď bude `feat/nike-ingestion`
+zlúčená a otázka §13.3 doriešená, `BOOKMAKERS=nike` + `INGEST_REMOTE` sa nahradí natívnym adaptérom –
+`adapter.build()` vráti `NikeAdapter()` namiesto `RemoteAdapter`, `INFO.live` sa prepne na `True`,
+`cdp_source.py` a záznam v `cdp_gateway --sites` sa odstránia. Konfigurácia scannera sa nemení.
+
+## Znovupoužité spoločné komponenty
+
+`surebet/ingestion/adapter.BatchBuilder` (epochy, snapshot/delta), `contract` (`Fixture`, `Market`,
+`Selection`, `Semantics`, `Coverage`, `Health`), `wire.RemoteAdapter` na strane scannera a `bridge` do
+arbitráže. Z vetvy `feat/nike-ingestion` je prevzaté `mapping.py` (pravidlá + dôkazy) a `prematch.py`
+(klientská vrstva NikeOne; v tejto ceste ju používajú len testy `tests_prematch.py` ako referenciu
+parsovania – produkčný zber ide cez `cdp_source.py`). Špecifické pre Niké ostáva: mapovanie natívnych
+kódov tipov a výber koreňového slugu športu z `menu` parametra URL.
+
+## Mapovanie na kontrakt
+
+Zápas = natívny `sportEventId`; trh = natívny `betId` (dvojtip navyše ako `<betId>/double`);
+výber = natívny `tip` (pri opakovanom kóde `tip/poradie`). Šport = koreňový slug z `menu` parametra
+zoznamovej URL (`/futbal` → `soccer`), pretože detail slug neobsahuje; neznámy slug = `sport=None`
+a trh sa neporovnáva. Čas začiatku = `expiration` s časovým pásmom; chýbajúci čas alebo dvojica
+účastníkov sa nedopĺňa odhadom. `confirmed_at = captured_at`, `max_age = 120 s`.
+
+| Natívny kód (PREMATCH) | Význam | Dôkaz |
+|---|---|---|
+| `361` | 1X2 celý zápas + dvojtip | Herný plán §8.2.1–2, §15.1; kódy 49/88/50 a 52/51/53 |
+| `223` | 1X2 1. polčas + dvojtip | tamtiež, period `half1` |
+| `627` | Výhra bez remízy | §14 bod 10 (pri remíze kurz 1,00) |
+| `122` | Oba tímy skórujú | §15.1, explicitné áno/nie |
+| `3675`, `507`, `623`, `624` | Počty gólov zápasu / 1. polčasu / tímu; iba polgólové čiary | §15.1, `betParams` + popisy výberov |
+| `458` | Handicap na góly, bez push | §14.3, opačné podpísané čiary účastníkov |
+| `109` | Výsledok do rozhodnutia (nie 90 minút) | §14 bod 6; scanner tento význam neporovnáva |
+
+Ostatné typy (presný výsledok, prvý gól, kombinácie, individuálne štatistiky, promo varianty, iné
+športy) sa zbierajú s `semantics=None` a dôvodom v `note`. Celé čiary, neisté znamienko handicapu
+a nezhodné kódy sa neporovnávajú.
+
+**Riziko vyrovnania (nezmenené z vetvy).** Herný plán účinný od 1. 7. 2025, §13.3 bod 5: Niké vráti
+TIP v kombinácii s istou výhrou, aj pri viacerých stávkach; vrátený TIP sa vyhodnotí podľa §13.2.
+Klauzula neuvádza výnimku ani príklad pre kombináciu s inou stávkovkou. Bez písomného potvrdenia Niké
+sa použiteľnosť na produkčnú arbitráž nepredpokladá – to je dôvod, prečo sú natívne pravidlá
+v `mapping.py` doložené, ale prevádzkové riziko ostáva otvorené.
+
+## Konfigurácia, spustenie, testy
+
+Táto vetva je browser-dependent výnimka podľa `references/architecture.md`: zber stojí na Chrome
+(Xvfb + CDP) a na `tools/bet365-cdp/main.mjs`. Bez nich adaptér nemá dáta.
+
+```bash
+# server: brána pre prematch stránky (Niké je jedna z nich)
+CDP_INGEST_TOKEN=… INGEST_REMOTE_TOKEN=… python -m surebet.cdp_gateway serve \
+    --host 127.0.0.1 --port 8780 --state-dir /var/lib/surebet-server --sites nike
+# automat (prematch profil, Xvfb :92, CDP 9223)
+SUREBET_NAME=prematch node tools/bet365-cdp/main.mjs     # config.json: sites ["nike"], collect_all true
+# scanner
+BOOKMAKERS=nike INGEST_REMOTE=nike=http://127.0.0.1:8780 INGEST_REMOTE_TOKEN=… python -m surebet.main
+# alebo bez INGEST_REMOTE (default CDP_GATEWAY_URL)
+BOOKMAKERS=nike python -m surebet.main
+```
+
+`adapter.build()` → `wire.RemoteAdapter(INFO, config.INGEST_REMOTE.get("nike") or config.CDP_GATEWAY_URL,
+config.INGEST_REMOTE_TOKEN)`. Testy:
+
+```bash
+venv/bin/python -m surebet.bookmakers.nike.tests          # CDP cesta: záznamy, plan, odmietnutia, arbitráž
+venv/bin/python -m surebet.bookmakers.nike.tests_prematch # referenčné parsovanie NikeOne (z vetvy)
+venv/bin/python -m surebet.ingestion evidence nike
+venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py nike --inspector .
+```
+
+Runtime závislosti: Python 3.11 (`requests` pre `RemoteAdapter`), Node 22 + Chrome pre zberač. `cbor2`
+sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
+
+## Ladenie
+
+- `python -m surebet.ingestion status` – pokrytie, použiteľnosť zdroja, dôvody vyradenia trhov.
+- `python -m surebet.ingestion explain nike <fixture_id>` – prečo konkrétny trh (ne)ide do arbitráže.
+- `GET /api/status` brány: `sites.nike.state`, `accepted`, `rejected{code}`, `source.age/fixtures/markets`
+  a `package` (stav z `CaptureSource.status()`: `listed`, `detailed`, `last_error`).
+- `python -m surebet.cdp_gateway sites list --state-dir …` ukáže, či stránka nie je vypnutá;
+  po ručnom vypnutí ju vráti `sites enable nike --state-dir …`, odmietnutie prístupu (403/429/…)
+  zmaže iba `sites resume nike --state-dir …` po vyriešení príčiny (bežiaca brána zmenu načíta do ~1 s).
+- Odmietnutia v balíku: `unknown_url` (iná cesta než search/extended, napr. LIVE push alebo cudzia
+  doména), `not_json`, `parse_error` (chýbajúci `captured_at`, iný event v detaile, bet mimo eventu,
+  chýbajúce polia). `__surebet_blocked`/`__surebet_state` brána zachytí skôr, než sa dostanú sem.
+- Typická porucha: `source.usable=false` + `state=silent` = automat neposiela; `plan.disabled` obsahuje
+  `nike` = stránka je operátorom vypnutá alebo ju Niké odmietlo (403/429/401).
+
+## Známe obmedzenia
+
+- **LIVE sa nezbiera** (`INFO.live=False`) – CDP zberač číta len PREMATCH endpointy.
+- `complete=True` je len vtedy, keď sa detail zhoduje s natívnym `betCount`; inak je zápas `complete=False`
+  a jeho trhy nedostanú sémantiku (fail closed).
+- Šport sa určuje z `menu` parametra zoznamovej URL; detail bez predošlého zoznamu (napr. po reštarte
+  brány) ostane so `sport=None`, kým nepríde zoznam.
+- Úplnosť katalógu nie je dokázaná: zberač prechádza štyri menu a stránkuje po `maxBoxOrder`, ale
+  `hasMoreBets` na poslednej strane nie je dôkazom, že Niké neponúka aj iné menu. `Coverage.complete=False`.
+- Promo-only event (box `superchance`) sa nesie ako špeciál/variant – zberá sa, ale bez sémantiky.
+- Zberač neposiela hlavičky ani cookies; všetko sú verejné JSON telá. Sanitizácia: `capture_summary.py --strict`.
+- Reálny beh na serveri (Xvfb + Chrome + brána + scanner) NEOVERENÝ – táto vetva ho neabsolvovala.

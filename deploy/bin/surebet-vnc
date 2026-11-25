@@ -1,0 +1,9 @@
+#!/bin/bash
+# VNC na požiadanie: surebet-vnc INŠTANCIA — len 127.0.0.1 (prístup cez SSH tunel) + heslo (surebetctl vnc on).
+set -euo pipefail
+inst="${1:?inštancia}"
+LIB=/var/lib/surebet-server
+pass="$LIB/vnc/$inst.passwd"
+[ -s "$pass" ] || { echo "Chýba $pass (vytvára ho surebetctl vnc $inst on)." >&2; exit 1; }
+exec x11vnc -display ":${XVFB_DISPLAY:?}" -auth "$LIB/x11/$inst.xauth" -localhost -rfbport "${VNC_PORT:?}" \
+  -rfbauth "$pass" -forever -shared -noxdamage -quiet

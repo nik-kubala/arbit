@@ -1,0 +1,288 @@
+"""Synottip (sport.synottip.sk) -> kontrakt zbernej vrstvy: každý zápas, trh a výsledok; význam len tam, kde je doložený.
+
+Čisté funkcie bez siete a hodín. Vstup sú rovnaké tvary ako u Tiposu (`surebet.bookmakers.tipos.api`
+`decode`/`walk`): protobuf strom kategórií + GameGroups (PRE-MATCH) a JSON (LIVE index aj LIVE detail).
+Semantika Tiposu (športové ID, tipové názvy) sa prenášať nesmie – kľúčom je ľudské meno športu
+z natívneho katalógu (LanguageID=17: `Futbal`, `Hokej`, …), ktoré volajúci dodáva.
+
+Natívny tvar (doložené v fixtures 2026-11-17 a app.min.js):
+- jeden trh kontraktu = jeden `Detail`; natívny typ = číslo pred „d“ v `Game.ID` („19d480270854“ -> „19“);
+  viacčiarové typy majú holé „25“ a viac detailov;
+- `OfferItemState`: None=0, Created=1, Opened=2, Suspended=3, Closed=4 (app.min.js). PRE-MATCH protobuf
+  `State` neobsahuje vôbec – v ponuke je kurz podľa `Rate` (UI kreslí tlačidlo len pri `Rate > 1`), stav
+  „open“ predvolený. LIVE JSON má `State` na zápase, trhu (game) aj výsledku;
+- kurz mimo ponuky = `Rate` 0/1 (a v LIVE aj `State` 3): Selection so statusom suspended a price None,
+  pôvodná hodnota v `extra` – kurz sa nikdy nestráca a nikdy sa nedáva do arbitráže.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Any, Iterable, Mapping
+
+from ...ingestion.contract import (CLOSED, HANDICAP, OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER,
+                                   Fixture, Market, Selection, Semantics)
+
+# Ľudské meno športu z katalógu (GetWebStandardCategories aj LIVE index menujú rovnako) -> šport scannera.
+# e- varianty (eFutbal, eHokej …) a športy mimo tabuľky sa stále zbierajú, len bez športu scannera.
+SPORTS: dict[str, str] = {"Futbal": "soccer", "Hokej": "icehockey", "Tenis": "tennis", "Basketbal": "basketball",
+                          "Volejbal": "volleyball", "Stolný tenis": "tabletennis", "Hádzaná": "handball"}
+SCORE_SPORTS = {"soccer"}       # skóre „1:2“ -> „1-2“ len tam, kde sa porovnáva s inými zdrojmi (matcher)
+URL_LIVE = "https://sport.synottip.sk/live/live-zapas/{}"   # jediná URL doložená NAVIGÁCIOU v HAR zázname
+NAMES, OVER_UNDER, LINES = "names", "over_under", "handicap"
+# OfferItemState z app.min.js: 0 None, 1 Created, 2 Opened, 3 Suspended, 4 Closed (LIVE game aj kurz).
+# Created (1) sa správa ako pozastavený – kurzy ešte nie sú v predaji; PRE-MATCH proto stav ne posiela.
+_OPEN_STATES, _CLOSED_STATE = (0, 2), 4
+
+_HP = "herný plán SYNOTtip 2026 (č. 000347/2026, synottip.sk/herny-plan)"
+E_REG = f"{_HP} čl. 15.2: oficiálny výsledok = dosiahnutý na ihrisku v základnej hracej dobe (bez predĺženia)"
+E_HC = f"{_HP} čl. 14.16: náskok z názvu sa pripočítava k výsledku dosiahnutému na ihrisku " \
+        f"vo vopred stanovenej hracej dobe"
+E_OT = f"názov typu výslovne „vrátane predĺženia (a nájazdov)“ – jediné vyhodnotenie, ktoré počíta aj " \
+       f"predĺženie (výnimka z {_HP} čl. 15.2); dvojcestný 1/2"
+E_2WAY = f"{_HP} čl. 8 písm. I.a: stávková udalosť s dvoma možnými výsledkami (tenis, sety; bez remízy)"
+E_PART = f"{_HP} čl. 8 písm. I.d: výsledok dielčej časti zápasu („1. polčas“)"
+
+_1X2 = {"1": "home", "0": "draw", "2": "away"}        # synottip label remízy je „0“ (Tipos mal „x“)
+_12 = {"1": "home", "2": "away"}
+_OU_RE = re.compile(r"^(pod|nad) \(([+-]?\d+(?:\.\d+)?)\)$")      # „Pod (2.5)“ / „Nad (2.5)“
+_HC_RE = re.compile(r"^tím ([12]) \(([+-]?\d+(?:\.\d+)?)\)$")    # „Tím 1 (-1.5)“ / „Tím 2 (+1.5)“
+_SIDE = {"pod": "under", "nad": "over", "1": "home", "2": "away"}
+
+
+@dataclass(frozen=True)
+class Rule:
+    semantics: Semantics             # bez čiary; pri totals/handicape ju doplní classify() z výsledkov
+    name: str                        # presný názov typu (casefold); „{…}“ = meno tímu zo zápasu
+    evidence: str                    # KDE je ohlásený význam (herný plán, pole v dátach, záznam)
+    roles: Mapping[str, str] | None = None   # NAMES: názov výsledku (casefold) -> rola
+    shape: str = NAMES
+
+
+def _r(family: str, way: int, evidence: str, name: str, roles: Mapping[str, str] | None = None, shape: str = NAMES,
+       period: str = "match", scope: str = REGULATION, unit: str | None = None, side: str | None = None) -> Rule:
+    return Rule(Semantics(family, way, period, scope, unit, side=side), name, evidence, roles, shape)
+
+
+# (meno športu, natívny typ) -> pravidlo. Len kombináce s doloženým vyhodnotením v HP 2026 a presnou
+# názvovou sadou výsledkov v záznamoch; všetko ostatné ostáva bez významu s dôvodom (KNOWN_UNMAPPED/UNVERIFIED).
+RULES: dict[tuple[str, str], Rule] = {
+    ("Futbal", "19"): _r(WINNER, 3, f"{E_REG}; záznam: Zápas 1/0/2", "zápas", _1X2),
+    ("Futbal", "24"): _r(HANDICAP, 2, f"{E_HC} (futbal: góly)", "handicap", shape=LINES, unit="goals"),
+    ("Futbal", "25"): _r(TOTALS, 2, f"{E_REG}; záznam: Pod (x)/Nad (x) počtu gólov", "celkový počet gólov",
+                         shape=OVER_UNDER, unit="goals"),
+    ("Futbal", "27"): _r(TOTALS, 2, f"{E_REG}; tím1 = domáci („ - “ v názve zápasu)", "tím1 celkový počet gólov",
+                         shape=OVER_UNDER, unit="goals", side="home"),
+    ("Futbal", "28"): _r(TOTALS, 2, f"{E_REG}; tím2 = hostia", "tím2 celkový počet gólov", shape=OVER_UNDER,
+                         unit="goals", side="away"),
+    ("Futbal", "64"): _r(WINNER, 3, f"{E_PART}; záznam: 1/0/2", "1. polčas", _1X2, period="half1"),
+    ("Futbal", "69"): _r(TOTALS, 2, f"{E_PART}: góly 1. polčasu (bez nadstavenia)", "1. polčas - počet gólov",
+                         shape=OVER_UNDER, period="half1", unit="goals"),
+    ("Hokej", "19"): _r(WINNER, 3, f"{E_REG}; záznam: Zápas 1/0/2 (tri výsledky, lebo remíza po 60 min)", "zápas", _1X2),
+    ("Hokej", "24"): _r(HANDICAP, 2, f"{E_HC} (hokej: góly, 60 min)", "handicap", shape=LINES, unit="goals"),
+    ("Hokej", "25"): _r(TOTALS, 2, f"{E_REG}; góly v 60 min (variant „vrátane predĺženia“ je iný typ)",
+                        "celkový počet gólov", shape=OVER_UNDER, unit="goals"),
+    ("Hokej", "100"): _r(WINNER, 2, E_OT, "víťaz (vrátane predĺženia a nájazdov)", _12, scope=OVERTIME),
+    ("Basketbal", "19"): _r(WINNER, 3, f"{E_REG}; basketbal: remíza po predĺžení nie je možná, „Zápas“ je 40 min",
+                            "zápas", _1X2),
+    ("Basketbal", "13"): _r(WINNER, 2, E_OT, "víťaz (vrátane predĺženia)", _12, scope=OVERTIME),
+    ("Basketbal", "182"): _r(HANDICAP, 2, f"{E_OT} (basketbal: body)", "handicap (vrátane predĺženia)",
+                             shape=LINES, scope=OVERTIME, unit="points"),
+    ("Hádzaná", "19"): _r(WINNER, 3, f"{E_REG}; hádzaná: riadny čas", "zápas", _1X2),
+    ("Hádzaná", "24"): _r(HANDICAP, 2, f"{E_HC} (hádzaná: góly)", "handicap", shape=LINES, unit="goals"),
+    ("Hádzaná", "25"): _r(TOTALS, 2, f"{E_REG}; hádzaná: góly", "celkový počet gólov", shape=OVER_UNDER,
+                          unit="goals"),
+    ("Tenis", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po predpísaných setoch", "víťaz zápasu", _12,
+                       scope="na"),
+    ("Volejbal", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope="na"),
+    ("Stolný tenis", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope="na"),
+}
+# Typy, ktoré poznáme, ale zámerne neklasifikujeme – dôvod sa objaví v prehľade pokrytia.
+KNOWN_UNMAPPED: dict[str, str] = {
+    "20": "dvojtip (10/12/02): herný plán SYNOTtip vyhodnotenie nedefinuje",
+    "21": "stávka bez remízy (1/2): herný plán menuje (čl. 8 písm. I.d), vyhodnotenie nedefinuje",
+    "22": "jednočiarový trojcestný handicap (Tím 1/Remíza/Tím 2): scanner ho neporovnáva",
+    "36": "obaja dajú gól (Áno/Nie): herný plán vyhodnotenie nedefinuje",
+    "44": "1x2 a celkový počet gólov – kombinovaný trh, scanner neporovnáva",
+    "45": "presný výsledok – scanner neporovnáva",
+    "2629": "Safebet 2+ (herný plán čl. 15.6/15.8): rieši sa aj predčasne, nie je porovnateľný",
+    "478": "bez stávky na tím (Remíza/Tím X): vyhodnotenie nedefinované",
+    "479": "bez stávky na tím (Remíza/Tím X): vyhodnotenie nedefinované",
+    "443": "karty (ŽK=1, ŽK/ČK=2, ČK=2 podle HP čl. 14.17): scanner karty neporovnáva",
+    "445": "karty (ŽK=1, ŽK/ČK=2, ČK=2 podle HP čl. 14.17): scanner karty neporovnáva",
+    "2465": "karty - handicap (HP čl. 14.17): scanner karty neporovnáva",
+    "209": "rohy: scanner neporovnáva",
+    "212": "rohy: scanner neporovnáva",
+    "211": "rohy - handicap: scanner neporovnáva",
+}
+UNVERIFIED = "typ trhu nie je overený"
+
+
+def _norm(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "").replace("\xa0", " ")).strip().casefold()
+
+
+def type_of(game: Mapping[str, Any]) -> str:
+    """Natívny typ trhu: „19d480270854“ -> „19“, „25“ -> „25“ (viacriadkový typ bez variantu)."""
+    return str(game.get("ID") or "").split("d", 1)[0]
+
+
+def classify(sport: str, type_id: str, name: str, odds: list[Mapping[str, Any]]
+             ) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """-> (význam, TipID -> rola, dôvod chýbajúceho významu). Pri každej pochybnosti vráť dôvod."""
+    rule = RULES.get((sport, type_id))
+    if rule is None:
+        return None, {}, KNOWN_UNMAPPED.get(type_id, UNVERIFIED)
+    if _norm(name) != rule.name:
+        return None, {}, "názov typu trhu nesedí s pravidlom"
+    ids = [str(o.get("TipID")) for o in odds]
+    names = [_norm(o.get("Name")) for o in odds]
+    if len(set(ids)) != len(ids) or len(set(names)) != len(names):
+        return None, {}, "duplicitné výsledky"
+    if rule.shape == NAMES:
+        if set(names) != set(rule.roles or ()):
+            return None, {}, "neočakávaná sada výsledkov"
+        return rule.semantics, {i: rule.roles[n] for i, n in zip(ids, names)}, None
+    pattern = _OU_RE if rule.shape == OVER_UNDER else _HC_RE
+    roles: dict[str, str] = {}
+    lines: dict[str, float] = {}
+    for tip, text in zip(ids, names):
+        hit = pattern.match(text)
+        if hit is None or _SIDE[hit.group(1)] in lines:
+            return None, {}, "neočakávané výsledky"
+        roles[tip] = _SIDE[hit.group(1)]
+        lines[roles[tip]] = float(hit.group(2))
+    if rule.shape == OVER_UNDER:
+        if set(lines) != {"over", "under"} or lines["over"] != lines["under"]:
+            return None, {}, "chýba strana alebo rôzne čiary"
+        return replace(rule.semantics, line=lines["over"]), roles, None
+    if set(lines) != {"home", "away"} or lines["home"] != -lines["away"]:
+        return None, {}, "handicap strán nie je zrkadlový"
+    return replace(rule.semantics, line=lines["home"] + 0.0), roles, None      # + 0.0: -0.0 -> 0.0
+
+
+def _status(*states: Any) -> str:
+    """Najhorší zo stavov OfferItemState; nezadaný stav (PRE-MATCH ho neposiela) = None = open.
+    Closed víťazí nad Suspension; neznámy stav > 4 sa správa ako pozastavený."""
+    out = OPEN
+    for s in states:
+        s = 0 if s is None else s
+        if s == _CLOSED_STATE:
+            return CLOSED
+        if s not in _OPEN_STATES:
+            out = SUSPENDED
+    return out
+
+
+def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
+    """Kurz mimo ponuky (Rate 0/1, v LIVE aj State 3) = price None, originál v extra."""
+    rate, state = raw.get("Rate"), raw.get("State")
+    ok = isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 1
+    price = round(float(rate), 3) if ok else None          # protobuf float32: 1.5299999713897705 -> 1.53
+    extra = {k: v for k, v in (("state", None if state is None or state in _OPEN_STATES else state),
+                               ("rate", None if ok else rate)) if v is not None}
+    return Selection(str(raw.get("TipID")), str(raw.get("Name") or ""), price, _status(state), role, extra)
+
+
+def market(sport: str, group: Mapping[str, Any], game: Mapping[str, Any], detail: Mapping[str, Any],
+           transport: str) -> Market:
+    type_id, name = type_of(game), str(game.get("Name") or detail.get("Name") or "")
+    odds = list(detail.get("OddsList") or ())
+    sem, roles, note = classify(sport, type_id, name, odds)
+    pairs = [("game", game.get("ID")), ("group", group.get("Name")), ("line_number", detail.get("LineNumber")),
+             ("suspended", detail.get("Suspended"))]
+    pairs += [(k + "_state", v) for k, v in (("game", game.get("State")), ("detail", detail.get("State")))
+              if v not in (None, 2)]
+    extra = {k: v for k, v in pairs if v}
+    status = _status(game.get("State"), detail.get("State"), 3 if detail.get("Suspended") else 0)
+    return Market(str(detail.get("ID")), name, tuple(selection(o, roles.get(str(o.get("TipID")))) for o in odds),
+                  type_id=type_id, status=status, semantics=sem, note=note, transport=transport, extra=extra)
+
+
+def _markets(sport: str, event: Mapping[str, Any], transport: str) -> tuple[Market, ...]:
+    """Všetky detaily zápasu; opakované detaily (rovnaké ID v Skupine NOVÉ) sa berie prvý výskyt."""
+    seen: set = set()
+    out = []
+    for group in event.get("GameGroups") or ():
+        for game in group.get("Games") or ():
+            for detail in game.get("Details") or ():
+                if detail.get("ID") is None or detail["ID"] in seen:
+                    continue
+                seen.add(detail["ID"])
+                out.append(market(sport, group, game, detail, transport))
+    return tuple(out)
+
+
+def _teams(name: str) -> tuple[str | None, str | None]:
+    """„Domáci - Hostia“; dlhodobé stávky (bez „ - “) a pseudo riadky (prázdne meno) nemajú tímy."""
+    parts = name.split(" - ")
+    if len(parts) != 2 or not all(p.strip() for p in parts):
+        return None, None
+    return parts[0].strip(), parts[1].strip()
+
+
+def _start(raw: Any) -> float | None:
+    """PRE-MATCH `Date` je protobuf {Value: ms}; LIVE má ISO reťazec s offsetom."""
+    if isinstance(raw, Mapping):
+        value = raw.get("Value")
+        return value / 1000 if isinstance(value, (int, float)) else None
+    try:
+        return datetime.fromisoformat(str(raw)).timestamp()
+    except ValueError:
+        return None
+
+
+def prematch(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], *, confirmed_at: float,
+             max_age: float, complete: bool = True) -> Fixture:
+    """Zápas z protobuf stromu (zoznam alebo plný detail, dekóder volá adaptér). `path` = kategórie
+    [šport, krajina, súťaž …] z `walk()`; `sport` = ľudské meno športu z katalógu/sport root (nie ID).
+    Úplnosť vypočíta z `DetailCount`: ak ho stávkovka deklaruje a počet detailov nesedí, complete=False.
+    PRE-MATCH URL pattern nie je v HAR doložený – nevyhovuje zavádzať guess, url=None."""
+    name = str(event.get("Name") or "")
+    home, away = _teams(name)
+    markets = _markets(sport, event, "rest:event")
+    league = path[1:]
+    declared = event.get("DetailCount")
+    # syntetický riadok bez trhov (pseudo „Zápasy“): DetailCount chýba -> úplnosť ponechaj volajúcemu.
+    # (LIVE zrkadlí ten istý vzorec: deklarované 0 pri doručených 0 trhoch nie je dôkaz ponuky.)
+    complete = complete and (declared is None or declared > 0 and declared == len(markets))
+    extra = {k: v for k, v in (("category_id", event.get("CategoryId")), ("is_live", event.get("IsLive")),
+                               ("statistics_id", event.get("StatisticsExternalId"))) if v}
+    return Fixture(
+        id=str(event.get("Id")), name=name, sport_raw=sport, confirmed_at=confirmed_at, max_age=max_age,
+        markets=markets, sport=SPORTS.get(sport),
+        competition=" / ".join(str(b.get("Name")) for b in league if b.get("Name")),
+        competition_id=str(league[-1]["Id"]) if league and league[-1].get("Id") else None,
+        home=home, away=away, start=_start(event.get("Date")), live=False, complete=complete,
+        declared_markets=declared, status=OPEN, url=None, extra=extra)
+
+
+def live(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], *, confirmed_at: float,
+         max_age: float, complete: bool, transport: str = "rest:live") -> Fixture:
+    """LIVE index alebo SignalR snímka; transport dodáva volajúci, nie obsah správy."""
+    name = str(event.get("Name") or "")
+    home, away = _teams(name)
+    scanner_sport = SPORTS.get(sport)
+    markets = _markets(sport, event, transport)
+    declared = event.get("DetailsCount")
+    # 0 deklarovaných aj 0 doručených trhov v LIVE indexe = medzera dát (HAR: prázdne GameGroups
+    # znamenalo zmiznutý zoznam trhov bežiaceho zápasu, nie zápas bez ponuky) -> nie je úplný.
+    complete = complete and type(declared) is int and declared > 0 and declared == len(markets)
+    main = next((r for r in event.get("Results") or () if isinstance(r, dict) and r.get("MainResult")), {})
+    score = main.get("Score")
+    score = score.replace(":", "-", 1) if scanner_sport in SCORE_SPORTS and isinstance(score, str) and ":" in score \
+        else (score if isinstance(score, str) else None)
+    extra = {k: v for k, v in (("state", event.get("State")), ("state_name", event.get("StateName")),
+                               ("score", main.get("Score")), ("external_id", event.get("ExternalID")),
+                               ("sport_ext_id", event.get("SportExtId")), ("region_ext_id", event.get("RegionExtId")),
+                               ("tournament_ext_id", event.get("TournamentExtId")),
+                               ("cat_ids", event.get("CatIds")), ("discipline_id", event.get("DisciplineID")))
+              if v is not None and v != []}
+    return Fixture(
+        id=str(event.get("ID")), name=name, sport_raw=sport, confirmed_at=confirmed_at, max_age=max_age,
+        markets=markets, sport=scanner_sport, competition=" / ".join(str(b.get("Name")) for b in path
+                                                                    if b.get("Name")) or str(event.get("CategoryPath") or ""), home=home,
+        away=away, start=_start(event.get("Date")), live=True, status=_status(event.get("State")),
+        complete=complete, declared_markets=declared, url=URL_LIVE.format(event.get("ID")), score=score,
+        clock=str(event.get("StateName") or "") or None, extra=extra)

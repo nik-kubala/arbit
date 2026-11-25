@@ -97,12 +97,16 @@ export class Tab {
   }
   // Bet365 je jedna stránka s adresou za #: zmena adresy samotného # stránku nenačíta nanovo a SPA ju niekedy vráti späť
   // (10. 11. naživo: karta po navigate zostala na predošlej adrese). Preto vždy cez prázdnu stránku -> vždy čisté načítanie.
-  async navigate(url) {
+  // `stop()` (zákaz plánu / miestny / ukončenie) sa overí tesne pred cieľovou adresou – prázdna stránka a pauza
+  // trvajú, zákaz mohol prísť medzitým. Vráti false = stránka kancelárie sa neotvorila.
+  async navigate(url, stop = null) {
     const blank = await this.s.send('Page.navigate', {url: 'about:blank'}, 15000);
     if (blank.errorText) throw new Error(blank.errorText);
     await new Promise(r => setTimeout(r, 150));
+    if (stop && stop()) return false;
     const r = await this.s.send('Page.navigate', {url}, 30000);
     if (r.errorText) throw new Error(r.errorText);
+    return true;
   }
   // Kliknutie myšou na miesto v stránke (len nadpis zavretého trhu – rozbalenie; nikdy kurz, tiket ani účet).
   async click(x, y) {

@@ -11,6 +11,12 @@ p { line-height: 1.4; }
 </style>
 <h1>Bet365 – pasívny zber</h1>
 <p>Číta iba verejné odpovede otvorených kariet. Nevytvára požiadavky na kurzy, odbery ani stávky.</p>
+<article>
+  <label><input type="checkbox" id="auto"> Automatický režim (server)</label>
+  <p id="auto-hint">Zapne zber na každej novej Bet365 karte bez ručného kliknutia. Voľba prežije reštart
+    prehliadača; vypnutím sa odpoja všetky automaticky zberané karty.</p>
+  <p id="auto-block" role="alert" hidden></p>
+</article>
 <div id="tabs" aria-live="polite">Načítavam karty…</div>
 <p id="message" role="status"></p>
 <p>Po zapnutí raz ručne obnovte kartu. Zapnutý zber neznamená potvrdenú čerstvosť cien.</p>

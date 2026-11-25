@@ -71,7 +71,7 @@ export class DoxxCollector extends NikeCollector {
         if (job[1] === 'list') {
           this.listAtBy[job[2]] = this.d.now();
           const d = await this.get(listReq(job[2]));
-          if (d) { this.stat.lists++; if (job[2] === 'TD' || job[2] === 'TM') { this.counts = this.counts || {}; this.counts[job[2]] = new Set((d.EventChanceTypes || []).map(c => c.EventID)).size; this.stat.events = Object.values(this.counts).reduce((a, b) => a + b, 0); } }
+          if (d) { this.stat.lists++; if (job[2] === 'TD' || job[2] === 'TM') { const cts = d.EventChanceTypes; this.counts = this.counts || {}; this.counts[job[2]] = new Set((Array.isArray(cts) ? cts : Object.values(cts || {})).map(c => c && c.EventID)).size; this.stat.events = Object.values(this.counts).reduce((a, b) => a + b, 0); } }
         } else await this.detail(job[2]);
       }
     } catch (e) { this.stat.err = String(e && e.message || e).slice(0, 80); }

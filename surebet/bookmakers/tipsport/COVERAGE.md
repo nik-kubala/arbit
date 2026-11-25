@@ -4,7 +4,7 @@ Posledné meranie: 23. 11. 2026 · zdroj čísel: záznamy vo `surebet/tipsport_
 
 ## Zhrnutie
 
-Mapovanie je dokázané na záznamoch: všetkých 113 zápasov LE snímky, 111 po prehratí 65 udalostí, 286 trhov a 622 výberov prejde do kontraktu bez straty a 118 trhov dostane doložený význam (17 typov). Do arbitráže sa z LIVE záznamu dostane 35 zápasov / 104 trhov / 215 kurzov, v druhej nezávislej LIVE relácii 67 / 207 / 425. Predzápasové snímky (detail, TOP, päť ponúk) sa mapujú tiež bez straty, ale zdroj je zámerne nepoužiteľný, takže z nich do arbitráže nevstúpi nič. Proti skutočnej stránke nebolo nič z tohto overené a LIVE snímka LMEG obsahuje len 2–6 z desiatok trhov, ktoré stávkovka pri zápase uvádza – to je nameraná medzera, nie úplnosť.
+Mapovanie je dokázané na záznamoch: všetkých 113 zápasov LE snímky, 111 po prehratí 65 udalostí, 286 trhov a 622 výberov prejde do kontraktu bez straty a 118 trhov dostane doložený význam (17 typov). Do arbitráže sa z LIVE záznamu dostane 35 zápasov / 104 trhov / 215 kurzov, v druhej nezávislej LIVE relácii 67 / 207 / 425. Predzápasové snímky (detail, TOP, päť ponúk) sa mapujú tiež bez straty, ale natívna predzápasová vetva je zámerne nepoužiteľná, takže z nej do arbitráže nevstúpi nič. Druhý producent `prematch-cdp` (CDP brána) tie isté predzápasové dáta doručuje ako použiteľný zdroj: detail `8424987` dá 14 trhov / 40 výberov, z toho 2 trhy / 6 kurzov do arbitráže. Proti skutočnej stránke nebolo nič z tohto overené a LIVE snímka LMEG obsahuje len 2–6 z desiatok trhov, ktoré stávkovka pri zápase uvádza – to je nameraná medzera, nie úplnosť.
 
 ## Overené športy, súťaže, zápasy a trhy
 
@@ -22,11 +22,11 @@ Tabuľka je výstup `python -m surebet.ingestion evidence tipsport` bez úprav (
 | prematch/offers/supersport_20.json | 21 (0) | 1 | 3 | 42 | 1 | 105 (92) | 21 (1) | 17 / 17 / 51 |
 
 Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
-
 - LIVE `entities+odds+updates`: 9 natívnych športov, z toho `16`→soccer, `188`→esports, `23`→icehockey, `40`→tabletennis, `43`→tennis, `7`→basketball a `18`/`37`/`88` nezmapované (golf, snooker, bedminton). Kľúče v arbitráži: `h2h` 30, `games_totals` 20, `set1_h2h` 11, `set2_h2h` 10, `set1_games_totals` 8, `set2_games_totals` 8, `set2_pts_totals` 3, `1h_h2h` 2, `h2h_regtime` 2, `set1_pts_totals` 2, `set4_pts_totals` 2, `pts_ah` 1, `pts_totals` 1, `q2_h2h` 1, `q2_pts_totals` 1, `set3_h2h` 1, `set3_pts_totals` 1. Vyradené zápasy: `no_engine_markets` 24, `sport_unmapped` 5, `fixture_closed` 4. Vyradené trhy: `unclassified` 76, `market_suspended` 14. Najčastejšie neklasifikované typy: `WINNER_GAME` 22×, `ASIAN_TOTAL_WHOLE_MATCH_GOALS` 15×, `XTH_GOAL` 13×, `WINNER_3W_2W_2W_3U` 12× (ešporty majú len 1/2), `ASIAN_TOTAL_QUARTER_POINTS` 5× a `ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS` 5× (ešporty bez jednotky).
 - Druhá LIVE relácia `live_capture_2026-11-05.jsonl`: 100 zápasov, 328 trhov, 691 výberov, 225 trhov so sémantikou, do arbitráže 67/207/425. Nezávislá od prvej snímky (iný čas, iné zápasy) – potvrdzuje, že mapovanie nie je našité na jednu snímku (volleyball setové trhy má len táto relácia).
 - Detail `8424987` (hádzaná): 9 tabuliek → 14 trhov / 40 buniek; klasifikované 2 trhy (typ `WINNER_3W`: 1X2 a dvojitá šanca), do arbitráže 2 trhy / 6 kurzov (`h2h_regtime`, `dc` – dvojtip riadneho času; engine ho od 24. 11. 2026 berie vo všetkých športoch s remízou, samostatne iba v pokrytí osi rozdielu skóre).
 - Ponuky: hádzaná `competition_6021` 8 zápasov → 8 trhov v arbitráži, `competition_9703` 5 → 5, `supersport_20` 21 → 17, ešporty `esporty_188` 54 zápasov → 49, florbal `florbal_14` 8 zápasov → 0 (`sport_unmapped`). TOP 29 zápasov → 0 (nemá identitu typu trhu).
+- CDP zdroj `prematch-cdp` (testy `tests_cdp.py`, rovnaké fixtures, iná cesta): detail `8424987` → 1 zápas / 14 trhov / 40 výberov, `complete=True`, `max_age` 300 s; zoznam `supersport_20` → 21 zápasov / 42 trhov / 105 buniek, `complete=False` (prehľad). Mapovanie dá tie isté `matchId`/`eventId`/`oppId` aj kurzy ako natívna vetva (test `test_cdp_matches_native_hub_ids_and_prices`), takže čísla v tabuľke platia aj pre CDP. Namerané cez `bridge.export` pri čase záznamu: samotný detail = 1 zápas / 2 trhy / 6 kurzov (`h2h_regtime`, `dc`), samotný zoznam = 17 zápasov / 17 trhov / 51 kurzov (4 zápasy `no_engine_markets`, 21 trhov `unclassified`, 4 `market_suspended`), oboje spolu = 17 zápasov / 18 trhov / 54 kurzov – detail prepíše ceny toho istého zápasu zo zoznamu (2 trhy namiesto 1); po `max_age` detailu slovo berie novší zoznam, aby zápas neuviazol v `stale` (test `test_cdp_stale_detail_yields_to_newer_list_but_stays_wanted`).
 
 ## Dôkazy úplnosti
 
@@ -46,14 +46,16 @@ Detail záznamov, ktorý tabuľka nezobrazuje (rovnaký príkaz):
 | Ostatné LIVE event tables (server ich deklaruje) | **nie** | vyžadujú per-zápasový detail/socket; meraná medzera, nie tichý výpadok |
 | Prémiové trhy (totaly, handicapy, sety, gamy, hráčske) | čiastočne: sety/gamy/štvrtiny a basketbalové body vč. predĺženia majú význam; ostatné bez | chýba dôkaz o rozsahu (riadny čas vs. predĺženie) alebo o jednotke; `KNOWN_UNMAPPED`/`note` pri každom type |
 | 18 nemapovaných športov | áno, `sport_unmapped` | scanner ich nemá (florbal, futsal, box, golf, snooker…) |
-| PREMATCH katalóg, ponuky, TOP, detail | áno, snímky | zdroj je nepoužiteľný, do arbitráže nevstupuje |
+| PREMATCH katalóg, ponuky, TOP, detail (natívna vetva) | áno, snímky | zdroj je nepoužiteľný, do arbitráže nevstupuje |
+| PREMATCH detail a ponuka (CDP zdroj `prematch-cdp`) | áno, celé trhy detailu aj ceny ponuky | detail je úplný (`complete=True`, `prices` pre všetky trhy); ponuka je prehľad (`complete=False`, len jeden trh na zápas), takže jej ceny vstupujú do arbitráže, ale nesmú sa považovať za úplnú ponuku |
 | Stávkové karty, tikety, prihlásenie | **nie** | mimo verejných dát a mimo pravidiel repozitára |
 | Historické kurzy | **nie** | adaptér drží len posledný stav |
 
 ## PREMATCH a LIVE
 
 - **LIVE:** zbiera sa z LE/LMEG snímok a verziovaných LE/LMEG udalostí cez receiver; záznam je dôkaz pre mapovanie aj pre kontinuitu (medzera verzie → STALE, test `test_update_stream_replay`). Živý beh nebol meraný.
-- **PREMATCH:** zbiera sa z REST snímok (`v6/sports`, `v1/matches/top`, `v2/offer`, `v3/matches/<built-in function id>`); záznamy dokazujú tvary a počty, nie kontinuitu. Zdroj je preto vždy `usable=false` a do arbitráže nevstúpi ani jeden predzápasový kurz.
+- **PREMATCH:** zbiera sa z REST snímok (`v6/sports`, `v1/matches/top`, `v2/offer`, `v3/matches/<id>`); záznamy dokazujú tvary a počty, nie kontinuitu. Zdroj je preto vždy `usable=false` a do arbitráže nevstúpi ani jeden predzápasový kurz.
+- **PREMATCH cez CDP (`prematch-cdp`):** tie isté endpointy (`v2/offer`, `v3/matches/{id}`) čítané Chrome kartou zberača. Každý detail je úplná snímka trhov zápasu, preto je zdroj použiteľný, `complete=True`, `max_age` 300 s a do arbitráže vstupujú jeho klasifikované trhy. Zoznam ponuky je prehľad (`complete=False`, `declared_markets` z `countEventTables`), takže sám o sebe ceny do arbitráže neprinesie. Živý beh nebol meraný.
 
 ## Čerstvosť a obnova
 
@@ -92,8 +94,9 @@ Všetkých 5 profilov Tipsportu zostáva na `unverified`; žiadna kombinácia ni
 ## Neznáme, medzery a nepodporované
 
 - **NEOVERENÉ:** správanie živej stránky (limity, 401/403/429, WS handshake), rýchlosť a úplnosť LIVE snímky v čase, či zápas prejde PREMATCH→LIVE s tým istým `matchId`, či PREMATCH `pagination.nextPage` niekedy platí, význam `count`/`treeAvailable` v katalógu, `dateClosed` pri LIVE (začiatok vs. uzávierka).
-- **Nepodporované:** per-zápasové detailové kanály, merací režim kapacity,historické kurzy, stávkové karty; PREMATCH v arbitráži; futbalové/hokejové totaly a handicapy, hráčske trhy; `refresh`/`boost` pred odoslaním tipu.
-- **Medzery, ktoré adaptér hlási v `gaps`:** LIVE snímka obsahuje len trhy zobrazené na stránke (nie všetky `countEventTables`), zápasy pred začiatkom sa neexportujú, PREMATCH je nepoužiteľný, TOP nemá identitu typu trhu, stránkovanie ponuky nie je overené.
+- **Nepodporované:** per-zápasové detailové kanály, merací režim kapacity, historické kurzy, stávkové karty; futbalové/hokejové totaly a handicapy, hráčske trhy; `refresh`/`boost` pred odoslaním tipu. Natívna predzápasová vetva receivera do arbitráže nevstupuje (kontinuita nepotvrdená); predzápasové ceny do arbitráže dodáva iba `prematch-cdp`.
+- **Medzery, ktoré adaptér hlási v `gaps`:** LIVE snímka obsahuje len trhy zobrazené na stránke (nie všetky `countEventTables`), zápasy pred začiatkom sa neexportujú, natívny PREMATCH je nepoužiteľný, TOP nemá identitu typu trhu, stránkovanie ponuky nie je overené. CDP zdroj hlási vlastné medzery: zoznam je len prvý tab a stránka, úplné trhy dáva len detail, LIVE sa v ňom nezbiera (patrí receiveru).
+- **CDP: NEOVERENÉ** – správanie živej stránky pri `v2/offer`/`v3/matches/{id}` (limity, 401/403, či detail niekedy vráti menej tabuliek než `countEventTables`), kontinuita predzápasových detailov a to, či Chance posiela tie isté trhy. V zázname `8424987` sedí 9 tabuliek detailu s `countEventTables` 9 v ponuke.
 - **Predzápasový detail bez `countEventTables`:** detail odpoveď počet trhov neuvádza, preto `declared_markets=None` a úplnosť sa opiera o to, že detail je autoritatívny zoznam tabuliek.
 
 ## Ako meranie zopakovať
@@ -101,9 +104,33 @@ Všetkých 5 profilov Tipsportu zostáva na `unverified`; žiadna kombinácia ni
 ```bash
 cd <repo>
 ./venv/bin/python -m surebet.bookmakers.tipsport.tests      # mapovanie, kontinuita, arbitráž, legacy zhoda
+./venv/bin/python -m surebet.bookmakers.tipsport.tests_cdp  # CDP zdroj: zoznam/detail, čerstvosť, proveniencia, most, dva producenti, zámok
 ./venv/bin/python -m surebet.ingestion evidence tipsport    # tabuľka vyššie
 ./venv/bin/python -m surebet.ingestion evidence tipsport | diff - /tmp/tipsport-evidence.txt   # kontrola, či sa nič nezmenilo
-cd <repo> && ./venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py tipsport
+cd <repo> && ./venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py tipsport --inspector .
+```
+
+CDP čísla v „Overené športy…“ sa prepočítajú takto (bez siete, pri čase záznamu):
+
+```bash
+./venv/bin/python - <<'PY'
+from surebet.bookmakers.tipsport import tests_cdp as t
+from surebet.bookmakers.tipsport.cdp_source import CaptureSource
+from surebet.bookmakers.tipsport import INFO
+from surebet.ingestion.store import OddsStore
+from surebet.ingestion import bridge
+now = t.CAPTURE_AT
+for name, ups in (("detail", [t._detail()]), ("list", [t._list()]), ("both", [t._detail(), t._list()])):
+    src = CaptureSource(clock=lambda: now)
+    for up in ups:
+        src.accept(up)
+    store = OddsStore()
+    for batch in src.collect():
+        store.apply(batch)
+    events, rep = bridge.export(store, INFO.bookmaker, False, now)
+    print(name, len(events), sum(len(e.markets) for e in events),
+          sum(len(q) for e in events for m in e.markets.values() for q in m.values()), dict(rep.fixture_rejections))
+PY
 ```
 
 Tabuľku v tomto dokumente obnov po každej zmene mapovania alebo fixtures; `check_integration.py` porovnáva jej riadky s aktuálnym výstupom a zlyhá, ak sa rozídu.

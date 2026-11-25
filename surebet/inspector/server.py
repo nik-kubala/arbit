@@ -103,6 +103,10 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, data) if data is not None else self._json(404, {"error": "unknown_event"})
             if path == "/api/arb":
                 return self._json(200, arb.state())
+            if path == "/api/ops":
+                return self._json(200, hub.ops_view())
+            if path == "/api/host":
+                return self._json(200, hub.host_view())
             if path == "/api/stream":
                 return self._stream(q)
             return self._json(404, {"error": "not_found"})

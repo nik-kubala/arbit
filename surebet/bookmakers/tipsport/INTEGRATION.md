@@ -1,15 +1,18 @@
 # Tipsport SK – integrácia
 
 Adaptér: `surebet/bookmakers/tipsport/` · identita kurzov `TipsportSK` (rodina `Tipsport`) · web https://www.tipsport.sk
-Stav: overené na záznamoch (voči reálnej stránke NEOVERENÉ) · posledné overenie 16. 11. 2026 (záznamy v `surebet/tipsport_feed/fixtures`, `python -m surebet.ingestion evidence tipsport`)
+Stav: overené na záznamoch (voči reálnej stránke NEOVERENÉ) · posledné overenie 24. 11. 2026 (záznamy v `surebet/tipsport_feed/fixtures`, `python -m surebet.ingestion evidence tipsport`)
+Zdroje: `live` (receiver `surebet/tipsport_feed`, Chrome rozšírenie) a `prematch-cdp` (CDP brána nad `tools/bet365-cdp/tipsport.mjs`).
+Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md`.
 
 Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", family="Tipsport", site="https://www.tipsport.sk", prematch=True, live=True, replaces=("provider:tipsport-sk-live",))` (`__init__.py`). Zapnutím `BOOKMAKERS=tipsport` sa vypne starý LIVE provider scannera (`providers/tipsport_sk_live.py`), ktorý čítal neštandardný `/snapshot` receivera (`main.py:218-221`). Rodina `Tipsport` je už v `arbitrage.BOOK_FAMILY`, takže TipsportSK a TipsportCZ proti sebe nikdy netvoria surebet.
 
 ## Čo adaptér zbiera
 
 - **LIVE: áno, všetky trhy, ktoré receiver má.** Zdrojom je LE/LMEG snímka z `surebet/tipsport_feed` (Chrome rozšírenie → receiver). Mapuje sa každý zápas, každý trh (`eventId`) a každý výber (`oppId`) vrátane pozastavených a vrátane trhov, ktorým scanner nerozumie (`semantics=None` + dôvod v `note`). Zápasy pred začiatkom (`notStarted`) sa ako LIVE ceny neexportujú – sú v `Coverage.pending` a v `gaps`; ukončené zápasy sa pošlú so stavom `closed` a most ich vykáže ako `fixture_closed`.
-- **PREMATCH: áno, snímky sa zbierajú a počítajú, ale do arbitráže nevstupujú.** Adaptér mapuje TOP prehľad, ponuku športu/súťaže aj detail zápasu; zdroj je vždy `Health.usable=False` s dôvodom, pretože kontinuita predzápasových kurzov nie je potvrdená (`docs/tipsport-prematch-discovery.md`, pravidlo v `AGENTS.md`). Tým je splnené „zbieraj všetko, porovnávaj len doložené“: dáta sú viditeľné v `ingest_status.json` a v `evidence`, ale nemôžu vytvoriť tip.
+- **PREMATCH (natívna vetva receivera): áno, snímky sa zbierajú a počítajú, ale do arbitráže nevstupujú.** Adaptér mapuje TOP prehľad, ponuku športu/súťaže aj detail zápasu; zdroj je vždy `Health.usable=False` s dôvodom, pretože kontinuita predzápasových kurzov nie je potvrdená (`docs/tipsport-prematch-discovery.md`, pravidlo v `AGENTS.md`). Ceny z tejto vetvy vidno v `ingest_status.json` a v `evidence`, ale nemôžu vytvoriť tip; použiteľná predzápasová cesta je iba `prematch-cdp` nižšie.
 - **Vedome sa nezbiera:** trhy z per-zápasových LMJPID/MID socketov (detailové kanály; rozšírenie ich v bežnom režime neodoberá), merací kanál kapacity (`/ingest-measure`), historické kurzy a stávkové karty. Dáta berie iba z prehliadača používateľa.
+- **PREMATCH cez CDP (`prematch-cdp`): áno, celé trhy detailu a ceny z ponuky.** Druhý producent tej istej stávkovky: `tools/bet365-cdp/tipsport.mjs` v automatizovanej Chrome karte stiahne zoznam ponuky (`v2/offer`) a detail zápasu (`v3/matches/{id}`), brána ich odovzdá `cdp_source.CaptureSource`. Zdroj je `Health.usable=True` a jeho ceny vstupujú do arbitráže (rozhodnutie nižšie), na rozdiel od natívnej predzápasovej vetvy receivera. Vedome sa nezbiera: LIVE (to je `live` zdroj receivera), katalóg `v6/sports`, TOP prehľad a stránkovanie ponuky.
 - **Športy:** mapuje sa 8 športov scannera (futbal, hokej, tenis, basketbal, volejbal, stolný tenis, hádzaná, ešporty). Ostatných 18 `SUPERSPORT` uzlov katalógu (florbal, futsal, box, golf, snooker, šípky…) sa zbiera ako `sport_unmapped` a nikdy sa nepremenuje na podobný šport.
 
 ## Objavovanie zápasov a trhov
@@ -28,6 +31,13 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 3. **Detail** – `GET /rest/offer/v3/matches/{id}` → `match.eventTables[]` s `id`, `name`, `eventStatId`, `boxes[].cells[]` (`id` = oppId, `eventId`, `oppNumber`, `name`, `odd`, `active`, `dateClosed`). Jeden `eventTable` môže niesť viac trhov (1X2 a dvojitá šanca majú v tabuľke `t-1gp1-1` rôzne `eventId`). Detail je úplný zoznam trhov zápasu (9 tabuliek / 14 trhov / 40 buniek v zázname `8424987`).
 4. **Koniec zoznamu** ponuky sa v záznamoch nedá overiť (vždy prvá stránka, `nextPage=false`); `matchesTotalCount` športového bloku sa zhoduje s počtom načítaných zápasov, čo potvrdzuje iba prvú stránku. Preto je to v `gaps`.
 
+**PREMATCH cez CDP (`cdp_source.py`, zdroj `prematch-cdp`):**
+
+1. **Zoznam** – `GET /rest/offer/v2/offer?limit=1000` s telom `{"results":false,...,"type":"SUPERSPORT","id":16,"withLive":false}` (telom je JSON **text**, GET nemá `body`). Ceny sa čítajú z `offerSuperSports[].tabs[].offerCompetitionAnnuals[].matches[].oppRows[].oppsTab[]`; zdrojom identity je `match.id`, `oppsTab[].id` (oppId), `oppsTab[].eventId`.
+2. **Detail** – `GET /rest/offer/v3/matches/{id}?fromResults=false`; `match.eventTables[]` je úplný zoznam trhov zápasu. Detail je autoritatívny stav cien v čase `captured_at`, preto zakladá fixture so `complete=True`.
+3. **Plán** – `plan()` vracia `{"wanted": [id…]}` pre zápasy bez čerstvého detailu (nikdy nestiahnuté alebo staršie než `PREMATCH_MAX_AGE_SEC`), najskôr začínajúce; `tipsport.mjs` z neho berie `plan.wanted.tipsport`. Po `max_age` sa detail pýta znova, takže ceny nezostarnú naveky.
+4. **Orezané uploady** – `trimList` zahadzuje z buniek `id`/`eventId`, `trimDetail` zahadzuje `superSportId`/`competitionId`. Orezaný detail sa odmietne (`trimmed_detail`); orezaný zoznam sa spracuje ako zoznam zápasov bez cien (`complete=False`), aby sa zápas nestratil a `plan()` si vypýtal jeho detail. Zberač sa preto konfiguruje s `collect_all: true` (surové `data`).
+
 ## Transport a protokoly
 
 - **LIVE WebSocket:** Engine.IO 4 / Socket.IO, `wss://www.tipsport.sk/socket.io/?EIO=4&transport=websocket`, handshake `pingInterval 25000`, `pingTimeout 20000`. Namespaces `/LEIsk` a `/LMEGIsk`; udalosti `LE` (entity), `LMEG` (kurzy), `LEDC` (signál na obnovu katalógu trhov). Rámec `42/LEIsk,["LE",{"version":V+1,"patch":[…]}]`; `patch` je JSON Patch RFC 6902 (`add`, `remove`, `replace`, `move`, `copy`; `test` sa nevyskytol a parser ho odmietne). Identitu výberu nesie `oppId`, trhu `eventId`, zápasu `matchId` – indexy v cestách patcha nie sú ID (`fixtures/README.md`).
@@ -35,6 +45,8 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 - **Rozšírenie → receiver:** `POST http://127.0.0.1:8765/ingest`, protokol 2, telo `{"protocol":2,"client":…,"source":{"tab_id","generation","path","mode"},"messages":[…]}`; správy `rest`, `ws_event`, `ws_open/closed/error`, `ws_handshake`, `ws_ping`, `ws_ns`, `attached/detached`, `heartbeat`, `resync_reload`. `/ingest` prijme len `Origin: chrome-extension://…` a `Host` 127.0.0.1 (`docs/tipsport-live-feed.md`).
 - **Receiver → scanner:** `GET /odds/v1/sources` a `/odds/v1/changes` (`ingestion/wire.py`), ktoré receiver vystaví cez `bookmakers/tipsport/hub_source.HubExport` (`receiver.py:1060-1075`, `:1160-1167`). Toto je jediná cesta, ktorou sa Tipsport dostane do scannera; adaptér v procese scannera je `wire.RemoteAdapter` na tú istú adresu.
 - **Chovanie pri chybe:** 401/403/odmietnutý WebSocket/`ws_error` = terminálny stav zdroja (`Health.usable=False`, dôvod v `reasons`); 429 sa rieši novou snímkou – receiver len stratí aktuálnosť, kým nepríde. Adaptér nemá vlastné retry.
+- **CDP brána → package:** WebSocket zberača posiela položky `{url, host, body, data, captured_at, via}`. Brána ich smeruje podľa hostiteľa (`HOSTS = ("tipsport.sk",)`); `via` mimo `None`/`"chance"` je `unknown_via`, hlásenia zberača (`__surebet_blocked`, `__surebet_state`) sa zahodia. Detail z pomocného kanála `chance.mjs` prichádza s `via: "chance"` a patrí tej istej stránke aj zdroju – je to potvrdenie detailu, nie druhý zdroj ani nová identita (`extra["via"] = "chance.sk"`, počítadlo `chance_details`). Brána drží zámok `TipsportSK/prematch`, package nelockuje.
+- **CDP Chrome karta:** samostatný profil Chromium ovláda `tools/bet365-cdp/*.mjs` (CDP `Network.enable` + `getResponseBody`). Je to browser-dependent zber: bez karty a bez prihlásenia sa nič nestiahne a package nemá náhradnú cestu. Žiadne reálne požiadavky na Tipsport v tejto práci nešli.
 
 ## Úvodný stav a priebežné aktualizácie
 
@@ -43,13 +55,15 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 - **PREMATCH:** iba snímky, žiadne push aktualizácie; `PrematchFeed` drží najnovšiu odpoveď pre každý pozorovaný rozsah (endpoint + obsah + záložka + stránka). Hub mieša snímky podľa `(zápas, eventId)`: novšia odpoveď prepíše staršiu bez ohľadu na endpoint (`hub_source` to nemení) – v zázname preto má detailový zápas o jednu bunku dvojitej šance menej, než mal samotný detail (test `test_recorded_is_valid_and_keeps_everything` to dokumentuje).
 - **Zdroj je nepoužiteľný, keď:** receiver nemá spojenie (DISCONNECTED), niektorý stream je stale (medzera, chybný patch, ticho > `pingInterval+pingTimeout` = 45 s), alebo rozšírenie nedodalo dáta 15 s. Vtedy `Health.usable=False` s konkrétnym dôvodom a `Quote.expires` sa neuplatní, lebo žiadne kurzy nejdú von.
 - **PREMATCH je nepoužiteľný vždy** – dôvod je v `Health.reasons` (kontinuita nepotvrdená) a nikdy nie je `usable=True`, aj keď snímky existujú.
+- **PREMATCH cez CDP:** každý upload je snímka jedného zápasu (detail) alebo zoznamu. Package drží pre každý zápas najnovší detail (`_details`) a najnovší záznam zo zoznamu (`_listed`); starší `captured_at` prichádzajúci po novšom sa ticho zahodí (requeue), takže ceny nikdy necúvnu. Detail nahrádza zoznam celý (`complete=True`), zoznam detail neprepíše – s výnimkou, keď detail už prestal platiť (`confirmed_at <= now - 300 s`): vtedy slovo berie novší zoznam, aby sa jeho čerstvé ceny nezahodili a zápas neuviazol v `stale`; `complete=False` a `plan()` si detail aj tak vypýta. Po 300 s od `confirmed_at` trh prestane platiť (`stale` v moste) a `plan()` si vypýta nový detail. Dávka je snímka po štarte/`resync`, inak delta s `confirmed`/`removed`.
 - **Vek:** LIVE `max_age` = 30 s (`LIVE_MAX_AGE_SEC` v `config.py`, rovnaká hodnota ako knižnica používala pre LIVE), PREMATCH 300 s. `Fixture.confirmed_at` LIVE = čas posledného rámca, ktorý stav potvrdil; každý trh PREMATCH má vlastný `confirmed_at` = čas svojej snímky. `observed_at` je čas poslednej **zmeny obsahu** (pri LIVE `updated_at` výberu, pri PREMATCH `captured_at`), aby nezmenený zápas cestoval ako potvrdenie (`confirmed`), nie ako celý zápas.
 
 ## Prečo táto stratégia
 
 - **Vlastný Python klient nie je implementovaný.** Automatizovaný prehliadač dostal od Tipsportu HTTP 403; stránka funguje v bežnej Chrome karte, preto dáta číta rozšírenie (`docs/tipsport-live-feed.md`). Adaptér preto nesie iba preklad už parsovaného stavu, nie protokol.
 - **Receiver vystaví kontrakt, scanner ho číta.** Alternatíva „adaptér polluje `/snapshot` receivera“ by duplikovala detekciu straty a čerstvosti na dvoch miestach; `wire.respond` + `INGEST_REMOTE` (alebo `build()` → `RemoteAdapter`) dávajú kontinuitu a karanténu presne raz, v `ingestion/store.py`. Receiver je navyše ten proces, ktorý dáta naozaj vlastní.
-- **PREMATCH zámerne bez `usable`.** Kontinuita predzápasových aktualizácií nie je doložená a význam/90-minútové pravidlo trhov tiež nie, preto sa predzápasová vetva do scannera nemapuje. Snímky sa zbierajú a merajú, aby bola medzera viditeľná.
+- **PREMATCH zámerne bez `usable` (natívna vetva receivera).** Kontinuita predzápasových aktualizácií nie je doložená a význam/90-minútové pravidlo trhov tiež nie, preto sa predzápasová vetva receivera do scannera nemapuje. Snímky sa zbierajú a merajú, aby bola medzera viditeľná.
+- **CDP detail je úplný cenový stav, preto je použiteľný.** `GET v3/matches/{id}` vráti celý zoznam trhov zápasu naraz, takže nepotrebuje kontinuitu: každý upload je nová snímka, `confirmed_at = captured_at` a `max_age = 300 s`. Rovnaké zdôvodnenie ako pri Fortuna PREMATCH REST. Kontinuita (či server medzi dvoma detailmi mení ceny bez toho, aby o tom bol záznam) nie je overená – preto krátky `max_age` a `stale` v moste, nie `usable=True` naveky. Natívna vetva `hub_source.py` sa nemení.
 - **Trh so sémantikou, ktorému chýba ponúknutý výsledok, ide ako `SUSPENDED`.** Inak by engine prečítal 3-cestný trh (napr. s pozastavenou remízou) ako 2-cestný a mohol dať surebet s nekrytou remízou (`mapping.market`, test `test_valid_arbitrage_and_false_positives`).
 - **Neklasifikuje sa nič bez dôkazu.** Víťaz 1X2 (a jeho dvojitá šanca) áno, pretože sada výsledkov aj obdobie sú v dátach; rovnako sety/štvrtiny a čiarové trhy, ktorých jednotka a rozsah sú zjavné z typu/názvu a buniek (tenis gamy, stolný tenis/volejbal body, basketbal body a handicap vrátane predĺženia). Futbalové a hokejové totaly/handicapy, gamy a „kto dá gól“ nie (`KNOWN_UNMAPPED`). Futbalové totaly do scannera nepatria (`AGENTS.md`).
 
@@ -65,6 +79,7 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 | Pokrytie | `ingestion/coverage.py` | zozbierané vs. deklarované, problémy |
 | Prenos medzi procesmi | `ingestion/wire.py` | `respond` v receiveri, `RemoteAdapter` v scanneri |
 | Parser a stav Tipsportu | `tipsport_feed/feed.py`, `stream.py`, `prematch.py`, `hub.py` | LE/LMEG snímky, verzie, JSON Patch, predzápasové snímky, izolácia kariet |
+| CDP zdroj | `cdp_source.py` (`CaptureSource`) | uploady zberača → `PrematchFeed` + `mapping.fixture` → `BatchBuilder` |
 | Doprava a protokol | `tipsport_feed/receiver.py`, `source.py` | protokol 2, parser rámcov, `RecordedTipsportSource` |
 | Testovacie dáta | `tipsport_feed/fixtures/` | očistené záznamy (pozri `fixtures/README.md`) |
 
@@ -72,7 +87,8 @@ Registrácia: `INFO = BookmakerInfo(key="tipsport", bookmaker="TipsportSK", fami
 
 ## Mapovanie na kontrakt
 
-- **Identita.** `Fixture.id` = natívne `matchId`, `Market.id` = `eventId`, `Selection.id` = `oppId`, `Market.type_id` = `eventGroupId` (LIVE) alebo `eventStatId` (detail) alebo `matchView` (ponuka). `oppId` je jedinečné v rámci snímky (parser to vynucuje), `eventId` v rámci zápasu. Či zápas prejde z PREMATCH do LIVE s tým istým ID, NEOVERENÉ – zdroje sú oddelené a PREMATCH sa nepoužíva.
+- **Identita.** `Fixture.id` = natívne `matchId`, `Market.id` = `eventId`, `Selection.id` = `oppId`, `Market.type_id` = `eventGroupId` (LIVE) alebo `eventStatId` (detail) alebo `matchView` (ponuka). `oppId` je jedinečné v rámci snímky (parser to vynucuje), `eventId` v rámci zápasu. Či zápas prejde z PREMATCH do LIVE s tým istým ID, NEOVERENÉ – zdroje sú oddelené (natívna predzápasová vetva sa do arbitráže nepúšťa, CDP vetva je samostatný zdroj `prematch-cdp`).
+- **Identita CDP.** Odpoveď sa vkladá do súkromného `PrematchFeed` a mapuje `mapping.fixture`, takže `matchId`/`eventId`/`oppId`, šport aj účastníci sú tie isté ako v natívnej vetve – test `test_cdp_matches_native_hub_ids_and_prices` to porovnáva kus po kuse. Detail z `chance.mjs` musí mať `data["match"]["id"]` rovné ID z URL, inak je odmietnutý `identity_mismatch`; proveniencia ide do `extra["via"] = "chance.sk"`, identita ostáva `TipsportSK`/`prematch-cdp`.
 - **Šport.** `sport_raw` = natívne `superSportId`; mapovanie podľa neho, nie podľa názvu: 16→soccer, 23→icehockey, 43→tennis, 7→basketball, 47→volleyball, 40→tabletennis, 20→handball, 188→esports. Ostatné sú v `mapping.UNMAPPED_SPORTS` a idú ako `sport_unmapped`.
 - **Účastníci a čas.** `nameFull` v tvare „domáci - hostia“ → `home`/`away`; `start` = `dateStart`/`dateClosed` (ISO s pásmom → unix); `url` = web + relatívna cesta. `score` sa posiela len pre futbal a ešporty a v tvare `1-0` (Tipsport posiela `1:0`), `clock` = `statusOffer`.
 - **Kurz a stav.** `price` = `odd`, ak je > 1, inak `None` (pôvodná hodnota v `extra.raw_odds`); `status` = `open` pri `bettingEnabled=true`, inak `suspended`. `available` z receivera sa do stavu nepremieta – je to stav odberu, nie stav stávkovky.
@@ -99,15 +115,20 @@ Pozastavená remíza v 3-cestnom trhu robí trh `SUSPENDED` (viď „Prečo tát
 ```bash
 # 1. zber: receiver (používateľ má v Chrome otvorenú kartu tipsport.sk a rozšírenie z tipsport_feed)
 ./venv/bin/python -m surebet.tipsport_feed.receiver --record /tmp/tipsport.jsonl
+#    PREMATCH cez CDP: brána + Chrome karta ovládaná tools/bet365-cdp (collect_all: true)
+./venv/bin/python -m surebet.cdp_gateway serve --state-dir /var/lib/surebet-server/gateway --sites tipsport
 # 2. scanner: buď vzdialený export, alebo adaptér v procese (obe čítajú to isté /odds/v1)
-BOOKMAKERS=tipsport INGEST_REMOTE=tipsport=http://127.0.0.1:8765 ./venv/bin/python -m surebet.main
+BOOKMAKERS=tipsport INGEST_REMOTE=tipsport=http://127.0.0.1:8765|http://127.0.0.1:8780 ./venv/bin/python -m surebet.main
 BOOKMAKERS=tipsport ./venv/bin/python -m surebet.main          # build() -> RemoteAdapter na TIPSPORT_SK_LIVE_URL
 ```
 
-`TIPSPORT_SK_LIVE_URL` (predvolene `http://127.0.0.1:8765`) je adresa receivera; žiadna nová voľba v `config.py` nebola potrebná. Bez bežiaceho receivera adaptér nič nevymyslí: `status()` hlási chybu a store zdroj po `ttl` označí za nepoužiteľný.
+`INGEST_REMOTE` s dvoma adresami (oddeľovač `|`) znamená dvoch producentov tej istej stávkovky: receiver (LIVE) a CDP brána (`prematch-cdp`). Každý zdroj smie vyrábať len jeden z nich – ak by ho ponúkali obaja, `RemoteAdapter` označí jeho dávky za `duplicate_producer`.
+
+`TIPSPORT_SK_LIVE_URL` (predvolene `http://127.0.0.1:8765`) je adresa receivera; žiadna nová voľba v `config.py` nebola potrebná. Bez bežiaceho receivera adaptér nič nevymyslí: `status()` hlási chybu a store zdroj po `ttl` označí za nepoužiteľný. Receiver pri štarte volá `locks.hold("TipsportSK", "live")`, takže druhý producent LIVE na tom istom stroji skončí `SystemExit` s PID držiteľa ešte pred otvorením portu.
 
 ```bash
-./venv/bin/python -m surebet.bookmakers.tipsport.tests   # 12 testov, offline
+./venv/bin/python -m surebet.bookmakers.tipsport.tests      # 12 testov, offline (natívna vetva)
+./venv/bin/python -m surebet.bookmakers.tipsport.tests_cdp  # 15 testov, offline (CDP zdroj)
 ./venv/bin/python -m surebet.ingestion evidence tipsport # tabuľky do COVERAGE.md
 ./venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py tipsport
 ```
@@ -118,12 +139,13 @@ BOOKMAKERS=tipsport ./venv/bin/python -m surebet.main          # build() -> Remo
 - `python -m surebet.ingestion explain tipsport <matchId>` – pri každom trhu kľúč alebo dôvod (`unclassified`, `engine_unsupported`, `market_suspended`, `stale`, `duplicate_key`).
 - `GET http://127.0.0.1:8765/status` – stav receivera (CONNECTED/STALE/DISCONNECTED, verzie, straty, chyby); `GET /snapshot` je pôvodný normalizovaný pohľad pre ľudí, `/prematch/snapshot` predzápasové snímky, `/odds/v1/*` kontrakt pre scanner.
 - Typické poruchy: `source_unusable` = receiver nehlási CONNECTED (zatvorená karta, výpadok WS, medzera verzií); prázdne `prices` pri LIVE = všetky trhy zápasu sú neklasifikované alebo pozastavené (pozri `explain`); po reštarte receivera sa čaká na novú snímku.
+- Pri CDP zdroji: `GET http://127.0.0.1:8780/api/status` ukáže `accepted`/`rejected`/`last_error`, počítadlá `listed`/`detailed`/`chance_details` a blokované stránky; `GET /api/ingest-wanted` vráti `plan.wanted.tipsport` (ktoré detaily si zberač vypýta). Odmietnutia `trimmed_detail`, `identity_mismatch`, `unknown_via` znamenajú, že zberač posiela niečo iné, než `tipsport.mjs`/`chance.mjs` – package nič nedomýšľa. `stale` v `explain` po 300 s je normálny stav zápasu bez nového detailu, nie chyba.
 
 ## Známe obmedzenia
 
 - **Voči skutočnej stránke nič z tohto nebolo overené.** Všetky čísla a správanie pochádzajú zo záznamov z 5. 11. 2026 (`surebet/tipsport_feed/fixtures`), z kódu parsera a z dokumentácie; proti Tipsportu nešla v tejto práci žiadna automatizovaná požiadavka.
 - **LIVE snímka LMEG nie je úplný zoznam trhov.** Server deklaruje napr. 44 `eventTables`, snímka má 2–6 trhov na zápas; chýbajúce trhy sú viditeľné iba ako market shortfall a `partial_fixtures`. Detailové kanály (`LMJPID`, per-zápasové sockety) adaptér neodoberá.
-- **Predzápasové trhy sa neporovnávajú** (Health nepoužiteľný), takže aj správne klasifikovaný 1X2 z detailu ostáva mimo arbitráže. Zapnutie je samostatné rozhodnutie s dôkazom kontinuity a 90-minútových pravidiel.
+- **Natívna predzápasová vetva receivera trhy neporovnáva** (Health nepoužiteľný), takže aj správne klasifikovaný 1X2 z jej detailu ostáva mimo arbitráže; predzápasové ceny do arbitráže dodáva iba CDP zdroj `prematch-cdp`.
 - **Klasifikácia je úzka** (5 rodín pravidiel, 8 športov): víťaz zápasu/segmentu, jeho 1. polčas, dvojitá šanca, setové gamy/body a basketbalové body/handicap. Hokejové a futbalové totaly/handicapy, hráčske a „kto dá gól“ trhy sa zbierajú, ale neporovnávajú; `KNOWN_UNMAPPED`/`note` uvádza dôvod pri každom type.
 - **Futbalový 1X2 je prevzatý z legacy providera** a nie je doložený pravidlami Tipsportu (riadny čas vs. predĺženie v pohárových zápasoch). Rovnaké riziko nesie aj `dc` a `1h_h2h`.
 - **PREMATCH `countEventTables` meria tabuľky, nie trhy** – jedna tabuľka môže niesť dva trhy (1X2 + dvojitá šanca), preto porovnanie `declared_markets` vs. počet trhov nie je presná rovnica; detail ani neuvádza počet trhov.
@@ -133,3 +155,7 @@ BOOKMAKERS=tipsport ./venv/bin/python -m surebet.main          # build() -> Remo
 - **`observed_at` = čas poslednej zmeny obsahu** (nie čas prijatia snímky); pre trh bez času zmeny je 0.0. Je to voľba pre lacné delty – `confirmed_at` nesie čerstvosť.
 - **Skóre sa posiela len pre futbal a ešporty** a v tvare `1-0`; iné športy ho neposielajú, aby matcher neporovnával nekompatibilné tvary.
 - **Chovanie pri 401/403/429 na REST/WS nebolo v tejto práci odmerané** – rieši ho receiver (stav DISCONNECTED/STALE) a adaptér ho len preberá ako nepoužiteľný zdroj.
+- **CDP zdroj je overený len na záznamoch.** Žiadna požiadavka na Tipsport nešla; tvary uploadov pochádzajú z `tools/bet365-cdp/tipsport.mjs`, `chance.mjs` a zo záznamov vo `fixtures`. Kontinuita predzápasových detailov (či server medzi dvoma `v3/matches/{id}` mení ceny) NEOVERENÁ – preto `max_age` 300 s a `stale`, nie trvalá dôvera.
+- **CDP zoznam je len prvý tab a prvá stránka** (`limit=1000`, `type: SUPERSPORT`, `withLive: false`); `gaps` to hovorí a `Coverage.complete = None`. Zoznam nesie ceny len pre trh zobrazený v prehľade (`complete=False`, namerané 17 zápasov / 17 trhov / 51 kurzov z `supersport_20`), takže je to použiteľná, ale neúplná ponuka; úplnosť dáva až detail (`complete=True`).
+- **Orezané uploady (`trimList`/`trimDetail`) sú odmietnuté alebo spracované bez cien**; zberač preto musí bežať s `collect_all: true`. Ak by `tipsport.mjs` niekedy orezával iné polia, package to vykáže ako `parse_error`/`trimmed_detail`, nie ako tiché prázdne trhy.
+- **Chance kanál nie je druhý zdroj.** `via: "chance"` sa prijme len pri detaile zápasu a len s rovnakým natívnym ID; zoznam s `via` je `chance_list`. Keby Chance ponúkol iné ceny toho istého trhu, prepíšu sa (najnovší `captured_at` vyhráva) – proveniencia ostáva v `extra`, ale systém nedrží dve ceny toho istého trhu oddelene.

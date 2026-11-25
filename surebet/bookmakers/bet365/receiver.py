@@ -5,9 +5,13 @@ import argparse
 import json
 import logging
 import re
+import signal
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from ...ingestion import locks
+from . import INFO
 from .hub_source import HubExport, HubSource
 
 DEFAULT_PORT = 8771
@@ -102,6 +106,34 @@ def make_server(source: HubSource, host: str = "127.0.0.1", port: int = DEFAULT_
     return server
 
 
+def hold_locks(lock_dir: str | None = None) -> list:
+    """Receiver vyrába PREMATCH aj LIVE zdroje, preto drží obe zámky do konca procesu.
+
+    Druhý receiver na tom istom stroji skončí `SystemExit` s PID držiteľa ešte pred otvorením portu.
+    """
+    return [locks.hold(INFO.bookmaker, mode, lock_dir) for mode in ("live", "prematch")]
+
+
+def stop_on_signals() -> threading.Event:
+    """SIGTERM/SIGINT len nastaví vrátenú udalosť; volá sa pred hlásením pripravenosti, aby signál
+    poslaný hneď po ňom (systemd stop počas štartu) nezabil proces predvoleným spôsobom."""
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    return stop
+
+
+def serve(server: ThreadingHTTPServer, stop: threading.Event) -> None:
+    """Beží do `stop` (SIGTERM/SIGINT cez `stop_on_signals`), potom HTTP server zavrie.
+
+    Vlastná slučka namiesto `serve_forever()` + `shutdown()`: `shutdown()` zavolaný skôr, než vlákno
+    vstúpi do `serve_forever()`, sa zablokuje navždy (serve_forever si príznak na začiatku vynuluje)."""
+    server.timeout = 0.5
+    while not stop.is_set():
+        server.handle_request()
+    server.server_close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m surebet.bookmakers.bet365.receiver",
                                      description="Pasívny Bet365 zber: localhost príjem a /odds/v1 export.")
@@ -112,16 +144,14 @@ def main(argv: list[str] | None = None) -> int:
     if any(not re.fullmatch(r"[a-p]{32}", value) for value in args.extension_id):
         parser.error("neplatné ID Chrome rozšírenia")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    hold_locks()
     server = make_server(HubSource(), args.host, args.port, frozenset(args.extension_id))
-    log.info("Bet365 receiver http://127.0.0.1:%d/status", server.server_address[1])
+    stop = stop_on_signals()
+    log.info("Bet365 receiver http://%s:%d/status (zámky Bet365 live+prematch držím)",
+             args.host, server.server_address[1])
     if not args.extension_id:
         log.warning("Príjem z ľubovoľného Chrome rozšírenia; odporúčané --extension-id.")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    serve(server, stop)
     return 0
 
 

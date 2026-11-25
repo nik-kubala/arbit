@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from urllib.parse import parse_qs, urlsplit
 
+from ..ingestion import locks
 from .feed import TipsportFeed
 from .models import FeedMessage, SnapshotBundle, SnapshotMessage, TransportEvent, UpdateResult
 from .source import follow, parse_socketio_frame
@@ -1243,6 +1244,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--status-every", type=float, default=10.0, help="ako často vypísať stav (s)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # Receiver vyrába LIVE zdroj Tipsportu: druhý producent na tomto stroji skončí tu, ešte pred portom.
+    locks.hold("TipsportSK", "live")
     receiver = FeedReceiver(record_path=args.record)
     receiver.start()
     server = make_server(receiver, args.host, args.port, set(args.extension_id))

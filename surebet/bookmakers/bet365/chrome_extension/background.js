@@ -10,9 +10,21 @@ const encoder = new TextEncoder();
 const privateField = /(?:^|[;|])(?:authorization|cookie|set-cookie|sid|session|token|access_token)=/i;
 const metadata = new Set(["P_CONFIG", "PV_CHARTS", "P-ENDP", "PVG_CONFIG_1", "PVG_IPPG", "EMPTY"]);
 let client, sequence = 0, queue = [], queuedBytes = 0, sending = false, pending = null;
-const ready = chrome.storage.local.get("client").then(async saved => {
+// Automatický režim pre server: operátor ho raz zapne v popupe (prežije reštart profilu) a rozšírenie
+// samo pripája pasívny zber ku každej karte s allowedPage() adresou. Odmietnutie prístupu sa ukladá
+// trvalo, kým ho operátor v popupe nezruší – auto režim sa po 401/403/429/blocked znova nepripája.
+let auto = false, autoBlock = {};
+const attaching = new Set();      // karty, ktorých pripájanie práve beží (súbeh onCreated/onUpdated)
+const skip = new Map();           // karta -> dôvod, prečo ju auto režim teraz nepripája (len do zmeny adresy)
+const off = new Set();            // karty, ktoré operátor ručne vypol; auto režim ich do zatvorenia karty nekontroluje
+const ready = chrome.storage.local.get(["client", "auto", "autoBlock", "off"]).then(async saved => {
   client = saved.client || crypto.randomUUID();
   if (!saved.client) await chrome.storage.local.set({client});
+  auto = saved.auto === true;
+  autoBlock = saved.autoBlock && typeof saved.autoBlock === "object" ? saved.autoBlock : {};
+  // Ručne vypnuté karty musia prežiť reštart service workera, inak by ich auto režim hneď zapol späť.
+  for (const id of Array.isArray(saved.off) ? saved.off : []) if (Number.isInteger(id)) off.add(id);
+  if (auto) sweep();
 });
 
 function badge(tabId, text, title) {
@@ -107,43 +119,136 @@ function navigate(state) {
   for (const socket of state.sockets.values()) emit(state, "socket_open", {socket: socket.id});
 }
 
+async function detach(tabId) {
+  try { await chrome.debugger.detach({tabId}); } catch { /* vlastný debugger už mohol skončiť */ }
+}
+
 async function stop(state, title = "Bet365: pasívny zber je vypnutý", blocked = false) {
   tabs.delete(state.id);
   emit(state, blocked ? "blocked" : "stop");
-  try { await chrome.debugger.detach({tabId: state.id}); } catch { /* vlastný debugger už mohol skončiť */ }
+  if (blocked && (auto || state.auto)) {
+    // Odmietnutie prístupu platí do ručného vypnutia/zapnutia auto režimu. Bez tohto by každá
+    // recyklovaná karta skúsila debugger znova a server by zbieral prázdno.
+    // Blokácia musí platiť skôr, než sa čokoľvek čaká: `onUpdated`/`onCreated` môžu počas
+    // odpojenia pripojiť kartu znova a `attach` by ju nechal bežať.
+    autoBlock = {at: Date.now() / 1000, tab: state.id};
+    skip.clear();
+    try { await chrome.storage.local.set({autoBlock}); } catch { /* storage môže byť nedostupné */ }
+  }
+  await detach(state.id);
   badge(state.id, blocked ? "!" : "", title);
+}
+
+async function saveOff() {
+  try { await chrome.storage.local.set({off: [...off]}); } catch { /* storage môže byť nedostupné */ }
+}
+
+function vetoed(tabId) {
+  return !auto || autoBlock.at || off.has(tabId);   // auto režim kartu práve nechce
+}
+
+async function attach(tab, byAuto = false) {
+  const parsed = new URL(tab.url);
+  const state = {id: tab.id, url: tab.url, mock: parsed.hostname === "127.0.0.1", port: parsed.port,
+    generation: 1, requests: new Map(), sockets: new Map(), auto: byAuto};
+  try {
+    await chrome.debugger.attach({tabId: tab.id}, "1.3");
+  } catch {
+    return false;                                   // DevTools alebo iný debugger už kartu drží
+  }
+  if (byAuto && vetoed(tab.id)) {                   // medzitým sa zber zablokoval alebo vypol
+    await detach(tab.id);
+    return false;
+  }
+  tabs.set(tab.id, state);
+  emit(state, "start");
+  try {
+    await chrome.debugger.sendCommand({tabId: tab.id}, "Network.enable",
+      {maxResourceBufferSize: 4 * 1024 * 1024, maxTotalBufferSize: 16 * 1024 * 1024});
+  } catch {
+    // Offset sa nepodaril (napr. dočasne obsadený debugger) – nesmie to vyzerať ako blokácia
+    // od Bet365, inak by auto režim prestal fungovať do ručného zásahu.
+    if (tabs.get(tab.id) === state) await stop(state, "Bet365: debugger sa nepodarilo pripraviť");
+    return false;
+  }
+  if (byAuto && vetoed(tab.id)) {                   // blokácia prišla počas `Network.enable`
+    if (tabs.get(tab.id) === state) await stop(state, "Bet365: auto režim sa medzitým zmenil");
+    return false;                                   // inak už `stop` beží a debugger odpojí sám
+  }
+  badge(tab.id, "ON", byAuto ? "Bet365: automatický pasívny zber" : "Bet365: pasívny zber; raz obnovte kartu pre úvodné snímky");
+  await flush();
+  return true;
+}
+
+async function autoAttach(tabId, url) {
+  if (vetoed(tabId) || tabs.has(tabId) || attaching.has(tabId)) return;
+  if (!allowedPage(url)) return;
+  if (skip.get(tabId) === url) return;
+  skip.delete(tabId);
+  attaching.add(tabId);
+  try {
+    if (!await attach({id: tabId, url}, true)) skip.set(tabId, url);   // skús znova až pri zmene adresy
+  } finally {
+    attaching.delete(tabId);
+  }
+}
+
+async function sweep() {
+  // Pri štarte service workera pripoj už otvorené karty; volá sa z `ready`, preto naň NEČAKÁ.
+  if (!auto || autoBlock.at) return;
+  let found = [];
+  try { found = await chrome.tabs.query({}); } catch { return; }
+  for (const tab of found) await autoAttach(tab.id, tab.url || tab.pendingUrl);
+}
+
+async function setAuto(value) {
+  await ready;
+  auto = value === true;
+  autoBlock = {};                        // ručné prepnutie auto režimu zruší aj blokáciu
+  skip.clear();
+  off.clear();                           // a aj ručné vypnutia kariet – operátor práve rozhodol globálne
+  try { await chrome.storage.local.set({auto, autoBlock, off: []}); } catch { /* … */ }
+  if (!auto) {
+    for (const state of [...tabs.values()]) if (state.auto) await stop(state, "Bet365: auto režim vypnutý");
+    return;
+  }
+  sweep();
 }
 
 async function toggle(tab) {
   await ready;
   const existing = tabs.get(tab.id);
-  if (existing) { await stop(existing); await flush(); return; }
+  if (existing) {
+    // Operátor kartu práve vypol – auto režim ju nesmie hneď zapnúť späť. Rešpektujeme to do
+    // zatvorenia karty (nová karta pri recyklácii sa zapne normálne). `off` musí platiť skôr,
+    // než sa čokoľvek čaká, inak ju `onUpdated` počas odpojenia pripojí znova.
+    off.add(tab.id);
+    await saveOff();
+    await stop(existing);
+    await flush();
+    return;
+  }
   if (!allowedPage(tab.url)) {
     badge(tab.id, "!", "Zber povoľte len na verejnej Bet365 karte");
     return;
   }
-  const parsed = new URL(tab.url);
-  const state = {id: tab.id, url: tab.url, mock: parsed.hostname === "127.0.0.1", port: parsed.port,
-    generation: 1, requests: new Map(), sockets: new Map()};
-  try {
-    await chrome.debugger.attach({tabId: tab.id}, "1.3");
-    tabs.set(tab.id, state);
-    emit(state, "start");
-    await chrome.debugger.sendCommand({tabId: tab.id}, "Network.enable",
-      {maxResourceBufferSize: 4 * 1024 * 1024, maxTotalBufferSize: 16 * 1024 * 1024});
-    badge(tab.id, "ON", "Bet365: pasívny zber; raz obnovte kartu pre úvodné snímky");
-    await flush();
-  } catch {
-    if (tabs.has(tab.id)) await stop(state, "Bet365: debugger sa nepodarilo pripraviť", true);
-    else badge(tab.id, "!", "Bet365: zavrite DevTools alebo iný debugger a skúste znova");
-  }
+  if (off.delete(tab.id)) await saveOff();
+  skip.delete(tab.id);
+  if (await attach(tab)) return;
+  badge(tab.id, "!", "Bet365: zavrite DevTools alebo iný debugger a skúste znova");
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL("popup.html"))) return;
   if (message.type === "list") {
-    chrome.tabs.query({}).then(found => reply({tabs: found.filter(tab => allowedPage(tab.url)).map(tab =>
-      ({id: tab.id, title: tab.title || "Bet365", capturing: tabs.has(tab.id)}))}));
+    ready.then(() => chrome.tabs.query({})).then(found => reply({auto, blocked: Boolean(autoBlock.at),
+      tabs: found.filter(tab => allowedPage(tab.url)).map(tab =>
+      ({id: tab.id, title: tab.title || "Bet365", capturing: tabs.has(tab.id), auto: tabs.get(tab.id)?.auto === true}))}));
+    return true;
+  }
+  if (message.type === "auto") {
+    setAuto(message.value === true).then(() => reply({auto, blocked: Boolean(autoBlock.at)}))
+      .catch(() => reply({error: "Nastavenie auto režimu zlyhalo."}));
     return true;
   }
   if (message.type === "toggle" && Number.isInteger(message.tabId)) {
@@ -155,18 +260,37 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   const state = tabs.get(tabId);
-  if (!state || !change.url || state.url === change.url) return;
+  if (!state) {
+    // Nová karta automatu: pripájame už pri `loading`, aby sme stihli úvodné snímky po navigácii.
+    // `autoAttach` sám porovná adresu s `skip`, takže po externom odpojení nevznikne slučka.
+    const url = change.url || change.pendingUrl;
+    if (url) autoAttach(tabId, url);
+    return;
+  }
+  if (!change.url || state.url === change.url) return;
   if (!allowedPage(change.url)) { stop(state); return; }
   state.url = change.url;
   navigate(state);
 });
-chrome.tabs.onRemoved.addListener(tabId => { const state = tabs.get(tabId); if (state) stop(state); });
+chrome.tabs.onCreated.addListener(tab => {
+  const url = tab.url || tab.pendingUrl;
+  if (url) autoAttach(tab.id, url);
+});
+chrome.tabs.onRemoved.addListener(tabId => {
+  skip.delete(tabId);
+  if (off.delete(tabId)) saveOff();
+  attaching.delete(tabId);
+  const state = tabs.get(tabId);
+  if (state) stop(state);
+});
 chrome.debugger.onDetach.addListener(source => {
   const state = tabs.get(source.tabId);
   if (!state) return;
   tabs.delete(source.tabId);
   emit(state, "stop");
   badge(state.id, "!", "Bet365: debugger bol odpojený; staré kurzy sa nepoužijú");
+  // Auto režim sa nesmie pripájať v slučke: tú istú adresu skúsi znova až po jej zmene.
+  if (state.auto) skip.set(source.tabId, state.url);
 });
 
 function publicFrame(state, socket, data) {

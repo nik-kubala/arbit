@@ -1,0 +1,190 @@
+# Stake – integrácia
+
+Adaptér: `surebet/bookmakers/stake/` · identita kurzov `Stake` (rodina `Stake`) · web https://stake.com/
+Stav: overené na syntetických záznamoch · posledné overenie 24. 11. 2026
+Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md` (súhrnný stav ich nenahrádza).
+
+## Čo adaptér zbiera
+
+PREMATCH, štyri športy, ktoré zberač `tools/bet365-cdp/stake.mjs` vôbec číta (`SPORTS`): futbal, hokej,
+tenis, volejbal. LIVE sa nezbiera (`INFO.live=False`) – zberač je prematch automat a GraphQL dotazy
+`fixtureList(type: active)` vracajú prematch ponuku.
+
+Dva režimy jedného zdroja `prematch`:
+
+- **ľahký zoznam** (`|l`, raz za ~5 min): všetky turnaje športu a ich zápasy – slug, začiatok, mená.
+  Vznikne katalóg bez kurzov (`markets=()`, `complete=False`).
+- **plné kurzy** (`|f`, každých ~20 s pre turnaje z plánu): trhy a kurzy tých istých zápasov. Zberač
+  posiela len skupiny a šablóny z `GROUPS`/`KEEP` (rovnaké čísla ako `WANTED_TPL` v legacy
+  `surebet/providers/stake.py`), preto je odpoveď **podmnožina** ponuky – `complete=False` aj tu.
+
+Výbery nemajú v skrátenom tele mená, len natívne `extId` a kurz, takže `Selection.name` = `extId`
+(nevymýšľame názov). Trhy bez doloženého vyhodnotenia sa zbierajú, ale ostávajú bez `semantics` a s
+`note` – arbitráž ich neporovnáva.
+
+## Objavovanie zápasov a trhov
+
+Reťazec je v zberači, nie v Pythone (adaptér dostáva hotové odpovede):
+
+1. `Q_DISCOVER`: `slugSport(sport){categoryList(type:active,limit:200){slug tournamentList(type:active,limit:100){slug fixtureCount}}}`
+   – zoznam turnajov; stránkovanie nie je, koniec = prázdny `categoryList`/`tournamentList`.
+2. `Q_LIGHT`: `slugTournament(sport,category,tournament){fixtureList(type:active,limit:50){slug data{...}}}` –
+   zápasy turnaja. Limit 50 na turnaj je cap, ktorý sa neprekračuje; viac zápasov v turnaji sa nestratí
+   len tak – je to známy strop (`COVERAGE.md`, `Coverage.gaps`).
+3. `Q_FULL`: to isté plus `groups(groups:$groups){name templates(includeEmpty:false){extId markets{extId specifiers
+   status outcomes{extId odds active}}}}` – trhy a kurzy.
+
+Ktoré turnaje sa čítajú plnými kurzmi, určuje **plán** (`GET /api/ingest-wanted?source=cdp`): adaptér
+posiela `{"wanted": ["<šport>|<kategória>/<turnaj>", …]}`. Turnaj sa do plánu dostane len vtedy, keď
+obsahuje zápas, ktorý má iný zdroj (peers) s rovnakými domácimi a hosťami a začiatkom do ±3 h
+(`cdp_source.plan`, normalizácia mien bez diakritiky). Poradie = najskorší začiatok, strop 120 turnajov.
+Bez peerov je plán prázdny (`{}`) – plné kurzy nemá prečo čítať.
+
+Zrušený zápas alebo trh: úspešná plná snímka turnaja je jeho nový ocenený stav – zápas, ktorý v nej
+nie je, zmizne (`BatchBuilder` z chýbajúceho zápasu odvodí `removed`; `cdp_source._replace_tournament`).
+Ľahký katalóg nič neodstraňuje a snímka na strope `fixtureList(limit: 50)` (môže byť odrezaná) tiež nie.
+
+## Transport a protokoly
+
+GraphQL `POST https://stake.com/_api/v1/graphql` s `{query, variables}`, vykonávaný **vo fille otvorenej
+neprihlásenej karty** stake.com (`fetch` v kontexte karty, `credentials: 'include'`). Adaptér v Pythone
+žiadnu požiadavku nerobí – číta uploady zberača cez CDP bránu.
+
+Legitímna relácia: žiadne prihlásenie, žiadny token v repozitári. Zberač drží tempo 2 požiadavky/s
+(strop 5/s), vždy jednu požiadavku naraz. Pri 401/403/407/429 (aj pri ochrannej HTML stránke namiesto
+JSON) sa zber na 30 min zastaví, tempo klesne na 75 % a stav ide do brány (`__surebet_blocked`); brána
+potom zdroj vykáže ako nepoužiteľný. To isté pre `plan.disabled`.
+
+Odpoveď väčšia než 6 MB sa zahodí (`{s:-3}`) – nad limit sa nič neposiela.
+
+## Úvodný stav a priebežné aktualizácie
+
+`collect()` vždy vráti celý známy stav ako `Item`, `BatchBuilder` z neho odvodí snapshot (prvé volanie
+alebo po `resync`) a potom delty. Kontinuita je epoch + seq, ktoré spravuje builder; adaptér do nej
+nezasahuje.
+
+Najnovšie capture vyhráva: pre každú dvojicu (šport, turnaj) sa pamätá najnovší `captured_at` zvlášť pre
+ľahký zoznam a pre plné kurzy, a staršie capture (requeue po reštarte fronty) sa zahodí bez chyby.
+Ocenený zápas vyhráva nad katalógovým, kým je čerstvý (`now - captured_at <= MAX_AGE`); po expirácii sa
+vráti katalóg bez cien, takže kurz nikdy neprežije svoju platnosť.
+
+`Health(True, "ok", ttl=30)` len keď existuje aspoň jeden ocenený zápas; inak `Health(False, "syncing")`
+a zdroj sa do arbitráže nepustí. `Health.usable=False` z brány (denied/rate_limited/auth_required/
+challenge/silent) je nadradené.
+
+## Prečo táto stratégia
+
+Natívna cesta (Python klient na verejné API) neexistuje: stake.com nemá verejné REST/WS API pre ponuku,
+celá ponuka ide cez GraphQL `/_api/v1/graphql`, ktorý vyžaduje reláciu prehliadača na stake.com (rovnaké
+obmedzenie ako legacy `surebet/providers/stake.py`, ktorý bol napojený na `tools/bet365-cdp`).
+
+Prehľadané alternatívy a dôkazy:
+
+- **Priame HTTP z Pythonu** – NEOVERENÉ ako funkčné; legacy cesta to nikdy nerobila a GraphQL vyžaduje
+  hlavičky a cookies relácie karty. Bez relácie hrozí ochranná stránka, teda práve to, čo zberač rieši STOPom.
+- **Verejné JSON endpointy** (ako Nike/Tipos) – stake.com ich v repozitári nemá doložené.
+- **Oficiálne API/partner program** – bez dôkazu o dostupnosti pre náš prípad.
+
+Zvolená cesta je preto browser-dependent: zberač `stake.mjs` v automate (Xvfb + CDP 9223) číta GraphQL
+v karte a posiela už skrátený JSON; Python adaptér je len prevod na kontrakt. Rozsah výnimky: automatický
+zber (nie ručne otvorené karty), neprihlásená karta, len prematch, len štyri športy a len šablóny z KEEP.
+Cena: runtime závislosť na Chrome a na tom, že karta stake.com ostane otvorená.
+
+## Znovupoužité spoločné komponenty
+
+`surebet/ingestion/adapter.py` (`BookmakerInfo`, `Item`, `BatchBuilder`), `contract.py` (Fixture/Market/
+Selection/Semantics, `Coverage`, `Health`), `semantics.py` (`engine_market` – kľúč trhu a odmietnutie
+neporovnateľných kombinácií), `store.py`/`bridge.py` (stav, čerstvosť, export do arbitráže), `wire.py`
+(`RemoteAdapter` na strane scannera). Špecifické pre Stake ostáva: GraphQL tvar zberača, tabuľka šablón
+a rolí, plán turnajov z peerov a pravidlo najnovšieho capture.
+
+## Mapovanie na kontrakt
+
+| Prvok | Hodnota | Zdroj |
+|---|---|---|
+| `Fixture.id` | natívny slug, napr. `47005898-alpha-beta` | `stake.mjs fixtures()` (`f.slug`) |
+| `Fixture.name` | `"<h> - <a>"` | `stake.mjs` (mená tímov z GraphQL) |
+| `Fixture.start` | `start` v ms / 1000 | `stake.mjs` (`Date.parse(startTime)`) |
+| `Fixture.sport_raw` / `sport` | natívne meno športu / šport scannera | `mapping.SPORTS` |
+| `Fixture.competition(_id)` | `"<kategória>/<turnaj>"` (path z uploadu) | `stake.mjs` |
+| `Fixture.url` | `https://stake.com/sports/<šport>/<path>/<slug>` | legacy `LINK` v `stake.py` |
+| `Fixture.confirmed_at` | `captured_at` odpovede s kurzmi | kontrakt (CDP čas) |
+| `Fixture.max_age` | `120.0` | legacy `STAKE_MAX_AGE_SEC` (config.py) |
+| `Market.id` | `"<slug>:<šablóna>:<špecifikátory>"` | jedinečné v rámci zdroja (trace „zdroj\|trh\|výber“) |
+| `Market.type_id` | číslo šablóny | `stake.mjs` (`t.extId`) |
+| `Selection.id/name` | natívne `extId` | `stake.mjs` (payload nemá mená) |
+
+Tabuľka klasifikovaných trhov (`mapping.RULES`). Dôkaz je **len** legacy provider
+`surebet/providers/stake.py market_of` + jeho tabuľky rolí; vlastné pravidlá vyhodnotenia stake.com
+**NEOVERENÉ** (herný plán stake.com v repozitári nie je).
+
+| Šport | Šablóna | `Semantics` | Role (extId) |
+|---|---|---|---|
+| soccer | 1 | winner/3/match/regulation | 1 home, 2 draw, 3 away |
+| soccer | 60 | winner/3/half1/regulation | 1/2/3 |
+| soccer | 10 | double_chance/3 | 9 1X, 10 12, 11 X2 |
+| soccer | 11 | draw_no_bet/2 | 4 home, 5 away |
+| soccer | 29 | btts/2 | 74 yes, 76 no |
+| soccer | 18 | totals/2/match/goals, `total` | 12 over, 13 under |
+| soccer | 68 | totals/2/half1/goals, `total` | 12/13 |
+| soccer | 19 | totals/2/match/goals side=home, `total` | 12/13 |
+| soccer | 20 | totals/2/match/goals side=away, `total` | 12/13 |
+| soccer | 16 | handicap/2/match/goals, `hcp` | 1714 home, 1715 away |
+| ice-hockey | 406 | winner/2/match/overtime | 4 home, 5 away |
+| ice-hockey | 1 | winner/3/match/regulation | 1/2/3 |
+| ice-hockey | 412 | totals/2/match/overtime/goals, `total` | 12/13 |
+| ice-hockey | 410 | handicap/2/match/overtime/goals, `hcp` | 1714/1715 |
+| tennis | 186 | winner/2/match/na | 4 home, 5 away |
+| tennis | 202 | winner/2/set1/na, len `setnr=1` | 4/5 |
+| volleyball | 186 | winner/2/match/na | 4/5 |
+| volleyball | 202 | winner/2/set1/na, len `setnr=1` | 4/5 |
+| volleyball | 314 | totals/2/match/na/sets, `total` | 12/13 |
+| volleyball | 188 | handicap/2/match/na/sets, `hcp` | 1714/1715 |
+| volleyball | 238 | totals/2/match/na/points, `total` | 12/13 |
+
+Všetko ostatné (napr. `202` so `setnr=2`, iné šablóny s `collect_all`) sa zberie s `semantics=None` a
+dôvodom: `šablóna trhu nie je doložená v legacy providerovi`, `neočakávaná sada výberov pre túto šablónu`,
+`chýba čiara (total/hcp) v špecifikátoroch`, `špecifikátory nezodpovedajú doloženému tvaru trhu`.
+Čiara sa nepredfiltruje – neplatnú čiara odmietne `semantics.engine_market` (rovnaké správanie ako legacy).
+
+## Konfigurácia, spustenie, testy
+
+Runtime závislosti: CDP brána `127.0.0.1:8780` + prematch automat `tools/bet365-cdp/main.mjs` so
+`stake` v `sites`, Chrome for Testing na Xvfb `:92` s CDP `9223` a otvorenou kartou `https://stake.com/sports/home`.
+Bez Chrome karty adaptér nič nedostane (katalóg ani kurzy) – to je vedomá cena browser-dependent cesty.
+
+```
+BOOKMAKERS=stake python -m surebet.ingestion serve            # /odds/v1 na 127.0.0.1:8770
+INGEST_REMOTE=stake=http://127.0.0.1:8780 python -m surebet.main
+python -m surebet.bookmakers.stake.tests
+python -m surebet.ingestion evidence stake
+python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .
+```
+
+`BOOKMAKERS=stake` so `serve` je pre adaptér zbytočné (adaptér nemá vlastný server); v produkcii ho číta
+scanner cez `RemoteAdapter` z brány. Zberateľskú stranu spúšťa brána: `python -m surebet.cdp_gateway serve
+--sites nike,doxxbet,tipsport,synottip,stake`.
+
+## Ladenie
+
+- `python -m surebet.ingestion status` – stav zdrojov (usable, state, reasons, vek).
+- `python -m surebet.ingestion explain <bookmaker> <fixture_id>` – prečo zápas/trh (ne)ide do arbitráže.
+- `CaptureSource.status()` v bráne (`/api/status`, `sites.stake.package`): `accepted`, `rejected` po kódoch,
+  `light`, `full`, `fixtures`, `markets`, `selections`.
+- Typické poruchy: `unknown_url` = upload z iného hosta/cesty (zberač posiela aj markery, tie sú `ok`);
+  `unknown_sport` = šport mimo štyroch; `bad_capture_time` = chýbajúci/neplatný `captured_at`;
+  `Health "syncing"` = zatiaľ len katalóg bez kurzov (plán nenašiel zhodu s peerom, alebo zberač čaká);
+  prázdny plán = žiadny peer zápas sa nezhoduje (mená/čas) – skontroluj `plan` v `/api/ingest-wanted`.
+
+## Známe obmedzenia
+
+- Browser-dependent: bez otvorenej karty stake.com v automate niet dát; karta musí ostať na `stake.com`.
+- Plné kurzy sú podmnožina ponuky (`GROUPS` + `KEEP`), `complete=False` vždy.
+- Limit 50 zápasov na turnaj a 200 kategórií / 100 turnajov v discovery – väčší katalóg sa neskontroluje.
+- Len štyri športy; ostatné ponuky stake.com (basketbal, MMA, esporty…) sa nezbierajú.
+- Výbery nemajú mená (skrátené telo), takže `Selection.name` = `extId`; identita výberu je číselná.
+- Vyhodnotenie trhov je doložené len legacy tabuľkou; vlastné pravidlá stake.com NEOVERENÉ.
+- Plný cyklus a čerstvosť sú prevzaté z legacy konfigurácie (`stake_full_sec` 20 s, `max_age` 120 s);
+  reálne intervaly naživo NEOVERENÉ.
+- `pulsescore:stake` sa nepridáva (iba ak ho operátor zapne cez `PULSESCORE_BOOKS`); `ext:stake` je
+  nahradený týmto adaptérom (`INFO.replaces`).

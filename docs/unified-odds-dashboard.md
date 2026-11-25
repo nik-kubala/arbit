@@ -41,6 +41,20 @@ python -m surebet.inspector --only-export                                       
   `--family BK=RODINA` (opakovateľné, pozri Rodiny). Bez `--only-export` číta dashboard aj lokálne exporty
   z `BOOKMAKERS`/`INGEST_REMOTE` ako doteraz.
 - UI ostáva iba na localhoste. Vzdialený prístup k UI: `ssh -L 8790:127.0.0.1:8790 dashboard-host`.
+- Prevádzka servera (`docs/remote-server-deployment.md`): `--export-timeout S` (čítanie exportu, predvolene 5 s;
+  pomalá brána/Tipos 30 s), `--ops MENO=URL` (opakovateľné; JSON stav procesu, napr. CDP brána
+  `http://127.0.0.1:8780/api/status` so schémou `surebet-collector-status/1`, iné JSONy sa zobrazia genericky),
+  `--host-status SÚBOR` (výstup `python -m surebet.server.monitor`, schéma `surebet-host-status/1`: CPU/RAM
+  jednotiek, disk, upozornenia). API `GET /api/ops` (zberače, stav stránok, `modes` po stávkovke a zdroji/režime,
+  `conflicts`, host) a `GET /api/host`; v UI záložka **Prevádzka**. `ingesting` je pravda len pri použiteľnom
+  zdroji s aspoň jedným práve platným kurzom (otvorený trh, ktorý nie je po `max_age` a ponúka aspoň jeden
+  výsledok) – bežiaca služba, heartbeat ani prijaté zápasy nie sú dôkazom kurzov. `last_batch` je čas
+  poslednej dávky práve toho zdroja (nie celej stávkovky).
+- `conflicts`: `duplicate_producer` = ten istý zdroj (stávkovka, source) na dvoch exportoch (číta sa prvý;
+  taký zdroj je pre dashboard nepoužiteľný – jeho zápasy vypadnú z arbitráže, kým duplicita nezmizne),
+  `multiple_producers` = dva rôzne producenti tej istej stávkovky a režimu (prematch/LIVE); producent je
+  export pri pull zdrojoch a `server/instance` pri push prúdoch (dve vetvy jednej inštancie nie sú konflikt),
+  zoznam je v `producers`.
 
 ### Scraper server
 

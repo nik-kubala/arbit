@@ -25,6 +25,7 @@ from .fleet import Fleet
 from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
 from .ingest import make_ingest_server
 from .producers import BOOKMAKER_RE, ProducersFile
+from .ops import OpsMonitor, parse_ops, redact_url
 from .server import make_server
 
 
@@ -111,6 +112,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--family", action="append", default=[], metavar="BK=RODINA",
                     help="autoritatívna rodina stávkovky, ktorú register nepozná (arbitráž inak stávkovku vyradí)")
     ap.add_argument("--no-ingest", action="store_true", help="neprijímať dávky od vzdialených serverov")
+    ap.add_argument("--export-timeout", type=float, default=5.0,
+                    help="časový limit jedného čítania exportu /odds/v1 v sekundách (predvolene 5; pri pomalej bráne vyššie)")
+    ap.add_argument("--ops", action="append", default=[], metavar="MENO=URL",
+                    help="JSON statusový endpoint na prevádzkový monitoring (napr. brána /api/status); dá sa opakovať")
+    ap.add_argument("--host-status", default=None, metavar="SÚBOR",
+                    help="súbor host monitora (schéma surebet-host-status/1)")
     ap.add_argument("--ingest-host", default="127.0.0.1",
                     help="adresa príjmu; mimo 127.0.0.1 len s --tls-cert/--tls-key (odporúčané: SSH tunel)")
     ap.add_argument("--ingest-port", type=int, default=8791)
@@ -125,8 +132,10 @@ def main(argv: list[str] | None = None) -> int:
         enabled = {}
     else:
         endpoints, enabled = endpoints_from_config(a.export), enabled_from_config()
+    pairs = parse_ops(a.ops)
+    ops = OpsMonitor(pairs, a.host_status, timeout=a.export_timeout)
     hub = Hub(endpoints, enabled, history_dir=a.history_dir, retain_days=a.retain_days, retain_mb=a.retain_mb,
-              min_free_mb=a.min_free_mb, families=_families(a.family))
+              min_free_mb=a.min_free_mb, families=_families(a.family), timeout=a.export_timeout, ops=ops)
     arb = ArbSearch(hub)
     server = make_server(hub, arb, a.host, a.port)
     ingest = None
@@ -136,9 +145,12 @@ def main(argv: list[str] | None = None) -> int:
         ingest = make_ingest_server(fleet, a.ingest_host, a.ingest_port, a.tls_cert, a.tls_key,
                                     int(a.max_body_mb * 1024 * 1024))
         threading.Thread(target=ingest.serve_forever, daemon=True, name="inspector-ingest").start()
-    hub.start()
-    signal.signal(signal.SIGTERM, _interrupt)       # aj `kill` dopíše históriu (finally nižšie)
     log = logging.getLogger("surebet.inspector")
+    ops.start()
+    hub.start()
+    log.info("Prevádzkový monitoring: ops %s; host-status %s; export timeout %gs",
+             [f"{n}={redact_url(u)}" for n, u in pairs] or "vypnutý", a.host_status or "vypnutý", a.export_timeout)
+    signal.signal(signal.SIGTERM, _interrupt)       # aj `kill` dopíše históriu (finally nižšie)
     log.info("Inšpektor kurzov: http://%s:%d  (zapnuté: %s; exporty: %s; história: %s)", a.host, server.server_address[1],
              ", ".join(enabled) or "žiadne", ", ".join(e.url for e in endpoints) or "žiadne", a.history_dir)
     free = shutil.disk_usage(a.history_dir).free / 1024 ** 2
@@ -161,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
             ingest.shutdown()
             fleet.maintain()             # uloží známe servery na zobrazenie po reštarte
         arb.stop()
+        ops.stop()
         hub.close()                     # dopíše rozpracovanú históriu na disk
     return 0
 

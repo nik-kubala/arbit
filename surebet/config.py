@@ -44,10 +44,22 @@ PROVIDERS = _list("PROVIDERS", "fortuna,oddspapi,pulsescore")
 # napr. "fortuna". Zapnutý adaptér nahrádza staršie zdroje tej istej stávkovky (INFO.replaces).
 BOOKMAKERS = _list("BOOKMAKERS")
 # Zber na inom procese/stroji: "fortuna=http://10.0.0.2:8770" – scanner potom adaptér nespúšťa, len číta
-# jeho export (python -m surebet.ingestion serve). Mimo localhost je povinný INGEST_REMOTE_TOKEN
-# (iné tajomstvo než INGEST_TOKEN rozšírenia v paneli).
+# jeho export (python -m surebet.ingestion serve). Viac producentov jednej stávkovky oddeľ "|", napr.
+# "tipsport=http://127.0.0.1:8765|http://127.0.0.1:8780" (LIVE receiver + CDP brána); ten istý zdroj
+# od dvoch producentov = oba nepoužiteľné (duplicate_producer). Mimo localhost je povinný
+# INGEST_REMOTE_TOKEN (iné tajomstvo než INGEST_TOKEN rozšírenia v paneli).
 INGEST_REMOTE = dict(s.split("=", 1) for s in _list("INGEST_REMOTE") if "=" in s)
 INGEST_REMOTE_TOKEN = os.getenv("INGEST_REMOTE_TOKEN", "")
+# Adresár zámkov producentov (server): jedna stávkovka + režim (prematch/live) = jeden aktívny
+# producent na stroji; druhý proces sa odmietne spustiť. Prázdne = bez zámkov (vývoj).
+INGEST_LOCK_DIR = os.getenv("INGEST_LOCK_DIR", "")
+# Server: scanner je len čitateľ. 1 = adaptér, ktorý by bez INGEST_REMOTE zbieral v procese scanneru
+# (natívny producent), sa odmietne spustiť – inak by sa popri službe fortuna/tipos objavil druhý producent.
+INGEST_REQUIRE_REMOTE = os.getenv("INGEST_REQUIRE_REMOTE", "0") == "1"
+# CDP brána zberačov z tools/bet365-cdp (python -m surebet.cdp_gateway, docs/remote-server-deployment.md):
+# adresa jej exportu /odds/v1 pre adaptéry nike/doxxbet/synottip/stake a token uploadu zberača
+CDP_GATEWAY_URL = os.getenv("CDP_GATEWAY_URL", "http://127.0.0.1:8780")
+CDP_INGEST_TOKEN = os.getenv("CDP_INGEST_TOKEN", "")
 # Export kontraktu na /odds/v1: vždy pri `python -m surebet.ingestion serve`; scanner ho vystaví s INGEST_SERVE=1
 INGEST_SERVE = os.getenv("INGEST_SERVE", "0") == "1"
 INGEST_HOST = os.getenv("INGEST_HOST", "127.0.0.1")

@@ -84,7 +84,8 @@ class Browser:
                 raise RuntimeError("Chrome for Testing nenaštartoval")
             time.sleep(0.1)
         port, path = port_file.read_text().splitlines()[:2]
-        self.ws = websocket.create_connection(f"ws://127.0.0.1:{port}{path}", timeout=30)
+        # Chrome 149+ odmieta CDP WebSocket s hlavičkou Origin bez --remote-allow-origins; harness ju neposiela.
+        self.ws = websocket.create_connection(f"ws://127.0.0.1:{port}{path}", timeout=30, suppress_origin=True)
         self._id = 0
 
     def cmd(self, method: str, **params) -> dict:
