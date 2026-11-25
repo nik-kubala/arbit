@@ -16,11 +16,12 @@ scp $OUT HOST:/root/surebet-server-$REV.tgz
 ssh HOST "echo '$SHA  /root/surebet-server-$REV.tgz' | sha256sum -c -"
 
 # 2) iba prvýkrát: príprava hostiteľa (balíčky, používateľ, adresáre, Node, šablóny v /etc/surebet-server)
-#    rc=$? pred rm -rf: neúspech install.sh sa nesmie zamaskovať uprataním dočasného adresára
-ssh HOST "d=\$(mktemp -d) && tar -xzf /root/surebet-server-$REV.tgz -C \$d deploy && \$d/deploy/install.sh; rc=\$?; rm -rf \$d; exit \$rc"
+#    rc=\$? pred rm -rf: neúspech install.sh sa nesmie zamaskovať uprataním dočasného adresára.
+#    Apostrofy: \$(mktemp -d), \$d a \$? musí vyhodnotiť server, nie lokálny shell.
+ssh HOST 'd=\$(mktemp -d) && tar -xzf /root/surebet-server-$REV.tgz -C \$d deploy && \$d/deploy/install.sh; rc=\$?; rm -rf \$d; exit \$rc'
 
 # 3) nová verzia (offline testy na serveri; pri zlyhaní sa neaktivuje)
-ssh HOST "d=\$(mktemp -d) && tar -xzf /root/surebet-server-$REV.tgz -C \$d deploy && \$d/deploy/bin/surebet-release deploy $REV /root/surebet-server-$REV.tgz; rc=\$?; rm -rf \$d; exit \$rc"
+ssh HOST 'd=\$(mktemp -d) && tar -xzf /root/surebet-server-$REV.tgz -C \$d deploy && \$d/deploy/bin/surebet-release deploy $REV /root/surebet-server-$REV.tgz; rc=\$?; rm -rf \$d; exit \$rc'
 
 # 4) stav / návrat
 ssh HOST "surebetctl status"
