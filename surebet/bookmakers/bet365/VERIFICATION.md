@@ -66,6 +66,7 @@ Overené offline, v pracovnom strome W, bez siete a bez PulseScore:
 | `venv/bin/python -m surebet.bookmakers.bet365.tests_receiver` | návrat 0, vrátane zámkov (`Bet365-live`, `Bet365-prematch`) a SIGTERM |
 | `cd surebet/bookmakers/bet365/chrome_extension && node --test test-auto.mjs` | návrat 0, 14 testov auto režimu rozšírenia |
 | `node --check background.js && node --check popup.js` v `chrome_extension/` | syntaktická kontrola prešla |
+| `venv/bin/python -m surebet.bookmakers.bet365.e2e_capture [--no-headless] [--keep]` | Chrome for Testing 149 (`headless=new` aj okno), lokálny HTTPS/WSS mock s reálnymi Zap rámcami, skutočné rozšírenie, skutočný receiver, externý CDP klient | Návrat 0 a `VŠETKO OK` v štyroch behoch (~17 s): auto režim zapnutý cez popup (ako operátor) pripojil kartu sám, `chrome.debugger` **funguje súčasne** s CDP klientom na tej istej karte, skutočné rámy prešli do `/odds/v1/changes` (ceny 1.38/5.5/7.0, `usable=true`), 403 na `contentapi/` dopyt zber zastavil (`blocked`) a auto režim sa znova nepripojil ani na novej karte |
 
 Prevádzkové vlastnosti overené kódom a testom:
 
@@ -102,11 +103,19 @@ a `attach` po dokončení znova overí blokáciu, takže karta, ktorá sa pripá
 sa hneď odpojí a nespustí `Network.enable`. Toto správanie pokrýva `chrome_extension/test-auto.mjs`
 (atrapa `chrome` API, bez prehliadača; testy s visiacim `attach`/`detach`).
 
-**Live-noverené musí byť**: (a) súbeh `chrome.debugger` s CDP klientom automatu na `127.0.0.1:9222` na tej
-istej karte – DevTools a `chrome.debugger` sú vzájomne výlučné, takže `attach` môže zlyhať; (b) skutočné
-`Network.getResponseBody` pre Zap rámce na `www.bet365.com`; (c) správanie po reálnej blokácii od Bet365;
-(d) recyklácia kariet automatu (`recycle_min`, `gc_every`) so zapnutým auto režimom. Offline testy tieto
-podmienky nenahrádzajú.
+**Súbeh debuggerov je offline overený** (`e2e_capture.py`, reálny Chrome for Testing 149): `chrome.debugger`
+rozšírenia a externý CDP klient na tej istej karte fungujú **súčasne** – `chrome.debugger.attach` uspeje aj
+vtedy, keď kartu už drží cudzí CDP klient, `Page.navigate`/`Runtime.evaluate` prechádzajú bez chýb a po
+`about:blank` sa rozšírenie pripojí znova. Harness zapína auto režim cez CDP, overuje príjem reálnych Zap
+rámcov do `/odds/v1`, trvalú blokáciu po 403 a to, že sa auto režim potom znova nepripojí. Ostáva
+**live-noverené**: (b) skutočné `Network.getResponseBody` pre Zap rámy na `www.bet365.com`; (c) správanie po
+reálnej blokácii od Bet365; (d) recyklácia kariet automatu (`recycle_min`, `gc_every`) so zapnutým auto
+režimom; (e) spoločný beh s automatom `main.mjs` na `127.0.0.1:9222` nad skutočnou stránkou. Offline testy
+tieto podmienky nenahrádzajú.
+
+Dve úskalia mock prostredia, ktoré harness doložil: `MAP *` prepričuje aj IP literál, takže bez
+`EXCLUDE 127.0.0.1` by rozšírenie posielalo dávky na mock namiesto receivera; a `Network.loadingFinished`
+dostane debugger až vtedy, keď stránka telo odpovede prečíta.
 
 Na strane receivera ukončený zber (`stop`/`blocked`) **uvoľní kontext karty** (`HubSource.views`), takže
 recyklácia kariet nevyčerpá limit 32 kontextov; stop sa objaví v `/status.finished[]`, export dostane

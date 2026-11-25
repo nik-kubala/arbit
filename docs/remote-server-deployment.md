@@ -407,11 +407,17 @@ Každú etapu spúšťa až schválenie používateľa. Pri 403/429/výzve etapu
 
 ## Čo treba overiť naživo
 
-Prístup zo serverovej IP (geoblokácia, podmienky, výzvy), Chromium sandbox na Proxmox jadre,
-`--load-extension` v Debian `chromium` na x86_64 serveri (lokálne overené iba arm64 v kontajneri), správanie Bet365 prihlásenia po reštarte (profil), súbeh Zap
-rozšírenia s CDP automatom na kartách `www.bet365.com`, skutočná
-spotreba prehliadačov, rýchlosť zberu a pokrytie pri 1 req/s, Tipsport LIVE na Linuxe, reálny formát
-odpovedí stávkoviek voči nahratým fixtures, Node SHA256 pre `linux-x64` pri prvej inštalácii.
+Už overené na cieľovom serveri (staging 25. 11. 2026, bez stávkoviek): Chromium sandbox na Proxmox jadre,
+`--load-extension` v Debian Chromium 156 na x86_64 (ID = `extensions.env`), Node v22.21.1 so SHA256 pre
+`linux-x64`, jednotky systemd 257, VNC len cez SSH tunel, zotavenie po páde Xvfb/prehliadača/brány, riadené
+zatvorenie prehliadača (cookies prežijú), rollback a návrat (~8 s), offline testy na serveri.
+Offline (Chrome for Testing 149, mock) overený aj súbeh Zap rozšírenia s cudzím CDP klientom na tej istej
+karte (`python -m surebet.bookmakers.bet365.e2e_capture`).
+
+Ostáva naživo: prístup zo serverovej IP (geoblokácia, podmienky, výzvy), správanie Bet365 prihlásenia po
+reštarte (profil), súbeh Zap rozšírenia s automatom `main.mjs` na skutočnej stránke `www.bet365.com`,
+skutočná spotreba prehliadačov pri zbere, rýchlosť zberu a pokrytie pri 1 req/s, Tipsport LIVE na Linuxe
+so skutočnou stránkou, reálny formát odpovedí stávkoviek voči nahratým fixtures.
 
 ## Riešenie problémov
 
