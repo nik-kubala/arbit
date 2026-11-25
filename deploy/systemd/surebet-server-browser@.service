@@ -1,7 +1,10 @@
 [Unit]
 Description=Surebet Chromium profil %i (headed na Xvfb)
 PartOf=surebet-server.target
-Requires=surebet-server-xvfb@%i.service
+# Wants + Upholds (nie Requires): po páde Xvfb ho systemd znova spustí a prehliadač nezastaví – s Requires by
+# prehliadač po páde Xvfb ostal dole (overené na serveri).
+Wants=surebet-server-xvfb@%i.service
+Upholds=surebet-server-xvfb@%i.service
 After=surebet-server-xvfb@%i.service
 JoinsNamespaceOf=surebet-server-xvfb@%i.service
 StartLimitIntervalSec=300
@@ -18,7 +21,9 @@ ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait cdp ${BROWSER_
 # Riadené zatvorenie (CDP Browser.close) uloží rozpracované cookies – SIGTERM by stratil zápisy z posledných ~30 s
 # (overené na serveri: prihlásenie spred chvíle by po reštarte zmizlo). Bez CDP portu ostáva len KillSignal.
 ExecStop=/opt/surebet-server/current/venv/bin/python /opt/surebet-server/current/deploy/bin/surebet-browser-stop ${BROWSER_CDP_PORT} $MAINPID 15
-Restart=on-failure
+# always: Chromium po strate X spojenia (pád Xvfb) skončí kódom 0 – on-failure by ho nespustil znova.
+# `systemctl stop` a ExecStop (Browser.close) reštart nevyvolajú.
+Restart=always
 RestartSec=10s
 KillSignal=SIGTERM
 TimeoutStopSec=30s

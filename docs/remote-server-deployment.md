@@ -48,8 +48,12 @@ flowchart LR
 | Firewall (voliteľný) | `surebet-server-firewall` | – | loopback porty len root + služba |
 
 Jednotky (okrem `vnc@`) majú `PartOf=` a `WantedBy=surebet-server.target`: `surebetctl stop|start|restart`
-pôsobí na celý strom. Poradie: `xvfb@ → browser@ → automat@` (automat `Requires=` aj bránu, lebo bez nej
-nepozná zakázané stránky), receivery a brána pred scannerom a Inspectorom. Každá služba má
+pôsobí na celý strom. Poradie: `xvfb@ → browser@ → automat@` a brána pred automatom (`After=`), receivery a
+brána pred scannerom a Inspectorom. Závislosti sú `Wants=` + `Upholds=` (nie `Requires=`): po páde Xvfb ho
+prehliadač drží v behu a sám sa reštartuje (`Restart=always` – Chromium po strate X skončí kódom 0), po páde
+prehliadača či brány automat beží ďalej, znova sa pripojí a `Upholds=` prehliadač spustí. S `Requires=` ostal
+prehliadač po páde Xvfb dole (overené na serveri, `systemctl kill --signal=SIGKILL`). Ručne zastavený prehliadač
+automat hneď znova spustí – zastavuj celú trojicu (`surebetctl disable …`) alebo target. Každá služba má
 pripravenosť `ExecStartPost=surebet-wait …` (X socket, CDP `/json/version`, HTTP `/healthz`,
 `/status`), takže závislá služba sa nespustí skôr. Fortuna/Tipos aj brána preto čakajú na
 neautentifikovaný `GET /healthz` (readiness), nie na `/odds/v1/sources` – ten by s `INGEST_REMOTE_TOKEN`
@@ -150,7 +154,7 @@ atómovo prepne; pri chybe ostane stará kópia), prepíše `extensions.env`, at
 `enabled` (`reset-failed` pred reštartom) – takže rollback vráti aj služby, ktoré zlá verzia nechala v
 `failed`, vrátane prehliadača a Xvfb (výnimky „nereštartuj“ platia len pre zdravé jednotky, inak by
 prehliadač ostal dole). Keď beží `surebet-server.target`, spustí aj zapnuté (`enabled`) jednotky, ktoré
-sú `inactive` – napr. automat, ktorý systemd zastavil cez `Requires=` po páde prehliadača; po
+sú `inactive` – napr. ručne zastavené; po
 `surebetctl stop` (target neaktívny) sa neaktívne jednotky nespúšťajú. `vnc@` (`static`, zapína ho len operátor)
 sa nikdy nevzkriesi; zlyhanie jednotky, ktorá sa nereštartuje (`vnc@`, vypnutá služba), sa nemaže a
 aktiváciu zastaví ako chyba (oprav ju alebo `systemctl reset-failed JEDNOTKA`). Zdravé prehliadače sa

@@ -1,7 +1,11 @@
 [Unit]
 Description=Surebet CDP automat %i (node tools/bet365-cdp/main.mjs)
 PartOf=surebet-server.target
-Requires=surebet-server-browser@%i.service surebet-server-gateway.service
+# Wants (nie Requires): pád prehliadača/brány automat nezastaví – Requires by ho zastavil a po ich reštarte by
+# ostal dole (overené na serveri). Automat sa ku Chromiu/bráne sám znova pripája; Upholds drží prehliadač
+# v behu, kým automat beží (aj keď Chromium skončí kódom 0).
+Wants=surebet-server-browser@%i.service surebet-server-gateway.service
+Upholds=surebet-server-browser@%i.service
 After=surebet-server-browser@%i.service surebet-server-gateway.service
 StartLimitIntervalSec=300
 StartLimitBurst=5

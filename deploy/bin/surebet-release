@@ -124,8 +124,8 @@ activate() {
   # 5) reload a reštart bežiacich služieb; Xvfb/VNC nie, prehliadač len pri zmene jeho rozšírenia.
   #    Zapnuté jednotky, ktoré predošlá (zlá) verzia nechala `failed`, sa reštartujú vždy – výnimky nižšie
   #    platia len pre zdravé jednotky, inak by rollback „vzkriesil“ len tie, čo práve bežia, a prehliadač
-  #    či Xvfb by ostali dole. Rovnako zapnuté jednotky bez behu: pád prehliadača zastaví automat cez
-  #    `Requires=` a ten ostane `inactive`, nie `failed`. Tie sa spúšťajú len keď beží surebet-server.target,
+  #    či Xvfb by ostali dole. Rovnako zapnuté jednotky bez behu (napr. ručne zastavené alebo starší stav s
+  #    `Requires=`, ktorý automat po páde prehliadača zastavil). Tie sa spúšťajú len keď beží surebet-server.target,
   #    lebo po `surebetctl stop` nesmie aktivácia nič spustiť. Počíta sa iba presne `enabled` (nie `static`
   #    ako `vnc@`, ktorý zapína len operátor).
   systemctl daemon-reload
