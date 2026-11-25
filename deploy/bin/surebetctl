@@ -42,7 +42,8 @@ units_of() {
     tipsport-live) echo "${P}xvfb@tipsport-live.service ${P}browser@tipsport-live.service ${P}tipsport-receiver.service" ;;
   esac
 }
-gw_cli() { runuser -u "$APP" -- env PYTHONPATH="$ROOT/current" PYTHONDONTWRITEBYTECODE=1 "$PY" -m surebet.cdp_gateway sites "$@" --state-dir "$LIB/gateway"; }
+# cwd $LIB: config.py číta `.env` z aktuálneho adresára a /root používateľ služby nesmie čítať
+gw_cli() { (cd "$LIB" && runuser -u "$APP" -- env PYTHONPATH="$ROOT/current" PYTHONDONTWRITEBYTECODE=1 "$PY" -m surebet.cdp_gateway sites "$@" --state-dir "$LIB/gateway"); }
 gw_state() { gw_cli list 2>/dev/null | awk -v s="$1" '$1==s {print $2}'; }
 
 # Jedna mutácia naraz: sources.conf → stav brány → jednotky → scanner-sources.env. Bez zámku by sa dve

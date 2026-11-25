@@ -41,4 +41,8 @@ if ! unshare -U true 2>/dev/null; then
   echo "kernel.unprivileged_userns_clone, AppArmor). Prehliadač sa nespustí; --no-sandbox nepoužívame." >&2
   exit 1
 fi
-exec "${BROWSER_BIN:-/usr/bin/chromium}" "${args[@]}" "${extra[@]}" "${BROWSER_START_URL:-about:blank}"
+# Debianský /usr/bin/chromium pridáva --load-extension= (prázdne), --enable-remote-extensions a Google kľúče
+# z /etc/chromium.d; preto priamo binárka, wrapper len ako záloha (iné distribúcie).
+bin="${BROWSER_BIN:-}"
+[ -n "$bin" ] || { [ -x /usr/lib/chromium/chromium ] && bin=/usr/lib/chromium/chromium || bin=/usr/bin/chromium; }
+exec "$bin" "${args[@]}" "${extra[@]}" "${BROWSER_START_URL:-about:blank}"

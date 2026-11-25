@@ -102,7 +102,8 @@ receiver prijme dávky z hocijakého `chrome-extension://<a-p>{32}` pôvodu a do
 - Chromium: dedikovaný profil `/var/lib/surebet-server/profiles/bet365`, CDP `127.0.0.1:9222`, beží pod Xvfb
   na `:91` (`surebet-server-browser@bet365.service`, env `browser-bet365.env`). Rozšírenie sa načítava cez
   `--load-extension=/opt/surebet-server/extensions/bet365-zap` (`deploy/bin/surebet-browser`, Debian
-  balík `chromium` na `/usr/bin/chromium` – ten ešte podporuje `--load-extension`, značkový Chrome 137+ nie).
+  balík `chromium`, spúšťaný priamo cez `/usr/lib/chromium/chromium` bez wrappera `/usr/bin/chromium`, ktorý
+  pridáva prázdne `--load-extension=`; ten ešte podporuje `--load-extension`, značkový Chrome 137+ nie).
 - **ID rozbaleného rozšírenia** je deterministické: Chromium počíta `sha256(absolútna cesta k adresáru
   rozšírenia)`, prvých 32 hex znakov prevedie na `a`–`p`. Preto musí byť adresár stabilný (nie
   `releases/<rev>/…`). `deploy/bin/surebet-release` ho počíta a zapisuje do
