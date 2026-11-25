@@ -120,7 +120,8 @@ export class TipsportCollector {
       this.d.say && this.d.say('Tipsport: HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(2) + '/s');
       return null;
     }
-    if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
+    // posledný nečakaný kód ostane v `err` (živý test 25. 11.: 342 chýb pred 429 bez známeho kódu)
+    if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); this.stat.err = 'HTTP ' + r.s; if (r.s === 0) this.pageFail++; return null; }
     let data;
     try { data = JSON.parse(r.t); }
     catch (_) { this.stat.fail++; if (looksHtml(r.t)) await reportChallenge(this.d, TIPSPORT_ORIGIN); return null; }

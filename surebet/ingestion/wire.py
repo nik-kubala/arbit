@@ -101,7 +101,10 @@ class RemoteAdapter(Adapter):
     samostatného producenta a pustiť duplicitné kurzy do arbitráže – duplicita sa vyvráti až úspešnou
     odpoveďou, ktorá zdroj naozaj neuvádza."""
 
-    def __init__(self, info: BookmakerInfo, url: str, token: str = "", timeout: float = 5.0, clock=time.time,
+    # (spojenie, čítanie): producent celú snímku najprv serializuje a až potom posiela. Pri 5 s čítania sa veľká
+    # snímka (Tipos/Fortuna pri plnom CPU, živý test 25. 11.) nikdy nedočítala a každý pokus ju staval znova.
+    def __init__(self, info: BookmakerInfo, url: str, token: str = "", timeout: float | tuple[float, float] = (5.0, 60.0),
+                 clock=time.time,
                  http=requests):
         self.urls = [u.strip().rstrip("/") for u in url.split("|") if u.strip()]
         self.info, self.url, self._clock, self._http, self._timeout = info, "|".join(self.urls), clock, http, timeout
