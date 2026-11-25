@@ -1153,6 +1153,34 @@ def test_pipeline_bounded_concurrency_without_barrier():
     assert fake.during_slow >= 10, fake.during_slow       # bariéra dávky by tu dala najviac 2
 
 
+def test_close_returns_pending_cycle_immediately():
+    """close() počas čakania na ďalšiu splatnú obnovu vráti run_cycle hneď (`closed`), nie až po deadline –
+    inak adaptér pri stop() čaká 5 s na vlákno, ktoré ešte minute visí."""
+    tid, fid = "ufo:tour:test-close", "ufo:mtch:test-close"
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test C", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     int((T0 + 48 * 3600) * 1000), tid)])},
+                       overview={fid: [_market(f"ufo:mkt:{fid}-01", fid)]})
+    clock = Clock(T0)
+    fake.clock, fake.tick = clock, 1.0
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1, overview_batch=1))
+    assert eng.run_cycle(clock.t + 5_000)["stopped"] == "idle" and eng.views()
+    calls = len(fake.paths())
+    out: dict = {}
+
+    def cycle():
+        out["report"] = eng.run_cycle(clock.t + 5_000, until_idle=False)
+
+    thread = threading.Thread(target=cycle, daemon=True)
+    thread.start()
+    time.sleep(0.1)                                # kolo čaká na najbližšiu splatnosť (overview 600 s)
+    eng.close()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive(), "run_cycle po close() čaká do deadline"
+    assert out["report"]["stopped"] == "closed" and len(fake.paths()) == calls
+
+
 def test_detail_mode_with_batched_overview_side_channel():
     """Detail mód + dávkové overview: prvé hlavné kurzy všetkých zápasov dávkami pred detailmi; neskôr sa hlavné
     trhy obnovujú dávkami častejšie než detail a ďalšie trhy z detailu ostávajú so svojím časom."""

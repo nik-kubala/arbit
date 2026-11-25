@@ -295,6 +295,7 @@ class PrematchEngine:
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self._pool: ThreadPoolExecutor | None = None
+        self._closed = False
         self._sports: dict[str, _SportState] = {}
         self._sport_order: list[str] = []
         self._tournaments: dict[str, _TournamentState] = {}
@@ -399,9 +400,10 @@ class PrematchEngine:
         self._wake.set()
 
     def close(self) -> None:
-        """Ukončí pool vlákien (rozpracované požiadavky dobehnú v pozadí)."""
+        """Ukončí pool vlákien (rozpracované požiadavky dobehnú v pozadí) a čakajúce kolo hneď vráti."""
         with self._lock:
             pool, self._pool = self._pool, None
+            self._closed = True
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
         self._wake.set()
@@ -427,17 +429,21 @@ class PrematchEngine:
             "markets": {"units": 0, "fixtures": 0, "applied": 0, "failed": 0, "skipped_outdated": 0},
             "batching_mismatches": 0, "complete": False, "state": "OK",
         }
-        pool = self._executor()
+        pool = None if self._closed else self._executor()
         running: dict[Future, _Task] = {}
         stop: str | None = None
         try:
             while True:
                 now = self.clock()
                 if stop is None:
-                    if self.http.paused():
+                    if self._closed:
+                        stop = "closed"
+                    elif self.http.paused():
                         stop = "paused"
                     elif now >= deadline:
                         stop = "deadline"
+                if stop is None and self._closed:
+                    stop = "closed"
                 if stop is None and len(running) < self._workers:
                     for task in self._take_tasks(now, self._workers - len(running), until_idle):
                         running[pool.submit(self._execute, task)] = task

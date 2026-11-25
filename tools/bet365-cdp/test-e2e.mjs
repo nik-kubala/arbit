@@ -11,7 +11,8 @@ import {spawn, execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const chrome = ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(f => fs.existsSync(f));
+const chrome = [process.env.CHROME_BIN, '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']
+  .find(f => f && fs.existsSync(f));
 if (!chrome) { console.log('bet365-cdp e2e: Chrome tu nie je – preskočené'); process.exit(0); }
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'b365cdp-'));
 execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', tmp + '/k.pem', '-out', tmp + '/c.pem', '-days', '1',
@@ -58,7 +59,8 @@ const api = http.createServer((q, s) => {
 await new Promise(r => setTimeout(r, 200));
 const sitePort = site.address().port, apiPort = api.address().port, cdpPort = 9300 + Math.floor(Math.random() * 500);
 const browser = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=' + cdpPort, '--user-data-dir=' + tmp + '/profile',
-  '--host-resolver-rules=MAP www.365365104.com 127.0.0.1:' + sitePort, '--ignore-certificate-errors', '--no-first-run', '--no-proxy-server', 'about:blank'], {stdio: 'ignore'});
+  '--host-resolver-rules=MAP * 127.0.0.1:' + sitePort + ', EXCLUDE 127.0.0.1', '--ignore-certificate-errors',
+  '--no-first-run', '--no-proxy-server', '--disable-background-networking', 'about:blank'], {stdio: 'ignore'});
 let prog, out = '';
 const cleanup = () => { try { prog?.kill(); } catch (_) {} try { browser.kill(); } catch (_) {} site.close(); api.close(); try { fs.rmSync(tmp, {recursive: true, force: true, maxRetries: 5, retryDelay: 300}); } catch (_) {} };
 try {

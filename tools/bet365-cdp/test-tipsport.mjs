@@ -1,6 +1,6 @@
 // Testy zberača Tipsportu bez siete a bez Chrome: atrapa stránky odpovedá na výrazy fetch.
 import assert from 'node:assert/strict';
-import {TipsportCollector, trimList, trimDetail, trimBulk, listBody, bulkBody, detailPath, fetchExpression, countMatches, LIST_PATH, BULK_PATH, DEFAULT_BULK_VIEWS, TIPSPORT_ORIGIN} from './tipsport.mjs';
+import {TipsportCollector, trimList, trimDetail, trimBulk, listBody, bulkBody, detailPath, fetchExpression, countMatches, LIST_PATH, BULK_PATH, TIPSPORT_ORIGIN} from './tipsport.mjs';
 
 function world(handler, extra = {}) {
   const w = {t: 1000, sent: [], calls: [], saved: null, busy: 0, maxBusy: 0, plan: {at: 1000, wanted: {tipsport: []}, hot: {tipsport: []}}, verify: {}};
@@ -129,7 +129,15 @@ assert.ok(!('junk' in bulkTrim) && !('extra' in bulkMatch) && !('x' in bulkMatch
 assert.deepEqual(trimBulk({a: 1}), {a: 1});
 assert.deepEqual(bulkBody('V', [16, 23]).matchViewFilters, [{matchView: 'V', id: {superSportId: 16}}, {matchView: 'V', id: {superSportId: 23}}]);
 assert.equal(bulkBody('V', [16]).limit, 3000); assert.equal(bulkBody('V', [16]).filterByDate, false);
-assert.ok(DEFAULT_BULK_VIEWS.includes('ASIAN_TOTAL_25') && DEFAULT_BULK_VIEWS.length > 1);
+
+// Chýbajúce nastavenie (aj v režime brány/collect_all) nemíňa rozpočet na experimentálne pohľady.
+{
+  const w = world(bulkHandler, {cfg: {collect_all: true}});
+  w.plan = {at: w.t, disabled: [], wanted: {tipsport: ['201']}, hot: {tipsport: []}};
+  const c = new TipsportCollector(w.d);
+  for (let i = 0; i < 5; i++) await c.step();
+  assert.deepEqual(w.calls.map(x => x.path), [...Array(4).fill(LIST_PATH), detailPath('201')]);
+}
 
 // brána: zoznamy -> bulk pohľady -> detaily; jeden pohľad = všetky športy naraz, vždy jedna požiadavka
 let bw = world(bulkHandler, {cfg: {tipsport_bulk_sec: 60, tipsport_bulk_views: ['V1', 'V2'], tipsport_list_sec: 1000}});

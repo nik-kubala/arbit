@@ -127,6 +127,8 @@ class FortunaAdapter(Adapter):
             self._last_report = report
             self._cycles += 1
             self._cycle_at = self.clock()
+            if report.get("stopped") == "closed":
+                break                                      # engine zavretý (stop adaptéra) – koniec vlákna
             if report.get("stopped") == "paused" and self._stop.wait(PAUSED_PAUSE_SEC):
                 break
 

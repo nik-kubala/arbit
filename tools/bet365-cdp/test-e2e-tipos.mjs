@@ -16,9 +16,12 @@ import {spawn, execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)), REPO = path.join(HERE, '..', '..');
-const chrome = ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(f => fs.existsSync(f));
+const chrome = [process.env.CHROME_BIN, '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']
+  .find(f => f && fs.existsSync(f));
 if (!chrome) { console.log('tipos e2e: Chrome tu nie je – preskočené'); process.exit(0); }
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tiposcdp-'));
+const config = path.join(tmp, 'config.json');
+fs.writeFileSync(config, JSON.stringify({synottip: false}));
 execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', tmp + '/k.pem', '-out', tmp + '/c.pem', '-days', '1',
   '-subj', '/CN=tipkurz.etipos.sk'], {stdio: 'ignore'});
 
@@ -62,7 +65,7 @@ const site = https.createServer({key: fs.readFileSync(tmp + '/k.pem'), cert: fs.
       call.ok = true; srv.okOurs++;
       const rv = ep === 'GetWebStandardEventExt' ? SAMPLE : String(b.CategoryID) === '41' ? inner : EMPTY;
       json({Result: 1, Token: token(), ReturnValue: rv, Type: 'x'});
-      // po piatich úspešných odpovediach relácia „vyprší“: starý kľúč prestane platiť (stránka o tom nevie)
+      // Po prvom úplnom kole relácia vyprší, stránka o tom ešte nevie.
       if (!srv.expired && srv.okOurs >= srv.expireAfter) { srv.expired = true; srv.session++; srv.tokens.push(token()); }
     }, 150);
   });
@@ -83,17 +86,18 @@ const api = http.createServer((q, s) => {
 await new Promise(r => setTimeout(r, 200));
 const sitePort = site.address().port, apiPort = api.address().port, cdpPort = 9300 + Math.floor(Math.random() * 500);
 const browser = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=' + cdpPort, '--user-data-dir=' + tmp + '/profile',
-  '--host-resolver-rules=MAP tipkurz.etipos.sk 127.0.0.1:' + sitePort, '--ignore-certificate-errors', '--no-first-run', '--no-proxy-server', 'about:blank'], {stdio: 'ignore'});
+  '--host-resolver-rules=MAP * 127.0.0.1:' + sitePort + ', EXCLUDE 127.0.0.1', '--ignore-certificate-errors',
+  '--no-first-run', '--no-proxy-server', '--disable-background-networking', 'about:blank'], {stdio: 'ignore'});
 let prog, out = '';
 const cleanup = () => { try { prog?.kill(); } catch (_) {} try { browser.kill(); } catch (_) {} site.close(); api.close(); try { fs.rmSync(tmp, {recursive: true, force: true, maxRetries: 5, retryDelay: 300}); } catch (_) {} };
 try {
   for (let i = 0; i < 50; i++) { try { if ((await fetch('http://127.0.0.1:' + cdpPort + '/json/version')).ok) break; } catch (_) {} await new Promise(r => setTimeout(r, 200)); }
   prog = spawn(process.execPath, [path.join(HERE, 'main.mjs')], {env: {...process.env, SUREBET_SERVER: 'http://127.0.0.1:' + apiPort, SUREBET_TOKEN: 'tajny-test', SUREBET_SITES: 'tipos',
-    SUREBET_CDP_PORT: String(cdpPort), SUREBET_DATA_DIR: tmp, SUREBET_STATE: tmp + '/state.json'}});
+    SUREBET_CDP_PORT: String(cdpPort), SUREBET_CONFIG: config, SUREBET_DATA_DIR: tmp, SUREBET_STATE: tmp + '/state.json'}});
   prog.stdout.on('data', d => { out += d; }); prog.stderr.on('data', d => { out += d; });
   const t0 = Date.now(), LIST = 'https://tipkurz.etipos.sk' + API + 'GetWebStandardEvents', DETAIL = 'https://tipkurz.etipos.sk' + API + 'GetWebStandardEventExt';
   const lists = id => got.items.filter(i => i.url === LIST && i.body === JSON.stringify({CategoryID: String(id)}));
-  // 1. prvé kolo: štyri zoznamy + detail hľadaného zápasu; 2. relácia vyprší -> tri odmietnutia -> nové načítanie stránky -> zber pokračuje
+  // Celý prvý prechod, simulované vypršanie relácie, jedna obnova stránky, opäť celý prechod.
   const want = () => [28, 31, 2, 41].every(id => lists(id).length >= 2) && srv.pageLoads >= 2;
   while (!want() && Date.now() - t0 < 100000) await new Promise(r => setTimeout(r, 250));
   const dbg = () => '\n' + JSON.stringify({pageLoads: srv.pageLoads, session: srv.session, denied: srv.denied, ok: srv.okOurs, calls: srv.ours.map(c => [c.ep.slice(14), c.body.CategoryID || c.body.EventID, c.ok]),

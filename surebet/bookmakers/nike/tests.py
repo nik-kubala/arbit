@@ -90,6 +90,33 @@ def test_accept_list_then_detail_confirmed_at():
     fx = batch.fixtures[0]
     assert fx.complete and len({m.id.partition("/")[0] for m in fx.markets}) == 25
     assert sum(len(m.selections) for m in fx.markets) == 101 and fx.confirmed_at == AT + 30
+    # Neskorší zoznam neprepíše detail ani neomladí jeho kurzy.
+    assert half.accept(dict(list_item, captured_at=AT + 60)) is None
+    half.resync("prematch")
+    assert half.collect()[0].fixtures == (fx,)
+
+
+def test_late_promo_metadata_retracts_semantics_without_refreshing_prices():
+    src = CaptureSource(clock=lambda: AT)
+    detail = load()["details"][0]
+    assert src.accept(page(detail)) is None
+    eid = detail["sportEvents"][0]["sportEventId"]
+    assert src.accept({"url": DETAIL.format(eid), "host": "nike.sk", "body": None, "data": detail,
+                       "captured_at": AT + 1}) is None
+    before, = src.collect()[0].fixtures
+    bid = next(m.extra["bet_id"] for m in before.markets if m.id.endswith("/double"))
+    expected = {s.id: s.price for m in before.markets if m.extra["bet_id"] == bid for s in m.selections}
+    promo = page(detail, at=AT + 2)
+    promo["data"]["boxes"] = [{"special": True, "betIds": [bid]}]
+    assert src.accept(promo) is None
+    after, = src.collect()[0].fixtures
+    market, = (m for m in after.markets if m.extra["bet_id"] == bid)
+    assert market.id == bid and market.semantics is None and market.extra["special"] is True
+    assert {s.id: s.price for s in market.selections} == expected
+    assert all(s.role is None for s in market.selections)
+    assert after.confirmed_at == market.observed_at == before.confirmed_at == AT + 1
+    assert [m for m in before.markets if m.extra["bet_id"] != bid] == [
+        m for m in after.markets if m.extra["bet_id"] != bid]
 
 
 def test_newest_capture_wins():
@@ -263,12 +290,14 @@ CATALOGUE = ("https://www.nike.sk/api-gw/nikeone/v1/init-data/portal"
 
 
 def list_url(menu: str = "%2Ffutbal", day: str = "2026-11-18", *, pid: str | None = None,
-             page: int = 0, chains: int = 1, end: str | None = None) -> str:
+             page: int = 0, chains: int = 1, end: str | None = None, started: float | None = None) -> str:
     """Zoznamová URL so značkami, aké posiela `tools/bet365-cdp/nike.mjs` po úpravách."""
     url = ("https://www.nike.sk/api-gw/nikeone/v1/boxes/search/portal"
            f"?date={day}&limit=100&live=false&menu={menu}&minutes&order=&prematch=true&results=false")
     if pid is not None:
         url += f"&pass={pid}&page={page}&chains={chains}" + (f"&end={end}" if end else "")
+        if started is not None:
+            url += f"&pass_started_at={started}"
     return url
 
 
@@ -343,6 +372,21 @@ def test_incomplete_pass_no_removals():
         "úplne prejdené menu bez zápasu = zápas zo zdroja zmizol"
 
 
+def test_catalogue_keeps_detail_captured_during_pass_before_first_page():
+    src = CaptureSource(clock=lambda: AT + 20)
+    one, two = load()["details"][:2]
+    assert src.accept(page(one)) is None
+    src.collect()
+    eid = one["sportEvents"][0]["sportEventId"]
+    assert src.accept({"url": DETAIL.format(eid), "host": "nike.sk", "body": None, "data": one,
+                       "captured_at": AT + 8}) is None
+    assert src.accept(page(two, at=AT + 10, pid="1001", end="done", started=AT + 5)) is None
+    (delta,) = src.collect()
+    assert not delta.removed and any(fx.id == eid and fx.confirmed_at == AT + 8 for fx in delta.fixtures)
+    assert src.accept(page(two, at=AT + 15, pid="1002", end="done", started=AT + 13)) is None
+    assert src.collect()[0].removed == (eid,)
+
+
 def test_unknown_sport_collected():
     """Menu mimo mapovania (napr. nová esport hra) sa zbiera: sport=None, trhy bez sémantiky."""
     src = CaptureSource(clock=lambda: AT)
@@ -356,6 +400,7 @@ def test_unknown_sport_collected():
 
 def run():
     test_recordings()
+    test_late_promo_metadata_retracts_semantics_without_refreshing_prices()
     test_accept_list_then_detail_confirmed_at()
     test_newest_capture_wins()
     test_rejections_never_raise()
@@ -365,6 +410,7 @@ def run():
     test_catalogue_declares_menus()
     test_pass_termination_and_diagnostics()
     test_incomplete_pass_no_removals()
+    test_catalogue_keeps_detail_captured_during_pass_before_first_page()
     test_unknown_sport_collected()
     test_real_engine_through_remote_adapter()
     print("Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK")

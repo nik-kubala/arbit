@@ -833,6 +833,52 @@ def test_snapshot_delta_removal_resync():
                [s.price for m in final[i].markets for s in m.selections] for i in final)
 
 
+def test_unchanged_pass_keeps_retained_graph_and_advances_confirmation():
+    """Prechod bez zmeny drží tie isté objekty zápasov: nové dekódovanie ponuky sa zahodí (adaptér nedrží dva
+    grafy zároveň) a posúva sa iba confirmed_at, takže ďalšia dávka je len potvrdenie."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    adapter = adapter_for(client, clock, live_sec=0)
+    adapter.cycle()
+    items = dict(adapter._items["prematch"])
+    assert len(items) == 20
+    tokens = {fid: it.token for fid, it in items.items()}
+    clock.t += 180
+    adapter.cycle()
+    again = adapter._items["prematch"]
+    assert set(again) == set(items)
+    for fid, before in items.items():
+        after = again[fid]
+        assert after.token is tokens[fid] and after.token[2] is tokens[fid][2], fid
+        assert after is not before and after.confirmed_at == clock.t, fid
+    # zmena kurzu jedného zápasu: nový token, ostatné zápasy si držia pôvodný graf
+    detail(client.event_of("31", HOCKEY_MATCH), "100")["OddsList"][0]["Rate"] = 1.33
+    clock.t += 180
+    adapter.cycle()
+    changed = adapter._items["prematch"]
+    assert changed[HOCKEY_MATCH].token is not tokens[HOCKEY_MATCH]
+    untouched = next(fid for fid in items if fid != HOCKEY_MATCH)
+    assert changed[untouched].token is tokens[untouched]
+
+
+def test_unchanged_pass_resync_carries_latest_confirmation():
+    """Snímka po resyncu nesie čas posledného prechodu, nie čas prvého objavenia obsahu; store ju prijme."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    adapter = adapter_for(client, clock, live_sec=0)
+    store = OddsStore(clock=clock)
+    adapter.cycle()
+    first = adapter.collect()[0]
+    assert first.kind == "snapshot" and {f.confirmed_at for f in first.fixtures} == {CAPTURE_AT}
+    store.apply(first)
+    clock.t += 180
+    adapter.cycle()
+    adapter.resync("prematch")
+    snap = adapter.collect()[0]
+    assert snap.kind == "snapshot" and {f.confirmed_at for f in snap.fixtures} == {clock.t}
+    assert store.apply(snap).status == APPLIED
+
+
 def test_paging_and_new_market_types():
     """Stránkovanie podľa UnpaginatedEventCount; nový typ trhu počas prechodu = šport sa stiahne znovu so všetkými."""
     clock = Clock(CAPTURE_AT)

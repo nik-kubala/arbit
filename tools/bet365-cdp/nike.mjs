@@ -118,7 +118,11 @@ export class NikeCollector {
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }                  // karta nie je na stránke stávkovky -> hlavná slučka ju otvorí znova
     if (r.s === 401 || r.s === 403 || r.s === 407 || r.s === 429) {     // blokácia / limit / prihlásenie: 30 min nič, potom pomalšie
-      this.blockedUntil = this.d.now() + 30 * 60;
+      const now = this.d.now();
+      // Súbežné odpovede jednej vlny: prvý signál už blokuje a znížil strop – ďalšie nič nemenia
+      // (bez toho každá odpoveď znížila strop znova a posunula pauzu). Nový signál po vypršaní platí.
+      if (now < this.blockedUntil) return null;
+      this.blockedUntil = now + 30 * 60;
       this.cap = Math.max(this.minCap, this.rate * 0.75);
       this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
       await this.d.upload({url: this.origin + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
@@ -159,15 +163,16 @@ export class NikeCollector {
     if (String(next) === order) return 'repeat';
     return page + 1 >= MAX_PAGES ? 'cap' : 'more';
   }
-  // Reťazec = jedna dvojica deň × menu; strany idú po rade. Každá strana nesie `pass`, `page` a `chains`
-  // (koľko reťazcov prechod má), posledná aj `end` – bez `end` je reťazec nedokončený a brána z neho nemaže.
-  async chain(day, menu, pass, total) {
+  // Reťazec = jedna dvojica deň × menu; strany idú po rade. Každá strana nesie `pass`, `pass_started_at`
+  // (začiatok prechodu v jednotkách captured_at), `page` a `chains` (koľko reťazcov prechod má), posledná
+  // aj `end` – bez `end` je reťazec nedokončený a brána z neho nemaže.
+  async chain(day, menu, pass, started, total) {
     let order = '', events = 0;
     for (let page = 0; page < MAX_PAGES; page++) {
       let end = 'more';
       const d = await this.get(listPath(day, menu, order), out => {
         end = this.step(out, order, page);
-        return `&pass=${pass}&page=${page}&chains=${total}` + (end === 'more' ? '' : '&end=' + end);
+        return `&pass=${pass}&pass_started_at=${started}&page=${page}&chains=${total}` + (end === 'more' ? '' : '&end=' + end);
       });
       if (!d) { this.stat.cut++; return events; }
       this.stat.lists++;
@@ -187,9 +192,9 @@ export class NikeCollector {
     this.menuCursor = (this.menuCursor + take) % menus.length;
     const chains = [];
     for (const day of days(this.d.now() * 1000, this.hours)) for (const menu of window) chains.push([day, menu]);
-    const pass = String(Math.round(this.d.now() * 1000));
+    const pass = String(Math.round(this.d.now() * 1000)), started = this.d.now();   // začiatok prechodu (s, ako captured_at)
     let events = 0;
-    await this.pool(chains, async ([day, menu]) => { events += await this.chain(day, menu, pass, chains.length); }, this.K);
+    await this.pool(chains, async ([day, menu]) => { events += await this.chain(day, menu, pass, started, chains.length); }, this.K);
     this.stat.events = events;
   }
   due(id, sec) {
@@ -219,10 +224,12 @@ export class NikeCollector {
   }
   async round() {
     this.stat.roundAt = this.d.now();
-    try {
-      if (this.d.now() - this.listAt >= this.roundSec - 0.5) { this.listAt = this.d.now(); await this.lists(); }
-      await this.details();
-    } catch (e) { this.stat.err = String(e && e.message || e).slice(0, 80); }
+    const lists = this.d.now() - this.listAt >= this.roundSec - 0.5;
+    if (lists) this.listAt = this.d.now();
+    // Pomalá strana katalógu nemá zdržať detail; obe vetvy používajú to isté tempo.
+    const results = await Promise.allSettled([lists ? this.lists() : null, this.details()]);
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) this.stat.err = String(failed.reason?.message || failed.reason).slice(0, 80);
     this.stat.roundEnd = this.d.now(); this.stat.rounds++;
     for (const m of [this.lastDetail, this.attempt]) while (m.size > 5000) m.delete(m.keys().next().value);
   }

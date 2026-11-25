@@ -11,7 +11,8 @@ ako používa natívny klient v `prematch.py`):
 
 Položka uploadu: `{"url", "host", "body", "data", "captured_at", "via"}`; `body` je pri GET
 vždy `None`, nosičom je `data`. Strana zoznamu nesie v URL diagnostické značky `pass` (jeden
-prechod katalógom), `page` (poradie strany v reťazci), `chains` (koľko reťazcov prechod má)
+prechod katalógom), `pass_started_at` (čas štartu prechodu pred prvou odpoveďou), `page` (poradie
+strany v reťazci), `chains` (koľko reťazcov prechod má)
 a na poslednej strane reťazca `end` (dôvod konca: `done`/`no-cursor`/`repeat`/`cap`). Bez `end`
 je reťazec nedokončený a z prechodu sa nič neodstraňuje. Starší zberač značky neposiela –
 potom sa diagnostika ani odstraňovanie nedeje.
@@ -27,6 +28,7 @@ import math
 import threading
 import time
 from collections import Counter
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, urlparse
 
@@ -78,6 +80,35 @@ def _valid_price_payload(data: object) -> dict | None:
     return None
 
 
+@dataclass(slots=True)
+class _Listing:
+    fixture: Fixture
+    slug: str
+    special_bets: frozenset[str]
+
+
+@dataclass(slots=True)
+class _Detail:
+    fixture: Fixture
+    # Iba odvodené trhy potrebujú pri neskorom promo príznaku obnoviť pôvodný výber a poradie.
+    classified_bets: dict[str, dict]
+
+    def mark_special(self, event: dict, slug: str, specials: frozenset[str]) -> None:
+        raw = [self.classified_bets.pop(bid) for bid in specials if bid in self.classified_bets]
+        fx = self.fixture
+        restored = {m.id: m for m in prematch_fixture(event, raw, fx.confirmed_at, slug, complete=False,
+                                                      special_bets=specials, transport="CDP:detail").markets} if raw else {}
+        markets = []
+        for m in fx.markets:
+            bid = m.extra["bet_id"]
+            if bid not in specials or m.extra["special"]:
+                markets.append(m)
+            elif m.id == bid:
+                markets.append(restored.get(bid) or replace(
+                    m, note="špeciál/variant nemá overené pravidlá", extra={**m.extra, "special": True}))
+        self.fixture = replace(fx, markets=tuple(markets))
+
+
 class CaptureSource:
     """Preklad uploadov CDP zberača do kontraktu; vládne ho brána (jeden zámer vlákien)."""
 
@@ -87,8 +118,8 @@ class CaptureSource:
         self._clock = clock
         self._lock = threading.Lock()
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
-        self._listed: dict[str, dict[str, Any]] = {}     # eid -> {event, bets, slug, at, special_bets}
-        self._details: dict[str, Fixture] = {}
+        self._listed: dict[str, _Listing] = {}
+        self._details: dict[str, _Detail] = {}
         self._accepted = 0
         self._rejected: Counter[str] = Counter()
         self._last_accept_at: float | None = None
@@ -190,15 +221,21 @@ class CaptureSource:
                     and isinstance(b.get("selectionGrid"), list) and str(b.get("sportEventId")) in ids):
                 grouped[str(b["sportEventId"])].append(b)
         with self._lock:
+            updates = {}
             for e in valid:
                 eid = str(e["sportEventId"])
                 old = self._listed.get(eid)
-                if old is not None and old["at"] > at:
+                if old is not None and old.fixture.confirmed_at > at:
                     continue  # requeued starší capture nesmie prepísať čerstvejšie ceny
-                page_bets = grouped.get(eid, [])
-                self._listed[eid] = {"event": e, "bets": page_bets, "slug": slug, "at": at,
-                                     "special_bets": frozenset(b["betId"] for b in page_bets
-                                                               if b["betId"] in specials)}
+                page_bets = grouped[eid]
+                special_bets = frozenset(b["betId"] for b in page_bets if b["betId"] in specials)
+                detail = self._details.get(eid)
+                if detail is not None and special_bets and (old is None or special_bets - old.special_bets):
+                    detail.mark_special(e, slug, special_bets)
+                fx = prematch_fixture(e, () if detail is not None else page_bets, at, slug, complete=False,
+                                      special_bets=special_bets, transport="CDP:list")
+                updates[eid] = _Listing(fx, slug, special_bets)
+            self._listed.update(updates)
         self._page(query, slug, at, ids)
         return self._ok(at)
 
@@ -217,6 +254,12 @@ class CaptureSource:
             return
         if total <= 0 or page < 0:
             return
+        declared_start = None
+        if "pass_started_at" in query:
+            try:
+                declared_start = float(query["pass_started_at"][0])
+            except ValueError:
+                declared_start = math.nan
         end = (query.get("end") or [None])[0] or None
         day = (query.get("date") or [None])[0]
         with self._lock:
@@ -224,10 +267,12 @@ class CaptureSource:
             if current is None or current["id"] != pid:
                 if current is not None and _newer(pid, current["id"]) is False:
                     return      # requeue strany staršieho prechodu nesmie prepísať novší
-                current = self._pass = {"id": pid, "start": at, "total": total, "chains": {},
-                                        "menus": Counter(), "seen": set(), "ends": Counter(), "broken": False}
-            if total != current["total"]:
-                current["broken"] = True        # ten istý prechod s iným počtom reťazcov = neúplný
+                current = self._pass = {"id": pid, "start": at, "declared_start": declared_start,
+                                        "total": total, "chains": {}, "menus": Counter(), "seen": set(),
+                                        "ends": Counter(), "broken": False}
+            if (total != current["total"] or declared_start != current["declared_start"] or
+                    declared_start is not None and not 0 < declared_start <= at):
+                current["broken"] = True
             chain = current["chains"].setdefault((slug, day), {"pages": 0, "end": None})
             chain["pages"] += 1
             if end is not None:
@@ -235,7 +280,7 @@ class CaptureSource:
                 current["ends"][end] += 1
             current["menus"][slug] += 1
             current["seen"] |= ids
-            current["start"] = min(current["start"], at)
+            current["start"] = declared_start if declared_start is not None else min(current["start"], at)
 
     def _detail(self, url: str, data: dict, at: float) -> str | None:
         events, bets = data.get("sportEvents"), data.get("bets")
@@ -253,27 +298,28 @@ class CaptureSource:
         if any(not isinstance(b, dict) or str(b.get("sportEventId")) != eid for b in bets):
             return self._reject("parse_error")
         with self._lock:
-            listed = self._listed.get(eid) or {}
+            listed = self._listed.get(eid)
             count = event.get("betCount")
             complete = (isinstance(count, int) and not isinstance(count, bool)
                         and count == len(bets) and event.get("isLive") is not True)
             previous = self._details.get(eid)
             # starší capture (requeue) nesmie prepísať čerstvejšie ceny; _ok mimo zámku (nie je reentrantný)
-            if previous is None or previous.confirmed_at <= at:
-                self._details[eid] = prematch_fixture(
-                    event, bets, at, listed.get("slug") or "", complete=bool(complete),
-                    special_bets=listed.get("special_bets", frozenset()), transport="CDP:detail")
+            if previous is None or previous.fixture.confirmed_at <= at:
+                fixture = prematch_fixture(
+                    event, bets, at, listed.slug if listed is not None else "", complete=bool(complete),
+                    special_bets=listed.special_bets if listed is not None else frozenset(), transport="CDP:detail")
+                classified = {m.extra["bet_id"] for m in fixture.markets if m.semantics is not None}
+                self._details[eid] = _Detail(fixture, {b["betId"]: b for b in bets if b["betId"] in classified})
+                if listed is not None and listed.fixture.markets:
+                    listed.fixture = replace(listed.fixture, markets=())
         return self._ok(at)
 
     # ------------------------------------------------------------------------ výstup
     def _fixture(self, eid: str) -> Fixture:
         detail = self._details.get(eid)
         if detail is not None:
-            return detail
-        listed = self._listed[eid]
-        return prematch_fixture(listed["event"], listed["bets"], listed["at"], listed["slug"],
-                                complete=False, special_bets=listed["special_bets"],
-                                transport="CDP:list")
+            return detail.fixture
+        return self._listed[eid].fixture
 
     def _prune(self) -> None:
         # Odrezanie podľa času posledného capture (nie hodín steny): záznamy s historickým
@@ -288,11 +334,11 @@ class CaptureSource:
     def _start_of(self, eid: str) -> float | None:
         detail = self._details.get(eid)
         if detail is not None:
-            return detail.start
+            return detail.fixture.start
         listed = self._listed.get(eid)
         if listed is None:
             return None
-        return prematch_fixture(listed["event"], [], listed["at"], listed["slug"]).start
+        return listed.fixture.start
 
     def _swept(self) -> dict[str, float]:
         """Menu, ktorých sa posledný prechod katalógom dotkol a prešiel ich celé a bez chýb."""
@@ -315,11 +361,11 @@ class CaptureSource:
             return
         seen = self._pass["seen"]
         for eid, listed in list(self._listed.items()):
-            start = swept.get(listed["slug"])
-            if start is None or listed["at"] >= start or eid in seen:
+            start = swept.get(listed.slug)
+            if start is None or listed.fixture.confirmed_at >= start or eid in seen:
                 continue
             detail = self._details.get(eid)
-            if detail is not None and detail.confirmed_at >= start:
+            if detail is not None and detail.fixture.confirmed_at >= start:
                 continue
             del self._listed[eid]
             self._details.pop(eid, None)
@@ -358,21 +404,14 @@ class CaptureSource:
             if not fixtures and not self._exported:
                 return []
             pending = sum(
-                1 for eid in set(self._listed) | set(self._details)
+                1 for eid in fixtures
                 if (self._details.get(eid) is None
-                    or self._details[eid].confirmed_at <= now - PRE_MAX_AGE))
-            declared_markets = 0
-            for listed in self._listed.values():
-                count = listed["event"].get("betCount")
-                if isinstance(count, int) and not isinstance(count, bool):
-                    declared_markets += count
-            declared = {"sports": len({str(v["event"].get("sportId")) for v in self._listed.values()
-                                       if v["event"].get("sportId") is not None}),
-                        "competitions": len({str(v["event"].get("tournamentId"))
-                                             for v in self._listed.values()
-                                             if v["event"].get("tournamentId") is not None}),
-                        "fixtures": len(set(self._listed) | set(self._details)),
-                        "markets": declared_markets}
+                    or self._details[eid].fixture.confirmed_at <= now - PRE_MAX_AGE))
+            listed = [v.fixture for v in self._listed.values()]
+            declared = {"sports": len({fx.sport_raw for fx in listed}),
+                        "competitions": len({fx.competition_id for fx in listed if fx.competition_id is not None}),
+                        "fixtures": len(fixtures),
+                        "markets": sum(fx.declared_markets or 0 for fx in listed)}
             coverage = Coverage(declared, {"fixtures": pending}, False, self._gaps())
             items = [Item(eid, fx, fx.confirmed_at, lambda fx=fx: fx) for eid, fx in fixtures.items()]
             batch = self._builder.build(items, Health(True, "ok", (), 60.0), coverage)
@@ -390,7 +429,7 @@ class CaptureSource:
             wanted = []
             for eid in set(self._listed) | set(self._details):
                 detail = self._details.get(eid)
-                if detail is not None and detail.confirmed_at > now - PRE_MAX_AGE:
+                if detail is not None and detail.fixture.confirmed_at > now - PRE_MAX_AGE:
                     continue
                 started = self._start_of(eid)
                 wanted.append(((0, started) if started is not None else (1, math.inf), eid))

@@ -66,7 +66,7 @@ assert.equal(new Set(lists.map(x => /[?&]pass=(\d+)/.exec(x.url)[1])).size, 1, '
 assert.ok(lists.every(x => /&chains=\d+/.test(x.url) && /&page=\d+/.test(x.url)), 'strana nesie pass/page/chains');
 assert.equal(lists.filter(x => /&end=done$/.test(x.url)).length, nDays * 4, 'štyri reťazce na deň skončili na hasMoreBets=false');
 assert.ok(lists.some(x => /menu=%2Ffutbal/.test(x.url) && /&page=1&/.test(x.url) && /&end=done$/.test(x.url)), 'druhá strana futbalu');
-assert.ok(w.calls.every(x => !/pass=|page=|chains=|end=/.test(x.path)), 'značky idú len do uploadu, nie do požiadavky');
+assert.ok(w.calls.every(x => !/pass=|pass_started_at|page=|chains=|end=/.test(x.path)), 'značky idú len do uploadu, nie do požiadavky');
 assert.ok(w.sent.every(x => x.url.startsWith(NIKE_ORIGIN + '/api-gw/nikeone/v1/') && x.body === null && x.captured_at > 0));
 assert.equal(c.stat.ends.done, nDays * 4);
 const ts = w.calls.map(x => x.t).sort((a, b) => a - b);
@@ -160,4 +160,117 @@ assert.equal(await run, 'stopped');
 const states = w.sent.filter(x => x.url.endsWith('/__surebet_state'));
 assert.ok(states.length >= 2 && states[0].data.site === 'nike' && states[0].data.leader === true && states.at(-1).data.rounds >= 1);
 assert.ok(c.stat.rounds >= 2 && c.stat.lists > 0);
+
+// collect_all: do brány ide surové telo (plánovanie ho nemení)
+w = world(path => /init-data\/portal/.test(path) ? catOf([['/futbal', 1]]) : /search\/portal/.test(path) ? page(1, false, 0) : 404,
+  {cfg: {collect_all: true}});
+c = new NikeCollector(w.d); await c.lists();
+assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' && x.data.markets.length === 2), 'collect_all posiela surové telo');
+
+// jedno kolo: detail nesmie čakať, kým dobehne celý prechod katalógom (pred opravou išli zoznamy celé prvé)
+{
+  const w1 = world(path => /init-data\/portal/.test(path) ? catOf([['/futbal', 1], ['/hokej', 3], ['/tenis', 5], ['/hadzana', 11], ['/efutbal', 183]])
+    : /search\/portal/.test(path) ? page(0, false, 0) : page(1, false, 0));
+  w1.plan.wanted.nike = Array.from({length: 20}, (_, i) => String(900 + i));
+  const c1 = new NikeCollector(w1.d);
+  await c1.round();
+  const lastList = w1.calls.findLastIndex(x => /search\/portal/.test(x.path));
+  assert.ok(w1.calls.slice(0, lastList).some(x => /extended/.test(x.path)), 'detail štartuje skôr, než dobehne celý prechod');
+  assert.equal(c1.stat.ends.done, w1.calls.filter(x => /search\/portal/.test(x.path)).length, 'reťazce dobehli s `end` (pokrytie bez straty)');
+}
+
+// SIMULÁCIA 10 minút (fake hodiny, bez siete): katalóg 31 menu × 2 dni, 240 hľadaných, strop 5/s.
+// Tempo nikdy neprekročí strop, reťazce dobehnú (`end`), rotácia prejde celý katalóg a detaily
+// sa obnovia všetkým hľadaným.
+{
+  const cat = catOf(Array.from({length: 31}, (_, i) => ['/sport' + i, i + 1]));
+  const sim = world(path => /init-data\/portal/.test(path) ? cat : /search\/portal/.test(path) ? page(0, false, 0) : page(1, false, 0),
+    {cfg: {nike_rps: 5, nike_round_sec: 10}});
+  const ids = Array.from({length: 240}, (_, i) => String(5000 + i));
+  sim.plan.wanted.nike = ids;
+  const col = new NikeCollector(sim.d), t0 = sim.t;
+  await col.run(() => sim.t - t0 >= 600);
+  const span = sim.t - t0, calls = sim.calls, step = calls.slice(1).map((x, i) => x.t - calls[i].t);
+  assert.ok(calls.length / span <= 5, 'tempo neprekročí strop 5/s: ' + (calls.length / span).toFixed(2));
+  assert.ok(step.every(gap => gap >= 0.2199), 'obe vetvy zdieľajú minimálny odstup 0,22 s');
+  assert.ok(Math.max(...step) <= 1.05, 'jediná pauza je zachovaná 1 s medzi kolami: ' + Math.max(...step).toFixed(2));
+  const lists = sim.sent.filter(x => /search\/portal/.test(x.url)), byPass = new Map();
+  for (const x of lists) {
+    const m = /&pass=([^&]+)&pass_started_at=([\d.]+)&page=(\d+)&chains=(\d+)(&end=(\w+))?$/.exec(x.url);
+    assert.ok(m, 'strana nesie pass/pass_started_at/page/chains: ' + x.url);
+    const p = byPass.get(m[1]) || {chains: Number(m[4]), started: Number(m[2]), pages: 0, ends: 0};
+    assert.equal(p.chains, Number(m[4]), 'ten istý prechod nemení počet reťazcov');
+    assert.equal(p.started, Number(m[2]), 'ten istý prechod nemení pass_started_at');
+    p.pages++; if (m[6] === 'done') p.ends++;
+    byPass.set(m[1], p);
+  }
+  for (const [pid, p] of byPass) {
+    assert.equal(p.pages, p.chains, `prechod ${pid}: ${p.pages} z ${p.chains} strán`);
+    assert.equal(p.ends, p.chains, `prechod ${pid}: každý reťazec má end=done`);
+  }
+  assert.equal(col.stat.cut, 0);
+  const menus = new Set(lists.map(x => decodeURIComponent(/[?&]menu=([^&]*)/.exec(x.url)[1])));
+  assert.equal(menus.size, 31, 'rotácia prejde celý katalóg');
+  const at = new Map();
+  for (const x of calls) if (/extended/.test(x.path)) { const id = /sportEventId=([^&]+)/.exec(x.path)[1]; at.set(id, [...(at.get(id) || []), x.t]); }
+  assert.equal(at.size, ids.length, 'každý hľadaný zápas sa obnovil');
+  const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+  const avg = id => { const a = at.get(id); return a.length > 1 ? (a.at(-1) - a[0]) / (a.length - 1) : Infinity; };
+  const near = mean(ids.slice(0, 60).map(avg)), far = mean(ids.slice(60).map(avg));
+  console.log('simulácia 10 min:', JSON.stringify({rate: +(calls.length / span).toFixed(2), maxGap: +Math.max(...step).toFixed(2),
+    menus: menus.size, passes: byPass.size, near: +near.toFixed(1), far: +far.toFixed(1)}));
+  assert.ok(near < far, 'prvých 60 z plánu sa obnovuje častejšie: ' + near.toFixed(0) + ' < ' + far.toFixed(0));
+  assert.ok(near <= 45 && far <= 180, 'čerstvosť: prvých 60 do 45 s, ostatné do 3 min (' + near.toFixed(0) + ' / ' + far.toFixed(0) + ' s)');
+}
+
+// pass_started_at = začiatok prechodu v jednotkách captured_at (s). Detail, ktorý sa stihol počas prechodu
+// a pred prvou odpoveďou strany, musí byť >= pass_started_at – inak ho brána pri `_settle` berie ako
+// starší než prechod a zápas môže zmazať. Značka ide na každú stranu prechodu, do požiadavky nie.
+{
+  const w2 = world(async (path, ww) => {
+    if (/init-data\/portal/.test(path)) return catOf([['/futbal', 1]]);
+    if (/search\/portal/.test(path)) { ww.t += 1; return page(0, false, 0); }   // strana odpovie až o 1 s
+    return page(1, false, 0);
+  });
+  w2.plan.wanted.nike = ['77'];
+  const c2 = new NikeCollector(w2.d);
+  await c2.round();
+  const pages = w2.sent.filter(x => /search\/portal/.test(x.url));
+  const marks = pages.map(x => Number(/[?&]pass_started_at=([^&]+)/.exec(x.url)[1]));
+  assert.equal(pages.length, 2, 'jedno menu × dva dni = dve strany');
+  assert.ok(marks.every(Number.isFinite) && marks.every(m => m === marks[0]), 'každá strana prechodu nesie ten istý pass_started_at');
+  assert.ok(pages.every(x => /&pass=\d+&pass_started_at=[\d.]+&page=0&chains=2&end=done$/.test(x.url)), 'pôvodné značky ostávajú (spätná kompatibilita)');
+  const detailAt = w2.sent.find(x => /extended/.test(x.url)).captured_at;
+  const firstPageAt = Math.min(...pages.map(x => x.captured_at));
+  assert.ok(detailAt >= marks[0] - 1e-9, 'detail počas prechodu nie je starší než pass_started_at: ' + detailAt + ' >= ' + marks[0]);
+  assert.ok(marks[0] < firstPageAt, 'pass_started_at je začiatok prechodu, nie prvá odpoveď strany: ' + marks[0] + ' < ' + firstPageAt);
+  assert.ok(w2.calls.every(x => !/pass_started_at/.test(x.path)), 'pass_started_at nejde do požiadavky');
+}
+
+// 429 vlna: súbežné odpovede jednej vlny zablokujú, uložia a nahlásia raz; ďalšie neznížia strop
+// ani neposunú pauzu. Prvý signál sa nezahodí a nový signál po vypršaní pauzy platí.
+{
+  let started = 0, release; const gate = new Promise(r => { release = r; });
+  const seen = [], said = []; let saves = 0;
+  const w3 = world(async (path, ww) => {
+    started++; if (started === 5) release();      // päť požiadaviek naraz vo vzduchu
+    await gate;
+    ww.t += 0.1; seen.push(ww.t);                  // odpovede dorazia v rôznych časoch
+    return 429;
+  });
+  w3.d.save = o => { saves++; w3.saved = o; };
+  w3.d.say = m => said.push(m);
+  const c3 = new NikeCollector(w3.d);
+  await Promise.all(Array.from({length: 5}, (_, i) => c3.detail(String(100 + i))));
+  assert.equal(saves, 1, 'blokácia sa uloží raz');
+  assert.equal(w3.sent.filter(x => /__surebet_blocked/.test(x.url)).length, 1, 'hlásenie raz');
+  assert.equal(said.length, 1, 'oznam raz');
+  assert.ok(Math.abs(c3.cap - 3.75) < 1e-9, 'strop klesne raz (3,75), nie päťkrát');
+  assert.ok(c3.blockedUntil >= Math.min(...seen) + 1800 && c3.blockedUntil <= Math.max(...seen) + 1800, 'pauza z prvého signálu, nie predĺžená');
+  const calls = w3.calls.length; await c3.get('/x'); assert.equal(w3.calls.length, calls, 'počas blokovania žiadna požiadavka');
+  w3.t = c3.blockedUntil + 1;                      // po vypršaní pauzy je to nový signál
+  assert.equal(await c3.get('/x'), null);
+  assert.equal(w3.sent.filter(x => /__surebet_blocked/.test(x.url)).length, 2, 'nová blokácia po vypršaní sa nahlási');
+  assert.ok(Math.abs(c3.cap - 2.8125) < 1e-9, 'ďalší strop 75 %');
+}
 console.log('nike: všetky testy prešli ✅');

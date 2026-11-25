@@ -218,15 +218,22 @@ class TiposAdapter(Adapter):
             self._declared[sport] = (declared, markets)
 
     def _put(self, fid: str, sport: str, path: tuple, event: dict, at: float) -> None:
-        """Pod zámkom. Token = obsah zápasu; nezmenený obsah drží ten istý objekt (lacné porovnanie v collect)."""
+        """Pod zámkom. Token = obsah zápasu; nezmenený obsah drží ten istý objekt (lacné porovnanie v collect)
+        a nové dekódovanie sa hneď zahodí – inak by adaptér držal dva grafy celej ponuky (peak 2×)."""
         items = self._items["prematch"]
         old = items.get(fid)
         if old is not None and old.confirmed_at > at:
             return                               # refresh() medzitým priniesol novší stav
         league = tuple((str(b.get("Id") or ""), str(b.get("Name") or "")) for b in path)
         key = (sport, league, event)
-        token = old.token if old is not None and old.token == key else key
-        items[fid] = Item(fid, token, at, functools.partial(self._prematch_fixture, sport, league, event, at))
+        if old is not None and old.token == key:
+            # Obsah rovnaký: podrž starý graf, len posuň potvrdenie (snímka po resyncu musí mať aktuálny čas).
+            if at > old.confirmed_at:
+                token = old.token
+                items[fid] = Item(fid, token, at,
+                                  functools.partial(self._prematch_fixture, token[0], token[1], token[2], at))
+            return
+        items[fid] = Item(fid, key, at, functools.partial(self._prematch_fixture, sport, league, event, at))
 
     def _prematch_fixture(self, sport: str, league: tuple, event: dict, at: float) -> Fixture:
         path = tuple({"Id": i, "Name": n} for i, n in league)

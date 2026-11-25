@@ -11,21 +11,6 @@ export const TIPSPORT_HOME = TIPSPORT_ORIGIN + '/kurzy';
 export const SPORTS = {16: 'futbal', 43: 'tenis', 23: 'hokej', 47: 'volejbal'};
 export const LIST_PATH = '/rest/offer/v2/offer?limit=1000';
 export const BULK_PATH = '/rest/offer/v3/offer?limit=3000';
-// Pohľady z archívneho zberača (jeden pohľad = jeden trh všetkých zápasov): názvy `matchView` overené
-// v jeho `BULK_VIEWS`. Konfigurácia ich môže prepísať (`tipsport_bulk_views`); prázdny zoznam bulk vypne.
-export const DEFAULT_BULK_VIEWS = ['ASIAN_TOTAL_25', 'DRAW_NO_BET', 'BOTH_SHOOT_GOALS_1', 'WINNER_FIRST_GAME_PART',
-  'WINNER_FINAL_DECISION', 'ASIAN_HANDICAP_MOST_BALANCED_15', 'ASIAN_HANDICAP_MOST_BALANCED',
-  'ASIAN_TOTAL_MOST_BALANCED_WHOLE_MATCH', 'TOTAL_PARTICIPANT', 'ASIAN_TOTAL_15', 'ASIAN_TOTAL_35', 'ASIAN_TOTAL_45',
-  'ASIAN_TOTAL_55', 'TOTAL_NUMBER_OF_SETS_25', 'ASIAN_HANDICAP_MOST_BALANCED_25', 'ASIAN_TOTAL_15_FIRST_GAME_PART',
-  'ASIAN_TOTAL_05_FIRST_GAME_PART', 'ASIAN_TOTAL_MOST_BALANCED_FIRST_GAME_PART', 'TOTAL_PARTICIPANT_TENNIS',
-  'ASIAN_TOTAL_65', 'ASIAN_TOTAL_75', 'ASIAN_HANDICAP_MOST_BALANCED_ALL', 'ASIAN_TOTAL_10_FIRST_GAME_PART',
-  'ASIAN_TOTAL_25_FIRST_GAME_PART', 'ASIAN_TOTAL_TOTAL_CORNER_85', 'ASIAN_TOTAL_TOTAL_CORNER_95',
-  'ASIAN_TOTAL_TOTAL_CORNER_105', 'ASIAN_TOTAL_TOTAL_CORNER_35_FIRST_GAME_PART',
-  'ASIAN_TOTAL_TOTAL_CORNER_45_FIRST_GAME_PART', 'ASIAN_TOTAL_TOTAL_CORNER_55_FIRST_GAME_PART',
-  'TOTAL_YELLOW_CARDS_35', 'TOTAL_YELLOW_CARDS_45', 'TOTAL_YELLOW_CARDS_55', 'TOTAL_YELLOW_CARDS_05_FIRST_GAME_PART',
-  'TOTAL_YELLOW_CARDS_15_FIRST_GAME_PART', 'TOTAL_YELLOW_CARDS_25_FIRST_GAME_PART', 'EXACT_RESULT_SETS',
-  'ADVANCEMENT', 'GOAL_SCORERS', 'TOTAL_PLAYER', 'TOTAL_INTERVAL_PLAYER', 'TOTAL_ASSIST_PLAYER',
-  'TOTAL_PLAYER_POINTS'];
 export const listBody = id => ({results: false, highlightAnyTime: false, limit: 1000, order: 'DATESTART', type: 'SUPERSPORT', id: Number(id), matchViewFilters: [], withLive: false});
 // Jeden pohľad pre všetky športy naraz; `filterByDate:false` a `results:false` sú z tela archívneho zberača.
 export const bulkBody = (view, sports) => ({filterByDate: false, results: false, limit: 3000,
@@ -83,8 +68,7 @@ export class TipsportCollector {
     this.rpsMax = Math.min(1, Math.max(0.2, Number(c.tipsport_rps) || 1));          // pevný strop 1/s
     this.listSec = Math.max(15, Number(c.tipsport_list_sec) || 30);
     this.bulkSec = Math.max(15, Number(c.tipsport_bulk_sec) || 120);                 // ako často sa má pohľad obnoviť
-    this.bulkViews = Array.isArray(c.tipsport_bulk_views) ? c.tipsport_bulk_views.map(String).filter(Boolean)
-      : DEFAULT_BULK_VIEWS;                                                          // prázdny zoznam bulk vypne
+    this.bulkViews = Array.isArray(c.tipsport_bulk_views) ? c.tipsport_bulk_views.map(String).filter(Boolean) : [];
     this.sports = (Array.isArray(c.tipsport_sports) ? c.tipsport_sports : Object.keys(SPORTS)).map(Number).filter(x => SPORTS[x]);
     const st = (d.load && d.load()) || {};
     this.cap = Math.min(this.rpsMax, Math.max(0.2, Number(st.cap) || this.rpsMax));

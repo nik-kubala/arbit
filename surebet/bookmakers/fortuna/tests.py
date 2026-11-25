@@ -1216,6 +1216,24 @@ def test_prematch_unusable_when_thread_dies_or_http_is_blocked():
     assert not batch.health.usable and batch.health.state == "paused" and "403" in batch.health.reasons[0]
 
 
+def test_prematch_loop_ends_when_engine_reports_closed():
+    """Zavretý engine (stop adaptéra) ukončí vlákno hneď a zdroj sa hlási ako stopped – nie ako bežiaci."""
+    clock = Clock(NOW)
+    engine = FakeEngine([hockey_view(NOW - 10)])
+
+    def run_cycle(*_a, **_k):
+        return {"stopped": "closed", "complete": False}
+
+    engine.run_cycle = run_cycle
+    adapter = FortunaAdapter(engine, clock=clock)
+    adapter.start()
+    assert _wait(lambda: not adapter._prematch_running())                # report "closed" = koniec slučky
+    batch = adapter.collect()[0]
+    assert not batch.health.usable and batch.health.state == "stopped"
+    adapter.stop()
+    assert engine.closed == 1                                            # stop() zavrie engine raz
+
+
 def test_prematch_ready_refresh_boost_and_removal():
     clock = Clock(NOW)
     adapter, engine, store = prematch_adapter([hockey_view(NOW - 10)], clock=clock,

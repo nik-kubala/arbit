@@ -127,7 +127,7 @@ BOOKMAKERS=tipsport ./venv/bin/python -m surebet.main          # build() -> Remo
 
 `TIPSPORT_SK_LIVE_URL` (predvolene `http://127.0.0.1:8765`) je adresa receivera; žiadna nová voľba v `config.py` nebola potrebná. Bez bežiaceho receivera adaptér nič nevymyslí: `status()` hlási chybu a store zdroj po `ttl` označí za nepoužiteľný. Receiver pri štarte volá `locks.hold("TipsportSK", "live")`, takže druhý producent LIVE na tom istom stroji skončí `SystemExit` s PID držiteľa ešte pred otvorením portu.
 
-Bulk pohľady zberača sa nastavujú v konfigurácii automatu (nie v `config.py`): `tipsport_bulk_views` = zoznam `matchView` (predvolene 43 názvov z archívneho zberača, prázdny zoznam bulk vypne) a `tipsport_bulk_sec` = ako často sa má pohľad obnoviť (predvolene 120 s, minimum 15 s). Bulk beží len pri pláne brány (`disabled[]`) alebo `collect_all: true`; so starým panelom sa správanie nemení. Jeden pohľad = jedna požiadavka pre všetky `tipsport_sports`, v tom istom 1 req/s a jednom-vláknovom tempe.
+Bulk pohľady sú predvolene vypnuté. Výslovne sa volia v konfigurácii automatu (nie v `config.py`) ako `tipsport_bulk_views` = zoznam `matchView`; `tipsport_bulk_sec` = interval obnovy (predvolene 120 s, minimum 15 s). Bulk beží len pri pláne brány (`disabled[]`) alebo `collect_all: true`; so starým panelom sa správanie nemení. Jeden pohľad = jedna požiadavka pre všetky `tipsport_sports`, v tom istom 1 req/s a jednom-vláknovom tempe.
 
 ```bash
 ./venv/bin/python -m surebet.bookmakers.tipsport.tests      # 12 testov, offline (natívna vetva)
