@@ -179,6 +179,14 @@ blokuje `flock`.
   prevzala (`accepted`/`site_disabled` v odpovedi `__surebet_blocked`), teda operátor cez
   `surebetctl resume <stránka>`. Neprevzaté hlásenie zákaz neruší ani keď stránka v `disabled` je –
   hlásenie sa doručuje ďalej a zber sa bez vedomia brány neobnoví.
+- **Plán nemá kruhovú závislosť.** Brána vydá platný plán (`at` + `disabled`) hneď po štarte, aj bez
+  jediného zachyteného kurzu a bez scannera; `wanted`/`hot` sú len doplnok k vlastnému objavovaniu zberača
+  (zoznamy športov sa čítajú bez plánu, detaily sa doplnia, keď zoznamy pribudnú). Scanner a Inspector
+  bránu iba čítajú, brána od nich nič nečaká; systemd poradie je `xvfb → browser → automat` a
+  `gateway → automat` (`Requires`), scanner/Inspector len `After` – žiadny cyklus. Ak brána nebeží,
+  automat čaká (každú sekundu skúša, každých 30 s to zapíše do logu a `status.json`) a nič nezbiera.
+  Jediná vecná závislosť: **Stake** dostane plné kurzy len pre turnaje, ktorých zápasy ponúka iný zdroj
+  brány (Niké, DOXXbet, Tipsport, Synottip); samotný Stake bez nich zbiera len ľahké zoznamy bez kurzov.
 - Scanner: `scanner.env` drží bezpečné predvoľby (PulseScore vypnutý, `LIVE_ENABLED=0`, všetky
   `TELEGRAM_*` prázdne, `MATCH_*=0`, `INGEST_REQUIRE_REMOTE=1`); `BOOKMAKERS`/`INGEST_REMOTE` prepisuje
   `scanner-sources.env`. `INGEST_REQUIRE_REMOTE=1` = scanner odmietne (log + adaptér sa nespustí) každú
@@ -366,10 +374,11 @@ Cache prehliadača `--disk-cache-size` 256 MB.
 Každú etapu spúšťa až schválenie používateľa. Pri 403/429/výzve etapu zastav a zapíš okolnosti.
 
 0. **Bez stávkoviek**: `install.sh`, `surebet-release deploy` (vrátane offline testov na serveri),
-   `systemd-analyze verify /etc/systemd/system/surebet-server*`. Ak beží trial `surebet-trial-*`,
-   najprv ho zastav (porty 8770/8772/8790). Potom `surebetctl core on`, Inspector cez tunel, monitor
-   alarmy. Replay bez stávkoviek: `python -m surebet.inspector.devsource --port 18770 --replay fortuna`
-   (voľný port, dočasný pracovný adresár).
+   `systemd-analyze verify /etc/systemd/system/surebet-server*`. Trial `surebet-trial-*` môže bežať ďalej:
+   jeho dashboard drží 8790, preto v `inspector.env` nastav `INSPECTOR_PORT=18790` (tunel
+   `ssh -N -L 18790:127.0.0.1:18790`); nové `fortuna`/`tipos` (8770/8772) v tejto etape nespúšťaj.
+   Potom `surebetctl core on`, monitor alarmy. Replay bez stávkoviek:
+   `python -m surebet.inspector.devsource --port 18770 --replay fortuna` (voľný port, dočasný adresár).
 1. **Fortuna + Tipos** (natívne, už overené v triale): trial `surebet-trial-*` najprv zastaviť
    (dva producenti tej istej stávkovky = konflikt), potom `surebetctl enable fortuna tipos`,
    `surebetctl scanner on`; skontroluj Prevádzku (`ingesting`, vek, počty).

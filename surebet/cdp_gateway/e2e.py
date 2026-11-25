@@ -128,8 +128,15 @@ class Fixtures:
             body = _gz(p)
             setattr(self, attr, body[0]["data"] if isinstance(body, list) else body)
         if self.doxx_list:
-            n = len(self.doxx_list.get("EventChanceTypes") or [])
-            self.note.append(f"doxxbet: fixtures offers-prematch.json.gz ({n} udalostí)")
+            # Záznam je zo 17. 11.: celé dni posunu (čas dňa a poradie ostávajú), inak by už všetko „začalo“.
+            rows = self.doxx_list.get("EventChanceTypes") or []
+            parse = datetime.datetime.fromisoformat
+            starts = [parse(r["EventDate"]) for r in rows if r.get("EventDate")]
+            days = max(0, (datetime.datetime.now() - min(starts)).days + 1) if starts else 0
+            for r in rows:
+                if r.get("EventDate"):
+                    r["EventDate"] = (parse(r["EventDate"]) + datetime.timedelta(days=days)).isoformat()
+            self.note.append(f"doxxbet: fixtures offers-prematch.json.gz ({len(rows)} udalostí), začiatky posunuté o {days} dní")
 
     def _load_synottip(self, repo: Path) -> None:
         events = {}
@@ -755,7 +762,7 @@ print(json.dumps({"scanner_step": raw, "shifted_events": {k: len(v) for k, v in 
 """
 
 
-NO_ELIGIBLE = {"no_engine_markets", "sport_unmapped", "no_participants", "fixture_suspended"}
+
 
 
 def _check_scanner(gw_base: str, sites: list, books: dict, tmp: Path, problems: list) -> dict:
@@ -774,14 +781,11 @@ def _check_scanner(gw_base: str, sites: list, books: dict, tmp: Path, problems: 
         if not step.get("fixtures"):
             problems.append(f"{s}: scanner nedostal žiadne PREMATCH zápasy {bk} ({step})")
         why = out["shifted_rejections"].get(bk) or {}
-        if out["shifted_events"].get(bk):
-            if bk not in out["books"]:
-                problems.append(f"{s}: kurzy {bk} chýbajú po merge_sources ({out['books']})")
-        elif set(why) <= NO_ELIGIBLE:
-            # zber aj prenos fungujú, len záznam nemá ani jeden trh s overeným významom (collect all, classify few)
-            print(f"· {s}: {bk} bez trhov pre arbitráž v zázname mocku ({why})")
-        else:
-            problems.append(f"{s}: po normalizácii žiadne udalosti {bk} ({why})")
+        if not out["shifted_events"].get(bk):
+            # každý balík má v zázname aspoň jeden trh s doloženým významom – nula je chyba mapovania alebo prenosu
+            problems.append(f"{s}: po normalizácii žiadne udalosti {bk} pre arbitráž ({why})")
+        elif bk not in out["books"]:
+            problems.append(f"{s}: kurzy {bk} chýbajú po merge_sources ({out['books']})")
     return out
 
 

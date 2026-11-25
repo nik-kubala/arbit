@@ -62,7 +62,7 @@ Inspector"; prepnutie späť = `INGEST_REMOTE=doxxbet=<natívny server>` bez zme
 Kontrakt `surebet-odds/1`, `BatchBuilder`, `Health`, `Coverage`, `OddsStore`, `wire.respond`,
 `wire.RemoteAdapter`, most `bridge.export`, párovanie/arbitráž. Vlastné: `cdp_source.CaptureSource`
 (routing podľa tvaru dát, LIVE filter, merge pravidlá, `plan()` wanted/hot), `mapping.overview/detail`
-z vetvy (semantics `uf:406`/`uf:412` s dôkazom). Žiadny `os.getenv`, žiadne `surebet.markets`.
+z vetvy (semantics s dôkazom zo záznamov, `mapping.RULES`). Žiadny `os.getenv`, žiadne `surebet.markets`.
 
 ## Mapovanie na kontrakt
 
@@ -70,9 +70,12 @@ Identita: `EventID` str(mapping) = natívne ID; trh = `EventChanceTypeID`, výbe
 `SportID` → scanner (`54` soccer, `53` icehockey, `58` tennis, `50` basketball, `82` tabletennis,
 `55` volleyball, `52` handball, `178` esports; neznáme = `None`, stále sa zbierajú).
 `confirmed_at = captured_at`, `max_age=600 s` (PREMATCH). Stavy `active/suspended/closed/canceled/
-inactive` nezávisle na zápas/trh/výber. Sémantika len s dôkazom: `uf:406` WINNER OVERTIME (`DUO` +
-OT tooltip + TipType 1/2) a `uf:412` TOTALS OVERTIME `goals` + `ParamLimit ako X` + názov `Počet gólov X`;
-ostatné `semantics=None` + `settlement_unverified:<type_id>`. `declared_markets = SideBet + 1` z prehľadu.
+inactive` nezávisle na zápas/trh/výber. Sémantika len s dôkazom zo záznamov (tabuľka v COVERAGE.md „Sémantika
+trhov“): hokej `uf:406`/`uf:412` predĺženie, `uf:1` (hokej, basketbal) 1X2 riadny čas + dvojtip ako dva trhy
+(`<id>` a `<id>/double`, výbery sa nestrácajú), `uf:11`/`uf:18` hokej riadny čas, `uf:186` (tenis, volejbal,
+stolný tenis) víťaz. Futbal a hádzaná `uf:1` ostávajú `semantics=None` (remíza nedokazuje riadny čas pri
+pohárovom predĺžení, herný plán v repozitári nie je); ostatné `settlement_unverified:<type_id>`.
+`declared_markets = SideBet + 1` z prehľadu.
 
 ## Konfigurácia, spustenie, testy
 

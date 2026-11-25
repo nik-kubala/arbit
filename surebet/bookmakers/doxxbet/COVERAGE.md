@@ -1,32 +1,37 @@
 # DOXXbet – pokrytie
 
-Posledné meranie: 2026-11-24 · zdroj čísel: záznamy vo fixtures (17.–18. 11. 2026)
+Posledné meranie: 2026-11-25 · zdroj čísel: záznamy vo fixtures (17.–18. 11. 2026)
 
 ## Zhrnutie
 
 CDP cesta mapuje všetky zápasy, trhy a výbery zo zaznamenaných odpovedí bez straty. Bežný
 zoznam (1 346) obsahuje 1 212 PREMATCH a 134 LIVE; PREMATCH zdroj exportuje len 1 212 PREMATCH (tabuľka nižšie).
-LIVE detail hokej nesie 99 trhov/296 výberov a 8 trhov so sémantikou (uf:406, uf:412), ale CDP zdroj ho neexportuje. Živá kapacita a čerstvosť
-neboli zmerané; detaily sú potvrdené len pre zápas z `wanted/hot` rebríka kolektora.
+LIVE detail hokej nesie 99 natívnych trhov (100 v kontrakte, uf:1 = 1X2 + dvojtip)/296 výberov a 20 trhov so sémantikou, ale CDP zdroj
+ho neexportuje. Živá kapacita a čerstvosť neboli zmerané; detaily sú potvrdené len pre zápas z `wanted/hot` rebríka kolektora.
+Z 1 212 PREMATCH zápasov prehľadu ide do arbitráže 365 (hokej a basketbal 1X2 riadny čas + dvojtip, tenis,
+volejbal a stolný tenis víťaz); futbal (510) a hádzaná (31) ostávajú bez sémantiky – chýba dôkaz riadneho času.
 
 ## Overené športy, súťaže, zápasy a trhy
 
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
 |---|---|---|---|---|---|---|---|---|
-| offers-prematch | 1212 (0) | 24 | 246 | 1122 | 19 | 5260 (5090) | 0 (0) | 0 / 0 / 0 |
+| offers-prematch | 1212 (0) | 24 | 246 | 1313 | 19 | 5260 (5090) | 560 (5) | 365 / 554 / 1403 |
 
 ### offers-prematch
 
 - Športy (natívny → scanner): `Americký futbal` → NEZMAPOVANÝ, `Bandy` → NEZMAPOVANÝ, `Basketbal` → basketball, `Bedminton` → NEZMAPOVANÝ, `Bejzbal` → NEZMAPOVANÝ, `Bojové športy` → NEZMAPOVANÝ, `E-Sport` → esports, `Futbal` → soccer, `Futsal` → NEZMAPOVANÝ, `Golf` → NEZMAPOVANÝ, `Hádzaná` → handball, `Kriket` → NEZMAPOVANÝ, `Motoršport` → NEZMAPOVANÝ, `Ostatné stávky` → NEZMAPOVANÝ, `Rugby` → NEZMAPOVANÝ, `Snooker` → NEZMAPOVANÝ, `Squash` → NEZMAPOVANÝ, `Stolný tenis` → tabletennis, `Tenis` → tennis, `Volejbal` → volleyball, `Zimné športy` → NEZMAPOVANÝ, `Ľadový hokej` → icehockey, `Šach` → NEZMAPOVANÝ, `Šípky` → NEZMAPOVANÝ
-- Kľúče trhov v arbitráži: –
-- Vyradené zápasy: `no_engine_markets` 911, `sport_unmapped` 233, `no_participants` 68
-- Vyradené trhy: `unclassified` 910
-- Trhy bez sémantiky: 2 typov; najčastejšie (typ, počet, príklad – dôvod): `uf:1` 732× (Výsledok – settlement_unverified:uf:1), `uf:186` 178× (Výsledok – settlement_unverified:uf:186)
+- Kľúče trhov v arbitráži: `dc` 189, `h2h_regtime` 189, `h2h` 176
+- Vyradené zápasy: `no_engine_markets` 546, `sport_unmapped` 233, `no_participants` 68
+- Vyradené trhy: `unclassified` 541, `market_suspended` 6
+- Trhy bez sémantiky: 1 typov; najčastejšie (typ, počet, príklad – dôvod): `uf:1` 541× (Výsledok – settlement_unverified:uf:1)
 - Zápasy len s čiastočným zoznamom trhov: 1212
 - Menej trhov, než stávkovka uvádza: [{'fixture': '72044029', 'declared': 905, 'collected': 0}, {'fixture': '76625409', 'declared': 612, 'collected': 0}, {'fixture': '76348431', 'declared': 476, 'collected': 0}, {'fixture': '80144192', 'declared': 360, 'collected': 1}, {'fixture': '80144197', 'declared': 348, 'collected': 1}, {'fixture': '82703739', 'declared': 332, 'collected': 1}, {'fixture': '80265353', 'declared': 331, 'collected': 1}, {'fixture': '81798798', 'declared': 313, 'collected': 1}, {'fixture': '82830948', 'declared': 312, 'collected': 1}, {'fixture': '82703730', 'declared': 307, 'collected': 1}]
 
-Hokejové detaily (`detail-hockey*`, 99/94 trhov, uf:406/uf:412 so sémantikou) sú LIVE zápasy: CDP zdroj ich
-nezverejňuje (INFO.live=False), mapovanie overujú len testy `test_recorded_counts` a `test_detail_semantics_uf406_uf412`.
+`no_participants` 68 = dlhodobé stávky bez dvojice tímov (názov ligy, napr. „Liga majstrov UEFA 26/27“);
+`sport_unmapped` 233 = športy, ktoré scanner nepozná (bojové športy, bedminton, kriket, šípky…). Obe sú správne.
+
+Hokejové detaily (`detail-hockey*`) sú LIVE zápasy: CDP zdroj ich nezverejňuje (INFO.live=False), mapovanie
+overujú testy `test_recorded_counts` a `test_detail_semantics_uf406_uf412` (rovnaký kód platí pre PREMATCH detail).
 
 ## Dôkazy úplnosti
 
@@ -57,10 +62,24 @@ z cache aj z plánu, delta nesie `removed`).
 
 ## Sémantika trhov
 
-Klasifikované: `uf:406` WINNER OVERTIME (DUO + OT tooltip), `uf:412` TOTALS OVERTIME goals
-(+ ParamLimit). Neklasifikované (48 typov, detail-hokej): uf:1, uf:186, uf:16, uf:14, uf:18, uf:20,
-uf:7, uf:19, uf:37, uf:445… – všetky `semantics=None` + `settlement_unverified`. Na overenie treba
-settlement dôkaz per typ.
+Každé pravidlo má dôkaz zo záznamu v `mapping.RULES` (a v `Market.extra.semantics_evidence`):
+
+| Natívny typ | Šport | Význam | Dôkaz |
+|---|---|---|---|
+| `uf:406` | hokej | víťaz vrátane predĺženia a nájazdov | ToolTip „Konečný výsledok - … vrátane predĺženia“ |
+| `uf:412` | hokej | počet gólov vrátane predĺženia | rovnaký ToolTip + ParamLimit = názov |
+| `uf:1` | hokej, basketbal | 1X2 riadny čas + dvojtip (rozdelené, dvojtip `<id>/double`) | tip X: v týchto športoch remíza vzniká len po riadnom čase; v hokeji navyše samostatný uf:406 s predĺžením v tom istom detaile |
+| `uf:186` | tenis, volejbal, stolný tenis | víťaz zápasu | DUO 1/2 bez predpony úseku (úseky majú vlastné typy, napr. uf:443) v športe bez remízy |
+| `uf:11` | hokej | stávka bez remízy, riadny čas | ToolTip „Ak udalosť skončí remízou, stávky sú anulované“ + remíza len po riadnom čase |
+| `uf:18` | hokej | počet gólov riadny čas | bez ToolTip vedľa uf:412 s rovnakými čiarami a ToolTip predĺženia |
+
+Overené orákulom: `test_legacy_equivalence_main_markets` – starý parser `providers/extension.parse_doxx`
+vydá pre hokej 1X2 riadny čas a víťaza tenis/volejbal rovnaké ceny (≥ 250 porovnaných trhov).
+
+**Neklasifikované:** futbal a hádzaná `uf:1` (remíza vzniká aj po predĺžení v pohári – záznam riadny čas
+nedokazuje; starý parser futbal mapoval bez dôkazu), ostatné typy detailu (handicapy uf:14/uf:16, tímové
+počty uf:19/uf:20, kombinácie, úseky…). Na futbal treba článok herného plánu DOXXbetu o riadnom hracom čase
+(dokument v repozitári nie je; stiahnutie z doxxbet.sk je prevádzka voči stávkovke a čaká na súhlas).
 
 ## Neznáme, medzery a nepodporované
 

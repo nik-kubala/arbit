@@ -10,7 +10,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from ...ingestion import bridge, testkit, wire
-from ...ingestion.contract import OPEN, OVERTIME, SUSPENDED, TOTALS, Fixture, Health
+from collections import Counter
+from ...ingestion.contract import (DOUBLE_CHANCE, DRAW_NO_BET, OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS,
+                                   WINNER, Fixture, Health)
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.store import OddsStore
 from . import INFO, mapping
@@ -76,12 +78,12 @@ def test_recorded_counts():
     over = rows["offers-prematch"]
     assert len(over) == 1212 and not any(f.live for f in over)
     hockey = _hockey()
-    assert hockey.live and hockey.complete and len(hockey.markets) == 99
+    assert hockey.live and hockey.complete and len(hockey.markets) == 100    # 99 natívnych, uf:1 = 1X2 + dvojtip
     assert sum(len(m.selections) for m in hockey.markets) == 296
 
 
 def test_detail_semantics_uf406_uf412():
-    """uf:406 WINNER OVERTIME a uf:412 TOTALS OVERTIME dostanú význam; ostatné bez významu s dôvodom (uf:1)."""
+    """uf:406/uf:412 = predĺženie (explicitný ToolTip); uf:1, uf:11, uf:18 = riadny čas (vedľa OT typov)."""
     fx = mapping.detail(native(), 1000.0, 600.0)
     m = fx.markets[0]
     assert m.semantics is not None and m.semantics.scope == OVERTIME
@@ -93,7 +95,59 @@ def test_detail_semantics_uf406_uf412():
     ot = [m for m in hockey.markets if m.type_id == "uf:412"]
     assert ot and all(m.semantics and m.semantics.family == TOTALS and m.semantics.scope == OVERTIME
                       for m in ot)
-    assert all(m.semantics is None for m in hockey.markets if m.type_id == "uf:18")
+    rt = [m for m in hockey.markets if m.type_id == "uf:18"]
+    assert len(rt) == 9 and all(m.semantics and m.semantics.scope == REGULATION and m.semantics.line
+                                == float(m.extra["ParamLimit"].split()[-1]) for m in rt)
+    # tímové počty (uf:19/uf:20) a pozastavené/neoverené typy ostávajú bez významu
+    assert all(m.semantics is None for m in hockey.markets if m.type_id in ("uf:19", "uf:20", "uf:14", "uf:16"))
+    dnb = [m for m in hockey.markets if m.type_id == "uf:11"]
+    assert len(dnb) == 1 and dnb[0].semantics.family == DRAW_NO_BET and dnb[0].semantics.scope == REGULATION
+    keys = {k for _m, k, _w, _d in bridge.describe(hockey, hockey.confirmed_at)[1] if k}
+    assert {"h2h_regtime", "h2h", "rt_totals_4.5", "totals_4.5"} <= keys, keys
+
+
+def test_overview_main_markets_evidence():
+    """Hlavné trhy prehľadu: význam len kde ho záznam dokazuje; spojený 1X2 + dvojtip sa rozdelí bez straty výberu."""
+    over = dict(recorded())["offers-prematch"]
+    fams = Counter((f.sport, m.type_id, m.semantics and m.semantics.family) for f in over for m in f.markets)
+    assert fams[("icehockey", "uf:1", WINNER)] == fams[("icehockey", "uf:1", DOUBLE_CHANCE)] == 110
+    assert fams[("basketball", "uf:1", WINNER)] == fams[("basketball", "uf:1", DOUBLE_CHANCE)] == 81
+    assert fams[("tennis", "uf:186", WINNER)] == 133 and fams[("volleyball", "uf:186", WINNER)] == 31
+    # futbal a hádzaná: remíza nedokazuje riadny čas (pohárové predĺženie) -> bez významu, s dôvodom
+    assert fams[("soccer", "uf:1", None)] == 510 and fams[("handball", "uf:1", None)] == 31
+    assert not any(f.sport == "soccer" and m.semantics for f in over for m in f.markets)
+    hockey = next(f for f in over if f.sport == "icehockey" and f.markets)
+    win, dc = hockey.markets
+    assert dc.id == f"{win.id}/double" and {s.role for s in win.selections} == {"home", "draw", "away"}
+    assert {s.role for s in dc.selections} == {"1X", "12", "X2"}
+    rec = _load(OFFERS)[0]
+    live = {c["EventChanceTypeID"] for c in rec["data"]["EventChanceTypes"] if c.get("LiveBetting") == "Y"}
+    prematch_odds = sum(1 for r in rec["data"]["Odds"].values() if r["EventChanceTypeID"] not in live)
+    assert sum(len(m.selections) for f in over for m in f.markets) == prematch_odds     # rozdelenie nič nestratí
+    at = rec["at"]
+    usable = sum(1 for f in over if (d := bridge.describe(f, at))[0] is None and any(k for _m, k, _w, _x in d[1]))
+    assert usable == 365, usable
+
+
+def test_legacy_equivalence_main_markets():
+    """Starý parser (providers/extension.parse_doxx) ako orákulum: hokej 1X2 riadny čas a tenis/volejbal víťaz –
+    rovnaké ceny tam, kde starý parser trh vydal (futbal starý parser mapoval bez dôkazu, preto sa neporovnáva)."""
+    from ...providers.extension import parse_doxx
+    rec = load(OFFERS)[0]
+    legacy = {e.id[5:]: e for e in parse_doxx([{"data": rec["data"], "ts": rec["at"]}])}
+    compared = 0
+    for f in dict(recorded())["offers-prematch"]:
+        ev = legacy.get(f.id)
+        if ev is None or f.sport == "soccer":
+            continue
+        _reason, rows = bridge.describe(f, rec["at"])
+        for m, key, _why, _d in rows:
+            if key in ("h2h_regtime", "h2h") and key in ev.markets:
+                ours = {s.role: s.price for s in m.selections}
+                theirs = {o: qs[0].price for o, qs in ev.markets[key].items()}
+                assert ours == theirs, (f.id, key, ours, theirs)
+                compared += 1
+    assert compared >= 250, compared
 
 
 # ------------------------------------------------------------------------------------------ cdp_source
