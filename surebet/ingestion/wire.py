@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from .adapter import Adapter, BookmakerInfo
-from .contract import SNAPSHOT, Batch, ContractError, Health, from_json, to_json
+from .contract import SNAPSHOT, Batch, ContractError, Health, from_json, iter_json, to_json
 from .store import OddsStore
 
 log = logging.getLogger("surebet.ingestion")
@@ -41,14 +41,13 @@ def clock_skew(at: float, sent: float, received: float) -> float:
 
 
 TOKEN_HEADER = "X-Odds-Token"
+STREAM_MEDIA = "application/vnd.surebet.odds-stream+ndjson"
 
 
 PREFIX = "/odds/v1/"
 
 
-def respond(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, object]:
-    """Odpoveď servera bez väzby na HTTP knižnicu: -> (status, JSON). Existujúci lokálny server (panel,
-    receiver rozšírenia) si ňou pripojí cesty `/odds/v1/*` k vlastnému store; overenie prístupu rieši on."""
+def _response(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, object]:
     if path == PREFIX + "sources":
         return 200, [{"bookmaker": v.bookmaker, "source": v.source} for v in store.sources()]
     if path != PREFIX + "changes":
@@ -60,7 +59,71 @@ def respond(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, ob
     batch = store.changes(query.get("bookmaker", ""), query.get("source", ""), query.get("epoch"), after)
     if batch is None:
         return 404, {"error": "unknown_source"}
-    return 200, to_json(batch)
+    return 200, batch
+
+
+def respond(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, object]:
+    """Odpoveď bez väzby na HTTP knižnicu; overenie prístupu rieši volajúci."""
+    code, data = _response(store, path, query)
+    return code, to_json(data) if isinstance(data, Batch) else data
+
+
+def _write_response(handler: BaseHTTPRequestHandler, code: int, data: object) -> None:
+    stream = isinstance(data, Batch) and bool(data.fixtures)
+    framed = stream and handler.headers.get("Accept") == STREAM_MEDIA
+    if not stream:
+        body = json.dumps(to_json(data) if isinstance(data, Batch) else data, ensure_ascii=False).encode()
+    handler.send_response(code)
+    media = STREAM_MEDIA if framed else "application/json"
+    handler.send_header("Content-Type", f"{media}; charset=utf-8")
+    handler.send_header("Cache-Control", "no-store")
+    if stream:
+        handler.close_connection = True
+        handler.send_header("Connection", "close")
+    else:
+        handler.send_header("Content-Length", str(len(body)))
+    try:
+        handler.end_headers()
+        if stream:
+            for chunk in iter_json(data, framed=framed):
+                handler.wfile.write(chunk)
+        else:
+            handler.wfile.write(body)
+    except ConnectionError:
+        handler.close_connection = True  # čitateľ skončil skôr, ďalšie zápasy netreba serializovať
+
+
+def respond_http(handler: BaseHTTPRequestHandler, store: OddsStore, path: str, query: dict[str, str]) -> None:
+    """HTTP export /odds/v1; overenie prístupu rieši volajúci pred odoslaním hlavičiek."""
+    _write_response(handler, *_response(store, path, query))
+
+
+def decode_changes(response: requests.Response) -> tuple[Batch, int]:
+    if response.headers.get("Content-Type", "").split(";", 1)[0] != STREAM_MEDIA:
+        body = response.content
+        return from_json(json.loads(body)), len(body)
+    lines = response.iter_lines(chunk_size=64 * 1024)
+    header = next(lines, b"")
+    size = len(header) + 1
+
+    def fixtures():
+        nonlocal size
+        for line in lines:
+            size += len(line) + 1
+            if line == b"null" and next(lines, None) is None:
+                return
+            yield json.loads(line)
+        raise ContractError("Neúplná dávka /odds/v1/changes")
+
+    batch = from_json(json.loads(header), fixture_stream=fixtures())
+    return batch, size
+
+
+def read_changes(http, url: str, params: dict, headers: dict, timeout) -> tuple[Batch, int]:
+    with http.get(url, params=params, headers={**headers, "Accept": STREAM_MEDIA},
+                  timeout=timeout, stream=True) as response:
+        response.raise_for_status()
+        return decode_changes(response)
 
 
 def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: str = "") -> ThreadingHTTPServer:
@@ -75,13 +138,8 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
             elif token and not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
                 code, data = 403, {"error": "forbidden"}
             else:
-                code, data = respond(store, url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
-            body = json.dumps(data, ensure_ascii=False).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+                return respond_http(self, store, url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
+            _write_response(self, code, data)
 
     if host not in ("127.0.0.1", "localhost", "::1") and not token:
         raise SystemExit("Export kurzov mimo localhost vyžaduje token.")
@@ -104,8 +162,7 @@ class RemoteAdapter(Adapter):
     samostatného producenta a pustiť duplicitné kurzy do arbitráže – duplicita sa vyvráti až úspešnou
     odpoveďou, ktorá zdroj naozaj neuvádza."""
 
-    # (spojenie, čítanie): producent celú snímku najprv serializuje a až potom posiela. Pri 5 s čítania sa veľká
-    # snímka (Tipos/Fortuna pri plnom CPU, živý test 25. 11.) nikdy nedočítala a každý pokus ju staval znova.
+    # (spojenie, čítanie): kompatibilita aj s producentmi, ktorí posielajú celú snímku naraz.
     def __init__(self, info: BookmakerInfo, url: str, token: str = "", timeout: float | tuple[float, float] = (5.0, 60.0),
                  clock=time.time,
                  http=requests):
@@ -139,15 +196,27 @@ class RemoteAdapter(Adapter):
             dup = (f"duplicate_producer: {name} ponúka {', '.join(bases)}",) if len(bases) > 1 else ()
             epoch, after = self._cursor.get(name) or (None, None)
             sent = self._clock()
+            params = {"bookmaker": self.info.bookmaker, "source": name,
+                      "epoch": epoch or "", "after": "" if after is None else after}
             try:
-                b = from_json(self._get(base, "/odds/v1/changes", bookmaker=self.info.bookmaker, source=name,
-                                        epoch=epoch or "", after="" if after is None else after))
+                if self._http is requests or isinstance(self._http, requests.Session):
+                    b, _ = read_changes(self._http, base + PREFIX + "changes", params, self._headers, self._timeout)
+                else:
+                    b = from_json(self._get(base, PREFIX + "changes", **params))
             except (requests.RequestException, ContractError, ValueError, KeyError, TypeError) as e:
                 errors.append(f"{base}: {type(e).__name__}: {e}")
                 if dup:     # duplicita z /sources platí hneď, aj keď /changes neodpovedá: zdroj sa vyprázdni
                     self._cursor[name] = None
                     out.append(Batch(self.info.bookmaker, name, "duplicate_producer", 0, SNAPSHOT, self._clock(),
                                      Health(False, "duplicate_producer", dup + (f"changes: {type(e).__name__}",))))
+                continue
+            if (b.bookmaker, b.source) != (self.info.bookmaker, name):
+                why = f"{base}: export pre {self.info.bookmaker}/{name} vrátil {b.bookmaker}/{b.source}"
+                errors.append(why)
+                self._cursor[name] = None
+                state = "duplicate_producer" if dup else "source_mismatch"
+                out.append(Batch(self.info.bookmaker, name, state, 0, SNAPSHOT, self._clock(),
+                                 Health(False, state, (*dup, why))))
                 continue
             skew = clock_skew(b.at, sent, self._clock())
             if dup:

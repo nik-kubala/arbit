@@ -17,7 +17,7 @@ import requests
 
 from .. import config
 from ..ingestion import registry, wire
-from ..ingestion.contract import SUSPENDED, Fixture, Health, Semantics, from_json
+from ..ingestion.contract import DELTA, SNAPSHOT, SUSPENDED, Batch, Fixture, Health, Semantics, from_json, to_json
 from .arb import ArbSearch
 from .devsource import A, B, Demo, DevSource, _totals, _x12, pump
 from .history import History
@@ -216,9 +216,7 @@ def test_restart_and_gap() -> None:
     bad = replace(bad, after=after - 1)
     seq = _seq(hub)
     ln = hub.lane("BookA")
-    with ln.tracker.lock:
-        st = ln.store.apply(bad)
-        ln.tracker.ingest(bad, st.status)
+    st = hub._apply(ln, bad, 0)
     assert st.resync and _kinds(hub, seq) == ["src_gap"]
     assert hub.books()["books"][0]["state"] != "ok"
     ep.cursor[("BookA", "prematch")] = None                     # ako hub po resync: ďalšie čítanie = snímka
@@ -846,6 +844,53 @@ def test_ops_redaction() -> None:
     assert "tajne" not in row["error"] and "pass@" not in row["error"], row["error"]
 
 
+def test_fixture_identity_from_export_and_push() -> None:
+    from ..identity import SquadClass
+
+    clock = _Clock()
+    dev = DevSource(clock)
+    fx = _fx("fixture", [_x12(2.1, 3.3, 3.7)], clock(), refs={"sportradar": "1001"},
+             squad=SquadClass(gender="women", age="u19"))
+    dev.publish("BookA", "prematch", [fx])
+    hub, ep = _hub(clock, dev)
+    hub.poll(ep)
+    pulled = hub.track(("BookA", "prematch", fx.id)).fx
+    assert pulled.squad == fx.squad and pulled.refs == fx.refs
+
+    data = to_json(Batch("BookA", "native", "push-epoch", 1, SNAPSHOT, clock(),
+                         Health(True, "connected"), fixtures=(fx,)))
+    assert hub.push("BookA", "test/main/native", data).status == "applied"
+    pushed = hub.track(("BookA", "test/main/native", fx.id)).fx
+    assert pushed.squad == fx.squad and pushed.refs == fx.refs
+
+
+def test_rejected_duplicate_in_snapshot_is_not_visible_in_history() -> None:
+    clock = _Clock()
+    hub, _ = _hub(clock, DevSource(clock))
+    fx = _fx("duplicate", [_x12(2.1, 3.3, 3.7)], clock())
+    batch = Batch("BookA", "native", "push-epoch", 1, SNAPSHOT, clock(), Health(True, "connected"),
+                  fixtures=(fx, replace(fx, status="bad-status")))
+    assert hub.push("BookA", "test/main/native", to_json(batch)).status == "applied"
+    assert not hub.lane("BookA").store.sources()[0].fixtures
+    assert hub.track(("BookA", "test/main/native", fx.id)) is None
+
+
+def test_malformed_delta_leaves_previous_snapshot_intact() -> None:
+    clock = _Clock()
+    hub, _ = _hub(clock, DevSource(clock))
+    stream = "test/main/native"
+    fx = _fx("original", [_x12(2.1, 3.3, 3.7)], clock())
+    batch = Batch("BookA", stream, "push-epoch", 1, SNAPSHOT, clock(), Health(True, "connected"), fixtures=(fx,))
+    assert hub.push("BookA", stream, to_json(batch)).status == "applied"
+    data = to_json(replace(batch, kind=DELTA, after=1, seq=2, removed=(fx.id,),
+                           fixtures=(replace(fx, id="new"), replace(fx, id="invalid"))))
+    data["fixtures"][1]["markets"][0]["id"] = []
+    assert hub.push("BookA", stream, data).resync
+    source = hub.lane("BookA").store.sources()[0]
+    assert source.seq == 1 and not source.usable and [f.id for f in source.fixtures] == [fx.id]
+
+
+
 def run() -> None:
     try:
         test_books_discovery()
@@ -863,6 +908,9 @@ def run() -> None:
         test_ops_monitor()
         test_ingesting_and_last_batch()
         test_ops_redaction()
+        test_fixture_identity_from_export_and_push()
+        test_rejected_duplicate_in_snapshot_is_not_visible_in_history()
+        test_malformed_delta_leaves_previous_snapshot_intact()
     finally:
         for hub in _HUBS:
             hub.close()

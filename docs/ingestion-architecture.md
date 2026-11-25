@@ -143,6 +143,18 @@ kompatibilné v rámci major verzie; zmena významu poľa = nový major, ktorý 
 (`compatible()`), nie potichu zle pochopí. Príklad plánovanej evolúcie v2: zmeny na úrovni trhu namiesto
 celého zápasu, ak by objem prenosu prestal stačiť.
 
+### Streamovaný HTTP export
+
+Predvolené `/odds/v1/changes` zostáva `application/json` s rovnakými poliami vrátane `fixtures`.
+Pri `Accept: application/vnd.surebet.odds-stream+ndjson` môže export s neprázdnym `fixtures` odpovedať
+rovnomenným `Content-Type`. Formát: prvý UTF-8 JSON riadok obsahuje obálku `Batch` bez `fixtures`,
+potom jeden JSON objekt `Fixture` na riadok, nakoniec samostatný `null` a koniec odpovede.
+Zdravie, časy, deklarované pokrytie, zmeny bez náhrady (`confirmed`/`removed`) a kurzor sú v obálke.
+Čitateľ dávku neaplikuje pred koncom; predčasný koniec nie je prázdna snímka. Odmietnutie,
+heartbeat aj export od staršieho producenta môžu byť obyčajný JSON. Native export a CDP brána
+ponúkajú oba formáty, `RemoteAdapter` a Inspector prijímajú oba. Publisher a vzdialený ingest
+dashboardu naďalej používajú obyčajný JSON. Identita producenta ani `surebet-odds/1` sa nemenia.
+
 ## 4. Doručovanie – prečo stav s kurzorom a nie fronta
 
 Arbitráž potrebuje **posledný platný stav**, nie históriu udalostí. Zvolené: stav v pamäti + ťahanie zmien

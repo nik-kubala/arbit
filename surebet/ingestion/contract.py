@@ -382,7 +382,7 @@ def _fixture_out(f: Fixture) -> dict:
             "markets": [_market_out(m) for m in f.markets]}
 
 
-def to_json(b: Batch) -> dict:
+def _batch_out(b: Batch) -> dict:
     return {"schema": b.schema, "bookmaker": b.bookmaker, "source": b.source, "epoch": b.epoch, "seq": b.seq,
             "kind": b.kind, "after": b.after, "at": b.at,
             "health": {"usable": b.health.usable, "state": b.health.state, "reasons": list(b.health.reasons),
@@ -390,8 +390,26 @@ def to_json(b: Batch) -> dict:
             "coverage": None if b.coverage is None else {
                 "declared": dict(b.coverage.declared), "pending": dict(b.coverage.pending),
                 "complete": b.coverage.complete, "gaps": list(b.coverage.gaps)},
-            "fixtures": [_fixture_out(f) for f in b.fixtures], "removed": list(b.removed),
+            "removed": list(b.removed),
             "confirmed": [[i, t] for i, t in b.confirmed]}
+
+
+def to_json(b: Batch) -> dict:
+    return {**_batch_out(b), "fixtures": [_fixture_out(f) for f in b.fixtures]}
+
+
+def iter_json(b: Batch, *, framed: bool = False):
+    """JSON dávka po zápasoch, voliteľne s oddelenými riadkami pre čítačku."""
+    import json
+
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+    header = encode(_batch_out(b))
+    yield (header + "\n" if framed else header[:-1] + ',"fixtures":[').encode()
+    sep = ""
+    for f in b.fixtures:
+        yield (sep + encode(_fixture_out(f)) + ("\n" if framed else "")).encode()
+        sep = "" if framed else ","
+    yield b"null\n" if framed else b"]}"
 
 
 def _pick(cls, data: Mapping, **override):
@@ -410,14 +428,33 @@ def _market_in(d: Mapping) -> Market:
     sels = d.get("selections") if isinstance(d, Mapping) else None
     if not isinstance(sels, list):
         raise ContractError("Market: chýba selections")
+    if isinstance(d.get("id"), (list, dict)):
+        raise ContractError("Market: ID nesmie byť zložená hodnota")
     return _pick(Market, d, semantics=None if sem is None else _sem_in(sem),
                  selections=tuple(_pick(Selection, s) for s in sels))
 
 
-def from_json(d: Mapping) -> Batch:
+def _fixture_in(f: Mapping) -> Fixture:
+    markets = f.get("markets", []) if isinstance(f, Mapping) else None
+    if not isinstance(markets, list):
+        raise ContractError("Fixture: chýba markets")
+    if isinstance(f.get("id"), (list, dict)):
+        raise ContractError("Fixture: ID nesmie byť zložená hodnota")
+    raw_refs, raw_squad = f.get("refs"), f.get("squad")
+    if raw_refs is not None and not isinstance(raw_refs, Mapping):
+        raise ContractError("Fixture: refs musí byť objekt")
+    if raw_squad is not None and not isinstance(raw_squad, Mapping):
+        raise ContractError("Fixture: squad musí byť objekt")
+    return _pick(Fixture, f, markets=tuple(_market_in(m) for m in markets),
+                 refs={str(k): str(v) for k, v in (raw_refs or {}).items()}, squad=_squad_in(raw_squad))
+
+
+def from_json(d: Mapping, *, fixture_stream=None) -> Batch:
     """JSON -> Batch. ContractError pri nekompatibilnej schéme alebo chýbajúcej povinnej časti obálky."""
     if not isinstance(d, Mapping) or not compatible(d.get("schema")):
         raise ContractError(f"nepodporovaná schéma {d.get('schema') if isinstance(d, Mapping) else d!r}")
+    if fixture_stream is not None and "fixtures" in d:
+        raise ContractError("Batch: stream nesmie obsahovať fixtures v obálke")
     fixtures = d.get("fixtures", [])
     confirmed = d.get("confirmed", [])
     if not isinstance(fixtures, list) or not isinstance(confirmed, list) or not isinstance(d.get("removed", []), list):
@@ -426,23 +463,10 @@ def from_json(d: Mapping) -> Batch:
         pairs = tuple((str(i), float(t)) for i, t in confirmed)
     except (TypeError, ValueError):
         raise ContractError("Batch: neplatné confirmed") from None
-    out = []
-    for f in fixtures:
-        markets = f.get("markets", []) if isinstance(f, Mapping) else None
-        if not isinstance(markets, list):
-            raise ContractError("Fixture: chýba markets")
-        raw_refs = f.get("refs") if isinstance(f, Mapping) else None
-        if raw_refs is not None and not isinstance(raw_refs, Mapping):
-            raise ContractError("Fixture: refs musí byť objekt")
-        raw_squad = f.get("squad") if isinstance(f, Mapping) else None
-        if raw_squad is not None and not isinstance(raw_squad, Mapping):
-            raise ContractError("Fixture: squad musí byť objekt")
-        out.append(_pick(Fixture, f, markets=tuple(_market_in(m) for m in markets),
-                        refs={str(k): str(v) for k, v in (raw_refs or {}).items()},
-                        squad=_squad_in(raw_squad)))
+    out = tuple(_fixture_in(f) for f in (fixtures if fixture_stream is None else fixture_stream))
     cov, health = d.get("coverage"), d.get("health")
     if not isinstance(health, Mapping) or (cov is not None and not isinstance(cov, Mapping)):
         raise ContractError("Batch: chýba health alebo neplatné coverage")
     return _pick(Batch, d, health=_pick(Health, health, reasons=tuple(health.get("reasons", ()))),
                  coverage=None if cov is None else _pick(Coverage, cov, gaps=tuple(cov.get("gaps", ()))),
-                 fixtures=tuple(out), removed=tuple(str(i) for i in d.get("removed", [])), confirmed=pairs)
+                 fixtures=out, removed=tuple(str(i) for i in d.get("removed", [])), confirmed=pairs)

@@ -15,8 +15,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 
-from ..ingestion.contract import CLOSED, OPEN, SNAPSHOT, SUSPENDED, Batch, Fixture, Market, Selection, \
-    fixture_problems, market_problems, valid_price
+from ..ingestion.contract import CLOSED, OPEN, SNAPSHOT, SUSPENDED, Batch, Fixture, Market, Selection, valid_price
 from ..ingestion.store import APPLIED, GAP, REJECTED
 from .history import History
 
@@ -69,7 +68,6 @@ class Tracker:
         self._seq = history.last_q
         self.tracks: dict[Key, Track] = {}
         self.sources: dict[tuple[str, str], SourceState] = {}
-        self._valid: dict[tuple[str, str], dict[str, Market]] = {}  # (zdroj, zápas) -> už overené trhy
         self.version = 0                    # zmena štruktúry (zápas pribudol/zmizol/LIVE/stav) – strom stačí obnoviť vtedy
 
     # ------------------------------------------------------------------ kanál
@@ -151,7 +149,7 @@ class Tracker:
             self.version += 1
             self._cond.notify_all()
 
-    def ingest(self, b: Batch, status: str) -> None:
+    def ingest(self, b: Batch, status: str, validated: dict[str, Fixture | None]) -> None:
         with self._cond:
             t = self._clock()
             st = self.sources.setdefault((b.bookmaker, b.source), SourceState())
@@ -167,10 +165,10 @@ class Tracker:
             if status != APPLIED:
                 return
             if b.kind == SNAPSHOT:
-                self._snapshot(b, st, t)
+                self._snapshot(b, st, t, validated)
             else:
                 st.counters["deltas"] += 1
-                self._delta(b, t)
+                self._delta(b, t, validated)
             if st.usable is not None and st.usable != b.health.usable:
                 kind = "src_usable" if b.health.usable else "src_unusable"
                 self._emit(kind, t, b.bookmaker, b.source, msg="; ".join(b.health.reasons) or b.health.state)
@@ -179,33 +177,10 @@ class Tracker:
             st.epoch, st.seq = b.epoch, b.seq
             self._cond.notify_all()
 
-    def _clean(self, src: str, fx: Fixture) -> Fixture | None:
-        """Rovnaké vyradenie ako v OddsStore (fixture_problems, bad_markets): chybný zápas zmizne, chybné trhy
-        sa vynechajú. Nezmenené trhy (ten istý objekt z cache parsera) sa znova neoverujú."""
-        if fixture_problems(fx):
-            self._valid.pop((src, fx.id), None)
-            return None
-        known = self._valid.get((src, fx.id), {})
-        bad, seen = set(), set()
-        for m in fx.markets:
-            if m.id in seen:
-                bad.add(str(m.id))
-            seen.add(m.id)
-            if known.get(m.id) is not m and market_problems(m):
-                bad.add(str(m.id))
-        if bad:
-            fx = replace(fx, markets=tuple(m for m in fx.markets if str(m.id) not in bad))
-        self._valid[(src, fx.id)] = {m.id: m for m in fx.markets}
-        return fx
-
-    def _snapshot(self, b: Batch, st: SourceState, t: float) -> None:
+    def _snapshot(self, b: Batch, st: SourceState, t: float, validated: dict[str, Fixture | None]) -> None:
         bk, src = b.bookmaker, b.source
         st.counters["snapshots"] += 1
-        fresh = {}
-        for fx in b.fixtures:
-            fx = self._clean(src, fx)
-            if fx is not None:
-                fresh[fx.id] = fx
+        fresh = {fid: fx for fid, fx in validated.items() if fx is not None}
         self.version += 1
         st.gap = False
         if not st.baseline:
@@ -226,7 +201,7 @@ class Tracker:
             if kb == bk and ks == src and tr.removed_at is None and fid not in fresh:
                 self._remove(tr, bk, src, t, "chýba v novej snímke", rs=True)
 
-    def _delta(self, b: Batch, t: float) -> None:
+    def _delta(self, b: Batch, t: float, validated: dict[str, Fixture | None]) -> None:
         bk, src = b.bookmaker, b.source
         for fid in b.removed:
             tr = self.tracks.get((bk, src, fid))
@@ -236,18 +211,16 @@ class Tracker:
             tr = self.tracks.get((bk, src, fid))
             if tr is not None and tr.removed_at is None and at > tr.fx.confirmed_at:
                 tr.fx = replace(tr.fx, confirmed_at=at)
-        for fx in b.fixtures:
-            clean = self._clean(src, fx)
-            if clean is None:
-                tr = self.tracks.get((bk, src, fx.id)) if isinstance(fx.id, str) else None
+        for fid, fx in validated.items():
+            if fx is None:
+                tr = self.tracks.get((bk, src, fid))
                 if tr is not None and tr.removed_at is None:
                     self._remove(tr, bk, src, t, "zápas porušuje kontrakt – store ho vyradil")
-                continue
-            self._upsert(bk, src, clean, t)
+            else:
+                self._upsert(bk, src, fx, t)
 
     def _remove(self, tr: Track, bk: str, src: str, t: float, why: str, rs: bool = False) -> None:
         tr.removed_at, tr.removed_why = t, why
-        self._valid.pop((src, tr.fx.id), None)
         self.version += 1
         self._emit("event_removed", t, bk, src, tr.fx, rs=rs, msg=why)
 
@@ -292,7 +265,7 @@ class Tracker:
                 tr.gone.pop(m.id, None)
                 emit("market_new", m, msg=f"{len(m.selections)} výberov")
                 continue
-            if o is m or o == m:            # `is`: nezmenený trh z cache parsera
+            if o is m or o == m:
                 continue
             if (o.semantics, o.type_id, o.name) != (m.semantics, m.type_id, m.name):
                 # iný význam pod tým istým ID = iný trh; kurzy sa neporovnávajú (nie je to pohyb ceny)
@@ -366,8 +339,6 @@ class Tracker:
         with self._cond:
             for key in [k for k in self.tracks if k[0] == bk and k[1] == src]:
                 del self.tracks[key]
-            for key in [k for k in self._valid if k[0] == src]:
-                del self._valid[key]
             self.sources.pop((bk, src), None)
             self._emit("src_forgotten", self._clock(), bk, src, msg=msg)
             self.version += 1

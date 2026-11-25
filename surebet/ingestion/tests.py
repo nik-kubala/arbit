@@ -942,6 +942,38 @@ def test_wire_duplicate_survives_source_error() -> None:
     assert [e.id for e in bridge.export(near, "BookA", True, clock.t)[0]] == ["BookA:lv"]
 
 
+def test_wire_remote_rejects_different_source_identity() -> None:
+    clock = Clock(1000.0)
+    far, near = OddsStore(clock), OddsStore(clock)
+    fx = fix("f1", [winner3("w", 2.1, 3.4, 3.6)], clock.t)
+    far.apply(snap([fx], clock.t))
+    far.apply(snap([replace(fx, id="other", live=True)], clock.t, book="BookB", source="live"))
+
+    class Swapped(Loopback):
+        swap = False
+
+        def get(self, url, params=None, **kw):
+            if self.swap and url.endswith("/changes"):
+                params = {"bookmaker": "BookB", "source": "live"}
+            return super().get(url, params=params, **kw)
+
+    http = Swapped(far)
+    info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+    remote = runtime.Runner(wire.RemoteAdapter(info, "http://collector:8770", clock=clock, http=http), near)
+    remote.pump()
+    assert near.sources("BookA")[0].usable
+    http.swap = True
+    remote.pump()
+    assert not near.sources("BookB")
+    view = near.sources("BookA")[0]
+    assert not view.usable and view.state == "source_mismatch" and not view.fixtures
+    http.swap = False
+    remote.pump()
+    assert http.calls[-1][1]["after"] == ""
+    view = near.sources("BookA")[0]
+    assert view.usable and view.fixtures == (fx,)
+
+
 def test_producer_lock() -> None:
     """Druhý proces s tou istou stávkovkou a režimom sa nespustí; iný režim/stávkovka áno."""
     import subprocess
@@ -1047,6 +1079,85 @@ def test_wire_http() -> None:
         pass
     else:
         raise AssertionError("export mimo localhost bez tokenu musí byť odmietnutý")
+
+
+def test_wire_streams_snapshot_before_later_fixture_is_encoded() -> None:
+    """Pomalý zápas nesmie zdržať doručenie už dostupného začiatku snímky."""
+    import threading
+    from collections.abc import Mapping
+    from dataclasses import replace
+    from http.client import HTTPConnection
+
+    ready = threading.Event()
+
+    class SlowExtra(Mapping):
+        def __iter__(self):
+            assert ready.wait(10)
+            return iter(("note",))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            assert key == "note"
+            return "pôvodné údaje"
+
+    now = 4000.0
+    far = OddsStore(clock=lambda: now)
+    first = fix("f1", [winner3("w", 2.1, 3.4, 3.6)], now)
+    second = replace(first, id="f2", extra=SlowExtra())
+    assert far.apply(snap([first, second], now)).status == APPLIED
+    server = wire.serve(far, port=0)
+    client = HTTPConnection(*server.server_address, timeout=2)
+    try:
+        client.request("GET", "/odds/v1/changes?bookmaker=BookA&source=prematch")
+        response = client.getresponse()
+        assert response.status == 200
+        before = response.read(200)
+        ready.set()
+        data = json.loads(before + response.read())
+        code, expected = wire.respond(far, "/odds/v1/changes", {"bookmaker": "BookA", "source": "prematch"})
+        assert code == 200 and data == expected and data["fixtures"][1]["extra"]["note"] == "pôvodné údaje"
+    finally:
+        ready.set()
+        client.close()
+        server.shutdown()
+        server.server_close()
+
+
+def test_wire_negotiated_snapshot_and_incomplete_body() -> None:
+    """Starý klient číta pôvodný JSON; nový smie použiť len kompletnú snímku."""
+    import requests
+
+    media = "application/vnd.surebet.odds-stream+ndjson"
+    now = 4000.0
+    far = OddsStore(clock=lambda: now)
+    snapshot = snap([fix("f1", [winner3("w", 2.1, 3.4, 3.6)], now),
+                     fix("f2", [winner3("w", 2.4, 3.2, 3.6)], now)], now)
+    assert far.apply(snapshot).status == APPLIED
+    server = wire.serve(far, port=0)
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/odds/v1/changes"
+        params = {"bookmaker": "BookA", "source": "prematch"}
+        legacy = requests.get(url, params=params, timeout=5)
+        streamed = requests.get(url, params=params, headers={"Accept": media}, timeout=5)
+        assert streamed.headers["Content-Type"].split(";", 1)[0] == media
+        assert wire.decode_changes(streamed)[0] == from_json(legacy.json())
+        # Výpadok za hlavičkou, uprostred zápasu aj po poslednom zápase, ale pred koncom.
+        body = streamed.content
+        embedded = (legacy.text + "\nnull\n").encode()
+        for broken in (body.splitlines(keepends=True)[0], body[:len(body) // 2],
+                       body.removesuffix(b"null\n"), embedded):
+            streamed._content = broken
+            try:
+                wire.decode_changes(streamed)
+            except (ContractError, ValueError):
+                pass
+            else:
+                raise AssertionError("Neúplná alebo rozporná snímka sa nesmie aplikovať")
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 # ---------------------------------------------------------------------------------------------- pokrytie

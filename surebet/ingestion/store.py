@@ -93,7 +93,8 @@ class OddsStore:
 
     # ------------------------------------------------------------------ zápis
 
-    def apply(self, b: Batch) -> Applied:
+    def apply(self, b: Batch, *, validated: dict[str, Fixture | None] | None = None) -> Applied:
+        """Voliteľný výstup pre históriu: posledný výsledok validácie každého zápasu v tejto dávke."""
         bad = batch_problems(b)
         if not b.bookmaker or not b.source:
             return Applied(REJECTED, "; ".join(bad))
@@ -140,7 +141,9 @@ class OddsStore:
                     elif at > e.fixture.confirmed_at:
                         e.fixture, e.crev = replace(e.fixture, confirmed_at=at), self._bump()
             for fx in b.fixtures:
-                self._upsert(src, fx, now)
+                stored = self._upsert(src, fx, now)
+                if validated is not None and isinstance(fx.id, str):
+                    validated[fx.id] = stored
             src.epoch, src.seq, src.health, src.at, src.received = b.epoch, b.seq, b.health, b.at, now
             if b.coverage is not None:
                 src.coverage = b.coverage
@@ -179,14 +182,14 @@ class OddsStore:
         while len(src.tombs) > self._tombstones:
             src.tomb_floor = src.tombs.pop(next(iter(src.tombs)))
 
-    def _upsert(self, src: _Source, fx: Fixture, now: float) -> None:
+    def _upsert(self, src: _Source, fx: Fixture, now: float) -> Fixture | None:
         bad = fixture_problems(fx)
         if bad:
             src.counters["rejected_fixtures"] += 1
             src.rejects.append((now, f"fixture {getattr(fx, 'id', None)!r}", "; ".join(bad)))
             if isinstance(fx.id, str):
                 self._drop(src, fx.id)             # starý stav nesmie prežiť ako platný
-            return
+            return None
         bad = bad_markets(fx)
         if bad:
             src.counters["rejected_markets"] += len(bad)
@@ -196,6 +199,7 @@ class OddsStore:
         rev = self._bump()
         src.entries[fx.id] = _Entry(fx, rev, rev)
         src.tombs.pop(fx.id, None)
+        return fx
 
     # ------------------------------------------------------------------ čítanie
 

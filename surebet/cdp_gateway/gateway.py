@@ -623,8 +623,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
                 return self._send(403, {"error": "forbidden"})
             if url.path == "/api/status":
                 return self._send(200, gw.status())
-            code, data = wire.respond(gw.store, url.path, q)
-            self._send(code, data)
+            wire.respond_http(self, gw.store, url.path, q)
 
         def do_POST(self):
             path = urlparse(self.path).path

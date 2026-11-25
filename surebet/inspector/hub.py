@@ -30,9 +30,9 @@ from .. import config
 from ..arbitrage import BOOK_FAMILY
 from ..ingestion import bridge, coverage, registry
 from ..ingestion.adapter import BookmakerInfo
-from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, Market, _market_in, _pick, from_json
+from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
 from ..ingestion.store import Applied, OddsStore
-from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew
+from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
 from . import resolve
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB, History
 from .tracker import Track, Tracker
@@ -68,7 +68,6 @@ class Lane:
     store: OddsStore
     tracker: Tracker
     history: History
-    cache: dict = field(default_factory=dict)       # (source) -> {fid: {mid: (raw json, Market)}}
     batches: int = 0
     fixtures_in: int = 0
     bytes_in: int = 0
@@ -279,13 +278,17 @@ class Hub:
                 except Exception:  # noqa: BLE001 – údržba nesmie zastaviť čistenie histórie
                     log.exception("údržba producentov zlyhala")
 
+    def _session(self):
+        if self._http is not None:
+            return self._http
+        http = getattr(self._local, "session", None)      # requests.Session nie je bezpečná medzi vláknami
+        if http is None:
+            http = self._local.session = requests.Session()
+        return http
+
     def _get(self, ep: Endpoint, path: str, **params) -> tuple[object, int]:
-        http = self._http
-        if http is None:                                # requests.Session nie je bezpečná medzi vláknami
-            http = getattr(self._local, "session", None) or requests.Session()
-            self._local.session = http
         headers = {TOKEN_HEADER: ep.token} if ep.token else {}
-        r = http.get(ep.url + path, params=params, headers=headers, timeout=self.timeout)
+        r = self._session().get(ep.url + path, params=params, headers=headers, timeout=self.timeout)
         r.raise_for_status()
         body = r.content
         return json.loads(body), len(body)
@@ -325,44 +328,22 @@ class Hub:
         ep.dupes = dupes
         return mine
 
-    def _parse(self, ln: Lane, source: str, data) -> object:
-        """from_json s cache trhov: nezmenený trh (rovnaký JSON) sa nevytvára znova a ostáva tým istým objektom,
-        takže store aj tracker ho preskočia bez porovnávania. Výsledok je zhodný s from_json."""
-        if not isinstance(data, dict) or not isinstance(data.get("fixtures", []), list):
-            raise ContractError("Batch: fixtures musia byť zoznam")
-        b = from_json({**data, "fixtures": []})
-        if b.kind == SNAPSHOT:
-            ln.cache[source] = {}
-        cache = ln.cache.setdefault(source, {})
-        out = []
-        for f in data.get("fixtures", []):
-            markets = f.get("markets", []) if isinstance(f, dict) else None
-            if not isinstance(markets, list):
-                raise ContractError("Fixture: chýba markets")
-            old = cache.get(f.get("id"), {})
-            new: dict = {}
-            ms = []
-            for md in markets:
-                hit = old.get(md.get("id")) if isinstance(md, dict) else None
-                m: Market = hit[1] if hit is not None and hit[0] == md else _market_in(md)
-                new[m.id] = (md, m)
-                ms.append(m)
-            fx = _pick(Fixture, f, markets=tuple(ms))
-            cache[fx.id] = new
-            out.append(fx)
-        for fid in b.removed:
-            cache.pop(fid, None)
-        return replace(b, fixtures=tuple(out))
-
     def _pull(self, ep: Endpoint, pair: tuple[str, str]) -> bool:
         """Jedno čítanie zdroja; True ak dávka niečo menila (ďalšie čítanie hneď)."""
         epoch, after = ep.cursor.get(pair) or (None, None)
         ln = self.lane(pair[0])
         sent = self._clock()
         try:
-            data, size = self._get(ep, "/odds/v1/changes", bookmaker=pair[0], source=pair[1], epoch=epoch or "",
-                                   after="" if after is None else after)
-            b = self._parse(ln, pair[1], data)
+            path = "/odds/v1/changes"
+            params = {"bookmaker": pair[0], "source": pair[1], "epoch": epoch or "",
+                      "after": "" if after is None else after}
+            http = self._session()
+            if isinstance(http, requests.Session):
+                headers = {TOKEN_HEADER: ep.token} if ep.token else {}
+                b, size = read_changes(http, ep.url + path, params, headers, self.timeout)
+            else:
+                data, size = self._get(ep, path, **params)
+                b = from_json(data)
         except requests.HTTPError as e:
             if e.response is not None and e.response.status_code == 404:
                 return False                        # zdroj medzi dvoma volaniami zanikol
@@ -375,8 +356,6 @@ class Hub:
             self._source_error(ep, ln, pair, f"export vrátil iný zdroj {b.bookmaker}/{b.source}")
             return False
         applied = self._apply(ln, b, size, sent=sent)
-        if applied.resync:
-            ln.cache.pop(pair[1], None)
         ep.cursor[pair] = None if applied.resync else (b.epoch, b.seq)
         return bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
 
@@ -389,8 +368,9 @@ class Hub:
         ln.history.room(room_sec)                   # spätný tlak len pre túto stávkovku
         waited = time.perf_counter() - started
         with ln.tracker.lock:                       # dávka sa do store a trackera zapíše atomicky
-            applied = ln.store.apply(b)
-            ln.tracker.ingest(b, applied.status)
+            validated: dict[str, Fixture | None] = {}
+            applied = ln.store.apply(b, validated=validated)
+            ln.tracker.ingest(b, applied.status, validated)
             ln.batches += 1
             ln.fixtures_in += len(b.fixtures)
             ln.bytes_in += size
@@ -406,19 +386,15 @@ class Hub:
         nečitateľná dávka = odmietnutá (prúd čaká na snapshot), presne ako pri čítaní exportu."""
         ln = self.lane(bookmaker)
         try:
-            b = self._parse(ln, stream, {**data, "bookmaker": bookmaker, "source": stream})
+            b = from_json({**data, "bookmaker": bookmaker, "source": stream})
         except (ContractError, ValueError, KeyError, TypeError, AttributeError) as e:
-            ln.cache.pop(stream, None)
             why = f"{type(e).__name__}: {e}"
             with ln.tracker.lock:
                 applied = ln.store.reject(bookmaker, stream, why)
             ln.tracker.source_event(bookmaker, stream, "src_error", f"dávka odmietnutá: {why}; čaká sa snapshot")
             return applied
         # prázdny heartbeat nepridá riadky histórie: nečaká za záplavou iného producenta tej istej stávkovky
-        applied = self._apply(ln, b, size, PUSH_ROOM_SEC if b.fixtures or b.removed or b.kind != "delta" else 0.0)
-        if applied.resync:
-            ln.cache.pop(stream, None)
-        return applied
+        return self._apply(ln, b, size, PUSH_ROOM_SEC if b.fixtures or b.removed or b.kind != "delta" else 0.0)
 
     def forget(self, bookmaker: str, stream: str, why: str) -> None:
         ln = self.lane(bookmaker, create=False)
@@ -427,7 +403,6 @@ class Hub:
         with ln.tracker.lock:
             ln.store.drop_source(bookmaker, stream)
             ln.tracker.drop_source(bookmaker, stream, why)
-        ln.cache.pop(stream, None)
 
     # ------------------------------------------------------------------ zjednotený pohľad stávkovky
 
@@ -521,7 +496,6 @@ class Hub:
 
     def _source_error(self, ep: Endpoint, ln: Lane, pair: tuple[str, str], why: str) -> None:
         ep.cursor[pair] = None                      # ďalšie čítanie začne snímkou
-        ln.cache.pop(pair[1], None)
         log.warning("%s %s/%s: %s", ep.url, pair[0], pair[1], why)
         ln.tracker.source_event(pair[0], pair[1], "src_error", f"čítanie zlyhalo: {why}; ďalšie čítanie = snímka")
 
