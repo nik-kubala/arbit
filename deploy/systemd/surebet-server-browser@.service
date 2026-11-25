@@ -15,6 +15,9 @@ EnvironmentFile=/etc/surebet-server/browser-%i.env
 # Sandbox Chromia ostáva zapnutý: žiadne --no-sandbox, PrivateUsers=, RestrictNamespaces= ani SystemCallFilter=.
 ExecStart=/opt/surebet-server/current/deploy/bin/surebet-browser %i
 ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait cdp ${BROWSER_CDP_PORT} 45
+# Riadené zatvorenie (CDP Browser.close) uloží rozpracované cookies – SIGTERM by stratil zápisy z posledných ~30 s
+# (overené na serveri: prihlásenie spred chvíle by po reštarte zmizlo). Bez CDP portu ostáva len KillSignal.
+ExecStop=/opt/surebet-server/current/venv/bin/python /opt/surebet-server/current/deploy/bin/surebet-browser-stop ${BROWSER_CDP_PORT} $MAINPID 15
 Restart=on-failure
 RestartSec=10s
 KillSignal=SIGTERM

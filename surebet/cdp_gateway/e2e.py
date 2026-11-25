@@ -38,10 +38,12 @@ ALL_SITES = ("nike", "doxxbet", "synottip", "tipsport", "stake")
 SITE_HOSTS = {"nike": "www.nike.sk", "doxxbet": "www.doxxbet.sk", "synottip": "sport.synottip.sk",
               "tipsport": "www.tipsport.sk", "stake": "stake.com"}
 AUX_HOSTS = {"chance": "www.chance.sk"}          # druhý kanál Tipsportu (nie je samostatná stránka)
-# Služby samotného Chrome (GAIA/checkin): aj tie sa prekladajú na mock (MAP * ...), nie do internetu.
+# Služby samotného Chrome (GAIA/checkin, DNS-over-HTTPS sondy Debian Chromia): aj tie sa prekladajú na mock
+# (MAP * ...), nie do internetu.
 BROWSER_NOISE = {"accounts.google.com", "android.clients.google.com", "clients2.google.com",
                  "clients4.google.com", "content-autofill.googleapis.com", "update.googleapis.com",
-                 "optimizationguide-pa.googleapis.com", "safebrowsing.googleapis.com", "www.googleapis.com"}
+                 "optimizationguide-pa.googleapis.com", "safebrowsing.googleapis.com", "www.googleapis.com",
+                 "chrome.cloudflare-dns.com", "dns.google"}
 TOKEN = "e2e-ingest-token"
 WAIT_SITES_SEC = 120.0
 WAIT_DENIED_SEC = 40.0

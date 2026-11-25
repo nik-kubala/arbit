@@ -11,6 +11,9 @@ User=surebet-server
 Group=surebet-server
 EnvironmentFile=/etc/surebet-server/browser-%i.env
 ExecStart=/opt/surebet-server/current/deploy/bin/surebet-vnc %i
+# x11vnc po SIGTERM („caught signal: 15“) skončí kódom 2 – bez tohto by `surebetctl vnc … off` nechal
+# jednotku `failed` a monitor by hlásil poruchu (overené na serveri).
+SuccessExitStatus=2
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=15s

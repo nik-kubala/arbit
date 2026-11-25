@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""ExecStop prehliadača: riadené zatvorenie cez CDP `Browser.close`, potom čakanie na koniec hlavného procesu.
+
+SIGTERM ukončí Chromium za desiatky ms bez zápisu rozpracovaných cookies (zapisujú sa po dávkach ~30 s):
+prihlásenie spred chvíle (Bet365) by po reštarte zmizlo. `Browser.close` profil uloží. Bez CDP portu
+(tipsport-live) alebo pri zlyhaní sa nič nerobí – systemd potom pošle KillSignal ako doteraz.
+Použitie: surebet-browser-stop PORT MAINPID [TIMEOUT_S]
+"""
+import json
+import os
+import sys
+import time
+import urllib.request
+
+
+def main() -> int:
+    port, pid = sys.argv[1] if len(sys.argv) > 1 else "0", sys.argv[2] if len(sys.argv) > 2 else ""
+    timeout = float(sys.argv[3]) if len(sys.argv) > 3 else 15.0
+    if not port.isdigit() or port == "0" or not pid.isdigit():
+        return 0
+    try:
+        import websocket
+        ver = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=3))
+        ws = websocket.create_connection(ver["webSocketDebuggerUrl"], timeout=5, suppress_origin=True)
+        ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+        try:
+            ws.recv()
+        except Exception:       # spojenie sa môže zavrieť skôr než príde odpoveď
+            pass
+    except Exception as e:      # CDP nedostupné: systemd ukončí proces signálom
+        print(f"Browser.close zlyhal ({type(e).__name__}: {e}) – ukončí ho systemd", file=sys.stderr)
+        return 0
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and os.path.exists(f"/proc/{pid}"):
+        time.sleep(0.2)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

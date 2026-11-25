@@ -281,17 +281,23 @@ surebetctl resume bet365    # + reštart automat@bet365
 - Rozšírenia: aktívna verzia sa kopíruje do `/opt/surebet-server/extensions/{bet365-zap,tipsport-feed}`
   (`root 0755`, mimo stavu služby – strom v `/var/lib/surebet-server` by služba mohla vymeniť, hoci ho
   Chromium načíta s prihlásením);
-  ID = sha256 cesty (`extensions.env`) a receivery prijímajú iba tento `Origin`. V kontajneri Debian 13
-  (Chromium 156 z Debianu, bez siete) overené: `--load-extension` načíta rozšírenie a jeho ID sa zhoduje
-  s výpočtom `surebet-release`; CDP aj VNC počúvajú iba na 127.0.0.1; X bez cookie odmietne klienta.
+  ID = sha256 cesty (`extensions.env`) a receivery prijímajú iba tento `Origin`. Na cieľovom serveri
+  (25. 11. 2026, Chromium 156.0.8078.108 z Debianu pod Xvfb, staging) overené: service worker
+  `chrome-extension://<BET365_EXT_ID>/background.js` beží s ID z `extensions.env`, Tipsport rozšírenie je
+  v profile `tipsport-live` zapísané ako `location 8` (príkazový riadok) so správnou cestou; CDP aj VNC
+  počúvajú iba na 127.0.0.1 (zvonku `connection refused`).
 - Sandbox Chromium ostáva zapnutý. Deployed `surebet-browser` **odmietne** akýkoľvek
   `--no-sandbox`, `--disable-setuid-sandbox`, `--disable-seccomp-filter-sandbox` či
   `--disable-namespace-sandbox` v `BROWSER_EXTRA_FLAGS` (skončí kódom 1 so slovenskou hláškou), takže
   sa nedá obísť ani konfiguráciou. Na Debiane sandbox využíva neprivilegované user namespaces (SUID
   balík `chromium-sandbox` pod `NoNewPrivileges` nefunguje, preto sa neinštaluje).
   `surebet-browser` pred štartom skúsi `unshare -U true` a bez user namespaces prehliadač nespustí.
-  Kontrola na serveri: `runuser -u surebet-server -- unshare -U true && echo ok`, potom `chrome://sandbox`
-  cez VNC. (Proxmox jadro ich kvôli neprivilegovaným LXC bežne povoľuje – predpoklad, neoverené.)
+  Na serveri overené (Proxmox jadro 7.0.14-16-pve): `chrome://sandbox` v jednotke `browser@prematch` hlási
+  „Layer 1 Sandbox Namespace, PID/Network namespaces Yes, Seccomp-BPF Yes – You are adequately sandboxed“.
+- Zastavenie prehliadača: `ExecStop` zatvorí Chromium cez CDP `Browser.close`, ktorý uloží rozpracované
+  cookies. Samotný SIGTERM ho ukončil za ~50 ms bez zápisu – cookie nastavená 3 s pred reštartom zmizla,
+  po `Browser.close` ostala (overené na serveri). `tipsport-live` CDP nemá, tam platí len signál;
+  po ručnom prihlásení cez VNC preto pred reštartom profilu bez CDP počkaj aspoň minútu.
 - VNC na požiadanie (heslo náhodné, vypíše sa raz, počúva iba 127.0.0.1):
 
 ```bash
