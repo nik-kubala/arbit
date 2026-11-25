@@ -427,10 +427,32 @@ zatvorenie prehliadača (cookies prežijú), rollback a návrat (~8 s), offline 
 Offline (Chrome for Testing 149, mock) overený aj súbeh Zap rozšírenia s cudzím CDP klientom na tej istej
 karte (`python -m surebet.bookmakers.bet365.e2e_capture`).
 
-Ostáva naživo: prístup zo serverovej IP (geoblokácia, podmienky, výzvy), správanie Bet365 prihlásenia po
-reštarte (profil), súbeh Zap rozšírenia s automatom `main.mjs` na skutočnej stránke `www.bet365.com`,
-skutočná spotreba prehliadačov pri zbere, rýchlosť zberu a pokrytie pri 1 req/s, Tipsport LIVE na Linuxe
-so skutočnou stránkou, reálny formát odpovedí stávkoviek voči nahratým fixtures.
+### Živý test 25. 11. 2026 (staging, ~60 min, všetkých 8 stávkoviek)
+
+Namerané (Chromium 156 z balíka, revízie 63698c7 → 1f7643c počas testu):
+
+- **Fungovalo naživo** (cesta stávkovka → zberač → surebet-odds/1 → Inspector → scanner): Fortuna,
+  Tipos, Niké, DOXXbet, Synottip, Stake, Tipsport PREMATCH (`prematch-cdp`, do 429) a Tipsport LIVE
+  (receiver `CONNECTED` po obnove karty). Scanner spájal udalosti medzi stávkovkami, 0 surebetov.
+- **Odmietnutia, zastavené automaticky a neobnovené**: Chance 403 (po 15 s), Tipsport PREMATCH 429
+  (po ~15 min pri 1 req/s; predtým ~340 ne-200 odpovedí bez známeho kódu – kód sa už zapisuje do `err`),
+  Synottip 401 (po ~38 min).
+- **Bet365 bez dát**: stránka sa načíta (menu), obsah ostane v načítavaní, Zap socket `socket_closed`,
+  0 PREMATCH zápasov. Treba ručnú kontrolu cez VNC (prihlásenie / obmedzený obsah); nič sa neobchádza.
+- **Zdroje servera nestačia na všetko naraz popri cudzích záťažiach**: CPU hostiteľa 93 % priemer,
+  surebet ~1,65 jadra priemer (2,4 max), RAM surebet 9,1 GB priemer / 14,6 GB max. Swap búrky
+  (Tipos na `MemoryHigh`) dvakrát spustili ochranu testu; preto `MemorySwapMax=0`, `CPUWeight=20` a vyššie
+  limity Tipos/Fortuna/brány. Pri obmedzení CPU sa veľké snímky Fortuny/Tiposu serializujú desiatky
+  sekúnd – scanner preto číta s 60 s timeoutom, Inspector so 120 s, `clock_skew` sa meria voči oknu
+  požiadavky a rozbehnuté odpovede nedržia proces pri zastavení.
+- **Niké**: plný katalóg (31 menu, 15 reťazcov) = 1018 zápasov / 58 tis. trhov, ale ~60 % trhov je po
+  `max_age` (prechod je dlhší než platnosť), do arbitráže len ~40–80 zápasov.
+- **Stake**: autonómna rotácia 169 turnajov; po oprave nečíselných `extId` 467 zápasov / 10 tis. trhov,
+  197 zápasov pre arbitráž, 0 neúplných prechodov. Či prišla druhá strana (`offset`), stav nevykazuje – neoverené.
+- **Synottip**: 4 športy, každý jedna úplná strana (< 500) – stránkovanie `Skip` sa nevyskúšalo.
+
+Ostáva naživo: Bet365 (prihlásenie, obmedzený obsah, Zap ceny), dlhodobé správanie Tipsportu a
+Synottipu pri nižšom tempe, stránkovanie Stake/Synottip nad jednu stranu, beh na serveri s vyhradeným CPU.
 
 ## Riešenie problémov
 

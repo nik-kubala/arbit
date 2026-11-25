@@ -86,6 +86,9 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
     if host not in ("127.0.0.1", "localhost", "::1") and not token:
         raise SystemExit("Export kurzov mimo localhost vyžaduje token.")
     server = ThreadingHTTPServer((host, port), Handler)
+    # rozbehnutá serializácia veľkej snímky pre čitateľa nesmie držať proces pri SIGINT (živý test 25. 11.:
+    # Fortuna nedobehla do TimeoutStopSec a systemd ju zabil SIGKILL)
+    server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True, name="ingest-wire").start()
     return server
 

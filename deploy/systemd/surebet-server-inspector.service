@@ -17,7 +17,7 @@ WorkingDirectory=/var/lib/surebet-server/inspector
 # Nedostupný export (vypnutý zdroj) Inspector ukáže ako offline; nič neskrýva.
 ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.inspector --host 127.0.0.1 --port ${INSPECTOR_PORT} --only-export --no-ingest \
   --export http://127.0.0.1:8770 --export http://127.0.0.1:8772 --export http://127.0.0.1:8771 \
-  --export http://127.0.0.1:8765 --export http://127.0.0.1:8780 --export-timeout 30 \
+  --export http://127.0.0.1:8765 --export http://127.0.0.1:8780 --export-timeout 120 \
   --ops gateway=http://127.0.0.1:8780/api/status --host-status /var/lib/surebet-server/monitor/status.json \
   --history-dir /var/lib/surebet-server/inspector/history --retain-days 7 --retain-mb 256 --min-free-mb 1024
 ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait http http://127.0.0.1:${INSPECTOR_PORT}/api/books 60
