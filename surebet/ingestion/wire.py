@@ -52,7 +52,11 @@ PREFIX = "/odds/v1/"
 
 def _response(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, object]:
     if path == PREFIX + "sources":
-        return 200, [{"bookmaker": b, "source": s} for b, s in store.catalogue()]
+        # Export číta aj objekt, ktorý má len `sources()`/`changes()` (napr. brána skillu bookmaker-integration);
+        # `catalogue()` je rýchla cesta OddsStore bez tuplovania zápasov.
+        catalogue = getattr(store, "catalogue", None)
+        pairs = catalogue() if catalogue else [(v.bookmaker, v.source) for v in store.sources()]
+        return 200, [{"bookmaker": b, "source": s} for b, s in pairs]
     if path != PREFIX + "changes":
         return 404, {"error": "not_found"}
     try:

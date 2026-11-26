@@ -243,7 +243,7 @@ class Gateway:
         self.store = OddsStore(clock)
         self.states = SiteStates(Path(state_dir) / "sites.json", clock)
         self._lock = threading.RLock()
-        self._plan_lock = threading.Lock()        # skladanie plánu: mimo zámku brány
+        self._plan_lock = threading.Lock()        # skladanie plánu: peers mimo zámku brány
         self.sites: dict[str, _Site] = {}
         self.aux: dict[str, _Aux] = {}              # chance: kontakt a stav pomocného kanála
         self.automats: dict[str, _Automat] = {}
@@ -252,6 +252,7 @@ class Gateway:
         self._plan: dict | None = None
         self._plan_disabled: list[str] = []
         self._plan_at = -math.inf
+        self._plan_gen = 0                          # zvýši ho ingest/odmietnutie: plán zložený popri ňom nie je aktuálny
         for name in sites:
             mod = (modules or {}).get(name) or importlib.import_module(f"surebet.bookmakers.{name}.cdp_source")
             if getattr(mod, "SITE", None) != name:
@@ -305,11 +306,11 @@ class Gateway:
             log.error("%s: odmietnutie %s sa nedá uložiť (%s) – drží sa len v pamäti; oprav sites.json "
                       "(automat hlásenie zopakuje)", site, state, e)
             self.states.hold(site, state, reason, by)
-            self._plan_at = -math.inf
+            self._plan_at, self._plan_gen = -math.inf, self._plan_gen + 1
             return False
         if changed:
             log.warning("%s: %s (HTTP/stav %s) – stránka zastavená do obnovenia operátorom", site, state, status)
-            self._plan_at = -math.inf
+            self._plan_at, self._plan_gen = -math.inf, self._plan_gen + 1
         return self.states.persisted_block(site)
 
     # ------------------------------------------------------------------ príjem
@@ -382,6 +383,7 @@ class Gateway:
             site.accepted += 1
             site.last_accept_at = now
             self._plan_at = min(self._plan_at, now - PLAN_CACHE_SEC + 1)    # nové dáta -> plán čoskoro znova
+            self._plan_gen += 1
             return None
         if aux := next((a for h, (a, _) in AUX.items() if _host_in(host, (h,))), None):
             if aux not in self.aux:
@@ -453,26 +455,27 @@ class Gateway:
 
     def plan(self) -> dict:
         """Plán automatu. `disabled` sa skladá pri každej požiadavke (zákaz platí hneď), kešujú sa iba
-        drahé časti (`wanted`, `hot`, …) a aj tie len pre stránky, ktoré sú práve povolené. Drahá časť
-        sa počíta **mimo zámku brány** (`_plan_lock`): pomalý plán nesmie zdržať ingest, pump ani status."""
+        drahé časti (`wanted`, `hot`, …) a aj tie len pre stránky, ktoré sú práve povolené. Cudzie zápasy
+        (peers) sa skladajú **mimo zámku brány** (`_plan_lock`); `source.plan` beží pod ním ako accept/collect."""
         now = self._clock()
         with self._lock:
             self.states.reload()
             disabled = self.disabled()
             stale = self._plan is None or now - self._plan_at >= PLAN_CACHE_SEC or disabled != self._plan_disabled
             frags = None if stale else self._plan
-            sites, mark = tuple(self.sites.items()), self._plan_at
+            sites = tuple(self.sites.items())
         if frags is None:
             with self._plan_lock:               # dve požiadavky nesmú skladať ten istý plán dvakrát
                 with self._lock:
                     fresh = (self._plan is not None and now - self._plan_at < PLAN_CACHE_SEC
                              and disabled == self._plan_disabled)
                     frags = self._plan if fresh else None
+                    gen = self._plan_gen
                 if frags is None:
                     frags = self._build_plan(now, sites, disabled)
-                    with self._lock:
-                        if self._plan_at == mark:   # ingest medzitým plán neinvalidoval
-                            self._plan, self._plan_at, self._plan_disabled = frags, now, disabled
+                    with self._lock:    # ingest počas skladania: plán sa obnoví o 1 s ako po ingeste, nie o 5 s
+                        at = now if self._plan_gen == gen else now - PLAN_CACHE_SEC + 1
+                        self._plan, self._plan_at, self._plan_disabled = frags, at, disabled
         plan: dict[str, Any] = {"at": now, "disabled": disabled}
         for kind, per_site in frags.items():
             plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}
@@ -480,7 +483,9 @@ class Gateway:
 
     def _build_plan(self, now: float, sites: tuple[tuple[str, _Site], ...],
                     disabled: list[str]) -> dict[str, Any]:
-        """Cudzie zápasy sa skladajú raz za plán (nie pre každú stránku znovu) a mimo zámku brány."""
+        """Cudzie zápasy sa skladajú raz za plán (nie pre každú stránku znovu) a mimo zámku brány.
+        `source.plan` beží pod zámkom brány: kontrakt cdp_source serializuje accept/collect/plan/status
+        cez bránu a balíky bez vlastného zámku (doxxbet, synottip) iterujú stav, ktorý accept mení."""
         by_book: dict[str, list[Any]] = {}
         for v in self.store.sources():          # store má vlastný zámok, bránový sa tu nedrží
             by_book.setdefault(v.bookmaker, []).extend(v.fixtures)
@@ -490,11 +495,12 @@ class Gateway:
                 continue
             own = site.source.info.bookmaker
             peers = [f for bm, fl in by_book.items() if bm != own for f in fl]
-            try:
-                frag = site.source.plan(now, peers) or {}
-            except Exception as e:
-                log.exception("%s: plan zlyhal", name)
-                site.error, frag = f"{type(e).__name__}: {e}", {}
+            with self._lock:
+                try:
+                    frag = site.source.plan(now, peers) or {}
+                except Exception as e:
+                    log.exception("%s: plan zlyhal", name)
+                    site.error, frag = f"{type(e).__name__}: {e}", {}
             for kind, value in frag.items():
                 if kind not in ("at", "disabled"):
                     frags.setdefault(kind, {})[name] = value

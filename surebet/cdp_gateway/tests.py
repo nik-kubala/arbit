@@ -364,8 +364,9 @@ def test_plan_peers_are_foreign_fixtures_only() -> None:
         assert {k: v for k, v in gw.plan().items() if k != "at"} == {k: v for k, v in plan.items() if k != "at"}
 
 
-def test_plan_does_not_hold_gateway_lock() -> None:
-    """Pomalý plán nesmie držať zámok brány: status (a tým ingest aj pump) musí odpovedať súbežne."""
+def test_source_plan_is_serialized_with_ingest() -> None:
+    """`source.plan` beží pod zámkom brány ako accept: balíky bez vlastného zámku (doxxbet, synottip)
+    iterujú svoj stav v pláne a súbežný accept by ho menil („dictionary changed size during iteration“)."""
     clock = _Clock()
     entered, release = threading.Event(), threading.Event()
     fake = _fake_module()
@@ -383,19 +384,39 @@ def test_plan_does_not_hold_gateway_lock() -> None:
         gw.pump()
         planned = threading.Thread(target=gw.plan, daemon=True)
         planned.start()
+        done = threading.Event()
         try:
             assert entered.wait(5), "plán sa nespustil"
-            done = threading.Event()
-
-            def status_while_planning() -> None:
-                gw.status()
-                done.set()
-
-            threading.Thread(target=status_while_planning, daemon=True).start()
-            assert done.wait(2), "status čaká na pomalý plán – plán sa skladá pod zámkom brány"
+            threading.Thread(target=lambda: (gw.ingest([_item("e2", at=clock.t)]), done.set()), daemon=True).start()
+            assert not done.wait(0.3), "accept bežal súbežne s plánom zdroja"
         finally:
             release.set()
             planned.join(10)
+        assert done.wait(5) and sorted(gw.sites["fakebook"].source.fx) == ["e1", "e2"]
+
+
+def test_ingest_during_plan_build_refreshes_plan() -> None:
+    """Upload prijatý počas skladania plánu (po pláne svojej stránky) sa v pláne objaví o ~1 s ako
+    pri ingeste po skladaní, nie až po vypršaní celej cache plánu."""
+    clock = _Clock()
+    a = BookmakerInfo("book_a", "A", "A", "https://a.example/", True, False)
+    b = BookmakerInfo("book_b", "B", "B", "https://b.example/", True, False)
+    mods = {"sitea": _fake_module("sitea", hosts=("a.example",), info=a),
+            "siteb": _fake_module("siteb", hosts=("b.example",), info=b)}
+    real = mods["siteb"].CaptureSource.plan
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["sitea", "siteb"], tmp, clock=clock, lock_dir="", modules=mods)
+
+        def plan_b(self, now, peers):          # stránka A je už naplánovaná; jej nový upload príde teraz
+            if "a2" not in gw.sites["sitea"].source.fx:
+                gw.ingest([_item("a2", at=clock.t, host="a.example")])
+            return real(self, now, peers)
+
+        mods["siteb"].CaptureSource.plan = plan_b
+        gw.ingest([_item("a1", at=clock.t, host="a.example"), _item("b1", at=clock.t, host="b.example")])
+        assert gw.plan()["wanted"]["sitea"] == ["a1"]
+        clock.t += 1.5
+        assert gw.plan()["wanted"]["sitea"] == ["a1", "a2"]
 
 
 def test_bad_urls_do_not_break_upload() -> None:
@@ -520,7 +541,8 @@ def run() -> None:
     test_unsaved_denial_survives_file_restore()
     test_plan_disabled_is_fresh_and_complete()
     test_plan_peers_are_foreign_fixtures_only()
-    test_plan_does_not_hold_gateway_lock()
+    test_source_plan_is_serialized_with_ingest()
+    test_ingest_during_plan_build_refreshes_plan()
     test_bad_urls_do_not_break_upload()
     test_http()
     test_http_limits_and_denial_persistence()

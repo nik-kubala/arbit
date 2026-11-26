@@ -10,6 +10,7 @@ import os
 import tempfile
 import threading
 import time
+import types
 from dataclasses import replace
 from pathlib import Path
 
@@ -1356,6 +1357,11 @@ def test_wire_catalogue_without_fixtures() -> None:
     assert wire.respond(store, "/odds/v1/sources", {}) == expected
     store.sources = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("katalóg nesmie skladať zápasy"))
     assert wire.respond(store, "/odds/v1/sources", {}) == expected
+
+    other = OddsStore(lambda: now)       # export s rozhraním len sources()/changes() (brána skillu bookmaker-integration)
+    assert other.apply(snap([fix("g", [winner3("w", 2.0, 3.0, 4.0)], now)], now, book="B9")).status == APPLIED
+    exported = types.SimpleNamespace(sources=other.sources, changes=other.changes)
+    assert wire.respond(exported, "/odds/v1/sources", {}) == (200, [{"bookmaker": "B9", "source": "prematch"}])
 
 
 def test_store_recreated_source_rejects_old_cursor() -> None:
