@@ -90,23 +90,13 @@ class _Listing:
 @dataclass(slots=True)
 class _Detail:
     fixture: Fixture
-    # Iba odvodené trhy potrebujú pri neskorom promo príznaku obnoviť pôvodný výber a poradie.
-    classified_bets: dict[str, dict]
 
-    def mark_special(self, event: dict, slug: str, specials: frozenset[str]) -> None:
-        raw = [self.classified_bets.pop(bid) for bid in specials if bid in self.classified_bets]
-        fx = self.fixture
-        restored = {m.id: m for m in prematch_fixture(event, raw, fx.confirmed_at, slug, complete=False,
-                                                      special_bets=specials, transport="CDP:detail").markets} if raw else {}
-        markets = []
-        for m in fx.markets:
-            bid = m.extra["bet_id"]
-            if bid not in specials or m.extra["special"]:
-                markets.append(m)
-            elif m.id == bid:
-                markets.append(restored.get(bid) or replace(
-                    m, note="špeciál/variant nemá overené pravidlá", extra={**m.extra, "special": True}))
-        self.fixture = replace(fx, markets=tuple(markets))
+    def mark_special(self, specials: frozenset[str]) -> None:
+        """Promo box (`boxes[].special`) je prezentácia, nie variant trhu: `mapping` ho nezapisuje do
+        `extra["special"]`, takže sémantika ani ceny sa nemenia – zapíše sa len pôvod trhu."""
+        self.fixture = replace(self.fixture, markets=tuple(
+            replace(m, extra={**m.extra, "promo_box": True}) if m.extra["bet_id"] in specials else m
+            for m in self.fixture.markets))
 
 
 class CaptureSource:
@@ -231,7 +221,7 @@ class CaptureSource:
                 special_bets = frozenset(b["betId"] for b in page_bets if b["betId"] in specials)
                 detail = self._details.get(eid)
                 if detail is not None and special_bets and (old is None or special_bets - old.special_bets):
-                    detail.mark_special(e, slug, special_bets)
+                    detail.mark_special(special_bets)
                 fx = prematch_fixture(e, () if detail is not None else page_bets, at, slug, complete=False,
                                       special_bets=special_bets, transport="CDP:list")
                 updates[eid] = _Listing(fx, slug, special_bets)
@@ -308,8 +298,7 @@ class CaptureSource:
                 fixture = prematch_fixture(
                     event, bets, at, listed.slug if listed is not None else "", complete=bool(complete),
                     special_bets=listed.special_bets if listed is not None else frozenset(), transport="CDP:detail")
-                classified = {m.extra["bet_id"] for m in fixture.markets if m.semantics is not None}
-                self._details[eid] = _Detail(fixture, {b["betId"]: b for b in bets if b["betId"] in classified})
+                self._details[eid] = _Detail(fixture)
                 if listed is not None and listed.fixture.markets:
                     listed.fixture = replace(listed.fixture, markets=())
         return self._ok(at)
