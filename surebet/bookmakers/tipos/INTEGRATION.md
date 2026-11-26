@@ -182,6 +182,13 @@ kde `ReturnValue` je base64 protobuf (PRE-MATCH) alebo JSON (LIVE). Schéma prot
 | futbal | 42 / 77 / 247 | (1./2. polčas -) výsledok a obaja dajú gól | combo (winner 3 × btts) | ako 44 + čl. 11 písm. h |
 | futbal | 43 | Počet gólov v zápase a obaja dajú gól | combo (totals × btts) | ako 42 |
 | futbal | 484 / 485 | 1. polčas / zápas a počet gólov (v zápase / v 1. polčase) | combo (winner half1 × winner × totals match/half1); 12–18 výsledkov | ako 78; Tipos vynecháva presne logicky nemožné kombinácie (overené v 133/133 trhoch) |
+| hokej | 430 / 431 / 438 / 439 / 441 / 442 | 1.–3. tretina - „<domáci/hostia> počet gólov“ | totals 2, period{p}, regulation, goals, side home/away | čl. 11 písm. e + čl. 14; názov typu = presné meno tímu, prvý uvedený tím domáci v 11/11 trhov na typ (`mapping.E_PERIOD_TEAM`) |
+| basketbal | 194 / 195 | 1. štvrtina - „<domáci/hostia> počet bodov“ | totals 2, quarter{p}, regulation, points, side home/away | ako 184/185 + čl. 11 písm. e; prvý uvedený tím domáci v 33/33 trhoch |
+| basketbal | 497 | 1. štvrtina - Víťazný rozdiel | margin 1, quarter1, regulation, points; roly „Tím X o N+“, reziduálne „Iný“ bez roly | čl. 11/8/a + čl. 14/7; štvrtina bez predĺženia, cena „Tím 1 o 3+“ sedí s favoritom typu 19 (11/11) |
+| tenis | 170 / 171 | „<prvý/druhý hráč> počet gemov“ | totals 2, match, na, games, side home/away | čl. 14; názov typu = presné meno hráča, čiara hráča A + B v rozsahu čiar typu 4 (11/11 zápasov, `mapping.E_PLAYER_GAMES`) |
+| tenis | 350 | Počet setov | totals 2, match, na, sets | čl. 14 písm. b; rovnaký natívny typ ako volejbal 350, výsledky „Pod/Nad (2.5)“ |
+| basketbal | 2370 / 2372 | 1. štvrtina / 1. polčas - Výsledok a počet bodov | combo (winner 3 × totals), quarter1 / half1, regulation | ako 78 + čl. 11 písm. e; marginály = samostatný typ 187 / 64 do 1,9 p. b. a počet bodov úseku pri tej istej čiare do 0,2 p. b. (20/20); handicap × počet (2371/2373) bez významu |
+| futbal, hádzaná | 46 | 1. polčas / zápas | combo (winner half1 × winner); 9 výsledkov „Tím 1 / Tím 1“ … „Tím 2 / Tím 2“ | čl. 11 písm. e; marginály kombinácií = samostatný 1. polčas (64) a zápas (19) do 3,0 p. b. v 34/34 trhoch (`mapping.E_HTFT`); basketbal 46 bez významu (zástupné ceny remíz, predĺženie) |
 
 Herný plán: https://hp.etipos.sk/kurzove-stavky (Herný plán kurzových stávok, rovnaký text na tipos.sk).
 Každý typ mimo tabuľky sa zbiera s `note` („typ trhu nie je overený“, prípadne dôvod z `KNOWN_UNMAPPED`).
@@ -192,7 +199,7 @@ Intervalové trhy (víťazný rozdiel, presný počet/rozpätie gólov) nesú v�
 Most reziduál spočíta ako `role_less` a do arbitráže neposiela; trh bez jediného intervalu = bez významu. Viac variantov jedného typu (hrubá/jemná granularita, napr. tri „Presný počet gólov“) zlučuje
 most: spoločný interval dvoch trhov = ten istý trh, kurzy sa zrazia na vyšší (`bridge._rows`).
 
-Kombinované trhy (44, 78, 248, 42, 77, 247, 43, 484, 485) sú jeden trh ponuky, nie BetBuilder (čl. 14/16/q
+Kombinované trhy (44, 78, 248, 42, 77, 247, 43, 484, 485, 46, 2370, 2372) sú jeden trh ponuky, nie BetBuilder (čl. 14/16/q
 sa na ne nevzťahuje). Názov výsledku = tokeny častí v poradí častí oddelené „/“ alebo „ a “ („X / Tím 1 a pod
 (1.5)“); neznámy token, iný počet tokenov, dve rôzne čiary alebo celá čiara odmietnu celý trh. Rola = tokeny
 spojené „+“ (`draw+home+under`), kľúč `x:<časť>&<časť>`. Engine žiada presne logicky možné výsledky
@@ -201,8 +208,8 @@ spojené „+“ (`draw+home+under`), kľúč `x:<časť>&<časť>`. Engine žia
 samostatným trhom toho istého zápasu (1/X/2, počet gólov pri rovnakej čiare, BTTS, polčasy) do 3,1 p. b.;
 prehodené strany alebo nad/pod by dali 87–89 p. b. Dvojtip × góly/BTTS (53, 54, 246, 249, 482, 483) sú
 prekrývajúce sa výsledky, nie rozklad – `KNOWN_UNMAPPED`; rovnako 486 (polčas/zápas × presný počet), 481
-(polčas/zápas presné skóre), 26 (1. gól a výsledok), 45 (presné skóre bez reziduálu) a 55 (Multigóly: kurzy
-nesedia s typom 29).
+(polčas/zápas presné skóre), 26 (1. gól a výsledok), 45 (presné skóre bez reziduálu), 55 (Multigóly: kurzy
+nesedia s typom 29), 33 (odd/even), 173 (presný počet setov – interval v setoch) a 496 (bodový medzník).
 
 ## Konfigurácia, spustenie, testy
 

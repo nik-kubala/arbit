@@ -133,3 +133,23 @@ Integrácia je pripravená na skúšobnú prevádzku na serveri (`BOOKMAKERS=tip
   že `ext:tipos` (TIPOS_FEED) sa vypol a Tipos kurzy idú do upozornení.
 - Všeobecná zmena mimo balíka: `surebet/ingestion/transport/http.py` dostal `PoliteHTTP.post()` (rovnaké
   správanie ako `get()`); pokrýva ju `test_client_protocol_and_http_post`.
+
+## Doplnenie 26. 11. 2026 – ďalšie klasifikované trhy (offline, bez siete)
+
+Overené iba na zaznamenaných odpovediach z 17. 11. 2026 (`fixtures/`), žiadna požiadavka na Tipos,
+žiadny živý beh. Nové pravidlá: hokej 430/431/438/439/441/442 (tímové góly v tretine), basketbal 194/195
+(body tímu v 1. štvrtine) a 497 (rozdiel 1. štvrtiny), tenis 170/171 (gemy hráča) a 350 (počet setov),
+futbal a hádzaná 46 („1. polčas / zápas“). Dôkazy a čísla v `COVERAGE.md` „Sémantika trhov“.
+
+| Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
+|---|---|---|
+| `python -m surebet.bookmakers.tipos.tests` | 3.11 | `Tipos adaptér: OK – 24 testov`, 0 |
+| `python -m surebet.bookmakers.tipos.tests` | 3.14 | `Tipos adaptér: OK – 24 testov`, 0 |
+| `python -m surebet.ingestion evidence tipos` | 3.11 | tabuľka 13 záznamov, 0; 6 615 trhov so sémantikou (+231) a 17 764 kurzov do arbitráže (+700) oproti 17. 11. 2026 |
+| `python .omp/skills/bookmaker-integration/scripts/check_integration.py tipos` | 3.11 | `OK: surebet/bookmakers/tipos passes the integration gate`, 0 (`evidence rows: 13, stale: 0`) |
+
+Nové testy: `test_period_team_totals_and_htft` (pozitívne kľúče všetkých nových pravidiel a negatívne
+prípady: meno druhého tímu pri type domácich, jednosmerný počet, polčasový vs. štvrtinový názov, presný
+počet setov, neznámy token kombinácie, basketbalové „1. polčas / zápas“) a rozšírenie
+`test_valid_arbitrage_and_false_positives` (tímové góly v tretine sa spárujú len s tou istou tretinou
+a stranou). `test_semantics_rules` naďalej vyžaduje reálny trh pre každé pravidlo v `mapping.RULES`.
