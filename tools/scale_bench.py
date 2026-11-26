@@ -149,7 +149,9 @@ def _truth(rng, sport: str, cat) -> dict[str, list[float]]:
     return out
 
 
-def gen(books: int, seed: int, scale: float, live: bool) -> list[list[Event]]:
+def gen(books: int, seed: int, scale: float, live: bool, legacy: bool = False) -> list[list[Event]]:
+    """LIVE zápasy majú `start_real` ako z bridge (adaptér pozná skutočný začiatok); `legacy=True` = zdroj bez
+    neho (PulseScore) -> matcher hľadá kandidátov podľa predpôn v celom športe, nie v 15-min blokoch."""
     rng = random.Random(seed * 1000 + books + (7 if live else 0))
     n_unique = int((3000 + 170 * books) * scale * (.15 if live else 1))
     program = []
@@ -178,19 +180,19 @@ def gen(books: int, seed: int, scale: float, live: bool) -> list[list[Event]]:
             key = tier if tier != "C" else ("Ch" if m["region"] == p["region"] else "Co")
             if brng.random() >= COVER[p["size"]][key]:
                 continue
-            evs.append(_rep(brng, p, m, live))
+            evs.append(_rep(brng, p, m, live, legacy))
         for j in range(int(len(evs) * .04)):          # exkluzívne zápasy (špeciály, nižšie ligy)
             m = {"i": f"x{p['name']}{j}", "sport": _pick(brng, SPORTS), "tier": "C", "region": p["region"],
                  "home": _team(brng), "away": _team(brng), "score": "0-0",
                  "start": T0 + timedelta(minutes=15 * brng.randrange(4, 7 * 24 * 4)) if not live else T0}
             m["cat"] = _catalog(m["sport"])
             m["truth"] = _truth(brng, m["sport"], m["cat"])
-            evs.append(_rep(brng, p, m, live))
+            evs.append(_rep(brng, p, m, live, legacy))
         sources.append(evs)
     return sources
 
 
-def _rep(rng, p, m, live: bool) -> Event:
+def _rep(rng, p, m, live: bool, legacy: bool = False) -> Event:
     book = p["name"]
     fid = str(rng.randrange(10**8))
     home, away = _render(rng, m["home"], p["style"]), _render(rng, m["away"], p["style"])
@@ -199,7 +201,7 @@ def _rep(rng, p, m, live: bool) -> Event:
         home, away = away, home
     jitter = 0 if live else rng.choices((0, 5, -5, 60, -60), weights=(85, 5, 5, 3, 2))[0]
     ev = Event(id=f"{book}:{fid}", sport=m["sport"], league=f"L{m['region']}-{m['tier']}", home=home,
-               away=away, start=m["start"] + timedelta(minutes=jitter), live=live,
+               away=away, start=m["start"] + timedelta(minutes=jitter), live=live, start_real=live and not legacy,
                score=m["score"] if live and rng.random() > .02 else ("9-9" if live else None))
     if p["refs"] and not str(m["i"]).startswith("x"):
         ev.refs = {"sportradar": str(m["i"])}
@@ -239,7 +241,7 @@ def mutate(sources: list[list[Event]], rng: random.Random, live: bool) -> list[l
                 nxt.append(ev)
                 continue
             ne = Event(ev.id, ev.sport, ev.league, ev.home, ev.away, ev.start, live=ev.live,
-                       score=ev.score, refs=dict(ev.refs))
+                       start_real=ev.start_real, score=ev.score, refs=dict(ev.refs))
             for mk, outs in ev.markets.items():
                 if mk != "h2h" and rng.random() < .01:
                     continue                           # trh zmizol
@@ -310,9 +312,10 @@ def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes:
     return {k: round(v * 1000, 1) for k, v in t.items()}, _digest(res, [ops, quiet])
 
 
-def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomputes: int) -> dict:
+def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomputes: int,
+            legacy: bool = False) -> dict:
     t0 = time.perf_counter()
-    sources = gen(books, seed, scale, live)
+    sources = gen(books, seed, scale, live, legacy)
     gen_s = time.perf_counter() - t0
     reps = sum(len(s) for s in sources)
     quotes = sum(len(qs) for s in sources for e in s for o in e.markets.values() for qs in o.values())
@@ -326,7 +329,7 @@ def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomp
             sources = mutate(sources, rng, live)
         times, dig = cycle(sources, live, silent, recomputes)
         cyc.append({"times_ms": times, "digest": dig, "rss_mib": _rss_mib()})
-    return {"books": books, "seed": seed, "scale": scale, "live": live, "recomputes": recomputes,
+    return {"books": books, "seed": seed, "scale": scale, "live": live, "legacy_live": legacy, "recomputes": recomputes,
             "representations": reps, "markets": markets, "quotes": quotes, "gen_s": round(gen_s, 1),
             "rss_after_gen_mib": rss0, "peak_rss_mib": _rss_mib(), "cycles": cyc}
 
@@ -361,6 +364,7 @@ def main(argv=None) -> int:
     ap.add_argument("--cycles", type=int, default=3)
     ap.add_argument("--recomputes", type=int, default=2, help="prepočty compute() pri overovaní")
     ap.add_argument("--live", action="store_true")
+    ap.add_argument("--legacy-live", action="store_true", help="LIVE bez skutočného začiatku (start_real=False)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--json")
     ap.add_argument("--out")
@@ -376,11 +380,14 @@ def main(argv=None) -> int:
                    str(a.cycles), "--recomputes", str(a.recomputes), "--seed", str(a.seed), "--json", tmp]
             if a.live:
                 cmd.append("--live")
-            subprocess.run(cmd, check=True, env=os.environ)
+            if a.legacy_live:
+                cmd.append("--legacy-live")
+            # pevný hash seed: pôvodný matcher (18f69f0) mal v LIVE legacy poradie kandidátov z množiny reťazcov
+            subprocess.run(cmd, check=True, env={"PYTHONHASHSEED": "0", **os.environ})
             runs.extend(json.load(open(tmp))["runs"])
         json.dump({"runs": runs}, open(a.out or "/tmp/scale.json", "w"), indent=1)
         return 0
-    r = run_one(a.books, a.seed, a.scale, a.cycles, a.live, a.recomputes)
+    r = run_one(a.books, a.seed, a.scale, a.cycles, a.live or a.legacy_live, a.recomputes, a.legacy_live)
     c = r["cycles"]
     print(f"books={r['books']} live={r['live']} reps={r['representations']} markets={r['markets']} "
           f"quotes={r['quotes']} gen={r['gen_s']}s peakRSS={r['peak_rss_mib']}MiB")
