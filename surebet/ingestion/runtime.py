@@ -21,6 +21,12 @@ from .store import OddsStore
 log = logging.getLogger("surebet.ingestion")
 STATUS_FILE = Path("ingest_status.json")    # stav zberu, pokrytie a dôvody vyradenia – číta panel a `status`
 STATUS_EVERY_SEC = 30.0
+# Koľko smie sken počkať na kolo zberu vzdialeného adaptéra, kým exportuje. Zdravé kolo (aj veľká snímka)
+# dobehne a sken má čerstvé dáta ako predtým; visiaci prúd zdrží LIVE sken najviac o LIVE_SETTLE_SEC.
+# PREMATCH čaká dlhšie: inak by exportoval dáta z kola pred INTERVAL_SEC, ktorých lehota (HEALTH_TTL 30 s)
+# už vypršala, a stávkovka by v skene chýbala celá.
+LIVE_SETTLE_SEC = 1.0
+PREMATCH_SETTLE_SEC = 20.0
 
 STORE = OddsStore()
 _RUNNERS: dict[str, "Runner"] = {}
@@ -34,6 +40,8 @@ class Runner:
         self.reports: dict[bool, bridge.Report] = {}
         self._lock = threading.Lock()
         self._started = False
+        self._worker: threading.Thread | None = None   # prebiehajúci zber na pozadí (vzdialený adaptér)
+        self._worker_lock = threading.Lock()
 
     def pump(self) -> None:
         """Prenesie pripravené dávky do store; pri strate kontinuity vyžiada od adaptéra snapshot
@@ -43,21 +51,55 @@ class Runner:
                 self.adapter.start()
                 self._started = True
             for _ in range(2):
+                again = False
                 try:
-                    batches = list(self.adapter.collect())
+                    stream = getattr(self.adapter, "stream", None)
+                    for b in (stream() if stream else self.adapter.collect()):
+                        res = self.store.apply(b)   # vzdialený adaptér dávky vydáva priebežne, ako prúdy dorazia
+                        if res.resync:
+                            log.warning("%s/%s: %s (%s) – žiadam snapshot", b.bookmaker, b.source, res.status,
+                                        res.detail)
+                            self.adapter.resync(b.source)
+                            again = True
                 except Exception:
                     self.errors += 1    # zdroj nedostane dávku a po health.ttl ho store sám označí za stale
                     log.exception("%s: collect() zlyhal", self.adapter.info.key)
                     return
-                again = False
-                for b in batches:
-                    res = self.store.apply(b)
-                    if res.resync:
-                        log.warning("%s/%s: %s (%s) – žiadam snapshot", b.bookmaker, b.source, res.status, res.detail)
-                        self.adapter.resync(b.source)
-                        again = True
                 if not again:
                     return
+
+    def pump_background(self) -> None:
+        """Zber, ktorý blokuje na sieti (vzdialený export má timeout až 60 s na prúd), nesmie zdržať
+        sken: spustí sa raz na pozadí a `fetch()` hneď exportuje, čo je v store. Zdravé prúdy sa
+        aplikujú priebežne, visiaci len zdrží svoje dáta (tie po `ttl` stárnu)."""
+        with self._worker_lock:
+            if self._worker is not None:
+                return                  # predošlý zber ešte beží – žiadna druhá požiadavka
+            self._worker = threading.Thread(target=self._pump_worker, daemon=True,
+                                            name=f"pump-{self.adapter.info.key}")
+            self._worker.start()
+
+    def _pump_worker(self) -> None:
+        try:
+            self.pump()
+        except Exception:               # sem sa pump() nedostane, ale vlákno nesmie umrieť ticho
+            self.errors += 1
+            log.exception("%s: zber na pozadí zlyhal", self.adapter.info.key)
+        finally:
+            with self._worker_lock:
+                self._worker = None
+
+    def kick(self, wait: float = LIVE_SETTLE_SEC) -> None:
+        """Zber pre `fetch()`: vzdialený adaptér (má `stream`) beží mimo vlákna skenu, aby visiaci
+        prúd nezdržal sken. Kolo, ktoré dobehne do `wait`, ešte stihne tento sken; pomalšie dobehne na
+        pozadí a sken exportuje, čo je v store (staré kurzy vypršia podľa `expires`)."""
+        if not getattr(self.adapter, "stream", None):
+            self.pump()
+            return
+        self.pump_background()
+        worker = self._worker
+        if worker is not None:
+            worker.join(wait)
 
     def stop(self) -> None:
         with self._lock:
@@ -91,11 +133,12 @@ class IngestProvider:
         self._wait = ready_timeout
 
     def fetch(self) -> list:
-        self.runner.pump()
+        wait = LIVE_SETTLE_SEC if self.live else PREMATCH_SETTLE_SEC
+        self.runner.kick(wait)
         deadline, self._wait = time.monotonic() + self._wait, 0.0
         while not self.runner.adapter.ready(self.live) and time.monotonic() < deadline:
             time.sleep(0.5)             # jednorazový sken: počkaj na prvý úplný prechod zberu
-            self.runner.pump()
+            self.runner.kick(wait)
         now = self._clock()
         events, report = bridge.export(self.runner.store, self.runner.adapter.info.bookmaker, self.live, now,
                                        self.sports)

@@ -19,6 +19,8 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -31,6 +33,7 @@ from .store import OddsStore
 
 log = logging.getLogger("surebet.ingestion")
 MAX_CLOCK_SKEW_SEC = 5.0
+MAX_PARALLEL = 8        # súbežne čítaných prúdov jedného adaptéra; zvyšok čaká, nie sčíta sa s timeoutom
 
 
 def clock_skew(at: float, sent: float, received: float) -> float:
@@ -49,7 +52,7 @@ PREFIX = "/odds/v1/"
 
 def _response(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, object]:
     if path == PREFIX + "sources":
-        return 200, [{"bookmaker": v.bookmaker, "source": v.source} for v in store.sources()]
+        return 200, [{"bookmaker": b, "source": s} for b, s in store.catalogue()]
     if path != PREFIX + "changes":
         return 404, {"error": "not_found"}
     try:
@@ -98,11 +101,26 @@ def respond_http(handler: BaseHTTPRequestHandler, store: OddsStore, path: str, q
     _write_response(handler, *_response(store, path, query))
 
 
+def _lines(chunks) -> Iterator[bytes]:
+    """Riadky po prúde bez opakovaného kopírovania: `requests.iter_lines` skladá `pending + chunk`,
+    takže jeden viac-MiB riadok (veľký zápas s `extra`) stojí kvadraticky (16 MiB ~1,2 s CPU).
+    Tu sa nedokončený riadok dopĺňa do `bytearray` a hotový sa odovzdá raz."""
+    pending = bytearray()
+    for chunk in chunks:
+        pos = 0
+        while (end := chunk.find(b"\n", pos)) >= 0:
+            line = bytes(pending) + chunk[pos:end] if pending else chunk[pos:end]
+            pending.clear()
+            yield line.removesuffix(b"\r")     # ako `iter_lines`: CRLF zvlášť neposielame
+            pos = end + 1
+        pending += chunk[pos:]
+
+
 def decode_changes(response: requests.Response) -> tuple[Batch, int]:
     if response.headers.get("Content-Type", "").split(";", 1)[0] != STREAM_MEDIA:
         body = response.content
         return from_json(json.loads(body)), len(body)
-    lines = response.iter_lines(chunk_size=64 * 1024)
+    lines = _lines(response.iter_content(chunk_size=64 * 1024))
     header = next(lines, b"")
     size = len(header) + 1
 
@@ -172,63 +190,110 @@ class RemoteAdapter(Adapter):
         self._cursor: dict[str, tuple[str, int] | None] = {}
         self._known: dict[str, list[str]] = {}      # posledná úspešná ponuka /sources na endpoint
         self._error: str | None = None
+        self._rounds = 0                            # dokončených prechodov prúdmi (pre `ready`)
 
     def _get(self, base: str, path: str, **params):
         r = self._http.get(base + path, params=params, headers=self._headers, timeout=self._timeout)
         r.raise_for_status()
         return r.json()
 
+    def _names(self, base: str) -> tuple[str, list[str] | None, str | None]:
+        """Ponuka jedného producenta; chyba sa vráti, nevyhadzuje – ostatní producenti idú ďalej."""
+        try:
+            return base, [s["source"] for s in self._get(base, "/odds/v1/sources")
+                          if s.get("bookmaker") == self.info.bookmaker], None
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            return base, None, f"{base}: {type(e).__name__}: {e}"
+
+    def _batch(self, base: str, name: str, params: dict) -> Batch:
+        if self._http is requests or isinstance(self._http, requests.Session):
+            b, _ = read_changes(self._http, base + PREFIX + "changes", params, self._headers, self._timeout)
+            return b
+        return from_json(self._get(base, PREFIX + "changes", **params))
+
+    def _parallel(self, fn, items) -> list:
+        """Výsledky vo vlastných vláknach (spojenie je HTTP klient, nie zdieľaný stav)."""
+        if len(items) < 2:
+            return [fn(i) for i in items]
+        pool = ThreadPoolExecutor(max_workers=min(len(items), MAX_PARALLEL), thread_name_prefix="odds-read")
+        try:
+            return [f.result() for f in as_completed([pool.submit(fn, i) for i in items])]
+        finally:
+            pool.shutdown(wait=False)      # visiaci prúd dobehne sám, nesmie zdržať ostatné
+
     def collect(self) -> list[Batch]:
-        out, errors, owner = [], [], {}
-        for base in self.urls:
-            try:
-                names = [s["source"] for s in self._get(base, "/odds/v1/sources")
-                         if s.get("bookmaker") == self.info.bookmaker]
-            except (requests.RequestException, ValueError, KeyError, TypeError) as e:
-                errors.append(f"{base}: {type(e).__name__}: {e}")   # bez dávky zdroj po ttl sám prejde do stale
+        return list(self.stream())
+
+    def ready(self, live: bool) -> bool:
+        """Prvý úplný prechod prúdmi (pri jednorazovom skene sa naň čaká)."""
+        return self._rounds > 0
+
+    def stream(self) -> Iterator[Batch]:
+        """Dávky postupne, ako jednotlivé prúdy (producent, zdroj) dorazia.
+
+        Každý prúd sa číta vlastným vláknom: visiaci producent zdrží len vlastné dáta (tie po `ttl`
+        stárnou a scanner ich prestane používať), nie aplikáciu zdravých prúdov ani LIVE sken.
+        Kurzor (`_cursor`) a vlastníctvo (`_known`) mení len toto vlákno, keď výsledok preberá."""
+        offers = {base: (names, error) for base, names, error in self._parallel(self._names, self.urls)}
+        errors, owner = [], {}
+        for base in self.urls:                  # poradie producentov drží `url`, nie poradie odpovedí
+            names, error = offers[base]
+            if error:
+                errors.append(error)            # bez dávky zdroj po ttl sám prejde do stale
                 names = self._known.get(base, [])   # nedostupný producent si drží posledné vlastníctvo (fail closed)
             else:
-                self._known[base] = names           # len úspešná odpoveď vie zdroj odobrať
+                self._known[base] = names       # len úspešná odpoveď vie zdroj odobrať
             for name in names:
                 owner.setdefault(name, []).append(base)
+        tasks = {}
         for name, bases in owner.items():
-            base = bases[0]
-            dup = (f"duplicate_producer: {name} ponúka {', '.join(bases)}",) if len(bases) > 1 else ()
             epoch, after = self._cursor.get(name) or (None, None)
-            sent = self._clock()
+            dup = (f"duplicate_producer: {name} ponúka {', '.join(bases)}",) if len(bases) > 1 else ()
             params = {"bookmaker": self.info.bookmaker, "source": name,
                       "epoch": epoch or "", "after": "" if after is None else after}
-            try:
-                if self._http is requests or isinstance(self._http, requests.Session):
-                    b, _ = read_changes(self._http, base + PREFIX + "changes", params, self._headers, self._timeout)
-                else:
-                    b = from_json(self._get(base, PREFIX + "changes", **params))
-            except (requests.RequestException, ContractError, ValueError, KeyError, TypeError) as e:
-                errors.append(f"{base}: {type(e).__name__}: {e}")
-                if dup:     # duplicita z /sources platí hneď, aj keď /changes neodpovedá: zdroj sa vyprázdni
-                    self._cursor[name] = None
-                    out.append(Batch(self.info.bookmaker, name, "duplicate_producer", 0, SNAPSHOT, self._clock(),
-                                     Health(False, "duplicate_producer", dup + (f"changes: {type(e).__name__}",))))
-                continue
-            if (b.bookmaker, b.source) != (self.info.bookmaker, name):
-                why = f"{base}: export pre {self.info.bookmaker}/{name} vrátil {b.bookmaker}/{b.source}"
-                errors.append(why)
-                self._cursor[name] = None
-                state = "duplicate_producer" if dup else "source_mismatch"
-                out.append(Batch(self.info.bookmaker, name, state, 0, SNAPSHOT, self._clock(),
-                                 Health(False, state, (*dup, why))))
-                continue
-            skew = clock_skew(b.at, sent, self._clock())
-            if dup:
-                b = replace(b, health=Health(False, "duplicate_producer", dup, b.health.ttl))
-            elif abs(skew) > MAX_CLOCK_SKEW_SEC:
-                b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
-            self._cursor[name] = (b.epoch, b.seq)
-            out.append(b)
+            tasks[name] = (bases[0], params, dup, self._clock())
+        pool = ThreadPoolExecutor(max_workers=min(len(tasks), MAX_PARALLEL) or 1, thread_name_prefix="odds-read")
+        try:
+            futures = {pool.submit(self._batch, base, name, params): (name, base, dup, sent)
+                       for name, (base, params, dup, sent) in tasks.items()}
+            for fut in as_completed(futures):
+                name, base, dup, sent = futures[fut]
+                batch = self._accept(fut, base, name, dup, sent, errors)
+                if batch is not None:
+                    yield batch
+        finally:
+            pool.shutdown(wait=False)
+        self._rounds += 1
         self._error = "; ".join(errors) or None
         if self._error:
             log.warning("%s: vzdialený zber nedostupný (%s)", self.info.key, self._error)
-        return out
+
+    def _accept(self, fut, base: str, name: str, dup: tuple, sent: float, errors: list) -> Batch | None:
+        """Výsledok prúdu -> dávka pre store (alebo None): duplicita, cudzia identita a hodiny sa
+        rozhodujú tu, aby čitateľ nikdy nedostal dávku, ktorej nemá veriť."""
+        try:
+            b = fut.result()
+        except (requests.RequestException, ContractError, ValueError, KeyError, TypeError) as e:
+            errors.append(f"{base}: {type(e).__name__}: {e}")
+            if dup:     # duplicita z /sources platí hneď, aj keď /changes neodpovedá: zdroj sa vyprázdni
+                self._cursor[name] = None
+                return Batch(self.info.bookmaker, name, "duplicate_producer", 0, SNAPSHOT, self._clock(),
+                             Health(False, "duplicate_producer", dup + (f"changes: {type(e).__name__}",)))
+            return None
+        if (b.bookmaker, b.source) != (self.info.bookmaker, name):
+            why = f"{base}: export pre {self.info.bookmaker}/{name} vrátil {b.bookmaker}/{b.source}"
+            errors.append(why)
+            self._cursor[name] = None
+            state = "duplicate_producer" if dup else "source_mismatch"
+            return Batch(self.info.bookmaker, name, state, 0, SNAPSHOT, self._clock(),
+                         Health(False, state, (*dup, why)))
+        skew = clock_skew(b.at, sent, self._clock())
+        if dup:
+            b = replace(b, health=Health(False, "duplicate_producer", dup, b.health.ttl))
+        elif abs(skew) > MAX_CLOCK_SKEW_SEC:
+            b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
+        self._cursor[name] = (b.epoch, b.seq)
+        return b
 
     def resync(self, source: str) -> None:
         self._cursor[source] = None

@@ -8,9 +8,12 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+
+import requests
 
 from ..arbitrage import find_surebets
 from ..matcher import merge_sources
@@ -20,7 +23,7 @@ from .contract import (BTTS, CLOSED, DELTA, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP
                        OVERTIME, RANGE,
                        REGULATION, SCHEMA, SNAPSHOT, SUSPENDED, TOTALS, WINNER, Batch, ContractError, Coverage,
                        Fixture, Health, Market, Selection, Semantics, bad_markets, batch_problems, compatible,
-                       fixture_problems, from_json, market_problems, to_json)
+                       fixture_problems, from_json, iter_json, market_problems, to_json)
 from ..identity import SquadClass
 from .semantics import engine_market
 from .store import APPLIED, DUPLICATE, GAP, REJECTED, OddsStore
@@ -1238,6 +1241,197 @@ def test_coverage_report() -> None:
                         del ctr[key]
                     else:
                         ctr[key] -= 1
+
+
+# ---------------------------------------------------------------------------------------------- škálovanie
+def _until(pred, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return pred()
+
+
+class StreamHttp(requests.Session):
+    """Čítačka exportu nad pamäťovým store (bez siete). `hook(prúd)` sa volá po zostavení dávky –
+    simuluje meškanie alebo visenie jedného prúdu, dávky ostatných tým netrpia."""
+
+    def __init__(self, store: OddsStore, hook=None):
+        super().__init__()
+        self.store, self._hook = store, hook
+
+    def get(self, url, params=None, headers=None, timeout=None, stream=False):
+        params = dict(params or {})
+        r = requests.Response()
+        if url.endswith("/odds/v1/sources"):
+            r.status_code, body = wire.respond(self.store, wire.PREFIX + "sources", {})
+            r._content = json.dumps(body).encode()
+            r.headers["Content-Type"] = "application/json"
+            return r
+        after = params.get("after")
+        b = self.store.changes(params["bookmaker"], params["source"], params.get("epoch") or None,
+                               None if after in (None, "") else int(after))
+        assert b is not None, params
+        r.status_code = 200
+        r.headers["Content-Type"] = wire.STREAM_MEDIA
+        r._content = b"".join(iter_json(b, framed=True))
+        r._content_consumed = True
+        if self._hook:
+            self._hook(params["source"])
+        return r
+
+
+def _two_streams(clock: Clock, hook):
+    """Producent s dvoma prúdmi (`prematch`, `later`) a čitateľ nad ním."""
+    far, near = OddsStore(clock), OddsStore(clock)
+    assert far.apply(snap([fix("pm", [winner3("w", 2.1, 3.4, 3.6)], clock.t)], clock.t)).status == APPLIED
+    assert far.apply(snap([fix("lv", [winner3("w", 2.0, 3.0, 4.0)], clock.t, live=True)], clock.t,
+                          source="later")).status == APPLIED
+    info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+    return near, runtime.Runner(wire.RemoteAdapter(info, "http://collector:8770", clock=clock,
+                                                    http=StreamHttp(far, hook)), near)
+
+
+def test_wire_delayed_stream_does_not_extend_lease() -> None:
+    """Prúd, ktorý sa aplikuje o 5 s neskôr, nesmie predĺžiť platnosť skôr prijatej dávky: čitateľ
+    dostane len zvyšok lehoty, ktorú udelil producent (predtým sa `received` bral z času aplikácie,
+    takže pomalý súrodenec pridal +5 s a stale kurz sa exportoval ako čerstvý)."""
+    clock = Clock(1000.0)
+    fast = threading.Event()
+
+    def hook(source: str) -> None:
+        if source == "prematch":
+            fast.set()              # zdravý prúd odpovedal
+        else:
+            assert fast.wait(10)
+            clock.t += 5            # druhý prúd dorazí o 5 s neskôr
+    near, runner = _two_streams(clock, hook)
+    runner.pump()
+    views = {v.source: v for v in near.sources("BookA")}
+    assert set(views) == {"prematch", "later"}
+    assert clock.t == 1005.0
+    for source, view in views.items():           # producent udelil ttl 30 od 1000
+        assert abs(view.deadline - 1030.0) < 1e-6, (source, view.deadline)
+        assert view.age == 5.0, (source, view.age)      # dávka má 5 s, aj keď sa aplikovala až teraz
+    quote = next(iter(bridge.export(near, "BookA", False, clock.t)[0][0].markets.values()))["home"][0]
+    assert quote.expires == 1030.0, quote.expires
+
+
+def test_wire_line_assembly_is_linear() -> None:
+    """Jeden viac-MiB riadok (zápas s veľkým `extra`) sa nesmie skladať kvadraticky: čas na 4× väčší
+    riadok smie rásť približne lineárne (predtým `pending + chunk` v `iter_lines`: 16×)."""
+    now = 1000.0
+    base = fix("big", [winner3("w", 2.1, 3.4, 3.6)], now)
+
+    def decode(mib: int):
+        b = snap([replace(base, extra={"text": "x" * (mib * 2 ** 20)})], now)
+        r = requests.Response()
+        r.status_code = 200
+        r.headers["Content-Type"] = wire.STREAM_MEDIA
+        r._content = b"".join(iter_json(b, framed=True))
+        r._content_consumed = True
+        started = time.process_time()
+        batch, size = wire.decode_changes(r)
+        return batch, size, time.process_time() - started
+
+    small, big = decode(4), decode(16)
+    assert small[0].fixtures[0].extra["text"] == "x" * (4 * 2 ** 20)
+    assert big[0].fixtures[0].extra["text"] == "x" * (16 * 2 ** 20)
+    assert big[1] > small[1] > 0
+    t4 = min(decode(4)[2] for _ in range(3))
+    t16 = min(decode(16)[2] for _ in range(3))
+    assert t16 < t4 * 8 + 0.05, f"riadok sa skladá kvadraticky: 4 MiB {t4 * 1000:.0f} ms, 16 MiB {t16 * 1000:.0f} ms"
+
+
+def test_wire_catalogue_without_fixtures() -> None:
+    """Katalóg `/sources` nesmie pod zámkom skladať zápasy všetkých zdrojov (O(B²·E) na kolo);
+    odpoveď musí zostať rovnaká."""
+    now = 1000.0
+    store = OddsStore(lambda: now)
+    for i in range(4):
+        assert store.apply(snap([fix(f"f{i}-{j}", [winner3("w", 2.0, 3.0, 4.0)], now) for j in range(3)],
+                                now, book=f"B{i}")).status == APPLIED
+    expected = (200, [{"bookmaker": f"B{i}", "source": "prematch"} for i in range(4)])
+    assert wire.respond(store, "/odds/v1/sources", {}) == expected
+    store.sources = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("katalóg nesmie skladať zápasy"))
+    assert wire.respond(store, "/odds/v1/sources", {}) == expected
+
+
+def test_store_recreated_source_rejects_old_cursor() -> None:
+    """Zdroj po `drop_source` je nová inkarnácia: starý kurzor musí dostať snímku, inak čitateľovi
+    ostane zápas, ktorý v novom zdroji už neexistuje (delta ho neuvádza ako zrušený)."""
+    now = 1000.0
+    far, near = OddsStore(lambda: now), OddsStore(lambda: now)
+    f1, f2 = fix("f1", [winner3("w", 2.1, 3.4, 3.6)], now), fix("f2", [winner3("w", 1.5, 4.0, 6.0)], now)
+    assert far.apply(snap([f1, f2], now)).status == APPLIED
+    b = far.changes("BookA", "prematch")
+    assert near.apply(b).status == APPLIED and len(near.sources("BookA")[0].fixtures) == 2
+    coverage.measure(near.sources("BookA")[0], now)
+    assert ("BookA", "prematch") in coverage._STATS
+    assert far.drop_source("BookA", "prematch") and not far.drop_source("BookA", "prematch")
+    assert ("BookA", "prematch") not in coverage._STATS, "drop_source musí uvolniť pokrytie"
+    assert far.apply(snap([f1], now, epoch="new-vendor-epoch")).status == APPLIED
+    d = far.changes("BookA", "prematch", b.epoch, b.seq)
+    assert d.kind == SNAPSHOT, "starý kurzor po drop+recreate musí dostať snímku"
+    assert near.apply(d).status == APPLIED
+    assert {f.id for f in near.sources("BookA")[0].fixtures} == {"f1"}
+    assert far.changes("BookA", "prematch", d.epoch, d.seq).kind == DELTA     # nový kurzor už deltu dostane
+
+
+def test_wire_stalled_stream_does_not_block_healthy_apply() -> None:
+    """Visiaci prúd nesmie zdržať aplikáciu zdravého prúdu (R1: sčítané timeouts jednej skupiny)."""
+    clock = Clock(1000.0)
+    gate = threading.Event()
+
+    def hook(source: str) -> None:
+        if source == "later":
+            assert gate.wait(30)
+    near, runner = _two_streams(clock, hook)
+    worker = threading.Thread(target=runner.pump, daemon=True)
+    worker.start()
+    assert _until(lambda: {f.id for v in near.sources("BookA") if v.source == "prematch" for f in v.fixtures}
+                  == {"pm"}), "zdravý prúd sa neaplikoval, kým visiaci visí"
+    assert not [v for v in near.sources("BookA") if v.source == "later"]
+    gate.set()
+    assert _until(lambda: {v.source for v in near.sources("BookA")} == {"prematch", "later"})
+    worker.join(10)
+    assert not worker.is_alive()
+
+
+def test_ingest_fetch_does_not_wait_for_stalled_stream() -> None:
+    """`fetch()` (LIVE sken) nesmie čakať na visiaci prúd: zber vzdialeného adaptéra beží na pozadí
+    a sken exportuje, čo je v store (staré kurzy vypršia podľa `expires`)."""
+    clock = Clock(1000.0)
+    gate = threading.Event()
+
+    def hook(source: str) -> None:
+        if source == "later":
+            assert gate.wait(30)
+    near, runner = _two_streams(clock, hook)
+    provider = runtime.IngestProvider(runner, live=True)
+    started = time.monotonic()
+    provider.fetch()                                    # visiaci prúd beží na pozadí
+    assert time.monotonic() - started < 2.0, "fetch() čakal na visiaci prúd"
+    assert _until(lambda: {f.id for v in near.sources("BookA") if v.source == "prematch" for f in v.fixtures}
+                  == {"pm"}), "zdravý prúd sa neaplikoval popri visiacom"
+    gate.set()
+    assert _until(lambda: {v.source for v in near.sources("BookA")} == {"prematch", "later"})
+    assert _until(lambda: runner._worker is None)
+
+
+def test_prematch_fetch_waits_for_healthy_round() -> None:
+    """PREMATCH sken počká na zdravé kolo, ktoré trvá dlhšie než LIVE limit: inak by exportoval dáta
+    z kola pred INTERVAL_SEC s už vypršanou lehotou zdroja (HEALTH_TTL 30 s) a stávkovka by chýbala."""
+    clock = Clock(1000.0)
+
+    def hook(source: str) -> None:
+        if source == "later":
+            time.sleep(runtime.LIVE_SETTLE_SEC + 0.3)   # pomalší, ale zdravý prúd (napr. veľká snímka)
+    near, runner = _two_streams(clock, hook)
+    runtime.IngestProvider(runner, live=False).fetch()
+    assert {v.source for v in near.sources("BookA")} == {"prematch", "later"}, "PREMATCH sken nepočkal na kolo"
+    assert _until(lambda: runner._worker is None)
 
 
 def run() -> None:

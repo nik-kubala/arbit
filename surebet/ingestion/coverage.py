@@ -16,6 +16,11 @@ DECLARED_KEYS = ("sports", "competitions", "fixtures", "markets")
 _STATS: dict[tuple[str, str], dict[str, tuple]] = {}
 
 
+def forget(bookmaker: str, source: str) -> None:
+    """Zabudnutý zdroj (`OddsStore.drop_source`) nesmie držať pamäť na svoje zápasy a trhy."""
+    _STATS.pop((bookmaker, source), None)
+
+
 def _stats(view: SourceView) -> dict[str, tuple[int, int, int]]:
     """Zápas -> (výsledky, ponúkané výsledky, trhy s významom). Stávkovka môže mať státisíce trhov,
     preto sa zápas prepočíta len keď sa zmenil jeho obsah (tá istá n-tica `markets`)."""

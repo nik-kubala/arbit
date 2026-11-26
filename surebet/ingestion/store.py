@@ -47,10 +47,11 @@ class _Entry:
 
 class _Source:
     __slots__ = ("bookmaker", "source", "epoch", "seq", "health", "at", "received", "gap", "ahead", "entries",
-                 "tombs", "tomb_floor", "coverage", "counters", "rejects")
+                 "tombs", "tomb_floor", "coverage", "counters", "rejects", "base_rev")
 
     def __init__(self, bookmaker: str, source: str):
         self.bookmaker, self.source = bookmaker, source
+        self.base_rev = 0       # revízia pri vzniku: kurzor starší = iná inkarnácia zdroja (drop + recreate)
         self.epoch: str | None = None
         self.seq = -1
         self.health = Health(False, "no_data")
@@ -100,7 +101,7 @@ class OddsStore:
             return Applied(REJECTED, "; ".join(bad))
         with self._lock:
             now = self._clock()
-            src = self._sources.setdefault((b.bookmaker, b.source), _Source(b.bookmaker, b.source))
+            src = self._source(b.bookmaker, b.source)
             if bad:
                 return self._reject(src, now, "; ".join(bad))
             if b.kind == SNAPSHOT:
@@ -144,13 +145,28 @@ class OddsStore:
                 stored = self._upsert(src, fx, now)
                 if validated is not None and isinstance(fx.id, str):
                     validated[fx.id] = stored
-            src.epoch, src.seq, src.health, src.at, src.received = b.epoch, b.seq, b.health, b.at, now
+            src.epoch, src.seq, src.health, src.at = b.epoch, b.seq, b.health, b.at
+            # Vek sa ráta od času, ktorý dávke priradil producent (`at`), nie od chvíle, kedy ju sem
+            # doniesol čitateľ: pomalé/visiace prúdy sa aplikujú neskôr a nesmú tým predĺžiť platnosť
+            # (čitateľ dostáva len zvyšok lehoty, ktorú producent udelil). `min` = nikdy nie neskôr než
+            # teraz, keby producentove hodiny utekali napred (rozdiel max. MAX_CLOCK_SKEW_SEC).
+            src.received = min(now, b.at) if b.at > 0 else now
             if b.coverage is not None:
                 src.coverage = b.coverage
             return Applied(APPLIED)
 
-    @staticmethod
-    def _ahead(src: _Source, b: Batch) -> None:
+    def _source(self, bookmaker: str, source: str) -> _Source:
+        """Zdroj vzniká s revíziou, od ktorej platí; po `drop_source` je to nová inkarnácia a staré
+        kurzory čitateľov (after < base_rev) sa odmietnu snímkou – inak by čitateľ držal zápasy,
+        ktoré v novom zdroji už neexistujú (delta ich neuvádza ako zrušené)."""
+        key = (bookmaker, source)
+        src = self._sources.get(key)
+        if src is None:
+            src = self._sources[key] = _Source(bookmaker, source)
+            src.base_rev = self._rev + 1    # prvá revízia, ktorá môže patriť tejto inkarnácii
+        return src
+
+    def _ahead(self, src: _Source, b: Batch) -> None:
         if src.ahead is None or src.ahead[0] != b.epoch or b.seq > src.ahead[1]:
             src.ahead = (b.epoch, b.seq)
 
@@ -171,7 +187,7 @@ class OddsStore:
     def reject(self, bookmaker: str, source: str, why: str) -> Applied:
         """Dávka, ktorá sa nedala ani prečítať (príjem dashboardu): ako odmietnutá – zdroj čaká na snapshot."""
         with self._lock:
-            src = self._sources.setdefault((bookmaker, source), _Source(bookmaker, source))
+            src = self._source(bookmaker, source)
             return self._reject(src, self._clock(), why)
 
     def _drop(self, src: _Source, fid: str) -> None:
@@ -240,10 +256,22 @@ class OddsStore:
             src = self._sources.get((bookmaker, source))
             return None if src is None or src.gap or src.epoch is None else (src.epoch, src.seq)
 
-    def drop_source(self, bookmaker: str, source: str) -> bool:
-        """Zabudne zdroj celý (dashboard: dlho mlčiaci prúd, ktorý už žiadny producent neposiela)."""
+    def catalogue(self) -> list[tuple[str, str]]:
+        """(stávkovka, zdroj) pre katalóg `/odds/v1/sources`. Nezoskladá `SourceView` ani nespája zápasy:
+        katalóg sa číta každé kolo a tuplovanie všetkých zápasov všetkých zdrojov pod zámkom je O(B²·E)."""
         with self._lock:
-            return self._sources.pop((bookmaker, source), None) is not None
+            return list(self._sources)
+
+    def drop_source(self, bookmaker: str, source: str) -> bool:
+        """Zabudne zdroj celý (dashboard: dlho mlčiaci prúd, ktorý už žiadny producent neposiela).
+        Nová inkarnácia toho istého zdroja dostane vyššiu `base_rev`, takže staré kurzory čitateľov
+        dostanú snímku namiesto delty."""
+        with self._lock:
+            dropped = self._sources.pop((bookmaker, source), None) is not None
+        if dropped:
+            from . import coverage     # store <- coverage (SourceView), preto až tu
+            coverage.forget(bookmaker, source)
+        return dropped
 
     def changes(self, bookmaker: str, source: str, epoch: str | None = None, after: int | None = None,
                 now: float | None = None) -> Batch | None:
@@ -259,12 +287,16 @@ class OddsStore:
             # predĺžiť život o ďalšie celé ttl (inak by scanner veril dátam dlhšie než zberač).
             ttl = max(0.1, src.health.ttl - (now - src.received)) if usable else src.health.ttl
             health = Health(usable, src.health.state if usable else "unusable", reasons, ttl)
-            if epoch != self.id or after is None or not src.tomb_floor <= after <= self._rev:
+            if (epoch != self.id or after is None
+                    or not src.tomb_floor <= after <= self._rev or after < src.base_rev):
                 return Batch(bookmaker, source, self.id, self._rev, SNAPSHOT, now, health,
                              fixtures=tuple(e.fixture for e in src.entries.values()), coverage=src.coverage)
-            return Batch(
-                bookmaker, source, self.id, self._rev, DELTA, now, health, after=after,
-                fixtures=tuple(e.fixture for e in src.entries.values() if e.rev > after),
-                confirmed=tuple((i, e.fixture.confirmed_at) for i, e in src.entries.items()
-                                if e.rev <= after < e.crev),
-                removed=tuple(i for i, rev in src.tombs.items() if rev > after), coverage=src.coverage)
+            fixtures, confirmed = [], []
+            for fid, e in src.entries.items():
+                if e.rev > after:
+                    fixtures.append(e.fixture)
+                elif e.crev > after:
+                    confirmed.append((fid, e.fixture.confirmed_at))
+            return Batch(bookmaker, source, self.id, self._rev, DELTA, now, health, after=after,
+                         fixtures=tuple(fixtures), confirmed=tuple(confirmed),
+                         removed=tuple(i for i, rev in src.tombs.items() if rev > after), coverage=src.coverage)
