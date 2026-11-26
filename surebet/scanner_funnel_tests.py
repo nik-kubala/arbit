@@ -189,6 +189,78 @@ def test_funnel_reference_only_is_provisional() -> None:
         engine["policy"]
 
 
+def test_one_shot_scan_capture() -> None:
+    import os
+    import time
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from . import scan_capture
+
+    a = _event("BookA", {"home": 2.1, "draw": 3.6, "away": 4.2},
+               sport="soccer", expires=AT + 60)
+    b = _event("BookB", {"home": 2.2, "draw": 3.3, "away": 4.0},
+               sport="soccer", expires=AT + 60)
+    a.markets["h2h"]["home"][0].slip = "https://example.test/?secret=really-secret"
+    a.markets["h2h"]["home"][0].trace = "raw-trace-to-drop"
+    with TemporaryDirectory() as tmp, patch.multiple(
+        scan_capture.config, MATCH_TIER3=False, MATCH_V2=False, MIN_PROFIT=1.0,
+        MAX_HOURS_AHEAD=168, MAX_ODDS_AGE_MIN=10, TOTAL_STAKE=100, STAKE_ROUND=1, MY_BOOKS=[],
+    ), patch.object(settlement_rules, "REFERENCE_ONLY", frozenset()), \
+            patch.object(settlement, "ENFORCED_SCOPES", frozenset()):
+        root = Path(tmp)
+        request = root / "request"
+        result = root / "prematch.jsonl"
+        assert scan_capture.capture([[a], [b]], AT, root=root) is False
+        assert not result.exists()
+        request.touch()
+        old = time.time() - scan_capture.REQUEST_TTL_SEC - 1
+        os.utime(request, (old, old))
+        assert scan_capture.capture([[a], [b]], AT, root=root) is False
+        assert not request.exists() and not result.exists()
+        request.touch()
+        with patch.object(scan_capture, "MAX_BYTES", 128):
+            assert scan_capture.capture([[a], [b]], AT, root=root) is False
+        assert not request.exists() and not result.exists()
+        assert not list(root.iterdir())
+        request.touch()
+        assert scan_capture.capture([[a], [b]], AT, root=root)
+        assert (result.stat().st_mode & 0o777) == 0o600
+        text = result.read_text()
+        assert "really-secret" not in text and "raw-trace-to-drop" not in text
+        replay = scan_capture.replay(result)
+        assert replay["match"]["groups"] == 1 and replay["engine"]["confirmed"] == 1, replay
+        request.touch()
+        assert scan_capture.capture([[a], [b]], AT, root=root) is False
+        assert result.read_text() == text
+        torn = root / "torn.jsonl"
+        torn.write_text("\n".join(text.splitlines()[:-1]) + "\n")
+        try:
+            scan_capture.replay(torn)
+        except ValueError as exc:
+            assert "neúplná" in str(exc), exc
+        else:
+            assert False, "Skrátený záznam sa nesmie prehrať"
+
+        fifo = root / "fifo"
+        os.mkfifo(fifo)
+        try:
+            scan_capture.replay(fifo)
+        except ValueError as exc:
+            assert "bežný súbor" in str(exc), exc
+        else:
+            assert False, "FIFO nesmie byť vstupom"
+
+        expired_root = root / "expired"
+        expired_root.mkdir()
+        for quotes in b.markets["h2h"].values():
+            quotes[0].expires = AT - 1
+        (expired_root / "request").touch()
+        assert scan_capture.capture([[a], [b]], AT, root=expired_root)
+        expired = scan_capture.replay(expired_root / "prematch.jsonl")
+        assert expired["match"]["groups"] == 1 and expired["engine"]["confirmed"] == 0, expired
+
+
 def run() -> None:
     test_frozen_clock_is_deterministic()
     test_flip_votes_only_with_fresh_quotes()
@@ -198,6 +270,7 @@ def run() -> None:
     test_as_of_never_looks_ahead()
     test_live_shadows_prematch_per_phase()
     test_funnel_reference_only_is_provisional()
+    test_one_shot_scan_capture()
     print("scanner_funnel_tests: OK")
 
 

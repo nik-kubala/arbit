@@ -149,6 +149,8 @@ python -m surebet.engine_funnel --at 2026-11-17T21:08:25Z --phase prematch --max
 
 ## Kontrolovaný retest po samostatnom schválení
 
+Následnú izolovanú skúšku na cieľovom Debiane, limity a návrat pôvodného stagingu opisuje [offline retest na Linuxe](remote-server-offline-retest.md).
+
 **Pripravené na etapovú skúšku, nie na trvalý súbeh všetkých zberačov.** Orientačná pracovná rezerva na štart prvej natívnej etapy: 6–8 GiB voľnej RAM a približne jedno voľné CPU jadro; ide o kapacitný rozpočet pre jednotlivé etapy, nie predikciu skutočnej spotreby. Plná zostava nemá overený nový strop; historických 9,1/14,6 GB a 1,65/2,4 jadra treba nahradiť linuxovým meraním, nie násobiť percentami z Macu. Pre súbeh všetkých zdrojov preferuj dedikované zdroje. `MemorySwapMax=0`, `CPUWeight=20` a existujúce ochrany zachovať; nepretláčať test zvyšovaním limitov/timeoutov.
 
 1. Ulož `surebet-release releases`, aktívnu revíziu a potvrď stav odmietnutí. Podľa [release postupu](remote-server-deployment.md#etapové-testovanie-na-serveri) vytvor balík z overeného commitu. **Pred aktiváciou aj rollbackom** skontroluj želaný stav a jednotky: release vie reštartovať `active`, `failed`+`enabled` a pri aktívnom targete aj `inactive`+`enabled`. Nestačí vidieť zastavený proces. S výslovným schválením priprav len izolovaný staging bez povolených reálnych producentov, LIVE a upozornení; inak release nespúšťaj. Použi bežný release s offline self-testom a overeným rollback cieľom. Najprv iba loopback replay; trial ani cudzie workloady nemeníme.

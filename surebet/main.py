@@ -2732,6 +2732,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             b365_lists = True
         except Exception:  # noqa: BLE001
             log.exception("Bet365 zoznamy z Chrome zlyhali")
+    if not live:
+        from . import scan_capture
+        scan_capture.capture(pair_sources, time.time())   # len po jednorazovej lokálnej žiadosti operátora
     _PROV_EVENTS.clear()
     for src in pair_sources:
         for e in src:

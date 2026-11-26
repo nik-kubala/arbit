@@ -45,6 +45,7 @@ crypto_snapshots/
 tap/
 # záznam identít na validáciu párovania (server, WP0.7)
 identity_records/
+scan_capture/
 backtests/
 regression_history.jsonl
 regression_baseline.json
