@@ -1550,11 +1550,6 @@ def _confirmed_groups(merged: list[Event]) -> dict[str, list[int]]:
     return out
 
 
-def _same_group(groups: dict[str, list[int]], ida: str, idb: str) -> bool:
-    ga, gb = groups.get(ida), groups.get(idb)
-    return ga is not None and gb is not None and any(g in gb for g in ga)
-
-
 def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelta,
                 v2: bool, trace: dict, merged: list[Event], ov: dict | None = None,
                 anchors: dict | None = None) -> tuple:
@@ -1566,20 +1561,18 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
     wide = V2_WIDE_SCAN if v2 else WIDE_SCAN
     size = max(60, int(time_tol.total_seconds()))
     index: dict[tuple, list[Event]] = {}
-    pindex: dict[tuple, list[tuple[int, Event]]] = {}   # (šport, live, blok, predpona) -> (poradie, zápas)
+    pindex: dict[tuple, list[Event]] = {}   # (šport, live, blok, predpona) -> zápasy
     names: dict[tuple, list[Event]] = {}
     pairs: dict[tuple[str, str], tuple[Event, Event]] = {}   # usporiadaný pár id -> (a, b)
     confirmed = _confirmed_groups(merged)
 
-    def block(sport: str, live: bool, b: int, pre: frozenset) -> list[Event]:
-        # prefixová brána cez invertovaný index: rovnaká množina aj poradie ako filter celého
-        # bloku, ale bez O(veľkosť bloku) prechodu na každý zápas (100 kníh = tisíce v bloku)
+    def block(sport: str, live: bool, b: int, pre: frozenset):
+        # prefixová brána cez invertovaný index (100 kníh = tisíce zápasov v bloku); poradie ani
+        # duplicity nevadia: pár sa ukladá pod usporiadanými id a (nižšie id, vyššie id)
         if len(pre) == 1:
-            return [m for _, m in pindex.get((sport, live, b, next(iter(pre))), [])]
-        hit = {id(m): (seq, m) for p in pre for seq, m in pindex.get((sport, live, b, p), [])}
-        return [m for _, m in sorted(hit.values(), key=lambda t: t[0])]
+            return pindex.get((sport, live, b, next(iter(pre))), ())
+        return {id(m): m for p in pre for m in pindex.get((sport, live, b, p), ())}.values()
 
-    seq = 0
     for si, events in enumerate(sources):
         for ev in events:
             pre = _prefixes(ev.home, ev.away, v2)
@@ -1606,14 +1599,14 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
                               for m in block(ev.sport, False, b + d, pre) if id(m) not in seen]
                 # prefixová brána platí v oboch fázach: bez jedného spoločného začiatku slova
                 # mená podobné byť nemôžu – LIVE all-pairs by bolo kvadratické (nález 6)
+            src, ga = ev.id.rsplit(":", 1)[0], confirmed.get(ev.id)
             for m in cands:
-                if m.id.rsplit(":", 1)[0] == ev.id.rsplit(":", 1)[0]:
+                if m.id.rsplit(":", 1)[0] == src:
                     continue       # dva zápasy jedného zdroja nie sú jedna hypotéza
-                if _same_group(confirmed, ev.id, m.id):
+                if ga is not None and (gb := confirmed.get(m.id)) is not None and any(g in gb for g in ga):
                     continue       # potvrdený pár v skupine nie je hypotéza (plán 8.2, nález 6: bez prepočtu)
                 pairs.setdefault((min(ev.id, m.id), max(ev.id, m.id)), (m if m.id < ev.id else ev,
                                                                        ev if m.id < ev.id else m))
-            seq += 1
             bk = _bucket(ev, 900) if ev.live else _bucket(ev, size)
             if ev.live:     # bloky aj predpony LIVE číta _live_pref_cands (legacy bez začiatku)
                 index.setdefault((ev.sport, True, bk), []).append(ev)
@@ -1623,7 +1616,7 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
             else:
                 names.setdefault((ev.sport, _normalize(ev.home, v2), _normalize(ev.away, v2)), []).append(ev)
             for p in pre:
-                pindex.setdefault((ev.sport, ev.live, bk, p), []).append((seq, ev))
+                pindex.setdefault((ev.sport, ev.live, bk, p), []).append(ev)
     provisional: list[ProvisionalGroup] = []
     decisions: list[dict] = []
     scored = []
