@@ -429,7 +429,7 @@ def test_cdp_bulk_keeps_detail_arbitrage_through_remote_adapter():
         merged.apply(batch)
     events, _ = bridge.export(merged, INFO.bookmaker, False, now)
     assert len(events) == 1
-    assert sum(len(markets) for markets in events[0].markets.values()) == 6, "detail trhy ostávajú"
+    assert sum(len(markets) for markets in events[0].markets.values()) == 12, "detail trhy ostávajú"
     rival = testkit.rival(events[0], "RivalBook",
                           {"h2h_regtime": {"home": 2.6, "draw": 4.6, "away": 2.6},
                            "dc": {"1X": 1.9, "12": 1.9, "X2": 1.9}}, updated=now)
@@ -518,8 +518,8 @@ def test_cdp_list_prices_reach_arbitrage_and_detail_wins():
     both, _ = bridge.export(store, INFO.bookmaker, False, now)
     assert len(both) == 17, "detail nesmie pridať druhý zápas, len nahradiť trhy toho istého"
     after = next(e for e in both if e.home == "Viborg Ž")
-    assert sorted(after.markets) == ["dc", "h2h_regtime"], sorted(after.markets)
-    assert sum(len(q) for m in after.markets.values() for q in m.values()) == 6, "ceny sú z detailu"
+    assert sorted(after.markets) == ["1h_dc", "1h_h2h", "dc", "h2h_regtime"], sorted(after.markets)
+    assert sum(len(q) for m in after.markets.values() for q in m.values()) == 12, "ceny sú z detailu"
 
 
 def _cdp(now: float) -> CaptureSource:

@@ -10,6 +10,12 @@ stake.com – všetky záznamy sú syntetické (`fixtures/README.md`), takže me
 bezstratový prenos kontraktom, nie pokrytie ponuky. Úplnosť ponuky nie je overená vôbec: zberač číta len
 štyri športy a len šablóny z `KEEP`, navyše s limitom 50 zápasov na turnaj.
 
+Jediné meranie na reálnej ponuke je z živého testu 25. 11. 2026 (`docs/remote-server-deployment.md:450`):
+467 zápasov / ~10 tis. trhov, z toho 197 zápasov pre arbitráž, 0 neúplných prechodov. Menovateľ (koľko
+ponuka stake.com má) ostáva neznámy a dôvod, prečo 270 zápasov do arbitráže nešlo, sa z toho čísla
+nedá rozložiť – kandidáti sú čerstvosť (`max_age` 120 s medzi obnovami rotácie), katalógové zápasy bez
+cien a trhy bez významu.
+
 ## Overené športy, súťaže, zápasy a trhy
 
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
@@ -97,11 +103,56 @@ nezobrazí.
 
 ## Sémantika trhov
 
-Klasifikovaných 21 trhov (21 typov šablón) – tabuľka v `INTEGRATION.md`. Dôkaz: legacy
-`surebet/providers/stake.py market_of` a jeho tabuľky rolí; vlastné pravidlá stake.com NEOVERENÉ.
+Klasifikovaných 21 trhov (21 dvojíc šport × šablóna) – pravidlá `mapping.RULES`. Dôkaz každého riadka je
+**len** legacy `surebet/providers/stake.py market_of` (riadok nižšie) a jeho tabuľky rolí; vlastné pravidlá
+vyhodnotenia stake.com v repozitári **nie sú**, preto je celá tabuľka NEOVERENÁ (`mapping._E` to nesie v
+`Market.extra["evidence"]`, takže to vidí aj Inšpektor). Stĺpec „legacy“ = riadok, kde legacy priradí ten
+istý `Semantics`; role sú z tabuliek na `stake.py:34-39`.
 
-Neklasifikované: `202` so `setnr=2` (legacy mapuje len `setnr=1`) a šablóna `9` (nie je v `WANTED_TPL`).
-Na overenie by bolo treba pravidlá vyhodnotenia stake.com a dôkaz, čo ktoré číslo šablóny znamená.
+| Šport | Šablóna | Význam | Dôkaz (legacy `market_of`) |
+|---|---|---|---|
+| soccer | 1 | 1X2 riadny čas | `stake.py:94` |
+| soccer | 60 | 1X2 1. polčas | `stake.py:96` |
+| soccer | 10 | dvojitá šanca | `stake.py:98` |
+| soccer | 11 | stávka bez remízy | `stake.py:100` |
+| soccer | 29 | oba tímy skórujú | `stake.py:102` |
+| soccer | 18 / 68 | počet gólov zápas / 1. polčas | `stake.py:104-108` |
+| soccer | 19 / 20 | počet gólov domácich / hostí | `stake.py:104-108` |
+| soccer | 16 | handicap (čiara domácich) | `stake.py:110` |
+| icehockey | 406 | víťaz vrátane predĺženia | `stake.py:113` |
+| icehockey | 1 | 1X2 riadny čas | `stake.py:115` |
+| icehockey | 412 | počet gólov vrátane predĺženia | `stake.py:117` |
+| icehockey | 410 | handicap vrátane predĺženia | `stake.py:119` |
+| tennis | 186 | víťaz zápasu | `stake.py:122` |
+| tennis | 202 | víťaz 1. setu, len `setnr=1` | `stake.py:124` |
+| volleyball | 186 | víťaz zápasu | `stake.py:122` |
+| volleyball | 202 | víťaz 1. setu, len `setnr=1` | `stake.py:124` |
+| volleyball | 314 | počet setov | `stake.py:127` |
+| volleyball | 188 | handicap setov | `stake.py:129` |
+| volleyball | 238 | počet bodov | `stake.py:131` |
+
+Špecifikátory sa berú z natívneho poľa `specifiers`: čiara z `total=`/`hcp=` (podľa pravidla), obdobie
+setu z `setnr=`. Trh, ktorý má iný špecifikátor, než pravidlo doloží (`total` pri 1X2, `setnr` pri
+totals, čokoľvek navyše – boost, hráč, iné obdobie), ostáva bez významu s dôvodom
+`neznámy špecifikátor – varianta trhu nie je doložená` (`mapping.UNKNOWN_SPEC`, fail-closed); zber sa
+tým nezužuje, trh aj výbery ostávajú v kontrakte a v Inšpektorovi.
+
+Tabuľka je voči legacy **ekvivalentná, nie voľnejšia**: `test_mapping_is_equivalent_to_the_legacy_oracle`
+pustí legacy `market_of` na každý zaznamenaný trh a žiada ten istý kľúč a tie isté roly (21 trhov);
+`test_rules_cover_exactly_the_collectors_template_table` žiada presnú zhodu sady so `KEEP` zberača.
+
+Nepriamy náznak (NIE dôkaz o stake.com): čísla `406`/`412`/`18` sú v tomto repozitári aj v Doxxbete, kde
+`uf:412` nesie explicitný tooltip „vrátane predĺženia a penált“ a `uf:18` je bez neho
+(`surebet/bookmakers/doxxbet/mapping.py:103,174-178` s dôkazom vo fixture), a legacy sám tvrdí, že
+šablóny Stake sú Betradar (`surebet/providers/stake.py:13`). Zhoda čísel a významov dvoch stávkoviek
+robí tabuľku uveriteľnou, ale dôkaz o vyhodnotení stake.com to nie je – chýba odpoveď stake.com s menami
+a pravidlá stake.com.
+
+Neklasifikované v syntetickom zázname (3 trhy / 6 výberov): `202` so `setnr=2` na tenise (pravidlo
+doložené len pre `setnr=1`) a šablóna `9` (`total=10.5` – legacy ju nepozná). Čo presne by ich odkrylo:
+`202` = surová odpoveď s **menom šablóny** (`{!setnr} Set - …`) alebo menami výberov; `9` = to isté
+a navyše rozhodnutie, či ide o góly (engine vie) alebo inú počítanú jednotku (rohy, karty – engine
+jednotku nemá, potom triediť netreba). Bez mena šablóny sa číslo `9`/`202` vysvetliť nedá.
 
 ## Neznáme, medzery a nepodporované
 
@@ -111,6 +162,26 @@ Na overenie by bolo treba pravidlá vyhodnotenia stake.com a dôkaz, čo ktoré 
 - Či `KEEP` šablóny pokrývajú to, čo scanner potrebuje pre porovnanie so slovenskými stávkovkami.
 - Správanie pri 401/403/429 (STOP na 30 min) je v zberači, nie v Pythone – z pohľadu adaptéra je to
   `Health.usable=False` z brány; reálne NEOVERENÉ.
+- **Profil vyhodnotenia (settlement) pre Stake neexistuje** – `docs/settlement-profiles.md` ho medzi
+  31 profilmi nemá, takže každý pár so Stake je `unverified`. Doložiť treba riadky pravidiel stake.com
+  pre: (a) či sa zápasové trhy (víťaz, totals, handicap) vyhodnocujú v riadnom čase alebo vrátane
+  predĺženia/nájazdov (hokej), (b) skreč/odstúpenie v tenise, (c) odloženie a zrušenie zápasu (okno),
+  (d) push/void pri celých a štvrťových čiarach. Zdrojom musí byť text pravidiel stake.com alebo
+  odkaz naň uložený v repozitári – v ňom dnes nie je ani jeden z nich.
+- **Čiara handicapu a strana tímového totals** sú tvrdené len číslom šablóny a poľom `hcp`:
+  legacy tvrdí, že čiara patrí domácim a že `19`/`20` sú domáci/hostia. Skrátené telo zberača nemá
+  mená výberov, takže to nemožno overiť; potrebná je surová odpoveď s `outcomes{name}` (meno ako
+  „Alpha FC (-1.5)“ / „Alpha FC Over 1.5“).
+- **Stav trhu**: skrátené telo `status` nenesie. `OPEN` v adaptéri znamená garanciu zberača – ten
+  posiela len trhy `status === 'active'`, so všetkými výbermi aktívnymi a kurzom > 1
+  (`tools/bet365-cdp/stake.mjs:56`). Pozastavený trh sa teda nezachytí ako pozastavený, ale vôbec
+  nepríde (a po `max_age` zmizne).
+- **Domáci/hostia**: poradie určuje pole `teams{qualifier}`, nie poradie v zozname
+  (`stake.mjs:47`); pre neutrálne ihriská a športy, kde Stake domáceho určuje inak, to NEOVERENÉ.
+- **Mená výberov** (skrátené telo) – `Selection.name` = `extId`; Inšpektor zobrazí číslo, nie názov.
+- Režim `collect_all: true` (zberač pošle všetky šablóny) nie je na zázname vôbec pokrytý – všetky
+  syntetické odovzdávky sú z `KEEP`; správanie „neznáma šablóna = bez významu“ je preto overené len
+  na troch ručne pridaných prípadoch.
 
 ## Ako meranie zopakovať
 

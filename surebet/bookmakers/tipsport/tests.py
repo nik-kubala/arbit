@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime
 
 from ... import config
 from ...ingestion import bridge, coverage as coverage_module, registry, testkit
 from ...ingestion.contract import SUSPENDED, Fixture
 from ...ingestion.semantics import engine_market
 from ...ingestion.store import OddsStore
+from ...models import Event, Quote
 from ...providers.tipsport_sk_live import parse_snapshot
 from ...tipsport_feed.feed import TipsportFeed
 from ...tipsport_feed.hub import FeedReceiver
@@ -371,20 +373,26 @@ def test_sports_come_from_catalogue():
 def test_semantics_rules():
     """Pre každé pravidlo: skutočný trh zo záznamu -> očakávaný význam a roly; pozmenený -> bez významu."""
 
-    def classified(sport_name, code, name, labels):
-        return mapping.classify(sport_name, code, name, labels)
+    def classified(sport_name, code, name, labels, **kw):
+        return mapping.classify(sport_name, code, name, labels, **kw)
 
     for sport_name in ("soccer", "icehockey", "basketball", "handball"):
         assert classified(sport_name, "WINNER_3W_2W_2W_3U", None, ["1", "0", "2"])[0] == mapping.Semantics(
             "winner", 3, "match", "regulation"), sport_name
         assert classified(sport_name, "WINNER_3W_2W_2W_3U", None, ["10", "12", "02"])[0] == mapping.Semantics(
             "double_chance", 3, "match", "regulation"), sport_name
+    # WINNER_HALFTIME nesie oba polčasy: obdobie je v `label`, nie v kóde trhu.
     for sport_name in ("soccer", "basketball", "handball"):
-        assert classified(sport_name, "WINNER_HALFTIME", None, ["1", "0", "2"])[0] == mapping.Semantics(
-            "winner", 3, "half1", "regulation"), sport_name
+        assert classified(sport_name, "WINNER_HALFTIME", None, ["1", "0", "2"],
+                          segment="1.pol")[0] == mapping.Semantics("winner", 3, "half1", "regulation"), sport_name
+        assert classified(sport_name, "WINNER_HALFTIME", None, ["1", "0", "2"],
+                          segment="2.pol")[0] == mapping.Semantics("winner", 3, "half2", "regulation"), sport_name
+    # Bez segmentu alebo s neplatným segmentom sa trh neklasifikuje (fail-closed, nie tichý 1. polčas).
+    assert classified("soccer", "WINNER_HALFTIME", None, ["1", "0", "2"])[0] is None
+    assert classified("soccer", "WINNER_HALFTIME", None, ["1", "0", "2"], segment="3.pol")[0] is None
     # Hokej polčas nemá – trh s rovnakým kódom by nemal prejsť ticho.
-    assert classified("icehockey", "WINNER_HALFTIME", None, ["1", "0", "2"])[0] is None
-    for sport_name in ("tennis", "tabletennis", "esports"):
+    assert classified("icehockey", "WINNER_HALFTIME", None, ["1", "0", "2"], segment="1.pol")[0] is None
+    for sport_name in ("tennis", "tabletennis", "volleyball", "esports"):
         assert classified(sport_name, "WINNER_3W_2W_2W_2U", None, ["1", "2"])[0] == mapping.Semantics(
             "winner", 2, "match", "na"), sport_name
     assert classified("soccer", "WINNER_3W_2W_2W_3U", None, ["1", "0", "2"])[1] == {
@@ -399,7 +407,13 @@ def test_semantics_rules():
                       if t["name"] == "Výsledok 1. polčasu")
     half_labels = [cell["oppNumber"] for cell in half_table["boxes"][0]["cells"]]
     assert classified("handball", half_table["eventStatId"], half_table["name"], half_labels)[0] is None
-    assert "poradové" in classified("handball", half_table["eventStatId"], half_table["name"], half_labels)[2]
+    assert "mená" in classified("handball", half_table["eventStatId"], half_table["name"], half_labels)[2]
+    # S menami doloženými iným trhom toho istého zápasu sa polčas klasifikuje (test nižšie).
+    half_known = {"Viborg Ž": "home", "Remíza": "draw", "Esbjerg Ž": "away"}
+    half_names = [cell["name"] for cell in half_table["boxes"][0]["cells"]]
+    assert classified("handball", half_table["eventStatId"], half_table["name"], half_labels,
+                      names=half_names, known=half_known)[0] == mapping.Semantics(
+        "winner", 3, "half1", "regulation")
     assert classified("handball", "WINNER_3W-1/1", "Výsledok zápasu", ["10", "12", "02"])[0] == mapping.Semantics(
         "double_chance", 3, "match", "regulation")
     assert classified("tennis", "WINNER_WHOLE_MATCH", "Zápas", ["1", "2"])[0] == mapping.Semantics(
@@ -507,6 +521,39 @@ def test_lined_and_segment_semantics():
     assert note is None and sem == mapping.Semantics("handicap", 2, "match", "overtime", "points", home_line), sem
     assert set(roles.values()) == {"home", "away"} and engine_market("basketball", sem)[0] is not None
 
+    # Basketbal: body polčasu (riadny čas). Typ aj `label` hovoria obdobie; polčas nemá predĺženie.
+    mk = real("basketball", "ASIAN_TOTAL_HALFTIME_POINTS")
+    number = mk["label"].split(".")[0]
+    line = float(mk["selections"][0]["label"].split()[1])
+    sem, roles, note = classified("basketball", mk)
+    assert note is None and sem == mapping.Semantics("totals", 2, segment("half", number), "regulation", "points",
+                                                    line), sem
+    assert set(roles.values()) == {"over", "under"}
+    assert engine_market("basketball", sem)[0] == f"{number}h_pts_totals_{line}"
+    for bad, why in ((dict(mk, label=None), "chýbajúci segment"),
+                     (dict(mk, label="3.pol"), "neplatný polčas"),
+                     (dict(mk, label="1.št"), "štvrtina namiesto polčasu")):
+        assert classified("basketball", bad)[0] is None, why
+    assert classified("soccer", mk)[0] is None                       # futbalové totaly zakazuje AGENTS.md
+    assert classified("esports", mk)[0] is None                      # ešporty nemajú jednotku bodov
+    three = dict(mk, selections=[*mk["selections"], {**mk["selections"][0], "opp_id": 999}])
+    assert classified("basketball", three)[0] is None                 # tretia bunka nie je total
+
+    # WINNER_HALFTIME nesie oba polčasy rovnakým kódom: obdobie musí ísť z `label`, inak by 2. polčas
+    # vyšiel ako 1. (chyba nájdená v zázname: basketbal Cairns – Illawarra má `label` „2.pol“).
+    halves = [(mapping.sport(match.get("super_sport_id"))[0], m) for match in matches
+              for m in match["markets"] if m["event_group_id"] == "WINNER_HALFTIME"]
+    sport_name, second = next((sport_name, m) for sport_name, m in halves
+                              if sport_name == "basketball" and m["label"] == "2.pol")
+    sem, roles, note = classified(sport_name, second)
+    assert note is None and sem == mapping.Semantics("winner", 3, "half2", "regulation"), sem
+    assert set(roles.values()) == {"home", "draw", "away"}
+    assert engine_market(sport_name, sem)[0] == "2h_h2h"
+    _, first = next((sport_name, m) for sport_name, m in halves
+                    if sport_name == "basketball" and m["label"] == "1.pol")
+    assert classified("basketball", first)[0] == mapping.Semantics("winner", 3, "half1", "regulation")
+    assert classified("basketball", first)[0] != sem, "1. a 2. polčas nesmú mať ten istý význam"
+
     # WINNER_QUARTER: trojcestný víťaz štvrtiny; dvojcestný variant (bez remízy) sa neklasifikuje.
     mk = real("basketball", "WINNER_QUARTER")
     number = mk["label"].split(".")[0]
@@ -548,6 +595,73 @@ def test_lined_and_segment_semantics():
     assert classified("esports", next(it for m in matches
                                       if mapping.sport(m.get("super_sport_id"))[0] == "esports"
                                       for it in m["markets"] if it["event_group_id"] == "ASIAN_TOTAL_WHOLE_MATCH_GOALS"))[0] is None
+
+
+def test_named_half_markets():
+    """Detail bez kódov výsledkov: roly 1. polčasu sa čítajú z mien doložených tým istým zápasom."""
+    detail = _prematch_fixtures("prematch/match_detail_8424987.json", "detail")[0]
+    half = [m for m in detail.markets if m.name == "Výsledok 1. polčasu"]
+    assert len(half) == 2, [(m.type_id, m.name) for m in detail.markets]
+    winner = next(m for m in half if {s.role for s in m.selections} == {"home", "draw", "away"})
+    chance = next(m for m in half if {s.role for s in m.selections} == {"1X", "X2", "12"})
+    assert winner.semantics == mapping.Semantics("winner", 3, "half1", "regulation")
+    assert chance.semantics == mapping.Semantics("double_chance", 3, "half1", "regulation")
+    assert {s.name: s.role for s in winner.selections} == {
+        "Viborg Ž": "home", "Remíza": "draw", "Esbjerg Ž": "away"}
+    assert {s.name: s.role for s in chance.selections} == {
+        "Neprehra Viborg Ž": "1X", "Nebude remíza": "12", "Neprehra Esbjerg Ž": "X2"}
+    assert engine_market("handball", winner.semantics)[0] == "1h_h2h"
+    assert engine_market("handball", chance.semantics)[0] == "1h_dc"
+    # Detail má teraz 4 trhy s významom (1X2 a dvojitá šanca zápasu aj 1. polčasu); polčas je iný kľúč.
+    classified = [m for m in detail.markets if m.semantics is not None]
+    assert len(classified) == 4, [(m.type_id, m.name) for m in classified]
+    match_winner = next(m for m in classified if m.name == "Výsledok zápasu" and m.semantics.family == "winner")
+    assert engine_market("handball", match_winner.semantics)[0] == "h2h_regtime"
+    assert winner.semantics != match_winner.semantics
+    # Prepis trhov pre ten istý detail: bez doložených mien, s cudzím menom, s neúplnou sadou, v športe bez
+    # polčasu alebo pod iným názvom tabuľky sa neklasifikuje (fail-closed, nikdy tichá rola).
+    table = next(t for t in _body("prematch/match_detail_8424987.json")["match"]["eventTables"]
+                 if t["name"] == "Výsledok 1. polčasu")
+    labels = [cell["oppNumber"] for cell in table["boxes"][0]["cells"]]
+    names = [cell["name"] for cell in table["boxes"][0]["cells"]]
+    known = {s.name: s.role for m in half for s in m.selections if s.role}
+    code = winner.type_id
+    assert mapping.classify("handball", code, winner.name, labels, names=names, known=known)[0] == winner.semantics
+    assert mapping.classify("handball", code, winner.name, labels, names=names)[0] is None
+    assert mapping.classify("handball", code, winner.name, labels, names=["A", "B", "C"], known=known)[0] is None
+    assert mapping.classify("icehockey", code, winner.name, labels, names=names, known=known)[0] is None
+    assert mapping.classify("handball", code, winner.name, labels[:2], names=names[:2], known=known)[0] is None
+    extra = mapping.classify("handball", code, winner.name, [*labels, "10007"],
+                             names=[*names, names[0]], known=known)
+    assert extra[0] is None, extra                    # štvrtá bunka nie je súčasťou 3-cestného trhu
+    assert mapping.classify("handball", code, winner.name, labels, names=names,
+                            known={"Remíza": "draw"})[0] is None
+    assert mapping.classify("handball", code, "Výsledok zápasu", labels, names=names, known=known)[0] is None
+    # Poradie buniek nerozhoduje: rolu určuje meno, preto prehodené bunky dajú tie isté roly.
+    swapped = mapping.classify("handball", code, winner.name, [labels[2], labels[1], labels[0]],
+                               names=names, known=known)
+    assert swapped[0] == winner.semantics
+    assert swapped[1] == {labels[2]: "home", labels[1]: "draw", labels[0]: "away"}, swapped[1]
+
+
+def test_half_period_is_not_interchangeable():
+    """2. polčas nesmie vytvoriť arbitráž s 1. polčasom: rovnaký typ trhu, iné obdobie."""
+    rows = dict(recorded())
+    second = next(m for f in rows["live/live_capture_2026-11-05.jsonl"] for m in f.markets
+                  if m.extra.get("label") == "2.pol" and m.semantics is not None)
+    first = next(m for f in rows["live/entities_snapshot + odds_snapshot + updates_tezt.jsonl"]
+                 for m in f.markets if m.type_id == "WINNER_HALFTIME" and m.extra.get("label") == "1.pol")
+    assert engine_market("basketball", second.semantics)[0] == "2h_h2h"
+    assert engine_market("basketball", first.semantics)[0] == "1h_h2h"
+    assert second.semantics != first.semantics
+    ours = Event("TipsportSK:8463369", "basketball", "NBL", "Cairns", "Illawarra",
+                 datetime.fromtimestamp(CAPTURE_AT), live=True)
+    for role, price in (("home", 2.0), ("draw", 3.5), ("away", 4.0)):
+        ours.add_quote("2h_h2h", role, Quote(INFO.bookmaker, price))
+    assert not testkit.surebets([ours], [testkit.rival(ours, "BookB",
+                                  {"1h_h2h": {"home": 99.0, "draw": 99.0, "away": 99.0}})])
+    assert testkit.surebets([ours], [testkit.rival(ours, "BookB",
+                              {"2h_h2h": {"home": 99.0, "draw": 99.0, "away": 99.0}})])
 
 
 # ------------------------------------------------------------------ adaptér

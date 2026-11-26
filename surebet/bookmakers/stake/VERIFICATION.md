@@ -48,6 +48,32 @@ Syntetické je všetko: stránky GraphQL odpovedí v node teste aj v `fixtures/p
 požiadavka na stake.com neprebehla. Celý `python -m surebet.tests` aj bránový E2E (Chrome + mock) spúšťa vedúci
 vetvy – v tejto zmene sa nespúšťali.
 
+### Zmena 26. 11. 2026 – audit pokrytia, fail-closed špecifikátory, dôkaz po riadkoch
+
+Žiadne nové pravidlo trhu sa nepridalo: v repozitári nie je ani jeden záznam reálnej odpovede stake.com
+(`fixtures/prematch.json` je syntetický, `fixtures/README.md`) a legacy `market_of` ani kolegový archív
+nie sú dôkaz o význame šablóny (`.omp/skills/bookmaker-integration/references/semantics.md`). Zmeny sú
+preto fail-closed a evidenčné:
+
+- `mapping.UNKNOWN_SPEC` – trh, ktorého špecifikátory nie sú presne tie doložené (`total`/`hcp` podľa
+  pravidla, `setnr=1`), ostáva bez významu (`semantics=None`), zozbieraný a viditeľný v Inšpektorovi.
+- `mapping._E` nesie presný odkaz `legacy: surebet/providers/stake.py:89-142 … unverified` a putuje do
+  `Market.extra["evidence"]`.
+- Ekvivalenčný test s legacy orákulom (`test_mapping_is_equivalent_to_the_legacy_oracle`): na každom
+  zaznamenanom trhu musí nové mapovanie dať ten istý kľúč a tie isté roly ako `market_of`; nové pravidlá
+  smú byť len prísnejšie.
+- COVERAGE.md „Sémantika trhov“ má dôkaz po riadkoch; INTEGRATION.md dopĺňa riadky `Market.status` a
+  `Fixture.home/away` (odkiaľ je `OPEN` a poradie domáci/hostia) a chýbajúci settlement profil.
+
+| Príkaz | Interpret | Výsledok (posledný riadok, rc) |
+|---|---|---|
+| `venv/bin/python -m surebet.bookmakers.stake.tests` | 3.11 | `Stake adaptér: OK – 26 testov` (rc 0); nové: `test_mapping_is_equivalent_to_the_legacy_oracle`, `test_mapping_refuses_undocumented_specifiers`, `test_rules_cover_exactly_the_collectors_template_table`, `test_overtime_regulation_and_scope_lookalikes_never_share_a_key` |
+| `venv314/bin/python -m surebet.bookmakers.stake.tests` | 3.14 | `Stake adaptér: OK – 26 testov` (rc 0) |
+| `venv/bin/python -m surebet.ingestion evidence stake` | 3.11 | tabuľka 1 záznamu: 6 zápasov / 24 trhov / 52 výberov, 21 s významom, do arbitráže 4 / 21 / 46 (rc 0) – počty sa zmenou nezmenili, žiadny zaznamenaný trh nemá nedoložený špecifikátor |
+| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .` | 3.11 | `OK: surebet/bookmakers/stake passes the integration gate` (rc 0, 7,9 s; `evidence rows: 1, stale: 0`, `inspector: contract + inspector E2E`) |
+
+Bez siete a bez behu proti stake.com; `python -m surebet.tests` (celý) spúšťa vedúci vetvy.
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
@@ -83,19 +109,28 @@ Kontrolný zoznam:
 
 - Tvar GraphQL odpovedí (`slugTournament.fixtureList`, `group.templates`, `specifiers`) – vychádza len zo
   zberača; zmena na strane stake.com sa prejaví prázdnym zoznamom.
-- Význam šablón 202 (len `setnr=1`), 60 (1. polčas), 19/20 (tímové totals) – prevzaté z legacy providera,
-  vlastné pravidlá stake.com NEOVERENÉ.
+- Význam šablón 202 (len `setnr=1`), 60 (1. polčas), 19/20 (tímové totals), 16/410/188 (čiara patrí
+  domácim) – prevzaté z legacy providera (`stake.py:89-142`), vlastné pravidlá stake.com NEOVERENÉ.
+  Skrátené telo zberača nemá mená výberov, takže čiara ani strana tímu sa z dát overiť nedajú.
 - `max_age=120 s` a cyklus 20 s – z legacy konfigurácie, nie z merania.
 - Zhoda turnajov s peerom cez normalizované mená a ±3 h – heuristika z legacy `targets()`; reálne
   správanie na živých menách NEOVERENÉ.
 - Stabilita slugu zápasu medzi ľahkým a plným čítaním – predpoklad z tvaru `f.slug`.
+- Vyhodnotenie (settlement) nemá pre Stake profil: `docs/settlement-profiles.md` ho neuvádza, preto je
+  každý pár so Stake `unverified` a nič sa nevynucuje. Chýbajúci dôkaz: riadky pravidiel stake.com
+  (riadny čas vs. predĺženie, skreč v tenise, odloženie, push) uložené v repozitári.
+- Overené *je* (oproti minulému auditu): `Market.status=OPEN` nie je predpoklad adaptéra – zberač
+  posiela len trhy `active` so všetkými aktívnymi výbermi a kurzom > 1 (`stake.mjs:56`); poradie
+  domáci/hostia určuje `teams{qualifier}` (`stake.mjs:47`), nie poradie v zozname.
 
 ## Obmedzenia a zostávajúca práca
 
 Integrácia **nie je pripravená na ostrú prevádzku**: chýba reálny beh proti stake.com (zákaz v tejto
 úlohe) a tým aj dôkaz, že zberač naozaj dostane ponuku a že mapovanie sedí na živé dáta.
 
-Ďalšie kroky: (1) spustiť prematch automat s otvorenou kartou stake.com a uložiť odpovede do
-`fixtures/`, (2) `python -m surebet.ingestion evidence stake` a porovnať počty s legacy `stake.py`,
-(3) zmerať reálne intervaly a čerstvosť, (4) overiť plán turnajov proti reálnym menám tímov,
-(5) zvážiť rozšírenie `KEEP`/`GROUPS` podľa toho, čo scanner potrebuje.
+Ďalšie kroky: (1) spustiť prematch automat s otvorenou kartou stake.com a uložiť **surové** odpovede
+(aj s `templates{name}` a `outcomes{name}`, nielen skrátené telo – práve mená sú dôkaz) do `fixtures/`,
+(2) `python -m surebet.ingestion evidence stake` a porovnať počty s legacy `stake.py`, (3) zmerať reálne
+intervaly a čerstvosť, (4) overiť plán turnajov proti reálnym menám tímov, (5) zvážiť rozšírenie
+`KEEP`/`GROUPS` podľa toho, čo scanner potrebuje, (6) z textu pravidiel stake.com doplniť settlement
+profil.

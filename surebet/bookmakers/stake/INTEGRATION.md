@@ -126,39 +126,50 @@ a rolí, plán turnajov z peerov a pravidlo najnovšieho capture.
 | `Fixture.max_age` | `120.0` | legacy `STAKE_MAX_AGE_SEC` (config.py) |
 | `Market.id` | `"<slug>:<šablóna>:<špecifikátory>"` | jedinečné v rámci zdroja (trace „zdroj\|trh\|výber“) |
 | `Market.type_id` | číslo šablóny | `stake.mjs` (`t.extId`) |
+| `Market.status` | vždy `OPEN` | `stake.mjs:56` posiela len trhy `active` so všetkými výbermi `active` a kurzom > 1 |
+| `Fixture.home/away` | podľa `teams{qualifier}` (nie poradie v zozname) | `stake.mjs:47` |
 | `Selection.id/name` | natívne `extId` | `stake.mjs` (payload nemá mená) |
 
 Tabuľka klasifikovaných trhov (`mapping.RULES`). Dôkaz je **len** legacy provider
 `surebet/providers/stake.py market_of` + jeho tabuľky rolí; vlastné pravidlá vyhodnotenia stake.com
-**NEOVERENÉ** (herný plán stake.com v repozitári nie je).
+**NEOVERENÉ** (herný plán stake.com v repozitári nie je). Stĺpec „legacy“ = riadok `market_of`, ktorý
+ten istý `Semantics` priradí; role sú z tabuliek `stake.py:34-39`.
 
-| Šport | Šablóna | `Semantics` | Role (extId) |
-|---|---|---|---|
-| soccer | 1 | winner/3/match/regulation | 1 home, 2 draw, 3 away |
-| soccer | 60 | winner/3/half1/regulation | 1/2/3 |
-| soccer | 10 | double_chance/3 | 9 1X, 10 12, 11 X2 |
-| soccer | 11 | draw_no_bet/2 | 4 home, 5 away |
-| soccer | 29 | btts/2 | 74 yes, 76 no |
-| soccer | 18 | totals/2/match/goals, `total` | 12 over, 13 under |
-| soccer | 68 | totals/2/half1/goals, `total` | 12/13 |
-| soccer | 19 | totals/2/match/goals side=home, `total` | 12/13 |
-| soccer | 20 | totals/2/match/goals side=away, `total` | 12/13 |
-| soccer | 16 | handicap/2/match/goals, `hcp` | 1714 home, 1715 away |
-| ice-hockey | 406 | winner/2/match/overtime | 4 home, 5 away |
-| ice-hockey | 1 | winner/3/match/regulation | 1/2/3 |
-| ice-hockey | 412 | totals/2/match/overtime/goals, `total` | 12/13 |
-| ice-hockey | 410 | handicap/2/match/overtime/goals, `hcp` | 1714/1715 |
-| tennis | 186 | winner/2/match/na | 4 home, 5 away |
-| tennis | 202 | winner/2/set1/na, len `setnr=1` | 4/5 |
-| volleyball | 186 | winner/2/match/na | 4/5 |
-| volleyball | 202 | winner/2/set1/na, len `setnr=1` | 4/5 |
-| volleyball | 314 | totals/2/match/na/sets, `total` | 12/13 |
-| volleyball | 188 | handicap/2/match/na/sets, `hcp` | 1714/1715 |
-| volleyball | 238 | totals/2/match/na/points, `total` | 12/13 |
+| Šport | Šablóna | `Semantics` | Role (extId) | legacy |
+|---|---|---|---|---|
+| soccer | 1 | winner/3/match/regulation | 1 home, 2 draw, 3 away | `stake.py:94` |
+| soccer | 60 | winner/3/half1/regulation | 1/2/3 | `stake.py:96` |
+| soccer | 10 | double_chance/3 | 9 1X, 10 12, 11 X2 | `stake.py:98` |
+| soccer | 11 | draw_no_bet/2 | 4 home, 5 away | `stake.py:100` |
+| soccer | 29 | btts/2 | 74 yes, 76 no | `stake.py:102` |
+| soccer | 18 | totals/2/match/goals, `total` | 12 over, 13 under | `stake.py:104-108` |
+| soccer | 68 | totals/2/half1/goals, `total` | 12/13 | `stake.py:104-108` |
+| soccer | 19 | totals/2/match/goals side=home, `total` | 12/13 | `stake.py:104-108` |
+| soccer | 20 | totals/2/match/goals side=away, `total` | 12/13 | `stake.py:104-108` |
+| soccer | 16 | handicap/2/match/goals, `hcp` | 1714 home, 1715 away | `stake.py:110` |
+| ice-hockey | 406 | winner/2/match/overtime | 4 home, 5 away | `stake.py:113` |
+| ice-hockey | 1 | winner/3/match/regulation | 1/2/3 | `stake.py:115` |
+| ice-hockey | 412 | totals/2/match/overtime/goals, `total` | 12/13 | `stake.py:117` |
+| ice-hockey | 410 | handicap/2/match/overtime/goals, `hcp` | 1714/1715 | `stake.py:119` |
+| tennis | 186 | winner/2/match/na | 4 home, 5 away | `stake.py:122` |
+| tennis | 202 | winner/2/set1/na, len `setnr=1` | 4/5 | `stake.py:124` |
+| volleyball | 186 | winner/2/match/na | 4/5 | `stake.py:122` |
+| volleyball | 202 | winner/2/set1/na, len `setnr=1` | 4/5 | `stake.py:124` |
+| volleyball | 314 | totals/2/match/na/sets, `total` | 12/13 | `stake.py:127` |
+| volleyball | 188 | handicap/2/match/na/sets, `hcp` | 1714/1715 | `stake.py:129` |
+| volleyball | 238 | totals/2/match/na/points, `total` | 12/13 | `stake.py:131` |
+
+Sada `(šport, šablóna)` sa musí presne zhodovať s tabuľkou `KEEP` zberača (`stake.mjs`) – stráži to test
+`test_rules_cover_exactly_the_collectors_template_table`; pravidlo pre šablónu, ktorú zberač neposiela,
+je mŕtvy riadok a naopak. Zhoda s legacy je overená orákulom: `test_mapping_is_equivalent_to_the_legacy_oracle`
+pustí `market_of` na každý zaznamenaný trh a žiada ten istý kľúč a tie isté roly; nové mapovanie smie byť
+len prísnejšie (neznámy špecifikátor), nikdy iné.
 
 Všetko ostatné (napr. `202` so `setnr=2`, iné šablóny s `collect_all`) sa zberie s `semantics=None` a
 dôvodom: `šablóna trhu nie je doložená v legacy providerovi`, `neočakávaná sada výberov pre túto šablónu`,
-`chýba čiara (total/hcp) v špecifikátoroch`, `špecifikátory nezodpovedajú doloženému tvaru trhu`.
+`chýba čiara (total/hcp) v špecifikátoroch`, `špecifikátory nezodpovedajú doloženému tvaru trhu`,
+`neznámy špecifikátor – varianta trhu nie je doložená` (špecifikátory musia byť presne tie doložené:
+`total`/`hcp` podľa pravidla alebo `setnr=1`; čokoľvek navyše = neznáma varianta).
 Čiara sa nepredfiltruje – neplatnú čiara odmietne `semantics.engine_market` (rovnaké správanie ako legacy).
 
 ## Konfigurácia, spustenie, testy
@@ -206,6 +217,14 @@ scanner cez `RemoteAdapter` z brány. Zberateľskú stranu spúšťa brána: `py
 - Len štyri športy; ostatné ponuky stake.com (basketbal, MMA, esporty…) sa nezbierajú.
 - Výbery nemajú mená (skrátené telo), takže `Selection.name` = `extId`; identita výberu je číselná.
 - Vyhodnotenie trhov je doložené len legacy tabuľkou; vlastné pravidlá stake.com NEOVERENÉ.
+- **Profil vyhodnotenia pre Stake chýba** (`docs/settlement-profiles.md` – 31 profilov bez Stake), takže
+  `settlement.pair_status` je pre každý pár so Stake `unverified` a tip nesie varovanie „Pravidlá
+  vyhodnotenia neboli overené“. Doplniť ho znamená doložiť v repozitári riadky pravidiel stake.com pre
+  riadny čas vs. predĺženie (hokej), skreč/odstúpenie (tenis), odloženie/zrušenie a push na celých
+  a štvrťových čiarach – dnes tam nie je ani jeden z nich, preto sa profil nevymýšľa.
+- Trh bez doložených špecifikátorov ostáva bez významu: pravidlá poznajú presne `total`/`hcp`/`setnr=1`.
+  Ak by reálne telo posielalo pri týchto šablónach ešte iný špecifikátor, trh sa nezahodí, len sa
+  neporovná (vidieť v `note` a v počtoch `unclassified`) – prvý reálny záznam to ukáže.
 - Čerstvosť je prevzatá z legacy konfigurácie (`stake_full_sec` 20 s, `max_age` 120 s, nové `stake_all_sec`
   600 s / `stake_full_batch` 12 / `stake_pages` 4 sú náš odhad); reálne intervaly a či `slugTournament.fixtureList`
   prijíma `offset` naživo NEOVERENÉ.

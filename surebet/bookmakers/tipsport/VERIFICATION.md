@@ -38,7 +38,7 @@ Demo prebehne (`Zápasov: 4`), ale `surebetov: 0`. Príčina je politika základ
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | CDP zdroj aj receiver vyžadujú Chrome kartu; rozsah zberu je nad záznamami, nie na živej stránke. |
 | Offline implementačná správnosť | OVERENÉ | 34 offline testov (12 natívnych + 22 CDP vrátane bulk pohľadov) a node testy zberača pokrývajú mapovanie, kontinuitu, čerstvosť, odmietnutia, most, arbitráž, zámok producenta aj poradie/tempo bulk požiadaviek; `check_integration.py tipsport --inspector .` rc 0. |
 | Reálny PREMATCH zber | NEOVERENÉ | Záznamy dokazujú tvary a počty (detail 14/40, ponuky 16–105 buniek), nie kontinuitu ani živé ceny. |
-| Reálny LIVE zber | NEOVERENÉ | Dve zaznamenané LIVE relácie (35/104/215 a 67/207/425 kurzov do arbitráže), žiadny živý beh. |
+| Reálny LIVE zber | NEOVERENÉ | Dve zaznamenané LIVE relácie (35/104/215 a 67/209/429 kurzov do arbitráže), žiadny živý beh. |
 | Komplexné pokrytie dostupnej ponuky | NESPLNENÉ | LIVE snímka LMEG má 2–6 trhov z desiatok deklarovaných `countEventTables`; CDP zoznam je len prvý tab a prvá stránka; bulk pohľady nesú ceny, ale bez sémantiky a bez `complete`. Medzery sú vykázané v `gaps`. |
 | Zostávajúce neoverené správanie | kontinuita predzápasových detailov, `pagination.nextPage`, význam `count`, prechod PREMATCH→LIVE s tým istým `matchId` | Overí sa dvoma po sebe idúcimi detailmi toho istého zápasu proti živej stránke a porovnaním `matchId` medzi zdrojmi. |
 

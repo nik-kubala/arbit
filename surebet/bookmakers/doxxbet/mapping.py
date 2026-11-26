@@ -7,7 +7,7 @@ import math
 import re
 from zoneinfo import ZoneInfo
 
-from ...ingestion.contract import (CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, MATCH, NOT_APPLICABLE, OPEN, OVERTIME,
+from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, MATCH, NOT_APPLICABLE, OPEN, OVERTIME,
                                    REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection, Semantics)
 
 # ID a názvy z menu-prematch.json.gz; neznáme športy sa nefiltrujú.
@@ -35,11 +35,26 @@ RULES = {
     "uf:18@53": ("fixtures/detail-hockey.json.gz: uf:18 „Počet gólov X“ bez ToolTip vedľa uf:412 „Počet gólov X "
                  "(Konečný výsledok)“ s ToolTip vrátane predĺženia pre tie isté čiary; ParamLimit 'ako X' = názov, "
                  "TipType 1=Viac/2=Menej"),
+    "uf:219@50": ("fixtures/offers-prematch.json.gz + offers-live.json.gz: uf:219 DUO s názvom „Výsledok (Vrátane "
+                  "predĺženia)“ a tipmi 1/2; v tom istom zázname nesie ten istý zápas riadny čas osobitným uf:1 TRIO "
+                  "s tipom X, takže predĺženie je práve uf:219 (basketbalový víťaz vrátane predĺženia)"),
+    "uf:443@53": ("fixtures/detail-hockey.json.gz: uf:443 TRIO „3. Tretina - Výsledok“ s tipmi 1/X/2 a 1X/12/X2; "
+                  "obdobie je v názve trhu a ten istý detail nesie zápasové uf:1 aj predĺženie uf:406"),
+    "uf:459@53": ("fixtures/detail-hockey.json.gz: uf:459 DUO „3. Tretina - Výsledok bez remízy“ s ToolTip „Ak "
+                  "udalosť skončí remízou, stávky sú anulované“ a tipmi 1/2"),
+    "uf:446@53": ("fixtures/detail-hockey.json.gz: uf:446 DUO „3. Tretina - Počet gólov 1“/„… 2“ s ParamLimit "
+                  "„ako 1“/„ako 2“ rovným čiare z názvu, TipType 1=Viac/2=Menej"),
+    "uf:452@53": ("fixtures/detail-hockey.json.gz: uf:452 DUO „3. Tretina - Oba tímy dajú gól“, TipType 1=Áno/2=Nie"),
 }
 _SET_SPORTS = frozenset(("58", "55", "82"))        # tenis, volejbal, stolný tenis: bez remízy aj predĺženia
 _TRIO = {"1": "home", "X": "draw", "2": "away"}
 _DOUBLE = {"1X": "1X", "12": "12", "X2": "X2"}
 _DUO = {"1": "home", "2": "away"}
+_DNB_TOOLTIP = "Ak udalosť skončí remízou, stávky sú anulované"
+# Úsek hokeja: obdobie je v názve trhu („3. Tretina - …“). Záznam má len 3. tretinu, vzor je pre 1.–3. rovnaký;
+# typ musí sedieť s názvom, inak trh ostáva bez významu.
+_SEGMENT = re.compile(r"^([123])\. Tretina - (.+)$")
+_PERIODS = {"1": "period1", "2": "period2", "3": "period3"}
 _LOCAL_ZONE = ZoneInfo("Europe/Bratislava")
 _TOTAL_LINE = re.compile(r"^ako\s+(\d+(?:\.\d+)?)$")
 _NAME_TOTAL = re.compile(r"^Počet gólov\s+(\d+(?:\.\d+)?)\s+\(Konečný výsledok\)$")
@@ -70,11 +85,25 @@ def event_identity(event: dict) -> tuple[str, str, str]:
             " ".join(str(event.get("EventName") or "").split()))
 
 
+def _labelled(odds: list[dict], labels: dict, table: dict[str, str]) -> dict[str, str] | None:
+    """OddsID -> rola podľa dvojice (natívny kód, názov tipu), presne dva výbery."""
+    if len(odds) != 2:
+        return None
+    roles: dict[str, str] = {}
+    for odd in odds:
+        pair = (str(odd.get("TipType", "")), str(_label(labels, "TP", odd.get("TipID")).get("Name") or ""))
+        role = table.get(pair)
+        if role is None:
+            return None
+        roles[str(odd["OddsID"])] = role
+    return roles if set(roles.values()) == set(table.values()) else None
+
+
 def _parse_total(raw: dict, odds: list[dict], labels: dict, scope: str) -> tuple[Semantics, dict[str, str]] | None:
     """Hokejové počty gólov: uf:412 s explicitným OT tooltipom (predĺženie), uf:18 bez neho (riadny čas).
     Čiara z ParamLimit sa musí zhodovať s názvom a tipy musia byť presne 1=Viac / 2=Menej."""
     tooltip, title_re = (OVERTIME_TOOLTIP, _NAME_TOTAL) if scope == OVERTIME else (None, _NAME_TOTAL_RT)
-    if raw.get("BetType") != "DUO" or (raw.get("ToolTip") or None) != tooltip or len(odds) != 2:
+    if raw.get("BetType") != "DUO" or (raw.get("ToolTip") or None) != tooltip:
         return None
     param = _TOTAL_LINE.match(str(raw.get("ParamLimit") or "").strip())
     title = title_re.match(str(raw.get("ChanceTypeName") or "").strip())
@@ -83,19 +112,8 @@ def _parse_total(raw: dict, odds: list[dict], labels: dict, scope: str) -> tuple
     line = float(param.group(1))
     if not math.isfinite(line) or line != float(title.group(1)):
         return None
-    roles: dict[str, str] = {}
-    for odd in odds:
-        code = str(odd.get("TipType", ""))
-        label = str(_label(labels, "TP", odd.get("TipID")).get("Name") or "")
-        if code == "1" and label == "Viac":
-            roles[str(odd["OddsID"])] = "over"
-        elif code == "2" and label == "Menej":
-            roles[str(odd["OddsID"])] = "under"
-        else:
-            return None
-    if set(roles.values()) != {"over", "under"}:
-        return None
-    return Semantics(TOTALS, 2, MATCH, scope, "goals", line=line), roles
+    roles = _labelled(odds, labels, {("1", "Viac"): "over", ("2", "Menej"): "under"})
+    return (Semantics(TOTALS, 2, MATCH, scope, "goals", line=line), roles) if roles else None
 
 
 def _coded(odds: list[dict], table: dict[str, str]) -> dict[str, str] | None:
@@ -106,10 +124,51 @@ def _coded(odds: list[dict], table: dict[str, str]) -> dict[str, str] | None:
     return {str(odd["OddsID"]): table[str(odd.get("TipType"))] for odd in odds}
 
 
+def _result_split(odds: list[dict], period: str) -> list[tuple[Semantics, dict[str, str]]] | None:
+    """1X2 TRIO -> víťaz (presne 1/X/2) a dvojtip (presne 1X/12/X2) ako dva významy.
+    Chýbajúce dvojtipy (dve LIVE basketbalové udalosti v zázname) význam víťaza nezrušia; neznámy kód áno."""
+    codes = [str(odd.get("TipType", "")) for odd in odds]
+    if len(codes) != len(set(codes)) or not _TRIO.keys() <= set(codes) or set(codes) - {*_TRIO, *_DOUBLE}:
+        return None
+    winner = {str(odd["OddsID"]): _TRIO[str(odd["TipType"])] for odd in odds if str(odd["TipType"]) in _TRIO}
+    double = {str(odd["OddsID"]): _DOUBLE[str(odd["TipType"])] for odd in odds if str(odd["TipType"]) in _DOUBLE}
+    out = [(Semantics(WINNER, 3, period, REGULATION), winner)]
+    if len(double) == len(_DOUBLE):
+        out.append((Semantics(DOUBLE_CHANCE, 3, period, REGULATION), double))
+    return out
+
+
+def _segment(raw: dict, odds: list[dict], labels: dict) -> list[tuple[str, Semantics, dict[str, str]]]:
+    """Hokejový úsek („N. Tretina - …“): obdobie z názvu, natívny typ sa musí zhodovať s názvom trhu."""
+    match = _SEGMENT.match(str(raw.get("ChanceTypeName") or "").strip())
+    if not match:
+        return []
+    period, rest = _PERIODS[match.group(1)], match.group(2)
+    type_id, bet, quiet = raw.get("ChanceTypeID"), raw.get("BetType"), not raw.get("ToolTip")
+    if type_id == "uf:443" and rest == "Výsledok" and bet == "TRIO" and quiet:
+        parts = _result_split(odds, period)
+        return [("uf:443@53", *part) for part in parts] if parts else []
+    if type_id == "uf:459" and rest == "Výsledok bez remízy" and bet == "DUO" \
+            and raw.get("ToolTip") == _DNB_TOOLTIP and (roles := _coded(odds, _DUO)):
+        return [("uf:459@53", Semantics(DRAW_NO_BET, 2, period, REGULATION), roles)]
+    if type_id == "uf:452" and rest == "Oba tímy dajú gól" and bet == "DUO" and quiet:
+        roles = _labelled(odds, labels, {("1", "Áno"): "yes", ("2", "Nie"): "no"})
+        return [("uf:452@53", Semantics(BTTS, 2, period, REGULATION), roles)] if roles else []
+    if type_id == "uf:446" and bet == "DUO" and quiet and (title := _NAME_TOTAL_RT.match(rest)):
+        param = _TOTAL_LINE.match(str(raw.get("ParamLimit") or "").strip())
+        line = float(title.group(1))
+        roles = _labelled(odds, labels, {("1", "Viac"): "over", ("2", "Menej"): "under"})
+        if param and roles and float(param.group(1)) == line:
+            return [("uf:446@53", Semantics(TOTALS, 2, period, REGULATION, "goals", line=line), roles)]
+    return []
+
+
 def _classify(raw: dict, odds: list[dict], labels: dict, sport_id: str) -> list[tuple[str, Semantics, dict[str, str]]]:
     """(kľúč dôkazu, význam, OddsID -> rola) pre každý doložený význam natívneho trhu; [] = neklasifikovaný.
     Spojený 1X2 + dvojtip (uf:1) dá dva významy nad disjunktnými výbermi."""
     type_id, bet = raw.get("ChanceTypeID"), raw.get("BetType")
+    if sport_id == "53" and _SEGMENT.match(str(raw.get("ChanceTypeName") or "").strip()):
+        return _segment(raw, odds, labels)          # názov hlási úsek: zápasové pravidlá sa nesmú uplatniť
     if raw.get("ParamLimit") and type_id not in ("uf:18", "uf:412"):
         return []
     if sport_id == "53" and type_id == "uf:406" and bet == "DUO" and raw.get("ToolTip") == OVERTIME_TOOLTIP:
@@ -119,17 +178,16 @@ def _classify(raw: dict, odds: list[dict], labels: dict, sport_id: str) -> list[
         parsed = _parse_total(raw, odds, labels, OVERTIME if type_id == "uf:412" else REGULATION)
         return [(f"{type_id}@53" if type_id == "uf:18" else type_id, *parsed)] if parsed else []
     if sport_id == "53" and type_id == "uf:11" and bet == "DUO" and not raw.get("ParamLimit") \
-            and str(raw.get("ToolTip") or "").startswith("Ak udalosť skončí remízou, stávky sú anulované"):
+            and str(raw.get("ToolTip") or "").startswith(_DNB_TOOLTIP):
         roles = _coded(odds, _DUO)
         return [("uf:11@53", Semantics(DRAW_NO_BET, 2, MATCH, REGULATION), roles)] if roles else []
     if sport_id in ("53", "50") and type_id == "uf:1" and bet == "TRIO" and not raw.get("ToolTip"):
-        winner = {o: r for o, r in (_coded(odds, {**_TRIO, **_DOUBLE}) or {}).items() if r in _TRIO.values()}
-        if not winner:
-            return []
-        double = {str(odd["OddsID"]): _DOUBLE[str(odd["TipType"])] for odd in odds if str(odd["TipType"]) in _DOUBLE}
-        key = f"uf:1@{sport_id}"
-        return [(key, Semantics(WINNER, 3, MATCH, REGULATION), winner),
-                (key, Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION), double)]
+        parts = _result_split(odds, MATCH)
+        return [(f"uf:1@{sport_id}", *part) for part in parts] if parts else []
+    if sport_id == "50" and type_id == "uf:219" and bet == "DUO" and not raw.get("ToolTip") \
+            and str(raw.get("ChanceTypeName") or "").strip() == "Výsledok (Vrátane predĺženia)" \
+            and (roles := _coded(odds, _DUO)):
+        return [("uf:219@50", Semantics(WINNER, 2, MATCH, OVERTIME), roles)]
     if sport_id in _SET_SPORTS and type_id == "uf:186" and bet == "DUO" and not raw.get("ToolTip"):
         roles = _coded(odds, _DUO)
         return [("uf:186", Semantics(WINNER, 2, MATCH, NOT_APPLICABLE), roles)] if roles else []

@@ -62,6 +62,23 @@ E_RANGE_TEAM = (f"{_HP} čl. 11/8/h; názov typu = presné meno tímu zo zápasu
                 f"17. 11. 2026: kurz „0“ == kurz „<tím> celkový počet gólov“ „Pod (0.5)“ v 19 domácich "
                 f"+ 19 hosťujúcich trhoch")
 E_TEAM = f"{E_COUNT}; názov typu = presné meno tímu zo zápasu (legacy surebet/providers/tipos.py:312)"
+# Tímový počet gólov/bodov v úseku: úsek z predpony názvu typu, tím = presné meno zo zápasu (ako 27/28).
+# Záznamy 17. 11. 2026: hokej 430 = prvý uvedený tím (domáci) v 11/11 trhoch, 431 = druhý, 438/439 = 2. tretina,
+# 441/442 = 3. tretina; basketbal 194 = prvý uvedený tím v 33/33 trhoch, 195 = druhý.
+E_PERIOD_TEAM = f"{E_PART}; {E_TEAM}; záznamy 17. 11. 2026: 430/438/441 = domáci, 431/439/442 = hostia" \
+                f" (11/11 trhov na typ), 194 = domáci, 195 = hostia (33/33 trhov)"
+# Hráčsky počet gemov = počet gemov, ktoré hráč získa (tímový počet pre jednotlivca). Záznamy 17. 11. 2026:
+# 170 = prvý uvedený hráč v 27/27 trhoch, 171 = druhý; čiara hráča A + hráča B leží v rozsahu čiar
+# „Celkový počet gemov“ (typ 4) v 11/11 zápasoch.
+E_PLAYER_GAMES = (f"{E_COUNT}; názov typu = presné meno hráča zo zápasu (ako tímové typy 27/28); záznamy "
+                  f"17. 11. 2026: 170 = prvý uvedený hráč (27/27 trhov), 171 = druhý, čiara A + B v rozsahu "
+                  f"čiar „Celkový počet gemov“ (typ 4) v 11/11 zápasoch")
+E_HTFT = (f"{_HP} čl. 11 písm. e (výsledok časti zápasu) + čl. 11 (dva/tri výsledky): 9 výsledkov = výsledok"
+          f" 1. polčasu × výsledok zápasu; záznamy 17. 11. 2026: marginály 9 kombinácií sa rovnajú samostatnému"
+          f" 1. polčasu (typ 64) a zápasu (typ 19) do 3,0 p. b. v 34/34 trhoch (19 futbal, 15 hádzaná)")
+E_MARGIN_QUARTER = (f"{E_PART}; {E_MARGIN}; štvrtina nemôže mať predĺženie; záznamy 17. 11. 2026: kurz"
+                    f" „Tím 1 o 3+“ je lacnejší než „Tím 2 o 3+“ presne vtedy, keď je domáci favorit typu 19"
+                    f" (11/11 trhov)")
 _EHC = re.compile(r"^(tím 1|tím 2) ?\((\d+):(\d+)\)$|^x \((\d+):(\d+)\)$")  # „Tím 1(0:1)“/„X (0:1)“/„Tím 2 (0:1)“
 E_EH = "európsky handicap: herný plán čl. 11 písm. c; záznamy 17. 11. 2026 – kurz „Tím 1(a:b)“ je" \
        " lacnejší než 1X2 „1“ vždy, keď a > b (domáci dostáva −(b−a)), a drahší, keď a < b;" \
@@ -91,6 +108,9 @@ E_COMBO = (f"{_HP} čl. 11: opis ponuky; {E_3WAY}; {E_COUNT}; kombinovaný trh =
            "BetBuilder), kombinácie sú jeho výsledky (čl. 14/2a, 14/7)")
 E_COMBO_BTTS = f"{E_COMBO}; {E_BTTS}"
 E_COMBO_PART = f"{E_COMBO}; {E_PART}"
+E_COMBO_PART_POINTS = (f"{E_COMBO_PART}; záznamy 17. 11. 2026 basketbal: marginály 6 kombinácií („Tím 1 a pod"
+                       f" (43.5)“ …) sa rovnajú samostatnému „1. štvrtina“ (typ 187) do 1,9 p. b. a „1. štvrtina -"
+                       f" Počet bodov“ (243–246) pri tej istej čiare do 0,2 p. b. v 20/20 trhoch")
 # Kurzová konzistencia záznamov (tests.test_combo_price_consistency): marginála normalizovaných implied
 # pravdepodobností kombinovaného trhu = samostatný trh toho istého zápasu (1/X/2, počet gólov pri tej istej čiare,
 # BTTS, polčasy) do 3,1 p. b. vo všetkých zaznamenaných trhoch; prehodené strany alebo nad/pod dajú 87–89 p. b.
@@ -366,6 +386,37 @@ RULES: dict[tuple[str, str], Rule] = {
     ("28", "484"): _c(E_COMBO_PART, "1. polčas / zápas a počet gólov", _w("half1"), _w(), _t("goals")),
     ("28", "485"): _c(E_COMBO_PART, "1. polčas / zápas a počet gólov v 1. polčase", _w("half1"), _w(),
                       _t("goals", "half1")),
+    # --- nové 2026-11-26: tímové počty v úseku, hráčske gemy, počet setov, polčas/zápas, rozdiel štvrtiny
+    ("31", "430"): _r(TOTALS, 2, E_PERIOD_TEAM, "{p}. tretina - {home} počet gólov", shape=OVER_UNDER,
+                      period="period{p}", unit="goals", side="home"),
+    ("31", "431"): _r(TOTALS, 2, E_PERIOD_TEAM, "{p}. tretina - {away} počet gólov", shape=OVER_UNDER,
+                      period="period{p}", unit="goals", side="away"),
+    ("31", "438"): _r(TOTALS, 2, E_PERIOD_TEAM, "{p}. tretina - {home} počet gólov", shape=OVER_UNDER,
+                      period="period{p}", unit="goals", side="home"),
+    ("31", "439"): _r(TOTALS, 2, E_PERIOD_TEAM, "{p}. tretina - {away} počet gólov", shape=OVER_UNDER,
+                      period="period{p}", unit="goals", side="away"),
+    ("31", "441"): _r(TOTALS, 2, E_PERIOD_TEAM, "{p}. tretina - {home} počet gólov", shape=OVER_UNDER,
+                      period="period{p}", unit="goals", side="home"),
+    ("31", "442"): _r(TOTALS, 2, E_PERIOD_TEAM, "{p}. tretina - {away} počet gólov", shape=OVER_UNDER,
+                      period="period{p}", unit="goals", side="away"),
+    ("5", "194"):  _r(TOTALS, 2, E_PERIOD_TEAM, "{p}. štvrtina - {home} počet bodov", shape=OVER_UNDER,
+                      period="quarter{p}", unit="points", side="home"),
+    ("5", "195"):  _r(TOTALS, 2, E_PERIOD_TEAM, "{p}. štvrtina - {away} počet bodov", shape=OVER_UNDER,
+                      period="quarter{p}", unit="points", side="away"),
+    ("5", "497"):  _r(MARGIN, 1, E_MARGIN_QUARTER, "1. štvrtina - víťazný rozdiel", shape=INTERVALS,
+                      period="quarter1", unit="points"),
+    ("2", "170"):  _r(TOTALS, 2, E_PLAYER_GAMES, "{home} počet gemov", shape=OVER_UNDER, scope=NOT_APPLICABLE,
+                      unit="games", side="home"),
+    ("2", "171"):  _r(TOTALS, 2, E_PLAYER_GAMES, "{away} počet gemov", shape=OVER_UNDER, scope=NOT_APPLICABLE,
+                      unit="games", side="away"),
+    ("2", "350"):  _r(TOTALS, 2, f"{E_SETS}; rovnaký natívny typ 350 ako volejbal „Počet setov“",
+                      "počet setov", shape=OVER_UNDER, scope=NOT_APPLICABLE, unit="sets"),
+    ("5", "2370"): _c(E_COMBO_PART_POINTS, "1. štvrtina - výsledok a počet bodov", _w("quarter1"),
+                      _t("points", "quarter1")),
+    ("5", "2372"): _c(E_COMBO_PART_POINTS, "1. polčas - výsledok a počet bodov", _w("half1"),
+                      _t("points", "half1")),
+    ("28", "46"):  _c(E_HTFT, "1. polčas / zápas", _w("half1"), _w()),
+    ("54", "46"):  _c(E_HTFT, "1. polčas / zápas", _w("half1"), _w()),
 }
 KNOWN_UNMAPPED: dict[str, str] = {
     "27": "góly/body jedného tímu mimo futbalu/hokeja/hádzanej/volejbalu: scanner nimi porovnáva len"
@@ -385,6 +436,9 @@ KNOWN_UNMAPPED: dict[str, str] = {
     "481": "presný výsledok polčasu/zápasu v kombinácii – scanner presné skóre neporovnáva",
     "26": "prvý gól a výsledok – scanner poradie gólov neporovnáva",
     "45": "presný výsledok – scanner presné skóre neporovnáva",
+    "33": "nepár/pár počet gólov/bodov – scanner párnosť neporovnáva",
+    "173": "presný počet setov – interval v setoch scanner neporovnáva (2-rozmerný výsledok)",
+    "496": "bodový medzník („N. bod“) – scanner ho neporovnáva",
 }
 UNVERIFIED = "typ trhu nie je overený"
 

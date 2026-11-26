@@ -567,6 +567,88 @@ def test_new_market_families():
         assert sem is None and roles == {} and note == why, (sem, note, why)
 
 
+def test_period_team_totals_and_htft():
+    """Pravidlá 2026-11-26: tímový počet v tretine/štvrtine, gemy hráča, počet setov, polčas/zápas, rozdiel
+    1. štvrtiny. Zaznamenaný trh -> presný kľúč scannera; trh iného významu (iná strana/obdobie, jednosmerný
+    počet, presný počet setov) -> bez významu."""
+    def key(f, m):
+        return engine_market(f.sport, m.semantics)[0]
+
+    # hokej: tímové góly v tretine – obdobie z predpony názvu, strana z natívneho typu 430/438/441 vs 431/439/442
+    for tid, side, per in (("430", "home", 1), ("431", "away", 1), ("438", "home", 2), ("439", "away", 2),
+                           ("441", "home", 3), ("442", "away", 3)):
+        f, m = _first(tid, "31")
+        assert (m.semantics.family, m.semantics.side, m.semantics.period, m.semantics.unit,
+                m.semantics.scope) == (TOTALS, side, f"period{per}", "goals", REGULATION), (tid, m.semantics)
+        assert key(f, m).startswith(f"{side}_p{per}_totals_"), (tid, key(f, m))
+    # šesť rôznych trhov: tretiny ani strany sa medzi sebou neporovnávajú
+    assert len({key(*_first(t, "31")) for t in ("430", "431", "438", "439", "441", "442")}) == 6
+    assert not key(*_first("430", "31")).startswith("home_rt_totals")      # nie je tímový počet za zápas
+
+    # basketbal: body tímu v 1. štvrtine (194 domáci, 195 hostia) a rozdiel 1. štvrtiny
+    for tid, side in (("194", "home"), ("195", "away")):
+        f, m = _first(tid, "5")
+        assert (m.semantics.side, m.semantics.period, m.semantics.unit) == (side, "quarter1", "points"), tid
+        assert key(f, m).startswith(f"{side}_q1_pts_totals_"), (tid, key(f, m))
+    f, m = _first("497", "5")
+    assert m.semantics.period == "quarter1" and key(f, m) == "q1_pts_margin", key(f, m)
+    assert {s.name: s.role for s in m.selections} == {"Tím 1 o 3+": "3:", "Tím 2 o 3+": ":-3", "Iný": None}
+
+    # tenis: gemy hráča (170 prvý uvedený, 171 druhý) a počet setov
+    for tid, side in (("170", "home"), ("171", "away")):
+        f, m = _first(tid, "2")
+        assert (m.semantics.side, m.semantics.unit, m.semantics.period) == (side, "games", MATCH), tid
+        assert key(f, m).startswith(f"{side}_games_totals_"), (tid, key(f, m))
+    f, m = _first("350", "2")
+    assert key(f, m) == "sets_totals_2.5" and m.semantics.unit == "sets", key(f, m)
+
+    # basketbal: výsledok a počet bodov v úseku (kombinácia 3 × 2); handicap × počet sa vyjadriť nedá
+    f, m = _first("2370", "5")
+    assert key(f, m).startswith("x:q1_h2h&q1_pts_totals_") and m.semantics.way == 6, key(f, m)
+    assert len(m.selections) == 6
+    f, m = _first("2372", "5")
+    assert key(f, m).startswith("x:1h_h2h&1h_pts_totals_") and m.semantics.way == 6, key(f, m)
+
+    # polčas / zápas = 9 kombinácií výsledku 1. polčasu a zápasu (hádzaná s riadnym časom zápasu)
+    f, m = _first("46", "28")
+    assert key(f, m) == "x:1h_h2h&h2h" and m.semantics.way == 9 and len(m.selections) == 9, key(f, m)
+    f, m = _first("46", "54")
+    assert key(f, m) == "x:1h_h2h&h2h_regtime" and len(m.selections) == 9, key(f, m)
+    assert {s.role for s in m.selections} == {"home+home", "home+draw", "home+away", "draw+home", "draw+draw",
+                                             "draw+away", "away+home", "away+draw", "away+away"}
+
+    # ------------- negatíva: pozmenené skutočné trhy
+    f, m = _first("430", "31")
+    odds = [{"TipID": s.id, "Name": s.name} for s in m.selections]
+
+    def cls(type_id, name, odds, sport="31", teams=("Slovan Bratislava", "Banská Bystrica")):
+        return mapping.classify(sport, type_id, name, odds, *teams)
+
+    # meno druhého tímu pri type domácich: strana sa nikdy neodvodí z názvu iného typu
+    assert cls("430", f"1. tretina - {f.away} počet gólov", odds) == (None, {}, "názov typu trhu nesedí s pravidlom")
+    # „Nad (0.5)“/„Pod (1.5)“ = rôzne čiary; jednosmerný trh (len „Nad“) sa neporovnáva
+    assert cls("430", m.name, [{"TipID": "a", "Name": "Nad (0.5)"}, {"TipID": "b", "Name": "Pod (1.5)"}]) == \
+        (None, {}, "chýba strana alebo rôzne čiary")
+    assert cls("430", m.name, odds[:1]) == (None, {}, "chýba strana alebo rôzne čiary")
+    # štvrťinový tímový počet neprijme polčasový názov a naopak (obdobie je v názve typu)
+    assert cls("194", "1. polčas - Slovan Bratislava počet bodov", odds, sport="5") == \
+        (None, {}, "názov typu trhu nesedí s pravidlom")
+    assert cls("69", "1. štvrtina - Počet bodov", odds, sport="5") == (None, {}, "názov typu trhu nesedí s pravidlom")
+    # počet setov musí byť nad/pod; presný počet setov (typ 173) ostáva bez významu
+    assert cls("350", "Počet setov", _odds(["Pod (2.5)"]), sport="2") == (None, {}, "chýba strana alebo rôzne čiary")
+    exact = next(m for f in dict(recorded())["events_2.json.gz"] for m in f.markets if m.type_id == "173")
+    assert exact.semantics is None and "presný počet setov" in exact.note, exact.note
+    # polčas / zápas: kombinácia s neznámym tokenom sa nespracuje, basketbal (predĺženie) ostáva bez významu
+    assert cls("46", "1. polčas / zápas", _odds(["Tím 1 / Remíza", "Tím 2 / Tím 2"]), sport="28") == \
+        (None, {}, "neočakávané výsledky")
+    assert cls("46", "1. polčas / zápas", _odds(["Tím 1 / Tím 1 / Tím 2"]), sport="54") == \
+        (None, {}, "neočakávané výsledky")
+    basket = dict(recorded())["events_5.json.gz"]
+    assert all(m.semantics is None for f in basket for m in f.markets if m.type_id == "46")
+    # handicap × počet bodov (2371/2373): kombinácia s handicapom nemá kľúč scannera
+    assert all(m.semantics is None for f in basket for m in f.markets if m.type_id in ("2371", "2373"))
+
+
 def test_intervals_dnb_dc_markets():
     """Nové intervalové/DNB/dvojtipové pravidlá 2026-11-24: zaznamenané trhy -> presné Semantics, roly
     „od:do“ a kľúč scannera; reziduálny výber bez roly; pozmenené trhy -> bez významu s dôvodom."""
@@ -1623,6 +1705,13 @@ def test_valid_arbitrage_and_false_positives():
                   if any(m.type_id == "64" and m.semantics for m in f.markets))
     first_half = next(m for m in soccer.markets if m.type_id == "64")
     assert first_half.semantics.period == "half1" and first_half.semantics.family == WINNER
+    # tímové góly v tretine: pár vznikne len s tou istou tretinou a stranou (nie s 2. tretinou, hosťami ani zápasom)
+    assert tipos.markets["home_p1_totals_0.5"]["over"][0].price == 1.4
+    assert len(testkit.surebets([tipos], [testkit.rival(tipos, "Rival", {"home_p1_totals_0.5": {"under": 4.0}},
+                                                      updated=now)])) == 1
+    for other in ("away_p1_totals_0.5", "home_p2_totals_0.5", "home_rt_totals_0.5"):
+        assert {sb.market for sb in testkit.surebets(
+            [tipos], [testkit.rival(tipos, "Rival", {other: {"under": 4.0}}, updated=now)])} <= {other}, other
 
 
 def test_equivalence_with_legacy_source():

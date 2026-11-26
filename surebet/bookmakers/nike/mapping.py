@@ -37,18 +37,36 @@ class Rule:
 
 
 _OUTCOME = f"{PLAN} §8.2.1–2, §15.1; natívne kódy tipov"
+_OUTCOME_H2 = f"{_OUTCOME}; `markets[].name` záznamu: 374 = '2.polčas'"
 _DNB = f"{PLAN} §14 bod 10: pri remíze je výherný kurz 1,00"
+_DNB_H1 = f"{_DNB}; `markets[].name` záznamu: 657 = 'Bez remízy 1.pol.'"
+_DNB_H2 = f"{_DNB}; `markets[].name` záznamu: 658 = 'Bez remízy 2.pol.'"
 _GOALS = f"{PLAN} §15.1; betParams a popis tipov dokazujú čiaru a rozsah"
+_GOALS_H1 = f"{_GOALS}; `markets[].name` záznamu: 507 = 'Počet gólov 1.polčas'"
+_GOALS_H2 = f"{_GOALS}; `markets[].name` záznamu: 508 = 'Počet gólov 2. polčas'"
+_TEAM_HOME = f"{_GOALS}; `markets[].name` záznamu: 623 = 'Počet gólov dom.'"
+_TEAM_AWAY = f"{_GOALS}; `markets[].name` záznamu: 624 = 'Počet gólov hos.'"
+_TEAM_H1 = f"{_GOALS}; `markets[].name` záznamu: 4393/4396 = '1.polčas počet gólov prvý/druhý tím'"
+_TEAM_H2 = f"{_GOALS}; `markets[].name` záznamu: 4395/4397 = '2.polčas počet gólov prvý/druhý tím'"
+_AH = f"{PLAN} §14.3; betParams a opačné čiary účastníkov"
 RULES = {
     "361": Rule(WINNER, _RESULT, _OUTCOME, double=True),
+    "374": Rule(WINNER, _RESULT, _OUTCOME_H2, "half2", double=True),
     "223": Rule(WINNER, _RESULT, _OUTCOME, "half1", double=True),
     "627": Rule(DRAW_NO_BET, _TEAMS, _DNB),
+    "657": Rule(DRAW_NO_BET, _TEAMS, _DNB_H1, "half1"),
+    "658": Rule(DRAW_NO_BET, _TEAMS, _DNB_H2, "half2"),
     "122": Rule(BTTS, _GOAL, _GOALS),
     "3675": Rule(TOTALS, _TOTAL, _GOALS),
-    "507": Rule(TOTALS, _TOTAL, _GOALS, "half1"),
-    "623": Rule(TOTALS, _TOTAL, _GOALS, side="home"),
-    "624": Rule(TOTALS, _TOTAL, _GOALS, side="away"),
-    "458": Rule(HANDICAP, _TEAMS, f"{PLAN} §14.3; betParams a opačné čiary účastníkov"),
+    "507": Rule(TOTALS, _TOTAL, _GOALS_H1, "half1"),
+    "508": Rule(TOTALS, _TOTAL, _GOALS_H2, "half2"),
+    "623": Rule(TOTALS, _TOTAL, _TEAM_HOME, side="home"),
+    "624": Rule(TOTALS, _TOTAL, _TEAM_AWAY, side="away"),
+    "4393": Rule(TOTALS, _TOTAL, _TEAM_H1, "half1", side="home"),
+    "4396": Rule(TOTALS, _TOTAL, _TEAM_H1, "half1", side="away"),
+    "4395": Rule(TOTALS, _TOTAL, _TEAM_H2, "half2", side="home"),
+    "4397": Rule(TOTALS, _TOTAL, _TEAM_H2, "half2", side="away"),
+    "458": Rule(HANDICAP, _TEAMS, _AH),
 }
 
 
@@ -88,8 +106,15 @@ def _line(name: str) -> float | None:
     return float(m[1].replace(",", ".")) if m else None
 
 
-def _semantics(rule: Rule, codes: dict[str, Selection], params,
-               teams: tuple[str | None, str | None]) -> Semantics | None:
+def _one_team(name: str, team: str | None, other: str | None) -> bool:
+    """Trh jedného tímu menuje práve ten tím: časť popisu za posledným ':' (popis obsahuje aj súpera
+    v páre 'domáci - hostia')."""
+    tail = name.rsplit(":", 1)[-1]
+    return bool(team) and team in tail and (not other or other not in tail)
+
+
+def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str | None, str | None],
+               name: str) -> Semantics | None:
     unit = side = line = None
     family = rule.family
     home, away = teams
@@ -100,13 +125,17 @@ def _semantics(rule: Rule, codes: dict[str, Selection], params,
             line = float(params[0])
         except (ValueError, TypeError):
             return None
-        if abs(line) % 1 != 0.5 or (family == TOTALS and line < 0):
+        # polová alebo celá čiara (celú páruje arbitráž len cez `_line_pairs`); štvrtinová nemá záznam
+        if line == 0 or (2 * line) % 1 or (family == TOTALS and line < 0):
             return None
         unit, side = "goals", rule.side
         n1, n2 = codes["49"].name, codes["50"].name
         if family == TOTALS:
             if (not n1.startswith("menej ako ") or not n2.startswith("viac ako ") or
                     _line(n1) != line or _line(n2) != line):
+                return None
+            if rule.side and not _one_team(name, home if rule.side == "home" else away,
+                                           away if rule.side == "home" else home):
                 return None
         elif n1.rsplit(" ", 1)[0].strip() != home or n2.rsplit(" ", 1)[0].strip() != away or (
                 _line(n1) != line or _line(n2) != -line):
@@ -136,10 +165,14 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
         dup = len(set(ids)) != len(ids)
         selections = tuple(_selection(c, f"{code}/{i}" if dup else code, state) for i, (code, c) in enumerate(pairs))
         params, extras = b.get("betParams", []), b.get("extras", [])
-        special = bool(extras or bid in special_bets or b.get("special") or b.get("variant"))
+        # `special_bets` = trh prišiel cez promo box (`boxes[].special`). To je prezentácia boxu, nie
+        # vlastnosť trhu: promo box záznamu nesie CELÝ zoznam trhov zápasu (92 = `betCount`) a skutočná
+        # Superšanca je samostatný trh s `extras=['SUPER_CHANCE']`. Variant trhu dokazuje len jeho pole.
+        special = bool(extras or b.get("special") or b.get("variant"))
         base = Market(bid, name, selections, typ, state, observed_at=at, transport=transport,
                       extra={"bet_id": bid, "channel": b.get("channelId"), "game": b.get("game"),
-                             "params": params, "flags": extras, "special": special})
+                             "params": params, "flags": extras, "special": special,
+                             "promo_box": bid in special_bets})
         if special:
             yield replace(base, note="špeciál/variant nemá overené pravidlá")
             continue
@@ -160,7 +193,7 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
             yield replace(base, note="neočakávané natívne výbery")
             continue
         codes = {s.id: s for s in selections}
-        sem = _semantics(rule, codes, params, teams) if isinstance(params, (tuple, list)) else None
+        sem = _semantics(rule, codes, params, teams, name) if isinstance(params, (tuple, list)) else None
         if sem is None:
             yield replace(base, note="nepodporovaná čiara alebo nesúlad parametrov a tipov")
             continue

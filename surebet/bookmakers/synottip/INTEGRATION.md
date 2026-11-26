@@ -79,7 +79,10 @@ inspector. Špecifické pre balík zostáva mapovanie (`mapping.py`, Synottip pr
 
 Identita: natívne `Event.Id` ako `Fixture.id` (Synottip, nie Tipos – most ich nikdy nespája),
 detail `Detail.ID` ako `Market.id`, natívny typ = číslo pred „d“ v `Game.ID` (semantika v
-`mapping.py` pri každom type s dôkazom z herného plánu SYNOTtip). Šport: ľudské meno z katalógu
+`mapping.py` pri každom type s dôkazom z herného plánu SYNOTtip). Trojcestný handicap
+(„Handicap a:b“, čiara domácich a − b, remíza = nerozhodný stav po čiare), polčasové rodiny
+(68/70/71/81/85/89/90/91/169/487) a kombinácie 1X2 × počet gólov (44/484/485) majú dôkaz aj
+v tabuľke COVERAGE.md „Sémantika trhov“ vrátane testov. Šport: ľudské meno z katalógu
 (`Futbal → soccer`, `Hokej → icehockey`, ...; e-varianty a ostatné sa zbierajú bez športu scannera).
 `confirmed_at = captured_at`, `max_age = 360 s` (pozri vyššie).
 

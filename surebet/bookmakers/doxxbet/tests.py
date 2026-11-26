@@ -78,8 +78,9 @@ def test_recorded_counts():
     over = rows["offers-prematch"]
     assert len(over) == 1212 and not any(f.live for f in over)
     hockey = _hockey()
-    assert hockey.live and hockey.complete and len(hockey.markets) == 100    # 99 natívnych, uf:1 = 1X2 + dvojtip
+    assert hockey.live and hockey.complete and len(hockey.markets) == 101    # 99 natívnych, uf:1 a uf:443 = 1X2 + dvojtip
     assert sum(len(m.selections) for m in hockey.markets) == 296
+    assert sum(1 for m in hockey.markets if m.semantics) == 26
 
 
 def test_detail_semantics_uf406_uf412():
@@ -104,6 +105,115 @@ def test_detail_semantics_uf406_uf412():
     assert len(dnb) == 1 and dnb[0].semantics.family == DRAW_NO_BET and dnb[0].semantics.scope == REGULATION
     keys = {k for _m, k, _w, _d in bridge.describe(hockey, hockey.confirmed_at)[1] if k}
     assert {"h2h_regtime", "h2h", "rt_totals_4.5", "totals_4.5"} <= keys, keys
+
+
+def _hockey_keys(mutate=None) -> dict[str, str]:
+    """Kľúče trhov hokejového detailu podľa názvu trhu; `mutate` mení natívne riadky (negatívne prípady)."""
+    rec = load(DETAIL)[0]
+    data = copy.deepcopy(rec["data"])
+    if mutate is not None:
+        mutate({m["ChanceTypeName"]: m for m in data["EventChanceTypes"].values()})
+    fx = mapping.detail(data, rec["at"], 60.0, load(MENU)[0]["data"])
+    reason, rows = bridge.describe(fx, rec["at"])
+    assert reason is None
+    return {m.name: key if key else f"!{why}" for m, key, why, _d in rows}
+
+
+def test_hockey_period_markets():
+    """Úsek hokeja („N. Tretina - …“): obdobie z názvu trhu, kľúč je úsekový a nikdy sa nemieša so zápasovým.
+    Dôkaz: detail-hockey.json.gz – uf:443/uf:459/uf:446/uf:452 nesú číslo tretiny v názve."""
+    keys = _hockey_keys()
+    assert {keys[n] for n in ("3. Tretina - Výsledok", "3. Tretina - Výsledok – dvojtip", "3. Tretina - Výsledok bez remízy",
+                              "3. Tretina - Počet gólov 1", "3. Tretina - Počet gólov 2",
+                              "3. Tretina - Oba tímy dajú gól")} == {
+        "p3_h2h", "p3_dc", "p3_dnb", "p3_totals_1.0", "p3_totals_2.0", "p3_btts"}
+    assert not {keys[n] for n in keys if keys[n].startswith("p3_")} & {"h2h", "h2h_regtime", "rt_totals_1.0", "rt_btts"}
+    hockey = _hockey()
+    by_name = {m.name: m for m in hockey.markets}
+    assert {s.role: s.price for s in by_name["3. Tretina - Výsledok"].selections} == {
+        "home": 3.7, "draw": 2.3, "away": 2.55}
+    assert {s.role for s in by_name["3. Tretina - Oba tímy dajú gól"].selections} == {"yes", "no"}
+    assert {s.role: s.price for s in by_name["3. Tretina - Počet gólov 1"].selections} == {"over": 1.37, "under": 2.45}
+    # obdobie pochádza z názvu: ten istý typ s názvom „1. Tretina“ je prvý úsek, nie tretí
+    renamed = _hockey_keys(lambda rows: rows["3. Tretina - Výsledok"].update(ChanceTypeName="1. Tretina - Výsledok"))
+    assert renamed["1. Tretina - Výsledok"] == "p1_h2h"
+    # čiara z názvu sa musí rovnať ParamLimit
+    assert _hockey_keys(lambda rows: rows["3. Tretina - Počet gólov 1"].update(ParamLimit="ako 2"))[
+        "3. Tretina - Počet gólov 1"] == "!unclassified"
+    # bez ToolTipu nie je stávka bez remízy doložená
+    assert _hockey_keys(lambda rows: rows["3. Tretina - Výsledok bez remízy"].update(ToolTip=""))[
+        "3. Tretina - Výsledok bez remízy"] == "!unclassified"
+    # názov hlási úsek -> zápasové pravidlo (uf:11) sa nesmie uplatniť ani s rovnakým ToolTipom
+    assert _hockey_keys(lambda rows: rows["3. Tretina - Výsledok bez remízy"].update(ChanceTypeID="uf:11"))[
+        "3. Tretina - Výsledok bez remízy"] == "!unclassified"
+    # neznámy typ (variant) sa neklasifikuje ani pri doloženom názve
+    assert _hockey_keys(lambda rows: rows["3. Tretina - Oba tímy dajú gól"].update(ChanceTypeID="uf:999"))[
+        "3. Tretina - Oba tímy dajú gól"] == "!unclassified"
+    # výber mimo presnej sady 1/X/2 (+ dvojtipy) ruší celý úsekový výsledok aj dvojtip
+    rec = load(DETAIL)[0]
+    data = copy.deepcopy(rec["data"])
+    row = next(m for m in data["EventChanceTypes"].values() if m["ChanceTypeName"] == "3. Tretina - Výsledok")
+    odds = data["Odds"].values() if isinstance(data["Odds"], dict) else data["Odds"]
+    extra = {**next(o for o in odds if o["EventChanceTypeID"] == row["EventChanceTypeID"]), "_probe": True}
+    extra["OddsID"], extra["TipType"] = 999_999_999, "GG"
+    if isinstance(data["Odds"], dict):
+        data["Odds"]["999999999"] = extra
+    else:
+        data["Odds"].append(extra)
+    fx = mapping.detail(data, rec["at"], 60.0, load(MENU)[0]["data"])
+    assert all(m.semantics is None for m in fx.markets if m.type_id == "uf:443")
+    assert len([m for m in fx.markets if m.type_id == "uf:443"]) == 1, "výber navyše ostáva v kontrakte"
+
+
+def test_basketball_overtime_result():
+    """uf:219 „Výsledok (Vrátane predĺženia)“ = víťaz vrátane predĺženia (basketbal h2h), riadny čas nesie uf:1.
+    Dôkaz: offers-prematch.json.gz/offers-live.json.gz, udalosť 83370032 (duo 1/2, názov s predĺžením)."""
+    rec = load(OFFERS)[0]
+    menu = load(MENU)[0]["data"]
+    over = mapping.overview(rec["data"], rec["at"], 600.0, menu, live_max_age=60.0)
+    fx = next(f for f in over if f.id == "83370032")
+    reason, rows = bridge.describe(fx, rec["at"])
+    assert reason is None and fx.live and fx.sport == "basketball"
+    ot = [(m, key) for m, key, why, _d in rows if m.type_id == "uf:219"]
+    assert len(ot) == 1 and ot[0][1] == "h2h", ot
+    assert {s.role: s.price for s in ot[0][0].selections} == {"home": None, "away": 31.0}
+    # bez „(Vrátane predĺženia)“ v názve, s trojcestným výsledkom alebo s iným športom význam nemá
+    def keys(mutate=None) -> dict:
+        data = copy.deepcopy(rec["data"])
+        row = next(m for m in data["EventChanceTypes"] if m.get("ChanceTypeID") == "uf:219")
+        if mutate is not None:
+            mutate(row, data)
+        patched = next(f for f in mapping.overview(data, rec["at"], 600.0, menu, live_max_age=60.0)
+                       if f.id == "83370032")
+        return {m.type_id: (key, why) for m, key, why, _d in bridge.describe(patched, rec["at"])[1]}
+    assert keys()[("uf:219")] == ("h2h", None)
+    assert keys(lambda row, _d: row.update(ChanceTypeName="Výsledok"))["uf:219"] == (None, "unclassified")
+    assert keys(lambda row, _d: row.update(BetType="TRIO"))["uf:219"] == (None, "unclassified")
+    # pravidlo je pripnuté na basketbal: ten istý riadok v hokeji význam nemá
+    def hockey(row, data):
+        for other in data["EventChanceTypes"]:
+            if other.get("EventID") == row.get("EventID"):
+                other["SportID"] = 53
+    assert keys(hockey)["uf:219"] == (None, "unclassified")
+
+
+def test_result_without_double_chance():
+    """LIVE záznam má uf:1 TRIO len s 1/X/2 (basketbal 82838536, 82838660; hádzaná 83129680):
+    dvojtip sa nevyrába, víťaz 1X2 sa klasifikuje; bez úplnej sady 1/X/2 trh význam nemá."""
+    rec = load(OFFERS)[0]
+    menu = load(MENU)[0]["data"]
+    over = mapping.overview(rec["data"], rec["at"], 600.0, menu, live_max_age=60.0)
+    fx = next(f for f in over if f.id == "82838536")
+    reason, rows = bridge.describe(fx, rec["at"])
+    assert reason is None and [(m.type_id, key) for m, key, _w, _d in rows] == [("uf:1", "h2h_regtime")]
+    assert {s.role: s.price for s in rows[0][0].selections} == {"home": 1.06, "draw": 13.0, "away": 9.5}
+    # chýbajúca remíza: trojcestný výsledok nie je úplný -> trh ostáva v kontrakte bez významu
+    data = copy.deepcopy(rec["data"])
+    mid = next(str(m["EventChanceTypeID"]) for m in data["EventChanceTypes"] if str(m.get("EventID")) == "82838536")
+    data["Odds"] = {k: v for k, v in data["Odds"].items() if not (str(v["EventChanceTypeID"]) == mid and v["TipType"] == "X")}
+    fx = next(f for f in mapping.overview(data, rec["at"], 600.0, menu, live_max_age=60.0) if f.id == "82838536")
+    assert [(m.type_id, key, why) for m, key, why, _d in bridge.describe(fx, rec["at"])[1]] == [
+        ("uf:1", None, "unclassified")]
 
 
 def test_overview_main_markets_evidence():

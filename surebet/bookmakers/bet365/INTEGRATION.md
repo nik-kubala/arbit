@@ -56,6 +56,8 @@ Význam sa prideľuje iba doloženým presným kombináciám. Pre bežný futbal
 
 LIVE detail v dodaných dátach nemá spoľahlivý čas začiatku. `TU` nie je kickoff; čas sa nevymýšľa. Taký zápas zostáva v kontrakte, ale bridge ho správne odmietne s dôvodom chýbajúceho začiatku.
 
+LIVE snímky (`OVInPlay`, `InPlay`) nemajú `MG`, preto sa natívny typ trhu berie z `MA.ID` hlavičky trhu, ktorá deklaruje počet stĺpcov `CN`; hlavička stĺpca (`MA` s číselným ID a bez `CN`, napr. `ID=1;NA=Singapur`) je meno výsledku, nie typ. Riadky výsledkov v LIVE nenesú kódy rolí (`N2`) ani pole obdobia/rozsahu, takže LIVE trhy ostávajú bez sémantiky aj s doloženým typom `1777`/`1778`; dôvod je v `KNOWN_UNMAPPED` a v `COVERAGE.md`.
+
 ## Konfigurácia, spustenie, testy
 
 ### Vývoj / jeden počítač

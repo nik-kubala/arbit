@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 import json
+from copy import deepcopy
 from pathlib import Path
 
 from ...arbitrage import find_surebets
@@ -17,7 +18,7 @@ from ...ingestion.store import OddsStore
 from ...matcher import merge_sources
 from . import INFO
 from .cdp_source import CaptureSource
-from .mapping import PRE_MAX_AGE
+from .mapping import PRE_MAX_AGE, prematch_fixture
 
 FIX = Path(__file__).with_name("fixtures")
 AT = 1795040765.0            # ~2026-11-18 22:26 UTC (HAR podľa zostavy stop) – čas zachytenia záznamov
@@ -63,14 +64,24 @@ def test_recordings():
     assert len(fixtures) == 4 and all(fx.complete for fx in fixtures), "detaily tu sú úplné (betCount)"
     assert all(fx.confirmed_at > 0 and fx.max_age == PRE_MAX_AGE for fx in fixtures)
     counts = {fx.id: (len(fx.markets), sum(len(m.selections) for m in fx.markets)) for fx in fixtures}
-    assert counts == {"1019828022": (27, 101), "1019828023": (27, 101),
-                      "1019828044": (26, 99), "1015894699": (92, 274)}, counts
+    assert counts == {"1019828022": (28, 101), "1019828023": (28, 101),
+                      "1019828044": (27, 99), "1015894699": (95, 274)}, counts
     classified = {m.type_id for fx in fixtures for m in fx.markets if m.semantics is not None}
-    assert classified == {"361", "223", "122", "627", "109"}, classified
+    assert classified == {"361", "374", "223", "122", "627", "657", "658", "3675", "507", "508", "623",
+                          "624", "4393", "4396", "4395", "4397", "458", "109"}, classified
     assert all(m.semantics is None or m.note is None for fx in fixtures for m in fx.markets)
-    # promo-only event (superchance box) sa nesie ako špeciál/variant: zberá sa, ale bez sémantiky
+    # promo box (superchance) je prezentácia: nesie CELÝ zoznam trhov zápasu (92 = betCount), takže jeho
+    # bežné trhy sa klasifikujú; variant dokazuje až pole betu (Superšanca má extras SUPER_CHANCE)
     promo = next(fx for fx in fixtures if fx.id == "1015894699")
-    assert promo.markets and all(m.semantics is None and "špeciál" in (m.note or "") for m in promo.markets)
+    promo_box = {bid for det in load()["details"] for box in det["boxes"] if box.get("special") is True
+                 for bid in box.get("betIds") or []}
+    assert len(promo_box) == 92, "superchance box nesie celý zoznam trhov zápasu"
+    assert all(m.extra["promo_box"] for m in promo.markets if m.extra["bet_id"] in promo_box)
+    assert next(m for m in promo.markets if m.type_id == "361").semantics is not None
+    special = [m for m in promo.markets if m.extra["special"]]
+    assert [m.type_id for m in special] == ["5659"], "jediný variant záznamu je samotná Superšanca"
+    assert special[0].semantics is None and "špeciál" in (special[0].note or "")
+    assert special[0].selections and all(s.role is None for s in special[0].selections)
 
 
 def test_accept_list_then_detail_confirmed_at():
@@ -97,7 +108,9 @@ def test_accept_list_then_detail_confirmed_at():
     assert half.collect()[0].fixtures == (fx,)
 
 
-def test_late_promo_metadata_retracts_semantics_without_refreshing_prices():
+def test_late_promo_metadata_keeps_semantics_and_prices():
+    """Neskorý promo box nezruší sémantiku ani neobnoví ceny: promo box je prezentácia, nie variant trhu
+    (rovnaké pravidlo ako pri Superšanci, ktorá nesie celý zoznam trhov zápasu). Exportovaný obsah sa nemení."""
     src = CaptureSource(clock=lambda: AT)
     detail = load()["details"][0]
     assert src.accept(page(detail)) is None
@@ -106,18 +119,23 @@ def test_late_promo_metadata_retracts_semantics_without_refreshing_prices():
                        "captured_at": AT + 1}) is None
     before, = src.collect()[0].fixtures
     bid = next(m.extra["bet_id"] for m in before.markets if m.id.endswith("/double"))
-    expected = {s.id: s.price for m in before.markets if m.extra["bet_id"] == bid for s in m.selections}
+    expected = {s.id: (s.price, s.role) for m in before.markets if m.extra["bet_id"] == bid for s in m.selections}
+    assert all(role for _, role in expected.values()), "pred promo príznakom bol trh klasifikovaný"
     promo = page(detail, at=AT + 2)
     promo["data"]["boxes"] = [{"special": True, "betIds": [bid]}]
     assert src.accept(promo) is None
+    deltas = [f for batch in src.collect() for f in batch.fixtures]
+    assert all(m.semantics is not None for f in deltas for m in f.markets if m.extra["bet_id"] == bid), \
+        "promo box nesmie vrátiť trh do stavu bez sémantiky"
+    src.resync("prematch")
     after, = src.collect()[0].fixtures
-    market, = (m for m in after.markets if m.extra["bet_id"] == bid)
-    assert market.id == bid and market.semantics is None and market.extra["special"] is True
-    assert {s.id: s.price for s in market.selections} == expected
-    assert all(s.role is None for s in market.selections)
-    assert after.confirmed_at == market.observed_at == before.confirmed_at == AT + 1
-    assert [m for m in before.markets if m.extra["bet_id"] != bid] == [
-        m for m in after.markets if m.extra["bet_id"] != bid]
+    markets = [m for m in after.markets if m.extra["bet_id"] == bid]
+    assert all(m.semantics is not None and m.extra["special"] is False for m in markets)
+    assert all(m.extra["promo_box"] is True for m in markets)
+    assert {s.id: (s.price, s.role) for m in markets for s in m.selections} == expected
+    assert after.confirmed_at == before.confirmed_at == AT + 1, "ceny sa neobnovujú"
+    assert [m for m in after.markets if m.extra["bet_id"] != bid] == [
+        m for m in before.markets if m.extra["bet_id"] != bid]
 
 
 def test_newest_capture_wins():
@@ -264,7 +282,7 @@ def test_real_engine_through_remote_adapter():
     assert evaluate(testkit.rival(ev, "OtherBook", {"h2h_regtime": {"away": 3.4}}, updated=now)) == []
     st = src.status()
     assert st["fixtures"] == 4 and st["detailed"] == 4 and st["sports"] == {"1": 4}
-    assert st["markets"] == 172 and st["selections"] == 575 and st["accepted"] == 8
+    assert st["markets"] == 178 and st["selections"] == 575 and st["accepted"] == 8
 
 
 def test_pruning_last_event_still_emits_removed():
@@ -403,9 +421,142 @@ def test_unknown_sport_collected():
     assert fx.markets and all(m.semantics is None for m in fx.markets)
     assert src.status()["menus_listed"] == 1
 
+# ------------------------------------------------- polčasy, góly tímu, celé čiary a falošné dvojice
+
+def _store(at: float = AT) -> OddsStore:
+    src = CaptureSource(clock=lambda: at)
+    for item in upload_items(at):
+        assert src.accept(item) is None
+    store = OddsStore(clock=lambda: at)
+    for batch in src.collect():
+        store.apply(batch)
+    return store
+
+
+def _mapped(index: int, market_id: str, mutate) -> list:
+    """Trhy jedného natívneho typu po mutácii surového betu (len negatívne prípady – nie dôkaz o webe)."""
+    det = load()["details"][index]
+    bets = deepcopy(det["bets"])
+    for b in bets:
+        if str(b["marketId"]) == market_id:
+            mutate(b)
+    return [m for m in prematch_fixture(det["sportEvents"][0], bets, AT, "/futbal").markets
+            if m.type_id == market_id]
+
+
+def _cells(bet: dict) -> dict:
+    return {c["tip"]: c for row in bet["selectionGrid"] for c in row if c.get("type") == "selection"}
+
+
+def test_half_team_and_whole_line_rules_reach_engine():
+    events, report = bridge.export(_store(), INFO.bookmaker, False, AT)
+    ev = next(e for e in events if e.id.endswith("1015894699"))
+
+    def price(key, role):
+        return ev.markets[key][role][0].price
+
+    # 508 – počet gólov 2. polčasu (polové aj celé čiary)
+    assert (price("2h_totals_0.5", "under"), price("2h_totals_0.5", "over")) == (4.8, 1.14)
+    assert (price("2h_totals_2.5", "under"), price("2h_totals_2.5", "over")) == (1.31, 3.05)
+    # 3675 – celá čiara zápasu (`_line_pairs` ju páruje len s inou čiarou)
+    assert (price("totals_2.0", "under"), price("totals_2.0", "over")) == (4.31, 1.17)
+    # 623/624 góly tímu v zápase, 4393/4396/4395/4397 góly tímu po polčasoch
+    assert (price("home_totals_1.5", "under"), price("home_totals_1.5", "over")) == (3.5, 1.26)
+    assert (price("away_totals_0.5", "under"), price("away_totals_0.5", "over")) == (1.73, 2.0)
+    assert (price("home_1h_totals_0.5", "under"), price("home_1h_totals_0.5", "over")) == (3.1, 1.31)
+    assert (price("away_1h_totals_0.5", "under"), price("away_1h_totals_0.5", "over")) == (1.26, 3.4)
+    assert (price("home_2h_totals_0.5", "under"), price("home_2h_totals_0.5", "over")) == (3.55, 1.24)
+    assert (price("away_2h_totals_0.5", "under"), price("away_2h_totals_0.5", "over")) == (1.34, 2.9)
+    # 458 – handicap, čiara patrí domácim; celé čiary tiež (bez pushu sa samé nepočítajú)
+    assert (price("ah_-1.5", "home"), price("ah_-1.5", "away")) == (1.54, 2.32)
+    assert {"ah_-1.0", "ah_-2.0", "ah_-3.0"} <= set(ev.markets)
+    # 374 – 1X2 2. polčasu + dvojtip; 657/658 – bez remízy po polčasoch
+    assert (price("2h_h2h", "home"), price("2h_h2h", "draw"), price("2h_h2h", "away")) == (1.43, 3.55, 10)
+    assert (price("2h_dc", "1X"), price("2h_dc", "12"), price("2h_dc", "X2")) == (1.02, 1.25, 2.62)
+    assert (price("1h_dnb", "home"), price("1h_dnb", "away")) == (1.09, 6)
+    assert (price("2h_dnb", "home"), price("2h_dnb", "away")) == (1.09, 6)
+    # „do rozhodnutia" (109) ostáva bez kľúča: scanner po predĺžení/pokutiach nič neporovnáva
+    assert report.unsupported == {"soccer: winner/2 match overtime scanner neporovnáva": 3}, report.unsupported
+
+
+def test_new_markets_pair_only_with_the_same_key():
+    events, _ = bridge.export(_store(), INFO.bookmaker, False, AT)
+    ev = next(e for e in events if e.id.endswith("1015894699"))
+
+    def arbs(quotes):
+        return find_surebets(merge_sources([[ev], [testkit.rival(ev, "OtherBook", quotes)]]),
+                             min_profit=0.5, now=AT)
+
+    # 2. polčas: Nike over 1.68 + OtherBook under 2.60 = 0,98
+    found = arbs({"2h_totals_1.5": {"under": 2.6}})
+    assert found and all("2h_totals_1.5" in s.market for s in found), found
+    # góly domácich: Nike over 1.26 + OtherBook under 5.00 = 0,99
+    assert arbs({"home_totals_1.5": {"under": 5.0}})
+    # celá čiara sa počíta len v páre čiar: over 2.0 (OtherBook 1.90) + under 2.5 (Nike 2.60) = 0,91
+    whole = arbs({"totals_2.0": {"over": 1.9}})
+    assert whole and all("~" in s.market for s in whole), whole
+    # ...ale tá istá celá čiara sama nie: stav 2 góly by nevyhral ani jednu nohu (push)
+    assert arbs({"totals_2.0": {"under": 3.5}}) == []
+
+
+def test_look_alike_period_side_and_sign_never_share_a_key():
+    events, _ = bridge.export(_store(), INFO.bookmaker, False, AT)
+    ev = next(e for e in events if e.id.endswith("1015894699"))
+
+    def arbs(quotes):
+        return find_surebets(merge_sources([[ev], [testkit.rival(ev, "OtherBook", quotes)]]),
+                             min_profit=0.5, now=AT)
+
+    # kontrola: ten istý kurz na správnom kľúči arbitráž nájde (inak by test nič nedokazoval)
+    assert arbs({"1h_totals_1.5": {"under": 3.0}}), "Nike over 1. polčasu 2.00 + 3.00 = 0,83"
+    # 1. polčas vs celý zápas: rovnaký kurz na kľúči zápasu sa s ním nestretne
+    assert arbs({"totals_1.5": {"under": 3.0}}) == []
+    # kontrola: góly domácich
+    assert arbs({"home_totals_1.5": {"under": 5.0}}), "Nike góly domácich over 1.26 + 5.00 = 0,99"
+    # góly tímu vs góly zápasu
+    assert arbs({"totals_1.5": {"under": 5.0}}) == []
+    # kontrola: správne znamienko handicapu
+    assert arbs({"ah_-1.5": {"away": 2.9}}), "Nike domáci -1.5 1.54 + hostia 2.90 = 0,99"
+    # opačné znamienko je iný kľúč (domáci +1.5), nie ten istý trh
+    assert arbs({"ah_1.5": {"away": 2.9}}) == []
+    # OPRAVA: aj 1X2 2. polčasu je samostatný kľúč
+    assert "2h_h2h" in ev.markets and "h2h" in ev.markets and ev.markets["2h_h2h"] is not ev.markets["h2h"]
+
+
+def test_mutations_never_gain_semantics():
+    # štvrtinová čiara: v zázname nie je, pravidlo ju nepodporuje
+    quarter = _mapped(3, "3675", lambda b: b.update(betParams=["2.25"]))
+    assert len(quarter) == 9 and all(m.semantics is None and "čiara" in (m.note or "") for m in quarter)
+    # trh tímu, ktorý menuje súpera: strana sa nedá dokázať
+    def away_name(b):
+        b["header"] = "CR Flamengo RJ - Atlético PR : Atlético PR  počet gólov"
+    swapped = _mapped(3, "623", away_name)
+    assert swapped and all(m.semantics is None and "nesúlad" in (m.note or "") for m in swapped)
+    # handicap so znamienkom, ktoré nezodpovedá betParams
+    def sign(b):
+        if b["betParams"] != ["-1.0"]:
+            return
+        _cells(b)["50"]["name"] = "Atlético PR  +1.5"
+    signed = _mapped(3, "458", sign)
+    assert [m.semantics is None for m in signed].count(True) == 1
+    assert [m.note for m in signed if m.semantics is None] == ["nepodporovaná čiara alebo nesúlad parametrov a tipov"]
+    # 2-cestný trh bez remízy s pribudnutou remízou = iná sada výberov
+    def add_draw(b):
+        b["selectionGrid"][0].append({"type": "selection", "tip": "88", "name": "remíza", "odds": 3.0,
+                                      "enabled": True, "locked": False})
+    assert [m.note for m in _mapped(0, "627", add_draw)] == ["neočakávané natívne výbery"]
+    # 1X2 2. polčasu bez remízy = iná sada výberov (2-cestný trh sa nesmie vydávať za 1X2)
+    def drop_draw(b):
+        b["selectionGrid"][0] = [c for c in b["selectionGrid"][0] if c.get("tip") != "88"]
+    assert [m.note for m in _mapped(0, "374", drop_draw)] == ["neočakávané natívne výbery"]
+    # variant (boost) na bežnom trhu: zberá sa, ale bez sémantiky
+    boosted = _mapped(0, "361", lambda b: b.update(extras=["SUPER_CHANCE"]))
+    assert boosted and all(m.semantics is None and "špeciál" in (m.note or "") for m in boosted)
+
+
 def run():
     test_recordings()
-    test_late_promo_metadata_retracts_semantics_without_refreshing_prices()
+    test_late_promo_metadata_keeps_semantics_and_prices()
     test_accept_list_then_detail_confirmed_at()
     test_newest_capture_wins()
     test_rejections_never_raise()
@@ -418,6 +569,10 @@ def run():
     test_catalogue_keeps_detail_captured_during_pass_before_first_page()
     test_unknown_sport_collected()
     test_real_engine_through_remote_adapter()
+    test_half_team_and_whole_line_rules_reach_engine()
+    test_new_markets_pair_only_with_the_same_key()
+    test_look_alike_period_side_and_sign_never_share_a_key()
+    test_mutations_never_gain_semantics()
     print("Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK")
 
 

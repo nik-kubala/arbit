@@ -227,6 +227,47 @@ Still lost after the second pass: 41 205 unclassified selections (player props �
 multigoal/margin variants ≈ 800, corners ≈ 770, odd/even ≈ 570, other ≈ 6 200) and 4 672 in unusable
 fixtures.
 
+### Third pass (adapter mappings, `feat/remote-server-market-coverage`, 4cb6851 → b4f7d72)
+
+`tools/market_coverage.py`: every `tests.recorded()` row of all eight packages in isolation through
+`OddsStore` + `bridge.export`; baseline = `git archive 4cb6851` on `PYTHONPATH`. "Exported" = markets /
+role-carrying offered selections the scanner receives (not evaluability). The DOXXbet hockey detail is not
+in `recorded()` (package tests: 20 → 26 classified markets there).
+
+| book | exported events | exported markets | exported selections | (sport, key) stems |
+|---|---|---|---|---|
+| Bet365 | 1 | 1 | 3 | 1 |
+| DOXXbet | 365 | 554 | 1 403 | 7 |
+| Fortuna | 77 | 643 → 644 | 1 659 → 1 661 | 74 → 76 |
+| Nike | 3 → 4 | 18 → 87 | 47 → 196 | 6 → 20 |
+| Stake (synthetic) | 4 | 21 | 46 | 21 |
+| Synottip | 1 | 46 → 100 | 94 → 331 | 7 → 21 |
+| Tipos | 283 | 6 384 → 6 635 | 17 064 → 17 884 | 155 → 171 |
+| Tipsport | 182 | 392 → 396 | 834 → 844 | 33 → 37 |
+| total | 916 → 917 | 8 059 → 8 438 | 21 150 → 22 368 | |
+
+Collected selections unchanged (72 487); Nike collected markets 172 → 178 only because derived `/double`
+markets are now split from 1X2 bets that sat in the promo box. Cross-book (sport, stem) groups 93 → 104, all
+`unverified` (no profile approvals).
+
+Defects fixed: Fortuna `0w-0r` (2nd-period handicap exported as whole-match `rt_ah`), Tipsport
+`WINNER_HALFTIME` with `label="2.pol"` exported as 1st half, Nike promo box (`boxes[].special`, all 92 bets
+of the event) treated as a market variant, DOXXbet 1X2 without double chance dropped / empty DC emitted,
+Bet365 InPlay market type lost (`MA.ID` of the header carrying `CN`), Stake undocumented specifiers accepted.
+New rules: Nike half-time result/DC/DNB/totals, team (half) totals, whole lines; Synottip half-time
+result/AH/totals, European handicap (line = a − b, price-checked against AH), team half totals, 1X2 × total
+combos; Tipos hockey period and basketball quarter team totals, tennis player games and sets total,
+basketball Q1 margin, winner × points combos, soccer/handball HT/FT; Tipsport basketball half points,
+volleyball 2-way winner, named half-time detail tables; Fortuna hockey regulation BTTS; DOXXbet hockey period
+result/DC/DNB/totals/BTTS and basketball winner incl. OT.
+
+Still unclassified (missing evidence, per package `COVERAGE.md`): Fortuna player props (1 358 of 1 843) and
+bet-builder; DOXXbet soccer/handball `uf:1` (regulation clause), handicap side/sign; Synottip BTTS/DC/DNB
+(rulebook defines no settlement), ranges; Nike odd/even, cards, first goal, combos; Tipos props, odd/even,
+exact sets; Tipsport `WINNER_GAME`, esports, hockey/handball totals (overtime scope), DNB; Bet365 hockey
+(overtime clause) and in-play fixtures without participants; Stake everything beyond the legacy table (no
+raw response with template/outcome names).
+
 ## Known limits
 
 * Same-line whole and quarter line pairs (profitable only through the refund) are not evaluated.

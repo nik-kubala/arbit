@@ -77,6 +77,38 @@ def test_live_identity_is_event_id_and_start_is_unknown():
     assert "204640077" in native_fi                 # FI riadkov je id ponuky, nie zápasu
 
 
+def _inplay(name):
+    """Telo snímky InPlay (`F` rámec) tak, ako ho dostane map_snapshot."""
+    return next(r["data"] for r in load(name) if r["type"] == "ws" and r["data"].startswith("\x14InPlay_26_0"))
+
+
+def test_inplay_header_keeps_native_market_type():
+    """LIVE InPlay nemá `MG`: typ trhu je v `MA.ID` hlavičky, ktorá deklaruje počet stĺpcov `CN`."""
+    markets = [m for f in map_snapshot(_inplay("hockey-live"), 1000.0, transport="ws")
+               for m in f.markets if (m.name or "").startswith("Konečný výsledok")]
+    assert len(markets) == 20                       # surový F rámec; evidence po prehratí záznamu vidí 19
+    assert {m.type_id for m in markets} == {"1777"}   # pred opravou bol typ prázdny
+    assert {len(m.selections) for m in markets} == {3}
+    assert all(m.semantics is None and m.note for m in markets)
+
+
+def test_column_header_id_is_not_a_market_type():
+    """Hlavička stĺpca (`MA` s číselným ID a bez `CN`) je meno výsledku, nie typ trhu.
+
+    Syntetické telo (testovacia konštrukcia, nie dôkaz o webe) má hlavičku stĺpca bez `CN` a výsledky bez
+    vlastného typu – natívny typ takej ponuky nie je známy a nesmie sa ním stať ID výsledku (1/2/3).
+    """
+    body = ("F|CL;ID=1;|EV;FI=11;N2=A;N3=B;CC=C;BC=20300101000000;|"
+            "MA;ID=1;NA=A;|PA;ID=21;FI=11;OD=2/1;|PA;ID=22;FI=11;OD=2/1;|")
+    fixture = next(f for f in map_snapshot(body, 1000.0) if f.id == "11")
+    assert fixture.markets and all(m.type_id in (None, "") for m in fixture.markets)
+    fixtures = map_snapshot(_live_detail(), 1000.0, transport="ws")
+    types = {m.type_id for f in fixtures for m in f.markets}
+    assert not types & {"1", "2", "3"}               # kódy výsledkov 1/X/2 sa nesmú stať typom
+    handicap = [m for f in fixtures for m in f.markets if (m.name or "").startswith("Hendikep (3 možnosti)")]
+    assert {m.type_id for m in handicap} == {"10159", "50301", "50302", "50303", "50304"}
+
+
 def test_status_is_never_open_when_the_bookmaker_says_otherwise():
     raw = response("prematch", "/coupon")
     unknown = raw["data"].replace("NA=Draw;N2=X;SU=0;", "NA=Draw;N2=X;SU=7;")

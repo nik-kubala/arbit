@@ -167,15 +167,21 @@ a trh sa neporovnáva. Čas začiatku = `expiration` s časovým pásmom; chýba
 |---|---|---|
 | `361` | 1X2 celý zápas + dvojtip | Herný plán §8.2.1–2, §15.1; kódy 49/88/50 a 52/51/53 |
 | `223` | 1X2 1. polčas + dvojtip | tamtiež, period `half1` |
+| `374` | 1X2 2. polčas + dvojtip | tamtiež, period `half2`; `markets[].name` = „2.polčas“ |
 | `627` | Výhra bez remízy | §14 bod 10 (pri remíze kurz 1,00) |
+| `657`, `658` | Výhra bez remízy 1. / 2. polčas | §14 bod 10; `markets[].name` „Bez remízy 1.pol.“/„2.pol.“ |
 | `122` | Oba tímy skórujú | §15.1, explicitné áno/nie |
-| `3675`, `507`, `623`, `624` | Počty gólov zápasu / 1. polčasu / tímu; iba polgólové čiary | §15.1, `betParams` + popisy výberov |
-| `458` | Handicap na góly, bez push | §14.3, opačné podpísané čiary účastníkov |
+| `3675`, `507`, `508` | Počty gólov zápasu / 1. / 2. polčasu | §15.1, `betParams` + popisy výberov; `markets[].name` polčasu |
+| `623`, `624` | Počty gólov domácich / hostí | `markets[].name` „Počet gólov dom.“/„hos.“ + `header` menuje ten tím |
+| `4393`, `4396`, `4395`, `4397` | Počty gólov domácich / hostí v 1. / 2. polčase | `markets[].name` „1./2.polčas počet gólov prvý/druhý tím“ |
+| `458` | Handicap na góly, čiara domácich | §14.3, opačné podpísané čiary účastníkov |
 | `109` | Výsledok do rozhodnutia (nie 90 minút) | §14 bod 6; scanner tento význam neporovnáva |
 
 Ostatné typy (presný výsledok, prvý gól, kombinácie, individuálne štatistiky, promo varianty, iné
-športy) sa zbierajú s `semantics=None` a dôvodom v `note`. Celé čiary, neisté znamienko handicapu
-a nezhodné kódy sa neporovnávajú.
+športy) sa zbierajú s `semantics=None` a dôvodom v `note`. Podporované sú **polové aj celé** čiary
+(celú počíta arbitráž len v páre čiar, lebo môže vrátiť vklad); štvrtinové čiary a neisté znamienko
+handicapu sa neporovnávajú. **Promo box** (`boxes[].special`) nie je variant trhu – v zázname nesie celý
+zoznam trhov zápasu; variant dokazuje až pole betu (`extras=['SUPER_CHANCE']` pri trhu `5659`).
 
 **Riziko vyrovnania (nezmenené z vetvy).** Herný plán účinný od 1. 7. 2025, §13.3 bod 5: Niké vráti
 TIP v kombinácii s istou výhrou, aj pri viacerých stávkach; vrátený TIP sa vyhodnotí podľa §13.2.
@@ -250,7 +256,10 @@ sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
   to neovplyvňuje (tie riadi plán detailov, `PRE_MAX_AGE = 120 s`).
 - Odstraňovanie je obmedzené na menu úplného prechodu: zápas v menu, ktoré práve nebolo v okne rotácie
   alebo ktorého reťazec nedobehol, sa drží (a vyprší cez `max_age`), kým ho neprejde úplný prechod.
-- Zberač neposiela hlavičky ani cookies; všetko sú verejné JSON telá. Sanitizácia: `capture_summary.py --strict`.
-- Promo-only event (box `superchance`) sa nesie ako špeciál/variant – zberá sa, ale bez sémantiky.
+- Promo box (`boxes[].special`, v zázname `superchance`) je prezentácia, nie variant trhu: nesie celý
+  zoznam trhov zápasu, takže jeho bežné trhy sa klasifikujú. Variant sa pozná podľa poľa betu
+  (`extras=['SUPER_CHANCE']`) a taký trh ostáva bez sémantiky.
+- Záznam obsahuje **len futbal** (4 zápasy, `sportId=1`); trhy ostatných športov nemajú dôkaz významu, takže
+  sa zbierajú bez sémantiky. Nejde o obmedzenie zberu – chýba záznam detailu z tých menu.
 - Zberač neposiela hlavičky ani cookies; všetko sú verejné JSON telá. Sanitizácia: `capture_summary.py --strict`.
 - Reálny beh na serveri (Xvfb + Chrome + brána + scanner) NEOVERENÝ – táto vetva ho neabsolvovala.
