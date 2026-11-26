@@ -72,9 +72,14 @@ Identita: `EventID` str(mapping) = natívne ID; trh = `EventChanceTypeID`, výbe
 `confirmed_at = captured_at`, `max_age=600 s` (PREMATCH). Stavy `active/suspended/closed/canceled/
 inactive` nezávisle na zápas/trh/výber. Sémantika len s dôkazom zo záznamov (tabuľka v COVERAGE.md „Sémantika
 trhov“): hokej `uf:406`/`uf:412` predĺženie, `uf:1` (hokej, basketbal) 1X2 riadny čas + dvojtip ako dva trhy
-(`<id>` a `<id>/double`, výbery sa nestrácajú), `uf:11`/`uf:18` hokej riadny čas, `uf:186` (tenis, volejbal,
-stolný tenis) víťaz. Futbal a hádzaná `uf:1` ostávajú `semantics=None` (remíza nedokazuje riadny čas pri
-pohárovom predĺžení, herný plán v repozitári nie je); ostatné `settlement_unverified:<type_id>`.
+(`<id>` a `<id>/double`, výbery sa nestrácajú), `uf:11`/`uf:18` hokej riadny čas, basketbal `uf:219`
+„Výsledok (Vrátane predĺženia)“ víťaz vrátane predĺženia, hokejové úseky `uf:443`/`uf:459`/`uf:446`/`uf:452`
+(výsledok, bez remízy, počet gólov, obaja dajú gól – obdobie z názvu trhu „N. Tretina - …“), `uf:186` (tenis, volejbal,
+stolný tenis) víťaz. Pri `uf:1`/`uf:443` sa víťaz klasifikuje aj bez dvojtipov (LIVE záznam má také riadky),
+dvojtip len pri úplnej sade 1X/12/X2. Futbal a hádzaná `uf:1` ostávajú `semantics=None` (remíza nedokazuje
+riadny čas pri pohárovom predĺžení, herný plán v repozitári nie je); ostatné `settlement_unverified:<type_id>`
+s presným dôvodom v COVERAGE.md „Neklasifikované a čo presne chýba“. Audit záznamu po športoch (počty
+zápasov, trhov a dôvodov vyradenia) je v COVERAGE.md „Audit záznamu podľa športov“.
 `declared_markets = SideBet + 1` z prehľadu.
 
 ## Konfigurácia, spustenie, testy

@@ -23,7 +23,7 @@ odpovede z karty. Reálne požiadavky: **0** v tejto práci (všetko offline, fi
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `python -m surebet.bookmakers.doxxbet.tests` | parametrické offline testy | `DOXXbet kontrakt a arbitráž: OK – 12 testov`, návrat 0 (3.11 aj 3.14) |
+| `python -m surebet.bookmakers.doxxbet.tests` | parametrické offline testy | `DOXXbet kontrakt a arbitráž: OK – 15 testov`, návrat 0 (3.11 aj 3.14; 26. 11. 2026) |
 | `python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅`, návrat 0 (25. 11. 2026, celá sada na vetve `feat/remote-server-deployment`) |
 | `python -m surebet.tests` | 3.14 | `Všetky testy prešli ✅`, návrat 0 (25. 11. 2026) |
 | `python -m surebet.ingestion evidence doxxbet` | pokrytie záznamov | návrat 0; offers-prematch 1 212 zápasov, 560 trhov so sémantikou, do arbitráže 365 zápasov / 554 trhov / 1 403 kurzov |
@@ -37,7 +37,7 @@ odpovede z karty. Reálne požiadavky: **0** v tejto práci (všetko offline, fi
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEPOUŽITÉ | CDP cesta je zvolená podľa cieľa; natívna hybrid existuje, ale nie je to táto cesta |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Živý Chrome automat + brána nespustené; len simulácia doxx.mjs (branch) a offline replay |
-| Offline implementačná správnosť | OVERENÉ PRE DOXXbet | 12 testov: mapovanie a dôkazy hlavných trhov, rozdelenie 1X2 + dvojtip bez straty výberu, orákulum starého parsera (hokej 1X2 riadny čas, víťaz tenis/volejbal), cdp_source merge/reject/plan/stale/orezanie skončených, E2E arbitráž, wire roundtrip |
+| Offline implementačná správnosť | OVERENÉ PRE DOXXbet | 15 testov: mapovanie a dôkazy hlavných trhov, rozdelenie 1X2 + dvojtip bez straty výberu (aj bez dvojtipov), basketbalový víťaz vrátane predĺženia a hokejové úseky s negatívnymi prípadmi, orákulum starého parsera (hokej 1X2 riadny čas, víťaz tenis/volejbal), cdp_source merge/reject/plan/stale/orezanie skončených, E2E arbitráž, wire roundtrip |
 | Reálny PREMATCH zber | NEOVERENÉ | Žiadne živé uploady v tejto práci; len záznamy (1 346 + detail 99 trhov) |
 | Reálny LIVE zber | NEPOUŽITÉ | INFO.live=False, CDP nezbiera LIVE |
 | Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | TrimDoxx vs. collect_all, virtuály, Golden League, cap 1,5/s – len priznané v COVERAGE/INTEGRATION |
