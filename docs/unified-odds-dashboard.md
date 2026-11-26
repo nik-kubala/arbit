@@ -180,8 +180,10 @@ scanner používa predvolenú `book_family`. Demo stávkovky: `--family DemoBetA
 ## Bezpečnosť
 
 - Ingest: Bearer token (SHA-256 v súbore, `hmac.compare_digest`), povolené stávkovky na producenta, limity
-  tela (64 MiB po rozbalení, gzip bomba → 413), max. 64 súbežných spojení (503), timeout 30 s, max. 64 prúdov
-  na inštanciu, 64 dráh, 256 inštancií. Iná adresa než loopback iba s TLS.
+  tela (64 MiB po rozbalení, `--max-body-mb`, gzip bomba → 413; snímka 2000 zápasov × 80 trhov ≈ 75 MB JSON
+  potrebuje vyšší limit), max. 64 súbežných spojení (503), timeout 30 s, max. 64 prúdov na inštanciu,
+  64 aktívnych dráh (zabudnutý prúd miesto uvoľní, história ostáva čitateľná), 256 inštancií. Iná adresa
+  než loopback iba s TLS.
 - UI: kontrola `Host`, POST iba s rovnakým `Origin`, iba localhost.
 - Dashboard nerobí žiadne požiadavky na stávkovky ani PulseScore.
 

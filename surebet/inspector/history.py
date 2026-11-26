@@ -153,7 +153,9 @@ class History:
     def add(self, row: Row) -> None:
         with self._cond:
             self.last_q = row[0]
-            if len(self._pending) >= (self.pending_max if self.paused else self.drop_at):
+            # strop platí na CELÚ nezapísanú frontu (aj práve zapisovanú dávku): inak by sa počas zápisu fronta
+            # naplnila znova a po chybe zápisu by sa obe časti zlúčili nad strop
+            if len(self._pending) + len(self._flushing) >= (self.pending_max if self.paused else self.drop_at):
                 self.dropped += 1               # RAM má strop: úsek sa nezapíše a čitateľ ho uvidí ako stratu
                 if self._holes and self._holes[-1][1] == row[0] - 1:
                     self._holes[-1][1] = row[0]
@@ -166,7 +168,8 @@ class History:
         """Spätný tlak: počká, kým zapisovač nestiahne frontu pod limit (blokuje len príjem tejto stávkovky).
         Pri pozastavenom zápise (málo miesta) nečaká – živý kanál beží ďalej, história dostane dieru."""
         with self._cond:
-            return self._cond.wait_for(lambda: self.paused or len(self._pending) < self.pending_max, timeout)
+            return self._cond.wait_for(
+                lambda: self.paused or len(self._pending) + len(self._flushing) < self.pending_max, timeout)
 
     def _check_disk(self) -> bool:
         """True = zapisovať. Rezerva chráni systém a ostatné procesy na disku; nič sa kvôli nej nemaže."""

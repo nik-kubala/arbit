@@ -36,9 +36,10 @@ OFFLINE_SEC = 120.0
 FORGET_STREAM_SEC = 3600.0      # nedostupný a mlčiaci prúd sa zabudne (store, tracker)
 KEEP_SEC = 7 * 86400.0          # záznam o serveri bez prúdov
 MAX_STREAMS = 64                # na inštanciu
-MAX_LANES = 64                  # stávkoviek v dashboarde
+MAX_LANES = 64                  # aktívnych stávkoviek (dráh s prijímanými prúdmi) v dashboarde
 MAX_INSTANCES = 256
 MAX_BATCHES = 512
+INGEST_WORKERS = 4              # stávkoviek súbežne v jednej obálke: história jednej nesmie zdržať heartbeat inej
 
 
 @dataclass(slots=True)
@@ -102,6 +103,7 @@ class Fleet:
         self.hub, self.producers, self._clock = hub, producers, clock
         self.state_path = state_path
         self._lock = threading.Lock()
+        self._admit = threading.Lock()                  # prijatie nového prúdu: stropy MAX_STREAMS/MAX_LANES
         self.instances: dict[tuple[str, str], Instance] = {}
         self._load()
         hub.fleet = self
@@ -140,7 +142,7 @@ class Fleet:
             inst.bytes += size
             batches = env.get("batches", [])
             share = size // max(1, len(batches))
-            results = [self._batch(inst, b, share, now) for b in batches]
+            results = self._run(inst, batches, share, now)
             inst.batches += len(batches)
             cursors = []
             for (bk, native), st in sorted(inst.streams.items()):
@@ -150,6 +152,40 @@ class Fleet:
                                 "seq": cur[1] if cur else None, "resync": cur is None})
         return 200, {"protocol": PROTOCOL, "server": server, "instance": inst.name, "run": inst.run,
                      "server_time": self._clock(), "results": results, "cursors": cursors}
+
+    def _run(self, inst: Instance, batches: list, size: int, now: float) -> list[dict]:
+        """Dávky obálky po stávkovkách: poradie v rámci prúdu ostáva (dávky jednej stávkovky idú v poradí),
+        ale spätný tlak histórie jednej stávkovky nezdrží dávku inej – inak by heartbeat druhej stávkovky
+        čakal v rade a vyšiel by ako clock_skew/starý, hoci ho producent poslal včas."""
+        if not batches:
+            return []
+        groups: dict[str, list[int]] = {}
+        for i, b in enumerate(batches):
+            bk = b.get("bookmaker") if isinstance(b, dict) else None
+            groups.setdefault(bk if isinstance(bk, str) else "", []).append(i)
+        out: list[dict | None] = [None] * len(batches)
+        errors: list[BaseException] = []
+
+        def work(idx: list[int]) -> None:
+            try:
+                for i in idx:
+                    out[i] = self._batch(inst, batches[i], size, now)
+            except BaseException as e:      # noqa: BLE001 – chybu dostane volajúci po dobehnutí ostatných
+                errors.append(e)
+
+        buckets: list[list[int]] = [[] for _ in range(min(INGEST_WORKERS, len(groups)))]
+        for n, idx in enumerate(groups.values()):
+            buckets[n % len(buckets)].extend(idx)
+        threads = [threading.Thread(target=work, args=(idx,), daemon=True,
+                                    name=f"ingest-{inst.server}/{inst.name}") for idx in buckets[1:]]
+        for t in threads:
+            t.start()
+        work(buckets[0])
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
+        return out
 
     def _batch(self, inst: Instance, b, size: int, now: float) -> dict:
         bk = b.get("bookmaker") if isinstance(b, dict) else None
@@ -164,16 +200,17 @@ class Fleet:
         if not self.producers.allowed(inst.server, bk):
             out["detail"] = f"producent {inst.server} nemá povolenú stávkovku {bk}"
             return out
-        st = inst.streams.get((bk, native))
-        if st is None:
-            if len(inst.streams) >= MAX_STREAMS:
-                out["detail"] = f"inštancia má už {MAX_STREAMS} prúdov"
-                return out
-            if self.hub.lane(bk, create=False) is None and len(self.hub.lanes()) >= MAX_LANES:
-                out["detail"] = f"dashboard má už {MAX_LANES} stávkoviek"
-                return out
-            st = inst.streams[(bk, native)] = StreamInfo(f"{inst.server}/{inst.name}/{native}")
-        applied = self.hub.push(bk, st.stream, b, size)
+        with self._admit:                       # stropy sa počítajú a menia pod jedným zámkom
+            st = inst.streams.get((bk, native))
+            if st is None:
+                if len(inst.streams) >= MAX_STREAMS:
+                    out["detail"] = f"inštancia má už {MAX_STREAMS} prúdov"
+                    return out
+                if self.hub.admit(bk, MAX_LANES) is None:
+                    out["detail"] = f"dashboard má už {MAX_LANES} aktívnych stávkoviek"
+                    return out
+                st = inst.streams[(bk, native)] = StreamInfo(f"{inst.server}/{inst.name}/{native}")
+        applied = self.hub.push(bk, st.stream, b, size, arrived=now)
         st.last_batch, st.last_status, st.last_detail = now, applied.status, applied.detail
         st.counters[applied.status] += 1
         if applied.status == APPLIED:
@@ -292,6 +329,8 @@ class Fleet:
                     if silent and why:
                         self.hub.forget(bk, st.stream, f"{why}; {FORGET_STREAM_SEC:.0f}s bez dávky")
                         del inst.streams[(bk, native)]
+                        # zabudnutý prúd už miesto v dashboarde nedrží; dráha aj história ostávajú čitateľné
+                        self.hub.release(bk)
                 seen = inst.last_seen or inst.seen_before or inst.first_seen or 0
                 if not inst.streams and now - seen > KEEP_SEC:
                     with self._lock:

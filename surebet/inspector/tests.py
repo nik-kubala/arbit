@@ -374,6 +374,44 @@ def test_history_storage() -> None:
 
 
 
+def test_history_queue_cap_with_flush_in_flight() -> None:
+    """Strop nezapísanej fronty platí aj na práve zapisovanú dávku: inak sa počas zápisu fronta naplní znova
+    a po rollbacku sa obe časti zlúčia nad strop (RAM bez limitu). Zahodené seq sú diera, poradie ostáva."""
+    d = tempfile.mkdtemp(prefix="inspector-test-")
+    try:
+        h = History(os.path.join(d, "Q.sqlite"), min_free_mb=0, pending_max=10)
+
+        def fill(n):
+            for _ in range(n):
+                _ev(h, h.last_q + 1)
+
+        fill(30)
+        assert h.stats()["pending"] == 20 and h.dropped == 10       # tvrdý strop = 2× pending_max
+        real = h._encode
+
+        def fail(rows):
+            fill(30)                            # príjem beží ďalej, kým zapisovač drží oddelenú dávku
+            assert h.stats()["pending"] == 20, h.stats()["pending"]
+            raise sqlite3.OperationalError("simulated write failure")
+
+        h._encode = fail
+        for _ in range(3):
+            try:
+                h.flush()
+                raise AssertionError("chyba zápisu sa stratila")
+            except sqlite3.OperationalError:
+                pass
+            assert h.stats()["pending"] == 20, h.stats()["pending"]
+        h._encode = real
+        assert h.flush() == 20
+        assert [q for q, _ in h.since(0, 100)] == list(range(1, 21))     # poradie, najstaršie záznamy
+        st = h.stats()
+        assert (st["holes"], st["missing"], st["rows"], st["last_q"]) == (1, 100, 20, 120), st
+        h.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def _churn(dev: DevSource, clock: _Clock, heavy: int, light_every: int, rounds: int, hub: Hub, ep: Endpoint) -> None:
     """Heavy = veľa LIVE zmien v každom kole (ako TIPOS), Light = občasná zmena PREMATCH (ako Fortuna)."""
     for r in range(rounds):
@@ -898,6 +936,7 @@ def run() -> None:
         test_restart_and_gap()
         test_history()
         test_history_storage()
+        test_history_queue_cap_with_flush_in_flight()
         test_lane_isolation()
         test_persistent_restart()
         test_arbitrage()

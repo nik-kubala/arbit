@@ -188,6 +188,7 @@ class Hub:
         self.retain_days, self.retain_mb, self.min_free_mb = retain_days, retain_mb, min_free_mb
         self._lanes: dict[str, Lane] = {}
         self._owner: dict[tuple[str, str], Endpoint] = {}
+        self._active: dict[str, int] = {}               # stávkovka -> počet prijatých push prúdov (strop MAX_LANES)
         self._lock = threading.Lock()
         self._http = http
         self._local = threading.local()
@@ -213,6 +214,29 @@ class Hub:
     def lanes(self) -> list[Lane]:
         with self._lock:
             return list(self._lanes.values())
+
+    def admit(self, bookmaker: str, limit: int) -> Lane | None:
+        """Dráha pre nový push prúd; None = aktívnych stávkoviek je už `limit`. Počíta sa len to, čo práve
+        prijíma dáta – zabudnutý prúd miesto uvoľní (`release`), dráha s históriou ostáva čitateľná."""
+        with self._lock:
+            if bookmaker not in self._active and len(self._active) >= limit:
+                return None
+            self._active[bookmaker] = self._active.get(bookmaker, 0) + 1
+        try:
+            return self.lane(bookmaker)
+        except BaseException:               # dráha nevznikla (disk a pod.): miesto sa nesmie počítať ako obsadené
+            self.release(bookmaker)
+            raise
+
+    def release(self, bookmaker: str) -> None:
+        """Prúd prestal dráhu držať (zabudnutý): história sa číta ďalej, nový prúd tej istej stávkovky začína
+        snímkou, lebo kurzor zabudnutého zdroja v store neexistuje."""
+        with self._lock:
+            left = self._active.get(bookmaker, 0) - 1
+            if left > 0:
+                self._active[bookmaker] = left
+            else:
+                self._active.pop(bookmaker, None)
 
     def sources(self, now: float | None = None) -> list:
         now = self._clock() if now is None else now
@@ -359,9 +383,13 @@ class Hub:
         ep.cursor[pair] = None if applied.resync else (b.epoch, b.seq)
         return bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
 
-    def _apply(self, ln: Lane, b, size: int, room_sec: float = 30.0, sent: float | None = None) -> Applied:
+    def _apply(self, ln: Lane, b, size: int, room_sec: float = 30.0, sent: float | None = None,
+               arrived: float | None = None) -> Applied:
         now = self._clock()
-        skew = clock_skew(b.at, now if sent is None else sent, now)   # čítanie: okno požiadavky; push: teraz
+        if arrived is not None:                     # push: rozhoduje čas PRIJATIA obálky; čakanie vo fronte
+            skew = clock_skew(b.at, arrived, arrived)   # (spätný tlak histórie) nie je rozídenie hodín
+        else:                                       # čítanie: okno požiadavky [odoslanie, prijatie]
+            skew = clock_skew(b.at, now if sent is None else sent, now)
         if abs(skew) > MAX_CLOCK_SKEW_SEC:
             b = replace(b, health=Health(False, "clock_skew", (f"clock_skew: {skew:+.1f}s",), b.health.ttl))
         started = time.perf_counter()
@@ -381,7 +409,7 @@ class Hub:
 
     # ------------------------------------------------------------------ príjem od producentov (push)
 
-    def push(self, bookmaker: str, stream: str, data: dict, size: int = 0) -> Applied:
+    def push(self, bookmaker: str, stream: str, data: dict, size: int = 0, arrived: float | None = None) -> Applied:
         """Dávka producenta pod menom prúdu `server/inštancia/zdroj`. Epoch/seq/after ostávajú natívne;
         nečitateľná dávka = odmietnutá (prúd čaká na snapshot), presne ako pri čítaní exportu."""
         ln = self.lane(bookmaker)
@@ -394,7 +422,8 @@ class Hub:
             ln.tracker.source_event(bookmaker, stream, "src_error", f"dávka odmietnutá: {why}; čaká sa snapshot")
             return applied
         # prázdny heartbeat nepridá riadky histórie: nečaká za záplavou iného producenta tej istej stávkovky
-        return self._apply(ln, b, size, PUSH_ROOM_SEC if b.fixtures or b.removed or b.kind != "delta" else 0.0)
+        return self._apply(ln, b, size, PUSH_ROOM_SEC if b.fixtures or b.removed or b.kind != "delta" else 0.0,
+                           arrived=arrived)
 
     def forget(self, bookmaker: str, stream: str, why: str) -> None:
         ln = self.lane(bookmaker, create=False)

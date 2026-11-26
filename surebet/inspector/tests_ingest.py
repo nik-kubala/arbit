@@ -263,6 +263,124 @@ def test_heartbeat_skips_history_backpressure() -> None:
     assert out["results"][0]["status"] == "applied" and time.perf_counter() - t < 1.0
 
 
+def test_lane_capacity_released_after_forget() -> None:
+    """Strop dráh platí na AKTÍVNE stávkovky: zabudnutý prúd miesto uvoľní (história ostane čitateľná)
+    a znovu prijatá dráha začína snímkou, nie starým kurzorom."""
+    from . import fleet as fmod
+    clock = _Clock()
+    hub, fleet, _pf, _tok = _dash(clock, bookmakers=("BookA", "BookB", "BookC"))
+    devs = {bk: DevSource(clock) for bk in ("BookA", "BookB", "BookC")}
+    publishers = {"BookA": "srvA", "BookB": "srvB", "BookC": "srvA"}
+
+    def send(bk, cursor=None):
+        code, out = fleet.receive(publishers[bk], _env(batches=[_batch(devs[bk], bk, "pre", cursor)]))
+        assert code == 200, out
+        return out
+
+    def want_cursor(bk):
+        return {"bookmaker": bk, "source": "pre", "epoch": devs[bk].store.id, "seq": 1, "resync": False}
+
+    for bk, dev in devs.items():
+        dev.publish(bk, "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0)], clock(), complete=False)])
+    limit = fmod.MAX_LANES
+    fmod.MAX_LANES = 2
+    try:
+        assert [send(bk)["results"][0]["status"] for bk in ("BookA", "BookB")] == ["applied", "applied"]
+        full = send("BookC")["results"][0]
+        assert full["status"] == "rejected" and full["permanent"] and "2 aktívnych" in full["detail"], full
+        # prúdy zmlčia: údržba ich zabudne (store aj tracker), dráhy s históriou ostávajú
+        clock.t += FORGET_STREAM_SEC + STALE_SEC + 1
+        fleet.maintain()
+        assert hub.sources() == [] and len(hub.lanes()) == 2
+        assert hub.feed("BookA", None, 10)
+        # miesto sa uvoľnilo: nová stávkovka prejde; vrátený starý kurzor neplatí -> gap, potom snímka
+        assert send("BookC")["results"][0]["status"] == "applied"
+        back = send("BookA", (devs["BookA"].store.id, 1))
+        assert back["results"][0]["status"] == "gap" and back["results"][0]["resync"], back
+        assert {c["bookmaker"]: c for c in back["cursors"]}["BookA"] == {
+            **want_cursor("BookA"), "epoch": None, "seq": None, "resync": True}
+        assert {c["bookmaker"]: c for c in send("BookA")["cursors"]}["BookA"] == want_cursor("BookA")
+    finally:
+        fmod.MAX_LANES = limit
+
+
+def test_backpressure_does_not_block_other_bookmaker() -> None:
+    """Spätný tlak histórie jednej stávkovky (pomalý zápis) nesmie zdržať dávku inej v tej istej obálke:
+    inak jej heartbeat čaká v rade a vyjde ako zastaraný. Poradie v rámci prúdu ostáva."""
+    clock = _Clock()
+    hub, fleet, _pf, _tok = _dash(clock, bookmakers=("BookA", "BookB"))
+    da, db = DevSource(clock), DevSource(clock)
+    da.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0)], clock(), complete=False)])
+    db.publish("BookB", "pre", [_fx("e2", [_x12(2.0, 3.0, 4.0)], clock(), complete=False)])
+    assert fleet.receive("srvA", _env(batches=[_batch(da, "BookA", "pre"), _batch(db, "BookB", "pre")]))[0] == 200
+    cur = {bk: hub.lane(bk).store.cursor(bk, "srvA/main/pre") for bk in ("BookA", "BookB")}
+    blocked, release = threading.Event(), threading.Event()
+    orig_room = hub.lane("BookA").history.room
+
+    def slow_room(timeout=30.0):
+        blocked.set()
+        release.wait(5)                     # kým test nepustí, A „čaká na zápis histórie“
+        return True
+
+    hub.lane("BookA").history.room = slow_room
+    clock.t += 1
+    da.publish("BookA", "pre", [_fx("e1", [_x12(2.1, 3.0, 4.0)], clock(), complete=False)])
+    db.publish("BookB", "pre", [_fx("e2", [_x12(2.1, 3.0, 4.0)], clock(), complete=False)])
+    env = _env(batches=[_batch(da, "BookA", "pre", cur["BookA"]), _batch(db, "BookB", "pre", cur["BookB"])])
+    reply: dict = {}
+    runner = threading.Thread(target=lambda: reply.update(out=fleet.receive("srvA", env)))
+    try:
+        runner.start()
+        assert blocked.wait(2.0), "A nečaká v spätnom tlaku histórie"
+        want = (cur["BookB"][0], cur["BookB"][1] + 1)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and hub.lane("BookB").store.cursor("BookB", "srvA/main/pre") != want:
+            time.sleep(0.01)
+        assert hub.lane("BookB").store.cursor("BookB", "srvA/main/pre") == want, "B čaká za A"
+    finally:
+        release.set()
+        runner.join(5)
+        hub.lane("BookA").history.room = orig_room
+    code, out = reply["out"]
+    assert code == 200 and [r["status"] for r in out["results"]] == ["applied", "applied"], out
+    assert hub.lane("BookA").store.cursor("BookA", "srvA/main/pre") == (cur["BookA"][0], cur["BookA"][1] + 1)
+
+
+def test_push_queue_time_is_not_clock_skew() -> None:
+    """Čakanie obálky vo fronte (spätný tlak histórie, iné inštancie) nie je rozídenie hodín producenta a nesmie
+    dávke predĺžiť platnosť: rozhoduje čas prijatia, nie čas zápisu. Skutočný rozdiel hodín sa hlási ďalej."""
+    clock = _Clock()
+    hub, fleet, _pf, _tok = _dash(clock, bookmakers=("BookA",))
+    dev = DevSource(clock)
+    dev.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0)], clock(), complete=False)])
+    orig_push = hub.push
+
+    def slow_push(bk, stream, data, size=0, **kw):
+        clock.t += 10.0                     # obálka čakala vo fronte pred zápisom
+        return orig_push(bk, stream, data, size, **kw)
+
+    hub.push = slow_push
+    batch = _batch(dev, "BookA", "pre")
+    batch["health"] = {**batch["health"], "ttl": 3.0}
+    batch["at"] = clock()
+    try:
+        code, out = fleet.receive("srvA", _env(batches=[batch]))
+    finally:
+        hub.push = orig_push
+    assert code == 200 and out["results"][0]["status"] == "applied", out
+    clock.t += 0.5
+    view = hub.lane("BookA").store.sources("BookA")[0]
+    assert not any(r.startswith("clock_skew") for r in view.reasons), view.reasons
+    # čakanie vo fronte nesmie posunúť platnosť: deadline = čas dávky + ttl, nikdy čas zápisu + ttl
+    assert view.deadline is not None and view.deadline <= batch["at"] + 3.0, (view.deadline, batch["at"])
+    assert not view.usable, view.reasons
+    # skutočný rozdiel hodín producenta sa hlási naďalej (kontrola sa neoslabila)
+    late = _batch(dev, "BookA", "pre")
+    late["at"] = clock() - 10.0
+    assert fleet.receive("srvA", _env(batches=[late]))[0] == 200
+    assert "clock_skew: +10.0s" in hub.lane("BookA").store.sources("BookA")[0].reasons
+
+
 def test_envelope_validation() -> None:
     clock = _Clock()
     _hub, fleet, _pf, _tok = _dash(clock)
@@ -396,6 +514,9 @@ def run() -> None:
         test_resolve_union_and_precedence()
         test_resolve_conflicts()
         test_fleet_union_availability_and_recovery()
+        test_lane_capacity_released_after_forget()
+        test_backpressure_does_not_block_other_bookmaker()
+        test_push_queue_time_is_not_clock_skew()
         test_heartbeat_skips_history_backpressure()
         test_envelope_validation()
         test_families_fail_closed()

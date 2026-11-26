@@ -88,10 +88,10 @@ class ArbSearch:
     def run_once(self) -> None:
         now = self._clock()
         el = self.eligibility()
+        family = {bk: fam for fam, members in el["families"].items() for bk in members}   # raz za cyklus
         found: list = []
         counts = {"prematch": 0, "live": 0, "events": {}}
         if el["ok"]:
-            family = {bk: fam for fam, members in el["families"].items() for bk in members}
             books = list(family)
             for live in (False, True):
                 sports = frozenset(config.LIVE_SPORTS) if live and config.LIVE_SPORTS else None
@@ -116,7 +116,7 @@ class ArbSearch:
         with self._lock:
             current = set()
             for sb, live, max_age in found:
-                rec = self._record(sb, live, max_age, now, el["families"])
+                rec = self._record(sb, live, max_age, now, family)
                 old = self.opps.get(rec["key"])
                 if old is not None:
                     rec["first_seen"] = old["first_seen"]
@@ -136,8 +136,7 @@ class ArbSearch:
                 del self.opps[o["key"]]
             self.last_run, self.runs, self.error, self.last_counts = now, self.runs + 1, None, counts
 
-    def _record(self, sb, live: bool, max_age, now: float, fams: dict[str, list[str]]) -> dict:
-        family = {bk: fam for fam, members in fams.items() for bk in members}
+    def _record(self, sb, live: bool, max_age, now: float, family: dict[str, str]) -> dict:
         legs = []
         for leg in sb.legs:
             quotes = sb.event.markets.get(leg_market(sb.market, leg.outcome), {}).get(leg.outcome, [])

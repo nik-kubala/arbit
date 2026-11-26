@@ -18,7 +18,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .fleet import MAX_BATCHES, PROTOCOL, STALE_SEC, Fleet
 
 log = logging.getLogger("surebet.inspector")
-MAX_BODY = 64 * 1024 * 1024        # po rozbalení; jedna snímka sa deliť nesmie (2000 zápasov × 20 trhov ≈ 21 MB JSON)
+MAX_BODY = 64 * 1024 * 1024        # po rozbalení; jedna snímka sa deliť nesmie, preto je to `--max-body-mb`
+#                                   (2000 zápasov × 80 trhov ≈ 75 MB JSON → pri takých snímkach limit zvýš;
+#                                   platí na jednu súbežnú požiadavku, max_conn ich pustí naraz 64)
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
