@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .identity import SquadClass
 
-@dataclass
+@dataclass(slots=True)
 class Quote:
-    """Jeden kurz od jednej stávkovky."""
+    """Jeden kurz od jednej stávkovky. `slots`: kurzov sú v pamäti státisíce (bridge ich tvorí pri každom exporte)."""
     bookmaker: str
     price: float
     link: str | None = None
