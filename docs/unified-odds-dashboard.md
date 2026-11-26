@@ -38,7 +38,8 @@ python -m surebet.inspector --only-export                                       
   `--bookmakers '*'` povolí všetky stávkovky. Odobratie/rotácia okamžite zneplatní starý token.
 - Voľby: `--ingest-host` (127.0.0.1), `--ingest-port` (8791), `--no-ingest`, `--producers PATH`,
   `--tls-cert/--tls-key` (povinné pre inú adresu ako loopback), `--max-body-mb` (64, po rozbalení gzip),
-  `--family BK=RODINA` (opakovateľné, pozri Rodiny). Bez `--only-export` číta dashboard aj lokálne exporty
+  `--max-books` (64 aktívnych stávkoviek), `--max-streams` (64 prúdov na inštanciu producenta, PREMATCH + LIVE
+  = 2 na stávkovku), `--family BK=RODINA` (opakovateľné, pozri Rodiny). Bez `--only-export` číta dashboard aj lokálne exporty
   z `BOOKMAKERS`/`INGEST_REMOTE` ako doteraz.
 - UI ostáva iba na localhoste. Vzdialený prístup k UI: `ssh -L 8790:127.0.0.1:8790 dashboard-host`.
 - Prevádzka servera (`docs/remote-server-deployment.md`): `--export-timeout S` (čítanie exportu, predvolene 5 s;

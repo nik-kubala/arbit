@@ -188,7 +188,7 @@ class Hub:
         self.retain_days, self.retain_mb, self.min_free_mb = retain_days, retain_mb, min_free_mb
         self._lanes: dict[str, Lane] = {}
         self._owner: dict[tuple[str, str], Endpoint] = {}
-        self._active: dict[str, int] = {}               # stávkovka -> počet prijatých push prúdov (strop MAX_LANES)
+        self._active: dict[str, int] = {}               # stávkovka -> počet prijatých push prúdov (strop Fleet.max_lanes)
         self._lock = threading.Lock()
         self._http = http
         self._local = threading.local()

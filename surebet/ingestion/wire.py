@@ -20,7 +20,8 @@ import logging
 import threading
 import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import Future, as_completed
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -34,6 +35,29 @@ from .store import OddsStore
 log = logging.getLogger("surebet.ingestion")
 MAX_CLOCK_SKEW_SEC = 5.0
 MAX_PARALLEL = 8        # súbežne čítaných prúdov jedného adaptéra; zvyšok čaká, nie sčíta sa s timeoutom
+
+
+def _spawn(calls: list, workers: int) -> list[Future]:
+    """`fn(*args)` v najviac `workers` démonických vláknach. Visiaci prúd tak nezdrží ostatné prúdy ani
+    ukončenie procesu (vlákna ThreadPoolExecutor proces pri ukončení čaká až do timeoutu čítania)."""
+    jobs = deque((Future(), fn, args) for fn, args in calls)
+    futures = [f for f, _, _ in jobs]
+
+    def work() -> None:
+        while True:
+            try:
+                fut, fn, args = jobs.popleft()
+            except IndexError:
+                return
+            if fut.set_running_or_notify_cancel():
+                try:
+                    fut.set_result(fn(*args))
+                except BaseException as e:      # ako ThreadPoolExecutor: chyba patrí výsledku, nie vláknu
+                    fut.set_exception(e)
+
+    for _ in range(min(len(futures), workers)):
+        threading.Thread(target=work, daemon=True, name="odds-read").start()
+    return futures
 
 
 def clock_skew(at: float, sent: float, received: float) -> float:
@@ -219,11 +243,7 @@ class RemoteAdapter(Adapter):
         """Výsledky vo vlastných vláknach (spojenie je HTTP klient, nie zdieľaný stav)."""
         if len(items) < 2:
             return [fn(i) for i in items]
-        pool = ThreadPoolExecutor(max_workers=min(len(items), MAX_PARALLEL), thread_name_prefix="odds-read")
-        try:
-            return [f.result() for f in as_completed([pool.submit(fn, i) for i in items])]
-        finally:
-            pool.shutdown(wait=False)      # visiaci prúd dobehne sám, nesmie zdržať ostatné
+        return [f.result() for f in as_completed(_spawn([(fn, (i,)) for i in items], MAX_PARALLEL))]
 
     def collect(self) -> list[Batch]:
         return list(self.stream())
@@ -256,17 +276,15 @@ class RemoteAdapter(Adapter):
             params = {"bookmaker": self.info.bookmaker, "source": name,
                       "epoch": epoch or "", "after": "" if after is None else after}
             tasks[name] = (bases[0], params, dup, self._clock())
-        pool = ThreadPoolExecutor(max_workers=min(len(tasks), MAX_PARALLEL) or 1, thread_name_prefix="odds-read")
-        try:
-            futures = {pool.submit(self._batch, base, name, params): (name, base, dup, sent)
-                       for name, (base, params, dup, sent) in tasks.items()}
-            for fut in as_completed(futures):
-                name, base, dup, sent = futures[fut]
-                batch = self._accept(fut, base, name, dup, sent, errors)
-                if batch is not None:
-                    yield batch
-        finally:
-            pool.shutdown(wait=False)
+        calls = list(tasks.items())
+        futures = dict(zip(_spawn([(self._batch, (base, name, params)) for name, (base, params, _, _) in calls],
+                                  MAX_PARALLEL),
+                           [(name, base, dup, sent) for name, (base, _, dup, sent) in calls]))
+        for fut in as_completed(futures):
+            name, base, dup, sent = futures[fut]
+            batch = self._accept(fut, base, name, dup, sent, errors)
+            if batch is not None:
+                yield batch
         self._rounds += 1
         self._error = "; ".join(errors) or None
         if self._error:

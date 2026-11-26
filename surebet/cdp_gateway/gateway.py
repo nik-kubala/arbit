@@ -476,6 +476,7 @@ class Gateway:
                     with self._lock:    # ingest počas skladania: plán sa obnoví o 1 s ako po ingeste, nie o 5 s
                         at = now if self._plan_gen == gen else now - PLAN_CACHE_SEC + 1
                         self._plan, self._plan_at, self._plan_disabled = frags, at, disabled
+                        disabled = self.disabled()  # zákaz udelený počas skladania platí už v tejto odpovedi
         plan: dict[str, Any] = {"at": now, "disabled": disabled}
         for kind, per_site in frags.items():
             plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}

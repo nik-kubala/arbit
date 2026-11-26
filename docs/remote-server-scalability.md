@@ -106,6 +106,15 @@ Regresie zachytené pri overení vlastných zmien (opravené v `c10a9b1`, s test
 - `/odds/v1/sources` po zmene na `OddsStore.catalogue()` zlyhal pre export, ktorý má len `sources()`/`changes()` (brána skillu bookmaker-integration) – všetkých 8 brán integrácie padlo. `catalogue()` ostáva rýchlou cestou, inak sa použije `sources()`.
 - Plán gateway mimo zámku volal `source.plan` súbežne s `accept`; doxxbet a synottip iterujú svoj stav bez vlastného zámku („dictionary changed size during iteration“ → prázdny plán). Upload počas skladania plánu navyše nezneplatnil cache (značka `-inf`), plán mohol byť 5 s starý. `source.plan` beží znovu pod zámkom brány, invalidácia cez generáciu.
 
+Nezávislá kontrola vetvy (read-only agent, diff `18f69f0..bab3bf4`): bez P0; engine exaktný aj v rozdielovom teste 4 000 zápasov (3 252 surebetov vrátane 646 trojnohých reťazí, zhodný digest). Opravené z jej nálezov:
+
+- P1: strop 64 aktívnych stávkoviek a 64 prúdov na inštanciu bol konštanta – 65. kniha 100-knihovej flotily by bola odmietaná pri každej obálke. Nové voľby Inspectora `--max-books` a `--max-streams` (predvolene 64, správanie bez zmeny).
+- P2: plán gateway použil zoznam zakázaných stránok spred skladania; stránka, ktorá počas skladania nahlásila 403, mohla byť v tej odpovedi ešte plánovaná. Filtrovanie a `disabled` sa berú po skladaní (test `test_denial_during_plan_build_applies_to_same_response`, na pôvodnom kóde padá).
+- P2: čítacie vlákna `RemoteAdapter` (ThreadPoolExecutor) držali ukončenie procesu až do timeoutu čítania (60–120 s; systemd `TimeoutStopSec`). Démonické vlákna s rovnakým stropom `MAX_PARALLEL` (test `test_wire_hung_stream_does_not_delay_process_exit`; proces s visiacim 30 s čítaním končí za 0,10 s).
+- P2: komentár a docstring `fleet._run` preháňali izoláciu – viac ako 4 knihy v obálke zdieľajú vlákno.
+
+Ponechané (zdokumentované): čítacie vlákna zdieľajú HTTP klienta `RemoteAdapter` – v prevádzke je to modul `requests` (každé volanie vlastná session, bez rizika; bez keep-alive), zdieľaný `requests.Session` by vznikol iba pri explicitne podanom `http=`; dvojité započítanie zapisovanej dávky v okne chyby zápisu histórie (zahodí sa nanajvýš záznam pod stropom, fail closed); `ready()` ostane nepravdivé po prerušenom kole (ohraničené `ready_timeout`); lease sa skráti o ≤5 s, keď hodiny producenta zaostávajú (zámerne, nikdy sa nepredĺži).
+
 Zámerne nezmenené (nie sú exaktné alebo nemajú dôkaz prínosu):
 
 - Overovací prepočet (`main.py` `compute()` volaný z `_verify_bet365`, `_verify_books`, `_verify_ingest`) a druhý `classify` s `SILENT_BOOKS` ostávajú celé. `flipped_books` hlasuje nad čerstvými kurzami a tieňová kontrola je mediánová – odobratie kurzu môže vytvoriť surebet v inak nedotknutom zápase, a `_fresh` závisí od času. Prepočet iba dotknutých zápasov by nebol ekvivalentný.
@@ -156,7 +165,7 @@ Nezávislé natívne zberače sú dnes samostatné systemd jednotky (vlastná iz
 1. Scanner prepočíta všetky zápasy každý cyklus; žiadna inkrementálna arbitráž. Predpoklad: stabilné identity `Event`/`Quote` z bridge a horizont čerstvosti na zápas.
 2. `_hypotheses` posudzuje dvojice surových zápasov rôznych skupín; pri 100 knihách superlineárne. Riešenie na úrovni skupín mení výstup → rozhodnutie o stratégii párovania.
 3. Jeden GIL: PREMATCH, LIVE slučka, feedy a diagnostika súperia o jedno jadro.
-4. Inspector arb worker prepočíta všetko pre PREMATCH aj LIVE bez zmeny; zabudnuté dráhy nechávajú otvorené SQLite súbory; `MAX_LANES=64` treba pre 100 kníh zvýšiť.
+4. Inspector arb worker prepočíta všetko pre PREMATCH aj LIVE bez zmeny; zabudnuté dráhy nechávajú otvorené SQLite súbory; pre 100 kníh treba spustiť s `--max-books` ≥ 100 (a `--max-streams` podľa počtu kníh na inštanciu).
 5. Veľké snímky: dvojitá serializácia v publisheri, serializácia pre každého čitateľa, 64 MiB limit.
 6. LIVE párovanie pri 100 knihách (~17–22 s na cyklus pri `LIVE_INTERVAL_SEC=3`): okno ±15 min bez brány predpony obsahuje veľkú časť LIVE ponuky; potrebné inkrementálne párovanie (iba nové/zmenené reprezentácie) alebo LIVE shard podľa športu.
 7. Merania sú syntetické; reálnu hustotu pomenovaní a trhov 100 kníh nemáme. Zber a CPU PSI na proxmox2 skúma Sol samostatne.

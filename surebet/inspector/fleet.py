@@ -35,11 +35,11 @@ STALE_SEC = 15.0                # bez obálky -> prúdy nedostupné (publisher p
 OFFLINE_SEC = 120.0
 FORGET_STREAM_SEC = 3600.0      # nedostupný a mlčiaci prúd sa zabudne (store, tracker)
 KEEP_SEC = 7 * 86400.0          # záznam o serveri bez prúdov
-MAX_STREAMS = 64                # na inštanciu
-MAX_LANES = 64                  # aktívnych stávkoviek (dráh s prijímanými prúdmi) v dashboarde
+MAX_STREAMS = 64                # predvolený strop prúdov na inštanciu (PREMATCH + LIVE = 2 na stávkovku), `--max-streams`
+MAX_LANES = 64                  # predvolený strop aktívnych stávkoviek (dráh s prijímanými prúdmi), `--max-books`
 MAX_INSTANCES = 256
 MAX_BATCHES = 512
-INGEST_WORKERS = 4              # stávkoviek súbežne v jednej obálke: história jednej nesmie zdržať heartbeat inej
+INGEST_WORKERS = 4              # vlákien na obálku; stávkovky sa rozdelia medzi ne (viac ako 4 zdieľajú vlákno)
 
 
 @dataclass(slots=True)
@@ -99,11 +99,13 @@ def envelope_problems(env) -> tuple[int, str, str] | None:
 
 
 class Fleet:
-    def __init__(self, hub, producers: ProducersFile, clock=time.time, state_path: str | None = None):
+    def __init__(self, hub, producers: ProducersFile, clock=time.time, state_path: str | None = None,
+                 max_lanes: int = MAX_LANES, max_streams: int = MAX_STREAMS):
         self.hub, self.producers, self._clock = hub, producers, clock
+        self.max_lanes, self.max_streams = max_lanes, max_streams
         self.state_path = state_path
         self._lock = threading.Lock()
-        self._admit = threading.Lock()                  # prijatie nového prúdu: stropy MAX_STREAMS/MAX_LANES
+        self._admit = threading.Lock()                  # prijatie nového prúdu: stropy max_streams/max_lanes
         self.instances: dict[tuple[str, str], Instance] = {}
         self._load()
         hub.fleet = self
@@ -154,9 +156,10 @@ class Fleet:
                      "server_time": self._clock(), "results": results, "cursors": cursors}
 
     def _run(self, inst: Instance, batches: list, size: int, now: float) -> list[dict]:
-        """Dávky obálky po stávkovkách: poradie v rámci prúdu ostáva (dávky jednej stávkovky idú v poradí),
-        ale spätný tlak histórie jednej stávkovky nezdrží dávku inej – inak by heartbeat druhej stávkovky
-        čakal v rade a vyšiel by ako clock_skew/starý, hoci ho producent poslal včas."""
+        """Dávky obálky po stávkovkách: poradie v rámci prúdu ostáva (dávky jednej stávkovky idú v poradí).
+        Stávkovky sa rozdelia do najviac INGEST_WORKERS vlákien, takže spätný tlak histórie jednej nezdrží
+        stávkovky v ostatných vláknach (inak by ich heartbeat čakal v rade a vyšiel ako clock_skew/starý);
+        stávkovky v tom istom vlákne čakajú ďalej."""
         if not batches:
             return []
         groups: dict[str, list[int]] = {}
@@ -203,11 +206,11 @@ class Fleet:
         with self._admit:                       # stropy sa počítajú a menia pod jedným zámkom
             st = inst.streams.get((bk, native))
             if st is None:
-                if len(inst.streams) >= MAX_STREAMS:
-                    out["detail"] = f"inštancia má už {MAX_STREAMS} prúdov"
+                if len(inst.streams) >= self.max_streams:
+                    out["detail"] = f"inštancia má už {self.max_streams} prúdov"
                     return out
-                if self.hub.admit(bk, MAX_LANES) is None:
-                    out["detail"] = f"dashboard má už {MAX_LANES} aktívnych stávkoviek"
+                if self.hub.admit(bk, self.max_lanes) is None:
+                    out["detail"] = f"dashboard má už {self.max_lanes} aktívnych stávkoviek"
                     return out
                 st = inst.streams[(bk, native)] = StreamInfo(f"{inst.server}/{inst.name}/{native}")
         applied = self.hub.push(bk, st.stream, b, size, arrived=now)

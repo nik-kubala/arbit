@@ -1345,6 +1345,20 @@ def test_wire_line_assembly_is_linear() -> None:
     assert t16 < t4 * 8 + 0.05, f"riadok sa skladá kvadraticky: 4 MiB {t4 * 1000:.0f} ms, 16 MiB {t16 * 1000:.0f} ms"
 
 
+def test_wire_hung_stream_does_not_delay_process_exit() -> None:
+    """Visiaci prúd (čítanie čaká až do timeoutu) nesmie zdržať ukončenie procesu – Inspector/scanner pri
+    SIGTERM alebo `--once` končí hneď, nie po 60–120 s timeoutu čítania (systemd by ho inak zabil)."""
+    import subprocess
+    import sys
+    code = ("import time; from surebet.ingestion import wire; "
+            "f = wire._spawn([(time.sleep, (30,)), (int, ('7',))], 8); assert f[1].result() == 7")
+    root = str(Path(__file__).resolve().parents[2])
+    started = time.monotonic()
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=25, cwd=root,
+                   env={**os.environ, "PYTHONPATH": root})
+    assert time.monotonic() - started < 10, "proces čakal na visiaci prúd"
+
+
 def test_wire_catalogue_without_fixtures() -> None:
     """Katalóg `/sources` nesmie pod zámkom skladať zápasy všetkých zdrojov (O(B²·E) na kolo);
     odpoveď musí zostať rovnaká."""

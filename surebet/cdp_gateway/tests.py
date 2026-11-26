@@ -419,6 +419,30 @@ def test_ingest_during_plan_build_refreshes_plan() -> None:
         assert gw.plan()["wanted"]["sitea"] == ["a1", "a2"]
 
 
+def test_denial_during_plan_build_applies_to_same_response() -> None:
+    """Odmietnutie (403) hlásené počas skladania plánu platí už v tej istej odpovedi: stránka je v `disabled`
+    a automat ju z plánu nezbiera, hoci jej fragment vznikol pred odmietnutím."""
+    clock = _Clock()
+    a = BookmakerInfo("book_a", "A", "A", "https://a.example/", True, False)
+    b = BookmakerInfo("book_b", "B", "B", "https://b.example/", True, False)
+    mods = {"sitea": _fake_module("sitea", hosts=("a.example",), info=a),
+            "siteb": _fake_module("siteb", hosts=("b.example",), info=b)}
+    real = mods["siteb"].CaptureSource.plan
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["sitea", "siteb"], tmp, clock=clock, lock_dir="", modules=mods)
+
+        def plan_b(self, now, peers):          # stránka A je už naplánovaná; jej automat práve hlási 403
+            gw.ingest([{"url": "https://a.example/__surebet_blocked", "data": {"status": 403}, "captured_at": now}])
+            return real(self, now, peers)
+
+        mods["siteb"].CaptureSource.plan = plan_b
+        gw.ingest([_item("a1", at=clock.t, host="a.example"), _item("b1", at=clock.t, host="b.example")])
+        p = gw.plan()
+        assert "sitea" in p["disabled"] and "sitea" not in p["wanted"], p
+        assert gw.plan()["wanted"].get("sitea") is None
+
+
+
 def test_bad_urls_do_not_break_upload() -> None:
     clock = _Clock()
     with tempfile.TemporaryDirectory() as tmp:
@@ -543,6 +567,7 @@ def run() -> None:
     test_plan_peers_are_foreign_fixtures_only()
     test_source_plan_is_serialized_with_ingest()
     test_ingest_during_plan_build_refreshes_plan()
+    test_denial_during_plan_build_applies_to_same_response()
     test_bad_urls_do_not_break_upload()
     test_http()
     test_http_limits_and_denial_persistence()

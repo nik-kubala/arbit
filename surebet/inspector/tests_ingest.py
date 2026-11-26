@@ -266,7 +266,6 @@ def test_heartbeat_skips_history_backpressure() -> None:
 def test_lane_capacity_released_after_forget() -> None:
     """Strop dráh platí na AKTÍVNE stávkovky: zabudnutý prúd miesto uvoľní (história ostane čitateľná)
     a znovu prijatá dráha začína snímkou, nie starým kurzorom."""
-    from . import fleet as fmod
     clock = _Clock()
     hub, fleet, _pf, _tok = _dash(clock, bookmakers=("BookA", "BookB", "BookC"))
     devs = {bk: DevSource(clock) for bk in ("BookA", "BookB", "BookC")}
@@ -282,26 +281,22 @@ def test_lane_capacity_released_after_forget() -> None:
 
     for bk, dev in devs.items():
         dev.publish(bk, "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0)], clock(), complete=False)])
-    limit = fmod.MAX_LANES
-    fmod.MAX_LANES = 2
-    try:
-        assert [send(bk)["results"][0]["status"] for bk in ("BookA", "BookB")] == ["applied", "applied"]
-        full = send("BookC")["results"][0]
-        assert full["status"] == "rejected" and full["permanent"] and "2 aktívnych" in full["detail"], full
-        # prúdy zmlčia: údržba ich zabudne (store aj tracker), dráhy s históriou ostávajú
-        clock.t += FORGET_STREAM_SEC + STALE_SEC + 1
-        fleet.maintain()
-        assert hub.sources() == [] and len(hub.lanes()) == 2
-        assert hub.feed("BookA", None, 10)
-        # miesto sa uvoľnilo: nová stávkovka prejde; vrátený starý kurzor neplatí -> gap, potom snímka
-        assert send("BookC")["results"][0]["status"] == "applied"
-        back = send("BookA", (devs["BookA"].store.id, 1))
-        assert back["results"][0]["status"] == "gap" and back["results"][0]["resync"], back
-        assert {c["bookmaker"]: c for c in back["cursors"]}["BookA"] == {
-            **want_cursor("BookA"), "epoch": None, "seq": None, "resync": True}
-        assert {c["bookmaker"]: c for c in send("BookA")["cursors"]}["BookA"] == want_cursor("BookA")
-    finally:
-        fmod.MAX_LANES = limit
+    fleet.max_lanes = 2                 # `--max-books 2`
+    assert [send(bk)["results"][0]["status"] for bk in ("BookA", "BookB")] == ["applied", "applied"]
+    full = send("BookC")["results"][0]
+    assert full["status"] == "rejected" and full["permanent"] and "2 aktívnych" in full["detail"], full
+    # prúdy zmlčia: údržba ich zabudne (store aj tracker), dráhy s históriou ostávajú
+    clock.t += FORGET_STREAM_SEC + STALE_SEC + 1
+    fleet.maintain()
+    assert hub.sources() == [] and len(hub.lanes()) == 2
+    assert hub.feed("BookA", None, 10)
+    # miesto sa uvoľnilo: nová stávkovka prejde; vrátený starý kurzor neplatí -> gap, potom snímka
+    assert send("BookC")["results"][0]["status"] == "applied"
+    back = send("BookA", (devs["BookA"].store.id, 1))
+    assert back["results"][0]["status"] == "gap" and back["results"][0]["resync"], back
+    assert {c["bookmaker"]: c for c in back["cursors"]}["BookA"] == {
+        **want_cursor("BookA"), "epoch": None, "seq": None, "resync": True}
+    assert {c["bookmaker"]: c for c in send("BookA")["cursors"]}["BookA"] == want_cursor("BookA")
 
 
 def test_backpressure_does_not_block_other_bookmaker() -> None:

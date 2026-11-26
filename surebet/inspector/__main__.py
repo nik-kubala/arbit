@@ -21,7 +21,7 @@ import threading
 from .. import config
 from .arb import ArbSearch
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB
-from .fleet import Fleet
+from .fleet import MAX_LANES, MAX_STREAMS, Fleet
 from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
 from .ingest import make_ingest_server
 from .producers import BOOKMAKER_RE, ProducersFile
@@ -125,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tls-cert")
     ap.add_argument("--tls-key")
     ap.add_argument("--max-body-mb", type=float, default=64.0)
+    ap.add_argument("--max-books", type=int, default=MAX_LANES, help="strop aktívnych stávkoviek (push dráh)")
+    ap.add_argument("--max-streams", type=int, default=MAX_STREAMS, help="strop prúdov na inštanciu producenta")
     a = ap.parse_args(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if a.only_export:
@@ -141,7 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     ingest = None
     if not a.no_ingest:
         pf = ProducersFile(a.producers)
-        fleet = Fleet(hub, pf, state_path=os.path.join(a.history_dir, "servers.json"))
+        fleet = Fleet(hub, pf, state_path=os.path.join(a.history_dir, "servers.json"),
+                      max_lanes=a.max_books, max_streams=a.max_streams)
         ingest = make_ingest_server(fleet, a.ingest_host, a.ingest_port, a.tls_cert, a.tls_key,
                                     int(a.max_body_mb * 1024 * 1024))
         threading.Thread(target=ingest.serve_forever, daemon=True, name="inspector-ingest").start()
