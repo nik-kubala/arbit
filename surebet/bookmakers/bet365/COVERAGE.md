@@ -17,7 +17,7 @@ Nasleduje neupravený výstup `python -m surebet.ingestion evidence bet365`:
 | live:ws:socket-9:OVInPlay_26_0 | 141 (141) | 14 | 65 | 178 | 25 | 542 (383) | 0 (0) | 0 / 0 / 0 |
 | live:ws:socket-9:6V204628515C1A_26_0 | 1 (1) | 1 | 1 | 190 | 98 | 479 (433) | 0 (0) | 0 / 0 / 0 |
 | hockey-live:http:2:getsplashpods | 12 (0) | 1 | 2 | 36 | 3 | 72 (72) | 0 (0) | 0 / 0 / 0 |
-| hockey-live:ws:socket-7:InPlay_26_0 | 117 (117) | 8 | 47 | 117 | 10 | 255 (228) | 0 (0) | 0 / 0 / 0 |
+| hockey-live:ws:socket-7:InPlay_26_0 | 117 (117) | 8 | 47 | 117 | 9 | 255 (228) | 0 (0) | 0 / 0 / 0 |
 | prematch:http:2:coupon | 1 (0) | 1 | 1 | 305 | 40 | 889 (882) | 1 (1) | 1 / 1 / 3 |
 | prematch:http:6:partial | 1 (0) | 1 | 1 | 2 | 1 | 10 (10) | 0 (0) | 0 / 0 / 0 |
 | prematch:http:7:partial | 1 (0) | 1 | 1 | 2 | 1 | 10 (10) | 0 (0) | 0 / 0 / 0 |
@@ -469,6 +469,38 @@ v `OVInPlay` snímke nemá ani jeden zo 188 riadkov `EV` pole `BC` (začiatok) a
 Hokejový InPlay: 19/145 riadkov `EV` má `BC`, ale 0/145 `N2`+`N3`, čiže ani tu účastníkov niet.
 Prematch `/partial` snímky nemajú identitu účastníkov zámerne – za behu ich dopĺňa hub `_merge` z HTTP
 metadát rovnakého zápasu, čo izolované meranie nereprezentuje.
+
+### PREČO LIVE NEMÁ ANI JEDEN KLASIFIKOVANÝ TRH (audit 26. 11. 2026, iba offline záznamy)
+
+Zo 43 záznamov (`tests.recorded()`) je 640 zápasov, 1822 trhov a 6767 výberov (6336 s kurzom); sémantiku má
+jeden trh (typ 40, `/coupon`). Dôvody sú dve nezávislé vrstvy:
+
+- **Vrstva zápasu** – 419 zo 640 zápasov (711 trhov, 39 %) sa do klasifikácie vôbec nedostane: `no_participants`
+  381, `sport_unmapped` 34, `started` 3, `no_start` 1. Týka sa to všetkých LIVE prehľadov (116 + 120 + 128
+  zápasov) a izolovaných `/partial` snímok.
+- **Vrstva trhu** – zo zvyšných 1111 trhov nemá doložený význam 1110: chýbajúce pravidlo pre natívny typ
+  (1166 trhov v celom súbore), hokejové predĺženie (393), rebríky rozsahov gólov (190), kombinované ponuky
+  (34), ohlásené trhy bez výsledkov (14), presné skóre (6), handicapové stĺpcové tvary (10), rozdelené stĺpce
+  Over/Under (4), ostatné (4).
+
+LIVE **prehľady** nenesú kódy výsledkov (`N2`): `OVInPlay` má 0 z 542 riadkov `PA` s `N2`, hokejové `InPlay`
+0 z 261 a 0 z 305. Detail `6V…` kódy má, ale len pre 9 riadkov (`1777` 1/X/2, `10115` 1X/X2/12, `10161` 1/X/2),
+a práve preto kódy samé nestačia: trojcestný výsledok zápasu (`1777`) a výsledok 1. polčasu (`10161`) majú
+**rovnakú** sadu `1/X/2`. Register `CL.MR` (`1777$1¬X¬2$3`) nie je náhradou – ten istý typ sa v ňom vyskytuje
+vo viacerých skupinách a pri `1778` nesúhlasí počet výsledkov s počtom kódov. Pole obdobia/rozsahu chýba
+(`MG.OT` je `0`/`1` aj pri trhoch prvého polčasu), takže obdobie je doložené len lokalizovaným názvom trhu,
+čo dôkaz nie je. Preto typy `1777` (výsledok zápasu LIVE) a `1778` (názov sa mení so skóre, „7. gól“)
+ostávajú bez sémantiky a ich dôvod je v `KNOWN_UNMAPPED`; detail navyše bridge odmieta pre chýbajúci
+začiatok (`no_start`).
+
+**Oprava straty údaja (nie klasifikácia):** snímka `InPlay` nemá `MG`, takže natívny typ trhu sa strácal
+(51 trhov malo `type_id=None`). Typ sa teraz berie z `MA.ID` hlavičky trhu, ktorá deklaruje počet stĺpcov
+`CN`; hlavička stĺpca (`MA` s číselným ID a bez `CN`, napr. `ID=1;NA=Singapur`) typom nie je. Po oprave
+nesie typ `1777` 48 trhov (19 + 29) a `1778` 3 trhy (2 + 1), teda 51 trhov, ktoré predtým mali `type_id=None`;
+klasifikácia sa nemení, preto stĺpec „Trhy so sémantikou“ ostáva 0 a mení sa iba počet typov v riadku
+`hockey-live:ws:socket-7:InPlay_26_0` (10 → 9).
+Regresia: `tests_mapping.test_inplay_header_keeps_native_market_type` a
+`tests_mapping.test_column_header_id_is_not_a_market_type`.
 
 ### Profily vyhodnotenia stávok (D5 fáza 2, `surebet/settlement_profiles.py`)
 

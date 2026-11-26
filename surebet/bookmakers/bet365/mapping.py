@@ -68,6 +68,10 @@ KNOWN_UNMAPPED: dict[str, str] = {
     "178002": "handicap 2 možnosti: samostatné stĺpce tímov s rôznymi čiarami; zrkadlová čiara jedného "
               "trhu nie je záznamom doložená",
     "178004": "handicap 1. polčas 2 možnosti: rovnaký nedoložený stĺpcový tvar ako typ 178002",
+    "1777": "futbal LIVE: výsledok zápasu; riadky nenesú kódy výsledkov (N2) – kódy 1/X/2 sú len v registri "
+            "`CL.MR` – a záznam nemá pole obdobia ani rozsahu, preto roly ani 90 minút nemožno doložiť",
+    "1778": "futbal LIVE: riadky nenesú kódy výsledkov a názov sa mení s aktuálnym skóre („7. gól“); "
+            "v registrovaných dátach sa ten istý typ vyskytuje vo viacerých skupinách `MR`",
 }
 UNVERIFIED = "typ trhu nie je overený"
 ANNOUNCED = "stávkovka trh ohlásila, ale neposlala k nemu výsledky (doplní sa v /partial)"
@@ -335,9 +339,14 @@ def _remember(fixtures, aliases, anchor):
 
 
 def _type_of(ma, co, first, mg):
-    """Typ trhu: kandidati z riadkov, prednost ma ciselna hodnota (M170240/170240 = instancia vs typ)."""
+    """Typ trhu: kandidati z riadkov, prednost ma ciselna hodnota (M170240/170240 = instancia vs typ).
+
+    `CN` (pocet stlpcov) deklaruje iba hlavicka trhu, preto je `MA.ID` typom len s nou: hlavicky stlpcov
+    (`MA` s ciselnym ID a bez `CN`, napr. `ID=1;NA=Singapur`) su mena vysledkov, nie typy. Snimka InPlay
+    `MG` nema, takze bez tohto pravidla sa natívny typ trhu stratil.
+    """
     values = [_text(ma.get("MA")), _text(co.get("MA")), _text(first.get("MA")), _text(mg.get("MA")),
-              _text(mg.get("ID"))]
+              _text(mg.get("ID")), _text(ma.get("ID")) if _text(ma.get("CN")) else ""]
     return next((value for value in values if value.isdigit()), next((v for v in values if v), ""))
 
 
