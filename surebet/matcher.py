@@ -1007,7 +1007,10 @@ def merge_sources(
     used: dict[int, set[int]] = {}        # id(zlúčený zápas) -> z ktorých zdrojov už má zápas
     order: dict[int, int] = {}            # id(zlúčený zápas) -> poradie (prvý nájdený vyhráva)
     index: dict[tuple, list[Event]] = {}
+    pindex: dict[tuple, list[Event]] = {}   # prematch (šport, blok, predpona) -> skupiny v poradí vzniku
+    gpre: dict[int, frozenset] = {}         # id(skupina) -> predpony jej mien (brána bez LRU pri 100k+ menách)
     names: dict[tuple, list[Event]] = {}  # (šport, meno domácich, meno hostí) – pre zápasy s iným časom
+    tier3 = _tier3_on()                   # vrstva 3 hodnotí celý zoznam kandidátov (_assigned_target)
     prior = prior or {}
 
     def _prom(ev0: Event, si: int, pre: frozenset) -> Event:
@@ -1024,8 +1027,12 @@ def merge_sources(
                 for p in pre:                                # legacy: invertovaný index predpôn
                     index.setdefault((ev.sport, True, "p", p), []).append(ev)
         else:
-            index.setdefault((ev.sport, False, _bucket(ev, size)), []).append(ev)
+            b = _bucket(ev, size)
+            index.setdefault((ev.sport, False, b), []).append(ev)
+            for p in pre:
+                pindex.setdefault((ev.sport, b, p), []).append(ev)
             names.setdefault((ev.sport, _normalize(ev.home, v2), _normalize(ev.away, v2)), []).append(ev)
+        gpre[id(ev)] = pre
         return ev
 
     canon: dict[str, Event] = {}           # canonical_id -> skupina (vrstva 2 spojí neskorších členov)
@@ -1066,21 +1073,35 @@ def merge_sources(
                 # 1) bežné okno ±1 interval (rýchle); 2) až keď nič, zápasy s ROVNAKÝMI menami (po normalizácii)
                 #    v širšom okne LOOSE_TIME – cez slovník mien, nie porovnávaním všetkého so všetkým
                 b = _bucket(ev, size)
-                cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, False, b + d), [])]
+                if tier3:
+                    cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, False, b + d), [])]
+                else:
+                    # len skupiny so spoločnou predponou: ostatné by brána nižšie aj tak preskočila bez
+                    # vedľajšieho účinku, poradie (podľa vzniku) ostáva -> rovnaké skupiny aj trace
+                    cands = list({id(m): m for d in (-1, 0, 1) for p in pre
+                                  for m in pindex.get((ev.sport, b + d, p), ())}.values())
                 cands.sort(key=lambda m: order[id(m)])
                 nh, na = _normalize(ev.home, v2), _normalize(ev.away, v2)
+                seen = set(map(id, cands))   # identita, nie dataclass __eq__ (O(polí) na porovnanie)
                 cands += [m for m in names.get((ev.sport, nh, na), []) + names.get((ev.sport, na, nh), [])
-                          if m not in cands]
+                          if id(m) not in seen]
                 if ev.sport in wide:           # tenis (v2 aj ďalšie): iné časy pri rovnakých (nie úplne rovnako písaných) menách
                     k = int(LOOSE_TIME[ev.sport].total_seconds() // size) + 1
                     seen = set(map(id, cands))
-                    cands += [m for d in range(-k, k + 1) if abs(d) > 1
-                              for m in index.get((ev.sport, False, b + d), []) if id(m) not in seen]
+                    for d in range(-k, k + 1):
+                        if abs(d) <= 1:
+                            continue
+                        if tier3:
+                            more = index.get((ev.sport, False, b + d), [])
+                        else:
+                            more = sorted({id(m): m for p in pre for m in pindex.get((ev.sport, b + d, p), ())}.values(),
+                                          key=lambda m: order[id(m)])
+                        cands += [m for m in more if id(m) not in seen]
             target = None
             for m in cands:
                 if si in used.setdefault(id(m), set()):   # dva zápasy jedného zdroja nie sú ten istý zápas
                     continue
-                if not ev.live and pre.isdisjoint(_prefixes(m.home, m.away, v2)):
+                if not ev.live and pre.isdisjoint(gpre[id(m)]):
                     continue
                 ovv = _ov_pair(ov, m.id, ev.id) if ov else None
                 if ovv == "different":
@@ -1518,16 +1539,20 @@ def _ov_pair(ov: dict, ida: str, idb: str) -> str | None:
     return ov.get("|".join(sorted((ida, idb))))
 
 
-def _confirmed_groups(merged: list[Event]) -> set[frozenset]:
-    """Páry id v rámci potvrdených skupín (plán 8.2): tie nie sú hypotézy ani čerstvo
-    sa nevyhodnocujú – skupina nemôže obsahovať neistý pár."""
-    out: set[frozenset] = set()
-    for e in merged:
+def _confirmed_groups(merged: list[Event]) -> dict[str, list[int]]:
+    """Člen -> indexy potvrdených skupín (plán 8.2): pár v jednej skupine nie je hypotéza
+    ani sa čerstvo nevyhodnocuje. Mapa je O(členov), nie O(členov²) frozensetov páru."""
+    out: dict[str, list[int]] = {}
+    for gi, e in enumerate(merged):
         if len(e.members) > 1:
-            for i in range(len(e.members)):
-                for j in range(i + 1, len(e.members)):
-                    out.add(frozenset((e.members[i], e.members[j])))
+            for mid in e.members:
+                out.setdefault(mid, []).append(gi)
     return out
+
+
+def _same_group(groups: dict[str, list[int]], ida: str, idb: str) -> bool:
+    ga, gb = groups.get(ida), groups.get(idb)
+    return ga is not None and gb is not None and any(g in gb for g in ga)
 
 
 def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelta,
@@ -1541,8 +1566,20 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
     wide = V2_WIDE_SCAN if v2 else WIDE_SCAN
     size = max(60, int(time_tol.total_seconds()))
     index: dict[tuple, list[Event]] = {}
+    pindex: dict[tuple, list[tuple[int, Event]]] = {}   # (šport, live, blok, predpona) -> (poradie, zápas)
     names: dict[tuple, list[Event]] = {}
     pairs: dict[tuple[str, str], tuple[Event, Event]] = {}   # usporiadaný pár id -> (a, b)
+    confirmed = _confirmed_groups(merged)
+
+    def block(sport: str, live: bool, b: int, pre: frozenset) -> list[Event]:
+        # prefixová brána cez invertovaný index: rovnaká množina aj poradie ako filter celého
+        # bloku, ale bez O(veľkosť bloku) prechodu na každý zápas (100 kníh = tisíce v bloku)
+        if len(pre) == 1:
+            return [m for _, m in pindex.get((sport, live, b, next(iter(pre))), [])]
+        hit = {id(m): (seq, m) for p in pre for seq, m in pindex.get((sport, live, b, p), [])}
+        return [m for _, m in sorted(hit.values(), key=lambda t: t[0])]
+
+    seq = 0
     for si, events in enumerate(sources):
         for ev in events:
             pre = _prefixes(ev.home, ev.away, v2)
@@ -1550,43 +1587,51 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
                 # WP4.1: rovnaké LIVE bloky ako merge_sources (15-min mriežka / predpony legacy) –
                 # pár mimo bloku by merge nikdy nespojil, hypotéza nad ním je len šum a O(n²)
                 if ev.start_real:
-                    cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, True, _bucket(ev, 900) + d), [])]
+                    cands = [m for d in (-1, 0, 1) for m in block(ev.sport, True, _bucket(ev, 900) + d, pre)]
                 else:
-                    cands = _live_pref_cands(index, pre, ev)
+                    cands = [m for m in _live_pref_cands(index, pre, ev)
+                             if not pre.isdisjoint(_prefixes(m.home, m.away, v2))]
             else:
                 b = _bucket(ev, size)
-                cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, False, b + d), [])]
+                cands = [m for d in (-1, 0, 1) for m in block(ev.sport, False, b + d, pre)]
+                seen = set(map(id, cands))
                 nh, na = _normalize(ev.home, v2), _normalize(ev.away, v2)
-                cands += [m for m in names.get((ev.sport, nh, na), []) + names.get((ev.sport, na, nh), [])
-                          if m not in cands]
+                for m in names.get((ev.sport, nh, na), []) + names.get((ev.sport, na, nh), []):
+                    if id(m) not in seen and not pre.isdisjoint(_prefixes(m.home, m.away, v2)):
+                        seen.add(id(m))
+                        cands.append(m)
                 if ev.sport in wide:
                     k = int(LOOSE_TIME[ev.sport].total_seconds() // size) + 1
-                    seen = {id(m) for m in cands}
                     cands += [m for d in range(-k, k + 1) if abs(d) > 1
-                              for m in index.get((ev.sport, False, b + d), []) if id(m) not in seen]
+                              for m in block(ev.sport, False, b + d, pre) if id(m) not in seen]
                 # prefixová brána platí v oboch fázach: bez jedného spoločného začiatku slova
                 # mená podobné byť nemôžu – LIVE all-pairs by bolo kvadratické (nález 6)
-            cands = [m for m in cands if not pre.isdisjoint(_prefixes(m.home, m.away, v2))]
             for m in cands:
                 if m.id.rsplit(":", 1)[0] == ev.id.rsplit(":", 1)[0]:
                     continue       # dva zápasy jedného zdroja nie sú jedna hypotéza
+                if _same_group(confirmed, ev.id, m.id):
+                    continue       # potvrdený pár v skupine nie je hypotéza (plán 8.2, nález 6: bez prepočtu)
                 pairs.setdefault((min(ev.id, m.id), max(ev.id, m.id)), (m if m.id < ev.id else ev,
                                                                        ev if m.id < ev.id else m))
-            if ev.live:
-                index.setdefault((ev.sport, True, _bucket(ev, 900)), []).append(ev)
+            seq += 1
+            bk = _bucket(ev, 900) if ev.live else _bucket(ev, size)
+            if ev.live:     # bloky aj predpony LIVE číta _live_pref_cands (legacy bez začiatku)
+                index.setdefault((ev.sport, True, bk), []).append(ev)
                 if not ev.start_real:
                     for p in pre:
                         index.setdefault((ev.sport, True, "p", p), []).append(ev)
             else:
-                index.setdefault((ev.sport, False, _bucket(ev, size)), []).append(ev)
                 names.setdefault((ev.sport, _normalize(ev.home, v2), _normalize(ev.away, v2)), []).append(ev)
+            for p in pre:
+                pindex.setdefault((ev.sport, ev.live, bk, p), []).append((seq, ev))
     provisional: list[ProvisionalGroup] = []
     decisions: list[dict] = []
-    confirmed = _confirmed_groups(merged)
     scored = []
+    # Čerstvý dôvod závisí len od polí v _reason_sig (100 kníh = 100×100 párov dvoch susedných skupín,
+    # mená/časy sa medzi knihami opakujú) – memo len počas tohto volania (aliasy sa medzitým nemenia)
+    sigs: dict[int, tuple] = {}
+    fresh: dict[tuple, str | None] = {}
     for (ida, idb), (a, b) in sorted(pairs.items()):
-        if frozenset((ida, idb)) in confirmed:
-            continue       # potvrdený pár v skupine nie je hypotéza (plán 8.2, nález 6: bez prepočtu)
         ovv = _ov_pair(ov, ida, idb) if ov else None
         if ovv == "different":
             continue       # vrstva 0: zákaz revízora – žiadna hypotéza
@@ -1597,7 +1642,13 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
             reason = "override_conflict" if ovv in ("same", "same_swapped") else "anchor_conflict"
             scored.append((_pair_evidence(a, b, reason, v2), ida, idb, a, b, reason))
             continue          # kotva so sanity konfliktom: neistá dvojica, hypotéza na revíziu (WP2.A)
-        reason = _reason_from_detail(detail, a, b, threshold, time_tol, v2)
+        if detail is None:
+            sa = sigs.get(id(a)) or sigs.setdefault(id(a), _reason_sig(a))
+            sb = sigs.get(id(b)) or sigs.setdefault(id(b), _reason_sig(b))
+            reason = fresh[(sa, sb)] if (sa, sb) in fresh else \
+                fresh.setdefault((sa, sb), _ambiguity_reason(a, b, threshold, time_tol, v2))
+        else:
+            reason = _reason_from_detail(detail, a, b, threshold, time_tol, v2)
         if reason is None and ovv in ("same", "same_swapped") and detail is not None:
             # vrstva 0 žiada verdikt „same“, ale tvrdé veto nesúhlasí (plán 8.1):
             # nespája sa a nesmie zmiznúť – hypotéza override_conflict na revíziu
@@ -1634,6 +1685,18 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
                           "orientation": t3_rel or "unknown", "tier": 3,
                           "reasons": ["shadow_diff"], "evidence": {"active": active or None}})
     return provisional, decisions
+
+
+@lru_cache(maxsize=50_000)
+def _league_class(league: str) -> "_identity.SquadClass":
+    return _identity.squad_class_from_text(_identity.strip_division(league))
+
+
+def _reason_sig(e: Event) -> tuple:
+    """Všetko, čo _ambiguity_reason (→ _decide/_hard_veto/_names_relation/_plausible/_score_ok) zo zápasu
+    číta; súťaž len cez krajiny a triedu (_squad_fields, _league_countries). Nové čítané pole = pridať sem."""
+    return (e.sport, e.live, e.start, e.start_real, e.home, e.away, e.score,
+            _league_countries(e.league), _league_class(e.league))
 
 
 def _reason_from_detail(detail: tuple | None, a: Event, b: Event, threshold: float,
