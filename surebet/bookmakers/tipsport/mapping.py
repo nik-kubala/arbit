@@ -50,12 +50,14 @@ ROLES_DOUBLE_CHANCE = {"10": "1X", "12": "12", "02": "X2"}
 # Obe bunky musia po prečítaní dať tú istú čiaru so zrkadlovým znamienkom, inak trh nemá význam.
 _TOTALS_LABEL = re.compile(r"^([+-])\s*([0-9]+(?:\.[0-9]+)?)$")
 _HANDICAP_LABEL = re.compile(r"^([12])\s*\(\s*([+-])\s*([0-9]+(?:\.[0-9]+)?)\s*\)$")
-# Segment trhu je v `label` ("2.s" -> set2, "1.št" -> quarter1); nezachytený tvar = bez významu.
-_SEGMENT = {"set": re.compile(r"^([1-7])\.s$"), "quarter": re.compile(r"^([1-4])\.št$")}
+# Segment trhu je v `label` ("2.s" -> set2, "1.št" -> quarter1, "1.pol" -> half1); nezachytený tvar =
+# bez významu.
+_SEGMENT = {"set": re.compile(r"^([1-7])\.s$"), "quarter": re.compile(r"^([1-4])\.št$"),
+            "half": re.compile(r"^([12])\.pol$")}
 
 _CONTACT = frozenset({"soccer", "icehockey", "basketball", "handball"})   # športy s remízou v riadnom čase
 _HALF = frozenset({"soccer", "basketball", "handball"})                   # športy s doloženým polčasom
-_RACKET = frozenset({"tennis", "tabletennis", "esports"})                 # dvojcestný víťaz bez remízy
+_NO_DRAW = frozenset({"tennis", "tabletennis", "volleyball", "esports"})  # dvojcestný víťaz bez remízy
 
 
 @dataclass(frozen=True)
@@ -70,20 +72,17 @@ class Rule:
 
 _WINNER_3_REG = Semantics(WINNER, 3, MATCH, REGULATION)
 _WINNER_2_NA = Semantics(WINNER, 2, MATCH, NOT_APPLICABLE)
-_WINNER_3_HALF = Semantics(WINNER, 3, "half1", REGULATION)
 _DOUBLE_CHANCE_3_REG = Semantics(DOUBLE_CHANCE, 3, MATCH, REGULATION)
 
 _R3 = Rule(LABELS_3WAY, _WINNER_3_REG, _CONTACT, ROLES_3WAY,
            "3 výsledky 1/0/2 s remízou; v hokeji/basketbale/hádzanej existuje remíza len v riadnom čase, "
            "pre futbal je to pravidlo prevzaté z legacy providera (providers/tipsport_sk_live.py:1-10)")
-_R2 = Rule(LABELS_2WAY, _WINNER_2_NA, _RACKET, ROLES_2WAY,
-           "2 výsledky 1/2, remíza v týchto športoch neexistuje; rovnaké ako legacy provider")
+_R2 = Rule(LABELS_2WAY, _WINNER_2_NA, _NO_DRAW, ROLES_2WAY,
+           "2 výsledky 1/2 a remíza v týchto športoch neexistuje; volejbal je doložený záznamom LIVE "
+           "(`live_capture_2026-11-05.jsonl`: trh „Zápas“ s labelmi 1/2 bez segmentu), ostatné ako legacy provider")
 _RDC = Rule(LABELS_DOUBLE_CHANCE, _DOUBLE_CHANCE_3_REG, _CONTACT, ROLES_DOUBLE_CHANCE,
             "labely 10/02/12 sú presne doplnky 1/X/2 a sedia v tom istom trhu/riadku ako 1X2 "
             "(eventTable t-1gp1-1 bunka 2, offer stĺpce 10/02/12 vedľa 1/0/2)")
-_RHALF = Rule(LABELS_3WAY, _WINNER_3_HALF, _HALF, ROLES_3WAY,
-              "natívny typ WINNER_HALFTIME / tabuľka „Výsledok 1. polčasu“ s labelom 1.pol; "
-              "obdobie je v kóde trhu, nie odvodené z poradia")
 
 
 @dataclass(frozen=True)
@@ -99,12 +98,26 @@ class LinedRule:
 
 @dataclass(frozen=True)
 class WinnerSetRule:
-    """Víťaz segmentu (set/štvrtina): presná sada labelov -> dvoj-/trojcestný význam s obdobím zo segmentu."""
+    """Víťaz segmentu (set/štvrtina/polčas): presná sada labelov -> význam s obdobím zo segmentu."""
     labels: frozenset[str]
     way: int
     sports: frozenset[str]
     period_from: str
     scope: str
+    evidence: str
+
+
+@dataclass(frozen=True)
+class NamedRule:
+    """Trh bez kódov výsledkov: roly sa čítajú z mien výberov, ktoré v tom istom zápase nesú doloženú rolu.
+
+    Používa sa len tam, kde bunky nenesú kódy výsledkov (prematch detail ich má ako poradové čísla
+    ponuky) a meno účastníka je jediný dôkaz o role. Množina rolí musí sedieť presne; neznáme alebo
+    nejednoznačné meno = trh bez významu.
+    """
+    semantics: Semantics
+    roles: frozenset[str]
+    sports: frozenset[str]
     evidence: str
 
 
@@ -125,6 +138,10 @@ LINED: dict[str, LinedRule] = {
         TOTALS, "points", frozenset({"basketball"}), REGULATION, "quarter",
         "typ …QUARTER_POINTS, bunky „- N“/„+ N“; obdobie z `label` „N.št“ (long_label „Počet bodov v N. "
         "štvrtine“); štvrtina je vždy riadny čas (segment nemôže obsahovať predĺženie)"),
+    "ASIAN_TOTAL_HALFTIME_POINTS": LinedRule(
+        TOTALS, "points", frozenset({"basketball"}), REGULATION, "half",
+        "typ …HALFTIME_POINTS, bunky „- N“/„+ N“; obdobie z `label` „N.pol“ (long_label „Počet bodov v N. "
+        "polčase“); polčas je vždy riadny čas (segment nemôže obsahovať predĺženie)"),
     "ASIAN_TOTAL_WHOLE_MATCH_WITH_OVERTIME_POINTS": LinedRule(
         TOTALS, "points", frozenset({"basketball"}), OVERTIME, "match",
         "typ aj názov „Počet bodov vrátane predĺženia“ → rozsah predĺženie (OVERTIME); bunky „- N“/„+ N“"),
@@ -143,6 +160,12 @@ WINNER_SEGMENTS: dict[str, WinnerSetRule] = {
         LABELS_3WAY, 3, frozenset({"basketball"}), "quarter", REGULATION,
         "typ WINNER_QUARTER, bunky 1/0/2 vrátane „Remíza“; obdobie z `label` „N.št“ (long_label „Výsledok "
         "N. štvrtiny“); remíza v štvrtine existuje len v riadnom čase, preto 3-cestný"),
+    # Ten istý typ nesie oba polčasy: v zázname `live_capture_2026-11-05.jsonl` má basketbalový trh
+    # `label` „2.pol“ a futbalový „1.pol“, preto sa obdobie čítá z `label`, nie z kódu trhu.
+    "WINNER_HALFTIME": WinnerSetRule(
+        LABELS_3WAY, 3, _HALF, "half", REGULATION,
+        "typ WINNER_HALFTIME, bunky 1/0/2 vrátane „Remíza“; obdobie z `label` „N.pol“ (long_label „Výsledok "
+        "N. polčasu“) – kód trhu majú oba polčasy rovnaký; remíza v polčase je len riadny čas"),
 }
 
 # Kľúč = (rodina natívneho typu trhu, presný názov trhu alebo None). Rodina vzniká z kódu odrezaním
@@ -151,9 +174,23 @@ WINNER_SEGMENTS: dict[str, WinnerSetRule] = {
 RULES: dict[tuple[str, str | None], tuple[Rule, ...]] = {
     ("WINNER_3W_2W_2W_3U", None): (_R3, _RDC),                  # LIVE eventGroupId
     ("WINNER_3W_2W_2W_2U", None): (_R2,),                       # LIVE eventGroupId
-    ("WINNER_HALFTIME", None): (_RHALF,),                       # LIVE eventGroupId
     ("WINNER_WHOLE_MATCH", None): (_R3, _R2, _RDC),             # PREMATCH offer matchView
     ("WINNER_3W", "Výsledok zápasu"): (_R3, _RDC),              # PREMATCH detail eventStatId
+}
+# Tabuľky bez kódov výsledkov: kľúč = (rodina natívneho typu, presný názov tabuľky). Obdobie je v názve
+# tabuľky, roly sa čítajú z mien výberov, ktoré v tom istom zápase doložil trh s kódmi (`known`).
+NAMED: dict[tuple[str, str], tuple[NamedRule, ...]] = {
+    ("WINNER_3W", "Výsledok 1. polčasu"): (
+        NamedRule(Semantics(WINNER, 3, "half1", REGULATION), frozenset({"home", "draw", "away"}), _HALF,
+                  "tabuľka `eventStatId` WINNER_3W-1/2 s názvom „Výsledok 1. polčasu“ v zázname "
+                  "`prematch/match_detail_8424987.json` (bunky 10001/10003/10005): meno domáceho/hostia/"
+                  "„Remíza“ je v tom istom zápase doložené kódmi 1/0/2; legacy providers/extension.py:985-990 "
+                  "mapuje poradové čísla, ale iba pre futbal"),
+        NamedRule(Semantics(DOUBLE_CHANCE, 3, "half1", REGULATION), frozenset({"1X", "X2", "12"}), _HALF,
+                  "druhá tabuľka „Výsledok 1. polčasu“ (eventId 2295367311) nesie mená „Neprehra Viborg Ž“, "
+                  "„Nebude remíza“, „Neprehra Esbjerg Ž“, ktoré v tom istom zápase doložili kódy 10/12/02 "
+                  "(tabuľka „Výsledok zápasu“, eventId 2295367314)"),
+    ),
 }
 # Typy, ktoré poznáme a zámerne neklasifikujeme – konkrétny dôvod namiesto všeobecného „neoverené“.
 # Typy s pravidlom (RULES/LINED/WINNER_SEGMENTS) tu nie sú: keby dáta mali inú sadu výsledkov, classify
@@ -179,7 +216,6 @@ KNOWN_UNMAPPED: dict[str, str] = {
     "ASIAN_TOTAL_WHOLE_MATCH_POINTS": "počet bodov za zápas; jednotka bodov pre tento typ nie je pre scanner doložená",
     "TOTAL_ROUNDS_MAP_ROUNDS": "počet kôl v mape (ešporty); esporty spájajú hry s rôznymi pravidlami a mapy "
                                "scanner neporovnáva",
-    "ASIAN_TOTAL_HALFTIME_POINTS": "počet bodov v polčase (basketbal); polčasový total nie je pre scanner doložený",
     "ASIAN_TOTAL_HALFTIME_GOALS": "futbalový polčasový total gólov; spadá pod AGENTS.md pravidlo o futbalových "
                                   "totaloch (90-minútové pravidlo nepotvrdené), preto sa neposiela",
     "ASIAN_TOTAL_WHOLE_MATCH_GOALS": "futbal: zakázané AGENTS.md (90-minútové pravidlo); hokej: rozsah riadny "
@@ -188,7 +224,10 @@ KNOWN_UNMAPPED: dict[str, str] = {
                                                    "(10/02, chýba 12); neúplná sada sa neklasifikuje",
     "TOP_MATCHES": "TOP prehľad nemá identitu typu trhu (len bunky 1/0/2/10/02), preto sa neklasifikuje",
     "WINNER_3W": "víťaz 1. polčasu z detailu nesie v bunkách poradové čísla ponuky (10001...), nie kódy "
-                 "výsledkov 1/0/2, preto sa rola nedá určiť; LIVE trh WINNER_HALFTIME kódy má",
+                 "výsledkov 1/0/2; rola sa čítá z mien, ktoré v tom istom zápase doložil trh s kódmi, "
+                 "bez nich sa trh neklasifikuje",
+    "DRAW_NO_BET": "výsledok zápasu bez remízy: nie je doložené, či sa pri remíze vklad vracia (draw no bet) "
+                   "alebo prepadá (dvojcestný víťaz); legacy providers/extension.py:984 ho mapuje len pre futbal",
     "WINNER_FIRST_GAME_PART": "ponuka 1. časti hry (polčas/tretina) je v záznamoch prázdna, sadu výsledkov "
                               "preto nepoznáme",
 }
@@ -280,13 +319,32 @@ def _segment_winner(rule: WinnerSetRule, sport_name: str | None, labels: list[st
     return Semantics(WINNER, rule.way, period, rule.scope), {label: roles[label] for label in labels}, None
 
 
+def _named(rules: tuple[NamedRule, ...], sport_name: str | None, labels: list[str], names: list[str],
+           known: Mapping[str, str] | None) -> tuple[Semantics | None, dict[str, str], str | None]:
+    """Roly z mien výberov: meno musí mať v tom istom zápase doloženú rolu a sada rolí musí sedieť presne."""
+    if known is None or len(names) != len(labels):
+        return None, {}, "bunky nemajú kódy výsledkov a mená výberov nie sú doložené v tom istom zápase"
+    roles = {label: known.get(selection_name) for label, selection_name in zip(labels, names)}
+    unknown = [selection_name for label, selection_name in zip(labels, names) if roles[label] is None]
+    if unknown:
+        return None, {}, f"neznáme mená výberov {sorted(unknown)} – rola sa nedá určiť"
+    if sport_name not in {sport for rule in rules for sport in rule.sports}:
+        return None, {}, f"tabuľka bez kódov pre šport {sport_name!r} nie je doložená"
+    for rule in rules:
+        if sport_name in rule.sports and len(roles) == len(rule.roles) and set(roles.values()) == rule.roles:
+            return rule.semantics, roles, None
+    return None, {}, f"mená výberov {sorted(names)} nedávajú doloženú sadu rolí"
+
+
 def classify(sport_name: str | None, code: str, name: str | None, labels: Iterable[str],
-             *, segment: Any = None) -> tuple[Semantics | None, dict[str, str], str | None]:
+             *, segment: Any = None, names: Iterable[str] | None = None,
+             known: Mapping[str, str] | None = None) -> tuple[Semantics | None, dict[str, str], str | None]:
     """-> (význam, label výsledku -> rola, dôvod chýbajúceho významu). Pri pochybnosti vždy dôvod.
 
     `segment` = natívny `label` trhu ("1.s", "2.št", "1.pol"); obdobie segmentových trhov sa číta len
     z neho, nikdy z čísla skupiny v kóde. Čiarové a segmentové trhy majú vlastné pravidlá (LINED,
-    WINNER_SEGMENTS) – aj tie fail-closed pri akejkoľvek nezhode, s konkrétnym dôvodom.
+    WINNER_SEGMENTS) – aj tie fail-closed pri akejkoľvek nezhode, s konkrétnym dôvodom. Tabuľky bez
+    kódov výsledkov (NAMED) dostanú roly len z `names` + `known` (mená doložené iným trhom toho zápasu).
     """
     got = [str(label) for label in labels]
     if len(set(got)) != len(got):
@@ -311,6 +369,9 @@ def classify(sport_name: str | None, code: str, name: str | None, labels: Iterab
         return _lined(LINED[fam], sport_name, got, segment)
     if fam in WINNER_SEGMENTS:
         return _segment_winner(WINNER_SEGMENTS[fam], sport_name, got, segment)
+    named = NAMED.get((fam, name or ""))
+    if named:
+        return _named(named, sport_name, got, [str(selection_name) for selection_name in names or ()], known)
     return None, {}, KNOWN_UNMAPPED.get(fam) or UNVERIFIED
 
 
@@ -361,12 +422,19 @@ def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
 
 
 def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, observed_at: float,
-           confirmed_at: float | None = None, max_age: float | None = None) -> Market:
-    """Jeden natívny trh -> kontrakt; význam z `classify`, nič sa nezahadzuje."""
+           confirmed_at: float | None = None, max_age: float | None = None,
+           known: Mapping[str, str] | None = None) -> Market:
+    """Jeden natívny trh -> kontrakt; význam z `classify`, nič sa nezahadzuje.
+
+    `known` = meno výberu -> doložená rola v tom istom zápase (z trhov, ktoré majú kódy výsledkov);
+    používa ho iba tabuľka bez kódov (NAMED), inak sa ignoruje.
+    """
     code = str(raw.get("event_group_id") or "")
     name = str(raw.get("name") or code)
     semantics, role_by_label, note = classify(sport_name, code, raw.get("name"), _labels(raw),
-                                              segment=raw.get("label"))
+                                              segment=raw.get("label"),
+                                              names=[str(sel.get("name") or "") for sel in raw.get("selections") or ()],
+                                              known=known)
     selections = tuple(selection(sel, role_by_label.get(str(sel.get("label") or "")))
                        for sel in raw.get("selections") or ())
     endpoint = (raw.get("source") or {}).get("endpoint")
@@ -397,14 +465,26 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
     """
     sport_name, sport_raw = sport(match.get("super_sport_id"))
     home, away = _teams(match.get("name"))
-    markets = []
-    for item in match.get("markets") or ():
+
+    def mapped(item: Mapping[str, Any], known: Mapping[str, str] | None = None) -> Market:
         at, age = market_times(item) if market_times is not None else (None, None)
         if at is None:
             at = _latest(item)
-        markets.append(market(item, sport_name=sport_name, transport=transport,
-                              observed_at=at or 0.0,   # bez času zmeny ostáva 0.0: token sa nesmie hýbať
-                              confirmed_at=at if market_times is not None else None, max_age=age))
+        return market(item, sport_name=sport_name, transport=transport,
+                      observed_at=at or 0.0,   # bez času zmeny ostáva 0.0: token sa nesmie hýbať
+                      confirmed_at=at if market_times is not None else None, max_age=age, known=known)
+
+    # Tabuľky bez kódov výsledkov (NAMED) dostanú roly z mien, ktoré v tom istom zápase doložil trh
+    # s kódmi; rozpor medzi dvoma trhmi meno zneplatní (None), nikdy sa nehádá.
+    markets = [mapped(item) for item in match.get("markets") or ()]
+    known: dict[str, str | None] = {}
+    for item in markets:
+        for sel in item.selections if item.semantics is not None else ():
+            if sel.role:
+                known[sel.name] = sel.role if known.get(sel.name, sel.role) == sel.role else None
+    if known:
+        markets = [m if m.semantics is not None else mapped(raw, known)
+                   for raw, m in zip(match.get("markets") or (), markets)]
     score = match.get("score")
     if sport_name in SCORE_SPORTS and isinstance(score, str) and ":" in score:
         score = score.replace(":", "-", 1)
