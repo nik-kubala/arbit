@@ -8,7 +8,9 @@ je `"<šablóna>|<špecifikátory>"` a výbery nesú natívne `extId`.
 Dôkaz klasifikácie: legacy provider `surebet/providers/stake.py` (`market_of`, tabuľky rolí) – ten istý
 skrátený tvar a tie isté čísla šablón. Vlastné pravidlá vyhodnotenia stake.com sú **NEOVERENÉ**
 (herný plán stake.com sa v repozitári nenachádza); mapujeme preto len to, čo legacy tabuľka doložila,
-a každý iný trh ostáva bez významu s dôvodom (`semantics=None`, `note`).
+a každý iný trh ostáva bez významu s dôvodom (`semantics=None`, `note`). Zber sa tým nezužuje – bez
+významu ostáva aj trh, ktorého špecifikátory nesedia presne na doložený tvar (neznámy špecifikátor =
+neznáma varianta trhu), takže ho arbitráž neporovná.
 """
 from __future__ import annotations
 
@@ -37,7 +39,8 @@ _OU = {12: "over", 13: "under"}
 _AH = {1714: "home", 1715: "away"}
 _YN = {74: "yes", 76: "no"}
 
-_E = "surebet/providers/stake.py market_of (skrátený tvar zberača); pravidlá stake.com NEOVERENÉ"
+_E = ("legacy: surebet/providers/stake.py:89-142 (market_of, tabuľky rolí), unverified – "
+      "pravidlá vyhodnotenia stake.com nie sú v repozitári")
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,7 @@ UNKNOWN_TPL = "šablóna trhu nie je doložená v legacy providerovi"
 BAD_OUTCOMES = "neočakávaná sada výberov pre túto šablónu"
 MISSING_LINE = "chýba čiara (total/hcp) v špecifikátoroch"
 BAD_SPEC = "špecifikátory nezodpovedajú doloženému tvaru trhu"
+UNKNOWN_SPEC = "neznámy špecifikátor – varianta trhu nie je doložená:"
 
 _SPEC_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^|]*)")
 
@@ -124,6 +128,11 @@ def classify(sport: str, tpl: int, spec: Mapping[str, str],
     for key, want in (rule.spec or {}).items():
         if spec.get(key) != want:
             return None, {}, BAD_SPEC
+    documented = set(rule.spec or ()) | ({rule.line} if rule.line else set())
+    extra = sorted(set(spec) - documented)
+    if extra:
+        # Neznámy špecifikátor = možná iná varianta trhu (boost, hráč, iné obdobie) – bez významu.
+        return None, {}, f"{UNKNOWN_SPEC} {', '.join(extra)}"
     ids = [oid for oid, _ in outcomes]
     if not ids or len(set(ids)) != len(ids) or any(oid not in rule.roles for oid in ids):
         return None, {}, BAD_OUTCOMES

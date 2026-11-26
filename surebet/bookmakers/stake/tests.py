@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import functools
 import json
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -113,6 +114,79 @@ def test_mapping_unjustified_markets_stay_untranslated():
     assert sem is None and note == mapping.UNKNOWN_TPL
     sem, roles, note = mapping.classify("tennis", 202, {"setnr": "2"}, [(4, 1.5), (5, 2.5)])
     assert sem is None and note == mapping.BAD_SPEC
+
+
+def test_mapping_is_equivalent_to_the_legacy_oracle():
+    """Legacy `market_of` ako orákulum: na každom zaznamenanom trhu musí nové mapovanie vydať ten istý
+    kľúč scannera a tie isté roly (`references/semantics.md`: ekvivalenčný test s legacy zdrojom je
+    povinný, keď legacy existuje). Nové mapovanie smie byť len PRÍSNE NEJŠIE, nikdy iné."""
+    from ...providers.stake import market_of
+    checked = 0
+    for fx in recorded()[0][1]:
+        for m in fx.markets:
+            if not str(m.type_id).isdigit():
+                continue
+            outs = [(int(s.id), s.price) for s in m.selections if str(s.id).isdigit()]
+            got = market_of(fx.sport, int(m.type_id), m.extra["specifiers"], outs)
+            key = engine_market(fx.sport, m.semantics)[0] if m.semantics else None
+            if key is None:
+                assert got is None, f"{m.id}: legacy klasifikuje, nové mapovanie nie"
+                continue
+            assert got is not None, f"{m.id}: legacy neklasifikuje, nové mapovanie áno"
+            assert got[0] == key, (m.id, got[0], key)
+            assert got[1] == {s.role: s.price for s in m.selections}, m.id
+            checked += 1
+    assert checked == 21, checked
+
+
+def test_mapping_refuses_undocumented_specifiers():
+    """Neznámy špecifikátor = neznáma varianta trhu: trh ostane bez významu (fail-closed), ale zozbieraný."""
+    x12 = [(1, 2.1), (2, 3.6), (3, 3.4)]
+    assert mapping.classify("soccer", 1, {}, x12)[:2] == (Semantics("winner", 3, "match", REGULATION),
+                                                          {1: "home", 2: "draw", 3: "away"})
+    for spec in ({"total": "2.5"}, {"hcp": "-1.5"}, {"setnr": "1"}, {"variant": "early_payout"}):
+        sem, roles, note = mapping.classify("soccer", 1, spec, x12)
+        assert sem is None and roles == {} and note.startswith(mapping.UNKNOWN_SPEC), (spec, note)
+    ou = [(12, 1.95), (13, 1.85)]
+    assert mapping.classify("soccer", 18, {"total": "2.5"}, ou)[0].line == 2.5
+    for spec in ({"total": "2.5", "setnr": "1"}, {"total": "2.5", "hcp": "-1.5"}, {"player": "9"}):
+        sem, roles, note = mapping.classify("soccer", 18, spec, ou)
+        assert sem is None and roles == {} and note.startswith(mapping.UNKNOWN_SPEC), (spec, note)
+    # trh sa nezahodí: ostane v kontrakte s výbermi a dôvodom (Inšpektor ho vidí)
+    m = mapping.market("soccer", [18, "total=2.5|player=9", [[12, 1.95], [13, 1.85]]], "prematch", SLUG)
+    assert m.semantics is None and m.note.startswith(mapping.UNKNOWN_SPEC)
+    assert [(s.id, s.role) for s in m.selections] == [("12", None), ("13", None)]
+
+
+def test_rules_cover_exactly_the_collectors_template_table():
+    """`mapping.RULES` a tabuľka `KEEP` zberača (`tools/bet365-cdp/stake.mjs`) musia sedieť na tú istú sadu:
+    šablóna v `KEEP` bez pravidla = ticho neklasifikovaný trh, pravidlo mimo `KEEP` = mŕtvy riadok."""
+    text = (Path(__file__).resolve().parents[3] / "tools" / "bet365-cdp" / "stake.mjs").read_text(encoding="utf-8")
+    keep = re.search(r"export const KEEP = \{(.*?)\};", text, re.S)
+    assert keep, "KEEP sa v zberači nenašlo"
+    documented = set()
+    for native, ids in re.findall(r"'?([a-z-]+)'?:\s*\[([0-9,\s]+)\]", keep.group(1)):
+        documented |= {(mapping.SPORTS[native], int(tpl)) for tpl in ids.split(",") if tpl.strip()}
+    assert set(mapping.RULES) == documented, sorted(set(mapping.RULES) ^ documented)
+    assert len(documented) == 21
+
+
+def test_overtime_regulation_and_scope_lookalikes_never_share_a_key():
+    """Hokej: víťaz s predĺžením vs 1X2 riadneho času a totals s predĺžením vs riadny čas majú iný kľúč."""
+    ice = prematch_fixture_other("47007001-eta-theta")
+    by_tpl = {m.type_id: m for m in ice.markets}
+    assert engine_market("icehockey", by_tpl["406"].semantics)[0] == "h2h"
+    assert engine_market("icehockey", by_tpl["1"].semantics)[0] == "h2h_regtime"
+    ot = by_tpl["412"].semantics
+    assert engine_market("icehockey", ot)[0] == "totals_5.5"
+    assert engine_market("icehockey", replace(ot, scope=REGULATION))[0] == "rt_totals_5.5"
+    assert engine_market("icehockey", replace(by_tpl["410"].semantics, scope=REGULATION))[0] == "rt_ah_-1.5"
+    soccer = {m.type_id: m for m in prematch_fixture().markets}
+    assert engine_market("soccer", soccer["18"].semantics)[0] == "totals_2.5"
+    assert engine_market("soccer", soccer["68"].semantics)[0] == "1h_totals_1.5"      # iné obdobie
+    assert engine_market("soccer", soccer["19"].semantics)[0] == "home_totals_1.5"     # tím vs zápas
+    assert engine_market("soccer", soccer["20"].semantics)[0] == "away_totals_1.5"
+    assert engine_market("soccer", soccer["29"].semantics)[0] == "btts"
 
 
 def test_other_sports_map_to_scanner_sports():
