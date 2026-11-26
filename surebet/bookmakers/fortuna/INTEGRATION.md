@@ -158,6 +158,7 @@ Zdieľané (`surebet/ingestion/`):
 | `ufo:mtyp:0w-05` | totals/2/match/regulation/unit=goals | `rt_totals_<line>` | „Počet gólov v zápase“, group `total_goals`; **prenesené z produkcie** (`surebet/providers/fortuna.py:213`), vyhodnotenie neoverené |
 | `ufo:mtyp:0w-0j` | winner/3/period<k>/regulation | `p<k>_h2h` | „Výsledok <k>. tretiny“, group `1st_period`/`2nd_period`/`3rd_period`; záznamy detail_1xn-022/0bo |
 | `ufo:mtyp:0w-0o` | btts/2/period<k>/regulation | `p<k>_btts` | „Každý z tímov dá gól v <k>. tretine“, group `<n>th_period_-_both_teams_to_score`; záznamy |
+| `ufo:mtyp:0w-0b` | btts/2/match/regulation | `rt_btts` | „Každý z tímov dá gól v zápase“, group `both_teams_to_score` **bez** prípony `(incl._ot_and_decisive_so)` = riadny čas (§ 14.11 herného plánu: „v zápase“ = základný hrací čas); výsledky presne `Áno`/`Nie`; detail_1xn-022 (`ufo:mkt:1xn-022-034`, Áno 1,08 / Nie 7,00); `test_mapping_hockey_match_btts` |
 | `ufo:mtyp:0w-0l` | totals/2/period<k>/regulation/goals | `p<k>_totals_<line>` | „Počet gólov v <k>. tretine“, group `<n>th_period_-_total_goals`; záznamy |
 | `ufo:mtyp:0w-0m` / `0w-0n` | totals/2/period<k>/regulation/side | `home_p<k>_totals_<line>` / `away_p<k>_totals_<line>` | „<tím> počet gólov v <k>. tretine“ – názov typu + group; záznamy |
 | `ufo:mtyp:0w-0r` | handicap/2/period<k>/regulation/goals | `p<k>_ah_<line>` | „Handicap v <k>. tretine“, group `<n>th_period_-_handicap`, výsledky 1/2 (±x); záznamy |

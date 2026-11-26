@@ -37,6 +37,7 @@ NAMES, OVER_UNDER, TEAM_HANDICAP = "names", "over_under", "team_handicap"
 PERIOD_NAMES, PERIOD_OVER_UNDER, PERIOD_TEAM = "period_names", "period_over_under", "period_team"
 EURO_HANDICAP = "euro_handicap"
 SIDE_HANDICAP = "side_handicap"
+PERIOD_HANDICAP = "period_handicap"   # handicap jednej tretiny: čiara z výsledkov, obdobie z group
 INTERVAL = "interval"              # roly sú intervaly „od:do“ z názvov výsledkov (multigóly, presné/náskok)
 COMBO_NAMES = "combo_names"        # kombinovaný trh: roly z názvov výsledkov, čiara totálov z názvu trhu/výberov
 
@@ -237,7 +238,13 @@ TYPE_RULES: dict[str, Rule] = {
                            f"Tím počet gólov v tretine – názov typu „<tím> počet gólov v <n>. tretine“ ({_P})",
                            PERIOD_TEAM, "away", suffix="počet gólov v tretine"),
     "ufo:mtyp:0w-0r": Rule(Semantics(HANDICAP, 2, MATCH, REGULATION, "goals"), None, None,
-                          f"Handicap v tretine – group „<n>th_period_-_handicap“ ({_P})", SIDE_HANDICAP),
+                          f"Handicap v tretine – group „<n>th_period_-_handicap“ ({_P})", PERIOD_HANDICAP),
+    # --- hokej, oba tímy dajú gól v zápase (riadny čas; trhy s predĺžením Fortuna vždy pomenúva „do
+    # rozhodnutia“ – 0w-0d/0e/0f/0g/0h) ---
+    "ufo:mtyp:0w-0b": Rule(Semantics(BTTS, 2, MATCH, REGULATION), {"Áno": "yes", "Nie": "no"},
+                           "both_teams_to_score",
+                           "Každý z tímov dá gól v zápase – group „both_teams_to_score“ bez prípony "
+                           f"„(incl._ot…)“; výsledky Áno/Nie ({_P}); {_RULES_EVIDENCE}"),
     # --- hokej, zápasové tímové góly (riadny čas vs. do rozhodnutia = vrátane predĺženia/nájazdov) ---
     "ufo:mtyp:0w-06": Rule(replace(_GOALS_REG, side="home"), None, None,
                            f"Tím počet gólov v zápase – názov typu „<tím> počet gólov v zápase“ ({_P})",
@@ -452,10 +459,12 @@ def classify(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, 
             ok = type_name == f"{team} {suffix}"
         if not team or _norm(fx.home) == _norm(fx.away) or not ok:
             return None, {}, "názov typu trhu nesedí s tímom zápasu"
-    if first.shape in (PERIOD_NAMES, PERIOD_OVER_UNDER, PERIOD_TEAM):
+    if first.shape in (PERIOD_NAMES, PERIOD_OVER_UNDER, PERIOD_TEAM, PERIOD_HANDICAP):
         period = _period(m)
         if period is None:
             return None, {}, "obdobie v syntheticGroupKey nie je známe"
+        if first.shape == PERIOD_HANDICAP:
+            return _side_handicap(m, replace(first, semantics=replace(first.semantics, period=period)))
         if first.shape in (PERIOD_OVER_UNDER, PERIOD_TEAM):
             return _over_under(m, replace(first, semantics=replace(first.semantics, period=period)))
         names = [o.name for o in m.outcomes]
@@ -484,8 +493,8 @@ def classify(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, 
 
 def _period(m: fm.Market) -> str | None:
     """Obdobie z prvého slova syntheticGroupKey („1st_period_-_total_goals“ -> period1)."""
-    return PERIODS.get((m.synthetic_group_key or "").split("_")[0] + "_"
-                       + (m.synthetic_group_key or "").split("_")[1])
+    parts = (m.synthetic_group_key or "").split("_")
+    return PERIODS.get(parts[0] + "_" + parts[1]) if len(parts) > 1 else None
 
 
 def _euro_handicap(m: fm.Market, rule: Rule) -> tuple[Semantics | None, dict[str, str], str | None]:

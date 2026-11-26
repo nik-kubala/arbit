@@ -28,7 +28,7 @@ from ...fortuna.parse import parse_fixture, parse_markets
 from ...fortuna.prematch import PrematchConfig
 from ...ingestion import bridge, testkit
 from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import (HANDICAP, MATCH, NOT_APPLICABLE, OPEN, OVERTIME, REGULATION, SUSPENDED,
+from ...ingestion.contract import (BTTS, HANDICAP, MATCH, NOT_APPLICABLE, OPEN, OVERTIME, REGULATION, SUSPENDED,
                                    TOTALS, WINNER, Fixture as ContractFixture, Health, Semantics, bad_markets,
                                    batch_problems, fixture_problems)
 from ...ingestion.semantics import engine_market
@@ -76,7 +76,7 @@ EXPECTED_EXTRA: dict[str, set[str]] = {
                                "home_totals_1.5", "home_totals_2.5", "home_totals_3.5", "home_totals_4.5", "p1_btts", "p1_h2h",
                                "p1_totals_0.5", "p1_totals_1.5", "p1_totals_2.5", "p2_btts", "p2_h2h", "p2_totals_1.5", "p3_btts",
                                "p3_h2h", "p3_totals_1.5", "rt_ah_+0.5", "rt_ah_+1.5", "rt_ah_+2.5", "rt_ah_+3.5", "rt_ah_+4.5",
-                               "rt_ah_-0.5", "rt_ah_-1.5", "rt_totals_10.5", "rt_totals_6.0", "rt_totals_7.0",
+                               "rt_ah_-0.5", "rt_ah_-1.5", "rt_btts", "rt_totals_10.5", "rt_totals_6.0", "rt_totals_7.0",
                                "dnb", "p1_dc", "p1_dnb", "p2_dc", "p2_dnb", "p3_dc", "p3_dnb", "rt_margin",
                                "x:h2h_regtime&rt_totals_5.5"},
     "detail_1xn-027.json": {"1h_ah_+0.5", "1h_ah_-0.5", "1h_ah_0.0", "1h_btts", "1h_eh_+1.0", "1h_eh_-1.0", "1h_eh_-2.0",
@@ -94,27 +94,27 @@ EXPECTED_EXTRA: dict[str, set[str]] = {
                                "totals_3.0", "totals_4.0"},
     "detail_1xn-0bo.json[896]": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_1.5", "away_totals_2.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
-                               "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_btts",
-                               "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_+1.5", "rt_ah_-1.0",
+                               "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_ah_+1.5", "p2_btts",
+                               "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_-1.0",
                                "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0", "dnb", "p2_dc",
                                "x:h2h_regtime&rt_totals_5.5", "x:h2h_regtime&rt_totals_7.5"},
     "detail_1xn-0bo.json[1371]": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_1.5", "away_totals_2.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
-                               "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_btts",
-                               "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_+1.5", "rt_ah_-1.0",
+                               "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_ah_+1.5", "p2_btts",
+                               "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_-1.0",
                                "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0", "dnb", "p2_dc",
                                "x:h2h_regtime&rt_totals_5.5", "x:h2h_regtime&rt_totals_7.5"},
     "overview_prematch.json ufo:mtch:1xo-0ri": {"rt_totals_10.5"},
     "ws_354.jsonl (final state)": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_1.5", "away_totals_2.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
-                               "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_btts",
-                               "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_+1.5", "rt_ah_-1.0",
+                               "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_ah_+1.5", "p2_btts",
+                               "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_-1.0",
                                "rt_ah_-1.5", "rt_ah_-2.0", "rt_ah_-2.5", "rt_totals_6.0", "rt_totals_7.0", "dnb", "p2_dc",
                                "x:h2h_regtime&rt_totals_5.5", "x:h2h_regtime&rt_totals_7.5"},
     "ws_1310.jsonl (final state)": {"away_p2_totals_1.5", "away_p2_totals_2.5", "away_rt_totals_1.5", "away_rt_totals_2.5",
                                "away_totals_2.5", "away_totals_3.5", "home_p2_totals_0.5", "home_p2_totals_1.5",
-                               "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_btts",
-                               "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_+1.5", "rt_ah_-0.5",
+                               "home_rt_totals_3.5", "home_rt_totals_4.5", "home_totals_3.5", "home_totals_4.5", "p2_ah_+1.5", "p2_btts",
+                               "p2_h2h", "p2_totals_1.5", "p2_totals_2.0", "p2_totals_2.5", "rt_ah_-0.5",
                                "rt_ah_-1.0", "rt_ah_-1.5", "rt_ah_-2.0", "rt_totals_6.0", "rt_totals_7.0", "dnb", "p2_dc",
                                "x:h2h_regtime&rt_totals_5.5", "x:h2h_regtime&rt_totals_7.5"},
 }
@@ -618,6 +618,68 @@ def test_mapping_new_half_period_and_euro_rules():
                         "ufo:mtyp:0w-0e", group="match:_handicap", sport_id="ufo:sprt:0w")) is None   # zásah rozsahu
 
 
+def test_mapping_hockey_match_btts():
+    """Hokej „Každý z tímov dá gól v zápase“ (0w-0b) = riadny čas: group bez „(incl._ot…)“, § 14.11.
+
+    Pozitívny prípad je skutočný zachytený trh (`detail_1xn-022`), zvyšok sú mutácie (iná tretina, iná
+    sada výsledkov, iné hláskovanie, eHokej). Trh vrátane predĺženia musí mať iný kľúč než riadny čas –
+    zámena rozsahu sa nesmie dať „opraviť“ čítaním kľúča."""
+    markets, _ = parse_markets(load("detail_1xn-022.json"), fm.REST, "detail", CAPTURE_AT)
+    fixture = fixture_for("ufo:mtch:1xn-022", markets)
+    real = next(m for m in markets if m.market_type_id == "ufo:mtyp:0w-0b")
+    contract = mapping.market(fixture, real, confirmed_at=CAPTURE_AT, max_age=CAPTURE_MAX_AGE)
+    assert contract.semantics == Semantics(BTTS, 2, MATCH, REGULATION), contract.semantics
+    assert {s.name: s.role for s in contract.selections} == {"Áno": "yes", "Nie": "no"}
+    assert engine_market("icehockey", contract.semantics)[0] == "rt_btts"       # riadny čas
+    assert required_outcomes("rt_btts", {"yes": [], "no": []}) == ("yes", "no")  # dá sa počítať samo
+    # predĺženie = iný kľúč; hokejový trh „do rozhodnutia“ nesie iný rozsah
+    assert engine_market("icehockey", replace(contract.semantics, scope=OVERTIME))[0] == "btts"
+    assert engine_market("soccer", contract.semantics)[0] == "btts"             # futbal bez predĺženia
+
+    def key(outcomes=(("Áno", 1.08), ("Nie", 7.0)), group="both_teams_to_score", mtype="ufo:mtyp:0w-0b",
+            sport_id="ufo:sprt:0w"):
+        return _key(*_typed("Každý z tímov dá gól", list(outcomes), mtype, sport_id=sport_id, group=group))
+
+    assert key() == "rt_btts"
+    assert key(group="2nd_period_-_both_teams_to_score") is None         # tretinový trh nie je zápas
+    assert key(group="both_teams_to_score(incl._ot_and_decisive_so)") is None
+    assert key(outcomes=(("Áno", 1.08), ("Nie", 7.0), ("Možno", 9.0))) is None    # iná sada výsledkov
+    assert key(outcomes=(("Áno", 1.08), ("Áno", 7.0))) is None                    # duplicitná rola
+    assert key(outcomes=(("Ano", 1.08), ("Nie", 7.0))) is None                     # iné hláskovanie (fail closed)
+    assert key(outcomes=(("1", 1.08), ("0", 7.0), ("2", 15.0))) is None           # 1X2 nie je „oba dajú gól“
+    assert key(sport_id="ufo:sprt:35") is None                                    # eHokej sa neporovnáva
+    # to isté hláskovanie ako futbalový typ 00-1c dá pri futbale futbalový kľúč (rozsah nesie šport)
+    assert key(mtype="ufo:mtyp:00-1c", sport_id="ufo:sprt:00") == "btts"
+
+
+def test_mapping_hockey_period_handicap():
+    """Hokejový handicap tretiny (0w-0r) = handicap TRETINY, nie zápasu (chyba nájdená 26. 11. 2026).
+
+    `SIDE_HANDICAP` prehliadal `syntheticGroupKey`, takže „2. Period - Handicap“ (1 (+1.5) / 2 (−1.5),
+    group `2nd_period_-_handicap`, detail_1xn-0bo) vychádzal ako handicap celého zápasu v riadnom čase:
+    kurz tretiny by sa porovnal s handicapom zápasu (falošný surebet) a pri zhode čiary s trhom 0w-04
+    by most vyradil oba trhy ako `duplicate_key`."""
+    markets, at = detail_markets("1371")
+    fixture = live_fixture(FID)
+    real = next(m for m in markets if m.market_type_id == "ufo:mtyp:0w-0r")
+    contract = mapping.market(fixture, real, confirmed_at=at, max_age=CAPTURE_MAX_AGE)
+    assert contract.semantics == Semantics(HANDICAP, 2, "period2", REGULATION, "goals", 1.5), contract.semantics
+    assert {s.name: s.role for s in contract.selections} == {"2 (-1.5)": "away", "1 (+1.5)": "home"}
+    assert engine_market("icehockey", contract.semantics)[0] == "p2_ah_+1.5"
+    # iný kľúč ako handicap celého zápasu s tou istou čiarou (0w-04 = riadny čas zápasu)
+    assert engine_market("icehockey", replace(contract.semantics, period=MATCH))[0] == "rt_ah_+1.5"
+
+    def mapped(group):
+        return mapping.market(fixture, replace(real, synthetic_group_key=group), confirmed_at=at,
+                              max_age=CAPTURE_MAX_AGE)
+
+    assert mapped("1st_period_-_handicap").semantics.period == "period1"
+    assert engine_market("icehockey", mapped("3rd_period_-_handicap").semantics)[0] == "p3_ah_+1.5"
+    for group in ("match:_handicap", None, "handicap"):
+        out = mapped(group)
+        assert out.semantics is None and "obdobie" in out.note, (group, out.semantics, out.note)
+
+
 def test_mapping_interval_dnb_dc_rules():
     """Intervaly (multigóly, presné góly, víťazný náskok), DNB/dvojtip polčasov a tretín, hokejové DNB."""
     def mapped(*a, **k):
@@ -842,7 +904,7 @@ def test_equivalence_recorded_details():
     """Všetky zachytené detaily (vrátane 1 706 trhov): nová cesta dá každý kurz oboch starých ciest rovnako.
 
     Hodnoty: (trhy, kľúče novej, kľúče referenčnej vetvy, kľúče produkčného zdroja z main)."""
-    expected = {"detail_1xn-014.json.gz": (1706, 93, 1, 26), "detail_1xn-022.json": (166, 79, 9, 16),
+    expected = {"detail_1xn-014.json.gz": (1706, 93, 1, 26), "detail_1xn-022.json": (166, 80, 9, 16),
                 "detail_1xn-027.json": (214, 86, 1, 24), "detail_live_1xn-28z.json": (26, 23, 1, 15),
                 "detail_1xn-0bo.json[896]": (41, 38, 6, 8), "detail_1xn-0bo.json[1371]": (41, 38, 6, 8)}
     got = {}
@@ -1540,6 +1602,8 @@ def run() -> None:
     test_mapping_name_rules_per_sport()
     test_mapping_production_rules_fail_closed()
     test_mapping_new_half_period_and_euro_rules()
+    test_mapping_hockey_match_btts()
+    test_mapping_hockey_period_handicap()
     test_mapping_interval_dnb_dc_rules()
     test_mapping_combo_rules()
     test_mapping_fixture_status_blocks_prematch_quotes()
