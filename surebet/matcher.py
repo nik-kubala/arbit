@@ -1068,7 +1068,9 @@ def merge_sources(
                 if ev.start_real:
                     cands = [m for d in (-1, 0, 1) for m in index.get((ev.sport, True, _bucket(ev, 900) + d), [])]
                 else:
-                    cands = _live_pref_cands(index, pre, ev)
+                    # poradie podľa vzniku skupiny (ako v prematchi): poradie z množiny predpôn závisí
+                    # od PYTHONHASHSEED a prvý vyhovujúci kandidát vyhráva -> výsledok sa menil po reštarte
+                    cands = sorted(_live_pref_cands(index, pre, ev), key=lambda m: order[id(m)])
             else:
                 # 1) bežné okno ±1 interval (rýchle); 2) až keď nič, zápasy s ROVNAKÝMI menami (po normalizácii)
                 #    v širšom okne LOOSE_TIME – cez slovník mien, nie porovnávaním všetkého so všetkým
@@ -1565,6 +1567,7 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
     names: dict[tuple, list[Event]] = {}
     pairs: dict[tuple[str, str], tuple[Event, Event]] = {}   # usporiadaný pár id -> (a, b)
     confirmed = _confirmed_groups(merged)
+    meta: dict[int, tuple] = {}     # id(zápasu) -> (zdroj, jeho potvrdené skupiny), raz na zápas
 
     def block(sport: str, live: bool, b: int, pre: frozenset):
         # prefixová brána cez invertovaný index (100 kníh = tisíce zápasov v bloku); poradie ani
@@ -1601,12 +1604,14 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
                 # mená podobné byť nemôžu – LIVE all-pairs by bolo kvadratické (nález 6)
             src, ga = ev.id.rsplit(":", 1)[0], confirmed.get(ev.id)
             for m in cands:
-                if m.id.rsplit(":", 1)[0] == src:
+                msrc, gb = meta[id(m)]
+                if msrc == src:
                     continue       # dva zápasy jedného zdroja nie sú jedna hypotéza
-                if ga is not None and (gb := confirmed.get(m.id)) is not None and any(g in gb for g in ga):
+                if ga is not None and gb is not None and any(g in gb for g in ga):
                     continue       # potvrdený pár v skupine nie je hypotéza (plán 8.2, nález 6: bez prepočtu)
                 pairs.setdefault((min(ev.id, m.id), max(ev.id, m.id)), (m if m.id < ev.id else ev,
                                                                        ev if m.id < ev.id else m))
+            meta[id(ev)] = (src, ga)
             bk = _bucket(ev, 900) if ev.live else _bucket(ev, size)
             if ev.live:     # bloky aj predpony LIVE číta _live_pref_cands (legacy bez začiatku)
                 index.setdefault((ev.sport, True, bk), []).append(ev)
@@ -1622,9 +1627,18 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
     scored = []
     # Čerstvý dôvod závisí len od polí v _reason_sig (100 kníh = 100×100 párov dvoch susedných skupín,
     # mená/časy sa medzi knihami opakujú) – memo len počas tohto volania (aliasy sa medzitým nemenia)
-    sigs: dict[int, tuple] = {}
-    fresh: dict[tuple, str | None] = {}
-    for (ida, idb), (a, b) in sorted(pairs.items()):
+    sigs: dict[int, int] = {}       # id(zápasu) -> číslo podpisu
+    sig_no: dict[tuple, int] = {}
+    fresh: dict[tuple[int, int], str | None] = {}
+
+    def sig(e: Event) -> int:
+        n = sigs.get(id(e))
+        if n is None:
+            n = sigs[id(e)] = sig_no.setdefault(_reason_sig(e), len(sig_no))
+        return n
+
+    # poradie párov výsledok nemení: scored sa nakoniec radí podľa (dôkaz, ida, idb) a id páru sú jedinečné
+    for (ida, idb), (a, b) in pairs.items():
         ovv = _ov_pair(ov, ida, idb) if ov else None
         if ovv == "different":
             continue       # vrstva 0: zákaz revízora – žiadna hypotéza
@@ -1636,10 +1650,9 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
             scored.append((_pair_evidence(a, b, reason, v2), ida, idb, a, b, reason))
             continue          # kotva so sanity konfliktom: neistá dvojica, hypotéza na revíziu (WP2.A)
         if detail is None:
-            sa = sigs.get(id(a)) or sigs.setdefault(id(a), _reason_sig(a))
-            sb = sigs.get(id(b)) or sigs.setdefault(id(b), _reason_sig(b))
-            reason = fresh[(sa, sb)] if (sa, sb) in fresh else \
-                fresh.setdefault((sa, sb), _ambiguity_reason(a, b, threshold, time_tol, v2))
+            key = (sig(a), sig(b))
+            reason = fresh[key] if key in fresh else \
+                fresh.setdefault(key, _ambiguity_reason(a, b, threshold, time_tol, v2))
         else:
             reason = _reason_from_detail(detail, a, b, threshold, time_tol, v2)
         if reason is None and ovv in ("same", "same_swapped") and detail is not None:

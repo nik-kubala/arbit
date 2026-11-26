@@ -253,6 +253,19 @@ class Live(unittest.TestCase):
         joined = [e for e in res.confirmed if {"A", "B"} <= {q.bookmaker for o in e.markets.values() for qs in o.values() for q in qs}]
         self.assertFalse(not joined, "rovnaké skóre v inom formáte sa má spojiť")
 
+    def test_legacy_live_independent_of_hash_seed(self):
+        """Legacy LIVE (bez start_real): kandidáti z množiny predpôn, prvý vyhovujúci vyhráva – výsledok
+        nesmie závisieť od PYTHONHASHSEED (18f69f0: seed 1 -> 25 hypotéz, seed 6/12 -> 24)."""
+        import os
+        import subprocess
+        from pathlib import Path
+        code = ("import sys; sys.path.insert(0, 'tools'); import scale_bench as sb; from surebet import matcher; "
+                "print(sb._digest(matcher.resolve(sb.gen(8, 42, .25, True, legacy=True)), []))")
+        outs = {subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1],
+                               env={**os.environ, "PYTHONHASHSEED": s}, capture_output=True, text=True,
+                               check=True).stdout for s in ("1", "6", "12")}
+        self.assertEqual(len(outs), 1, "výsledok párovania závisí od poradia hashov")
+
 
 class Siblings(unittest.TestCase):
     def test_siblings_different_initials_distinct(self):
