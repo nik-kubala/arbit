@@ -310,9 +310,14 @@ def _is_state(t: str) -> bool:
     return len(t) == 4 and t.startswith("zz")
 
 
-@lru_cache(maxsize=1_000_000)
 def _similarity(a: str, b: str, v2: bool, soft: bool = False) -> float:
-    na, nb = _normalize(a, v2), _normalize(b, v2)
+    # cache až nad normalizovanými menami: varianty písania (veľkosť, diakritika) zdieľajú výpočet a pri
+    # 100 knihách sa pracovná množina vojde do cache (surové kľúče ~1,9 M/cyklus LIVE ju cyklicky vytláčali)
+    return _sim_normed(_normalize(a, v2), _normalize(b, v2), v2, soft)
+
+
+@lru_cache(maxsize=2_000_000)
+def _sim_normed(na: str, nb: str, v2: bool, soft: bool) -> float:
     if not na or not nb:
         return 0.0
     if not v2:
