@@ -72,6 +72,37 @@ await w.flush();
 assert.equal(w.up.queue.length, 0); assert.equal(w.up.error, ''); assert.equal(w.up.last, 1000);
 assert.equal(w.calls[0].items.length, 1, 'na /api/ingest ide dávka v gzip obale');
 
+// Pomalý, ale úspešný POST: ďalšie položky sa nesmú hromadiť bez stropu (inak pamäť rastie donekonečna,
+// lebo `keep` sa predtým uplatňoval iba pri vrátení neodoslaných položiek po chybe).
+{
+  let finish; let slow = true;
+  const w3 = {t: 1000, said: []};
+  const api = () => (slow ? new Promise(r => { finish = () => { slow = false; r({ok: true, status: 200}); }; })
+    : Promise.resolve({ok: true, status: 200}));
+  const q = createQueue({api, now: () => w3.t, say: (...a) => w3.said.push(a.join(' ')), keep: 10, size: 3});
+  q.up.queue.push({n: 0});
+  const running = q.flush();                     // POST visí (pomalý server), fronta sa plní ďalej
+  for (let i = 1; i <= 350; i++) { q.up.queue.push({n: i}); q.flush(); }
+  assert.equal(q.up.queue.length, 10, 'fronta je ohraničená aj počas pomalého úspešného POSTu');
+  assert.deepEqual(q.up.queue.map(i => i.n), Array.from({length: 10}, (_, k) => 341 + k), 'zahadzujú sa najstaršie');
+  assert.equal(q.up.dropped, 340, 'zahodené položky sa počítajú');
+  assert.ok(w3.said.some(s => /strop/.test(s)), 'zahodenie je v logu');
+  finish(); await running;
+  assert.equal(q.up.last, 1000, 'úspešný POST sa počíta ako odovzdanie');
+  while (q.up.queue.length) await q.flush();
+  assert.equal(q.up.queue.length, 0, 'ďalším flushom sa fronta vyprázdni');
+  assert.equal(q.up.bytes, 0, 'bajty odídených položiek sa odpočítajú');
+}
+
+// Bajtový strop: pár veľkých snímok nesmie držať desiatky MiB, keď server nestíha.
+{
+  const q = createQueue({api: async () => ({ok: true, status: 200}), now: () => 1000, keep: 100, bytes: 4096});
+  for (let i = 0; i < 40; i++) q.up.queue.push({n: i, data: 'x'.repeat(500)});
+  assert.ok(q.up.bytes <= 4096, 'bajtový strop drží: ' + q.up.bytes);
+  assert.ok(q.up.dropped > 0 && q.up.queue.length > 0);
+  assert.equal(q.up.queue[0].n, 40 - q.up.queue.length, 'zvyšok sú najnovšie položky');
+}
+
 // --- spoločný svet zberača Niké (všetko okolie cez `d`, bez Chrome)
 const rawList = JSON.stringify({hasMoreBets: false, maxBoxOrder: '', sportEvents: [{sportEventId: '77', sportId: 1, participants: 'A - B'}],
   markets: [{marketId: 9, name: 'Neznámy trh'}], bets: [{betId: 'b1', marketId: 9, sportEventId: '77', selectionGrid: []}], extra: 'raw'});

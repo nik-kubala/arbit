@@ -35,16 +35,17 @@ class _Clock:
         return self.t
 
 
-def _fake_module(site: str = "fakebook", hosts=("fake.example",)) -> types.ModuleType:
+def _fake_module(site: str = "fakebook", hosts=("fake.example",), info: BookmakerInfo = INFO) -> types.ModuleType:
     """Minimálny cdp_source: každý upload `{id, price}` = jeden zápas s jedným trhom."""
     mod = types.ModuleType("fake_cdp_source")
     mod.SITE, mod.HOSTS, mod.SOURCE = site, hosts, "prematch"
+    _info = info
 
     class CaptureSource:
-        info = INFO
+        info = _info
 
         def __init__(self, clock=None):
-            self.builder = BatchBuilder(INFO.bookmaker, "prematch", clock)
+            self.builder = BatchBuilder(self.info.bookmaker, "prematch", clock)
             self.fx: dict[str, Fixture] = {}
             self.items: list[dict] = []
             self.resyncs = 0
@@ -338,6 +339,65 @@ def test_plan_disabled_is_fresh_and_complete() -> None:
         assert "fakebook" in plan["disabled"] and "fakebook" not in plan.get("wanted", {}), plan
 
 
+def test_plan_peers_are_foreign_fixtures_only() -> None:
+    """Peers zdroja = zápasy cudzích stávkoviek (nikdy vlastné), presne ako pred presunom výpočtu
+    mimo zámku; poradie peerov je poradie `store.sources()`."""
+    clock = _Clock()
+    a = BookmakerInfo("book_a", "A", "A", "https://a.example/", True, False)
+    b = BookmakerInfo("book_b", "B", "B", "https://b.example/", True, False)
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["sitea", "siteb"], tmp, clock=clock, lock_dir="", modules={
+            "sitea": _fake_module("sitea", hosts=("a.example",), info=a),
+            "siteb": _fake_module("siteb", hosts=("b.example",), info=b)})
+        gw.ingest([_item("a1", at=clock.t, host="a.example"), _item("a2", at=clock.t, host="a.example"),
+                   _item("b1", at=clock.t, host="b.example")])
+        gw.pump()
+        plan = gw.plan()
+        views = gw.store.sources()
+        assert {v.bookmaker for v in views} == {a.bookmaker, b.bookmaker}
+        for name, info in (("sitea", a), ("siteb", b)):     # pôvodný výpočet peerov
+            old = [f.id for v in views if v.bookmaker != info.bookmaker for f in v.fixtures]
+            assert plan["peers"][name] == len(old), (name, plan["peers"], old)
+        assert plan["peers"] == {"sitea": 1, "siteb": 2}
+        assert plan["wanted"] == {"sitea": ["a1", "a2"], "siteb": ["b1"]}
+        clock.t += 1
+        assert {k: v for k, v in gw.plan().items() if k != "at"} == {k: v for k, v in plan.items() if k != "at"}
+
+
+def test_plan_does_not_hold_gateway_lock() -> None:
+    """Pomalý plán nesmie držať zámok brány: status (a tým ingest aj pump) musí odpovedať súbežne."""
+    clock = _Clock()
+    entered, release = threading.Event(), threading.Event()
+    fake = _fake_module()
+    real = fake.CaptureSource.plan
+
+    def slow_plan(self, now, peers):
+        entered.set()
+        release.wait(10)
+        return real(self, now, peers)
+
+    fake.CaptureSource.plan = slow_plan
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["fakebook"], tmp, clock=clock, lock_dir="", modules={"fakebook": fake})
+        gw.ingest([_item(at=clock.t)])
+        gw.pump()
+        planned = threading.Thread(target=gw.plan, daemon=True)
+        planned.start()
+        try:
+            assert entered.wait(5), "plán sa nespustil"
+            done = threading.Event()
+
+            def status_while_planning() -> None:
+                gw.status()
+                done.set()
+
+            threading.Thread(target=status_while_planning, daemon=True).start()
+            assert done.wait(2), "status čaká na pomalý plán – plán sa skladá pod zámkom brány"
+        finally:
+            release.set()
+            planned.join(10)
+
+
 def test_bad_urls_do_not_break_upload() -> None:
     clock = _Clock()
     with tempfile.TemporaryDirectory() as tmp:
@@ -459,6 +519,8 @@ def run() -> None:
     test_corrupt_runtime_holds_denial()
     test_unsaved_denial_survives_file_restore()
     test_plan_disabled_is_fresh_and_complete()
+    test_plan_peers_are_foreign_fixtures_only()
+    test_plan_does_not_hold_gateway_lock()
     test_bad_urls_do_not_break_upload()
     test_http()
     test_http_limits_and_denial_persistence()

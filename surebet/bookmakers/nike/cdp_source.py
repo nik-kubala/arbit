@@ -14,7 +14,9 @@ vždy `None`, nosičom je `data`. Strana zoznamu nesie v URL diagnostické znač
 prechod katalógom), `pass_started_at` (čas štartu prechodu pred prvou odpoveďou), `page` (poradie
 strany v reťazci), `chains` (koľko reťazcov prechod má)
 a na poslednej strane reťazca `end` (dôvod konca: `done`/`no-cursor`/`repeat`/`cap`). Bez `end`
-je reťazec nedokončený a z prechodu sa nič neodstraňuje. Starší zberač značky neposiela –
+je reťazec nedokončený a z prechodu sa nič neodstraňuje. Reťazec je prejdený celý len vtedy, keď
+prišli strany `0…posledná` bez diery: stratená strana (fronta, 413) inak vyzerala ako prejdené menu
+a zápas z nej sa odstránil, hoci ho stávkovka stále ponúka. Starší zberač značky neposiela –
 potom sa diagnostika ani odstraňovanie nedeje.
 
 Zoznam objaví zápas (bez sémantiky – čiastočný detail), detail ho zaplatí cenami so sémantikou
@@ -54,6 +56,11 @@ def _newer(pid: str, current: str) -> bool | None:
         return int(pid) > int(current)
     except (TypeError, ValueError):
         return None
+
+
+def _pages_complete(chain: dict) -> bool:
+    """Strany reťazca 0…posledná bez diery. Množina indexov: opakovaná strana dieru nezakryje."""
+    return len(chain["pages"]) == max(chain["pages"], default=-1) + 1
 
 
 def _root_slug(menu: str | None) -> str:
@@ -263,8 +270,8 @@ class CaptureSource:
             if (total != current["total"] or declared_start != current["declared_start"] or
                     declared_start is not None and not 0 < declared_start <= at):
                 current["broken"] = True
-            chain = current["chains"].setdefault((slug, day), {"pages": 0, "end": None})
-            chain["pages"] += 1
+            chain = current["chains"].setdefault((slug, day), {"pages": set(), "end": None})
+            chain["pages"].add(page)        # indexy, nie počet: stratená strana nesmie vyzerať ako prejdená
             if end is not None:
                 chain["end"] = end
                 current["ends"][end] += 1
@@ -334,7 +341,7 @@ class CaptureSource:
         p = self._pass
         if not p or p["broken"] or len(p["chains"]) != p["total"]:
             return {}
-        if any(chain["end"] != "done" for chain in p["chains"].values()):
+        if any(chain["end"] != "done" or not _pages_complete(chain) for chain in p["chains"].values()):
             return {}
         return {slug: p["start"] for slug in p["menus"]}
 
@@ -372,8 +379,15 @@ class CaptureSource:
         if not self._declared:
             gaps.append("katalóg menu nie je potvrdený (init-data/portal neprišlo) – "
                         "zberač ide podľa záložného zoznamu, ponuka mimo neho sa nezbiera")
-        broken = sorted(f"{slug} {day or ''}".strip() + f": {chain['end'] or 'prerušené (chyba/blok)'}"
-                        for (slug, day), chain in chains.items() if chain["end"] != "done")
+        broken = []
+        for (slug, day), chain in chains.items():
+            where = f"{slug} {day or ''}".strip()
+            if chain["end"] != "done":
+                broken.append(f"{where}: {chain['end'] or 'prerušené (chyba/blok)'}")
+            elif not _pages_complete(chain):
+                broken.append(f"{where}: chýba strana (prišlo {len(chain['pages'])}, posledná "
+                              f"{max(chain['pages'])})")
+        broken.sort()
         if broken:
             gaps.append("reťazec zoznamu nedobehol celý (z neho sa neodstraňuje): " + "; ".join(broken[:6])
                         + (f" (+{len(broken) - 6})" if len(broken) > 6 else ""))

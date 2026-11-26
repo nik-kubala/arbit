@@ -79,8 +79,12 @@ bez tokenu (kontroluje sa iba `Host`).
   kariet automatu. Po 401/403/429 alebo blokácii sa automaticky znova nepripojí, kým ho operátor
   ručne nevypne a nezapne.
 - **Ostatné PREMATCH stránky zdieľajú jeden profil 9223**: jeden automat, pravidlá tempa sú v
-  zberačoch (≤ 1 req/s na stránku). Ak sa ukáže nespoľahlivosť, druhý profil = ďalšia inštancia
-  `browser@/automat@` s vlastným `browser-<meno>.env` a `automat-<meno>.env`.
+  zberačoch (≤ 1 req/s na stránku). Šablóna `deploy/automat/prematch.json` to vynucuje explicitne
+  (`nike_rps`, `doxx_rps`, `stake_rps`, `synottip_rps` = 1); Tipsport má v kóde pevný strop 1 req/s,
+  Chance 1/3 req/s. **Existujúci** `automat/prematch/config.json` sa pri nasadení neprepisuje, takže
+  bez týchto kľúčov platia predvolené hodnoty zberačov (Niké 5, DOXXbet 1,2, Stake 2, Synottip 5 req/s)
+  – pri aktualizácii ich doplň ručne, nasadenie tempo samo nezníži. Ak sa ukáže nespoľahlivosť, druhý
+  profil = ďalšia inštancia `browser@/automat@` s vlastným `browser-<meno>.env` a `automat-<meno>.env`.
 - **Tipsport LIVE**: tretí profil bez CDP portu (rozšírenie číta pasívne cez `chrome.debugger`
   otvorenú kartu `/live`), receiver 8765. PREMATCH Tipsportu ide cez bránu ako zdroj `prematch-cdp`;
   receiver vlastný PREMATCH exportuje ako nepoužiteľný, takže nevznikajú dvaja aktívni producenti.

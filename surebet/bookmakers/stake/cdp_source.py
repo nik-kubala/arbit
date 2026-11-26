@@ -30,6 +30,8 @@ zápas, ktorý v nej nie je, stávkovka stiahla – jeho ceny zmiznú (katalóg 
 """
 from __future__ import annotations
 
+import bisect
+import functools
 import math
 import re
 import threading
@@ -61,6 +63,7 @@ _PAGES_MAX = 32              # strop indexu stránky jedného prechodu (zberač 
 _PASS_KEEP = 600.0           # neúplný prechod sa po 10 min zahodí (nikdy sa nespojí, nič nemazal)
 
 
+@functools.lru_cache(maxsize=4096)      # tie isté mená sa porovnávajú pre každý zápas plánu znova
 def _norm(text: Any) -> frozenset[str]:
     """Meno tímu na tokeny bez diakritiky a interpunkcie (rovnaký zápas v dvoch zdrojoch)."""
     plain = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode()
@@ -288,19 +291,31 @@ class CaptureSource:
         len **priorita**: zberač číta plné kurzy aj bez neho vlastnou rotáciou (`stake_all_sec`), takže prázdny
         plán (žiadni peeri) nezastaví plné kurzy, len sa obnovujú pomalšie."""
         with self._lock:
-            peer_fx = [p for p in peers if p.home and p.away and p.start is not None and p.sport]
-            if not peer_fx:
+            # Index peerov raz za plán: šport + zoradené začiatky, takže kandidáti na zhodu sa hľadajú
+            # binárne v okne ±3 h (predtým každý zápas prešiel všetkých peerov všetkých kníh).
+            starts: dict[str, list[float]] = {}
+            peers_of: dict[str, list[Fixture]] = {}
+            for p in peers:
+                if p.home and p.away and p.start is not None and p.sport:
+                    starts.setdefault(p.sport, []).append(p.start)
+                    peers_of.setdefault(p.sport, []).append(p)
+            for sport, xs in starts.items():
+                order = sorted(range(len(xs)), key=xs.__getitem__)
+                starts[sport] = [xs[i] for i in order]
+                peers_of[sport] = [peers_of[sport][i] for i in order]
+            if not starts:
                 return {}
             scored: dict[str, tuple[float, int]] = {}
             for _at, fx in self._light.values():
                 if fx.start is None or not fx.sport:
                     continue
-                key = f"{fx.sport_raw}|{fx.competition_id}"
-                hits = sum(1 for p in peer_fx
-                           if p.sport == fx.sport and p.start is not None
-                           and abs(p.start - fx.start) <= _NEAR and _same_teams(fx, p))
+                xs, ps = starts.get(fx.sport) or (), peers_of.get(fx.sport) or ()
+                lo = bisect.bisect_left(xs, fx.start - _NEAR)
+                hi = bisect.bisect_right(xs, fx.start + _NEAR)
+                hits = sum(1 for i in range(lo, hi) if _same_teams(fx, ps[i]))
                 if not hits:
                     continue
+                key = f"{fx.sport_raw}|{fx.competition_id}"
                 first, total = scored.get(key, (fx.start, 0))
                 scored[key] = (min(first, fx.start), total + hits)
             ranked = sorted(scored.items(), key=lambda kv: (kv[1][0], -kv[1][1]))

@@ -243,6 +243,7 @@ class Gateway:
         self.store = OddsStore(clock)
         self.states = SiteStates(Path(state_dir) / "sites.json", clock)
         self._lock = threading.RLock()
+        self._plan_lock = threading.Lock()        # skladanie plánu: mimo zámku brány
         self.sites: dict[str, _Site] = {}
         self.aux: dict[str, _Aux] = {}              # chance: kontakt a stav pomocného kanála
         self.automats: dict[str, _Automat] = {}
@@ -452,31 +453,52 @@ class Gateway:
 
     def plan(self) -> dict:
         """Plán automatu. `disabled` sa skladá pri každej požiadavke (zákaz platí hneď), kešujú sa iba
-        drahé časti (`wanted`, `hot`, …) a aj tie len pre stránky, ktoré sú práve povolené."""
+        drahé časti (`wanted`, `hot`, …) a aj tie len pre stránky, ktoré sú práve povolené. Drahá časť
+        sa počíta **mimo zámku brány** (`_plan_lock`): pomalý plán nesmie zdržať ingest, pump ani status."""
         now = self._clock()
         with self._lock:
             self.states.reload()
             disabled = self.disabled()
-            if self._plan is None or now - self._plan_at >= PLAN_CACHE_SEC or disabled != self._plan_disabled:
-                views = self.store.sources()
-                frags: dict[str, Any] = {}
-                for name, site in self.sites.items():
-                    if name in disabled:
-                        continue
-                    peers = [f for v in views if v.bookmaker != site.source.info.bookmaker for f in v.fixtures]
-                    try:
-                        frag = site.source.plan(now, peers) or {}
-                    except Exception as e:
-                        log.exception("%s: plan zlyhal", name)
-                        site.error, frag = f"{type(e).__name__}: {e}", {}
-                    for kind, value in frag.items():
-                        if kind not in ("at", "disabled"):
-                            frags.setdefault(kind, {})[name] = value
-                self._plan, self._plan_at, self._plan_disabled = frags, now, disabled
-            plan: dict[str, Any] = {"at": now, "disabled": disabled}
-            for kind, per_site in self._plan.items():
-                plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}
-            return plan
+            stale = self._plan is None or now - self._plan_at >= PLAN_CACHE_SEC or disabled != self._plan_disabled
+            frags = None if stale else self._plan
+            sites, mark = tuple(self.sites.items()), self._plan_at
+        if frags is None:
+            with self._plan_lock:               # dve požiadavky nesmú skladať ten istý plán dvakrát
+                with self._lock:
+                    fresh = (self._plan is not None and now - self._plan_at < PLAN_CACHE_SEC
+                             and disabled == self._plan_disabled)
+                    frags = self._plan if fresh else None
+                if frags is None:
+                    frags = self._build_plan(now, sites, disabled)
+                    with self._lock:
+                        if self._plan_at == mark:   # ingest medzitým plán neinvalidoval
+                            self._plan, self._plan_at, self._plan_disabled = frags, now, disabled
+        plan: dict[str, Any] = {"at": now, "disabled": disabled}
+        for kind, per_site in frags.items():
+            plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}
+        return plan
+
+    def _build_plan(self, now: float, sites: tuple[tuple[str, _Site], ...],
+                    disabled: list[str]) -> dict[str, Any]:
+        """Cudzie zápasy sa skladajú raz za plán (nie pre každú stránku znovu) a mimo zámku brány."""
+        by_book: dict[str, list[Any]] = {}
+        for v in self.store.sources():          # store má vlastný zámok, bránový sa tu nedrží
+            by_book.setdefault(v.bookmaker, []).extend(v.fixtures)
+        frags: dict[str, Any] = {}
+        for name, site in sites:
+            if name in disabled:
+                continue
+            own = site.source.info.bookmaker
+            peers = [f for bm, fl in by_book.items() if bm != own for f in fl]
+            try:
+                frag = site.source.plan(now, peers) or {}
+            except Exception as e:
+                log.exception("%s: plan zlyhal", name)
+                site.error, frag = f"{type(e).__name__}: {e}", {}
+            for kind, value in frag.items():
+                if kind not in ("at", "disabled"):
+                    frags.setdefault(kind, {})[name] = value
+        return frags
 
     # ------------------------------------------------------------------ status
 

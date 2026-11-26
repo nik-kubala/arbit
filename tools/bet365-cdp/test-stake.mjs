@@ -107,4 +107,30 @@ assert.equal(capped.length, 3, 'strop `stake_pages`');
 assert.deepEqual(capped.map(x => x.data.page), [0, 1, 2]);
 assert.ok(capped.every(x => x.data.more === true && x.data.rows === PAGE), 'neukončený prechod = more: true');
 
+// 6. fair share: 30 prioritných turnajov po 2 strany pri 2 req/s je splatných stále (60 požiadaviek za 30 s
+// > `stake_full_sec` 20 s), takže bez striedania sa katalóg ani rotácia nikdy nedostanú na rad.
+{
+  const paths = Array.from({length: 30}, (_, i) => 'a/t' + i);          // prioritné turnaje z plánu
+  const others = Array.from({length: 10}, (_, i) => 'a/r' + i);         // mimo plánu = práca rotácie
+  const wf = world((q, v) => {
+    if (/slugSport/.test(q)) return discover(...paths, ...others);
+    if (!isFull(q)) return list([1]);
+    return {data: {slugTournament: {fixtureList: Array.from({length: PAGE}, (_, k) => fixture((v.offset || 0) + k, true))}}};
+  }, {stake_rps: 2, stake_full_sec: 20, stake_disc_sec: 120, stake_light_sec: 120, stake_all_sec: 600,
+    stake_full_batch: 12, stake_pages: 2},
+  {at: 5000, disabled: [], wanted: {stake: paths.map(p => 'soccer|' + p)}});
+  const cf = new StakeCollector(wf.d);
+  await cf.run(() => wf.t > 5000 + 600);
+  const disc = wf.calls.filter(q => /slugSport/.test(q.query)).length;
+  const light = lights(wf).length;
+  const requests = wf.calls.length;
+  assert.ok(disc > 0, 'prehľad turnajov (katalóg) musí dostať čas aj pri stále splatnej priorite: ' + disc);
+  assert.ok(light > 0, 'ľahké zoznamy musia dostať čas: ' + light);
+  const rot = fulls(wf).filter(x => others.includes(x.data.path)).length;
+  assert.ok(rot > 0, 'autonómna rotácia (turnaje mimo plánu) musí dostať čas: ' + rot);
+  const wanted = new Set(paths);
+  assert.ok(fulls(wf).some(x => wanted.has(x.data.path)), 'prioritné plné kurzy sa naďalej čítajú');
+  assert.ok(requests < 600 * 2 + 40, 'striedanie nezvyšuje tempo požiadaviek: ' + requests);
+}
+
 console.log('stake: všetky testy prešli ✅');

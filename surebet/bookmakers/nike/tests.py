@@ -395,6 +395,44 @@ def test_incomplete_pass_no_removals():
         "úplne prejdené menu bez zápasu = zápas zo zdroja zmizol"
 
 
+def test_lost_page_keeps_previous_fixtures():
+    """Stratená strana reťazca (fronta/413) nesmie vyzerať ako prejdené menu: odstraňuje sa len pri
+    súvislom rozsahu 0…posledná. Opakovaná strana dieru nezakryje."""
+    clock = {"now": AT + 5}
+    src = CaptureSource(clock=lambda: clock["now"])
+    one, two = load()["details"][:2]
+    first, second = (str(d["sportEvents"][0]["sportEventId"]) for d in (one, two))
+    both = {"sportEvents": [one["sportEvents"][0], two["sportEvents"][0]], "bets": one["bets"] + two["bets"]}
+    single = {"sportEvents": two["sportEvents"], "bets": two["bets"]}
+
+    # úplný prechod 0..1: strana 0 má oba zápasy, posledná strana 1 už len druhý
+    assert src.accept(page(both, at=clock["now"], pid="1000", page=0, chains=1)) is None
+    assert src.accept(page(single, at=clock["now"], pid="1000", page=1, chains=1, end="done")) is None
+    assert {fx.id for fx in src.collect()[0].fixtures} == {first, second}
+    assert src.status()["swept"] == ["/futbal"]
+
+    # ďalší prechod bez strany 0 (stratila sa vo fronte) a s poslednou stranou 1: nič sa neodstráni
+    clock["now"] = AT + 15
+    assert src.accept(page(single, at=clock["now"], pid="2000", page=1, chains=1, end="done")) is None
+    batch, = src.collect()
+    assert batch.removed == () and set(src._listed) == {first, second}, \
+        "chýbajúca strana 0 nesmie odobrať zápas, ktorý bol len na nej"
+    assert src.status()["swept"] == [], "neúplný rozsah strán sa nepočíta za prejdené menu"
+    assert any("chýba strana" in g for g in batch.coverage.gaps), batch.coverage.gaps
+
+    # opakovaná posledná strana dieru nezakryje
+    clock["now"] = AT + 20
+    assert src.accept(page(single, at=clock["now"], pid="3000", page=1, chains=1, end="done")) is None
+    assert src.accept(page(single, at=clock["now"], pid="3000", page=1, chains=1, end="done")) is None
+    assert src.collect()[0].removed == () and set(src._listed) == {first, second}
+
+    # celý rozsah 0..1 znovu: zápas, ktorý v ňom nie je, sa odoberie
+    clock["now"] = AT + 30
+    assert src.accept(page(single, at=clock["now"], pid="4000", page=0, chains=1)) is None
+    assert src.accept(page(single, at=clock["now"], pid="4000", page=1, chains=1, end="done")) is None
+    assert set(src.collect()[0].removed) == {first} and set(src._listed) == {second}
+
+
 def test_catalogue_keeps_detail_captured_during_pass_before_first_page():
     src = CaptureSource(clock=lambda: AT + 20)
     one, two = load()["details"][:2]
@@ -566,6 +604,7 @@ def run():
     test_catalogue_declares_menus()
     test_pass_termination_and_diagnostics()
     test_incomplete_pass_no_removals()
+    test_lost_page_keeps_previous_fixtures()
     test_catalogue_keeps_detail_captured_during_pass_before_first_page()
     test_unknown_sport_collected()
     test_real_engine_through_remote_adapter()

@@ -58,7 +58,8 @@ Package `cdp_source.py` z toho skladá tri druhy vstupov:
   zhoduje s natívnym `betCount` a event nie je `isLive`.
 
 **Odstraňovanie (fail closed).** Prechod katalógom je úplný len vtedy, keď prišiel počet reťazcov, aký
-strana deklaruje (`chains`), a každý reťazec skončil na `done`. Iba z menu úplného prechodu sa maže zápas,
+strana deklaruje (`chains`), každý reťazec skončil na `done` a prišli jeho strany `0…posledná` bez diery
+(stratená strana inak vyzerala ako prejdené menu). Iba z menu úplného prechodu sa maže zápas,
 ktorý v ňom nebol a ktorého posledný capture je starší než štart prechodu (a ktorý nemá čerstvý detail –
 ten dokazuje, že zápas existuje). Neúplný prechod (chýbajúci `end`, `error`, `cap`, `repeat`, iný počet
 reťazcov) nemení nič; menu mimo okna rotácie sa tiež nemazže. Starší zberač bez značiek sa správa ako predtým

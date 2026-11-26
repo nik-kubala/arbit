@@ -16,7 +16,7 @@ from ...ingestion.contract import OPEN, REGULATION, SUSPENDED, Fixture, Health, 
 from ...ingestion.semantics import engine_market
 from ...ingestion.store import OddsStore
 from . import INFO, mapping
-from .cdp_source import SOURCE, CaptureSource, _FULL_LIMIT
+from .cdp_source import SOURCE, CaptureSource, _FULL_LIMIT, _NEAR, _WANTED_LIMIT, _same_teams
 
 FIX = Path(__file__).parent / "fixtures"
 RECORD = "prematch.json"
@@ -582,6 +582,57 @@ def test_valid_arbitrage_and_false_lookalikes():
         assert not testkit.surebets(ev2, [testkit.rival(ev2[0], "Rival",
                                                         {"h2h": {"home": 2.6, "draw": 3.9, "away": 3.6}},
                                                         updated=now)] if ev2 else [])
+
+
+def test_plan_index_is_equivalent_to_full_scan():
+    """Index peerov (šport + zoradené začiatky) musí dať presne ten istý plán ako pôvodný prechod
+    všetkých peerov: rovnaké turnaje, rovnaké poradie aj rovnaké počty zhôd (hranica ±3 h vrátane)."""
+    def legacy(source, peers):
+        peer_fx = [p for p in peers if p.home and p.away and p.start is not None and p.sport]
+        if not peer_fx:
+            return {}
+        scored = {}
+        for _at, fx in source._light.values():
+            if fx.start is None or not fx.sport:
+                continue
+            key = f"{fx.sport_raw}|{fx.competition_id}"
+            hits = sum(1 for p in peer_fx if p.sport == fx.sport and p.start is not None
+                       and abs(p.start - fx.start) <= _NEAR and _same_teams(fx, p))
+            if not hits:
+                continue
+            first, total = scored.get(key, (fx.start, 0))
+            scored[key] = (min(first, fx.start), total + hits)
+        ranked = sorted(scored.items(), key=lambda kv: (kv[1][0], -kv[1][1]))
+        return {"wanted": [key for key, _ in ranked[:_WANTED_LIMIT]]} if ranked else {}
+
+    base = 1795542300.0
+    src = CaptureSource(clock=lambda: LIGHT_AT)
+    light = []
+    for i in range(30):
+        sport, raw = ("soccer", "Futbal") if i % 2 else ("icehockey", "Hokej")
+        # každý tretí zápas nemá šport (zberač ho neposiela), aby prefilter sedel aj bez indexu
+        light.append(Fixture(id=f"own:{i}", name=f"Home {i} - Away {i}", sport_raw=raw,
+                             sport=None if i % 3 == 0 else sport, confirmed_at=LIGHT_AT, max_age=60,
+                             home=f"Home {i}", away=f"Away {i}", competition_id=f"c/{i % 4}",
+                             start=base + 900 * i))
+    src._light = {fx.id: (LIGHT_AT, fx) for fx in light}
+    peers = []
+    for i in range(30):
+        sport = ("soccer" if i % 2 else "icehockey")
+        for delta in (-_NEAR, -_NEAR - 1, 0, _NEAR, _NEAR + 1):
+            peers.append(Fixture(id=f"peer:{i}:{delta}", name="x", sport_raw="x", sport=sport,
+                                 confirmed_at=LIGHT_AT, max_age=60, home=f"HOME {i}", away=f"away {i}",
+                                 start=base + 900 * i + delta))
+    peers.append(Fixture(id="peer:nosport", name="x", sport_raw="x", sport=None, confirmed_at=LIGHT_AT,
+                         max_age=60, home="Home 1", away="Away 1", start=base + 900))
+    peers.append(Fixture(id="peer:nostart", name="x", sport_raw="x", sport="soccer", confirmed_at=LIGHT_AT,
+                         max_age=60, home="Home 1", away="Away 1"))
+    peers.append(Fixture(id="peer:notokens", name="x", sport_raw="x", sport="soccer", confirmed_at=LIGHT_AT,
+                         max_age=60, home="", away="", start=base))
+    expected = legacy(src, peers)
+    assert expected["wanted"] and src.plan(LIGHT_AT, peers) == expected, (src.plan(LIGHT_AT, peers), expected)
+    assert src.plan(LIGHT_AT, []) == {} == legacy(src, [])
+    assert src.plan(LIGHT_AT, peers[100:]) == legacy(src, peers[100:]), "podmnožina peerov sedí tiež"
 
 
 def run() -> None:

@@ -81,6 +81,7 @@ export class StakeCollector {
     this.blockedUntil = Number(st.blockedUntil) || 0;
     this.lastStart = 0; this.tours = new Map(); this.discAt = new Map(); this.lightAt = new Map(); this.fullAt = new Map();
     this.allAt = 0; this.allCount = 0;            // okno autonómnej rotácie: začiatok a počet obnovených turnajov
+    this.fair = false;                            // posledný job bol prioritný (striedanie s katalógom)
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, fixtures: 0};
     this.wrongHost = 0; this.pageFail = 0; this.last = 0;
   }
@@ -173,13 +174,25 @@ export class StakeCollector {
     const n = this.d.now();
     // okno rotácie je časové (nezávisí od toho, čo práve beží): `stake_full_batch` obnov za `stake_all_sec`
     if (this.auto && n - this.allAt >= this.allSec) { this.allAt = n; this.allCount = 0; }
+    const full = this.dueFull(n), low = this.dueLow(n);
+    // Priorita nesmie vyhladovať katalóg a rotáciu: keď je splatné oboje, poradie sa strieda, takže
+    // splatná nižšia trieda dostane každú druhú požiadavku. Tempo (počet požiadaviek) sa nemení.
+    if (full && (!low || !this.fair)) { this.fair = !!low; return full; }
+    if (low) { this.fair = false; return low; }
+    return full;
+  }
+  dueFull(n) {
     // 1. plné kurzy z plánu (priorita servera: najviac meškajúci voči cieľu)
     let pick = null, top = 0;
     for (const key of this.wanted()) {
       const late = (n - (this.fullAt.get(key) || 0)) / this.fullSec;
       if (late >= 1 && late > top) { top = late; pick = key; }
     }
-    if (pick) { const [s, p] = pick.split('|'); if (this.sports.includes(s)) return ['full', s, p]; }
+    if (!pick) return null;
+    const [s, p] = pick.split('|');
+    return this.sports.includes(s) ? ['full', s, p] : null;
+  }
+  dueLow(n) {
     // 2. prehľad turnajov športu
     for (const s of this.sports) if (n - (this.discAt.get(s) || 0) >= this.discSec) return ['disc', s];
     // 3. ľahký zoznam turnaja, ktorý najdlhšie čaká

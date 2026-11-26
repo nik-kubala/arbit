@@ -7,5 +7,9 @@
   "tabs": 4,
   "gc_every": 0,
   "recycle_min": 0,
-  "alt_ah": true
+  "alt_ah": true,
+  "nike_rps": 1,
+  "doxx_rps": 1,
+  "stake_rps": 1,
+  "synottip_rps": 1
 }

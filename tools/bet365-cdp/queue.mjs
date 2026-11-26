@@ -3,10 +3,41 @@
 // jedna položka, ktorá je príliš veľká aj sama (inak by jedna obria snímka ticho zmazala aj prijateľné položky).
 // Tá istá odmietnutá dávka sa nikdy neposiela znova (polovice sú vždy menšie, delenie sa teda zastaví).
 // Ostatné chyby servera sa skúšajú znova (najviac `keep` položiek v rade).
+// Fronta má strop `keep` položiek a `bytes` bajtov aj pri pomalom úspešnom POSTe; prebytok sa zahodí
+// od najstarších a počíta sa v `up.dropped`.
 import zlib from 'node:zlib';
 
-export function createQueue({api, now, say = () => {}, keep = 300, size = 30}) {
-  const up = {queue: [], busy: false, last: 0, errors: 0, error: ''};
+export function createQueue({api, now, say = () => {}, keep = 300, size = 30, bytes = 64 * 1024 * 1024}) {
+  const up = {queue: null, busy: false, last: 0, errors: 0, error: '', dropped: 0, bytes: 0};
+  const sizes = new WeakMap();
+  const sizeOf = item => {
+    let b = sizes.get(item);
+    if (b === undefined) { b = Buffer.byteLength(JSON.stringify(item)); sizes.set(item, b); }
+    return b;
+  };
+  // Fronta je ohraničená pri každom `push`, teda aj počas pomalého (ale úspešného) POSTu: inak pamäť rastie
+  // rýchlejšie, než flusher stíha. Prebytok sa zahodí od najstarších (rovnaké pravidlo ako pri výpadku) a počet
+  // zahoďov je v `up.dropped` + v logu. `bytes` je strop na telá čakajúcich položiek.
+  class Queue extends Array {
+    static get [Symbol.species]() { return Array; }    // map/slice/splice vracajú obyčajný Array
+
+    push(...items) {
+      for (const item of items) up.bytes += sizeOf(item);
+      const n = super.push(...items);
+      let dropped = 0;
+      while (this.length > keep || (up.bytes > bytes && this.length > 1)) {
+        up.bytes -= sizeOf(this.shift());
+        dropped++;
+      }
+      if (dropped) {
+        up.dropped += dropped;
+        say('Fronta odosielania prekročila strop (' + this.length + ' položiek, '
+          + Math.round(up.bytes / 1048576) + ' MiB) – zahodených ' + dropped + ' najstarších.');
+      }
+      return n;
+    }
+  }
+  up.queue = new Queue();
   const gzip = items => zlib.gzipSync(JSON.stringify({items}));
   // `dropped` = položky odmietnuté samy o sebe (413), `unsent` = položky, ktoré treba vrátiť do fronty (výpadok).
   async function deliver(items, dropped, unsent) {
@@ -25,6 +56,7 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30}) {
     if (up.busy || !up.queue.length) return;
     up.busy = true;
     const items = up.queue.splice(0, size), dropped = [], unsent = [];
+    for (const item of items) up.bytes -= sizeOf(item);      // odosielané položky už v strope fronty nie sú
     try {
       await deliver(items, dropped, unsent);
       if (dropped.length) { up.errors++; up.error = 'HTTP 413'; say('Server odmietol príliš veľkú položku (HTTP 413) – ' + dropped.length + ' položiek zahodených.'); }
@@ -32,7 +64,12 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30}) {
     } catch (e) {
       up.errors++; up.error = /^HTTP [1-5]\d\d$/.test(e.message) ? e.message : 'network';
     } finally {
-      if (unsent.length) up.queue = unsent.concat(up.queue).slice(-keep);       // výpadok servera (napr. aktualizácia) – skúsiť znova
+      if (unsent.length) {      // výpadok servera (napr. aktualizácia) – skúsiť znova, najnovšie ostávajú
+        const rest = unsent.concat(up.queue).slice(-keep);
+        up.queue = new Queue();
+        up.bytes = 0;
+        up.queue.push(...rest);
+      }
       up.busy = false;
     }
   }
