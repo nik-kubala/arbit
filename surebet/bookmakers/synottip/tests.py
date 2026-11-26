@@ -15,6 +15,7 @@ from ...ingestion import bridge, testkit
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.contract import OPEN, REGULATION, SUSPENDED, Fixture, Health, Semantics
 from ...ingestion.semantics import engine_market
+from ...markets import combo_outcomes
 from ...ingestion.store import OddsStore
 from . import INFO, mapping
 from .cdp_source import SOURCE, CaptureSource
@@ -213,6 +214,185 @@ def test_classify_rules():
     safe = next((m for m in prematch_fixture().markets if m.type_id == "2629"), None)
     if safe is not None:
         assert safe.semantics is None and safe.note == mapping.KNOWN_UNMAPPED["2629"]
+
+
+def _engine(fx: Fixture) -> dict[str, list[tuple[str, str, Semantics, dict[str, float]]]]:
+    """typ -> [(názov, kľúč scannera, význam, {rola: kurz})] pre trhy s významom (engine-visible výstup)."""
+    out: dict[str, list] = {}
+    for m in fx.markets:
+        if m.semantics is None:
+            continue
+        key, why = engine_market(fx.sport, m.semantics)
+        assert why is None, (m.type_id, m.name, why)
+        out.setdefault(m.type_id, []).append(
+            (m.name, key, m.semantics, {s.role: s.price for s in m.selections if s.role}))
+    return out
+
+
+def _probs(prices: dict[str, float]) -> dict[str, float]:
+    inv = {role: 1 / price for role, price in prices.items()}
+    total = sum(inv.values())
+    return {role: v / total for role, v in inv.items()}
+
+
+def test_eu_handicap_line_and_price_coherence():
+    """Trojcestný handicap 22/169/487: čiara domácich = a − b z názvu typu, remíza = nerozhodný stav po čiare.
+    Dôkaz z cien (nie z názvu): implied EH „domáci + remíza/2“ sa zhoduje s dvojcestným handicapom tej istej
+    čiary na ≤ 5 p. b., opačné znamienko nesedí o viac než 20 p. b. – prehodená čiara by bola falošná arbitráž."""
+    fx = prematch_fixture()
+    eng = _engine(fx)
+    lines = {(t, name): sem.line for t in ("22", "169", "487") for name, _k, sem, _p in eng.get(t, [])}
+    assert lines == {
+        ("22", "Handicap 0:1"): -1.0, ("22", "Handicap 0:2"): -2.0, ("22", "Handicap 0:3"): -3.0,
+        ("22", "Handicap 1:0"): 1.0, ("22", "Handicap 2:0"): 2.0,
+        ("169", "1. polčas - Handicap 0:1"): -1.0, ("169", "1. polčas - Handicap 0:2"): -2.0,
+        ("169", "1. polčas - Handicap 0:3"): -3.0, ("169", "1. polčas - Handicap 1:0"): 1.0,
+        ("487", "2. polčas - Handicap 0:1"): -1.0, ("487", "2. polčas - Handicap 0:2"): -2.0,
+        ("487", "2. polčas - Handicap 1:0"): 1.0,
+    }, lines
+    keys = {key for t in ("22", "169", "487") for _n, key, _s, _p in eng[t]}
+    assert keys == {"eh_-1.0", "eh_-2.0", "eh_-3.0", "eh_+1.0", "eh_+2.0",
+                    "1h_eh_-1.0", "1h_eh_-2.0", "1h_eh_-3.0", "1h_eh_+1.0",
+                    "2h_eh_-1.0", "2h_eh_-2.0", "2h_eh_+1.0"}, keys
+    prices = next(p for name, _k, _s, p in eng["22"] if name == "Handicap 0:1")
+    assert prices == {"home": 2.17, "draw": 4.32, "away": 2.45}       # ponuka, nie dopočítané
+    two = {(t, sem.line): p for t in ("24", "68", "85") for _n, _k, sem, p in eng.get(t, [])}
+    checked = crossed = 0
+    for t, ref in (("22", "24"), ("169", "68"), ("487", "85")):
+        for name, _key, sem, prices in eng[t]:
+            eh = _probs(prices)
+            same = two.get((ref, sem.line))
+            if same:
+                ah = _probs(same)
+                assert abs(eh["home"] + eh["draw"] / 2 - ah["home"]) <= 0.05, (t, name, ah, eh)
+                checked += 1
+            flipped = two.get((ref, -sem.line))
+            if flipped and sem.line > 0:      # kladná čiara domácich: opačné znamienko je ďaleko
+                ah = _probs(flipped)
+                assert abs(eh["home"] + eh["draw"] / 2 - ah["home"]) > 0.2, (t, name, ah, eh)
+                crossed += 1
+    assert (checked, crossed) == (4, 4), (checked, crossed)
+    eh3 = [{"TipID": "a", "Name": "Tím 1"}, {"TipID": "b", "Name": "Remíza"}, {"TipID": "c", "Name": "Tím 2"}]
+    assert mapping.classify("Futbal", "22", "Handicap 0:1", eh3[:2]) == (None, {}, "neočakávaná sada výsledkov")
+    assert mapping.classify("Futbal", "22", "Handicap", eh3) == (None, {}, "názov typu trhu nesedí s pravidlom")
+    assert mapping.classify("Futbal", "22", "Handicap 0:1",
+                            [{"TipID": "a", "Name": "Tím 1"}, {"TipID": "b", "Name": "Tím 2"}]) == \
+        (None, {}, "neočakávaná sada výsledkov")
+    assert mapping.classify("Futbal", "22", "Handicap 1.5:0", eh3) == (None, {}, "názov typu trhu nesedí s pravidlom")
+    assert mapping.classify("Hokej", "22", "Handicap 0:1", eh3) == (None, {}, mapping.UNVERIFIED)
+
+
+def test_half_period_markets_never_get_the_match_key():
+    """Polčasové trhy (81/89/68/85/70/71/90/91) berú obdobie z natívneho typu a presného názvu typu;
+    zápasový typ toho istého trhu dostane iný kľúč, takže 2. polčas sa nikdy neporovná so zápasom."""
+    fx = prematch_fixture()
+    eng = _engine(fx)
+
+    def keys(type_id: str) -> set[str]:
+        return {key for _n, key, _s, _p in eng.get(type_id, [])}
+
+    assert keys("89") == {f"2h_totals_{x}" for x in
+                          ("1.0", "1.25", "1.5", "1.75", "2.0", "2.25", "2.5", "2.75", "3.0")}
+    assert "totals_2.5" in keys("25") and not keys("25") & keys("89")
+    assert keys("81") == {"2h_h2h"} and keys("19") == {"h2h"} and keys("64") == {"1h_h2h"}
+    assert keys("68") == {f"1h_ah_{x}" for x in ("-1.5", "-1.0", "-0.5", "0.0", "+0.5")}
+    assert keys("85") == {f"2h_ah_{x}" for x in ("-1.5", "-1.0", "-0.5", "0.0", "+0.5")}
+    assert not keys("24") & (keys("68") | keys("85"))
+    assert keys("70") == {f"home_1h_totals_{x}" for x in ("0.5", "1.5", "2.5")}
+    assert keys("71") == {"away_1h_totals_0.5", "away_1h_totals_1.5"}     # 2.5 bez „Pod“ = trh bez strany
+    assert keys("90") == {f"home_2h_totals_{x}" for x in ("0.5", "1.5", "2.5")}
+    assert keys("91") == {f"away_2h_totals_{x}" for x in ("0.5", "1.5", "2.5")}
+    ou = [{"TipID": "a", "Name": "Pod (2.5)", "Rate": 1.5}, {"TipID": "b", "Name": "Nad (2.5)", "Rate": 2.5}]
+    half = mapping.classify("Futbal", "89", "2. polčas - Počet gólov", ou)
+    match = mapping.classify("Futbal", "25", "Celkový počet gólov", ou)
+    assert engine_market("soccer", half[0]) == ("2h_totals_2.5", None)
+    assert engine_market("soccer", match[0]) == ("totals_2.5", None)
+    for type_id, name in (("89", "1. polčas - Počet gólov"), ("25", "2. polčas - Počet gólov"),
+                          ("68", "2. polčas - Handicap"), ("85", "1. polčas - Handicap")):
+        assert mapping.classify("Futbal", type_id, name, ou) == (None, {}, "názov typu trhu nesedí s pravidlom")
+    assert mapping.classify("Futbal", "71", "1. polčas - Tím2 počet gólov",
+                            [{"TipID": "a", "Name": "Nad (2.5)"}]) == (None, {}, "chýba strana alebo rôzne čiary")
+    assert mapping.classify("Futbal", "89", "2. polčas - Počet gólov",
+                            [{"TipID": "a", "Name": "Pod (2.5), nad (2.5)"}]) == (None, {}, "neočakávané výsledky")
+
+    def over(type_id: str) -> float:
+        return next(p["over"] for _n, _k, _s, p in eng[type_id] if "over" in p)
+
+    # označenie Tím1/Tím2 sa medzi obdobiami nemení (dôkaz E_TEAM_HALF): poradie kurzov „Nad“ je rovnaké
+    assert over("27") < over("28") and over("70") < over("71") and over("90") < over("91")
+
+
+def test_combo_markets_decompose_into_proven_parts():
+    """Kombinácie 44/484/485: kľúč = súčin už doložených častí, ponúkaná sada výsledkov = presne
+    dosiahnuteľné kombinácie a marginály implied pravdepodobností sedia so samostatnými trhmi (≤ 3 p. b.).
+    Kombinácia s dvojtipom (54) ostáva bez významu s dôvodom."""
+    fx = prematch_fixture()
+    eng = _engine(fx)
+    def line_of(sem: Semantics) -> float:          # čiara je v časti počtu, nie na kombinácii
+        return next(p.line for p in sem.parts if p.family == "totals")
+
+    got = {(t, line_of(sem)) for t in ("44", "484", "485") for _n, _k, sem, _p in eng[t]}
+    assert got == {("44", x) for x in (1.5, 2.5, 3.5, 4.5)} | {("484", x) for x in (1.5, 2.5, 3.5, 4.5)} | \
+        {("485", x) for x in (0.5, 1.5, 2.5)}, got
+    for t in ("44", "484", "485"):
+        for _n, key, sem, prices in eng[t]:
+            assert key.startswith("x:") and set(prices) <= set(sem.roles()), (t, key)
+            assert set(prices) == set(combo_outcomes(key)), (t, key)     # ponuka = dosiahnuteľné kombinácie
+    assert next(p for n, _k, _s, p in eng["44"] if n.endswith("počet gólov")
+                and _k == "x:h2h&totals_2.5") == {
+        "home+under": 6.65, "home+over": 1.69, "draw+under": 7.89, "draw+over": 8.14,
+        "away+under": 16.78, "away+over": 5.55}
+
+    def solo(type_id: str, line: float | None = None) -> dict[str, float]:
+        return _probs(next(p for _n, _k, sem, p in eng[type_id] if line is None or sem.line == line))
+
+    for t, first in (("44", solo("19")), ("484", solo("64")), ("485", solo("64"))):
+        for _n, key, sem, prices in eng[t]:
+            head, tail = {}, {}
+            for role, prob in _probs(prices).items():
+                parts = role.split("+")
+                head[parts[0]] = head.get(parts[0], 0.0) + prob
+                tail[parts[-1]] = tail.get(parts[-1], 0.0) + prob
+            assert max(abs(head[k] - first[k]) for k in first) <= 0.03, (key, head)
+            ref = solo("69" if t == "485" else "25", line_of(sem))
+            assert max(abs(tail[k] - ref[k]) for k in ref) <= 0.03, (key, tail)
+    mixed = [{"TipID": "a", "Name": "Tím 1 / pod (2.5)"}, {"TipID": "b", "Name": "Tím 1 / nad (3.5)"}]
+    assert mapping.classify("Futbal", "44", "1x2 a celkový počet gólov", mixed) == \
+        (None, {}, "rôzne čiary alebo nie polová čiara")
+    whole = [{"TipID": "a", "Name": "Tím 1 / pod (2)"}, {"TipID": "b", "Name": "Tím 1 / nad (2)"}]
+    assert mapping.classify("Futbal", "44", "1x2 a celkový počet gólov", whole) == \
+        (None, {}, "rôzne čiary alebo nie polová čiara")
+    assert mapping.classify("Futbal", "44", "1x2 a celkový počet gólov",
+                            [{"TipID": "a", "Name": "Tím 1"}]) == (None, {}, "neočakávané výsledky")
+    assert mapping.classify("Futbal", "44", "1x2 a celkový počet gólov",
+                            [{"TipID": "a", "Name": "X / pod (2.5)"}]) == (None, {}, "neočakávané výsledky")
+    assert mapping.classify("Futbal", "44", "1x2 a počet gólov",
+                            mixed) == (None, {}, "názov typu trhu nesedí s pravidlom")
+    assert mapping.classify("Futbal", "54", "Dvojtip a počet gólov",
+                            [{"TipID": "a", "Name": "10 / pod (1.5)"}]) == (None, {}, mapping.KNOWN_UNMAPPED["54"])
+
+
+def test_new_families_pair_only_with_the_same_meaning():
+    """E2E: rovnaká cena v inom význame arbitráž nevyrobí – opačná čiara EH ani iné zloženie kombinácie
+    sa nepárujú; rovnaký kľúč áno."""
+    now = time.time()
+    base = replace(prematch_fixture(), confirmed_at=now, max_age=CAPTURE_MAX_AGE, start=now + 3600)
+    store = OddsStore(clock=lambda: now)
+    store.apply(BatchBuilder(INFO.bookmaker, SOURCE, lambda: now)
+                .build([Item.of(base)], Health(True, "ok", (), 30)))
+    events, _ = bridge.export(store, INFO.bookmaker, False, now)
+    assert [sb.market for sb in testkit.surebets(events, [])] == []       # jediný zdroj: žiadna arbitráž
+    good = testkit.rival(events[0], "Rival", {"eh_-1.0": {"home": 3.0, "draw": 5.0, "away": 3.0}}, updated=now)
+    assert [sb.market for sb in testkit.surebets(events, [good])] == ["eh_-1.0"]
+    # tie isté čísla na opačnej čiare: iný význam, takže žiadna arbitráž (a bola by 40 % „falošná“)
+    flipped = testkit.rival(events[0], "Rival", {"eh_+1.0": {"home": 1.1, "draw": 6.0, "away": 9.0}}, updated=now)
+    assert [sb.market for sb in testkit.surebets(events, [flipped])] == []
+    # kombinácia, ktorú Synottip neponúka (zápasové 1X2 a góly 1. polčasu) sa s ničím nepáruje
+    roles = ("home+over", "home+under", "draw+over", "draw+under", "away+over", "away+under")
+    naive = testkit.rival(events[0], "Rival", {"x:h2h&1h_totals_2.5": {r: 3.0 for r in roles}}, updated=now)
+    assert [sb.market for sb in testkit.surebets(events, [naive])] == []
+    real = testkit.rival(events[0], "Rival", {"x:h2h&totals_2.5": {r: 3.0 for r in roles}}, updated=now)
+    assert [sb.market for sb in testkit.surebets(events, [real])] == ["x:h2h&totals_2.5"]
 
 
 def test_prematch_state_omitted_means_open():

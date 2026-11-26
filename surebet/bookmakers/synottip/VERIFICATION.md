@@ -20,10 +20,10 @@ S pomocou používateľa (história ветve a HAR záznamy) – žiadny nový v
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `venv/bin/python -m surebet.bookmakers.synottip.tests` | 3.11 (2026-11-25) | `Synottip adaptér: OK – 15 testov` |
+| `venv/bin/python -m surebet.bookmakers.synottip.tests` | 3.11 (2026-11-26) | `Synottip adaptér: OK – 19 testov` |
 | `venv/bin/python -m surebet.tests` | 3.11 | `Všetky testy prešli ✅`, návrat 0 (25. 11. 2026) |
 | `venv314/bin/python -m surebet.tests` | 3.14 | `Všetky testy prešli ✅`, návrat 0 (25. 11. 2026) |
-| `venv/bin/python -m surebet.ingestion evidence synottip` | 3.11 | 1 záznam, `46 (7)` trhov so sémantikou |
+| `venv/bin/python -m surebet.ingestion evidence synottip` | 3.11 (2026-11-26) | 1 záznam, `100 (21)` trhov so sémantikou, 331 kurzov do arbitráže |
 | `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py synottip --inspector .` | 3.11 (2026-11-25, po stránkovaní) | `OK: surebet/bookmakers/synottip passes the integration gate`, návrat 0 |
 | `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_inspector.py synottip --inspector .` | 3.11 | OK |
 | `node --check tools/bet365-cdp/tipos.mjs && node tools/bet365-cdp/test-tipos.mjs` | Node 22 (2026-11-25) | `tipos: všetky testy prešli ✅` (vrátane stránkovania SynotTipu a `pageEvents`) |
@@ -37,7 +37,7 @@ S pomocou používateľa (história ветve a HAR záznamy) – žiadny nový v
 |---|---|---|
 | Natívna prevádzková pripravenosť | NESPLNENÉ | Natívna vetva skončila denied – prevádzka ide CDP cestou, nie natívne (INTEGRATION.md „Prečo táto stratégia“). |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | CDP automat a brána bežali iba proti localhost mocku (`surebet.cdp_gateway.e2e`); reálna stránka nespustená. |
-| Offline implementačná správnosť | OVERENÉ | `tests.py` 15 testov (recorded, classify, CDP accept/reject/plan/resync/orezanie skončených, stránkovaná dávka: skladanie stránok, dedup a novší capture, kratšia stránka, diera v `Skip`, strop strán, deklarovaný počet, E2E arbitrage a false look-alikes) + gate evidence + mock E2E. Stránky zoznamu v testoch sú SYNTETICKÉ (telo zápasu z reálneho záznamu, obal a počty vymyslené) – reálny stránkovaný zoznam v zázname nie je. |
+| Offline implementačná správnosť | OVERENÉ | `tests.py` 19 testov (recorded, classify, európsky handicap a jeho čiara, polčasové rodiny, kombinácie 44/484/485 s marginálmi, CDP accept/reject/plan/resync/orezanie skončených, stránkovaná dávka: skladanie stránok, dedup a novší capture, kratšia stránka, diera v `Skip`, strop strán, deklarovaný počet, E2E arbitrage a false look-alikes) + gate evidence + mock E2E. Stránky zoznamu v testoch sú SYNTETICKÉ (telo zápasu z reálneho záznamu, obal a počty vymyslené) – reálny stránkovaný zoznam v zázname nie je. |
 | Reálny PREMATCH zber | NEOVERENÉ | Žiadne spojenie s reálnou stránkou (pravidlom práce). |
 | Reálny LIVE zber | NESPLNENÉ | LIVE sa vedome nezbiera (`info.live=False`) – pre CDP cestu neponúkaný; natívny LIVE hub zostáva na vetve. |
 | Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Len jeden historický detail (futbal, 194 trhov); skutočná veľkosť stránky zoznamu a počet zápasov športu naživo nie sú zmerané (COVERAGE.md). |
