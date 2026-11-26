@@ -22,19 +22,23 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
     static get [Symbol.species]() { return Array; }    // map/slice/splice vracajú obyčajný Array
 
     push(...items) {
-      for (const item of items) up.bytes += sizeOf(item);
-      const n = super.push(...items);
       let dropped = 0;
-      while (this.length > keep || (up.bytes > bytes && this.length > 1)) {
+      for (const item of items) {
+        const b = sizeOf(item);
+        if (b > bytes) { dropped++; continue; }
+        up.bytes += b;
+        super.push(item);
+      }
+      while (this.length > keep || up.bytes > bytes) {
         up.bytes -= sizeOf(this.shift());
         dropped++;
       }
       if (dropped) {
         up.dropped += dropped;
         say('Fronta odosielania prekročila strop (' + this.length + ' položiek, '
-          + Math.round(up.bytes / 1048576) + ' MiB) – zahodených ' + dropped + ' najstarších.');
+          + Math.round(up.bytes / 1048576) + ' MiB) – zahodených ' + dropped + ' položiek.');
       }
-      return n;
+      return this.length;
     }
   }
   up.queue = new Queue();
@@ -64,8 +68,9 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
     } catch (e) {
       up.errors++; up.error = /^HTTP [1-5]\d\d$/.test(e.message) ? e.message : 'network';
     } finally {
+      up.dropped += dropped.length;
       if (unsent.length) {      // výpadok servera (napr. aktualizácia) – skúsiť znova, najnovšie ostávajú
-        const rest = unsent.concat(up.queue).slice(-keep);
+        const rest = unsent.concat(up.queue);
         up.queue = new Queue();
         up.bytes = 0;
         up.queue.push(...rest);

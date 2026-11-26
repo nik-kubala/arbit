@@ -103,6 +103,28 @@ assert.equal(w.calls[0].items.length, 1, 'na /api/ingest ide dávka v gzip obale
   assert.equal(q.up.queue[0].n, 40 - q.up.queue.length, 'zvyšok sú najnovšie položky');
 }
 
+// Nadrozmerná jednotlivá položka nesmie vyradiť ani vytlačiť prijateľné položky.
+{
+  const {up} = createQueue({api: async () => ({ok: true, status: 200}), now: () => 1000, bytes: 100});
+  up.queue.push({n: 1}, {n: 2, data: 'x'.repeat(200)});
+  assert.deepEqual([...up.queue], [{n: 1}]);
+  assert.equal(up.dropped, 1);
+}
+
+// Počas neúspešného POSTu sa fronta zaplnila; vrátená položka je najstaršia a jej strata sa počíta.
+{
+  let fail;
+  const {up, flush} = createQueue({api: () => new Promise((_, reject) => { fail = reject; }),
+    now: () => 1000, keep: 2});
+  up.queue.push({n: 1});
+  const running = flush();
+  up.queue.push({n: 2}, {n: 3});
+  fail(new Error('fetch failed'));
+  await running;
+  assert.deepEqual(up.queue.map(i => i.n), [2, 3]);
+  assert.equal(up.dropped, 1);
+}
+
 // --- spoločný svet zberača Niké (všetko okolie cez `d`, bez Chrome)
 const rawList = JSON.stringify({hasMoreBets: false, maxBoxOrder: '', sportEvents: [{sportEventId: '77', sportId: 1, participants: 'A - B'}],
   markets: [{marketId: 9, name: 'Neznámy trh'}], bets: [{betId: 'b1', marketId: 9, sportEventId: '77', selectionGrid: []}], extra: 'raw'});
