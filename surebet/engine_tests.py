@@ -235,6 +235,44 @@ def test_calc_stakes_property() -> None:
         assert profit >= 0.0, (prices, profit)
     assert made > 500, made          # generátor naozaj vyrobil dost prípadov
 
+def test_family_pruning_matches_full_search() -> None:
+    # škálovanie na 100 kníh: _pair (krížové dvojice, čiary) a _axis_covers berú len kurzy z dvoch
+    # najlepších rodín; výsledok musí byť IDENTICKÝ s plným prehľadaním všetkých kníh (aj voľba nohy
+    # pri rovnakých cenách, aj spojené rodiny TipsportSK/TipsportCZ)
+    from . import arbitrage
+    rng = random.Random(11)
+    books = [f"b{i}" for i in range(14)] + ["TipsportSK", "TipsportCZ"]
+    soccer = [("dnb", ("home", "away")), ("dc", ("1X", "12", "X2"))] + \
+             [(f"totals_{x}.5", ("over", "under")) for x in range(5)] + \
+             [(f"ah_{x:+.1f}", ("home", "away")) for x in (-2.5, -1.5, -0.5, 0.5, 1.5)]
+    hockey = [("h2h", ("home", "away")), ("dc", ("1X", "12", "X2")), ("totals_5.5", ("over", "under"))]
+    events = []
+    for i in range(120):
+        sport, cat = ("icehockey", hockey) if i % 4 == 0 else ("soccer", soccer)
+        ev = Event(f"e:{i}", sport, "L", f"H{i}", f"A{i}", datetime(2026, 11, 30, tzinfo=timezone.utc))
+        for b in rng.sample(books, rng.randint(2, len(books))):
+            for mk, outs in cat:
+                if rng.random() < .3:
+                    continue
+                for o in outs:
+                    # málo rôznych cien -> časté zhody; široký šum -> veľa kandidátov
+                    ev.add_quote(mk, o, Quote(b, rng.choice((1.5, 1.8, 1.9, 2.0, 2.1, 2.2, 2.5, 3.0)),
+                                              updated=NOW))
+        events.append(ev)
+
+    def rows():
+        return [(s.market, s.profit_pct, tuple((l.outcome, l.bookmaker, l.price, l.stake) for l in s.legs))
+                for s in find_surebets(events, 100, -3.0, float("inf"), None, 1)]
+    fast = rows()
+    old = (arbitrage._top_families, arbitrage._family_leaders)
+    arbitrage._top_families, arbitrage._family_leaders = (lambda quotes, family: quotes), (lambda best: best)
+    try:
+        full = rows()
+    finally:
+        arbitrage._top_families, arbitrage._family_leaders = old
+    assert fast == full, (len(fast), len(full))
+    assert len(fast) > 200 and any("~" in m for m, _, _ in fast) and any(m.startswith(("dnb_", "crossot_")) for m, _, _ in fast)
+
 
 
 def run() -> None:
@@ -247,6 +285,7 @@ def run() -> None:
     test_price_inconsistent_demotes()
     test_classify_equals_find_surebets()
     test_calc_stakes_property()
+    test_family_pruning_matches_full_search()
     print("engine_tests: OK")
 
 

@@ -186,6 +186,7 @@ def prefix(mk: MarketKey) -> str:
     return (f"{mk.side}_" if mk.side else "") + _PERIOD_PRE.get(mk.period, "") + _UNIT_PRE.get(mk.unit, "")
 
 
+@functools.lru_cache(maxsize=65536)     # čistá funkcia nad nemenným MarketKey; volá sa ~1M× za sken
 def parse(key: str) -> MarketKey:
     """Kľúč trhu -> typové polia. Neznámy tvar -> family=key, way=0 (neznámy trh)."""
     if key.startswith(_COMBO):

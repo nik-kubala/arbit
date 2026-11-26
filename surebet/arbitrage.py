@@ -50,6 +50,7 @@ def required_outcomes(market: str, outcomes: dict[str, list[Quote]]) -> tuple[st
     return None  # neznámy trh -> preskočiť
 
 
+@lru_cache(maxsize=65536)
 def full_win(market: str, outcome: str) -> tuple[float, float] | None:
     """Celé stavy, v ktorých noha totals/handicapu vyhrá CELÁ: (od, do) vrátane.
     Stav = počet gólov/bodov/gemov (totals), resp. rozdiel domáci − hostia (ah). Štvrtinová čiara sú dve
@@ -77,6 +78,7 @@ _RESULT = {"h2h": {"home": (1, math.inf), "draw": (0, 0), "away": (-math.inf, -1
            "dc": {"1X": (0, math.inf), "X2": (-math.inf, 0)}}
 
 
+@lru_cache(maxsize=65536)
 def leg_interval(market: str, outcome: str) -> tuple[float, float] | None:
     """Celé stavy (počet, resp. rozdiel domáci − hostia), v ktorých noha vyhrá CELÁ; None = noha nie je na osi.
     1X2/DNB/dvojtip a európsky handicap sú intervaly rozdielu, intervalové trhy nesú interval vo výsledku.
@@ -107,6 +109,7 @@ _NATURAL_UNIT = {"basketball": "pts"}     # víťaz/dvojtip/DNB nemajú jednotku
 MAX_LEGS = 4
 
 
+@lru_cache(maxsize=65536)
 def axis_dim(sport: str, market: str) -> tuple | None:
     """Os, na ktorej sa trh kombinuje s inými trhmi toho istého zápasu: (os, úsek, jednotka, tím).
     Kľúče s rovnakou osou merajú to isté číslo (počet / rozdiel) v rovnakom úseku a rozsahu.
@@ -235,11 +238,28 @@ def leg_market(market: str, outcome: str) -> str:
     return market
 
 
+def _top_families(quotes: list[Quote], family) -> list[Quote]:
+    """Kurzy, ktoré môžu byť v najlacnejšej dvojici z rôznych rodín: cena aspoň druhé najlepšie maximum
+    rodiny. Lacnejšiu nohu nižšej ceny nahradí maximum jednej z dvoch najlepších rodín (aspoň jedna
+    je iná než rodina druhej nohy), preto každá najlacnejšia dvojica ostane; poradie sa zachová, takže
+    aj `min` vyberie tú istú dvojicu ako nad celými zoznamami (O(B) namiesto O(B²) pri 100 knihách)."""
+    top: dict[str, float] = {}
+    for q in quotes:
+        f = family(q.bookmaker)
+        if q.price > top.get(f, -math.inf):
+            top[f] = q.price
+    if len(top) < 2:
+        return quotes
+    second = sorted(top.values(), reverse=True)[1]
+    return [q for q in quotes if q.price >= second]
+
+
 def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profit, max_profit, round_to=0,
           family=book_family):
     if not a_quotes or not b_quotes:
         return None
     # najlepšia dvojica z RÔZNYCH stávkoviek (nie len najlepší kurz z každej strany)
+    a_quotes, b_quotes = _top_families(a_quotes, family), _top_families(b_quotes, family)
     pairs = [(qa, qb) for qa in a_quotes for qb in b_quotes if family(qa.bookmaker) != family(qb.bookmaker)]
     if not pairs:
         return None
@@ -299,6 +319,13 @@ def flipped_books(ev: Event, quotes_of=None) -> set[str]:
     return set()
 
 
+@lru_cache(maxsize=65536)
+def _line_dim(market: str):
+    """Kľúč trhu bez čiary (totals/ah s čiarou), inak None – raz na kľúč, nie na zápas a sken."""
+    mk = parse(market)
+    return replace(mk, line=None) if mk.family in ("totals", "ah") and mk.line is not None else None
+
+
 def _line_pairs(ev: Event, filt, total_stake, min_profit, max_profit, round_to, family) -> list[Surebet]:
     """Over/home na jednej čiare + under/away na inej čiare toho istého trhu (rovnaký šport, úsek, rozsah,
     jednotka aj tím – kľúč bez čiary). Dvojica platí, len keď v KAŽDOM celom stave vyhrá aspoň jedna noha
@@ -308,23 +335,31 @@ def _line_pairs(ev: Event, filt, total_stake, min_profit, max_profit, round_to, 
     Zo skupiny ide najlepšia dvojica; trh `horná~dolná` (leg_market vráti kľúč nohy)."""
     groups: dict = {}
     for market in ev.markets:
-        mk = parse(market)
-        if mk.family in ("totals", "ah") and mk.line is not None:
-            groups.setdefault(replace(mk, line=None), []).append(market)
+        dim = _line_dim(market)
+        if dim is not None:
+            groups.setdefault(dim, []).append(market)
     found = []
     for dim, keys in groups.items():
         if len(keys) < 2:
             continue
         up, down = ("over", "under") if dim.family == "totals" else ("home", "away")
+        # hranice a stropy raz na kľúč (predtým O(K²·B) prepočtov v dvojitej slučke)
+        lo = {k: full_win(k, up)[0] for k in keys}
+        hi = {k: full_win(k, down)[1] for k in keys}
+        top_up = {k: max((q.price for q in ev.markets[k].get(up, ()) if valid_price(q.price)), default=0)
+                  for k in keys}
+        top_down = {k: max((q.price for q in ev.markets[k].get(down, ()) if valid_price(q.price)), default=0)
+                    for k in keys}
         best = None
         for ka in keys:
-            lo = full_win(ka, up)[0]
-            top_a = max((q.price for q in ev.markets[ka].get(up, ()) if valid_price(q.price)), default=0)
+            top_a = top_up[ka]
+            if top_a <= 1:
+                continue
             for kb in keys:
-                if ka == kb or lo > full_win(kb, down)[1] + 1:
+                if ka == kb or lo[ka] > hi[kb] + 1:
                     continue                 # rovnaký kľúč počíta hlavná slučka; medzera = stav bez výhry
-                top_b = max((q.price for q in ev.markets[kb].get(down, ()) if valid_price(q.price)), default=0)
-                if top_a <= 1 or top_b <= 1 or _quick_profit([top_a, top_b]) < min_profit:
+                top_b = top_down[kb]
+                if top_b <= 1 or _quick_profit([top_a, top_b]) < min_profit:
                     continue
                 sb = _pair(ev, f"{ka}~{kb}", up, filt(ka).get(up), down, filt(kb).get(down),
                            total_stake, min_profit, max_profit, round_to, family)
@@ -364,7 +399,8 @@ def _axis_covers(ev: Event, filt, total_stake, min_profit, max_profit, round_to,
             per_family: dict[str, Quote] = {}
             for q in sorted(filt(m).get(o, ()), key=lambda q: q.price, reverse=True):
                 per_family.setdefault(family(q.bookmaker), q)
-            items += [(lo_hi, q.price, fam, (m, o, q)) for fam, q in per_family.items()]
+            best = _family_leaders(list(per_family.items()))
+            items += [(lo_hi, q.price, fam, (m, o, q)) for fam, q in best]
         chain = _chain(items, count, mixed=True)
         if chain is None:
             continue
@@ -385,6 +421,16 @@ def _axis_covers(ev: Event, filt, total_stake, min_profit, max_profit, round_to,
         market = "~".join(f"{m}={o}" for _, _, _, (m, o, _) in chain)
         found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))
     return found
+
+
+def _family_leaders(best: list[tuple[str, Quote]]) -> list[tuple[str, Quote]]:
+    """Najlepšie kurzy rodín (zostupne) bez tých pod 2. najlepšou rodinou: takú nohu nahradí 1. alebo
+    2. rodina (reťaz ostane zmiešaná) za nižšiu cenu, v žiadnej najlacnejšej reťazi nie je; stavy DP
+    by inak rástli s počtom rodín O(F²). Rovnaké ceny ostávajú."""
+    if len(best) <= 2:
+        return best
+    cut = best[1][1].price
+    return [(fam, q) for fam, q in best if q.price >= cut]
 
 
 def _chain(items, count: bool, mixed: bool):
@@ -713,12 +759,17 @@ def classify_opportunities(
     if confirmed_raw is None:               # WP4.3: hotový výsledok find_split ide bez prepočtu
         confirmed_raw = find_surebets(confirmed_events, total_stake, min_profit, max_profit,
                                       max_age_sec, round_to, books, exclude, now=now, stats=stats)
-    shadow = {ev.id: consistency.shadow(ev, book_family) for ev in confirmed_events}
+    # tieň cien (O(F² log F) na zápas) len pre zápasy s tipom; posledný zápas s daným id ako predtým dict
+    by_id = {ev.id: ev for ev in confirmed_events}
+    shadow: dict[str, dict | None] = {}
 
     confirmed: list[Surebet] = []
     provisional: list[Surebet] = []
     for sb in confirmed_raw:
-        sb.sb_shadow = shadow.get(sb.event.id)
+        eid = sb.event.id
+        if eid not in shadow:
+            shadow[eid] = consistency.shadow(by_id[eid], book_family) if eid in by_id else None
+        sb.sb_shadow = shadow[eid]
         if _finish(sb, invalid, provisional):
             confirmed.append(sb)
 
@@ -736,9 +787,11 @@ def classify_opportunities(
                 for o, qs in outs.items():
                     for q in qs:
                         ev.add_quote(market, o, q)
-        gsh = None if group.orientation_free else consistency.shadow(ev, book_family)
-        for sb in find_surebets([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
-                                books, exclude, now=now, stats=stats):
+        gsh = None
+        for i, sb in enumerate(find_surebets([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
+                                             books, exclude, now=now, stats=stats)):
+            if i == 0 and not group.orientation_free:
+                gsh = consistency.shadow(ev, book_family)
             sb.klass = PROVISIONAL
             sb.prov_group = group
             sb.prov_members = list(group.members)
