@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import gzip
 import json
-import time
 from pathlib import Path
 
+from ...arbitrage import find_surebets
 from ...ingestion import bridge, testkit, wire
 from ...ingestion.contract import Health
 from ...ingestion.store import OddsStore
+from ...matcher import merge_sources
 from . import INFO
 from .cdp_source import CaptureSource
 from .mapping import PRE_MAX_AGE
@@ -205,11 +206,11 @@ def test_plan_wanted_sorted_and_fresh_excluded():
 
 def test_real_engine_through_remote_adapter():
     from ...ingestion import contract
-    now = time.time()
+    now = AT
     src = CaptureSource(clock=lambda: now)
     for item in upload_items(now):
         assert src.accept(item) is None
-    collector = OddsStore()
+    collector = OddsStore(clock=lambda: now)
     for batch in src.collect():
         collector.apply(batch)
         assert batch.health.usable and batch.source == "prematch"
@@ -252,11 +253,15 @@ def test_real_engine_through_remote_adapter():
     assert bridge.export(reader, INFO.bookmaker, True, now)[0] == [], "CDP cesta je PREMATCH only"
     ev = next(ev for ev in events if ev.id.endswith("1019828022"))
     rival = testkit.rival(ev, "OtherBook", {"h2h": {"away": 3.4}}, updated=now)
-    assert testkit.surebets([ev], [rival]), "Nike 1.89 vs OtherBook 3.40 na rovnakom výsledku"
+
+    def evaluate(other):
+        return find_surebets(merge_sources([[ev], [other]]), min_profit=0.5, now=now)
+
+    assert evaluate(rival), "Nike 1.89 vs OtherBook 3.40 na rovnakom výsledku"
     false_live = testkit.rival(ev, "OtherBook", {"h2h": {"away": 3.4}}, updated=now)
     false_live.live = True
-    assert testkit.surebets([ev], [false_live]) == []
-    assert testkit.surebets([ev], [testkit.rival(ev, "OtherBook", {"h2h_regtime": {"away": 3.4}}, updated=now)]) == []
+    assert evaluate(false_live) == []
+    assert evaluate(testkit.rival(ev, "OtherBook", {"h2h_regtime": {"away": 3.4}}, updated=now)) == []
     st = src.status()
     assert st["fixtures"] == 4 and st["detailed"] == 4 and st["sports"] == {"1": 4}
     assert st["markets"] == 172 and st["selections"] == 575 and st["accepted"] == 8
