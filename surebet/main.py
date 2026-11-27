@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import os
@@ -26,6 +27,8 @@ from .models import canonical_event_id
 from .matcher import member_orientation, merge_sources, resolve
 from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, format_provisional, market_label, reason_sk
 from .tracker import TipTracker
+from .incremental import ArbMemo
+from .incremental_match import MatchMemo
 
 log = logging.getLogger("surebet")
 STATE_FILE = Path("state.json")            # posledný sken – číta ho webový panel
@@ -38,6 +41,28 @@ TRACKER = TipTracker()                     # ako dlho odoslané tipy ešte plati
 
 MATCH_STORE = None            # trvalý register párovania (WP2.B1/B2); None = vypnutý
 _STORE_WARNED = [False]      # chorý register: upozornenie operátorovi LEN RAZ
+_ARB_ENGINES: dict[bool, ArbMemo] = {}   # inkrementálna arbitráž: jedna pamäť na vlákno skenu (prematch / LIVE)
+_MATCH_MEMO: list[MatchMemo] = []       # inkrementálne párovanie prematch (vlákno prematch skenu)
+
+
+def _arb_engine(live: bool) -> ArbMemo | None:
+    """Pamäť hľadania pre daný sken; None = plný prepočet (ARB_INCREMENTAL / ARB_INCREMENTAL_LIVE = 0)."""
+    if not (config.ARB_INCREMENTAL_LIVE if live else config.ARB_INCREMENTAL):
+        return None
+    eng = _ARB_ENGINES.get(live)
+    if eng is None:
+        eng = _ARB_ENGINES[live] = ArbMemo(check_every=config.ARB_CHECK_EVERY)
+    return eng
+
+
+def _resolve(sources, live: bool, overrides, store):
+    """Párovanie skenu: prematch cez MatchMemo (MATCH_INCREMENTAL), LIVE a vypnuté = plný resolve."""
+    if live or not config.MATCH_INCREMENTAL:
+        return resolve(sources, overrides=overrides, store=store)
+    if not _MATCH_MEMO:
+        _MATCH_MEMO.append(MatchMemo(check_every=config.MATCH_CHECK_EVERY))
+    return _MATCH_MEMO[0].resolve(sources, overrides=overrides, store=store)
+
 
 def store_open() -> None:
     """Otvorí register podľa MATCH_STORE (WP2.B2): pri chybe jeden operátorský alert a fallback."""
@@ -2742,7 +2767,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     if MATCH_STORE:
         _safe(_store_expire, _PROV_EVENTS, live)
     ov = _store_cycle()
-    resolution = resolve(pair_sources, overrides=ov, store=MATCH_STORE)   # D1/D2 + tier 2 register (WP2.B1)
+    resolution = _resolve(pair_sources, live, ov, MATCH_STORE)   # D1/D2 + tier 2 register (WP2.B1)
     events, prov_groups = resolution.confirmed, resolution.provisional
     _tipsport_prefer_web(events)
     market_events = None
@@ -2773,18 +2798,19 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         except Exception:  # noqa: BLE001 – tieň nesmie zhodiť ostrý sken
             log.exception("Hybrid tieň zlyhal")
     invalid_counts: dict[str, int] = {}
+    engine = _arb_engine(live)
 
     def classify(pair_events, groups, count=False, **kw):
         """Klasifikácia (D2, plán 8.3) s dnešným rozdelením tichých stávkoviek (_with_silent):
         dve behy – bez SILENT_BOOKS (do Telegramu) + plný (z neho len varianty so silent stávkovkou).
         count=True len pri prvom (hlavnom) behu skenu – prepočty počas overovania (compute) nesmú
         počítadlá INVALID sčítať viackrát."""
-        ops = classify_opportunities(pair_events, groups, config.TOTAL_STAKE, **kw)
+        ops = classify_opportunities(pair_events, groups, config.TOTAL_STAKE, engine=engine, **kw)
         if config.SILENT_BOOKS:
             # quiet beh si prepočítava sám: confirmed_raw z find_split je BEZ exclude (WP4.3)
             kw.pop("confirmed_raw", None)
             quiet = classify_opportunities(pair_events, groups, config.TOTAL_STAKE,
-                                           exclude=config.SILENT_BOOKS, **kw)
+                                           exclude=config.SILENT_BOOKS, engine=engine, **kw)
             # Opportunities je (zmrazená) dataclass – nový objekt cez replace, žiadne priradenie atribútu
             ops = replace(ops, confirmed=quiet.confirmed + [x for x in ops.confirmed if _is_silent(x)])
         if count:
@@ -2827,7 +2853,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         found_main, near = find_split(events, config.TOTAL_STAKE, config.MIN_PROFIT,
                                       config.BET365_VERIFY_NEAR, config.MAX_PROFIT,
                                       config.MAX_ODDS_AGE_MIN * 60 or None, config.STAKE_ROUND,
-                                      config.MY_BOOKS or None)
+                                      config.MY_BOOKS or None, engine=engine)
         ops = classify(events, prov_groups, count=True, min_profit=config.MIN_PROFIT,
                        max_profit=config.MAX_PROFIT,
                        max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
@@ -2856,6 +2882,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         _safe(_track, events, False)                  # po overení Bet365 = najčerstvejšie kurzy
         store_diag = _store_record(resolution, _PROV_EVENTS)   # WP2.B2: revízie + write-behind (PRED odoslaním – prvé tlačidlá)
         _prov_send(ops.provisional, first_seen, False, sent, notifier)   # neisté tipy: chat operátora
+    if engine is not None:
+        engine.sweep()                         # zápasy, ktoré tento sken nepoužil, z pamäte von
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
@@ -3212,6 +3240,9 @@ def main():
     global _FEED
     feed = None if args.once else BackgroundFeed(providers)
     _FEED = feed
+    if config.GC_FULL_SEC:
+        gc.set_threshold(*gc.get_threshold()[:2], 1_000_000)   # gen2 automaticky prakticky nikdy, ručne nižšie
+    last_gc = time.time()
     while True:
         started = time.time()
         try:
@@ -3236,6 +3267,11 @@ def main():
             break
         elapsed = time.time() - started
         (log.warning if elapsed > 60 else log.debug)("Sken trval %.1f s", elapsed)
+        if config.GC_FULL_SEC and time.time() - last_gc >= config.GC_FULL_SEC:
+            t0 = time.perf_counter()
+            found = gc.collect()
+            last_gc = time.time()
+            log.info("Úplný GC: %d nedosiahnuteľných objektov, %.2f s", found, time.perf_counter() - t0)
         time.sleep(max(0, 3 - elapsed))           # najviac 1 sken za 3 s
         feed.wait(max(0, config.INTERVAL_SEC - (time.time() - started)))   # nové dáta = sken hneď
     if args.once:

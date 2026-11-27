@@ -40,6 +40,9 @@ Na samostatné diagnostické pozorovanie adaptérov bez scanneru a Telegramu pou
 Samostatný Linux server so všetkými zberačmi (Xvfb + Chromium, Node/CDP automaty, CDP brána, receivery,
 systemd, Inspector, monitor CPU/RAM, nasadenie a rollback): [docs/remote-server-deployment.md](docs/remote-server-deployment.md).
 
+Inkrementálny scanner (prepočet len zmenených zápasov, kontrola proti plnému výpočtu, rollback cez
+`ARB_INCREMENTAL=0`/`MATCH_INCREMENTAL=0`): [docs/incremental-engine.md](docs/incremental-engine.md).
+
 ## Telegram bot
 
 1. V Telegrame napíš **@BotFather** → `/newbot` → dostaneš `TELEGRAM_TOKEN`.

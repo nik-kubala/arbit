@@ -1430,6 +1430,9 @@ def run():
     # Jeden priechod hľadania main+near (WP4.3, plán 10.3 bod 5): sety identické s dvomi behmi
     from .find_split_tests import run as run_find_split
     run_find_split()
+    # Inkrementálna arbitráž: diferenciálne porovnanie s plným prepočtom po každom prechode stavu
+    from .incremental_tests import run as run_incremental
+    run_incremental()
     # Popisy trhov (A3/WP3.2): labely cez markets.parse musia ostať bytovo rovnaké
     from .label_tests import run as run_labels
     run_labels()

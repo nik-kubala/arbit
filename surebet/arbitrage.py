@@ -333,41 +333,64 @@ def _line_pairs(ev: Event, filt, total_stake, min_profit, max_profit, round_to, 
     (štandardný vzorec) je dolná hranica zisku – aj pri celých a štvrtinových čiarach s vrátením vkladu.
     Rovnaká celá/štvrtinová čiara (over 2.0 + under 2.0) pokrytie nesplní: stav 2 nevyhrá nikto celý.
     Zo skupiny ide najlepšia dvojica; trh `horná~dolná` (leg_market vráti kľúč nohy)."""
+    found = []
+    for dim, keys in _line_groups(ev).items():
+        if len(keys) >= 2:
+            best = _line_best(ev, dim, keys, filt, total_stake, min_profit, max_profit, round_to, family)
+            if best:
+                found.append(best)
+    return found
+
+
+def _line_groups(ev: Event) -> dict:
+    """Trhy totals/ah s čiarou podľa kľúča bez čiary, v poradí ev.markets (nezávisí od cien)."""
     groups: dict = {}
     for market in ev.markets:
         dim = _line_dim(market)
         if dim is not None:
             groups.setdefault(dim, []).append(market)
-    found = []
-    for dim, keys in groups.items():
-        if len(keys) < 2:
+    return groups
+
+
+def _line_best(ev: Event, dim, keys, filt, total_stake, min_profit, max_profit, round_to, family) -> Surebet | None:
+    """Najlepšia dvojica čiar jednej dimenzie; číta len trhy `keys`."""
+    up, down = ("over", "under") if dim.family == "totals" else ("home", "away")
+    # hranice a stropy raz na kľúč (predtým O(K²·B) prepočtov v dvojitej slučke)
+    lo = {k: full_win(k, up)[0] for k in keys}
+    hi = {k: full_win(k, down)[1] for k in keys}
+    top_up = {k: max((q.price for q in ev.markets[k].get(up, ()) if valid_price(q.price)), default=0)
+              for k in keys}
+    top_down = {k: max((q.price for q in ev.markets[k].get(down, ()) if valid_price(q.price)), default=0)
+                for k in keys}
+    cands = []
+    for ka in keys:
+        top_a = top_up[ka]
+        if top_a <= 1:
             continue
-        up, down = ("over", "under") if dim.family == "totals" else ("home", "away")
-        # hranice a stropy raz na kľúč (predtým O(K²·B) prepočtov v dvojitej slučke)
-        lo = {k: full_win(k, up)[0] for k in keys}
-        hi = {k: full_win(k, down)[1] for k in keys}
-        top_up = {k: max((q.price for q in ev.markets[k].get(up, ()) if valid_price(q.price)), default=0)
-                  for k in keys}
-        top_down = {k: max((q.price for q in ev.markets[k].get(down, ()) if valid_price(q.price)), default=0)
-                    for k in keys}
-        best = None
-        for ka in keys:
-            top_a = top_up[ka]
-            if top_a <= 1:
+        for kb in keys:
+            if ka == kb or lo[ka] > hi[kb] + 1:
+                continue                 # rovnaký kľúč počíta hlavná slučka; medzera = stav bez výhry
+            top_b = top_down[kb]
+            if top_b <= 1 or (bound := _quick_profit([top_a, top_b])) < min_profit:
                 continue
-            for kb in keys:
-                if ka == kb or lo[ka] > hi[kb] + 1:
-                    continue                 # rovnaký kľúč počíta hlavná slučka; medzera = stav bez výhry
-                top_b = top_down[kb]
-                if top_b <= 1 or _quick_profit([top_a, top_b]) < min_profit:
-                    continue
-                sb = _pair(ev, f"{ka}~{kb}", up, filt(ka).get(up), down, filt(kb).get(down),
-                           total_stake, min_profit, max_profit, round_to, family)
-                if sb and (best is None or sb.profit_pct > best.profit_pct):
-                    best = sb
-        if best:
-            found.append(best)
-    return found
+            cands.append((bound, ka, kb))
+    for _, ka, kb in cands:              # filtre v pôvodnom poradí (rovnaké počítadlá lievika)
+        filt(ka)
+        filt(kb)
+    # Výsledok = najvyšší zisk, pri zhode prvá dvojica v pôvodnom poradí. Strop z najlepších cien bez
+    # filtra je horná hranica zisku dvojice (aj so zaokrúhlenými vkladmi), takže od najvyššieho stropu
+    # sa môže skončiť, keď strop + zaokrúhlenie na 0,01 + relatívna chyba float (pri obrích kurzoch)
+    # nedosiahne ani zhodu s najlepšou dvojicou.
+    best, best_i = None, -1
+    for i in sorted(range(len(cands)), key=lambda i: -cands[i][0]):
+        bound, ka, kb = cands[i]
+        if best is not None and bound + 0.006 + 1e-9 * (abs(bound) + 100) < best.profit_pct:
+            break
+        sb = _pair(ev, f"{ka}~{kb}", up, filt(ka).get(up), down, filt(kb).get(down),
+                   total_stake, min_profit, max_profit, round_to, family)
+        if sb and (best is None or sb.profit_pct > best.profit_pct or (sb.profit_pct == best.profit_pct and i < best_i)):
+            best, best_i = sb, i
+    return best
 
 
 def _axis_covers(ev: Event, filt, total_stake, min_profit, max_profit, round_to, family) -> list[Surebet]:
@@ -378,49 +401,62 @@ def _axis_covers(ev: Event, filt, total_stake, min_profit, max_profit, round_to,
     reťaz (max. MAX_LEGS nôh, aspoň dve rodiny stávkoviek) na osi; čo počíta hlavná slučka (jeden trh so
     všetkými výsledkami) alebo _line_pairs (dve čiary jedného trhu), sa tu znova neposiela.
     Trh `kľúč=výsledok~kľúč=výsledok…` od najvyššieho intervalu; leg_market vráti kľúč nohy."""
+    found = []
+    for dim, raw in _axis_groups(ev).items():
+        sb = _axis_best(ev, dim, raw, filt, total_stake, min_profit, max_profit, round_to, family)
+        if sb:
+            found.append(sb)
+    return found
+
+
+def _axis_groups(ev: Event, markets=None) -> dict:
+    """Nohy osí: dim -> [(trh, výsledok, interval, najlepšia cena)] v poradí ev.markets (alebo `markets`);
+    os bez nohy s platnou cenou chýba, preto poradie osí závisí od cien."""
     groups: dict = {}
-    for market, outs in ev.markets.items():
+    for market in (ev.markets if markets is None else markets):
         dim = axis_dim(ev.sport, market)
         if dim is None:
             continue
-        for o, quotes in outs.items():
+        for o, quotes in ev.markets[market].items():
             iv = leg_interval(market, o)
             top = max((q.price for q in quotes if valid_price(q.price)), default=0)
             if iv and top > 1:
                 groups.setdefault(dim, []).append((market, o, iv, top))
-    found = []
-    for dim, raw in groups.items():
-        count = dim[0] == "count"
-        ceiling = _chain([(lo_hi, top, "*", (m, o, None)) for m, o, lo_hi, top in raw], count, mixed=False)
-        if ceiling is None or _quick_profit([p for _, p, _, _ in ceiling]) < min_profit:
-            continue                         # ani najlepšie kurzy bez filtra nedajú min. zisk (väčšina osí)
-        items = []
-        for m, o, lo_hi, _ in raw:
-            per_family: dict[str, Quote] = {}
-            for q in sorted(filt(m).get(o, ()), key=lambda q: q.price, reverse=True):
-                per_family.setdefault(family(q.bookmaker), q)
-            best = _family_leaders(list(per_family.items()))
-            items += [(lo_hi, q.price, fam, (m, o, q)) for fam, q in best]
-        chain = _chain(items, count, mixed=True)
-        if chain is None:
-            continue
-        markets = {m for _, _, _, (m, _, _) in chain}
-        fams = {parse(m).family for m in markets}
-        if len(markets) == 1 and required_outcomes(next(iter(markets)), ev.markets[next(iter(markets))]):
-            continue                         # celý trh počíta hlavná slučka
-        if len(chain) == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
-            continue                         # dve čiary jedného trhu počíta _line_pairs
-        prices = [p for _, p, _, _ in chain]
-        if not (min_profit <= _quick_profit(prices) <= max_profit):
-            continue
-        profit, stakes = calc_stakes(prices, total_stake, round_to)
-        if not (min_profit <= profit <= max_profit):
-            continue
-        legs = [Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where)
-                for (_, _, _, (m, o, q)), s in zip(chain, stakes)]
-        market = "~".join(f"{m}={o}" for _, _, _, (m, o, _) in chain)
-        found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))
-    return found
+    return groups
+
+
+def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, round_to, family) -> Surebet | None:
+    """Najlacnejšia zmiešaná reťaz jednej osi; číta len trhy z `raw`."""
+    count = dim[0] == "count"
+    ceiling = _chain([(lo_hi, top, "*", (m, o, None)) for m, o, lo_hi, top in raw], count, mixed=False)
+    if ceiling is None or _quick_profit([p for _, p, _, _ in ceiling]) < min_profit:
+        return None                          # ani najlepšie kurzy bez filtra nedajú min. zisk (väčšina osí)
+    items = []
+    for m, o, lo_hi, _ in raw:
+        per_family: dict[str, Quote] = {}
+        for q in sorted(filt(m).get(o, ()), key=lambda q: q.price, reverse=True):
+            per_family.setdefault(family(q.bookmaker), q)
+        best = _family_leaders(list(per_family.items()))
+        items += [(lo_hi, q.price, fam, (m, o, q)) for fam, q in best]
+    chain = _chain(items, count, mixed=True)
+    if chain is None:
+        return None
+    markets = {m for _, _, _, (m, _, _) in chain}
+    fams = {parse(m).family for m in markets}
+    if len(markets) == 1 and required_outcomes(next(iter(markets)), ev.markets[next(iter(markets))]):
+        return None                          # celý trh počíta hlavná slučka
+    if len(chain) == 2 and len(fams) == 1 and fams <= {"totals", "ah"}:
+        return None                          # dve čiary jedného trhu počíta _line_pairs
+    prices = [p for _, p, _, _ in chain]
+    if not (min_profit <= _quick_profit(prices) <= max_profit):
+        return None
+    profit, stakes = calc_stakes(prices, total_stake, round_to)
+    if not (min_profit <= profit <= max_profit):
+        return None
+    legs = [Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where)
+            for (_, _, _, (m, o, q)), s in zip(chain, stakes)]
+    market = "~".join(f"{m}={o}" for _, _, _, (m, o, _) in chain)
+    return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
 
 def _family_leaders(best: list[tuple[str, Quote]]) -> list[tuple[str, Quote]]:
@@ -492,120 +528,165 @@ def find_surebets(
     #          market_dnb_self, quotes_candidate, events_flipped, surebets
     import time
     now = time.time() if now is None else now
+    found: list[Surebet] = []
+    for ev in events:
+        found.extend(_event_surebets(ev, total_stake, min_profit, max_profit, max_age_sec, round_to, books,
+                                     exclude, family, now, stats))
+    found.sort(key=lambda s: s.profit_pct, reverse=True)
+    return found
 
-    def bump_unused(key: str, n: int = 1) -> None:
-        pass
 
+def _nobump(key: str, n: int = 1) -> None:
+    pass
+
+
+def _fresh_view(ev: Event, max_age_sec, now: float, books, exclude, stats: Counter | None = None):
+    """Kurzy trhu po rovnakých filtroch, aké používa hľadanie (čerstvosť, stávkovky) – lenivo, raz na trh."""
+    cache: dict[str, dict] = {}
+
+    def fresh(m):
+        if m not in cache:
+            cache[m] = {o: _fresh(q, max_age_sec, now, books, exclude) for o, q in ev.markets.get(m, {}).items()}
+            if stats is not None:
+                stats["quotes_candidate"] += sum(len(qs) for qs in cache[m].values())
+        return cache[m]
+    return fresh
+
+
+def _filt_view(fresh, bad):
+    """Čerstvé kurzy bez stávkoviek s prehodenými tímami (flipped_books)."""
+    cache: dict[str, dict] = {}
+
+    def filt(m):
+        if m not in cache:
+            cache[m] = {o: [x for x in qs if x.bookmaker not in bad] for o, qs in fresh(m).items()}
+        return cache[m]
+    return filt
+
+
+def _cross_ot(ev: Event, filt, total_stake, min_profit, max_profit, round_to, family) -> list[Surebet]:
+    """Víťaz zápasu s predĺžením proti dvojitej šanci (CROSS_OT); filt sa volá aj mimo hokeja (počítadlá)."""
+    h2h, dc = filt("h2h"), filt("dc")
+    found = []
+    if ev.sport == "icehockey" and h2h and dc and "draw" not in h2h:
+        for single, double in CROSS_OT:
+            sb = _pair(ev, f"crossot_{single}", single, h2h.get(single), double, dc.get(double),
+                       total_stake, min_profit, max_profit, round_to, family)
+            if sb:
+                found.append(sb)
+    return found
+
+
+def _cross_dnb(ev: Event, filt, total_stake, min_profit, max_profit, round_to, family) -> list[Surebet]:
+    """Futbal: stávka bez remízy proti dvojitej šanci (DNB_CROSS)."""
+    dnb_q, dc_q = filt("dnb"), filt("dc")
+    found = []
+    for single, double in DNB_CROSS:
+        sb = _pair(ev, f"dnb_{single}", single, dnb_q.get(single), double, dc_q.get(double),
+                   total_stake, min_profit, max_profit, round_to, family)
+        if sb:
+            found.append(sb)
+    return found
+
+
+def _market_surebet(ev: Event, market: str, raw: dict, filt, total_stake, min_profit, max_profit, round_to, family,
+                    bump=_nobump) -> Surebet | None:
+    """Surebet z jedného trhu so všetkými výsledkami; číta len tento trh."""
+    bump("markets")
+    if market == "dnb":
+        bump("market_dnb_self")
+        return None           # DNB sa nepáruje sám so sebou (pri remíze by bol zisk 0)
+    # Futbalový výsledok posielame výhradne ako tri samostatné stávky 1 / X / 2.
+    needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
+    if not needed or any(o not in raw or not raw[o] for o in needed):
+        bump("market_no_outcomes")
+        return None
+    # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
+    # najlepšie kurzy nedajú min. zisk, trh netreba filtrovať ani počítať (99 % trhov)
+    ceilings = [max((q.price for q in raw[o] if valid_price(q.price)), default=0) for o in needed]
+    if any(p <= 1 for p in ceilings) or _quick_profit(ceilings) < min_profit:
+        bump("market_profit_out_of_band")
+        return None
+    bump("markets_evaluated")
+    outcomes = filt(market)
+    needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes)
+    if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
+        bump("market_no_fresh")
+        return None
+
+    best = {o: best_quote(outcomes[o]) for o in needed}
+    if any(q is None for q in best.values()):
+        bump("market_no_fresh")
+        return None
+
+    # Všetky najlepšie kurzy u jednej stávkovky (napr. Tipsport CZ + SK) – taký surebet neplatí, ale
+    # trh nezahodiť: najlepšia kombinácia aspoň dvoch rôznych stávkoviek môže byť skutočný surebet
+    if len({family(q.bookmaker) for q in best.values()}) < 2:
+        best = _best_mixed(outcomes, needed, family=family)
+        if best is None:
+            bump("market_single_family")
+            return None
+
+    prices = [best[o].price for o in needed]
+    if not (min_profit <= _quick_profit(prices) <= max_profit):
+        bump("market_profit_out_of_band")
+        return None
+    profit, stakes = calc_stakes(prices, total_stake, round_to)
+    if not (min_profit <= profit <= max_profit):
+        bump("market_profit_out_of_band")
+        return None
+
+    legs = [
+        Leg(o, best[o].bookmaker, best[o].price, s, best[o].link, best[o].updated, best[o].slip,
+            best[o].where)
+        for o, s in zip(needed, stakes)
+    ]
+    bump("surebets")
+    return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
+
+
+def _event_surebets(ev: Event, total_stake, min_profit, max_profit, max_age_sec, round_to, books, exclude,
+                    family, now: float, stats: Counter | None) -> list[Surebet]:
+    """Surebety jedného zápasu v poradí hľadania. Časti (krížové dvojice, trh, dimenzia čiar, os) čítajú
+    len svoje trhy, ev.sport a z kurzov bookmaker, price, expires a updated (cez _fresh); link, updated,
+    slip a where sa len kopírujú do nôh – na tom stojí pamäť incremental.ArbMemo."""
     def bump_used(key: str, n: int = 1) -> None:
         stats[key] += n
 
-    bump = bump_unused if stats is None else bump_used      # bez stats: žiadna práca ani alokácia
-
+    bump = _nobump if stats is None else bump_used      # bez stats: žiadna práca ani alokácia
+    fresh = _fresh_view(ev, max_age_sec, now, books, exclude, stats)
+    # stávkovky s prehodenými tímami – ich kurzy sa pri tomto zápase nepoužijú; hlasujú len
+    # kurzy, ktoré by hľadanie aj tak použilo (expired/stale kurz nesmie nikoho vylúčiť)
+    bad = flipped_books(ev, fresh)
+    if bad:
+        bump("events_flipped")
+    filt = _filt_view(fresh, bad)
     found: list[Surebet] = []
-    for ev in events:
-        cache: dict[str, dict] = {}
-        fresh_cache: dict[str, dict] = {}
-
-        def fresh(m, ev=ev):
-            """Kurzy trhu po rovnakých filtroch, aké používa hľadanie (čerstvosť, stávkovky)."""
-            if m not in fresh_cache:
-                fresh_cache[m] = {o: _fresh(q, max_age_sec, now, books, exclude)
-                                  for o, q in ev.markets.get(m, {}).items()}
-                if stats is not None:
-                    stats["quotes_candidate"] += sum(len(qs) for qs in fresh_cache[m].values())
-            return fresh_cache[m]
-
-        # stávkovky s prehodenými tímami – ich kurzy sa pri tomto zápase nepoužijú; hlasujú len
-        # kurzy, ktoré by hľadanie aj tak použilo (expired/stale kurz nesmie nikoho vylúčiť)
-        bad = flipped_books(ev, fresh)
-        if bad:
-            bump("events_flipped")
-
-        def filt(m, cache=cache, bad=bad):
-            if m not in cache:
-                cache[m] = {o: [x for x in qs if x.bookmaker not in bad] for o, qs in fresh(m).items()}
-            return cache[m]
-        h2h, dc = (filt("h2h"), filt("dc")) if "h2h" in ev.markets and "dc" in ev.markets else ({}, {})
-        # Futbalový výsledok posielame výhradne ako tri samostatné stávky 1 / X / 2.
-        if ev.sport == "icehockey" and h2h and dc and "draw" not in h2h:
-            for single, double in CROSS_OT:
-                sb = _pair(ev, f"crossot_{single}", single, h2h.get(single), double, dc.get(double),
-                           total_stake, min_profit, max_profit, round_to, family)
-                if sb:
-                    found.append(sb)
-                    bump("surebets")
-        if ev.sport == "soccer" and "dnb" in ev.markets and "dc" in ev.markets:
-            dnb_q, dc_q = filt("dnb"), filt("dc")
-            for single, double in DNB_CROSS:
-                sb = _pair(ev, f"dnb_{single}", single, dnb_q.get(single), double, dc_q.get(double),
-                           total_stake, min_profit, max_profit, round_to, family)
-                if sb:
-                    found.append(sb)
-                    bump("surebets")
-        for market, raw in ev.markets.items():
-            bump("markets")
-            if market == "dnb":
-                bump("market_dnb_self")
-                continue          # DNB sa nepáruje sám so sebou (pri remíze by bol zisk 0)
-            needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, raw)
-            if not needed or any(o not in raw or not raw[o] for o in needed):
-                bump("market_no_outcomes")
-                continue
-            # horná hranica zo VŠETKÝCH kurzov: filter (stávkovky, vek) kurzy len uberá, takže keď ani
-            # najlepšie kurzy nedajú min. zisk, trh netreba filtrovať ani počítať (99 % trhov)
-            ceilings = [max((q.price for q in raw[o] if valid_price(q.price)), default=0) for o in needed]
-            if any(p <= 1 for p in ceilings) or _quick_profit(ceilings) < min_profit:
-                bump("market_profit_out_of_band")
-                continue
-            bump("markets_evaluated")
-            outcomes = filt(market)
-            needed = ("home", "draw", "away") if ev.sport == "soccer" and market in ("h2h", "1h_h2h") else required_outcomes(market, outcomes)
-            if not needed or any(o not in outcomes or not outcomes[o] for o in needed):
-                bump("market_no_fresh")
-                continue
-
-            best = {o: best_quote(outcomes[o]) for o in needed}
-            if any(q is None for q in best.values()):
-                bump("market_no_fresh")
-                continue
-
-            # Všetky najlepšie kurzy u jednej stávkovky (napr. Tipsport CZ + SK) – taký surebet neplatí, ale
-            # trh nezahodiť: najlepšia kombinácia aspoň dvoch rôznych stávkoviek môže byť skutočný surebet
-            if len({family(q.bookmaker) for q in best.values()}) < 2:
-                best = _best_mixed(outcomes, needed, family=family)
-                if best is None:
-                    bump("market_single_family")
-                    continue
-
-            prices = [best[o].price for o in needed]
-            if not (min_profit <= _quick_profit(prices) <= max_profit):
-                bump("market_profit_out_of_band")
-                continue
-            profit, stakes = calc_stakes(prices, total_stake, round_to)
-            if not (min_profit <= profit <= max_profit):
-                bump("market_profit_out_of_band")
-                continue
-
-            legs = [
-                Leg(o, best[o].bookmaker, best[o].price, s, best[o].link, best[o].updated, best[o].slip,
-                    best[o].where)
-                for o, s in zip(needed, stakes)
-            ]
-            found.append(Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs))
+    if "h2h" in ev.markets and "dc" in ev.markets:
+        for sb in _cross_ot(ev, filt, total_stake, min_profit, max_profit, round_to, family):
+            found.append(sb)
             bump("surebets")
-        lines = _line_pairs(ev, filt, total_stake, min_profit, max_profit, round_to, family)
-        axes = _axis_covers(ev, filt, total_stake, min_profit, max_profit, round_to, family)
-        found.extend(lines)
-        found.extend(axes)
-        bump("surebets", len(lines) + len(axes))
-
-    found.sort(key=lambda s: s.profit_pct, reverse=True)
+    if ev.sport == "soccer" and "dnb" in ev.markets and "dc" in ev.markets:
+        for sb in _cross_dnb(ev, filt, total_stake, min_profit, max_profit, round_to, family):
+            found.append(sb)
+            bump("surebets")
+    for market, raw in ev.markets.items():
+        sb = _market_surebet(ev, market, raw, filt, total_stake, min_profit, max_profit, round_to, family, bump)
+        if sb:
+            found.append(sb)
+    lines = _line_pairs(ev, filt, total_stake, min_profit, max_profit, round_to, family)
+    axes = _axis_covers(ev, filt, total_stake, min_profit, max_profit, round_to, family)
+    found.extend(lines)
+    found.extend(axes)
+    bump("surebets", len(lines) + len(axes))
     return found
+
 
 def find_split(events: list[Event], total_stake: float, main_min: float, near_min: float,
                max_profit: float = float("inf"), max_age_sec: float | None = None,
                round_to: float = 0, books: list[str] | None = None,
-               now: float | None = None, stats: Counter | None = None) -> tuple[list[Surebet], list[Surebet]]:
+               now: float | None = None, stats: Counter | None = None,
+               engine=None) -> tuple[list[Surebet], list[Surebet]]:
     """Jeden priechod hľadania (WP4.3, plán 10.3 bod 5): spodný prah near_min, triedenie až
     v pamäti. Vráti (main, near):
     - main = zisk od main_min, vklady zaokrúhlené (round_to) – identické so starým samostatným
@@ -614,9 +695,11 @@ def find_split(events: list[Event], total_stake: float, main_min: float, near_mi
     - near = celý výsledok starého behu find_surebets(min_profit=near_min, round_to=0) –
       voliteľ (scan) si ho zafiltruje na zisk < main_min sám, lebo _tipsport_near konzumuje
       aj "takmer surebety" NAD main (tie v starom behu boli tiež). max_profit sa testuje na
-      presnom (nezaokrúhlenom) zisku ako v ňom – dnešní volitelia dávajú inf."""
-    raw = find_surebets(events, total_stake, min(main_min, near_min), max_profit, max_age_sec, 0, books,
-                        now=now, stats=stats)
+      presnom (nezaokrúhlenom) zisku ako v ňom – dnešní volitelia dávajú inf.
+    `engine` = incremental.ArbMemo (rovnaký výsledok, nezmenené zápasy sa nepočítajú znova)."""
+    find = find_surebets if engine is None else engine.find_surebets
+    raw = find(events, total_stake, min(main_min, near_min), max_profit, max_age_sec, 0, books,
+               now=now, stats=stats)
     near = [sb for sb in raw if sb.profit_pct >= near_min]
     main = []
     for sb in raw:
@@ -740,6 +823,7 @@ def classify_opportunities(
     confirmed_raw: list[Surebet] | None = None,   # WP4.3: hotový výsledok find_surebets (find_split)
     now: float | None = None,                     # zamrznutý čas pre reprodukovateľný prehratie
     stats: Counter | None = None,                 # počítadlá lievika do find_surebets
+    engine=None,                                  # incremental.ArbMemo: rovnaký výsledok bez prepočtu nezmenených
 ) -> Opportunities:
     """Tri triedy prilezitosti (D2, plan 8.3).
 
@@ -754,11 +838,20 @@ def classify_opportunities(
       orientation (trh so stranami v orientačnevoľnej skupine).
     """
     invalid: Counter = Counter()
+    find, sigs = find_surebets, None
+    if engine is not None:
+        find = engine.find_surebets
+        if now is not None and (max_age_sec or confirmed_raw is None):
+            # zamrznutý čas: signatúry raz pre _undated aj hľadanie; bez neho si každé volanie vezme
+            # vlastný čas ako plný výpočet (kurz expirovaný počas skenu sa nesmie použiť)
+            sigs = engine.signatures(confirmed_events, now, max_age_sec)
     if max_age_sec:
-        invalid["stale"] = _undated(confirmed_events, max_age_sec, books, exclude, now)
+        invalid["stale"] = (_undated(confirmed_events, max_age_sec, books, exclude, now) if engine is None
+                            else engine.undated(confirmed_events, max_age_sec, books, exclude, now, sigs))
     if confirmed_raw is None:               # WP4.3: hotový výsledok find_split ide bez prepočtu
-        confirmed_raw = find_surebets(confirmed_events, total_stake, min_profit, max_profit,
-                                      max_age_sec, round_to, books, exclude, now=now, stats=stats)
+        kw = {} if sigs is None else {"sigs": sigs}
+        confirmed_raw = find(confirmed_events, total_stake, min_profit, max_profit,
+                             max_age_sec, round_to, books, exclude, now=now, stats=stats, **kw)
     # tieň cien (O(F² log F) na zápas) len pre zápasy s tipom; posledný zápas s daným id ako predtým dict
     by_id = {ev.id: ev for ev in confirmed_events}
     shadow: dict[str, dict | None] = {}
@@ -788,8 +881,8 @@ def classify_opportunities(
                     for q in qs:
                         ev.add_quote(market, o, q)
         gsh = None
-        for i, sb in enumerate(find_surebets([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
-                                             books, exclude, now=now, stats=stats)):
+        for i, sb in enumerate(find([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
+                                    books, exclude, now=now, stats=stats)):
             if i == 0 and not group.orientation_free:
                 gsh = consistency.shadow(ev, book_family)
             sb.klass = PROVISIONAL

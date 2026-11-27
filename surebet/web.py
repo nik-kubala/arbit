@@ -174,6 +174,11 @@ SETTINGS = {
     "MATCH_STORE": ("Register párovania SQLite – cache rozhodnutí, review, aliasy (1 = zapnuté, 0 = bez registra)", "number"),
     "MATCH_TIER3": ("Párovanie vrstvou 3 – dôkazový model aktívne (1); 0 = pôvodné pravidlá, kým brána recall neprejde", "number"),
     "MATCH_TIER3_SHADOW": ("Tieň vrstvy 3 v každom cykle (1 = počítať rozdiely, stojí CPU; 0 = len offline report)", "number"),
+    "ARB_INCREMENTAL": ("Inkrementálna arbitráž prematch – neprepočítavať nezmenené zápasy (1 = zapnuté, 0 = plný prepočet)", "number"),
+    "ARB_INCREMENTAL_LIVE": ("Inkrementálna arbitráž LIVE (1 = zapnuté, 0 = plný prepočet; pri častých zmenách nešetrí)", "number"),
+    "ARB_CHECK_EVERY": ("Inkrementálna arbitráž – každé N-té hľadanie porovnať s plným prepočtom (0 = bez kontroly)", "int"),
+    "MATCH_INCREMENTAL": ("Inkrementálne párovanie prematch – prepárovať len zápasy so zmenenou identitou (1 = zapnuté, 0 = plný resolve)", "number"),
+    "MATCH_CHECK_EVERY": ("Inkrementálne párovanie – každý N-tý resolve porovnať s plným (0 = bez kontroly)", "int"),
     "DIAG_INTERVAL_SEC": ("Diagnostiky do state.json na pozadí každých X s (0 = vypnuté)", "number"),
     "PROV_QUEUE_MAX": ("Neisté tipy – max. dĺžka fronty doručenia operátorom", "number"),
     "SETTLEMENT_ENFORCED": ("Vynucované pravidlá vyhodnotenia – rozsahy šport:rodina, 1 na riadok (len so schválením vlastníka v settlement_profiles.py)", "list"),
@@ -844,6 +849,11 @@ def create_app() -> Flask:
                     float(v)
                 except ValueError:
                     return jsonify(error=f"{SETTINGS[k][0]}: musí byť číslo"), 400
+            if kind == "int":
+                if not v:
+                    continue
+                if not (v.isascii() and v.isdigit()):    # config číta int(); 1.0 by zastavilo štart skenera
+                    return jsonify(error=f"{SETTINGS[k][0]}: musí byť celé nezáporné číslo"), 400
             if kind == "list":
                 v = ",".join(x.strip() for x in v.replace("\r", "").split("\n") if x.strip())
             values[k] = v

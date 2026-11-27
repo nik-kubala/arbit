@@ -974,18 +974,22 @@ def _promote(ev: Event, si: int) -> None:
 
 
 def _join(target: Event, ev: Event, rel: str) -> None:
-    """Pridá kurzy ďalšieho člena do potvrdenej skupiny; pri „swapped“ prehodené mená aj kurzy."""
-    ev2 = _copy(ev)
-    if rel == "swapped":
-        _swap_sides(ev2)
+    """Pridá kurzy ďalšieho člena do potvrdenej skupiny; pri „swapped“ prehodené mená aj kurzy.
+    Člen sa nekopíruje: zoznamy kurzov sa pridávajú do vlastných zoznamov skupiny (extend),
+    prázdny zoznam trh/výsledok nevytvorí – rovnako ako add_quote po jednom kurze."""
+    markets = ev.markets
+    if rel == "swapped":     # ako _swap_sides: rovnaké kľúče (pri kolízii vyhrá neskorší)
+        markets = {swapped_key(key): {swapped_outcome(key, o): qs for o, qs in out.items()}
+                   for key, out in markets.items()}
     target.orient[ev.id] = rel
     target.members = sorted(target.members + [ev.id])
     target.canonical_id = canonical_event_id(target.members)
     target.orient_sig = {**getattr(target, "orient_sig", {}), ev.id: (ev.home, ev.away)}   # členov vlastný zápis strán, pred prehodením
-    for market, outcomes in ev2.markets.items():
+    own = target.markets
+    for market, outcomes in markets.items():
         for outcome, quotes in outcomes.items():
-            for q in quotes:
-                target.add_quote(market, outcome, q)
+            if quotes:
+                own.setdefault(market, {}).setdefault(outcome, []).extend(quotes)
 
 
 def merge_sources(
@@ -1564,6 +1568,13 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
     all-pairs), každý neusporiadaný pár jedenkrát, zoradené podľa dôkazov s deterministickým
     rozuzlením rovnosti, strop k=3 sa počíta OBOJM členom. Výsledok nezávisí od poradia
     zdrojov. Rozhodnutie (veto/relácia) sa preberá z trace – neprepočítava sa."""
+    return _hyp_select(_hyp_scored(sources, threshold, time_tol, v2, trace, merged, ov), trace)
+
+
+def _hyp_scored(sources: list[list[Event]], threshold: float, time_tol: timedelta,
+                v2: bool, trace: dict, merged: list[Event], ov: dict | None = None) -> list[tuple]:
+    """Fáza 1 hypotéz: (dôkaz, ida, idb, a, b, dôvod) pre každý neistý pár – závisí len od
+    identity zápasov (nie od kurzov), preto ju incremental.MatchMemo smie znovu použiť."""
     v2 = _v2(v2)
     wide = V2_WIDE_SCAN if v2 else WIDE_SCAN
     size = max(60, int(time_tol.total_seconds()))
@@ -1627,8 +1638,6 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
                 names.setdefault((ev.sport, _normalize(ev.home, v2), _normalize(ev.away, v2)), []).append(ev)
             for p in pre:
                 pindex.setdefault((ev.sport, ev.live, bk, p), []).append(ev)
-    provisional: list[ProvisionalGroup] = []
-    decisions: list[dict] = []
     scored = []
     # Čerstvý dôvod závisí len od polí v _reason_sig (100 kníh = 100×100 párov dvoch susedných skupín,
     # mená/časy sa medzi knihami opakujú) – memo len počas tohto volania (aliasy sa medzitým nemenia)
@@ -1669,6 +1678,14 @@ def _hypotheses(sources: list[list[Event]], threshold: float, time_tol: timedelt
         if ovv in ("same", "same_swapped") and reason != "ambiguous_event":
             reason = "override_conflict"   # plán 8.1: veto nesúhlasí s verdiktom -> neistá, viditeľná
         scored.append((_pair_evidence(a, b, reason, v2), ida, idb, a, b, reason))
+    return scored
+
+
+def _hyp_select(scored: list[tuple], trace: dict) -> tuple:
+    """Fáza 2 hypotéz: poradie podľa dôkazu, strop MAX_HYPOTHESES na zápas, provizórne skupiny
+    z AKTUÁLNYCH kurzov (zoznam `scored` sa radí na mieste)."""
+    provisional: list[ProvisionalGroup] = []
+    decisions: list[dict] = []
     scored.sort(key=lambda t: (-t[0], t[1], t[2]))
     cap: dict[str, int] = {}
     for evscore, ida, idb, a, b, reason in scored:

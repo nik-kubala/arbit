@@ -366,6 +366,22 @@ MATCH_TIER3 = os.getenv("MATCH_TIER3", "0") == "1"
 # WP2.0 tieň vrstvy 3 v každom cykle (1) – stojí CPU na skenovacom vlákne; rozdiel inak počíta
 # `python -m surebet.match_eval shadow` offline. Default 0.
 MATCH_TIER3_SHADOW = os.getenv("MATCH_TIER3_SHADOW", "0") == "1"
+# 27. 11. 2026: inkrementálna arbitráž (incremental.ArbMemo) – časti zápasov s nezmenenými kurzami a platnosťou
+# sa neprepočítavajú; výsledok je zhodný s plným prepočtom (diferenčné testy). LIVE predvolene plný prepočet:
+# pri ~40 % zmien za 3 s pamäť nešetrí (docs/incremental-engine.md). ARB_CHECK_EVERY = každé N-té hľadanie
+# porovná s plným prepočtom (pri rozdiele chyba v logu, platí plný prepočet); 0 = bez kontroly.
+ARB_INCREMENTAL = os.getenv("ARB_INCREMENTAL", "1") == "1"
+ARB_INCREMENTAL_LIVE = os.getenv("ARB_INCREMENTAL_LIVE", "0") == "1"
+ARB_CHECK_EVERY = max(0, int(os.getenv("ARB_CHECK_EVERY", "50")))
+# Inkrementálne párovanie prematch (incremental_match.MatchMemo): trvalý graf kandidátov, prepáruje sa len komponent
+# so zmenenou identitou zápasu; výsledok = plný resolve. LIVE vždy plný resolve (všetky LIVE dvojice v okne sú
+# hrany grafu, komponent = celý šport). MATCH_CHECK_EVERY = každý N-tý resolve porovná s plným; 0 = bez kontroly.
+MATCH_INCREMENTAL = os.getenv("MATCH_INCREMENTAL", "1") == "1"
+MATCH_CHECK_EVERY = max(0, int(os.getenv("MATCH_CHECK_EVERY", "20")))
+# 27. 11. 2026: automatický úplný GC (generácia 2) prechádza všetky dlhožijúce objekty (zápasy, kurzy, pamäte enginu) –
+# 100 kníh: 4–5 s na zber, ~1× za sken, nájdený cyklický odpad 0 (docs/incremental-engine.md). Trvalý scanner ho preto
+# robí sám raz za GC_FULL_SEC (generácie 0/1 ostávajú automatické); 0 = predvolené správanie Pythonu.
+GC_FULL_SEC = max(0.0, float(os.getenv("GC_FULL_SEC", "600")))
 # Hybrid "v tieni" (10. 11.): bežný sken ostáva nezmenený (Fortuna/DOXXbet z Chrome), vedľa neho sa z rovnakých dát
 # spočíta aj hybrid (PulseScore + Chrome) a porovná sa, čo by našiel navyše/menej. Nič sa neposiela.
 HYBRID_SHADOW = os.getenv("HYBRID_SHADOW", "0") == "1"
