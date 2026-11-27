@@ -193,6 +193,9 @@ def gen(books: int, seed: int, scale: float, live: bool, legacy: bool = False) -
     return sources
 
 
+TRUTH: dict[str, str] = {}                              # id reprezentácie -> skutočný zápas (hodnotenie párovania)
+
+
 def _rep(rng, p, m, live: bool, legacy: bool = False) -> Event:
     book = p["name"]
     fid = str(rng.randrange(10**8))
@@ -200,6 +203,7 @@ def _rep(rng, p, m, live: bool, legacy: bool = False) -> Event:
     while fid in used:                                  # natívne ID sú v rámci knihy jedinečné
         fid += "u"
     used.add(fid)
+    TRUTH[f"{book}:{fid}"] = str(m["i"])
     home, away = _render(rng, m["home"], p["style"]), _render(rng, m["away"], p["style"])
     swap = rng.random() < .01
     if swap:
@@ -384,15 +388,16 @@ def arb(res, live: bool, silent: list[str], recomputes: int, engine=None, now: f
 
 
 def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes: int, engine=None,
-          now: float = NOW, diff: bool = False, match=None) -> tuple[dict, dict]:
+          now: float = NOW, diff: bool = False, match=None, rows: bool = False) -> tuple[dict, dict]:
     """`engine` = incremental.ArbMemo, `match` = incremental_match.MatchMemo; `diff` = navyše plné
     párovanie aj plný prepočet arbitráže a presné porovnanie všetkých výstupov."""
-    t0 = time.perf_counter()
+    t0, c0 = time.perf_counter(), time.process_time()
     res = match.resolve(sources) if match is not None else matcher.resolve(sources)
     t = {"resolve": time.perf_counter() - t0}
     ta, ops_pair, out = arb(res, live, silent, recomputes, engine, now)
     t.update(ta)
     t["total"] = sum(t.values())
+    t["cpu"] = time.process_time() - c0
     times = {k: round(v * 1000, 1) for k, v in t.items()}
     dig = _digest(res, list(ops_pair))
     # všetky výstupy arbitráže (nohy, vklady, triedy, počítadlá INVALID) – porovnanie verzií cez --compare
@@ -407,6 +412,14 @@ def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes:
         tf, _, ref = arb(res, live, silent, recomputes, None, now)
         times["full_arb"] = round(sum(tf.values()) * 1000, 1)
         dig["equal_full"] = _full(ref) == _full(out)
+    if rows:
+        dig["rows"] = {"groups": sorted(json.dumps(sorted(e.members)) for e in res.confirmed),
+                       "prov": sorted(json.dumps([sorted(p.members), p.reasons], default=str) for p in res.provisional),
+                       "decisions": sorted(json.dumps(d, sort_keys=True, default=str) for d in res.decisions),
+                       "surebets": [sorted(json.dumps(_sb_row(s), ensure_ascii=False, default=str) for s in
+                                           (x if isinstance(x, list) else x.confirmed + x.provisional))
+                                    for x in out],
+                       "invalid": [dict(x.invalid) for x in out if not isinstance(x, list)]}
     if engine is not None:
         dig["memo"] = {"entries": len(engine.memo), "hits": engine.hits, "misses": engine.misses,
                        "uncached": engine.uncached, "unit_hits": engine.unit_hits, "unit_misses": engine.unit_misses,
@@ -420,9 +433,27 @@ def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes:
     return times, dig
 
 
+def _owned(sources: list[list[Event]], shard: tuple[int, int]) -> set[str]:
+    """Športy pre worker `i` z `n` (LPT podľa počtu reprezentácií): šport je celý v jednom procese."""
+    i, n = shard
+    count: dict[str, int] = {}
+    for src in sources:
+        for ev in src:
+            count[ev.sport] = count.get(ev.sport, 0) + 1
+    load, own = [0] * n, [set() for _ in range(n)]
+    for sport, k in sorted(count.items(), key=lambda x: (-x[1], x[0])):
+        w = min(range(n), key=lambda j: (load[j], j))
+        load[w] += k
+        own[w].add(sport)
+    return own[i]
+
+
 def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomputes: int,
             legacy: bool = False, engine: str = "full", frac: float | None = None, heartbeat: float = 0.0,
-            advance: float = 0.0, churn: float = 0.0, match: bool = True) -> dict:
+            advance: float = 0.0, churn: float = 0.0, match: bool = True, fracs: list[float] | None = None,
+            shard: tuple[int, int] | None = None, rows: bool = False) -> dict:
+    """`fracs` = podiel zmenených zápasov pre cykly 1, 2, … (namiesto jedného `frac`); `shard` = (i, n):
+    worker spracuje len svoje športy (zdroje generuje a mení celé, aby postupnosť zmien bola rovnaká)."""
     t0 = time.perf_counter()
     sources = gen(books, seed, scale, live, legacy)
     gen_s = time.perf_counter() - t0
@@ -430,9 +461,10 @@ def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomp
     quotes = sum(len(qs) for s in sources for e in s for o in e.markets.values() for qs in o.values())
     markets = sum(len(e.markets) for s in sources for e in s)
     silent = [f"bk{b:03d}" for b in range(books) if b % 7 == 5]
+    own = _owned(sources, shard) if shard else None
     rng = random.Random(seed + 99)
     crng, pool = random.Random(seed + 7), []      # samostatný generátor: bez churn rovnaká postupnosť ako predtým
-    rss0 = _rss_mib()
+    rss0, rss_gen = _rss_mib(), _rss_now_mib()
     memo = mm = None
     if engine != "full":
         from surebet.incremental import ArbMemo
@@ -444,15 +476,18 @@ def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomp
     for c in range(cycles):
         now = NOW + c * advance
         if c:
-            sources = mutate(sources, rng, live, frac, now, heartbeat)
+            sources = mutate(sources, rng, live, fracs[c - 1] if fracs else frac, now, heartbeat)
             if churn:
                 sources = churn_events(sources, crng, churn, pool)
-        times, dig = cycle(sources, live, silent, recomputes, memo, now, diff=engine == "diff", match=mm)
-        cyc.append({"times_ms": times, "digest": dig, "rss_mib": _rss_mib(), "rss_now_mib": _rss_now_mib()})
+        view = sources if own is None else [[e for e in s if e.sport in own] for s in sources]
+        times, dig = cycle(view, live, silent, recomputes, memo, now, diff=engine == "diff", match=mm, rows=rows)
+        cyc.append({"times_ms": times, "digest": dig, "rss_mib": _rss_mib(), "rss_now_mib": _rss_now_mib(),
+                    "frac": fracs[c - 1] if fracs and c else frac if c else None})
     return {"books": books, "seed": seed, "scale": scale, "live": live, "legacy_live": legacy, "recomputes": recomputes,
-            "engine": engine, "frac": frac, "heartbeat": heartbeat, "advance": advance, "churn": churn,
+            "engine": engine, "frac": frac, "fracs": fracs, "heartbeat": heartbeat, "advance": advance, "churn": churn,
             "match": bool(mm), "representations": reps, "markets": markets, "quotes": quotes, "gen_s": round(gen_s, 1),
-            "rss_after_gen_mib": rss0, "peak_rss_mib": _rss_mib(), "cycles": cyc}
+            "shard": list(shard) if shard else None, "sports": sorted(own) if own is not None else None,
+            "rss_after_gen_mib": rss0, "rss_now_after_gen_mib": rss_gen, "peak_rss_mib": _rss_mib(), "cycles": cyc}
 
 
 def _rss_now_mib() -> float:
@@ -472,7 +507,8 @@ def compare(a_path: str, b_path: str) -> int:
     for ra, rb in zip(a["runs"], b["runs"]):
         print(f"books={ra['books']} live={ra['live']} reps={ra['representations']} quotes={ra['quotes']}")
         for i, (ca, cb) in enumerate(zip(ra["cycles"], rb["cycles"])):
-            da, db = ({k: v for k, v in c["digest"].items() if k not in ("memo", "match", "equal_full", "equal_resolve")}
+            da, db = ({k: v for k, v in c["digest"].items()
+                       if k not in ("memo", "match", "equal_full", "equal_resolve", "rows")}
                       for c in (ca, cb))
             same = da == db
             ok &= same
@@ -483,6 +519,40 @@ def compare(a_path: str, b_path: str) -> int:
                 print("    A:", ca["digest"], "\n    B:", cb["digest"])
         print(f"  peak RSS {ra['peak_rss_mib']} -> {rb['peak_rss_mib']} MiB")
     return 0 if ok else 1
+
+
+def merge_shards(paths: list[str], ref_path: str | None) -> dict:
+    """Spojí výstupy workerov (`--shard i/n --rows`): čas cyklu = najpomalší worker (bežia súbežne), CPU = súčet;
+    s `ref_path` (beh bez shardov s `--rows`) porovná všetky riadky – skupiny, hypotézy, rozhodnutia, surebety."""
+    runs = [json.load(open(p))["runs"][0] for p in paths]
+    ref = json.load(open(ref_path))["runs"][0] if ref_path else None
+    out = []
+    for c in range(len(runs[0]["cycles"])):
+        cs = [r["cycles"][c] for r in runs]
+        rows = {k: sorted(x for cy in cs for x in cy["digest"]["rows"][k]) for k in ("groups", "prov", "decisions")}
+        rows["surebets"] = [sorted(x for cy in cs for x in cy["digest"]["rows"]["surebets"][i])
+                            for i in range(len(cs[0]["digest"]["rows"]["surebets"]))]
+        inv = []
+        for i in range(len(cs[0]["digest"]["rows"]["invalid"])):
+            acc: dict[str, int] = {}
+            for cy in cs:
+                for k, v in cy["digest"]["rows"]["invalid"][i].items():
+                    acc[k] = acc.get(k, 0) + v
+            inv.append({k: v for k, v in acc.items() if v})
+        rows["invalid"] = inv
+        row = {"wall_ms": max(cy["times_ms"]["total"] for cy in cs), "cpu_ms": round(sum(cy["times_ms"]["cpu"] for cy in cs), 1),
+               "worker_ms": [cy["times_ms"]["total"] for cy in cs], "rss_now_mib": [cy["rss_now_mib"] for cy in cs]}
+        if ref:
+            rr = ref["cycles"][c]
+            want = dict(rr["digest"]["rows"])
+            want["invalid"] = [{k: v for k, v in d.items() if v} for d in want["invalid"]]
+            row["equal_ref"] = rows == want
+            row["ref_ms"] = rr["times_ms"]["total"]
+            row["ref_cpu_ms"] = rr["times_ms"]["cpu"]
+        out.append(row)
+    return {"sports": [r["sports"] for r in runs], "cycles": out,
+            "peak_rss_mib": [r["peak_rss_mib"] for r in runs],
+            "rss_now_after_gen_mib": [r["rss_now_after_gen_mib"] for r in runs]}
 
 
 def main(argv=None) -> int:
@@ -498,6 +568,11 @@ def main(argv=None) -> int:
     ap.add_argument("--json")
     ap.add_argument("--out")
     ap.add_argument("--compare", nargs=2)
+    ap.add_argument("--fracs", help="podiely zmenených zápasov pre cykly 1, 2, … (napr. 0,0.01,0.05,0.2,1)")
+    ap.add_argument("--shard", help="i/n – worker spracuje len svoje športy (LPT podľa počtu reprezentácií)")
+    ap.add_argument("--shards", type=int, help="spustí n workerov súbežne a spojí ich výstupy (s --ref porovná)")
+    ap.add_argument("--ref", help="výstup behu bez shardov s --rows (referencia pre --shards)")
+    ap.add_argument("--rows", action="store_true", help="uloží všetky riadky výstupu (pre --shards)")
     ap.add_argument("--engine", choices=("full", "inc", "diff"), default="full",
                     help="full = pôvodný plný prepočet, inc = incremental.ArbMemo + MatchMemo, diff = inc + plná referencia")
     ap.add_argument("--no-match", action="store_true", help="inc/diff bez MatchMemo (len arbitráž inkrementálne)")
@@ -509,27 +584,41 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.compare:
         return compare(*a.compare)
+    fracs = [float(x) for x in a.fracs.split(",")] if a.fracs else None
+    cycles = len(fracs) + 1 if fracs else a.cycles
+    fwd = ["--scale", str(a.scale), "--cycles", str(cycles), "--recomputes", str(a.recomputes), "--seed", str(a.seed),
+           "--engine", a.engine, "--heartbeat", str(a.heartbeat), "--advance", str(a.advance), "--churn", str(a.churn)]
+    fwd += (["--no-match"] if a.no_match else []) + (["--frac", str(a.frac)] if a.frac is not None else [])
+    fwd += (["--fracs", a.fracs] if a.fracs else []) + (["--live"] if a.live else [])
+    fwd += ["--legacy-live"] if a.legacy_live else []
+    # pevný hash seed: pôvodný matcher (18f69f0) mal v LIVE legacy poradie kandidátov z množiny reťazcov
+    env = {**os.environ, "PYTHONHASHSEED": "0"}
+    if a.shards:
+        base = a.json or "/tmp/shards.json"
+        paths = [f"{base}.s{i}.json" for i in range(a.shards)]
+        procs = [subprocess.Popen([sys.executable, __file__, "--books", str(a.books), *fwd, "--rows",
+                                   "--shard", f"{i}/{a.shards}", "--json", p], env=env, stdout=subprocess.DEVNULL)
+                 for i, p in enumerate(paths)]
+        if any([p.wait() for p in procs]):
+            return 1
+        m = merge_shards(paths, a.ref)
+        for i, cy in enumerate(m["cycles"]):
+            print(f"  cyklus {i}: {cy}")
+        print(f"  športy: {m['sports']} peak RSS {m['peak_rss_mib']} "
+              f"po gen {m['rss_now_after_gen_mib']}")
+        json.dump(m, open(base, "w"), indent=1)
+        return 0 if all(cy.get("equal_ref", True) for cy in m["cycles"]) else 1
     if a.sweep:
         runs = []
         for n in [int(x) for x in a.sweep.split(",")]:
             tmp = f"{a.out or '/tmp/scale'}.{n}.json"
-            cmd = [sys.executable, __file__, "--books", str(n), "--scale", str(a.scale), "--cycles",
-                   str(a.cycles), "--recomputes", str(a.recomputes), "--seed", str(a.seed), "--json", tmp,
-                   "--engine", a.engine, "--heartbeat", str(a.heartbeat), "--advance", str(a.advance),
-                   "--churn", str(a.churn)] + (["--no-match"] if a.no_match else [])
-            if a.frac is not None:
-                cmd += ["--frac", str(a.frac)]
-            if a.live:
-                cmd.append("--live")
-            if a.legacy_live:
-                cmd.append("--legacy-live")
-            # pevný hash seed: pôvodný matcher (18f69f0) mal v LIVE legacy poradie kandidátov z množiny reťazcov
-            subprocess.run(cmd, check=True, env={"PYTHONHASHSEED": "0", **os.environ})
+            subprocess.run([sys.executable, __file__, "--books", str(n), *fwd, "--json", tmp], check=True, env=env)
             runs.extend(json.load(open(tmp))["runs"])
         json.dump({"runs": runs}, open(a.out or "/tmp/scale.json", "w"), indent=1)
         return 0
-    r = run_one(a.books, a.seed, a.scale, a.cycles, a.live or a.legacy_live, a.recomputes, a.legacy_live,
-                a.engine, a.frac, a.heartbeat, a.advance, a.churn, not a.no_match)
+    shard = tuple(int(x) for x in a.shard.split("/")) if a.shard else None
+    r = run_one(a.books, a.seed, a.scale, cycles, a.live or a.legacy_live, a.recomputes, a.legacy_live,
+                a.engine, a.frac, a.heartbeat, a.advance, a.churn, not a.no_match, fracs, shard, a.rows)
     c = r["cycles"]
     print(f"books={r['books']} live={r['live']} reps={r['representations']} markets={r['markets']} "
           f"quotes={r['quotes']} gen={r['gen_s']}s peakRSS={r['peak_rss_mib']}MiB engine={r['engine']}")
