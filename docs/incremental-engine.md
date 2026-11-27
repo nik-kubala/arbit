@@ -243,15 +243,94 @@ Nemenia predvolené správanie; merané na syntetickej pravde (TRUTH) a reálnyc
 ## 8. Integrácia a migrácia
 
 1. Nasadenie bez zmeny `.env`: PREMATCH inkrementálne (arbitráž aj párovanie), LIVE plné.
-2. Sledovať v logu `Inkrementálna arbitráž … sa líši` / `Inkrementálne párovanie sa líši` (kontrola proti
-   plnému výpočtu) a `… nad strop` (vyprázdnenie pamäte). Každá z nich znamená fallback, nie chybný tip.
-3. Rollback bez nového vydania: `ARB_INCREMENTAL=0`, `MATCH_INCREMENTAL=0` (panel alebo `.env`,
-   reštart scannera) → kód aj výsledky ako `5a8ba3e`.
+2. Sledovať `incremental` v PREMATCH `state.json`: počty kontrol, rozdielov, výnimiek, evikcií a návratov na plný výpočet. Pri rozdiele, výnimke alebo prekročení limitu sa dotknutá pamäť vyprázdni a použije sa plný výsledok. Limity cache nie sú limitom RSS procesu.
+3. Rollback enginu bez zmeny vydania: `ARB_INCREMENTAL=0`, `MATCH_INCREMENTAL=0`, `GC_FULL_SEC=0` (panel alebo `.env`, reštart scannera) → plný PREMATCH výpočet aktuálneho releasu a predvolené GC Pythonu.
 4. `MATCH_STORE=1` alebo `MATCH_TIER3*=1` vypínajú inkrementálne párovanie automaticky.
 5. Pamäť: peak RSS +63 MiB (8 kníh) až +1,98 GiB (100 kníh) oproti plnému prepočtu (tabuľka vyššie) –
    zohľadniť `MemoryHigh` jednotky scannera.
 6. `GC_FULL_SEC=600` je predvolený; návrat k správaniu Pythonu `GC_FULL_SEC=0`. Log `Úplný GC: …` raz za
    10 minút ukazuje počet nájdeného cyklického odpadu a trvanie zberu.
+
+### Overenie integrácie na proxmox2
+
+`ff761e3` zlúčil vetvy `de554bb` a `13b095a` bez konfliktov. Nasadený
+`2019b5475fd9d0bf9b0f1a00deef6b06e052e3cd` navyše obmedzuje rast memo tabuliek a grafu párovania,
+porovnáva samostatne jednotlivé režimy arbitráže a počíta kurzy bez času potvrdenia aj ich expiráciu
+rovnako ako plný výpočet. GC používa monotónny čas. Testy pokrývajú nezhodu, výnimku a dosiahnutie limitu:
+plný výpočet rozhodne v rovnakom cykle, ďalšie cykly môžu memo znovu naplniť.
+
+Debian 13.7, Python 3.13.5, izolovaná sieť, CPUQuota=100 %, bez swapu. V oboch režimoch 26 rovnakých
+cyklov vrátane heartbeatov, cenovej zmeny, expirácie zdroja, resynchronizácie a zmeny identity.
+Rovnaký úplný GC po každom desiatom cykle oddeľuje porovnanie enginov od nastavenia GC.
+`tools/native_engine_bench.py`: spustiť `--book fortuna|tipos --engine full|inc --cycles 26 --gc-full-every 10`,
+potom porovnať uložené JSON cez `--compare FULL INC`. Vzorky sú škálované z fixture, nie nameraná živá ponuka.
+
+| Zdroj | Zápasy / trhy / výbery | CPU prvý cyklus (ms) | CPU cenová zmena (ms) | CPU opakovaný cyklus (ms) | Latencia opakovaného cyklu (ms) | Peak cgroup (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Fortuna | 1 486 / 139 964 / 368 748 | 357,2 → 333,9 | 50,7 → 31,8 | 44,7 → 27,1 | 44,8 → 27,2 | 125,58 → 125,95 |
+| Tipos | 1 713 / 146 886 / 1 106 695 | 998,7 → 733,3 | 633,0 → 311,9 | 628,3 → 314,9 | 628,5 → 314,9 | 262,91 → 327,42 |
+
+CPU v tabuľke zahŕňa export z `OddsStore` do scannera, párovanie a arbitráž. Nenačítava pri tom HTTP
+snímku; príprava a import fixture trvali samostatne ~2,8–2,9 s Fortuna a ~5,4–5,5 s Tipos. Opakovaný
+CPU klesol o 39 % a 50 %, ale Tipos potreboval o 65 MiB viac v cgroup (RSS opakovaného cyklu
+270 → 293 MiB). Všetkých 26 cyklov pre každý zdroj malo identické výstupy bez fallbacku; pozitívne
+príležitosti a zmeny pri párovaní overil samostatný diferenciálny beh s ôsmimi zdrojmi. Jeden živý
+zdroj sám osebe neoveruje krížové stávky. Lokálnych 300 menších cyklov na zdroj vrátane 30 úplných
+GC tiež zachovalo zhodu. Nie je to dôkaz pamäťového stropu pri dlhom spoločnom behu.
+
+Na serveri bol reštartovaný iba štandardný Inspector. Pôvodný `0c25c45795093463d74fb1a5e94ec85aca984856`
+zostal cieľom rollbacku. V izolovanom procese na Debiane bola overená kombinácia
+`ARB_INCREMENTAL=0 MATCH_INCREMENTAL=0 GC_FULL_SEC=0`: oba výpočty PREMATCH plné, LIVE plné a normálne
+GC Pythonu. Bežné migračné blokácie, prístupy a produkčné limity zostali nedotknuté.
+
+### Živý Fortuna PREMATCH, 27. novembra 2026
+
+Oddelený watchdog pustil scanner až po zbere deklarovanej ponuky s detailmi. Katalóg a prvý úplný
+zber trvali 1 719 s podľa enginu, štart scannera pri t+1 753,7 s: 2 685/2 685 detailov. Posledná
+vzorka: 36 športov, 494 súťaží, 2 717/2 717 detailov, 212 220 trhov, 481 554 ponúkaných kurzov.
+Test sa zastavil na vlastnom časovom limite t+3 550,7 s, bez odmietnutia prístupu.
+
+Snímka pre scanner: 200 197 235 B NDJSON, čítanie/dekódovanie 5,64 s, prvý sken po 10,51 s.
+595 skenov, typické trvanie 0,9 s (p95 1,1 s v 178 vzorkách), typický odstup 3,01 s. Po prvej minúte
+scanner použil 0,446 jadra; cgroup peak 1 218 MiB, RSS peak 1 225 MiB. Producent 0,128 jadra/713 MiB,
+izolovaný Inspector 0,022 jadra/737 MiB (priemer za beh/peak cgroup). Host priemer CPU 6,66 %, CPU PSI
+max 15,09 %, memory PSI 0, swap-out 0, najmenej 26,46 GiB dostupnej RAM.
+
+Posledný stav scannera: 2 030 424 zásahov / 3 890 missov arbitráže a 923 398 / 1 650 párovania.
+22 kontrol arbitráže a 29 kontrol párovania: bez nezhody, výnimky, evikcie alebo fallbacku. Dva úplné
+GC trvali 0,77 a 0,79 s. Pri `MemoryHigh=2G` / `MemoryMax=3G` nenastal `memory.high`; starý živý
+beh s úplným enginom a menšou ponukou mal 16 zásahov pri 1 GiB / 1,5 GiB. Tam spotreba scannera dosiahla
+1,00 jadra, medián skenu 5,0 s a peak cgroup 1 028 MiB. Ide o dve živé vzorky, nie kontrolované A/B.
+
+**Obnova detailov:** 13 827 požiadaviek (3,90/s vrátane štartu, posledná minúta 3,93/s), z toho
+11 115 úspešných detailov. Starý pokles na 0,63/s sa nezopakoval; v starom behu neboli na konci úlohy
+po termíne, režim `balanced` vtedy čakal na splatnosť. Tu kapacita 4/s nestačila na konečný dopyt
+4,77/s, vrátane štruktúry ponuky. Bez zvýšenia limitu, zmeny priorít alebo posúvania potvrdení.
+Kurzy na konci 886/2 858 s (medián/p95, posledná cenová vzorka), najstarší detail 3 394 s,
+134 detailov po plánovanom termíne. Druhá úplná obnova sa nepreukázala: vzdialené zápasy majú
+interval až 3 600 s od prvého detailu. Prvý úplný zber nie je dôkaz čerstvosti celého katalógu.
+
+### Živý Tipos PREMATCH, 27. novembra 2026
+
+Spustené až po úplnom vypnutí Fortuny a odobratí jej povolenia. Watchdog zastavil test pri t+56,2 s:
+host CPU PSI (some avg10) 22,61 % prekročil 20 %. CPU hosta pritom v priemere 4,96 %, memory PSI 0,
+swap-out 0, dostupná RAM najmenej 28,24 GiB. Bez automatického reštartu a bez odmietnutia prístupu.
+
+Posledná stavová vzorka: objavených 29 športov, 31 úspešných požiadaviek, nastavený minimálny odstup
+1 s. Žiadny potvrdený úplný prechod, žiadne použiteľné publikované dáta v poslednej vzorke a štart
+scannera správne zablokovaný. Zberač spotreboval 13,09 CPU-s, peak cgroup 613 MiB / RSS 617 MiB.
+Nie je to rovnocenné meranie proti historickému peaku 5,4 GB pri plnej ponuke. Vek cien, opakovaný
+zber a živú spotrebu inkrementálneho scannera tento pokus nedokázal zmerať.
+
+Vzostup CPU PSI sa časovo zhodoval s tlmením testovacieho Inspectora na jeho kvóte 35 %: avg10 až
+32,55 %, 5,08 s kumulatívneho throttlingu do stopu. Zberač mal pritom PSI 0 % a len 18 ms tlmenia.
+Inspectora treba preveriť na rovnakej Tipos snímke offline (najprv bez neho, potom s jeho importom);
+z tejto korelácie sa nedá odôvodniť zmena prahu watchdogu ani nový živý štart.
+
+Obe povolenia boli odobraté, jednorazové záznamy pokusov ostali. Bežné migračné blokácie bez
+`/run/surebet-server/live-approved` ostávajú účinné. V spojení Fortuny a Tiposu nepokračovať:
+chýba živý úplný Tipos prechod a ustálené meranie scannera; Fortuna nezopakovala kompletný refresh.
+
 
 ## 9. Zostávajúce úzke miesta
 
