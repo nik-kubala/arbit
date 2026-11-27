@@ -345,6 +345,24 @@ def test_late_message_of_released_capture_cannot_resurrect_or_export_it():
     assert export.respond("/odds/v1/sources", {})[1] == [], export.respond("/odds/v1/sources", {})[1]
 
 
+def test_frames_that_never_reach_a_view_are_counted_by_reason():
+    """0 zápasov PREMATCH musí mať dôvod: socket bez socket_open, stará generácia, čas pred hranicou."""
+    clock, hub, send = setup()
+    send("ws", socket="s2", data="\x15__time\x01U|TI=20261117140500000;|")   # socket sa nikdy neotvoril
+    send("contact", generation=0)                                          # stará generácia karty
+    send("gap")
+    fence = clock.now
+    send("ws", socket="s1", data="\x15__time\x01U|TI=20261117140500000;|", at=fence - 0.2)   # čas pred hranicou
+    assert hub.status()["dropped"] == {"ws_unopened_socket": 1, "stale_generation": 1, "below_fence": 1}, hub.status()
+    # počítanie nezastaví zdravý zber: po medzere treba novú snímku ponuky (ako obnovená karta)
+    send("http", path="/contentdata/matchbettingcontentapi/coupon",
+         data=response("prematch", "/coupon")["data"], request_at=clock.now)
+    confirm(send)
+    store = OddsStore(clock=clock)
+    pump(hub, store)
+    assert prices(store, "Bet365", False, clock())["202407734"]["h2h"]["home"] == 7
+
+
 def run():
     for name, fn in sorted(globals().copy().items()):
         if name.startswith("test_"):

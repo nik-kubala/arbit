@@ -92,6 +92,12 @@ class HubSource:
         self.finished: dict[tuple[str, int], tuple[float, str]] = {}
         self.released: dict[str, str] = {}          # zdroj -> dôvod záverečnej prázdnej dávky
         self.forgotten: dict[str, float] = {}       # uvoľnený zdroj -> kedy ho smie /sources zabudnúť
+        # Správy, ktoré sa nikam nedostali (socket bez socket_open, stará generácia, čas pred hranicou).
+        # Bez počítadla vyzerá „0 zápasov PREMATCH“ rovnako ako zlý socket ID alebo zlá generácia karty.
+        self.dropped: dict[str, int] = {}
+
+    def _drop(self, reason: str) -> None:
+        self.dropped[reason] = self.dropped.get(reason, 0) + 1
 
     def _invalidate(self, view: _View, reason: str, at: float) -> None:
         view.fence = max(view.fence, at)
@@ -202,6 +208,7 @@ class HubSource:
             self.views[key] = _View(client, message["tab"], generation, fence, now)
             return
         if view is None or generation != view.generation:
+            self._drop("unknown_view" if view is None else "stale_generation")
             return
         if not 0 <= now - view.contact < CONTACT_TTL:
             self._invalidate(view, "capture_silence", max(now, at))
@@ -216,6 +223,7 @@ class HubSource:
             self._invalidate(view, kind, at)
             return
         if not view.attached or at < view.fence or (at == view.fence and kind not in ("socket_open", "socket_closed", "socket_error")):
+            self._drop("below_fence")
             return
         if kind == "socket_open":
             socket = message["socket"]
@@ -238,6 +246,7 @@ class HubSource:
             self._rebuild(view)
         elif kind == "http":
             if message["request_at"] <= view.fence:
+                self._drop("http_below_fence")
                 return
             try:
                 rows = parse_records(message["data"])
@@ -260,6 +269,7 @@ class HubSource:
         elif kind == "ws":
             socket = message["socket"]
             if socket not in view.opened:
+                self._drop("ws_unopened_socket")
                 return
             stream = view.streams[socket]
             try:
@@ -413,7 +423,7 @@ class HubSource:
                     # ukončené zbery už nedržia kontext karty; ostávajú len ako dôkaz v /status
                     "finished": [{"tab": tab, "state": reason, "age": max(0, now - at)}
                                  for (_, tab), (at, reason) in self.finished.items()],
-                    "gaps": list(_GAPS)}
+                    "gaps": list(_GAPS), "dropped": dict(self.dropped)}
 
     @staticmethod
     def _validate_messages(messages: list, now: float) -> None:
