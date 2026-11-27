@@ -328,8 +328,138 @@ Inspectora treba preveriť na rovnakej Tipos snímke offline (najprv bez neho, p
 z tejto korelácie sa nedá odôvodniť zmena prahu watchdogu ani nový živý štart.
 
 Obe povolenia boli odobraté, jednorazové záznamy pokusov ostali. Bežné migračné blokácie bez
-`/run/surebet-server/live-approved` ostávajú účinné. V spojení Fortuny a Tiposu nepokračovať:
-chýba živý úplný Tipos prechod a ustálené meranie scannera; Fortuna nezopakovala kompletný refresh.
+`/run/surebet-server/live-approved` ostali účinné. Vtedy chýbal úplný živý Tipos prechod a ustálené
+meranie scannera; Fortuna nezopakovala kompletný refresh.
+
+### Tipos: overenie CPU kvóty Inspectora na `proxmox2`
+
+Rovnaké vydanie `2019b5475fd9d0bf9b0f1a00deef6b06e052e3cd`, bez sieťových volaní.
+Pri pôvodnom živom stope stúpol CPU PSI hosta v posledných 6 s z 3,27 % na 22,61 %.
+CPU PSI Inspectora stúpol z 7,45 % na 32,55 %. Kumulatívne tlmenie Inspectora
+5,08 s vs. 18 ms u zberača s PSI 0 %. Priemer CPU hosta 4,96 %: nie bežná saturácia hosta.
+
+Replay použil zmrazené fixture z `tools/remote_deployment_bench.py`, profil Tipos:
+1 713 udalostí, 146 886 trhov, 1 106 695 výberov, snímka NDJSON 162 541 931 B, tri delty
+po 20 udalostiach s cenovou zmenou. Išlo o skutočné `decode_changes` a `Hub._apply`
+s dočasnou SQLite históriou, nie HTTP ani syntetickú CPU slučku. Systemd `PrivateNetwork=yes`,
+iba `AF_UNIX`, perioda kvóty 100 ms; pred každou variantou návrat CPU PSI na východiskovú úroveň
+(do 0,10 percentuálneho bodu päť meraní po sebe) a nezmenené prahy watchdogu.
+
+| Kvóta jedného jadra | Host CPU PSI max | Cgroup CPU PSI max | Tlmené periódy / všetky | Tlmenie | Snímka a delty |
+|---|---:|---:|---:|---:|---|
+| 35 % | 23,12 % | 20,93 % | 50/51 | 3,249 s | stop pred dokončením snímky |
+| 50 % | 20,73 % | 15,84 % | 55/55 | 2,702 s | stop pred dokončením snímky |
+| 100 % | 0,00 % | 0,00 % | 0/80 | 0 s | všetky štyri dávky aplikované |
+
+Pri 100 %: snímka 7,422 s (dekódovanie 6,790 s, aplikácia 0,633 s), delty 224/48/46 ms,
+peak cgroup 601,78 MiB. Dva dokončené importy pri 100 % mali rovnaký kontrolný súčet
+poradia a veľkostí dávok, stavu `APPLIED` a počtu uložených udalostí; nejde o hash každej ceny.
+Prvý kontrolér po úspechu workera skúsil zastaviť už zrušenú jednotku a nezapísal konečné počítadlá.
+Opravený offline kontrolér zopakoval len 100 %, vrátane merania tlmenia (`surebet-tipos-inspector-quota-verify-100.service`).
+
+Aj pri nevyťaženom hoste dokázala nízka kvóta sama prekročiť ochranný prah. Pre izolovaný Inspector
+odporúčame 100 % jedného jadra ako strop, nie rezerváciu. Produkčný Inspector sa nemenil.
+
+### Tipos PREMATCH: úplný živý retest pri 100 %
+
+`proxmox2`, rovnaké vydanie `2019b5475fd9d0bf9b0f1a00deef6b06e052e3cd`.
+Izolovaný watchdog `surebet-tipos-retest-2019b54-quota100-guard.service`, InvocationID
+`8bc72e3c51224a8b8abf37322e8d2524`. Oproti prvému pokusu iba izolovaný Inspector dostal vyššiu
+kvótu (100 %/100 ms; nastavenie kvóty zberača a scannera ostalo 100 %/100 ms). CPU PSI/memory PSI
+stop 20 %/1 %, dostupná RAM najmenej 12 GiB, žiadny swap-out. Povinná úplná vstupná ponuka pred
+štartom scannera; bez LIVE, Fortuny, ostatných kníh, PulseScore, Tier 3 ani notifikácií.
+
+| Pokrytie | Prvý úplný prechod | Posledný úplný prechod |
+|---|---:|---:|
+| Čas od začiatku meraného behu | 79,09 s | 3 468,68 s |
+| Športy / súťaže | 29 / 514 | 30 / 514 |
+| Zozbierané / deklarované udalosti | 2 416 / 2 416 | 2 349 / 2 349 |
+| Unikátne / deklarované trhy | 168 439 / 168 441 | 164 947 / 164 948 |
+| Ponúkané výbery | 667 208 | 658 675 |
+
+Všetkých 20 prechodov bez chýbajúcej udalosti, čakajúceho športu alebo čiastočného detailu.
+Ďalších 19 prechodov malo odstup medián 180,17 s (149,13–184,40 s). `GetEvents` nesie detaily
+po stránkach športu, bez samostatného dotazu pre každý zápas. Rozdiel 1–2 trhov je oproti surovému
+`DetailCount`; mapovanie deduplikuje detaily s rovnakým ID a preskakuje chýbajúce ID, no jednotlivé
+rozdielne záznamy sa nezachytili. Scanner štartoval v t+100,27 s, prvý sken dokončil o 10,61 s.
+Koniec na plánovanom termíne t+3 550,0 s, nie na ochrannej hranici.
+
+972 úspešných volaní: 1 session, 20 katalógov, 951 stránok udalostí. Priemer 0,274/s, medián/p95
+60-sekundových okien 0,166/0,783/s, pozorované maximum 0,999/s. Minimálny odstup nezmenený (1 s).
+Vek ponúkaných výberov podľa potvrdenia trhu, inak udalosti: posledná vzorka 70/74 s (medián/p95;
+t+3 498,5 s), p95 naprieč minútovými vzorkami od prvého úplného prechodu 57–189 s.
+
+| Rola | Priemer jadier | Peak cgroup / RSS (MiB) | Tlmené periódy / všetky | Tlmenie |
+|---|---:|---:|---:|---:|
+| Zberač | 0,040 | 950 / 957 | 131 / 16 040 | 0,111 s |
+| Inspector | 0,016 | 576 / 583 | 68 / 16 176 | 0,055 s |
+| Scanner | 0,557 | 1 122 / 1 128 | 4 181 / 21 458 | 2,686 s |
+
+CPU hosta priemer 10,36 %, dostupná RAM min. 26,49 GiB. Host CPU a memory PSI (avg10), CPU PSI
+všetkých troch cgroups, swap-out aj `memory.high`/OOM udalosti: 0 v meraniach. Samostatný cgroup
+memory PSI sa nezaznamenával. Peak zberača ~1,00 GB je približne o 82 % nižší než historických
+5,4 GB v kombinovanom behu na pôvodnom hoste; porovnanie je orientačné, nie kontrolované A/B.
+
+| Príjemca | Prvá dátová snímka | Neprázdne delty | Dekódovanie p50/p95 pri delte |
+|---|---|---:|---:|
+| Inspector | 95,33 MiB · 1 039 udalostí · 4,60 s načítanie + 587 ms aplikácia | 222 | 2,70 / 879 ms |
+| Scanner | 124,25 MiB · 2 416 udalostí · 4,77 s načítanie | 148 | 32,02 / 1 274 ms |
+
+Inspector pred prvou dátovou snímkou prijal 236 prázdnych štartovacích snímok, po nej už žiadny
+resync. Všetkých 222 neprázdnych delt aplikovaných (p50/p95 2,42/308 ms). Obe dátové snímky NDJSON.
+Čas načítania zahŕňa čítanie tela, nie iba JSON parser. Scanner apply sa nemeral oddelene.
+Scanner: 1 135 skenov, odstup p50/p95 3,001/3,611 s. Čas skenu p50/p95 1,2/1,4 s (343 vzoriek).
+Konečný bridge 1 759 udalostí / 89 877 exportovaných trhov / 261 479 kurzov.
+Zásahy memo: párovanie 99,90 % (1 766 530 / 1 768 225), arbitráž 99,85 %
+(3 788 830 / 3 794 700). Porovnanie s plným výpočtom: 56 kontrol párovania a 44 arbitráže,
+bez rozdielu, výnimky, fallbacku či vyhodenia z cache. Jeden bookmaker netestuje súbeh zdrojov.
+
+Po termíne všetky štyri dočasné jednotky neaktívne bez reštartov, porty 18790/18793 uvoľnené,
+žiadne `*approved`, obe značky `ATTEMPTED` zachované. Bežný Inspector a monitor bez reštartu;
+rovnaký release a migračné blokácie. Na pôvodnom hoste sa nepracovalo.
+Samostatný Tipos prešiel: vhodný na kontrolovaný kombinovaný test po samostatnom schválení, nie
+na neobmedzenú prevádzku. Najprv offline preveriť súbeh dvoch veľkých importov. Živý test rozfázovať,
+nechať rovnaké prahy a zapnúť spoločný scanner až po overenom úplnom zbere oboch zdrojov. Zmerať
+súbežné peaky, využitie cache a čerstvosť použiteľných trhov; druhú úplnú obnovu Fortuny overiť podľa ID.
+
+### Fortuna: čerstvosť pri 4 požiadavkách/s (offline)
+
+V predchádzajúcom živom behu bolo za 3 547,7 s vykonaných 13 827 volaní, z toho 11 115 úspešných
+detailov (3,133/s). Katalóg spotreboval 2 711 volaní (~0,764/s), prevažne 1 868 zoznamov zápasov
+a 438 zoznamov súťaží. Jedna požiadavka ešte nebola v konečnom rozpise výsledkov. Latencia poslednej
+minúty p50/p95 63/118 ms pri dvoch workeroch. Pri 3,90 volania/s je úzkym miestom rozpočet volaní
+a rozdelenie obnovy, nie čakanie na worker.
+Medzi prvou vzorkou s úplným zberom (t+1 753,7 s) a poslednou vzorkou pribudlo
+5 774 úspešných detailov za 1 794 s (**3,219/s**), z 6 952 volaní. V poslednej minúte
+bolo 178 detailov (2,967/s). Vysoký počet detailov sám o sebe nedokazuje druhý úplný prechod.
+
+Plnú náhradu trhov poskytuje iba detail jedného `fixtureId`. Katalógové zoznamy neobsahujú úplné ceny
+ani dôkaz, že sa detail nezmenil. Plánovač už deduplikuje rozpracované úlohy, prednostne zbiera chýbajúce
+detaily a bežnú obnovu štruktúry obmedzuje žetónmi. Agregované logy nerozlíšia predčasne opakované ID
+od oprávnených obnov. Zachytené dávkové `/fixtures/markets/overview` pokrýva len vybrané trhy a je
+overené pre dve ID; vedľajší kanál v `balanced` má hranicu päť. Žiadny potvrdený plný PREMATCH bulk,
+push ani prírastkový upstream. Interná delta do Inspectora neznižuje počet požiadaviek na Fortunu.
+
+Pri statickej ponuke 2 717 udalostí je teoretické minimum **679 s** na úplný okruh, ak by všetky 4/s
+išli na detaily. Pri pozorovanej kapacite po prvom úplnom zbere je rovnomerný okruh **844 s (14 min 4 s)**;
+pri tempe poslednej minúty **916 s (15 min 16 s)**. Ide o model, nie dosiahnutý p95 ani garanciu.
+Nezahŕňa zmenu ponuky, výpadky ani nerovnomerné časy štartu.
+Pozorovaný p95 2 858 s nie je fyzikálna hranica. `balanced` rozdeľuje detaily do intervalov
+120/300/900/3 600 s, takže vzdialené udalosti čakajú dlhšie. Odhadovaný dopyt 4,769/s vrátane katalógu
+presahuje strop 4/s o 19,2 %. Všetky termíny naraz nie je možné splniť.
+
+| Model pri 3,219 úspešných detailoch/s | Prioritná skupina | Interval ostatných |
+|---|---:|---:|
+| Rovnomerné poradie | – | 14 min 4 s |
+| 300 udalostí každých 5 min | 1,0 detailu/s | 18 min 9 s |
+| 600 udalostí každých 5 min | 2,0 detailu/s | 28 min 57 s |
+
+Samotných 1 928 udalostí, ktoré v poslednej vzorke prešli cez bridge scannera, by pri intervale 300 s
+potrebovalo 6,43 detailu/s. Priorita jednotlivého trhu v detaile neušetrí volanie; priorita podmnožiny
+udalostí spomalí ostatné. Režim `max` už používa poradie od najstaršieho detailu, bez rovnakej priority
+blížiaceho sa štartu. Bez stopy po ID a porovnania pri rovnakom rozpočte nemeníme plánovač.
+Ďalšie rozhodnutie potrebuje zmerať p95 vek použiteľných trhov, čas do prvého úplného detailu a najdlhšie
+čakanie ostatných. Pri tejto diagnostike sa na Fortunu neposlali žiadne nové požiadavky.
 
 
 ## 9. Zostávajúce úzke miesta
