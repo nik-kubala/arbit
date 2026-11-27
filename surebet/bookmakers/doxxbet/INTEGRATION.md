@@ -42,9 +42,17 @@ bez prihlásenia, bez cookies. STOP pri 401/403/429/challenge: brána označí `
 Snímka = prvý `collect()` po štarte/resync (`builder.reset()` → snapshot). Delta = rozdiel `Item` tokenov
 (`BatchBuilder`). Kontinuita = epoch/seq store; strata dávky = zdroj nepoužiteľný do ďalšej snímky.
 Konfirmácia ceny = `captured_at` odpovede, ktorá ju niesla (`confirmed_at = captured_at`, `max_age=600 s`
-PREMATCH). Starší `captured_at` po novšom (requeue) neprepíše novší stav. Detail prepíše prehľad, ale
-prehľad starší ako detail ho neprepíše. Zdroj je `usable=True` len keď je aspoň jeden zápas; inak
-`syncing`. Nikdy sa neberie posledná cena po vypršaní – most ju odmietne.
+PREMATCH). Detaily sa porovnávajú medzi sebou a sú autoritatívne pre **množinu** trhov, novší zoznam pre
+**ceny** trhov, ktoré nesie. Prehľad preto **neodoberá trhy detailu**: obnoví ceny trhov, ktoré nesie
+(prehľad má len 'Výsledok' + dvojtip), ostatné trhy si držia svoj `confirmed_at` (`_merged_markets`).
+Bez toho každý cyklus prehľad/detail vyrobil `market_removed` + `market_new` pre každý hlboký trh –
+25. 11. 2026 to bolo 149 520 odstránení za 7 h (96 % trhov re-created). Detail z requeue, ktorý prišiel
+po novšom prehľade, sa nezahodí: prekryje ním množinu trhov (trh, ktorý ním stávkovka prestala ponúkať,
+zmizne) a ceny novšieho prehľadu ostávajú. Stav natívneho trhu (suspendovaný/zatvorený) sa prenáša aj na
+odvodený trh `<id>/double` – inak by dvojtip ostal otvorený s pôvodnými kurzami až do expirácie. Staré
+ceny sa nikdy znova nepotvrdzujú (`confirmed_at` trhu, ktoré dané pozorovanie neprinieslo, sa nemení).
+Zdroj je `usable=True` len keď je aspoň jeden zápas; inak `syncing`. Nikdy sa neberie posledná cena po
+vypršaní – most ju odmietne.
 
 ## Prečo táto stratégia
 

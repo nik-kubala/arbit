@@ -14,8 +14,15 @@ Routing: podľa hostu (presne doxxbet.sk alebo *.doxxbet.sk, bodkou oddelený pr
 a URL path + POST body (`eventId` len pre detail, `date` pre list). Tvar data
 neodmietne pred routingom – GetWholeMenu array prechádza ako menu. LIVE zápasy
 (`LiveBetting=Y`) sa z CDP cesty neexportujú; INFO.live=False, takže most pre-mode
-`live=False` ich nikdy neukáže. Detail je autoritatívny: prepíše zoznamový
-prehľad pre rovnaký zápas (novší captured_at), ale nie naopak pri rovnakom čase.
+`live=False` ich nikdy neukáže.
+
+Zlučovanie (dva druhy odpovedí, dva druhy pravdy): detaily sa porovnávajú medzi sebou
+a sú autoritatívne pre **množinu** trhov (aj pre odchod trhu z ponuky), novší zoznam je
+autoritatívny pre **ceny** trhov, ktoré nesie (prehľad má len hlavné trhy). Prehľad preto
+nikdy neodoberie trhy detailu a detail z requeue, ktorý prišiel po novšom prehľade, sa
+nezahodí – prekryje ním množinu trhov a ceny novšieho prehľadu ostávajú. `confirmed_at`
+sa pritom neposúva trhom, ktoré dané pozorovanie neprinieslo; stav natívneho trhu
+(suspendovaný/zatvorený) sa prenáša aj na jeho odvodený trh (`<id>/double`).
 
 Raw tvar (zdroj dôkazu): collect_all=true na strane zberača; trimDoxx („zhodné s inject.js")
 zahadzuje ToolTip/BetType/SportID/LeagueCupID/Event*, takže bez raw odpovede sa trhové
@@ -28,10 +35,11 @@ import math
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any, Mapping
 
 from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import Batch, Coverage, Fixture, Health
+from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
 from . import INFO, mapping
 
 SITE = "doxxbet"
@@ -59,6 +67,29 @@ GAPS = (
 
 def _finite(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _merged_markets(base: Fixture, overlay: Fixture, after: float | None = None) -> tuple[Market, ...]:
+    """Trhy `overlay` (novšie pozorovanie) prepíšu zhodné trhy `base`; zvyšok `base` ostáva.
+
+    `after` obmedzí `overlay` na trhy potvrdené neskôr než `after` (novší zoznam obnovil len svoje
+    trhy, zvyšok je z detailu). Odvodený trh (`<id>/double`) zdedený z `base` prevezme stav
+    natívneho trhu z `overlay`: keď prehľad natívny trh vráti ako suspendovaný (bez kurzov, takže
+    dvojtip sa z nich nedá rozdeliť), nesmie ostať otvorený s pôvodnými kurzami. Ceny ani
+    `confirmed_at` zdedeného trhu sa pritom nemenia – staré ceny sa nepotvrdzujú.
+    """
+    over = {m.id: m for m in overlay.markets
+            if after is None or (m.confirmed_at if m.confirmed_at is not None
+                                 else overlay.confirmed_at) > after}
+    native_status = {m.id: m.status for m in over.values()}
+    out = []
+    for m in base.markets:
+        if m.id in over:
+            out.append(over.pop(m.id))
+            continue
+        status = native_status.get(m.id.partition("/")[0]) if "/" in m.id else None
+        out.append(replace(m, status=status) if status is not None else m)
+    return tuple(out) + tuple(over.values())
 
 
 class CaptureSource:
@@ -171,15 +202,35 @@ class CaptureSource:
             if fx.live:
                 continue
             old = self._fixtures.get(fx.id)
+            detail_at, seen = (at if is_detail else None), at
             if old is not None:
-                old_at, old_fx, old_detail = old
-                # Novší capture vyhráva; pri rovnakom čase detail neprepisuje detail
-                if at < old_at or (at == old_at and not is_detail):
-                    continue
-                # Zoznam nesmie prepísať detail z novšej odpovede ani z tej istej
-                if not is_detail and old_detail and at <= old_at:
-                    continue
-            self._fixtures[fx.id] = (at, fx, is_detail)
+                old_at, old_fx, old_detail_at = old
+                if is_detail:
+                    # Detaily sa porovnávajú medzi sebou: novší zoznam, ktorý prišiel medzitým,
+                    # nesmie zahodiť detail z requeue (inak trh, ktorý ním stávkovka prestala
+                    # ponúkať, ostane exportovaný zo staršieho detailu).
+                    if old_detail_at is not None and at <= old_detail_at:
+                        continue
+                    # Detail je autoritatívny pre množinu trhov; ceny, ktoré medzitým obnovil novší
+                    # zoznam, ostávajú a `confirmed_at` starších trhov sa neposúva.
+                    fx = replace(fx, markets=_merged_markets(fx, old_fx, after=at),
+                                 confirmed_at=max(at, old_fx.confirmed_at),
+                                 observed_at=max(at, old_fx.observed_at))
+                    seen = max(at, old_at)
+                elif at > old_at and old_detail_at is not None:
+                    # Prehľad nesie len hlavné trhy: nesmie odobrať trhy, ktoré potvrdil detail
+                    # (inak každý cyklus zoznam/detail vyrobí ~80 `market_removed` +
+                    # `market_new` na zápas; 25. 11. 2026 takto prišlo 149 520 odstránení za 7 h).
+                    declared = old_fx.declared_markets if old_fx.declared_markets is not None \
+                        else fx.declared_markets
+                    fx = replace(fx, markets=_merged_markets(old_fx, fx), complete=old_fx.complete,
+                                 declared_markets=declared)
+                    detail_at = old_detail_at
+                elif at <= old_at:
+                    continue        # starší/rovnaký zoznam: pri rovnakom čase detail neprepisuje detail
+            # `detail_at` = kedy naposledy prišiel DETAIL (None = zápas známy len zo zoznamu);
+            # `seen` = najnovšie pozorovanie zápasu (requeue staršieho detailu ho nesmie vrátiť).
+            self._fixtures[fx.id] = (seen, fx, detail_at)
             self._sports[fx.sport_raw] += 1
         # Deklarované z detail/zoznam: počet prehľadových zápasov ako horná hranica
         if not is_detail and fixtures:

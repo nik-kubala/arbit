@@ -38,8 +38,9 @@ export class DoxxCollector extends NikeCollector {
   get origin() { return DOXX_ORIGIN; }
   get maxRps() { return 1.5; }           // 11. 11. 2026 (používateľ, voľná ruka): strop 1,5; predvolené ostáva 1,2 (doxx_rps)
   get minCap() { return 0.5; }
-  // Rozdelenie stropu 1,2/s (11. 11. 2026): zoznamy dnes+zajtra každých 15 s (1X2 všetkých zápasov), horúce zápasy (blízko surebetu) každých 15 s,
-  // prvých 15 hľadaných po 45 s, ďalších 45 po 4 min, ostatné po 6 min (pri plnom zozname sa všetko okrem horúcich úmerne natiahne). Všetko ide jedným radom (next), žiadne súbežné slučky.
+  // Rozdelenie stropu 1,2/s (11. 11. 2026): zoznamy dnes+zajtra každých 15 s (1X2 všetkých zápasov), horúce zápasy (blízko surebetu) každých 15 s
+  // – najviac `hotLimit` (štvrtina stropu, pri 1,2/s päť zápasov) –, prvých 15 hľadaných po 45 s, ďalších 45 po 4 min, ostatné po 6 min
+  // (pri plnom zozname sa všetko okrem horúcich úmerne natiahne). Všetko ide jedným radom (next), žiadne súbežné slučky.
   get hotSec() { return 15; }
   goal(i) { return i < 15 ? 45 : i < 60 ? 240 : 360; }      // ostatné pod 10 min: server staršie záznamy (INGEST_MAX_AGE_MIN) nepoužije
   get K() { return 1; }                              // nikdy dve požiadavky naraz
@@ -49,6 +50,11 @@ export class DoxxCollector extends NikeCollector {
   trim(r, data) { return trimDoxx(data); }
   detailPath(id) { return detailReq(id); }
   opts(c) { return {rps: c.doxx_rps || 1.2, roundSec: c.doxx_round_sec || 15, hours: c.doxx_hours}; }
+  // Horúce zápasy zo plánu: najviac toľko, koľko sa pri danom tempe stihne za `hotSec` (štvrtina
+  // stropu). Bez stropu si 60 horúcich vezme celý rad a ostatné zápasy prepadnú cez MAX_AGE:
+  // simulácia 467 zápasov pri 1,2/s dala 25 % čerstvých (p90 medzera 2109 s), so stropom 78 %
+  // (p90 825 s). Ostatné "horúce" idy idú ďalej bežným cieľom podľa poradia v pláne.
+  get hotLimit() { return Math.max(2, Math.round(this.rate * this.hotSec / 4)); }
   constructor(d) { super(d); this.listAtBy = {}; }
   // Jeden rad práce namiesto súbežných slučiek: vždy sa vyberie to, čo najviac mešká voči svojmu cieľu (vek / cieľový interval).
   next() {
@@ -56,7 +62,7 @@ export class DoxxCollector extends NikeCollector {
     const lists = ['TD', 'TM'];
     if (this.hours > 48) { const d2 = new Date(n * 1000); d2.setHours(0, 0, 0, 0); d2.setDate(d2.getDate() + 2); lists.push(ymd(d2)); }
     lists.forEach((date, k) => { const goal = k < 2 ? this.roundSec : 300, age = n - (this.listAtBy[date] || 0); if (age >= goal) jobs.push([age / goal + 1, 'list', date]); });   // +1: splatný zoznam má prednosť
-    const hot = new Set(this.hot());
+    const hot = new Set(this.hot().slice(0, this.hotLimit));
     for (const id of hot) if (this.due(id, this.hotSec)) jobs.push([1 + Math.min(50, (n - (this.lastDetail.get(id) || 0)) / this.hotSec), 'detail', id]);   // +1: horúce majú prednosť ako zoznamy
     this.wanted().forEach((id, i) => { if (!hot.has(id) && this.due(id, this.goal(i))) jobs.push([Math.min(50, (n - (this.lastDetail.get(id) || 0)) / this.goal(i)), 'detail', id]); });
     jobs.sort((a, b) => b[0] - a[0]);

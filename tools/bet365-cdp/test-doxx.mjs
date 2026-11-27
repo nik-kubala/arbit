@@ -93,4 +93,31 @@ assert.equal(new DoxxCollector(world(handler, {state: {cap: 0.1}}).d).rate, 0.5)
   assert.ok(r.rest >= 140, 'aj ostatné sa obnovujú: ' + r.rest);
   assert.ok(r.restAvg <= 570, 'ostatné pod 10 min (server staršie nepoužije): ' + r.restAvg);
 }
+// Strop horúcich: plán pošle 60 horúcich (cdp_source.plan = prvých 60 podľa štartu), ale pri 1,2/s
+// sa za 15 s stihne len štvrť stropu (hotLimit = 5). Bez stropu si horúce vezmú celý rad a ostatné
+// zápasy prepadnú cez MAX_AGE (600 s) – simulácia 467 zápasov: 25 % čerstvých, p90 medzera 2109 s;
+// so stropom 78 % a p90 825 s (60 min, rovnaký plán aj tempo).
+{
+  const sim = world(async (path, body, ww) => { ww.t += path === '/offer/GetOfferList' ? 1.2 : 0.35; return path === '/offer/GetOfferList' ? list : det(body.eventId); });
+  const ids = Array.from({length: 467}, (_, i) => String(1000 + i)), hot = ids.slice(0, 60);
+  const col = new DoxxCollector(sim.d);
+  const t0 = sim.t;
+  sim.plan = {at: sim.t, wanted: {doxxbet: ids}, hot: {doxxbet: hot}};
+  const origNow = sim.d.now; sim.d.plan = () => ({...sim.plan, at: origNow()});
+  assert.equal(col.hotLimit, 5, 'štvrtina stropu 1,2/s na 15 s = 5 zápasov');
+  await col.run(() => sim.t - t0 >= 3600);
+  const times = {};
+  for (const x of sim.calls) if (x.body.eventId) (times[x.body.eventId] = times[x.body.eventId] || []).push(x.t);
+  const avg = k => times[k] && times[k].length > 1 ? (times[k].at(-1) - times[k][0]) / (times[k].length - 1) : Infinity;
+  const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+  const all = ids.map(avg).sort((a, b) => a - b), q = p => all[Math.min(all.length - 1, Math.floor(all.length * p))];
+  const r = {rate: sim.calls.length / (sim.t - t0), hotTop: mean(hot.slice(0, 5).map(avg)), hotBeyond: mean(hot.slice(5, 20).map(avg)),
+    seen: ids.filter(k => times[k]).length, med: q(0.5), p90: q(0.9), worst: q(1)};
+  console.log('simulácia stropu horúcich 60 min:', JSON.stringify(Object.fromEntries(Object.entries(r).map(([k, v]) => [k, +v.toFixed(1)]))));
+  assert.ok(r.rate <= 1.2 && sim.maxBusy === 1, 'tempo a jeden rad ostávajú');
+  assert.ok(r.hotTop <= 70, 'prvých 5 horúcich do ~1 min: ' + r.hotTop.toFixed(0));
+  assert.ok(r.hotBeyond >= 3 * r.hotTop, 'šiesty a ďalší horúci už bežným tempom: ' + r.hotBeyond.toFixed(0));
+  assert.equal(r.seen, ids.length, 'každý hľadaný zápas sa aspoň raz obnovil');
+  assert.ok(r.p90 <= 900, 'p90 medzera pod max_age 600 s s rezervou: ' + r.p90.toFixed(0));
+}
 console.log('doxx: všetky testy prešli ✅');

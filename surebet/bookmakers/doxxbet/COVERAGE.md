@@ -85,8 +85,9 @@ len hlavný trh, `Fixture.declared_markets = SideBet + 1`), preto „Zápasy len
 PREMATCH: menu deklaruje 1 346 udalostí / 24 športov, globálny zoznam nesie 1 346 riadkov (1 212 PREMATCH
 + 134 LIVE) – zhoda po športoch, viď „Audit záznamu podľa športov“. Detail-hokej 99 trhov. Zoznamy nie sú
 detailné pokrytie (len hlavný trh). LIVE: CDP nezbiera (`live=0` + PREMATCH filter). Dôkaz úplnosti
-katalógu na úrovni trhov nie je; `Coverage.complete=False`. Živý rebrík doxx.mjs (40 min simulácia, 200 zápasov)
-dokázal udržiavať hot ≤20 s a ostatné ≤10 min pri 1,2/s, ale to je simulovaná, nie živá kapacita.
+katalógu na úrovni trhov nie je; `Coverage.complete=False`. Živý rebrík doxx.mjs (40 min simulácia, 200 zápasov,
+5 horúcich) udržal hot ≤20 s a ostatné ≤10 min pri 1,2/s; pri 467 zápasoch a 60 horúcich to neplatilo
+(pozri „Čerstvosť a obnova“) – simulované, nie živá kapacita.
 
 Hodnoty, ktorými sa nedá vysvetliť živé meranie (442 zbieraných udalostí vs. 208–220 spôsobilých), sú
 v zázname merateľné len ako mechanizmus: spôsobilosť vyžaduje otvorený, nezačatý zápas s dvoma účastníkmi
@@ -110,8 +111,14 @@ LIVE: CDP nezbiera; natívna vetva by mohla, ale nie je na tejto ceste (`INFO.li
 
 ## Čerstvosť a obnova
 
-`max_age=600 s` (PREMATCH vetva branchu). Zoznamy ~15 s, hot detaily 15 s, ďalší 45 s/4 min/6 min
-(doxx.mjs rebrík). Obnova pri výpadku: nová snímka (resync), staršia capture neprepíše novšiu.
+`max_age=600 s` (PREMATCH vetva branchu). Zoznamy ~15 s, hot detaily 15 s – najviac `hotLimit`
+(štvrtina stropu, pri 1,2/s päť zápasov; plán posiela 60 horúcich) –, ďalší 45 s/4 min/6 min
+(doxx.mjs rebrík). Simulácia 467 zápasov pri 1,2/s (60 min): bez stropu horúcich 25 % zápasov
+s detailom mladším ako 600 s (p90 medzera 2109 s), so stropom 78 % (p90 825 s); pri nasadenom
+`doxx_rps=1` 57 % → 72 %. Čerstvosť teda limituje strop a počet zápasov, nie rebrík.
+Pri 467 zápasoch a 1,2/s sa do 600 s zmestí len `rate × 600 s ≈ 720` obnovení, t. j. rebrík
+45 s/240 s pre prvých 60 zápasov už berie čas ostatným. Obnova pri výpadku: nová snímka (resync),
+staršia capture neprepíše novšiu.
 Testy: `test_cdp_stale_capture_does_not_overwrite_newer`, `test_cdp_plan_wanted_hot_and_resync`,
 `test_cdp_finished_matches_pruned_and_not_planned` (zápas začatý 6 h+ pred najnovším capture zmizne
 z cache aj z plánu, delta nesie `removed`).

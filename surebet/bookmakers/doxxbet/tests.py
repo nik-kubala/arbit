@@ -292,6 +292,122 @@ def test_cdp_detail_overwrites_overview_not_reverse():
     assert len(future) in (0, 1) and src._fixtures["1"][1].complete
 
 
+def _future_detail() -> dict:
+    """Detail hokejového zápasu posunutý do budúcnosti (záznam v `fixtures/` je LIVE)."""
+    raw = load("detail-hockey")[0]["data"]
+    raw["Event"] = dict(raw["Event"], LiveBetting="N", EventDate="2026-12-01T18:00:00")
+    return raw
+
+
+def _list_body(raw: dict, *, price: float | None = None, suspended: bool = False) -> dict:
+    """Telo `GetOfferList` pre jeden zápas: natívne polia eventu v každom riadku (CT_F), trh 'Výsledok'.
+
+    `suspended=True` = natívny trh je suspendovaný a bez kurzov (tak ho vracia prehľad).
+    """
+    body = {k: copy.deepcopy(v) for k, v in raw.items() if k != "Event"}
+    fields = {k: raw["Event"][k] for k in ("EventID", "EventName", "EventDate", "BetradarSportID",
+                                           "LiveBetting", "RegionID", "LeagueCupID", "SportID")}
+    rows = [dict(row, **fields) for row in body["EventChanceTypes"].values()
+            if row.get("ChanceTypeName") == "Výsledok"]
+    assert len(rows) == 1, "prehľad nesie práve trh 'Výsledok'"
+    keep = str(rows[0]["EventChanceTypeID"])
+    if suspended:
+        rows = [dict(rows[0], EventChanceTypeStatus="suspended")]
+    body["EventChanceTypes"] = rows
+    odds = [o for o in body["Odds"] if str(o["EventChanceTypeID"]) == keep]
+    body["Odds"] = [] if suspended else [dict(o, OddsRate=price) for o in odds] if price else odds
+    return body
+
+
+def _detail_item(raw: dict, at: float) -> dict:
+    return _item("/offer/GetOfferEventDetail", {"eventId": raw["Event"]["EventID"]}, raw, at=at)
+
+
+def _list_item(body: dict, at: float) -> dict:
+    return _item("/offer/GetOfferList", NATIVES["list_body"], body, at=at)
+
+
+def test_cdp_newer_list_keeps_detail_markets():
+    """Novší prehľad obnoví ceny hlavných trhov, ale nesmie odobrať trhy, ktoré potvrdil detail.
+
+    Reálny prehľad GetOfferList nesie len 'Výsledok' (1X2) – pri prepise celého zápasu by každý
+    cyklus zoznam/detail vyrobil `market_removed` + `market_new` pre každý hlboký trh
+    (25. 11. 2026: 149 520 odstránení za 7 h, 96 % trhov re-created).
+    """
+    raw = _future_detail()
+    eid, keep = raw["Event"]["EventID"], str(_list_body(raw)["EventChanceTypes"][0]["EventChanceTypeID"])
+    src = CaptureSource(clock=lambda: 1_000_000.0)
+    assert src.accept(_detail_item(raw, 1_000_000.0)) is None
+    detail_fx, = src.collect()[0].fixtures
+    assert len(detail_fx.markets) > 50 and detail_fx.complete
+    assert src.accept(_list_item(_list_body(raw, price=4.44), 1_000_015.0)) is None
+    delta, = src.collect()
+    assert delta.removed == ()
+    fx, = delta.fixtures
+    markets = {m.id: m for m in fx.markets}
+    assert len(fx.markets) == len(detail_fx.markets), "trhy detailu ostávajú"
+    assert fx.complete and fx.confirmed_at == 1_000_015.0, "zápas potvrdil novší prehľad"
+    refreshed = markets[keep]
+    assert refreshed.confirmed_at == 1_000_015.0 and refreshed.selections[0].price == 4.44
+    other = next(m for m in fx.markets if m.id != keep and not m.id.endswith("/double"))
+    assert other.confirmed_at == 1_000_000.0, "trh, ktorý prehľad nepriniesol, si drží svoj čas"
+    assert [s.id for s in other.selections] == [s.id for m in detail_fx.markets if m.id == other.id
+                                                for s in m.selections]
+
+
+def test_cdp_suspended_list_market_suspends_derived_double():
+    """Suspendovaný natívny trh v prehľade suspenduje aj odvodený dvojtip (`<id>/double`).
+
+    Prehľad suspendovaný trh vráti bez kurzov, takže `mapping` z neho vyrobí len základné ID
+    (dvojtip sa delí z kurzov). Bez prenosu stavu na odvodené trhy ostane `<id>/double` otvorený
+    s pôvodnými kurzami a most ich používa až do expirácie. Ceny sa pritom neomladzujú.
+    """
+    raw = _future_detail()
+    keep = str(_list_body(raw)["EventChanceTypes"][0]["EventChanceTypeID"])
+    double_id = f"{keep}/double"
+    src = CaptureSource(clock=lambda: 1_000_000.0)
+    assert src.accept(_detail_item(raw, 1_000_000.0)) is None
+    detail_fx, = src.collect()[0].fixtures
+    before = next(m for m in detail_fx.markets if m.id == double_id)
+    assert before.status == OPEN and before.selections, "detail nesie otvorený dvojtip s kurzami"
+    assert src.accept(_list_item(_list_body(raw, suspended=True), 1_000_015.0)) is None
+    fx, = src.collect()[0].fixtures
+    markets = {m.id: m for m in fx.markets}
+    assert markets[keep].status == SUSPENDED, "základný trh je suspendovaný"
+    double = markets[double_id]
+    assert double.status == SUSPENDED, "suspendovaný natívny trh suspenduje aj dvojtip"
+    assert double.confirmed_at == 1_000_000.0, "staré ceny sa nesmú znova potvrdiť"
+    assert [s.price for s in double.selections] == [s.price for s in before.selections]
+
+
+
+def test_cdp_late_detail_removes_market_and_keeps_newer_list_prices():
+    """Detail, ktorý príde po novšom prehľade (requeue), platí pre množinu trhov.
+
+    Detail t=10, prehľad t=20, oneskorený detail t=15: staršie pravidlo zahodilo detail t=15 celý,
+    takže trh, ktorý ním stávkovka prestala ponúkať, ostal exportovaný z t=10. Novšie ceny z prehľadu
+    (t=20) sa pritom nesmú prepísať detailom t=15.
+    """
+    raw = _future_detail()
+    keep = str(_list_body(raw)["EventChanceTypes"][0]["EventChanceTypeID"])
+    gone = next(row for key, row in raw["EventChanceTypes"].items() if str(key) != keep)
+    gone_id = str(gone["EventChanceTypeID"])
+    later = copy.deepcopy(raw)                      # detail t=15 už ten trh neponúka
+    later["EventChanceTypes"] = {k: v for k, v in later["EventChanceTypes"].items() if k != gone_id}
+    later["Odds"] = [b for b in later["Odds"] if str(b["EventChanceTypeID"]) != gone_id]
+    src = CaptureSource(clock=lambda: 1_000_000.0)
+    assert src.accept(_detail_item(raw, 1_000_000.0)) is None
+    assert gone_id in {m.id for m in src.collect()[0].fixtures[0].markets}
+    assert src.accept(_list_item(_list_body(raw, price=4.44), 1_000_020.0)) is None
+    assert src.accept(_detail_item(later, 1_000_015.0)) is None          # requeue: prišiel neskôr
+    delta, = src.collect()
+    fx, = delta.fixtures
+    markets = {m.id: m for m in fx.markets}
+    assert gone_id not in markets, "detail t=15 dokázal, že trh už nie je v ponuke"
+    assert markets[keep].selections[0].price == 4.44, "novšie ceny z prehľadu ostávajú"
+    assert fx.confirmed_at == 1_000_020.0, "zápas je potvrdený najnovším pozorovaním"
+
+
 def test_cdp_trimmed_detail_rejected():
     """trimDoxx zahadzuje Event.SportID/LiveBetting – taký detail sa odmieta, nie nerešpektuje."""
     trimmed = copy.deepcopy(native())
