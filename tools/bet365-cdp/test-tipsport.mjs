@@ -114,6 +114,54 @@ assert.equal(await c.run(() => false), 'page');
   assert.ok(r.rate <= 1); assert.equal(r.maxBusy, 1);
   assert.ok(r.list <= 36 && r.hot <= 40 && r.top15 <= 80 && r.mid <= 420, JSON.stringify(r));
 }
+// 25. 11. 2026: 342 chýb pred 429 – neúspešný detail sa nesmie opakovať každých 5 s.
+// Zápas, ktorý ponuka už nemá (404/500), inak súvisle žerie rozpočet 1/s a v poradí je stále prvý
+// (má najstarší `lastDetail`). Po chybe musí pauza rásť, inak sa tá istá požiadavka hromadí.
+{
+  const w = world((path, body) => path === LIST_PATH ? offer(body.id, 1)
+    : /\/v3\/matches\/(\d+)/.test(path) ? (/matches\/201/.test(path) ? 500 : det(/matches\/(\d+)/.exec(path)[1])) : 404,
+    {cfg: {tipsport_list_sec: 1000}});
+  w.d.plan = () => ({at: w.t, wanted: {tipsport: ['201', '202']}, hot: {tipsport: []}});
+  const c = new TipsportCollector(w.d), t0 = w.t;
+  await c.run(() => w.t - t0 >= 60);
+  const tries = w.calls.filter(x => x.path === detailPath('201')).length;
+  assert.ok(tries >= 2, 'mŕtvy zápas sa skúsi znova, nie raz (' + tries + ')');
+  assert.ok(tries <= 6, 'po chybe pauza rastie, nie každých 5 s (' + tries + ' pokusov za 60 s)');
+  assert.equal(w.calls.filter(x => x.path === detailPath('202')).length, 1, 'zdravý zápas sa neobnovuje častejšie');
+  assert.ok(c.state().codes['HTTP 500'] >= 1, 'kód chyby je v stave zberača (' + JSON.stringify(c.state().codes) + ')');
+}
+
+// 27. 11. 2026 (kontrola): počítadlo sa nesmie čistiť skôr, než je telo detailu overené, a pauza sa musí
+// rátať od KONCA pokusu. Inak je pauza pri `200 {}` stále 10 s a CDP timeout sa nepočíta vôbec (5 s).
+const spacing = async (handler, ids, span, patchEval) => {
+  const w = world((path, body) => path === LIST_PATH ? offer(body.id, 1) : handler(path, body), {cfg: {tipsport_list_sec: 1000}});
+  if (patchEval) patchEval(w);
+  w.d.plan = () => ({at: w.t, wanted: {tipsport: ids}, hot: {tipsport: []}});
+  const c = new TipsportCollector(w.d), t0 = w.t;
+  await c.run(() => w.t - t0 >= span);
+  const at = w.calls.filter(x => x.path === detailPath(ids[0])).map(x => x.t);
+  return at.slice(1).map((t, i) => +(t - at[i]).toFixed(1));
+};
+{
+  const gaps = await spacing(() => ({}), ['201'], 200);        // 200 bez `match`
+  assert.ok(gaps.length >= 3, 'aspoň tri pokusy (' + JSON.stringify(gaps) + ')');
+  assert.ok(gaps[0] >= 9.9 && gaps[0] <= 12.5, 'prvá pauza 10 s (' + JSON.stringify(gaps) + ')');
+  assert.ok(gaps[1] >= 19 && gaps[1] <= 24, 'druhá pauza 20 s (' + JSON.stringify(gaps) + ')');
+  assert.ok(gaps[2] >= 38 && gaps[2] <= 46, 'tretia pauza 40 s (' + JSON.stringify(gaps) + ')');
+}
+{
+  const gaps = await spacing(() => 200, ['301'], 120, w => {
+    const base = w.d.evalAsync;
+    w.d.evalAsync = async expr => {
+      if (!/matches\/301/.test(expr)) return base(expr);
+      w.calls.push({path: detailPath('301'), body: null, t: w.t}); w.t += 0.12;
+      throw new Error('CDP timeout');
+    };
+  });
+  assert.ok(gaps.length >= 2, 'timeout sa skúsi znova (' + JSON.stringify(gaps) + ')');
+  assert.ok(gaps[0] >= 9.9, 'timeout počíta chybu, pauza 10 s, nie 5 (' + JSON.stringify(gaps) + ')');
+}
+
 // --- bulk pohľady (v3/offer): jeden pohľad = jeden trh všetkých zápasov, len brána/collect_all
 const bulkRaw = view => ({junk: 1, offerSuperSports: [{id: {superSportId: 16}, name: 'Futbal', x: 1, tabs: [
   {matchView: view, offerCompetitionAnnuals: [{name: 'Liga', oppHeaders: ['viac', 'menej'], y: 1, matches: [

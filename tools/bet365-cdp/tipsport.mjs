@@ -4,6 +4,8 @@
 // (10. 11. 2026: pri 2/s Tipsport blokoval), pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min stojí a tempo klesne na 75 %.
 //   zoznam športu: POST /rest/offer/v2/offer?limit=1000 -> všetky zápasy športu s 1 / 10 / 0 / 02 / 2 v jednej odpovedi
 //   detail zápasu: GET /rest/offer/v3/matches/ID -> góly, handicap, oba tímy… (len overenie tipu a spárované zápasy)
+//   neúspešný detail (iný kód než 200) dostane rastúcu pauzu 10/20/40…/900 s, nie nový pokus o 5 s:
+//   25. 11. 2026 bolo pred 429 342 chýb a zápas, ktorý ponuka už nemala, sa pýtal každých 5 s (test-tipsport.mjs).
 //   bulk pohľady (len brána/collect_all): POST /rest/offer/v3/offer?limit=3000 -> jeden trh pre všetky zápasy a športy
 import {siteOff, looksHtml, reportChallenge, gatewayPlan} from './plan.mjs';
 export const TIPSPORT_ORIGIN = 'https://www.tipsport.sk';
@@ -74,9 +76,12 @@ export class TipsportCollector {
     this.cap = Math.min(this.rpsMax, Math.max(0.2, Number(st.cap) || this.rpsMax));
     this.blockedUntil = Number(st.blockedUntil) || 0;
     this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map(); this.verified = new Map();
+    this.fails = new Map();                       // zápas -> chyby za sebou; pauza medzi pokusmi rastie
+    this.failAt = new Map();                      // zápas -> kedy sa pokus skončil (pauza sa ráta od konca)
+    this.reqs = 0;                                // počet skutočne odoslaných požiadaviek
     this.bulkAt = new Map();
     this.counts = {};
-    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, verifies: 0, bulks: 0};
+    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, verifies: 0, bulks: 0, codes: {}};
     this.wrongHost = 0; this.pageFail = 0;
   }
   get rate() { return Math.min(this.cap, this.rpsMax); }
@@ -91,6 +96,7 @@ export class TipsportCollector {
     if (w > 0) await this.d.sleep(w * 1000);
     if (this.blocked()) return null;          // zákaz mohol prísť počas čakania (miestny blok, plán)
     let r;
+    this.reqs++;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen))); }
     catch (e) { this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++; return null; }
     this.last = this.d.now();                 // medzera sa ráta od KONCA požiadavky
@@ -104,8 +110,14 @@ export class TipsportCollector {
       this.d.say && this.d.say('Tipsport: HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(2) + '/s');
       return null;
     }
-    // posledný nečakaný kód ostane v `err` (živý test 25. 11.: 342 chýb pred 429 bez známeho kódu)
-    if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); this.stat.err = 'HTTP ' + r.s; if (r.s === 0) this.pageFail++; return null; }
+    // posledný nečakaný kód ostane v `err`; `codes` ich počíta, aby bol pri ďalšej blokácii vidieť kód
+    // (živý test 25. 11.: 342 chýb pred 429 a nikto nevedel, aký kód to bol)
+    if (r.s !== 200) {
+      this.stat.fail++; this.stat.lastFail = this.d.now(); this.stat.err = 'HTTP ' + r.s;
+      this.stat.codes['HTTP ' + r.s] = (this.stat.codes['HTTP ' + r.s] || 0) + 1;
+      if (r.s === 0) this.pageFail++;
+      return null;
+    }
     let data;
     try { data = JSON.parse(r.t); }
     catch (_) { this.stat.fail++; if (looksHtml(r.t)) await reportChallenge(this.d, TIPSPORT_ORIGIN); return null; }
@@ -125,8 +137,15 @@ export class TipsportCollector {
   async detail(id) {
     id = String(id);
     this.attempt.set(id, this.d.now());
+    const sent = this.reqs;
     const data = await this.get(detailPath(id));
-    if (!data || !data.match) return null;
+    if (!data || !data.match) {
+      // Chyba sa počíta až po skončení pokusu (pomalá odpoveď nesmie pauzu zožrať) a po overení tela:
+      // `200 {}` bez `match` je tiež neúspech, rovnako CDP timeout – inak by sa pýtal každých 5 s.
+      if (this.reqs > sent) { this.fails.set(id, Math.min(8, (this.fails.get(id) || 0) + 1)); this.failAt.set(id, this.d.now()); }
+      return null;
+    }
+    this.fails.delete(id); this.failAt.delete(id);
     this.lastDetail.set(id, this.d.now()); this.stat.details++;
     await this.d.upload({url: TIPSPORT_ORIGIN + '/rest/offer/v3/matches/' + id, body: null, data: this.collectAll ? data : trimDetail(data), captured_at: this.d.now()});
     return data;
@@ -147,7 +166,14 @@ export class TipsportCollector {
     const w = p[kind];
     return Array.isArray(w && w.tipsport) ? [...new Set(w.tipsport.map(String))].filter(x => /^\d+$/.test(x)) : [];
   }
-  due(id, sec) { const n = this.d.now(); return n - (this.lastDetail.get(id) || 0) >= sec && n - (this.attempt.get(id) || 0) >= 5; }
+  // Pauza medzi pokusmi rastie s chybami za sebou: 10, 20, 40 … 900 s a ráta sa od KONCA neúspešného
+  // pokusu. Bez toho sa mŕtvy zápas (najstarší `lastDetail`, preto stále prvý v poradí) pýtal každých 5 s
+  // a mazal rozpočet 1/s.
+  due(id, sec) {
+    const n = this.d.now(), k = String(id), fails = this.fails.get(k) || 0;
+    const wait = fails ? Math.min(900, 5 * 2 ** fails) : 5;
+    return n - (this.lastDetail.get(id) || 0) >= sec && n - (this.failAt.get(k) ?? this.attempt.get(id) ?? 0) >= wait;
+  }
   // Čo je teraz najdôležitejšie: 1. overenie tipu pred odoslaním, 2. zoznam športu, 3. bulk pohľady (brána/collect_all),
   // 4. zápasy blízko surebetu, 5. ostatné spárované zápasy.
   next() {
@@ -186,7 +212,7 @@ export class TipsportCollector {
       else { const ok = await this.detail(job[1]); if (job[0] === 'verify' && ok) this.stat.verifies++; }
     } catch (e) { this.stat.err = String(e && e.message || e).slice(0, 80); }
     this.stat.rounds++;
-    for (const m of [this.lastDetail, this.attempt, this.verified]) while (m.size > 5000) m.delete(m.keys().next().value);
+    for (const m of [this.lastDetail, this.attempt, this.verified, this.fails, this.failAt]) while (m.size > 5000) m.delete(m.keys().next().value);
     return true;
   }
   state() {
@@ -194,7 +220,7 @@ export class TipsportCollector {
     return {site: 'tipsport', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
       blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
-      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
+      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || '', codes: s.codes};
   }
   async run(stopped) {
     let stateAt = 0;

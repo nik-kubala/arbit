@@ -215,6 +215,15 @@ def save_capture(item: dict) -> bool:
             rows = [r for r in cur.get(book, []) if isinstance(r, dict) and time.time() - r.get("at", 0) < 120
                     and r.get("tab") != str(data.get("tab"))[:20]]
             keep = {k: v for k, v in data.items() if isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 80)}
+            # 27. 11. 2026: počty podľa kódu (`codes`) sú malý slovník; bez neho starý panel stratí práve to,
+            # prečo sa zber zastavil (25. 11.: 342 chýb a neznámy kód). Iný slovník sa neukladá.
+            codes = data.get("codes")
+            if isinstance(codes, dict):
+                bounded = {k[:20]: v for k, v in list(codes.items())[:8]
+                           if isinstance(k, str) and 0 < len(k) <= 20
+                           and type(v) is int and 0 <= v <= 10 ** 9}
+                if bounded:
+                    keep["codes"] = bounded
             rows.append(dict(keep, at=time.time(), tab=str(data.get("tab"))[:20]))
             cur[book] = rows[-6:]
             f.write_text(json.dumps(cur), encoding="utf-8")

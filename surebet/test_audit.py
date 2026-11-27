@@ -119,6 +119,23 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(len(found),1)
         self.assertEqual({l.bookmaker for l in found[0].legs},{'GoodA','GoodB'})
 
+    def test_collector_state_keeps_bounded_error_codes(self):
+        """Počty podľa kódu (`codes`) nesú dôvod blokácie; starý panel ich nesmie ticho zahodiť."""
+        now=time.time()
+        with tempfile.TemporaryDirectory() as d,patch.object(ext,"ROOT",Path(d)),patch.object(ext.time,"time",return_value=now):
+            url="https://www.tipsport.sk/__surebet_state"
+            state={"site":"tipsport","tab":"automat","ok":5,"fail":10,"codes":{"HTTP 500":7,"HTTP 404":3}}
+            self.assertTrue(ext.save_capture({"url":url,"data":state}))
+            stored=json.loads((Path(d)/"collector_state.json").read_text())["tipsport"][-1]
+            self.assertEqual(stored["codes"],{"HTTP 500":7,"HTTP 404":3})
+            self.assertEqual((stored["ok"],stored["fail"]),(5,10))
+            # cudzí alebo nezmyselný slovník sa neuloží (nič nespadne, nič sa nenafúkne)
+            junk={"site":"tipsport","tab":"automat","pad":{},
+                  "codes":{"HTTP 500":"x","":1,"k"*40:2,"HTTP 429":True}}
+            self.assertTrue(ext.save_capture({"url":url,"data":junk}))
+            stored=json.loads((Path(d)/"collector_state.json").read_text())["tipsport"][-1]
+            self.assertNotIn("codes",stored); self.assertNotIn("pad",stored)
+
     def test_one_bad_tipsport_cell_does_not_discard_other_prices(self):
         data={"match":{"nameFull":"A - B","eventTables":[{"name":"Výsledok zápasu","boxes":[{"cells":[
             {"oppNumber":"1","odd":2.1},{"oppNumber":"0","odd":"invalid"},
