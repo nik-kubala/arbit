@@ -378,6 +378,10 @@ ARB_CHECK_EVERY = max(0, int(os.getenv("ARB_CHECK_EVERY", "50")))
 # hrany grafu, komponent = celý šport). MATCH_CHECK_EVERY = každý N-tý resolve porovná s plným; 0 = bez kontroly.
 MATCH_INCREMENTAL = os.getenv("MATCH_INCREMENTAL", "1") == "1"
 MATCH_CHECK_EVERY = max(0, int(os.getenv("MATCH_CHECK_EVERY", "20")))
+# 27. 11. 2026: automatický úplný GC (generácia 2) prechádza všetky dlhožijúce objekty (zápasy, kurzy, pamäte enginu) –
+# 100 kníh: 4–5 s na zber, ~1× za sken, nájdený cyklický odpad 0 (docs/incremental-engine.md). Trvalý scanner ho preto
+# robí sám raz za GC_FULL_SEC (generácie 0/1 ostávajú automatické); 0 = predvolené správanie Pythonu.
+GC_FULL_SEC = max(0.0, float(os.getenv("GC_FULL_SEC", "600")))
 # Hybrid "v tieni" (10. 11.): bežný sken ostáva nezmenený (Fortuna/DOXXbet z Chrome), vedľa neho sa z rovnakých dát
 # spočíta aj hybrid (PulseScore + Chrome) a porovná sa, čo by našiel navyše/menej. Nič sa neposiela.
 HYBRID_SHADOW = os.getenv("HYBRID_SHADOW", "0") == "1"

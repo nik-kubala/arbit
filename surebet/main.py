@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import os
@@ -3239,6 +3240,9 @@ def main():
     global _FEED
     feed = None if args.once else BackgroundFeed(providers)
     _FEED = feed
+    if config.GC_FULL_SEC:
+        gc.set_threshold(*gc.get_threshold()[:2], 1_000_000)   # gen2 automaticky prakticky nikdy, ručne nižšie
+    last_gc = time.time()
     while True:
         started = time.time()
         try:
@@ -3263,6 +3267,11 @@ def main():
             break
         elapsed = time.time() - started
         (log.warning if elapsed > 60 else log.debug)("Sken trval %.1f s", elapsed)
+        if config.GC_FULL_SEC and time.time() - last_gc >= config.GC_FULL_SEC:
+            t0 = time.perf_counter()
+            found = gc.collect()
+            last_gc = time.time()
+            log.info("Úplný GC: %d nedosiahnuteľných objektov, %.2f s", found, time.perf_counter() - t0)
         time.sleep(max(0, 3 - elapsed))           # najviac 1 sken za 3 s
         feed.wait(max(0, config.INTERVAL_SEC - (time.time() - started)))   # nové dáta = sken hneď
     if args.once:

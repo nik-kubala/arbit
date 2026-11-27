@@ -20,6 +20,7 @@ Beží len lokálne, žiadna sieť. Každá veľkosť ide v samostatnom procese 
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
@@ -421,7 +422,8 @@ def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes:
                                     for x in out],
                        "invalid": [dict(x.invalid) for x in out if not isinstance(x, list)]}
     if engine is not None:
-        dig["memo"] = {"entries": len(engine.memo), "hits": engine.hits, "misses": engine.misses,
+        dig["memo"] = {"entries": len(engine.memo), "size": engine.size, "sigs": len(engine.sigs),
+                       "hits": engine.hits, "misses": engine.misses,
                        "uncached": engine.uncached, "unit_hits": engine.unit_hits, "unit_misses": engine.unit_misses,
                        "sig_hits": engine.sig_hits, "sig_misses": engine.sig_misses}
         engine.hits = engine.misses = engine.uncached = engine.unit_hits = engine.unit_misses = 0
@@ -448,13 +450,28 @@ def _owned(sources: list[list[Event]], shard: tuple[int, int]) -> set[str]:
     return own[i]
 
 
+_GC = [0.0, 0.0]                  # [začiatok zberu, súčet času všetkých zberov GC v s]
+
+
+def _gc_cb(phase: str, _info: dict) -> None:
+    if phase == "start":
+        _GC[0] = time.perf_counter()
+    else:
+        _GC[1] += time.perf_counter() - _GC[0]
+
+
 def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomputes: int,
             legacy: bool = False, engine: str = "full", frac: float | None = None, heartbeat: float = 0.0,
             advance: float = 0.0, churn: float = 0.0, match: bool = True, fracs: list[float] | None = None,
-            shard: tuple[int, int] | None = None, rows: bool = False, outage: int | None = None) -> dict:
+            shard: tuple[int, int] | None = None, rows: bool = False, outage: int | None = None,
+            gc_every: int = 0) -> dict:
     """`fracs` = podiel zmenených zápasov pre cykly 1, 2, … (namiesto jedného `frac`); `shard` = (i, n):
     worker spracuje len svoje športy (zdroje generuje a mení celé, aby postupnosť zmien bola rovnaká);
-    `outage` = index knihy, ktorej zdroj v cykle 2 vypadne (prázdny) a v cykle 3 sa vráti celý."""
+    `outage` = index knihy, ktorej zdroj v cykle 2 vypadne (prázdny) a v cykle 3 sa vráti celý;
+    `gc_every` > 0 = ako GC_FULL_SEC v scanneri: generácia 2 len ručne po každom `gc_every`-tom cykle."""
+    gc.callbacks.append(_gc_cb)
+    if gc_every:
+        gc.set_threshold(*gc.get_threshold()[:2], 1_000_000)
     t0 = time.perf_counter()
     sources = gen(books, seed, scale, live, legacy)
     gen_s = time.perf_counter() - t0
@@ -483,11 +500,18 @@ def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomp
         view = sources if own is None else [[e for e in s if e.sport in own] for s in sources]
         if outage is not None and c == 2:
             view = [[] if i == outage else s for i, s in enumerate(view)]
+        g0 = _GC[1]
         times, dig = cycle(view, live, silent, recomputes, memo, now, diff=engine == "diff", match=mm, rows=rows)
+        if gc_every and (c + 1) % gc_every == 0:
+            t0 = time.perf_counter()
+            gc.collect()
+            times["total"] = round(times["total"] + (time.perf_counter() - t0) * 1000, 1)
+        times["gc"] = round((_GC[1] - g0) * 1000, 1)
         cyc.append({"times_ms": times, "digest": dig, "rss_mib": _rss_mib(), "rss_now_mib": _rss_now_mib(),
                     "frac": fracs[c - 1] if fracs and c else frac if c else None})
     return {"books": books, "seed": seed, "scale": scale, "live": live, "legacy_live": legacy, "recomputes": recomputes,
             "engine": engine, "frac": frac, "fracs": fracs, "heartbeat": heartbeat, "advance": advance, "churn": churn,
+            "gc_every": gc_every,
             "match": bool(mm), "representations": reps, "markets": markets, "quotes": quotes, "gen_s": round(gen_s, 1),
             "shard": list(shard) if shard else None, "sports": sorted(own) if own is not None else None,
             "rss_after_gen_mib": rss0, "rss_now_after_gen_mib": rss_gen, "peak_rss_mib": _rss_mib(), "cycles": cyc}
@@ -585,6 +609,8 @@ def main(argv=None) -> int:
     ap.add_argument("--churn", type=float, default=0.0,
                     help="podiel zápasov so zmenenou identitou za cyklus (preložený, premenovaný, zmiznutý/nový)")
     ap.add_argument("--outage-book", type=int, help="index knihy, ktorej zdroj v cykle 2 vypadne a v cykle 3 sa vráti")
+    ap.add_argument("--gc-full-every", type=int, default=0,
+                    help="generácia 2 GC len ručne po každom N-tom cykle (ako GC_FULL_SEC v scanneri); 0 = Python")
     a = ap.parse_args(argv)
     if a.compare:
         return compare(*a.compare)
@@ -596,6 +622,7 @@ def main(argv=None) -> int:
     fwd += (["--fracs", a.fracs] if a.fracs else []) + (["--live"] if a.live else [])
     fwd += (["--legacy-live"] if a.legacy_live else []) + (["--outage-book", str(a.outage_book)]
                                                          if a.outage_book is not None else [])
+    fwd += ["--gc-full-every", str(a.gc_full_every)]
     # pevný hash seed: pôvodný matcher (18f69f0) mal v LIVE legacy poradie kandidátov z množiny reťazcov
     env = {**os.environ, "PYTHONHASHSEED": "0"}
     if a.shards:
@@ -623,7 +650,8 @@ def main(argv=None) -> int:
         return 0
     shard = tuple(int(x) for x in a.shard.split("/")) if a.shard else None
     r = run_one(a.books, a.seed, a.scale, cycles, a.live or a.legacy_live, a.recomputes, a.legacy_live,
-                a.engine, a.frac, a.heartbeat, a.advance, a.churn, not a.no_match, fracs, shard, a.rows, a.outage_book)
+                a.engine, a.frac, a.heartbeat, a.advance, a.churn, not a.no_match, fracs, shard, a.rows, a.outage_book,
+                a.gc_full_every)
     c = r["cycles"]
     print(f"books={r['books']} live={r['live']} reps={r['representations']} markets={r['markets']} "
           f"quotes={r['quotes']} gen={r['gen_s']}s peakRSS={r['peak_rss_mib']}MiB engine={r['engine']}")
