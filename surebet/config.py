@@ -373,6 +373,11 @@ MATCH_TIER3_SHADOW = os.getenv("MATCH_TIER3_SHADOW", "0") == "1"
 ARB_INCREMENTAL = os.getenv("ARB_INCREMENTAL", "1") == "1"
 ARB_INCREMENTAL_LIVE = os.getenv("ARB_INCREMENTAL_LIVE", "0") == "1"
 ARB_CHECK_EVERY = max(0, int(os.getenv("ARB_CHECK_EVERY", "50")))
+# Inkrementálne párovanie prematch (incremental_match.MatchMemo): trvalý graf kandidátov, prepáruje sa len komponent
+# so zmenenou identitou zápasu; výsledok = plný resolve. LIVE vždy plný resolve (všetky LIVE dvojice v okne sú
+# hrany grafu, komponent = celý šport). MATCH_CHECK_EVERY = každý N-tý resolve porovná s plným; 0 = bez kontroly.
+MATCH_INCREMENTAL = os.getenv("MATCH_INCREMENTAL", "1") == "1"
+MATCH_CHECK_EVERY = max(0, int(os.getenv("MATCH_CHECK_EVERY", "20")))
 # Hybrid "v tieni" (10. 11.): bežný sken ostáva nezmenený (Fortuna/DOXXbet z Chrome), vedľa neho sa z rovnakých dát
 # spočíta aj hybrid (PulseScore + Chrome) a porovná sa, čo by našiel navyše/menej. Nič sa neposiela.
 HYBRID_SHADOW = os.getenv("HYBRID_SHADOW", "0") == "1"

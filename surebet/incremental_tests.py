@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import arbitrage, settlement_rules
 from .incremental import ArbMemo
+from .incremental_match import MatchMemo, resolution_view
 from .matcher import resolve
 from .models import Event, ProvisionalGroup, Quote
 
@@ -68,6 +69,10 @@ class World:
         self.confirmed = {b: NOW for b in BOOKS}
         self.offline: set[str] = set()
         self.ids: dict[tuple, str] = {}
+        self.shift: dict[tuple, int] = {}          # (kniha, zápas) -> posun začiatku v minútach (preloženie)
+        self.names: dict[tuple, tuple] = {}        # (kniha, zápas) -> (domáci, hostia) podľa knihy
+        self.refs: dict[tuple, str] = {}           # (kniha, zápas) -> sportradar ID (kotva)
+        self.real = False                          # LIVE so skutočným začiatkom (start_real) / legacy
         self.now = NOW
         for _ in range(30):
             self.add_event()
@@ -110,8 +115,12 @@ class World:
                 e = src.get(i)
                 if e is None:
                     nid = self.ids.get((b, i), str(i))
-                    e = src[i] = Event(f"{b}:{nid}", ev["sport"], "Liga", ev["home"], ev["away"], ev["start"],
-                                       live=live, score="1:0" if live else None)
+                    home, away = self.names.get((b, i), (ev["home"], ev["away"]))
+                    e = src[i] = Event(f"{b}:{nid}", ev["sport"], "Liga", home, away,
+                                       ev["start"] + timedelta(minutes=self.shift.get((b, i), 0)),
+                                       live=live, score="1:0" if live else None, start_real=live and self.real)
+                    if (b, i) in self.refs:
+                        e.refs = {"sportradar": self.refs[(b, i)]}
                 e.add_quote(m, o, Quote(b, p, link=f"https://{b}/{i}", updated=at, expires=at + TTL[b],
                                         ref=f"{b}-{i}"))
             out.append(list(src.values()))
@@ -323,6 +332,151 @@ def _fallback() -> None:
     assert s1 == s2
 
 
+def _mcheck(world: World, mms: dict, label: str, overrides=None, expect_hits=None, seen=None) -> None:
+    """Komponentové párovanie (MatchMemo) == plný resolve: skupiny, členovia, orientácia, kurzy (identita
+    objektov), provizórne skupiny aj rozhodnutia; pri expect_hits sa PREMATCH nesmie párovať znova."""
+    for live in (False, True):
+        src = world.build(live)
+        ref = resolve(src, overrides=overrides)
+        mm = mms[live]
+        misses = mm.misses
+        got = mm.resolve(src, overrides=overrides)
+        assert resolution_view(got) == resolution_view(ref), \
+            f"{label} ({'LIVE' if live else 'PREMATCH'}): komponentové párovanie sa líši od plného resolve"
+        assert mm.mismatches == 0, label
+        if expect_hits is not None and not live:
+            assert (mm.misses == misses) == expect_hits, f"{label}: nové párovanie={mm.misses - misses}"
+        if seen is not None:
+            seen["provisional"] += len(ref.provisional)
+            seen["swapped"] += sum(r == "swapped" for g in ref.confirmed for r in g.orient.values())
+            seen["joined"] += sum(len(g.members) > 1 for g in ref.confirmed)
+
+
+def _match_transitions() -> dict:
+    from . import config
+    world = World(5)
+    mms = {False: MatchMemo(), True: MatchMemo()}
+    seen = {"provisional": 0, "swapped": 0, "joined": 0}
+    chk = lambda label, **kw: _mcheck(world, mms, label, seen=seen, **kw)
+    bk = lambda i, n=0: [b for b in BOOKS if any(k[:2] == (b, i) for k in world.prices)][n]   # kniha so zápasom
+    eid = lambda i, n=0: f"{bk(i, n)}:{world.ids.get((bk(i, n), i), str(i))}"
+    chk("studený štart")
+    chk("nezmenené dáta", expect_hits=True)
+    for k in world.rng.sample(world.keys(), len(world.prices) // 5):
+        world.prices[k] = round(world.prices[k] * 1.05, 2)
+    chk("zmena kurzov bez zmeny identity", expect_hits=True)
+    world.now += 20
+    world.confirmed = {b: world.now for b in BOOKS}
+    chk("heartbeat", expect_hits=True)
+    world.shift[(bk(3), 3)] = 20
+    chk("preložený zápas v jednej knihe", expect_hits=False)
+    world.shift[(bk(3), 3)] = 600
+    chk("zápas preložený o 10 h (rozpad skupiny)")
+    del world.shift[(bk(3), 3)]
+    chk("návrat pôvodného času")
+    world.names[(bk(5, 1), 5)] = (world.events[5]["away"], world.events[5]["home"])
+    chk("prehodené strany (swapped)", expect_hits=False)
+    world.names[(bk(6, 1), 6)] = (world.events[6]["home"] + " B", world.events[6]["away"])
+    world.names[(bk(7, 2), 7)] = ("Alfa7 Mestecko", "Beta7 Dedinka")
+    chk("podobné mená (neisté páry)")
+    world.names[(bk(8), 8)] = (world.events[9]["home"], world.events[9]["away"])
+    chk("mená iného zápasu v inom čase")
+    for n in range(3):
+        world.refs[(bk(10, n), 10)] = "sr:10"
+    world.names[(bk(10, 2), 10)] = ("Gama Mesto", "Delta Obec")
+    chk("kotva spája zápas s inými menami")
+    world.refs[(bk(11), 11)] = world.refs[(bk(11), 12)] = "sr:11"
+    world.refs[(bk(11, 1), 11)] = "sr:11"
+    chk("duplicitná kotva v jednej knihe sa ruší")
+    a, b = eid(13), eid(13, 1)
+    chk("override different", overrides={"|".join(sorted((a, b))): "different"})
+    chk("override same_swapped mimo kandidátov", overrides={"|".join(sorted((a, eid(14)))): "same_swapped"})
+    chk("bez override (zmena kľúča vyprázdni pamäť)")
+    world.events[15]["gone"] = True
+    world.add_event()
+    chk("zmiznutý a nový zápas")
+    world.ids[(bk(16), 16)] = "nove-id"
+    chk("zmenené natívne ID")
+    world.offline.add("NikeSK")
+    chk("výpadok producenta")
+    world.offline.discard("NikeSK")
+    chk("návrat producenta")
+    for i in (2, 3, 5, 10, 17, 18):
+        world.events[i]["live"] = True
+    chk("PREMATCH -> LIVE (legacy bez skutočného začiatku)")
+    world.real = True
+    chk("LIVE so skutočným začiatkom")
+    fb = mms[False].fallbacks
+    dup = next(b for b in BOOKS if {(b, 20), (b, 21)} <= {k[:2] for k in world.prices})
+    world.ids[(dup, 20)] = world.ids.get((dup, 21), "21")
+    chk("duplicitné ID (plné párovanie)")
+    assert mms[False].fallbacks == fb + 1
+    del world.ids[(dup, 20)]
+    old = config.MATCH_TIER3
+    try:
+        config.MATCH_TIER3 = True
+        chk("MATCH_TIER3 (plné párovanie)")
+    finally:
+        config.MATCH_TIER3 = old
+    chk("späť na komponenty")
+    chk("nezmenené dáta po návrate", expect_hits=True)
+    return seen
+
+
+def _match_fuzz(seed: int, steps: int) -> None:
+    world = World(seed)
+    mms = {False: MatchMemo(), True: MatchMemo()}
+    rng = world.rng
+    for step in range(steps):
+        r = rng.random()
+        live = [e for e in world.events if not e["gone"]]
+        b, ev = rng.choice(BOOKS), rng.choice(live)
+        key = (b, ev["i"])
+        if r < .15:
+            world.shift[key] = rng.choice((-60, -20, -10, 10, 20, 90, 600))
+        elif r < .30:
+            world.names[key] = rng.choice(((ev["away"], ev["home"]), (ev["home"] + " B", ev["away"]),
+                                           (ev["home"].upper(), ev["away"]), ("Iny Klub", ev["away"])))
+        elif r < .40:
+            world.refs[key] = rng.choice((f"sr:{ev['i']}", f"sr:{ev['i'] + 1}"))
+        elif r < .50:
+            world.add_event()
+        elif r < .58:
+            ev["gone"] = True
+        elif r < .66:
+            ev["live"] ^= True
+        elif r < .72:
+            world.real = not world.real
+        elif r < .80:
+            world.offline ^= {b}
+        elif r < .86:
+            world.ids[key] = f"z{step}"
+        elif r < .93:
+            for k in rng.sample(world.keys(), len(world.prices) // 10):
+                world.prices[k] = round(max(1.0, world.prices[k] * math.exp(rng.gauss(0, .05))), 2)
+        _mcheck(world, mms, f"párovanie fuzz {seed} krok {step}")
+
+
+def _match_oracle() -> None:
+    """Pokazená pamäť párovania: kontrola proti plnému resolve ju odhalí a vráti plný výsledok."""
+    world = World(5)
+    src = world.build()
+    mm = MatchMemo(check_every=1)
+    ref = resolve(src)
+    assert resolution_view(mm.resolve(src)) == resolution_view(ref)
+    broken = 0
+    for _, _, _, (groups, _) in mm.comps.values():
+        for k, (founder, joins) in enumerate(groups):
+            if joins:
+                groups[k] = (founder, joins[1:])                 # podvrhnutá pamäť: chýba člen
+                broken += 1
+    assert broken, "fixture musí mať spojené skupiny"
+    src = world.build()
+    got = mm.resolve(src)
+    assert mm.mismatches == 1 and resolution_view(got) == resolution_view(resolve(src))
+    assert not mm.comps and not mm.adj
+
+
 def run() -> None:
     world = World(11)
     engines = {False: ArbMemo(), True: ArbMemo()}
@@ -334,6 +488,14 @@ def run() -> None:
     print("incremental: náhodné prechody 2×25 OK")
     _fallback()
     print("incremental: kontrola proti plnému prepočtu a fallback OK")
+    seen = _match_transitions()
+    assert seen["provisional"] and seen["swapped"] and seen["joined"], f"scenár párovania musí pokryť {seen}"
+    print(f"incremental: párovanie po komponentoch == plný resolve ({seen})")
+    for seed in (3, 4):
+        _match_fuzz(seed, 30)
+    print("incremental: párovanie – náhodné prechody 2×30 OK")
+    _match_oracle()
+    print("incremental: párovanie – kontrola proti plnému resolve a fallback OK")
 
 
 if __name__ == "__main__":

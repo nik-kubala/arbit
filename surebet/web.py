@@ -177,6 +177,8 @@ SETTINGS = {
     "ARB_INCREMENTAL": ("Inkrementálna arbitráž prematch – neprepočítavať nezmenené zápasy (1 = zapnuté, 0 = plný prepočet)", "number"),
     "ARB_INCREMENTAL_LIVE": ("Inkrementálna arbitráž LIVE (1 = zapnuté, 0 = plný prepočet; pri častých zmenách nešetrí)", "number"),
     "ARB_CHECK_EVERY": ("Inkrementálna arbitráž – každé N-té hľadanie porovnať s plným prepočtom (0 = bez kontroly)", "number"),
+    "MATCH_INCREMENTAL": ("Inkrementálne párovanie prematch – prepárovať len zápasy so zmenenou identitou (1 = zapnuté, 0 = plný resolve)", "number"),
+    "MATCH_CHECK_EVERY": ("Inkrementálne párovanie – každý N-tý resolve porovnať s plným (0 = bez kontroly)", "number"),
     "DIAG_INTERVAL_SEC": ("Diagnostiky do state.json na pozadí každých X s (0 = vypnuté)", "number"),
     "PROV_QUEUE_MAX": ("Neisté tipy – max. dĺžka fronty doručenia operátorom", "number"),
     "SETTLEMENT_ENFORCED": ("Vynucované pravidlá vyhodnotenia – rozsahy šport:rodina, 1 na riadok (len so schválením vlastníka v settlement_profiles.py)", "list"),

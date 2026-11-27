@@ -27,6 +27,7 @@ from .matcher import member_orientation, merge_sources, resolve
 from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, format_provisional, market_label, reason_sk
 from .tracker import TipTracker
 from .incremental import ArbMemo
+from .incremental_match import MatchMemo
 
 log = logging.getLogger("surebet")
 STATE_FILE = Path("state.json")            # posledný sken – číta ho webový panel
@@ -40,6 +41,7 @@ TRACKER = TipTracker()                     # ako dlho odoslané tipy ešte plati
 MATCH_STORE = None            # trvalý register párovania (WP2.B1/B2); None = vypnutý
 _STORE_WARNED = [False]      # chorý register: upozornenie operátorovi LEN RAZ
 _ARB_ENGINES: dict[bool, ArbMemo] = {}   # inkrementálna arbitráž: jedna pamäť na vlákno skenu (prematch / LIVE)
+_MATCH_MEMO: list[MatchMemo] = []       # inkrementálne párovanie prematch (vlákno prematch skenu)
 
 
 def _arb_engine(live: bool) -> ArbMemo | None:
@@ -50,6 +52,15 @@ def _arb_engine(live: bool) -> ArbMemo | None:
     if eng is None:
         eng = _ARB_ENGINES[live] = ArbMemo(check_every=config.ARB_CHECK_EVERY)
     return eng
+
+
+def _resolve(sources, live: bool, overrides, store):
+    """Párovanie skenu: prematch cez MatchMemo (MATCH_INCREMENTAL), LIVE a vypnuté = plný resolve."""
+    if live or not config.MATCH_INCREMENTAL:
+        return resolve(sources, overrides=overrides, store=store)
+    if not _MATCH_MEMO:
+        _MATCH_MEMO.append(MatchMemo(check_every=config.MATCH_CHECK_EVERY))
+    return _MATCH_MEMO[0].resolve(sources, overrides=overrides, store=store)
 
 
 def store_open() -> None:
@@ -2755,7 +2766,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     if MATCH_STORE:
         _safe(_store_expire, _PROV_EVENTS, live)
     ov = _store_cycle()
-    resolution = resolve(pair_sources, overrides=ov, store=MATCH_STORE)   # D1/D2 + tier 2 register (WP2.B1)
+    resolution = _resolve(pair_sources, live, ov, MATCH_STORE)   # D1/D2 + tier 2 register (WP2.B1)
     events, prov_groups = resolution.confirmed, resolution.provisional
     _tipsport_prefer_web(events)
     market_events = None
