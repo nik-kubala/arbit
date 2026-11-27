@@ -15,8 +15,8 @@ zmena ceny jednej knihy prepočíta len trhy (a ich čiary/osi), v ktorých sa z
 
 Mimo pamäte zostáva všetko, čo nie je funkciou častí zápasu: zoradenie, tieň cien a politika (`_finish`)
 iba pri zápasoch s tipom, párovanie. SILENT_BOOKS je samostatná sada parametrov (exclude). Počítadlá
-lievika (`stats`) idú vždy plným výpočtom. Rodiny stávkoviek: funkcia `family` je v kľúči; BOOK_FAMILY
-sa za behu nemení (načíta sa pri importe). `check_every` > 0 porovná s plným prepočtom.
+lievika (`stats`) a vlastná funkcia `family` idú vždy plným výpočtom; zmena BOOK_FAMILY za behu pamäť
+vyprázdni. `check_every` > 0 porovná s plným prepočtom.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ import math
 import time
 from collections import Counter
 from dataclasses import replace
+from operator import is_
 
 from . import arbitrage
 from .models import Event, Leg, Surebet
@@ -54,10 +55,13 @@ def _market_entry(m: str, outs: dict, now: float, max_age_sec: float | None) -> 
         ap(o)
         ap(len(qs))
         for q in qs:
-            p, e = q.price, q.expires
+            p = q.price
             t = type(p)
-            ok = (1 < p < _INF) if t is float or t is int else valid(p)     # = arbitrage.valid_price
-            bits = 1 if ok else 0
+            if not ((1 < p < _INF) if t is float or t is int else valid(p)):    # = arbitrage.valid_price
+                ext((q.bookmaker, None, 0))      # neplatná cena: _fresh/_undated čas ani vek nečítajú
+                continue
+            e = q.expires
+            bits = 1
             if e is None:
                 bits |= 2
             elif now <= e:
@@ -76,7 +80,7 @@ def _market_entry(m: str, outs: dict, now: float, max_age_sec: float | None) -> 
                             ut = u
                     elif u > uf:
                         uf = u
-            ext((q.bookmaker, p if ok else None, bits))
+            ext((q.bookmaker, p, bits))
     return tuple(out), et, ef, ut, uf
 
 
@@ -153,6 +157,12 @@ def _rows(found: list[Surebet]) -> list:
             for sb in found]
 
 
+def _same(a: tuple, b: tuple) -> bool:
+    """Tie isté objekty kurzov v tom istom poradí. Nie rovnosť Quote: tá by zamenila prestavaný kurz
+    s rovnakou hodnotou iného typu (2.25 vs Decimal('2.25') – iná platnosť ceny)."""
+    return len(a) == len(b) and all(len(x) == len(y) and all(map(is_, x, y)) for x, y in zip(a, b))
+
+
 class ArbMemo:
     """Pamäť výsledkov hľadania podľa signatúr trhov a parametrov hľadania.
 
@@ -161,9 +171,11 @@ class ArbMemo:
     (zmenené alebo zmiznuté zápasy). `check_every` > 0: každé N-té volanie prepočíta aj plnú referenciu;
     pri rozdiele zaloguje chybu, pamäť vyprázdni a vráti referenciu. Jedna inštancia na vlákno skenu."""
 
-    def __init__(self, check_every: int = 0, max_entries: int = 2_000_000):
+    def __init__(self, check_every: int = 0, max_entries: int = 4_000_000):
         self.memo: dict = {}
-        self.sigs: dict = {}               # (ev.id, *členovia) -> [generácia, {trh: (snímka, max_age, et, ef, ut, uf, signatúra)}]
+        self.sigs: dict = {}               # (ev.id, *členovia) -> [generácia, {trh: (výsledky, kurzy, max_age, et, ef, ut, uf, signatúra)}]
+        self.size = 0                      # uložené hodnoty vo všetkých kľúčoch (strop pamäte spolu s len(sigs))
+        self.fam: tuple | None = None      # BOOK_FAMILY, s ktorým pamäť vznikla
         self.gen = 0
         self.check_every = check_every
         self.max_entries = max_entries
@@ -182,11 +194,12 @@ class ArbMemo:
 
     def _signatures(self, events: list[Event], now: float, max_age_sec: float | None) -> list:
         """Ako `signature` pre každý zápas, ale signatúra trhu sa prepočíta len pri inom obsahu alebo keď čas
-        prekročí hranicu niektorého bitu. Snímka = kľúče výsledkov a n-tice kurzov; porovnáva sa rovnosťou
-        (totožný objekt alebo rovnaké polia Quote), takže zachytí prestavbu bridgeom aj zmenu zoznamu na
-        mieste. Kľúč zápasu = id + členovia (neistá dvojica nesie id prvého zápasu, ktoré môže mať aj
-        potvrdená skupina). Predpoklad: atribúty existujúceho Quote sa nemenia na mieste (produkčný kód to
-        nerobí; `check_every` to stráži)."""
+        prekročí hranicu niektorého bitu. Snímka = kľúče výsledkov a n-tice kurzov; zhoda = tie isté objekty
+        Quote v tom istom poradí (`_same`), takže zachytí prestavbu bridgeom aj zmenu zoznamu na mieste.
+        Kľúč zápasu = id + členovia (neistá dvojica nesie id prvého zápasu, ktoré môže mať aj potvrdená
+        skupina). Predpoklad: atribúty existujúceho Quote sa nemenia na mieste – produkčný kód kurz vždy
+        nahradí novým objektom (bridge, overlay, overenie); `check_every` to stráži."""
+        self._guard()
         cache, gen = self.sigs, self.gen
         hits = misses = 0
         out = []
@@ -196,18 +209,18 @@ class ArbMemo:
             old = old[1] if old is not None else {}
             new, sig = {}, {}
             for m, outs in ev.markets.items():
-                snap = (tuple(outs), tuple(map(tuple, outs.values())))
+                keys, lists = tuple(outs), tuple(map(tuple, outs.values()))
                 c = old.get(m)
-                if (c is not None and c[1] == max_age_sec and now <= c[2] and now > c[3]
-                        and (not max_age_sec or (now - c[4] <= max_age_sec and now - c[5] > max_age_sec))
-                        and c[0] == snap):
+                if (c is not None and c[2] == max_age_sec and now <= c[3] and now > c[4]
+                        and (not max_age_sec or (now - c[5] <= max_age_sec and now - c[6] > max_age_sec))
+                        and c[0] == keys and _same(c[1], lists)):
                     hits += 1
                 else:
                     misses += 1
                     s, et, ef, ut, uf = _market_entry(m, outs, now, max_age_sec)
-                    c = (snap, max_age_sec, et, ef, ut, uf, s)
+                    c = (keys, lists, max_age_sec, et, ef, ut, uf, s)
                 new[m] = c
-                sig[m] = c[6]
+                sig[m] = c[7]
             cache[ekey] = [gen, new]
             out.append(sig)
         self.sig_hits += hits
@@ -243,14 +256,24 @@ class ArbMemo:
         self.mismatches += 1
         log.error("Inkrementálna arbitráž: %s sa líši od plného prepočtu – pamäť vyprázdnená, platí plný prepočet",
                   what)
-        self.memo.clear()
-        self.sigs.clear()
+        self._clear()
 
     def _failed(self, what: str) -> None:
         self.failures += 1
         log.exception("Inkrementálna arbitráž zlyhala (%s) – pamäť vyprázdnená, platí plný prepočet", what)
+        self._clear()
+
+    def _clear(self) -> None:
         self.memo.clear()
         self.sigs.clear()
+        self.size = 0
+
+    def _guard(self) -> None:
+        """Strop pamäte pri každom volaní (nielen v sweep: sken môže skončiť výnimkou pred ním)."""
+        if self.size + len(self.sigs) > self.max_entries:
+            log.warning("Inkrementálna arbitráž: %d hodnôt a %d signatúr nad strop %d – pamäť vyprázdnená",
+                        self.size, len(self.sigs), self.max_entries)
+            self._clear()
 
     def find_surebets(self, events: list[Event], total_stake: float = 100.0, min_profit: float = 1.0,
                       max_profit: float = float("inf"), max_age_sec: float | None = None, round_to: float = 0,
@@ -260,7 +283,8 @@ class ArbMemo:
         """Rovnaký výsledok ako arbitrage.find_surebets (aj poradie). `sigs` = signatúry tých istých
         zápasov s tým istým `now`/`max_age_sec`, ak ich volajúci už má (classify)."""
         now = time.time() if now is None else now
-        if stats is not None:              # počítadlá lievika (engine_funnel, scan_capture) – plný výpočet
+        if stats is not None or family is not arbitrage.book_family:
+            # počítadlá lievika (engine_funnel, scan_capture) a vlastné rodiny (mapovanie sa môže meniť) – plný výpočet
             return arbitrage.find_surebets(events, total_stake, min_profit, max_profit, max_age_sec, round_to,
                                            books, exclude, family, now, stats)
         try:
@@ -273,8 +297,14 @@ class ArbMemo:
 
     def _find(self, events, total_stake, min_profit, max_profit, max_age_sec, round_to, books, exclude, family,
               now: float, sigs: list | None) -> list[Surebet]:
+        fam = tuple(arbitrage.BOOK_FAMILY.items())
+        if fam != self.fam:                  # iné rodiny = iné zakázané dvojice; signatúry od rodín nezávisia
+            self.memo.clear()
+            self.size = 0
+            self.fam = fam
         if sigs is None:
             sigs = self._signatures(events, now, max_age_sec)
+        self._guard()
         books_t, excl_t = tuple(books or ()), tuple(exclude or ())
         fpk = ("flip", max_age_sec, books_t, excl_t, family, arbitrage.FLIP_RATIO)
         pk = (total_stake, min_profit, max_profit, max_age_sec, round_to, books_t, excl_t, family,
@@ -296,6 +326,7 @@ class ArbMemo:
             else:
                 self.misses += 1
                 slot[pk] = rows
+                self.size += 1
                 slot.setdefault("units", []).extend(kids)
         found.sort(key=lambda s: s.profit_pct, reverse=True)
         if self._check():
@@ -320,6 +351,7 @@ class ArbMemo:
             bad = frozenset(arbitrage.flipped_books(ev, fresh))
             if fslot is not None:
                 fslot[fpk] = bad
+                self.size += 1
         filt = arbitrage._filt_view(fresh, bad)
         found: list[Surebet] = []
         rows: list | None = []
@@ -339,6 +371,7 @@ class ArbMemo:
                 part = self._positions(ev, kind, markets, sbs, bad, max_age_sec, books, exclude, now, args)
                 if part is not None and slot is not None:
                     slot[pk] = part
+                    self.size += 1
             if part is None:
                 rows = None
             if kind == "axis":
@@ -370,8 +403,9 @@ class ArbMemo:
                       tuple((l.outcome, *l.where, l.stake) for l in s.legs)) for s in tagged)
 
     def undated(self, events: list[Event], max_age_sec: float | None, books: list[str] | None,
-                exclude: list[str] | None, now: float, sigs: list | None = None) -> int:
+                exclude: list[str] | None, now: float | None, sigs: list | None = None) -> int:
         """Rovnaké ako arbitrage._undated (počet platných kurzov bez známeho veku)."""
+        now = time.time() if now is None else now
         try:
             return self._undated(events, max_age_sec, books, exclude, now, sigs)
         except Exception:                    # noqa: BLE001 – chyba pamäte nesmie zastaviť sken
@@ -381,6 +415,7 @@ class ArbMemo:
     def _undated(self, events, max_age_sec, books, exclude, now: float, sigs: list | None) -> int:
         if sigs is None:
             sigs = self._signatures(events, now, max_age_sec)
+        self._guard()
         pk = ("undated", max_age_sec, tuple(books or ()), tuple(exclude or ()))
         n = 0
         for ev, sig in zip(events, sigs):
@@ -390,6 +425,7 @@ class ArbMemo:
                 k = arbitrage._undated([ev], max_age_sec, books, exclude, now)
                 if slot is not None:
                     slot[pk] = k
+                    self.size += 1
             n += k
         if self._check():
             ref = arbitrage._undated(events, max_age_sec, books, exclude, now)
@@ -401,11 +437,8 @@ class ArbMemo:
     def sweep(self) -> None:
         """Koniec skenu: zahodí kľúče a signatúry, ktoré tento sken nepoužil; tvrdý strop pamäte."""
         gen = self.gen
-        if len(self.memo) > self.max_entries:
-            log.warning("Inkrementálna arbitráž: %d kľúčov nad strop %d – pamäť vyprázdnená",
-                        len(self.memo), self.max_entries)
-            self.memo.clear()
-        else:
-            self.memo = {k: e for k, e in self.memo.items() if e[0] == gen}
+        self.memo = {k: e for k, e in self.memo.items() if e[0] == gen}
         self.sigs = {k: e for k, e in self.sigs.items() if e[0] == gen}
+        self.size = sum(len(e[1]) for e in self.memo.values())
+        self._guard()
         self.gen = gen + 1

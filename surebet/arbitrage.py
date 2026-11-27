@@ -379,11 +379,12 @@ def _line_best(ev: Event, dim, keys, filt, total_stake, min_profit, max_profit, 
         filt(kb)
     # Výsledok = najvyšší zisk, pri zhode prvá dvojica v pôvodnom poradí. Strop z najlepších cien bez
     # filtra je horná hranica zisku dvojice (aj so zaokrúhlenými vkladmi), takže od najvyššieho stropu
-    # sa môže skončiť, keď strop + zaokrúhlenie na 0,01 nedosiahne ani zhodu s najlepšou dvojicou.
+    # sa môže skončiť, keď strop + zaokrúhlenie na 0,01 + relatívna chyba float (pri obrích kurzoch)
+    # nedosiahne ani zhodu s najlepšou dvojicou.
     best, best_i = None, -1
     for i in sorted(range(len(cands)), key=lambda i: -cands[i][0]):
         bound, ka, kb = cands[i]
-        if best is not None and bound + 0.006 < best.profit_pct:
+        if best is not None and bound + 0.006 + 1e-9 * (abs(bound) + 100) < best.profit_pct:
             break
         sb = _pair(ev, f"{ka}~{kb}", up, filt(ka).get(up), down, filt(kb).get(down),
                    total_stake, min_profit, max_profit, round_to, family)
@@ -839,10 +840,10 @@ def classify_opportunities(
     invalid: Counter = Counter()
     find, sigs = find_surebets, None
     if engine is not None:
-        import time
-        now = time.time() if now is None else now     # jedno `now` pre signatúry, _undated aj hľadanie
         find = engine.find_surebets
-        if max_age_sec or confirmed_raw is None:
+        if now is not None and (max_age_sec or confirmed_raw is None):
+            # zamrznutý čas: signatúry raz pre _undated aj hľadanie; bez neho si každé volanie vezme
+            # vlastný čas ako plný výpočet (kurz expirovaný počas skenu sa nesmie použiť)
             sigs = engine.signatures(confirmed_events, now, max_age_sec)
     if max_age_sec:
         invalid["stale"] = (_undated(confirmed_events, max_age_sec, books, exclude, now) if engine is None

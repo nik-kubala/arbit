@@ -494,6 +494,102 @@ def _match_oracle() -> None:
     assert not mm.comps and not mm.adj
 
 
+def _edges() -> None:
+    """Protipríklady nezávislej revízie: každý musí dať presne výsledok plného výpočtu."""
+    from decimal import Decimal
+    from unittest.mock import patch
+    from zoneinfo import ZoneInfo
+
+    from . import matcher, web
+
+    def btts(eid="A:1", expires=None) -> Event:
+        a = Event(eid, "soccer", "League", "Alphas", "Betas", T0)
+        a.add_quote("btts", "yes", Quote("A", 2.2, expires=expires))
+        a.add_quote("btts", "no", Quote("B", 2.2))
+        return a
+
+    def same(memo, events, **kw) -> list:
+        got = _rows(memo.find_surebets(events, now=NOW, **kw))
+        assert got == _rows(arbitrage.find_surebets(events, now=NOW, **kw)), kw
+        return got
+
+    # prestavaný kurz s rovnakou hodnotou iného typu: Decimal nie je platná cena
+    a, memo = btts(), ArbMemo()
+    assert same(memo, [a])
+    a.markets["btts"]["yes"][0] = replace(a.markets["btts"]["yes"][0], price=Decimal("2.2"))
+    assert not same(memo, [a])
+    # kurz expirovaný počas klasifikácie: každé hľadanie berie vlastný čas ako plný výpočet
+    pgs = [ProvisionalGroup(btts(eid, e), ["ambiguous_event"], [eid, "B:1"])
+           for eid, e in (("A:1", None), ("A:2", NOW + .5))]
+    with patch("time.time", side_effect=[NOW, NOW + 1]):
+        ref = arbitrage.classify_opportunities([], pgs, confirmed_raw=[])
+    with patch("time.time", side_effect=[NOW, NOW + 1]):
+        got = arbitrage.classify_opportunities([], pgs, confirmed_raw=[], engine=ArbMemo())
+    assert len(ref.provisional) == 1 and _rows(got) == _rows(ref)
+    # vlastná funkcia rodín (mapovanie sa mení), nehashovateľný callable, zmena BOOK_FAMILY za behu
+    a, memo, aliases = btts(), ArbMemo(), {}
+    assert same(memo, [a], family=lambda b: aliases.get(b, b))
+    aliases["B"] = "A"
+    assert not same(memo, [a], family=lambda b: aliases.get(b, b))
+
+    class Fam:
+        __hash__ = None
+
+        def __call__(self, b):
+            return b
+    assert same(memo, [a], family=Fam()) and memo.failures == 0
+    assert same(memo, [a])
+    with patch.dict(arbitrage.BOOK_FAMILY, {"A": "X", "B": "X"}):
+        assert not same(memo, [a])
+    # neplatná cena s nečitateľnou expiráciou: plný výpočet ju preskočí, pamäť nesmie zlyhať
+    a, memo = btts(), ArbMemo()
+    a.add_quote("btts", "yes", Quote("C", 1.0, expires="unknown"))
+    assert same(memo, [a]) and memo.failures == 0
+    # strop pamäte platí aj pre varianty parametrov a signatúry, nielen kľúče
+    memo = ArbMemo(max_entries=10)
+    for stake in range(100, 150):
+        same(memo, [btts()], total_stake=stake)
+        assert memo.size + len(memo.sigs) <= 10 + 3
+    same(memo, [btts(f"A:{i}") for i in range(50)])
+    memo.sweep()
+    assert memo.size + len(memo.sigs) <= 10
+    # čiary pri obrích kurzoch: pri zhode zisku vyhrá prvá dvojica v poradí trhov ako bez orezania
+    e = Event("A:1", "soccer", "League", "Alphas", "Betas", T0)
+    for line, o, b, p in ((2, "over", "A", 399999999999999.94), (3, "under", "B", 133333333333333.3),
+                          (4, "over", "B", 399999999999999.94), (5, "under", "A", 133333333333333.31)):
+        e.add_quote(f"totals_{line}.0", o, Quote(b, p))
+    assert arbitrage.find_surebets([e], now=NOW)[0].market == "totals_2.0~totals_3.0"
+    # párovanie: posun okamihu cez zmenu času (fold) a zmena FAR_TIME za behu
+    t = datetime(2030, 10, 27, 0, 30, tzinfo=timezone.utc)
+    local = t.astimezone(ZoneInfo("Europe/Bratislava"))
+    a = Event("A:1", "basketball", "League", "Alphas", "Betas", t)
+    b = replace(a, id="B:1", start=local)
+    mm = MatchMemo()
+    assert len(mm.resolve([[a], [b]], v2=False).confirmed) == 1
+    src = [[a], [replace(b, start=local.replace(fold=1))]]
+    ref = resolve(src, v2=False)
+    assert len(ref.confirmed) == 2 and resolution_view(mm.resolve(src, v2=False)) == resolution_view(ref)
+    a = Event("A:1", "soccer", "League", "Leotar Trebinje", "Sutjeska", T0)
+    src = [[a], [replace(a, id="B:1", home="Leotar", start=T0 + timedelta(minutes=30))]]
+    mm = MatchMemo()
+    assert len(mm.resolve(src, v2=True).confirmed) == 1
+    with patch.object(matcher, "FAR_TIME", timedelta(minutes=25)):
+        ref = resolve(src, v2=True)
+        assert len(ref.confirmed) == 2 and resolution_view(mm.resolve(src, v2=True)) == resolution_view(ref)
+    # panel: kontrolné intervaly len ako celé číslo (config ich číta int(); 1.0 by zastavilo štart)
+    env = {"WEB_PASSWORD_HASH": "test-only", "WEB_SECRET": "test-only"}
+    with patch.object(web.envfile, "read", return_value=env), patch.object(web.envfile, "write") as write, \
+            patch.object(web, "service_state", return_value="active"):
+        client = web.create_app().test_client()
+        with client.session_transaction() as session:
+            session["ok"] = True
+        for v, code in (("1.0", 400), ("²", 400), ("-1", 400), ("25", 200)):
+            r = client.post("/api/settings", json={"settings": {"ARB_CHECK_EVERY": v}, "restart": False},
+                            headers={"X-Panel": "1"})
+            assert r.status_code == code, (v, r.status_code)
+        assert write.call_count == 1 and write.call_args.args[0] == {"ARB_CHECK_EVERY": "25"}
+
+
 def run() -> None:
     world = World(11)
     engines = {False: ArbMemo(), True: ArbMemo()}
@@ -513,6 +609,8 @@ def run() -> None:
     print("incremental: párovanie – náhodné prechody 2×30 OK")
     _match_oracle()
     print("incremental: párovanie – kontrola proti plnému resolve a fallback OK")
+    _edges()
+    print("incremental: protipríklady revízie (čas, typy, rodiny, strop, čiary, fold, FAR_TIME, panel) OK")
 
 
 if __name__ == "__main__":

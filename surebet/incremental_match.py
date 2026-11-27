@@ -28,7 +28,7 @@ a platí plný výsledok.
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from . import matcher
 from .models import Event, Resolution
@@ -38,10 +38,22 @@ log = logging.getLogger(__name__)
 _SOFT = (None, "gender_ambiguous")      # výsledok _hard_veto, z ktorého môže vzniknúť spojenie či hypotéza
 
 
+def _val(v):
+    t = type(v)
+    if t is dict:
+        return tuple(v.items())
+    if t is list:
+        return tuple(v)
+    if t is datetime:
+        # rovnosť datetime v tej istej zóne ignoruje fold (o 3600 s iný okamih pri zmene času) a medzi
+        # zónami porovnáva okamih; matcher číta timestamp aj rozdiely -> kľúčom je aj fold, zóna a posun
+        return v, v.fold, v.tzinfo, v.utcoffset()
+    return v
+
+
 def _ident(ev: Event) -> tuple:
     """Všetky polia zápasu okrem kurzov (nadmnožina toho, čo párovanie číta)."""
-    return tuple(tuple(v.items()) if type(v) is dict else tuple(v) if type(v) is list else v
-                 for k, v in vars(ev).items() if k != "markets")
+    return tuple(_val(v) for k, v in vars(ev).items() if k != "markets")
 
 
 def _keys(ev: Event, v2: bool, size: int) -> tuple[list, list]:
@@ -193,7 +205,7 @@ class MatchMemo:
         ov = matcher._norm_overrides(overrides)
         size = max(60, int(time_tol.total_seconds()))
         key = (threshold, time_tol, v2, tuple(sorted(ov.items())), matcher.MAX_HYPOTHESES, matcher.ORIENT_MARGIN,
-               tuple(sorted(matcher.LOOSE_TIME.items())), frozenset(matcher.WIDE_SCAN),
+               tuple(sorted(matcher.LOOSE_TIME.items())), matcher.FAR_TIME, frozenset(matcher.WIDE_SCAN),
                frozenset(matcher.V2_WIDE_SCAN))
         if key != self.key:
             self._reset()
