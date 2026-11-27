@@ -29,6 +29,7 @@ import resource
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from surebet import arbitrage, matcher
@@ -195,6 +196,10 @@ def gen(books: int, seed: int, scale: float, live: bool, legacy: bool = False) -
 def _rep(rng, p, m, live: bool, legacy: bool = False) -> Event:
     book = p["name"]
     fid = str(rng.randrange(10**8))
+    used = p.setdefault("ids", set())
+    while fid in used:                                  # natívne ID sú v rámci knihy jedinečné
+        fid += "u"
+    used.add(fid)
     home, away = _render(rng, m["home"], p["style"]), _render(rng, m["away"], p["style"])
     swap = rng.random() < .01
     if swap:
@@ -278,6 +283,33 @@ def mutate(sources: list[list[Event]], rng: random.Random, live: bool, frac: flo
     return out
 
 
+def churn_events(sources: list[list[Event]], rng: random.Random, churn: float, pool: list) -> list[list[Event]]:
+    """Zmena IDENTITY (párovanie ju musí vyhodnotiť znova): preložený začiatok, iný zápis mena,
+    zmiznutý zápas; zmiznuté sa s pravdepodobnosťou 1/2 za cyklus vrátia na koniec zdroja (nový zápas)."""
+    back = [x for x in pool if rng.random() < .5]
+    gone = {id(ev) for _, ev in back}
+    pool[:] = [x for x in pool if id(x[1]) not in gone]
+    out = []
+    for si, src in enumerate(sources):
+        nxt = []
+        for ev in src:
+            if rng.random() >= churn:
+                nxt.append(ev)
+                continue
+            r = rng.random()
+            if r < .4:
+                nxt.append(replace(ev, start=ev.start + timedelta(minutes=rng.choice((-60, -30, -15, 15, 30, 60)))))
+            elif r < .6:
+                home = ev.home[:-3] if ev.home.endswith(" FC") else ev.home + " FC"
+                nxt.append(replace(ev, home=home))
+            else:
+                pool.append((si, ev))
+        out.append(nxt)
+    for si, ev in back:
+        out[si].append(ev)
+    return out
+
+
 def _digest(res, ops_list) -> dict:
     groups = sorted(tuple(sorted(e.members)) for e in res.confirmed)
     prov = sorted((tuple(sorted(p.members)), tuple(p.reasons)) for p in res.provisional)
@@ -352,10 +384,11 @@ def arb(res, live: bool, silent: list[str], recomputes: int, engine=None, now: f
 
 
 def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes: int, engine=None,
-          now: float = NOW, diff: bool = False) -> tuple[dict, dict]:
-    """`engine` = incremental.ArbMemo; `diff` = navyše plný prepočet a presné porovnanie všetkých výstupov."""
+          now: float = NOW, diff: bool = False, match=None) -> tuple[dict, dict]:
+    """`engine` = incremental.ArbMemo, `match` = incremental_match.MatchMemo; `diff` = navyše plné
+    párovanie aj plný prepočet arbitráže a presné porovnanie všetkých výstupov."""
     t0 = time.perf_counter()
-    res = matcher.resolve(sources)
+    res = match.resolve(sources) if match is not None else matcher.resolve(sources)
     t = {"resolve": time.perf_counter() - t0}
     ta, ops_pair, out = arb(res, live, silent, recomputes, engine, now)
     t.update(ta)
@@ -365,19 +398,31 @@ def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes:
     # všetky výstupy arbitráže (nohy, vklady, triedy, počítadlá INVALID) – porovnanie verzií cez --compare
     dig["full_sha"] = hashlib.sha1(json.dumps(_full(out), ensure_ascii=False, default=str).encode()).hexdigest()[:16]
     if diff:
+        if match is not None:
+            from surebet.incremental_match import resolution_view
+            t0 = time.perf_counter()
+            ref = matcher.resolve(sources)
+            times["full_resolve"] = round((time.perf_counter() - t0) * 1000, 1)
+            dig["equal_resolve"] = resolution_view(ref) == resolution_view(res)
         tf, _, ref = arb(res, live, silent, recomputes, None, now)
         times["full_arb"] = round(sum(tf.values()) * 1000, 1)
         dig["equal_full"] = _full(ref) == _full(out)
     if engine is not None:
         dig["memo"] = {"entries": len(engine.memo), "hits": engine.hits, "misses": engine.misses,
-                       "uncached": engine.uncached, "unit_hits": engine.unit_hits, "unit_misses": engine.unit_misses}
+                       "uncached": engine.uncached, "unit_hits": engine.unit_hits, "unit_misses": engine.unit_misses,
+                       "sig_hits": engine.sig_hits, "sig_misses": engine.sig_misses}
         engine.hits = engine.misses = engine.uncached = engine.unit_hits = engine.unit_misses = 0
+        engine.sig_hits = engine.sig_misses = 0
+    if match is not None:
+        dig["match"] = {"components": match.components, "hits": match.hits, "misses": match.misses,
+                        "rematched": match.rematched, "fallbacks": match.fallbacks}
+        match.components = match.hits = match.misses = match.rematched = match.fallbacks = 0
     return times, dig
 
 
 def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomputes: int,
             legacy: bool = False, engine: str = "full", frac: float | None = None, heartbeat: float = 0.0,
-            advance: float = 0.0) -> dict:
+            advance: float = 0.0, churn: float = 0.0, match: bool = True) -> dict:
     t0 = time.perf_counter()
     sources = gen(books, seed, scale, live, legacy)
     gen_s = time.perf_counter() - t0
@@ -386,21 +431,27 @@ def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomp
     markets = sum(len(e.markets) for s in sources for e in s)
     silent = [f"bk{b:03d}" for b in range(books) if b % 7 == 5]
     rng = random.Random(seed + 99)
+    crng, pool = random.Random(seed + 7), []      # samostatný generátor: bez churn rovnaká postupnosť ako predtým
     rss0 = _rss_mib()
-    memo = None
+    memo = mm = None
     if engine != "full":
         from surebet.incremental import ArbMemo
         memo = ArbMemo()
+        if match:
+            from surebet.incremental_match import MatchMemo
+            mm = MatchMemo()
     cyc = []
     for c in range(cycles):
         now = NOW + c * advance
         if c:
             sources = mutate(sources, rng, live, frac, now, heartbeat)
-        times, dig = cycle(sources, live, silent, recomputes, memo, now, diff=engine == "diff")
+            if churn:
+                sources = churn_events(sources, crng, churn, pool)
+        times, dig = cycle(sources, live, silent, recomputes, memo, now, diff=engine == "diff", match=mm)
         cyc.append({"times_ms": times, "digest": dig, "rss_mib": _rss_mib(), "rss_now_mib": _rss_now_mib()})
     return {"books": books, "seed": seed, "scale": scale, "live": live, "legacy_live": legacy, "recomputes": recomputes,
-            "engine": engine, "frac": frac, "heartbeat": heartbeat, "advance": advance,
-            "representations": reps, "markets": markets, "quotes": quotes, "gen_s": round(gen_s, 1),
+            "engine": engine, "frac": frac, "heartbeat": heartbeat, "advance": advance, "churn": churn,
+            "match": bool(mm), "representations": reps, "markets": markets, "quotes": quotes, "gen_s": round(gen_s, 1),
             "rss_after_gen_mib": rss0, "peak_rss_mib": _rss_mib(), "cycles": cyc}
 
 
@@ -421,7 +472,8 @@ def compare(a_path: str, b_path: str) -> int:
     for ra, rb in zip(a["runs"], b["runs"]):
         print(f"books={ra['books']} live={ra['live']} reps={ra['representations']} quotes={ra['quotes']}")
         for i, (ca, cb) in enumerate(zip(ra["cycles"], rb["cycles"])):
-            da, db = ({k: v for k, v in c["digest"].items() if k not in ("memo", "equal_full")} for c in (ca, cb))
+            da, db = ({k: v for k, v in c["digest"].items() if k not in ("memo", "match", "equal_full", "equal_resolve")}
+                      for c in (ca, cb))
             same = da == db
             ok &= same
             ta, tb = ca["times_ms"], cb["times_ms"]
@@ -447,10 +499,13 @@ def main(argv=None) -> int:
     ap.add_argument("--out")
     ap.add_argument("--compare", nargs=2)
     ap.add_argument("--engine", choices=("full", "inc", "diff"), default="full",
-                    help="full = pôvodný plný prepočet, inc = incremental.ArbMemo, diff = inc + plná referencia")
+                    help="full = pôvodný plný prepočet, inc = incremental.ArbMemo + MatchMemo, diff = inc + plná referencia")
+    ap.add_argument("--no-match", action="store_true", help="inc/diff bez MatchMemo (len arbitráž inkrementálne)")
     ap.add_argument("--frac", type=float, help="podiel zmenených zápasov za cyklus (predvolene 3 %% / LIVE 40 %%)")
     ap.add_argument("--heartbeat", type=float, default=0.0, help="podiel nezmenených zápasov len potvrdených zdrojom")
     ap.add_argument("--advance", type=float, default=0.0, help="posun hodín medzi cyklami v sekundách (expirácia)")
+    ap.add_argument("--churn", type=float, default=0.0,
+                    help="podiel zápasov so zmenenou identitou za cyklus (preložený, premenovaný, zmiznutý/nový)")
     a = ap.parse_args(argv)
     if a.compare:
         return compare(*a.compare)
@@ -460,7 +515,8 @@ def main(argv=None) -> int:
             tmp = f"{a.out or '/tmp/scale'}.{n}.json"
             cmd = [sys.executable, __file__, "--books", str(n), "--scale", str(a.scale), "--cycles",
                    str(a.cycles), "--recomputes", str(a.recomputes), "--seed", str(a.seed), "--json", tmp,
-                   "--engine", a.engine, "--heartbeat", str(a.heartbeat), "--advance", str(a.advance)]
+                   "--engine", a.engine, "--heartbeat", str(a.heartbeat), "--advance", str(a.advance),
+                   "--churn", str(a.churn)] + (["--no-match"] if a.no_match else [])
             if a.frac is not None:
                 cmd += ["--frac", str(a.frac)]
             if a.live:
@@ -473,7 +529,7 @@ def main(argv=None) -> int:
         json.dump({"runs": runs}, open(a.out or "/tmp/scale.json", "w"), indent=1)
         return 0
     r = run_one(a.books, a.seed, a.scale, a.cycles, a.live or a.legacy_live, a.recomputes, a.legacy_live,
-                a.engine, a.frac, a.heartbeat, a.advance)
+                a.engine, a.frac, a.heartbeat, a.advance, a.churn, not a.no_match)
     c = r["cycles"]
     print(f"books={r['books']} live={r['live']} reps={r['representations']} markets={r['markets']} "
           f"quotes={r['quotes']} gen={r['gen_s']}s peakRSS={r['peak_rss_mib']}MiB engine={r['engine']}")
@@ -482,6 +538,8 @@ def main(argv=None) -> int:
         print(f"  cyklus {i}: {x['times_ms']} groups={d['groups']} prov={d['provisional']} "
               f"surebets={d['surebets']} rss={x['rss_now_mib']}" +
               (f" memo={d['memo']}" if "memo" in d else "") +
+              (f" match={d['match']}" if "match" in d else "") +
+              (f" equal_resolve={d['equal_resolve']}" if "equal_resolve" in d else "") +
               (f" equal_full={d['equal_full']}" if "equal_full" in d else ""))
     if a.json:
         json.dump({"runs": [r]}, open(a.json, "w"), indent=1)
