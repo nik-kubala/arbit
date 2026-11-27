@@ -30,9 +30,11 @@ platí **záložný zoznam**: `nike_menus` z `config.json`, inak archívny zozna
 (`tools/bet365-cdp/nike.mjs`; futbal, hokej, tenis, basketbal, hádzaná, volejbal, stolný tenis + šesť
 esport hier). Ligy z katalógu sa ako menu neotvárajú – koreňové menu vracia celý šport.
 
-Menu sa **otáčajú v oknách** (`ceil(rate)` menu za kolo, teda 5 pri `nike_rps=5`), aby katalóg nenaťahoval
-kolo: pri 32 menu sa celý katalóg obíde za 7 kôl (~70 s pri `nike_round_sec=10`). Ceny nevisia na zozname
-– tie obnovuje plán detailov – takže pomalší obeh katalógu oneskorí len objavenie nových zápasov.
+Menu sa **otáčajú v oknách** (`ceil(rate)` menu za kolo, teda 5 pri `nike_rps=5`, 1 pri nasadenom
+`nike_rps=1`), aby katalóg nenaťahoval kolo: pri 32 menu sa celý katalóg obíde za 7 kôl (~70 s pri
+`nike_rps=5` a `nike_round_sec=10`; pri 1/s je kolo dané dávkou 60 detailov ≈ 66 s, takže prechod
+trvá ~25 min). Ceny nevisia na zozname – tie obnovuje plán detailov – takže pomalší obeh katalógu
+oneskorí len objavenie nových zápasov.
 
 Reťazec = deň × menu (`days(now, hours)`, predvolene 32 h dopredu). Stránkuje sa
 `GET /api-gw/nikeone/v1/boxes/search/portal?...&order=<maxBoxOrder>&limit=100`, kým nenastane jeden
@@ -67,7 +69,12 @@ reťazcov) nemení nič; menu mimo okna rotácie sa tiež nemazže. Starší zbe
 
 Detail má prednosť pred zoznamom. `plan()` vracia `{"wanted": [...]}`: všetky známe zápasy bez detailu
 alebo so detailom starším než `PRE_MAX_AGE`, zoradené podľa začiatku (najskôr začínajúce prvé) –
-presne tvar, ktorý `nike.mjs` číta (`wanted()[this.site]`, poradie = priorita detailu).
+presne tvar, ktorý `nike.mjs` číta (`wanted()[this.site]`, poradie = priorita detailu). Začaté zápasy
+sa neplánujú: `ingestion.bridge._fixture_reason` ich odmietne ako `started`, takže ich detail by bol
+premárnená požiadavka (v katalógu ostávajú pre pokrytie; rovnaké pravidlo ako `doxxbet`). Štart pre
+plán berie `_planned_start()` z **novšieho** záznamu (zoznam môže štart posunúť); inak by zápas, ktorý
+podľa starého detailu už začal, nedostal detail, ktorý by štart opravil. Ceny ani exportovaný štart sa
+pritom nemenia.
 
 ## Transport a protokoly
 
@@ -252,9 +259,12 @@ sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
 - Úplnosť katalógu nie je dokázaná: menu sa berú z `init-data/portal` (32 koreňových menu v zázname),
   ale `hasMoreBets` na poslednej strane nie je dôkazom, že v tom menu nič nechýba, a ligy sa ako menu
   neotvárajú. `Coverage.complete=False`, `Coverage.gaps` vypisuje menu, ktoré v prechode chýbali.
-- **Menu sa otáčajú:** jedno kolo obíde `ceil(rate)` menu (5 pri `nike_rps=5`), takže pri 32 menu sa
-  každé menu obnoví raz za ~7 kôl. Nový zápas sa preto objaví o niekoľko desiatok sekúnd neskôr; ceny
-  to neovplyvňuje (tie riadi plán detailov, `PRE_MAX_AGE = 120 s`).
+- **Menu sa otáčajú:** jedno kolo obíde `ceil(rate)` menu (5 pri `nike_rps=5`, ale nasadené
+  `nike_rps=1`, takže 1 menu za kolo). Nový zápas sa preto objaví neskôr; ceny to neovplyvňuje (tie
+  riadi plán detailov, `PRE_MAX_AGE = 120 s`). Nasadené tempo 1/s: kolo = dávka detailov (60 požiadaviek
+  po 1,1 s) ≈ 66 s, prechod katalógom (31 menu × 2 dni = 62 reťazcov) ≈ 25 min; detailný obeh
+  (1018 zápasov) ≈ 19 min, takže čerstvých (≤ 120 s) je súčasne len `rate × max_age` ≈ 109 zápasov
+  (simulácia: 1182 s medián obnovy, 10,3 % zápasov v okne).
 - Odstraňovanie je obmedzené na menu úplného prechodu: zápas v menu, ktoré práve nebolo v okne rotácie
   alebo ktorého reťazec nedobehol, sa drží (a vyprší cez `max_age`), kým ho neprejde úplný prechod.
 - Promo box (`boxes[].special`, v zázname `superchance`) je prezentácia, nie variant trhu: nesie celý

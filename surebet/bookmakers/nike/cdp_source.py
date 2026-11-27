@@ -426,15 +426,35 @@ class CaptureSource:
             if source == SOURCE:
                 self._builder.reset()          # `_exported` ostáva: prázdny stav po resync musí vyčistiť store
 
+    def _planned_start(self, eid: str) -> float | None:
+        """Štart pre plán detailov: platí ten z novšieho záznamu (zoznam môže štart posunúť).
+
+        `_start_of` dáva prednosť detailu, lebo ten je autoritatívny pre ceny. Pre plánovanie to
+        nestačí: keby zoznam posunul štart do budúcnosti a detail (starší, s už prešlým štartom)
+        ho prebil, zápas by sa na detail neplánoval a oprava by neprišla. Ceny ani `confirmed_at`
+        sa nemení – rozhoduje sa len o poradí plánu.
+        """
+        detail, listed = self._details.get(eid), self._listed.get(eid)
+        if detail is not None and listed is not None and listed.fixture.confirmed_at > detail.fixture.confirmed_at:
+            return listed.fixture.start
+        return self._start_of(eid)
+
     def plan(self, now: float, peers: Sequence[Fixture]) -> dict[str, list]:
-        """Všetky známe zápasy bez čerstvého detailu, najskôr začínajúce (tvar číta nike.mjs)."""
+        """Všetky známe zápasy bez čerstvého detailu, najskôr začínajúce (tvar číta nike.mjs).
+
+        Začaté zápasy sa neplánujú: `ingestion.bridge._fixture_reason` ich označí ako `started`
+        a ceny z nich nikdy nepoužije, takže detail pre ne je premárnená požiadavka (rovnaké
+        pravidlo ako `doxxbet.cdp_source.plan`).
+        """
         with self._lock:
             wanted = []
             for eid in set(self._listed) | set(self._details):
+                started = self._planned_start(eid)
+                if started is not None and started <= now:
+                    continue
                 detail = self._details.get(eid)
                 if detail is not None and detail.fixture.confirmed_at > now - PRE_MAX_AGE:
                     continue
-                started = self._start_of(eid)
                 wanted.append(((0, started) if started is not None else (1, math.inf), eid))
             wanted.sort()
             return {"wanted": [eid for _, eid in wanted]}

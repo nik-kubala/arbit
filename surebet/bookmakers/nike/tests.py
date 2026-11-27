@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 import json
+from datetime import datetime, timezone
 from copy import deepcopy
 from pathlib import Path
 
@@ -220,6 +221,37 @@ def test_plan_wanted_sorted_and_fresh_excluded():
     assert src.accept(detail) is None
     assert src.plan(AT + 5, [])["wanted"] == ["1015894699", "1019828044", "1019828023"]
     assert "1019828022" in src.plan(AT + PRE_MAX_AGE + 1, [])["wanted"], "prehľad po max_age znovu chce"
+    # Začatý zápas sa na detail neplánuje: bridge._fixture_reason ho odmietne ako `started`,
+    # takže požiadavka na jeho detail by bola premárnená (ostáva v katalógu pre pokrytie).
+    later = AT + 1400000.0        # 1015894699 aj 1019828044 už začali, 1019828022/23 ešte nie
+    assert src.plan(later, [])["wanted"] == ["1019828022", "1019828023"], src.plan(later, [])["wanted"]
+    assert len(set(src._listed) | set(src._details)) == 4, "katalóg sa nemazá, iba sa neplánuje detail"
+
+
+def test_plan_uses_newer_list_start():
+    """Zoznam, ktorý posunie štart, platí pre plán; inak sa zápas už nikdy neobnoví.
+
+    Detail hovorí, že zápas začal (prematch ceny z neho `bridge` zahodí ako `started`), ale novší
+    zoznam posunul štart do budúcnosti. Keby plán čítal štart z detailu, detail s opraveným štartom
+    by sa nikdy nestiahol. Ceny sa pritom neomladzujú – mení sa len poradie plánu.
+    """
+    src = CaptureSource(clock=lambda: AT)
+    detail = deepcopy(load()["details"][3])                          # 1015894699
+    detail["sportEvents"][0]["expiration"] = datetime.fromtimestamp(AT - 600, timezone.utc).isoformat()
+    assert src.accept({"url": DETAIL.format("1015894699"), "host": "nike.sk", "body": None,
+                       "data": detail, "captured_at": AT, "via": None}) is None
+    assert src.plan(AT + 700, [])["wanted"] == [], "podľa detailu zápas už začal"
+    moved = deepcopy(detail)
+    moved["sportEvents"][0]["expiration"] = datetime.fromtimestamp(AT + 2 * 86400, timezone.utc).isoformat()
+    page = {"url": LIST, "host": "nike.sk", "body": None,
+            "data": {"boxes": moved["boxes"], "bets": moved["bets"], "sportEvents": moved["sportEvents"],
+                     "markets": moved.get("markets", []), "hasMoreBets": False,
+                     "maxBoxOrder": moved.get("maxBoxOrder")},
+            "captured_at": AT + 10, "via": None}
+    assert src.accept(page) is None
+    assert src.plan(AT + 700, [])["wanted"] == ["1015894699"], "novší štart zo zoznamu platí pre plán"
+    assert src._details["1015894699"].fixture.confirmed_at == AT, "ceny detailu sa neomladzujú"
+    assert src._details["1015894699"].fixture.start == AT - 600, "exportovaný štart sa nemení"
 
 
 def test_real_engine_through_remote_adapter():
@@ -601,6 +633,7 @@ def run():
     test_pruning_last_event_still_emits_removed()
     test_freshness_stale_and_resync()
     test_plan_wanted_sorted_and_fresh_excluded()
+    test_plan_uses_newer_list_start()
     test_catalogue_declares_menus()
     test_pass_termination_and_diagnostics()
     test_incomplete_pass_no_removals()
