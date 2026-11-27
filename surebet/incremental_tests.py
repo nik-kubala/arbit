@@ -324,6 +324,23 @@ def _fallback() -> None:
     got = eng.find_surebets(res.confirmed, 100.0, -1.5, now=world.now)
     assert eng.mismatches == 1 and _rows(got) == _rows(ref), "pokazená pamäť musí vrátiť plný prepočet"
     assert len(eng.memo) == 0
+    # výnimka v pamäti (nie rozdiel výsledku) nesmie zastaviť sken: plný prepočet, pamäť vyprázdnená
+    eng = ArbMemo()
+    eng.find_surebets(res.confirmed, 100.0, -1.5, now=world.now)
+    for entry in eng.memo.values():
+        for pk, rows in entry[1].items():
+            if isinstance(rows, tuple) and rows and isinstance(rows[0], tuple) and len(rows[0]) == 4:
+                entry[1][pk] = (("zlý riadok",),)
+    got = eng.find_surebets(res.confirmed, 100.0, -1.5, now=world.now)
+    assert eng.failures == 1 and _rows(got) == _rows(ref) and not eng.memo, "výnimka musí vrátiť plný prepočet"
+    eng.find_surebets(res.confirmed, 100.0, -1.5, now=world.now)
+    for k, (gen, ms) in eng.sigs.items():                # pokazená pamäť signatúr: classify ide ďalej bez nich
+        eng.sigs[k] = [gen, {m: ("zlá",) for m in ms}]
+    kw = dict(total_stake=100.0, min_profit=-1.5, max_age_sec=600, now=world.now)
+    a = arbitrage.classify_opportunities(res.confirmed, res.provisional, **kw)
+    b = arbitrage.classify_opportunities(res.confirmed, res.provisional, engine=eng, **kw)
+    assert eng.failures == 2 and a.invalid == b.invalid
+    assert [_row(s) for s in a.confirmed + a.provisional] == [_row(s) for s in b.confirmed + b.provisional]
     # počítadlá lievika idú vždy plným výpočtom (rovnaké stats)
     from collections import Counter
     s1, s2 = Counter(), Counter()

@@ -451,9 +451,10 @@ def _owned(sources: list[list[Event]], shard: tuple[int, int]) -> set[str]:
 def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomputes: int,
             legacy: bool = False, engine: str = "full", frac: float | None = None, heartbeat: float = 0.0,
             advance: float = 0.0, churn: float = 0.0, match: bool = True, fracs: list[float] | None = None,
-            shard: tuple[int, int] | None = None, rows: bool = False) -> dict:
+            shard: tuple[int, int] | None = None, rows: bool = False, outage: int | None = None) -> dict:
     """`fracs` = podiel zmenených zápasov pre cykly 1, 2, … (namiesto jedného `frac`); `shard` = (i, n):
-    worker spracuje len svoje športy (zdroje generuje a mení celé, aby postupnosť zmien bola rovnaká)."""
+    worker spracuje len svoje športy (zdroje generuje a mení celé, aby postupnosť zmien bola rovnaká);
+    `outage` = index knihy, ktorej zdroj v cykle 2 vypadne (prázdny) a v cykle 3 sa vráti celý."""
     t0 = time.perf_counter()
     sources = gen(books, seed, scale, live, legacy)
     gen_s = time.perf_counter() - t0
@@ -480,6 +481,8 @@ def run_one(books: int, seed: int, scale: float, cycles: int, live: bool, recomp
             if churn:
                 sources = churn_events(sources, crng, churn, pool)
         view = sources if own is None else [[e for e in s if e.sport in own] for s in sources]
+        if outage is not None and c == 2:
+            view = [[] if i == outage else s for i, s in enumerate(view)]
         times, dig = cycle(view, live, silent, recomputes, memo, now, diff=engine == "diff", match=mm, rows=rows)
         cyc.append({"times_ms": times, "digest": dig, "rss_mib": _rss_mib(), "rss_now_mib": _rss_now_mib(),
                     "frac": fracs[c - 1] if fracs and c else frac if c else None})
@@ -581,6 +584,7 @@ def main(argv=None) -> int:
     ap.add_argument("--advance", type=float, default=0.0, help="posun hodín medzi cyklami v sekundách (expirácia)")
     ap.add_argument("--churn", type=float, default=0.0,
                     help="podiel zápasov so zmenenou identitou za cyklus (preložený, premenovaný, zmiznutý/nový)")
+    ap.add_argument("--outage-book", type=int, help="index knihy, ktorej zdroj v cykle 2 vypadne a v cykle 3 sa vráti")
     a = ap.parse_args(argv)
     if a.compare:
         return compare(*a.compare)
@@ -590,7 +594,8 @@ def main(argv=None) -> int:
            "--engine", a.engine, "--heartbeat", str(a.heartbeat), "--advance", str(a.advance), "--churn", str(a.churn)]
     fwd += (["--no-match"] if a.no_match else []) + (["--frac", str(a.frac)] if a.frac is not None else [])
     fwd += (["--fracs", a.fracs] if a.fracs else []) + (["--live"] if a.live else [])
-    fwd += ["--legacy-live"] if a.legacy_live else []
+    fwd += (["--legacy-live"] if a.legacy_live else []) + (["--outage-book", str(a.outage_book)]
+                                                         if a.outage_book is not None else [])
     # pevný hash seed: pôvodný matcher (18f69f0) mal v LIVE legacy poradie kandidátov z množiny reťazcov
     env = {**os.environ, "PYTHONHASHSEED": "0"}
     if a.shards:
@@ -618,7 +623,7 @@ def main(argv=None) -> int:
         return 0
     shard = tuple(int(x) for x in a.shard.split("/")) if a.shard else None
     r = run_one(a.books, a.seed, a.scale, cycles, a.live or a.legacy_live, a.recomputes, a.legacy_live,
-                a.engine, a.frac, a.heartbeat, a.advance, a.churn, not a.no_match, fracs, shard, a.rows)
+                a.engine, a.frac, a.heartbeat, a.advance, a.churn, not a.no_match, fracs, shard, a.rows, a.outage_book)
     c = r["cycles"]
     print(f"books={r['books']} live={r['live']} reps={r['representations']} markets={r['markets']} "
           f"quotes={r['quotes']} gen={r['gen_s']}s peakRSS={r['peak_rss_mib']}MiB engine={r['engine']}")

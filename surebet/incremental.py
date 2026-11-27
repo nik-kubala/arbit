@@ -168,11 +168,19 @@ class ArbMemo:
         self.check_every = check_every
         self.max_entries = max_entries
         self.calls = 0
-        self.hits = self.misses = self.uncached = self.mismatches = 0
+        self.hits = self.misses = self.uncached = self.mismatches = self.failures = 0
         self.unit_hits = self.unit_misses = 0
         self.sig_hits = self.sig_misses = 0
 
-    def signatures(self, events: list[Event], now: float, max_age_sec: float | None) -> list:
+    def signatures(self, events: list[Event], now: float, max_age_sec: float | None) -> list | None:
+        """Signatúry zápasov (pozri `_signatures`); None po chybe pamäte (volajúci ich potom nepodá ďalej)."""
+        try:
+            return self._signatures(events, now, max_age_sec)
+        except Exception:                    # noqa: BLE001 – chyba pamäte nesmie zastaviť sken
+            self._failed("signatúry")
+            return None
+
+    def _signatures(self, events: list[Event], now: float, max_age_sec: float | None) -> list:
         """Ako `signature` pre každý zápas, ale signatúra trhu sa prepočíta len pri inom obsahu alebo keď čas
         prekročí hranicu niektorého bitu. Snímka = kľúče výsledkov a n-tice kurzov; porovnáva sa rovnosťou
         (totožný objekt alebo rovnaké polia Quote), takže zachytí prestavbu bridgeom aj zmenu zoznamu na
@@ -238,6 +246,12 @@ class ArbMemo:
         self.memo.clear()
         self.sigs.clear()
 
+    def _failed(self, what: str) -> None:
+        self.failures += 1
+        log.exception("Inkrementálna arbitráž zlyhala (%s) – pamäť vyprázdnená, platí plný prepočet", what)
+        self.memo.clear()
+        self.sigs.clear()
+
     def find_surebets(self, events: list[Event], total_stake: float = 100.0, min_profit: float = 1.0,
                       max_profit: float = float("inf"), max_age_sec: float | None = None, round_to: float = 0,
                       books: list[str] | None = None, exclude: list[str] | None = None,
@@ -249,8 +263,18 @@ class ArbMemo:
         if stats is not None:              # počítadlá lievika (engine_funnel, scan_capture) – plný výpočet
             return arbitrage.find_surebets(events, total_stake, min_profit, max_profit, max_age_sec, round_to,
                                            books, exclude, family, now, stats)
+        try:
+            return self._find(events, total_stake, min_profit, max_profit, max_age_sec, round_to, books, exclude,
+                              family, now, sigs)
+        except Exception:                    # noqa: BLE001 – chyba pamäte nesmie zastaviť sken
+            self._failed("find_surebets")
+            return arbitrage.find_surebets(events, total_stake, min_profit, max_profit, max_age_sec, round_to,
+                                           books, exclude, family, now)
+
+    def _find(self, events, total_stake, min_profit, max_profit, max_age_sec, round_to, books, exclude, family,
+              now: float, sigs: list | None) -> list[Surebet]:
         if sigs is None:
-            sigs = self.signatures(events, now, max_age_sec)
+            sigs = self._signatures(events, now, max_age_sec)
         books_t, excl_t = tuple(books or ()), tuple(exclude or ())
         fpk = ("flip", max_age_sec, books_t, excl_t, family, arbitrage.FLIP_RATIO)
         pk = (total_stake, min_profit, max_profit, max_age_sec, round_to, books_t, excl_t, family,
@@ -348,8 +372,15 @@ class ArbMemo:
     def undated(self, events: list[Event], max_age_sec: float | None, books: list[str] | None,
                 exclude: list[str] | None, now: float, sigs: list | None = None) -> int:
         """Rovnaké ako arbitrage._undated (počet platných kurzov bez známeho veku)."""
+        try:
+            return self._undated(events, max_age_sec, books, exclude, now, sigs)
+        except Exception:                    # noqa: BLE001 – chyba pamäte nesmie zastaviť sken
+            self._failed("počet kurzov bez veku")
+            return arbitrage._undated(events, max_age_sec, books, exclude, now)
+
+    def _undated(self, events, max_age_sec, books, exclude, now: float, sigs: list | None) -> int:
         if sigs is None:
-            sigs = self.signatures(events, now, max_age_sec)
+            sigs = self._signatures(events, now, max_age_sec)
         pk = ("undated", max_age_sec, tuple(books or ()), tuple(exclude or ()))
         n = 0
         for ev, sig in zip(events, sigs):
