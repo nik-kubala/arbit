@@ -979,6 +979,122 @@ def test_paging_and_new_market_types():
     assert len(adapter.collect()) == 1                                       # LIVE vypnuté = jedna dávka
 
 
+def test_failing_sport_does_not_abort_pass():
+    """Jeden zlyhaný šport nezastaví ostatné: ich kurzy sa obnovia (inak po dvoch prechodoch expirujú a ich zápasy
+    sa odstránia a vrátia ako nové). Zlyhaný šport je `pending` s dôvodom, zdravé ostanú použiteľné; ak nevyšiel
+    žiadny šport, zdroj je `stale`. Blokovanie a pauza pruhu prechod zastavia."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("41", "43"), clock, live=None)      # volejbal je v katalógu pred stolným tenisom
+    adapter = adapter_for(client, clock, live_sec=0)
+    store = OddsStore(clock=clock)
+    adapter.cycle()
+    _pump(adapter, store)
+    assert len(adapter._items["prematch"]) == 40 and adapter.collect()[0].health.usable
+    orig = client.events
+
+    def broken(category, games, top, skip):
+        if category == "41":
+            raise api.ApiError("events: Result 0")
+        return orig(category, games, top, skip)
+
+    client.events = broken
+    clock.t += 180
+    adapter.cycle()                                          # žiadna výnimka
+    pre, applied = _pump(adapter, store)["prematch"]
+    assert pre.removed == () and applied.status == APPLIED
+    tennis = {i: it.confirmed_at for i, it in adapter._items["prematch"].items() if it.token[0] == "43"}
+    volley = {i: it.confirmed_at for i, it in adapter._items["prematch"].items() if it.token[0] == "41"}
+    assert tennis and set(tennis.values()) == {clock.t}       # šport za zlyhaným sa obnovil
+    assert volley and set(volley.values()) == {CAPTURE_AT}    # zlyhaný šport si drží staré potvrdenia
+    pre = adapter.collect()[0]
+    assert pre.health.usable and "nedokončil 1" in pre.health.reasons[0], pre.health
+    assert pre.coverage.pending == {"sports": 0, "fixtures": 1} and not pre.coverage.complete
+    client.events = lambda category, games, top, skip: (_ for _ in ()).throw(api.ApiError("events: Result 0"))
+    clock.t += 180
+    adapter.cycle()                                          # nevyšiel žiadny šport = systémové zlyhanie
+    pre = adapter.collect()[0]
+    assert not pre.health.usable and pre.health.state == "stale", pre.health
+    client.events = orig
+    clock.t += 180
+    adapter.cycle()
+    health = adapter.collect()[0].health
+    assert health.usable and not health.reasons               # ďalší úplný prechod je znovu „ok“ bez dôvodu
+    # pauza pruhu (429/503) a blokovanie prechod zastavia: ďalšie športy sa v ňom už nepýtajú
+    asked = []
+
+    def paused(category, games, top, skip):
+        asked.append(category)
+        if category == "41":
+            raise api.ApiError("events: rate_limited 429", paused=True)
+        return orig(category, games, top, skip)
+
+    client.events = paused
+    try:
+        adapter.cycle()
+        raise AssertionError("pauza pruhu musí prechod zastaviť")
+    except api.ApiError as e:
+        assert e.paused
+    assert asked == ["41"]                                    # šport za pauzou sa už nepýtal
+
+
+def test_missing_declared_count_pages_to_the_end():
+    """Bez `UnpaginatedEventCount` sa stránkuje až po krátku/prázdnu stránku; odstraňuje sa len po pozorovanom
+    konci ponuky (inak by prvá stránka „stačila“ a zvyšok športu by sa odstránil)."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    adapter = adapter_for(client, clock, page=7, live_sec=0)
+    store = OddsStore(clock=clock)
+    adapter.cycle()
+    _pump(adapter, store)
+    assert len(adapter._items["prematch"]) == 20
+    orig = client.events
+
+    def no_count(category, games, top, skip):
+        data, at = orig(category, games, top, skip)
+        data.pop("UnpaginatedEventCount", None)
+        return data, at
+
+    client.events = no_count
+    client.calls.clear()
+    gone = str(client.rows["31"].pop()[1]["Id"])
+    clock.t += 180
+    adapter.cycle()
+    assert [c[4] for c in client.calls if c[0] == "events"] == [0, 7, 14]
+    pre, applied = _pump(adapter, store)["prematch"]
+    assert pre.removed == (gone,) and applied.status == APPLIED   # len zápas, ktorý naozaj zmizol
+
+
+def test_count_change_between_pages_blocks_removal():
+    """Keď sa počet zápasov medzi stránkami zmenil, posun stránok mohol zápas preskočiť -> nič sa neodstraňuje;
+    odstráni ho až prechod, v ktorom počet sedí."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    adapter = adapter_for(client, clock, page=7, live_sec=0)
+    store = OddsStore(clock=clock)
+    adapter.cycle()
+    _pump(adapter, store)
+    orig = client.events
+
+    def shifting(category, games, top, skip):
+        data, at = orig(category, games, top, skip)
+        if skip:
+            data["UnpaginatedEventCount"] -= 1               # medzi stránkami zápas skončil/pribudol
+        return data, at
+
+    client.events = shifting
+    gone = str(client.rows["31"].pop()[1]["Id"])
+    clock.t += 180
+    adapter.cycle()
+    pre = _pump(adapter, store)["prematch"][0]
+    assert pre.removed == () and gone in adapter._items["prematch"]
+    assert adapter.collect()[0].coverage.pending == {"sports": 0, "fixtures": 1}
+    client.events = orig
+    clock.t += 180
+    adapter.cycle()
+    pre, applied = _pump(adapter, store)["prematch"]
+    assert pre.removed == (gone,) and applied.status == APPLIED
+
+
 def test_unusable_states():
     """Blokovanie (401/403/429/challenge), mŕtve vlákno, neúplný prvý prechod = Health.usable False
     a most nič neexportuje (`testkit.prices(...) == {}`)."""
@@ -1049,17 +1165,14 @@ def test_coverage_reports_declared_pending_and_gaps():
         return orig(category, games, top, skip)
 
     client.events = broken
-    try:
-        adapter.cycle()
-    except api.ApiError:
-        pass
+    adapter.cycle()                                                        # chyba športu prechod nezastaví
     pre, live = adapter.collect()
     hockey_markets = sum(e["DetailCount"] for _p, e in client.rows["31"])
     assert pre.coverage.declared == {"sports": 2, "fixtures": 182, "markets": hockey_markets}, pre.coverage
     missing = 182 - len(client.rows["31"])
     assert missing > 0 and pre.coverage.pending == {"sports": 1, "fixtures": missing}
     assert not pre.coverage.complete
-    assert not pre.health.usable                                            # prvý prechod nedobehol
+    assert pre.health.usable and pre.health.reasons      # hokej je čerstvý, volejbal čaká (pending) s dôvodom
     client.events = orig
     adapter.cycle()
     pre, live = adapter.collect()
@@ -1115,8 +1228,8 @@ def test_refresh_before_alert():
 
 
 def test_client_protocol_and_http_post():
-    """TiposClient cez PoliteHTTP.post: token zo session, `Verify` hlavička pre LIVE, obnova vypršanej session,
-    Result 0 = chyba, 403 = blokované bez ďalšieho requestu."""
+    """TiposClient cez PoliteHTTP.post: token zo session, `Verify` hlavička pre LIVE, obnova vypršanej session
+    (Result 3) aj odmietnutého tokenu (Result 0) raz, `paused` pri 429, 403 = blokované bez ďalšieho requestu."""
     from ...ingestion.transport.http import PoliteHTTP
 
     class Resp:
@@ -1152,12 +1265,24 @@ def test_client_protocol_and_http_post():
     c, s = client([Resp(200, {"Result": 1, "Token": "L"}), Resp(200, dict(live))])
     sports, _at = c.live()
     assert len(sports) == 11 and s.calls[1][2] == {"Verify": "sport L"} and s.calls[0][1]["AppType"] == 0
-    c, s = client([Resp(200, {"Result": 1, "Token": "t"}), Resp(200, {"Result": 0, "ReturnValue": None})])
+    c, s = client([Resp(200, {"Result": 1, "Token": "t1"}), Resp(200, {"Result": 0}),
+                   Resp(200, {"Result": 1, "Token": "t2"}), Resp(200, dict(cats))])
+    assert len(c.categories()[0]) == 38                                    # Result 0 = raz nový token a pokus
+    assert [(p, b.get("Token")) for p, b, _h in s.calls] == [
+        (api.INIT, None), (api.CATEGORIES, "t1"), (api.INIT, None), (api.CATEGORIES, "t2")]
+    c, s = client([Resp(200, {"Result": 1, "Token": "t1"}), Resp(200, {"Result": 0}),
+                   Resp(200, {"Result": 1, "Token": "t2"}), Resp(200, {"Result": 0})])
     try:
         c.categories()
-        raise AssertionError("Result 0 musí byť chyba")
+        raise AssertionError("opakovaný Result 0 musí byť chyba")
     except api.ApiError as e:
-        assert not e.blocked
+        assert not e.blocked and not e.paused and len(s.calls) == 4        # bez ďalších pokusov
+    c, s = client([Resp(200, {"Result": 1, "Token": "t"}), Resp(429)])
+    try:
+        c.categories()
+        raise AssertionError("429 musí byť chyba")
+    except api.ApiError as e:
+        assert e.paused and not e.blocked and len(s.calls) == 2             # pauza pruhu, nie nový token
     c, s = client([Resp(200, {"Result": 1, "Token": "t"}), Resp(403)])
     try:
         c.categories()

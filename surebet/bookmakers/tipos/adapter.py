@@ -95,6 +95,7 @@ class TiposAdapter(Adapter):
         self._passes = self._polls = 0
         self._pass_at = self._poll_at = 0.0      # čas posledného úplného prechodu / LIVE odpovede
         self._errors: dict[str, str | None] = {"prematch": None, "live": None, "hub": None}
+        self._pass_errors: dict[str, str] = {}   # športy, ktoré v poslednom prechode zlyhali (nikdy sa nemenia na mieste)
         self._blocked: str | None = None
         # SignalR (mení len vlákno hubu, pod zámkom)
         self._hub_up = False
@@ -168,15 +169,23 @@ class TiposAdapter(Adapter):
                   if not c.get("IsVirtual") and (c.get("Base") or {}).get("Id")}
         with self._lock:
             self._sports = sports
+        self._pass_errors = {}                   # každý prechod začína čistý; zlyhania športov pribudnú nižšie
         for sport in sports:                     # typy trhov všetkých športov skôr, než sa stiahne prvý
             if sport not in self._probed and not self._stop.is_set():
-                data, _ = self.client.events(sport, None, 1, 0)   # bez GameIds = hlavný typ + AvailableGames
+                try:
+                    data, _ = self.client.events(sport, None, 1, 0)   # bez GameIds = hlavný typ + AvailableGames
+                except api.ApiError as e:
+                    self._sport_error(sport, e)
+                    continue
                 self._games |= api.game_ids(data)
                 self._probed.add(sport)
         for sport in sports:
             if self._stop.is_set():
                 return
-            self._sport(sport)
+            try:
+                self._sport(sport)
+            except api.ApiError as e:
+                self._sport_error(sport, e)
         with self._lock:
             items = self._items["prematch"]
             for fid in [f for f, it in items.items() if it.token[0] not in sports]:
@@ -189,33 +198,51 @@ class TiposAdapter(Adapter):
     def _sport(self, sport: str) -> None:
         for attempt in (0, 1):
             games, seen, declared, skip, listed = sorted(self._games), {}, 0, 0, set()
+            counts, end = set(), False
             while True:
                 data, at = self.client.events(sport, games, self.page, skip)
                 self._games |= api.game_ids(data)
                 listed |= api.available(data)
                 declared = max(declared, int(data.get("UnpaginatedEventCount") or 0))
+                counts.add(int(data.get("UnpaginatedEventCount") or 0))
                 rows = list(api.walk(data.get("EventTree")))
                 for path, event in rows:
                     seen[str(event.get("Id"))] = (path, event, at)
                 skip += self.page
-                if not rows or skip >= declared or self._stop.is_set():
+                # koniec ponuky pozorovaný: krátka/prázdna stránka, alebo stiahnuté všetko deklarované
+                end = len(rows) < self.page or bool(declared and skip >= declared)
+                if end or self._stop.is_set():
                     break
             # typ z filtra športu, o ktorý sme nežiadali (pribudol počas dňa) -> v zápasoch chýba, šport ešte raz;
             # typy, ktoré prišli priamo v zápasoch, už v odpovedi sú
             if attempt or listed <= set(games):
                 break
-        self._apply(sport, seen, declared)
+        # počet sa medzi stránkami zmenil = posun stránok mohol zápas preskočiť -> nič sa neodstraňuje
+        self._apply(sport, seen, declared, complete=end and len(counts) == 1)
 
-    def _apply(self, sport: str, seen: dict, declared: int) -> None:
+    def _sport_error(self, sport: str, e: api.ApiError) -> None:
+        """Zlyhanie jedného športu nesmie zastaviť ostatné (inak ich kurzy po dvoch prechodoch expirujú);
+        blokovanie a pauza pruhu (429/503) prechod zastavia. Neúplný šport drží `pending` a nič sa z neho neodstraňuje."""
+        if e.blocked or e.paused:
+            raise e
+        log.warning("Tipos šport %s: %s – ostatné športy pokračujú", sport, e)
+        self._pass_errors = {**self._pass_errors, sport: str(e)}   # celý prechod tým nie je úplný (health)
+        with self._lock:
+            if sport in self._declared:          # nikdy nedokončený šport je v pending už ako chýbajúci
+                declared, markets, missing = self._declared[sport]
+                self._declared[sport] = (declared, markets, max(1, missing))
+
+    def _apply(self, sport: str, seen: dict, declared: int, complete: bool) -> None:
         markets = sum(int(event.get("DetailCount") or 0) for _path, event, _at in seen.values())
         with self._lock:
             items = self._items["prematch"]
             for fid, (path, event, at) in seen.items():
                 self._put(fid, sport, path, event, at)
-            if len(seen) >= declared and not self._stop.is_set():
+            if complete and len(seen) >= declared and not self._stop.is_set():
                 for fid in [f for f, it in items.items() if it.token[0] == sport and f not in seen]:
                     del items[fid]
-            self._declared[sport] = (declared, markets, max(0, declared - len(seen)))
+            missing = max(0, declared - len(seen))
+            self._declared[sport] = (declared, markets, missing if complete else max(1, missing))
 
     def _put(self, fid: str, sport: str, path: tuple, event: dict, at: float) -> None:
         """Pod zámkom. Token = obsah zápasu; nezmenený obsah drží ten istý objekt (lacné porovnanie v collect)
@@ -562,7 +589,13 @@ class TiposAdapter(Adapter):
             why = self._errors["prematch"] or "prechod ponukou trvá príliš dlho"
             return Health(False, "stale", (f"posledný úplný prechod pred {now - self._pass_at:.0f} s: {why}",),
                           HEALTH_TTL)
-        return Health(True, "ok", (), HEALTH_TTL)
+        failed = self._pass_errors
+        why = "; ".join(f"{s}: {e}" for s, e in list(failed.items())[:3])
+        if failed and len(failed) >= len(self._sports):   # nestiahol sa žiadny šport = systémové zlyhanie
+            return Health(False, "stale", (f"posledný prechod nestiahol žiadny šport ({why})",), HEALTH_TTL)
+        # zlyhaný šport je v pokrytí `pending`, jeho kurzy dobehnú cez max_age; ostatné športy sú čerstvé
+        return Health(True, "ok", (f"posledný prechod nedokončil {len(failed)} športov ({why})",) if failed else (),
+                      HEALTH_TTL)
 
     def _live_health(self, now: float) -> Health:
         down = self._down()

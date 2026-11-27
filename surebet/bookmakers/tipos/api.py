@@ -55,11 +55,12 @@ _SCHEMA: dict[str, dict[int, tuple[str, str | None]]] = {
 
 
 class ApiError(Exception):
-    """Odpoveď sa nedá použiť; `blocked` = server odmietol prístup (401/403) – zber sa zastaví."""
+    """Odpoveď sa nedá použiť; `blocked` = server odmietol prístup (401/403) – zber sa zastaví,
+    `paused` = pruh je v pauze (429/503) – prechod sa nesmie hnať ďalšími požiadavkami."""
 
-    def __init__(self, message: str, blocked: bool = False):
+    def __init__(self, message: str, blocked: bool = False, paused: bool = False):
         super().__init__(message)
-        self.blocked = blocked
+        self.blocked, self.paused = blocked, paused
 
 
 def _varint(b: bytes, pos: int) -> tuple[int, int]:
@@ -163,7 +164,8 @@ class TiposClient:
     @staticmethod
     def _body(r, endpoint: str) -> dict:
         if not r.ok:
-            raise ApiError(f"{endpoint}: {r.error} {r.status or ''}".strip(), blocked=r.error == "blocked")
+            raise ApiError(f"{endpoint}: {r.error} {r.status or ''}".strip(), blocked=r.error == "blocked",
+                           paused=r.error in ("paused", "rate_limited"))
         if not isinstance(r.data, dict):
             raise ApiError(f"{endpoint}: odpoveď nie je objekt")
         return r.data
@@ -184,14 +186,15 @@ class TiposClient:
         return token
 
     def call(self, path: str, body: dict, endpoint: str, app: int = PREMATCH_APP) -> tuple[dict, float]:
-        """-> (obálka odpovede, čas prijatia). Vypršaná session (Result 3) sa raz obnoví."""
+        """-> (obálka odpovede, čas prijatia). Vypršaná (Result 3) alebo odmietnutá (Result 0) session sa raz
+        obnoví novým tokenom, aby token nemusel čakať na reštart procesu."""
         for attempt in (0, 1):
             token = self._token(app)
             headers = {"Verify": f"sport {token}"} if app == LIVE_APP else None   # LIVE API to vyžaduje
             r = self._lane(app).post(path, {**body, "LanguageID": LANGUAGE, "Token": token}, endpoint, headers)
             data = self._body(r, endpoint)
             result = data.get("Result")
-            if result == SESSION_EXPIRED and attempt == 0:
+            if result in (SESSION_EXPIRED, FAILED) and attempt == 0:
                 with self._lock:
                     if self._tokens.get(app) == token:
                         del self._tokens[app]
@@ -199,7 +202,7 @@ class TiposClient:
             if result not in (SUCCESS, NO_CHANGE):
                 raise ApiError(f"{endpoint}: Result {result!r}")
             return data, r.finished_at
-        raise ApiError(f"{endpoint}: session opakovane vypršala")
+        raise ApiError(f"{endpoint}: session opakovane neplatná")
 
     def categories(self) -> tuple[list[dict], float]:
         """-> (športy prvej úrovne vrátane virtuálnych skratiek `IsVirtual`, čas prijatia)."""

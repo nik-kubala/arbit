@@ -29,7 +29,8 @@ kde `ReturnValue` je base64 protobuf (PRE-MATCH) alebo JSON (LIVE). Schéma prot
 1. **Relácia:** `ApiSession/SportsBettingSessionService.svc/GetLiveInitData`
    `{"Version":"SK-I","LanguageID":17,"AppType":1|0,"CanGetRightBanner":false,"RecaptchaResponse":null}` →
    anonymný 32-znakový `Token` (`AppType` 1 PRE-MATCH, 0 LIVE). Žiadne cookies, žiadne prihlásenie.
-   `Result 3` (SessionExpired) → nový token a jeden opakovaný pokus (`api.TiposClient.call`).
+   `Result 3` (SessionExpired) alebo `Result 0` (odmietnutý token, 17. 11. 2026 bez tokenu) → nový token a jeden
+   opakovaný pokus (`api.TiposClient.call`); opakovaný `Result 0` je chyba, token sa ale nezasekne navždy.
 2. **Športy:** `Api/SportsBettingService.svc/GetWebStandardCategories` → strom šport → krajina → liga.
 3. **Typy trhov športu:** `GetWebStandardEvents` s `Top 1` bez `GameIds` (raz za beh na šport) →
    `AvailableGames`. Hlavný typ športu (19 „Zápas“, 2 „Víťaz zápasu“, 13 basketbal…) v `AvailableGames`
@@ -37,12 +38,19 @@ kde `ReturnValue` je base64 protobuf (PRE-MATCH) alebo JSON (LIVE). Schéma prot
    typov všetkých športov** – s typmi len vlastného športu server vynechal napr. „Zápas“ amerického futbalu
    (meranie 17. 11. 2026).
 4. **Zápasy a trhy:** `GetWebStandardEvents {CategoryID, Top 100, Skip, IncludeLiveCategories:false, GameIds}`
-   po stránkach; koniec zoznamu = `Skip ≥ UnpaginatedEventCount` (pole 3 odpovede) alebo prázdna stránka.
-   Bez `From/To` vráti server všetky budúce zápasy športu.
+   po stránkach; koniec zoznamu = `Skip ≥ UnpaginatedEventCount` (pole 3 odpovede), krátka alebo prázdna
+   stránka. Chýbajúce/nulové `UnpaginatedEventCount` (server ho nepošle) = stránkuje sa až po krátku/prázdnu
+   stránku – bez pozorovaného konca sa nič neodstraňuje (`adapter._sport`, test
+   `test_missing_declared_count_pages_to_the_end`). Bez `From/To` vráti server všetky budúce zápasy športu.
 5. **Nový typ trhu počas behu:** ak `AvailableGames` stránky obsahuje typ, o ktorý sme nežiadali, šport sa
    ešte raz stiahne s rozšíreným zoznamom (`adapter._sport`, test `test_paging_and_new_market_types`).
-6. **Zrušený zápas:** chýba v úplne stiahnutom športe → `removed`. Ak prechod športu nedosiahol
-   `UnpaginatedEventCount`, nič sa neodstráni (kurzy dobehnú cez `max_age`) a rozdiel ostane v `pending`.
+6. **Zrušený zápas:** chýba v úplne stiahnutom športe → `removed`. Odstraňuje sa len vtedy, keď bol koniec
+   ponuky pozorovaný, stiahnuté všetko deklarované a `UnpaginatedEventCount` sa medzi stránkami nezmenil
+   (posun stránok mohol zápas preskočiť, test `test_count_change_between_pages_blocks_removal`). Inak sa nič
+   neodstráni (kurzy dobehnú cez `max_age`) a rozdiel ostane v `pending`.
+6a. **Chyba jedného športu** (stránka zlyhá) prechod nezastaví: ostatné športy sa stiahnu, zlyhaný šport
+   ostane v `pending` a prechod sa nehlási ako `ok` (`Health` = `stale`). 401/403 a pauza pruhu (429/503)
+   prechod zastavia hneď (`adapter._sport_error`, test `test_failing_sport_does_not_abort_pass`).
 7. **Overenie pred upozornením (`refresh`)**: PRE-MATCH `GetWebStandardEventExt {EventID}` (rovnaký strom
    ako zoznam, všetky trhy zápasu), LIVE jedna nová LIVE odpoveď.
 8. **LIVE:** `Api/webapi/GetLiveEventsWL` s hlavičkou `Verify: sport <LIVE token>`,
@@ -79,7 +87,9 @@ kde `ReturnValue` je base64 protobuf (PRE-MATCH) alebo JSON (LIVE). Schéma prot
   `Result 0`. Adaptér aj tak používa vlastný token z `GetLiveInitData` ako stránka.
 - 401/403 → `ApiError(blocked=True)`: vlákno sa zastaví bez ďalšieho pokusu, obe vlákna končia, zdroj je
   `blocked` až do reštartu (`adapter._loop`, test `test_unusable_states`). 429/503 → pauza podľa
-  `Retry-After` v `PoliteHTTP`. `Result 0` → chyba, pauza ≥ 10 s, ďalší pokus v ďalšom cykle.
+  `Retry-After` v `PoliteHTTP`; `ApiError(paused=True)` prechod zastaví, ďalšie športy sa v ňom nepýtajú.
+  `Result 0` → nový token a jeden pokus (`api.TiposClient.call`); ak zlyhá znova, je to chyba jedného športu:
+  prechod pokračuje ďalším športom, pauza ≥ 10 s až do ďalšieho cyklu (`adapter._sport_error`).
 
 ## Úvodný stav a priebežné aktualizácie
 
