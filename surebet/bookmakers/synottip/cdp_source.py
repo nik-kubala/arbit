@@ -168,7 +168,8 @@ class CaptureSource:
                 continue
             self._ingest(path, event, at, transport="rest:event", cat=cat)
         total = data.get("UnpaginatedEventCount")
-        if isinstance(total, int) and total >= 0:
+        declared = isinstance(total, int) and total >= 0
+        if declared:
             self._declared_cat[cat] = total
         if state is None:
             return                       # zberač bez stránkovania: jedna odpoveď, úplnosť sa nedá potvrdiť
@@ -179,12 +180,16 @@ class CaptureSource:
         state["seen"] |= seen
         state["pages"] = max(state["pages"], page["page"] + 1)
         state["next"] = page["skip"] + n
-        if isinstance(total, int) and total > state["declared"]:
+        if declared and total > state["declared"]:
             state["declared"] = total
         done = n < page["top"] or (state["declared"] > 0 and state["next"] >= state["declared"])
-        # Kratšia stránka je podľa archívu koniec zoznamu, ale ak stávkovka deklaruje viac zápasov, než
-        # stránky dali, úplnosť sa potvrdiť nedá (server zoznam orezal) – nič sa neodstraňuje.
-        state["short"] = bool(done) and state["declared"] > 0 and len(state["seen"]) < state["declared"]
+        if done:
+            # Kratšia stránka je podľa archívu koniec zoznamu, ale dôkaz úplnosti je len deklarovaný počet
+            # (`UnpaginatedEventCount`) **na tejto, uzatváracej stránke**: počet z predošlej stránky
+            # nepotvrdzuje obsah poslednej, a bez potvrdenia nemožno tvrdiť, že zápasy, ktoré v dávke
+            # neboli, stávkovka stiahla. Rovnako sa neuzatvára dávka s menej zápasmi, než stávkovka deklaruje.
+            state["dekl"] = declared
+            state["short"] = not declared or len(state["seen"]) < state["declared"]
         state["complete"] = bool(not state["gap"] and not state["short"]) if done else None
         if state["complete"]:            # len ukončená dávka odstraňuje zápasy, ktoré v nej neboli
             self._drop_missing(cat, state["seen"])
@@ -200,7 +205,7 @@ class CaptureSource:
             if state is not None and state["complete"] is not True:
                 self._aborted[cat] += 1
             state = {"pass": page["pass"], "next": 0, "seen": set(), "pages": 0, "declared": 0,
-                     "complete": None, "gap": False, "gap_at": 0, "short": False}
+                     "complete": None, "gap": False, "gap_at": 0, "short": False, "dekl": False}
             self._passes[cat] = state
         return state
 
@@ -305,6 +310,9 @@ class CaptureSource:
             elif s["gap"]:
                 gaps.append(f"šport {cat}: v dávke {s['pass']} chýba stránka (ďalšia sa čakala na Skip {s['gap_at']}) "
                             "– zápasy sa neodstraňujú")
+            elif s["short"] and not s["dekl"]:
+                gaps.append(f"šport {cat}: uzatváracia stránka dávky {s['pass']} nemá deklarovaný počet zápasov "
+                            f"(UnpaginatedEventCount) – úplnosť sa nedá potvrdiť, zápasy sa neodstraňujú")
             elif s["short"]:
                 gaps.append(f"šport {cat}: stávkovka deklaruje {s['declared']} zápasov, stránky dali {len(s['seen'])} "
                             f"(dávka {s['pass']} sa ukončila kratšou stránkou) – zápasy sa neodstraňujú")

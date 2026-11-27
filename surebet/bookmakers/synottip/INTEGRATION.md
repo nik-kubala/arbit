@@ -31,7 +31,15 @@ počíta a platí novší capture. Odstrániť zápasy, ktoré v dávke neboli, 
 (kratšia/prázdna stránka alebo `Skip` po `UnpaginatedEventCount`) bez diery a bez rozdielu proti
 deklarovanému počtu. Neukončená dávka (plný počet strán, chýbajúca stránka, prerušenie, starší
 zberač bez `Skip`) nič neodstraňuje a hlási `Coverage.complete=False` + medzeru v `gaps`
-(`cdp_source._events`/`_drop_missing`/`_gaps`). Nové/zrušené zápasy = rozdiel medzi zoznamami.
+(`cdp_source._events`/`_drop_missing`/`_gaps`). Dôkaz úplnosti je **len** deklarovaný počet
+`UnpaginatedEventCount` na tej istej stránke, ktorá dávku ukončuje: počet z predošlej stránky
+nepotvrdzuje obsah poslednej, takže zmiešaná dávka (počet na prvej strane, kratšia stránka bez neho)
+sa neuzatvára a nič neodstraňuje. Explicitná nula naopak znamená úplný prázdny zoznam a odstrániť smie
+(`test_cdp_source_page_without_declared_count_never_removes`,
+`test_cdp_source_mixed_pass_needs_count_on_closing_page`). Dôsledok pre prvý ostrý beh: keby server
+posielal počet len na prvej stránke, viacstránkové športy (futbal > 500 zápasov) budú hlásiť
+`complete=False` s pomenovanou medzerou a nič neodstránia – viditeľné a bezpečné, nie tiché mazanie.
+Nové/zrušené zápasy = rozdiel medzi zoznamami.
 Trvalosť je ohraničená: zápas začatý viac než 6 h pred najnovším capture sa zo stavu odreže
 (`removed`) a začaté zápasy sa neplánujú na detail (`cdp_source._prune`/`plan`; horizont = čas
 posledného capture, nie hodiny steny).

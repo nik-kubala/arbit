@@ -133,12 +133,14 @@ def _event(fid: int) -> bytes:
     return b"".join(_pb(1, fid) if f == 1 else _pb(f, v) for f, v in _fields(_event_bytes()))
 
 
-def list_page(fids: list[int], declared: int) -> str:
-    """SYNTETICKÁ stránka zoznamu (schéma Events): obal šport 28 / krajina / súťaž + zápasy z reálneho záznamu."""
+def list_page(fids: list[int], declared: int | None) -> str:
+    """SYNTETICKÁ stránka zoznamu (schéma Events): obal šport 28 / krajina / súťaž + zápasy z reálneho záznamu.
+    `declared = None` = stránka bez poľa 3 (`UnpaginatedEventCount`)."""
     league = _pb(1, _pb(1, b"10") + _pb(2, b"Liga") + b"".join(_pb(5, _event(fid)) for fid in fids))
     country = _pb(1, _pb(1, b"21") + _pb(2, b"Krajina")) + _pb(2, league)
     sport = _pb(1, _pb(1, b"28") + _pb(2, b"Futbal")) + _pb(4, country)
-    return base64.b64encode(_pb(1, _pb(1, sport)) + _pb(3, declared)).decode()
+    count = b"" if declared is None else _pb(3, declared)
+    return base64.b64encode(_pb(1, _pb(1, sport)) + count).decode()
 
 
 def page_item(rv: str, *, skip: int, top: int, page: int = 0, pass_: int = 1, cat: str = "28",
@@ -586,6 +588,44 @@ def test_cdp_source_paged_declared_shortfall_blocks_removal_and_legacy_single_pa
     assert sorted(src._fixtures) == ["101", "201"] and sorted(src._declared_cat) == ["28", "31"]
     assert src.collect()[0].coverage.declared == {"fixtures": 2}
 
+
+
+def test_cdp_source_page_without_declared_count_never_removes():
+    """Stránka bez `UnpaginatedEventCount` nie je dôkaz úplnosti: dávka sa neuzavrie a zápasy, ktoré v nej
+    nie sú, sa neodstraňujú. Explicitná nula je naopak úplná prázdna snímka – odstrániť sa smie."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102, 103], 3), skip=0, top=4, page=0, pass_=1, at=t)) is None
+    batch, = src.collect()
+    assert batch.coverage.complete is True and sorted(src._fixtures) == ["101", "102", "103"]
+    # bez poľa 3 a bez 102/103: nič sa neodstraňuje (chýbajúce zápasy nie sú dôkaz stiahnutia)
+    assert src.accept(page_item(list_page([101], None), skip=0, top=4, page=0, pass_=2, at=t + 10)) is None
+    delta, = src.collect()
+    assert sorted(src._fixtures) == ["101", "102", "103"] and sorted(delta.removed) == []
+    assert delta.coverage.complete is False
+    assert any("nemá deklarovaný počet zápasov" in g for g in delta.coverage.gaps), delta.coverage.gaps
+    # explicitná nula = stávkovka deklaruje prázdny zoznam: úplná snímka, odstráni všetko
+    assert src.accept(page_item(list_page([], 0), skip=0, top=4, page=0, pass_=3, at=t + 20)) is None
+    delta, = src.collect()
+    assert sorted(delta.removed) == ["101", "102", "103"] and src.status()["fixtures"] == 0
+
+
+def test_cdp_source_mixed_pass_needs_count_on_closing_page():
+    """Zmiešaná dávka: prvá stránka s deklarovaným počtom, uzatváracia (kratšia) stránka **bez** neho.
+    Úplnosť potvrdzuje len počet na stránke, ktorá dávku ukončuje – inak by sa zápasy mazali na základe
+    starého počtu a bez potvrdenia poslednej stránky."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102, 103, 104], 4), skip=0, top=8, page=0, pass_=1, at=t)) is None
+    assert sorted(src._fixtures) == ["101", "102", "103", "104"]
+    assert src.collect()[0].coverage.complete is True
+    # dávka 2: prvá stránka deklaruje 3 zápasy (2 ich nesie), uzatváracia stránka 1 zápas a žiadny počet
+    assert src.accept(page_item(list_page([101, 102], 3), skip=0, top=2, page=0, pass_=2, at=t + 10)) is None
+    assert src.accept(page_item(list_page([103], None), skip=2, top=2, page=1, pass_=2, at=t + 11)) is None
+    delta, = src.collect()
+    assert sorted(src._fixtures) == ["101", "102", "103", "104"] and sorted(delta.removed) == []
+    assert delta.coverage.complete is False
+    assert any("uzatváracia stránka" in g or "nemá deklarovaný počet" in g for g in delta.coverage.gaps), delta.coverage.gaps
 
 
 def test_valid_arbitrage_and_false_lookalikes():
