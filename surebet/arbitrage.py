@@ -362,7 +362,15 @@ def _line_best(ev: Event, dim, keys, filt, total_stake, min_profit, max_profit, 
               for k in keys}
     top_down = {k: max((q.price for q in ev.markets[k].get(down, ()) if valid_price(q.price)), default=0)
                 for k in keys}
+    # Široký rebrík spracuj priebežne ako pôvodné hľadanie; nezadržuj O(K²) dvojíc.
+    stream = len(keys) > 128
     cands = []
+    best, best_i = None, -1
+
+    def pair(ka, kb):
+        return _pair(ev, f"{ka}~{kb}", up, filt(ka).get(up), down, filt(kb).get(down),
+                     total_stake, min_profit, max_profit, round_to, family)
+
     for ka in keys:
         top_a = top_up[ka]
         if top_a <= 1:
@@ -373,7 +381,14 @@ def _line_best(ev: Event, dim, keys, filt, total_stake, min_profit, max_profit, 
             top_b = top_down[kb]
             if top_b <= 1 or (bound := _quick_profit([top_a, top_b])) < min_profit:
                 continue
-            cands.append((bound, ka, kb))
+            if stream:
+                sb = pair(ka, kb)
+                if sb and (best is None or sb.profit_pct > best.profit_pct):
+                    best = sb
+            else:
+                cands.append((bound, ka, kb))
+    if stream:
+        return best
     for _, ka, kb in cands:              # filtre v pôvodnom poradí (rovnaké počítadlá lievika)
         filt(ka)
         filt(kb)
@@ -381,13 +396,11 @@ def _line_best(ev: Event, dim, keys, filt, total_stake, min_profit, max_profit, 
     # filtra je horná hranica zisku dvojice (aj so zaokrúhlenými vkladmi), takže od najvyššieho stropu
     # sa môže skončiť, keď strop + zaokrúhlenie na 0,01 + relatívna chyba float (pri obrích kurzoch)
     # nedosiahne ani zhodu s najlepšou dvojicou.
-    best, best_i = None, -1
     for i in sorted(range(len(cands)), key=lambda i: -cands[i][0]):
         bound, ka, kb = cands[i]
         if best is not None and bound + 0.006 + 1e-9 * (abs(bound) + 100) < best.profit_pct:
             break
-        sb = _pair(ev, f"{ka}~{kb}", up, filt(ka).get(up), down, filt(kb).get(down),
-                   total_stake, min_profit, max_profit, round_to, family)
+        sb = pair(ka, kb)
         if sb and (best is None or sb.profit_pct > best.profit_pct or (sb.profit_pct == best.profit_pct and i < best_i)):
             best, best_i = sb, i
     return best
@@ -698,8 +711,9 @@ def find_split(events: list[Event], total_stake: float, main_min: float, near_mi
       presnom (nezaokrúhlenom) zisku ako v ňom – dnešní volitelia dávajú inf.
     `engine` = incremental.ArbMemo (rovnaký výsledok, nezmenené zápasy sa nepočítajú znova)."""
     find = find_surebets if engine is None else engine.find_surebets
+    kw = {} if engine is None else {"phase": "split"}
     raw = find(events, total_stake, min(main_min, near_min), max_profit, max_age_sec, 0, books,
-               now=now, stats=stats)
+               now=now, stats=stats, **kw)
     near = [sb for sb in raw if sb.profit_pct >= near_min]
     main = []
     for sb in raw:
@@ -838,9 +852,11 @@ def classify_opportunities(
       orientation (trh so stranami v orientačnevoľnej skupine).
     """
     invalid: Counter = Counter()
-    find, sigs = find_surebets, None
+    find, sigs, kw = find_surebets, None, {}
+    revision = engine.revision if engine is not None else None
     if engine is not None:
         find = engine.find_surebets
+        kw["phase"] = "confirmed"
         if now is not None and (max_age_sec or confirmed_raw is None):
             # zamrznutý čas: signatúry raz pre _undated aj hľadanie; bez neho si každé volanie vezme
             # vlastný čas ako plný výpočet (kurz expirovaný počas skenu sa nesmie použiť)
@@ -848,8 +864,12 @@ def classify_opportunities(
     if max_age_sec:
         invalid["stale"] = (_undated(confirmed_events, max_age_sec, books, exclude, now) if engine is None
                             else engine.undated(confirmed_events, max_age_sec, books, exclude, now, sigs))
+    if engine is not None and engine.revision != revision:
+        # Kontrola veku zneplatnila signatúry pre tento beh, nie iba záznamy cache.
+        find, sigs, kw = find_surebets, None, {}
     if confirmed_raw is None:               # WP4.3: hotový výsledok find_split ide bez prepočtu
-        kw = {} if sigs is None else {"sigs": sigs}
+        if sigs is not None:
+            kw["sigs"] = sigs
         confirmed_raw = find(confirmed_events, total_stake, min_profit, max_profit,
                              max_age_sec, round_to, books, exclude, now=now, stats=stats, **kw)
     # tieň cien (O(F² log F) na zápas) len pre zápasy s tipom; posledný zápas s daným id ako predtým dict
@@ -866,6 +886,7 @@ def classify_opportunities(
         if _finish(sb, invalid, provisional):
             confirmed.append(sb)
 
+    kw = {} if find is find_surebets else {"phase": "provisional"}
     for group in provisional_groups or []:
         src = group.event
         ev = src
@@ -882,7 +903,7 @@ def classify_opportunities(
                         ev.add_quote(market, o, q)
         gsh = None
         for i, sb in enumerate(find([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
-                                    books, exclude, now=now, stats=stats)):
+                                    books, exclude, now=now, stats=stats, **kw)):
             if i == 0 and not group.orientation_free:
                 gsh = consistency.shadow(ev, book_family)
             sb.klass = PROVISIONAL

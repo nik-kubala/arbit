@@ -106,9 +106,11 @@ class MatchMemo:
     """Trvalý graf kandidátov + pamäť párovania po komponentoch; `resolve` má rovnaké rozhranie aj
     výsledok ako matcher.resolve."""
 
-    def __init__(self, check_every: int = 0):
+    def __init__(self, check_every: int = 0, max_edges: int = 250_000):
         self.check_every = check_every
-        self.calls = 0
+        self.max_edges = max_edges
+        self.evictions = 0
+        self.calls = self.checks = 0
         self.key = None
         self.components = self.hits = self.misses = self.rematched = self.fallbacks = self.mismatches = 0
         self.pairs = 0                       # vyhodnotené kandidátske páry (vetá) – miera práce na grafe
@@ -121,6 +123,7 @@ class MatchMemo:
         self.comp_of: dict[str, int] = {}            # id -> číslo komponentu
         self.comps: dict[int, tuple] = {}            # číslo -> (členovia, poradie, zdroje, výsledok)
         self.next_comp = 0
+        self.edges = 0
 
     def resolve(self, sources: list[list[Event]], threshold: float = 0.8,
                 time_tol: timedelta = timedelta(minutes=15), v2: bool | None = None,
@@ -133,7 +136,7 @@ class MatchMemo:
         self.calls += 1
         try:
             res = self._resolve(sources, threshold, time_tol, matcher._v2(v2), overrides)
-        except _Fallback:                    # duplicitné id, komponent mimo grafu
+        except _Fallback:                    # duplicitné ID, komponent mimo grafu alebo strop hrán
             self._reset()
             self.fallbacks += 1
             return matcher.resolve(sources, threshold, time_tol, v2, overrides, store)
@@ -143,6 +146,7 @@ class MatchMemo:
             self.fallbacks += 1
             return matcher.resolve(sources, threshold, time_tol, v2, overrides, store)
         if self.check_every and self.calls % self.check_every == 0:
+            self.checks += 1
             ref = matcher.resolve(sources, threshold, time_tol, v2, overrides, store)
             if resolution_view(ref) != resolution_view(res):
                 self.mismatches += 1
@@ -160,10 +164,18 @@ class MatchMemo:
             ids.discard(x)
             if not ids:
                 del self.index[key]
-        for n in self.adj.pop(x):
+        neighbors = self.adj.pop(x)
+        self.edges -= len(neighbors)
+        for n in neighbors:
             self.adj[n].discard(x)
             dirty.add(n)
         affected.add(self.comp_of.pop(x))
+
+    def _check_edges(self, n: int) -> None:
+        if self.edges + n > self.max_edges:
+            self.evictions += 1
+            log.warning("Inkrementálne párovanie: strop %d hrán – platí plný resolve", self.max_edges)
+            raise _Fallback
 
     def _add(self, ev: Event, ident: tuple, by_id: dict, ov: dict, ctx: tuple, dirty: set) -> None:
         v2, size, time_tol = ctx
@@ -176,7 +188,9 @@ class MatchMemo:
             ids = index.get(key)
             if ids:
                 if key[0] == "R":            # kotva: spoločné (priestor, ID) – hrana vždy
+                    self._check_edges(len(ids))
                     mine.update(ids)
+                    self._check_edges(len(mine))
                 else:
                     cands.update(ids)
         for key in near:
@@ -191,6 +205,8 @@ class MatchMemo:
             if (ev.live or b.live or (ov and matcher._ov_pair(ov, x, y) is not None)
                     or hv(ev, b, time_tol) in _SOFT or hv(b, ev, time_tol) in _SOFT):
                 mine.add(y)
+                self._check_edges(len(mine))
+        self.edges += len(mine)
         for y in mine:
             adj[y].add(x)
             dirty.add(y)

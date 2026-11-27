@@ -351,7 +351,7 @@ def _full(outputs) -> list:
     return rows
 
 
-def arb(res, live: bool, silent: list[str], recomputes: int, engine=None, now: float = NOW):
+def arb(res, live: bool, silent: list[str] | None, recomputes: int, engine=None, now: float = NOW):
     """Arbitrážna časť skenu nad hotovým párovaním (rovnaké volania ako scan_once)."""
     t = {}
     events = res.confirmed
@@ -363,7 +363,8 @@ def arb(res, live: bool, silent: list[str], recomputes: int, engine=None, now: f
 
     def classify(raw=None):
         ops = arbitrage.classify_opportunities(events, res.provisional, 100.0, confirmed_raw=raw, **kw)
-        quiet = arbitrage.classify_opportunities(events, res.provisional, 100.0, exclude=silent, **kw)
+        quiet = (None if silent is None else arbitrage.classify_opportunities(
+            events, res.provisional, 100.0, exclude=silent, **kw))
         return ops, quiet
 
     out = []
@@ -375,11 +376,11 @@ def arb(res, live: bool, silent: list[str], recomputes: int, engine=None, now: f
     t["find_split"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     ops, quiet = classify(raw)
-    out += [ops, quiet]
+    out.extend(x for x in (ops, quiet) if x is not None)
     t["classify"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     for _ in range(recomputes if not live else 0):
-        out += classify()
+        out.extend(x for x in classify() if x is not None)
     t["recompute"] = time.perf_counter() - t0
     if engine is not None:
         t0 = time.perf_counter()
@@ -388,7 +389,7 @@ def arb(res, live: bool, silent: list[str], recomputes: int, engine=None, now: f
     return t, (ops, quiet), out
 
 
-def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes: int, engine=None,
+def cycle(sources: list[list[Event]], live: bool, silent: list[str] | None, recomputes: int, engine=None,
           now: float = NOW, diff: bool = False, match=None, rows: bool = False) -> tuple[dict, dict]:
     """`engine` = incremental.ArbMemo, `match` = incremental_match.MatchMemo; `diff` = navyše plné
     párovanie aj plný prepočet arbitráže a presné porovnanie všetkých výstupov."""
@@ -400,7 +401,7 @@ def cycle(sources: list[list[Event]], live: bool, silent: list[str], recomputes:
     t["total"] = sum(t.values())
     t["cpu"] = time.process_time() - c0
     times = {k: round(v * 1000, 1) for k, v in t.items()}
-    dig = _digest(res, list(ops_pair))
+    dig = _digest(res, [x for x in ops_pair if x is not None])
     # všetky výstupy arbitráže (nohy, vklady, triedy, počítadlá INVALID) – porovnanie verzií cez --compare
     dig["full_sha"] = hashlib.sha1(json.dumps(_full(out), ensure_ascii=False, default=str).encode()).hexdigest()[:16]
     if diff:

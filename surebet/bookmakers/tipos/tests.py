@@ -1056,18 +1056,30 @@ def test_coverage_reports_declared_pending_and_gaps():
     pre, live = adapter.collect()
     hockey_markets = sum(e["DetailCount"] for _p, e in client.rows["31"])
     assert pre.coverage.declared == {"sports": 2, "fixtures": 182, "markets": hockey_markets}, pre.coverage
-    assert pre.coverage.pending == {"sports": 1} and pre.coverage.complete is False
+    missing = 182 - len(client.rows["31"])
+    assert missing > 0 and pre.coverage.pending == {"sports": 1, "fixtures": missing}
+    assert not pre.coverage.complete
     assert not pre.health.usable                                            # prvý prechod nedobehol
     client.events = orig
     adapter.cycle()
     pre, live = adapter.collect()
     volley_markets = sum(e["DetailCount"] for _p, e in client.rows["41"])
     assert pre.coverage.declared == {"sports": 2, "fixtures": 182 + 20, "markets": hockey_markets + volley_markets}
-    assert pre.coverage.pending == {"sports": 0} and pre.coverage.complete and pre.coverage.gaps == ()
+    assert pre.coverage.pending == {"sports": 0, "fixtures": missing} and not pre.coverage.complete
+    assert pre.coverage.gaps == ()
     live_events = [e for s in client.live_sports for e in s["Events"]]
     assert live.coverage.declared == {"sports": 11, "fixtures": len(live_events),
                                       "markets": sum(e["DetailsCount"] for e in live_events)}
     assert live.coverage.gaps == (LIVE_GAP,) and live.coverage.complete
+    client.declared["31"] = len(client.rows["31"])
+    adapter.cycle()
+    pre, _ = adapter.collect()
+    assert pre.coverage.pending == {"sports": 0} and pre.coverage.complete
+    # A retained fixture from that pass must not mask a short current page.
+    del client.rows["31"][-1]
+    adapter.cycle()
+    pre, _ = adapter.collect()
+    assert pre.coverage.pending == {"sports": 0, "fixtures": 1} and not pre.coverage.complete
     off = adapter_for(FakeClient(("31",), clock, live=None), clock, live_sec=0)
     off.cycle()
     (only,) = off.collect()

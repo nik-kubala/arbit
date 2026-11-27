@@ -323,7 +323,32 @@ def _fallback() -> None:
                 entry[1][pk] = ((market, profit, total, tuple(l[:4] + (l[4] + 1,) for l in legs)),) + rows[1:]
     got = eng.find_surebets(res.confirmed, 100.0, -1.5, now=world.now)
     assert eng.mismatches == 1 and _rows(got) == _rows(ref), "pokazená pamäť musí vrátiť plný prepočet"
+    # PREMATCH s vekovým limitom strieda find_split a undated: obe kontroly musia mať vlastnú kadenciu.
+    eng = ArbMemo(check_every=2)
+    opts = dict(min_profit=-1.5, max_age_sec=600, now=world.now)
+    expected = arbitrage.find_surebets(res.confirmed, **opts)
+    assert expected and _rows(eng.find_surebets(res.confirmed, **opts)) == _rows(expected)
+    eng.undated(res.confirmed, 600, None, None, world.now)
+    for key, (_, values) in eng.memo.items():
+        if key[0] == "event":
+            for params in values:
+                if isinstance(params, tuple) and params[0] != "undated":
+                    values[params] = ()
+    got = eng.find_surebets(res.confirmed, **opts)
+    assert eng.mismatches == 1 and _rows(got) == _rows(expected), "undated nesmie vyhladovať kontrolu výsledku"
     assert len(eng.memo) == 0
+    eng = ArbMemo(check_every=2)
+    def split():
+        return arbitrage.find_split(res.confirmed, 100.0, -1.5, -2, now=world.now, engine=eng)
+    split_ref = arbitrage.find_split(res.confirmed, 100.0, -1.5, -2, now=world.now)
+    assert split_ref[0] and _rows(split()[0]) == _rows(split_ref[0])
+    eng.find_surebets(res.confirmed, min_profit=-2, exclude=SILENT, now=world.now)
+    for key, (_, values) in eng.memo.items():
+        if key[0] == "event":
+            for params in values:
+                if isinstance(params, tuple) and not params[6]:
+                    values[params] = ()
+    assert _rows(split()[0]) == _rows(split_ref[0]) and eng.mismatches == 1
     # výnimka v pamäti (nie rozdiel výsledku) nesmie zastaviť sken: plný prepočet, pamäť vyprázdnená
     eng = ArbMemo()
     eng.find_surebets(res.confirmed, 100.0, -1.5, now=world.now)
@@ -493,6 +518,19 @@ def _match_oracle() -> None:
     assert mm.mismatches == 1 and resolution_view(got) == resolution_view(resolve(src))
     assert not mm.comps and not mm.adj
 
+    # Chybná spoločná kotva z jednej knihy nesmie vytvoriť neobmedzený graf.
+    a = Event("A:1", "basketball", "League", "Alphas", "Betas", T0, refs={"sportradar": "1"})
+    b = replace(a, id="B:1", start=T0 + timedelta(minutes=30))
+    duplicate = replace(a, id="A:2", home="Gammas", away="Deltas")
+    mm = MatchMemo(max_edges=2)
+    assert len(mm.resolve([[a], [b]]).confirmed) == 1
+    src = [[a, duplicate], [b]]
+    assert resolution_view(mm.resolve(src)) == resolution_view(resolve(src))
+    assert mm.fallbacks == mm.evictions == 1 and not mm.adj
+    for _ in range(2):
+        assert len(mm.resolve([[a], [b]]).confirmed) == 1
+    assert mm.hits > 0
+
 
 def _edges() -> None:
     """Protipríklady nezávislej revízie: každý musí dať presne výsledok plného výpočtu."""
@@ -545,14 +583,34 @@ def _edges() -> None:
     a, memo = btts(), ArbMemo()
     a.add_quote("btts", "yes", Quote("C", 1.0, expires="unknown"))
     assert same(memo, [a]) and memo.failures == 0
+    for max_age in (None, 0):
+        a, memo = btts(), ArbMemo()
+        assert memo.undated([a], max_age, None, None, NOW) == 2
+        a.markets["btts"]["yes"][0] = replace(a.markets["btts"]["yes"][0], updated=NOW)
+        assert memo.undated([a], max_age, None, None, NOW) == 1
+    # Chybná signatúra odhalená pri počítaní veku nesmie byť použitá pri hľadaní.
+    a, b = btts("A:1"), btts("A:2")
+    for ev in (a, b):
+        ev.markets["btts"]["no"][0] = replace(ev.markets["btts"]["no"][0], updated=NOW)
+    memo = ArbMemo(check_every=2)
+    assert memo.undated([a, b], 30, None, None, NOW) == 2
+    a.markets["btts"]["yes"][0] = replace(a.markets["btts"]["yes"][0], updated=NOW)
+    sigs = memo.signatures([a, b], NOW, 30)
+    sigs[0] = sigs[1]
+    with patch.object(memo, "signatures", return_value=sigs):
+        obs = arbitrage.classify_opportunities([a, b], max_age_sec=30, now=NOW, engine=memo)
+    ref = arbitrage.classify_opportunities([a, b], max_age_sec=30, now=NOW)
+    assert memo.mismatches == 1 and _rows(obs) == _rows(ref)
     # strop pamäte platí aj pre varianty parametrov a signatúry, nielen kľúče
     memo = ArbMemo(max_entries=10)
     for stake in range(100, 150):
         same(memo, [btts()], total_stake=stake)
-        assert memo.size + len(memo.sigs) <= 10 + 3
-    same(memo, [btts(f"A:{i}") for i in range(50)])
-    memo.sweep()
-    assert memo.size + len(memo.sigs) <= 10
+        assert memo.size + len(memo.sigs) <= 10
+    many = [btts(f"A:{i}") for i in range(50)]
+    for i, ev in enumerate(many):
+        ev.markets["btts"]["yes"][0] = Quote("A", 2.2 + i / 100)
+    same(memo, many)
+    assert memo.evictions and not memo.failures and memo.size + len(memo.sigs) <= 10
     # čiary pri obrích kurzoch: pri zhode zisku vyhrá prvá dvojica v poradí trhov ako bez orezania
     e = Event("A:1", "soccer", "League", "Alphas", "Betas", T0)
     for line, o, b, p in ((2, "over", "A", 399999999999999.94), (3, "under", "B", 133333333333333.3),

@@ -44,8 +44,9 @@ každého kurzu stávkovku, platnú cenu a platnosť voči `now` (expirácia, zn
 - **Snímka signatúr**: signatúra trhu sa prepočíta, keď sa zmení zoznam objektov Quote (identita) alebo
   čas prekročí hranicu. Predpoklad: atribúty existujúceho `Quote` sa na mieste nemenia (produkčný kód kurz
   vždy nahradí: bridge, overlay, overenie; grep potvrdil). Stráži to `ARB_CHECK_EVERY`.
-- **Životnosť**: `sweep()` raz za sken zahodí kľúče, ktoré sken nepoužil. Strop `max_entries=4 000 000`
-  hodnôt + signatúr (namerané 50 kníh: 676 772 hodnôt + 7 315 signatúr); pri prekročení sa pamäť vyprázdni.
+- **Životnosť**: `sweep()` raz za sken zahodí kľúče, ktoré sken nepoužil. Počtový strop
+  `max_entries=4 000 000` zahŕňa kľúče, hodnoty a snímky zápasov. Ďalší zápis nad strop pamäť
+  vyprázdni a aktuálne volanie prejde na plný výpočet. Nie je to limit RSS.
 - **Fallback**: akákoľvek výnimka pamäte → log, vyprázdnenie, plný výpočet toho istého volania. Zmena
   `BOOK_FAMILY` za behu pamäť vyprázdni; vlastná funkcia `family` a počítadlá lievika (`stats`) idú vždy
   plným výpočtom.
@@ -76,6 +77,9 @@ skóre, refs, …), nikdy kurzy. Kandidátov hľadá `merge_sources` aj `_hyp_sc
   (`_copy`, `_promote`, `_join`) a neisté páry prejdú spoločným výberom `_hyp_select`.
 - **Politika** v kľúči: threshold, time_tol, v2, `FAR_TIME`, overrides. Plný resolve ostáva pri
   `MATCH_STORE`, `MATCH_TIER3`, `MATCH_TIER3_SHADOW`, duplicitných id a v LIVE.
+- **Strop grafu**: 250 000 hrán. Kontrola pred ďalším rozšírením chráni aj vstup s chybnou spoločnou
+  kotvou. Po prekročení sa graf zahodí a platí plný `resolve`; vzťahy v rámci jednej knihy musia
+  zostať v grafe, lebo vyradenie duplicity môže znovu povoliť kotvu.
 - **LIVE** zostáva plný: konflikt skóre robí hypotézu aj z vetovaného páru, takže všetky LIVE páry v okne
   sú hranami a komponent je celý šport; skóre sa mení každý cyklus.
 
@@ -93,6 +97,10 @@ Hranice:
 - Exaktnosť je voči `5a8ba3e`. Orezania z `5a8ba3e` (`_top_families`, os) môžu pri zhode ceny na úrovni
   ULP pri extrémnych kurzoch vybrať inú rovnocennú nohu (nezmenené v tejto vetve).
 - Kontrola `*_CHECK_EVERY` je vzorková, nie dôkaz; pri rozdiele platí plný výsledok a chyba v logu.
+- Arbitráž kontroluje `find_split`, ďalšie hľadania a počet nedatovaných kurzov nezávisle; pravidelné
+  volanie jedného kroku nemôže odsunúť porovnanie druhého. PREMATCH `state.json` obsahuje počítadlá
+  zásahov, pádov, nezhôd a dosiahnutia stropu. Pri návrate na plný režim nastav
+  `ARB_INCREMENTAL=0`, `MATCH_INCREMENTAL=0`, `GC_FULL_SEC=0`; LIVE ponechaj `ARB_INCREMENTAL_LIVE=0`.
 
 ## 5. Výsledky benchmarku (namerané)
 

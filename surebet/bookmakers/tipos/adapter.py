@@ -89,7 +89,7 @@ class TiposAdapter(Adapter):
         self._games: set[int] = set()            # známe typy trhov (GameIds) naprieč športami
         self._probed: set[str] = set()
         self._sports: dict[str, str] = {}        # katalóg: ID -> názov (bez virtuálnych skratiek)
-        self._declared: dict[str, tuple[int, int]] = {}   # šport -> (zápasy, trhy) podľa servera
+        self._declared: dict[str, tuple[int, int, int]] = {}   # šport -> (deklarované zápasy, trhy, chýbajúce zápasy)
         self._list: dict[str, tuple[str, dict, float]] = {}   # LIVE zoznam: zápas -> (šport, zápas, čas)
         self._live_sports = 0
         self._passes = self._polls = 0
@@ -215,7 +215,7 @@ class TiposAdapter(Adapter):
             if len(seen) >= declared and not self._stop.is_set():
                 for fid in [f for f, it in items.items() if it.token[0] == sport and f not in seen]:
                     del items[fid]
-            self._declared[sport] = (declared, markets)
+            self._declared[sport] = (declared, markets, max(0, declared - len(seen)))
 
     def _put(self, fid: str, sport: str, path: tuple, event: dict, at: float) -> None:
         """Pod zámkom. Token = obsah zápasu; nezmenený obsah drží ten istý objekt (lacné porovnanie v collect)
@@ -586,7 +586,9 @@ class TiposAdapter(Adapter):
                     "markets": sum(self._declared[s][1] for s in fetched)}
         gaps = () if self.info.live else ("TIPOS_LIVE_SEC=0: LIVE zápasy sa nezbierajú",)
         pending = {"sports": len(self._sports) - len(fetched)}
-        return Coverage(declared, pending, complete=self._passes > 0 and not pending["sports"], gaps=gaps)
+        if missing := sum(self._declared[s][2] for s in fetched):
+            pending["fixtures"] = missing
+        return Coverage(declared, pending, complete=self._passes > 0 and not any(pending.values()), gaps=gaps)
 
     def _live_coverage(self, now: float) -> Coverage:
         """Deklarované trhy: zo SignalR detailu, kde ho máme, inak DetailsCount zoznamu (býva zastaraný)."""

@@ -3169,6 +3169,14 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             "updated": now, "scan_seconds": round(now - started, 1),
             "timing": {"fetch": round(t_fetch - started, 1), "merge": round(t_merge - t_fetch, 1),
                        "rest": round(now - t_merge, 1)},
+            "incremental": {
+                "arbitrage": {k: getattr(engine, k) for k in (
+                    "hits", "misses", "unit_hits", "unit_misses", "find_calls", "undated_calls",
+                    "check_every", "checks", "mismatches", "failures", "evictions")} if engine else None,
+                "match": {k: getattr(_MATCH_MEMO[0], k) for k in (
+                    "hits", "misses", "calls", "check_every", "checks", "fallbacks", "mismatches", "evictions")}
+                if not live and config.MATCH_INCREMENTAL and _MATCH_MEMO else None,
+            },
             "events": len(events), "surebets_count": len(surebets), "new_messages": new,
             "hybrid": _safe(hybrid_stats) if not live else {"enabled": False},
             "bet365_chrome": _safe(bet365_chrome_stats) if not live else {"enabled": False},
@@ -3242,7 +3250,7 @@ def main():
     _FEED = feed
     if config.GC_FULL_SEC:
         gc.set_threshold(*gc.get_threshold()[:2], 1_000_000)   # gen2 automaticky prakticky nikdy, ručne nižšie
-    last_gc = time.time()
+    last_gc = time.monotonic()
     while True:
         started = time.time()
         try:
@@ -3267,10 +3275,10 @@ def main():
             break
         elapsed = time.time() - started
         (log.warning if elapsed > 60 else log.debug)("Sken trval %.1f s", elapsed)
-        if config.GC_FULL_SEC and time.time() - last_gc >= config.GC_FULL_SEC:
+        if config.GC_FULL_SEC and time.monotonic() - last_gc >= config.GC_FULL_SEC:
             t0 = time.perf_counter()
             found = gc.collect()
-            last_gc = time.time()
+            last_gc = time.monotonic()
             log.info("Úplný GC: %d nedosiahnuteľných objektov, %.2f s", found, time.perf_counter() - t0)
         time.sleep(max(0, 3 - elapsed))           # najviac 1 sken za 3 s
         feed.wait(max(0, config.INTERVAL_SEC - (time.time() - started)))   # nové dáta = sken hneď

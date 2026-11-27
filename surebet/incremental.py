@@ -163,13 +163,17 @@ def _same(a: tuple, b: tuple) -> bool:
     return len(a) == len(b) and all(len(x) == len(y) and all(map(is_, x, y)) for x, y in zip(a, b))
 
 
+class _MemoFull(Exception):
+    pass
+
+
 class ArbMemo:
     """Pamäť výsledkov hľadania podľa signatúr trhov a parametrov hľadania.
 
     memo[kľúč] = [generácia, {parametre: hodnota}], kľúč = celý zápas (rýchla cesta pre nezmenený zápas),
     jedna časť zápasu, alebo vstup flipped_books. `sweep()` raz za sken zahodí kľúče, ktoré sken nepoužil
-    (zmenené alebo zmiznuté zápasy). `check_every` > 0: každé N-té volanie prepočíta aj plnú referenciu;
-    pri rozdiele zaloguje chybu, pamäť vyprázdni a vráti referenciu. Jedna inštancia na vlákno skenu."""
+    (zmenené alebo zmiznuté zápasy). `check_every` > 0: každé N-té volanie danej cesty prepočíta aj plnú
+    referenciu; pri rozdiele vráti referenciu a vyprázdni pamäť. Jedna inštancia na vlákno skenu."""
 
     def __init__(self, check_every: int = 0, max_entries: int = 4_000_000):
         self.memo: dict = {}
@@ -179,8 +183,12 @@ class ArbMemo:
         self.gen = 0
         self.check_every = check_every
         self.max_entries = max_entries
-        self.calls = 0
+        self.find_calls = self.undated_calls = 0
+        self.checks = 0
+        self._find_checks: Counter = Counter()
+        self.revision = 0                 # zneplatní signatúry, ktoré drží volajúci
         self.hits = self.misses = self.uncached = self.mismatches = self.failures = 0
+        self.evictions = 0
         self.unit_hits = self.unit_misses = 0
         self.sig_hits = self.sig_misses = 0
 
@@ -188,6 +196,8 @@ class ArbMemo:
         """Signatúry zápasov (pozri `_signatures`); None po chybe pamäte (volajúci ich potom nepodá ďalej)."""
         try:
             return self._signatures(events, now, max_age_sec)
+        except _MemoFull:
+            return None
         except Exception:                    # noqa: BLE001 – chyba pamäte nesmie zastaviť sken
             self._failed("signatúry")
             return None
@@ -199,13 +209,16 @@ class ArbMemo:
         Kľúč zápasu = id + členovia (neistá dvojica nesie id prvého zápasu, ktoré môže mať aj potvrdená
         skupina). Predpoklad: atribúty existujúceho Quote sa nemenia na mieste – produkčný kód kurz vždy
         nahradí novým objektom (bridge, overlay, overenie); `check_every` to stráži."""
-        self._guard()
+        if len(events) > self.max_entries:
+            self._overflow()
         cache, gen = self.sigs, self.gen
         hits = misses = 0
         out = []
         for ev in events:
             ekey = (ev.id, *ev.members)
             old = cache.get(ekey)
+            if old is None:
+                self._reserve()
             old = old[1] if old is not None else {}
             new, sig = {}, {}
             for m, outs in ev.markets.items():
@@ -237,6 +250,7 @@ class ArbMemo:
             return None
         gen = self.gen
         if entry is None:
+            self._reserve()
             entry = self.memo[key] = [gen, {}]
         elif entry[0] != gen:
             entry[0] = gen
@@ -247,10 +261,6 @@ class ArbMemo:
     def _slot(self, key) -> dict | None:
         entry = self._entry(key)
         return None if entry is None else entry[1]
-
-    def _check(self) -> bool:
-        self.calls += 1
-        return bool(self.check_every) and self.calls % self.check_every == 0
 
     def _mismatch(self, what: str) -> None:
         self.mismatches += 1
@@ -264,22 +274,31 @@ class ArbMemo:
         self._clear()
 
     def _clear(self) -> None:
+        self.revision += 1
         self.memo.clear()
         self.sigs.clear()
         self.size = 0
 
-    def _guard(self) -> None:
-        """Strop pamäte pri každom volaní (nielen v sweep: sken môže skončiť výnimkou pred ním)."""
-        if self.size + len(self.sigs) > self.max_entries:
-            log.warning("Inkrementálna arbitráž: %d hodnôt a %d signatúr nad strop %d – pamäť vyprázdnená",
-                        self.size, len(self.sigs), self.max_entries)
-            self._clear()
+    def _overflow(self) -> None:
+        self.evictions += 1
+        log.warning("Inkrementálna arbitráž: dosiahnutý strop %d – platí plný prepočet", self.max_entries)
+        self._clear()
+        raise _MemoFull
+
+    def _reserve(self) -> None:
+        if self.size + len(self.memo) + len(self.sigs) >= self.max_entries:
+            self._overflow()
+
+    def _store(self, slot: dict, key, value) -> None:
+        self._reserve()
+        slot[key] = value
+        self.size += 1
 
     def find_surebets(self, events: list[Event], total_stake: float = 100.0, min_profit: float = 1.0,
                       max_profit: float = float("inf"), max_age_sec: float | None = None, round_to: float = 0,
                       books: list[str] | None = None, exclude: list[str] | None = None,
                       family=arbitrage.book_family, now: float | None = None, stats: Counter | None = None,
-                      sigs: list | None = None) -> list[Surebet]:
+                      sigs: list | None = None, *, phase: str = "direct") -> list[Surebet]:
         """Rovnaký výsledok ako arbitrage.find_surebets (aj poradie). `sigs` = signatúry tých istých
         zápasov s tým istým `now`/`max_age_sec`, ak ich volajúci už má (classify)."""
         now = time.time() if now is None else now
@@ -289,14 +308,16 @@ class ArbMemo:
                                            books, exclude, family, now, stats)
         try:
             return self._find(events, total_stake, min_profit, max_profit, max_age_sec, round_to, books, exclude,
-                              family, now, sigs)
+                              family, now, sigs, phase)
+        except _MemoFull:
+            pass
         except Exception:                    # noqa: BLE001 – chyba pamäte nesmie zastaviť sken
             self._failed("find_surebets")
-            return arbitrage.find_surebets(events, total_stake, min_profit, max_profit, max_age_sec, round_to,
-                                           books, exclude, family, now)
+        return arbitrage.find_surebets(events, total_stake, min_profit, max_profit, max_age_sec, round_to,
+                                       books, exclude, family, now)
 
     def _find(self, events, total_stake, min_profit, max_profit, max_age_sec, round_to, books, exclude, family,
-              now: float, sigs: list | None) -> list[Surebet]:
+              now: float, sigs: list | None, phase: str) -> list[Surebet]:
         fam = tuple(arbitrage.BOOK_FAMILY.items())
         if fam != self.fam:                  # iné rodiny = iné zakázané dvojice; signatúry od rodín nezávisia
             self.memo.clear()
@@ -304,7 +325,6 @@ class ArbMemo:
             self.fam = fam
         if sigs is None:
             sigs = self._signatures(events, now, max_age_sec)
-        self._guard()
         books_t, excl_t = tuple(books or ()), tuple(exclude or ())
         fpk = ("flip", max_age_sec, books_t, excl_t, family, arbitrage.FLIP_RATIO)
         pk = (total_stake, min_profit, max_profit, max_age_sec, round_to, books_t, excl_t, family,
@@ -325,11 +345,14 @@ class ArbMemo:
                 self.uncached += 1
             else:
                 self.misses += 1
-                slot[pk] = rows
-                self.size += 1
+                self._store(slot, pk, rows)
                 slot.setdefault("units", []).extend(kids)
         found.sort(key=lambda s: s.profit_pct, reverse=True)
-        if self._check():
+        self.find_calls += 1
+        check = (phase, bool(exclude))
+        self._find_checks[check] += 1
+        if self.check_every and self._find_checks[check] % self.check_every == 0:
+            self.checks += 1
             ref = arbitrage.find_surebets(events, total_stake, min_profit, max_profit, max_age_sec, round_to,
                                           books, exclude, family, now)
             if _rows(ref) != _rows(found):
@@ -350,8 +373,7 @@ class ArbMemo:
         if bad is None:
             bad = frozenset(arbitrage.flipped_books(ev, fresh))
             if fslot is not None:
-                fslot[fpk] = bad
-                self.size += 1
+                self._store(fslot, fpk, bad)
         filt = arbitrage._filt_view(fresh, bad)
         found: list[Surebet] = []
         rows: list | None = []
@@ -370,8 +392,7 @@ class ArbMemo:
                 sbs = _run(ev, kind, markets, filt, args)
                 part = self._positions(ev, kind, markets, sbs, bad, max_age_sec, books, exclude, now, args)
                 if part is not None and slot is not None:
-                    slot[pk] = part
-                    self.size += 1
+                    self._store(slot, pk, part)
             if part is None:
                 rows = None
             if kind == "axis":
@@ -406,16 +427,19 @@ class ArbMemo:
                 exclude: list[str] | None, now: float | None, sigs: list | None = None) -> int:
         """Rovnaké ako arbitrage._undated (počet platných kurzov bez známeho veku)."""
         now = time.time() if now is None else now
+        if not max_age_sec:
+            return arbitrage._undated(events, max_age_sec, books, exclude, now)
         try:
             return self._undated(events, max_age_sec, books, exclude, now, sigs)
+        except _MemoFull:
+            pass
         except Exception:                    # noqa: BLE001 – chyba pamäte nesmie zastaviť sken
             self._failed("počet kurzov bez veku")
-            return arbitrage._undated(events, max_age_sec, books, exclude, now)
+        return arbitrage._undated(events, max_age_sec, books, exclude, now)
 
     def _undated(self, events, max_age_sec, books, exclude, now: float, sigs: list | None) -> int:
         if sigs is None:
             sigs = self._signatures(events, now, max_age_sec)
-        self._guard()
         pk = ("undated", max_age_sec, tuple(books or ()), tuple(exclude or ()))
         n = 0
         for ev, sig in zip(events, sigs):
@@ -424,10 +448,11 @@ class ArbMemo:
             if k is None:
                 k = arbitrage._undated([ev], max_age_sec, books, exclude, now)
                 if slot is not None:
-                    slot[pk] = k
-                    self.size += 1
+                    self._store(slot, pk, k)
             n += k
-        if self._check():
+        self.undated_calls += 1
+        if self.check_every and self.undated_calls % self.check_every == 0:
+            self.checks += 1
             ref = arbitrage._undated(events, max_age_sec, books, exclude, now)
             if ref != n:
                 self._mismatch("počet kurzov bez veku")
@@ -435,10 +460,9 @@ class ArbMemo:
         return n
 
     def sweep(self) -> None:
-        """Koniec skenu: zahodí kľúče a signatúry, ktoré tento sken nepoužil; tvrdý strop pamäte."""
+        """Koniec skenu: zahodí kľúče a signatúry, ktoré tento sken nepoužil."""
         gen = self.gen
         self.memo = {k: e for k, e in self.memo.items() if e[0] == gen}
         self.sigs = {k: e for k, e in self.sigs.items() if e[0] == gen}
         self.size = sum(len(e[1]) for e in self.memo.values())
-        self._guard()
         self.gen = gen + 1
