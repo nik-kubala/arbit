@@ -37,11 +37,12 @@ Nové overenia (spustené v tejto zmene, offline, bez siete):
 
 | Príkaz | Interpret | Výsledok |
 |---|---|---|
+| `python -m surebet.bookmakers.stake.tests` (venv 3.14 v `review/other-scrapers`) | 3.14 (2026-11-27) | `Stake adaptér: OK – 28 testov` (rc 0) – nové: `test_plan_sees_fixtures_from_full_pass_not_only_light_catalogue` (plán vidí aj zápasy len z `_full`; pred opravou prázdny plán). Pôvodný riadok s 21 testami (3.11) je z 25. 11. |
 | `venv/bin/python -m surebet.bookmakers.stake.tests` | 3.11 | `Stake adaptér: OK – 21 testov` (rc 0); nové: `test_paginated_pass_merges_into_one_snapshot`, `test_partial_paginated_pass_never_removes`, `test_paginated_light_pass_merges_catalogue`, `test_paginated_metadata_must_be_sane`, `test_paginated_pass_end_to_end_arbitrage` |
 | `venv314/bin/python -m surebet.bookmakers.stake.tests` | 3.14 | `Stake adaptér: OK – 21 testov` (rc 0) |
 | `node tools/bet365-cdp/test-flush.mjs` | node 22 | `test-flush.mjs: OK` (rc 0) – staré správanie zberača v zásobníku/flushi nezmenené |
 | `node --check tools/bet365-cdp/stake.mjs` + `node --check tools/bet365-cdp/test-stake.mjs` | node 22 | syntakticky OK (rc 0) |
-| `node tools/bet365-cdp/test-stake.mjs` | node 22 | `stake: všetky testy prešli ✅` (rc 0) – rotácia bez plánu, strop `stake_full_batch` za okno `stake_all_sec`, `offset` stránky, strop `stake_pages`, dnešný tvar odovzdávky pre panel |
+| `node tools/bet365-cdp/test-stake.mjs` | node 22 | `stake: všetky testy prešli ✅` (rc 0) – rotácia bez plánu, strop `stake_full_batch` za okno `stake_all_sec`, `offset` stránky, strop `stake_pages`, dnešný tvar odovzdávky pre panel; test 7 (plný prechod = obnova katalógu, ľahký zoznam sa nečíta znova), test 8 (rotácia sa pri 169 turnajoch a tempe 1/s dostane na rad aj pri stále splatnom ľahkom zozname, tempo ≤ 1/s), test 9 (rotácia obchádza turnaje z plánu), test 10 (plný zoznam turnajov = priznané odrezanie `disc_capped`) a test 11 (poradie vybraných jobov nižšej triedy `L,R,L,R…`; pred opravou `R,R,R…`) |
 | `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py stake --inspector .` | 3.11 | `OK: surebet/bookmakers/stake passes the integration gate` (rc 0, 8,0 s) |
 
 Syntetické je všetko: stránky GraphQL odpovedí v node teste aj v `fixtures/prematch.json`; žiadna
@@ -83,7 +84,7 @@ Bez siete a bez behu proti stake.com; `python -m surebet.tests` (celý) spúšť
 | Offline implementačná správnosť | OVERENÉ | 21 testov (`python -m surebet.bookmakers.stake.tests`, rc 0; 25. 11. 2026) + `check_inspector.py` E2E + mock E2E: bezstratový prenos, delty, medzery, snapshot, náhrada stavu turnaja plným snapshotom, pozastavené trhy mimo arbitráže. |
 | Reálny PREMATCH zber | NEOVERENÉ | Žiadne dáta zo stake.com; všetky záznamy sú syntetické. |
 | Reálny LIVE zber | NEPOUŽITÉ | `INFO.live=False`, zberač je prematch automat. |
-| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Capy zberača (4 športy, `KEEP` šablóny, stránkovanie po 50 s krokom `stake_pages`, 6 MB odpoveď), obnova mimo plánu najviac `ceil(N / stake_full_batch) × stake_all_sec`; žiadny menovateľ z reálnej ponuky. |
+| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Capy zberača (4 športy, `KEEP` šablóny, stránkovanie po 50 s krokom `stake_pages`, 6 MB odpoveď), obnova mimo plánu `ceil(M / stake_full_batch) × stake_all_sec` (M = turnaje mimo plánu), obnova z plánu `stake_full_sec` len do stropu tempa (simulácia pri `stake_rps` 1: 20 turnajov v pláne → 40 s); žiadny menovateľ z reálnej ponuky. |
 | Zostávajúce neoverené správanie | tvary GraphQL odpovedí, či `slugTournament.fixtureList(type, limit, offset)` prijíma `offset`, reálne tempo/čerstvosť, reálny počet turnajov (N) pre rotáciu, správanie pri 401/403/429, vyhodnotenie šablón mimo legacy tabuľky | Overiť behom automatu s otvorenou kartou stake.com a uložením odpovedí do `fixtures/`; potom `python -m surebet.ingestion evidence stake` a porovnanie s legacy `stake.py`. |
 
 ## Kompatibilita s inšpektorom kurzov

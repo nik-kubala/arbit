@@ -80,8 +80,10 @@ export class StakeCollector {
     this.cap = Math.min(this.rpsMax, Math.max(0.2, Number(st.cap) || this.rpsMax));
     this.blockedUntil = Number(st.blockedUntil) || 0;
     this.lastStart = 0; this.tours = new Map(); this.discAt = new Map(); this.lightAt = new Map(); this.fullAt = new Map();
+    this.capped = new Set();                      // športy, ktorých zoznam turnajov bol na strope dotazu (možné odrezanie)
     this.allAt = 0; this.allCount = 0;            // okno autonómnej rotácie: začiatok a počet obnovených turnajov
     this.fair = false;                            // posledný job bol prioritný (striedanie s katalógom)
+    this.fairLow = false;                         // posledný job nižšej triedy bol ľahký zoznam (striedanie s rotáciou)
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, fixtures: 0};
     this.wrongHost = 0; this.pageFail = 0; this.last = 0;
   }
@@ -124,10 +126,24 @@ export class StakeCollector {
     this.discAt.set(sport, this.d.now());
     const data = await this.gql(Q_DISCOVER, {sport});
     if (!data) return;
+    const cats = (data.slugSport && data.slugSport.categoryList) || [];
+    // Discovery sa nestránkuje (`categoryList(limit: 200)`, `tournamentList(limit: 100)`), takže plný
+    // zoznam môže byť odrezaný. Odrezanie sa nedá overiť, len priznať: turnaje nad strop sa neobjavia
+    // a nikto iný to neuvidí – preto aspoň stav (`disc_capped`) a jedna hláška do logu.
+    let capHit = cats.length >= 200;
     const list = [];
-    for (const c of (data.slugSport && data.slugSport.categoryList) || []) for (const t of c.tournamentList || [])
-      if (SLUG.test(c.slug || '') && SLUG.test(t.slug || '') && t.fixtureCount > 0) list.push(c.slug + '/' + t.slug);
+    for (const c of cats) {
+      if ((c.tournamentList || []).length >= 100) capHit = true;
+      for (const t of c.tournamentList || [])
+        if (SLUG.test(c.slug || '') && SLUG.test(t.slug || '') && t.fixtureCount > 0) list.push(c.slug + '/' + t.slug);
+    }
     this.tours.set(sport, list);
+    if (capHit) {
+      if (!this.capped.has(sport))
+        this.d.say && this.d.say('Stake: zoznam turnajov športu ' + sport + ' je na strope dotazu (200 kategórií /'
+          + ' 100 turnajov) – časť ponuky sa neobjaví, discovery sa nestránkuje.');
+      this.capped.add(sport);
+    } else this.capped.delete(sport);
     this.stat.lists++;
   }
   async light(sport, path) { return this.pass(sport, path, true); }
@@ -146,7 +162,7 @@ export class StakeCollector {
     // nie je doložený – archív ho dokladá len pri `slugSport…tournamentList`); ak by ho schéma odmietla, zlyhajú
     // len ďalšie stránky (prechod sa nespojí, nič sa nemaže), prvých 50 zápasov ostane zbierané ako doteraz.
     const queryOf = i => gw && i > 0 ? (light ? Q_LIGHT_P : Q_FULL_P) : (light ? Q_LIGHT : Q_FULL);
-    let n = 0;
+    let n = 0, whole = false;      // `whole` = prechod skončil kratšou/prázdnou stránkou, teda prešiel celý turnaj
     for (let i = 0; i < pages; i++) {
       const data = await this.gql(queryOf(i), {sport, category, tournament, ...(gw && i > 0 ? {offset: i * PAGE} : {}),
         ...(light ? {} : {groups: GROUPS[sport]})});
@@ -161,9 +177,15 @@ export class StakeCollector {
       await this.d.upload({url: STAKE_ORIGIN + '/_api/v1/graphql', body: key + (light ? '|l' : '|f'),
         data: {sport, path, light, rows: list.length, fx, ...(gw ? {page: i, more: list.length >= PAGE, pass} : {})},
         captured_at: this.d.now()});
-      if (list.length < PAGE) break;
+      if (list.length < PAGE) { whole = true; break; }
     }
-    if (!light) { this.stat.details++; this.stat.fixtures = n; }
+    if (!light) {
+      this.stat.details++; this.stat.fixtures = n;
+      // Plný dotaz nesie ten istý `fixtureList` (rovnaký výber polí) ako ľahký, takže celý prechod je aj
+      // obnovou katalógu turnaja – bez tohto by sa ten istý zoznam čítal dvakrát (každých 20 s a 300 s)
+      // a pri 169 turnajoch by ľahké zoznamy zjedli celé tempo a rotácia by sa nedostala na rad.
+      if (whole) this.lightAt.set(key, n0);
+    }
     return true;
   }
   wanted() {       // turnaje z plánu servera: "šport|kategória/turnaj"
@@ -177,8 +199,15 @@ export class StakeCollector {
     const full = this.dueFull(n), low = this.dueLow(n);
     // Priorita nesmie vyhladovať katalóg a rotáciu: keď je splatné oboje, poradie sa strieda, takže
     // splatná nižšia trieda dostane každú druhú požiadavku. Tempo (počet požiadaviek) sa nemení.
+    // Príznaky striedania (`fair`, `fairLow`) sa prepínajú **len pre vybraný job**: `dueLow` je čistý
+    // výber a zahodený kandidát (vyhrala priorita) ním nesmie pohnúť – inak sa striedanie posúva naprázdno
+    // a jedna trieda nižšej úrovne (ľahké zoznamy vs rotácia) dostane celé okno.
     if (full && (!low || !this.fair)) { this.fair = !!low; return full; }
-    if (low) { this.fair = false; return low; }
+    if (low) {
+      this.fair = false;
+      if (low[0] !== 'disc') this.fairLow = low[0] === 'light';    // rotácia je `['full', …, true]`
+      return low;
+    }
     return full;
   }
   dueFull(n) {
@@ -195,18 +224,33 @@ export class StakeCollector {
   dueLow(n) {
     // 2. prehľad turnajov športu
     for (const s of this.sports) if (n - (this.discAt.get(s) || 0) >= this.discSec) return ['disc', s];
+    const light = this.dueLight(n), rot = this.dueRotation(n);
+    // Rotácia sa strieda s ľahkými zoznamami: pri 169 turnajoch a tempe 1/s je ľahký zoznam splatný stále,
+    // takže bez striedania sa rotácia nespustí nikdy (turnaje mimo plánu by nedostali kurzy).
+    // Strop `batch` za `allSec` drží cenu striedania: rotácia uberie najviac ten strop, potom ide rad ľahký zoznam.
+    // Výber je čistý (bez prepínania `fairLow`) – ten prepína až `next()`, keď job naozaj vyberie.
+    return light && (!rot || !this.fairLow) ? light : rot || light;
+  }
+  dueLight(n) {
     // 3. ľahký zoznam turnaja, ktorý najdlhšie čaká
     let lp = null, lt = 0;
     for (const s of this.sports) for (const p of this.tours.get(s) || []) {
       const age = n - (this.lightAt.get(s + '|' + p) || 0);
       if (age >= this.lightSec && age > lt) { lt = age; lp = [s, p]; }
     }
-    if (lp) return ['light', lp[0], lp[1]];
-    // 4. autonómna rotácia: ostatné objavené turnaje, najstaršie prvé, najviac `batch` za okno `allSec`
+    return lp ? ['light', lp[0], lp[1]] : null;
+  }
+  dueRotation(n) {
+    // 4. autonómna rotácia: ostatné objavené turnaje, najstaršie prvé, najviac `batch` za okno `allSec`.
+    // Turnaje z plánu sa vynechávajú – tie číta priorita každých `fullSec`; bez toho by rotácia minula
+    // celý strop na ne a turnaje bez iného zdroja ceny (plán ich nemá) by nedostali kurzy nikdy.
     if (!this.auto || this.allCount >= this.batch) return null;
+    const planned = new Set(this.wanted());
     let bp = null, bt = 0;
     for (const s of this.sports) for (const p of this.tours.get(s) || []) {
-      const age = n - (this.fullAt.get(s + '|' + p) || 0);
+      const key = s + '|' + p;
+      if (planned.has(key)) continue;
+      const age = n - (this.fullAt.get(key) || 0);
       if (age >= this.allSec && age > bt) { bt = age; bp = [s, p]; }
     }
     return bp ? ['full', bp[0], bp[1], true] : null;
@@ -228,6 +272,7 @@ export class StakeCollector {
       blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.wanted().length, hot: 0, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
       all_auto: this.auto ? 1 : 0, all_batch: this.allCount, all_sec: this.allSec, tours: [...this.tours.values()].reduce((k, v) => k + v.length, 0),
+      disc_capped: [...this.capped].join(','),
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
   }
   async run(stopped) {

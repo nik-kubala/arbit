@@ -16,7 +16,8 @@ Dva režimy jedného zdroja `prematch`:
   Vznikne katalóg bez kurzov (`markets=()`, `complete=False`).
 - **plné kurzy** (`|f`): trhy a kurzy tých istých zápasov. Turnaje z plánu (`wanted.stake`) sa obnovujú
   každých ~20 s (`stake_full_sec`); ostatné objavené turnaje číta zberač **sám** vlastnou rotáciou
-  (najstaršie prvé, najviac `stake_full_batch` turnajov za okno `stake_all_sec`) – plán je priorita, nie
+  (najstaršie prvé, najviac `stake_full_batch` turnajov za okno `stake_all_sec`, turnaje z plánu sa do
+  rotácie nepočítajú) – plán je priorita, nie
   podmienka. Zberač
   posiela len skupiny a šablóny z `GROUPS`/`KEEP` (rovnaké čísla ako `WANTED_TPL` v legacy
   `surebet/providers/stake.py`), preto je odpoveď **podmnožina** ponuky – `complete=False` aj tu.
@@ -47,11 +48,22 @@ Reťazec je v zberači, nie v Pythone (adaptér dostáva hotové odpovede):
 **Plán je priorita, nie podmienka.** `GET /api/ingest-wanted?source=cdp` posiela
 `{"wanted": ["<šport>|<kategória>/<turnaj>", …]}`: turnaj sa doň dostane, keď obsahuje zápas, ktorý má iný
 zdroj (peers) s rovnakými domácimi a hosťami a začiatkom do ±3 h (`cdp_source.plan`, normalizácia mien bez
-diakritiky). Poradie = najskorší začiatok, strop 120 turnajov. Turnaje z plánu sa obnovujú každých
-`stake_full_sec` (20 s). Ostatné objavené turnaje číta zberač bez plánu: najstaršie prvé, najviac
-`stake_full_batch` (default 12) turnajov za okno `stake_all_sec` (default 600 s), takže obnova turnaja je
-najviac `max(stake_full_sec, ceil(N / stake_full_batch) × stake_all_sec)` pre N objavených turnajov.
+diakritiky). Plán porovnáva obe vrstvy stavu – katalóg `_light` aj ocenené zápasy `_full` – lebo celý plný
+prechod je aj obnovou katalógu; keby čítal len `_light`, nový zápas turnaja (v katalógu ešte nie je) by do
+priority nikdy nevstúpil. Poradie = najskorší začiatok, strop 120 turnajov. Turnaje z plánu sa obnovujú každých
+`stake_full_sec` (20 s). Ostatné objavené turnaje (mimo plánu) číta zberač bez plánu: najstaršie prvé,
+najviac `stake_full_batch` (default 12) turnajov za okno `stake_all_sec` (default 600 s), takže obnova
+turnaja mimo plánu je `ceil(M / stake_full_batch) × stake_all_sec` pre M objavených turnajov mimo plánu –
+ak sa naň v tempe zberača vôbec dostane. Rotácia sa s ľahkými zoznamami **strieda** a turnaje z plánu
+vynecháva: bez toho je pri reálnej ponuke (169 turnajov, `stake_rps` 1) ľahký zoznam splatný stále a
+rotácia nedostane ani jednu požiadavku (simulácia `test-stake.mjs` test 8). Príznaky striedania sa
+prepínajú len pre **vybraný** job (`dueLow` je čistý výber), inak sa striedanie posúva naprázdno a celé
+okno dostane jedna trieda (test 11 kontroluje poradie `L,R,L,R…`).
 Prázdny plán (žiadni peeri) teda plné kurzy nezastaví – len sa obnovujú pomalšie.
+
+Merané (simulácia, 169 turnajov, `stake_rps` 1, 1 h): pri 20 turnajoch v pláne sa tempo delí ~50/50
+(plán 40 s namiesto cieľových 20 s, ľahké zoznamy ~1711 požiadaviek, rotácia 72 turnajov/h);
+pri 60 turnajoch v pláne je obnova z plánu ~100 s a rotácia stále 72 turnajov/h.
 
 Zrušený zápas alebo trh: úspešná (úplná) plná snímka turnaja je jeho nový ocenený stav – zápas, ktorý v nej
 nie je, zmizne (`BatchBuilder` z chýbajúceho zápasu odvodí `removed`; `cdp_source._replace_tournament`).
@@ -200,20 +212,24 @@ scanner cez `RemoteAdapter` z brány. Zberateľskú stranu spúšťa brána: `py
   `unknown_sport` = šport mimo štyroch; `bad_capture_time` = chýbajúci/neplatný `captured_at`;
   `Health "syncing"` = zatiaľ len katalóg bez kurzov (turnaj ešte nebol na rade v rotácii, alebo zberač čaká);
   prázdny plán = žiadny peer zápas sa nezhoduje (mená/čas) – plné kurzy sa potom obnovujú len rotáciou
-  (`stake_all_sec`), skontroluj `plan` v `/api/ingest-wanted` a `all_batch`/`tours` v `__surebet_state`.
+  (`stake_all_sec`), skontroluj `plan` v `/api/ingest-wanted` a `all_batch`/`tours`/`disc_capped` v `__surebet_state`.
 
 ## Známe obmedzenia
 
 - Browser-dependent: bez otvorenej karty stake.com v automate niet dát; karta musí ostať na `stake.com`.
 - Plné kurzy sú podmnožina ponuky (`GROUPS` + `KEEP`), `complete=False` vždy.
 - Capy zberača: `categoryList(limit: 200)`, `tournamentList(limit: 100)`, stránka `fixtureList(limit: 50)`,
-  prechod najviac `stake_pages` (default 4) strán; discovery sa nestránkuje (koniec = prázdny zoznam).
-- Autonómna rotácia má strop: obnova turnaja `max(stake_full_sec, ceil(N / stake_full_batch) × stake_all_sec)`
-  a turnaj s viac než `stake_pages × 50` zápasmi sa nikdy nespojí do snímky (bez odstránení).
-- Kurz mimo plánu platí `max_age` = 120 s, takže turnaj obnovený raz za 45 min je „ocenený“ len 120 s z toho
-  okna (duty cycle `120 / obnova`). Pre arbitráž to znamená: mimo plánu sa zápas porovná len v okne po
+  prechod najviac `stake_pages` (default 4) strán; discovery sa nestránkuje (koniec = prázdny zoznam),
+  a keďže plný zoznam (`categoryList` 200 / `tournamentList` 100) môže byť odrezaný, zberač to prizná:
+  `disc_capped` v `__surebet_state` a jedna hláška do logu (turnaje nad strop sa neobjavia).
+- Autonómna rotácia má strop: obnova turnaja mimo plánu `ceil(M / stake_full_batch) × stake_all_sec`
+  (M = turnaje mimo plánu; pri 149 turnajoch a defaultoch ~2 h 10 min) a turnaj s viac než
+  `stake_pages × 50` zápasmi sa nikdy nespojí do snímky (bez odstránení).
+- Kurz mimo plánu platí `max_age` = 120 s, takže turnaj obnovený raz za 2 h je „ocenený“ len 120 s z toho
+  okna (duty cycle ~1,7 %). Pre arbitráž to znamená: mimo plánu sa zápas porovná len v okne po
   obnove; plán (peers) ostáva najhustejšia cesta. Zrýchliť sa to dá `stake_all_sec`/`stake_full_batch`,
-  ale len do stropu tempa 2 požiadavky/s (a `stake_pages` na prechod).
+  ale len do stropu tempa (na serveri `stake_rps` 1 – pri 169 turnajoch je tempo vyčerpané už
+  ľahkými zoznamami a plánom, pozri meranie vyššie).
 - Len štyri športy; ostatné ponuky stake.com (basketbal, MMA, esporty…) sa nezbierajú.
 - Výbery nemajú mená (skrátené telo), takže `Selection.name` = `extId`; identita výberu je číselná.
 - Vyhodnotenie trhov je doložené len legacy tabuľkou; vlastné pravidlá stake.com NEOVERENÉ.

@@ -133,4 +133,79 @@ assert.ok(capped.every(x => x.data.more === true && x.data.rows === PAGE), 'neuk
   assert.ok(requests < 600 * 2 + 40, 'striedanie nezvyšuje tempo požiadaviek: ' + requests);
 }
 
+// 7. Plný dotaz nesie ten istý `fixtureList` ako ľahký, takže celý plný prechod je aj obnovou katalógu:
+// turnaj z plánu sa už ľahkým zoznamom nečíta znova (ten istý zoznam dvakrát = zbytočná požiadavka).
+w = world((q, v) => (/slugSport/.test(q) ? discover('a/x', 'a/y') : list([1], isFull(q))),
+  {stake_rps: 5, stake_full_sec: 20, stake_light_sec: 120, stake_all_sec: 100000},
+  {at: 5000, disabled: [], wanted: {stake: ['soccer|a/x']}});
+c = new StakeCollector(w.d);
+await c.run(() => w.t > 5000 + 300);
+assert.ok(fulls(w).filter(x => x.data.path === 'a/x').length >= 10, 'plné kurzy z plánu idú ďalej (každých 20 s)');
+assert.equal(lights(w).filter(x => x.data.path === 'a/x').length, 0, 'plný prechod obnovil katalóg – ľahký zoznam sa nečíta znova');
+assert.ok(lights(w).filter(x => x.data.path === 'a/y').length >= 1, 'turnaj mimo plánu si ľahký zoznam číta ďalej');
+
+// 8. Rotáciu nesmie vyhladiť stále splatný ľahký zoznam: pri 169 turnajoch a tempe 1/s je splatný vždy,
+// takže bez striedania nedostanú turnaje mimo plánu kurzy nikdy (pred opravou: 0 prechodov rotácie).
+{
+  const many = Array.from({length: 40}, (_, i) => 'a/t' + i);           // v pláne
+  const rest = Array.from({length: 129}, (_, i) => 'a/r' + i);          // mimo plánu (169 turnajov spolu)
+  w = world((q, v) => (/slugSport/.test(q) ? discover(...many, ...rest) : list([1], isFull(q))),
+    {stake_rps: 1, stake_full_sec: 20, stake_light_sec: 120, stake_disc_sec: 120, stake_all_sec: 600, stake_full_batch: 12},
+    {at: 5000, disabled: [], wanted: {stake: many.map(p => 'soccer|' + p)}});
+  c = new StakeCollector(w.d);
+  await c.run(() => w.t > 5000 + 1200);
+  const rot = fulls(w).filter(x => !many.includes(x.data.path));
+  assert.ok(rot.length > 0, 'turnaje mimo plánu sa musia dostať na rad aj pri stále splatnom ľahkom zozname: ' + rot.length);
+  assert.ok(new Set(rot.map(x => x.data.path)).size <= 12 * 3, 'strop `stake_full_batch` za okno `stake_all_sec` platí');
+  assert.ok(w.calls.length / 1200 <= 1.05, 'tempo neprekročí strop 1/s: ' + (w.calls.length / 1200).toFixed(2));
+}
+
+// 9. Turnaj z plánu sa do rotácie nepočíta: inak by strop `stake_full_batch` minul na turnaje, ktoré
+// už číta plán každých 20 s, a turnaje mimo plánu by ostali bez kurzov.
+{
+  w = world((q, v) => (/slugSport/.test(q) ? discover('a/x', 'a/y') : list([1], isFull(q))),
+    {stake_all_sec: 600}, {at: 5000, disabled: [], wanted: {stake: ['soccer|a/x']}});
+  c = new StakeCollector(w.d);
+  c.tours.set('soccer', ['a/x', 'a/y']);
+  c.fullAt.set('soccer|a/x', 0); c.fullAt.set('soccer|a/y', 0);        // oba rovnako staré: bez filtra by vyhral a/x
+  c.allAt = w.t; c.allCount = 0;
+  assert.deepEqual(c.dueRotation(w.t), ['full', 'soccer', 'a/y', true], 'rotácia obchádza turnaj z plánu');
+}
+
+// 10. Discovery sa nestránkuje (`limit: 200` / `limit: 100`): plný zoznam môže byť odrezaný a odrezanie
+// sa nedá overiť – musí sa aspoň priznať (stav `disc_capped` + jedna hláška), inak sa strata nevidí nikde.
+{
+  const cats = n => ({data: {slugSport: {categoryList: Array.from({length: n}, (_, i) => ({
+    slug: 'c' + i, tournamentList: [{slug: 't', fixtureCount: 2}]}))}}});
+  const run = async n => {
+    const w2 = world(q => (/slugSport/.test(q) ? cats(n) : list([1])), {}, {at: 5000, disabled: [], wanted: {stake: []}});
+    const said = []; w2.d.say = (...a) => said.push(a.join(' '));
+    const c2 = new StakeCollector(w2.d);
+    await c2.discover('soccer'); await c2.discover('soccer');     // hláška raz za šport, nie pri každom prehľade
+    return {capped: c2.state().disc_capped, loud: said.filter(x => /strope dotazu/.test(x)).length};
+  };
+  assert.deepEqual(await run(199), {capped: '', loud: 0}, 'plný zoznam pod stropom nie je odrezanie');
+  assert.deepEqual(await run(200), {capped: 'soccer', loud: 1}, 'strop 200 kategórií = možné odrezanie, priznané');
+}
+
+// 11. Striedanie platí pre skutočne vybrané joby: `dueLow` nesmie prepínať príznaky, keď ho `next()`
+// zahodí (vyhrá priorita) – inak sa striedanie posúva naprázdno a jedna trieda dostane celé okno.
+// Kontroluje sa poradie vybraných jobov, nie len to, že sa rotácia aspoň raz spustila.
+{
+  const many = Array.from({length: 30}, (_, i) => 'a/t' + i);           // v pláne
+  const rest = Array.from({length: 20}, (_, i) => 'a/r' + i);           // mimo plánu
+  w = world((q, v) => (/slugSport/.test(q) ? discover(...many, ...rest) : list([1], isFull(q))),
+    {stake_rps: 1, stake_full_sec: 20, stake_disc_sec: 1000, stake_light_sec: 120, stake_all_sec: 600, stake_full_batch: 12},
+    {at: 5000, disabled: [], wanted: {stake: many.map(p => 'soccer|' + p)}});
+  c = new StakeCollector(w.d);
+  await c.run(() => w.t > 5000 + 240);
+  const plannedT = new Set(many.map(p => p.split('/')[1]));     // premenné dotazu nesú len slug turnaja
+  const order = w.calls.map(x => {
+    if (/slugSport/.test(x.query)) return 'D';
+    if (x.vars.groups) return plannedT.has(x.vars.tournament) ? 'F' : 'R';
+    return 'L';
+  }).filter(x => x !== 'D' && x !== 'F');       // nižšia trieda: ľahký zoznam (L) a rotácia (R)
+  assert.deepEqual(order.slice(0, 6), ['L', 'R', 'L', 'R', 'L', 'R'], 'v nižšej triede sa L a R striedajú: ' + order.slice(0, 12).join(''));
+}
+
 console.log('stake: všetky testy prešli ✅');

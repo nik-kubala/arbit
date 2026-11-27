@@ -525,6 +525,26 @@ def test_plan_ranks_tournaments_by_peer_overlap():
     assert src.plan(LIGHT_AT, [swapped]) == {}
 
 
+def test_plan_sees_fixtures_from_full_pass_not_only_light_catalogue():
+    """Plán musí vidieť aj zápasy, ktoré prišli plným prechodom: ľahký katalóg sa pri plnom prechode
+    neobnovuje (ten istý `fixtureList`), takže nový zápas turnaja je len v `_full`. Keby plán čítal iba
+    `_light`, turnaj by vypadol z priority, hoci zberač nový zápas pozná (a starý v ponuke už nie je)."""
+    src = CaptureSource(clock=lambda: FULL_AT)
+    for item in items():
+        if item["data"]["light"]:
+            src.accept(item)                                  # katalóg: alpha-beta + gamma-delta
+    full = _item("47005898-alpha-beta", light=False)          # plný prechod turnaja
+    fresh = {"slug": "47009999-new-home-new-away", "start": 1795542300000 + 7200_000, "h": "New Home", "a": "New Away",
+             "m": [[1, "", [[1, 2.5], [2, 3.2], [3, 2.8]]]]}   # nový zápas turnaja, v katalógu nikdy nebol
+    src.accept({**full, "data": {**full["data"], "fx": [fresh], "rows": 1}, "captured_at": FULL_AT})
+    assert {"47005898-alpha-beta", "47005899-gamma-delta"} <= set(src._light)    # katalóg ostal starý
+    assert set(src._full) == {"47009999-new-home-new-away"}                     # plný stav je nový zápas
+    peer = Fixture(id="peer:new", name="New Home - New Away", sport_raw="Futbal", sport="soccer",
+                   confirmed_at=FULL_AT, max_age=60, home="new home", away="NEW away",
+                   start=1795549500.0)
+    assert src.plan(FULL_AT, [peer]) == {"wanted": ["soccer|england/premier-league"]}
+
+
 def test_resync_returns_snapshot():
     src = CaptureSource(clock=lambda: FULL_AT)
     assert src.accept(_item()) is None

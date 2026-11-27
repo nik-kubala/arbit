@@ -287,7 +287,8 @@ class CaptureSource:
 
     def plan(self, now: float, peers: Sequence[Fixture] = ()) -> dict[str, list]:
         """Priorita obnovy plných kurzov: `"<šport>|<kategória>/<turnaj>"`. Poradie = najskorší začiatok
-        zápasu, ktorý sa zhoduje so zápasom iného zdroja (rovnaké domáce/hostia, začiatok do ±3 h). Plán je
+        zápasu, ktorý sa zhoduje so zápasom iného zdroja (rovnaké domáce/hostia, začiatok do ±3 h). Číta obe
+        vrstvy stavu (`_light` katalóg aj `_full` ocenené zápasy), lebo plný prechod je aj obnovou katalógu. Plán je
         len **priorita**: zberač číta plné kurzy aj bez neho vlastnou rotáciou (`stake_all_sec`), takže prázdny
         plán (žiadni peeri) nezastaví plné kurzy, len sa obnovujú pomalšie."""
         with self._lock:
@@ -306,7 +307,10 @@ class CaptureSource:
             if not starts:
                 return {}
             scored: dict[str, tuple[float, int]] = {}
-            for _at, fx in self._light.values():
+            # Katalóg (`_light`) aj ocenený stav (`_full`): celý plný prechod je aj obnovou katalógu zberača
+            # (ten istý `fixtureList`), takže nový zápas turnaja je len v `_full` a plán ho musí vidieť –
+            # inak turnaj vypadne z priority, hoci zberač jeho nový zápas pozná.
+            for fx in self._fixtures(now).values():
                 if fx.start is None or not fx.sport:
                     continue
                 xs, ps = starts.get(fx.sport) or (), peers_of.get(fx.sport) or ()
@@ -336,10 +340,13 @@ class CaptureSource:
     def _gaps(self) -> tuple[str, ...]:
         gaps = ["plné kurzy sú podmnožina ponuky (skupiny a KEEP zberača), preto complete=False",
                 "ľahký zoznam má len katalóg zápasov bez cien",
-                # Obnova turnaja = max(stake_full_sec pre turnaje z plánu, ceil(N / stake_full_batch) × stake_all_sec),
-                # N = objavené turnaje športov; strop strán na prechod (stake_pages) je druhá hranica.
-                "plné kurzy: autonómna rotácia zberača, obnova turnaja ≈ max(plán: stake_full_sec,"
-                " ceil(N / stake_full_batch) × stake_all_sec) pre N objavených turnajov – v medziach tempa zberača",
+                # Obnova turnaja z plánu = stake_full_sec len do stropu tempa (pri 1/s a 20 turnajoch v pláne
+                # namerané 40 s); turnaj mimo plánu = ceil(M / stake_full_batch) × stake_all_sec pre M turnajov
+                # mimo plánu. Rotácia sa s ľahkými zoznamami strieda a turnaje z plánu vynecháva – bez toho
+                # sa pri stále splatnom ľahkom zozname nespustí ani raz.
+                "plné kurzy: autonómna rotácia zberača (turnaje z plánu vynecháva, s ľahkými zoznamami sa"
+                " strieda), obnova turnaja mimo plánu ≈ ceil(M / stake_full_batch) × stake_all_sec pre"
+                " M objavených turnajov mimo plánu – v medziach tempa zberača",
                 "prechod ukončený stropom strán (stake_pages) alebo s chýbajúcou stránkou sa nespojí:"
                 " turnaj bez odstránení, kým nepríde celý prechod",
                 "LIVE sa nezbiera (INFO.live=False)"]

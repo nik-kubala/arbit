@@ -56,7 +56,8 @@ Stake ponúka omnoho viac než štyri športy (basketbal, MMA, esporty, hokejbal
 S `collect_all: true` v konfigurácii automatu zberač pošle všetky šablóny a `mapping` ich zobrazí, ale
 bez významu (dôvod v `note`) – zámerne, lebo vyhodnotenie iných šablón nemáme doložené.
 
-Capy: `categoryList(limit: 200)`, `tournamentList(limit: 100)` (discovery sa nestránkuje),
+Capy: `categoryList(limit: 200)`, `tournamentList(limit: 100)` (discovery sa nestránkuje, plný zoznam
+sa prizná v `disc_capped` a v logu – odrezané turnaje sa neobjavia),
 `fixtureList(limit: 50)` po stránkach s `offset` – prechod turnaja najviac `stake_pages` (default 4 = 200
 zápasov), odpoveď väčšia než 6 MB sa zahodí. Ručne otvorené karty nie sú komplexné pokrytie; rozsah výnimky je automatický
 zber v automate.
@@ -65,9 +66,12 @@ zber v automate.
 
 PREMATCH: objavuje automaticky zberač – najprv `Q_DISCOVER` pre šport, potom ľahký zoznam turnajov,
 potom plné kurzy: turnaje z plánu (`wanted`) každých `stake_full_sec` (20 s) a **všetky ostatné objavené
-turnaje vlastnou rotáciou** (najstaršie prvé, najviac `stake_full_batch` turnajov za okno `stake_all_sec`).
-Plán je teda len priorita – bez peerov sa plné kurzy nezastavia. Obnova turnaja =
-`max(stake_full_sec, ceil(N / stake_full_batch) × stake_all_sec)` pre N objavených turnajov.
+turnaje vlastnou rotáciou** (najstaršie prvé, najviac `stake_full_batch` turnajov za okno `stake_all_sec`,
+turnaje z plánu sa vynechávajú a rotácia sa s ľahkými zoznamami strieda – inak sa pri 169 turnajoch
+a tempe 1/s nespustí ani raz). Plán je teda len priorita – bez peerov sa plné kurzy nezastavia. Obnova
+turnaja mimo plánu = `ceil(M / stake_full_batch) × stake_all_sec` pre M turnajov mimo plánu; obnova
+turnaja z plánu = `stake_full_sec` len dovtedy, kým sa plán zmestí do tempa (pri 1/s a 20 turnajoch
+v pláne namerané 40 s, pri 60 turnajoch 100 s – simulácia `test-stake.mjs` test 6 a 8).
 Dôkaz na zázname: `test_cdp_source_light_then_full` (katalóg bez cien → ocenené zápasy),
 `test_plan_ranks_tournaments_by_peer_overlap` (poradie priority zo zhody s iným zdrojom) a node test
 `tools/bet365-cdp/test-stake.mjs` (rotácia bez `wanted`, strop `stake_full_batch` za okno). Reálny beh:
@@ -95,8 +99,11 @@ nezobrazí.
   (`test_paginated_pass_merges_into_one_snapshot`, `test_partial_paginated_pass_never_removes`,
   `test_paginated_light_pass_merges_catalogue`, `test_paginated_metadata_must_be_sane`).
 - Mimo plánu platí `max_age` 120 s, takže turnaj z rotácie je ocenený len 120 s po každej obnove
-  (`max(stake_full_sec, ceil(N / stake_full_batch) × stake_all_sec)`); zvyšok času sa do arbitráže dostane
-  len jeho katalóg bez cien.
+  (`ceil(M / stake_full_batch) × stake_all_sec`, M = turnaje mimo plánu); zvyšok času sa do arbitráže
+  dostane len jeho katalóg bez cien.
+- Plný prechod turnaja, ktorý prešiel celý (posledná stránka kratšia než 50), je aj obnovou katalógu –
+  ľahký zoznam toho istého turnaja sa nečíta znova (node test 7 v `test-stake.mjs`), lebo
+  `Q_FULL` nesie ten istý `fixtureList`. Prechod ukončený stropom strán katalóg neobnovuje.
 - `resync` → ďalšia dávka je snapshot (`test_resync_returns_snapshot`).
 - Obnova po medzere a správanie pri výpadku sú overené offline cez `check_inspector.py`
   (gap → unusable → snapshot, restart → snapshot); reálny výpadok siete NEOVERENÉ.
