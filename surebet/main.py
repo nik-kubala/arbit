@@ -26,6 +26,7 @@ from .models import canonical_event_id
 from .matcher import member_orientation, merge_sources, resolve
 from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, format_provisional, market_label, reason_sk
 from .tracker import TipTracker
+from .incremental import ArbMemo
 
 log = logging.getLogger("surebet")
 STATE_FILE = Path("state.json")            # posledný sken – číta ho webový panel
@@ -38,6 +39,18 @@ TRACKER = TipTracker()                     # ako dlho odoslané tipy ešte plati
 
 MATCH_STORE = None            # trvalý register párovania (WP2.B1/B2); None = vypnutý
 _STORE_WARNED = [False]      # chorý register: upozornenie operátorovi LEN RAZ
+_ARB_ENGINES: dict[bool, ArbMemo] = {}   # inkrementálna arbitráž: jedna pamäť na vlákno skenu (prematch / LIVE)
+
+
+def _arb_engine(live: bool) -> ArbMemo | None:
+    """Pamäť hľadania pre daný sken; None = plný prepočet (ARB_INCREMENTAL / ARB_INCREMENTAL_LIVE = 0)."""
+    if not (config.ARB_INCREMENTAL_LIVE if live else config.ARB_INCREMENTAL):
+        return None
+    eng = _ARB_ENGINES.get(live)
+    if eng is None:
+        eng = _ARB_ENGINES[live] = ArbMemo(check_every=config.ARB_CHECK_EVERY)
+    return eng
+
 
 def store_open() -> None:
     """Otvorí register podľa MATCH_STORE (WP2.B2): pri chybe jeden operátorský alert a fallback."""
@@ -2773,18 +2786,19 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         except Exception:  # noqa: BLE001 – tieň nesmie zhodiť ostrý sken
             log.exception("Hybrid tieň zlyhal")
     invalid_counts: dict[str, int] = {}
+    engine = _arb_engine(live)
 
     def classify(pair_events, groups, count=False, **kw):
         """Klasifikácia (D2, plán 8.3) s dnešným rozdelením tichých stávkoviek (_with_silent):
         dve behy – bez SILENT_BOOKS (do Telegramu) + plný (z neho len varianty so silent stávkovkou).
         count=True len pri prvom (hlavnom) behu skenu – prepočty počas overovania (compute) nesmú
         počítadlá INVALID sčítať viackrát."""
-        ops = classify_opportunities(pair_events, groups, config.TOTAL_STAKE, **kw)
+        ops = classify_opportunities(pair_events, groups, config.TOTAL_STAKE, engine=engine, **kw)
         if config.SILENT_BOOKS:
             # quiet beh si prepočítava sám: confirmed_raw z find_split je BEZ exclude (WP4.3)
             kw.pop("confirmed_raw", None)
             quiet = classify_opportunities(pair_events, groups, config.TOTAL_STAKE,
-                                           exclude=config.SILENT_BOOKS, **kw)
+                                           exclude=config.SILENT_BOOKS, engine=engine, **kw)
             # Opportunities je (zmrazená) dataclass – nový objekt cez replace, žiadne priradenie atribútu
             ops = replace(ops, confirmed=quiet.confirmed + [x for x in ops.confirmed if _is_silent(x)])
         if count:
@@ -2827,7 +2841,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         found_main, near = find_split(events, config.TOTAL_STAKE, config.MIN_PROFIT,
                                       config.BET365_VERIFY_NEAR, config.MAX_PROFIT,
                                       config.MAX_ODDS_AGE_MIN * 60 or None, config.STAKE_ROUND,
-                                      config.MY_BOOKS or None)
+                                      config.MY_BOOKS or None, engine=engine)
         ops = classify(events, prov_groups, count=True, min_profit=config.MIN_PROFIT,
                        max_profit=config.MAX_PROFIT,
                        max_age_sec=config.MAX_ODDS_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
@@ -2856,6 +2870,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         _safe(_track, events, False)                  # po overení Bet365 = najčerstvejšie kurzy
         store_diag = _store_record(resolution, _PROV_EVENTS)   # WP2.B2: revízie + write-behind (PRED odoslaním – prvé tlačidlá)
         _prov_send(ops.provisional, first_seen, False, sent, notifier)   # neisté tipy: chat operátora
+    if engine is not None:
+        engine.sweep()                         # zápasy, ktoré tento sken nepoužil, z pamäte von
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
