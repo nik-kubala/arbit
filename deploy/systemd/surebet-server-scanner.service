@@ -1,6 +1,9 @@
 [Unit]
 Description=Surebet scanner (python -m surebet.main; číta producentov cez INGEST_REMOTE)
 PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
 After=surebet-server-fortuna.service surebet-server-tipos.service surebet-server-gateway.service surebet-server-bet365-receiver.service surebet-server-tipsport-receiver.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -13,6 +16,7 @@ Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONT
 EnvironmentFile=/etc/surebet-server/scanner.env
 # BOOKMAKERS a INGEST_REMOTE generuje surebetctl zo zapnutých zdrojov (prepisuje scanner.env)
 EnvironmentFile=-/etc/surebet-server/scanner-sources.env
+EnvironmentFile=-/etc/surebet-server/odds-export.env
 WorkingDirectory=/var/lib/surebet-server/scanner
 ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.main
 Restart=on-failure
@@ -31,6 +35,7 @@ MemoryMax=3G
 MemorySwapMax=0
 CPUWeight=20
 CPUQuota=100%
+CPUQuotaPeriodSec=100ms
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 

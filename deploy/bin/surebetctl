@@ -10,6 +10,8 @@ UNIT_SOURCES="fortuna tipos bet365 tipsport-live"
 GATEWAY_SOURCES="nike doxxbet tipsport synottip stake chance"   # chance = pomocný kanál Tipsportu, nie stávkovka
 PREMATCH_UNITS="${P}xvfb@prematch.service ${P}browser@prematch.service ${P}automat@prematch.service"
 CORE_UNITS="${P}monitor.service ${P}inspector.service ${P}housekeeping.timer"
+APPROVAL=/run/surebet-server/live-approved
+GUARD="${P}collection-guard.service"
 
 usage() {
   cat >&2 <<'EOF'
@@ -22,6 +24,7 @@ Použitie: surebetctl PRÍKAZ
   apply                          zosúladí jednotky, bránu a scanner-sources.env so sources.conf
   core on|off                    monitor + Inspector + upratovanie
   scanner on|off                 scanner (python -m surebet.main)
+  collection on|off|check        schváliť/zastaviť zber a scanner alebo len overiť zdroje hostiteľa
   start|stop|restart             celý surebet-server.target (len zapnuté jednotky)
   vnc INŠTANCIA on|off           bet365 | prematch | tipsport-live (len 127.0.0.1, cez SSH tunel)
   logs [JEDNOTKA] [RIADKY]       journalctl
@@ -190,6 +193,30 @@ PY
   [ -f "$ops" ] && rm -f "$ops" || true
 }
 
+collection() {
+  case "$1" in
+    check)
+      PYTHONPATH="$ROOT/current" "$PY" -m surebet.server.collection_guard --check ;;
+    on)
+      if systemctl is-active -q "$GUARD" && [ -f "$APPROVAL" ]; then return 0; fi
+      # Dober ukončenie predchádzajúceho behu (ExecStopPost tiež odoberá značku).
+      systemctl stop "$GUARD"
+      collection check
+      install -d -m 0755 "$(dirname "$APPROVAL")"
+      install -o root -g root -m 0644 /dev/null "$APPROVAL"
+      if ! systemctl start "$GUARD" || ! systemctl is-active -q "$GUARD"; then
+        rm -f "$APPROVAL"
+        return 1
+      fi
+      ;;
+    off)
+      rm -f "$APPROVAL"
+      systemctl stop "$GUARD"
+      ;;
+    *) usage ;;
+  esac
+}
+
 vnc() {
   local inst="$1" onoff="$2" port
   case "$inst" in bet365|prematch|tipsport-live) ;; *) echo "Neznáma inštancia $inst" >&2; exit 2 ;; esac
@@ -268,6 +295,7 @@ case "$cmd" in
   # shellcheck disable=SC2086
   core) case "${1:-}" in on) systemctl enable --now $CORE_UNITS ;; off) systemctl disable --now $CORE_UNITS ;; *) usage ;; esac ;;
   scanner) case "${1:-}" in on) systemctl enable --now "${P}scanner.service" ;; off) systemctl disable --now "${P}scanner.service" ;; *) usage ;; esac ;;
+  collection) mutate collection "${1:-}" ;;
   start) systemctl start surebet-server.target ;;
   stop) systemctl stop surebet-server.target ;;
   restart) systemctl restart surebet-server.target ;;

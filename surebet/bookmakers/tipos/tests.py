@@ -1037,6 +1037,48 @@ def test_failing_sport_does_not_abort_pass():
     assert asked == ["41"]                                    # šport za pauzou sa už nepýtal
 
 
+def test_all_failed_pass_stays_stale_until_next_completes():
+    """Posledné dokončené zlyhania (`_pass_errors`) platia, kým ďalší prechod nedobehne: prechod, v ktorom nevyšiel
+    žiadny šport, nesmie byť „ok“ len preto, že začal ďalší prechod a na prvú odpoveď ešte čaká – inak by staré
+    neexpirnuté kurzy vyzerali čerstvé (nikto ich neobnovil)."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    adapter = adapter_for(client, clock, live_sec=0)
+    store = OddsStore(clock=clock)
+    adapter.cycle()
+    _pump(adapter, store)
+    assert testkit.prices(store, "Tipos", False, clock.t)
+    orig = client.events
+    client.events = lambda *a: (_ for _ in ()).throw(api.ApiError("events: Result 0"))
+    clock.t += 180
+    adapter.cycle()                                                       # nevyšiel žiadny šport
+    pre = _pump(adapter, store)["prematch"][0]
+    assert not pre.health.usable and pre.health.state == "stale", pre.health
+    assert testkit.prices(store, "Tipos", False, clock.t) == {}           # kurzy sú ešte v lehote, ale neobnovené
+    gate, entered = threading.Event(), threading.Event()
+    # katalóg medzitým narástol: posledný dokončený prechod videl jediný šport (a ten zlyhal), nový ešte nemá kurzy
+    client.cats.append({"Base": {"Id": "41"}, "IsVirtual": False})
+    client.rows["41"] = list(api.walk(decoded("events_41")["EventTree"]))
+
+    def blocked(category, games, top, skip):                              # ďalší prechod čaká na prvú odpoveď
+        entered.set()
+        gate.wait(5.0)
+        return orig(category, games, top, skip)
+
+    client.events = blocked
+    worker = threading.Thread(target=adapter.cycle, daemon=True)
+    worker.start()
+    assert entered.wait(5.0)
+    pre = adapter.collect()[0]
+    assert not pre.health.usable and pre.health.state == "stale", pre.health
+    assert pre.health.reasons and "31: events: Result 0" in pre.health.reasons[0], pre.health   # dôvod posledného prechodu
+    gate.set()
+    worker.join(5.0)
+    assert not worker.is_alive()
+    health = adapter.collect()[0].health
+    assert health.usable and not health.reasons, health                  # dokončený prechod je znovu „ok“
+
+
 def test_missing_declared_count_pages_to_the_end():
     """Bez `UnpaginatedEventCount` sa stránkuje až po krátku/prázdnu stránku; odstraňuje sa len po pozorovanom
     konci ponuky (inak by prvá stránka „stačila“ a zvyšok športu by sa odstránil)."""
@@ -1093,6 +1135,61 @@ def test_count_change_between_pages_blocks_removal():
     adapter.cycle()
     pre, applied = _pump(adapter, store)["prematch"]
     assert pre.removed == (gone,) and applied.status == APPLIED
+
+
+def test_repeated_page_without_count_marks_sport_incomplete():
+    """Server ignoruje `skip` a vracia tú istú plnú stránku bez `UnpaginatedEventCount`: koniec ponuky sa nikdy
+    nepozoruje. Šport ostáva neúplný (`pending` s dôvodom), jeho zápasy sa neodstraňujú a prechod pokračuje
+    ďalším športom – nie nekonečné stránkovanie."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31", "41"), clock, live=None)
+    adapter = adapter_for(client, clock, page=7, live_sec=0)
+    store = OddsStore(clock=clock)
+    adapter.cycle()
+    _pump(adapter, store)
+    before = {fid: it.confirmed_at for fid, it in adapter._items["prematch"].items() if it.token[0] == "31"}
+    assert before and set(before.values()) == {CAPTURE_AT}
+    orig = client.events
+
+    def repeated(category, games, top, skip):
+        data, at = orig(category, games, top, skip)
+        if category == "31" and games is not None:      # plná prvá stránka znova, počet zápasov chýba
+            data["EventTree"] = _tree(client.rows[category][:top])
+            data.pop("UnpaginatedEventCount", None)
+        return data, at
+
+    client.events = repeated
+    clock.t += 180
+    adapter.cycle()                                     # vracia sa (predtým nekonečné stránkovanie)
+    pre, applied = _pump(adapter, store)["prematch"]
+    assert pre.health.usable and pre.health.reasons and "nedokončil 1" in pre.health.reasons[0], pre.health
+    assert pre.coverage.pending.get("fixtures", 0) >= 1 and not pre.coverage.complete, pre.coverage
+    assert applied.status == APPLIED and pre.removed == ()          # neúplný šport sa neodstraňuje
+    kept = {fid: it.confirmed_at for fid, it in adapter._items["prematch"].items() if it.token[0] == "31"}
+    assert kept == before                               # zápasy neúplného športu sa držia (dobehnú cez max_age)
+    other = {it.confirmed_at for it in adapter._items["prematch"].values() if it.token[0] == "41"}
+    assert other and other == {clock.t}                 # prechod pokračoval ďalším športom
+
+
+def test_probe_failure_superseded_by_complete_traversal():
+    """Sonda (Top 1 bez GameIds) zlyhá, ale úplný prechod toho istého športu v tom istom prechode prejde: zlyhanie
+    sondy sa nesmie držať – health aj pokrytie sú čisté a šport sa normálne obnoví."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock, live=None)
+    adapter = adapter_for(client, clock, page=7, live_sec=0)
+    orig = client.events
+
+    def probe_fails(category, games, top, skip):
+        if games is None:
+            raise api.ApiError("events: Result 0")
+        return orig(category, games, top, skip)
+
+    client.events = probe_fails
+    adapter.cycle()
+    pre = adapter.collect()[0]
+    assert pre.health.usable and not pre.health.reasons, pre.health
+    assert pre.coverage.complete and pre.coverage.pending == {"sports": 0}, pre.coverage
+    assert len(adapter._items["prematch"]) == 20
 
 
 def test_unusable_states():

@@ -1060,6 +1060,34 @@ def test_fit_scales_detail_tiers_to_budget():
     assert pair() == (60, 300), pair()
 
 
+def test_fit_scale_accounts_for_detail_cap():
+    """Regresia: `max_detail_age` reže aj natiahnuté pásmo, takže fit ho musí mať v mierke.
+    Bázy 60/200 s, strop 300 s, rozpočet detailu 0,01 req/s: bez stropu by mierka 2,167 dala skutočný dopyt
+    1/130 + 1/300 = 0,0110 (nad rozpočet); správna mierka je 2,5 → 150 s a 300 s (strop reže len vzdialené pásmo)."""
+    tid = "ufo:tour:test-cap"
+    near, far = "ufo:mtch:test-cap0", "ufo:mtch:test-cap1"
+    ids = [near, far]
+    fixtures = [_fixture(near, "A - B", "A", "B", int((T0 + 1800) * 1000), tid),
+                _fixture(far, "C - D", "C", "D", int((T0 + 48 * 3600) * 1000), tid)]
+    fake = FakeFortuna(sports=_sports_only_hockey(len(ids)),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test Cap", len(ids), ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, fixtures)},
+                       detail={fid: [_market(f"ufo:mkt:{fid}-01", fid)] for fid in ids})
+    clock = Clock(T0)
+    # 1/60 req/s; štruktúra (1 šport + 1 turnaj pri TTL) 0,0067 -> rozpočet detailu presne 0,01
+    http = FortunaHTTP(BASE, min_interval=60.0, session=fake, clock=clock, rate_wait=lambda key, interval: None)
+    cfg = PrematchConfig(markets="detail", workers=1, tiers=((1, 60), (None, 200)), max_detail_age=300)
+    eng = PrematchEngine(http, cfg, clock=clock)
+    eng.run_cycle(clock.t + 10_000)
+    views = {v.fixture.id: v for v in eng.views()}
+    assert abs(eng.refresh_interval(views[near].fixture, clock.t) - 150) < 0.01
+    assert abs(eng.refresh_interval(views[far].fixture, clock.t) - 300) < 0.01   # jediné pásmo na strope
+    schedule = eng.status()["schedule"]
+    assert abs(schedule["fit_scale"] - 2.5) < 1e-3, schedule
+    assert abs(schedule["demand_rps"] - 1 / 60.0) < 1e-3, schedule    # rozpočet minutý presne na kapacitu
+    assert schedule["overloaded"] is False, schedule
+
+
 def test_tiers_priority_and_no_starvation():
     """Poradie obnovy podľa (splatnosť, štart): blízke zápasy prvé, žiadne vyhladovanie."""
     tid = "ufo:tour:test-t"
@@ -1667,7 +1695,8 @@ def run():
              test_removal_only_after_successful_relist,
              test_timeout_keeps_old_markets, test_matches_refetch_on_count_change,
              test_positive_tournament_rechecks_empty_matches_on_parent_refresh,
-             test_config_filters, test_fit_scales_detail_tiers_to_budget, test_tiers_priority_and_no_starvation,
+             test_config_filters, test_fit_scales_detail_tiers_to_budget, test_fit_scale_accounts_for_detail_cap,
+             test_tiers_priority_and_no_starvation,
              test_structure_refresh_does_not_starve_markets, test_ttl_refresh_waits_behind_due_markets_until_defer,
              test_deadline_and_resume, test_pause_429_and_403,
              test_views_thread_safety_and_progress, test_pipeline_bounded_concurrency_without_barrier,

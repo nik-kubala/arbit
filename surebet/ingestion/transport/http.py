@@ -11,6 +11,7 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
 - výsledok vždy `Result`: úspech s dátami (aj prázdny zoznam) je iné než zlyhanie,
 - 429/503: rešpektuje Retry-After (sekundy aj HTTP dátum), inak exponenciálny backoff s jitterom,
 - 401/403: zastaví všetky požiadavky na `block_pause` sekúnd,
+- natívna serverová jednotka s `SUREBET_NATIVE_STOP_FILE`: 401/403/429 zastavia zdroj aj po reštarte,
 - pauza sa kontroluje aj po čakaní v limiteri (požiadavky čakajúce vo fronte po 429 už neodídu),
 - opakované 5xx/timeouty: krátka pauza s backoffom; jednotlivá požiadavka sa hneď neopakuje,
 - strop dekódovaného tela `max_bytes` (Result.error "too_large") a metriky: latencie p50/p95/p99, req/s,
@@ -20,12 +21,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import threading
 import time
 from collections import Counter, deque
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import requests
@@ -114,6 +117,9 @@ class PoliteHTTP:
         self.interval = min_interval         # aktuálny (adaptívny) odstup štartov
         self.paused_until = 0.0
         self.pause_reason: str | None = None
+        stop_file = os.environ.get("SUREBET_NATIVE_STOP_FILE")
+        self._stop_file = Path(stop_file) if stop_file else None
+        self._terminal = False
         self._fails = 0                      # po sebe idúce zlyhania servera/siete
         self._rate_hits = 0                  # po sebe idúce 429
         self._ok_streak = 0
@@ -130,7 +136,34 @@ class PoliteHTTP:
 
     # ------------------------------------------------------------------ stav
     def paused(self) -> bool:
-        return self.clock() < self.paused_until
+        return self._access_stopped() or self.clock() < self.paused_until
+
+    def _access_stopped(self) -> bool:
+        if not self._terminal and self._stop_file is not None:
+            try:
+                self._stop_file.stat()
+            except FileNotFoundError:
+                return False
+            except OSError:
+                log.exception("%s: stav STOP nie je čitateľný", self.name)
+            self.pause_reason = f"Trvalý STOP: {self._stop_file}"
+            self._terminal = True
+        return self._terminal
+
+    def _stop_access(self, status: int) -> None:
+        self.pause_reason = self.last_error = f"Trvalý STOP: HTTP {status}"
+        self._terminal = True
+        try:
+            # Už samotná existencia súboru blokuje štart, aj pri neúplnom zápise.
+            with self._stop_file.open("x") as f:
+                f.write(f"HTTP {status}\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except FileExistsError:
+            pass
+        except OSError:
+            log.exception("%s: stav STOP sa nepodarilo uložiť", self.name)
+        log.warning("%s %s: %s (%s)", self.name, self.lane, self.pause_reason, self._stop_file)
 
     def _pause(self, seconds: float, reason: str) -> None:
         with self._lock:
@@ -187,7 +220,8 @@ class PoliteHTTP:
         for (endpoint, outcome), n in counts:
             by_endpoint.setdefault(endpoint, {})[outcome] = n
         return {"lane": self.lane, "requests": self.total, "by_endpoint": by_endpoint,
-                "paused_until": self.paused_until if self.paused() else None, "pause_reason": self.pause_reason,
+                "paused_until": self.paused_until if self.clock() < self.paused_until else None,
+                "pause_reason": self.pause_reason,
                 "last_ok_at": self.last_ok_at or None, "last_error": self.last_error,
                 "consecutive_failures": self._fails, "bytes_wire": self.bytes_wire, "bytes_body": self.bytes_body,
                 "metrics": self.metrics()}
@@ -204,11 +238,15 @@ class PoliteHTTP:
 
     def _request(self, endpoint: str, send) -> Result:
         now = self.clock()
+        if self._access_stopped():
+            return Result(False, error="blocked", started_at=now, finished_at=now)
         if now < self.paused_until:
             return self._paused(endpoint, now)
         with self._slots:
             self._rate_wait(f"{self.name}-{self.lane}", self.interval)
             started = self.clock()
+            if self._access_stopped():
+                return Result(False, error="blocked", started_at=started, finished_at=started)
             if started < self.paused_until:          # pauza začala, kým požiadavka čakala v limiteri
                 return self._paused(endpoint, started)
             with self._lock:
@@ -249,6 +287,10 @@ class PoliteHTTP:
                 self._fails = 0
             self._record(endpoint, "not_found", started, finished, 0, 0, status)
             return Result(False, status, None, "not_found", finished - started, started, finished)
+        if self._stop_file is not None and status in (401, 403, 429):
+            self._stop_access(status)
+            self._record(endpoint, "blocked", started, finished, 0, 0, status)
+            return Result(False, status, None, "blocked", finished - started, started, finished)
         if status in (401, 403):
             self.last_error = f"blocked {status}"
             self._record(endpoint, "blocked", started, finished, 0, 0, status)

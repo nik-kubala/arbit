@@ -1,6 +1,9 @@
 [Unit]
 Description=Surebet CDP automat %i (node tools/bet365-cdp/main.mjs)
 PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
 # Wants (nie Requires): pád prehliadača/brány automat nezastaví – Requires by ho zastavil a po ich reštarte by
 # ostal dole (overené na serveri). Automat sa ku Chromiu/bráne sám znova pripája; Upholds drží prehliadač
 # v behu, kým automat beží (aj keď Chromium skončí kódom 0).

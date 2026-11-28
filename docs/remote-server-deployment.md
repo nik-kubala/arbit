@@ -8,6 +8,9 @@ Vetva: `feat/remote-server-deployment` (ďalšie súvisiace vetvy `feat/remote-s
 > naživo, je v časti [Živé overenie](#čo-treba-overiť-naživo). Trial `surebet-trial-*` z
 > `docs/fortuna-tipos-linux.md` ostáva nedotknutý; nový strom má vlastné cesty, používateľa a jednotky.
 
+Pre `proxmox2` po migrácii platí postup [Ručná prevádzka](#ručná-prevádzka-na-proxmox2).
+Nižšie uvedené pôvodné príkazy k celému targetu ho nenahrádzajú.
+
 ## Architektúra
 
 ```mermaid
@@ -172,6 +175,14 @@ Neúspešný build alebo test sa neaktivuje. Ponechá posledných 5 verzií, nik
 `previous`; revízia začínajúca bodkou sa odmietne (pracovné adresáre `.build-*`). Súbežné nasadenia
 blokuje `flock`.
 
+Na `proxmox2` použi `surebet-release deploy REV BALÍK --offline`. Tento režim odmietne nasadenie,
+ak je zber schválený alebo beží niektorá ne-core jednotka (okrem samostatného firewallu).
+Aktivácia znovu overí predpoklady a reštartuje iba core; nespustí neaktívny scanner ani zberače.
+Pri prechode zo staršej verzie spusti nový `deploy/bin/surebet-release` z overeného balíka,
+pretože starý príkaz `--offline` nepozná. Rollback po `surebetctl collection off`:
+`surebet-release rollback --offline`. Predchádzajúca verzia nemusí mať produkčnú stráž hostiteľa;
+po rollbacku ju nechaj bez schválenia zberu.
+
 ## Konfigurácia
 
 - Role: `/etc/surebet-server/<rola>.env` (šablóny `deploy/env/*.env.example`). Zmena = reštart danej jednotky.
@@ -191,12 +202,12 @@ blokuje `flock`.
   jediného zachyteného kurzu a bez scannera; `wanted`/`hot` sú len doplnok k vlastnému objavovaniu zberača
   (zoznamy športov sa čítajú bez plánu, detaily sa doplnia, keď zoznamy pribudnú). Scanner a Inspector
   bránu iba čítajú, brána od nich nič nečaká; systemd poradie je `xvfb → browser → automat` a
-  `gateway → automat` (`Requires`), scanner/Inspector len `After` – žiadny cyklus. Ak brána nebeží,
+  `gateway → automat` (`Wants` + `After`), scanner/Inspector len `After` – žiadny cyklus. Ak brána nebeží,
   automat čaká (každú sekundu skúša, každých 30 s to zapíše do logu a `status.json`) a nič nezbiera.
-  Jediná vecná závislosť: **Stake** dostane plné kurzy len pre turnaje, ktorých zápasy ponúka iný zdroj
-  brány (Niké, DOXXbet, Tipsport, Synottip); samotný Stake bez nich zbiera len ľahké zoznamy bez kurzov.
+  **Stake** uprednostňuje turnaje s párom v bráne; pri `collect_all` ho mimo plánu dopĺňa rotácia.
 - Scanner: `scanner.env` drží bezpečné predvoľby (PulseScore vypnutý, `LIVE_ENABLED=0`, všetky
-  `TELEGRAM_*` prázdne, `MATCH_*=0`, `INGEST_REQUIRE_REMOTE=1`); `BOOKMAKERS`/`INGEST_REMOTE` prepisuje
+  `TELEGRAM_*` prázdne, `MATCH_TIER3=0`, `INGEST_REQUIRE_REMOTE=1`). PREMATCH má inkrementálne
+  párovanie aj výpočet, LIVE má plný prepočet. `BOOKMAKERS`/`INGEST_REMOTE` prepisuje
   `scanner-sources.env`. `INGEST_REQUIRE_REMOTE=1` = scanner odmietne (log + adaptér sa nespustí) každú
   stávkovku v `BOOKMAKERS`, ktorá nemá `INGEST_REMOTE` a zbierala by priamo v procese scanneru – na
   serveri tak nevznikne druhý producent popri službe `fortuna`/`tipos`.
@@ -239,6 +250,156 @@ surebetctl scanner on|off
 surebetctl start|stop|restart           # celý surebet-server.target (graceful: SIGINT/SIGTERM, TimeoutStopSec)
 surebetctl status                       # jednotky + stav stránok + ingest podľa Inspectora + alarmy
 surebetctl logs surebet-server-gateway.service 200
+```
+
+### Ručná prevádzka na proxmox2
+
+Na Macu otvor serverovú konzolu:
+
+```bash
+ssh proxmox2
+```
+
+Na serveri ako root skontroluj revíziu, dostupný výkon a stav zdrojov. Kľúče tempa sú v
+`/var/lib/surebet-server/automat/prematch/config.json`; pre tento host majú byť všetky štyri `1`.
+Fortuna využíva existujúci rozpočet 4 HTTP požiadavky/s (minimálny odstup 0,25 s).
+
+```bash
+surebet-release releases
+surebetctl collection check
+surebetctl status
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+cfg = json.loads(Path("/var/lib/surebet-server/automat/prematch/config.json").read_text())
+keys = ("nike_rps", "doxx_rps", "stake_rps", "synottip_rps")
+assert cfg.get("collect_all") is True and all(cfg.get(k) == 1 for k in keys)
+print({k: cfg[k] for k in keys})
+PY
+systemctl show surebet-server-{inspector,scanner}.service \
+  -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec -p MemoryHigh -p MemoryMax -p MemorySwapMax
+```
+
+Pri štarte zvoľ dostupný PREMATCH: Fortuna, Tipos, Niké, DOXXbet a Stake. Bet365 je voliteľná
+referencia; automat sa tu pred prvým štartom vypne, aby nepristupoval k prihláseniu bez operátora.
+Chance (`denied`, 403), Synottip (`auth_required`, 401) a Tipsport (`rate_limited`, 429)
+neobnovuj. Chance je len pomocný kanál Tipsportu. Príkaz `apply` zámerne vypíše existujúce odmietnutia.
+
+```bash
+surebetctl core on &&
+surebetctl disable bet365 &&
+surebetctl collection on &&
+surebetctl apply &&
+surebetctl scanner on &&
+surebetctl status
+```
+
+`collection on` spustí len stráž a až jej `READY=1` pustí závislé jednotky. Nedostupné systémové
+metriky, voľná RAM pod 12 GiB, host CPU PSI `some avg10` aspoň 20 %, memory PSI `some avg10`
+aspoň 1 % alebo nový swap-out zastavia scanner i zberače. Ak stráž vypadne alebo prestane odpovedať,
+systemd ich tiež zastaví a odoberie schválenie. Stráž sa sama neobnoví. Natívny PREMATCH po 401/403/429
+uloží samostatný `ACCESS-STOP` v dátach zdroja; CDP odmietnutia naďalej drží brána a automat.
+Ostatné zdroje pri odmietnutí jednej stávkovky pokračujú.
+
+Inspector číta lokálne exporty a zároveň počúva na `127.0.0.1:8791` pre autentifikovaný príjem.
+Lokálne exporty natívnych zberačov (vrátane boostu) používajú root-only
+`/etc/surebet-server/odds-export.env`. Tokeny vzdialených producentov Inspectora sú samostatné;
+lokálne collectory ich nepotrebujú. Začiatok zberu ≠ aktuálne použiteľné kurzy; čakaj na `ingesting=True`.
+
+**Voliteľný Bet365:** iba ak brána nehlási odmietnutie. Priprav prehliadač a receiver bez automatu:
+
+```bash
+surebetctl collection on &&
+systemctl start surebet-server-bet365-receiver.service surebet-server-browser@bet365.service &&
+surebetctl vnc bet365 on
+```
+
+Na Macu v druhom termináli:
+
+```bash
+ssh -o ExitOnForwardFailure=yes -N -L 127.0.0.1:15901:127.0.0.1:5901 proxmox2
+```
+
+VNC klient pripoj na `127.0.0.1:15901`. V profile Bet365 sa prihlás ručne, ak treba. V popupe
+rozšírenia zapni automatický režim, iba ak nie je zastavený pre odmietnutie. Potom na serveri:
+
+```bash
+surebetctl vnc bet365 off
+surebetctl enable bet365
+```
+
+Bet365 ostáva `reference_only`. Ak prihlásenie neprejde alebo brána odmietne zdroj, nespúšťaj automat.
+
+**Voliteľný LIVE scanner:** nasledujúce zapne plný LIVE prepočet nad už dostupnými exportmi,
+nie nové zberače ani vyššie tempo. V tomto stave môže mať LIVE iba Bet365; jeden referenčný zdroj
+nestačí na arbitráž. Natívne Fortuna/Tipos LIVE ostávajú vypnuté a Tipsport LIVE nezapínaj pri
+nevyriešenom odmietnutí. Na serveri:
+
+```bash
+d=/etc/systemd/system/surebet-server-scanner.service.d
+install -d -m 0755 "$d" &&
+t=$(mktemp /etc/surebet-server/.scanner-live.XXXXXX) &&
+printf 'LIVE_ENABLED=1\nARB_INCREMENTAL_LIVE=0\n' > "$t" &&
+chmod 0600 "$t" && mv -f "$t" /etc/surebet-server/scanner-operator-live.env &&
+t=$(mktemp "$d/.live.XXXXXX") &&
+printf '[Service]\nEnvironmentFile=/etc/surebet-server/scanner-operator-live.env\n' > "$t" &&
+chmod 0644 "$t" && mv -f "$t" "$d/90-operator-live.conf" &&
+systemctl daemon-reload &&
+systemctl restart surebet-server-scanner.service
+```
+
+Návrat k PREMATCH bez LIVE:
+
+```bash
+rm -f /etc/systemd/system/surebet-server-scanner.service.d/90-operator-live.conf
+systemctl daemon-reload
+systemctl try-restart surebet-server-scanner.service
+```
+
+**Inspector na Macu:** v samostatnom termináli nechaj otvorený tunel a otvor
+`http://127.0.0.1:18790/`. Záložka **Prevádzka** ukazuje čerstvosť, objemy a zdroje; karta
+arbitráže Inspectora má vlastný výpočet, nie výstup služby scanner.
+
+```bash
+ssh -o ExitOnForwardFailure=yes -N -L 127.0.0.1:18790:127.0.0.1:8790 proxmox2
+```
+
+**Kontrola na serveri:** spusti vybrané príkazy samostatne. Staré `state.json` nie je aktuálny sken;
+porovnaj čas `updated`, príležitosti čítaj oddelene od predbežných.
+
+```bash
+watch -n 15 surebetctl status
+```
+
+```bash
+journalctl -f -u surebet-server-collection-guard.service -u surebet-server-scanner.service \
+  -u surebet-server-fortuna.service -u surebet-server-tipos.service \
+  -u surebet-server-automat@prematch.service -u surebet-server-automat@bet365.service
+```
+
+```bash
+curl -fsS http://127.0.0.1:8790/api/host | python3 -m json.tool
+python3 - /var/lib/surebet-server/scanner/state.json <<'PY'
+import json, sys
+from datetime import datetime
+
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+print("Posledný sken:", datetime.fromtimestamp(data["updated"]).astimezone().isoformat())
+for key in ("surebets", "provisional"):
+    print(key, len(data.get(key, [])))
+    for item in data.get(key, [])[:10]:
+        print(json.dumps(item, ensure_ascii=False))
+PY
+```
+
+**Zastavenie:** nezastavuj celý target, aby ostali Inspector, monitor a housekeeping.
+`collection off` odoberie schválenie a zastaví aj prehliadače a VNC; nemení zoznam zdrojov ani odmietnutia.
+
+```bash
+surebetctl collection off
+surebetctl status
 ```
 
 Zdroje: `fortuna tipos bet365 tipsport-live` (jednotky) a `nike doxxbet tipsport synottip stake chance`

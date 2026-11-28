@@ -249,8 +249,12 @@ class CaptureSource:
         for slug, (at, fx) in self._full.items():
             light = self._light.get(slug)
             # Ocenený zápas vyhrá, kým je čerstvý; inak sa vráti katalóg bez cien (kurz aj tak expiroval).
-            if light is None or at >= light[0] or now - at <= mapping.MAX_AGE:
+            if light is None or at >= light[0]:
                 out[slug] = fx
+            elif now - at <= mapping.MAX_AGE:
+                # Ceny platia, ale začiatok je vlastnosť zápasu, nie kurzu: novší ľahký zoznam ho mohol
+                # posunúť (napr. +6 h -> +1 h), takže plán aj dávka použijú jeho čas z najnovšieho zoznamu.
+                out[slug] = replace(fx, start=light[1].start)
         return out
 
     def _prune(self, now: float) -> None:

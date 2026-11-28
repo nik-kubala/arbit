@@ -11,8 +11,8 @@ from pathlib import Path
 
 from ...ingestion import bridge, testkit, wire
 from collections import Counter
-from ...ingestion.contract import (DOUBLE_CHANCE, DRAW_NO_BET, OPEN, OVERTIME, REGULATION, SUSPENDED, TOTALS,
-                                   WINNER, Fixture, Health)
+from ...ingestion.contract import (CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, OPEN, OVERTIME, REGULATION, SUSPENDED,
+                                   TOTALS, WINNER, Fixture, Health)
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.store import OddsStore
 from . import INFO, mapping
@@ -380,6 +380,38 @@ def test_cdp_suspended_list_market_suspends_derived_double():
     assert [s.price for s in double.selections] == [s.price for s in before.selections]
 
 
+def test_cdp_open_list_cannot_reopen_unconfirmed_double():
+    """Prehľad, ktorý natívny trh znova otvorí len s 1/X/2, dvojtip neotvára.
+
+    `mapping._result_split` vyrobí dvojtip len z úplnej sady 1X/12/X2 a prehľad nesie len hlavné trhy,
+    takže OPEN natívneho trhu nie je potvrdením výberov `<id>/double`. Detail -> suspendovaný prehľad ->
+    otvorený prehľad bez dvojtipov: dvojtip ostáva suspendovaný a needportuje sa, kým nepríde pozorovanie
+    s jeho výbermi.
+    """
+    raw = _future_detail()
+    fid = str(raw["Event"]["EventID"])
+    keep = str(_list_body(raw)["EventChanceTypes"][0]["EventChanceTypeID"])
+    double_id = f"{keep}/double"
+    now = 1_000_045.0
+    src = CaptureSource(clock=lambda: now)
+    assert src.accept(_detail_item(raw, 1_000_000.0)) is None
+    assert next(m for m in src._fixtures[fid][1].markets if m.id == double_id).status == OPEN
+    assert src.accept(_list_item(_list_body(raw, suspended=True), 1_000_015.0)) is None
+    bare = _list_body(raw)                                     # prehľad vie len 1/X/2
+    bare["Odds"] = [o for o in bare["Odds"] if o["TipType"] in ("1", "X", "2")]
+    assert src.accept(_list_item(bare, 1_000_030.0)) is None
+    markets = {m.id: m for m in src._fixtures[fid][1].markets}
+    assert markets[keep].status == OPEN, "natívny trh je otvorený"
+    assert markets[double_id].status == SUSPENDED, "OPEN natívneho trhu bez výberov dvojtip nepotvrdzuje"
+    store = _export_from_source(src, now)
+    exported = testkit.prices(store, INFO.bookmaker, False, now)
+    assert "h2h_regtime" in exported[fid] and "dc" not in exported[fid], exported[fid]
+    # až pozorovanie s výbermi dvojtipu (plný detail) ho znova otvorí
+    assert src.accept(_detail_item(raw, now)) is None
+    testkit.pump(src, store)
+    exported = testkit.prices(store, INFO.bookmaker, False, now)
+    assert "dc" in exported[fid], exported[fid]
+
 
 def test_cdp_late_detail_removes_market_and_keeps_newer_list_prices():
     """Detail, ktorý príde po novšom prehľade (requeue), platí pre množinu trhov.
@@ -406,6 +438,44 @@ def test_cdp_late_detail_removes_market_and_keeps_newer_list_prices():
     assert gone_id not in markets, "detail t=15 dokázal, že trh už nie je v ponuke"
     assert markets[keep].selections[0].price == 4.44, "novšie ceny z prehľadu ostávajú"
     assert fx.confirmed_at == 1_000_020.0, "zápas je potvrdený najnovším pozorovaním"
+
+
+def test_cdp_late_detail_keeps_newer_list_start_and_status():
+    """Oneskorený detail nesie starší štart a stav udalosti než prehľad, ktorý prišiel pred ním.
+
+    Detail t=10 hovorí štart 1. 12. 18:00; prehľad t=15 už štart posunul na 1. 11. 18:00 (čas prešiel).
+    Requeue staršieho detailu nesmie vrátiť štart do budúcnosti – most (`bridge._fixture_reason`) by zápas
+    podal ako PREMATCH a arbitráž by naň stavila po začiatku. Hlavičku preto nesie novšie pozorovanie;
+    trhy a ich `confirmed_at` ostávajú z detailu.
+    """
+    raw = _future_detail()                                   # detail: štart 2026-12-01T18:00
+    fid = str(raw["Event"]["EventID"])
+    detail_start = mapping.detail(copy.deepcopy(raw), 0.0, 600.0).start
+    moved = _list_body(raw)
+    for row in moved["EventChanceTypes"]:                     # prehľad: štart už prešiel
+        row["EventDate"] = "2026-11-01T18:00:00.0000000"
+    list_start = mapping.overview(copy.deepcopy(moved), 0.0, 600.0)[0].start
+    assert list_start < detail_start
+    now = list_start + 60.0
+    src = CaptureSource(clock=lambda: now)
+    assert src.accept(_list_item(moved, now - 5.0)) is None
+    assert src.accept(_detail_item(raw, now - 10.0)) is None   # requeue: prišiel po novšom prehľade
+    fx = src._fixtures[fid][1]
+    assert fx.start == list_start and fx.confirmed_at == now - 5.0
+    assert src.plan(now, []) == {"wanted": [], "hot": []}, "začatý zápas sa na detail neplánuje"
+    store = _export_from_source(src, now)
+    events, rep = bridge.export(store, INFO.bookmaker, False, now)
+    assert events == [] and rep.fixture_rejections["started"] == 1, "po štarte sa PREMATCH nesmie exportovať"
+
+    # stav udalosti: novší prehľad ju uzavrel (ActualGamePartID=ended), starší detail ju nevráti na OPEN
+    closed = _list_body(raw)
+    for row in closed["EventChanceTypes"]:
+        row["ActualGamePartID"] = "ended"
+    src2 = CaptureSource(clock=lambda: now)
+    assert src2.accept(_list_item(closed, now - 5.0)) is None
+    assert src2.accept(_detail_item(raw, now - 10.0)) is None
+    fx2 = src2._fixtures[fid][1]
+    assert fx2.status == CLOSED and bridge.describe(fx2, now)[0] == "fixture_closed"
 
 
 def test_cdp_trimmed_detail_rejected():

@@ -1095,7 +1095,7 @@ def test_wire_boost_feedback() -> None:
     import requests
     got = []
     server = wire.serve(OddsStore(), port=0, token="s3cret", boost=lambda book, ids: got.append((book, ids)))
-    plain = wire.serve(OddsStore(), port=0)
+    plain = wire.serve(OddsStore(), port=0, boost=lambda book, ids: got.append((book, ids)))
     hang = socket.create_server(("127.0.0.1", 0))           # spojenie prijme (backlog), nikdy neodpovie
 
     def until(cond) -> bool:
@@ -1107,6 +1107,11 @@ def test_wire_boost_feedback() -> None:
     read_sec = wire.BOOST_READ_SEC
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}"
+        no_token_url = f"http://127.0.0.1:{plain.server_address[1]}/odds/v1"
+        assert requests.get(no_token_url + "/sources", timeout=5).status_code == 200
+        anonymous = requests.post(no_token_url + "/boost", json={"bookmaker": "BookA", "fixtures": ["f0"]},
+                                  timeout=5)
+        assert anonymous.status_code == 403 and not got, anonymous.text
         info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
         adapters = []
 

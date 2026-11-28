@@ -21,8 +21,10 @@ a sú autoritatívne pre **množinu** trhov (aj pre odchod trhu z ponuky), novš
 autoritatívny pre **ceny** trhov, ktoré nesie (prehľad má len hlavné trhy). Prehľad preto
 nikdy neodoberie trhy detailu a detail z requeue, ktorý prišiel po novšom prehľade, sa
 nezahodí – prekryje ním množinu trhov a ceny novšieho prehľadu ostávajú. `confirmed_at`
-sa pritom neposúva trhom, ktoré dané pozorovanie neprinieslo; stav natívneho trhu
-(suspendovaný/zatvorený) sa prenáša aj na jeho odvodený trh (`<id>/double`).
+sa pritom neposúva trhom, ktoré dané pozorovanie neprinieslo. Hlavičku zápasu (štart, stav,
+skóre) nesie novšie pozorovanie – requeue staršieho detailu ju nesmie vrátiť dozadu. Stav
+natívneho trhu sa prenáša na jeho odvodený trh (`<id>/double`) len ako suspendácia/zatvorenie:
+OPEN natívneho trhu v prehľade (ktorý nesie len 1/X/2) dvojtip nepotvrdzuje a neotvára ho.
 
 Raw tvar (zdroj dôkazu): collect_all=true na strane zberača; trimDoxx („zhodné s inject.js")
 zahadzuje ToolTip/BetType/SportID/LeagueCupID/Event*, takže bez raw odpovede sa trhové
@@ -39,7 +41,7 @@ from dataclasses import replace
 from typing import Any, Mapping
 
 from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
+from ...ingestion.contract import OPEN, Batch, Coverage, Fixture, Health, Market
 from . import INFO, mapping
 
 SITE = "doxxbet"
@@ -64,6 +66,11 @@ GAPS = (
     "LIVE zápasy z GetOfferList (LiveBetting=Y) sa neexportujú; INFO.live=False",
 )
 
+# Hlavička zápasu (všetko okrem trhov): pri requeue staršieho detailu platí novšie pozorovanie, takže
+# štart ani stav udalosti sa nesmú vrátiť dozadu. `max_age`/`complete`/`declared_markets` patria detailu.
+HEAD = ("name", "sport_raw", "sport", "competition", "competition_id", "home", "away",
+        "start", "live", "status", "score", "clock", "extra")
+
 
 def _finite(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
@@ -74,9 +81,11 @@ def _merged_markets(base: Fixture, overlay: Fixture, after: float | None = None)
 
     `after` obmedzí `overlay` na trhy potvrdené neskôr než `after` (novší zoznam obnovil len svoje
     trhy, zvyšok je z detailu). Odvodený trh (`<id>/double`) zdedený z `base` prevezme stav
-    natívneho trhu z `overlay`: keď prehľad natívny trh vráti ako suspendovaný (bez kurzov, takže
-    dvojtip sa z nich nedá rozdeliť), nesmie ostať otvorený s pôvodnými kurzami. Ceny ani
-    `confirmed_at` zdedeného trhu sa pritom nemenia – staré ceny sa nepotvrdzujú.
+    natívneho trhu z `overlay`, ale len suspendáciu/zatvorenie: prehľad nesie len hlavné trhy, takže
+    OPEN natívneho trhu (sám len 1/X/2) nie je potvrdením výberov dvojtipu a nesmie ho znova otvoriť.
+    Suspendovaný natívny trh sa v prehľade vráti bez kurzov, takže dvojtip sa z nich nedá rozdeliť a
+    ostal by otvorený s pôvodnými kurzami. Ceny ani `confirmed_at` zdedeného trhu sa pritom nemenia –
+    staré ceny sa nepotvrdzujú.
     """
     over = {m.id: m for m in overlay.markets
             if after is None or (m.confirmed_at if m.confirmed_at is not None
@@ -88,7 +97,7 @@ def _merged_markets(base: Fixture, overlay: Fixture, after: float | None = None)
             out.append(over.pop(m.id))
             continue
         status = native_status.get(m.id.partition("/")[0]) if "/" in m.id else None
-        out.append(replace(m, status=status) if status is not None else m)
+        out.append(replace(m, status=status) if status is not None and status != OPEN else m)
     return tuple(out) + tuple(over.values())
 
 
@@ -212,10 +221,12 @@ class CaptureSource:
                     if old_detail_at is not None and at <= old_detail_at:
                         continue
                     # Detail je autoritatívny pre množinu trhov; ceny, ktoré medzitým obnovil novší
-                    # zoznam, ostávajú a `confirmed_at` starších trhov sa neposúva.
+                    # zoznam, ostávajú a `confirmed_at` starších trhov sa neposúva. Hlavičku (štart,
+                    # stav, skóre) nesie novšie pozorovanie – starší detail ju nesmie vrátiť dozadu.
+                    head = {name: getattr(old_fx, name) for name in HEAD} if at < old_at else {}
                     fx = replace(fx, markets=_merged_markets(fx, old_fx, after=at),
                                  confirmed_at=max(at, old_fx.confirmed_at),
-                                 observed_at=max(at, old_fx.observed_at))
+                                 observed_at=max(at, old_fx.observed_at), **head)
                     seen = max(at, old_at)
                 elif at > old_at and old_detail_at is not None:
                     # Prehľad nesie len hlavné trhy: nesmie odobrať trhy, ktoré potvrdil detail

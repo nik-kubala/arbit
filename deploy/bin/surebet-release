@@ -1,8 +1,8 @@
 #!/bin/bash
 # Verzie nasadenia surebet-servera (root):
-#   surebet-release deploy REV TARBALL [--no-self-test]   rozbaľ, venv, testy, aktivuj
-#   surebet-release activate REV                          prepni na existujúcu verziu
-#   surebet-release rollback [REV]                        späť na predchádzajúcu (alebo zadanú) verziu
+#   surebet-release deploy REV TARBALL [--no-self-test] [--offline]
+#   surebet-release activate REV [--offline]
+#   surebet-release rollback [REV] [--offline]
 #   surebet-release releases                              zoznam verzií
 # Kód je root-owned a nemenný (/opt/surebet-server/releases/REV); stav ostáva v /var/lib/surebet-server.
 set -euo pipefail
@@ -23,6 +23,24 @@ fail() { echo "surebet-release: $*" >&2; exit 1; }
 valid_rev() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 # ID rozbaleného rozšírenia Chromia = prvých 32 hex znakov sha256 absolútnej cesty, 0-f → a-p (manifest bez "key")
 ext_id() { python3 -c 'import hashlib,sys; print("".join(chr(97+int(c,16)) for c in hashlib.sha256(sys.argv[1].encode()).hexdigest()[:32]))' "$1"; }
+
+core_unit() {
+  case "$1" in
+    surebet-server-inspector.service|surebet-server-monitor.service|surebet-server-housekeeping.service) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+offline_preflight() {
+  local units u
+  [ ! -e /run/surebet-server/live-approved ] || fail "najprv zastav zber a odober schválenie"
+  units=$(systemctl list-units --type=service --state=active,activating,deactivating,reloading \
+    --plain --no-legend 'surebet-server-*' | awk '{print $1}')
+  for u in $units; do
+    if core_unit "$u" || [ "$u" = surebet-server-firewall.service ]; then continue; fi
+    fail "offline nasadenie: $u nie je zastavená"
+  done
+}
 
 build() {
   local rev="$1" tgz="$2" self_test="$3" dest tmp st
@@ -85,6 +103,7 @@ activate() {
   dest="$ROOT/releases/$rev"
   [ -f "$dest/REVISION" ] || fail "verzia $rev neexistuje alebo nie je dokončená"
   cur=$(readlink "$ROOT/current" 2>/dev/null || true)
+  if [ "$offline" = 1 ]; then offline_preflight; fi
   # 1) systemd jednotky tejto verzie; zastarané surebet-server-* preč; drop-iny operátora (override.conf) ostávajú
   for f in "$UNITDIR"/surebet-server*.service "$UNITDIR"/surebet-server*.timer "$UNITDIR"/surebet-server*.target; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -137,15 +156,18 @@ activate() {
     inactive=$(systemctl list-units --all --type=service --state=inactive --plain --no-legend 'surebet-server-*' | awk '{print $1}')
   fi
   for u in $failed; do
+    if [ "$offline" = 1 ] && ! core_unit "$u"; then continue; fi
     [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] && revive+=("$u") && refail+=("$u")
   done
   for u in $inactive; do
+    if [ "$offline" = 1 ] && ! core_unit "$u"; then continue; fi
     [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] && revive+=("$u")
   done
   # Chyba sa maže len jednotkám, ktoré sa reštartujú: zlyhaná `static`/vypnutá jednotka (vnc@, ručne spustený
   # firewall) musí ostať viditeľná pre kontrolu nižšie, inak by aktivácia prešla a `prune` zmazal verzie.
   if [ "${#refail[@]}" -gt 0 ]; then systemctl reset-failed "${refail[@]}" 2>/dev/null || true; fi
   for u in $active; do
+    if [ "$offline" = 1 ] && ! core_unit "$u"; then continue; fi
     case "$u" in
       surebet-server-xvfb@*|surebet-server-vnc@*|surebet-server-firewall.service) ;;
       surebet-server-browser@bet365.service) [ "$changed_bet" = 1 ] && restart+=("$u") ;;
@@ -158,10 +180,11 @@ activate() {
   if [ "${#restart[@]}" -gt 0 ]; then systemctl restart "${restart[@]}"; fi
   echo "Aktívna verzia: $rev (predchádzajúca: $(cat "$ROOT/previous" 2>/dev/null || echo -)); reštartované: ${restart[*]:-nič}"
   sleep 5
-  if systemctl list-units --state=failed --plain --no-legend 'surebet-server-*' | grep -q .; then
-    systemctl list-units --state=failed --plain --no-legend 'surebet-server-*' >&2
-    fail "niektoré služby zlyhali – skontroluj surebetctl logs JEDNOTKA alebo surebet-release rollback"
-  fi
+  failed=$(systemctl list-units --state=failed --plain --no-legend 'surebet-server-*' | awk '{print $1}')
+  for u in $failed; do
+    if [ "$offline" = 1 ] && ! core_unit "$u"; then continue; fi
+    fail "$u zlyhala – skontroluj surebetctl logs $u alebo surebet-release rollback"
+  done
   # Type=simple: proces môže po štarte spadnúť a jednotka je po 5 s v `activating (auto-restart)`, nie vo
   # `failed` – to by inak prešlo ako úspech a `prune` by zahodil verzie na rollback. Preto sa každá
   # reštartovaná jednotka overuje zvlášť. Ručný reštart vynuluje NRestarts (systemd počítadlo vyprázdni pri
@@ -198,6 +221,15 @@ prune() {
 }
 
 cmd="${1:-}"; shift || true
+offline=0
+# --offline je vždy posledný argument. Zablokuj súbežné povolenie zberu cez surebetctl.
+if [ "$#" -gt 0 ] && [ "${!#}" = --offline ]; then
+  offline=1
+  set -- "${@:1:$#-1}"
+  exec 8>/run/surebetctl.lock
+  flock -n 8 || fail "iná zmena surebetctl práve beží"
+  offline_preflight
+fi
 case "$cmd" in
   deploy)
     rev="${1:?REV}"; tgz="${2:?TARBALL}"; self_test=1

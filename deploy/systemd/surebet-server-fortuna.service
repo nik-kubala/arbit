@@ -1,6 +1,9 @@
 [Unit]
 Description=Surebet Fortuna ingestion 127.0.0.1:8770 (natívny producent, nezmenený)
 PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=120
@@ -11,7 +14,9 @@ Type=simple
 User=surebet-server
 Group=surebet-server
 Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=SUREBET_NATIVE_STOP_FILE=/var/lib/surebet-server/fortuna/ACCESS-STOP
 EnvironmentFile=/etc/surebet-server/fortuna.env
+EnvironmentFile=-/etc/surebet-server/odds-export.env
 WorkingDirectory=/var/lib/surebet-server/fortuna
 ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.ingestion serve --host 127.0.0.1 --port 8770
 # /healthz je neautentifikovaný (pripravenosť procesu); /odds/v1 by s INGEST_REMOTE_TOKEN vrátil 403.

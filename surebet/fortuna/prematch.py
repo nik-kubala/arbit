@@ -290,6 +290,29 @@ def _tier(tiers: tuple, fixture: Fixture, now: float) -> float:
     return float(tiers[-1][1])
 
 
+def _fit_scale_capped(bases: list[float], budget: float, cap: float) -> float:
+    """Mierka pásiem detailu: najmenšia, pri ktorej Σ 1/min(báza×mierka, cap) ≤ rozpočet.
+    `_interval` reže aj natiahnuté pásmo na `max_detail_age`, takže bez stropu by mierka podstrelila
+    rozpočet (bázy 60/200 s, strop 300 s, rozpočet 0,01: 2,167 → skutočne 1/130+1/300 = 0,0110)."""
+    bases.sort()                                         # vzostupne: strop odreže najväčšie bázy
+    n = len(bases)
+    uncapped = sum(1.0 / b for b in bases)               # Σ 1/báza tých, ktoré strop ešte nereže
+    scale = 0.0
+    for k in range(n + 1):
+        if k:
+            uncapped -= 1.0 / bases[n - k]
+        rest = budget - k / cap                          # rozpočet po odrezaní k pásiem na strope
+        if rest <= 0:                                    # podlahu Σ1/cap neprestrelí ani strop
+            return FIT_MAX_SCALE
+        if k == n:                                       # všetko na strope: najmenšia taká mierka
+            scale = cap / bases[0]
+            break
+        scale = uncapped / rest
+        if bases[n - k - 1] * scale <= cap:              # menšie bázy sa ešte neodrezali
+            break
+    return min(FIT_MAX_SCALE, max(FIT_MIN_SCALE, scale))
+
+
 def _tier_label(tiers: tuple, fixture: Fixture, now: float) -> str:
     """Pásmo zápasu pre diagnostiku ('<=1h', …, 'rest'); rovnaké hranice ako `_tier`."""
     if fixture.start_ms is not None and not (fixture.id.startswith(NON_MATCH_PREFIXES)
@@ -944,7 +967,8 @@ class PrematchEngine:
         cfg = self.cfg
         side_on = self._overview_side_on()
         batch = self._effective_batch()
-        detail = other = 0.0
+        bases: list[float] = []                          # bázy detailu (pásmo × adaptácia) pred mierkou
+        other = 0.0
         for st in self._fixtures.values():
             if st.fixture.kind != "PREMATCH" or self._started(st, now):
                 continue
@@ -952,7 +976,7 @@ class PrematchEngine:
                 if st.hot_until > now:                   # boost (surebet): pevne hot_interval, mierka naň nepôsobí
                     other += 1.0 / max(cfg.hot_interval, 0.001)
                 else:
-                    detail += 1.0 / max(_tier(cfg.tiers, st.fixture, now) * self._adapt(st), 0.001)
+                    bases.append(max(_tier(cfg.tiers, st.fixture, now) * self._adapt(st), 0.001))
                 if side_on:
                     other += 1.0 / (self._interval(st, "overview", now) * batch)
             else:                                        # prehľad ako hlavný kanál: rovnako ako dopyt v status()
@@ -960,11 +984,11 @@ class PrematchEngine:
         # Nominálna kapacita: pri pauze/spomalení po 429/503 by sa inak natiahol plán aj `max_age` a scanner by
         # počas výpadku bral staré kurzy ako platné (simulácia 10 min 503: vek p50 2 000 s, 0 nepoužiteľných).
         capacity = self._capacity_rps(now, nominal=True)
-        if detail <= 0 or capacity in (0, INF):
+        if not bases or capacity in (0, INF):
             scale = 1.0
         else:
             budget = max(capacity - self._structure_load() - other, 0.1 * capacity)
-            scale = min(FIT_MAX_SCALE, max(FIT_MIN_SCALE, detail / budget))
+            scale = _fit_scale_capped(bases, budget, cfg.max_detail_age)
         self._fit = (now, scale)
         return scale
 

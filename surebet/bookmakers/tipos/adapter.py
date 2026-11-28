@@ -95,7 +95,9 @@ class TiposAdapter(Adapter):
         self._passes = self._polls = 0
         self._pass_at = self._poll_at = 0.0      # čas posledného úplného prechodu / LIVE odpovede
         self._errors: dict[str, str | None] = {"prematch": None, "live": None, "hub": None}
-        self._pass_errors: dict[str, str] = {}   # športy, ktoré v poslednom prechode zlyhali (nikdy sa nemenia na mieste)
+        self._pass_errors: dict[str, str] = {}   # športy, ktoré zlyhali v poslednom DOKONČENOM prechode (health)
+        self._pass_failed: dict[str, str] = {}   # zlyhania prebiehajúceho prechodu; do `_pass_errors` pri dokončení
+        self._pass_all_failed = False            # posledný dokončený prechod nestiahol ani jeden šport
         self._blocked: str | None = None
         # SignalR (mení len vlákno hubu, pod zámkom)
         self._hub_up = False
@@ -169,7 +171,7 @@ class TiposAdapter(Adapter):
                   if not c.get("IsVirtual") and (c.get("Base") or {}).get("Id")}
         with self._lock:
             self._sports = sports
-        self._pass_errors = {}                   # každý prechod začína čistý; zlyhania športov pribudnú nižšie
+            self._pass_failed = {}               # `_pass_errors` platí, kým tento prechod nedobehne (žiadne čistenie)
         for sport in sports:                     # typy trhov všetkých športov skôr, než sa stiahne prvý
             if sport not in self._probed and not self._stop.is_set():
                 try:
@@ -194,11 +196,14 @@ class TiposAdapter(Adapter):
                 del self._declared[sport]
             self._passes += 1
             self._pass_at = self.clock()
+            self._pass_errors, self._pass_failed = self._pass_failed, {}
+            # „ani jeden šport“ sa počíta z katalógu TOHTO prechodu: ďalší prechod môže katalóg zmeniť
+            self._pass_all_failed = bool(self._pass_errors) and len(self._pass_errors) >= len(sports)
 
     def _sport(self, sport: str) -> None:
         for attempt in (0, 1):
             games, seen, declared, skip, listed = sorted(self._games), {}, 0, 0, set()
-            counts, end = set(), False
+            counts, end, pages = set(), False, set()
             while True:
                 data, at = self.client.events(sport, games, self.page, skip)
                 self._games |= api.game_ids(data)
@@ -213,6 +218,12 @@ class TiposAdapter(Adapter):
                 end = len(rows) < self.page or bool(declared and skip >= declared)
                 if end or self._stop.is_set():
                     break
+                # server ignoruje skip a vracia už videnú stránku bez počtu zápasov -> koniec ponuky sa nikdy
+                # nepozoruje (predtým nekonečné stránkovanie); šport je neúplný a prechod ide ďalším športom
+                ids = tuple(str(event.get("Id")) for _path, event in rows)
+                if not declared and ids in pages:
+                    raise api.ApiError("events: tá istá stránka sa opakuje (server ignoruje skip)")
+                pages.add(ids)
             # typ z filtra športu, o ktorý sme nežiadali (pribudol počas dňa) -> v zápasoch chýba, šport ešte raz;
             # typy, ktoré prišli priamo v zápasoch, už v odpovedi sú
             if attempt or listed <= set(games):
@@ -226,8 +237,8 @@ class TiposAdapter(Adapter):
         if e.blocked or e.paused:
             raise e
         log.warning("Tipos šport %s: %s – ostatné športy pokračujú", sport, e)
-        self._pass_errors = {**self._pass_errors, sport: str(e)}   # celý prechod tým nie je úplný (health)
         with self._lock:
+            self._pass_failed[sport] = str(e)    # celý prechod tým nie je úplný (health)
             if sport in self._declared:          # nikdy nedokončený šport je v pending už ako chýbajúci
                 declared, markets, missing = self._declared[sport]
                 self._declared[sport] = (declared, markets, max(1, missing))
@@ -241,6 +252,8 @@ class TiposAdapter(Adapter):
             if complete and len(seen) >= declared and not self._stop.is_set():
                 for fid in [f for f, it in items.items() if it.token[0] == sport and f not in seen]:
                     del items[fid]
+                # úplný prechod športu nahradil zlyhanie jeho sondy v tom istom prechode
+                self._pass_failed.pop(sport, None)
             missing = max(0, declared - len(seen))
             self._declared[sport] = (declared, markets, missing if complete else max(1, missing))
 
@@ -591,7 +604,7 @@ class TiposAdapter(Adapter):
                           HEALTH_TTL)
         failed = self._pass_errors
         why = "; ".join(f"{s}: {e}" for s, e in list(failed.items())[:3])
-        if failed and len(failed) >= len(self._sports):   # nestiahol sa žiadny šport = systémové zlyhanie
+        if self._pass_all_failed:                       # nestiahol sa žiadny šport = systémové zlyhanie
             return Health(False, "stale", (f"posledný prechod nestiahol žiadny šport ({why})",), HEALTH_TTL)
         # zlyhaný šport je v pokrytí `pending`, jeho kurzy dobehnú cez max_age; ostatné športy sú čerstvé
         return Health(True, "ok", (f"posledný prechod nedokončil {len(failed)} športov ({why})",) if failed else (),

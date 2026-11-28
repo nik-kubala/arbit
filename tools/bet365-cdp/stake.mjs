@@ -211,15 +211,17 @@ export class StakeCollector {
     return full;
   }
   dueFull(n) {
-    // 1. plné kurzy z plánu (priorita servera: najviac meškajúci voči cieľu)
+    // 1. plné kurzy z plánu (priorita servera: najviac meškajúci voči cieľu).
+    // Turnaj vypnutého športu (`stake_sports`) sa preskakuje ešte pred výberom: inak by najviac meškajúci
+    // vypnutý turnaj vyhral a splatný turnaj povoleného športu by sa v tomto kole neobnovil vôbec.
     let pick = null, top = 0;
     for (const key of this.wanted()) {
+      const [s, p] = key.split('|');
+      if (!this.sports.includes(s)) continue;
       const late = (n - (this.fullAt.get(key) || 0)) / this.fullSec;
-      if (late >= 1 && late > top) { top = late; pick = key; }
+      if (late >= 1 && late > top) { top = late; pick = [s, p]; }
     }
-    if (!pick) return null;
-    const [s, p] = pick.split('|');
-    return this.sports.includes(s) ? ['full', s, p] : null;
+    return pick && ['full', pick[0], pick[1]];
   }
   dueLow(n) {
     // 2. prehľad turnajov športu

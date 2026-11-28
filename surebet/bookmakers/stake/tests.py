@@ -545,6 +545,34 @@ def test_plan_sees_fixtures_from_full_pass_not_only_light_catalogue():
     assert src.plan(FULL_AT, [peer]) == {"wanted": ["soccer|england/premier-league"]}
 
 
+def test_plan_uses_newest_start_when_light_list_moves_it():
+    """Novší ľahký zoznam posunul začiatok zápasu (+6 h -> +1 h) a iný zdroj to potvrdzuje. Plný prechod
+    je ešte čerstvý, takže jeho ceny platia – ale jeho začiatok je starý. Plán musí použiť najnovší
+    začiatok, inak turnaj z priority vypadne a jeho kurzy sa obnovujú len rotáciou."""
+    path = "england/premier-league"
+    old, moved = 1795542300000 + 6 * 3600_000, 1795542300000 + 3600_000
+    now = LIGHT_AT + 100.0
+    src = CaptureSource(clock=lambda: now)
+
+    def send(at: float, light: bool, start: int) -> None:
+        item = {"url": "https://stake.com/_api/v1/graphql", "host": "stake.com", "captured_at": at,
+                "data": {"sport": "soccer", "path": path, "light": light, "rows": 1,
+                         "fx": [{"slug": SLUG, "start": start, "h": "Alpha FC", "a": "Beta FC",
+                                 "m": [] if light else [[1, "", [[1, 2.1], [2, 3.6], [3, 3.4]]]]}]}}
+        assert src.accept(item) is None
+
+    send(LIGHT_AT, True, old)                  # katalóg: +6 h
+    send(LIGHT_AT + 30.0, False, old)          # plné kurzy (čerstvé, ceny platia), stále +6 h
+    send(LIGHT_AT + 60.0, True, moved)         # novší katalóg: +1 h
+    fx = src._fixtures(now)[SLUG]
+    assert fx.markets and fx.start == moved / 1000.0, "ceny z plného prechodu, začiatok z najnovšieho zoznamu"
+    assert fx.confirmed_at == LIGHT_AT + 30.0, "čerstvosť cien sa nemení"
+    peer = Fixture(id="peer:moved", name="Alpha FC - Beta FC", sport_raw="Futbal", sport="soccer",
+                   confirmed_at=now, max_age=60, home="alpha fc", away="beta fc", start=moved / 1000.0)
+    assert src.plan(now, [peer]) == {"wanted": ["soccer|england/premier-league"]}
+    assert src.plan(now, [replace(peer, start=old / 1000.0)]) == {}, "starý začiatok je už mimo ±3 h"
+
+
 def test_resync_returns_snapshot():
     src = CaptureSource(clock=lambda: FULL_AT)
     assert src.accept(_item()) is None

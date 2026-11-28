@@ -221,7 +221,7 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
 
         def do_POST(self):
             url = urlparse(self.path)
-            if token and not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
+            if not token or not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
                 return _write_response(self, 403, {"error": "forbidden"})
             if boost is None or url.path != PREFIX + "boost":
                 return _write_response(self, 404, {"error": "not_found"})
@@ -384,8 +384,10 @@ class RemoteAdapter(Adapter):
         """Spätná väzba producentom (best-effort, na pozadí – sken na doručenie nečaká): chyba, visiaci producent
         ani chýbajúci endpoint (brána, receiver) nič nemenia a nič sa nehromadí. Každý producent má vlastné vlákno:
         requests aj pri allow_redirects=False číta telo 3xx, takže pomalý producent by inak zdržal ostatných."""
+        if not self._headers or getattr(self._http, "post", None) is None:
+            return
         ids = sorted(fixture_ids)[:MAX_BOOST_IDS]
-        if not ids or getattr(self._http, "post", None) is None:   # testovací http klient nemusí vedieť POST
+        if not ids:
             return
         with self._boost_lock:
             if self._boost_stopped:   # boost súbežný so stop() by inak znovu spustil vlákno
@@ -404,13 +406,12 @@ class RemoteAdapter(Adapter):
             self._boost_stopped = False
 
     def stop(self) -> None:
-        """Ukončí boost vlákna (inak by po Runner.stop() visela s referenciou na adaptér); čakajúca spätná väzba
-        sa zahodí, rozpracovaný POST dobehne najneskôr po BOOST_TIMEOUT."""
+        """Zahodí čakajúce požiadavky. Rozpracované vlákno drží svoj slot aj pri okamžitom start()."""
         with self._boost_lock:
             self._boost_stopped = True
-            wakes, self._boost_wake = self._boost_wake, {}
+            wakes = tuple(self._boost_wake.values())
             self._boost_next.clear()
-        for wake in wakes.values():
+        for wake in wakes:
             wake.set()
 
     def _boost_loop(self, base: str, wake: threading.Event) -> None:
@@ -418,7 +419,8 @@ class RemoteAdapter(Adapter):
             wake.wait()
             wake.clear()
             with self._boost_lock:
-                if self._boost_wake.get(base) is not wake:   # stop(): budík odregistrovaný
+                if self._boost_stopped:
+                    del self._boost_wake[base]
                     return
                 ids = self._boost_next.pop(base, None)
             if not ids:

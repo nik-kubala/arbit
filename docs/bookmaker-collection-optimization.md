@@ -1,7 +1,8 @@
 # Optimalizácia zberu stávkoviek (27. 11. 2026)
 
 Báza: `1690686` (`feat/remote-server-optimization`), vetva `feat/bookmaker-collection-optimization`.
-Žiadne nové požiadavky na stávkovky, žiadne nasadenie, tempá (`FORTUNA_MIN_INTERVAL`, `*_rps`) nezmenené.
+Pôvodná optimalizácia aj jej integrácia prebehli bez nových požiadaviek na stávkovky a bez zvýšenia
+tempa (`FORTUNA_MIN_INTERVAL`, `*_rps`). Prevádzkový postup je v [návode na nasadenie](remote-server-deployment.md#ručná-prevádzka-na-proxmox2).
 Rozlišujeme: **živé** = merania 25./27. 11. na serveri, **záznam** = HAR/fixtures, **simulácia** =
 `surebet/fortuna/schedsim.py` nad skutočným `PrematchEngine` vo virtuálnom čase, **hypotéza** = neoverené.
 
@@ -35,6 +36,8 @@ Rozlišujeme: **živé** = merania 25./27. 11. na serveri, **záznam** = HAR/fix
   vyšli na nominálnu kapacitu pruhu; 0,5×–4× pásiem, z `FORTUNA_MIN_INTERVAL` a latencie úspešných čítaní,
   nie z adaptívneho spomalenia ani timeoutov (inak by výpadok predĺžil `max_age` a staré kurzy by ostali
   použiteľné – zachytené simuláciou 503 a testom s tromi timeoutmi).
+  Integrácia započítava aj horný strop intervalu: pri pásmach 60/200 s, strope 300 s a zvyšnom
+  rozpočte 0,01/s je potrebná mierka 2,5, nie 2,167. Je to výpočet dopytu; HTTP pruh má stále vlastný limit.
 - Nový tvar pásiem 180/400/900/1 800 s (najlepší alebo rovnaký vážený podiel zastaraných kurzov v oboch
   rozloženiach).
 - Jedna chyba detailu (404 / nie zoznam) už natrvalo nezúži zápas na 3 trhy prehľadu – detail sa znovu
@@ -48,11 +51,12 @@ Rozlišujeme: **živé** = merania 25./27. 11. na serveri, **záznam** = HAR/fix
 - Ohraničená diagnostika v `status()`: `refresh_gap_sec` podľa pásma, `queue_delay_sec`,
   `first_detail_wait_sec` (posledných 4 096), `schedule.fit_scale`.
 - `boost()` má strop 25 % kapacity (4 req/s → 30 zápasov). Scanner na serveri (`RemoteAdapter`) boost
-  doteraz neposielal vôbec; nový `POST /odds/v1/boost` (token, ≤200 ID, 64 KiB, čítanie ≤5 s) ho doručí
-  producentovi na pozadí (posledná množina vyhráva, scan nečaká, každý producent má vlastné vlákno –
-  pomalý producent nezdrží ostatných; `RemoteAdapter.stop()` vlákna ukončí a ďalší boost nič nespustí až
-  do nového `start()`). Brána a receivery vracajú
-  404 – bez vplyvu.
+  doteraz neposielal vôbec. `POST /odds/v1/boost` akceptuje len nakonfigurovaný `X-Odds-Token`
+  (≤200 ID, 64 KiB, čítanie ≤5 s). Funguje cez `python -m surebet.ingestion serve` aj
+  `INGEST_SERVE=1 python -m surebet.main`, len pre lokálny adaptér – prijatý boost sa nepreposiela.
+  Odosielateľ drží jedno pracovné vlákno a jednu čakajúcu dávku na producenta. Pomalý producent nezdrží
+  ostatných; `stop()` zahodí čakajúcu dávku, rozpracované volanie drží slot až do konca aj pri
+  okamžitom `start()`. Brána a receivery boost nepodporujú; čítanie `surebet-odds/1` sa nemení.
 
 ### Simulácia pri 4 req/s (3 h, ustálená posledná hodina)
 Kalibrácia „starého“ kódu proti živému testu: 3,95 vs 3,90 req/s, prvé pokrytie 870 vs 893 s, užitočná
@@ -60,6 +64,7 @@ obnova 0,11 vs ~0,10. Zmeny kurzov sú Poissonov **predpoklad** (benchmock), nie
 zastaraných = váhovaný rýchlosťou zmien. Nástroj `surebet/fortuna/schedsim.py`, posledný beh vrátane
 opráv z tretej recenzie; pokrytie a prechody sa merajú voči celej ponuke simulovaného sveta (aj zápasom,
 ktoré plánovač ešte neobjavil), počty požiadaviek zahŕňajú aj odpovede 503.
+Ide o pôvodné výsledky pred integračnou opravou výpočtu pri hornom strope. Nie sú meraním nasadenej verzie.
 
 | Beh | req/s | vek p50/p95/max s | zastarané % (vážené) | medián obnovy <1 h / 1–6 h / 6–24 h / >24 h s |
 |---|---|---|---|---|
@@ -97,6 +102,9 @@ Prečo rýchly: jeden zoznam športu = úplný detail (`GetWebStandardEvents` s 
 na prechod namiesto ~2 400), jeden pruh 1 req/s, cyklus štart-štart 180 s, odstránenie len po úplnom
 prechode. Opravené: chyba jedného športu prerušila celý prechod; chýbajúci `UnpaginatedEventCount`
 mohol zmazať zápasy; `Result 0` držal neplatný token. Čiastočné zlyhanie nechá Tipos použiteľný.
+Opakovaná plná stránka bez deklarovaného počtu ukončí len dotknutý šport ako neúplný. Stav
+posledného dokončeného prechodu platí aj pri už rozbehnutom ďalšom prechode. Úspešné úplné čítanie
+športu nahradí chybnú sondu z toho istého prechodu.
 
 ## Ostatné zberače
 | Zberač | Mechanizmus | Zistenie | Zmena |
@@ -107,6 +115,10 @@ mohol zmazať zápasy; `Result 0` držal neplatný token. Čiastočné zlyhanie 
 | Synottip | CDP, celý zoznam športu (Tipos-like) | zmiešaná dávka bez počtu mohla mazať | uzatvára len stránka s deklarovaným počtom |
 | Tipsport | CDP fetch, 1/s, objemový limit (~880 req → 429) | zlyhaný detail sa opakoval každých 5 s | exponenciálna pauza 10 → 900 s, kódy HTTP v stave |
 | Bet365 | receiver + hub (rozšírenie) | 0 PREMATCH 25. 11. (stránka nedoručila dáta) | počítadlo zahodených správ |
+
+Integračná kontrola DOXXbetu: starší detail nevráti čas začiatku ani stav zápasu pred novšie
+pozorovanie; prehľad bez výberov dvojtipu ho nesmie znovu otvoriť. Stake plánuje podľa novšieho
+začiatku z ľahkého zoznamu bez obnovy platnosti jeho cien; vypnuté športy neberú slot plnému čítaniu.
 
 Tipos-like čerstvosť je reálna pre zdroje s hromadným úplným zoznamom (Tipos, Synottip, čiastočne DOXXbet
 pre hlavné trhy). Fortuna, Niké, Tipsport a Stake sú pri dnešných tempách viazané „1 požiadavka na

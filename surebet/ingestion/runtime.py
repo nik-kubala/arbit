@@ -189,6 +189,14 @@ def find(bookmaker: str) -> Runner | None:
     return next((r for r in list(_RUNNERS.values()) if r.adapter.info.bookmaker == bookmaker), None)
 
 
+def boost_local(bookmaker: str, ids: list[str]) -> None:
+    from .wire import RemoteAdapter
+
+    for r in list(_RUNNERS.values()):
+        if r.adapter.info.bookmaker == bookmaker and not isinstance(r.adapter, RemoteAdapter):
+            r.adapter.boost(ids)
+
+
 _last_status = [0.0]
 _written: set[tuple[str, bool]] = set()      # (adaptér, LIVE) už zapísané v stavovom súbore
 _STATUS_LOCK = threading.Lock()

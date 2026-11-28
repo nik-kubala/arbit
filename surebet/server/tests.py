@@ -31,7 +31,71 @@ def _runner(calls: list[list[str]]):
     return fake
 
 
+def test_collection_headroom() -> None:
+    from .collection_guard import read_sample, stop_reason
+
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = Path(tmp)
+        (proc / "pressure").mkdir()
+        (proc / "meminfo").write_text("MemAvailable: 12582912 kB\n")
+        (proc / "vmstat").write_text("pswpout 42\n")
+        for resource, value in (("cpu", "19.99"), ("memory", "0.99")):
+            (proc / "pressure" / resource).write_text(f"some avg10={value} avg60=0.00 avg300=0.00 total=0\n")
+        sample = read_sample(proc)
+        assert stop_reason(sample, 42) is None
+        assert "swap-out" in stop_reason(sample, 41)
+        (proc / "pressure" / "cpu").write_text("some avg10=20.00\n")
+        assert "CPU PSI" in stop_reason(read_sample(proc), 42)
+        (proc / "pressure" / "cpu").write_text("some avg10=0.00\n")
+        (proc / "pressure" / "memory").write_text("some avg10=1.00\n")
+        assert "memory PSI" in stop_reason(read_sample(proc), 42)
+        (proc / "pressure" / "memory").write_text("some avg10=0.00\n")
+        (proc / "meminfo").write_text("MemAvailable: 12582911 kB\n")
+        assert "MemAvailable" in stop_reason(read_sample(proc), 42)
+        (proc / "meminfo").write_text("MemTotal: 33554432 kB\n")
+        try:
+            read_sample(proc)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("chýbajúca metrika musí zablokovať zber")
+
+
+def test_native_access_stop() -> None:
+    from unittest.mock import patch
+
+    from ..ingestion.transport.http import PoliteHTTP
+
+    class Session:
+        headers = {}
+
+        def __init__(self, status):
+            self.status_code = status
+            self.calls = 0
+
+        def get(self, *args, **kwargs):
+            self.calls += 1
+            return self
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for status in (401, 403, 429):
+            marker = Path(tmp) / f"stop-{status}"
+            with patch.dict("os.environ", {"SUREBET_NATIVE_STOP_FILE": str(marker)}):
+                pm, live = Session(status), Session(200)
+                make = lambda session, lane: PoliteHTTP("http://127.0.0.1", {}, "test", lane=lane,
+                                                        session=session, rate_wait=lambda *_: None)
+                client, other_lane = make(pm, "prematch"), make(live, "live")
+                assert client.get("/").error == "blocked"
+                assert f"HTTP {status}" in marker.read_text()
+                assert client.get("/").error == "blocked" and pm.calls == 1
+                assert other_lane.get("/").error == "blocked" and live.calls == 0
+                assert make(live, "prematch").get("/").error == "blocked" and live.calls == 0
+
+
+
 def run() -> None:
+    test_collection_headroom()
+    test_native_access_stop()
     props = parse_systemctl_show(FAKE_SHOW)
     assert props["MemoryCurrent"] == 52428800 and props["ActiveState"] == "active", props
     assert parse_systemctl_show("MemoryCurrent=infinity\n")["MemoryCurrent"] is None

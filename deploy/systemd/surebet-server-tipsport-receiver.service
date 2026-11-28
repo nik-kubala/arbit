@@ -1,6 +1,9 @@
 [Unit]
 Description=Surebet Tipsport LIVE receiver 127.0.0.1:8765 (rozšírenie profilu tipsport-live)
 PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
 After=network.target
 StartLimitIntervalSec=120
 StartLimitBurst=5

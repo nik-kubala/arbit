@@ -208,4 +208,16 @@ assert.ok(lights(w).filter(x => x.data.path === 'a/y').length >= 1, 'turnaj mimo
   assert.deepEqual(order.slice(0, 6), ['L', 'R', 'L', 'R', 'L', 'R'], 'v nižšej triede sa L a R striedajú: ' + order.slice(0, 12).join(''));
 }
 
+// 12. Turnaj vypnutého športu v pláne nesmie vytlačiť splatný turnaj povoleného športu: `dueFull` vybral
+// najviac meškajúci plán, ale keď bol z vypnutého športu, výsledok zahodil – a splatný turnaj povoleného
+// športu sa v tom kole neobnovil (ostal len na rotácii, teda oveľa pomalšie).
+{
+  w = world((q, v) => (/slugSport/.test(q) ? discover('a/y') : list([1], isFull(q))),
+    {stake_sports: ['soccer']}, {at: 5000, disabled: [], wanted: {stake: ['ice-hockey|a/x', 'soccer|a/y']}});
+  c = new StakeCollector(w.d);
+  assert.deepEqual(c.dueFull(w.t), ['full', 'soccer', 'a/y'], 'vypnutý hokej preskočený, splatný futbal vybraný');
+  await c.step();
+  assert.deepEqual([...new Set(fulls(w).map(x => x.data.path))], ['a/y'], 'plné kurzy futbalu sa čítajú');
+}
+
 console.log('stake: všetky testy prešli ✅');

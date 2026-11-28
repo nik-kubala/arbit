@@ -1,6 +1,9 @@
 [Unit]
 Description=Surebet Chromium profil %i (headed na Xvfb)
 PartOf=surebet-server.target
+ConditionPathExists=/run/surebet-server/live-approved
+BindsTo=surebet-server-collection-guard.service
+After=surebet-server-collection-guard.service
 # Wants + Upholds (nie Requires): po páde Xvfb ho systemd znova spustí a prehliadač nezastaví – s Requires by
 # prehliadač po páde Xvfb ostal dole (overené na serveri).
 Wants=surebet-server-xvfb@%i.service

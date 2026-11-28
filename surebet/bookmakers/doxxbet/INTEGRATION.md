@@ -48,8 +48,11 @@ PREMATCH). Detaily sa porovnávajú medzi sebou a sú autoritatívne pre **množ
 Bez toho každý cyklus prehľad/detail vyrobil `market_removed` + `market_new` pre každý hlboký trh –
 25. 11. 2026 to bolo 149 520 odstránení za 7 h (96 % trhov re-created). Detail z requeue, ktorý prišiel
 po novšom prehľade, sa nezahodí: prekryje ním množinu trhov (trh, ktorý ním stávkovka prestala ponúkať,
-zmizne) a ceny novšieho prehľadu ostávajú. Stav natívneho trhu (suspendovaný/zatvorený) sa prenáša aj na
-odvodený trh `<id>/double` – inak by dvojtip ostal otvorený s pôvodnými kurzami až do expirácie. Staré
+zmizne) a ceny novšieho prehľadu ostávajú. Hlavičku zápasu (štart, stav, skóre) nesie novšie
+pozorovanie – requeue staršieho detailu ju nesmie vrátiť dozadu (inak by most podal už začatý zápas ako
+PREMATCH). Stav natívneho trhu sa prenáša aj na odvodený trh `<id>/double`, ale len ako
+suspendácia/zatvorenie: prehľad nesie len hlavné trhy (1/X/2), takže OPEN natívneho trhu dvojtip
+nepotvrdzuje a neotvára ho – inak by dvojtip ostal otvorený s pôvodnými kurzami až do expirácie. Staré
 ceny sa nikdy znova nepotvrdzujú (`confirmed_at` trhu, ktoré dané pozorovanie neprinieslo, sa nemení).
 Zdroj je `usable=True` len keď je aspoň jeden zápas; inak `syncing`. Nikdy sa neberie posledná cena po
 vypršaní – most ju odmietne.

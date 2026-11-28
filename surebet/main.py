@@ -3243,7 +3243,8 @@ def main():
         threading.Thread(target=diag_loop, daemon=True, name="diag").start()  # WP4.2: diagnostiky mimo skenovacieho vlákna
     if config.INGEST_SERVE and config.BOOKMAKERS and not (args.demo or args.once):
         from .ingestion import runtime, wire     # ladenie (`python -m surebet.ingestion explain`) a ďalší čitatelia
-        wire.serve(runtime.STORE, config.INGEST_HOST, config.INGEST_PORT, config.INGEST_REMOTE_TOKEN)
+        wire.serve(runtime.STORE, config.INGEST_HOST, config.INGEST_PORT, config.INGEST_REMOTE_TOKEN,
+                   boost=runtime.boost_local)
 
     global _FEED
     feed = None if args.once else BackgroundFeed(providers)
