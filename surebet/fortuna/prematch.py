@@ -206,6 +206,7 @@ class _Task:
     key: str | int | None = None                    # ID športu / turnaja; overenie dávky: poradové číslo nesúladu
     fixtures: tuple[str, ...] = ()                  # ID zápasov
     probe: bool = False                             # detail: pokus po prepnutí na prehľad; overview: overenie dávky
+    side: frozenset = frozenset()                   # overview: zápasy, kde bol pri odoslaní hlavným kanálom detail
 
 
 @dataclass
@@ -222,6 +223,7 @@ class _FetchOutcome:
     replace: bool = False                           # detail = autoritatívna náhrada celej množiny
     unsupported_detail: bool = False                # detail vrátil 404 / ne-list
     detail_result: tuple[float, str] | None = None
+    side: bool = False                              # overview odoslané ako vedľajší kanál (rola pri požiadavke)
 
 
 def _market_counts(markets: Iterable[Market]) -> dict[str, int]:
@@ -1109,11 +1111,15 @@ class PrematchEngine:
                 if task.kind in STRUCTURE:
                     self._inflight_structure.add((task.kind, task.key))
                 else:
+                    side = set()
                     for fid in task.fixtures:
                         self._inflight_fx[fid] += 1
                         st = self._fixtures.get(fid)
                         if st is not None:
                             st.last_attempt_at = now
+                            if task.kind == "overview" and self._plan_unit_endpoint(st, now)[0] == "detail":
+                                side.add(fid)
+                    task.side = frozenset(side)
             return tasks
 
     def _market_tasks(self, now: float, limit: int) -> list[_Task]:
@@ -1359,6 +1365,8 @@ class PrematchEngine:
                 serial = self._batching_mismatches
                 for fid in mismatch_ids:
                     self._urgent.append(_Task("overview", key=serial, fixtures=(fid,), probe=True))
+        for o in outcomes:
+            o.side = o.endpoint == "overview" and o.fixture_id in task.side
         applied, failed, skipped = self._apply_outcomes(outcomes)
         report["markets"]["applied"] += applied
         report["markets"]["failed"] += failed
@@ -1748,7 +1756,9 @@ class PrematchEngine:
                         st.overview_types = frozenset(types)
                         st.overview_at, st.overview_started_at, st.overview_retry_at = (
                             o.finished_at, o.started_at, 0.0)
-                        st.overview_side = self._plan_unit_endpoint(st, o.finished_at)[0] == "detail"
+                        # rola z času požiadavky: odpoveď tesne po konci 404 pauzy inak zmení hlavné overview na
+                        # vedľajšie a jeho platnosť skončí pred plánovanou obnovou
+                        st.overview_side = o.side
                     new_counts = _market_counts(markets)
                     self._totals = _counts_shift(self._totals, st.counts, new_counts)
                     st.counts = new_counts

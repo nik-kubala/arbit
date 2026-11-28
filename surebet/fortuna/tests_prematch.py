@@ -1476,6 +1476,48 @@ def test_overview_cooldown_expiry_reprobes_detail_after_earlier_detail():
     assert view.markets_endpoint == "detail" and len(view.markets) == 5, view
 
 
+def test_overview_role_from_request_time():
+    """Hlavné overview odoslané tesne pred koncom 404 cooldownu a potvrdené po ňom ostáva hlavným kanálom: rola
+    z času odpovede by ho zmenila na vedľajšie (platnosť 2 × 600 s), hoci po zlyhanom probe detailu je ďalšie
+    overview plánované až podľa pásma hlavného kanála – zápas by vypadol z exportu ako zastaraný."""
+    from ..bookmakers.fortuna.adapter import FortunaAdapter
+    tid, fid = "ufo:tour:test-r", "ufo:mtch:test-r1"
+    full = [_market(f"ufo:mkt:{fid}-{i:02d}", fid, name=f"Trh {i}", market_type=f"ufo:mtyp:0w-{i:02d}")
+            for i in range(5)]
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test R", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     int((T0 + 48 * 3600) * 1000), tid)])},
+                       overview={fid: full[:1]}, detail={fid: full})
+    clock = Clock(T0)
+    eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1, detail_reprobe_sec=600, fit=False,
+                                                 tiers=((None, 3600),), hot_sec=900, hot_interval=30))
+    eng.run_cycle(clock.t + 1_000)
+    fake.detail[fid] = None
+    eng.boost([fid])
+    clock.tick(31)
+    eng.run_cycle(clock.t + 10)                        # boost -> detail splatný -> 404 -> prehľad, cooldown 600 s
+    end = eng._fixtures[fid].prefer_overview_until
+    clock.tick(end - 0.5 - clock.t)                    # horúci zápas: hlavné overview splatné pred koncom cooldownu
+    sent = []
+    orig = fake.get
+
+    def slow_overview(url, params=None, timeout=None, stream=False):
+        if url[len(BASE):] == OVERVIEW_PATH:
+            sent.append(clock.t)
+            clock.tick(1.0)                            # odpoveď príde 0,5 s po konci cooldownu
+        return orig(url, params=params, timeout=timeout, stream=stream)
+
+    fake.get = slow_overview
+    fake.detail[fid] = 500
+    eng.run_cycle(clock.t + 10)
+    view = {v.fixture.id: v for v in eng.views()}[fid]
+    assert len(sent) == 1 and sent[0] < end < view.overview_at, (sent, end, view.overview_at)
+    assert not view.overview_side
+    assert FortunaAdapter(eng, clock=clock, threads=False)._ages(view, clock.t)["overview"] == 7200
+
+
+
 def test_fit_counts_hot_overview_fallbacks():
     """Boostované zápasy s prehľadom namiesto detailu (404) idú do rozpočtu `fit` s hot_interval, nie s pásmom:
     inak plán (status demand) prekročí kapacitu. Bez potvrdeného detailu je max_age z pevného pásma (mierka 1), nie
@@ -1632,7 +1674,8 @@ def run():
              test_detail_mode_with_batched_overview_side_channel, test_hot_boost_shortens_interval,
              test_boost_bounded_share_of_capacity, test_close_returns_pending_cycle_immediately,
              test_detail_validity_fixed_at_confirmation, test_overview_cooldown_expiry_reprobes_detail_after_earlier_detail,
-             test_fit_counts_hot_overview_fallbacks, test_stale_detail_does_not_override_newer_overview]
+             test_overview_role_from_request_time, test_fit_counts_hot_overview_fallbacks,
+             test_stale_detail_does_not_override_newer_overview]
     for test in tests:
         test()
     print(f"tests_prematch: OK – {len(tests)} scenárov offline")

@@ -41,15 +41,17 @@ Rozlišujeme: **živé** = merania 25./27. 11. na serveri, **záznam** = HAR/fix
   skúsi po `detail_reprobe_sec` (30 min) jedným pokusom; zlyhaný pokus vráti zápas na prehľad ako hlavný
   kanál (s jeho pásmom), nie na opakovanie detailu každú minútu.
 - Platnosť (`max_age`) sa počíta z rozvrhu v čase potvrdenia, uloženého v tej istej snímke ako trhy:
-  detail z mierky `fit` (`FixtureView.detail_scale`), prehľad z jeho úlohy (hlavný kanál / bočný popri
-  detaile, `FixtureView.overview_side`). Neskoršia zmena mierky (boost, katalóg) ani zlyhaný pokus o detail
-  ju nepredĺžia ani nezmenia exportný token. Zápas bez potvrdeného detailu má pevné pásmo (mierka 1).
+  detail z mierky `fit` (`FixtureView.detail_scale`), prehľad z jeho úlohy v čase odoslania požiadavky
+  (hlavný kanál / bočný popri detaile, `FixtureView.overview_side`; odpoveď tesne po konci 404 pauzy rolu
+  nezmení). Neskoršia zmena mierky (boost, katalóg) ani zlyhaný pokus o detail ju nepredĺžia ani nezmenia
+  exportný token. Zápas bez potvrdeného detailu má pevné pásmo (mierka 1).
 - Ohraničená diagnostika v `status()`: `refresh_gap_sec` podľa pásma, `queue_delay_sec`,
   `first_detail_wait_sec` (posledných 4 096), `schedule.fit_scale`.
 - `boost()` má strop 25 % kapacity (4 req/s → 30 zápasov). Scanner na serveri (`RemoteAdapter`) boost
   doteraz neposielal vôbec; nový `POST /odds/v1/boost` (token, ≤200 ID, 64 KiB, čítanie ≤5 s) ho doručí
   producentovi na pozadí (posledná množina vyhráva, scan nečaká, každý producent má vlastné vlákno –
-  pomalý producent nezdrží ostatných; `RemoteAdapter.stop()` vlákna ukončí). Brána a receivery vracajú
+  pomalý producent nezdrží ostatných; `RemoteAdapter.stop()` vlákna ukončí a ďalší boost nič nespustí až
+  do nového `start()`). Brána a receivery vracajú
   404 – bez vplyvu.
 
 ### Simulácia pri 4 req/s (3 h, ustálená posledná hodina)

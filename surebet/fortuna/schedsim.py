@@ -402,7 +402,8 @@ def simulate(policy: str, hours: float = 3.0, seed: int = 1, rate_scale: float =
         unusable = uncovered = eligible = 0
         oldest_gap = 0.0
         mark = T0 if pass_mark is None else pass_mark
-        pending = 0                                # ponuka sveta pri `mark` ešte bez detailu od `mark`
+        fresh = T0 if first_cover is None else mark  # prvé pokrytie: stačí akýkoľvek detail, aj spred posunu `mark`
+        pending = cohort = 0                       # ponuka sveta pri `mark` (cohort) a z nej ešte bez detailu od `fresh`
         # Meria sa voči celej ponuke sveta, nie len zápasom, ktoré planner už pozná (neobjavené = nepokryté).
         for fid, fx in world.fixtures.items():
             if not world.visible(fx, t):
@@ -410,7 +411,9 @@ def simulate(policy: str, hours: float = 3.0, seed: int = 1, rate_scale: float =
             st = eng._fixtures.get(fid)
             eligible += 1
             done = st is not None and st.detail_at is not None
-            pending += fx.created <= mark and (not done or st.detail_at < mark)
+            if fx.created <= mark:
+                cohort += 1
+                pending += not done or st.detail_at < fresh
             band = BAND_NAMES[band_of((fx.start - t) / 3600.0)]
             if not done:
                 uncovered += 1
@@ -427,9 +430,11 @@ def simulate(policy: str, hours: float = 3.0, seed: int = 1, rate_scale: float =
             max_age = 2.0 * max(60.0, eng.refresh_interval(st.fixture, t, "detail", hot=False))
             unusable += age > max_age
         all_ages = [a for v in ages.values() for a in v]
-        # Prechod = celá ponuka existujúca na jeho začiatku má detail novší ako začiatok; príchody počas
+        # Prechod = celá ponuka existujúca na jeho začiatku (neprázdna) má detail novší ako začiatok; príchody počas
         # prechodu patria do ďalšieho (inak by pri ~170 príchodoch/h úplné pokrytie nenastalo nikdy).
-        if eligible and not pending:
+        if not cohort:
+            pass_mark = t                          # prázdna ponuka: prechod začne až s prvými zápasmi
+        elif not pending:
             if first_cover is None:
                 first_cover = t
             else:
