@@ -176,7 +176,7 @@ Sledovanie stavu LIVE počas behu:
 | Všetko stojí, `ws.state` nie je CONNECTED, bez `terminal_reason` | WS sa odpojil / ticho > 25 s | kontrola siete; prechodná chyba umožní reconnect a nové REST snímky |
 | `http.metrics` ukazuje 429/503 | odmietnutie alebo preťaženie servera | zastav meranie; nezvyšuj tempo, rešpektuj `Retry-After`, pred ďalším behom vyhodnoť príčinu |
 | 401/403/challenge alebo `ws.terminal_reason` | terminálne odmietnutie prístupu | zastav beh; žiadne opakované varianty handshake, iné identity ani obchádzanie |
-| PRE-MATCH mešká, `schedule.overloaded` | viac zápasov ako kapacita | zníž počet športov v `FORTUNA_SPORTS`, alebo prijmi pomalšiu obnovu |
+| PRE-MATCH mešká, `schedule.fit_scale` > 1 (pri `fit`) alebo `schedule.overloaded` | viac zápasov ako kapacita; pri `fit` sa všetky intervaly natiahnu rovnakým faktorom | zníž počet športov v `FORTUNA_SPORTS`, alebo prijmi pomalšiu obnovu; `freshness.refresh_gap_sec` ukáže skutočné medzery po pásmach |
 
 ---
 

@@ -194,9 +194,11 @@ class FortunaAdapter(Adapter):
             state = "ok" if self._cycle_at else "syncing"
         return Health(True, state, (), HEALTH_TTL)
 
-    def _max_age(self, fixture, now: float, endpoint: str) -> float:
-        """Rovnaké pravidlo ako starý provider: 2 × interval obnovy kanála, bez skrátenia boostom."""
-        interval = self._engine.refresh_interval(fixture, now, endpoint, hot=False)
+    def _max_age(self, view, now: float, endpoint: str) -> float:
+        """Rovnaké pravidlo ako starý provider: 2 × interval obnovy kanála, bez skrátenia boostom; mierka detailu
+        z tej istej snímky ako trhy (nový detail medzi `views()` a týmto výpočtom nesmie predĺžiť starý kurz)."""
+        interval = self._engine.refresh_interval(view.fixture, now, endpoint, hot=False,
+                                                 scale=getattr(view, "detail_scale", None))
         return self.max_age_factor * max(60.0, float(interval))
 
     def _prematch_batch(self, status: dict, now: float) -> Batch:
@@ -223,9 +225,9 @@ class FortunaAdapter(Adapter):
         crossed = start is not None and now >= start and f.id.startswith(NON_MATCH_PREFIXES)
         endpoints = {"detail"} | {m.endpoint for m in view.markets if m.endpoint}
         if not crossed:
-            return {ep: self._max_age(f, now, ep) for ep in endpoints}
+            return {ep: self._max_age(view, now, ep) for ep in endpoints}
         times = {"detail": view.detail_at, "overview": view.overview_at}
-        return {ep: self._max_age(f, start - 0.001 if 0 < (times.get(ep) or 0) < start else now, ep)
+        return {ep: self._max_age(view, start - 0.001 if 0 < (times.get(ep) or 0) < start else now, ep)
                 for ep in endpoints}
 
     def _map_prematch(self, view, ages: dict[str, float], token: Any) -> Fixture:

@@ -41,22 +41,42 @@ Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z ver
    požiadavka zápas vráti (zmiznutý zápas dávku nezmenší, spustí obnovu zoznamu turnaja).
 5. Plánovač (`run_cycle`): trvalý pool `FORTUNA_WORKERS` vlákien, posuvné okno bez bariér, jedna fronta
    pre štruktúru aj trhy, rozpracovaný zápas sa neplánuje druhýkrát. Interval podľa času do začiatku
-   (`balanced` detail: ≤1 h 2 min, ≤6 h 5 min, ≤24 h 15 min, inak 60 min; prehľad 0,5/1/3/10 min).
+   (`balanced` detail: ≤1 h 3 min, ≤6 h 6:40 min, ≤24 h 15 min, inak 30 min – pri `fit` len pomer;
+   prehľad 0,5/1/3/10 min). Do 27. 11. 2/5/15/60 min: simulácia (`schedsim`) dala vek p95 ~3 000 s oproti
+   ~1 400–1 500 s pri novom tvare (rovnaké 4 req/s).
+   Pri `fit` (predvolene) sa pásma detailu násobia jedným spoločným faktorom `schedule.fit_scale`, aby
+   plán využil celý rozpočet (kapacita − štruktúra − prehľad/boost): pri veľkej ponuke sa všetky intervaly
+   natiahnu (bez trvalého preťaženia a hodinového čakania vzdialených zápasov), pri malej skrátia najviac 2×.
+   Natiahnutie je najviac 4× (`FIT_MAX_SCALE`; nad tým `overloaded` ako pri pevných pásmach) a počíta sa z
+   nominálneho tempa `FORTUNA_MIN_INTERVAL`, nie z adaptívneho spomalenia po 429/503: výpadok nesmie predĺžiť
+   platnosť starých kurzov. `max_age` detailu = 2 × aktuálne pásmo × mierka uložená pri jeho potvrdení
+   (najmenej 1) a odovzdaná v tej istej snímke ako trhy (`FixtureView.detail_scale`): boost iných zápasov
+   ani nové zápasy už potvrdený kurz neoživia ani nezmenia token exportu a rýchlejšia obnova pri malej ponuke
+   platnosť nesprísni pod pevné pásmo. Zápas bez potvrdeného detailu má pevné pásmo (mierka 1). Pomer pásiem
+   ostane, bližší zápas je vždy obnovovaný častejšie.
    Poradie: zápasy bez snímky (podľa začiatku), potom najväčšie normalizované meškanie
    `(teraz − snímka)/interval − 1` → pri preťažení sa všetci spomalia rovnomerne, nikto nehladuje.
-   Zápas zo surebetu dostane na `hot_sec` interval `hot_interval` (`boost`). Začatý zápas sa ďalej
+   Zápas zo surebetu dostane na `hot_sec` interval `hot_interval` (`boost`), najviac pre 25 % kapacity
+   (pri 4 req/s 30 zápasov, ostatné boosty sa zrušia od najstarších). Začatý zápas sa ďalej
    neobnovuje (prechádza do LIVE) a jeho turnaj sa načíta znova. `FORTUNA_ADAPTIVE=1` mení interval
    detailu 0,5–2× podľa nameranej rýchlosti zmien (benchmark: bez merateľného prínosu, preto vypnuté).
    `light` = len prehľad a 2× dlhšie intervaly, `max` = dokola všetko podľa reálnej kapacity.
+   Detail 404/neplatná odpoveď → jednorazovo prehľad, detail sa skúsi znova po `detail_reprobe_sec`
+   (30 min) jedným pokusom; zlyhaný pokus vráti zápas na prehľad na ďalších 30 min (prehľad je jeho
+   hlavný kanál s vlastným pásmom). Jedna chyba už zápas natrvalo nezúži na hlavné trhy.
 6. Kurz pre scanner: len do `FORTUNA_MAX_AGE_FACTOR` × interval kanála, z ktorého trh pochádza; čas =
    odpoveď, ktorá ho priniesla. Pred odoslaním surebetu so starším kurzom (`INGEST_VERIFY_AGE_SEC`)
-   1 request na čerstvé trhy (len pri adaptéri v procese; vzdialený export `INGEST_REMOTE` nemá `refresh`).
+   1 request na čerstvé trhy (len pri adaptéri v procese; vzdialený export `INGEST_REMOTE` nemá `refresh`,
+   boost zápasov surebetu však posiela producentovi cez `POST /odds/v1/boost`).
 
 Úplnosť a aktuálnosť sú oddelené. `complete` = objavovanie bez chýb a nesúladov **a** každý PRE-MATCH
 zápas má aspoň jednu snímku trhov; čiastočný beh je vždy `complete=False` s dôvodom. `status()` ďalej hlási
 `coverage` (objavené, so snímkou, s detailom, `first_complete_sec`), `freshness` (vek detailu/prehľadu
-p50/p95/p99/max, meškanie, nameraný čas plného prechodu detailov) a `schedule` (dopyt vs. kapacita
-req/s, `overloaded`, odhad plného prechodu) + `http.metrics` (req/s, MB/s, latencia, 429/5xx).
+p50/p95/p99/max, meškanie, nameraný čas plného prechodu detailov; z posledných 4 096 udalostí
+`refresh_gap_sec` = čas medzi úspešnými detailmi podľa pásma, `queue_delay_sec` = oneskorenie výberu za
+splatnosťou, `first_detail_wait_sec` = čakanie nového zápasu na prvý detail) a `schedule` (dopyt vs.
+kapacita req/s, `overloaded`, `fit_scale`, odhad plného prechodu) + `http.metrics` (req/s, MB/s, latencia,
+429/5xx).
 
 ### Výkon a kapacita
 
@@ -78,10 +98,15 @@ kapacitný model (`python -m surebet.fortuna.bench model`, 2 500 zápasov, mix 6
 
 Jeden prechod: ≈ 500 MB JSON, ≈ 47 MB po kompresii, ≈ 8 s parsovania, objekty ≈ 230 MB (zdieľané
 hodnoty `ValuePool` + `slots`). Preťaženie > 1 znamená, že všetky intervaly sa rovnomerne natiahnu
-približne tým faktorom; cieľová čerstvosť je vtedy objektívne nedosiahnuteľná a `schedule.overloaded`
-to hlási. Benchmark stratégií proti mocku: `python -m surebet.fortuna.bench run --scenario fast
+približne tým faktorom; s `fit` je to priamo `schedule.fit_scale` > 1 a `schedule.overloaded` hlási len
+preťaženie nad rámec toho (napr. bez `fit` alebo keď na detail ostáva menej než 10 % kapacity).
+Benchmark stratégií proti mocku: `python -m surebet.fortuna.bench run --scenario fast
 --strategy new-default` (scenáre `fast`/`strict`/`harsh`; `legacy*` = pôvodné nastavenia, porovnanie
 pred/po sa spúšťa v kópii pôvodného kódu s `FORTUNA_BENCH_FIXTURES` na tieto fixtures).
+Plánovač vo virtuálnom čase (skutočný `PrematchEngine`, syntetická ponuka ~2 700 zápasov kalibrovaná na
+živý test 27. 11., 4 req/s, príchody/odchody/posuny začiatkov, Poissonove zmeny kurzov podľa pásma):
+`python -m surebet.fortuna.schedsim --hours 3 --policy baseline,current,max` (`--bands far` = ťažisko >24 h
+ako 19. 11., `--outage od,trvanie` = výpadok 503; pred/po v kópii pôvodného kódu cez `git archive`).
 
 ## LIVE
 

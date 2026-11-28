@@ -261,7 +261,7 @@ def _fortuna_case(fixtures_count: int):
             return list(self.views_list)
 
         @staticmethod
-        def refresh_interval(fixture, now, endpoint=None, hot=True):
+        def refresh_interval(fixture, now, endpoint=None, hot=True, scale=None):
             return 120.0
 
         @staticmethod

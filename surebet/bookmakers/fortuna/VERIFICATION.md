@@ -595,7 +595,7 @@ Skript posunul časy záznamov na „teraz“ a ceny menil deterministicky – d
 - **Príčina pôvodného HTTP 403** – nový natívny handshake a dátová cesta fungujú; konkrétne pravidlo historického odmietnutia nebolo izolované. Nebol opakovaný odmietnutý variant ani použitá browser identita/session.
 - **Význam neklasifikovaných trhov** (presný výsledok, hráčske trhy, handicap `0w-04`, rozdiel `fixturesCount`/outrighty) stojí na úsudku; overil by ho nový HAR z reálnej stránky a nové pravidlá + testy (probe R4).
 - **Plošná úplnosť katalógu** – `complete=True` tvrdí len dokončený prechod tým, čo sa objaviť dalo. Nezávislý prechod 19. 11. našiel konkrétne rozdiely; nie je globálnym ani celodenným menovateľom.
-- **Vzdialený režim nemá `refresh`/`boost`** – platí preň len `INGEST_MAX_SEND_AGE_SEC`.
+- **Vzdialený režim nemá `refresh`** – platí preň len `INGEST_MAX_SEND_AGE_SEC`; `boost` ide cez `POST /odds/v1/boost` len do `python -m surebet.ingestion serve`.
 
 ## Obmedzenia a zostávajúca práca
 

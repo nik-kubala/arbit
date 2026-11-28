@@ -8,6 +8,8 @@ Plánovanie (jedna fronta úloh nad perzistentným poolom `workers` vlákien):
 - rozpracovaný šport/turnaj/zápas sa neodošle druhýkrát (deduplikácia v plánovači),
 - poradie: štruktúra -> prvé snímky (podľa času štartu) -> splatné obnovy podľa normalizovaného
   meškania (now - due) / interval; pri preťažení sa všetky intervaly naťahujú rovnomerne, nikto nehladuje,
+- `fit`: pásma detailu sú tvar, nie pevné čísla – násobia sa tak, aby plán obnovy zaplnil rozpočet pruhu
+  (kapacita − odhad štruktúry − ostatné kanály); dopyt teda trvalo neprekračuje kapacitu ani ju nenecháva ležať,
 - dva kanály trhov na zápas: detail (všetky trhy, `tiers`) a dávkové overview (hlavné trhy, `overview_tiers`);
   každý má vlastný čas snímky a Market.received_at nesie čas odpovede, ktorá trh priniesla,
 - zápas po čase štartu sa už neobnovuje (prechádza do LIVE); jeho turnaj sa preto skôr znovu načíta.
@@ -74,6 +76,13 @@ STRUCTURE_DEFER = 1.5
 STRUCTURE_SLACK = 1.5
 STRUCTURE_BURST = 2.0
 STRUCTURE_GRACE = 2.0        # zoznam je pre úplnosť objavovania aktuálny do GRACE × TTL (obnova sa odkladá)
+# Pri malej ponuke najviac 1/FIT_MIN_SCALE × rýchlejšie, než predpisujú pásma (strop prevádzky navyše).
+FIT_MIN_SCALE = 0.5
+# Najviac FIT_MAX_SCALE × pomalšie: interval je aj základ `max_age` pre scanner, takže pomalá sieť (latencia)
+# nesmie nafúknuť platnosť starých kurzov bez hranice; nad stropom plán hlási `overloaded` ako pevné pásma.
+FIT_MAX_SCALE = 4.0
+HOT_SHARE = 0.25            # najviac štvrtina kapacity pre zápasy s boostom (4 req/s, hot 30 s -> 30 zápasov)
+DIAG_SAMPLES = 4096          # posledné vzorky diagnostiky obnovy (medzery medzi detailmi, oneskorenie fronty)
 
 _COUNT_KEYS = ("markets", "outcomes", "open", "suspended", "invalid",
                "markets_open", "markets_suspended", "markets_invalid")
@@ -89,7 +98,12 @@ class PrematchConfig:
     sports_ttl: float = 300
     tournaments_ttl: float = 180
     matches_ttl: float = 900
-    tiers: tuple = ((1, 120), (6, 300), (24, 900), (None, 3600))   # (hodiny do štartu alebo None=zvysok, obnova s)
+    # Tvar pásiem (pri fit relatívny, mierka sa dopočíta z rozpočtu). Simulácia 27. 11. (surebet/fortuna/schedsim.py,
+    # ~2 700 zápasov, 4 req/s, 3 h): pôvodný pomer 120/300/900/3600 (30×) nechal vzdialené zápasy čakať ~1 h,
+    # vek p95 ~3 000 s; tvar 180/400/900/1800 dal p95 1 400–1 500 s a menej zastaraných kurzov aj vážene
+    # rýchlosťou zmien (blízke zápasy ~150 s namiesto ~115 s; horúce surebety obnovuje boost po 30 s).
+    tiers: tuple = ((1, 180), (6, 400), (24, 900), (None, 1800))   # (hodiny do štartu alebo None=zvysok, obnova s)
+    fit: bool = True                  # pásma detailu škálovať na rozpočet pruhu (False = pevné sekundy)
     overview_batch: int = 1           # max. dávka overview; pri nesúlade dávky sa polovične zmenší (1 = vypnuté)
     workers: int = 4                  # max. súbežných úloh enginu (limit rýchlosti drží FortunaHTTP)
     detail_probe_failures: int = 10   # koľko 'unsupported' detailov po sebe (bez jediného úspechu) vypne detail
@@ -112,6 +126,7 @@ class FixtureView:
     markets_endpoint: str | None        # 'detail' | 'overview' – kanál poslednej aplikovanej odpovede
     detail_at: float | None = None      # finished_at poslednej aplikovanej snímky detailu
     overview_at: float | None = None    # finished_at poslednej aplikovanej snímky overview
+    detail_scale: float = 0.0           # mierka platnosti detailu spolu s trhmi (refresh_interval(scale=…))
 
 
 @dataclass
@@ -162,12 +177,17 @@ class _FixtureState:
     detail_started_at: float = -1.0                 # started_at tej istej odpovede (ochrana poradia)
     detail_result: tuple[float, str] = (-1.0, "unconfirmed")  # started_at a výsledok posledného čítania
     detail_retry_at: float = 0.0                    # odklad po zlyhaní detailu
+    # mierka `fit_scale` (≥ 1) v čase posledného úspešného detailu = základ `max_age` jeho kurzov spolu s aktuálnym
+    # pásmom: boost/nové zápasy platnosť potvrdeného kurzu nepredĺžia ani nezmenia token exportu; 0 = bez detailu
+    detail_scale: float = 0.0
     overview_at: float | None = None
     overview_started_at: float = -1.0
     overview_retry_at: float = 0.0
     overview_types: frozenset = frozenset()         # typy trhov, ktoré overview pre zápas kedy vrátilo
     last_attempt_at: float | None = None
-    prefer_overview: bool = False                   # detail tohto zápasu zlyhal -> iba prehľad
+    # detail tohto zápasu zlyhal (404/neplatné telo) -> do tohto času iba prehľad, potom znova detail (jeden 404
+    # nesmie zápas natrvalo zúžiť na 3 hlavné trhy)
+    prefer_overview_until: float = 0.0
     hot_until: float = 0.0                          # do kedy je zápas horúci (boost)
     change_rate: float | None = None                # EWMA podielu zmenených výsledkov detailu za sekundu
     fetch_ok: int = 0
@@ -264,6 +284,17 @@ def _tier(tiers: tuple, fixture: Fixture, now: float) -> float:
     return float(tiers[-1][1])
 
 
+def _tier_label(tiers: tuple, fixture: Fixture, now: float) -> str:
+    """Pásmo zápasu pre diagnostiku ('<=1h', …, 'rest'); rovnaké hranice ako `_tier`."""
+    if fixture.start_ms is not None and not (fixture.id.startswith(NON_MATCH_PREFIXES)
+                                             and fixture.start_ms / 1000.0 <= now):
+        hours = (fixture.start_ms / 1000.0 - now) / 3600.0
+        for limit, _seconds in tiers:
+            if limit is not None and hours <= limit:
+                return f"<={limit}h"
+    return "rest"
+
+
 def _odds_map(markets: Iterable[Market]) -> dict:
     return {o.id: (o.odds, o.display_type) for m in markets for o in m.outcomes}
 
@@ -320,6 +351,11 @@ class PrematchEngine:
         self._shrunk_serial = 0                      # posledný nesúlad dávky, ktorý už dávku zmenšil
         self._outdated_skips = 0
         self._paused_skips = 0
+        # diagnostika obnovy (ohraničená): (pásmo, s medzi úspešnými detailmi), oneskorenie splatného detailu pri
+        # výbere, čakanie nového zápasu na prvý detail
+        self._diag_gap: deque[tuple[str, float]] = deque(maxlen=DIAG_SAMPLES)
+        self._diag_delay: deque[float] = deque(maxlen=DIAG_SAMPLES)
+        self._diag_first: deque[float] = deque(maxlen=DIAG_SAMPLES)
         self._ok_structure_runs = 0
         self._fail_structure_runs = 0
         self._cycle_no = 0
@@ -338,6 +374,7 @@ class PrematchEngine:
         self._median_rate: float | None = None
         self._capacity: tuple[float, float] | None = None   # (vypočítané kedy, req/s)
         self._round_robin: tuple[float, float] | None = None   # (vypočítané kedy, s) – max režim volá často
+        self._fit: tuple[float, float] | None = None           # (vypočítané kedy, násobok pásiem detailu)
         self._first_run_at: float | None = None
         self._first_complete_at: float | None = None
         self._structure_tokens = STRUCTURE_BURST
@@ -348,21 +385,29 @@ class PrematchEngine:
         """Konzistentná snímka PRE-MATCH zápasov (bez LIVE a iných druhov)."""
         with self._lock:
             out = [FixtureView(st.fixture, st.league, st.markets, st.markets_at, st.markets_endpoint,
-                               st.detail_at, st.overview_at)
+                               st.detail_at, st.overview_at, st.detail_scale)
                    for st in self._fixtures.values() if st.fixture.kind == "PREMATCH"]
         out.sort(key=lambda v: (v.fixture.start_ms is None, v.fixture.start_ms or 0, v.fixture.id))
         return out
 
-    def refresh_interval(self, fixture: Fixture, now: float, endpoint: str | None = None, hot: bool = True) -> float:
+    def refresh_interval(self, fixture: Fixture, now: float, endpoint: str | None = None, hot: bool = True,
+                         scale: float | None = None) -> float:
         """Očakávaná perióda obnovy kanála `endpoint` (predvolene hlavného kanála zápasu), nikdy 0.
-        hot=False: bez dočasného skrátenia boostom (základ pre max. vek kurzu – boost ho nesmie sprísniť)."""
+        hot=False: základ pre max. vek kurzu – bez skrátenia boostom; detail s mierkou z času posledného úspešného
+        detailu (platnosť potvrdeného kurzu neskoršia zmena `fit_scale` nepredĺži; pásmo sa s blížiacim štartom
+        len skracuje ako pri pevných pásmach). `scale` = `FixtureView.detail_scale` tej istej snímky ako trhy
+        (živý stav sa medzi `views()` a týmto volaním môže zmeniť); bez potvrdeného detailu pevné pásmo (1)."""
         with self._lock:
             st = self._fixtures.get(fixture.id)
             if st is None or st.fixture is not fixture:
-                st = _FixtureState(fixture=fixture, prefer_overview=st.prefer_overview if st else False,
+                st = _FixtureState(fixture=fixture,
+                                   prefer_overview_until=st.prefer_overview_until if st else 0.0,
                                    hot_until=st.hot_until if st else 0.0,
-                                   change_rate=st.change_rate if st else None)
+                                   change_rate=st.change_rate if st else None,
+                                   detail_scale=st.detail_scale if st else 0.0)
             ep = endpoint or self._plan_unit_endpoint(st, now)[0]
+            if not hot and ep == "detail":
+                return self._interval(st, ep, now, hot=False, scale=(st.detail_scale if scale is None else scale) or 1.0)
             return self._interval(st, ep, now, hot=hot)
 
     def refresh_fixture(self, fixture_id: str) -> bool:
@@ -389,13 +434,24 @@ class PrematchEngine:
         return applied > 0
 
     def boost(self, fixture_ids: Iterable[str], now: float | None = None) -> None:
-        """Horúce zápasy (surebet, overenie): na `hot_sec` skrátený interval hlavného kanála na `hot_interval`."""
+        """Horúce zápasy (surebet, overenie): na `hot_sec` skrátený interval hlavného kanála na `hot_interval`.
+        Najviac HOT_SHARE kapacity: pri desiatkach (aj falošných) surebetov by boost inak vyhladoval ostatné zápasy;
+        prednosť majú naposledy posilnené."""
         now = self.clock() if now is None else float(now)
         with self._lock:
             for fid in fixture_ids:
                 st = self._fixtures.get(fid)
                 if st is not None:
                     st.hot_until = now + self.cfg.hot_sec
+            capacity = self._capacity_rps(now)
+            if capacity not in (0, INF):
+                limit = max(1, int(capacity * HOT_SHARE * self.cfg.hot_interval))
+                hot = sorted((st for st in self._fixtures.values()
+                              if st.hot_until > now and st.fixture.kind == "PREMATCH" and not self._started(st, now)),
+                             key=lambda s: s.hot_until, reverse=True)
+                for st in hot[limit:]:
+                    st.hot_until = 0.0
+            self._fit = None
             self._rank_dirty = True
         self._wake.set()
 
@@ -667,12 +723,15 @@ class PrematchEngine:
             complete = not reasons
             if complete and self._first_complete_at is None:
                 self._first_complete_at = now
-            demand += self._structure_demand()
+            demand += self._structure_load()
             capacity = self._capacity_rps(now)
             guaranteed = max([self._round_robin_sec()] + intervals)
             state = self._state(reasons)
             totals = dict(self._totals)
             first_run = self._first_run_at
+            gaps: dict[str, list[float]] = {}
+            for label, gap in self._diag_gap:
+                gaps.setdefault(label, []).append(gap)
             return {
                 "state": state,
                 "mode": cfg.mode,
@@ -735,16 +794,22 @@ class PrematchEngine:
                     "lateness": percentiles(lateness, digits=2),
                     "full_detail_refresh_sec": (round(max(detail_ages), 1)
                                                 if detail_ages and with_detail == eligible else None),
+                    # posledných DIAG_SAMPLES udalostí: medzera medzi úspešnými detailmi podľa pásma, oneskorenie
+                    # splatného detailu pri výbere (0 = včas) a čakanie nového zápasu na prvý detail
+                    "refresh_gap_sec": {label: _age_stats(v) for label, v in sorted(gaps.items())},
+                    "queue_delay_sec": _age_stats(list(self._diag_delay)),
+                    "first_detail_wait_sec": _age_stats(list(self._diag_first)),
                 },
                 "schedule": {
                     "workers": self._workers,
                     "in_flight": sum(self._inflight_fx.values()) + len(self._inflight_structure),
                     "demand_rps": round(demand, 3),
                     "capacity_rps": round(capacity, 3) if capacity != INF else None,
-                    "overloaded": capacity != INF and demand > capacity,
+                    "overloaded": capacity != INF and demand > capacity * (1 + 1e-9),   # fit = presne kapacita
                     "est_full_detail_pass_sec": (round(eligible / capacity, 1)
                                                  if capacity not in (0, INF) and markets_mode == "detail" else None),
                     "hot": hot, "adaptive": cfg.adaptive, "median_change_rate": self._median_rate,
+                    "fit_scale": round(self._fit_scale(now), 3) if self._fit_on() else None,
                 },
                 "issues": self._issues.as_dict(),
                 "invalid": {k: v for k, v in sorted(self._invalid.items())},
@@ -770,12 +835,14 @@ class PrematchEngine:
     def _effective_batch(self) -> int:
         return max(1, min(int(self.cfg.overview_batch), self._batch_cap))
 
-    def _capacity_rps(self, now: float) -> float:
-        """Odhad priepustnosti pruhu: min(1 / interval limitera, workers / latencia p50). Iba odhad pre plán."""
+    def _capacity_rps(self, now: float, nominal: bool = False) -> float:
+        """Odhad priepustnosti pruhu: min(1 / interval limitera, workers / latencia p50). Iba odhad pre plán.
+        nominal=True počíta s nastaveným `min_interval`: dočasné spomalenie po 429/503 sa do neho neráta."""
         cached = self._capacity
-        if cached is not None and now - cached[0] < CAPACITY_TTL_SEC:
+        if not nominal and cached is not None and now - cached[0] < CAPACITY_TTL_SEC:
             return cached[1]
-        interval = float(getattr(self.http, "interval", getattr(self.http, "min_interval", 0.5)) or 0.0)
+        attr = "min_interval" if nominal else "interval"
+        interval = float(getattr(self.http, attr, getattr(self.http, "min_interval", 0.5)) or 0.0)
         latency = DEFAULT_LATENCY_SEC
         metrics = getattr(self.http, "metrics", None)
         if callable(metrics):
@@ -785,7 +852,8 @@ class PrematchEngine:
         workers = min(self._workers, int(getattr(self.http, "max_in_flight", self._workers) or self._workers))
         rate = 1.0 / interval if interval > 0 else INF
         capacity = min(rate, max(1, workers) / max(latency, 0.01))
-        self._capacity = (now, capacity)
+        if not nominal:
+            self._capacity = (now, capacity)
         return capacity
 
     def _round_robin_sec(self) -> float:
@@ -800,6 +868,15 @@ class PrematchEngine:
         value = max(1.0, n / capacity) if capacity not in (0, INF) else max(1.0, n * 0.05)
         self._round_robin = (now, value)
         return value
+
+    def _fit_on(self) -> bool:
+        cfg = self.cfg
+        return cfg.fit and cfg.mode != "max" and self._markets_mode() == "detail"
+
+    def _structure_load(self) -> float:
+        """Očakávané req/s štruktúry. Pri fit sú trhy vždy splatné, takže obnova zoznamov podľa TTL čaká
+        na STRUCTURE_DEFER × TTL (simulácia 3 h: skutočne ~0,64 req/s pri odhade TTL ~0,88)."""
+        return self._structure_demand() / (STRUCTURE_DEFER if self._fit_on() else 1.0)
 
     def _structure_demand(self) -> float:
         """Požiadavky/s potrebné na štruktúru (zoznamy športov, turnajov a zápasov podľa TTL)."""
@@ -819,8 +896,9 @@ class PrematchEngine:
             return ADAPT_MAX
         return min(ADAPT_MAX, max(ADAPT_MIN, math.sqrt(median / st.change_rate)))
 
-    def _interval(self, st: _FixtureState, endpoint: str, now: float, hot: bool = True) -> float:
-        """Perióda obnovy kanála `endpoint` zápasu (s); hot=False ignoruje boost."""
+    def _interval(self, st: _FixtureState, endpoint: str, now: float, hot: bool = True,
+                  scale: float | None = None) -> float:
+        """Perióda obnovy kanála `endpoint` zápasu (s); hot=False ignoruje boost, `scale` nahradí `fit_scale`."""
         cfg = self.cfg
         if cfg.mode == "max":
             return self._round_robin_sec()
@@ -830,10 +908,50 @@ class PrematchEngine:
         if cfg.mode == "light":
             seconds *= 2.0
         if endpoint == "detail":
+            if cfg.fit:
+                seconds *= self._fit_scale(now) if scale is None else scale
             seconds = min(seconds * self._adapt(st), cfg.max_detail_age)
         if hot and not side and st.hot_until > now:
             seconds = min(seconds, cfg.hot_interval)
         return max(seconds, 0.001)
+
+    def _fit_scale(self, now: float) -> float:
+        """Násobok pásiem detailu, pri ktorom Σ 1/interval detailu = kapacita − štruktúra − overview/boost.
+        Štruktúra je `_structure_load` (pri záťaži odložená obnova); malé prekročenie objavovaním a retry
+        vyrovná poradie podľa normalizovaného meškania rovnomerne pre všetkých.
+        Pevné pásma pri veľkej ponuke trvalo prekračovali kapacitu (živý test 27. 11.: dopyt 4,77 pri 4 req/s,
+        vzdialené zápasy hodinu bez obnovy) a pri malej ponuke nechávali rozpočet nevyužitý. Rovnaký násobok pre
+        všetky pásma zachová ich pomer (bližší zápas vždy častejšie). Uložené na CAPACITY_TTL_SEC (O(zápasov))."""
+        cached = self._fit
+        # aj skorší čas (adaptér pýta vek outrightu k jeho štartu) berie aktuálnu mierku – je globálna
+        if cached is not None and now - cached[0] < CAPACITY_TTL_SEC:
+            return cached[1]
+        cfg = self.cfg
+        side_on = self._overview_side_on()
+        batch = self._effective_batch()
+        detail = other = 0.0
+        for st in self._fixtures.values():
+            if st.fixture.kind != "PREMATCH" or self._started(st, now):
+                continue
+            if self._plan_unit_endpoint(st, now)[0] == "detail":
+                if st.hot_until > now:                   # boost (surebet): pevne hot_interval, mierka naň nepôsobí
+                    other += 1.0 / max(cfg.hot_interval, 0.001)
+                else:
+                    detail += 1.0 / max(_tier(cfg.tiers, st.fixture, now) * self._adapt(st), 0.001)
+                if side_on:
+                    other += 1.0 / (self._interval(st, "overview", now) * batch)
+            else:                                        # prehľad ako hlavný kanál: rovnako ako dopyt v status()
+                other += 1.0 / (self._interval(st, "overview", now) * batch)
+        # Nominálna kapacita: pri pauze/spomalení po 429/503 by sa inak natiahol plán aj `max_age` a scanner by
+        # počas výpadku bral staré kurzy ako platné (simulácia 10 min 503: vek p50 2 000 s, 0 nepoužiteľných).
+        capacity = self._capacity_rps(now, nominal=True)
+        if detail <= 0 or capacity in (0, INF):
+            scale = 1.0
+        else:
+            budget = max(capacity - self._structure_load() - other, 0.1 * capacity)
+            scale = min(FIT_MAX_SCALE, max(FIT_MIN_SCALE, detail / budget))
+        self._fit = (now, scale)
+        return scale
 
     @staticmethod
     def _overview_at(st: _FixtureState) -> float | None:
@@ -857,7 +975,7 @@ class PrematchEngine:
             if last is None or now - last >= self.cfg.detail_reprobe_sec:
                 return "detail", True
             return "overview", False
-        if st.prefer_overview:
+        if st.prefer_overview_until > now:
             return "overview", False
         return "detail", False
 
@@ -1006,6 +1124,11 @@ class PrematchEngine:
                 endpoint, probe = self._plan_unit_endpoint(st, now)
                 if probe:
                     self._last_detail_probe = now
+                if endpoint == "detail":
+                    if st.detail_at is None:
+                        self._diag_first.append(max(0.0, now - st.seen_at))
+                    else:
+                        self._diag_delay.append(max(0.0, now - st.detail_at - self._interval(st, "detail", now)))
             self._rank_taken.add((fid, channel))
             if self.cfg.mode == "max":
                 self._cycle_seen.add(fid)
@@ -1087,6 +1210,8 @@ class PrematchEngine:
         if self.cfg.mode == "max":
             return (1, at, start)
         late = (now - at) / self._interval(st, endpoint, now) - 1.0
+        if endpoint == "detail" and st.prefer_overview_until:
+            late = max(late, 0.0)                        # cooldown po 404 vypršal: detail skúsiť hneď, kurzy prehľadu starnú
         return (1, -late, start) if late >= 0 else None
 
     def _side_prio(self, st: _FixtureState, now: float) -> tuple[str | None, tuple | None]:
@@ -1574,7 +1699,7 @@ class PrematchEngine:
                 if detail_result is not None and detail_result[0] >= st.detail_result[0]:
                     st.detail_result = detail_result
                 if o.unsupported_detail:
-                    st.prefer_overview = True
+                    st.prefer_overview_until = o.finished_at + self.cfg.detail_reprobe_sec
                     self._note_detail_unsupported(o.finished_at)
                 if o.ok:
                     if o.endpoint == "detail":
@@ -1592,8 +1717,14 @@ class PrematchEngine:
                                 markets, tuple(m for m in st.markets if m.endpoint == "overview"), st.overview_types)
                         if self.cfg.adaptive:
                             self._note_change_rate(st, o.markets, o.finished_at)
+                        if st.detail_at is not None:
+                            self._diag_gap.append((_tier_label(self.cfg.tiers, st.fixture, o.finished_at),
+                                                   o.finished_at - st.detail_at))
                         st.detail_at, st.detail_started_at, st.detail_retry_at = o.finished_at, o.started_at, 0.0
-                        st.prefer_overview = False
+                        st.prefer_overview_until = 0.0
+                        # mierka ≥ 1: rýchlejšia obnova pri malej ponuke (alebo mierka z neúplného katalógu pri
+                        # štarte) platnosť nesprísni pod pevné pásma – inak by kurz vypršal pred plánovanou obnovou
+                        st.detail_scale = max(1.0, self._fit_scale(o.finished_at))
                     else:
                         if o.started_at < max(st.overview_started_at, st.detail_started_at):
                             self._outdated_skips += 1
@@ -1621,6 +1752,9 @@ class PrematchEngine:
                     retry = o.finished_at + min(self._interval(st, o.endpoint, o.finished_at), MARKET_RETRY_SEC)
                     if o.endpoint == "detail":
                         st.detail_retry_at = retry
+                        if st.prefer_overview_until:
+                            # jednorazový probe po cooldowne zlyhal: späť na prehľad, inak by hlavné trhy starli
+                            st.prefer_overview_until = o.finished_at + self.cfg.detail_reprobe_sec
                     else:
                         st.overview_retry_at = retry
                     if o.error == "missing_key":
