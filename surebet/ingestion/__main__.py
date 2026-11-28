@@ -91,7 +91,14 @@ def _serve(host: str, port: int, token: str, keys: list[str]) -> int:
         print("BOOKMAKERS je prázdne – nie je čo zbierať.")
         return 2
     runners = [runtime.runner(k) for k in keys]
-    wire.serve(runtime.STORE, host, port, token)
+
+    def boost(bookmaker: str, ids: list[str]) -> None:
+        # len vlastný zber: čitateľ cudzieho exportu (RemoteAdapter) by spätnú väzbu len preposielal ďalej
+        for r in runners:
+            if r.adapter.info.bookmaker == bookmaker and not isinstance(r.adapter, wire.RemoteAdapter):
+                r.adapter.boost(ids)
+
+    wire.serve(runtime.STORE, host, port, token, boost=boost)
     print(f"Zber {', '.join(keys)}; export na http://{host}:{port}{wire.PREFIX}sources (Ctrl+C ukončí)")
     try:
         while True:

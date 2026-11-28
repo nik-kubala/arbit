@@ -94,7 +94,7 @@ flowchart LR
 | Most | `surebet/ingestion/bridge.py` | Stav → `Event`/`Quote`, každé vyradenie s dôvodom; `explain()` |
 | Pokrytie | `surebet/ingestion/coverage.py` | Zozbierané vs. známe, vek potvrdení, problémy |
 | Beh | `surebet/ingestion/runtime.py` | `Runner`, `IngestProvider`, `ingest_status.json` |
-| Sieť | `surebet/ingestion/wire.py` | `/odds/v1/sources`, `/odds/v1/changes`, `RemoteAdapter` |
+| Sieť | `surebet/ingestion/wire.py` | `/odds/v1/sources`, `/odds/v1/changes`, nepovinný `POST /odds/v1/boost` (spätná väzba surebetov producentovi), `RemoteAdapter` |
 | Register | `surebet/ingestion/registry.py` | Adaptér = balík v `surebet/bookmakers/` s `INFO` a `adapter.build()` |
 
 Scanner sa mení minimálne: `BOOKMAKERS=fortuna` pridá do `build_providers`/`build_live_providers` obyčajné

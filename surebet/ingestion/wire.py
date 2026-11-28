@@ -7,6 +7,10 @@ odpoveď = medzera = zdroj je nepoužiteľný do ďalšej snímky.
 
   GET /odds/v1/sources                                   -> [{bookmaker, source}]
   GET /odds/v1/changes?bookmaker=&source=&epoch=&after=  -> Batch (contract.to_json)
+  POST /odds/v1/boost {bookmaker, fixtures: [id]}        -> {ok} (len pri serve(boost=…); inak 404)
+
+`boost` je nepovinná spätná väzba scannera (zápasy so surebetom): producent ich môže chvíľu obnovovať
+častejšie, v rámci vlastného rozpočtu požiadaviek. Na kurzy ani ich časy nemá vplyv.
 
 Predvolene počúva len na 127.0.0.1. Pre druhý stroj nastav adresu aj `token` (hlavička X-Odds-Token);
 hodiny oboch strojov musia byť zosynchronizované (NTP) – dávka s časom posunutým o viac než
@@ -35,6 +39,32 @@ from .store import OddsStore
 log = logging.getLogger("surebet.ingestion")
 MAX_CLOCK_SKEW_SEC = 5.0
 MAX_PARALLEL = 8        # súbežne čítaných prúdov jedného adaptéra; zvyšok čaká, nie sčíta sa s timeoutom
+MAX_BOOST_IDS = 200     # zápasov v jednej spätnej väzbe boost (zvyšok sa zahodí)
+MAX_BOOST_BODY = 64 * 1024
+BOOST_TIMEOUT = (1.0, 2.0)     # spätná väzba je best-effort: visiaci producent nesmie zdržať sken
+BOOST_READ_SEC = 5.0           # celé telo POST do tohto času, inak 400 (pomalý klient nedrží vlákno)
+
+
+def _read_body(handler: BaseHTTPRequestHandler, size: int, limit: float) -> bytes | None:
+    """Presne `size` bajtov do celkového limitu `limit` s; inak None (neúplné/pomalé telo)."""
+    deadline, chunks, left = time.monotonic() + limit, [], size
+    try:
+        while left > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            handler.connection.settimeout(remaining)    # každé čítanie len so zvyškom času
+            try:
+                chunk = handler.rfile.read1(min(left, 1 << 16))
+            except OSError:                             # vrátane socket timeoutu
+                return None
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        handler.connection.settimeout(handler.timeout)
 
 
 def _spawn(calls: list, workers: int) -> list[Future]:
@@ -172,7 +202,9 @@ def read_changes(http, url: str, params: dict, headers: dict, timeout) -> tuple[
         return decode_changes(response)
 
 
-def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: str = "") -> ThreadingHTTPServer:
+def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: str = "",
+          boost=None) -> ThreadingHTTPServer:
+    """`boost(bookmaker, ids)` = spätná väzba scannera na POST /odds/v1/boost (None = endpoint neexistuje)."""
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -186,6 +218,29 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
             else:
                 return respond_http(self, store, url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
             _write_response(self, code, data)
+
+        def do_POST(self):
+            url = urlparse(self.path)
+            if token and not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
+                return _write_response(self, 403, {"error": "forbidden"})
+            if boost is None or url.path != PREFIX + "boost":
+                return _write_response(self, 404, {"error": "not_found"})
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if not 0 < size <= MAX_BOOST_BODY:
+                    raise ValueError("size")
+                raw = _read_body(self, size, BOOST_READ_SEC)
+                if raw is None:
+                    raise ValueError("body")
+                body = json.loads(raw)
+                book, ids = body["bookmaker"], body["fixtures"]
+                if not isinstance(book, str) or not isinstance(ids, list) \
+                        or not all(isinstance(i, str) and i for i in ids):
+                    raise ValueError("shape")
+            except (ValueError, KeyError, TypeError):
+                return _write_response(self, 400, {"error": "bad_request"})
+            boost(book, ids[:MAX_BOOST_IDS])
+            _write_response(self, 200, {"ok": True})
 
     if host not in ("127.0.0.1", "localhost", "::1") and not token:
         raise SystemExit("Export kurzov mimo localhost vyžaduje token.")
@@ -219,6 +274,10 @@ class RemoteAdapter(Adapter):
         self._known: dict[str, list[str]] = {}      # posledná úspešná ponuka /sources na endpoint
         self._error: str | None = None
         self._rounds = 0                            # dokončených prechodov prúdmi (pre `ready`)
+        self._boost_lock = threading.Lock()
+        # na producenta: posledná čakajúca množina (novšia prepíše staršiu) a budík jeho vlákna
+        self._boost_next: dict[str, list[str]] = {}
+        self._boost_wake: dict[str, threading.Event] = {}
 
     def _get(self, base: str, path: str, **params):
         r = self._http.get(base + path, params=params, headers=self._headers, timeout=self._timeout)
@@ -319,6 +378,39 @@ class RemoteAdapter(Adapter):
 
     def resync(self, source: str) -> None:
         self._cursor[source] = None
+
+    def boost(self, fixture_ids) -> None:
+        """Spätná väzba producentom (best-effort, na pozadí – sken na doručenie nečaká): chyba, visiaci producent
+        ani chýbajúci endpoint (brána, receiver) nič nemenia a nič sa nehromadí. Každý producent má vlastné vlákno:
+        requests aj pri allow_redirects=False číta telo 3xx, takže pomalý producent by inak zdržal ostatných."""
+        ids = sorted(fixture_ids)[:MAX_BOOST_IDS]
+        if not ids or getattr(self._http, "post", None) is None:   # testovací http klient nemusí vedieť POST
+            return
+        with self._boost_lock:
+            for base in self.urls:
+                self._boost_next[base] = ids
+                wake = self._boost_wake.get(base)
+                if wake is None:
+                    wake = self._boost_wake[base] = threading.Event()
+                    threading.Thread(target=self._boost_loop, args=(base, wake), daemon=True,
+                                     name=f"boost-{self.info.key}").start()
+                wake.set()
+
+    def _boost_loop(self, base: str, wake: threading.Event) -> None:
+        while True:
+            wake.wait()
+            wake.clear()
+            with self._boost_lock:
+                ids = self._boost_next.pop(base, None)
+            if not ids:
+                continue
+            try:
+                # telo odpovede sa nečíta (stream + close); bez presmerovaní: token ani ID zápasov nesmú odísť inam
+                self._http.post(base + PREFIX + "boost", json={"bookmaker": self.info.bookmaker, "fixtures": ids},
+                                headers=self._headers, timeout=BOOST_TIMEOUT, allow_redirects=False,
+                                stream=True).close()
+            except Exception as e:  # noqa: BLE001 – best-effort; vlákno nesmie skončiť, inak boost nemá konzumenta
+                log.debug("%s: boost %s zlyhal: %s", self.info.key, base, e)
 
     def status(self) -> dict:
         return {"remote": self.url, "error": self._error}
