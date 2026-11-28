@@ -126,7 +126,8 @@ class FixtureView:
     markets_endpoint: str | None        # 'detail' | 'overview' – kanál poslednej aplikovanej odpovede
     detail_at: float | None = None      # finished_at poslednej aplikovanej snímky detailu
     overview_at: float | None = None    # finished_at poslednej aplikovanej snímky overview
-    detail_scale: float = 0.0           # mierka platnosti detailu spolu s trhmi (refresh_interval(scale=…))
+    detail_scale: float = 0.0           # mierka platnosti detailu spolu s trhmi (refresh_interval(view=…))
+    overview_side: bool = False         # prehľad potvrdený ako vedľajší kanál popri detaile (kratšie pásmo platnosti)
 
 
 @dataclass
@@ -181,6 +182,9 @@ class _FixtureState:
     # pásmom: boost/nové zápasy platnosť potvrdeného kurzu nepredĺžia ani nezmenia token exportu; 0 = bez detailu
     detail_scale: float = 0.0
     overview_at: float | None = None
+    # rola prehľadu pri jeho potvrdení (vedľajší kanál = overview_tiers): platnosť kurzov prehľadu sa po skončení
+    # cooldownu 404 ani po zlyhanom probe detailu nemení (inak sa vypršané kurzy prehľadu vrátili do exportu)
+    overview_side: bool = False
     overview_started_at: float = -1.0
     overview_retry_at: float = 0.0
     overview_types: frozenset = frozenset()         # typy trhov, ktoré overview pre zápas kedy vrátilo
@@ -385,18 +389,19 @@ class PrematchEngine:
         """Konzistentná snímka PRE-MATCH zápasov (bez LIVE a iných druhov)."""
         with self._lock:
             out = [FixtureView(st.fixture, st.league, st.markets, st.markets_at, st.markets_endpoint,
-                               st.detail_at, st.overview_at, st.detail_scale)
+                               st.detail_at, st.overview_at, st.detail_scale, st.overview_side)
                    for st in self._fixtures.values() if st.fixture.kind == "PREMATCH"]
         out.sort(key=lambda v: (v.fixture.start_ms is None, v.fixture.start_ms or 0, v.fixture.id))
         return out
 
     def refresh_interval(self, fixture: Fixture, now: float, endpoint: str | None = None, hot: bool = True,
-                         scale: float | None = None) -> float:
+                         view: FixtureView | None = None) -> float:
         """Očakávaná perióda obnovy kanála `endpoint` (predvolene hlavného kanála zápasu), nikdy 0.
-        hot=False: základ pre max. vek kurzu – bez skrátenia boostom; detail s mierkou z času posledného úspešného
-        detailu (platnosť potvrdeného kurzu neskoršia zmena `fit_scale` nepredĺži; pásmo sa s blížiacim štartom
-        len skracuje ako pri pevných pásmach). `scale` = `FixtureView.detail_scale` tej istej snímky ako trhy
-        (živý stav sa medzi `views()` a týmto volaním môže zmeniť); bez potvrdeného detailu pevné pásmo (1)."""
+        hot=False: základ pre max. vek kurzu – bez skrátenia boostom a s parametrami z času potvrdenia: detail
+        s mierkou posledného úspešného detailu (bez detailu pevné pásmo, mierka 1), prehľad s rolou kanála pri jeho
+        potvrdení (neskoršia zmena `fit_scale` ani prepnutie hlavného kanála platnosť nepredĺži; pásmo sa
+        s blížiacim štartom len skracuje ako pri pevných pásmach). `view` = snímka `views()` s trhmi (živý stav
+        sa medzi `views()` a týmto volaním môže zmeniť); bez nej živý stav."""
         with self._lock:
             st = self._fixtures.get(fixture.id)
             if st is None or st.fixture is not fixture:
@@ -404,10 +409,15 @@ class PrematchEngine:
                                    prefer_overview_until=st.prefer_overview_until if st else 0.0,
                                    hot_until=st.hot_until if st else 0.0,
                                    change_rate=st.change_rate if st else None,
-                                   detail_scale=st.detail_scale if st else 0.0)
+                                   detail_scale=st.detail_scale if st else 0.0,
+                                   overview_side=st.overview_side if st else False)
             ep = endpoint or self._plan_unit_endpoint(st, now)[0]
             if not hot and ep == "detail":
-                return self._interval(st, ep, now, hot=False, scale=(st.detail_scale if scale is None else scale) or 1.0)
+                scale = view.detail_scale if view is not None else st.detail_scale
+                return self._interval(st, ep, now, hot=False, scale=scale or 1.0)
+            if not hot and ep == "overview":
+                side = view.overview_side if view is not None else st.overview_side
+                return self._interval(st, ep, now, hot=False, side=side)
             return self._interval(st, ep, now, hot=hot)
 
     def refresh_fixture(self, fixture_id: str) -> bool:
@@ -837,7 +847,8 @@ class PrematchEngine:
 
     def _capacity_rps(self, now: float, nominal: bool = False) -> float:
         """Odhad priepustnosti pruhu: min(1 / interval limitera, workers / latencia p50). Iba odhad pre plán.
-        nominal=True počíta s nastaveným `min_interval`: dočasné spomalenie po 429/503 sa do neho neráta."""
+        nominal=True počíta s nastaveným `min_interval` a latenciou úspešných čítaní: dočasné spomalenie po 429/503
+        ani timeouty výpadku sa do neho nerátajú (inak by `fit` natiahol pásma a s nimi max_age nových kurzov)."""
         cached = self._capacity
         if not nominal and cached is not None and now - cached[0] < CAPACITY_TTL_SEC:
             return cached[1]
@@ -846,7 +857,7 @@ class PrematchEngine:
         latency = DEFAULT_LATENCY_SEC
         metrics = getattr(self.http, "metrics", None)
         if callable(metrics):
-            p50 = (metrics(window=300.0).get("latency_ms") or {}).get("p50")
+            p50 = (metrics(window=300.0).get("latency_ok_ms" if nominal else "latency_ms") or {}).get("p50")
             if p50:
                 latency = p50 / 1000.0
         workers = min(self._workers, int(getattr(self.http, "max_in_flight", self._workers) or self._workers))
@@ -897,13 +908,15 @@ class PrematchEngine:
         return min(ADAPT_MAX, max(ADAPT_MIN, math.sqrt(median / st.change_rate)))
 
     def _interval(self, st: _FixtureState, endpoint: str, now: float, hot: bool = True,
-                  scale: float | None = None) -> float:
-        """Perióda obnovy kanála `endpoint` zápasu (s); hot=False ignoruje boost, `scale` nahradí `fit_scale`."""
+                  scale: float | None = None, side: bool | None = None) -> float:
+        """Perióda obnovy kanála `endpoint` zápasu (s); hot=False ignoruje boost, `scale` nahradí `fit_scale`,
+        `side` (prehľad ako vedľajší kanál) nahradí rolu podľa aktuálneho plánu."""
         cfg = self.cfg
         if cfg.mode == "max":
             return self._round_robin_sec()
-        main = self._plan_unit_endpoint(st, now)[0]
-        side = endpoint == "overview" and main == "detail"
+        if side is None:
+            side = self._plan_unit_endpoint(st, now)[0] == "detail"
+        side = side and endpoint == "overview"
         seconds = _tier(cfg.overview_tiers if side else cfg.tiers, st.fixture, now)
         if cfg.mode == "light":
             seconds *= 2.0
@@ -1735,6 +1748,7 @@ class PrematchEngine:
                         st.overview_types = frozenset(types)
                         st.overview_at, st.overview_started_at, st.overview_retry_at = (
                             o.finished_at, o.started_at, 0.0)
+                        st.overview_side = self._plan_unit_endpoint(st, o.finished_at)[0] == "detail"
                     new_counts = _market_counts(markets)
                     self._totals = _counts_shift(self._totals, st.counts, new_counts)
                     st.counts = new_counts

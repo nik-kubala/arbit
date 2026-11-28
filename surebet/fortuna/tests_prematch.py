@@ -1004,7 +1004,8 @@ def test_fit_scales_detail_tiers_to_budget():
     """fit: pri ponuke nad kapacitu sa pásma detailu natiahnu tak, aby plán (detail + štruktúra) vyšiel presne na
     kapacitu, pomer pásiem zostane (bližší zápas stále častejšie); pevné pásma trvalo prekračujú
     kapacitu (živý test 27. 11.: dopyt 4,77 pri 4 req/s). Pri malej ponuke najviac 2× rýchlejšie než pásma,
-    pri veľkej najviac FIT_MAX_SCALE× pomalšie; spomalenie po 429/503 plán (ani `max_age`) nenaťahuje."""
+    pri veľkej najviac FIT_MAX_SCALE× pomalšie; spomalenie po 429/503 ani timeouty výpadku plán (ani `max_age`)
+    nenaťahujú."""
     from surebet.fortuna.prematch import FIT_MAX_SCALE
     tid = "ufo:tour:test-f"
     near = int((T0 + 1800) * 1000)
@@ -1040,6 +1041,18 @@ def test_fit_scales_detail_tiers_to_budget():
     eng.http.interval = 8.0                             # adaptívne spomalenie po 429/503
     eng._fit = eng._capacity = None
     assert pair() == (i_near, i_far), pair()           # plán ani max_age sa výpadkom nenafúknu
+    eng.http.interval = 4.0
+    fake, clock = eng.http.session, eng.clock
+    clock.tick(301)                                    # úspešné čítania (latencia 0) mimo okna metriky 300 s
+    eng._fit = eng._capacity = None
+    base = pair()
+    fake.clock, fake.tick = clock, 5.0
+    for fid in ids[1:4]:                               # tri timeouty po 5 s: latencia p50 všetkých čítaní 5 s
+        fake.raise_exc[f"/markets/api/v1_0/fixture/{fid}/markets"] = requests.exceptions.Timeout
+        assert not eng.refresh_fixture(fid)
+    fake.tick = 0.0
+    eng._fit = eng._capacity = None
+    assert pair() == base, (pair(), base)              # nominálna kapacita z latencie úspešných čítaní
     eng, pair = run(True, 10.0)                         # 0,1 req/s: potreba by bola ~9× -> strop
     assert pair() == (120 * FIT_MAX_SCALE, 600 * FIT_MAX_SCALE), pair()
     assert eng.status()["schedule"]["overloaded"] is True
@@ -1418,8 +1431,9 @@ def test_detail_validity_fixed_at_confirmation():
 def test_overview_cooldown_expiry_reprobes_detail_after_earlier_detail():
     """Zápas s detailom, potom 404 (tu počas boostu) -> prehľad; po cooldown-e sa detail pýta hneď, aj keď od
     posledného detailu neuplynul interval (inak hlavný kanál nebol splatný a kurzy prehľadu vypršali). Zlyhaný probe
-    (500) je jednorazový: späť na prehľad s jeho pásmom (inak 500 každú minútu a kurzy prehľadu s krátkym pásmom
-    vedľajšieho kanála vypršali)."""
+    (500) je jednorazový: späť na prehľad s jeho pásmom (inak 500 každú minútu). Platnosť kurzov prehľadu ostáva
+    z role pri potvrdení: koniec cooldownu ju neskráti a zlyhaný probe nepredĺži (neoživí vypršané kurzy)."""
+    from ..bookmakers.fortuna.adapter import FortunaAdapter
     tid, fid = "ufo:tour:test-c", "ufo:mtch:test-c1"
     full = [_market(f"ufo:mkt:{fid}-{i:02d}", fid, name=f"Trh {i}", market_type=f"ufo:mtyp:0w-{i:02d}")
             for i in range(5)]
@@ -1439,12 +1453,18 @@ def test_overview_cooldown_expiry_reprobes_detail_after_earlier_detail():
     eng.run_cycle(clock.t + 10)                        # boost -> detail splatný -> 404 -> prehľad
     assert fake.paths().count(detail) == 2
     assert {v.fixture.id: v for v in eng.views()}[fid].markets_endpoint == "overview"
+    adapter = FortunaAdapter(eng, clock=clock, threads=False)
+    overview_age = lambda: adapter._ages({v.fixture.id: v for v in eng.views()}[fid], clock.t)["overview"]
+    valid = overview_age()
+    assert valid == 7200, valid                        # potvrdený ako hlavný kanál: 2 × 3 600
     fake.detail[fid] = 500
     clock.tick(600)                                    # boost aj cooldown vypršali, od detailu len ~630 s z 3 600
+    assert overview_age() == valid
     eng.run_cycle(clock.t + 10)                        # jednorazový probe -> 500
     assert fake.paths().count(detail) == 3
     fx = {v.fixture.id: v for v in eng.views()}[fid].fixture
-    assert eng.refresh_interval(fx, clock.t, "overview", hot=False) == 3600   # prehľad je znova hlavný kanál
+    assert eng.refresh_interval(fx, clock.t, "overview") == 3600   # plán: prehľad je znova hlavný kanál
+    assert overview_age() == valid
     clock.tick(120)
     eng.run_cycle(clock.t + 10)
     assert fake.paths().count(detail) == 3             # bez opakovania po MARKET_RETRY_SEC

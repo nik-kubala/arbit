@@ -48,8 +48,9 @@ Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z ver
    plán využil celý rozpočet (kapacita − štruktúra − prehľad/boost): pri veľkej ponuke sa všetky intervaly
    natiahnu (bez trvalého preťaženia a hodinového čakania vzdialených zápasov), pri malej skrátia najviac 2×.
    Natiahnutie je najviac 4× (`FIT_MAX_SCALE`; nad tým `overloaded` ako pri pevných pásmach) a počíta sa z
-   nominálneho tempa `FORTUNA_MIN_INTERVAL`, nie z adaptívneho spomalenia po 429/503: výpadok nesmie predĺžiť
-   platnosť starých kurzov. `max_age` detailu = 2 × aktuálne pásmo × mierka uložená pri jeho potvrdení
+   nominálneho tempa `FORTUNA_MIN_INTERVAL` a latencie úspešných čítaní, nie z adaptívneho spomalenia po
+   429/503 ani z timeoutov: výpadok nesmie predĺžiť platnosť starých kurzov. `max_age` detailu = 2 ×
+   aktuálne pásmo × mierka uložená pri jeho potvrdení
    (najmenej 1) a odovzdaná v tej istej snímke ako trhy (`FixtureView.detail_scale`): boost iných zápasov
    ani nové zápasy už potvrdený kurz neoživia ani nezmenia token exportu a rýchlejšia obnova pri malej ponuke
    platnosť nesprísni pod pevné pásmo. Zápas bez potvrdeného detailu má pevné pásmo (mierka 1). Pomer pásiem
@@ -63,7 +64,9 @@ Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z ver
    `light` = len prehľad a 2× dlhšie intervaly, `max` = dokola všetko podľa reálnej kapacity.
    Detail 404/neplatná odpoveď → jednorazovo prehľad, detail sa skúsi znova po `detail_reprobe_sec`
    (30 min) jedným pokusom; zlyhaný pokus vráti zápas na prehľad na ďalších 30 min (prehľad je jeho
-   hlavný kanál s vlastným pásmom). Jedna chyba už zápas natrvalo nezúži na hlavné trhy.
+   hlavný kanál s vlastným pásmom). Jedna chyba už zápas natrvalo nezúži na hlavné trhy. Platnosť kurzov
+   prehľadu sa ráta z jeho úlohy pri potvrdení (hlavný kanál / bočný popri detaile,
+   `FixtureView.overview_side`): koniec cooldownu ani zlyhaný pokus o detail ju nepredĺžia.
 6. Kurz pre scanner: len do `FORTUNA_MAX_AGE_FACTOR` × interval kanála, z ktorého trh pochádza; čas =
    odpoveď, ktorá ho priniesla. Pred odoslaním surebetu so starším kurzom (`INGEST_VERIFY_AGE_SEC`)
    1 request na čerstvé trhy (len pri adaptéri v procese; vzdialený export `INGEST_REMOTE` nemá `refresh`,

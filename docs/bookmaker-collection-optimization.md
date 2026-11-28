@@ -32,28 +32,32 @@ Rozlišujeme: **živé** = merania 25./27. 11. na serveri, **záznam** = HAR/fix
 
 ### Zmeny
 - `fit` (predvolene zapnuté): pásma detailu sa násobia spoločným faktorom tak, aby detail + štruktúra
-  vyšli na nominálnu kapacitu pruhu; 0,5×–4× pásiem, z `FORTUNA_MIN_INTERVAL`, nie z adaptívneho spomalenia
-  (inak by výpadok predĺžil `max_age` a staré kurzy by ostali použiteľné – zachytené simuláciou 503).
+  vyšli na nominálnu kapacitu pruhu; 0,5×–4× pásiem, z `FORTUNA_MIN_INTERVAL` a latencie úspešných čítaní,
+  nie z adaptívneho spomalenia ani timeoutov (inak by výpadok predĺžil `max_age` a staré kurzy by ostali
+  použiteľné – zachytené simuláciou 503 a testom s tromi timeoutmi).
 - Nový tvar pásiem 180/400/900/1 800 s (najlepší alebo rovnaký vážený podiel zastaraných kurzov v oboch
   rozloženiach).
 - Jedna chyba detailu (404 / nie zoznam) už natrvalo nezúži zápas na 3 trhy prehľadu – detail sa znovu
   skúsi po `detail_reprobe_sec` (30 min) jedným pokusom; zlyhaný pokus vráti zápas na prehľad ako hlavný
   kanál (s jeho pásmom), nie na opakovanie detailu každú minútu.
-- Platnosť (`max_age`) detailu sa počíta z mierky `fit` v čase posledného úspešného detailu, uloženej
-  v tej istej snímke (`FixtureView.detail_scale`) ako trhy: neskoršia zmena mierky (boost, katalóg) ju
-  nepredĺži ani nezmení exportný token. Zápas bez potvrdeného detailu má pevné pásmo (mierka 1).
+- Platnosť (`max_age`) sa počíta z rozvrhu v čase potvrdenia, uloženého v tej istej snímke ako trhy:
+  detail z mierky `fit` (`FixtureView.detail_scale`), prehľad z jeho úlohy (hlavný kanál / bočný popri
+  detaile, `FixtureView.overview_side`). Neskoršia zmena mierky (boost, katalóg) ani zlyhaný pokus o detail
+  ju nepredĺžia ani nezmenia exportný token. Zápas bez potvrdeného detailu má pevné pásmo (mierka 1).
 - Ohraničená diagnostika v `status()`: `refresh_gap_sec` podľa pásma, `queue_delay_sec`,
   `first_detail_wait_sec` (posledných 4 096), `schedule.fit_scale`.
 - `boost()` má strop 25 % kapacity (4 req/s → 30 zápasov). Scanner na serveri (`RemoteAdapter`) boost
   doteraz neposielal vôbec; nový `POST /odds/v1/boost` (token, ≤200 ID, 64 KiB, čítanie ≤5 s) ho doručí
   producentovi na pozadí (posledná množina vyhráva, scan nečaká, každý producent má vlastné vlákno –
-  pomalý producent nezdrží ostatných). Brána a receivery vracajú 404 – bez vplyvu.
+  pomalý producent nezdrží ostatných; `RemoteAdapter.stop()` vlákna ukončí). Brána a receivery vracajú
+  404 – bez vplyvu.
 
 ### Simulácia pri 4 req/s (3 h, ustálená posledná hodina)
 Kalibrácia „starého“ kódu proti živému testu: 3,95 vs 3,90 req/s, prvé pokrytie 870 vs 893 s, užitočná
 obnova 0,11 vs ~0,10. Zmeny kurzov sú Poissonov **predpoklad** (benchmock), nie meranie; vážený podiel
 zastaraných = váhovaný rýchlosťou zmien. Nástroj `surebet/fortuna/schedsim.py`, posledný beh vrátane
-opráv z druhej recenzie.
+opráv z tretej recenzie; pokrytie a prechody sa merajú voči celej ponuke simulovaného sveta (aj zápasom,
+ktoré plánovač ešte neobjavil), počty požiadaviek zahŕňajú aj odpovede 503.
 
 | Beh | req/s | vek p50/p95/max s | zastarané % (vážené) | medián obnovy <1 h / 1–6 h / 6–24 h / >24 h s |
 |---|---|---|---|---|
@@ -68,7 +72,9 @@ opráv z druhej recenzie.
 | starý, výpadok 10 min (503) | 3,29 | 850 / 2 938 / 3 925 | 9,7 (12,8) | 173 / 399 / 1 164 / 3 611 |
 | nový, výpadok 10 min (503) | 3,23 | 728 / 1 834 / 2 248 | 8,1 (12,6) | 218 / 485 / 1 068 / 2 031 |
 
-Prvé úplné pokrytie detailov 870 s (polovičná ponuka 480 s) vo všetkých behoch. Nepoužiteľné (vek >
+Prvé úplné pokrytie detailov (celá ponuka pri štarte) 870 s (polovičná ponuka 480 s) vo všetkých behoch.
+Úplný prechod celej ponuky existujúcej na jeho začiatku: starý kód 4 100–4 700 s, nový 1 900–2 100 s,
+pásma 240/450/900/1 500 1 500–1 950 s, `max` 780–1 110 s. Nepoužiteľné (vek >
 `max_age`) 0 v ustálenom stave bez výpadku. Výpadok: starý aj nový kód rovnako fail-closed (priemerne
 ~150 kurzov mimo `max_age` v hodnotenom okne) – `fit` beží z nominálnej kapacity, takže spätné pauzy
 platnosť nepredĺžia. Pásma 240/450/900/1 500 sú lepšie nevážene, predvolené 180/400/900/1 800 vážene

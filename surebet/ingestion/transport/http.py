@@ -168,6 +168,7 @@ class PoliteHTTP:
             "mb_per_sec_wire": round(wire / span / 2**20, 4),
             "mb_per_sec_body": round(body / span / 2**20, 4),
             "latency_ms": percentiles(lat),
+            "latency_ok_ms": percentiles(s[1] * 1000 for s in samples if s[5] == "ok"),
             "by_endpoint": {ep: {"count": len(v), **percentiles((x[1] * 1000 for x in v), (50, 95)),
                                  "bytes_wire": sum(x[2] for x in v), "bytes_body": sum(x[3] for x in v)}
                             for ep, v in sorted(by_ep.items())},

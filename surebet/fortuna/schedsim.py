@@ -401,13 +401,18 @@ def simulate(policy: str, hours: float = 3.0, seed: int = 1, rate_scale: float =
         weight_stale = weight = 0.0
         unusable = uncovered = eligible = 0
         oldest_gap = 0.0
-        for fid, st in eng._fixtures.items():
-            fx = world.fixtures.get(fid)
-            if fx is None or st.fixture.kind != "PREMATCH" or not world.visible(fx, t):
+        mark = T0 if pass_mark is None else pass_mark
+        pending = 0                                # ponuka sveta pri `mark` ešte bez detailu od `mark`
+        # Meria sa voči celej ponuke sveta, nie len zápasom, ktoré planner už pozná (neobjavené = nepokryté).
+        for fid, fx in world.fixtures.items():
+            if not world.visible(fx, t):
                 continue
+            st = eng._fixtures.get(fid)
             eligible += 1
+            done = st is not None and st.detail_at is not None
+            pending += fx.created <= mark and (not done or st.detail_at < mark)
             band = BAND_NAMES[band_of((fx.start - t) / 3600.0)]
-            if st.detail_at is None:
+            if not done:
                 uncovered += 1
                 oldest_gap = max(oldest_gap, t - max(fx.created, T0))
                 continue
@@ -422,13 +427,13 @@ def simulate(policy: str, hours: float = 3.0, seed: int = 1, rate_scale: float =
             max_age = 2.0 * max(60.0, eng.refresh_interval(st.fixture, t, "detail", hot=False))
             unusable += age > max_age
         all_ages = [a for v in ages.values() for a in v]
-        if first_cover is None and eligible and not uncovered:
-            first_cover = t
-            pass_mark = t
-        elif pass_mark is not None and not uncovered and all(
-                (st.detail_at or 0) >= pass_mark for fid, st in eng._fixtures.items()
-                if fid in world.fixtures and st.fixture.kind == "PREMATCH" and world.visible(world.fixtures[fid], t)):
-            passes.append(t)
+        # Prechod = celá ponuka existujúca na jeho začiatku má detail novší ako začiatok; príchody počas
+        # prechodu patria do ďalšieho (inak by pri ~170 príchodoch/h úplné pokrytie nenastalo nikdy).
+        if eligible and not pending:
+            if first_cover is None:
+                first_cover = t
+            else:
+                passes.append(t)
             pass_mark = t
         samples.append({
             "t": round(t - T0, 1), "eligible": eligible, "uncovered": uncovered,
@@ -474,7 +479,7 @@ def simulate(policy: str, hours: float = 3.0, seed: int = 1, rate_scale: float =
     gaps = list(intervals.values())
     every = [x for v in gaps for x in v]
     calls = dict(world.calls)
-    total = sum(v for k, v in calls.items() if k != "down")
+    total = sum(calls.values())                    # aj 503 počas výpadku: minuli slot limitera
     structure = sum(calls.get(k, 0) for k in ("sports", "tournaments", "matches"))
     tail = [s for s in samples if s["t"] >= (hours * 3600) - 3600]   # posledná hodina = ustálený stav
     return {

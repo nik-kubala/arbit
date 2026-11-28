@@ -195,10 +195,9 @@ class FortunaAdapter(Adapter):
         return Health(True, state, (), HEALTH_TTL)
 
     def _max_age(self, view, now: float, endpoint: str) -> float:
-        """Rovnaké pravidlo ako starý provider: 2 × interval obnovy kanála, bez skrátenia boostom; mierka detailu
-        z tej istej snímky ako trhy (nový detail medzi `views()` a týmto výpočtom nesmie predĺžiť starý kurz)."""
-        interval = self._engine.refresh_interval(view.fixture, now, endpoint, hot=False,
-                                                 scale=getattr(view, "detail_scale", None))
+        """Rovnaké pravidlo ako starý provider: 2 × interval obnovy kanála, bez skrátenia boostom; parametre platnosti
+        z tej istej snímky ako trhy (nový detail/prehľad medzi `views()` a týmto výpočtom nesmie predĺžiť starý kurz)."""
+        interval = self._engine.refresh_interval(view.fixture, now, endpoint, hot=False, view=view)
         return self.max_age_factor * max(60.0, float(interval))
 
     def _prematch_batch(self, status: dict, now: float) -> Batch:

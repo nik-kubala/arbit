@@ -1014,7 +1014,7 @@ class FakeEngine:
     def views(self):
         return list(self._views)
 
-    def refresh_interval(self, fixture, now, endpoint=None, hot=True, scale=None):
+    def refresh_interval(self, fixture, now, endpoint=None, hot=True, view=None):
         assert hot is False, "max. vek kurzu nesmie sprísniť boost"
         return self.intervals.get(endpoint, self.interval)
 

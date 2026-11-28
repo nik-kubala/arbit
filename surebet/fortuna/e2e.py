@@ -65,7 +65,7 @@ class _IdleEngine:
         return {"state": "OK", "complete": False, "coverage": {}, "sports": {}, "tournaments": {},
                 "fixtures": {}, "markets": {}}
 
-    def refresh_interval(self, fixture, now, endpoint=None, hot=True, scale=None):
+    def refresh_interval(self, fixture, now, endpoint=None, hot=True, view=None):
         return 3600.0
 
     def refresh_fixture(self, fixture_id):
