@@ -505,26 +505,23 @@ Namerané (2 h PREMATCH trial na tomto serveri, 50ee906): Fortuna 719 MB špičk
 Tipos 1,5 GB / 6 CPU-min, scanner 1,2 GB / ~54 % jadra, dashboard ~2,06 GB, história 1,3 MB/min.
 Historicky (Windows, docs/bet365-cdp.md): Bet365 Chrome 4 okná ≈ 3 jadrá, 3,4 → 6,6 GB za 40 min.
 
-Limity v jednotkách (`MemoryHigh`/`MemoryMax`/`CPUQuota`): browser@bet365 3G/5G/150 %, @prematch 3G/5G/300 %,
-@tipsport-live 1,5G/2,5G/100 %, xvfb@ –/1G, automat@ 512M/1G, brána 2G/3G, receivery 512M/1G,
-Fortuna 1,5G/2,5G, Tipos 4G/5G, scanner 2G/3G, Inspector 3G/4G, monitor 256M/512M.
-Všetky služby majú `MemorySwapMax=0` a `CPUWeight=20`: živý test 25. 11. ukázal, že Tipos pri štarte
-narazí na `MemoryHigh=2G` (2,2 GB), cgroup sa začne swapovať (5–8 tis. strán/s) a dusí cudzie záťaže
-hostiteľa. Bez swapu služba radšej narazí na `MemoryMax` (OOM → reštart) a pri zaťaženom CPU ustúpi
-cudzím službám.
+Služby Surebet nemajú vlastné stropy `CPUQuota`, `MemoryHigh` ani `MemoryMax`.
+`CPUWeight=20` dáva výpočtovým službám nižšiu prioritu než službám s predvolenou váhou 100,
+ale neobmedzuje využitie voľných jadier. `MemorySwapMax=0` bráni swapovaniu týchto služieb.
+Stráž zastaví zber aj scanner pri voľnej RAM pod 12 GiB, host CPU PSI `some avg10` ≥ 20 %,
+memory PSI `some avg10` ≥ 1 %, novom swap-oute alebo chybe merania. Inspector a monitor ostanú bežať.
 
 Na `proxmox2` pri štarte PREMATCH v novembri 2026 Chromium spotrebovalo približne 10 CPU-sekúnd
 za necelých 7 sekúnd. Kvóta 150 % spôsobila čakanie rendererov aj pri voľných jadrách.
 Izolovaný A/B test skutočných systemd služieb s lokálnymi dátami a umelou záťažou troch kariet
 zopakoval STOP pri host CPU PSI 24,57 %. Pri rovnakom teste s kvótou 300 % dosiahlo host CPU PSI
 najviac 7,03 % a dáta všetkých piatich dostupných zdrojov prešli do Inspectora a scannera.
-Vyššia kvóta platí iba pre Chromium PREMATCH; váha CPU, poradie štartu a prahy stráže sa nemenia.
-Test neoveruje zaťaženie aktuálnych stránok stávkoviek.
+Ide o historický test pred odstránením kvót, nie o meranie reálnej prevádzky bez kvót.
 
-**Odhad** (nie meranie) plnej prevádzky: 8–14 GB RAM a 3–4 jadrá v ustálenom stave; súčet všetkých
-`MemoryMax` (~33 GB) prevyšuje voľnú pamäť hostiteľa (31 GiB, z toho 16–19 GB cudzie záťaže), preto
-zapínaj zdroje postupne podľa etáp nižšie a sleduj `MemoryPeak` v Prevádzke. Disk: história Inspectora
-≤ 256 MB/stávkovku a 7 dní, pod 1 GB voľna sa nezapisuje; profily prehliadačov 0,5–2 GB každý (odhad).
+**Odhad** (nie meranie) plnej prevádzky: 8–14 GB RAM a 3–4 jadrá v ustálenom stave.
+Pri pridávaní zdrojov sleduj `MemoryPeak` v Prevádzke a rezervu pamäte hostiteľa.
+Disk: história Inspectora ≤ 256 MB/stávkovku a 7 dní, pod 1 GB voľna sa nezapisuje;
+profily prehliadačov 0,5–2 GB každý (odhad).
 
 ## Logy a disk
 

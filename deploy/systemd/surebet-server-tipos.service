@@ -32,11 +32,8 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ReadWritePaths=/var/lib/surebet-server/tipos /var/lib/surebet-server/locks
-MemoryHigh=4G
-MemoryMax=5G
 MemorySwapMax=0
 CPUWeight=20
-CPUQuota=100%
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 

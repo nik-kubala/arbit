@@ -30,12 +30,8 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ReadWritePaths=/var/lib/surebet-server/scanner
-MemoryHigh=2G
-MemoryMax=3G
 MemorySwapMax=0
 CPUWeight=20
-CPUQuota=100%
-CPUQuotaPeriodSec=100ms
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 

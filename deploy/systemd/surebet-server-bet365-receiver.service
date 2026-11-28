@@ -29,11 +29,8 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ReadWritePaths=/var/lib/surebet-server/receivers/bet365 /var/lib/surebet-server/locks
-MemoryHigh=512M
-MemoryMax=1G
 MemorySwapMax=0
 CPUWeight=20
-CPUQuota=100%
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 
