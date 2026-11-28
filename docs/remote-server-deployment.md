@@ -263,6 +263,8 @@ ssh proxmox2
 Na serveri ako root skontroluj revíziu, dostupný výkon a stav zdrojov. Kľúče tempa sú v
 `/var/lib/surebet-server/automat/prematch/config.json`; pre tento host majú byť všetky štyri `1`.
 Fortuna využíva existujúci rozpočet 4 HTTP požiadavky/s (minimálny odstup 0,25 s).
+Nové tempo nad týmito hodnotami neaktivuj bez doloženého oprávnenia pre zdroj a režim.
+Význam stropov a metriky Inspectora sú v [samostatných tempách](adaptive-bookmaker-rates.md).
 
 ```bash
 surebet-release releases
@@ -281,8 +283,8 @@ systemctl show surebet-server-{inspector,scanner}.service \
   -p CPUQuotaPerSecUSec -p CPUQuotaPeriodUSec -p MemoryHigh -p MemoryMax -p MemorySwapMax
 ```
 
-Pri štarte zvoľ dostupný PREMATCH: Fortuna, Tipos, Niké, DOXXbet a Stake. Bet365 je voliteľná
-referencia; automat sa tu pred prvým štartom vypne, aby nepristupoval k prihláseniu bez operátora.
+Pri štarte zvoľ dostupný PREMATCH: Fortuna, Tipos, Niké a Stake. DOXXbet ponechaj vypnutý.
+Bet365 je voliteľná referencia; automat sa pred štartom vypne, aby nepristupoval k prihláseniu bez operátora.
 Chance (`denied`, 403), Synottip (`auth_required`, 401) a Tipsport (`rate_limited`, 429)
 neobnovuj. Chance je len pomocný kanál Tipsportu. Príkaz `apply` zámerne vypíše existujúce odmietnutia.
 
@@ -290,7 +292,7 @@ Z Macu spusti všetko jedným príkazom (po kontrole vyššie):
 
 ```bash
 ssh proxmox2 'surebetctl core on &&
-  surebetctl disable bet365 &&
+  surebetctl disable bet365 doxxbet &&
   surebetctl collection on &&
   surebetctl apply &&
   surebetctl scanner on &&

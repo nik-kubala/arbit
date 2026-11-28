@@ -122,6 +122,18 @@ def test_routing_and_export() -> None:
         assert "fakebook" not in plan["disabled"]
 
 
+def test_status_uses_observation_time() -> None:
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, clock)
+        address = "https://fake.example/__surebet_state"
+        for at, rps in [(clock.t - 130, 0.75), (clock.t - 140, 1.0)]:
+            assert gw.ingest([{"url": address, "captured_at": at, "data": {"rps": rps}}])["accepted"] == 1
+        st = gw.status()["sites"]["fakebook"]
+        assert st["collector_state_at"] == clock.t - 130
+        assert st["collector_state"]["rps"] == 0.75
+
+
 def test_blocked_persists_and_operator_wins() -> None:
     clock = _Clock()
     with tempfile.TemporaryDirectory() as tmp:
@@ -556,6 +568,7 @@ def test_http_limits_and_denial_persistence() -> None:
 
 def run() -> None:
     test_routing_and_export()
+    test_status_uses_observation_time()
     test_blocked_persists_and_operator_wins()
     test_silent_and_resync()
     test_chance_aux()

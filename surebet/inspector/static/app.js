@@ -367,7 +367,7 @@ function renderOpsBody(d) {
     const rej = Object.entries(c.rejected || {}).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(", ");
     const cs = c.collector_state || {};
     const csLine = Object.entries(cs).slice(0, 6).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", ");
-    return `<tr><td class="mono">${esc(c.name || "")}</td><td>${esc(c.site || c.automat || "")}</td>
+    return `<tr><td class="mono">${esc(c.name || "")}</td><td>${esc(c.site || c.automat || "")}${c.parent ? `<div class="dim">kanál ${esc(c.parent)}</div>` : ""}</td>
       <td><b>${esc(c.state || (c.reachable ? "dostupný" : c.reachable === false ? "nedostupný" : "–"))}</b>${c.reason ? `<div class="dim">${esc(c.reason)}</div>` : ""}${c.error ? `<div class="down">${esc(c.error)}</div>` : ""}</td>
       <td class="mono">${c.last_accept_at ? agoEl(c.last_accept_at, "") : (c.last_upload_at ? agoEl(c.last_upload_at, "") : "–")}</td>
       <td class="num mono">${esc(c.accepted ?? c.uploads ?? "–")}<div class="dim">${esc(c.items ?? "")}</div></td>
@@ -378,14 +378,36 @@ function renderOpsBody(d) {
     <td>${m.ingesting ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${m.available ? '<span class="tag ok">dostupný</span>' : '<span class="tag bad">nedostupný</span>'}${(m.reasons || []).length ? `<div class="dim">${esc(m.reasons.join(" · "))}</div>` : ""}</td>
     <td class="num mono">${esc(m.fixtures ?? 0)}<div class="dim">${esc(m.prematch ?? 0)} PRE · ${esc(m.live ?? 0)} LIVE · pre arbitráž ${esc(m.eligible ?? 0)}</div></td>
     <td class="num mono">${esc(m.markets ?? 0)}<div class="dim">výberov ${esc(m.selections ?? 0)}</div></td>
-    <td class="mono">${m.last_batch ? agoEl(m.last_batch, "") : "–"}</td></tr>`).join("");
+    <td class="mono">${m.last_batch ? agoEl(m.last_batch, "") : "–"}</td>
+    <td class="num mono">${m.odds_freshness ? [m.odds_freshness.age_lt_30, m.odds_freshness.age_lt_120, m.odds_freshness.age_lt_600, m.odds_freshness.age_gte_600].map(esc).join(" / ") : "–"}
+    <div class="dim">${m.odds_freshness ? `${esc(m.odds_freshness.expired)} exp. · ${esc(m.odds_freshness.unknown)} bez času` : ""}</div></td></tr>`).join("");
   const conf = (d.conflicts || []).map((c) => `<div><b>${esc(c.kind)}</b> · ${esc(c.bookmaker)} · <span class="mono">${esc(c.conflict || c.mode || "")}</span> <span class="dim">${esc(c.duplicate_export || c.owner_export || (c.sources || []).join(", "))}</span></div>`).join("");
   const counts = (d.ingestion && d.ingestion.per_source && Object.values(d.ingestion.per_source).map((p) => `<tr><td><b>${esc(p.bookmaker)}</b></td><td class="mono">${esc(p.source)}</td><td class="mono">${esc((p.sports || []).join(", "))}</td><td class="num mono">${esc(p.fixtures)} z. · ${esc(p.markets)} trhov · ${esc(p.selections)} výberov</td><td class="mono">odmietnuté: ${esc(p.rejected_batches)}/${esc(p.rejected_fixtures)}/${esc(p.rejected_markets)}</td><td class="mono">${p.last_batch ? agoEl(p.last_batch, "") : "–"}</td></tr>`).join("")) || "";
   const apps = (d.ops || []).map((o) => `<div><span>${esc(o.name)}</span><b>${o.reachable ? '<span class="up">dostupný</span>' : o.reachable === false ? `<span class="down">nedostupný</span> ${esc(o.error || "")}` : "–"}</b></div>`).join("");
+  const pct = (v) => (typeof v === "number" ? `${Math.round(v * 100)} %` : "–");
+  const nf = (v, d = 2) => (typeof v === "number" ? String(Math.round(v * 10 ** d) / 10 ** d) : "–");
+  const rateRows = ((d.rates && d.rates.entries) || []).map((r) => {
+    const lat = r.latency_ms || {}, alloc = r.allocation || {}, wl = r.workload || {};
+    const recent = (r.adjustments || []).slice(-4).map((a) => esc(a.reason || "?")).join(", ");
+    const last = r.last_adjustment ? `${fmtT(r.last_adjustment.at)} ${esc(r.last_adjustment.reason || "")}` : "–";
+    return `<tr><td><b>${esc(r.bookmaker || "–")}</b><div class="dim">${esc(r.producer || "–")} · ${esc(r.transport)}${r.auxiliary ? ` · kanál ${esc(r.parent || "")}` : ""}${r.path ? ` · ${esc(r.path)}` : ""}</div></td>
+      <td>${r.mode === "passive" ? '<span class="tag">pasívne</span>' : '<span class="tag ok">adaptívne</span>'}</td>
+      <td class="num mono">${nf(r.current_rps)} / ${nf(r.initial_rps)} / ${nf(r.adaptive_ceiling_rps)} / ${nf(r.hard_max_rps)}<div class="dim">teraz / štart / adaptívny strop / tvrdý strop · merané ${nf(r.observed_rps)}/s</div></td>
+      <td class="num mono">${pct(r.utilization)}<div class="dim">${pct(r.success_rate)} ok · ${pct(r.error_rate)} chyby</div></td>
+      <td class="num mono">${nf(lat.p50, 0)} / ${nf(lat.p95, 0)} ms</td>
+      <td class="num mono">${esc(alloc.discovery ?? "–")} / ${esc(alloc.refresh ?? "–")}<div class="dim">${wl.pending != null || wl.overdue != null ? `${esc(wl.pending ?? "–")} čaká · ${esc(wl.overdue ?? "–")} po lehote` : `${esc(wl.demand ?? "–")} dopyt · ${esc(wl.requests ?? "–")} požiadaviek`}</div></td>
+      <td class="mono">${r.backoff_until ? `⛔ do ${fmtT(r.backoff_until)}` : "—"}<div class="dim">${last}${recent ? ` · ${recent}` : ""}</div></td>
+      <td class="mono">${r.stale ? '<span class="tag stale">stale</span>' : '<span class="dim">čerstvé</span>'}<div class="dim">${r.observed_at ? agoEl(r.observed_at, "") : "bez času"}</div></td></tr>`;
+  }).join("");
+  const fr = (d.rates && d.rates.freshness) || {};
+  const freshLine = fr.total == null ? "" : `<p class="note">Hlásenia tempa: ${esc(fr.total)} · ${esc(fr.fresh ?? 0)} fresh · ${esc(fr.stale ?? 0)} stale · ${esc(fr.unknown ?? 0)} bez času (stale po ${esc(fr.stale_after ?? "–")} s). Vek: ${(fr.buckets || []).map((b) => `${esc(b.lt != null ? `<${b.lt}` : `≥${b.gte}`)} s: ${esc(b.n)}`).join(" · ")}${d.rates && d.rates.truncated ? " · zoznam je skrátený" : ""}</p>`;
   el.innerHTML = `<div class="card"><h3>Prevádzka (statusové endpointy --ops)</h3>${apps || '<p class="note">Žiadny --ops endpoint nakonfigurovaný.</p>'}
     ${d.ops && d.ops.length ? `<table class="tbl" style="margin-top:8px"><tr><th>Endpoint</th><th>Stránka/automat</th><th>Stav</th><th>Posledný upload/accept</th><th class="num">Prijaté</th><th>Odmietnuté / stav</th></tr>${collectors || '<tr><td colspan="6" class="dim">brána nehlási žiadne stránky/automaty</td></tr>'}</table>` : ""}</div>
-    <div class="card"><h3>Zdroje (príjem kurzov)</h3><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Posledná dávka</th></tr>${srcRows || '<tr><td colspan="6" class="dim">žiadny zdroj</td></tr>'}</table>
+    <div class="card"><h3>Zdroje (príjem kurzov)</h3><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Posledná dávka</th><th class="num">Vek otvorených trhov<br>&lt;30 / 30–119 / 120–599 / ≥600 s</th></tr>${srcRows || '<tr><td colspan="7" class="dim">žiadny zdroj</td></tr>'}</table>
     ${counts ? `<table class="tbl" style="margin-top:8px"><tr><th>Stávkovka</th><th>Zdroj</th><th>Športy</th><th class="num">Zápasy · trhy · výbery</th><th>Odmietnuté dávky/zápasy/trhy</th><th>Posledná dávka</th></tr>${counts}</table>` : ""}</div>
+    <div class="card"><h3>Tempo zberu (adaptívne / pasívne)</h3><p class="note">Údaje pochádzajú z hlásení zberačov; pasívny režim nemá učenie tempa, preto sú adaptívne polia N/A. Stale = hlásenie staršie než ${esc((d.rates && d.rates.freshness && d.rates.freshness.stale_after) ?? "–")} s.</p>
+    ${freshLine}
+    <table class="tbl"><tr><th>Stávkovka / producent</th><th>Režim</th><th class="num">Tempo /s</th><th class="num">Vyťaženie</th><th class="num">Latencia</th><th class="num">Objav/obnova · front</th><th>Backoff · dôvody</th><th>Stav hlásenia</th></tr>${rateRows || '<tr><td colspan="8" class="dim">zberače nehlásia tempo</td></tr>'}</table></div>
     <div class="card"><h3>Konflikty producentov</h3>${conf || '<p class="note">Žiadny duplicate_producer ani multiple_producers.</p>'}</div>
     <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>`;
 }

@@ -1976,24 +1976,88 @@ def test_equivalence_with_legacy_source():
     assert (compared, keys) == (68, 846), (compared, keys)
 
 
+def test_native_rate_demand_and_split():
+    """PREMATCH dávka a LIVE zoznam hlásia tlak len pri skutočnom prekročení svojho intervalu."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(clock=clock)
+
+    class Recorder:
+        def __init__(self):
+            self.flags: list[tuple[bool, int, int]] = []
+
+        def set_demand(self, flag: bool, *, pending: int = 0, overdue: int = 0) -> None:
+            self.flags.append((flag, pending, overdue))
+
+    client.http, client.live_http = Recorder(), Recorder()
+    adapter = adapter_for(client, clock, cycle_sec=180, live_sec=3)
+    adapter.cycle()
+    assert len(client.http.flags) == 1 and client.http.flags[0][0] is False and client.http.flags[0][2] == 0
+    categories = client.categories
+
+    def slow_categories():
+        clock.t += 200
+        return categories()
+
+    client.categories = slow_categories
+    events = client.events
+
+    def flaky_events(category, games, top, skip):
+        if category == "31":
+            raise api.ApiError("test: šport zlyhal")
+        return events(category, games, top, skip)
+
+    client.events = flaky_events
+    adapter.cycle()
+    assert client.http.flags[-1][0] is True and client.http.flags[-1][2] > 0
+
+    adapter.poll()
+    assert client.live_http.flags == [(False, len(adapter._list), 0)]
+    live = client.live
+
+    def slow_live():
+        clock.t += 10
+        return live()
+
+    client.live = slow_live
+    adapter.poll()
+    assert client.live_http.flags[-1][0] is True
+
+
 def test_build_from_config():
     """Adaptér zo `surebet.config` bez siete; TIPOS_LIVE_SEC=0 vypne LIVE (INFO.live aj druhý HTTP klient)."""
     from ... import config
     from .adapter import build
 
-    saved = config.TIPOS_CYCLE_SEC, config.TIPOS_MIN_INTERVAL, config.TIPOS_LIVE_SEC
+    saved = (config.TIPOS_CYCLE_SEC, config.TIPOS_MIN_INTERVAL, config.TIPOS_LIVE_SEC,
+             config.TIPOS_INITIAL_RPS, config.TIPOS_ADAPTIVE_CEILING_RPS, config.TIPOS_HARD_MAX_RPS,
+             config.TIPOS_RATE_WINDOW_SEC, config.TIPOS_RATE_STATE,
+             config.TIPOS_LIVE_INITIAL_RPS, config.TIPOS_LIVE_ADAPTIVE_CEILING_RPS,
+             config.TIPOS_LIVE_HARD_MAX_RPS, config.TIPOS_LIVE_RATE_WINDOW_SEC)
     try:
         config.TIPOS_CYCLE_SEC, config.TIPOS_MIN_INTERVAL, config.TIPOS_LIVE_SEC = 240, 2.0, 5
         a = build()
         assert (a.cycle_sec, a.live_sec, a.info.live, a.prematch_max_age, a.live_max_age) == (240, 5, True, 480, 20)
         assert a.client.http.min_interval == 2.0 and a.client.live_http.lane == "live"
+        assert a.client.http.rate.authorized is False and a.client.http.rate.hard == 0.5
         assert a.hub.func is signalr.connect and a.hub.args == (a.client.live_http,)   # SignalR cez LIVE pruh
         assert a.collect()[0].health.state == "stopped" and not a.ready()
+        (config.TIPOS_INITIAL_RPS, config.TIPOS_ADAPTIVE_CEILING_RPS, config.TIPOS_HARD_MAX_RPS,
+         config.TIPOS_RATE_WINDOW_SEC, config.TIPOS_RATE_STATE) = (1.0, 2.0, 3.0, 120.0, None)
+        (config.TIPOS_LIVE_INITIAL_RPS, config.TIPOS_LIVE_ADAPTIVE_CEILING_RPS,
+         config.TIPOS_LIVE_HARD_MAX_RPS, config.TIPOS_LIVE_RATE_WINDOW_SEC) = (2.0, 3.0, 4.0, 60.0)
+        a = build()
+        prematch, live = a.client.http.rate, a.client.live_http.rate
+        assert (prematch.initial, prematch.ceiling, prematch.hard, prematch.window) == (1.0, 2.0, 3.0, 120.0)
+        assert (live.initial, live.ceiling, live.hard, live.window) == (2.0, 3.0, 4.0, 60.0)
         config.TIPOS_LIVE_SEC = 0
         a = build()
         assert a.info.live is False and a.client.live_http is a.client.http and a.hub is None
     finally:
-        config.TIPOS_CYCLE_SEC, config.TIPOS_MIN_INTERVAL, config.TIPOS_LIVE_SEC = saved
+        (config.TIPOS_CYCLE_SEC, config.TIPOS_MIN_INTERVAL, config.TIPOS_LIVE_SEC,
+         config.TIPOS_INITIAL_RPS, config.TIPOS_ADAPTIVE_CEILING_RPS, config.TIPOS_HARD_MAX_RPS,
+         config.TIPOS_RATE_WINDOW_SEC, config.TIPOS_RATE_STATE,
+         config.TIPOS_LIVE_INITIAL_RPS, config.TIPOS_LIVE_ADAPTIVE_CEILING_RPS,
+         config.TIPOS_LIVE_HARD_MAX_RPS, config.TIPOS_LIVE_RATE_WINDOW_SEC) = saved
     assert INFO.replaces == ("ext:tipos",) and INFO.live and INFO.prematch
 
 

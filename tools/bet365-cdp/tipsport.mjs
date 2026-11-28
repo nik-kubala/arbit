@@ -7,7 +7,8 @@
 //   neúspešný detail (iný kód než 200) dostane rastúcu pauzu 10/20/40…/900 s, nie nový pokus o 5 s:
 //   25. 11. 2026 bolo pred 429 342 chýb a zápas, ktorý ponuka už nemala, sa pýtal každých 5 s (test-tipsport.mjs).
 //   bulk pohľady (len brána/collect_all): POST /rest/offer/v3/offer?limit=3000 -> jeden trh pre všetky zápasy a športy
-import {siteOff, looksHtml, reportChallenge, gatewayPlan} from './plan.mjs';
+import {siteOff, looksHtml, gatewayPlan} from './plan.mjs';
+import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 export const TIPSPORT_ORIGIN = 'https://www.tipsport.sk';
 export const TIPSPORT_HOME = TIPSPORT_ORIGIN + '/kurzy';
 export const SPORTS = {16: 'futbal', 43: 'tenis', 23: 'hokej', 47: 'volejbal'};
@@ -57,7 +58,8 @@ export function trimBulk(d) {
 export const fetchExpression = (path, body, host = 'tipsport.sk', maxLen = 6e6) => `(async () => { try {
   if (!/(^|\\.)${host.replace(/\./g, '\\.')}$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch(${JSON.stringify(path)}, {credentials: 'include', signal: AbortSignal.timeout(20000)${body ? `, method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(body))}` : ''}});
-  if (!r.ok) return JSON.stringify({s: r.status});
+  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
+  if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
   return t.length > ${maxLen} ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
@@ -67,13 +69,13 @@ export class TipsportCollector {
   constructor(d) {
     this.d = d;
     const c = d.cfg || {};
-    this.rpsMax = Math.min(1, Math.max(0.2, Number(c.tipsport_rps) || 1));          // pevný strop 1/s
+    const legacy = Math.min(1, Math.max(0.2, Number(c.tipsport_rps) || 1));
+    this.adaptive = new AdaptiveRate(d, 'tipsport', legacy, 1.05, 1, true);
     this.listSec = Math.max(15, Number(c.tipsport_list_sec) || 30);
     this.bulkSec = Math.max(15, Number(c.tipsport_bulk_sec) || 120);                 // ako často sa má pohľad obnoviť
     this.bulkViews = Array.isArray(c.tipsport_bulk_views) ? c.tipsport_bulk_views.map(String).filter(Boolean) : [];
     this.sports = (Array.isArray(c.tipsport_sports) ? c.tipsport_sports : Object.keys(SPORTS)).map(Number).filter(x => SPORTS[x]);
     const st = (d.load && d.load()) || {};
-    this.cap = Math.min(this.rpsMax, Math.max(0.2, Number(st.cap) || this.rpsMax));
     this.blockedUntil = Number(st.blockedUntil) || 0;
     this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map(); this.verified = new Map();
     this.fails = new Map();                       // zápas -> chyby za sebou; pauza medzi pokusmi rastie
@@ -84,44 +86,50 @@ export class TipsportCollector {
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, verifies: 0, bulks: 0, codes: {}};
     this.wrongHost = 0; this.pageFail = 0;
   }
-  get rate() { return Math.min(this.cap, this.rpsMax); }
-  blocked() { return this.d.now() < this.blockedUntil || siteOff(this.d, 'tipsport'); }
+  get rate() { return this.adaptive.current; }
+  get cap() { return this.rate; }
+  blocked() { return this.adaptive.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, 'tipsport'); }
   get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
   // Bulk len pre bránu (plán so `disabled`) alebo `collect_all`; starý panel sa správa presne ako doteraz.
   bulkMode() { return this.bulkViews.length > 0 && (gatewayPlan(this.d.plan && this.d.plan()) || this.collectAll); }
   get events() { return Object.values(this.counts).reduce((a, b) => a + b, 0); }
   async get(path, body, maxLen) {       // jedna požiadavka; volá sa len z jednej slučky, takže nikdy nebežia dve naraz
-    if (this.blocked()) return null;
-    const w = 1.05 / this.rate - (this.d.now() - this.last);
-    if (w > 0) await this.d.sleep(w * 1000);
-    if (this.blocked()) return null;          // zákaz mohol prísť počas čakania (miestny blok, plán)
+    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked()) return null;
+    const started = this.d.now(), id = path.match(/\/matches\/(\d+)/)?.[1], kind = id ? 'refresh' : 'discovery';
+    const observe = (outcome, retry = 0) => this.adaptive.observe(started, outcome, kind, !!this.refreshPressure, retry);
     let r;
     this.reqs++;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(path, body, 'tipsport.sk', maxLen))); }
-    catch (e) { this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++; return null; }
-    this.last = this.d.now();                 // medzera sa ráta od KONCA požiadavky
+    catch (e) { if (e?.code !== 'CDP_NOT_SENT') observe('transient'); this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++; return null; }
+    this.last = this.d.now();
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
-    if (r.s === 401 || r.s === 403 || r.s === 407 || r.s === 429) {
-      this.blockedUntil = this.d.now() + 30 * 60;
-      this.cap = Math.max(0.2, this.rate * 0.75);
-      this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
+    const retry = retryAfter(r.retry, this.last);
+    let data;
+    if (r.s === 200) {
+      try { data = JSON.parse(r.t); }
+      catch (_) { if (looksHtml(r.t)) r.s = 'challenge'; }
+    }
+    if (restrictedStatus(r.s)) {
+      this.blockedUntil = this.last + Math.max(1800, retry);
+      this.adaptive.restrict(started, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
       await this.d.upload({url: TIPSPORT_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
-      this.d.say && this.d.say('Tipsport: HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(2) + '/s');
       return null;
     }
     // posledný nečakaný kód ostane v `err`; `codes` ich počíta, aby bol pri ďalšej blokácii vidieť kód
     // (živý test 25. 11.: 342 chýb pred 429 a nikto nevedel, aký kód to bol)
     if (r.s !== 200) {
+      observe(statusOf(r.s), retry);
       this.stat.fail++; this.stat.lastFail = this.d.now(); this.stat.err = 'HTTP ' + r.s;
       this.stat.codes['HTTP ' + r.s] = (this.stat.codes['HTTP ' + r.s] || 0) + 1;
       if (r.s === 0) this.pageFail++;
       return null;
     }
-    let data;
-    try { data = JSON.parse(r.t); }
-    catch (_) { this.stat.fail++; if (looksHtml(r.t)) await reportChallenge(this.d, TIPSPORT_ORIGIN); return null; }
-    this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0;
+    if (this.blocked()) return null;
+    if (!(id ? String(data?.match?.id) === id : Array.isArray(data?.offerSuperSports))) {
+      observe('invalid'); this.stat.fail++; return null;
+    }
+    observe('ok'); this.stat.ok++; this.stat.lastOk = this.last; this.pageFail = 0;
     return data;
   }
   async list(id) {
@@ -215,9 +223,25 @@ export class TipsportCollector {
     for (const m of [this.lastDetail, this.attempt, this.verified, this.fails, this.failAt]) while (m.size > 5000) m.delete(m.keys().next().value);
     return true;
   }
+  workload() {
+    const hot = new Set(this.ids('hot')), wanted = this.ids('wanted').filter(id => !hot.has(id));
+    let overdue = 0;
+    for (const id of hot) if (this.due(id, 30)) overdue++;
+    const partner = this.d.partner?.();
+    let pending = hot.size;
+    wanted.forEach((id, i) => {
+      if (partner?.takes(id, i)) return;
+      pending++;
+      if (this.due(id, i < 15 ? 60 : i < 60 ? 300 : 540)) overdue++;
+    });
+    return {pending, overdue};
+  }
   state() {
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
+    const workload = this.workload();
+    this.refreshPressure = workload.overdue > 0;
     return {site: 'tipsport', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
+      adaptive_rate: this.adaptive.snapshot(workload),
       blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || '', codes: s.codes};

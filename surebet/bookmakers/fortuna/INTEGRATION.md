@@ -246,6 +246,11 @@ Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený
 | `FORTUNA_MODE` | `balanced` | `light`\|`balanced`\|`max` |
 | `FORTUNA_MARKETS` | `detail` | `detail` (fallback prehľad) \| `overview` |
 | `FORTUNA_MIN_INTERVAL` | `0.25` | min. odstup štartov PRE-MATCH (s), R9 s 2× rezervou |
+| `FORTUNA_INITIAL_RPS` | `1/FORTUNA_MIN_INTERVAL` | štart adaptívneho tempa; zadaním sa zapne adaptívny režim |
+| `FORTUNA_ADAPTIVE_CEILING_RPS` | `FORTUNA_INITIAL_RPS` | prevádzkový strop rastu (≤ hard max) |
+| `FORTUNA_HARD_MAX_RPS` | `1/FORTUNA_MIN_INTERVAL` | explicitné povolenie vyššieho tvrdého stropu; bez neho sa tempo nezvýši |
+| `FORTUNA_RATE_WINDOW_SEC` | `900` | hodnotiace okno 60–3600 s (min. 20 vzoriek) |
+| `FORTUNA_RATE_STATE` | `native_rate.json` | stav tempa/backoffu podľa zdroja a pruhu (CWD služby) |
 | `FORTUNA_WORKERS` | `2` | max. súbežných požiadaviek |
 | `FORTUNA_OVERVIEW_BATCH` | `2` | max. dávka prehľadu |
 | `FORTUNA_OVERVIEW_REFRESH` | `1` | dávkový prehľad popri detailoch |
@@ -256,6 +261,7 @@ Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený
 | `FORTUNA_WS_BASE` | `wss://ws-offer.ifortuna.sk/stomp` | WS základ |
 | `FORTUNA_LIVE` | `0` | zapne LIVE runtime |
 | `FORTUNA_LIVE_MIN_INTERVAL` | `0.5` | min. odstup LIVE requestov |
+| `FORTUNA_LIVE_INITIAL_RPS` / `_ADAPTIVE_CEILING_RPS` / `_HARD_MAX_RPS` / `_RATE_WINDOW_SEC` | ako PREMATCH | LIVE REST má vlastný pruh a vlastný envelope; push WS sa nepočíta ako polling |
 | `FORTUNA_LIVE_SPORTS` | prázdne | filter zberu LIVE (scanner filtruje `LIVE_SPORTS`) |
 | `FORTUNA_LIVE_RECONCILE_SEC` | `90` | REST dorovnanie zápasu |
 | `FORTUNA_LIVE_DISCOVERY_SEC` | `120` | obnova zoznamu LIVE zápasov |
@@ -272,6 +278,8 @@ Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený
 | `INGEST_REMOTE_TOKEN` | prázdne | token pre vzdialený export (mimo localhost povinný) |
 | `INGEST_SERVE` | `0` | scanner vystaví `/odds/v1` |
 | `INGEST_HOST` / `INGEST_PORT` | `127.0.0.1` / `8770` | adresa exportu |
+
+**Nominál a adaptívne tempo.** PREMATCH pruh štartuje na 4 požiadavkách/s (`FORTUNA_MIN_INTERVAL=0.25`), LIVE REST na 2/s (`FORTUNA_LIVE_MIN_INTERVAL=0.5`); pôvodný plánovač, `workers`, dávkovanie a čerstvosť sa nemenia. Bez `FORTUNA_*_HARD_MAX_RPS`/`_INITIAL_RPS`/`_ADAPTIVE_CEILING_RPS` je `current == initial == hard`, tempo sa nezvýši a platí pôvodné spomalenie/obnova v `PoliteHTTP` (každé zlyhanie zdvojnásobí odstup, po 20 úspechoch za sebou sa vráti o 0,8× k nominálu; 429/503 podľa Retry-After); adaptívny regulátor vtedy môže len spomaliť pri skoku p95 latencie. Explicitné hodnoty pod 0,05 rps sa odmietnu (technické minimum), takže `hard_max_rps=0` nezmení zdroj na neobmedzený. Explicitný envelope povolí rast len po dvoch zdravých tlakových oknách: ≥20 vzoriek, ≥98 % úspešnosť, ≥80 % využitie a ≥50 % vzoriek so skutočným tlakom na čerstvosť (`status().fixtures.overdue`); krok je najviac +15 % a +0,5 rps, strop `adaptive_ceiling_rps`/`hard_max_rps`; po zdravom vyťaženom okne sa tempo najprv vráti k `initial_rps`. Zníženie o 25 % nastane po 3 prechodných chybách za sebou, pri ≥5 % prechodných chýb v okne alebo skoku p95 nad `max(1,8× základňa, základňa + 150 ms)`; `Retry-After` má prednosť. Stav `current`, `ceiling`, `backoff`, základňa latencie a história úprav sa ukladajú do `FORTUNA_RATE_STATE` podľa zdroja a pruhu a prežijú reštart; metriky sú v `status().http.adaptive_rate` (LIVE pruh v `status().live.http.adaptive_rate`). 401/403/407 a explicitná HTTP výzva sú fail closed (terminálne aj bez STOP súboru), 429 zostáva terminálne len s nasadeným `SUREBET_NATIVE_STOP_FILE`; adaptívny stav nikdy nezruší STOP marker ani nezníži bezpečnostný strop.
 
 **Tri režimy nasadenia:**
 

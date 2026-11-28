@@ -152,14 +152,148 @@ def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str
     return Semantics(family, len(rule.roles), rule.period, unit=unit, line=line, side=side)
 
 
+def well_formed(bets: Iterable[dict]) -> bool:
+    """Každá stávka má identitu a pole výberov s aspoň jedným tipom; neznámy tvar nesmie vydávať
+    zápas za úplný detail."""
+    for b in bets:
+        if not (isinstance(b, dict) and isinstance(b.get("betId"), str) and b.get("marketId") is not None
+                and isinstance(b.get("selectionGrid"), list)):
+            return False
+        grid = b["selectionGrid"]
+        if any(not isinstance(row, list) for row in grid):
+            return False
+        if not any(isinstance(c, dict) and c.get("type") == "selection" and "tip" in c for row in grid for c in row):
+            return False
+    return True
+
+
+def _definition(market: Market) -> tuple:
+    """Natívna identita a definícia trhu: rovnaké ID nestačí, zhodovať sa musí aj typ, sada výberov
+    a odvodený význam – inak môže ísť o iný trh pod znovupoužitým `betId`."""
+    return (market.type_id, frozenset((s.id, s.name) for s in market.selections),
+            tuple(market.extra.get("params") or ()), bool(market.extra.get("special")))
+
+
+def _consistent(previous: Market, fresh: Market) -> bool:
+    """Novo dokázaný význam smie nahradiť nedokázaný, ale `semantics=None` z neúplnej odpovede
+    nesmie prepísať už dokázaný význam."""
+    return (_definition(previous) == _definition(fresh) and
+            (fresh.semantics == previous.semantics or
+             (fresh.semantics is not None and previous.semantics is None)))
+
+
+def _repriced(previous: Market, fresh: Market) -> Market:
+    """Cena a dostupnosť z novšieho zoznamu; dokázaný význam a čas detailu ostávajú.
+
+    `detail_confirmed_at` drží vek detailu, aby obnova ceny katalógom neposunula termín ďalšieho
+    detailu. Stav trhu sa berie zo zoznamu len keď ho zoznam naozaj nesie (orezaný zoznam ho nemá).
+    """
+    roles = {s.id: s.role for s in previous.selections}
+    known = bool(fresh.extra.get("betting_state"))
+    detail_at = previous.extra.get("detail_confirmed_at", previous.confirmed_at)
+    return replace(fresh, semantics=previous.semantics, note=previous.note,
+                   selections=tuple(replace(s, role=roles.get(s.id)) for s in fresh.selections),
+                   status=fresh.status if known else previous.status,
+                   extra={**previous.extra, "detail_confirmed_at": detail_at,
+                          "promo_box": previous.extra.get("promo_box") or fresh.extra.get("promo_box")})
+
+
+def merge_catalogue(previous: Iterable[Market], fresh: Iterable[Market]) -> tuple[Market, ...]:
+    """Zoznam obnoví cenu a dostupnosť trhu s rovnakou definíciou; dokázaná rola a vek detailu ostávajú.
+
+    Trh s inou definíciou (iný typ, iné tipy, iné parametre čiary) sa neaktualizuje – zoznam nemá
+    overený význam, takže jeho názov nesmie prepísať rolu, ktorú dokázal detail. Trh bez dokázanej
+    roly sa obnoví celý (nemá čo stratiť), nový trh sa pridá. Starší capture nič neprepíše.
+    """
+    old = {m.id: m for m in previous}
+    out: list[Market] = []
+    seen: set[str] = set()
+    for m in fresh:
+        prev = old.get(m.id)
+        double = old.get(f"{m.id}/double")
+        parts = (m,)
+        if prev is not None and double is not None and _definition(m) == _definition(
+                replace(prev, selections=prev.selections + double.selections)):
+            parts = tuple(replace(m, id=p.id, selections=tuple(
+                s for s in m.selections if any(old_s.id == s.id for old_s in p.selections)))
+                          for p in (prev, double))
+        for part in parts:
+            prev = old.get(part.id)
+            if prev is None:
+                out.append(part)
+            elif ((part.confirmed_at or 0.0) < (prev.confirmed_at or 0.0)
+                  or _definition(prev) != _definition(part)):
+                out.append(prev)
+            else:
+                out.append(part if prev.transport == "CDP:list" and "detail_confirmed_at" not in prev.extra
+                           else _repriced(prev, part))
+            seen.add(part.id)
+    out.extend(m for m in old.values() if m.id not in seen)
+    return tuple(out)
+
+
+def same_matchup(previous: Fixture, fresh: Fixture) -> bool:
+    """Rovnaká dvojica účastníkov (alebo ju jeden záznam neuvádza) – inak ide o iný zápas pod tým
+    istým ID a trhy sa nesmú miešať."""
+    return not (previous.home and previous.away and fresh.home and fresh.away) or \
+        (previous.home, previous.away) == (fresh.home, fresh.away)
+
+
+def merge_markets(previous: Iterable[Market], fresh: Iterable[Market]) -> tuple[Market, ...]:
+    """Neúplná odpoveď obnoví len trh s rovnakou natívnou identitou, definíciou a novším capture.
+
+    Trh, ktorý v odpovedi nie je, ostáva naposledy potvrdený (`confirmed_at` sa nemení → po `max_age`
+    prestane byť použiteľný sám); trh s inou definíciou alebo so starším capture sa neaktualizuje.
+    Čiastočná množina výberov (chýbajúci tip) nemá vlastný čas, preto nikdy neposúva potvrdenie celého
+    trhu – platí starý, dokázaný záznam.
+    """
+    old = {m.id: m for m in previous}
+    out: list[Market] = []
+    seen: set[str] = set()
+    for m in fresh:
+        prev = old.get(m.id)
+        stale = prev is not None and (m.confirmed_at or 0.0) < (prev.confirmed_at or 0.0)
+        out.append(prev if prev is not None and (stale or not _consistent(prev, m)) else m)
+        seen.add(m.id)
+    out.extend(m for m in old.values() if m.id not in seen)
+    return tuple(out)
+
+
+def merge_incomplete(previous: Fixture, fresh: Fixture) -> Fixture:
+    """Neúplná odpoveď nesmie zmazať, čo už bolo potvrdené: trhy sa obnovujú po jednom a chýbajúce
+    polia zápasu ostávajú z predošlého záznamu. `fresh` je záznam, ktorý sa práve prijíma (môže byť
+    aj starší capture – vtedy sa ním dopĺňajú len trhy, ktoré novší záznam nemá)."""
+    slug = fresh.extra.get("sports_slug") or previous.extra.get("sports_slug") or ""
+    teams = (fresh.home, fresh.away) if fresh.home and fresh.away else (previous.home, previous.away)
+    return replace(
+        fresh,
+        name=fresh.name if fresh.home and fresh.away else previous.name,
+        sport=fresh.sport or previous.sport,
+        competition=fresh.competition or previous.competition,
+        competition_id=fresh.competition_id or previous.competition_id,
+        home=teams[0], away=teams[1],
+        start=fresh.start if fresh.start is not None else previous.start,
+        declared_markets=(fresh.declared_markets if fresh.declared_markets is not None
+                          else previous.declared_markets),
+        markets=merge_markets(previous.markets, fresh.markets),
+        url=f"https://www.nike.sk/tipovanie{slug}" if slug else previous.url,
+        extra={**fresh.extra, "sports_slug": slug},
+        complete=False,
+    )
+
+
 def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
              teams: tuple[str | None, str | None], special_bets: frozenset[str] = frozenset(),
              transport: str, classify: bool) -> Iterable[Market]:
     for b in bets:
+        if not (isinstance(b, dict) and isinstance(b.get("betId"), str) and b.get("marketId") is not None
+                and isinstance(b.get("selectionGrid"), list)):
+            continue                      # nedá sa identifikovať; úplnosť zápasu to zruší
         bid = str(b["betId"])
         typ = str(b["marketId"])
         state, name = _price_status(b), text(b.get("header")) or typ
-        cells = [c for row in b["selectionGrid"] for c in row if c.get("type") == "selection"]
+        cells = [c for row in b["selectionGrid"] if isinstance(row, list)
+                 for c in row if isinstance(c, dict) and c.get("type") == "selection" and "tip" in c]
         pairs = [(str(c["tip"]), c) for c in cells]
         ids = [code for code, _ in pairs]
         dup = len(set(ids)) != len(ids)
@@ -169,10 +303,10 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
         # vlastnosť trhu: promo box záznamu nesie CELÝ zoznam trhov zápasu (92 = `betCount`) a skutočná
         # Superšanca je samostatný trh s `extras=['SUPER_CHANCE']`. Variant trhu dokazuje len jeho pole.
         special = bool(extras or b.get("special") or b.get("variant"))
-        base = Market(bid, name, selections, typ, state, observed_at=at, transport=transport,
+        base = Market(bid, name, selections, typ, state, observed_at=at, confirmed_at=at, transport=transport,
                       extra={"bet_id": bid, "channel": b.get("channelId"), "game": b.get("game"),
                              "params": params, "flags": extras, "special": special,
-                             "promo_box": bid in special_bets})
+                             "betting_state": b.get("bettingState"), "promo_box": bid in special_bets})
         if special:
             yield replace(base, note="špeciál/variant nemá overené pravidlá")
             continue
@@ -209,15 +343,18 @@ def _classified(market: Market, sem: Semantics, roles: dict[str, str], evidence:
 
 
 def prematch_fixture(event: dict, bets: Iterable[dict], at: float, slug: str = "", *, complete: bool = True,
-                     special_bets: frozenset[str] = frozenset(), max_age: float = PRE_MAX_AGE,
-                     transport: str = "REST:detail") -> Fixture:
+                     classify: bool | None = None, special_bets: frozenset[str] = frozenset(),
+                     max_age: float = PRE_MAX_AGE, transport: str = "REST:detail") -> Fixture:
+    """`classify=None` = význam len pri úplnom detaile (predvolené). Zoznam a neúplný detail sa
+    klasifikujú podľa toho, čo ich vlastné polia dokazujú; `complete` hovorí len o úplnosti zoznamu trhov."""
     eid = str(event["sportEventId"])
     participants = [text(p) for p in event.get("participants", [])]
     teams = tuple(participants) if event.get("matchTemplate") == "H2H" and len(participants) == 2 else (None, None)
     home, away = teams
     sport = SPORTS.get(slug)
     markets = tuple(_markets(bets, at=at, sport=sport, teams=teams,
-                             special_bets=special_bets, transport=transport, classify=complete))
+                             special_bets=special_bets, transport=transport,
+                             classify=complete if classify is None else classify))
     count = event.get("betCount")
     return Fixture(eid, " – ".join(participants) or f"Niké {eid}", str(event["sportId"]), at, max_age, markets,
                    sport, text(event.get("tournamentName")), str(event["tournamentId"]) if event.get("tournamentId") is not None else None,

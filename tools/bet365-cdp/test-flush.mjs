@@ -202,7 +202,31 @@ await col.get(LIST);
 assert.equal(nw.sent.length, 1); assert.equal(nw.sent[0].data.status, 'challenge');
 await col.get(LIST);
 assert.equal(nw.sent.length, 1, 'hlásenie sa neopakuje pri každej požiadavke');
-assert.ok(nw.said.some(s => /HTML namiesto JSON/.test(s)));
+
+// Odpovede, ktoré už bežali v okamihu STOP, môžu predĺžiť pauzu, nie prepísať dôvod zákazu.
+{
+  const responses = [], state = {};
+  nw = nikeWorld(() => rawList, {nike_rps: 10});
+  nw.d.evalAsync = () => new Promise(resolve => responses.push(x => resolve(JSON.stringify(x))));
+  nw.d.save = patch => Object.assign(state, patch);
+  col = new NikeCollector(nw.d);
+  const requests = [col.get(LIST), col.get(LIST)];
+  await new Promise(resolve => setImmediate(resolve));
+  responses[0]({s: 403});
+  await requests[0];
+  responses[1]({s: 429, retry: '3600'});
+  await requests[1];
+  assert.equal(nw.sent.length, 1);
+  assert.equal(nw.sent[0].data.status, 403);
+  assert.ok(state.blockedUntil >= nw.t + 3600);
+}
+
+nw = nikeWorld(() => rawList);
+nw.d.evalAsync = async () => { throw Object.assign(new Error('zatvorená karta'), {code: 'CDP_NOT_SENT'}); };
+col = new NikeCollector(nw.d);
+for (let i = 0; i < 3; i++) await col.get(LIST);
+assert.equal(col.state().adaptive_rate.sample_count, 0);
+assert.equal(col.state().adaptive_rate.backoff_until, null);
 
 // --- Tipsport: collect_all posiela surový zoznam, plan.disabled ho zastaví
 const tw = {t: 1000, sent: [], said: [], plan: {at: 1000, disabled: ['tipsport'], wanted: {}, hot: {}}};

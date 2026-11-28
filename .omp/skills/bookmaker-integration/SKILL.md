@@ -26,8 +26,8 @@ Invoke: `/skill:bookmaker-integration <bookmaker name> <site URL> [paths to capt
    in the package's non-test modules — not even inside notes or evidence strings (the gate scans string
    literals); no `surebet.markets` import, no `os.getenv`. If the adapter seems to need a change in
    `arbitrage.py`, `matcher.py` or `bridge.py`, stop and report it as a design question.
-5. **Read-only public data.** Traffic against the real site is permitted without restrictions (the user
-   granted standing permission); no secrets in the repository.
+5. **Read-only public data.** Start offline. Get explicit consent for real bookmaker requests, including
+   scope, budget and stop rules; no standing permission or secrets in the repository.
 6. **Native-first, browser-last.** Production acquisition must target a standalone native collector:
    `BOOKMAKERS=<key> python -m surebet.ingestion serve`. Browser-assisted research is not a runtime
    requirement. Investigate legitimate native paths first; browser-dependent production needs the
@@ -78,6 +78,9 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
    placement. Before implementing or adopting a browser-dependent exception, write the exception record
    described in `references/architecture.md`. Reuse matching `ingestion/transport/` pieces; keep
    site-specific state machines in the package.
+   For polling, use the existing independent rate controller. Record the authorized hard ceiling and
+   its evidence before enabling any increase; browser defaults and successful responses are not
+   authorization. See [rate policy](../../../docs/adaptive-bookmaker-rates.md).
 5. **Scaffold.** `python .omp/skills/bookmaker-integration/scripts/scaffold.py <key> --bookmaker <Id>
    --family <Family> --site <url>`. Put new sanitized captures into `fixtures/` (`capture_summary.py
    --strict` must pass) and describe each in `fixtures/README.md`. If sanitized captures already live in
@@ -99,6 +102,8 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
    through the real engine, and equivalence with a legacy source when one exists. Then prove **Odds
    Inspector compatibility** (mandatory, `references/inspector.md`):
    `python .omp/skills/bookmaker-integration/scripts/check_inspector.py <key> [--inspector <worktree>]`.
+   For polling, also exercise independent pacing, demand-driven increase, no increase without demand,
+   backoff across restart, and terminal access restrictions with a local clock/mock.
 9. **Measure.** `python -m surebet.ingestion evidence <key>`; read the unclassified and rejection lists —
    they are your to-do list or your documented gaps (`references/coverage.md`). For a running adapter:
    `python -m surebet.ingestion status` and `python -m surebet.ingestion explain <key> <fixture_id>`.

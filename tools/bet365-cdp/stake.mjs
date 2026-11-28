@@ -8,7 +8,8 @@
 // Pri stránkovaní `fixtureList(limit: 50, offset: N)` ide na server každá stránka s `page`/`more`/`pass`, aby brána
 // spojila celý prechod turnaja; panel (bez plánu brány) dostane presne dnešný tvar: jedna požiadavka, bez `offset`.
 // Na server ide už skrátený JSON (tvar popisuje surebet/providers/stake.py), takže zmena čítania trhov nevyžaduje novú verziu programu.
-import {siteOff, looksHtml, reportChallenge, gatewayPlan} from './plan.mjs';
+import {siteOff, looksHtml, gatewayPlan} from './plan.mjs';
+import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 export const STAKE_ORIGIN = 'https://stake.com';
 export const STAKE_HOME = STAKE_ORIGIN + '/sports/home';
 export const SPORTS = ['soccer', 'ice-hockey', 'tennis', 'volleyball'];
@@ -29,8 +30,9 @@ export const fetchExpression = (query, variables) => `(async () => { try {
   if (!/(^|\\.)stake\\.com$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch('/_api/v1/graphql', {method: 'POST', credentials: 'include', signal: AbortSignal.timeout(20000),
     headers: {'Content-Type': 'application/json', 'Accept': 'application/json'}, body: ${JSON.stringify(JSON.stringify({query, variables}))}});
+  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
+  if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
-  if (!r.ok) return JSON.stringify({s: r.status});
   return t.length > 6e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
@@ -68,7 +70,8 @@ export class StakeCollector {
   constructor(d) {
     this.d = d;
     const c = d.cfg || {};
-    this.rpsMax = Math.min(5, Math.max(0.2, Number(c.stake_rps) || 2));
+    const legacy = Math.min(5, Math.max(0.2, Number(c.stake_rps) || 2));
+    this.adaptive = new AdaptiveRate(d, 'stake', legacy, 1, 5);
     this.discSec = Math.max(120, Number(c.stake_disc_sec) || 300);        // ako často znova prejsť turnaje športu
     this.lightSec = Math.max(120, Number(c.stake_light_sec) || 300);      // ako často obnoviť ľahký zoznam jedného turnaja
     this.fullSec = Math.max(8, Number(c.stake_full_sec) || 20);           // ako často obnoviť kurzové turnaje z plánu
@@ -77,9 +80,8 @@ export class StakeCollector {
     this.maxPages = Math.min(20, Math.max(1, Number(c.stake_pages) || 4));      // strán `fixtureList` na prechod
     this.sports = (Array.isArray(c.stake_sports) ? c.stake_sports : SPORTS).filter(x => SPORTS.includes(x));
     const st = (d.load && d.load()) || {};
-    this.cap = Math.min(this.rpsMax, Math.max(0.2, Number(st.cap) || this.rpsMax));
     this.blockedUntil = Number(st.blockedUntil) || 0;
-    this.lastStart = 0; this.tours = new Map(); this.discAt = new Map(); this.lightAt = new Map(); this.fullAt = new Map();
+    this.tours = new Map(); this.discAt = new Map(); this.lightAt = new Map(); this.fullAt = new Map();
     this.capped = new Set();                      // športy, ktorých zoznam turnajov bol na strope dotazu (možné odrezanie)
     this.allAt = 0; this.allCount = 0;            // okno autonómnej rotácie: začiatok a počet obnovených turnajov
     this.fair = false;                            // posledný job bol prioritný (striedanie s katalógom)
@@ -87,39 +89,41 @@ export class StakeCollector {
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, fixtures: 0};
     this.wrongHost = 0; this.pageFail = 0; this.last = 0;
   }
-  get rate() { return Math.min(this.cap, this.rpsMax); }
-  blocked() { return this.d.now() < this.blockedUntil || siteOff(this.d, 'stake'); }
+  get rate() { return this.adaptive.current; }
+  blocked() { return this.adaptive.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, 'stake'); }
   get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
   get gateway() { return gatewayPlan(this.d.plan && this.d.plan()); }   // brána = stránkovanie s `page`/`more`/`pass`
   get auto() { return this.gateway || this.collectAll; }                // autonómna rotácia plných kurzov mimo plánu
   get events() { return this.stat.fixtures; }
   get roundSec() { return this.fullSec; }
   async gql(query, variables) {           // jedna požiadavka; volá sa len z jednej slučky, takže nikdy nebežia dve naraz
-    if (this.blocked()) return null;
-    const w = 1 / this.rate - (this.d.now() - this.lastStart);
-    if (w > 0) await this.d.sleep(w * 1000);
-    if (this.blocked()) return null;          // zákaz mohol prísť počas čakania (miestny blok, plán)
-    this.lastStart = this.d.now();
+    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked()) return null;
+    const started = this.d.now(), kind = variables.groups ? 'refresh' : 'discovery';
+    const observe = (outcome, retry = 0) => this.adaptive.observe(started, outcome, kind, outcome === 'ok' && this.overdue(), retry);
     let r;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(query, variables))); }
-    catch (e) { this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++; return null; }
+    catch (e) { if (e?.code !== 'CDP_NOT_SENT') observe('transient'); this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++; return null; }
     this.last = this.d.now();
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
-    if (r.s === 401 || r.s === 403 || r.s === 407 || r.s === 429) {
-      this.blockedUntil = this.d.now() + 30 * 60;
-      this.cap = Math.max(0.2, this.rate * 0.75);
-      this.d.save && this.d.save({cap: this.cap, blockedUntil: this.blockedUntil});
+    const retry = retryAfter(r.retry, this.last);
+    let j = null;
+    if (r.s === 200) {
+      try { j = JSON.parse(r.t); }
+      catch (_) { if (looksHtml(r.t)) r.s = 'challenge'; }
+    }
+    if (restrictedStatus(r.s)) {
+      this.blockedUntil = this.last + Math.max(1800, retry);
+      this.adaptive.restrict(started, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
       await this.d.upload({url: STAKE_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
-      this.d.say && this.d.say('Stake: HTTP ' + r.s + ' – zber 30 min stojí, potom tempo ' + this.cap.toFixed(2) + '/s');
       return null;
     }
-    if (r.s !== 200) { this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
-    let j;
-    try { j = JSON.parse(r.t); }
-    catch (_) { this.stat.fail++; this.stat.lastFail = this.d.now(); this.stat.err = 'odpoveď nie je JSON'; if (looksHtml(r.t)) await reportChallenge(this.d, STAKE_ORIGIN); return null; }
-    if (!j || !j.data || j.errors) { this.stat.fail++; this.stat.lastFail = this.d.now(); this.stat.err = 'GraphQL: ' + String(j && j.errors && j.errors[0] && j.errors[0].message || 'bez dát').slice(0, 60); return null; }
-    this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
+    if (r.s !== 200) { observe(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.last; if (r.s === 0) this.pageFail++; return null; }
+    if (this.blocked()) return null;
+    if (j?.errors || !Array.isArray(query === Q_DISCOVER ? j?.data?.slugSport?.categoryList : j?.data?.slugTournament?.fixtureList)) {
+      observe('invalid'); this.stat.fail++; this.stat.lastFail = this.last; this.stat.err = 'GraphQL: neúplné dáta'; return null;
+    }
+    observe('ok'); this.stat.ok++; this.stat.lastOk = this.last; this.pageFail = 0; this.stat.err = '';
     return j.data;
   }
   async discover(sport) {
@@ -257,6 +261,23 @@ export class StakeCollector {
     }
     return bp ? ['full', bp[0], bp[1], true] : null;
   }
+  overdue() {
+    const n = this.d.now();
+    return !!(this.dueFull(n) || this.dueRotation(n));
+  }
+  workload() {
+    const n = this.d.now(), planned = new Set(this.wanted());
+    let pending = 0, overdue = 0;
+    for (const key of planned) if (this.sports.includes(key.split('|')[0])) {
+      pending++; if (n - (this.fullAt.get(key) ?? -Infinity) >= this.fullSec) overdue++;
+    }
+    if (this.auto) for (const [sport, paths] of this.tours) for (const path of paths) {
+      const key = sport + '|' + path;
+      if (planned.has(key)) continue;
+      pending++; if (n - (this.fullAt.get(key) ?? -Infinity) >= this.allSec) overdue++;
+    }
+    return {pending, overdue};
+  }
   async step() {
     const job = this.next();
     if (!job) return false;
@@ -271,6 +292,7 @@ export class StakeCollector {
   state() {
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
     return {site: 'stake', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
+      adaptive_rate: this.adaptive.snapshot(this.workload()),
       blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.wanted().length, hot: 0, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
       all_auto: this.auto ? 1 : 0, all_batch: this.allCount, all_sec: this.allSec, tours: [...this.tours.values()].reduce((k, v) => k + v.length, 0),

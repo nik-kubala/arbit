@@ -1,16 +1,18 @@
 // Testy zberača Tiposu bez siete a bez Chrome: atrapa stránky odpovedá na výrazy fetch.
 import assert from 'node:assert/strict';
-import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITES, GAME_IDS, wcfDate, listBody, detailBody, isOurs, tokenOf, fetchExpression, eventCount, pageEvents} from './tipos.mjs';
+import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITE_SPORTS, SITES, GAME_IDS, MAX_GAME_ID, wcfDate, listBody, detailBody, isOurs, tokenOf, fetchExpression, eventCount, pageEvents, availableGames} from './tipos.mjs';
 
 const LIST = TIPOS_ORIGIN + API + 'GetWebStandardEvents', DETAIL = TIPOS_ORIGIN + API + 'GetWebStandardEventExt';
 // odpoveď zoznamu: pole 1 (strom, tu prázdny) + pole 3 = počet zápasov
 const listRv = n => Buffer.from([0x0a, 0x00, 0x18, ...(n < 128 ? [n] : [(n & 127) | 128, n >> 7])]).toString('base64');
 
 function world(handler, extra = {}) {
+  // `state` = obsah súboru stavu; `save` je merge (ako production `collectorState` v main.mjs:
+  // `{...state, ...patch}`), takže ďalší zberač vidí presne to, čo by videl po reštarte.
   const w = {t: 1000, sent: [], calls: [], saved: [], busy: 0, maxBusy: 0, said: [], tok: {tok: 'abcdef0123456789abcdef0123456789', lang: 17},
-    plan: {at: 1000, wanted: {tipos: []}, hot: {tipos: []}}};
+    state: {...(extra.state || {})}, plan: {at: 1000, wanted: {tipos: []}, hot: {tipos: []}}};
   w.d = {now: () => w.t, sleep: async ms => { w.t += ms / 1000; }, upload: async item => { w.sent.push(item); }, plan: () => w.plan, token: () => w.tok, say: (...a) => w.said.push(a.join(' ')),
-    cfg: {tipos_details: true, ...extra.cfg}, load: () => extra.state || {}, save: o => { w.saved.push(o); },
+    cfg: {tipos_details: true, ...extra.cfg}, load: () => w.state, save: o => { w.saved.push(o); w.state = {...w.state, ...o}; },
     evalAsync: async expr => {
       const path = JSON.parse(/fetch\(("(?:[^"\\]|\\.)*")/.exec(expr)[1]);
       const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
@@ -19,14 +21,25 @@ function world(handler, extra = {}) {
       w.t += 0.1;                                   // požiadavka trvá 0,1 s
       const r = await handler(path.replace(API, ''), body, w);
       w.busy--;
-      return JSON.stringify(typeof r === 'number' ? {s: r} : {s: 200, t: JSON.stringify(r)});
+      if (typeof r === 'number') return JSON.stringify({s: r});          // celá obálka: HTTP stav
+      if (r && r.s !== undefined) return JSON.stringify(r);              // obálka s Retry-After (alebo HTML)
+      return JSON.stringify({s: 200, t: JSON.stringify(r)});             // API odpoveď {Result, ReturnValue}
     }};
   return w;
 }
 const ok = (ep, body) => ({Result: 1, Token: body.Token, Type: 'x', ReturnValue: ep === 'GetWebStandardEvents' ? listRv({28: 91, 31: 64, 2: 93, 41: 39}[body.CategoryID] || 1) : Buffer.from('detail' + body.EventID).toString('base64')});
 
-// pomocné funkcie
-assert.deepEqual(Object.keys(SPORTS).map(Number).sort((a, b) => a - b), [2, 28, 31, 41]);
+// pomocné funkcie: rozsah športov a typov trhov podľa dôkazov (archív nike-synottip-scraper: SPORTS/platformMarkets,
+// mapping RULES); Tipos zostáva na pôvodných 4 športoch
+assert.deepEqual(Object.keys(SPORTS).map(Number).sort((a, b) => a - b), [2, 5, 28, 31, 41, 43, 54, 97]);
+assert.deepEqual(SITE_SPORTS.tipos, [28, 31, 2, 41]);
+assert.deepEqual(SITE_SPORTS.synottip, [28, 31, 2, 41, 5, 54, 43, 97]);
+for (const id of SITE_SPORTS.synottip) {
+  assert.ok(SPORTS[id], 'šport ' + id + ' má meno');
+  assert.ok(GAME_IDS[id].length && GAME_IDS[id].every(g => Number.isInteger(g) && g > 0 && g <= MAX_GAME_ID),
+    'typy trhov športu ' + id + ' sú v platnom rozsahu (syntetické „Zápasy“ sa nežiadajú)');
+}
+assert.deepEqual(GAME_IDS[5], [2, 13, 19, 24, 25, 182], 'basketbal: archív (2/24/25) + mapping RULES (19/13/182)');
 assert.equal(wcfDate(1794438000234.4), '/Date(1794438000234+0100)/');
 const lb = listBody(28, 1000000, 32, false);
 assert.deepEqual(lb, {CategoryID: '28', From: '/Date(1000000+0100)/', To: '/Date(116200000+0100)/', Top: 1000, Skip: 0, IncludeLiveCategories: false});
@@ -41,6 +54,7 @@ assert.equal(tokenOf(JSON.stringify({Version: 3, LanguageID: 17})), null);      
 assert.equal(tokenOf(JSON.stringify({Token: 'x y'})), null); assert.equal(tokenOf('nie json'), null);
 const fx = fetchExpression('GetWebStandardEvents', {a: 1});
 assert.ok(fx.includes('tipkurz\\.etipos\\.sk') && fx.includes("method: 'POST'") && fx.includes('/WebServices/Api/SportsBettingService.svc/GetWebStandardEvents') && fx.includes('application/json'));
+assert.ok(fx.includes('CF-Mitigated') && fx.includes('Retry-After'), 'overenie si drží Retry-After hlavičky (pauza sa neskráti)');
 
 // poradie: najprv zoznamy všetkých športov, potom spárované zápasy; vždy len jedna požiadavka, najviac 5/s
 let w = world(ok);
@@ -87,8 +101,11 @@ c = new TiposCollector(world(ok, {state: {cap: 1.5}}).d); assert.equal(c.rate, 1
 w = world((ep, body) => body.CategoryID === '28' ? 429 : ok(ep, body), {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
 await c.step();
 assert.ok(c.blocked()); assert.equal(c.rate, 3.75);
-assert.deepEqual(w.saved.at(-1), {cap: 3.75, blockedUntil: c.blockedUntil});
+assert.equal(w.saved.at(-1).cap, 3.75); assert.equal(w.saved.at(-1).blockedUntil, c.blockedUntil);
+assert.equal(w.saved.at(-1).adaptive_rate.current, 3.75, 'tempo sa učí aj v adaptive_rate (prežije reštart)');
 assert.ok(w.sent.some(x => x.url === TIPOS_ORIGIN + '/__surebet_blocked' && x.data.status === 429));
+assert.equal(c.state().err, 'HTTP 429', 'diagnostika je len stav, nie telo či kľúč');
+assert.equal(new TiposCollector(world(ok, {state: w.state}).d).rate, 3.75, 'po reštarte platí naučené tempo');
 const n429 = w.calls.length; w.t += 60;
 assert.equal(await c.get('GetWebStandardEvents', listBody(28, w.t * 1000, 32)), null); assert.equal(w.calls.length, n429);
 assert.ok(c.state().blocked_for > 1700 && c.state().site === 'tipos');
@@ -118,6 +135,10 @@ assert.ok(w.sent.some(x => x.url === TIPOS_ORIGIN + '/__surebet_state' && /kľú
 // stránka neodpovedá / zlá adresa -> nové načítanie; zatvorená karta -> koniec
 w = world(() => { throw new Error('x'); }, {cfg: {tipos_sports: [28], tipos_list_sec: 10}}); c = new TiposCollector(w.d);
 assert.equal(await c.run(() => false), 'page'); assert.equal(c.pageFail, 8);
+// požiadavka, ktorú CDP vôbec neodoslal (karta zanikla), sa ako HTTP výsledok zdroja nepočíta
+w = world(() => { throw Object.assign(new Error('x'), {code: 'CDP_NOT_SENT'}); }, {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
+assert.equal(await c.step(), true);
+assert.equal(c.pageFail, 1); assert.equal(c.state().adaptive_rate.sample_count, 0, 'neodoslaná požiadavka nie je chyba zdroja');
 c = new TiposCollector(world(ok).d); assert.equal(await c.run(() => true), 'stopped');
 
 // dlhší beh: 4 športy, 5 horúcich, 150 spárovaných – tempo ≤ 5/s, zoznamy ~10 s, horúce ~6 s, prvých 60 ~20 s, ostatné ~60 s
@@ -218,5 +239,103 @@ await c.step();
 assert.deepEqual(w.calls.map(x => [x.body.Skip, x.body.Top]), [[0, 1000]]);
 assert.deepEqual(JSON.parse(w.sent.at(-1).body), {CategoryID: '28'});
 assert.equal(listBody(28, 0, 32, false, 500, 400).Skip, 500);
+
+// ---- Synottip: From/To, AvailableGames, adaptívne tempo a terminálne stavy ----
+// natívna požiadavka Synotipu From/To nemá (archív synottip.js:30); Tipos si ho necháva
+assert.equal(listBody(28, 0, 32, false, 0, 500, false).From, undefined);
+assert.equal(listBody(28, 0, 32, false, 0, 500, true).To, '/Date(115200000+0100)/');
+assert.deepEqual(listBody(28, 0, 32, true, 0, 500, false, [19, 25]).GameIds, [19, 25]);
+
+// AvailableGames = pole 2 (GameFilterItem{Id}); syntetické uint64 „Zápasy“ 18446744073709551517 sa vynechá (HTTP 400)
+const pbBig = (f, n) => { const a = []; let v = BigInt(n); do { let b = Number(v & 127n); v >>= 7n; if (v) b |= 128; a.push(b); } while (v); return Buffer.from([f * 8, ...a]); };
+const gamesPage = ids => Buffer.concat([Buffer.from(listPage(1, 1), 'base64'),
+  ...ids.map(i => pb(2, Buffer.concat([pb(1, i), pb(2, Buffer.from('T'))]))),
+  pb(2, pbBig(1, 18446744073709551517n))]).toString('base64');
+assert.deepEqual(availableGames(gamesPage([25, 19, 0])), [19, 25]);
+assert.deepEqual(availableGames('%%'), []);
+
+// predvolené športy podľa stránky; nastavenie filtruje len na pre stránku doložené športy
+w = world(ok, {cfg: {synottip_list_sec: 1000}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+assert.deepEqual(c.sports, SITE_SPORTS.synottip);
+w = world(ok, {cfg: {synottip_sports: [28, 999, 42]}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+assert.deepEqual(c.sports, [28], 'neznámy alebo pre Synottip nedoložený šport sa nezbiera');
+
+// stránkovaný zoznam Synotipu: bez From/To, s doloženými GameIds; brána vidí, o ktoré typy sme žiadali
+w = world(ok, {cfg: {synottip_sports: [28], synottip_list_sec: 1000, synottip_page_size: 2}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+await c.step();
+assert.equal(w.calls[0].body.From, undefined); assert.equal(w.calls[0].body.To, undefined);
+assert.deepEqual(w.calls[0].body.GameIds, GAME_IDS[28]);
+const upS = JSON.parse(w.sent.find(x => /GetWebStandardEvents$/.test(x.url)).body);
+assert.deepEqual([upS.CategoryID, upS.Skip, upS.Top, upS.page], ['28', 0, 2, 0]);
+assert.deepEqual(upS.GameIds, GAME_IDS[28]);
+assert.ok(!JSON.stringify(w.sent).includes(w.tok.tok) && !JSON.stringify(w.saved).includes(w.tok.tok), 'kľúč sa neukladá ani neloguje');
+
+// AvailableGames: dôkaz ponuky športu sa zapíše a raz sa ohlási; GameIds ostávajú doložené (nerozširujú sa)
+w = world((ep, body) => ({Result: 1, ReturnValue: ep === 'GetWebStandardEvents' ? gamesPage([19, 25, 2629]) : Buffer.from('x').toString('base64')}),
+  {cfg: {synottip_sports: [28], synottip_list_sec: 1000}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+await c.step();
+assert.equal(c.available.get(28), 3);
+assert.deepEqual(c.state().available, {'28': 3});
+assert.ok(w.said.some(s => /2629/.test(s)), 'typ trhu, ktorý nezbierame, sa ohlási');
+assert.deepEqual(w.calls.at(-1).body.GameIds, GAME_IDS[28], 'syntetické ani nežiadané typy sa neposielajú');
+
+// stav pre panel: adaptívne tempo a práca; kľúč relácie v ňom nikdy nie je
+const stS = c.state();
+assert.equal(stS.rps, 5); assert.equal(stS.adaptive_rate.current_rps, 5); assert.equal(stS.adaptive_rate.hard_max_rps, 5);
+assert.ok(!JSON.stringify(stS).includes(w.tok.tok));
+// rast nad pôvodné tempo len explicitným stropom; bez neho sa obálka nemení
+w = world(ok, {cfg: {synottip_rps: 1, synottip_hard_max_rps: 8}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+assert.equal(c.rate, 1); assert.equal(c.state().adaptive_rate.hard_max_rps, 8); assert.equal(c.state().adaptive_rate.initial_rps, 1);
+w = world(ok); c = new TiposCollector(w.d);
+assert.equal(c.state().adaptive_rate.workload.overdue, 4, '4 zoznamy športov po termíne');
+for (let i = 0; i < 4; i++) await c.step();
+assert.equal(c.state().adaptive_rate.workload.overdue, 0, 'po obnove neostáva nič po termíne');
+
+// výsledok sa učí: 4 zoznamy = discovery, detail = refresh; odmietnutý kľúč = invalid
+w = world(ok); c = new TiposCollector(w.d); w.plan.wanted.tipos = ['201'];
+for (let i = 0; i < 5; i++) await c.step();
+assert.deepEqual(c.state().adaptive_rate.allocation, {discovery: 4, refresh: 1});
+w = world((ep, body) => ({Result: body.Token}), {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
+await c.step();
+assert.ok(!JSON.stringify(c.state()).includes(w.tok.tok.slice(0, 8)), 'ani netypický Result nesmie odkryť časť tokenu');
+assert.equal(c.state().adaptive_rate.sample_count, 1); assert.equal(c.state().adaptive_rate.success_rate, 0);
+
+// 5xx = prechodná chyba s Retry-After: pauza a nižšie tempo, ale ŽIADNY terminálny zákaz
+w = world(() => ({s: 503, retry: '25'}), {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
+await c.step();
+assert.ok(c.blocked()); assert.ok(c.rate < 5);
+const pauseUntil = c.state().adaptive_rate.backoff_until;
+assert.ok(pauseUntil > w.t, 'Retry-After predlžuje pauzu');
+assert.equal(c.state().adaptive_rate.last_adjustment.reason, 'retry_after');
+assert.ok(!w.sent.some(x => /__surebet_blocked/.test(x.url)), '5xx nie je zákaz stránky');
+const n503 = w.calls.length; w.t += 10;
+assert.equal(await c.step(), false); assert.equal(w.calls.length, n503, 'počas pauzy žiadna požiadavka');
+w.t = pauseUntil + 1; assert.equal(await c.step(), true, 'po pauze sa pokračuje');
+
+// tri prechodné chyby za sebou = pruh sa spomalí aj bez Retry-After
+w = world(() => 500, {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
+for (let i = 0; i < 3; i++) { await c.step(); w.t += 11; }          // zoznam športu je splatný po listSec
+assert.equal(w.calls.length, 3); assert.ok(c.rate < 5);
+assert.equal(c.state().adaptive_rate.last_adjustment.reason, 'transient_errors');
+
+// 401 = terminálny stav: 30 min stop, 75 % tempa, hlásenie bráne, karta sa NEotvára znova (žiadne opakovanie)
+w = world(() => 401, {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
+assert.equal(await c.step(), true);
+assert.ok(c.blocked()); assert.equal(c.rate, 3.75);
+assert.equal(c.blockedUntil - 1000.1, 1800);
+assert.deepEqual(w.sent.find(x => x.url === TIPOS_ORIGIN + '/__surebet_blocked').data, {status: 401, until: c.blockedUntil * 1000});
+assert.equal(c.state().err, 'HTTP 401'); assert.equal(c.state().last_status, 401); assert.equal(c.denied, 0);
+const n401 = w.calls.length; w.t += 60;
+let guard = 0;
+assert.equal(await c.run(() => ++guard > 3), 'stopped', 'terminálny HTTP stav kartu neotvára znova');
+assert.equal(w.calls.length, n401); assert.equal(c.denied, 0);
+
+// overovacia HTML stránka = zákaz „challenge“ (brána z neho spraví trvalý miestny zákaz)
+w = world(() => ({s: 200, t: '<!doctype html><html>overenie</html>'}), {cfg: {tipos_sports: [28]}}); c = new TiposCollector(w.d);
+assert.equal(await c.step(), true);
+assert.ok(c.blocked()); assert.equal(c.state().err, 'HTTP challenge');
+assert.equal(w.sent.find(x => x.url === TIPOS_ORIGIN + '/__surebet_blocked').data.status, 'challenge');
+const nCh = w.calls.length; w.t += 60;
+guard = 0; assert.equal(await c.run(() => ++guard > 3), 'stopped'); assert.equal(w.calls.length, nCh);
 
 console.log('tipos: všetky testy prešli ✅');

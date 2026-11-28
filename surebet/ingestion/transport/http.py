@@ -10,8 +10,10 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
   sa postupne vracia k `min_interval` – nikdy nie pod neho (nakonfigurovaný limit je strop rýchlosti),
 - výsledok vždy `Result`: úspech s dátami (aj prázdny zoznam) je iné než zlyhanie,
 - 429/503: rešpektuje Retry-After (sekundy aj HTTP dátum), inak exponenciálny backoff s jitterom,
-- 401/403: zastaví všetky požiadavky na `block_pause` sekúnd,
-- natívna serverová jednotka s `SUREBET_NATIVE_STOP_FILE`: 401/403/429 zastavia zdroj aj po reštarte,
+- 401/403/407 a explicitná HTTP výzva (`CF-Mitigated: challenge`): fail closed, zdroj sa do reštartu nepýta,
+- natívna serverová jednotka s `SUREBET_NATIVE_STOP_FILE`: 401/403/407/429/výzva zastavia zdroj aj po reštarte,
+- adaptívne tempo (`transport/rate.py`): bez explicitného envelope sa nezvyšuje (latencia ho môže spomaliť);
+  s ním rastie len pri zdravých tlakových oknách a spomaľuje pri chybách/latencii, stav a backoff ukladá podľa zdroja a pruhu,
 - pauza sa kontroluje aj po čakaní v limiteri (požiadavky čakajúce vo fronte po 429 už neodídu),
 - opakované 5xx/timeouty: krátka pauza s backoffom; jednotlivá požiadavka sa hneď neopakuje,
 - strop dekódovaného tela `max_bytes` (Result.error "too_large") a metriky: latencie p50/p95/p99, req/s,
@@ -35,6 +37,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from ...providers import RateLimiter
+from .rate import AdaptiveRate
 
 log = logging.getLogger(__name__)
 CHUNK = 64 * 1024
@@ -42,6 +45,8 @@ RECOVER_AFTER = 20            # po koľkých úspechoch po sebe sa adaptívny in
 RECOVER_FACTOR = 0.8          # ... a o koľko (postupný návrat, nie skok)
 BACKOFF_FLOOR = 0.1           # najmenší interval po spomalení, aj keď je min_interval 0
 METRIC_SAMPLES = 8192         # posledné požiadavky pre metriky (ohraničená pamäť)
+DISCOVERY_ENDPOINTS = frozenset(("categories", "events", "sports", "tournaments", "session", "discovery",
+                                 "sports_tree"))
 
 
 @dataclass(frozen=True)
@@ -55,6 +60,7 @@ class Result:
     finished_at: float = 0.0
     bytes_wire: int = 0             # prenesené bajty (po kompresii), 0 = neznáme
     bytes_body: int = 0             # dekódované telo
+    challenge: bool = False         # explicitná HTTP výzva (bez tela/hlavičiek v diagnostike)
 
     @property
     def not_found(self) -> bool:
@@ -97,7 +103,9 @@ class PoliteHTTP:
                  block_pause: float = 900, session: requests.Session | None = None,
                  clock: Callable[[], float] = time.time, rate_wait: Callable[[str, float], None] | None = None,
                  max_in_flight: int = 4, max_bytes: int = 16 * 2**20, max_interval: float = 8.0,
-                 adaptive: bool = True):
+                 adaptive: bool = True, rate_initial_rps: float | None = None,
+                 rate_adaptive_ceiling_rps: float | None = None, rate_hard_max_rps: float | None = None,
+                 rate_window_sec: float | None = None, rate_state: str | Path | None = None):
         self.base, self.name = base.rstrip("/"), name
         self.min_interval, self.lane, self.timeout, self.block_pause = min_interval, lane, timeout, block_pause
         self.max_in_flight = max(1, int(max_in_flight))
@@ -114,9 +122,21 @@ class PoliteHTTP:
         self._rate_wait = rate_wait or RateLimiter.wait
         self._lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(self.max_in_flight)
+        legacy_rps = 1.0 / min_interval if min_interval > 0 else 1.0 / 0.05
+        self.rate = AdaptiveRate(name, lane, legacy_rps, initial_rps=rate_initial_rps,
+                                 adaptive_ceiling_rps=rate_adaptive_ceiling_rps,
+                                 hard_max_rps=rate_hard_max_rps, window_sec=rate_window_sec,
+                                 state=rate_state, clock=clock)
+        # Najkratší povolený odstup (1/hard) musí platiť aj vtedy, keď je menší než pôvodný max_interval.
+        self.max_interval = max(self.max_interval, 1.0 / self.rate.hard)
         self.interval = min_interval         # aktuálny (adaptívny) odstup štartov
-        self.paused_until = 0.0
-        self.pause_reason: str | None = None
+        explicit = any(v is not None for v in (rate_initial_rps, rate_adaptive_ceiling_rps, rate_hard_max_rps))
+        if min_interval > 0 or explicit:     # uložené tempo prežije reštart, ale nikdy nie pod hard strop
+            self.interval = min(self.max_interval, max(1.0 / self.rate.hard, self.rate.interval()))
+        self.paused_until = self.rate.backoff if self.rate.paused() else 0.0
+        self.pause_reason: str | None = "uložený backoff" if self.paused_until else None
+        self._demand = False
+        self._pending = self._overdue = 0
         stop_file = os.environ.get("SUREBET_NATIVE_STOP_FILE")
         self._stop_file = Path(stop_file) if stop_file else None
         self._terminal = False
@@ -136,7 +156,15 @@ class PoliteHTTP:
 
     # ------------------------------------------------------------------ stav
     def paused(self) -> bool:
-        return self._access_stopped() or self.clock() < self.paused_until
+        return self._access_stopped() or self.clock() < self.paused_until or self.rate.paused()
+
+    def set_demand(self, flag: bool, *, pending: int | None = None, overdue: int | None = None) -> None:
+        """Plánovač oznámi tlak na čerstvosť a existujúce počty (pending/overdue) pre Inspector."""
+        self._demand = bool(flag)
+        if pending is not None:
+            self._pending = max(0, int(pending))
+        if overdue is not None:
+            self._overdue = max(0, int(overdue))
 
     def _access_stopped(self) -> bool:
         if not self._terminal and self._stop_file is not None:
@@ -150,13 +178,16 @@ class PoliteHTTP:
             self._terminal = True
         return self._terminal
 
-    def _stop_access(self, status: int) -> None:
-        self.pause_reason = self.last_error = f"Trvalý STOP: HTTP {status}"
+    def _stop_access(self, label: str) -> None:
+        self.pause_reason = self.last_error = f"Trvalý STOP: {label}"
         self._terminal = True
+        if self._stop_file is None:
+            log.warning("%s %s: %s (STOP bez marker súboru)", self.name, self.lane, self.pause_reason)
+            return
         try:
             # Už samotná existencia súboru blokuje štart, aj pri neúplnom zápise.
             with self._stop_file.open("x") as f:
-                f.write(f"HTTP {status}\n")
+                f.write(f"{label}\n")
                 f.flush()
                 os.fsync(f.fileno())
         except FileExistsError:
@@ -171,12 +202,28 @@ class PoliteHTTP:
             if until > self.paused_until:
                 self.paused_until, self.pause_reason = until, reason
                 log.warning("%s %s: pauza %.0f s (%s)", self.name, self.lane, seconds, reason)
+        self.rate.note_pause(until)
 
     def _slow_down(self) -> None:
-        """Volať pod zámkom: dočasné zlyhanie servera -> väčší odstup štartov."""
+        """Volať pod zámkom: dočasné zlyhanie servera -> väčší odstup štartov.
+        S explicitne povoleným adaptívnym rozsahom rozhoduje o znížení `AdaptiveRate` (3× transient / 5 % okna)."""
         self._ok_streak = 0
+        if self.rate.authorized:
+            return
         if self.adaptive:
-            self.interval = min(self.max_interval, max(self.interval * 2, self.min_interval, BACKOFF_FLOOR))
+            self.interval = max(1.0 / self.rate.hard, BACKOFF_FLOOR, min(self.max_interval, self.interval * 2))
+            self.rate.note_interval(1.0 / self.interval)
+
+    def _sync_rate(self) -> None:
+        """Premietne rozhodnutie regulátora do odstupu; bez explicitného povolenia len spomaľuje."""
+        rate = self.rate
+        with self._lock:                     # súbežné _slow_down nesmie byť prepísané starým odstupom
+            target = rate.interval()
+            if rate.authorized or target > self.interval:
+                self.interval = min(self.max_interval, max(1.0 / rate.hard, target))
+        if rate.paused() and rate.backoff > self.paused_until:
+            with self._lock:
+                self.paused_until, self.pause_reason = rate.backoff, "adaptívne spomalenie"
 
     def metrics(self, window: float = 60.0) -> dict:
         now = self.clock()
@@ -221,9 +268,10 @@ class PoliteHTTP:
             by_endpoint.setdefault(endpoint, {})[outcome] = n
         return {"lane": self.lane, "requests": self.total, "by_endpoint": by_endpoint,
                 "paused_until": self.paused_until if self.clock() < self.paused_until else None,
-                "pause_reason": self.pause_reason,
+                "pause_reason": self.pause_reason, "terminal": self._terminal,
                 "last_ok_at": self.last_ok_at or None, "last_error": self.last_error,
                 "consecutive_failures": self._fails, "bytes_wire": self.bytes_wire, "bytes_body": self.bytes_body,
+                "adaptive_rate": self.rate.snapshot({"pending": self._pending, "overdue": self._overdue}),
                 "metrics": self.metrics()}
 
     # ------------------------------------------------------------------ požiadavka
@@ -240,20 +288,21 @@ class PoliteHTTP:
         now = self.clock()
         if self._access_stopped():
             return Result(False, error="blocked", started_at=now, finished_at=now)
-        if now < self.paused_until:
+        if now < self.paused_until or self.rate.paused():
             return self._paused(endpoint, now)
+        kind, demand = ("discovery" if endpoint in DISCOVERY_ENDPOINTS else "refresh"), self._demand
         with self._slots:
             self._rate_wait(f"{self.name}-{self.lane}", self.interval)
             started = self.clock()
             if self._access_stopped():
                 return Result(False, error="blocked", started_at=started, finished_at=started)
-            if started < self.paused_until:          # pauza začala, kým požiadavka čakala v limiteri
+            if started < self.paused_until or self.rate.paused():   # pauza počas čakania v limiteri
                 return self._paused(endpoint, started)
             with self._lock:
                 self.total += 1
                 self.in_flight += 1
             try:
-                return self._send(send, endpoint, started)
+                return self._send(send, endpoint, started, kind, demand)
             finally:
                 with self._lock:
                     self.in_flight -= 1
@@ -263,38 +312,56 @@ class PoliteHTTP:
             self.counts[(endpoint, "paused")] += 1
         return Result(False, None, None, "paused", 0.0, now, now)
 
-    def _send(self, send, endpoint: str, started: float) -> Result:
+    def _send(self, send, endpoint: str, started: float, kind: str, demand: bool) -> Result:
         try:
             r = send()
         except requests.Timeout:
-            return self._fail(endpoint, None, "timeout", started)
+            return self._fail(endpoint, None, "timeout", started, kind=kind, demand=demand)
         except requests.RequestException as e:
-            return self._fail(endpoint, None, "connection", started, type(e).__name__)
+            return self._fail(endpoint, None, "connection", started, type(e).__name__, kind=kind, demand=demand)
         try:
-            return self._handle(r, endpoint, started)
+            return self._handle(r, endpoint, started, kind, demand)
         finally:
             close = getattr(r, "close", None)
             if close is not None:
                 close()
 
-    def _handle(self, r, endpoint: str, started: float) -> Result:
+    def _handle(self, r, endpoint: str, started: float, kind: str, demand: bool) -> Result:
         status = r.status_code
+        headers = getattr(r, "headers", None) or {}
+        challenge = next((v for k, v in headers.items() if str(k).lower() == "cf-mitigated"), "")
+        if isinstance(challenge, str) and challenge.strip().lower() == "challenge":
+            finished = self.clock()
+            self.last_error = "challenge"
+            self._record(endpoint, "challenge", started, finished, 0, 0, status)
+            self.rate.observe(started, "restricted", kind, demand)
+            if self._stop_file is not None:
+                self._stop_access("challenge")
+            else:                            # výslovná výzva je fail closed aj bez marker súboru
+                self.pause_reason = "challenge – zastavené"
+                self._terminal = True
+            return Result(False, status, None, "blocked", finished - started, started, finished, challenge=True)
         if status == 200:
-            return self._ok(r, endpoint, started)
+            return self._ok(r, endpoint, started, kind, demand)
         finished = self.clock()
         if status == 404:
             with self._lock:
                 self._fails = 0
             self._record(endpoint, "not_found", started, finished, 0, 0, status)
+            self.rate.observe(started, "other", kind, demand)
             return Result(False, status, None, "not_found", finished - started, started, finished)
-        if self._stop_file is not None and status in (401, 403, 429):
-            self._stop_access(status)
+        if status in (401, 403, 407, 429) and self._stop_file is not None:
+            self._stop_access(f"HTTP {status}")
             self._record(endpoint, "blocked", started, finished, 0, 0, status)
+            self.rate.observe(started, "restricted", kind, demand)
             return Result(False, status, None, "blocked", finished - started, started, finished)
-        if status in (401, 403):
+        if status in (401, 403, 407):        # odmietnutie prístupu = fail closed, žiadne ďalšie pokusy
             self.last_error = f"blocked {status}"
+            self.pause_reason = f"HTTP {status} – zastavené"
+            self._terminal = True
             self._record(endpoint, "blocked", started, finished, 0, 0, status)
-            self._pause(self.block_pause, f"HTTP {status} – zastavené")
+            self.rate.observe(started, "restricted", kind, demand)
+            log.warning("%s %s %s: %s", self.name, self.lane, endpoint, self.pause_reason)
             return Result(False, status, None, "blocked", finished - started, started, finished)
         if status in (429, 503):
             with self._lock:
@@ -302,46 +369,56 @@ class PoliteHTTP:
                 hits = self._rate_hits
                 self._slow_down()
             wait = retry_after(r.headers.get("Retry-After"), finished)
+            retry = wait
             if wait is None:
                 wait = min(900.0, 30.0 * 2 ** (hits - 1)) * random.uniform(1.0, 1.25)
             self.last_error = f"HTTP {status}"
             self._record(endpoint, "rate_limited", started, finished, 0, 0, status)
+            self.rate.observe(started, "transient", kind, demand, retry=retry or 0.0)
+            self._sync_rate()
             self._pause(max(wait, 1.0), f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
             return Result(False, status, None, "rate_limited", finished - started, started, finished)
-        return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started)
+        return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started,
+                          kind=kind, demand=demand)
 
-    def _ok(self, r, endpoint: str, started: float) -> Result:
+    def _ok(self, r, endpoint: str, started: float, kind: str, demand: bool) -> Result:
         wire = body_len = 0
         if hasattr(r, "iter_content"):
             try:
                 body, wire, body_len = self._read_body(r)
             except requests.RequestException as e:
-                return self._fail(endpoint, 200, "connection", started, type(e).__name__)
+                return self._fail(endpoint, 200, "connection", started, type(e).__name__, kind=kind, demand=demand)
             if body is None:
                 finished = self.clock()
                 self.last_error = f"too_large > {self.max_bytes} B"
                 self._record(endpoint, "too_large", started, finished, wire, body_len, 200)
+                self.rate.observe(started, "invalid", kind, demand)
                 log.warning("%s %s %s: odpoveď väčšia než %d B – zahodená", self.name, self.lane, endpoint,
                             self.max_bytes)
                 return Result(False, 200, None, "too_large", finished - started, started, finished, wire, body_len)
             try:
                 data = json.loads(body)
             except ValueError:
-                return self._fail(endpoint, 200, "invalid_json", started, wire=wire, body=body_len)
+                return self._fail(endpoint, 200, "invalid_json", started, wire=wire, body=body_len,
+                                  kind=kind, demand=demand)
         else:                                       # injektovaná testovacia session bez streamovania
             try:
                 data = r.json()
             except ValueError:
-                return self._fail(endpoint, 200, "invalid_json", started)
+                return self._fail(endpoint, 200, "invalid_json", started, kind=kind, demand=demand)
         finished = self.clock()
         with self._lock:
             self._fails = self._rate_hits = 0
             self._ok_streak += 1
-            if self.adaptive and self.interval > self.min_interval and self._ok_streak >= RECOVER_AFTER:
+            if not self.rate.authorized and self.adaptive and self.interval > self.min_interval \
+                    and self._ok_streak >= RECOVER_AFTER:
                 self.interval = max(self.min_interval, self.interval * RECOVER_FACTOR)
                 self._ok_streak = 0
+                self.rate.note_interval(1.0 / self.interval, "healthy_recovery")
             self.last_ok_at = finished
         self._record(endpoint, "ok", started, finished, wire, body_len, 200)
+        self.rate.observe(started, "ok", kind, demand)
+        self._sync_rate()
         return Result(True, 200, data, None, finished - started, started, finished, wire, body_len)
 
     def _read_body(self, r) -> tuple[bytes | None, int, int]:
@@ -372,7 +449,7 @@ class PoliteHTTP:
             self._samples.append((finished, max(0.0, finished - started), wire, body, endpoint, outcome, status))
 
     def _fail(self, endpoint: str, status: int | None, error: str, started: float, detail: str = "",
-              wire: int = 0, body: int = 0) -> Result:
+              wire: int = 0, body: int = 0, *, kind: str, demand: bool) -> Result:
         finished = self.clock()
         with self._lock:
             self._fails += 1
@@ -381,9 +458,16 @@ class PoliteHTTP:
                 self._slow_down()
         self.last_error = f"{error} {detail}".strip()
         self._record(endpoint, error, started, finished, wire, body, status)
+        outcome = "transient" if error in ("timeout", "connection", "server_error") else "invalid"
+        self.rate.observe(started, outcome, kind, demand)
+        legacy_pause = min(300.0, 5.0 * 2 ** (fails - 5)) * random.uniform(1.0, 1.3) if fails >= 5 else 0.0
+        self._sync_rate()
+        adaptive_pause = max(0.0, self.rate.backoff - finished)
+        pause = max(legacy_pause, adaptive_pause)
         if fails in (1, 5) or fails % 50 == 0:
             log.warning("%s %s %s: %s (%d. zlyhanie po sebe)", self.name, self.lane, endpoint, self.last_error,
                         fails)
-        if fails >= 5:
-            self._pause(min(300.0, 5.0 * 2 ** (fails - 5)) * random.uniform(1.0, 1.3), f"{fails} zlyhaní po sebe")
+        if pause > 0:
+            self._pause(pause, f"{fails} zlyhaní po sebe"
+                        if fails >= 5 and legacy_pause >= adaptive_pause else "adaptívne spomalenie")
         return Result(False, status, None, error, finished - started, started, finished, wire, body)

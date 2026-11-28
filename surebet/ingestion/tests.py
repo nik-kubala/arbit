@@ -1532,6 +1532,289 @@ def test_prematch_fetch_waits_for_healthy_round() -> None:
     assert _until(lambda: runner._worker is None)
 
 
+class _Resp:
+    """Minimálna odpoveď pre injektovanú session (bez streamovania -> `PoliteHTTP` použije `.json()`)."""
+
+    def __init__(self, status: int = 200, data=None, headers: dict | None = None, bad_json: bool = False):
+        self.status_code, self.data, self.headers, self.bad_json = status, data, headers or {}, bad_json
+
+    def json(self):
+        if self.bad_json:
+            raise ValueError("nie JSON")
+        return [] if self.data is None else self.data
+
+
+class _Seq:
+    """Session so skriptom odpovedí; `latency` posúva injektované hodiny (latencia odpovede)."""
+
+    headers: dict = {}
+
+    def __init__(self, clock: "Clock", script=None, latency: float = 0.0):
+        self.clock, self.script, self.latency, self.calls = clock, list(script or ()), latency, 0
+
+    def get(self, *args, **kwargs):
+        self.calls += 1
+        self.clock.t += self.latency
+        return self.script.pop(0) if self.script else _Resp()
+
+
+def _paced(http, clock: "Clock", session: _Seq, count: int, step: float, demand: bool = True) -> None:
+    """Požiadavky štartujú `step` sekúnd od seba, takže pozorované rps sedí s tempom pruhu."""
+    http.set_demand(demand)
+    for _ in range(count):
+        clock.t += step - session.latency
+        r = http.get("/d", endpoint="detail")
+        assert r.ok or r.error in ("server_error", "rate_limited"), r
+
+
+def test_http_adaptive_default_envelope() -> None:
+    """Bez explicitnej konfigurácie sa envelope nemení: štart = strop = 4 rps, rast nie je povolený."""
+    clock = Clock(1000.0)
+    session = _Seq(clock, [_Resp(503)])
+    from .transport.http import PoliteHTTP
+    h = PoliteHTTP("http://test", {}, "test", min_interval=0.25, session=session, clock=clock,
+                   rate_wait=lambda *_: None, max_interval=8)
+    rate = h.stats()["adaptive_rate"]
+    assert (rate["initial_rps"], rate["current_rps"], rate["adaptive_ceiling_rps"], rate["hard_max_rps"]) == \
+        (4.0, 4.0, 4.0, 4.0), rate
+    assert {"observed_rps", "utilization", "success_rate", "error_rate", "latency_ms", "allocation",
+            "backoff_until", "last_adjustment", "adjustments", "workload"} <= set(rate)
+    assert h.get("/d").error == "rate_limited"
+    clock.t += 120
+    assert h.interval == 0.5 and abs(h.stats()["adaptive_rate"]["current_rps"] - 2.0) < 1e-9
+    session.script.extend(_Resp() for _ in range(20))
+    for _ in range(20):
+        assert h.get("/d").ok
+    assert abs(h.interval - 0.4) < 1e-9                  # pôvodná obnova 0,8×, nie skok
+    session.script.extend(_Resp() for _ in range(80))
+    for _ in range(80):
+        assert h.get("/d").ok
+    assert h.interval == 0.25 and h.stats()["adaptive_rate"]["current_rps"] == 4.0
+    reasons = [a["reason"] for a in h.stats()["adaptive_rate"]["adjustments"]]
+    assert reasons[0] == "transient_errors" and "healthy_recovery" in reasons, reasons
+    # aj so skutočným tlakom a zdravými oknami tempo nad nominál nerastie
+    _paced(h, clock, session, 400, 0.25)
+    assert h.stats()["adaptive_rate"]["current_rps"] == 4.0
+
+
+def test_http_adaptive_growth_is_bounded_and_demand_aware() -> None:
+    """Dve zdravé tlakové okná povolia rast max +15 % / +0,5 rps; bez tlaku alebo využitia nerastie."""
+    from .transport.http import PoliteHTTP
+
+    def make(**kw):
+        clock = Clock(1000.0)
+        session = _Seq(clock)
+        h = PoliteHTTP("http://test", {}, "test", min_interval=0.5, session=session, clock=clock,
+                       rate_wait=lambda *_: None, rate_initial_rps=2, rate_adaptive_ceiling_rps=4,
+                       rate_hard_max_rps=4, rate_window_sec=60, **kw)
+        return h, clock, session
+
+    h, clock, session = make()
+    _paced(h, clock, session, 120, 0.5)                  # prvé zdravé okno = základňa latencie
+    assert h.stats()["adaptive_rate"]["current_rps"] == 2.0
+    _paced(h, clock, session, 120, 0.5)
+    rate = h.stats()["adaptive_rate"]
+    assert abs(rate["current_rps"] - 2.3) < 1e-9, rate     # +15 % (0,5/s by bolo viac)
+    assert rate["last_adjustment"]["reason"] == "freshness_pressure"
+    assert abs(rate["last_adjustment"]["to"] - 2.3) < 1e-9
+    for _ in range(10):
+        _paced(h, clock, session, 120, 0.5)
+    rate = h.stats()["adaptive_rate"]
+    assert rate["current_rps"] <= rate["hard_max_rps"] == 4.0
+    assert all(a["to"] <= 4.0 for a in rate["adjustments"])
+
+    h, clock, session = make()
+    for _ in range(4):                                    # žiadny tlak na čerstvosť
+        _paced(h, clock, session, 120, 0.5, demand=False)
+    assert h.stats()["adaptive_rate"]["current_rps"] == 2.0
+
+    h, clock, session = make()
+    for _ in range(4):                                    # príliš nízke využitie (0,5/s pri 2/s)
+        _paced(h, clock, session, 30, 2.0)
+    assert h.stats()["adaptive_rate"]["current_rps"] == 2.0
+
+    h, clock, session = make()
+    for _ in range(120):
+        session.script.append(_Resp(500) if _ in (10, 30, 50, 70, 90, 110) else _Resp())
+    _paced(h, clock, session, 120, 0.5)
+    rate = h.stats()["adaptive_rate"]
+    assert abs(rate["current_rps"] - 1.5) < 1e-9 and rate["last_adjustment"]["reason"] == "transient_errors", rate
+
+
+def test_http_adaptive_brake_persists_per_source_and_lane() -> None:
+    """Tri prechodné chyby za sebou znížia tempo o 25 % a backoff prežije reštart v stavovom súbore."""
+    from .transport.http import PoliteHTTP
+
+    with tempfile.TemporaryDirectory() as tmp:
+        state = Path(tmp) / "rates.json"
+        clock = Clock(1000.0)
+        session = _Seq(clock, [_Resp(500), _Resp(500), _Resp(500)])
+        kwargs = dict(min_interval=0.5, session=session, clock=clock, rate_wait=lambda *_: None,
+                      rate_initial_rps=2, rate_adaptive_ceiling_rps=3, rate_hard_max_rps=3,
+                      rate_window_sec=60, rate_state=state)
+        h = PoliteHTTP("http://test", {}, "test", **kwargs)
+        assert [h.get("/d").error for _ in range(3)] == ["server_error"] * 3
+        rate = h.stats()["adaptive_rate"]
+        assert abs(rate["current_rps"] - 1.5) < 1e-9 and rate["backoff_until"] is not None, rate
+        assert abs(1.0 / h.interval - rate["current_rps"]) < 1e-9      # telemetria = skutočný odstup
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        entry = saved["rates"]["test"]["prematch"]
+        assert saved["schema"] == "surebet-native-rates/1" and abs(entry["current"] - 1.5) < 1e-9
+        assert entry["backoff"] > clock.t and entry["adjustments"][-1]["reason"] == "transient_errors"
+
+        session2 = _Seq(clock)
+        h2 = PoliteHTTP("http://test", {}, "test", **{**kwargs, "session": session2})
+        assert abs(h2.stats()["adaptive_rate"]["current_rps"] - 1.5) < 1e-9 and h2.paused()
+        assert abs(1.0 / h2.interval - h2.stats()["adaptive_rate"]["current_rps"]) < 1e-9
+        assert h2.get("/d").error == "paused" and session2.calls == 0
+        clock.t += 10
+        assert h2.get("/d").ok
+
+
+def test_http_adaptive_latency_brake() -> None:
+    """Skok p95 latencie proti zdravej základni zníži tempo (relatívne aj absolútne)."""
+    from .transport.http import PoliteHTTP
+
+    clock = Clock(1000.0)
+    session = _Seq(clock, latency=0.001)
+    h = PoliteHTTP("http://test", {}, "test", min_interval=0.5, session=session, clock=clock,
+                   rate_wait=lambda *_: None, rate_initial_rps=2, rate_adaptive_ceiling_rps=3,
+                   rate_hard_max_rps=3, rate_window_sec=60)
+    _paced(h, clock, session, 120, 0.5)
+    assert h.stats()["adaptive_rate"]["latency_ms"]["p95"] == 25
+    session.latency = 0.2
+    _paced(h, clock, session, 120, 0.5)
+    rate = h.stats()["adaptive_rate"]
+    assert abs(rate["current_rps"] - 1.5) < 1e-9 and rate["last_adjustment"]["reason"] == "latency", rate
+
+
+def test_http_access_fails_closed_without_stop_marker() -> None:
+    """401/403 a explicitná výzva sú terminálne aj bez nasadeného STOP súboru; 429 zostáva prechodné."""
+    from unittest.mock import patch
+
+    from .transport.http import PoliteHTTP
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("SUREBET_NATIVE_STOP_FILE", None)
+        clock = Clock(1000.0)
+        for status in (401, 407):
+            session = _Seq(clock, [_Resp(status), _Resp()])
+            h = PoliteHTTP("http://test", {}, "test", session=session, clock=clock, rate_wait=lambda *_: None)
+            assert h.get("/d").error == "blocked" and h.stats()["terminal"] is True
+            assert h.get("/d").error == "blocked" and session.calls == 1
+            assert h.stats()["pause_reason"] == f"HTTP {status} – zastavené"
+
+        session = _Seq(clock, [_Resp(200, headers={"CF-Mitigated": "Challenge"})])
+        h = PoliteHTTP("http://test", {}, "test", session=session, clock=clock, rate_wait=lambda *_: None)
+        r = h.get("/d")
+        assert r.error == "blocked" and r.challenge and r.data is None and not r.ok
+        assert h.stats()["terminal"] is True and h.stats()["last_error"] == "challenge"
+        assert "challenge" in h.stats()["pause_reason"]
+
+        session = _Seq(clock, [_Resp(429, headers={"Retry-After": "120"}), _Resp()])
+        h = PoliteHTTP("http://test", {}, "test", session=session, clock=clock, rate_wait=lambda *_: None)
+        assert h.get("/d").error == "rate_limited" and h.stats()["terminal"] is False and h.paused()
+        clock.t += 121
+        assert h.get("/d").ok
+
+    with tempfile.TemporaryDirectory() as tmp:
+        marker = Path(tmp) / "ACCESS-STOP"
+        with patch.dict(os.environ, {"SUREBET_NATIVE_STOP_FILE": str(marker)}):
+            for resp, label in ((_Resp(401), "HTTP 401"), (_Resp(429), "HTTP 429"),
+                                (_Resp(200, headers={"cf-mitigated": "challenge"}), "challenge")):
+                if marker.exists():
+                    marker.unlink()
+                session = _Seq(Clock(1000.0), [resp])
+                h = PoliteHTTP("http://test", {}, "test", session=session, clock=session.clock,
+                               rate_wait=lambda *_: None)
+                assert h.get("/d").error == "blocked" and h.stats()["terminal"] is True
+                assert marker.read_text(encoding="utf-8").strip() == label
+
+
+def test_http_adaptive_snapshot_schema_and_workload() -> None:
+    """`stats()['adaptive_rate']` má rovnaké kľúče ako JS regulátor vrátane rozdelenia a tlaku."""
+    from .transport.http import PoliteHTTP
+
+    clock = Clock(1000.0)
+    session = _Seq(clock)
+    h = PoliteHTTP("http://test", {}, "test", min_interval=0.5, session=session, clock=clock,
+                   rate_wait=lambda *_: None, rate_initial_rps=2, rate_hard_max_rps=2)
+    h.set_demand(True)
+    assert h.get("/categories", endpoint="categories").ok
+    assert h.get("/d", endpoint="detail").ok
+    rate = h.stats()["adaptive_rate"]
+    assert set(rate) == {"sample_count", "sample_sec", "observed_rps", "utilization", "success_rate",
+                         "error_rate", "latency_ms", "allocation", "initial_rps", "current_rps",
+                         "adaptive_ceiling_rps", "hard_max_rps", "backoff_until", "last_adjustment",
+                         "adjustments", "workload"}, rate
+    assert rate["allocation"] == {"discovery": 1, "refresh": 1} and rate["workload"]["demand"] == 2
+    assert (rate["workload"]["pending"], rate["workload"]["overdue"]) == (0, 0)
+    assert set(rate["latency_ms"]) == {"p50", "p95"}
+
+
+def test_http_adaptive_store_rejects_malformed_and_hard_bound() -> None:
+    """Poškodený stavový súbor sa ignoruje (žiadne NaN/inf) a prvý request nikdy neprekročí hard strop."""
+    from .transport.http import PoliteHTTP
+
+    with tempfile.TemporaryDirectory() as tmp:
+        state = Path(tmp) / "rates.json"
+        for payload in ({"schema": "surebet-native-rates/1", "rates": []},
+                        {"schema": "surebet-native-rates/1", "rates": {"test": []}},
+                        {"schema": "surebet-native-rates/1",
+                         "rates": {"test": {"prematch": {"current": 10**400, "backoff": float("inf"),
+                                                         "ceiling": "x",
+                                                         "adjustments": [{"at": 1, "from": 0, "to": 1,
+                                                                          "ceiling": 1, "reason": []},
+                                                                         {"reason": "nope"}]}}}}):
+            state.write_text(json.dumps(payload), encoding="utf-8")
+            h = PoliteHTTP("http://test", {}, "test", min_interval=0.5, rate_state=state)
+            assert h.stats()["adaptive_rate"]["current_rps"] == 2.0 and not h.paused()
+        from .transport.rate import MAX_STATE_BYTES
+        state.write_bytes(b"x" * (MAX_STATE_BYTES + 1))
+        h = PoliteHTTP("http://test", {}, "test", min_interval=0.5, rate_state=state)
+        assert h.stats()["adaptive_rate"]["current_rps"] == 2.0
+        # explicitne nízky hard strop: odstup musí byť aspoň 1/hard aj na prvom requeste a po reštarte
+        waits: list[float] = []
+        session = _Seq(Clock(1000.0), [_Resp(), _Resp()])
+        kwargs = dict(min_interval=0.25, session=session, clock=session.clock,
+                      rate_wait=lambda _key, interval: waits.append(interval),
+                      rate_initial_rps=0.1, rate_hard_max_rps=0.1, rate_state=state)
+        state.write_text(json.dumps({"schema": "surebet-native-rates/1", "rates": {}}), encoding="utf-8")
+        h = PoliteHTTP("http://test", {}, "test", **kwargs)
+        assert h.interval >= 10.0 and h.max_interval >= 10.0
+        assert h.get("/d").ok and waits[-1] >= 10.0
+        h2 = PoliteHTTP("http://test", {}, "test", **kwargs)
+        assert h2.interval >= 10.0 and h2.get("/d").ok and waits[-1] >= 10.0
+        # nekladný alebo podprahový explicitný strop = jasná chyba, nie tichý prevrátený interval
+        for bad in (0, -1, 0.01, float("inf"), "x"):
+            try:
+                PoliteHTTP("http://test", {}, "test", min_interval=0.5, rate_hard_max_rps=bad)
+            except ValueError as exc:
+                assert "hard_max_rps" in str(exc)
+            else:
+                raise AssertionError(f"hard_max_rps={bad!r} sa musí odmietnuť")
+        # zlomkový strop nad technickým minimom je platný: 0,5 rps = 2 s odstup
+        slow = PoliteHTTP("http://test", {}, "test", min_interval=0.25, rate_hard_max_rps=0.5)
+        assert slow.interval == 2.0 and slow.stats()["adaptive_rate"]["hard_max_rps"] == 0.5
+        # pôvodný veľmi dlhý interval (1/60 rps) zostáva konzistentný aj po spomalení
+        legacy = PoliteHTTP("http://test", {}, "test", min_interval=60.0,
+                            session=_Seq(Clock(1000.0), [_Resp(500)]), clock=Clock(1000.0),
+                            rate_wait=lambda *_: None)
+        assert legacy.interval == 60.0 and legacy.get("/d").error == "server_error"
+        assert legacy.interval == 60.0
+        # initial == hard == 4: spomalenie ani obnova nesmie prekročiť 4 rps ani ísť pod 1/4 s
+        tight_clock = Clock(2000.0)
+        tight = PoliteHTTP("http://test", {}, "test", min_interval=0.25,
+                           session=_Seq(tight_clock, [_Resp(500)] * 3), clock=tight_clock,
+                           rate_wait=lambda *_: None, rate_initial_rps=4, rate_hard_max_rps=4,
+                           rate_window_sec=60, rate_state=None)
+        assert (tight.rate.initial, tight.rate.ceiling, tight.rate.hard, tight.interval) == (4.0, 4.0, 4.0, 0.25)
+        assert [tight.get("/d").error for _ in range(3)] == ["server_error"] * 3
+        rate = tight.stats()["adaptive_rate"]
+        assert abs(rate["current_rps"] - 3.0) < 1e-9 and rate["current_rps"] <= rate["hard_max_rps"]
+        assert abs(1.0 / tight.interval - rate["current_rps"]) < 1e-9
+
+
 def run() -> None:
     status_file = runtime.STATUS_FILE
     with tempfile.TemporaryDirectory() as tmp:

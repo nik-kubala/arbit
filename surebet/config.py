@@ -28,6 +28,12 @@ def _list(name: str, default: str = "") -> list[str]:
     return [s.strip() for s in os.getenv(name, default).split(",") if s.strip()]
 
 
+def _opt_float(name: str) -> float | None:
+    """Nezadaná premenná = None (žiadne explicitné povolenie adaptívneho tempa)."""
+    value = os.getenv(name, "").strip()
+    return float(value) if value else None
+
+
 # Športy úplne vypnuté (nesťahujú sa, neporovnávajú, nechodia do Telegramu). 7. 11.: hokej vypnutý na žiadosť
 # používateľa, kým nebude druhý účet PulseScore. Prázdne = nič vypnuté.
 # 11. 11. 2026: hokej znova zapnutý (používateľ) – kurzy Bet365 naň dodáva vlastný zberač v Chrome, nie PulseScore.
@@ -88,6 +94,13 @@ FORTUNA_TOURNAMENTS = _list("FORTUNA_TOURNAMENTS")
 # Priepustnosť = min(1/FORTUNA_MIN_INTERVAL, FORTUNA_WORKERS / latencia). Zvyšovať až podľa merania (probe r9).
 # Pri 429/503/timeoutoch sa odstup sám zdvojnásobí, po sérii úspechov pomaly vráti (nikdy pod toto minimum).
 FORTUNA_MIN_INTERVAL = float(os.getenv("FORTUNA_MIN_INTERVAL", "0.25"))
+# Adaptívne tempo (docs/adaptive-bookmaker-rates.md): bez týchto premenných sa envelope nezvyšuje,
+# `FORTUNA_MIN_INTERVAL` zostáva štart aj tvrdý strop. Explicitný hard max povoľuje rast.
+FORTUNA_INITIAL_RPS = _opt_float("FORTUNA_INITIAL_RPS")
+FORTUNA_ADAPTIVE_CEILING_RPS = _opt_float("FORTUNA_ADAPTIVE_CEILING_RPS")
+FORTUNA_HARD_MAX_RPS = _opt_float("FORTUNA_HARD_MAX_RPS")
+FORTUNA_RATE_WINDOW_SEC = _opt_float("FORTUNA_RATE_WINDOW_SEC")
+FORTUNA_RATE_STATE = os.getenv("FORTUNA_RATE_STATE", "native_rate.json")
 FORTUNA_MODE = os.getenv("FORTUNA_MODE", "balanced")          # light | balanced | max (max. pokrytie)
 FORTUNA_MARKETS = os.getenv("FORTUNA_MARKETS", "detail")       # detail (fallback prehľad) | overview
 FORTUNA_WORKERS = int(os.getenv("FORTUNA_WORKERS", "2"))       # max. súbežných requestov (pool spojení)
@@ -104,6 +117,10 @@ FORTUNA_WS_BASE = os.getenv("FORTUNA_WS_BASE", "wss://ws-offer.ifortuna.sk/stomp
 # LIVE: REST snímka + WebSocket (SockJS/STOMP). Predvolene vypnuté do overenia na reálnom webe.
 FORTUNA_LIVE = os.getenv("FORTUNA_LIVE", "0") == "1"
 FORTUNA_LIVE_MIN_INTERVAL = float(os.getenv("FORTUNA_LIVE_MIN_INTERVAL", "0.5"))   # min. odstup LIVE requestov
+FORTUNA_LIVE_INITIAL_RPS = _opt_float("FORTUNA_LIVE_INITIAL_RPS")
+FORTUNA_LIVE_ADAPTIVE_CEILING_RPS = _opt_float("FORTUNA_LIVE_ADAPTIVE_CEILING_RPS")
+FORTUNA_LIVE_HARD_MAX_RPS = _opt_float("FORTUNA_LIVE_HARD_MAX_RPS")
+FORTUNA_LIVE_RATE_WINDOW_SEC = _opt_float("FORTUNA_LIVE_RATE_WINDOW_SEC")
 FORTUNA_LIVE_SPORTS = _list("FORTUNA_LIVE_SPORTS")       # zber: prázdne = všetky športy (scanner filtruje LIVE_SPORTS)
 FORTUNA_LIVE_RECONCILE_SEC = int(os.getenv("FORTUNA_LIVE_RECONCILE_SEC", "90"))   # REST dorovnanie zápasu
 FORTUNA_LIVE_DISCOVERY_SEC = int(os.getenv("FORTUNA_LIVE_DISCOVERY_SEC", "120"))
@@ -117,9 +134,19 @@ FORTUNA_LIVE_STALE_SEC = float(os.getenv("FORTUNA_LIVE_STALE_SEC", "25"))       
 # nekomprimuje). Kurz platí 2 × cyklus. TIPOS_MIN_INTERVAL = min. odstup požiadaviek (s), pri 429/503 sa sám zväčší.
 TIPOS_CYCLE_SEC = int(os.getenv("TIPOS_CYCLE_SEC", "180"))
 TIPOS_MIN_INTERVAL = float(os.getenv("TIPOS_MIN_INTERVAL", "1.0"))
+# Adaptívne tempo: `TIPOS_MIN_INTERVAL` = štart aj tvrdý strop, kým operátor nezadá explicitný hard max.
+TIPOS_INITIAL_RPS = _opt_float("TIPOS_INITIAL_RPS")
+TIPOS_ADAPTIVE_CEILING_RPS = _opt_float("TIPOS_ADAPTIVE_CEILING_RPS")
+TIPOS_HARD_MAX_RPS = _opt_float("TIPOS_HARD_MAX_RPS")
+TIPOS_RATE_WINDOW_SEC = _opt_float("TIPOS_RATE_WINDOW_SEC")
+TIPOS_RATE_STATE = os.getenv("TIPOS_RATE_STATE", "native_rate.json")
 # LIVE: zoznam LIVE zápasov každých X s (vlastný pruh; 15 s, keď všetko pokrýva SignalR detail so všetkými trhmi);
 # 0 = LIVE sa nezbiera (ani SignalR)
 TIPOS_LIVE_SEC = float(os.getenv("TIPOS_LIVE_SEC", "3"))
+TIPOS_LIVE_INITIAL_RPS = _opt_float("TIPOS_LIVE_INITIAL_RPS")
+TIPOS_LIVE_ADAPTIVE_CEILING_RPS = _opt_float("TIPOS_LIVE_ADAPTIVE_CEILING_RPS")
+TIPOS_LIVE_HARD_MAX_RPS = _opt_float("TIPOS_LIVE_HARD_MAX_RPS")
+TIPOS_LIVE_RATE_WINDOW_SEC = _opt_float("TIPOS_LIVE_RATE_WINDOW_SEC")
 ODDSPAPI_KEY = os.getenv("ODDSPAPI_KEY", "")
 ODDSPAPI_TOURNAMENTS = [int(x) for x in _list("ODDSPAPI_TOURNAMENTS")]
 ODDSPAPI_BOOKMAKERS = _list("ODDSPAPI_BOOKMAKERS", "bet365")

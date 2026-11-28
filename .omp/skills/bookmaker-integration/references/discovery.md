@@ -6,8 +6,8 @@ Goal: a written, evidence-backed answer to "how do I enumerate every sport → c
 ## Rules that are not negotiable
 
 - Read-only, public offer data only. No login, no betting, no account endpoints.
-- Traffic against the real site is permitted without restrictions — the user granted standing permission
-  (OMP relay or any other means). Measure what the site actually does; do not assume a cap.
+- Obtain explicit consent before making requests against a real bookmaker, including via Chrome Relay.
+  Stay inside the agreed scope and rate. Do not probe blocking thresholds or retry access denials.
 - Never commit cookies, tokens, session ids, account data, or raw HAR files. Run
   `python .omp/skills/bookmaker-integration/scripts/capture_summary.py <file> --strict` before a capture
   becomes a fixture, and extract only response bodies.
@@ -52,7 +52,7 @@ evidence of field meaning, not of completeness), `surebet/<name>*/`, `extension/
 files, and `docs/scraper-status.md`. Legacy code tells you what someone managed to parse; it is usually
 restricted to a handful of sports and markets — never copy its sport or market allowlist as the scope.
 
-## Mode A — autonomous (browser/network tools available)
+## Mode A — autonomous within the explicitly approved traffic scope
 
 1. Start from documentation, prior captures and the native investigation above. Open the site with network
    recording: home, sport, competition, prematch

@@ -341,7 +341,12 @@ def build() -> FortunaAdapter:
     from ...fortuna.prematch import PrematchConfig, PrematchEngine
 
     http = FortunaHTTP(config.FORTUNA_API_BASE, config.FORTUNA_MIN_INTERVAL, lane="prematch",
-                       max_in_flight=config.FORTUNA_WORKERS)
+                       max_in_flight=config.FORTUNA_WORKERS,
+                       rate_initial_rps=config.FORTUNA_INITIAL_RPS,
+                       rate_adaptive_ceiling_rps=config.FORTUNA_ADAPTIVE_CEILING_RPS,
+                       rate_hard_max_rps=config.FORTUNA_HARD_MAX_RPS,
+                       rate_window_sec=config.FORTUNA_RATE_WINDOW_SEC,
+                       rate_state=config.FORTUNA_RATE_STATE)
     engine = PrematchEngine(http, PrematchConfig(
         mode=config.FORTUNA_MODE, markets=config.FORTUNA_MARKETS, sports=sport_ids(config.FORTUNA_SPORTS),
         tournaments=tuple(config.FORTUNA_TOURNAMENTS), overview_batch=config.FORTUNA_OVERVIEW_BATCH,
@@ -353,7 +358,12 @@ def build() -> FortunaAdapter:
 
         workers = max(1, config.FORTUNA_LIVE_SNAPSHOT_WORKERS)
         lhttp = FortunaHTTP(config.FORTUNA_API_BASE, config.FORTUNA_LIVE_MIN_INTERVAL, lane="live",
-                            max_in_flight=workers)
+                            max_in_flight=workers,
+                            rate_initial_rps=config.FORTUNA_LIVE_INITIAL_RPS,
+                            rate_adaptive_ceiling_rps=config.FORTUNA_LIVE_ADAPTIVE_CEILING_RPS,
+                            rate_hard_max_rps=config.FORTUNA_LIVE_HARD_MAX_RPS,
+                            rate_window_sec=config.FORTUNA_LIVE_RATE_WINDOW_SEC,
+                            rate_state=config.FORTUNA_RATE_STATE)
         sports = sport_ids(config.FORTUNA_LIVE_SPORTS)
         priority = sport_ids(config.LIVE_SPORTS)     # pod stropom odberov majú prednosť športy scannera
         sync = LiveSync(stale_after=config.FORTUNA_LIVE_STALE_SEC,

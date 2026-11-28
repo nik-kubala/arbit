@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import {AdaptiveRate, retryAfter} from './adaptive-rate.mjs';
+
+let t = 1000;
+const world = (site, config = {}, saved = {}) => {
+  let state = saved;
+  const d = {now: () => t, sleep: async ms => { t += ms / 1000; }, load: () => state,
+    save: patch => { state = {...state, ...patch}; }, cfg: {[`${site}_initial_rps`]: 1,
+      [`${site}_adaptive_ceiling_rps`]: 1.1, [`${site}_hard_max_rps`]: 2, [`${site}_rate_window_sec`]: 60, ...config}};
+  return {d, make: () => new AdaptiveRate(d, site, 1, 1, 3)};
+};
+async function window(r, seconds, demand, latency = 0.02, outcome = 'ok') {
+  const end = t + seconds;
+  while (t < end) {
+    if (!await r.pace(() => false)) { t = Math.min(end, r.snapshot().backoff_until); continue; }
+    const at = t;
+    t += latency;
+    r.observe(at, outcome, 'refresh', demand);
+  }
+}
+
+const a = world('nike'), r = a.make();
+await window(r, 140, false);
+assert.equal(r.current, 1, 'nepridávať prevádzku ani pri plnom využití bez potreby');
+await window(r, 150, true);
+assert.ok(r.current > 1 && r.snapshot().adaptive_ceiling_rps > 1.1);
+await window(r, 900, true);
+assert.equal(r.current, 2);
+assert.equal(a.make().current, 2, 'naučené tempo prežije reštart');
+assert.equal(new AdaptiveRate({...a.d, cfg: {...a.d.cfg, nike_hard_max_rps: 1.25}}, 'nike', 1, 1, 3).current, 1.25,
+  'nové nižšie oprávnenie oreže aj naučené tempo');
+const b = world('stake'), q = b.make();
+assert.equal(q.current, 1, 'nezávislý rozpočet');
+for (let i = 0; i < 3; i++) {
+  assert.ok(await r.pace(() => false));
+  r.observe(t, 'transient', 'refresh', true);
+}
+assert.ok(r.current < 2 && r.paused());
+assert.ok(a.make().paused());
+assert.equal(await r.pace(() => false), false);
+assert.equal(q.current, 1);
+assert.ok(await q.pace(() => false));
+t = r.snapshot().backoff_until + 1;
+const slowed = r.current;
+await window(r, 200, true);
+assert.ok(r.current > slowed && r.current <= 2, 'po stabilizácii sa vracia iba postupne');
+
+const slow = world('nike', {nike_initial_rps: 2}).make();
+await window(slow, 130, false, 0.02);
+await window(slow, 130, true, 0.35);
+assert.ok(slow.current < 2, 'rast latencie aj bez HTTP chyby');
+
+const denied = world('tipsport', {tipsport_hard_max_rps: 10}).make();
+assert.equal(denied.snapshot().hard_max_rps, 3, 'fyzický limit volajúceho ostáva');
+let allow = true;
+assert.ok(await denied.pace(() => !allow));
+allow = false;
+denied.observe(t, 'restricted', 'refresh', true);
+assert.equal(await denied.pace(() => !allow), false, 'adaptácia nenahrádza externý zákaz');
+assert.equal(denied.current, 1);
+
+const migrated = world('stake', {}, {cap: 0.4, blockedUntil: t + 10, denied: 3});
+const old = migrated.make();
+assert.equal(old.current, 0.4);
+assert.equal(migrated.d.load().denied, 3);
+const limited = world('stake', {stake_hard_max_rps: 0.3}).make();
+assert.equal(limited.current, 0.3);
+const belowFloor = world('stake', {stake_hard_max_rps: 0.02}).make();
+assert.ok(await belowFloor.pace(() => false));
+const firstSlowStart = t;
+assert.ok(await belowFloor.pace(() => false));
+assert.ok(t - firstSlowStart >= 50, 'ani nízky explicitný strop sa nesmie zaokrúhliť nahor');
+const disabled = world('stake', {stake_hard_max_rps: 0}).make();
+assert.equal(await disabled.pace(() => false), false, 'nulový strop nepovoľuje požiadavky');
+assert.equal(retryAfter('25', t), 25);
+assert.equal(retryAfter(new Date((t + 60) * 1000).toUTCString(), t) >= 59, true);
+assert.equal(retryAfter('garbage', t), 0);
+const retrying = world('doxx'), limitedByServer = retrying.make();
+assert.ok(await limitedByServer.pace(() => false));
+limitedByServer.observe(t, 'transient', 'refresh', false, 30);
+const reduced = limitedByServer.current;
+t += 1;
+limitedByServer.observe(t - 1, 'transient', 'discovery', false, 120);
+assert.equal(retrying.make().snapshot().backoff_until, t + 120);
+assert.equal(limitedByServer.current, reduced, 'súbežná odpoveď predĺži pauzu bez druhého zníženia');
+const waiting = world('nike');
+waiting.d.sleep = async ms => { t += ms / 1000; allow = false; };
+const guard = waiting.make();
+allow = true;
+assert.ok(await guard.pace(() => !allow));
+assert.equal(await guard.pace(() => !allow), false, 'zákaz prijatý počas čakania');
+allow = true;
+const starts = [];
+waiting.d.sleep = async ms => { await new Promise(resolve => setImmediate(resolve)); t += ms / 1000; };
+await Promise.all(Array.from({length: 6}, async () => {
+  if (await guard.pace(() => !allow)) starts.push(t);
+}));
+assert.equal(starts.length, 6);
+assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fronta nezmenší odstup štartov');
+console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');

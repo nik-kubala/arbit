@@ -13,11 +13,12 @@ from pathlib import Path
 
 from ...ingestion import bridge, testkit
 from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import OPEN, REGULATION, SUSPENDED, Fixture, Health, Semantics
+from ...ingestion.contract import OPEN, OVERTIME, REGULATION, SUSPENDED, Fixture, Health, Semantics
 from ...ingestion.semantics import engine_market
 from ...markets import combo_outcomes
 from ...ingestion.store import OddsStore
 from . import INFO, mapping
+from . import cdp_source
 from .cdp_source import SOURCE, CaptureSource
 from ..tipos.api import decode, walk
 
@@ -133,20 +134,46 @@ def _event(fid: int) -> bytes:
     return b"".join(_pb(1, fid) if f == 1 else _pb(f, v) for f, v in _fields(_event_bytes()))
 
 
-def list_page(fids: list[int], declared: int | None) -> str:
+def list_page(fids: list[int], declared: int | None, *, games: list[int] | None = None,
+              bodies: list[bytes] | None = None) -> str:
     """SYNTETICKÁ stránka zoznamu (schéma Events): obal šport 28 / krajina / súťaž + zápasy z reálneho záznamu.
-    `declared = None` = stránka bez poľa 3 (`UnpaginatedEventCount`)."""
-    league = _pb(1, _pb(1, b"10") + _pb(2, b"Liga") + b"".join(_pb(5, _event(fid)) for fid in fids))
+    `declared = None` = stránka bez poľa 3 (`UnpaginatedEventCount`); `games` = pole 2 (`AvailableGames`);
+    `bodies` = hotové bajty zápasov (napr. len trhy filtrované ako GameIds) namiesto `fids`."""
+    events = list(bodies) if bodies is not None else [_event(fid) for fid in fids]
+    league = _pb(1, _pb(1, b"10") + _pb(2, b"Liga") + b"".join(_pb(5, e) for e in events))
     country = _pb(1, _pb(1, b"21") + _pb(2, b"Krajina")) + _pb(2, league)
     sport = _pb(1, _pb(1, b"28") + _pb(2, b"Futbal")) + _pb(4, country)
     count = b"" if declared is None else _pb(3, declared)
-    return base64.b64encode(_pb(1, _pb(1, sport)) + count).decode()
+    filt = b"".join(_pb(2, _pb(1, gid)) for gid in (games or ()))
+    return base64.b64encode(_pb(1, _pb(1, sport)) + count + filt).decode()
+
+
+def event_types(types: set[str]) -> bytes:
+    """Zápas z reálneho detailu, ale len trhy daných typov – presne to, čo vráti zoznam s `GameIds`."""
+    out = []
+    for f, v in _fields(_event_bytes()):
+        if f != 6:                                   # Id, názov, dátum … ostávajú bajt po baji
+            out.append(_pb(f, v))
+            continue
+        group, kept = [], False
+        for gf, gv in _fields(v):
+            if gf == 3:                              # Game (trh): ID nesie natívny typ pred „d“
+                gid = next(val for ff, val in _fields(gv) if ff == 1).decode()
+                if gid.split("d", 1)[0] not in types:
+                    continue
+                kept = True
+            group.append(_pb(gf, gv))
+        if kept:
+            out.append(_pb(6, b"".join(group)))
+    return b"".join(out)
 
 
 def page_item(rv: str, *, skip: int, top: int, page: int = 0, pass_: int = 1, cat: str = "28",
-              at: float | None = None, as_json: bool = True) -> dict:
+              at: float | None = None, as_json: bool = True, games: list[int] | None = None) -> dict:
     """Položka, ako ju na bránu posiela tipos.mjs (body = JSON reťazec; `as_json=False` = slovník)."""
     body = {"CategoryID": cat, "Skip": skip, "Top": top, "page": page, "pass": pass_}
+    if games is not None:
+        body["GameIds"] = games
     return _item(LIST, json.dumps(body) if as_json else body, rv, at=at)
 
 
@@ -216,6 +243,30 @@ def test_classify_rules():
     safe = next((m for m in prematch_fixture().markets if m.type_id == "2629"), None)
     if safe is not None:
         assert safe.semantics is None and safe.note == mapping.KNOWN_UNMAPPED["2629"]
+
+
+def test_classify_supported_sports():
+    """Športy a typy trhov, ktoré zberač pre Synottip žiada (tipos.mjs `SITE_SPORTS`/`GAME_IDS`), majú pravidlo
+    všade, kde ho `mapping.RULES` doloží: hádzaná 19/25, basketbal 13 (víťaz s predĺžením), stolný tenis 2."""
+    def cls(sport, type_id, name, odds):
+        return mapping.classify(sport, type_id, name, odds)
+
+    def odds(*pairs):
+        return [{"TipID": tip, "Name": name} for tip, name in pairs]
+
+    sem, roles, note = cls("Hádzaná", "19", "Zápas", odds(("1", "1"), ("0", "0"), ("2", "2")))
+    assert note is None and sem == Semantics("winner", 3, "match", REGULATION)
+    assert sorted(roles.values()) == ["away", "draw", "home"]
+    sem, roles, note = cls("Basketbal", "13", "Víťaz (vrátane predĺženia)", odds(("11", "1"), ("12", "2")))
+    assert note is None and sem == Semantics("winner", 2, "match", OVERTIME)
+    sem, roles, note = cls("Stolný tenis", "2", "Víťaz zápasu", odds(("21", "1"), ("22", "2")))
+    assert note is None and sem == Semantics("winner", 2, "match", "na") and sorted(roles.values()) == ["away", "home"]
+    sem, roles, note = cls("Hádzaná", "25", "Celkový počet gólov",
+                           odds(("31", "Nad (27.5)"), ("32", "Pod (27.5)")))
+    assert note is None and sem is not None and (sem.family, sem.unit, sem.line) == ("totals", "goals", 27.5)
+    # typ, ktorý pre šport doložený nie je, sa zbiera bez významu (nie je dôkaz vyhodnotenia)
+    sem, roles, note = cls("Basketbal", "24", "Handicap", odds(("41", "Tím 1 (-4.5)"), ("42", "Tím 2 (+4.5)")))
+    assert sem is None and roles == {} and note == mapping.UNVERIFIED
 
 
 def _engine(fx: Fixture) -> dict[str, list[tuple[str, str, Semantics, dict[str, float]]]]:
@@ -626,6 +677,123 @@ def test_cdp_source_mixed_pass_needs_count_on_closing_page():
     assert sorted(src._fixtures) == ["101", "102", "103", "104"] and sorted(delta.removed) == []
     assert delta.coverage.complete is False
     assert any("uzatváracia stránka" in g or "nemá deklarovaný počet" in g for g in delta.coverage.gaps), delta.coverage.gaps
+
+
+def test_cdp_source_scoped_games_and_available():
+    """`GameIds` v tele dávky = typy trhov, o ktoré zberač žiadal (scoped). Brána ich porovná s `AvailableGames`
+    a typ, ktorý šport ponúka a zberač ho nežiada, pomenuje v medzere. Id mimo 1..MAX_GAME_ID
+    (syntetické „Zápasy“ 18446744073709551517) sa zamietne – server by ho odmietol (HTTP 400) a zberač by
+    zbytočne stál 30 min."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    rv = list_page([101], 1, games=[19, 25, 2629])
+    assert src.accept(page_item(rv, skip=0, top=4, page=0, pass_=1, at=t, games=[19, 25])) is None
+    assert sorted(src._fixtures) == ["101"]
+    delta, = src.collect()
+    assert delta.coverage.complete is True
+    gaps = [g for g in delta.coverage.gaps if "AvailableGames" in g]
+    assert gaps and "2629" in gaps[0], delta.coverage.gaps
+    status = src.status()
+    assert status["requested_games"] == {"28": [19, 25]} and status["available_games"] == {"28": [19, 25, 2629]}
+    # syntetické id alebo nula v GameIds = zamietnutá dávka, nič sa neingestuje
+    before = src.status()["rejected"].get("bad_game_ids", 0)
+    assert src.accept(page_item(list_page([102], 1, games=[19]), skip=0, top=4, page=0, pass_=2, at=t + 5,
+                                games=[19, 18446744073709551517])) == "bad_game_ids"
+    assert src.status()["rejected"]["bad_game_ids"] == before + 1
+    assert src.accept(page_item(list_page([102], 1, games=[19]), skip=0, top=4, page=0, pass_=3, at=t + 6,
+                                games=[0])) == "bad_game_ids"
+    assert sorted(src._fixtures) == ["101"]
+    # starší zberač GameIds neposiela: dôkaz ponuky sa zapíše, ale medzera sa nehlási (nič sa neporovnáva)
+    old = CaptureSource(clock=lambda: t)
+    assert old.accept(page_item(list_page([101], 1, games=[19, 2629]), skip=0, top=4, page=0, pass_=1, at=t)) is None
+    assert not [g for g in old.collect()[0].coverage.gaps if "AvailableGames" in g]
+
+
+def test_cdp_source_list_never_drops_detail_markets():
+    """Záznam Ext (DetailCount=194) + neskorší užší zoznam (GameIds [19]) nesmie zahodiť trhy mimo filtra
+    ani im vynoviť čas: trh mimo zoznamu ostane s pôvodným časom a kurzom, prekrytý trh sa obnoví zvlášť."""
+    rec = _load(PREMATCH)
+    t = rec["t"]
+    src = CaptureSource(clock=lambda: t)
+    ext = "/WebServices/Api/SportsBettingService.svc/GetWebStandardEventExt"
+    assert src.accept(_item(ext, {"EventID": 3925289}, rec["response"]["ReturnValue"], at=t)) is None
+    full = src._fixtures["3925289"]
+    assert full.complete and len(full.markets) == 194
+    outside = next(m for m in full.markets if m.type_id == "2629")      # typ, ktorý zoznam s GameIds nežiada
+    overlap = next(m for m in full.markets if m.type_id == "19")
+    assert (outside.observed_at, overlap.observed_at) == (t, t) and outside.confirmed_at is None
+    rv = list_page([], 1, games=[19], bodies=[event_types({"19"})])
+    assert src.accept(page_item(rv, skip=0, top=4, page=0, pass_=2, at=t + 30, games=[19])) is None
+    fx = src._fixtures["3925289"]
+    assert len(fx.markets) == 194 and fx.complete and fx.confirmed_at == t + 30
+    kept = next(m for m in fx.markets if m.id == outside.id)
+    assert (kept.observed_at, kept.confirmed_at) == (t, t) and any(s.price and s.price > 1 for s in kept.selections)
+    refreshed = next(m for m in fx.markets if m.id == overlap.id)
+    assert (refreshed.observed_at, refreshed.confirmed_at) == (t + 30, None)      # obnoví sa samostatne
+    gaps = src.collect()[0].coverage.gaps
+    assert any("nepotvrdil zoznam" in g for g in gaps), gaps
+    # rovnaký užší zoznam znova: obsah sa nezmenil -> fixture sa neposiela znova, len sa potvrdí
+    assert src.accept(page_item(rv, skip=0, top=4, page=0, pass_=2, at=t + 60, games=[19])) is None
+    delta, = src.collect()
+    assert not delta.fixtures and ("3925289", t + 60) in delta.confirmed
+    # Úplný, cenovo nezmenený detail po dvoch zoznamoch musí potvrdiť aj dlho držaný trh.
+    assert src.accept(_item(ext, {"EventID": 3925289}, rec["response"]["ReturnValue"], at=t + 90)) is None
+    delta, = src.collect()
+    restored, = delta.fixtures
+    assert restored.confirmed_at == t + 90
+    assert next(m for m in restored.markets if m.id == outside.id).confirmed_at is None
+
+
+def test_cdp_source_exact_closing_count_and_stale_pass():
+    """Dávka je úplná len pri PRESNOM počte deklarovaných zápasov (viac videných = nie) a staršia
+    znova doručená dávka nesmie odstrániť novšie pozorovanie."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102, 103], 2), skip=0, top=8, page=0, pass_=1, at=t)) is None
+    assert src.collect()[0].coverage.complete is False and sorted(src._fixtures) == ["101", "102", "103"]
+    assert src.accept(page_item(list_page([101], 1), skip=0, top=4, page=0, pass_=2, at=t + 20)) is None
+    assert sorted(src._fixtures) == ["101"], "novšia úplná dávka odstránila 102 a 103, 101 v nej bola"
+
+    assert src.accept(page_item(list_page([102], 1), skip=0, top=4, page=0, pass_=1, at=t + 10)) is None
+    assert "101" in src._fixtures, "staršia dávka nesmie odstrániť novšie pozorovanie"
+    assert src.accept(page_item(list_page([102], 1), skip=0, top=4, page=0, pass_=3, at=t + 30)) is None
+    assert sorted(src._fixtures) == ["102"], "novšia úplná dávka odstráni to, čo v nej nie je"
+
+    mismatch = CaptureSource(clock=lambda: t)
+    assert mismatch.accept(page_item(list_page([101], 1), skip=0, top=4, page=0, pass_=1, at=t)) is None
+    mismatch.collect()
+    assert mismatch.accept(page_item(list_page([102, 103], 3), skip=0, top=2, page=0, pass_=2, at=t + 10)) is None
+    assert mismatch.accept(page_item(list_page([104], 2), skip=2, top=2, page=1, pass_=2, at=t + 11)) is None
+    delta, = mismatch.collect()
+    assert not delta.removed and delta.coverage.complete is False, delta.coverage
+
+
+def test_cdp_source_detail_priority_from_available_games():
+    """AvailableGames hlási typ trhu, o ktorý nežiadame -> zápasy toho športu idú na detail skôr
+    (bounded PRIORITY_MAX), ale do GameIds sa neposiela nič neznáme a 6 s pruh sa nemení."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    rv = list_page([101, 102], 2, games=[19, 2629])
+    assert src.accept(page_item(rv, skip=0, top=4, page=0, pass_=1, at=t, games=[19])) is None
+    assert src.accept(page_item(list_page([200], 1, games=[19]), skip=0, top=4, page=0, pass_=2,
+                                cat="31", at=t + 10, games=[19])) is None
+    assert src._extra_games == {"28": (2629,)}
+    plan = src.plan(t + 20)
+    assert plan["wanted"] == ["101", "102", "200"], plan      # prioritné 20 s pruh ide pred čerstvejším zápasom
+    assert plan["hot"] == ["200", "101", "102"], plan         # 6 s pruh ostáva podľa čerstvosti
+    status = src.status()
+    assert status["requested_games"] == {"28": [19], "31": [19]} and status["available_games"]["28"] == [19, 2629]
+    assert status["detail_priority"] == {"28": [2629]}
+    # strop priority: z 25 ponúkaných zápasov ide dopredu najviac PRIORITY_MAX
+    many = CaptureSource(clock=lambda: t)
+    ids = list(range(300, 325))
+    assert many.accept(page_item(list_page(ids, len(ids), games=[19, 2629]), skip=0, top=32, page=0, pass_=1,
+                                 at=t, games=[19])) is None
+    assert many.accept(page_item(list_page([400], 1, games=[19]), skip=0, top=4, page=0, pass_=2,
+                                 cat="31", at=t + 10, games=[19])) is None
+    wanted = many.plan(t + 20)["wanted"]
+    assert wanted[:cdp_source.PRIORITY_MAX] == [str(i) for i in ids[:cdp_source.PRIORITY_MAX]]
+    assert len(wanted) == len(ids) + 1 and wanted[cdp_source.PRIORITY_MAX] == "400"
 
 
 def test_valid_arbitrage_and_false_lookalikes():

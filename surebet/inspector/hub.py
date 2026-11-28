@@ -33,6 +33,7 @@ from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
 from ..ingestion.store import Applied, OddsStore
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
+from . import rates as rate_metrics
 from . import resolve
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB, History
 from .tracker import Track, Tracker
@@ -689,23 +690,55 @@ class Hub:
                                    "package": s.get("package"),
                                    "source": s.get("source"), "reachable": row.get("reachable"),
                                    "error": row.get("error"), "last_ok": row.get("last_ok")})
+            sites = summ.get("sites") or {}
+            for aname, a in sorted((summ.get("aux") or {}).items()):
+                parent = sites.get(a.get("parent")) or {}
+                collectors.append({"name": row.get("name"), "url": row.get("url"), "site": aname,
+                                   "aux": True, "parent": a.get("parent"), "bookmaker": parent.get("bookmaker"),
+                                   "state": a.get("state"), "reason": a.get("reason"), "since": a.get("since"),
+                                   "accepted": a.get("items"), "rejected": a.get("rejected"),
+                                   "collector_state": a.get("collector_state"),
+                                   "collector_state_at": a.get("collector_state_at"),
+                                   "reachable": row.get("reachable"), "error": row.get("error"),
+                                   "last_ok": row.get("last_ok")})
         # zjednotený stav zdrojov: použiteľný zásobník + aspoň jeden platný kurz (nie len heartbeat)
         modes = {}
         for ln in self.lanes():
             for st in self.streams(ln.bookmaker, now):
                 v = st.view
-                live_n = sum(1 for f in v.fixtures if f.live)
+                live_n = markets = selections = 0
+                odds_freshness = dict(age_lt_30=0, age_lt_120=0, age_lt_600=0, age_gte_600=0, expired=0, unknown=0)
+                for f in v.fixtures:
+                    live_n += f.live
+                    markets += len(f.markets)
+                    for m in f.markets:
+                        selections += len(m.selections)
+                        if f.status != OPEN or m.status != OPEN or not any(s.offered for s in m.selections):
+                            continue
+                        at = m.confirmed_at or f.confirmed_at
+                        age = now - at
+                        if at <= 0 or age < -bridge.CLOCK_AHEAD_SEC:
+                            odds_freshness["unknown"] += 1
+                            continue
+                        band = ("age_lt_30" if age < 30 else "age_lt_120" if age < 120
+                                else "age_lt_600" if age < 600 else "age_gte_600")
+                        odds_freshness[band] += 1
+                        if age > (m.max_age or f.max_age):
+                            odds_freshness["expired"] += 1
                 prem_n = len(v.fixtures) - live_n
                 modes[f"{v.bookmaker}/{v.source}"] = {"bookmaker": v.bookmaker, "source": v.source,
                     "usable": v.usable, "available": st.available, "state": v.state,
                     "reasons": list(st.why), "age": v.age, "fixtures": len(v.fixtures),
                     "prematch": prem_n, "live": live_n,
-                    "markets": sum(len(f.markets) for f in v.fixtures),
-                    "selections": sum(len(m.selections) for f in v.fixtures for m in f.markets),
+                    "markets": markets, "selections": selections, "odds_freshness": odds_freshness,
                     "ingesting": bool(st.available and any(_priced(f, now) for f in v.fixtures)),
                     "eligible": sum(1 for f in v.fixtures if _eligible(f, now)) if st.available else 0,
                     "last_batch": ln.last_at.get(v.source)}
         sources = [m for m in modes.values() if "source" in m]
+        passive_sources = [(m["bookmaker"], m["source"], m["last_batch"]) for m in sources
+                           if (m["bookmaker"] == "Bet365" and m["source"].startswith("capture-")
+                               and m["source"].endswith((":prematch", ":live")))
+                           or (m["bookmaker"] == "TipsportSK" and m["source"] == "live")]
         for bk in sorted({ln.bookmaker for ln in self.lanes()}):
             for mode in ("prematch", "live"):
                 modes.setdefault(f"{bk}/{mode}", {"bookmaker": bk, "mode": mode,
@@ -714,7 +747,8 @@ class Hub:
         conflicts = self.conflicts(now)
         return {"now": now, "ops": rows, "host": host, "collectors": collectors,
                 "bookmakers": sorted({ln.bookmaker for ln in self.lanes()}), "modes": modes,
-                "conflicts": conflicts, "ingestion": self.ingestion(now)}
+                "conflicts": conflicts, "ingestion": self.ingestion(now),
+                "rates": rate_metrics.collect(rows, now, config.BOOKMAKERS, passive_sources=passive_sources)}
 
     def _received(self, bookmaker: str, now: float) -> dict:
         """Čo dashboard naozaj prijal a zložil (nie tvrdenie o úplnosti ponuky stávkovky)."""

@@ -16,6 +16,7 @@ import {ChanceCollector, CHANCE_HOME} from './chance.mjs';
 import {StakeCollector, STAKE_HOME} from './stake.mjs';
 import {createQueue} from './queue.mjs';
 import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, receiverBlocks} from './plan.mjs';
+import {rateDisabled} from './adaptive-rate.mjs';
 
 const VERSION = 'cdp-1.10.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -91,9 +92,8 @@ const DENY = createDenialStore({file: path.join(DATA, 'denied.json'), now});
 // Stránky, ktoré brána zakázala (plan.disabled, napr. po 403 alebo overovacej stránke): automat ich nechá tak a nič nežiada.
 // Počas ukončovania programu platí zákaz pre všetko – žiadna nová navigácia.
 let shuttingDown = false;
-// Miestny zákaz platí len v režime brány (starý panel ho nepozná a nesmie zmeniť správanie – `denied.json`
-// po prepnutí na panel by inak stránku zakázal navždy).
-const off = site => shuttingDown || GATE.off(site) || (GATE.gateway() && DENY.has(site));
+const off = site => shuttingDown || GATE.off(site) || DENY.has(site) ||
+  (site !== 'bet365' && rateDisabled(cfg.raw, site === 'doxxbet' ? 'doxx' : site));
 const altStat = {fails: 0};      // spoločná pamäť všetkých kariet: darí sa otvárať alternatívne čiary ázijského handicapu?
 const stats = {done: 0, skipped: 0, verifies: 0, lists_done: 0, last_page_at: 0, lastSkip: '', lanes: {}, stop: '', connected: false};
 
@@ -153,15 +153,23 @@ if (REC.sec) setInterval(recDump, REC.sec * 1000);
 // Zároveň zakladajú miestny zákaz, aby sa stránka nezbierala ani po reštarte.
 const POSTER = createMarkerPoster({api, now, say, onok: item => { const s = markerSite(item.url, item.via); if (s) DENY.confirm(s); }});
 const upload = async item => {
-  // Starý panel hlásenia pozná, ale nepotvrdzuje – posiela sa presne ako doteraz (žiadny miestny zákaz).
-  if (!GATE.gateway() || !String(item.url || '').endsWith('/__surebet_blocked')) { recKeep(item); up.queue.push(item); return flush(); }
+  const url = String(item.url || '');
+  if (!url.endsWith('/__surebet_blocked')) {
+    if (url.endsWith('/__surebet_state')) item.captured_at ??= now();
+    recKeep(item); up.queue.push(item); return flush();
+  }
   const site = markerSite(item.url, item.via);
   if (site) DENY.ban(site, (item.data || {}).status, item.url, item.via);
+  // Starý panel nepotvrdzuje prevzatie zákazu; miestny zákaz sa preto v tomto režime sám neuvoľní.
+  if (!GATE.gateway()) {
+    if (!item.via) { up.queue.push(item); return flush(); }
+    return;
+  }
   POSTER.post(item);       // doručuje sa na pozadí (opakovanie + potvrdenie); zberač na bránu nečaká
 };
 
 // Keď brána hlásenie prijala a postavila po tom nový plán, miestny zákaz sa zruší – ďalej ho vedie brána.
-const settleDeny = () => { for (const s of DENY.settle(Number(plan.at) || 0)) say('Miestny zákaz ' + s + ' zrušený – rozhoduje plán brány.'); };
+const settleDeny = () => { if (GATE.gateway()) for (const s of DENY.settle(Number(plan.at) || 0)) say('Miestny zákaz ' + s + ' zrušený – rozhoduje plán brány.'); };
 
 // Ukončenie programu (systemd SIGTERM/SIGINT, stop.txt, samoobnova): najprv prestať otvárať stránky a potom ešte
 // chvíľu doručovať hlásenia blokácie – inak by z fronty zmizli pri reštarte a brána by o zákaze nevedela.
@@ -201,6 +209,7 @@ async function pollReceiver() {
   finally { receiverBusy = false; }
 }
 
+let replayedDenials = false;
 async function loadPlan() {
   let ok = false;
   try {
@@ -208,7 +217,15 @@ async function loadPlan() {
     if (r.ok) {
       let body = null;
       try { body = JSON.parse(await r.text()); } catch (_) {}
-      if (body && GATE.apply(body)) { plan = body; settleDeny(); POSTER.kick(); ok = true; }
+      if (body && GATE.apply(body)) {
+        plan = body;
+        if (!replayedDenials && GATE.gateway()) {
+          replayedDenials = true;
+          for (const b of DENY.unsent()) if (b.url)
+            POSTER.post({url: b.url, body: null, data: {status: b.status}, ...(b.via ? {via: b.via} : {})});
+        }
+        settleDeny(); POSTER.kick(); ok = true;
+      }
     }
   } catch (_) {}
   // Brána bez čerstvého plánu: zákaz pre všetky zberače. Ich `planOff` vidí len posledný plán – bez tohto by
@@ -299,21 +316,34 @@ async function session(planner) {
   return results;
 }
 
+function collectorState(key) {
+  const file = path.join(DATA, key + '-state.json');
+  let state = {};
+  try { state = JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch (_) {}
+  const load = () => state;
+  const save = patch => {
+    state = {...state, ...patch};
+    try {
+      fs.writeFileSync(file + '.tmp', JSON.stringify(state), {mode: 0o600});
+      fs.renameSync(file + '.tmp', file);
+    } catch (e) { say(`${key}: stav tempa sa nepodarilo uložiť (${e.code || 'IO'}).`); }
+  };
+  const paused = () => now() < Math.max(Number(state.blockedUntil) || 0, Number(state.adaptive_rate?.backoff) || 0);
+  return {load, save, paused};
+}
+
 // --- Niké: vlastná karta na nike.sk, požiadavky vykonáva stránka, plánuje ich tento program (nike.mjs).
 const nike = {collector: null, connected: false};
 async function nikeLoop() {
-  const stateFile = path.join(DATA, 'nike-state.json');
-  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, off: () => off('nike'),
-    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
-    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, off: () => off('nike'), ...collectorState('nike')};
   for (;;) {
-    if (off('nike')) { await sleep(5000); continue; }
+    if (off('nike') || d.paused()) { await sleep(5000); continue; }
     let tab = null;
     try {
       await version(cfg.base);
       tab = await ownTab('nike');
       // Zákaz (plán brány / miestny / ukončenie) mohol prísť počas otvárania karty: navigate ho overí tesne pred adresou.
-      if (await tab.navigate(NIKE_HOME, () => off('nike')) === false) { try { tab.s.close(); } catch (_) {} continue; }
+      if (await tab.navigate(NIKE_HOME, () => off('nike') || d.paused()) === false) { try { tab.s.close(); } catch (_) {} continue; }
       await sleep(8000);                         // nech sa stránka najprv sama načíta
       const col = new NikeCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
       nike.collector = col; nike.connected = true;
@@ -332,18 +362,15 @@ async function nikeLoop() {
 // --- Fortuna, DOXXbet: vlastná karta na stránke stávkovky, rovnaký postup ako pri Niké (fortuna.mjs, doxx.mjs).
 const fortuna = {collector: null, connected: false}, doxx = {collector: null, connected: false};
 async function siteLoop(box, key, label, home, Collector) {
-  const stateFile = path.join(DATA, key + '-state.json');
-  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, off: () => off(key),
-    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
-    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, off: () => off(key), ...collectorState(key)};
   for (;;) {
-    if (off(key)) { await sleep(5000); continue; }
+    if (off(key) || d.paused()) { await sleep(5000); continue; }
     let tab = null;
     try {
       await version(cfg.base);
       tab = await ownTab(key);
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
-      if (await tab.navigate(home, () => off(key)) === false) { try { tab.s.close(); } catch (_) {} continue; }
+      if (await tab.navigate(home, () => off(key) || d.paused()) === false) { try { tab.s.close(); } catch (_) {} continue; }
       await sleep(8000);
       const col = new Collector({...d, evalAsync: e => tab.evaluateAsync(e, 35000)});
       box.collector = col; box.connected = true;
@@ -366,19 +393,17 @@ async function loadVerify() {
   try { const r = await api('/api/ingest-verify'); if (r.ok) verify = await r.json(); } catch (_) {}
 }
 async function tipsportLoop() {
-  const stateFile = path.join(DATA, 'tipsport-state.json');
-  const d = {now, sleep, upload, plan: () => plan, verify: () => verify, say, cfg: cfg.raw, partner: () => chance.collector, off: () => off('tipsport'),
-    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
-    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  const d = {now, sleep, upload, plan: () => plan, verify: () => verify, say, cfg: cfg.raw,
+    partner: () => chance.collector, off: () => off('tipsport'), ...collectorState('tipsport')};
   setInterval(loadVerify, 2000);
   for (;;) {
-    if (off('tipsport')) { await sleep(5000); continue; }
+    if (off('tipsport') || d.paused()) { await sleep(5000); continue; }
     let tab = null;
     try {
       await version(cfg.base);
       tab = await ownTab('tipsport');
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
-      if (await tab.navigate(TIPSPORT_HOME, () => off('tipsport')) === false) { try { tab.s.close(); } catch (_) {} continue; }
+      if (await tab.navigate(TIPSPORT_HOME, () => off('tipsport') || d.paused()) === false) { try { tab.s.close(); } catch (_) {} continue; }
       await sleep(8000);
       const col = new TipsportCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
       tipsport.collector = col; tipsport.connected = true;
@@ -397,18 +422,16 @@ async function tipsportLoop() {
 // --- Chance: druhý kanál k Tipsportu (chance.mjs) – tie isté zápasy a kurzy, sťahuje časť detailov. Beží len spolu s Tipsportom.
 const chance = {collector: null, connected: false};
 async function chanceLoop() {
-  const stateFile = path.join(DATA, 'chance-state.json');
-  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, primary: () => (tipsport.connected ? tipsport.collector : null), off: () => off('chance'),
-    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
-    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, primary: () => (tipsport.connected ? tipsport.collector : null),
+    off: () => off('chance'), ...collectorState('chance')};
   for (;;) {
-    if (off('chance')) { await sleep(5000); continue; }
+    if (off('chance') || d.paused() || !d.primary() || d.primary().blocked()) { await sleep(5000); continue; }
     let tab = null;
     try {
       await version(cfg.base);
       tab = await ownTab('chance');
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
-      if (await tab.navigate(CHANCE_HOME, () => off('chance')) === false) { try { tab.s.close(); } catch (_) {} continue; }
+      if (await tab.navigate(CHANCE_HOME, () => off('chance') || d.paused() || !d.primary() || d.primary().blocked()) === false) { try { tab.s.close(); } catch (_) {} continue; }
       await sleep(8000);
       const col = new ChanceCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000)});
       chance.collector = col; chance.connected = true;
@@ -445,17 +468,16 @@ function tiposPlan() {
 }
 // Rovnaká slučka pre Tipos aj Synottip (rovnaký systém ponuky, tipos.mjs); S = jedna zo stránok v TIPOS_SITES.
 async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
-  const stateFile = path.join(DATA, S.site + '-state.json');      // v SUREBET_DATA_DIR (bez nej priečinok programu)
-  const d = {now, sleep, upload, plan: S.site === 'tipos' ? tiposPlan : () => plan, say, cfg: cfg.raw, site: S, off: () => off(S.site),
-    load: () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } },
-    save: o => { try { fs.writeFileSync(stateFile, JSON.stringify(o)); } catch (_) {} }};
+  const d = {now, sleep, upload, plan: S.site === 'tipos' ? tiposPlan : () => plan, say, cfg: cfg.raw, site: S,
+    off: () => off(S.site), ...collectorState(S.site)};
   for (;;) {
-    if (off(S.site)) { await sleep(5000); continue; }
+    if (off(S.site) || d.paused()) { await sleep(5000); continue; }
     let tab = null;
     try {
       await version(cfg.base);
       tab = await ownTab(S.site);
-      if (off(S.site)) { try { tab.s.close(); } catch (_) {} continue; }      // zákaz prišiel počas otvárania karty: nič neotvárať
+      // zákaz alebo pauza (30 min stop / Retry-After) mohli prísť počas otvárania karty: nič neotvárať
+      if (off(S.site) || d.paused()) { try { tab.s.close(); } catch (_) {} continue; }
       const sess = {tok: '', lang: 17};
       tab.s.on('Network.requestWillBeSent', p => {
         const r = (p && p.request) || {};
@@ -464,7 +486,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
         if (t) { sess.tok = t.tok; sess.lang = t.lang; }
       });
       await tab.s.send('Network.enable', {maxPostDataSize: 65536}).catch(() => {});
-      if (await tab.navigate(S.origin + '/', () => off(S.site)) === false) { try { tab.s.close(); } catch (_) {} continue; }      // aj po `Network.enable`
+      if (await tab.navigate(S.origin + '/', () => off(S.site) || d.paused()) === false) { try { tab.s.close(); } catch (_) {} continue; }      // aj po `Network.enable`
       await sleep(8000);                         // nech sa stránka najprv sama načíta
       const col = new TiposCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000), token: () => (sess.tok ? sess : null)});
       holder.collector = col; holder.connected = true;
@@ -483,7 +505,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'chance.mjs', 'stake.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'chance.mjs', 'stake.mjs'].map(f => path.join(HERE, f));
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
 // Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
@@ -512,9 +534,6 @@ async function main() {
       await loadPlan();
     }
   }
-  // Hlásenie, ktoré sa pred tvrdým ukončením nestihlo doručiť, sa po reštarte pošle znova (inak by brána
-  // o zákaze nikdy nevedela a stránka by ostala zakázaná len miestne).
-  for (const b of DENY.unsent()) if (b.url) POSTER.post({url: b.url, body: null, data: {status: b.status}, ...(b.via ? {via: b.via} : {})});
   if (cfg.sites.includes('nike')) nikeLoop();
   if (cfg.sites.includes('tipsport')) tipsportLoop();
   if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);

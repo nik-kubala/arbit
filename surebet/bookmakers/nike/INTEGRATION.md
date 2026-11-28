@@ -30,11 +30,9 @@ platí **záložný zoznam**: `nike_menus` z `config.json`, inak archívny zozna
 (`tools/bet365-cdp/nike.mjs`; futbal, hokej, tenis, basketbal, hádzaná, volejbal, stolný tenis + šesť
 esport hier). Ligy z katalógu sa ako menu neotvárajú – koreňové menu vracia celý šport.
 
-Menu sa **otáčajú v oknách** (`ceil(rate)` menu za kolo, teda 5 pri `nike_rps=5`, 1 pri nasadenom
-`nike_rps=1`), aby katalóg nenaťahoval kolo: pri 32 menu sa celý katalóg obíde za 7 kôl (~70 s pri
-`nike_rps=5` a `nike_round_sec=10`; pri 1/s je kolo dané dávkou 60 detailov ≈ 66 s, takže prechod
-trvá ~25 min). Ceny nevisia na zozname – tie obnovuje plán detailov – takže pomalší obeh katalógu
-oneskorí len objavenie nových zápasov.
+Objavovanie má počas kola vyhradenú časť kapacity. Zberač pokračuje v rozpracovaných reťazcoch a
+rotuje medzi nimi; pomalá strana nepreruší obnovu detailov. Pri veľkej ponuke je celý prechod stále
+dlhší než jedno kolo. Počet prejdených strán a dôvod konca každého reťazca hlási bráne.
 
 Reťazec = deň × menu (`days(now, hours)`, predvolene 32 h dopredu). Stránkuje sa
 `GET /api-gw/nikeone/v1/boxes/search/portal?...&order=<maxBoxOrder>&limit=100`, kým nenastane jeden
@@ -43,10 +41,11 @@ alebo strop 40 strán (`cap`). Žiadne trhové filtre: `collect_all: true` posie
 `cdp_source.py` vidí všetky trhy a výbery.
 
 Každá strana zoznamu nesie v URL diagnostické značky pre bránu (do požiadavky na Niké nejdú):
-`pass` (jeden prechod katalógom), `page` (poradie strany v reťazci), `chains` (koľko reťazcov prechod má)
-a na poslednej strane reťazca `end` (dôvod konca). Plán servera (`/api/ingest-wanted`) dodáva `wanted` =
-ID zápasov, ktorým treba obnoviť detail; zberač ich radi podľa poradia v pláne (najbližšie k surebetu prvé)
-a stiahne `GET /api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=<id>`.
+`pass` (jeden prechod katalógom), `pass_started_at` (začiatok prechodu v jednotkách `captured_at`),
+`page` (poradie strany v reťazci), `chains` (koľko reťazcov prechod má) a na poslednej strane reťazca
+`end` (dôvod konca). Prechod sa smie rozdeliť medzi kolá (`ceil(rate × roundSec / 3)` strán na kolo),
+ale `pass` ani `pass_started_at` sa v ňom nemenia – brána skladá strany jedného prechodu. Detaily idú na
+`GET /api-gw/nikeone/v1/boxes/extended/sport-event-id?sportEventId=<id>`.
 
 Package `cdp_source.py` z toho skladá tri druhy vstupov:
 
@@ -57,7 +56,8 @@ Package `cdp_source.py` z toho skladá tri druhy vstupov:
   ako `complete=False` (bez sémantiky) – stránka nie je úplný detail. Zápas z menu, ktoré sa v `mapping.py`
   nepozná (napr. nová esport hra), sa **zbiera** s `sport=None` a trhmi bez sémantiky.
 - **detail** (`boxes/extended/sport-event-id`) = ceny: `complete=True` práve vtedy, keď sa počet stávok
-  zhoduje s natívnym `betCount` a event nie je `isLive`.
+  zhoduje s natívnym `betCount`, každá stávka má identitu aj aspoň jeden tip a event nie je `isLive`.
+  Neznámy tvar (`selectionGrid` chýba) zápas nezruší, ale `complete` ostane `False`.
 
 **Odstraňovanie (fail closed).** Prechod katalógom je úplný len vtedy, keď prišiel počet reťazcov, aký
 strana deklaruje (`chains`), každý reťazec skončil na `done` a prišli jeho strany `0…posledná` bez diery
@@ -67,14 +67,28 @@ ten dokazuje, že zápas existuje). Neúplný prechod (chýbajúci `end`, `error
 reťazcov) nemení nič; menu mimo okna rotácie sa tiež nemazže. Starší zberač bez značiek sa správa ako predtým
 – nič sa nemaže.
 
-Detail má prednosť pred zoznamom. `plan()` vracia `{"wanted": [...]}`: všetky známe zápasy bez detailu
-alebo so detailom starším než `PRE_MAX_AGE`, zoradené podľa začiatku (najskôr začínajúce prvé) –
-presne tvar, ktorý `nike.mjs` číta (`wanted()[this.site]`, poradie = priorita detailu). Začaté zápasy
-sa neplánujú: `ingestion.bridge._fixture_reason` ich odmietne ako `started`, takže ich detail by bol
-premárnená požiadavka (v katalógu ostávajú pre pokrytie; rovnaké pravidlo ako `doxxbet`). Štart pre
-plán berie `_planned_start()` z **novšieho** záznamu (zoznam môže štart posunúť); inak by zápas, ktorý
-podľa starého detailu už začal, nedostal detail, ktorý by štart opravil. Ceny ani exportovaný štart sa
-pritom nemenia.
+Detail má prednosť pred zoznamom. Plán (`plan()`, brána ho skladá do `plan[key][site]`) má tri časti:
+
+- `wanted` = starý tvar pre zberač bez časovania: zápasy bez detailu alebo s detailom starším než
+  `PRE_MAX_AGE`, zoradené podľa začiatku (najskôr začínajúce prvé).
+- `detail` = riadky `[id, target, prior, start]`: `target` je čas, kedy má prísť ďalší detail
+  (posledné potvrdenie **najslabšieho trhu natívneho detailu** + `PRE_MAX_AGE/2`), `prior` = 1 keď už
+  ceny sú, `start` = štart zápasu (alebo `null`). Poradie: obnovované podľa najstaršieho `targetu`,
+  potom prvé detaily podľa štartu. Trhy doplnené zo zoznamu `target` neposúvajú.
+- `pending` (zápasy bez cien) a `overdue` (zápasy s vypršanou cenou) = počty pre telemetriu.
+
+Zberač berie z `detail` riadky: ceny po `targete` najprv (`batch` = 60, z toho najviac tretina pre prvé
+detaily), prvý detail má zaručený podiel dávky a strieda sa medzi sebou (najdlhšie neattemptovaný prvý),
+takže nové zápasy nevytlačia obnovu už ponúkaných cien. Bez `detail` (starý plán) platí `wanted` a
+`target = posledný detail + PRE_MAX_AGE/2`. Čerstvý detail sa pred `targetom` nežiada, ani keď je
+v dávke miesto.
+
+Začaté zápasy sa neplánujú: `ingestion.bridge._fixture_reason` ich odmietne ako `started`, takže ich
+detail by bol premárnená požiadavka (v katalógu ostávajú pre pokrytie; rovnaké pravidlo ako `doxxbet`).
+Plán vynechá zápas, ktorý začne do `_START_MARGIN = 2 s`, a zberač ten istý test zopakuje pred
+požiadavkou. Štart pre plán berie `_planned_start()` z **novšieho** záznamu (zoznam môže štart posunúť);
+inak by zápas, ktorý podľa starého detailu už začal, nedostal detail, ktorý by štart opravil. Ceny ani
+exportovaný štart sa pritom nemenia.
 
 ## Transport a protokoly
 
@@ -84,9 +98,9 @@ položky `{"url", "body": null, "data", "captured_at"}` na `POST /api/ingest` br
 `X-Ingest-Token`. `collect_all: true` znamená **bez orezania** (`trimNike` sa nepoužije) – do brány ide
 surové telo API, takže `cdp_source.py` vidí všetky trhy, nie len `KEEP` zoznam z `nike.mjs`.
 
-Rýchlosť: `nike_rps` (predvolene 5/s, strop 10/s), pri 403/429 zberač na 30 minút zastaví a zníži strop
-na 75 %; hlásenie `__surebet_blocked` ide do brány ako stav stránky (`denied`/`rate_limited`), nie do
-balíka. Bez prihlásenia, bez cookies v repozitári.
+Tempo riadi samostatný regulátor so štartom a tvrdým stropom z `nike_rps` (bez výslovného nového
+stropu 1/s). HTTP 401/403/407/429 a overovacia výzva zastavia zdroj. `__surebet_blocked` zmení
+stav brány, nejde do balíka. Automat zákaz sám neodstráni. Relácia a cookies sa neukladajú do repozitára.
 
 ### push.nike.sk (LIVE) – čo je overené a čo by mala budúca integrácia použiť
 
@@ -131,6 +145,27 @@ Cena platí `PRE_MAX_AGE = 120 s` od `captured_at` odpovede, ktorá ju priniesla
 `captured_at` (čas fetchu v prehliadači), nikdy čas spracovania v Pythone. Po `max_age` cena z arbitráže
 zmizne; `plan()` ju začne znovu chcieť. Starší capture, ktorý príde neskôr (requeue uploadu), ceny
 neprepíše – platí `captured_at` (najnovší capture na zápas/detail).
+
+**Čerstvosť a skladanie trhov.** Čerstvosť je na úrovni trhu (`Market.confirmed_at` = capture odpovede,
+ktorá trh priniesla), nie celého zápasu: neúplná odpoveď obnoví len trhy, ktoré naozaj prišli, a ostatné
+ostanú so svojím časom, takže po `max_age` vypršia samé. Kontrakt nemá čas na výbere, preto čiastočná
+množina tipov nemá vlastný čas a nemôže posunúť potvrdenie celého trhu – taký trh sa neaktualizuje.
+
+- **Úplný detail** (`betCount` sedí) je autoritatívny k svojmu času zachytenia; nesmie prepísať
+  novšiu cenu alebo trh, ktorý priniesol novší katalóg.
+- **Neúplný detail** (nesedí `betCount`, chýba `selectionGrid`) nemazá nič: trh s rovnakou natívnou
+  identitou a definíciou (typ, sada tipov, význam) sa obnoví, ak nie je starší; trh, ktorý v odpovedi
+  nie je, ostáva s pôvodným časom; `semantics=None` z neúplnej odpovede nikdy neprepíše dokázaný význam.
+  Prvý neúplný detail pritom zachová trhy, ktoré prišli zo zoznamu pred ním (ostanú bez roly a so
+  svojím časom).
+- **Zoznam vedľa detailu** obnoví cenu a dostupnosť trhu s rovnakou definíciou (typ, tipy, `betParams`),
+  pridá nový trh a doplní šport zo slugu, keď detail prišiel bez zoznamu. Dokázanú rolu ani význam
+  nemení – neoverený názov zo zoznamu nesmie prepísať rolu. Obnovený trh si nesie
+  `extra["detail_confirmed_at"]`, takže plán detailu sa riadi vekom **detailu**, nie katalógu.
+- Oneskorená dávka nesmie vrátiť cenu ani oživiť trh, ktorý odstránil novší úplný detail. Iná dvojica
+  účastníkov pod tým istým `sportEventId` znamená iný zápas a trhy sa nemiešajú.
+- Pri rozpore štartu má prednosť novšie pozorovanie rovnakého zápasu, v pláne aj v exporte.
+  Časy pozorovania kurzov sa tým nemenia.
 
 ## Prečo táto stratégia
 
@@ -202,10 +237,11 @@ v `mapping.py` doložené, ale prevádzkové riziko ostáva otvorené.
 Táto vetva je browser-dependent výnimka podľa `references/architecture.md`: zber stojí na Chrome
 (Xvfb + CDP) a na `tools/bet365-cdp/main.mjs`. Bez nich adaptér nemá dáta.
 
-Kľúče v `config.json` zberača: `nike_rps` (strop požiadaviek, default 5/s, max 10), `nike_round_sec`
-(dĺžka kola), `nike_hours` (ako ďaleko do ponuky sa chodí, 6–168 h) a `nike_menus` – záložný zoznam menu
-v tvare čistých slugov (`["/futbal", "/hokej"]`); použije sa len vtedy, keď katalóg stránky nepríde.
-Okno rotácie sa nekonfiguruje: je `ceil(rps)` menu za kolo.
+Kľúče v `config.json` zberača: `nike_rps` (doterajšie tempo a predvolený tvrdý strop 1/s),
+`nike_round_sec` (cieľový odstup kôl), `nike_hours` (horizont ponuky 6–168 h) a `nike_menus`
+(záložné menu, napr. `["/futbal", "/hokej"]`, ak katalóg stránky nepríde). Výslovne schválený
+vyšší strop a nastavenie adaptácie opisujú [samostatné tempá](../../../docs/adaptive-bookmaker-rates.md).
+Technický limit 10/s ani historický default 5/s nie sú povolenie na zvýšenie.
 
 ```bash
 # server: brána pre prematch stránky (Niké je jedna z nich)
@@ -239,7 +275,12 @@ sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
 - `python -m surebet.ingestion explain nike <fixture_id>` – prečo konkrétny trh (ne)ide do arbitráže.
 - `GET /api/status` brány: `sites.nike.state`, `accepted`, `rejected{code}`, `source.age/fixtures/markets`
   a `package` (stav z `CaptureSource.status()`: `listed`, `detailed`, `last_error`, `menus_declared` vs
-  `menus_listed`, `pages` per menu, `ends` = dôvody konca reťazcov, `swept` = menu, z ktorých sa smie mazať).
+  `menus_listed`, `pages` per menu, `ends` = dôvody konca reťazcov, `swept` = menu, z ktorých sa smie mazať,
+  `pending` = zápasy bez cien, `overdue` = zápasy s vypršanou cenou).
+- Hlásenie karty (`__surebet_state`) nesie `rps` a `adaptive_rate` (tempo, strop, dôvod poslednej zmeny)
+  vrátane `workload` = obmedzené čísla pre telemetriu (`plan_rows`, `pending`, `due`, `overdue`, `hot`,
+  `batch`, `first_reserve`, `discovering`, `pages`, `chains`, `budget`, `plan_age`). Tempo zvyšuje iba
+  `pressure()` = existuje cena, ktorá práve chýba alebo vypršala; bez takej potreby sa tempo nedvíha.
 - `python -m surebet.cdp_gateway sites list --state-dir …` ukáže, či stránka nie je vypnutá;
   po ručnom vypnutí ju vráti `sites enable nike --state-dir …`, odmietnutie prístupu (403/429/…)
   zmaže iba `sites resume nike --state-dir …` po vyriešení príčiny (bežiaca brána zmenu načíta do ~1 s).
@@ -252,19 +293,16 @@ sa nevyžaduje – LIVE push parser do tejto cesty nepatrí.
 ## Známe obmedzenia
 
 - **LIVE sa nezbiera** (`INFO.live=False`) – CDP zberač číta len PREMATCH endpointy.
-- `complete=True` je len vtedy, keď sa detail zhoduje s natívnym `betCount`; inak je zápas `complete=False`
-  a jeho trhy nedostanú sémantiku (fail closed).
+- `complete=True` vyžaduje dobre formovaný detail so zhodným natívnym `betCount`. Pri čiastočnom detaile
+  sa význam použije len na trhoch, ktorých vlastné polia ho dokladajú.
 - Šport sa určuje z `menu` parametra zoznamovej URL; detail bez predošlého zoznamu (napr. po reštarte
   brány) ostane so `sport=None`, kým nepríde zoznam.
 - Úplnosť katalógu nie je dokázaná: menu sa berú z `init-data/portal` (32 koreňových menu v zázname),
   ale `hasMoreBets` na poslednej strane nie je dôkazom, že v tom menu nič nechýba, a ligy sa ako menu
   neotvárajú. `Coverage.complete=False`, `Coverage.gaps` vypisuje menu, ktoré v prechode chýbali.
-- **Menu sa otáčajú:** jedno kolo obíde `ceil(rate)` menu (5 pri `nike_rps=5`, ale nasadené
-  `nike_rps=1`, takže 1 menu za kolo). Nový zápas sa preto objaví neskôr; ceny to neovplyvňuje (tie
-  riadi plán detailov, `PRE_MAX_AGE = 120 s`). Nasadené tempo 1/s: kolo = dávka detailov (60 požiadaviek
-  po 1,1 s) ≈ 66 s, prechod katalógom (31 menu × 2 dni = 62 reťazcov) ≈ 25 min; detailný obeh
-  (1018 zápasov) ≈ 19 min, takže čerstvých (≤ 120 s) je súčasne len `rate × max_age` ≈ 109 zápasov
-  (simulácia: 1182 s medián obnovy, 10,3 % zápasov v okne).
+- Pri 1/s a odstupe 1,1 s sa do 120 s zmestí najviac približne 109 plných detailov, aj keby sa nerobil
+  žiadny discovery. Zobrazenie aktuálnych cien zo zoznamu nie je potvrdením trhov, ktoré posiela iba
+  detail. Pokrytie ponuky preto treba vyhodnocovať oddelene od pokrytia čerstvými cenami.
 - Odstraňovanie je obmedzené na menu úplného prechodu: zápas v menu, ktoré práve nebolo v okne rotácie
   alebo ktorého reťazec nedobehol, sa drží (a vyprší cez `max_age`), kým ho neprejde úplný prechod.
 - Promo box (`boxes[].special`, v zázname `superchance`) je prezentácia, nie variant trhu: nesie celý

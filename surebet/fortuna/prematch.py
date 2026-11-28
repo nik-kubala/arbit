@@ -570,6 +570,10 @@ class PrematchEngine:
             st = self.status(t1)
             report["complete"] = st["complete"]
             report["state"] = st["state"]
+            # Skutočný tlak na čerstvosť: po termíne je aspoň jeden zápas. Rast tempa je inak tichý.
+            if (set_demand := getattr(self.http, "set_demand", None)) is not None:
+                set_demand(bool(st["fixtures"]["overdue"]), pending=st["fixtures"]["never_fetched"],
+                           overdue=st["fixtures"]["overdue"])
             with self._lock:
                 self._last_cycle = report
         return report

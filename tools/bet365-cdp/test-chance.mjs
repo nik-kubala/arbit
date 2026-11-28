@@ -67,14 +67,16 @@ assert.ok(!c.healthy() && !c.takes(ids[16], 16)); assert.equal(await c.step(), f
 w.primary = null; assert.equal(await c.step(), false); assert.equal(w.calls.length, 0);
 w.primary = {blocked: () => false}; assert.equal(await c.step(), true);
 
-// 429 na chance.sk: 30 min stop, tempo 75 %, žiadne hlásenie bloku Tipsportu na server; zápasy sa vracajú Tipsportu
+// HTTP 429: kanál sa zastaví, hlási sa výlučne ako Chance a prácu opäť preberá Tipsport.
 w = world(() => 429); w.plan.wanted.tipsport = ids; c = new ChanceCollector(w.d);
 await c.step();
 assert.ok(c.blocked() && !c.takes(ids[16], 16)); assert.ok(Math.abs(c.rate - 0.25) < 1e-9);
-assert.deepEqual(w.saved.at(-1), {cap: 0.25, blockedUntil: c.blockedUntil}); assert.equal(w.sent.length, 0);
+assert.equal(w.sent.length, 1);
+assert.equal(w.sent[0].via, 'chance');
+assert.equal(w.sent[0].data.status, 429);
 assert.ok(w.said.some(s => /Chance: HTTP 429/.test(s)));
 const n = w.calls.length; w.t += 600; assert.equal(await c.step(), false); assert.equal(w.calls.length, n);
-c = new ChanceCollector(world(ok, {}, {cap: 0.25, blockedUntil: 1000 + 900}).d); assert.ok(c.blocked() && c.rate === 0.25, 'blok aj nižšie tempo prežijú reštart');
+c = new ChanceCollector(world(ok, {}, w.saved.at(-1)).d); assert.ok(c.blocked() && c.rate === 0.25, 'blok aj nižšie tempo prežijú reštart');
 
 // odpoveď o inom zápase sa neposiela; tri chyby za sebou = kanál sa vzdá zápasov, po minúte skúsi znova
 w = world(p => detail(1)); w.plan.wanted.tipsport = ids; c = new ChanceCollector(w.d);

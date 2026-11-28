@@ -856,6 +856,25 @@ def test_runtime() -> None:
     assert conns[0].closed and conns[1].closed   # ukončené session runtime zavrel
 
 
+def test_status_exposes_live_http_adaptive_rate() -> None:
+    """LIVE runtime zverejní vlastný REST pruh a jeho ohraničený `adaptive_rate` (žiadna požiadavka)."""
+    from .api import FortunaHTTP
+
+    class Session:
+        headers: dict = {}
+
+    clock = lambda: 1000.0
+    http = FortunaHTTP("https://fake-fortuna.test", 0.5, lane="live", session=Session(), clock=clock,
+                       rate_wait=lambda *_: None, rate_initial_rps=1, rate_hard_max_rps=2,
+                       rate_window_sec=120, rate_state=None)
+    status = FortunaLive(http, clock=clock).status()
+    assert status["http"]["lane"] == "live"
+    rate = status["http"]["adaptive_rate"]
+    assert (rate["initial_rps"], rate["hard_max_rps"], rate["adaptive_ceiling_rps"]) == (1.0, 2.0, 1.0)
+    assert len(rate["adjustments"]) <= 8 and set(rate["latency_ms"]) == {"p50", "p95"}
+    assert len(json.dumps(status["http"])) < 20000
+
+
 def test_native_handshake_has_no_browser_identity() -> None:
     """Skutočný HTTP upgrade na loopback: natívny klient neposiela cudzí Origin ani session."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1628,7 +1647,8 @@ def run() -> float:
              test_ehokej_line_change, test_race_ambiguity, test_stale_and_session, test_snapshot_schedule,
              test_first_sync_done, test_filters_and_counts, test_snapshot_inflight_and_priority, test_metrics,
              test_snapshot_detail_results,
-             test_runtime, test_native_handshake_has_no_browser_identity, test_runtime_failure_diagnostics_are_public,
+             test_runtime, test_status_exposes_live_http_adaptive_rate,
+             test_native_handshake_has_no_browser_identity, test_runtime_failure_diagnostics_are_public,
              test_runtime_refusal_stops_and_invalidates_prices, test_runtime_limits, test_runtime_concurrent_snapshots,
              test_runtime_discards_snapshot_from_previous_session,
              test_runtime_reconnect_does_not_queue_behind_old_request,

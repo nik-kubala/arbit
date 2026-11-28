@@ -39,6 +39,10 @@ a tempo/prekrytie jednotlivých zberačov: `nike_rps`, `nike_round_sec`, `nike_h
 (predvolene 500), `synottip_max_pages` (6), `tipsport_bulk_views` (výslovný zoznam experimentálnych `matchView`; predvolene vypnuté),
 `tipsport_bulk_sec` (120), `nike_menus` (záložný zoznam menu, keď `init-data/portal` zlyhá).
 
+Pre polling platia samostatné nastavenia `<zdroj>_initial_rps`, `<zdroj>_adaptive_ceiling_rps`,
+`<zdroj>_hard_max_rps`, `<zdroj>_rate_window_sec`; bez nového schváleného stropu sa tempo nezvýši nad
+pôvodné `<zdroj>_rps`. [Prevádzková politika a metriky](../../docs/adaptive-bookmaker-rates.md).
+
 Režim brány (plán s `disabled`): Synottip stránkuje zoznam športu (`Top`/`Skip`, koniec kratšou stránkou alebo
 `UnpaginatedEventCount`), Stake zbiera plné kurzy všetkých turnajov v ohraničenej rotácii (plán = priorita) so
 stránkovaním `fixtureList`, Niké objavuje menu z `init-data/portal` (rotácia `ceil(rate)` menu za kolo,

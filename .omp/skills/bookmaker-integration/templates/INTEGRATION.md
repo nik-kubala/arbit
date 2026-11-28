@@ -21,6 +21,8 @@ Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md` (súhrnný st
 
 <!-- REST / natívny WebSocket / SignalR / STOMP / SSE / polling / hybrid; doložený protokol a verzia,
      legitímna autentifikácia alebo anonymná relácia, jej vznik/obnova, limity a STOP pri odmietnutí.
+     Pri pollingu: initial_rps, adaptive_ceiling_rps, hard_max_rps, zdroj oprávneného stropu, podmienky
+     zníženia a obnovy, persistencia a meranie deadline backlogu. Pri pasívnom transporte označ N/A.
      Výskumný HAR/DevTools/Chrome Relay odlíš od skutočných produkčných závislostí. Bez tajných hodnôt. -->
 
 ## Úvodný stav a priebežné aktualizácie

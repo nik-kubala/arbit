@@ -7,6 +7,7 @@ import gzip
 import json
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ...ingestion import bridge, testkit, wire
@@ -558,7 +559,7 @@ def test_valid_arbitrage_and_false_lookalikes():
     # Arbitráž číta reálne hodiny (testkit.surebets), takže záznam musí mať štart v budúcnosti.
     now = time.time()
     raw = native()
-    raw["Event"]["EventDate"] = "2026-11-28T18:00:00"
+    raw["Event"]["EventDate"] = datetime.fromtimestamp(now + 3600, timezone.utc).isoformat()
     src = CaptureSource(clock=lambda: now)
     src.accept(_item("/offer/GetOfferEventDetail", NATIVES["detail_body"], raw, at=now))
     store = _export_from_source(src, now)

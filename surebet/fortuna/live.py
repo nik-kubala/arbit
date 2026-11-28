@@ -1025,6 +1025,7 @@ class FortunaLive:
                           "scheduled": self._stats["snapshots_scheduled"], "in_flight": in_flight,
                           "workers": self.snapshot_workers},
             "sync": state,
+            "http": self.http.stats() if hasattr(self.http, "stats") else None,
             "sports": list(self.sports),
             "priority_sports": list(self.priority_sports),
         }
@@ -1109,7 +1110,10 @@ class FortunaLive:
                 info = self.info_fetch(f"{self.info_url}?t={int(self.clock() * 1000)}")
                 status = info.status if isinstance(info, Result) else getattr(info, "status_code", None)
                 error = info.error if isinstance(info, Result) else None
-                challenge = (getattr(info, "headers", None) or {}).get("cf-mitigated", "").lower() == "challenge"
+                # `Result` nesie iba bool; surová odpoveď (test/diagnostika) môže mať hlavičku.
+                challenge = bool(getattr(info, "challenge", False)) or any(
+                    str(key).lower() == "cf-mitigated" and str(value).strip().lower() == "challenge"
+                    for key, value in (getattr(info, "headers", None) or {}).items())
                 if status in (401, 403, 429) or error in ("blocked", "stopped") or challenge:
                     if error != "stopped":     # vyčerpaný rozpočet nie je neúspešný HTTP pokus
                         self._stats["info_failed"] += 1

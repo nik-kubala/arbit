@@ -37,7 +37,8 @@ from urllib.parse import parse_qs, urlparse
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.contract import Coverage, Fixture, Health
 from . import INFO
-from .mapping import PRE_MAX_AGE, prematch_fixture
+from .mapping import (PRE_MAX_AGE, merge_catalogue, merge_incomplete, merge_markets, prematch_fixture,
+                      same_matchup, well_formed)
 
 SITE = "nike"
 HOSTS = ("nike.sk",)
@@ -48,6 +49,8 @@ _LIST_SUFFIX = "boxes/search/portal"
 _CATALOGUE_SUFFIX = "init-data/portal"
 _SKIP_MARKERS = ("__surebet_blocked", "__surebet_state")
 _PRUNE_AGE = 7 * 86400.0       # zápasy viac než 7 dní pred posledným capture zdroj nedopĺňa
+_TARGET_AGE = PRE_MAX_AGE / 2.0   # detail sa plánuje, keď je kurz v polovici svojej platnosti
+_START_MARGIN = 2.0               # zápas, ktorý začne skôr, kurz nestihne byť použiteľný
 
 
 def _newer(pid: str, current: str) -> bool | None:
@@ -97,6 +100,7 @@ class _Listing:
 @dataclass(slots=True)
 class _Detail:
     fixture: Fixture
+    complete_at: float
 
     def mark_special(self, specials: frozenset[str]) -> None:
         """Promo box (`boxes[].special`) je prezentácia, nie variant trhu: `mapping` ho nezapisuje do
@@ -104,6 +108,26 @@ class _Detail:
         self.fixture = replace(self.fixture, markets=tuple(
             replace(m, extra={**m.extra, "promo_box": True}) if m.extra["bet_id"] in specials else m
             for m in self.fixture.markets))
+
+
+def _merge_listing(fixture: Fixture, page: Fixture, complete_at: float) -> Fixture:
+    """Stránka zoznamu vedľa detailu: doplní šport zo slugu, nové trhy a cenu/dostupnosť zhodných trhov.
+
+    Dokázanú rolu ani význam trhu nemení – neoverený názov zo zoznamu nesmie prepísať to, čo detail
+    dokázal; obnovený trh si nesie `detail_confirmed_at`, takže plán sa riadi vekom detailu. Po ďalšom
+    úplnom detaile rozhoduje jeho zoznam trhov.
+    """
+    if not same_matchup(fixture, page):
+        return fixture
+    slug = fixture.extra.get("sports_slug") or page.extra.get("sports_slug") or ""
+    markets = merge_catalogue(fixture.markets, page.markets) if page.confirmed_at > complete_at else fixture.markets
+    return replace(fixture, markets=markets,
+                   sport=fixture.sport or page.sport,
+                   start=fixture.start if fixture.start is not None else page.start,
+                   competition=fixture.competition or page.competition,
+                   competition_id=fixture.competition_id or page.competition_id,
+                   url=f"https://www.nike.sk/tipovanie{slug}" if slug else fixture.url,
+                   extra={**fixture.extra, "sports_slug": slug})
 
 
 class CaptureSource:
@@ -224,13 +248,26 @@ class CaptureSource:
                 old = self._listed.get(eid)
                 if old is not None and old.fixture.confirmed_at > at:
                     continue  # requeued starší capture nesmie prepísať čerstvejšie ceny
-                page_bets = grouped[eid]
-                special_bets = frozenset(b["betId"] for b in page_bets if b["betId"] in specials)
                 detail = self._details.get(eid)
-                if detail is not None and special_bets and (old is None or special_bets - old.special_bets):
-                    detail.mark_special(special_bets)
-                fx = prematch_fixture(e, () if detail is not None else page_bets, at, slug, complete=False,
-                                      special_bets=special_bets, transport="CDP:list")
+                page_bets = grouped[eid]
+                special_bets = (old.special_bets if old is not None else frozenset()) | {
+                    b["betId"] for b in page_bets if b["betId"] in specials}
+                # trhy stránky sa stavajú vždy: zoznam vie obnoviť cenu a dostupnosť trhu s rovnakou
+                # definíciou, pridať nový trh a dokázanej role sa nedotýka (`merge_catalogue`)
+                fx = prematch_fixture(e, page_bets, at, slug, complete=False,
+                                      classify=False, special_bets=special_bets, transport="CDP:list")
+                if detail is not None:
+                    # stránka po detaile: doplní šport zo slugu (detail bez zoznamu by ostal bez
+                    # sémantiky), cenu/dostupnosť trhu s rovnakou definíciou a nové trhy; dokázanú
+                    # rolu ani vek detailu nemení (`merge_catalogue`)
+                    if special_bets and (old is None or special_bets - old.special_bets):
+                        detail.mark_special(special_bets)
+                    detail.fixture = _merge_listing(detail.fixture, fx, detail.complete_at)
+                    fx = replace(fx, markets=())
+                elif old is not None and old.fixture.markets:
+                    # stránka nesie len svoje trhy: trh, ktorý v nej nie je, ostáva s pôvodným
+                    # potvrdením (stránka mu nesmie predĺžiť platnosť)
+                    fx = replace(fx, markets=merge_markets(old.fixture.markets, fx.markets))
                 updates[eid] = _Listing(fx, slug, special_bets)
             self._listed.update(updates)
         self._page(query, slug, at, ids)
@@ -297,24 +334,48 @@ class CaptureSource:
         with self._lock:
             listed = self._listed.get(eid)
             count = event.get("betCount")
-            complete = (isinstance(count, int) and not isinstance(count, bool)
+            complete = (well_formed(bets) and isinstance(count, int) and not isinstance(count, bool)
                         and count == len(bets) and event.get("isLive") is not True)
             previous = self._details.get(eid)
-            # starší capture (requeue) nesmie prepísať čerstvejšie ceny; _ok mimo zámku (nie je reentrantný)
-            if previous is None or previous.fixture.confirmed_at <= at:
-                fixture = prematch_fixture(
-                    event, bets, at, listed.slug if listed is not None else "", complete=bool(complete),
-                    special_bets=listed.special_bets if listed is not None else frozenset(), transport="CDP:detail")
-                self._details[eid] = _Detail(fixture)
-                if listed is not None and listed.fixture.markets:
-                    listed.fixture = replace(listed.fixture, markets=())
+            complete_at = previous.complete_at if previous is not None else 0.0
+            fresh = prematch_fixture(
+                event, bets, at, listed.slug if listed is not None else "", complete=complete, classify=True,
+                special_bets=listed.special_bets if listed is not None else frozenset(), transport="CDP:detail")
+            listed_markets = (listed.fixture.markets
+                              if listed is not None and same_matchup(fresh, listed.fixture) else ())
+            if previous is None:
+                fixture = fresh
+            elif at <= complete_at or not same_matchup(previous.fixture, fresh):
+                fixture = previous.fixture
+            elif complete and at >= previous.fixture.confirmed_at:
+                fixture = fresh                            # úplný a nie starší: autoritatívny zoznam trhov
+            elif at >= previous.fixture.confirmed_at:
+                # novší neúplný detail: obnoví len trhy, ktoré v ňom sú (a nie sú staršie)
+                fixture = merge_incomplete(previous.fixture, fresh)
+            else:
+                # starší detail (requeue): smie doplniť len trhy, ktoré novší záznam nemá
+                merged = merge_incomplete(fresh, previous.fixture)
+                fixture = previous.fixture if merged.markets == previous.fixture.markets else merged
+            if complete and fixture is fresh:
+                complete_at = at
+                # Úplný detail rozhoduje len k svojmu capture času; novší zoznam nesmie cúvnuť.
+                newer = listed_markets if previous is None else previous.fixture.markets
+                fixture = replace(fresh, markets=merge_catalogue(
+                    fresh.markets, (m for m in newer if (m.confirmed_at or 0.0) > at)))
+            elif not complete and listed_markets:
+                fixture = replace(fixture, markets=merge_catalogue(fixture.markets, listed_markets))
+            self._details[eid] = _Detail(fixture, complete_at)
+            if listed is not None and listed.fixture.markets:
+                listed.fixture = replace(listed.fixture, markets=())
         return self._ok(at)
 
     # ------------------------------------------------------------------------ výstup
     def _fixture(self, eid: str) -> Fixture:
         detail = self._details.get(eid)
         if detail is not None:
-            return detail.fixture
+            fixture = detail.fixture
+            start = self._start_of(eid)
+            return fixture if start == fixture.start else replace(fixture, start=start)
         return self._listed[eid].fixture
 
     def _prune(self) -> None:
@@ -328,13 +389,14 @@ class CaptureSource:
                 self._details.pop(eid, None)
 
     def _start_of(self, eid: str) -> float | None:
-        detail = self._details.get(eid)
-        if detail is not None:
-            return detail.fixture.start
-        listed = self._listed.get(eid)
-        if listed is None:
-            return None
-        return listed.fixture.start
+        detail, listed = self._details.get(eid), self._listed.get(eid)
+        if detail is None:
+            return listed.fixture.start if listed is not None else None
+        if (listed is not None and listed.fixture.start is not None
+                and listed.fixture.confirmed_at > detail.fixture.confirmed_at
+                and same_matchup(detail.fixture, listed.fixture)):
+            return listed.fixture.start
+        return detail.fixture.start
 
     def _swept(self) -> dict[str, float]:
         """Menu, ktorých sa posledný prechod katalógom dotkol a prešiel ich celé a bez chýb."""
@@ -406,10 +468,11 @@ class CaptureSource:
             fixtures = {eid: self._fixture(eid) for eid in set(self._listed) | set(self._details)}
             if not fixtures and not self._exported:
                 return []
-            pending = sum(
-                1 for eid in fixtures
-                if (self._details.get(eid) is None
-                    or self._details[eid].fixture.confirmed_at <= now - PRE_MAX_AGE))
+            pending = 0
+            for eid in fixtures:
+                last = self._observed(eid)
+                if last is None or now - last >= PRE_MAX_AGE:
+                    pending += 1
             listed = [v.fixture for v in self._listed.values()]
             declared = {"sports": len({fx.sport_raw for fx in listed}),
                         "competitions": len({fx.competition_id for fx in listed if fx.competition_id is not None}),
@@ -426,42 +489,75 @@ class CaptureSource:
             if source == SOURCE:
                 self._builder.reset()          # `_exported` ostáva: prázdny stav po resync musí vyčistiť store
 
-    def _planned_start(self, eid: str) -> float | None:
-        """Štart pre plán detailov: platí ten z novšieho záznamu (zoznam môže štart posunúť).
 
-        `_start_of` dáva prednosť detailu, lebo ten je autoritatívny pre ceny. Pre plánovanie to
-        nestačí: keby zoznam posunul štart do budúcnosti a detail (starší, s už prešlým štartom)
-        ho prebil, zápas by sa na detail neplánoval a oprava by neprišla. Ceny ani `confirmed_at`
-        sa nemení – rozhoduje sa len o poradí plánu.
+    def _observed(self, eid: str) -> float | None:
+        """Najstaršie potvrdenie trhu natívneho detailu = kedy treba zápas obnoviť.
+
+        Trhy sa potvrdzujú samostatne (neúplná odpoveď obnoví len tie, ktoré prišli), preto rozhoduje
+        najslabší trh detailu. Trhy doplnené zo zoznamu (`CDP:list`) sa nepočítajú: obnoviť pár trhov
+        katalógom nesmie posunúť termín ďalšieho detailu. Detail bez trhov znamená, že ceny ešte nie sú.
         """
-        detail, listed = self._details.get(eid), self._listed.get(eid)
-        if detail is not None and listed is not None and listed.fixture.confirmed_at > detail.fixture.confirmed_at:
-            return listed.fixture.start
-        return self._start_of(eid)
+        detail = self._details.get(eid)
+        if detail is None:
+            return None
+        fx = detail.fixture
+        stamps = [m.extra.get("detail_confirmed_at") or m.confirmed_at or fx.confirmed_at
+                  for m in fx.markets if m.transport != "CDP:list" or "detail_confirmed_at" in m.extra]
+        return min(stamps) if stamps else None
 
-    def plan(self, now: float, peers: Sequence[Fixture]) -> dict[str, list]:
-        """Všetky známe zápasy bez čerstvého detailu, najskôr začínajúce (tvar číta nike.mjs).
+    def plan(self, now: float, peers: Sequence[Fixture]) -> dict[str, Any]:
+        """Plán detailov: `wanted` pre starší zberač, `detail` s časovaním pre nový.
 
-        Začaté zápasy sa neplánujú: `ingestion.bridge._fixture_reason` ich označí ako `started`
-        a ceny z nich nikdy nepoužije, takže detail pre ne je premárnená požiadavka (rovnaké
-        pravidlo ako `doxxbet.cdp_source.plan`).
+        Riadok `detail` = `[id, target, prior, start]`: `target` = kedy má prísť ďalší detail
+        (posledné potvrdenie najslabšieho trhu + polovica `PRE_MAX_AGE`, teda pred vypršaním ceny),
+        `prior` = 1 keď už ceny sú, `start` = štart zápasu. Poradie: obnovované podľa najstaršieho
+        targetu, potom prvé detaily podľa štartu. `pending` = zápasy bez cien, `overdue` = zápasy
+        s vypršanou cenou (staré pravidlo pre `wanted`: bez detailu alebo starší než `PRE_MAX_AGE`).
+
+        Zápas, ktorý začne skôr než `_START_MARGIN`, sa neplánuje: kurz by prišiel po štarte a
+        `ingestion.bridge._fixture_reason` by ho odmietol ako `started` (premárnená požiadavka,
+        rovnaké pravidlo ako `doxxbet.cdp_source.plan`).
         """
         with self._lock:
-            wanted = []
+            wanted: list[tuple[tuple, str]] = []
+            refresh: list[tuple[float, float, str]] = []
+            missing: list[tuple[float, str]] = []
+            pending = overdue = 0
             for eid in set(self._listed) | set(self._details):
-                started = self._planned_start(eid)
-                if started is not None and started <= now:
+                start = self._start_of(eid)
+                if start is not None and start - now <= _START_MARGIN:
                     continue
-                detail = self._details.get(eid)
-                if detail is not None and detail.fixture.confirmed_at > now - PRE_MAX_AGE:
+                order = (0, start) if start is not None else (1, math.inf)
+                edge = start if start is not None else math.inf
+                last = self._observed(eid)
+                if last is None:
+                    pending += 1
+                    missing.append((edge, eid))
+                    wanted.append((order, eid))
                     continue
-                wanted.append(((0, started) if started is not None else (1, math.inf), eid))
+                if now - last >= PRE_MAX_AGE:
+                    overdue += 1
+                    wanted.append((order, eid))
+                refresh.append((last + _TARGET_AGE, edge, eid))
             wanted.sort()
-            return {"wanted": [eid for _, eid in wanted]}
+            refresh.sort()
+            missing.sort()
+            return {
+                "wanted": [eid for _, eid in wanted],
+                "detail": [[eid, round(target, 1), 1, None if edge == math.inf else round(edge, 1)]
+                           for target, edge, eid in refresh] +
+                          [[eid, 0.0, 0, None if edge == math.inf else round(edge, 1)]
+                           for edge, eid in missing],
+                "pending": pending,
+                "overdue": overdue,
+            }
 
     def status(self) -> dict:
         with self._lock:
-            fixtures = [self._fixture(eid) for eid in set(self._listed) | set(self._details)]
+            now = self._clock()
+            ids = set(self._listed) | set(self._details)
+            fixtures = [self._fixture(eid) for eid in ids]
+            observed = [self._observed(eid) for eid in ids]
             sports: Counter[str] = Counter(fx.sport_raw for fx in fixtures)
             p = self._pass or {}
             chains = p.get("chains") or {}
@@ -471,6 +567,9 @@ class CaptureSource:
                     "selections": sum(len(m.selections) for fx in fixtures for m in fx.markets),
                     "sports": dict(sports), "listed": len(self._listed),
                     "detailed": len(self._details),
+                    # čerstvosť detailov: bez cien / s vypršanou cenou (rovnaké pravidlo ako plan)
+                    "pending": sum(1 for t in observed if t is None),
+                    "overdue": sum(1 for t in observed if t is not None and now - t >= PRE_MAX_AGE),
                     # katalóg: deklarované menu vs. menu posledného prechodu, strany a dôvody konca reťazcov
                     "menus_declared": len(self._declared), "menus_listed": len(p.get("menus") or {}),
                     "pass": p.get("id"), "chains": len(chains), "chains_declared": p.get("total", 0),

@@ -23,7 +23,8 @@ export function trimFortuna(path, d) {
 export const fetchExpression = path => `(async () => { try {
   if (!/(^|\\.)ifortuna\\.sk$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch(${JSON.stringify(API + path)}, {headers: {Accept: 'application/json'}, signal: AbortSignal.timeout(20000)});
-  if (!r.ok) return JSON.stringify({s: r.status});
+  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
+  if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
   return t.length > 6e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
@@ -35,23 +36,35 @@ export class FortunaCollector extends NikeCollector {
   expr(path) { return fetchExpression(path); }
   full(path) { return API + path; }
   trim(path, data) { return trimFortuna(path, data); }
+  isRefresh(path) { return path.startsWith('/markets/'); }
+  validResponse(path, data) {
+    if (path.startsWith('/structure/')) return Array.isArray(data?.fixtures);
+    return path.includes('/overview') ? !!data && typeof data === 'object' && !Array.isArray(data) : Array.isArray(data);
+  }
   detailPath(id) { return detailPath(id); }
   opts(c) { return {rps: c.fortuna_rps, roundSec: c.fortuna_round_sec, hours: c.fortuna_hours || 168}; }
-  constructor(d) { super(d); this.fx = []; this.at = {}; }
+  constructor(d) { super(d); this.fx = []; this.bySport = new Map(); this.at = {}; }
   every(name, sec) { const n = this.d.now(); if (n - (this.at[name] || 0) < sec) return false; this.at[name] = n; return true; }
   async matches() {          // zoznam zápasov (bez kurzov): raz za minútu
-    const nowMs = this.d.now() * 1000, lim = nowMs + this.hours * 3600e3, fx = [];
-    let ok = false;
+    const nowMs = this.d.now() * 1000, lim = nowMs + this.hours * 3600e3;
     for (const [sid, pages, det] of SPORTS) {
+      const seen = new Map();
+      let complete = false;
       for (let page = 0; page < pages; page++) {
         const d = await this.get(matchesPath(sid, page));
         if (!d) break;
-        ok = true; this.stat.lists++;
-        for (const f of d.fixtures || []) if (f.kind === 'PREMATCH' && f.startDatetime > nowMs && f.startDatetime <= lim) fx.push({id: String(f.id), s: f.startDatetime, det});
-        if (!(d.pagingInfo || {}).hasNext) break;      // 1. strana môže byť bez zápasov v okne (dlhodobé) – končiť až keď ďalšia nie je
+        this.stat.lists++;
+        for (const f of d.fixtures) if (f.kind === 'PREMATCH' && f.startDatetime > nowMs && f.startDatetime <= lim)
+          seen.set(String(f.id), {id: String(f.id), s: f.startDatetime, det});
+        if (d.pagingInfo?.hasNext === false) { complete = true; break; }
+        if (d.pagingInfo?.hasNext !== true) break;
       }
+      if (!complete) for (const f of this.bySport.get(sid)?.values() || [])
+        if (f.s > nowMs && !seen.has(f.id)) seen.set(f.id, f);
+      this.bySport.set(sid, seen);
     }
-    if (ok) { this.fx = fx; this.stat.events = fx.length; }
+    this.fx = [...this.bySport.values()].flatMap(rows => [...rows.values()]);
+    this.stat.events = this.fx.length;
   }
   async overview(list) {
     const chunks = [];
@@ -62,6 +75,21 @@ export class FortunaCollector extends NikeCollector {
     const todo = list.filter(f => this.due(f.id, sec)).slice(0, max);
     await this.pool(todo, f => { if (this.due(f.id, sec)) return this.detail(f.id); }, this.K);
   }
+  workload() {
+    const n = this.d.now(), ms = n * 1000;
+    const wanted = new Map(this.wanted().map((id, i) => [id, i < 60 ? 30 : 60]));
+    let pending = 0, overdue = 0;
+    for (const f of this.fx) {
+      if (f.s <= ms) continue;
+      const hours = (f.s - ms) / 3600e3;
+      const goal = hours <= 32 && wanted.get(f.id) || (f.det ? hours <= 24 ? 120 : hours > 32 ? 300 : 0 : 0);
+      if (!goal) continue;
+      pending++; if (this.due(f.id, goal)) overdue++;
+    }
+    this.refreshPressure = overdue > 0;
+    return {pending, overdue};
+  }
+  pressure() { return !!this.refreshPressure; }
   async round() {
     this.stat.roundAt = this.d.now();
     try {

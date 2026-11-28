@@ -537,7 +537,11 @@ def test_arbitrage() -> None:
 def test_server_access() -> None:
     clock = _Clock()
     dev = DevSource(clock)
-    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
+    no_prices = _totals(4.5, 2.1, 1.8)
+    extra_markets = [replace(_totals(2.5, 1.9, 1.95), confirmed_at=clock() - 200),
+                     _totals(3.5, 2.1, 1.8, status=SUSPENDED),
+                     replace(no_prices, selections=tuple(replace(s, status=SUSPENDED) for s in no_prices.selections))]
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0), *extra_markets], clock())])
     hub, ep = _hub(clock, dev)
     hub.poll(ep)
     arb = ArbSearch(hub, clock=clock)
@@ -568,6 +572,10 @@ def test_server_access() -> None:
         assert call("GET", "/api/feed?bk=Nikto")[1]["entries"] == []
         code, ops = call("GET", "/api/ops")
         assert code == 200 and ops["modes"]["BookA/prematch"]["ingesting"] is True, ops
+        assert ops["rates"]["entries"] == [] and ops["rates"]["freshness"]["total"] == 0, ops["rates"]
+        assert ops["modes"]["BookA/prematch"]["odds_freshness"] == {
+            "age_lt_30": 1, "age_lt_120": 0, "age_lt_600": 1, "age_gte_600": 0, "expired": 1, "unknown": 0,
+        }, ops["modes"]
         assert call("GET", "/api/ops")[1]["host"] == {"configured": False, "host": None, "error": None}
         assert call("GET", "/api/host")[1]["configured"] is False
 
@@ -597,13 +605,13 @@ def test_server_access() -> None:
         assert json.loads(hello["data"])["after"] == 0 and first["event"] == "entries"
         assert [e["k"] for e in json.loads(first["data"])] == ["src_snapshot"]
         clock.t += 1
-        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.3, 3.0, 4.0)], clock())])
+        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.3, 3.0, 4.0), *extra_markets], clock())])
         hub.poll(ep)
         (nxt,) = events(1)
         assert [e["k"] for e in json.loads(nxt["data"])] == ["price_up"] and int(nxt["id"]) == _seq(hub)
         c.close()
         clock.t += 1
-        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.1, 3.0, 4.0)], clock())])
+        dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.1, 3.0, 4.0), *extra_markets], clock())])
         hub.poll(ep)                                         # zmena počas odpojenia klienta
         c, events = sse(f"/api/stream?bk=BookA&epoch={epoch}", **{"Last-Event-ID": nxt["id"]})
         hello, caught = events(2)
@@ -929,6 +937,291 @@ def test_malformed_delta_leaves_previous_snapshot_intact() -> None:
 
 
 
+def test_rate_metrics() -> None:
+    """`/api/ops` tempo zberu: adaptívne hlásenie, pasívny režim (N/A, nie nuly), pomocný kanál Chance
+    nesmie byť samostatná stávkovka, natívne `adaptive_rate` zanorené v stave producenta, stale/neznámy čas
+    a obmedzená distribúcia čerstvosti. Surové telo stavu sa do metrík nekopíruje."""
+    from .ops import OpsMonitor, parse_ops
+    from . import rates as rate_metrics
+    clock = _Clock()
+    t = clock.t
+    snapshot = {"initial_rps": 1, "current_rps": 2, "adaptive_ceiling_rps": 3, "hard_max_rps": 4,
+                "observed_rps": 1.5, "utilization": 0.75, "success_rate": 0.98, "error_rate": 0.02,
+                "latency_ms": {"p50": 40, "p95": 120}, "allocation": {"discovery": 10, "refresh": 5},
+                "workload": {"pending": 7, "overdue": 2}, "backoff_until": t + 60,
+                "last_adjustment": {"at": t - 20, "from": 2.2, "to": 2, "ceiling": 3,
+                                    "reason": "freshness_pressure"},
+                "adjustments": [{"at": t - 60, "from": 2.5, "to": 2.2, "ceiling": 3, "reason": "healthy_recovery"},
+                                {"at": t - 20, "from": 2.2, "to": 2, "ceiling": 3, "reason": "freshness_pressure"}],
+                "sample_count": 100, "sample_sec": 900}
+    gateway = {"schema": "surebet-collector-status/1", "role": "cdp-gateway", "at": t, "started_at": t - 100,
+               "automats": {}, "telemetry": {}, "unrouted": {},
+               "sites": {
+                   "nike": {"bookmaker": "NikeSK", "state": "enabled", "collector_state": {
+                       "rps": 2, "adaptive_rate": snapshot}, "collector_state_at": t - 5},
+                   "synottip": {"bookmaker": "SynottipSK", "state": "enabled",
+                                "collector_state": {"rps": 1.0, "wanted": 3}, "collector_state_at": t - 30},
+                   "tipsport": {"bookmaker": "TipsportSK", "state": "enabled", "collector_state": {
+                       "rps": 1, "adaptive_rate": {**snapshot, "workload": None, "adjustments": []}},
+                       "collector_state_at": t - 300},
+                   "bookx": {"bookmaker": "BookX", "state": "enabled",
+                             "collector_state": {"rps": 1, "note": "token=TAJNE"}, "collector_state_at": t}},
+               "aux": {"chance": {"parent": "tipsport", "state": "enabled", "items": 5, "rejected": {},
+                                  "collector_state": {"rps": 1 / 3, "adaptive_rate": {**snapshot, "workload": None}},
+                                  "collector_state_at": t - 1}}}
+    native = {"bookmaker": "FortunaSK", "updated": t - 10,
+              "prematch": {"http": {"requests": 5, "adaptive_rate": {**snapshot, "workload": None,
+                                                                     "backoff_until": None}}},
+              "live": {"http": {"adaptive_rate": {**snapshot, "workload": None}}}}
+
+    def fake_get(url, timeout):
+        return gateway if "gateway" in url else native
+
+    ops = OpsMonitor(parse_ops(["gateway=http://gateway/api/status", "fortuna=http://fortuna/status"]),
+                     clock=clock, http_get=fake_get)
+    ops.poll_once()
+    dev = DevSource(clock)
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())],
+                health=Health(True, "connected", (), ttl=10))
+    hub, ep = _hub(clock, dev)
+    hub.ops = ops
+    hub.poll(ep)
+    view = hub.ops_view()
+    entries = {(e["bookmaker"], e["producer"], e["path"]): e for e in view["rates"]["entries"]}
+
+    nike = entries[("NikeSK", "nike", None)]
+    assert (nike["mode"], nike["stale"], nike["age"], nike["observed_at"]) == ("adaptive", False, 5, t - 5), nike
+    assert (nike["initial_rps"], nike["current_rps"], nike["adaptive_ceiling_rps"], nike["hard_max_rps"]) == \
+        (1, 2, 3, 4) and nike["observed_rps"] == 1.5, nike
+    assert (nike["utilization"], nike["success_rate"], nike["error_rate"]) == (0.75, 0.98, 0.02), nike
+    assert nike["latency_ms"] == {"p50": 40, "p95": 120}, nike
+    assert nike["allocation"] == {"discovery": 10, "refresh": 5}
+    assert nike["workload"] == {"pending": 7, "overdue": 2, "demand": None, "requests": None,
+                                "demand_ratio": None}, nike
+    assert nike["backoff_until"] == t + 60 and nike["last_adjustment"]["reason"] == "freshness_pressure", nike
+    assert [a["reason"] for a in nike["adjustments"]] == ["healthy_recovery", "freshness_pressure"], nike
+    assert (nike["sample_count"], nike["sample_sec"]) == (100, 900) and nike["transport"] == "browser", nike
+    # pasívny zberač: nominálne tempo známe, adaptívne polia N/A (nie nuly)
+    syn = entries[("SynottipSK", "synottip", None)]
+    assert syn["mode"] == "passive" and syn["current_rps"] == 1.0 and not syn["stale"], syn
+    assert all(syn[k] is None for k in ("initial_rps", "adaptive_ceiling_rps", "hard_max_rps", "observed_rps",
+                                        "utilization", "success_rate", "error_rate", "allocation", "workload",
+                                        "backoff_until", "last_adjustment", "adjustments")), syn
+    assert syn["latency_ms"] == {"p50": None, "p95": None}, syn
+    # stale hlásenie je označené, nie vynulované
+    tip = entries[("TipsportSK", "tipsport", None)]
+    assert tip["stale"] is True and tip["age"] == 300 and tip["current_rps"] == 2, tip
+    # pomocný kanál: stávkovka z rodičovskej stránky, nikdy vlastná identita "Chance"
+    aux = entries[("TipsportSK", "chance", None)]
+    assert aux["auxiliary"] is True and aux["parent"] == "tipsport" and aux["mode"] == "adaptive", aux
+    assert not [e for e in view["rates"]["entries"] if (e.get("bookmaker") or "").casefold() == "chance"]
+    # natívne `adaptive_rate` zanorené v stave producenta: dve dráhy, stávkovka z tela
+    prem = entries[("FortunaSK", "fortuna", "prematch.http")]
+    live = entries[("FortunaSK", "fortuna", "live.http")]
+    assert prem["transport"] == "native" and prem["mode"] == "adaptive" and prem["stale"] is False, prem
+    assert prem["observed_at"] == t - 10 and live["path"] == "live.http", (prem, live)
+    # surové telo stavu (token) sa do metrík nekopíruje
+    dumped = json.dumps(view["rates"])
+    assert "TAJNE" not in dumped and "token" not in dumped, dumped
+    # distribúcia čerstvosti je obmedzená a spočítateľná
+    fr = view["rates"]["freshness"]
+    assert fr["total"] == len(view["rates"]["entries"]) and fr["stale_after"] == 120.0
+    assert sum(b["n"] for b in fr["buckets"]) + fr["unknown"] == fr["total"], fr
+    assert (fr["fresh"], fr["stale"], fr["unknown"]) == (6, 1, 0), fr
+    assert [b for b in fr["buckets"] if b.get("lt") == 30.0][0]["n"] == 5 and fr["buckets"][-1].get("gte") == 600.0, fr
+
+    # neznámy čas pozorovania = stale + unknown, nie nula; príliš hlboké zanorenie sa neskenuje
+    def native_row(name, last_ok, body):
+        return {"name": name, "last_ok": last_ok, "summary": {"schema": None, "raw": body}}
+    fortuna_body = {"bookmakers": {"x": {"bookmaker": "FortunaSK",
+                                         "adapter": {"http": {"adaptive_rate": snapshot}}}}}
+    got = rate_metrics.collect([native_row("p1", None, fortuna_body),
+                                native_row("p2", t - 1, fortuna_body),
+                                native_row("deep", t, {"a": {"b": {"c": {"d": {"e": {"f": {"g": {"h": {
+                                    "i": {"adaptive_rate": snapshot}}}}}}}}}})], t, ("FortunaSK",))
+    assert got["freshness"]["unknown"] == 1 and got["freshness"]["total"] == 2, got["freshness"]
+    unknown = next(e for e in got["entries"] if e["producer"] == "p1")
+    assert unknown["stale"] is True and unknown["age"] is None and unknown["observed_at"] is None, unknown
+    fort = next(e for e in got["entries"] if e["producer"] == "p2")
+    assert fort["bookmaker"] == "FortunaSK" and fort["path"] == "http", fort
+    assert not [e for e in got["entries"] if e["producer"] == "deep"], "hĺbka nad strop sa nesmie skenovať"
+    # ten istý producent hlásený dvoma endpointmi = jeden záznam s čerstvejším časom pozorovania
+    dup = rate_metrics.collect([native_row("dup", None, fortuna_body),
+                                native_row("dup", t - 3, fortuna_body)], t, ("FortunaSK",))
+    assert len(dup["entries"]) == 1 and dup["entries"][0]["observed_at"] == t - 3, dup["entries"]
+
+    # nečíselné/nekončené hodnoty a neznáme dôvody sa nesmú dostať do metrík
+    bad = {**snapshot, "current_rps": float("nan"), "hard_max_rps": float("inf"),
+           "backoff_until": float("inf"), "sample_count": 10**400,
+           "last_adjustment": {"at": t, "from": 1, "to": 2, "ceiling": 3, "reason": "TAJNE-dovod"},
+           "adjustments": [{"at": t, "from": 1, "to": 2, "ceiling": 3, "reason": "TAJNE-dovod"},
+                           {"at": t - 1, "from": 1, "to": 2, "ceiling": 3, "reason": "latency"}]}
+    clean = rate_metrics.collect([native_row("n", t + 20, {"bookmaker": "BookN",
+                                                           "http": {"adaptive_rate": bad}})], t)["entries"][0]
+    assert clean["current_rps"] is None and clean["hard_max_rps"] is None and clean["backoff_until"] is None, clean
+    assert clean["sample_count"] is None and clean["stale"] and clean["age"] is None, clean
+    assert clean["last_adjustment"]["reason"] == "latency", clean
+    assert [a["reason"] for a in clean["adjustments"]] == ["latency"], clean
+    assert "TAJNE" not in json.dumps(clean), clean
+
+    # --ops-file: lokálny ingest_status.json -> len sanitizovaný snapshot, čas zo súboru, žiadne surové kľúče
+    import tempfile
+    from . import ops as ops_mod
+    assert ops_mod.parse_ops_files(["f=/tmp/x.json"]) == [("f", "/tmp/x.json")]
+    with tempfile.TemporaryDirectory() as tmp:
+        fpath = os.path.join(tmp, "ingest_status.json")
+        file_body = {"updated": t - 7,
+                     "bookmakers": {"fortuna": {"bookmaker": "FortunaSK",
+                                                "adapter": {"prematch": {"http": {"adaptive_rate": snapshot}}},
+                                                "secret_note": "TAJNE"}},
+                     "last_cycle": {"http": {"adaptive_rate": {**snapshot, "current_rps": 1}}}}
+        with open(fpath, "w") as f:
+            json.dump(file_body, f)
+        fops = ops_mod.OpsMonitor([], clock=clock, ops_files=ops_mod.parse_ops_files([f"fortuna={fpath}"]))
+        fops.poll_once()
+        frow = fops.snapshot()[0]
+        assert frow["reachable"] is True and set(frow["summary"]) == {"rates", "truncated"}, frow
+        assert frow["summary"]["truncated"] is False, frow
+        fent = {(e["bookmaker"], e["path"]): e for e in frow["summary"]["rates"]}
+        assert fent[("FortunaSK", "prematch.http")]["observed_at"] == t - 7, fent
+        assert fent[("FortunaSK", "prematch.http")]["current_rps"] == 2, fent
+        assert ("FortunaSK", "http") in fent, fent       # last_cycle.http: zaradené, ale kľúč cesty sa nepremieta
+        dumped = json.dumps(frow)
+        assert "TAJNE" not in dumped and "secret_note" not in dumped and "last_cycle" not in dumped, dumped
+        # bez času v súbore = čas zápisu súboru, nie čas čítania panelu; chýbajúce ID = kanonické z registra
+        with open(fpath, "w") as f:
+            json.dump({"bookmakers": {"fortuna": {"http": {"adaptive_rate": snapshot}}}}, f)
+        os.utime(fpath, (t - 50, t - 50))
+        fops.poll_once()
+        rate0 = fops.snapshot()[0]["summary"]["rates"][0]
+        assert abs(rate0["observed_at"] - (t - 50)) < 0.01, rate0
+        assert rate0["bookmaker"] == "FortunaSK" and rate0["path"] == "http", rate0
+        # príliš veľký a chýbajúci súbor = čitateľná chyba, nie pád ani čítanie bez stropu
+        old_max = ops_mod.MAX_STATUS_BYTES
+        ops_mod.MAX_STATUS_BYTES = 64
+        try:
+            with open(fpath, "w") as f:
+                f.write('{"x": "' + "a" * 200 + '"}')
+            fops.poll_once()
+            assert fops.snapshot()[0]["reachable"] is False and "väčší" in fops.snapshot()[0]["error"]
+        finally:
+            ops_mod.MAX_STATUS_BYTES = old_max
+        missing = ops_mod.OpsMonitor([], clock=clock,
+                                     ops_files=ops_mod.parse_ops_files([f"x={os.path.join(tmp, 'nie.json')}"]))
+        warns, orig_warning = [], ops_mod.log.warning
+        ops_mod.log.warning = lambda *a, **k: warns.append(a)
+        try:
+            missing.poll_once()
+            missing.poll_once()
+        finally:
+            ops_mod.log.warning = orig_warning
+        assert missing.snapshot()[0]["reachable"] is False and "FileNotFoundError" in missing.snapshot()[0]["error"]
+        assert warns == [], warns          # zámerne chýbajúci súbor sa neopakuje vo varovaniach
+        bad_path = os.path.join(tmp, "bad.json")
+        with open(bad_path, "w") as f:
+            f.write("{")
+        bad = ops_mod.OpsMonitor([], clock=clock, ops_files=ops_mod.parse_ops_files([f"b={bad_path}"]))
+        ops_mod.log.warning = lambda *a, **k: warns.append(a)
+        try:
+            bad.poll_once()
+        finally:
+            ops_mod.log.warning = orig_warning
+        assert warns and "ops-file" in warns[0][0], warns   # skutočná chyba sa stále hlási
+
+    # vek hlásenia sa prepočíta v čase API, nie zamrzne na čase posledného čítania súboru
+    with tempfile.TemporaryDirectory() as tmp:
+        aged_path = os.path.join(tmp, "status.json")
+        with open(aged_path, "w") as f:
+            json.dump({"updated": t - 7, "bookmakers": {"x": {"bookmaker": "BookX",
+                      "http": {"adaptive_rate": snapshot}}}}, f)
+        aged = ops_mod.OpsMonitor([], clock=clock, ops_files=ops_mod.parse_ops_files([f"p={aged_path}"]))
+        aged.poll_once()
+        later = rate_metrics.collect(aged.snapshot(), t + 300)
+        assert later["entries"][0]["age"] == 307 and later["entries"][0]["stale"] is True, later["entries"]
+        assert (later["freshness"]["fresh"], later["freshness"]["stale"]) == (0, 1), later["freshness"]
+
+    # --ops-file sa polluje vlastným vláknom: visiaci HTTP status neposúva čerstvosť súboru
+    blocked, release = threading.Event(), threading.Event()
+
+    def stall(url, timeout):
+        blocked.set()
+        release.wait(5)
+        raise RuntimeError("visiaci status")
+    with tempfile.TemporaryDirectory() as tmp:
+        slow_path = os.path.join(tmp, "status.json")
+        with open(slow_path, "w") as f:
+            json.dump({"updated": t, "bookmakers": {"x": {"bookmaker": "BookY",
+                      "http": {"adaptive_rate": snapshot}}}}, f)
+        slow = ops_mod.OpsMonitor([("gw", "http://gw/status")], clock=clock, poll_sec=0.01,
+                                  http_get=stall, ops_files=ops_mod.parse_ops_files([f"p={slow_path}"]))
+        slow.start()
+        try:
+            assert blocked.wait(2), "HTTP status sa nezačal čítať"
+            deadline = time.time() + 2
+            while time.time() < deadline and not slow.snapshot()[1]["reachable"]:
+                time.sleep(0.01)
+            assert slow.snapshot()[1]["reachable"] is True, slow.snapshot()
+        finally:
+            release.set()
+            slow.stop()
+
+    # rovnaká stránka na dvoch nakonfigurovaných --ops endpointoch = dva záznamy rozlíšené `source`
+    def gateway_at(site_seen: float, cur: float, bookmaker: str = "NikeSK") -> dict:
+        return {"schema": "surebet-collector-status/1", "at": t,
+                "sites": {"nike": {"bookmaker": bookmaker, "state": "enabled",
+                                   "collector_state": {"rps": 1,
+                                                       "adaptive_rate": {**snapshot, "current_rps": cur}},
+                                   "collector_state_at": site_seen}}}
+    two = rate_metrics.collect([{"name": "g1", "last_ok": t, "summary": ops_mod.summarize(gateway_at(t - 3, 2))},
+                                {"name": "g1", "last_ok": t, "summary": ops_mod.summarize(gateway_at(t - 1, 2))},
+                                {"name": "g2", "last_ok": t, "summary": ops_mod.summarize(gateway_at(t - 2, 1))}], t)
+    assert {(e["source"], e["observed_at"]) for e in two["entries"]} == {("g1", t - 1), ("g2", t - 2)}, two
+    assert len(two["entries"]) == 2 and {e["producer"] for e in two["entries"]} == {"nike"}, two
+
+    # natívne cesty sa sanitizujú vždy: ľubovoľný kľúč stavu sa do `path` nepremietne
+    weird = {"tajny_kluc": {"http": {"adaptive_rate": snapshot}}}
+    assert rate_metrics.collect([native_row("w", t, weird)], t)["entries"][0]["path"] == "http"
+
+    # strop nálezov producenta sa hlási (nie ticho oreže) – pri HTTP aj --ops-file
+    many = {"rates": [{"http": {"adaptive_rate": snapshot}} for _ in range(70)]}
+    assert rate_metrics.collect([native_row("m", t, many)], t)["truncated"] is True
+    assert rate_metrics.collect([native_row("m", t, fortuna_body)], t)["truncated"] is False
+    with tempfile.TemporaryDirectory() as tmp:
+        many_path = os.path.join(tmp, "many.json")
+        with open(many_path, "w") as f:
+            json.dump(many, f)
+        capped = ops_mod.OpsMonitor([], clock=clock, ops_files=ops_mod.parse_ops_files([f"m={many_path}"]))
+        capped.poll_once()
+        crow = capped.snapshot()[0]
+        assert crow["summary"]["truncated"] is True and rate_metrics.collect([crow], t)["truncated"] is True, crow
+
+    # pasívni zberatelia z hubu: (stávkovka, zdroj, čas) -> bežný pasívny záznam, N/A adaptívne polia
+    ps = rate_metrics.collect([], t, passive_sources=[("Bet365", "extension", t - 10),
+                                                      ("TipsportSK", "extension", None), ("zly",)])
+    bye = {(e["bookmaker"], e["producer"]): e for e in ps["entries"]}
+    ext = bye[("Bet365", "extension")]
+    assert (ext["mode"], ext["transport"], ext["path"]) == ("passive", "passive", None), ext
+    assert ext["current_rps"] is None and ext["initial_rps"] is None and ext["age"] == 10, ext
+    assert ext["stale"] is False and bye[("TipsportSK", "extension")]["stale"] is True, bye
+    assert len(ps["entries"]) == 2 and all(e["producer"] != "zly" for e in ps["entries"]), ps
+    dup_ps = rate_metrics.collect([], t, passive_sources=[("B", "s", t - 5), ("B", "s", t - 1)])
+    assert len(dup_ps["entries"]) == 1 and dup_ps["entries"][0]["observed_at"] == t - 1, dup_ps
+
+
+def test_passive_rate_rows_from_exports() -> None:
+    clock = _Clock()
+    dev = DevSource(clock)
+    for book, source in [("Bet365", "capture-0123456789ab-1:prematch"),
+                         ("TipsportSK", "live"), ("TipsportSK", "prematch-cdp")]:
+        dev.publish(book, source, [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
+    hub, ep = _hub(clock, dev)
+    hub.poll(ep)
+    rows = hub.ops_view()["rates"]["entries"]
+    assert {(r["bookmaker"], r["producer"]) for r in rows} == {
+        ("Bet365", "capture-0123456789ab-1:prematch"), ("TipsportSK", "live")}
+    assert all(r["mode"] == "passive" and r["hard_max_rps"] is None for r in rows)
+
+
 def run() -> None:
     try:
         test_books_discovery()
@@ -941,10 +1234,12 @@ def run() -> None:
         test_persistent_restart()
         test_arbitrage()
         test_server_access()
+        test_passive_rate_rows_from_exports()
         test_remote_split()
         test_producer_conflicts()
         test_producer_identity()
         test_ops_monitor()
+        test_rate_metrics()
         test_ingesting_and_last_batch()
         test_ops_redaction()
         test_fixture_identity_from_export_and_push()

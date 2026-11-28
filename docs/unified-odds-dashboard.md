@@ -45,12 +45,24 @@ python -m surebet.inspector --only-export                                       
 - Prevádzka servera (`docs/remote-server-deployment.md`): `--export-timeout S` (čítanie exportu, predvolene 5 s;
   pomalá brána/Tipos 30 s), `--ops MENO=URL` (opakovateľné; JSON stav procesu, napr. CDP brána
   `http://127.0.0.1:8780/api/status` so schémou `surebet-collector-status/1`, iné JSONy sa zobrazia genericky),
+  `--ops-file MENO=SÚBOR` (opakovateľné; lokálny JSON stav producenta, napr. `ingest_status.json` natívnej
+  Fortuny/Tiposu; čítanie má pevný strop a do API ide len sanitizovaný adaptívny snapshot, nie surové telo),
   `--host-status SÚBOR` (výstup `python -m surebet.server.monitor`, schéma `surebet-host-status/1`: CPU/RAM
   jednotiek, disk, upozornenia). API `GET /api/ops` (zberače, stav stránok, `modes` po stávkovke a zdroji/režime,
-  `conflicts`, host) a `GET /api/host`; v UI záložka **Prevádzka**. `ingesting` je pravda len pri použiteľnom
+  `conflicts`, host, `rates`) a `GET /api/host`; v UI záložka **Prevádzka**. `ingesting` je pravda len pri použiteľnom
   zdroji s aspoň jedným práve platným kurzom (otvorený trh, ktorý nie je po `max_age` a ponúka aspoň jeden
   výsledok) – bežiaca služba, heartbeat ani prijaté zápasy nie sú dôkazom kurzov. `last_batch` je čas
   poslednej dávky práve toho zdroja (nie celej stávkovky).
+- `rates` = tempo zberu po (stávkovka, producent, `source`): adaptívne hlásenie zberača (`collector_state.adaptive_rate`),
+  natívne `adaptive_rate` v HTTP štatistikách stavu producenta z `--ops`/`--ops-file` a pasívni zberatelia bez
+  regulátora (`transport="passive"`). `source` = nakonfigurovaný `--ops`/`--ops-file` názov, takže tá istá stránka
+  na dvoch endpointoch nie je jeden záznam. Pasívny režim nemá učenie tempa, preto sú adaptívne polia `null` (N/A),
+  nie nuly; `age`/`stale` sa prepočítavajú pri každom čítaní API (hlásenie staršie než 120 s je stale) a `freshness`
+  dáva pevne ohraničenú distribúciu veku hlásení (nie kurzov). Čas pozorovania je čas v stave, pri `--ops-file`
+  inak čas zápisu súboru (súbor sa polluje vlastným vláknom, nezávisle od časového limitu HTTP statusov); do metrík
+  sa nekopírujú surové telá, `path` obsahuje len známe pruhy (nikdy ľubovoľné kľúče stavu), dôvody zmien tempa sú
+  len známe kódy regulátora a prekročenie stropu nálezov producenta sa hlási v `truncated`. Pomocný kanál (Chance)
+  je `auxiliary` s `parent` – nie samostatná stávkovka.
 - `conflicts`: `duplicate_producer` = ten istý zdroj (stávkovka, source) na dvoch exportoch (číta sa prvý;
   taký zdroj je pre dashboard nepoužiteľný – jeho zápasy vypadnú z arbitráže, kým duplicita nezmizne),
   `multiple_producers` = dva rôzne producenti tej istej stávkovky a režimu (prematch/LIVE); producent je
