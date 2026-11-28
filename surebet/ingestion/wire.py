@@ -237,7 +237,7 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
                 if not isinstance(book, str) or not isinstance(ids, list) \
                         or not all(isinstance(i, str) and i for i in ids):
                     raise ValueError("shape")
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, RecursionError):   # RecursionError: hlboko vnorené JSON pod limitom
                 return _write_response(self, 400, {"error": "bad_request"})
             boost(book, ids[:MAX_BOOST_IDS])
             _write_response(self, 200, {"ok": True})
@@ -396,11 +396,22 @@ class RemoteAdapter(Adapter):
                                      name=f"boost-{self.info.key}").start()
                 wake.set()
 
+    def stop(self) -> None:
+        """Ukončí boost vlákna (inak by po Runner.stop() visela s referenciou na adaptér); čakajúca spätná väzba
+        sa zahodí, rozpracovaný POST dobehne najneskôr po BOOST_TIMEOUT."""
+        with self._boost_lock:
+            wakes, self._boost_wake = self._boost_wake, {}
+            self._boost_next.clear()
+        for wake in wakes.values():
+            wake.set()
+
     def _boost_loop(self, base: str, wake: threading.Event) -> None:
         while True:
             wake.wait()
             wake.clear()
             with self._boost_lock:
+                if self._boost_wake.get(base) is not wake:   # stop(): budík odregistrovaný
+                    return
                 ids = self._boost_next.pop(base, None)
             if not ids:
                 continue

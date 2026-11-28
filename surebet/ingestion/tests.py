@@ -1088,8 +1088,10 @@ def test_wire_http() -> None:
 def test_wire_boost_feedback() -> None:
     """Spätná väzba scanner -> producent (POST /odds/v1/boost): s tokenom, ohraničená, na pozadí; producent bez nej
     (brána, receiver), visiaci ani nedostupný producent sken ani ďalších producentov nezdržia (visiaci je prvý:
-    postupné doručovanie by čakalo jeho 2 s timeout) a pomalé telo nedrží vlákno servera."""
+    postupné doručovanie by čakalo jeho 2 s timeout), pomalé ani hlboko vnorené telo nedrží vlákno servera
+    a stop() adaptéra ukončí jeho boost vlákna."""
     import socket
+    import threading
     import requests
     got = []
     server = wire.serve(OddsStore(), port=0, token="s3cret", boost=lambda book, ids: got.append((book, ids)))
@@ -1106,19 +1108,28 @@ def test_wire_boost_feedback() -> None:
     try:
         url = f"http://127.0.0.1:{server.server_address[1]}"
         info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+        adapters = []
+
+        def remote(u, token="s3cret"):
+            adapters.append(wire.RemoteAdapter(info, u, token=token))
+            return adapters[-1]
+
         slow = f"http://127.0.0.1:{hang.getsockname()[1]}"
         both = f"{slow}|{url}|http://127.0.0.1:{plain.server_address[1]}|http://127.0.0.1:9"
         started = time.monotonic()
-        wire.RemoteAdapter(info, both, token="s3cret").boost({"f2", "f1"})
+        remote(both).boost({"f2", "f1"})
         assert time.monotonic() - started < 0.5                 # sken nečaká na visiaceho producenta
         assert until(lambda: got) and got == [("BookA", ["f1", "f2"])], got
         assert time.monotonic() - started < 1.5                 # druhý producent nečaká na prvého
-        wire.RemoteAdapter(info, url, token="wrong").boost({"f3"})
-        wire.RemoteAdapter(info, url, token="s3cret").boost([f"f{i:04d}" for i in range(500)])
+        remote(url, token="wrong").boost({"f3"})
+        remote(url).boost([f"f{i:04d}" for i in range(500)])
         assert until(lambda: len(got) == 2) and len(got[1][1]) == wire.MAX_BOOST_IDS, [len(g[1]) for g in got]
         bad = requests.post(url + "/odds/v1/boost", data=b'{"bookmaker": "BookA", "fixtures": [1]}',
                             headers={wire.TOKEN_HEADER: "s3cret"}, timeout=5)
         assert bad.status_code == 400 and len(got) == 2
+        deep = requests.post(url + "/odds/v1/boost", data=b"[" * 30_000 + b"]" * 30_000,   # pod MAX_BOOST_BODY
+                             headers={wire.TOKEN_HEADER: "s3cret"}, timeout=5)
+        assert deep.status_code == 400 and len(got) == 2
         wire.BOOST_READ_SEC = 0.3
         with socket.create_connection(server.server_address, timeout=5) as conn:   # telo nikdy nedorazí celé
             conn.sendall(b"POST /odds/v1/boost HTTP/1.1\r\nHost: x\r\nX-Odds-Token: s3cret\r\n"
@@ -1127,6 +1138,10 @@ def test_wire_boost_feedback() -> None:
             reply = conn.recv(200)
         assert reply.startswith(b"HTTP/1.0 400") and time.monotonic() - started < 3, reply
         assert len(got) == 2
+        for adapter in adapters:
+            adapter.stop()
+        boosting = lambda: [t.name for t in threading.enumerate() if t.name == "boost-booka"]
+        assert until(lambda: not boosting()), boosting()  # visiaci POST dobehne po BOOST_TIMEOUT a vlákno skončí
     finally:
         wire.BOOST_READ_SEC = read_sec
         hang.close()
