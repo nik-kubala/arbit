@@ -278,6 +278,7 @@ class RemoteAdapter(Adapter):
         # na producenta: posledná čakajúca množina (novšia prepíše staršiu) a budík jeho vlákna
         self._boost_next: dict[str, list[str]] = {}
         self._boost_wake: dict[str, threading.Event] = {}
+        self._boost_stopped = False                 # po stop() boost nič nespúšťa až do ďalšieho start()
 
     def _get(self, base: str, path: str, **params):
         r = self._http.get(base + path, params=params, headers=self._headers, timeout=self._timeout)
@@ -387,6 +388,8 @@ class RemoteAdapter(Adapter):
         if not ids or getattr(self._http, "post", None) is None:   # testovací http klient nemusí vedieť POST
             return
         with self._boost_lock:
+            if self._boost_stopped:   # boost súbežný so stop() by inak znovu spustil vlákno
+                return
             for base in self.urls:
                 self._boost_next[base] = ids
                 wake = self._boost_wake.get(base)
@@ -396,10 +399,15 @@ class RemoteAdapter(Adapter):
                                      name=f"boost-{self.info.key}").start()
                 wake.set()
 
+    def start(self) -> None:
+        with self._boost_lock:
+            self._boost_stopped = False
+
     def stop(self) -> None:
         """Ukončí boost vlákna (inak by po Runner.stop() visela s referenciou na adaptér); čakajúca spätná väzba
         sa zahodí, rozpracovaný POST dobehne najneskôr po BOOST_TIMEOUT."""
         with self._boost_lock:
+            self._boost_stopped = True
             wakes, self._boost_wake = self._boost_wake, {}
             self._boost_next.clear()
         for wake in wakes.values():

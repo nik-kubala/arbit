@@ -1089,7 +1089,7 @@ def test_wire_boost_feedback() -> None:
     """Spätná väzba scanner -> producent (POST /odds/v1/boost): s tokenom, ohraničená, na pozadí; producent bez nej
     (brána, receiver), visiaci ani nedostupný producent sken ani ďalších producentov nezdržia (visiaci je prvý:
     postupné doručovanie by čakalo jeho 2 s timeout), pomalé ani hlboko vnorené telo nedrží vlákno servera
-    a stop() adaptéra ukončí jeho boost vlákna."""
+    a stop() adaptéra ukončí jeho boost vlákna; boost po stop() nič nespustí až do ďalšieho start()."""
     import socket
     import threading
     import requests
@@ -1142,6 +1142,14 @@ def test_wire_boost_feedback() -> None:
             adapter.stop()
         boosting = lambda: [t.name for t in threading.enumerate() if t.name == "boost-booka"]
         assert until(lambda: not boosting()), boosting()  # visiaci POST dobehne po BOOST_TIMEOUT a vlákno skončí
+        last = adapters[-1]
+        last.boost({"f9"})                                  # po stop() nič neodíde ani sa nespustí vlákno
+        assert not boosting()
+        last.start()
+        last.boost({"f10"})
+        assert until(lambda: len(got) == 3) and got[2] == ("BookA", ["f10"]), got
+        last.stop()
+        assert until(lambda: not boosting()), boosting()
     finally:
         wire.BOOST_READ_SEC = read_sec
         hang.close()
