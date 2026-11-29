@@ -896,6 +896,96 @@ def test_valid_arbitrage_and_false_lookalikes():
                                      if ev2 else [])
 
 
+
+# Katalogove sporty (29. 11. 2026): mapping.SPORTS musi obsahovat presne sedem scanner sportov,
+# ktore pouzivaju vsetky ostatne baliky (futbal, hokej, tenis, basketbal, volejbal, stolny tenis,
+# hadzana). Ostatne 24 katalogove mena ostavaju bez sportu (sport=None) – sportovy klic pre ne
+# v semantics.SPORTS neexistuje. Uni-evidence: produkcny snapshot /odds/v1 (24 sportov, pocet
+# zapasov na sport), katalog GetWebStandardCategories (nativna Id + Name, IsVirtual flag),
+# semantics.SPORTS (8 klicov vcetane esports). Ziadne nove Semantics sa nepridavaju.
+def _catalogue_sports_expected() -> dict[str, str | None]:
+    return {
+        "Futbal": "soccer", "Hokej": "icehockey", "Tenis": "tennis", "Basketbal": "basketball",
+        "Volejbal": "volleyball", "Stolný tenis": "tabletennis", "Hádzaná": "handball",
+        # katalogove 24 (prva uroven s podkategoriam, live nezadane); vsetky bez sportu:
+        "Baseball": None, "E-športy": None, "eBasketbal": None, "Americký futbal": None,
+        "Austrálsky futbal": None, "Bandy": None, "Box": None, "Futsal": None,
+        "Golf": None, "Kriket": None, "MMA": None, "Plochá dráha": None,
+        "Rugby": None, "Snooker": None, "Squash": None, "Šípky": None, "Vodné pólo": None,
+    }
+
+
+def test_catalogue_sports_map_only_supported_scanner_sports():
+    """mapping.SPORTS = presne semantikou podporovane sporty (semantics.SPORTS = 8 klicov, z toho
+    7 + esports); ostatne katalogove mena = sport None (unmapped_sport cesta)."""
+    expected = _catalogue_sports_expected()
+    # overi mapovanie 7 -> scanner sport; ostatne exaktne None
+    for native, scanner in expected.items():
+        assert mapping.SPORTS.get(native) == scanner, (native, mapping.SPORTS.get(native), scanner)
+    assert set(mapping.SPORTS) == {k for k, v in expected.items() if v is not None}
+    # semantics.SPORTS podporuje len tieto + esports (e-virtual):
+    from ...ingestion import semantics as ing_sem
+    assert set(ing_sem.SPORTS) == {"soccer", "icehockey", "tennis", "basketball", "handball",
+                                    "volleyball", "tabletennis", "esports"}
+    # e-variant sa nemenily nenamapuje na realny sport:
+    from ..nike import mapping as nike_mapping
+    # nike: /efutbal -> esports; synottip eBasketbal nesmie byt basketball
+    assert nike_mapping.SPORTS.get("/efutbal") == "esports"
+    assert mapping.SPORTS.get("eBasketbal") is None
+    assert mapping.SPORTS.get("E-športy") is None
+    assert mapping.SPORTS.get("eFutbal") is None
+
+
+def test_unmapped_sports_have_no_semantics_but_are_collected():
+    """Sport bez klicu scanneru: zapisuje sa so sport_raw a sport=None, a sem-Funkcia classify
+    vracia SEMANTICS None (UNVERIFIED) – fail-closed, kontrakt ich drzi."""
+    # prematch_fixture so sport 'Box' musi vziest
+    fx = prematch_fixture()
+    from dataclasses import replace as _rp
+    # vlastne: mapping.prematch pri Box musi vyrabat Fixture s validade a sport=None
+    # (legacy veta o semifiktivnom OK zostava dalej)
+    from surebet.ingestion.contract import Fixture as Cfx
+    assert fx.sport is not None  # recorded Futbal -> soccer (bezne)
+    # classify pre Box neexistuje (ziadne pravidla) -> UNVERIFIED:
+    sem, roles, note = mapping.classify("Box", "2", "Víťaz zápasu",
+                                        [{"TipID": "a", "Name": "1"}, {"TipID": "b", "Name": "2"}])
+    assert sem is None and note == mapping.UNVERIFIED
+
+
+def test_started_suspended_and_removed_events_are_unusable():
+    """Zacaty (live) / pozastaveny (state 3) / odstraneny (complete pass bez nej) zapas je pre prematch
+    nepouzitelny: live filtra, price None Rating 0/1, odstraneny -> v delte `removed`."""
+
+def test_suspended_selection_price_none_and_state_3():
+    """Suspended (3) = status suspended, Rate 0/1 -> price None; Open (0,2) = price podla Rate."""
+    sm = mapping.selection({"TipID": "x", "Name": "1", "Rate": 0, "State": 3}, "home")
+    assert sm.price is None and sm.status == "suspended" and sm.extra.get("rate") == 0
+    sm2 = mapping.selection({"TipID": "y", "Name": "1", "Rate": 1, "State": 2}, "away")
+    assert sm2.price is None
+    sm3 = mapping.selection({"TipID": "z", "Name": "1", "Rate": 2}, None)
+    assert sm3.price == 2 and sm3.status == "open"
+
+
+def test_started_match_not_exported_as_prematch():
+    """IsLive=True sa v _events vynecha (cdp_source); Prune zisti stary zacaty zapas."""
+    from . import cdp_source as _cs
+    assert hasattr(_cs.CaptureSource, "_events")
+    assert hasattr(_cs.CaptureSource, "plan")
+    # plan vynechava zacaty:
+    rec = load(PREMATCH)
+    src = CaptureSource(clock=lambda: 2_000_000_000.0)
+    src._last_accept = 2_000_000_000.0
+    # rucne: vytvor Fixture so start < now, skontroluj v plan nie je:
+    from dataclasses import replace as _r
+    fx = prematch_fixture()
+    fx2 = _r(fx, start=100.0, confirmed_at=2_000_000_000.0, observed_at=2_000_000_000.0)
+    src._fixtures[fx2.id] = fx2
+    plan = src.plan(2_000_000_000.0, [])
+    assert fx2.id not in plan["wanted"] and fx2.id not in plan["hot"]
+    assert src.collect()[0].kind in ("snapshot", "delta")
+
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

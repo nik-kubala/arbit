@@ -214,4 +214,5 @@ stiahol, sa prestane žiadať a jeho zápasy vypršia (`max_age`) a odrežú sa 
 ponuky počas viacstránkovej dávky ju ukončí ako neúplnú a nič neodstráni. Prvá dávka nového športu (alebo
 po zmazaní stavu zberača) žiada iba statické `GAME_IDS`, resp. hlavný trh; úplná je až ďalšia. Nové typy
 trhov a športy bez ľudského mena v `mapping.SPORTS` sú v kontrakte bez `Semantics` a bez športu scannera.
+- Rozdelenie na menšie stránky futbalu (menší `Top` pre ťažký šport) by síce znížilo latenciu jednej požiadavky, ale zvýšilo počet požiadaviek (rozpočet 27 požiadaviek na obeh pri 24 športoch by sa prekročil) a pri p95 5 000 ms brzda regulátora je príznak aj citlivosť regulátora, nie chyba veľkosti stránky. Bez nových sond sa táto zmena neimplementuje; fail-closed je už zaradený (gap v `gaps`, nič sa neodstraňuje).
 LIVE sa nezbiera; pôvodný LIVE hub zostáva na vetve.

@@ -473,5 +473,45 @@ for (const s of [403, 407, 429, 'challenge']) {
   await c.step(); await synStep(w, c, s);
   assert.equal(synBlocked(w).data.status, s, s + ' = trvalý zákaz'); assert.equal(w.state.renewals, undefined);
 }
+// 401 v strede stránkovanej dávky: stránka 1 ide na server, 401 preruší dávku (brána podľa
+// neúplnej dávky nič neodstráni); ďalšia dávka má nový pass a pokračuje na overenej relácii.
+{
+  const ww = world((ep, body) => ({Result: 1, Token: body.Token, ReturnValue: body.Skip === 0 ? listPage(2, 3) : listPage(1, 3)}),
+    {cfg: {synottip_sports: [28], synottip_page_size: 2, synottip_max_pages: 5, synottip_list_sec: 5}});
+  ww.d.site = SITES.synottip;
+  const cc = new TiposCollector(ww.d);
+  assert.equal(await cc.step(), true);
+  assert.equal(ww.calls.length, 2, 'plná dávka: 2 stránky');
+  ww.sent.length = 0; ww.calls.length = 0;
+  ww.d.evalAsync = async expr => {
+    const path = JSON.parse(/fetch\(("(?:[^"\\]|\\.)*")/.exec(expr)[1]);
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    ww.calls.push({ep: path.replace(API, ''), body, t: ww.t});
+    ww.t += 0.1;
+    if (body.Skip === 2) return JSON.stringify({s: 401});
+    return JSON.stringify({s: 200, t: JSON.stringify({Result: 1, Token: body.Token, ReturnValue: body.Skip === 0 ? listPage(2, 3) : listPage(1, 3)})});
+  };
+  ww.t += 6;
+  assert.equal(await cc.step(), true, 'dávka s 401 v strede sa preruší');
+  assert.equal(ww.calls.length, 2);
+  assert.deepEqual(ww.calls.map(x => x.body.Skip), [0, 2]);
+  const upsMid = ww.sent.filter(x => /GetWebStandardEvents$/.test(x.url)).map(x => JSON.parse(x.body));
+  assert.equal(upsMid.length, 1, 'brána dostane len prvú stránku; neúplnú dávku nič neodstráni');
+  assert.equal(upsMid[0].page, 0);
+  assert.equal(cc.events, 3);
+  ww.t += 6;
+  ww.d.evalAsync = async expr => {
+    const path = JSON.parse(/fetch\(("(?:[^"\\]|\\.)*")/.exec(expr)[1]);
+    const body = JSON.parse(JSON.parse(/body: ("(?:[^"\\]|\\.)*")/.exec(expr)[1]));
+    ww.calls.push({ep: path.replace(API, ''), body, t: ww.t});
+    ww.t += 0.1;
+    return JSON.stringify({s: 200, t: JSON.stringify({Result: 1, Token: body.Token, ReturnValue: body.Skip === 0 ? listPage(2, 3) : listPage(1, 3)})});
+  };
+  assert.equal(await cc.step(), true, 'ďalšia dávka pokračuje na overenej relácii');
+  assert.equal(ww.calls.length, 4);
+  const upsNext = ww.sent.filter(x => /GetWebStandardEvents$/.test(x.url)).map(x => JSON.parse(x.body));
+  assert.notEqual(upsNext.at(-1).pass, upsMid[0].pass, 'nová dávka = nový pass');
+  assert.equal(cc.reload, false);
+}
 
 console.log('tipos: všetky testy prešli ✅');

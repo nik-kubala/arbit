@@ -35,6 +35,12 @@ S pomocou používateľa (história ветve a HAR záznamy) – žiadny nový v
 | `node tools/bet365-cdp/test-tipos.mjs` (všetky `test-*.mjs` + `test.mjs`) | Node 22 (2026-11-29, `fix/synottip-session-401` 7e7c2c4e) | `tipos: všetky testy prešli ✅` – nové testy SynotTip 401: ojedinelá 401 overenej relácie sa preskočí (bez zákazu, bez načítania, tempo bez zmeny), úspech nuluje počítadlo, tretia 401 po sebe obnoví reláciu, odmietnutá obnovená relácia aj 6 obnov/h = terminálny stop, 403/407/429/challenge terminálne aj po ojedinelej 401; Tipos 401 ostáva terminálne |
 | `venv/bin/python -m surebet.cdp_gateway.e2e --sites synottip` | mock (2026-11-29) | `E2E OK`, 403 test `denied`, `hits_after_denial` 0 |
 | `python -m surebet.tests` | 3.11 (13948492) a 3.14 (7e7c2c4e), 2026-11-29 | `Všetky testy prešli ✅`; `surebet-release stage` na proxmox2 tiež `Všetky testy prešli ✅` |
+| `venv/bin/python -m surebet.bookmakers.synottip.tests` | 3.14 (2026-11-29, po pridaní katalógových testov) | `Synottip adaptér: OK – 34 testov` |
+| `node tools/bet365-cdp/test-tipos.mjs` | Node 22 (2026-11-29) | `tipos: všetky testy prešli ✅` – nový test „401 v strede stránkovanej dávky“ (brána dostane len prvú stránku, fail closed; ďalšia dávka nový pass) |
+| `node tools/bet365-cdp/test-*.mjs` | Node 22 (2026-11-29) | všetky súbory exit 0 |
+| `venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py synottip` | 3.14 (2026-11-29) | `OK: surebet/bookmakers/synottip passes the integration gate` |
+| `python -m surebet.tests` | 3.11 (2026-11-30) | `Všetky testy prešli ✅` (86,5 s) |
+| `venv/bin/python -m surebet.cdp_gateway.e2e --sites synottip` | mock (2026-11-30) | `E2E OK`, 403 test `denied`, `hits_after_denial` 0 (93 požiadaviek na mock) |
 
 ## Produkčné overenie 29. 11. 2026 (HTTP 401, proxmox2)
 
