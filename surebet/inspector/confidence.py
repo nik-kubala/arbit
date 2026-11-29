@@ -422,6 +422,19 @@ def stamp(rows):
                      for book, source, fx in rows)
 
 
+def stamp_index(rows_stamp) -> dict:
+    """Pečiatka po natívnych zápasoch (`kniha:id`): príležitosť zneplatní zmena hlavičky jej členov, nie
+    ľubovoľného iného zápasu v ponuke (nový zápas alebo výkop inde sa započíta v ďalšom behu)."""
+    out = defaultdict(set)
+    for row in rows_stamp:
+        out[f"{row[0]}:{row[2]}"].add(row)
+    return out
+
+
+def same_members(old: dict, new: dict, members) -> bool:
+    return all(m in old and old[m] == new.get(m) for m in members)
+
+
 class CandidateMemo:
     def __init__(self):
         self._last = {}

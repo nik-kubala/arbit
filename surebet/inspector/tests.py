@@ -600,6 +600,19 @@ def test_diagnostic_arbitrage() -> None:
                 hub.poll(ep)
                 arb.run_once()
                 assert [(r["state"], r["match_confidence"]) for r in arb.state()["opportunities"]] == [("active", rating)]
+                # Nový nesúvisiaci zápas medzi behmi riadok nezneplatní (v produkcii to vyradilo každý
+                # diagnostický riadok); zmena hlavičky člena áno.
+                other = replace(_fx("other", [_x12(1.5, 4.0, 6.0)], clock()), home="Gama", away="Delta")
+                dev.publish(B, "prematch", [right, other])
+                hub.poll(ep)
+                assert arb.state()["opportunities"][0]["state"] == "active"
+                dev.publish(B, "prematch", [replace(right, competition="Iná liga"), other])
+                hub.poll(ep)
+                assert arb.state()["opportunities"][0]["state"] == "invalid"
+                dev.publish(B, "prematch", [right, other])
+                hub.poll(ep)
+                arb.run_once()
+                assert arb.state()["opportunities"][0]["state"] == "active"
                 # Zmena registra medzi cyklami zneplatní aj nezmenené kurzy.
                 store.record_verified_binding("competition", A, "prematch", "soccer", "liga", "liga",
                                               provenance="Offline fixture", author="test")

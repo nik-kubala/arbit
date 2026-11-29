@@ -120,6 +120,10 @@ flowchart LR
   Mení iba zobrazenie. Panel vypisuje prípadné obmedzenie prehľadávania kandidátov a kde vypadli:
   zamietnuté skupiny (rozsudok „iný zápas“, iná nejednoznačná hlavička, konflikt kotvy/inštancie),
   kandidáti nad minimálnou maržou, zmena hlavičiek počas behu a neplatná natívna cena.
+  Diagnostický riadok zneplatní zmena hlavičky jeho vlastných natívnych zápasov (alebo revízie registra);
+  nový či zmenený iný zápas v ponuke sa započíta až v ďalšom behu. Predtým ho zneplatnila každá zmena
+  hlavičky v ktorejkoľvek stávkovke, takže v produkcii (30. 11. 2026) vypadli všetky diagnostické riadky
+  približne v každom druhom behu aj pri každom obnovení zobrazenia.
   Zaniknutá príležitosť ostáva viditeľná 10 min s dôvodom a bez aktuálneho skóre overenia.
 
 ## Kvalita zberu

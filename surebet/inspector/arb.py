@@ -150,6 +150,8 @@ class ArbSearch:
             current = set()
             self._active = {}
             self._diagnostic_stamps = self._current_stamps(snapshot, family, found) if evidence.revision == final.revision else {}
+            computed = {live: confidence.stamp_index(stamp) for live, stamp in observed.items()
+                        if live in self._diagnostic_stamps}
             checked = {}
             for sb, live, max_age, diagnostic in found:
                 if diagnostic is None:
@@ -159,8 +161,9 @@ class ArbSearch:
                 else:
                     rating, native = diagnostic
                     diag = counts["diagnostic"]["live" if live else "prematch"]
-                    if live not in self._diagnostic_stamps or self._diagnostic_stamps[live] != observed[live]:
-                        diag["stamp_changed"] += 1          # hlavičky/identita sa zmenili počas výpočtu
+                    if live not in self._diagnostic_stamps or not confidence.same_members(
+                            computed[live], self._diagnostic_stamps[live], sb.event.members):
+                        diag["stamp_changed"] += 1          # hlavičky členov sa zmenili počas výpočtu
                         continue
                     if not confidence.native_valid(sb, native, checked_at, max_age, self.hub.current_fixture, checked):
                         diag["native_invalid"] += 1         # natívna cena/autorita už nesedí
@@ -197,7 +200,7 @@ class ArbSearch:
         if not phases:
             return {}
         rows = confidence.witness_snapshot(snapshot, family)
-        return {live: confidence.stamp(rows[live]) for live in phases}
+        return {live: confidence.stamp_index(confidence.stamp(rows[live])) for live in phases}
 
     @staticmethod
     def _diagnostic_opps(exports, resolved, plan, options):
@@ -336,8 +339,8 @@ class ArbSearch:
                 family = {l["bookmaker"]: l["family"] for l in self.opps[key]["legs"]}
                 if native is None:
                     why = self._block_reason(sb, evidence, now, max_age, family)
-                elif (now < self.last_run or sb.event.live not in stamps
-                      or stamps[sb.event.live] != self._diagnostic_stamps.get(sb.event.live)):
+                elif (now < self.last_run or sb.event.live not in stamps or not confidence.same_members(
+                        self._diagnostic_stamps.get(sb.event.live, {}), stamps[sb.event.live], sb.event.members)):
                     why = "zmenili sa dôkazy alebo konkurenti párovania"
                 elif ((not sb.event.live and any(native[mid].start.timestamp() <= now for mid in sb.event.members))
                       or not confidence.native_valid(sb, native, now, max_age, self.hub.current_fixture, checked)):
