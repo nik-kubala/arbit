@@ -874,7 +874,7 @@ def classify_opportunities(
             kw["sigs"] = sigs
         confirmed_raw = find(confirmed_events, total_stake, min_profit, max_profit,
                              max_age_sec, round_to, books, exclude, now=now, stats=stats, family=family, **kw)
-    # tieň cien (O(F² log F) na zápas) len pre zápasy s tipom; posledný zápas s daným id ako predtým dict
+    # Tieň cien len pre zápasy s tipom; pri rovnakom id rozhoduje posledný zápas.
     by_id = {ev.id: ev for ev in confirmed_events}
     shadow: dict[str, dict | None] = {}
 

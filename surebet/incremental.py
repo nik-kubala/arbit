@@ -26,7 +26,6 @@ import logging
 import math
 import time
 from collections import Counter
-from dataclasses import replace
 from operator import is_
 
 from . import arbitrage
@@ -128,19 +127,6 @@ def _run(ev: Event, kind: str, markets: tuple, filt, args: tuple) -> list[Surebe
         if sb:
             found.append(sb)
     return found
-
-
-def _tagged(ev: Event, markets: tuple) -> Event:
-    """Kópia trhov časti, kde `where` kurzu nesie jeho pozíciu (trh, výsledok, index). `where` sa do
-    rozhodnutí nedostane (len do nohy), takže výpočet nad kópiou vyberie tie isté kurzy a prezradí ich pozície."""
-    t = Event(ev.id, ev.sport, ev.league, ev.home, ev.away, ev.start)
-    for m in markets:
-        t.markets[m] = {o: [replace(q, where=(m, o, i)) for i, q in enumerate(qs)] for o, qs in ev.markets[m].items()}
-    return t
-
-
-def _leg_view(sb: Surebet) -> tuple:
-    return (sb.market, sb.profit_pct, sb.total_stake, tuple((l.outcome, l.bookmaker, l.price, l.stake) for l in sb.legs))
 
 
 def _build(ev: Event, row: tuple) -> Surebet:
@@ -398,7 +384,7 @@ class ArbMemo:
             else:
                 self.unit_misses += 1
                 sbs = _run(ev, kind, markets, filt, args)
-                part = self._positions(ev, kind, markets, sbs, bad, max_age_sec, books, exclude, now, args)
+                part = self._positions(ev, sbs)
                 if part is not None and slot is not None:
                     self._store(slot, pk, part)
             if part is None:
@@ -418,18 +404,21 @@ class ArbMemo:
                 rows.extend(part)
         return found, (None if rows is None else tuple(rows))
 
-    def _positions(self, ev: Event, kind: str, markets: tuple, sbs: list[Surebet], bad, max_age_sec, books,
-                   exclude, now: float, args: tuple) -> tuple | None:
-        """Riadky časti s pozíciami kurzov nôh; None = výpočet nad označenou kópiou nesedí (nepamätať)."""
-        if not sbs:
-            return ()
-        t = _tagged(ev, markets)
-        tagged = _run(t, kind, markets, arbitrage._filt_view(
-            arbitrage._fresh_view(t, max_age_sec, now, books, exclude), bad), args)
-        if [_leg_view(s) for s in tagged] != [_leg_view(s) for s in sbs]:
-            return None
-        return tuple((s.market, s.profit_pct, s.total_stake,
-                      tuple((l.outcome, *l.where, l.stake) for l in s.legs)) for s in tagged)
+    @staticmethod
+    def _positions(ev: Event, sbs: list[Surebet]) -> tuple | None:
+        """Zapamätaj pozíciu skutočne vybraného objektu, nie opätovný výber podľa ceny."""
+        rows = []
+        for sb in sbs:
+            legs = []
+            for leg in sb.legs:
+                m, o = arbitrage.leg_market(sb.market, leg.outcome), leg.outcome
+                qs = ev.markets.get(m, {}).get(o, ())
+                i = next((i for i, q in enumerate(qs) if q is leg.quote), None)
+                if i is None:
+                    return None
+                legs.append((o, m, o, i, leg.stake))
+            rows.append((sb.market, sb.profit_pct, sb.total_stake, tuple(legs)))
+        return tuple(rows)
 
     def undated(self, events: list[Event], max_age_sec: float | None, books: list[str] | None,
                 exclude: list[str] | None, now: float | None, sigs: list | None = None) -> int:

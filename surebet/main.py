@@ -68,12 +68,12 @@ def _resolve(sources, live: bool, overrides, evidence):
 def _publication_guard(max_age):
     """Čítaj iba lokálny store: odobratie/prerušenie zdroja musí platiť aj pred odoslaním."""
     from .ingestion.runtime import STORE
-    evidence = evidence_snapshot()
 
     def allowed(*bets):
-        return validate_current(bets, evidence, max_age, STORE)
+        # Tá istá brána môže obslúžiť ďalší tip po revokácii alebo novom zákaze páru.
+        return validate_current(bets, evidence_snapshot(), max_age, STORE)
 
-    return evidence, allowed
+    return allowed
 
 
 def store_open() -> None:
@@ -1998,7 +1998,7 @@ def _private_send(group: list, live: bool) -> None:
         notes = "\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny."
         def allowed():
             age = min(config.MAX_ODDS_AGE_MIN * 60 or float("inf"), config.STAKE_MAX_AGE_SEC)
-            return _publication_guard(age)[1](best)
+            return _publication_guard(age)(best)
 
         for cid in config.ALERT_CHAT_IDS:
             n = _PRIV_NOTIFIERS.get(cid)
@@ -2056,7 +2056,8 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
     ops = classify_opportunities(events, total_stake=config.TOTAL_STAKE, min_profit=min_p,
                                  max_profit=config.MAX_PROFIT, max_age_sec=age,
                                  round_to=config.STAKE_ROUND, books=config.CRYPTO_NAMES)
-    found = list(filter(_publication_guard(age)[1], ops.confirmed))
+    allowed = _publication_guard(age)
+    found = list(filter(allowed, ops.confirmed))
     by_event: dict[str, list] = {}
     for sb in found:
         by_event.setdefault(sb.event.id, []).append(sb)
@@ -2070,12 +2071,11 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
             prev = sent.get(ekey)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
             continue
-        allowed = _publication_guard(age)[1]
         if not allowed(best):
             continue
         group = [sb for sb in group if sb is best or allowed(sb)]
         text, tip_parts = _build_tip(best, group, False, "", out, tag="🪙 <b>KRYPTO</b>\n", tail=False)
-        res = send_checked(out, text, lambda: _publication_guard(age)[1](*group))
+        res = send_checked(out, text, lambda: allowed(*group))
         if res is False or res is None:
             log.error("Krypto tip sa NEodoslal: %s – %s", best.event.home, best.event.away)
             continue
@@ -2384,7 +2384,7 @@ def _prov_send(provisional: list, first_seen: dict, live: bool) -> int:
         if sb.profit_pct < min_send:
             continue
         max_age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
-        if not _publication_guard(max_age)[1](sb):
+        if not _publication_guard(max_age)(sb):
             continue
         key = _prov_key(sb)
         # #5: LIVE oneskorenie kľúčované PRÍLEŽITOSTI (zápas+trh+nohy), nielen zápasu – nová čiara
@@ -2472,7 +2472,7 @@ def _prov_delivery_worker(q):
         sb, max_age = job[7:] if len(job) == 9 else (None, None)
 
         def allowed():
-            return key.startswith("close|") or (sb is not None and _publication_guard(max_age)[1](sb))
+            return key.startswith("close|") or (sb is not None and _publication_guard(max_age)(sb))
         try:
             closing = key.startswith("close|")
             mids = dict(m) if kind == "edit" else {}
@@ -2639,7 +2639,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     evidence = evidence_snapshot()
     resolution = _resolve(pair_sources, live, ov, evidence)
     age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
-    _, publishable = _publication_guard(age)
+    publishable = _publication_guard(age)
     events, prov_groups = resolution.confirmed, resolution.provisional
     _tipsport_prefer_web(events)
     market_events = None
@@ -2758,7 +2758,6 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         _prov_send(ops.provisional, first_seen, False)
     if engine is not None:
         engine.sweep()                         # zápasy, ktoré tento sken nepoužil, z pamäte von
-    _, publishable = _publication_guard(age)
     surebets = [sb for sb in surebets if publishable(sb)]
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
@@ -2902,7 +2901,6 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         notes = verify_note + b365_note + b365_web
         alts = _extras_data(best, live)
-        _, publishable = _publication_guard(age)
         if not publishable(best):
             active_ekeys.discard(ekey)
             continue
@@ -2915,7 +2913,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                       f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n")
         text, tip_parts = _build_tip(best, group, live, notes, notifier, prefix=header, alts=alts)
         def allowed():
-            return _publication_guard(age)[1](*group, *(sb for _, sb in alts))
+            return publishable(*group, *(sb for _, sb in alts))
 
         if silent:
             res = allowed()            # len história a sledovanie, bez Telegramu
@@ -2994,7 +2992,6 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             save_sent(sent)
 
     now = time.time()
-    evidence, publishable = _publication_guard(age)
     surebets = [sb for sb in surebets if publishable(sb)]
     ops.provisional[:] = [sb for sb in ops.provisional if publishable(sb)]
     current = {sb.key for sb in surebets}

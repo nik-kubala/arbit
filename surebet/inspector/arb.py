@@ -242,6 +242,8 @@ class ArbSearch:
                                           reason=f"{why}: {self._why(self.opps[key], now)}",
                                           identity_verified=False)
                     del self._active[key]
+                else:
+                    self.opps[key]["identity_valid_until"] = sb.identity_valid_until
             opps = []
             for row in sorted(self.opps.values(), key=lambda o: (o["state"] != "active", -o["profit"])):
                 verified = self.running and row["state"] == "active" and row["identity_verified"]

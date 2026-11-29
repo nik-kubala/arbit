@@ -396,6 +396,9 @@ def _case_corpus() -> list[Case]:
         "transitive_missing_third_evidence", transitive,
         part + (Binding("competition", "FortunaSK", "prematch", "soccer", "F", "L"),
                 Binding("competition", "NikeSK", "prematch", "soccer", "N", "L")),
+        # Tipos nemá dôkaz: A,B s vlastnou spoločnou súťažou sú potvrdené spolu,
+        # C ostáva singleton. Literálne očakávanie je nezávislé od resolvera.
+        expect_groups=(("FortunaSK:t1", "NikeSK:t1"),),
         expect_ambiguous=True))
     cases.append(Case(
         "transitive_complete_cohort", transitive,
@@ -960,6 +963,8 @@ def run() -> None:
     duplicate_source_events()
     memo_identity_stability()
     control = opportunity_identity_control()
+    from .identity_resolver_tests import run as run_identity_resolver
+    run_identity_resolver()
     fp = sum(m["fp"] for m in metrics)
     fn = sum(m["fn"] for m in metrics)
     fn_expected = sum(m["fn_expected"] for m in metrics)

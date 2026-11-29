@@ -960,7 +960,9 @@ def test_current_fixture_market_authority() -> None:
     dev = DevSource(clock)
     dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
     clock.t += 1
-    dev.publish("BookA", "prematch-live", [_fx("a1", [_x12(2.1, 3.1, 4.1), _totals(3.5, 2.2, 1.6)], clock())])
+    carrier = replace(_fx("a1", [_x12(2.1, 3.1, 4.1), _totals(3.5, 2.2, 1.6)], clock()),
+                      competition_id="carrier-competition")
+    dev.publish("BookA", "prematch-live", [carrier])
     clock.t += 1
     dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])   # najnovší zápas = hlavička
     hub, ep = _hub(clock, dev)
@@ -972,6 +974,7 @@ def test_current_fixture_market_authority() -> None:
     assert hub.current_fixture("BookA", "prematch", "a1", now, market_id="ou3.5") is None
     hit = hub.current_fixture("BookA", "prematch-live", "a1", now, market_id="ou3.5")
     assert hit and next(m for m in hit[0].markets if m.id == "ou3.5").selections[0].price == 2.2
+    assert hit[0].competition_id == "carrier-competition"  # hlavička nesmie prepožičať identitu nosičovi
     # zápas ako celok (bez market_id) patrí hlavičke
     assert hub.current_fixture("BookA", "prematch-live", "a1", now) is None
     assert hub.current_fixture("BookA", "prematch", "a1", now)[0].id == "a1"
@@ -992,7 +995,8 @@ def test_current_fixture_rejects_stale_duplicate_and_vanished() -> None:
     assert hub.current_fixture("BookA", "prematch-live", "a1", now, market_id="1x2") is not None
     # prematch-live stiahne ou2.5 novšou dávkou: staršia kópia z prematch sa nesmie použiť
     clock.t += 1
-    dev.publish("BookA", "prematch-live", [_fx("a1", [_x12(2.2, 3.2, 4.2)], clock())])
+    dev.publish("BookA", "prematch-live", [_fx("a1", [_x12(2.2, 3.2, 4.2)], clock(),
+                                              participant_ids=("new-home", "new-away"))])
     hub.poll(ep)
     now = clock.t + 1
     (r,) = hub.resolved("BookA").values()

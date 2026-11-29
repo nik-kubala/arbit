@@ -196,9 +196,34 @@ class Fixture:
     score: str | None = None
     clock: str | None = None
     extra: Mapping[str, Any] = field(default_factory=dict, compare=False)
-    refs: Mapping[str, str] = field(default_factory=dict, compare=False)   # ID tretej strany: menný priestor -> ID ("sportradar" -> "123")
+    refs: Mapping[str, str] = field(default_factory=dict)  # zmena kotvy je obsahová delta, nie heartbeat
     # trieda účastníka ( gender/age/reserve ) podľa mena a súťaže (identity.SquadClass); None = adaptér nevie
     squad: "SquadClass | None" = None
+    identity_conflict: bool = False  # nevyhodnotiteľná alebo rozporná hlavička; kurzy sa stále zbierajú
+    participant_ids: tuple[str | None, str | None] | None = None  # natívne HOME, AWAY, nie spoločné ID
+
+    def __post_init__(self):
+        # Rovnaká hranica pre lokálny Batch aj JSON. Chybný doklad nikdy nepovýšime na reťazcové ID.
+        conflict = self.identity_conflict is not False
+        if not isinstance(self.refs, Mapping):
+            conflict = True
+            object.__setattr__(self, "refs", {})
+        elif self.refs:
+            refs = {k: str(v) for k, v in self.refs.items() if isinstance(k, str) and k.strip()
+                    and (type(v) is int or (isinstance(v, str) and v.strip()))}
+            conflict |= len(refs) != len(self.refs)
+            object.__setattr__(self, "refs", refs)
+        if self.competition_id is not None and not isinstance(self.competition_id, str):
+            conflict = True
+            object.__setattr__(self, "competition_id", None)
+        pair = self.participant_ids
+        if pair is not None:
+            valid = (isinstance(pair, (tuple, list)) and len(pair) == 2 and pair[0] != pair[1]
+                     and all(x is None or (isinstance(x, str) and x.strip()) for x in pair))
+            conflict |= not valid
+            object.__setattr__(self, "participant_ids", tuple(pair) if valid else None)
+        if conflict:
+            object.__setattr__(self, "identity_conflict", True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +405,8 @@ def _fixture_out(f: Fixture) -> dict:
             "confirmed_at": f.confirmed_at, "max_age": f.max_age, "observed_at": f.observed_at,
             "source_ts": f.source_ts, "url": f.url, "score": f.score, "clock": f.clock,
             "refs": dict(f.refs), "squad": _squad_out(f.squad), "extra": dict(f.extra),
+            **({"identity_conflict": True} if f.identity_conflict else {}),
+            **({"participant_ids": list(f.participant_ids)} if f.participant_ids else {}),
             "markets": [_market_out(m) for m in f.markets]}
 
 
@@ -446,8 +473,8 @@ def _fixture_in(f: Mapping) -> Fixture:
         raise ContractError("Fixture: refs musí byť objekt")
     if raw_squad is not None and not isinstance(raw_squad, Mapping):
         raise ContractError("Fixture: squad musí byť objekt")
-    return _pick(Fixture, f, markets=tuple(_market_in(m) for m in markets),
-                 refs={str(k): str(v) for k, v in (raw_refs or {}).items()}, squad=_squad_in(raw_squad))
+    return _pick(Fixture, f, markets=tuple(_market_in(m) for m in markets), refs=raw_refs or {},
+                 squad=_squad_in(raw_squad))
 
 
 def from_json(d: Mapping, *, fixture_stream=None) -> Batch:

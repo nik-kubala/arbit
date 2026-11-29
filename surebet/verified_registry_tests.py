@@ -6,14 +6,33 @@ pri poškodenom/novejšom registri, kandidáti bez auto-promotion a audit.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 
 from . import match_store as MS
 from .match_store import MatchStore, evidence_snapshot
 
 KIND = "participant"
+
+
+def _lineage(attested_by: str = "operator", **kw) -> dict:
+    out = {"authority": "SFZ", "source_record": "doc:supiska-2026-11-28",
+           "origins": ["klubová stránka", "ligová súpiska"],
+           "subject": "Alfa FC – A-tím", "attested_by": attested_by}
+    out.update(kw)
+    return out
+
+
+def _entry(**kw) -> dict:
+    e = {"kind": KIND, "bookmaker": "Fortuna", "source": "bulk_prematch",
+         "sport": "soccer", "native": "alfa fc", "canonical": "team:1",
+         "provenance": "review: SFZ súpiska + klubová stránka", "valid_until": None,
+         "lineage": _lineage()}
+    e.update(kw)
+    return e
 
 
 def _store(tmp: Path) -> MatchStore:
@@ -105,8 +124,16 @@ def run() -> None:
     assert st.revoke_verified_binding(KIND, "Fortuna", "fortuna_prematch", "soccer",
                                       "slovan bratislava", author="reviewer:test") is False
 
-    # ---------- 6. re-verifikácia po revokácii obnoví platnosť ----------
-    _verify(st, confidence=0.9)
+    # ---------- 6. revokované viazanie sa nesmie ticho vzkriesiť; revive je samostatný krok ----------
+    try:
+        _verify(st, confidence=0.9)
+    except MS.RegistryConflict:
+        pass
+    else:
+        raise AssertionError("revokované viazanie sa nesmie ticho vzkriesiť")
+    assert evidence_snapshot(path=db, now=1000.0).lookup(
+        KIND, "Fortuna", "fortuna_prematch", "soccer", "slovan bratislava").active is False
+    _verify(st, confidence=0.9, valid_until=1500.0, revive=True)  # samostatný krok; expirácia ostáva
     live = evidence_snapshot(path=db, now=1000.0).lookup(
         KIND, "Fortuna", "fortuna_prematch", "soccer", "slovan bratislava")
     assert live.active is True and live.revoked_at is None and live.confidence == 0.9, live
@@ -319,4 +346,508 @@ def run() -> None:
         raise AssertionError("ack-recovery prijal neexistujúci register")
     ghost_marker.unlink(missing_ok=True)
 
+    # ---------- 15. konflikt canonical: tichý prepis neprejde, replace je samostatný krok ----------
+    cpath = tmp / "conflict.sqlite3"
+    cst = MatchStore(path=str(cpath))
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                       provenance="review: doc", author="reviewer:test") == "inserted"
+    try:
+        cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:b",
+                                    provenance="review: doc2", author="reviewer:test")
+    except MS.RegistryConflict as e:
+        assert e.conflicts and "canonical" in e.conflicts[0]["reason"], e.conflicts
+    else:
+        raise AssertionError("iný canonical sa nesmie ticho prepísať")
+    assert evidence_snapshot(path=cpath).lookup(KIND, "Fortuna", "s", "soccer",
+                                                "n").canonical == "team:a"
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:b",
+                                       provenance="review: doc2", author="reviewer:test",
+                                       replace=True) == "replaced"
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:b",
+                                       provenance="review: doc2", author="reviewer:test") == "unchanged"
+    acts = [r[0] for r in cst._conn.execute("SELECT action FROM audit ORDER BY id")]
+    assert acts.count("verify") == 1 and "replace" in acts, acts
+    # revive samo o sebe neprepíše canonical: obe schválenia sú nezávislé
+    assert cst.revoke_verified_binding(KIND, "Fortuna", "s", "soccer", "n",
+                                       author="reviewer:test") is True
+    try:
+        cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                    provenance="review: doc3", author="reviewer:test",
+                                    revive=True)
+    except MS.RegistryConflict as e:
+        assert "canonical" in e.conflicts[0]["reason"], e.conflicts
+    else:
+        raise AssertionError("revive bez replace nesmie zmeniť canonical")
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                       provenance="review: doc3", author="reviewer:test",
+                                       revive=True, replace=True) == "revived"
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                       provenance="review: doc3", author="reviewer:test") == "unchanged"
+    # aj revokovaný riadok s expiráciou: revive bez replace nesmie odstrániť deadline
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                       provenance="review: doc3", author="reviewer:test",
+                                       valid_until=time.time() + 3600) == "updated"
+    assert cst.revoke_verified_binding(KIND, "Fortuna", "s", "soccer", "n",
+                                       author="reviewer:test") is True
+    try:
+        cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                    provenance="review: doc3", author="reviewer:test",
+                                    revive=True)
+    except MS.RegistryConflict as e:
+        assert "expirácie" in e.conflicts[0]["reason"], e.conflicts
+    else:
+        raise AssertionError("revive odstránil expiráciu bez --replace")
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                       provenance="review: doc3", author="reviewer:test",
+                                       revive=True, replace=True) == "revived"
+    # dlhé nové provenance nesmie z auditu vytlačiť presnú predošlú lineage
+    line = {"authority": "SFZ", "source_record": "doc:dlha-" + "y" * 120,
+            "origins": ["klubová stránka", "ligová súpiska"], "subject": "tím C",
+            "attested_by": "reviewer:test"}
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                       provenance="review: doc3", author="reviewer:test",
+                                       lineage=line) == "updated"
+    old_lineage = cst._conn.execute("SELECT lineage FROM verified_binding").fetchone()[0]
+    assert old_lineage
+    long_prov = "review: " + "x" * 1500
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                       provenance=long_prov, author="reviewer:test") == "updated"
+    meta = json.loads(cst._conn.execute("SELECT detail FROM audit WHERE action='supersede' "
+                                        "ORDER BY id DESC LIMIT 1").fetchone()[0])
+    assert meta["action"] == "updated"
+    assert meta["before"]["lineage"] == json.loads(old_lineage), meta["before"]
+    assert meta["after"]["provenance"] == long_prov, len(meta["after"]["provenance"])
+    # identity audit sa NEskracuje: 4200-znakový revoke_reason nesmie vytlačiť lineage
+    line2 = {"authority": "SFZ", "source_record": "doc:druha", "origins": ["a origin", "b origin"],
+             "subject": "tím C", "attested_by": "reviewer:test"}
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                       provenance="review: doc4", author="reviewer:test",
+                                       lineage=line2) == "updated"
+    old_lineage2 = cst._conn.execute("SELECT lineage FROM verified_binding").fetchone()[0]
+    assert cst.revoke_verified_binding(KIND, "Fortuna", "s", "soccer", "n",
+                                       author="reviewer:test", reason="r" * 4200) is True
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:c",
+                                       provenance="review: doc4", author="reviewer:test",
+                                       lineage=line2, revive=True) == "revived"
+    meta = json.loads(cst._conn.execute("SELECT detail FROM audit WHERE action='supersede' "
+                                        "ORDER BY id DESC LIMIT 1").fetchone()[0])
+    assert meta["action"] == "revived"
+    assert meta["before"]["revoke_reason"] == "r" * 4200 and len(meta["before"]["revoke_reason"]) == 4200
+    assert meta["before"]["lineage"] == json.loads(old_lineage2)
+    assert meta["after"]["lineage"] == line2
+    # dlhý canonical sa v supersede zázname tiež nesmie orezať
+    long_canonical = "club:" + "c" * 2000
+    assert cst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", long_canonical,
+                                       provenance="review: doc4", author="reviewer:test",
+                                       lineage=line2, replace=True) == "replaced"
+    meta = json.loads(cst._conn.execute("SELECT detail FROM audit WHERE action='supersede' "
+                                        "ORDER BY id DESC LIMIT 1").fetchone()[0])
+    assert meta["after"]["canonical"] == long_canonical
+    assert meta["before"]["canonical"] == "team:c"
+    cst.close()
+
+    # ---------- 16. idempotencia verify: presný no-op neposunie verified_at ani revíziu ----------
+    ipath = tmp / "idem.sqlite3"
+    ist = MatchStore(path=str(ipath))
+    assert ist.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                       provenance="review: doc",
+                                       author="reviewer:test") == "inserted"
+    row_at = ist._conn.execute("SELECT verified_at FROM verified_binding").fetchone()[0]
+    rev = evidence_snapshot(path=ipath).revision
+    assert ist.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                       provenance="review: doc",
+                                       author="reviewer:test") == "unchanged"
+    assert ist._conn.execute("SELECT verified_at FROM verified_binding").fetchone()[0] == row_at
+    assert evidence_snapshot(path=ipath).revision == rev
+    # odstránenie expirácie vyžaduje --replace (inak by z presnej zhody vznikla večná platnosť)
+    assert ist.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                       provenance="review: doc", author="reviewer:test",
+                                       valid_until=time.time() + 3600) == "updated"
+    try:
+        ist.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                    provenance="review: doc", author="reviewer:test")
+    except MS.RegistryConflict as e:
+        assert "expirácie" in e.conflicts[0]["reason"], e.conflicts
+    else:
+        raise AssertionError("odstránenie expirácie prešlo bez --replace")
+    assert ist.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                       provenance="review: doc", author="reviewer:test",
+                                       replace=True) == "replaced"
+    # NaN/inf sa v SQLite viaže ako NULL = večná platnosť, preto musí zlyhať
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        try:
+            ist.record_verified_binding(KIND, "Fortuna", "s", "soccer", "nan", "team:nan",
+                                        provenance="review: doc", author="reviewer:test",
+                                        valid_until=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"nekonеčná valid_until prijatá: {bad}")
+    assert evidence_snapshot(path=ipath).lookup(KIND, "Fortuna", "s", "soccer",
+                                                "nan") is None
+
+    # ---------- 17. pôvod: echo/URL nie je nezávislosť, treba dve rôzne menované origins ----------
+    for bad in ({"origins": ["feed:sportradar", "klubová stránka"]},
+                {"origins": ["https://a.example/x", "https://b.example/y"]},
+                {"origins": ["doc:a", "ligová súpiska"]},
+                {"origins": ["klubová stránka"]},
+                {"origins": ["Klubová stránka", "klubová  STRÁNKA"]},
+                {"origins": ["a" * 200, "ligová súpiska"]},
+                {"source_record": "doc:" + "z" * 300},
+                {"attested_by": "someone-else"},
+                {"subject": "  "},
+                {"authority": ""}):
+        try:
+            ist.import_verified_bindings([_entry(native="echo", lineage=_lineage(**bad))],
+                                         author="operator")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"neplatný pôvod prijatý: {bad}")
+    for bad_key in ("verified_at", "author", "confidence_note"):
+        entry = _entry(native="future")
+        entry[bad_key] = 9e9
+        try:
+            ist.import_verified_bindings([entry], author="operator")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"import prijal neznámy kľúč {bad_key}")
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        try:
+            ist.import_verified_bindings([_entry(native="nan", valid_until=bad)],
+                                         author="operator")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"import prijal nekonеčnú valid_until: {bad}")
+    # presný tvar návrhu resolvera (externý anchor + natívne eventy, žiadny nezávislý
+    # doklad) sa nesmie dať premeniť na overenie: echo nie je pôvod
+    witness = {"external": ["sportradar", "123"], "native_events": ["a", "b"],
+               "sources": [["Fortuna", "prematch"], ["Tipsport", "prematch"]], "start": 1.0}
+    try:
+        ist.import_verified_bindings([_entry(native="witness", lineage=witness)],
+                                     author="operator")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("echo witness sa nesmie stať overením")
+    assert evidence_snapshot(path=ipath).lookup(KIND, "Fortuna", "bulk_prematch", "soccer",
+                                                "witness") is None
+    assert evidence_snapshot(path=ipath).lookup(KIND, "Fortuna", "bulk_prematch", "soccer",
+                                                "echo") is None
+
+    # ---------- 18. import: dry-run, zápis, idempotencia, lineage, verified_at = čas zápisu ----------
+    dry = ist.import_verified_bindings([_entry()], author="operator", dry_run=True)
+    assert dry["dry_run"] is True and dry["written"] == 0, dry
+    assert dry["actions"][0]["action"] == "inserted", dry
+    assert ist._conn.execute("SELECT COUNT(*) FROM verified_binding").fetchone()[0] == 1
+    before_rev = evidence_snapshot(path=ipath).revision
+    real = ist.import_verified_bindings([_entry()], author="operator")
+    assert real["written"] == 1 and not real["dry_run"], real
+    snap = evidence_snapshot(path=ipath)
+    assert snap.revision != before_rev
+    rec = snap.lookup(KIND, "Fortuna", "bulk_prematch", "soccer", "alfa fc")
+    assert rec.canonical == "team:1" and json.loads(rec.lineage)["authority"] == "SFZ", rec
+    assert abs(rec.verified_at - time.time()) < 120, "verified_at musí byť čas zápisu"
+    rev = snap.revision
+    again = ist.import_verified_bindings([_entry()], author="operator")
+    assert again["actions"][0]["action"] == "unchanged" and again["written"] == 0, again
+    assert evidence_snapshot(path=ipath).revision == rev, "idempotentný import nesmie meniť revíziu"
+    # presný duplicitný kľúč v súbore = jedna položka; rozdielny obsah = chyba bez zápisu
+    dup = ist.import_verified_bindings([_entry(native="dup"), _entry(native="dup")],
+                                       author="operator")
+    assert dup["written"] == 1, dup
+    count = ist._conn.execute("SELECT COUNT(*) FROM verified_binding").fetchone()[0]
+    try:
+        ist.import_verified_bindings([_entry(native="dup2"),
+                                      _entry(native="dup3"),
+                                      _entry(native="dup3", canonical="team:x")], author="operator")
+    except ValueError as e:
+        assert "duplicit" in str(e), e
+    else:
+        raise AssertionError("duplicitný kľúč s iným obsahom prešiel")
+    dup_snap = evidence_snapshot(path=ipath)
+    assert dup_snap.lookup(KIND, "Fortuna", "bulk_prematch", "soccer", "dup2") is None
+    assert dup_snap.lookup(KIND, "Fortuna", "bulk_prematch", "soccer", "dup3") is None
+    assert ist._conn.execute("SELECT COUNT(*) FROM verified_binding").fetchone()[0] == count
+
+    # ---------- 19. konflikt v dávke = rollback celého importu (žiadne čiastočné zápisy) ----------
+    rev = evidence_snapshot(path=ipath).revision
+    audit_before = ist._conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+    try:
+        ist.import_verified_bindings([_entry(native="new one", canonical="team:new"),
+                                      _entry(native="alfa fc", canonical="team:evil")],
+                                     author="operator")
+    except MS.RegistryConflict as e:
+        assert e.conflicts[0]["action"] == "conflict", e.conflicts
+    else:
+        raise AssertionError("konflikt v dávke musí zrušiť celý import")
+    now_snap = evidence_snapshot(path=ipath)
+    assert now_snap.revision == rev
+    assert now_snap.lookup(KIND, "Fortuna", "bulk_prematch", "soccer", "new one") is None
+    assert ist._conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0] == audit_before
+    dry = ist.import_verified_bindings([_entry(native="alfa fc", canonical="team:evil")],
+                                       author="operator", dry_run=True)
+    assert dry["actions"][0]["action"] == "conflict" and dry["written"] == 0, dry
+
+    # ---------- 20. revokované viazanie import nikdy nevzkriesi; reader vidí revokáciu hneď ----------
+    assert evidence_snapshot(path=ipath).lookup(KIND, "Fortuna", "bulk_prematch", "soccer",
+                                                "dup").active is True
+    assert ist.revoke_verified_binding(KIND, "Fortuna", "bulk_prematch", "soccer", "dup",
+                                       author="operator", reason="zlé družstvo") is True
+    tomb = evidence_snapshot(path=ipath).lookup(KIND, "Fortuna", "bulk_prematch", "soccer", "dup")
+    assert tomb is not None and tomb.active is False and tomb.revoked_at is not None, tomb
+    try:
+        ist.import_verified_bindings([_entry(native="dup")], author="operator")
+    except MS.RegistryConflict as e:
+        assert e.conflicts[0]["action"] == "revoked", e.conflicts
+    else:
+        raise AssertionError("import vzkriesil revokované viazanie")
+    assert evidence_snapshot(path=ipath).lookup(KIND, "Fortuna", "bulk_prematch", "soccer",
+                                                "dup").active is False
+
+    # ---------- 21. participant_id: presné natívne ID, rovnaká validácia a idempotencia ----------
+    pid = ist.import_verified_bindings([_entry(kind="participant_id", native="12345",
+                                               canonical="team:1", provenance="review: roster")],
+                                       author="operator")
+    assert pid["written"] == 1, pid
+    pid_rec = evidence_snapshot(path=ipath).lookup("participant_id", "Fortuna", "bulk_prematch",
+                                                   "soccer", "12345")
+    assert pid_rec is not None and pid_rec.canonical == "team:1", pid_rec
+    assert ist.import_verified_bindings([_entry(kind="participant_id", native="12345",
+                                                canonical="team:1",
+                                                provenance="review: roster")],
+                                        author="operator")["written"] == 0
+    ist.close()
+
+    # ---------- 22. migrácia: starý 3-druhový register čitateľný, po migrácii prijme participant_id ----------
+    old_len = len(MS._SCHEMA) - (len(MS._REGISTRY_SCHEMA) - 2)   # stav pred ALTER/rebuildom
+    mpath = tmp / "migrate.sqlite3"
+    c = sqlite3.connect(str(mpath))
+    for stmt in MS._SCHEMA[:old_len]:
+        c.execute(stmt)
+    c.execute(f"PRAGMA user_version = {old_len}")
+    c.execute("INSERT INTO verified_binding(kind, bookmaker, source, sport, native, canonical, "
+              "confidence, provenance, author, verified_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+              (KIND, "Fortuna", "s", "soccer", "n", "team:a", 1.0, "review: doc", "op", 1.0))
+    c.commit()
+    c.close()
+    old = evidence_snapshot(path=mpath)          # starý register = fail closed, nie prázdny
+    assert old.available is False and old.records == (), old
+    mst = MatchStore(path=str(mpath))
+    assert mst.health["schema"] == len(MS._SCHEMA), mst.health
+    assert evidence_snapshot(path=mpath).lookup(KIND, "Fortuna", "s", "soccer",
+                                                "n").canonical == "team:a"
+    assert mst.record_verified_binding("participant_id", "Fortuna", "s", "soccer", "9",
+                                       "team:a", provenance="review: doc",
+                                       author="op") == "inserted"
+    cols = [r[1] for r in mst._conn.execute("PRAGMA table_info(verified_binding)")]
+    assert "lineage" in cols, cols
+    mst.close()
+    mst2 = MatchStore(path=str(mpath))           # druhá inicializácia nesmie zopakovať DDL
+    assert mst2.health["schema"] == len(MS._SCHEMA) and mst2.health["stateless"] is False
+    assert evidence_snapshot(path=mpath).lookup("participant_id", "Fortuna", "s", "soccer",
+                                                "9").canonical == "team:a"
+    mst2.close()
+
+    # ---------- 23. CLI: import dry-run/rerun/konflikt, verify vyžaduje lineage, revoke blokuje ----------
+    from . import identity_registry_cli as CLI
+    clp = tmp / "cli.sqlite3"
+    doc = {"schema": 1, "author": "operator",
+           "entries": [_entry(native="cli one", canonical="team:cli")]}
+    f = tmp / "import.json"
+    f.write_text(json.dumps(doc), encoding="utf-8")
+    assert CLI.main(["--store", str(clp), "init"]) == 0
+    assert CLI.main(["--store", str(clp), "import", str(f), "--dry-run"]) == 0
+    assert evidence_snapshot(path=clp).lookup(KIND, "Fortuna", "bulk_prematch", "soccer",
+                                              "cli one") is None
+    assert CLI.main(["--store", str(clp), "import", str(f)]) == 0
+    assert evidence_snapshot(path=clp).lookup(KIND, "Fortuna", "bulk_prematch", "soccer",
+                                              "cli one").canonical == "team:cli"
+    assert CLI.main(["--store", str(clp), "import", str(f)]) == 0      # idempotentný rerun
+    badf = tmp / "bad.json"
+    badf.write_text(json.dumps({"schema": 1, "author": "operator",
+                                "entries": [_entry(native="cli one", canonical="team:other")]}),
+                    encoding="utf-8")
+    assert CLI.main(["--store", str(clp), "import", str(badf)]) == 1
+    assert evidence_snapshot(path=clp).lookup(KIND, "Fortuna", "bulk_prematch", "soccer",
+                                              "cli one").canonical == "team:cli"
+    verify = ["--store", str(clp), "verify", "--kind", KIND, "--bookmaker", "Fortuna",
+              "--source", "cli_verify", "--sport", "soccer", "--native", "n",
+              "--canonical", "team:n", "--provenance", "review: doc", "--author", "operator",
+              "--authority", "SFZ", "--source-record", "doc:x",
+              "--origin", "klubová stránka", "--origin", "ligová súpiska",
+              "--subject", "tím N"]
+    assert CLI.main(verify) == 0
+    assert CLI.main(verify) == 0                                        # presný no-op
+    assert CLI.main(["--store", str(clp), "revoke", "--kind", KIND, "--bookmaker", "Fortuna",
+                     "--source", "cli_verify", "--sport", "soccer", "--native", "n",
+                     "--author", "operator", "--reason", "test"]) == 0
+    assert CLI.main(verify) == 1                                        # bez --revive sa neobnoví
+    assert CLI.main(verify + ["--revive", "--dry-run"]) == 0
+    cli_rec = evidence_snapshot(path=clp).lookup(KIND, "Fortuna", "cli_verify", "soccer", "n")
+    assert cli_rec.active is False and json.loads(cli_rec.lineage)["subject"] == "tím N", cli_rec
+    mismatch = {"schema": 1, "author": "operator",
+                "entries": [_entry(native="x", lineage=_lineage(attested_by="other"))]}
+    mf = tmp / "mismatch.json"
+    mf.write_text(json.dumps(mismatch), encoding="utf-8")
+    assert CLI.main(["--store", str(clp), "import", str(mf)]) == 2      # cudzie potvrdenie
+    nanf = tmp / "nan.json"
+    nanf.write_text(json.dumps({"schema": 1, "author": "operator",
+                                "entries": [_entry(native="nan", valid_until=float("nan"))]}),
+                    encoding="utf-8")
+    assert CLI.main(["--store", str(clp), "import", str(nanf)]) == 2     # NaN expirácia
+
+    # ---------- 24. import/dry-run nesmie meniť FS: chýbajúci, starý, poškodený, recovery ----------
+    from .match_store import import_verified_bindings as run_import
+    absent = tmp / "absent" / "reg.sqlite3"
+    absent.parent.mkdir()
+    for dry in (True, False):
+        try:
+            run_import(absent, [_entry()], author="operator", dry_run=dry)
+        except ValueError as e:
+            assert "neexistuje" in str(e), e
+        else:
+            raise AssertionError("import na chýbajúci register musí zlyhať")
+    assert not absent.exists() and not list(absent.parent.iterdir())
+    verify_absent = ["--store", str(absent), "verify", "--kind", KIND, "--bookmaker", "Fortuna",
+                     "--source", "s", "--sport", "soccer", "--native", "n",
+                     "--canonical", "team:n", "--provenance", "review: doc",
+                     "--author", "operator", "--authority", "SFZ", "--source-record", "doc:x",
+                     "--origin", "a", "--origin", "b", "--subject", "x", "--dry-run"]
+    assert CLI.main(verify_absent) == 2 and not absent.exists()
+    assert CLI.main(verify_absent + ["--valid-until", "nan"]) == 2
+    # stará schéma: import ani dry-run nesmú migrovať ani zapísať
+    lpath = tmp / "legacy_import.sqlite3"
+    c = sqlite3.connect(str(lpath))
+    for stmt in MS._SCHEMA[:old_len]:
+        c.execute(stmt)
+    c.execute(f"PRAGMA user_version = {old_len}")
+    c.commit()
+    c.close()
+    before = (lpath.read_bytes(), sorted(p.name for p in tmp.iterdir()))
+    for dry in (True, False):
+        try:
+            run_import(lpath, [_entry()], author="operator", dry_run=dry)
+        except ValueError as e:
+            assert "schému" in str(e), e
+        else:
+            raise AssertionError("import do starej schémy musí zlyhať")
+    assert lpath.read_bytes() == before[0] and sorted(p.name for p in tmp.iterdir()) == before[1]
+    legacy_cli = [x.replace(str(absent), str(lpath)) for x in verify_absent]
+    assert CLI.main(legacy_cli) == 2                 # verify sa starej schémy nedotkne
+    assert lpath.read_bytes() == before[0]
+    # chýbajúca tabuľka pri klamlivom user_version = nedostupný register (fail closed)
+    dpath = tmp / "dropped.sqlite3"
+    dst = MatchStore(path=str(dpath))
+    dst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                provenance="review: doc", author="operator")
+    dst.close()
+    raw = sqlite3.connect(str(dpath))
+    raw.execute("DROP TABLE identity_candidate")
+    raw.commit()
+    raw.close()
+    assert evidence_snapshot(path=dpath).available is False
+    for dry in (True, False):
+        try:
+            run_import(dpath, [_entry()], author="operator", dry_run=dry)
+        except ValueError as e:
+            assert "schému" in str(e), e
+        else:
+            raise AssertionError("import prijal register s chýbajúcou tabuľkou")
+    body = dpath.read_bytes()
+    assert CLI.main([x.replace(str(absent), str(dpath)) for x in verify_absent]) == 2
+    assert dpath.read_bytes() == body
+    # poškodený súbor: žiadna karanténa, marker ani záloha
+    xpath = tmp / "corrupt_import.sqlite3"
+    xpath.write_bytes(b"this is not a sqlite database")
+    before = (xpath.read_bytes(), sorted(p.name for p in tmp.iterdir()))
+    for dry in (True, False):
+        try:
+            run_import(xpath, [_entry()], author="operator", dry_run=dry)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("import do poškodeného registra musí zlyhať")
+    assert xpath.read_bytes() == before[0] and sorted(p.name for p in tmp.iterdir()) == before[1]
+    # recovery marker: import ho nikdy nepotvrdí ani nezruší
+    mpath2 = tmp / "marked_import.sqlite3"
+    mk = MatchStore(path=str(mpath2))
+    mk.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                               provenance="review: doc", author="operator")
+    mk.close()
+    marker = MS.recovery_marker(mpath2)
+    marker.write_text("{}")
+    body = mpath2.read_bytes()
+    names = sorted(p.name for p in tmp.iterdir())
+    for dry in (True, False):
+        try:
+            run_import(mpath2, [_entry()], author="operator", dry_run=dry)
+        except ValueError as e:
+            assert "obnovu" in str(e), e
+        else:
+            raise AssertionError("import cez recovery marker musí zlyhať")
+    assert marker.exists() and mpath2.read_bytes() == body
+    assert sorted(p.name for p in tmp.iterdir()) == names
+    # verify/import/náhľad ostávajú pri markri zablokované
+    try:
+        MS.preview_verified_binding(mpath2, KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                    provenance="review: doc", author="operator")
+    except ValueError as e:
+        assert "obnovu" in str(e), e
+    else:
+        raise AssertionError("preview cez recovery marker musí zlyhať")
+    # auditovaná revokácia je povolená aj počas karantény (reaplikácia pred ack)
+    assert MS.revoke_verified_binding(mpath2, KIND, "Fortuna", "s", "soccer", "n",
+                                      author="operator",
+                                      reason="reaplikácia novšej revokácie") is True
+    assert marker.exists(), "revoke nesmie potvrdiť obnovu"
+    assert evidence_snapshot(path=mpath2).available is False
+    assert MS.acknowledge_recovery(mpath2, author="operator",
+                                   reason="porovnané, revokácia reaplikovaná") is True
+    snap = evidence_snapshot(path=mpath2)
+    assert snap.available is True
+    rec = snap.lookup(KIND, "Fortuna", "s", "soccer", "n")
+    assert rec is not None and rec.active is False, rec
+    ac = sqlite3.connect(str(mpath2))
+    acts = [r[0] for r in ac.execute("SELECT action FROM audit ORDER BY id")]
+    ac.close()
+    assert "revoke" in acts and "recovery_ack" in acts, acts
+    # chýbajúci stĺpec (DROP COLUMN verified_at) pri klamlivom user_version = fail closed
+    colpath = tmp / "missing_col.sqlite3"
+    c = sqlite3.connect(str(colpath))
+    for stmt in MS._SCHEMA:
+        if "verified_at REAL NOT NULL, " in stmt:
+            stmt = stmt.replace("verified_at REAL NOT NULL, ", "")
+        c.execute(stmt)
+    c.execute(f"PRAGMA user_version = {len(MS._SCHEMA)}")
+    c.commit()
+    c.close()
+    assert evidence_snapshot(path=colpath).available is False
+    try:
+        run_import(colpath, [_entry()], author="operator", dry_run=True)
+    except ValueError as e:
+        assert "schému" in str(e), e
+    else:
+        raise AssertionError("import prijal register bez verified_at")
+    # zdravý register: dry-run nič nezmení
+    hp = tmp / "healthy_import.sqlite3"
+    hst = MatchStore(path=str(hp))
+    hst.record_verified_binding(KIND, "Fortuna", "s", "soccer", "n", "team:a",
+                                provenance="review: doc", author="operator")
+    hst.close()
+    body = hp.read_bytes()
+    names = sorted(p.name for p in tmp.iterdir())
+    plan = run_import(hp, [_entry()], author="operator", dry_run=True)
+    assert plan["dry_run"] is True and plan["written"] == 0, plan
+    assert hp.read_bytes() == body
+    # preview na WAL registri smie nechať len SQLite sidecary, nikdy zmenu registra
+    extra = set(p.name for p in tmp.iterdir()) - set(names)
+    assert extra <= {hp.name + "-wal", hp.name + "-shm"}, extra
+
     print("Overený register identít: všetky testy prešli ✅")
+
+
+if __name__ == "__main__":
+    run()

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import queue
 import shutil
@@ -30,7 +31,9 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache, partial
 from pathlib import Path
+from types import MappingProxyType
 
 from . import identity as _identity
 from .matcher import normalize as _normalize
@@ -132,11 +135,36 @@ _REGISTRY_SCHEMA = [
       native TEXT NOT NULL, canonical TEXT NOT NULL, evidence_json TEXT,
       first_seen REAL NOT NULL, last_seen REAL NOT NULL, hits INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY(kind, bookmaker, source, sport, native, canonical))""",
+    # Novšie registre: štruktúrovaný pôvod (JSON). Migrácia (len init) doplní
+    # stĺpec; čítanie aj zápis vyžadujú presne aktuálnu schému.
+    "ALTER TABLE verified_binding ADD COLUMN lineage TEXT",
+    # v3: nový druh 'participant_id' (presné natívne ID účastníka). SQLite nevie
+    # zmeniť CHECK, preto rebuild; poradie stĺpcov musí ostať (INSERT SELECT *).
+    "ALTER TABLE verified_binding RENAME TO verified_binding_v2",
+    """CREATE TABLE verified_binding(
+      kind TEXT NOT NULL CHECK(kind IN ('participant','competition','external','participant_id')),
+      bookmaker TEXT NOT NULL, source TEXT NOT NULL, sport TEXT NOT NULL,
+      native TEXT NOT NULL, canonical TEXT NOT NULL, confidence REAL,
+      provenance TEXT NOT NULL, author TEXT NOT NULL,
+      verified_at REAL NOT NULL, valid_until REAL, revoked_at REAL,
+      revoke_author TEXT, revoke_reason TEXT, lineage TEXT,
+      PRIMARY KEY(kind, bookmaker, source, sport, native))""",
+    "INSERT INTO verified_binding SELECT * FROM verified_binding_v2",
+    "DROP TABLE verified_binding_v2",
+    "ALTER TABLE identity_candidate RENAME TO identity_candidate_v2",
+    """CREATE TABLE identity_candidate(
+      kind TEXT NOT NULL CHECK(kind IN ('participant','competition','external','participant_id')),
+      bookmaker TEXT NOT NULL, source TEXT NOT NULL, sport TEXT NOT NULL,
+      native TEXT NOT NULL, canonical TEXT NOT NULL, evidence_json TEXT,
+      first_seen REAL NOT NULL, last_seen REAL NOT NULL, hits INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(kind, bookmaker, source, sport, native, canonical))""",
+    "INSERT INTO identity_candidate SELECT * FROM identity_candidate_v2",
+    "DROP TABLE identity_candidate_v2",
 ]
 _SCHEMA = _SCHEMA + _REGISTRY_SCHEMA
 _REGISTRY_VER = len(_SCHEMA) - len(_REGISTRY_SCHEMA)   # ver < toto: tabuľky ešte neexistujú
 
-VERIFIED_KINDS = ("participant", "competition", "external")
+VERIFIED_KINDS = ("participant", "competition", "external", "participant_id")
 
 
 class SchemaTooNew(RuntimeError):
@@ -199,14 +227,28 @@ class EvidenceRecord:
     valid_until: float | None
     revoked_at: float | None
     active: bool
+    lineage: str = ""
 
     @property
     def version(self) -> str:
         raw = json.dumps([self.kind, self.bookmaker, self.source, self.sport, self.native,
                           self.canonical, self.confidence, self.provenance, self.author,
-                          self.verified_at, self.valid_until, self.revoked_at, self.active],
+                          self.verified_at, self.valid_until, self.revoked_at, self.active,
+                          self.lineage],
                          ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha1(raw.encode()).hexdigest()
+
+
+class _ScopeBindings:
+    """Memo patrí nemennej verzii prúdu. Po revokácii nedrží staré generácie registra."""
+    __slots__ = ("rows", "derive")
+
+    def __init__(self, rows):
+        self.rows = MappingProxyType(rows)
+        self.derive = lru_cache(maxsize=1024)(partial(_identity._derive_fixture, self.rows.get))
+
+
+_EMPTY_SCOPE = _ScopeBindings({})
 
 
 class EvidenceSnapshot:
@@ -214,26 +256,43 @@ class EvidenceSnapshot:
     zákazy párov (scope 'pair', verdikt 'different'), aby ich rechecky videli aj
     pri MATCH_STORE=0. Pri `available=False` je register nečitateľný/novší/poškodený
     – volajúci nesmie prázdne `denied` čítať ako 'žiadne zákazy' (fail closed)."""
-    __slots__ = ("at", "available", "records", "denied", "revision", "_index", "_external")
+    __slots__ = ("at", "available", "records", "denied", "revision", "_index", "_external", "_participants")
 
     def __init__(self, at: float, available: bool, records: tuple[EvidenceRecord, ...],
-                 denied: frozenset[str]):
+                 denied: frozenset[str], previous=None):
         self.at = at
         self.available = available
         self.records = records
         self.denied = denied
         self.revision = _registry_revision(available, records, denied)
-        self._index = {(r.kind, r.bookmaker, r.source, r.sport, r.native): r for r in records}
+        scopes = {}
+        for r in records:
+            scopes.setdefault((r.bookmaker, r.source, r.sport), {})[r.kind, r.native] = r
+        self._index = {}
+        for key, rows in scopes.items():
+            old = previous._index.get(key) if previous is not None else None
+            # Nezmenená autorita prúdu si ponechá memo aj po zmene iného prúdu alebo zákazu páru.
+            self._index[key] = old if old is not None and old.rows == rows else _ScopeBindings(rows)
+        self._participants = {}
         self._external: dict[str, set[str]] = {}
         for r in records:
             if r.kind == "external" and ":" in r.native:
                 self._external.setdefault(r.canonical, set()).add(r.native.partition(":")[2])
+            if r.kind in ("participant", "participant_id"):
+                self._participants.setdefault((r.sport, r.canonical), set()).add((r.kind, r.native))
+
+    def participant_names(self, sport, canonical):
+        # Aj tombstony: observed=True ich musí nájsť a zablokovať starú identitu.
+        return self._participants.get((sport, canonical), ())
+
+    def bindings(self, book, source, sport):
+        return self._index.get((book, source, sport), _EMPTY_SCOPE)
 
     def lookup(self, kind: str, bookmaker: str, source: str, sport: str,
                native: str) -> EvidenceRecord | None:
         """Presná zhoda kľúčov (žiadna normalizácia ani fallback na legacy
         aliasy). Tombstone (neaktívny riadok) sa vracia tiež – chýba = None."""
-        return self._index.get((kind, bookmaker, source, sport, native))
+        return self.bindings(bookmaker, source, sport).rows.get((kind, native))
 
     def external_values(self, anchors) -> set[str]:
         return {raw for kind, key in anchors if kind == "external" for raw in self._external.get(key, ())}
@@ -302,14 +361,15 @@ def evidence_snapshot(path: str | os.PathLike | None = None, *,
             # commit nanajvýš vyvolal nadbytočné ďalšie čítanie, nie znovupoužitie starej snímky.
             with c:
                 c.execute("BEGIN")
-                ver = c.execute("PRAGMA user_version").fetchone()[0]
-                if not isinstance(ver, int) or not _REGISTRY_VER <= ver <= len(_SCHEMA):
+                # Starý/čiastočný register nie je prázdny register: bez presnej
+                # aktuálnej schémy (aj pre prázdne tabuľky) je snapshot nedostupný.
+                if not _schema_current(c):
                     return unavailable
                 denied = frozenset(r[0] for r in c.execute(
                     "SELECT scope_key FROM override WHERE scope='pair' "
                     "AND verdict='different' AND revoked_at IS NULL"))
                 records = tuple(_evidence_record(r, at) for r in c.execute("SELECT * FROM verified_binding"))
-            snap = EvidenceSnapshot(at, True, records, denied)
+            snap = EvidenceSnapshot(at, True, records, denied, previous=snap)
             until = min((r.valid_until for r in records if r.active and r.valid_until is not None),
                         default=float("inf"))
             reader[2:] = version, snap, until
@@ -328,7 +388,8 @@ def _evidence_record(r: sqlite3.Row, at: float) -> EvidenceRecord:
         r["kind"], r["bookmaker"], r["source"], r["sport"], r["native"], r["canonical"],
         1.0 if r["confidence"] is None else float(r["confidence"]),
         r["provenance"], r["author"], r["verified_at"], r["valid_until"], r["revoked_at"],
-        r["revoked_at"] is None and (r["valid_until"] is None or at < r["valid_until"]))
+        r["revoked_at"] is None and (r["valid_until"] is None or at < r["valid_until"]),
+        r["lineage"] or "")
 
 
 _CAND_SEEN: OrderedDict = OrderedDict()   # (abs cesta, kľúč) – v procese sa ten istý návrh nezapisuje dvakrát
@@ -426,6 +487,419 @@ def _validate_binding(kind: str, *parts: str) -> None:
     for value in parts:
         if not isinstance(value, str) or not value:
             raise ValueError(f"prázdny identitný kľúč: {value!r}")
+
+
+# ---------- explicitné overenie: pôvod, konflikty, prísny import ----------
+
+class RegistryConflict(ValueError):
+    """Zápis by prepísal/vzkriesil existujúce overenie. Dávkový import ani
+    bežné verify to nikdy nerobia ticho – vyžaduje sa samostatný explicitný
+    krok človeka (CLI --replace/--revive), ktorý ostane v audit logu."""
+
+    def __init__(self, conflicts: list[dict]):
+        self.conflicts = conflicts
+        super().__init__("; ".join(f"{c['key']}: {c['reason']}" for c in conflicts))
+
+
+_DERIVED_ORIGIN_PREFIXES = ("feed:", "echo:", "candidate:", "fuzzy:", "legacy:",
+                            "alias:", "proposal:", "override:")
+# two URLs are not two independent origins; origins are named sources, references
+# belong to source_record
+_REFERENCE_PREFIXES = ("http://", "https://", "doc:", "file:")
+
+
+def _validate_lineage(lineage) -> str:
+    """Štruktúrovaný pôvod viazania. Nezávislosť sa len zaznamenáva: žiadame
+    nezávislú autoritu, reprodukovateľný záznam, aspoň dva RÔZNE pomenované
+    zdroje, predmet overenia a ľudské potvrdenie. Neoverujeme ju porovnávaním
+    URL – dve URL nie sú dva nezávislé zdroje."""
+    if not isinstance(lineage, dict):
+        raise ValueError("lineage musí byť objekt")
+    unknown = set(lineage) - {"authority", "source_record", "origins", "attested_by", "subject"}
+    if unknown:
+        raise ValueError(f"neznáme kľúče lineage: {sorted(unknown)}")
+    for key in ("authority", "source_record", "attested_by", "subject"):
+        value = lineage.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"lineage.{key} musí byť neprázdny text")
+        if len(value) > 256:
+            raise ValueError(f"lineage.{key} je príliš dlhý (max 256 znakov)")
+    origins = lineage.get("origins")
+    if not isinstance(origins, list) or len(origins) < 2:
+        raise ValueError("lineage.origins musí mať aspoň dva nezávislé zdroje")
+    if len(origins) > 8:
+        raise ValueError("lineage.origins má príliš veľa zdrojov (max 8)")
+    normalized = []
+    for origin in origins:
+        if not isinstance(origin, str) or not origin.strip():
+            raise ValueError("lineage.origins musia byť neprázdne texty")
+        if len(origin) > 128:
+            raise ValueError("lineage.origins položka je príliš dlhá (max 128 znakov)")
+        text = " ".join(origin.split()).lower()
+        if text.startswith(_DERIVED_ORIGIN_PREFIXES):
+            raise ValueError(f"lineage.origins nesmie byť odvodený/echo zdroj: {origin!r}")
+        if text.startswith(_REFERENCE_PREFIXES):
+            raise ValueError(f"lineage.origins musí byť pomenovaný zdroj, nie URL/referencia: "
+                             f"{origin!r}")
+        normalized.append(text)
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("lineage.origins musia byť rôzne zdroje (ani rovnaká URL nie je dva zdroje)")
+    return json.dumps({**lineage, "origins": [o.strip() for o in origins]},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def _binding_key(p: dict) -> tuple:
+    return tuple(p[k] for k in ("kind", "bookmaker", "source", "sport", "native"))
+
+
+def _key_json(p: dict) -> dict:
+    return {k: p[k] for k in ("kind", "bookmaker", "source", "sport", "native")}
+
+
+def _same_prepared(a: dict, b: dict) -> bool:
+    return (a["canonical"], a["confidence"], a["provenance"], a["author"],
+            a["valid_until"], a["lineage"]) == \
+           (b["canonical"], b["confidence"], b["provenance"], b["author"],
+            b["valid_until"], b["lineage"])
+
+
+def _same_binding(row: sqlite3.Row, p: dict) -> bool:
+    """Presná zhoda uloženého riadku so vstupom (bez revoked_at – ten rieši plán)."""
+    return (row["canonical"] == p["canonical"]
+            and float(row["confidence"] if row["confidence"] is not None else 1.0) == p["confidence"]
+            and (row["provenance"] or "") == p["provenance"]
+            and (row["author"] or "") == p["author"]
+            and row["valid_until"] == p["valid_until"]
+            and (row["lineage"] or None) == p["lineage"])
+
+
+def _plan_binding(row: sqlite3.Row | None, p: dict, *, replace: bool, revive: bool,
+                  strict: bool) -> tuple[str, str]:
+    """(akcia, dôvod). `strict` = dávkový import: insert alebo presný no-op,
+    nikdy refresh/overwrite/revive. Každý deštruktívny krok má vlastné,
+    nezávislé schválenie: iný canonical = replace, revokácia = revive."""
+    if row is None:
+        return "inserted", ""
+    if row["canonical"] != p["canonical"] and not replace:
+        return "conflict", f"iný canonical: {row['canonical']!r} != {p['canonical']!r}"
+    drop_expiry = row["valid_until"] is not None and p["valid_until"] is None
+    if drop_expiry and not replace:
+        return "conflict", "odstránenie expirácie vyžaduje explicitný --replace"
+    if row["revoked_at"] is not None:
+        if strict or not revive:
+            return "revoked", f"viazanie je revokované ({float(row['revoked_at']):.0f})"
+        return "revived", ""
+    if _same_binding(row, p):
+        return "unchanged", ""
+    if strict:
+        return "conflict", "existujúce overenie má iný pôvod/platnosť – import neprepisuje"
+    if row["canonical"] != p["canonical"] or drop_expiry:
+        return "replaced", ""
+    return "updated", ""
+
+
+ENTRY_KEYS = frozenset({"kind", "bookmaker", "source", "sport", "native", "canonical",
+                        "provenance", "confidence", "valid_until", "lineage"})
+
+# Audit pomenúva presne to, čo sa stalo; "unchanged" sa neaudituje (nič sa nezmenilo).
+_AUDIT_ACTION = {"inserted": "verify", "updated": "refresh", "replaced": "replace",
+                 "revived": "revive"}
+
+
+def _binding_entry(kind: str, bookmaker: str, source: str, sport: str, native: str,
+                   canonical: str, *, provenance: str, author: str, confidence: float = 1.0,
+                   valid_until: float | None = None, lineage: dict | None = None) -> dict:
+    """Overí a normalizuje jedno viazanie. `valid_until` musí byť konečné číslo
+    (NaN/inf sa v SQLite viaže ako NULL = večná platnosť, preto sa odmieta)."""
+    _validate_binding(kind, bookmaker, source, sport, native, canonical)
+    if not isinstance(provenance, str) or not provenance.strip():
+        raise ValueError("provenance overeného viazania musí byť neprázdna")
+    if not isinstance(author, str) or not author.strip():
+        raise ValueError("autor overeného viazania musí byť neprázdny")
+    if valid_until is not None:
+        if isinstance(valid_until, bool) or not isinstance(valid_until, (int, float)):
+            raise ValueError("valid_until musí byť číslo alebo None")
+        valid_until = float(valid_until)
+        if not math.isfinite(valid_until):
+            raise ValueError("valid_until musí byť konečný čas, nie NaN/inf")
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) \
+            or not math.isfinite(float(confidence)) or not 0.0 <= float(confidence) <= 1.0:
+        raise ValueError("confidence musí byť číslo 0..1")
+    lineage_text = _validate_lineage(lineage) if lineage is not None else None
+    if lineage_text is not None and \
+            json.loads(lineage_text)["attested_by"].strip().lower() != author.strip().lower():
+        raise ValueError("lineage.attested_by musí zodpovedať autorovi")
+    return {"kind": kind, "bookmaker": bookmaker, "source": source, "sport": sport,
+            "native": native, "canonical": canonical, "confidence": float(confidence),
+            "provenance": provenance, "author": author, "valid_until": valid_until,
+            "lineage": lineage_text}
+
+
+def _prepare_binding(entry, *, author: str, provenance_default: str | None = None) -> dict:
+    """Jedna položka importu: presne definované kľúče, žiadne hádanie.
+    `verified_at` sa nedá importovať – vždy ho určí čas zápisu, takže dávka
+    nemôže tvrdiť retroaktívnu autoritu."""
+    if not isinstance(entry, dict):
+        raise ValueError("položka importu musí byť objekt")
+    unknown = set(entry) - ENTRY_KEYS
+    if unknown:
+        raise ValueError(f"neznáme kľúče položky importu: {sorted(unknown)}")
+    missing = ENTRY_KEYS - set(entry) - {"provenance", "confidence", "valid_until", "lineage"}
+    if missing:
+        raise ValueError(f"položka importu nemá povinné kľúče: {sorted(missing)}")
+    if "valid_until" not in entry:
+        raise ValueError("valid_until musí byť explicitne uvedené (null = bez expirácie)")
+    p = _binding_entry(entry["kind"], entry["bookmaker"], entry["source"], entry["sport"],
+                       entry["native"], entry["canonical"],
+                       provenance=entry.get("provenance") or provenance_default,
+                       author=author, confidence=entry.get("confidence", 1.0),
+                       valid_until=entry["valid_until"], lineage=entry.get("lineage"))
+    if p["lineage"] is None:
+        raise ValueError("lineage je pre import povinný (autorita, záznam, origins, subject)")
+    if p["valid_until"] is not None and p["valid_until"] <= time.time():
+        raise ValueError("valid_until musí byť v budúcnosti")
+    return p
+
+
+def _bindings_transaction(c: sqlite3.Connection, entries: list[dict], *, replace: bool = False,
+                          revive: bool = False, dry_run: bool = False,
+                          strict: bool = False) -> dict:
+    """Naplánuj všetko čítaním, potom zapíš v jednej transakcii. Konflikt
+    zruší celú dávku; dry_run len vráti plán bez zápisu (ani audit)."""
+    try:
+        c.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+        plans: list[tuple[dict, sqlite3.Row | None, str]] = []
+        conflicts: list[dict] = []
+        for p in entries:
+            row = c.execute("SELECT * FROM verified_binding WHERE kind=? AND bookmaker=? "
+                            "AND source=? AND sport=? AND native=?",
+                            _binding_key(p)).fetchone()
+            action, reason = _plan_binding(row, p, replace=replace, revive=revive,
+                                           strict=strict)
+            plans.append((p, row, action))
+            if action in ("conflict", "revoked"):
+                conflicts.append({"key": "/".join(_binding_key(p)), "action": action,
+                                  "reason": reason})
+        actions = [{"key": "/".join(_binding_key(p)), "action": a} for p, _, a in plans]
+        if dry_run:
+            c.execute("ROLLBACK")
+            return {"dry_run": True, "written": 0, "actions": actions}
+        if conflicts:
+            raise RegistryConflict(conflicts)
+        now = time.time()
+        written = 0
+        for p, row, action in plans:
+            if action == "unchanged":
+                continue
+            c.execute("""INSERT INTO verified_binding(kind, bookmaker, source, sport,
+                         native, canonical, confidence, provenance, author, verified_at,
+                         valid_until, lineage)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                         ON CONFLICT(kind, bookmaker, source, sport, native) DO UPDATE SET
+                         canonical=excluded.canonical, confidence=excluded.confidence,
+                         provenance=excluded.provenance, author=excluded.author,
+                         verified_at=excluded.verified_at,
+                         valid_until=excluded.valid_until, lineage=excluded.lineage,
+                         revoked_at=NULL, revoke_author=NULL, revoke_reason=NULL""",
+                      (*_binding_key(p), p["canonical"], p["confidence"], p["provenance"],
+                       p["author"], now, p["valid_until"], p["lineage"]))
+            if row is not None:
+                # presný before/after záznam: identity audit sa nesmie orezať,
+                # preto ide ako samostatný strojovo čitateľný 'supersede' riadok
+                before = {k: row[k] for k in ("canonical", "confidence", "provenance",
+                                              "author", "verified_at", "valid_until",
+                                              "revoked_at", "revoke_author", "revoke_reason")}
+                before["lineage"] = json.loads(row["lineage"]) if row["lineage"] else None
+                after = {k: p[k] for k in ("canonical", "confidence", "provenance", "author",
+                                           "valid_until")}
+                after["lineage"] = json.loads(p["lineage"]) if p["lineage"] else None
+                c.execute("INSERT INTO audit(at, subject, action, detail) VALUES(?, ?, ?, ?)",
+                          (now, f"identity:{p['kind']}:{p['bookmaker']}:{p['source']}:"
+                                f"{p['sport']}:{p['native']}", "supersede",
+                           json.dumps({"action": action, "before": before, "after": after},
+                                      ensure_ascii=False, sort_keys=True)))
+            MatchStore._audit(c, f"identity:{p['kind']}:{p['bookmaker']}:{p['source']}:"
+                                 f"{p['sport']}:{p['native']}",
+                              _AUDIT_ACTION[action],
+                              f"{action}: {p['author']}: {p['provenance']} -> {p['canonical']}")
+            written += 1
+        c.execute("COMMIT")
+        return {"dry_run": False, "written": written, "actions": actions}
+    except BaseException:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+
+
+_REQUIRED_COLUMNS = {
+    "verified_binding": frozenset({"kind", "bookmaker", "source", "sport", "native",
+                                   "canonical", "confidence", "provenance", "author",
+                                   "verified_at", "valid_until", "revoked_at",
+                                   "revoke_author", "revoke_reason", "lineage"}),
+    "identity_candidate": frozenset({"kind", "bookmaker", "source", "sport", "native",
+                                     "canonical", "evidence_json", "first_seen", "last_seen",
+                                     "hits"}),
+    "audit": frozenset({"at", "subject", "action", "detail"}),
+    "override": frozenset({"scope", "scope_key", "verdict", "author", "reason",
+                           "created_at", "revoked_at"}),
+}
+
+
+def _schema_current(c: sqlite3.Connection) -> bool:
+    """Presne aktuálna schéma a štruktúra registra (aj pre prázdne tabuľky).
+    Starý/čiastočný register sa nikdy nevyhodnocuje ako prázdny register."""
+    ver = c.execute("PRAGMA user_version").fetchone()[0]
+    if not isinstance(ver, int) or ver != len(_SCHEMA):
+        return False
+    for table, required in _REQUIRED_COLUMNS.items():
+        cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        if not required <= cols:
+            return False
+    return True
+
+
+def _open_registry(path, *, readonly: bool, allow_recovery: bool = False) -> sqlite3.Connection:
+    """Otvoriť existujúci register bez migrácie/obnovy. Vyžaduje presne aktuálnu
+    schému a štruktúru; chýbajúci, starý, čiastočný, poškodený alebo novší
+    register = ValueError (nikdy ticho prázdny register). Zápis otvára
+    `mode=rw` – súbor sa nikdy nevytvorí (ani pri súbežnom zmazaní).
+    `allow_recovery=True` povoľuje len auditovanú revokáciu počas karantény
+    obnoveného registra (novšia revokácia sa musí dať reaplikovať pred ack)."""
+    from . import config as cfg
+    f = Path(path).resolve()
+    if Path(str(f) + RECOVERY_MARKER_SUFFIX).exists() and not allow_recovery:
+        raise ValueError("register vyžaduje obnovu – najprv ack-recovery")
+    if not f.exists():
+        raise ValueError(f"register neexistuje ({f}) – najprv explicitný init")
+    c = None
+    try:
+        c = sqlite3.connect(f.as_uri() + ("?mode=ro" if readonly else "?mode=rw"),
+                            uri=True, timeout=cfg.MATCH_STORE_BUSY_MS / 1000.0,
+                            isolation_level=None)
+        c.execute(f"PRAGMA busy_timeout={int(cfg.MATCH_STORE_BUSY_MS)}")
+        c.row_factory = sqlite3.Row
+        ok = _schema_current(c)
+        ver = c.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error as e:
+        if c is not None:
+            c.close()
+        raise ValueError(f"register sa nedá prečítať: {e}") from e
+    if not ok:
+        c.close()
+        raise ValueError(f"register nemá aktuálnu schému/štruktúru (v{ver}, očakávam "
+                         f"v{len(_SCHEMA)}) – najprv explicitný init/migrácia")
+    return c
+
+
+def preview_verified_binding(path, kind: str, bookmaker: str, source: str, sport: str,
+                             native: str, canonical: str, *, provenance: str, author: str,
+                             confidence: float = 1.0, valid_until: float | None = None,
+                             lineage: dict | None = None, replace: bool = False,
+                             revive: bool = False) -> str:
+    """Read-only plán jednorazového verify: nič nemigruje, nezakladá, neobnovuje."""
+    entry = _binding_entry(kind, bookmaker, source, sport, native, canonical,
+                           provenance=provenance, author=author, confidence=confidence,
+                           valid_until=valid_until, lineage=lineage)
+    c = _open_registry(path, readonly=True)
+    try:
+        row = c.execute("SELECT * FROM verified_binding WHERE kind=? AND bookmaker=? AND "
+                        "source=? AND sport=? AND native=?",
+                        _binding_key(entry)).fetchone()
+        return _plan_binding(row, entry, replace=replace, revive=revive, strict=False)[0]
+    except sqlite3.Error as e:
+        raise ValueError(f"register sa nedá prečítať: {e}") from e
+    finally:
+        c.close()
+
+
+def import_verified_bindings(path, entries: list[dict], *, author: str,
+                             provenance: str | None = None, dry_run: bool = False) -> dict:
+    """Dávkový bootstrap overených väzieb: prísny insert alebo presný no-op,
+    jedna transakcia. Nikdy neprepíše, neaktualizuje ani nevzkriesi existujúce
+    overenie – hocijaký konflikt zruší celý import bez zápisu. Vyžaduje
+    existujúci register s aktuálnou schémou: nikdy nemigruje, neobnovuje zo
+    zálohy ani nezakladá súbor; dry_run je výhradne read-only. Každá položka
+    musí mať lineage s nezávislou autoritou, reprodukovateľným záznamom, aspoň
+    dvoma rôznymi zdrojmi, predmetom a potvrdením autora; `verified_at` sa
+    importovať nedá (vždy čas zápisu)."""
+    if not isinstance(author, str) or not author.strip():
+        raise ValueError("autor importu musí byť neprázdny")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("import musí mať neprázdny zoznam entries")
+    prepared: list[dict] = []
+    seen: dict[tuple, dict] = {}
+    for entry in entries:
+        p = _prepare_binding(entry, author=author, provenance_default=provenance)
+        key = _binding_key(p)
+        if key in seen:
+            if _same_prepared(seen[key], p):
+                continue        # presný duplikát v súbore = idempotentný vstup
+            raise ValueError(f"duplicitný kľúč v importe s rozdielnym obsahom: {'/'.join(key)}")
+        seen[key] = p
+        prepared.append(p)
+    c = _open_registry(path, readonly=dry_run)
+    try:
+        return _bindings_transaction(c, prepared, strict=True, dry_run=dry_run)
+    except sqlite3.Error as e:
+        raise ValueError(f"register sa nedá zapísať: {e}") from e
+    finally:
+        c.close()
+
+
+def record_verified_binding(path, kind: str, bookmaker: str, source: str, sport: str,
+                            native: str, canonical: str, *, provenance: str, author: str,
+                            confidence: float = 1.0, valid_until: float | None = None,
+                            lineage: dict | None = None, replace: bool = False,
+                            revive: bool = False, dry_run: bool = False) -> str:
+    """Jednorazové explicitné overenie na existujúcom registri s aktuálnou
+    schémou (`mode=rw`, žiadne zakladanie/migrácia/obnova). Vráti akciu;
+    konflikt vyhodí RegistryConflict ešte pred zápisom."""
+    entry = _binding_entry(kind, bookmaker, source, sport, native, canonical,
+                           provenance=provenance, author=author, confidence=confidence,
+                           valid_until=valid_until, lineage=lineage)
+    c = _open_registry(path, readonly=dry_run)
+    try:
+        plan = _bindings_transaction(c, [entry], replace=replace, revive=revive,
+                                     dry_run=dry_run, strict=False)
+    except sqlite3.Error as e:
+        raise ValueError(f"register sa nedá zapísať: {e}") from e
+    finally:
+        c.close()
+    return plan["actions"][0]["action"]
+
+
+def revoke_verified_binding(path, kind: str, bookmaker: str, source: str, sport: str,
+                            native: str, *, author: str, reason: str = "") -> bool:
+    """Tombstone revokácia na existujúcom registri (audit v tej istej transakcii).
+    Vráti False, ak aktívne viazanie neexistuje; nikdy nič nezakladá."""
+    _validate_binding(kind, bookmaker, source, sport, native)
+    if not isinstance(author, str) or not author.strip():
+        raise ValueError("autor revokácie musí byť neprázdny")
+    c = _open_registry(path, readonly=False, allow_recovery=True)
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            cur = c.execute("UPDATE verified_binding SET revoked_at=?, revoke_author=?, "
+                            "revoke_reason=? WHERE kind=? AND bookmaker=? AND source=? AND "
+                            "sport=? AND native=? AND revoked_at IS NULL",
+                            (time.time(), author, reason, kind, bookmaker, source, sport, native))
+            changed = bool(cur.rowcount)
+            if changed:
+                MatchStore._audit(c, f"identity:{kind}:{bookmaker}:{source}:{sport}:{native}",
+                                  "revoke", f"{author}: {reason}")
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+    except sqlite3.Error as e:
+        raise ValueError(f"register sa nedá zapísať: {e}") from e
+    finally:
+        c.close()
+    return changed
+
+
 
 
 # ---------- obnova poškodeného registra: trvalý fail-closed marker ----------
@@ -583,13 +1057,24 @@ class MatchStore:
             return
         if ver > len(_SCHEMA):
             raise SchemaTooNew(f"register má schému v{ver}, tento kód pozná v{len(_SCHEMA)}")
-        pending = _SCHEMA[ver:]
-        if not pending:
+        if ver == len(_SCHEMA):
             return
         if os.path.exists(self._file) and self._file.stat().st_size > 0:
             self._backup()
         c.execute("BEGIN IMMEDIATE")
         try:
+            # Dva inicializátory môžu obidva prečítať starú verziu pred zámkom;
+            # po získaní zápisového zámku rozhoduje čerstvá verzia, nie tá pred ním.
+            ver = c.execute("PRAGMA user_version").fetchone()[0]
+            if not isinstance(ver, int):
+                c.execute("ROLLBACK")
+                return
+            if ver > len(_SCHEMA):
+                raise SchemaTooNew(f"register má schému v{ver}, tento kód pozná v{len(_SCHEMA)}")
+            pending = _SCHEMA[ver:]
+            if not pending:
+                c.execute("ROLLBACK")
+                return
             for stmt in pending:
                 c.execute(stmt)                     # každá položka = jeden príkaz
             c.execute(f"PRAGMA user_version = {len(_SCHEMA)}")
@@ -599,7 +1084,7 @@ class MatchStore:
         except Exception:
             c.execute("ROLLBACK")
             raise
-        self._audit_standalone("store", "migrate", f"v{ver} -> v{ver + len(pending)}")
+        self._audit_standalone("store", "migrate", f"v{ver} -> v{len(_SCHEMA)}")
 
 
     def _open_scanner(self) -> None:
@@ -1520,68 +2005,38 @@ class MatchStore:
     def record_verified_binding(self, kind: str, bookmaker: str, source: str, sport: str,
                                 native: str, canonical: str, *, provenance: str,
                                 author: str, confidence: float = 1.0,
-                                valid_until: float | None = None) -> None:
-        """Explicitne overené viazanie (provenance + autor sú povinné – žiadne
-        auto-promotion). Opakované overenie aktualizuje riadok a zruší revokáciu;
-        audit a zápis sú v jednej transakcii."""
-        _validate_binding(kind, bookmaker, source, sport, native, canonical)
-        if not isinstance(provenance, str) or not provenance.strip():
-            raise ValueError("provenance overeného viazania musí byť neprázdna")
-        if not isinstance(author, str) or not author.strip():
-            raise ValueError("autor overeného viazania musí byť neprázdny")
-        if valid_until is not None and not isinstance(valid_until, (int, float)):
-            raise ValueError("valid_until musí byť číslo alebo None")
+                                valid_until: float | None = None, lineage: dict | None = None,
+                                replace: bool = False, revive: bool = False,
+                                dry_run: bool = False) -> str:
+        """Jedno explicitné overenie človeka (provenance + autor povinné, žiadne
+        auto-promotion). Vráti akciu: inserted/updated/replaced/revived/unchanged
+        (pri dry_run aj conflict/revoked). Existujúce overenie sa nikdy
+        neprepíše ani nevzkriesi ticho: iný canonical vyžaduje replace,
+        revokovaný riadok revive; obe sú výhradne samostatné kroky operátora.
+        Odstránenie expirácie vyžaduje replace (inak vznikne večná platnosť)."""
         self._require_writable()
-        if self.health.get("schema", len(_SCHEMA)) < len(_SCHEMA):
-            raise RuntimeError("register nie je zmigrovaný – spustite identity_registry_cli init")
-        now = time.time()
-        c = self._short_conn()
-        try:
-            c.execute("BEGIN IMMEDIATE")
-            c.execute("""INSERT INTO verified_binding(kind, bookmaker, source, sport, native,
-                         canonical, confidence, provenance, author, verified_at, valid_until)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                         ON CONFLICT(kind, bookmaker, source, sport, native) DO UPDATE SET
-                         canonical=excluded.canonical, confidence=excluded.confidence,
-                         provenance=excluded.provenance, author=excluded.author,
-                         verified_at=excluded.verified_at, valid_until=excluded.valid_until,
-                         revoked_at=NULL, revoke_author=NULL, revoke_reason=NULL""",
-                      (kind, bookmaker, source, sport, native, canonical, float(confidence),
-                       provenance, author, now, valid_until))
-            self._audit(c, f"identity:{kind}:{bookmaker}:{source}:{sport}:{native}", "verify",
-                        f"{author}: {provenance} -> {canonical}")
-            c.execute("COMMIT")
-        finally:
-            c.close()
-        self._own_commit()
+        return record_verified_binding(self._file, kind, bookmaker, source, sport, native,
+                                       canonical, provenance=provenance, author=author,
+                                       confidence=confidence, valid_until=valid_until,
+                                       lineage=lineage, replace=replace, revive=revive,
+                                       dry_run=dry_run)
+
+    def import_verified_bindings(self, entries: list[dict], *, author: str,
+                                 provenance: str | None = None,
+                                 dry_run: bool = False) -> dict:
+        """Dávkový bootstrap overených väzieb: prísny insert alebo presný no-op,
+        jedna transakcia, nikdy neprepíše ani nevzkriesi. Deleguje na modulový
+        import (read-only dry-run; žiadna migrácia ani obnova registra)."""
+        return import_verified_bindings(self._file, entries, author=author,
+                                        provenance=provenance, dry_run=dry_run)
 
     def revoke_verified_binding(self, kind: str, bookmaker: str, source: str, sport: str,
                                 native: str, *, author: str, reason: str = "") -> bool:
         """Zruší platnosť viazania; riadok ostáva ako tombstone (audit v tej istej
         transakcii). Vráti False, ak aktívne viazanie neexistuje."""
-        _validate_binding(kind, bookmaker, source, sport, native)
-        if not isinstance(author, str) or not author.strip():
-            raise ValueError("autor revokácie musí byť neprázdny")
         self._require_writable()
-        if self.health.get("schema", len(_SCHEMA)) < len(_SCHEMA):
-            raise RuntimeError("register nie je zmigrovaný – spustite identity_registry_cli init")
-        c = self._short_conn()
-        try:
-            c.execute("BEGIN IMMEDIATE")
-            cur = c.execute("UPDATE verified_binding SET revoked_at=?, revoke_author=?, "
-                            "revoke_reason=? WHERE kind=? AND bookmaker=? AND source=? AND "
-                            "sport=? AND native=? AND revoked_at IS NULL",
-                            (time.time(), author, reason, kind, bookmaker, source, sport, native))
-            changed = bool(cur.rowcount)
-            if changed:
-                self._audit(c, f"identity:{kind}:{bookmaker}:{source}:{sport}:{native}", "revoke",
-                            f"{author}: {reason}")
-            c.execute("COMMIT")
-        finally:
-            c.close()
-        if changed:
-            self._own_commit()
-        return changed
+        return revoke_verified_binding(self._file, kind, bookmaker, source, sport, native,
+                                       author=author, reason=reason)
 
     def note_identity_candidate(self, kind: str, bookmaker: str, source: str, sport: str,
                                 native: str, canonical: str, evidence: dict | None = None) -> int:

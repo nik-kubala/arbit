@@ -695,6 +695,9 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
                                ("has_markets", fx.has_markets), ("closed_reason", closed),
                                ("total_market_count", fx.total_market_count),
                                ("sportradar_ids", list(fx.sportradar_ids) or None)) if v is not None}
+    roles = {p.type: p.id for p in fx.participants if p.type in ("HOME", "AWAY")}
+    pair = (roles.get("HOME"), roles.get("AWAY"))
+    ambiguous_roles = bool(fx.home and fx.away and (len(fx.participants) != 2 or (pair[0] and pair[0] == pair[1])))
     return Fixture(
         id=fx.id, name=fx.name, sport_raw=fx.sport_id or fx.sport_seo or "unknown", confirmed_at=confirmed_at,
         max_age=max_age,
@@ -703,6 +706,7 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
         home=fx.home, away=fx.away, start=None if fx.start_ms is None else fx.start_ms / 1000, live=live,
         status=SUSPENDED if closed else OPEN,
         complete=complete, observed_at=fx.received_at, url=fx.link,
+        participant_ids=pair if any(pair) and not ambiguous_roles else None, identity_conflict=ambiguous_roles,
         score=score if sport in SCORE_SPORTS else None, clock=clock, extra=extra,
         # Menný priestor `sportradar` je overený reálnym zberom 23. 11. 2026 (docs/matching-learning-
         # validation.md §2): každé spoločné ID s Tipos StatisticsExternalId malo rovnaký šport aj presný

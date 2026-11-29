@@ -1,0 +1,1414 @@
+{
+ "schema": "surebet-identity-eval-holdout/1",
+ "provenance": "New holdout written 2026-11-29 from requirements in docs/verified-event-identity.md, independently of resolver output, bootstrap, proposals and production traffic. Every case is synthetic; `instance` is the hand-labelled truth for the native IDs, `expect.groups` the required authorization, `expect.abstain` a truth pair the policy must deliberately withhold. Evidence entries are explicit test fixtures, not imported aliases.",
+ "now": 1795877400.0,
+ "cases": [
+  {
+   "name": "country_conflict_exact_participants",
+   "requirement": "conflicting country/competition blocks even exact names and exact start",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "cc-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:eng-prem",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Anglicko – Premier",
+     "competition_id": "eng:prem",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "cc-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:sco-prem",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Škótsko – Premiership",
+     "competition_id": "sco:prem",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "eng:prem",
+     "canonical": "canon:eng-prem"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "sco:prem",
+     "canonical": "canon:sco-prem"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [],
+    "abstain": [],
+    "ambiguous": true
+   }
+  },
+  {
+   "name": "start_shifted_60s",
+   "requirement": "start must be exact; shifted start may reduce coverage even for the same fixture",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "ss-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:shift",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Anglicko VI",
+     "competition_id": "F:6n",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "ss-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878060.0,
+     "instance": "I:shift",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Anglicko VI",
+     "competition_id": "N:6n",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:6n",
+     "canonical": "eng-six-north"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "N:6n",
+     "canonical": "eng-six-north"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [],
+    "abstain": [
+     [
+      "FortunaSK:ss-f1",
+      "NikeSK:ss-n1"
+     ]
+    ],
+    "ambiguous": true
+   }
+  },
+  {
+   "name": "anchor_conflict_different_participants",
+   "requirement": "same trusted anchor with incompatible participants must block the whole cohort",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "ac-f1",
+     "home": "Telford",
+     "away": "South Shields",
+     "start": 1795878000.0,
+     "instance": "I:telford",
+     "side_keys": [
+      "telford",
+      "south shields"
+     ],
+     "sport": "soccer",
+     "league": "Anglicko VI",
+     "competition_id": "F:6n",
+     "refs": {
+      "sportradar": "9"
+     },
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "ac-n1",
+     "home": "Oxford City",
+     "away": "Southport",
+     "start": 1795878000.0,
+     "instance": "I:oxford",
+     "side_keys": [
+      "oxford city",
+      "southport"
+     ],
+     "sport": "soccer",
+     "league": "Anglicko VI",
+     "competition_id": "N:6n",
+     "refs": {
+      "sportradar": "9"
+     },
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "external",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "sportradar",
+     "canonical": "sportradar"
+    },
+    {
+     "kind": "external",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "sportradar",
+     "canonical": "sportradar"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "telford",
+     "canonical": "telford"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "south shields",
+     "canonical": "south shields"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "oxford city",
+     "canonical": "oxford city"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "southport",
+     "canonical": "southport"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [],
+    "abstain": [],
+    "decision_outcomes": [
+     "distinct"
+    ],
+    "reason": "identity_anchor_conflict"
+   }
+  },
+  {
+   "name": "duplicate_native_same_book_instance",
+   "requirement": "two native fixtures of one book in the same instance must not confirm",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "dup-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:dup",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Duplicated",
+     "competition_id": "F:dup",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "FortunaSK",
+     "fixture": "dup-f2",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:dup",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Duplicated",
+     "competition_id": "F:dup",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "dup-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:dup",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Duplicated",
+     "competition_id": "N:dup",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:dup",
+     "canonical": "dup-league"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "N:dup",
+     "canonical": "dup-league"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [],
+    "abstain": [
+     [
+      "FortunaSK:dup-f1",
+      "FortunaSK:dup-f2"
+     ],
+     [
+      "FortunaSK:dup-f1",
+      "NikeSK:dup-n1"
+     ],
+     [
+      "FortunaSK:dup-f2",
+      "NikeSK:dup-n1"
+     ]
+    ],
+    "ambiguous": true
+   }
+  },
+  {
+   "name": "proposal_not_promoted",
+   "requirement": "an independent anchor may produce a proposal but never auto-confirm or write the register",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "pr-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:prop",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "",
+     "competition_id": "F:prop",
+     "refs": {
+      "sofascore": "77"
+     },
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "pr-n1",
+     "home": "Alpha AFC",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:prop",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "",
+     "competition_id": "N:prop",
+     "refs": {
+      "sofascore": "77"
+     },
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "external",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "sofascore",
+     "canonical": "sofascore"
+    },
+    {
+     "kind": "external",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "sofascore",
+     "canonical": "sofascore"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha afc",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [],
+    "abstain": [
+     [
+      "FortunaSK:pr-f1",
+      "NikeSK:pr-n1"
+     ]
+    ],
+    "proposals_min": 1
+   }
+  },
+  {
+   "name": "live_score_conflict",
+   "requirement": "conflicting live score blocks the group even when identity evidence matches",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "ls-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:live",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Live",
+     "competition_id": "F:live",
+     "refs": {},
+     "live": true,
+     "source": "prematch",
+     "score": "1:0"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "ls-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:live",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Live",
+     "competition_id": "N:live",
+     "refs": {},
+     "live": true,
+     "source": "prematch",
+     "score": "2:1"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:live",
+     "canonical": "live-league"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "N:live",
+     "canonical": "live-league"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [],
+    "abstain": [
+     [
+      "FortunaSK:ls-f1",
+      "NikeSK:ls-n1"
+     ]
+    ],
+    "ambiguous": true
+   }
+  },
+  {
+   "name": "partial_cohort_c_unevidenced",
+   "requirement": "an unevidenced third native match must not block the A+B cohort that has common evidence",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "pc-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:cohort",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Cohort",
+     "competition_id": "F:c",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "pc-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:cohort",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Cohort",
+     "competition_id": "N:c",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "Tipos",
+     "fixture": "pc-t1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:cohort",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "",
+     "competition_id": "T:c",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:c",
+     "canonical": "cohort"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "N:c",
+     "canonical": "cohort"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [
+     [
+      "FortunaSK:pc-f1",
+      "NikeSK:pc-n1"
+     ]
+    ],
+    "abstain": [
+     [
+      "FortunaSK:pc-f1",
+      "Tipos:pc-t1"
+     ],
+     [
+      "NikeSK:pc-n1",
+      "Tipos:pc-t1"
+     ]
+    ]
+   }
+  },
+  {
+   "name": "cross_sport_same_names",
+   "requirement": "sport is part of identity; equal names in another sport never match",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "cs-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:soccer",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Soccer",
+     "competition_id": "F:s",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "cs-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:basket",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "basketball",
+     "league": "Basket",
+     "competition_id": "N:b",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "basketball",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "basketball",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:s",
+     "canonical": "soccer-league"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "basketball",
+     "native": "N:b",
+     "canonical": "basket-league"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [],
+    "abstain": []
+   }
+  },
+  {
+   "name": "wrong_stream_binding",
+   "requirement": "register bindings are scoped to the exact source stream",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "ws-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:stream",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Stream",
+     "competition_id": "F:stream",
+     "refs": {},
+     "live": false,
+     "source": "rest"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "ws-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:stream",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Stream",
+     "competition_id": "N:stream",
+     "refs": {},
+     "live": false,
+     "source": "rest"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:stream",
+     "canonical": "stream-league"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "N:stream",
+     "canonical": "stream-league"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [],
+    "abstain": [
+     [
+      "FortunaSK:ws-f1",
+      "NikeSK:ws-n1"
+     ]
+    ],
+    "ambiguous": true
+   }
+  },
+  {
+   "name": "same_names_other_day",
+   "requirement": "equal names on another day are separate instances, never one group",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "od-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:day1",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Days",
+     "competition_id": "F:lg",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "od-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:day1",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Days",
+     "competition_id": "N:lg",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "FortunaSK",
+     "fixture": "od-f2",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1796050800.0,
+     "instance": "I:day2",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Days",
+     "competition_id": "F:lg",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "od-n2",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1796050800.0,
+     "instance": "I:day2",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Days",
+     "competition_id": "N:lg",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:lg",
+     "canonical": "days-league"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "N:lg",
+     "canonical": "days-league"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [
+     [
+      "FortunaSK:od-f1",
+      "NikeSK:od-n1"
+     ],
+     [
+      "FortunaSK:od-f2",
+      "NikeSK:od-n2"
+     ]
+    ],
+    "abstain": []
+   }
+  },
+  {
+   "name": "swapped_side_arbitrage_native_leg_ids",
+   "requirement": "swapped orientation keeps native leg ownership; act only on a confirmed instance",
+   "opportunity_native_ids": true,
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "sa-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795881600.0,
+     "instance": "I:arb",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Arb",
+     "competition_id": "F:arb",
+     "refs": {},
+     "live": false,
+     "source": "prematch",
+     "quotes": [
+      {
+       "market": "h2h",
+       "outcome": "home",
+       "role": "home",
+       "price": 2.75,
+       "market_id": "F:arb:m:h2h",
+       "selection_id": "F:arb:s:home"
+      },
+      {
+       "market": "h2h",
+       "outcome": "draw",
+       "role": "draw",
+       "price": 3.8,
+       "market_id": "F:arb:m:h2h",
+       "selection_id": "F:arb:s:draw"
+      },
+      {
+       "market": "h2h",
+       "outcome": "away",
+       "role": "away",
+       "price": 4.6,
+       "market_id": "F:arb:m:h2h",
+       "selection_id": "F:arb:s:away"
+      }
+     ]
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "sa-n1",
+     "home": "Beta",
+     "away": "Alpha",
+     "start": 1795881600.0,
+     "instance": "I:arb",
+     "side_keys": [
+      "beta",
+      "alpha"
+     ],
+     "sport": "soccer",
+     "league": "Arb",
+     "competition_id": "N:arb",
+     "refs": {},
+     "live": false,
+     "source": "prematch",
+     "quotes": [
+      {
+       "market": "h2h",
+       "outcome": "home",
+       "role": "home",
+       "price": 4.3,
+       "market_id": "N:arb:m:h2h",
+       "selection_id": "N:arb:s:home"
+      },
+      {
+       "market": "h2h",
+       "outcome": "draw",
+       "role": "draw",
+       "price": 3.7,
+       "market_id": "N:arb:m:h2h",
+       "selection_id": "N:arb:s:draw"
+      },
+      {
+       "market": "h2h",
+       "outcome": "away",
+       "role": "away",
+       "price": 2.8,
+       "market_id": "N:arb:m:h2h",
+       "selection_id": "N:arb:s:away"
+      }
+     ]
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:arb",
+     "canonical": "arb-league"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "N:arb",
+     "canonical": "arb-league"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [
+     [
+      "FortunaSK:sa-f1",
+      "NikeSK:sa-n1"
+     ]
+    ],
+    "abstain": [],
+    "opportunities": {
+     "snapshot_valid": 1,
+     "cross_instance": 0
+    },
+    "opportunity_legs": [
+     {
+      "book": "NikeSK",
+      "fixture": "sa-n1",
+      "market_id": "N:arb:m:h2h",
+      "selection_id": "N:arb:s:away",
+      "outcome": "home"
+     },
+     {
+      "book": "FortunaSK",
+      "fixture": "sa-f1",
+      "market_id": "F:arb:m:h2h",
+      "selection_id": "F:arb:s:draw",
+      "outcome": "draw"
+     },
+     {
+      "book": "FortunaSK",
+      "fixture": "sa-f1",
+      "market_id": "F:arb:m:h2h",
+      "selection_id": "F:arb:s:away",
+      "outcome": "away"
+     }
+    ]
+   }
+  },
+  {
+   "name": "revoked_participant_binding",
+   "requirement": "revoked register binding invalidates the group and the publication gate",
+   "mutate": "revoke_participant",
+   "natives": [
+    {
+     "book": "FortunaSK",
+     "fixture": "rv-f1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:rev",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Revoke",
+     "competition_id": "F:rev",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    },
+    {
+     "book": "NikeSK",
+     "fixture": "rv-n1",
+     "home": "Alpha",
+     "away": "Beta",
+     "start": 1795878000.0,
+     "instance": "I:rev",
+     "side_keys": [
+      "alpha",
+      "beta"
+     ],
+     "sport": "soccer",
+     "league": "Revoke",
+     "competition_id": "N:rev",
+     "refs": {},
+     "live": false,
+     "source": "prematch"
+    }
+   ],
+   "bindings": [
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "alpha",
+     "canonical": "canon:alpha"
+    },
+    {
+     "kind": "participant",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "beta",
+     "canonical": "canon:beta"
+    },
+    {
+     "kind": "competition",
+     "book": "FortunaSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "F:rev",
+     "canonical": "revoke-league"
+    },
+    {
+     "kind": "competition",
+     "book": "NikeSK",
+     "source": "prematch",
+     "sport": "soccer",
+     "native": "N:rev",
+     "canonical": "revoke-league"
+    }
+   ],
+   "denied": [],
+   "native_evidence": "complete",
+   "expect": {
+    "groups": [
+     [
+      "FortunaSK:rv-f1",
+      "NikeSK:rv-n1"
+     ]
+    ],
+    "abstain": []
+   }
+  }
+ ]
+}

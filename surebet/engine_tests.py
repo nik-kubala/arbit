@@ -145,7 +145,6 @@ def test_shadow_computed_class_unchanged() -> None:
     ev.add_quote("h2h", "home", Quote("l", 6.0, updated=NOW))     # u druhej stávkovky úplne iný kurz
     ev.add_quote("h2h", "away", Quote("l", 1.20, updated=NOW))
     ev.members, ev.canonical_id = ["k:1", "l:2"], canonical_event_id(["k:1", "l:2"])
-    assert consistency.ENFORCE == {} or not any(True for _ in ())   # predvolene žiadny prah
     ops = classify_opportunities([ev], [], 100, 1.0, float("inf"), 600, 1)
     assert all(s.sb_shadow and s.sb_shadow["market"] == "h2h" for s in ops.confirmed + ops.provisional)
     # shadow record prítomen ajk príležitosti mimo hlavného trhu nula -> None
@@ -161,6 +160,22 @@ def test_shadow_computed_class_unchanged() -> None:
     ev3.add_quote("h2h", "away", Quote("p", 2.18, updated=NOW))
     rec = consistency.shadow(ev3)
     assert rec and rec["stratum"] == "tennis|prematch|2" and "max_dev" in rec and "max_log" in rec
+
+
+def test_shadow_leave_one_out_ties_and_parity() -> None:
+    import math
+    from statistics import median
+
+    for probabilities in ((.25, .75), (.25, .5, .75), (.25, .25, .625, .875), (.25, .375, .5, .5, .75)):
+        event = Event("x", "tennis", "T", "Alpha", "Beta", T0)
+        for i, p in enumerate(probabilities):
+            event.add_quote("h2h", "home", Quote(str(i), 1 / p))
+            event.add_quote("h2h", "away", Quote(str(i), 1 / (1 - p)))
+        comparisons = [(p, median(probabilities[:i] + probabilities[i+1:])) for i, p in enumerate(probabilities)]
+        shadow = consistency.shadow(event)
+        assert shadow["max_dev"] == round(max(abs(p - m) for p, m in comparisons), 6)
+        assert shadow["max_log"] == round(max(abs(math.log(p * (1 - m) / ((1 - p) * m)))
+                                             for p, m in comparisons), 6)
 
 
 def test_price_inconsistent_demotes() -> None:
@@ -282,6 +297,7 @@ def run() -> None:
     test_undated_quote_never_alerts_in_live()
     test_orientation_free_restriction()
     test_shadow_computed_class_unchanged()
+    test_shadow_leave_one_out_ties_and_parity()
     test_price_inconsistent_demotes()
     test_classify_equals_find_surebets()
     test_calc_stakes_property()

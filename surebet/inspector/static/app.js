@@ -1400,6 +1400,8 @@ async function loadArb() {
     S.arb = d;
     renderArbBody();
   } catch (e) {
+    S.arb = null;
+    if ($("#arblist")) $("#arblist").replaceChildren();
     const el = $("#arbctl"); if (el) el.innerHTML = `<div class="banner bad">Stav arbitráže sa nepodarilo načítať: ${esc(e.message)}</div>`;
   }
 }
@@ -1466,25 +1468,27 @@ function renderArbList() {
   el.innerHTML = list.map((o) => {
     const ev = o.event;
     const stale = !a.running && o.state === "active";
-    return `<div class="opp ${o.state}">
+    const verified = a.running && o.state === "active" && o.identity_verified && o.identity_valid_until > n;
+    const actionable = verified && o.actionable;
+    return `<div class="opp ${o.state}" ${verified ? `data-proof-until="${Number(o.identity_valid_until)}"` : ""}>
       <div class="opp-h"><span class="pct">${o.profit.toFixed(2)} %</span>
         <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
           <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b> <span class="mono dim">${esc(o.market)}</span></div></div>
-        ${o.state === "active" ? `<span class="tag ${o.identity_verified ? "ok" : "stale"}">${stale ? "hľadanie zastavené" : o.identity_verified ? "zhoda zápasu overená" : "zhoda zápasu neoverená"}</span>` : `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>`}
+        ${o.state === "active" ? `<span class="tag ${verified ? "ok" : "stale"}">${stale ? "hľadanie zastavené" : verified ? "zhoda zápasu overená" : "bez platného overenia"}</span>` : `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>`}
         <span class="note">nájdená ${agoEl(o.first_seen)} · max ${o.best_profit.toFixed(2)} %</span></div>
       ${o.state !== "active" ? `<div class="banner bad" style="margin:0 14px 8px">${I.warn}<div>${esc(o.reason || "")}</div></div>` : ""}
       <table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber (pôvodný názov)</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Vek kurzu</th><th>Platnosť</th><th></th></tr>
       ${o.legs.map((l) => `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b>${l.family !== l.bookmaker ? `<div class="dim">${esc(l.family)}</div>` : ""}</td>
         <td>${l.fixture ? `<a href="#/b/${enc(l.bookmaker)}/${enc(l.source)}/${enc(l.fixture)}">${esc(l.market_name || "?")} › ${esc(l.selection_name || "?")}</a>` : "?"}
           <div class="dim mono">${esc(l.trace || "")}${l.fixture ? ` · zápas ${esc(l.fixture)}` : ""}</div></td>
-        <td class="num mono"><b>${price(l.price)}</b></td><td class="num mono">${o.actionable ? esc(l.stake) : "–"}</td>
+        <td class="num mono"><b>${price(l.price)}</b></td><td class="num mono">${actionable ? esc(l.stake) : "–"}</td>
         <td class="mono">${agoEl(l.updated, "")}</td><td class="mono">${l.expires ? `<span data-left="${l.expires}"></span>` : "–"}</td>
-        <td>${o.actionable && l.link ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : "–"}</td></tr>`).join("")}</table>
+        <td>${actionable && l.link ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : "–"}</td></tr>`).join("")}</table>
       <div class="opp-f"><span class="tag ok">rovnaký kľúč scannera: ${esc(o.equivalence.engine_key)}</span>
         <span>obdobie/rozsah: <span class="mono">${esc(o.equivalence.period_scope.join(", ") || "–")}</span></span>
         <span>${o.equivalence.verified ? "všetky nohy majú význam z pravidiel semantics.py" : '<span class="down">niektorá noha bez dohľadaného významu</span>'}</span>
         <span class="tag ${o.settlement === "verified" ? "ok" : "warn"}">${o.settlement === "verified" ? "vyhodnotenie overené" : o.settlement === "incompatible" ? "vyhodnotenie nekompatibilné" : "matematická príležitosť · vyhodnotenie neoverené"}</span>
-        <span>${o.actionable ? `vklad ${esc(o.stake)} · ` : ""}zmien marže ${o.changes}</span></div></div>`;
+        <span>${actionable ? `vklad ${esc(o.stake)} · ` : ""}zmien marže ${o.changes}</span></div></div>`;
   }).join("");
 }
 
@@ -1496,8 +1500,15 @@ function setConn(cls, text) {
   el.querySelector("span").textContent = text;
 }
 
+// Aj pri uspatom časovači rozhoduje o kliku aktuálny deadline, nie posledné vykreslenie.
+document.addEventListener("click", e => {
+  const row = e.target.closest?.("#arblist a[target='_blank']")?.closest("[data-proof-until]");
+  if (row && !(+row.dataset.proofUntil > now())) { e.preventDefault(); renderArbList(); }
+}, true);
+
 function tick() {
   const n = now();
+  if ($$("[data-proof-until]").some(el => +el.dataset.proofUntil <= n)) renderArbList();
   for (const el of $$("[data-ago]")) el.textContent = ago(n - +el.dataset.ago);
   for (const el of $$("[data-until]")) if (n > +el.dataset.until) el.remove();
   for (const el of $$("[data-exp]")) el.classList.toggle("stale", n > +el.dataset.exp);

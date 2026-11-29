@@ -220,6 +220,44 @@ def test_contract_identity_fields() -> None:
             continue
         raise AssertionError("surové refs/squad prešlo kontraktom")
 
+def test_wire_does_not_invent_anchor_for_json_null():
+    from .. import matcher
+    from ..match_store import EvidenceSnapshot
+    evidence = EvidenceSnapshot(1000., True, (), frozenset())
+    for missing in (None, True, [], {}):
+        sources = []
+        for book, source in (("FortunaSK", "browser-prematch"), ("Tipos", "prematch")):
+            fx = fix("1", [winner3("m", 2.5, 3.4, 3.5)], 1000.)
+            raw = to_json(snap([fx], 1000., book=book, source=source))
+            raw["fixtures"][0]["refs"] = {"sportradar": missing}
+            store = OddsStore(Clock(1000.))
+            assert store.apply(from_json(raw)).status == APPLIED
+            events = bridge.export(store, book, False, 1000.)[0]
+            assert events and events[0].markets  # chybná kotva nezahodí surovú ponuku
+            sources.append(events)
+        assert not any(len(g.members) > 1 for g in matcher.resolve_verified(sources, evidence=evidence).confirmed)
+    for invalid in ({"competition_id": {}}, {"refs": {"sportradar": []}}, {"refs": []}, {"refs": None},
+                    {"participant_ids": [[], 5]}):
+        fx = fix("bad", [winner3("m", 2.5, 3.4, 3.5)], 1000., **invalid)
+        for item in (fx, from_json(to_json(snap([fx], 1000.))).fixtures[0]):
+            assert item.markets and item.identity_conflict
+            assert matcher.resolve_verified([[bridge.native_event(item, "Tipos", "prematch")]],
+                                            evidence=evidence).confirmed[0].identity_proof is None
+
+
+def test_fortuna_native_participant_roles_survive_wire():
+    from ..bookmakers.fortuna.tests import listed_fixture, contract_fixture
+    native = listed_fixture("ufo:mtch:1xo-01h")
+    fx = contract_fixture(native.id, [], 1000., fixture=native)
+    carried, = from_json(to_json(snap([fx], 1000.))).fixtures
+    header = bridge.native_event(carried, "FortunaSK", "prematch")
+    assert (header.home, header.away) == ("Třinec", "Liberec")
+    assert header.participant_ids == ("ufo:team:0w-00dg", "ufo:team:0w-00dp")
+    partial = replace(native, participants=tuple(replace(p, id=None) if p.type == "AWAY" else p
+                                                for p in native.participants))
+    assert contract_fixture(native.id, [], 1000., fixture=partial).participant_ids == ("ufo:team:0w-00dg", None)
+
+
 def test_semantics_keys() -> None:
     goals = dict(unit="goals", line=5.5)
     cases = [
@@ -403,6 +441,25 @@ def test_store_identity_candidates_include_stale_header() -> None:
     assert [(b, s, fx.id) for b, s, fx in found] == [("BookA", "prematch", "f1")]
 
 
+def test_participant_shortlist_keeps_mirrors_anchors_and_doubles():
+    now = 1000.0
+    store = OddsStore(lambda: now, identity_index=True)
+    base = replace(fix("wanted", [], now), home="García / Vlk", away="Acosta / Klein")
+    mirror = replace(base, id="mirror", home="Other", away="Teams", start=base.start + 30)
+    clash = replace(mirror, id="clash", refs={"feed": "conflicting-id"})
+    other = replace(mirror, id="irrelevant", start=base.start)
+    assert store.apply(snap([base, mirror, clash, other], now)).status == APPLIED
+    def ids():
+        return {fx.id for _, _, fx in store.identity_candidates(base.sport, False, base.start,
+                {"conflicting-id"}, now, native_ids={("BookA", "mirror")},
+                names={("participant", "garcía"), ("participant", "garcia")})}
+    assert ids() == {"wanted", "clash", "mirror"}
+    # Nové meno / prehodené strany aj pri rovnakom ID a čase zmenia shortlist.
+    updated = replace(other, away="Garcia / Wall")
+    assert store.apply(delta(now, 2, 1, [updated, replace(base, home="Other / Vlk")])).status == APPLIED
+    assert ids() == {"irrelevant", "clash", "mirror"}
+
+
 def test_store_export_readd_breaks_continuity() -> None:
     """Odstránenie a opätovné pridanie medzi dvoma odbermi musí čitateľovi vynútiť nový token;
     rovnako resync snímka po medzere v tom istom exporte."""
@@ -429,6 +486,29 @@ def test_store_export_readd_breaks_continuity() -> None:
     assert e.kind == DELTA and "f1" in e.removed and [fx.id for fx in e.fixtures] == ["f1"]
     assert near.apply(e).status == APPLIED
     assert near.fixture("BookA", "prematch", "f1", 1003.0)[2] != token
+
+
+def test_wire_coalesced_loss_does_not_restore_old_authority():
+    for mode in ("identity", "source", "expired_fixture"):
+        clock = Clock(1000.)
+        far, near = OddsStore(clock), OddsStore(clock, identity_index=True)
+        fx = fix("f1", [], clock(), participant_ids=("alpha", "beta"), max_age=4.)
+        assert far.apply(snap([fx], clock())).status == APPLIED
+        initial = far.changes("BookA", "prematch")
+        near.apply(initial)
+        old = near.fixture("BookA", "prematch", "f1", clock())[2]
+        if mode == "expired_fixture":
+            clock.t += 5
+            far.apply(delta(clock(), 2, 1, confirmed=(("f1", clock()),)))
+        elif mode == "identity":
+            far.apply(delta(clock(), 2, 1, [replace(fx, participant_ids=("other", "beta"))]))
+            far.apply(delta(clock(), 3, 2, [fx]))
+        else:
+            far.apply(delta(clock(), 2, 1, health=Health(False, "offline")))
+            far.apply(delta(clock(), 3, 2))
+        update = far.changes("BookA", "prematch", initial.epoch, initial.seq)
+        assert near.apply(update).status == APPLIED
+        assert near.fixture("BookA", "prematch", "f1", clock())[2] != old, mode
 
 
 def test_store_rejections() -> None:
@@ -865,7 +945,7 @@ def test_wire_remote() -> None:
     assert view().usable and abs(view().deadline - 1034.0) < 1e-6
     clock.t = 1035.0
     assert not view().usable and not far.sources("BookA")[0].usable
-    # výpadok spojenia: žiadna dávka -> po ttl zdroj stíchne; po obnove pokračuje deltou bez duplicít
+    # Výpadok spojenia: po TTL nie sú kurzy použiteľné; obnova ich znova doloží z aktuálneho zdroja.
     http.down = True
     clock.t = 1040.0
     remote.pump()
@@ -874,7 +954,7 @@ def test_wire_remote() -> None:
     a.put(replace(a.state["f1"], confirmed_at=1040.0), replace(a.state["f3"], confirmed_at=1040.0))
     collector.pump()
     remote.pump()
-    assert view().usable and view().counters["snapshots"] == 1 and len(bridge.export(near, "BookA", False, clock.t)[0]) == 2
+    assert view().usable and {e.id for e in bridge.export(near, "BookA", False, clock.t)[0]} == {"BookA:f1", "BookA:f3"}
     # nepoužiteľnosť zdroja u zberača sa prenesie (aj s dôvodom)
     a.health = Health(False, "stale", ("ws_down",), 30.0)
     collector.pump()
@@ -889,7 +969,7 @@ def test_wire_remote() -> None:
     far2.apply(a.collect()[0])
     http.store = far2
     remote.pump()
-    assert view().usable and {f.id for f in view().fixtures} == {"f1"} and view().counters["snapshots"] == 2
+    assert view().usable and {f.id for f in view().fixtures} == {"f1"}
     assert view().counters.get("gaps", 0) == 0
     # rozídené hodiny strojov: dáta sa nepoužijú
     clock.t += 3600

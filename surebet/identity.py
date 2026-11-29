@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 
 UNKNOWN = "unknown"
@@ -183,6 +184,7 @@ class FixtureEvidence:
     refs: tuple
     anchors: frozenset
     records: tuple
+    participant_ids: tuple[str | None, str | None] | None = None
 
     @property
     def contexts(self) -> frozenset:
@@ -194,13 +196,16 @@ class FixtureEvidence:
         return self.anchors | {("competition", self.competition)}
 
 
-_AUDITED_SPORTRADAR = {("FortunaSK", "browser-prematch"), ("FortunaSK", "browser-live"),
+_AUDITED_SPORTRADAR = {("FortunaSK", "prematch"), ("FortunaSK", "browser-prematch"), ("FortunaSK", "browser-live"),
                       ("Tipos", "prematch"), ("Tipos", "live")}
+# Fortuna natívny PREMATCH je overený živým zberom 23. 11. 2026 (docs/matching-learning-validation.md §2:
+# 201/201 spoločných sportradar ID malo rovnaký šport aj presný začiatok). Natívny LIVE sa nepridáva –
+# v tom behu skončil 403 a Fortuna×Tipos LIVE nebolo overené.
 
 
-def _external(scope, sport, namespace, ref, registry):
-    ns = registry.lookup("external", *scope, sport, namespace)
-    item = registry.lookup("external", *scope, sport, f"{namespace}:{ref}")
+def _external(scope, namespace, ref, lookup):
+    ns = lookup(("external", namespace))
+    item = lookup(("external", f"{namespace}:{ref}"))
     records = tuple(r for r in (ns, item) if r is not None)
     if any(not r.active for r in records):
         return namespace, (), records
@@ -215,16 +220,34 @@ def _external(scope, sport, namespace, ref, registry):
 
 def trusted_refs(scope, sport, namespace, ref, registry) -> tuple:
     if registry.available and scope and all(scope) and namespace and ref:
-        return _external(scope, sport, namespace, ref, registry)[1]
+        return _external(scope, namespace, ref, registry.bindings(*scope, sport).rows.get)[1]
     return ()
 
 
 def trusted_anchors(event, registry) -> frozenset:
     """Externé ID nie je dôkaz účastníkov; indexuj ho aj pri neoveriteľnej hlavičke."""
-    return frozenset(anchor for ns, ref in event.refs.items()
+    return frozenset(anchor for ns, ref in (*event.refs.items(), *event.identity_extra_refs)
                      for anchor in trusted_refs(event.identity_source, event.sport, ns, ref, registry))
 
-def fixture_evidence(event, registry, *, observed: bool = False) -> FixtureEvidence | None:
+
+def candidate_names(signature, registry):
+    """Nutná podmienka, nie dôkaz: aspoň jeden účastník, v oboch poradiach a vo všetkých aliasoch."""
+    person = signature.sides[0][0]
+    if person[0] == "pair":
+        person = person[1]
+    if person[0] == "name":
+        return (("participant", person[1]),)
+    return registry.participant_names(signature.instance[0], person[1]) if person[0] == "mapped" else ()
+
+
+def conflicting_instances(event, registry):
+    """Pri neplatnej hlavičke vráť aj zmiešané kombinácie meno/ID. Nikdy neautorizujú kurz."""
+    if not event.participant_ids:
+        return ()
+    return fixture_evidence(event, registry, observed=True, alternatives=True) or ()
+
+
+def fixture_evidence(event, registry, *, observed: bool = False, alternatives: bool = False):
     """Číta len hlavičku natívneho zápasu a nezávislé, explicitne overené väzby."""
     import math
 
@@ -234,12 +257,31 @@ def fixture_evidence(event, registry, *, observed: bool = False) -> FixtureEvide
             or not event.sport or not event.start_real or event.start is None or event.start.utcoffset() is None):
         return None
     start = event.start.timestamp()
+    if event.native_start is not None and event.native_start != start:
+        # Index používa natívny float. Odlišný výkop nesmie splynúť po zaokrúhlení na mikrosekundy.
+        if type(event.native_start) not in (int, float) or not math.isfinite(event.native_start):
+            return None
+        try:
+            if datetime.fromtimestamp(event.native_start, timezone.utc) != event.start:
+                return None
+        except (ValueError, OSError, OverflowError):
+            return None
+        start = float(event.native_start)
     if not math.isfinite(start):
         return None
+    derive = registry.bindings(*scope, event.sport).derive
+    return derive(scope, event.sport, event.live, start, event.home, event.away, event.league,
+                  event.competition_id, event.squad, tuple(sorted(event.refs.items())) if event.refs else (),
+                  event.participant_ids, observed, alternatives)
+
+
+def _derive_fixture(lookup, scope, sport, live, start, home_name, away_name, league, comp_id, squad,
+                    native_refs, participant_ids, observed, alternatives):
+    """Kľúč obsahuje iba nemenné vstupy: nikdy Event, kurzy, skupinu ani oprávnenie publikovať."""
     records = []
 
     def binding(kind, native):
-        record = registry.lookup(kind, *scope, event.sport, native)
+        record = lookup((kind, native))
         if record is not None:
             records.append(record)
         return record.canonical if record is not None and (record.active or observed) else None
@@ -260,36 +302,61 @@ def fixture_evidence(event, registry, *, observed: bool = False) -> FixtureEvide
         a, b = map(person, parts)
         return ("pair", *sorted((a, b))) if a and b and a != b else ()
 
-    home, away = side(event.home), side(event.away)
-    if not home or not away or home == away:
+    home, away = side(home_name), side(away_name)
+    if not home or not away:
+        return None
+    ambiguous = False
+    choices = [] if alternatives else None
+    if participant_ids:
+        resolved = []
+        for person_key, native_id in zip((home, away), participant_ids):
+            canonical = binding("participant_id", native_id) if native_id else None
+            if canonical:
+                # ID dvojice nenahrádza dôkaz oboch osôb. Konflikt s menom nikdy neprehlasuje.
+                if person_key[0] == "pair" or (person_key[0] == "mapped" and person_key[1] != canonical):
+                    if not alternatives:
+                        return None
+                    ambiguous = True
+                    choices.append((person_key,) if person_key[0] == "pair" else (person_key, ("mapped", canonical)))
+                    resolved.append(person_key)
+                    continue
+                person_key = ("mapped", canonical)
+            if alternatives:
+                choices.append((person_key,))
+            resolved.append(person_key)
+        home, away = resolved
+    if not ambiguous and home == away:
         return None
     if (home[0] == "pair") != (away[0] == "pair"):
         return None
     if home[0] == "pair" and set(home[1:]).intersection(away[1:]):
         return None
-    _, hc, ac = participant_class(event.home, event.away, event.sport, event.league)
-    if event.sport in {"tennis", "tabletennis", "table-tennis", "badminton"}:
+    _, hc, ac = participant_class(home_name, away_name, sport, league)
+    if sport in {"tennis", "tabletennis", "table-tennis", "badminton"}:
         # Iniciála mena hráča nie je B-tím. Trieda turnaja a explicitné značky zostávajú.
         hc, ac = (SquadClass(c.gender, c.age, c.reserve if c.reserve != "b" else UNKNOWN)
                   for c in (hc, ac))
-    if event.squad:
-        if event.squad.conflict(hc) or event.squad.conflict(ac):
+    if squad:
+        if squad.conflict(hc) or squad.conflict(ac):
             return None
-        hc, ac = hc.fill(event.squad), ac.fill(event.squad)
+        hc, ac = hc.fill(squad), ac.fill(squad)
+    if alternatives:
+        return tuple((sport, live, start, tuple(sorted(((h, str(hc)), (a, str(ac))))))
+                     for h in choices[0] for a in choices[1] if h != a)
     sides = ((home, str(hc)), (away, str(ac)))
     anchors = set()
     refs = {}
-    for ns, rid in sorted(event.refs.items()):
+    for ns, rid in native_refs:
         if not ns or not rid:
             continue
-        key, trusted, ref_records = _external(scope, event.sport, ns, rid, registry)
+        key, trusted, ref_records = _external(scope, ns, rid, lookup)
         records.extend(ref_records)
         if key in refs and refs[key] != str(rid):
             return None
         refs[key] = str(rid)
         anchors.update(trusted)
-    competition = binding("competition", event.competition_id or "name:" + exact_name(event.league))
+    competition = binding("competition", comp_id or "name:" + exact_name(league))
     if not observed and any(not r.active for r in records):
         return None
-    return FixtureEvidence(scope, (event.sport, event.live, start, tuple(sorted(sides))), sides,
-                           competition, tuple(sorted(refs.items())), frozenset(anchors), tuple(records))
+    return FixtureEvidence(scope, (sport, live, start, tuple(sorted(sides))), sides,
+                           competition, tuple(sorted(refs.items())), frozenset(anchors), tuple(records), participant_ids)

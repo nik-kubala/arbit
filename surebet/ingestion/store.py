@@ -20,6 +20,7 @@ import uuid
 from collections import Counter, deque
 from dataclasses import dataclass, replace
 
+from ..identity import exact_name
 from .contract import (DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, bad_markets, batch_problems,
                        fixture_problems)
 
@@ -30,6 +31,12 @@ NO_SNAPSHOT = "no_snapshot"
 def identity_index_keys(bookmaker: str, fx: Fixture):
     yield ("native", bookmaker, fx.id)
     yield ("start", fx.sport, fx.live, fx.start)
+    for side in (fx.home, fx.away):
+        if isinstance(side, str):
+            for person in side.split("/"):
+                yield ("participant", fx.sport, fx.live, fx.start, exact_name(person))
+    for native_id in fx.participant_ids or ():
+        yield ("participant_id", fx.sport, fx.live, fx.start, native_id)
     for value in fx.refs.values():
         yield ("ref", fx.live, str(value))
     if bookmaker == "FortunaSK":
@@ -37,6 +44,19 @@ def identity_index_keys(bookmaker: str, fx: Fixture):
         if isinstance(extra, (tuple, list)):
             for value in extra:
                 yield ("ref", fx.live, str(value))
+
+
+def candidate_index_keys(sport, live, start, refs, native_ids, names):
+    # Invertované mená zužujú IBA časový blok. Kotva a natívne zrkadlá musia nájsť aj úplne iné mená.
+    if names:
+        for kind, value in names:
+            yield (kind, sport, live, start, value)
+    else:
+        yield ("start", sport, live, start)
+    for value in refs:
+        yield ("ref", live, value)
+    for book, fid in native_ids:
+        yield ("native", book, fid)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +147,7 @@ class OddsStore:
             src = self._source(b.bookmaker, b.source)
             if bad:
                 return self._reject(src, now, "; ".join(bad))
-            was_usable = self._identity is not None and self._usable(src, now)[0]
+            was_usable = self._usable(src, now)[0]
             had_entries = bool(src.entries)
             if b.kind == SNAPSHOT:
                 if b.epoch == src.epoch and b.seq < src.seq:      # rovnaké seq = opakovaná snímka po resyncu
@@ -168,16 +188,18 @@ class OddsStore:
                     if e is None:
                         src.counters["confirmed_unknown"] += 1
                     elif at > e.fixture.confirmed_at:
-                        if self._identity is not None and now > e.fixture.confirmed_at + e.fixture.max_age:
-                            e.continuity = self._bump()
+                        if now > e.fixture.confirmed_at + e.fixture.max_age:
+                            self._tomb(src, fid)
+                            e.continuity = e.rev = self._bump()  # po prestávke treba poslať aj celý zápas
                         e.fixture, e.crev = replace(e.fixture, confirmed_at=at), self._bump()
             for fx in b.fixtures:
                 stored = self._upsert(src, fx, now)
                 if validated is not None and isinstance(fx.id, str):
                     validated[fx.id] = stored
-            if self._identity is not None and (not was_usable or b.epoch != src.epoch
-                                               or (b.kind == SNAPSHOT and had_entries)):
+            if not was_usable or b.epoch != src.epoch or (b.kind == SNAPSHOT and had_entries):
                 src.continuity = self._bump()
+                if b.kind == DELTA and had_entries and not was_usable and b.health.usable:
+                    src.base_rev = src.continuity  # čitateľ medzi výpadkom a obnovou potrebuje snapshot
             src.epoch, src.seq, src.health, src.at = b.epoch, b.seq, b.health, b.at
             # Vek sa ráta od času, ktorý dávke priradil producent (`at`), nie od chvíle, kedy ju sem
             # doniesol čitateľ: pomalé/visiace prúdy sa aplikujú neskôr a nesmú tým predĺžiť platnosť
@@ -255,20 +277,22 @@ class OddsStore:
         if self._identity is not None:
             if old is None:
                 self._index_fixture(src, fx, True)
-            elif (old.fixture.sport, old.fixture.start, old.fixture.live, old.fixture.refs,
-                  old.fixture.extra.get("sportradar_ids")) != (
-                      fx.sport, fx.start, fx.live, fx.refs, fx.extra.get("sportradar_ids")):
+            elif (old.fixture.sport, old.fixture.start, old.fixture.live, old.fixture.refs, old.fixture.home,
+                  old.fixture.away, old.fixture.participant_ids, old.fixture.extra.get("sportradar_ids")) != (
+                      fx.sport, fx.start, fx.live, fx.refs, fx.home, fx.away, fx.participant_ids, fx.extra.get("sportradar_ids")):
                 self._index_fixture(src, old.fixture, False)
                 self._index_fixture(src, fx, True)
         continuity = rev
-        if self._identity is not None and old is not None:
+        if old is not None:
             a = old.fixture
             if (now <= a.confirmed_at + a.max_age and a.status == OPEN and fx.status == OPEN
                     and (a.sport, a.live, a.start, a.home, a.away, a.competition, a.competition_id,
-                         a.refs, a.squad) ==
+                         a.refs, a.squad, a.participant_ids, a.identity_conflict, a.extra.get("sportradar_ids")) ==
                         (fx.sport, fx.live, fx.start, fx.home, fx.away, fx.competition, fx.competition_id,
-                         fx.refs, fx.squad)):
+                         fx.refs, fx.squad, fx.participant_ids, fx.identity_conflict, fx.extra.get("sportradar_ids"))):
                 continuity = old.continuity
+            else:
+                self._tomb(src, fx.id)  # konflikt a oprava sa nesmú zliať do tej istej identity na drôte
         src.entries[fx.id] = _Entry(fx, rev, rev, continuity)
         # Tomb po odstránení ostáva aj po opätovnom pridaní: delta ho pošle ako `removed` a čitateľ
         # zápas pridá nanovo (reset spojitosti). Starý producent ho mazal, takže re-add splynul s updatom.
@@ -287,18 +311,16 @@ class OddsStore:
                     del self._identity[bucket]
 
     def identity_candidates(self, sport: str, live: bool, start: float, refs, now: float,
-                            *, native_ids=()) -> list[tuple[str, str, Fixture]]:
+                            *, native_ids=(), names=()) -> list[tuple[str, str, Fixture]]:
         """Natívne hlavičky zo súbehu, externých ID a kópií natívneho ID v iných prúdoch.
         Zámerne bez filtra veku hlavičky: vypršaná hlavička nesmie skryť čerstvý trh ani rozpor
         v externom ID (konzervatívne – viac kandidátov, menej overení)."""
         with self._lock:
             if self._identity is None:
                 return []
-            keys = set(self._identity.get(("start", sport, live, start), ()))
-            for ref in refs:
-                keys.update(self._identity.get(("ref", live, ref), ()))
-            for bk, fid in native_ids:
-                keys.update(self._identity.get(("native", bk, fid), ()))
+            keys = set()
+            for key in candidate_index_keys(sport, live, start, refs, native_ids, names):
+                keys.update(self._identity.get(key, ()))
             usable = {}
             out = []
             for book, source, fid in keys:

@@ -1366,6 +1366,9 @@ def run():
     # Popisy trhov (A3/WP3.2): labely cez markets.parse musia ostať bytovo rovnaké
     from .label_tests import run as run_labels
     run_labels()
+    # Nezávislé vyhodnotenie identity: zamrznutý korpus, holdout, incident a publikačná brána
+    from .identity_evaluation_tests import run as run_identity_evaluation
+    run_identity_evaluation()
     print("Všetky testy prešli ✅")
 
 

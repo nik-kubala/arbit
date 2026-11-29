@@ -96,6 +96,21 @@ def _happy_path():
     print("publication: overený tip, natívne polia aj kľúč nezávislý od zakladateľa OK")
 
 
+def _different_native_selections_have_distinct_keys():
+    keys = []
+    for market_id, selection_id in (("m/x", "y"), ("m", "x/y")):
+        fixtures = _duo()
+        fx = fixtures["AlphaSK"]
+        market, = fx.markets
+        home, away = market.selections
+        fixtures["AlphaSK"] = replace(fx, markets=(replace(market, id=market_id,
+            selections=(replace(home, id=selection_id), away)),))
+        _, evidence, _, _, sb = _case(fixtures)
+        assert publication.validate(sb, evidence, NOW) is None
+        keys.append(sb.key)
+    assert keys[0] != keys[1]
+
+
 def _swapped_member():
     fixtures = {"AlphaSK": _fixture("AlphaSK", "1", "Alpha One", "Alpha Two", 2.1, 1.8),
                 "BetaSK": _fixture("BetaSK", "2", "Alpha Two", "Alpha One", 2.1, 1.8)}
@@ -136,6 +151,45 @@ def _current_checks():
     assert publication.validate(sb, evidence, NOW, current=lambda b, s, f, n, **kw: (dearer, None, TOKEN)) \
         == "native_price"
     print("publication: aktuálny stav zdroja, token spojitosti, cena a stav trhu OK")
+
+
+def _current_source_namespace():
+    fixtures, evidence, _, _, sb = _case(_duo(), tokens={book: TOKEN for book in _duo()})
+    # V Inspectore môže doplnkový prúd dodať trh pod rovnakým fixture ID. Jeho natívne
+    # mená nemajú právo požičať si overené aliasy prúdu, ktorý dodal hlavičku.
+    leg = sb.legs[0]
+    leg.quote.trace = leg.quote.trace.replace(SOURCE + "|", "other|")
+    def current(book, src, fid, now, *, market_id):
+        return fixtures[book], NOW + 400, TOKEN
+    assert publication.validate(sb, evidence, NOW, current=current) is not None
+    assert not sb.identity_verified
+
+
+def _registry_changes_between_publications():
+    from contextlib import closing
+    from unittest.mock import patch
+    from . import config, main
+    from .ingestion import runtime
+
+    odds = OddsStore(lambda: NOW, identity_index=True)
+    with tempfile.TemporaryDirectory() as td, closing(MatchStore(str(Path(td) / "registry"))) as registry, \
+            patch.object(config, "MATCH_STORE_FILE", str(registry._file)), patch.object(runtime, "STORE", odds), \
+            patch("time.time", return_value=NOW):
+        sources = []
+        for book, fx in _duo().items():
+            odds.apply(Batch(book, SOURCE, "epoch", 0, SNAPSHOT, NOW, Health(True, "up"), fixtures=(fx,)))
+            sources.append(bridge.export(odds, book, False, NOW)[0])
+            for kind, key in (("competition", fx.competition_id), ("participant", "alpha one"),
+                              ("participant", "alpha two")):
+                registry.record_verified_binding(kind, book, SOURCE, fx.sport, key, key,
+                                                 provenance="reviewed fixture", author="test")
+        evidence, allowed = main.evidence_snapshot(), main._publication_guard(600)
+        groups = matcher.resolve_verified(sources, evidence=evidence).confirmed
+        sb, = arbitrage.find_surebets(groups, 100, 1, now=NOW)
+        assert allowed(sb)
+        registry.revoke_verified_binding("participant", "AlphaSK", SOURCE, "tennis", "alpha one",
+                                         author="test", reason="homonym")
+        assert not allowed(sb) and not sb.identity_verified
 
 
 def _bad_proofs():
@@ -185,7 +239,9 @@ def _expiry():
 
 
 def _current_competitors():
-    fixtures, evidence, _, event, _ = _case(_duo())
+    from math import nextafter, inf
+    fixtures = {b: replace(f, start=nextafter(f.start, inf)) for b, f in _duo().items()}
+    fixtures, evidence, _, event, _ = _case(fixtures)
     store = OddsStore(lambda: NOW, identity_index=True)
 
     def snapshot(book, source, *rows, seq=0, usable=True):
@@ -198,6 +254,10 @@ def _current_competitors():
     def coherent():
         return matcher.current_cohort(event, evidence, NOW, store.identity_candidates)
     assert coherent()
+    # Dva rôzne natívne časy sa môžu zaokrúhliť na ten istý Python datetime.
+    other = replace(fixtures["BetaSK"], start=START)
+    inputs = [[_native(fixtures["AlphaSK"], "AlphaSK")], [_native(other, "BetaSK")]]
+    assert not any(len(g.members) > 1 for g in matcher.resolve_verified(inputs, evidence=evidence).confirmed)
     # Rovnaké ceny zostávajú, ale tou istou stávkovkou ponúkaný druhý zápas robí priradenie sporným.
     fx = fixtures["AlphaSK"]
     snapshot("AlphaSK", SOURCE, fx, replace(fx, id="competing"), seq=1)
@@ -209,6 +269,78 @@ def _current_competitors():
     assert not coherent()
     snapshot("AlphaSK", "parallel", seq=1, usable=False)
     assert coherent()
+
+
+def _anchorless_market_carrier():
+    from .match_store import EvidenceSnapshot
+    fixtures = {b: replace(fx, refs={"sportradar": "62001"}) for b, fx in
+                zip(("FortunaSK", "Tipos"), _duo().values())}
+    evidence = EvidenceSnapshot(NOW, True, (), frozenset())
+    sources = [[_native(fx, book, token=TOKEN)] for book, fx in fixtures.items()]
+    groups = matcher.resolve_verified(sources, evidence=evidence).confirmed
+    sb, = arbitrage.find_surebets(groups, 100., 1., now=NOW)
+    leg = next(l for l in sb.legs if l.bookmaker == "FortunaSK")
+    leg.quote.trace = leg.quote.trace.replace(SOURCE + "|", "browser-prematch|")
+    def current(book, src, fid, now, *, market_id):
+        return fixtures[book], NOW + 300, TOKEN
+    assert publication.validate(sb, evidence, NOW, current=current) is None
+    fixtures["FortunaSK"] = replace(fixtures["FortunaSK"], refs={})
+    assert publication.validate(sb, evidence, NOW, current=current) is not None
+
+
+def _disjoint_market_carriers():
+    from .match_store import EvidenceRecord, EvidenceSnapshot
+    fixtures = {b: replace(fx, refs={"x": "42", "y": "73"}) for b, fx in _duo().items()}
+    rows = tuple(EvidenceRecord("external", b, src, "tennis", ns, ns, 1., "namespace audit",
+                                "reviewer", NOW - 1, NOW + 17 if src == "other" else None, None, True) for b in fixtures
+                 for src in (SOURCE, "other") for ns in ("x", "y"))
+    evidence = EvidenceSnapshot(NOW, True, rows, frozenset())
+    group, = matcher.resolve_verified([[_native(fx, b, token=TOKEN)] for b, fx in fixtures.items()],
+                                      evidence=evidence).confirmed
+    sb, = arbitrage.find_surebets([group], 100., 1., now=NOW)
+    for leg in sb.legs:
+        leg.quote.trace = leg.quote.trace.replace(SOURCE + "|", "other|")
+    def current(book, src, fid, now, *, market_id):
+        return fixtures[book], NOW + 300, TOKEN
+    fixtures["AlphaSK"] = replace(fixtures["AlphaSK"], refs={"x": "42"})
+    assert publication.validate(sb, evidence, NOW, current=current) is None
+    assert sb.identity_valid_until == NOW + 17
+    assert publication.validate(sb, evidence, NOW + 17, current=current) == "identity_expired"
+    fixtures["BetaSK"] = replace(fixtures["BetaSK"], refs={"y": "73"})
+    assert publication.validate(sb, evidence, NOW, current=current) is not None
+
+
+def _source_scoped_participant_ids():
+    from .match_store import EvidenceRecord, EvidenceSnapshot
+
+    left = replace(_duo()["AlphaSK"], participant_ids=("10", "20"))
+    right = replace(_duo()["BetaSK"], home="Druhý", away="Prvý", participant_ids=("10", "20"))
+    inputs = [[_native(left, "AlphaSK")], [_native(right, "BetaSK")]]
+    def binding(book, kind, native, canonical):
+        return EvidenceRecord(kind, book, SOURCE, "tennis", native, canonical, 1., "labelled roster",
+                              "reviewer", NOW - 1, None, None, True)
+    comps = [binding(b, "competition", "atp-1", "tournament") for b in ("AlphaSK", "BetaSK")]
+    rows = comps + [binding(b, "participant_id", i, p) for b, i, p in
+                    (("AlphaSK", "10", "p1"), ("AlphaSK", "20", "p2"),
+                     ("BetaSK", "10", "p2"), ("BetaSK", "20", "p1"))]
+    def resolve(data, records):
+        evidence = EvidenceSnapshot(NOW, True, tuple(records), frozenset())
+        return [g for g in matcher.resolve_verified(data, evidence=evidence).confirmed if len(g.members) > 1]
+    assert not resolve(inputs, comps)  # rovnaké čísla nie sú spoločný menný priestor
+    group, = resolve(inputs, rows)
+    assert group.orient == {"AlphaSK:1": "same", "BetaSK:2": "swapped"}
+    assert not resolve(inputs, rows + [binding("BetaSK", "participant", "druhý", "other")])
+    # Konflikt v tretej hlavičke: žiadna z čisto menovej ani čisto ID verzie nemá obe strany,
+    # ale jedna strana podľa mena a druhá podľa ID tvoria presne pôvodnú dvojicu.
+    third = replace(right, id="3", home="New Name", away="New Other")
+    conflicting = rows + [binding("Third", k, raw, canon) for k, raw, canon in (
+        ("participant", "new name", "p1"), ("participant_id", "10", "x"),
+        ("participant", "new other", "y"), ("participant_id", "20", "p2"))]
+    assert not resolve([*inputs, [_native(third, "Third")]], conflicting)
+    both_names = [binding("Third", k, raw, canon) for k, raw, canon in (
+        ("participant", "new name", "p1"), ("participant_id", "10", "p1"),
+        ("participant", "new other", "p1"), ("participant_id", "20", "p2"))]
+    assert not resolve([*inputs, [_native(third, "Third")]], rows + both_names)
 
 
 def _tracking():
@@ -238,9 +370,15 @@ def _tracking():
 
 def run() -> None:
     _happy_path()
+    _different_native_selections_have_distinct_keys()
     _swapped_member()
     _current_checks()
+    _current_source_namespace()
+    _anchorless_market_carrier()
+    _disjoint_market_carriers()
+    _registry_changes_between_publications()
     _bad_proofs()
     _expiry()
     _current_competitors()
+    _source_scoped_participant_ids()
     _tracking()

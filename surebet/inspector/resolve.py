@@ -63,12 +63,13 @@ class Resolution:
 @dataclass(slots=True)
 class Authority:
     """Víťazná kópia zápasu (`market_id=None` = hlavička) alebo jedného trhu – pre bodovú kontrolu."""
-    fixture: Fixture | None = None                  # zložený zápas, presne ako ide do arbitráže
+    fixture: Fixture | None = None                  # pôvodná hlavička prúdu, ktorému patrí vybraný trh
     stream: Stream | None = None                    # nosič: hlavička zápasu alebo trh
     market: Market | None = None
     deadline: float | None = None                   # platnosť nosiča; hlavička a trh ju majú vlastnú
     token: tuple | None = None
     reason: str | None = None                       # prečo autorita nie je
+    composite: Fixture | None = None                # zjednotená ponuka pre kontrolu kolízií trhov
 
 
 def _ident(fx: Fixture) -> tuple:
@@ -201,10 +202,12 @@ def authority(fid: str, entries: list[tuple[Stream, Fixture]], market_id: str | 
         if market is None:
             return Authority(fixture=res.fixture, reason="market_missing")
         stream_id, deadline = res.origin.get(market_id, (res.header, res.deadline))
-    stream = next((s for s, _fx in entries if s.id == stream_id), None)
-    if stream is None:                              # hlavička aj pôvod trhu sú vždy nosiče
+    carrier = next(((s, fx) for s, fx in entries if s.id == stream_id), None)
+    if carrier is None:
         return Authority(fixture=res.fixture, reason="no_stream")
-    return Authority(res.fixture, stream, market, deadline, (stream.view.fixture_tokens or {}).get(fid))
+    stream, native = carrier
+    return Authority(native, stream, market, deadline, (stream.view.fixture_tokens or {}).get(fid),
+                     composite=res.fixture)
 
 
 def resolve(streams: list[Stream], memo: dict | None = None, gone: Gone | None = None) -> dict[str, Resolution]:

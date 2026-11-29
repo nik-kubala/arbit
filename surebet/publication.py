@@ -68,12 +68,14 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
         start = sb.event.start
         if start is None or start.utcoffset() is None or not math.isfinite(start.timestamp()):
             return "event_invalid"
-        if start.timestamp() <= now:
+        kickoff = sb.event.native_start if sb.event.native_start is not None else start.timestamp()
+        if kickoff <= now:
             return "started"
-        limits.append(start.timestamp())
+        limits.append(kickoff)
     decisions: dict = {}
+    contexts = set(proof.contexts) if current is not None else None
     for leg in sb.legs:
-        why, more = _leg(sb, leg, native_map, evidence, now, max_age, current, decisions)
+        why, more = _leg(sb, leg, native_map, evidence, now, max_age, current, decisions, contexts)
         if why:
             return why
         limits.extend(more)
@@ -107,7 +109,7 @@ def _registry_until(proof) -> float | None:
     return min(limits) if limits else None
 
 
-def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, current, decisions: dict):
+def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, current, decisions: dict, contexts):
     """(dôvod odmietnutia | None, limity platnosti)."""
     q = leg.quote
     if q is None:
@@ -153,14 +155,14 @@ def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, curre
         return "native_missing", ()                  # dôkaz bez kurzov nemá čím dosvedčiť pôvod
     if current is not None:
         why, more = _current(native, q, src, market_id, selection_id, key, leg.outcome,
-                             orientation, evidence, now, max_age, current, decisions)
+                             orientation, contexts, evidence, now, max_age, current, decisions)
         if why:
             return why, ()
         limits.extend(more)
     return None, tuple(limits)
 
 
-def _current(native, q, src, market_id, selection_id, key, outcome, orientation, evidence,
+def _current(native, q, src, market_id, selection_id, key, outcome, orientation, contexts, evidence,
              now: float, max_age: float | None, current, decisions: dict):
     """Aktuálny stav zdroja: hlavička, spojitosť, trh a výber v poradí strán aktuálneho zápasu."""
     hit = current(q.bookmaker, src, q.ref, now, market_id=market_id)
@@ -181,7 +183,7 @@ def _current(native, q, src, market_id, selection_id, key, outcome, orientation,
     why = bridge._fixture_reason(fx, now)
     if why:
         return f"native_{why}", ()
-    head = bridge.native_event(fx, *native.identity_source)
+    head = bridge.native_event(fx, q.bookmaker, src)
     if head is None or head.identity_conflict:
         return "native_header", ()
     if fx.id != q.ref or fx.live != native.live or fx.sport != native.sport:
@@ -197,11 +199,12 @@ def _current(native, q, src, market_id, selection_id, key, outcome, orientation,
     score = matcher._norm_score(head.score)
     if head.live and score is not None and (score[::-1] if rel == "swapped" else score) != matcher._norm_score(native.score):
         return "native_header", ()
+    contexts.intersection_update(present.contexts)
+    if not contexts:
+        return "carrier_unverified", ()
+    limits.extend(record.valid_until for record in present.records if record.valid_until is not None)
     flip = rel != orientation                        # skupina -> natívny člen -> aktuálny stav
     ckey, cout = (swapped_key(key), swapped_outcome(key, outcome)) if flip else (key, outcome)
-    market = next((m for m in fx.markets if m.id == market_id), None)
-    if market is None:
-        return "native_missing", ()
     rows = decisions.get((q.bookmaker, src, q.ref))
     if rows is None:
         rows = decisions[(q.bookmaker, src, q.ref)] = {r[0].id: r for r in bridge._decide(fx, now)}
@@ -212,6 +215,7 @@ def _current(native, q, src, market_id, selection_id, key, outcome, orientation,
         return f"native_{row[2]}", ()
     if row[1] != ckey:
         return "native_semantics", ()
+    market = row[0]
     selection = next((s for s in market.selections if s.id == selection_id), None)
     if selection is None:
         return "native_missing", ()

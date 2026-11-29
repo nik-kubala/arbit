@@ -229,11 +229,15 @@ class Tracker:
         tr = self.tracks.get(key)
         if tr is None or tr.removed_at is not None:
             back = tr is not None
+            previous = tr.fx if back else None
             tr = self.tracks[key] = Track(fx, t, raw_at=t) if not back else replace(
                 tr, fx=fx, removed_at=None, removed_why=None, raw_at=t)
             self.version += 1
             self._emit("event_new", t, bk, src, fx, rs=rs, msg="znovu v ponuke" if back else
                        f"{len(fx.markets)} trhov")
+            if previous is not None:
+                # Poznáme len rozdiel dvoch snímok. Chýbajúci trh nesmie ožiť zo staršej kópie iného prúdu.
+                self._diff(tr, previous, fx, bk, src, t, rs=True)
             return
         old, tr.fx, tr.raw_at = tr.fx, fx, t
         self._diff(tr, old, fx, bk, src, t, rs)

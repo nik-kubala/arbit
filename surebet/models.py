@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -54,6 +55,9 @@ class Event:
     identity_source: tuple[str, str] | None = None   # (stávkovka, zdrojový prúd) – presná natívna identita mosta
     identity_proof: object | None = None             # dôkaz overenej skupiny (matcher.EventIdentityProof)
     identity_conflict: bool = False   # stávkovka uvádza viac rôznych externých ID – natívna identita je nejednoznačná
+    participant_ids: tuple[str | None, str | None] | None = None  # v poradí tohto natívneho prúdu
+    identity_extra_refs: tuple[tuple[str, str], ...] = ()  # konkurenčné tvrdenia; iba pre veto
+    native_start: float | None = None  # presný Unix čas zo zdroja, datetime má iba mikrosekundy
 
     def add_quote(self, market: str, outcome: str, quote: Quote) -> None:
         self.markets.setdefault(market, {}).setdefault(outcome, []).append(quote)
@@ -154,7 +158,7 @@ def _verified_key(sb: Surebet) -> str | None:
     for leg in sb.legs:
         q = leg.quote
         raw = (q.trace or "").split("|") if q is not None else ()
-        if q is None or not q.ref or len(raw) != 3 or not raw[1] or not raw[2]:
+        if q is None or not q.ref or len(raw) != 3 or not all(raw):
             return None
-        legs.append(f"{book_family(leg.bookmaker)}@{leg.bookmaker}:{q.ref}/{raw[1]}/{raw[2]}")
-    return f"{prefix}{instance}|{_strategy(sb.market)}|{'+'.join(sorted(legs))}"
+        legs.append((book_family(leg.bookmaker), leg.bookmaker, raw[0], q.ref, raw[1], raw[2]))
+    return prefix + json.dumps((instance, _strategy(sb.market), sorted(legs)), separators=(",", ":"))

@@ -150,11 +150,14 @@ def native_event(fx: Fixture, bookmaker: str, source: str) -> Event | None:
     if not fx.sport or not fx.home or not fx.away or fx.start is None:
         return None
     ids = () if bookmaker != "FortunaSK" else (fx.extra.get("sportradar_ids") or ())
+    invalid_ids = not isinstance(ids, (tuple, list)) or any(type(i) not in (str, int) for i in ids)
+    extras = tuple(("sportradar", str(i)) for i in ids if type(i) in (str, int)
+                   and str(i) != fx.refs.get("sportradar")) if isinstance(ids, (tuple, list)) else ()
     return Event(id=f"{bookmaker}:{fx.id}", sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
-                 start=datetime.fromtimestamp(fx.start, tz=timezone.utc), live=fx.live, score=fx.score,
+                 start=datetime.fromtimestamp(fx.start, tz=timezone.utc), native_start=fx.start, live=fx.live, score=fx.score,
                  clock=fx.clock, competition_id=fx.competition_id, refs=dict(fx.refs), squad=fx.squad,
-                 start_real=True, identity_source=(bookmaker, source),
-                 identity_conflict=len({str(i) for i in ids}) > 1)
+                 start_real=True, identity_source=(bookmaker, source), participant_ids=fx.participant_ids,
+                 identity_extra_refs=extras, identity_conflict=fx.identity_conflict or invalid_ids or bool(extras))
 
 
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,

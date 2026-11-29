@@ -10,7 +10,6 @@ vrstvu -> prah; prázdne = čisto tieň. Odchýlka nad prahom demotuje príleži
 from __future__ import annotations
 
 import math
-import statistics
 
 from .models import Quote
 
@@ -55,12 +54,15 @@ def shadow(ev, fam=None) -> dict | None:
     probs = {f: {o: (1 / best[f][o]) / inv[f] for o in outcomes} for f in books}
     max_dev = max_log = 0.0
     for o in outcomes:
-        for f in books:
-            rest = [probs[g][o] for g in books if g != f]
-            ref = statistics.median(rest) if rest else probs[f][o]
-            max_dev = max(max_dev, abs(probs[f][o] - ref))
-            if 0 < probs[f][o] < 1 and 0 < ref < 1:      # pri hrane sa logit blíži ±nekonečnu
-                max_log = max(max_log, abs(math.log(probs[f][o] / (1 - probs[f][o]))
+        # Medián po vynechaní i: v raz zoradenom poli preskoč jeho pozíciu.
+        ordered = sorted(probs[f][o] for f in books)
+        lo, hi = (len(ordered) - 2) // 2, (len(ordered) - 1) // 2
+        for i, p in enumerate(ordered):
+            a = ordered[lo + (i <= lo)]
+            ref = a if lo == hi else (a + ordered[hi + (i <= hi)]) / 2
+            max_dev = max(max_dev, abs(p - ref))
+            if 0 < p < 1 and 0 < ref < 1:
+                max_log = max(max_log, abs(math.log(p / (1 - p))
                                            - math.log(ref / (1 - ref))))
     return {"market": market, "stratum": f"{ev.sport}|{'live' if ev.live else 'prematch'}|{len(books)}",
             "books": books, "max_dev": round(max_dev, 6), "max_log": round(max_log, 6),

@@ -45,6 +45,7 @@ Inkrementálny scanner (prepočet len zmenených zápasov, kontrola proti plném
 
 Scanner aj Inspector vyžadujú [overenú identitu zápasu](docs/verified-event-identity.md). Bez
 inicializovaného registra a dostatočných dôkazov zbierajú dáta ďalej, ale nevytvárajú akčné tipy.
+Čo presne bráni falošnej zhode Niké/Fortuna a kedy zanikne povolenie použiť konkrétny kurz, ukazuje [regresia publikačnej brány](docs/identity-validation-report.md).
 
 ## Telegram bot
 

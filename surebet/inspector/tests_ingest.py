@@ -157,10 +157,12 @@ def test_fleet_union_availability_and_recovery() -> None:
     da, db = DevSource(clock), DevSource(clock)
     da.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0), _totals(2.5, 1.9, 1.9)], clock(), complete=False)])
     db.publish("BookA", "pre", [_fx("e1", [_totals(3.5, 2.2, 1.6)], clock(), complete=False)])
-    code, out = fleet.receive("srvA", _env(batches=[_batch(da, "BookA", "pre")]))
+    initial = _batch(da, "BookA", "pre")
+    code, out = fleet.receive("srvA", _env(batches=[initial]))
     assert code == 200 and out["results"][0]["status"] == "applied", out
-    assert out["cursors"] == [{"bookmaker": "BookA", "source": "pre", "epoch": da.store.id, "seq": 1,
-                               "resync": False}]
+    ack, = out["cursors"]
+    assert not ack["resync"] and (ack["bookmaker"], ack["source"], ack["epoch"], ack["seq"]) == (
+        "BookA", "pre", initial["epoch"], initial["seq"])
     assert fleet.receive("srvB", _env(batches=[_batch(db, "BookA", "pre")]))[0] == 200
     # dva servery tej istej stávkovky: oddelené prúdy (inšpekcia), zjednotený zápas = zjednotenie trhov
     ids = sorted(v.source for v in hub.lane("BookA").store.sources("BookA"))
@@ -218,8 +220,7 @@ def test_fleet_union_availability_and_recovery() -> None:
     da.publish("BookA", "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0), _totals(2.5, 1.9, 1.9)], clock(), complete=False)])
     cur = (out["cursors"][0]["epoch"], out["cursors"][0]["seq"])
     code, out = fleet.receive("srvA", _env(run="r2", batches=[_batch(da, "BookA", "pre", cur)]))
-    assert out["results"][0]["status"] == "applied" and hub.lane("BookA").store.sources("BookA")[0].counters[
-        "snapshots"] == 1                                         # beh sa zmenil, snapshot netreba
+    assert out["results"][0]["status"] == "applied" and not out["cursors"][0]["resync"]
     assert {s.id: s.available for s in hub.streams("BookA")}["srvA/main/pre"]
 
     # stratená dávka: ďalšia nenadväzuje (after) -> odmietnutá, kurzor žiada snímku; nečitateľná dávka rovnako
@@ -277,7 +278,8 @@ def test_lane_capacity_released_after_forget() -> None:
         return out
 
     def want_cursor(bk):
-        return {"bookmaker": bk, "source": "pre", "epoch": devs[bk].store.id, "seq": 1, "resync": False}
+        batch = _batch(devs[bk], bk, "pre")
+        return {"bookmaker": bk, "source": "pre", "epoch": batch["epoch"], "seq": batch["seq"], "resync": False}
 
     for bk, dev in devs.items():
         dev.publish(bk, "pre", [_fx("e1", [_x12(2.0, 3.0, 4.0)], clock(), complete=False)])
@@ -292,7 +294,8 @@ def test_lane_capacity_released_after_forget() -> None:
     assert hub.feed("BookA", None, 10)
     # miesto sa uvoľnilo: nová stávkovka prejde; vrátený starý kurzor neplatí -> gap, potom snímka
     assert send("BookC")["results"][0]["status"] == "applied"
-    back = send("BookA", (devs["BookA"].store.id, 1))
+    previous = want_cursor("BookA")
+    back = send("BookA", (previous["epoch"], previous["seq"]))
     assert back["results"][0]["status"] == "gap" and back["results"][0]["resync"], back
     assert {c["bookmaker"]: c for c in back["cursors"]}["BookA"] == {
         **want_cursor("BookA"), "epoch": None, "seq": None, "resync": True}

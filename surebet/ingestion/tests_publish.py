@@ -123,6 +123,10 @@ def test_publisher() -> None:
             assert e.status == 409 and e.code == "instance_conflict"
         clock.t += STALE_SEC + 1
         assert pub3.step() == 1
+        # Po odmlke už export nepredĺži platnosť starého kurzu: pred skúškou medzery zosúlaď živý stav.
+        dev.publish("BookA", "pre", [_fx("e1", [_x12(2.6, 3.0, 4.0)], clock())])
+        pub3.step()
+        assert pub3.streams[("BookA", "pre")].cursor == _head(dev) and dash.view()["srvA/main/pre"].usable
 
         # reštart dashboardu (prázdna pamäť): publisher pošle deltu, dostane medzeru, potom snímku
         dash.close()

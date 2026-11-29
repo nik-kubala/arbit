@@ -1,0 +1,41 @@
+{
+ "schema": "surebet-identity-eval-incident/1",
+ "provenance": "Hand-labelled native fixture -> instance from surebet-scanner-evidence/nike-arbitrage-identity-20261128/REPORT.md (membership verified by native IDs, not by resolver output or profit). Replay bodies are the byte-identical retained proof; this file adds no production traffic.",
+ "replay_sha256": "3ec1dc47e2e07156d4acc4afd718a6a2ab392ffc90197ae256b70d41f44a4db7",
+ "fixtures": [
+  {"book": "FortunaSK", "fixture": "ufo:mtch:1y3-0be", "home": "Telford", "away": "South Shields",
+   "sides": ["telford", "south shields"], "instance": "I:telford", "league": "6. Anglicko - sever",
+   "competition_id": "ufo:tour:00-03t"},
+  {"book": "FortunaSK", "fixture": "ufo:mtch:1y3-0bb", "home": "Oxford City", "away": "Southport",
+   "sides": ["oxford city", "southport"], "instance": "I:oxford", "league": "6. Anglicko - sever",
+   "competition_id": "ufo:tour:00-03t"},
+  {"book": "NikeSK", "fixture": "1016241373", "home": "Oxford City", "away": "Southport",
+   "sides": ["oxford city", "southport"], "instance": "I:oxford", "league": "Anglicko VI. liga Sever",
+   "competition_id": "7664"},
+  {"book": "NikeSK", "fixture": "1016241376", "home": "Telford", "away": "South Shields",
+   "sides": ["telford", "south shields"], "instance": "I:telford", "league": "Anglicko VI. liga Sever",
+   "competition_id": "7664"}
+ ],
+ "evidence": [
+  {"kind": "competition", "book": "FortunaSK", "source": "prematch", "sport": "soccer",
+   "native": "ufo:tour:00-03t", "canonical": "eng-six-north"},
+  {"kind": "competition", "book": "NikeSK", "source": "prematch", "sport": "soccer",
+   "native": "7664", "canonical": "eng-six-north"},
+  {"kind": "participant", "book": "FortunaSK", "source": "prematch", "sport": "soccer",
+   "native": "telford", "canonical": "telford"},
+  {"kind": "participant", "book": "FortunaSK", "source": "prematch", "sport": "soccer",
+   "native": "south shields", "canonical": "south shields"},
+  {"kind": "participant", "book": "FortunaSK", "source": "prematch", "sport": "soccer",
+   "native": "oxford city", "canonical": "oxford city"},
+  {"kind": "participant", "book": "FortunaSK", "source": "prematch", "sport": "soccer",
+   "native": "southport", "canonical": "southport"},
+  {"kind": "participant", "book": "NikeSK", "source": "prematch", "sport": "soccer",
+   "native": "telford", "canonical": "telford"},
+  {"kind": "participant", "book": "NikeSK", "source": "prematch", "sport": "soccer",
+   "native": "south shields", "canonical": "south shields"},
+  {"kind": "participant", "book": "NikeSK", "source": "prematch", "sport": "soccer",
+   "native": "oxford city", "canonical": "oxford city"},
+  {"kind": "participant", "book": "NikeSK", "source": "prematch", "sport": "soccer",
+   "native": "southport", "canonical": "southport"}
+ ]
+}

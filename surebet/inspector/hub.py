@@ -32,7 +32,7 @@ from ..arbitrage import BOOK_FAMILY
 from ..ingestion import bridge, coverage, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
-from ..ingestion.store import Applied, OddsStore, SourceView, identity_index_keys
+from ..ingestion.store import Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
 from . import resolve
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB, History
@@ -131,7 +131,7 @@ class Snapshot:
             self._points[bookmaker] = points
         return self._points[bookmaker].get(fid, ())
 
-    def candidates(self, sport, live, start, refs, native_ids):
+    def candidates(self, sport, live, start, refs, native_ids, names=()):
         if self._index is None:
             self._index = defaultdict(dict)
             for book in self.views:
@@ -142,8 +142,7 @@ class Snapshot:
                     for fx in st.view.fixtures:
                         for key in identity_index_keys(book, fx):
                             self._index[key][(book, st.id, fx.id)] = fx
-        keys = [("start", sport, live, start), *(("ref", live, r) for r in refs),
-                *(("native", bk, fid) for bk, fid in native_ids)]
+        keys = candidate_index_keys(sport, live, start, refs, native_ids, names)
         seen = set()
         for key in keys:
             for ident, fx in self._index.get(key, {}).items():
@@ -167,6 +166,12 @@ class Snapshot:
                                  Hub._gone(self.lanes[bookmaker], bookmaker))
         if auth.stream is None or auth.stream.id != source:
             return None
+        if auth.composite is not auth.fixture:
+            if bridge._fixture_reason(auth.composite, self.now):
+                return None
+            if market_id is not None and not any(m.id == market_id and key and not why
+                    for m, key, why, _ in bridge._decide(auth.composite, self.now)):
+                return None
         return auth.fixture, auth.deadline, auth.token
 
 
@@ -592,9 +597,9 @@ class Hub:
         with self.snapshot(now) as snap:
             return snap.current(bookmaker, source, fixture_id, market_id)
 
-    def identity_candidates(self, sport, live, start, refs, now, *, native_ids=()):
+    def identity_candidates(self, sport, live, start, refs, now, *, native_ids=(), names=()):
         with self.snapshot(now) as snap:
-            yield from snap.candidates(sport, live, start, refs, native_ids)
+            yield from snap.candidates(sport, live, start, refs, native_ids, names)
 
     @staticmethod
     def _gone(ln: Lane, bookmaker: str):
