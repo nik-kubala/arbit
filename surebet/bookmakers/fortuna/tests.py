@@ -1424,6 +1424,8 @@ def test_sport_ids_and_build_from_config():
     assert cfg.tournaments == tuple(config.FORTUNA_TOURNAMENTS)
     assert cfg.overview_batch == config.FORTUNA_OVERVIEW_BATCH and cfg.adaptive == config.FORTUNA_ADAPTIVE
     assert (http.lane, http.max_in_flight) == ("prematch", config.FORTUNA_WORKERS)
+    assert http.rate.authorized is False and http.rate.hard == 1.0 / config.FORTUNA_MIN_INTERVAL
+    assert "adaptive_rate" in http.stats()
     if config.FORTUNA_LIVE:
         live = adapter._live
         assert (live.http.lane, live.max_fixtures) == ("live", config.FORTUNA_LIVE_MAX_FIXTURES)
@@ -1433,6 +1435,19 @@ def test_sport_ids_and_build_from_config():
     else:
         assert adapter._live is None
     json.dumps(adapter.status())
+    saved_rate = (config.FORTUNA_INITIAL_RPS, config.FORTUNA_ADAPTIVE_CEILING_RPS,
+                  config.FORTUNA_HARD_MAX_RPS, config.FORTUNA_RATE_WINDOW_SEC, config.FORTUNA_RATE_STATE)
+    try:
+        config.FORTUNA_INITIAL_RPS = 2.0
+        config.FORTUNA_ADAPTIVE_CEILING_RPS = 3.0
+        config.FORTUNA_HARD_MAX_RPS = 3.0
+        config.FORTUNA_RATE_WINDOW_SEC = 120.0
+        config.FORTUNA_RATE_STATE = None
+        opted = build()._engine.http.rate
+        assert opted.authorized and (opted.initial, opted.ceiling, opted.hard, opted.window) == (2.0, 3.0, 3.0, 120.0)
+    finally:
+        (config.FORTUNA_INITIAL_RPS, config.FORTUNA_ADAPTIVE_CEILING_RPS,
+         config.FORTUNA_HARD_MAX_RPS, config.FORTUNA_RATE_WINDOW_SEC, config.FORTUNA_RATE_STATE) = saved_rate
 
 # ------------------------------------------------------------------ scanner: migrované testy providera
 

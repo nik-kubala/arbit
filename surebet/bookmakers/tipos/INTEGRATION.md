@@ -227,8 +227,14 @@ nesedia s typom 29), 33 (odd/even), 173 (presný počet setov – interval v set
 # .env
 BOOKMAKERS=tipos          # vypne starší zberač TIPOS_FEED (INFO.replaces = ext:tipos)
 TIPOS_CYCLE_SEC=180       # odstup začiatkov úplných PRE-MATCH prechodov (s)
-TIPOS_MIN_INTERVAL=1.0    # min. odstup požiadaviek v každom pruhu (s)
+TIPOS_MIN_INTERVAL=1.0    # min. odstup požiadaviek v každom pruhu (s); nominál aj tvrdý strop
+TIPOS_INITIAL_RPS=        # štart adaptívneho tempa; prázdne = 1/TIPOS_MIN_INTERVAL a bez rastu
+TIPOS_ADAPTIVE_CEILING_RPS=  # prevádzkový strop rastu (≤ TIPOS_HARD_MAX_RPS)
+TIPOS_HARD_MAX_RPS=       # explicitné povolenie vyššieho stropu; bez neho sa tempo nezvýši
+TIPOS_RATE_WINDOW_SEC=    # hodnotiace okno 60–3600 s, predvolene 900
+TIPOS_RATE_STATE=native_rate.json   # stav tempa/backoffu podľa zdroja a pruhu (CWD služby)
 TIPOS_LIVE_SEC=3          # LIVE zoznam každé 3 s; 0 = LIVE sa nezbiera (Coverage.gaps)
+# LIVE má vlastný pruh a vlastný envelope: TIPOS_LIVE_INITIAL_RPS/_ADAPTIVE_CEILING_RPS/_HARD_MAX_RPS/_RATE_WINDOW_SEC
 
 python -m surebet.ingestion serve                  # samostatný zber + export /odds/v1 (BOOKMAKERS z .env)
 python -m surebet.main                             # scanner so zberom v tom istom procese
@@ -239,6 +245,8 @@ python .omp/skills/bookmaker-integration/scripts/check_integration.py tipos
 ```
 
 Voľby sú aj v paneli (`web.py` `SETTINGS`); zmena vyžaduje reštart procesu.
+
+**Dávkový PREMATCH a LIVE sú oddelené pruhy.** PREMATCH robí jeden úplný prechod ponukou (katalóg + stránkované `GetWebStandardEvents`) raz za `TIPOS_CYCLE_SEC`; nominál je 1/s (`TIPOS_MIN_INTERVAL`) a čas prechodu sa meria ako tlak len vtedy, keď skutočne prekročí `TIPOS_CYCLE_SEC` (vtedy hrozí starnutie kurzov). LIVE zoznam má vlastný `PoliteHTTP` pruh s vlastným počiatočným/stropným tempom; tlak sa hlási, keď odpoveď prekročí svoj `TIPOS_LIVE_SEC`/`HUB_LIST_SEC` interval. Žiadna umelá požiadavka sa nepridáva. Bez explicitných `TIPOS_*_HARD_MAX_RPS`/`_INITIAL_RPS`/`_ADAPTIVE_CEILING_RPS` zostáva `current == initial == hard` a platí pôvodné spomalenie/obnova (každé zlyhanie zdvojnásobí odstup, po 20 úspechoch 0,8× k nominálu; 429/503 podľa Retry-After); regulátor vtedy môže len spomaliť pri skoku p95. S explicitným envelope sa tempo zvýši až po dvoch zdravých tlakových oknách (≥20 vzoriek, ≥98 % úspešnosť, ≥80 % využitie, ≥50 % vzoriek s tlakom), najviac +15 %/+0,5 rps; po zdravom vyťaženom okne sa najprv vráti k `initial_rps`. Zníži sa o 25 % po 3 prechodných chybách, pri ≥5 % chýb v okne alebo skoku p95 nad `max(1,8× základňa, základňa + 150 ms)`. `current`, `ceiling`, `backoff`, základňa latencie a história sú v `TIPOS_RATE_STATE` podľa zdroja a pruhu a prežijú reštart; metriky sú v `status()["http"]["prematch"]["adaptive_rate"]` (LIVE pruh v `["live"]`). 401/403/407 a explicitná výzva sú fail closed (aj bez STOP súboru), 429 zostáva terminálne len s nasadeným `SUREBET_NATIVE_STOP_FILE`.
 
 ## Ladenie
 

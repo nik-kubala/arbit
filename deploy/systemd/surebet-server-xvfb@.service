@@ -27,7 +27,6 @@ ProtectHome=yes
 # Súkromné /tmp zdieľa prehliadač a VNC tej istej inštancie (JoinsNamespaceOf=); X socket nie je v /tmp hostiteľa.
 PrivateTmp=yes
 ReadWritePaths=/var/lib/surebet-server/x11
-MemoryMax=1G
 MemorySwapMax=0
 CPUWeight=20
 LogRateLimitIntervalSec=30s

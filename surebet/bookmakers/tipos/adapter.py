@@ -164,8 +164,17 @@ class TiposAdapter(Adapter):
                 wake.clear()
 
     # ------------------------------------------------------------------ PRE-MATCH
+    def _pressure(self, lane: str, elapsed: float, target: float, pending: int = 0,
+                  overdue: int = 0) -> None:
+        """Pruh nestíhal svoj nominálny interval = skutočný tlak na čerstvosť (nič sa neloguje)."""
+        http = getattr(self.client, lane, None)
+        setter = getattr(http, "set_demand", None)
+        if setter is not None:
+            setter(elapsed > target, pending=pending, overdue=overdue)
+
     def cycle(self) -> None:
         """Jeden úplný prechod ponukou (v testoch sa volá priamo)."""
+        started = self.clock()
         cats, _ = self.client.categories()
         sports = {str(c["Base"]["Id"]): str(c["Base"].get("Name") or "") for c in cats
                   if not c.get("IsVirtual") and (c.get("Base") or {}).get("Id")}
@@ -199,6 +208,10 @@ class TiposAdapter(Adapter):
             self._pass_errors, self._pass_failed = self._pass_failed, {}
             # „ani jeden šport“ sa počíta z katalógu TOHTO prechodu: ďalší prechod môže katalóg zmeniť
             self._pass_all_failed = bool(self._pass_errors) and len(self._pass_errors) >= len(sports)
+            now = self.clock()
+            pending = sum(d[2] for d in self._declared.values())
+            overdue = sum(1 for it in items.values() if now - it.confirmed_at > self.cycle_sec)
+        self._pressure("http", now - started, self.cycle_sec, pending, overdue)
 
     def _sport(self, sport: str) -> None:
         for attempt in (0, 1):
@@ -281,7 +294,8 @@ class TiposAdapter(Adapter):
 
     # ------------------------------------------------------------------ LIVE: zoznam
     def poll(self) -> None:
-        """Jedna odpoveď GetLiveEventsWL = úplný zoznam LIVE zápasov (objavovanie + hlavné trhy ako náhrada)."""
+        """Jedna odpoveď GetLiveEventsWL = úplný zoznam LIVE zápasov (objavenie + hlavné trhy ako náhrada)."""
+        started, target = self.clock(), self._list_every()
         sports, at = self.client.live()
         listed = {str(e.get("ID")): (str(s.get("ID")), e, at) for s in sports for e in s.get("Events") or ()}
         with self._lock:
@@ -292,6 +306,9 @@ class TiposAdapter(Adapter):
             self._live_sports = len(sports)
             self._polls += 1
             self._poll_at = at
+            now = self.clock()
+            pending = sum(1 for fid in self._list if self._usable(fid, now) is None)
+        self._pressure("live_http", self.clock() - started, target, pending=pending)
 
     def _lagging(self, listed: dict, at: float) -> list[str]:
         """Pod zámkom. Zápasy, ktorých detail nesedí so zoznamom (kurz, stav zápasu/typu/detailu/kurzu, chýbajúci
@@ -663,8 +680,16 @@ def build() -> TiposAdapter:
     from ...ingestion.transport.http import PoliteHTTP
 
     def http(lane: str, timeout: float) -> PoliteHTTP:
+        live = lane == "live"
         return PoliteHTTP(api.BASE, api.HEADERS, name="tipos", min_interval=config.TIPOS_MIN_INTERVAL, lane=lane,
-                          timeout=timeout, max_in_flight=1)
+                          timeout=timeout, max_in_flight=1,
+                          rate_initial_rps=(config.TIPOS_LIVE_INITIAL_RPS if live else config.TIPOS_INITIAL_RPS),
+                          rate_adaptive_ceiling_rps=(config.TIPOS_LIVE_ADAPTIVE_CEILING_RPS if live
+                                                     else config.TIPOS_ADAPTIVE_CEILING_RPS),
+                          rate_hard_max_rps=(config.TIPOS_LIVE_HARD_MAX_RPS if live else config.TIPOS_HARD_MAX_RPS),
+                          rate_window_sec=(config.TIPOS_LIVE_RATE_WINDOW_SEC if live
+                                           else config.TIPOS_RATE_WINDOW_SEC),
+                          rate_state=config.TIPOS_RATE_STATE)
 
     live_http = http("live", 10) if config.TIPOS_LIVE_SEC > 0 else None
     hub = functools.partial(signalr.connect, live_http) if live_http is not None else None

@@ -406,7 +406,8 @@ class OddsStore:
     def _token(self, src: _Source, entry: _Entry) -> tuple[str, int, int]:
         return self.id, src.continuity, entry.continuity
 
-    def sources(self, bookmaker: str | None = None, now: float | None = None) -> list[SourceView]:
+    def sources(self, bookmaker: str | None = None, now: float | None = None,
+                *, fixtures: bool = True) -> list[SourceView]:
         with self._lock:
             now = self._clock() if now is None else now
             out = []
@@ -417,11 +418,12 @@ class OddsStore:
                 out.append(SourceView(
                     src.bookmaker, src.source, usable, src.health.state if usable or not src.gap else "gap",
                     reasons, now - src.received if src.received else None,
-                    tuple(e.fixture for e in src.entries.values()), src.coverage, dict(src.counters),
+                    tuple(e.fixture for e in src.entries.values()) if fixtures else (),
+                    src.coverage, dict(src.counters),
                     tuple(src.rejects), src.epoch, src.seq,
                     src.received + src.health.ttl if src.received else None,
                     {fid: self._token(src, entry) for fid, entry in src.entries.items()}
-                    if self._identity is not None and usable else None))
+                    if fixtures and self._identity is not None and usable else None))
             return out
 
     def needs_snapshot(self, bookmaker: str, source: str) -> bool:

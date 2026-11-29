@@ -105,6 +105,11 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, arb.state())
             if path == "/api/ops":
                 return self._json(200, hub.ops_view())
+            if path == "/api/quality/history":
+                minutes = _num(q, "minutes", 60)
+                if minutes not in (15, 60, 360, 1440):
+                    return self._json(400, {"error": "minutes"})
+                return self._json(200, hub.quality_history(minutes))
             if path == "/api/host":
                 return self._json(200, hub.host_view())
             if path == "/api/stream":

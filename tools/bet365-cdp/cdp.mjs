@@ -67,13 +67,17 @@ export class Session {
     });
   }
   send(method, params = {}, timeout = 15000) {
-    if (this.closed) return Promise.reject(new Error('Karta nie je pripojená'));
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN)
+      return Promise.reject(Object.assign(new Error('Karta nie je pripojená'), {code: 'CDP_NOT_SENT'}));
     const id = ++this.id;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.wait.delete(id); reject(new Error(method + ': bez odpovede')); }, timeout);
       this.wait.set(id, {resolve, reject, timer});
       try { this.ws.send(JSON.stringify({id, method, params})); }
-      catch (e) { this.wait.delete(id); clearTimeout(timer); reject(e); }
+      catch (e) {
+        this.wait.delete(id); clearTimeout(timer);
+        reject(Object.assign(new Error('Príkaz CDP nebol odoslaný', {cause: e}), {code: 'CDP_NOT_SENT'}));
+      }
     });
   }
   close() { try { this.ws?.close(); } catch (_) {} this.closed = true; }

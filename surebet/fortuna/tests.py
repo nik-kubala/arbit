@@ -294,12 +294,12 @@ def test_http_client() -> None:
     # Retry-After ako HTTP dátum
     when = datetime.fromtimestamp(clock.t + 300, tz=timezone.utc)
     assert 299 <= retry_after(format_datetime(when, usegmt=True), clock.t) <= 301
-    # 403: zastaví všetko na block_pause, neobchádza sa
+    # 403: terminálne odmietnutie, zostane blokované aj po uplynutí prechodnej pauzy.
     h, s = http([FakeResp(403)])
     assert h.get("/x").error == "blocked" and h.paused() and h.stats()["pause_reason"].startswith("HTTP 403")
-    assert h.get("/y").error == "paused" and len(s.calls) == 1
-    # timeout, spojenie, 5xx: chyba (nie prázdny výsledok); po 5 zlyhaniach krátka pauza
     clock.t += 10_000
+    assert h.get("/y").error == "blocked" and len(s.calls) == 1
+    # timeout, spojenie, 5xx: chyba (nie prázdny výsledok); po 5 zlyhaniach krátka pauza
     h, s = http([requests.Timeout(), requests.ConnectionError(), FakeResp(500), FakeResp(502), FakeResp(503),
                  FakeResp(500), FakeResp(500)])
     errs = [h.get("/z").error for _ in range(3)]

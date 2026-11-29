@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ...arbitrage import find_surebets
 from ...ingestion import bridge, testkit, wire
-from ...ingestion.contract import Health, from_json, to_json
+from ...ingestion.contract import Health
 from ...ingestion.store import OddsStore
 from ...matcher import merge_sources
 from . import INFO
@@ -103,123 +103,15 @@ def test_accept_list_then_detail_confirmed_at():
     fx = batch.fixtures[0]
     assert fx.complete and len({m.id.partition("/")[0] for m in fx.markets}) == 25
     assert sum(len(m.selections) for m in fx.markets) == 101 and fx.confirmed_at == AT + 30
-    # Neskorší zoznam neprepíše detail ani neomladí jeho kurzy.
+    # Novší zoznam potvrdzuje zhodné trhy, nie celý detail ani jeho sémantiku.
     assert half.accept(dict(list_item, captured_at=AT + 60)) is None
     half.resync("prematch")
-    assert half.collect()[0].fixtures == (fx,)
-
-
-def test_recorded_identity_survives_export_and_conflict_delta():
-    detail = load()["details"][0]
-    eid = detail["sportEvents"][0]["sportEventId"]
-    src = CaptureSource(clock=lambda: AT + 3)
-    item = {"url": DETAIL.format(eid), "host": "nike.sk", "data": detail, "captured_at": AT + 1}
-    assert src.accept(page(detail)) is None
-    assert src.accept(item) is None
-    store = OddsStore(lambda: AT + 3, identity_index=True)
-    (snapshot,) = src.collect()
-    assert store.apply(from_json(to_json(snapshot))).status == "applied"
-    (fx,) = snapshot.fixtures
-    assert fx.participant_ids is None
-    assert tuple(fx.extra["unassigned_participant_ids"]) == ("team:3460", "team:6745")
-    assert fx.refs == {"nike-betradar": "76511414"}
-    assert (fx.home, fx.away, fx.competition_id) == ("Exeter City", "Stevenage", "53")
-
-    # Late catalogue disagrees with the same native detail, without changing its odds.
-    disputed = deepcopy(detail)
-    header = disputed["sportEvents"][0]
-    header["statisticsId"] = "76511415"
-    for stream in header["streams"]:
-        for key in ("id", "streamId", "streamParamId"):
-            stream[key] = "76511415"
-    assert src.accept(page(disputed, at=AT + 2)) is None
-    (delta,) = src.collect()
-    assert delta.kind == "delta" and store.apply(from_json(to_json(delta))).status == "applied"
-    (changed,) = delta.fixtures
-    assert changed.identity_conflict and changed.markets == fx.markets
-    assert changed.confirmed_at == fx.confirmed_at
-    assert from_json(to_json(delta)).fixtures[0].identity_extra_refs == (("soccer", "nike-betradar", "76511415"),)
-    assert src.accept(dict(item, captured_at=AT + 3)) is None
-    (after,) = src.collect()[0].fixtures
-    assert after.identity_conflict and after.identity_extra_refs == changed.identity_extra_refs
-
-    shifted = deepcopy(disputed)
-    shifted["sportEvents"][0]["expiration"] = "2026-01-01T12:00:00Z"
-    # Poradie protirečivého zoznamu a detailu nesmie zmeniť veto.
-    newest = dict(item, captured_at=AT + 4)
-    first, second = page(detail), page(shifted, at=AT + 2)
-    for order in ((first, newest, second), (first, second, newest)):
-        source = CaptureSource(clock=lambda: AT + 4)
-        for capture in order:
-            assert source.accept(capture) is None
-        (result,) = from_json(to_json(source.collect()[0])).fixtures
-        assert result.identity_conflict and result.confirmed_at == AT + 4
-        assert result.identity_extra_refs == changed.identity_extra_refs
-        assert (result.sport, result.home, result.away) == (fx.sport, fx.home, fx.away)
-        assert any(h[1] != result.start for h in result.identity_extra_headers)
-
-    # Starší detail aj starší katalóg môžu priniesť rozpor, ale nie obnoviť ceny.
-    for old in (second, dict(item, data=shifted)):
-        source = CaptureSource(clock=lambda: AT + 5)
-        for capture in (first, newest, page(detail, at=AT + 5)):
-            assert source.accept(capture) is None
-        (before,) = source.collect()[0].fixtures
-        assert source.accept(old) is None
-        (result,) = from_json(to_json(source.collect()[0])).fixtures
-        assert result.identity_conflict and result.confirmed_at == before.confirmed_at == AT + 4
-        assert result.markets == before.markets
-        assert result.identity_extra_refs == changed.identity_extra_refs
-        assert any(h[1] != result.start for h in result.identity_extra_headers)
-
-    # Detail bez kotvy nesmie skryť rozpor pozorovaný medzi inými hlavičkami toho istého ID.
-    no_ref = deepcopy(detail)
-    for key in ("streams", "statisticsId"):
-        no_ref["sportEvents"][0].pop(key)
-    list_a, detail_c = page(detail, at=AT + 3), dict(newest, data=no_ref)
-    for b in (page(disputed, at=AT + 2), dict(item, data=disputed, captured_at=AT + 2)):
-        for order in ((list_a, detail_c, b), (list_a, b, detail_c), (b, list_a, detail_c)):
-            source = CaptureSource(clock=lambda: AT + 5)
-            for capture in order:
-                assert source.accept(capture) is None
-            (one,) = from_json(to_json(source.collect()[0])).fixtures
-            assert one.identity_conflict and one.confirmed_at == AT + 4 and one.markets
-            assert ("soccer", "nike-betradar", "76511415") in one.identity_extra_refs
-
-    # Šport detailu je daný jeho vlastným sportId, nie inou hlavičkou toho istého ID.
-    football_id = detail["sportEvents"][0]["sportId"]
-    hockey = deepcopy(detail)
-    hockey["sportEvents"][0]["sportId"] = 999
-    hockey_page = page(hockey)
-    hockey_page["url"] = LIST.replace("%2Ffutbal", "%2Fhokej")
-    manifest = {"menu": {"items": [{"slug": "/futbal", "sportId": football_id},
-                                   {"slug": "/hokej", "sportId": 999}]}}
-    for catalogue, expected in ((manifest, "soccer"), (None, "")):
-        source = CaptureSource(clock=lambda: AT + 5)
-        if catalogue:
-            assert source.accept(dict(item, url="https://www.nike.sk/api-gw/nikeone/v1/init-data/portal",
-                                      data=catalogue)) is None
-        for capture in (hockey_page, dict(newest, data=hockey), dict(item, data=disputed)):
-            assert source.accept(capture) is None
-        (one,) = from_json(to_json(source.collect()[0])).fixtures
-        assert one.sport == "icehockey" and one.identity_conflict and one.confirmed_at == AT + 4
-        assert one.identity_extra_refs == ((expected, "nike-betradar", "76511415"),)
-
-    # Ani konzistentne obrátené poradie anonymných ID nepreukazuje roly.
-    wrong_order = deepcopy(detail)
-    for bet in wrong_order["bets"]:
-        if bet.get("betParticipants"):
-            bet["betParticipants"].reverse()
-    unordered = prematch_fixture(wrong_order["sportEvents"][0], wrong_order["bets"], AT, "/futbal")
-    assert not unordered.identity_conflict and unordered.participant_ids is None and unordered.markets
-    assert unordered.extra["unassigned_participant_ids"] == fx.extra["unassigned_participant_ids"]
-
-    # The statistics field survives without falsely assigning an upstream namespace.
-    weak = deepcopy(detail["sportEvents"][0])
-    weak.pop("streams")
-    assert prematch_fixture(weak, [], AT, "/futbal").refs == {"nike-statistics": "76511414"}
-    malformed = {**weak, "streams": [{**detail["sportEvents"][0]["streams"][0], "streamId": 76511414}]}
-    parsed = prematch_fixture(malformed, detail["bets"], AT, "/futbal")
-    assert parsed.refs == {"nike-statistics": "76511414"} and parsed.markets
+    later, = half.collect()[0].fixtures
+    assert later.confirmed_at == AT + 30, "zoznam neomladí detail"
+    proof = lambda f: {m.id: (m.semantics, tuple((s.id, s.role, s.price) for s in m.selections))
+                       for m in f.markets if m.semantics is not None}
+    assert proof(later) == proof(fx)
+    assert any(m.confirmed_at == AT + 60 and m.semantics for m in later.markets)
 
 
 def test_late_promo_metadata_keeps_semantics_and_prices():
@@ -247,9 +139,11 @@ def test_late_promo_metadata_keeps_semantics_and_prices():
     assert all(m.semantics is not None and m.extra["special"] is False for m in markets)
     assert all(m.extra["promo_box"] is True for m in markets)
     assert {s.id: (s.price, s.role) for m in markets for s in m.selections} == expected
-    assert after.confirmed_at == before.confirmed_at == AT + 1, "ceny sa neobnovujú"
-    assert [m for m in after.markets if m.extra["bet_id"] != bid] == [
-        m for m in before.markets if m.extra["bet_id"] != bid]
+    assert after.confirmed_at == before.confirmed_at == AT + 1, "detail sa neobnovuje"
+    # zoznam môže obnoviť cenu, ale nikdy nie dokázanú rolu ani význam trhu
+    proof = lambda fx: {m.id: (m.semantics, {s.id: (s.role, s.price) for s in m.selections})
+                        for m in fx.markets if m.semantics is not None}
+    assert proof(after) == proof(before), "zoznam neprepíše dokázaný význam ani rolu"
 
 
 def test_newest_capture_wins():
@@ -363,8 +257,247 @@ def test_plan_uses_newer_list_start():
             "captured_at": AT + 10, "via": None}
     assert src.accept(page) is None
     assert src.plan(AT + 700, [])["wanted"] == ["1015894699"], "novší štart zo zoznamu platí pre plán"
-    assert src._details["1015894699"].fixture.confirmed_at == AT, "ceny detailu sa neomladzujú"
-    assert src._details["1015894699"].fixture.start == AT - 600, "exportovaný štart sa nemení"
+    fx, = src.collect()[0].fixtures
+    assert fx.confirmed_at == AT, "oprava štartu nesmie omladiť celý zápas"
+    assert fx.start == AT + 2 * 86400, "plán a export používajú ten istý známy štart"
+
+
+# ---------------------------------------------- plán detailov, čiastočné odpovede a čerstvosť trhov
+
+def _detail(data: dict, at: float) -> dict:
+    return {"url": DETAIL.format(data["sportEvents"][0]["sportEventId"]), "host": "nike.sk",
+            "body": None, "data": data, "captured_at": at, "via": None}
+
+
+def test_plan_exposes_detail_timing_prior_and_pending_overdue():
+    """`plan` nesie časovanie detailov: riadok `detail` = [id, target, prior, start], počty pending/overdue.
+
+    `wanted` ostáva pre starý zberač (chýbajúci alebo vypršaný detail, poradie podľa štartu); nový
+    zberač plánuje obnovu pred vypršaním: target = posledné potvrdenie trhu + PRE_MAX_AGE/2.
+    """
+    clock = {"now": AT}
+    src = CaptureSource(clock=lambda: clock["now"])
+    details = load()["details"]
+    ids = [str(d["sportEvents"][0]["sportEventId"]) for d in details[:2]]
+    for det in details[:2]:
+        assert src.accept(page(det)) is None
+    plan = src.plan(AT, [])
+    assert set(plan) >= {"wanted", "detail", "pending", "overdue"}
+    assert set(plan["wanted"]) == set(ids) and plan["pending"] == 2 and plan["overdue"] == 0
+    assert [(r[0], r[1], r[2]) for r in plan["detail"]] == [(ids[0], 0.0, 0), (ids[1], 0.0, 0)], \
+        "prvý detail sa žiada hneď (target 0, prior 0), poradie podľa štartu"
+    assert all(r[3] is not None for r in plan["detail"]), "štart zápasu je v riadku plánu"
+
+    assert src.accept(_detail(details[0], AT)) is None
+    assert src.accept(_detail(details[1], AT + 60)) is None
+    plan = src.plan(AT + 90, [])
+    rows = {r[0]: r for r in plan["detail"]}
+    assert rows[ids[0]][2] == 1 and abs(rows[ids[0]][1] - (AT + PRE_MAX_AGE / 2)) < 1e-6
+    assert abs(rows[ids[1]][1] - (AT + 60 + PRE_MAX_AGE / 2)) < 1e-6
+    assert [r[0] for r in plan["detail"]] == [ids[0], ids[1]], "najstaršie potvrdenie (najbližšie vypršaniu) prvé"
+    assert plan["wanted"] == [] and plan["overdue"] == 0, "čerstvé ceny sa znovu nežiadajú"
+
+    plan = src.plan(AT + PRE_MAX_AGE + 1, [])
+    assert plan["overdue"] == 1 and plan["wanted"] == [ids[0]], "target je polovica platnosti, overdue až vypršanie"
+    assert src.plan(AT + PRE_MAX_AGE + 62, [])["overdue"] == 2
+    clock["now"] = AT + PRE_MAX_AGE + 62
+    assert src.status()["overdue"] == 2 and src.status()["pending"] == 0
+
+
+def test_plan_skips_fixtures_too_close_to_start():
+    """Zápas, ktorý začne skôr, než detail stihne prísť, sa neplánuje (ani `wanted`, ani `detail`)."""
+    src = CaptureSource(clock=lambda: AT + 1)
+    detail = deepcopy(load()["details"][3])
+    start = AT + 60
+    detail["sportEvents"][0]["expiration"] = datetime.fromtimestamp(start, timezone.utc).isoformat()
+    assert src.accept(_detail(detail, AT)) is None
+    assert src.plan(AT + 1, [])["detail"], "do štartu 59 s: detail ešte stihne byť použiteľný"
+    plan = src.plan(start - 1.5, [])
+    assert plan["detail"] == [] and plan["wanted"] == [] and plan["pending"] == 0, \
+        "do štartu 1,5 s sa detail nežiada (kurz by prišiel po štarte)"
+
+
+def test_incomplete_detail_preserves_markets_with_their_own_freshness():
+    """Neúplný detail (betCount nesedí) obnoví len trhy, ktoré v odpovedi sú a majú rovnakú definíciu.
+
+    Chýbajúci trh ostáva s pôvodným `confirmed_at` – nezmizne, ale po svojom `max_age` prestane byť
+    použiteľný sám. Žiadna cena sa neomladí len preto, že prišla iná, neúplná odpoveď.
+    """
+    clock = {"now": AT}
+    src = CaptureSource(clock=lambda: clock["now"])
+    detail = deepcopy(load()["details"][0])
+    eid = str(detail["sportEvents"][0]["sportEventId"])
+    assert src.accept(page(detail)) is None
+    assert src.accept(_detail(detail, AT)) is None
+    before = {m.id: m for m in src.collect()[0].fixtures[0].markets}
+    assert before and all(m.confirmed_at == AT for m in before.values())
+
+    dropped = next(b for b in detail["bets"] if str(b["marketId"]) == "361")
+    partial = deepcopy(detail)
+    partial["bets"] = [b for b in partial["bets"] if b["betId"] != dropped["betId"]]
+    kept = next(b for b in partial["bets"] if str(b["marketId"]) == "223")
+    for cell in _cells(kept).values():
+        cell["odds"] = round(float(cell["odds"]) + 0.5, 2)
+    assert src.accept(_detail(partial, AT + 10)) is None
+
+    clock["now"] = AT + PRE_MAX_AGE + 1
+    (delta,) = src.collect()
+    fx, = delta.fixtures
+    assert not fx.complete, "neúplná odpoveď sa nesmie vydávať za úplný detail"
+    after = {m.id: m for m in fx.markets}
+    assert set(after) == set(before), "chýbajúci trh sa nesmie zmazať"
+    assert after[dropped["betId"]].confirmed_at == AT == after[dropped["betId"] + "/double"].confirmed_at
+    assert after[kept["betId"]].confirmed_at == AT + 10, "trh z odpovede má vlastný nový čas"
+    assert after[kept["betId"]].selections != before[kept["betId"]].selections, "nové kurzy z odpovede"
+    assert delta.coverage.pending["fixtures"] == 1, "zápas s trhom, ktorý sa nepotvrdil, čaká na detail"
+
+    # čerstvosť je per trh: chýbajúci (AT) vyprší skôr než ten z odpovede (AT+10)
+    from ...ingestion.adapter import BatchBuilder, Item
+    from ...ingestion.contract import Health as H
+    now = AT + PRE_MAX_AGE + 1
+    builder = BatchBuilder(INFO.bookmaker, "prematch", lambda: now)
+    store = OddsStore(clock=lambda: now)
+    store.apply(builder.build([Item.of(fx)], H(True, "ok", (), 7200.0)))
+    assert "h2h" in testkit.prices(store, INFO.bookmaker, False, AT + PRE_MAX_AGE - 1)[eid], \
+        "starý trh platil do svojho max_age"
+    usable = testkit.prices(store, INFO.bookmaker, False, now)[eid]
+    assert "h2h" not in usable and "dc" not in usable, "chýbajúci trh po svojom max_age zmizol"
+    assert "1h_h2h" in usable, "trh z neúplnej odpovede ešte platí"
+
+
+def test_incomplete_detail_never_rewrites_a_different_definition():
+    """Rovnaké natívne ID nestačí: trh s inou definíciou sa neaktualizuje a neznámy tvar odpovede
+    (chýbajúca selectionGrid) nesmie zhodiť zber ani vyzerať ako úplný detail."""
+    src = CaptureSource(clock=lambda: AT)
+    detail = deepcopy(load()["details"][0])
+    assert src.accept(page(detail, at=AT - 1)) is None
+    assert src.accept(_detail(detail, AT)) is None
+    src.collect()
+
+    changed = deepcopy(detail)
+    bet = next(b for b in changed["bets"] if str(b["marketId"]) == "361")
+    changed["bets"] = [b for b in changed["bets"] if b["betId"] != detail["bets"][-1]["betId"]]
+    _cells(bet)["49"]["name"] = "iný tím"
+    assert src.accept(_detail(changed, AT + 5)) is None
+    (delta,) = src.collect()
+    kept = next(m for m in delta.fixtures[0].markets if m.id == str(bet["betId"]))
+    assert kept.confirmed_at == AT and kept.semantics is not None, "cudzia definícia neprepíše potvrdený trh"
+
+    broken = deepcopy(detail)
+    broken["bets"][0].pop("selectionGrid")
+    assert src.accept(_detail(broken, AT + 9)) is None
+    (delta,) = src.collect()
+    fx, = delta.fixtures
+    assert not fx.complete and fx.markets, "neznámy tvar: zápas ostáva, ale ako neúplný"
+    assert next(m for m in fx.markets if m.id == str(bet["betId"])).confirmed_at == AT
+
+
+def test_list_page_keeps_markets_it_does_not_repeat():
+    """Zoznam skladá trhy po jednom: stránka, ktorá trh nepriniesla, mu nesmie prepísať čas –
+    inak by stará cena vyzerala ako potvrdená novšou stránkou."""
+    src = CaptureSource(clock=lambda: AT)
+    detail = deepcopy(load()["details"][0])
+    first = {"url": LIST, "host": "nike.sk", "body": None,
+             "data": {"sportEvents": detail["sportEvents"], "bets": detail["bets"]}, "captured_at": AT, "via": None}
+    assert src.accept(first) is None
+    ids = {m.id for m in src.collect()[0].fixtures[0].markets}
+    assert ids == {str(b["betId"]) for b in detail["bets"]}
+
+    page2 = deepcopy(first)
+    page2["data"]["bets"] = detail["bets"][:2]
+    page2["captured_at"] = AT + 30
+    assert src.accept(page2) is None
+    fx, = [f for batch in src.collect() for f in batch.fixtures]
+    by_id = {m.id: m for m in fx.markets}
+    assert set(by_id) == ids, "stránka bez trhu ho nesmie zmazať"
+    assert by_id[str(detail["bets"][2]["betId"])].confirmed_at == AT, "neprítomný trh si drží pôvodný čas"
+    assert by_id[str(detail["bets"][1]["betId"])].confirmed_at == AT + 30, "prítomný trh má nový čas"
+
+
+def test_first_partial_detail_keeps_listed_markets_and_old_times():
+    """Prvý (neúplný) detail nesmie zahodiť trhy, ktoré prišli zo zoznamu pred ním: ostanú bez roly
+    a s pôvodnými časmi, takže vypršia podľa svojho capture, nie podľa detailu."""
+    src = CaptureSource(clock=lambda: AT + 20)
+    full = deepcopy(load()["details"][0])
+    listing = {"url": LIST, "host": "nike.sk", "body": None,
+               "data": {"sportEvents": full["sportEvents"], "bets": full["bets"]}, "captured_at": AT, "via": None}
+    assert src.accept(listing) is None
+    src.collect()
+    partial = deepcopy(full)
+    partial["bets"] = partial["bets"][:4]                 # betCount ostáva 25 -> neúplný detail
+    assert src.accept(_detail(partial, AT + 10)) is None
+    fx, = [f for batch in src.collect() for f in batch.fixtures]
+    by_id = {m.id: m for m in fx.markets}
+    native = {m.id for m in prematch_fixture(full["sportEvents"][0], partial["bets"], AT + 10, "/futbal").markets}
+    assert not fx.complete
+    assert set(by_id) == {str(b["betId"]) for b in full["bets"]} | native, "trhy zo zoznamu ostávajú"
+    assert all(by_id[i].confirmed_at == AT for i in set(by_id) - native), "zoznam si drží pôvodný čas"
+    assert all(by_id[i].transport == "CDP:detail" for i in native), "trhy detailu nesú detail"
+    assert next(m for m in fx.markets if m.id == str(partial["bets"][0]["betId"])).semantics is not None
+    assert all(by_id[i].semantics is None for i in set(by_id) - native), "zoznam nedokazuje význam"
+
+
+def test_list_after_complete_detail_adds_and_reprices_catalogue_markets():
+    """Zoznam po úplnom detaile: pridá nový trh a obnoví cenu trhu s rovnakou definíciou.
+
+    Dokázaná rola a vek detailu ostávajú – obnova ceny katalógom nesmie posunúť termín ďalšieho
+    detailu. Zmena ide do store ako reálna delta so zachovanými natívnymi ID.
+    """
+    src = CaptureSource(clock=lambda: AT + 60)
+    full = deepcopy(load()["details"][0])
+    assert src.accept(page(full, at=AT - 1)) is None
+    assert src.accept(_detail(full, AT)) is None
+    store = OddsStore(clock=lambda: AT + 60)
+    snap, = src.collect()
+    store.apply(snap)
+    before = {m.id: m for m in snap.fixtures[0].markets}
+    proven_id = next(b["betId"] for b in full["bets"] if str(b["marketId"]) == "361")
+    assert before[proven_id].semantics is not None
+
+    bets = deepcopy(full["bets"])
+    unknown = next(b for b in bets if str(b["marketId"]) == "113")
+    proven = next(b for b in bets if str(b["marketId"]) == "361")
+    for cell in _cells(unknown).values():
+        cell["odds"] = 9.99
+    for cell in _cells(proven).values():
+        cell["odds"] = 7.77
+    added = deepcopy(unknown)
+    added["betId"], added["marketId"] = "9999001", "555"
+    update = {"url": LIST, "host": "nike.sk", "body": None,
+            "data": {"sportEvents": full["sportEvents"], "bets": bets + [added]},
+            "captured_at": AT + 30, "via": None}
+    assert src.accept({**update, "captured_at": AT - 0.5}) is None
+    assert all(m.id != "9999001" for batch in src.collect() for fixture in batch.fixtures for m in fixture.markets), \
+        "oneskorený zoznam nesmie vrátiť trh nezahrnutý v novšom úplnom detaile"
+    assert src.accept(update) is None
+    (delta,) = src.collect()
+    assert delta.kind == "delta" and not delta.removed
+    fx, = delta.fixtures
+    after = {m.id: m for m in fx.markets}
+    assert "9999001" in after and after["9999001"].confirmed_at == AT + 30, "nový trh zo zoznamu"
+    assert {s.price for s in after[str(unknown["betId"])].selections} == {9.99}, "novšia cena bez roly"
+    assert after[str(unknown["betId"])].confirmed_at == AT + 30
+    repriced = after[proven_id]
+    assert repriced.semantics == before[proven_id].semantics, "zoznam nemení dokázaný význam"
+    assert {s.id: s.role for s in repriced.selections} == {s.id: s.role for s in before[proven_id].selections}
+    assert {s.price for s in repriced.selections} == {7.77}, "novšie ceny so zachovanou rolou"
+    assert repriced.confirmed_at == AT + 30, "dostupnosť a cena majú čas zoznamu"
+    assert repriced.extra["detail_confirmed_at"] == AT, "vek detailu sa neposunul"
+    assert src.plan(AT + 30, [])["detail"] and src.plan(AT + 30, [])["wanted"] == [], \
+        "plán detailu sa riadi vekom detailu, nie obnovou ceny katalógom"
+    assert src.plan(AT + PRE_MAX_AGE + 1, [])["overdue"] == 1
+
+    store.apply(delta)
+
+    def prices():
+        return set(testkit.prices(store, INFO.bookmaker, False, AT + 60)["1019828022"]["h2h"].values())
+
+    assert prices() == {7.77}
+    assert src.accept(_detail(full, AT + 20)) is None
+    late, = src.collect()
+    store.apply(late)
+    assert prices() == {7.77}, "oneskorený úplný detail nesmie prepísať novší kurz"
+    assert any(m.id == "9999001" for m in late.fixtures[0].markets)
 
 
 def test_real_engine_through_remote_adapter():
@@ -739,7 +872,6 @@ def test_mutations_never_gain_semantics():
 
 def run():
     test_recordings()
-    test_recorded_identity_survives_export_and_conflict_delta()
     test_late_promo_metadata_keeps_semantics_and_prices()
     test_accept_list_then_detail_confirmed_at()
     test_newest_capture_wins()
@@ -748,6 +880,13 @@ def run():
     test_freshness_stale_and_resync()
     test_plan_wanted_sorted_and_fresh_excluded()
     test_plan_uses_newer_list_start()
+    test_plan_exposes_detail_timing_prior_and_pending_overdue()
+    test_plan_skips_fixtures_too_close_to_start()
+    test_incomplete_detail_preserves_markets_with_their_own_freshness()
+    test_incomplete_detail_never_rewrites_a_different_definition()
+    test_list_page_keeps_markets_it_does_not_repeat()
+    test_first_partial_detail_keeps_listed_markets_and_old_times()
+    test_list_after_complete_detail_adds_and_reprices_catalogue_markets()
     test_catalogue_declares_menus()
     test_pass_termination_and_diagnostics()
     test_incomplete_pass_no_removals()

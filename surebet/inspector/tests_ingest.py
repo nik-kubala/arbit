@@ -151,6 +151,29 @@ def _env(run="r1", batches=(), instance="main", bye=False, **kw) -> dict:
             "batches": list(batches), "bye": bye, **kw}
 
 
+def test_quality_window_after_silent_producer() -> None:
+    clock = _Clock()
+    hub, fleet, _pf, _tok = _dash(clock)
+    dev = DevSource(clock)
+    fixture = _fx("e1", [_x12(2, 3, 4)], clock())
+    dev.publish("BookA", "pre", [fixture])
+    initial = _batch(dev, "BookA", "pre")
+    initial["health"]["ttl"] = 300
+    assert fleet.receive("srvA", _env(batches=[initial]))[0] == 200
+    hub._quality_sample = hub.ops_view()
+    hub._started = True
+    assert hub.ops_view()["modes"]["BookA/srvA/main/pre"]["ingesting"]
+    clock.t += STALE_SEC + 1
+    assert not hub.ops_view()["modes"]["BookA/srvA/main/pre"]["ingesting"]
+    dev.publish("BookA", "pre", [_fx("e1", [_x12(2.2, 3, 4)], clock())])
+    following = _batch(dev, "BookA", "pre", (dev.store.id, 1))
+    following["health"]["ttl"] = 300
+    assert fleet.receive("srvA", _env(batches=[following]))[1]["results"][0]["status"] == "applied"
+    tracker = hub.lane("BookA").tracker
+    assert tracker.quality_view("BookA", "srvA/main/pre", False, clock())[0]["1"] is None
+    assert tracker.quality_view("BookA", "srvA/main/pre", False, clock())[1][1].get("price", 0) == 0
+
+
 def test_fleet_union_availability_and_recovery() -> None:
     clock = _Clock()
     hub, fleet, pf, _tok = _dash(clock, families={"BookA": "BookA", "BookB": "BookB"})
@@ -512,6 +535,7 @@ def run() -> None:
         test_resolve_union_and_precedence()
         test_resolve_conflicts()
         test_fleet_union_availability_and_recovery()
+        test_quality_window_after_silent_producer()
         test_lane_capacity_released_after_forget()
         test_backpressure_does_not_block_other_bookmaker()
         test_push_queue_time_is_not_clock_skew()

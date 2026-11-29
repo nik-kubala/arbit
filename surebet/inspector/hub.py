@@ -20,6 +20,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import sqlite3
 import time
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
@@ -34,6 +35,9 @@ from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
 from ..ingestion.store import Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
+from . import rates as rate_metrics
+from . import quality
+from .quality_resources import ResourceSampler
 from . import resolve
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB, History
 from .tracker import Track, Tracker
@@ -235,25 +239,6 @@ def coverage_scope(v) -> dict:
             "received_fixtures": got}
 
 
-def _priced(fx: Fixture, now: float) -> bool:
-    """Zápas má aspoň jeden práve platný ponúkaný kurz: otvorený trh, potvrdenie nie zastarané ani
-    z budúcnosti (rovnaké časové pravidlá ako bridge), ponúkaný výber. Nezávisí od klasifikácie trhu –
-    zber všetkých kurzov je príjem, aj keď ich arbitráž zatiaľ nepoužije (to ukazuje `eligible`)."""
-    if fx.status != OPEN:
-        return False
-    for m in fx.markets:
-        at = m.confirmed_at or fx.confirmed_at
-        if (m.status == OPEN and at <= now + bridge.CLOCK_AHEAD_SEC and now <= at + (m.max_age or fx.max_age)
-                and any(s.offered for s in m.selections)):
-            return True
-    return False
-
-
-def _eligible(fx: Fixture, now: float) -> bool:
-    """Zápas má aspoň jeden trh, ktorý by arbitráž práve teraz použila (pravidlo bridge vrátane roly výberu)."""
-    return fx.status == OPEN and any(bridge._availability(fx, m, now) is None for m in fx.markets)
-
-
 def rss_mb() -> float:
     """Najvyššia pamäť procesu (ru_maxrss: macOS bajty, Linux KiB)."""
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
@@ -264,8 +249,10 @@ class Hub:
     def __init__(self, endpoints: list[Endpoint], enabled: dict[str, BookmakerInfo], clock=time.time,
                  poll_sec: float = POLL_SEC, http=None, timeout: float = 5.0, history_dir: str | None = None,
                  retain_days: float = RETAIN_DAYS, retain_mb: float = RETAIN_MB, fast_sec: float = FAST_SEC,
-                 min_free_mb: float = MIN_FREE_MB, families: dict[str, str] | None = None, ops=None):
+                 min_free_mb: float = MIN_FREE_MB, families: dict[str, str] | None = None, ops=None,
+                 ops_exports: dict[str, str] | None = None):
         self.ops = ops                                   # OpsMonitor (--ops/--host-status), ak je zapnutý
+        self._ops_exports = ops_exports or {}
         self.endpoints, self.enabled, self._clock = endpoints, enabled, clock
         self.cli_families = dict(families or {})       # --family BK=RODINA (autoritatívne, ako register)
         self.fleet = None                               # príjem od producentov (Fleet), ak je zapnutý
@@ -283,6 +270,12 @@ class Hub:
         self._local = threading.local()
         self._stop = threading.Event()
         self._started = False
+        self._quality_history = quality.QualityHistory(self.history_dir)
+        self._quality_resources = ResourceSampler()
+        self._quality_thread = None
+        self._quality_sample = None
+        self._quality_counters = {}
+        self._quality_catalogue = {}
         for bk in enabled:                              # história zapnutých stávkoviek je k dispozícii hneď
             self.lane(bk)
 
@@ -350,6 +343,9 @@ class Hub:
         for ep in self.endpoints:
             threading.Thread(target=self._loop, args=(ep,), daemon=True, name=f"inspector-{ep.url}").start()
         threading.Thread(target=self._maintain, daemon=True, name="inspector-prune").start()
+        self._quality_thread = threading.Thread(target=self._sample_quality_loop, daemon=True,
+                                                name="inspector-quality")
+        self._quality_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -358,6 +354,8 @@ class Hub:
         if self._stop.is_set() and not self._lanes:
             return
         self.stop()
+        if self._quality_thread is not None:
+            self._quality_thread.join()
         with self._lock:
             lanes, self._lanes = list(self._lanes.values()), {}
         for ln in lanes:
@@ -559,7 +557,7 @@ class Hub:
             out.append(resolve.Stream(v, v.usable and why is None, v.reasons + ((why,) if why else ()), prio))
         return out
 
-    def streams(self, bookmaker: str, now: float | None = None) -> list[resolve.Stream]:
+    def streams(self, bookmaker: str, now: float | None = None, *, fixtures: bool = True) -> list[resolve.Stream]:
         """Prúdy stávkovky s dostupnosťou: store (medzera, health, ttl) a producent (spojenie, bye, beh)."""
         snap = getattr(self._local, "snap", None)
         if snap is not None:                        # vnorená snímka: rovnaký okamih ako zvyšok výpočtu
@@ -569,7 +567,7 @@ class Hub:
             return []
         now = self._clock() if now is None else now
         pairs = [pair for pair in ln.store.catalogue() if pair[0] == bookmaker]
-        return self._streams(bookmaker, ln.store.sources(bookmaker, now),
+        return self._streams(bookmaker, ln.store.sources(bookmaker, now, fixtures=fixtures),
                              {pair: self._mirrored(*pair) for pair in pairs}, self._available(pairs, now))
 
     @contextmanager
@@ -771,33 +769,116 @@ class Hub:
                                 "sources": sorted(set(usable)), "producers": sorted(producers)})
         return out
 
-    def ingestion(self, now: float | None = None) -> dict:
-        """Koľko dashboard naozaj prijal po zdrojoch (nie tvrdenie o úplnosti ponuky stávkovky)."""
-        now = self._clock() if now is None else now
-        per_src = {}
+    def _collect_quality(self, now, native, collectors, entries):
+        modes, per_src, result, counters = {}, {}, [], {}
+        seen = set()
         for ln in self.lanes():
-            for v in ln.store.sources(ln.bookmaker, now):
-                per_src[f"{v.bookmaker}/{v.source}"] = {
-                    "bookmaker": v.bookmaker, "source": v.source, "last_batch": ln.last_at.get(v.source),
-                    "fixtures": len(v.fixtures), "markets": sum(len(f.markets) for f in v.fixtures),
-                    "selections": sum(len(m.selections) for f in v.fixtures for m in f.markets),
-                    "sports": sorted({f.sport for f in v.fixtures if f.sport}),
-                    "rejected_batches": v.counters.get("rejected_batches", 0),
-                    "rejected_fixtures": v.counters.get("rejected_fixtures", 0),
-                    "rejected_markets": v.counters.get("rejected_markets", 0)}
-        return {"now": now, "per_source": per_src}
+            for st in self.streams(ln.bookmaker, now):
+                v = st.view
+                book, source = v.bookmaker, v.source
+                groups = quality.summarize(v.fixtures, now, eligible=st.available,
+                                           rejected_markets=bool(v.counters.get("rejected_markets")),
+                                           passive=quality.passive_source(book, source))
+                total = Counter()
+                sports = set()
+                market_age = Counter()
+                matched = [c for c in collectors if not c.get("aux") and c.get("bookmaker") == book
+                           and (c.get("source") or {}).get("name") == source]
+                collector = matched[0] if len(matched) == 1 else None
+                state = (collector or {}).get("state")
+                status = state if state in quality.TERMINAL else v.state
+                if not groups:
+                    live = source == "live" or source.endswith(":live")
+                    groups = {live: {"coverage": None, "freshness": None}}
+                for live, ag in groups.items():
+                    mode = "live" if live else "prematch"
+                    key = book, source, mode
+                    seen.add((book, source))
+                    cov, freshness = ag["coverage"], ag["freshness"]
+                    owner = self._owner.get((book, source))
+                    report, producer = native.get((book, mode, owner.url if owner else None), (None, None))
+                    if report and (not st.available or collector or source != mode or
+                                   not 0 <= now - report["at"] <= rate_metrics.STALE_SEC):
+                        report = None
+                    rate = quality.request_rate(entries, book, mode, source, collector, native=producer)
+                    if cov is not None:
+                        total.update({k: cov[k] for k in ("markets", "selections")})
+                        total.update({mode: cov["received"], "priced": ag["priced"], "eligible": ag["eligible"]})
+                        sports.update(ag["mapped_sports"])
+                        m = freshness["market"]
+                        market_age.update(m["bands"])
+                        market_age.update(expired=m["expired"], unknown=m["unknown"])
+                        fresh_collector = (collector if collector and collector["reachable"] and
+                                           rate and not rate.get("stale") else None)
+                        cov = quality.coverage_fields(v, cov, mode, report, fresh_collector,
+                                                      mixed=len(groups) > 1)
+                        if cov["catalogue_at"]:
+                            self._quality_catalogue[key] = cov["catalogue_at"]
+                        elif key in self._quality_catalogue:
+                            cov["catalogue_at"] = cov["cycle_at"] = self._quality_catalogue[key]
+                    stale = not st.available or status in quality.TERMINAL
+                    window, measured = ln.tracker.quality_view(book, source, live, now)
+                    if window and (quality.passive_source(book, source) or book == "Stake"):
+                        for rates in window.values():
+                            if rates is not None:
+                                rates["refreshed"] = None
+                    efficiency = {"bytes_per_request": report["bytes_per_request"] if report and not stale else None}
+                    if report and report["requests"] is not None and measured and not stale and len(groups) == 1:
+                        earlier = self._quality_counters.get(key)
+                        generation, counts = measured
+                        if generation is not None and abs(now - report["at"]) <= 35:
+                            sample = report["at"], report["requests"], generation, counts
+                            counters[key] = quality.request_yield(earlier, sample, efficiency)
+                    result.append({"bookmaker": book, "source": source, "mode": mode, "state": status,
+                                   "stale": stale, "reason": (collector or {}).get("reason"),
+                                   "coverage": cov, "freshness": freshness, "rate": rate,
+                                   "throughput": None if stale else window, "efficiency": efficiency})
+                key = f"{book}/{source}"
+                modes[key] = {"bookmaker": book, "source": source, "usable": v.usable, "available": st.available,
+                              "state": v.state, "reasons": list(st.why), "age": v.age, "fixtures": len(v.fixtures),
+                              "prematch": total["prematch"], "live": total["live"], "markets": total["markets"],
+                              "selections": total["selections"], "odds_freshness": dict.fromkeys(
+                                  (*quality.BAND_KEYS, "expired", "unknown"), 0) | dict(market_age),
+                              "ingesting": bool(st.available and total["priced"]), "eligible": total["eligible"],
+                              "last_batch": ln.last_at.get(source)}
+                per_src[key] = {k: modes[key][k] for k in (
+                    "bookmaker", "source", "last_batch", "fixtures", "markets", "selections")}
+                per_src[key].update(sports=sorted(sports), **{
+                    k: v.counters.get(k, 0) for k in ("rejected_batches", "rejected_fixtures", "rejected_markets")})
+        self._quality_counters = counters
+        observed = {(r["bookmaker"], r["source"], r["mode"]) for r in result}
+        self._quality_catalogue = {k: at for k, at in self._quality_catalogue.items() if k in observed}
+        sources = list(modes.values())
+        for ln in self.lanes():
+            bk = ln.bookmaker
+            for mode in ("prematch", "live"):
+                modes.setdefault(f"{bk}/{mode}", {"bookmaker": bk, "mode": mode,
+                    "ingesting": any(m["ingesting"] and m[mode] > 0 for m in sources if m["bookmaker"] == bk)})
+        for c in collectors:
+            book = c.get("bookmaker")
+            source = (c.get("source") or {}).get("name") or c.get("site")
+            if not book or c.get("aux") or not c.get("site") or (book, source) in seen:
+                continue
+            result.append({"bookmaker": book, "source": (c.get("source") or {}).get("name") or c["site"],
+                           "mode": "unknown", "state": c.get("state") or "unknown", "stale": not c["reachable"],
+                           "reason": c.get("reason")})
+            seen.add((book, source))
+        for book in sorted(set(self.enabled) - {key[0] for key in seen}):
+            result.append({"bookmaker": book, "source": None, "mode": "unknown", "state": "unknown", "stale": True})
+        return modes, {"now": now, "per_source": per_src}, sorted(
+            result, key=lambda r: (r["bookmaker"], r["source"] or "", r["mode"]))[:quality.MAX_ROWS]
 
     def host_view(self) -> dict:
         """Host monitor pre `GET /api/host` – len čítanie súboru, žiadne počítanie zápasov."""
         return self.ops.host() if self.ops is not None else {"configured": False, "host": None, "error": None}
 
-    def ops_view(self, now: float | None = None) -> dict:
-        """Pohľad prevádzkového monitoringu: statusové endpointy (--ops) + host (--host-status) + stav
-        každého použiteľného zdroja zjednotený so zberačom. Služba bežiaca ≠ príjem: 'ingesting' len
-        s použiteľným zdrojom a aspoň jedným platným kurzom (nie len heartbeat)."""
-
-        now = self._clock() if now is None else now
+    def _sample_ops(self, now, record=False):
+        start, cpu = time.perf_counter(), time.thread_time()
         rows = self.ops.snapshot() if self.ops is not None else []
+        native = {(summ.get("bookmaker"), mode, self._ops_exports[row["name"]]): (report, row["name"])
+                  for row in rows if row.get("reachable") and row["name"] in self._ops_exports
+                  for summ in (row.get("summary") or {},)
+                  for mode, report in (summ.get("collection") or {}).items()}
         host = self.ops.host() if self.ops is not None else {"configured": False, "host": None, "error": None}
         collectors = []
         for row in rows:
@@ -826,32 +907,94 @@ class Hub:
                                    "package": s.get("package"),
                                    "source": s.get("source"), "reachable": row.get("reachable"),
                                    "error": row.get("error"), "last_ok": row.get("last_ok")})
-        # zjednotený stav zdrojov: použiteľný zásobník + aspoň jeden platný kurz (nie len heartbeat)
-        modes = {}
-        for ln in self.lanes():
-            for st in self.streams(ln.bookmaker, now):
-                v = st.view
-                live_n = sum(1 for f in v.fixtures if f.live)
-                prem_n = len(v.fixtures) - live_n
-                modes[f"{v.bookmaker}/{v.source}"] = {"bookmaker": v.bookmaker, "source": v.source,
-                    "usable": v.usable, "available": st.available, "state": v.state,
-                    "reasons": list(st.why), "age": v.age, "fixtures": len(v.fixtures),
-                    "prematch": prem_n, "live": live_n,
-                    "markets": sum(len(f.markets) for f in v.fixtures),
-                    "selections": sum(len(m.selections) for f in v.fixtures for m in f.markets),
-                    "ingesting": bool(st.available and any(_priced(f, now) for f in v.fixtures)),
-                    "eligible": sum(1 for f in v.fixtures if _eligible(f, now)) if st.available else 0,
-                    "last_batch": ln.last_at.get(v.source)}
-        sources = [m for m in modes.values() if "source" in m]
-        for bk in sorted({ln.bookmaker for ln in self.lanes()}):
-            for mode in ("prematch", "live"):
-                modes.setdefault(f"{bk}/{mode}", {"bookmaker": bk, "mode": mode,
-                    "ingesting": any(m["ingesting"] and ((m["live"] if mode == "live" else m["prematch"]) or 0) > 0
-                                     for m in sources if m["bookmaker"] == bk)})
+            sites = summ.get("sites") or {}
+            for aname, a in sorted((summ.get("aux") or {}).items()):
+                parent = sites.get(a.get("parent")) or {}
+                collectors.append({"name": row.get("name"), "url": row.get("url"), "site": aname,
+                                   "aux": True, "parent": a.get("parent"), "bookmaker": parent.get("bookmaker"),
+                                   "state": a.get("state"), "reason": a.get("reason"), "since": a.get("since"),
+                                   "accepted": a.get("items"), "rejected": a.get("rejected"),
+                                   "collector_state": a.get("collector_state"),
+                                   "collector_state_at": a.get("collector_state_at"),
+                                   "reachable": row.get("reachable"), "error": row.get("error"),
+                                   "last_ok": row.get("last_ok")})
+        # Passive entries use source heartbeat diagnostics, not observation timestamps of prices.
+        passive = [(v.bookmaker, v.source, ln.last_at.get(v.source))
+                   for ln in self.lanes() if ln.bookmaker in ("Bet365", "TipsportSK")
+                   for v in ln.store.sources(ln.bookmaker, now)
+                   if quality.passive_source(v.bookmaker, v.source)]
+        entries = rate_metrics.collect(rows, now, config.BOOKMAKERS, passive_sources=passive)
+        modes, ingestion, quality_rows = self._collect_quality(now, native, collectors, entries["entries"])
         conflicts = self.conflicts(now)
+        lanes = self.lanes()
+        batches = sum(ln.batches for ln in lanes)
+        processing = {"ingest_ms_avg": round(1000 * sum(ln.ingest_sec for ln in lanes) / batches, 2) if batches else None,
+                      "backpressure_sec": round(sum(ln.wait_sec for ln in lanes), 2) if batches else None,
+                      "sample_ms": round((time.perf_counter() - start) * 1000, 2),
+                      "sample_cpu_ms": round((time.thread_time() - cpu) * 1000, 2)}
+        resources = self._quality_resources.sample(
+            host, {ln.bookmaker: ln.history.queue_view() for ln in lanes}, processing, now)
+        report = {"at": now, "rows": quality_rows, "resources": resources}
+        if record:
+            try:
+                if not self.min_free_mb or shutil.disk_usage(self.history_dir).free >= self.min_free_mb * 1024**2:
+                    self._quality_history.add(now, quality.history_point(report))
+            except (OSError, ValueError, sqlite3.Error):
+                log.exception("Nepodarilo sa zapísať históriu kvality zberu")
         return {"now": now, "ops": rows, "host": host, "collectors": collectors,
-                "bookmakers": sorted({ln.bookmaker for ln in self.lanes()}), "modes": modes,
-                "conflicts": conflicts, "ingestion": self.ingestion(now)}
+                "bookmakers": sorted(ln.bookmaker for ln in lanes), "modes": modes,
+                "conflicts": conflicts, "ingestion": ingestion, "rates": entries, "quality": report}
+
+    def _sample_quality_loop(self):
+        while not self._stop.is_set():
+            try:
+                self._quality_sample = self._sample_ops(self._clock(), record=True)
+            except Exception:
+                log.exception("Nepodarilo sa zmerať kvalitu zberu")
+            self._stop.wait(quality.SAMPLE_SEC - self._clock() % quality.SAMPLE_SEC)
+
+    def ops_view(self, now: float | None = None) -> dict:
+        now = self._clock() if now is None else now
+        if not self._started:
+            return self._sample_ops(now)
+        if self._quality_sample is None:
+            return {"now": now, "modes": {}, "collectors": [], "host": self.host_view(), "quality": None,
+                    "rates": rate_metrics.collect(self.ops.snapshot() if self.ops is not None else [], now),
+                    "bookmakers": [], "conflicts": [], "ops": [], "ingestion": {"now": now, "per_source": {}}}
+        report = self._quality_sample
+        live = {(s.view.bookmaker, s.view.source): s for ln in self.lanes()
+                for s in self.streams(ln.bookmaker, now, fixtures=False)}
+        modes, active, passive = {}, set(), []
+        for key, row in report["modes"].items():
+            if not row.get("source"):
+                continue
+            pair = row["bookmaker"], row["source"]
+            st = live.get(pair)
+            usable, available = (st.view.usable, st.available) if st else (False, False)
+            ingesting = available and row["ingesting"]
+            modes[key] = {**row, "usable": usable, "available": available, "ingesting": ingesting,
+                          "state": st.view.state if st else "missing",
+                          "reasons": list(st.why) if st else ["source_missing"],
+                          "age": st.view.age if st else None}
+            if ingesting:
+                active.update((pair[0], phase) for phase in ("prematch", "live") if row[phase])
+            if quality.passive_source(*pair):
+                passive.append((*pair, row["last_batch"]))
+        for key, row in report["modes"].items():
+            if not row.get("source"):
+                modes[key] = {**row, "ingesting": (row["bookmaker"], row["mode"]) in active}
+        q = report["quality"]
+        stale_sample = now - q["at"] > 2 * quality.SAMPLE_SEC
+        quality_rows = [{**r, "stale": True, "throughput": None, "efficiency": None}
+                        if stale_sample or not (st := live.get((r["bookmaker"], r["source"]))) or not st.available
+                        else r for r in q["rows"]]
+        rows = self.ops.snapshot() if self.ops is not None else []
+        return {**report, "now": now, "host": self.host_view(), "modes": modes,
+                "quality": {**q, "rows": quality_rows},
+                "rates": rate_metrics.collect(rows, now, config.BOOKMAKERS, passive_sources=passive)}
+
+    def quality_history(self, minutes):
+        return self._quality_history.read(self._clock(), minutes)
 
     def _received(self, bookmaker: str, now: float) -> dict:
         """Čo dashboard naozaj prijal a zložil (nie tvrdenie o úplnosti ponuky stávkovky)."""

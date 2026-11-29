@@ -133,6 +133,11 @@ class Fleet:
                 return 409, {"error": "instance_conflict",
                              "detail": f"inštanciu {env['instance']} práve používa iný beh; iné --instance "
                                        f"alebo počkaj {STALE_SEC:.0f} s"}
+            if inst.last_seen is not None and (inst.bye or now - inst.last_seen > STALE_SEC or inst.run != env["run"]):
+                for (bk, _), stream in inst.streams.items():
+                    ln = self.hub.lane(bk, create=False)
+                    if ln is not None:
+                        ln.tracker.interrupt_quality(bk, stream.stream)
             if inst.run != env["run"]:
                 if inst.run:
                     log.info("%s/%s: nový beh %s (predtým %s)", server, inst.name, env["run"], inst.run)

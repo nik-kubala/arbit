@@ -1602,7 +1602,7 @@ def test_stale_detail_does_not_override_newer_overview():
 
 
 def test_pause_429_and_403():
-    """429 s Retry-After a 403 zastavia requesty; po vypršaní pauzy engine pokračuje."""
+    """429 s Retry-After je prechodné a po vypršaní engine pokračuje; 403 je fail closed (aj bez STOP markera)."""
     def build():
         fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
                            matches=_matches_all(), overview=_load("overview_prematch.json"))
@@ -1636,7 +1636,7 @@ def test_pause_429_and_403():
     clock2.tick(901)
     del fake2.http_codes[SPORTS_PATH]
     eng2.run_cycle(clock2.t + 5_000)
-    assert len(fake2.calls) > n2 and len(eng2.views()) == 59
+    assert len(fake2.calls) == n2 and eng2.views() == []      # 403 sa po pauze neobnoví (fail closed)
     # (c) zoznam športov trvalo zlyháva (500, bez pauzy) -> ERROR, nič sa nevymyslí
     fake3, clock3, eng3 = build()
     fake3.http_codes[SPORTS_PATH] = (500, {})
@@ -1683,6 +1683,26 @@ def test_views_thread_safety_and_progress():
     assert eng.status()["fixtures"]["fresh"] == 59
 
 
+def test_prematch_reports_freshness_pressure():
+    """Skutočný tlak na čerstvosť (zápas po termíne) sa odovzdá transportu; splnený cieľ je ticho."""
+    fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
+                       matches=_matches_all(), overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview"))
+    eng.run_cycle(clock.t + 60)
+    assert eng.http._demand is False                        # všetko čerstvé = žiadny tlak
+    assert eng.http.stats()["adaptive_rate"]["workload"]["overdue"] == 0
+    assert "adaptive_rate" in eng.status()["http"]
+    clock.tick(100_000)
+    eng.http._pause(10_000, "test")
+    eng.run_cycle(clock.t + 60)
+    assert eng.http._demand is True                         # zápasy sú po termíne
+    status = eng.status()
+    assert status["fixtures"]["overdue"] > 0
+    assert status["http"]["adaptive_rate"]["workload"]["overdue"] == status["fixtures"]["overdue"]
+    assert status["http"]["adaptive_rate"]["workload"]["pending"] == status["fixtures"]["never_fetched"]
+
+
 def run():
     tests = [test_discovery_and_coverage, test_failed_tournaments_incomplete, test_other_sports_incomplete,
              test_non_match_catalogue_uses_independent_authoritative_lists,
@@ -1704,7 +1724,7 @@ def run():
              test_boost_bounded_share_of_capacity, test_close_returns_pending_cycle_immediately,
              test_detail_validity_fixed_at_confirmation, test_overview_cooldown_expiry_reprobes_detail_after_earlier_detail,
              test_overview_role_from_request_time, test_fit_counts_hot_overview_fallbacks,
-             test_stale_detail_does_not_override_newer_overview]
+             test_stale_detail_does_not_override_newer_overview, test_prematch_reports_freshness_pressure]
     for test in tests:
         test()
     print(f"tests_prematch: OK – {len(tests)} scenárov offline")

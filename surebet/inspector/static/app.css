@@ -304,6 +304,23 @@ pre.json { margin: 0; background: var(--panel); border: 1px solid var(--line); b
 .opp-h .s { color: var(--muted); font-size: 12px; }
 .opp .tbl td, .opp .tbl th { padding-left: 14px; }
 .opp-f { padding: 8px 14px; border-top: 1px solid var(--line); display: flex; gap: 10px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--muted); }
+.opp-h .conf { margin-left: auto; font-size: 11px; color: var(--muted); border: 1px solid var(--line2); border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
+.opp-h .conf b { font: 600 13px var(--mono); color: var(--text); }
+.opp-h .conf.ok { border-color: rgba(47,207,116,.5); }
+.opp-h .conf.ok b { color: var(--up); }
+.opp-h .conf.warn { border-color: rgba(242,179,61,.55); }
+.opp-h .conf.warn b { color: var(--warn); }
+.opp-h .conf.bad { border-color: rgba(242,85,90,.55); }
+.opp-h .conf.bad b { color: var(--down); }
+.opp-h .conf.unknown { border-style: dashed; color: var(--dim); }
+.conf-d { border-top: 1px solid var(--line); padding: 6px 14px 8px; font-size: 12px; color: var(--muted); }
+.conf-d summary { cursor: pointer; }
+.conf-d[open] summary { margin-bottom: 4px; }
+.diag-link { color: var(--accent); text-decoration: none; border-bottom: 1px dashed rgba(91,156,255,.5); }
+.diag-link:hover { color: var(--text); }
+.field .conf-ctl { display: flex; gap: 6px; align-items: center; }
+.field .conf-ctl input[type="number"] { width: 74px; }
+.field .conf-ctl input[type="range"] { width: 110px; padding: 0; accent-color: var(--accent); }
 
 /* ---------- diagnostics ---------- */
 .dgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; }

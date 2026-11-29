@@ -16,5 +16,4 @@ ProtectHome=yes
 ProtectSystem=strict
 ReadWritePaths=/run/surebet-server
 PrivateDevices=yes
-MemoryMax=64M
 MemorySwapMax=0

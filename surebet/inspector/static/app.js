@@ -13,6 +13,20 @@ const enc = encodeURIComponent;
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ESC[c]);
 const norm = (s) => String(s ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+// diagnostické odkazy: iba http(s); javascript:, data: a podobné sa nikdy nevykreslia
+const httpUrl = (u) => { try { const x = new URL(String(u ?? ""), location.href); return /^https?:$/.test(x.protocol) ? x.href : null; } catch { return null; } };
+
+const ARB_CONF_PREF = "surebet.inspector.arb.min-confidence";
+function arbConfidencePreference() {
+  try {
+    const v = localStorage.getItem(ARB_CONF_PREF);
+    if (v !== null && /^(?:100|\d{1,2})$/.test(v)) return v;
+  } catch { /* Inspector funguje aj bez úložiska prehliadača. */ }
+  return "80";
+}
+function rememberArbConfidence(v) {
+  try { localStorage.setItem(ARB_CONF_PREF, v); } catch { /* iba preferencia */ }
+}
 
 const S = {
   off: 0, books: [], endpoints: [], configured: [], booksLoaded: false,
@@ -26,8 +40,11 @@ const S = {
   ev: null, evKey: null, evMissing: false, prices: new Map(), evOld: [], evOldDone: false,
   mk: { q: "", f: "all", closed: new Set() }, lower: "hist", raw: null,
   right: "detail", diag: null,
-  arb: null, af: { state: "active", mode: "all", min: "", sort: "profit" },
+  arb: null, af: { state: "active", mode: "all", min: "", conf: arbConfidencePreference(), sort: "profit" },
   srv: null, ingest: false, odds: { bk: null, q: "", list: null, total: 0, res: null, resMissing: false },
+  quality: { win: 60, sort: { key: "bookmaker", dir: 1 }, data: null, model: null,
+    hist: null, histErr: null, histFor: null, histAt: 0, histLoading: false, histInflight: false,
+    histLegacy: false, err: null, inflight: false },
   pane: "nav",
 };
 const now = () => Date.now() / 1000 + S.off;
@@ -148,7 +165,7 @@ async function post(path, body) {
 
 function parseHash() {
   const p = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
-  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops") return { view: p[0], bk: null, src: null, fid: null };
+  if (p[0] === "arb" || p[0] === "servers" || p[0] === "books" || p[0] === "ops" || p[0] === "quality") return { view: p[0], bk: null, src: null, fid: null };
   if (p[0] === "odds") return { view: "odds", bk: p[1] || null, src: null, fid: p.slice(2).join("/") || null };
   if (p[0] === "b" && p[1]) return { view: "b", bk: p[1], src: p[2] || null, fid: p.slice(3).join("/") || null };
   return { view: "", bk: null, src: null, fid: null };
@@ -168,11 +185,12 @@ function onRoute() {
   const prev = S.route;
   S.route = r;
   renderTabs();
-  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops") {
+  if (r.view === "servers" || r.view === "books" || r.view === "odds" || r.view === "ops" || r.view === "quality") {
     closeStream();
     if (r.view === "servers") { if (prev.view !== "servers" || !$("#srvlist")) renderServersShell(); loadServers(); }
     else if (r.view === "books") renderBooksView();
     else if (r.view === "ops") renderOpsView();
+    else if (r.view === "quality") renderQualityView();
     else {
       if (prev.view !== "odds" || prev.bk !== r.bk || !$("#oddslist")) renderOddsShell();
       if (prev.fid !== r.fid) { S.odds.res = null; S.odds.resMissing = false; }
@@ -227,7 +245,7 @@ function bookState(b) { return b ? b.state : "waiting"; }
 function renderTabs() {
   const el = $("#tabs");
   const v = S.route.view;
-  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"]]
+  const fixed = [["servers", "Servery"], ["books", "Stávkovky"], ["odds", "Kurzy"], ["ops", "Prevádzka"], ["quality", "Kvalita zberu"]]
     .map(([k, t]) => `<button class="tab fixed${v === k ? " on" : ""}" role="tab" data-view="${k}">${t}</button>`).join("");
   const html = fixed + S.books.map((b) => {
     const on = S.route.view === "b" && S.route.bk === b.bookmaker;
@@ -367,7 +385,7 @@ function renderOpsBody(d) {
     const rej = Object.entries(c.rejected || {}).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(", ");
     const cs = c.collector_state || {};
     const csLine = Object.entries(cs).slice(0, 6).map(([k, v]) => `${esc(k)}=${esc(v)}`).join(", ");
-    return `<tr><td class="mono">${esc(c.name || "")}</td><td>${esc(c.site || c.automat || "")}</td>
+    return `<tr><td class="mono">${esc(c.name || "")}</td><td>${esc(c.site || c.automat || "")}${c.parent ? `<div class="dim">kanál ${esc(c.parent)}</div>` : ""}</td>
       <td><b>${esc(c.state || (c.reachable ? "dostupný" : c.reachable === false ? "nedostupný" : "–"))}</b>${c.reason ? `<div class="dim">${esc(c.reason)}</div>` : ""}${c.error ? `<div class="down">${esc(c.error)}</div>` : ""}</td>
       <td class="mono">${c.last_accept_at ? agoEl(c.last_accept_at, "") : (c.last_upload_at ? agoEl(c.last_upload_at, "") : "–")}</td>
       <td class="num mono">${esc(c.accepted ?? c.uploads ?? "–")}<div class="dim">${esc(c.items ?? "")}</div></td>
@@ -378,17 +396,682 @@ function renderOpsBody(d) {
     <td>${m.ingesting ? '<span class="tag ok">ingesting</span>' : '<span class="tag bad">neingestuje</span>'}${m.available ? '<span class="tag ok">dostupný</span>' : '<span class="tag bad">nedostupný</span>'}${(m.reasons || []).length ? `<div class="dim">${esc(m.reasons.join(" · "))}</div>` : ""}</td>
     <td class="num mono">${esc(m.fixtures ?? 0)}<div class="dim">${esc(m.prematch ?? 0)} PRE · ${esc(m.live ?? 0)} LIVE · pre arbitráž ${esc(m.eligible ?? 0)}</div></td>
     <td class="num mono">${esc(m.markets ?? 0)}<div class="dim">výberov ${esc(m.selections ?? 0)}</div></td>
-    <td class="mono">${m.last_batch ? agoEl(m.last_batch, "") : "–"}</td></tr>`).join("");
+    <td class="mono">${m.last_batch ? agoEl(m.last_batch, "") : "–"}</td>
+    <td class="num mono">${m.odds_freshness ? [m.odds_freshness.age_lt_30, m.odds_freshness.age_lt_120, m.odds_freshness.age_lt_600, m.odds_freshness.age_gte_600].map(esc).join(" / ") : "–"}
+    <div class="dim">${m.odds_freshness ? `${esc(m.odds_freshness.expired)} exp. · ${esc(m.odds_freshness.unknown)} bez času` : ""}</div></td></tr>`).join("");
   const conf = (d.conflicts || []).map((c) => `<div><b>${esc(c.kind)}</b> · ${esc(c.bookmaker)} · <span class="mono">${esc(c.conflict || c.mode || "")}</span> <span class="dim">${esc(c.duplicate_export || c.owner_export || (c.sources || []).join(", "))}</span></div>`).join("");
   const counts = (d.ingestion && d.ingestion.per_source && Object.values(d.ingestion.per_source).map((p) => `<tr><td><b>${esc(p.bookmaker)}</b></td><td class="mono">${esc(p.source)}</td><td class="mono">${esc((p.sports || []).join(", "))}</td><td class="num mono">${esc(p.fixtures)} z. · ${esc(p.markets)} trhov · ${esc(p.selections)} výberov</td><td class="mono">odmietnuté: ${esc(p.rejected_batches)}/${esc(p.rejected_fixtures)}/${esc(p.rejected_markets)}</td><td class="mono">${p.last_batch ? agoEl(p.last_batch, "") : "–"}</td></tr>`).join("")) || "";
   const apps = (d.ops || []).map((o) => `<div><span>${esc(o.name)}</span><b>${o.reachable ? '<span class="up">dostupný</span>' : o.reachable === false ? `<span class="down">nedostupný</span> ${esc(o.error || "")}` : "–"}</b></div>`).join("");
-  el.innerHTML = `<div class="card"><h3>Prevádzka (statusové endpointy --ops)</h3>${apps || '<p class="note">Žiadny --ops endpoint nakonfigurovaný.</p>'}
+  const pct = (v) => (typeof v === "number" ? `${Math.round(v * 100)} %` : "–");
+  const nf = (v, d = 2) => (typeof v === "number" ? String(Math.round(v * 10 ** d) / 10 ** d) : "–");
+  const rateRows = ((d.rates && d.rates.entries) || []).map((r) => {
+    const lat = r.latency_ms || {}, alloc = r.allocation || {}, wl = r.workload || {};
+    const recent = (r.adjustments || []).slice(-4).map((a) => esc(a.reason || "?")).join(", ");
+    const last = r.last_adjustment ? `${fmtT(r.last_adjustment.at)} ${esc(r.last_adjustment.reason || "")}` : "–";
+    return `<tr><td><b>${esc(r.bookmaker || "–")}</b><div class="dim">${esc(r.producer || "–")} · ${esc(r.transport)}${r.auxiliary ? ` · kanál ${esc(r.parent || "")}` : ""}${r.path ? ` · ${esc(r.path)}` : ""}</div></td>
+      <td>${r.mode === "passive" ? '<span class="tag">pasívne</span>' : '<span class="tag ok">adaptívne</span>'}</td>
+      <td class="num mono">${nf(r.current_rps)} / ${nf(r.initial_rps)} / ${nf(r.adaptive_ceiling_rps)} / ${nf(r.hard_max_rps)}<div class="dim">teraz / štart / adaptívny strop / tvrdý strop · merané ${nf(r.observed_rps)}/s</div></td>
+      <td class="num mono">${pct(r.utilization)}<div class="dim">${pct(r.success_rate)} ok · ${pct(r.error_rate)} chyby</div></td>
+      <td class="num mono">${nf(lat.p50, 0)} / ${nf(lat.p95, 0)} ms</td>
+      <td class="num mono">${esc(alloc.discovery ?? "–")} / ${esc(alloc.refresh ?? "–")}<div class="dim">${wl.pending != null || wl.overdue != null ? `${esc(wl.pending ?? "–")} čaká · ${esc(wl.overdue ?? "–")} po lehote` : `${esc(wl.demand ?? "–")} dopyt · ${esc(wl.requests ?? "–")} požiadaviek`}</div></td>
+      <td class="mono">${r.backoff_until ? `⛔ do ${fmtT(r.backoff_until)}` : "—"}<div class="dim">${last}${recent ? ` · ${recent}` : ""}</div></td>
+      <td class="mono">${r.stale ? '<span class="tag stale">stale</span>' : '<span class="dim">čerstvé</span>'}<div class="dim">${r.observed_at ? agoEl(r.observed_at, "") : "bez času"}</div></td></tr>`;
+  }).join("");
+  const fr = (d.rates && d.rates.freshness) || {};
+  const freshLine = fr.total == null ? "" : `<p class="note">Hlásenia tempa: ${esc(fr.total)} · ${esc(fr.fresh ?? 0)} fresh · ${esc(fr.stale ?? 0)} stale · ${esc(fr.unknown ?? 0)} bez času (stale po ${esc(fr.stale_after ?? "–")} s). Vek: ${(fr.buckets || []).map((b) => `${esc(b.lt != null ? `<${b.lt}` : `≥${b.gte}`)} s: ${esc(b.n)}`).join(" · ")}${d.rates && d.rates.truncated ? " · zoznam je skrátený" : ""}</p>`;
+  el.innerHTML = `<div class="card"><h3 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">Prevádzka (statusové endpointy --ops)<span class="spacer"></span><a class="btn" href="#/quality">Kvalita zberu</a></h3>${apps || '<p class="note">Žiadny --ops endpoint nakonfigurovaný.</p>'}
     ${d.ops && d.ops.length ? `<table class="tbl" style="margin-top:8px"><tr><th>Endpoint</th><th>Stránka/automat</th><th>Stav</th><th>Posledný upload/accept</th><th class="num">Prijaté</th><th>Odmietnuté / stav</th></tr>${collectors || '<tr><td colspan="6" class="dim">brána nehlási žiadne stránky/automaty</td></tr>'}</table>` : ""}</div>
-    <div class="card"><h3>Zdroje (príjem kurzov)</h3><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Posledná dávka</th></tr>${srcRows || '<tr><td colspan="6" class="dim">žiadny zdroj</td></tr>'}</table>
+    <div class="card"><h3>Zdroje (príjem kurzov)</h3><table class="tbl"><tr><th>Stávkovka</th><th>Zdroj</th><th>Ingesting?</th><th class="num">Zápasy</th><th class="num">Trhy</th><th>Posledná dávka</th><th class="num">Vek otvorených trhov<br>&lt;30 / 30–119 / 120–599 / ≥600 s</th></tr>${srcRows || '<tr><td colspan="7" class="dim">žiadny zdroj</td></tr>'}</table>
     ${counts ? `<table class="tbl" style="margin-top:8px"><tr><th>Stávkovka</th><th>Zdroj</th><th>Športy</th><th class="num">Zápasy · trhy · výbery</th><th>Odmietnuté dávky/zápasy/trhy</th><th>Posledná dávka</th></tr>${counts}</table>` : ""}</div>
+    <div class="card"><h3>Tempo zberu (adaptívne / pasívne)</h3><p class="note">Údaje pochádzajú z hlásení zberačov; pasívny režim nemá učenie tempa, preto sú adaptívne polia N/A. Stale = hlásenie staršie než ${esc((d.rates && d.rates.freshness && d.rates.freshness.stale_after) ?? "–")} s.</p>
+    ${freshLine}
+    <table class="tbl"><tr><th>Stávkovka / producent</th><th>Režim</th><th class="num">Tempo /s</th><th class="num">Vyťaženie</th><th class="num">Latencia</th><th class="num">Objav/obnova · front</th><th>Backoff · dôvody</th><th>Stav hlásenia</th></tr>${rateRows || '<tr><td colspan="8" class="dim">zberače nehlásia tempo</td></tr>'}</table></div>
     <div class="card"><h3>Konflikty producentov</h3>${conf || '<p class="note">Žiadny duplicate_producer ani multiple_producers.</p>'}</div>
     <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>`;
 }
+
+// ------------------------------------------------------------------ kvalita zberu
+
+const Q_WINDOWS = [[15, "15 min"], [60, "1 h"], [360, "6 h"], [1440, "24 h"]];
+const Q_PALETTE = ["#5b9cff", "#2fcf74", "#f2b33d", "#e5484d", "#38bdf8", "#c084fc",
+  "#f97316", "#22d3ee", "#a3e635", "#fb7185", "#818cf8", "#facc15"];
+const Q_BANDS = [["age_lt_30", "<30"], ["age_lt_120", "30–119"], ["age_lt_600", "120–599"], ["age_gte_600", "≥600"]];
+const Q_PROC = { ingest_ms_avg: ["spracovanie dávky", "ms"], backpressure_sec: ["spätný tlak", "s"],
+  sample_ms: ["vzorka", "ms"], sample_cpu_ms: ["CPU vzorky", "ms"] };
+
+const qn = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const qv = (o, k) => (o && typeof o === "object" ? qn(o[k]) : null);
+const qt = (o, k) => (o && typeof o === "object" && o[k] != null && o[k] !== "" ? String(o[k]) : null);
+const qnum = (v, d = 0) => (v == null ? "–" : v.toLocaleString("sk-SK", { maximumFractionDigits: d }));
+const qpct = (v) => (v == null ? "–" : `${Math.round(v * 10) / 10} %`);
+const qage = (v) => (v == null ? "–" : `${Math.round(v * 10) / 10} s`);
+const qbytes = (v) => (v == null ? "–" : bytes(v));
+const qUnknown = '<span class="dim">neznáme</span>';
+const qAny = (...vals) => vals.some((v) => v != null);
+
+// riadok kvality: stávkovka + zdroj + fáza; rovnaká stávkovka môže mať viac riadkov (bez deduplikácie)
+const qRowKey = (r) => `${r && r.bookmaker != null ? r.bookmaker : "–"}/${r && r.source != null ? r.source : "–"}/${r && r.mode != null ? r.mode : ""}`;
+const qRowLabel = (r) => {
+  const bk = (r && r.bookmaker) || "–";
+  const src = r && r.source != null ? ` · ${r.source}` : "";
+  const mode = r && r.mode != null && r.mode !== "" ? ` (${r.mode})` : "";
+  return `${bk}${src}${mode}`;
+};
+
+// fallback bez d.quality: mód zdroja + príjem + tempo + zberač; nedostupné polia ostávajú null (žiadny odhad)
+const Q_TERMINAL = new Set(["denied", "rate_limited", "auth_required", "blocked", "disabled", "off", "stopped"]);
+const qPhase = (source) => (source === "prematch" || source === "live" ? source : null);
+
+// starý /api/ops: natívne tempo má source fortuna/tipos + path s fázou, prehliadačové source prematch
+// a producenta nike/stake. Zhoda musí byť jediná, inak tempo radšej nepriradíme.
+function qRateFor(m, rates, collectors) {
+  const cands = rates.filter((r) => r.bookmaker === m.bookmaker);
+  if (!cands.length) return null;
+  const phase = qPhase(m.source);
+  if (phase) {
+    const native = cands.filter((r) => (r.transport === "native" || (!r.transport && r.path))
+      && String(r.path || "").split(".").includes(phase));
+    if (native.length === 1) return native[0];
+  }
+  const site = collectors.find((c) => c && !c.aux && c.bookmaker === m.bookmaker
+    && c.site && c.source?.name === m.source);
+  if (site) {
+    const browser = cands.filter((r) => r.transport !== "native" && r.transport !== "passive"
+      && r.producer === site.site && (r.source === m.source || (site.name && r.source === site.name)));
+    if (browser.length === 1) return browser[0];
+  }
+  const passive = cands.filter((r) => r.transport === "passive" && r.source === m.source);
+  return passive.length === 1 ? passive[0] : null;
+}
+
+function qualityFallback(d) {
+  const modes = Object.values((d && d.modes) || {}).filter((m) => m && m.source);
+  const rates = ((d && Array.isArray(d.rates) ? d.rates : (d && d.rates && d.rates.entries)) || [])
+    .filter((r) => r && typeof r === "object");
+  const knownBooks = [...new Set([...(d && d.bookmakers) || [], ...modes.map((m) => m.bookmaker), ...rates.map((r) => r.bookmaker)])];
+  // starší tvar: "sites" = [site, state, reason]; bookmaker sa dopĺňa len jednoznačnou zhodou mena
+  const collectors = (Array.isArray(d && d.collectors) && d.collectors.length ? d.collectors
+    : Array.isArray(d && d.sites) ? d.sites.map((x) => {
+      const [site, state, reason] = Array.isArray(x) ? x : [];
+      const hits = knownBooks.filter((b) => norm(b) === norm(site) || norm(b).includes(norm(site)) || norm(site).includes(norm(b)));
+      return { site, state, reason, bookmaker: hits.length === 1 ? hits[0] : null, reachable: state === "enabled" };
+    }) : []).filter((c) => c && typeof c === "object");
+  const per = (d && d.ingestion && d.ingestion.per_source) || {};
+  const rows = [], seen = new Set();
+  const push = (row) => { const k = `${row.bookmaker}/${row.source}`; if (seen.has(k)) return; seen.add(k); rows.push(row); };
+  for (const m of modes) {
+    const ing = per[`${m.bookmaker}/${m.source}`] || null;
+    const rate = qRateFor(m, rates, collectors);
+    const site = collectors.find((c) => !c.aux && c.bookmaker === m.bookmaker && c.source?.name === m.source);
+    const of = m.odds_freshness || null;
+    let freshness = null;
+    if (of) {
+      const bands = {};
+      for (const [k] of Q_BANDS) bands[k] = qn(of[k]);
+      const measured = Q_BANDS.reduce((n, [k]) => n + (bands[k] || 0), 0);
+      const expired = qn(of.expired), unknown = qn(of.unknown);
+      const fresh = measured && expired != null ? measured - expired : null;
+      freshness = { fixture: null, selection: null, market: {
+        p50: null, p95: null, p99: null, max: null, fresh: fresh, expired: expired, unknown: unknown,
+        fresh_pct: fresh != null && measured ? 100 * fresh / measured : null,
+        expired_pct: expired != null && measured ? 100 * expired / measured : null, bands } };
+    }
+    // terminálny stav zberača má prednosť pred „unusable“ módom (403/429/401 sa nesmie skryť)
+    const terminal = site && Q_TERMINAL.has(site.state) ? site : null;
+    push({
+      bookmaker: m.bookmaker, source: m.source, mode: qPhase(m.source), state: terminal ? terminal.state : m.state ?? null,
+      stale: terminal ? true : rate ? rate.stale === true : null, reason: (terminal && terminal.reason) || (m.reasons || []).join(" · ") || null,
+      rate,
+      coverage: (ing || m.fixtures != null) ? { received: qn((ing || m).fixtures), markets: qn((ing || m).markets),
+        selections: qn((ing || m).selections), sports: ing && Array.isArray(ing.sports) ? ing.sports.length : null,
+        competitions: null, discovered: null, complete: null, partial: null, unknown: null, first_pending: null,
+        refresh_pending: null, overdue: null, discovery_complete: null, catalogue_at: null, cycle_at: null, complete_pct: null } : null,
+      freshness, throughput: null, efficiency: null, _fallback: true,
+      _ing: ing, _lastBatch: (ing && ing.last_batch) || m.last_batch || null,
+    });
+  }
+  // zberač bez módu: zachovaj terminálny stav, ale nezakladaj duplicitný riadok k existujúcemu zdroju
+  for (const c of collectors) {
+    if (c.aux) continue;
+    const src = c.source && typeof c.source === "object" ? c.source : null;
+    const source = (src && src.name) || c.site || null;
+    if (!c.bookmaker || !source) continue;
+    const key = `${c.bookmaker}/${source}`;
+    if (seen.has(key)) continue;
+    push({
+      bookmaker: c.bookmaker, source, mode: qPhase(source),
+      state: c.state ?? (src && src.state) ?? null,
+      stale: c.reachable === false ? true : null, reason: c.reason || null, rate: null,
+      coverage: src ? { received: qn(src.fixtures), markets: qn(src.markets),
+        selections: qn(src.selections), sports: null, competitions: null, discovered: null, complete: null,
+        partial: null, unknown: null, first_pending: null, refresh_pending: null, overdue: null,
+        discovery_complete: null, catalogue_at: null, cycle_at: null, complete_pct: null } : null,
+      freshness: null, throughput: null, efficiency: null, _fallback: true, _lastBatch: c.last_accept_at || null,
+    });
+  }
+  return rows;
+}
+
+function qualityModel(d) {
+  const q = d && d.quality;
+  const has = !!(q && Array.isArray(q.rows));
+  const rows = has ? q.rows.filter((r) => r && typeof r === "object") : qualityFallback(d);
+  return { at: qn(q && q.at) ?? qn(d && d.now), rows, resources: (q && q.resources) || null,
+    history: (q && q.history) || null, derived: !has, error: qt(q, "error") };
+}
+
+async function loadQuality() {
+  if (S.route.view !== "quality" || S.quality.inflight) return;
+  S.quality.inflight = true;
+  try {
+    const d = await api("/api/ops");
+    if (S.route.view !== "quality") return;
+    S.quality.data = d;
+    S.quality.err = null;
+    if (d && d.quality) {
+      S.quality.histLegacy = false;
+      renderQuality();
+      loadQualityHistory(false);
+    } else {
+      // starší server bez d.quality nemá ani /api/quality/history – 404 sa neposiela vôbec
+      S.quality.histLegacy = true;
+      S.quality.hist = null;
+      S.quality.histErr = null;
+      S.quality.histFor = null;
+      renderQuality();
+    }
+  } catch (e) {
+    if (S.route.view !== "quality") return;
+    S.quality.err = e.message;
+    renderQuality();
+  } finally {
+    S.quality.inflight = false;
+  }
+}
+
+async function loadQualityHistory(force = false) {
+  if (S.route.view !== "quality" || S.quality.histInflight || S.quality.histLegacy) return;
+  const win = S.quality.win;
+  if (!force && S.quality.histFor === win && Date.now() - S.quality.histAt < 20000) return;
+  S.quality.histInflight = true;
+  S.quality.histLoading = true;
+  if (force) renderQuality();
+  try {
+    const h = await api(`/api/quality/history?minutes=${win}`);
+    if (S.route.view !== "quality" || S.quality.win !== win) return;
+    S.quality.hist = h;
+    S.quality.histErr = null;
+  } catch (e) {
+    if (S.route.view !== "quality" || S.quality.win !== win) return;
+    S.quality.hist = null;
+    S.quality.histErr = e.message;
+    if (e.status === 404) {
+      // starší server bez endpointu: neskúšaj znova pri každom pollu
+      S.quality.histLegacy = true;
+    }
+  } finally {
+    S.quality.histInflight = false;
+    if (S.route.view === "quality" && S.quality.win === win) {
+      S.quality.histFor = win;
+      S.quality.histAt = Date.now();
+      S.quality.histLoading = false;
+      renderQuality();
+    }
+  }
+}
+
+function renderQualityView() {
+  if (S.route.view !== "quality") return;
+  if (!$("#qbody")) {
+    $("#app").innerHTML = `<div class="arb"><div class="arb-in stack" id="qbody">
+      <div class="card"><h3>Kvalita zberu</h3><div id="qhead" class="note">Načítavam…</div></div>
+      <div class="card" style="padding:0"><div style="overflow-x:auto" id="qov"><div class="feed-foot">Načítavam…</div></div></div>
+      <div class="card"><h3>Zdroje a prostredie</h3><div id="qres"></div></div>
+      <div class="card"><h3 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">História kvality
+        <span class="seg" id="qwin"></span><span class="note" style="margin-left:auto">15 min – 24 h · medzery sa nespájajú</span></h3>
+        <div id="qhist"></div></div>
+    </div></div>`;
+    $("#qbody").addEventListener("click", (e) => {
+      const th = e.target.closest("[data-qsort]");
+      if (th) {
+        const key = th.dataset.qsort;
+        const col = Q_COLS.find((c) => c.key === key);
+        if (!col) return;
+        if (S.quality.sort.key === key) S.quality.sort.dir *= -1;
+        else S.quality.sort = { key, dir: col.text ? 1 : -1 };
+        renderQuality();
+        return;
+      }
+      const win = e.target.closest("[data-qwin]");
+      if (win) {
+        const v = +win.dataset.qwin;
+        if (!Q_WINDOWS.some(([x]) => x === v) || v === S.quality.win) return;
+        S.quality.win = v;
+        S.quality.hist = null;
+        S.quality.histErr = null;
+        S.quality.histFor = null;
+        if (S.quality.data && S.quality.data.quality) S.quality.histLegacy = false;
+        renderQuality();
+        loadQualityHistory(true);
+      }
+    });
+  }
+  renderQuality();
+  loadQuality();
+}
+
+function renderQuality() {
+  if (S.route.view !== "quality" || !$("#qbody")) return;
+  const winEl = $("#qwin");
+  if (winEl) winEl.innerHTML = Q_WINDOWS.map(([v, l]) =>
+    `<button type="button" data-qwin="${v}" class="${S.quality.win === v ? "on" : ""}">${l}</button>`).join("");
+  const d = S.quality.data;
+  if (!d) {
+    $("#qhead").innerHTML = S.quality.err
+      ? `<div class="banner bad">Prevádzku sa nepodarilo načítať: ${esc(S.quality.err)}</div>`
+      : '<div class="feed-foot">Načítavam…</div>';
+    $("#qov").innerHTML = '<div class="feed-foot">Načítavam…</div>';
+    $("#qres").innerHTML = '<div class="feed-foot">Načítavam…</div>';
+    renderQualityHistory({});
+    return;
+  }
+  const m = qualityModel(d);
+  S.quality.model = m;
+  const src = m.derived ? '<span class="tag stale">odvodené</span> <span class="dim">(bez d.quality)</span>'
+    : '<span class="tag ok">d.quality</span>';
+  $("#qhead").innerHTML = `${S.quality.err ? `<div class="banner bad">Obnovenie zlyhalo: ${esc(S.quality.err)}; zobrazená posledná vzorka.</div>` : ""}
+    <div class="note">Vzorka <b>${esc(fmtFull(m.at))}</b>${m.at ? ` · ${agoEl(m.at, "pred ")}` : ""} · zdroj ${src} · riadkov ${qnum(m.rows.length)}</div>
+    ${m.derived ? `<div class="banner warn" style="margin-top:6px">${I.warn}<div><b>Odvodený prehľad.</b> /api/ops neposkytuje <span class="mono">d.quality</span>
+      (alebo ešte nemá prvú vzorku): stav a čerstvosť sú z módov zdrojov, počty z príjmu, tempo z hlásení zberačov, prostredie z <span class="mono">--host-status</span>.
+      Polia, ktoré tam nie sú, ostávajú „–“; nič sa neodhaduje.</div></div>` : ""}
+    ${m.error ? `<div class="banner bad" style="margin-top:6px">${esc(m.error)}</div>` : ""}
+    <p class="note" style="margin:6px 0 0">Čerstvosť je vek v sekundách (p50/p95/p99/max), pásma &lt;30 / 30–119 / 120–599 / ≥600 s.
+    Priepustnosť sú udalosti za minútu tak, ako ich normalizoval server. Percentá sú 0–100; „–“ znamená, že zdroj pole neposkytol.</p>`;
+  renderQualityOverview(m);
+  renderQualityResources(d, m);
+  renderQualityHistory(m);
+}
+
+const Q_COLS = [
+  { key: "bookmaker", label: "Stávkovka", text: true, get: (r) => r.bookmaker ?? "",
+    cell: (r) => `<b>${esc(r.bookmaker ?? "–")}</b>${r._fallback ? ' <span class="tag stale">odvodené</span>' : ""}` },
+  { key: "source", label: "Zdroj", text: true, get: (r) => r.source ?? "",
+    cell: (r) => `<span class="mono">${esc(r.source ?? "–")}</span>` },
+  { key: "mode", label: "Fáza", text: true, get: (r) => r.mode ?? "",
+    cell: (r) => (r.mode == null || r.mode === "" ? '<span class="dim">–</span>' : `<span class="mono">${esc(r.mode)}</span>`) },
+  { key: "state", label: "Stav", text: true, get: (r) => r.state ?? "",
+    cell: (r) => {
+      const st = r.state == null ? '<span class="dim">–</span>' : `<span class="mono">${esc(r.state)}</span>`;
+      const stale = r.stale === true ? ' <span class="tag stale">stale</span>'
+        : r.stale === false ? ' <span class="dim">čerstvé</span>' : ' <span class="dim">stav –</span>';
+      return st + stale + (r.reason ? `<div class="dim">${esc(r.reason)}</div>` : "");
+    } },
+  { key: "tempo", label: "Tempo /s", get: (r) => qn((r.rate || {}).current_rps),
+    cell: (r) => {
+      const rt = r.rate;
+      if (!rt || typeof rt !== "object") return '<span class="dim">–</span>';
+      const passive = rt.mode === "passive";
+      const pct01 = (v) => (v == null ? "–" : `${Math.round(v * 1000) / 10} %`);
+      const lat = rt.latency_ms && typeof rt.latency_ms === "object" ? rt.latency_ms : {};
+      const alloc = rt.allocation && typeof rt.allocation === "object" ? rt.allocation : null;
+      const wl = rt.workload && typeof rt.workload === "object" ? rt.workload : null;
+      const lines = [`<span class="mono">${qnum(qn(rt.current_rps), 2)} / ${qnum(qn(rt.observed_rps), 2)} /s</span>
+        <span class="dim">teraz / merané</span>${rt.stale ? ' <span class="tag stale">stale</span>' : ""}`];
+      lines.push(passive
+        ? '<span class="dim">režim pasívne · adaptívne polia N/A</span>'
+        : `<span class="dim">štart ${qnum(qn(rt.initial_rps), 2)} · strop ${qnum(qn(rt.adaptive_ceiling_rps), 2)} · tvrdý ${qnum(qn(rt.hard_max_rps), 2)}
+          · vyťaženie ${pct01(qn(rt.utilization))} · úspech ${pct01(qn(rt.success_rate))} · chyby ${pct01(qn(rt.error_rate))}</span>`);
+      if (!passive && (qn(lat.p50) != null || qn(lat.p95) != null))
+        lines.push(`<span class="dim">latencia ${qnum(qn(lat.p50), 0)}/${qnum(qn(lat.p95), 0)} ms</span>`);
+      const allocBits = alloc ? `objav ${qnum(qn(alloc.discovery))} · obnova ${qnum(qn(alloc.refresh))}` : "";
+      const wlBits = wl ? `front ${qnum(qn(wl.pending))} čaká · ${qnum(qn(wl.overdue))} po lehote` : "";
+      if (allocBits || wlBits) lines.push(`<span class="dim">${[allocBits, wlBits].filter(Boolean).join(" · ")}</span>`);
+      if (rt.backoff_until) lines.push(`<span class="dim">⛔ backoff do ${esc(fmtT(qn(rt.backoff_until)))}</span>`);
+      const changes = Array.isArray(rt.adjustments) ? rt.adjustments : [];
+      if (changes.length) lines.push(`<details><summary>Úpravy tempa (${changes.length})</summary>${changes.map((a) =>
+        `<div class="dim">${esc(fmtT(qn(a.at)))} · ${qnum(qn(a.from), 2)} → ${qnum(qn(a.to), 2)}/s · ${esc(a.reason ?? "–")}</div>`
+      ).join("")}</details>`);
+      return lines.join("");
+    } },
+  { key: "coverage", label: "Pokrytie", get: (r) => qv(r.coverage, "complete_pct"),
+    cell: (r) => {
+      const c = r.coverage;
+      if (!c || typeof c !== "object") return '<span class="dim">–</span>';
+      const cp = qv(c, "complete_pct"), disc = qv(c, "discovered"), recv = qv(c, "received");
+      const comp = qv(c, "complete"), part = qv(c, "partial"), unk = qv(c, "unknown");
+      const fp = qv(c, "first_pending"), rp = qv(c, "refresh_pending"), od = qv(c, "overdue");
+      const dc = c.discovery_complete, done = qv(c, "discovery_done"), total = qv(c, "discovery_total");
+      const cat = qn(c.catalogue_at), cyc = qn(c.cycle_at);
+      const sp = qv(c, "sports"), co = qv(c, "competitions"), mk = qv(c, "markets"), se = qv(c, "selections");
+      const lines = [`<span class="mono">${qpct(cp)}</span> · objavené ${qnum(disc)} · prijaté ${qnum(recv)}`];
+      if (qAny(comp, part, unk)) lines.push(`úplné ${qnum(comp)} · čiastočné ${qnum(part)} · neznáme ${qnum(unk)}`);
+      if (qAny(fp, rp, od)) lines.push(`čaká prvé ${qnum(fp)} · obnova ${qnum(rp)} · po lehote ${qnum(od)}${c.overdue_unit ? ` ${esc(c.overdue_unit)}` : ""}`);
+      if (qAny(dc, done, total)) lines.push(`objavovanie ${dc === true ? "úplné" : dc === false ? "neúplné" : "–"}${qAny(done, total) ? ` ${qnum(done)}/${qnum(total)}` : ""}`);
+      if (qAny(cat, cyc)) lines.push(`katalóg ${cat ? `${esc(fmtT(cat))} · ${agoEl(cat, "")}` : "–"} · cyklus ${cyc ? `${esc(fmtT(cyc))} · ${agoEl(cyc, "")}` : "–"}`);
+      if (qAny(sp, co, mk, se)) lines.push(`športy ${qnum(sp)} · súťaže ${qnum(co)} · trhy ${qnum(mk)} · výbery ${qnum(se)}`);
+      if (r._ing && qAny(qn(r._ing.rejected_batches), qn(r._ing.rejected_fixtures), qn(r._ing.rejected_markets)))
+        lines.push(`<span class="dim">odmietnuté dávky/zápasy/trhy ${qnum(qn(r._ing.rejected_batches))}/${qnum(qn(r._ing.rejected_fixtures))}/${qnum(qn(r._ing.rejected_markets))}</span>`);
+      return lines.map((x) => `<div>${x}</div>`).join("");
+    } },
+  { key: "freshness", label: "Čerstvosť (vek v s)", get: (r) => qv((r.freshness || {}).selection, "p95"),
+    cell: (r) => {
+      const f = r.freshness;
+      if (!f || typeof f !== "object") return '<span class="dim">–</span>';
+      const line = (label, x) => (x && typeof x === "object"
+        ? `<div><b>${label}</b> <span class="mono">${qage(qn(x.p50))}/${qage(qn(x.p95))}/${qage(qn(x.p99))}/${qage(qn(x.max))}</span>
+            <span class="dim">čerstvé ${qnum(qn(x.fresh))} · expir. ${qnum(qn(x.expired))} · bez času ${qnum(qn(x.unknown))} · ${qpct(qn(x.fresh_pct))}/${qpct(qn(x.expired_pct))}</span>
+            ${x.bands ? `<div class="dim">pásma ${Q_BANDS.map(([k, l]) => `${esc(l)}: ${qnum(qv(x.bands, k))}`).join(" · ")}</div>` : ""}</div>`
+        : "");
+      return line("výber", f.selection) + line("trh", f.market) + line("zápas", f.fixture);
+    } },
+  { key: "throughput", label: "Priepustnosť / min", get: (r) => {
+      const t = r.throughput || {};
+      for (const k of ["60", "5", "1"]) if (t[k] && typeof t[k] === "object") return qn(t[k].price);
+      return null;
+    },
+    cell: (r) => {
+      const t = r.throughput;
+      if (!t || typeof t !== "object") return `<span class="dim">–</span>${r._lastBatch ? `<div class="dim">posledná dávka ${agoEl(r._lastBatch, "")}</div>` : ""}`;
+      const out = ["1", "5", "60"].filter((k) => t[k] && typeof t[k] === "object").map((k) => {
+        const x = t[k];
+        return `<div><b class="mono">${k} min</b> <span class="mono">obnovy ${qnum(qn(x.refreshed), 1)} · zmeny ${qnum(qn(x.price), 1)} · nezmen. ${qnum(qn(x.unchanged), 1)} · nové E/M/V ${qnum(qn(x.event_new), 1)}/${qnum(qn(x.market_new), 1)}/${qnum(qn(x.selection_new), 1)}</span>
+          <div class="dim">odstr. M/V ${qnum(qn(x.market_removed), 1)}/${qnum(qn(x.selection_removed), 1)} · pozast. M/V ${qnum(qn(x.market_suspended), 1)}/${qnum(qn(x.selection_suspended), 1)} · potvrdené ${qnum(qn(x.confirmed_selections), 1)}</div></div>`;
+      }).join("");
+      return out || '<span class="dim">–</span>';
+    } },
+  { key: "efficiency", label: "Efektivita / požiadavku", get: (r) => qv(r.efficiency, "selections_per_request"),
+    cell: (r) => {
+      const e = r.efficiency;
+      if (!e || typeof e !== "object") return '<span class="dim">–</span>';
+      return `<span class="mono">výbery ${qnum(qn(e.selections_per_request), 2)} · zmeny ${qnum(qn(e.changes_per_request), 2)} · obnovy ${qnum(qn(e.refreshes_per_request), 2)}</span>
+        <div class="dim">${qbytes(qn(e.bytes_per_request))} / požiadavku</div>`;
+    } },
+];
+
+function renderQualityOverview(m) {
+  const el = $("#qov");
+  if (!el) return;
+  if (!m.rows.length) {
+    el.innerHTML = '<div class="feed-foot">Žiadne riadky kvality (zdroje zatiaľ nehlásia).</div>';
+    return;
+  }
+  const rows = m.rows.slice();
+  const sort = S.quality.sort;
+  const col = Q_COLS.find((c) => c.key === sort.key) || Q_COLS[0];
+  rows.sort((a, b) => {
+    let av = col.get(a), bv = col.get(b);
+    if (av == null && bv == null) av = bv = 0;
+    else if (av == null) return 1;
+    else if (bv == null) return -1;
+    const cmp = typeof av === "number" && typeof bv === "number" ? av - bv : String(av).localeCompare(String(bv), "sk");
+    if (cmp) return cmp * sort.dir;
+    return String(a.bookmaker ?? "").localeCompare(String(b.bookmaker ?? ""), "sk")
+      || String(a.source ?? "").localeCompare(String(b.source ?? ""), "sk")
+      || String(a.mode ?? "").localeCompare(String(b.mode ?? ""), "sk");
+  });
+  const head = Q_COLS.map((c) => `<th class="${c.text ? "" : "num"}"><button type="button" data-qsort="${c.key}"
+    style="background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer">${esc(c.label)}${sort.key === c.key ? (sort.dir < 0 ? " ▼" : " ▲") : ""}</button></th>`).join("");
+  const body = rows.map((r) => `<tr>${Q_COLS.map((c) => `<td>${c.cell(r)}</td>`).join("")}</tr>`).join("");
+  el.innerHTML = `<table class="tbl" style="min-width:1180px"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+// fallback z --host-status, keď d.quality.resources chýba: host bez meraní = null, nie 0
+function qualityHostFallback(d) {
+  const body = d && d.host && d.host.host;
+  if (!body) return null;
+  const hi = (body.host && typeof body.host === "object") ? body.host : {};
+  return {
+    host: {
+      configured: true, source: "host-status", error: (d.host && d.host.error) || null,
+      hostname: hi.hostname ?? null, cpu_count: qn(hi.cpu_count), load: Array.isArray(hi.load) ? hi.load : null,
+      mem_total_mb: qn(hi.mem_total_mb), mem_available_mb: qn(hi.mem_available_mb),
+      memory_total_mb: qn(hi.mem_total_mb), memory_mb: null, memory_peak_mb: null,
+      swap_used_mb: qn(hi.swap_used_mb), swap_mb: qn(hi.swap_used_mb),
+      disks: Array.isArray(hi.disks) ? hi.disks : null, alerts: Array.isArray(body.alerts) ? body.alerts : null,
+      cpu_pct: null, cpu_psi: null, memory_psi: null, network_rx_bps: null, network_tx_bps: null, psi: null, net: null,
+    },
+    units: body.units && typeof body.units === "object" ? body.units : null,
+    history: null, processing: null,
+  };
+}
+
+function qUnits(res) {
+  const units = res && res.units;
+  if (Array.isArray(units)) return units.map((u) => (u && typeof u === "object" ? { ...u } : { name: String(u) }));
+  if (units && typeof units === "object") return Object.entries(units).map(([name, u]) => ({ name, ...(u || {}) }));
+  return [];
+}
+
+function qPairs(obj) {
+  if (!obj || typeof obj !== "object") return '<span class="dim">–</span>';
+  const bits = [];
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== null && typeof v === "object") continue;
+    const meta = Q_PROC[k];
+    const label = meta ? `${meta[0]} (${meta[1]})` : k;
+    const val = v == null ? qUnknown : typeof v === "number" ? qnum(v, 2) : esc(v);
+    bits.push(`<span class="mono">${esc(label)}</span>=${val}`);
+  }
+  return bits.join(" · ") || '<span class="dim">(bez skalárov)</span>';
+}
+
+function qPsiText(p) {
+  if (p == null) return qUnknown;
+  if (typeof p === "number") return `${qnum(p, 1)} %`;
+  if (typeof p !== "object") return qUnknown;
+  const some = p.some && typeof p.some === "object" ? p.some : p;
+  const a10 = qn(some.avg10), a60 = qn(some.avg60);
+  if (a10 == null && a60 == null) return qUnknown;
+  return `${qnum(a10, 2)} % / ${qnum(a60, 2)} % <span class="dim">(10/60 s)</span>`;
+}
+
+function renderQualityResources(d, m) {
+  const el = $("#qres");
+  if (!el) return;
+  const res = (m.resources && typeof m.resources === "object") ? m.resources : qualityHostFallback(d);
+  if (!res) {
+    el.innerHTML = '<p class="note">Prostredie nie je dostupné: <span class="mono">d.quality.resources</span> chýba a <span class="mono">--host-status</span> nie je nakonfigurovaný.</p>';
+    return;
+  }
+  const host = res.host && typeof res.host === "object" ? res.host : {};
+  const memTotal = qn(host.memory_total_mb) ?? qn(host.mem_total_mb);
+  let memUsed = qn(host.memory_mb);
+  if (memUsed == null && memTotal != null && qn(host.mem_available_mb) != null) memUsed = Math.max(0, memTotal - host.mem_available_mb);
+  const peak = qn(host.memory_peak_mb);
+  const swap = qn(host.swap_mb) ?? qn(host.swap_used_mb);
+  const rx = qn(host.network_rx_bps) ?? qn(host.net && host.net.rx_bytes_per_s);
+  const tx = qn(host.network_tx_bps) ?? qn(host.net && host.net.tx_bytes_per_s);
+  const load = Array.isArray(host.load) ? host.load.map((v) => qnum(qn(v), 2)).join(", ") : null;
+  const kvc = (label, html) => `<div><span>${esc(label)}</span><b>${html}</b></div>`;
+  const kv = [
+    kvc("Hostname", esc(host.hostname || "–")),
+    kvc("CPU", qn(host.cpu_pct) != null ? `${qnum(qn(host.cpu_pct), 1)} %` : qUnknown
+      + (qn(host.cpu_count) != null ? ` <span class="dim">· ${qnum(qn(host.cpu_count))} jadier${load ? `, load ${esc(load)}` : ""}</span>` : "")),
+    kvc("PSI CPU", qPsiText(host.cpu_psi ?? (host.psi && host.psi.cpu))),
+    kvc("PSI pamäť", qPsiText(host.memory_psi ?? (host.psi && host.psi.memory))),
+    kvc("RAM", memUsed != null && memTotal != null
+      ? `${qnum(memUsed, 1)} / ${qnum(memTotal, 1)} MB${qn(host.mem_used_pct) != null ? ` <span class="dim">(${qnum(qn(host.mem_used_pct), 1)} %)</span>` : ""}`
+      : memTotal != null ? `celkom ${qnum(memTotal, 1)} MB <span class="dim">(použité neznáme)</span>` : qUnknown),
+    kvc("RAM špička", peak != null ? `${qnum(peak, 1)} MB` : qUnknown),
+    kvc("Swap", swap != null ? `${qnum(swap, 1)} MB${qn(host.swap_used_pct) != null ? ` <span class="dim">(${qnum(qn(host.swap_used_pct), 1)} %)</span>` : ""}` : qUnknown),
+    kvc("Sieť ↓/↑", rx != null || tx != null ? `${qbytes(rx)}/s · ${qbytes(tx)}/s` : qUnknown),
+    kvc("Zdroj prostredia", esc(host.source || "–") + (qn(host.age) != null ? ` <span class="dim">· ${ago(qn(host.age))}</span>` : "")),
+  ].join("");
+  const disks = Array.isArray(host.disks) && host.disks.length
+    ? `<table class="tbl" style="margin-top:10px"><tr><th>Disk</th><th>Voľné</th><th>Celkom</th><th class="num">Použité</th></tr>${host.disks.map((x) => {
+      if (!x || typeof x !== "object") return "";
+      return `<tr><td class="mono">${esc(x.path ?? "–")}</td><td class="mono">${x.free_mb == null ? qUnknown : `${qnum(qn(x.free_mb), 1)} MB`}</td>
+        <td class="mono">${x.total_mb == null ? qUnknown : `${qnum(qn(x.total_mb), 1)} MB`}</td>
+        <td class="num mono">${x.used_pct == null ? qUnknown : `${qnum(qn(x.used_pct), 1)} %`}${x.error ? ` <span class="down">${esc(x.error)}</span>` : ""}</td></tr>`;
+    }).join("")}</table>` : "";
+  const units = qUnits(res);
+  const shared = (u) => {
+    if (u.shared === true) return true;
+    const raw = String(u.label ?? u.name ?? "").replace(/^surebet-server-/, "").split(/[.@]/)[0].toLowerCase();
+    return ["shared", "browser", "gateway", "inspector", "scanner"].includes(raw);
+  };
+  const unitsTable = units.length
+    ? `<table class="tbl" style="margin-top:12px"><tr><th>Jednotka / zdieľané</th><th>Stav</th><th class="num">CPU</th><th class="num">Pamäť</th><th class="num">Špička / limit</th><th class="num">CPU čas</th><th class="num">Úlohy</th><th>Reštarty</th><th>Zdroje</th></tr>${units.map((u) => {
+      const srcs = Array.isArray(u.sources) ? u.sources : Array.isArray(u.bookmakers) ? u.bookmakers : null;
+      return `<tr><td class="mono">${esc(u.label ?? u.name ?? "–")}${shared(u) ? ' <span class="tag rs">zdieľané</span>' : ""}${u.name && u.label && u.name !== u.label ? `<div class="dim">${esc(u.name)}</div>` : ""}</td>
+        <td>${esc(u.active ?? "–")} ${u.sub ? `<span class="dim">${esc(u.sub)}</span>` : ""}</td>
+        <td class="num mono">${qn(u.cpu_pct) != null ? `${qnum(qn(u.cpu_pct), 1)} %` : "–"}</td>
+        <td class="num mono">${qn(u.memory_mb) != null ? `${qnum(qn(u.memory_mb), 1)} MB` : "–"}</td>
+        <td class="num mono">${qn(u.memory_peak_mb) != null ? `${qnum(qn(u.memory_peak_mb), 1)}` : "–"} / ${qn(u.memory_max_mb) != null ? qnum(qn(u.memory_max_mb), 1) : "–"} MB</td>
+        <td class="num mono">${qn(u.cpu_seconds) != null ? `${qnum(qn(u.cpu_seconds), 1)} s` : "–"}</td>
+        <td class="num mono">${qnum(qn(u.tasks))}</td>
+        <td class="mono">${qnum(qn(u.restarts))}</td>
+        <td class="dim">${srcs && srcs.length ? esc(srcs.join(", ")) : "–"}</td></tr>`;
+    }).join("")}</table>`
+    : '<p class="note" style="margin-top:10px">Jednotky hosta nie sú dostupné.</p>';
+  let histTable = "";
+  if (res.history && typeof res.history === "object") {
+    const entries = Array.isArray(res.history) ? res.history.map((v, i) => [String(i), v]) : Object.entries(res.history);
+    const rows = entries.filter(([, v]) => v && typeof v === "object")
+      .map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${qPairs(v)}</td></tr>`).join("");
+    if (rows) histTable = `<div class="col-title" style="margin-top:12px">História (per stávkovka)</div>
+      <table class="tbl"><tr><th>Kanál</th><th>Polia</th></tr>${rows}</table>`;
+  }
+  let procTable = "";
+  if (res.processing && typeof res.processing === "object") {
+    const nested = Object.values(res.processing).some((v) => v && typeof v === "object");
+    const entries = nested ? Object.entries(res.processing).filter(([, v]) => v && typeof v === "object") : [["spolu", res.processing]];
+    const rows = entries.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td>${qPairs(v)}</td></tr>`).join("");
+    if (rows) procTable = `<div class="col-title" style="margin-top:12px">Spracovanie</div>
+      <table class="tbl"><tr><th>Kanál / fáza</th><th>Polia</th></tr>${rows}</table>`;
+  }
+  const alerts = Array.isArray(host.alerts) && host.alerts.length
+    ? `<div class="banner warn" style="margin-top:10px">${esc(host.alerts.join(" · "))}</div>` : "";
+  const error = host.error ? `<div class="banner bad" style="margin-top:10px">${esc(host.error)}</div>` : "";
+  el.innerHTML = `${error}${alerts}<div class="kv">${kv}</div>${disks}${unitsTable}${histTable}${procTable}`;
+}
+
+function qChart(title, series, opts = {}) {
+  series = (series || []).filter((s) => s && Array.isArray(s.points) && s.points.some((p) => typeof p[1] === "number"));
+  if (!series.length) return "";
+  const times = [...new Set(series.flatMap((s) => s.points.map((p) => p[0])))].filter((t) => typeof t === "number").sort((a, b) => a - b);
+  if (!times.length) return "";
+  const end = times[times.length - 1];
+  const started = qn(opts.startedAt);
+  const start = Math.max(started == null ? times[0] : started, end - (opts.window || 60) * 60);
+  const span = end - start || 1;
+  const vals = series.flatMap((s) => s.points.map((p) => p[1])).filter((v) => typeof v === "number");
+  const dataMax = vals.length ? Math.max(...vals) : 0;
+  const ymax = opts.max != null ? opts.max : dataMax > 0 ? dataMax * 1.1 : 1;
+  const W = 720, H = opts.height || 140, L = 48, R = 8, T = 8, B = 18;
+  const x = (t) => L + (t - start) / span * (W - L - R);
+  const y = (v) => T + (1 - Math.min(v, ymax) / ymax) * (H - T - B);
+  const deltas = times.slice(1).map((t, i) => t - times[i]).filter((d) => d > 0).sort((a, b) => a - b);
+  const med = deltas.length ? deltas[Math.floor(deltas.length / 2)] : 0;
+  const gapLimit = opts.gapLimit ?? Math.max(med * 2.5, 30);
+  const paths = series.map((s, i) => {
+    const color = Q_PALETTE[i % Q_PALETTE.length];
+    let d = "", pen = false, last = null;
+    for (const [t, v] of s.points) {
+      if (typeof v !== "number" || !Number.isFinite(v)) { pen = false; last = null; continue; }
+      if (last != null && t - last > gapLimit) pen = false;
+      d += `${pen ? "L" : "M"}${x(t).toFixed(1)},${y(v).toFixed(1)}`;
+      pen = true;
+      last = t;
+    }
+    return d ? `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.7" stroke-linejoin="round"/>` : "";
+  }).join("");
+  const dots = vals.length <= 800 ? series.map((s, i) => s.points.filter((p) => typeof p[1] === "number")
+    .map(([t, v]) => `<circle cx="${x(t).toFixed(1)}" cy="${y(v).toFixed(1)}" r="1.6" fill="${Q_PALETTE[i % Q_PALETTE.length]}"/>`).join("")).join("") : "";
+  const ticks = [0, 0.5, 1].map((f) => {
+    const v = ymax * f;
+    return `<line x1="${L}" x2="${W - R}" y1="${y(v).toFixed(1)}" y2="${y(v).toFixed(1)}" stroke="#222a37" stroke-width="1"/>
+      <text x="${L - 4}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end" fill="#5d6676" font-size="9" font-family="ui-monospace,monospace">${esc(opts.fmt ? opts.fmt(v) : qnum(v, 1))}</text>`;
+  }).join("");
+  const legend = series.map((s, i) =>
+    `<span><i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${Q_PALETTE[i % Q_PALETTE.length]};margin-right:4px"></i>${esc(s.name)}</span>`).join("");
+  return `<div style="min-width:0"><div class="col-title">${esc(title)}</div>
+    <div style="display:flex;flex-wrap:wrap;gap:2px 10px;font-size:10.5px;color:var(--muted);margin:2px 0">${legend}</div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="${esc(title)}">
+      ${ticks}${paths}${dots}
+      <text x="${L}" y="${H - 4}" fill="#5d6676" font-size="9" font-family="ui-monospace,monospace">${esc(fmtT(start))}</text>
+      <text x="${W - R}" y="${H - 4}" text-anchor="end" fill="#5d6676" font-size="9" font-family="ui-monospace,monospace">${esc(fmtT(end))}</text>
+    </svg></div>`;
+}
+
+function renderQualityHistory(m) {
+  const el = $("#qhist");
+  if (!el) return;
+  const win = S.quality.win;
+  let hist = S.quality.hist;
+  let note = "";
+  if ((!hist || !Array.isArray(hist.points) || !hist.points.length) && m && m.history && Array.isArray(m.history.points)) {
+    hist = m.history;
+    note = `<div class="banner warn">História z <span class="mono">/api/quality/history</span> nie je dostupná${S.quality.histErr ? ` (${esc(S.quality.histErr)})` : ""}; zobrazená história z <span class="mono">d.quality</span> v /api/ops.</div>`;
+  }
+  if (!hist) {
+    if (S.quality.histLoading) el.innerHTML = '<div class="feed-foot">Načítavam históriu…</div>';
+    else if (S.quality.histLegacy) el.innerHTML = `<p class="note">História kvality nie je dostupná: ${S.quality.data && S.quality.data.quality
+      ? '<span class="mono">/api/quality/history</span> neodpovedá (404).'
+      : 'tento server neposkytuje <span class="mono">/api/quality/history</span> ani <span class="mono">d.quality</span> (staršia verzia inšpektora).'}
+      Aktuálny prehľad je odvodený z <span class="mono">/api/ops</span>.</p>`;
+    else if (S.quality.histErr) el.innerHTML = `<div class="banner warn">Históriu kvality sa nepodarilo načítať: ${esc(S.quality.histErr)}</div>`;
+    else el.innerHTML = '<p class="note">História kvality nie je dostupná.</p>';
+    return;
+  }
+  const pts = (Array.isArray(hist.points) ? hist.points : [])
+    .filter((p) => p && typeof p.at === "number").sort((a, b) => a.at - b.at);
+  if (!pts.length) {
+    el.innerHTML = `${note}<p class="note">História pre okno ${win} min je prázdna (server ešte nemá vzorky).</p>`;
+    return;
+  }
+  const ats = pts.map((p) => p.at);
+  const deltas = ats.slice(1).map((t, i) => t - ats[i]).filter((d) => d > 0).sort((a, b) => a - b);
+  const step = qn(hist.step_sec) || (deltas.length ? deltas[Math.floor(deltas.length / 2)] : 0);
+  const gapLimit = Math.max(step * 1.5, 30);
+  const gaps = deltas.filter((d) => d > gapLimit).length;
+  const last = ats[ats.length - 1];
+  const indexed = pts.map((p) => {
+    const map = new Map();
+    for (const r of (Array.isArray(p.rows) ? p.rows : [])) {
+      const k = qRowKey(r);
+      if (!map.has(k)) map.set(k, r);
+    }
+    return { at: p.at, map };
+  });
+  const series = (pick) => {
+    const names = new Map();
+    for (const p of pts) for (const r of (Array.isArray(p.rows) ? p.rows : [])) {
+      const k = qRowKey(r);
+      if (!names.has(k)) names.set(k, qRowLabel(r));
+    }
+    return [...names.keys()].map((k) => ({ name: names.get(k), points: indexed.map((x) => {
+      const row = x.map.get(k);
+      return [x.at, row ? pick(row) : null];
+    }) })).filter((s) => s.points.some((p) => typeof p[1] === "number"));
+  };
+  const charts = [
+    qChart("Tempo – pozorované požiadavky/s", series((r) => qn(r.observed_rps)), { window: win, gapLimit, startedAt: hist.started_at }),
+    qChart("Konfigurované tempo – aktuálne RPS", series((r) => qn(r.current_rps)), { window: win, gapLimit, startedAt: hist.started_at }),
+    qChart("Pokrytie – úplné %", series((r) => qn(r.complete_pct)), { window: win, gapLimit, startedAt: hist.started_at, max: 100, fmt: (v) => `${qnum(v, 0)} %` }),
+    qChart("Expirované kurzy %", series((r) => qn(r.expired_pct)), { window: win, gapLimit, startedAt: hist.started_at, max: 100, fmt: (v) => `${qnum(v, 0)} %` }),
+    qChart("Čerstvosť výberov p50 (s)", series((r) => qn(r.p50)), { window: win, gapLimit, startedAt: hist.started_at }),
+    qChart("Čerstvosť výberov p95 (s)", series((r) => qn(r.p95)), { window: win, gapLimit, startedAt: hist.started_at }),
+    qChart("Zmeny ceny / min", series((r) => qn(r.changes)), { window: win, gapLimit, startedAt: hist.started_at }),
+    qChart("Fronta – po lehote", series((r) => qn(r.overdue)), { window: win, gapLimit, startedAt: hist.started_at }),
+    qChart("CPU hosta %", [{ name: "CPU", points: pts.map((p) => [p.at, qn(p.resources && p.resources.cpu_pct)]) }],
+      { window: win, gapLimit, startedAt: hist.started_at, max: 100, fmt: (v) => `${qnum(v, 0)} %` }),
+    qChart("Pamäť hosta (MB)", [{ name: "RAM", points: pts.map((p) => [p.at, qn(p.resources && p.resources.memory_mb)]) }],
+      { window: win, gapLimit, startedAt: hist.started_at }),
+  ].filter(Boolean);
+  const samples = qn(hist.samples), expected = qn(hist.expected);
+  const coverage = qAny(samples, expected)
+    ? ` · vzorky ${qnum(samples)}/${qnum(expected)}${samples != null && expected != null && expected >= samples ? ` (chýba ${qnum(expected - samples)})` : ""}`
+    : "";
+  const head = `<p class="note" style="margin:0 0 8px">${pts.length} bodov · ${gaps
+    ? `<b class="warn">${gaps} medzier v histórii</b> (najdlhšia ${ago(Math.max(...deltas))})` : "bez medzier"}
+    · krok ${esc(qnum(step))} s${coverage} · od ${esc(fmtFull(hist.started_at))} · posledná ${esc(fmtFull(last))}.
+    Čiary sa cez medzery nespájajú; chýbajúca hodnota prerušuje sériu.</p>`;
+  el.innerHTML = `${note}${head}${charts.length
+    ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px">${charts.join("")}</div>`
+    : '<p class="note">História neobsahuje merateľné hodnoty pre tento výber.</p>'}`;
+}
+
 function renderBooksView() {
   if (S.route.view !== "books") return;
   if (!$("#booklist")) $("#app").innerHTML = `<div class="arb"><div class="arb-in"><div class="card"><h3>Stávkovky</h3><p class="note" style="margin:0">
@@ -1365,7 +2048,10 @@ function renderArbShell() {
       <div class="seg" id="afstate"><button data-v="active">Platné</button><button data-v="invalid">Zaniknuté</button><button data-v="all">Všetky</button></div>
       <div class="seg" id="afmode"><button data-v="all">Všetko</button><button data-v="prematch">PREMATCH</button><button data-v="live">LIVE</button></div>
       <label class="field">Min. marža %<input id="afmin" type="number" step="0.1" min="0" value="${esc(S.af.min)}" placeholder="0"></label>
-      <label class="field">Zoradiť<select class="sel" id="afsort"><option value="profit">podľa marže</option><option value="fresh">podľa čerstvosti</option><option value="new">najnovšie</option></select></label>
+      <label class="field" title="Skóre dôkazov 0–100, nie pravdepodobnosť. Filter mení iba zobrazenie.">Minimálna istota párovania (%)
+        <span class="conf-ctl"><input id="afconf" type="number" step="1" min="0" max="100" value="${esc(S.af.conf)}" placeholder="80">
+        <input id="afconfr" type="range" min="0" max="100" step="1" value="${esc(S.af.conf === "" ? "0" : S.af.conf)}" aria-label="Minimálna istota párovania"></span></label>
+      <label class="field">Zoradiť<select class="sel" id="afsort"><option value="profit">podľa marže</option><option value="conf">podľa istoty párovania</option><option value="fresh">podľa čerstvosti</option><option value="new">najnovšie</option></select></label>
       <span class="spacer"></span><span class="muted" id="afcount"></span>
     </div>
     <div id="arblist" style="display:flex;flex-direction:column;gap:10px"></div></div></div>`;
@@ -1373,6 +2059,21 @@ function renderArbShell() {
   $("#afstate").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.af.state = b.dataset.v; segSet(e.currentTarget, b.dataset.v); renderArbList(); });
   $("#afmode").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; S.af.mode = b.dataset.v; segSet(e.currentTarget, b.dataset.v); renderArbList(); });
   $("#afmin").addEventListener("input", (e) => { S.af.min = e.target.value; renderArbList(); });
+  $("#afconf").addEventListener("input", (e) => {
+    if (!e.target.value || !Number.isFinite(e.target.valueAsNumber)) return;
+    const v = String(Math.min(100, Math.max(0, Math.round(e.target.valueAsNumber))));
+    S.af.conf = v;
+    $("#afconfr").value = v;
+    rememberArbConfidence(v);
+    renderArbList();
+  });
+  $("#afconf").addEventListener("change", (e) => { e.target.value = S.af.conf; });
+  $("#afconfr").addEventListener("input", (e) => {
+    S.af.conf = String(Math.min(100, Math.max(0, Math.round(parseFloat(e.target.value) || 0))));
+    $("#afconf").value = S.af.conf;
+    rememberArbConfidence(S.af.conf);
+    renderArbList();
+  });
   $("#afsort").addEventListener("change", (e) => { S.af.sort = e.target.value; renderArbList(); });
   $("#arbctl").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-act]");
@@ -1418,7 +2119,7 @@ function renderArbBody() {
   const stakev = $("#arbstake") ? $("#arbstake").value : (a.params.stake ?? "");
   el.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
       <div style="flex:1;min-width:280px"><h3>Ručné hľadanie arbitráží</h3>
-        <p class="note" style="margin:0">Výpočet spája iba zápasy so spoločným overeným dôkazom. Každá noha sa znovu kontroluje v aktuálnom natívnom zdroji. Rovnaká rodina stávkovky sa nepočíta proti sebe. Inspector nič neodosiela.</p>
+        <p class="note" style="margin:0">Overené príležitosti prechádzajú publikačnou bránou; neoverené sú len diagnostické. Istota párovania je skóre dôkazov, nie nameraná pravdepodobnosť. Tá istá rodina stávkovky sa nepočíta proti sebe. Inspector nič neodosiela.</p>
         <div class="fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}</div>
         ${(el2.excluded || []).length ? `<div class="fams">${el2.excluded.map((x) => `<span class="chip bad" title="${esc(JSON.stringify(x.claims || {}))}"><b>${esc(x.bookmaker)}</b> mimo arbitráže: ${esc(x.reason)}</span>`).join("")}</div>` : ""}
         ${!el2.ok ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${esc(el2.reason)}</div></div>` : ""}
@@ -1446,6 +2147,19 @@ function renderArbStatus() {
         <div class="dim">limity: PREMATCH min ${esc(a.params.min_profit ?? a.config.min_profit)} %, vek ${esc(a.config.max_age_prematch_sec ?? "bez limitu")}; LIVE min ${esc(a.params.min_profit ?? a.config.live_min_profit)} %, vek ${esc(a.config.max_age_live_sec ?? "bez limitu")} s, športy ${esc(a.config.live_sports.join(", ") || "všetky")}</div></div></div>`
     : a.runs ? `<div class="banner warn">${I.warn}<div>Hľadanie je zastavené ${agoEl(a.stopped_at)} – zobrazené výsledky sa už neaktualizujú (posledný beh ${esc(fmtT(a.last_run))}).</div></div>`
     : `<div class="note">Hľadanie ešte nebolo spustené.</div>`;
+  const diag = c.diagnostic || c.diagnostics || {};
+  const dph = (ph, label) => {
+    const x = diag[ph];
+    if (!x) return "";
+    const bits = [`porovnaní ${esc(x.comparisons ?? 0)}`, `dvojíc ${esc(x.pairs ?? 0)}`, `skupín ${esc(x.groups ?? 0)}`];
+    if (x.ambiguous) bits.push(`nejednoznačné ${esc(x.ambiguous)}`);
+    if (x.rejected) bits.push(`zamietnuté ${esc(x.rejected)}`);
+    if (x.opportunities !== undefined) bits.push(`príležitostí ${esc(x.opportunities)}`);
+    if (x.registry_available === false) bits.push("dôkazový register nedostupný");
+    return `${label}: ${bits.join(" · ")}${x.truncated ? ' <span class="tag warn">zoznam skrátený</span>' : ""}`;
+  };
+  const dtxt = [dph("prematch", "PREMATCH"), dph("live", "LIVE")].filter(Boolean).join("<br>");
+  if (dtxt) el.innerHTML += `<div class="note" style="margin-top:6px">Diagnostika párovania – ${dtxt}</div>`;
   if (a.error) el.innerHTML += `<div class="banner bad" style="margin-top:6px">Chyba behu: ${esc(a.error)}</div>`;
 }
 
@@ -1454,10 +2168,22 @@ function renderArbList() {
   if (!a || !el) return;
   const n = now();
   const min = parseFloat(S.af.min);
+  const cmin = Number(S.af.conf);
+  // 100 = aktuálne overený resolver; po identity_valid_until sa 100 nesmie zobrazovať ani filtrovať
+  // do ďalšieho dotazu – rovnaká brána ako pri akčnosti (proofLive).
+  const scoreOf = (o) => {
+    const raw = o.match_confidence && Number.isFinite(o.match_confidence.score) ? o.match_confidence.score : null;
+    if (raw !== 100) return raw;
+    const proofLive = a.running && o.state === "active" && o.identity_verified && o.identity_valid_until > n;
+    return proofLive ? 100 : null;
+  };
   let list = a.opportunities.filter((o) => (S.af.state === "all" || o.state === S.af.state)
-    && (S.af.mode === "all" || (S.af.mode === "live") === o.live) && (isNaN(min) || o.profit >= min));
+    && (S.af.mode === "all" || (S.af.mode === "live") === o.live) && (isNaN(min) || o.profit >= min)
+    && (scoreOf(o) !== null ? scoreOf(o) >= cmin : cmin === 0));
   const freshness = (o) => Math.min(...o.legs.map((l) => l.updated || 0));
   if (S.af.sort === "profit") list.sort((x, y) => (x.state !== "active") - (y.state !== "active") || y.profit - x.profit);
+  else if (S.af.sort === "conf") list.sort((x, y) => (x.state !== "active") - (y.state !== "active")
+    || (scoreOf(y) ?? -1) - (scoreOf(x) ?? -1) || y.profit - x.profit);
   else if (S.af.sort === "fresh") list.sort((x, y) => freshness(y) - freshness(x));
   else list.sort((x, y) => y.first_seen - x.first_seen);
   $("#afcount").textContent = `${list.length} z ${a.opportunities.length}`;
@@ -1465,25 +2191,57 @@ function renderArbList() {
     el.innerHTML = `<div class="card note">${a.runs ? (a.opportunities.length ? "Filter neponecháva žiadnu príležitosť." : "Žiadna platná arbitráž medzi použiteľnými zdrojmi.") : "Po spustení sa tu zobrazia nájdené príležitosti."}</div>`;
     return;
   }
+  const opened = new Set($$("#arblist details.conf-d[open]").map(d => d.closest(".opp").dataset.oppKey));
   el.innerHTML = list.map((o) => {
     const ev = o.event;
     const stale = !a.running && o.state === "active";
     const verified = a.running && o.state === "active" && o.identity_verified && o.identity_valid_until > n;
-    const actionable = verified && o.actionable;
-    return `<div class="opp ${o.state}" ${verified ? `data-proof-until="${Number(o.identity_valid_until)}"` : ""}>
+    const prov = !!o.identity_provisional;
+    const actionable = verified && o.actionable && !prov;
+    const mcf = o.match_confidence;
+    const rawScore = mcf && Number.isFinite(mcf.score) ? mcf.score : null;
+    const demoted = rawScore === 100 && !verified;      // vypršaná overenosť: 100 sa nezobrazuje do ďalšieho dotazu
+    const score = demoted ? null : rawScore;
+    const confCls = score === null ? "unknown" : score >= 100 ? "ok" : score >= 80 ? "warn" : "bad";
+    const confTitle = score === null
+      ? (demoted ? "Skóre 100 % bolo stiahnuté: platnosť overenia zápasu vypršala (obnoví sa až ďalším potvrdením)."
+        : "Server neposlal skóre istoty – riadok nie je aktuálne overený (napr. pôvodne overený pár stratil platnosť).")
+      : `Istota párovania ${score} %: 100 % = aktuálne overený resolver, 0–99 = diagnostické dôkazy. Nevyjadruje čerstvosť ani povolenie stávky.`;
+    const pairs = mcf && Array.isArray(mcf.pairs) ? mcf.pairs : [];
+    const pairRow = (p) => {
+      const sup = (p.support || []).map((x) => `<span class="tag ok">${esc(x)}</span>`).join("");
+      const miss = (p.missing || []).map((x) => `<span class="tag bad">${esc(x)}</span>`).join("");
+      const k = Number(p.kickoff_seconds);
+      return `<tr><td class="mono">${esc(p.a)}</td><td class="mono">${esc(p.b)}</td>
+        <td class="num mono">${esc(p.score === 100 && !verified ? "–" : (p.score ?? "–"))}</td>
+        <td>${p.orientation === "swapped" ? "domáci/hostia prehodené" : "rovnaké poradie"}</td>
+        <td class="num mono">${esc(p.home ?? "–")}</td><td class="num mono">${esc(p.away ?? "–")}</td>
+        <td class="num mono">${Number.isFinite(k) ? `${k > 0 ? "+" : ""}${esc(k)} s` : "–"}</td>
+        <td>${sup || '<span class="dim">–</span>'}</td><td>${miss || '<span class="dim">–</span>'}</td></tr>`;
+    };
+    return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${verified ? `data-proof-until="${Number(o.identity_valid_until)}"` : ""}>
       <div class="opp-h"><span class="pct">${o.profit.toFixed(2)} %</span>
         <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
           <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b> <span class="mono dim">${esc(o.market)}</span></div></div>
-        ${o.state === "active" ? `<span class="tag ${verified ? "ok" : "stale"}">${stale ? "hľadanie zastavené" : verified ? "zhoda zápasu overená" : "bez platného overenia"}</span>` : `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>`}
-        <span class="note">nájdená ${agoEl(o.first_seen)} · max ${o.best_profit.toFixed(2)} %</span></div>
+        <span class="tag ${verified ? "ok" : "stale"}" title="Overenie identity je nezávislé od vyhodnotenia a čerstvosti kurzov.">${verified ? "zhoda zápasu overená" : "zhoda zápasu neoverená"}</span>
+        ${o.state !== "active" ? `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>` : stale ? '<span class="tag stale">hľadanie zastavené</span>' : ""}
+        ${prov ? `<span class="tag warn" title="Diagnostický riadok – pár nie je potvrdený overeným resolverom.">diagnostické</span>` : ""}
+        <span class="note">nájdená ${agoEl(o.first_seen)} · max ${o.best_profit.toFixed(2)} %</span>
+        <span class="conf ${confCls}" title="${esc(confTitle)}">istota <b>${score === null ? "–" : esc(score)}</b> %</span></div>
       ${o.state !== "active" ? `<div class="banner bad" style="margin:0 14px 8px">${I.warn}<div>${esc(o.reason || "")}</div></div>` : ""}
       <table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber (pôvodný názov)</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Vek kurzu</th><th>Platnosť</th><th></th></tr>
-      ${o.legs.map((l) => `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b>${l.family !== l.bookmaker ? `<div class="dim">${esc(l.family)}</div>` : ""}</td>
+      ${o.legs.map((l) => {
+        const eventLink = l.event_link ? httpUrl(l.event_link) : null;
+        return `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b>${l.family !== l.bookmaker ? `<div class="dim">${esc(l.family)}</div>` : ""}</td>
         <td>${l.fixture ? `<a href="#/b/${enc(l.bookmaker)}/${enc(l.source)}/${enc(l.fixture)}">${esc(l.market_name || "?")} › ${esc(l.selection_name || "?")}</a>` : "?"}
-          <div class="dim mono">${esc(l.trace || "")}${l.fixture ? ` · zápas ${esc(l.fixture)}` : ""}</div></td>
+          <div class="dim mono">${esc(l.trace || "")}${l.fixture ? ` · zápas ${esc(l.fixture)}` : ""}${eventLink ? ` · <a class="diag-link" href="${esc(eventLink)}" target="_blank" rel="noopener noreferrer nofollow" title="Diagnostický odkaz na natívnu udalosť stávkovky – nie je to stávkový tiket ani vklad.">${I.ext} natívna udalosť</a>` : ""}</div></td>
         <td class="num mono"><b>${price(l.price)}</b></td><td class="num mono">${actionable ? esc(l.stake) : "–"}</td>
         <td class="mono">${agoEl(l.updated, "")}</td><td class="mono">${l.expires ? `<span data-left="${l.expires}"></span>` : "–"}</td>
-        <td>${actionable && l.link ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : "–"}</td></tr>`).join("")}</table>
+        <td>${actionable && l.link && httpUrl(l.link) ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : "–"}</td></tr>`;
+      }).join("")}</table>
+      ${mcf ? `<details class="conf-d"${opened.has(o.key) ? " open" : ""}><summary>istota párovania <b class="mono">${score === null ? "–" : esc(score)} %</b> · ${pairs.length} ${pairs.length === 1 ? "dvojica dôkazov" : "dvojíc dôkazov"}${prov ? " · diagnostické" : ""}</summary>
+        <p class="note" style="margin:4px 0 6px">100 % = aktuálne overená identita zápasu. Nižšie skóre je iba diagnostické hodnotenie dôkazov, nie nameraná pravdepodobnosť, čerstvosť kurzu ani povolenie stávky. Rozhoduje najslabšia dvojica vybraných nôh; hodnotenie Domáci/Hostia je v poradí zápasu A.</p>
+        ${pairs.length && !demoted ? `<table class="tbl"><tr><th>Natívny zápas A</th><th>Natívny zápas B</th><th class="num">Skóre</th><th>Orientácia</th><th class="num" title="Sila zhody domáceho účastníka (0–100)">Domáci</th><th class="num" title="Sila zhody hosťujúceho účastníka (0–100)">Hostia</th><th class="num" title="Rozdiel časov výkopu">Výkop</th><th>Dôkazy</th><th>Chýba</th></tr>${pairs.map(pairRow).join("")}</table>` : '<span class="dim">Žiadna aktuálna dvojica dôkazov.</span>'}</details>` : ""}
       <div class="opp-f"><span class="tag ok">rovnaký kľúč scannera: ${esc(o.equivalence.engine_key)}</span>
         <span>obdobie/rozsah: <span class="mono">${esc(o.equivalence.period_scope.join(", ") || "–")}</span></span>
         <span>${o.equivalence.verified ? "všetky nohy majú význam z pravidiel semantics.py" : '<span class="down">niektorá noha bez dohľadaného významu</span>'}</span>
@@ -1502,7 +2260,7 @@ function setConn(cls, text) {
 
 // Aj pri uspatom časovači rozhoduje o kliku aktuálny deadline, nie posledné vykreslenie.
 document.addEventListener("click", e => {
-  const row = e.target.closest?.("#arblist a[target='_blank']")?.closest("[data-proof-until]");
+  const row = e.target.closest?.("#arblist a.btn[target='_blank']")?.closest("[data-proof-until]");
   if (row && !(+row.dataset.proofUntil > now())) { e.preventDefault(); renderArbList(); }
 }, true);
 
@@ -1534,4 +2292,5 @@ setInterval(() => { if (S.route.view === "arb" && !document.hidden) loadArb(); }
 setInterval(() => { if (S.route.view === "servers" && !document.hidden) loadServers(); }, 2000);
 setInterval(() => { if (S.route.view === "odds" && !document.hidden) loadOdds(); }, 3000);
 setInterval(() => { if (S.route.view === "ops" && !document.hidden) loadOps(); }, 5000);
+setInterval(() => { if (S.route.view === "quality" && !document.hidden) loadQuality(); }, 60000);
 loadBooks();

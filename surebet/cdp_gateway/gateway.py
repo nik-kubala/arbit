@@ -349,8 +349,8 @@ class Gateway:
             return "bad_url"
         marker = next((m for m in MARKERS if url.path.endswith(m)), None)
         at = raw.get("captured_at", now)
-        if not marker:      # hlásenie zákazu/stavu platí bez ohľadu na čas zachytenia (fail closed)
-            if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        if marker != "/__surebet_blocked":     # zákaz platí aj pri chybnom čase (fail closed)
+            if isinstance(at, bool) or not isinstance(at, (int, float)) or not -1e15 < at < 1e15:
                 return "bad_captured_at"
             at = at / 1000.0 if at > 1e11 else float(at)            # zberač posiela s, staršie verzie ms
             if at > now + FUTURE_SEC:
@@ -358,7 +358,7 @@ class Gateway:
         if name := next((n for n, s in self.sites.items() if _host_in(host, s.module.HOSTS)), None):
             site = self.sites[name]
             if marker:      # hlásenie Chance (via) patrí pomocnému kanálu, nie celej stránke Tipsportu
-                return self._marker(via if via in self.aux else name, marker, raw.get("data"), now, automat)
+                return self._marker(via if via in self.aux else name, marker, raw.get("data"), now, automat, at)
             if via is not None and via not in self.aux:
                 site.rejected["unknown_via"] += 1
                 return "unknown_via"
@@ -389,7 +389,7 @@ class Gateway:
             if aux not in self.aux:
                 return "site_not_configured"
             if marker:
-                return self._marker(aux, marker, raw.get("data"), now, automat)
+                return self._marker(aux, marker, raw.get("data"), now, automat, at)
             self.aux[aux].rejected["aux_not_exported"] += 1
             return "aux_not_exported"
         if key := next((k for h, k in TELEMETRY.items() if _host_in(host, (h,))), None):
@@ -406,13 +406,14 @@ class Gateway:
             self.unrouted[host] += 1
         return "unrouted"
 
-    def _marker(self, name: str, marker: str, data: Any, now: float, automat: str) -> str | None:
+    def _marker(self, name: str, marker: str, data: Any, now: float, automat: str, at: float) -> str | None:
         """`__surebet_blocked` zastaví stránku (trvalo), `__surebet_state` je len prevádzkový stav zberača."""
         rec = self.sites.get(name) or self.aux[name]
         rec.contact_at = now
         if marker == "/__surebet_blocked":
             return None if self._block(name, data, automat) else "denial_not_persisted"
-        rec.collector_state, rec.collector_state_at = _bounded(data), now
+        if rec.collector_state_at is None or rec.collector_state_at <= at:
+            rec.collector_state, rec.collector_state_at = _bounded(data), at
         return None
 
     def heartbeat(self, automat: str, data: Any) -> None:

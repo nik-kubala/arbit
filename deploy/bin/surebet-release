@@ -4,15 +4,25 @@
 #   surebet-release activate REV [--offline]
 #   surebet-release rollback [REV] [--offline]
 #   surebet-release releases                              zoznam verzií
+#   surebet-release stage REV TARBALL [--no-self-test]    iba builduje, nič neaktivuje ani nereštartuje
+#   surebet-release publish-inspector-app REV             app.js zo stage do bežiacej verzie (bez reštartu)
+#   surebet-release rollback-inspector-app [REV]          vráti pôvodný app.js samostatne
+#   surebet-release inspector-apps                        stav publikovaných app.js + sha256
 # Kód je root-owned a nemenný (/opt/surebet-server/releases/REV); stav ostáva v /var/lib/surebet-server.
+# Publikácia app.js mení iba tento jeden statický súbor v bežiacej verzii; záloha originálu je mimo releases.
 set -euo pipefail
-ROOT=/opt/surebet-server; LIB=/var/lib/surebet-server; ETC=/etc/surebet-server; APP=surebet-server
+ROOT=${SUREBET_RELEASE_ROOT:-/opt/surebet-server}; LIB=/var/lib/surebet-server; ETC=/etc/surebet-server; APP=surebet-server
 # Rozšírenia Chromia sú root-owned a ležia mimo stavu služby: /var/lib/surebet-server patrí
 # surebet-server, takže strom v ňom by služba mohla vymeniť (načíta ho Chromium s prihlásením).
 EXTDIR=$ROOT/extensions
+# Zálohy publikovaného app.js ležia mimo releases/, takže ich `prune` nezmaže.
+ASSETS=$ROOT/asset-backups
 UNITDIR=/etc/systemd/system
 KEEP=5
-[ "$(id -u)" = 0 ] || { echo "Spusti ako root." >&2; exit 1; }
+# SUREBET_RELEASE_ROOT je len pre offline testy/deploy mimo /opt; produkcia sa spúšťa ako root.
+if [ -z "${SUREBET_RELEASE_ROOT:-}" ]; then
+  [ "$(id -u)" = 0 ] || { echo "Spusti ako root." >&2; exit 1; }
+fi
 install -d -m 0755 "$ROOT/releases"
 exec 9>"$ROOT/.release.lock"
 flock -n 9 || { echo "Iné nasadenie práve beží." >&2; exit 1; }
@@ -23,6 +33,12 @@ fail() { echo "surebet-release: $*" >&2; exit 1; }
 valid_rev() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
 # ID rozbaleného rozšírenia Chromia = prvých 32 hex znakov sha256 absolútnej cesty, 0-f → a-p (manifest bez "key")
 ext_id() { python3 -c 'import hashlib,sys; print("".join(chr(97+int(c,16)) for c in hashlib.sha256(sys.argv[1].encode()).hexdigest()[:32]))' "$1"; }
+sha256() { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+# Testy bežia ako bežný používateľ; chown root:root má zmysel len pod rootom.
+own() { if [ "$(id -u)" = 0 ]; then chown root:root "$@"; fi; }
+# Jediný súbor, ktorý sa smie publikovať; cesta sa neberie z argumentu, aby sa nedalo prepísať nič iné.
+JS_REL=surebet/inspector/static/app.js
+key() { sed -n "s/^$2=//p" "$1"; }
 
 core_unit() {
   case "$1" in
@@ -42,8 +58,9 @@ offline_preflight() {
   done
 }
 
-build() {
+build() (
   local rev="$1" tgz="$2" self_test="$3" dest tmp st
+  umask 022  # Balík je root-owned, ale služba ho musí vedieť čítať aj po spustení z privátneho adresára.
   valid_rev "$rev" || fail "neplatná revízia '$rev'"
   [ -f "$tgz" ] || fail "tarball $tgz neexistuje"
   dest="$ROOT/releases/$rev"
@@ -75,6 +92,107 @@ build() {
   fi
   mv "$tmp" "$dest"
   trap - EXIT
+)
+
+# Publikuje app.js zo staged verzie do bežiacej verzie: jediný atómový rename v tom istom adresári, takže
+# bežiaci inšpektor pri ďalšom requeste vidí celý starý alebo celý nový súbor. Symlink current/previous,
+# systemd jednotky, služby ani iné súbory sa nemenia; záloha pôvodného súboru ostáva mimo releases/.
+# Publikuje sa vždy do práve bežiacej verzie – po aktivácii novej verzie treba publikáciu zopakovať.
+publish_inspector_app() {
+  local src_rev="$1" target_rev src dest dir sha cur new sha_orig manifest backup
+  valid_rev "$src_rev" || fail "neplatná revízia '$src_rev'"
+  [ -f "$ROOT/releases/$src_rev/REVISION" ] \
+    || fail "verzia $src_rev nie je dokončená – najprv surebet-release stage $src_rev TARBALL"
+  src="$ROOT/releases/$src_rev/$JS_REL"
+  [ -f "$src" ] || fail "verzia $src_rev nemá $JS_REL"
+  target_rev=$(basename "$(readlink "$ROOT/current" 2>/dev/null || true)")
+  { [ -n "$target_rev" ] && [ -f "$ROOT/releases/$target_rev/REVISION" ]; } || fail "current neukazuje na dokončenú verziu"
+  [ "$src_rev" != "$target_rev" ] || fail "zdroj $src_rev je už bežiaca verzia – nie je čo publikovať"
+  dest="$ROOT/releases/$target_rev/$JS_REL"
+  dir=$(dirname "$dest")
+  [ -f "$dest" ] || fail "bežiaca verzia $target_rev nemá $JS_REL"
+  sha=$(sha256 "$src")
+  cur=$(sha256 "$dest")
+  if [ "$cur" = "$sha" ]; then
+    echo "app.js verzie $target_rev už zodpovedá $src_rev (sha256 $sha) – bez zmeny."; return 0
+  fi
+  install -d -m 0755 "$ASSETS"
+  manifest="$ASSETS/inspector-app.js.$target_rev.json"
+  backup="$ASSETS/inspector-app.js.$target_rev.orig"
+  if [ -f "$manifest" ]; then
+    # Opakovaná publikácia: pôvodný originál z prvého publikovania sa nesmie prepísať.
+    { [ -f "$backup" ] && [ "$(sha256 "$backup")" = "$(key "$manifest" origin_sha256)" ]; } \
+      || fail "záložný originál $backup chýba alebo sa zmenil – publikácia odmietnutá"
+    sha_orig=$(key "$manifest" origin_sha256)
+    case "$cur" in
+      "$sha_orig"|"$(key "$manifest" published_sha256)"|"$(key "$manifest" replaced_sha256)") ;;
+      *) fail "bežiaci app.js sa medzitým zmenil – publikácia odmietnutá" ;;
+    esac
+  else
+    new="$ASSETS/.inspector-app.js.$target_rev.orig.$$"
+    trap "rm -f $(printf %q "$new")" EXIT
+    cp "$dest" "$new"; chmod 0644 "$new"; own "$new"
+    sha_orig=$(sha256 "$new")
+    mv -f "$new" "$backup"
+    trap - EXIT
+  fi
+  # Manifest sa zapisuje pred swapom: pád medzi krokmi nechá dohľadateľný stav a rollback ho vie vyčistiť.
+  new=$(mktemp "$ASSETS/.inspector-app.js.$target_rev.json.XXXXXX")
+  {
+    printf 'target_rev=%s\ntarget=%s\nsource_rev=%s\npublished_sha256=%s\nreplaced_sha256=%s\norigin_backup=%s\norigin_sha256=%s\npublished_at=%s\n' \
+      "$target_rev" "$dest" "$src_rev" "$sha" "$cur" "$backup" "$sha_orig" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$new"
+  chmod 0644 "$new"; own "$new"; mv -f "$new" "$manifest"
+  new="$dir/.app.js.new.$$"
+  trap "rm -f $(printf %q "$new")" EXIT
+  cp "$src" "$new"; chmod 0644 "$new"; own "$new"
+  [ "$(sha256 "$new")" = "$sha" ] || fail "kópia app.js sa počas publikácie zmenila"
+  mv -f "$new" "$dest"
+  trap - EXIT
+  [ "$(sha256 "$dest")" = "$sha" ] || fail "po publikácii nesedí sha256 $dest"
+  echo "Publikované: $JS_REL verzie $target_rev ← $src_rev (sha256 $sha); originál v $backup"
+  echo "Návrat frontendu samostatne: surebet-release rollback-inspector-app $target_rev"
+}
+
+# Vráti pôvodný app.js len ak je na disku presne ten publikovaný – cudziu zmenu neprepíše.
+rollback_inspector_app() {
+  local rev="${1:-}" dest manifest backup tmp cur orig pub
+  [ -n "$rev" ] || rev=$(basename "$(readlink "$ROOT/current" 2>/dev/null || true)")
+  valid_rev "$rev" || fail "neplatná revízia '$rev'"
+  manifest="$ASSETS/inspector-app.js.$rev.json"
+  [ -f "$manifest" ] || fail "pre verziu $rev nie je evidovaná publikácia app.js"
+  dest="$ROOT/releases/$rev/$JS_REL"
+  [ -f "$dest" ] || fail "verzia $rev už nemá $JS_REL"
+  backup=$(key "$manifest" origin_backup); orig=$(key "$manifest" origin_sha256); pub=$(key "$manifest" published_sha256)
+  case "$backup" in "$ASSETS"/*) ;; *) fail "manifest ukazuje mimo $ASSETS" ;; esac
+  [ -f "$backup" ] || fail "záložný originál $backup chýba"
+  [ "$(sha256 "$backup")" = "$orig" ] || fail "záložný originál sa zmenil – rollback odmietnutý"
+  cur=$(sha256 "$dest")
+  if [ "$cur" = "$orig" ]; then
+    rm -f "$manifest"; echo "app.js verzie $rev už je pôvodný – manifest odstránený."; return 0
+  fi
+  { [ "$cur" = "$pub" ] || [ "$cur" = "$(key "$manifest" replaced_sha256)" ]; } \
+    || fail "app.js sa medzitým zmenil (sha256 $cur) – rollback odmietnutý"
+  tmp="$(dirname "$dest")/.app.js.rollback.$$"
+  trap "rm -f $(printf %q "$tmp")" EXIT
+  cp "$backup" "$tmp"; chmod 0644 "$tmp"; own "$tmp"
+  [ "$(sha256 "$tmp")" = "$orig" ] || fail "kópia originálu sa počas rollbacku zmenila"
+  mv -f "$tmp" "$dest"
+  trap - EXIT
+  rm -f "$manifest"
+  echo "Vrátený pôvodný $JS_REL verzie $rev (sha256 $orig)."
+}
+
+list_inspector_apps() {
+  local m rev dest cur
+  for m in "$ASSETS"/inspector-app.js.*.json; do
+    [ -f "$m" ] || continue
+    rev=${m##*/inspector-app.js.}; rev=${rev%.json}
+    dest="$ROOT/releases/$rev/$JS_REL"
+    if [ -f "$dest" ]; then cur=$(sha256 "$dest"); else cur=missing; fi
+    printf '%-24s origin %s\n%-24s published %s ← %s\n%-24s current %s\n' \
+      "$rev" "$(key "$m" origin_sha256)" "" "$(key "$m" published_sha256)" "$(key "$m" source_rev)" "" "$cur"
+  done
 }
 
 sync_extension() {  # sync_extension NÁZOV ZDROJ → EXT_CHANGED=1|0; chyba = fail (stará kópia ostáva)
@@ -238,6 +356,15 @@ case "$cmd" in
     activate "$rev"
     prune ;;
   activate) activate "${1:?REV}" ;;
+  stage)
+    # Build-only: pripraví releases/REV vrátane offline testov, ale nič neaktivuje ani nereštartuje.
+    rev="${1:?REV}"; tgz="${2:?TARBALL}"; self_test=1
+    [ "${3:-}" = --no-self-test ] && self_test=0
+    build "$rev" "$tgz" "$self_test"
+    echo "Pripravená (neaktívna) verzia: $rev" ;;
+  publish-inspector-app) publish_inspector_app "${1:?REV}" ;;
+  rollback-inspector-app) rollback_inspector_app "${1:-}" ;;
+  inspector-apps) list_inspector_apps ;;
   rollback)
     rev="${1:-$(cat "$ROOT/previous" 2>/dev/null || true)}"
     [ -n "$rev" ] || fail "niet predchádzajúcej verzie"
@@ -249,5 +376,5 @@ case "$cmd" in
       mark=""; [ "$r" = "$cur" ] && mark="← current"; [ "$r" = "$prev" ] && mark="← previous"
       printf '%-24s %s %s\n' "$r" "$(date -r "$ROOT/releases/$r" '+%F %T')" "$mark"
     done ;;
-  *) sed -n '2,6p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,10p' "$0" >&2; exit 2 ;;
 esac

@@ -35,8 +35,28 @@ stránky podľa `(CategoryID, pass)` a odstráni zápasy len z **ukončenej** d�
 `test_cdp_source_paged_*` (SYNTETICKÉ stránky: telo zápasu z reálneho záznamu, obal a počty
 vymyslené) – 1 dávka = 2 strany, dedup, diera v `Skip`, strop strán, kratšia stránka vs.
 deklarovaný počet. **Skutočné veľkosti stránok a počty zápasov športu naživo zmerané nie sú**
-(požiadavka: `GetWebStandardEvents {CategoryID, From, To, Top: 500, Skip: 0, IncludeLiveCategories:
-false, GameIds}` v karte SynotTipu; sledovať `UnpaginatedEventCount` a počet zápasov v odpovedi).
+(požiadavka: `GetWebStandardEvents {CategoryID, Top: 500, Skip: 0, IncludeLiveCategories: false,
+GameIds}` v karte SynotTipu – From/To sa pre Synottip neposiela, natívna požiadavka ho nemá;
+sledovať `UnpaginatedEventCount`, počet zápasov v odpovedi a `AvailableGames`).
+
+Športy a typy trhov (offline, 2026-11-28): 8 doložených športov (`SITE_SPORTS.synottip` – 28, 31, 2,
+41, 5, 54, 43, 97) a k nim `GAME_IDS` z archívu `assets/nike-synottip-scraper` a `mapping.RULES`;
+Tipos ostáva na pôvodných 4 športoch. `AvailableGames` (pole 2) sa čítajú ako dôkaz ponuky športu
+(`cdp_source.status()['available_games']`), nie ako rozšírenie `GameIds`: syntetické „Zápasy“
+18446744073709551517 server v `GameIds` odmietne (HTTP 400), preto brána id mimo `1..2**31-1`
+zamietne (`bad_game_ids`). Ponuka zároveň ohraničene zrýchľuje detail pre zápasy športu, ktorý hlási
+nežiadaný typ trhu (`plan()`, `PRIORITY_MAX = 20`, 20 s pruh; 6 s `hot` pruh sa nemení). Testy:
+`test_cdp_source_scoped_games_and_available`, `test_cdp_source_detail_priority_from_available_games`,
+`test_classify_supported_sports`.
+
+Štruktúra trhov (2026-11-28): zoznam s `GameIds` nesie len žiadané typy, preto sa nestratí nič
+z posledného detailu – brána skladá trhy (zhodné obnoví, ostatné drží s pôvodnými časmi a
+`confirmed_at`) a detail nahrádza množinu len pri úplnosti podľa `DetailCount`. Dávka je úplná len pri
+presnom počte deklarovaných zápasov a staršia dávka nesmie odstrániť novšie pozorovanie. Testy:
+`test_cdp_source_list_never_drops_detail_markets`,
+`test_cdp_source_exact_closing_count_and_stale_pass`. **Ponuka `AvailableGames` z reálnej SynotTip odpovede v záznamoch
+nie je** – protobuf schéma je z `app.min.js` a archívu, takže zoznam typov trhov športu naživo
+overený nie je.
 
 ## Dostupné verzus zbierané
 

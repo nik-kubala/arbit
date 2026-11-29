@@ -21,6 +21,9 @@ ExecStart=/opt/surebet-server/current/venv/bin/python -m surebet.inspector --hos
   --export http://127.0.0.1:8770 --export http://127.0.0.1:8772 --export http://127.0.0.1:8771 \
   --export http://127.0.0.1:8765 --export http://127.0.0.1:8780 --export-timeout 120 \
   --ops gateway=http://127.0.0.1:8780/api/status --host-status /var/lib/surebet-server/monitor/status.json \
+  --ops-file fortuna=/var/lib/surebet-server/fortuna/ingest_status.json \
+  --ops-file tipos=/var/lib/surebet-server/tipos/ingest_status.json \
+  --ops-export fortuna=http://127.0.0.1:8770 --ops-export tipos=http://127.0.0.1:8772 \
   --history-dir /var/lib/surebet-server/inspector/history --retain-days 7 --retain-mb 256 --min-free-mb 1024
 ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-wait http http://127.0.0.1:${INSPECTOR_PORT}/api/books 60
 Restart=on-failure
@@ -36,13 +39,9 @@ PrivateDevices=yes
 StateDirectory=surebet-server/identity
 StateDirectoryMode=0700
 ReadWritePaths=/var/lib/surebet-server/inspector
-ReadOnlyPaths=/var/lib/surebet-server/monitor
-MemoryHigh=3G
-MemoryMax=4G
+ReadOnlyPaths=/var/lib/surebet-server/monitor -/var/lib/surebet-server/fortuna -/var/lib/surebet-server/tipos
 MemorySwapMax=0
 CPUWeight=20
-CPUQuota=100%
-CPUQuotaPeriodSec=100ms
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 

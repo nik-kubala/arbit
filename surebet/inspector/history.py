@@ -171,6 +171,14 @@ class History:
             return self._cond.wait_for(
                 lambda: self.paused or len(self._pending) + len(self._flushing) < self.pending_max, timeout)
 
+    def queue_view(self) -> dict:
+        with self._cond:
+            pending = len(self._pending) + len(self._flushing)
+            return {"pending": pending, "limit": self.pending_max,
+                    "backpressure": pending >= self.pending_max and not self.paused,
+                    "paused": self.paused, "dropped": self.dropped, "errors": self.errors,
+                    "flush_ms": round(1000 * self.flush_sec / self.flushes, 2) if self.flushes else None}
+
     def _check_disk(self) -> bool:
         """True = zapisovať. Rezerva chráni systém a ostatné procesy na disku; nič sa kvôli nej nemaže."""
         if not self.min_free_mb:

@@ -285,7 +285,7 @@ def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
 
 
 def market(sport: str, group: Mapping[str, Any], game: Mapping[str, Any], detail: Mapping[str, Any],
-           transport: str) -> Market:
+           transport: str, observed_at: float = 0.0) -> Market:
     type_id, name = type_of(game), str(game.get("Name") or detail.get("Name") or "")
     odds = list(detail.get("OddsList") or ())
     sem, roles, note = classify(sport, type_id, name, odds)
@@ -296,10 +296,11 @@ def market(sport: str, group: Mapping[str, Any], game: Mapping[str, Any], detail
     extra = {k: v for k, v in pairs if v}
     status = _status(game.get("State"), detail.get("State"), 3 if detail.get("Suspended") else 0)
     return Market(str(detail.get("ID")), name, tuple(selection(o, roles.get(str(o.get("TipID")))) for o in odds),
-                  type_id=type_id, status=status, semantics=sem, note=note, transport=transport, extra=extra)
+                  type_id=type_id, status=status, semantics=sem, note=note, transport=transport, extra=extra,
+                  observed_at=observed_at)
 
 
-def _markets(sport: str, event: Mapping[str, Any], transport: str) -> tuple[Market, ...]:
+def _markets(sport: str, event: Mapping[str, Any], transport: str, observed_at: float = 0.0) -> tuple[Market, ...]:
     """Všetky detaily zápasu; opakované detaily (rovnaké ID v Skupine NOVÉ) sa berie prvý výskyt."""
     seen: set = set()
     out = []
@@ -309,7 +310,7 @@ def _markets(sport: str, event: Mapping[str, Any], transport: str) -> tuple[Mark
                 if detail.get("ID") is None or detail["ID"] in seen:
                     continue
                 seen.add(detail["ID"])
-                out.append(market(sport, group, game, detail, transport))
+                out.append(market(sport, group, game, detail, transport, observed_at))
     return tuple(out)
 
 
@@ -332,21 +333,16 @@ def _start(raw: Any) -> float | None:
         return None
 
 
-def _ref(namespace: str, value: object) -> dict[str, str]:
-    if type(value) is int and value > 0:
-        value = str(value)
-    return {namespace: value} if isinstance(value, str) and value.isascii() and value.isdecimal() else {}
-
-
 def prematch(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], *, confirmed_at: float,
-             max_age: float, complete: bool = True) -> Fixture:
+             max_age: float, complete: bool = True, observed_at: float | None = None) -> Fixture:
     """Zápas z protobuf stromu (zoznam alebo plný detail, dekóder volá adaptér). `path` = kategórie
     [šport, krajina, súťaž …] z `walk()`; `sport` = ľudské meno športu z katalógu/sport root (nie ID).
     Úplnosť vypočíta z `DetailCount`: ak ho stávkovka deklaruje a počet detailov nesedí, complete=False.
     PRE-MATCH URL pattern nie je v HAR doložený – nevyhovuje zavádzať guess, url=None."""
     name = str(event.get("Name") or "")
     home, away = _teams(name)
-    markets = _markets(sport, event, "rest:event")
+    stamp = confirmed_at if observed_at is None else observed_at     # čas prijatia obsahu (nie vymyslená čerstvosť)
+    markets = _markets(sport, event, "rest:event", stamp)
     league = path[1:]
     declared = event.get("DetailCount")
     # syntetický riadok bez trhov (pseudo „Zápasy“): DetailCount chýba -> úplnosť ponechaj volajúcemu.
@@ -360,8 +356,7 @@ def prematch(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str
         competition=" / ".join(str(b.get("Name")) for b in league if b.get("Name")),
         competition_id=str(league[-1]["Id"]) if league and league[-1].get("Id") else None,
         home=home, away=away, start=_start(event.get("Date")), live=False, complete=complete,
-        declared_markets=declared, status=OPEN, url=None, extra=extra,
-        refs=_ref("synottip-statistics", event.get("StatisticsExternalId")))
+        declared_markets=declared, status=OPEN, url=None, extra=extra, observed_at=stamp)
 
 
 def live(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], *, confirmed_at: float,
@@ -391,5 +386,4 @@ def live(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, An
                                                                     if b.get("Name")) or str(event.get("CategoryPath") or ""), home=home,
         away=away, start=_start(event.get("Date")), live=True, status=_status(event.get("State")),
         complete=complete, declared_markets=declared, url=URL_LIVE.format(event.get("ID")), score=score,
-        clock=str(event.get("StateName") or "") or None, extra=extra,
-        refs=_ref("synottip-live-external", event.get("ExternalID")))
+        clock=str(event.get("StateName") or "") or None, extra=extra)

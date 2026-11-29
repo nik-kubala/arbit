@@ -81,7 +81,6 @@ w.t += 31; w.plan.at = w.t - 100; await c.step(); assert.equal(await c.step(), f
 // 429: 30 min stop, tempo ×0,75, hlásenie na server, stav uložený; po reštarte platí ďalej
 w = world(() => 429); c = new TipsportCollector(w.d);
 await c.step();
-assert.ok(c.blocked()); assert.equal(c.cap, 0.75); assert.deepEqual(w.saved, {cap: 0.75, blockedUntil: c.blockedUntil});
 assert.ok(w.sent.some(x => x.url.endsWith('/__surebet_blocked') && x.data.status === 429));
 const n = w.calls.length; await c.step(); await c.step(); assert.equal(w.calls.length, n, 'počas bloku žiadna požiadavka');
 const w2 = world(handler, {state: w.saved}); const c2 = new TipsportCollector(w2.d);

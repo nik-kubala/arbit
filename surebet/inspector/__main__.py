@@ -25,7 +25,7 @@ from .fleet import MAX_LANES, MAX_STREAMS, Fleet
 from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
 from .ingest import make_ingest_server
 from .producers import BOOKMAKER_RE, ProducersFile
-from .ops import OpsMonitor, parse_ops, redact_url
+from .ops import OpsMonitor, parse_ops, parse_ops_files, redact_url
 from .server import make_server
 
 
@@ -116,6 +116,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="časový limit jedného čítania exportu /odds/v1 v sekundách (predvolene 5; pri pomalej bráne vyššie)")
     ap.add_argument("--ops", action="append", default=[], metavar="MENO=URL",
                     help="JSON statusový endpoint na prevádzkový monitoring (napr. brána /api/status); dá sa opakovať")
+    ap.add_argument("--ops-file", action="append", default=[], metavar="MENO=SÚBOR",
+                    help="lokálny JSON stav producenta (napr. ingest_status.json) na adaptívne tempo zberu; "
+                         "do API ide len sanitizovaný snapshot; dá sa opakovať")
+    ap.add_argument("--ops-export", action="append", default=[], metavar="MENO=URL",
+                    help="viaže metriky --ops-file na konkrétny kurzový export; dá sa opakovať")
     ap.add_argument("--host-status", default=None, metavar="SÚBOR",
                     help="súbor host monitora (schéma surebet-host-status/1)")
     ap.add_argument("--ingest-host", default="127.0.0.1",
@@ -135,9 +140,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         endpoints, enabled = endpoints_from_config(a.export), enabled_from_config()
     pairs = parse_ops(a.ops)
-    ops = OpsMonitor(pairs, a.host_status, timeout=a.export_timeout)
+    file_pairs = parse_ops_files(a.ops_file)
+    ops_exports = parse_ops(a.ops_export)
+    if any(name not in dict(file_pairs) or url.rstrip("/") not in {ep.url for ep in endpoints}
+           for name, url in ops_exports) or len(dict(ops_exports)) != len(ops_exports):
+        ap.error("--ops-export musí jednoznačne spájať nakonfigurovaný --ops-file a kurzový export")
+    ops = OpsMonitor(pairs, a.host_status, timeout=a.export_timeout, ops_files=file_pairs)
     hub = Hub(endpoints, enabled, history_dir=a.history_dir, retain_days=a.retain_days, retain_mb=a.retain_mb,
-              min_free_mb=a.min_free_mb, families=_families(a.family), timeout=a.export_timeout, ops=ops)
+              min_free_mb=a.min_free_mb, families=_families(a.family), timeout=a.export_timeout, ops=ops,
+              ops_exports={name: url.rstrip("/") for name, url in ops_exports})
     arb = ArbSearch(hub)
     server = make_server(hub, arb, a.host, a.port)
     ingest = None
@@ -151,8 +162,9 @@ def main(argv: list[str] | None = None) -> int:
     log = logging.getLogger("surebet.inspector")
     ops.start()
     hub.start()
-    log.info("Prevádzkový monitoring: ops %s; host-status %s; export timeout %gs",
-             [f"{n}={redact_url(u)}" for n, u in pairs] or "vypnutý", a.host_status or "vypnutý", a.export_timeout)
+    log.info("Prevádzkový monitoring: ops %s; ops-file %s; host-status %s; export timeout %gs",
+             [f"{n}={redact_url(u)}" for n, u in pairs] or "vypnutý",
+             [f"{n}={p}" for n, p in file_pairs] or "vypnutý", a.host_status or "vypnutý", a.export_timeout)
     signal.signal(signal.SIGTERM, _interrupt)       # aj `kill` dopíše históriu (finally nižšie)
     log.info("Inšpektor kurzov: http://%s:%d  (zapnuté: %s; exporty: %s; história: %s)", a.host, server.server_address[1],
              ", ".join(enabled) or "žiadne", ", ".join(e.url for e in endpoints) or "žiadne", a.history_dir)

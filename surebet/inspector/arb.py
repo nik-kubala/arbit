@@ -11,13 +11,17 @@ import logging
 import threading
 import time
 from dataclasses import asdict
+from itertools import combinations
 
 from .. import config
 from ..arbitrage import classify_opportunities
+from ..incremental_match import MatchMemo
 from ..matcher import current_cohort, resolve_verified
 from ..match_store import evidence_snapshot
+from ..models import ProvisionalGroup
 from ..publication import native_fields, validate
 from ..notifier import market_label
+from . import confidence
 
 log = logging.getLogger("surebet.inspector")
 SCAN_SEC = 2.0
@@ -35,6 +39,9 @@ class ArbSearch:
         self.params: dict = {}
         self.opps: dict[str, dict] = {}
         self._active: dict = {}
+        self._candidates = confidence.CandidateMemo()
+        self._match = {False: MatchMemo(), True: MatchMemo()}
+        self._diagnostic_stamps: dict = {}
         self.started_at = self.stopped_at = self.last_run = None
         self.runs = 0
         self.error: str | None = None
@@ -97,11 +104,13 @@ class ArbSearch:
         now = self._clock()
         evidence = evidence_snapshot(now=now)                 # I/O registra: nikdy pod zámkom
         found: list = []
-        counts = {"prematch": 0, "live": 0, "events": {}, "identity_decisions": {}}
-        with self.hub.snapshot(now):                          # jeden lokálny okamih pre celý výpočet
+        counts = {"prematch": 0, "live": 0, "events": {}, "identity_decisions": {}, "diagnostic": {}}
+        observed = {}
+        with self.hub.snapshot(now) as snapshot:              # jeden lokálny okamih pre celý výpočet
             el = self.eligibility()
             family = {bk: fam for fam, members in el["families"].items() for bk in members}   # raz za cyklus
             if el["ok"]:
+                witnesses = confidence.witness_snapshot(snapshot, family) if evidence.available else {}
                 for live in (False, True):
                     sports = frozenset(config.LIVE_SPORTS) if live and config.LIVE_SPORTS else None
                     exports, families = [], set()
@@ -117,23 +126,41 @@ class ArbSearch:
                     if min_p is None:
                         min_p = config.LIVE_MIN_PROFIT if live else config.MIN_PROFIT
                     max_age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
-                    resolved = resolve_verified(exports, evidence=evidence)
-                    counts["identity_decisions"]["live" if live else "prematch"] = resolved.decisions[:200]
-                    ops = classify_opportunities(
-                        resolved.confirmed, total_stake=self.params.get("stake") or config.TOTAL_STAKE,
-                        min_profit=min_p, max_profit=config.LIVE_MAX_PROFIT if live else config.MAX_PROFIT,
-                        max_age_sec=max_age, round_to=config.STAKE_ROUND, family=family.__getitem__, now=now)
-                    found += [(sb, live, max_age) for sb in ops.confirmed + ops.provisional]
+                    resolved = resolve_verified(exports, evidence=evidence, memo=self._match[live])
+                    phase = "live" if live else "prematch"
+                    counts["identity_decisions"][phase] = resolved.decisions[:200]
+                    options = dict(total_stake=self.params.get("stake") or config.TOTAL_STAKE, min_profit=min_p,
+                                   max_profit=config.LIVE_MAX_PROFIT if live else config.MAX_PROFIT,
+                                   max_age_sec=max_age, round_to=config.STAKE_ROUND, family=family.__getitem__, now=now)
+                    ops = classify_opportunities(resolved.confirmed, **options)
+                    found += [(sb, live, max_age, None) for sb in ops.confirmed + ops.provisional]
+                    rows = witnesses.get(live, ())
+                    observed[live] = confidence.stamp(rows)
+                    plan = self._candidates.get(live, exports, evidence, resolved, family, now, rows, observed[live])
+                    counts["diagnostic"][phase] = dict(plan.counts, opportunities=0)
+                    if plan.groups:
+                        found.extend((sb, live, max_age, diagnostic)
+                                     for sb, diagnostic in self._diagnostic_opps(exports, resolved, plan, options))
         checked_at = self._clock()
         final = evidence_snapshot(now=checked_at)             # I/O registra: pred zámkom aj pred kontrolami
-        with self._lock, self.hub.snapshot(checked_at):        # bodové kontroly nad jedným okamihom
+        with self._lock, self.hub.snapshot(checked_at) as snapshot:
             current = set()
             self._active = {}
-            for sb, live, max_age in found:
-                if self._block_reason(sb, final, checked_at, max_age, family) is not None:
-                    continue
+            self._diagnostic_stamps = self._current_stamps(snapshot, family, found) if evidence.revision == final.revision else {}
+            checked = {}
+            for sb, live, max_age, diagnostic in found:
+                if diagnostic is None:
+                    if self._block_reason(sb, final, checked_at, max_age, family) is not None:
+                        continue
+                    rating = self._verified_confidence(sb)
+                else:
+                    rating, native = diagnostic
+                    if (live not in self._diagnostic_stamps or self._diagnostic_stamps[live] != observed[live]
+                            or not confidence.native_valid(sb, native, checked_at, max_age, self.hub.current_fixture, checked)):
+                        continue
+                    counts["diagnostic"]["live" if live else "prematch"]["opportunities"] += 1
                 counts["live" if live else "prematch"] += 1
-                rec = self._record(sb, live, max_age, now, family)
+                rec = self._record(sb, live, max_age, now, family, rating, diagnostic is not None)
                 old = self.opps.get(rec["key"])
                 if old is not None:
                     rec["first_seen"] = old["first_seen"]
@@ -141,7 +168,7 @@ class ArbSearch:
                     rec["changes"] = old.get("changes", 0) + (old["profit"] != rec["profit"])
                 self.opps[rec["key"]] = rec
                 current.add(rec["key"])
-                self._active[rec["key"]] = (sb, max_age)
+                self._active[rec["key"]] = (sb, max_age, None if diagnostic is None else native)
             for key, opp in self.opps.items():
                 if key not in current and opp["state"] == "active":
                     opp.update(state="invalid", invalid_at=now,
@@ -153,7 +180,55 @@ class ArbSearch:
             gone = sorted((o for o in self.opps.values() if o["state"] == "invalid"), key=lambda o: o["invalid_at"])
             for o in gone[:max(0, len(gone) - KEEP_INVALID_MAX)]:
                 del self.opps[o["key"]]
+            self._diagnostic_revision = final.revision
+            self._diagnostic_family = family
             self.last_run, self.runs, self.error, self.last_counts = now, self.runs + 1, None, counts
+
+    @staticmethod
+    def _current_stamps(snapshot, family, found):
+        phases = {live for _, live, _, diagnostic in found if diagnostic is not None}
+        if not phases:
+            return {}
+        rows = confidence.witness_snapshot(snapshot, family)
+        return {live: confidence.stamp(rows[live]) for live in phases}
+
+    @staticmethod
+    def _diagnostic_opps(exports, resolved, plan, options):
+        native = {event.id: event for events in exports for event in events}
+        proven = {mid: frozenset(ev.members) for ev in resolved.confirmed if ev.identity_proof for mid in ev.members}
+        pairs_by_event = {}
+        groups = []
+        for members, pairs in plan.groups:
+            if sum(bool(native[mid].markets) for mid in members) < 2:
+                continue
+            ev = confidence.merge(members, pairs, native)
+            groups.append(ProvisionalGroup(ev, ["identity_unverified"], list(members)))
+            pairs_by_event[ev.id] = pairs
+        if not groups:
+            return
+        for sb in classify_opportunities([], groups, **options).provisional:
+            if not all(leg.quote is not None and leg.quote.ref for leg in sb.legs):
+                continue
+            selected = {f"{leg.bookmaker}:{leg.quote.ref}" for leg in sb.legs}
+            if selected <= proven.get(min(selected), frozenset()):
+                continue                        # overiteľný podsúbor patrí len overenej ceste
+            rating = confidence.for_legs(pairs_by_event[sb.event.id], selected)
+            if rating is not None:
+                score, pairs = rating
+                yield sb, ({"score": score, "pairs": [asdict(p) for p in pairs]}, native)
+
+    @staticmethod
+    def _verified_confidence(sb):
+        proof = sb.event.identity_proof
+        selected = sorted({f"{leg.bookmaker}:{leg.quote.ref}" for leg in sb.legs})
+        support = ["Presný výkop a overené poradie oboch účastníkov", "Overená jedinečnosť inštancie"]
+        if any(kind == "competition" for kind, _ in proof.contexts):
+            support.append("Overené identity oboch účastníkov a spoločnej súťaže")
+        if any(kind != "competition" for kind, _ in proof.contexts):
+            support.append("Spoločná overená externá referencia")
+        return {"score": 100, "pairs": [asdict(confidence.Pair(
+            a, b, 100, "same" if sb.event.orient[a] == sb.event.orient[b] else "swapped",
+            100, 100, 0, tuple(support), ())) for a, b in combinations(selected, 2)]}
 
     def _block_reason(self, sb, evidence, now, max_age, family):
         if any(self.hub.family(leg.bookmaker)["family"] != family.get(leg.bookmaker) for leg in sb.legs):
@@ -166,24 +241,27 @@ class ArbSearch:
             return "konkurenčný zápas alebo rozporná identita"
         return None
 
-    def _record(self, sb, live: bool, max_age, now: float, family: dict[str, str]) -> dict:
+    def _record(self, sb, live: bool, max_age, now: float, family: dict[str, str], rating, diagnostic: bool) -> dict:
         legs = []
         for leg in sb.legs:
             fields = native_fields(leg)
             src, mid, sid, fid = (fields.get(k) for k in ("source", "market_id", "selection_id", "fixture"))
-            tr = self.hub.track((leg.bookmaker, src, fid)) if src else None
-            m = next((x for x in tr.fx.markets if x.id == mid), None) if tr else None
+            current = self.hub.current_fixture(leg.bookmaker, src, fid, now, market_id=mid) if src else None
+            fx = current[0] if current else None
+            m = next((x for x in fx.markets if x.id == mid), None) if fx else None
             s = next((x for x in m.selections if x.id == sid), None) if m else None
             legs.append({"outcome": leg.outcome, "bookmaker": leg.bookmaker, "family": family.get(leg.bookmaker),
                          "price": leg.price, "stake": leg.stake, "link": leg.link, "updated": leg.updated,
+                         "event_link": fx.url if fx else None,
                          **fields,
-                         "event_name": tr.fx.name if tr else None, "market_name": m.name if m else None,
+                         "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,
                          "semantics": asdict(m.semantics) if m is not None and m.semantics else None})
         ev = sb.event
         sems = [l["semantics"] for l in legs if l["semantics"]]
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
                 "identity_verified": sb.identity_verified, "settlement": sb.settlement, "klass": sb.klass,
+                "identity_provisional": diagnostic, "match_confidence": rating,
                 "identity_valid_until": sb.identity_valid_until,
                 "profit": round(sb.profit_pct, 3), "best_profit": round(sb.profit_pct, 3), "stake": sb.total_stake,
                 "event": {"id": ev.id, "sport": ev.sport, "league": ev.league, "home": ev.home, "away": ev.away,
@@ -231,12 +309,34 @@ class ArbSearch:
         return "kombinácia už nespĺňa podmienky (marža pod minimom alebo zmena párovania)"
 
     def state(self) -> dict:
-        now = self._clock()
-        evidence = evidence_snapshot(now=now)                 # I/O registra: nikdy pod zámkom
-        with self._lock, self.hub.snapshot(now):              # bodové kontroly nad jedným okamihom
-            for key, (sb, max_age) in list(self._active.items()):
+        while True:
+            with self._lock:
+                generation = self.runs
+            now = self._clock()
+            evidence = evidence_snapshot(now=now)             # I/O registra: nikdy pod zámkom
+            with self._lock:
+                if generation == self.runs:
+                    return self._state(now, evidence)
+
+    def _state(self, now, evidence) -> dict:
+        with self.hub.snapshot(now) as snapshot:
+            checked = {}
+            current_family = {bk: fam for fam, members in self.eligibility()["families"].items() for bk in members}
+            stamps = self._current_stamps(snapshot, current_family, (
+                (sb, sb.event.live, max_age, native) for sb, max_age, native in self._active.values()
+            )) if self._active and current_family == self._diagnostic_family and evidence.revision == self._diagnostic_revision else {}
+            for key, (sb, max_age, native) in list(self._active.items()):
                 family = {l["bookmaker"]: l["family"] for l in self.opps[key]["legs"]}
-                why = self._block_reason(sb, evidence, now, max_age, family)
+                if native is None:
+                    why = self._block_reason(sb, evidence, now, max_age, family)
+                elif (now < self.last_run or sb.event.live not in stamps
+                      or stamps[sb.event.live] != self._diagnostic_stamps.get(sb.event.live)):
+                    why = "zmenili sa dôkazy alebo konkurenti párovania"
+                elif ((not sb.event.live and any(native[mid].start.timestamp() <= now for mid in sb.event.members))
+                      or not confidence.native_valid(sb, native, now, max_age, self.hub.current_fixture, checked)):
+                    why = "natívna noha už nie je aktuálna"
+                else:
+                    why = None
                 if why is not None:
                     self.opps[key].update(state="invalid", invalid_at=now,
                                           reason=f"{why}: {self._why(self.opps[key], now)}",
@@ -249,6 +349,8 @@ class ArbSearch:
                 verified = self.running and row["state"] == "active" and row["identity_verified"]
                 actionable = verified and row["settlement"] == "verified" and row["klass"] == "confirmed"
                 view = dict(row, identity_verified=verified, actionable=actionable)
+                if not verified and not row["identity_provisional"]:
+                    view["match_confidence"] = {"score": None, "pairs": []}
                 if not actionable:
                     view["stake"] = None
                     view["legs"] = [dict(leg, stake=None, link=None) for leg in row["legs"]]

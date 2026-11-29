@@ -27,7 +27,8 @@ export function trimDoxx(d) {       // zhodné s inject.js
 export const fetchExpression = r => { const {p, b} = JSON.parse(r); return `(async () => { try {
   if (!/(^|\\.)doxxbet\\.sk$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch(${JSON.stringify(p)}, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify(b))}, credentials: 'include', signal: AbortSignal.timeout(25000)});
-  if (!r.ok) return JSON.stringify({s: r.status});
+  if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
+  if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
   return t.length > 12e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`; };
@@ -36,6 +37,7 @@ export class DoxxCollector extends NikeCollector {
   get site() { return 'doxxbet'; }
   get label() { return 'DOXXbet'; }
   get origin() { return DOXX_ORIGIN; }
+  get rateKey() { return 'doxx'; }
   get maxRps() { return 1.5; }           // 11. 11. 2026 (používateľ, voľná ruka): strop 1,5; predvolené ostáva 1,2 (doxx_rps)
   get minCap() { return 0.5; }
   // Rozdelenie stropu 1,2/s (11. 11. 2026): zoznamy dnes+zajtra každých 15 s (1X2 všetkých zápasov), horúce zápasy (blízko surebetu) každých 15 s
@@ -46,6 +48,12 @@ export class DoxxCollector extends NikeCollector {
   get K() { return 1; }                              // nikdy dve požiadavky naraz
   expr(r) { return fetchExpression(r); }
   full(r) { return DOXX_ORIGIN + JSON.parse(r).p; }
+  isRefresh(r) { return JSON.parse(r).p === '/offer/GetOfferEventDetail'; }
+  validResponse(r, data) {
+    const {p, b} = JSON.parse(r);
+    return !!(data?.EventChanceTypes && typeof data.EventChanceTypes === 'object' && data.Odds && typeof data.Odds === 'object' &&
+      (p === '/offer/GetOfferList' || Number(data.Event?.EventID) === b.eventId));
+  }
   body(r) { return JSON.parse(r).b; }
   trim(r, data) { return trimDoxx(data); }
   detailPath(id) { return detailReq(id); }
@@ -56,6 +64,15 @@ export class DoxxCollector extends NikeCollector {
   // (p90 825 s). Ostatné "horúce" idy idú ďalej bežným cieľom podľa poradia v pláne.
   get hotLimit() { return Math.max(2, Math.round(this.rate * this.hotSec / 4)); }
   constructor(d) { super(d); this.listAtBy = {}; }
+  workload() {
+    const hot = new Set(this.hot().slice(0, this.hotLimit));
+    let pending = hot.size, overdue = 0;
+    for (const id of hot) if (this.due(id, this.hotSec)) overdue++;
+    this.wanted().forEach((id, i) => { if (!hot.has(id)) { pending++; if (this.due(id, this.goal(i))) overdue++; } });
+    this.refreshPressure = overdue > 0;
+    return {pending, overdue};
+  }
+  pressure() { return !!this.refreshPressure; }
   // Jeden rad práce namiesto súbežných slučiek: vždy sa vyberie to, čo najviac mešká voči svojmu cieľu (vek / cieľový interval).
   next() {
     const n = this.d.now(), jobs = [];
