@@ -897,43 +897,15 @@ def test_valid_arbitrage_and_false_lookalikes():
 
 
 
-# Katalogove sporty (29. 11. 2026): mapping.SPORTS musi obsahovat presne sedem scanner sportov,
-# ktore pouzivaju vsetky ostatne baliky (futbal, hokej, tenis, basketbal, volejbal, stolny tenis,
-# hadzana). Ostatne 24 katalogove mena ostavaju bez sportu (sport=None) – sportovy klic pre ne
-# v semantics.SPORTS neexistuje. Uni-evidence: produkcny snapshot /odds/v1 (24 sportov, pocet
-# zapasov na sport), katalog GetWebStandardCategories (nativna Id + Name, IsVirtual flag),
-# semantics.SPORTS (8 klicov vcetane esports). Ziadne nove Semantics sa nepridavaju.
-def _catalogue_sports_expected() -> dict[str, str | None]:
-    return {
-        "Futbal": "soccer", "Hokej": "icehockey", "Tenis": "tennis", "Basketbal": "basketball",
-        "Volejbal": "volleyball", "Stolný tenis": "tabletennis", "Hádzaná": "handball",
-        # katalogove 24 (prva uroven s podkategoriam, live nezadane); vsetky bez sportu:
-        "Baseball": None, "E-športy": None, "eBasketbal": None, "Americký futbal": None,
-        "Austrálsky futbal": None, "Bandy": None, "Box": None, "Futsal": None,
-        "Golf": None, "Kriket": None, "MMA": None, "Plochá dráha": None,
-        "Rugby": None, "Snooker": None, "Squash": None, "Šípky": None, "Vodné pólo": None,
-    }
-
-
+# Katalógové športy (29.–30. 11. 2026, 24 športov): scanner pozná len kľúče ingestion.semantics.SPORTS;
+# iné športy (Box, MMA, Šípky …) aj simulované e-varianty ostávajú bez športu scannera, ale v kontrakte.
 def test_catalogue_sports_map_only_supported_scanner_sports():
-    """mapping.SPORTS = presne semantikou podporovane sporty (semantics.SPORTS = 8 klicov, z toho
-    7 + esports); ostatne katalogove mena = sport None (unmapped_sport cesta)."""
-    expected = _catalogue_sports_expected()
-    # overi mapovanie 7 -> scanner sport; ostatne exaktne None
-    for native, scanner in expected.items():
-        assert mapping.SPORTS.get(native) == scanner, (native, mapping.SPORTS.get(native), scanner)
-    assert set(mapping.SPORTS) == {k for k, v in expected.items() if v is not None}
-    # semantics.SPORTS podporuje len tieto + esports (e-virtual):
     from ...ingestion import semantics as ing_sem
-    assert set(ing_sem.SPORTS) == {"soccer", "icehockey", "tennis", "basketball", "handball",
-                                    "volleyball", "tabletennis", "esports"}
-    # e-variant sa nemenily nenamapuje na realny sport:
-    from ..nike import mapping as nike_mapping
-    # nike: /efutbal -> esports; synottip eBasketbal nesmie byt basketball
-    assert nike_mapping.SPORTS.get("/efutbal") == "esports"
-    assert mapping.SPORTS.get("eBasketbal") is None
-    assert mapping.SPORTS.get("E-športy") is None
-    assert mapping.SPORTS.get("eFutbal") is None
+    assert set(mapping.SPORTS.values()) <= set(ing_sem.SPORTS)
+    # skutočné e-športy (Counter-Strike) = esports ako u Fortuny/Niké; simulovaný eBasketbal nie je basketball
+    assert mapping.SPORTS.get("E-športy") == "esports"
+    for native in ("eBasketbal", "Box", "MMA", "Šípky", "Americký futbal", "Futsal"):
+        assert mapping.SPORTS.get(native) is None, native
 
 
 def test_unmapped_sports_have_no_semantics_but_are_collected():

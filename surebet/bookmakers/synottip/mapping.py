@@ -26,9 +26,12 @@ from ...ingestion.contract import (CLOSED, COMBO, HANDICAP, OPEN, OVERTIME, REGU
                                    Fixture, Market, Selection, Semantics)
 
 # Ľudské meno športu z katalógu (GetWebStandardCategories aj LIVE index menujú rovnako) -> šport scannera.
-# e- varianty (eFutbal, eHokej …) a športy mimo tabuľky sa stále zbierajú, len bez športu scannera.
+# „E-športy“ = skutočné e-športové zápasy (30. 11. 2026: Counter-Strike, Overwatch; Fortuna aj Niké dávajú CS pod
+# `esports`), bez Semantics. Simulované e-varianty (eBasketbal, eFutbal …) a športy, pre ktoré scanner nemá kľúč
+# (ingestion.semantics.SPORTS), sa stále zbierajú, len bez športu scannera.
 SPORTS: dict[str, str] = {"Futbal": "soccer", "Hokej": "icehockey", "Tenis": "tennis", "Basketbal": "basketball",
-                          "Volejbal": "volleyball", "Stolný tenis": "tabletennis", "Hádzaná": "handball"}
+                          "Volejbal": "volleyball", "Stolný tenis": "tabletennis", "Hádzaná": "handball",
+                          "E-športy": "esports"}
 SCORE_SPORTS = {"soccer"}       # skóre „1:2“ -> „1-2“ len tam, kde sa porovnáva s inými zdrojmi (matcher)
 URL_LIVE = "https://sport.synottip.sk/live/live-zapas/{}"   # jediná URL doložená NAVIGÁCIOU v HAR zázname
 NAMES, OVER_UNDER, LINES, EU_LINE, COMBO_SHAPE = "names", "over_under", "handicap", "eu_line", "combo"

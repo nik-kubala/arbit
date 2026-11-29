@@ -112,7 +112,7 @@ presný výsledok 45, Safebet 2629, karty 443/445/2465, rohy 209/211/212, bez st
   trh, takže pravidlá pre ne ostávajú zdedené z natívnej vetvy (19/24/25/100/13/182/2) a ich
   pokrytie je NEOVERENÉ. Chýba záznam detailu zápasu každého športu (GetWebStandardEventExt).
 - Nové športy (29. 11. 2026): pravidlá marketov sa nepridávajú – settlement by nemal dôkaz.
-  Pozri tabuľku „Prečo len 7 z 24 športov“ vyššie (mapping 7 športov je zámerne).
+  Pozri „Športy scannera: 8 z 24“ nižšie.
 
 ## Neznáme, medzery a nepodporované
 
@@ -138,70 +138,48 @@ presný výsledok 45, Safebet 2629, karty 443/445/2465, rohy 209/211/212, bez st
 W/venv/bin/python -m surebet.ingestion evidence synottip
 W/venv/bin/python -m surebet.bookmakers.synottip.tests
 ```
-## Prečo len 7 z 24 športov má šport scannera (2026-11-29)
+## Športy scannera: 8 z 24 (2026-11-30)
 
-`mapping.SPORTS` (riadok 30) je pevná 7-položková tabuľka, lebo `ingestion/semantics.SPORTS`
-podporuje len 7 športov (`soccer`, `icehockey`, `basketball`, `handball`, `tennis`, `tabletennis`,
-`volleyball`; `esports` len pre víťaza). Žiadna iná stávkovka v balíku (`nike`, `fortuna`, `bet365`,
-`doxxbet`, `stake`, `tipos`) iný kľúč športu nepoužíva – najširšia je `fortuna` s rovnakými 8
-(`uf0u:sprt:*` → týchto 7 + `esports`). Preto:
+Scanner pozná len kľúče `ingestion/semantics.SPORTS`: `soccer`, `icehockey`, `basketball`, `handball`, `tennis`,
+`tabletennis`, `volleyball` a `esports` (len víťaz zápasu). Žiadna iná stávkovka v balíku iný kľúč nepoužíva
+(Fortuna má tých istých 8). Šport bez kľúča sa preto nedá zmapovať bez zmeny enginu (otázka návrhu, nie adaptéra);
+jeho zápasy a trhy ostávajú v kontrakte so `sport=None` a bez `Semantics`.
 
-- mapuje sa len šport, ktorého význam je overený v natívnom katalógu (prvá úroveň, live nezadané);
-- e-športy (`E-športy`, `eFutbal`, `eBasketbal`, `eAmerický futbal`, `eHokej`, …) sa nikdy nemapujú
-  na reálny šport – iný esportový zápas (`semantics._sport("esports", "", "")`, len víťaz zápasu);
-- „špeciály“/outrights (`Vlajky`, `Spoločenské stávky`, …) zostávajú bez športu;
-- športy bez kľúča v slovníku scannera (baseball, kriket, rugby, …) sa zbierajú so `sport=None`
-  a `Semantics=None` pre všetky trhy.
+`E-športy` (97) obsahuje skutočné e-športové zápasy (30. 11. 2026: 16 Counter-Strike, 4 Overwatch; Fortuna aj Niké
+dávajú Counter-Strike pod `esports`), preto `esports` – bez `Semantics`, takže sa zatiaľ nepočíta do arbitráže.
+Simulovaný `eBasketbal` (215, „NextGen eBasket“) ostáva bez športu.
 
-Každý z 24 športov katalógu (produkčný snímok 29. 11. 2026, /odds/v1/changes; katalóg `GetWebStandardCategories`,
-prvá úroveň s podkategóriami, live nezadané) má v snímku zápasy – rozdiel je v počte a marketoch:
+| Natívna ID | Natívny názov | Zápasy (29. 11.) | Šport scannera |
+|---|---|---|---|
+| 28 | Futbal | 776 | soccer |
+| 31 | Hokej | 93 | icehockey |
+| 2 | Tenis | 76 | tennis |
+| 5 | Basketbal | 74 | basketball |
+| 54 | Hádzaná | 29 | handball |
+| 41 | Volejbal | 16 | volleyball |
+| 43 | Stolný tenis | 58 | tabletennis |
+| 97 | E-športy | 20 | esports |
+| 215 | eBasketbal | 6 | – (simulovaný) |
+| 32, 45, 33, 85, 35, 44, 59, 30, 36, 52, 34, 53, 66, 42, 63 | Baseball, Americký futbal, Austrálsky futbal, Bandy, Box, Futsal, Golf, Kriket, MMA, Plochá dráha, Rugby, Snooker, Squash, Šípky, Vodné pólo | 1, 7, 9, 16, 56, 7, 6, 17, 17, 1, 5, 9, 20, 26, 4 | – (scanner nemá kľúč) |
 
-| Natívna ID | Natívny názov | Zápasy v snímku | Mapovanie | Dôvod nezmapovania |
-|---|---|---|---|---|
-| 28 | Futbal | 776 | soccer | kľúč scanneru; 7 overených športov |
-| 31 | Hokej | 93 | icehockey | … |
-| 2 | Tenis | 76 | tennis | … |
-| 5 | Basketbal | 74 | basketball | … |
-| 54 | Hádzaná | 29 | handball | … |
-| 41 | Volejbal | 16 | volleyball | … |
-| 43 | Stolný tenis | 58 | tabletennis | … |
-| 32 | Baseball | 1 | – | scanner nemá kľúč `baseball` (žiadny mapping iných balíkov ho nepoužíva) – trhy bez sémantiky |
-| 97 | E-športy | 20 | – | virtuál/e-variant – sa nemapuje na reálny šport (LIVE balík IsVirtual=1) |
-| 215 | eBasketbal | 6 | – | virtuál/e-variant |
-| 45 | Americký futbal | 7 | – | scanner nemá kľúč – trhy bez sémantiky (v závode rozsiahle held-trhy, viz „Neúplné zápasy“) |
-| 33 | Austrálsky futbal | 9 | – | egyptský/aussie futbal – iný šport ako soccer |
-| 85 | Bandy | 16 | – | iný šport (ľadové bandy) |
-| 35 | Box | 56 | – | scanner nemá kľúč; 8 z 56 zápasov má DetailCount=2, zoznam vracia len 1 trh (Víťaz zápasu) |
-| 44 | Futsal | 7 | – | iný šport ako soccer |
-| 59 | Golf | 6 | – | scanner nemá kľúč |
-| 30 | Kriket | 17 | – | scanner nemá kľúč |
-| 36 | MMA | 17 | – | scanner nemá kľúč |
-| 52 | Plochá dráha | 1 | – | scanner nemá kľúč |
-| 34 | Rugby | 5 | – | scanner nemá kľúč |
-| 53 | Snooker | 9 | – | scanner nemá kľúč |
-| 66 | Squash | 20 | – | scanner nemá kľúč (AvailableGames=0, len hlavný trh) |
-| 42 | Šípky | 26 | – | scanner nemá kľúč |
-| 63 | Vodné pólo | 4 | – | scanner nemá kľúč |
-
-Golf má `AvailableGames=0`, len hlavný typ; Squash rovnako.
+Golf a Squash majú `AvailableGames=0`, žiada sa len hlavný typ zistený zo zápasov.
 
 ## Neúplné zápasy (11) a neukončené futbalové dávky (29. 11. 2026)
 
-Šport 28 (Futbal): 22:17–22:28 okno mal 10/12 úplných dávok; aktuálny snímok (23:5x) má medzičasom
-`complete=true` pre futbal (4 stránky, posledná úplná). Medzera v `gaps` trvá: „šport 28: 4 predošlých
-dávok sa neukončilo – zápasy z nich sa neodstraňovali“. Príčina: 401 pri discovery v strede dávky
-(22:07, 22:20, 22:30) preruší stránkovanie – brána dostane len časť stránok a dávku neuzavrie
-(alebo nedeklaruje počet). Žiadny zápas sa nestratí (fail closed). Test
-`test-tipos.mjs` „401 v strede stránkovanej dávky“ overuje: brána dostane len prvú stránku,
-ďalšia dávka má nový pass a pokračuje na overenej relácii.
+Futbal (28): okno 22:17–22:28 malo 10/12 úplných dávok. Príčina: ojedinelá HTTP 401 v strede stránkovania
+(automat.log 22:07, 22:20, 22:30) preruší dávku – brána dostane len časť stránok a dávku neuzavrie; žiadny zápas
+sa neodstráni (fail closed) a ďalšia dávka je úplná. Test `test-tipos.mjs` „401 v strede stránkovanej dávky“.
 
-Jedenásť neúplných zápasov ( Inspector + snímok, 29. 11. 2026):
+Jedenásť neúplných zápasov (Inspector + snímok, 29. 11. 2026) má spoločnú príčinu: `DetailCount` počíta aj typy
+trhov, ktoré šport neohlasuje v `AvailableGames`, takže ich zoznam nežiada. Neúplné pozorovanie trhy neodstraňuje;
+staršie trhy zápasu ostávajú so svojimi časmi a vypršia cez `max_age` (fail closed). Ani jeden zo zápasov nemá
+šport scannera, do arbitráže teda nevstupujú.
 
-| Zápas | Natívny šport | DetailCount → trhy | Príčina |
+| Zápas | Natívny šport | DetailCount / trhy v zápase | Príčina |
 |---|---|---|---|
-| 3906236 Cleveland Browns – Las Vegas Raiders | Americký futbal | 383 → 505 (have) | `held_markets`: 162 trhov drží staré časy (z detailu), 345 trhov z nového zoznamu má `confirmed_at=None` (platí Fixture.confirmed_at) – neúplné pozorovanie: trhy mimo GameIds sa nedopĺňajú, držané trhy vypršia fail-closed (aktívny vstup do arbitráže len cez čerstvé comparable) |
-| 3908765 Tampa Bay Buccaneers – Carolina Panthers | Americký futbal | 363 → 373 | rovnaká held-logika (9 držaných trhov) |
-| 3915956 Los Angeles Rams – Kansas City Chiefs | Americký futbal | 103 → 102 | 1 chýbajúci trh – filter typov |
-| 3490289, 3869761, 3888645, 3925183, 3922310, 3907944, 3800215, 3963194 | Box (8 zápasov) | 2 → 1 | zoznam žiada len typ 2 (Víťaz zápasu, AvailableGames=0); DetailCount=2 hlási druhý trh, ktorý sa nežiada – bez settlement sémantiky je fail-closed bez vplyvu |
+| 3906236 Cleveland Browns – Las Vegas Raiders | Americký futbal | 383 / 505 | zoznam vráti menej než 383 typov; zvyšok sú držané staršie trhy |
+| 3908765 Tampa Bay Buccaneers – Carolina Panthers | Americký futbal | 363 / 373 | rovnako |
+| 3915956 Los Angeles Rams – Kansas City Chiefs | Americký futbal | 103 / 102 | 1 typ mimo `AvailableGames` |
+| 3490289, 3869761, 3888645, 3925183, 3922310, 3907944, 3800215, 3963194 | Box (8 zápasov) | 2 / 1 | `AvailableGames` prázdne, žiada sa len hlavný typ |
 
 
