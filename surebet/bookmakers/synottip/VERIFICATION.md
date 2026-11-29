@@ -77,6 +77,13 @@ na `c5cc0ed`), merané 21:57–22:08.
 CPU je podiel jedného jadra za 300 s (pred) a 420 s (po) z `CPUUsageNSec` služieb. Detail zápasu sa nežiada
 (požiadavky na zápas by pri 1 365 zápasoch a 0,75/s trvali 30 min na jeden obeh).
 
+Druhé okno na `59889c1` (brána; automat bez zmeny), 22:17:30–22:28: 1 368 zápasov / 276 súťaží / 98 767 trhov /
+368 334 výberov, Inspector úplné 1 357 / neúplné 11 (99,2 %), trhy podľa veku 91 123 / 7 641 / 3 / 0, vypršané 3;
+obnova športu p50 55,4 s, max 110,9 s; 23 z 24 športov 11/11 úplných dávok, futbal 10/12. Regulátor tempa
+dvakrát pribrzdil pre latenciu (p95 5 000 ms; 0,75 → 0,56 → 0,42/s), úspešnosť 99,8 %. CPU (600 s): brána 24,6 %
+/ 833 MiB, inspector 85,7 % / 1 659 MiB, scanner 98,2 % / 2 168 MiB, automat 5,6 % / 124 MiB, prehliadač 72,3 % /
+1 289 MiB. Cyklus scannera p50 3,68 s, p95 5,07 s.
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
@@ -100,11 +107,12 @@ CPU je podiel jedného jadra za 300 s (pred) a 420 s (po) z `CPUUsageNSec` služ
 - Tempo bez blokovania stránkou nad 1 req/s – neoverené; kľúč z vlastnej prevádzky stránky je overený naživo (29. 11. 2026).
 - `UnpaginatedEventCount` sedí s počtom zápasov v dávke (255/255 úplných dávok 29. 11. 2026) – ostáva hornou hranicou.
 - Stránka 200 zápasov futbalu so všetkými typmi je pod stropom 16 MB odpovede (merané: 500 zápasov = 16,5 MB).
-- `max_age = 360 s` postačuje: obnova každého športu ~45 s.
+- `max_age = 360 s` postačuje: obnova každého športu 45–55 s, jednotlivo max 111 s.
 
 ## Obmedzenia a zostávajúca práca
 
 PREMATCH zber je v prevádzke a úplnosť ponuky je zmeraná (sekcia „úplnosť ponuky“). Obmedzenia: obnova každého
-športu ~45 s pri 0,63–0,75 požiadavky/s (predtým ~12 s pre 8 športov s časťou trhov), prvá dávka nového športu
-je neúplná, 224 zápasov športov bez ľudského mena v `mapping.SPORTS` ide do kontraktu bez športu scannera a nové
-typy trhov sú bez `Semantics`. LIVE sa nezbiera.
+športu 45–55 s pri 0,42–0,75 požiadavky/s (predtým ~12 s pre 8 športov s časťou trhov); veľké stránky futbalu
+(~6,6 MB) dvíhajú latenciu a regulátor preto tempo znižuje – pri ďalšom spomalení sa obnova predĺži úmerne.
+Prvá dávka nového športu je neúplná, zápasy športov bez ľudského mena v `mapping.SPORTS` idú do kontraktu bez
+športu scannera a nové typy trhov sú bez `Semantics`. LIVE sa nezbiera.
