@@ -32,15 +32,31 @@ S pomocou používateľa (história ветve a HAR záznamy) – žiadny nový v
 | `node tools/bet365-cdp/test-e2e-tipos.mjs` | Chrome for Testing 149 (2026-11-25) | `tipos e2e: prešlo ✅ (požiadaviek na stránku 11, z toho odmietnutých 3, načítaní stránky 2, trvanie 36 s)` – spustené z dočasnej kópie mimo repo (skript hľadá len linuxové cesty k Chrome), `SITES=tipos`: požiadavky Tiposu nezmenené (`Top 1000`, `Skip 0`, telo na server `{CategoryID}`) |
 | `venv/bin/python -m surebet.cdp_gateway.e2e --sites synottip` | automat `tipos.mjs` (`SITES.synottip`, Chrome for Testing) → brána → Inspector → scanner, mock na localhost (2026-11-25, po stránkovaní) | `E2E OK – mock, brána aj zberače spolu fungujú (offline)`: 4 uploady (1 stránka na šport, záznam má 20 zápasov < Top 500), 80 zápasov, 39 684 výberov s cenou, Inspector `ingesting` (68 eligible), scanner 68 udalostí (12 bez účastníkov), 403 test `denied` |
 | izolované demo (`README.md`) | 3.11 | návrat 0 – demo nepoužíva Synottip; nič neodoslalo |
+| `node tools/bet365-cdp/test-tipos.mjs` (všetky `test-*.mjs` + `test.mjs`) | Node 22 (2026-11-29, `fix/synottip-session-401` 7e7c2c4e) | `tipos: všetky testy prešli ✅` – nové testy SynotTip 401: ojedinelá 401 overenej relácie sa preskočí (bez zákazu, bez načítania, tempo bez zmeny), úspech nuluje počítadlo, tretia 401 po sebe obnoví reláciu, odmietnutá obnovená relácia aj 6 obnov/h = terminálny stop, 403/407/429/challenge terminálne aj po ojedinelej 401; Tipos 401 ostáva terminálne |
+| `venv/bin/python -m surebet.cdp_gateway.e2e --sites synottip` | mock (2026-11-29) | `E2E OK`, 403 test `denied`, `hits_after_denial` 0 |
+| `python -m surebet.tests` | 3.11 (13948492) a 3.14 (7e7c2c4e), 2026-11-29 | `Všetky testy prešli ✅`; `surebet-release stage` na proxmox2 tiež `Všetky testy prešli ✅` |
+
+## Produkčné overenie 29. 11. 2026 (HTTP 401, proxmox2)
+
+Pasívny CDP pozorovateľ karty (druhý klient, `Network.enable`, bez vlastných požiadaviek; kľúče ani cookies sa
+nezapisovali) a log automatu. Príčina a riešenie: INTEGRATION.md „HTTP 401 = ojedinelé odmietnutie“.
+
+| Okno | Výsledok |
+|---|---|
+| 19:04:57–19:21:28 (pôvodný kód) | 864 požiadaviek bez chyby, potom jedna 401 → `auth_required` v bráne. Natívne `GetWebHomeData` (19:04:51) a `getServerTime` (19:06:03) dostali 401 s tým istým kľúčom; kľúč platil (natívne `Result` 1) ešte o 20:02–20:05, stránka sa medzitým nenačítala. |
+| 20:16–20:54 (13948492: obnova pri každej 401) | obnova 20:17:32 → nový `GetLiveInitData` 200 `Result` 1 → zber pokračoval o 13 s; spolu 3 obnovy za 25 min a natívny `getServerTime` 401 2 z 55 → zbytočné načítania, limit 6/h by sa vyčerpal |
+| 20:54–21:16 (7e7c2c4e) | 930 požiadaviek, 3 ojedinelé 401 (vždy 1/2, nikdy dve po sebe), 0 načítaní stránky, 0 zákazov; 401 z oboch backendov (`nsw` 1 aj 2). Inspector: 1 153 zápasov, 24 805 trhov, 51 781 výberov, 8 športov / 200 súťaží, 24 693 trhov s vekom < 30 s, 1 122 eligible; scanner sťahuje 1 122 zápasov Synottipu. Úspešnosť 99,3 %, 0,73 požiadavky/s pri strope 0,75 (uložený stav z 401 o 19:21). |
+
+Neoverené naživo: terminálny stop po odmietnutej obnovenej relácii a po 6 obnovách/h (len offline testy).
 
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
 |---|---|---|
 | Natívna prevádzková pripravenosť | NESPLNENÉ | Natívna vetva skončila denied – prevádzka ide CDP cestou, nie natívne (INTEGRATION.md „Prečo táto stratégia“). |
-| Browser-dependent prevádzková pripravenosť | NEOVERENÉ | CDP automat a brána bežali iba proti localhost mocku (`surebet.cdp_gateway.e2e`); reálna stránka nespustená. |
+| Browser-dependent prevádzková pripravenosť | OVERENÉ (PREMATCH) | Produkcia proxmox2 29. 11. 2026: automat → brána → Inspector → scanner (sekcia Produkčné overenie). |
 | Offline implementačná správnosť | OVERENÉ | `tests.py` 21 testov (stránka bez deklarovaného počtu neuzatvára dávku, uzatváracia stránka musí počet niesť, recorded, classify, európsky handicap a jeho čiara, polčasové rodiny, kombinácie 44/484/485 s marginálmi, CDP accept/reject/plan/resync/orezanie skončených, stránkovaná dávka: skladanie stránok, dedup a novší capture, kratšia stránka, diera v `Skip`, strop strán, deklarovaný počet, E2E arbitrage a false look-alikes) + gate evidence + mock E2E. Stránky zoznamu v testoch sú SYNTETICKÉ (telo zápasu z reálneho záznamu, obal a počty vymyslené) – reálny stránkovaný zoznam v zázname nie je. |
-| Reálny PREMATCH zber | NEOVERENÉ | Žiadne spojenie s reálnou stránkou (pravidlom práce). |
+| Reálny PREMATCH zber | OVERENÉ | Produkcia 29. 11. 2026: 8 športov, ~1 150 zápasov, ~24 800 trhov v zoznamoch s GameIds; detaily vypnuté (`synottip_details`). |
 | Reálny LIVE zber | NESPLNENÉ | LIVE sa vedome nezbiera (`info.live=False`) – pre CDP cestu neponúkaný; natívny LIVE hub zostáva na vetve. |
 | Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Len jeden historický detail (futbal, 194 trhov); skutočná veľkosť stránky zoznamu a počet zápasov športu naživo nie sú zmerané (COVERAGE.md). |
 | Zostávajúce neoverené správanie | NEOVERENÉ | Živý automat (403/429/challenge/silent), úplnosť zoznamov a stránkovanie voči reálnemu serveru. Overenie: etapa 4 runbooku `docs/remote-server-deployment.md` so súhlasom. |
@@ -53,7 +69,7 @@ S pomocou používateľa (história ветve a HAR záznamy) – žiadny nový v
 
 ## Neoverené predpoklady
 
-- CDP automat skutočne získane tokeny z webu a udržuje tempo bez blokovania stránkou – overiť naživo (so súhlasom).
+- Tempo bez blokovania stránkou nad 1 req/s – neoverené; kľúč z vlastnej prevádzky stránky je overený naživo (29. 11. 2026).
 - Plné GameIds zoznamy štyroch športov postačujú pre spotrebný plán (hot/wanted) – overiť naživo.
 - `UnpaginatedEventCount` je spoľahlivá horná hranica – overiť naživo.
 - Stránkovanie: server vráti najviac `Top` zápasov a `Skip` posúva o doručené zápasy (tak to robí archív
