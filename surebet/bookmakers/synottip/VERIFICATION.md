@@ -49,17 +49,45 @@ nezapisovali) a log automatu. Príčina a riešenie: INTEGRATION.md „HTTP 401 
 
 Neoverené naživo: terminálny stop po odmietnutej obnovenej relácii a po 6 obnovách/h (len offline testy).
 
+## Produkčné overenie 29. 11. 2026 (úplnosť ponuky, proxmox2)
+
+Sonda: 12 vlastných požiadaviek v karte zberača (5 s od seba, tá istá relácia, celkové tempo pod 1/s), odpovede
+v `surebet-scanner-evidence/synottip-coverage-20261129/probe1`. Zoznam s `GameIds = GAME_IDS ∪ AvailableGames`:
+každý z 923 zápasov (8 športov, futbal prvých 500 zo 781) mal presne `DetailCount` trhov; detail
+`GetWebStandardEventExt` štyroch zápasov (futbal, hokej, tenis, basketbal) mal tú istú množinu trhov aj výberov.
+Katalóg športov: pasívne zachytená natívna odpoveď `GetWebStandardCategories` (`cats/`), 27 športov s podkategóriami
+(s LIVE); vlastný katalóg bez LIVE vrátil 24. Nasadené: automat a brána na `f549143` (inspector, scanner ostávajú
+na `c5cc0ed`), merané 21:57–22:08.
+
+| Metrika | Pred (7e7c2c4e, 21:32) | Po (f549143, 22:05) |
+|---|---|---|
+| Športy / súťaže / zápasy | 8 / 198 / 1 126 | 24 / 274 / 1 365 |
+| Trhy / výbery | 24 745 / 51 660 | 99 918 / 370 532 |
+| Žiadané z ponúkaných typov (`AvailableGames`) | ~28 z 357 (8 športov) | 450 z 450 (24 športov) + hlavné typy |
+| Úplné / neúplné zápasy (Inspector) | 0 / 1 126 | 1 351 / 14 (overená vzorka: začatý zápas, ktorý zoznam už nevracia; ostatné 13 nekontrolované jednotlivo) |
+| Úplné dávky zoznamov (7 min) | futbal sa neukončoval | 255 / 255 |
+| Obnova každého športu | ~12 s (odhad: 9 požiadaviek pri 0,73/s) | 44,5 s p50, max 46,6 s (27 požiadaviek) |
+| Trhy podľa veku < 30 / < 120 / < 600 s / vypršané | 24 629 / 0 / 5 / 113 (111 ≥ 600 s) | 51 088 / 48 781 / 49 / 22 |
+| Požiadavky, chyby | 0,73/s | 0,63/s, 1 ojedinelá 401 preskočená (obnova relácie 0) |
+| CPU brány / pamäť | 38,4 % / 364 MiB | 30,8 % / 851 MiB |
+| CPU / pamäť inspector, scanner | 83 % / 1 307 MiB, 98 % / 1 883 MiB | 86 % / 1 636 MiB, 98 % / 2 086 MiB |
+| CPU automat, prehliadač | 5,0 %, 99 % | 7,1 %, 83 % |
+| Cyklus scannera p50 / p95 | 3,24 / 4,54 s | 3,68 / 5,14 s |
+
+CPU je podiel jedného jadra za 300 s (pred) a 420 s (po) z `CPUUsageNSec` služieb. Detail zápasu sa nežiada
+(požiadavky na zápas by pri 1 365 zápasoch a 0,75/s trvali 30 min na jeden obeh).
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
 |---|---|---|
 | Natívna prevádzková pripravenosť | NESPLNENÉ | Natívna vetva skončila denied – prevádzka ide CDP cestou, nie natívne (INTEGRATION.md „Prečo táto stratégia“). |
 | Browser-dependent prevádzková pripravenosť | OVERENÉ (PREMATCH) | Produkcia proxmox2 29. 11. 2026: automat → brána → Inspector → scanner (sekcia Produkčné overenie). |
-| Offline implementačná správnosť | OVERENÉ | `tests.py` 21 testov (stránka bez deklarovaného počtu neuzatvára dávku, uzatváracia stránka musí počet niesť, recorded, classify, európsky handicap a jeho čiara, polčasové rodiny, kombinácie 44/484/485 s marginálmi, CDP accept/reject/plan/resync/orezanie skončených, stránkovaná dávka: skladanie stránok, dedup a novší capture, kratšia stránka, diera v `Skip`, strop strán, deklarovaný počet, E2E arbitrage a false look-alikes) + gate evidence + mock E2E. Stránky zoznamu v testoch sú SYNTETICKÉ (telo zápasu z reálneho záznamu, obal a počty vymyslené) – reálny stránkovaný zoznam v zázname nie je. |
-| Reálny PREMATCH zber | OVERENÉ | Produkcia 29. 11. 2026: 8 športov, ~1 150 zápasov, ~24 800 trhov v zoznamoch s GameIds; detaily vypnuté (`synottip_details`). |
+| Offline implementačná správnosť | OVERENÉ | `tests.py` 29 testov (okrem pôvodných: úplnosť zápasu zo zoznamu podľa `DetailCount` a odstránenie stiahnutého trhu, bežiaca dávka po úplnej nehlási neúplné pokrytie) + `test-tipos.mjs` (GameIds = GAME_IDS ∪ AvailableGames ∪ hlavné typy, katalóg športov, stav cez nové načítanie stránky) + gate evidence + mock E2E (s katalógom). Stránky zoznamu v testoch sú SYNTETICKÉ (telo zápasu z reálneho záznamu, obal a počty vymyslené). |
+| Reálny PREMATCH zber | OVERENÉ | Produkcia 29. 11. 2026 22:05: 24 športov, 1 365 zápasov, 99 918 trhov, 370 532 výberov; detaily vypnuté (nepotrebné). |
 | Reálny LIVE zber | NESPLNENÉ | LIVE sa vedome nezbiera (`info.live=False`) – pre CDP cestu neponúkaný; natívny LIVE hub zostáva na vetve. |
-| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Len jeden historický detail (futbal, 194 trhov); skutočná veľkosť stránky zoznamu a počet zápasov športu naživo nie sú zmerané (COVERAGE.md). |
-| Zostávajúce neoverené správanie | NEOVERENÉ | Živý automat (403/429/challenge/silent), úplnosť zoznamov a stránkovanie voči reálnemu serveru. Overenie: etapa 4 runbooku `docs/remote-server-deployment.md` so súhlasom. |
+| Komplexné pokrytie dostupnej ponuky | OVERENÉ (PREMATCH, okamih merania) | Všetkých 24 športov katalógu bez LIVE, 450/450 ponúkaných typov trhov, 255/255 úplných dávok za 7 min, 1 351 z 1 365 zápasov s počtom trhov = `DetailCount`; 14 neúplných (vzorka: začatý zápas). Platí pre katalóg a filter ponuky stránky – typ trhu, ktorý stávkovka nehlási ani v `AvailableGames`, ani v `DetailCount`, by sa nezistil. |
+| Zostávajúce neoverené správanie | NEOVERENÉ | Terminálny stop po odmietnutej obnove relácie (len offline), správanie pri 403/429/challenge naživo. |
 
 ## Kompatibilita s inšpektorom kurzov
 
@@ -70,20 +98,13 @@ Neoverené naživo: terminálny stop po odmietnutej obnovenej relácii a po 6 ob
 ## Neoverené predpoklady
 
 - Tempo bez blokovania stránkou nad 1 req/s – neoverené; kľúč z vlastnej prevádzky stránky je overený naživo (29. 11. 2026).
-- Plné GameIds zoznamy štyroch športov postačujú pre spotrebný plán (hot/wanted) – overiť naživo.
-- `UnpaginatedEventCount` je spoľahlivá horná hranica – overiť naživo.
-- Stránkovanie: server vráti najviac `Top` zápasov a `Skip` posúva o doručené zápasy (tak to robí archív
-  `synottip.js:278-302`); veľkosť stránky 500 a strop 6 strán nie sú zmerané. **Chýbajúci dôkaz**: jeden
-  živý beh `GetWebStandardEvents {CategoryID: 28, From, To, Top: 500, Skip: 0, IncludeLiveCategories: false,
-  GameIds}` + ten istý s `Skip: 500` v karte SynotTipu – porovnať počet zápasov v odpovediach s
-  `UnpaginatedEventCount` a s počtom zápasov, ktorý vidí web. Ak stránky nedajú deklarovaný počet, zdroj
-  hlási `complete=False` a nič neodstraňuje (fail closed) – to je zámer, nie chyba.
-- `max_age = 360 s` postačuje pre interval zoznamov (~10 s) – časť, overiť frekvenciou potvrdení.
+- `UnpaginatedEventCount` sedí s počtom zápasov v dávke (255/255 úplných dávok 29. 11. 2026) – ostáva hornou hranicou.
+- Stránka 200 zápasov futbalu so všetkými typmi je pod stropom 16 MB odpovede (merané: 500 zápasov = 16,5 MB).
+- `max_age = 360 s` postačuje: obnova každého športu ~45 s.
 
 ## Obmedzenia a zostávajúca práca
 
-Integrácia nie je pripravená na ostrú prevádzku: živý zber neoverený. Offline sú zelené modulové testy
-(15, vrátane stránkovanej dávky), celá sada na 3.11 aj 3.14 a mock E2E automat → brána → Inspector → scanner.
-Stránkovanie zoznamu je implementované podľa archívu, ale jeho správanie voči reálnemu serveru (veľkosť
-stránky, počet zápasov športu) je NEOVERENÉ – záznam obsahuje len jeden detail zápasu. Ďalší krok: etapa 4
-runbooku so súhlasom (zmerať stránky zoznamu), potom prvé meranie `surebetctl status` / Inspector „Prevádzka“.
+PREMATCH zber je v prevádzke a úplnosť ponuky je zmeraná (sekcia „úplnosť ponuky“). Obmedzenia: obnova každého
+športu ~45 s pri 0,63–0,75 požiadavky/s (predtým ~12 s pre 8 športov s časťou trhov), prvá dávka nového športu
+je neúplná, 224 zápasov športov bez ľudského mena v `mapping.SPORTS` ide do kontraktu bez športu scannera a nové
+typy trhov sú bez `Semantics`. LIVE sa nezbiera.

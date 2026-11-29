@@ -844,6 +844,29 @@ def test_cdp_source_full_list_proves_complete_and_replaces_markets():
     assert not delta.fixtures and ("3925289", t + 90) in delta.confirmed
 
 
+def test_cdp_source_running_pass_keeps_last_complete_coverage():
+    """Zber beží nepretržite (24 športov, futbal 4 strany), takže dávka nejakého športu takmer vždy beží.
+    Bežiaca bezchybná dávka po úplnej predošlej nesmie hlásiť neúplné pokrytie ani čakajúce zápasy; neukončená
+    (prerušená) dávka áno, kým ďalšia nedobehne úplne."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    assert src.accept(page_item(list_page([101, 102], 3), skip=0, top=2, page=0, pass_=1, at=t)) is None
+    cov = src.collect()[0].coverage
+    assert cov.complete is False and cov.pending == {"fixtures": 1}, cov       # prvá dávka ešte nedobehla
+    assert src.accept(page_item(list_page([103], 3), skip=2, top=2, page=1, pass_=1, at=t + 1)) is None
+    assert src.accept(page_item(list_page([101, 102], 3), skip=0, top=2, page=0, pass_=2, at=t + 10)) is None
+    cov = src.collect()[0].coverage
+    assert cov.complete is True and not cov.pending, cov
+    assert not any("neukončená" in g for g in cov.gaps), cov.gaps
+    # dávka 2 sa neukončila (zberač začal dávku 3): pokrytie športu je nepotvrdené
+    assert src.accept(page_item(list_page([101, 102], 3), skip=0, top=2, page=0, pass_=3, at=t + 20)) is None
+    cov = src.collect()[0].coverage
+    assert cov.complete is False and cov.pending == {"fixtures": 1}, cov
+    assert any("predošlých dávok sa neukončilo" in g for g in cov.gaps), cov.gaps
+    assert src.accept(page_item(list_page([103], 3), skip=2, top=2, page=1, pass_=3, at=t + 21)) is None
+    assert src.collect()[0].coverage.complete is True
+
+
 def test_valid_arbitrage_and_false_lookalikes():
     """E2E cez store: dobrá arbitráž s rivalom prejde; Safebet (rovnaké 1/0/2, iné vyhodnotenie),
     zlý rozsah/scopes a pozastavený/expired stav nie."""

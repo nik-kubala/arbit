@@ -6,8 +6,9 @@ Posledné meranie: 2026-11-26 · zdroj čísel: záznamy vo fixtures
 
 PREMATCH kontrakt je overený na jednom historickom zázname (Bodo Glimt – LASK Linz, detail
 `GetWebStandardEventExt`, 194 trhov / 754 kurzov): všetky trhy sú v kontrakte, 100 z nich nesie
-doloženú sémantiku (21 pravidiel futbalu). Rozsah katalógu (športy, zápasy, úplnosť stránkovania
-zoznamov, čerstvosť CDP cesty) je NEOVERENÝ – záznam je jeden detail jedného zápasu.
+doloženú sémantiku (21 pravidiel futbalu). Rozsah katalógu je zmeraný v produkcii 29. 11. 2026 (nižšie
+a `VERIFICATION.md`): 24 športov, 1 365 zápasov, 99 918 trhov, 370 532 výberov, 450/450 ponúkaných typov
+trhov, 1 351 zápasov s počtom trhov = `DetailCount`. Tabuľka nižšie je evidence z fixtures, nie z produkcie.
 
 ## Overené športy, súťaže, zápasy a trhy
 
@@ -25,38 +26,30 @@ zoznamov, čerstvosť CDP cesty) je NEOVERENÝ – záznam je jeden detail jedn�
 
 ## Dôkazy úplnosti
 
-PREMATCH: záznam má `DetailCount=194` a 194 trhov – detail zápasu je úplný. Počet športov,
-súťaží a zápasov katalógu, stránkovanie zoznamov do konca a existencia nového/zrušeného zápasu
-sú NEOVERENÉ (jeden záznam). CDP `UnpaginatedEventCount` je horná hranica, nie dôkaz.
+PREMATCH: záznam má `DetailCount=194` a 194 trhov – detail zápasu je úplný. Produkcia 29. 11. 2026:
+1 351 z 1 365 zápasov zo zoznamov má počet trhov = `DetailCount`; za 7 min 255/255 dávok zoznamov
+(24 športov) ukončených s presným `UnpaginatedEventCount`. `UnpaginatedEventCount` ostáva hornou hranicou.
 
-Stránkovanie zoznamu (offline, 2026-11-25): zberač pýta `Top = synottip_page_size` (predvolene 500)
-a posúva `Skip` o počet zápasov stránky, najviac `synottip_max_pages` (6) strán; brána skladá
-stránky podľa `(CategoryID, pass)` a odstráni zápasy len z **ukončenej** dávky. Overené testami
-`test_cdp_source_paged_*` (SYNTETICKÉ stránky: telo zápasu z reálneho záznamu, obal a počty
-vymyslené) – 1 dávka = 2 strany, dedup, diera v `Skip`, strop strán, kratšia stránka vs.
-deklarovaný počet. **Skutočné veľkosti stránok a počty zápasov športu naživo zmerané nie sú**
-(požiadavka: `GetWebStandardEvents {CategoryID, Top: 500, Skip: 0, IncludeLiveCategories: false,
-GameIds}` v karte SynotTipu – From/To sa pre Synottip neposiela, natívna požiadavka ho nemá;
-sledovať `UnpaginatedEventCount`, počet zápasov v odpovedi a `AvailableGames`).
+Stránkovanie zoznamu: zberač pýta `Top = synottip_page_size` (predvolene 200) a posúva `Skip` o počet
+zápasov stránky, najviac `synottip_max_pages` (20) strán; brána skladá stránky podľa `(CategoryID, pass)`
+a odstráni zápasy len z **ukončenej** dávky. Naživo: futbal ~780 zápasov = 4 strany (odhad ~6,6 MB na stránku z 16,5 MB / 500 zápasov),
+ostatné športy 1 strana. Offline testy `test_cdp_source_paged_*` (SYNTETICKÉ stránky) – dedup, diera
+v `Skip`, strop strán, kratšia stránka vs. deklarovaný počet.
 
-Športy a typy trhov (offline, 2026-11-28): 8 doložených športov (`SITE_SPORTS.synottip` – 28, 31, 2,
-41, 5, 54, 43, 97) a k nim `GAME_IDS` z archívu `assets/nike-synottip-scraper` a `mapping.RULES`;
-Tipos ostáva na pôvodných 4 športoch. `AvailableGames` (pole 2) sa čítajú ako dôkaz ponuky športu
-(`cdp_source.status()['available_games']`), nie ako rozšírenie `GameIds`: syntetické „Zápasy“
-18446744073709551517 server v `GameIds` odmietne (HTTP 400), preto brána id mimo `1..2**31-1`
-zamietne (`bad_game_ids`). Ponuka zároveň ohraničene zrýchľuje detail pre zápasy športu, ktorý hlási
-nežiadaný typ trhu (`plan()`, `PRIORITY_MAX = 20`, 20 s pruh; 6 s `hot` pruh sa nemení). Testy:
-`test_cdp_source_scoped_games_and_available`, `test_cdp_source_detail_priority_from_available_games`,
-`test_classify_supported_sports`.
+Športy a typy trhov (produkcia, 2026-11-29): športy z katalógu `GetWebStandardCategories` (prvá úroveň
+s podkategóriami; 24 bez LIVE), `GameIds = GAME_IDS ∪ AvailableGames ∪ hlavné typy` (hlavný typ = typ v
+zápasoch, ktorý filter `AvailableGames` nemá, napr. 19, 2, 13, 281). Syntetické „Zápasy“ 18446744073709551517
+server v `GameIds` odmietne (HTTP 400), preto ho zberač vynechá a brána id mimo `1..2**31-1` zamietne
+(`bad_game_ids`). Živý dôkaz: sonda 923 zápasov – každý presne `DetailCount` trhov, detail zápasu = zoznam
+(`surebet-scanner-evidence/synottip-coverage-20261129/probe1`). Testy: `test-tipos.mjs` (katalóg, hlavné
+typy, GameIds), `test_cdp_source_scoped_games_and_available`, `test_classify_supported_sports`.
 
-Štruktúra trhov (2026-11-28): zoznam s `GameIds` nesie len žiadané typy, preto sa nestratí nič
-z posledného detailu – brána skladá trhy (zhodné obnoví, ostatné drží s pôvodnými časmi a
-`confirmed_at`) a detail nahrádza množinu len pri úplnosti podľa `DetailCount`. Dávka je úplná len pri
-presnom počte deklarovaných zápasov a staršia dávka nesmie odstrániť novšie pozorovanie. Testy:
-`test_cdp_source_list_never_drops_detail_markets`,
-`test_cdp_source_exact_closing_count_and_stale_pass`. **Ponuka `AvailableGames` z reálnej SynotTip odpovede v záznamoch
-nie je** – protobuf schéma je z `app.min.js` a archívu, takže zoznam typov trhov športu naživo
-overený nie je.
+Štruktúra trhov (2026-11-29): zápas je úplný, keď počet trhov = `DetailCount` (zoznam aj detail); úplné
+pozorovanie nahrádza množinu trhov (stiahnutý trh zmizne), neúplné skladá (zhodné obnoví, ostatné drží
+s pôvodnými časmi a `confirmed_at`). Dávka je úplná len pri presnom počte deklarovaných zápasov a staršia
+dávka nesmie odstrániť novšie pozorovanie. Testy: `test_cdp_source_full_list_proves_complete_and_replaces_markets`,
+`test_cdp_source_list_never_drops_detail_markets`, `test_cdp_source_exact_closing_count_and_stale_pass`,
+`test_cdp_source_running_pass_keeps_last_complete_coverage`.
 
 ## Dostupné verzus zbierané
 
@@ -68,14 +61,15 @@ presný výsledok 45, Safebet 2629, karty 443/445/2465, rohy 209/211/212, bez st
 
 ## PREMATCH a LIVE
 
-PREMATCH: overený záznamom (vyššie). LIVE: nezbiera sa (`info.live=False`); pôvodný natívny
+PREMATCH: overený záznamom aj produkciou (vyššie). LIVE: nezbiera sa (`info.live=False`); pôvodný natívny
 LIVE hub (`feat/synottip-ingestion`, `live_hub.py`) zostáva na vetve, v tomto W nefunguje.
 
 ## Čerstvosť a obnova
 
 `confirmed_at = captured_at` (CDP fetch), `max_age = 360 s` (natívna vetva: 2 × 180 s
-`SYNOTTIP_CYCLE_SEC`). Zoznamy idú každých ~10 s (`synottip_list_sec`), detaily hot každých
-6–60 s podľa plánu. Obnovu a výpadky naživo (gap, resync, silent) zatiaľ nebolo možné overiť.
+`SYNOTTIP_CYCLE_SEC`). Zoznamy idú nepretržite pri tempe regulátora; produkcia 29. 11. 2026: každý z 24
+športov sa obnoví za ~45 s (27 požiadaviek, futbal 4 strany), 51 088 trhov mladších ako 30 s, 48 781 do
+120 s, 22 vypršaných. Detaily sú vypnuté. Výpadky naživo (gap, resync, silent) zatiaľ nebolo možné overiť.
 Dôkazy offline: `test_cdp_source_accepts_detail_and_exports_batch`, `test_cdp_source_plan_and_resync`,
 `test_cdp_source_prunes_finished_match_and_not_planned` (zápas začatý 6 h+ pred najnovším capture
 zmizne z cache aj z plánu, delta nesie `removed`).

@@ -67,7 +67,9 @@ sa neuzatvára a nič neodstraňuje. Explicitná nula naopak znamená úplný pr
 `test_cdp_source_mixed_pass_needs_count_on_closing_page`). Dôsledok pre prvý ostrý beh: keby server
 posielal počet len na prvej stránke, viacstránkové športy (futbal > 500 zápasov) budú hlásiť
 `complete=False` s pomenovanou medzerou a nič neodstránia – viditeľné a bezpečné, nie tiché mazanie.
-Nové/zrušené zápasy = rozdiel medzi zoznamami.
+Nové/zrušené zápasy = rozdiel medzi zoznamami. `Coverage.complete` hodnotí poslednú **ukončenú** dávku
+každého športu: bežiaca bezchybná dávka po úplnej predošlej pokrytie nezhorší (zber beží nepretržite, takže
+dávka niektorého športu beží takmer vždy), neukončená (prerušená) dávka ho zhorší, kým ďalšia nedobehne úplne.
 Trvalosť je ohraničená: zápas začatý viac než 6 h pred najnovším capture sa zo stavu odreže
 (`removed`) a začaté zápasy sa neplánujú na detail (`cdp_source._prune`/`plan`; horizont = čas
 posledného capture, nie hodiny steny).
