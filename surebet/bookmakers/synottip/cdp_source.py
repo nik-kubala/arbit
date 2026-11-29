@@ -131,6 +131,7 @@ class CaptureSource:
         self._adv_games: dict[str, list[int]] = {}            # CategoryID -> AvailableGames (dôkaz ponuky športu)
         self._extra_games: dict[str, tuple[int, ...]] = {}    # CategoryID -> ponúkané typy, o ktoré nežiadame
         self._held: dict[str, set[str]] = {}                  # zápas -> trhy z detailu, ktoré zoznam nepotvrdil
+        self._tokens: dict[str, tuple[Fixture, Fixture]] = {}  # zápas -> (Fixture, token bez časov) pre BatchBuilder
         self._sports: Counter[str] = Counter()
         self._markets = 0
         self._selections = 0
@@ -290,13 +291,16 @@ class CaptureSource:
     def _ingest(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float,
                 transport: str, detail: bool = False, cat: str = "") -> None:
         sport_raw = str((path[0].get("Name") if path else "") or "")
-        # zoznam nesie len žiadané typy trhov (GameIds) -> nie je úplný; detail je úplný len s dôkazom DetailCount
-        fx = mapping.prematch(sport_raw, path, event, confirmed_at=at, max_age=MAX_AGE, complete=detail, observed_at=at)
-        proven = detail and fx.complete and fx.declared_markets is not None and fx.declared_markets == len(fx.markets)
+        # Zoznam aj detail sú úplné len s dôkazom: počet trhov == DetailCount. Zoznam s GameIds = GAME_IDS ∪
+        # AvailableGames ho naživo spĺňa (29. 11. 2026: 923/923 zápasov, trhy aj výbery zhodné s detailom).
+        fx = mapping.prematch(sport_raw, path, event, confirmed_at=at, max_age=MAX_AGE, complete=True, observed_at=at)
+        proven = fx.complete and fx.declared_markets is not None and fx.declared_markets == len(fx.markets)
+        if not proven:
+            fx = replace(fx, complete=False)
         old = self._fixtures.get(fx.id)
         if old is not None:
             if proven:
-                # Detail je pre množinu trhov autoritatívny; trhy, ktoré medzitým obnovil novší zoznam, ostávajú.
+                # Úplné pozorovanie je pre množinu trhov autoritatívne; trhy, ktoré medzitým obnovilo novšie pozorovanie, ostávajú.
                 merged, _ = _merged(fx, old, after=at)
                 fx = replace(fx, markets=merged, complete=True, confirmed_at=max(at, old.confirmed_at),
                              observed_at=max(at, old.observed_at))
@@ -335,10 +339,16 @@ class CaptureSource:
     def collect(self) -> list[Batch]:
         self._prune()
         # Explicitné potvrdenie držaného trhu sa musí preniesť, aj keď sa ceny nezmenili.
-        items = [Item(fx.id, replace(fx, confirmed_at=0.0, observed_at=0.0,
-                                     markets=tuple(replace(m, observed_at=0.0) for m in fx.markets)),
-                      fx.confirmed_at, lambda fx=fx: fx)
-                 for fx in self._fixtures.values()]
+        items = []
+        for fx in self._fixtures.values():
+            cached = self._tokens.get(fx.id)
+            if cached is None or cached[0] is not fx:    # token sa skladá len pre zmenený zápas (pump beží každú sekundu)
+                cached = (fx, replace(fx, confirmed_at=0.0, observed_at=0.0,
+                                      markets=tuple(replace(m, observed_at=0.0) for m in fx.markets)))
+                self._tokens[fx.id] = cached
+            items.append(Item(fx.id, cached[1], fx.confirmed_at, lambda fx=fx: fx))
+        for fid in [fid for fid in self._tokens if fid not in self._fixtures]:
+            del self._tokens[fid]
         health = Health(bool(self._fixtures), "ok" if self._fixtures else "syncing",
                         () if self._fixtures else ("zatiaľ žiadna spotrebovaná odpoveď",), 30.0)
         declared = {"fixtures": sum(self._declared_cat.values())} if self._declared_cat else {"fixtures": len(self._fixtures)}
@@ -392,10 +402,11 @@ class CaptureSource:
         return all(s["complete"] is True for s in self._passes.values())
 
     def _gaps(self) -> tuple[str, ...]:
-        gaps = ["CDP cesta: zoznamy športov s GameIds + detaily len pre wanted/hot; LIVE sa nezbiera",
+        gaps = ["CDP cesta: zoznamy športov s GameIds = doložené typy ∪ ponuka športu, detaily len ak ich zberač zapne; LIVE sa nezbiera",
                 "pokrytie z UnpaginatedEventCount je horná hranica; kompletnosť jednotlivých zápasov z DetailCount"]
-        if any(True for _ in self._fixtures.values() if not _.complete):
-            gaps.append("časť zápasov nemusí mať úplné trhy (plné zoznamy vs. detail)")
+        partial = sum(1 for f in self._fixtures.values() if not f.complete)
+        if partial:
+            gaps.append(f"{partial} zápasov bez dôkazu úplných trhov (počet trhov ≠ DetailCount)")
         for cat, s in sorted(self._passes.items()):
             if s["complete"] is True:
                 continue
@@ -427,7 +438,7 @@ class CaptureSource:
             if requested is None or not extra:
                 continue
             gaps.append(f"šport {cat}: filter ponuky (AvailableGames) hlási typy trhov {extra}, o ktoré zberač nežiada – "
-                        "zbierajú sa len doložené typy (GAME_IDS / mapping RULES)")
+                        "zberač ich žiada až v ďalšej dávke (GameIds = GAME_IDS ∪ posledné AvailableGames)")
         if self._dupes:
             gaps.append("zápas videný vo viacerých stránkach tej istej dávky: "
                         + ", ".join(f"šport {c} ×{n}" for c, n in sorted(self._dupes.items())))

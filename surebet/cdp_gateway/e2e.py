@@ -355,6 +355,9 @@ class MockServer(ThreadingHTTPServer):
                 return (200, "application/json", rv) if rv else (404, "application/json", {})
             if path.endswith("GetWebStandardEventExt"):
                 return (200, "application/json", fx.syn_detail) if fx.syn_detail else (404, "application/json", {})
+            if path.endswith("GetWebStandardCategories"):
+                # SYNTETICKÝ katalóg (schéma app.min.js): športy = kategórie zoznamov z fixtures, každý s jednou podkategóriou
+                return (200, "application/json", {"Result": 1, "ReturnValue": _syn_catalogue(sorted(fx.syn_events))})
             return (200, "text/html", PAGE.format(host=host, script=SYN_SCRIPT))
         if host.endswith("tipsport.sk") or host.endswith("chance.sk"):
             if path.startswith("/rest/offer/v2/offer"):
@@ -432,6 +435,21 @@ def _syn_shift(resp, msg: str, fn):
         return resp
     raw = _pb_rewrite(base64.b64decode(resp["ReturnValue"]), msg, fn)
     return {**resp, "ReturnValue": base64.b64encode(raw).decode("ascii")}
+
+
+def _syn_catalogue(cats: list[str]) -> str:
+    """Base64 `GetWebStandardCategoriesResponse`: pole 1 -> pole 1* {Base{Id, Name}, podkategória pole 4}."""
+    def pb(field: int, payload: bytes) -> bytes:
+        n, size = len(payload), b""
+        while True:
+            size += bytes([(n & 127) | (128 if n > 127 else 0)])
+            n >>= 7
+            if not n:
+                break
+        return bytes([field * 8 + 2]) + size + payload
+    sports = b"".join(pb(1, pb(1, pb(1, c.encode()) + pb(2, b"S" + c.encode())) + pb(4, pb(1, pb(1, b"x" + c.encode()))))
+                      for c in cats)
+    return base64.b64encode(pb(1, sports)).decode("ascii")
 
 
 

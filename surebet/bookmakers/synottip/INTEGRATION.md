@@ -15,32 +15,43 @@ podľa herného plánu SYNOTtip 2026 č. 000347/2026).
 
 ## Objavovanie zápasov a trhov
 
-`GetWebStandardEvents` s `GameIds` (športy 28 futbal, 31 hokej, 2 tenis, 41 volejbal, 5 basketbal,
-54 hádzaná, 43 stolný tenis, 97 e-športy; `tipos.mjs` `SPORTS`/`SITE_SPORTS`/`GAME_IDS`) vracia zápasy
-športu s vybranými trhmi naraz (plná ponuka bez detailov). Rozsah je len z dôkazov: športy a čísla
-športov z archívu `assets/nike-synottip-scraper` (`SPORTS`, `platformMarkets.js`), typy trhov
-basketbalu 19/13/182 z `mapping.RULES` (doložené pravidlá), ostatné typy pre futbal/hokej už z
-pôvodného zberu. Tipos ostáva na pôvodných 4 športoch a pôvodných typoch – jeho požiadavky sa nemenia.
-Konfigurácia `synottip_sports` filtruje len na pre Synottip doložené športy (neznámy alebo nedoložený
-šport sa nezbiera).
-**AvailableGames** (pole 2 odpovede, `GameFilterItem{Id, Name}`) sa čítajú ako dôkaz ponuky športu:
-zberač ich zapíše do stavu (`available`), raz ich ohlási a brána ich porovná so žiadanými `GameIds` –
-typ, ktorý šport ponúka a my ho nežiadame, pomenuje v `Coverage.gaps`. `GameIds` sa NEROZŠIRUJÚ:
-`AvailableGames` obsahuje syntetické „Zápasy“ 18446744073709551517 (uint64), ktoré server v `GameIds`
-odmietne (HTTP 400), a nový typ trhu nemá dôkaz vyhodnotenia. Id mimo rozsahu `1..2**31-1` preto
-brána v tele dávky zamietne (`bad_game_ids`) a do `GameIds` sa nikdy nedostane.
-Ponuka sa využíva na **získanie**, nie na rozšírenie filtra: zápasy športu, ktorý hlási typ trhu,
-o ktorý nežiadame, dostanú prednostný detail (`cdp_source.plan()`, najviac `PRIORITY_MAX = 20` na plán –
-20 s pruh namiesto 60 s); `hot` (6 s pruh pre zápasy blízko surebetu) sa nemení, takže počet požiadaviek
-nerastie. Detail môže tie trhy priniesť bez toho, aby sa neznáme id poslalo v `GameIds`.
-SynotTip stránkuje: `Top = synottip_page_size` (predvolene 500), ďalšia stránka sa pýta cez
-`Skip += počet zápasov stránky`, najviac `synottip_max_pages` (predvolene 6) strán; koniec je
+**Športy z katalógu** (29. 11. 2026). Zberač si každých `CATALOGUE_SEC` (600 s) vyžiada katalóg
+`GetWebStandardCategories {TimeStamp: 0, IncludeLiveCategories: false}` (natívna stránka ho volá sama každých
+60 s, s LIVE kategóriami) a zbiera každý šport prvej úrovne, ktorý má podkategórie; skratky („Slovensko -
+Superliga“, „Extraliga“, „NHL“, „Davis Cup“) podkategórie nemajú a ich zápasy sú v športe. Pasívne zachytená
+natívna odpoveď z 29. 11. 2026 mala 27 takých športov (doteraz 8 doložených: 28 futbal, 31 hokej, 2 tenis,
+41 volejbal, 5 basketbal, 54 hádzaná, 43 stolný tenis, 97 e-športy; nové napr. 32 baseball, 44 futsal,
+42 šípky, 53 snooker, 36 MMA, 206 eFutbal). Posledný katalóg, typy trhov a hlavné typy sa ukladajú do
+`synottip-state.json`, takže nové načítanie stránky katalóg neopakuje. Nečitateľný alebo odmietnutý katalóg
+športy nemení; pred prvým katalógom platí `SITE_SPORTS`. `synottip_sports` zúži zber aj katalóg. Tipos ostáva
+na pôvodných 4 športoch a pôvodných typoch – jeho požiadavky sa nemenia.
+
+**GameIds = GAME_IDS ∪ AvailableGames ∪ hlavné typy.** `AvailableGames` (pole 2 odpovede,
+`GameFilterItem{Id, Name}`) je filter ponuky športu – typy trhov, ktoré šport práve ponúka, okrem hlavného
+trhu (19 „Zápas“, 2 „Víťaz“, …). Zberač z prvej stránky dávky prečíta `AvailableGames` a typy, ktoré zápasy
+naozaj nesú (`pageGames`); typ, ktorý nesú a filter ho nemá, je hlavný typ športu a pamätá sa. **Ďalšia dávka**
+žiada doložené `GAME_IDS` ∪ posledné `AvailableGames` ∪ hlavné typy; všetky stránky jednej dávky žiadajú tie
+isté typy, stiahnutý typ sa prestane žiadať. Šport bez `GAME_IDS` (nový z katalógu) má prvú dávku bez `GameIds`
+– server vráti hlavný trh a z neho sa hlavný typ naučí. Syntetické „Zápasy“ 18446744073709551517 (uint64)
+server v `GameIds` odmietne (HTTP 400), preto ho `availableGames()` vynechá a brána id mimo `1..2**31-1`
+zamietne (`bad_game_ids`). Rozšírenie filtra nie je klasifikácia: nové typy aj športy idú do kontraktu bez
+`Semantics`, kým nemajú dôkaz vyhodnotenia.
+
+Dôkaz (produkčná karta, 12 vlastných požiadaviek po 5 s v tej istej relácii; odpovede v
+`surebet-scanner-evidence/synottip-coverage-20261129/probe1`): so zjednotenými `GameIds` všetkých 8
+športov (futbal 162 + 19, hokej 48, basketbal 67, …) mal **každý zo 923 zápasov presne `DetailCount`
+trhov** (futbal prvá stránka 500/500, ostatné športy celé), a štyri detaily `GetWebStandardEventExt`
+(futbal, hokej, tenis, basketbal) mali tú istú množinu trhov aj výberov ako zoznam. `DetailCount` počíta
+jednotlivé `Detail` (čiary), nie `Game`. Detail zápasu preto pri týchto `GameIds` nič nepridá a zberač
+ho nežiada; `synottip_details: true` ho stále vie zapnúť pre plánované zápasy (`wanted`/`hot`).
+
+SynotTip stránkuje: `Top = synottip_page_size` (predvolene 200), ďalšia stránka sa pýta cez
+`Skip += počet zápasov stránky`, najviac `synottip_max_pages` (predvolene 20) strán; koniec je
 kratšia/prázdna stránka alebo `Skip >= UnpaginatedEventCount` (archív `synottip.js:278-302`,
-`synottip.js:312`). **From/To sa pre Synottip neposiela** – natívna požiadavka stránky ho nemá
-(archív `synottip.js:30`); Tipos si ho necháva (`tipos_list_sec`/`tipos_hours` bez zmeny).
-Detaily (`GetWebStandardEventExt`) sa žiadajú len pre zápasy z plánu (`wanted`/`hot` – zápasy blízko
-surebetu každých 6 s, prvých 60 každých 20 s, ostatné 60 s; `tipos.mjs` `ids(kind)` číta
-`plan[kind]['synottip']`, ktoré tvorí `cdp_source.plan()`).
+`synottip.js:312`). Veľkosť: futbal 500 zápasov so všetkými typmi = 16,5 MB odpovede a 4,9 s na strane
+servera, preto 200 na stránku (~6,6 MB; strop odpovede vo `fetchExpression` je 16 MB).
+**From/To sa pre Synottip neposiela** – natívna požiadavka stránky ho nemá (archív `synottip.js:30`);
+Tipos si ho necháva (`tipos_list_sec`/`tipos_hours` bez zmeny).
 
 Brána skladá stránky jednej dávky podľa `(CategoryID, pass)` z tela uploadu
 `{CategoryID, Skip, Top, page, pass}`: `Skip` musí nadväzovať, duplikát zápasu medzi stránkami sa
@@ -79,13 +90,16 @@ požiadavky zberača sa z odpočúvania vylučujú (`isOurs`), takže token sa n
 Keď API prestane kľúč prijímať (`Result != 1`), stránka sa po troch odmietnutiach za sebou načíta
 znova a dostane nový token.
 
-**Štruktúra trhov.** Zoznam s `GameIds` nesie len žiadané typy trhov; **nesmie preto zahodiť trhy**
-z posledného detailu: zhodné trhy sa obnovia, ostatné ostávajú so svojimi časmi (`Market.observed_at`)
-a vlastným `confirmed_at` do vypršania `max_age` – žiadna vymyslená čerstvosť. Detail nahradí množinu
-trhov len vtedy, keď je úplný podľa natívneho `DetailCount`; inak sa tiež skladá. Brána to hlási v
-`Coverage.gaps` a v `status()['held_markets']` (`requested_games`, `available_games`, `detail_priority`
-nesú dôkaz o typoch trhov). Dávka je úplná len pri **presnom** počte deklarovaných zápasov a staršia
-(znova doručená) dávka nesmie odstrániť novšie pozorovanie.
+**Štruktúra trhov.** Zápas je úplný len s dôkazom: počet jeho trhov sa rovná natívnemu `DetailCount`
+(zoznam aj detail rovnako). Úplné pozorovanie je pre množinu trhov autoritatívne – trh, ktorý stávkovka
+stiahla, zmizne. Neúplný zoznam (prvá dávka po štarte so statickými `GAME_IDS`, nový typ v ponuke)
+**nesmie zahodiť trhy** z predošlého úplného pozorovania: zhodné trhy sa obnovia, ostatné ostávajú so svojimi
+časmi (`Market.observed_at`) a vlastným `confirmed_at` do vypršania `max_age` – žiadna vymyslená čerstvosť.
+Brána to hlási v `Coverage.gaps` (počet zápasov bez dôkazu úplnosti) a v `status()['held_markets']`
+(`requested_games`, `available_games`, `detail_priority` nesú dôkaz o typoch trhov). Dávka je úplná len
+pri **presnom** počte deklarovaných zápasov a staršia (znova doručená) dávka nesmie odstrániť novšie
+pozorovanie. `collect()` skladá token zápasu pre `BatchBuilder` len pri zmenenom zápase (brána volá
+`collect()` každú sekundu; pri ~300 tis. výberoch by plné porovnanie stálo ~0,15 s CPU zakaždým).
 
 **Tempo a zákazy.** Jeden regulátor `AdaptiveRate` (adaptive-rate.mjs) na stránku: pôvodné tempo
 `synottip_rps` (predvolene 5/s) je `initial`, rast nad neho povoľuje len explicitné
@@ -165,9 +179,9 @@ Scanner číta vzdialené dávky z brány: `BOOKMAKERS=synottip`, `INGEST_REMOTE
 (alebo predvolená `CDP_GATEWAY_URL=http://127.0.0.1:8780`), voľiteľný `INGEST_REMOTE_TOKEN`.
 Príkaz štartu zberača na serveri: `node tools/bet365-cdp/main.mjs` (SUREBET_NAME=prematch,
 sites vrátane synottip) + `python -m surebet.cdp_gateway serve --host 127.0.0.1 --port 8780 --sites synottip`.
-Nastavenia zberača (`config.json`): `synottip_page_size` (predvolene 500, 1–1000),
-`synottip_max_pages` (predvolene 6, 1–30), `synottip_rps` (pôvodné tempo, 0,2–10), `synottip_list_sec`,
-`synottip_sports` (len doložené športy stránky), `synottip_full`, `synottip_details`;
+Nastavenia zberača (`config.json`): `synottip_page_size` (predvolene 200, 1–1000),
+`synottip_max_pages` (predvolene 20, 1–30), `synottip_rps` (pôvodné tempo, 0,2–10), `synottip_list_sec`,
+`synottip_sports` (len doložené športy stránky), `synottip_full`, `synottip_details` (predvolene vypnuté);
 adaptívne tempo: `synottip_hard_max_rps` (jediná cesta, ako povoliť tempo nad `synottip_rps`),
 `synottip_initial_rps`, `synottip_adaptive_ceiling_rps`, `synottip_rate_window_sec` (adaptive-rate.mjs).
 Bez týchto kľúčov platí pôvodné tempo a strop – obálka sa nemení.
@@ -190,16 +204,12 @@ relácia).
 
 ## Známe obmedzenia
 
-Všetko je overené len na 1 historickom zázname (futbal detail); CDP cesta naživo neoverená.
-Plné zoznamy s GameIds sa pre Synottip pýtajú pre všetkých 8 doložených športov (`SITE_SPORTS`),
-detaily len pre plánované zápasy. Stránkovanie zoznamu je hotové podľa archívu (Top 500 / 6 strán),
-ale **skutočná veľkosť stránky a počet zápasov športu naživo nie sú zmerané** – prvý beh má
-overiť, či stránky sedia s `UnpaginatedEventCount` (bez toho zdroj hlási `complete=False` a nič
-neodstraňuje). `UnpaginatedEventCount` je horná hranica zoznamu, nie dôkaz úplnosti pre konkrétny
-šport. Vypustené From/To tiež nie je zmerané naživo: počet zápasov a strán môže byť väčší než
-v 32-hodinovom okne Tiposu, preto strop `synottip_max_pages` (6) môže šport ukončiť ako neúplný –
-zdroj to hlási, nič neodstraňuje. `AvailableGames` slúžia ako dôkaz ponuky, medzera v bráne a ohraničená priorita detailov,
-nie ako rozšírenie `GameIds` (syntetické „Zápasy“ by server odmietol a nový typ nemá dôkaz
-vyhodnotenia). e-športy (šport 97) sa zbierajú len hlavným typom trhu (2) a bez športu scannera
-(`mapping.SPORTS` nemá doložené ľudské meno kategórie). LIVE sa nezbiera; pôvodný LIVE hub zostáva
-na vetve.
+Úplnosť trhov zápasu je dokázaná naživo jednou sondou (923 zápasov, 29. 11. 2026) a v prevádzke ju
+brána overuje pri každom zápase (`DetailCount`); úplnosť katalógu športu potvrdzuje len ukončená dávka
+s presným `UnpaginatedEventCount`. Športy sú z katalógu (každých 600 s); šport, ktorý katalóg medzitým
+stiahol, sa prestane žiadať a jeho zápasy vypršia (`max_age`) a odrežú sa časom, neodstránia sa dávkou.
+`UnpaginatedEventCount` je horná hranica zoznamu, nie dôkaz úplnosti pre konkrétny šport; zmena
+ponuky počas viacstránkovej dávky ju ukončí ako neúplnú a nič neodstráni. Prvá dávka nového športu (alebo
+po zmazaní stavu zberača) žiada iba statické `GAME_IDS`, resp. hlavný trh; úplná je až ďalšia. Nové typy
+trhov a športy bez ľudského mena v `mapping.SPORTS` sú v kontrakte bez `Semantics` a bez športu scannera.
+LIVE sa nezbiera; pôvodný LIVE hub zostáva na vetve.

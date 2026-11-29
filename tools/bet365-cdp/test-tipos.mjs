@@ -1,6 +1,6 @@
 // Testy zberača Tiposu bez siete a bez Chrome: atrapa stránky odpovedá na výrazy fetch.
 import assert from 'node:assert/strict';
-import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITE_SPORTS, SITES, GAME_IDS, MAX_GAME_ID, wcfDate, listBody, detailBody, isOurs, tokenOf, fetchExpression, eventCount, pageEvents, availableGames} from './tipos.mjs';
+import {TiposCollector, TIPOS_ORIGIN, API, SPORTS, SITE_SPORTS, SITES, GAME_IDS, MAX_GAME_ID, CATALOGUE_SEC, wcfDate, listBody, detailBody, catalogueBody, isOurs, tokenOf, fetchExpression, eventCount, pageEvents, pageGames, availableGames, catalogueSports} from './tipos.mjs';
 
 const LIST = TIPOS_ORIGIN + API + 'GetWebStandardEvents', DETAIL = TIPOS_ORIGIN + API + 'GetWebStandardEventExt';
 // odpoveď zoznamu: pole 1 (strom, tu prázdny) + pole 3 = počet zápasov
@@ -10,7 +10,7 @@ function world(handler, extra = {}) {
   // `state` = obsah súboru stavu; `save` je merge (ako production `collectorState` v main.mjs:
   // `{...state, ...patch}`), takže ďalší zberač vidí presne to, čo by videl po reštarte.
   const w = {t: 1000, sent: [], calls: [], saved: [], busy: 0, maxBusy: 0, said: [], tok: {tok: 'abcdef0123456789abcdef0123456789', lang: 17},
-    state: {...(extra.state || {})}, plan: {at: 1000, wanted: {tipos: []}, hot: {tipos: []}}};
+    state: {catAt: 1000, ...(extra.state || {})}, plan: {at: 1000, wanted: {tipos: []}, hot: {tipos: []}}};   // catAt: katalóg Synottipu je čerstvý
   w.d = {now: () => w.t, sleep: async ms => { w.t += ms / 1000; }, upload: async item => { w.sent.push(item); }, plan: () => w.plan, token: () => w.tok, say: (...a) => w.said.push(a.join(' ')),
     cfg: {tipos_details: true, ...extra.cfg}, load: () => w.state, save: o => { w.saved.push(o); w.state = {...w.state, ...o}; },
     evalAsync: async expr => {
@@ -270,14 +270,80 @@ assert.deepEqual([upS.CategoryID, upS.Skip, upS.Top, upS.page], ['28', 0, 2, 0])
 assert.deepEqual(upS.GameIds, GAME_IDS[28]);
 assert.ok(!JSON.stringify(w.sent).includes(w.tok.tok) && !JSON.stringify(w.saved).includes(w.tok.tok), 'kľúč sa neukladá ani neloguje');
 
-// AvailableGames: dôkaz ponuky športu sa zapíše a raz sa ohlási; GameIds ostávajú doložené (nerozširujú sa)
-w = world((ep, body) => ({Result: 1, ReturnValue: ep === 'GetWebStandardEvents' ? gamesPage([19, 25, 2629]) : Buffer.from('x').toString('base64')}),
-  {cfg: {synottip_sports: [28], synottip_list_sec: 1000}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+// AvailableGames: Synottip ďalšou dávkou žiada GAME_IDS ∪ AvailableGames (bez syntetického uint64); dávka, ktorá už beží,
+// typy nemení (všetky jej stránky majú tie isté GameIds)
+let adv = [19, 25, 2629];
+w = world((ep, body) => ({Result: 1, ReturnValue: ep === 'GetWebStandardEvents' ? gamesPage(adv) : Buffer.from('x').toString('base64')}),
+  {cfg: {synottip_sports: [28], synottip_list_sec: 5}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+assert.equal(c.pageSize, 200); assert.equal(c.maxPages, 20);
 await c.step();
 assert.equal(c.available.get(28), 3);
 assert.deepEqual(c.state().available, {'28': 3});
-assert.ok(w.said.some(s => /2629/.test(s)), 'typ trhu, ktorý nezbierame, sa ohlási');
-assert.deepEqual(w.calls.at(-1).body.GameIds, GAME_IDS[28], 'syntetické ani nežiadané typy sa neposielajú');
+assert.deepEqual(w.calls.at(-1).body.GameIds, GAME_IDS[28], 'prvá dávka: ponuka ešte nie je známa');
+assert.ok(w.said.some(s => /ďalšia dávka žiada 11/.test(s)), 'zmena typov sa ohlási');
+w.t += 10; await c.step();
+assert.deepEqual(w.calls.at(-1).body.GameIds, [...GAME_IDS[28], 2629].sort((a, b) => a - b), 'ponúkaný typ sa žiada');
+assert.deepEqual(JSON.parse(w.sent.filter(x => /GetWebStandardEvents$/.test(x.url)).at(-1).body).GameIds, w.calls.at(-1).body.GameIds,
+  'brána vidí presne žiadané typy');
+adv = [19, 25]; w.t += 10; await c.step(); w.t += 10; await c.step();
+assert.deepEqual(w.calls.at(-1).body.GameIds, GAME_IDS[28], 'stiahnutý typ sa prestane žiadať, doložené ostávajú');
+// Tipos žiada len doložené typy a nový typ raz ohlási
+w = world((ep, body) => ({Result: 1, ReturnValue: ep === 'GetWebStandardEvents' ? gamesPage([19, 25, 2629]) : Buffer.from('x').toString('base64')}),
+  {cfg: {tipos_sports: [28], tipos_list_sec: 5}}); c = new TiposCollector(w.d);
+await c.step(); w.t += 10; await c.step();
+assert.deepEqual(w.calls.at(-1).body.GameIds, GAME_IDS[28]);
+assert.equal(w.said.filter(s => /2629/.test(s)).length, 1);
+
+// Katalóg športov Synottipu (GetWebStandardCategories; schéma app.min.js: pole 1 -> pole 1* {Base{Id, Name}, podkategórie pole 4*}).
+// Šport = prvá úroveň s podkategóriami; skratky („NHL“) podkategórie nemajú a ich zápasy sú v športe.
+const cat = (id, children) => pb(1, Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from(String(id))), pb(2, Buffer.from('S' + id))])),
+  ...Array.from({length: children}, (_, i) => pb(4, pb(1, pb(1, Buffer.from('x' + id + i)))))]));
+const cats = (...list) => pb(1, Buffer.concat(list.map(([id, n]) => cat(id, n)))).toString('base64');
+assert.deepEqual(catalogueSports(cats([160, 0], [28, 3], [32, 1], [97, 2])), [28, 32, 97]);
+assert.deepEqual(catalogueSports('%%'), []);
+// vlastný katalóg nie je natívna požiadavka (stránka posiela IncludeLiveCategories: true) – kľúč sa z neho nečíta
+assert.ok(isOurs(catalogueBody()) && !isOurs({LanguageID: 17, TimeStamp: 230618727, IncludeLiveCategories: true}));
+assert.equal(tokenOf(JSON.stringify({LanguageID: 17, Token: 'abcdef0123456789abcdef0123456789', ...catalogueBody()})), null);
+assert.ok(isOurs({CategoryID: '32', Top: 200, Skip: 0, IncludeLiveCategories: false}), 'zoznam nového športu bez GameIds je náš (Top > 50)');
+// zápas s trhmi: Event pole 6 GameGroups -> pole 3 Games -> pole 1 ID („57d123“ = typ 57)
+const evGames = (i, types) => Buffer.concat([pb(1, 900 + i), pb(2, Buffer.from('T' + i)),
+  pb(6, Buffer.concat(types.map(t => pb(3, pb(1, Buffer.from(t + 'd' + i))))))]);
+const typedPage = (types, adv) => {
+  const league = pb(1, Buffer.concat([pb(1, Buffer.from('10')), pb(2, Buffer.from('Liga')), pb(5, evGames(1, types))]));
+  const sport = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from('32')), pb(2, Buffer.from('Baseball'))])), pb(4, Buffer.concat([pb(1, pb(1, Buffer.from('21'))), pb(2, league)]))]);
+  return Buffer.concat([pb(1, pb(1, sport)), pb(3, 1), ...adv.map(g => pb(2, pb(1, g)))]).toString('base64');
+};
+assert.deepEqual(pageGames(typedPage([57, 3, 57], [])), [3, 57]);
+// katalóg -> nový šport (baseball 32 nemá GAME_IDS): prvá dávka bez GameIds (server vráti hlavný trh), z nej sa naučí
+// hlavný typ 57, ďalšia dávka žiada hlavný typ ∪ AvailableGames; katalóg sa opakuje po CATALOGUE_SEC
+let catalogue = cats([160, 0], [28, 2], [32, 1]);
+w = world((ep, body) => ({Result: 1, ReturnValue: ep === 'GetWebStandardCategories' ? catalogue
+  : body.CategoryID === '32' ? typedPage(body.GameIds ? [57, 3] : [57], [3, 4]) : listPage(1, 1)}),
+  {cfg: {synottip_list_sec: 5}, state: {catAt: 0}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+assert.deepEqual(c.sports, SITE_SPORTS.synottip, 'pred katalógom doložené športy');
+await c.step();
+assert.deepEqual(w.calls[0], {ep: 'GetWebStandardCategories', body: {LanguageID: 17, Token: w.tok.tok, ...catalogueBody()}, t: w.calls[0].t});
+assert.deepEqual(c.sports, [28, 32]); assert.deepEqual(w.state.catalogue, [28, 32]);
+assert.ok(w.said.some(s => /katalóg ponúka 2 športov, pridané 32, stiahnuté 31, 2, 41, 5, 54, 43, 97/.test(s)), w.said.join('\n'));
+await c.step(); await c.step();
+const first32 = w.calls.find(x => x.body.CategoryID === '32');
+assert.equal(first32.body.GameIds, undefined, 'neznámy šport: prvá dávka bez GameIds');
+assert.equal(JSON.parse(w.sent.find(x => /GetWebStandardEvents$/.test(x.url) && JSON.parse(x.body).CategoryID === '32').body).GameIds, undefined,
+  'brána nedostane prázdne GameIds (zamietla by ich)');
+assert.deepEqual(c.games.get(32), [3, 4, 57]);
+w.t += 10; await c.step(); await c.step();
+assert.deepEqual(w.calls.filter(x => x.body.CategoryID === '32').at(-1).body.GameIds, [3, 4, 57], 'hlavný typ ∪ AvailableGames');
+// nové načítanie stránky (nový zberač): katalóg, typy aj hlavné typy zo stavu, bez nového katalógu
+const again = new TiposCollector(w.d);
+assert.deepEqual(again.sports, [28, 32]); assert.deepEqual(again.games.get(32), [3, 4, 57]); assert.deepEqual([...again.mains.get(32)], [57]);
+assert.notEqual(again.next()[0], 'cats');
+// katalóg sa opakuje; nečitateľný alebo odmietnutý katalóg športy nemení
+w.t += CATALOGUE_SEC; catalogue = 'eA=='; await c.step();
+assert.equal(w.calls.at(-1).ep, 'GetWebStandardCategories'); assert.deepEqual(c.sports, [28, 32]); assert.match(c.stat.err, /katalóg/);
+// `synottip_sports` zúži aj katalóg
+w = world((ep, body) => ({Result: 1, ReturnValue: ep === 'GetWebStandardCategories' ? cats([28, 1], [32, 1]) : listPage(1, 1)}),
+  {cfg: {synottip_sports: [32]}, state: {catAt: 0}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+assert.deepEqual(c.sports, []); await c.step(); assert.deepEqual(c.sports, [32]);
 
 // stav pre panel: adaptívne tempo a práca; kľúč relácie v ňom nikdy nie je
 const stS = c.state();

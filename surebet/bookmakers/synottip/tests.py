@@ -807,6 +807,43 @@ def test_cdp_source_detail_priority_from_available_games():
     assert len(wanted) == len(ids) + 1 and wanted[cdp_source.PRIORITY_MAX] == "400"
 
 
+def _declare(event: bytes, count: int) -> bytes:
+    """Zápas s iným `DetailCount` (pole 10), ostatné polia bajt po bajte."""
+    return b"".join(_pb(10, count) if f == 10 else _pb(f, v) for f, v in _fields(event))
+
+
+def test_cdp_source_full_list_proves_complete_and_replaces_markets():
+    """Zoznam so všetkými ponúkanými typmi (GameIds = GAME_IDS ∪ AvailableGames) nesie pri každom zápase presne
+    `DetailCount` trhov (naživo 29. 11. 2026: 923/923) -> zápas je úplný bez detailu a množina trhov je
+    autoritatívna: trh, ktorý stávkovka stiahla, zmizne. Užší zoznam úplnosť nedokazuje a trhy drží."""
+    t = _load(PREMATCH)["t"]
+    src = CaptureSource(clock=lambda: t)
+    narrow = list_page([], 1, bodies=[event_types({"19"})])
+    assert src.accept(page_item(narrow, skip=0, top=4, page=0, pass_=1, at=t, games=[19])) is None
+    fx = src._fixtures["3925289"]
+    assert not fx.complete and fx.declared_markets == 194 and len(fx.markets) < 194
+    assert src.accept(page_item(list_page([], 1, bodies=[_event_bytes()]), skip=0, top=4, page=0, pass_=2,
+                                at=t + 30, games=[19, 2629])) is None
+    fx = src._fixtures["3925289"]
+    assert fx.complete and len(fx.markets) == 194 and fx.confirmed_at == t + 30
+    gone = {m.id for m in fx.markets if m.type_id == "2629"}
+    assert gone
+    # stávkovka stiahla Safebet 2629 a DetailCount klesol: úplný zoznam ho odstráni, nič sa nedrží
+    without = event_types({m.type_id for m in fx.markets} - {"2629"})
+    assert src.accept(page_item(list_page([], 1, bodies=[_declare(without, 194 - len(gone))]), skip=0, top=4,
+                                page=0, pass_=3, at=t + 60, games=[19])) is None
+    fx = src._fixtures["3925289"]
+    assert fx.complete and len(fx.markets) == 194 - len(gone) and not gone & {m.id for m in fx.markets}
+    assert not src.status()["held_markets"]
+    delta, = src.collect()
+    assert not any("bez dôkazu úplných trhov" in g for g in delta.coverage.gaps), delta.coverage.gaps
+    # rovnaký obsah znova: posiela sa len potvrdenie (token zápasu sa nemení)
+    assert src.accept(page_item(list_page([], 1, bodies=[_declare(without, 194 - len(gone))]), skip=0, top=4,
+                                page=0, pass_=4, at=t + 90, games=[19])) is None
+    delta, = src.collect()
+    assert not delta.fixtures and ("3925289", t + 90) in delta.confirmed
+
+
 def test_valid_arbitrage_and_false_lookalikes():
     """E2E cez store: dobrá arbitráž s rivalom prejde; Safebet (rovnaké 1/0/2, iné vyhodnotenie),
     zlý rozsah/scopes a pozastavený/expired stav nie."""

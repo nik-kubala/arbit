@@ -10,11 +10,13 @@
 // Keď API prestane kľúč prijímať, stránka sa načíta znova; po troch takých pokusoch za sebou zber 30 min stojí.
 //   zoznam športu: GetWebStandardEvents {CategoryID, [From, To,] Top, Skip, GameIds} -> zápasy športu s trhmi naraz
 //     Tipos: jedna požiadavka Top 1000 s From/To (pôvodné správanie).
-//     Synottip: stránkuje sa (Top = synottip_page_size, predvolene 500, Skip += počet zápasov stránky, najviac
-//     synottip_max_pages = 6 strán – archív synottip.js:278-302) a From/To sa NEposiela, lebo ho nemá ani natívna
-//     požiadavka stránky (archív synottip.js:30). Športy a typy trhov len z dôkazov (archív
-//     nike-synottip-scraper: SPORTS/platformMarkets + mapping RULES); AvailableGames (pole 2) sa čítajú ako dôkaz
-//     ponuky, ale GameIds sa nerozširujú – syntetické „Zápasy“ 18446744073709551517 server odmietne (HTTP 400).
+//     Synottip: stránkuje sa (Top = synottip_page_size, predvolene 200, Skip += počet zápasov stránky, najviac
+//     synottip_max_pages = 20 strán) a From/To sa NEposiela, lebo ho nemá ani natívna požiadavka stránky
+//     (archív synottip.js:30). Športy z dôkazov (archív nike-synottip-scraper: SPORTS). GameIds = doložené
+//     GAME_IDS (hlavný trh športu, napr. 19, v AvailableGames nie je) ∪ AvailableGames (pole 2) z posledného
+//     zoznamu športu – ďalšia dávka žiada všetky ponúkané typy. 29. 11. 2026 naživo: s takými GameIds má každý
+//     zápas zoznamu presne DetailCount trhov (923/923) a trhy aj výbery sú tie isté ako v detaile zápasu.
+//     Syntetické „Zápasy“ 18446744073709551517 server odmietne (HTTP 400), preto sa vynechá.
 //   detail zápasu: GetWebStandardEventExt {EventID}                 -> všetky trhy zápasu (len spárované zápasy)
 // Odpoveď je JSON s poľom ReturnValue (base64, protobuf) – posiela sa na server tak, ako prišla; rozbalí ju server
 // (surebet/bookmakers/tipos/api.py), takže zmena čítania trhov nevyžaduje novú verziu tohto programu.
@@ -24,9 +26,14 @@ export const TIPOS_ORIGIN = 'https://tipkurz.etipos.sk';
 export const TIPOS_HOME = TIPOS_ORIGIN + '/';
 export const API = '/WebServices/Api/SportsBettingService.svc/';
 export const SPORTS = {28: 'futbal', 31: 'hokej', 2: 'tenis', 41: 'volejbal', 5: 'basketbal', 54: 'hádzaná', 43: 'stolný tenis', 97: 'e-športy'};
-// Ktoré športy zberač pre stránku žiada: Tipos ostáva na pôvodných 4; Synottip na všetkých doložených
-// (archív nike-synottip-scraper/src/providers/browser/synottip.js: SPORTS, market ids v platformMarkets.js).
+// Ktoré športy zberač pre stránku žiada: Tipos ostáva na pôvodných 4. Synottip začne týmito 8 (archív
+// nike-synottip-scraper/src/providers/browser/synottip.js: SPORTS) a po prvom katalógu (GetWebStandardCategories,
+// každých CATALOGUE_SEC) žiada všetky športy, ktoré katalóg ponúka (prvá úroveň s podkategóriami; skratky ako
+// „NHL“ alebo „Extraliga“ podkategórie nemajú a ich zápasy sú v športe).
 export const SITE_SPORTS = {tipos: [28, 31, 2, 41], synottip: [28, 31, 2, 41, 5, 54, 43, 97]};
+export const CATALOGUE_SEC = 600;
+// Telo vlastného katalógu: natívna stránka posiela IncludeLiveCategories: true a TimeStamp poslednej verzie.
+export const catalogueBody = () => ({TimeStamp: 0, IncludeLiveCategories: false});
 // AvailableGames nesie aj syntetické „Zápasy“ 18446744073709551517 (uint64); také id server v GameIds odmietne (HTTP 400).
 export const MAX_GAME_ID = 2 ** 31 - 1;
 export const wcfDate = ms => `/Date(${Math.round(ms)}+0100)/`;        // čas je v ms od 1970 (UTC), „+0100“ je len označenie pásma
@@ -48,10 +55,10 @@ export const SITES = {
   tipos: {site: 'tipos', label: 'Tipos', origin: 'https://tipkurz.etipos.sk', host: 'tipkurz.etipos.sk'},
   synottip: {site: 'synottip', label: 'Synottip', origin: 'https://sport.synottip.sk', host: 'sport.synottip.sk'}};
 export const detailBody = id => ({EventID: Number(id), UseLongPolling: false, TimeStamp: 0});
-// Naše požiadavky sa od požiadaviek stránky líšia (stránka pýta 50 zápasov a detail s dlhým čakaním) – kľúč sa číta len z jej vlastných.
-// Stránkovaný zoznam Synottipu nemá Top 1000; naše ho pozná podľa GameIds (plné zoznamy) alebo Skip > 0 (ďalšie stránky).
-export const isOurs = b => !!b && (b.Top === 1000 || Array.isArray(b.GameIds) || (typeof b.Skip === 'number' && b.Skip > 0)
-  || (b.UseLongPolling === false && 'EventID' in b));
+// Naše požiadavky sa od požiadaviek stránky líšia (stránka pýta 50 zápasov, detail s dlhým čakaním a katalóg
+// s LIVE kategóriami) – kľúč sa číta len z jej vlastných. Naše zoznamy majú Top > 50, GameIds alebo Skip > 0.
+export const isOurs = b => !!b && ((typeof b.Top === 'number' && b.Top > 50) || Array.isArray(b.GameIds) || (typeof b.Skip === 'number' && b.Skip > 0)
+  || (b.UseLongPolling === false && 'EventID' in b) || (b.IncludeLiveCategories === false && !('CategoryID' in b)));
 export const tokenOf = postData => {
   try {
     const b = JSON.parse(postData);
@@ -67,7 +74,7 @@ export const fetchExpression = (ep, body, host = 'tipkurz.etipos.sk') => `(async
   if (r.headers.get('CF-Mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
-  return t.length > 6e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
+  return t.length > 16e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
 // Počet zápasov v zozname: pole 3 (UnpaginatedEventCount) na vrchu odpovede – ostatné polia sa preskočia.
@@ -103,27 +110,61 @@ const fields = b => {
   return out;
 };
 
-// Počet zápasov v jednej stránke zoznamu (pole 5 „Events“ v Base každej úrovne stromu) – podľa neho sa posúva Skip.
-// Miesta, kde zápasy visia, sú tie isté, ktoré prechádza serverový `walk()`; -1 = nedá sa prečítať.
-export function pageEvents(b64) {
-  const kids = (m, f) => m.filter(x => x[0] === f).map(x => x[1]);
+// Zápasy jednej stránky zoznamu (pole 5 „Events“ v Base každej úrovne stromu); null = nedá sa prečítať.
+// Miesta, kde zápasy visia, sú tie isté, ktoré prechádza serverový `walk()`.
+const kids = (m, f) => m.filter(x => x[0] === f).map(x => x[1]);
+function pageEventList(b64) {
   const events = node => {                 // zápasy jednej úrovne: Base (pole 1) -> Events (pole 5)*
     const base = kids(node, 1)[0];
-    return Buffer.isBuffer(base) ? kids(fields(base), 5).length : 0;
+    return Buffer.isBuffer(base) ? kids(fields(base), 5) : [];
   };
   try {
     const tree = kids(fields(Buffer.from(b64, 'base64')), 1)[0];
-    if (!Buffer.isBuffer(tree)) return -1;
-    let n = 0;
+    if (!Buffer.isBuffer(tree)) return null;
+    const out = [];
     for (const sport of kids(fields(tree), 1)) {                    // L2 šport
-      n += events(fields(sport));
+      out.push(...events(fields(sport)));
       for (const country of kids(fields(sport), 4)) {               // L3 krajina
-        n += events(fields(country));
-        for (const league of kids(fields(country), 2)) n += events(fields(league));   // L4 súťaž
+        out.push(...events(fields(country)));
+        for (const league of kids(fields(country), 2)) out.push(...events(fields(league)));   // L4 súťaž
       }
     }
-    return n;
-  } catch (_) { return -1; }
+    return out;
+  } catch (_) { return null; }
+}
+// Počet zápasov v jednej stránke zoznamu – podľa neho sa posúva Skip; -1 = nedá sa prečítať.
+export function pageEvents(b64) {
+  const list = pageEventList(b64);
+  return list ? list.length : -1;
+}
+// Typy trhov, ktoré zápasy stránky naozaj nesú: Event pole 6 GameGroups -> pole 3 Games -> pole 1 ID („19d…“, typ pred „d“).
+// Hlavný typ športu (napr. 19 „Zápas“) v AvailableGames nie je; zoznam bez GameIds ho vráti a tu sa naučí.
+export function pageGames(b64) {
+  const out = new Set();
+  try {
+    for (const ev of pageEventList(b64) || []) for (const group of kids(fields(ev), 6)) for (const game of kids(fields(group), 3)) {
+      const id = kids(fields(game), 1)[0];
+      const head = Buffer.isBuffer(id) ? Number(id.toString('utf8').split('d', 1)[0]) : NaN;
+      if (Number.isInteger(head) && head > 0 && head <= MAX_GAME_ID) out.add(head);
+    }
+  } catch (_) { return []; }
+  return [...out].sort((a, b) => a - b);
+}
+// Športy z katalógu GetWebStandardCategories: pole 1 -> pole 1* (prvá úroveň: Base pole 1 {Id, Name}, podkategórie pole 4*).
+// Berie sa len prvá úroveň s podkategóriami; skratky („NHL“, „Extraliga“) podkategórie nemajú. [] = nedá sa prečítať.
+export function catalogueSports(b64) {
+  try {
+    const root = kids(fields(Buffer.from(b64, 'base64')), 1)[0];
+    if (!Buffer.isBuffer(root)) return [];
+    const out = [];
+    for (const cat of kids(fields(root), 1)) {
+      const f = fields(cat), base = kids(f, 1)[0];
+      const id = Buffer.isBuffer(base) ? kids(fields(base), 1)[0] : null;
+      const n = Buffer.isBuffer(id) ? Number(id.toString('utf8')) : NaN;
+      if (kids(f, 4).length && Number.isInteger(n) && n > 0) out.push(n);
+    }
+    return [...new Set(out)];
+  } catch (_) { return []; }
 }
 
 // Typy trhov z filtra športu: pole 2 = AvailableGames (GameFilterItem: pole 1 = Id). Syntetické „Zápasy“
@@ -165,10 +206,17 @@ export class TiposCollector {
     this.limiter = new AdaptiveRate(d, k, this.rpsMax, 1, 10, false, 0.2);
     this.listSec = Math.max(5, Number(c[k + '_list_sec']) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c[k + '_hours']) || 32));
-    // Len pre túto stránku doložené športy (SITE_SPORTS); neznámy alebo nedoložený šport sa nezbiera.
-    this.sports = [...new Set((Array.isArray(c[k + '_sports']) ? c[k + '_sports'] : SITE_SPORTS[k]).map(Number))]
-      .filter(x => SITE_SPORTS[k].includes(x));
-    this.games = new Map(this.sports.map(id => [id, (GAME_IDS[id] || []).slice()]));   // typy trhov, o ktoré sa žiada
+    const st = (d.load && d.load()) || {};
+    this.paged = k === 'synottip';
+    // `"${site}_sports"` zúži zber na vymenované športy. Tipos: len doložené SITE_SPORTS. Synottip: posledný katalóg
+    // (uložený v stave, inak SITE_SPORTS); typy trhov a hlavné typy športov sa tiež pamätajú cez nové načítanie stránky.
+    this.only = Array.isArray(c[k + '_sports']) ? new Set(c[k + '_sports'].map(Number)) : null;
+    const saved = o => (o && typeof o === 'object' && !Array.isArray(o) ? o : {});
+    this.catAt = this.paged ? Number(st.catAt) || 0 : 0;
+    this.sports = this.pick(this.paged && Array.isArray(st.catalogue) && st.catalogue.length ? st.catalogue : SITE_SPORTS[k]);
+    this.mains = new Map(this.paged ? Object.entries(saved(st.mains)).map(([id, l]) => [Number(id), new Set(Array.isArray(l) ? l.map(Number) : [])]) : []);
+    const games = this.paged ? saved(st.games) : {};
+    this.games = new Map(this.sports.map(id => [id, (Array.isArray(games[id]) ? games[id].map(Number) : GAME_IDS[id] || []).slice()]));   // typy trhov, o ktoré sa žiada
     this.available = new Map(); this.noted = new Set();     // AvailableGames: dôkaz ponuky športu (ohlási sa raz)
     // Zoznam športu so všetkými čítanými trhmi naraz (GameIds). false = len hlavný trh ako predtým.
     this.full = c[k + '_full'] !== false;
@@ -176,11 +224,11 @@ export class TiposCollector {
     this.details = c[k + '_details'] === true || !this.full;
     // Stránkovanie zoznamu: Synottip vracia najviac `Top` zápasov a ďalšie sa pýtajú cez Skip (archív synottip.js:278-302,
     // tam predvolene Top 500 / 6 strán). Tipos ostáva na jednej požiadavke Top 1000 ako doteraz.
-    this.paged = k === 'synottip';
+    // Synottip: stránkovanie, obnova relácie po 401 a katalóg športov.
     this.renewable = k === 'synottip';
-    this.pageSize = this.paged ? Math.min(1000, Math.max(1, Number(c.synottip_page_size) || 500)) : 1000;
-    this.maxPages = this.paged ? Math.min(30, Math.max(1, Number(c.synottip_max_pages) || 6)) : 1;
-    const st = (d.load && d.load()) || {};
+    // Synottip so všetkými typmi trhov: futbal 500 zápasov = 16,5 MB (29. 11. 2026), preto 200 na stránku (~6,6 MB).
+    this.pageSize = this.paged ? Math.min(1000, Math.max(1, Number(c.synottip_page_size) || 200)) : 1000;
+    this.maxPages = this.paged ? Math.min(30, Math.max(1, Number(c.synottip_max_pages) || 20)) : 1;
     this.blockedUntil = Number(st.blockedUntil) || 0;
     // tri načítania stránky po sebe skončili odmietnutým kľúčom -> 30 min stáť
     if ((Number(st.denied) || 0) >= 3 && d.now() - (Number(st.deniedAt) || 0) < 900) {
@@ -251,7 +299,7 @@ export class TiposCollector {
     if (this.reload || this.blocked()) return null;
     const t = this.d.token && this.d.token();
     if (!t || !t.tok) return null;
-    const kind = ep === 'GetWebStandardEvents' ? 'discovery' : 'refresh';
+    const kind = ep === 'GetWebStandardEventExt' ? 'refresh' : 'discovery';
     const demand = this.pressure();
     if (!(await this.limiter.pace(() => this.blocked()))) return null;     // tempo, pauza aj miestny zákaz
     const startedAt = this.d.now();
@@ -290,14 +338,48 @@ export class TiposCollector {
     this.denied = 0; this.c401 = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
     return j.ReturnValue;
   }
-  // AvailableGames = dôkaz, ktoré typy trhov šport naozaj ponúka. Žiadame len doložené typy (GAME_IDS), takže
-  // typ, o ktorý nežiadame, sa raz ohlási a ostane v stave ako dôkaz; GameIds sa nerozširujú.
-  noteGames(id, adv) {
+  // AvailableGames = dôkaz, ktoré typy trhov šport naozaj ponúka. Synottip ďalšou dávkou žiada GAME_IDS ∪ posledné
+  // AvailableGames ∪ hlavné typy športu (typy v zápasoch, ktoré AvailableGames nemá – napr. 19 „Zápas“); dávka žiada
+  // počas všetkých strán tie isté typy. Tipos žiada len GAME_IDS a nový typ raz ohlási.
+  noteGames(id, adv, rv) {
     this.available.set(id, adv.length);
     const known = this.games.get(id) || [];
-    if (!adv.some(g => !known.includes(g)) || this.noted.has(id)) return;
+    if (this.paged) {
+      const mains = this.mains.get(id) || new Set();
+      for (const g of pageGames(rv)) if (!adv.includes(g)) mains.add(g);
+      this.mains.set(id, mains);
+      const next = [...new Set([...(GAME_IDS[id] || []), ...adv, ...mains])].sort((a, b) => a - b);
+      if (next.join() === known.join()) return;
+      this.games.set(id, next);
+      this.d.save && this.d.save({games: Object.fromEntries(this.games), mains: Object.fromEntries([...this.mains].map(([k, v]) => [k, [...v]]))});
+      this.d.say && this.d.say(`${this.S.label}: šport ${id} ponúka ${adv.length} typov trhov – ďalšia dávka žiada ${next.length} (GAME_IDS ∪ AvailableGames ∪ hlavné typy)`);
+      return;
+    }
+    if (!adv.length || !adv.some(g => !known.includes(g)) || this.noted.has(id)) return;
     this.noted.add(id);
     this.d.say && this.d.say(`${this.S.label}: šport ${id} ponúka typy trhov ${adv.join(', ')}; žiadame ${known.join(', ')}`);
+  }
+  // Športy, ktoré sa zbierajú: Tipos len doložené SITE_SPORTS; obe stránky zúži `"${site}_sports"`.
+  pick(list) {
+    return [...new Set(list.map(Number))].filter(x => (this.paged || SITE_SPORTS.tipos.includes(x)) && (!this.only || this.only.has(x)));
+  }
+  // Katalóg športov (Synottip, každých CATALOGUE_SEC): nové športy sa začnú zbierať, stiahnuté sa prestanú žiadať.
+  async catalogue() {
+    this.catAt = this.d.now();
+    this.d.save && this.d.save({catAt: this.catAt});
+    const rv = await this.get('GetWebStandardCategories', catalogueBody());
+    if (!rv) return null;
+    const found = catalogueSports(rv);
+    if (!found.length) { this.stat.err = 'katalóg športov sa nedá prečítať'; return null; }
+    const next = this.pick(found);
+    if (next.join() !== this.sports.join()) {
+      const added = next.filter(x => !this.sports.includes(x)), gone = this.sports.filter(x => !next.includes(x));
+      this.d.say && this.d.say(`${this.S.label}: katalóg ponúka ${found.length} športov` + (added.length ? `, pridané ${added.join(', ')}` : '') + (gone.length ? `, stiahnuté ${gone.join(', ')}` : ''));
+    }
+    for (const id of next) if (!this.games.has(id)) this.games.set(id, (GAME_IDS[id] || []).slice());
+    this.sports = next;
+    this.d.save && this.d.save({catalogue: found});
+    return rv;
   }
   async list(id) {
     this.listAt.set(id, this.d.now());
@@ -305,18 +387,18 @@ export class TiposCollector {
     // Koniec: stránka kratšia ako Top (aj prázdna) alebo Skip >= UnpaginatedEventCount; najviac `maxPages`.
     // Prerušená dávka sa neposiela ako úplná – brána podľa chýbajúcej poslednej stránky nič neodstraňuje.
     // From/To má len Tipos: natívna požiadavka Synotipu ho neposiela (archív synottip.js:30).
-    const pass = Math.round(this.d.now() * 1000), dates = this.S.site === 'tipos', games = this.games.get(id);
+    const pass = Math.round(this.d.now() * 1000), dates = this.S.site === 'tipos', games = this.games.get(id) || [];
     let skip = 0;
     for (let page = 0; page < this.maxPages; page++) {
       const rv = await this.get('GetWebStandardEvents', listBody(id, this.d.now() * 1000, this.hours, this.full, skip, this.pageSize, dates, games));
       if (!rv) { if (page) this.stat.err = 'zoznam prerušený na stránke ' + (page + 1) + '/' + this.maxPages; return null; }
-      if (!page) { this.stat.lists++; const adv = availableGames(rv); if (adv.length) this.noteGames(id, adv); }
+      if (!page) { this.stat.lists++; this.noteGames(id, availableGames(rv), rv); }
       const n = this.paged ? pageEvents(rv) : -1, total = eventCount(rv);
       if (total >= 0) this.counts[id] = total;
       // body = čo sme sa pýtali (šport + stránka dávky + typy trhov) – server podľa neho rozlišuje súbory športov
       // a brána podľa Skip/Top/pass/GameIds skladá dávku; kľúč relácie sa neposiela
       await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.d.now(), data: {ReturnValue: rv},
-        body: JSON.stringify(this.paged ? {CategoryID: String(id), Skip: skip, Top: this.pageSize, page, pass, GameIds: games} : {CategoryID: String(id)})});
+        body: JSON.stringify(this.paged ? {CategoryID: String(id), Skip: skip, Top: this.pageSize, page, pass, GameIds: games.length ? games : undefined} : {CategoryID: String(id)})});
       if (!this.paged || n < 0 || n < this.pageSize || (total > 0 && skip + n >= total)) return rv;
       skip += n;
     }
@@ -348,6 +430,7 @@ export class TiposCollector {
   next() {
     const n = this.d.now();
     let best = null;
+    if (this.paged && n - this.catAt >= CATALOGUE_SEC) return ['cats'];
     for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
     if (best) return ['list', best[0]];
     if (!this.details) return null;                 // plné zoznamy: detaily netreba
@@ -367,7 +450,7 @@ export class TiposCollector {
     if (this.blocked()) return false;                // zákaz/pauza: nič sa nežiada (žiadne opakovanie)
     const job = this.next();
     if (!job) return false;
-    try { if (job[0] === 'list') await this.list(job[1]); else await this.detail(job[1]); }
+    try { if (job[0] === 'cats') await this.catalogue(); else if (job[0] === 'list') await this.list(job[1]); else await this.detail(job[1]); }
     catch (_) { this.stat.err = 'zlyhalo spracovanie odpovede alebo odovzdanie bráne'; }
     this.stat.rounds++;
     for (const m of [this.lastDetail, this.attempt]) while (m.size > 5000) m.delete(m.keys().next().value);
