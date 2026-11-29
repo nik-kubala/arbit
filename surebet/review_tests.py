@@ -298,41 +298,6 @@ def run() -> None:
             main_mod.store_close() if hasattr(main_mod, "store_close") else None
             main_mod.MATCH_STORE = saved_store
 
-        # ---------- 8c. prvé odoslanie nesie tlačidlá: revízia musí existovať PRED _prov_send ----------
-        f8b = tmp / "kbd.sqlite3"
-        config.MATCH_STORE_FILE = str(f8b)
-        config.ALERT_CHAT_IDS = ["777"]
-        saved_store2 = main_mod.MATCH_STORE
-        saved_queue, saved_fn, saved_eventreg = main_mod._PROV_DELIVERY, main_mod.TelegramNotifier, True
-        try:
-            from surebet.models import ProvisionalGroup
-            main_mod.MATCH_STORE = MatchStore(path=str(f8b))
-            # 1. páru bez revízie tlačidlá NEsú (nemáš na čo kliknúť)
-            evx = _ev("ps:41", start=T0)
-            gx = ProvisionalGroup(event=evx, reasons=["ambiguous_event"], members=["ps:41", "ps:42"], evidence={})
-            sbx = type("Sbx", (), {})()  # ľahká náhrada Surebet pre unit test tlačidiel
-            from surebet.models import Surebet, Leg
-            sbx = Surebet(evx, "totals_2.5", 5.0, 100.0,
-                          [Leg("over", "Bet365", 2.3, 45.0), Leg("under", "TipsportCZ", 2.45, 55.0)],
-                          klass="provisional", reasons=["ambiguous_event"])
-            sbx.prov_group = gx
-            assert main_mod._prov_review_id(sbx) is None, "bez revízie nie sú tlačidlá"
-            # 2. SCANNER CESTA: _store_record otvorí revíziu -> _prov_review_id ju nájde
-            class _Res:
-                confirmed, provisional = [], [gx]
-                decisions = []
-            diag = main_mod._store_record(_Res(), {"ps:41": evx, "ps:42": _ev("ps:42", home="Slovan X", away="Hostia Y")})
-            assert diag["opened"] == 1, diag
-            rid_k = main_mod._prov_review_id(sbx)
-            assert rid_k, "po _store_record existuje revízia -> tlačidlá idú do prvej správy"
-            from surebet import review as _rv2
-            kb = _rv2.keyboard(rid_k)
-            assert kb["inline_keyboard"] and len(kb["inline_keyboard"][0]) == 3
-            assert all(len(b["callback_data"]) <= 64 for b in kb["inline_keyboard"][0])
-        finally:
-            main_mod.MATCH_STORE = saved_store2
-            config.ALERT_CHAT_IDS = ["777", "888"]
-        config.MATCH_STORE_FILE = str(tmp / "broken.sqlite3")
 
         # ---------- 9. scanner: state.json health príznak (stateless fallback) ----------
         # (store_open s chorým registrom – health.stateless=true, warning hlásený raz)

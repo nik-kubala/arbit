@@ -501,6 +501,30 @@ def test_arbitrage() -> None:
     assert not arb.eligibility()["ok"]
     assert arb.start() == (False, arb.eligibility()["reason"]) and not arb.running
 
+    from pathlib import Path
+    from unittest.mock import patch
+    from ..identity import exact_name
+    from ..match_store import MatchStore
+    with tempfile.TemporaryDirectory() as directory:
+        path = str(Path(directory) / "registry.sqlite3")
+        store = MatchStore(path)
+        try:
+            for book in (A, B):
+                store.record_verified_binding("competition", book, "prematch", "soccer",
+                                              "demo-liga", "demo-league",
+                                              provenance="Offline demo fixture", author="test")
+                for name in ("Alfa FC", "Beta United", "Gama", "Delta"):
+                    native = exact_name(name)
+                    store.record_verified_binding("participant", book, "prematch", "soccer",
+                                                  native, native, provenance="Offline demo fixture", author="test")
+        finally:
+            store.close()
+        with patch.object(config, "MATCH_STORE_FILE", path):
+            _arbitrage_demo()
+
+
+def _arbitrage_demo() -> None:
+
     # demo: jediný skutočný surebet (1X2), pasce (iná čiara, predĺženie, pozastavený, starý, bez významu) nie
     dev = DevSource()
     demo = Demo(port=0, events=20)
@@ -522,7 +546,7 @@ def test_arbitrage() -> None:
     assert [(o["market"], o["state"]) for o in opps] == [("h2h", "active")], opps
     legs = {(leg["bookmaker"], leg["outcome"]): leg["price"] for leg in opps[0]["legs"]}
     assert legs == {(A, "home"): 2.10, (B, "draw"): 3.70, (B, "away"): 4.60}, legs
-    assert opps[0]["equivalence"]["verified"]
+    assert opps[0]["identity_verified"] and opps[0]["equivalence"]["verified"]
     # zmena kurzu zruší príležitosť a povie prečo
     pump(dev, [demo], now=demo.t0 + 30)
     hub.poll(ep)
@@ -929,6 +953,90 @@ def test_malformed_delta_leaves_previous_snapshot_intact() -> None:
 
 
 
+def test_current_fixture_market_authority() -> None:
+    """Bodová kontrola prijme len víťaznú kópiu trhu: hlavička zápasu a trh z doplnkového prúdu majú
+    vlastného nosiča, takže noha z prúdu, ktorý trh nevyhral, sa neoverí – aj keď je to hlavička zápasu."""
+    clock = _Clock()
+    dev = DevSource(clock)
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
+    clock.t += 1
+    dev.publish("BookA", "prematch-live", [_fx("a1", [_x12(2.1, 3.1, 4.1), _totals(3.5, 2.2, 1.6)], clock())])
+    clock.t += 1
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])   # najnovší zápas = hlavička
+    hub, ep = _hub(clock, dev)
+    hub.poll(ep)
+    now = clock.t + 1
+    (r,) = hub.resolved("BookA").values()
+    assert r.header == "prematch" and r.origin["ou3.5"][0] == "prematch-live", (r.header, r.origin)
+    # trh ou3.5 nesie len doplnkový prúd: hlavička ho nemá, bodová kontrola ho prijme od jeho nosiča
+    assert hub.current_fixture("BookA", "prematch", "a1", now, market_id="ou3.5") is None
+    hit = hub.current_fixture("BookA", "prematch-live", "a1", now, market_id="ou3.5")
+    assert hit and next(m for m in hit[0].markets if m.id == "ou3.5").selections[0].price == 2.2
+    # zápas ako celok (bez market_id) patrí hlavičke
+    assert hub.current_fixture("BookA", "prematch-live", "a1", now) is None
+    assert hub.current_fixture("BookA", "prematch", "a1", now)[0].id == "a1"
+
+
+def test_current_fixture_rejects_stale_duplicate_and_vanished() -> None:
+    """Staršia kópia trhu (aj po stiahnutí novším prúdom), duplicitný zdroj a zdroj, ktorý zmizol z ponuky
+    všetkých exportov, nie sú autorita – bodová kontrola ich neprijme."""
+    clock = _Clock()
+    dev = DevSource(clock)
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0), _totals(2.5, 1.9, 1.9)], clock())])
+    clock.t += 1
+    dev.publish("BookA", "prematch-live", [_fx("a1", [_x12(2.2, 3.2, 4.2), _totals(2.5, 1.8, 2.0)], clock())])
+    hub, ep = _hub(clock, dev)
+    hub.poll(ep)
+    now = clock.t + 1
+    assert hub.current_fixture("BookA", "prematch", "a1", now, market_id="1x2") is None   # novšia kópia inde
+    assert hub.current_fixture("BookA", "prematch-live", "a1", now, market_id="1x2") is not None
+    # prematch-live stiahne ou2.5 novšou dávkou: staršia kópia z prematch sa nesmie použiť
+    clock.t += 1
+    dev.publish("BookA", "prematch-live", [_fx("a1", [_x12(2.2, 3.2, 4.2)], clock())])
+    hub.poll(ep)
+    now = clock.t + 1
+    (r,) = hub.resolved("BookA").values()
+    assert r.markets["ou2.5"]["reason"] == "withdrawn_in_newer", r.markets
+    assert hub.current_fixture("BookA", "prematch", "a1", now, market_id="ou2.5") is None
+    # zdroj, ktorý prestal byť v ponuke exportu, nikto nepotvrdzuje
+    dev.restart()
+    hub.poll(ep)
+    assert hub.current_fixture("BookA", "prematch-live", "a1", now, market_id="1x2") is None
+    # dva exporty ponúkajú ten istý (stávkovka, zdroj): dve epochy toho istého zdroja sa nesmú striedať
+    clock = _Clock()
+    dev1, dev2 = DevSource(clock), DevSource(clock)
+    for dev_ in (dev1, dev2):
+        dev_.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
+    ep1, ep2 = Endpoint("http://one.test", "t1"), Endpoint("http://two.test", "t2")
+    dup = _mkhub([ep1, ep2], {}, clock=clock, http=_HTTP({"http://one.test": dev1, "http://two.test": dev2}))
+    dup.poll(ep1)
+    dup.poll(ep2)
+    assert dup.current_fixture("BookA", "prematch", "a1", clock.t, market_id="1x2") is None
+
+
+def test_snapshot_is_one_instant_across_lanes_and_catalog() -> None:
+    """Snímka drží jeden okamih pre celý výpočet: dávka prijatá počas nej bodovú kontrolu nezmení,
+    vnorená snímka je tá istá a po skončení snímky tá istá otázka vidí novší stav."""
+    clock = _Clock()
+    dev = DevSource(clock)
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
+    hub, ep = _hub(clock, dev)
+    hub.poll(ep)
+    now = clock.t + 1
+    assert hub.current_fixture("BookA", "prematch", "a1", now, market_id="1x2") is not None
+    with hub.snapshot(now) as snap:
+        inside = hub.current_fixture("BookA", "prematch", "a1", now, market_id="1x2")
+        clock.t += 1
+        dev.publish("BookA", "prematch-live", [_fx("a1", [_x12(2.5, 3.0, 4.0)], clock())])
+        hub.poll(ep)                                   # novšia dávka: zápas aj trh teraz patrí inému prúdu
+        assert hub.current_fixture("BookA", "prematch", "a1", now, market_id="1x2") == inside
+        with hub.snapshot(clock.t) as same:
+            assert same is snap
+    assert inside is not None
+    assert hub.current_fixture("BookA", "prematch", "a1", now, market_id="1x2") is None
+    assert hub.current_fixture("BookA", "prematch-live", "a1", now, market_id="1x2") is not None
+
+
 def run() -> None:
     try:
         test_books_discovery()
@@ -948,6 +1056,9 @@ def run() -> None:
         test_ingesting_and_last_batch()
         test_ops_redaction()
         test_fixture_identity_from_export_and_push()
+        test_current_fixture_market_authority()
+        test_current_fixture_rejects_stale_duplicate_and_vanished()
+        test_snapshot_is_one_instant_across_lanes_and_catalog()
         test_rejected_duplicate_in_snapshot_is_not_visible_in_history()
         test_malformed_delta_leaves_previous_snapshot_intact()
     finally:

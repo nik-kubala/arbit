@@ -23,9 +23,10 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
-from .models import canonical_event_id
-from .matcher import member_orientation, merge_sources, resolve
-from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, format_provisional, market_label, reason_sk
+from .matcher import member_orientation, merge_sources, resolve, resolve_verified
+from .match_store import evidence_snapshot, note_candidate
+from .publication import delivery_id, native_fields, validate_current
+from .notifier import ConsoleNotifier, TelegramNotifier, format_alt, format_message, format_others, format_provisional, market_label, reason_sk, send_checked
 from .tracker import TipTracker
 from .incremental import ArbMemo
 from .incremental_match import MatchMemo
@@ -55,13 +56,24 @@ def _arb_engine(live: bool) -> ArbMemo | None:
     return eng
 
 
-def _resolve(sources, live: bool, overrides, store):
-    """Párovanie skenu: prematch cez MatchMemo (MATCH_INCREMENTAL), LIVE a vypnuté = plný resolve."""
+def _resolve(sources, live: bool, overrides, evidence):
     if live or not config.MATCH_INCREMENTAL:
-        return resolve(sources, overrides=overrides, store=store)
+        return resolve_verified(sources, overrides=overrides, evidence=evidence, propose=note_candidate)
     if not _MATCH_MEMO:
         _MATCH_MEMO.append(MatchMemo(check_every=config.MATCH_CHECK_EVERY))
-    return _MATCH_MEMO[0].resolve(sources, overrides=overrides, store=store)
+    return resolve_verified(sources, overrides=overrides, evidence=evidence, memo=_MATCH_MEMO[0],
+                            propose=note_candidate)
+
+
+def _publication_guard(max_age):
+    """Čítaj iba lokálny store: odobratie/prerušenie zdroja musí platiť aj pred odoslaním."""
+    from .ingestion.runtime import STORE
+    evidence = evidence_snapshot()
+
+    def allowed(*bets):
+        return validate_current(bets, evidence, max_age, STORE)
+
+    return evidence, allowed
 
 
 def store_open() -> None:
@@ -147,8 +159,11 @@ def _sb_dict(sb, first_seen: float | None = None) -> dict:
         "basis": getattr(sb, "basis", "unknown"),
         "assumptions": [reason_sk(a) for a in (getattr(sb, "assumptions", None) or [])],
         "canonical_id": getattr(ev, "canonical_id", None),
+        "identity_verified": sb.identity_verified,
+        "identity_valid_until": sb.identity_valid_until,
         "legs": [{"bookmaker": l.bookmaker, "outcome": l.outcome, "price": l.price,
-                  "stake": l.stake, "link": l.link, "updated": l.updated, "slip": l.slip} for l in sb.legs],
+                  "stake": l.stake, "link": l.link, "updated": l.updated, "slip": l.slip,
+                  **native_fields(l)} for l in sb.legs],
         "first_seen": first_seen,
     }
     if getattr(sb, "klass", "confirmed") != "confirmed":
@@ -786,7 +801,17 @@ def _replace_quotes(ev, fresh, bookmaker: str) -> None:
         for o in list(outs):
             outs[o] = [q for q in outs[o] if q.bookmaker != bookmaker]
     if fresh is None:
+        if ev.identity_proof is not None:
+            ev.identity_proof = None
         return
+    proof = ev.identity_proof
+    if proof is not None:
+        from .identity import fixture_evidence
+        sig = fixture_evidence(fresh, evidence_snapshot())
+        if sig is None or proof.signatures.get(fresh.id) != sig:
+            ev.identity_proof = None
+            return
+        ev.identity_proof = replace(proof, native=proof.native | {fresh.id: fresh})
     fresh = _copy(fresh)
     rel = member_orientation(ev, fresh.id)
     if rel is not None:
@@ -1572,48 +1597,6 @@ def _b365_off_market_info(sb) -> tuple[str, str] | None:
 SOFT_FAIR_BOOKS = ("TipsportCZ", "FortunaSK", "NikeSK", "DOXXbet")   # len diagnostika – porovnanie s mäkkými stávkovkami
 
 
-def _stable_ekey(ev, live: bool = False) -> str:
-    """Kľúč zápasu nezávislý od poradia zdrojov: ID zápasu u Bet365 (FI) a Tipsportu (z odkazu)."""
-    refs = set()
-    for outs in ev.markets.values():
-        for qs in outs.values():
-            for q in qs:
-                if q.bookmaker == "Bet365" and q.ref:
-                    refs.add(f"b365:{q.ref}")
-                elif q.bookmaker == "TipsportCZ" and q.link:
-                    mid = _ts_mid(q.link)
-                    if mid:
-                        refs.add(f"ts:{mid}")
-    if not refs:
-        return ""
-    return ("live|" if live else "") + f"{ev.sport}|" + "|".join(sorted(refs))
-
-
-_REF_PREFIX = ("b365:", "ts:")
-
-
-def _prev_by_refs(sent: dict, ekey: str):
-    """Už odoslaný tip, ktorého stabilný kľúč má aspoň jedno rovnaké ID zápasu (Bet365 FI / Tipsport).
-    11. 11. 2026: Sun F. – Harris B. 7,97 % prišiel 2× (23:17 a 01:02). Kľúč je MNOŽINA ID zo všetkých zdrojov
-    („tennis|b365:X|ts:Y“); keď Tipsport vypadol (PulseScore kľúč) a vrátil sa, kľúč sa zmenil a tip sa
-    nenašiel medzi odoslanými. Rovnaký zápas = rovnaké niektoré ID pri rovnakom druhu kľúča (šport, live, tichý)."""
-    parts = ekey.split("|")
-    refs = {x for x in parts if x.startswith(_REF_PREFIX)}
-    if not refs:
-        return None
-    head = [x for x in parts if not x.startswith(_REF_PREFIX)]
-    best = None
-    for k, v in sent.items():
-        if not isinstance(v, dict) or not any(r in k for r in refs):
-            continue
-        kp = k.split("|")
-        if [x for x in kp if not x.startswith(_REF_PREFIX)] != head or not refs & set(kp):
-            continue
-        if best is None or v.get("at", 0) > best.get("at", 0):
-            best = v
-    return best
-
-
 _SAFE_LOGGED: dict = {}
 
 
@@ -1904,7 +1887,7 @@ def _with_leg_prices(best):
                 changed = True
     if not changed:
         return best
-    e2 = Event(ev.id, ev.sport, ev.league, ev.home, ev.away, ev.start, live=ev.live, score=ev.score, clock=ev.clock)
+    e2 = replace(ev, markets={})
     for m, d in mk.items():
         for o, qs in d.items():
             for q in qs:
@@ -1924,10 +1907,12 @@ def _extras_data(best, live: bool) -> list:
             if alt and config.SILENT_BOOKS and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in alt.legs):
                 alt = None                     # záloha so "silent" stávkovkou nejde do Telegramu
             if alt:
-                out.append(("🔁 Záloha", alt))
+                ok = classify_opportunities([alt.event], confirmed_raw=[alt]).confirmed
+                out.extend(("🔁 Záloha", sb) for sb in ok)
         if my:
-            better = [x for x in find_surebets([best.event], config.TOTAL_STAKE, best.profit_pct + 0.2,
-                                               config.MAX_PROFIT, age, config.STAKE_ROUND)
+            better = [x for x in classify_opportunities(
+                [best.event], total_stake=config.TOTAL_STAKE, min_profit=best.profit_pct + 0.2,
+                max_profit=config.MAX_PROFIT, max_age_sec=age, round_to=config.STAKE_ROUND).confirmed
                       if any(not book_ok(l.bookmaker, my) for l in x.legs)
                       and not (config.SILENT_BOOKS and any(book_ok(l.bookmaker, config.SILENT_BOOKS) for l in x.legs))]
             if better:
@@ -1935,11 +1920,6 @@ def _extras_data(best, live: bool) -> list:
     except Exception:  # noqa: BLE001 – doplnok nesmie zastaviť odoslanie tipu
         log.exception("Záloha/porovnanie zlyhalo")
     return out
-
-
-def _extras(best, live: bool) -> str:
-    """Text doplnku (záloha / lepší surebet mimo mojich stávkoviek)."""
-    return "".join("\n\n" + format_alt(sb, title, config.CURRENCY) for title, sb in _extras_data(best, live))
 
 
 def _build_tip(best, group, live: bool, notes: str, notifier, tag: str = "", prefix: str = "", alts=None,
@@ -2010,23 +1990,31 @@ def _private_send(group: list, live: bool) -> None:
         if not cands:
             return
         net, best = max(cands, key=lambda x: x[0])
-        key = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}|{best.market}"
+        key = best.key
         prev = _PRIV_SENT.get(key)
         if prev and net < prev["net"] + config.RESEND_DELTA and now - prev["at"] < 6 * 3600:
             return
-        _PRIV_SENT[key] = {"net": net, "at": now}
-        for k in [k for k, v in _PRIV_SENT.items() if now - v["at"] > 24 * 3600]:
-            _PRIV_SENT.pop(k, None)
-        _priv_save()
+        delivered = False
         notes = "\n\n🔒 <b>Súkromný tip (Stake)</b> – neposiela sa do skupiny."
+        def allowed():
+            age = min(config.MAX_ODDS_AGE_MIN * 60 or float("inf"), config.STAKE_MAX_AGE_SEC)
+            return _publication_guard(age)[1](best)
+
         for cid in config.ALERT_CHAT_IDS:
             n = _PRIV_NOTIFIERS.get(cid)
             if n is None:
                 n = _PRIV_NOTIFIERS[cid] = TelegramNotifier(config.TELEGRAM_TOKEN, cid)
             text, parts = _build_tip(best, [best], False, notes, n)
-            res = n.send(text)
+            res = send_checked(n, text, allowed)
             if res not in (False, None):
+                delivered = True
                 _calc_register(n, res, parts, best, False, False)
+        if not delivered:
+            return
+        _PRIV_SENT[key] = {"net": net, "at": now}
+        for k in [k for k, v in _PRIV_SENT.items() if now - v["at"] > 24 * 3600]:
+            _PRIV_SENT.pop(k, None)
+        _priv_save()
         log.info("Súkromný tip Stake: %s – %s %s zisk %.2f %%", best.event.home, best.event.away,
                  best.market, best.profit_pct)
     except Exception:  # noqa: BLE001
@@ -2064,9 +2052,11 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
         log.exception("Krypto backtest zlyhal")
     if not config.CRYPTO_SEND:
         return 0
-    found = find_surebets(events, config.TOTAL_STAKE, min_p, config.MAX_PROFIT,
-                          max_age_sec=config.CRYPTO_MAX_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND,
-                          books=config.CRYPTO_NAMES)
+    age = config.CRYPTO_MAX_AGE_MIN * 60 or None
+    ops = classify_opportunities(events, total_stake=config.TOTAL_STAKE, min_profit=min_p,
+                                 max_profit=config.MAX_PROFIT, max_age_sec=age,
+                                 round_to=config.STAKE_ROUND, books=config.CRYPTO_NAMES)
+    found = list(filter(_publication_guard(age)[1], ops.confirmed))
     by_event: dict[str, list] = {}
     for sb in found:
         by_event.setdefault(sb.event.id, []).append(sb)
@@ -2075,13 +2065,17 @@ def _crypto_scan(events: list, notifier, sent: dict, first_seen: dict) -> int:
     for group in by_event.values():
         group.sort(key=lambda x: x.profit_pct, reverse=True)
         best = group[0]
-        ekey = f"crypto|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
+        ekey = f"crypto|{delivery_id(best)}"
         with _sent_lock:
             prev = sent.get(ekey)
         if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
             continue
+        allowed = _publication_guard(age)[1]
+        if not allowed(best):
+            continue
+        group = [sb for sb in group if sb is best or allowed(sb)]
         text, tip_parts = _build_tip(best, group, False, "", out, tag="🪙 <b>KRYPTO</b>\n", tail=False)
-        res = out.send(text)
+        res = send_checked(out, text, lambda: _publication_guard(age)[1](*group))
         if res is False or res is None:
             log.error("Krypto tip sa NEodoslal: %s – %s", best.event.home, best.event.away)
             continue
@@ -2139,11 +2133,6 @@ def _resend_decision(prev, profit, live, silent, now):
     if prev.get("mid") and profit < old + config.RESEND_BIG and now - first < config.EDIT_WINDOW_SEC:
         return "edit"
     return "new"
-
-def _evkey(ev) -> str:
-    """Stabilný kľúč zápasu: kanonické ID párovania, ak existuje (WP1.7)."""
-    return getattr(ev, "canonical_id", None) or ""
-
 
 def _store_cycle() -> dict:
     """Vrstva 0 do resolve() (WP2.B2): aktívne pair-overrides; cudzí zápis (panel/Telegram)
@@ -2319,6 +2308,8 @@ def _prov_group_rebuild(g, member_events: list) -> object:
 def _prov_key(sb) -> str:
     """Kľúč neistého tipu (D2, plán 8.6): členovia hypotézy + trh + nohy – nikdy sa nesmie
     zhodovať s kľúčom potvrdeného tipu (confirmed nikdy nezahradí provisional a naopak)."""
+    if sb.event.identity_proof is not None:
+        return "prov|" + sb.key
     g = getattr(sb, "prov_group", None)
     members = "+".join(sorted(getattr(g, "members", None) or [sb.event.id])) if g is not None else sb.event.id
     parts = "|".join(f"{l.outcome}@{l.bookmaker}" for l in sb.legs)
@@ -2327,54 +2318,13 @@ def _prov_key(sb) -> str:
 def _timer_key(sb) -> str:
     """#5: oneskorenie LIVE potvrdenia kľúčované PRÍLEŽITOSTI (zápas+trh+nohy), nielen zápasu –
     nová čiara na starom zápase čaká svojich LIVE_CONFIRM_SEC; triedy majú oddelený priestor."""
+    if sb.event.identity_proof is not None:
+        return ("prov|" if sb.klass != "confirmed" else "c|") + sb.key
     ev = sb.event
     base = getattr(ev, "canonical_id", None) or f"{ev.sport}|{ev.home}|{ev.away}|{ev.start.isoformat()}"
     legs = "|".join(f"{l.outcome}@{l.bookmaker}" for l in sb.legs)
     pre = "prov|" if getattr(sb, "klass", "confirmed") != "confirmed" else "c|"
     return f"{pre}{base}|{sb.market}|{legs}"
-
-
-_DEST_NOTIFIERS: dict = {}
-
-
-def _dest_notifier(notifier, dest):
-    """#14: úprava potvrdeného tipu ide do jeho PÔVODNEJ destinácie (chat kanála záznamu)."""
-    if not dest or isinstance(dest, str) and dest == getattr(notifier, "chat_id", None):
-        return notifier
-    n = _DEST_NOTIFIERS.get(dest)
-    if n is None:
-        if not config.TELEGRAM_TOKEN:
-            return notifier
-        n = _DEST_NOTIFIERS[dest] = TelegramNotifier(config.TELEGRAM_TOKEN, dest)
-    return n
-
-
-def _sent_lookup(sent: dict, ev, live: bool, canon: str | None = None):
-    """#3/#14: odoslaný potvrdený tip sa hľadá ROVNAKÝMI (fázovo ohraničenými) kľúčmi, akými sa
-    zapisoval – aj so starými tvarmi bez predpôn; vráti (kľúč|None, záznam|None)."""
-    canon = canon or getattr(ev, "canonical_id", None)
-    stable = _stable_ekey(ev, live)
-    stable_body = stable[len("live|"):] if live and stable.startswith("live|") else stable
-    phase = "live|" if live else ""
-    cands: list[str] = []
-    if stable_body:
-        cands += [phase + stable_body, "silent|" + phase + stable_body, stable_body]
-    if canon:
-        cands += [phase + canon, "silent|" + phase + canon, canon]
-    old_key = (f"live|{ev.sport}|{ev.home}|{ev.away}|{ev.start.date()}" if live
-               else f"{ev.sport}|{ev.home}|{ev.away}|{ev.start.isoformat()}")
-    cands += [old_key, "silent|" + old_key]
-    for k in cands:
-        v = sent.get(k)
-        if isinstance(v, dict):
-            return k, v
-    if stable_body:
-        for head in (phase + stable_body, "silent|" + phase + stable_body, stable_body):
-            v = _prev_by_refs(sent, head)
-            if v is not None:
-                return None, v
-    return None, None
-
 
 def _is_private_chat(cid) -> bool:
     """#8: existujúce pravidlo súkromných chatov (telegram_calc.is_private): kladné ID = súkromný,
@@ -2414,8 +2364,7 @@ _PROV_EVENTS: dict[str, object] = {}   # member id -> zdrojový Event hypotézy 
 _PROV_LOADED = False
 
 
-def _prov_send(provisional: list, first_seen: dict, live: bool, sent: dict | None = None,
-                notifier=None) -> int:
+def _prov_send(provisional: list, first_seen: dict, live: bool) -> int:
     """Neisté tipy (D2): len SÚKROMNÉ chaty operátorov (ALERT_CHAT_IDS, #8), nikdy platená skupina
     (O-2). Vlastná história (surebets_provisional.jsonl) a vlastný dedup (provisional_sent.json);
     jedna správa na skupinu+trh, ďalšie zmeny sú úpravy – zvlášť v každom chate (#8). Bez
@@ -2434,6 +2383,9 @@ def _prov_send(provisional: list, first_seen: dict, live: bool, sent: dict | Non
     for sb in provisional:
         if sb.profit_pct < min_send:
             continue
+        max_age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
+        if not _publication_guard(max_age)[1](sb):
+            continue
         key = _prov_key(sb)
         # #5: LIVE oneskorenie kľúčované PRÍLEŽITOSTI (zápas+trh+nohy), nielen zápasu – nová čiara
         # na starom zápase čaká svojich LIVE_CONFIRM_SEC; kľúč sa zasieťuje aj pred odoslaním.
@@ -2446,35 +2398,21 @@ def _prov_send(provisional: list, first_seen: dict, live: bool, sent: dict | Non
         mids = {c: m for c, m in (prev.get("mids") or {}).items() if c in chats and m}
         if mids and sb.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
             continue                    # flood control: zmena pod RESEND_DELTA sa neposiela
-        # demotion (plán 8.6) cez spoločný fázový kľúč (#14), v pôvodnej destinácii
-        _prov_demote_edit(sent, sb, live, notifier)
-        rows = _prov_rows(sb)
-        text = format_provisional(sb, rows, config.CURRENCY)
+        text = format_provisional(sb, config.CURRENCY)
         if not (config.TELEGRAM_TOKEN and chats):
             if mids:
                 _PROV_SENT.pop(key, None)      # chaty sa zmenili – záznam by odkazoval do nikde
             continue                     # kamene pre operátora nie sú nastavené – nič neposielať
-        rid = _prov_review_id(sb)
-        kb = review.keyboard(rid) if rid else None   # 8.7: tri tlačidlá verdiktu
         job = ("send" if not mids else "edit", key, mids or {c: None for c in chats}, text,
-               sb.profit_pct, first, (now + 3 * 3600) if live else sb.event.start.timestamp(), kb)
+               sb.profit_pct, first, (now + 3 * 3600) if live else sb.event.start.timestamp(), sb, max_age)
         if not _prov_enqueue(job):
             continue                    # fronta odmietla (plná) – neposlané sa neoznačí ako poslané
         changed += 1
-        try:
-            with PROV_HISTORY_FILE.open("a", encoding="utf-8") as fh:
-                rec = _sb_dict(sb, first)
-                rec.update(sent_at=now, reason_codes=list(getattr(sb, "reasons", None) or []))
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        except OSError:
-            log.exception("Zápis histórie neistých tipov zlyhal")
     return changed
 
 
-def _prov_reconcile(provisional: list, live: bool, sent: dict | None, notifier=None) -> None:
-    """#15: sent neistých tipov ↔ aktívne hypotézy v KAŽDOM skene (aj prázdnom). Zmiznutý tip
-    sa zavrie jednou úpravou v každom súkromnom chate; povýšenie sa označí až keď potvrdený
-    tip tej istej skupiny SKUTOČNE odišiel (rozhodnutie + odoslanie = záznam v `sent`)."""
+def _prov_reconcile(provisional: list, live: bool) -> None:
+    """Zaniknutý neistý tip zatvor. Historický záznam nie je dôkaz povýšenia."""
     if not _PROV_LOADED:
         return
     now = time.time()
@@ -2483,29 +2421,18 @@ def _prov_reconcile(provisional: list, live: bool, sent: dict | None, notifier=N
     for key, rec in list(_PROV_SENT.items()):
         if not isinstance(rec, dict) or rec.get("closed") or key in active:
             continue
+        if rec.get("live", key.startswith("prov|live|")) != live:
+            continue
         mids = {c: m for c, m in (rec.get("mids") or {}).items() if m}
         if not mids:
             _PROV_SENT.pop(key, None)      # bez ID správ niet čo zatvárať
             continue
-        # povýšenie (#15): rozhodnutie bolo potvrdené A tip naozaj odišiel – v sent je záznam
-        # ROVNAKEJ FÁZY s prekrývajúcimi sa členmi skupiny (members zapísané pri odoslaní)
-        promoted = False
-        try:
-            parts = key.split("prov|")[-1].split("|")
-            members = set((parts[1] if parts and parts[0] == "live" else parts[0]).split("+"))
-            promoted = any(bool(members & set(r.get("members") or []))
-                           for r in (sent or {}).values()
-                           if isinstance(r, dict) and r.get("mid") and bool(r.get("live")) == bool(live))
-        except (IndexError, ValueError):
-            promoted = False
-        note = (f"\n\n✅ <b>POTVRDENÉ ({datetime.now().strftime('%H:%M')})</b> – príležitosť bola povýšená "
-                "medzi potvrdené tipy; sleduj kanál s tipmi." if promoted else
-                f"\n\n🏁 <i>Neistý tip už neplatí ({datetime.now().strftime('%H:%M')}) – príležitosť skončila"
-                " (zisk preč, kurz sa zmenil alebo zápas začal).</i>")
+        note = (f"🏁 <i>Neistý tip už neplatí ({datetime.now().strftime('%H:%M')}) – historický záznam, "
+                "nestávkuj podľa neho.</i>\n\n")
         if not (config.TELEGRAM_TOKEN and chats):
             _PROV_SENT.pop(key, None)
             continue
-        body = (rec.get("text") or "") + note
+        body = note + (rec.get("text") or "")
         if not rec.get("text"):
             # bez uloženého textu by úprava vymazala správu – nemažeme, len zatvoríme záznam
             log.warning("Záver neistého tipu %s bez pôvodného textu – správa ostáva bez zmeny", key)
@@ -2513,71 +2440,8 @@ def _prov_reconcile(provisional: list, live: bool, sent: dict | None, notifier=N
             job = ("edit", "close|" + key, mids, body, rec.get("profit", 0), rec.get("first_at"), rec.get("start"))
             _prov_enqueue(job)               # #7: žiadne volanie Telegramu na vlákne skenu
         rec["closed"], rec["closed_at"] = True, now
-        rec["closing"] = "promoted" if promoted else "gone"
+        rec["closing"] = "gone"
     save_prov_sent(_PROV_SENT)
-
-
-def _prov_review_id(sb) -> int | None:
-    """Review id pre neistý tip (8.7): páru hypotézy musí zodpovedať otvorená revízia;
-    hľadá ju v registri podľa pair_key (usporiadané ID členov)."""
-    if MATCH_STORE is None:
-        return None
-    g = getattr(sb, "prov_group", None)
-    members = sorted(getattr(g, "members", None) or [sb.event.id])
-    if len(members) != 2:
-        return None
-    try:
-        row = MATCH_STORE.review_by_pair("|".join(members))
-        return row["id"] if row else None
-    except Exception:  # noqa: BLE001 – tlačidlá nesmjú zhodiť doručenie
-        return None
-
-
-def _prov_remember_review(key: str, mids: dict, text: str = "") -> None:
-    """Po doručení: chat:message_id -> review id + text (callback podľa správy nájde revíziu)."""
-    if MATCH_STORE is None:
-        return
-    try:
-        parts = key.split("prov|")[-1].split("|")
-        members = (parts[1] if parts and parts[0] == "live" else parts[0]).split("+")
-        if len(members) != 2:
-            return
-        row = MATCH_STORE.review_by_pair("|".join(sorted(members)))
-        if row:
-            from . import review as _review
-            _review.remember(mids, row["id"], key, text)
-    except Exception:  # noqa: BLE001 – tlačidlá nesmjú zhodiť doručenie
-        log.exception("Tlačidlá revízie sa nezapamätali")
-
-
-def _prov_demote_edit(sent, sb, live: bool, notifier=None) -> None:
-    """Degradácia (plán 8.6): potvrdený tip tej istej skupiny je teraz neistý – pôvodná správa sa
-    upraví s dôvodom v pôvodnej destinácii (hľadanie rovnakým fázovým kľúčom ako pri posielaní, #14)."""
-    if not isinstance(sent, dict):
-        return
-    g_ = getattr(sb, "prov_group", None)
-    canon = canonical_event_id(list(getattr(g_, "members", None) or [])) \
-        or getattr(sb.event, "canonical_id", None) or None
-    with _sent_lock:
-        _, prev_conf = _sent_lookup(sent, sb.event, live, canon)
-        if not isinstance(prev_conf, dict) or not prev_conf.get("mid") or prev_conf.get("demoted"):
-            return
-        base = prev_conf.get("text") or ""
-        if not base:
-            log.warning("Degradácia tipu: chýba pôvodný text – správa ostáva bez zmeny")
-            return
-        n_ed = _dest_notifier(notifier, prev_conf.get("dest"))
-        if n_ed is None or not hasattr(n_ed, "edit"):
-            return
-        note = (base + f"\n\n⚠️ <b>DEGRADOVANÝ na neistý tip ({datetime.now().strftime('%H:%M')})</b> – "
-                + ", ".join(reason_sk(r) for r in (getattr(sb, "reasons", None) or []))
-                + ". Príležitosť je teraz medzi neistými (operátor ju overí).")
-        try:
-            if n_ed.edit(prev_conf["mid"], note) is not False:
-                prev_conf["demoted"], prev_conf["demoted_at"] = True, time.time()
-        except Exception:  # noqa: BLE001 – degradácia nesmie zhodiť sken
-            log.exception("Degradácia tipu zlyhala")
-
 
 _PROV_DELIVERY = None
 
@@ -2605,38 +2469,43 @@ def _prov_delivery_worker(q):
     while True:
         *job, = q.get()
         kind, key, m, text, profit, first, start = job[:7]
-        kb = job[7] if len(job) > 7 else None
+        sb, max_age = job[7:] if len(job) == 9 else (None, None)
+
+        def allowed():
+            return key.startswith("close|") or (sb is not None and _publication_guard(max_age)[1](sb))
         try:
-            if kind == "send":
-                mids = {}
-                for cid in m:
-                    res = _prov_deliver_chat(cid, text, None, kb)
-                    mids[cid] = res if isinstance(res, int) and not isinstance(res, bool) else None
-            else:
-                mids = dict(m)
-                for cid, mid in m.items():
-                    if mid and _prov_deliver_chat(cid, text, mid) is False:
-                        mids[cid] = None      # úprava zlyhala (správa zmazaná) – nová správa v ďalšom skene
-            ok = [v for v in mids.values() if v]
-            if ok and not key.startswith("close|"):
-                # close| práce sú ZÁVERE NEISTÝCH tipov – záznam už je zavretý v _PROV_SENT,
-                # nesmie vzniknuť nový dedup záznam z kľúča close|…
+            closing = key.startswith("close|")
+            mids = dict(m) if kind == "edit" else {}
+            delivered = False
+            for cid, mid in m.items():
+                if not allowed():
+                    break
+                result = _prov_deliver_chat(cid, text, mid, allowed)
+                if mid:
+                    delivered |= result is not False and result is not None
+                    if result is False:
+                        mids.pop(cid, None)
+                elif isinstance(result, int) and not isinstance(result, bool):
+                    mids[cid] = result
+                    delivered = True
+            if delivered and not closing:
                 with _sent_lock:
                     _PROV_SENT[key] = {"profit": profit, "at": time.time(), "first_at": first,
-                                       "start": start, "mids": mids, "text": text}   # text: reconcile k nemu pripája poznámku
-                save_prov_sent(_PROV_SENT)   # označí sa len to, čo sa SKUTOČNE doručilo
-            if kb is not None:
-                _prov_remember_review(key, mids, text)
+                                       "start": start, "live": sb.event.live, "mids": mids, "text": text}
+                    save_prov_sent(_PROV_SENT)
+                with PROV_HISTORY_FILE.open("a", encoding="utf-8") as fh:
+                    rec = _sb_dict(sb, first)
+                    rec.update(sent_at=time.time(), reason_codes=list(sb.reasons))
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except Exception:  # noqa: BLE001 – doručenie nesmie zhodiť nič
             log.exception("Doručenie neistého tipu zlyhalo")
 
 
-def _prov_deliver_chat(cid, text, mid, markup=None):
-    """Pošle (alebo s mid upraví) správu neistého tipu v jednom chate; None/False = nezdar.
-    markup = inline klávesnica revízie (8.7) – posiela sa len pri novej správe."""
+def _prov_deliver_chat(cid, text, mid, allowed):
+    """Pošli alebo uprav správu v jednom súkromnom chate."""
     n = _prov_notifier(cid)
     try:
-        return n.edit(mid, text) if mid else n.send(text, markup=markup)
+        return send_checked(n, text, allowed, mid)
     except Exception:  # noqa: BLE001 – doručenie nesmie zhodiť sken
         log.exception("Doručenie neistého tipu v chate %s zlyhalo", cid)
         return False
@@ -2716,13 +2585,13 @@ def _close_stale_sent(sent: dict, notifier, live: bool, active_keys: set | None 
         body = rec.get("text")
         if not body or not hasattr(notifier, "edit"):
             continue                     # bez pôvodného textu (starý záznam) nezatváraj – nemaž tip
-        note = (f"\n\n🏁 <i>TIP UŽ NEPLATÍ ({datetime.now().strftime('%H:%M')}) – príležitosť skončila"
-                " (zisk preč, kurz sa zmenil alebo zápas začal). Nastavuj len podľa pôvodných kurzov.</i>")
+        note = (f"🏁 <i>TIP UŽ NEPLATÍ ({datetime.now().strftime('%H:%M')}) – historický záznam, "
+                "nestávkuj podľa neho.</i>\n\n")
         with _sent_lock:
             if rec.get("closed"):
                 continue
             rec["closed"], rec["closed_at"] = True, now
-        if notifier.edit(mid, body + note) is False:
+        if notifier.edit(mid, note + body) is False:
             log.warning("Záverečná úprava tipu %s sa nepodarila – viac to neskúšam", mid)
         done.add(mid)                    # #3: jedna záverečná úprava na jedno ID správy (aj po JSON round-trip)
 
@@ -2767,7 +2636,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     if MATCH_STORE:
         _safe(_store_expire, _PROV_EVENTS, live)
     ov = _store_cycle()
-    resolution = _resolve(pair_sources, live, ov, MATCH_STORE)   # D1/D2 + tier 2 register (WP2.B1)
+    evidence = evidence_snapshot()
+    resolution = _resolve(pair_sources, live, ov, evidence)
+    age = (config.LIVE_MAX_AGE_SEC if live else config.MAX_ODDS_AGE_MIN * 60) or None
+    _, publishable = _publication_guard(age)
     events, prov_groups = resolution.confirmed, resolution.provisional
     _tipsport_prefer_web(events)
     market_events = None
@@ -2830,7 +2702,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                        books=config.MY_BOOKS or None)
         surebets = ops.confirmed
         store_diag = _store_record(resolution, _PROV_EVENTS)   # WP2.B2: revízie + write-behind (PRED odoslaním – prvé tlačidlá)
-        _prov_send(ops.provisional, first_seen, True, sent, notifier)   # LIVE neisté tipy: chat operátora
+        ops.provisional[:] = [sb for sb in ops.provisional if publishable(sb)]
+        _prov_send(ops.provisional, first_seen, True)
     else:
         if feed is not None:
             try:                               # čerstvé detaily zápasov Bet365 (overenie / predstih)
@@ -2881,9 +2754,12 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             surebets = _verify_ingest(surebets, lambda: compute())
         _safe(_track, events, False)                  # po overení Bet365 = najčerstvejšie kurzy
         store_diag = _store_record(resolution, _PROV_EVENTS)   # WP2.B2: revízie + write-behind (PRED odoslaním – prvé tlačidlá)
-        _prov_send(ops.provisional, first_seen, False, sent, notifier)   # neisté tipy: chat operátora
+        ops.provisional[:] = [sb for sb in ops.provisional if publishable(sb)]
+        _prov_send(ops.provisional, first_seen, False)
     if engine is not None:
         engine.sweep()                         # zápasy, ktoré tento sken nepoužil, z pamäte von
+    _, publishable = _publication_guard(age)
+    surebets = [sb for sb in surebets if publishable(sb)]
 
     # Na jeden zápas jedna správa: najlepší surebet + zoznam ďalších čiar
     by_event: dict[str, list] = {}
@@ -2915,26 +2791,11 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         best = group[0]
         if silent and config.PRIVATE_BOOKS:
             _private_send(group, live)         # 13. 11.: Stake len súkromne (vlastná deduplikácia)
-        # Deduplikácia podľa zápasu (nie čiary): znova poslať len keď zisk vzrastie o RESEND_DELTA.
-        # Menový kľúč zápasu ostáva ako záložný (old_key): nájdu sa aj záznamy odoslané pred WP1.7
-        # a jeho alias sa prepíše, aby jeden zápas nemal dva aktívne kľúče.
-        if live:
-            old_key = f"live|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.date()}"
-        else:
-            old_key = f"{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
-        if silent:
-            old_key = "silent|" + old_key
-        # WP1.7: stabilný kľúč z ID Bet365/Tipsportu je nezávislý od poradia zdrojov – mená/čas
-        # zlúčeného zápasu berie prvý zdroj a tie sa medzi skenmi menia.
-        # #4: fáza (live|) a viditeľnosť (silent|) patria do každého tvaru kľúča; kanonické ID
-        # skupiny kľúčom odoslaného tipu nie je (dva zápasy bez refov by sa zlúčili do jedného).
-        stable = _stable_ekey(best.event, live)
-        base = stable[len("live|"):] if live and stable.startswith("live|") else (stable or None)
-        ekey = ("silent|" if silent else "") + ("live|" if live else "") + base if base else old_key
-        active_ekeys.update((ekey, old_key))   # L2: tip v tomto skene stále platí – nezatvára sa
+        ekey = ("silent|" if silent else "") + ("live|" if live else "") + delivery_id(best)
+        # Staré (neoverené) kľúče nesmú oživiť alebo aktualizovať pôvodný tip.
+        active_ekeys.add(ekey)
         with _sent_lock:
-            prev = sent.get(ekey) or sent.get(old_key) or _prev_by_refs(sent, ekey) \
-                or _prev_by_refs(sent, old_key)
+            prev = sent.get(ekey)
         # Už odoslaný tip: znova len pri zlepšení o RESEND_DELTA (malé -> úprava správy, veľké RESEND_BIG -> nová správa);
         # 10. 11. 2026 (používateľ): keď tip stále platí, ale zisk klesol -> prepísať pôvodnú správu na nový zisk a vklady.
         what = _resend_decision(prev, best.profit_pct, live, silent, time.time())
@@ -2942,7 +2803,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             continue
         drop_edit, edit_mid = what == "drop", (prev["mid"] if what in ("drop", "edit") else None)
         # LIVE: poslať až keď surebet vydrží aspoň LIVE_CONFIRM_SEC (2 skeny) – nie kurz, čo len zablikal
-        if live and time.time() - first_seen.get(_evkey(best.event) or best.key, time.time()) < config.LIVE_CONFIRM_SEC:
+        if live and time.time() - first_seen.get(_timer_key(best), time.time()) < config.LIVE_CONFIRM_SEC:
             continue
         # PREMATCH: kurz stávkovky z BOOKMAKERS starší ako INGEST_MAX_SEND_AGE_SEC neposielať – overí ho ďalší sken
         if not live and config.INGEST_MAX_SEND_AGE_SEC and config.BOOKMAKERS and any(
@@ -2962,10 +2823,10 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             if not silent:
                 _blocked("starý Bet365", best)
             if not silent and _HIGH_SKIP.get("age|" + best.key, 0) < time.time() - 300:
-                _HIGH_SKIP["age|" + best.key] = time.time()
-                age = max(time.time() - l.updated for l in best.legs if l.bookmaker == "Bet365" and l.updated)
+                _HIGH_SKIP["age|" + best.key, 0] = time.time()
+                age_min = max(time.time() - l.updated for l in best.legs if l.bookmaker == "Bet365" and l.updated)
                 log.info("Starý Bet365: %s – %s %s %.2f %% neodoslaný (kurz %.0f min)",
-                         best.event.home, best.event.away, best.market, best.profit_pct, age / 60)
+                         best.event.home, best.event.away, age_min)
             continue
         # Bet365 kurz, ktorý nevieme overiť čerstvým detailom (volejbal, chýba vek kurzu) býva z výpisu líg
         # 20–40 min starý – 8. 11. volejbal Himeji: v tipe 1.7273, na Bet365 už 1.44. Taký tip neposielať.
@@ -3041,26 +2902,37 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 continue
         notes = verify_note + b365_note + b365_web
         alts = _extras_data(best, live)
+        _, publishable = _publication_guard(age)
+        if not publishable(best):
+            active_ekeys.discard(ekey)
+            continue
+        group = [best] + [sb for sb in group[1:] if publishable(sb)]
+        alts = [(title, sb) for title, sb in alts if publishable(sb)]
         header = ""
         if not silent and edit_mid and hasattr(notifier, "edit"):
             header = (f"🔻 <i>zisk klesol {datetime.now().strftime('%H:%M')} – kurz sa zmenil (predtým {prev['profit']:.2f} %), "
                       f"vklady sú prepočítané</i>\n" if drop_edit else
                       f"🔄 <i>aktualizované {datetime.now().strftime('%H:%M')} (predtým {prev['profit']:.2f} %)</i>\n")
         text, tip_parts = _build_tip(best, group, live, notes, notifier, prefix=header, alts=alts)
+        def allowed():
+            return _publication_guard(age)[1](*group, *(sb for _, sb in alts))
+
         if silent:
-            res = True                 # len história a sledovanie, bez Telegramu
+            res = allowed()            # len história a sledovanie, bez Telegramu
         elif edit_mid and hasattr(notifier, "edit"):
-            res = notifier.edit(edit_mid, text) and edit_mid
+            res = send_checked(notifier, text, allowed, edit_mid) and edit_mid
             if not res and drop_edit:
                 continue                   # pokles sa novou správou neposiela
             if not res:                    # pôvodná správa zmazaná / nedá sa upraviť -> poslať novú
                 log.warning("Úprava správy %s zlyhala – posielam novú", edit_mid)
                 edit_mid = None
-                res = notifier.send(text)
+                res = send_checked(notifier, text, allowed)
         else:
-            res = notifier.send(text)
+            res = send_checked(notifier, text, allowed)
         ok = res is not False and res is not None
         if not ok:
+            if not allowed():
+                active_ekeys.discard(ekey)
             log.error("Notifikácia sa NEodoslala: %s – %s", best.event.home, best.event.away)
             continue               # nezapísať ako odoslané – skúsi sa znova v ďalšom skene
         _calc_register(notifier, res, tip_parts, best, live, silent)
@@ -3071,15 +2943,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                           "mid": res if isinstance(res, int) and not isinstance(res, bool) else None,
                           "text": text,
                           "live": bool(live),                 # #3: fáza+cieľ patria do záznamu,
-                          "dest": getattr(notifier, "chat_id", None) or "console",
-                          "members": list(getattr(best.event, "members", None) or [])}   # #15: povýšenie neistého tipu
-            # Uložiť aj pod záložným kľúčom (mená + čas). 9. 11. Barrientos/Gomez prišiel 2× (22:19 a 22:49, 3,52 %):
-            # prvý raz mal Bet365 ID zápasu (stabilný kľúč), po reštarte servera ešte nie (detail Bet365 nenačítaný) ->
-            # hľadal sa len záložný kľúč, ktorý uložený nebol.
-            # #3: alias (old_key) je migrácia – zápis sa dá nájsť aj po reštarte, keď detail
-            # Bet365/Tipsportu ešte nevrátil ID; _close_stale_sent ho zhltnú (jeden záznam = jedna úprava).
-            if old_key != ekey:
-                sent[old_key] = sent[ekey]
+                          "dest": getattr(notifier, "chat_id", None) or "console"}
+            # Historické záznamy zostávajú v súbore, ale nededia novú identitu.
         new += 1
         if not silent:
             _BLOCK["tg"] = _BLOCK.get("tg", 0) + 1     # do Telegramu naozaj (bez tichých)
@@ -3094,10 +2959,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             log.exception("Zápis histórie zlyhal")
-    # #15: zosúlaď neisté sent s aktívnymi hypotézami PO odoslaní potvrdených tipov – zatvorí
-    # zmiznuté a povýšené označí v správnom poradí (rozhodnutie + odoslanie najprv).
+    # Zatvor príležitosti, ktoré už bránou publikovania neprejdú.
     try:
-        _prov_reconcile(ops.provisional, live, sent, notifier)
+        _prov_reconcile(ops.provisional, live)
     except Exception:  # noqa: BLE001 – zosúlaženie nesmie zhodiť sken
         log.exception("Zosúlaženie neistých tipov zlyhalo")
     # L2: odoslaný tip, ktorého príležitosť skončila (zisk preč / noha zmizla / zápas začal) –
@@ -3114,7 +2978,7 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     if market_events is not None:
         try:
             from . import regional
-            new += regional.scan(market_events, notifier, sent, _sent_lock)
+            new += regional.scan(market_events, notifier, sent, _sent_lock, publication_guard=_publication_guard)
         except Exception:  # noqa: BLE001 – trhy nesmú zastaviť hlavný sken
             log.exception("Sken regionálnych trhov zlyhal")
     log.info("%sZápasov: %d, surebetov: %d, nových správ: %d", "LIVE " if live else "",
@@ -3130,6 +2994,9 @@ def scan_once(providers, notifier, sent: dict[str, dict],
             save_sent(sent)
 
     now = time.time()
+    evidence, publishable = _publication_guard(age)
+    surebets = [sb for sb in surebets if publishable(sb)]
+    ops.provisional[:] = [sb for sb in ops.provisional if publishable(sb)]
     current = {sb.key for sb in surebets}
     # #5: časovače LIVE potvrdenia sa SEJÚ a UCHOVÁVAJÚ pre aktívne príležitosti oboch tried
     # (prov aj confirmed) – kľúčované príležitosti (zápas+trh+nohy), nielen zápasu.
@@ -3139,8 +3006,6 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     for sb in surebets:
         first_seen.setdefault(sb.key, now)
         first_seen.setdefault(_timer_key(sb), now)          # #5: aj confirmed časovač príležitosti
-        if sb.event.canonical_id:
-            first_seen.setdefault(sb.event.canonical_id, first_seen[sb.key])   # LIVE oneskorenie podľa zápasu (WP1.7)
     for sb in ops.provisional or []:
         first_seen.setdefault(_timer_key(sb), now)          # #5: prov časovač sa drží, kým je príležitosť aktívna
     if not live and feed is not None:          # 11. 11.: denný prehľad do verejného uvítacieho kanála
@@ -3178,6 +3043,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
                 if not live and config.MATCH_INCREMENTAL and _MATCH_MEMO else None,
             },
             "events": len(events), "surebets_count": len(surebets), "new_messages": new,
+            "identity_registry_revision": evidence.revision,
+            "identity_decisions": resolution.decisions[:200],
             "hybrid": _safe(hybrid_stats) if not live else {"enabled": False},
             "bet365_chrome": _safe(bet365_chrome_stats) if not live else {"enabled": False},
             "sources": [{"name": getattr(p, "name", type(p).__name__), "events": len(src)}
@@ -3211,13 +3078,21 @@ def scan_once(providers, notifier, sent: dict[str, dict],
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--demo", action="store_true", help="ukážkové dáta, bez API")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--demo", action="store_true", help="ukážkové dáta, bez API")
     ap.add_argument("--once", action="store_true", help="jedno skenovanie a koniec")
-    ap.add_argument("--live-once", action="store_true", help="jeden LIVE sken a koniec")
+    mode.add_argument("--live-once", action="store_true", help="jeden LIVE sken a koniec")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-    notifier = build_notifier()
+    demo_dir = None
+    if args.demo:
+        from tempfile import TemporaryDirectory
+        from .providers.demo import configure_registry
+
+        demo_dir = TemporaryDirectory(prefix="surebet-demo-registry-")
+        config.MATCH_STORE_FILE = configure_registry(demo_dir.name)
+    notifier = ConsoleNotifier() if args.demo else build_notifier()
     store_open()   # WP2.B2: register podľa MATCH_STORE (health do state.json)
     if not (args.demo or args.once or args.live_once):
         try:
@@ -3286,6 +3161,8 @@ def main():
     if args.once:
         _diag_tick()   # jednorazový beh: diagnostiky hneď (trvalý režim: vlastné vlákno, WP4.2)
     store_close()   # jednorazový beh: register sa korektne zavrie (flush WAL)
+    if demo_dir is not None:
+        demo_dir.cleanup()
 
 
 if __name__ == "__main__":

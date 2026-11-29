@@ -28,6 +28,8 @@ import shutil
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import identity as _identity
@@ -111,6 +113,31 @@ _SCHEMA = [
       PRIMARY KEY(sport, na, nb, pair_key))""",
 ]
 
+# Overené scoped identity (evidence_snapshot). Rodiny 'participant' (presne
+# normalizované natívne meno, normalizuje volajúci), 'competition' (natívne ID
+# súťaže) a 'external' (presný namespaced odkaz, napr. 'sportradar:123').
+# Kandidáti sú len návrhy: nikdy neaktualizujú overené riadky.
+_REGISTRY_SCHEMA = [
+    """CREATE TABLE verified_binding(
+      kind TEXT NOT NULL CHECK(kind IN ('participant','competition','external')),
+      bookmaker TEXT NOT NULL, source TEXT NOT NULL, sport TEXT NOT NULL,
+      native TEXT NOT NULL, canonical TEXT NOT NULL, confidence REAL,
+      provenance TEXT NOT NULL, author TEXT NOT NULL,
+      verified_at REAL NOT NULL, valid_until REAL, revoked_at REAL,
+      revoke_author TEXT, revoke_reason TEXT,
+      PRIMARY KEY(kind, bookmaker, source, sport, native))""",
+    """CREATE TABLE identity_candidate(
+      kind TEXT NOT NULL CHECK(kind IN ('participant','competition','external')),
+      bookmaker TEXT NOT NULL, source TEXT NOT NULL, sport TEXT NOT NULL,
+      native TEXT NOT NULL, canonical TEXT NOT NULL, evidence_json TEXT,
+      first_seen REAL NOT NULL, last_seen REAL NOT NULL, hits INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(kind, bookmaker, source, sport, native, canonical))""",
+]
+_SCHEMA = _SCHEMA + _REGISTRY_SCHEMA
+_REGISTRY_VER = len(_SCHEMA) - len(_REGISTRY_SCHEMA)   # ver < toto: tabuľky ešte neexistujú
+
+VERIFIED_KINDS = ("participant", "competition", "external")
+
 
 class SchemaTooNew(RuntimeError):
     """Register má novšiu schému, než tento kód pozná – zdravý súbor sa
@@ -150,6 +177,329 @@ def open_default() -> "MatchStore | None":
     """Register podľa MATCH_STORE=1, inak None (integrácia do resolvera)."""
     from . import config as cfg
     return MatchStore() if cfg.MATCH_STORE else None
+
+
+# ---------- overené scoped identity: read-only snapshot (oba procesy) ----------
+
+@dataclass(frozen=True, slots=True)
+class EvidenceRecord:
+    """Jeden explicitne overený scoped binding. `active` je odvodené od now
+    snapshotu (revokácia / valid_until), takže aj hash/version sa mení pri
+    revokácii a expirácii. `canonical` je presne to, čo overil človek."""
+    kind: str
+    bookmaker: str
+    source: str
+    sport: str
+    native: str
+    canonical: str
+    confidence: float
+    provenance: str
+    author: str
+    verified_at: float
+    valid_until: float | None
+    revoked_at: float | None
+    active: bool
+
+    @property
+    def version(self) -> str:
+        raw = json.dumps([self.kind, self.bookmaker, self.source, self.sport, self.native,
+                          self.canonical, self.confidence, self.provenance, self.author,
+                          self.verified_at, self.valid_until, self.revoked_at, self.active],
+                         ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha1(raw.encode()).hexdigest()
+
+
+class EvidenceSnapshot:
+    """Nemenný obraz registra pre jeden resolver cyklus. `denied` sú operátorské
+    zákazy párov (scope 'pair', verdikt 'different'), aby ich rechecky videli aj
+    pri MATCH_STORE=0. Pri `available=False` je register nečitateľný/novší/poškodený
+    – volajúci nesmie prázdne `denied` čítať ako 'žiadne zákazy' (fail closed)."""
+    __slots__ = ("at", "available", "records", "denied", "revision", "_index", "_external")
+
+    def __init__(self, at: float, available: bool, records: tuple[EvidenceRecord, ...],
+                 denied: frozenset[str]):
+        self.at = at
+        self.available = available
+        self.records = records
+        self.denied = denied
+        self.revision = _registry_revision(available, records, denied)
+        self._index = {(r.kind, r.bookmaker, r.source, r.sport, r.native): r for r in records}
+        self._external: dict[str, set[str]] = {}
+        for r in records:
+            if r.kind == "external" and ":" in r.native:
+                self._external.setdefault(r.canonical, set()).add(r.native.partition(":")[2])
+
+    def lookup(self, kind: str, bookmaker: str, source: str, sport: str,
+               native: str) -> EvidenceRecord | None:
+        """Presná zhoda kľúčov (žiadna normalizácia ani fallback na legacy
+        aliasy). Tombstone (neaktívny riadok) sa vracia tiež – chýba = None."""
+        return self._index.get((kind, bookmaker, source, sport, native))
+
+    def external_values(self, anchors) -> set[str]:
+        return {raw for kind, key in anchors if kind == "external" for raw in self._external.get(key, ())}
+
+    def __repr__(self) -> str:
+        return (f"EvidenceSnapshot(at={self.at!r}, available={self.available!r}, "
+                f"records={len(self.records)}, denied={len(self.denied)}, "
+                f"revision={self.revision!r})")
+
+
+_UNAVAILABLE_REV = hashlib.sha1(b"unavailable").hexdigest()
+_EVIDENCE_READERS = threading.local()
+
+
+def _close_evidence_reader() -> None:
+    reader = getattr(_EVIDENCE_READERS, "reader", None)
+    if reader is not None:
+        del _EVIDENCE_READERS.reader
+        reader[1].close()
+
+
+def _registry_revision(available: bool, records: tuple[EvidenceRecord, ...],
+                       denied: frozenset[str]) -> str:
+    """Deterministická revízia: zoradené verzie overených riadkov (vrátane
+    neaktívnych/expirovaných) + zákazy párov. Kandidáti ani čas snapshotu do
+    revízie nevstupujú; zmena platnosti (expirácia) áno."""
+    if not available:
+        return _UNAVAILABLE_REV
+    payload = "\x1f".join(sorted(r.version for r in records)) + "\x1e" + "\x1f".join(sorted(denied))
+    return hashlib.sha1(payload.encode()).hexdigest()
+
+
+def evidence_snapshot(path: str | os.PathLike | None = None, *,
+                      now: float | None = None) -> EvidenceSnapshot:
+    """Read-only obraz overeného registra; nezávisí od MATCH_STORE a nikdy
+    nemigruje ani nezapisuje. Chýbajúci súbor aj schéma bez registra sú
+    nedostupné (fail closed) – registrácia vyžaduje explicitný init/migráciu,
+    aby vymazanie súboru potichu nezapojilo statické kotvy ani nezmazalo
+    zákazy. Nečitateľný/poškodený/novší súbor alebo poškodený riadok = tiež
+    unavailable, nikdy výnimka."""
+    from . import config as cfg
+    at = time.time() if now is None else float(now)
+    unavailable = EvidenceSnapshot(at, False, (), frozenset())
+    f = Path(path) if path is not None else Path(cfg.MATCH_STORE_FILE)
+    try:
+        f = f.resolve()
+        marker = Path(str(f) + RECOVERY_MARKER_SUFFIX)
+        if marker.exists():
+            _close_evidence_reader()
+            return unavailable
+        st = f.stat()
+        file_id = (f, st.st_dev, st.st_ino)
+        reader = getattr(_EVIDENCE_READERS, "reader", None)
+        if reader is None or reader[0] != file_id:
+            _close_evidence_reader()
+            c = sqlite3.connect(f.as_uri() + "?mode=ro", uri=True, timeout=5.0)
+            c.row_factory = sqlite3.Row
+            reader = [file_id, c, None, None, None]
+            _EVIDENCE_READERS.reader = reader
+        else:
+            c = reader[1]
+        version = c.execute("PRAGMA data_version").fetchone()[0]
+        snap, until = reader[3], reader[4]
+        if snap is None or version != reader[2] or at < snap.at or at >= until:
+            # data_version platí pre toto spojenie. Čítaj ho pred transakciou, aby súbežný
+            # commit nanajvýš vyvolal nadbytočné ďalšie čítanie, nie znovupoužitie starej snímky.
+            with c:
+                c.execute("BEGIN")
+                ver = c.execute("PRAGMA user_version").fetchone()[0]
+                if not isinstance(ver, int) or not _REGISTRY_VER <= ver <= len(_SCHEMA):
+                    return unavailable
+                denied = frozenset(r[0] for r in c.execute(
+                    "SELECT scope_key FROM override WHERE scope='pair' "
+                    "AND verdict='different' AND revoked_at IS NULL"))
+                records = tuple(_evidence_record(r, at) for r in c.execute("SELECT * FROM verified_binding"))
+            snap = EvidenceSnapshot(at, True, records, denied)
+            until = min((r.valid_until for r in records if r.active and r.valid_until is not None),
+                        default=float("inf"))
+            reader[2:] = version, snap, until
+        current = f.stat()
+        if marker.exists() or (current.st_dev, current.st_ino) != file_id[1:]:
+            _close_evidence_reader()
+            return unavailable
+        return snap
+    except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, IndexError):
+        _close_evidence_reader()
+        return unavailable
+
+
+def _evidence_record(r: sqlite3.Row, at: float) -> EvidenceRecord:
+    return EvidenceRecord(
+        r["kind"], r["bookmaker"], r["source"], r["sport"], r["native"], r["canonical"],
+        1.0 if r["confidence"] is None else float(r["confidence"]),
+        r["provenance"], r["author"], r["verified_at"], r["valid_until"], r["revoked_at"],
+        r["revoked_at"] is None and (r["valid_until"] is None or at < r["valid_until"]))
+
+
+_CAND_SEEN: OrderedDict = OrderedDict()   # (abs cesta, kľúč) – v procese sa ten istý návrh nezapisuje dvakrát
+_CAND_SEEN_MAX = 4096
+_CAND_REJECT: dict[str, tuple] = {}   # abs cesta -> pečiatka registra bez aktuálnej schémy
+
+
+def _store_stamp(f: Path) -> tuple:
+    """Pečiatka súboru vrátane WAL (migrácia sa do hlavného súboru dostane až
+    checkpointom); zmena = znovu overiť schému."""
+    out = []
+    for p in (f, Path(str(f) + "-wal")):
+        try:
+            st = p.stat()
+            out.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append((0, 0))
+    return tuple(out)
+
+
+def note_candidate(path: str | os.PathLike | None = None, *, kind: str, bookmaker: str,
+                   source: str, sport: str, native: str, canonical: str,
+                   evidence: dict | None = None) -> int:
+    """Návrh kandidáta do existujúceho registra (proposal-only). Nezapisuje do
+    `verified_binding`, nemigruje a nič nevytvára: bez súboru alebo bez
+    aktuálnej schémy vráti 0 (zamietnutie sa pamätá, kým sa súbor nezmení, aby
+    sa SQLite neotváral pre každý ďalší návrh). Vhodné aj pre resolver pri
+    MATCH_STORE=0."""
+    _validate_binding(kind, bookmaker, source, sport, native, canonical)
+    from . import config as cfg
+    f = Path(path) if path is not None else Path(cfg.MATCH_STORE_FILE)
+    if not f.exists():
+        return 0
+    resolved = str(f.resolve())
+    stamp = _store_stamp(f)
+    if _CAND_REJECT.get(resolved) == stamp:
+        return 0
+    key = (resolved, kind, bookmaker, source, sport, native, canonical)
+    if key in _CAND_SEEN:
+        _CAND_SEEN.move_to_end(key)
+        return 0
+    now = time.time()
+    where = ("kind=? AND bookmaker=? AND source=? AND sport=? AND native=? AND canonical=?",
+             (kind, bookmaker, source, sport, native, canonical))
+    try:
+        c = sqlite3.connect(resolved, timeout=cfg.MATCH_STORE_BUSY_MS / 1000.0,
+                            isolation_level=None)
+        try:
+            c.execute(f"PRAGMA busy_timeout={int(cfg.MATCH_STORE_BUSY_MS)}")
+            if c.execute("PRAGMA user_version").fetchone()[0] != len(_SCHEMA):
+                _reject_candidate_store(resolved, stamp)
+                return 0                    # migruje len CLI/MatchStore, nikdy resolver
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute(f"SELECT hits FROM identity_candidate WHERE {where[0]}", where[1]).fetchone()
+            if row is None:
+                c.execute("INSERT INTO identity_candidate(kind, bookmaker, source, sport, native, "
+                          "canonical, evidence_json, first_seen, last_seen, hits) "
+                          "VALUES(?,?,?,?,?,?,?,?,?,1)",
+                          (kind, bookmaker, source, sport, native, canonical,
+                           json.dumps(evidence, ensure_ascii=False) if evidence else None,
+                           now, now))
+                hits = 1
+            else:
+                c.execute("UPDATE identity_candidate SET last_seen=?, hits=hits+1, "
+                          "evidence_json=COALESCE(?, evidence_json) WHERE " + where[0],
+                          (now, json.dumps(evidence, ensure_ascii=False) if evidence else None,
+                           *where[1]))
+                hits = int(row[0]) + 1
+            MatchStore._audit(c, f"candidate:{kind}:{bookmaker}:{source}:{sport}:{native}",
+                              "candidate", canonical)
+            c.execute("COMMIT")
+        finally:
+            c.close()
+    except sqlite3.OperationalError as e:   # chýbajúca tabuľka = staršia schéma, nie lock
+        if "no such table" in str(e).lower() or "no column" in str(e).lower():
+            _reject_candidate_store(resolved, stamp)
+        return 0
+    except sqlite3.Error:
+        return 0                            # register práve migruje/zamyká – návrh sa stratí
+    _CAND_SEEN[key] = None
+    if len(_CAND_SEEN) > _CAND_SEEN_MAX:
+        _CAND_SEEN.popitem(last=False)
+    return hits
+
+
+def _reject_candidate_store(path: str, stamp: tuple) -> None:
+    _CAND_REJECT[path] = stamp
+    if len(_CAND_REJECT) > 64:
+        _CAND_REJECT.pop(next(iter(_CAND_REJECT)))
+
+
+def _validate_binding(kind: str, *parts: str) -> None:
+    if kind not in VERIFIED_KINDS:
+        raise ValueError(f"neplatný druh identity: {kind!r}")
+    for value in parts:
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"prázdny identitný kľúč: {value!r}")
+
+
+# ---------- obnova poškodeného registra: trvalý fail-closed marker ----------
+
+RECOVERY_MARKER_SUFFIX = ".recovery-required"
+
+
+def recovery_marker(path: str | os.PathLike | None = None) -> Path:
+    """Cesta trvalého markeru obnovy registra (vedľa SQLite súboru)."""
+    from . import config as cfg
+    f = Path(path) if path is not None else Path(cfg.MATCH_STORE_FILE)
+    return Path(str(f) + RECOVERY_MARKER_SUFFIX)
+
+
+def recovery_blocked(path: str | os.PathLike | None = None) -> bool:
+    """Po akejkoľvek obnove/posunutí poškodeného registra je register
+    nedostupný, kým ho človek explicitne nepotvrdí cez CLI."""
+    return recovery_marker(path).exists()
+
+
+def _write_recovery_marker(f: Path, detail: dict) -> bool:
+    """Atomicky zapíše marker; volá sa PRED posunom/obnovou, aby obnova nikdy
+    nevzkriesila odvolané dôkazy. Pri zlyhaní zápisu sa obnova nesmie vykonať."""
+    target = Path(str(f) + RECOVERY_MARKER_SUFFIX)
+    tmp = Path(str(target) + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(detail, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+        return True
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        return False
+
+
+def acknowledge_recovery(path: str | os.PathLike | None = None, *, author: str,
+                         reason: str) -> bool:
+    """Explicitné a auditované potvrdenie obnovy: najprv audit do aktuálneho
+    registra, až potom odstránenie markeru. Init ani štart ho nikdy nerušia."""
+    if not isinstance(author, str) or not author.strip() \
+            or not isinstance(reason, str) or not reason.strip():
+        raise ValueError("author aj reason musia byť neprázdne")
+    marker = recovery_marker(path)
+    if not marker.exists():
+        return False
+    from . import config as cfg
+    f = Path(path) if path is not None else Path(cfg.MATCH_STORE_FILE)
+    if not f.exists():
+        raise RuntimeError(f"register neexistuje ({f}) – najprv init/migrácia")
+    try:
+        marker_info = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        marker_info = {}
+    try:
+        c = sqlite3.connect(str(f), timeout=cfg.MATCH_STORE_BUSY_MS / 1000.0,
+                            isolation_level=None)
+        try:
+            c.execute(f"PRAGMA busy_timeout={int(cfg.MATCH_STORE_BUSY_MS)}")
+            if c.execute("PRAGMA user_version").fetchone()[0] != len(_SCHEMA):
+                raise RuntimeError("register nemá aktuálnu schému – najprv init/migrácia")
+            c.execute("BEGIN IMMEDIATE")
+            MatchStore._audit(c, "store", "recovery_ack",
+                              f"{author}: {reason} "
+                              f"[why={marker_info.get('why')}; "
+                              f"restored={marker_info.get('restored_from')}]")
+            c.execute("COMMIT")
+        finally:
+            c.close()
+    except sqlite3.Error as e:
+        raise RuntimeError(f"audit obnovy zlyhal: {e}") from e
+    marker.unlink(missing_ok=True)
+    return True
 
 
 class MatchStore:
@@ -332,13 +682,22 @@ class MatchStore:
 
     def _recover(self, why: str) -> bool:
         """Poškodený register presunieme bokom (nikdy nemaž), obnovíme poslednú
-        použiteľnú zálohu. Zálohy sa nemažú; o udalosti sa audituje po obnove."""
+        použiteľnú zálohu. Trvalý marker obnovy sa zapíše PRED posunom/obnovou,
+        takže snapshot je nedostupný, kým ho človek explicitne nepotvrdí (CLI
+        recovery-ack); obnova tak nikdy ticho nevzkriesi odvolané dôkazy."""
         if not os.path.exists(self._file):
             self._pending_audit = [("store", "recover_no_file", why)]
             return False                      # súbor neexistuje: netreba nič presúvať
+        marker = {"at": time.time(), "why": why, "db": str(self._file)}
+        if not _write_recovery_marker(self._file, marker):
+            self.health["warning"] = f"obnova zablokovaná: marker sa nepodarilo zapísať ({why})"
+            self._pending_audit = [("store", "recovery_marker_failed", why)]
+            return False                      # bez markeru sa nič neposúva ani neobnovuje
         aside = self._move_aside(self._file)
         self.health["moved_aside"] = str(aside)
         events: list[tuple] = [("store", "moved_aside", f"{aside}: {why}")]
+        marker.update(moved_aside=str(aside))
+        _write_recovery_marker(self._file, marker)
         for b in self._backups():
             tmp = Path(str(self._file) + ".restore.tmp")
             try:
@@ -352,12 +711,16 @@ class MatchStore:
                 # záloha je kompletný obraz vrátane -wal? Nie: copyfile len jedného
                 # súboru; WAL sa do zálohy zalomil checkpointom pri backup().
                 self.health["restored_from"] = str(b)
+                marker.update(restored_from=str(b))
+                _write_recovery_marker(self._file, marker)
                 events.append(("store", "restored", str(b)))
                 self._pending_audit = events
                 return True
             except (OSError, sqlite3.Error) as e:
                 tmp.unlink(missing_ok=True)
                 events.append(("store", "restore_failed", f"{b}: {e}"))
+        marker["restore_failed"] = True
+        _write_recovery_marker(self._file, marker)
         self._pending_audit = events
         return False
 
@@ -1152,6 +1515,91 @@ class MatchStore:
         self._own_commit()
         return True
 
+    # ---------- overené scoped identity: zápisy (CLI / revízor) ----------
+
+    def record_verified_binding(self, kind: str, bookmaker: str, source: str, sport: str,
+                                native: str, canonical: str, *, provenance: str,
+                                author: str, confidence: float = 1.0,
+                                valid_until: float | None = None) -> None:
+        """Explicitne overené viazanie (provenance + autor sú povinné – žiadne
+        auto-promotion). Opakované overenie aktualizuje riadok a zruší revokáciu;
+        audit a zápis sú v jednej transakcii."""
+        _validate_binding(kind, bookmaker, source, sport, native, canonical)
+        if not isinstance(provenance, str) or not provenance.strip():
+            raise ValueError("provenance overeného viazania musí byť neprázdna")
+        if not isinstance(author, str) or not author.strip():
+            raise ValueError("autor overeného viazania musí byť neprázdny")
+        if valid_until is not None and not isinstance(valid_until, (int, float)):
+            raise ValueError("valid_until musí byť číslo alebo None")
+        self._require_writable()
+        if self.health.get("schema", len(_SCHEMA)) < len(_SCHEMA):
+            raise RuntimeError("register nie je zmigrovaný – spustite identity_registry_cli init")
+        now = time.time()
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("""INSERT INTO verified_binding(kind, bookmaker, source, sport, native,
+                         canonical, confidence, provenance, author, verified_at, valid_until)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                         ON CONFLICT(kind, bookmaker, source, sport, native) DO UPDATE SET
+                         canonical=excluded.canonical, confidence=excluded.confidence,
+                         provenance=excluded.provenance, author=excluded.author,
+                         verified_at=excluded.verified_at, valid_until=excluded.valid_until,
+                         revoked_at=NULL, revoke_author=NULL, revoke_reason=NULL""",
+                      (kind, bookmaker, source, sport, native, canonical, float(confidence),
+                       provenance, author, now, valid_until))
+            self._audit(c, f"identity:{kind}:{bookmaker}:{source}:{sport}:{native}", "verify",
+                        f"{author}: {provenance} -> {canonical}")
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        self._own_commit()
+
+    def revoke_verified_binding(self, kind: str, bookmaker: str, source: str, sport: str,
+                                native: str, *, author: str, reason: str = "") -> bool:
+        """Zruší platnosť viazania; riadok ostáva ako tombstone (audit v tej istej
+        transakcii). Vráti False, ak aktívne viazanie neexistuje."""
+        _validate_binding(kind, bookmaker, source, sport, native)
+        if not isinstance(author, str) or not author.strip():
+            raise ValueError("autor revokácie musí byť neprázdny")
+        self._require_writable()
+        if self.health.get("schema", len(_SCHEMA)) < len(_SCHEMA):
+            raise RuntimeError("register nie je zmigrovaný – spustite identity_registry_cli init")
+        c = self._short_conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            cur = c.execute("UPDATE verified_binding SET revoked_at=?, revoke_author=?, "
+                            "revoke_reason=? WHERE kind=? AND bookmaker=? AND source=? AND "
+                            "sport=? AND native=? AND revoked_at IS NULL",
+                            (time.time(), author, reason, kind, bookmaker, source, sport, native))
+            changed = bool(cur.rowcount)
+            if changed:
+                self._audit(c, f"identity:{kind}:{bookmaker}:{source}:{sport}:{native}", "revoke",
+                            f"{author}: {reason}")
+            c.execute("COMMIT")
+        finally:
+            c.close()
+        if changed:
+            self._own_commit()
+        return changed
+
+    def note_identity_candidate(self, kind: str, bookmaker: str, source: str, sport: str,
+                                native: str, canonical: str, evidence: dict | None = None) -> int:
+        """Návrh na overenie (nikdy nie je promotion). Funguje aj pri MATCH_STORE=0;
+        bez existujúceho registra/schémy vráti 0 a nič nevytvorí."""
+        return note_candidate(self._file, kind=kind, bookmaker=bookmaker, source=source,
+                              sport=sport, native=native, canonical=canonical, evidence=evidence)
+
+    def identity_candidates(self) -> list[dict]:
+        """Návrhy na manuálne posúdenie (read-only; CLI/panel)."""
+        if not self._conn:
+            return []
+        try:
+            return [dict(r) for r in self._conn.execute(
+                "SELECT * FROM identity_candidate ORDER BY last_seen DESC")]
+        except sqlite3.Error:
+            return []                        # staršia schéma bez registra
+
     def open_review(self, pair_key: str, reasons: list[str] | None = None,
                     evidence: dict | None = None, opp: dict | None = None,
                     resolver: str = "resolver") -> int:
@@ -1321,7 +1769,8 @@ class MatchStore:
         out = dict(self.health)
         out.update({"file": str(self._file), "links": len(self._links), "pairs": len(self._pairs),
                     "aliases": len(self._aliases), "corrob_pairs": len(self._corrob),
-                    "comp_links": len(self._comp_links), "rule_version": self.rule_version})
+                    "comp_links": len(self._comp_links), "rule_version": self.rule_version,
+                    "recovery_required": recovery_blocked(self._file)})
         return out
 
     def close(self) -> None:

@@ -44,7 +44,7 @@ curl -fsS http://127.0.0.1:8873/odds/v1/sources  # pre real Fortuna: 8773
 curl -fsS "$BASE/api/arb" | "$PY" -m json.tool
 ```
 
-V `/api/diag` alebo na karte **Diagnostika** porovnaj známe, zozbierané a čakajúce položky, vek a stavy trhov, dôvody vyradenia, resync a špičkovú RSS Inspectora. `discovery_complete: null` znamená neznáme pokrytie, nie chybu. Výpočet spusti na karte **Arbitráž**; rozhoduje sémantika, nezávislá rodina, režim, čerstvosť a dostupnosť, nie počet zobrazených cien. Výsledky nemajú napojenie na upozornenia.
+V `/api/diag` alebo na karte **Diagnostika** porovnaj známe, zozbierané a čakajúce položky, vek a stavy trhov, dôvody vyradenia, resync a špičkovú RSS Inspectora. `discovery_complete: null` znamená neznáme pokrytie, nie chybu. Výpočet spusti na karte **Arbitráž**; rozhoduje sémantika, nezávislá rodina, režim, čerstvosť, dostupnosť a autorita víťaznej kópie trhu (noha sa overí v prúde, ktorý trh naozaj vyhral a ktorý stále ponúka práve jeden export), nie počet zobrazených cien. Výsledky nemajú napojenie na upozornenia.
 
 Pre procesový log použi `tail -f` s vypísanou cestou `process.log`. Ohraničené natívne štarty zapisujú aj `ingest_status.json` do vlastného adresára, SynotTip vypisuje strojovo čitateľné meranie do logu. Pre CPU/RSS zberača nastav `COLLECTOR_PID` na jeho vypísaný PID a spusti `ps -o pid,etime,pcpu,rss,command -p "$COLLECTOR_PID"` (RSS v KiB na macOS).
 

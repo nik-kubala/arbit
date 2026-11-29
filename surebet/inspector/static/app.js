@@ -1416,9 +1416,7 @@ function renderArbBody() {
   const stakev = $("#arbstake") ? $("#arbstake").value : (a.params.stake ?? "");
   el.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
       <div style="flex:1;min-width:280px"><h3>Ručné hľadanie arbitráží</h3>
-        <p class="note" style="margin:0">Používa existujúci reťazec scannera: zjednotenie prúdov všetkých serverov → <span class="mono">bridge</span> (len overený význam trhov, len dostupné prúdy, expirácia)
-        → <span class="mono">matcher.merge_sources</span> → <span class="mono">arbitrage.find_surebets</span>. Rovnaká rodina stávkovky sa nikdy nepočíta proti sebe.
-        Nič neodosiela (Telegram, tikety) a nezávisí od produkčného scannera. Spúšťa sa len tlačidlom.</p>
+        <p class="note" style="margin:0">Výpočet spája iba zápasy so spoločným overeným dôkazom. Každá noha sa znovu kontroluje v aktuálnom natívnom zdroji. Rovnaká rodina stávkovky sa nepočíta proti sebe. Inspector nič neodosiela.</p>
         <div class="fams">${fams.length ? fams.map(([f, bks]) => `<span class="chip ok"><i class="dot ok"></i><b>${esc(f)}</b>${bks.length > 1 || bks[0] !== f ? ` ${esc(bks.join(", "))}` : ""}</span>`).join("") : '<span class="chip bad">žiadna použiteľná stávkovka</span>'}</div>
         ${(el2.excluded || []).length ? `<div class="fams">${el2.excluded.map((x) => `<span class="chip bad" title="${esc(JSON.stringify(x.claims || {}))}"><b>${esc(x.bookmaker)}</b> mimo arbitráže: ${esc(x.reason)}</span>`).join("")}</div>` : ""}
         ${!el2.ok ? `<div class="banner warn" style="margin-top:8px">${I.warn}<div>${esc(el2.reason)}</div></div>` : ""}
@@ -1472,20 +1470,21 @@ function renderArbList() {
       <div class="opp-h"><span class="pct">${o.profit.toFixed(2)} %</span>
         <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
           <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b> <span class="mono dim">${esc(o.market)}</span></div></div>
-        ${o.state === "active" ? `<span class="tag ${stale ? "stale" : "ok"}">${stale ? "neaktualizované (zastavené)" : "platná"}</span>` : `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>`}
+        ${o.state === "active" ? `<span class="tag ${o.identity_verified ? "ok" : "stale"}">${stale ? "hľadanie zastavené" : o.identity_verified ? "zhoda zápasu overená" : "zhoda zápasu neoverená"}</span>` : `<span class="tag bad">zanikla ${agoEl(o.invalid_at, "pred ")}</span>`}
         <span class="note">nájdená ${agoEl(o.first_seen)} · max ${o.best_profit.toFixed(2)} %</span></div>
       ${o.state !== "active" ? `<div class="banner bad" style="margin:0 14px 8px">${I.warn}<div>${esc(o.reason || "")}</div></div>` : ""}
       <table class="tbl"><tr><th>Výsledok</th><th>Stávkovka</th><th>Trh › výber (pôvodný názov)</th><th class="num">Kurz</th><th class="num">Vklad</th><th>Vek kurzu</th><th>Platnosť</th><th></th></tr>
       ${o.legs.map((l) => `<tr><td class="mono">${esc(l.outcome)}</td><td><b>${esc(l.bookmaker)}</b>${l.family !== l.bookmaker ? `<div class="dim">${esc(l.family)}</div>` : ""}</td>
         <td>${l.fixture ? `<a href="#/b/${enc(l.bookmaker)}/${enc(l.source)}/${enc(l.fixture)}">${esc(l.market_name || "?")} › ${esc(l.selection_name || "?")}</a>` : "?"}
           <div class="dim mono">${esc(l.trace || "")}${l.fixture ? ` · zápas ${esc(l.fixture)}` : ""}</div></td>
-        <td class="num mono"><b>${price(l.price)}</b></td><td class="num mono">${esc(l.stake)}</td>
+        <td class="num mono"><b>${price(l.price)}</b></td><td class="num mono">${o.actionable ? esc(l.stake) : "–"}</td>
         <td class="mono">${agoEl(l.updated, "")}</td><td class="mono">${l.expires ? `<span data-left="${l.expires}"></span>` : "–"}</td>
-        <td>${l.link ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : '<span class="dim" title="Zdroj nedodal odkaz na zápas">bez odkazu</span>'}</td></tr>`).join("")}</table>
+        <td>${o.actionable && l.link ? `<a class="btn" href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">${I.ext}</a>` : "–"}</td></tr>`).join("")}</table>
       <div class="opp-f"><span class="tag ok">rovnaký kľúč scannera: ${esc(o.equivalence.engine_key)}</span>
         <span>obdobie/rozsah: <span class="mono">${esc(o.equivalence.period_scope.join(", ") || "–")}</span></span>
         <span>${o.equivalence.verified ? "všetky nohy majú význam z pravidiel semantics.py" : '<span class="down">niektorá noha bez dohľadaného významu</span>'}</span>
-        <span>vklad ${esc(o.stake)} · zmien marže ${o.changes}</span></div></div>`;
+        <span class="tag ${o.settlement === "verified" ? "ok" : "warn"}">${o.settlement === "verified" ? "vyhodnotenie overené" : o.settlement === "incompatible" ? "vyhodnotenie nekompatibilné" : "matematická príležitosť · vyhodnotenie neoverené"}</span>
+        <span>${o.actionable ? `vklad ${esc(o.stake)} · ` : ""}zmien marže ${o.changes}</span></div></div>`;
   }).join("");
 }
 

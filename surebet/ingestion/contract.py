@@ -11,7 +11,8 @@ Jednotka prenosu je `Batch`:
             (`removed`) a potvrdenia bez zmeny obsahu (`confirmed`)
 Kontinuitu stráži `store.OddsStore` cez (epoch, after, seq); strata dávky = zdroj je nepoužiteľný až do
 ďalšej snímky. Zápas sa vždy posiela celý (nahrádza predchádzajúci stav), takže čitateľ nikdy nevidí
-polovičnú zmenu.
+polovičnú zmenu. Ten istý zápas v `removed` aj `fixtures` tej istej delty = nová generácia (odstránenie
+a opätovné pridanie medzi dvoma odbermi): čitateľ ho najprv zruší a potom pridá, čím stratí spojitosť.
 
 Verzia: `rodina/major`. Nové nepovinné polia major nemenia (čitateľ neznáme kľúče ignoruje); zmena
 významu existujúceho poľa = nový major a `store` takú dávku odmietne.

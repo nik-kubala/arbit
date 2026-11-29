@@ -22,6 +22,7 @@ class Quote:
     origin: str | None = None      # prenos dát (pulsescore/chrome), identita stávkovky ostáva rovnaká
     expires: float | None = None   # po tomto čase kurz neplatí (ingestion: potvrdenie + max. vek zdroja); None = bez limitu
     trace: str | None = None       # pôvod kurzu: zdroj|ID trhu|ID výsledku u stávkovky (ladenie nesprávnych párov)
+    continuity: tuple[str, int, int] | None = None   # token spojitosti: (store, prúd, zápas) – removal/re-add, medzera, epócha
 
 
 @dataclass
@@ -50,6 +51,9 @@ class Event:
     members: list[str] = field(default_factory=list)   # ID zdrojových zápasov zlúčených do tohto (vypĺňa párovanie)
     canonical_id: str | None = None   # stabilné ID potvrdenej skupiny (nezávisí od poradia zdrojov)
     orient: dict[str, str] = field(default_factory=dict)   # ID člena -> 'same'/'swapped' (párovanie, WP1.1/K8)
+    identity_source: tuple[str, str] | None = None   # (stávkovka, zdrojový prúd) – presná natívna identita mosta
+    identity_proof: object | None = None             # dôkaz overenej skupiny (matcher.EventIdentityProof)
+    identity_conflict: bool = False   # stávkovka uvádza viac rôznych externých ID – natívna identita je nejednoznačná
 
     def add_quote(self, market: str, outcome: str, quote: Quote) -> None:
         self.markets.setdefault(market, {}).setdefault(outcome, []).append(quote)
@@ -65,6 +69,7 @@ class Leg:
     updated: float | None = None
     slip: str | None = None
     where: str | None = None
+    quote: Quote | None = None     # presný kurz, z ktorého noha vznikla (publikačná brána ho overuje)
 
 
 @dataclass
@@ -80,12 +85,20 @@ class Surebet:
     risks: list[str] = field(default_factory=list)     # otvorené riziká vyhodnotenia stávky
     basis: str = "unknown"     # strict / conditional / unknown podľa herných plánov (settlement_rules)
     assumptions: list[str] = field(default_factory=list)   # predpoklady, za ktorých zisk platí
+    identity_verified: bool = False   # publication.validate overil celú skupinu aj natívne kurzy nôh
+    identity_valid_until: float | None = None   # dokedy overenie platí (najbližší zdroj/register/začiatok)
 
     @property
     def key(self) -> str:
         """Identifikátor na deduplikáciu (aby bot neposielal to isté stále dookola).
-        Triedy majú oddelený menný priestor: prov kľúč nikdy nie je potvrdený kľúč (plán 8.6)."""
+        Triedy majú oddelený menný priestor: prov kľúč nikdy nie je potvrdený kľúč (plán 8.6);
+        overený tip má vlastný priestor `ver:` postavený na presných natívnych ID nôh, takže nezávisí
+        od toho, ktorý člen skupiny je zakladateľ (poradie strán sa môže prehodiť)."""
         parts = "|".join(f"{l.outcome}@{l.bookmaker}" for l in self.legs)
+        if self.identity_verified:
+            verified = _verified_key(self)
+            if verified is not None:
+                return verified
         if self.klass == PROVISIONAL:
             members = getattr(self, "prov_members", None) or self.event.members or [self.event.id]
             return f"prov:{'+'.join(sorted(members))}|{self.market}|{parts}"
@@ -117,3 +130,31 @@ def canonical_event_id(members: list[str]) -> str:
     """Stabilné ID potvrdenej skupiny: \"ev:\" + 16 znakov sha1 zoradených ID členov (WP1.7).
     Nezávisí od poradia zdrojov ani od toho, ktorá stávkovka skupinu založila."""
     return "ev:" + hashlib.sha1("|".join(sorted(members)).encode()).hexdigest()[:16]
+
+
+def _strategy(market: str) -> str:
+    """Druh hľadania nezávislý od poradia strán: jeden trh, dve čiary, reťaz osi alebo kríženie."""
+    if "~" in market:
+        return "axis" if "=" in market else "lines"
+    if market.startswith(("crossot_", "cross_", "dnb_")):
+        return "cross"
+    return "market"
+
+
+def _verified_key(sb: Surebet) -> str | None:
+    """Kľúč overeného tipu: stabilná inštancia + druh hľadania + presné natívne ID zvolených kurzov.
+    ID trhu a výberu u stávkovky sú nezávislé od poradia strán, takže kľúč prežije zmenu zakladateľa
+    skupiny (a nezmieša sa s historickými ani provizórnymi kľúčmi – prefix `ver:`)."""
+    from .arbitrage import book_family
+    instance = getattr(sb.event.identity_proof, "instance", None)
+    if not isinstance(instance, str) or not instance:
+        return None
+    prefix = "verp:" if sb.klass == PROVISIONAL else "ver:"     # provizórna trieda má vlastný priestor
+    legs = []
+    for leg in sb.legs:
+        q = leg.quote
+        raw = (q.trace or "").split("|") if q is not None else ()
+        if q is None or not q.ref or len(raw) != 3 or not raw[1] or not raw[2]:
+            return None
+        legs.append(f"{book_family(leg.bookmaker)}@{leg.bookmaker}:{q.ref}/{raw[1]}/{raw[2]}")
+    return f"{prefix}{instance}|{_strategy(sb.market)}|{'+'.join(sorted(legs))}"

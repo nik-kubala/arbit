@@ -20,11 +20,23 @@ import uuid
 from collections import Counter, deque
 from dataclasses import dataclass, replace
 
-from .contract import (DELTA, SNAPSHOT, Batch, Coverage, Fixture, Health, bad_markets, batch_problems,
+from .contract import (DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, bad_markets, batch_problems,
                        fixture_problems)
 
 APPLIED, DUPLICATE, GAP, REJECTED = "applied", "duplicate", "gap", "rejected"
 NO_SNAPSHOT = "no_snapshot"
+
+
+def identity_index_keys(bookmaker: str, fx: Fixture):
+    yield ("native", bookmaker, fx.id)
+    yield ("start", fx.sport, fx.live, fx.start)
+    for value in fx.refs.values():
+        yield ("ref", fx.live, str(value))
+    if bookmaker == "FortunaSK":
+        extra = fx.extra.get("sportradar_ids")
+        if isinstance(extra, (tuple, list)):
+            for value in extra:
+                yield ("ref", fx.live, str(value))
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,15 +55,17 @@ class _Entry:
     fixture: Fixture
     rev: int        # revízia poslednej zmeny obsahu
     crev: int       # revízia posledného potvrdenia (>= rev)
+    continuity: int  # revízia vstupu tejto inštancie do súvislého použiteľného stavu
 
 
 class _Source:
     __slots__ = ("bookmaker", "source", "epoch", "seq", "health", "at", "received", "gap", "ahead", "entries",
-                 "tombs", "tomb_floor", "coverage", "counters", "rejects", "base_rev")
+                 "tombs", "tomb_floor", "coverage", "counters", "rejects", "base_rev", "continuity")
 
     def __init__(self, bookmaker: str, source: str):
         self.bookmaker, self.source = bookmaker, source
         self.base_rev = 0       # revízia pri vzniku: kurzor starší = iná inkarnácia zdroja (drop + recreate)
+        self.continuity = 0
         self.epoch: str | None = None
         self.seq = -1
         self.health = Health(False, "no_data")
@@ -81,16 +95,25 @@ class SourceView:
     epoch: str | None
     seq: int
     deadline: float | None = None   # dokedy je zdroj použiteľný bez ďalšej dávky (prijatie + health.ttl)
+    fixture_tokens: dict[str, tuple[str, int, int]] | None = None
 
 
 class OddsStore:
-    def __init__(self, clock=time.time, tombstones: int = 20000):
+    def __init__(self, clock=time.time, tombstones: int = 20000, *, identity_index: bool = False, lock=None):
         self.id = uuid.uuid4().hex[:12]         # epocha pre čitateľov `changes()`
         self._clock = clock
-        self._lock = threading.Lock()
+        # RLock: `read_lock()` dovolí čitateľovi zložiť viac volaní do jedného konzistentného obrazu;
+        # `lock` = spoločný RLock viacerých store-ov (Inspector drží svoje lane-ové zámky).
+        self._lock = lock if lock is not None else threading.RLock()
         self._sources: dict[tuple[str, str], _Source] = {}
         self._rev = 0
         self._tombstones = tombstones
+        self._identity = {} if identity_index else None
+
+    def read_lock(self):
+        """Zámok čítania: `with store.read_lock():` = jeden konzistentný obraz cez viac volaní.
+        Nikdy ho nedrž počas sieťovej I/O – blokuje zápis dávok."""
+        return self._lock
 
     # ------------------------------------------------------------------ zápis
 
@@ -104,6 +127,8 @@ class OddsStore:
             src = self._source(b.bookmaker, b.source)
             if bad:
                 return self._reject(src, now, "; ".join(bad))
+            was_usable = self._identity is not None and self._usable(src, now)[0]
+            had_entries = bool(src.entries)
             if b.kind == SNAPSHOT:
                 if b.epoch == src.epoch and b.seq < src.seq:      # rovnaké seq = opakovaná snímka po resyncu
                     src.counters["duplicates"] += 1
@@ -117,6 +142,9 @@ class OddsStore:
                 keep = {f.id for f in b.fixtures}
                 for fid in [i for i in src.entries if i not in keep]:
                     self._drop(src, fid)
+                if src.entries:     # resync: snímka po predošlom stave nemusí znamenať ten istý stav zápasu
+                    for fid in src.entries:     # delta čitateľovi pošle removed + zápas = reset spojitosti
+                        self._tomb(src, fid)
                 src.gap = src.ahead = None
                 src.counters["snapshots"] += 1
             else:
@@ -140,11 +168,16 @@ class OddsStore:
                     if e is None:
                         src.counters["confirmed_unknown"] += 1
                     elif at > e.fixture.confirmed_at:
+                        if self._identity is not None and now > e.fixture.confirmed_at + e.fixture.max_age:
+                            e.continuity = self._bump()
                         e.fixture, e.crev = replace(e.fixture, confirmed_at=at), self._bump()
             for fx in b.fixtures:
                 stored = self._upsert(src, fx, now)
                 if validated is not None and isinstance(fx.id, str):
                     validated[fx.id] = stored
+            if self._identity is not None and (not was_usable or b.epoch != src.epoch
+                                               or (b.kind == SNAPSHOT and had_entries)):
+                src.continuity = self._bump()
             src.epoch, src.seq, src.health, src.at = b.epoch, b.seq, b.health, b.at
             # Vek sa ráta od času, ktorý dávke priradil producent (`at`), nie od chvíle, kedy ju sem
             # doniesol čitateľ: pomalé/visiace prúdy sa aplikujú neskôr a nesmú tým predĺžiť platnosť
@@ -190,13 +223,18 @@ class OddsStore:
             src = self._source(bookmaker, source)
             return self._reject(src, self._clock(), why)
 
-    def _drop(self, src: _Source, fid: str) -> None:
-        if src.entries.pop(fid, None) is None:
-            return
+    def _tomb(self, src: _Source, fid: str) -> None:
         src.tombs.pop(fid, None)
         src.tombs[fid] = self._bump()
         while len(src.tombs) > self._tombstones:
             src.tomb_floor = src.tombs.pop(next(iter(src.tombs)))
+
+    def _drop(self, src: _Source, fid: str) -> None:
+        entry = src.entries.pop(fid, None)
+        if entry is None:
+            return
+        self._index_fixture(src, entry.fixture, False)
+        self._tomb(src, fid)
 
     def _upsert(self, src: _Source, fx: Fixture, now: float) -> Fixture | None:
         bad = fixture_problems(fx)
@@ -213,9 +251,64 @@ class OddsStore:
                 src.rejects.append((now, f"market {fx.id}/{mid}", "; ".join(why)))
             fx = replace(fx, markets=tuple(m for m in fx.markets if str(m.id) not in bad))
         rev = self._bump()
-        src.entries[fx.id] = _Entry(fx, rev, rev)
-        src.tombs.pop(fx.id, None)
+        old = src.entries.get(fx.id)
+        if self._identity is not None:
+            if old is None:
+                self._index_fixture(src, fx, True)
+            elif (old.fixture.sport, old.fixture.start, old.fixture.live, old.fixture.refs,
+                  old.fixture.extra.get("sportradar_ids")) != (
+                      fx.sport, fx.start, fx.live, fx.refs, fx.extra.get("sportradar_ids")):
+                self._index_fixture(src, old.fixture, False)
+                self._index_fixture(src, fx, True)
+        continuity = rev
+        if self._identity is not None and old is not None:
+            a = old.fixture
+            if (now <= a.confirmed_at + a.max_age and a.status == OPEN and fx.status == OPEN
+                    and (a.sport, a.live, a.start, a.home, a.away, a.competition, a.competition_id,
+                         a.refs, a.squad) ==
+                        (fx.sport, fx.live, fx.start, fx.home, fx.away, fx.competition, fx.competition_id,
+                         fx.refs, fx.squad)):
+                continuity = old.continuity
+        src.entries[fx.id] = _Entry(fx, rev, rev, continuity)
+        # Tomb po odstránení ostáva aj po opätovnom pridaní: delta ho pošle ako `removed` a čitateľ
+        # zápas pridá nanovo (reset spojitosti). Starý producent ho mazal, takže re-add splynul s updatom.
         return fx
+
+    def _index_fixture(self, src: _Source, fx: Fixture, add: bool) -> None:
+        if self._identity is None:
+            return
+        key = (src.bookmaker, src.source, fx.id)
+        for bucket in identity_index_keys(src.bookmaker, fx):
+            if add:
+                self._identity.setdefault(bucket, set()).add(key)
+            elif (members := self._identity.get(bucket)) is not None:
+                members.discard(key)
+                if not members:
+                    del self._identity[bucket]
+
+    def identity_candidates(self, sport: str, live: bool, start: float, refs, now: float,
+                            *, native_ids=()) -> list[tuple[str, str, Fixture]]:
+        """Natívne hlavičky zo súbehu, externých ID a kópií natívneho ID v iných prúdoch.
+        Zámerne bez filtra veku hlavičky: vypršaná hlavička nesmie skryť čerstvý trh ani rozpor
+        v externom ID (konzervatívne – viac kandidátov, menej overení)."""
+        with self._lock:
+            if self._identity is None:
+                return []
+            keys = set(self._identity.get(("start", sport, live, start), ()))
+            for ref in refs:
+                keys.update(self._identity.get(("ref", live, ref), ()))
+            for bk, fid in native_ids:
+                keys.update(self._identity.get(("native", bk, fid), ()))
+            usable = {}
+            out = []
+            for book, source, fid in keys:
+                pair = book, source
+                src = self._sources[pair]
+                if pair not in usable:
+                    usable[pair] = self._usable(src, now)[0]
+                if usable[pair]:
+                    out.append((book, source, src.entries[fid].fixture))
+            return out
 
     # ------------------------------------------------------------------ čítanie
 
@@ -228,6 +321,57 @@ class OddsStore:
         if src.received and now - src.received > src.health.ttl:
             reasons.append(f"silent: {now - src.received:.0f}s bez dávky (ttl {src.health.ttl:.0f}s)")
         return not reasons, tuple(reasons)
+
+    def fixture(self, bookmaker: str, source: str, fixture_id: str,
+                now: float) -> tuple[Fixture, float, tuple[str, int, int]] | None:
+        """Bodová kontrola pred publikovaním. Nepočíta export ani nekontaktuje adaptér."""
+        with self._lock:
+            src = self._sources.get((bookmaker, source))
+            if src is None or not self._usable(src, now)[0]:
+                return None
+            entry = src.entries.get(fixture_id)
+            if entry is None:
+                return None
+            if not entry.fixture.live and any(self._sources[book, key].entries[fid].fixture.live
+                                              for book, key, fid in (self._identity or {}).get(
+                                                  ("native", bookmaker, fixture_id), ())):
+                return None
+            return entry.fixture, src.received + src.health.ttl, self._token(src, entry)
+
+    def authoritative_fixture(self, bookmaker: str, source: str, fixture_id: str, now: float, *,
+                              market_id: str | None = None) -> tuple[Fixture, float, tuple[str, int, int]] | None:
+        """Kópia, ktorú by pre tento zápas vybral export (`bridge._chosen`): spomedzi použiteľných
+        prúdov stávkovky vyhrá LIVE a potom novšie potvrdenie; LIVE kópia v nepoužiteľnom prúde
+        prematch stav zruší (`live_elsewhere`). Index natívneho ID drží len relevantné prúdy;
+        pri zhode použije rovnaký stabilný kľúč ako `bridge._chosen`.
+        `fixture()` ostáva surová kópia pre Inspector; toto je autorita pre scanner."""
+        with self._lock:
+            pairs = ((book, name) for book, name, _ in
+                     self._identity.get(("native", bookmaker, fixture_id), ())) if self._identity is not None else (
+                         pair for pair in self._sources if pair[0] == bookmaker)
+            winner = None       # (zápas, zdroj, deadline, token)
+            live_elsewhere = False
+            for pair in pairs:
+                _, name = pair
+                src = self._sources[pair]
+                entry = src.entries.get(fixture_id)
+                if entry is None:
+                    continue
+                if not self._usable(src, now)[0]:
+                    live_elsewhere = live_elsewhere or entry.fixture.live
+                    continue
+                fx = entry.fixture
+                if winner is None or (fx.live, fx.confirmed_at, name) > (
+                        winner[0].live, winner[0].confirmed_at, winner[1]):
+                    winner = (fx, name, src.received + src.health.ttl, self._token(src, entry))
+            if winner is not None and not winner[0].live and live_elsewhere:
+                return None
+            if winner is None or winner[1] != source:
+                return None
+            return winner[0], winner[2], winner[3]
+
+    def _token(self, src: _Source, entry: _Entry) -> tuple[str, int, int]:
+        return self.id, src.continuity, entry.continuity
 
     def sources(self, bookmaker: str | None = None, now: float | None = None) -> list[SourceView]:
         with self._lock:
@@ -242,7 +386,9 @@ class OddsStore:
                     reasons, now - src.received if src.received else None,
                     tuple(e.fixture for e in src.entries.values()), src.coverage, dict(src.counters),
                     tuple(src.rejects), src.epoch, src.seq,
-                    src.received + src.health.ttl if src.received else None))
+                    src.received + src.health.ttl if src.received else None,
+                    {fid: self._token(src, entry) for fid, entry in src.entries.items()}
+                    if self._identity is not None and usable else None))
             return out
 
     def needs_snapshot(self, bookmaker: str, source: str) -> bool:
@@ -267,7 +413,11 @@ class OddsStore:
         Nová inkarnácia toho istého zdroja dostane vyššiu `base_rev`, takže staré kurzory čitateľov
         dostanú snímku namiesto delty."""
         with self._lock:
-            dropped = self._sources.pop((bookmaker, source), None) is not None
+            src = self._sources.pop((bookmaker, source), None)
+            if src is not None and self._identity is not None:
+                for entry in src.entries.values():
+                    self._index_fixture(src, entry.fixture, False)
+            dropped = src is not None
         if dropped:
             from . import coverage     # store <- coverage (SourceView), preto až tu
             coverage.forget(bookmaker, source)
@@ -276,7 +426,11 @@ class OddsStore:
     def changes(self, bookmaker: str, source: str, epoch: str | None = None, after: int | None = None,
                 now: float | None = None) -> Batch | None:
         """Dávka pre čitateľa s kurzorom (epoch, after): delta, ak sa dá nadviazať, inak snapshot.
-        None = taký zdroj store nepozná."""
+        None = taký zdroj store nepozná.
+        Odstránený a medzi dvoma odbermi znovu pridaný zápas delta nesie v `removed` aj vo `fixtures`
+        (poradie: drop, potom upsert) – čitateľ tým stratí spojitosť namiesto tichého updatu.
+        Starší producent (pred zavedením tohto pravidla) pošle iba nový zápas, takže jeho čitateľ
+        re-add neodlíši; snímka po resynci je pre starého producenta tiež jediná záruka."""
         with self._lock:
             src = self._sources.get((bookmaker, source))
             if src is None:

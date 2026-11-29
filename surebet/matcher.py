@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import replace
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -1812,3 +1813,318 @@ def _provisional_pair(a: Event, b: Event, reason: str, orientation_free: bool) -
     if not ev.markets:
         return None
     return ProvisionalGroup(event=ev, reasons=[reason], members=sorted([a.id, b.id]), orientation_free=orientation_free)
+
+
+@dataclass(slots=True)
+class EventIdentityProof:
+    """Natívne hlavičky a ich podpisy v čase rozhodnutia, nie verdikt legacy resolvera."""
+    native: dict[str, Event]
+    signatures: dict[str, _identity.FixtureEvidence]
+    instance: str
+    contexts: tuple
+
+
+def _verified_orientation(a, b) -> str | None:
+    if a.instance != b.instance:
+        return None
+    if a.sides == b.sides:
+        return "same"
+    if a.sides == b.sides[::-1]:
+        return "swapped"
+    return None
+
+
+def verified_orientation(event: Event, native: Event, evidence) -> str | None:
+    a = _identity.fixture_evidence(event, evidence)
+    b = _identity.fixture_evidence(native, evidence)
+    return _verified_orientation(a, b) if a is not None and b is not None else None
+
+
+def _identity_claims_compatible(items) -> bool:
+    refs, competitions, scores = {}, set(), set()
+    countries = None
+    first, signature = items[0]
+    for ev, sig in items:
+        rel = _verified_orientation(signature, sig)
+        if rel is None:
+            return False
+        known = _league_countries(ev.league)
+        if known:
+            countries = known if countries is None else countries & known
+            if not countries:
+                return False
+        if sig.competition is not None:
+            competitions.add(sig.competition)
+        for ns, ref in sig.refs:
+            if refs.setdefault(ns, ref) != ref:
+                return False
+        if first.live:
+            score = _norm_score(ev.score)
+            if score is not None:
+                # Otočiť natívne skóre do poradia zakladateľa, nie menový fuzzy odhad.
+                scores.add(score if rel == "same" else score[::-1])
+    return len(competitions) <= 1 and len(scores) <= 1
+
+
+def _cohort_evidence(items: list[tuple[Event, _identity.FixtureEvidence]]) -> tuple:
+    """Spoločný dôkaz musí mať každý člen, nie len dve hrany tranzitívneho reťazca."""
+    if len({sig.scope[0].lower() for _, sig in items}) != len(items) or not _identity_claims_compatible(items):
+        return ()
+    return tuple(sorted(frozenset.intersection(*(sig.contexts for _, sig in items))))
+
+
+def _instance_id(signature: _identity.FixtureEvidence) -> str:
+    # Rovnaký čas a účastníci sú jeden blok; konkurenčné skupiny v bloku nepotvrdzujeme.
+    return canonical_event_id([repr(signature.instance)]).replace("ev:", "verified-event:", 1)
+
+
+def verify_event_group(event: Event, evidence) -> bool:
+    """Publikačný invariant sa znovu odvodí z natívnych zápasov a čerstvého registra."""
+    proof = event.identity_proof
+    if not evidence.available:
+        return False
+    if not isinstance(proof, EventIdentityProof) or len(proof.native) < 2:
+        return False
+    if set(event.members) != proof.native.keys() or proof.native.keys() != proof.signatures.keys():
+        return False
+    if _denied_members(sorted(proof.native), evidence.denied):
+        return False
+    founder = _identity.fixture_evidence(event, evidence)
+    if founder is None or proof.instance != _instance_id(founder):
+        return False
+    items = []
+    for mid, native in proof.native.items():
+        sig = _identity.fixture_evidence(native, evidence)
+        if (sig is None or sig != proof.signatures[mid] or mid != native.id
+                or event.orient.get(mid) != _verified_orientation(founder, sig)):
+            return False
+        items.append((native, sig))
+    return bool(proof.contexts and proof.contexts == _cohort_evidence(items))
+
+
+def cohort_compatible(event: Event, evidence, candidates) -> bool:
+    """Odhalí nový konkurenčný zápas aj medzi dokončením skenu a publikovaním."""
+    proof = event.identity_proof
+    if not isinstance(proof, EventIdentityProof):
+        return False
+    first = next(iter(proof.signatures.values()))
+    refs = {ref for sig in proof.signatures.values() for ref in sig.anchors}
+    items = [(ev, proof.signatures[mid]) for mid, ev in proof.native.items()]
+    mirrors, outside = [], set()
+    observed = set()
+    for native in candidates:
+        sig = _identity.fixture_evidence(native, evidence)
+        if native.id in proof.native:
+            orig = proof.signatures[native.id]
+            if sig is None or sig.sides != orig.sides or sig.instance != orig.instance:
+                return False
+            mirrors.append((native, sig))
+            refs.update(sig.anchors)
+            if sig == orig:
+                observed.add(native.id)
+            continue
+        if sig is None:
+            observed_sig = _identity.fixture_evidence(native, evidence, observed=True)
+            if observed_sig is not None and observed_sig.instance == first.instance:
+                return False
+            outside.update(_identity.trusted_anchors(native, evidence))
+            continue
+        if sig.instance != first.instance:
+            outside.update(sig.anchors)
+            continue
+        refs.update(sig.anchors)
+        items.append((native, sig))
+    return bool(not refs.intersection(outside) and observed == proof.native.keys()
+                and _identity_claims_compatible(items + mirrors) and _cohort_evidence(items)
+                and not _denied_members(sorted(ev.id for ev, _ in items), evidence.denied))
+
+
+def current_cohort(event: Event, evidence, now: float, lookup) -> bool:
+    """Indexované natívne hlavičky, nie znovu celý export alebo fuzzy matcher."""
+    from .ingestion.bridge import native_event
+
+    proof = event.identity_proof
+    if not isinstance(proof, EventIdentityProof):
+        return False
+    anchors = {ref for sig in proof.signatures.values() for ref in sig.anchors}
+    ids = {(sig.scope[0], mid[len(sig.scope[0]) + 1:]) for mid, sig in proof.signatures.items()}
+    instance = next(iter(proof.signatures.values())).instance
+    candidates, incomplete, seen = [], [], set()
+
+    def collect(ref_values):
+        for book, source, fx in lookup(event.sport, event.live, event.start.timestamp(),
+                                       ref_values, now, native_ids=ids):
+            key = book, source, fx.id
+            if key in seen or (event.live and not fx.live):
+                continue
+            seen.add(key)
+            native = native_event(fx, book, source)
+            if native is None:
+                if (book, fx.id) in ids:
+                    return False
+                incomplete.append((book, source, fx))
+                continue
+            candidates.append(native)
+            sig = _identity.fixture_evidence(native, evidence, observed=True)
+            if sig is not None and sig.instance == instance:
+                anchors.update(sig.anchors)
+    def values():
+        return {value for ns, value in anchors if ns.startswith("ref:")} | evidence.external_values(anchors)
+
+    initial = values()
+    if collect(initial) is False:
+        return False
+    additional = values() - initial
+    if additional and collect(additional) is False:
+        return False
+    for book, source, fx in incomplete:
+        refs = list(fx.refs.items())
+        if book == "FortunaSK" and isinstance(extra := fx.extra.get("sportradar_ids"), (tuple, list)):
+            refs.extend(("sportradar", ref) for ref in extra)
+        if any(anchors.intersection(_identity.trusted_refs((book, source), fx.sport, ns, rid, evidence))
+               for ns, rid in refs):
+            return False
+    return cohort_compatible(event, evidence, candidates)
+
+
+def _denied_members(members, denied) -> bool:
+    return bool(denied and any("|".join((a, b)) in denied
+                              for i, a in enumerate(members) for b in members[i + 1:]))
+
+
+def _verified_candidates(events: list[Event], sigs: dict, evidence) -> tuple[dict, dict, dict, set]:
+    """Presný blok inštancie + externý index na detekciu konfliktov naprieč blokmi."""
+    instances, anchors, discovery = defaultdict(list), defaultdict(list), defaultdict(list)
+    blocked_instances = set()
+    for ev in events:
+        sig = sigs.get(ev.id)
+        if sig is not None:
+            instances[sig.instance].append(ev.id)
+        elif (observed := _identity.fixture_evidence(ev, evidence, observed=True)) is not None:
+            blocked_instances.add(observed.instance)
+        for ref in sig.anchors if sig is not None else _identity.trusted_anchors(ev, evidence):
+            anchors[(ev.live, *ref)].append(ev.id)
+        if ev.identity_source and ev.start is not None and ev.start.utcoffset() is not None:
+            # Fuzzy predpony sú výhradne diagnostika. Celý zoznam členov stačí, netvoríme N² párov.
+            for prefix in _prefixes(ev.home, ev.away, True):
+                if len(prefix) >= 4:
+                    discovery[(ev.sport, ev.live, _bucket(ev, 900), prefix)].append(ev.id)
+    return instances, anchors, discovery, blocked_instances
+
+
+def _identity_proposals(a: Event, sa, b: Event, sb, anchor, propose) -> None:
+    """Návrh z nezávislej kotvy a existujúceho overeného účastníka/súťaže."""
+    if (sa.scope[0] == sb.scope[0] or sa.instance[:3] != sb.instance[:3]
+            or any(dict(sb.refs).get(ns, value) != value for ns, value in sa.refs)
+            or (sa.competition and sb.competition and sa.competition != sb.competition)
+            or ((ac := _league_countries(a.league)) and (bc := _league_countries(b.league))
+                and ac.isdisjoint(bc))):
+        return
+    for left, sl, right, sr in ((a, sa, b, sb), (b, sb, a, sa)):
+        witness = {"external": anchor, "native_events": [left.id, right.id],
+                   "sources": [sl.scope, sr.scope], "start": sl.instance[2]}
+        if not sl.competition and sr.competition:
+            if _verified_orientation(sl, sr) is not None:
+                if left.live and _score_ok(left, right, _verified_orientation(sl, sr)) is False:
+                    continue
+                native = left.competition_id or "name:" + _identity.exact_name(left.league)
+                if native != "name:":
+                    propose(kind="competition", bookmaker=sl.scope[0], source=sl.scope[1],
+                            sport=left.sport, native=native, canonical=sr.competition, evidence=witness)
+        for j, name in enumerate((left.home, left.away)):
+            observed, klass = sl.sides[j]
+            if observed[0] != "name":
+                continue
+            for k in range(2):
+                expected, other_class = sr.sides[k]
+                if (klass == other_class and expected[0] == "mapped"
+                        and sl.sides[1 - j] == sr.sides[1 - k]):
+                    if left.live and _score_ok(left, right, "same" if j == k else "swapped") is False:
+                        continue
+                    propose(kind="participant", bookmaker=sl.scope[0], source=sl.scope[1],
+                            sport=left.sport, native=_identity.exact_name(name), canonical=expected[1],
+                            evidence=witness)
+
+
+def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrides=None, propose=None) -> Resolution:
+    """Aktívna cesta. Meno, čas a externé ID samy osebe nie sú rozsudok o zápase."""
+    flat = [ev for source in sources for ev in source]
+    duplicates = {mid for mid, n in Counter(ev.id for ev in flat).items() if n > 1}
+    events = sorted((ev for ev in flat if ev.id not in duplicates), key=lambda ev: ev.id)
+    by_id = {ev.id: ev for ev in events}
+    sigs = {ev.id: _identity.fixture_evidence(ev, evidence) for ev in events}
+    instances, anchors, discovery, blocked_instances = _verified_candidates(events, sigs, evidence)
+    for ev in flat if duplicates else ():
+        if ev.id not in duplicates:
+            continue
+        sig = _identity.fixture_evidence(ev, evidence, observed=True)
+        if sig is not None:
+            blocked_instances.add(sig.instance)
+        for ref in sig.anchors if sig is not None else _identity.trusted_anchors(ev, evidence):
+            anchors[(ev.live, *ref)].append(ev.id)
+    distinct = evidence.denied | {k for k, v in _norm_overrides(overrides).items() if v == "different"}
+    blocked = set()
+    decisions = []
+
+    def decision(members, reason, outcome="ambiguous"):
+        ids = sorted(set(members))
+        if len(ids) < 2:
+            return
+        decisions.append({"a": ids[0], "b": ids[1], "members": ids, "outcome": outcome,
+                          "orientation": "unknown", "tier": "identity", "reasons": [reason]})
+
+    for (_live, namespace, ref), members in anchors.items():
+        if len(set(members)) > 1 and (any(sigs.get(mid) is None for mid in members)
+                                    or len({sigs[mid].instance for mid in members}) > 1):
+            blocked.update(members)
+            decision(members, "identity_anchor_conflict", "distinct")
+        if propose is not None and len(members) == 2 and not _denied_members(sorted(members), distinct):
+            a, b = members
+            if a != b and sigs.get(a) is not None and sigs.get(b) is not None:
+                _identity_proposals(by_id[a], sigs[a], by_id[b], sigs[b], (namespace, ref), propose)
+    confirmed, grouped = [], set()
+    for instance, members in instances.items():
+        if len(members) < 2:
+            continue
+        if instance in blocked_instances or blocked.intersection(members):
+            decision(members, "identity_competing_or_conflicting_instance", "distinct")
+            continue
+        items = [(by_id[mid], sigs[mid]) for mid in members]
+        # Historický rozsudok môže iba zakázať, nikdy potvrdiť nový zápas.
+        if _denied_members(members, distinct):
+            decision(members, "identity_override_conflict", "distinct")
+            continue
+        if memo is not None:
+            contexts = memo.verified_contexts(instance, items, _cohort_evidence)
+        else:
+            contexts = _cohort_evidence(items)
+        if not contexts:
+            decision(members, "identity_insufficient_or_competing")
+            continue
+        founder, sig = items[0]
+        g = _copy(founder)
+        _promote(g, 0)
+        for ev, member in items[1:]:
+            _join(g, ev, _verified_orientation(sig, member))
+        g.identity_proof = EventIdentityProof(dict((ev.id, ev) for ev, _ in items),
+                                              {ev.id: s for ev, s in items}, _instance_id(sig), contexts)
+        confirmed.append(g)
+        grouped.update(members)
+    if memo is not None:
+        memo.sweep_verified(instances)
+    seen = {tuple(d["members"]) for d in decisions}
+    for members in discovery.values():
+        # Kandidát viditeľný v diagnostike, nikdy ako spojenie kurzov alebo svedok.
+        pending = tuple(m for m in members if m not in grouped)
+        if len(pending) > 1 and pending not in seen and len({
+                by_id[m].identity_source[0] for m in pending}) > 1:
+            seen.add(pending)
+            decision(pending, "identity_unverified_candidate")
+    for ev in events:
+        if ev.id not in grouped:
+            solo = _copy(ev)
+            _promote(solo, 0)
+            solo.identity_proof = None
+            confirmed.append(solo)
+    return Resolution(sorted(confirmed, key=lambda ev: ev.id), decisions=sorted(
+        decisions, key=lambda d: (d["members"], d["reasons"])))

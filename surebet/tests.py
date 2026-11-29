@@ -234,14 +234,6 @@ def run():
     _e4.add_quote("totals_2.5", "under", _Q("Bet365", 2.5)); _e4.add_quote("totals_3.5", "under", _Q("Bet365", 1.6154))
     _e4.add_quote("totals_3.5", "over", _Q("TipsportCZ", 2.75))
     assert _b365_off_market(_S(_e4, "totals_3.5", 1.76, 100, [_L("over", "TipsportCZ", 2.75, 37), _L("under", "Bet365", 1.6154, 63)]))
-    from .main import _stable_ekey
-    _k1 = _E(id="nike:1", sport="tennis", league="", home="Jasika O.", away="Suresh D.", start=datetime.now(timezone.utc))
-    _k2 = _E(id="ps-tipsport:2", sport="tennis", league="", home="Jasika Omar", away="Suresh Dhakshineswar",
-             start=datetime.now(timezone.utc))
-    for _k in (_k1, _k2):
-        _k.add_quote("h2h", "home", _Q("Bet365", 2.1, ref="204"))
-        _k.add_quote("h2h", "away", _Q("TipsportCZ", 1.95, "https://www.tipsport.sk/kurzy/zapas/tenis-jasika/8747160"))
-    assert _stable_ekey(_k1) == _stable_ekey(_k2) == "tennis|b365:204|ts:8747160"
     from .main import _b365_at_fair
     _e6 = _E(id="t", sport="tennis", league="", home="Halys", away="Harrison", start=datetime.now(timezone.utc))
     _e6.add_quote("h2h", "home", _Q("Pinnacle (PS3838)", 2.25)); _e6.add_quote("h2h", "away", _Q("Pinnacle (PS3838)", 1.68))
@@ -588,6 +580,7 @@ def run():
     # Do Telegramu len od SEND_MIN_PROFIT (3 %): 2 % surebet nejde, 4 % ide
     import tempfile as _tf4
     from . import main as _m4, config as _c4
+    from .scanner_test_support import scan_native
     class _S:
         def __init__(self): self.msgs = []
         def send(self, text): self.msgs.append(text); return 1
@@ -599,16 +592,13 @@ def run():
     hi = Event("hi", "soccer", "L", "High FC", "Four Pct", _t4)      # 3 × 1/3.2 -> +6,7 %
     for _o, _b in (("home", "Bet365"), ("draw", "TipsportCZ"), ("away", "Bet365")):
         hi.add_quote("h2h", _o, Quote(_b, 3.2))
-    class _P4:
-        name = "x"
-        def fetch(self): return [lo, hi]
     _o4 = (_m4.HISTORY_FILE, _m4.SENT_FILE, _m4.STATE_FILE, _c4.SEND_MIN_PROFIT, _c4.MIN_PROFIT)
     _d4 = _P(_tf4.mkdtemp())
     _m4.HISTORY_FILE, _m4.SENT_FILE, _m4.STATE_FILE = _d4 / "h.jsonl", _d4 / "s.json", _d4 / "st.json"
     _c4.SEND_MIN_PROFIT, _c4.MIN_PROFIT = 3.0, 1.0
     s4 = _S()
     try:
-        _m4.scan_once([_P4()], s4, {})
+        scan_native(_d4, [lo, hi], s4, {})
     finally:
         _m4.HISTORY_FILE, _m4.SENT_FILE, _m4.STATE_FILE, _c4.SEND_MIN_PROFIT, _c4.MIN_PROFIT = _o4
     assert len(s4.msgs) == 1 and "High FC" in s4.msgs[0], s4.msgs
@@ -625,9 +615,6 @@ def run():
         for _o, _b in (("home", "Pinnacle (PS3838)"), ("draw", "FortunaSK"), ("away", "Pinnacle (PS3838)")):
             q.add_quote("h2h", _o, Quote(_b, 3.3))      # futbal len ako 1 / X / 2
         evs.append(q)
-    class _P2:
-        name = "x"
-        def fetch(self): return evs
     _o2 = (_m2.HISTORY_FILE, _m2.SENT_FILE, _m2.STATE_FILE)
     _d2 = _P(_tf2.mkdtemp())
     _m2.HISTORY_FILE, _m2.SENT_FILE, _m2.STATE_FILE = _d2 / "h.jsonl", _d2 / "s.json", _d2 / "st.json"
@@ -635,7 +622,7 @@ def run():
     _sb_old = _c2.SILENT_BOOKS
     _c2.SILENT_BOOKS = ["pinnacle"]
     sent2 = {}
-    _m2.scan_once([_P2()], _Q(), sent2)
+    scan_native(_d2, evs, _Q(), sent2)
     _c2.SILENT_BOOKS = _sb_old
     _m2.HISTORY_FILE, _m2.SENT_FILE, _m2.STATE_FILE = _o2
     assert len([k for k in sent2 if k.startswith("silent|")]) == 2 and "silent|" not in sent2, sent2
@@ -676,18 +663,15 @@ def run():
     _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _d / "h.jsonl", _d / "s.json", _d / "st.json"
     if hasattr(_mm.TRACKER, "path"):
         _mm.TRACKER.path = _d / "t.jsonl"
-    class _P1:
-        name = "x"
-        def fetch(self): return [eu]
     import time as _tt
     from . import config as _cfg
-    # zisk sa počíta pre zaokrúhlené vklady (10. 11. fix/zisk-po-zaokruhleni) – základ musí byť rovnaký ako pri skene
-    sb0 = find_surebets([eu], 100, 0, 30, round_to=_cfg.STAKE_ROUND)[0]
-    k = _mm._stable_ekey(eu) or f"soccer|Edit|Fail|{_te.isoformat()}"
-    sent = {k: {"profit": sb0.profit_pct - (_cfg.RESEND_DELTA + _cfg.RESEND_BIG) / 2, "at": _tt.time(), "first_at": _tt.time(), "mid": 5,
-                "start": _te.timestamp()}}
+    sent = {}
+    assert scan_native(_d, [eu], _N(), sent) == 1
+    k, rec = next(iter(sent.items()))
+    profit = rec["profit"]
+    rec.update(profit=profit - (_cfg.RESEND_DELTA + _cfg.RESEND_BIG) / 2, mid=5)
     n = _N()
-    _mm.scan_once([_P1()], n, sent)
+    scan_native(_d, [eu], n, sent)
     assert n.sent and sent[k]["mid"] == 99, (n.sent, sent)
     # 10. 11.: tip stále platí, ale zisk klesol (kurz sa pohol) -> prepíše sa pôvodná správa, nová sa neposiela
     class _ND:
@@ -695,14 +679,14 @@ def run():
         def edit(self, mid, text): self.edits.append((mid, text)); return True
         def send(self, text): self.sent.append(text); return 77
     nd = _ND()
-    sent = {k: {"profit": sb0.profit_pct + 2.0, "at": _tt.time() - 60, "first_at": _tt.time() - 60, "mid": 5, "start": _te.timestamp()}}
-    _mm.scan_once([_P1()], nd, sent)
+    sent[k].update(profit=profit + 2.0, at=_tt.time() - 60, first_at=_tt.time() - 60, mid=5)
+    scan_native(_d, [eu], nd, sent)
     assert not nd.sent and len(nd.edits) == 1 and nd.edits[0][0] == 5 and "zisk klesol" in nd.edits[0][1], (nd.sent, nd.edits)
-    assert abs(sent[k]["profit"] - sb0.profit_pct) < 1e-9 and sent[k]["mid"] == 5, sent[k]
-    _mm.scan_once([_P1()], nd, sent)                       # rovnaký zisk -> už nič
+    assert abs(sent[k]["profit"] - profit) < 1e-9 and sent[k]["mid"] == 5, sent[k]
+    scan_native(_d, [eu], nd, sent)                       # rovnaký zisk -> už nič
     assert len(nd.edits) == 1 and not nd.sent
-    sent = {k: {"profit": sb0.profit_pct + 0.2, "at": _tt.time() - 60, "first_at": _tt.time() - 60, "mid": 5, "start": _te.timestamp()}}
-    _mm.scan_once([_P1()], nd, sent)                       # pokles pod 0,5 p. b. sa neprepisuje
+    sent[k].update(profit=profit + 0.2, at=_tt.time() - 60, first_at=_tt.time() - 60, mid=5)
+    scan_native(_d, [eu], nd, sent)                       # pokles pod 0,5 p. b. sa neprepisuje
     assert len(nd.edits) == 1 and not nd.sent
     _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _old[:3]
     if _old[3] is not None:
@@ -737,9 +721,6 @@ def run():
     me.add_quote("h2h", "draw", Quote("Bet365", 3.15, updated=_tl.time()))
     me.add_quote("h2h", "away", Quote("TipsportCZ", 3.15))
     me.add_quote("h2h", "away", Quote("Thunderpick", 3.40, updated=_tl.time()))   # krypto nesmie zakryť Tipsport
-    class _P3:
-        name = "x"
-        def fetch(self): return [ce, me]
     _o3 = (_m3.HISTORY_FILE, _m3.SENT_FILE, _m3.STATE_FILE, _c3.CRYPTO_BOOKS, _c3.CRYPTO_NAMES, _c3.SILENT_BOOKS)
     _d3 = _P(_tf3.mkdtemp())
     _m3.HISTORY_FILE, _m3.SENT_FILE, _m3.STATE_FILE = _d3 / "h.jsonl", _d3 / "s.json", _d3 / "st.json"
@@ -750,7 +731,7 @@ def run():
     _m3._CRYPTO_OBS[:] = [__import__("surebet.crypto_backtest", fromlist=["Observer"]).Observer(_d3 / "cb.jsonl")]
     k3 = _K()
     try:
-        _m3.scan_once([_P3()], k3, {})
+        scan_native(_d3, [ce, me], k3, {})
     finally:
         _c3.CRYPTO_SEND = _send3
         _m3._CRYPTO_OBS.clear()
@@ -896,56 +877,18 @@ def run():
     assert round(find_surebets([big], 100, 1, _c10.MAX_PROFIT)[0].profit_pct, 2) == 40.0 and _c10.MAX_PROFIT == float("inf")
     import json as _j10
     _j10.loads(_j10.dumps({"max_profit": None}))
-    # Bet365 mierne nad Pinnaclom (+7 %) -> tip ide s ⚠️ (používateľ overil, že kurz býva reálny); +13 % -> neposlať
-    import tempfile as _tf11, time as _t11
+    # Bet365 nad nezávislým trhom: mierna odchýlka varuje, veľká blokuje.
     from . import main as _m11
-    class _S11:
-        def __init__(self): self.msgs = []
-        def send(self, text): self.msgs.append(text); return 1
-    def _ev11(b365):
-        e = Event(f"om{b365}", "tennis", "L", f"Hrac {b365}", "Super", datetime.now(timezone.utc) + timedelta(hours=3))
-        e.add_quote("h2h", "home", Quote("Bet365", b365, updated=_t11.time()))
-        e.add_quote("h2h", "away", Quote("TipsportCZ", 1.33, updated=_t11.time()))
-        e.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 4.6, updated=_t11.time()))
-        e.add_quote("h2h", "away", Quote("Pinnacle (PS3838)", 1.25, updated=_t11.time()))
-        return e
-    class _F11:
-        def __init__(self, evs): self.evs = evs
-        def fetch_all(self): return [self.evs]
-        def wait(self, t): pass
-    class _P11:
-        name = "x"
-    _o11 = (_m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE)
-    _d11 = _P(_tf11.mkdtemp())
-    _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _d11 / "h.jsonl", _d11 / "s.json", _d11 / "st.json"
-    try:
-        s11 = _S11()
-        _m11.scan_once([_P11()], s11, {}, feed=_F11([_ev11(5.0)]))
-        assert len(s11.msgs) == 1 and "Bet365 nad trhom" in s11.msgs[0], s11.msgs
-        s11b = _S11()
-        _m11.scan_once([_P11()], s11b, {}, feed=_F11([_ev11(5.3)]))
-        assert not s11b.msgs, s11b.msgs
-    finally:
-        _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _o11
-    # Bez Pinnacle/Betfair/Stake (len mäkké): Bet365 +32 % nad Tipsport/Niké -> NIE zahodiť, poslať s ⚠️ (Barrientos 9. 11.)
-    _d12 = _P(_tf11.mkdtemp())
-    _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _d12 / "h.jsonl", _d12 / "s.json", _d12 / "st.json"
-    try:
-        e12 = Event("dbl", "tennis", "L", "Barrientos N. / Gomez J.S.", "Alcala / Sanchez", datetime.now(timezone.utc) + timedelta(hours=40))
-        e12.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t11.time()))
-        e12.add_quote("h2h", "away", Quote("Bet365", 3.9, updated=_t11.time()))   # 73 / 27 € = reálne 3,66 %
-        e12.add_quote("h2h", "home", Quote("NikeSK", 1.36, updated=_t11.time()))
-        e12.add_quote("h2h", "away", Quote("NikeSK", 2.70, updated=_t11.time()))
-        s12 = _S11()
-        from . import config as _c12
-        _sil12, _c12.SILENT_BOOKS = _c12.SILENT_BOOKS, ["pinnacle", "orbit", "stake"]    # ako na serveri
-        try:
-            _m11.scan_once([_P11()], s12, {}, feed=_F11([e12]))
-        finally:
-            _c12.SILENT_BOOKS = _sil12
-        assert len(s12.msgs) == 1 and "Bet365 nad trhom" in s12.msgs[0], s12.msgs
-    finally:
-        _m11.HISTORY_FILE, _m11.SENT_FILE, _m11.STATE_FILE = _o11
+    def _market_status(b365, benchmark):
+        e = Event("off-market", "tennis", "L", "Player One", "Player Two", _t4)
+        e.add_quote("h2h", "home", Quote("Bet365", b365, updated=_tt.time()))
+        e.add_quote("h2h", "away", Quote("TipsportCZ", 1.33, updated=_tt.time()))
+        e.add_quote("h2h", "home", Quote(benchmark, 4.6, updated=_tt.time()))
+        e.add_quote("h2h", "away", Quote(benchmark, 1.25, updated=_tt.time()))
+        return _m11._b365_off_market_info(find_surebets([e], 100, 0, 30)[0])[0]
+    assert _market_status(5.0, "Pinnacle (PS3838)") == "warn"
+    assert _market_status(5.3, "Pinnacle (PS3838)") == "block"
+    assert _market_status(6.1, "NikeSK") == "warn"
     # Prehratie preskočí poškodený (useknutý) súbor záznamu namiesto pádu
     import tempfile as _tf13
     _d13 = _P(_tf13.mkdtemp()); (_d13 / "melbet").mkdir()
@@ -1036,33 +979,22 @@ def run():
     assert st19["by_kind"]["/events/{id}"]["requests"] == 2, st19
     _s = _b19.session.starts
     assert _s[-1] - _s[-2] >= 0.3 + 0.2 - 0.02, _s           # ďalší začal až 0,2 s PO KONCI predchádzajúceho
-    # Rovnaký tip 2×: najprv s Bet365 ID (stabilný kľúč), potom bez neho (po reštarte) -> druhý raz NEposlať
-    import tempfile as _tf18, time as _t18
-    from . import main as _m18, config as _c18
-    class _S18:
-        def __init__(self): self.msgs = []
-        def send(self, text): self.msgs.append(text); return 1
-    _st18 = (datetime.now(timezone.utc) + timedelta(hours=30)).replace(microsecond=0)
-    def _ev18(ref):
-        e = Event("e18", "tennis", "L", "Barrientos N.", "Alcala M.", _st18)
-        e.add_quote("h2h", "home", Quote("FortunaSK", 1.42, updated=_t18.time()))
-        e.add_quote("h2h", "away", Quote("Bet365", 3.9, updated=_t18.time(), ref=ref))   # reálne 3,66 % po zaokrúhlení
-        return e
-    class _P18:
-        name = "x"
-    _o18 = (_m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS)
-    _d18 = _P(_tf18.mkdtemp())
-    _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE = _d18 / "h.jsonl", _d18 / "s.json", _d18 / "st.json"
-    _c18.SILENT_BOOKS = ["pinnacle"]
+    # Nevybraná stávkovka nezmení už odoslaný tip ani jeho kľúč.
+    ev18 = Event("e18", "tennis", "L", "Barrientos Nicolas", "Alcala Max", _te)
+    ev18.add_quote("h2h", "home", Quote("TipsportCZ", 1.42))
+    ev18.add_quote("h2h", "away", Quote("Bet365", 3.9))
+    _o18 = (_mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE)
+    _d18 = _P(_tf.mkdtemp())
+    _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _d18 / "h.jsonl", _d18 / "s.json", _d18 / "st.json"
     try:
-        sent18, s18 = {}, _S18()
-        _P18.fetch = lambda self: [_ev18("FI123")]
-        _m18.scan_once([_P18()], s18, sent18)
-        _P18.fetch = lambda self: [_ev18(None)]
-        _m18.scan_once([_P18()], s18, sent18)
-        assert len(s18.msgs) == 1, len(s18.msgs)
+        sent18, s18 = {}, _N()
+        assert scan_native(_d18, [ev18], s18, sent18) == 1
+        key18 = next(iter(sent18))
+        ev18.add_quote("h2h", "away", Quote("Betaaa", 1.5))
+        assert scan_native(_d18, [ev18], s18, sent18) == 0
+        assert len(s18.sent) == 1 and set(sent18) == {key18}
     finally:
-        _m18.HISTORY_FILE, _m18.SENT_FILE, _m18.STATE_FILE, _c18.SILENT_BOOKS = _o18
+        _mm.HISTORY_FILE, _mm.SENT_FILE, _mm.STATE_FILE = _o18
     # Krypto stávkovky vlastným tempom (60 s), Pinnacle/Stake z PULSESCORE_BOOKS ostávajú na svojom intervale
     from . import main as _m20, config as _c20
     _o20 = (_c20.PROVIDERS, _c20.PULSESCORE_KEY, _c20.PULSESCORE_BOOKS, _c20.CRYPTO_BOOKS, _c20.CRYPTO_INTERVAL_SEC,
@@ -1079,9 +1011,9 @@ def run():
     # Dvojtip mimo futbalu bez remízy u Pinnacle -> _fair_price NESMIE spadnúť (10. 11.: KeyError 'draw' zastavil skeny)
     from . import main as _m23
     h23 = Event("h23", "icehockey", "L", "Kometa", "Sparta", datetime.now(timezone.utc) + timedelta(hours=2))
-    h23.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 2.1, updated=_t11.time()))
-    h23.add_quote("h2h", "away", Quote("Pinnacle (PS3838)", 1.8, updated=_t11.time()))
-    h23.add_quote("dc", "X2", Quote("Bet365", 1.3, updated=_t11.time()))
+    h23.add_quote("h2h", "home", Quote("Pinnacle (PS3838)", 2.1, updated=_tt.time()))
+    h23.add_quote("h2h", "away", Quote("Pinnacle (PS3838)", 1.8, updated=_tt.time()))
+    h23.add_quote("dc", "X2", Quote("Bet365", 1.3, updated=_tt.time()))
     assert _m23._fair_price(h23, "dc", "X2") is None
     assert _m23._b365_event_stale(h23) is None
     assert _m23._safe(lambda x: 1 / 0, 5, default="ok") == "ok"          # chyba v kontrole -> default, nie pád
@@ -1150,7 +1082,7 @@ def run():
     assert _tc.parse_amount("/vklad 250") == 250 and _tc.parse_amount("250,5 €") == 250.5
     assert _tc.parse_amount("1") is None and _tc.parse_amount("abc") is None and _tc.parse_amount("2000000") is None and _tc.parse_amount("200000") == 200000 and _tc.parse_amount("1000000") == 1000000
     _d29 = _P25(_tf29.mkdtemp())
-    _old29 = (_tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api)
+    _old29 = (_tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api, _tc._current_tip)
     _calls29 = []
     try:
         _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS = _d29 / "v.json", _d29 / "t.pkl", None, None
@@ -1160,6 +1092,8 @@ def run():
             _ev29.add_quote("h2h", _o, Quote(_b, _p))
         _sb29 = find_surebets([_ev29], 100, 1, 30)[0]
         _pa = _tc.make_parts(_sb29, [_sb29])
+        assert not _tc._current_tip({"parts": _pa})  # historický tip nesmie znovu získať vklady
+        _tc._current_tip = lambda tip: True  # ďalej testujeme Telegram, nie pôvod nôh
         _stk = lambda t: [float(x) for x in re.findall(r"Stake: <code>(\d+\.\d+)</code>", t)]
         assert _tc.render(_pa, None) == _tc.render(_pa, 100.0) or abs(sum(_stk(_tc.render(_pa, 100.0))) - 100) < 1e-6
         _t250 = _tc.render(_pa, 250)
@@ -1215,13 +1149,14 @@ def run():
         _tx0, _ = _m23._build_tip(_sb29, [_sb29], False, "", ConsoleNotifier())
         assert "Vklad spolu: 100.00" in _tx0
     finally:
-        _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29
+        _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api, _tc._current_tip = _old29
     # skupina: správa je spoločná – nesmie sa prepísať; suma patrí používateľovi, vklady vidí len on (okno)
-    _old29g = (_tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api)
+    _old29g = (_tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api, _tc._current_tip)
     _cg = []
     try:
         _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS = _d29 / "vg.json", _d29 / "tg.pkl", None, None
         _tc._api = lambda token, method, **kw: _cg.append((method, kw))
+        _tc._current_tip = lambda tip: True
         _tc.register(-200, 11, _pa, "1", _sb29.event.start.timestamp())
         assert not _tc.is_private(-200) and _tc.is_private(5) and _tc.chat_amount(-200) is None
         _mg = _tc.markup(-200)["inline_keyboard"]
@@ -1276,7 +1211,7 @@ def run():
         assert len(_tc.stakes_text(_pa, 99999)) <= 200 and len(_tc.stakes_text(_pa, 1000000)) <= 200
         assert "e+" not in _tc.stakes_text(_pa, 1000000) and _tc._n(1000000) == "1 000 000" and _tc._n(250.5) == "250.5"
     finally:
-        _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api = _old29g
+        _tc.AMOUNTS_FILE, _tc.TIPS_FILE, _tc._AMOUNTS, _tc._TIPS, _tc._api, _tc._current_tip = _old29g
     # 32 súbežných klikov a rovnako veľa spojení na Telegram (inak sa spojenia pri návale otvárajú nanovo)
     assert _tc.WORKERS == 32 and _tc._SESSION.get_adapter("https://api.telegram.org")._pool_maxsize == 32
     # jednorazové odstránenie tlačidiel zo starých tipov; nové tipy (po spustení) ostanú s tlačidlami
@@ -1297,7 +1232,8 @@ def run():
         _mids = sorted(c[2]["message_id"] for c in _cc if c[1] == "editMessageReplyMarkup")
         assert _mids == [5, 21, 22], _mids
         assert all(c[2]["reply_markup"] == {"inline_keyboard": []} for c in _cc)
-        assert _tc._tip(-300, 23) and _tc._tip(-300, 21) is None and _tc.CLEANUP_FLAG.exists()
+        assert "-300:23" in _tc._TIPS and "-300:21" not in _tc._TIPS and _tc.CLEANUP_FLAG.exists()
+        assert _tc._tip(-300, 23) is None             # uloženie ešte nie je aktuálne overenie
         _cc.clear(); _tc._cleanup_once(["1:TOK"], time.time())              # druhé spustenie (reštart) už nič nerobí
         assert not _cc
     finally:
@@ -1371,18 +1307,6 @@ def run():
             _psm.RateLimiter.wait = _oldrl
     finally:
         _PSP.until, _PSP.hits = _oldp
-    # 11. 11.: tip sa nesmie poslať znova, keď sa zmení množina ID zápasu (Tipsport vypadol/vrátil sa)
-    _snt = {"tennis|b365:111|ts:222": {"profit": 7.97, "at": 100.0, "mid": 5},
-            "silent|tennis|b365:999": {"profit": 4.0, "at": 50.0},
-            "soccer|b365:111": {"profit": 3.0, "at": 300.0}}
-    assert _m23._prev_by_refs(_snt, "tennis|b365:111")["profit"] == 7.97           # Tipsport chýba -> nájde
-    assert _m23._prev_by_refs(_snt, "tennis|b365:111|ts:777")["mid"] == 5          # iné ID Tipsportu, rovnaký Bet365
-    assert _m23._prev_by_refs(_snt, "tennis|ts:222")["profit"] == 7.97
-    assert _m23._prev_by_refs(_snt, "tennis|b365:999") is None                      # tichý tip nie je odoslaný tip
-    assert _m23._prev_by_refs(_snt, "live|tennis|b365:111") is None                 # live ≠ prematch
-    assert _m23._prev_by_refs(_snt, "tennis|b365:1111") is None                     # iné ID (podreťazec) nie
-    assert _m23._prev_by_refs(_snt, "tennis|Sun|Harris|2026") is None
-    assert _m23._resend_decision(_m23._prev_by_refs(_snt, "tennis|b365:111"), 7.97, False, False, 200.0) == "skip"
     # Záznam identít zápasov (WP0.7, plán 11.3) – validácia párovania bez jediného requestu
     from .recorder_tests import run as run_recorder
     run_recorder()
@@ -1407,6 +1331,12 @@ def run():
     # obnova zo zálohy, stateless zrkadlo, cudzie zápisy, retencia, výkonnosť
     from .store_tests import run as run_store
     run_store()
+    from .verified_registry_tests import run as run_verified_registry
+    from .verified_identity_tests import run as run_verified_identity
+    from .publication_tests import run as run_publication
+    run_verified_registry()
+    run_verified_identity()
+    run_publication()
     # Legacy parsery cez engine_market (WP3.1, plán 11.9): oracle zmrznutých kľúčov + počítadlá
     from .legacy_tests import run as run_legacy
     run_legacy()

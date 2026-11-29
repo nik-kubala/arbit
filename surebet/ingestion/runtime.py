@@ -28,7 +28,7 @@ STATUS_EVERY_SEC = 30.0
 LIVE_SETTLE_SEC = 1.0
 PREMATCH_SETTLE_SEC = 20.0
 
-STORE = OddsStore()
+STORE = OddsStore(identity_index=True)
 _RUNNERS: dict[str, "Runner"] = {}
 _LOCK = threading.Lock()
 

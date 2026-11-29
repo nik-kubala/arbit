@@ -67,17 +67,21 @@ def _notifier(mid: str, fallback):
     return _NOTIFIERS[mid]
 
 
-def scan(events: list, notifier, sent: dict, lock) -> int:
-    from .arbitrage import find_surebets
-    from .notifier import format_message, format_others
+def scan(events: list, notifier, sent: dict, lock, *, publication_guard) -> int:
+    from .arbitrage import classify_opportunities
+    from .publication import delivery_id, native_fields
+    from .notifier import format_message, format_others, send_checked
     min_p = max(config.MARKET_MIN_PROFIT, config.SEND_MIN_PROFIT)
     new = 0
     for mid, m in config.MARKET_DEFS.items():
         names = market_names(mid)
         sports = config.MARKET_SPORT_KEYS
         sub = [e for e in _keep(events, lambda b, n=names: b in n) if not sports or e.sport in sports]
-        found = find_surebets(sub, config.TOTAL_STAKE, min_p, config.MAX_PROFIT,
-                              max_age_sec=config.MARKET_MAX_AGE_MIN * 60 or None, round_to=config.STAKE_ROUND)
+        age = config.MARKET_MAX_AGE_MIN * 60 or None
+        ops = classify_opportunities(sub, total_stake=config.TOTAL_STAKE, min_profit=min_p,
+                                     max_profit=config.MAX_PROFIT, max_age_sec=age, round_to=config.STAKE_ROUND)
+        _, allowed = publication_guard(age)
+        found = [sb for sb in ops.confirmed if allowed(sb)]
         by_event: dict[str, list] = {}
         for sb in found:
             by_event.setdefault(sb.event.id, []).append(sb)
@@ -91,17 +95,23 @@ def scan(events: list, notifier, sent: dict, lock) -> int:
         for group in by_event.values():
             group.sort(key=lambda x: x.profit_pct, reverse=True)
             best = group[0]
-            ekey = f"mkt:{mid}|{best.event.sport}|{best.event.home}|{best.event.away}|{best.event.start.isoformat()}"
+            ekey = f"mkt:{mid}|{delivery_id(best)}"
             with lock:
                 prev = sent.get(ekey)
             if prev is not None and best.profit_pct < prev.get("profit", 0) + config.RESEND_DELTA:
                 continue
+            _, allowed = publication_guard(age)
+            if not allowed(best):
+                continue
+            group = [best] + [sb for sb in group[1:] if allowed(sb)]
             ok = None
             if out is not None:
                 text = f"🌍 <b>{m['name']}</b>\n" + format_message(best, config.CURRENCY, config.WARN_ABOVE)
+                if best.settlement != "verified":
+                    text += "\n⚠️ Matematická príležitosť; vyhodnotenie stávok nie je overené."
                 if len(group) > 1:
                     text += format_others(group[1:4], config.CURRENCY)
-                ok = out.send(text)
+                ok = send_checked(out, text, lambda: publication_guard(age)[1](*group[:4]))
                 if ok is False or ok is None:
                     log.error("Trh %s: tip sa NEodoslal: %s – %s", m["name"], best.event.home, best.event.away)
                     continue
@@ -113,8 +123,10 @@ def scan(events: list, notifier, sent: dict, lock) -> int:
                     fh.write(json.dumps({"market": mid, "at": now, "sent": bool(ok), "sport": best.event.sport,
                                          "home": best.event.home, "away": best.event.away,
                                          "start": best.event.start.isoformat(), "bet": best.market,
-                                         "profit": best.profit_pct,
-                                         "legs": [{"book": l.bookmaker, "outcome": l.outcome, "price": l.price}
+                                         "profit": best.profit_pct, "identity_verified": best.identity_verified,
+                                         "settlement": best.settlement,
+                                         "legs": [{"book": l.bookmaker, "outcome": l.outcome, "price": l.price,
+                                                   **native_fields(l)}
                                                   for l in best.legs]}, ensure_ascii=False) + "\n")
             except OSError:
                 log.exception("Zápis market_tips.jsonl zlyhal")

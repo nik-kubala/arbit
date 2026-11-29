@@ -13,6 +13,7 @@ Type=simple
 User=surebet-server
 Group=surebet-server
 Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=MATCH_STORE_FILE=/var/lib/surebet-server/identity/match_registry.sqlite3
 EnvironmentFile=/etc/surebet-server/scanner.env
 # BOOKMAKERS a INGEST_REMOTE generuje surebetctl zo zapnutých zdrojov (prepisuje scanner.env)
 EnvironmentFile=-/etc/surebet-server/scanner-sources.env
@@ -29,6 +30,8 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+StateDirectory=surebet-server/identity
+StateDirectoryMode=0700
 ReadWritePaths=/var/lib/surebet-server/scanner
 MemoryHigh=2G
 MemoryMax=3G

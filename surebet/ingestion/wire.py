@@ -272,6 +272,7 @@ class RemoteAdapter(Adapter):
         self._headers = {TOKEN_HEADER: token} if token else {}
         self._cursor: dict[str, tuple[str, int] | None] = {}
         self._known: dict[str, list[str]] = {}      # posledná úspešná ponuka /sources na endpoint
+        self._owners: dict[str, tuple[str, ...]] = {}
         self._error: str | None = None
         self._rounds = 0                            # dokončených prechodov prúdmi (pre `ready`)
         self._boost_lock = threading.Lock()
@@ -329,6 +330,16 @@ class RemoteAdapter(Adapter):
                 self._known[base] = names       # len úspešná odpoveď vie zdroj odobrať
             for name in names:
                 owner.setdefault(name, []).append(base)
+        before, self._owners = self._owners, {name: tuple(bases) for name, bases in owner.items()}
+        for name, old in before.items():
+            new = self._owners.get(name, ())
+            if old == new:
+                continue
+            self._cursor.pop(name, None)
+            reason = ("duplicate_producer" if len(new) > 1 else
+                      "producer_changed" if new else "source_removed")
+            yield Batch(self.info.bookmaker, name, "remote:" + reason, 0, SNAPSHOT, self._clock(),
+                        Health(False, reason))
         tasks = {}
         for name, bases in owner.items():
             epoch, after = self._cursor.get(name) or (None, None)

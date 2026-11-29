@@ -21,7 +21,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 
 import requests
@@ -31,7 +32,7 @@ from ..arbitrage import BOOK_FAMILY
 from ..ingestion import bridge, coverage, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
-from ..ingestion.store import Applied, OddsStore
+from ..ingestion.store import Applied, OddsStore, SourceView, identity_index_keys
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
 from . import resolve
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB, History
@@ -85,6 +86,88 @@ class Lane:
                 "ingest_ms_avg": round(1000 * self.ingest_sec / self.batches, 2) if self.batches else None,
                 "backpressure_sec": round(self.wait_sec, 2), "last_batch": self.last_batch,
                 "tracked_fixtures": len(self.tracker.tracks), "seq": self.tracker.seq, "history": h}
+
+
+@dataclass(slots=True)
+class Snapshot:
+    """Jeden konzistentný lokálny okamih: kópia všetkých dráh + katalógová autorita.
+
+    Kópia sa robí pod čítacími zámkami všetkých dráh naraz a hneď ich pustí, takže zápis dávok nikdy nečaká
+    na výpočet. Katalóg (súbor producentov, zrkadlenie, vlastník exportu) sa čítal pred zámkami – súbor
+    producentov sa nesmie otvárať pod zámkou dráhy. Stiahnutie trhu sa číta živé pod zámkom trackera:
+    novší dôkaz môže bodovú kontrolu len vyradiť, nikdy schváliť."""
+    now: float
+    views: dict[str, tuple[SourceView, ...]]                  # stávkovka -> zdroje v okamihu snímky
+    owners: dict[tuple[str, str], list[str]]                  # (stávkovka, zdroj) -> exporty, ktoré ho ponúkajú
+    avail: dict[tuple[str, str], tuple[str | None, int]]      # push prúd -> (prečo nie, priorita producenta)
+    lanes: dict[str, Lane]
+    _index: dict | None = None
+    _by_book: dict = field(default_factory=dict)
+    _points: dict = field(default_factory=dict)
+
+    @classmethod
+    def build(cls, hub: "Hub", now: float) -> "Snapshot":
+        lanes = hub.lanes()
+        pairs = [pair for ln in lanes for pair in ln.store.catalogue()]
+        owners = {pair: hub._mirrored(*pair) for pair in pairs}
+        avail = hub._available(pairs, now)
+        with ExitStack() as stack:
+            for ln in lanes:
+                stack.enter_context(ln.store.read_lock())
+            views = {ln.bookmaker: tuple(ln.store.sources(ln.bookmaker, now)) for ln in lanes}
+        return cls(now, views, owners, avail, {ln.bookmaker: ln for ln in lanes})
+
+    def streams(self, bookmaker: str) -> list[resolve.Stream]:
+        if bookmaker not in self._by_book:
+            self._by_book[bookmaker] = Hub._streams(bookmaker, self.views.get(bookmaker, ()), self.owners, self.avail)
+        return self._by_book[bookmaker]
+
+    def _entries(self, bookmaker, fid):
+        if bookmaker not in self._points:
+            points = defaultdict(list)
+            for st in self.streams(bookmaker):
+                for fx in st.view.fixtures:
+                    points[fx.id].append((st, fx))
+            self._points[bookmaker] = points
+        return self._points[bookmaker].get(fid, ())
+
+    def candidates(self, sport, live, start, refs, native_ids):
+        if self._index is None:
+            self._index = defaultdict(dict)
+            for book in self.views:
+                for st in self.streams(book):
+                    pair = book, st.id
+                    if not st.available or not (pair in self.avail or len(self.owners.get(pair, ())) == 1):
+                        continue
+                    for fx in st.view.fixtures:
+                        for key in identity_index_keys(book, fx):
+                            self._index[key][(book, st.id, fx.id)] = fx
+        keys = [("start", sport, live, start), *(("ref", live, r) for r in refs),
+                *(("native", bk, fid) for bk, fid in native_ids)]
+        seen = set()
+        for key in keys:
+            for ident, fx in self._index.get(key, {}).items():
+                if ident not in seen:
+                    seen.add(ident)
+                    yield ident[0], ident[1], fx
+
+    def current(self, bookmaker: str, source: str, fixture_id: str, market_id: str | None = None):
+        """Bodový stav (`Fixture`, deadline, token) zápasu alebo trhu – len ak je `source` jeho autorita.
+        Zdroj, ktorý neponúka ani jeden export (zmizol z katalógu), autorita nie je: nikto ho nepotvrdzuje."""
+        streams = self.streams(bookmaker)
+        st = next((s for s in streams if s.id == source), None)
+        if st is None or not st.available:
+            return None
+        pair = (bookmaker, source)
+        # pull zdroj musí mať práve jedného vlastníka v katalógu (zmiznutý zdroj nikto nepotvrdzuje);
+        # push prúd vlastní producent a jeho dostupnosť už stráži Fleet (`avail`)
+        if self.avail.get(pair) is None and len(self.owners.get(pair) or ()) != 1:
+            return None
+        auth = resolve.authority(fixture_id, self._entries(bookmaker, fixture_id), market_id,
+                                 Hub._gone(self.lanes[bookmaker], bookmaker))
+        if auth.stream is None or auth.stream.id != source:
+            return None
+        return auth.fixture, auth.deadline, auth.token
 
 
 def _split_remote(value: str) -> list[str]:
@@ -187,6 +270,7 @@ class Hub:
         os.makedirs(self.history_dir, exist_ok=True)
         self.retain_days, self.retain_mb, self.min_free_mb = retain_days, retain_mb, min_free_mb
         self._lanes: dict[str, Lane] = {}
+        self._stores_lock = threading.RLock()           # spoločný pre všetky dráhy: snímka cez ne naraz
         self._owner: dict[tuple[str, str], Endpoint] = {}
         self._active: dict[str, int] = {}               # stávkovka -> počet prijatých push prúdov (strop Fleet.max_lanes)
         self._lock = threading.Lock()
@@ -205,7 +289,9 @@ class Hub:
             if ln is None and create:
                 hist = History(os.path.join(self.history_dir, _filename(bookmaker)), self.retain_days,
                                self.retain_mb, self._clock, min_free_mb=self.min_free_mb)
-                ln = self._lanes[bookmaker] = Lane(bookmaker, OddsStore(self._clock), Tracker(hist, self._clock),
+                ln = self._lanes[bookmaker] = Lane(bookmaker, OddsStore(self._clock, identity_index=True,
+                                                                       lock=self._stores_lock),
+                                                   Tracker(hist, self._clock),
                                                    hist)
                 if self._started:
                     hist.start()
@@ -449,23 +535,69 @@ class Hub:
         parts = source.split("/", 2)
         return "/".join(parts[:2]) if len(parts) == 3 else source
 
-    def streams(self, bookmaker: str, now: float | None = None) -> list[resolve.Stream]:
-        """Prúdy stávkovky s dostupnosťou: store (medzera, health, ttl) a producent (spojenie, bye, beh)."""
-        ln = self.lane(bookmaker, create=False)
-        if ln is None:
-            return []
-        now = self._clock() if now is None else now
+    def _available(self, pairs, now: float) -> dict[tuple[str, str], tuple[str | None, int]]:
+        """Dostupnosť push prúdov. `Fleet.available` číta súbor producentov (I/O) – nikdy pod zámkou dráhy."""
+        if self.fleet is None:
+            return {}
+        return {pair: self.fleet.available(*pair, now) for pair in pairs}
+
+    @staticmethod
+    def _streams(bookmaker: str, views, owners: dict, avail: dict) -> list[resolve.Stream]:
         out = []
-        for v in ln.store.sources(bookmaker, now):
-            av = self.fleet.available(bookmaker, v.source, now) if self.fleet is not None else None
+        for v in views:
+            pair = (bookmaker, v.source)
+            av = avail.get(pair)
             why, prio = av if av is not None else (None, 0)
-            mirrored = self._mirrored(bookmaker, v.source)
+            mirrored = owners.get(pair) or ()
             if len(mirrored) > 1:
                 why = f"duplicate_producer: {v.source} ponúka {', '.join(mirrored)}"
             out.append(resolve.Stream(v, v.usable and why is None, v.reasons + ((why,) if why else ()), prio))
         return out
 
-    def _gone(self, ln: Lane, bookmaker: str):
+    def streams(self, bookmaker: str, now: float | None = None) -> list[resolve.Stream]:
+        """Prúdy stávkovky s dostupnosťou: store (medzera, health, ttl) a producent (spojenie, bye, beh)."""
+        snap = getattr(self._local, "snap", None)
+        if snap is not None:                        # vnorená snímka: rovnaký okamih ako zvyšok výpočtu
+            return snap.streams(bookmaker)
+        ln = self.lane(bookmaker, create=False)
+        if ln is None:
+            return []
+        now = self._clock() if now is None else now
+        pairs = [pair for pair in ln.store.catalogue() if pair[0] == bookmaker]
+        return self._streams(bookmaker, ln.store.sources(bookmaker, now),
+                             {pair: self._mirrored(*pair) for pair in pairs}, self._available(pairs, now))
+
+    @contextmanager
+    def snapshot(self, now: float | None = None):
+        """Konzistentná lokálna snímka pre celý výpočet; vnorená dostane tú istú (jeden okamih).
+
+        Vnorená snímka je tá istá aj vtedy, keď volajúci podá iný `now` – jeden výpočet = jeden okamih."""
+        snap = getattr(self._local, "snap", None)
+        if snap is not None:
+            yield snap
+            return
+        self._local.snap = Snapshot.build(self, self._clock() if now is None else now)
+        try:
+            yield self._local.snap
+        finally:
+            self._local.snap = None
+
+    def current_fixture(self, bookmaker: str, source: str, fixture_id: str, now: float, *,
+                        market_id: str | None = None):
+        """Bodové čítanie z natívnej ponuky, s rovnakou bránou producenta ako export.
+
+        (Fixture, deadline, token) len ak je `source` práve autorita tohto trhu (`market_id`) alebo zápasu
+        (`market_id=None`) v zjednotenom pohľade – víťazná kópia, žiadne neskoršie stiahnutie, jediný
+        vlastník v katalógu. Inak None: prúd, ktorý už nie je víťaz alebo zmizol z ponuky, tip neoverí."""
+        with self.snapshot(now) as snap:
+            return snap.current(bookmaker, source, fixture_id, market_id)
+
+    def identity_candidates(self, sport, live, start, refs, now, *, native_ids=()):
+        with self.snapshot(now) as snap:
+            yield from snap.candidates(sport, live, start, refs, native_ids)
+
+    @staticmethod
+    def _gone(ln: Lane, bookmaker: str):
         def gone(stream: str, fid: str):
             with ln.tracker.lock:
                 tr = ln.tracker.tracks.get((bookmaker, stream, fid))

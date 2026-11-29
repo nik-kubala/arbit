@@ -1,0 +1,476 @@
+{
+  "at": 1795877088.07,
+  "batches": [
+    {
+      "schema": "surebet-odds/1",
+      "bookmaker": "FortunaSK",
+      "source": "prematch",
+      "epoch": "incident-replay",
+      "seq": 1,
+      "kind": "snapshot",
+      "at": 1795877088.07,
+      "health": {
+        "usable": true,
+        "state": "ok",
+        "reasons": [],
+        "ttl": 180
+      },
+      "fixtures": [
+        {
+          "id": "ufo:mtch:1y3-0be",
+          "name": "Telford - South Shields",
+          "sport_raw": "ufo:sprt:00",
+          "confirmed_at": 1795877080.6070445,
+          "max_age": 496.22347480106106,
+          "markets": [
+            {
+              "id": "ufo:mkt:1y3-0be-00z",
+              "name": "South Shields počet gólov 1.5",
+              "selections": [
+                {
+                  "id": "ufo:opt:1y3-0be-00z-00",
+                  "name": "Menej ako 1.5",
+                  "price": 1.76,
+                  "status": "open",
+                  "role": "under"
+                },
+                {
+                  "id": "ufo:opt:1y3-0be-00z-01",
+                  "name": "Viac ako 1.5",
+                  "price": 1.92,
+                  "status": "open",
+                  "role": "over"
+                }
+              ],
+              "type_id": "ufo:mtyp:00-13",
+              "status": "open",
+              "semantics": {
+                "family": "totals",
+                "way": 2,
+                "period": "match",
+                "scope": "regulation",
+                "unit": "goals",
+                "line": 1.5,
+                "side": "away",
+                "parts": []
+              },
+              "note": null,
+              "observed_at": 1795877080.6070445,
+              "source_ts": null,
+              "transport": "REST:detail",
+              "confirmed_at": 1795877080.6070445,
+              "max_age": 496.22347480106106
+            },
+            {
+              "id": "ufo:mkt:1y3-0be-00l",
+              "name": "Výsledok zápasu",
+              "selections": [
+                {
+                  "id": "ufo:opt:1y3-0be-00l-02",
+                  "name": "0",
+                  "price": 3.5,
+                  "status": "open",
+                  "role": "draw"
+                },
+                {
+                  "id": "ufo:opt:1y3-0be-00l-00",
+                  "name": "1",
+                  "price": 2.46,
+                  "status": "open",
+                  "role": "home"
+                },
+                {
+                  "id": "ufo:opt:1y3-0be-00l-01",
+                  "name": "2",
+                  "price": 2.46,
+                  "status": "open",
+                  "role": "away"
+                }
+              ],
+              "type_id": "ufo:mtyp:00-00",
+              "status": "open",
+              "semantics": {
+                "family": "winner",
+                "way": 3,
+                "period": "match",
+                "scope": "regulation",
+                "unit": null,
+                "line": null,
+                "side": null,
+                "parts": []
+              },
+              "note": null,
+              "observed_at": 1795877080.6070445,
+              "source_ts": null,
+              "transport": "REST:detail",
+              "confirmed_at": 1795877080.6070445,
+              "max_age": 496.22347480106106
+            }
+          ],
+          "sport": "soccer",
+          "competition": "6. Anglicko - sever",
+          "competition_id": "ufo:tour:00-03t",
+          "home": "Telford",
+          "away": "South Shields",
+          "start": 1795878000.0,
+          "live": false,
+          "status": "open",
+          "complete": true,
+          "declared_markets": 2,
+          "observed_at": 1795877080.6070445,
+          "source_ts": null,
+          "url": "https://www.ifortuna.sk/stavkovanie/futbal/anglicko/6-anglicko-sever/telford-south-shields",
+          "score": null,
+          "clock": null,
+          "refs": {
+            "sportradar": "72759516"
+          },
+          "squad": null
+        },
+        {
+          "id": "ufo:mtch:1y3-0bb",
+          "name": "Oxford City - Southport",
+          "sport_raw": "ufo:sprt:00",
+          "confirmed_at": 1795877072.3015065,
+          "max_age": 496.22347480106106,
+          "markets": [
+            {
+              "id": "ufo:mkt:1y3-0bb-004",
+              "name": "Southport počet gólov 1.5",
+              "selections": [
+                {
+                  "id": "ufo:opt:1y3-0bb-004-00",
+                  "name": "Viac ako 1.5",
+                  "price": 3.75,
+                  "status": "open",
+                  "role": "over"
+                },
+                {
+                  "id": "ufo:opt:1y3-0bb-004-01",
+                  "name": "Menej ako 1.5",
+                  "price": 1.22,
+                  "status": "open",
+                  "role": "under"
+                }
+              ],
+              "type_id": "ufo:mtyp:00-13",
+              "status": "open",
+              "semantics": {
+                "family": "totals",
+                "way": 2,
+                "period": "match",
+                "scope": "regulation",
+                "unit": "goals",
+                "line": 1.5,
+                "side": "away",
+                "parts": []
+              },
+              "note": null,
+              "observed_at": 1795877072.3015065,
+              "source_ts": null,
+              "transport": "REST:detail",
+              "confirmed_at": 1795877072.3015065,
+              "max_age": 496.22347480106106
+            },
+            {
+              "id": "ufo:mkt:1y3-0bb-00w",
+              "name": "Výsledok zápasu",
+              "selections": [
+                {
+                  "id": "ufo:opt:1y3-0bb-00w-02",
+                  "name": "2",
+                  "price": 7.2,
+                  "status": "open",
+                  "role": "away"
+                },
+                {
+                  "id": "ufo:opt:1y3-0bb-00w-00",
+                  "name": "0",
+                  "price": 5.0,
+                  "status": "open",
+                  "role": "draw"
+                },
+                {
+                  "id": "ufo:opt:1y3-0bb-00w-01",
+                  "name": "1",
+                  "price": 1.31,
+                  "status": "open",
+                  "role": "home"
+                }
+              ],
+              "type_id": "ufo:mtyp:00-00",
+              "status": "open",
+              "semantics": {
+                "family": "winner",
+                "way": 3,
+                "period": "match",
+                "scope": "regulation",
+                "unit": null,
+                "line": null,
+                "side": null,
+                "parts": []
+              },
+              "note": null,
+              "observed_at": 1795877072.3015065,
+              "source_ts": null,
+              "transport": "REST:detail",
+              "confirmed_at": 1795877072.3015065,
+              "max_age": 496.22347480106106
+            }
+          ],
+          "sport": "soccer",
+          "competition": "6. Anglicko - sever",
+          "competition_id": "ufo:tour:00-03t",
+          "home": "Oxford City",
+          "away": "Southport",
+          "start": 1795878000.0,
+          "live": false,
+          "status": "open",
+          "complete": true,
+          "declared_markets": 2,
+          "observed_at": 1795877072.3015065,
+          "source_ts": null,
+          "url": "https://www.ifortuna.sk/stavkovanie/futbal/anglicko/6-anglicko-sever/oxford-city-southport",
+          "score": null,
+          "clock": null,
+          "refs": {
+            "sportradar": "72759534"
+          },
+          "squad": null
+        }
+      ]
+    },
+    {
+      "schema": "surebet-odds/1",
+      "bookmaker": "NikeSK",
+      "source": "prematch",
+      "epoch": "incident-replay",
+      "seq": 1,
+      "kind": "snapshot",
+      "at": 1795877088.07,
+      "health": {
+        "usable": true,
+        "state": "ok",
+        "reasons": [],
+        "ttl": 180
+      },
+      "fixtures": [
+        {
+          "id": "1016241373",
+          "name": "Oxford City – Southport",
+          "sport_raw": "1",
+          "sport": "soccer",
+          "competition": "Anglicko VI. liga Sever",
+          "competition_id": "7664",
+          "home": "Oxford City",
+          "away": "Southport",
+          "start": 1795878000.0,
+          "live": false,
+          "status": "open",
+          "complete": true,
+          "declared_markets": 2,
+          "confirmed_at": 1795877059.728,
+          "max_age": 120.0,
+          "observed_at": 1795877059.728,
+          "source_ts": null,
+          "url": "https://www.nike.sk/tipovanie/futbal",
+          "score": null,
+          "clock": null,
+          "refs": {},
+          "squad": null,
+          "markets": [
+            {
+              "id": "965791189",
+              "name": "Zápas",
+              "type_id": "361",
+              "status": "open",
+              "semantics": {
+                "family": "winner",
+                "way": 3,
+                "period": "match",
+                "scope": "regulation",
+                "unit": null,
+                "line": null,
+                "side": null
+              },
+              "note": null,
+              "observed_at": 1795877059.728,
+              "source_ts": null,
+              "transport": "CDP:detail",
+              "confirmed_at": null,
+              "max_age": null,
+              "selections": [
+                {
+                  "id": "49",
+                  "name": "Oxford City",
+                  "price": 1.32,
+                  "status": "open",
+                  "role": "home"
+                },
+                {
+                  "id": "88",
+                  "name": "remíza",
+                  "price": 5.0,
+                  "status": "open",
+                  "role": "draw"
+                },
+                {
+                  "id": "50",
+                  "name": "Southport",
+                  "price": 7.0,
+                  "status": "open",
+                  "role": "away"
+                }
+              ]
+            },
+            {
+              "id": "965791208",
+              "name": "Oxford City - Southport: Southport počet gólov hosti",
+              "type_id": "624",
+              "status": "open",
+              "semantics": {
+                "family": "totals",
+                "way": 2,
+                "period": "match",
+                "scope": "regulation",
+                "unit": "goals",
+                "line": 1.5,
+                "side": "away"
+              },
+              "note": null,
+              "observed_at": 1795877059.728,
+              "source_ts": null,
+              "transport": "CDP:detail",
+              "confirmed_at": null,
+              "max_age": null,
+              "selections": [
+                {
+                  "id": "49",
+                  "name": "menej ako 1.5",
+                  "price": 1.21,
+                  "status": "open",
+                  "role": "under"
+                },
+                {
+                  "id": "50",
+                  "name": "viac ako 1.5",
+                  "price": 3.9,
+                  "status": "open",
+                  "role": "over"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "1016241376",
+          "name": "Telford – South Shields",
+          "sport_raw": "1",
+          "sport": "soccer",
+          "competition": "Anglicko VI. liga Sever",
+          "competition_id": "7664",
+          "home": "Telford",
+          "away": "South Shields",
+          "start": 1795878000.0,
+          "live": false,
+          "status": "open",
+          "complete": true,
+          "declared_markets": 2,
+          "confirmed_at": 1795877084.154,
+          "max_age": 120.0,
+          "observed_at": 1795877084.154,
+          "source_ts": null,
+          "url": "https://www.nike.sk/tipovanie/futbal",
+          "score": null,
+          "clock": null,
+          "refs": {},
+          "squad": null,
+          "markets": [
+            {
+              "id": "965791412",
+              "name": "Zápas",
+              "type_id": "361",
+              "status": "open",
+              "semantics": {
+                "family": "winner",
+                "way": 3,
+                "period": "match",
+                "scope": "regulation",
+                "unit": null,
+                "line": null,
+                "side": null
+              },
+              "note": null,
+              "observed_at": 1795877084.154,
+              "source_ts": null,
+              "transport": "CDP:detail",
+              "confirmed_at": null,
+              "max_age": null,
+              "selections": [
+                {
+                  "id": "49",
+                  "name": "Telford",
+                  "price": 2.46,
+                  "status": "open",
+                  "role": "home"
+                },
+                {
+                  "id": "88",
+                  "name": "remíza",
+                  "price": 3.5,
+                  "status": "open",
+                  "role": "draw"
+                },
+                {
+                  "id": "50",
+                  "name": "South Shields",
+                  "price": 2.46,
+                  "status": "open",
+                  "role": "away"
+                }
+              ]
+            },
+            {
+              "id": "965791429",
+              "name": "Telford - South Shields: South Shields počet gólov hosti",
+              "type_id": "624",
+              "status": "open",
+              "semantics": {
+                "family": "totals",
+                "way": 2,
+                "period": "match",
+                "scope": "regulation",
+                "unit": "goals",
+                "line": 1.5,
+                "side": "away"
+              },
+              "note": null,
+              "observed_at": 1795877084.154,
+              "source_ts": null,
+              "transport": "CDP:detail",
+              "confirmed_at": null,
+              "max_age": null,
+              "selections": [
+                {
+                  "id": "49",
+                  "name": "menej ako 1.5",
+                  "price": 1.77,
+                  "status": "open",
+                  "role": "under"
+                },
+                {
+                  "id": "50",
+                  "name": "viac ako 1.5",
+                  "price": 1.94,
+                  "status": "open",
+                  "role": "over"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "note": "Reduced normalized PREMATCH replay. Nike market definitions and quotes from the captured gateway snapshot. Fortuna market definitions from Inspector normalized raw; used prices checked against retained opportunity legs; Fortuna timestamps rebased to matching retained leg confirmations. Batch epochs/seq and replay delta are synthetic."
+}

@@ -1,0 +1,230 @@
+"""Publikačná brána: overí, že tip stojí na overenej identite skupiny a na presných natívnych kurzoch.
+
+`validate()` nemení klasifikáciu ani settlement. Nastaví `identity_verified` (False pri každom odmietnutí,
+True až po poslednej kontrole) a pri úspechu aj `identity_valid_until` = najbližší zdroj, register,
+vek kurzu alebo začiatok zápasu, dokedy overenie platí.
+
+Dôkaz skupiny dodáva matcher (`EventIdentityProof`, `verify_event_group`, `verified_orientation`).
+Tu sa navyše kontroluje, že každá noha ukazuje na presný objekt kurzu v zlúčenom zápase aj v natívnej
+snímke člena, že transformácia trhu sedí (prehodené strany, čiara, obdobie, tímové roly, kríženia),
+že token spojitosti súhlasí a – ak volajúci dodá `current` – že aktuálny stav zdroja má ten istý trh
+a výber, význam, cenu, čerstvosť a poradie strán.
+"""
+from __future__ import annotations
+
+import json
+import math
+
+from . import identity, matcher
+from .arbitrage import leg_market, valid_price
+from .ingestion import bridge
+from .ingestion.contract import OPEN
+from .markets import swapped_key, swapped_outcome
+
+
+def delivery_id(sb) -> str:
+    """Kľúč správy nezávisí od nevybratých členov ani od ponuky trhov."""
+    native = sorted({(leg.bookmaker, leg.quote.ref) for leg in sb.legs})
+    return sb.event.identity_proof.instance + "|" + json.dumps(native, separators=(",", ":"))
+
+
+def validate_current(bets, evidence, max_age, store) -> bool:
+    """Všetky zobrazené príležitosti musia byť platné v tom istom stave lokálneho store."""
+    import time
+
+    with store.read_lock():
+        now = time.time()
+        for sb in bets:
+            if validate(sb, evidence, now, max_age, current=store.authoritative_fixture) is not None:
+                return False
+            if not matcher.current_cohort(sb.event, evidence, now, store.identity_candidates):
+                sb.identity_verified, sb.identity_valid_until = False, None
+                return False
+    return True
+
+
+def validate(sb, evidence, now: float, max_age: float | None = None, *, current=None) -> str | None:
+    """Overí tip; None = overený. Inak vráti dôvod odmietnutia (stabilný snake_case kľúč).
+    `current(bookmaker, source, fixture_id, now, *, market_id) -> (Fixture, deadline, token) | None`
+    vráti autoritatívnu kópiu pre trh; None = len natívna snímka (offline testy)."""
+    sb.identity_verified = False
+    sb.identity_valid_until = None
+    if not isinstance(now, (int, float)) or not math.isfinite(now):
+        return "now_invalid"
+    proof = sb.event.identity_proof
+    native_map = getattr(proof, "native", None)
+    instance = getattr(proof, "instance", None)
+    if not isinstance(native_map, dict) or len(native_map) < 2 or not isinstance(instance, str) or not instance:
+        return "identity_unverified"
+    if not matcher.verify_event_group(sb.event, evidence):
+        return "identity_group_unverified"
+    if not sb.legs:
+        return "no_legs"
+    limits: list[float] = []
+    until = _registry_until(proof)
+    if until is not None:
+        limits.append(until)
+    if not sb.event.live:
+        start = sb.event.start
+        if start is None or start.utcoffset() is None or not math.isfinite(start.timestamp()):
+            return "event_invalid"
+        if start.timestamp() <= now:
+            return "started"
+        limits.append(start.timestamp())
+    decisions: dict = {}
+    for leg in sb.legs:
+        why, more = _leg(sb, leg, native_map, evidence, now, max_age, current, decisions)
+        if why:
+            return why
+        limits.extend(more)
+    if not all(math.isfinite(x) for x in limits):
+        return "event_invalid"
+    if limits and min(limits) <= now:
+        return "identity_expired"
+    sb.identity_valid_until = min(limits) if limits else None
+    sb.identity_verified = True
+    return None
+
+
+def native_fields(leg) -> dict:
+    """JSON polia natívneho pôvodu nohy (source/fixture/market_id/selection_id/trace/expires) alebo {}."""
+    q = leg.quote
+    raw = (q.trace or "").split("|") if q is not None else ()
+    if q is None or not q.ref or len(raw) != 3 or not all(raw):
+        return {}
+    return {"source": raw[0], "fixture": q.ref, "market_id": raw[1], "selection_id": raw[2],
+            "trace": q.trace, "expires": q.expires}
+
+
+def _registry_until(proof) -> float | None:
+    """Najbližšia expirácia overených riadkov registra, na ktorých dôkaz stojí."""
+    limits = []
+    for sig in (getattr(proof, "signatures", None) or {}).values():
+        for record in getattr(sig, "records", ()):
+            valid = getattr(record, "valid_until", None)
+            if valid is not None and math.isfinite(valid):
+                limits.append(valid)
+    return min(limits) if limits else None
+
+
+def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, current, decisions: dict):
+    """(dôvod odmietnutia | None, limity platnosti)."""
+    q = leg.quote
+    if q is None:
+        return "leg_unquoted", ()
+    raw = (q.trace or "").split("|")
+    if len(raw) != 3 or not all(raw) or not q.ref:
+        return "quote_provenance", ()
+    src, market_id, selection_id = raw
+    if (not valid_price(q.price) or not math.isfinite(q.price)
+            or leg.bookmaker != q.bookmaker or leg.price != q.price):
+        return "leg_mismatch", ()
+    if not (isinstance(leg.stake, (int, float)) and math.isfinite(leg.stake)):
+        return "leg_mismatch", ()
+    if not (isinstance(q.updated, (int, float)) and math.isfinite(q.updated)):
+        return "quote_undated", ()
+    if q.expires is not None and (not math.isfinite(q.expires) or now > q.expires):
+        return "quote_stale", ()
+    if max_age is not None and now - q.updated > max_age:
+        return "quote_stale", ()
+    key = leg_market(sb.market, leg.outcome)          # trh zlúčeného zápasu, v ktorom noha leží
+    if not any(x is q for x in sb.event.markets.get(key, {}).get(leg.outcome, ())):
+        return "quote_not_merged", ()
+    native = native_map.get(f"{q.bookmaker}:{q.ref}")
+    if native is None:
+        return "native_missing", ()
+    if native.identity_conflict:
+        return "native_conflict", ()
+    if native.identity_source != (q.bookmaker, src) and current is None:
+        return "native_provenance", ()
+    orientation = matcher.verified_orientation(sb.event, native, evidence)
+    if orientation is None:
+        return "orientation_unverified", ()
+    nkey, nout = key, leg.outcome
+    if orientation == "swapped":
+        nkey, nout = swapped_key(nkey), swapped_outcome(key, leg.outcome)
+    limits = [] if q.expires is None else [q.expires]
+    if max_age is not None:
+        limits.append(q.updated + max_age)
+    if native.markets:                               # snímka, z ktorej tip vznikol: presný objekt kurzu
+        if not any(x is q for x in native.markets.get(nkey, {}).get(nout, ())):
+            return "native_provenance", ()
+    elif current is None:
+        return "native_missing", ()                  # dôkaz bez kurzov nemá čím dosvedčiť pôvod
+    if current is not None:
+        why, more = _current(native, q, src, market_id, selection_id, key, leg.outcome,
+                             orientation, evidence, now, max_age, current, decisions)
+        if why:
+            return why, ()
+        limits.extend(more)
+    return None, tuple(limits)
+
+
+def _current(native, q, src, market_id, selection_id, key, outcome, orientation, evidence,
+             now: float, max_age: float | None, current, decisions: dict):
+    """Aktuálny stav zdroja: hlavička, spojitosť, trh a výber v poradí strán aktuálneho zápasu."""
+    hit = current(q.bookmaker, src, q.ref, now, market_id=market_id)
+    if not hit:
+        return "native_unavailable", ()
+    fx, deadline = hit[0], hit[1]
+    token = hit[2] if len(hit) > 2 else None
+    if token is None or q.continuity is None:
+        # shortcut: bez tokenu spojitosti nevieme odlíšiť ten istý stav od re-addu s rovnakými kurzami
+        return "continuity_unverified", ()
+    if token != q.continuity:
+        return "continuity_changed", ()
+    limits: list[float] = []
+    if deadline is not None:
+        if not math.isfinite(deadline) or now > deadline:
+            return "native_stale", ()
+        limits.append(deadline)
+    why = bridge._fixture_reason(fx, now)
+    if why:
+        return f"native_{why}", ()
+    head = bridge.native_event(fx, *native.identity_source)
+    if head is None or head.identity_conflict:
+        return "native_header", ()
+    if fx.id != q.ref or fx.live != native.live or fx.sport != native.sport:
+        return "native_header", ()
+    original = identity.fixture_evidence(native, evidence)
+    present = identity.fixture_evidence(head, evidence)
+    if original is None or present is None:
+        return "native_header", ()
+    rel = matcher._verified_orientation(original, present)
+    if (rel is None or (present.competition and original.competition and present.competition != original.competition)
+            or any(dict(original.refs).get(ns, ref) != ref for ns, ref in present.refs)):
+        return "native_header", ()
+    score = matcher._norm_score(head.score)
+    if head.live and score is not None and (score[::-1] if rel == "swapped" else score) != matcher._norm_score(native.score):
+        return "native_header", ()
+    flip = rel != orientation                        # skupina -> natívny člen -> aktuálny stav
+    ckey, cout = (swapped_key(key), swapped_outcome(key, outcome)) if flip else (key, outcome)
+    market = next((m for m in fx.markets if m.id == market_id), None)
+    if market is None:
+        return "native_missing", ()
+    rows = decisions.get((q.bookmaker, src, q.ref))
+    if rows is None:
+        rows = decisions[(q.bookmaker, src, q.ref)] = {r[0].id: r for r in bridge._decide(fx, now)}
+    row = rows.get(market_id)
+    if row is None:
+        return "native_missing", ()
+    if row[2]:
+        return f"native_{row[2]}", ()
+    if row[1] != ckey:
+        return "native_semantics", ()
+    selection = next((s for s in market.selections if s.id == selection_id), None)
+    if selection is None:
+        return "native_missing", ()
+    if selection.status != OPEN or selection.role != cout:
+        return "native_semantics", ()
+    if selection.price is None or not valid_price(selection.price) or selection.price != q.price:
+        return "native_price", ()
+    at = market.confirmed_at or fx.confirmed_at
+    if not math.isfinite(at):
+        return "native_invalid", ()
+    if max_age is not None:
+        if now - at > max_age:
+            return "native_stale", ()
+        limits.append(at + max_age)
+    limits.append(at + (market.max_age or fx.max_age))
+    return None, tuple(limits)

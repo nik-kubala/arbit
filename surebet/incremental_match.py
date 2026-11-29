@@ -114,6 +114,8 @@ class MatchMemo:
         self.key = None
         self.components = self.hits = self.misses = self.rematched = self.fallbacks = self.mismatches = 0
         self.pairs = 0                       # vyhodnotené kandidátske páry (vetá) – miera práce na grafe
+        self._verified = {}
+        self._verified_touched = set()
         self._reset()
 
     def _reset(self) -> None:
@@ -124,6 +126,27 @@ class MatchMemo:
         self.comps: dict[int, tuple] = {}            # číslo -> (členovia, poradie, zdroje, výsledok)
         self.next_comp = 0
         self.edges = 0
+    def verified_contexts(self, instance, items, evaluate) -> tuple:
+        """Dôkazy a skóre zneplatňujú iba príslušnú inštanciu, ceny nie."""
+        key = tuple((ev.id, sig, ev.score, ev.league) for ev, sig in items)
+        old = self._verified.get(instance)
+        self._verified_touched.add(instance)
+        if old is not None and old[0] == key:
+            self.hits += 1
+            return old[1]
+        self.misses += 1
+        self.rematched += len(items)
+        contexts = evaluate(items)
+        self._verified[instance] = key, contexts
+        return contexts
+
+    def sweep_verified(self, instances) -> None:
+        self.calls += 1
+        self.components += len(instances)
+        for key in self._verified.keys() - self._verified_touched:
+            del self._verified[key]
+        self._verified_touched.clear()
+
 
     def resolve(self, sources: list[list[Event]], threshold: float = 0.8,
                 time_tol: timedelta = timedelta(minutes=15), v2: bool | None = None,

@@ -4,7 +4,9 @@ Hľadanie jedného zápasu (`arbitrage._event_surebets`) sa skladá z nezávisl�
 krížové dvojice (víťaz/DC, futbal DNB/DC), každý trh zvlášť, dimenzia čiar (totals/ah bez čiary) a os
 (`axis_dim`). Časť číta iba svoje trhy, ev.sport, množinu stávkoviek s prehodenými tímami (flipped_books
 nad h2h_regtime/h2h) a z kurzov stávkovku, platnú cenu a platnosť voči `now` (expires, známy vek);
-link/updated/slip/where sa len kopírujú do nôh. Signatúra trhu obsahuje práve tieto vstupy (aj poradie
+link/updated/slip/where sa len kopírujú do nôh; z kurzu ide do signatúry aj token spojitosti zápasu
+(rovnaká cena po re-adde je iný stav, takže pamäť sa nesmie zhodnúť). Signatúra trhu obsahuje práve
+tieto vstupy (aj poradie
 výsledkov a kurzov), výsledok časti sa pamätá ako pozície vybraných kurzov a nohy sa pri zásahu poskladajú
 z AKTUÁLNYCH kurzov na tých pozíciách.
 
@@ -58,7 +60,7 @@ def _market_entry(m: str, outs: dict, now: float, max_age_sec: float | None) -> 
             p = q.price
             t = type(p)
             if not ((1 < p < _INF) if t is float or t is int else valid(p)):    # = arbitrage.valid_price
-                ext((q.bookmaker, None, 0))      # neplatná cena: _fresh/_undated čas ani vek nečítajú
+                ext((q.bookmaker, None, 0, q.continuity))      # neplatná cena: _fresh/_undated čas ani vek nečítajú
                 continue
             e = q.expires
             bits = 1
@@ -80,7 +82,7 @@ def _market_entry(m: str, outs: dict, now: float, max_age_sec: float | None) -> 
                             ut = u
                     elif u > uf:
                         uf = u
-            ext((q.bookmaker, p, bits))
+            ext((q.bookmaker, p, bits, q.continuity))    # token: rovnaká cena po re-add je iný stav
     return tuple(out), et, ef, ut, uf
 
 
@@ -146,14 +148,15 @@ def _build(ev: Event, row: tuple) -> Surebet:
     out = []
     for outcome, m, o, i, stake in legs:
         q = ev.markets[m][o][i]
-        out.append(Leg(outcome, q.bookmaker, q.price, stake, q.link, q.updated, q.slip, q.where))
+        out.append(Leg(outcome, q.bookmaker, q.price, stake, q.link, q.updated, q.slip, q.where, quote=q))
     return Surebet(ev, market, profit, total, out)
 
 
 def _rows(found: list[Surebet]) -> list:
     """Porovnanie s referenciou: všetko, čo surebet z hľadania nesie."""
     return [(sb.event.id, sb.market, sb.profit_pct, sb.total_stake,
-             [(l.outcome, l.bookmaker, l.price, l.stake, l.link, l.updated, l.slip, l.where) for l in sb.legs])
+             [(l.outcome, l.bookmaker, l.price, l.stake, l.link, l.updated, l.slip, l.where, id(l.quote))
+              for l in sb.legs])
             for sb in found]
 
 
@@ -332,7 +335,12 @@ class ArbMemo:
         args = (total_stake, min_profit, max_profit, round_to, family)
         found: list[Surebet] = []
         for ev, sig in zip(events, sigs):
-            slot = self._slot(("event", ev.sport, *sig.values()))
+            proof = ev.identity_proof
+            identity_key = None if proof is None else (
+                proof.instance, tuple(proof.signatures.items()), tuple(ev.orient.items()),
+                tuple((mid, n.score, n.league) for mid, n in proof.native.items()))
+            # Číselné jednotky nižšie sú bez identity, ale výsledok zápasu ňou nesmie prežiť.
+            slot = self._slot(("event", ev.sport, identity_key, *sig.values()))
             rows = slot.get(pk) if slot is not None else None
             if rows is not None:
                 self.hits += 1

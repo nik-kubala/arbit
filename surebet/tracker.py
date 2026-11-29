@@ -32,8 +32,18 @@ EVENT_MISSING_SEC = 300                        # celý zápas chýba v dátach (
 
 
 def _ev_key(ev) -> str:
-    """Identita zápasu pre sledovanie: kanonické ID z párovania (ak ho dá), inak mená (WP1.7)."""
-    return ev.canonical_id or f"{ev.sport}|{ev.home}|{ev.away}"
+    proof = ev.identity_proof
+    return proof.instance if proof is not None else ev.canonical_id or f"{ev.sport}|{ev.home}|{ev.away}"
+
+
+def _native_quote(ev, leg, token, now):
+    native = ev.identity_proof.native.get(f"{leg['book']}:{leg['fixture']}")
+    if native is None:
+        return None
+    found = [q for outcomes in native.markets.values() for quotes in outcomes.values() for q in quotes
+             if q.bookmaker == leg["book"] and q.ref == leg["fixture"] and q.trace == leg["trace"]
+             and q.continuity == token and (q.expires is None or q.expires > now)]
+    return found[0] if len(found) == 1 else None
 
 
 class TipTracker:
@@ -44,17 +54,21 @@ class TipTracker:
 
     def add(self, sb, live: bool, sent_at: float | None = None) -> None:
         from .models import CONFIRMED
+        from .publication import native_fields
         if getattr(sb, "klass", CONFIRMED) != CONFIRMED:
             return                      # neisté tipy (D2) sa medzi odoslanými nesledujú
         now = sent_at or time.time()
         ev = sb.event
+        verified = sb.identity_verified and ev.identity_proof is not None
         rec = {
             "id": f"{'L' if live else 'P'}|{sb.key}", "live": live, "sport": ev.sport, "league": ev.league,
             "home": ev.home, "away": ev.away, "start": ev.start.isoformat(), "market": sb.market,
             "sent_at": round(now, 1), "p0": sb.profit_pct, "score": ev.score,
+            **({"key": sb.key, "identity_verified_at_send": True,
+                "_tokens": tuple(l.quote.continuity for l in sb.legs)} if verified else {}),
             "legs": [{"mk": _leg_market(sb.market, l.outcome), "o": l.outcome, "book": l.bookmaker,
                       "price": l.price, "age": round(now - l.updated) if l.updated else None,
-                      "ts": l.updated} for l in sb.legs],
+                      "ts": l.updated, **(native_fields(l) if verified else {})} for l in sb.legs],
             "_ek": _ev_key(ev), "_members": list(getattr(ev, "members", None) or []),
             "_start_ts": ev.start.timestamp(), "_seen": now, "_miss": 0,
             "pmax": sb.profit_pct, "pmin": sb.profit_pct, "checks": {}, "changes": [],
@@ -84,12 +98,15 @@ class TipTracker:
         for r in recs:
             age = now - r["sent_at"]
             ev = index.get(r["_ek"])
-            if ev is None and r["_members"]:          # kľúč sa zmenil (nový zdroj v skupine) – člen ostal rovnaký
+            if ev is None and r["_members"] and not r.get("identity_verified_at_send"):
                 cand = [e for m in r["_members"] for e in by_member.get(m, [])
                          if e.sport == r["sport"] and abs(e.start.timestamp() - r["_start_ts"]) < 3600]
                 if len(cand) == 1 or (cand and all(c.start == cand[0].start and c.home == cand[0].home
                                                  and c.away == cand[0].away for c in cand[1:])):
                     ev = cand[0]
+            if r.get("identity_verified_at_send") and (ev is None or ev.identity_proof is None):
+                self._finish(r, r["_seen"], "aktuálna identita už nie je doložená", alive=None)
+                continue
             if not live and now >= r["_start_ts"]:
                 self._finish(r, now, "zápas začal (stále platil)", alive=True)
                 continue
@@ -102,12 +119,15 @@ class TipTracker:
                 continue
             r["_seen"] = now
             prices, changed, missing = [], [], []
-            for leg in r["legs"]:
-                qs = [q for q in ev.markets.get(leg["mk"], {}).get(leg["o"], []) if q.bookmaker == leg["book"]]
-                if not qs:
+            for i, leg in enumerate(r["legs"]):
+                if r.get("identity_verified_at_send"):
+                    q = _native_quote(ev, leg, r["_tokens"][i], now)
+                else:
+                    qs = (q for q in ev.markets.get(leg["mk"], {}).get(leg["o"], []) if q.bookmaker == leg["book"])
+                    q = max(qs, key=lambda x: x.price, default=None)
+                if q is None:
                     missing.append(leg["book"])
                     continue
-                q = max(qs, key=lambda x: x.price)
                 if q.updated and leg.get("ts") and q.updated < leg["ts"] - 1:
                     # starší kurz ako ten, ktorý už poznáme (napr. starý výpis ligy Bet365 po overení
                     # čerstvým detailom) – nie je to zmena, nechaj posledný známy

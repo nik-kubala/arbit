@@ -401,11 +401,11 @@ class TelegramNotifier:
         from . import config
         self.calc_button = bool(config.TELEGRAM_VKLAD)      # tlačidlo „🧮 Môj vklad“ (aj pri úprave správy, inak zmizne)
 
-    def edit(self, message_id: int, text: str) -> bool:
+    def edit(self, message_id: int, text: str, *, allowed=None) -> bool:
         """Prepíše už odoslanú správu (bez nového upozornenia na mobile)."""
-        return bool(self.send(text, message_id=message_id))
+        return bool(self.send(text, message_id=message_id, allowed=allowed))
 
-    def send(self, text: str, message_id: int | None = None, markup: dict | None = None):
+    def send(self, text: str, message_id: int | None = None, markup: dict | None = None, *, allowed=None):
         """Pošle (alebo s message_id prepíše) správu; pri chybe formátovania skúsi obyčajný text.
         markup = vlastná inline klávesnica (revízne tlačidlá, 8.7) – len pri novej správe.
         Vráti ID správy (číslo), ak ju Telegram prijal, inak False."""
@@ -415,10 +415,13 @@ class TelegramNotifier:
         extra = {"message_id": message_id} if message_id else {}
         for payload in ({"text": text, "parse_mode": "HTML"},
                         {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
+            # Cena alebo identita sa počas čakania po 429 môže zmeniť.
             for attempt in range(3):
                 try:
                     markup = markup or ({"reply_markup": _calc_markup(self.chat_id, getattr(self, "token", ""))}
                                          if getattr(self, "calc_button", False) else {})
+                    if allowed is not None and not allowed():
+                        return False
                     r = requests.post(url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
                                                  **extra, **markup, **payload}, timeout=15)
                 except requests.RequestException as ex:
@@ -439,6 +442,15 @@ class TelegramNotifier:
                 log.error("Telegram odmietol správu (%s): %s", r.status_code, r.text[:300])
                 break                                   # skús jednoduchý text
         return False
+
+def send_checked(notifier, text: str, allowed, message_id=None):
+    """Neopakuj doručenie už neplatného tipu ani po zlyhaní úpravy."""
+    send = notifier.edit if message_id else notifier.send
+    args = (message_id, text) if message_id else (text,)
+    if isinstance(notifier, TelegramNotifier):
+        return send(*args, allowed=allowed)
+    return send(*args) if allowed() else False
+
 
 
 class ConsoleNotifier:
@@ -466,23 +478,14 @@ def format_alt(sb: Surebet, title: str, currency: str = "€") -> str:
     return f"<b>{title}: {sb.profit_pct:.2f}%</b>\n" + "\n".join(legs)
 
 
-def format_provisional(sb: Surebet, rows: list[dict] | None = None, currency: str = "€") -> str:
-    """Správa o neistom tipe do chatu operátora (D2, plán 8.7): varovanie ako prvý riadok,
-    zápasy oboch stávkoviek vedľa seba, dôvody neistoty po slovensky a zisk označený ako nezaručený.
-    rows = [{'book': stávkovka, 'event': Event}] – každý zdroj svojím menom zápasu (bez mena = len zlúčený)."""
+def format_provisional(sb: Surebet, currency: str = "€") -> str:
+    """Matematická príležitosť s overenou identitou, ale bez potvrdeného vyhodnotenia."""
     e = html.escape
     ev = sb.event
-    lines = ["⚠️ <b>NEOVERENÝ TIP – možno iný zápas</b>"]
+    lines = ["⚠️ <b>NEOVERENÉ VYHODNOTENIE – iba matematická príležitosť</b>"]
     lines.append(f"{e(SPORT_NAMES.get(ev.sport, ev.sport.title()))} · {e(ev.league or 'súťaž nespárovaná')}")
-    if rows:
-        for row in rows:
-            ev2 = row.get("event") or ev
-            start2 = f"{ev2.start:%H:%M}" if getattr(ev2, "start", None) else ""
-            lines.append(f"{e(str(row.get('book', '?')))}: {e(ev2.home)} – {e(ev2.away)} · {start2}")
-    else:
-        start = f"{ev.start:%d.%m %H:%M}" if ev.start else ""
-        lines.append(f"{e(ev.home)} – {e(ev.away)} · {start}"
-                     + (" · LIVE" if ev.live else ""))
+    start = f"{ev.start:%d.%m %H:%M}" if ev.start else ""
+    lines.append(f"{e(ev.home)} – {e(ev.away)} · {start}" + (" · LIVE" if ev.live else ""))
     reasons = [reason_sk(r) for r in (sb.reasons or [])]
     if reasons:
         lines.append("Prečo neisté: " + "; ".join(e(r) for r in reasons))
@@ -491,5 +494,5 @@ def format_provisional(sb: Surebet, rows: list[dict] | None = None, currency: st
         name = "Tipsport" if leg.bookmaker in ("TipsportCZ", "TipsportSK") else leg.bookmaker
         lines.append(f"▪️ {e(name)}: {_book_label(_label(sb.market, leg.outcome, ev.sport, ev.home, ev.away), leg.bookmaker)}"
                      f" → {leg.price} · <code>{leg.stake:.2f}</code> {currency}")
-    lines.append(f"Možný zisk {sb.profit_pct:.2f} % – <b>NIE JE ZARUČENÝ</b>, kurzy neoverené pred odoslaním")
+    lines.append(f"Matematická marža {sb.profit_pct:.2f} % – <b>nestávkuj bez overenia pravidiel trhu</b>.")
     return "\n".join(lines)

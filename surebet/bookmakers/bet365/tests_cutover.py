@@ -80,25 +80,19 @@ class _Sink:
         return 1
 
 
-class _Feed:
-    def __init__(self, evs):
-        self.evs = evs
-
-    def fetch_all(self):
-        return [self.evs]
-
-
 def _scan_native(ev) -> list[str]:
     """Bežiaci scanner (feed) s natívnym Bet365: vráti odoslané správy."""
-    tmp = Path(tempfile.mkdtemp())
+    from surebet.scanner_test_support import scan_native
     sink = _Sink()
-    with patch.multiple(config, BOOKMAKERS=["bet365"], BET365_VERIFY=True, BET365_SEND_UNVERIFIED=False,
+    with tempfile.TemporaryDirectory() as directory, \
+            patch.multiple(config, BOOKMAKERS=["bet365"], BET365_VERIFY=True, BET365_SEND_UNVERIFIED=False,
                         BET365_OFFMARKET_PCT=5, BET365_OFFMARKET_BLOCK_PCT=12, PROVIDERS=[], HYBRID_ENABLED=False,
                         BET365_CHROME_HYBRID=False, SILENT_BOOKS=[], REFERENCE_ONLY_BOOKS=[]), \
             patch.object(settlement_rules, "REFERENCE_ONLY", frozenset()), \
-            patch.multiple(main, HISTORY_FILE=tmp / "h.jsonl", SENT_FILE=tmp / "s.json", STATE_FILE=tmp / "st.json"), \
+            patch.multiple(main, HISTORY_FILE=Path(directory) / "h.jsonl",
+                           SENT_FILE=Path(directory) / "s.json", STATE_FILE=Path(directory) / "st.json"), \
             patch.object(main, "_ingest_owned", lambda book: book == "Bet365"):
-        main.scan_once([], sink, {}, feed=_Feed([ev]))
+        scan_native(Path(directory), [ev], sink, {})
     return sink.msgs
 
 

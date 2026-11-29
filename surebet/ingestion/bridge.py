@@ -143,12 +143,28 @@ def _static(fx: Fixture, old: _Static | None = None) -> _Static:
     return st
 
 
+def native_event(fx: Fixture, bookmaker: str, source: str) -> Event | None:
+    """Natívny zápas pre dôkaz identity: hlavička a mená bez kurzov (nezávisí od stavu trhov).
+    `identity_source` nesie presnú (stávkovka, prúd), z ktorej zápas prišiel; `identity_conflict`
+    označí zápas, ktorému stávkovka sama prisudzuje viac rôznych externých ID."""
+    if not fx.sport or not fx.home or not fx.away or fx.start is None:
+        return None
+    ids = () if bookmaker != "FortunaSK" else (fx.extra.get("sportradar_ids") or ())
+    return Event(id=f"{bookmaker}:{fx.id}", sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
+                 start=datetime.fromtimestamp(fx.start, tz=timezone.utc), live=fx.live, score=fx.score,
+                 clock=fx.clock, competition_id=fx.competition_id, refs=dict(fx.refs), squad=fx.squad,
+                 start_real=True, identity_source=(bookmaker, source),
+                 identity_conflict=len({str(i) for i in ids}) > 1)
+
+
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
-           deadline: float | None = None, origin: dict[str, tuple[str, float | None]] | None = None,
-           *, cache: tuple[dict[str, _Static], dict[str, _Static]] | None = None) -> Event | None:
+           deadline: float | None = None, origin: dict[str, tuple] | None = None,
+           *, token: tuple[str, int, int] | None = None,
+           cache: tuple[dict[str, _Static], dict[str, _Static]] | None = None) -> Event | None:
     """`deadline` = dokedy je použiteľný samotný zdroj. Kurz v zozname, ktorý si scanner drží v cache,
     nesmie platiť dlhšie než zdroj, z ktorého prišiel (mlčiaci zdroj = stiahnuté kurzy).
-    `origin` (dashboard: zápas zložený z viacerých prúdov) = trh -> (prúd, jeho deadline); inak `source`."""
+    `origin` (dashboard: zápas zložený z viacerých prúdov) = trh -> (prúd, jeho deadline[, token spojitosti]);
+    inak platí `source` a `token` zápasu."""
     rep.markets += len(fx.markets)
     why = _fixture_reason(fx, now)
     if why:
@@ -164,10 +180,9 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     rep.market_rejections.update(st.rejections)
     rep.unclassified.update(st.unclassified)
     rep.unsupported.update(st.unsupported)
-    ev = Event(id=f"{bookmaker}:{fx.id}", sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
-               start=datetime.fromtimestamp(fx.start, tz=timezone.utc), live=fx.live, score=fx.score, clock=fx.clock,
-               competition_id=fx.competition_id, refs=dict(fx.refs), squad=fx.squad,
-               start_real=fx.start is not None)   # adaptéry držia reálny začiatok (contract.py); legacy live si ho vymýšľa
+    ev = native_event(fx, bookmaker, source)
+    if ev is None:                          # _fixture_reason už hlavičku overil; brána pre istotu
+        return None
     for m, key in st.supported:
         why = _availability(fx, m, now)
         if why:
@@ -175,9 +190,10 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
             continue
         at = m.confirmed_at or fx.confirmed_at
         expires = at + (m.max_age or fx.max_age)
-        src, dl = origin.get(m.id, (source, deadline)) if origin else (source, deadline)
+        src, dl, *more = origin.get(m.id) if origin and m.id in origin else (source, deadline)
         if dl is not None:
             expires = min(expires, dl)
+        continuity = more[0] if more else token
         for s in m.selections:
             if not s.offered:
                 continue
@@ -185,7 +201,8 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
                 rep.role_less[f"{fx.sport}|{m.type_id or '-'} | {s.id}"] += 1
                 continue
             ev.add_quote(key, s.role, Quote(bookmaker, s.price, link=fx.url, updated=at, ref=fx.id,
-                                            expires=expires, trace=f"{src}|{m.id}|{s.id}"))
+                                            expires=expires, trace=f"{src}|{m.id}|{s.id}",
+                                            continuity=continuity))
             rep.quotes += 1
         rep.markets_exported += 1
     for key in {key for m, key in st.supported if m.semantics.family in INTERVAL} & ev.markets.keys():
@@ -200,13 +217,13 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
 
 
 def _chosen(store: OddsStore, bookmaker: str, now: float,
-            rep: Report | None = None) -> dict[str, tuple[Fixture, str, float | None]]:
-    """Jeden stav na zápas -> (zápas, zdroj, dokedy zdroj platí): ak ho nesie viac použiteľných zdrojov,
-    vyhrá LIVE a potom novšie potvrdenie.
+            rep: Report | None = None) -> dict[str, tuple[Fixture, str, float | None, tuple[str, int, int] | None]]:
+    """Jeden stav na zápas -> (zápas, zdroj, dokedy zdroj platí, token spojitosti): ak ho nesie viac
+    použiteľných zdrojov, vyhrá LIVE a potom novšie potvrdenie.
 
     Prechod zápasu do LIVE je nevratný: ak ho ako živý pozná aj zdroj, ktorý je práve nepoužiteľný
     (medzera, ticho), prematch stav toho istého zápasu sa neoživí – vykáže sa `live_elsewhere`."""
-    chosen: dict[str, tuple[Fixture, str, float | None]] = {}
+    chosen: dict[str, tuple[Fixture, str, float | None, tuple[str, int, int] | None]] = {}
     gone_live: set[str] = set()
     for v in store.sources(bookmaker, now):
         if rep is not None:
@@ -217,10 +234,11 @@ def _chosen(store: OddsStore, bookmaker: str, now: float,
             if rep is not None:
                 rep.fixture_rejections["source_unusable"] += len(v.fixtures)
             continue
+        tokens = getattr(v, "fixture_tokens", None) or {}     # len keď je zapnuté indexovanie identity
         for fx in v.fixtures:
             old = chosen.get(fx.id)
-            if old is None or (fx.live, fx.confirmed_at) > (old[0].live, old[0].confirmed_at):
-                chosen[fx.id] = (fx, v.source, v.deadline)
+            if old is None or (fx.live, fx.confirmed_at, v.source) > (old[0].live, old[0].confirmed_at, old[1]):
+                chosen[fx.id] = (fx, v.source, v.deadline, tokens.get(fx.id))
             if old is not None and rep is not None:
                 rep.fixture_rejections["shadowed"] += 1
     for fid in gone_live:
@@ -242,7 +260,7 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
     events = []
     old, memo = _STATIC.get((bookmaker, live), {}), {}
     cache = old, memo
-    for fx, source, deadline in _chosen(store, bookmaker, now, rep).values():
+    for fx, source, deadline, token in _chosen(store, bookmaker, now, rep).values():
         if fx.live != live:
             continue
         rep.fixtures += 1
@@ -250,7 +268,7 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
             rep.markets += len(fx.markets)
             rep.fixture_rejections["sport_filtered"] += 1
             continue
-        ev = _event(fx, source, bookmaker, now, rep, deadline, cache=cache)
+        ev = _event(fx, source, bookmaker, now, rep, deadline, token=token, cache=cache)
         if ev is not None:
             events.append(ev)
     _STATIC[(bookmaker, live)] = memo      # zaniknuté zápasy z pamäte vypadnú samy
@@ -260,10 +278,10 @@ def export(store: OddsStore, bookmaker: str, live: bool, now: float,
 
 def one(store: OddsStore, bookmaker: str, fixture_id: str, live: bool, now: float) -> Event | None:
     """Aktuálny stav jedného zápasu pre scanner (po Adapter.refresh pred odoslaním upozornenia)."""
-    fx, source, deadline = _chosen(store, bookmaker, now).get(fixture_id) or (None, "", None)
+    fx, source, deadline, token = _chosen(store, bookmaker, now).get(fixture_id) or (None, "", None, None)
     if fx is None or fx.live != live:       # prematch zápas medzitým prešiel do LIVE = prematch kurzy neplatia
         return None
-    return _event(fx, source, bookmaker, now, Report(bookmaker, live, now), deadline=deadline)
+    return _event(fx, source, bookmaker, now, Report(bookmaker, live, now), deadline=deadline, token=token)
 
 
 def describe(fx: Fixture, now: float) -> tuple[str | None, list[tuple[Market, str | None, str | None, str | None]]]:
@@ -276,7 +294,7 @@ def explain(store: OddsStore, bookmaker: str, fixture_id: str, now: float) -> di
     hit = _chosen(store, bookmaker, now).get(fixture_id)
     if hit is None:
         return None
-    fx, source, _deadline = hit
+    fx, source, _deadline, _token = hit
     reason, rows = describe(fx, now)
     return {"fixture": fx.id, "name": fx.name, "source": source, "sport": fx.sport, "sport_raw": fx.sport_raw,
             "live": fx.live, "confirmed_age": round(now - fx.confirmed_at, 1), "max_age": fx.max_age,

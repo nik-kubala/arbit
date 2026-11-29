@@ -351,13 +351,33 @@ def create_app() -> Flask:
 
     @app.get("/api/status")
     def status():
+        from .match_store import evidence_snapshot
+
+        now = time.time()
+        evidence = evidence_snapshot(now=now)
+
         def load(name):
             try:
-                return json.loads(Path(name).read_text(encoding="utf-8"))
+                state = json.loads(Path(name).read_text(encoding="utf-8"))
             except (FileNotFoundError, json.JSONDecodeError):
                 return {}
-        return jsonify(service=service_state(), state=load("state.json"), live=load("live_state.json"),
-                       now=time.time())
+            matched_registry = evidence.available and state.get("identity_registry_revision") == evidence.revision
+            for field in ("surebets", "provisional"):
+                rows = []
+                for sb in state.get(field, ()):
+                    if not matched_registry or sb.get("identity_verified") is not True:
+                        continue
+                    sb.pop("identity_valid_until", None)
+                    sb.pop("total_stake", None)
+                    sb.update(identity_verified=False, identity_verified_at_scan=True, actionable=False)
+                    for leg in sb["legs"]:
+                        for key in ("link", "slip", "stake"):
+                            leg.pop(key, None)
+                    rows.append(sb)
+                state[field] = rows
+            state["surebets_count"] = len(state["surebets"])
+            return state
+        return jsonify(service=service_state(), state=load("state.json"), live=load("live_state.json"), now=now)
 
     @app.get("/api/health")
     def health():
@@ -793,16 +813,21 @@ def create_app() -> Flask:
                     rows.append(json.loads(line))
                 except json.JSONDecodeError:
                     pass
-        # ako dlho tip po odoslaní platil (tips_tracking.jsonl) – priradiť podľa zápasu a času odoslania
         from .tracker import load as load_tips
         tips: dict[tuple, list] = {}
         for t in load_tips("tips_tracking.jsonl"):
-            tips.setdefault((t.get("home"), t.get("away"), bool(t.get("live"))), []).append(t)
+            key = t.get("key") or (t.get("home"), t.get("away"), t.get("market"))
+            tips.setdefault((bool(t.get("live")), key), []).append(t)
         for r in rows:
-            cands = [t for t in tips.get((r.get("home"), r.get("away"), bool(r.get("live"))), [])
+            r.update(identity_verified_at_scan=r.get("identity_verified") is True,
+                     identity_verified=False, actionable=False)
+            key = r.get("key")
+            if not key or not key.startswith("ver:"):
+                key = (r.get("home"), r.get("away"), r.get("market"))
+            cands = [t for t in tips.get((bool(r.get("live")), key), [])
                      if abs(t["sent_at"] - r.get("sent_at", 0)) < 15]
-            if cands:
-                t = min(cands, key=lambda t: abs(t["sent_at"] - r.get("sent_at", 0)))
+            if len(cands) == 1:
+                t = cands[0]
                 r["life"], r["life_reason"], r["life_alive"] = t["life"], t["reason"], t.get("alive_end")
         return jsonify(rows=rows)
 
@@ -1391,16 +1416,15 @@ function go(k){tab=k;location.hash=k;nav();render()}
 function svcPill(s){const e=$("#svc");const m={active:["ok","beží"],inactive:["bad","zastavený"],failed:["bad","chyba"],activating:["warn","štartuje"]}[s]||["warn",s];
  e.className="pill "+m[0];e.textContent="Scanner: "+m[1]}
 async function status(){const j=await api("/api/status");if(!j.state&&!j.service)return;lastStatus=j;svcPill(j.service);return j}
-function safeUrl(u){return typeof u==="string"&&u.startsWith("https://")}
-function sbCard(sb,cur){const hi=sb.profit>10;
+function sbCard(sb){const hi=sb.profit>10;
  return `<div class="sbc"><div class="sbh"><div><b>${esc(sb.home)} – ${esc(sb.away)}</b>
  <div class="meta">${sb.live?'<span class="pill bad">LIVE</span> ':''}${esc(sb.sport)} · ${esc(sb.league)} · ${sb.live?esc([sb.score,sb.clock].filter(Boolean).join(" · ")||"prebieha"):fmtStart(sb.start)} · <b>${esc(sb.market)}</b>${sb.first_seen?" · nájdené pred "+ago(sb.first_seen):""}</div></div>
+ ${(sb.settlement !== "verified") ? '<div class="meta">Vyhodnotenie stávky nie je overené</div>' : ""}
  <div class="profit ${hi?"hi":""}">${sb.profit.toFixed(2)} %${hi?" ⚠️":""}</div></div>
  <div class="legs">${ordLegs(sb.legs).map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker==="TipsportCZ"?"Tipsport":l.bookmaker)}</div>
  <div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div>
- <div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)}${l.updated?` · kurz starý ${ago(l.updated)}`:""}</div>
- <div class="meta">${safeUrl(l.link)?`<a href="${esc(l.link)}" target="_blank" rel="noopener">Zápas</a>`:""}${safeUrl(l.slip)?`${safeUrl(l.link)?" · ":""}<a href="${esc(l.slip)}" target="_blank" rel="noopener">🎫 Tiket</a>`:""}</div></div>`).join("")}</div></div>`}
-function provCard(p,cur){const badge='<span class="pill bad">⚠️ NEOVERENÉ</span> ';
+ <div class="meta">${l.updated?"Kurz z obdobia "+ago(l.updated):""}</div></div>`).join("")}</div></div>`}
+function provCard(p){const badge='<span class="pill bad">⚠️ VYHODNOTENIE NEOVERENÉ</span> ';
  const evs=(p.sources||[]).map(x=>`<div class="leg"><div class="bk">${esc(x.id||"")}</div>
   <div>${esc(x.home)} – ${esc(x.away)}</div><div class="meta">${esc(x.league||"?")} · ${x.start?fmtStart(x.start):"?"}</div></div>`).join("");
  const evd=p.evidence&&Object.keys(p.evidence).length?`<div class="meta">Dôkazy: ${esc(JSON.stringify(p.evidence).slice(0,300))}</div>`:"";
@@ -1408,9 +1432,9 @@ function provCard(p,cur){const badge='<span class="pill bad">⚠️ NEOVERENÉ</
  <div class="meta">${esc(p.sport)} · ${esc(p.league)} · ${p.live?"LIVE":fmtStart(p.start)} · <b>${esc(p.market)}</b></div>
  ${(p.reasons||[]).map(r=>`<div class="meta">• ${esc(r)}</div>`).join("")}${evd}</div>
  <div class="profit" style="color:#ca8a04">~ ${p.profit.toFixed(2)} % <span class="meta">nezaručené</span></div></div>
- <div class="legs">${(p.legs||[]).map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker)}</div><div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div><div class="meta">vklad ${l.stake.toFixed(2)} ${esc(cur)} (hypoteticky)</div></div>`).join("")}</div>
+ <div class="legs">${(p.legs||[]).map(l=>`<div class="leg"><div class="bk">${esc(l.bookmaker)}</div><div>${OUT[l.outcome]||esc(l.outcome)} → <span class="px">${l.price}</span></div></div>`).join("")}</div>
  <div class="legs">${evs||'<div class="meta">Zdrojové zápasy nie sú k dispozícii</div>'}</div>
- <div class="meta">Možný zisk NIE JE ZARUČENÝ – kurzy neboli pred odoslaním overené.</div></div>`}
+ <div class="meta">Historický výpočet. Nie je to aktuálny tip na stávku.</div></div>`}
 function diagCounts(s){const ic=s.invalid_counts||{},ac=s.ambiguous_counts||{};
  const ks=Object.entries({...ic});if(!ks.length&&!Object.keys(ac).length)return"";
  return `<div class="tw"><table><tr><th>Dôvod</th><th class="num">Počet</th></tr>
@@ -1426,7 +1450,7 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    m.innerHTML=`<div class="row" style="margin-bottom:8px"><button class="btn primary" onclick="healthCheck(true)">🩺 Kontrola</button><button class="btn" onclick="extInfo()">🧩 Rozšírenie</button></div><div id="hc">${hc}</div><div class="grid">
    <div class="card"><div class="k">Posledný sken</div><div class="v">${s.updated?"pred "+ago(s.updated):"–"}</div><div class="k">trval ${s.scan_seconds??"–"} s</div></div>
    <div class="card"><div class="k">Spárované zápasy</div><div class="v">${s.events??"–"}</div></div>
-   <div class="card"><div class="k">Aktuálne surebety</div><div class="v">${s.surebets_count??"–"}</div><div class="k">min. ${s.settings?.min_profit??"?"} %</div></div>
+   <div class="card"><div class="k">Surebety pri poslednom skene</div><div class="v">${s.surebets_count??"–"}</div><div class="k">min. ${s.settings?.min_profit??"?"} %</div></div>
    <div class="card"><div class="k">🔴 LIVE</div><div class="v">${L.surebets_count??"–"}</div><div class="k">${L.updated?"live zápasov "+L.events+" · pred "+ago(L.updated):"live vypnuté"}</div></div></div>
    <h2>Zdroje</h2><div class="grid">${src||'<div class="empty">Zatiaľ žiadny sken</div>'}</div>
    <h2>Čerstvosť kurzov</h2><div class="grid">${Object.entries(s.books||{}).sort((a,b)=>(a[1].age_med??1e9)-(b[1].age_med??1e9)).map(([b,v])=>{const f=x=>x==null?"–":x<90?x+" s":x<5400?Math.round(x/60)+" min":(x/3600).toFixed(1)+" h";const c=v.age_med==null?"":v.age_med<60?"#16a34a":v.age_med<300?"#ca8a04":"#dc2626";return `<div class="card"><div class="k">${esc(b==="TipsportCZ"?"Tipsport":b)}</div><div class="v" style="color:${c}">${f(v.age_med)}</div><div class="k">typický vek · 10 % starších ako ${f(v.age_p90)} · ${v.quotes} kurzov</div></div>`}).join("")||'<div class="empty">–</div>'}</div>
@@ -1437,23 +1461,19 @@ async function render(){clearInterval(timer);timer=null;const g=++gen,m=$("#main
    <button class="btn" onclick="svc('start')">Spustiť</button><button class="btn danger" onclick="svc('stop')">Zastaviť</button>
    <button class="btn" onclick="tg()">Test Telegramu</button>
    <button class="btn" onclick="tgChats()">Zistiť ID kanála</button></div>
-   ${((j.live||{}).surebets||[]).length?`<h2>🔴 LIVE surebety</h2><div class="sb">${j.live.surebets.slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")}</div>`:""}
-   <h2>Top surebety</h2><div class="sb">${(s.surebets||[]).slice(0,5).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>`};
+   ${((j.live||{}).surebets||[]).length?`<h2>🔴 LIVE · posledný sken</h2><div class="sb">${j.live.surebets.slice(0,5).map(sbCard).join("")}</div>`:""}
+   <h2>Prematch · posledný sken</h2><p class="meta">Panel neoveruje aktuálne kurzy. Ide o záznam výpočtu, nie tip na stávku.</p>
+   <div class="sb">${(s.surebets||[]).slice(0,5).map(sbCard).join("")||'<div class="empty">Žiadne zaznamenané surebety nad minimom</div>'}</div>`};
   await draw();if(g===gen)timer=setInterval(draw,10000)}
  if(tab==="surebety"){const draw=async()=>{const j=await status();if(g!==gen||!j)return;const s=j.state||{};
    const L=j.live||{};
-   m.innerHTML=`${L.updated?`<div class="row" style="justify-content:space-between"><h2 style="margin:0">🔴 LIVE surebety (${L.surebets_count??0})</h2>
-   <span class="meta">obnovené pred ${ago(L.updated)}</span></div><div class="sb" style="margin:12px 0 22px">
-   ${(L.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Teraz žiadne live surebety</div>'}</div>`:""}
-   <div class="row" style="justify-content:space-between"><h2 style="margin:0">Prematch surebety (${s.surebets_count??0})</h2>
-   <span class="meta">obnovené pred ${ago(s.updated)}</span></div><div class="sb" style="margin-top:12px">
-   ${(s.surebets||[]).map(x=>sbCard(x,s.settings?.currency||"€")).join("")||'<div class="empty">Žiadne surebety nad minimom</div>'}</div>
-   ${((s.provisional||[]).length)?`<div class="row" style="justify-content:space-between;margin-top:22px"><h2 style="margin:0">⚠️ Neisté príležitosti (${s.provisional.length})</h2>
-   <span class="meta">možno iný zápas – idú len operátorovi, nikdy do skupiny</span></div><div class="sb" style="margin-top:12px">
-   ${(s.provisional||[]).map(x=>provCard(x,s.settings?.currency||"€")).join("")}</div>`:""}
-   ${((L.provisional||[]).length)?`<div class="row" style="justify-content:space-between;margin-top:22px"><h2 style="margin:0">⚠️ LIVE neisté príležitosti (${L.provisional.length})</h2>
-   <span class="meta">možno iný zápas – LIVE kandidáti, čaká sa na doručenie operátorovi</span></div><div class="sb" style="margin-top:12px">
-   ${(L.provisional||[]).map(x=>provCard(x,(s.settings?.currency||"€"))).join("")}</div>`:""}
+   m.innerHTML=`<p class="meta">Výsledky posledných skenov. Aktuálnosť zhody a kurzov overuje Inšpektor; panel nezobrazuje použiteľné tikety ani vklady.</p>
+   ${L.updated?`<h2>🔴 LIVE (${L.surebets_count??0})</h2><div class="sb">${(L.surebets||[]).map(sbCard).join("")}</div>`:""}
+   <h2>Prematch (${s.surebets_count??0})</h2>
+   <span class="meta">sken pred ${ago(s.updated)}</span><div class="sb" style="margin-top:12px">
+   ${(s.surebets||[]).map(sbCard).join("")||'<div class="empty">Žiadne zaznamenané surebety nad minimom</div>'}</div>
+   ${((s.provisional||[]).length)?`<h2>⚠️ Neisté pri poslednom skene (${s.provisional.length})</h2><div class="sb">${s.provisional.map(provCard).join("")}</div>`:""}
+   ${((L.provisional||[]).length)?`<h2>⚠️ LIVE neisté pri poslednom skene (${L.provisional.length})</h2><div class="sb">${L.provisional.map(provCard).join("")}</div>`:""}
    ${diagCounts(s)?`<h2>Diagnostika párovania</h2>${diagCounts(s)}`:""}`};
   await draw();if(g===gen)timer=setInterval(draw,5000)}
  if(tab==="revizia"){const draw=async()=>{const j=await api("/api/review");if(!j.open&&!j.history)return;

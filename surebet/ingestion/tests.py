@@ -355,6 +355,82 @@ def test_store_continuity() -> None:
     assert not view().usable and view().reasons == ("ws_down",)
 
 
+def test_store_read_lock_and_shared_lock() -> None:
+    """`read_lock()` drží reentrantný RLock: viac čítaní v jednom `with` je konzistentný obraz."""
+    lock = threading.RLock()
+    s1, s2 = OddsStore(Clock(1000.0), lock=lock), OddsStore(Clock(1000.0), lock=lock)
+    assert s1.read_lock() is lock and s2.read_lock() is lock
+    f1 = fix("f1", [winner3("m", 2.1, 3.4, 3.6)], 1000.0)
+    assert s1.apply(snap([f1], 1000.0)).status == APPLIED
+    with s1.read_lock():                    # vnorené `fixture()` by sa s obyčajným Lock zablokovalo
+        view = s1.sources("BookA")
+        hit = s1.fixture("BookA", "prematch", "f1", 1000.0)
+    assert view[0].usable and hit is not None
+    assert s2.sources() == []
+
+
+def test_store_authoritative_fixture() -> None:
+    """Bodová autorita pre scanner = presne `bridge._chosen`: novšia kópia zápasu vyhrá, LIVE blokuje
+    prematch aj z nepoužiteľného prúdu; `fixture()` ostáva surová kópia pre Inspector."""
+    now = 1010.0
+    store = OddsStore(lambda: now, identity_index=True)
+    old = fix("f1", [winner3("m", 2.1, 3.4, 3.6)], 1000.0)
+    newer = fix("f1", [winner3("m", 2.1, 3.4, 3.6, status=SUSPENDED)], 1005.0)
+    assert store.apply(snap([old], 1000.0, source="cdp")).status == APPLIED
+    assert store.apply(snap([newer], 1005.0, source="ws")).status == APPLIED
+    raw = store.fixture("BookA", "cdp", "f1", now)
+    assert raw is not None and raw[0].markets[0].status == OPEN          # surová stará kópia (Inspector)
+    assert store.authoritative_fixture("BookA", "cdp", "f1", now) is None
+    auth = store.authoritative_fixture("BookA", "ws", "f1", now)
+    assert auth is not None and auth[0].markets[0].status == SUSPENDED   # export by vybral novšiu
+    assert auth[2] == store.fixture("BookA", "ws", "f1", now)[2]         # token víťazného prúdu
+    # LIVE kópia v nepoužiteľnom prúde zruší prematch stav (live_elsewhere)
+    live = fix("f1", [winner3("m", 2.1, 3.4, 3.6)], 1005.0, live=True)
+    assert store.apply(snap([live], 1005.0, source="live")).status == APPLIED
+    assert store.apply(delta(1006.0, 9, 8, source="live")).status == GAP   # prúd stratil kontinuitu, kópia ostáva
+    assert store.authoritative_fixture("BookA", "cdp", "f1", now) is None
+
+
+def test_store_identity_candidates_include_stale_header() -> None:
+    """Vypršaná hlavička nesmie skryť čerstvý trh pred kontrolou rozporov."""
+    now = 1000.0
+    store = OddsStore(lambda: now, identity_index=True)
+    market = replace(winner3("m", 2.1, 3.4, 3.6), confirmed_at=now, max_age=30.0)
+    stale = fix("f1", [market], now - 100, max_age=10.0)                 # hlavička vypršala pred 90 s
+    assert store.apply(snap([stale], now)).status == APPLIED
+    assert stale.start is not None
+    found = store.identity_candidates("soccer", False, stale.start, (), now)
+    assert [(b, s, fx.id) for b, s, fx in found] == [("BookA", "prematch", "f1")]
+
+
+def test_store_export_readd_breaks_continuity() -> None:
+    """Odstránenie a opätovné pridanie medzi dvoma odbermi musí čitateľovi vynútiť nový token;
+    rovnako resync snímka po medzere v tom istom exporte."""
+    clock = Clock(1000.0)
+    far, near = OddsStore(clock, identity_index=True), OddsStore(clock, identity_index=True)
+    f1 = fix("f1", [winner3("m", 2.1, 3.4, 3.6)], 1000.0)
+    assert far.apply(snap([f1], 1000.0)).status == APPLIED
+    b = far.changes("BookA", "prematch")
+    assert near.apply(b).status == APPLIED and near.fixture("BookA", "prematch", "f1", 1000.0) is not None
+    token = near.fixture("BookA", "prematch", "f1", 1000.0)[2]
+    assert far.apply(delta(1001.0, 2, 1, removed=("f1",))).status == APPLIED
+    clock.t = 1002.0
+    assert far.apply(delta(1002.0, 3, 2, [replace(f1, confirmed_at=1002.0)])).status == APPLIED
+    d = far.changes("BookA", "prematch", b.epoch, b.seq)
+    assert d.kind == DELTA and "f1" in d.removed and [fx.id for fx in d.fixtures] == ["f1"]
+    assert near.apply(d).status == APPLIED
+    assert near.fixture("BookA", "prematch", "f1", 1002.0)[2] != token
+    # medzera + resync snímka medzi dvoma odbermi: platný kurzor dostane removed + zápas
+    token = near.fixture("BookA", "prematch", "f1", 1002.0)[2]
+    assert far.apply(delta(1003.0, 9, 8)).status == GAP
+    clock.t = 1003.0
+    assert far.apply(snap([replace(f1, confirmed_at=1003.0)], 1003.0, seq=10)).status == APPLIED
+    e = far.changes("BookA", "prematch", d.epoch, d.seq)
+    assert e.kind == DELTA and "f1" in e.removed and [fx.id for fx in e.fixtures] == ["f1"]
+    assert near.apply(e).status == APPLIED
+    assert near.fixture("BookA", "prematch", "f1", 1003.0)[2] != token
+
+
 def test_store_rejections() -> None:
     store = OddsStore(Clock(1000.0))
     good = winner3("m1", 2.1, 3.4, 3.6)
@@ -840,6 +916,14 @@ def test_wire_remote() -> None:
     assert wire.respond(far2, "/odds/v1/nope", {})[0] == 404
     assert wire.respond(far2, "/odds/v1/changes", {"bookmaker": "BookA", "source": "prematch", "after": "x"})[0] == 400
     assert wire.respond(far2, "/odds/v1/sources", {}) == (200, [{"bookmaker": "BookA", "source": "prematch"}])
+    # Úspešný katalóg zdroj stiahol. Nesmieme čakať na TTL ani obnoviť starý kurz po návrate.
+    assert far2.drop_source("BookA", "prematch")
+    remote.pump()
+    assert not view().usable and view().fixtures == ()
+    a.builder.reset()
+    far2.apply(a.collect()[0])
+    remote.pump()
+    assert view().usable and {f.id for f in view().fixtures} == {"f1"}
 
 
 def test_wire_multi_producer() -> None:

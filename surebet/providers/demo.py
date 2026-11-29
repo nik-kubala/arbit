@@ -1,60 +1,60 @@
-"""Ukážkové dáta na testovanie bez API kľúča.
-
-Simuluje dva rôzne zdroje, ktoré píšu mená inak (aby sa otestovalo párovanie).
-Kurzy sú prevzaté zo screenshotov BetBurger bota.
-"""
+"""Ukážka bez siete; prechádza rovnakým ingestom, registrom a bránou ako scanner."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import time
+from pathlib import Path
 
-from ..models import Event, Quote
+from ..ingestion import bridge, runtime
+from ..ingestion.contract import NOT_APPLICABLE, SNAPSHOT, WINNER, Batch, Fixture, Health, Market, Selection, Semantics
+from ..identity import exact_name
 
-NOW = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-
-
-def _ev(id_, sport, league, home, away, start, odds):
-    ev = Event(id_, sport, league, home, away, start)
-    for market, outcome, book, price in odds:
-        ev.add_quote(market, outcome, Quote(book, price, f"https://example.com/{book.lower()}/{id_}"))
-    return ev
+SOURCE = "offline-demo"
+COMPETITION = "demo-itf-gubbio"
+START = (int(time.time()) // 60) * 60 + 3 * 3600
 
 
-class DemoSourceA:
-    """Zdroj A: Bet365 (mená vo formáte 'Priezvisko, Meno')."""
+def configure_registry(directory: str) -> str:
+    from ..match_store import MatchStore
+
+    path = str(Path(directory) / "identity.sqlite3")
+    store = MatchStore(path)
+    try:
+        for book in ("Bet365", "Tipsport"):
+            store.record_verified_binding("competition", book, SOURCE, "tennis", COMPETITION,
+                                          COMPETITION, author="offline-demo", provenance="Syntetická ukážka")
+            for name in ("Sardo, Gabriel", "Alfano, Filippo"):
+                native = exact_name(name)
+                store.record_verified_binding("participant", book, SOURCE, "tennis", native, native,
+                                              author="offline-demo", provenance="Syntetická ukážka")
+    finally:
+        store.close()
+    return path
+
+
+class DemoSource:
+    def __init__(self, book: str, home: str, away: str, home_price: float, away_price: float):
+        self.name, self.home, self.away = book, home, away
+        self.market = Market("winner", "Víťaz zápasu", (
+            Selection("1", home, home_price, role="home"),
+            Selection("2", away, away_price, role="away"),
+        ), semantics=Semantics(WINNER, 2, scope=NOT_APPLICABLE))
 
     def fetch(self):
-        t = NOW + timedelta(hours=3)
-        return [
-            _ev("a1", "tennis", "ITF Gubbio. Singles", "Sardo, Gabriel", "Alfano, Filippo", t,
-                [("h2h", "home", "Bet365", 2.375), ("h2h", "away", "Bet365", 1.55)]),
-            _ev("a2", "basketball", "NBA Summer League", "Boston Celtics", "Atlanta Hawks", t,
-                [("h2h", "home", "Bet365", 2.60), ("h2h", "away", "Bet365", 1.45)]),
-            _ev("a3", "soccer", "England National League", "Woking", "Portsmouth", t,
-                [("h2h", "home", "Bet365", 4.20), ("h2h", "draw", "Bet365", 3.60),
-                 ("h2h", "away", "Bet365", 1.80),
-                 ("totals_3.0", "over", "Bet365", 3.30), ("totals_3.0", "under", "Bet365", 1.30)]),
-            _ev("a4", "tennis", "ATP Challenger", "Novak, Dennis", "Kovac, Peter", t,
-                [("h2h", "home", "Bet365", 1.90), ("h2h", "away", "Bet365", 1.90)]),
-        ]
+        now = time.time()
+        fx = Fixture("gubbio-1", f"{self.home} – {self.away}", "tennis", now, 120, (self.market,),
+                     sport="tennis", competition="ITF Gubbio", competition_id=COMPETITION,
+                     home=self.home, away=self.away, start=START,
+                     url=f"https://example.com/{self.name.lower()}/gubbio-1")
+        runtime.STORE.apply(Batch(self.name, SOURCE, SOURCE, 0, SNAPSHOT, now,
+                                  Health(True, "connected", ttl=120), fixtures=(fx,)))
+        return bridge.export(runtime.STORE, self.name, False, now)[0]
 
 
-class DemoSourceB:
-    """Zdroj B: Tipsport + FortunaSK (mená 'Meno Priezvisko', iný čas o pár minút)."""
+class DemoSourceA(DemoSource):
+    def __init__(self):
+        super().__init__("Bet365", "Sardo, Gabriel", "Alfano, Filippo", 2.375, 1.55)
 
-    def fetch(self):
-        t = NOW + timedelta(hours=3, minutes=5)
-        return [
-            _ev("b1", "tennis", "ITF Gubbio", "Gabriel Sardo", "Filippo Alfano", t,
-                [("h2h", "home", "Tipsport", 2.10), ("h2h", "away", "Tipsport", 1.86),
-                 ("h2h", "away", "FortunaSK", 1.80)]),
-            # Prehodení domáci/hostia – matcher to musí rozpoznať
-            _ev("b2", "basketball", "NBA SL", "Atlanta Hawks", "Celtics Boston", t,
-                [("h2h", "home", "FortunaSK", 1.79), ("h2h", "away", "FortunaSK", 2.20)]),
-            _ev("b3", "soccer", "National League", "Woking FC", "Portsmouth FC", t,
-                [("h2h", "home", "Tipsport", 3.90), ("h2h", "draw", "FortunaSK", 3.80),
-                 ("h2h", "away", "Tipsport", 1.75),
-                 ("totals_3.0", "under", "Tipsport", 1.55)]),
-            # Podozrivý kurz (chyba) – mal by sa označiť varovaním
-            _ev("b4", "tennis", "ATP Challenger", "Dennis Novak", "Peter Kovač", t,
-                [("h2h", "away", "FortunaSK", 3.20)]),
-        ]
+
+class DemoSourceB(DemoSource):
+    def __init__(self):
+        super().__init__("Tipsport", "Alfano, Filippo", "Sardo, Gabriel", 1.86, 2.10)

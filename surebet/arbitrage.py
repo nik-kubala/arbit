@@ -269,8 +269,8 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     profit, stakes = calc_stakes([qa.price, qb.price], total_stake, round_to)
     if not (min_profit <= profit <= max_profit):
         return None
-    legs = [Leg(a_name, qa.bookmaker, qa.price, stakes[0], qa.link, qa.updated, qa.slip, qa.where),
-            Leg(b_name, qb.bookmaker, qb.price, stakes[1], qb.link, qb.updated, qb.slip, qb.where)]
+    legs = [Leg(a_name, qa.bookmaker, qa.price, stakes[0], qa.link, qa.updated, qa.slip, qa.where, quote=qa),
+            Leg(b_name, qb.bookmaker, qb.price, stakes[1], qb.link, qb.updated, qb.slip, qb.where, quote=qb)]
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
 
 
@@ -466,7 +466,7 @@ def _axis_best(ev: Event, dim, raw, filt, total_stake, min_profit, max_profit, r
     profit, stakes = calc_stakes(prices, total_stake, round_to)
     if not (min_profit <= profit <= max_profit):
         return None
-    legs = [Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where)
+    legs = [Leg(o, q.bookmaker, q.price, s, q.link, q.updated, q.slip, q.where, quote=q)
             for (_, _, _, (m, o, q)), s in zip(chain, stakes)]
     market = "~".join(f"{m}={o}" for _, _, _, (m, o, _) in chain)
     return Surebet(ev, market, round(profit, 2), round(sum(stakes), 2), legs)
@@ -651,7 +651,7 @@ def _market_surebet(ev: Event, market: str, raw: dict, filt, total_stake, min_pr
 
     legs = [
         Leg(o, best[o].bookmaker, best[o].price, s, best[o].link, best[o].updated, best[o].slip,
-            best[o].where)
+            best[o].where, quote=best[o])
         for o, s in zip(needed, stakes)
     ]
     bump("surebets")
@@ -722,7 +722,7 @@ def find_split(events: list[Event], total_stake: float, main_min: float, near_mi
         profit, stakes = calc_stakes([l.price for l in sb.legs], total_stake, round_to)
         if not (main_min <= profit <= max_profit):
             continue          # zaokrúhlenie uberá zisk pod minimum – ako kedysi hlavný beh nenašiel
-        legs = [Leg(l.outcome, l.bookmaker, l.price, s, l.link, l.updated, l.slip, l.where)
+        legs = [Leg(l.outcome, l.bookmaker, l.price, s, l.link, l.updated, l.slip, l.where, quote=l.quote)
                 for l, s in zip(sb.legs, stakes)]
         main.append(Surebet(sb.event, sb.market, round(profit, 2), round(sum(stakes), 2), legs))
     main.sort(key=lambda s: s.profit_pct, reverse=True)
@@ -738,8 +738,7 @@ def alternative(sb: Surebet, total_stake: float = 100.0, max_age_sec: float | No
     best = None
     for leg in sb.legs:
         lm = leg_market(sb.market, leg.outcome)
-        e2 = Event(ev.id, ev.sport, ev.league, ev.home, ev.away, ev.start, live=ev.live, score=ev.score,
-                   clock=ev.clock)
+        e2 = replace(ev, markets={})     # hlavička aj dôkaz identity zostávajú, meny sa stavajú odznova
         for mk in mks:
             for o, qs in ev.markets.get(mk, {}).items():
                 for q in qs:
@@ -788,16 +787,17 @@ def _undated(events, max_age_sec, books, exclude, now: float | None = None) -> i
 
 
 def _finish(sb: Surebet, invalid: Counter, provisional: list[Surebet],
-            base_reasons: list[str] = ()) -> bool:
+            base_reasons: list[str] = (), *, family=book_family) -> bool:
     """Predvolena politika jedneho tipu: settlement/risks/shadow doplni a podla vynutenych
     policiek rozhodne triedu. False = INVALID (tip sa zahodi, povie sa detail v invalid pocitadle).
     Herné plány (settlement_rules): nezlučiteľné vyhodnotenie = INVALID; predpoklad o výplate v bežnom
-    priebehu zápasu alebo stávkovka len na porovnanie (bez SK licencie) = PROVISIONAL."""
+    priebehu zápasu alebo stávkovka len na porovnanie (bez SK licencie) = PROVISIONAL.
+    `family` = rozlíšenie rodín stávkoviek (Inspector má vlastnú, užšiu autoritu)."""
     ev = sb.event
-    fams = tuple(sorted({book_family(l.bookmaker) for l in sb.legs}))
+    fams = tuple(sorted({family(l.bookmaker) for l in sb.legs}))
     status, risks = settlement.settlement_status(sb.market, ev.sport, fams)
     sb.settlement, sb.risks = status, risks
-    rules = settlement_rules.assess(sb, book_family)
+    rules = settlement_rules.assess(sb, family)
     sb.basis, sb.assumptions = rules.basis, list(rules.assumptions)
     if rules.incompatible:
         invalid["settlement_incompatible"] += 1
@@ -838,6 +838,8 @@ def classify_opportunities(
     now: float | None = None,                     # zamrznutý čas pre reprodukovateľný prehratie
     stats: Counter | None = None,                 # počítadlá lievika do find_surebets
     engine=None,                                  # incremental.ArbMemo: rovnaký výsledok bez prepočtu nezmenených
+    *,
+    family=book_family,                           # rozlíšenie rodín stávkoviek; Inspector má vlastnú autoritu
 ) -> Opportunities:
     """Tri triedy prilezitosti (D2, plan 8.3).
 
@@ -871,7 +873,7 @@ def classify_opportunities(
         if sigs is not None:
             kw["sigs"] = sigs
         confirmed_raw = find(confirmed_events, total_stake, min_profit, max_profit,
-                             max_age_sec, round_to, books, exclude, now=now, stats=stats, **kw)
+                             max_age_sec, round_to, books, exclude, now=now, stats=stats, family=family, **kw)
     # tieň cien (O(F² log F) na zápas) len pre zápasy s tipom; posledný zápas s daným id ako predtým dict
     by_id = {ev.id: ev for ev in confirmed_events}
     shadow: dict[str, dict | None] = {}
@@ -881,9 +883,9 @@ def classify_opportunities(
     for sb in confirmed_raw:
         eid = sb.event.id
         if eid not in shadow:
-            shadow[eid] = consistency.shadow(by_id[eid], book_family) if eid in by_id else None
+            shadow[eid] = consistency.shadow(by_id[eid], family) if eid in by_id else None
         sb.sb_shadow = shadow[eid]
-        if _finish(sb, invalid, provisional):
+        if _finish(sb, invalid, provisional, family=family):
             confirmed.append(sb)
 
     kw = {} if find is find_surebets else {"phase": "provisional"}
@@ -903,14 +905,14 @@ def classify_opportunities(
                         ev.add_quote(market, o, q)
         gsh = None
         for i, sb in enumerate(find([ev], total_stake, min_profit, max_profit, max_age_sec, round_to,
-                                    books, exclude, now=now, stats=stats, **kw)):
+                                    books, exclude, now=now, stats=stats, family=family, **kw)):
             if i == 0 and not group.orientation_free:
-                gsh = consistency.shadow(ev, book_family)
+                gsh = consistency.shadow(ev, family)
             sb.klass = PROVISIONAL
             sb.prov_group = group
             sb.prov_members = list(group.members)
             sb.sb_shadow = gsh
-            _finish(sb, invalid, provisional, list(group.reasons))
+            _finish(sb, invalid, provisional, list(group.reasons), family=family)
     confirmed.sort(key=lambda s: s.profit_pct, reverse=True)
     provisional.sort(key=lambda s: s.profit_pct, reverse=True)
     return Opportunities(confirmed=confirmed, provisional=provisional, invalid=invalid)

@@ -12,6 +12,7 @@ Group=surebet-server
 # INSPECTOR_PORT z inspector.env (predvolene 8790); kým beží trial dashboard na 8790, napr. 18790.
 Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 INSPECTOR_PORT=8790
 EnvironmentFile=/etc/surebet-server/inspector.env
+Environment=MATCH_STORE_FILE=/var/lib/surebet-server/identity/match_registry.sqlite3
 EnvironmentFile=-/etc/surebet-server/scanner-sources.env
 EnvironmentFile=-/etc/surebet-server/odds-export.env
 WorkingDirectory=/var/lib/surebet-server/inspector
@@ -32,6 +33,8 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+StateDirectory=surebet-server/identity
+StateDirectoryMode=0700
 ReadWritePaths=/var/lib/surebet-server/inspector
 ReadOnlyPaths=/var/lib/surebet-server/monitor
 MemoryHigh=3G

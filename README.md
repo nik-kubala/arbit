@@ -43,6 +43,9 @@ systemd, Inspector, monitor CPU/RAM, nasadenie a rollback): [docs/remote-server-
 Inkrementálny scanner (prepočet len zmenených zápasov, kontrola proti plnému výpočtu, rollback cez
 `ARB_INCREMENTAL=0`/`MATCH_INCREMENTAL=0`): [docs/incremental-engine.md](docs/incremental-engine.md).
 
+Scanner aj Inspector vyžadujú [overenú identitu zápasu](docs/verified-event-identity.md). Bez
+inicializovaného registra a dostatočných dôkazov zbierajú dáta ďalej, ale nevytvárajú akčné tipy.
+
 ## Telegram bot
 
 1. V Telegrame napíš **@BotFather** → `/newbot` → dostaneš `TELEGRAM_TOKEN`.
@@ -56,7 +59,7 @@ Inkrementálny scanner (prepočet len zmenených zápasov, kontrola proti plném
 |---|---|
 | `surebet/models.py` | Dátové triedy: zápas, kurz, surebet |
 | `surebet/arbitrage.py` | Výpočet arbitráže a vkladov (2- aj 3-cestné trhy, over/under) |
-| `surebet/matcher.py` | Párovanie zápasov medzi zdrojmi (mená, diakritika, čas, prehodené strany) |
+| `surebet/matcher.py` | Overenie identity zápasu a orientácie; fuzzy návrhy len na diagnostiku |
 | `surebet/ingestion/` | Spoločný zber cez adaptéry: kontrakt kurzov, kontrola strát, most do arbitráže, pokrytie |
 | `surebet/bookmakers/fortuna/` | Natívny adaptér iFortuna.sk (`BOOKMAKERS=fortuna`): PREMATCH vrátane outrightov a dostihov, voliteľný LIVE |
 | `surebet/bookmakers/tipos/` | Natívny adaptér Tipos (`BOOKMAKERS=tipos`): PREMATCH a voliteľný LIVE (REST zoznam + SignalR detail) |

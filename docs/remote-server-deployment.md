@@ -206,8 +206,10 @@ po rollbacku ju nechaj bez schválenia zberu.
   automat čaká (každú sekundu skúša, každých 30 s to zapíše do logu a `status.json`) a nič nezbiera.
   **Stake** uprednostňuje turnaje s párom v bráne; pri `collect_all` ho mimo plánu dopĺňa rotácia.
 - Scanner: `scanner.env` drží bezpečné predvoľby (PulseScore vypnutý, `LIVE_ENABLED=0`, všetky
-  `TELEGRAM_*` prázdne, `MATCH_TIER3=0`, `INGEST_REQUIRE_REMOTE=1`). PREMATCH má inkrementálne
-  párovanie aj výpočet, LIVE má plný prepočet. `BOOKMAKERS`/`INGEST_REMOTE` prepisuje
+  `TELEGRAM_*` prázdne, `INGEST_REQUIRE_REMOTE=1`). PREMATCH má inkrementálne párovanie aj
+  výpočet, LIVE má plný prepočet. Scanner aj Inspector používajú spoločný
+  `/var/lib/surebet-server/identity/match_registry.sqlite3`. Pred zapnutím tipov vykonaj
+  [inicializáciu a kontrolu registra](verified-event-identity.md#prevádzka). `BOOKMAKERS`/`INGEST_REMOTE` prepisuje
   `scanner-sources.env`. `INGEST_REQUIRE_REMOTE=1` = scanner odmietne (log + adaptér sa nespustí) každú
   stávkovku v `BOOKMAKERS`, ktorá nemá `INGEST_REMOTE` a zbierala by priamo v procese scanneru – na
   serveri tak nevznikne druhý producent popri službe `fortuna`/`tipos`.

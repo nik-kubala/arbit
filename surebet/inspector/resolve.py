@@ -18,6 +18,9 @@ pohľad „čo stávkovka ponúka“ pre záložku Kurzy a arbitráž – determ
           (zmazal ho dávkou) neskôr, než bola potvrdená víťazná kópia (`withdrawn_in_newer`).
   dostupnosť  skladajú sa len prúdy použiteľné podľa store (medzera, health, ttl) a zároveň dostupné podľa
           producenta (spojenie, bye, aktuálny beh). Nepoužiteľný prúd nič neprebije ani nedoplní.
+  bodová      `authority` (publikačná kontrola) vracia nosič a deadline práve víťaznej kópie jedného trhu –
+          hlavička má vlastný deadline, takže sa trh neoveruje platnosťou hlavičkového prúdu. Rovnaké
+          pravidlá ako skladanie (žiadna druhá konvencia), bez memo: bodový stav sa musí prepočítať.
 
 Kurzy majú vždy bookmaker = stávkovka, takže dva prúdy tej istej stávkovky nikdy netvoria arbitráž medzi sebou.
 """
@@ -53,8 +56,19 @@ class Resolution:
     deadline: float | None = None                   # dokedy platí prúd hlavičky
     reason: str | None = None                       # dôvod vyradenia zápasu
     detail: str | None = None
-    origin: dict[str, tuple[str, float | None]] = field(default_factory=dict)   # trh z iného prúdu -> (prúd, deadline)
+    origin: dict[str, tuple[str, float | None]] = field(default_factory=dict)
     markets: dict[str, dict] = field(default_factory=dict)  # len pri viacerých nosičoch: trh -> {stream, reason, ...}
+
+
+@dataclass(slots=True)
+class Authority:
+    """Víťazná kópia zápasu (`market_id=None` = hlavička) alebo jedného trhu – pre bodovú kontrolu."""
+    fixture: Fixture | None = None                  # zložený zápas, presne ako ide do arbitráže
+    stream: Stream | None = None                    # nosič: hlavička zápasu alebo trh
+    market: Market | None = None
+    deadline: float | None = None                   # platnosť nosiča; hlavička a trh ju majú vlastnú
+    token: tuple | None = None
+    reason: str | None = None                       # prečo autorita nie je
 
 
 def _ident(fx: Fixture) -> tuple:
@@ -166,6 +180,33 @@ def _resolve(fid: str, entries: list[tuple[Stream, Fixture]], gone: Gone | None)
     return res
 
 
+def authority(fid: str, entries: list[tuple[Stream, Fixture]], market_id: str | None = None,
+              gone: Gone | None = None) -> Authority:
+    """Kto je práve teraz autorita zápasu (`market_id=None` = hlavička) alebo jedného trhu.
+    Rovnaké pravidlá ako skladanie (`_resolve`), ale bez memo: bodový stav sa musí prepočítať.
+    `deadline`/`token` patria nosičovi trhu, nie hlavičke – trh z doplnkového prúdu sa neoveruje
+    platnosťou hlavičky. `reason` = prečo autorita nie je (trh vyradený, konflikt, žiadny prúd)."""
+    if len(entries) > 1:
+        entries = sorted(entries, key=lambda e: e[0].id)
+    res = _resolve(fid, entries, gone)
+    if res.fixture is None:
+        return Authority(reason=res.reason)
+    if market_id is None:
+        stream_id, deadline, market = res.header, res.deadline, None
+    else:
+        row = res.markets.get(market_id)
+        if row is not None and row["reason"]:
+            return Authority(fixture=res.fixture, reason=row["reason"])
+        market = next((m for m in res.fixture.markets if m.id == market_id), None)
+        if market is None:
+            return Authority(fixture=res.fixture, reason="market_missing")
+        stream_id, deadline = res.origin.get(market_id, (res.header, res.deadline))
+    stream = next((s for s, _fx in entries if s.id == stream_id), None)
+    if stream is None:                              # hlavička aj pôvod trhu sú vždy nosiče
+        return Authority(fixture=res.fixture, reason="no_stream")
+    return Authority(res.fixture, stream, market, deadline, (stream.view.fixture_tokens or {}).get(fid))
+
+
 def resolve(streams: list[Stream], memo: dict | None = None, gone: Gone | None = None) -> dict[str, Resolution]:
     by_fid: dict[str, list[tuple[Stream, Fixture]]] = {}
     for s in streams:
@@ -198,7 +239,10 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
             rep.markets += len(fx.markets)
             rep.fixture_rejections["sport_filtered"] += 1
             continue
-        ev = bridge._event(fx, r.header, bookmaker, now, rep, r.deadline, origin=r.origin or None, cache=cache)
+        tokens = {stream.id: (stream.view.fixture_tokens or {}).get(r.fid) for stream, _ in r.entries}
+        origins = {mid: (source, deadline, tokens[source]) for mid, (source, deadline) in r.origin.items()}
+        ev = bridge._event(fx, r.header, bookmaker, now, rep, r.deadline, origin=origins,
+                           token=tokens.get(r.header), cache=cache)
         if ev is not None:
             events.append(ev)
     if static is not None:

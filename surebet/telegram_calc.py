@@ -10,7 +10,7 @@ Skupina/kanál: správa je jedna pre všetkých, preto sa NEPREPISUJE. Suma patr
 a vklady sa mu ukážu v okne len jemu (tlačidlá sumy / „🧮 Môj vklad“). Tip v skupine ostáva s pôvodným TOTAL_STAKE.
 Príkaz `/vklad 250` nastaví sumu rovnako.
 
-Tip sa pri odoslaní uloží ako dáta (nie len text), aby sa dal prepočítať aj po reštarte servera.
+Tip sa ukladá ako dáta, no prepočet vyžaduje stále platné kurzy a spojitosť lokálneho zdroja.
 Bot číta aktualizácie cez getUpdates (webhook nejde – server nemá HTTPS). Vypnutie: TELEGRAM_VKLAD=0.
 """
 from __future__ import annotations
@@ -166,7 +166,19 @@ def render(parts: dict, amount: float | None = None) -> str:
 def make_parts(best, group=None, *, notes: str = "", alts=None, tag: str = "", prefix: str = "", tail: bool = True) -> dict:
     """Údaje potrebné na (opätovné) zloženie správy. Vynecháva zbytočne veľké kurzové tabuľky udalostí."""
     def strip(sb):
-        return dataclasses.replace(sb, event=dataclasses.replace(sb.event, markets={}))
+        from .arbitrage import leg_market
+
+        markets = {}
+        for leg in sb.legs:
+            if leg.quote is not None:
+                key = leg_market(sb.market, leg.outcome)
+                markets.setdefault(key, {}).setdefault(leg.outcome, []).append(leg.quote)
+        proof = sb.event.identity_proof
+        if proof is not None:
+            proof = dataclasses.replace(proof, native={
+                mid: dataclasses.replace(ev, markets={}) for mid, ev in proof.native.items()
+            })
+        return dataclasses.replace(sb, event=dataclasses.replace(sb.event, markets=markets, identity_proof=proof))
     group = group or [best]
     tail_text = ""
     if tail and len(group) > 4:
@@ -244,6 +256,24 @@ def register(chat_id, message_id, parts: dict, bot: str = "", start: float | Non
         _atomic(TIPS_FILE, pickle.dumps(_TIPS))
 
 
+def _current_tip(tip: dict) -> bool:
+    """Pôvodný výpočet vkladu nesmie oživiť historický alebo už neplatný tip."""
+    from .ingestion.runtime import STORE
+    from .match_store import evidence_snapshot
+    from .publication import validate_current
+
+    now = time.time()
+    evidence = evidence_snapshot(now=now)
+    parts = tip["parts"]
+    bets = [parts["best"], *parts.get("others", ()), *(sb for _, sb in parts.get("alts", ()))]
+    for sb in bets:
+        if (not getattr(sb, "identity_verified", False) or not getattr(sb, "identity_valid_until", None)
+                or sb.identity_valid_until <= now):
+            return False
+    age = (config.LIVE_MAX_AGE_SEC if bets[0].event.live else config.MAX_ODDS_AGE_MIN * 60) or None
+    return validate_current((dataclasses.replace(sb) for sb in bets), evidence, age, STORE)
+
+
 def _tip(chat_id, message_id) -> dict | None:
     global _TIPS
     with _LOCK:
@@ -254,7 +284,7 @@ def _tip(chat_id, message_id) -> dict | None:
             t = _load_tips().get(f"{chat_id}:{message_id}")
             if t is not None:
                 _TIPS[f"{chat_id}:{message_id}"] = t
-        return t
+    return t if t is not None and _current_tip(t) else None
 
 
 def known_chat(chat_id) -> bool:
@@ -292,6 +322,8 @@ def _api(token: str, method: str, **payload):
 def _edit(token: str, tip: dict, amount: float) -> bool:
     from .notifier import fit_telegram
     try:
+        if not _current_tip(tip):
+            return False
         text = fit_telegram(render(tip["parts"], amount))
     except Exception:  # noqa: BLE001
         log.exception("Prepočet tipu %s zlyhal", tip.get("mid"))
@@ -299,6 +331,8 @@ def _edit(token: str, tip: dict, amount: float) -> bool:
     base = {"chat_id": tip["chat"], "message_id": tip["mid"], "disable_web_page_preview": True,
             "reply_markup": markup(tip["chat"])}
     for payload in ({"text": text, "parse_mode": "HTML"}, {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
+        if not _current_tip(tip):
+            return False
         r = _api(token, "editMessageText", **base, **payload)
         if r is not None and (r.ok or "not modified" in r.text):
             return True
@@ -400,7 +434,10 @@ def _callback(token: str, cb: dict, background: bool) -> None:
             else:                                 # skupina/kanál: správa je spoločná – vklady ukáž len klikajúcemu
                 if data.startswith("amt:") and uid is not None:
                     set_user_amount(uid, v)
-                _api(token, "answerCallbackQuery", callback_query_id=qid, show_alert=True, text=stakes_text(tip["parts"], v))
+                if _current_tip(tip):
+                    _api(token, "answerCallbackQuery", callback_query_id=qid, show_alert=True, text=stakes_text(tip["parts"], v))
+                else:
+                    _api(token, "answerCallbackQuery", callback_query_id=qid, show_alert=True, text="Tip už nie je platný.")
         elif data == "ask":
             _api(token, "answerCallbackQuery", callback_query_id=qid)
             if tip:
@@ -585,7 +622,8 @@ def _message(token: str, upd: dict, background: bool) -> None:
         if not private:                          # skupina: ukáž vklady tomu, kto napísal (dočasná správa)
             tip = _tip(chat, tip_mid) if tip_mid else None
             name = (user.get("first_name") or "").strip()
-            body = stakes_text(tip["parts"], v) if tip else f"Vklad {_n(v)} {config.CURRENCY} uložený – klikni 🧮 Môj vklad pod tipom."
+            body = (stakes_text(tip["parts"], v) if tip and _current_tip(tip)
+                    else f"Vklad {_n(v)} {config.CURRENCY} uložený – klikni 🧮 Môj vklad pod tipom.")
             _temp(token, chat, f"{name}: {body}" if name else body, tip_mid, background=background)
     elif private:
         _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", **reply,
