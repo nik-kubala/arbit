@@ -18,6 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from .quality import native_inputs
 from . import rates as rate_metrics
 
 log = logging.getLogger("surebet.inspector")
@@ -179,8 +180,7 @@ class OpsMonitor:
         return None
 
     def _status_file(self, name: str, path: str, at: float) -> None:
-        """Lokálny JSON stav producenta (`ingest_status.json`): do API ide len sanitizovaný adaptívny
-        snapshot, nie surové telo. Čas pozorovania je čas v súbore, inak čas zápisu súboru."""
+        """Lokálny stav producenta: do API idú len sanitizované metriky, nie surové telo."""
         try:
             mtime = os.stat(path).st_mtime        # pred čítaním: čas pozorovania nikdy nepreskočí obsah
             with open(path, "rb") as f:
@@ -195,8 +195,12 @@ class OpsMonitor:
             for e in entries:                     # chýbajúce ID v stave -> kanonické z registra, nič sa nevymýšľa
                 if not e.get("bookmaker"):
                     e["bookmaker"] = canonical
+            collection = native_inputs(body, name, _num(body.get("updated")) or mtime)
+            summary = {"rates": entries, "truncated": cut}
+            if collection:
+                summary.update(collection=collection, bookmaker=canonical)
             row = {"name": name, "url": path, "reachable": True, "error": None, "last_ok": at,
-                   "last_fetch_at": at, "summary": {"rates": entries, "truncated": cut}}
+                   "last_fetch_at": at, "summary": summary}
         except FileNotFoundError as e:          # zámerne zastavený/nespustený producent: očakávaný stav, bez varovania
             row = {"name": name, "url": path, "reachable": False, "error": f"FileNotFoundError: {e}",
                    "last_ok": self._rows.get(name, {}).get("last_ok"), "last_fetch_at": at, "summary": None}

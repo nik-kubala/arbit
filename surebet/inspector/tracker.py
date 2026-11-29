@@ -16,8 +16,10 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 
 from ..ingestion.contract import CLOSED, OPEN, SNAPSHOT, SUSPENDED, Batch, Fixture, Market, Selection, valid_price
+from ..ingestion.bridge import CLOCK_AHEAD_SEC
 from ..ingestion.store import APPLIED, GAP, REJECTED
 from .history import History
+from .quality import MinuteCounts, market_time
 
 RECENT_MAX = 5000
 GONE_SEC = 1800.0
@@ -39,6 +41,7 @@ class Track:
     gone: dict[str, tuple[Market, float]] = field(default_factory=dict)
     sgone: dict[tuple[str, str], tuple[Selection, float]] = field(default_factory=dict)
     raw_at: float = 0.0                     # kedy prišla posledná dávka s týmto zápasom
+    quality_complete: bool = False
 
 
 @dataclass(slots=True)
@@ -49,8 +52,27 @@ class SourceState:
     gap: bool = False
     usable: bool | None = None
     reachable: bool = True
+    valid_until: float = 0.0
     counters: dict = field(default_factory=lambda: {"snapshots": 0, "resyncs": 0, "gaps": 0, "deltas": 0,
                                                     "unreachable": 0})
+    quality: dict[bool, MinuteCounts] = field(default_factory=dict)
+    quality_since: float | None = None
+
+    def reset_quality(self, now=None) -> None:
+        self.quality_since = now
+        for counts in self.quality.values():
+            counts.reset(now)
+
+    def counts(self, live, now):
+        counts = self.quality.get(live)
+        if counts is None:
+            counts = self.quality[live] = MinuteCounts()
+            counts.reset(self.quality_since)
+        return counts
+
+
+def _complete(fx: Fixture) -> bool:
+    return fx.complete and (fx.declared_markets is None or fx.declared_markets == len(fx.markets))
 
 
 def _label(fx: Fixture) -> str:
@@ -141,13 +163,20 @@ class Tracker:
                     return
                 st.reachable = False
                 st.counters["unreachable"] += 1
+                st.reset_quality()
             elif kind == "src_reachable":
                 if st.reachable:
                     return
                 st.reachable = True
+                st.reset_quality()
             self._emit(kind, self._clock(), bk, src, msg=msg)
             self.version += 1
             self._cond.notify_all()
+
+    def interrupt_quality(self, bookmaker: str, source: str) -> None:
+        with self._cond:
+            if st := self.sources.get((bookmaker, source)):
+                st.reset_quality()
 
     def ingest(self, b: Batch, status: str, validated: dict[str, Fixture | None]) -> None:
         with self._cond:
@@ -156,6 +185,7 @@ class Tracker:
             if status in (GAP, REJECTED):
                 if not st.gap:
                     st.gap = True
+                    st.reset_quality()
                     st.counters["gaps"] += 1
                     self._emit("src_gap", t, b.bookmaker, b.source,
                                msg=f"{'odmietnutá dávka' if status == REJECTED else 'medzera v sekvencii'} "
@@ -164,11 +194,21 @@ class Tracker:
                 return
             if status != APPLIED:
                 return
+            received = min(t, b.at) if b.at > 0 else t
+            usable = b.health.usable and t <= received + b.health.ttl and st.reachable
+            restart_window = (usable and b.kind != SNAPSHOT and
+                              (st.quality_since is None or t > st.valid_until))
+            if not usable or restart_window:
+                st.reset_quality()
+            st.valid_until = received + b.health.ttl
+            stripped = {f.id for f in b.fixtures if validated.get(f.id) is not f}
             if b.kind == SNAPSHOT:
-                self._snapshot(b, st, t, validated)
+                self._snapshot(b, st, t, validated, usable, stripped)
             else:
                 st.counters["deltas"] += 1
-                self._delta(b, t, validated)
+                self._delta(b, t, validated, stripped)
+                if restart_window:
+                    st.reset_quality(t)
             if st.usable is not None and st.usable != b.health.usable:
                 kind = "src_usable" if b.health.usable else "src_unusable"
                 self._emit(kind, t, b.bookmaker, b.source, msg="; ".join(b.health.reasons) or b.health.state)
@@ -177,16 +217,22 @@ class Tracker:
             st.epoch, st.seq = b.epoch, b.seq
             self._cond.notify_all()
 
-    def _snapshot(self, b: Batch, st: SourceState, t: float, validated: dict[str, Fixture | None]) -> None:
+    def _snapshot(self, b: Batch, st: SourceState, t: float, validated: dict[str, Fixture | None],
+                  usable: bool, stripped: set[str]) -> None:
         bk, src = b.bookmaker, b.source
         st.counters["snapshots"] += 1
         fresh = {fid: fx for fid, fx in validated.items() if fx is not None}
         self.version += 1
         st.gap = False
+        st.reset_quality(t if usable else None)
+        if usable:
+            for live in {fx.live for fx in fresh.values()}:
+                st.counts(live, t)
         if not st.baseline:
             st.baseline = True
             for fid, fx in fresh.items():
-                self.tracks[(bk, src, fid)] = Track(fx, None, raw_at=t)
+                self.tracks[(bk, src, fid)] = Track(
+                    fx, None, raw_at=t, quality_complete=fid not in stripped and _complete(fx))
             note = (f"; história do #{self.history.restored} je z predošlého behu inšpektora – zmeny počas jeho "
                     f"vypnutia nie sú známe" if self.history.restored else "")
             self._emit("src_snapshot", t, bk, src, msg=f"prvá snímka: {len(fresh)} zápasov, epocha {b.epoch}{note}")
@@ -196,20 +242,36 @@ class Tracker:
         self._emit("src_resync", t, bk, src, msg=f"{why}: snímka {len(fresh)} zápasov; zmeny nižšie sú rozdiel "
                                                    f"voči poslednému známemu stavu")
         for fid, fx in fresh.items():
-            self._upsert(bk, src, fx, t, rs=True)
+            self._upsert(bk, src, fx, t, rs=True, stripped=fid in stripped)
         for (kb, ks, fid), tr in list(self.tracks.items()):
             if kb == bk and ks == src and tr.removed_at is None and fid not in fresh:
                 self._remove(tr, bk, src, t, "chýba v novej snímke", rs=True)
 
-    def _delta(self, b: Batch, t: float, validated: dict[str, Fixture | None]) -> None:
+    def _delta(self, b: Batch, t: float, validated: dict[str, Fixture | None], stripped: set[str]) -> None:
         bk, src = b.bookmaker, b.source
+        state = self.sources[(bk, src)]
         for fid in b.removed:
             tr = self.tracks.get((bk, src, fid))
             if tr is not None and tr.removed_at is None:
+                q = state.counts(tr.fx.live, t)
+                q.add(t, "market_removed", len(tr.fx.markets))
+                q.add(t, "selection_removed", sum(len(m.selections) for m in tr.fx.markets))
                 self._remove(tr, bk, src, t, "zdroj zápas odstránil")
         for fid, at in b.confirmed:
+            if fid in validated:
+                continue
             tr = self.tracks.get((bk, src, fid))
             if tr is not None and tr.removed_at is None and at > tr.fx.confirmed_at:
+                f = tr.fx
+                if state.quality_since is not None and f.status == OPEN and at <= t + CLOCK_AHEAD_SEC:
+                    q = state.counts(f.live, t)
+                    markets = [m for m in f.markets if m.status == OPEN]
+                    n = sum(s.offered for m in markets if m.confirmed_at is None for s in m.selections)
+                    q.add(t, "unchanged", n)
+                    q.add(t, "confirmed_selections", n)
+                    if n and tr.quality_complete and all(m.confirmed_at is None or not any(s.offered for s in m.selections)
+                                                for m in markets):
+                        q.add(t, "refreshed")
                 tr.fx = replace(tr.fx, confirmed_at=at)
         for fid, fx in validated.items():
             if fx is None:
@@ -217,32 +279,61 @@ class Tracker:
                 if tr is not None and tr.removed_at is None:
                     self._remove(tr, bk, src, t, "zápas porušuje kontrakt – store ho vyradil")
             else:
-                self._upsert(bk, src, fx, t)
+                self._upsert(bk, src, fx, t, stripped=fid in stripped)
 
     def _remove(self, tr: Track, bk: str, src: str, t: float, why: str, rs: bool = False) -> None:
         tr.removed_at, tr.removed_why = t, why
         self.version += 1
         self._emit("event_removed", t, bk, src, tr.fx, rs=rs, msg=why)
 
-    def _upsert(self, bk: str, src: str, fx: Fixture, t: float, rs: bool = False) -> None:
+    def _upsert(self, bk: str, src: str, fx: Fixture, t: float, rs: bool = False, *, stripped=False) -> None:
+        complete = not stripped and _complete(fx)
         key = (bk, src, fx.id)
         tr = self.tracks.get(key)
         if tr is None or tr.removed_at is not None:
             back = tr is not None
             tr = self.tracks[key] = Track(fx, t, raw_at=t) if not back else replace(
                 tr, fx=fx, removed_at=None, removed_why=None, raw_at=t)
+            tr.quality_complete = complete
             self.version += 1
+            if not rs and self.sources[(bk, src)].quality_since is not None:
+                q = self.sources[(bk, src)].counts(fx.live, t)
+                if not back:
+                    q.add(t, "event_new")
+                    q.add(t, "market_new", len(fx.markets))
+                    q.add(t, "selection_new", sum(len(m.selections) for m in fx.markets))
             self._emit("event_new", t, bk, src, fx, rs=rs, msg="znovu v ponuke" if back else
                        f"{len(fx.markets)} trhov")
             return
         old, tr.fx, tr.raw_at = tr.fx, fx, t
-        self._diff(tr, old, fx, bk, src, t, rs)
+        self._diff(tr, old, fx, bk, src, t, rs, complete)
+        tr.quality_complete = complete
 
     # ------------------------------------------------------------------ porovnanie stavov
 
-    def _diff(self, tr: Track, old: Fixture, new: Fixture, bk: str, src: str, t: float, rs: bool) -> None:
-        emit = lambda kind, m=None, s=None, o=None, n=None, msg=None: self._emit(  # noqa: E731
-            kind, t, bk, src, new, m, s, o, n, rs, msg)
+    def _diff(self, tr: Track, old: Fixture, new: Fixture, bk: str, src: str, t: float, rs: bool,
+              complete: bool) -> None:
+        state = self.sources[(bk, src)]
+        q = state.counts(new.live, t) if not rs and old.live == new.live and state.quality_since is not None else None
+
+        def emit(kind, m=None, s=None, o=None, n=None, msg=None):
+            self._emit(kind, t, bk, src, new, m, s, o, n, rs, msg)
+            if q is None:
+                return
+            if kind in ("market_removed", "sel_removed") and not complete:
+                return  # Chýbajúci riadok čiastočného detailu nepotvrdzuje stiahnutie ponuky.
+            if kind in ("market_new", "sel_new") and not tr.quality_complete:
+                return  # Návrat položky po čiastočnom detaile nie je dôkaz prírastku.
+            if kind in ("market_new", "market_removed"):
+                q.add(t, kind)
+                q.add(t, "selection_new" if kind == "market_new" else "selection_removed", len(m.selections))
+            elif kind == "market_suspended":
+                q.add(t, kind)
+                q.add(t, "selection_suspended", sum(s.offered for s in m.selections))
+            elif kind in ("sel_new", "sel_removed"):
+                q.add(t, "selection_new" if kind == "sel_new" else "selection_removed")
+            elif kind == "sel_status" and n == SUSPENDED and m.status != SUSPENDED:
+                q.add(t, "selection_suspended")
         if old.live != new.live:
             self.version += 1
             emit("event_live", o="PREMATCH" if not old.live else "LIVE", n="LIVE" if new.live else "PREMATCH")
@@ -253,25 +344,41 @@ class Tracker:
             emit("event_score", o=old.score, n=new.score)
         if old.start != new.start:
             emit("event_start", o=old.start, n=new.start)
-        if old.markets is new.markets:
+        if old.markets is new.markets and (q is None or new.confirmed_at <= old.confirmed_at):
             return
+        unchanged = confirmed = 0
+        complete_refresh = complete and new.status == OPEN
         om = {m.id: m for m in old.markets}
         seen = set()
         for m in new.markets:
             seen.add(m.id)
             o = om.get(m.id)
+            advancing = (q is not None and new.status == OPEN and m.status == OPEN and
+                         0 < market_time(new, m) <= t + CLOCK_AHEAD_SEC and
+                         (tr.quality_complete if o is None else market_time(new, m) > market_time(old, o)))
+            if q is not None and complete_refresh and m.status == OPEN and not advancing:
+                complete_refresh = not any(s.offered for s in m.selections)
             if o is None:
                 tr.mseen[m.id] = m.observed_at or t
                 tr.gone.pop(m.id, None)
+                if advancing:
+                    confirmed += sum(s.offered for s in m.selections)
                 emit("market_new", m, msg=f"{len(m.selections)} výberov")
                 continue
             if o is m or o == m:
+                if advancing:
+                    n = sum(s.offered for s in m.selections)
+                    confirmed += n
+                    if old.status == OPEN:
+                        unchanged += n
                 continue
             if (o.semantics, o.type_id, o.name) != (m.semantics, m.type_id, m.name):
                 # iný význam pod tým istým ID = iný trh; kurzy sa neporovnávajú (nie je to pohyb ceny)
                 for sid in [k for k in tr.moves if k[0] == m.id]:
                     del tr.moves[sid]
                 tr.mseen[m.id] = m.observed_at or t
+                if advancing:
+                    confirmed += sum(s.offered for s in m.selections)
                 emit("market_redefined", m, msg=f"{o.type_id}|{o.name}|{o.semantics} -> {m.type_id}|{m.name}|{m.semantics}")
                 continue
             if o.status != m.status:
@@ -279,7 +386,11 @@ class Tracker:
                 kind = ("market_suspended" if m.status == SUSPENDED else "market_closed" if m.status == CLOSED
                         else "market_reopened" if o.status == SUSPENDED and m.status == OPEN else "market_status")
                 emit(kind, m, o=o.status, n=m.status)
-            self._diff_selections(tr, o, m, t, emit)
+            u, c, p = self._diff_selections(tr, o, m, t, emit, advancing and old.status == OPEN)
+            if q is not None:
+                q.add(t, "price", p)
+            unchanged += u
+            confirmed += c
         for mid, o in om.items():
             if mid not in seen:
                 tr.gone[mid] = (o, t)
@@ -287,15 +398,28 @@ class Tracker:
                 emit("market_removed", o, msg=f"{len(o.selections)} výberov")
         while len(tr.gone) > GONE_MAX:
             tr.gone.pop(next(iter(tr.gone)))
+        if q is not None:
+            q.add(t, "unchanged", unchanged)
+            q.add(t, "confirmed_selections", confirmed)
+            if complete_refresh and confirmed:
+                q.add(t, "refreshed")
 
     @staticmethod
-    def _diff_selections(tr: Track, o: Market, m: Market, t: float, emit) -> None:
+    def _diff_selections(tr: Track, o: Market, m: Market, t: float, emit, advancing: bool) -> tuple[int, int, int]:
+        unchanged = confirmed = price = 0
         os_ = {s.id: s for s in o.selections}
         seen = set()
         for s in m.selections:
             seen.add(s.id)
             p = os_.get(s.id)
             k = (m.id, s.id)
+            if advancing and s.offered and (p is not None or tr.quality_complete):
+                confirmed += 1
+                if o.status == OPEN and p is not None and p.offered and (p.role, p.name) == (s.role, s.name):
+                    if p.price == s.price:
+                        unchanged += 1
+                    else:
+                        price += 1
             if p is None:
                 tr.sseen[k] = m.observed_at or t
                 tr.sgone.pop(k, None)
@@ -323,6 +447,15 @@ class Tracker:
                 emit("sel_removed", m, p, o=p.price)
         while len(tr.sgone) > GONE_MAX:
             tr.sgone.pop(next(iter(tr.sgone)))
+        return unchanged, confirmed, price
+
+    def quality_view(self, bk, src, live, now):
+        with self._cond:
+            state = self.sources.get((bk, src))
+            counts = state.quality.get(live) if state is not None else None
+            if counts is None or now > state.valid_until:
+                return None, None
+            return counts.view(now), (counts.generation, dict(counts.totals))
 
     # ------------------------------------------------------------------ čítanie a údržba
 

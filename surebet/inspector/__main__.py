@@ -119,6 +119,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ops-file", action="append", default=[], metavar="MENO=SÚBOR",
                     help="lokálny JSON stav producenta (napr. ingest_status.json) na adaptívne tempo zberu; "
                          "do API ide len sanitizovaný snapshot; dá sa opakovať")
+    ap.add_argument("--ops-export", action="append", default=[], metavar="MENO=URL",
+                    help="viaže metriky --ops-file na konkrétny kurzový export; dá sa opakovať")
     ap.add_argument("--host-status", default=None, metavar="SÚBOR",
                     help="súbor host monitora (schéma surebet-host-status/1)")
     ap.add_argument("--ingest-host", default="127.0.0.1",
@@ -139,9 +141,14 @@ def main(argv: list[str] | None = None) -> int:
         endpoints, enabled = endpoints_from_config(a.export), enabled_from_config()
     pairs = parse_ops(a.ops)
     file_pairs = parse_ops_files(a.ops_file)
+    ops_exports = parse_ops(a.ops_export)
+    if any(name not in dict(file_pairs) or url.rstrip("/") not in {ep.url for ep in endpoints}
+           for name, url in ops_exports) or len(dict(ops_exports)) != len(ops_exports):
+        ap.error("--ops-export musí jednoznačne spájať nakonfigurovaný --ops-file a kurzový export")
     ops = OpsMonitor(pairs, a.host_status, timeout=a.export_timeout, ops_files=file_pairs)
     hub = Hub(endpoints, enabled, history_dir=a.history_dir, retain_days=a.retain_days, retain_mb=a.retain_mb,
-              min_free_mb=a.min_free_mb, families=_families(a.family), timeout=a.export_timeout, ops=ops)
+              min_free_mb=a.min_free_mb, families=_families(a.family), timeout=a.export_timeout, ops=ops,
+              ops_exports={name: url.rstrip("/") for name, url in ops_exports})
     arb = ArbSearch(hub)
     server = make_server(hub, arb, a.host, a.port)
     ingest = None

@@ -557,7 +557,10 @@ def run():
     from .fortuna_feed.tests import run as run_fortuna_feed
     from .inspector.tests import run as run_inspector
     from .inspector.tests_ingest import run as run_inspector_ingest
+    from .inspector.tests_quality import run as run_inspector_quality
+    from .inspector.tests_quality_resources import run as run_quality_resources
     from .ingestion.tests_publish import run as run_publish
+    from .release_tests import run as run_release
     from .eval_tests import run as run_eval
     from .engine_tests import run as run_engine
     from .scanner_funnel_tests import run as run_funnel
@@ -580,7 +583,10 @@ def run():
     run_fortuna_feed()
     run_inspector()
     run_inspector_ingest()              # zjednotený dashboard: skladanie prúdov, producenti, príjem
+    run_inspector_quality()
+    run_quality_resources()
     run_publish()
+    run_release()                       # deploy/bin/surebet-release: stage + publikácia/rollback Inspector app.js
     from .cdp_gateway.tests import run as run_cdp_gateway
     from .server.tests import run as run_server_monitor
     run_cdp_gateway()                   # CDP brána: smerovanie, trvalé stavy stránok, plán, /odds/v1

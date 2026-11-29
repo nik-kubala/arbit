@@ -110,6 +110,32 @@ flowchart LR
   `LIVE_MAX_AGE_SEC`, `LIVE_SPORTS`, `STAKE_ROUND`). Príležitosť, ktorá zmizne, ostane 10 min ako „zaniknutá“
   s dôvodom (zmena kurzu, pozastavenie, odstránenie, expirácia, nepoužiteľný zdroj).
 
+## Kvalita zberu
+
+**Prevádzka → Kvalita zberu** porovnáva stávkovky, zdroje a fázy oddelene. Súčet medzi zdrojmi
+by mohol rátať tú istú ponuku dvakrát. `0` je nameraná nula, `—` chýbajúci údaj; pasívny zdroj
+nemá vlastné HTTP tempo. Zastarané, vypnuté a blokované zdroje majú vlastný stav.
+
+| Metrika | Význam |
+|---|---|
+| Čerstvosť | Vek `Market.confirmed_at` alebo zdedeného `Fixture.confirmed_at`, nie čas exportu ani ingestu. Výbery dedia čas a maximálny vek trhu; kontrakt nemá vlastný čas výberu. Zápas je taký starý ako jeho najstarší ponúkaný trh, expirovaný pri expirácii ktoréhokoľvek ponúkaného trhu. Pri chýbajúcom veku trhu vek zápasu nie je známy. |
+| Rozdelenie veku | Ponúkané položky, nie pozastavené alebo odstránené. Kvantily sú horné hrany histogramu známych vekov (krok do 2 s do 10 min, 30 s do hodiny a 60 s do dňa; nad dňom hornú hranicu určuje maximum); maximum je priame meranie. Percentá čerstvých a expirovaných používajú iba položky so známou expiráciou, neznáme sa počítajú zvlášť. |
+| Pokrytie | Úplný, čiastočný alebo neznámy detail podľa deklarácie zdroja a validácie. Percento úplných sa zobrazí len pri známej úplnej základni bez chýbajúcich položiek. Disciplíny a neprázdne názvy súťaží pochádzajú z prijatých zápasov. |
+| Plánovač | Fortuna: dostupné počty natívneho prechodu a dlžné zápasy, nie čas domnelého úplného cyklu. Tipos: posledný **pozorovaný** dokončený zdravý hromadný prechod. Nike: zoznam, reťazce stránkovania a plán zápasov. Stake: dlžné **turnaje**, nie zápasy. Pasívnym zdrojom sa úplný katalóg ani cyklus nepredpokladá. |
+| Tok zmien | Priemer na minútu za uzavretých 1/5/60 súvislých minút príjmu. Pohyb ceny vyžaduje ten istý ponúkaný výber a novšie potvrdenie; potvrdenie nezmenenej ceny ide zvlášť. Prvá snímka, resync, duplikát ani metadáta nevytvárajú pohyb. Samotná neprítomnosť položky v čiastočnom detaile nie je stiahnutie. Pri výpadku alebo bez celého okna je údaj neznámy. |
+| Výťažnosť HTTP | Existujúca adaptívna telemetria bez zmien limitov. Bajty sú zmerané bajty tela na požiadavku, nie sieťové bajty. Počty potvrdených výberov, zmien a obnov na požiadavku sú intervalové odhady iba z časovo zladených kumulatívnych počítadiel natívnych zdrojov; bez spoločnej metriky zostanú prázdne. „Obnovený zápas“ vyžaduje nový úplný detail, nie potvrdenie jedného trhu. |
+| Zdroje | CPU hostiteľa a sieť z rozdielov počítadiel; RAM hostiteľa = celková mínus dostupná. CPU/RAM služieb z existujúceho monitora. Prehliadač, gateway, Inspector, scanner a hostiteľ sú zdieľané, nie náklady jednej stávkovky. Príjem ukazuje priemer na dávku, fronty aj rozpracovaný zápis a spätný tlak. |
+
+Natívne HTTP počítadlá sa pripájajú ku konkrétnemu exportu cez `--ops-export MENO=URL`;
+bez väzby ostáva výťažnosť neznáma. Návrat položky po čiastočnom detaile sa nepočíta ako prírastok.
+
+Hĺbková agregácia číta z existujúceho úložiska prúdov raz za minútu, nie pri každom `/api/ops`.
+`/api/quality/history?minutes=15|60|360|1440` vracia čas prvej vzorky a počet získaných/očakávaných
+minút. Ukladá iba agregáty (max. 1 440 minút po 32 KiB komprimovaných dát, najviac 45 MiB dát
+plus SQLite réžia). Pri dlhom rozsahu používa poslednú dostupnú vzorku v 3/10-minútovom úseku,
+nie interpoláciu. Pri nedostatku voľného miesta sa nevytvárajú vzorky. Pred nasadením serverovej
+časti história nevzniká; starší server zobrazí iba porovnanie dostupných prevádzkových metrík.
+
 ## Uchovávanie dát
 
 | Čo | Limit |

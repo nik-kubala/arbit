@@ -183,6 +183,24 @@ pretože starý príkaz `--offline` nepozná. Rollback po `surebetctl collection
 `surebet-release rollback --offline`. Predchádzajúca verzia nemusí mať produkčnú stráž hostiteľa;
 po rollbacku ju nechaj bez schválenia zberu.
 
+### Inspector počas aktívneho zberu
+
+Na samostatnú aktualizáciu klienta použi skript z overeného release balíka:
+
+```bash
+./deploy/bin/surebet-release stage "$REV" "$TARBALL"
+./deploy/bin/surebet-release publish-inspector-app "$REV"
+./deploy/bin/surebet-release inspector-apps
+```
+
+`stage` pripraví adresár vydania, ale nezmení `current`, `previous`, jednotky ani konfiguráciu.
+`publish-inspector-app` atómovo vymení iba `surebet/inspector/static/app.js` v bežiacej verzii
+a uloží originál s kontrolným súčtom. Použi ho iba s klientom kompatibilným so starým API.
+Na návrat klienta bez reštartu použi `./deploy/bin/surebet-release rollback-inspector-app`
+(predvolene vráti klienta aktuálne bežiaceho vydania, nie vydania použitého ako zdroj).
+Serverový vzorkovač vyžaduje neskoršiu aktiváciu/reštart; samotné publikovanie klienta ho **nespustí**.
+Počas aktívneho zberu nepouži `deploy` ani `activate`; tie prepínajú vydanie a reštartujú jednotky.
+
 ## Konfigurácia
 
 - Role: `/etc/surebet-server/<rola>.env` (šablóny `deploy/env/*.env.example`). Zmena = reštart danej jednotky.
