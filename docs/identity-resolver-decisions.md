@@ -145,6 +145,19 @@ Negatívny test: `start_shift_with_shared_anchor_is_not_joined` v
 `identity_resolver_tests.py` (rovnaké mená, spoločná kotva, +60 s → žiadna skupina a
 `identity_anchor_conflict`).
 
+### Iný zápis mien pri spoločnej kotve nie je rozpor (30. 11. 2026)
+
+`instance` obsahuje nezamapované natívne mená (`("name", "hull")` vs. `("name", "hull city")`). Spoločná
+kotva na takých hlavičkách preto dávala `identity_anchor_conflict` s výsledkom `distinct`, hoci sa líšil iba
+zápis. V produkčnej snímke 29. 11. 2026 bolo takých 600 zo 632 konfliktov (Fortuna × Tipos, rovnaké
+sportradar ID); rozsudok „iný zápas“ potom vyradil 823 z 1 101 diagnostických kandidátov ešte pred prahom
+istoty v Inspectore. Kotva sa teraz za rozpor nepovažuje (`identity_anchor_unverified_names`, `ambiguous`),
+len ak platí všetko: každý člen z inej stávkovky, rovnaký šport, fáza a presný výkop, rovnaké triedy
+družstiev a tvar dvojíc, zamapovaní účastníci si neodporujú a nezamapované mená každej dvojice členov
+zdieľajú aspoň jedno slovo. Inak ostáva `identity_anchor_conflict`. Overená cesta sa tým nerozširuje:
+na tej snímke ostalo 169 overených skupín pred aj po zmene, lebo autorizácia stále vyžaduje rovnakú
+inštanciu a spoločný dôkaz. Testy: `test_candidates_reach_threshold` (`inspector/tests_confidence.py`).
+
 ## Predchádzajúca práca
 
 - `7a49001` zaviedol resolver, `Resolution`, kotvy a vrstvy 0–3; fuzzy/legacy cesta

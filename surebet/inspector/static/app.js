@@ -2153,7 +2153,14 @@ function renderArbStatus() {
     if (!x) return "";
     const bits = [`porovnaní ${esc(x.comparisons ?? 0)}`, `dvojíc ${esc(x.pairs ?? 0)}`, `skupín ${esc(x.groups ?? 0)}`];
     if (x.ambiguous) bits.push(`nejednoznačné ${esc(x.ambiguous)}`);
-    if (x.rejected) bits.push(`zamietnuté ${esc(x.rejected)}`);
+    if (x.rejected) {
+      const why = [[x.vetoed, "rozsudok iný zápas"], [x.blocked, "iná hlavička"], [x.conflict, "konflikt kotvy/inštancie"]]
+        .filter(([n]) => n).map(([n, t]) => `${t} ${esc(n)}`).join(", ");
+      bits.push(`zamietnuté ${esc(x.rejected)}${why ? ` (${why})` : ""}`);
+    }
+    if (x.candidates !== undefined) bits.push(`ziskových kandidátov ${esc(x.candidates)}`);
+    if (x.stamp_changed) bits.push(`vyradené pre zmenu hlavičiek počas behu ${esc(x.stamp_changed)}`);
+    if (x.native_invalid) bits.push(`vyradené pre neplatnú natívnu cenu ${esc(x.native_invalid)}`);
     if (x.opportunities !== undefined) bits.push(`príležitostí ${esc(x.opportunities)}`);
     if (x.registry_available === false) bits.push("dôkazový register nedostupný");
     return `${label}: ${bits.join(" · ")}${x.truncated ? ' <span class="tag warn">zoznam skrátený</span>' : ""}`;

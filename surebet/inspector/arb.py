@@ -137,10 +137,13 @@ class ArbSearch:
                     rows = witnesses.get(live, ())
                     observed[live] = confidence.stamp(rows)
                     plan = self._candidates.get(live, exports, evidence, resolved, family, now, rows, observed[live])
-                    counts["diagnostic"][phase] = dict(plan.counts, opportunities=0)
+                    diag = counts["diagnostic"][phase] = dict(plan.counts, opportunities=0, candidates=0,
+                                                              stamp_changed=0, native_invalid=0)
                     if plan.groups:
+                        before = len(found)
                         found.extend((sb, live, max_age, diagnostic)
                                      for sb, diagnostic in self._diagnostic_opps(exports, resolved, plan, options))
+                        diag["candidates"] = len(found) - before   # matematicky ziskové nad min. maržou
         checked_at = self._clock()
         final = evidence_snapshot(now=checked_at)             # I/O registra: pred zámkom aj pred kontrolami
         with self._lock, self.hub.snapshot(checked_at) as snapshot:
@@ -155,10 +158,14 @@ class ArbSearch:
                     rating = self._verified_confidence(sb)
                 else:
                     rating, native = diagnostic
-                    if (live not in self._diagnostic_stamps or self._diagnostic_stamps[live] != observed[live]
-                            or not confidence.native_valid(sb, native, checked_at, max_age, self.hub.current_fixture, checked)):
+                    diag = counts["diagnostic"]["live" if live else "prematch"]
+                    if live not in self._diagnostic_stamps or self._diagnostic_stamps[live] != observed[live]:
+                        diag["stamp_changed"] += 1          # hlavičky/identita sa zmenili počas výpočtu
                         continue
-                    counts["diagnostic"]["live" if live else "prematch"]["opportunities"] += 1
+                    if not confidence.native_valid(sb, native, checked_at, max_age, self.hub.current_fixture, checked):
+                        diag["native_invalid"] += 1         # natívna cena/autorita už nesedí
+                        continue
+                    diag["opportunities"] += 1
                 counts["live" if live else "prematch"] += 1
                 rec = self._record(sb, live, max_age, now, family, rating, diagnostic is not None)
                 old = self.opps.get(rec["key"])

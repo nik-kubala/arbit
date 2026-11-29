@@ -26,6 +26,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from difflib import SequenceMatcher
 from functools import lru_cache
+from itertools import combinations
 
 from . import identity as _identity
 from .markets import side_free, swapped_key, swapped_outcome
@@ -2012,6 +2013,26 @@ def _denied_members(members, denied) -> bool:
                               for i, a in enumerate(members) for b in members[i + 1:]))
 
 
+def _spelling_only(sigs) -> bool:
+    """Spoločná dôveryhodná kotva na hlavičkách, ktoré sa líšia iba nezamapovaným natívnym zápisom mien
+    (rovnaký šport, fáza, výkop, triedy tímov a tvar dvojíc; jeden zápas na stávkovku), nie je konflikt:
+    nič jej neodporuje, je len neoverená. Zamapovaní účastníci si nesmú odporovať."""
+    if any(s is None for s in sigs) or len({s.scope[0] for s in sigs}) != len(sigs):
+        return False
+    if len({s.instance[:3] for s in sigs}) != 1:
+        return False
+    if len({tuple(sorted((side[0] == "pair", cls) for side, cls in s.sides)) for s in sigs}) != 1:
+        return False
+    persons = [[person for side, _ in s.sides for person in (side[1:] if side[0] == "pair" else (side,))] for s in sigs]
+    # iný zápis, nie iný zápas: neoverené mená členov zdieľajú aspoň jedno slovo (Hull – Hull City)
+    words = [{w for kind, key in ps if kind == "name" for w in re.findall(r"[^\W_]{3,}", key)} for ps in persons]
+    if any(a and b and not a & b for a, b in combinations(words, 2)):
+        return False
+    mapped = sorted(({key for kind, key in ps if kind == "mapped"} for ps in persons), key=len)
+    # bez zarovnania strán: zamapované množiny musia tvoriť reťaz (žiadny člen netvrdí iného účastníka)
+    return all(a <= b for a, b in zip(mapped, mapped[1:]))
+
+
 def _verified_candidates(events: list[Event], sigs: dict, evidence) -> tuple[dict, dict, dict, set]:
     """Presný blok inštancie + externý index na detekciu konfliktov naprieč blokmi."""
     instances, anchors, discovery = defaultdict(list), defaultdict(list), defaultdict(list)
@@ -2103,8 +2124,12 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
     for (_live, namespace, ref), members in anchors.items():
         if len(set(members)) > 1 and (any(sigs.get(mid) is None for mid in members)
                                     or len({sigs[mid].instance for mid in members}) > 1):
-            blocked.update(members)
-            decision(members, "identity_anchor_conflict", "distinct")
+            if len(set(members)) == len(members) and _spelling_only([sigs.get(mid) for mid in members]):
+                # Rovnaké externé ID, rozdiel len v nezamapovanom zápise mien: neoverené, nie iný zápas.
+                decision(members, "identity_anchor_unverified_names")
+            else:
+                blocked.update(members)
+                decision(members, "identity_anchor_conflict", "distinct")
         if propose is not None and len(members) == 2 and not _denied_members(sorted(members), distinct):
             a, b = members
             if a != b and sigs.get(a) is not None and sigs.get(b) is not None:

@@ -111,10 +111,15 @@ flowchart LR
   bez konkurenta a bez rozporu. Obe vetvy používajú rovnaký výpočet ROI a vkladov; diagnostický
   výsledok nesprístupňuje vklady, akčné odkazy ani notifikácie. Natívny odkaz na zápas ostáva na kontrolu.
   Skóre 100 je vyhradené aktuálne overenej identite. Pod 100 sa hodnotí slabšia strana, súťaž,
-  čas, klasifikácia, zdroj a referenčné dôkazy. Karta zobrazuje najslabšiu dvojicu vybraných
-  natívnych nôh. Skóre je heuristika, nie meraná pravdepodobnosť správnosti.
+  čas, klasifikácia, zdroj a referenčné dôkazy. Skrátený zápis klubu („Marseille“ – „Olympique Marseille“)
+  je slabší dôkaz (70), spoločné výrazné slovo ešte slabší; iná značka družstva (B, II, ženy, U19) pri slabej
+  zhode nikdy. Spoločná auditovaná kotva nahradí chýbajúcu zhodu jedného mena, ale skóre ostane nízke.
+  Hlavička tretej rodiny bez exportovaných kurzov skupinu iba potvrdí. Karta zobrazuje najslabšiu dvojicu
+  vybraných natívnych nôh. Skóre je heuristika, nie meraná pravdepodobnosť správnosti.
   **Minimálna istota párovania (%)** je inkluzívny filter 0–100, predvolene 80, uložený v prehliadači.
-  Mení iba zobrazenie. Panel vypisuje aj prípadné obmedzenie prehľadávania kandidátov.
+  Mení iba zobrazenie. Panel vypisuje prípadné obmedzenie prehľadávania kandidátov a kde vypadli:
+  zamietnuté skupiny (rozsudok „iný zápas“, iná nejednoznačná hlavička, konflikt kotvy/inštancie),
+  kandidáti nad minimálnou maržou, zmena hlavičiek počas behu a neplatná natívna cena.
   Zaniknutá príležitosť ostáva viditeľná 10 min s dôvodom a bez aktuálneho skóre overenia.
 
 ## Kvalita zberu

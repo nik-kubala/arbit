@@ -57,7 +57,14 @@ def _name_quality(a: str, b: str, kind: str) -> int:
     ratio = SequenceMatcher(None, " ".join(x), " ".join(y), autojunk=False).ratio()
     if ratio >= .84:
         return min(91, int(100 * ratio))
-    return 0
+    # Slabšie, odstupňované dôkazy (iba tímy): skrátený/predĺžený zápis toho istého klubu („Marseille“ –
+    # „Olympique Marseille“) aj spoločné výrazné slovo. Iná značka družstva (B, II, ženy, U19) nikdy.
+    if kind != "team" or identity.squad_class_from_text(a) != identity.squad_class_from_text(b):
+        return 0
+    short, long = sorted((set(x), set(y)), key=len)
+    if {w for w in short if len(w) >= 3} <= long:
+        return 70
+    return int(60 * ratio)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +139,9 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False) -> tuple | 
     if delta > WINDOW:
         return None
     possible = []
+    # Spoločná dôveryhodná kotva (napr. auditované sportradar ID) nahradí chýbajúcu zhodu mena jednej strany;
+    # rozpor (iný zamapovaný účastník, dvojica) nenahradí nikdy. Skóre ostáva nízke: min(domáci, hostia) = 0.
+    anchored = bool(x.anchors & y.anchors)
     tags_a, tags_b = tuple(map(matcher._tags, a.sides)), tuple(map(matcher._tags, b.sides))
     for rev in (False, True):
         if tags_a != (tags_b[::-1] if rev else tags_b):
@@ -144,18 +154,24 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False) -> tuple | 
             if any(p != identity.UNKNOWN and q != identity.UNKNOWN and p != q for p, q in zip(lk, rk)):
                 break
             value, verified = _participant(left, right, a.sides[i], b.sides[j], a.kind)
-            if not value:
+            if not value and (not anchored or "pair" in (left[0], right[0]) or left[0] == right[0] == "mapped"):
                 break
             strength.append(min(value, 80) if a.kind == "person" and not verified
                             and (_abbreviated(a.sides[i]) or _abbreviated(b.sides[j])) else value)
             mapped.append(verified)
             classes.append(lk == rk and all(p != identity.UNKNOWN for p in lk))
         else:
-            possible.append((rev, strength, mapped, classes))
+            if any(strength):
+                possible.append((rev, strength, mapped, classes))
     if not possible:
         return None
     if len(possible) != 1:
-        return ()                           # možný konkurent, ale nie jednoznačná orientácia
+        # Slabé zhody oboch poradí (spoločné slovo) neprekryjú orientáciu, v ktorej je každá strana silnejšia
+        # než ktorákoľvek strana opačného poradia; inak ostáva nejednoznačná.
+        best, other = sorted(possible, key=lambda p: min(p[1]), reverse=True)
+        if min(best[1]) <= max(other[1]):
+            return ()                       # možný konkurent, ale nie jednoznačná orientácia
+        possible = [best]
     rev, (home, away), mapped, classes = possible[0]
     if x.instance[1] and not witness_only and (a.score is None or b.score is None
                                                or a.score != (b.score[::-1] if rev else b.score)):
@@ -211,8 +227,9 @@ def _index_keys(head: Header):
 
 def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(), incomplete=()) -> Candidates:
     """Jednoznačné úplné kohorty, nie tranzitívne zlučovanie ani výber prvého kandidáta."""
-    counts = dict(comparisons=0, pairs=0, groups=0, ambiguous=0, rejected=0, truncated=False,
-                  registry_available=evidence.available)
+    # rejected = vetoed (člen s rozsudkom „iný zápas“) + blocked (iná nejednoznačná hlavička) + conflict
+    counts = dict(comparisons=0, pairs=0, groups=0, ambiguous=0, rejected=0, vetoed=0, blocked=0, conflict=0,
+                  truncated=False, registry_available=evidence.available)
     result = Candidates([], counts)
     if not evidence.available:
         return result
@@ -221,6 +238,7 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
     verified = {mid: frozenset(gr.members) for gr in resolved.confirmed if gr.identity_proof for mid in gr.members}
     denied_members = {mid for dec in resolved.decisions if dec["outcome"] == "distinct" for mid in dec["members"]}
     blocked = {(mid, 0) for mid in denied_members}
+    vetoed = set(blocked)
     blocked.update((mid, 0) for mid, count in multiplicity.items() if count > 1)
     index, graph = defaultdict(list), defaultdict(dict)
     anchors, instances = defaultdict(set), defaultdict(set)
@@ -328,28 +346,35 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
                     members.add(other)
                     stack.append(other)
         seen.update(members)
-        if any(mid in blocked for mid in members):
+        # Hlavička bez exportovaných kurzov (iná rodina v úplnej klike) zápas iba potvrdzuje; ako konkurent
+        # sa prejaví rodinou alebo neúplnou klikou nižšie. Blokovaný nacenený člen kohortu vždy zamietne.
+        witness = {m for m in members if m[1] and m[0] not in primary}
+        if any(m in blocked for m in members - witness):
             counts["rejected"] += 1
+            counts["vetoed" if any(m in vetoed for m in members) else "blocked"] += 1
             continue
-        ids = tuple(mid for mid, _ in sorted(members))
-        if verified.get(first[0]) == set(ids):
-            continue                          # riadok tej istej kohorty vyrába overená cesta
-        if (len({family[headers[mid].evidence.scope[0]] for mid in members}) != len(ids)
-                or any(len(graph[mid]) != len(ids) - 1 for mid in members)):
+        nodes = sorted(members)
+        ids = tuple(mid for mid, k in nodes if not k)
+        if len(ids) < 2 or verified.get(ids[0]) == set(ids):
+            continue                          # bez dvoch cien nie je príležitosť; overenú kohortu robí overená cesta
+        if (len({family[headers[m].evidence.scope[0]] for m in members}) != len(members)
+                or any(len(graph[m]) != len(members) - 1 for m in members)):
             counts["ambiguous"] += 1
             continue
-        mids = set(ids)
-        if (matcher._denied_members(ids, evidence.denied)
-                or any(instances.get(headers[mid].evidence.instance, frozenset()).difference(mids) for mid in members)
-                or any(anchors[anchor].difference(mids) for mid in members for anchor in headers[mid].evidence.anchors)):
+        mids = {mid for mid, _ in members}
+        if (matcher._denied_members(sorted(mids), evidence.denied)
+                or any(instances.get(headers[m].evidence.instance, frozenset()).difference(mids) for m in members)
+                or any(anchors[anchor].difference(mids) for m in members for anchor in headers[m].evidence.anchors)):
             counts["rejected"] += 1
+            counts["conflict"] += 1
             continue
-        pairs = tuple(graph[a][b] for a, b in combinations(sorted(members), 2))
-        reversed_from_first = {first[0]: False, **{mid: graph[first][(mid, 0)].orientation == "swapped" for mid in ids[1:]}}
-        if any((p.orientation == "swapped") != (reversed_from_first[p.a] ^ reversed_from_first[p.b])
-               for p in pairs):
+        base = nodes[0]
+        reversed_from_base = {base[0]: False, **{n[0]: graph[base][n].orientation == "swapped" for n in nodes[1:]}}
+        if any((graph[a][b].orientation == "swapped") != (reversed_from_base[a[0]] ^ reversed_from_base[b[0]])
+               for a, b in combinations(nodes, 2)):
             counts["ambiguous"] += 1
             continue
+        pairs = tuple(graph[a][b] for a, b in combinations([n for n in nodes if not n[1]], 2))
         counts["groups"] += 1
         if len(result.groups) == MAX_GROUPS:
             counts["truncated"] = True        # už overené úplné kohorty sú nezávislé od ďalších
