@@ -114,6 +114,7 @@ a sám sa vráti, keď ju server vyberie zo zoznamu.
   znova), `upload_error` v `status.json` a počet chýb rastie;
 - iné chyby servera sa skúšajú znova (v rade najviac 300 položiek);
 - `401`/`403`/`407`/`429` → 30 min pauza, strop na 75 % a hlásenie `<origin>/__surebet_blocked` s `{status, until}`;
+  výnimka SynotTip `401`: ohraničená obnova relácie novým načítaním stránky (najviac 6/h, `tipos.mjs` `renew()`);
 - hlásenie blokácie ide **samostatnou položkou** s potvrdením z odpovede brány (`accepted`/`rejected`): vo fronte
   s kurzami sa jeho prijatie nedozvie (a brána by o zákaze nemusela vedieť). Neúspech sa opakuje (1→2→...→30 s), natrvalé
   odmietnutie (`bad_url` a pod.) sa ohlási a zahodí; `site_disabled` znamená, že zákaz už platí. Starý panel

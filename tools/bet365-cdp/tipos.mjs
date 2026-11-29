@@ -6,6 +6,7 @@
 // (adaptive-rate.mjs: "${site}_rps" = pôvodné tempo, "${site}_hard_max_rps" = povolený strop), 5xx s Retry-After
 // predlžuje pauzu. Pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min STOJÍ (dlhší Retry-After platí),
 // tempo klesne na 75 %, brána dostane `__surebet_blocked` (miestny zákaz) a nič sa NEopakuje ani NEobnovuje.
+// Výnimka SynotTip 401: ohraničená obnova relácie načítaním stránky (renew(), dôvod pri RENEW_MAX).
 // Keď API prestane kľúč prijímať, stránka sa načíta znova; po troch takých pokusoch za sebou zber 30 min stojí.
 //   zoznam športu: GetWebStandardEvents {CategoryID, [From, To,] Top, Skip, GameIds} -> zápasy športu s trhmi naraz
 //     Tipos: jedna požiadavka Top 1000 s From/To (pôvodné správanie).
@@ -141,6 +142,12 @@ export function availableGames(b64) {
 
 // Meškanie, od ktorého sa práca hlási ako materiálna (rast tempa); pod ním sa tempo neučí nahor.
 const MATERIAL_BACKLOG = 3;
+// SynotTip 29. 11. 2026 (produkcia): backend vracia sporadické HTTP 401 aj natívnym požiadavkám stránky s platným
+// kľúčom (GetWebHomeData hneď po GetLiveInitData, getServerTime) a ten istý kľúč potom ďalej platí; natívna aplikácia
+// 401 nerieši, reláciu obnovuje len načítaním stránky (Result SessionExpired -> location.reload). 401 je tu preto
+// obnova relácie (nové načítanie stránky = nový GetLiveInitData), ohraničená: najviac RENEW_MAX za hodinu a stránka
+// odmietnutá skôr než prvou úspešnou odpoveďou len raz po sebe. Inak terminálny stop ako pri ostatných zákazoch.
+const RENEW_MAX = 6, RENEW_SEC = 3600;
 
 export class TiposCollector {
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, token() -> {tok, lang} | null,
@@ -168,6 +175,7 @@ export class TiposCollector {
     // Stránkovanie zoznamu: Synottip vracia najviac `Top` zápasov a ďalšie sa pýtajú cez Skip (archív synottip.js:278-302,
     // tam predvolene Top 500 / 6 strán). Tipos ostáva na jednej požiadavke Top 1000 ako doteraz.
     this.paged = k === 'synottip';
+    this.renewable = k === 'synottip';
     this.pageSize = this.paged ? Math.min(1000, Math.max(1, Number(c.synottip_page_size) || 500)) : 1000;
     this.maxPages = this.paged ? Math.min(30, Math.max(1, Number(c.synottip_max_pages) || 6)) : 1;
     const st = (d.load && d.load()) || {};
@@ -179,6 +187,9 @@ export class TiposCollector {
       d.say && d.say(this.S.label + ': stránka opakovane odmieta požiadavky – zber 30 min stojí.');
     }
     this.deniedBefore = (Number(st.denied) || 0) < 3 ? (Number(st.denied) || 0) : 0;
+    this.renewals = (Array.isArray(st.renewals) ? st.renewals : []).map(Number).filter(Number.isFinite);
+    this.fresh401 = Number(st.fresh401) || 0;      // stránky po sebe odmietnuté 401 skôr než prvou úspešnou odpoveďou
+    this.reload = false;                           // obnova relácie: starým kľúčom sa už nič nežiada
     this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map();
     this.counts = {}; this.denied = 0; this.noTokenSince = 0;
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0};
@@ -211,8 +222,23 @@ export class TiposCollector {
     this.d.say && this.d.say(`${this.S.label}: ${status === 'challenge' ? 'overovacia stránka' : 'HTTP ' + status}` +
       ` pri ${kind} – prístup zastavený, obnovu povoľuje operátor`);
   }
+  // SynotTip 401 -> obnova relácie (RENEW_MAX); false = obnova už nie je povolená a platí terminálny stop.
+  renew(kind, settle) {
+    const n = this.d.now(), recent = this.renewals.filter(t => n - t < RENEW_SEC), fresh = !this.stat.ok;
+    if (recent.length >= RENEW_MAX || (fresh && this.fresh401 >= 1)) {
+      this.d.say && this.d.say(`${this.S.label}: HTTP 401 aj po obnove relácie (${fresh ? 'čerstvá relácia odmietnutá znova' : RENEW_MAX + ' obnov za hodinu'})`);
+      return false;
+    }
+    settle('invalid');                             // nie je to signál tempa (izolované 401 pri stálom tempe)
+    this.renewals = [...recent, n]; this.fresh401 = fresh ? this.fresh401 + 1 : 0;
+    this.d.save && this.d.save({renewals: this.renewals, fresh401: this.fresh401});
+    this.reload = true; this.stat.fail++; this.stat.lastFail = n;
+    this.stat.err = 'HTTP 401 – obnovujem reláciu stránky';
+    this.d.say && this.d.say(`${this.S.label}: HTTP 401 pri ${kind} – obnovujem reláciu načítaním stránky (${this.renewals.length}/${RENEW_MAX} za hodinu)`);
+    return true;
+  }
   async get(ep, body) {       // jedna požiadavka; volá sa len z jednej slučky, takže nikdy nebežia dve naraz
-    if (this.blocked()) return null;
+    if (this.reload || this.blocked()) return null;
     const t = this.d.token && this.d.token();
     if (!t || !t.tok) return null;
     const kind = ep === 'GetWebStandardEvents' ? 'discovery' : 'refresh';
@@ -232,6 +258,7 @@ export class TiposCollector {
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
     const retry = retryAfter(r.retry, this.d.now());
+    if (r.s === 401 && this.renewable && this.renew(kind, settle)) return null;
     if (restrictedStatus(r.s)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
     if (r.s !== 200) { settle(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
     let j;
@@ -249,6 +276,7 @@ export class TiposCollector {
     }
     settle('ok');
     if (this.deniedBefore) { this.deniedBefore = 0; this.d.save && this.d.save({denied: 0}); }
+    if (this.fresh401) { this.fresh401 = 0; this.d.save && this.d.save({fresh401: 0}); }
     this.denied = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
     return j.ReturnValue;
   }
@@ -348,7 +376,7 @@ export class TiposCollector {
     let stateAt = 0;
     for (;;) {
       if (stopped()) return 'stopped';
-      if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
+      if (this.reload || this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
       const n = this.d.now();
       if (this.denied >= 3) {          // kľúč stránky už neplatí -> nové načítanie stránky (a evidencia, koľkokrát po sebe)
         this.d.save && this.d.save({denied: this.deniedBefore + 1, deniedAt: n});

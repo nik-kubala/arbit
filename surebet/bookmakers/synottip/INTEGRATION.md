@@ -91,15 +91,28 @@ nesú dôkaz o typoch trhov). Dávka je úplná len pri **presnom** počte dekla
 `synottip_rps` (predvolene 5/s) je `initial`, rast nad neho povoľuje len explicitné
 `synottip_hard_max_rps`; 5xx a `Retry-After` predlžujú pauzu (`backoff`), tempo sa učí z chýb a
 latencie. `demand` (rast tempa) sa hlási len pri materiálnom meškaní (aspoň 3 splatné ciele;
-`workload` v stave) – prázdny beh tempo nezvyšuje. Pri HTTP 401/403/407/429 a pri overovacej stránke
+`workload` v stave) – prázdny beh tempo nezvyšuje. Pri HTTP 403/407/429 a pri overovacej stránke
 (HTML alebo `CF-Mitigated: challenge`) sa zber ZASTAVÍ – miestny 30 min stop je len spodná hranica
 (dlhší `Retry-After` platí) a brána dostane `__surebet_blocked`, teda trvalý miestny zákaz; obnovu
 povoľuje operátor. **Nič sa neopakuje a stránka sa NEnačítava znova**; diagnostika je len stav
-(`HTTP 401`, `HTTP challenge`), nikdy telo odpovede či kľúč. Brána
+(`HTTP 403`, `HTTP challenge`), nikdy telo odpovede či kľúč. Brána
 označí zdroj `denied`/`rate_limited`/`challenge` a zdroj sa neexportuje – žiadne opakovanie ani
 obchádzanie. Pred otvorením karty `tiposLoop` čaká, kým nevyprší `blockedUntil` alebo pauza
 `adaptive_rate.backoff` (`collectorState.paused()`), takže sa karta po zákaze ani počas pauzy
 z `Retry-After` znova neotvára.
+
+**HTTP 401 = ohraničená obnova relácie** (29. 11. 2026, produkcia proxmox2). Backend SynotTipu vracia
+sporadické HTTP 401 aj natívnym požiadavkám stránky s platným anonymným kľúčom: `GetWebHomeData` hneď
+po úspešnom `GetLiveInitData` a jeden `getServerTime` o 72 s neskôr dostali 401, ďalšie natívne
+požiadavky s tým istým kľúčom prešli (`Result` 1) a kľúč platil ešte hodinu po načítaní stránky aj 41
+min po 401 nášho zberača. Natívna aplikácia na HTTP 401 nereaguje; reláciu obnovuje iba pri `Result`
+`SessionExpired` (3) načítaním stránky (nový `GetLiveInitData`). Zberač preto pri 401 neposiela
+`__surebet_blocked`, nemení tempo, starým kľúčom už nič nežiada a `run()` vráti `page` – `tiposLoop`
+stránku načíta znova a nový kľúč prečíta z jej vlastnej prevádzky. Obnova je ohraničená (`renew()`
+v `tipos.mjs`): najviac 6 obnov za hodinu (`renewals` v `synottip-state.json`) a stránka, ktorá dostane
+401 skôr než prvú úspešnú odpoveď, smie reláciu obnoviť len raz po sebe (`fresh401`). Druhá odmietnutá
+čerstvá relácia alebo vyčerpaný limit = pôvodný terminálny stop (`auth_required`, obnovu povoľuje
+operátor). Tipos 401 ostáva terminálny – sporadické 401 tam doložené nie sú.
 
 ## Úvodný stav a priebežné aktualizácie
 
