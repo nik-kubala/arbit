@@ -60,6 +60,17 @@ def recorded() -> list[tuple[str, list[Fixture]]]:
     return [(f"{PREMATCH}.json.gz", [prematch_fixture()])]
 
 
+def test_recorded_statistics_ref_reaches_native_event():
+    from ...ingestion.contract import from_json, to_json
+
+    fx = prematch_fixture()
+    builder = BatchBuilder(INFO.bookmaker, SOURCE, clock=lambda: fx.confirmed_at)
+    batch = builder.build([Item.of(fx)], Health(True, "ok", (), 60.0))
+    (output,) = from_json(to_json(batch)).fixtures
+    event = bridge.native_event(output, INFO.bookmaker, SOURCE)
+    assert event is not None and event.refs == {"synottip-statistics": "74166014"}
+
+
 def _item(url_path: str, body: dict, rv: str, host: str = "sport.synottip.sk", at: float | None = None) -> dict:
     return {"url": "https://sport.synottip.sk" + url_path, "host": host, "body": body,
             "data": {"ReturnValue": rv}, "captured_at": at if at is not None else _load(PREMATCH)["t"],

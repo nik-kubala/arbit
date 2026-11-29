@@ -342,23 +342,60 @@ def _classified(market: Market, sem: Semantics, roles: dict[str, str], evidence:
                    selections=tuple(replace(s, role=roles[s.id]) for s in market.selections if s.id in roles))
 
 
+def _unassigned_participants(event: dict, bets: tuple) -> tuple[str, ...]:
+    """BetParticipants nemá rolu ani meno; poradie ID nie je doklad orientácie."""
+    ids = set()
+    for bet in bets:
+        if str(bet.get("sportEventId")) != str(event["sportEventId"]):
+            continue
+        participants = bet.get("betParticipants")
+        if not isinstance(participants, list):
+            continue
+        for p in participants:
+            if isinstance(p, dict) and p.get("participantType") in ("team", "player"):
+                native = p.get("participantId")
+                if type(native) is int and native > 0:
+                    ids.add(f"{p['participantType']}:{native}")
+    return tuple(sorted(ids))
+
+
+def _statistics_refs(event: dict) -> tuple[dict[str, str], tuple[tuple[str, str], ...]]:
+    raw = event.get("statisticsId")
+    stats = {"nike-statistics": raw} if isinstance(raw, str) and raw.isascii() and raw.isdecimal() else {}
+    streams = event.get("streams")
+    found = {s["streamId"] for s in streams
+             if isinstance(s, dict) and s.get("providerName") == "Betradar"
+             and s.get("streamType") == "LIVE_MATCH_TRACKER" and isinstance(s.get("streamId"), str)
+             and s["streamId"].isascii() and s["streamId"].isdecimal()
+             and s.get("id") == s.get("streamParamId") == s["streamId"]} if isinstance(streams, list) else set()
+    if len(found) > 1 or (stats and found and raw not in found):
+        return stats, tuple(sorted(("nike-betradar", ref) for ref in found))
+    return ({"nike-betradar": next(iter(found))} if found else stats), ()
+
+
 def prematch_fixture(event: dict, bets: Iterable[dict], at: float, slug: str = "", *, complete: bool = True,
                      classify: bool | None = None, special_bets: frozenset[str] = frozenset(),
-                     max_age: float = PRE_MAX_AGE, transport: str = "REST:detail") -> Fixture:
+                     max_age: float = PRE_MAX_AGE, transport: str = "REST:detail",
+                     keep_markets: bool = True) -> Fixture:
     """`classify=None` = význam len pri úplnom detaile (predvolené). Zoznam a neúplný detail sa
-    klasifikujú podľa toho, čo ich vlastné polia dokazujú; `complete` hovorí len o úplnosti zoznamu trhov."""
+    klasifikujú podľa toho, čo ich vlastné polia dokazujú; `complete` hovorí len o úplnosti zoznamu trhov.
+    `keep_markets=False` = iba hlavička zápasu (katalóg), trhy dodá neskorší detail."""
     eid = str(event["sportEventId"])
     participants = [text(p) for p in event.get("participants", [])]
     teams = tuple(participants) if event.get("matchTemplate") == "H2H" and len(participants) == 2 else (None, None)
     home, away = teams
     sport = SPORTS.get(slug)
-    markets = tuple(_markets(bets, at=at, sport=sport, teams=teams,
-                             special_bets=special_bets, transport=transport,
-                             classify=complete if classify is None else classify))
+    bets = tuple(bets)
+    refs, alternatives = _statistics_refs(event)
+    markets = tuple(_markets(bets, at=at, sport=sport, teams=teams, special_bets=special_bets,
+                             transport=transport,
+                             classify=complete if classify is None else classify)) if keep_markets else ()
     count = event.get("betCount")
     return Fixture(eid, " – ".join(participants) or f"Niké {eid}", str(event["sportId"]), at, max_age, markets,
                    sport, text(event.get("tournamentName")), str(event["tournamentId"]) if event.get("tournamentId") is not None else None,
                    home, away, _start(event.get("expiration")), status=CLOSED if event.get("isLive") is True else OPEN,
                    complete=complete, declared_markets=count if type(count) is int else None, observed_at=at,
                    url=f"https://www.nike.sk/tipovanie{slug}" if slug else "https://www.nike.sk/tipovanie",
-                   extra={"template": event.get("matchTemplate"), "sports_slug": slug})
+                   refs=refs, identity_extra_refs=tuple((sport or "", ns, rid) for ns, rid in alternatives),
+                   extra={"template": event.get("matchTemplate"), "sports_slug": slug,
+                          "unassigned_participant_ids": _unassigned_participants(event, bets)})

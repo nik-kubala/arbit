@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ...arbitrage import find_surebets
 from ...ingestion import bridge, testkit, wire
-from ...ingestion.contract import Health
+from ...ingestion.contract import Health, from_json, to_json
 from ...ingestion.store import OddsStore
 from ...matcher import merge_sources
 from . import INFO
@@ -112,6 +112,119 @@ def test_accept_list_then_detail_confirmed_at():
                        for m in f.markets if m.semantics is not None}
     assert proof(later) == proof(fx)
     assert any(m.confirmed_at == AT + 60 and m.semantics for m in later.markets)
+
+
+def test_recorded_identity_survives_export_and_conflict_delta():
+    detail = load()["details"][0]
+    eid = detail["sportEvents"][0]["sportEventId"]
+    src = CaptureSource(clock=lambda: AT + 3)
+    item = {"url": DETAIL.format(eid), "host": "nike.sk", "data": detail, "captured_at": AT + 1}
+    assert src.accept(page(detail)) is None
+    assert src.accept(item) is None
+    store = OddsStore(lambda: AT + 3, identity_index=True)
+    (snapshot,) = src.collect()
+    assert store.apply(from_json(to_json(snapshot))).status == "applied"
+    (fx,) = snapshot.fixtures
+    assert fx.participant_ids is None
+    assert tuple(fx.extra["unassigned_participant_ids"]) == ("team:3460", "team:6745")
+    assert fx.refs == {"nike-betradar": "76511414"}
+    assert (fx.home, fx.away, fx.competition_id) == ("Exeter City", "Stevenage", "53")
+
+    # Late catalogue disagrees with the same native detail, without changing its odds.
+    disputed = deepcopy(detail)
+    header = disputed["sportEvents"][0]
+    header["statisticsId"] = "76511415"
+    for stream in header["streams"]:
+        for key in ("id", "streamId", "streamParamId"):
+            stream[key] = "76511415"
+    assert src.accept(page(disputed, at=AT + 2)) is None
+    (delta,) = src.collect()
+    assert delta.kind == "delta" and store.apply(from_json(to_json(delta))).status == "applied"
+    (changed,) = delta.fixtures
+    assert changed.identity_conflict and changed.markets == fx.markets
+    assert changed.confirmed_at == fx.confirmed_at
+    assert from_json(to_json(delta)).fixtures[0].identity_extra_refs == (("soccer", "nike-betradar", "76511415"),)
+    assert src.accept(dict(item, captured_at=AT + 3)) is None
+    (after,) = src.collect()[0].fixtures
+    assert after.identity_conflict and after.identity_extra_refs == changed.identity_extra_refs
+
+    shifted = deepcopy(disputed)
+    shifted["sportEvents"][0]["expiration"] = "2026-01-01T12:00:00Z"
+    # Poradie protirečivého zoznamu a detailu nesmie zmeniť veto.
+    newest = dict(item, captured_at=AT + 4)
+    first, second = page(detail), page(shifted, at=AT + 2)
+    for order in ((first, newest, second), (first, second, newest)):
+        source = CaptureSource(clock=lambda: AT + 4)
+        for capture in order:
+            assert source.accept(capture) is None
+        (result,) = from_json(to_json(source.collect()[0])).fixtures
+        assert result.identity_conflict and result.confirmed_at == AT + 4
+        assert result.identity_extra_refs == changed.identity_extra_refs
+        assert (result.sport, result.home, result.away) == (fx.sport, fx.home, fx.away)
+        assert any(h[1] != result.start for h in result.identity_extra_headers)
+
+    # Starší detail aj starší katalóg môžu priniesť rozpor, ale nie obnoviť ceny.
+    for old in (second, dict(item, data=shifted)):
+        source = CaptureSource(clock=lambda: AT + 5)
+        for capture in (first, newest, page(detail, at=AT + 5)):
+            assert source.accept(capture) is None
+        (before,) = source.collect()[0].fixtures
+        assert source.accept(old) is None
+        (result,) = from_json(to_json(source.collect()[0])).fixtures
+        assert result.identity_conflict and result.confirmed_at == before.confirmed_at == AT + 4
+        assert result.markets == before.markets
+        assert result.identity_extra_refs == changed.identity_extra_refs
+        assert any(h[1] != result.start for h in result.identity_extra_headers)
+
+    # Detail bez kotvy nesmie skryť rozpor pozorovaný medzi inými hlavičkami toho istého ID.
+    no_ref = deepcopy(detail)
+    for key in ("streams", "statisticsId"):
+        no_ref["sportEvents"][0].pop(key)
+    list_a, detail_c = page(detail, at=AT + 3), dict(newest, data=no_ref)
+    for b in (page(disputed, at=AT + 2), dict(item, data=disputed, captured_at=AT + 2)):
+        for order in ((list_a, detail_c, b), (list_a, b, detail_c), (b, list_a, detail_c)):
+            source = CaptureSource(clock=lambda: AT + 5)
+            for capture in order:
+                assert source.accept(capture) is None
+            (one,) = from_json(to_json(source.collect()[0])).fixtures
+            assert one.identity_conflict and one.confirmed_at == AT + 4 and one.markets
+            assert ("soccer", "nike-betradar", "76511415") in one.identity_extra_refs
+
+    # Šport detailu je daný jeho vlastným sportId, nie inou hlavičkou toho istého ID.
+    football_id = detail["sportEvents"][0]["sportId"]
+    hockey = deepcopy(detail)
+    hockey["sportEvents"][0]["sportId"] = 999
+    hockey_page = page(hockey)
+    hockey_page["url"] = LIST.replace("%2Ffutbal", "%2Fhokej")
+    manifest = {"menu": {"items": [{"slug": "/futbal", "sportId": football_id},
+                                   {"slug": "/hokej", "sportId": 999}]}}
+    for catalogue, expected in ((manifest, "soccer"), (None, "")):
+        source = CaptureSource(clock=lambda: AT + 5)
+        if catalogue:
+            assert source.accept(dict(item, url="https://www.nike.sk/api-gw/nikeone/v1/init-data/portal",
+                                      data=catalogue)) is None
+        for capture in (hockey_page, dict(newest, data=hockey), dict(item, data=disputed)):
+            assert source.accept(capture) is None
+        (one,) = from_json(to_json(source.collect()[0])).fixtures
+        assert one.sport == "icehockey" and one.identity_conflict and one.confirmed_at == AT + 4
+        assert one.identity_extra_refs == ((expected, "nike-betradar", "76511415"),)
+
+    # Ani konzistentne obrátené poradie anonymných ID nepreukazuje roly.
+    wrong_order = deepcopy(detail)
+    for bet in wrong_order["bets"]:
+        if bet.get("betParticipants"):
+            bet["betParticipants"].reverse()
+    unordered = prematch_fixture(wrong_order["sportEvents"][0], wrong_order["bets"], AT, "/futbal")
+    assert not unordered.identity_conflict and unordered.participant_ids is None and unordered.markets
+    assert unordered.extra["unassigned_participant_ids"] == fx.extra["unassigned_participant_ids"]
+
+    # The statistics field survives without falsely assigning an upstream namespace.
+    weak = deepcopy(detail["sportEvents"][0])
+    weak.pop("streams")
+    assert prematch_fixture(weak, [], AT, "/futbal").refs == {"nike-statistics": "76511414"}
+    malformed = {**weak, "streams": [{**detail["sportEvents"][0]["streams"][0], "streamId": 76511414}]}
+    parsed = prematch_fixture(malformed, detail["bets"], AT, "/futbal")
+    assert parsed.refs == {"nike-statistics": "76511414"} and parsed.markets
 
 
 def test_late_promo_metadata_keeps_semantics_and_prices():
@@ -872,6 +985,7 @@ def test_mutations_never_gain_semantics():
 
 def run():
     test_recordings()
+    test_recorded_identity_survives_export_and_conflict_delta()
     test_late_promo_metadata_keeps_semantics_and_prices()
     test_accept_list_then_detail_confirmed_at()
     test_newest_capture_wins()

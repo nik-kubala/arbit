@@ -206,6 +206,14 @@ zoznamovej URL (`/futbal` → `soccer`), pretože detail slug neobsahuje; nezná
 a trh sa neporovnáva. Čas začiatku = `expiration` s časovým pásmom; chýbajúci čas alebo dvojica
 účastníkov sa nedopĺňa odhadom. `confirmed_at = captured_at`, `max_age = 120 s`.
 
+Plné CDP dáta zachovajú `statisticsId` ako zdrojovo lokálny `nike-statistics`;
+konzistentný a menovite označený tracker dokladá kandidáta `nike-betradar`.
+Ani jeden namespace nie je automaticky zdieľaný s inou stávkovkou. `betParticipants`
+nemá doloženú väzbu ID na rolu, preto sú ID len v `extra.unassigned_participant_ids`.
+Zhodné hlavičky zo zoznamu a detailu sa dopĺňajú bez predĺženia platnosti ceny.
+Preukázaný rozpor zostáva vetom do konca životnosti natívneho záznamu v zdroji;
+oneskorená odpoveď ho nezmaže. Kurzy a neklasifikované trhy ostávajú zachované.
+
 | Natívny kód (PREMATCH) | Význam | Dôkaz |
 |---|---|---|
 | `361` | 1X2 celý zápas + dvojtip | Herný plán §8.2.1–2, §15.1; kódy 49/88/50 a 52/51/53 |
