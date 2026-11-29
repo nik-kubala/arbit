@@ -15,7 +15,7 @@ Tabuľka uvádza odporúčaný štart a strop HTTP zberu (požiadavky/s), nie na
 | Niké | 1 | 1 | Prevádzková šablóna `c70b53c` obmedzila experimentálne automaty na 1/s. Pri 0,907/s zostávala veľká fronta; je to dôkaz dopytu, nie oprávnenia na vyšší strop. Referenčných 5/s nie je povolenie. |
 | Stake | 1 | 1 | Existujúci kľúč `stake_rps=1` na cieľovej konfigurácii; vyššie tempo neoverené. |
 | DOXXbet | 1 | 1 | Existujúci kľúč `doxx_rps=1`; ponechať vypnuté. Technický strop 1,5/s nezakladá povolenie. |
-| Synottip | 1 | 1 | Existujúci kľúč `synottip_rps=1`. Príčina 401 potvrdená 29. 11. 2026: sporadické 401 backendu aj na natívne požiadavky s platným kľúčom; zberač ich rieši ohraničenou obnovou relácie (najviac 6/h, `surebet/bookmakers/synottip/INTEGRATION.md`), tempo z nich neklesá. Opakované odmietnutie čerstvej relácie = `auth_required`. |
+| Synottip | 1 | 1 | Existujúci kľúč `synottip_rps=1`. Príčina 401 potvrdená 29. 11. 2026: sporadické 401 backendu aj na natívne požiadavky s platným kľúčom; zberač ojedinelú 401 overenej relácie preskočí (výsledok `transient`), opakovanú rieši ohraničenou obnovou relácie (najviac 6/h, `surebet/bookmakers/synottip/INTEGRATION.md`). Odmietnutie obnovenej relácie = `auth_required`. |
 | Tipsport PREMATCH | 1 | 1 | Existujúci pevný strop 1/s, od konca odpovede s rezervou; zachovať `rate_limited` po 429. Pasívny LIVE má samostatný protokol. |
 | Chance | 1/3 | 1/3 | Existujúce konzervatívne tempo. HTTP 403 zostáva `denied`; v zdravom režime pomocný zdroj Tipsportu, nikdy samostatná arbitrážna identita. |
 | Bet365 | — | — | Pasívne zachytávanie; navigačné brzdy nie sú HTTP RPS a nezvyšujú sa týmto regulátorom. Bet365 ostáva referencia. |

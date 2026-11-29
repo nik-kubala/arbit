@@ -339,52 +339,72 @@ const nCh = w.calls.length; w.t += 60;
 guard = 0; assert.equal(await c.run(() => ++guard > 3), 'stopped'); assert.equal(w.calls.length, nCh);
 
 // SynotTip (29. 11. 2026, produkcia): backend vracia sporadické HTTP 401 aj natívnym požiadavkám stránky s platným
-// kľúčom a ten istý kľúč potom ďalej platí. 401 = ohraničená obnova relácie (stránka sa načíta znova -> nový
-// GetLiveInitData), nie trvalý zákaz; čerstvá relácia odmietnutá dvakrát po sebe alebo vyčerpaný limit = terminálny stav.
+// kľúčom a ten istý kľúč potom ďalej platí (natívna aplikácia pokračuje bez načítania). Overená relácia preto ojedinelú
+// 401 preskočí; až tretia 401 po sebe obnoví reláciu (nové načítanie = nový GetLiveInitData). Stránka, ktorá ešte
+// neodpovedala, sa obnoví raz; ak aj tá odmietne skôr než prvou úspešnou odpoveďou, alebo je vyčerpaný hodinový limit
+// obnov, platí terminálny stav ako pri ostatných zákazoch.
 const synWorld = (mode, state) => {
   const x = world((ep, body) => (mode.s === 200 ? ok(ep, body) : {s: mode.s}), {cfg: {synottip_sports: [28]}, state});
   x.d.site = SITES.synottip; return x;
 };
 const synBlocked = x => x.sent.find(i => i.url === SITES.synottip.origin + '/__surebet_blocked');
+const synStep = async (x, col, s) => { mode.s = s; x.t += 11; assert.equal(await col.step(), true); };
 let mode = {s: 200};
 w = synWorld(mode); c = new TiposCollector(w.d);
 assert.equal(await c.step(), true); assert.equal(w.calls.length, 1);
-mode.s = 401; w.t += 11;
-assert.equal(await c.step(), true); assert.equal(w.calls.length, 2);
-assert.equal(synBlocked(w), undefined, 'sporadická 401 nie je zákaz stránky');
-assert.equal(c.blockedUntil, 0); assert.equal(c.rate, 5, 'tempo sa pri obnove relácie neznižuje');
-assert.equal(c.state().err, 'HTTP 401 – obnovujem reláciu stránky'); assert.equal(c.state().last_status, 401);
-assert.equal(w.state.renewals.length, 1); assert.equal(w.state.fresh401, 0);
+await synStep(w, c, 401);
+assert.equal(w.calls.length, 2); assert.equal(synBlocked(w), undefined, 'sporadická 401 nie je zákaz stránky');
+assert.equal(c.blockedUntil, 0); assert.equal(c.rate, 5, 'ojedinelá 401 tempo neznižuje');
+assert.equal(c.reload, false, 'overená relácia sa pri ojedinelej 401 nenačítava znova');
+assert.equal(c.state().err, 'HTTP 401 – ojedinelé odmietnutie, relácia platí ďalej'); assert.equal(c.state().last_status, 401);
+assert.equal(w.state.renewals, undefined);
+assert.ok(w.said.some(s => /HTTP 401 pri discovery – ojedinelé odmietnutie overenej relácie, pokračujem bez nového načítania \(1\/2 po sebe\)/.test(s)));
+await synStep(w, c, 401); assert.equal(w.calls.length, 3); assert.equal(c.reload, false);
+await synStep(w, c, 200); assert.equal(w.calls.length, 4); assert.equal(c.c401, 0, 'úspešná odpoveď nuluje 401 po sebe');
+assert.equal(c.state().err, '');
+await synStep(w, c, 401); await synStep(w, c, 401); assert.equal(c.reload, false); assert.equal(w.state.renewals, undefined);
+// tretia 401 po sebe = obnova relácie
+await synStep(w, c, 401); assert.equal(w.calls.length, 7);
+assert.equal(synBlocked(w), undefined); assert.equal(c.rate, 5, 'tempo sa pri obnove relácie neznižuje');
+assert.equal(c.state().err, 'HTTP 401 – obnovujem reláciu stránky');
+assert.equal(w.state.renewals.length, 1); assert.equal(w.state.fresh401, 1);
 assert.ok(w.said.some(s => /HTTP 401 pri discovery – obnovujem reláciu načítaním stránky \(1\/6 za hodinu\)/.test(s)));
 guard = 0;
 assert.equal(await c.run(() => ++guard > 3), 'page', 'obnova = nové načítanie stránky (nový kľúč)');
-assert.equal(w.calls.length, 2, 'starým kľúčom sa už nič nežiada');
-// nová stránka: 401 skôr než prvá úspešná odpoveď smie obnoviť reláciu len raz po sebe
+assert.equal(w.calls.length, 7, 'starým kľúčom sa už nič nežiada');
+// stránka otvorená obnovou, ktorá odmietne skôr než prvou úspešnou odpoveďou = terminálny stav
 let w2 = synWorld(mode, w.state); w2.t = w.t + 15; c = new TiposCollector(w2.d);
-assert.equal(await c.step(), true);
-assert.equal(synBlocked(w2), undefined); assert.equal(w2.state.fresh401, 1); assert.equal(w2.state.renewals.length, 2);
-guard = 0; assert.equal(await c.run(() => ++guard > 3), 'page');
-let w3 = synWorld(mode, w2.state); w3.t = w2.t + 15; c = new TiposCollector(w3.d);
-assert.equal(await c.step(), true);
-assert.deepEqual(synBlocked(w3).data, {status: 401, until: c.blockedUntil * 1000}, 'druhá odmietnutá čerstvá relácia = trvalý zákaz');
+mode.s = 401; assert.equal(await c.step(), true);
+assert.deepEqual(synBlocked(w2).data, {status: 401, until: c.blockedUntil * 1000}, 'odmietnutá obnovená relácia = trvalý zákaz');
 assert.ok(c.blocked()); assert.equal(c.rate, 3.75); assert.equal(c.state().err, 'HTTP 401');
-assert.ok(w3.said.some(s => /HTTP 401 aj po obnove relácie/.test(s)));
-const n401s = w3.calls.length; w3.t += 60;
-guard = 0; assert.equal(await c.run(() => ++guard > 3), 'stopped'); assert.equal(w3.calls.length, n401s);
-// úspešná odpoveď čerstvej relácie nuluje počítadlo
+assert.ok(w2.said.some(s => /HTTP 401 aj po obnove relácie \(čerstvá relácia odmietnutá znova\)/.test(s)));
+const n401s = w2.calls.length; w2.t += 60;
+guard = 0; assert.equal(await c.run(() => ++guard > 3), 'stopped'); assert.equal(w2.calls.length, n401s);
+// bežne otvorená stránka: 401 skôr než prvá úspešná odpoveď smie reláciu obnoviť raz, druhá = terminálny stav
+mode = {s: 401}; w = synWorld(mode); c = new TiposCollector(w.d);
+assert.equal(await c.step(), true); assert.equal(synBlocked(w), undefined); assert.equal(w.state.fresh401, 1);
+guard = 0; assert.equal(await c.run(() => ++guard > 3), 'page');
+let w3 = synWorld(mode, w.state); w3.t = w.t + 15; c = new TiposCollector(w3.d);
+assert.equal(await c.step(), true); assert.equal(synBlocked(w3).data.status, 401);
+// úspešná odpoveď obnovenej relácie nuluje príznak
 mode = {s: 200}; w = synWorld(mode, {fresh401: 1}); c = new TiposCollector(w.d);
 await c.step(); assert.equal(w.state.fresh401, 0);
 // hodinový limit obnov: 6 obnov za poslednú hodinu = terminálny stav; staršie obnovy sa nepočítajú
 mode = {s: 200}; w = synWorld(mode, {renewals: [400, 500, 600, 700, 800, 900]}); c = new TiposCollector(w.d);
-await c.step(); mode.s = 401; w.t += 11; await c.step();
+await c.step(); for (let i = 0; i < 3; i++) await synStep(w, c, 401);
 assert.equal(synBlocked(w).data.status, 401, 'vyčerpaný limit obnov = trvalý zákaz');
+assert.ok(w.said.some(s => /HTTP 401 aj po obnove relácie \(6 obnov za hodinu\)/.test(s)));
 mode = {s: 200}; w = synWorld(mode, {renewals: [1000 - 3601, 1000 - 3700, 400, 500, 600, 700]}); c = new TiposCollector(w.d);
-await c.step(); mode.s = 401; w.t += 11; await c.step();
+await c.step(); for (let i = 0; i < 3; i++) await synStep(w, c, 401);
 assert.equal(synBlocked(w), undefined); assert.equal(w.state.renewals.length, 5, 'obnovy staršie ako hodina vypadnú');
+// zákaz po ojedinelej 401 ostáva terminálny
+mode = {s: 200}; w = synWorld(mode); c = new TiposCollector(w.d);
+await c.step(); await synStep(w, c, 401); await synStep(w, c, 403);
+assert.equal(synBlocked(w).data.status, 403);
 // 403/407/429 a overovacia stránka ostávajú pre SynotTip terminálne bez obnovy
 for (const s of [403, 407, 429, 'challenge']) {
   mode = {s: 200}; w = synWorld(mode); c = new TiposCollector(w.d);
-  await c.step(); mode.s = s; w.t += 11; await c.step();
+  await c.step(); await synStep(w, c, s);
   assert.equal(synBlocked(w).data.status, s, s + ' = trvalý zákaz'); assert.equal(w.state.renewals, undefined);
 }
 

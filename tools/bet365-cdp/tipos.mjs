@@ -6,7 +6,7 @@
 // (adaptive-rate.mjs: "${site}_rps" = pôvodné tempo, "${site}_hard_max_rps" = povolený strop), 5xx s Retry-After
 // predlžuje pauzu. Pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min STOJÍ (dlhší Retry-After platí),
 // tempo klesne na 75 %, brána dostane `__surebet_blocked` (miestny zákaz) a nič sa NEopakuje ani NEobnovuje.
-// Výnimka SynotTip 401: ohraničená obnova relácie načítaním stránky (renew(), dôvod pri RENEW_MAX).
+// Výnimka SynotTip 401: ojedinelá 401 overenej relácie sa preskočí, opakovaná obnoví reláciu (on401(), SKIP_401, RENEW_MAX).
 // Keď API prestane kľúč prijímať, stránka sa načíta znova; po troch takých pokusoch za sebou zber 30 min stojí.
 //   zoznam športu: GetWebStandardEvents {CategoryID, [From, To,] Top, Skip, GameIds} -> zápasy športu s trhmi naraz
 //     Tipos: jedna požiadavka Top 1000 s From/To (pôvodné správanie).
@@ -142,12 +142,14 @@ export function availableGames(b64) {
 
 // Meškanie, od ktorého sa práca hlási ako materiálna (rast tempa); pod ním sa tempo neučí nahor.
 const MATERIAL_BACKLOG = 3;
-// SynotTip 29. 11. 2026 (produkcia): backend vracia sporadické HTTP 401 aj natívnym požiadavkám stránky s platným
-// kľúčom (GetWebHomeData hneď po GetLiveInitData, getServerTime) a ten istý kľúč potom ďalej platí; natívna aplikácia
-// 401 nerieši, reláciu obnovuje len načítaním stránky (Result SessionExpired -> location.reload). 401 je tu preto
-// obnova relácie (nové načítanie stránky = nový GetLiveInitData), ohraničená: najviac RENEW_MAX za hodinu a stránka
-// odmietnutá skôr než prvou úspešnou odpoveďou len raz po sebe. Inak terminálny stop ako pri ostatných zákazoch.
-const RENEW_MAX = 6, RENEW_SEC = 3600;
+// SynotTip 29. 11. 2026 (produkcia): backend vracia sporadické HTTP 401 (telo = všeobecná WCF chyba, bez
+// WWW-Authenticate) aj natívnym požiadavkám stránky s platným kľúčom (GetWebHomeData hneď po GetLiveInitData,
+// getServerTime) a ten istý kľúč potom ďalej platí; natívna aplikácia na 401 nereaguje a reláciu obnovuje len pri
+// Result SessionExpired (location.reload). Overená relácia (stránka už odpovedala) preto ojedinelú 401 preskočí
+// (najviac SKIP_401 po sebe); ďalšia 401 po sebe alebo 401 skôr než prvou úspešnou odpoveďou = obnova relácie
+// (nové načítanie stránky = nový GetLiveInitData), najviac RENEW_MAX za hodinu. Stránka otvorená obnovou, ktorá
+// odmietne skôr než prvou úspešnou odpoveďou, alebo vyčerpaný limit = terminálny stop ako pri ostatných zákazoch.
+const SKIP_401 = 2, RENEW_MAX = 6, RENEW_SEC = 3600;
 
 export class TiposCollector {
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, token() -> {tok, lang} | null,
@@ -188,8 +190,9 @@ export class TiposCollector {
     }
     this.deniedBefore = (Number(st.denied) || 0) < 3 ? (Number(st.denied) || 0) : 0;
     this.renewals = (Array.isArray(st.renewals) ? st.renewals : []).map(Number).filter(Number.isFinite);
-    this.fresh401 = Number(st.fresh401) || 0;      // stránky po sebe odmietnuté 401 skôr než prvou úspešnou odpoveďou
+    this.fresh401 = Number(st.fresh401) || 0;      // 1 = stránka je otvorená obnovou po 401 a ešte neodpovedala úspešne
     this.reload = false;                           // obnova relácie: starým kľúčom sa už nič nežiada
+    this.c401 = 0;                                 // 401 po sebe od poslednej úspešnej odpovede tejto stránky
     this.last = 0; this.listAt = new Map(); this.lastDetail = new Map(); this.attempt = new Map();
     this.counts = {}; this.denied = 0; this.noTokenSince = 0;
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0};
@@ -222,7 +225,14 @@ export class TiposCollector {
     this.d.say && this.d.say(`${this.S.label}: ${status === 'challenge' ? 'overovacia stránka' : 'HTTP ' + status}` +
       ` pri ${kind} – prístup zastavený, obnovu povoľuje operátor`);
   }
-  // SynotTip 401 -> obnova relácie (RENEW_MAX); false = obnova už nie je povolená a platí terminálny stop.
+  // SynotTip 401: overená relácia ojedinelú 401 preskočí (SKIP_401 po sebe), inak obnova relácie; false = terminálny stop.
+  on401(kind, settle) {
+    if (!this.stat.ok || this.c401 >= SKIP_401) return this.renew(kind, settle);
+    settle('transient'); this.c401++; this.stat.fail++; this.stat.lastFail = this.d.now();
+    this.stat.err = 'HTTP 401 – ojedinelé odmietnutie, relácia platí ďalej';
+    this.d.say && this.d.say(`${this.S.label}: HTTP 401 pri ${kind} – ojedinelé odmietnutie overenej relácie, pokračujem bez nového načítania (${this.c401}/${SKIP_401} po sebe)`);
+    return true;
+  }
   renew(kind, settle) {
     const n = this.d.now(), recent = this.renewals.filter(t => n - t < RENEW_SEC), fresh = !this.stat.ok;
     if (recent.length >= RENEW_MAX || (fresh && this.fresh401 >= 1)) {
@@ -230,7 +240,7 @@ export class TiposCollector {
       return false;
     }
     settle('invalid');                             // nie je to signál tempa (izolované 401 pri stálom tempe)
-    this.renewals = [...recent, n]; this.fresh401 = fresh ? this.fresh401 + 1 : 0;
+    this.renewals = [...recent, n]; this.fresh401 = 1;
     this.d.save && this.d.save({renewals: this.renewals, fresh401: this.fresh401});
     this.reload = true; this.stat.fail++; this.stat.lastFail = n;
     this.stat.err = 'HTTP 401 – obnovujem reláciu stránky';
@@ -258,7 +268,7 @@ export class TiposCollector {
     this.stat.lastStatus = r.s;
     if (r.s === -2) { this.wrongHost++; return null; }
     const retry = retryAfter(r.retry, this.d.now());
-    if (r.s === 401 && this.renewable && this.renew(kind, settle)) return null;
+    if (r.s === 401 && this.renewable && this.on401(kind, settle)) return null;
     if (restrictedStatus(r.s)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
     if (r.s !== 200) { settle(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.d.now(); if (r.s === 0) this.pageFail++; return null; }
     let j;
@@ -277,7 +287,7 @@ export class TiposCollector {
     settle('ok');
     if (this.deniedBefore) { this.deniedBefore = 0; this.d.save && this.d.save({denied: 0}); }
     if (this.fresh401) { this.fresh401 = 0; this.d.save && this.d.save({fresh401: 0}); }
-    this.denied = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
+    this.denied = 0; this.c401 = 0; this.stat.ok++; this.stat.lastOk = this.d.now(); this.pageFail = 0; this.stat.err = '';
     return j.ReturnValue;
   }
   // AvailableGames = dôkaz, ktoré typy trhov šport naozaj ponúka. Žiadame len doložené typy (GAME_IDS), takže
