@@ -64,14 +64,14 @@ V 30 prípadoch základu ostalo na tejto vetve **14 nepotvrdených pravých dvoj
 | `alias_one_sided_not_confirmed` | po registri sa strany nerovnajú | overená väzba chýbajúcej strany |
 | `ref_conflict_same_names` | rovnaký menný priestor, iné ID | oprava/revokácia konfliktných refs |
 | `unexpected_source_ref_not_trusted` | neauditovaný prúd, žiadna explicitná kotva | explicitná externá väzba |
-| `ref_cross_instance_veto` | tá istá kotva v dvoch inštanciách | odstránenie/oprava jednej väzby |
+| `ref_cross_instance_veto` (2) | Fortuna–Niké: rovnaká kotva v nesúladnej inštancii; Niké–Tipos: `identity_anchor_conflict` | priamy doklad k obom inštanciám, oprava alebo revokácia nesprávnej väzby |
 | `unknown_start` / `missing_identity_source` | chýba povinný vstup hlavičky | doplnenie zdroja/času |
 | `exact_names_without_context` | presné mená samy nie sú dôkaz | kotva alebo overená súťaž |
 | `operator_denied_pair` | operátorský zákaz | zrušenie zákazu človekom |
 | `transliteration_without_mapping` | mená sa po registri nerovnajú | overená participant väzba |
 | `low_margin_does_not_confirm` | cena nie je identita | kotva/overená súťaž |
 | `competing_fixtures_same_start` | dve hlavičky tej istej knihy v jednej inštancii | odstránenie duplicity alebo jej oprava |
-| `transitive_missing_third_evidence` A–C/B–C | C nemá dôkaz | C musí mať vlastnú kotvu/súťaž |
+| `transitive_missing_third_evidence` A–C/B–C (2) | všetci majú obe kanonické strany, ale iba Fortuna a Niké majú spoločnú overenú súťaž; Tipos má neoverený kľúč `T` a nemá spoločnú kotvu | overiť súťaž Tiposu alebo doložiť spoločnú kotvu pokrývajúcu celú skupinu |
 
 Holdout triedy (start-shift, duplicitná kniha, rozporné LIVE skóre, nenapromovaný
 návrh, krajina, iný šport) majú rovnaké pravidlo: chýbajúci alebo rozporný dôkaz
@@ -80,16 +80,16 @@ nevyrábame. Evaluation skóruje aj surové TP/FP/FN proti ručným inštanciám
 
 Holdout (`holdout_20261129.json`) potvrdené abstencie a ich dôkaz:
 
-| Prípad | Dôkaz, prečo nie |
-|---|---|
-| `country_conflict_exact_participants` | iná krajina/súťaž v hlavičkách, presné mená to neprebijú |
-| `start_shifted_60s` | iný presný výkop = iná inštancia; žiadna tolerancia |
-| `anchor_conflict_different_participants` | spoločná kotva, ale iní účastníci = `identity_anchor_conflict` |
-| `duplicate_native_same_book_instance` | dve natívne hlavičky tej istej knihy v jednej inštancii |
-| `proposal_not_promoted` | kotva bez overeného menného priestoru + iné mená; návrh nie je dôkaz |
-| `live_score_conflict` | rozdielne LIVE skóre v tej istej inštancii |
-| `partial_cohort_c_unevidenced` | C nemá dôkaz; A+B áno (recall), A–C/B–C zámerne nie |
-| `wrong_stream_binding` | väzba patrí inému prúdu, nie tomuto zdroju |
+| Prípad | Prečo nie | Aký dôkaz by ho oprávnil |
+|---|---|---|
+| `country_conflict_exact_participants` (0) | iná krajina/súťaž v hlavičkách, presné mená to neprebijú | negatívna kontrola; nesmie sa zlúčiť |
+| `start_shifted_60s` (1) | iný presný výkop = iná inštancia | autoritatívny rozpis s verziou, starým a novým termínom a väzbou na obe natívne ID |
+| `anchor_conflict_different_participants` (0) | spoločná kotva, ale iní účastníci = `identity_anchor_conflict` | nenahrádzať kontrolu identít kotvou |
+| `duplicate_native_same_book_instance` (3) | dve Fortuna hlavičky tej istej inštancie; aj pár medzi nimi sa v surovom recall skóruje ako FN | doložiť zrkadlo/canonical native fixture alebo odobratie duplicity; nikdy dve nezávislé nohy z tej istej rodiny |
+| `proposal_not_promoted` (1) | konfliktný anchor a návrh bez priameho overenia | nezávislé originálne tvrdenia k spornej kotve a stranám |
+| `live_score_conflict` (1) | rozdielne LIVE skóre v tej istej inštancii | aktuálne autoritatívne hlavičky s doloženou kontinuitou, nie priemer skóre |
+| `partial_cohort_c_unevidenced` (2) | Tipos strany nemajú scoped canonical a súťaž C nie je overená; A+B áno | obe scoped strany a spoločná súťaž, prípadne autoritatívna kotva a zhodné strany |
+| `wrong_stream_binding` (1) | väzba patrí inému prúdu, nie tomuto zdroju | zdrojový doklad a overenie v pozorovanom scope |
 
 `cross_sport_same_names` nemá skutočnú dvojicu (šport je súčasť inštancie), takže nie je
 recall miss. Holdout očakávané skupiny 5/5 a baseline `expect_groups` 14/14 prešli;
@@ -100,6 +100,15 @@ Nezávislý evaluator (`python -m surebet.identity_evaluation`) nameral: baselin
 (legacy 11/1/3), incident `candidate tips=0 cross=0` (legacy 16/16 cross). Všetkých 14
 baseline a 9 holdout FN sú zámerné abstencie vysvetlené vyššie; žiadna očakávaná dvojica
 nechýba.
+
+Kandidát nad `6a67967` má bez zmeny fixture a labelov **15/0/13** (29 porovnateľných,
+precision 100 %, recall 53,57 %), navyše 1 FN s neznámym výkopom v plnom korpuse.
+Holdout má **5/0/9** (100 %, 35,71 %). Korpus je syntetický alebo historicky ukotvený;
+pri chýbajúcich tvrdeniach sú očakávané skupiny súčasťou testu, nie dodávka chýbajúcej
+autority. V zachovaných produkčných dokladoch sa nenašla náhrada neposkytnutých
+scoped väzieb ani opravy výkopu pre tieto scenáre. Nový samostatný test s kvalifikovanou
+dávkou meria 0 → 1 správne orientovanú dvojicu aj návrat na 0 po revokácii, bez úpravy
+menovateľa. Reálny replay má svoje [samostatné meranie](identity-production-coverage.md#10-zachovanie-dôkazov-nad-základom-6a67967).
 
 ## Stabilné participant ID
 

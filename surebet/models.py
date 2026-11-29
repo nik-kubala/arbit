@@ -56,7 +56,8 @@ class Event:
     identity_proof: object | None = None             # dôkaz overenej skupiny (matcher.EventIdentityProof)
     identity_conflict: bool = False   # stávkovka uvádza viac rôznych externých ID – natívna identita je nejednoznačná
     participant_ids: tuple[str | None, str | None] | None = None  # v poradí tohto natívneho prúdu
-    identity_extra_refs: tuple[tuple[str, str], ...] = ()  # konkurenčné tvrdenia; iba pre veto
+    identity_extra_refs: tuple[tuple[str, str, str], ...] = ()  # šport, namespace, ID; iba veto
+    identity_extra_headers: tuple[tuple[str, float, str, str, str], ...] = ()
     native_start: float | None = None  # presný Unix čas zo zdroja, datetime má iba mikrosekundy
 
     def add_quote(self, market: str, outcome: str, quote: Quote) -> None:

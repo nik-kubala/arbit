@@ -163,6 +163,32 @@ def test_cdp_matches_native_hub_ids_and_prices():
     assert body["match"]["id"] == int(EID) and at == cdp.confirmed_at
 
 
+def test_cdp_role_ids_come_from_the_same_native_detail():
+    from ...ingestion.contract import from_json, to_json
+
+    src = CaptureSource(clock=_clock())
+    assert src.accept(_detail()) is None
+    (fx,) = from_json(to_json(src.collect()[0])).fixtures
+    event = bridge.native_event(fx, INFO.bookmaker, SOURCE)
+    assert event is not None and event.participant_ids == ("team:36207", "team:45703")
+
+    bad = _detail(CAPTURE_AT + 2)
+    match = bad["data"]["match"]
+    match["homeParticipants"], match["visitingParticipants"] = match["visitingParticipants"], match["homeParticipants"]
+    match["homeParticipants"][0].pop("entityTeamId")
+    assert src.accept(bad) is None
+    (updated,) = src.collect()[0].fixtures
+    assert updated.identity_conflict and updated.participant_ids is None
+    assert len(updated.markets) == len(fx.markets)
+
+    chance = _detail(CAPTURE_AT + 3, via="chance")
+    chance["data"]["match"]["homeParticipants"][0]["entityTeamId"] = 9
+    mirrored = CaptureSource(clock=_clock())
+    assert mirrored.accept(chance) is None
+    (from_chance,) = mirrored.collect()[0].fixtures
+    assert from_chance.participant_ids is None and from_chance.markets
+
+
 def test_cdp_requeue_older_capture_never_overwrites():
     src = CaptureSource(clock=_clock())
     assert src.accept(_detail(at=CAPTURE_AT + 100.0)) is None

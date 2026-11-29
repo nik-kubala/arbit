@@ -269,6 +269,54 @@ def _current_competitors():
     assert not coherent()
     snapshot("AlphaSK", "parallel", seq=1, usable=False)
     assert coherent()
+    # Konkurenčná hlavička môže existovať iba v novšom katalógu, trhy nesie iný čas.
+    competing = replace(fx, id="competing", start=START - 3600,
+                        identity_extra_headers=((fx.sport, fx.start, fx.home, fx.away, fx.competition),))
+    snapshot("AlphaSK", SOURCE, fx, competing, seq=3)
+    assert not coherent()
+    native = _native(competing, "AlphaSK")
+    sources = [[_native(fx, "AlphaSK"), native], [_native(fixtures["BetaSK"], "BetaSK")]]
+    assert not any(len(g.members) > 1 for g in matcher.resolve_verified(sources, evidence=evidence).confirmed)
+
+
+def _incomplete_alternate_anchor():
+    from .match_store import EvidenceRecord, EvidenceSnapshot
+    fixtures = {b: replace(fx, refs={"sportradar": "62001"}) for b, fx in
+                zip(("FortunaSK", "Tipos"), _duo().values())}
+    records = tuple(EvidenceRecord("external", book, SOURCE, "tennis", ref, "event:62001",
+                                   1., "namespace audit", "reviewer", NOW - 1, None, None, True)
+                    for book, ref in (("FortunaSK", "sportradar:62001"), ("Tipos", "sportradar:62001"),
+                                      ("NikeSK", "nike-betradar:302")))
+    evidence = EvidenceSnapshot(NOW, True, records, frozenset())
+    sources = [[_native(fx, book)] for book, fx in fixtures.items()]
+    group = next(g for g in matcher.resolve_verified(sources, evidence=evidence).confirmed if len(g.members) == 2)
+    store = OddsStore(lambda: NOW, identity_index=True)
+    for book, fx in fixtures.items():
+        assert store.apply(Batch(book, SOURCE, "test", 0, SNAPSHOT, NOW, Health(True, "connected", ttl=600),
+                                 fixtures=(fx,))).status == APPLIED
+    assert matcher.current_cohort(group, evidence, NOW, store.identity_candidates)
+    competing = replace(fixtures["Tipos"], id="other", start=None, refs={"sportradar": "62002"},
+                        identity_extra_refs=(("tennis", "sportradar", "62001"),))
+    assert store.apply(Batch("Tipos", SOURCE, "test", 1, SNAPSHOT, NOW, Health(True, "connected", ttl=600),
+                             fixtures=(fixtures["Tipos"], competing))).status == APPLIED
+    assert not matcher.current_cohort(group, evidence, NOW, store.identity_candidates)
+
+    # Legacy hlavný zápas môže mať iný šport. Použi scope samotného protitvrdenia.
+    cross = replace(_fixture("NikeSK", "3", "Iný", "Zápas", 1.3, 1.3),
+                    sport="icehockey", start=START + 3600,
+                    identity_extra_refs=(("tennis", "nike-betradar", "302"),))
+    cross_sources = [*sources, [bridge.native_event(cross, "NikeSK", SOURCE)]]
+    assert not any(len(g.members) > 1 for g in
+                   matcher.resolve_verified(cross_sources, evidence=evidence).confirmed)
+    clean_store = OddsStore(lambda: NOW, identity_index=True)
+    for book, fx in fixtures.items():
+        assert clean_store.apply(Batch(book, SOURCE, "test", 0, SNAPSHOT, NOW, Health(True, "connected", ttl=600),
+                                       fixtures=(fx,))).status == APPLIED
+    assert matcher.current_cohort(group, evidence, NOW, clean_store.identity_candidates)
+    for seq, fx in enumerate((cross, replace(cross, start=None))):
+        assert clean_store.apply(Batch("NikeSK", SOURCE, "test", seq, SNAPSHOT, NOW, Health(True, "connected", ttl=600),
+                                       fixtures=(fx,))).status == APPLIED
+        assert not matcher.current_cohort(group, evidence, NOW, clean_store.identity_candidates)
 
 
 def _anchorless_market_carrier():
@@ -380,5 +428,6 @@ def run() -> None:
     _bad_proofs()
     _expiry()
     _current_competitors()
+    _incomplete_alternate_anchor()
     _source_scoped_participant_ids()
     _tracking()

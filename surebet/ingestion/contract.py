@@ -201,6 +201,9 @@ class Fixture:
     squad: "SquadClass | None" = None
     identity_conflict: bool = False  # nevyhodnotiteľná alebo rozporná hlavička; kurzy sa stále zbierajú
     participant_ids: tuple[str | None, str | None] | None = None  # natívne HOME, AWAY, nie spoločné ID
+    identity_extra_refs: tuple[tuple[str, str, str], ...] = ()  # šport, namespace, ID; iba veto
+    # Šport, výkop, HOME, AWAY, súťaž; alternatívna hlavička nikdy nenesie ceny.
+    identity_extra_headers: tuple[tuple[str, float, str, str, str], ...] = ()
 
     def __post_init__(self):
         # Rovnaká hranica pre lokálny Batch aj JSON. Chybný doklad nikdy nepovýšime na reťazcové ID.
@@ -222,6 +225,33 @@ class Fixture:
                      and all(x is None or (isinstance(x, str) and x.strip()) for x in pair))
             conflict |= not valid
             object.__setattr__(self, "participant_ids", tuple(pair) if valid else None)
+        alternatives = self.identity_extra_refs
+        if alternatives or not isinstance(alternatives, (tuple, list)):
+            conflict = True
+            clean = {
+                tuple(ref) for ref in alternatives if isinstance(ref, (tuple, list))
+                and len(ref) == 3 and isinstance(ref[0], str)
+                and all(isinstance(x, str) and x.strip() for x in ref[1:])
+            } if isinstance(alternatives, (tuple, list)) else set()
+            object.__setattr__(self, "identity_extra_refs", tuple(sorted(clean)))
+        elif isinstance(alternatives, list):
+            object.__setattr__(self, "identity_extra_refs", ())
+        headers = self.identity_extra_headers
+        if headers or not isinstance(headers, (tuple, list)):
+            conflict = True
+            clean_headers = set()
+            if isinstance(headers, (tuple, list)):
+                for row in headers:
+                    if not isinstance(row, (tuple, list)) or len(row) != 5:
+                        continue
+                    sport, start, home, away, league = row
+                    if (all(isinstance(s, str) and s.strip() for s in (sport, home, away))
+                            and isinstance(league, str) and type(start) in (int, float)
+                            and -62135596800 <= start < 253402300800):
+                        clean_headers.add((sport, start, home, away, league))
+            object.__setattr__(self, "identity_extra_headers", tuple(sorted(clean_headers)))
+        elif isinstance(headers, list):
+            object.__setattr__(self, "identity_extra_headers", ())
         if conflict:
             object.__setattr__(self, "identity_conflict", True)
 
@@ -407,6 +437,10 @@ def _fixture_out(f: Fixture) -> dict:
             "refs": dict(f.refs), "squad": _squad_out(f.squad), "extra": dict(f.extra),
             **({"identity_conflict": True} if f.identity_conflict else {}),
             **({"participant_ids": list(f.participant_ids)} if f.participant_ids else {}),
+            **({"identity_extra_refs": [list(ref) for ref in f.identity_extra_refs]}
+               if f.identity_extra_refs else {}),
+            **({"identity_extra_headers": [list(row) for row in f.identity_extra_headers]}
+               if f.identity_extra_headers else {}),
             "markets": [_market_out(m) for m in f.markets]}
 
 

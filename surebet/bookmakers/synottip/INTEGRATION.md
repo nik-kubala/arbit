@@ -94,6 +94,10 @@ v tabuľke COVERAGE.md „Sémantika trhov“ vrátane testov. Šport: ľudské 
 (`Futbal → soccer`, `Hokej → icehockey`, ...; e-varianty a ostatné sa zbierajú bez športu scannera).
 `confirmed_at = captured_at`, `max_age = 360 s` (pozri vyššie).
 
+`StatisticsExternalId` a `ExternalID` sa prenášajú v `refs` ako
+`synottip-statistics` a `synottip-live-external`. Sú to oddelené zdrojové
+priestory; zhoda čísla s Tiposom ani zhoda naprieč fázami nie je overením.
+
 ## Konfigurácia, spustenie, testy
 
 Scanner číta vzdialené dávky z brány: `BOOKMAKERS=synottip`, `INGEST_REMOTE=synottip=http://127.0.0.1:8780`

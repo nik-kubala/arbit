@@ -47,8 +47,100 @@ def _verify(st: MatchStore, native: str = "slovan bratislava", canonical: str = 
                                canonical, **kw)
 
 
+def test_corroboration(tmp: Path) -> None:
+    from datetime import datetime, timezone
+    from hashlib import sha256
+
+    from . import matcher
+    from .incremental_match import MatchMemo, resolution_view
+    from .identity_registry_cli import main
+    from .models import Event
+
+    def save(name, data):
+        file = tmp / name
+        file.write_text(json.dumps(data))
+        return sha256(file.read_bytes()).hexdigest()
+
+    def source(name, group, claims, *, record=None):
+        record = record or f"doc:{name}"
+        return {"path": name, "origin": group, "record": record,
+                "sha256": save(name, {"schema": 1, "record": record, "claims": claims})}
+
+    db = tmp / "corroboration.sqlite3"
+    MatchStore(path=str(db)).close()
+    claim = {k: v for k, v in _entry(kind="participant_id", native="team:17").items()
+             if k not in ("lineage", "provenance")}
+    pending = {**claim, "native": "team:99"}
+    first = source("first.json", "league", [claim, pending])
+    mirror = source("mirror.json", "league", [claim])
+    second = source("second.json", "club", [claim])
+
+    def command(sources):
+        digest = save("approved.json", {"schema": 1, "author": "operator", "sources": sources})
+        return ["--store", str(db), "corroborate", str(tmp / "approved.json"), "--sha256", digest]
+
+    def bindings():
+        return evidence_snapshot(db).records
+
+    assert main(command([first, mirror])) == 0 and not bindings()
+    copy = tmp / "copy.json"
+    copy.write_bytes((tmp / first["path"]).read_bytes())
+    assert main(command([first, {**first, "path": copy.name, "origin": "club"}])) != 0
+    copy.write_text(json.dumps(json.loads(copy.read_text()), indent=2))
+    assert main(command([first, {**first, "path": copy.name, "origin": "club",
+                                 "sha256": sha256(copy.read_bytes()).hexdigest()}])) != 0
+    assert main(command([first, {**second, "sha256": "0" * 64}])) != 0
+    assert main(command([source("overflow.json", "club", [{**claim, "valid_until": 10**309}])])) == 2
+    duplicate = (tmp / second["path"]).read_text().replace('"canonical":', '"canonical":"wrong", "canonical":')
+    copy.write_text(duplicate)
+    assert main(command([{**second, "path": copy.name,
+                          "sha256": sha256(copy.read_bytes()).hexdigest()}])) == 2
+    assert main(command([first, source("wrong.json", "club", [{**claim, "canonical": "team:bad"}])])) != 0
+    def binding(book, kind, native, canonical):
+        return {**claim, "bookmaker": book, "kind": kind, "native": native, "canonical": canonical}
+
+    extras = [
+        binding("Fortuna", "participant_id", "team:18", "team:2"),
+        binding("NikeSK", "participant_id", "team:17", "team:2"),
+        binding("NikeSK", "participant_id", "team:23", "team:1"),
+        binding("Fortuna", "competition", "F:1", "league:1"),
+        binding("NikeSK", "competition", "N:1", "league:1"),
+    ]
+    args = command([source("league-bulk.json", "league", [claim, pending, *extras]),
+                    source("club-bulk.json", "club", [claim, *extras])])
+    start = datetime(2026, 11, 29, 15, tzinfo=timezone.utc)
+    left = Event("Fortuna:a", "soccer", "League", "Alfa FC", "Bravo FC", start, competition_id="F:1",
+                 start_real=True, identity_source=("Fortuna", claim["source"]), participant_ids=("team:17", "team:18"))
+    right = Event("NikeSK:b", "soccer", "Liga", "Modrá rieka", "Červené hviezdy", start, competition_id="N:1",
+                  start_real=True, identity_source=("NikeSK", claim["source"]), participant_ids=("team:17", "team:23"))
+    memo = MatchMemo()
+
+    def resolve(cached=True):
+        return matcher.resolve_verified([[left], [right]], evidence=evidence_snapshot(db),
+                                        memo=memo if cached else None)
+
+    assert not any(len(e.members) > 1 for e in resolve().confirmed)
+    assert main(args + ["--dry-run"]) == 0 and not bindings()
+    assert main(args) == 0
+    rows = bindings()
+    assert len(rows) == 6 and all(row.active and row.native != "team:99" for row in rows)
+    assert all(json.loads(row.lineage)["origins"] == ["club", "league"] for row in rows)
+    resolved = resolve()
+    (joined,) = [e for e in resolved.confirmed if len(e.members) > 1]
+    assert joined.members == ["Fortuna:a", "NikeSK:b"] and joined.orient["NikeSK:b"] == "swapped"
+    assert resolution_view(resolved) == resolution_view(resolve(False))
+    assert resolution_view(resolved) == resolution_view(resolve()) and memo.hits > 0
+    assert main(args) == 0 and bindings() == rows
+    assert main([*args[:-1], "0" * 64]) != 0
+    assert MS.revoke_verified_binding(db, claim["kind"], claim["bookmaker"], claim["source"],
+                                      claim["sport"], claim["native"], author="operator")
+    assert main(args) != 0 and not any(len(e.members) > 1 for e in resolve().confirmed)
+    assert resolution_view(resolve()) == resolution_view(resolve(False))
+
+
 def run() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="verified-registry-tests-"))
+    test_corroboration(tmp)
 
     # ---------- 1. migrácia a schéma ----------
     st = _store(tmp)

@@ -1994,11 +1994,15 @@ def current_cohort(event: Event, evidence, now: float, lookup) -> bool:
     if additional and collect(additional) is False:
         return False
     for book, source, fx in incomplete:
-        refs = list(fx.refs.items())
+        if (fx.identity_extra_headers and instance in _identity.header_instances(
+                (book, source), fx.live, fx.identity_extra_headers, evidence)):
+            return False
+        refs = [(fx.sport, ns, rid) for ns, rid in fx.refs.items()]
+        refs.extend(ref for ref in fx.identity_extra_refs if ref[0])
         if book == "FortunaSK" and isinstance(extra := fx.extra.get("sportradar_ids"), (tuple, list)):
-            refs.extend(("sportradar", ref) for ref in extra)
-        if any(anchors.intersection(_identity.trusted_refs((book, source), fx.sport, ns, rid, evidence))
-               for ns, rid in refs):
+            refs.extend((fx.sport, "sportradar", ref) for ref in extra)
+        if any(anchors.intersection(_identity.trusted_refs((book, source), sport, ns, rid, evidence))
+               for sport, ns, rid in refs):
             return False
     return cohort_compatible(event, evidence, candidates)
 

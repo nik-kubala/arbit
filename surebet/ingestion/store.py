@@ -35,10 +35,17 @@ def identity_index_keys(bookmaker: str, fx: Fixture):
         if isinstance(side, str):
             for person in side.split("/"):
                 yield ("participant", fx.sport, fx.live, fx.start, exact_name(person))
+    for sport, start, home, away, _ in fx.identity_extra_headers:
+        yield ("start", sport, fx.live, start)
+        for side in (home, away):
+            for person in side.split("/"):
+                yield ("participant", sport, fx.live, start, exact_name(person))
     for native_id in fx.participant_ids or ():
         yield ("participant_id", fx.sport, fx.live, fx.start, native_id)
     for value in fx.refs.values():
         yield ("ref", fx.live, str(value))
+    for _, _, value in fx.identity_extra_refs:
+        yield ("ref", fx.live, value)
     if bookmaker == "FortunaSK":
         extra = fx.extra.get("sportradar_ids")
         if isinstance(extra, (tuple, list)):
@@ -278,8 +285,10 @@ class OddsStore:
             if old is None:
                 self._index_fixture(src, fx, True)
             elif (old.fixture.sport, old.fixture.start, old.fixture.live, old.fixture.refs, old.fixture.home,
-                  old.fixture.away, old.fixture.participant_ids, old.fixture.extra.get("sportradar_ids")) != (
-                      fx.sport, fx.start, fx.live, fx.refs, fx.home, fx.away, fx.participant_ids, fx.extra.get("sportradar_ids")):
+                  old.fixture.away, old.fixture.participant_ids, old.fixture.identity_extra_refs,
+                  old.fixture.identity_extra_headers, old.fixture.extra.get("sportradar_ids")) != (
+                      fx.sport, fx.start, fx.live, fx.refs, fx.home, fx.away, fx.participant_ids,
+                      fx.identity_extra_refs, fx.identity_extra_headers, fx.extra.get("sportradar_ids")):
                 self._index_fixture(src, old.fixture, False)
                 self._index_fixture(src, fx, True)
         continuity = rev
@@ -287,9 +296,11 @@ class OddsStore:
             a = old.fixture
             if (now <= a.confirmed_at + a.max_age and a.status == OPEN and fx.status == OPEN
                     and (a.sport, a.live, a.start, a.home, a.away, a.competition, a.competition_id,
-                         a.refs, a.squad, a.participant_ids, a.identity_conflict, a.extra.get("sportradar_ids")) ==
+                         a.refs, a.squad, a.participant_ids, a.identity_conflict,
+                         a.identity_extra_refs, a.identity_extra_headers, a.extra.get("sportradar_ids")) ==
                         (fx.sport, fx.live, fx.start, fx.home, fx.away, fx.competition, fx.competition_id,
-                         fx.refs, fx.squad, fx.participant_ids, fx.identity_conflict, fx.extra.get("sportradar_ids"))):
+                         fx.refs, fx.squad, fx.participant_ids, fx.identity_conflict,
+                         fx.identity_extra_refs, fx.identity_extra_headers, fx.extra.get("sportradar_ids"))):
                 continuity = old.continuity
             else:
                 self._tomb(src, fx.id)  # konflikt a oprava sa nesmú zliať do tej istej identity na drôte

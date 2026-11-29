@@ -170,7 +170,17 @@ def _request_detail_id(path: str) -> int | None:
     tail = path.rstrip("/").rsplit("/", 1)[-1]
     return int(tail) if tail.isascii() and tail.isdigit() else None
 
+def _team(match: dict, key: str) -> tuple[str, str | None] | None:
+    items = match.get(key)
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        return None
+    name = _opt_str(items[0].get("name"))
+    native = _opt_int(items[0].get("entityTeamId"))
+    return (name.strip(), f"team:{native}" if native is not None and native > 0 else None) if name else None
+
+
 def _match_meta(match: dict, match_id: int, super_sport_fallback: str | None) -> dict:
+    home, away = _team(match, "homeParticipants"), _team(match, "visitingParticipants")
     return {
         "match_id": match_id,
         "name": _text(match.get("nameFull")),
@@ -184,6 +194,7 @@ def _match_meta(match: dict, match_id: int, super_sport_fallback: str | None) ->
         "date_closed": _opt_str(match.get("dateClosed")),
         "url": _opt_str(match.get("url")),
         "declared_markets": _opt_int(match.get("countEventTables")),
+        **({"native_teams": (home, away)} if home or away else {}),
     }
 
 

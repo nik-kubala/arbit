@@ -208,3 +208,57 @@ meranie.
 Meranie trvá ~20 s, najviac pamäte berie Fortuna snapshot (138 MB JSON). Nástroj nemá sieťové volania.
 `--self-check` prešiel na projekte `venv` aj na `uv run --no-project --python 3.11 --with-requirements
 requirements.txt` (oba poradia variantov dávajú current=1, base=0).
+
+## 10. Zachovanie dôkazov nad základom `6a67967`
+
+**Menovatele.** 6116 sú zdrojové záznamy, nie 6116 známych reálnych zápasov; 5179 majú porovnateľnú hlavičku a 3769 aj použiteľný kurz. 4174 je počet presných hlavičkových kohort, nie nezávisle potvrdených inštancií. 1359 je počet zdieľaných hodnôt `(namespace, id)`, nie párov. Z toho **1197** je kandidátov s rovnakým športom a časom (287 s rovnakými stranami po normalizácii + 910 s odlišným zápisom strán). Ďalších 10 má rozporný čas a 152 nemá úplné hlavičky. Až resolver autorizoval 284 dvojčlenných skupín, teda 284 párov a 568 zdrojových členov. Skupina so štyrmi knihami by bola jedna skupina a najviac šesť párov. Bez auditovaného Fortuna scope nevznikla ani jedna skupina. Prienik hlavičiek ani ID nie je produkčný recall.
+
+| Zdroj | Najsilnejší zachovaný identitný dôkaz a jeho obmedzenie |
+|---|---|
+| FortunaSK | Natívne fixture/tournament ID, explicitné HOME/AWAY ID (`ufo:team:*`), auditovaný event ref Sportradar v presných prúdoch. Novšia vetva už rolové ID mapuje; archívny export na `53342a86` ich ešte nemá. Raw vzorka má 128/128 natívnych ID; bez scoped väzby sa nedajú porovnať s inou knihou. |
+| Tipos | Natívne `Id`, `CategoryPath` a auditovaný `StatisticsExternalId`/`ExternalID` podľa prúdu. Hlavička nesie mená, nie duálne rolové participant ID. Rozdielne názvy vyžadujú autoritatívnu väzbu, spoločný upstream nenahrádza overenie oboch strán. |
+| NikeSK | `sportEventId` a `tournamentId`; novozachované `nike-betradar` iba pri menovite označenom trackeri s konzistentnými ID, inak `nike-statistics` pri dostupnom `statisticsId`. `externalReference` v HAR opakuje vlastné event ID. `betParticipants` obsahuje `team`/`player` ID bez spoľahlivej rolovej väzby, preto len diagnostický zoznam. Plné CDP odpovede dáta mali; historický export ich stratil pri mapovaní. Orezaný kompatibilný zber ich nemusí mať už na vstupe. |
+| Stake | V dotazoch a retencii je `slug`, čas, mená/qualifier a cesta súťaže. Žiadny rolový participant ID, ani auditovateľný upstream event ID. GraphQL `markets.extId` sa zahadzuje pri skrátení a je identitou trhu, nie zápasu. URL prefix nie je doložený natívny participant/event identifikátor. Zber a trhový kontrakt Stake sa v tejto zmene nemenia. |
+| Synottip | Natívne `Event.Id`/`CategoryPath`, `StatisticsExternalId` a `ExternalID` pôvodne len v `extra`; teraz deklarované v oddelených priestoroch `synottip-statistics` a `synottip-live-external`. Starých 25 číselných prienikov bolo naprieč fázami; nie sú auditom PREMATCH namespace. Archivovaný produkčný zdroj `401`, bez použiteľných dát. |
+| TipsportSK / Chance | `matchId` a natívna súťaž; natívny detail Tipsportu môže poskytnúť `homeParticipants` / `visitingParticipants` s `entityTeamId`. PREMATCH plný detail ich prenesie, len pri zhodnej explicitnej role a mene. `8424987`: Viborg Ž `36207`, Esbjerg Ž `45703`. Orezaný detail ich neposkytuje; Chance je zrkadlo trhu, nie druhá autorita a jeho participant ID nie sú autorizované ako Tipsport ID. LIVE sa týmto nemení. |
+| DOXXbet | Natívne `EventID`, `LeagueCupID` a názvy; v detaile aj surové `competitors`, bez doloženej väzby oboch rolí. `BetradarSportID` je šport, nie zápas. Archivovaný produkčný zdroj vypnutý. |
+| Bet365 | `FI`/`OI` sú natívne identifikátory/aliasy zápasu, `CC`/`L3` súťaž, `N2`/`N3` mená. Zachované natívne záznamy nepreukazujú participant ID ani externý event namespace; produkčný receiver nie je v tejto snímke. |
+
+**Niké offline doloženie.** Súkromný HAR z 18. 11. má 475 riadkov zápasov, 298 rôznych natívnych ID; v 280 riadkoch je `statisticsId` spolu s menovite označeným Betradar streamom s rovnakým `streamId`. Ani jeden riadok sa netýka dvoch incidentových ID. Pri presnom spojení s `raw2` podľa natívneho ID, športu, oboch názvov v poradí, času, súťaže a stavu je možné doplniť šesť historických hlavičiek:
+
+| Natívny Niké zápas | Lokálne uložený `nike-betradar` |
+|---|---:|
+| `1016241339` Everton – FC Liverpool | `72221418` |
+| `1016241345` Sunderland – Tottenham | `72221430` |
+| `1016241337` Brighton & Hove – Newcastle Utd. | `72221414` |
+| `1016241336` Arsenal FC – Manchester City | `72221412` |
+| `1016241340` Fulham FC – Bournemouth | `72221420` |
+| `1016241338` Crystal Palace – Hull City | `72221416` |
+
+Po JSON roundtripe, `OddsStore`, `bridge`, resolveri a offline publikačnej bráne je výsledok **pred = po**:
+
+| Overený pár | Šport | Hlavičkové skupiny | Skupiny s použiteľnými kurzmi |
+|---|---|---:|---:|
+| FortunaSK × Tipos | Futbal | 144 | 143 |
+| FortunaSK × Tipos | Basketbal | 74 | 74 |
+| FortunaSK × Tipos | Hokej | 41 | 41 |
+| FortunaSK × Tipos | Volejbal | 15 | 15 |
+| FortunaSK × Tipos | Hádzaná | 9 | 0 |
+| FortunaSK × Tipos | Tenis | 1 | 1 |
+| Všetky ostatné páry vrátane Niké a Stake | Všetky | 0 | 0 |
+| **Spolu** | | **284** | **274** |
+
+Offline bránou prešiel 1 tip. Negatívny experiment, ktorý dočasne povolil spoločný namespace iba pre týchto šesť Niké ID, obnovil **0** a vetoval dva páry s rozporným spoločným anchorom (`ufo:mtch:1y4-09j`/`3010452`, `ufo:mtch:1y4-09k`/`3010455`). Pravidlo sa nepridalo. Širší historický prienik 16 odlišných Niké ID s Fortunou (z toho 8 aj s Tiposom, len 13/16 s menovitým trackerom) je signál na audit. Jeden spoločný anchor mal posun 187 200 s. Ani dva výstupy toho istého upstreamu nie sú dva nezávislé doklady.
+
+**Prečo nič nebolo bezpečne obnovené na reálnom vstupe.** V exporte neboli kladné dôkazy Niké/Stake; raw obnova zachová pole, ale nedokladá nezávislú mapu rolí ani dôveryhodnosť celého namespace. Kvalifikovaný import testom obnovil syntetický zápas so zamenenými stranami a rozdielnymi menami použitím šiestich scoped záznamov; po revokácii zanikol aj v teplej cache. To je overenie mechanizmu, nie dodatočný produkčný pár.
+
+**Ďalší autorizovaný vstup.** Pre Niké: oficiálny crosswalk schémy trackera a nezávislý rozpis so stabilnými ID oboch účastníkov a súťaže, dočasne len konkrétne doložené kotvy. Pre Stake: zmluvný export alebo súkromná autorizovaná natívna vzorka detailu a katalógu s rolovými participant ID, event ID, súťažou a prípadným upstream mappingom; názvy a URL samy nestačia. Pre konfliktné výkopy: autoritatívna revízia rozpisu naviazaná na jednu nemennú inštanciu, jej predchádzajúci termín a oba natívne záznamy. Pre Tipos/Synottip: oddelené mapovania podľa fázy/prúdu, bez opakovania odmietnutého prístupu. Žiadna z týchto požiadaviek sa v tejto práci neposielala.
+
+**Výkon na rovnakom `raw2`, Python 3.11.15, jeden beh na variant.** Časy zahŕňajú len merané operácie, RSS zahŕňa načítanie snapshotu. Obe revízie: 3769 priced zdrojových zápasov, 274 dvojíc a 1 vypočítaný tip.
+
+| Scenár | `6a67967` wall / CPU / peak RSS | Kandidát wall / CPU / peak RSS |
+|---|---|---|
+| Cold | 4,337 s / 3,988 s / 1894,6 MiB | 2,868 s / 2,867 s / 1759,3 MiB |
+| Warm | 0,340 s / 0,340 s / 1769,0 MiB | 0,347 s / 0,347 s / 1737,1 MiB |
+
+Rozdiel približne 7 ms pri warm je jedno meranie, nie garantovaná regresia ani zlepšenie. Bootstrap sa nerobí v slučke scannera a doplnkové konfliktné polia sa vyhodnocujú len pri rozpore. Toto meranie neobsahuje sieť, browser ani zaťaženie produkčných služieb.

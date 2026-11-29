@@ -36,6 +36,7 @@ from pathlib import Path
 
 from . import config as cfg
 from .match_store import (MatchStore, RegistryConflict, acknowledge_recovery,
+                          VERIFIED_KINDS,
                           evidence_snapshot, import_verified_bindings as run_import,
                           preview_verified_binding,
                           record_verified_binding as write_binding,
@@ -96,6 +97,94 @@ def _load_import(path: Path, author: str | None,
     return entries, actor, province
 
 
+_CLAIM_KEY = ("kind", "bookmaker", "source", "sport", "native")
+
+
+def _pinned_json(path: Path, digest: str) -> dict:
+    from hashlib import sha256
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicitný kľúč JSON: {key}")
+            result[key] = value
+        return result
+
+    try:
+        raw = path.read_bytes()
+        if sha256(raw).hexdigest() != digest:
+            raise ValueError(f"SHA-256 nesedí: {path}")
+        data = json.loads(raw, object_pairs_hook=unique)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"neplatný dôkaz: {exc}") from exc
+    if not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1:
+        raise ValueError(f"nepodporovaná schéma dôkazu: {path}")
+    return data
+
+
+def _corroborated_import(path: Path, approved_digest: str) -> tuple[list, str, int]:
+    """Dva priame záznamy od nezávislých pôvodcov; kandidáti ani odds sem nevstupujú."""
+    manifest = _pinned_json(path, approved_digest)
+    author, sources = manifest.get("author"), manifest.get("sources")
+    if (set(manifest) != {"schema", "author", "sources"}
+            or not isinstance(author, str) or not author.strip()
+            or not isinstance(sources, list) or not 1 <= len(sources) <= 8):
+        raise ValueError("manifest vyžaduje author a 1–8 schválených sources")
+    claims = {}
+    digests, records = set(), {}
+    for source in sources:
+        if not isinstance(source, dict) or set(source) != {"path", "sha256", "origin", "record"}:
+            raise ValueError("zdroj vyžaduje path, sha256, origin a ID prvotného dokladu record")
+        if not all(isinstance(v, str) and v.strip() for v in source.values()):
+            raise ValueError("údaje schváleného zdroja musia byť neprázdne texty")
+        origin = " ".join(source["origin"].split()).lower()
+        record = source["record"].strip()
+        if records.setdefault(record, origin) != origin:
+            raise ValueError("prvotný doklad má rozporný pôvod")
+        digest = source["sha256"]
+        if digest in digests:
+            raise ValueError("ten istý artefakt nemožno schváliť dvakrát")
+        digests.add(digest)
+        data = _pinned_json(path.parent / source["path"], digest)
+        if (set(data) != {"schema", "record", "claims"} or data["record"] != record
+                or not isinstance(data["claims"], list)):
+            raise ValueError("zdroj musí označiť schválený prvotný doklad s priamymi tvrdeniami")
+        for row in data["claims"]:
+            if (not isinstance(row, dict) or set(row) != {*_CLAIM_KEY, "canonical", "valid_until"}
+                    or not all(isinstance(row[k], str) and row[k].strip()
+                               for k in (*_CLAIM_KEY, "canonical"))
+                    or row["kind"] not in VERIFIED_KINDS):
+                raise ValueError("neplatné scoped tvrdenie")
+            expiry = row["valid_until"]
+            if expiry is not None:
+                try:
+                    finite = type(expiry) in (int, float) and math.isfinite(expiry)
+                except OverflowError:
+                    finite = False
+                if not finite:
+                    raise ValueError("neplatná platnosť tvrdenia")
+            key = tuple(row[k] for k in _CLAIM_KEY)
+            original, origins = claims.setdefault(key, (row, set()))
+            if original["canonical"] != row["canonical"]:
+                raise ValueError(f"rozporné priame dôkazy: {key}")
+            # Expirujúci doklad môže viazanie len skrátiť, nikdy predĺžiť.
+            previous = original["valid_until"]
+            if expiry is not None and (previous is None or expiry < previous):
+                original["valid_until"] = expiry
+            origins.add(origin)
+    entries = []
+    for key, (row, origins) in sorted(claims.items()):
+        if len(origins) < 2:
+            continue
+        entries.append({**row, "provenance": "corroborated sha256:" + approved_digest,
+                        "lineage": {"authority": "approved independent direct sources",
+                                    "source_record": "doc:sha256:" + approved_digest,
+                                    "origins": sorted(origins), "subject": row["canonical"],
+                                    "attested_by": author}})
+    return entries, author, len(claims) - len(entries)
+
+
 def _plan_json(plan: dict, store: Path) -> dict:
     snap = evidence_snapshot(store)
     return {**plan, "available": snap.available, "revision": snap.revision}
@@ -146,6 +235,10 @@ def main(argv: list[str] | None = None) -> int:
     ip.add_argument("--provenance", help="predvolená provenance pre položky bez vlastnej")
     ip.add_argument("--dry-run", action="store_true",
                     help="len naplánuj (read-only), nič nezapisuj")
+    cp = sub.add_parser("corroborate", help="prienik schválených priamych dôkazov, potom auditovaný import")
+    cp.add_argument("file", type=Path)
+    cp.add_argument("--sha256", required=True, help="nezávisle schválený hash manifestu")
+    cp.add_argument("--dry-run", action="store_true", help="len čítanie, bez inicializácie registra")
     rp = sub.add_parser("revoke", help="zruší platnosť viazania (tombstone ostáva)")
     _add_binding_args(rp)
     rp.add_argument("--author", required=True)
@@ -192,9 +285,17 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
         return 0
 
-    if args.cmd == "import":
+    if args.cmd in ("import", "corroborate"):
         try:
-            entries, actor, province = _load_import(args.file, args.author, args.provenance)
+            if args.cmd == "corroborate":
+                entries, actor, pending = _corroborated_import(args.file, args.sha256)
+                province = None
+                if not entries:
+                    print(json.dumps({"pending": pending, "written": 0, "actions": []}))
+                    return 0
+            else:
+                entries, actor, province = _load_import(args.file, args.author, args.provenance)
+                pending = 0
             plan = run_import(store, entries, author=actor, provenance=province,
                               dry_run=args.dry_run)
         except RegistryConflict as e:
@@ -204,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 2
-        print(json.dumps(_plan_json(plan, store), ensure_ascii=False, indent=2))
+        print(json.dumps(_plan_json({**plan, "pending": pending}, store), ensure_ascii=False, indent=2))
         return 1 if any(a["action"] in ("conflict", "revoked")
                         for a in plan["actions"]) else 0
 

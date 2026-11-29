@@ -465,6 +465,18 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
     """
     sport_name, sport_raw = sport(match.get("super_sport_id"))
     home, away = _teams(match.get("name"))
+    teams = match.get("native_teams")
+    side_ids = None
+    conflict = False
+    if not live and teams is not None:
+        if (isinstance(teams, (list, tuple)) and len(teams) == 2
+                and all(t is None or (isinstance(t, (list, tuple)) and len(t) == 2) for t in teams)):
+            conflict = any(t is not None and t[0] != side for t, side in zip(teams, (home, away)))
+            ids = tuple(t[1] if t else None for t in teams)
+            if not conflict and any(ids):
+                side_ids = ids
+        else:
+            conflict = True
 
     def mapped(item: Mapping[str, Any], known: Mapping[str, str] | None = None) -> Market:
         at, age = market_times(item) if market_times is not None else (None, None)
@@ -502,6 +514,7 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
         observed_at=_latest_of(markets) or 0.0,   # čas obsahu, nie čas potvrdenia (token)
         url=f"{SITE}{url}" if isinstance(url, str) and url.startswith("/") else None,
         score=score, clock=match.get("status") if live else None,
+        participant_ids=side_ids, identity_conflict=conflict,
         extra={"sport_id": match.get("sport_id"), "super_sport": match.get("super_sport"),
                "competition_annual_id": match.get("competition_annual_id"),
                "not_started": match.get("not_started"), "ended": match.get("ended")})

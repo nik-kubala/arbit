@@ -332,6 +332,12 @@ def _start(raw: Any) -> float | None:
         return None
 
 
+def _ref(namespace: str, value: object) -> dict[str, str]:
+    if type(value) is int and value > 0:
+        value = str(value)
+    return {namespace: value} if isinstance(value, str) and value.isascii() and value.isdecimal() else {}
+
+
 def prematch(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], *, confirmed_at: float,
              max_age: float, complete: bool = True) -> Fixture:
     """Zápas z protobuf stromu (zoznam alebo plný detail, dekóder volá adaptér). `path` = kategórie
@@ -354,7 +360,8 @@ def prematch(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str
         competition=" / ".join(str(b.get("Name")) for b in league if b.get("Name")),
         competition_id=str(league[-1]["Id"]) if league and league[-1].get("Id") else None,
         home=home, away=away, start=_start(event.get("Date")), live=False, complete=complete,
-        declared_markets=declared, status=OPEN, url=None, extra=extra)
+        declared_markets=declared, status=OPEN, url=None, extra=extra,
+        refs=_ref("synottip-statistics", event.get("StatisticsExternalId")))
 
 
 def live(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], *, confirmed_at: float,
@@ -384,4 +391,5 @@ def live(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, An
                                                                     if b.get("Name")) or str(event.get("CategoryPath") or ""), home=home,
         away=away, start=_start(event.get("Date")), live=True, status=_status(event.get("State")),
         complete=complete, declared_markets=declared, url=URL_LIVE.format(event.get("ID")), score=score,
-        clock=str(event.get("StateName") or "") or None, extra=extra)
+        clock=str(event.get("StateName") or "") or None, extra=extra,
+        refs=_ref("synottip-live-external", event.get("ExternalID")))

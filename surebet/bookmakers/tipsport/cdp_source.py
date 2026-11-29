@@ -322,7 +322,7 @@ class CaptureSource:
             return self._reject("parse_error")
         if chance:
             # Proveniencia: tie isté ceny prišli z chance.sk – potvrdenie detailu, nie druhý zdroj.
-            fixture = replace(fixture, extra={**fixture.extra, "via": "chance.sk"})
+            fixture = replace(fixture, participant_ids=None, extra={**fixture.extra, "via": "chance.sk"})
         with self._lock:
             old = self._details.get(eid)
             if old is not None and old.confirmed_at > at:

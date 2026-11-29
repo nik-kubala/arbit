@@ -106,6 +106,48 @@ class _Detail:
             for m in self.fixture.markets))
 
 
+def _with_conflict(fixture: Fixture, other: Fixture) -> Fixture:
+    # Bez nezávislej opravy ostáva rozpor blokujúci po celý život natívneho záznamu.
+    other_sport = other.sport or (fixture.sport if other.sport_raw == fixture.sport_raw else None)
+    refs = tuple(sorted((set(fixture.identity_extra_refs) | set(other.identity_extra_refs)
+                         | {(other_sport or "", ns, rid) for ns, rid in other.refs.items()})
+                        - {(fixture.sport or "", ns, rid) for ns, rid in fixture.refs.items()}))
+    headers = set(fixture.identity_extra_headers) | set(other.identity_extra_headers)
+    header = (other_sport, other.start, other.home, other.away, other.competition)
+    current = (fixture.sport, fixture.start, fixture.home, fixture.away, fixture.competition)
+    if header != current and all(v is not None for v in header):
+        headers.add(header)
+    headers.discard(current)
+    return replace(fixture, identity_conflict=True, identity_extra_refs=refs,
+                   identity_extra_headers=tuple(headers))
+
+
+def _contradicts(a: Fixture, b: Fixture) -> bool:
+    return (a.identity_conflict or b.identity_conflict
+            or any(x and y and x != y for x, y in (
+                (a.sport_raw, b.sport_raw), (a.sport, b.sport), (a.start, b.start),
+                (a.home, b.home), (a.away, b.away), (a.status, b.status),
+                (a.competition_id, b.competition_id)))
+            or bool(a.refs and b.refs and set(a.refs.values()) != set(b.refs.values())))
+
+
+def _with_header(detail: Fixture, header: Fixture) -> Fixture:
+    """Katalóg dopĺňa identitu len pri zhodnej natívnej hlavičke; nepotvrdzuje ceny."""
+    if _contradicts(detail, header):
+        return _with_conflict(detail, header)
+    if header.confirmed_at < detail.confirmed_at:
+        return detail
+    comp = detail.competition_id or header.competition_id
+    # Pomenovaný upstream je silnejší než samotné statisticsId; číslo už musí byť zhodné.
+    refs = detail.refs if "nike-betradar" in detail.refs else header.refs or detail.refs
+    ids = tuple(sorted(set(detail.extra["unassigned_participant_ids"])
+                       | set(header.extra["unassigned_participant_ids"])))
+    if (comp, refs, ids) == (detail.competition_id, detail.refs, detail.extra["unassigned_participant_ids"]):
+        return detail
+    return replace(detail, competition_id=comp, refs=refs,
+                   extra={**detail.extra, "unassigned_participant_ids": ids})
+
+
 class CaptureSource:
     """Preklad uploadov CDP zberača do kontraktu; vládne ho brána (jeden zámer vlákien)."""
 
@@ -221,16 +263,25 @@ class CaptureSource:
             updates = {}
             for e in valid:
                 eid = str(e["sportEventId"])
-                old = self._listed.get(eid)
-                if old is not None and old.fixture.confirmed_at > at:
-                    continue  # requeued starší capture nesmie prepísať čerstvejšie ceny
+                old = updates.get(eid) or self._listed.get(eid)
+                stale = old is not None and old.fixture.confirmed_at > at
                 page_bets = grouped[eid]
                 special_bets = frozenset(b["betId"] for b in page_bets if b["betId"] in specials)
                 detail = self._details.get(eid)
-                if detail is not None and special_bets and (old is None or special_bets - old.special_bets):
+                if not stale and detail is not None and special_bets and (old is None or special_bets - old.special_bets):
                     detail.mark_special(special_bets)
-                fx = prematch_fixture(e, () if detail is not None else page_bets, at, slug, complete=False,
-                                      special_bets=special_bets, transport="CDP:list")
+                fx = prematch_fixture(e, page_bets, at, slug, complete=False, special_bets=special_bets,
+                                      transport="CDP:list", keep_markets=not stale and detail is None)
+                if stale:
+                    if _contradicts(old.fixture, fx):
+                        fx = old.fixture = _with_conflict(old.fixture, fx)
+                    if detail is not None:
+                        detail.fixture = _with_header(detail.fixture, fx)
+                    continue
+                if old is not None and _contradicts(old.fixture, fx):
+                    fx = _with_conflict(fx, old.fixture)
+                if detail is not None:
+                    detail.fixture = _with_header(detail.fixture, fx)
                 updates[eid] = _Listing(fx, slug, special_bets)
             self._listed.update(updates)
         self._page(query, slug, at, ids)
@@ -300,11 +351,27 @@ class CaptureSource:
             complete = (isinstance(count, int) and not isinstance(count, bool)
                         and count == len(bets) and event.get("isLive") is not True)
             previous = self._details.get(eid)
-            # starší capture (requeue) nesmie prepísať čerstvejšie ceny; _ok mimo zámku (nie je reentrantný)
-            if previous is None or previous.fixture.confirmed_at <= at:
-                fixture = prematch_fixture(
-                    event, bets, at, listed.slug if listed is not None else "", complete=bool(complete),
-                    special_bets=listed.special_bets if listed is not None else frozenset(), transport="CDP:detail")
+            stale = previous is not None and previous.fixture.confirmed_at > at
+            sid = str(event["sportId"])
+            if listed is not None and listed.fixture.sport_raw == sid:
+                slug = listed.slug
+            else:
+                candidates = [key for key, value in self._declared.items() if value == sid]
+                slug = candidates[0] if len(candidates) == 1 else ""
+            fixture = prematch_fixture(
+                event, bets, at, slug, complete=bool(complete),
+                special_bets=listed.special_bets if listed is not None else frozenset(),
+                transport="CDP:detail", keep_markets=not stale)
+            if stale:
+                if listed is not None:
+                    fixture = _with_header(fixture, listed.fixture)
+                if _contradicts(previous.fixture, fixture):
+                    previous.fixture = _with_conflict(previous.fixture, fixture)
+            else:
+                if previous is not None and _contradicts(previous.fixture, fixture):
+                    fixture = _with_conflict(fixture, previous.fixture)
+                if listed is not None:
+                    fixture = _with_header(fixture, listed.fixture)
                 self._details[eid] = _Detail(fixture)
                 if listed is not None and listed.fixture.markets:
                     listed.fixture = replace(listed.fixture, markets=())
@@ -313,9 +380,7 @@ class CaptureSource:
     # ------------------------------------------------------------------------ výstup
     def _fixture(self, eid: str) -> Fixture:
         detail = self._details.get(eid)
-        if detail is not None:
-            return detail.fixture
-        return self._listed[eid].fixture
+        return detail.fixture if detail is not None else self._listed[eid].fixture
 
     def _prune(self) -> None:
         # Odrezanie podľa času posledného capture (nie hodín steny): záznamy s historickým
@@ -416,7 +481,8 @@ class CaptureSource:
                         "fixtures": len(fixtures),
                         "markets": sum(fx.declared_markets or 0 for fx in listed)}
             coverage = Coverage(declared, {"fixtures": pending}, False, self._gaps())
-            items = [Item(eid, fx, fx.confirmed_at, lambda fx=fx: fx) for eid, fx in fixtures.items()]
+            items = [Item(eid, (fx, fx.extra["unassigned_participant_ids"]), fx.confirmed_at, lambda fx=fx: fx)
+                     for eid, fx in fixtures.items()]
             batch = self._builder.build(items, Health(True, "ok", (), 60.0), coverage)
             self._exported = True
             return [batch]

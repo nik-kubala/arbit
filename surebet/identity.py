@@ -226,8 +226,12 @@ def trusted_refs(scope, sport, namespace, ref, registry) -> tuple:
 
 def trusted_anchors(event, registry) -> frozenset:
     """Externé ID nie je dôkaz účastníkov; indexuj ho aj pri neoveriteľnej hlavičke."""
-    return frozenset(anchor for ns, ref in (*event.refs.items(), *event.identity_extra_refs)
-                     for anchor in trusted_refs(event.identity_source, event.sport, ns, ref, registry))
+    scope = event.identity_source
+    anchors = {anchor for ns, ref in event.refs.items()
+               for anchor in trusted_refs(scope, event.sport, ns, ref, registry)}
+    anchors.update(anchor for sport, ns, ref in event.identity_extra_refs if sport
+                   for anchor in trusted_refs(scope, sport, ns, ref, registry))
+    return frozenset(anchors)
 
 
 def candidate_names(signature, registry):
@@ -240,11 +244,20 @@ def candidate_names(signature, registry):
     return registry.participant_names(signature.instance[0], person[1]) if person[0] == "mapped" else ()
 
 
+def header_instances(scope, live, headers, registry):
+    for sport, start, home, away, league in headers:
+        derive = registry.bindings(*scope, sport).derive
+        sig = derive(scope, sport, live, start, home, away, league, None, None, (), None, True, False)
+        if sig is not None:
+            yield sig.instance
+
+
 def conflicting_instances(event, registry):
-    """Pri neplatnej hlavičke vráť aj zmiešané kombinácie meno/ID. Nikdy neautorizujú kurz."""
-    if not event.participant_ids:
-        return ()
-    return fixture_evidence(event, registry, observed=True, alternatives=True) or ()
+    """Pri neplatnej hlavičke vráť aj alternatívy. Nikdy neautorizujú kurz."""
+    if event.identity_source and event.identity_extra_headers:
+        yield from header_instances(event.identity_source, event.live, event.identity_extra_headers, registry)
+    if event.participant_ids:
+        yield from fixture_evidence(event, registry, observed=True, alternatives=True) or ()
 
 
 def fixture_evidence(event, registry, *, observed: bool = False, alternatives: bool = False):
