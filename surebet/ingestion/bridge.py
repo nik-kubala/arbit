@@ -149,12 +149,16 @@ def native_event(fx: Fixture, bookmaker: str, source: str) -> Event | None:
     označí zápas, ktorému stávkovka sama prisudzuje viac rôznych externých ID."""
     if not fx.sport or not fx.home or not fx.away or fx.start is None:
         return None
+    try:
+        start = datetime.fromtimestamp(fx.start, tz=timezone.utc)
+    except (ValueError, OSError, OverflowError):
+        return None
     ids = () if bookmaker != "FortunaSK" else (fx.extra.get("sportradar_ids") or ())
     invalid_ids = not isinstance(ids, (tuple, list)) or any(type(i) not in (str, int) for i in ids)
     extras = tuple((fx.sport, "sportradar", str(i)) for i in ids if type(i) in (str, int)
                    and str(i) != fx.refs.get("sportradar")) if isinstance(ids, (tuple, list)) else ()
     return Event(id=f"{bookmaker}:{fx.id}", sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
-                 start=datetime.fromtimestamp(fx.start, tz=timezone.utc), native_start=fx.start, live=fx.live, score=fx.score,
+                 start=start, native_start=fx.start, live=fx.live, score=fx.score,
                  clock=fx.clock, competition_id=fx.competition_id, refs=dict(fx.refs), squad=fx.squad,
                  start_real=True, identity_source=(bookmaker, source), participant_ids=fx.participant_ids,
                  identity_extra_refs=extras + fx.identity_extra_refs,
@@ -186,7 +190,8 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
     rep.unclassified.update(st.unclassified)
     rep.unsupported.update(st.unsupported)
     ev = native_event(fx, bookmaker, source)
-    if ev is None:                          # _fixture_reason už hlavičku overil; brána pre istotu
+    if ev is None:
+        rep.fixture_rejections["invalid_start"] += 1
         return None
     for m, key in st.supported:
         why = _availability(fx, m, now)

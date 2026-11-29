@@ -592,6 +592,14 @@ def test_diagnostic_arbitrage() -> None:
                 assert {leg["event_link"] for leg in row["legs"]} == {left.url, right.url}
                 arb.run_once()
                 assert arb.state()["opportunities"][0]["match_confidence"] == rating
+                # Konečný epoch čas môže byť mimo datetime; neodstaví nesúvisiaci aktuálny zápas.
+                unusable_time = replace(_fx("invalid-date", [], clock()), start=10**12, status="suspended")
+                contradictory_time = replace(_fx("invalid-alt-date", [], clock()), identity_conflict=True,
+                                             identity_extra_headers=(("soccer", 10**12, "Other", "Teams", "Liga"),))
+                dev.publish(A, "prematch", [left, unusable_time, contradictory_time])
+                hub.poll(ep)
+                arb.run_once()
+                assert [(r["state"], r["match_confidence"]) for r in arb.state()["opportunities"]] == [("active", rating)]
                 # Zmena registra medzi cyklami zneplatní aj nezmenené kurzy.
                 store.record_verified_binding("competition", A, "prematch", "soccer", "liga", "liga",
                                               provenance="Offline fixture", author="test")

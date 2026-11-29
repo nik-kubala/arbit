@@ -261,8 +261,12 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
                 yield node, ev, sig
             if ev.identity_extra_headers:
                 for sport, start, home, away, league in ev.identity_extra_headers:
+                    try:
+                        alternate_start = datetime.fromtimestamp(start, timezone.utc)
+                    except (ValueError, OSError, OverflowError):
+                        continue
                     shadow = replace(ev, sport=sport, home=home, away=away, league=league,
-                                     start=datetime.fromtimestamp(start, timezone.utc), native_start=start,
+                                     start=alternate_start, native_start=start,
                                      competition_id="", refs={}, participant_ids=None, squad=None,
                                      identity_conflict=False, identity_extra_refs=(), identity_extra_headers=())
                     key = header_key(shadow), shadow.identity_source
