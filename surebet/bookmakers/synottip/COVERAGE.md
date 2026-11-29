@@ -26,9 +26,9 @@ PREMATCH: záznam má `DetailCount=194` a 194 trhov – detail zápasu je úpln�
 1 351 z 1 365 zápasov zo zoznamov má počet trhov = `DetailCount`; za 7 min 255/255 dávok zoznamov
 (24 športov) ukončených s presným `UnpaginatedEventCount`. `UnpaginatedEventCount` ostáva hornou hranicou.
 
-Stránkovanie zoznamu: zberač pýta `Top = synottip_page_size` (predvolene 200) a posúva `Skip` o počet
+Stránkovanie zoznamu: zberač pýta `Top = synottip_page_size` (predvolene 100) a posúva `Skip` o počet
 zápasov stránky, najviac `synottip_max_pages` (20) strán; brána skladá stránky podľa `(CategoryID, pass)`
-a odstráni zápasy len z **ukončenej** dávky. Naživo: futbal ~780 zápasov = 4 strany (odhad ~6,6 MB na stránku z 16,5 MB / 500 zápasov),
+a odstráni zápasy len z **ukončenej** dávky. Naživo: futbal ~780 zápasov = 8 strán po 100 (pri 200 mala stránka 6,7–7,3 MB a 2,6–3,6 s),
 ostatné športy 1 strana. Offline testy `test_cdp_source_paged_*` (SYNTETICKÉ stránky) – dedup, diera
 v `Skip`, strop strán, kratšia stránka vs. deklarovaný počet.
 
@@ -124,7 +124,7 @@ presný výsledok 45, Safebet 2629, karty 443/445/2465, rohy 209/211/212, bez st
   skutočná veľkosť stránky a počet zápasov športu naživo NEOVERENÉ; `UnpaginatedEventCount` je
   horná hranica. Ak stránky s deklarovaným počtom nesedia, zdroj hlási `complete=False`, `pending`
   a medzeru v `gaps` a nič neodstraňuje (fail closed).
-- Strop `synottip_max_pages` (20) × `synottip_page_size` (200) = 4 000 zápasov na šport a dávku;
+- Strop `synottip_max_pages` (20) × `synottip_page_size` (100) = 2 000 zápasov na šport a dávku;
   väčší katalóg sa nedovezie a prejaví sa ako neukončená dávka (medzera v `gaps`), nie ako tiché
   chýbajúce zápasy.
 - Proporcie zoznam vs. detail: plné GameIds nahradzujú detaily, takže `DetailCount` denníkovky

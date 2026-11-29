@@ -275,7 +275,7 @@ assert.ok(!JSON.stringify(w.sent).includes(w.tok.tok) && !JSON.stringify(w.saved
 let adv = [19, 25, 2629];
 w = world((ep, body) => ({Result: 1, ReturnValue: ep === 'GetWebStandardEvents' ? gamesPage(adv) : Buffer.from('x').toString('base64')}),
   {cfg: {synottip_sports: [28], synottip_list_sec: 5}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
-assert.equal(c.pageSize, 200); assert.equal(c.maxPages, 20);
+assert.equal(c.pageSize, 100); assert.equal(c.maxPages, 20);
 await c.step();
 assert.equal(c.available.get(28), 3);
 assert.deepEqual(c.state().available, {'28': 3});

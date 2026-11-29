@@ -45,7 +45,7 @@ trhov** (futbal prvá stránka 500/500, ostatné športy celé), a štyri detail
 jednotlivé `Detail` (čiary), nie `Game`. Detail zápasu preto pri týchto `GameIds` nič nepridá a zberač
 ho nežiada; `synottip_details: true` ho stále vie zapnúť pre plánované zápasy (`wanted`/`hot`).
 
-SynotTip stránkuje: `Top = synottip_page_size` (predvolene 200), ďalšia stránka sa pýta cez
+SynotTip stránkuje: `Top = synottip_page_size` (predvolene 100), ďalšia stránka sa pýta cez
 `Skip += počet zápasov stránky`, najviac `synottip_max_pages` (predvolene 20) strán; koniec je
 kratšia/prázdna stránka alebo `Skip >= UnpaginatedEventCount` (archív `synottip.js:278-302`,
 `synottip.js:312`). Veľkosť: futbal 500 zápasov so všetkými typmi = 16,5 MB odpovede a 4,9 s na strane
@@ -181,7 +181,7 @@ Scanner číta vzdialené dávky z brány: `BOOKMAKERS=synottip`, `INGEST_REMOTE
 (alebo predvolená `CDP_GATEWAY_URL=http://127.0.0.1:8780`), voľiteľný `INGEST_REMOTE_TOKEN`.
 Príkaz štartu zberača na serveri: `node tools/bet365-cdp/main.mjs` (SUREBET_NAME=prematch,
 sites vrátane synottip) + `python -m surebet.cdp_gateway serve --host 127.0.0.1 --port 8780 --sites synottip`.
-Nastavenia zberača (`config.json`): `synottip_page_size` (predvolene 200, 1–1000),
+Nastavenia zberača (`config.json`): `synottip_page_size` (predvolene 100, 1–1000),
 `synottip_max_pages` (predvolene 20, 1–30), `synottip_rps` (pôvodné tempo, 0,2–10), `synottip_list_sec`,
 `synottip_sports` (len doložené športy stránky), `synottip_full`, `synottip_details` (predvolene vypnuté);
 adaptívne tempo: `synottip_hard_max_rps` (jediná cesta, ako povoliť tempo nad `synottip_rps`),
@@ -214,5 +214,8 @@ stiahol, sa prestane žiadať a jeho zápasy vypršia (`max_age`) a odrežú sa 
 ponuky počas viacstránkovej dávky ju ukončí ako neúplnú a nič neodstráni. Prvá dávka nového športu (alebo
 po zmazaní stavu zberača) žiada iba statické `GAME_IDS`, resp. hlavný trh; úplná je až ďalšia. Nové typy
 trhov a športy bez ľudského mena v `mapping.SPORTS` sú v kontrakte bez `Semantics` a bez športu scannera.
-- Rozdelenie na menšie stránky futbalu (menší `Top` pre ťažký šport) by síce znížilo latenciu jednej požiadavky, ale zvýšilo počet požiadaviek (rozpočet 27 požiadaviek na obeh pri 24 športoch by sa prekročil) a pri p95 5 000 ms brzda regulátora je príznak aj citlivosť regulátora, nie chyba veľkosti stránky. Bez nových sond sa táto zmena neimplementuje; fail-closed je už zaradený (gap v `gaps`, nič sa neodstraňuje).
+- Stránka má 100 zápasov (`synottip_page_size`): pri 200 trvala stránka futbalu so všetkými typmi 2,6–3,6 s (7,3 MB;
+  pasívne CDP 30. 11. 2026, ostatné športy < 0,75 s), takže p95 okna regulátora (15 % požiadaviek = futbal) padalo do
+  koša 5 000 ms nad brzdu 1,8 × baseline a tempo uviazlo na podlahe 0,25/s. Futbal má teraz 8 strán namiesto 4
+  (31 namiesto 27 požiadaviek na obeh), strop `synottip_rps`/`hard_max` sa nemení.
 LIVE sa nezbiera; pôvodný LIVE hub zostáva na vetve.

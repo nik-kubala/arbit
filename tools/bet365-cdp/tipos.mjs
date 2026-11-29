@@ -10,7 +10,7 @@
 // Keď API prestane kľúč prijímať, stránka sa načíta znova; po troch takých pokusoch za sebou zber 30 min stojí.
 //   zoznam športu: GetWebStandardEvents {CategoryID, [From, To,] Top, Skip, GameIds} -> zápasy športu s trhmi naraz
 //     Tipos: jedna požiadavka Top 1000 s From/To (pôvodné správanie).
-//     Synottip: stránkuje sa (Top = synottip_page_size, predvolene 200, Skip += počet zápasov stránky, najviac
+//     Synottip: stránkuje sa (Top = synottip_page_size, predvolene 100, Skip += počet zápasov stránky, najviac
 //     synottip_max_pages = 20 strán) a From/To sa NEposiela, lebo ho nemá ani natívna požiadavka stránky
 //     (archív synottip.js:30). Športy z dôkazov (archív nike-synottip-scraper: SPORTS). GameIds = doložené
 //     GAME_IDS (hlavný trh športu, napr. 19, v AvailableGames nie je) ∪ AvailableGames (pole 2) z posledného
@@ -226,8 +226,10 @@ export class TiposCollector {
     // tam predvolene Top 500 / 6 strán). Tipos ostáva na jednej požiadavke Top 1000 ako doteraz.
     // Synottip: stránkovanie, obnova relácie po 401 a katalóg športov.
     this.renewable = k === 'synottip';
-    // Synottip so všetkými typmi trhov: futbal 500 zápasov = 16,5 MB (29. 11. 2026), preto 200 na stránku (~6,6 MB).
-    this.pageSize = this.paged ? Math.min(1000, Math.max(1, Number(c.synottip_page_size) || 200)) : 1000;
+    // Synottip so všetkými typmi trhov: futbal 500 zápasov = 16,5 MB (29. 11. 2026). 100 na stránku: pri 200 trvala
+    // stránka futbalu 2,6–3,6 s (7,3 MB, pasívne CDP 30. 11. 2026), čo 15 % požiadaviek obehu posúvalo nad latenčnú
+    // brzdu regulátora (p95 > 1,8 × baseline) a tempo uviazlo na 0,25/s.
+    this.pageSize = this.paged ? Math.min(1000, Math.max(1, Number(c.synottip_page_size) || 100)) : 1000;
     this.maxPages = this.paged ? Math.min(30, Math.max(1, Number(c.synottip_max_pages) || 20)) : 1;
     this.blockedUntil = Number(st.blockedUntil) || 0;
     // tri načítania stránky po sebe skončili odmietnutým kľúčom -> 30 min stáť

@@ -112,7 +112,7 @@ dvakrát pribrzdil pre latenciu (p95 5 000 ms; 0,75 → 0,56 → 0,42/s), úspe�
 
 - Tempo bez blokovania stránkou nad 1 req/s – neoverené; kľúč z vlastnej prevádzky stránky je overený naživo (29. 11. 2026).
 - `UnpaginatedEventCount` sedí s počtom zápasov v dávke (255/255 úplných dávok 29. 11. 2026) – ostáva hornou hranicou.
-- Stránka 200 zápasov futbalu so všetkými typmi je pod stropom 16 MB odpovede (merané: 500 zápasov = 16,5 MB).
+- Stránka 100 zápasov futbalu so všetkými typmi je pod stropom 16 MB odpovede (merané: 200 zápasov = 7,3 MB, 500 = 16,5 MB).
 - `max_age = 360 s` postačuje: obnova každého športu 45–55 s, jednotlivo max 111 s.
 
 ## Obmedzenia a zostávajúca práca

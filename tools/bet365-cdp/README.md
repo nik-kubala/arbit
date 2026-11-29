@@ -36,7 +36,7 @@ a tempo/prekrytie jednotlivých zberačov: `nike_rps`, `nike_round_sec`, `nike_h
 `tipsport_sports`, `chance_rps`, `chance_from`, `chance_goal_sec`, `tipos_*`/`synottip_*`
 (`_rps`, `_list_sec`, `_hours`, `_sports`, `_full`, `_details`), `stake_rps`, `stake_disc_sec`, `stake_light_sec`,
 `stake_full_sec`, `stake_all_sec`, `stake_full_batch`, `stake_pages`, `stake_sports`, `synottip_page_size`
-(predvolene 200), `synottip_max_pages` (20; Synottip berie športy z katalógu stránky a žiada všetky ponúkané typy
+(predvolene 100), `synottip_max_pages` (20; Synottip berie športy z katalógu stránky a žiada všetky ponúkané typy
 trhov – `surebet/bookmakers/synottip/INTEGRATION.md`), `tipsport_bulk_views` (výslovný zoznam experimentálnych `matchView`; predvolene vypnuté),
 `tipsport_bulk_sec` (120), `nike_menus` (záložný zoznam menu, keď `init-data/portal` zlyhá).
 
