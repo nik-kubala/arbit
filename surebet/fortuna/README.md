@@ -33,10 +33,26 @@ Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z ver
    - **detail** `fixture/{id}/markets` – všetky trhy zápasu, nahradí celú sadu (PRE-MATCH overené: 166, 214
      aj 1 704 trhov); pri 404/neplatnej odpovedi automatický prechod na prehľad,
    - **prehľad** `fixtures/markets/overview?fixtureIds=a,b,…` – hlavné trhy viacerých zápasov jednou
-     požiadavkou (`FORTUNA_OVERVIEW_BATCH`). Popri detailoch beží až od dávky 5 (pri dávke 2 a preťažení
-     bench ukázal horšiu čerstvosť). Je autoritatívny pre trhy z prehľadu a pre jednočiarové typy,
-     ktoré prehľad pozná (zmena čiary = nové ID, chýbajúci trh hneď zmizne); ostatné trhy z detailu
-     ostanú so svojím časom a vypadnú vekom. Starší detail neprepíše novší prehľad.
+     požiadavkou (`FORTUNA_OVERVIEW_BATCH`). Ako hlavný kanál (mód overview / fallback po 404 detailu)
+     je autoritatívny pre trhy z prehľadu a pre jednočiarové typy, ktoré prehľad pozná (zmena čiary
+     = nové ID, chýbajúci trh hneď zmizne); ostatné trhy z detailu ostanú so svojím časom a vypadnú
+     vekom. Starší detail neprepíše novší prehľad.
+   - **typovaný vedľajší prehľad** `fixtures/markets/overview?fixtureIds=…&marketTypeIds=…` – popri
+     detailoch (`FORTUNA_SIDE_BATCH`, overené dávky 10/20/50 na webe) žiadané len typy z codebooku
+     `GET /offer/markets/api/v1_0/codebook/sport/{sportId}/overview-market-types?timeFilter=all`
+     (štruktúrna úloha na šport s PREMATCH zápasom, obnova `FORTUNA_CODEBOOK_TTL` 6 h; futbal 13 typov,
+     hokej 12, tenis 8). `marketTypeIds` je zoradená únia typov športov dávky, najviac
+     `FORTUNA_SIDE_TYPE_CAP` (64) typov – zápas, ktorého šport by strop prekročil, sa do dávky nepridá
+     a bez úspešného codebooku vedľajší kanál nemá (detail beží ďalej, zlyhanie nerozbije cyklus).
+     Zlúčenie je **aditívne**: nahradia sa len vrátené trhy podľa ID (kurzy, výsledky, čas = koniec
+     odpovede, endpoint overview), chýbajúci trh sa nikdy nemaže – typovaný prehľad má na zápas
+     deterministický strop (~3 línie na typ), takže absencia nič nehovorí. Fixture-level `markets_at`
+     (čas detailu) ani `detail_at` sa vedľajším kanálom neobnovujú: export a úplnosť stále viažu detail,
+     obnovené trhy nesú vlastný čas a `max_age` = 2 × max(60 s, interval prehľadu ich pásma).
+     Simulácia (`schedsim --bands 67,285,198,1114 --hours 2`, 4 req/s): hlavné trhy (min detail/side)
+     p50/p95 12,6/25,7 s v pásme <1 h, 26/51 s 1–6 h, 70/144 s 6–24 h a 252/485 s >24 h namiesto
+     474/916 s samotného detailu; detailové veky sú o ~5 % horšie (side kanál berie ~4 % kapacity,
+     dopyt zostáva v rozpočte).
    Ak dávka vynechá zápas, ten sa hneď overí samostatne; dávka sa zmenší na polovicu, len keď samostatná
    požiadavka zápas vráti (zmiznutý zápas dávku nezmenší, spustí obnovu zoznamu turnaja).
 5. Plánovač (`run_cycle`): trvalý pool `FORTUNA_WORKERS` vlákien, posuvné okno bez bariér, jedna fronta

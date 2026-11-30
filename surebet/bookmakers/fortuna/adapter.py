@@ -351,7 +351,8 @@ def build() -> FortunaAdapter:
         mode=config.FORTUNA_MODE, markets=config.FORTUNA_MARKETS, sports=sport_ids(config.FORTUNA_SPORTS),
         tournaments=tuple(config.FORTUNA_TOURNAMENTS), overview_batch=config.FORTUNA_OVERVIEW_BATCH,
         workers=config.FORTUNA_WORKERS, overview_refresh=config.FORTUNA_OVERVIEW_REFRESH,
-        adaptive=config.FORTUNA_ADAPTIVE))
+        side_batch=config.FORTUNA_SIDE_BATCH, side_type_cap=config.FORTUNA_SIDE_TYPE_CAP,
+        codebook_ttl=config.FORTUNA_CODEBOOK_TTL, adaptive=config.FORTUNA_ADAPTIVE))
     live = None
     if config.FORTUNA_LIVE:
         from ...fortuna.live import FortunaLive, LiveSync
