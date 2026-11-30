@@ -235,9 +235,18 @@ class FortunaAdapter(Adapter):
         if hit is not None and hit[0] == token:
             return hit[1]
 
+        detail_end = view.detail_at + ages["detail"] if view.detail_at is not None else None
+        detail_ids = view.detail_ids
+
         def market_time(m):
             at = m.received_at if m.received_at and m.received_at > 0 else None
-            return at, ages.get(m.endpoint, ages["detail"])
+            age = ages.get(m.endpoint, ages["detail"])
+            if m.endpoint == "overview" and at is not None and detail_end is not None and m.id in detail_ids:
+                # typovaný prehľad môže trh v ďalšej dávke vynechať (strop trhov na zápas), preto novšie
+                # potvrdenie nesmie skrátiť platnosť, ktorú trhu dal posledný detail; trh, ktorý detail
+                # nepotvrdil, má iba platnosť svojho kanála – žiadne predĺženie nad pôvodné limity
+                age = max(age, detail_end - at)
+            return at, age
 
         out = map_fixture(view.fixture, view.league, view.markets, live=False, confirmed_at=view.markets_at,
                           max_age=ages["detail"], complete=view.detail_at is not None, market_time=market_time)
@@ -351,7 +360,8 @@ def build() -> FortunaAdapter:
         mode=config.FORTUNA_MODE, markets=config.FORTUNA_MARKETS, sports=sport_ids(config.FORTUNA_SPORTS),
         tournaments=tuple(config.FORTUNA_TOURNAMENTS), overview_batch=config.FORTUNA_OVERVIEW_BATCH,
         workers=config.FORTUNA_WORKERS, overview_refresh=config.FORTUNA_OVERVIEW_REFRESH,
-        adaptive=config.FORTUNA_ADAPTIVE))
+        side_batch=config.FORTUNA_SIDE_BATCH, side_type_cap=config.FORTUNA_SIDE_TYPE_CAP,
+        codebook_ttl=config.FORTUNA_CODEBOOK_TTL, adaptive=config.FORTUNA_ADAPTIVE))
     live = None
     if config.FORTUNA_LIVE:
         from ...fortuna.live import FortunaLive, LiveSync
