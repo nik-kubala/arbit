@@ -682,7 +682,7 @@ def build() -> TiposAdapter:
     def http(lane: str, timeout: float) -> PoliteHTTP:
         live = lane == "live"
         return PoliteHTTP(api.BASE, api.HEADERS, name="tipos", min_interval=config.TIPOS_MIN_INTERVAL, lane=lane,
-                          timeout=timeout, max_in_flight=1, redirects=False,   # údržba = 302 na blog, nie API
+                          timeout=timeout, max_in_flight=1, redirects=False,   # 3xx = brána prístupu, fail closed
                           rate_initial_rps=(config.TIPOS_LIVE_INITIAL_RPS if live else config.TIPOS_INITIAL_RPS),
                           rate_adaptive_ceiling_rps=(config.TIPOS_LIVE_ADAPTIVE_CEILING_RPS if live
                                                      else config.TIPOS_ADAPTIVE_CEILING_RPS),

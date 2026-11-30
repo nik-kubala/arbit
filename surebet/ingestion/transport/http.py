@@ -11,7 +11,10 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
 - výsledok vždy `Result`: úspech s dátami (aj prázdny zoznam) je iné než zlyhanie,
 - 429/503: rešpektuje Retry-After (sekundy aj HTTP dátum), inak exponenciálny backoff s jitterom,
 - 401/403/407 a explicitná HTTP výzva (`CF-Mitigated: challenge`): fail closed, zdroj sa do reštartu nepýta,
-- natívna serverová jednotka s `SUREBET_NATIVE_STOP_FILE`: 401/403/407/429/výzva zastavia zdroj aj po reštarte,
+- `redirects=False` (API, ktoré nikdy legitímne nepresmerováva): 3xx je brána prístupu (napr. presmerovanie
+  na offline/údržbu len pre našu IP) a správa sa ako 401/403 – fail closed, presmerovanie sa nesleduje,
+- natívna serverová jednotka s `SUREBET_NATIVE_STOP_FILE`: 401/403/407/429/výzva (aj 3xx pri `redirects=False`)
+  zastavia zdroj aj po reštarte,
 - adaptívne tempo (`transport/rate.py`): bez explicitného envelope sa nezvyšuje (latencia ho môže spomaliť);
   s ním rastie len pri zdravých tlakových oknách a spomaľuje pri chybách/latencii, stav a backoff ukladá podľa zdroja a pruhu,
 - pauza sa kontroluje aj po čakaní v limiteri (požiadavky čakajúce vo fronte po 429 už neodídu),
@@ -132,7 +135,7 @@ class PoliteHTTP:
                  redirects: bool = True):
         self.base, self.name = base.rstrip("/"), name
         self.min_interval, self.lane, self.timeout, self.block_pause = min_interval, lane, timeout, block_pause
-        self._redirects = {} if redirects else {"allow_redirects": False}   # False: 3xx je zlyhanie (údržba)
+        self._redirects = {} if redirects else {"allow_redirects": False}   # False: 3xx = brána prístupu, fail closed
         self.max_in_flight = max(1, int(max_in_flight))
         self.max_bytes, self.adaptive = max_bytes, adaptive
         self.max_interval = max(max_interval, min_interval)
@@ -376,14 +379,17 @@ class PoliteHTTP:
             self._record(endpoint, "not_found", started, finished, 0, 0, status)
             self.rate.observe(started, "other", kind, demand)
             return Result(False, status, None, "not_found", finished - started, started, finished)
-        if status in (401, 403, 407, 429) and self._stop_file is not None:
-            self._stop_access(f"HTTP {status}")
+        # API s redirects=False legitímne nepresmerováva: 3xx (offline/údržba len pre túto IP) = brána prístupu
+        gate = bool(self._redirects) and 300 <= status < 400
+        where = f" presmerovanie -> {_where(headers.get('Location'))}" if gate else ""
+        if (gate or status in (401, 403, 407, 429)) and self._stop_file is not None:
+            self._stop_access(f"HTTP {status}{where}")
             self._record(endpoint, "blocked", started, finished, 0, 0, status)
             self.rate.observe(started, "restricted", kind, demand)
             return Result(False, status, None, "blocked", finished - started, started, finished)
-        if status in (401, 403, 407):        # odmietnutie prístupu = fail closed, žiadne ďalšie pokusy
-            self.last_error = f"blocked {status}"
-            self.pause_reason = f"HTTP {status} – zastavené"
+        if gate or status in (401, 403, 407):  # odmietnutie prístupu = fail closed, žiadne ďalšie pokusy
+            self.last_error = f"blocked {status}{where}"
+            self.pause_reason = f"HTTP {status}{where} – zastavené"
             self._terminal = True
             self._record(endpoint, "blocked", started, finished, 0, 0, status)
             self.rate.observe(started, "restricted", kind, demand)
@@ -405,7 +411,6 @@ class PoliteHTTP:
             self._pause(max(wait, 1.0), f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
             return Result(False, status, None, "rate_limited", finished - started, started, finished)
         return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started,
-                          f"presmerovanie -> {_where(headers.get('Location'))}" if 300 <= status < 400 else "",
                           kind=kind, demand=demand)
 
     def _ok(self, r, endpoint: str, started: float, kind: str, demand: bool) -> Result:

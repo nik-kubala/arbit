@@ -14,11 +14,14 @@ import copy
 import functools
 import gzip
 import json
+import os
+import tempfile
 import threading
 import time
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import websocket
 
@@ -1351,19 +1354,37 @@ def test_client_protocol_and_http_post():
                           rate_wait=lambda k, i: None, **kw)
         return api.TiposClient(http), s
 
-    # údržba 30. 11. 2026: API 302 na blog.etipos.sk; presmerovanie sa nesleduje, je to dočasné zlyhanie
-    # (nie blokovanie) a po skončení údržby ďalší prechod normálne získa token aj ponuku
-    c, s = client([Resp(302, headers={"Location": "https://blog.etipos.sk/odstavka-pracujeme-na-vylepseniach/?x=1"}),
-                   Resp(200, {"Result": 1, "Token": "t1"}), Resp(200, dict(_load("categories")["response"]))],
-                  redirects=False)
-    try:
-        c.categories()
-        raise AssertionError("presmerovanie musí byť chyba")
-    except api.ApiError as e:
-        assert not e.blocked and not e.paused and s.kw == [{"allow_redirects": False}]
-    err = c.http.stats()["last_error"]
-    assert err == "http_302 presmerovanie -> blog.etipos.sk/odstavka-pracujeme-na-vylepseniach/", err
-    assert len(c.categories()[0]) == 38 and c.http.stats()["consecutive_failures"] == 0
+    # 30. 11. 2026: API (aj tipkurz/tipkurzm) pre IP servera 302 -> offline.etipos.sk -> blog „odstávka“, hoci zo
+    # slovenskej mobilnej IP web súčasne fungoval -> brána prístupu: presmerovanie sa nesleduje, zdroj je fail closed
+    # a ďalšia požiadavka už neodíde (žiadne skúšanie dookola)
+    c, s = client([Resp(302, headers={"Location": "https://offline.etipos.sk"}),
+                   Resp(200, {"Result": 1, "Token": "t1"})], redirects=False)
+    for _ in range(2):
+        try:
+            c.categories()
+            raise AssertionError("presmerovanie musí byť blokovanie")
+        except api.ApiError as e:
+            assert e.blocked and not e.paused, e
+    st = c.http.stats()
+    assert s.kw == [{"allow_redirects": False}] and len(s.script) == 1, (s.kw, s.script)
+    assert st["terminal"] and st["last_error"] == "blocked 302 presmerovanie -> offline.etipos.sk", st
+    # natívna jednotka so STOP súborom: marker prežije reštart, nový klient sa nepýta vôbec
+    with tempfile.TemporaryDirectory() as tmp:
+        marker = Path(tmp) / "ACCESS-STOP"
+        with patch.dict(os.environ, {"SUREBET_NATIVE_STOP_FILE": str(marker)}):
+            c, s = client([Resp(302, headers={"Location": "https://offline.etipos.sk/x?t=1"})], redirects=False)
+            try:
+                c.categories()
+                raise AssertionError("presmerovanie musí byť blokovanie")
+            except api.ApiError as e:
+                assert e.blocked
+            assert marker.read_text() == "HTTP 302 presmerovanie -> offline.etipos.sk/x\n", marker.read_text()
+            c, s = client([Resp(200, {"Result": 1, "Token": "t1"})], redirects=False)
+            try:
+                c.categories()
+                raise AssertionError("STOP marker musí zastaviť nový proces")
+            except api.ApiError as e:
+                assert e.blocked and s.calls == [], s.calls
 
     cats = _load("categories")["response"]
     c, s = client([Resp(200, {"Result": 1, "Token": "t1"}), Resp(200, dict(cats)),
