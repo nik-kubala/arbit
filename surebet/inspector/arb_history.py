@@ -16,10 +16,18 @@ import shutil
 import sqlite3
 import threading
 import time
+import zlib
 
 log = logging.getLogger("surebet.inspector")
 PRUNE_SEC = 60.0
 PAGE_MAX = 1000
+LEVEL = 6
+
+
+def _decode(data) -> dict:
+    """Záznam je zlib-komprimovaný JSON (≈5× menší); staršie riadky boli čistý text."""
+    return json.loads(zlib.decompress(data) if isinstance(data, bytes) else data)
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, started REAL NOT NULL, ended REAL, updated REAL NOT NULL,
@@ -83,8 +91,9 @@ class ArbHistory:
                          profile["version"], profile["digest"], meta["config_revision"], meta["input"]["seq"],
                          meta["input"]["digest"], int(bool(rec["identity_verified"])),
                          int(bool(rec["identity_provisional"])), rec["profit"], rec.get("best_profit"),
-                         rec.get("reason"), json.dumps({**rec, "score": rating.get("score"), "meta": meta},
-                                                       ensure_ascii=False, separators=(",", ":"), default=str)))
+                         rec.get("reason"), zlib.compress(json.dumps(
+                             {**rec, "score": rating.get("score"), "meta": meta}, ensure_ascii=False,
+                             separators=(",", ":"), default=str).encode(), LEVEL)))
         try:
             with self._lock:
                 self._con.execute("BEGIN")
@@ -167,7 +176,7 @@ class ArbHistory:
         sql += " ORDER BY last DESC LIMIT ?"
         with self._lock:
             rows = self._con.execute(sql, args + [max(1, min(limit, PAGE_MAX))]).fetchall()
-        return [json.loads(r[0]) for r in rows]
+        return [_decode(r[0]) for r in rows]
 
     def runs(self, limit: int = 20) -> list[dict]:
         with self._lock:
