@@ -90,6 +90,25 @@ dvakrát pribrzdil pre latenciu (p95 5 000 ms; 0,75 → 0,56 → 0,42/s), úspe�
 / 833 MiB, inspector 85,7 % / 1 659 MiB, scanner 98,2 % / 2 168 MiB, automat 5,6 % / 124 MiB, prehliadač 72,3 % /
 1 289 MiB. Cyklus scannera p50 3,68 s, p95 5,07 s.
 
+## Produkčné overenie 30. 11. 2026 (stránka 100, E-športy, proxmox2)
+
+Do 00:37 regulátor tempa uviazol na podlahe 0,25/s: siedmy raz za sebou brzdil pre latenciu (p95 okna 5 000 ms),
+lebo prvé dve stránky futbalu po 200 zápasoch trvali 2,6–3,6 s (7,3/6,7 MB, pasívne CDP Network) a tvorili > 5 %
+požiadaviek okna. Obeh všetkých 24 športov trval ~110 s (pasívne CDP: prvá stránka futbalu 00:19:12, 00:21:03,
+00:22:53). Nasadené `c6c4d6f` (automat + brána, 00:37:19): stránka 100 zápasov, `E-športy` → `esports`.
+Prvá stránka futbalu má stále TTFB 1,4–2,2 s (výpočet celej kategórie na serveri, nezávislý od `Top`); ďalšie
+stránky 0,2–0,9 s. Regulátor potom dvakrát rástol (`healthy_recovery` 0,25 → 0,29 → 0,33/s, 00:52 a 01:07).
+
+| Metrika (01:13–01:23, 600 s) | Hodnota |
+|---|---|
+| Športy / súťaže / zápasy (scanner športy) | 24 / 268 / 1 339 (8: soccer, icehockey, tennis, basketball, handball, volleyball, tabletennis, esports) |
+| Trhy / výbery | 94 728 / 355 528 |
+| Úplné / neúplné zápasy (Inspector) | 1 326 / 11 (99,2 %) |
+| Úplné dávky zoznamov | 152 / 152 (futbal 6/6, 8 strán) |
+| Obnova každého športu | p50 95,3 s, max 98,4 s pri 0,29–0,33 požiadavky/s |
+| Vek trhov v bráne (`confirmed_at`, 01:24) | < 30 s 39 049 · < 120 s 55 614 · ≥ 360 s 65 (držané trhy 2 zápasov) |
+| CPU / pamäť (600 s do 01:07) | automat 4,9 % / 124 MiB, prehliadač 73,8 % / 1 237 MiB, brána 21,4 % / 619 MiB, inspector 85,7 % / 1 505 MiB, scanner 98,8 % / 2 194 MiB |
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
@@ -113,12 +132,12 @@ dvakrát pribrzdil pre latenciu (p95 5 000 ms; 0,75 → 0,56 → 0,42/s), úspe�
 - Tempo bez blokovania stránkou nad 1 req/s – neoverené; kľúč z vlastnej prevádzky stránky je overený naživo (29. 11. 2026).
 - `UnpaginatedEventCount` sedí s počtom zápasov v dávke (255/255 úplných dávok 29. 11. 2026) – ostáva hornou hranicou.
 - Stránka 100 zápasov futbalu so všetkými typmi je pod stropom 16 MB odpovede (merané: 200 zápasov = 7,3 MB, 500 = 16,5 MB).
-- `max_age = 360 s` postačuje: obnova každého športu 45–55 s, jednotlivo max 111 s.
+- `max_age = 360 s` postačuje: obnova každého športu 45–98 s podľa tempa regulátora (0,33–0,56/s).
 
 ## Obmedzenia a zostávajúca práca
 
-PREMATCH zber je v prevádzke a úplnosť ponuky je zmeraná (sekcia „úplnosť ponuky“). Obmedzenia: obnova každého
-športu 45–55 s pri 0,42–0,75 požiadavky/s (predtým ~12 s pre 8 športov s časťou trhov); veľké stránky futbalu
-(~6,6 MB) dvíhajú latenciu a regulátor preto tempo znižuje – pri ďalšom spomalení sa obnova predĺži úmerne.
-Prvá dávka nového športu je neúplná, zápasy športov bez ľudského mena v `mapping.SPORTS` idú do kontraktu bez
-športu scannera a nové typy trhov sú bez `Semantics`. LIVE sa nezbiera.
+PREMATCH zber je v prevádzke a úplnosť ponuky je zmeraná. Obmedzenia: obnova každého športu je viazaná na tempo
+regulátora (95 s pri 0,33/s, 55 s pri 0,56/s); prvá stránka futbalu (TTFB 1,4–2,2 s) môže p95 okna opäť posunúť nad
+latenčnú brzdu, takže rast tempa nie je zaručený. Prvá dávka nového športu je neúplná; 16 športov bez kľúča
+scannera ide do kontraktu bez športu scannera a nové typy trhov sú bez `Semantics`. 11 zápasov (Americký futbal,
+Box) má typy trhov, ktoré šport neohlasuje v `AvailableGames`. LIVE sa nezbiera.
