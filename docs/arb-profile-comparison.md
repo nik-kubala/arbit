@@ -116,6 +116,21 @@ Chýbajúca metrika je pauza, nie nula. Rozpočet CPU tieňa je podiel jedného 
 50 %, nastaviteľné v Inspectore). Vynechaný vstup je medzera s dôvodom (`pause`, `budget`, `error`); pri pauze sa
 aktívne príležitosti B ukončia ako prerušené. Fronta nie je: B po pauze spracuje najnovší vstup.
 
+## Overenie na uložených produkčných snímkach
+
+Tri snímky proxmox2 z 29. 11. 2026 (`compare_replay run`, min. zisk −3 %, súčet za snímky; A = aktuálne pravidlá):
+
+| B | Príležitosti oba / len A / len B | Páry oba / len A / len B | Príčiny rozdielov príležitostí | Overené páry A / B (TP/FP) | Úplnosť neoverených A / B |
+|---|---|---|---|---|---|
+| rovnaký profil | 316 / 0 / 0 | 7 990 / 0 / 0 | – | 490/0 / 490/0 | 69,8 % / 69,8 % |
+| c5cc0ed | 137 / 179 / 5 | 2 205 / 5 785 / 9 | iný zápis mien 171, skrátený názov 152, zloženie skupiny 57, kotva 6, poradie strán 1 | 490/0 / 490/0 | 69,8 % / 19,6 % |
+| len `spelling_tolerance` vypnuté | 145 / 171 / 0 | 2 946 / 5 044 / 0 | iný zápis mien 171, zloženie skupiny 93 | 490/0 / 490/0 | 69,8 % / 27,0 % |
+| neoverené od 90 % | 98 / 218 / 0 | 493 / 7 497 / 0 | prah istoty 218 | 490/0 / 490/0 | 69,8 % / 6,0 % |
+
+Overené skupiny (169/161/160) sú vo všetkých variantoch rovnaké: na týchto snímkach `spelling_tolerance`
+nemení skupiny, z ktorých publikuje scanner. Žiadny variant nemal chybný štítok (všetky FP = 0), takže presnosť
+tu profily nerozlišuje; líšia sa úplnosťou. Výsledky: `surebet-scanner-evidence/arb-ab-compare-20261130/replay/`.
+
 ## Offline náhrada
 
 Keď server nemá kapacitu na nepretržité porovnanie:
