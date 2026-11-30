@@ -113,7 +113,7 @@ vstupom rozhodne `compare.ShadowGuard`, prísnejšia ako STOP prevádzkového zb
 | oneskorenie A | > 60 s | – | – |
 
 Chýbajúca metrika je pauza, nie nula. Rozpočet CPU tieňa je podiel jedného jadra v 5-min okne (predvolene
-50 %, nastaviteľné v Inspectore). Vynechaný vstup je medzera s dôvodom (`pause`, `budget`, `error`); pri pauze sa
+20 %, nastaviteľné v Inspectore). Vynechaný vstup je medzera s dôvodom (`pause`, `budget`, `error`); pri pauze sa
 aktívne príležitosti B ukončia ako prerušené. Fronta nie je: B po pauze spracuje najnovší vstup.
 
 ## Overenie na uložených produkčných snímkach
@@ -130,6 +130,42 @@ Tri snímky proxmox2 z 29. 11. 2026 (`compare_replay run`, min. zisk −3 %, sú
 Overené skupiny (169/161/160) sú vo všetkých variantoch rovnaké: na týchto snímkach `spelling_tolerance`
 nemení skupiny, z ktorých publikuje scanner. Žiadny variant nemal chybný štítok (všetky FP = 0), takže presnosť
 tu profily nerozlišuje; líšia sa úplnosťou. Výsledky: `surebet-scanner-evidence/arb-ab-compare-20261130/replay/`.
+
+## Meranie na proxmox2 (30. 11. 2026)
+
+Okná po 10 min (vzorka každých 10 s; `ab-measure.py` v `surebet-scanner-evidence/arb-ab-compare-20261130/`),
+hľadanie arbitráže beží, 6 jadier. Od 12:19 Tipos vracal `invalid_json` (výpadok na strane stávkovky, nie
+zmena tohto vydania), preto sú merania v dvoch skupinách a porovnávajú sa len v rámci skupiny.
+
+| Fáza | Tipos | Inspector CPU / RSS max | Perióda dráhy A | B: pokrytie, CPU | CPU PSI priemer / max | Scanner cyklus p50 / p95 |
+|---|---|---|---|---|---|---|
+| P0 starý kód (10b6b7e), len A | áno | 90,4 % / 2 000 MiB | – | – | 5,23 / 8,72 % | 4,58 / 7,46 s |
+| P1 nový kód, porovnanie vypnuté | áno | 88,5 % / 1 588 MiB | 11,2 s | – | 5,06 / 10,33 % | 3,51 / 4,71 s |
+| P2 A + B rovnaký profil, strop 50 % | áno | 104,0 % / 1 668 MiB | 15,8 s | 98 %, 0,35 jadra | 5,66 / 10,01 % | 3,81 / 5,68 s |
+| P3 A + B c5cc0ed, strop 50 %, min. −3 % | áno | 104,0 % / 1 877 MiB | 17 s | 0,30 jadra | 5,84 / 10,08 % | 3,96 / 5,72 s |
+| P6 nový kód, porovnanie vypnuté | nie | 72,3 % / 1 380 MiB | 8,3 s | – | 3,99 / 6,49 % | 2,98 / 4,04 s |
+| P5 A + B c5cc0ed, strop 20 %, min. −3 % | nie | 96,5 % / 1 384 MiB | 9,2 s | 56 %, 0,19 jadra | 4,39 / 6,90 % | 3,01 / 3,85 s |
+| P4 A + B c5cc0ed, strop 50 %, min. −3 % | nie | 104,6 % / 1 262 MiB | 9,5 s | 99 %, 0,34 jadra | 4,74 / 7,35 % | 3,07 / 3,92 s |
+
+Vo všetkých fázach: MemAvailable ≥ 18,1 GiB, pamäťový PSI 0, swap 0, žiadny reštart služieb, stráž tieňa
+nepozastavila B ani raz (pauzu overujú len testy). RSS Inspectora rastie s dobou behu od reštartu, porovnateľná je
+zmena RSS počas výpočtu B: p95 13–16 MB. Scanner beží na jednom jadre (~98 %, s výpadkom Tiposu ~81 %) a jeho
+cyklus kolísal medzi oknami viac (P0 vs. P1 bez zmeny záťaže: p95 7,46 vs. 4,71 s) ako rozdiel s tieňom.
+
+- **Réžia:** strop 20 % = B spracuje ~55 % vstupov za ~0,2 jadra, perióda A +11 %. Strop 50 % = B takmer každý
+  vstup za ~0,35 jadra, perióda A +15 % pri ľahšej záťaži a +41 % pri plnej (A sa nespomalí, len sa obnovuje
+  zriedkavejšie, lebo B beží v tom istom vlákne po A). Oneskorenie výsledku A od snímky sa nemení.
+- **Rovnaké profily naživo (P2):** 43 spoločných vstupov, 2 936 párov zápasov v oboch, 0 rozdielov.
+- **c5cc0ed naživo (P4, priemer na spoločný vstup):** príležitosti oba 15,1 / len A 7,5 / len B 2,1; páry oba 771 /
+  len A 702 / len B 13. Úplnosť proti štítkom A 67,7 % vs. B 31,5 %, presnosť oboch 100 % (0 chybných párov).
+  Príčiny rozdielov príležitostí: skrátený názov tímu, svedok blokuje skupinu, nepriamo zloženie skupiny; žiadny
+  nevysvetlený rozdiel.
+- **História:** pri min. zisku −3 % a Tipose ~1 600 výskytov za 23 min; textový záznam 3,5 KB, komprimovaný 1,5 KB
+  (≈ 6 MB/h). Pri predvolenom min. zisku vznikali len štatistiky behov. Strop 256 MB a 7 dní platí.
+
+Záver: nepretržité porovnanie je na proxmox2 prakticky použiteľné so stropom **0,2 jadra** (predvolené po zapnutí).
+Strop 0,5 sa hodí na krátke cielené porovnania. Pri vyššej záťaži stráž tieň pozastaví, ešte pred STOP zberu.
+Merané počas dňa, spolu ~70 min a počas výpadku Tiposu; dlhodobý (hodiny/dni) beh overený nie je.
 
 ## Offline náhrada
 

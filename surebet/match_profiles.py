@@ -53,7 +53,8 @@ PRESETS: dict[str, tuple[str, dict]] = {
     "verified_only": ("Iba overené zápasy", {"diagnostic": False}),
     "strict90": ("Neoverené až od istoty 90 %", {"min_confidence": 90}),
 }
-COMPARE_DEFAULT = {"enabled": False, "max_cpu_share": 0.5}
+# 0,2 jadra = odporúčaný strop z merania na proxmox2 (30. 11. 2026, docs/arb-profile-comparison.md)
+COMPARE_DEFAULT = {"enabled": False, "max_cpu_share": 0.2}
 
 
 def normalize(params: dict | None) -> dict:
