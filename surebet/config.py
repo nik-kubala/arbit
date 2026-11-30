@@ -325,6 +325,10 @@ MATCH_STORE_BUSY_MS = int(os.getenv("MATCH_STORE_BUSY_MS", "2000"))   # čakanie
 MATCH_STORE_LINK_DAYS = float(os.getenv("MATCH_STORE_LINK_DAYS", "14"))    # linky/páry po štarte
 MATCH_STORE_ARCHIVE_DAYS = float(os.getenv("MATCH_STORE_ARCHIVE_DAYS", "180"))  # revízie/audit
 MATCH_RULE_VERSION = os.getenv("MATCH_RULE_VERSION", "1")              # zmena = re-evaluácia rozhodnutí
+# 30. 11. 2026: profily párovania A (produkcia: scanner + Inspector) / B (tieň, len Inspector) – surebet/match_profiles.py.
+# Zdieľaný súbor zapisuje iba Inspector; scanner z neho číta produkčný profil (zmena platí bez reštartu) a potvrdzuje
+# ho v susednom `*.scanner.json`. Chýbajúci súbor = predvolený produkčný profil (aktuálne pravidlá).
+MATCH_PROFILES_FILE = os.getenv("MATCH_PROFILES_FILE", "match_profiles.json")
 # VYHODNOTENIE STÁVOK (D5 fáza 3 / WP3.5): rozsahy „šport:rodina“ (napr. tennis:h2h), v ktorých sa kompatibilita
 # pravidiel vynucuje (unverified -> PROVISIONAL, incompatible -> INVALID; rozhoduje settlement.py).
 # Rozsah bez schválenia vlastníka (APPROVALS v surebet/settlement_profiles.py) sa odmietne s varovaním do logu.

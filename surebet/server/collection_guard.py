@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 APPROVAL = Path("/run/surebet-server/live-approved")
+# Prahy STOP prevádzkového zberu; tieňové porovnanie Inspectora (inspector/compare.py) sa pozastaví skôr.
+MIN_AVAILABLE_GIB = 12
+MAX_CPU_PSI = 20.0
+MAX_MEMORY_PSI = 1.0
 
 
 class Sample(NamedTuple):
@@ -41,12 +45,12 @@ def read_sample(proc: Path = Path("/proc")) -> Sample:
 
 
 def stop_reason(sample: Sample, initial_swap: int) -> str | None:
-    if sample.available_kib < 12 * 1024**2:
-        return f"MemAvailable {sample.available_kib / 1024**2:.2f} GiB < 12 GiB"
-    if sample.cpu_some_10 >= 20:
-        return f"CPU PSI some avg10 {sample.cpu_some_10}% ≥ 20%"
-    if sample.memory_some_10 >= 1:
-        return f"memory PSI some avg10 {sample.memory_some_10}% ≥ 1%"
+    if sample.available_kib < MIN_AVAILABLE_GIB * 1024**2:
+        return f"MemAvailable {sample.available_kib / 1024**2:.2f} GiB < {MIN_AVAILABLE_GIB} GiB"
+    if sample.cpu_some_10 >= MAX_CPU_PSI:
+        return f"CPU PSI some avg10 {sample.cpu_some_10}% ≥ {MAX_CPU_PSI:g}%"
+    if sample.memory_some_10 >= MAX_MEMORY_PSI:
+        return f"memory PSI some avg10 {sample.memory_some_10}% ≥ {MAX_MEMORY_PSI:g}%"
     if sample.swap_out != initial_swap:
         return f"swap-out pswpout {initial_swap} → {sample.swap_out}"
     return None

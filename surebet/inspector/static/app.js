@@ -41,6 +41,7 @@ const S = {
   mk: { q: "", f: "all", closed: new Set() }, lower: "hist", raw: null,
   right: "detail", diag: null,
   arb: null, af: { state: "active", mode: "all", min: "", conf: arbConfidencePreference(), sort: "profit" },
+  ab: { dirty: { A: false, B: false }, msg: "", hist: null, histLane: "A", runs: null, explain: null },
   srv: null, ingest: false, odds: { bk: null, q: "", list: null, total: 0, res: null, resMissing: false },
   quality: { win: 60, sort: { key: "bookmaker", dir: 1 }, data: null, model: null,
     hist: null, histErr: null, histFor: null, histAt: 0, histLoading: false, histInflight: false,
@@ -2044,6 +2045,7 @@ function renderDiag() {
 function renderArbShell() {
   $("#app").innerHTML = `<div class="arb"><div class="arb-in">
     <div class="card" id="arbctl"><div class="feed-foot">Načítavam…</div></div>
+    <div class="card" id="arbab"><div id="abhead"></div><div id="abstats"></div></div>
     <div class="ctl" id="arbflt">
       <div class="seg" id="afstate"><button data-v="active">Platné</button><button data-v="invalid">Zaniknuté</button><button data-v="all">Všetky</button></div>
       <div class="seg" id="afmode"><button data-v="all">Všetko</button><button data-v="prematch">PREMATCH</button><button data-v="live">LIVE</button></div>
@@ -2089,6 +2091,71 @@ function renderArbShell() {
       S.arb = r.data.state;
     }
     renderArbBody();
+  });
+  const ab = $("#arbab");
+  ab.addEventListener("input", (e) => { const ed = e.target.closest("[data-editor]"); if (ed) S.ab.dirty[ed.dataset.editor] = true; });
+  ab.addEventListener("change", (e) => {
+    const sel = e.target.closest("select[data-preset]");
+    if (!sel || !sel.value) return;
+    const lane = sel.dataset.preset, p = S.arb.profiles.presets[sel.value];
+    const ed = $(`[data-editor="${lane}"]`);
+    ed.querySelector("[data-name]").value = p.name;
+    for (const [k, v] of Object.entries(p.params)) {
+      const f = ed.querySelector(`[data-param="${k}"]`);
+      if (f && !f.disabled) { if (f.type === "checkbox") f.checked = v; else f.value = v; }
+    }
+    S.ab.dirty[lane] = true;
+  });
+  ab.addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-ab]");
+    if (!b || b.disabled) return;
+    const act = b.dataset.ab, lane = b.dataset.lane;
+    const done = (r, ok) => { if (r.data && r.data.state) S.arb = r.data.state; S.ab.msg = ok ? "" : (r.data.error || r.data.message || ((r.data.check || {}).reasons || []).join("; ") || `HTTP ${r.status}`); };
+    b.disabled = true;
+    try {
+      if (act === "toggle") {
+        const on = !S.arb.profiles.state.compare.enabled;
+        if (on && !confirm("Zapnúť tieňový výpočet B? Beží v procese Inspectora po produkčnom výpočte A a spotrebuje CPU (strop nižšie). Pri tlaku na zdroje sa sám pozastaví.")) return;
+        const r = await post("/api/arb/compare", { enabled: on }); done(r, r.status === 200);
+      } else if (act === "share") {
+        const r = await post("/api/arb/compare", { max_cpu_share: Number($("#abshare").value) / 100 }); done(r, r.status === 200);
+      } else if (act === "save") {
+        const ed = $(`[data-editor="${lane}"]`), params = {};
+        for (const f of ed.querySelectorAll("[data-param]")) params[f.dataset.param] = f.type === "checkbox" ? f.checked : Number(f.value);
+        if (lane === "A" && !confirm("Zmeniť produkčný profil A? Mení len Inspector-only (diagnostickú) vrstvu; overenú vrstvu scannera mení iba povýšenie B.")) return;
+        const r = await post("/api/arb/profile", { lane, name: ed.querySelector("[data-name]").value, params, preset: ed.querySelector("select[data-preset]").value || null });
+        done(r, r.status === 200);
+        if (r.status === 200) S.ab.dirty[lane] = false;
+      } else if (act === "reset") {
+        S.ab.dirty[lane] = false;
+      } else if (act === "promote") {
+        const chk = await api("/api/arb/promote");
+        if (!chk.ok) { S.ab.msg = "B sa nedá povýšiť: " + chk.reasons.join("; "); }
+        else if (confirm("Povýšiť profil B na produkciu? Scanner prevezme jeho overenú vrstvu bez reštartu; B dostane doterajšiu produkciu.")) {
+          const r = await post("/api/arb/promote", {}); done(r, r.status === 200);
+        }
+      } else if (act === "rollback") {
+        if (confirm("Vrátiť produkčný profil A pred poslednú zmenu?")) { const r = await post("/api/arb/rollback", {}); done(r, r.status === 200); }
+      } else if (act === "clear") {
+        const lanes = lane === "AB" ? ["A", "B"] : [lane];
+        if (confirm(`Vymazať históriu príležitostí ${lanes.join(" a ")}? Aktívne príležitosti ani výpočet sa nezmenia, štatistiky behov ostávajú.`)) {
+          const r = await post("/api/arb/history/clear", { lanes }); done(r, r.status === 200);
+          S.ab.hist = null;
+        }
+      } else if (act === "hist") {
+        S.ab.histLane = $("#abhlane").value;
+        S.ab.hist = (await api(`/api/arb/history?lane=${S.ab.histLane}&limit=50`)).rows;
+      } else if (act === "runs") {
+        S.ab.runs = (await api("/api/arb/runs?limit=10")).runs;
+      } else if (act === "explain") {
+        const q = b.dataset.kind === "match" ? `kind=match&a=${enc(b.dataset.a)}&b=${enc(b.dataset.b)}` : `kind=opp&sig=${enc(b.dataset.sig)}`;
+        try { S.ab.explain = await api(`/api/arb/explain?${q}`); } catch (err) { S.ab.explain = { error: err.message }; }
+      }
+    } finally {
+      b.disabled = false;
+      renderAB(true);
+      renderArbList();
+    }
   });
   if (S.arb) renderArbBody();
 }
@@ -2168,38 +2235,223 @@ function renderArbStatus() {
   const dtxt = [dph("prematch", "PREMATCH"), dph("live", "LIVE")].filter(Boolean).join("<br>");
   if (dtxt) el.innerHTML += `<div class="note" style="margin-top:6px">Diagnostika párovania – ${dtxt}</div>`;
   if (a.error) el.innerHTML += `<div class="banner bad" style="margin-top:6px">Chyba behu: ${esc(a.error)}</div>`;
+  renderAB(false);
+}
+
+// ------------------------------------------------------------------ porovnanie profilov A/B
+
+const AB_REJECT = { below_threshold: "pod prahom istoty profilu", stamp_changed: "zmena hlavičiek počas výpočtu",
+  native_invalid: "natívna cena už neplatí" };
+const AB_INVALID = { price_change: "zmena kurzu", source_unavailable: "zdroj nedostupný", removed: "zápas zmizol",
+  went_live: "prechod do LIVE", market_removed: "trh odstránený", market_status: "trh pozastavený/uzavretý",
+  selection: "výber nedostupný", expired: "kurz expiroval", too_old: "kurz starší než limit", family: "rodina",
+  evidence_changed: "zmena dôkazov", native_leg: "natívna noha neplatí", below_min_or_rematch: "marža pod minimom / iné párovanie",
+  profile_change: "zmena profilu", shadow_paused: "tieň pozastavený", error: "chyba výpočtu", other: "iné" };
+const fmtN = (v, d = 2) => (v === null || v === undefined || !Number.isFinite(+v)) ? "–" : (+v).toFixed(d);
+const fmtPct = (v) => (v === null || v === undefined) ? "–" : `${(100 * v).toFixed(1)} %`;
+
+function abEditor(lane, prof, schema, presets, enabled) {
+  const fields = Object.entries(schema).map(([k, s]) => {
+    const locked = lane === "A" && s.layer === "verified";
+    const v = prof.params[k];
+    const tip = `${s.label}${s.layer === "verified" ? " – overená vrstva: mení publikáciu scannera" : " – len Inspector"}${locked ? ". V produkcii sa mení iba povýšením overeného B." : ""}`;
+    const input = s.min === null
+      ? `<input type="checkbox" data-param="${k}" ${v ? "checked" : ""} ${locked ? "disabled" : ""}>`
+      : `<input type="number" data-param="${k}" min="${s.min}" max="${s.max}" step="1" value="${esc(v)}" ${locked ? "disabled" : ""} style="width:80px">`;
+    return `<label class="abf${s.layer === "verified" ? " ver" : ""}" title="${esc(tip)}">${input}<span>${esc(s.label)}</span><span class="mono dim">${esc(k)}</span></label>`;
+  }).join("");
+  return `<div data-editor="${lane}">
+    <div class="ctl" style="margin:6px 0"><label class="field">Názov<input data-name value="${esc(prof.name)}" maxlength="80"></label>
+      <label class="field">Predvoľba<select class="sel" data-preset="${lane}"><option value="">(vlastné)</option>${Object.entries(presets).map(([k, p]) => `<option value="${k}" ${prof.preset === k ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label></div>
+    <div class="abfields">${fields}</div>
+    <div class="ctl" style="margin-top:6px"><button class="btn primary" data-ab="save" data-lane="${lane}" ${lane === "B" && !enabled ? 'title="Profil B sa uloží aj pri vypnutom porovnaní; počíta sa až po zapnutí."' : ""}>Uložiť ${lane}</button>
+      ${S.ab.dirty[lane] ? `<button class="btn" data-ab="reset" data-lane="${lane}">Zahodiť úpravy</button><span class="tag warn">neuložené úpravy</span>` : ""}</div></div>`;
+}
+
+function abStatsTable(cmp, lanes) {
+  const L = ["A", "B"].filter((k) => lanes && lanes[k]);
+  const row = (label, f, title = "") => `<tr><th title="${esc(title)}">${label}</th>${L.map((k) => `<td class="num mono">${f(lanes[k], k)}</td>`).join("")}</tr>`;
+  const DIAG = { rejected: "zamietnuté skupiny", vetoed: "· rozsudok iný zápas", blocked: "· iná/blokovaná hlavička", conflict: "· konflikt kotvy/inštancie", ambiguous: "nejednoznačné", truncated: "skrátený predvýber" };
+  const name = (k, names) => names[k] || (k.includes(":") && DIAG[k.split(":")[1]] ? `${k.split(":")[0].toUpperCase()} ${DIAG[k.split(":")[1]]}` : k.startsWith("blocked:") ? `overená brána: ${k.slice(8)}` : k);
+  const top = (obj, names) => Object.entries(obj || {}).slice(0, 6).map(([k, v]) => `<div>${esc(name(k, names))} <b>${v}</b></div>`).join("") || "–";
+  const lab = (x, scope, cls) => { const v = x.labels[scope][cls]; return `${v.tp}/${v.fp}${v.precision !== null ? ` · ${fmtPct(v.precision)}` : ""}`; };
+  return `<table class="tbl abstats"><tr><th></th>${L.map((k) => `<th class="num">${k === "A" ? "A · produkcia" : "B · tieň"}</th>`).join("")}</tr>
+    ${row("Spracované vstupy", (x) => `${x.inputs}${x.coverage !== null && x.coverage !== undefined ? ` (${fmtPct(x.coverage)})` : ""}`, "B len zo vstupov, ktoré pustila stráž; podiel z vstupov A")}
+    ${row("Posledná revízia vstupu", (x) => x.last_seq ?? "–")}
+    ${row("Oneskorenie (posledné / max)", (x) => `${fmtN(x.lag.last, 1)} / ${fmtN(x.lag.max, 1)} s`, "od snímky vstupu po hotový výsledok dráhy")}
+    ${row("Trvanie výpočtu p50 / p95", (x) => `${fmtN(x.seconds.p50)} / ${fmtN(x.seconds.p95)} s`)}
+    ${row("CPU (posledné / podiel jadra)", (x) => `${fmtN(x.cpu.last)} s / ${fmtPct(x.cpu.share)}`, "thread_time výpočtu dráhy; podiel = CPU dráhy / čas behu")}
+    ${row("Zmena RSS počas výpočtu (p95)", (x) => `${fmtN(x.rss_delta_mb.p95, 1)} MB`, "približné: pamäť celého procesu pred a po výpočte dráhy")}
+    ${row("Stav", (x, k) => x.error ? `<span class="down">chyba: ${esc(x.error)}</span>` : k === "B" && S.arb.guard && S.arb.guard.paused ? `<span class="warn">pozastavený</span>` : '<span class="up">v poriadku</span>')}
+    ${row("Kandidátske páry (posúdené)", (x) => x.last.candidates ?? "–", "hrany grafu kandidátov na poslednom vstupe")}
+    ${row("Overené / neoverené páry", (x) => `${x.last.verified_pairs ?? "–"} / ${x.last.unverified_pairs ?? "–"}`, "posledný vstup; neoverené = diagnostické nad prahom profilu")}
+    ${row("Aktívni kandidáti arbitráže", (x) => `${x.last.active ?? "–"} <span class="dim">(nájdené ${x.last.found ?? "–"})</span>`)}
+    ${row("Rozlíšené príležitosti spolu", (x) => `${x.distinct.all}${x.distinct.truncated ? "+" : ""}`)}
+    ${row("· overené / diagnostické", (x) => `${x.distinct.verified} / ${x.distinct.diagnostic}`)}
+    ${row("Životnosť p50 / p90 / max", (x) => `${fmtN(x.lifetimes.p50, 0)} / ${fmtN(x.lifetimes.p90, 0)} / ${fmtN(x.lifetimes.max, 0)} s`, "ukončené výskyty; prerušené pauzou/zmenou profilu sa nepočítajú")}
+    ${row("· ukončené / prerušené", (x) => `${x.lifetimes.closed} / ${x.lifetimes.censored}`)}
+    ${row("Štítky overené TP/FP · presnosť", (x) => lab(x, "all", "verified"), "rovnaké Betradar ID; FortunaSK–Tipos môže byť aj kotvou overenej cesty")}
+    ${row("Štítky neoverené TP/FP · presnosť", (x) => lab(x, "all", "diagnostic"))}
+    ${row("Úplnosť (všetky / nezávislé)", (x) => `${fmtPct(x.labels.all.all.recall)} / ${fmtPct(x.labels.independent.all.recall)}`, "nezávislé = páry s NikeSK alebo Synottip (ich ID nie sú kotvy)")}
+    ${row("Zamietnutia (súhrn)", (x) => `<div class="abtop">${top(x.rejections, AB_REJECT)}</div>`)}
+    ${row("Zánik príležitostí", (x) => `<div class="abtop">${top(x.invalidations, AB_INVALID)}</div>`)}
+  </table>`;
+}
+
+function abItems(cmp) {
+  const it = cmp.items || { opps: [], matches: [] };
+  const label = (c) => esc((cmp.cause_labels || {})[c] || c);
+  const st = (x) => !x ? "–" : x.class ? `${esc(x.class === "verified" ? "overený" : "neoverený")} ${x.score ?? ""}` : x.stage ? esc(AB_REJECT[x.stage] || x.stage) : esc(x.why || "–");
+  const rowsO = it.opps.map((x) => `<tr><td><span class="tag warn">len ${x.only}</span></td><td class="mono" style="max-width:420px;overflow-wrap:anywhere">${esc(x.sig)}</td>
+    <td>${st(x.A)}</td><td>${st(x.B)}</td><td>${x.causes.map((c) => `<span class="tag">${label(c)}</span>`).join("")}</td>
+    <td><button class="btn" data-ab="explain" data-kind="opp" data-sig="${esc(x.sig)}">Vysvetliť</button></td></tr>`).join("");
+  const rowsM = it.matches.map((x) => `<tr><td><span class="tag warn">len ${x.only}</span></td><td class="mono">${esc(x.pair[0])}<br>${esc(x.pair[1])}</td>
+    <td>${st(x.A)}</td><td>${st(x.B)}</td><td>${x.causes.map((c) => `<span class="tag">${label(c)}</span>`).join("")}</td>
+    <td><button class="btn" data-ab="explain" data-kind="match" data-a="${esc(x.pair[0])}" data-b="${esc(x.pair[1])}">Vysvetliť</button></td></tr>`).join("");
+  const head = `<tr><th></th><th>Príležitosť / pár</th><th>A</th><th>B</th><th>Príčina (pravidlo)</th><th></th></tr>`;
+  return `<details class="conf-d" ${S.ab.openItems ? "open" : ""} data-items><summary>Konkrétne rozdiely posledného spoločného vstupu (${it.opps.length} príležitostí, ${it.matches.length} párov)</summary>
+    ${it.opps.length ? `<h4>Príležitosti</h4><table class="tbl">${head}${rowsO}</table>` : '<div class="note">Žiadny rozdiel v príležitostiach.</div>'}
+    ${it.matches.length ? `<h4>Páry zápasov</h4><table class="tbl">${head}${rowsM}</table>` : '<div class="note">Žiadny rozdiel v pároch.</div>'}</details>`;
+}
+
+function renderAB(force) {
+  const a = S.arb, head = $("#abhead"), stats = $("#abstats");
+  if (!a || !head || !a.profiles) return;
+  const ps = a.profiles.state, cmpOn = ps.compare.enabled;
+  const focused = document.activeElement && head.contains(document.activeElement);
+  if (force || (!focused && !S.ab.dirty.A && !S.ab.dirty.B)) {
+    const sc = a.profiles.scanner;
+    const scChip = sc === null ? '<span class="chip warn" title="MATCH_PROFILES_FILE nie je nastavený">scanner: profil nezdieľaný</span>'
+      : sc.ok ? `<span class="chip ok"><i class="dot ok"></i>scanner používa produkciu v${esc(sc.ack.production_version)} (revízia ${esc(sc.ack.revision)})</span>`
+      : `<span class="chip bad" title="${esc(sc.reason)}">scanner: ${esc(sc.reason)}</span>`;
+    head.innerHTML = `<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-start">
+      <div style="flex:1;min-width:280px"><h3>Porovnanie profilov párovania A/B</h3>
+        <p class="note" style="margin:0">A = produkčný profil (ten istý číta scanner). B = tieňový experiment: počíta sa len v Inspectore z rovnakého vstupu a v rovnakom okamihu kontroly, nikdy nepublikuje ani nemení register identít. Vyšší počet príležitostí neznamená presnejšie párovanie – rozhodujú štítky a vysvetlené rozdiely.</p>
+        <div class="fams">${scChip}<span class="chip">súbor ${esc(a.profiles.path || "len v pamäti")} · revízia ${ps.revision}</span>
+          <span class="chip ${cmpOn ? "ok" : ""}">${cmpOn ? (a.profiles.shadow_running ? "porovnanie beží" : "porovnanie zapnuté – spustite hľadanie") : "porovnanie vypnuté"}</span></div>
+        ${a.profiles.error ? `<div class="banner bad" style="margin-top:6px">${I.warn}<div>${esc(a.profiles.error)}</div></div>` : ""}
+        ${S.ab.msg ? `<div class="banner bad" style="margin-top:6px">${esc(S.ab.msg)}</div>` : ""}</div>
+      <div class="ctl">
+        <button class="btn ${cmpOn ? "danger" : "primary"}" data-ab="toggle">${cmpOn ? "Vypnúť porovnanie" : "Zapnúť porovnanie"}</button>
+        <label class="field" title="Strop CPU tieňa v podiele jedného jadra (okno 5 min)">Max. CPU tieňa %<input id="abshare" type="number" min="5" max="100" step="5" value="${Math.round(100 * ps.compare.max_cpu_share)}" style="width:70px"></label>
+        <button class="btn" data-ab="share">Uložiť strop</button>
+        <button class="btn" data-ab="promote" title="Overí spôsobilosť B (spoločné vstupy, chyby, pokrytie, štítky, scanner) a po potvrdení ho povýši">Povýšiť B na produkciu</button>
+        <button class="btn" data-ab="rollback" ${ps.history.length ? "" : "disabled"}>Spätný krok produkcie</button>
+      </div></div>
+      <div class="abgrid" style="margin-top:8px">
+        <div class="abcol"><h3>A · produkcia <span class="dim">${esc(ps.production.name)} v${ps.production.version} · ${esc(ps.production.digest)}</span></h3>${abEditor("A", ps.production, a.profiles.params, a.profiles.presets, cmpOn)}</div>
+        <div class="abcol"><h3>B · tieň <span class="dim">${esc(ps.shadow.name)} v${ps.shadow.version} · ${esc(ps.shadow.digest)}</span></h3>${abEditor("B", ps.shadow, a.profiles.params, a.profiles.presets, cmpOn)}</div></div>`;
+  }
+  const view = a.comparison, g = a.guard || {};
+  let html = "";
+  if (view && view.lanes) {
+    const cmp = view.comparison;
+    const lb = view.lanes.B;
+    if (lb && lb.coverage !== null && lb.coverage < 1) html += `<div class="banner warn" style="margin-top:8px">${I.warn}<div>B spracoval ${lb.inputs} z ${view.lanes.A.inputs} vstupov (${fmtPct(lb.coverage)}). Porovnanie rozdielov a štítkov je len na ${cmp ? cmp.common_inputs : 0} spoločných vstupoch; súčty dráh nižšie nie sú navzájom porovnateľné.</div></div>`;
+    if (g.paused && cmpOn) html += `<div class="banner warn" style="margin-top:6px">${I.warn}<div>Tieň je pozastavený: ${esc(g.paused)}</div></div>`;
+    html += `<div class="note" style="margin-top:8px">Beh <span class="mono">${esc(view.id)}</span> od ${esc(fmtT(view.started))}${view.ended ? ` do ${esc(fmtT(view.ended))}` : ""} · revízia konfigurácie ${esc(view.config_revision)}</div>`;
+    html += abStatsTable(cmp, view.lanes);
+    if (cmp) {
+      const sp = (x) => `oba <b>${x.both}</b> · len A <b>${x.only_a}</b> · len B <b>${x.only_b}</b>${x.truncated ? " (skrátené)" : ""}`;
+      const causes = (k) => Object.entries((cmp.causes || {})[k] || {}).map(([c, n]) => `<span class="tag">${esc((cmp.cause_labels || {})[c] || c)} ${n}</span>`).join("") || '<span class="dim">–</span>';
+      html += `<div class="note" style="margin-top:6px">Spoločné vstupy <b>${cmp.common_inputs}</b> (posledný ${esc(cmp.last_common_seq ?? "–")}) ·
+        príležitosti: ${sp(cmp.opportunities)} · páry zápasov: ${sp(cmp.matches)}
+        <div>Príčiny rozdielov príležitostí: ${causes("opps")}</div><div>Príčiny rozdielov párov (vzorka): ${causes("matches")}</div>
+        ${Object.keys(cmp.skipped || {}).length ? `<div>Vynechané vstupy tieňa: ${Object.entries(cmp.skipped).map(([k, n]) => `${esc({ pause: "pauza", budget: "rozpočet CPU", error: "chyba" }[k] || k)} ${n}`).join(" · ")}</div>` : ""}</div>`;
+      if ((cmp.gaps || []).length) html += `<details class="conf-d"><summary>Medzery tieňa (${cmp.gaps.length}${cmp.gaps_dropped ? ` + ${cmp.gaps_dropped} staršie` : ""})</summary><table class="tbl"><tr><th>Vstupy</th><th>Od</th><th>Do</th><th>Dôvod</th></tr>
+        ${cmp.gaps.slice(-20).reverse().map((x) => `<tr><td class="mono">${x.from_seq}–${x.to_seq} (${x.inputs})</td><td>${esc(fmtT(x.from_at))}</td><td>${esc(fmtT(x.to_at))}</td><td>${esc(x.reason)}</td></tr>`).join("")}</table></details>`;
+      html += abItems(cmp);
+    }
+  } else {
+    html += `<div class="note" style="margin-top:8px">Štatistiky behu sa zobrazia po spustení hľadania.</div>`;
+  }
+  if (S.ab.explain) {
+    const x = S.ab.explain;
+    html += `<div class="card" style="margin-top:8px"><h4>Vysvetlenie rozdielu${x.seq ? ` (vstup ${x.seq})` : ""}</h4>${x.error ? `<div class="banner bad">${esc(x.error)}</div>` : `
+      <div>Príčiny: ${(x.causes || []).map((c) => `<span class="tag">${esc(((view && view.comparison) ? view.comparison.cause_labels : {})[c] || c)}</span>`).join("")}</div>
+      ${x.params ? `<div class="dim">Rozdielne parametre: ${Object.entries(x.params).map(([k, v]) => `${esc(k)}: A=${esc(v[0])}, B=${esc(v[1])}`).join(" · ")}</div>` : ""}
+      <pre class="mono" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(JSON.stringify(x, null, 1))}</pre>`}</div>`;
+  }
+  const hs = a.history;
+  html += `<div class="ctl" style="margin-top:10px">
+    <span class="muted">História príležitostí${hs ? `: A ${hs.rows.A || 0}, B ${hs.rows.B || 0} záznamov · ${fmtN((hs.bytes_on_disk || 0) / 1048576, 1)} MB · behov ${hs.runs}${hs.skipped ? ` · nezapísané ${hs.skipped}` : ""}` : " vypnutá"}</span>
+    <span class="spacer"></span>
+    <label class="field">Dráha<select class="sel" id="abhlane"><option value="A" ${S.ab.histLane === "A" ? "selected" : ""}>A</option><option value="B" ${S.ab.histLane === "B" ? "selected" : ""}>B</option></select></label>
+    <button class="btn" data-ab="hist" ${hs ? "" : "disabled"}>Zobraziť históriu</button><button class="btn" data-ab="runs" ${hs ? "" : "disabled"}>Behy porovnania</button>
+    <button class="btn danger" data-ab="clear" data-lane="A" ${hs ? "" : "disabled"}>Vymazať históriu A</button>
+    <button class="btn danger" data-ab="clear" data-lane="B" ${hs ? "" : "disabled"}>Vymazať históriu B</button>
+    <button class="btn danger" data-ab="clear" data-lane="AB" ${hs ? "" : "disabled"}>Vymazať obe</button></div>`;
+  if (S.ab.hist) html += `<table class="tbl"><tr><th>Dráha</th><th>Od</th><th>Do</th><th>Stav</th><th class="num">Zisk %</th><th>Profil</th><th class="num">Vstup</th><th>Zápas / trh</th><th>Dôvod konca</th></tr>
+    ${S.ab.hist.map((r) => `<tr><td>${esc(r.lane)}</td><td>${esc(fmtT(r.active_since))}</td><td>${r.invalid_at ? esc(fmtT(r.invalid_at)) : "aktívna"}</td><td>${esc(r.state)}${r.censored ? " (prerušená)" : ""}</td>
+      <td class="num mono">${fmtN(r.profit)}</td><td>${esc((r.meta.profile || {}).name || "")} v${esc((r.meta.profile || {}).version ?? "")}<div class="dim mono">rev ${esc(r.meta.config_revision ?? "")}</div></td>
+      <td class="num mono">${esc(r.meta.input.seq ?? "")}<div class="dim">${esc(r.meta.input.digest ?? "")}</div></td>
+      <td>${esc(r.event.home)} – ${esc(r.event.away)}<div class="dim">${esc(r.label)}</div></td><td>${esc(r.reason || "")}</td></tr>`).join("") || '<tr><td colspan="9" class="dim">prázdna</td></tr>'}</table>`;
+  if (S.ab.runs) html += `<table class="tbl"><tr><th>Beh</th><th>Od – do</th><th>Profily</th><th class="num">Vstupy A / B</th><th class="num">Spoločné</th><th>Príležitosti oba / len A / len B</th><th>Presnosť overené A / B</th></tr>
+    ${S.ab.runs.map((r) => { const c = r.comparison; const la = r.lanes.A || {}, lb = r.lanes.B; return `<tr><td class="mono">${esc(r.id)}</td><td>${esc(fmtT(r.started))} – ${r.ended ? esc(fmtT(r.ended)) : "beží"}</td>
+      <td>A ${esc(r.profiles.A.name)} v${r.profiles.A.version}${r.profiles.B ? `<br>B ${esc(r.profiles.B.name)} v${r.profiles.B.version}` : ""}</td>
+      <td class="num mono">${la.inputs ?? "–"} / ${lb ? lb.inputs : "–"}</td><td class="num mono">${c ? c.common_inputs : "–"}</td>
+      <td class="mono">${c ? `${c.opportunities.both} / ${c.opportunities.only_a} / ${c.opportunities.only_b}` : "–"}</td>
+      <td class="mono">${la.labels ? fmtPct(la.labels.all.verified.precision) : "–"} / ${lb && lb.labels ? fmtPct(lb.labels.all.verified.precision) : "–"}</td></tr>`; }).join("")}</table>`;
+  const open = stats.querySelector("details[data-items]");
+  if (open) S.ab.openItems = open.open;
+  stats.innerHTML = html;
+}
+
+// 100 = aktuálne overený resolver; po identity_valid_until sa 100 nesmie zobrazovať ani filtrovať
+// do ďalšieho dotazu – rovnaká brána ako pri akčnosti (proofLive).
+function arbScore(o, a, n) {
+  const raw = o.match_confidence && Number.isFinite(o.match_confidence.score) ? o.match_confidence.score : null;
+  if (raw !== 100) return raw;
+  const proofLive = a.running && o.state === "active" && o.identity_verified && o.identity_valid_until > n;
+  return proofLive ? 100 : null;
+}
+
+// Rovnaký filter a zoradenie pre obe dráhy A/B (spravodlivé porovnanie).
+function arbFiltered(opps, a, n) {
+  const min = parseFloat(S.af.min);
+  const cmin = Number(S.af.conf);
+  const list = opps.filter((o) => (S.af.state === "all" || o.state === S.af.state)
+    && (S.af.mode === "all" || (S.af.mode === "live") === o.live) && (isNaN(min) || o.profit >= min)
+    && (arbScore(o, a, n) !== null ? arbScore(o, a, n) >= cmin : cmin === 0));
+  const freshness = (o) => Math.min(...o.legs.map((l) => l.updated || 0));
+  if (S.af.sort === "profit") list.sort((x, y) => (x.state !== "active") - (y.state !== "active") || y.profit - x.profit);
+  else if (S.af.sort === "conf") list.sort((x, y) => (x.state !== "active") - (y.state !== "active")
+    || (arbScore(y, a, n) ?? -1) - (arbScore(x, a, n) ?? -1) || y.profit - x.profit);
+  else if (S.af.sort === "fresh") list.sort((x, y) => freshness(y) - freshness(x));
+  else list.sort((x, y) => y.first_seen - x.first_seen);
+  return list;
 }
 
 function renderArbList() {
   const a = S.arb, el = $("#arblist");
   if (!a || !el) return;
   const n = now();
-  const min = parseFloat(S.af.min);
-  const cmin = Number(S.af.conf);
-  // 100 = aktuálne overený resolver; po identity_valid_until sa 100 nesmie zobrazovať ani filtrovať
-  // do ďalšieho dotazu – rovnaká brána ako pri akčnosti (proofLive).
-  const scoreOf = (o) => {
-    const raw = o.match_confidence && Number.isFinite(o.match_confidence.score) ? o.match_confidence.score : null;
-    if (raw !== 100) return raw;
-    const proofLive = a.running && o.state === "active" && o.identity_verified && o.identity_valid_until > n;
-    return proofLive ? 100 : null;
-  };
-  let list = a.opportunities.filter((o) => (S.af.state === "all" || o.state === S.af.state)
-    && (S.af.mode === "all" || (S.af.mode === "live") === o.live) && (isNaN(min) || o.profit >= min)
-    && (scoreOf(o) !== null ? scoreOf(o) >= cmin : cmin === 0));
-  const freshness = (o) => Math.min(...o.legs.map((l) => l.updated || 0));
-  if (S.af.sort === "profit") list.sort((x, y) => (x.state !== "active") - (y.state !== "active") || y.profit - x.profit);
-  else if (S.af.sort === "conf") list.sort((x, y) => (x.state !== "active") - (y.state !== "active")
-    || (scoreOf(y) ?? -1) - (scoreOf(x) ?? -1) || y.profit - x.profit);
-  else if (S.af.sort === "fresh") list.sort((x, y) => freshness(y) - freshness(x));
-  else list.sort((x, y) => y.first_seen - x.first_seen);
-  $("#afcount").textContent = `${list.length} z ${a.opportunities.length}`;
-  if (!list.length) {
-    el.innerHTML = `<div class="card note">${a.runs ? (a.opportunities.length ? "Filter neponecháva žiadnu príležitosť." : "Žiadna platná arbitráž medzi použiteľnými zdrojmi.") : "Po spustení sa tu zobrazia nájdené príležitosti."}</div>`;
+  const opened = new Set($$("#arblist details.conf-d[open]").map(d => d.closest(".opp").dataset.oppKey));
+  const empty = (opps) => `<div class="card note">${a.runs ? (opps.length ? "Filter neponecháva žiadnu príležitosť." : "Žiadna platná arbitráž medzi použiteľnými zdrojmi.") : "Po spustení sa tu zobrazia nájdené príležitosti."}</div>`;
+  const listA = arbFiltered(a.opportunities, a, n);
+  const laneB = a.lanes && a.lanes.B;
+  if (!laneB) {
+    $("#afcount").textContent = `${listA.length} z ${a.opportunities.length}`;
+    el.innerHTML = listA.length ? listA.map((o) => oppCard(o, a, n, opened, "")).join("") : empty(a.opportunities);
     return;
   }
-  const opened = new Set($$("#arblist details.conf-d[open]").map(d => d.closest(".opp").dataset.oppKey));
-  el.innerHTML = list.map((o) => {
+  const oppsB = laneB.opportunities || [];
+  const listB = arbFiltered(oppsB, a, n);
+  // zhoda podľa presných natívnych nôh (sig), nie podľa kľúča skupiny – po rovnakých filtroch
+  const sigA = new Set(listA.filter((o) => o.state === "active").map((o) => o.sig));
+  const sigB = new Set(listB.filter((o) => o.state === "active").map((o) => o.sig));
+  const mark = (o, other, side) => o.state !== "active" ? "" : other.has(o.sig)
+    ? '<span class="tag ok" title="Rovnaké natívne nohy našla aj druhá dráha (po rovnakých filtroch).">oba profily</span>'
+    : `<span class="tag warn" title="Druhá dráha túto kombináciu po rovnakých filtroch nemá – vysvetlenie v tabuľke rozdielov.">len ${side}</span>`;
+  const both = [...sigA].filter((s) => sigB.has(s)).length;
+  $("#afcount").textContent = `A ${listA.length} z ${a.opportunities.length} · B ${listB.length} z ${oppsB.length} · aktívne oba ${both}, len A ${sigA.size - both}, len B ${sigB.size - both}`;
+  const col = (title, list, all, other, side) => `<div class="abcol"><h3>${title}</h3>${list.length
+    ? list.map((o) => oppCard(o, a, n, opened, mark(o, other, side))).join("") : empty(all)}</div>`;
+  el.innerHTML = `<div class="abgrid">${col(`A · produkcia <span class="dim">${esc(a.lanes.A.profile.name)} v${a.lanes.A.profile.version}</span>`, listA, a.opportunities, sigB, "A")}
+    ${col(`B · tieň <span class="dim">${esc(laneB.profile.name)} v${laneB.profile.version}</span>`, listB, oppsB, sigA, "B")}</div>`;
+}
+
+function oppCard(o, a, n, opened, laneTag) {
     const ev = o.event;
     const stale = !a.running && o.state === "active";
     const verified = a.running && o.state === "active" && o.identity_verified && o.identity_valid_until > n;
@@ -2227,7 +2479,7 @@ function renderArbList() {
         <td>${sup || '<span class="dim">–</span>'}</td><td>${miss || '<span class="dim">–</span>'}</td></tr>`;
     };
     return `<div class="opp ${o.state}" data-opp-key="${esc(o.key)}" ${verified ? `data-proof-until="${Number(o.identity_valid_until)}"` : ""}>
-      <div class="opp-h"><span class="pct">${o.profit.toFixed(2)} %</span>
+      <div class="opp-h"><span class="pct">${o.profit.toFixed(2)} %</span>${laneTag}
         <div style="flex:1;min-width:220px"><div class="t">${o.live ? '<span class="live-b">LIVE</span> ' : ""}${esc(ev.home)} – ${esc(ev.away)}</div>
           <div class="s">${esc(sportName(ev.sport))} · ${esc(ev.league)} · ${o.live ? esc(ev.score || "") : esc(fmtFull(ev.start))} · trh <b>${esc(o.label)}</b> <span class="mono dim">${esc(o.market)}</span></div></div>
         <span class="tag ${verified ? "ok" : "stale"}" title="Overenie identity je nezávislé od vyhodnotenia a čerstvosti kurzov.">${verified ? "zhoda zápasu overená" : "zhoda zápasu neoverená"}</span>
@@ -2254,7 +2506,6 @@ function renderArbList() {
         <span>${o.equivalence.verified ? "všetky nohy majú význam z pravidiel semantics.py" : '<span class="down">niektorá noha bez dohľadaného významu</span>'}</span>
         <span class="tag ${o.settlement === "verified" ? "ok" : "warn"}">${o.settlement === "verified" ? "vyhodnotenie overené" : o.settlement === "incompatible" ? "vyhodnotenie nekompatibilné" : "matematická príležitosť · vyhodnotenie neoverené"}</span>
         <span>${actionable ? `vklad ${esc(o.stake)} · ` : ""}zmien marže ${o.changes}</span></div></div>`;
-  }).join("");
 }
 
 // ------------------------------------------------------------------ hodiny a obnovy

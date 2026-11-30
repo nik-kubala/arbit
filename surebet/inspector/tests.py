@@ -1416,6 +1416,8 @@ def run() -> None:
         test_diagnostic_arbitrage()
         from .tests_confidence import run as run_confidence
         run_confidence()
+        from .tests_compare import run as run_compare
+        run_compare()                   # porovnanie A/B profilov párovania
         test_server_access()
         test_passive_rate_rows_from_exports()
         test_remote_split()

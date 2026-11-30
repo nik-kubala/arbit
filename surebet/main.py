@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config
+from . import config, match_profiles
 from .hybrid import stats as hybrid_stats
 from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_tennis_comps
 from dataclasses import replace
@@ -57,12 +57,15 @@ def _arb_engine(live: bool) -> ArbMemo | None:
 
 
 def _resolve(sources, live: bool, overrides, evidence):
+    # Overená vrstva produkčného profilu (tá istá ako dráha A v Inspectore); profil B scanner nikdy nečíta.
+    spelling = match_profiles.scanner_production()["spelling_tolerance"]
     if live or not config.MATCH_INCREMENTAL:
-        return resolve_verified(sources, overrides=overrides, evidence=evidence, propose=note_candidate)
+        return resolve_verified(sources, overrides=overrides, evidence=evidence, propose=note_candidate,
+                                spelling=spelling)
     if not _MATCH_MEMO:
         _MATCH_MEMO.append(MatchMemo(check_every=config.MATCH_CHECK_EVERY))
     return resolve_verified(sources, overrides=overrides, evidence=evidence, memo=_MATCH_MEMO[0],
-                            propose=note_candidate)
+                            propose=note_candidate, spelling=spelling)
 
 
 def _publication_guard(max_age):

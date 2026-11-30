@@ -571,15 +571,16 @@ class Hub:
                              {pair: self._mirrored(*pair) for pair in pairs}, self._available(pairs, now))
 
     @contextmanager
-    def snapshot(self, now: float | None = None):
+    def snapshot(self, now: float | None = None, *, reuse: "Snapshot | None" = None):
         """Konzistentná lokálna snímka pre celý výpočet; vnorená dostane tú istú (jeden okamih).
 
-        Vnorená snímka je tá istá aj vtedy, keď volajúci podá iný `now` – jeden výpočet = jeden okamih."""
+        Vnorená snímka je tá istá aj vtedy, keď volajúci podá iný `now` – jeden výpočet = jeden okamih.
+        `reuse` = už zostavená snímka (tieňová dráha porovnania kontroluje v tom istom okamihu ako produkčná)."""
         snap = getattr(self._local, "snap", None)
         if snap is not None:
             yield snap
             return
-        self._local.snap = Snapshot.build(self, self._clock() if now is None else now)
+        self._local.snap = reuse if reuse is not None else Snapshot.build(self, self._clock() if now is None else now)
         try:
             yield self._local.snap
         finally:

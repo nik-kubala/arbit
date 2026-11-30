@@ -2091,8 +2091,12 @@ def _identity_proposals(a: Event, sa, b: Event, sb, anchor, propose) -> None:
                             evidence=witness)
 
 
-def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrides=None, propose=None) -> Resolution:
-    """Aktívna cesta. Meno, čas a externé ID samy osebe nie sú rozsudok o zápase."""
+def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrides=None, propose=None,
+                     spelling: bool = True) -> Resolution:
+    """Aktívna cesta. Meno, čas a externé ID samy osebe nie sú rozsudok o zápase.
+
+    spelling = parameter profilu `spelling_tolerance` (surebet/match_profiles.py): False vráti správanie c5cc0ed,
+    keď každý rozdiel inštancií pri spoločnej kotve je rozpor („iný zápas“)."""
     flat = [ev for source in sources for ev in source]
     duplicates = {mid for mid, n in Counter(ev.id for ev in flat).items() if n > 1}
     events = sorted((ev for ev in flat if ev.id not in duplicates), key=lambda ev: ev.id)
@@ -2124,7 +2128,7 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
     for (_live, namespace, ref), members in anchors.items():
         if len(set(members)) > 1 and (any(sigs.get(mid) is None for mid in members)
                                     or len({sigs[mid].instance for mid in members}) > 1):
-            if len(set(members)) == len(members) and _spelling_only([sigs.get(mid) for mid in members]):
+            if spelling and len(set(members)) == len(members) and _spelling_only([sigs.get(mid) for mid in members]):
                 # Rovnaké externé ID, rozdiel len v nezamapovanom zápise mien: neoverené, nie iný zápas.
                 decision(members, "identity_anchor_unverified_names")
             else:

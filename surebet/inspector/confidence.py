@@ -1,14 +1,19 @@
-"""Inspector-only identity evidence. No candidate is a publication proof."""
+"""Inspector-only identity evidence. No candidate is a publication proof.
+
+Pravidlá sú parametre profilu párovania (`Rules`, vrstva `diagnostic` v surebet/match_profiles.py). Výsledky
+závisia len od vstupu a pravidiel; cache čistých funkcií má každá sada pravidiel vlastnú (`_fns`), takže iný
+profil nikdy nevytlačí ani neovplyvní výsledky iného."""
 from __future__ import annotations
 
 import math
 import re
+import threading
 import unicodedata
-from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from collections import Counter, OrderedDict, defaultdict
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import chain, combinations
 
 from .. import identity, matcher
@@ -21,6 +26,40 @@ WINDOW = 300
 MAX_COMPARISONS = 40_000
 MAX_GROUPS = 2_000
 CLUB_MARKS = frozenset({"fc", "fk", "afc", "cf", "sc", "sk", "ac", "hc"})
+FNS_MAX = 4                    # naraz najviac toľko sád pravidiel s vlastnou cache (A, B a nedávne úpravy)
+
+
+@dataclass(frozen=True, slots=True)
+class Rules:
+    """Diagnostické pravidlá profilu; predvolené = aktuálne pravidlá (10b6b7e)."""
+    containment_tiers: bool = True
+    anchor_substitution: bool = True
+    orientation_dominance: bool = True
+    witness_veto: bool = False
+    window_sec: int = WINDOW
+
+    @classmethod
+    def from_params(cls, params: dict) -> "Rules":
+        return cls(**{f.name: params[f.name] for f in fields(cls)})
+
+
+DEFAULT_RULES = Rules()
+_FNS: "OrderedDict[Rules, tuple]" = OrderedDict()
+_FNS_LOCK = threading.Lock()
+
+
+def _fns(rules: Rules) -> tuple:
+    """(podobnosť mien, posúdenie páru) s vlastnou cache pre túto sadu pravidiel."""
+    with _FNS_LOCK:
+        fns = _FNS.get(rules)
+        if fns is None:
+            nq = lru_cache(maxsize=48_000)(partial(_name_quality, tiers=rules.containment_tiers))
+            fns = _FNS[rules] = nq, lru_cache(maxsize=24_000)(partial(_assessment, rules=rules, nq=nq))
+            while len(_FNS) > FNS_MAX:
+                _FNS.popitem(last=False)
+        else:
+            _FNS.move_to_end(rules)
+        return fns
 
 
 @lru_cache(maxsize=24_000)
@@ -30,8 +69,7 @@ def _words(text: str) -> tuple[str, ...]:
     return tuple(re.findall(r"[^\W_]+", plain))
 
 
-@lru_cache(maxsize=48_000)
-def _name_quality(a: str, b: str, kind: str) -> int:
+def _name_quality(a: str, b: str, kind: str, *, tiers: bool = True) -> int:
     if identity.exact_name(a) == identity.exact_name(b):
         return 100
     if kind == "pair":
@@ -59,7 +97,7 @@ def _name_quality(a: str, b: str, kind: str) -> int:
         return min(91, int(100 * ratio))
     # Slabšie, odstupňované dôkazy (iba tímy): skrátený/predĺžený zápis toho istého klubu („Marseille“ –
     # „Olympique Marseille“) aj spoločné výrazné slovo. Iná značka družstva (B, II, ženy, U19) nikdy.
-    if kind != "team" or identity.squad_class_from_text(a) != identity.squad_class_from_text(b):
+    if not tiers or kind != "team" or identity.squad_class_from_text(a) != identity.squad_class_from_text(b):
         return 0
     short, long = sorted((set(x), set(y)), key=len)
     if {w for w in short if len(w) >= 3} <= long:
@@ -94,6 +132,9 @@ class Header:
 class Candidates:
     groups: list[tuple[tuple[str, ...], tuple[Pair, ...]]]
     counts: dict
+    # na vysvetlenie rozdielov profilov: výsledok komponentu pre každý nacenený člen a hlavičky porovnania
+    outcomes: dict[str, str] = field(default_factory=dict)
+    headers: dict = field(default_factory=dict)
 
 
 def header_key(ev: Event) -> tuple:
@@ -103,7 +144,7 @@ def header_key(ev: Event) -> tuple:
             ev.participant_ids, ev.identity_conflict, ev.identity_extra_refs, ev.identity_extra_headers)
 
 
-def _participant(a, b, an: str, bn: str, kind: str) -> tuple[int, bool]:
+def _participant(a, b, an: str, bn: str, kind: str, nq=None) -> tuple[int, bool]:
     if a[0] == b[0] == "mapped":
         return (100, True) if a == b else (0, False)
     if a[0] == b[0] == "pair":
@@ -111,7 +152,7 @@ def _participant(a, b, an: str, bn: str, kind: str) -> tuple[int, bool]:
             return 100, all(p[0] == "mapped" for p in a[1:])
         # Ani rovnaký text nesmie zakryť overený rozpor jednotlivých hráčov.
         return 0, False
-    return _name_quality(an, bn, kind), False
+    return (nq or _fns(DEFAULT_RULES)[0])(an, bn, kind), False
 
 def _evidence_key(sig):
     return None if sig is None else (sig.instance, sig.sides, sig.competition, sig.refs, sig.anchors)
@@ -121,8 +162,9 @@ def _abbreviated(name: str) -> bool:
     return len(_words(name)) < 2 or any(len(word) == 1 for word in _words(name))
 
 
-@lru_cache(maxsize=24_000)
-def _assessment(a: Header, b: Header, *, witness_only: bool = False) -> tuple | None:
+def _assessment(a: Header, b: Header, *, witness_only: bool = False, rules: Rules = DEFAULT_RULES, nq=None) -> tuple | None:
+    """Posúdenie dvoch hlavičiek; volaj cez `_fns(rules)[1]` (cache sady pravidiel)."""
+    nq = nq or _fns(rules)[0]
     x, y = a.evidence, b.evidence
     if a.kind != b.kind or (a.countries and b.countries and not a.countries & b.countries):
         return None
@@ -136,12 +178,12 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False) -> tuple | 
     if left and right and left != right:
         return None
     delta = abs(x.instance[2] - y.instance[2])
-    if delta > WINDOW:
+    if delta > rules.window_sec:
         return None
     possible = []
     # Spoločná dôveryhodná kotva (napr. auditované sportradar ID) nahradí chýbajúcu zhodu mena jednej strany;
     # rozpor (iný zamapovaný účastník, dvojica) nenahradí nikdy. Skóre ostáva nízke: min(domáci, hostia) = 0.
-    anchored = bool(x.anchors & y.anchors)
+    anchored = rules.anchor_substitution and bool(x.anchors & y.anchors)
     tags_a, tags_b = tuple(map(matcher._tags, a.sides)), tuple(map(matcher._tags, b.sides))
     for rev in (False, True):
         if tags_a != (tags_b[::-1] if rev else tags_b):
@@ -153,7 +195,7 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False) -> tuple | 
             lk, rk = lc.split("/"), rc.split("/")
             if any(p != identity.UNKNOWN and q != identity.UNKNOWN and p != q for p, q in zip(lk, rk)):
                 break
-            value, verified = _participant(left, right, a.sides[i], b.sides[j], a.kind)
+            value, verified = _participant(left, right, a.sides[i], b.sides[j], a.kind, nq)
             if not value and (not anchored or "pair" in (left[0], right[0]) or left[0] == right[0] == "mapped"):
                 break
             strength.append(min(value, 80) if a.kind == "person" and not verified
@@ -166,6 +208,8 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False) -> tuple | 
     if not possible:
         return None
     if len(possible) != 1:
+        if not rules.orientation_dominance:
+            return ()
         # Slabé zhody oboch poradí (spoločné slovo) neprekryjú orientáciu, v ktorej je každá strana silnejšia
         # než ktorákoľvek strana opačného poradia; inak ostáva nejednoznačná.
         best, other = sorted(possible, key=lambda p: min(p[1]), reverse=True)
@@ -194,7 +238,7 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False) -> tuple | 
         points += 8
         support.append("Zhodný názov súťaže (nie overená identita)")
         missing.append("Overená spoločná súťaž")
-    elif a.league and b.league and _name_quality(a.league, b.league, "league"):
+    elif a.league and b.league and nq(a.league, b.league, "league"):
         points += 3
         support.append("Podobný názov súťaže")
         missing.append("Overená spoločná súťaž")
@@ -215,17 +259,18 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False) -> tuple | 
     return min(99, round(points)), "swapped" if rev else "same", home, away, delta, tuple(support), tuple(missing)
 
 
-def _index_keys(head: Header):
+def _index_keys(head: Header, window: int = WINDOW):
     sig = head.evidence
     # Každé prijaté porovnanie zdieľa presný token alebo odvodenú identitu účastníka.
     words = {word for name in head.sides for word in _words(name)}
     keys = {("name", word) for word in words} | {("side", side) for side, _ in sig.sides} | sig.anchors
     sport, live, start, _ = sig.instance
-    slot = int(start // WINDOW)
+    slot = int(start // window)
     return keys, sport, live, slot
 
 
-def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(), incomplete=()) -> Candidates:
+def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(), incomplete=(),
+               rules: Rules = DEFAULT_RULES) -> Candidates:
     """Jednoznačné úplné kohorty, nie tranzitívne zlučovanie ani výber prvého kandidáta."""
     # rejected = vetoed (člen s rozsudkom „iný zápas“) + blocked (iná nejednoznačná hlavička) + conflict
     counts = dict(comparisons=0, pairs=0, groups=0, ambiguous=0, rejected=0, vetoed=0, blocked=0, conflict=0,
@@ -233,20 +278,31 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
     result = Candidates([], counts)
     if not evidence.available:
         return result
+    assess = _fns(rules)[1]
+    window = rules.window_sec
     events = [ev for source in sources for ev in source]
     multiplicity = Counter(ev.id for ev in events)
     verified = {mid: frozenset(gr.members) for gr in resolved.confirmed if gr.identity_proof for mid in gr.members}
     denied_members = {mid for dec in resolved.decisions if dec["outcome"] == "distinct" for mid in dec["members"]}
-    blocked = {(mid, 0) for mid in denied_members}
+    blocked: dict = {}                      # uzol -> prvý dôvod blokovania (na vysvetlenie rozdielov profilov)
+
+    def block(node, why):
+        blocked.setdefault(node, why)
+
+    for mid in denied_members:
+        block((mid, 0), "veto")
     vetoed = set(blocked)
-    blocked.update((mid, 0) for mid, count in multiplicity.items() if count > 1)
+    for mid, count in multiplicity.items():
+        if count > 1:
+            block((mid, 0), "duplicate")
     index, graph = defaultdict(list), defaultdict(dict)
     anchors, instances = defaultdict(set), defaultdict(set)
     headers, primary, observed = {}, {}, set()
+    result.headers = headers
     for book, source, fx in incomplete:
         scope = book, source
         mid = f"{book}:{fx.id}"
-        blocked.add((mid, 0))
+        block((mid, 0), "incomplete")
         for instance in identity.header_instances(scope, fx.live, fx.identity_extra_headers, evidence):
             instances[instance].add(mid)
         refs = chain(((fx.sport, ns, ref) for ns, ref in fx.refs.items()), fx.identity_extra_refs)
@@ -270,12 +326,12 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
                 if main and key == main[0] and _evidence_key(sig) == _evidence_key(main[1]):
                     continue
                 if main:
-                    blocked.add((ev.id, 0))
+                    block((ev.id, 0), "mirror")
                 if (key, _evidence_key(sig)) in observed:
                     continue
                 observed.add((key, _evidence_key(sig)))
                 node = ev.id, len(observed)
-                blocked.add(node)
+                block(node, "witness")
                 yield node, ev, sig
             if ev.identity_extra_headers:
                 for sport, start, home, away, league in ev.identity_extra_headers:
@@ -291,14 +347,14 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
                     if key not in observed:
                         observed.add(key)
                         node = ev.id, len(observed)
-                        blocked.add(node)
+                        block(node, "alternate_header")
                         yield node, shadow, None
 
     for mid, ev, sig in unique_headers():
         for anchor in identity.trusted_anchors(ev, evidence) if sig is None or ev.identity_extra_refs else sig.anchors:
             anchors[anchor].add(ev.id)
         if sig is None:
-            blocked.add(mid)
+            block(mid, "no_signature")
             instances_for_event = identity.conflicting_instances(ev, evidence)
             for alt in instances_for_event:
                 instances[alt].add(ev.id)
@@ -307,33 +363,41 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
             continue
         instances[sig.instance].add(ev.id)
         if ev.identity_extra_headers or ev.identity_extra_refs:
-            blocked.add(mid)
+            block(mid, "alternate_header")
         kind = "pair" if sig.sides[0][0][0] == "pair" else (
             "person" if ev.sport in {"tennis", "tabletennis", "table-tennis", "badminton"} else "team")
         head = headers[mid] = Header((ev.home, ev.away), ev.league or "", kind, matcher._league_countries(ev.league),
                                      matcher._norm_score(ev.score) if ev.live else None, sig)
         if ev.live and head.score is None:
-            blocked.add(mid)                 # LIVE hlavička bez skóre môže iba vylúčiť nejednoznačnosť
-        keys, sport, live, slot = _index_keys(head)
+            block(mid, "live_no_score")      # LIVE hlavička bez skóre môže iba vylúčiť nejednoznačnosť
+        keys, sport, live, slot = _index_keys(head, window)
         nearby = {other for key in keys for pos in (slot - 1, slot, slot + 1)
                   for other in index.get((sport, live, pos, key), ())}
         for other in nearby:
             prev = headers[other]
-            if abs(prev.evidence.instance[2] - sig.instance[2]) > WINDOW:
+            if abs(prev.evidence.instance[2] - sig.instance[2]) > window:
                 continue
             counts["comparisons"] += 1
             if counts["comparisons"] > MAX_COMPARISONS:
                 counts["truncated"] = True
                 return result                 # neúplný predvýber nevie vylúčiť konkurentov
             a, b = sorted((other, mid))
-            match = _assessment(headers[a], headers[b], witness_only=live and (prev.score is None or head.score is None))
+            match = assess(headers[a], headers[b], witness_only=live and (prev.score is None or head.score is None))
             if match == ():
-                blocked.update((mid, other))
+                block(mid, f"ambiguous:{other[0]}")
+                block(other, f"ambiguous:{mid[0]}")
             elif match is not None:
                 graph[mid][other] = graph[other][mid] = Pair(a[0], b[0], *match)
                 counts["pairs"] += 1
         for key in keys:
             index[sport, live, slot, key].append(mid)
+    outcomes = result.outcomes
+
+    def outcome(members, why):
+        for mid, k in members:
+            if not k:
+                outcomes.setdefault(mid, why)
+
     seen = set()
     for first in sorted(graph):
         if first in seen:
@@ -348,18 +412,23 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
         seen.update(members)
         # Hlavička bez exportovaných kurzov (iná rodina v úplnej klike) zápas iba potvrdzuje; ako konkurent
         # sa prejaví rodinou alebo neúplnou klikou nižšie. Blokovaný nacenený člen kohortu vždy zamietne.
-        witness = {m for m in members if m[1] and m[0] not in primary}
-        if any(m in blocked for m in members - witness):
+        # witness_veto (pravidlá c5cc0ed): blokuje aj svedok.
+        witness = set() if rules.witness_veto else {m for m in members if m[1] and m[0] not in primary}
+        hit = sorted(m for m in members - witness if m in blocked)
+        if hit:
             counts["rejected"] += 1
             counts["vetoed" if any(m in vetoed for m in members) else "blocked"] += 1
+            outcome(members, f"blocked:{blocked[hit[0]]}")
             continue
         nodes = sorted(members)
         ids = tuple(mid for mid, k in nodes if not k)
         if len(ids) < 2 or verified.get(ids[0]) == set(ids):
+            outcome(members, "verified_path" if len(ids) >= 2 else "single_price")
             continue                          # bez dvoch cien nie je príležitosť; overenú kohortu robí overená cesta
         if (len({family[headers[m].evidence.scope[0]] for m in members}) != len(members)
                 or any(len(graph[m]) != len(members) - 1 for m in members)):
             counts["ambiguous"] += 1
+            outcome(members, "ambiguous:incomplete_clique_or_family")
             continue
         mids = {mid for mid, _ in members}
         if (matcher._denied_members(sorted(mids), evidence.denied)
@@ -367,19 +436,23 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
                 or any(anchors[anchor].difference(mids) for m in members for anchor in headers[m].evidence.anchors)):
             counts["rejected"] += 1
             counts["conflict"] += 1
+            outcome(members, "conflict")
             continue
         base = nodes[0]
         reversed_from_base = {base[0]: False, **{n[0]: graph[base][n].orientation == "swapped" for n in nodes[1:]}}
         if any((graph[a][b].orientation == "swapped") != (reversed_from_base[a[0]] ^ reversed_from_base[b[0]])
                for a, b in combinations(nodes, 2)):
             counts["ambiguous"] += 1
+            outcome(members, "ambiguous:orientation")
             continue
         pairs = tuple(graph[a][b] for a, b in combinations([n for n in nodes if not n[1]], 2))
         counts["groups"] += 1
         if len(result.groups) == MAX_GROUPS:
             counts["truncated"] = True        # už overené úplné kohorty sú nezávislé od ďalších
+            outcome(members, "truncated")
         else:
             result.groups.append((ids, pairs))
+            outcome(members, "group")
     return result
 
 
@@ -435,27 +508,35 @@ def same_members(old: dict, new: dict, members) -> bool:
     return all(m in old and old[m] == new.get(m) for m in members)
 
 
+def witness_events(rows) -> tuple[list, list]:
+    """(natívne udalosti svedkov, neúplné hlavičky) – nezávislé od profilu, porovnanie A/B ich zdieľa."""
+    witnesses, incomplete = [], []
+    for book, source, fx in rows:
+        event = bridge.native_event(fx, book, source)
+        if event is None:
+            incomplete.append((book, source, fx))
+        else:
+            witnesses.append(event)
+    return witnesses, incomplete
+
+
 class CandidateMemo:
     def __init__(self):
         self._last = {}
 
-    def get(self, live, sources, evidence, resolved, family, now, rows, signature):
+    def get(self, live, sources, evidence, resolved, family, now, rows, signature, *, rules: Rules = DEFAULT_RULES,
+            natives=None):
         heads = tuple((header_key(ev), ev.identity_source, ev.live or (ev.start is not None and ev.start.timestamp() > now))
                       for book in sources for ev in book)
         proof = tuple(tuple(ev.members) for ev in resolved.confirmed if ev.identity_proof)
         veto = tuple(tuple(d["members"]) for d in resolved.decisions if d["outcome"] == "distinct")
-        key = (evidence.revision, tuple(sorted(family.items())), heads, proof, veto, signature)
+        key = (evidence.revision, tuple(sorted(family.items())), heads, proof, veto, signature, rules)
         old = self._last.get(live)
         if old is not None and old[0] == key and old[1] <= now < old[2]:
             return old[3]
-        witnesses, incomplete = [], []
-        for book, source, fx in rows:
-            event = bridge.native_event(fx, book, source)
-            if event is None:
-                incomplete.append((book, source, fx))
-            else:
-                witnesses.append(event)
-        out = candidates(sources, evidence, resolved, family, now, witnesses=witnesses, incomplete=incomplete)
+        witnesses, incomplete = natives() if natives is not None else witness_events(rows)
+        out = candidates(sources, evidence, resolved, family, now, witnesses=witnesses, incomplete=incomplete,
+                         rules=rules)
         expires = min((start for _, _, fx in rows if not live
                        for start in chain((fx.start,), (h[1] for h in fx.identity_extra_headers))
                        if start is not None and start > now), default=math.inf)

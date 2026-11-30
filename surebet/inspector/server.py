@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from .. import match_profiles
 from .arb import ArbSearch
 from .hub import Hub
 
@@ -103,6 +104,27 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 return self._json(200, data) if data is not None else self._json(404, {"error": "unknown_event"})
             if path == "/api/arb":
                 return self._json(200, arb.state())
+            if path == "/api/arb/history":
+                if arb.history is None:
+                    return self._json(200, {"enabled": False, "rows": []})
+                lane = q.get("lane", "A")
+                if lane not in ("A", "B"):
+                    return self._json(400, {"error": "lane"})
+                return self._json(200, {"enabled": True, "rows": arb.history.page(
+                    lane, _num(q, "limit", 200), _num(q, "before", None, float), q.get("run") or None)})
+            if path == "/api/arb/runs":
+                runs = arb.history.runs(_num(q, "limit", 20)) if arb.history is not None else []
+                return self._json(200, {"enabled": arb.history is not None, "runs": runs})
+            if path == "/api/arb/explain":
+                kind = q.get("kind")
+                key = (q.get("a", ""), q.get("b", "")) if kind == "match" else q.get("sig", "")
+                if kind not in ("match", "opp") or not all(key):
+                    return self._json(400, {"error": "parametre"})
+                with arb._stats_lock:
+                    data = arb.compare.explain(kind, key)
+                return self._json(200, data) if data is not None else self._json(404, {"error": "bez_porovnania"})
+            if path == "/api/arb/promote":
+                return self._json(200, arb.promote_check())
             if path == "/api/ops":
                 return self._json(200, hub.ops_view())
             if path == "/api/quality/history":
@@ -140,6 +162,39 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             if path == "/api/arb/stop":
                 arb.stop()
                 return self._json(200, {"ok": True, "state": arb.state()})
+            if not isinstance(body, dict):
+                return self._json(400, {"error": "json"})
+            try:
+                if path == "/api/arb/profile":
+                    lane, preset = body.get("lane"), body.get("preset") or None
+                    if lane not in ("A", "B") or (preset is not None and preset not in match_profiles.PRESETS):
+                        return self._json(400, {"error": "parametre"})
+                    if body.get("params") is not None and not isinstance(body["params"], dict):
+                        return self._json(400, {"error": "parametre"})
+                    arb.set_profile(lane, body.get("name") or "", body.get("params"), preset)
+                    return self._json(200, {"ok": True, "state": arb.state()})
+                if path == "/api/arb/compare":
+                    enabled, share = body.get("enabled"), body.get("max_cpu_share")
+                    if enabled is not None and not isinstance(enabled, bool):
+                        return self._json(400, {"error": "parametre"})
+                    arb.set_compare(enabled, None if share in (None, "") else float(share))
+                    return self._json(200, {"ok": True, "state": arb.state()})
+                if path == "/api/arb/promote":
+                    ok, check = arb.promote()
+                    return self._json(200 if ok else 409, {"ok": ok, "check": check, "state": arb.state()})
+                if path == "/api/arb/rollback":
+                    arb.rollback()
+                    return self._json(200, {"ok": True, "state": arb.state()})
+                if path == "/api/arb/history/clear":
+                    lanes = body.get("lanes")
+                    if not isinstance(lanes, list) or not lanes or not set(lanes) <= {"A", "B"}:
+                        return self._json(400, {"error": "lanes"})
+                    n = arb.clear_history(sorted(set(lanes)))
+                    return self._json(200, {"ok": True, "deleted": n, "state": arb.state()})
+            except (TypeError, ValueError) as e:
+                return self._json(400, {"error": str(e)})
+            except OSError as e:
+                return self._json(500, {"error": f"súbor profilov sa nezapísal: {e}"})
             return self._json(404, {"error": "not_found"})
 
         def _stream(self, q: dict) -> None:

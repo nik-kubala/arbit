@@ -19,7 +19,9 @@ import sys
 import threading
 
 from .. import config
+from ..match_profiles import ProfileStore
 from .arb import ArbSearch
+from .arb_history import ArbHistory
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB
 from .fleet import MAX_LANES, MAX_STREAMS, Fleet
 from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
@@ -149,7 +151,11 @@ def main(argv: list[str] | None = None) -> int:
     hub = Hub(endpoints, enabled, history_dir=a.history_dir, retain_days=a.retain_days, retain_mb=a.retain_mb,
               min_free_mb=a.min_free_mb, families=_families(a.family), timeout=a.export_timeout, ops=ops,
               ops_exports={name: url.rstrip("/") for name, url in ops_exports})
-    arb = ArbSearch(hub)
+    profiles = ProfileStore(config.MATCH_PROFILES_FILE)
+    profiles.ensure()
+    arb_history = ArbHistory(os.path.join(a.history_dir, "arb_history.sqlite3"), retain_days=a.retain_days,
+                             retain_mb=a.retain_mb, min_free_mb=a.min_free_mb)
+    arb = ArbSearch(hub, profiles=profiles, history=arb_history)
     server = make_server(hub, arb, a.host, a.port)
     ingest = None
     if not a.no_ingest:
@@ -168,6 +174,11 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _interrupt)       # aj `kill` dopíše históriu (finally nižšie)
     log.info("Inšpektor kurzov: http://%s:%d  (zapnuté: %s; exporty: %s; história: %s)", a.host, server.server_address[1],
              ", ".join(enabled) or "žiadne", ", ".join(e.url for e in endpoints) or "žiadne", a.history_dir)
+    st = profiles.state
+    log.info("Profily párovania: %s (revízia %d; A %s v%d; porovnanie A/B %s, max. %.0f %% jadra)%s",
+             config.MATCH_PROFILES_FILE, st["revision"], st["production"]["name"], st["production"]["version"],
+             "zapnuté" if st["compare"]["enabled"] else "vypnuté", 100 * st["compare"]["max_cpu_share"],
+             f" – CHYBA: {profiles.error}" if profiles.error else "")
     free = shutil.disk_usage(a.history_dir).free / 1024 ** 2
     log.info("História na stávkovku: %s alebo %s – platí, čo nastane skôr; rezerva disku %.0f MB, voľných %.0f MB",
              f"{a.retain_days:g} dní" if a.retain_days else "bez časového limitu",
@@ -188,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
             ingest.shutdown()
             fleet.maintain()             # uloží známe servery na zobrazenie po reštarte
         arb.stop()
+        arb_history.close()
         ops.stop()
         hub.close()                     # dopíše rozpracovanú históriu na disk
     return 0

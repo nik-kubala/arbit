@@ -14,6 +14,8 @@ User=surebet-server
 Group=surebet-server
 Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 Environment=MATCH_STORE_FILE=/var/lib/surebet-server/identity/match_registry.sqlite3
+# Produkčný profil párovania (zapisuje Inspector; scanner potvrdzuje v match_profiles.scanner.json)
+Environment=MATCH_PROFILES_FILE=/var/lib/surebet-server/identity/match_profiles.json
 EnvironmentFile=/etc/surebet-server/scanner.env
 # BOOKMAKERS a INGEST_REMOTE generuje surebetctl zo zapnutých zdrojov (prepisuje scanner.env)
 EnvironmentFile=-/etc/surebet-server/scanner-sources.env

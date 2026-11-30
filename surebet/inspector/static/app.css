@@ -332,6 +332,17 @@ pre.json { margin: 0; background: var(--panel); border: 1px solid var(--line); b
 ul.plain { margin: 4px 0; padding-left: 18px; }
 ul.plain li { margin: 2px 0; }
 
+/* ---------- porovnanie profilov A/B ---------- */
+.abgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+.abcol { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.abcol > h3 { margin: 0; }
+.abfields { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px 12px; }
+.abf { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.abf.ver span:first-of-type::after { content: " · overená vrstva"; color: var(--warn); }
+.abstats td, .abstats th { white-space: nowrap; }
+.abtop { text-align: left; font-size: 11px; white-space: normal; }
+@media (max-width: 1180px) { .abgrid { grid-template-columns: minmax(0, 1fr); } }
+
 /* ---------- responsive ---------- */
 .mswitch { display: none; }
 @media (max-width: 1180px) {

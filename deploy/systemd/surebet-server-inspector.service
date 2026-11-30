@@ -13,6 +13,8 @@ Group=surebet-server
 Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 INSPECTOR_PORT=8790
 EnvironmentFile=/etc/surebet-server/inspector.env
 Environment=MATCH_STORE_FILE=/var/lib/surebet-server/identity/match_registry.sqlite3
+# Profily párovania A/B: Inspector zapisuje, scanner číta produkčný profil (surebet/match_profiles.py)
+Environment=MATCH_PROFILES_FILE=/var/lib/surebet-server/identity/match_profiles.json
 EnvironmentFile=-/etc/surebet-server/scanner-sources.env
 EnvironmentFile=-/etc/surebet-server/odds-export.env
 WorkingDirectory=/var/lib/surebet-server/inspector

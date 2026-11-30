@@ -125,6 +125,9 @@ flowchart LR
   hlavičky v ktorejkoľvek stávkovke, takže v produkcii (30. 11. 2026) vypadli všetky diagnostické riadky
   približne v každom druhom behu aj pri každom obnovení zobrazenia.
   Zaniknutá príležitosť ostáva viditeľná 10 min s dôvodom a bez aktuálneho skóre overenia.
+  **Porovnanie profilov A/B** (predvolene vypnuté): dráha A s produkčným profilom (ten istý číta scanner)
+  a tieňová dráha B nad tým istým vstupom a v tom istom okamihu kontroly, s oddelenými štatistikami,
+  históriou, vysvetlením rozdielov, povýšením B a spätným krokom – `docs/arb-profile-comparison.md`.
 
 ## Kvalita zberu
 
