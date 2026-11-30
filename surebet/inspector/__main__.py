@@ -156,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     arb_history = ArbHistory(os.path.join(a.history_dir, "arb_history.sqlite3"), retain_days=a.retain_days,
                              retain_mb=a.retain_mb, min_free_mb=a.min_free_mb)
     arb = ArbSearch(hub, profiles=profiles, history=arb_history)
+    hub.processing_extra = arb.resource_summary
     server = make_server(hub, arb, a.host, a.port)
     ingest = None
     if not a.no_ingest:

@@ -473,6 +473,20 @@ class ArbSearch:
             raise ValueError("história príležitostí nie je zapnutá (chýba --history-dir)")
         return self.history.clear(lanes)
 
+    def resource_summary(self) -> dict:
+        """Ploché metriky dráh pre prevádzkový monitoring (`/api/ops` → quality.resources.processing)."""
+        now = self._clock()
+        with self._stats_lock:
+            rec = self.compare.record(now)
+        out = {"arb_running": self.running, "arb_shadow_enabled": "B" in self.lanes,
+               "arb_shadow_paused": (self.guard.paused or "")[:64] or None}
+        for key, lane in ((rec or {}).get("lanes") or {}).items():
+            out[f"arb_{key.lower()}_cpu_share"] = lane["cpu"]["share"]
+            out[f"arb_{key.lower()}_seconds_p50"] = lane["seconds"]["p50"]
+            out[f"arb_{key.lower()}_lag_p50"] = lane["lag"]["p50"]
+            out[f"arb_{key.lower()}_coverage"] = lane["coverage"]
+        return out
+
     def consistency(self, state: dict, now: float) -> dict | None:
         if self.profiles.path is None:
             return None
@@ -581,7 +595,7 @@ class ArbSearch:
             pass                                               # snímka sa ponechá pre obe dráhy
         return Check(checked_at, final, snapshot, inp.evidence.revision == final.revision, inp.family)
 
-    def _lane_run(self, lane: Lane, inp: Input, check: Check | None) -> tuple:
+    def _lane_run(self, lane: Lane, inp: Input, check: Check | None, run_id: str | None) -> tuple:
         started, cpu, rss = time.perf_counter(), time.thread_time(), current_rss_mb()
         comp = lane.compute(inp)
         if check is None:
@@ -597,7 +611,7 @@ class ArbSearch:
         self._finish([(lane.key, o) for o in changes], info)
         summary = summarize(lane.key, inp.seq, lane.params, comp)
         with self._stats_lock:
-            self.compare.processed(lane.key, inp, summary, metrics, active, comp.counts)
+            self.compare.processed(lane.key, inp, summary, metrics, active, comp.counts, run_id)
         return check, summary, metrics
 
     def run_once(self) -> float:
@@ -605,7 +619,8 @@ class ArbSearch:
         inp = self._input()
         if self.compare.run is None:           # run_once bez start() (testy, offline replay) má tiež štatistiky
             self._begin_run(self.profiles.snapshot(), inp.now)
-        check, summary_a, metrics_a = self._lane_run(self.lanes["A"], inp, None)
+        run_id = self.compare.run["id"]        # vstup rozpracovaný cez hranicu behu sa nezapočíta
+        check, summary_a, metrics_a = self._lane_run(self.lanes["A"], inp, None, run_id)
         lane_b = self.lanes.get("B")
         if lane_b is None:
             return 0.0
@@ -616,14 +631,14 @@ class ArbSearch:
                                           run["started"] if run else now)
         if not ok:
             with self._stats_lock:
-                self.compare.gap(inp.seq, why, kind, now)
+                self.compare.gap(inp.seq, why, kind, now, run_id)
             if kind == "pause":
                 with self._lock:
                     changes = lane_b.close_all(now, f"tieň pozastavený: {why}", censored=True)
                 self._finish([("B", o) for o in changes], None)
             return 0.0
         try:
-            _check, summary_b, metrics_b = self._lane_run(lane_b, inp, check)
+            _check, summary_b, metrics_b = self._lane_run(lane_b, inp, check, run_id)
         except Exception as e:  # noqa: BLE001 – chyba tieňa nesmie ovplyvniť produkčnú dráhu
             log.exception("tieňová dráha B zlyhala")
             lane_b.error = f"{type(e).__name__}: {e}"
@@ -633,11 +648,11 @@ class ArbSearch:
             self._finish([("B", o) for o in changes], None)
             with self._stats_lock:
                 self.compare.failed("B", lane_b.error)
-                self.compare.gap(inp.seq, f"chyba výpočtu tieňa: {lane_b.error}", "error", now)
+                self.compare.gap(inp.seq, f"chyba výpočtu tieňa: {lane_b.error}", "error", now, run_id)
             return 0.0
         self.guard.note_run(metrics_b["done_at"], metrics_b["cpu"])
         with self._stats_lock:
-            self.compare.common(inp, summary_a, summary_b)
+            self.compare.common(inp, summary_a, summary_b, run_id)
         return metrics_b["seconds"]
 
     @staticmethod

@@ -2290,9 +2290,10 @@ function abStatsTable(cmp, lanes) {
     ${row("· overené / diagnostické", (x) => `${x.distinct.verified} / ${x.distinct.diagnostic}`)}
     ${row("Životnosť p50 / p90 / max", (x) => `${fmtN(x.lifetimes.p50, 0)} / ${fmtN(x.lifetimes.p90, 0)} / ${fmtN(x.lifetimes.max, 0)} s`, "ukončené výskyty; prerušené pauzou/zmenou profilu sa nepočítajú")}
     ${row("· ukončené / prerušené", (x) => `${x.lifetimes.closed} / ${x.lifetimes.censored}`)}
-    ${row("Štítky overené TP/FP · presnosť", (x) => lab(x, "all", "verified"), "rovnaké Betradar ID; FortunaSK–Tipos môže byť aj kotvou overenej cesty")}
-    ${row("Štítky neoverené TP/FP · presnosť", (x) => lab(x, "all", "diagnostic"))}
-    ${row("Úplnosť (všetky / nezávislé)", (x) => `${fmtPct(x.labels.all.all.recall)} / ${fmtPct(x.labels.independent.all.recall)}`, "nezávislé = páry s NikeSK alebo Synottip (ich ID nie sú kotvy)")}
+    ${row("Štítky overené TP/FP · presnosť", (x) => lab(x, "all", "verified"), "súčet cez spoločné vstupy (mikropriemer); štítok = rovnaké Betradar ID; FortunaSK–Tipos môže byť aj kotvou overenej cesty")}
+    ${row("Štítky neoverené TP/FP · presnosť", (x) => lab(x, "all", "diagnostic"), "súčet cez spoločné vstupy (mikropriemer)")}
+    ${row("Úplnosť (všetky / nezávislé)", (x) => `${fmtPct(x.labels.all.all.recall)} / ${fmtPct(x.labels.independent.all.recall)}`, "mikropriemer cez spoločné vstupy; nezávislé = páry s NikeSK alebo Synottip (ich ID nie sú kotvy)")}
+    ${row("Rozlíšené chybné páry", (x) => `${x.labels.false_distinct ?? 0}`, "rôzne páry so štítkami rôznych zápasov – detail v API (labels.false_pairs)")}
     ${row("Zamietnutia (súhrn)", (x) => `<div class="abtop">${top(x.rejections, AB_REJECT)}</div>`)}
     ${row("Zánik príležitostí", (x) => `<div class="abtop">${top(x.invalidations, AB_INVALID)}</div>`)}
   </table>`;
@@ -2354,8 +2355,11 @@ function renderAB(force) {
     if (cmp) {
       const sp = (x) => `oba <b>${x.both}</b> · len A <b>${x.only_a}</b> · len B <b>${x.only_b}</b>${x.truncated ? " (skrátené)" : ""}`;
       const causes = (k) => Object.entries((cmp.causes || {})[k] || {}).map(([c, n]) => `<span class="tag">${esc((cmp.cause_labels || {})[c] || c)} ${n}</span>`).join("") || '<span class="dim">–</span>';
-      html += `<div class="note" style="margin-top:6px">Spoločné vstupy <b>${cmp.common_inputs}</b> (posledný ${esc(cmp.last_common_seq ?? "–")}) ·
-        príležitosti: ${sp(cmp.opportunities)} · páry zápasov: ${sp(cmp.matches)}
+      const pi = cmp.per_input || {};
+      const avg = (x) => x ? `oba <b>${x.both}</b> · len A <b>${x.only_a}</b> · len B <b>${x.only_b}</b>` : "–";
+      html += `<div class="note" style="margin-top:6px">Spoločné vstupy <b>${cmp.common_inputs}</b> (posledný ${esc(cmp.last_common_seq ?? "–")})
+        <div>Priemer na spoločný vstup – príležitosti: ${avg(pi.opps)} · páry zápasov: ${avg(pi.matches)}</div>
+        <div title="Zjednotenie za celý beh: pár/príležitosť, ktorú dráha našla aspoň raz. Pri nestabilnom profile je vyššie ako priemer na vstup.">Rozlíšené za beh – príležitosti: ${sp(cmp.opportunities)} · páry zápasov: ${sp(cmp.matches)}</div>
         <div>Príčiny rozdielov príležitostí: ${causes("opps")}</div><div>Príčiny rozdielov párov (vzorka): ${causes("matches")}</div>
         ${Object.keys(cmp.skipped || {}).length ? `<div>Vynechané vstupy tieňa: ${Object.entries(cmp.skipped).map(([k, n]) => `${esc({ pause: "pauza", budget: "rozpočet CPU", error: "chyba" }[k] || k)} ${n}`).join(" · ")}</div>` : ""}</div>`;
       if ((cmp.gaps || []).length) html += `<details class="conf-d"><summary>Medzery tieňa (${cmp.gaps.length}${cmp.gaps_dropped ? ` + ${cmp.gaps_dropped} staršie` : ""})</summary><table class="tbl"><tr><th>Vstupy</th><th>Od</th><th>Do</th><th>Dôvod</th></tr>

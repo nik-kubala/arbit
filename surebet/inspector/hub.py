@@ -256,6 +256,7 @@ class Hub:
         self.endpoints, self.enabled, self._clock = endpoints, enabled, clock
         self.cli_families = dict(families or {})       # --family BK=RODINA (autoritatívne, ako register)
         self.fleet = None                               # príjem od producentov (Fleet), ak je zapnutý
+        self.processing_extra = None                    # ploché metriky arbitráže A/B do quality.resources.processing
         self.poll_sec, self.fast_sec, self.timeout = poll_sec, fast_sec, timeout
         self._tmp = history_dir is None                 # testy: dočasná história, zmaže ju close()
         self.history_dir = tempfile.mkdtemp(prefix="inspector-history-") if self._tmp else history_dir
@@ -933,6 +934,11 @@ class Hub:
                       "backpressure_sec": round(sum(ln.wait_sec for ln in lanes), 2) if batches else None,
                       "sample_ms": round((time.perf_counter() - start) * 1000, 2),
                       "sample_cpu_ms": round((time.thread_time() - cpu) * 1000, 2)}
+        if self.processing_extra is not None:
+            try:
+                processing.update(self.processing_extra())
+            except Exception:  # noqa: BLE001 – metrika arbitráže nesmie zhodiť prevádzkový monitoring
+                log.exception("Metriky arbitráže pre monitoring zlyhali")
         resources = self._quality_resources.sample(
             host, {ln.bookmaker: ln.history.queue_view() for ln in lanes}, processing, now)
         report = {"at": now, "rows": quality_rows, "resources": resources}

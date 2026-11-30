@@ -260,6 +260,13 @@ def test_identical_profiles_equivalent_and_isolated() -> None:
             assert cmp["common_inputs"] == 3 and cmp["opportunities"] == {"both": 1, "only_a": 0, "only_b": 0,
                                                                           "truncated": False}
             assert cmp["matches"]["only_a"] == cmp["matches"]["only_b"] == 0 and cmp["matches"]["both"] == 1
+            assert cmp["per_input"] == {"opps": {"both": 1.0, "only_a": 0.0, "only_b": 0.0},
+                                        "matches": {"both": 1.0, "only_a": 0.0, "only_b": 0.0}}
+            # vstup rozpracovaný cez hranicu behu sa nezapočíta (inak B > A a pokrytie > 100 %)
+            with dual._stats_lock:
+                before = dual.compare.lanes["B"].inputs
+                dual.compare.processed("B", SimpleNamespace(seq=99, now=clock()), None, {}, 0, {}, "iný-beh")
+                assert dual.compare.lanes["B"].inputs == before
             lanes = st["comparison"]["lanes"]
             assert lanes["A"]["inputs"] == lanes["B"]["inputs"] == 3 and lanes["B"]["coverage"] == 1.0
             assert lanes["A"]["distinct"] == lanes["B"]["distinct"]

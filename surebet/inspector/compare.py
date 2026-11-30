@@ -178,47 +178,54 @@ def independent(pair) -> bool:
 
 
 class LabelStats:
-    """Presnosť/úplnosť párov dráhy proti štítkom; rozlíšené páry cez celý beh (len spoločné vstupy)."""
+    """Presnosť/úplnosť párov dráhy proti štítkom ako mikropriemer cez spoločné vstupy: každý vstup sa vyhodnotí
+    zvlášť a sčítajú sa počty. Zjednotenie párov cez celý beh by nestabilnému profilu (pár raz áno, raz nie)
+    nadhodnotilo úplnosť. Rozlíšené chybné páry ostávajú na kontrolu."""
+
+    SCOPES = ("all", "independent")
 
     def __init__(self):
-        self.tp = {c: BoundedSet() for c in ("verified", "diagnostic")}
-        self.fp = {c: BoundedSet() for c in ("verified", "diagnostic")}
-        self.matched = BoundedSet()
-        self.positives = BoundedSet()
+        self.inputs = 0
+        self.sums = {s: Counter() for s in self.SCOPES}
+        self.false_seen = BoundedSet()
         self.false_pairs: deque = deque(maxlen=20)
 
     def add(self, pairs: dict, lab: dict, positives: set) -> None:
-        self.positives.update(positives)
-        for pair, (cls, score) in pairs.items():
-            a, b = pair
-            if a in lab and b in lab:
-                if lab[a] == lab[b]:
-                    self.tp[cls].add(pair)
-                else:
-                    if pair not in self.fp[cls].items:
-                        self.false_pairs.append({"pair": list(pair), "class": cls, "score": score,
-                                                 "labels": [lab[a], lab[b]]})
-                    self.fp[cls].add(pair)
-            if pair in positives:
-                self.matched.add(pair)
+        self.inputs += 1
+        for scope, filt in (("all", lambda p: True), ("independent", independent)):
+            acc = self.sums[scope]
+            acc["positives"] += sum(1 for p in positives if filt(p))
+            for pair, (cls, score) in pairs.items():
+                if not filt(pair):
+                    continue
+                a, b = pair
+                if a in lab and b in lab:
+                    if lab[a] == lab[b]:
+                        acc[f"{cls}_tp"] += 1
+                    else:
+                        acc[f"{cls}_fp"] += 1
+                        if scope == "all" and pair not in self.false_seen.items:
+                            self.false_pairs.append({"pair": list(pair), "class": cls, "score": score,
+                                                     "labels": [lab[a], lab[b]]})
+                        if scope == "all":
+                            self.false_seen.add(pair)
+                if pair in positives:
+                    acc["matched"] += 1
 
     def view(self) -> dict:
-        def block(filt):
+        def block(acc):
             out = {}
             for cls in ("verified", "diagnostic"):
-                tp = sum(1 for p in self.tp[cls].items if filt(p))
-                fp = sum(1 for p in self.fp[cls].items if filt(p))
+                tp, fp = acc[f"{cls}_tp"], acc[f"{cls}_fp"]
                 out[cls] = {"tp": tp, "fp": fp, "precision": round(tp / (tp + fp), 4) if tp + fp else None}
             tp = out["verified"]["tp"] + out["diagnostic"]["tp"]
             fp = out["verified"]["fp"] + out["diagnostic"]["fp"]
-            pos = sum(1 for p in self.positives.items if filt(p))
-            hit = sum(1 for p in self.matched.items if filt(p))
+            pos, hit = acc["positives"], acc["matched"]
             out["all"] = {"tp": tp, "fp": fp, "precision": round(tp / (tp + fp), 4) if tp + fp else None,
                           "positives": pos, "matched": hit, "recall": round(hit / pos, 4) if pos else None}
             return out
-        return {"all": block(lambda p: True), "independent": block(independent),
-                "false_pairs": list(self.false_pairs),
-                "truncated": any(s.truncated for s in (*self.tp.values(), *self.fp.values(), self.positives))}
+        return {"inputs": self.inputs, **{s: block(self.sums[s]) for s in self.SCOPES},
+                "false_pairs": list(self.false_pairs), "false_distinct": len(self.false_seen)}
 
 
 # ---------------------------------------------------------------------------------------------- vysvetlenia
@@ -415,6 +422,7 @@ class Comparison:
         self.gaps: deque = deque(maxlen=GAPS_MAX)
         self.gaps_dropped = 0
         self.skipped: Counter = Counter()
+        self.per_input: Counter = Counter()
         self.last_common_seq = None
 
     def begin(self, state: dict, now: float, lanes) -> dict:
@@ -435,9 +443,14 @@ class Comparison:
         self.run = None
         return record
 
-    def processed(self, lane: str, inp, summary: Summary, metrics: dict, active: int, counts: dict) -> None:
+    def _current(self, run_id) -> bool:
+        """Vstup rozpracovaný cez hranicu behu (zmena profilu/parametrov počas výpočtu) sa nezapočíta nikde."""
+        return self.run is not None and (run_id is None or self.run["id"] == run_id)
+
+    def processed(self, lane: str, inp, summary: Summary, metrics: dict, active: int, counts: dict,
+                  run_id: str | None = None) -> None:
         st = self.lanes.get(lane)
-        if st is None:
+        if st is None or not self._current(run_id):
             return
         st.inputs += 1
         st.first_seq = inp.seq if st.first_seq is None else st.first_seq
@@ -495,7 +508,9 @@ class Comparison:
         st.life_max = max(st.life_max, life)
         st.lifetimes.append(life)
 
-    def gap(self, seq: int, reason: str, kind: str, now: float) -> None:
+    def gap(self, seq: int, reason: str, kind: str, now: float, run_id: str | None = None) -> None:
+        if not self._current(run_id):
+            return
         self.skipped[kind] += 1
         last = self.gaps[-1] if self.gaps else None
         if last is not None and last["reason"] == reason and last["to_seq"] == seq - 1:
@@ -506,9 +521,9 @@ class Comparison:
         self.gaps.append({"from_seq": seq, "to_seq": seq, "from_at": now, "to_at": now, "inputs": 1,
                           "reason": reason, "kind": kind})
 
-    def common(self, inp, sa: Summary, sb: Summary) -> None:
+    def common(self, inp, sa: Summary, sb: Summary, run_id: str | None = None) -> None:
         """Porovnanie na vstupe, ktorý spracovali obe dráhy (rovnaké exporty, register, čas aj kontrola)."""
-        if self.run is None or not {"A", "B"} <= self.lanes.keys():
+        if not self._current(run_id) or not {"A", "B"} <= self.lanes.keys():
             return
         self.common_inputs += 1
         self.last_common_seq = inp.seq
@@ -519,6 +534,10 @@ class Comparison:
         self.seen["B"].update(acc_b)
         self.match_seen["A"].update(sa.pairs)
         self.match_seen["B"].update(sb.pairs)
+        for kind, a, b in (("opps", acc_a, acc_b), ("matches", sa.pairs.keys(), sb.pairs.keys())):
+            self.per_input[f"{kind}:both"] += len(a & b)
+            self.per_input[f"{kind}:only_a"] += len(a - b)
+            self.per_input[f"{kind}:only_b"] += len(b - a)
         lab, positives = inp.labels()
         self.lanes["A"].labels.add(sa.pairs, lab, positives)
         self.lanes["B"].labels.add(sb.pairs, lab, positives)
@@ -551,10 +570,14 @@ class Comparison:
         for key, n in self.causes.items():
             kind, _, cause = key.partition(":")
             causes.setdefault(kind, {})[cause] = n
+        n = self.common_inputs or 1
+        per_input = {kind: {k: round(self.per_input[f"{kind}:{k}"] / n, 1) for k in ("both", "only_a", "only_b")}
+                     for kind in ("opps", "matches")}
+        # opportunities/matches = rozlíšené za celý beh (zjednotenie); per_input = priemer na spoločný vstup
         return {"common_inputs": self.common_inputs, "last_common_seq": self.last_common_seq,
-                "opportunities": split(self.seen), "matches": split(self.match_seen), "causes": causes,
-                "cause_labels": CAUSE_LABELS, "gaps": list(self.gaps), "gaps_dropped": self.gaps_dropped,
-                "skipped": dict(self.skipped)}
+                "opportunities": split(self.seen), "matches": split(self.match_seen), "per_input": per_input,
+                "causes": causes, "cause_labels": CAUSE_LABELS, "gaps": list(self.gaps),
+                "gaps_dropped": self.gaps_dropped, "skipped": dict(self.skipped)}
 
     def record(self, now: float) -> dict | None:
         if self.run is None:
