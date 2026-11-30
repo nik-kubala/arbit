@@ -1471,8 +1471,10 @@ def test_side_codebook_failure_keeps_detail_only():
 
 
 def test_adapter_overview_market_time_and_max_age():
-    """Trh obnovený typovaným prehľadom má confirmed_at z času prehľadu (novší než zápas/detail) a max_age
-    = 2 × max(60, overview interval jeho pásma); trhy mimo prehľadu držia čas a platnosť detailu."""
+    """Trh obnovený typovaným prehľadom má confirmed_at z času prehľadu (novší než zápas/detail); platnosť
+    = 2 × max(60, overview interval jeho pásma), no trh z posledného detailu nevyprší skôr než by vypršal podľa
+    detailu (typovaný prehľad ho môže v ďalšej dávke vynechať). Trh, ktorý detail nepotvrdil, má iba platnosť
+    prehľadu; trhy mimo prehľadu držia čas a platnosť detailu."""
     from ..bookmakers.fortuna.adapter import FortunaAdapter
     tid = "ufo:tour:test-a"
     fid = "ufo:mtch:test-a1"
@@ -1489,6 +1491,9 @@ def test_adapter_overview_market_time_and_max_age():
     eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1))
     adapter = FortunaAdapter(eng, clock=clock, threads=False)
     eng.run_cycle(clock.t + 10_000)
+    fresh = _market(f"ufo:mkt:{fid}-06", fid, name="Počet gólov v zápase 6.5",
+                    outcomes=(("Menej ako 6.5", 1.5), ("Viac ako 6.5", 2.5)), market_type="ufo:mtyp:0w-05")
+    fake.overview[fid] = [main, fresh]                                  # nová línia, ktorú detail ešte nevidel
     clock.tick(700)                                                       # overview splatný, detail nie
     eng.run_cycle(clock.t + 10_000)
     view = next(iter(eng.views()))
@@ -1496,10 +1501,12 @@ def test_adapter_overview_market_time_and_max_age():
     batch = adapter._prematch_batch(eng.status(), clock.t)
     fx = next(f for f in batch.fixtures if f.id == fid)
     by_key = {m.id: m for m in fx.markets}
-    ov, det = by_key[main["id"]], by_key[extra["id"]]
-    assert ov.confirmed_at == view.overview_at > fx.confirmed_at == view.detail_at
+    ov, det, new = by_key[main["id"]], by_key[extra["id"]], by_key[fresh["id"]]
+    assert ov.confirmed_at == new.confirmed_at == view.overview_at > fx.confirmed_at == view.detail_at
     assert det.confirmed_at == view.detail_at
-    assert ov.max_age == 2 * 600 and det.max_age == 2 * 1800, (ov.max_age, det.max_age)  # detail: pásmo 1800, mierka >= 1
+    assert det.max_age == 2 * 1800, det.max_age                          # detail: pásmo 1800, mierka >= 1
+    assert ov.confirmed_at + ov.max_age == det.confirmed_at + det.max_age > ov.confirmed_at + 2 * 600
+    assert new.max_age == 2 * 600, new.max_age
 
 
 def test_untyped_overview_still_deletes_missing_markets():

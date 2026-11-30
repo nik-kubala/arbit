@@ -134,6 +134,7 @@ class FixtureView:
     overview_at: float | None = None    # finished_at poslednej aplikovanej snímky overview
     detail_scale: float = 0.0           # mierka platnosti detailu spolu s trhmi (refresh_interval(view=…))
     overview_side: bool = False         # prehľad potvrdený ako vedľajší kanál popri detaile (kratšie pásmo platnosti)
+    detail_ids: frozenset = frozenset() # ID trhov poslednej snímky detailu (ich platnosť neskracuje vedľajší kanál)
 
 
 @dataclass
@@ -201,6 +202,7 @@ class _FixtureState:
     # mierka `fit_scale` (≥ 1) v čase posledného úspešného detailu = základ `max_age` jeho kurzov spolu s aktuálnym
     # pásmom: boost/nové zápasy platnosť potvrdeného kurzu nepredĺžia ani nezmenia token exportu; 0 = bez detailu
     detail_scale: float = 0.0
+    detail_ids: frozenset = frozenset()             # ID trhov poslednej aplikovanej snímky detailu
     overview_at: float | None = None
     # rola prehľadu pri jeho potvrdení (vedľajší kanál = overview_tiers): platnosť kurzov prehľadu sa po skončení
     # cooldownu 404 ani po zlyhanom probe detailu nemení (inak sa vypršané kurzy prehľadu vrátili do exportu)
@@ -441,7 +443,7 @@ class PrematchEngine:
         """Konzistentná snímka PRE-MATCH zápasov (bez LIVE a iných druhov)."""
         with self._lock:
             out = [FixtureView(st.fixture, st.league, st.markets, st.markets_at, st.markets_endpoint,
-                               st.detail_at, st.overview_at, st.detail_scale, st.overview_side)
+                               st.detail_at, st.overview_at, st.detail_scale, st.overview_side, st.detail_ids)
                    for st in self._fixtures.values() if st.fixture.kind == "PREMATCH"]
         out.sort(key=lambda v: (v.fixture.start_ms is None, v.fixture.start_ms or 0, v.fixture.id))
         return out
@@ -1922,6 +1924,7 @@ class PrematchEngine:
                             self._diag_gap.append((_tier_label(self.cfg.tiers, st.fixture, o.finished_at),
                                                    o.finished_at - st.detail_at))
                         st.detail_at, st.detail_started_at, st.detail_retry_at = o.finished_at, o.started_at, 0.0
+                        st.detail_ids = frozenset(m.id for m in o.markets)
                         st.prefer_overview_until = 0.0
                         # mierka ≥ 1: rýchlejšia obnova pri malej ponuke (alebo mierka z neúplného katalógu pri
                         # štarte) platnosť nesprísni pod pevné pásma – inak by kurz vypršal pred plánovanou obnovou
