@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 from collections import Counter, deque
@@ -47,6 +48,15 @@ BACKOFF_FLOOR = 0.1           # najmenší interval po spomalení, aj keď je mi
 METRIC_SAMPLES = 8192         # posledné požiadavky pre metriky (ohraničená pamäť)
 DISCOVERY_ENDPOINTS = frozenset(("categories", "events", "sports", "tournaments", "session", "discovery",
                                  "sports_tree"))
+_TOKENISH = re.compile(rb"[A-Za-z0-9+/=_-]{24,}")    # tokeny/base64 sa do logu nedostanú
+
+
+def body_hint(r, body: bytes, e: Exception) -> str:
+    """Krátky bezpečný popis tela, ktoré nie je JSON: typ, kódovanie, chyba parsera, začiatok tela."""
+    headers = getattr(r, "headers", None) or {}
+    head = _TOKENISH.sub(b"~", body[:120])
+    return (f"({headers.get('Content-Type') or '-'}, {headers.get('Content-Encoding') or 'identity'}, "
+            f"{type(e).__name__}: {str(e)[:80]}, začiatok {head!r})")
 
 
 @dataclass(frozen=True)
@@ -398,9 +408,9 @@ class PoliteHTTP:
                 return Result(False, 200, None, "too_large", finished - started, started, finished, wire, body_len)
             try:
                 data = json.loads(body)
-            except ValueError:
-                return self._fail(endpoint, 200, "invalid_json", started, wire=wire, body=body_len,
-                                  kind=kind, demand=demand)
+            except ValueError as e:
+                return self._fail(endpoint, 200, "invalid_json", started, body_hint(r, body, e), wire=wire,
+                                  body=body_len, kind=kind, demand=demand)
         else:                                       # injektovaná testovacia session bez streamovania
             try:
                 data = r.json()

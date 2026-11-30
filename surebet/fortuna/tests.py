@@ -343,6 +343,14 @@ def test_http_transport() -> None:
                     rate_wait=lambda k, i: None, max_bytes=10)
     errs = {h.get("/d").error for _ in range(5)}
     assert errs == {"too_large"} and not h.paused()
+    # 200 s telom, ktoré nie je JSON: chyba invalid_json s typom, kódovaním a začiatkom tela, bez tokenu
+    html = b"<!DOCTYPE html><title>Udrzba</title>tok=" + b"Ab9" * 20
+    h = FortunaHTTP("https://x/offer", 0.5, "t", session=FakeSession([StreamResp(
+        200, html, 7, {"Content-Type": "text/html", "Content-Encoding": "gzip"})]), clock=clock,
+        rate_wait=lambda k, i: None)
+    assert h.get("/d").error == "invalid_json"
+    err = h.stats()["last_error"]
+    assert "text/html" in err and "gzip" in err and "<title>Udrzba" in err and "Ab9Ab9" not in err, err
     # pauza, ktorá začala počas čakania v limiteri, zastaví aj čakajúcu požiadavku
     s = FakeSession([FakeResp(200, [])])
     h = FortunaHTTP("https://x/offer", 0.5, "t", session=s, clock=clock,
