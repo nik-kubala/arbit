@@ -343,14 +343,16 @@ def test_http_transport() -> None:
                     rate_wait=lambda k, i: None, max_bytes=10)
     errs = {h.get("/d").error for _ in range(5)}
     assert errs == {"too_large"} and not h.paused()
-    # 200 s telom, ktoré nie je JSON: chyba invalid_json s typom, kódovaním a začiatkom tela, bez tokenu
+    # 200 s telom, ktoré nie je JSON: chyba invalid_json s typom, kódovaním, presmerovaním, titulkom, bez tokenu
     html = b"<!DOCTYPE html><title>Udrzba</title>tok=" + b"Ab9" * 20
-    h = FortunaHTTP("https://x/offer", 0.5, "t", session=FakeSession([StreamResp(
-        200, html, 7, {"Content-Type": "text/html", "Content-Encoding": "gzip"})]), clock=clock,
-        rate_wait=lambda k, i: None)
+    page = StreamResp(200, html, 7, {"Content-Type": "text/html", "Content-Encoding": "gzip"})
+    page.history, page.url = [StreamResp(302, b"", 0)], "https://www.x.sk/lp/novy/?t=" + "Ab9" * 20
+    h = FortunaHTTP("https://x/offer", 0.5, "t", session=FakeSession([page]), clock=clock,
+                    rate_wait=lambda k, i: None)
     assert h.get("/d").error == "invalid_json"
     err = h.stats()["last_error"]
-    assert "text/html" in err and "gzip" in err and "<title>Udrzba" in err and "Ab9Ab9" not in err, err
+    assert "text/html" in err and "gzip" in err and "titulok b'Udrzba'" in err and "Ab9Ab9" not in err, err
+    assert "presmerovanie 302 -> www.x.sk/lp/novy/," in err, err
     # pauza, ktorá začala počas čakania v limiteri, zastaví aj čakajúcu požiadavku
     s = FakeSession([FakeResp(200, [])])
     h = FortunaHTTP("https://x/offer", 0.5, "t", session=s, clock=clock,

@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -49,14 +50,26 @@ METRIC_SAMPLES = 8192         # posledné požiadavky pre metriky (ohraničená 
 DISCOVERY_ENDPOINTS = frozenset(("categories", "events", "sports", "tournaments", "session", "discovery",
                                  "sports_tree"))
 _TOKENISH = re.compile(rb"[A-Za-z0-9+/=_-]{24,}")    # tokeny/base64 sa do logu nedostanú
+_TITLE = re.compile(rb"<title[^>]*>([^<]{0,120})", re.I)
+
+
+def _where(url: str | None) -> str:
+    """Host a cesta bez dotazu (query môže niesť tajné hodnoty)."""
+    u = urlsplit(url or "")
+    return f"{u.netloc}{u.path}" or "-"
 
 
 def body_hint(r, body: bytes, e: Exception) -> str:
-    """Krátky bezpečný popis tela, ktoré nie je JSON: typ, kódovanie, chyba parsera, začiatok tela."""
+    """Krátky bezpečný popis tela, ktoré nie je JSON: typ, kódovanie, presmerovanie, titulok, začiatok tela."""
     headers = getattr(r, "headers", None) or {}
     head = _TOKENISH.sub(b"~", body[:120])
+    hops = " ".join(f"{h.status_code}" for h in getattr(r, "history", None) or ())
+    title = _TITLE.search(body[:65536])
     return (f"({headers.get('Content-Type') or '-'}, {headers.get('Content-Encoding') or 'identity'}, "
-            f"{type(e).__name__}: {str(e)[:80]}, začiatok {head!r})")
+            f"{type(e).__name__}: {str(e)[:80]}, "
+            + (f"presmerovanie {hops} -> {_where(getattr(r, 'url', None))}, " if hops else "")
+            + (f"titulok {_TOKENISH.sub(b'~', title.group(1).strip())!r}, " if title else "")
+            + f"začiatok {head!r})")
 
 
 @dataclass(frozen=True)
