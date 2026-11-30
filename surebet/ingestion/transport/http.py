@@ -128,9 +128,11 @@ class PoliteHTTP:
                  max_in_flight: int = 4, max_bytes: int = 16 * 2**20, max_interval: float = 8.0,
                  adaptive: bool = True, rate_initial_rps: float | None = None,
                  rate_adaptive_ceiling_rps: float | None = None, rate_hard_max_rps: float | None = None,
-                 rate_window_sec: float | None = None, rate_state: str | Path | None = None):
+                 rate_window_sec: float | None = None, rate_state: str | Path | None = None,
+                 redirects: bool = True):
         self.base, self.name = base.rstrip("/"), name
         self.min_interval, self.lane, self.timeout, self.block_pause = min_interval, lane, timeout, block_pause
+        self._redirects = {} if redirects else {"allow_redirects": False}   # False: 3xx je zlyhanie (údržba)
         self.max_in_flight = max(1, int(max_in_flight))
         self.max_bytes, self.adaptive = max_bytes, adaptive
         self.max_interval = max(max_interval, min_interval)
@@ -300,12 +302,13 @@ class PoliteHTTP:
     # ------------------------------------------------------------------ požiadavka
     def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
         return self._request(endpoint, lambda: self.session.get(self.base + path, params=params,
-                                                                timeout=self.timeout, stream=True))
+                                                                timeout=self.timeout, stream=True, **self._redirects))
 
     def post(self, path: str, body: Any, endpoint: str = "other", headers: dict | None = None) -> Result:
         """POST s JSON telom (API, ktoré čítanie ponuky robí POSTom); rovnaké limity, pauzy a stropy ako get()."""
         return self._request(endpoint, lambda: self.session.post(self.base + path, json=body, headers=headers,
-                                                                 timeout=self.timeout, stream=True))
+                                                                 timeout=self.timeout, stream=True,
+                                                                 **self._redirects))
 
     def _request(self, endpoint: str, send) -> Result:
         now = self.clock()
@@ -402,6 +405,7 @@ class PoliteHTTP:
             self._pause(max(wait, 1.0), f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
             return Result(False, status, None, "rate_limited", finished - started, started, finished)
         return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started,
+                          f"presmerovanie -> {_where(headers.get('Location'))}" if 300 <= status < 400 else "",
                           kind=kind, demand=demand)
 
     def _ok(self, r, endpoint: str, started: float, kind: str, demand: bool) -> Result:

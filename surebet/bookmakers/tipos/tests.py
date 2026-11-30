@@ -1330,25 +1330,40 @@ def test_client_protocol_and_http_post():
     from ...ingestion.transport.http import PoliteHTTP
 
     class Resp:
-        def __init__(self, status, body=None):
-            self.status_code, self.body, self.headers = status, body, {}
+        def __init__(self, status, body=None, headers=None):
+            self.status_code, self.body, self.headers = status, body, headers or {}
 
         def json(self):
             return self.body
 
     class Session:
         def __init__(self, script):
-            self.headers, self.script, self.calls = {}, list(script), []
+            self.headers, self.script, self.calls, self.kw = {}, list(script), [], []
 
-        def post(self, url, json=None, headers=None, timeout=None, stream=False):
+        def post(self, url, json=None, headers=None, timeout=None, stream=False, **kw):
             self.calls.append((url.removeprefix(api.BASE), json, headers))
+            self.kw.append(kw)
             return self.script.pop(0)
 
-    def client(script):
+    def client(script, **kw):
         s = Session(script)
         http = PoliteHTTP(api.BASE, api.HEADERS, name="tipos", session=s, clock=Clock(1.0),
-                          rate_wait=lambda k, i: None)
+                          rate_wait=lambda k, i: None, **kw)
         return api.TiposClient(http), s
+
+    # údržba 30. 11. 2026: API 302 na blog.etipos.sk; presmerovanie sa nesleduje, je to dočasné zlyhanie
+    # (nie blokovanie) a po skončení údržby ďalší prechod normálne získa token aj ponuku
+    c, s = client([Resp(302, headers={"Location": "https://blog.etipos.sk/odstavka-pracujeme-na-vylepseniach/?x=1"}),
+                   Resp(200, {"Result": 1, "Token": "t1"}), Resp(200, dict(_load("categories")["response"]))],
+                  redirects=False)
+    try:
+        c.categories()
+        raise AssertionError("presmerovanie musí byť chyba")
+    except api.ApiError as e:
+        assert not e.blocked and not e.paused and s.kw == [{"allow_redirects": False}]
+    err = c.http.stats()["last_error"]
+    assert err == "http_302 presmerovanie -> blog.etipos.sk/odstavka-pracujeme-na-vylepseniach/", err
+    assert len(c.categories()[0]) == 38 and c.http.stats()["consecutive_failures"] == 0
 
     cats = _load("categories")["response"]
     c, s = client([Resp(200, {"Result": 1, "Token": "t1"}), Resp(200, dict(cats)),
