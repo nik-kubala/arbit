@@ -48,11 +48,14 @@ Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z ver
      odpovede, endpoint overview), chýbajúci trh sa nikdy nemaže – typovaný prehľad má na zápas
      deterministický strop (~3 línie na typ), takže absencia nič nehovorí. Fixture-level `markets_at`
      (čas detailu) ani `detail_at` sa vedľajším kanálom neobnovujú: export a úplnosť stále viažu detail,
-     obnovené trhy nesú vlastný čas a `max_age` = 2 × max(60 s, interval prehľadu ich pásma).
-     Simulácia (`schedsim --bands 67,285,198,1114 --hours 2`, 4 req/s): hlavné trhy (min detail/side)
-     p50/p95 12,6/25,7 s v pásme <1 h, 26/51 s 1–6 h, 70/144 s 6–24 h a 252/485 s >24 h namiesto
-     474/916 s samotného detailu; detailové veky sú o ~5 % horšie (side kanál berie ~4 % kapacity,
-     dopyt zostáva v rozpočte).
+     obnovené trhy nesú vlastný čas a `max_age` = 2 × max(60 s, interval prehľadu ich pásma); trh, ktorý
+     bol aj v poslednom detaile (`FixtureView.detail_ids`), nikdy neexpiruje skôr než po tomto detaile
+     (`adapter._map_prematch`) – žiadny limit sa tým nepredlžuje.
+     Simulácia ustáleného stavu (`schedsim --bands 67,285,198,1114 --hours 4`, posledná hodina, 4 req/s):
+     hlavné trhy (min detail/side) p50/p95 13,1/25,5 s v pásme <1 h, 26/50 s 1–6 h, 70/142 s 6–24 h
+     a 242/462 s >24 h namiesto 46/88, 104/195, 232/434 a 465/881 s pôvodného detailu (53342a8);
+     detailové veky sú o ~5 % horšie (380/912 vs 362/867 s; side kanál ~0,15 req/s, −4,9 % detailov).
+     Produkčné meranie: `surebet/bookmakers/fortuna/VERIFICATION.md`, 30. 11. 2026.
    Ak dávka vynechá zápas, ten sa hneď overí samostatne; dávka sa zmenší na polovicu, len keď samostatná
    požiadavka zápas vráti (zmiznutý zápas dávku nezmenší, spustí obnovu zoznamu turnaja).
 5. Plánovač (`run_cycle`): trvalý pool `FORTUNA_WORKERS` vlákien, posuvné okno bez bariér, jedna fronta
@@ -179,7 +182,8 @@ Overené na reálnom webe (HAR z 12. 11. 2026, `fixtures/detail_1xn-022.json`, `
 - frontend nemá hromadný endpoint úplných detailov (iba `fixture/{id}/markets`).
 
 Neoverené (vyžaduje reálny web alebo nový HAR):
-- maximálna veľkosť dávky prehľadu (overené len 2 ID; pri vynechanom zápase sa dávka sama zmenší),
+- maximálna veľkosť dávky prehľadu (30. 11. overené 10/20/50 ID bez rozdielu voči jednotlivým volaniam;
+  50 ID + 64 typov naraz nie; pri vynechanom zápase sa dávka sama zmenší),
 - bezpečná súbežnosť a rýchlosť REST (bez hlavičiek limitov; postupné meranie R9),
 - kapacita WebSocketu (počet odberov `market.*` na spojenie, R10), správanie heartbeatov servera pri tichu,
 - ID typov trhov a pravidlá vyhodnotenia mimo hokeja (futbal/tenis/basketbal/st. tenis: názov z produkcie),
