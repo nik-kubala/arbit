@@ -511,6 +511,74 @@ def test_wire_coalesced_loss_does_not_restore_old_authority():
         assert near.fixture("BookA", "prematch", "f1", clock())[2] != old, mode
 
 
+def test_fresh_market_preserves_wire_continuity() -> None:
+    clock = Clock(1000.)
+    producer, consumer = OddsStore(clock), OddsStore(clock, identity_index=True)
+    health = Health(True, "ok", ttl=600.)
+    active = winner3("winner", 2.1, 3.4, 3.6, confirmed_at=1000.)
+    stale = two("goals", Semantics(TOTALS, 2, unit="goals", line=2.5), 1.9, 1.9, confirmed_at=1000.)
+    fallback = two("btts", Semantics(BTTS, 2), 1.9, 1.9)
+    fx = fix("f1", [active, stale, fallback], clock())
+    assert producer.apply(snap([fx], clock(), health=health)).status == APPLIED
+    before = producer.changes("BookA", "prematch")
+    assert consumer.apply(before).status == APPLIED
+    events, _ = bridge.export(consumer, "BookA", False, clock())
+    token = events[0].markets["h2h"]["home"][0].continuity
+
+    # Zoznam najprv potvrdí hlavný trh, potom zmení jeho cenu po vypršaní času detailu.
+    clock.t = 1059.
+    fx = replace(fx, markets=(replace(active, confirmed_at=clock()), stale, fallback))
+    assert producer.apply(delta(clock(), 2, 1, [fx], health=health)).status == APPLIED
+    first = producer.changes("BookA", "prematch", before.epoch, before.seq)
+    assert consumer.apply(first).status == APPLIED
+    clock.t = 1062.
+    fx = replace(fx, markets=(winner3("winner", 2.3, 3.4, 3.6, confirmed_at=clock()), stale, fallback))
+    assert producer.apply(delta(clock(), 3, 2, [fx], health=health)).status == APPLIED
+    update = producer.changes("BookA", "prematch", first.epoch, first.seq)
+    assert update.kind == DELTA and update.removed == ()
+    assert consumer.apply(update).status == APPLIED
+    events, _ = bridge.export(consumer, "BookA", False, clock())
+    assert set(events[0].markets) == {"h2h"}
+    quote = events[0].markets["h2h"]["home"][0]
+    assert (quote.price, quote.continuity) == (2.3, token)
+
+    # Po obnovení detailu je explicitne starý trh ďalej starý a spojitosť ostáva.
+    clock.t = 1063.
+    assert producer.apply(delta(clock(), 4, 3, confirmed=(("f1", clock()),), health=health)).status == APPLIED
+    confirmed = producer.changes("BookA", "prematch", update.epoch, update.seq)
+    assert confirmed.removed == ()
+    assert consumer.apply(confirmed).status == APPLIED
+    events, report = bridge.export(consumer, "BookA", False, clock())
+    assert report.market_rejections["stale"] == 1
+    assert events[0].markets["h2h"]["home"][0].continuity == token
+
+
+def test_market_cannot_mask_genuine_continuity_loss() -> None:
+    for mode in ("short_ttl", "suspended", "no_price", "future", "identity", "fixture_suspended"):
+        clock = Clock(1059.)
+        store = OddsStore(clock, identity_index=True)
+        market = winner3("winner", 2.1, 3.4, 3.6, confirmed_at=clock())
+        if mode == "short_ttl":
+            market = replace(market, max_age=2.)
+        elif mode == "suspended":
+            market = replace(market, status=SUSPENDED)
+        elif mode == "no_price":
+            market = replace(market, selections=(sel("winner-1", None, "home", SUSPENDED),))
+        elif mode == "future":
+            market = replace(market, confirmed_at=1200.)
+        fx = fix("f1", [market], 1000., participant_ids=("alpha", "beta"))
+        assert store.apply(snap([fx], clock())).status == APPLIED
+        before = store.changes("BookA", "prematch")
+        clock.t = 1062.
+        refreshed = replace(fx, confirmed_at=clock())
+        if mode == "identity":
+            refreshed = replace(refreshed, participant_ids=("other", "beta"))
+        elif mode == "fixture_suspended":
+            refreshed = replace(refreshed, status=SUSPENDED)
+        assert store.apply(delta(clock(), 2, 1, [refreshed])).status == APPLIED
+        assert store.changes("BookA", "prematch", before.epoch, before.seq).removed == ("f1",), mode
+
+
 def test_store_rejections() -> None:
     store = OddsStore(Clock(1000.0))
     good = winner3("m1", 2.1, 3.4, 3.6)

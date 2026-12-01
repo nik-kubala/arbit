@@ -15,8 +15,8 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 
-from ..ingestion.contract import CLOSED, OPEN, SNAPSHOT, SUSPENDED, Batch, Fixture, Market, Selection, valid_price
-from ..ingestion.bridge import CLOCK_AHEAD_SEC
+from ..ingestion.contract import (CLOCK_AHEAD_SEC, CLOSED, OPEN, SNAPSHOT, SUSPENDED, Batch, Fixture, Market,
+                                  Selection, valid_price)
 from ..ingestion.store import APPLIED, GAP, REJECTED
 from .history import History
 from .quality import MinuteCounts, market_time

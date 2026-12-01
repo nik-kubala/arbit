@@ -21,11 +21,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from ..models import Event, Quote
-from .contract import INTERVAL, OPEN, Fixture, Market
+from .contract import CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market
 from .semantics import engine_market
 from .store import OddsStore
-
-CLOCK_AHEAD_SEC = 5.0     # potvrdenie „z budúcnosti“ = rozídené hodiny strojov; také kurzy sa nepoužijú
 
 
 @dataclass

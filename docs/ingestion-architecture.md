@@ -132,6 +132,10 @@ kedy bol stav naposledy potvrdený ako aktuálny (snímka alebo živý kanál be
   iné `after` = **medzera**: zdroj je nepoužiteľný, ďalšie delty sa zahadzujú a `Runner` žiada snapshot
   (`adapter.resync`), ktorý prevezme ešte v tom istom kole.
 - `confirmed` = potvrdenie bez zmeny obsahu (heartbeat) – posunie len `confirmed_at`.
+- Pri obnovení zápasu po prestávke sa kontinuita zmení. Ak vypršal iba čas detailu, no zápas má
+  stále otvorený trh s platným potvrdením a ponúkaným kurzom, nejde o prestávku. Kontrola používa
+  vlastný čas a `max_age` trhu, ak sú uvedené; nemení žiadne časové pečiatky ani platnosť iných trhov.
+  Skutočné odstránenie, zmena identity a strata zdroja majú naďalej prednosť.
 - Neplatný trh vyradí iba ten trh (počítadlo `rejected_markets` + posledných 50 dôvodov), neplatný zápas
   iba ten zápas. Jeden chybný trh tak nezhodí zápas s 1700 trhmi.
 - Stratený heartbeat medzerou nie je (nemení `seq`); prejaví sa starnutím `confirmed_at`.

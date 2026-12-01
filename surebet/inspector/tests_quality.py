@@ -56,6 +56,35 @@ def test_throughput():
         history.close()
 
 
+def test_catalogue_price_after_detail_expiry():
+    now = [1000.]
+    clock = lambda: now[0]
+    producer, consumer = OddsStore(clock), OddsStore(clock, identity_index=True)
+    with TemporaryDirectory() as tmp:
+        history = History(str(Path(tmp) / "events.sqlite"), clock=clock, min_free_mb=0)
+        tracker = Tracker(history, clock)
+        health = Health(True, "ok", ttl=600.)
+        selection = Selection("x", "X", 2.)
+        market = Market("a", "A", (selection,), confirmed_at=1000.)
+        fixture = Fixture("f", "Fixture", "1", 1000., 60., markets=(market,))
+        cursor = None, None
+        for at, price, seq in ((1000., 2., 1), (1059., 2., 2), (1062., 3., 3)):
+            now[0] = at
+            refreshed = replace(market, selections=(replace(selection, price=price),), confirmed_at=at)
+            batch = Batch("book", "feed", "e", seq, SNAPSHOT if seq == 1 else DELTA, at, health,
+                          after=seq - 1 if seq > 1 else None, fixtures=(replace(fixture, markets=(refreshed,)),))
+            producer.apply(batch)
+            update = producer.changes("book", "feed", *cursor)
+            cursor = update.epoch, update.seq
+            validated = {}
+            applied = consumer.apply(update, validated=validated)
+            tracker.ingest(update, applied.status, validated)
+        counts = tracker.quality_view("book", "feed", False, 1080.)[0]["1"]
+        assert counts["price"] == 1
+        assert counts["event_new"] == counts["market_removed"] == counts["selection_removed"] == 0
+        history.close()
+
+
 def run():
     f = Fixture("f", "Fixture", "1", 995, 20, markets=(
         Market("a", "A", (Selection("1", "A", 2), Selection("2", "B", 3))),
@@ -71,6 +100,7 @@ def run():
     assert ages["fixture"]["fresh"] == 0     # no upgrade from the fresh market
     assert summary[False]["coverage"]["complete"] == 1
     test_throughput()
+    test_catalogue_price_after_detail_expiry()
     efficiency = {}
     request_yield((60, 100, 0, {"price": 2}), (120, 115, 0, {"price": 5}), efficiency)
     assert efficiency["changes_per_request"] == .2

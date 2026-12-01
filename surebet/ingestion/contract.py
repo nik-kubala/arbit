@@ -34,6 +34,7 @@ SCHEMA = f"{SCHEMA_FAMILY}/{SCHEMA_MAJOR}"
 OPEN, SUSPENDED, CLOSED = "open", "suspended", "closed"
 STATUSES = (OPEN, SUSPENDED, CLOSED)
 SNAPSHOT, DELTA = "snapshot", "delta"
+CLOCK_AHEAD_SEC = 5.0              # väčší časový posun vpred nie je platné potvrdenie
 
 # Rodiny trhov, ktorých význam vie kontrakt opísať. Rola výsledku je z pohľadu DOMÁCICH (prvý účastník).
 WINNER, DOUBLE_CHANCE, DRAW_NO_BET, TOTALS, HANDICAP, BTTS = (

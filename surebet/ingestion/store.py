@@ -21,11 +21,26 @@ from collections import Counter, deque
 from dataclasses import dataclass, replace
 
 from ..identity import exact_name
-from .contract import (DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, bad_markets, batch_problems,
-                       fixture_problems)
+from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health,
+                       bad_markets, batch_problems, fixture_problems)
 
 APPLIED, DUPLICATE, GAP, REJECTED = "applied", "duplicate", "gap", "rejected"
 NO_SNAPSHOT = "no_snapshot"
+
+
+def _confirmation_current(fx: Fixture, now: float) -> bool:
+    if now <= fx.confirmed_at + fx.max_age:
+        return True
+    # Zoznam môže potvrdzovať jednotlivé trhy nezávisle od detailu. Zachováme len
+    # kontinuitu zápasu, nie platnosť ostatných trhov ani čas potvrdenia detailu.
+    if fx.status == OPEN:
+        for market in fx.markets:
+            at = market.confirmed_at or fx.confirmed_at
+            if (market.status == OPEN and at <= now + CLOCK_AHEAD_SEC
+                    and now <= at + (market.max_age or fx.max_age)
+                    and any(selection.offered for selection in market.selections)):
+                return True
+    return False
 
 
 def identity_index_keys(bookmaker: str, fx: Fixture):
@@ -195,7 +210,7 @@ class OddsStore:
                     if e is None:
                         src.counters["confirmed_unknown"] += 1
                     elif at > e.fixture.confirmed_at:
-                        if now > e.fixture.confirmed_at + e.fixture.max_age:
+                        if not _confirmation_current(e.fixture, now):
                             self._tomb(src, fid)
                             e.continuity = e.rev = self._bump()  # po prestávke treba poslať aj celý zápas
                         e.fixture, e.crev = replace(e.fixture, confirmed_at=at), self._bump()
@@ -294,13 +309,14 @@ class OddsStore:
         continuity = rev
         if old is not None:
             a = old.fixture
-            if (now <= a.confirmed_at + a.max_age and a.status == OPEN and fx.status == OPEN
+            if (a.status == OPEN and fx.status == OPEN
                     and (a.sport, a.live, a.start, a.home, a.away, a.competition, a.competition_id,
                          a.refs, a.squad, a.participant_ids, a.identity_conflict,
                          a.identity_extra_refs, a.identity_extra_headers, a.extra.get("sportradar_ids")) ==
                         (fx.sport, fx.live, fx.start, fx.home, fx.away, fx.competition, fx.competition_id,
                          fx.refs, fx.squad, fx.participant_ids, fx.identity_conflict,
-                         fx.identity_extra_refs, fx.identity_extra_headers, fx.extra.get("sportradar_ids"))):
+                         fx.identity_extra_refs, fx.identity_extra_headers, fx.extra.get("sportradar_ids"))
+                    and _confirmation_current(a, now)):
                 continuity = old.continuity
             else:
                 self._tomb(src, fx.id)  # konflikt a oprava sa nesmú zliať do tej istej identity na drôte

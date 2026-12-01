@@ -12,7 +12,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 
 from ..ingestion import bridge
-from ..ingestion.contract import OPEN
+from ..ingestion.contract import CLOCK_AHEAD_SEC, OPEN
 
 AGE_BANDS = (30, 120, 600)
 BAND_KEYS = ("age_lt_30", "age_lt_120", "age_lt_600", "age_gte_600")
@@ -121,7 +121,7 @@ class Scope:
             stamp = market_time(f, m)
             ttl = f.max_age if m.max_age is None else m.max_age
             raw_age = now - stamp
-            age = max(0.0, raw_age) if stamp > 0 and raw_age >= -bridge.CLOCK_AHEAD_SEC else None
+            age = max(0.0, raw_age) if stamp > 0 and raw_age >= -CLOCK_AHEAD_SEC else None
             late = raw_age > ttl
             key = (age, late)
             # Most bulk replies share the same age/TTL. Keep current sample's common groups only.
