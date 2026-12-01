@@ -519,6 +519,9 @@ for (const s of [403, 407, 429, 'challenge']) {
 {
   const hour = 3600e3, day3 = 72 * hour;
   const atMs = s => Number(/\d+/.exec(s)[0]);
+  const warm = (w, c) => {
+    for (let i = 0; i < 20; i++) c.limiter.observe(w.t - 0.1, 'ok', 'discovery');
+  };
   function football(options = {}, respond = () => ({})) {
     const w = world((_, body) => {
       const {ids, total, date, denied} = respond(body);
@@ -542,7 +545,9 @@ for (const s of [403, 407, 429, 'challenge']) {
       }
     };
     w.dropFinalAck = () => { ack = false; };
-    return [w, new TiposCollector(w.d)];
+    const collector = new TiposCollector(w.d);
+    warm(w, collector);
+    return [w, collector];
   }
   const sent = w => w.sent.filter(x => x.url.endsWith('/GetWebStandardEvents')).map(x => JSON.parse(x.body));
 
@@ -583,10 +588,32 @@ for (const s of [403, 407, 429, 'challenge']) {
     const [w, c] = football(options);
     await c.list(28);
     w.t += elapsed;
-    if (reduce) c.limiter.current = 0.75;
+    if (reduce) c.limiter.current = 0.01;          // rotácia sa do TTL nezmestí
     await c.list(28);
     assert.ok(w.calls.every(x => !x.body.From));
   }
+
+  const [recovering, belowInitial] = football();
+  await belowInitial.list(28);
+  recovering.t += 47;
+  belowInitial.limiter.current = 0.65;
+  await belowInitial.list(28);
+  assert.deepEqual(recovering.calls.map(x => !!x.body.From), [false, false, true, true],
+    'zdravá rotácia s rezervou funguje pod počiatočnou rýchlosťou');
+
+  const [unhealthy, badLatency] = football();
+  badLatency.limiter.baseline = 500;
+  await badLatency.list(28);
+  unhealthy.t += 47;
+  for (let i = 0; i < 10; i++) badLatency.limiter.observe(unhealthy.t - 2, 'ok', 'discovery');
+  await badLatency.list(28);
+  assert.ok(unhealthy.calls.every(x => !x.body.From), 'aktuálny výkyv p95 je dôvod na plné kolo aj pri 1/s');
+
+  const [unmeasured, incompleteCoverage] = football({synottip_sports: [28, 31]});
+  await incompleteCoverage.list(28);
+  unmeasured.t += 47;
+  await incompleteCoverage.list(28);
+  assert.ok(unmeasured.calls.every(x => !x.body.From), 'neznáme trvanie aktívnej kategórie nesmie vstúpiť do odhadu');
 
   const [unacked, noAck] = football();
   await noAck.list(28);
@@ -634,9 +661,13 @@ for (const s of [403, 407, 429, 'challenge']) {
       const meta = JSON.parse(item.body);
       if (meta.Skip === 2 && meta.pass) (w.plan.full_pass ??= {}).synottip ??= {}, w.plan.full_pass.synottip[meta.CategoryID] = String(meta.pass);
     };
-    return [w, new TiposCollector(w.d)];
+    const collector = new TiposCollector(w.d);
+    warm(w, collector);
+    return [w, collector];
   })();
-  for (const id of cats) { await mc.list(id); multi.t += 47; await mc.list(id); }
+  for (const id of cats) await mc.list(id);
+  multi.t += 47;
+  for (const id of cats) await mc.list(id);
   const fromByCat = {};
   for (const call of multi.calls) if (call.body.From) (fromByCat[call.body.CategoryID] ??= []).push(true);
   assert.deepEqual(Object.keys(fromByCat).sort(), cats.map(String).sort(), 'filtered kolo prebehlo pre všetky opt-in kategórie');

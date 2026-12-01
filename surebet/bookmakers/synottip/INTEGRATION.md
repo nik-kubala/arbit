@@ -100,7 +100,7 @@ Fallback signály (fail close, žiadne zvýšenie TTL ani limitov):
 - HTTP 400 na filtrované kolo = server filter pre TÚTO kategóriu nepodporuje: žiadny 30-min stop,
   žiadny prístupový zákaz, kategória ostáva plná do reštartu (auto-clear by spôsobil ping-pong
   plné/filtrované pokusy). Existujúci režim obnovy relácie pri 401 a STOP pri 403/407/429 či výzve sa nemenia;
-- znížené tempo pod počiatočné, nedostatočná rezerva do TTL 360 s pred každou filtrovanou stránkou → plné;
+- nezdravý regulátor, neznáme trvanie aktívnej kategórie alebo nedostatočná rezerva do TTL 360 s → plné;
 - oneskorená filtrovaná stránka staršia než posledné úplné kolo kategórie sa ignoruje (nevzkriesi
   odstránený zápas). Legitímne odstránenie/presun zápasu je dôvod pre plné kolo, nikdy pre filtrované mazanie.
 
@@ -112,10 +112,16 @@ kolo nemení stav pokrytia kategórie a nepotvrdzuje nejestvujúce pozorovania a
 Brána hlási výsledok (`filtered_pass`) pre presné zdrojové plné kolo. Po zamietnutí sa kategória
 vráti na plné kolá do reštartu.
 
-Spoločný seriálový plánovač: pri viacerých termínoch plných kôl (`f2FullDue` mapa) dostane prednosť
-plné kolo s najskôrším termínom; každý termín je `last_full.start + TTL - namerané trvanie plného kola
-- FETCH_TIMEOUT` (bez násobenia počtom kategórií). Pri ďalšej naplánovanej požiadavke sa plné kolo
-neposúva; filtrované kolo sa abortne, ak by do termínu neprešlo.
+Spoločný sériový plánovač: tempo nemusí dosiahnuť `initial_rps`. F2 vyžaduje zdravú vzorku regulátora
+(aspoň 20 požiadaviek, ≥98 % úspešnosť, p95 pod hranicou brzdy), bez pauzy či rozbehnutej obnovy relácie.
+Pre všetky aktívne kategórie vrátane tých mimo F2 odhadne trvanie plného obehu:
+pre každú berie väčšie z posledného trvania a počtu strán × (`margin / current_rps` + p95 odozvy).
+K súčtu pripočíta jeden katalóg; ak je `list_sec` alebo posledný odstup v kategórii dlhší, použije ten.
+Bez čerstvého merania niektorej kategórie alebo pri zapnutých samostatných detailoch sa zbiera plne.
+
+Termín plného kola je `last_full.start + TTL` mínus odhad jeho trvania a jeden HTTP timeout.
+Pred každou filtrovanou stránkou plánovač znova overí zdravie a rezervu pre zostávajúce strany
+aj najbližší termín plného kola; pri skrátení rezervy uprednostní plný zber. Na bráne sa nič nemení.
 
 Telemetria: automat `state().f2` ukazuje pokusy, dôvody nedokončenia a potvrdenie brány po kategóriách.
 Brána `status().f2` počíta úplné, čiastočné a filtrované kolá, návraty a dôvod odmietnutia.

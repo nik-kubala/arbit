@@ -260,7 +260,8 @@ export class TiposCollector {
     // Stav striedania je len v pamäti procesu – reštart znamená plnú dávku pre každú kategóriu.
     this.f2Sports = new Set(k === 'synottip' && Array.isArray(c.synottip_f2_sports)
       ? c.synottip_f2_sports.map(Number).filter(x => Number.isInteger(x) && x > 0 && x <= MAX_GAME_ID) : []);
-    this.f2Last = new Map();      // id -> {start, pass, duration} posledného konzistentného plného kola
+    this.f2Last = new Map();      // id -> posledné celé kolo použiteľné ako základ nasledujúceho filtra
+    this.f2Timing = new Map();   // id -> posledné celé stránkovanie, aj pri športoch bez filtra
     this.f2FullDue = new Map();   // id -> deadline plného kola (rezerva pre zdieľaný seriálový plánovač)
     this.f2BadCat = new Set();    // id s neprešlým filtrom (HTTP 400 / neoverené dátumy); najbližšie kolo plné
     this.f2Attempt = new Map();  // id -> posledný pokus a jeho zdrojové plné kolo
@@ -413,6 +414,11 @@ export class TiposCollector {
       this.d.say && this.d.say(`${this.S.label}: katalóg ponúka ${found.length} športov` + (added.length ? `, pridané ${added.join(', ')}` : '') + (gone.length ? `, stiahnuté ${gone.join(', ')}` : ''));
     }
     for (const id of next) if (!this.games.has(id)) this.games.set(id, (GAME_IDS[id] || []).slice());
+    for (const id of this.sports) if (!next.includes(id)) {
+      this.f2Timing.delete(id);
+      this.f2Last.delete(id);
+      this.f2FullDue.delete(id);
+    }
     this.sports = next;
     this.d.save && this.d.save({catalogue: found});
     return rv;
@@ -429,17 +435,28 @@ export class TiposCollector {
     counts[mode] = (counts[mode] || 0) + 1;
     this.f2Counts.set(id, counts);
   }
+  filterPageCost() {
+    if (this.blocked() || this.reload) return 0;
+    const limiter = this.limiter, sample = limiter.snapshot(), p95 = sample.latency_ms.p95;
+    if (sample.sample_count < 20 || sample.success_rate < 0.98 || !p95 ||
+        (limiter.n < 20 && limiter.n !== limiter.ok) ||
+        (limiter.baseline && p95 > Math.max(limiter.baseline * 1.8, limiter.baseline + 150))) return 0;
+    return limiter.margin / this.rate + p95 / 1000;
+  }
   filterDeadline(id, now) {
     const last = this.f2Last.get(id);
-    if (!last || !this.full || this.blocked() || this.rate < this.limiter.initial ||
-        !this._fullAck(id, last.pass)) return 0;
-    const elapsed = now - last.start;
-    // Rezerva = namerané trvanie plného kola + najhoršia jedna in-flight požiadavka; žiadne násobenie
-    // počtom kategórií (bežná rotácia má časť fronty vždy overdue, to by blokovalo každý F2). Zatiaľ
-    // konzervatívny abort pri každej stránke chrání pred latenciou; earliest-due plné kolo má prednosť
-    // v next(), takže pri viacerých termínoch sa plné kolá plnia v poradí termínov, nie v poradí ľudí.
-    const due = last.start + F2_TTL - last.duration - FETCH_TIMEOUT;
-    return now + Math.max(elapsed, this.listSec) + FETCH_TIMEOUT < due ? due : 0;
+    if (!last || !this.full || this.details || !this._fullAck(id, last.pass)) return 0;
+    const pageCost = this.filterPageCost();
+    if (!pageCost) return 0;
+    // Odhad celej rotácie ako plnej, plus najviac jeden katalóg; sledovaný zápas musí vydržať ešte obnovu.
+    let cycle = pageCost;
+    for (const peer of this.sports) {
+      const sample = this.f2Timing.get(peer);
+      if (!sample || now - sample.start >= F2_TTL) return 0;
+      cycle += Math.max(sample.duration, sample.pages * pageCost);
+    }
+    const due = last.start + F2_TTL - Math.max(last.duration, last.pages * pageCost) - FETCH_TIMEOUT;
+    return now + Math.max(now - last.start, this.listSec, cycle) + FETCH_TIMEOUT < due ? due : 0;
   }
   async list(id) {
     const start = this.d.now(), pass = Math.round(start * 1000), dates = this.S.site === 'tipos';
@@ -455,19 +472,29 @@ export class TiposCollector {
       // f2BadCat (HTTP 400 / neoverené dátumy) sa nečistí sám: kategória ostáva plná do reštartu.
       // Inak by nepodporovaná kategória striedala plné/filtrované a opakovane pýtala nepodporovaný filter.
     }
+    if (!scoped && this.f2Sports.size) this.f2Timing.delete(id);
     const end = scoped ? pass + F2_HOURS * 3600e3 : 0;
     if (scoped) {
       this.f2Attempt.set(id, String(base.pass));
       this._f2Count(id, 'attempts');
     }
     const games = this.games.get(id) || [];
-    const seen = enabled ? new Set() : null;
+    const seen = this.f2Sports.size ? new Set() : null;
     let skip = 0, declared = -1, consistent = true;
     for (let page = 0; page < this.maxPages; page++) {
-      if (scoped && (this.d.now() + 2 * FETCH_TIMEOUT >= deadline || this.rate < this.limiter.initial)) {
-        this.stat.err = 'F2: bez rezervy do expirácie – ďalšia dávka plná';
-        this._f2Count(id, 'reserve_abort');
-        return null;
+      if (scoped) {
+        const pageCost = this.filterPageCost(), now = this.d.now();
+        const remaining = Math.max(1, (declared < 0 ? base.pages : Math.ceil(declared / this.pageSize)) - page);
+        const ownDue = base.start + F2_TTL - Math.max(base.duration, base.pages * pageCost) - FETCH_TIMEOUT;
+        const fullDue = Math.min(deadline, ownDue);
+        this.f2FullDue.set(id, fullDue);
+        let nextDue = fullDue;
+        for (const [peer, due] of this.f2FullDue) if (peer !== id) nextDue = Math.min(nextDue, due);
+        if (!pageCost || now + Math.max(2 * FETCH_TIMEOUT, remaining * pageCost + FETCH_TIMEOUT) >= nextDue) {
+          this.stat.err = 'F2: bez rezervy do expirácie alebo zhoršený stav – ďalšia dávka plná';
+          this._f2Count(id, 'reserve_abort');
+          return null;
+        }
       }
       const body = listBody(id, scoped ? pass : this.d.now() * 1000, scoped ? F2_HOURS : this.hours,
         this.full, skip, this.pageSize, scoped || dates, games);
@@ -518,8 +545,10 @@ export class TiposCollector {
       await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.d.now(),
         data: {ReturnValue: rv}, body: JSON.stringify(meta)});
       if (!this.paged || done) {
-        if (enabled && !scoped && consistent && n >= 0) {
-          this.f2Last.set(id, {start, pass, duration: this.d.now() - start});
+        if (seen && !scoped && consistent && n >= 0) {
+          const sample = {start, pass, pages: page + 1, duration: this.d.now() - start};
+          this.f2Timing.set(id, sample);
+          if (enabled) this.f2Last.set(id, sample);
           this.f2FullDue.delete(id);
         }
         return rv;

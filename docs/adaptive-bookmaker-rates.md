@@ -30,6 +30,12 @@ V existujúcom `automat/prematch/config.json` používaj prefix `nike`, `stake`,
 
 Pre Niké platí aj nulový `nike_rps`, ak nemá explicitný tvrdý strop. `nike_technical_max_rps` je technický limit transportu, najviac 10/s. Bez dokladu o súhlase zostáva `nike_hard_max_rps=1`, aj keď je technický limit 10/s.
 
+Pri reštarte má uložený `adaptive_rate.ceiling` prednosť pred konfiguračným `adaptive_ceiling_rps`.
+Naučené `current` ani `ceiling` sa zvýšením konfigurácie samy od seba nezvýšia. Horná hranica rastu aj
+strop použitý pri orezaní uloženého tempa je `hard_max_rps` (pri SYNOTtipe technicky najviac 10/s).
+Pred zvýšením nad produkčné 1/s treba preukázať vyšší povolený rozpočet; `adaptive_ceiling_rps = 5`
+sama osebe tvrdý strop nezmení. Reset uloženého stavu na zmenu tvrdého stropu netreba.
+
 Browserová implementácia `tools/bet365-cdp/adaptive-rate.mjs` využije ďalšiu schválenú kapacitu len pri zdravých odpovediach a užitočnej práci po termíne. Vyžaduje ≥20 vzoriek, ≥98 % úspešnosť, ≥80 % využitie a pretrvávajúce meškanie aspoň v polovici vzoriek. Po dvoch zdravých oknách zvýši tempo najviac o 15 % a 0,5/s za krok; ak treba, posunie aj prevádzkový strop. Pri splnených cieľoch alebo nedostatočnom využití nerastie. Tri po sebe idúce prechodné chyby, ≥5 % prechodných chýb v dostatočnej vzorke či skok p95 latencie znižujú tempo. `Retry-After` pri prechodnom obmedzení má prednosť pred kratšou lokálnou pauzou. Po pauze sa pracuje pomalšie; obnova sa riadi zdravím, dopytom a intervalom medzi korekciami.
 
 S predvoleným 15-minútovým oknom je prvé rozhodnutie o raste nad štartom najskôr po približne 30 minútach reprezentatívnej prevádzky. Pokles reaguje aj v priebehu okna. `current_rps` je nastavené tempo, nie záruka priepustnosti; pomalá odozva, sériový transport alebo nedostatok práce ho môžu podliezť.
