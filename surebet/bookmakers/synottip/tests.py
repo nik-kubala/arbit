@@ -145,15 +145,20 @@ def _event(fid: int) -> bytes:
     return b"".join(_pb(1, fid) if f == 1 else _pb(f, v) for f, v in _fields(_event_bytes()))
 
 
+def _event_at(fid: int, start_ms: int, body: bytes | None = None) -> bytes:
+    return b"".join(_pb(1, fid) if f == 1 else _pb(4, _pb(1, start_ms)) if f == 4 else _pb(f, v)
+                    for f, v in _fields(_event_bytes() if body is None else body))
+
+
 def list_page(fids: list[int], declared: int | None, *, games: list[int] | None = None,
-              bodies: list[bytes] | None = None) -> str:
+              bodies: list[bytes] | None = None, sport_id: bytes = b"28") -> str:
     """SYNTETICKÁ stránka zoznamu (schéma Events): obal šport 28 / krajina / súťaž + zápasy z reálneho záznamu.
     `declared = None` = stránka bez poľa 3 (`UnpaginatedEventCount`); `games` = pole 2 (`AvailableGames`);
     `bodies` = hotové bajty zápasov (napr. len trhy filtrované ako GameIds) namiesto `fids`."""
     events = list(bodies) if bodies is not None else [_event(fid) for fid in fids]
     league = _pb(1, _pb(1, b"10") + _pb(2, b"Liga") + b"".join(_pb(5, e) for e in events))
     country = _pb(1, _pb(1, b"21") + _pb(2, b"Krajina")) + _pb(2, league)
-    sport = _pb(1, _pb(1, b"28") + _pb(2, b"Futbal")) + _pb(4, country)
+    sport = _pb(1, _pb(1, sport_id) + _pb(2, b"Futbal")) + _pb(4, country)
     count = b"" if declared is None else _pb(3, declared)
     filt = b"".join(_pb(2, _pb(1, gid)) for gid in (games or ()))
     return base64.b64encode(_pb(1, _pb(1, sport)) + count + filt).decode()
@@ -186,6 +191,13 @@ def page_item(rv: str, *, skip: int, top: int, page: int = 0, pass_: int = 1, ca
     if games is not None:
         body["GameIds"] = games
     return _item(LIST, json.dumps(body) if as_json else body, rv, at=at)
+
+
+def _filtered_page(rv: str, *, start_ms: int, end_ms: int, at: float, skip: int = 0) -> dict:
+    # Aj s metadátami starej plnej stránky nesmú hranice nikdy vytvoriť autoritatívnu dávku.
+    item = page_item(rv, skip=skip, top=2, pass_=9, at=at, as_json=False, games=[19])
+    item["body"].update(From=f"/Date({start_ms}+0100)/", To=f"/Date({end_ms}+0100)/")
+    return item
 
 
 # ------------------------------------------------------------------------------------------ mapovanie
@@ -564,8 +576,10 @@ def test_cdp_source_paged_pass_completes_and_removes_missing():
     src = CaptureSource(clock=lambda: t)
     assert src.accept(page_item(list_page([101, 102], 3), skip=0, top=2, page=0, pass_=7, at=t)) is None
     assert src.status()["passes"]["28"] == {"pass": "7", "pages": 1, "complete": None}
+    assert "football_full_pass" not in src.plan(t)
     assert src.accept(page_item(list_page([103], 3), skip=2, top=2, page=1, pass_=7, at=t + 1)) is None
     assert src.status()["passes"]["28"] == {"pass": "7", "pages": 2, "complete": True}
+    assert src.plan(t)["football_full_pass"] == "7"
     batch, = src.collect()
     assert sorted(f.id for f in batch.fixtures) == ["101", "102", "103"]
     assert batch.coverage.complete is True and batch.coverage.declared == {"fixtures": 3}
@@ -579,6 +593,91 @@ def test_cdp_source_paged_pass_completes_and_removes_missing():
     assert src.accept(page_item(list_page([101, 102], 2), skip=0, top=2, page=0, pass_=9, at=t + 20)) is None
     batch, = src.collect()
     assert batch.coverage.complete is True and sorted(batch.removed) == [] and src.status()["fixtures"] == 2
+
+
+def test_filtered_pages_refresh_present_only_and_full_pass_still_removes():
+    t = _load(PREMATCH)["t"]
+    start = int(t * 1000)
+    end = start + 72 * 3600 * 1000
+    near, far, crossing = (_event_at(101, start), _event_at(102, end), _event_at(103, end + 1000))
+    src = CaptureSource(clock=lambda: t + 60)
+    full = list_page([], 3, bodies=[near, far, crossing], games=[19, 2629])
+    assert src.accept(page_item(full, skip=0, top=4, at=t, games=[19, 2629])) is None
+    snap, = src.collect()
+    full_pass = src.status()["passes"]
+
+    # Presunutý aj nový zápas vojdú do okna. Vzdialený a chýbajúci blízky sa nevymažú,
+    # nezdedia čerstvosť a zúžené AvailableGames neprepíše plný katalóg športu.
+    for skip, page in enumerate(([_event_at(103, end - 1)], [_event_at(104, start + 1)])):
+        rv = list_page([], 2, bodies=page, games=[19])
+        assert src.accept(_filtered_page(rv, start_ms=start, end_ms=end, at=t + 10 + skip, skip=skip)) is None
+    delta, = src.collect()
+    assert not delta.removed and not delta.confirmed
+    assert {fx.id: fx.start for fx in delta.fixtures} == {"103": (end - 1) / 1000, "104": (start + 1) / 1000}
+    assert delta.coverage.declared == snap.coverage.declared == {"fixtures": 3}
+    assert src.status()["passes"] == full_pass
+    assert {src._fixtures[fid].confirmed_at for fid in ("101", "102")} == {t}
+
+    full = list_page([], 2, bodies=[_event_at(103, end - 1), _event_at(104, start + 1)])
+    assert src.accept(page_item(full, skip=0, top=3, at=t + 20, pass_=10)) is None
+    removed, = src.collect()
+    assert set(removed.removed) == {"101", "102"}
+    # Oneskorená filtrovaná stránka po plnom kole nesmie vzkriesiť už odstránený zápas.
+    stale = list_page([], 1, bodies=[near])
+    assert src.accept(_filtered_page(stale, start_ms=start, end_ms=end, at=t + 15)) is None
+    assert src.status()["fixtures"] == 2
+
+
+def test_filtered_page_with_unverified_date_is_atomic():
+    t = _load(PREMATCH)["t"]
+    start = int(t * 1000)
+    end = start + 72 * 3600 * 1000
+    src = CaptureSource(clock=lambda: t)
+    for date in (start - 1, end):
+        rv = list_page([], 2, bodies=[_event_at(101, start), _event_at(102, date)])
+        assert src.accept(_filtered_page(rv, start_ms=start, end_ms=end, at=t)) == "parse_error"
+    rv = list_page([], 1, bodies=[_event_at(101, start)])
+    item = _filtered_page(rv, start_ms=start, end_ms=end, at=t)
+    del item["body"]["To"]
+    assert src.accept(item) == "parse_error"
+    for rejected in (
+        _filtered_page(list_page([], 1, bodies=[_event_at(101, start)], sport_id=b"31"),
+                       start_ms=start, end_ms=end, at=t),
+        _filtered_page(list_page([], 1, bodies=[_event_at(0, start)]),
+                       start_ms=start, end_ms=end, at=t),
+        _filtered_page(list_page([], 1, bodies=[b"".join(_pb(f, v) for f, v in
+                       _fields(_event_at(101, start)) if f != 1)]), start_ms=start, end_ms=end, at=t),
+        _filtered_page(list_page([], 2, bodies=[_event_at(101, start)] * 2),
+                       start_ms=start, end_ms=end, at=t),
+    ):
+        assert src.accept(rejected) == "parse_error"
+    item = _filtered_page(rv, start_ms=start, end_ms=end, at=t)
+    item["body"]["CategoryID"] = "31"
+    assert src.accept(item) == "parse_error"
+    assert src.status()["fixtures"] == 0 and not src.status()["passes"]
+
+
+def test_filtered_page_uses_only_market_completeness_proof():
+    t = _load(PREMATCH)["t"]
+    start = int(t * 1000)
+    end = start + 72 * 3600 * 1000
+    initial = _event_at(101, start + 7200000)
+    src = CaptureSource(clock=lambda: t + 60)
+    assert src.accept(page_item(list_page([], 1, bodies=[initial]), skip=0, top=4, at=t)) is None
+    snap, = src.collect()
+    original = snap.fixtures[0]
+    kept = {m.id for m in original.markets if m.type_id == "2629"}
+    assert kept
+    reduced = event_types({m.type_id for m in original.markets} - {"2629"})
+    for offset, body in ((10, reduced), (20, _declare(reduced, len(original.markets) - len(kept))),
+                         (30, _event_bytes())):
+        page = list_page([], 1, bodies=[_event_at(101, start + 7200000, body)])
+        assert src.accept(_filtered_page(page, start_ms=start, end_ms=end, at=t + offset)) is None
+        delta, = src.collect()
+        assert not delta.removed
+        fx, = delta.fixtures
+        assert {m.id: m.confirmed_at or fx.confirmed_at for m in fx.markets if m.id in kept} == (
+            dict.fromkeys(kept, t) if offset == 10 else {} if offset == 20 else dict.fromkeys(kept, t + 30))
 
 
 def test_cdp_source_paged_pass_incomplete_keeps_events():

@@ -50,8 +50,9 @@ SynotTip stránkuje: `Top = synottip_page_size` (predvolene 100), ďalšia strá
 kratšia/prázdna stránka alebo `Skip >= UnpaginatedEventCount` (archív `synottip.js:278-302`,
 `synottip.js:312`). Veľkosť: futbal 500 zápasov so všetkými typmi = 16,5 MB odpovede a 4,9 s na strane
 servera, preto 200 na stránku (~6,6 MB; strop odpovede vo `fetchExpression` je 16 MB).
-**From/To sa pre Synottip neposiela** – natívna požiadavka stránky ho nemá (archív `synottip.js:30`);
-Tipos si ho necháva (`tipos_list_sec`/`tipos_hours` bez zmeny).
+**From/To** sa pri predvolenom zbere Synottipu neposiela: natívna požiadavka stránky ho nemá
+(archív `synottip.js:30`). Tipos si svoj filter ponecháva bez zmeny. P1 (1. 12. 2026) preukázal,
+že Synottip rešpektuje 24-hodinové okno vo futbale; správanie iných športov zatiaľ nemáme doložené.
 
 Brána skladá stránky jednej dávky podľa `(CategoryID, pass)` z tela uploadu
 `{CategoryID, Skip, Top, page, pass}`: `Skip` musí nadväzovať, duplikát zápasu medzi stránkami sa
@@ -74,12 +75,40 @@ Trvalosť je ohraničená: zápas začatý viac než 6 h pred najnovším captur
 (`removed`) a začaté zápasy sa neplánujú na detail (`cdp_source._prune`/`plan`; horizont = čas
 posledného capture, nie hodiny steny).
 
+### F2 – voliteľné filtrované kolo futbalu
+
+`synottip_f2_sports` v nastaveniach automatu je predvolene prázdne. Až po schválení pilotu
+nastavenie `[28]` povolí striedanie pre futbal. Ostatné športy ostávajú na plnom zbere aj vtedy,
+ak sa ich ID objaví v nastavení. Pred prvým filtrovaným kolom musí dobehnúť nezfiltrované
+kolo s konzistentnými počtami a jedinečnými ID. Brána musí potvrdiť presné ID tohto kola
+cez `football_full_pass` v existujúcom pláne; zaradenie uploadu do fronty nie je potvrdenie.
+Pri zníženom tempe pod počiatočné tempo, neúplnom kole alebo nedostatočnej odhadovanej rezerve do
+TTL 360 s nasleduje plné kolo. Rezerva sa kontroluje pred každou filtrovanou stránkou; pri blížiacom
+sa termíne dostane plné kolo prednosť pred ďalšou naplánovanou požiadavkou. Reštart začína plným
+kolom. Rozpočet, tempo, detailné požiadavky ani zásady prístupu sa nemenia.
+
+Všetky stránky filtrovaného kola používajú rovnaké okno `[začiatok kola, začiatok + 72 h)` v UTC;
+nie tri miestne kalendárne dni. Zmenené počty, duplicitné ID alebo prerušenie znamenajú ďalšie plné
+kolo; dátum mimo okna vypne filter športu do reštartu. Stránky, ktoré už prešli kontrolou, smú
+obnoviť iba skutočne prijaté zápasy. Nový alebo presunutý zápas sa objaví, keď ho vráti filtrované
+alebo najbližšie plné kolo. Pohyb hranice nemení existujúci záznam bez nového pozorovania.
+
+Upload filtrovaného zoznamu nesie skutočné `From`/`To`, nie `page`/`pass`. Brána pred ingestom
+overí okno, futbalový koreň a kladné jedinečné ID zápasov. Nepoužije filtrované počty na pokrytie, nikdy z neprítomnosti neodvodí odstránenie
+zápasu a neprijme oneskorenú stránku staršiu než posledné úplné kolo. Odstránenie jednotlivého trhu
+nahradeného úplným pozorovaním daného zápasu naďalej vyžaduje `DetailCount`. Chýbajúci nepotvrdený
+trh starne podľa pôvodného TTL; filter jeho platnosť nepredlžuje.
+
+Pred pilotom musí byť táto brána nasadená skôr než zapnutie filtra v automate: staršia brána
+nerozpoznáva čiastočný rozsah. Pri návrate vypni filter pred návratom brány. Automat môže zdieľať
+proces s ďalšími zdrojmi; pilot vyžaduje vopred dohodnutý postup aktivácie a návratu.
+
 ## Transport a protokoly
 
 Dva diely: (1) zber v prehliadači – stránka SynotTipu vykonáva POST požiadavky vlastným fetchom,
 relácia z jej vlastnej prevádzky (anonymný token, `LanguageID=17`), odpovede sa posielajú na
 bránu ako `{url, body, data: {ReturnValue}, captured_at}`; `body` zoznamu nesie
-`{CategoryID, Skip, Top, page, pass, GameIds}`, `body` detailu len `{EventID}`; (2) prevod v `cdp_source.py` –
+`{CategoryID, Skip, Top, page, pass, GameIds}` (F2 namiesto `page, pass` posiela `From, To`), `body` detailu len `{EventID}`; (2) prevod v `cdp_source.py` –
 protobuf base64 `ReturnValue` rozbaľuje zdieľaný dekóder `surebet.bookmakers.tipos.api.decode`/
 `walk` (schéma prepísaná z `app.min.js` webu). Previdávkovanie, brána ani Scanner žiadne
 prihlasovanie nevykonávajú.

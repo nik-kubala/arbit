@@ -13,6 +13,7 @@ medzi stránkami sa počíta a platí novší capture, `Skip` musí na seba nadv
 ju ukončila kratšia/prázdna stránka (alebo `Skip` dosiahol `UnpaginatedEventCount`) a nič nechýbalo – iba vtedy
 sa odstránia zápasy, ktoré v nej neboli. Neukončená alebo dierovaná dávka (chýbajúca stránka, prerušenie,
 maximálny počet strán, starší zberač bez `Skip`) nič neodstraňuje, hlási `complete=False` a medzeru v `gaps`.
+Stránka s `From`/`To` môže obnoviť iba doručené zápasy. Nikdy nedokazuje úplnosť celej kategórie.
 Protobuf rozbaľuje zdieľaný dekóder `surebet.bookmakers.tipos.api` (`decode`/`walk`). Šport
 (meno z katalógu) berie `mapping.prematch` z cesty kategórií v strome (prvý prvok = šport).
 
@@ -24,6 +25,7 @@ sa tu nikdy neprijmú; ID zápasov zostávajú natívne a most ich nikdy nespáj
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import Counter
 from dataclasses import replace
@@ -38,6 +40,7 @@ from . import INFO, mapping
 SITE = "synottip"
 HOSTS = ("synottip.sk",)
 SOURCE = "prematch"
+F2_FOOTBALL = "28"
 SPORT = ""          # meno športu v zozname sa berie zo stromu; dočasný stav pre hlášku
 # Natívna vetva: prematch_age = 2 × SYNOTTIP_CYCLE_SEC=180 -> 360 s (cycle_sec=180; adapter.py).
 # CDP zoznam ide každých `synottip_list_sec` (~10 s) + detaily horúcich zápasov; platnosť
@@ -55,6 +58,7 @@ MAX_AGE_DETAIL = MAX_AGE
 _EVENTS = "GetWebStandardEvents"
 _EXT = "GetWebStandardEventExt"
 _API = "/WebServices/Api/SportsBettingService.svc/"
+_WCF_DATE = re.compile(r"/Date\(([0-9]{13})\+0100\)/")
 
 
 def _body(item: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -96,6 +100,15 @@ def _scope(body: Mapping[str, Any]) -> tuple[tuple[int, ...] | None, str | None]
     return tuple(ids), None
 
 
+def _date_window(body: Mapping[str, Any]) -> tuple[int, int]:
+    # Rovnaký drôtový formát ako listBody: epoch ms; suffix posun k epoch ms nepripočítava.
+    bounds = [int(m[1]) for key in ("From", "To") if isinstance(value := body.get(key), str)
+              and (m := _WCF_DATE.fullmatch(value))]
+    if len(bounds) != 2 or bounds[1] - bounds[0] != 72 * 3600 * 1000:
+        raise ApiError("Events: neplatné okno filtrovaného zoznamu")
+    return bounds[0], bounds[1]
+
+
 def _merged(base: Fixture, overlay: Fixture, after: float | None = None) -> tuple[tuple[Market, ...], set[str]]:
     """Trhy `overlay` (novšie pozorovanie) prepíšu zhodné trhy `base`; zvyšok `base` ostáva nezmenený
     aj so svojimi časmi (staré ceny sa novým časom nepotvrdzujú). `after` obmedzí `overlay` na trhy
@@ -126,6 +139,7 @@ class CaptureSource:
         self._passes: dict[str, dict[str, Any]] = {}         # CategoryID -> posledná dávka stránok zoznamu
         self._aborted: Counter[str] = Counter()              # CategoryID -> dávky, ktoré sa neukončili
         self._finished: dict[str, bool] = {}                 # CategoryID -> úplnosť poslednej ukončenej dávky
+        self._full_at: dict[str, float] = {}                 # kategória -> koniec poslednej autoritatívnej dávky
         self._dupes: Counter[str] = Counter()                # CategoryID -> zápas videný vo viacerých stránkach
         self._declared_cat: dict[str, int] = {}              # CategoryID -> UnpaginatedEventCount
         self._requested: dict[str, tuple[int, ...]] = {}      # CategoryID -> GameIds, o ktoré zberač žiadal
@@ -194,9 +208,13 @@ class CaptureSource:
         data = decode({"ReturnValue": value}, "Events")
         if data is None:
             raise ApiError("Events: chýba protobuf snímka")
-        rows = list(walk(data.get("EventTree")))
+        tree = data.get("EventTree")
         body = _body(item)
         cat = str(body.get("CategoryID") or "")
+        if "From" in body or "To" in body:
+            self._filtered_events(body, cat, tree, at)
+            return
+        rows = list(walk(tree))
         if scope is not None:
             self._requested[cat] = scope
         advertised = available(data)                  # dôkaz, ktoré typy trhov šport naozaj ponúka
@@ -251,6 +269,29 @@ class CaptureSource:
             self._finished[cat] = state["complete"]
         if state["complete"]:            # len ukončená dávka odstraňuje zápasy, ktoré v nej neboli
             self._drop_missing(cat, state["seen"], at)
+            self._full_at[cat] = max(at, self._full_at.get(cat, 0.0))
+
+    def _filtered_events(self, body: Mapping[str, Any], cat: str, tree: dict | None, at: float) -> None:
+        start, end = _date_window(body)
+        if cat != F2_FOOTBALL or any((root.get("Base") or {}).get("Id") != cat
+                                     for root in (tree or {}).get("Categories", ())):
+            raise ApiError("Events: neoverená kategória filtrovaného zoznamu")
+        rows = list(walk(tree))
+        ids: set[int] = set()
+        for _, event in rows:
+            fid, raw = event.get("Id"), event.get("Date")
+            stamp = _int(raw.get("Value")) if isinstance(raw, Mapping) else None
+            if not isinstance(fid, int) or fid <= 0 or fid in ids:
+                raise ApiError("Events: chýbajúce, neplatné alebo duplicitné ID vo filtrovanej stránke")
+            if stamp is None or not start <= stamp < end:
+                raise ApiError("Events: filtrovaná stránka obsahuje zápas mimo okna")
+            ids.add(fid)
+        if at <= self._full_at.get(cat, 0.0):
+            return  # Oneskorený upload nesmie vrátiť zápas odstránený novším úplným kolom.
+        for path, event in rows:
+            old = self._fixtures.get(str(event.get("Id")))
+            if not event.get("IsLive") and (old is None or at > old.confirmed_at):
+                self._ingest(path, event, at, transport="rest:event", cat=cat)
 
     def _page_state(self, cat: str, page: dict[str, Any] | None) -> dict[str, Any] | None:
         """Stav dávky `(CategoryID, pass)`; nová dávka starú neukončenú zruší (bez odstraňovania)."""
@@ -365,7 +406,7 @@ class CaptureSource:
         if source == SOURCE:
             self._builder.reset()
 
-    def plan(self, now: float, peers: Sequence[Any] = ()) -> dict[str, list]:
+    def plan(self, now: float, peers: Sequence[Any] = ()) -> dict[str, Any]:
         """{wanted, hot} v tvare tipos.mjs `ids(kind)`: plan[kind]['synottip'].
         CDP kolektor tváří detaily iba pre zápasy vo wanted/hot (plné zoznamy s GameIds
         ich nepotrebujú). Začaté zápasy sa neplánujú (štart pred `now`) – prematch detail pre ne
@@ -378,8 +419,12 @@ class CaptureSource:
         priority = [f.id for f in fixtures
                     if any(cat in self._extra_games for cat in self._cats.get(f.id, ()))][:PRIORITY_MAX]
         front = set(priority)
-        return {"wanted": priority + [f.id for f in fixtures if f.id not in front],
+        plan = {"wanted": priority + [f.id for f in fixtures if f.id not in front],
                 "hot": [f.id for f in fixtures[:60]]}
+        football = self._passes.get(F2_FOOTBALL)
+        if football and football["complete"] is True:
+            plan["football_full_pass"] = football["pass"]
+        return plan
 
     def status(self) -> dict:
         return {"accepted": self._accepted, "rejected": dict(self._rejected),

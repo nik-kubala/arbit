@@ -180,9 +180,10 @@ assert.ok(fetchExpression('X', {}, SITES.synottip.host).includes('sport\\.synott
 // ---- stránkovanie SynotTipu (SYNTETICKÉ odpovede: obal aj počty sú vymyslené, schéma je z app.min.js) ----
 const vint = n => { const a = []; do { let b = n & 127; n = Math.floor(n / 128); if (n) b |= 128; a.push(b); } while (n); return Buffer.from(a); };
 const pb = (f, p) => Buffer.isBuffer(p) ? Buffer.concat([vint(f * 8 + 2), vint(p.length), p]) : Buffer.concat([vint(f * 8), vint(p)]);
-const pbEvent = i => Buffer.concat([pb(1, 900 + i), pb(2, Buffer.from('T' + i))]);
-const listPage = (n, declared, {sportEvents = 0} = {}) => {          // n zápasov v súťaži, declared = UnpaginatedEventCount
-  const leagues = Buffer.concat(Array.from({length: n}, (_, i) => pb(5, pbEvent(i))));
+const pbEvent = (i, date) => Buffer.concat([pb(1, 900 + i), pb(2, Buffer.from('T' + i)),
+  ...(date === undefined ? [] : [pb(4, pb(1, date))])]);
+const listPage = (n, declared, {sportEvents = 0, ids, date} = {}) => {
+  const leagues = Buffer.concat((ids || Array.from({length: n}, (_, i) => i)).map(i => pb(5, pbEvent(i, date))));
   const country = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from('21')), pb(2, Buffer.from('Krajina')),
     ...Array.from({length: sportEvents}, (_, i) => pb(5, pbEvent(50 + i)))])), pb(2, pb(1, Buffer.concat([pb(1, Buffer.from('10')), pb(2, Buffer.from('Liga')), leagues])))]);
   const sport = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from('28')), pb(2, Buffer.from('Futbal'))])), pb(4, country)]);
@@ -514,4 +515,155 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.equal(cc.reload, false);
 }
 
+// F2 proti syntetickému protobufu so skutočnou schémou Event.Date.
+{
+  const hour = 3600e3, day3 = 72 * hour;
+  const atMs = s => Number(/\d+/.exec(s)[0]);
+  function football(options = {}, respond = () => ({})) {
+    const w = world((_, body) => {
+      const {ids, total, date, denied} = respond(body);
+      if (denied) return denied;
+      return {Result: 1, ReturnValue: listPage(0, total ?? 3, {
+        ids: ids ?? (body.Skip ? [2] : [0, 1]),
+        date: body.From && date !== null ? (date ?? atMs(body.From) + 3600e3) : undefined,
+      })};
+    }, {cfg: {synottip_sports: [28], synottip_f2_sports: [28], synottip_page_size: 2,
+      synottip_rps: 1, synottip_max_pages: 3, ...options}});
+    w.d.site = SITES.synottip;
+    let ack = true;
+    const upload = w.d.upload;
+    w.d.upload = async item => {
+      await upload(item);
+      if (!item.url.endsWith('/GetWebStandardEvents')) return;
+      const meta = JSON.parse(item.body);
+      if (ack && meta.CategoryID === '28' && meta.Skip === 2 && meta.pass)
+        w.plan.football_full_pass = {synottip: String(meta.pass)};
+    };
+    w.dropFinalAck = () => { ack = false; };
+    return [w, new TiposCollector(w.d)];
+  }
+  const sent = w => w.sent.filter(x => x.url.endsWith('/GetWebStandardEvents')).map(x => JSON.parse(x.body));
+
+  // Okno prechádza jarnou zmenou času v Bratislave. Každá strana má rovnaké epochové medze.
+  const [steady, normal] = football();
+  steady.t = Date.parse('2026-03-28T12:00:00Z') / 1000;
+  steady.state.catAt = steady.t;
+  normal.catAt = steady.t;
+  for (let round = 0; round < 4; round++) {
+    await normal.step();
+    steady.t += 47;
+  }
+  const pairs = steady.calls.map(x => x.body);
+  assert.deepEqual(pairs.map(b => [b.Skip, !!b.From]), [[0, false], [2, false], [0, true], [2, true],
+    [0, false], [2, false], [0, true], [2, true]]);
+  for (const i of [2, 6]) {
+    const [a, b] = pairs.slice(i, i + 2);
+    assert.equal(a.From, b.From);
+    assert.equal(a.To, b.To);
+    assert.equal(atMs(a.To) - atMs(a.From), day3);
+    assert.deepEqual(a.GameIds, pairs[0].GameIds);
+    assert.equal(a.Top, 2);
+    for (const j of [i, i + 1]) {
+      const meta = sent(steady)[j];
+      assert.equal(meta.From, pairs[j].From);
+      assert.equal(meta.To, pairs[j].To);
+      assert.ok(!('pass' in meta) && !('page' in meta) && !('Token' in meta));
+    }
+  }
+  assert.ok(sent(steady)[0].pass && sent(steady)[0].pass === sent(steady)[1].pass);
+  assert.equal(normal.events, 3);
+
+  for (const [options, reduce, elapsed] of [
+    [{synottip_f2_sports: []}, false, 47], [{synottip_full: false}, false, 47],
+    [{}, true, 47], [{}, false, 185],
+  ]) {
+    const [w, c] = football(options);
+    await c.list(28);
+    w.t += elapsed;
+    if (reduce) c.limiter.current = 0.75;
+    await c.list(28);
+    assert.ok(w.calls.every(x => !x.body.From));
+  }
+
+  const [unacked, noAck] = football();
+  await noAck.list(28);
+  unacked.dropFinalAck();                         // upload resolves, gateway never completes this pass
+  await noAck.list(28);                           // first pass did qualify for its filtered round
+  await noAck.list(28);                           // next full pass has no acknowledgment
+  await noAck.list(28);
+  assert.deepEqual(unacked.calls.filter(x => x.body.Skip === 0).map(x => !!x.body.From),
+    [false, true, false, false]);
+
+  const [deadline, reserved] = football();
+  await reserved.list(28);
+  deadline.t += 140;
+  await reserved.list(28);
+  assert.ok(deadline.calls.at(-1).body.From);
+  deadline.t = 1325;
+  reserved.catAt = deadline.t - CATALOGUE_SEC;
+  await reserved.step();
+  assert.equal(deadline.calls.at(-1).ep, 'GetWebStandardEvents');
+  assert.ok(!deadline.calls.at(-1).body.From, 'plné kolo pred splatným katalógom pri hranici expirácie');
+
+  const [slow, cutoff] = football({synottip_max_pages: 20}, b => {
+    if (!b.From) return {};
+    slow.t += 19;                               // platné stránky, no súčet ich trvania vyčerpá rezervu
+    return {total: 40, ids: [b.Skip, b.Skip + 1]};
+  });
+  await cutoff.list(28);
+  slow.t += 140;
+  assert.equal(await cutoff.list(28), null);
+  const filtered = slow.calls.filter(x => x.body.From);
+  assert.ok(filtered.length > 1 && filtered.length < 20);
+  await cutoff.step();
+  assert.equal(slow.calls.at(-1).body.From, undefined);
+
+  // Konfigurácia nemôže rozšíriť experiment na žiadny ďalší podporovaný šport.
+  const others = [...SITE_SPORTS.synottip.filter(id => id !== 28), 179];
+  const [unproven, inventory] = football({synottip_f2_sports: others});
+  for (const id of others) {
+    await inventory.list(id);
+    await inventory.list(id);
+  }
+  assert.ok(unproven.calls.every(x => !x.body.From));
+
+  for (const response of [
+    body => ({ids: [0]}),                     // duplikát druhej strany
+    body => ({total: 4, ids: [2]}),           // zmena deklarovaného počtu
+    body => ({ids: [], total: 3}),            // nečakaný koniec
+    body => ({date: atMs(body.To), ids: [2]}), // presne na vylúčenej pravej hranici
+    body => ({date: null, ids: [2]}),           // neoveriteľný čas
+  ]) {
+    const [w, c] = football({}, b => b.From && b.Skip ? response(b) : {});
+    await c.list(28);
+    w.t += 47;
+    await c.list(28);
+    assert.equal(sent(w).length, 3, 'neplatná druhá stránka nesmie na bránu');
+    await c.list(28);
+    assert.ok(w.calls.slice(-2).every(x => !x.body.From));
+  }
+
+  const [incomplete, missing] = football({}, b => b.Skip ? {total: 5} : {});
+  await missing.list(28);
+  await missing.list(28);
+  assert.ok(incomplete.calls.every(x => !x.body.From), 'neúplná plná dávka nepripraví filter');
+
+  const [broken, retryFull] = football();
+  await retryFull.list(28);
+  const upload = broken.d.upload;
+  broken.d.upload = async () => { throw Error('upload'); };
+  await assert.rejects(retryFull.list(28), /upload/);
+  broken.d.upload = upload;
+  await retryFull.list(28);
+  assert.ok(broken.calls.slice(-2).every(x => !x.body.From));
+
+  for (const denied of [403, 429]) {
+    const [w, c] = football({}, b => b.From ? {denied} : {});
+    await c.list(28);
+    await c.list(28);
+    assert.equal(await c.step(), false);
+    assert.equal(w.calls.length, 3);
+    assert.equal(w.sent.at(-1).data.status, denied);
+  }
+}
 console.log('tipos: všetky testy prešli ✅');

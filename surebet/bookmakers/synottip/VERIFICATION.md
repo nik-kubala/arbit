@@ -141,3 +141,41 @@ regulátora (95 s pri 0,33/s, 55 s pri 0,56/s); prvá stránka futbalu (TTFB 1,4
 latenčnú brzdu, takže rast tempa nie je zaručený. Prvá dávka nového športu je neúplná; 16 športov bez kľúča
 scannera ide do kontraktu bez športu scannera a nové typy trhov sú bez `Semantics`. 11 zápasov (Americký futbal,
 Box) má typy trhov, ktoré šport neohlasuje v `AvailableGames`. LIVE sa nezbiera.
+
+## F2 – P1 a offline overenie (1. 12. 2026)
+
+Dve schválené požiadavky v rovnakej anonymnej relácii: futbal `CategoryID=28`, 163 rovnakých
+`GameIds`, `Top=100`, `Skip=0`, bez filtra a s oknom 1. 12. 17:19:45.872 UTC až 2. 12. v rovnakom čase.
+Obe HTTP 200 / `Result=1`, bez kompresie a bez opakovania.
+
+| Prvá stránka | Bez dátumov | S `From/To` |
+|---|---:|---:|
+| `UnpaginatedEventCount` | 884 | 188 |
+| Zápasy v okne / mimo | 22 / 78 | 100 / 0 |
+| Trhy / výbery | 10 403 / 41 039 | 9 016 / 34 865 |
+| Bajty odpovede | 2 862 648 | 2 394 213 |
+| Čas požiadavky (ms) | 3 606 | 691 |
+
+Všetkých 22 spoločných zápasov malo rovnaké časy začiatku, počty aj typy trhov; `DetailCount`
+sedel pri 100/100 zápasoch oboch stránok. Rozdiel 468 435 B (16,36 %) platí len pre túto dvojicu
+prvých stránok, nie celý zber. P1 nepreukazuje filtrované viacstránkové kolo, 72-hodinové hranice
+na serveri ani ďalšie športy.
+
+Offline prešli `node --check tools/bet365-cdp/tipos.mjs`, `node tools/bet365-cdp/test-tipos.mjs`,
+`python -m surebet.tests` a izolované demo na Pythone 3.11 a 3.14 a integračná brána
+`check_integration.py synottip --inspector .`. Lokálny smoke prepojil Node zberač, HTTP ingest,
+`/api/ingest-wanted`, `/odds/v1/changes` a scanner bridge: plné → filtrované → plné kolo
+(2 + 2 + 2 strany). Brána potvrdila iba plné kolá. Filter pridal zápas a preniesol
+pozastavenie trhu bez odstránenia zápasu. Úplné kolo odstránilo chýbajúci zápas. Pri 361 s
+bez potvrdenia zostal vzdialený zápas v natívnom kontrakte, ale jeho staré kurzy už
+neboli exportovateľné cez scanner bridge.
+
+Offline model všetkých športov (899 odpovedí, 829,8 MB): −29,1 % objemu pri zachovaní 37 962
+z 38 119 pozorovaných cenových prechodov. Pri vzdialených zápasoch sa p50/p95/p99 obnovy mení
+z 49/52/92 s na 97/135/142 s. Model vynecháva každé druhé pozorovanie vzdialeného zápasu;
+nepredpovedá objem futbalového pilotu ani vplyv zmenenej latencie na regulátor.
+
+F2 nie je nasadené. Prvý pilot má merať celé futbalové kolá: počty strán a unikátnych zápasov,
+zhodu s plným kolom a `DetailCount`, bajty/h, čerstvosť blízkych i vzdialených trhov,
+TTL expirácie, odstránenia a tempo. Pri odmietnutí platia pôvodné STOP pravidlá; pri nezhode
+rozsahu alebo zhoršení čerstvosti vypnúť filter, nie zvyšovať TTL ani limity.

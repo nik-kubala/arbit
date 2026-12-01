@@ -17,6 +17,8 @@
 //     zoznamu športu – ďalšia dávka žiada všetky ponúkané typy. 29. 11. 2026 naživo: s takými GameIds má každý
 //     zápas zoznamu presne DetailCount trhov (923/923) a trhy aj výbery sú tie isté ako v detaile zápasu.
 //     Syntetické „Zápasy“ 18446744073709551517 server odmietne (HTTP 400), preto sa vynechá.
+//     F2 (len Synottip, opt-in `synottip_f2_sports`): plné a 72-hodinové kolo sa striedajú len
+//     pri doloženom From/To a rezerve do expirácie. Filtrované stránky len potvrdzujú videné zápasy.
 //   detail zápasu: GetWebStandardEventExt {EventID}                 -> všetky trhy zápasu (len spárované zápasy)
 // Odpoveď je JSON s poľom ReturnValue (base64, protobuf) – posiela sa na server tak, ako prišla; rozbalí ju server
 // (surebet/bookmakers/tipos/api.py), takže zmena čítania trhov nevyžaduje novú verziu tohto programu.
@@ -67,9 +69,11 @@ export const tokenOf = postData => {
   } catch (_) { return null; }
 };
 
+const FETCH_TIMEOUT = 20;         // sekundy
+
 export const fetchExpression = (ep, body, host = 'tipkurz.etipos.sk') => `(async () => { try {
   if (!/(^|\\.)${host.replace(/\./g, '\\.')}$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
-  const r = await fetch(${JSON.stringify(API + ep)}, {method: 'POST', credentials: 'include', signal: AbortSignal.timeout(20000),
+  const r = await fetch(${JSON.stringify(API + ep)}, {method: 'POST', credentials: 'include', signal: AbortSignal.timeout(${FETCH_TIMEOUT * 1000}),
     headers: {'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*'}, body: ${JSON.stringify(JSON.stringify(body))}});
   if (r.headers.get('CF-Mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
@@ -78,7 +82,7 @@ export const fetchExpression = (ep, body, host = 'tipkurz.etipos.sk') => `(async
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
 // Počet zápasov v zozname: pole 3 (UnpaginatedEventCount) na vrchu odpovede – ostatné polia sa preskočia.
-export function eventCount(b64) {
+export function eventCount(b64, missing = 0) {
   try {
     const b = Buffer.from(b64, 'base64');
     let p = 0;
@@ -91,7 +95,7 @@ export function eventCount(b64) {
       else if (w === 1) p += 8;
       else return -1;
     }
-    return 0;
+    return missing;
   } catch (_) { return -1; }
 }
 
@@ -136,6 +140,23 @@ function pageEventList(b64) {
 export function pageEvents(b64) {
   const list = pageEventList(b64);
   return list ? list.length : -1;
+}
+// Natívny Event: 1 = Id, 4 = Timestamp {1: milisekundy od epochy}.
+function pageEventIds(events, from, to) {
+  try {
+    const ids = [];
+    for (const event of events) {
+      const f = fields(event), id = kids(f, 1)[0];
+      if (!Number.isSafeInteger(id) || id <= 0) return null;
+      if (to) {
+        const ts = kids(f, 4)[0];
+        const ms = Buffer.isBuffer(ts) && kids(fields(ts), 1)[0];
+        if (!Number.isSafeInteger(ms) || ms < from || ms >= to) return null;
+      }
+      ids.push(id);
+    }
+    return ids;
+  } catch (_) { return null; }
 }
 // Typy trhov, ktoré zápasy stránky naozaj nesú: Event pole 6 GameGroups -> pole 3 Games -> pole 1 ID („19d…“, typ pred „d“).
 // Hlavný typ športu (napr. 19 „Zápas“) v AvailableGames nie je; zoznam bez GameIds ho vráti a tu sa naučí.
@@ -191,6 +212,9 @@ const MATERIAL_BACKLOG = 3;
 // (nové načítanie stránky = nový GetLiveInitData), najviac RENEW_MAX za hodinu. Stránka otvorená obnovou, ktorá
 // odmietne skôr než prvou úspešnou odpoveďou, alebo vyčerpaný limit = terminálny stop ako pri ostatných zákazoch.
 const SKIP_401 = 2, RENEW_MAX = 6, RENEW_SEC = 3600;
+const F2_HOURS = 72;              // hodiny UTC, nie lokálne kalendárne dni
+const F2_TTL = 360;               // MAX_AGE na bráne, nezvyšovať kvôli F2
+const F2_FOOTBALL = 28;          // P1 doložil From/To len pre futbal
 
 export class TiposCollector {
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, token() -> {tok, lang} | null,
@@ -231,6 +255,14 @@ export class TiposCollector {
     // brzdu regulátora (p95 > 1,8 × baseline) a tempo uviazlo na 0,25/s.
     this.pageSize = this.paged ? Math.min(1000, Math.max(1, Number(c.synottip_page_size) || 100)) : 1000;
     this.maxPages = this.paged ? Math.min(30, Math.max(1, Number(c.synottip_max_pages) || 20)) : 1;
+    // F2 (Synottip): explicitný opt-in športov so striedanou ohraničenou dávkou (`synottip_f2_sports`);
+    // chýba/prázdne/neplatné = všetko nezfiltrované (pôvodné správanie). Overujú sa celé kladné ID;
+    // spôsobilosť na filter (dôkaz natívneho From/To len futbal) rieši f2eligible(). Stav striedania
+    // je len v pamäti procesu – reštart znamená plnú dávku (nikdy neoverené pokrytie).
+    this.f2Sports = new Set(k === 'synottip' && Array.isArray(c.synottip_f2_sports)
+      ? c.synottip_f2_sports.map(Number).filter(x => Number.isInteger(x) && x > 0 && x <= MAX_GAME_ID) : []);
+    this.f2Last = null;
+    this.f2FullDue = 0;
     this.blockedUntil = Number(st.blockedUntil) || 0;
     // tri načítania stránky po sebe skončili odmietnutým kľúčom -> 30 min stáť
     if ((Number(st.denied) || 0) >= 3 && d.now() - (Number(st.deniedAt) || 0) < 900) {
@@ -383,25 +415,83 @@ export class TiposCollector {
     this.d.save && this.d.save({catalogue: found});
     return rv;
   }
+  // F2: šport spôsobilý na ohraničenú dávku (opt-in + dôkaz natívneho From/To, P1 len futbal).
+  f2eligible(id) { return this.paged && id === F2_FOOTBALL && this.f2Sports.has(id); }
+  filterDeadline(now) {
+    const last = this.f2Last;
+    if (!last || !this.full || this.blocked() || this.rate < this.limiter.initial ||
+        this.d.plan()?.football_full_pass?.synottip !== String(last.pass)) return 0;
+    const elapsed = now - last.start;
+    // Najneskorší odhadovaný štart plného kola: namerané trvanie plného kola + rezerva na jednu požiadavku.
+    const due = last.start + F2_TTL - last.duration - FETCH_TIMEOUT;
+    return now + Math.max(elapsed, this.listSec) + FETCH_TIMEOUT < due ? due : 0;
+  }
   async list(id) {
-    this.listAt.set(id, this.d.now());
-    // Jedna dávka (pass) = všetky stránky športu po sebe; stránkuje sa len Synottip (Tipos má jednu požiadavku Top 1000).
-    // Koniec: stránka kratšia ako Top (aj prázdna) alebo Skip >= UnpaginatedEventCount; najviac `maxPages`.
-    // Prerušená dávka sa neposiela ako úplná – brána podľa chýbajúcej poslednej stránky nič neodstraňuje.
-    // From/To má len Tipos: natívna požiadavka Synotipu ho neposiela (archív synottip.js:30).
-    const pass = Math.round(this.d.now() * 1000), dates = this.S.site === 'tipos', games = this.games.get(id) || [];
-    let skip = 0;
+    const start = this.d.now(), pass = Math.round(start * 1000), dates = this.S.site === 'tipos';
+    this.listAt.set(id, start);
+    const enabled = this.f2eligible(id);
+    const deadline = enabled && this.filterDeadline(start);
+    const scoped = Boolean(deadline);
+    if (id === F2_FOOTBALL && this.paged) {
+      this.f2Last = null;  // Po filtrovanom, nedokončenom alebo nepotvrdenom kole nasleduje plné.
+      this.f2FullDue = deadline || 0;
+    }
+    const end = scoped ? pass + F2_HOURS * 3600e3 : 0;
+    const games = this.games.get(id) || [];
+    const seen = enabled ? new Set() : null;
+    let skip = 0, declared = -1, consistent = true;
     for (let page = 0; page < this.maxPages; page++) {
-      const rv = await this.get('GetWebStandardEvents', listBody(id, this.d.now() * 1000, this.hours, this.full, skip, this.pageSize, dates, games));
-      if (!rv) { if (page) this.stat.err = 'zoznam prerušený na stránke ' + (page + 1) + '/' + this.maxPages; return null; }
-      if (!page) { this.stat.lists++; this.noteGames(id, availableGames(rv), rv); }
-      const n = this.paged ? pageEvents(rv) : -1, total = eventCount(rv);
-      if (total >= 0) this.counts[id] = total;
-      // body = čo sme sa pýtali (šport + stránka dávky + typy trhov) – server podľa neho rozlišuje súbory športov
-      // a brána podľa Skip/Top/pass/GameIds skladá dávku; kľúč relácie sa neposiela
-      await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.d.now(), data: {ReturnValue: rv},
-        body: JSON.stringify(this.paged ? {CategoryID: String(id), Skip: skip, Top: this.pageSize, page, pass, GameIds: games.length ? games : undefined} : {CategoryID: String(id)})});
-      if (!this.paged || n < 0 || n < this.pageSize || (total > 0 && skip + n >= total)) return rv;
+      if (scoped && (this.d.now() + 2 * FETCH_TIMEOUT >= deadline || this.rate < this.limiter.initial)) {
+        this.stat.err = 'F2: bez rezervy do expirácie – ďalšia dávka plná';
+        return null;
+      }
+      const body = listBody(id, scoped ? pass : this.d.now() * 1000, scoped ? F2_HOURS : this.hours,
+        this.full, skip, this.pageSize, scoped || dates, games);
+      const rv = await this.get('GetWebStandardEvents', body);
+      if (!rv) {
+        if (page) this.stat.err = 'zoznam prerušený na stránke ' + (page + 1) + '/' + this.maxPages;
+        return null;
+      }
+      if (!page) {
+        this.stat.lists++;
+        if (!scoped) this.noteGames(id, availableGames(rv), rv);
+      }
+      const events = this.paged ? pageEventList(rv) : null, n = events?.length ?? -1;
+      const total = eventCount(rv, enabled ? -1 : 0);
+      const done = n < this.pageSize || (total > 0 && skip + n >= total);
+      if (seen) {
+        const ids = events && pageEventIds(events, pass, end);
+        if (!ids && scoped) {
+          this.f2Sports.delete(id);
+          this.stat.err = 'F2 vypnuté do reštartu: neoverený dátum alebo ID vo filtrovanej stránke';
+          this.d.say && this.d.say(this.stat.err);
+          return null;
+        }
+        if (!ids) consistent = false;
+        for (const eventId of ids || []) {
+          if (seen.has(eventId)) consistent = false;
+          seen.add(eventId);
+        }
+        if (!page) declared = total;
+        if (total < 0 || total !== declared || n > this.pageSize || skip + n > total ||
+            (done && seen.size !== total)) consistent = false;
+        if (scoped && !consistent) {
+          this.stat.err = 'F2: neúplná filtrovaná dávka – ďalšia dávka plná';
+          return null;
+        }
+      }
+      if (!scoped && total >= 0) this.counts[id] = total;
+      // Upload bez tokenu. Plné kolo má pass/page; From/To dokladá neautoritatívny rozsah.
+      const meta = {CategoryID: body.CategoryID};
+      if (this.paged) Object.assign(meta, {Skip: skip, Top: this.pageSize, GameIds: body.GameIds},
+        scoped ? {From: body.From, To: body.To} : {page, pass});
+      await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.d.now(),
+        data: {ReturnValue: rv}, body: JSON.stringify(meta)});
+      if (!this.paged || done) {
+        if (enabled && !scoped && consistent && n >= 0)
+          this.f2Last = {start, pass, duration: this.d.now() - start};
+        return rv;
+      }
       skip += n;
     }
     this.stat.err = 'zoznam nedokončený (' + this.maxPages + ' strán)';
@@ -431,6 +521,8 @@ export class TiposCollector {
   goal(i) { return i < 60 ? 20 : 60; }
   next() {
     const n = this.d.now();
+    if (this.f2FullDue && n + FETCH_TIMEOUT >= this.f2FullDue &&
+        this.sports.includes(F2_FOOTBALL)) return ['list', F2_FOOTBALL];
     let best = null;
     if (this.paged && n - this.catAt >= CATALOGUE_SEC) return ['cats'];
     for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
