@@ -58,6 +58,7 @@ class Market:
     overview: bool | None = None
     params: dict = field(default_factory=dict, hash=False, compare=False)
     extra: dict = field(default_factory=dict, hash=False, compare=False)
+    overview_request: tuple[float, bool] | None = None  # začiatok požiadavky a bočný kanál; len PREMATCH prehľad
 
     def content_key(self) -> tuple:
         """Porovnanie obsahu bez času a zdroja (REST vs. WS toho istého stavu = rovnaké)."""

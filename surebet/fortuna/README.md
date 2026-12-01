@@ -83,10 +83,11 @@ Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z ver
    `light` = len prehľad a 2× dlhšie intervaly, `max` = dokola všetko podľa reálnej kapacity.
    Detail 404/neplatná odpoveď → jednorazovo prehľad, detail sa skúsi znova po `detail_reprobe_sec`
    (30 min) jedným pokusom; zlyhaný pokus vráti zápas na prehľad na ďalších 30 min (prehľad je jeho
-   hlavný kanál s vlastným pásmom). Jedna chyba už zápas natrvalo nezúži na hlavné trhy. Platnosť kurzov
-   prehľadu sa ráta z jeho úlohy v čase odoslania požiadavky (hlavný kanál / bočný popri detaile,
-   `FixtureView.overview_side`): koniec cooldownu počas čakania na odpoveď, po nej ani zlyhaný pokus
-   o detail ju nezmenia.
+   hlavný kanál s vlastným pásmom). Oneskorený výsledok detailu 404 neprepne kanál po novšom
+   úspešnom detaile. Platnosť každého trhu prehľadu sa ráta z role požiadavky, ktorá ho potvrdila
+   (`Market.overview_request`): nepotvrdený trh nepreberie dlhšiu ani kratšiu platnosť iného trhu.
+   Typovaný bočný prehľad je aditívny; pri oneskorenom detaile vyhrajú iba trhy z prehľadu
+   vyžiadané po začiatku detailu. Typovaný prehľad nenahrádza autoritatívny netypovaný prehľad.
 6. Kurz pre scanner: len do `FORTUNA_MAX_AGE_FACTOR` × interval kanála, z ktorého trh pochádza; čas =
    odpoveď, ktorá ho priniesla. Pred odoslaním surebetu so starším kurzom (`INGEST_VERIFY_AGE_SEC`)
    1 request na čerstvé trhy (len pri adaptéri v procese; vzdialený export `INGEST_REMOTE` nemá `refresh`,

@@ -222,12 +222,17 @@ class FortunaAdapter(Adapter):
         f = view.fixture
         start = f.start_ms / 1000 if f.start_ms is not None else None
         crossed = start is not None and now >= start and f.id.startswith(NON_MATCH_PREFIXES)
-        endpoints = {"detail"} | {m.endpoint for m in view.markets if m.endpoint}
-        if not crossed:
-            return {ep: self._max_age(view, now, ep) for ep in endpoints}
-        times = {"detail": view.detail_at, "overview": view.overview_at}
-        return {ep: self._max_age(view, start - 0.001 if 0 < (times.get(ep) or 0) < start else now, ep)
-                for ep in endpoints}
+        detail_now = start - 0.001 if crossed and 0 < (view.detail_at or 0) < start else now
+        ages = {"detail": self._max_age(view, detail_now, "detail")}
+        for m in view.markets:
+            if m.endpoint != "overview":
+                continue
+            ep = "side_overview" if m.overview_request and m.overview_request[1] else "overview"
+            before_start = crossed and 0 < m.received_at < start
+            key = ep + "_prestart" if before_start else ep
+            if key not in ages:
+                ages[key] = self._max_age(view, start - 0.001 if before_start else now, ep)
+        return ages
 
     def _map_prematch(self, view, ages: dict[str, float], token: Any) -> Fixture:
         """Kontrakt zápasu; hotový objekt sa znovu použije, kým sa token nezmenil."""
@@ -237,10 +242,15 @@ class FortunaAdapter(Adapter):
 
         detail_end = view.detail_at + ages["detail"] if view.detail_at is not None else None
         detail_ids = view.detail_ids
+        f = view.fixture
+        start = f.start_ms / 1000 if f.start_ms is not None and f.id.startswith(NON_MATCH_PREFIXES) else None
 
         def market_time(m):
             at = m.received_at if m.received_at and m.received_at > 0 else None
-            age = ages.get(m.endpoint, ages["detail"])
+            channel = "side_overview" if m.overview_request and m.overview_request[1] else m.endpoint
+            if start is not None and at is not None and at < start and channel + "_prestart" in ages:
+                channel += "_prestart"
+            age = ages.get(channel, ages["detail"])
             if m.endpoint == "overview" and at is not None and detail_end is not None and m.id in detail_ids:
                 # typovaný prehľad môže trh v ďalšej dávke vynechať (strop trhov na zápas), preto novšie
                 # potvrdenie nesmie skrátiť platnosť, ktorú trhu dal posledný detail; trh, ktorý detail

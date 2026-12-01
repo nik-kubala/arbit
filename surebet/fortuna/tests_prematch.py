@@ -1715,7 +1715,6 @@ def test_overview_role_from_request_time():
     eng.run_cycle(clock.t + 10)
     view = {v.fixture.id: v for v in eng.views()}[fid]
     assert len(sent) == 1 and sent[0] < end < view.overview_at, (sent, end, view.overview_at)
-    assert not view.overview_side
     assert FortunaAdapter(eng, clock=clock, threads=False)._ages(view, clock.t)["overview"] == 7200
 
 
@@ -1773,6 +1772,107 @@ def test_stale_detail_does_not_override_newer_overview():
     by_id = {m.id: m for m in eng.views()[0].markets}
     assert by_id[old_main["id"]].outcomes[0].odds == 1.5 and by_id[old_main["id"]].endpoint == "overview"
     assert extra["id"] in by_id
+
+
+def test_late_detail_only_keeps_newer_typed_overview_markets():
+    """Čiastočný prehľad neprebije detail trhom zo staršej dávky ani ho nevráti do ponuky."""
+    tid, fid = "ufo:tour:test-typed", "ufo:mtch:test-typed1"
+    first, second, corrected, removed = (_market(f"ufo:mkt:{fid}-{i}", fid) for i in range(4))
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     1_794_585_600_000, tid)])},
+                       detail={fid: [first, second, corrected, removed]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1))
+    eng.run_cycle(clock.t + 10_000)
+
+    def apply(endpoint, start, end, rows):
+        markets, _ = parse_markets(rows, REST, endpoint, end, fixture_id=fid)
+        clock.t = end
+        applied, failed, skipped = eng._apply_outcomes(
+            [_FetchOutcome(fid, True, tuple(markets), endpoint, start, end, None,
+                           side=endpoint == "overview", typed=endpoint == "overview")])
+        assert (applied, failed, skipped) == (1, 0, 0)
+
+    t = clock.t
+    apply("overview", t + 1, t + 5, [corrected, removed])
+    apply("overview", t + 6, t + 7, [first])
+    apply("overview", t + 8, t + 9, [second])
+    apply("detail", t + 3, t + 10, [first, second, corrected])
+    view, = eng.views()
+    got = {m.id: (m.endpoint, m.received_at) for m in view.markets}
+    assert got == {first["id"]: ("overview", t + 7), second["id"]: ("overview", t + 9),
+                   corrected["id"]: ("detail", t + 10)}, got
+
+
+def test_fallback_does_not_revive_untouched_side_market():
+    """Čas a platnosť bočného trhu sa nemenia, keď 404 fallback potvrdí iný hlavný trh."""
+    from ..bookmakers.fortuna.adapter import FortunaAdapter
+    from ..ingestion import bridge
+    from ..ingestion.store import OddsStore
+
+    tid, fid = "ufo:tour:test-roles", "ufo:mtch:test-roles1"
+    main = _market(f"ufo:mkt:{fid}-main", fid)
+    side = _market(f"ufo:mkt:{fid}-side", fid, name="Počet gólov do rozhodnutia 6.5",
+                   outcomes=(("Menej ako 6.5", 1.9), ("Viac ako 6.5", 1.9)), market_type="ufo:mtyp:0w-0f")
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     int((T0 + 48 * 3600) * 1000), tid)])},
+                       detail={fid: [main]}, overview={fid: [main]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1, fit=False))
+    eng.run_cycle(clock.t + 10_000)
+    adapter = FortunaAdapter(eng, clock=clock, threads=False)
+    adapter.start()
+    try:
+        store = OddsStore()
+        clock.tick(700)
+        side_at = clock.t
+        markets, _ = parse_markets([side], REST, "overview", side_at, fixture_id=fid)
+        eng._apply_outcomes([_FetchOutcome(fid, True, tuple(markets), "overview", side_at, side_at, None,
+                                          side=True, typed=True)])
+        store.apply(adapter.collect()[0])
+        before, _ = bridge.export(store, "FortunaSK", False, clock.t)
+        assert before[0].markets["totals_6.5"]["over"][0].updated == side_at
+        clock.tick(1_201)
+        fake.detail[fid] = None
+        assert adapter.refresh(fid)
+        batch, = adapter.collect()
+        fx, = batch.fixtures
+        assert {m.id: (m.confirmed_at, m.max_age) for m in fx.markets} == {
+            main["id"]: (clock.t, 3_600), side["id"]: (side_at, 1_200)}
+        store.apply(batch)
+        after, report = bridge.export(store, "FortunaSK", False, clock.t)
+        assert set(after[0].markets) == {"h2h_regtime"}
+        assert report.market_rejections["stale"] == 1
+    finally:
+        adapter.stop()
+
+
+def test_older_detail_404_does_not_override_newer_success():
+    """Oneskorený fallback zo staršieho 404 nesmie vyradiť obnovený detail."""
+    tid, fid = "ufo:tour:test-late-404", "ufo:mtch:test-late-404-1"
+    main = _market(f"ufo:mkt:{fid}-main", fid)
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     int((T0 + 48 * 3600) * 1000), tid)])},
+                       detail={fid: [main]}, overview={fid: [main]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="detail", workers=1))
+    eng.run_cycle(clock.t + 10_000)
+    old_attempt = clock.t
+    clock.tick(1)
+    assert eng.refresh_fixture(fid)                     # novší úspešný detail
+    clock.tick(1)
+    markets, _ = parse_markets([main], REST, "overview", clock.t, fixture_id=fid)
+    eng._apply_outcomes([_FetchOutcome(fid, True, tuple(markets), "overview", clock.t, clock.t, None,
+                                      unsupported_detail=True, detail_result=(old_attempt, "failed"))])
+    assert eng.views()[0].markets_endpoint == "detail"
+    assert eng.refresh_fixture(fid)
+    assert eng.views()[0].markets_endpoint == "detail"
 
 
 def test_pause_429_and_403():
@@ -1901,7 +2001,9 @@ def run():
              test_boost_bounded_share_of_capacity, test_close_returns_pending_cycle_immediately,
              test_detail_validity_fixed_at_confirmation, test_overview_cooldown_expiry_reprobes_detail_after_earlier_detail,
              test_overview_role_from_request_time, test_fit_counts_hot_overview_fallbacks,
-             test_stale_detail_does_not_override_newer_overview, test_prematch_reports_freshness_pressure]
+             test_stale_detail_does_not_override_newer_overview, test_late_detail_only_keeps_newer_typed_overview_markets,
+             test_fallback_does_not_revive_untouched_side_market, test_older_detail_404_does_not_override_newer_success,
+             test_prematch_reports_freshness_pressure]
     for test in tests:
         test()
     print(f"tests_prematch: OK – {len(tests)} scenárov offline")

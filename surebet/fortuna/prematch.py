@@ -28,7 +28,7 @@ import threading
 import time
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
 
 from ..ingestion.transport.http import Result, percentiles
@@ -133,7 +133,6 @@ class FixtureView:
     detail_at: float | None = None      # finished_at poslednej aplikovanej snímky detailu
     overview_at: float | None = None    # finished_at poslednej aplikovanej snímky overview
     detail_scale: float = 0.0           # mierka platnosti detailu spolu s trhmi (refresh_interval(view=…))
-    overview_side: bool = False         # prehľad potvrdený ako vedľajší kanál popri detaile (kratšie pásmo platnosti)
     detail_ids: frozenset = frozenset() # ID trhov poslednej snímky detailu (ich platnosť neskracuje vedľajší kanál)
 
 
@@ -204,10 +203,8 @@ class _FixtureState:
     detail_scale: float = 0.0
     detail_ids: frozenset = frozenset()             # ID trhov poslednej aplikovanej snímky detailu
     overview_at: float | None = None
-    # rola prehľadu pri jeho potvrdení (vedľajší kanál = overview_tiers): platnosť kurzov prehľadu sa po skončení
-    # cooldownu 404 ani po zlyhanom probe detailu nemení (inak sa vypršané kurzy prehľadu vrátili do exportu)
-    overview_side: bool = False
     overview_started_at: float = -1.0
+    overview_authoritative_started_at: float = -1.0
     overview_retry_at: float = 0.0
     overview_types: frozenset = frozenset()         # typy trhov, ktoré overview pre zápas kedy vrátilo
     last_attempt_at: float | None = None
@@ -443,7 +440,7 @@ class PrematchEngine:
         """Konzistentná snímka PRE-MATCH zápasov (bez LIVE a iných druhov)."""
         with self._lock:
             out = [FixtureView(st.fixture, st.league, st.markets, st.markets_at, st.markets_endpoint,
-                               st.detail_at, st.overview_at, st.detail_scale, st.overview_side, st.detail_ids)
+                               st.detail_at, st.overview_at, st.detail_scale, st.detail_ids)
                    for st in self._fixtures.values() if st.fixture.kind == "PREMATCH"]
         out.sort(key=lambda v: (v.fixture.start_ms is None, v.fixture.start_ms or 0, v.fixture.id))
         return out
@@ -451,11 +448,9 @@ class PrematchEngine:
     def refresh_interval(self, fixture: Fixture, now: float, endpoint: str | None = None, hot: bool = True,
                          view: FixtureView | None = None) -> float:
         """Očakávaná perióda obnovy kanála `endpoint` (predvolene hlavného kanála zápasu), nikdy 0.
-        hot=False: základ pre max. vek kurzu – bez skrátenia boostom a s parametrami z času potvrdenia: detail
-        s mierkou posledného úspešného detailu (bez detailu pevné pásmo, mierka 1), prehľad s rolou kanála pri jeho
-        potvrdení (neskoršia zmena `fit_scale` ani prepnutie hlavného kanála platnosť nepredĺži; pásmo sa
-        s blížiacim štartom len skracuje ako pri pevných pásmach). `view` = snímka `views()` s trhmi (živý stav
-        sa medzi `views()` a týmto volaním môže zmeniť); bez nej živý stav."""
+        hot=False: základ pre max. vek kurzu bez boostu. Detail použije mierku zo snímky `view`;
+        `overview` a `side_overview` určujú platnosť podľa role konkrétneho trhu pri potvrdení.
+        Pásmo sa s blížiacim štartom skracuje ako pri pevných pásmach."""
         with self._lock:
             st = self._fixtures.get(fixture.id)
             if st is None or st.fixture is not fixture:
@@ -463,15 +458,15 @@ class PrematchEngine:
                                    prefer_overview_until=st.prefer_overview_until if st else 0.0,
                                    hot_until=st.hot_until if st else 0.0,
                                    change_rate=st.change_rate if st else None,
-                                   detail_scale=st.detail_scale if st else 0.0,
-                                   overview_side=st.overview_side if st else False)
+                                   detail_scale=st.detail_scale if st else 0.0)
             ep = endpoint or self._plan_unit_endpoint(st, now)[0]
             if not hot and ep == "detail":
                 scale = view.detail_scale if view is not None else st.detail_scale
                 return self._interval(st, ep, now, hot=False, scale=scale or 1.0)
+            if ep == "side_overview":
+                return self._interval(st, "overview", now, hot=hot, side=True)
             if not hot and ep == "overview":
-                side = view.overview_side if view is not None else st.overview_side
-                return self._interval(st, ep, now, hot=False, side=side)
+                return self._interval(st, ep, now, hot=False, side=False)
             return self._interval(st, ep, now, hot=hot)
 
     def refresh_fixture(self, fixture_id: str) -> bool:
@@ -1899,6 +1894,11 @@ class PrematchEngine:
                 detail_result = o.detail_result
                 if o.endpoint == "detail" and not o.ok and o.error not in ("paused", "blocked"):
                     detail_result = (o.started_at, "failed")
+                if detail_result is not None and detail_result[0] < st.detail_result[0] and (
+                        o.unsupported_detail or not o.ok):
+                    self._outdated_skips += 1
+                    skipped += 1
+                    continue
                 if detail_result is not None and detail_result[0] >= st.detail_result[0]:
                     st.detail_result = detail_result
                 if o.unsupported_detail:
@@ -1915,9 +1915,13 @@ class PrematchEngine:
                             continue
                         markets = o.markets
                         if st.overview_started_at > o.started_at:
-                            # medzitým aplikované novšie overview: jeho hlavné trhy majú prednosť pred detailom
-                            markets = self._merge_overview(
-                                markets, tuple(m for m in st.markets if m.endpoint == "overview"), st.overview_types)
+                            # Čiastočný prehľad neprepotvrdzuje trhy zo starších dávok.
+                            newer = tuple(m for m in st.markets if m.overview_request is not None
+                                          and m.overview_request[0] > o.started_at)
+                            if st.overview_authoritative_started_at > o.started_at:
+                                markets = self._merge_overview(markets, newer, st.overview_types)
+                            else:
+                                markets = self._merge_additive(markets, newer)
                         if self.cfg.adaptive:
                             self._note_change_rate(st, o.markets, o.finished_at)
                         if st.detail_at is not None:
@@ -1935,13 +1939,15 @@ class PrematchEngine:
                             self._outdated_skips += 1
                             skipped += 1
                             continue
+                        request = (o.started_at, o.side)
+                        overview = tuple(replace(m, overview_request=request) for m in o.markets)
                         if o.side and o.typed:
                             # Typovaný vedľajší prehľad: iba ADITÍVNA náhrada vrátených trhov podľa ID.
                             # Typovaný prehľad má deterministický strop trhov na zápas (typy dohromady,
                             # nie na typ), takže chýbajúci trh nedokazuje zavretie – nič sa nemaže.
                             # Platí aj pred prvým detailom: trhy pribudnú, autoritatívny čas zápasu však nie.
                             authoritative = False
-                            markets = self._merge_additive(st.markets, o.markets)
+                            markets = self._merge_additive(st.markets, overview)
                             self._side_markets += len(o.markets)
                             self._side_outcomes += sum(len(m.outcomes) for m in o.markets)
                         else:
@@ -1949,12 +1955,10 @@ class PrematchEngine:
                             if not o.typed:
                                 st.overview_types = frozenset(
                                     st.overview_types | {m.market_type_id for m in o.markets if m.market_type_id})
-                            markets = self._merge_overview(st.markets, o.markets, st.overview_types)
+                            markets = self._merge_overview(st.markets, overview, st.overview_types)
+                            st.overview_authoritative_started_at = o.started_at
                         st.overview_at, st.overview_started_at, st.overview_retry_at = (
                             o.finished_at, o.started_at, 0.0)
-                        # rola z času požiadavky: odpoveď tesne po konci 404 pauzy inak zmení hlavné overview na
-                        # vedľajšie a jeho platnosť skončí pred plánovanou obnovou
-                        st.overview_side = o.side
                     new_counts = _market_counts(markets)
                     self._totals = _counts_shift(self._totals, st.counts, new_counts)
                     st.counts = new_counts
