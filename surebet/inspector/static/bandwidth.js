@@ -183,16 +183,18 @@ function bwSeries(d, metric, colors) {
   const W = 720, H = 190, L = 54, R = 10, T = 10, B = 20;
   const t0 = d.start, t1 = d.start + d.span;
   const x = (t) => L + (t - t0) / (t1 - t0) * (W - L - R);
+  const step = d.step;
+  // Prebiehajúci posledný interval by vyzeral ako prepad; v grafe sa nekreslí, v súčtoch je.
+  const done = series.filter((p) => p.dur >= step - 1);
   let max = 0;
-  for (const p of series) for (const n of shown) { const v = ((p.books || {})[n] || {})[key]; if (v > max) max = v; }
+  for (const p of done) for (const n of shown) { const v = ((p.books || {})[n] || {})[key]; if (v > max) max = v; }
   const [div, unit] = bwUnit(max);
   const ymax = max > 0 ? max * 1.1 : 1;
   const y = (v) => T + (1 - v / ymax) * (H - T - B);
-  const step = d.step;
   const many = series.length * shown.length > 600;
   const lines = shown.map((n) => {
     let path = "", dash = "", prev = null, marks = "";
-    for (const p of series) {
+    for (const p of done) {
       const b = (p.books || {})[n];
       if (!b) { prev = null; continue; }            // chýba meranie: medzera, nie nula
       const cx = x(p.t + step / 2).toFixed(1), cy = y(b[key]).toFixed(1);
@@ -201,10 +203,9 @@ function bwSeries(d, metric, colors) {
       else path += `${prev ? "L" : "M"}${cx},${cy}`;
       if (prev && prev.off && !off) path += `M${cx},${cy}`;
       prev = { pt: `${cx},${cy}`, off };
-      const partial = p.dur < step - 1;
-      const incomplete = b.cov < 0.95 || b.flags || partial;
+      const incomplete = b.cov < 0.95 || b.flags;
       const why = [b.flags & 1 ? "reštart zberača" : "", b.flags & 2 ? "rozložené medzi hlásenia" : "",
-        partial ? `prebiehajúci interval (${Math.round(p.dur / 60)} z ${step / 60} min)` : b.cov < 0.95 ? `merané ${bwPct(b.cov)}` : ""].filter(Boolean).join(", ");
+        b.cov < 0.95 ? `merané ${bwPct(b.cov)}` : ""].filter(Boolean).join(", ");
       if (incomplete || !many) {
         marks += `<circle cx="${cx}" cy="${cy}" r="${incomplete ? 2.6 : 1.6}" ${incomplete ? `fill="var(--panel)" stroke="${colors[n]}"` : `fill="${colors[n]}"`}>
           <title>${esc(`${n} · ${fmtT(p.t)} · ${bwB(b[key])}${why ? ` · ${why}` : ""}`)}</title></circle>`;
@@ -230,8 +231,8 @@ function bwSeries(d, metric, colors) {
         class="bw-axis">${esc(bwTick(t0 + f * (t1 - t0), d.span))}</text>`).join("")}
     </svg>
     <p class="note">Medzera = bez hlásenia zberača (nie nula). Prerušovaná čiara = zberač pozastavený alebo zastavený. Prázdny bod = neúplné meranie: reštart zberača
-      (prenos od posledného hlásenia po reštart chýba), objem rozložený medzi vzdialené hlásenia, len časť intervalu s meraním
-      alebo ešte prebiehajúci posledný interval.</p>`;
+      (prenos od posledného hlásenia po reštart chýba), objem rozložený medzi vzdialené hlásenia alebo len časť intervalu s meraním.
+      Prebiehajúci posledný interval sa nekreslí, v súčtoch je.</p>`;
 }
 
 function bwDetails(d) {
