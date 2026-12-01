@@ -153,3 +153,32 @@ prípady: meno druhého tímu pri type domácich, jednosmerný počet, polčasov
 počet setov, neznámy token kombinácie, basketbalové „1. polčas / zápas“) a rozšírenie
 `test_valid_arbitrage_and_false_positives` (tímové góly v tretine sa spárujú len s tou istou tretinou
 a stranou). `test_semantics_rules` naďalej vyžaduje reálny trh pre každé pravidlo v `mapping.RULES`.
+
+## Prevádzkový incident 30. 11. 2026 – API presmerované na stránku mimo prevádzky (proxmox2)
+
+Symptóm: od 12:28:44 `categories: invalid_json 200` každé 3–6 min, PRE-MATCH nepoužiteľný, 0 zápasov.
+Proces (`53342a8`) bežal od 28. 11. 20:13 bez reštartu a 40 h nemal jedinú `invalid_json` – nejde
+o regresiu repozitára ani nasadenia.
+
+| Krok | Dôkaz |
+|---|---|
+| Popis tela 200, ktoré nie je JSON (`b0a07ea`, `072c9a4`, `http.body_hint`) | `text/html; charset=UTF-8`, gzip, `presmerovanie 302 302 -> blog.etipos.sk/odstavka-pracujeme-na-vylepseniach/`, titulok „Pracujeme na vylepšeniach - blog.etipos.sk“; `requests` presmerovanie nasledoval (POST → GET), každý pokus = 3 požiadavky a ~141 KB HTML |
+| 4 GET zo servera so súhlasom používateľa (1 req/s, bez cookies) | `www.etipos.sk` → 302 `moj.etipos.sk` (200, eTIPOS beží); `tipkurz.etipos.sk/` aj `tipkurzm.etipos.sk/` → 302 `https://offline.etipos.sk` |
+| Kontrola používateľa | v rovnakom čase mobil so slovenskou SIM otvoril kurzy na `tipkurzm.etipos.sk` |
+
+Záver: brána prístupu viazaná na IP/sieť servera, nie celoplošná údržba. Dôvod zaradenia nepoznáme
+(hypotéza: ~0,6–0,8 GB/h nekomprimovaných odpovedí).
+
+Oprava (`4a48870`, `ba4c5a2`): Tipos `PoliteHTTP(redirects=False)`; 3xx je brána prístupu → `blocked`,
+terminálny stav a `ACCESS-STOP` s cieľom presmerovania, nový proces bez požiadavky (fail closed). Produkcia:
+`ba4c5a230d56` cez `surebet-server-tipos.service.d/95-tipos-invalid-json-release.conf` od 20:15:36; 20:21:37
+`Trvalý STOP: HTTP 302 presmerovanie -> offline.etipos.sk`, odvtedy 1 požiadavka celkom (stav 1. 12. 00:20).
+Obnova: človek overí prístup zo servera (napr. s Tipos), zmaže `/var/lib/surebet-server/tipos/ACCESS-STOP`
+a reštartuje `surebet-server-tipos`. Proxy, VPN ani iná IP sa nepoužívajú.
+
+| Príkaz | Interpret | Výsledok |
+|---|---|---|
+| `python -m surebet.bookmakers.tipos.tests` | 3.15 (venv) | `Tipos adaptér: OK – 31 testov`, 0 (`test_client_protocol_and_http_post`: 302 → blocked, bez druhej požiadavky, marker prežije reštart) |
+| `python -m surebet.ingestion.tests` | 3.15 (venv) | `OK – 42 scenárov offline`, 0 |
+| `python -m surebet.tests` (integračná vetva `release/tipos-fortuna-20261130` @ `5e41968`) | 3.11 aj 3.14 (`uv run`) | `Všetky testy prešli ✅`, 0; aj serverové testy pri `surebet-release stage` |
+| `check_integration.py tipos` | 3.15 (venv) | `OK: surebet/bookmakers/tipos passes the integration gate`, evidence 13 / stale 0, inspector OK |
