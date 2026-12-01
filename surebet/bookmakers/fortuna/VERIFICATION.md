@@ -489,7 +489,97 @@ Lokálne dáta: `assets/fortuna-operational/20261120-two-refresh.h5id0s/` (`oper
 `inspector_history/FortunaSK.sqlite`, `operational-analysis.json`). Toto meranie nebežalo
 s následnou zmenou diagnostiky REST detailu; tá je overená offline nižšie.
 
+## Typovaný bočný prehľad – historické porovnanie a produkčné meranie (proxmox2, 30. 11.–1. 12. 2026)
+
+**Podnet:** „príliš staré kurzy Fortuny“. Historické natívne revízie (`6be7154` → `4f9f63e` → `58b10b0` →
+`30fad35` → `ca99447` → `53342a8`) a ich merania regresiu nepotvrdili: medián veku detailu 329–339 s je
+lepší než každý historický natívny beh (`30fad35` 607 s, ~2,5 tis. zápasov 574–592 s, `b342fa2` 2 854 s).
+Zber je viazaný kapacitou – jeden úplný detail na zápas pri autorizovaných 4 req/s, dopyt = kapacita
+(`fit_scale` cez deň 0,54). Extrémne maximá v Inspectore (18 612–21 239 s) boli začaté CS2 zápasy, ktoré
+Fortuna ďalej listovala ako PREMATCH; hub ich odmieta (`started`), poctivo expirovali a zostali v štatistike.
+Lepšie historické čísla má iba browser zber `9dd4b90` (~8 detailov/s cez Chrome používateľa), iný rozpočet.
+
+**Overenie na reálnom webe** (súhlas používateľa, jednorazovo z Macu, ≤1 req/s, 39 GET, všetky 200):
+dávky prehľadu 10/20/50 ID vracajú rovnaké trhy aj výsledky ako jednotlivé volania (50 ID: 179 KB, 56–64 ms);
+`/markets/api/v1_0/codebook/sport/{sid}/overview-market-types?timeFilter=all` dáva typy prehľadu športu
+(futbal 13, hokej 12, tenis 8); prehľad s `marketTypeIds` vracia iba tieto typy, najviac 3 línie na typ,
+ID trhov/výsledkov a kurzy zhodné s detailom, no s deterministickým stropom trhov na zápas (12 typov → 18,
+13 → 19, 33 → 26) – chýbajúci trh v typovanom prehľade nič nedokazuje. Futbal: prehľad s typmi pokrýva
+27 % klasifikovaných trhov (bez typov 7,3 %).
+
+**Zmena** (`4248e08`, `4d1b1fb`; produkcia `5e41968d6129`, `surebet-server-fortuna.service.d/95-fortuna-freshness-release.conf`,
+reštart iba Fortuny 30. 11. 21:28:30): bočný kanál – dávka 50 zápasov s typmi z číselníka športu, pásma
+prehľadu 30/60/180/600 s, aditívne zlúčenie (nahradí vrátené trhy podľa ID, nič nemaže), čas zápasu
+(`markets_at`) ostáva viazaný na detail. Detail, rozpočet 4 req/s, `max_age` ani pokrytie sa nemenia.
+
+**Metóda:** read-only loopback export `/odds/v1/changes` každých 60 s; vek = teraz − pôvodný `confirmed_at`
+(trhu, inak zápasu); klasifikované = trhy s kľúčom sémantiky; HTTP z rozdielov `ingest_status.json`;
+CPU zo systemd `CPUUsageNSec`. Hodnoty sú priemery percentilov jednotlivých vzoriek.
+
+| Okno | Pred (`53342a8`) 30. 11. 20:14–20:44 | Po – okno 2, 22:11–23:11 | Po – okno 3, 23:12–00:12 | Po – okno 4, 00:18–01:18 |
+|---|---|---|---|---|
+| Zápasy / športy / súťaže | 1 778 / 33 / 295 | 1 852 / 33 / 304 | 1 889 / 33 / 310 | 1 889 / 32 / 312 |
+| Trhy / výbery / klasifikované trhy | 94 766 / 247 039 / 37 636 | 95 125 / 249 354 / 38 251 | 95 732 / 250 892 / 38 448 | 96 131 / 251 725 / 38 484 |
+| Úplné / čiastočné / expirované | všetky / 0 / 0 | všetky / 0 / 0 | všetky / 0 / 0 | všetky / 0 / 1 zápas (9 vzoriek), raz 8 trhov |
+| Vek detailu zápasu p50/p95/p99 (s) | 328,7 / 839,9 / 893,4 | 350,3 / 827,9 / 900,9 | 330,4 / 837,3 / 897,7 | 329,6 / 837,6 / 898,3 |
+| Vek trhu p50/p95/p99 | 369,1 / 837,3 / 891,4 | 384,1 / 724,0 / 819,1 | 348,5 / 772,9 / 863,2 | 342,6 / 791,4 / 878,0 |
+| Klasifikovaný trh p50/p95/p99 | 381,9 / 847,0 / 893,8 | 324,8 / 752,6 / 828,2 | 302,3 / 784,5 / 870,7 | 299,6 / 801,0 / 881,0 |
+| Klasifikovaný výber p50/p95/p99 | 387,7 / 848,7 / 894,1 | 349,2 / 754,0 / 826,6 | 321,0 / 789,1 / 868,0 | 317,8 / 805,7 / 879,6 |
+| Maximum (najvyššia vzorka) | 918,8 | 1 033,5 | 958,2 | 950,6 |
+| req/s (detail / bočný prehľad), katalóg | 3,91 (3,36 / –), 14,1 % | 3,75 (3,04 / 0,11), 15,8 % | 3,90 (3,22 / 0,12), 14,4 % | 3,91 (3,25 / 0,13), 13,4 % |
+| Úspešnosť, latencia p50/p95 (ms) | 99,9 %, 62 / 126 | 99,9 %, 60 / 114 | 99,88 %, 58 / 116 | 99,85 %, 57 / 134 |
+| Potvrdení trhov / výberov na požiadavku | 45,8 / 119,3 | 51,6 / 132,2 | 51,8 / 132,5 | 53,6 / 136,7 |
+| Telo kB/požiadavka, MB/h | 58,8 / 833 | 58,9 / 794 | 59,5 / 837 | 64,6 / 909 |
+| CPU jadrá / RSS | 0,162 / 581 MB | 0,193 / 398 MB | 0,216 / 405 MB | 0,221 / 404 MB |
+
+Hlavné trhy (Fortuna ich v detaile označuje `overview`, ~22 tis. trhov) podľa začiatku zápasu, p50/p95 (s).
+Pred = jedna snímka 30. 11. 17:30 (deň), po = priemer 30 snímok okna 3, resp. okna 4 (noc, viac zápasov):
+
+| Začiatok | Pred | Po – okno 3 | Po – okno 4 |
+|---|---|---|---|
+| ≤ 1 h | 69,9 / 100,8 | 22,6 / 71,6 | 25,6 / 78,9 |
+| 1–6 h | 113,9 / 191,5 | 43,5 / 154,8 | 40,1 / 157,7 |
+| 6–24 h | 229,1 / 471,4 | 100,9 / 349,4 | 97,0 / 358,8 |
+| > 24 h | 409,7 / 931,0 | 274,2 / 716,5 | 273,8 / 731,9 |
+| všetky | 346,6 / 908,4 | 203,1 / 653,1 | 197,5 / 659,5 |
+
+Klasifikované trhy iba z detailu (alternatívne línie, polčasy, kombinácie): 398,1/916,2 → 397,0/809,9 (okno 3)
+a 389,5/824,7 s (okno 4).
+Simulácia rovnakej záťaže (`schedsim --bands 67,285,198,1114 --hours 4`, posledná hodina) to potvrdzuje:
+hlavné trhy 13/26, 26/50, 70/142, 242/462 s namiesto 46/88, 104/195, 232/434, 465/881 s; detail 380/912
+namiesto 362/867 s (bočný kanál ~0,15 req/s, −4,9 % detailov).
+
+**Porovnateľnosť:** pred = večer, po = noc (`fit_scale` na dolnej hranici 0,5, časť kapacity voľná), o 6 % viac
+zápasov; rovnaké hodiny včera Inspector už nemá (história 24 h). Po reštarte sa termíny obnovy zhlukujú
+(prvý prechod ~750 s, ďalší termín = posledné stiahnutie + interval) a vek vlní s periódou ~900 s – rovnako
+v simulácii starého enginu. Rozptyl mediánu detailu medzi vzorkami: pred 7,5 s, okno 2 84 s, okno 3 43,5 s,
+okno 4 31,3 s; meškanie fronty v okne 2 p50 59 s (pred 9 s). Medzery obnovy na konci okna 4 už sedia s cieľom
+(p50 91,9 / 203,1 / 455,9 / 910,7 s pri cieli 90 / 200 / 450 / 900 s; v okne 2 +7–12 %). Ostatné stávkovky
+(NikeSK, Synottip, Stake) mali pred aj po rovnaké tempo aj vek.
+
+**Expirácia v okne 4:** jeden zápas a jeden trh boli expirované 9 minút (01:06–01:14) a v jednej vzorke
+(01:01) 8 trhov z 96 tisíc; v oknách 2 a 3 nula. Konkrétne ID sa v meraní neukladali. Pravdepodobné (neoverené)
+vysvetlenie: zápas po začiatku, ktorý Fortuna listuje do najbližšieho znovunačítania zoznamu (rovnaké poctivé
+správanie ako pri starom kóde), a trhy potvrdené iba bočným prehľadom, ktoré ďalší typovaný prehľad pre strop
+nevrátil a ich platnosť (2 × interval prehľadu) uplynula pred ďalším detailom. Platnosť sa nepredlžuje.
+
+**Zostáva:** katalóg je 13–16 % požiadaviek (`matches` 0,33 req/s, `tournaments` 0,13 req/s); overený
+zoznam športu `structure/api/v1_0/sport/{sid}/matches?pageSize=200` (futbal 5 strán) by ho znížil na ~0,1 req/s,
+ale mení objavovanie (posun strán) a nie je implementovaný. Typovaný prehľad obnovuje len typy číselníka
+(≤3 línie na typ, strop na zápas); ostatné trhy čakajú na detail. Veľkosť zjednotenia typov v dávke sa neloguje;
+v produkcii prešli všetky požiadavky prehľadu bez chyby.
+
 ## Spustené overenia
+
+### Typovaný bočný prehľad (30. 11. 2026)
+
+| Príkaz | Interpret | Výsledok |
+|---|---|---|
+| `python -m surebet.fortuna.tests_prematch` | 3.15 (venv) | `tests_prematch: OK – 42 scenárov offline`, 0; nové testy bočného kanála, stropu typov, zlyhania číselníka, platnosti trhu (pôvodný kód `test_adapter_overview_market_time_and_max_age` zlyhá) a mazania pri netypovanom prehľade |
+| `python -m surebet.fortuna.tests`, `python -m surebet.bookmakers.fortuna.tests`, `python -m surebet.ingestion.tests` | 3.15 (venv) | OK, 0 |
+| `python -m surebet.tests` na `release/tipos-fortuna-20261130` @ `5e41968` | 3.11 aj 3.14 (`uv run`) | `Všetky testy prešli ✅`, 0; aj serverové testy pri `surebet-release stage` |
+| izolované `python -m surebet.main --demo --once` | 3.15 (venv) | `Zápasov: 4, surebetov: 0`, 3 provizórne (Bet365 iba referenčná), Telegram vypnutý |
+| `check_integration.py fortuna` | 3.15 (venv) | `OK: surebet/bookmakers/fortuna passes the integration gate`, evidence 15 / stale 0, inspector OK |
 
 ### Účtovanie REST detailov (20. 11. 2026)
 
