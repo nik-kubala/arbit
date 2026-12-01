@@ -983,6 +983,324 @@ def test_mutations_never_gain_semantics():
     assert boosted and all(m.semantics is None and "špeciál" in (m.note or "") for m in boosted)
 
 
+# ------------------------------------------------- ostatné športy (prematch-extra.json.gz)
+EXTRA_AT = 1796145279.0        # čas snímky z 1. 12. 2026 18:14 (NIKE-MARKET-CLASSIFICATION)
+_EXTRA_SLUG = {"icehockey": "/hokej", "tennis": "/tenis", "basketball": "/basketbal", "handball": "/hadzana",
+               "volleyball": "/volejbal", "tabletennis": "/stolny-tenis"}
+
+
+def _extra_fixtures():
+    with gzip.open(FIX / "prematch-extra.json.gz", "rt", encoding="utf-8") as f:
+        data = json.load(f)
+    return [prematch_fixture(d["event"], d["bets"], EXTRA_AT, _EXTRA_SLUG[d["sport"]]) for d in data["fixtures"]]
+
+
+def _extra_semantics():
+    """(sport, typ, id) -> Semantics pre všetky klasifikované trhy extra fixture."""
+    out = {}
+    for fx in _extra_fixtures():
+        for m in fx.markets:
+            if m.semantics is not None:
+                out[(fx.sport, m.type_id, m.id)] = m.semantics
+    return out, _extra_fixtures()
+
+
+def test_extra_sports_classified_positives_and_engine_keys():
+    """Pozitívne prípady: klasifikované trhy majú overený význam (rozsah/obdobie/jednotka/strana)
+    a každý má kľúč scannera; počty zodpovedajú offline rekonštrukcii pravidiel."""
+    from collections import Counter
+    from ...ingestion.semantics import engine_market
+    sems, fixtures = _extra_semantics()
+    by_sport = Counter(fx.sport for fx in fixtures for m in fx.markets if m.semantics is not None)
+    # rekonštrukcia pravidiel nad záznamom: 24 hokejových typov (vrátane 3142 z iného zápasu) + 4 dvojtipy,
+    # 11 hádzaných + 3 dvojtipy, basketbal bez neistých 2H/Q4, volejbal len víťazi a víťazi setov
+    assert by_sport == {"icehockey": 28, "handball": 14, "basketball": 18,
+                        "tennis": 11, "volleyball": 4, "tabletennis": 1}, by_sport
+    assert sum(by_sport.values()) == 76
+    # kľúčové rozdiely rozsahu/jednotky/obdobia (RT vs do rozhodnutia je jadro zadania)
+    assert sems[("icehockey", "363", "967010023")].scope == "regulation"
+    assert sems[("icehockey", "324", "967010020")].scope == "overtime"
+    assert sems[("basketball", "365", "967271209")].scope == "regulation"
+    assert sems[("basketball", "172", "967271208")].scope == "overtime"
+    assert sems[("basketball", "3126", "967503772")].scope == "overtime"
+    assert sems[("basketball", "3126", "967503772")].unit == "points"
+    assert sems[("tennis", "243", "967365953")].unit == "games"
+    assert sems[("tennis", "3914", "967281855")].unit == "sets"
+    assert sems[("icehockey", "383", "967010024")].period == "period1"
+    assert sems[("tennis", "235", "1000514830948")].period == "set1"
+    # strany tímových totálov
+    assert sems[("icehockey", "621", "967170472")].side == "home"
+    assert sems[("icehockey", "622", "967170480")].side == "away"
+    # orientácia handicapu: čiara betParams patrí domácim (znamienko sa zachová)
+    assert sems[("icehockey", "459", "967170465")].line == -1.5
+    assert sems[("handball", "409", "966619144")].line == 2.5
+    assert sems[("icehockey", "3142", "967155131")].line == 1.5
+    # presné kľúče scannera pre reprezentantov každej rodiny (klasifikovaný dvojtip zdieľa typ so základom)
+    def key_of(sp, tid, mid):
+        key, why = engine_market(sp, sems[(sp, tid, mid)])
+        assert key is not None, (sp, tid, mid, why)
+        return key
+    assert key_of("icehockey", "363", "967010023") == "h2h_regtime"
+    assert key_of("icehockey", "363", "967010023/double") == "dc"
+    assert key_of("icehockey", "324", "967010020") == "h2h"
+    assert key_of("icehockey", "4135", "967170507") == "rt_totals_1.5"
+    assert key_of("icehockey", "459", "967170465") == "rt_ah_-1.5"
+    assert key_of("icehockey", "383", "967010024") == "p1_h2h"
+    assert key_of("icehockey", "654", "967170488") == "rt_btts"
+    assert key_of("icehockey", "621", "967170472") == "home_rt_totals_0.5"
+    assert key_of("icehockey", "10548", "967170521") == "home_p1_totals_0.5"
+    assert key_of("basketball", "365", "967271209") == "h2h_regtime"
+    assert key_of("basketball", "172", "967271208") == "h2h"
+    assert key_of("basketball", "3126", "967503772") == "pts_totals_150.5"
+    assert key_of("basketball", "3127", "967265721") == "pts_ah_-10.5"
+    assert key_of("basketball", "173", "967265987") == "1h_h2h"
+    assert key_of("basketball", "175", "967314821") == "q1_h2h"
+    assert key_of("tennis", "367", "1000514733642") == "h2h"
+    assert key_of("tennis", "243", "967365953") == "games_totals_13.5"
+    assert key_of("tennis", "3914", "967281855") == "sets_totals_2.5"
+    assert key_of("tennis", "3141", "967365972") == "set1_games_ah_-2.5"
+    assert key_of("handball", "364", "966118876") == "h2h_regtime"
+    assert key_of("handball", "200", "966619138") == "1h_h2h"
+    assert key_of("handball", "200", "966619138/double") == "1h_dc"
+    assert key_of("volleyball", "366", "967381776") == "h2h"
+    assert key_of("volleyball", "217", "967381774") == "set1_h2h"
+    assert key_of("tabletennis", "2782", "967577581") == "h2h"
+    # každý klasifikovaný význam má kľúč scannera (žiadny engine_unsupported)
+    for (sport, tid, mid), sem in sems.items():
+        key, why = engine_market(sport, sem)
+        assert key is not None, (sport, tid, sem, why)
+
+def test_extra_sports_negative_scope_and_units_do_not_cross():
+    """Negatívne dvojice: RT vs OT, gemy vs sety, tretina vs zápas – rôzne kľúče."""
+    from ...ingestion.semantics import engine_market
+    sems, _ = _extra_semantics()
+    # 4135 (riadny čas) a 324 (do rozhodnutia) nie sú ten istý trh; 2510 do rozhodnutia je bez sémantiky
+    rt4135, ot324 = sems[("icehockey", "4135", "967170507")], sems[("icehockey", "324", "967010020")]
+    assert engine_market("icehockey", rt4135)[0] != engine_market("icehockey", ot324)[0]
+    fx_list = _extra_fixtures()
+    raw_2510 = next(m for fx in fx_list if fx.sport == "icehockey" for m in fx.markets if m.type_id == "2510") \
+        if any(m.type_id == "2510" for fx in fx_list for m in fx.markets) else None
+    assert raw_2510 is None or raw_2510.semantics is None
+    # gemy vs sety
+    games = sems[("tennis", "243", "967365953")]
+    sets = next(sem for (sp, tid, mid), sem in sems.items() if (sp, tid) == ("tennis", "3914"))
+    assert games.unit == "games" and sets.unit == "sets"
+    assert engine_market("tennis", games)[0] != engine_market("tennis", sets)[0]
+    # tretina vs zápas
+    p1, match = sems[("icehockey", "383", "967010024")], sems[("icehockey", "363", "967010023")]
+    assert engine_market("icehockey", p1)[0] == "p1_h2h" and engine_market("icehockey", match)[0] == "h2h_regtime"
+    # basketbal: 365 (riadny čas) vs 172 (do rozhodnutia) voľba 2 vs 3
+    b365, b172 = sems[("basketball", "365", "967271209")], sems[("basketball", "172", "967271208")]
+    assert (b365.way, b172.way) == (3, 2)
+
+
+def test_extra_sports_raw_partition_and_ambiguity_counts():
+    """Neklasifikované nezmizne: neúplná dvojtipová sada basketbalu ide ako surový `/double`
+    (2 výbery, bez sémantiky), neisté 2H/Q4 a volejbalové počty nesú explicitnú poznámku."""
+    fixtures = _extra_fixtures()
+    raw_double = [m for fx in fixtures for m in fx.markets
+                  if m.id.endswith("/double") and m.semantics is None]
+    assert len(raw_double) == 5, "365 + 173 + 175/176/177 po jednom raw dvojtipe"
+    assert all(tuple(s.id for s in m.selections) == ("52", "53") and all(s.role is None for s in m.selections)
+               for m in raw_double), "raw dvojtip nesie len dvojtipové výbery bez rolí"
+    assert all("neúplná dvojtipová sada" in (m.note or "") for m in raw_double)
+    assert sum(len(m.selections) for m in raw_double) == 10, "10 surových výberov zostáva v kontrakte"
+    assert {m.type_id for m in raw_double} == {"365", "173", "175", "176", "177"}
+    # klasifikovaný základ partial dvojtipu nesie len výsledkové výbery s rolou
+    fx = next(f for f in fixtures if f.sport == "basketball" and f.id == "1016350972")
+    m365, = [m for m in fx.markets if m.type_id == "365" and not m.id.endswith("/double")]
+    assert m365.semantics is not None and {s.role for s in m365.selections} == {"home", "draw", "away"}
+    assert len(m365.selections) == 3
+    # kompletné dvojtipy (hokej, hádzaná) sú klasifikované – a ostávajú v kontrakte raz
+    full = [m for fx2 in fixtures for m in fx2.markets
+            if m.id.endswith("/double") and m.semantics is not None]
+    assert len(full) == 7 and all(len(m.selections) == 3 for m in full), "4 hokej + 3 hádzaná dvojtipy"
+    # neisté započítanie predĺženia (2H/Q4 basketbal) a zlatého setu (volejbal): nič z toho sémantiku nemá
+    ot_note = [m for fx2 in fixtures for m in fx2.markets
+               if "predĺženia do 2. polčasu" in (m.note or "")]
+    assert sorted({m.type_id for m in ot_note}) == ["174", "178", "183", "422"], "4 neisté basketbalové typy"
+    assert len(ot_note) == 4 and all(m.semantics is None for m in ot_note)
+    assert sum(len(m.selections) for m in ot_note) == 14, "2× 5 výberov (výsledok) + 2× 2 výbery (totál)"
+    golden = [m for fx2 in fixtures for m in fx2.markets if "zlatého setu" in (m.note or "")]
+    assert sorted({m.type_id for m in golden}) == ["228", "229", "230", "3140", "4289", "5492"]
+    assert len(golden) == 6 and all(m.semantics is None for m in golden)
+    # 2510 (totál do rozhodnutia hokej) v offline zázname nie je; ak by bol, sémantiku mať nesmie
+    assert not any(m.type_id == "2510" and m.semantics is not None for fx2 in fixtures for m in fx2.markets)
+    # žiadny neklasifikovaný trh nemá vyplnené roly (žiadny prenášaný význam bez dôkazu)
+    assert all(m.semantics is not None or all(s.role is None for s in m.selections)
+               for fx2 in fixtures for m in fx2.markets)
+
+
+def test_extra_sports_partial_double_merge_and_mutations():
+    """Repricing katalógu zachová partíciu základ/raw-`/double` aj ich roly; mutácie sa správajú uzavreto."""
+    from .mapping import merge_catalogue
+    raw = json.load(gzip.open(FIX / "prematch-extra.json.gz", "rt", encoding="utf-8"))
+    d = next(x for x in raw["fixtures"] if x["event"]["sportEventId"] == "1016350972")
+    ev, bets = d["event"], d["bets"]
+    detail = prematch_fixture(ev, bets, EXTRA_AT, "/basketbal")
+    listing = prematch_fixture(ev, bets, EXTRA_AT + 60, "/basketbal", classify=False)
+    merged = {m.id: m for m in merge_catalogue(detail.markets, listing.markets)}
+    assert {m.id for m in detail.markets} == set(merged), "partícia sa nespojí ani nestratí"
+    base, dbl = merged["967271209"], merged["967271209/double"]
+    assert base.semantics is not None and [s.role for s in base.selections] == ["home", "draw", "away"]
+    assert dbl.semantics is None and [s.id for s in dbl.selections] == ["52", "53"], \
+        "repricing nespojil raw dvojtip do základu ani mu nedal sémantiku"
+    assert "neúplná dvojtipová sada" in (dbl.note or ""), "poznámka raw dvojtipu sa zachová"
+    # hokej: plný dvojtip má po repricingu roly aj sémantiku, rozdelenie ostáva
+    h = next(x for x in raw["fixtures"] if x["event"]["sportEventId"] == "1016360821")
+    hdetail = prematch_fixture(h["event"], h["bets"], EXTRA_AT, "/hokej")
+    hlisting = prematch_fixture(h["event"], h["bets"], EXTRA_AT + 60, "/hokej", classify=False)
+    hmerged = {m.id: m for m in merge_catalogue(hdetail.markets, hlisting.markets)}
+    hbase, hdbl = hmerged["967010023"], hmerged["967010023/double"]
+    assert [s.role for s in hdbl.selections] == ["1X", "12", "X2"] and hdbl.semantics is not None
+    assert len(hbase.selections) == 3 and hbase.semantics is not None
+    # mutácia: basketbalová 365 s pribudnutým tipom 51 sa klasifikuje ako kompletný dvojtip
+    bb = deepcopy(bets)
+    for b in bb:
+        if str(b["marketId"]) == "365":
+            assert all(c["tip"] != "51" for row in b["selectionGrid"] for c in row)
+            b["selectionGrid"][0].append({"type": "selection", "tip": "51", "name": "12", "odds": 2.0,
+                                          "enabled": True, "locked": False})
+    fx2 = prematch_fixture(ev, bb, EXTRA_AT, "/basketbal")
+    d365 = [m for m in fx2.markets if m.type_id == "365" and m.id.endswith("/double")]
+    assert len(d365) == 1 and d365[0].semantics is not None, "plná trojica dvojtip klasifikuje"
+    # mutácia: štvrtinová čiara na bodovom totále → bez sémantiky (nemá dôkaz rozdelenia)
+    bb2 = deepcopy(bets)
+    for b in bb2:
+        if str(b["marketId"]) == "3126":
+            b["betParams"] = ["150.25"]
+    fx3 = prematch_fixture(ev, bb2, EXTRA_AT, "/basketbal")
+    assert all(m.semantics is None for m in fx3.markets if m.type_id == "3126")
+    # mutácia: celá čiara na bodovom totále → bez sémantiky (half_only: push refund nedoložený)
+    bb3 = deepcopy(bets)
+    for b in bb3:
+        if str(b["marketId"]) == "3126":
+            b["betParams"] = ["150"]
+    fx4 = prematch_fixture(ev, bb3, EXTRA_AT, "/basketbal")
+    assert all(m.semantics is None for m in fx4.markets if m.type_id == "3126")
+    # futbalová celá čiara naopak zostáva (legacy záznam 2.0 dokazuje) – žiadna regresia
+    assert any(m.semantics is not None and m.semantics.line == 2.0
+               for fx5 in [prematch_fixture(load()["details"][3]["sportEvents"][0],
+                                            load()["details"][3]["bets"], AT, "/futbal")]
+               for m in fx5.markets if m.type_id == "3675")
+    # mutácia: tím v hlavičke tímového totálu nesedí (strana sa nedá dokázať)
+    hb = deepcopy(h["bets"])
+    for b in hb:
+        if str(b["marketId"]) == "621":
+            b["header"] = "NY Islanders - Florida: Florida počet gólov"
+    fx6 = prematch_fixture(h["event"], hb, EXTRA_AT, "/hokej")
+    assert all(m.semantics is None for m in fx6.markets if m.type_id == "621")
+    # mutácia: hokejový dvojtip so zlým menom („11“ namiesto „12“) → celý trh bez sémantiky
+    hb2 = deepcopy(h["bets"])
+    for b in hb2:
+        if str(b["marketId"]) == "363":
+            for row in b["selectionGrid"]:
+                for c in row:
+                    if c.get("tip") == "51":
+                        c["name"] = "11"
+    fx7 = prematch_fixture(h["event"], hb2, EXTRA_AT, "/hokej")
+    assert all(m.semantics is None for m in fx7.markets if m.type_id == "363")
+    # mutácia: raw partial dvojtip so zlým menom 1X → výsledok stále klasifikovaný, raw ostáva raw
+    bb4 = deepcopy(bets)
+    for b in bb4:
+        if str(b["marketId"]) == "365":
+            for row in b["selectionGrid"]:
+                for c in row:
+                    if c.get("tip") == "52":
+                        c["name"] = "1Y"
+    fx8 = prematch_fixture(ev, bb4, EXTRA_AT, "/basketbal")
+    b365 = next(m for m in fx8.markets if m.type_id == "365" and not m.id.endswith("/double"))
+    assert b365.semantics is not None, "meno raw výberu nedokazuje nič – výsledok sa nemení"
+    # mutácia rozsahu v hlavičke: klauzula predĺženia je pre OVERTIME nutná a pre riadny čas zakázaná
+    hb4 = deepcopy(h["bets"])
+    for b in hb4:
+        if str(b["marketId"]) == "4135":
+            b["header"] = b["header"] + " do rozhodnutia"
+    fx9 = prematch_fixture(h["event"], hb4, EXTRA_AT, "/hokej")
+    assert all(m.semantics is None for m in fx9.markets if m.type_id == "4135"), \
+        "totál 'do rozhodnutia' sa nesmie vydávať za riadny čas (tvar natívneho 2510)"
+    for wrong_scope in ("Víťaz zápasu", "Víťaz zápasu vrátane predĺženia"):
+        hb5 = [{**b, "header": wrong_scope} if str(b["marketId"]) == "324" else b for b in h["bets"]]
+        fx10 = prematch_fixture(h["event"], hb5, EXTRA_AT, "/hokej")
+        unsupported, = [m for m in fx10.markets if m.type_id == "324"]
+        assert unsupported.semantics is None and len(unsupported.selections) == 2, wrong_scope
+    # legítimne sa nič nestratilo: 'do rozhodnutia' aj skratky 'predl.'/'predĺž.' prechádzajú
+    fx11 = prematch_fixture(h["event"], deepcopy(h["bets"]), EXTRA_AT, "/hokej")
+    assert any(m.semantics is not None for m in fx11.markets if m.type_id == "324")
+    assert any(m.semantics is not None for m in fx11.markets if m.type_id == "10548")
+    bd = next(x for x in raw["fixtures"] if x["event"]["sportEventId"] == "1016706016")
+    fxv = prematch_fixture(bd["event"], bd["bets"], EXTRA_AT, "/basketbal")
+    assert all(m.semantics is not None for m in fxv.markets if m.type_id in {"3124", "3125"}), \
+        "tímové totály 'vrátane predĺž.' zostávajú klasifikované"
+
+
+def test_extra_sports_merge_never_crosses_scope_conflict():
+    """Rovnaké betId/tipy, ale hlavička s konfliktným rozsahom (RT ↔ OT) je iná definícia:
+    merge neprenesie dokázanú sémantiku, cenu ani potvrdenie na zmenený trh."""
+    from .mapping import merge_catalogue, merge_markets
+    raw = json.load(gzip.open(FIX / "prematch-extra.json.gz", "rt", encoding="utf-8"))
+    h = next(x for x in raw["fixtures"] if x["event"]["sportEventId"] == "1016360821")
+    detail = prematch_fixture(h["event"], deepcopy(h["bets"]), EXTRA_AT, "/hokej")
+    base4135 = next(m for m in detail.markets if m.type_id == "4135")
+    base324 = next(m for m in detail.markets if m.type_id == "324")
+    assert base4135.semantics is not None and base4135.semantics.scope == "regulation"
+    assert base324.semantics is not None and base324.semantics.scope == "overtime"
+
+    def reprice(bets):
+        for b in bets:
+            if str(b["marketId"]) == "4135":
+                for row in b["selectionGrid"]:
+                    for c in row:
+                        if c.get("type") == "selection" and c.get("odds"):
+                            c["odds"] = round(c["odds"] + 0.5, 2)
+        return bets
+
+    # pozitívna kontrola: nezmenená hlavička sa repricuje a sémantika ostáva
+    ok = prematch_fixture(h["event"], reprice(deepcopy(h["bets"])), EXTRA_AT + 100, "/hokej")
+    merged = {m.type_id: m for m in merge_catalogue(detail.markets, ok.markets)}
+    assert merged["4135"].semantics is not None
+    assert merged["4135"].selections[0].price != base4135.selections[0].price, "cena sa preniesla"
+    # konflikt: zoznam prinesie ten istý trh s klauzulou 'do rozhodnutia' – RT trh sa neaktualizuje
+    bad = deepcopy(h["bets"])
+    for b in bad:
+        if str(b["marketId"]) == "4135":
+            b["header"] = b["header"] + " do rozhodnutia"
+    reprice(bad)
+    fresh = prematch_fixture(h["event"], bad, EXTRA_AT + 100, "/hokej")
+    assert next(m for m in fresh.markets if m.type_id == "4135").semantics is None, \
+        "klauzula predĺženia sama osebe neklasifikuje"
+    merged2 = {m.type_id: m for m in merge_catalogue(detail.markets, fresh.markets)}
+    assert merged2["4135"].semantics == base4135.semantics, "RT sémantika sa nesmie preniesť na OT tvar"
+    assert merged2["4135"].name == base4135.name, "hlavička starého trhu ostáva (nový tvar sa neprevezme)"
+    assert merged2["4135"].selections[0].price == base4135.selections[0].price, "cena konfliktu sa neprenesie"
+    assert merged2["4135"].confirmed_at == base4135.confirmed_at, "potvrdenie sa nepredlžuje"
+    # neúplný detail (merge_markets) má rovnakú ochranu
+    merged3 = {m.type_id: m for m in merge_markets(detail.markets, fresh.markets)}
+    assert merged3["4135"].semantics == base4135.semantics and merged3["4135"].name == base4135.name
+    # opačný smer: detail 324 (OT), zoznam bez klauzuly – OT sémantika sa nesmie preniesť na RT tvar
+    bad2 = deepcopy(h["bets"])
+    for b in bad2:
+        if str(b["marketId"]) == "324":
+            b["header"] = "Víťaz zápasu"
+    fresh2 = prematch_fixture(h["event"], bad2, EXTRA_AT + 100, "/hokej")
+    merged4 = {m.type_id: m for m in merge_catalogue(detail.markets, fresh2.markets)}
+    assert merged4["324"].name == base324.name and merged4["324"].semantics == base324.semantics
+    # Tipy „menej/viac“ a čiara nemenia ID pri zmene tímu v hlavičke.
+    swap = [{**b, "header": "NY Islanders - Florida: Florida počet gólov"}
+            if str(b["marketId"]) == "621" else b for b in h["bets"]]
+    changed = prematch_fixture(h["event"], swap, EXTRA_AT + 100, "/hokej", classify=False)
+    home_total, = [m for m in detail.markets if m.type_id == "621"]
+    merged_total, = [m for m in merge_catalogue(detail.markets, changed.markets) if m.type_id == "621"]
+    assert merged_total == home_total, "zámena tímu nesmie obnoviť potvrdenie pôvodného trhu"
+    # legacy futbal: bezhlavičkové trhy zostávajú repricovateľné (žiadna regresia katalógu)
+    evs = load()["details"][3]["sportEvents"][0]
+    fxs = prematch_fixture(evs, deepcopy(load()["details"][3]["bets"]), AT, "/futbal")
+    merged5 = merge_catalogue(fxs.markets, fxs.markets)
+    assert len(merged5) == len(fxs.markets)
+    assert sum(1 for m in merged5 if m.semantics is not None) == \
+        sum(1 for m in fxs.markets if m.semantics is not None)
+
+
 def run():
     test_recordings()
     test_recorded_identity_survives_export_and_conflict_delta()
@@ -1012,7 +1330,12 @@ def run():
     test_new_markets_pair_only_with_the_same_key()
     test_look_alike_period_side_and_sign_never_share_a_key()
     test_mutations_never_gain_semantics()
-    print("Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK")
+    test_extra_sports_classified_positives_and_engine_keys()
+    test_extra_sports_negative_scope_and_units_do_not_cross()
+    test_extra_sports_raw_partition_and_ambiguity_counts()
+    test_extra_sports_partial_double_merge_and_mutations()
+    test_extra_sports_merge_never_crosses_scope_conflict()
+    print("Niké CDP: záznamy, plan, odmietnutia, čerstvosť a arbitráž cez bránu OK; extra športy 76/91 trhov")
 
 
 if __name__ == "__main__":

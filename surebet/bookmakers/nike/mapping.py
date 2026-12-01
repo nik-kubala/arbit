@@ -6,8 +6,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Iterable
 
-from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, OPEN,
-                                   OVERTIME, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection,
+from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OPEN,
+                                   OVERTIME, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market, Selection,
                                    Semantics, valid_price)
 
 PRE_MAX_AGE = 120.0
@@ -18,6 +18,9 @@ SPORTS = {
     "/counter-strike": "esports", "/dota-2": "esports",
 }
 PLAN = "https://prod-static.nike.sk/nike/cms_uploads/HP-KS_1.7.2025.pdf"
+# Herný plán Niké 000836/2026, účinnosť 1. 12. 2026 – autoritatívny zdroj pravidiel pre nové športy
+# (odkaz overený v evidence NIKE-MARKET-CLASSIFICATION; futbalové RULES vyššie citujú staršiu v1.7.2025).
+PLAN2026 = "https://prod-static.nike.sk/nike/cms_uploads/7cf15d42_herny_plan_nike_2026.pdf"
 _RESULT = {"49": "home", "88": "draw", "50": "away"}
 _DOUBLE = {"52": "1X", "51": "12", "53": "X2"}
 _TEAMS = {"49": "home", "50": "away"}
@@ -33,7 +36,10 @@ class Rule:
     evidence: str
     period: str = MATCH
     side: str | None = None
-    double: bool = False
+    double: bool | str = False             # True = kompletný dvojtip 51/52/53; "partial" = neúplná sada (bez 51)
+    scope: str = REGULATION
+    unit: str | None = None                # TOTALS/HANDICAP bez unit v pravidle = goals (futbal)
+    half_only: bool = False                # True: len polové čiary – celá čiara nemá dôkaz vrátenia (push)
 
 
 _OUTCOME = f"{PLAN} §8.2.1–2, §15.1; natívne kódy tipov"
@@ -68,6 +74,122 @@ RULES = {
     "4397": Rule(TOTALS, _TOTAL, _TEAM_H2, "half2", side="away"),
     "458": Rule(HANDICAP, _TEAMS, _AH),
 }
+
+# Pravidlo pre iný šport než futbal: kľúč (scanner šport, natívny typ). Dôkaz vždy láme pravidlá
+# Herného plánu 000836/2026 (PLAN2026, účinnosť 1. 12. 2026) a natívne pole záznamu (header, betParams,
+# tipy) z replay záznamu 1. 12. 2026. §15.1: predvolený výsledok = riadny hrací čas, len ak podmienky
+# ponuky nehovoria inak; §14 bod 6: „do rozhodnutia“ = vrátane víťazného gólu v predĺžení a rozstrele
+# (nájazdoch); „vrátane predĺženia“ rozstrel nezahŕňa; §14.3: čiara handicapu patrí domácim; §14 bod 10:
+# DNB pri remíze kurz 1,00. Riadok „bez klauzuly“: typ nemá klauzulu „do rozhodnutia“ ani „vrátane
+# predĺženia“ a existuje vedľa neho výslovne označený OT typ, takže ponuka nehovorí „inak“.
+def _ev(sec: str, title: str, desc: str) -> str:
+    """Dôkaz: paragraf plánu + presne pozorovaný natívny názov hlavičky záznamu + obdobie/rozsah/jednotka."""
+    return f"{PLAN2026} {sec}; hlavička záznamu „{title}“; {desc}"
+
+
+# Vzorky z replay záznamu 1. 12. 2026 (prematch-extra): hokej 1016360821/1020279407, basketbal
+# 1016706016/1016350972, hádzaná 1019850826, tenis 1020573446/1020560951/1020560986, volejbal
+# 1020457236/1020230236/1016351392, stolný tenis 1020563095.
+_S_WIN = "§15.1 (bez klauzuly): riadny hrací čas"
+_S_TOT = "§15.1 (bez klauzuly): riadny hrací čas; betParams a tipy „menej/viac ako“ dokazujú čiaru"
+_S_BTTS = "§15.1 (bez klauzuly): riadny hrací čas; tipy „áno“/„nie“"
+_NA_WIN = "§15.1: víťaz zápasu; predĺženie/rozstrel šport nemá"
+_NA_SET = "§15.1: víťaz uvedeného setu; predĺženie/rozstrel šport nemá"
+# Volejbal: §14.1 (skrátený vs. predčasne ukončený zápas – dokončený úsek / neodvolateľný počet ostáva
+# platný) je z plánu známy, ale či sa zlatý set počíta do bodových/setových trhov nemá v repozitári
+# žiadny dôkaz → počtové rodiny sa neklasifikujú.
+_GOLDEN_AMBIGUOUS = {("volleyball", tid) for tid in ("229", "5492", "228", "230", "3140", "4289")}
+# Basketbal 2. polčas / 4. štvrtina: či sa do nich ráta predĺženie, záznam ani plán nedokazuje
+# (predĺženie beží bezprostredne po konci 4. štvrtiny a časť stávkových trhov ho ráta inak).
+_OT_AMBIGUOUS = {("basketball", tid) for tid in ("174", "178", "183", "422")}
+SPORT_RULES: dict[tuple[str, str], Rule] = {
+    # Hokej (sportId 3): dvojtip 51/52/53 beží kompletne („12“ v zázname je). 4135 vs 2510 sú dva
+    # rôzne typy (bez klauzuly vs „do rozhodnutia“) – koexistencia dokazuje, že 4135 je riadny čas.
+    # 2510 (totál do rozhodnutia) sa neklasifikuje – rozhodujúci gól nájazdov kanonický OT nerozlíši.
+    ("icehockey", "363"): Rule(WINNER, _RESULT, _ev(_S_WIN, "Zápas", "zápas, riadny hrací čas"), double=True, half_only=True),
+    ("icehockey", "324"): Rule(WINNER, _TEAMS, _ev("§14 bod 6", "Víťaz zápasu do rozhodnutia", "do rozhodnutia = vrátane predĺženia aj rozhodujúceho nájazdu (SO)"), scope=OVERTIME, half_only=True),
+    ("icehockey", "4135"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "NY Islanders - Florida Počet gólov", "zápas, riadny hrací čas; jednotka góly"), unit="goals", half_only=True),
+    ("icehockey", "459"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Handicap", "zápas, riadny hrací čas; betParams a opačné čiary účastníkov; jednotka góly"), unit="goals", half_only=True),
+    ("icehockey", "621"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "NY Islanders - Florida: NY Islanders počet gólov", "zápas, riadny hrací čas; hlavička menuje práve domácich; jednotka góly"), side="home", unit="goals", half_only=True),
+    ("icehockey", "622"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "NY Islanders - Florida: Florida počet gólov", "zápas, riadny hrací čas; hlavička menuje práve hostí; jednotka góly"), side="away", unit="goals", half_only=True),
+    ("icehockey", "383"): Rule(WINNER, _RESULT, _ev(_S_WIN, "1.tretina", "1. tretina"), "period1", double=True, half_only=True),
+    ("icehockey", "384"): Rule(WINNER, _RESULT, _ev(_S_WIN, "2.tretina", "2. tretina"), "period2", double=True, half_only=True),
+    ("icehockey", "385"): Rule(WINNER, _RESULT, _ev(_S_WIN, "3.tretina", "3. tretina"), "period3", double=True, half_only=True),
+    ("icehockey", "389"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "NY Islanders-Florida Góly 1.tretina", "1. tretina; jednotka góly"), "period1", unit="goals", half_only=True),
+    ("icehockey", "390"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "Počet gólov v 2.tretine", "2. tretina; jednotka góly"), "period2", unit="goals", half_only=True),
+    ("icehockey", "391"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "Počet gólov v 3.tretine", "3. tretina; jednotka góly"), "period3", unit="goals", half_only=True),
+    ("icehockey", "10548"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "NY Islanders počet gólov 1.tretina", "1. tretina; hlavička menuje práve domácich; jednotka góly"), "period1", side="home", unit="goals", half_only=True),
+    ("icehockey", "10549"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "Florida počet gólov 1.tretina", "1. tretina; hlavička menuje práve hostí; jednotka góly"), "period1", side="away", unit="goals", half_only=True),
+    ("icehockey", "10550"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "NY Islanders počet gólov 2.tretina", "2. tretina; hlavička menuje práve domácich; jednotka góly"), "period2", side="home", unit="goals", half_only=True),
+    ("icehockey", "10551"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "Florida počet gólov 2.tretina", "2. tretina; hlavička menuje práve hostí; jednotka góly"), "period2", side="away", unit="goals", half_only=True),
+    ("icehockey", "10552"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "NY Islanders počet gólov 3.tretina", "3. tretina; hlavička menuje práve domácich; jednotka góly"), "period3", side="home", unit="goals", half_only=True),
+    ("icehockey", "10553"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "Florida počet gólov 3.tretina", "3. tretina; hlavička menuje práve hostí; jednotka góly"), "period3", side="away", unit="goals", half_only=True),
+    ("icehockey", "3142"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Handicap - 1.tretina", "1. tretina; betParams a opačné čiary účastníkov; jednotka góly"), "period1", unit="goals", half_only=True),
+    ("icehockey", "636"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Stávka bez remízy", "zápas, riadny hrací čas; pri remíze výherný kurz 1,00"), half_only=True),
+    ("icehockey", "659"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Stávka bez remízy 1.tretina", "1. tretina"), "period1", half_only=True),
+    ("icehockey", "660"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Stávka bez remízy 2.tretina", "2. tretina"), "period2", half_only=True),
+    ("icehockey", "661"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "Stávka bez remízy 3.tretina", "3. tretina"), "period3", half_only=True),
+    ("icehockey", "654"): Rule(BTTS, _GOAL, _ev(_S_BTTS, "NY Islanders - Florida: Kaźdý z tímov strelí aspoň jeden gól", "zápas, riadny hrací čas"), half_only=True),
+    # Tenis (7): body nemajú vlastný typ – totály/handicapy sú gemy alebo sety, nie body; tie-break
+    # a super tie-break sú jeden gem (§14 bod 5).
+    ("tennis", "367"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "zápas"), scope=NOT_APPLICABLE, half_only=True),
+    ("tennis", "235"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "1.set", "1. set"), "set1", scope=NOT_APPLICABLE, half_only=True),
+    ("tennis", "236"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "2.set", "2. set"), "set2", scope=NOT_APPLICABLE, half_only=True),
+    ("tennis", "243"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Lepchenko V. - Rencheli A.: Počet gemov", "zápas; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka gemy"), scope=NOT_APPLICABLE, unit="games", half_only=True),
+    ("tennis", "3914"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Lepchenko V. - Rencheli A. Počet setov", "zápas; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka sety"), scope=NOT_APPLICABLE, unit="sets", half_only=True),
+    ("tennis", "241"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Lepchenko V. - Rencheli A. Handicap gemy", "zápas; betParams a opačné čiary účastníkov; jednotka gemy"), scope=NOT_APPLICABLE, unit="games", half_only=True),
+    ("tennis", "242"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Gentili A. - Zaar L. Handicap sety", "zápas; betParams a opačné čiary účastníkov; jednotka sety"), scope=NOT_APPLICABLE, unit="sets", half_only=True),
+    ("tennis", "580"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Lepchenko V. - Rencheli A.: Poč.gemov 1.set", "1. set; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka gemy"), "set1", scope=NOT_APPLICABLE, unit="games", half_only=True),
+    ("tennis", "3141"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Lepchenko V. - Rencheli A. Prvý set - handicap gemy", "1. set; betParams a opačné čiary účastníkov; jednotka gemy"), "set1", scope=NOT_APPLICABLE, unit="games", half_only=True),
+    ("tennis", "1989"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Lepchenko V. - Rencheli A.: Lepchenko V. Počet gemov v zápase", "zápas; hlavička menuje práve domácich; jednotka gemy"), side="home", scope=NOT_APPLICABLE, unit="games", half_only=True),
+    ("tennis", "1990"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Lepchenko V. - Rencheli A.: Rencheli A. Počet gemov v zápase", "zápas; hlavička menuje práve hostí; jednotka gemy"), side="away", scope=NOT_APPLICABLE, unit="games", half_only=True),
+    # Basketbal (5): 365/173/175–177 = riadny hrací čas (bez klauzuly; vedľa výslovne označeného 172).
+    # Dvojitá sada beží bez tipu 51 („12“ nechodí v žiadnom pozorovanom vzorke) = "partial": výsledok
+    # sa klasifikuje, dvojtipové tipy 52/53 idú ako surový neklasifikovaný trh `/double` (nič sa
+    # nezahodí); plná trojica (ak 51 pribudne) dvojtip klasifikuje. 174/178/183/422 (2. polčas /
+    # 4. štvrtina) sa neklasifikujú – započítanie predĺženia je neisté (`_OT_AMBIGUOUS`).
+    ("basketball", "365"): Rule(WINNER, _RESULT, _ev(_S_WIN, "Zápas", "zápas, riadny hrací čas (vedľa výslovne označeného „do rozhodnutia“)"), double="partial", half_only=True),
+    ("basketball", "172"): Rule(WINNER, _TEAMS, _ev("§14 bod 6", "Víťaz zápasu do rozhodnutia", "do rozhodnutia = vrátane predĺženia (basketbal nemá rozstrel)"), scope=OVERTIME, half_only=True),
+    ("basketball", "3126"): Rule(TOTALS, _TOTAL, _ev("§15.1", "LSU Tigers-Wake Forest: Počet bodov vrátane predĺženia", "názov výslovne „vrátane predĺženia“; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka body"), scope=OVERTIME, unit="points", half_only=True),
+    ("basketball", "3127"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "LSU Tigers-Wake Forest Handicap vrátane predĺženia", "názov výslovne „vrátane predĺženia“; betParams a opačné čiary účastníkov; jednotka body"), scope=OVERTIME, unit="points", half_only=True),
+    ("basketball", "3124"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Phoenix-LA Clippers: Phoenix poč.bodov vrátane predl.", "názov výslovne „vrátane predĺženia“; hlavička menuje práve domácich; jednotka body"), side="home", scope=OVERTIME, unit="points", half_only=True),
+    ("basketball", "3125"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Phoenix-LA Clippers:LA Clippers počet bodov vrátane predĺ.", "názov výslovne „vrátane predĺženia“; hlavička menuje práve hostí; jednotka body"), side="away", scope=OVERTIME, unit="points", half_only=True),
+    ("basketball", "173"): Rule(WINNER, _RESULT, _ev(_S_WIN, "1.polčas", "1. polčas"), "half1", double="partial", half_only=True),
+    ("basketball", "175"): Rule(WINNER, _RESULT, _ev(_S_WIN, "1.štvrtina", "1. štvrtina"), "quarter1", double="partial", half_only=True),
+    ("basketball", "176"): Rule(WINNER, _RESULT, _ev(_S_WIN, "2.štvrtina", "2. štvrtina"), "quarter2", double="partial", half_only=True),
+    ("basketball", "177"): Rule(WINNER, _RESULT, _ev(_S_WIN, "3.štvrtina", "3. štvrtina"), "quarter3", double="partial", half_only=True),
+    ("basketball", "182"): Rule(TOTALS, _TOTAL, _ev("§15.1", "1.polčas počet bodov", "1. polčas; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka body"), "half1", unit="points", half_only=True),
+    ("basketball", "419"): Rule(TOTALS, _TOTAL, _ev("§15.1", "1.štvrtina počet bodov", "1. štvrtina; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka body"), "quarter1", unit="points", half_only=True),
+    ("basketball", "420"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Body v 2.štvrt.", "2. štvrtina; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka body"), "quarter2", unit="points", half_only=True),
+    ("basketball", "421"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Body v 3.štvrt.", "3. štvrtina; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka body"), "quarter3", unit="points", half_only=True),
+    ("basketball", "10322"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "1.polčas handicap", "1. polčas; betParams a opačné čiary účastníkov; jednotka body"), "half1", unit="points", half_only=True),
+    ("basketball", "10325"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "1.štvrtina handicap", "1. štvrtina; betParams a opačné čiary účastníkov; jednotka body"), "quarter1", unit="points", half_only=True),
+    ("basketball", "10326"): Rule(TOTALS, _TOTAL, _ev("§15.1", "1. štvrtina Phoenix počet bodov", "1. štvrtina; hlavička menuje práve domácich; jednotka body"), "quarter1", side="home", unit="points", half_only=True),
+    ("basketball", "10327"): Rule(TOTALS, _TOTAL, _ev("§15.1", "1. štvrtina LA Clippers počet bodov", "1. štvrtina; hlavička menuje práve hostí; jednotka body"), "quarter1", side="away", unit="points", half_only=True),
+    # Hádzaná (11): bez klauzuly „do rozhodnutia“ = riadny hrací čas (§15.1); žiadny OT variant
+    # v inventári nie je.
+    ("handball", "364"): Rule(WINNER, _RESULT, _ev(_S_WIN, "Zápas", "zápas, riadny hrací čas"), double=True, half_only=True),
+    ("handball", "205"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "HCB Karviná - BM Torrelavega: Počet gólov", "zápas, riadny hrací čas; jednotka góly"), unit="goals", half_only=True),
+    ("handball", "409"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "Handicap", "zápas, riadny hrací čas; betParams a opačné čiary účastníkov; jednotka góly"), unit="goals", half_only=True),
+    ("handball", "209"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "HCB Karviná - BM Torrelavega: HCB Karviná počet gólov", "zápas, riadny hrací čas; hlavička menuje práve domácich; jednotka góly"), side="home", unit="goals", half_only=True),
+    ("handball", "210"): Rule(TOTALS, _TOTAL, _ev(_S_TOT, "HCB Karviná - BM Torrelavega: BM Torrelavega počet gólov hosti", "zápas, riadny hrací čas; hlavička menuje práve hostí; jednotka góly"), side="away", unit="goals", half_only=True),
+    ("handball", "200"): Rule(WINNER, _RESULT, _ev(_S_WIN, "1.polčas", "1. polčas"), "half1", double=True, half_only=True),
+    ("handball", "201"): Rule(WINNER, _RESULT, _ev(_S_WIN, "2.polčas", "2. polčas"), "half2", double=True, half_only=True),
+    ("handball", "206"): Rule(TOTALS, _TOTAL, _ev("§15.1", "Počet gólov 1.p.", "1. polčas; betParams a tipy „menej/viac ako“ dokazujú čiaru; jednotka góly"), "half1", unit="goals", half_only=True),
+    ("handball", "10318"): Rule(HANDICAP, _TEAMS, _ev("§14.3", "1. polčas handicap", "1. polčas; betParams a opačné čiary účastníkov; jednotka góly"), "half1", unit="goals", half_only=True),
+    ("handball", "10317"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "1. polčas stávka bez remízy", "1. polčas"), "half1", half_only=True),
+    ("handball", "10319"): Rule(DRAW_NO_BET, _TEAMS, _ev("§14 bod 10", "2. polčas stávka bez remízy", "2. polčas"), "half2", half_only=True),
+    # Volejbal (13): víťazi zápasu/setov sa klasifikujú (zápas sa hrá do rozhodnutia vrátane zlatého
+    # setu). Počtové rodiny (229/5492/228/230/3140/4289) sú v `_GOLDEN_AMBIGUOUS` – bez dôkazu,
+    # či zlatý set ráta body/sety, sa neklasifikujú.
+    ("volleyball", "366"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "zápas"), scope=NOT_APPLICABLE, half_only=True),
+    ("volleyball", "217"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "1.set", "1. set"), "set1", scope=NOT_APPLICABLE, half_only=True),
+    ("volleyball", "218"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "2.set", "2. set"), "set2", scope=NOT_APPLICABLE, half_only=True),
+    ("volleyball", "219"): Rule(WINNER, _TEAMS, _ev(_NA_SET, "3.set", "3. set"), "set3", scope=NOT_APPLICABLE, half_only=True),
+    # Stolný tenis (61).
+    ("tabletennis", "2782"): Rule(WINNER, _TEAMS, _ev(_NA_WIN, "Víťaz zápasu", "zápas"), scope=NOT_APPLICABLE, half_only=True),
+}
+_TEAM_TOTAL_TYPES = {tid for (_, tid), rule in SPORT_RULES.items() if rule.side}
 
 
 def text(value) -> str:
@@ -114,7 +236,7 @@ def _one_team(name: str, team: str | None, other: str | None) -> bool:
 
 
 def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str | None, str | None],
-               name: str) -> Semantics | None:
+               name: str, sport: str | None) -> Semantics | None:
     unit = side = line = None
     family = rule.family
     home, away = teams
@@ -125,10 +247,13 @@ def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str
             line = float(params[0])
         except (ValueError, TypeError):
             return None
-        # polová alebo celá čiara (celú páruje arbitráž len cez `_line_pairs`); štvrtinová nemá záznam
-        if line == 0 or (2 * line) % 1 or (family == TOTALS and line < 0):
+        # futbal (dôkaz z replay): polová aj celá čiara (celú páruje arbitráž len cez `_line_pairs`);
+        # nové športy (half_only): len polová – celá nemá dôkaz vrátenia pri zásahu čiary. Štvrtinová
+        # nemá dôkaz rozdelenia vôbec.
+        if line == 0 or (2 * line) % 1 or (family == TOTALS and line < 0) or \
+                (rule.half_only and not line % 1):
             return None
-        unit, side = "goals", rule.side
+        unit, side = (rule.unit or "goals"), rule.side        # futbal = goals; ostatné športy hovoria jednotku sami
         n1, n2 = codes["49"].name, codes["50"].name
         if family == TOTALS:
             if (not n1.startswith("menej ako ") or not n2.startswith("viac ako ") or
@@ -147,9 +272,18 @@ def _semantics(rule: Rule, codes: dict[str, Selection], params, teams: tuple[str
         return None
     elif family == BTTS and (codes["49"].name, codes["50"].name) != ("áno", "nie"):
         return None
-    if rule.double and any(codes[k].name != role for k, role in _DOUBLE.items()):
-        return None
-    return Semantics(family, len(rule.roles), rule.period, unit=unit, line=line, side=side)
+    if sport != "soccer":
+        scope = _ot_scope(name)
+        if rule.scope == OVERTIME and (not scope or (sport == "icehockey" and scope != "decision")):
+            return None
+        if rule.scope == REGULATION and scope:
+            return None
+    # Mená dvojtipov sa dokazujú len pri klasifikovanom dvojtipe: kompletná sada vždy,
+    # „partial“ len ak je trojica plná (inak idú ako surové neklasifikované výbery, meno je ich vlastné).
+    if rule.double is True or (rule.double == "partial" and set(_DOUBLE) <= codes.keys()):
+        if any(codes[k].name != role for k, role in _DOUBLE.items()):
+            return None
+    return Semantics(family, len(rule.roles), rule.period, scope=rule.scope, unit=unit, line=line, side=side)
 
 
 def well_formed(bets: Iterable[dict]) -> bool:
@@ -167,11 +301,21 @@ def well_formed(bets: Iterable[dict]) -> bool:
     return True
 
 
+def _ot_scope(name: str) -> str:
+    """V hokeji samotné „vrátane predĺženia“ nezahŕňa nájazdy (§14 bod 6)."""
+    low = name.lower()
+    if "do rozhodnutia" in low:
+        return "decision"
+    return "extra_time" if "vrátane predl" in low or "vrátane predĺ" in low else ""
+
+
 def _definition(market: Market) -> tuple:
-    """Natívna identita a definícia trhu: rovnaké ID nestačí, zhodovať sa musí aj typ, sada výberov
-    a odvodený význam – inak môže ísť o iný trh pod znovupoužitým `betId`."""
+    """Natívna identita a definícia trhu: rovnaké ID nestačí, zhodovať sa musí aj typ, sada výberov,
+    parametre čiary a rozsah v hlavičke – inak môže ísť o iný trh pod znovupoužitým `betId`
+    (napr. totál riadneho času vs 'do rozhodnutia', ktorý nesie ten istý tvar)."""
     return (market.type_id, frozenset((s.id, s.name) for s in market.selections),
-            tuple(market.extra.get("params") or ()), bool(market.extra.get("special")))
+            tuple(market.extra.get("params") or ()), bool(market.extra.get("special")),
+            market.name if market.type_id in _TEAM_TOTAL_TYPES else _ot_scope(market.name))
 
 
 def _consistent(previous: Market, fresh: Market) -> bool:
@@ -314,27 +458,49 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
             yield replace(base, note="neúplný natívny detail")
             continue
         rule = RULES.get(typ) if sport == "soccer" and all(teams) else None
+        if rule is None and sport and all(teams):
+            rule = SPORT_RULES.get((sport, typ))
         if rule is None:
             if sport == "soccer" and all(teams) and typ == "109" and set(ids) == _TEAMS.keys() and not dup and not params:
                 yield replace(base, semantics=Semantics(WINNER, 2, scope=OVERTIME),
                               selections=tuple(replace(s, role=_TEAMS[s.id]) for s in selections),
                               extra={**base.extra, "evidence": f"{PLAN} §14 bod 6; do rozhodnutia"})
+            elif (sport, typ) in _OT_AMBIGUOUS:
+                yield replace(base, note="započítanie predĺženia do 2. polčasu/4. štvrtiny nemá dôkaz – neklasifikované")
+            elif (sport, typ) in _GOLDEN_AMBIGUOUS:
+                yield replace(base, note="započítanie zlatého setu do počtu nemá dôkaz – neklasifikované")
             else:
                 yield replace(base, note="natívny typ pre tento šport nemá overený význam")
             continue
-        expected = rule.roles.keys() | _DOUBLE.keys() if rule.double else rule.roles.keys()
+        if rule.double is True:
+            expected = rule.roles.keys() | _DOUBLE.keys()
+        elif rule.double == "partial":
+            id_set = set(ids)
+            expected = rule.roles.keys() | (_DOUBLE.keys() if id_set >= _DOUBLE.keys() else {"52", "53"})
+            if not (rule.roles.keys() <= id_set <= expected):
+                yield replace(base, note="neočakávané natívne výbery")
+                continue
+        else:
+            expected = rule.roles.keys()
         if dup or set(ids) != expected:
             yield replace(base, note="neočakávané natívne výbery")
             continue
         codes = {s.id: s for s in selections}
-        sem = _semantics(rule, codes, params, teams, name) if isinstance(params, (tuple, list)) else None
+        sem = _semantics(rule, codes, params, teams, name, sport) if isinstance(params, (tuple, list)) else None
         if sem is None:
             yield replace(base, note="nepodporovaná čiara alebo nesúlad parametrov a tipov")
             continue
         yield _classified(base, sem, rule.roles, rule.evidence)
-        if rule.double:
+        full_double = set(ids) >= _DOUBLE.keys()
+        if rule.double is True or (rule.double == "partial" and full_double):
             double = replace(base, id=f"{bid}/double", name=f"{name} – dvojtip")
             yield _classified(double, Semantics(DOUBLE_CHANCE, 3, sem.period), _DOUBLE, rule.evidence)
+        elif rule.double == "partial" and not full_double:
+            # Neúplná dvojtipová sada (bežne bez „12“): výbery sa nesmú zahodiť – idú ako surový
+            # neklasifikovaný trh `<id>/double` (nič neexportuje; zber ostáva celý).
+            yield replace(base, id=f"{bid}/double", name=f"{name} – dvojtip",
+                          selections=tuple(replace(s, role=None) for s in base.selections if s.id in _DOUBLE),
+                          note="neúplná dvojtipová sada (bez „12“) – surové výbery bez overeného významu")
 
 
 def _classified(market: Market, sem: Semantics, roles: dict[str, str], evidence: str) -> Market:

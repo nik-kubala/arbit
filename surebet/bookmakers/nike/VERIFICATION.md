@@ -138,3 +138,28 @@ dokázaná. Ďalšie kroky:
 4. Rozšíriť menu v `nike.mjs` (chýba `/basketbal`, `/hadzana`, `/stolny-tenis`, esporty) alebo zdôvodniť,
    prečo nie – zmena patrí do `tools/bet365-cdp/nike.mjs` (vlastník `Automat`).
 5. Doriešiť §13.3 bod 5 písomne s Niké pred zapnutím arbitráže.
+
+## Rozšírenie PREMATCH podľa herného plánu z 1. 12. 2026
+
+Implementácia mení iba kontraktové mapovanie Niké v Gateway. Automat, Scanner a Inspector
+nevyžadujú novú revíziu. Natívny zber, čerstvosť a pravidlá identity sa nemenia.
+Nové typy a dôvody odložených rodín sú v [ledgeri](CLASSIFICATION-LEDGER-317.md).
+
+| Overenie | Výsledok |
+|---|---|
+| `python -m surebet.tests` (3.11.15 / 3.14.10) | oba behy OK |
+| `python -m surebet.bookmakers.nike.tests` + `node --test tools/bet365-cdp/test-nike.mjs` | OK; fixtures šiestich športov, scope a orientácia, nezmenený futbal |
+| `check_integration.py nike --inspector .` | kontrakt a Inspector E2E OK |
+| Lokálne natívne uploady cez HTTP Gateway → `RemoteAdapter` a Inspector `Hub` | 12 zápasov, 91 kontraktových trhov, 76 klasifikovaných; oba odberatele dostali rovnakých 11 exportovateľných zápasov s rovnakou identitou, cenou a čerstvosťou |
+| Oddelené demo bez Telegramu | 1 zápas, 0 tipov, 0 správ |
+
+Rovnaké zachytené PREMATCH vstupy (žiadne dodatočné požiadavky stávkovkám):
+49 093 natívnych trhov, 117 609 výberov a 1 049 zápasov Niké pred aj po.
+Natívna klasifikácia 10 466 → 20 800; exportovateľné zápasy Niké 246 → 840.
+Diagnostický prekryv rovnakých kľúčov a čiar na spárovaných udalostiach: Fortuna
+1 684 → 3 247; SYNOTtip 1 338 → 2 147; Stake 433 → 539. Nejde o schválené
+vyrovnanie. V tomto vstupe bolo 0 diagnostických a 0 overených tipov s Niké pred aj po.
+
+Lokálny replay prevádzkového profilu (päť prechodov): p50 výpočtu arbitráže Scannera
+0,551 → 0,578 s; Inspector výpočet a validácia 1,923 → 1,908 s. Široký rozptyl
+exportu a párovania; nejde o produkčný benchmark ani o dôkaz nulového dopadu.

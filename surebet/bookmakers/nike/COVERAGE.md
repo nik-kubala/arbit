@@ -94,10 +94,11 @@ Nezamieňať s tvrdením, že Niké LIVE nemá – má, ale táto vetva ho nezbi
 
 ## Sémantika trhov
 
-Klasifikovaných je 18 typov (90 trhov). Dôkaz pre každý typ je v `mapping.RULES` (`Rule.evidence`) a overujú
-ho `tests.py` + `tests_prematch.py`; nižšie je zhrnutie. Zdrojom dôkazu je **natívne pole záznamu**
+Futbal: klasifikovaných je 18 typov (90 trhov). Dôkaz pre každý typ je v `mapping.RULES` (`Rule.evidence`)
+a overujú ho `tests.py` + `tests_prematch.py`; nižšie je zhrnutie. Zdrojom dôkazu je **natívne pole záznamu**
 (`markets[].name` v detaile, `betParams`, `tip` a `name` výberov) a Herný plán Niké účinný 1. 7. 2025
 (`mapping.PLAN`); nič z toho nie je odvodené z názvu trhu ako „vyzerá to ako u inej stávkovky“.
+
 
 | Natívny typ | Význam (`Semantics`) | Kľúč scannera | Dôkaz |
 |---|---|---|---|
@@ -108,46 +109,40 @@ ho `tests.py` + `tests_prematch.py`; nižšie je zhrnutie. Zdrojom dôkazu je **
 | `657` / `658` | výhra bez remízy 1. / 2. polčas | `1h_dnb`, `2h_dnb` | §14 bod 10 + `markets[].name` „Bez remízy 1.pol.“ / „2.pol.“ |
 | `122` | oba tímy skórujú | `btts` | §15.1; tipy 49/50 = „áno“/„nie“ |
 | `3675` | počet gólov zápasu | `totals_<čiara>` | §15.1; `betParams[0]` = čiara, tipy = „menej ako <čiara>“ / „viac ako <čiara>“ |
-| `507` / `508` | počet gólov 1. / 2. polčasu | `1h_totals_…`, `2h_totals_…` | tamtiež + `markets[].name` „Počet gólov 1.polčas“ / „2. polčas“ |
-| `623` / `624` | počet gólov domácich / hostí | `home_totals_…`, `away_totals_…` | `markets[].name` „Počet gólov dom.“ / „hos.“ + `header` menuje práve ten tím |
-| `4393` / `4396` | počet gólov domácich / hostí v 1. polčase | `home_1h_totals_…`, `away_1h_totals_…` | `markets[].name` „1.polčas počet gólov prvý tím“ / „druhý tím“ |
-| `4395` / `4397` | počet gólov domácich / hostí v 2. polčase | `home_2h_totals_…`, `away_2h_totals_…` | `markets[].name` „2.polčas počet gólov prvý tím“ / „druhý tím“ |
+| `507` / `508` | počet gólov 1. / 2. polčasu | `1h_totals_...`, `2h_totals_...` | tamtiež + `markets[].name` „Počet gólov 1.polčas“ / „2. polčas“ |
+| `623` / `624` | počet gólov domácich / hostí | `home_totals_...`, `away_totals_...` | `markets[].name` „Počet gólov dom.“ / „hos.“ + `header` menuje práve ten tím |
+| `4393` / `4396` | počet gólov domácich / hostí v 1. polčase | `home_1h_totals_...`, `away_1h_totals_...` | `markets[].name` „1.polčas počet gólov prvý tím“ / „druhý tím“ |
+| `4395` / `4397` | počet gólov domácich / hostí v 2. polčase | `home_2h_totals_...`, `away_2h_totals_...` | `markets[].name` „2.polčas počet gólov prvý tím“ / „druhý tím“ |
 | `458` | handicap na góly (čiara domácich) | `ah_<čiara>` | §14.3; tip 49 = „tím −čiara“, tip 50 = „tím +čiara“ (opačné znamienka) |
 | `109` | víťaz do rozhodnutia (predĺženie/pokuty) | – (`engine_unsupported`) | §14 bod 6; scanner význam „do rozhodnutia“ neporovnáva (žiadna iná stávkovka ho neponúka ako `h2h`) |
 
-Pravidlá, ktoré sa musia dodržať pri čiare a strane (inak trh ostane bez sémantiky):
+Ostatné športy (dôkaz: Herný plán 000836/2026, účinnosť 1. 12. 2026 + 1. 12. 2026 vzorky
+`fixtures/prematch-extra.json.gz`; §15.1 riadny čas predvolený, §14 bod 6 do rozhodnutia,
+§14.3 handicap, §14 bod 10 DNB refund):
 
-- **Čiara** sa berie z `betParams[0]` a musí sedieť s popisom výberov (`menej/viac ako <čiara>`, resp.
-  „tím <čiara>“ pri handicape). Podporované sú **polové aj celé** čiary: celá čiara môže vrátiť vklad,
-  takže ju arbitráž počíta len v páre čiar (`_line_pairs`, push = nulová výhra); samotná celá čiara kľúč
-  dostane, ale sama sa nepočíta. **Štvrtinové** čiary v zázname nie sú a pravidlo ich nepodporuje.
-- **Strana** (`623`/`624`/`4393`/`4396`/`4395`/`4397`) sa overuje aj popisom trhu: časť za posledným `:`
-  musí menovať práve ten tím (popis totiž obsahuje aj súpera v páre „domáci - hostia“). Zamenený tím =
-  trh bez sémantiky.
-- **Promo box nie je variant trhu.** `boxes[].special=true` (v zázname `superchance`) je prezentácia boxu:
-  nesie **celý** zoznam trhov zápasu (92 = `betCount`, vrátane bežných `361`/`223`/`3675`), takže sa podľa
-  neho nič neodkladá. Variant dokazuje až pole betu: `extras=['SUPER_CHANCE']` má samostatný trh `5659`
-  (kurz 1,19 na domácich vs 1,17 v `361`), ktorý ostáva bez sémantiky. Zdroj: záznam
-  `fixtures/prematch.json.gz`, `details[3].boxes[0]` a `details[3].bets[marketId=5659]`.
+| Šport | Typy → kľúče |
+|---|---|
+| Hokej | `363`→`h2h_regtime`/`dc`; `324`→`h2h` iba pri „do rozhodnutia“ (predĺženie **aj** nájazdy); `4135`→`rt_totals_*`; `459`→`rt_ah_*`; `621/622`→`home/away_rt_totals_*`; `383–385`→`p1–p3_h2h`/`dc`; `389–391`→`p1–p3_totals_*`; `10548–10553`→`home/away_p1–p3_totals_*`; `3142`→`p1_ah_*`; `636`→`dnb`; `659–661`→`p1–p3_dnb`; `654`→`rt_btts` |
+| Tenis | `367/235/236`→`h2h/set1_h2h/set2_h2h`; `243/580`→`games_totals_*` (match/set1); `3914`→`sets_totals_*`; `241/3141`→`games_ah_*`; `242`→`sets_ah_*`; `1989/1990`→`home/away_games_totals_*` |
+| Basketbal | `365`→`h2h_regtime`; `172`→`h2h`; `3126/3127`→`pts_totals/pts_ah_*` (vrátane predĺženia); `3124/3125`→`home/away_pts_totals_*`; `173/175–177`→`1h`/Q1–3 výsledok; `182/419–421`→`1h`/Q1–3 body; `10322`→`1h_pts_ah_*`; `10325`→`q1_pts_ah_*`; `10326/10327`→`home/away_q1_pts_totals_*`. Bez tipu 51 sa dvojtip zbiera bez sémantiky. |
+| Hádzaná | `364`→`h2h_regtime`/`dc`; `205`→`rt_totals_*`; `409`→`rt_ah_*`; `209/210`→`home/away_rt_totals_*`; `200/201`→`1h/2h_h2h/DC`; `206`→`1h_totals_*`; `10318`→`1h_ah_*`; `10317/10319`→`1h/2h_dnb` |
+| Volejbal | `366/217/218/219`→`h2h/set1–3_h2h`; počty a handicapy zatiaľ bez dokladu účtovania zlatého setu |
+| Stolný tenis | `2782`→`h2h` |
 
-Neklasifikovaných je 36 typov (88 trhov). Dôvody (a čo im chýba) sú v `local://audit-nike.md`
-a v sekcii „Neznáme, medzery a nepodporované“.
-
-Poznámka k polčasovým dvojtipom a „bez remízy“: `1h_dc`, `2h_dc`, `1h_dnb`, `2h_dnb` majú správny kľúč
-a sú viditeľné v exporte, ale arbitráž ich dnes nepoužije – `dc`/`dnb` sa v `surebet/arbitrage.py`
-nepárujú samé (pri remíze vracajú vklad) a krížová dvojica `dnb`+`dc` je v engine zapísaná len pre celý
-zápas (`dnb`, `dc`). Polčasové kľúče teda čakajú na rozšírenie engine, nie na mapovanie.
+Ledger rozhodnutí pre 317 historických dvojíc a samostatný runtime doplnok: [CLASSIFICATION-LEDGER-317.md](CLASSIFICATION-LEDGER-317.md),
+[RUNTIME-SPORT-25.md](RUNTIME-SPORT-25.md). Na rovnakom neskoršom vstupe z 25 športov:
+11 083 → 21 993 klasifikovaných výstupných trhov. Neznámy settlement profil Niké
+neumožňuje overenú arbitráž; pravidlá identity, čerstvosti ani vyrovnania sa nemenia.
 
 ## Neznáme, medzery a nepodporované
 
 - Úplnosť katalógu (koľko zápasov/trhov Niké ponúka) – NEOVERENÉ, `complete=False` všade.
 - LIVE – neimplementované v tejto ceste.
 - Úplnosť jedného menu (či `hasMoreBets` naozaj znamená koniec) – NEOVERENÉ naživo.
-- **Ostatné športy – NEOVERENÉ.** Mapovanie pozná 13 menu slugov, ale záznam obsahuje **len futbal**
-  (`sportId=1`, 4 zápasy). Čísla trhov pre hokej, tenis, basketbal, hádzanú, volejbal, stolný tenis ani
-  esporty v ňom nie sú, takže ich nemožno klasifikovať: chýba záznam detailu z tých menu (aj keby ich
-  čísla ukázal archív, bez záznamu sa pravidlo neoverí). Do arbitráže preto nejdú ani pri správnom
-  `sport`; zbierajú sa s `sport=None` alebo s mapovaným športom a bez sémantiky.
+- 69 nových pravidiel pre hokej, tenis, basketbal, hádzanú, volejbal a stolný tenis.
+  Rekonštruovaný záznam `prematch-extra.json.gz`: 12 zápasov, 91 kontraktových trhov, 76 má sémantiku
+  aj kľúč enginu. 2. polčas a 4. štvrtina basketbalu sú nejasné pri predĺžení; OT/SO počty v hokeji,
+  volejbalové počty, e-športy a ostatné športy/typy zostávajú v kontrakte bez nepreukázanej sémantiky.
 - **Neklasifikované futbalové rodiny (36 typov, 88 trhov)** – zbierajú sa, ale nemajú dôkaz vyrovnania:
   - `127`/`170`/`171` pár/nepár, `4113` červené karty – scanner nemá takú rodinu (parita a karty nie sú
     góly ani jedna z jednotiek, ktoré porovnáva);
