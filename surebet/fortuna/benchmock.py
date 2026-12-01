@@ -504,7 +504,15 @@ class FixtureData:
         if not types:
             return list(self.overview_idx)
         wanted = set(types)
-        return [i for i, m in enumerate(self.markets) if m.type_id in wanted]
+        per_type: dict[str, int] = {}
+        out: list[int] = []
+        for i, m in enumerate(self.markets):
+            if m.type_id not in wanted:
+                continue
+            per_type[m.type_id] = per_type.get(m.type_id, 0) + 1
+            if per_type[m.type_id] <= 3:                 # typovaný prehľad: najviac ~3 línie na typ (zmerané)
+                out.append(i)
+        return out
 
     def market_count(self) -> int:
         return len(self.markets)
@@ -1145,11 +1153,32 @@ class _Handler(BaseHTTPRequestHandler):
         if rel == OVERVIEW_PATH:
             self._markets("overview", _fixture_ids(query), query, started)
             return
+        if rel.startswith("/markets/api/v1_0/codebook/sport/") and rel.endswith("/overview-market-types"):
+            sid = rel[len("/markets/api/v1_0/codebook/sport/"):-len("/overview-market-types")]
+            self._codebook(sid, started)
+            return
         if rel.startswith("/markets/api/v1_0/fixture/") and rel.endswith("/markets"):
             fid = rel[len("/markets/api/v1_0/fixture/"):-len("/markets")]
             self._markets("detail", [fid], query, started)
             return
         self._json(404, {"error": "not_found"}, endpoint="other", started=started)
+
+    def _codebook(self, sid: str, started: float) -> None:
+        """Typy prehľadu športu: únia overview typov jeho zápasov (rovnaký tvar ako produkčný codebook)."""
+        dataset = self.server.dataset
+        if sid not in dataset.sport_tournaments:
+            self._json(404, {"error": "not_found"}, endpoint="codebook", started=started)
+            return
+        types: list[str] = []
+        for data in dataset.data.values():
+            if data.sport_id != sid:
+                continue
+            for t in data.overview_types:
+                if t not in types:
+                    types.append(t)
+        rows = [{"marketTypeId": t, "marketTypeName": t, "order": i} for i, t in enumerate(sorted(types))]
+        raw = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._respond(200, raw, endpoint="codebook", raw_len=len(raw), gzip_used=False, started=started)
 
     def _send_payload(self, endpoint: str, raw: bytes, gz: bytes | None, started: float) -> None:
         gzip_used = bool(self.server.cfg.gzip and gz is not None and self._accepts_gzip())

@@ -46,12 +46,14 @@ RACES_PATH = "/structure/api/v1_0/sport/{sid}/races"
 TOURNAMENT_BRANCHES = {"matches": MATCHES_PATH, "outrights": OUTRIGHTS_PATH}
 DETAIL_PATH = "/markets/api/v1_0/fixture/{fid}/markets"
 OVERVIEW_PATH = "/markets/api/v1_0/fixtures/markets/overview"
+CODEBOOK_PATH = "/markets/api/v1_0/codebook/sport/{sid}/overview-market-types"
 
 MODES = ("light", "balanced", "max")
 MARKETS_MODES = ("detail", "overview")
 SUSPENDED = "SUSPENDED"
-STRUCTURE = ("sports", "tournaments", *TOURNAMENT_BRANCHES, "races")
+STRUCTURE = ("sports", "tournaments", *TOURNAMENT_BRANCHES, "races", "codebook")
 NON_MATCH_PREFIXES = ("ufo:otrt:", "ufo:race:")
+
 
 STRUCTURE_RETRY_SEC = 60.0   # ako skoro skúsiť znovu zlyhanú štruktúrnu požiadavku
 MARKET_RETRY_SEC = 60.0      # najdlhší odklad obnovy kurzov po zlyhaní
@@ -98,6 +100,7 @@ class PrematchConfig:
     sports_ttl: float = 300
     tournaments_ttl: float = 180
     matches_ttl: float = 900
+    codebook_ttl: float = 21600       # obnova codebooku overview typov športu (s; zlyhanie obnovy typy nemaže)
     # Tvar pásiem (pri fit relatívny, mierka sa dopočíta z rozpočtu). Simulácia 27. 11. (surebet/fortuna/schedsim.py,
     # ~2 700 zápasov, 4 req/s, 3 h): pôvodný pomer 120/300/900/3600 (30×) nechal vzdialené zápasy čakať ~1 h,
     # vek p95 ~3 000 s; tvar 180/400/900/1800 dal p95 1 400–1 500 s a menej zastaraných kurzov aj vážene
@@ -110,6 +113,8 @@ class PrematchConfig:
     detail_reprobe_sec: float = 1800  # po tomto čase skúsi jeden detail znova
     overview_refresh: bool = True     # v detail režime aj rýchla obnova hlavných trhov dávkovým overview (dávka >= 5)
     overview_tiers: tuple = ((1, 30), (6, 60), (24, 180), (None, 600))  # intervaly overview kanála
+    side_batch: int = 50              # max. dávka typovaného prehľadu vedľajšieho kanála (overené 10/20/50)
+    side_type_cap: int = 64           # najviac typov v marketTypeIds jednej dávky; zápas mimo cap sa nepridá
     adaptive: bool = False            # interval detailu podľa nameranej rýchlosti zmien (0.5×–2×, pravidlo odmocniny)
     hot_sec: float = 900              # ako dlho je zápas horúci po boost() (surebet / overenie)
     hot_interval: float = 30          # najdlhší interval hlavného kanála horúceho zápasu
@@ -122,12 +127,14 @@ class FixtureView:
     fixture: Fixture
     league: str | None                  # názov turnaja
     markets: tuple[Market, ...]         # aktuálne surové trhy (aj nepodporované/suspendované)
-    markets_at: float | None            # finished_at poslednej aplikovanej odpovede (None = nikdy)
-    markets_endpoint: str | None        # 'detail' | 'overview' – kanál poslednej aplikovanej odpovede
+    markets_at: float | None            # finished_at poslednej autoritatívnej snímky (detail / hlavný prehľad);
+                                        # vedľajší typovaný prehľad ho neobnovuje (čerstvé sú len vrátené trhy)
+    markets_endpoint: str | None        # 'detail' | 'overview' – kanál tej istej autoritatívnej odpovede
     detail_at: float | None = None      # finished_at poslednej aplikovanej snímky detailu
     overview_at: float | None = None    # finished_at poslednej aplikovanej snímky overview
     detail_scale: float = 0.0           # mierka platnosti detailu spolu s trhmi (refresh_interval(view=…))
     overview_side: bool = False         # prehľad potvrdený ako vedľajší kanál popri detaile (kratšie pásmo platnosti)
+    detail_ids: frozenset = frozenset() # ID trhov poslednej snímky detailu (ich platnosť neskracuje vedľajší kanál)
 
 
 @dataclass
@@ -142,6 +149,20 @@ class _Listing:
     fetched_count: int | None = None
     declared: int | None = None
     not_found: bool = False
+
+
+@dataclass
+class _Codebook:
+    """Zoznam overview typov trhov jedného športu. `types` je tuple aj pri prázdnej odpovedi (autoritatívne
+    'žiadne overview typy'); None = ešte žiadny úspech. Zlyhanie obnovy staré typy nemaže: server neznáme typy
+    ticho ignoruje (overené 30. 11.: ne-codebook typy vrátili prázdny zoznam trhov, nie chybu)."""
+    types: tuple[str, ...] | None = None
+    ok_at: float | None = None
+    attempt_at: float | None = None
+    error: str | None = None
+    next_due: float = 0.0
+    retry_at: float = 0.0
+    failures: int = 0
 
 
 @dataclass
@@ -181,6 +202,7 @@ class _FixtureState:
     # mierka `fit_scale` (≥ 1) v čase posledného úspešného detailu = základ `max_age` jeho kurzov spolu s aktuálnym
     # pásmom: boost/nové zápasy platnosť potvrdeného kurzu nepredĺžia ani nezmenia token exportu; 0 = bez detailu
     detail_scale: float = 0.0
+    detail_ids: frozenset = frozenset()             # ID trhov poslednej aplikovanej snímky detailu
     overview_at: float | None = None
     # rola prehľadu pri jeho potvrdení (vedľajší kanál = overview_tiers): platnosť kurzov prehľadu sa po skončení
     # cooldownu 404 ani po zlyhanom probe detailu nemení (inak sa vypršané kurzy prehľadu vrátili do exportu)
@@ -207,6 +229,7 @@ class _Task:
     fixtures: tuple[str, ...] = ()                  # ID zápasov
     probe: bool = False                             # detail: pokus po prepnutí na prehľad; overview: overenie dávky
     side: frozenset = frozenset()                   # overview: zápasy, kde bol pri odoslaní hlavným kanálom detail
+    types: tuple = ()                               # overview: marketTypeIds typovanej dávky (prázdne = bez filter)
 
 
 @dataclass
@@ -224,6 +247,7 @@ class _FetchOutcome:
     unsupported_detail: bool = False                # detail vrátil 404 / ne-list
     detail_result: tuple[float, str] | None = None
     side: bool = False                              # overview odoslané ako vedľajší kanál (rola pri požiadavke)
+    typed: bool = False                             # overview odoslané s marketTypeIds (typovaný filter)
 
 
 def _market_counts(markets: Iterable[Market]) -> dict[str, int]:
@@ -375,9 +399,10 @@ class PrematchEngine:
         self._detail_successes = 0
         self._detail_unsupported_streak = 0
         self._last_detail_probe: float | None = None
-        self._batch_cap = max(1, int(self.cfg.overview_batch))
+        self._batch_cap = max(1, int(self.cfg.overview_batch), int(self.cfg.side_batch))
         self._batching_mismatches = 0
         self._shrunk_serial = 0                      # posledný nesúlad dávky, ktorý už dávku zmenšil
+        self._mismatch_sizes: dict[int, int] = {}    # séria nesúladu -> veľkosť dávky, ktorá kľúč vynechala
         self._outdated_skips = 0
         self._paused_skips = 0
         # diagnostika obnovy (ohraničená): (pásmo, s medzi úspešnými detailmi), oneskorenie splatného detailu pri
@@ -408,13 +433,17 @@ class PrematchEngine:
         self._first_complete_at: float | None = None
         self._structure_tokens = STRUCTURE_BURST
         self._structure_tokens_at: float | None = None
+        self._codebooks: dict[str, _Codebook] = {}   # overview typy trhov podľa športu (typovaný vedľajší kanál)
+        self._side_requests = 0                      # typované vedľajšie prehľady spolu
+        self._side_markets = 0                       # trhy z nich aplikované (počet položiek odpovedí)
+        self._side_outcomes = 0                      # výsledky týchto trhov
 
     # ---------------------------------------------------------------- verejné API
     def views(self) -> list[FixtureView]:
         """Konzistentná snímka PRE-MATCH zápasov (bez LIVE a iných druhov)."""
         with self._lock:
             out = [FixtureView(st.fixture, st.league, st.markets, st.markets_at, st.markets_endpoint,
-                               st.detail_at, st.overview_at, st.detail_scale, st.overview_side)
+                               st.detail_at, st.overview_at, st.detail_scale, st.overview_side, st.detail_ids)
                    for st in self._fixtures.values() if st.fixture.kind == "PREMATCH"]
         out.sort(key=lambda v: (v.fixture.start_ms is None, v.fixture.start_ms or 0, v.fixture.id))
         return out
@@ -707,6 +736,8 @@ class PrematchEngine:
             uncovered: list[str] = []
             demand = 0.0
             batch = self._effective_batch()
+            side_batch = self._effective_side_batch()
+            side_demand = 0.0
             intervals: list[float] = []
             non_match_counts: Counter = Counter()
             detail_results = dict.fromkeys(("unconfirmed", "nonempty", "empty", "failed"), 0)
@@ -752,8 +783,10 @@ class PrematchEngine:
                 else:
                     uncovered.append(st.fixture.id)
                 demand += 1.0 / interval if ep == "detail" else 1.0 / (interval * batch)
-                if side_on and ep == "detail":
-                    demand += 1.0 / (self._interval(st, "overview", now) * batch)
+                if side_on and ep == "detail" and self._side_types(st) is not None:
+                    side = 1.0 / (self._interval(st, "overview", now) * side_batch)
+                    side_demand += side
+                    demand += side
                 if st.fixture.id.startswith(NON_MATCH_PREFIXES):
                     non_match_counts[st.fixture.id.split(":")[1]] += 1
             eligible = f_pre - f_started
@@ -788,6 +821,24 @@ class PrematchEngine:
                     "batching_mismatches": self._batching_mismatches,
                     "total": totals["markets"], "open": totals["markets_open"],
                     "suspended": totals["markets_suspended"], "invalid": totals["markets_invalid"],
+                    "side": {
+                        "batch": side_batch, "configured": cfg.side_batch,
+                        "requests": self._side_requests,
+                        "markets": self._side_markets, "outcomes": self._side_outcomes,
+                        "markets_per_request": (round(self._side_markets / self._side_requests, 1)
+                                                if self._side_requests else None),
+                        "outcomes_per_request": (round(self._side_outcomes / self._side_requests, 1)
+                                                 if self._side_requests else None),
+                        "demand_rps": round(side_demand, 3),
+                    },
+                    "codebook": {
+                        "sports": len(self._codebook_sports()),
+                        "ok": sum(1 for b in self._codebooks.values() if b.types is not None),
+                        "empty": sum(1 for b in self._codebooks.values() if b.types == ()),
+                        "failed": sorted(sid for sid, b in self._codebooks.items() if b.error is not None),
+                        "failures": sum(b.failures for b in self._codebooks.values()),
+                        "ttl": cfg.codebook_ttl,
+                    },
                 },
                 "outcomes": {"total": totals["outcomes"], "open": totals["open"],
                              "suspended": totals["suspended"], "invalid": totals["invalid"]},
@@ -867,12 +918,29 @@ class PrematchEngine:
         return "overview" if self._detail_supported is False else "detail"
 
     def _overview_side_on(self) -> bool:
-        """Beží popri detailoch aj dávkový overview kanál hlavných trhov?"""
+        """Beží popri detailoch aj typovaný dávkový overview kanál hlavných trhov?"""
         return (self.cfg.overview_refresh and self.cfg.mode == "balanced"
-                and self._markets_mode() == "detail" and self._effective_batch() >= OVERVIEW_SIDE_MIN_BATCH)
+                and self._markets_mode() == "detail" and self._effective_side_batch() >= OVERVIEW_SIDE_MIN_BATCH)
 
     def _effective_batch(self) -> int:
         return max(1, min(int(self.cfg.overview_batch), self._batch_cap))
+
+    def _effective_side_batch(self) -> int:
+        return max(1, min(int(self.cfg.side_batch), self._batch_cap))
+
+    def _side_types(self, st: _FixtureState) -> tuple | None:
+        """Zoradené overview typy športu zápasu pre typovaný vedľajší kanál; None = bez úspešného codebooku
+        alebo s autoritatívne prázdnym zoznamom – taký zápas vedľajší kanál nemá (detail beží ako doteraz)."""
+        book = self._codebooks.get(st.fixture.sport_id or "")
+        if book is None or not book.types:
+            return None
+        return book.types
+
+    def _codebook_sports(self) -> set[str]:
+        """Športy so známy PREMATCH zápasom – pre ne sa drží codebook overview typov."""
+        return {st.fixture.sport_id for st in self._fixtures.values()
+                if st.fixture.kind == "PREMATCH" and st.fixture.sport_id}
+
 
     def _capacity_rps(self, now: float, nominal: bool = False) -> float:
         """Odhad priepustnosti pruhu: min(1 / interval limitera, workers / latencia p50). Iba odhad pre plán.
@@ -925,7 +993,8 @@ class PrematchEngine:
         sports += sum(1 for st in self._sports.values() if st.races is not None and not st.filtered)
         tournaments = sum(len(ts.branches) for ts in self._tournaments.values() if not ts.filtered)
         return (1.0 / max(cfg.sports_ttl, 1.0) + sports / max(cfg.tournaments_ttl, 1.0)
-                + tournaments / max(cfg.matches_ttl, 1.0))
+                + tournaments / max(cfg.matches_ttl, 1.0)
+                + len(self._codebook_sports()) / max(cfg.codebook_ttl, 1.0))
 
     def _adapt(self, st: _FixtureState) -> float:
         """Násobok intervalu detailu podľa rýchlosti zmien voči mediánu (pravidlo odmocniny, 0.5×–2×)."""
@@ -971,6 +1040,7 @@ class PrematchEngine:
         cfg = self.cfg
         side_on = self._overview_side_on()
         batch = self._effective_batch()
+        side_batch = self._effective_side_batch()
         bases: list[float] = []                          # bázy detailu (pásmo × adaptácia) pred mierkou
         other = 0.0
         for st in self._fixtures.values():
@@ -981,8 +1051,8 @@ class PrematchEngine:
                     other += 1.0 / max(cfg.hot_interval, 0.001)
                 else:
                     bases.append(max(_tier(cfg.tiers, st.fixture, now) * self._adapt(st), 0.001))
-                if side_on:
-                    other += 1.0 / (self._interval(st, "overview", now) * batch)
+                if side_on and self._side_types(st) is not None:
+                    other += 1.0 / (self._interval(st, "overview", now) * side_batch)
             else:                                        # prehľad ako hlavný kanál: rovnako ako dopyt v status()
                 other += 1.0 / (self._interval(st, "overview", now) * batch)
         # Nominálna kapacita: pri pauze/spomalení po 429/503 by sa inak natiahol plán aj `max_age` a scanner by
@@ -1095,6 +1165,11 @@ class PrematchEngine:
                 if due:
                     forced = ls.ok_at is not None and ls.next_due < ls.ok_at + cfg.matches_ttl
                     add(_Task(kind, tid), ls.ok_at, ls.error, ls.next_due, cfg.matches_ttl, changed or forced)
+        for sid in sorted(self._codebook_sports()):
+            book = self._codebooks.setdefault(sid, _Codebook())
+            if ("codebook", sid) not in busy and self._structure_due(book.ok_at, book.next_due, book.retry_at,
+                                                                     book.error, now):
+                add(_Task("codebook", sid), book.ok_at, book.error, book.next_due, cfg.codebook_ttl)
         out = discovery[:limit]
         room = limit - len(out) if refresh_limit is None else min(limit - len(out), refresh_limit)
         refresh.sort(key=lambda r: r[0])
@@ -1179,9 +1254,19 @@ class PrematchEngine:
             self._rank_taken.add((fid, channel))
             if self.cfg.mode == "max":
                 self._cycle_seen.add(fid)
-            if endpoint == "overview" and batch > 1:
-                group = [fid] + self._fill_group(now, batch - 1, {fid})
-                out.append(_Task("overview", fixtures=tuple(group)))
+            if endpoint == "overview":
+                if channel == "side":
+                    types = tuple(self._side_types(st) or ())
+                    if not types or len(types) > self.cfg.side_type_cap:
+                        continue                     # bez codebooku alebo únia presiahne cap aj samostatne – detail beží
+                    size = self._effective_side_batch()
+                    type_union = set(types)
+                    group = [fid] + (self._fill_group(now, size - 1, {fid}, "side", type_union) if size > 1 else [])
+                    out.append(_Task("overview", fixtures=tuple(group), types=tuple(sorted(type_union))))
+                else:
+                    size = batch
+                    group = [fid] + (self._fill_group(now, size - 1, {fid}, "main", None) if size > 1 else [])
+                    out.append(_Task("overview", fixtures=tuple(group)))
             else:
                 out.append(_Task(endpoint, fixtures=(fid,), probe=probe))
         return out
@@ -1213,8 +1298,11 @@ class PrematchEngine:
             return st if self._side_prio(st, now)[0] == "rank" else None
         return st if self._main_prio(st, now) is not None else None
 
-    def _fill_group(self, now: float, need: int, taken: set[str]) -> list[str]:
-        """Doplní dávku overview: najprv splatní kandidáti s overview, potom tí, ktorým uplynula polovica intervalu."""
+    def _fill_group(self, now: float, need: int, taken: set[str], kind: str,
+                    type_union: set[str] | None) -> list[str]:
+        """Doplní dávku overview rovnakého druhu (`kind`): najprv splatní kandidáti, potom tí, ktorým uplynula
+        polovica intervalu. Vedľajšia dávka berie len zápasy s codebookom, ktoré sa zmestia do capu únie typov;
+        hlavná dávka len zápasy, ktorým je prehľad hlavným kanálom (zmiešanie by typovanie rozbilo)."""
         out: list[str] = []
         rank = self._rank
         while self._rank_ov_pos < len(rank) and len(out) < need:
@@ -1225,17 +1313,31 @@ class PrematchEngine:
                 continue
             if channel == "main" and self._plan_unit_endpoint(st, now) != ("overview", False):
                 continue
+            if kind == "side":
+                if channel != "side":
+                    continue                           # hlavné zápasy do hlavných dávok – zmiešanie by pokazilo cap
+                types = self._side_types(st)
+                if types is None or len(type_union | set(types)) > self.cfg.side_type_cap:
+                    continue
+                type_union.update(types)
+            elif channel != "main":
+                continue                               # vedľajšie zápasy si nesú vlastné typované dávky
             out.append(fid)
             taken.add(fid)
             self._rank_taken.add((fid, channel))
             if self.cfg.mode == "max":
                 self._cycle_seen.add(fid)
         fill = self._rank_fill
-        while self._rank_fill_pos < len(fill) and len(out) < need:
+        while kind == "side" and self._rank_fill_pos < len(fill) and len(out) < need:
             _prio, fid, channel = fill[self._rank_fill_pos]
             self._rank_fill_pos += 1
-            if fid in taken or self._valid_entry(fid, channel, now, fill=True) is None:
+            st = None if fid in taken else self._valid_entry(fid, channel, now, fill=True)
+            if st is None:
                 continue
+            types = self._side_types(st)
+            if types is None or len(type_union | set(types)) > self.cfg.side_type_cap:
+                continue
+            type_union.update(types)
             out.append(fid)
             taken.add(fid)
             self._rank_taken.add((fid, channel))
@@ -1252,7 +1354,8 @@ class PrematchEngine:
             at, retry = self._overview_at(st), st.overview_retry_at
         if now < retry:
             return None
-        if at is None:
+        # aditívny prehľad bez detailu potvrdzuje len trhy, nie zápas -> hlavný kanál ostáva "prvá snímka"
+        if at is None or (endpoint == "overview" and st.markets_at is None):
             return (0, 1, start)
         if self.cfg.mode == "max":
             return (1, at, start)
@@ -1263,6 +1366,8 @@ class PrematchEngine:
 
     def _side_prio(self, st: _FixtureState, now: float) -> tuple[str | None, tuple | None]:
         """Priorita overview kanála popri detailoch: ('rank', prio) splatné, ('fill', prio) do dávky, (None, None)."""
+        if self._side_types(st) is None:
+            return None, None                      # bez úspešného codebooku športu vedľajší kanál nebeží
         if now < st.overview_retry_at:
             return None, None
         start = float(st.fixture.start_ms) if st.fixture.start_ms is not None else INF
@@ -1356,6 +1461,8 @@ class PrematchEngine:
                                  {"timeFilter": "all"}, endpoint=task.kind)
         if task.kind == "races":
             return self.http.get(RACES_PATH.format(sid=task.key), {"timeFilter": "all"}, endpoint=task.kind)
+        if task.kind == "codebook":
+            return self.http.get(CODEBOOK_PATH.format(sid=task.key), {"timeFilter": "all"}, endpoint="codebook")
         return self._fetch_unit(task)
 
     def _finish(self, task: _Task, fut: Future, report: dict) -> bool:
@@ -1391,8 +1498,12 @@ class PrematchEngine:
             with self._lock:
                 self._batching_mismatches += 1
                 serial = self._batching_mismatches
+                self._mismatch_sizes[serial] = len(task.fixtures)
                 for fid in mismatch_ids:
                     self._urgent.append(_Task("overview", key=serial, fixtures=(fid,), probe=True))
+        if task.kind == "overview" and task.types:
+            with self._lock:
+                self._side_requests += 1
         for o in outcomes:
             o.side = o.endpoint == "overview" and o.fixture_id in task.side
         applied, failed, skipped = self._apply_outcomes(outcomes)
@@ -1428,6 +1539,15 @@ class PrematchEngine:
             else:
                 self._fail_tournaments(key, res)
                 report["structure"]["failures"] += 1
+            return
+        if kind == "codebook":
+            with self._lock:
+                if self._apply_codebook(key, res):
+                    self._ok_structure_runs += 1
+                    report["structure"]["codebook"] += 1
+                else:
+                    self._fail_structure_runs += 1
+                    report["structure"]["failures"] += 1
             return
         with self._lock:
             if self._apply_listing(kind, key, res):
@@ -1547,6 +1667,30 @@ class PrematchEngine:
                 and all(ls.observed_ids is not None and ls.error is None and ls.fetched_count == declared
                         for ls in ts.branches.values()))
 
+    def _apply_codebook(self, sid: str, res: Result) -> bool:
+        """Odpoveď codebooku overview typov športu. Úspech je autoritatívny (aj prázdny zoznam); zlyhanie staré
+        typy nemaže – server neznáme typy ticho ignoruje, takže zastaraný codebook je bezpečnejší než žiadny."""
+        book = self._codebooks.get(sid)
+        if book is None:
+            return True                                   # šport medzitým zmizol z ponuky
+        book.attempt_at = res.finished_at
+        if res.ok and isinstance(res.data, list):
+            types = sorted({row["marketTypeId"] for row in res.data
+                            if isinstance(row, dict) and isinstance(row.get("marketTypeId"), str)
+                            and row["marketTypeId"]})
+            if types or not res.data:
+                book.types = tuple(types)
+                book.ok_at = res.finished_at
+                book.next_due = res.finished_at + self.cfg.codebook_ttl
+                book.retry_at = 0.0
+                book.error = None
+                return True
+        book.error = res.error or "invalid_payload"
+        book.retry_at = res.finished_at + min(self.cfg.codebook_ttl, STRUCTURE_RETRY_SEC)
+        book.failures += 1
+        log.debug("Fortuna PREMATCH: codebook športu %s zlyhal: %s", sid, book.error)
+        return False
+
     def _apply_listing(self, kind: str, key: str, res: Result) -> bool:
         if kind == "races":
             sport = self._sports.get(key)
@@ -1655,6 +1799,10 @@ class PrematchEngine:
                 del self._fixtures[fid]
                 self._removed_fixtures += 1
 
+        for sid in list(self._codebooks):            # codebook športu bez zápasov sa už neobnovuje
+            if sid not in self._codebook_sports():
+                del self._codebooks[sid]
+
     def _fail_sports(self, res: Result) -> None:
         with self._lock:
             self._sports_attempt_at = res.finished_at
@@ -1680,14 +1828,17 @@ class PrematchEngine:
         if task.kind == "detail":
             return self._fetch_detail(task.fixtures[0]), []
         ids = list(task.fixtures)
+        params = {"fixtureIds": ",".join(ids)}
+        if task.types:
+            params["marketTypeIds"] = ",".join(task.types)
         if len(ids) == 1:
-            return self._fetch_overview(ids), []
-        res = self.http.get(OVERVIEW_PATH, {"fixtureIds": ",".join(ids)}, endpoint="overview")
+            return self._fetch_overview(ids, task.types), []
+        res = self.http.get(OVERVIEW_PATH, params, endpoint="overview")
         if res.ok and not isinstance(res.data, dict):
             return [], ids
         missing = [fid for fid in ids if res.ok and fid not in res.data]
         present = [fid for fid in ids if fid not in missing]
-        return self._overview_outcomes(res, present), missing
+        return self._overview_outcomes(res, present, bool(task.types)), missing
 
     def _fetch_detail(self, fid: str) -> list[_FetchOutcome]:
         res = self.http.get(DETAIL_PATH.format(fid=fid), None, endpoint="detail")
@@ -1706,11 +1857,14 @@ class PrematchEngine:
             return outcomes
         return [self._fail_outcome(fid, res.error or f"http_{res.status}", res, "detail")]
 
-    def _fetch_overview(self, ids: list[str]) -> list[_FetchOutcome]:
-        res = self.http.get(OVERVIEW_PATH, {"fixtureIds": ids[0]}, endpoint="overview")
-        return self._overview_outcomes(res, ids)
+    def _fetch_overview(self, ids: list[str], types: tuple = ()) -> list[_FetchOutcome]:
+        params = {"fixtureIds": ids[0]}
+        if types:
+            params["marketTypeIds"] = ",".join(types)
+        res = self.http.get(OVERVIEW_PATH, params, endpoint="overview")
+        return self._overview_outcomes(res, ids, bool(types))
 
-    def _overview_outcomes(self, res: Result, ids: list[str]) -> list[_FetchOutcome]:
+    def _overview_outcomes(self, res: Result, ids: list[str], typed: bool = False) -> list[_FetchOutcome]:
         """Výsledok pre každé ID; chýbajúci kľúč v odpovedi = 'missing_key' (zápas zmizol alebo sa zavrel)."""
         if res.error in ("paused", "blocked"):
             return [self._fail_outcome(fid, res.error, res, "overview") for fid in ids]
@@ -1727,7 +1881,7 @@ class PrematchEngine:
                 continue
             markets, issues = parse_markets(items, REST, "overview", res.finished_at, fixture_id=fid)
             out.append(_FetchOutcome(fid, True, tuple(markets), "overview", res.started_at, res.finished_at,
-                                     None, issues))
+                                     None, issues, typed=typed))
         return out
 
     @staticmethod
@@ -1770,18 +1924,32 @@ class PrematchEngine:
                             self._diag_gap.append((_tier_label(self.cfg.tiers, st.fixture, o.finished_at),
                                                    o.finished_at - st.detail_at))
                         st.detail_at, st.detail_started_at, st.detail_retry_at = o.finished_at, o.started_at, 0.0
+                        st.detail_ids = frozenset(m.id for m in o.markets)
                         st.prefer_overview_until = 0.0
                         # mierka ≥ 1: rýchlejšia obnova pri malej ponuke (alebo mierka z neúplného katalógu pri
                         # štarte) platnosť nesprísni pod pevné pásma – inak by kurz vypršal pred plánovanou obnovou
                         st.detail_scale = max(1.0, self._fit_scale(o.finished_at))
+                        authoritative = True
                     else:
                         if o.started_at < max(st.overview_started_at, st.detail_started_at):
                             self._outdated_skips += 1
                             skipped += 1
                             continue
-                        types = st.overview_types | {m.market_type_id for m in o.markets if m.market_type_id}
-                        markets = self._merge_overview(st.markets, o.markets, types)
-                        st.overview_types = frozenset(types)
+                        if o.side and o.typed:
+                            # Typovaný vedľajší prehľad: iba ADITÍVNA náhrada vrátených trhov podľa ID.
+                            # Typovaný prehľad má deterministický strop trhov na zápas (typy dohromady,
+                            # nie na typ), takže chýbajúci trh nedokazuje zavretie – nič sa nemaže.
+                            # Platí aj pred prvým detailom: trhy pribudnú, autoritatívny čas zápasu však nie.
+                            authoritative = False
+                            markets = self._merge_additive(st.markets, o.markets)
+                            self._side_markets += len(o.markets)
+                            self._side_outcomes += sum(len(m.outcomes) for m in o.markets)
+                        else:
+                            authoritative = True
+                            if not o.typed:
+                                st.overview_types = frozenset(
+                                    st.overview_types | {m.market_type_id for m in o.markets if m.market_type_id})
+                            markets = self._merge_overview(st.markets, o.markets, st.overview_types)
                         st.overview_at, st.overview_started_at, st.overview_retry_at = (
                             o.finished_at, o.started_at, 0.0)
                         # rola z času požiadavky: odpoveď tesne po konci 404 pauzy inak zmení hlavné overview na
@@ -1791,8 +1959,11 @@ class PrematchEngine:
                     self._totals = _counts_shift(self._totals, st.counts, new_counts)
                     st.counts = new_counts
                     st.markets = markets
-                    st.markets_at = o.finished_at
-                    st.markets_endpoint = o.endpoint
+                    if authoritative:
+                        # čerstvosť celej zostavy potvrdzuje len autoritatívna odpoveď (detail, hlavný prehľad);
+                        # vedľajší typovaný prehľad obnoví čas len vráteným trhom (ich Market.received_at)
+                        st.markets_at = o.finished_at
+                        st.markets_endpoint = o.endpoint
                     st.fetch_ok += 1
                     if o.issues is not None:
                         self._issues.merge(o.issues)
@@ -1815,11 +1986,23 @@ class PrematchEngine:
         return applied, failed, skipped
 
     @staticmethod
+    def _merge_additive(old: tuple[Market, ...], new: tuple[Market, ...]) -> tuple[Market, ...]:
+        """Aditívne zlúčenie: vrátené trhy nahradia rovnomenné podľa ID (pozícia ostáva), nič sa nemaže."""
+        new_ids = {m.id for m in new}
+        by_id: dict[str, Market] = {}
+        for m in old:
+            by_id[m.id] = m if m.id not in new_ids else m   # pozícia ostáva, obsah nahradí nová odpoveď nižšie
+        for m in new:
+            by_id[m.id] = m
+        return tuple(by_id.values())
+
+    @staticmethod
     def _merge_overview(old: tuple[Market, ...], new: tuple[Market, ...],
                         overview_types: frozenset | set) -> tuple[Market, ...]:
-        """Prehľad je podmnožina trhov (iba overview typy športu). Je autoritatívny pre:
-        - trhy, ktoré pochádzali z prehľadu: chýbajúci trh (zmena línie = nové ID, zavretý trh, prázdne `[]`)
-          sa hneď odstráni, aby jeho starý kurz nežil vedľa nového,
+        """Netypovaný prehľad je podmnožina trhov (iba hlavné typy športu, ktoré kedy vrátil). Je autoritatívny pre:
+        - trhy týchto typov, ktoré pochádzali z prehľadu: chýbajúci trh (zmena línie = nové ID, zavretý trh,
+          prázdne `[]`) sa hneď odstráni, aby jeho starý kurz nežil vedľa nového; trh typu, ktorý prehľad
+          nepokrýva (napr. z typovanej odpovede), sa nemaže – jeho neprítomnosť nič nedokazuje,
         - trhy z detailu s overview typom, ktorý má jedinú líniu: ak v prehľade chýba, trh sa zavrel alebo
           zmenil líniu. Viaclíniové typy z detailu zostávajú (prehľad nesie iba hlavnú líniu) a starnú svojím časom."""
         new_ids = {m.id for m in new}
@@ -1829,10 +2012,11 @@ class PrematchEngine:
             if m.id in new_ids:
                 by_id[m.id] = m                           # pozícia ostáva, obsah nahradí nová odpoveď
                 continue
-            if m.endpoint == "overview":
-                continue
             t = m.market_type_id
-            if t and t in overview_types and per_type[t] <= 1:
+            if m.endpoint == "overview":
+                if t and t in overview_types:
+                    continue                              # trh hlavného typu z prehľadu: v odpovedi nie je = zmizol
+            elif t and t in overview_types and per_type[t] <= 1:
                 continue
             by_id[m.id] = m
         for m in new:
@@ -1868,13 +2052,13 @@ class PrematchEngine:
             if serial <= self._shrunk_serial:
                 return
             self._shrunk_serial = serial
-            old = self._effective_batch()
-            self._batch_cap = max(1, old // 2)
+            old = self._batch_cap
+            self._batch_cap = max(1, self._mismatch_sizes.pop(serial, old) // 2)
             self._rank_dirty = True
-            new = self._effective_batch()
+            new = self._batch_cap
         if new != old:
-            log.warning("Fortuna PREMATCH: dávková odpoveď vynechala existujúci zápas – dávka overview %d -> %d",
-                        old, new)
+            log.warning("Fortuna PREMATCH: dávková odpoveď vynechala existujúci zápas – strop dávky %d -> %d "
+                        "(prehľad %d, vedľajší %d)", old, new, self._effective_batch(), self._effective_side_batch())
 
     def _progress(self, on_progress: Callable[[], None] | None, now: float | None = None,
                   force: bool = False) -> None:

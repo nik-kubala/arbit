@@ -260,7 +260,9 @@ Voľby sú aj v paneli (`web.py` `SETTINGS`); zmena vyžaduje reštart procesu.
   (zápasy z detailu), `no_offer` (odmietnuté zápasy bez trhu aj v zozname), `in_flight`, `connects`, `frames`,
   `chars`, `pushes`, `refused`, `errors`, `timeouts`, `resubscribes`, `lagging` (stratené správy odhalené
   zoznamom), `ignored`.
-- `blocked` = server vrátil 401/403 – adaptér už nič neposiela; nezvyšuj frekvenciu, zisti príčinu a reštartuj.
+- `blocked` = server vrátil 401/403/407 alebo API presmerovalo (3xx, `redirects=False`) – adaptér už nič
+  neposiela; na serveri s `SUREBET_NATIVE_STOP_FILE` zapíše `ACCESS-STOP` (dôvod vrátane cieľa presmerovania
+  bez query), ktorý zmaže iba človek. Nezvyšuj frekvenciu, zisti príčinu, až potom marker zmaž a reštartuj.
 - Veľa `fixture_suspended` v LIVE = zápasy v prestávke (`State 3`), nie chyba.
 
 ## Známe obmedzenia
@@ -280,6 +282,12 @@ Voľby sú aj v paneli (`web.py` `SETTINGS`); zmena vyžaduje reštart procesu.
 - SignalR so všetkými LIVE zápasmi (~70) prenesie ~70 KB/s ≈ 250 MB/h (meranie 17. 11. 2026, 1 555 rámcov
   za 5 min 25 s). Limit servera ani dlhý beh (hodiny) NEOVERENÉ.
 - PRE-MATCH prechod ≈ 40 MB a ~70 požiadaviek; pri `TIPOS_CYCLE_SEC=180` ≈ 0,8 GB/h prenosu.
+- 30. 11. 2026 od 12:28 API pre IP servera (77.234.240.248) odpovedalo 302, 302 → blog „Pracujeme na
+  vylepšeniach“ a koreň `tipkurz.etipos.sk` aj mobilného `tipkurzm.etipos.sk` 302 → `offline.etipos.sk`, kým zo slovenskej
+  mobilnej IP web súčasne fungoval a `moj.etipos.sk` odpovedal 200 aj serveru. Ide teda o bránu prístupu pre
+  IP/sieť servera, nie o globálnu údržbu. Predtým `requests` presmerovanie sledoval (POST → GET blogu, ~141 KB
+  HTML), chyba sa tvárila ako `invalid_json` a zdroj to skúšal každých ~3–6 min. Dnes je 3xx fail closed.
+  Príčina rozhodnutia prevádzkovateľa nie je známa; zber prenášal ~0,6–0,8 GB/h bez kompresie.
 - Stávka bez remízy: význam (vrátenie vkladu pri remíze) iba z legacy kódu, herný plán ho nedefinuje.
 - Tenis: skreč/diskvalifikácia = stávka kurzom 1,00 (herný plán čl. 14), iné stávkovky môžu vyhodnocovať
   inak – zvyškové riziko rovnako ako pri ostatných zdrojoch tenisu.

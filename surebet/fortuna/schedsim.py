@@ -47,6 +47,7 @@ BAND_RATES = (0.04 / 60, 0.015 / 60, 0.006 / 60, 0.003 / 60)
 _RE_TOURNAMENTS = re.compile(r"^/structure/api/v1_0/sport/([^/]+)/tournaments$")
 _RE_MATCHES = re.compile(r"^/structure/api/v1_0/tournament/([^/]+)/matches$")
 _RE_DETAIL = re.compile(r"^/markets/api/v1_0/fixture/([^/]+)/markets$")
+_RE_CODEBOOK = re.compile(r"^/markets/api/v1_0/codebook/sport/([^/]+)/overview-market-types$")
 LEGACY_TIERS = ((1, 120), (6, 300), (24, 900), (None, 3600))
 POLICIES = {
     "baseline": {"fit": False, "tiers": LEGACY_TIERS},        # nastavenie servera do 27. 11. (pevné pásma, balanced)
@@ -293,12 +294,20 @@ class World:
         if path == OVERVIEW_PATH:
             self.calls["overview"] += 1
             ids = [x for x in str(params.get("fixtureIds") or "").split(",") if x]
+            wanted = {x for x in str(params.get("marketTypeIds") or "").split(",") if x}
             data = {}
             for fid in ids:
                 fx = self.fixtures.get(fid)
                 if fx is not None and self.visible(fx, t):
-                    data[fid] = self._detail(fx, t)[:1]
+                    data[fid] = [m for m in self._detail(fx, t) if not wanted or m["marketTypeId"] in wanted]
             return _Resp(200, data)
+        m = _RE_CODEBOOK.match(path)
+        if m:
+            self.calls["codebook"] += 1
+            if m.group(1) not in self.sports:
+                return _Resp(404)
+            return _Resp(200, [{"marketTypeId": f"ufo:mtyp:sim-{k}", "marketTypeName": f"Trh {k}", "order": k}
+                               for k in range(4)])
         self.calls["other"] += 1
         return _Resp(404)
 
@@ -405,10 +414,17 @@ def simulate(policy: str, hours: float = 3.0, seed: int = 1, rate_scale: float =
         fresh = T0 if first_cover is None else mark  # prvé pokrytie: stačí akýkoľvek detail, aj spred posunu `mark`
         pending = cohort = 0                       # ponuka sveta pri `mark` (cohort) a z nej ešte bez detailu od `fresh`
         # Meria sa voči celej ponuke sveta, nie len zápasom, ktoré planner už pozná (neobjavené = nepokryté).
+        ov_ages = {b: [] for b in BAND_NAMES}         # vek hlavných trhov z overview kanála (st.overview_at)
+        mm_ages = {b: [] for b in BAND_NAMES}         # vek hlavných trhov z ľubovoľného kanála (detail ich nesie tiež)
         for fid, fx in world.fixtures.items():
             if not world.visible(fx, t):
                 continue
             st = eng._fixtures.get(fid)
+            if st is not None and st.overview_at is not None:
+                ov_ages[BAND_NAMES[band_of((fx.start - t) / 3600.0)]].append(t - st.overview_at)
+            if st is not None and (st.detail_at is not None or st.overview_at is not None):
+                mm_ages[BAND_NAMES[band_of((fx.start - t) / 3600.0)]].append(
+                    t - max(st.detail_at or 0.0, st.overview_at or 0.0))
             eligible += 1
             done = st is not None and st.detail_at is not None
             if fx.created <= mark:
@@ -448,7 +464,10 @@ def simulate(policy: str, hours: float = 3.0, seed: int = 1, rate_scale: float =
             "stale_weighted_pct": round(100.0 * weight_stale / weight, 2) if weight else None,
             "unusable": unusable, "oldest_gap": round(oldest_gap, 1),
             "bands": {b: {"n": len(v), "age_p50": _pct(v, 50), "age_p95": _pct(v, 95),
-                          "stale_pct": round(100.0 * stale[b] / len(v), 2) if v else None}
+                          "stale_pct": round(100.0 * stale[b] / len(v), 2) if v else None,
+                          "ov_age_p50": _pct(ov_ages[b], 50), "ov_age_p95": _pct(ov_ages[b], 95),
+                          "ov_n": len(ov_ages[b]),
+                          "mm_age_p50": _pct(mm_ages[b], 50), "mm_age_p95": _pct(mm_ages[b], 95)}
                       for b, v in ages.items()},
         })
 
@@ -529,7 +548,7 @@ def _steady(tail: list[dict]) -> dict:
     bands = {}
     for b in BAND_NAMES:
         rows = [s["bands"][b] for s in tail]
-        bands[b] = {k: avg(k, rows) for k in ("n", "age_p50", "age_p95", "stale_pct")}
+        bands[b] = {k: avg(k, rows) for k in ("n", "age_p50", "age_p95", "stale_pct", "ov_age_p50", "ov_age_p95", "ov_n", "mm_age_p50", "mm_age_p95")}
     return {"age_p50": avg("age_p50"), "age_p95": avg("age_p95"), "age_max": avg("age_max"),
             "stale_pct": avg("stale_pct"), "stale_weighted_pct": avg("stale_weighted_pct"),
             "unusable": avg("unusable"), "oldest_gap": max(s["oldest_gap"] for s in tail), "bands": bands}

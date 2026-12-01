@@ -108,6 +108,10 @@ FORTUNA_WORKERS = int(os.getenv("FORTUNA_WORKERS", "2"))       # max. súbežný
 FORTUNA_OVERVIEW_BATCH = int(os.getenv("FORTUNA_OVERVIEW_BATCH", "2"))
 # balanced + detail, dávka >= 5: hlavné trhy všetkých zápasov sa navyše obnovujú dávkovým prehľadom
 FORTUNA_OVERVIEW_REFRESH = os.getenv("FORTUNA_OVERVIEW_REFRESH", "1") == "1"
+# typovaný vedľajší kanál: dávka prehľadu hlavných trhov (overené 10/20/50) a strop počtu typov v marketTypeIds
+FORTUNA_SIDE_BATCH = int(os.getenv("FORTUNA_SIDE_BATCH", "50"))
+FORTUNA_SIDE_TYPE_CAP = int(os.getenv("FORTUNA_SIDE_TYPE_CAP", "64"))
+FORTUNA_CODEBOOK_TTL = int(os.getenv("FORTUNA_CODEBOOK_TTL", "21600"))    # obnova codebooku overview typov (s)
 FORTUNA_ADAPTIVE = os.getenv("FORTUNA_ADAPTIVE", "0") == "1"   # interval detailu podľa rýchlosti zmien (0.5×–2×)
 FORTUNA_CYCLE_SEC = int(os.getenv("FORTUNA_CYCLE_SEC", "120"))          # okno priebežného plánovača
 # Kurz platí najviac FORTUNA_MAX_AGE_FACTOR × očakávaný interval obnovy daného zápasu

@@ -966,6 +966,7 @@ class View:
     markets_endpoint: str | None = "detail"
     detail_at: float | None = None
     overview_at: float | None = None
+    detail_ids: frozenset = frozenset()
 
 
 def hockey_view(received_at: float, at: float = NOW, endpoint: str = "detail") -> View:

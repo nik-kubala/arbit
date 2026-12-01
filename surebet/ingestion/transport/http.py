@@ -11,7 +11,10 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
 - výsledok vždy `Result`: úspech s dátami (aj prázdny zoznam) je iné než zlyhanie,
 - 429/503: rešpektuje Retry-After (sekundy aj HTTP dátum), inak exponenciálny backoff s jitterom,
 - 401/403/407 a explicitná HTTP výzva (`CF-Mitigated: challenge`): fail closed, zdroj sa do reštartu nepýta,
-- natívna serverová jednotka s `SUREBET_NATIVE_STOP_FILE`: 401/403/407/429/výzva zastavia zdroj aj po reštarte,
+- `redirects=False` (API, ktoré nikdy legitímne nepresmerováva): 3xx je brána prístupu (napr. presmerovanie
+  na offline/údržbu len pre našu IP) a správa sa ako 401/403 – fail closed, presmerovanie sa nesleduje,
+- natívna serverová jednotka s `SUREBET_NATIVE_STOP_FILE`: 401/403/407/429/výzva (aj 3xx pri `redirects=False`)
+  zastavia zdroj aj po reštarte,
 - adaptívne tempo (`transport/rate.py`): bez explicitného envelope sa nezvyšuje (latencia ho môže spomaliť);
   s ním rastie len pri zdravých tlakových oknách a spomaľuje pri chybách/latencii, stav a backoff ukladá podľa zdroja a pruhu,
 - pauza sa kontroluje aj po čakaní v limiteri (požiadavky čakajúce vo fronte po 429 už neodídu),
@@ -25,6 +28,7 @@ import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 from collections import Counter, deque
@@ -32,6 +36,7 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -47,6 +52,27 @@ BACKOFF_FLOOR = 0.1           # najmenší interval po spomalení, aj keď je mi
 METRIC_SAMPLES = 8192         # posledné požiadavky pre metriky (ohraničená pamäť)
 DISCOVERY_ENDPOINTS = frozenset(("categories", "events", "sports", "tournaments", "session", "discovery",
                                  "sports_tree"))
+_TOKENISH = re.compile(rb"[A-Za-z0-9+/=_-]{24,}")    # tokeny/base64 sa do logu nedostanú
+_TITLE = re.compile(rb"<title[^>]*>([^<]{0,120})", re.I)
+
+
+def _where(url: str | None) -> str:
+    """Host a cesta bez dotazu (query môže niesť tajné hodnoty)."""
+    u = urlsplit(url or "")
+    return f"{u.netloc}{u.path}" or "-"
+
+
+def body_hint(r, body: bytes, e: Exception) -> str:
+    """Krátky bezpečný popis tela, ktoré nie je JSON: typ, kódovanie, presmerovanie, titulok, začiatok tela."""
+    headers = getattr(r, "headers", None) or {}
+    head = _TOKENISH.sub(b"~", body[:120])
+    hops = " ".join(f"{h.status_code}" for h in getattr(r, "history", None) or ())
+    title = _TITLE.search(body[:65536])
+    return (f"({headers.get('Content-Type') or '-'}, {headers.get('Content-Encoding') or 'identity'}, "
+            f"{type(e).__name__}: {str(e)[:80]}, "
+            + (f"presmerovanie {hops} -> {_where(getattr(r, 'url', None))}, " if hops else "")
+            + (f"titulok {_TOKENISH.sub(b'~', title.group(1).strip())!r}, " if title else "")
+            + f"začiatok {head!r})")
 
 
 @dataclass(frozen=True)
@@ -105,9 +131,11 @@ class PoliteHTTP:
                  max_in_flight: int = 4, max_bytes: int = 16 * 2**20, max_interval: float = 8.0,
                  adaptive: bool = True, rate_initial_rps: float | None = None,
                  rate_adaptive_ceiling_rps: float | None = None, rate_hard_max_rps: float | None = None,
-                 rate_window_sec: float | None = None, rate_state: str | Path | None = None):
+                 rate_window_sec: float | None = None, rate_state: str | Path | None = None,
+                 redirects: bool = True):
         self.base, self.name = base.rstrip("/"), name
         self.min_interval, self.lane, self.timeout, self.block_pause = min_interval, lane, timeout, block_pause
+        self._redirects = {} if redirects else {"allow_redirects": False}   # False: 3xx = brána prístupu, fail closed
         self.max_in_flight = max(1, int(max_in_flight))
         self.max_bytes, self.adaptive = max_bytes, adaptive
         self.max_interval = max(max_interval, min_interval)
@@ -277,12 +305,13 @@ class PoliteHTTP:
     # ------------------------------------------------------------------ požiadavka
     def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
         return self._request(endpoint, lambda: self.session.get(self.base + path, params=params,
-                                                                timeout=self.timeout, stream=True))
+                                                                timeout=self.timeout, stream=True, **self._redirects))
 
     def post(self, path: str, body: Any, endpoint: str = "other", headers: dict | None = None) -> Result:
         """POST s JSON telom (API, ktoré čítanie ponuky robí POSTom); rovnaké limity, pauzy a stropy ako get()."""
         return self._request(endpoint, lambda: self.session.post(self.base + path, json=body, headers=headers,
-                                                                 timeout=self.timeout, stream=True))
+                                                                 timeout=self.timeout, stream=True,
+                                                                 **self._redirects))
 
     def _request(self, endpoint: str, send) -> Result:
         now = self.clock()
@@ -350,14 +379,17 @@ class PoliteHTTP:
             self._record(endpoint, "not_found", started, finished, 0, 0, status)
             self.rate.observe(started, "other", kind, demand)
             return Result(False, status, None, "not_found", finished - started, started, finished)
-        if status in (401, 403, 407, 429) and self._stop_file is not None:
-            self._stop_access(f"HTTP {status}")
+        # API s redirects=False legitímne nepresmerováva: 3xx (offline/údržba len pre túto IP) = brána prístupu
+        gate = bool(self._redirects) and 300 <= status < 400
+        where = f" presmerovanie -> {_where(headers.get('Location'))}" if gate else ""
+        if (gate or status in (401, 403, 407, 429)) and self._stop_file is not None:
+            self._stop_access(f"HTTP {status}{where}")
             self._record(endpoint, "blocked", started, finished, 0, 0, status)
             self.rate.observe(started, "restricted", kind, demand)
             return Result(False, status, None, "blocked", finished - started, started, finished)
-        if status in (401, 403, 407):        # odmietnutie prístupu = fail closed, žiadne ďalšie pokusy
-            self.last_error = f"blocked {status}"
-            self.pause_reason = f"HTTP {status} – zastavené"
+        if gate or status in (401, 403, 407):  # odmietnutie prístupu = fail closed, žiadne ďalšie pokusy
+            self.last_error = f"blocked {status}{where}"
+            self.pause_reason = f"HTTP {status}{where} – zastavené"
             self._terminal = True
             self._record(endpoint, "blocked", started, finished, 0, 0, status)
             self.rate.observe(started, "restricted", kind, demand)
@@ -398,9 +430,9 @@ class PoliteHTTP:
                 return Result(False, 200, None, "too_large", finished - started, started, finished, wire, body_len)
             try:
                 data = json.loads(body)
-            except ValueError:
-                return self._fail(endpoint, 200, "invalid_json", started, wire=wire, body=body_len,
-                                  kind=kind, demand=demand)
+            except ValueError as e:
+                return self._fail(endpoint, 200, "invalid_json", started, body_hint(r, body, e), wire=wire,
+                                  body=body_len, kind=kind, demand=demand)
         else:                                       # injektovaná testovacia session bez streamovania
             try:
                 data = r.json()

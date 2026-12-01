@@ -33,10 +33,29 @@ Zbiera všetky športy, PRE-MATCH aj LIVE zápasy a všetky trhy/výsledky z ver
    - **detail** `fixture/{id}/markets` – všetky trhy zápasu, nahradí celú sadu (PRE-MATCH overené: 166, 214
      aj 1 704 trhov); pri 404/neplatnej odpovedi automatický prechod na prehľad,
    - **prehľad** `fixtures/markets/overview?fixtureIds=a,b,…` – hlavné trhy viacerých zápasov jednou
-     požiadavkou (`FORTUNA_OVERVIEW_BATCH`). Popri detailoch beží až od dávky 5 (pri dávke 2 a preťažení
-     bench ukázal horšiu čerstvosť). Je autoritatívny pre trhy z prehľadu a pre jednočiarové typy,
-     ktoré prehľad pozná (zmena čiary = nové ID, chýbajúci trh hneď zmizne); ostatné trhy z detailu
-     ostanú so svojím časom a vypadnú vekom. Starší detail neprepíše novší prehľad.
+     požiadavkou (`FORTUNA_OVERVIEW_BATCH`). Ako hlavný kanál (mód overview / fallback po 404 detailu)
+     je autoritatívny pre trhy z prehľadu a pre jednočiarové typy, ktoré prehľad pozná (zmena čiary
+     = nové ID, chýbajúci trh hneď zmizne); ostatné trhy z detailu ostanú so svojím časom a vypadnú
+     vekom. Starší detail neprepíše novší prehľad.
+   - **typovaný vedľajší prehľad** `fixtures/markets/overview?fixtureIds=…&marketTypeIds=…` – popri
+     detailoch (`FORTUNA_SIDE_BATCH`, overené dávky 10/20/50 na webe) žiadané len typy z codebooku
+     `GET /offer/markets/api/v1_0/codebook/sport/{sportId}/overview-market-types?timeFilter=all`
+     (štruktúrna úloha na šport s PREMATCH zápasom, obnova `FORTUNA_CODEBOOK_TTL` 6 h; futbal 13 typov,
+     hokej 12, tenis 8). `marketTypeIds` je zoradená únia typov športov dávky, najviac
+     `FORTUNA_SIDE_TYPE_CAP` (64) typov – zápas, ktorého šport by strop prekročil, sa do dávky nepridá
+     a bez úspešného codebooku vedľajší kanál nemá (detail beží ďalej, zlyhanie nerozbije cyklus).
+     Zlúčenie je **aditívne**: nahradia sa len vrátené trhy podľa ID (kurzy, výsledky, čas = koniec
+     odpovede, endpoint overview), chýbajúci trh sa nikdy nemaže – typovaný prehľad má na zápas
+     deterministický strop (~3 línie na typ), takže absencia nič nehovorí. Fixture-level `markets_at`
+     (čas detailu) ani `detail_at` sa vedľajším kanálom neobnovujú: export a úplnosť stále viažu detail,
+     obnovené trhy nesú vlastný čas a `max_age` = 2 × max(60 s, interval prehľadu ich pásma); trh, ktorý
+     bol aj v poslednom detaile (`FixtureView.detail_ids`), nikdy neexpiruje skôr než po tomto detaile
+     (`adapter._map_prematch`) – žiadny limit sa tým nepredlžuje.
+     Simulácia ustáleného stavu (`schedsim --bands 67,285,198,1114 --hours 4`, posledná hodina, 4 req/s):
+     hlavné trhy (min detail/side) p50/p95 13,1/25,5 s v pásme <1 h, 26/50 s 1–6 h, 70/142 s 6–24 h
+     a 242/462 s >24 h namiesto 46/88, 104/195, 232/434 a 465/881 s pôvodného detailu (53342a8);
+     detailové veky sú o ~5 % horšie (380/912 vs 362/867 s; side kanál ~0,15 req/s, −4,9 % detailov).
+     Produkčné meranie: `surebet/bookmakers/fortuna/VERIFICATION.md`, 30. 11. 2026.
    Ak dávka vynechá zápas, ten sa hneď overí samostatne; dávka sa zmenší na polovicu, len keď samostatná
    požiadavka zápas vráti (zmiznutý zápas dávku nezmenší, spustí obnovu zoznamu turnaja).
 5. Plánovač (`run_cycle`): trvalý pool `FORTUNA_WORKERS` vlákien, posuvné okno bez bariér, jedna fronta
@@ -163,7 +182,8 @@ Overené na reálnom webe (HAR z 12. 11. 2026, `fixtures/detail_1xn-022.json`, `
 - frontend nemá hromadný endpoint úplných detailov (iba `fixture/{id}/markets`).
 
 Neoverené (vyžaduje reálny web alebo nový HAR):
-- maximálna veľkosť dávky prehľadu (overené len 2 ID; pri vynechanom zápase sa dávka sama zmenší),
+- maximálna veľkosť dávky prehľadu (30. 11. overené 10/20/50 ID bez rozdielu voči jednotlivým volaniam;
+  50 ID + 64 typov naraz nie; pri vynechanom zápase sa dávka sama zmenší),
 - bezpečná súbežnosť a rýchlosť REST (bez hlavičiek limitov; postupné meranie R9),
 - kapacita WebSocketu (počet odberov `market.*` na spojenie, R10), správanie heartbeatov servera pri tichu,
 - ID typov trhov a pravidlá vyhodnotenia mimo hokeja (futbal/tenis/basketbal/st. tenis: názov z produkcie),
