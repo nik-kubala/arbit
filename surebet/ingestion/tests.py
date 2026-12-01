@@ -2064,6 +2064,9 @@ def test_http_traffic_counts_socket_bytes() -> None:
         assert r2.ok and r2.bytes_wire == len(packed), r2
         r3 = h.get("/missing", endpoint="detail")
         assert r3.status == 404 and not r3.ok
+        deadline = time.monotonic() + 5             # server zapíše počty až po odoslaní odpovede (iné vlákno)
+        while len(seen) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
         t = h.traffic()
         c, ep = t["c"], t["endpoints"]
         read = {p: v[0] for p, v in seen.items()}
