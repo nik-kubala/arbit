@@ -1979,6 +1979,115 @@ def test_http_adaptive_store_rejects_malformed_and_hard_bound() -> None:
         assert abs(1.0 / tight.interval - rate["current_rps"]) < 1e-9
 
 
+def test_http_traffic_counts_socket_bytes() -> None:
+    """Prenos sa meria na socketovom čítači: chunked gzip (urllib3 tell() = 0), Content-Length, POST telo,
+    neprečítané telo 404 a odmietnuté spojenie. Počty sa porovnávajú s bajtmi, ktoré server naozaj zapísal/prečítal."""
+    import gzip
+    import io
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from .transport.http import PoliteHTTP
+
+    payload = json.dumps({"rows": [{"id": i, "name": f"Zápas {i}"} for i in range(400)]}).encode()
+    packed = gzip.compress(payload)
+    seen = {}
+
+    class Count:
+        def __init__(self, f):
+            self.f, self.n = f, 0
+
+        def write(self, b):
+            self.n += len(b)
+            return self.f.write(b)
+
+        def readline(self, *a):
+            b = self.f.readline(*a)
+            self.n += len(b)
+            return b
+
+        def read(self, *a):
+            b = self.f.read(*a)
+            self.n += len(b)
+            return b
+
+        def __getattr__(self, name):
+            return getattr(self.f, name)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def setup(self):
+            super().setup()
+            self.rfile, self.wfile = Count(self.rfile), Count(self.wfile)
+
+        def handle_one_request(self):
+            self.rfile.n = self.wfile.n = 0
+            super().handle_one_request()
+            if self.raw_requestline:
+                seen[self.path.split("?")[0]] = (self.rfile.n, self.wfile.n)
+
+        def do_GET(self):
+            if self.path.startswith("/chunked"):
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for i in range(0, len(packed), 700):
+                    part = packed[i:i + 700]
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+                self.wfile.write(b"0\r\n\r\n")
+            elif self.path.startswith("/missing"):
+                self.send_response(404)
+                self.send_header("Content-Length", "4")
+                self.end_headers()
+                self.wfile.write(b"nope")
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(packed)))
+            self.end_headers()
+            self.wfile.write(packed)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.handle_error = lambda *a: None       # klient po 404 zatvorí spojenie bez čítania tela (očakávané)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        h = PoliteHTTP(f"http://127.0.0.1:{server.server_port}", {"User-Agent": "test"}, "traffic",
+                       min_interval=0, rate_wait=lambda *_: None)
+        r1 = h.get("/chunked", params={"q": "x"}, endpoint="list")
+        assert r1.ok and r1.bytes_body == len(payload) and r1.bytes_wire > len(packed), r1
+        r2 = h.post("/detail", {"id": 1}, endpoint="detail")
+        assert r2.ok and r2.bytes_wire == len(packed), r2
+        r3 = h.get("/missing", endpoint="detail")
+        assert r3.status == 404 and not r3.ok
+        t = h.traffic()
+        c, ep = t["c"], t["endpoints"]
+        read = {p: v[0] for p, v in seen.items()}
+        wrote = {p: v[1] for p, v in seen.items()}
+        assert c["requests"] == 3 and c["failed"] == 1, c
+        assert ep["list"]["rx"] == wrote["/chunked"] and ep["list"]["tx"] == read["/chunked"], (ep, seen)
+        assert ep["detail"]["tx"] == read["/detail"] + read["/missing"], (ep, seen)
+        # 404: hlavičky áno, telo sa nečíta (zostane ako deklarované `unread`, nie ako prijaté bajty)
+        assert c["failed_rx"] == wrote["/missing"] - 4 and c["unread"] == 4, (c, seen)
+        assert c["rx"] == wrote["/chunked"] + wrote["/detail"] + wrote["/missing"] - 4, (c, seen)
+        assert c["body"] == 2 * len(payload) and c["body_wire"] == r1.bytes_wire + len(packed), c
+        assert t["schema"] == "surebet-traffic/1" and t["epoch"] and "unmeasured" not in c
+        assert h.stats()["traffic"]["c"] == c and h.stats()["bytes_wire"] == r1.bytes_wire + len(packed)
+    finally:
+        server.shutdown()
+        server.server_close()
+    dead = PoliteHTTP(f"http://127.0.0.1:{server.server_port}", {}, "traffic-dead", min_interval=0,
+                      rate_wait=lambda *_: None, timeout=2)
+    assert dead.get("/x").error == "connection"
+    c = dead.traffic()["c"]
+    assert (c["requests"], c["failed"], c["unmeasured"], c.get("rx", 0)) == (1, 1, 1, 0), c
+    assert PoliteHTTP("http://x", {}, "e").traffic()["epoch"] != dead.traffic()["epoch"]
+
+
 def run() -> None:
     status_file = runtime.STATUS_FILE
     with tempfile.TemporaryDirectory() as tmp:

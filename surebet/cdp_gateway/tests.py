@@ -134,6 +134,31 @@ def test_status_uses_observation_time() -> None:
         assert st["collector_state"]["rps"] == 0.75
 
 
+def test_traffic_marker() -> None:
+    """Počítadlá prenosu: najnovšie na automat, nie sú kontaktom zberača ani položkou, aux aj Bet365 zvlášť."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = _fake_module("tipsport", ("tipsport.sk",))
+        gw = Gateway(["tipsport"], tmp, clock=clock, lock_dir="", modules={"tipsport": mod})
+        snap = lambda rx: {"schema": "surebet-traffic/1", "c": {"rx": rx}}
+        items = [{"url": "https://www.tipsport.sk/__surebet_traffic", "data": snap(5), "captured_at": clock.t - 10},
+                 {"url": "https://www.tipsport.sk/__surebet_traffic", "data": snap(3), "captured_at": clock.t - 20},
+                 {"url": "https://www.chance.sk/__surebet_traffic", "data": snap(7), "captured_at": clock.t},
+                 {"url": "https://www.bet365.com/__surebet_traffic", "data": snap(9), "captured_at": clock.t}]
+        assert gw.ingest(items, "prematch")["accepted"] == 4
+        assert gw.ingest([{**items[0], "data": snap(1)}], "lane2")["accepted"] == 1
+        st = gw.status()
+        site = st["sites"]["tipsport"]
+        assert site["traffic"] == {"prematch": snap(5), "lane2": snap(1)}, "staršie hlásenie neprepíše novšie"
+        assert site["contact_at"] is None and site["accepted"] == 0, "prenos nie je kontakt zberača ani dáta"
+        assert st["aux"]["chance"]["traffic"] == {"prematch": snap(7)}
+        assert st["telemetry"]["bet365_dom"]["traffic"] == {"prematch": snap(9)}
+        assert st["telemetry"]["bet365_dom"]["items"] == 0
+        for i in range(6):
+            gw.ingest([{**items[0], "captured_at": clock.t + i}], f"a{i}")
+        assert set(gw.status()["sites"]["tipsport"]["traffic"]) == {"a2", "a3", "a4", "a5"}
+
+
 def test_blocked_persists_and_operator_wins() -> None:
     clock = _Clock()
     with tempfile.TemporaryDirectory() as tmp:
@@ -569,6 +594,7 @@ def test_http_limits_and_denial_persistence() -> None:
 def run() -> None:
     test_routing_and_export()
     test_status_uses_observation_time()
+    test_traffic_marker()
     test_blocked_persists_and_operator_wins()
     test_silent_and_resync()
     test_chance_aux()

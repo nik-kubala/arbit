@@ -20,7 +20,10 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
 - pauza sa kontroluje aj po čakaní v limiteri (požiadavky čakajúce vo fronte po 429 už neodídu),
 - opakované 5xx/timeouty: krátka pauza s backoffom; jednotlivá požiadavka sa hneď neopakuje,
 - strop dekódovaného tela `max_bytes` (Result.error "too_large") a metriky: latencie p50/p95/p99, req/s,
-  MB/s (prenos aj telo), statusy, rozpracované požiadavky.
+  MB/s (prenos aj telo), statusy, rozpracované požiadavky,
+- `traffic()`: kumulatívne počítadlá prenosu (`TRAFFIC_SCHEMA`) od vzniku inštancie – bajty tela tak, ako ich
+  http.client číta zo socketu (pred dekompresiou, vrátane chunked rámcov), rekonštruované hlavičky odpovede,
+  odhad odoslanej požiadavky; neúspešné požiadavky zvlášť. TLS/TCP réžia ani neprečítané telá chýb sa nerátajú.
 """
 from __future__ import annotations
 
@@ -53,6 +56,8 @@ METRIC_SAMPLES = 8192         # posledné požiadavky pre metriky (ohraničená 
 DISCOVERY_ENDPOINTS = frozenset(("categories", "events", "sports", "tournaments", "session", "discovery",
                                  "sports_tree"))
 _TOKENISH = re.compile(rb"[A-Za-z0-9+/=_-]{24,}")    # tokeny/base64 sa do logu nedostanú
+TRAFFIC_SCHEMA = "surebet-traffic/1"   # spoločný tvar počítadiel prenosu (natívne zberače aj CDP automat)
+TRAFFIC_METHOD = "socket-read"         # bajty čítané zo socketového čítača odpovede, nie zo siete jadra
 _TITLE = re.compile(rb"<title[^>]*>([^<]{0,120})", re.I)
 
 
@@ -123,6 +128,74 @@ def percentiles(values: Iterable[float], qs: tuple[float, ...] = (50, 95, 99), d
     return out
 
 
+class _CountingReader:
+    """Obal socketového čítača odpovede: počíta bajty, ktoré http.client/urllib3 skutočne prečítali (telo pred
+    dekompresiou vrátane chunked rámcov). Stav pripojenia ani dáta nemení."""
+    __slots__ = ("_fp", "n")
+
+    def __init__(self, fp):
+        self._fp, self.n = fp, 0
+
+    def read(self, *a):
+        b = self._fp.read(*a)
+        self.n += len(b)
+        return b
+
+    def read1(self, *a):
+        b = self._fp.read1(*a)
+        self.n += len(b)
+        return b
+
+    def readline(self, *a):
+        b = self._fp.readline(*a)
+        self.n += len(b)
+        return b
+
+    def readinto(self, buf):
+        k = self._fp.readinto(buf)
+        self.n += k or 0
+        return k
+
+    def __getattr__(self, name):
+        return getattr(self._fp, name)
+
+
+def _meter(r) -> _CountingReader | None:
+    """Napojí počítadlo na socket odpovede (stream=True: telo ešte nie je prečítané). None = nemerateľné."""
+    inner = getattr(getattr(r, "raw", None), "_fp", None)
+    fp = getattr(inner, "fp", None)
+    if fp is None:
+        return None
+    meter = _CountingReader(fp)
+    inner.fp = meter
+    try:
+        r._sb_meter = meter
+    except AttributeError:
+        pass
+    return meter
+
+
+def _head_bytes(r) -> int:
+    """Veľkosť stavového riadku a hlavičiek odpovede (HTTP/1.1, rekonštrukcia z prijatých hodnôt)."""
+    orig = getattr(getattr(r, "raw", None), "_original_response", None)
+    msg = getattr(orig, "msg", None)
+    if orig is None or msg is None:
+        return 0
+    return len(f"HTTP/1.1 {orig.status} {orig.reason}\r\n") + 2 + sum(len(k) + len(v) + 4 for k, v in msg.items())
+
+
+def _request_bytes(req) -> int:
+    """Odhad odoslaných bajtov požiadavky: riadok, Host, hlavičky a telo (bez TLS/TCP réžie)."""
+    if req is None or not getattr(req, "url", None):
+        return 0
+    headers = getattr(req, "headers", None) or {}
+    n = len(f"{req.method} {req.path_url} HTTP/1.1\r\n") + 2 + sum(len(k) + len(str(v)) + 4 for k, v in headers.items())
+    if not any(k.lower() == "host" for k in headers):
+        n += len(f"Host: {urlsplit(req.url).netloc}\r\n")
+    body = getattr(req, "body", None)
+    return n + (len(body.encode()) if isinstance(body, str) else len(body) if isinstance(body, bytes) else 0)
+
+
 class PoliteHTTP:
     def __init__(self, base: str, headers: dict[str, str], name: str, min_interval: float = 0.5,
                  lane: str = "prematch", timeout: float = 15,
@@ -181,6 +254,9 @@ class PoliteHTTP:
         self._since = clock()
         # (finished_at, latencia s, wire, body, endpoint, výsledok, status)
         self._samples: deque = deque(maxlen=METRIC_SAMPLES)
+        self._epoch = os.urandom(6).hex()      # nová inštancia = nové počítadlá prenosu (Inspector vidí reset)
+        self._traffic: Counter = Counter()
+        self._traffic_ep: dict[str, Counter] = {}
 
     # ------------------------------------------------------------------ stav
     def paused(self) -> bool:
@@ -300,7 +376,41 @@ class PoliteHTTP:
                 "last_ok_at": self.last_ok_at or None, "last_error": self.last_error,
                 "consecutive_failures": self._fails, "bytes_wire": self.bytes_wire, "bytes_body": self.bytes_body,
                 "adaptive_rate": self.rate.snapshot({"pending": self._pending, "overdue": self._overdue}),
-                "metrics": self.metrics()}
+                "metrics": self.metrics(), "traffic": self.traffic()}
+
+    def traffic(self) -> dict:
+        """Kumulatívne počítadlá prenosu od vzniku inštancie (`epoch`); Inspector z nich počíta prírastky."""
+        with self._lock:
+            c = dict(self._traffic)
+            endpoints = {ep: dict(v) for ep, v in self._traffic_ep.items()}
+        return {"schema": TRAFFIC_SCHEMA, "method": TRAFFIC_METHOD, "epoch": self._epoch, "since": self._since,
+                "at": self.clock(), "c": c, "endpoints": endpoints}
+
+    def _count_traffic(self, endpoint: str, r, meter: _CountingReader | None, ok: bool, body: int) -> None:
+        """Jedna požiadavka do počítadiel prenosu (aj neúspešná). Každá odpoveď sa započíta práve raz."""
+        c = Counter(requests=1)
+        if r is None:                        # timeout/spojenie: odpoveď neprišla, odoslané bajty nevieme
+            c.update(failed=1, unmeasured=1)
+        else:
+            for hop in getattr(r, "history", None) or ():   # presmerovania prečítal requests ešte pred `send()`
+                c["requests"] += 1
+                c["tx"] += _request_bytes(getattr(hop, "request", None))
+                c["rx"] += _head_bytes(hop) + self._wire(hop, 0)
+            head, wire = _head_bytes(r), (meter.n if meter is not None else 0)
+            c["tx"] += _request_bytes(getattr(r, "request", None))
+            c["rx"] += head + wire
+            if meter is None and not head:
+                c["unmeasured"] += 1
+            if wire:
+                c.update(body_wire=wire, body=body)
+            if not ok:
+                c.update(failed=1, failed_rx=head + wire)
+                declared = str((getattr(r, "headers", None) or {}).get("Content-Length") or "")
+                if not wire and declared.isdigit():   # telo chyby sa nečíta; server ho poslal aj tak
+                    c["unread"] += int(declared)
+        with self._lock:
+            self._traffic.update(c)
+            self._traffic_ep.setdefault(endpoint, Counter()).update(c)
 
     # ------------------------------------------------------------------ požiadavka
     def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
@@ -345,12 +455,17 @@ class PoliteHTTP:
         try:
             r = send()
         except requests.Timeout:
+            self._count_traffic(endpoint, None, None, False, 0)
             return self._fail(endpoint, None, "timeout", started, kind=kind, demand=demand)
         except requests.RequestException as e:
+            self._count_traffic(endpoint, None, None, False, 0)
             return self._fail(endpoint, None, "connection", started, type(e).__name__, kind=kind, demand=demand)
+        meter, res = _meter(r), None
         try:
-            return self._handle(r, endpoint, started, kind, demand)
+            res = self._handle(r, endpoint, started, kind, demand)
+            return res
         finally:
+            self._count_traffic(endpoint, r, meter, bool(res and res.ok), res.bytes_body if res else 0)
             close = getattr(r, "close", None)
             if close is not None:
                 close()
@@ -466,6 +581,9 @@ class PoliteHTTP:
 
     @staticmethod
     def _wire(r, fallback: int) -> int:
+        meter = getattr(r, "_sb_meter", None)
+        if isinstance(meter, _CountingReader):   # urllib3 tell() pri chunked odpovedi vracia 0
+            return meter.n
         tell = getattr(getattr(r, "raw", None), "tell", None)
         try:
             return int(tell()) if tell is not None else fallback

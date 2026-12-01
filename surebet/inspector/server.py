@@ -14,12 +14,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .. import match_profiles
+from . import bandwidth
 from .arb import ArbSearch
 from .hub import Hub
 
 log = logging.getLogger("surebet.inspector")
 STATIC = Path(__file__).with_name("static")
 FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+         "/bandwidth.js": ("bandwidth.js", "text/javascript; charset=utf-8"),
          "/app.css": ("app.css", "text/css; charset=utf-8")}
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 SSE_WAIT_SEC = 15.0
@@ -132,6 +134,11 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if minutes not in (15, 60, 360, 1440):
                     return self._json(400, {"error": "minutes"})
                 return self._json(200, hub.quality_history(minutes))
+            if path == "/api/bandwidth":
+                rng = q.get("range", "24h")
+                if rng not in bandwidth.RANGES:
+                    return self._json(400, {"error": "range"})
+                return self._json(200, hub.bandwidth_view(rng))
             if path == "/api/host":
                 return self._json(200, hub.host_view())
             if path == "/api/stream":

@@ -7,7 +7,8 @@
 // od najstarších a počíta sa v `up.dropped`.
 import zlib from 'node:zlib';
 
-export function createQueue({api, now, say = () => {}, keep = 300, size = 30, bytes = 64 * 1024 * 1024}) {
+// `sent(items, sizeOf, wire, ok)`: po každom POSTe (aj neúspešnom) – meranie interného prenosu (traffic.mjs).
+export function createQueue({api, now, say = () => {}, keep = 300, size = 30, bytes = 64 * 1024 * 1024, sent = () => {}}) {
   const up = {queue: null, busy: false, last: 0, errors: 0, error: '', dropped: 0, bytes: 0};
   const sizes = new WeakMap();
   const sizeOf = item => {
@@ -46,8 +47,10 @@ export function createQueue({api, now, say = () => {}, keep = 300, size = 30, by
   // `dropped` = položky odmietnuté samy o sebe (413), `unsent` = položky, ktoré treba vrátiť do fronty (výpadok).
   async function deliver(items, dropped, unsent) {
     let r;
-    try { r = await api('/api/ingest', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Gzip': '1'}, body: gzip(items)}); }
-    catch (e) { unsent.push(...items); throw e; }
+    const body = gzip(items);
+    try { r = await api('/api/ingest', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Gzip': '1'}, body}); }
+    catch (e) { sent(items, sizeOf, body.length, false); unsent.push(...items); throw e; }
+    sent(items, sizeOf, body.length, r.ok);
     if (!r.ok && r.status !== 413) { unsent.push(...items); throw new Error('HTTP ' + r.status); }
     if (r.status !== 413) return;
     if (items.length === 1) { dropped.push(items[0]); return; }      // príliš veľká aj samotná položka

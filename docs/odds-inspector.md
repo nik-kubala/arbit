@@ -155,6 +155,9 @@ plus SQLite réžia). Pri dlhom rozsahu používa poslednú dostupnú vzorku v 3
 nie interpoláciu. Pri nedostatku voľného miesta sa nevytvárajú vzorky. Pred nasadením serverovej
 časti história nevzniká; starší server zobrazí iba porovnanie dostupných prevádzkových metrík.
 
+Sekcia **Prenos dát** ukazuje sieťový prenos zberačov po stávkovkách (natívne HTTP aj prehliadačové
+karty, 1 h až 30 dní); metódy merania, obmedzenia a úložisko sú v `docs/bandwidth-monitoring.md`.
+
 ## Uchovávanie dát
 
 | Čo | Limit |
@@ -166,6 +169,7 @@ nie interpoláciu. Pri nedostatku voľného miesta sa nevytvárajú vzorky. Pred
 | Odstránené zápasy, trhy a výbery | 30 min, max. 300 trhov na zápas |
 | Zmeny jedného zápasu v detaile | 200 na stránku, staršie z disku |
 | Zaniknuté arbitrážne príležitosti | 10 min, max. 200 |
+| Prenos dát zberačov | `collection-quality.sqlite`: minútové riadky 2 dni, 15-minútové 35 dní (≈ 0,8 MB na zdroj) |
 
 ### Ako sa skladajú dni a MB
 

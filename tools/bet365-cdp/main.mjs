@@ -7,14 +7,15 @@ import zlib from 'node:zlib';
 import {fileURLToPath} from 'node:url';
 import {closeTab, listTabs, newWindowTab, Session, Tab, version} from './cdp.mjs';
 import {Planner, StandalonePlanner, runLane} from './core.mjs';
-import {NikeCollector, NIKE_HOME} from './nike.mjs';
-import {DoxxCollector, DOXX_HOME} from './doxx.mjs';
-import {FortunaCollector, FORTUNA_HOME} from './fortuna.mjs';
-import {TipsportCollector, TIPSPORT_HOME} from './tipsport.mjs';
+import {NikeCollector, NIKE_HOME, NIKE_ORIGIN} from './nike.mjs';
+import {DoxxCollector, DOXX_HOME, DOXX_ORIGIN} from './doxx.mjs';
+import {FortunaCollector, FORTUNA_HOME, FORTUNA_ORIGIN} from './fortuna.mjs';
+import {TipsportCollector, TIPSPORT_HOME, TIPSPORT_ORIGIN} from './tipsport.mjs';
 import {TiposCollector, SITES as TIPOS_SITES, tokenOf} from './tipos.mjs';
-import {ChanceCollector, CHANCE_HOME} from './chance.mjs';
-import {StakeCollector, STAKE_HOME} from './stake.mjs';
+import {ChanceCollector, CHANCE_HOME, CHANCE_ORIGIN} from './chance.mjs';
+import {StakeCollector, STAKE_HOME, STAKE_ORIGIN} from './stake.mjs';
 import {createQueue} from './queue.mjs';
+import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
 import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, receiverBlocks} from './plan.mjs';
 import {rateDisabled} from './adaptive-rate.mjs';
 
@@ -105,7 +106,27 @@ async function api(pathname, init = {}) {
   return fetch(cfg.server + pathname, {...rest, headers: {'X-Ingest-Token': cfg.token, ...(cfg.name ? {'X-Surebet-Automat': cfg.name} : {}), ...(init.headers || {})}, signal: signal ? AbortSignal.any([signal, limit]) : limit});
 }
 // Fronta odosielania je v queue.mjs (rovnaké pravidlá pre všetky odpovede servera, vrátane 413 = príliš veľká dávka sa rozdelí).
-const {up, flush} = createQueue({api, now, say});
+// Interný prenos na bránu sa pripíše stránke položky (podiel gzip tela podľa veľkosti JSON položky).
+const {up, flush} = createQueue({api, now, say, sent: (items, sizeOf, wire, ok) => {
+  const total = items.reduce((n, i) => n + sizeOf(i), 0) || 1;
+  for (const i of items) {
+    const m = METERS.get(markerSite(i.url, i.via));
+    if (m) m.internal(ok ? 1 : 0, ok ? sizeOf(i) : 0, wire * sizeOf(i) / total);
+  }
+}});
+// Meranie prenosu vlastných kariet (traffic.mjs): jedno počítadlo na stránku, prežije výmenu karty, nový proces = nová epocha.
+const METERS = new Map();
+const ORIGINS = {bet365: 'https://www.bet365.com', nike: NIKE_ORIGIN, doxxbet: DOXX_ORIGIN, fortuna: FORTUNA_ORIGIN, tipsport: TIPSPORT_ORIGIN,
+  chance: CHANCE_ORIGIN, stake: STAKE_ORIGIN, tipos: TIPOS_SITES.tipos.origin, synottip: TIPOS_SITES.synottip.origin};
+const BET365_TABS = new Set(['fast', 'lists', 'detail3', 'detail4']);
+async function metered(name, tab) {
+  const site = BET365_TABS.has(name) ? 'bet365' : name;
+  if (!METERS.has(site)) METERS.set(site, createMeter({site, now}));
+  METERS.get(site).attach(tab.s);
+  await tab.s.send('Network.enable', NETWORK_PARAMS).catch(() => {});
+  return tab;
+}
+const sendTraffic = () => { for (const [site, m] of METERS) if (ORIGINS[site]) upload({url: ORIGINS[site] + '/__surebet_traffic', body: null, data: m.snapshot(), captured_at: now()}); };
 const LOG = path.join(DATA, 'visits.log');
 function log(e) {
   try { if (fs.statSync(LOG).size > 3e6) fs.renameSync(LOG, LOG + '.1'); } catch (_) {}
@@ -268,7 +289,7 @@ async function ownTabRaw(name) {
   }
   const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
   await tab.prepare();
-  return tab;
+  return metered(name, tab);
 }
 // Výmena karty za novú (uvoľnenie pamäte): najprv nové okno na pozadí, až potom sa staré zatvorí – Chrome nikdy neostane
 // bez okna automatu. Prihlásenie ostáva (rovnaký profil).
@@ -279,6 +300,7 @@ async function recycleTabRaw(name, old) {
   const t = await newWindowTab(cfg.base, true);
   const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
   await tab.prepare();
+  await metered(name, tab);
   st.tabs = {...(st.tabs || {}), [name]: t.id};
   fs.writeFileSync(STATE, JSON.stringify(st));
   try { old.s.close(); } catch (_) {}
@@ -485,7 +507,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
         const t = tokenOf(r.postData);
         if (t) { sess.tok = t.tok; sess.lang = t.lang; }
       });
-      await tab.s.send('Network.enable', {maxPostDataSize: 65536}).catch(() => {});
+      await tab.s.send('Network.enable', NETWORK_PARAMS).catch(() => {});      // rovnaké parametre ako meranie (metered)
       if (await tab.navigate(S.origin + '/', () => off(S.site) || d.paused()) === false) { try { tab.s.close(); } catch (_) {} continue; }      // aj po `Network.enable`
       await sleep(8000);                         // nech sa stránka najprv sama načíta
       const col = new TiposCollector({...d, evalAsync: e => tab.evaluateAsync(e, 30000), token: () => (sess.tok ? sess : null)});
@@ -505,7 +527,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'chance.mjs', 'stake.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'chance.mjs', 'stake.mjs'].map(f => path.join(HERE, f));
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
 // Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
@@ -554,6 +576,7 @@ async function main() {
   setInterval(flush, 250);
   if (b365) setInterval(() => heartbeat(planner), 9000);      // hlásenie „cdp“ uspí Bet365 automat v rozšírení – len keď Bet365 naozaj čítame
   if (b365 && RECEIVER) setInterval(pollReceiver, 5000);      // blokácie, ktoré vidí rozšírenie (receiver /status)
+  setInterval(sendTraffic, 30000);      // kumulatívne počítadlá prenosu kariet -> brána -> Inspector (história je tam)
   setInterval(() => {
     const l = stats.lanes, c = nike.collector, tc = tipsport.collector, s = cfg.standalone && b365 ? planner.stats() : null;
     const fc = fortuna.collector;

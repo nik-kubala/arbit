@@ -61,7 +61,8 @@ NATIVE = {"ifortuna.sk": "fortuna", "etipos.sk": "tipos"}           # vlastní n
 TELEMETRY = {"bet365.com": "bet365_dom", "365365104.com": "bet365_dom"}
 TELEMETRY_SITE = "bet365"      # DOM automatu Bet365 sa neexportuje, ale jeho odmietnutie prístupu sa ukladá trvalo
 AUX = {"chance.sk": ("chance", "tipsport")}                         # pomocný kanál -> stránka, ktorej slúži
-MARKERS = ("/__surebet_blocked", "/__surebet_state")
+MARKERS = ("/__surebet_blocked", "/__surebet_state", "/__surebet_traffic")
+MAX_TRAFFIC_AUTOMATS = 4        # počítadlá prenosu (traffic.mjs) na stránku a automat
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 
 
@@ -79,6 +80,21 @@ def _bounded(data: Any) -> Any:
             else {"_truncated": True}
     except (TypeError, ValueError):
         return {"_invalid": True}
+
+
+def _keep_traffic(store: dict, automat: str, at: float, data: Any) -> None:
+    """Najnovšie kumulatívne počítadlá prenosu automatu (história a prírastky sú v Inspectore)."""
+    if not isinstance(data, dict):
+        return
+    prev = store.get(automat)
+    if prev is None or prev[0] <= at:
+        store[automat] = (at, _bounded(data))
+    while len(store) > MAX_TRAFFIC_AUTOMATS:
+        del store[min(store, key=lambda k: store[k][0])]
+
+
+def _traffic_view(store: dict) -> dict:
+    return {a: d for a, (_, d) in store.items()}
 
 
 class StatesCorrupt(ValueError):
@@ -210,6 +226,7 @@ class _Site:
     last_accept_at: float | None = None
     collector_state: Any = None
     collector_state_at: float | None = None
+    traffic: dict = field(default_factory=dict)     # automat -> (captured_at, surebet-traffic/1)
     error: str | None = None
 
 
@@ -223,6 +240,7 @@ class _Aux:
     rejected: Counter = field(default_factory=Counter)
     collector_state: Any = None
     collector_state_at: float | None = None
+    traffic: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -394,6 +412,9 @@ class Gateway:
             return "aux_not_exported"
         if key := next((k for h, k in TELEMETRY.items() if _host_in(host, (h,))), None):
             t = self.telemetry.setdefault(key, {"items": 0, "last_at": None, "blocked": None})
+            if marker == "/__surebet_traffic":
+                _keep_traffic(t.setdefault("traffic", {}), automat, at, raw.get("data"))
+                return None
             t["items"] += 1
             t["last_at"] = now
             if marker == "/__surebet_blocked":       # odmietnutie Bet365 platí trvalo, ako pri stránkach brány
@@ -407,8 +428,12 @@ class Gateway:
         return "unrouted"
 
     def _marker(self, name: str, marker: str, data: Any, now: float, automat: str, at: float) -> str | None:
-        """`__surebet_blocked` zastaví stránku (trvalo), `__surebet_state` je len prevádzkový stav zberača."""
+        """`__surebet_blocked` zastaví stránku (trvalo), `__surebet_state` je len prevádzkový stav zberača,
+        `__surebet_traffic` kumulatívne počítadlá prenosu karty (nie je kontakt zberača – posiela sa aj pri vypnutej stránke)."""
         rec = self.sites.get(name) or self.aux[name]
+        if marker == "/__surebet_traffic":
+            _keep_traffic(rec.traffic, automat, at, data)
+            return None
         rec.contact_at = now
         if marker == "/__surebet_blocked":
             return None if self._block(name, data, automat) else "denial_not_persisted"
@@ -528,6 +553,7 @@ class Gateway:
                     "bookmaker": site.source.info.bookmaker, "state": state, "reason": reason,
                     "since": st["since"], "by": st["by"],
                     "collector_state": site.collector_state, "collector_state_at": site.collector_state_at,
+                    "traffic": _traffic_view(site.traffic),
                     "contact_at": site.contact_at, "accepted": site.accepted, "rejected": dict(site.rejected),
                     "last_accept_at": site.last_accept_at, "error": site.error,
                     "source": _source_summary(site.module.SOURCE, v, now), "package": _bounded(pkg)}
@@ -537,11 +563,13 @@ class Gateway:
                 aux[name] = {"parent": a.parent, "state": st["state"], "reason": st["reason"],
                              "since": st["since"], "contact_at": a.contact_at, "items": a.items,
                              "rejected": dict(a.rejected), "collector_state": a.collector_state,
-                             "collector_state_at": a.collector_state_at}
+                             "collector_state_at": a.collector_state_at, "traffic": _traffic_view(a.traffic)}
             return {"schema": SCHEMA, "role": "cdp-gateway", "at": now, "started_at": self.started_at,
                     "automats": {k: vars(a).copy() for k, a in self.automats.items()},
                     "sites": sites, "aux": aux, "disabled": self.disabled(),
-                    "telemetry": {k: {**t, "state": self.states.get(TELEMETRY_SITE)["state"],
+                    "telemetry": {k: {**{f: v for f, v in t.items() if f != "traffic"},
+                                      "traffic": _traffic_view(t.get("traffic") or {}),
+                                      "state": self.states.get(TELEMETRY_SITE)["state"],
                                       "reason": self.states.get(TELEMETRY_SITE)["reason"]}
                                   for k, t in self.telemetry.items()},
                     "unrouted": dict(self.unrouted)}

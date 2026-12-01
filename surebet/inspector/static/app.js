@@ -573,6 +573,7 @@ async function loadQuality() {
       S.quality.histLegacy = false;
       renderQuality();
       loadQualityHistory(false);
+      bwLoad();
     } else {
       // starší server bez d.quality nemá ani /api/quality/history – 404 sa neposiela vôbec
       S.quality.histLegacy = true;
@@ -631,6 +632,7 @@ function renderQualityView() {
       <div class="card"><h3 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">História kvality
         <span class="seg" id="qwin"></span><span class="note" style="margin-left:auto">15 min – 24 h · medzery sa nespájajú</span></h3>
         <div id="qhist"></div></div>
+      ${bwSection()}
     </div></div>`;
     $("#qbody").addEventListener("click", (e) => {
       const th = e.target.closest("[data-qsort]");
@@ -658,7 +660,10 @@ function renderQualityView() {
     });
   }
   renderQuality();
+  bwMount();
+  bwRender();
   loadQuality();
+  bwLoad();
 }
 
 function renderQuality() {

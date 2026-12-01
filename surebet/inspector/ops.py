@@ -19,6 +19,7 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 
 from .quality import native_inputs
+from . import bandwidth
 from . import rates as rate_metrics
 
 log = logging.getLogger("surebet.inspector")
@@ -89,7 +90,8 @@ def summarize(body) -> dict:
                           "since": _num(a.get("since")), "contact_at": _num(a.get("contact_at")),
                           "items": a.get("items"), "rejected": a.get("rejected") or {},
                           "collector_state": a.get("collector_state") or {},
-                          "collector_state_at": _num(a.get("collector_state_at"))}
+                          "collector_state_at": _num(a.get("collector_state_at")),
+                          "traffic": a.get("traffic") or {}}
     for name, s in (body.get("sites") or {}).items():
         if not isinstance(s, dict):
             continue
@@ -104,7 +106,7 @@ def summarize(body) -> dict:
                                        "state": src.get("state"), "reasons": list(src.get("reasons") or []),
                                        "age": _num(src.get("age")), "fixtures": src.get("fixtures") or 0,
                                        "markets": src.get("markets") or 0, "selections": src.get("selections") or 0},
-                            "package": s.get("package") or {}}
+                            "package": s.get("package") or {}, "traffic": s.get("traffic") or {}}
     out.update({"automats": automats, "sites": sites, "aux": aux,
                 "telemetry": body.get("telemetry") or {}, "unrouted": body.get("unrouted") or {}})
     return out
@@ -199,6 +201,8 @@ class OpsMonitor:
             summary = {"rates": entries, "truncated": cut}
             if collection:
                 summary.update(collection=collection, bookmaker=canonical)
+            if lanes := bandwidth.native(body, name):
+                summary["traffic"] = {"bookmaker": canonical, "lanes": lanes}
             row = {"name": name, "url": path, "reachable": True, "error": None, "last_ok": at,
                    "last_fetch_at": at, "summary": summary}
         except FileNotFoundError as e:          # zámerne zastavený/nespustený producent: očakávaný stav, bez varovania

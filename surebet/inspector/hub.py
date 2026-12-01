@@ -35,6 +35,7 @@ from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
 from ..ingestion.store import Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
+from . import bandwidth
 from . import rates as rate_metrics
 from . import quality
 from .quality_resources import ResourceSampler
@@ -272,6 +273,7 @@ class Hub:
         self._stop = threading.Event()
         self._started = False
         self._quality_history = quality.QualityHistory(self.history_dir)
+        self._traffic = bandwidth.TrafficHistory(self.history_dir)
         self._quality_resources = ResourceSampler()
         self._quality_thread = None
         self._quality_sample = None
@@ -944,10 +946,23 @@ class Hub:
         report = {"at": now, "rows": quality_rows, "resources": resources}
         if record:
             try:
-                if not self.min_free_mb or shutil.disk_usage(self.history_dir).free >= self.min_free_mb * 1024**2:
+                room = not self.min_free_mb or shutil.disk_usage(self.history_dir).free >= self.min_free_mb * 1024**2
+            except OSError:
+                log.exception("Nepodarilo sa zistiť voľné miesto pre históriu")
+                room = False
+            try:
+                if room:
                     self._quality_history.add(now, quality.history_point(report))
             except (OSError, ValueError, sqlite3.Error):
                 log.exception("Nepodarilo sa zapísať históriu kvality zberu")
+            try:                               # bez miesta sa prírastok nestratí: ďalší zápis ho rozloží (SPREAD)
+                if room:
+                    t, observations = time.perf_counter(), bandwidth.observe(rows)
+                    self._traffic.add(now, observations)
+                    self._traffic.cost = {"ms": round((time.perf_counter() - t) * 1000, 2),
+                                          "sources": len(observations)}
+            except (OSError, ValueError, sqlite3.Error):
+                log.exception("Nepodarilo sa zapísať históriu prenosu dát")
         return {"now": now, "ops": rows, "host": host, "collectors": collectors,
                 "bookmakers": sorted(ln.bookmaker for ln in lanes), "modes": modes,
                 "conflicts": conflicts, "ingestion": ingestion, "rates": entries, "quality": report}
@@ -1002,6 +1017,16 @@ class Hub:
 
     def quality_history(self, minutes):
         return self._quality_history.read(self._clock(), minutes)
+
+    def bandwidth_view(self, rng: str) -> dict:
+        """Prenos dát za obdobie; pokrytie = najväčší zdroj stávkovky v Inspectore (nie súčet prekrývajúcich sa)."""
+        coverage: dict[str, dict] = {}
+        for m in ((self._quality_sample or {}).get("modes") or {}).values():
+            if m.get("source"):
+                c = coverage.setdefault(m["bookmaker"], {"markets": 0, "selections": 0, "fixtures": 0})
+                for k in c:
+                    c[k] = max(c[k], m.get(k) or 0)
+        return self._traffic.read(self._clock(), rng, coverage)
 
     def _received(self, bookmaker: str, now: float) -> dict:
         """Čo dashboard naozaj prijal a zložil (nie tvrdenie o úplnosti ponuky stávkovky)."""
