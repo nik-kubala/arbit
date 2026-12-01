@@ -68,6 +68,10 @@ def test_deltas_restarts_gaps() -> None:
         week = h.read(T0 + 840, "7d")
         assert {s["id"]: s["totals"]["rx"] for s in week["sources"]} == {n: 3150, b: 300}, "štvrťhodiny = minúty"
         assert len(week["series"]) == 168 and week["step"] == 3600
+        six = {p["t"] - T0: p["books"]["FortunaSK"] for p in h.read(T0 + 840, "6h")["series"] if "FortunaSK" in p["books"]}
+        assert sum(p["net"] for p in six.values()) == 3150, six
+        # 5-min interval = OR príznakov svojich minút (reštart v 120 s / 780 s, rozloženie 180–780 s)
+        assert six[0]["flags"] == F_RESET | F_SPREAD and six[300]["flags"] == F_SPREAD and six[600]["flags"] == F_RESET | F_SPREAD, six
         late = h.read(T0 + 840 + 200, "1h")
         assert {s["id"]: s["state"] for s in late["sources"]} == {n: "missing", b: "missing"}
         assert all(s["rate"] is None for s in late["sources"])

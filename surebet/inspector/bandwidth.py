@@ -217,24 +217,25 @@ class TrafficHistory:
         end = (int(now // step) + 1) * step
         t0 = end - span
         n = span // step
+        # Súčty po intervaloch robí SQLite a vráti ich ako jeden JSON riadok: sqlite3 pustí GIL pri každom
+        # riadku a pri vyťaženom Inspectore (výpočet arbitráží) by 24 h po minútach trvalo desiatky sekúnd.
+        agg = ", ".join("MAX(flags & 1) | MAX(flags & 2)" if k == "flags" else f"MAX({k})" if k == "st"
+                        else f"SUM({k})" for k in self.COLS)
         with closing(sqlite3.connect(self.path, timeout=1)) as db:
-            rows = db.execute(f"SELECT slot, src, {', '.join(self.COLS)} FROM {table} WHERE slot >= ? AND slot < ?",
-                              (t0, end)).fetchall()
+            packed = db.execute(f"SELECT json_group_array(json(r)) FROM (SELECT json_array((slot - ?) / ?, src, {agg}) AS r "
+                                f"FROM {table} WHERE slot >= ? AND slot < ? GROUP BY (slot - ?) / ?, src)",
+                                (t0, step, t0, end, t0, step)).fetchone()[0]
             recent = db.execute(f"SELECT src, SUM(sec), SUM(rx + ws_rx) FROM traffic_min WHERE slot >= ? GROUP BY src",
                                 (int((now - RATE_SEC) // MINUTE) * MINUTE,)).fetchall()
         with self._lock:
             last = {s: dict(v) for s, v in self._last.items()}
             live = {s: v for s, v in self._live.items()}
         sources, buckets = {}, defaultdict(dict)
-        for slot, src, *vals in rows:
-            r = dict(zip(self.COLS, vals))
+        for i, src, *vals in json.loads(packed or "[]"):
+            b = buckets[i][src] = dict(zip(self.COLS, vals))
             tot = sources.setdefault(src, dict.fromkeys(self.COLS, 0))
             for k in self.COLS:
-                tot[k] = tot[k] | r[k] if k == "flags" else max(tot[k], r[k]) if k == "st" else tot[k] + r[k]
-            i = int((slot - t0) // step)
-            b = buckets[i].setdefault(src, dict.fromkeys(self.COLS, 0))
-            for k in self.COLS:
-                b[k] = b[k] | r[k] if k == "flags" else max(b[k], r[k]) if k == "st" else b[k] + r[k]
+                tot[k] = tot[k] | b[k] if k == "flags" else max(tot[k], b[k]) if k == "st" else tot[k] + b[k]
         rate = {src: (net / sec if sec >= MINUTE else None) for src, sec, net in recent}
         books: dict[str, dict] = {}
         out_sources = []
