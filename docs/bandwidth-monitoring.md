@@ -53,7 +53,8 @@ má riadky so stavom `stopped`/`paused`; graf ich kreslí prerušovanou čiarou.
 - Pri nedostatku miesta (`--min-free-mb`) sa vzorka nezapíše.
 - `GET /api/bandwidth?range=1h|6h|24h|7d|30d` → zdroje, súčty po stávkovkách, časový rad
   (krok 1 min / 5 min / 15 min / 1 h / 3 h), aktuálna rýchlosť (posledných 5 min), začiatok merania,
-  pokrytie výbermi z Kvality zberu, cena zápisu (`cost.ms`).
+  pokrytie výbermi z Kvality zberu, réžia zápisu poslednej vzorky (`cost.cpu_ms` = CPU vlákna,
+  `cost.ms` = trvanie vrátane čakania na disk a GIL).
 
 ## Čo UI ukazuje
 
@@ -73,3 +74,20 @@ má riadky so stavom `stopped`/`paused`; graf ich kreslí prerušovanou čiarou.
   lokálnemu serveru, gzip, POST, 404, prerušená odpoveď, WebSocket, výmena karty.
 - `surebet/cdp_gateway/tests.py::test_traffic_marker`, `surebet/inspector/tests_bandwidth.py`
   (rozdiely, reštarty, medzery, dvojité hlásenie, natívny súbor → `/api/bandwidth`).
+
+## Overenie v produkcii (proxmox2, 1. 12. 2026)
+
+Porovnanie s jadrovými TCP počítadlami (`ss -tinp`, `bytes_received`), 600 s, sokety vzorkované
+každú sekundu vrátane tých, ktoré sa počas okna zatvorili (TCP bajty obsahujú TLS rámce, merače nie):
+
+| Zdroj | Merač | Jadro TCP | Merač / jadro |
+|---|---|---|---|
+| Fortuna `socket-read` (8 soketov, 2 392 požiadaviek) | 11 830 010 B | 11 842 158 B | 0,999 |
+| Prehliadač `cdp-network` (12 soketov, všetky karty) | 175 112 596 B | 167 392 751 B | 1,046 |
+
+Natívny merač je presný na 0,1 % (rozdiel je TLS réžia). CDP merač prehliadača ukazuje približne
+o 5 % viac než jadro; príčina nie je potvrdená (kandidáti: krátke spojenia medzi sekundovými
+vzorkami jadra, účtovanie hlavičiek HTTP/2 v Chrome). UDP 443 (QUIC) sokety prehliadač nemal.
+
+Synottip v produkcii: 728,8 MB tiel zo siete → 729,3 MB po rozbalení za hodinu, teda bez
+kompresie HTTP (potvrdené meraním). Nike 14,3×, Stake 10,7×, Fortuna 14,3×.
