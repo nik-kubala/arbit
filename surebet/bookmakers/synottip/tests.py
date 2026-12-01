@@ -193,10 +193,11 @@ def page_item(rv: str, *, skip: int, top: int, page: int = 0, pass_: int = 1, ca
     return _item(LIST, json.dumps(body) if as_json else body, rv, at=at)
 
 
-def _filtered_page(rv: str, *, start_ms: int, end_ms: int, at: float, skip: int = 0) -> dict:
-    # Aj s metadátami starej plnej stránky nesmú hranice nikdy vytvoriť autoritatívnu dávku.
-    item = page_item(rv, skip=skip, top=2, pass_=9, at=at, as_json=False, games=[19])
-    item["body"].update(From=f"/Date({start_ms}+0100)/", To=f"/Date({end_ms}+0100)/")
+def _filtered_page(rv: str, *, start_ms: int, end_ms: int, at: float, skip: int = 0,
+                   top: int = 2, full_pass: int = 1, games: list[int] | None = None) -> dict:
+    item = page_item(rv, skip=skip, top=top, at=at, as_json=False, games=games)
+    item["body"].update(From=f"/Date({start_ms}+0100)/", To=f"/Date({end_ms}+0100)/",
+                        full_pass=str(full_pass))
     return item
 
 
@@ -576,10 +577,10 @@ def test_cdp_source_paged_pass_completes_and_removes_missing():
     src = CaptureSource(clock=lambda: t)
     assert src.accept(page_item(list_page([101, 102], 3), skip=0, top=2, page=0, pass_=7, at=t)) is None
     assert src.status()["passes"]["28"] == {"pass": "7", "pages": 1, "complete": None}
-    assert "football_full_pass" not in src.plan(t)
+    assert "full_pass" not in src.plan(t)
     assert src.accept(page_item(list_page([103], 3), skip=2, top=2, page=1, pass_=7, at=t + 1)) is None
     assert src.status()["passes"]["28"] == {"pass": "7", "pages": 2, "complete": True}
-    assert src.plan(t)["football_full_pass"] == "7"
+    assert src.plan(t)["full_pass"] == {"28": "7"}
     batch, = src.collect()
     assert sorted(f.id for f in batch.fixtures) == ["101", "102", "103"]
     assert batch.coverage.complete is True and batch.coverage.declared == {"fixtures": 3}
@@ -602,21 +603,23 @@ def test_filtered_pages_refresh_present_only_and_full_pass_still_removes():
     near, far, crossing = (_event_at(101, start), _event_at(102, end), _event_at(103, end + 1000))
     src = CaptureSource(clock=lambda: t + 60)
     full = list_page([], 3, bodies=[near, far, crossing], games=[19, 2629])
-    assert src.accept(page_item(full, skip=0, top=4, at=t, games=[19, 2629])) is None
+    assert src.accept(page_item(full, skip=0, top=4, at=t)) is None
     snap, = src.collect()
     full_pass = src.status()["passes"]
 
-    # Presunutý aj nový zápas vojdú do okna. Vzdialený a chýbajúci blízky sa nevymažú,
-    # nezdedia čerstvosť a zúžené AvailableGames neprepíše plný katalóg športu.
-    for skip, page in enumerate(([_event_at(103, end - 1)], [_event_at(104, start + 1)])):
-        rv = list_page([], 2, bodies=page, games=[19])
-        assert src.accept(_filtered_page(rv, start_ms=start, end_ms=end, at=t + 10 + skip, skip=skip)) is None
+    # Obe stránky sú nutné. Nový zápas vojde do okna; vzdialené sa nevymažú ani nezdedia čerstvosť.
+    for skip, page in enumerate(([near], [_event_at(104, start + 1)])):
+        rv = list_page([], 2, bodies=page)
+        assert src.accept(_filtered_page(rv, start_ms=start, end_ms=end, at=t + 10 + skip,
+                                         skip=skip, top=1)) is None
+        if not skip:
+            assert src.status()["fixtures"] == 3 and src._fixtures["101"].confirmed_at == t
     delta, = src.collect()
-    assert not delta.removed and not delta.confirmed
-    assert {fx.id: fx.start for fx in delta.fixtures} == {"103": (end - 1) / 1000, "104": (start + 1) / 1000}
+    assert not delta.removed
+    assert {fx.id: fx.start for fx in delta.fixtures if fx.id != "101"} == {"104": (start + 1) / 1000}
     assert delta.coverage.declared == snap.coverage.declared == {"fixtures": 3}
     assert src.status()["passes"] == full_pass
-    assert {src._fixtures[fid].confirmed_at for fid in ("101", "102")} == {t}
+    assert {src._fixtures[fid].confirmed_at for fid in ("102", "103")} == {t}
 
     full = list_page([], 2, bodies=[_event_at(103, end - 1), _event_at(104, start + 1)])
     assert src.accept(page_item(full, skip=0, top=3, at=t + 20, pass_=10)) is None
@@ -626,6 +629,37 @@ def test_filtered_pages_refresh_present_only_and_full_pass_still_removes():
     stale = list_page([], 1, bodies=[near])
     assert src.accept(_filtered_page(stale, start_ms=start, end_ms=end, at=t + 15)) is None
     assert src.status()["fixtures"] == 2
+
+
+def test_filtered_pages_all_categories_independent_and_full_pass_per_category():
+    t = _load(PREMATCH)["t"]
+    start = int(t * 1000)
+    end = start + 72 * 3600 * 1000
+    src = CaptureSource(clock=lambda: t + 60)
+    # plné kolá pre 28 aj 31: plan nesie full_pass pre každú zvlášť
+    assert src.accept(page_item(list_page([], 1, bodies=[_event_at(101, start)], sport_id=b"28"),
+                                skip=0, top=4, pass_=1, cat="28", at=t)) is None
+    assert src.accept(page_item(list_page([], 1, bodies=[_event_at(201, start)], sport_id=b"31"),
+                                skip=0, top=4, pass_=1, cat="31", at=t)) is None
+    assert src.plan(t)["full_pass"] == {"28": "1", "31": "1"}
+    snapshot, = src.collect()
+    assert {fx.id for fx in snapshot.fixtures} == {"101", "201"}
+    # filtrovaná stránka 31 obnoví len 31; 28 ostáva nedotknutý, žiadne removed
+    rv = _filtered_page(list_page([], 1, bodies=[_event_at(201, end - 1)], sport_id=b"31"),
+                        start_ms=start, end_ms=end, at=t + 10)
+    rv["body"]["CategoryID"] = "31"
+    assert src.accept(rv) is None
+    delta, = src.collect()
+    assert not delta.removed
+    assert {fx.id for fx in delta.fixtures} == {"201"}
+    assert {src._fixtures[fid].confirmed_at for fid in ("101",)} == {t}
+    # filtrovaná stránka pre kategóriu bez plného kola nesmie nič odstrániť a neplatí preto potvrdenie
+    fresh = CaptureSource(clock=lambda: t)
+    rv2 = _filtered_page(list_page([], 1, bodies=[_event_at(301, start + 1)], sport_id=b"31"),
+                         start_ms=start, end_ms=end, at=t)
+    rv2["body"]["CategoryID"] = "31"
+    assert fresh.accept(rv2) == "parse_error"
+    assert "full_pass" not in fresh.plan(t)
 
 
 def test_filtered_page_with_unverified_date_is_atomic():
@@ -657,27 +691,36 @@ def test_filtered_page_with_unverified_date_is_atomic():
     assert src.status()["fixtures"] == 0 and not src.status()["passes"]
 
 
-def test_filtered_page_uses_only_market_completeness_proof():
+def test_filtered_pass_rejects_missing_expected_ids_and_incomplete_markets():
     t = _load(PREMATCH)["t"]
     start = int(t * 1000)
     end = start + 72 * 3600 * 1000
     initial = _event_at(101, start + 7200000)
     src = CaptureSource(clock=lambda: t + 60)
     assert src.accept(page_item(list_page([], 1, bodies=[initial]), skip=0, top=4, at=t)) is None
-    snap, = src.collect()
-    original = snap.fixtures[0]
-    kept = {m.id for m in original.markets if m.type_id == "2629"}
-    assert kept
+    original, = src.collect()[0].fixtures
     reduced = event_types({m.type_id for m in original.markets} - {"2629"})
-    for offset, body in ((10, reduced), (20, _declare(reduced, len(original.markets) - len(kept))),
-                         (30, _event_bytes())):
-        page = list_page([], 1, bodies=[_event_at(101, start + 7200000, body)])
-        assert src.accept(_filtered_page(page, start_ms=start, end_ms=end, at=t + offset)) is None
+    assert len({m.type_id for m in original.markets}) > 1
+    for offset, fid, body in ((10, 104, _event_bytes()), (20, 101, reduced)):
+        page = list_page([], 1, bodies=[_event_at(fid, start + 7200000, body)])
+        assert src.accept(_filtered_page(page, start_ms=start + offset, end_ms=end + offset,
+                                        full_pass=offset // 10, at=t + offset)) == "parse_error"
         delta, = src.collect()
-        assert not delta.removed
-        fx, = delta.fixtures
-        assert {m.id: m.confirmed_at or fx.confirmed_at for m in fx.markets if m.id in kept} == (
-            dict.fromkeys(kept, t) if offset == 10 else {} if offset == 20 else dict.fromkeys(kept, t + 30))
+        assert not delta.removed and not delta.fixtures and not delta.confirmed
+        assert src._fixtures["101"] == original
+        retry_pass = offset // 10 + 1
+        assert src.accept(page_item(list_page([], 1, bodies=[initial]), skip=0, top=4,
+                                    pass_=retry_pass, at=t + offset + 1)) is None
+        src.collect()
+        original = src._fixtures["101"]
+    # Zmena deklarovaného, úplného trhu smie odstrániť tento trh; neprítomný zápas nie je autoritatívny.
+    kept = {m.id for m in original.markets if m.type_id == "2629"}
+    page = list_page([], 1, bodies=[_event_at(101, start + 7200000, _declare(reduced, len(original.markets) - len(kept)))])
+    assert src.accept(_filtered_page(page, start_ms=start + 30, end_ms=end + 30,
+                                    full_pass=3, at=t + 30)) is None
+    delta, = src.collect()
+    fx, = delta.fixtures
+    assert not delta.removed and {m.id for m in fx.markets} == {m.id for m in original.markets} - kept
 
 
 def test_cdp_source_paged_pass_incomplete_keeps_events():

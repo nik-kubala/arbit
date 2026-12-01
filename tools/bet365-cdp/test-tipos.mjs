@@ -536,8 +536,10 @@ for (const s of [403, 407, 429, 'challenge']) {
       await upload(item);
       if (!item.url.endsWith('/GetWebStandardEvents')) return;
       const meta = JSON.parse(item.body);
-      if (ack && meta.CategoryID === '28' && meta.Skip === 2 && meta.pass)
-        w.plan.football_full_pass = {synottip: String(meta.pass)};
+      if (ack && meta.CategoryID === '28' && meta.Skip === 2) {
+        if (meta.From) w.plan.filtered_pass = {synottip: {'28': [meta.full_pass, 'filtered']}};
+        else w.plan.full_pass = {synottip: {'28': String(meta.pass)}};
+      }
     };
     w.dropFinalAck = () => { ack = false; };
     return [w, new TiposCollector(w.d)];
@@ -567,6 +569,7 @@ for (const s of [403, 407, 429, 'challenge']) {
       const meta = sent(steady)[j];
       assert.equal(meta.From, pairs[j].From);
       assert.equal(meta.To, pairs[j].To);
+      assert.equal(meta.full_pass, String(sent(steady)[i - 1].pass));
       assert.ok(!('pass' in meta) && !('page' in meta) && !('Token' in meta));
     }
   }
@@ -618,14 +621,51 @@ for (const s of [403, 407, 429, 'challenge']) {
   await cutoff.step();
   assert.equal(slow.calls.at(-1).body.From, undefined);
 
-  // Konfigurácia nemôže rozšíriť experiment na žiadny ďalší podporovaný šport.
-  const others = [...SITE_SPORTS.synottip.filter(id => id !== 28), 179];
-  const [unproven, inventory] = football({synottip_f2_sports: others});
-  for (const id of others) {
-    await inventory.list(id);
-    await inventory.list(id);
-  }
+  // All-sport: opt-in na KAŽDÚ kategóriu, ktorá má vlastné potvrdené plné kolo (plán `full_pass.<cat>`).
+  const cats = [28, 31, 2, 5, 43];
+  const multiCfg = {synottip_sports: cats, synottip_f2_sports: cats, synottip_page_size: 2, synottip_rps: 1, synottip_max_pages: 3};
+  const [multi, mc] = (() => {
+    const w = world((_, body) => ({Result: 1, ReturnValue: listPage(0, 3, {ids: body.Skip ? [2] : [0, 1],
+      date: body.From ? Number(/\d+/.exec(body.From)[0]) + 3600e3 : undefined})}), {cfg: multiCfg});
+    w.d.site = SITES.synottip;
+    const upload = w.d.upload;
+    w.d.upload = async item => { await upload(item);
+      if (!item.url.endsWith('/GetWebStandardEvents')) return;
+      const meta = JSON.parse(item.body);
+      if (meta.Skip === 2 && meta.pass) (w.plan.full_pass ??= {}).synottip ??= {}, w.plan.full_pass.synottip[meta.CategoryID] = String(meta.pass);
+    };
+    return [w, new TiposCollector(w.d)];
+  })();
+  for (const id of cats) { await mc.list(id); multi.t += 47; await mc.list(id); }
+  const fromByCat = {};
+  for (const call of multi.calls) if (call.body.From) (fromByCat[call.body.CategoryID] ??= []).push(true);
+  assert.deepEqual(Object.keys(fromByCat).sort(), cats.map(String).sort(), 'filtered kolo prebehlo pre všetky opt-in kategórie');
+  // Kategória bez opt-in ostáva plná aj pri rovnakom kóde.
+  const [unproven, inventory] = football({synottip_f2_sports: [28], synottip_sports: [179]});
+  await inventory.list(179); unproven.t += 47; await inventory.list(179);
   assert.ok(unproven.calls.every(x => !x.body.From));
+
+  // HTTP 400 = server nepodporuje filter pre TÚTO kategóriu (nie prístupový zákaz): žiadny stop,
+  // najbližšie kolo plné, ostatné kategórie pokračujú filtrované.
+  const [bad400, c400] = football({}, b => b.From ? {denied: 400} : {});
+  await c400.list(28);
+  bad400.t += 47; await c400.list(28);
+  assert.ok(!c400.blocked() && c400.blockedUntil === 0, '400 nesmie spustiť 30-min stop');
+  assert.ok(c400.f2BadCat.has(28));
+  await c400.list(28);
+  assert.ok(bad400.calls.at(-1).body.From === undefined, 'po 400 ide plné kolo a kategória ostáva plná do reštartu');
+
+  // Brána odmietla všetky zmeny (napr. DetailCount alebo vynechaný známy zápas).
+  const [rejected, fallback] = football();
+  await fallback.list(28);
+  rejected.t += 47;
+  await fallback.list(28);
+  const proof = rejected.plan.filtered_pass.synottip['28'];
+  proof[1] = 'fallback';
+  rejected.t += fallback.listSec;
+  assert.deepEqual(fallback.next(), ['list', 28]);
+  await fallback.step();
+  assert.equal(rejected.calls.at(-1).body.From, undefined);
 
   for (const response of [
     body => ({ids: [0]}),                     // duplikát druhej strany

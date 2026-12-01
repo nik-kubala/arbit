@@ -75,33 +75,57 @@ Trvalosť je ohraničená: zápas začatý viac než 6 h pred najnovším captur
 (`removed`) a začaté zápasy sa neplánujú na detail (`cdp_source._prune`/`plan`; horizont = čas
 posledného capture, nie hodiny steny).
 
-### F2 – voliteľné filtrované kolo futbalu
+### F2 – voliteľné filtrované kolo pre všetky kategórie
 
-`synottip_f2_sports` v nastaveniach automatu je predvolene prázdne. Až po schválení pilotu
-nastavenie `[28]` povolí striedanie pre futbal. Ostatné športy ostávajú na plnom zbere aj vtedy,
-ak sa ich ID objaví v nastavení. Pred prvým filtrovaným kolom musí dobehnúť nezfiltrované
-kolo s konzistentnými počtami a jedinečnými ID. Brána musí potvrdiť presné ID tohto kola
-cez `football_full_pass` v existujúcom pláne; zaradenie uploadu do fronty nie je potvrdenie.
-Pri zníženom tempe pod počiatočné tempo, neúplnom kole alebo nedostatočnej odhadovanej rezerve do
-TTL 360 s nasleduje plné kolo. Rezerva sa kontroluje pred každou filtrovanou stránkou; pri blížiacom
-sa termíne dostane plné kolo prednosť pred ďalšou naplánovanou požiadavkou. Reštart začína plným
-kolom. Rozpočet, tempo, detailné požiadavky ani zásady prístupu sa nemenia.
+`synottip_f2_sports` v nastaveniach automatu je predvolene prázdne. Enable = pridať CategoryID do tabuľky;
+config sa číta len pri štarte automatu (jeden reštart automatu, bez reštartu prehliadača). Každá kategória
+sa strieda samostatne: futbal 28 je jediný šport s P1 dôkazom From/To (1. 12. 2026, jedna filtrovaná stránka
+24 h, 100 zápasov v okne / 0 mimo). Ostatné kategórie z katalógu (2 tenis, 5 basketbal, 30 kriket, 31 hokej,
+32 baseball, 33 austrálsky futbal, 34 rugby, 35 box, 36 MMA, 41 volejbal, 42 šípky, 43 stolný tenis, 44 futsal,
+45 americký futbal, 48 Formula 1, 52 plochá dráha, 53 snooker, 54 hádzaná, 59 golf, 60 biatlon, 63 vodné pólo,
+65, 66, 85 bandy, 97 e-športy, 138 šach, 215 eBasketbal) musia prejsť rovnakou kontrolou samostatne.
+Pokus nahrádza plánované kolo; nepridáva sondu mimo normálneho zberu.
 
-Všetky stránky filtrovaného kola používajú rovnaké okno `[začiatok kola, začiatok + 72 h)` v UTC;
-nie tri miestne kalendárne dni. Zmenené počty, duplicitné ID alebo prerušenie znamenajú ďalšie plné
-kolo; dátum mimo okna vypne filter športu do reštartu. Stránky, ktoré už prešli kontrolou, smú
-obnoviť iba skutočne prijaté zápasy. Nový alebo presunutý zápas sa objaví, keď ho vráti filtrované
-alebo najbližšie plné kolo. Pohyb hranice nemení existujúci záznam bez nového pozorovania.
+Pred prvým filtrovaným kolom danej kategórie musí dobehnúť jej vlastné nezfiltrované kolo s konzistentnými
+počtami a jedinečnými ID. Brána musí potvrdiť presné ID tohto kola pre TÚTO kategóriu cez `full_pass`
+v existujúcom pláne (`plan.full_pass.synottip[CategoryID]`); zaradenie uploadu do fronty nie je potvrdenie.
+Plán sa nedá zameniť medzi kategóriami: každá má vlastné potvrdenie a vlastný termín plného kola.
+Obnova po reštarte: stav je len v pamäti procesu, reštart začína plným kolom pre každú kategóriu.
 
-Upload filtrovaného zoznamu nesie skutočné `From`/`To`, nie `page`/`pass`. Brána pred ingestom
-overí okno, futbalový koreň a kladné jedinečné ID zápasov. Nepoužije filtrované počty na pokrytie, nikdy z neprítomnosti neodvodí odstránenie
-zápasu a neprijme oneskorenú stránku staršiu než posledné úplné kolo. Odstránenie jednotlivého trhu
-nahradeného úplným pozorovaním daného zápasu naďalej vyžaduje `DetailCount`. Chýbajúci nepotvrdený
-trh starne podľa pôvodného TTL; filter jeho platnosť nepredlžuje.
+Fallback signály (fail close, žiadne zvýšenie TTL ani limitov):
+- chýbajúce/discordantné `full_pass` pre túto kategóriu, neúplné kolo, prerušenie, diera v Skip,
+  zmena `UnpaginatedEventCount`, duplicitné ID, zápas mimo 72-hodinového okna, chýbajúci/neoveriteľný
+  `Date.Value`, neplatné ID, špatný koreň stromu (stromová kategória nesedí s CategoryID) → ďalšie kolo
+  plné; filtrovaná stránka, ktorá neprešla kontrolou, sa nikdy neposiela na bránu;
+- HTTP 400 na filtrované kolo = server filter pre TÚTO kategóriu nepodporuje: žiadny 30-min stop,
+  žiadny prístupový zákaz, kategória ostáva plná do reštartu (auto-clear by spôsobil ping-pong
+  plné/filtrované pokusy). Existujúci režim obnovy relácie pri 401 a STOP pri 403/407/429 či výzve sa nemenia;
+- znížené tempo pod počiatočné, nedostatočná rezerva do TTL 360 s pred každou filtrovanou stránkou → plné;
+- oneskorená filtrovaná stránka staršia než posledné úplné kolo kategórie sa ignoruje (nevzkriesi
+  odstránený zápas). Legitímne odstránenie/presun zápasu je dôvod pre plné kolo, nikdy pre filtrované mazanie.
 
-Pred pilotom musí byť táto brána nasadená skôr než zapnutie filtra v automate: staršia brána
-nerozpoznáva čiastočný rozsah. Pri návrate vypni filter pred návratom brány. Automat môže zdieľať
-proces s ďalšími zdrojmi; pilot vyžaduje vopred dohodnutý postup aktivácie a návratu.
+Brána drží filtrované stránky bokom, kým neprejdú všetky. Kontroluje rozsah trhov (`GameIds`), koreň stromu,
+súvislé `Skip`/`Top`, konzistentný `UnpaginatedEventCount`, jedinečné ID a `DetailCount` každého zápasu.
+Každý ešte nezačatý zápas z plného kola, ktorý spadá do `[začiatok kola, začiatok + 72 h)` v UTC,
+musí byť doručený. Chýbajúci či presunutý zápas znamená plný zber, nie odstránenie. Filtrované
+kolo nemení stav pokrytia kategórie a nepotvrdzuje nejestvujúce pozorovania ani nepredlžuje TTL.
+Brána hlási výsledok (`filtered_pass`) pre presné zdrojové plné kolo. Po zamietnutí sa kategória
+vráti na plné kolá do reštartu.
+
+Spoločný seriálový plánovač: pri viacerých termínoch plných kôl (`f2FullDue` mapa) dostane prednosť
+plné kolo s najskôrším termínom; každý termín je `last_full.start + TTL - namerané trvanie plného kola
+- FETCH_TIMEOUT` (bez násobenia počtom kategórií). Pri ďalšej naplánovanej požiadavke sa plné kolo
+neposúva; filtrované kolo sa abortne, ak by do termínu neprešlo.
+
+Telemetria: automat `state().f2` ukazuje pokusy, dôvody nedokončenia a potvrdenie brány po kategóriách.
+Brána `status().f2` počíta úplné, čiastočné a filtrované kolá, návraty a dôvod odmietnutia.
+
+Prechod a návrat (gateway-first):
+1. nasadiť bránu (chápe `full_pass` aj staré uploady bez From/To);
+2. pridať CategoryID do `synottip_f2_sports`, reštartovať automat (jediný potrebný reštart);
+3. potvrdiť, že každá kategória má vlastné `full_pass` a strieda plné → filtrované.
+Návrat (collector/config first, potom gateway): vyprázdniť `synottip_f2_sports`, reštartovať automat
+(alebo vrátiť pôvodný automat), potom až bránu. Konfigurácia bez zoznamu používa plné kolá.
 
 ## Transport a protokoly
 

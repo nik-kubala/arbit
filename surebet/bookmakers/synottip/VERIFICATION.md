@@ -175,7 +175,27 @@ z 38 119 pozorovaných cenových prechodov. Pri vzdialených zápasoch sa p50/p9
 z 49/52/92 s na 97/135/142 s. Model vynecháva každé druhé pozorovanie vzdialeného zápasu;
 nepredpovedá objem futbalového pilotu ani vplyv zmenenej latencie na regulátor.
 
-F2 nie je nasadené. Prvý pilot má merať celé futbalové kolá: počty strán a unikátnych zápasov,
-zhodu s plným kolom a `DetailCount`, bajty/h, čerstvosť blízkych i vzdialených trhov,
-TTL expirácie, odstránenia a tempo. Pri odmietnutí platia pôvodné STOP pravidlá; pri nezhode
-rozsahu alebo zhoršení čerstvosti vypnúť filter, nie zvyšovať TTL ani limity.
+Rozšírenie na všetky kategórie má dve nezávislé poistky: zberač overuje duplicity, rozsah UTC,
+stránkovanie a časovú rezervu, brána navyše rozsah trhov, `DetailCount` a očakávané zápasy.
+`full_pass` a `filtered_pass` v pláne patria presne jednej kategórii a jednému kolu. Filtrované
+stránky sa zverejnia atomicky až po uzavretí dôkazu; nemenia deklarované pokrytie.
+`test-tipos.mjs` – alternácia pre 28/31/2/5/43 v rámci jedného kolektora, HTTP 400 → per-category
+sticky fallback bez stopu, neoverená kategória bez opt-in ostáva plná; `tests.py` –
+`test_filtered_pages_all_categories_independent_and_full_pass_per_category` (28+31 nezávisle, filtre
+neodstraňuje, `full_pass` len po plnom kole). Pasívne full captures z `cdp/run1/bodies` (899 správnych
+odpovedí, 1040 s) pokrývajú 26 kategórií s dátumami pri 100 % zápasov a 0 bezdátumových (viď analýza
+`bg_3`); to dokazuje, že dátumový stĺpec existuje v zozname, nie že server filter rešpektuje.
+P1 dôkaz pre 24-hodinové okno existuje len pre futbal 28. Žiadne ďalšie športy si dnes nemôžu tvrdiť
+kompatibilitu; ich overenie prebehne len substitúciou bežných slotov po schválení (žiadne nové sondy).
+Prvý pilot má merať celé kolá pre každú povolenú kategóriu: počty strán a unikátnych zápasov, zhodu
+s plným kolom a `DetailCount`, bajty/h, čerstvosť, TTL expirácie, odstránenia a tempo. Pri odmietnutí
+platia pôvodné STOP pravidlá; pri nezhode rozsahu alebo zhoršení čerstvosti vypnúť filter (prázdny
+`synottip_f2_sports` + reštart automatu), nie zvyšovať TTL ani limity.
+
+Overenie rozšírenia: plná offline sada na Python 3.11 a 3.14, integračná brána a izolované
+demo (1 zápas, 0 správ), Node regresie vrátane viac kategórií a localhost CDP → Gateway →
+Inspector/Scanner (124 exportovateľných zápasov, 0 upstream požiadaviek po mock 403).
+Samostatný localhost HTTP smoke: plné kolo s dvoma zápasmi; dve filtrované stránky zvýšili
+počet na tri až po druhej stránke a nezmenili čas mimo okna; ďalšie plné kolo vzdialený
+zápas odstránilo. Samostatný Chrome test Tipos padá na rovnakom asserte „žiadne iné
+adresy“ aj na produkčnom základe `6776d710485e`; zmena F2 ho nemení.

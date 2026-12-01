@@ -214,7 +214,7 @@ const MATERIAL_BACKLOG = 3;
 const SKIP_401 = 2, RENEW_MAX = 6, RENEW_SEC = 3600;
 const F2_HOURS = 72;              // hodiny UTC, nie lokálne kalendárne dni
 const F2_TTL = 360;               // MAX_AGE na bráne, nezvyšovať kvôli F2
-const F2_FOOTBALL = 28;          // P1 doložil From/To len pre futbal
+// Každá povolená kategória začína plným kolom; zúžené kolo musí potvrdiť brána.
 
 export class TiposCollector {
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, token() -> {tok, lang} | null,
@@ -256,13 +256,15 @@ export class TiposCollector {
     this.pageSize = this.paged ? Math.min(1000, Math.max(1, Number(c.synottip_page_size) || 100)) : 1000;
     this.maxPages = this.paged ? Math.min(30, Math.max(1, Number(c.synottip_max_pages) || 20)) : 1;
     // F2 (Synottip): explicitný opt-in športov so striedanou ohraničenou dávkou (`synottip_f2_sports`);
-    // chýba/prázdne/neplatné = všetko nezfiltrované (pôvodné správanie). Overujú sa celé kladné ID;
-    // spôsobilosť na filter (dôkaz natívneho From/To len futbal) rieši f2eligible(). Stav striedania
-    // je len v pamäti procesu – reštart znamená plnú dávku (nikdy neoverené pokrytie).
+    // chýba/prázdne/neplatné = všetko nezfiltrované (pôvodné správanie). Overujú sa celé kladné ID.
+    // Stav striedania je len v pamäti procesu – reštart znamená plnú dávku pre každú kategóriu.
     this.f2Sports = new Set(k === 'synottip' && Array.isArray(c.synottip_f2_sports)
       ? c.synottip_f2_sports.map(Number).filter(x => Number.isInteger(x) && x > 0 && x <= MAX_GAME_ID) : []);
-    this.f2Last = null;
-    this.f2FullDue = 0;
+    this.f2Last = new Map();      // id -> {start, pass, duration} posledného konzistentného plného kola
+    this.f2FullDue = new Map();   // id -> deadline plného kola (rezerva pre zdieľaný seriálový plánovač)
+    this.f2BadCat = new Set();    // id s neprešlým filtrom (HTTP 400 / neoverené dátumy); najbližšie kolo plné
+    this.f2Attempt = new Map();  // id -> posledný pokus a jeho zdrojové plné kolo
+    this.f2Counts = new Map();
     this.blockedUntil = Number(st.blockedUntil) || 0;
     // tri načítania stránky po sebe skončili odmietnutým kľúčom -> 30 min stáť
     if ((Number(st.denied) || 0) >= 3 && d.now() - (Number(st.deniedAt) || 0) < 900) {
@@ -415,41 +417,67 @@ export class TiposCollector {
     this.d.save && this.d.save({catalogue: found});
     return rv;
   }
-  // F2: šport spôsobilý na ohraničenú dávku (opt-in + dôkaz natívneho From/To, P1 len futbal).
-  f2eligible(id) { return this.paged && id === F2_FOOTBALL && this.f2Sports.has(id); }
-  filterDeadline(now) {
-    const last = this.f2Last;
+  f2eligible(id) { return this.paged && this.f2Sports.has(id) && !this.f2BadCat.has(id); }
+  _fullAck(id, pass) { return (this.d.plan() || {}).full_pass?.synottip?.[id] === String(pass); }
+  _filteredAck(id) {
+    const attempt = this.f2Attempt.get(id);
+    const proof = (this.d.plan() || {}).filtered_pass?.synottip?.[id];
+    return attempt && proof?.[0] === attempt ? proof[1] : null;
+  }
+  _f2Count(id, mode) {
+    const counts = this.f2Counts.get(id) || {};
+    counts[mode] = (counts[mode] || 0) + 1;
+    this.f2Counts.set(id, counts);
+  }
+  filterDeadline(id, now) {
+    const last = this.f2Last.get(id);
     if (!last || !this.full || this.blocked() || this.rate < this.limiter.initial ||
-        this.d.plan()?.football_full_pass?.synottip !== String(last.pass)) return 0;
+        !this._fullAck(id, last.pass)) return 0;
     const elapsed = now - last.start;
-    // Najneskorší odhadovaný štart plného kola: namerané trvanie plného kola + rezerva na jednu požiadavku.
+    // Rezerva = namerané trvanie plného kola + najhoršia jedna in-flight požiadavka; žiadne násobenie
+    // počtom kategórií (bežná rotácia má časť fronty vždy overdue, to by blokovalo každý F2). Zatiaľ
+    // konzervatívny abort pri každej stránke chrání pred latenciou; earliest-due plné kolo má prednosť
+    // v next(), takže pri viacerých termínoch sa plné kolá plnia v poradí termínov, nie v poradí ľudí.
     const due = last.start + F2_TTL - last.duration - FETCH_TIMEOUT;
     return now + Math.max(elapsed, this.listSec) + FETCH_TIMEOUT < due ? due : 0;
   }
   async list(id) {
     const start = this.d.now(), pass = Math.round(start * 1000), dates = this.S.site === 'tipos';
     this.listAt.set(id, start);
+    if (this._filteredAck(id) === 'fallback') this.f2BadCat.add(id);
+    const base = this.f2Last.get(id);
     const enabled = this.f2eligible(id);
-    const deadline = enabled && this.filterDeadline(start);
+    const deadline = enabled && this.filterDeadline(id, start);
     const scoped = Boolean(deadline);
-    if (id === F2_FOOTBALL && this.paged) {
-      this.f2Last = null;  // Po filtrovanom, nedokončenom alebo nepotvrdenom kole nasleduje plné.
-      this.f2FullDue = deadline || 0;
+    if (this.paged && this.f2Sports.has(id)) {
+      this.f2Last.delete(id);  // Po filtrovanom, nedokončenom alebo nepotvrdenom kole nasleduje plné.
+      if (deadline) this.f2FullDue.set(id, deadline); else this.f2FullDue.delete(id);
+      // f2BadCat (HTTP 400 / neoverené dátumy) sa nečistí sám: kategória ostáva plná do reštartu.
+      // Inak by nepodporovaná kategória striedala plné/filtrované a opakovane pýtala nepodporovaný filter.
     }
     const end = scoped ? pass + F2_HOURS * 3600e3 : 0;
+    if (scoped) {
+      this.f2Attempt.set(id, String(base.pass));
+      this._f2Count(id, 'attempts');
+    }
     const games = this.games.get(id) || [];
     const seen = enabled ? new Set() : null;
     let skip = 0, declared = -1, consistent = true;
     for (let page = 0; page < this.maxPages; page++) {
       if (scoped && (this.d.now() + 2 * FETCH_TIMEOUT >= deadline || this.rate < this.limiter.initial)) {
         this.stat.err = 'F2: bez rezervy do expirácie – ďalšia dávka plná';
+        this._f2Count(id, 'reserve_abort');
         return null;
       }
       const body = listBody(id, scoped ? pass : this.d.now() * 1000, scoped ? F2_HOURS : this.hours,
         this.full, skip, this.pageSize, scoped || dates, games);
       const rv = await this.get('GetWebStandardEvents', body);
       if (!rv) {
-        if (page) this.stat.err = 'zoznam prerušený na stránke ' + (page + 1) + '/' + this.maxPages;
+        if (scoped && this.stat.lastStatus === 400) {   // 400 = server nepodporuje filter pre TÚTO kategóriu,
+          this.f2BadCat.add(id);                        // nie prístupový zákaz: žiadny 30-min stop, najbližšie plné
+          this.stat.err = 'F2: HTTP 400 filtrovaného kola pre kategóriu ' + id + ' – ďalšie kolo plné';
+        } else if (page) this.stat.err = 'zoznam prerušený na stránke ' + (page + 1) + '/' + this.maxPages;
+        if (scoped) this._f2Count(id, 'response_abort');
         return null;
       }
       if (!page) {
@@ -462,9 +490,10 @@ export class TiposCollector {
       if (seen) {
         const ids = events && pageEventIds(events, pass, end);
         if (!ids && scoped) {
-          this.f2Sports.delete(id);
-          this.stat.err = 'F2 vypnuté do reštartu: neoverený dátum alebo ID vo filtrovanej stránke';
+          this.f2BadCat.add(id);   // neoverený dátum/ID: filter pre túto kategóriu do ďalšieho plného vypnutý
+          this.stat.err = 'F2 vypnuté do ďalšieho plného kola: neoverený dátum alebo ID vo filtrovanej stránke';
           this.d.say && this.d.say(this.stat.err);
+          this._f2Count(id, 'bounds_abort');
           return null;
         }
         if (!ids) consistent = false;
@@ -477,6 +506,7 @@ export class TiposCollector {
             (done && seen.size !== total)) consistent = false;
         if (scoped && !consistent) {
           this.stat.err = 'F2: neúplná filtrovaná dávka – ďalšia dávka plná';
+          this._f2Count(id, 'pagination_abort');
           return null;
         }
       }
@@ -484,17 +514,20 @@ export class TiposCollector {
       // Upload bez tokenu. Plné kolo má pass/page; From/To dokladá neautoritatívny rozsah.
       const meta = {CategoryID: body.CategoryID};
       if (this.paged) Object.assign(meta, {Skip: skip, Top: this.pageSize, GameIds: body.GameIds},
-        scoped ? {From: body.From, To: body.To} : {page, pass});
+        scoped ? {From: body.From, To: body.To, full_pass: String(base.pass)} : {page, pass});
       await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.d.now(),
         data: {ReturnValue: rv}, body: JSON.stringify(meta)});
       if (!this.paged || done) {
-        if (enabled && !scoped && consistent && n >= 0)
-          this.f2Last = {start, pass, duration: this.d.now() - start};
+        if (enabled && !scoped && consistent && n >= 0) {
+          this.f2Last.set(id, {start, pass, duration: this.d.now() - start});
+          this.f2FullDue.delete(id);
+        }
         return rv;
       }
       skip += n;
     }
     this.stat.err = 'zoznam nedokončený (' + this.maxPages + ' strán)';
+    if (scoped) this._f2Count(id, 'pagination_abort');
     return null;
   }
   async detail(id) {
@@ -521,8 +554,10 @@ export class TiposCollector {
   goal(i) { return i < 60 ? 20 : 60; }
   next() {
     const n = this.d.now();
-    if (this.f2FullDue && n + FETCH_TIMEOUT >= this.f2FullDue &&
-        this.sports.includes(F2_FOOTBALL)) return ['list', F2_FOOTBALL];
+    // Plné kolo, ktorému sa míňa rezerva, dostane prednosť pred ďalšou naplánovanou požiadavkou.
+    let dueId = null;
+    for (const [id, due] of this.f2FullDue) if (n + FETCH_TIMEOUT >= due && this.sports.includes(id) && (!dueId || due < this.f2FullDue.get(dueId))) dueId = id;
+    if (dueId) return ['list', dueId];
     let best = null;
     if (this.paged && n - this.catAt >= CATALOGUE_SEC) return ['cats'];
     for (const id of this.sports) { const age = n - (this.listAt.get(id) || 0); if (age >= this.listSec && (!best || age > best[1])) best = [id, age]; }
@@ -552,10 +587,19 @@ export class TiposCollector {
   }
   state() {
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat, work = this.work();
+    const f2slot = {};
+    for (const id of [...this.sports].sort((a, b) => a - b).slice(0, 64)) {
+      if (!this.f2Sports.has(id)) continue;
+      const last = this.f2Last.get(id), due = this.f2FullDue.get(id);
+      f2slot[id] = {last_full_at: last ? Math.round(last.start) : 0, full_due: due ? Math.round(due) : 0,
+        ack: last ? this._fullAck(id, last.pass) : false, bad: this.f2BadCat.has(id) ? 1 : 0,
+        filtered_ack: this._filteredAck(id), ...this.f2Counts.get(id)};
+    }
     return {site: this.S.site, tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
       adaptive_rate: this.limiter.snapshot(work),
       blocked_for: this.blocked() ? Math.max(0, Math.round(Math.max(this.blockedUntil, this.limiter.backoff) - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
       games: Object.fromEntries(this.games), available: Object.fromEntries(this.available),
+      f2: f2slot, f2_sports: [...this.f2Sports].sort((a, b) => a - b),
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
       last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
   }

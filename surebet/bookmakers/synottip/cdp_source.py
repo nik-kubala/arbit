@@ -13,7 +13,7 @@ medzi stránkami sa počíta a platí novší capture, `Skip` musí na seba nadv
 ju ukončila kratšia/prázdna stránka (alebo `Skip` dosiahol `UnpaginatedEventCount`) a nič nechýbalo – iba vtedy
 sa odstránia zápasy, ktoré v nej neboli. Neukončená alebo dierovaná dávka (chýbajúca stránka, prerušenie,
 maximálny počet strán, starší zberač bez `Skip`) nič neodstraňuje, hlási `complete=False` a medzeru v `gaps`.
-Stránka s `From`/`To` môže obnoviť iba doručené zápasy. Nikdy nedokazuje úplnosť celej kategórie.
+Filtrovaná dávka potvrdzuje len doručené zápasy, až po kontrole všetkých strán proti poslednej plnej dávke.
 Protobuf rozbaľuje zdieľaný dekóder `surebet.bookmakers.tipos.api` (`decode`/`walk`). Šport
 (meno z katalógu) berie `mapping.prematch` z cesty kategórií v strome (prvý prvok = šport).
 
@@ -40,7 +40,6 @@ from . import INFO, mapping
 SITE = "synottip"
 HOSTS = ("synottip.sk",)
 SOURCE = "prematch"
-F2_FOOTBALL = "28"
 SPORT = ""          # meno športu v zozname sa berie zo stromu; dočasný stav pre hlášku
 # Natívna vetva: prematch_age = 2 × SYNOTTIP_CYCLE_SEC=180 -> 360 s (cycle_sec=180; adapter.py).
 # CDP zoznam ide každých `synottip_list_sec` (~10 s) + detaily horúcich zápasov; platnosť
@@ -140,6 +139,9 @@ class CaptureSource:
         self._aborted: Counter[str] = Counter()              # CategoryID -> dávky, ktoré sa neukončili
         self._finished: dict[str, bool] = {}                 # CategoryID -> úplnosť poslednej ukončenej dávky
         self._full_at: dict[str, float] = {}                 # kategória -> koniec poslednej autoritatívnej dávky
+        self._filtered: dict[str, dict[str, Any]] = {}
+        self._full_counts: Counter[str] = Counter()
+        self._partial_counts: Counter[str] = Counter()
         self._dupes: Counter[str] = Counter()                # CategoryID -> zápas videný vo viacerých stránkach
         self._declared_cat: dict[str, int] = {}              # CategoryID -> UnpaginatedEventCount
         self._requested: dict[str, tuple[int, ...]] = {}      # CategoryID -> GameIds, o ktoré zberač žiadal
@@ -212,7 +214,15 @@ class CaptureSource:
         body = _body(item)
         cat = str(body.get("CategoryID") or "")
         if "From" in body or "To" in body:
-            self._filtered_events(body, cat, tree, at)
+            try:
+                self._filtered_events(body, cat, data, at, scope)
+            except ApiError as exc:
+                if cat in self._passes:
+                    prior = self._filtered.get(cat, {})
+                    self._filtered[cat] = {"mode": "fallback", "start": body.get("From"),
+                                           "full_pass": body.get("full_pass"), "reason": str(exc),
+                                           "ok": prior.get("ok", 0), "failed": prior.get("failed", 0) + 1}
+                raise
             return
         rows = list(walk(tree))
         if scope is not None:
@@ -228,6 +238,12 @@ class CaptureSource:
                 self._extra_games.pop(cat, None)
         page = _page(body)
         state = self._page_state(cat, page)
+        if state is not None and not state["pages"]:
+            previous_filter = self._filtered.get(cat)
+            if previous_filter and previous_filter["mode"] == "pending":
+                previous_filter.update(mode="fallback", reason="nedokončená filtrovaná dávka",
+                                       failed=previous_filter["failed"] + 1)
+                previous_filter.pop("rows", None)
         seen: set[str] = set()
         # športy stromu: prvok cesty je šport; ten istý zápas v dvoch stránkach = duplikát (novší capture platí)
         for path, event in rows:
@@ -267,31 +283,70 @@ class CaptureSource:
         state["complete"] = bool(not state["gap"] and not state["short"] and not state["count_changed"]) if done else None
         if done:
             self._finished[cat] = state["complete"]
+            (self._full_counts if state["complete"] else self._partial_counts)[cat] += 1
         if state["complete"]:            # len ukončená dávka odstraňuje zápasy, ktoré v nej neboli
             self._drop_missing(cat, state["seen"], at)
             self._full_at[cat] = max(at, self._full_at.get(cat, 0.0))
 
-    def _filtered_events(self, body: Mapping[str, Any], cat: str, tree: dict | None, at: float) -> None:
+    def _filtered_events(self, body: Mapping[str, Any], cat: str, data: Mapping[str, Any], at: float,
+                         scope: tuple[int, ...] | None) -> None:
         start, end = _date_window(body)
-        if cat != F2_FOOTBALL or any((root.get("Base") or {}).get("Id") != cat
-                                     for root in (tree or {}).get("Categories", ())):
-            raise ApiError("Events: neoverená kategória filtrovaného zoznamu")
-        rows = list(walk(tree))
-        ids: set[int] = set()
-        for _, event in rows:
-            fid, raw = event.get("Id"), event.get("Date")
-            stamp = _int(raw.get("Value")) if isinstance(raw, Mapping) else None
-            if not isinstance(fid, int) or fid <= 0 or fid in ids:
-                raise ApiError("Events: chýbajúce, neplatné alebo duplicitné ID vo filtrovanej stránke")
-            if stamp is None or not start <= stamp < end:
-                raise ApiError("Events: filtrovaná stránka obsahuje zápas mimo okna")
-            ids.add(fid)
         if at <= self._full_at.get(cat, 0.0):
-            return  # Oneskorený upload nesmie vrátiť zápas odstránený novším úplným kolom.
-        for path, event in rows:
-            old = self._fixtures.get(str(event.get("Id")))
-            if not event.get("IsLive") and (old is None or at > old.confirmed_at):
-                self._ingest(path, event, at, transport="rest:event", cat=cat)
+            return  # Oneskorený upload nikdy neprepíše novšie plné kolo.
+        full = self._passes.get(cat)
+        if not full or full["complete"] is not True or body.get("full_pass") != full["pass"]:
+            raise ApiError("Events: chýba potvrdené zdrojové plné kolo")
+        previous = self._filtered.get(cat, {})
+        skip, top = _int(body.get("Skip")), _int(body.get("Top"))
+        count = _int(data.get("UnpaginatedEventCount"))
+        if scope != self._requested.get(cat) or skip is None or top is None or not 1 <= top <= 1000 or (
+                count is None or not 0 <= count <= top * 30):
+            raise ApiError("Events: zmenený rozsah trhov alebo chýbajúca paginácia")
+        tree = data.get("EventTree")
+        if any((root.get("Base") or {}).get("Id") != cat for root in (tree or {}).get("Categories", ())):
+            raise ApiError("Events: neoverená kategória filtrovaného zoznamu")
+        if skip == 0:
+            if previous.get("full_pass") == full["pass"]:
+                raise ApiError("Events: opakované filtrované kolo bez plného kola")
+            state = {"mode": "pending", "full_pass": full["pass"], "start": body["From"],
+                     "count": count, "top": top, "rows": {}, "pages": 0,
+                     "ok": previous.get("ok", 0), "failed": previous.get("failed", 0)}
+            self._filtered[cat] = state
+        else:
+            state = previous
+        if (state.get("mode") != "pending" or state["full_pass"] != full["pass"]
+                or state["start"] != body["From"] or state["count"] != count or state["top"] != top
+                or skip != len(state["rows"])):
+            raise ApiError("Events: nekonzistentné alebo chýbajúce stránky filtrovaného kola")
+        rows = state["rows"]
+        added = 0
+        for path, event in walk(tree):
+            fid, raw = _int(event.get("Id")), event.get("Date")
+            stamp = _int(raw.get("Value")) if isinstance(raw, Mapping) else None
+            if fid is None or fid <= 0 or str(fid) in rows or stamp is None or not start <= stamp < end:
+                raise ApiError("Events: neplatné, duplicitné alebo mimo okna ID vo filtrovanej dávke")
+            if event.get("IsLive"):
+                rows[str(fid)] = None   # započítaj do Skip, nikdy nepotvrď PREMATCH
+            else:
+                fx = self._map(path, event, at)
+                if not fx.complete:
+                    raise ApiError("Events: DetailCount nepotvrdzuje všetky trhy filtrovaného zápasu")
+                rows[fx.id] = fx
+            added += 1
+        state["pages"] += 1
+        if added > top or len(rows) > count or (added < top and len(rows) != count):
+            raise ApiError("Events: nesedí deklarovaný počet filtrovaných zápasov")
+        if len(rows) != count:
+            return
+        for fid in full["seen"]:
+            old = self._fixtures.get(fid)
+            if old and (old.start is None or start <= round(old.start * 1000) < end) and rows.get(fid) is None:
+                raise ApiError("Events: chýba očakávaný blízky zápas z plného kola")
+        for fx in rows.values():
+            if fx is not None and ((old := self._fixtures.get(fx.id)) is None or fx.confirmed_at > old.confirmed_at):
+                self._apply(fx, cat)
+        del state["rows"]
+        state.update(mode="filtered", ok=state["ok"] + 1)
 
     def _page_state(self, cat: str, page: dict[str, Any] | None) -> dict[str, Any] | None:
         """Stav dávky `(CategoryID, pass)`; nová dávka starú neukončenú zruší (bez odstraňovania)."""
@@ -335,15 +390,20 @@ class CaptureSource:
         for path, event in rows:
             self._ingest(path, event, at, transport="rest:event", detail=True)
 
+    @staticmethod
+    def _map(path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float) -> Fixture:
+        sport_raw = str((path[0].get("Name") if path else "") or "")
+        fx = mapping.prematch(sport_raw, path, event, confirmed_at=at, max_age=MAX_AGE, complete=True, observed_at=at)
+        # Úplnosť trhu dokazuje výhradne zhoda DetailCount, nie existencia alebo rozsah zoznamu.
+        return fx if fx.complete and fx.declared_markets == len(fx.markets) else replace(fx, complete=False)
+
     def _ingest(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float,
                 transport: str, detail: bool = False, cat: str = "") -> None:
-        sport_raw = str((path[0].get("Name") if path else "") or "")
-        # Zoznam aj detail sú úplné len s dôkazom: počet trhov == DetailCount. Zoznam s GameIds = GAME_IDS ∪
-        # AvailableGames ho naživo spĺňa (29. 11. 2026: 923/923 zápasov, trhy aj výbery zhodné s detailom).
-        fx = mapping.prematch(sport_raw, path, event, confirmed_at=at, max_age=MAX_AGE, complete=True, observed_at=at)
-        proven = fx.complete and fx.declared_markets is not None and fx.declared_markets == len(fx.markets)
-        if not proven:
-            fx = replace(fx, complete=False)
+        self._apply(self._map(path, event, at), cat)
+
+    def _apply(self, fx: Fixture, cat: str) -> None:
+        at = fx.confirmed_at
+        proven = fx.complete
         old = self._fixtures.get(fx.id)
         if old is not None:
             if proven:
@@ -421,12 +481,21 @@ class CaptureSource:
         front = set(priority)
         plan = {"wanted": priority + [f.id for f in fixtures if f.id not in front],
                 "hot": [f.id for f in fixtures[:60]]}
-        football = self._passes.get(F2_FOOTBALL)
-        if football and football["complete"] is True:
-            plan["football_full_pass"] = football["pass"]
+        full_pass = {cat: s["pass"] for cat, s in sorted(self._passes.items()) if s["complete"] is True}
+        if full_pass:
+            plan["full_pass"] = full_pass
+        if self._filtered:
+            plan["filtered_pass"] = {cat: [s["full_pass"], s["mode"]] for cat, s in self._filtered.items()}
         return plan
 
     def status(self) -> dict:
+        f2 = {}
+        for cat, s in sorted(self._passes.items()):
+            filtered = self._filtered.get(cat, {})
+            f2[cat] = {"full_at": self._full_at.get(cat, 0.0), "full": self._full_counts[cat],
+                       "partial": self._partial_counts[cat] + self._aborted[cat],
+                       "filtered": filtered.get("ok", 0), "fallback": filtered.get("failed", 0),
+                       "mode": filtered.get("mode", "full"), "reason": filtered.get("reason")}
         return {"accepted": self._accepted, "rejected": dict(self._rejected),
                 "last_accept_at": self._last_accept, "fixtures": len(self._fixtures),
                 "markets": sum(len(f.markets) for f in self._fixtures.values()),
@@ -434,13 +503,13 @@ class CaptureSource:
                 "sports": {k: v for k, v in self._sports.most_common()},
                 "passes": {cat: {"pass": s["pass"], "pages": s["pages"], "complete": s["complete"]}
                            for cat, s in sorted(self._passes.items())},
+                "f2": f2,
                 "dupes": dict(self._dupes),
                 "requested_games": {cat: list(ids) for cat, ids in sorted(self._requested.items())},
                 "available_games": {cat: ids for cat, ids in sorted(self._adv_games.items())},
                 "detail_priority": {cat: list(ids) for cat, ids in sorted(self._extra_games.items())},
                 "held_markets": {fid: len(ids) for fid, ids in sorted(self._held.items())},
                 "last_error": self._last_error, "site": SITE, "source": SOURCE, "bookmaker": INFO.bookmaker}
-
     def _running(self, cat: str, s: dict[str, Any]) -> bool:
         """Bežiaca dávka bez chyby po úplnej predošlej: zápasy športu sú z úplnej dávky, nič nechýba."""
         return s["complete"] is None and not s["gap"] and not s.get("count_changed") and self._finished.get(cat) is True
