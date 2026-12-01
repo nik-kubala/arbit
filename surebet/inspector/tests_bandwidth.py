@@ -61,6 +61,8 @@ def test_deltas_restarts_gaps() -> None:
         before = [p for p in view["series"] if p["t"] < T0]
         assert before and all(not p["books"] for p in before), "pred začiatkom merania nič (nie nuly)"
         assert view["series"][-1]["dur"] < 60, "rozpracovaná minúta má skutočnú dĺžku"
+        durs = {p["t"] - T0: p["dur"] for p in h.read(T0 + 900, "1h")["series"] if p["t"] >= T0 + 720}
+        assert durs == {720: 60, 780: 10, 840: 0, 900: 0}, "úplné až po hlásení najpomalšieho živého zdroja (T0+790)"
         assert abs(src[n]["rate"] - (4 * 60 + 650) / (4 * 60 + 10)) < 1e-9, src[n]["rate"]
         assert src[b]["rate"] is None, "menej než minúta merania: rýchlosť sa neuvádza"
         week = h.read(T0 + 840, "7d")

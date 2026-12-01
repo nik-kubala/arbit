@@ -268,9 +268,13 @@ class TrafficHistory:
             bk["totals"] = {k: round(v, 1) for k, v in bk["totals"].items()}
             bk.update((coverage or {}).get(bk["bookmaker"]) or {})
         series = []
+        # Interval je úplný až keď ho pokryjú hlásenia všetkých živých zdrojov (zberač ~30 s, vzorka 60 s);
+        # zdroj bez hlásenia dlhšie než FRESH_SEC graf nebrzdí (je "missing").
+        fresh = [m["at"] for m in last.values() if m.get("at") and now - m["at"] <= FRESH_SEC]
+        upto = min(now, min(fresh)) if fresh else now
         for i in range(n):
             start = t0 + i * step
-            dur = min(step, max(0.0, now - start))
+            dur = min(step, max(0.0, upto - start))
             per = {}
             for src, b in buckets.get(i, {}).items():
                 name = (last.get(src) or {}).get("bookmaker") or src
