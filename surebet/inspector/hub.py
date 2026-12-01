@@ -957,9 +957,12 @@ class Hub:
                 log.exception("Nepodarilo sa zapísať históriu kvality zberu")
             try:                               # bez miesta sa prírastok nestratí: ďalší zápis ho rozloží (SPREAD)
                 if room:
-                    t, observations = time.perf_counter(), bandwidth.observe(rows)
+                    t, c = time.perf_counter(), time.thread_time()
+                    observations = bandwidth.observe(rows)
                     self._traffic.add(now, observations)
+                    # wall čas zahŕňa čakanie na GIL/fsync; vlastná réžia je CPU vlákna
                     self._traffic.cost = {"ms": round((time.perf_counter() - t) * 1000, 2),
+                                          "cpu_ms": round((time.thread_time() - c) * 1000, 2),
                                           "sources": len(observations)}
             except (OSError, ValueError, sqlite3.Error):
                 log.exception("Nepodarilo sa zapísať históriu prenosu dát")

@@ -273,7 +273,7 @@ function bwDetails(d) {
       <th class="num">Merané</th></tr>${rows || '<tr><td colspan="13" class="dim">žiadny zdroj</td></tr>'}</table></div>
       <ul class="note bw-methods">${methods}<li>Interné = automat → brána (gzip POST), nie je to prenos zo stávkovky a nepripočítava sa k nemu.
         „Neprečítané“ = deklarovaná dĺžka tiel chybových odpovedí, ktoré zberač nečíta (spojenie sa zatvorí).
-        Zápis histórie: ${cost.ms == null ? "–" : `${cost.ms} ms`} na vzorku, zdrojov ${bwN(cost.sources)}.</li></ul></details>
+        Zápis histórie poslednej vzorky: ${cost.cpu_ms == null ? "–" : `CPU ${bwF(cost.cpu_ms, 1)} ms`}${cost.ms == null ? "" : `, trvanie ${bwF(cost.ms, 1)} ms (vrátane čakania na disk a ostatné vlákna)`}, zdrojov ${bwN(cost.sources)}.</li></ul></details>
     <details class="bw-more"><summary>Endpointy od štartu procesu zberača</summary><div class="bw-scroll">
       <table class="tbl"><tr><th>Stávkovka</th><th>Endpoint</th><th class="num">Prijaté</th><th class="num">Telo sieť → dekompr.</th>
       <th class="num">Požiadavky</th><th class="num">Zlyhané</th><th>Počítadlá</th></tr>${eps || '<tr><td colspan="7" class="dim">žiadne</td></tr>'}</table></div></details>`;
