@@ -227,7 +227,7 @@ function bwSeries(d, metric, colors) {
   const since = d.monitoring_since;
   const pre = since == null ? `<rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" class="bw-pre"/>`
     : since > t0 ? `<rect x="${L}" y="${T}" width="${(x(Math.min(since, t1)) - L).toFixed(1)}" height="${H - T - B}" class="bw-pre"/>
-      <text x="${(x(Math.min(since, t1)) - 4).toFixed(1)}" y="${T + 11}" text-anchor="end" class="bw-axis">pred meraním</text>` : "";
+      ${x(Math.min(since, t1)) - L >= 90 ? `<text x="${(x(Math.min(since, t1)) - 4).toFixed(1)}" y="${T + 11}" text-anchor="end" class="bw-axis">pred meraním</text>` : ""}` : "";
   const legend = names.map((n) => `<button type="button" data-bwbook="${esc(n)}" class="bw-chip ${BW.hidden.has(n) ? "off" : ""}"
       aria-pressed="${!BW.hidden.has(n)}"><i style="background:${colors[n]}"></i>${esc(n)}</button>`).join("");
   const stepLabel = step >= 3600 ? `${step / 3600} h` : `${step / 60} min`;
