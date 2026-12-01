@@ -84,14 +84,14 @@ def test_sanitize_and_observe() -> None:
         "schema": "surebet-collector-status/1",
         "sites": {"tipsport": {"bookmaker": "TipsportSK", "state": "silent", "traffic": {"prematch": t(1)}},
                   "nike": {"bookmaker": "NikeSK", "state": "disabled", "traffic": {"prematch": t(2), "x": "bad"}}},
-        "aux": {"chance": {"parent": "tipsport", "state": "enabled", "traffic": {"prematch": t(3)}}},
+        "aux": {"chance": {"parent": "tipsport", "state": "rate_limited", "traffic": {"prematch": t(3)}}},
         "telemetry": {"bet365_dom": {"state": "enabled", "traffic": {"prematch": t(4)}}}}}
     fortuna = {"name": "fortuna", "reachable": True, "summary": {"traffic": {"bookmaker": "FortunaSK", "lanes": {
         "prematch": {**good, "method": "socket-read", "c": {"rx": 6}, "state": "paused"}}}}}
     got = {o["src"]: (o["bookmaker"], o["state"], o["c"]["rx"]) for o in observe([gateway, fortuna])}
     assert got == {"browser:tipsport:prematch": ("TipsportSK", "paused", 1),
                    "browser:nike:prematch": ("NikeSK", "stopped", 2),
-                   "browser:chance:prematch": ("TipsportSK", "active", 3),
+                   "browser:chance:prematch": ("TipsportSK", "stopped", 3),     # odmietnutie brány = zastavený
                    "browser:bet365:prematch": ("Bet365", "active", 4),
                    "native:fortuna:prematch": ("FortunaSK", "paused", 6)}, got
     http = {"schema": bw.SCHEMA, "method": "socket-read", "epoch": "e", "since": 1, "at": 2, "c": {"rx": 9}}

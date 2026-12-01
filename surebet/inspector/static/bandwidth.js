@@ -11,6 +11,9 @@ const BW_METRICS = {
 };
 const BW_STATE = { active: ["aktívny", "ok"], paused: ["pozastavený", "stale"], stopped: ["zastavený", "bad"],
   missing: ["chýba hlásenie", "stale"] };
+// Stav zberača v bráne, keď prenos nehlási (záložka sa neotvorila alebo zberač stojí).
+const BW_GW_STATE = { disabled: "zberač vypnutý", silent: "zberač nebeží", denied: "prístup odmietnutý",
+  rate_limited: "zastavený po HTTP 429", auth_required: "vyžaduje prihlásenie", challenge: "výzva proti botom" };
 const BW = { range: "24h", metric: "net", hidden: new Set(), data: null, err: null, at: 0, inflight: false, for: null };
 
 const bwF = (v, d) => v.toLocaleString("sk-SK", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -167,8 +170,13 @@ function bwBars(d, books, metric, colors, unmeasured) {
       <span class="num" title="za hodinu na 1 000 výberov v Inspectore">${perHour != null && sel ? `${bwB(perHour / sel * 1000)}/h` : "–"}</span>
       <span class="num dim">${sel ? bwN(sel) : "–"}</span><span>${tags}</span></div>`;
   }).join("");
-  const none = unmeasured.map((b) => `<div class="bw-row"><b>${esc(b)}</b><div class="bw-bar"></div><span class="num dim">–</span>
-      <span></span><span></span><span></span><span></span><span><span class="tag stale">prenos nehlási</span></span></div>`).join("");
+  const coll = (S.quality.data || {}).collectors || [];
+  const none = unmeasured.map((b) => {
+    const c = coll.find((x) => x && !x.aux && x.bookmaker === b);
+    const st = c && c.state ? (BW_GW_STATE[c.state] || `zberač: ${c.state}`) : "";
+    return `<div class="bw-row"><b>${esc(b)}</b><div class="bw-bar"></div><span class="num dim">–</span>
+      <span></span><span></span><span></span><span></span><span><span class="tag stale">prenos nehlási</span>${st ? ` <span class="tag">${esc(st)}</span>` : ""}</span></div>`;
+  }).join("");
   return `<div class="col-title bw-title">Podľa stávkovky · ${esc(BW_METRICS[BW.metric].label.toLowerCase())}</div>
     <div class="bw-bars"><div class="bw-row bw-th"><span>Stávkovka</span><span></span><span class="num">Objem</span><span class="num">Podiel</span>
       <span class="num">Priemer</span><span class="num">Na 1 000 výberov</span><span class="num">Výbery</span><span>Stav</span></div>

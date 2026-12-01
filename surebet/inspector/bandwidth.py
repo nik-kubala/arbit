@@ -85,7 +85,9 @@ def observe(rows) -> list[dict]:
         if c := counters(t):
             out.append({**c, "src": src, "bookmaker": bookmaker or site, "site": site, "kind": kind, "state": state})
 
-    gw_state = {"enabled": "active", "silent": "paused", "disabled": "stopped"}
+    def gw_state(state):    # odmietnutia brány (denied, rate_limited, …) drží zberač zastavený až do `sites resume`
+        return "active" if state in (None, "enabled") else "paused" if state == "silent" else "stopped"
+
     for row in rows:
         summ = row.get("summary") or {}
         if summ.get("schema") == GATEWAY_SCHEMA:
@@ -93,16 +95,16 @@ def observe(rows) -> list[dict]:
             for name, s in sorted(sites.items()):
                 for automat, t in sorted((s.get("traffic") or {}).items()):
                     emit(f"browser:{name}:{automat}", s.get("bookmaker"), name, "browser",
-                         gw_state.get(s.get("state"), "active"), t)
+                         gw_state(s.get("state")), t)
             for name, a in sorted((summ.get("aux") or {}).items()):
                 parent = sites.get(a.get("parent")) or {}
                 for automat, t in sorted((a.get("traffic") or {}).items()):
                     emit(f"browser:{name}:{automat}", parent.get("bookmaker"), name, "browser",
-                         gw_state.get(a.get("state"), "active"), t)
+                         gw_state(a.get("state")), t)
             for key, tel in sorted((summ.get("telemetry") or {}).items()):
                 for automat, t in sorted(((tel or {}).get("traffic") or {}).items()):
                     emit(f"browser:bet365:{automat}", "Bet365", "bet365", "browser",
-                         gw_state.get((tel or {}).get("state"), "active"), t)
+                         gw_state((tel or {}).get("state")), t)
         elif isinstance(summ.get("traffic"), dict):
             tr = summ["traffic"]
             for mode, t in sorted((tr.get("lanes") or {}).items()):
