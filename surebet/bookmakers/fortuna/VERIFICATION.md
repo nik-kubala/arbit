@@ -859,3 +859,144 @@ systemctl show -p ActiveState -p MainPID -p NRestarts surebet-server-fortuna.ser
 Po štarte over `FORTUNA_LIVE=0`, načítaný pin D, zdravý export a nezmenený
 limit 4/s. `ACCESS-STOP` pri návrate nemaž. Stav regulátora ani databázy sa
 nemenia.
+
+## PREMATCH – súbežné overenie ponuky a prenosu (3. 12. 2026)
+
+**Metóda.** Na `proxmox2` sme tesne pred pozastavením iba Fortuny uložili export podľa
+natívnych ID. Potom 101 sekvenčných verejných GET skončilo HTTP 200 v 40,07 s
+(odstup štartov ≥0,4 s). Sonda bola viazaná na collection guard a nebežala súčasne
+so zberačom. Nie je to jedna atómová snímka; každý riadok má vlastný čas odpovede.
+
+### Objavovanie
+
+| Vetva | Pozorovanie |
+|---|---|
+| Koreň športov | 41 športov, z toho 33 zoznamov súťaží a 8 vetiev `RACES` |
+| Strom súťaží | 428 riadkov, 421 unikátnych súťaží a 207 kategórií |
+| Dostihy | 40 udalostí v 20 súťažiach samostatnou cestou `sport/{sid}/races` |
+| `structure/api/v1_0/sport/{sid}/matches` | 38 strán v 32 neprázdnych športoch; 409 súťaží a 201 kategórií, všetky už v strome |
+| Bežné udalosti PREMATCH, deduplikované globálne | 2 173 export, 2 174 športové stránky, 2 161 spoločných |
+
+Športová cesta v tomto behu vrátila `pageNumber`, `pageSize`, `pageCount`, `totalCount`,
+`hasPrevious` a `hasNext`; prvý prechod sedel s vlastnými počtami vo všetkých 32
+neprázdnych športoch. Futbal mal 921 riadkov na piatich stranách po najviac 200.
+Opakované strany tenisu zmenili množinu ID aj v rámci jednej sondy. Prvý prechod
+preniesol 202 900 B na linke (2 215 246 B po rozbalení), bez kurzov. Športové stránky
+nepriniesli novú súťaž ani kategóriu. Ostatné vetvy (`RACES`, súťažné `OUTRIGHTS`)
+nemožno odvodzovať z výsledku `MATCHES`.
+
+- **13 iba na športovej stránke:** všetky boli `ACTIVE` s `hasMarkets`. Desiatim
+  potvrdil ID aj existujúci súťažný endpoint o približne 2–33 s; osem bolo aj na
+  opakovanej športovej stránke. Zvyšné tri sa cielene neoverili. Nenašiel sa potvrdený
+  trvalý prípad, ktorý vie objaviť iba športová cesta.
+- **12 iba v exporte:** jedenásť bolo pri štarte alebo už v LIVE. Budúci tenisový
+  `ufo:mtch:1y9-1rv` na športových stránkach chýbal, hoci ho stále vracal
+  `tournament/ufo:tour:0x-67j/matches`. Športová cesta teda nesmie určovať odstránenie.
+- **Sedem rozdielov z 30. 11.:** ID už neboli v aktuálnej ponuke. Bez vtedajšej súbežnej
+  snímky súťažných odpovedí nevieme odlíšiť trvalé vynechanie od časového posunu.
+- **`ufo:tour:00-03m`:** strom deklaroval 22. `matches` deklarovalo 22, dodalo
+  21 (20 PREMATCH, 1 LIVE); `outrights` deklarovalo 21, dodalo jednu PREMATCH
+  udalosť. Únia má 22 ID, deklarácie sa nezhodujú. Rozpor ponechávame.
+- **`ufo:tour:0c-022`:** v stave existoval rozpor 2 v strome a 0 v zozname; cielený
+  GET neskôr vrátil 2/2. Ak novší nadradený zoznam znova potvrdí chýbajúce položky
+  neúplnej jedinej vetvy `MATCHES`, lokálna oprava umožní nové načítanie pred
+  uplynutím jej TTL 900 s, nie skôr ako 60 s od neúplnej odpovede. Neúplný
+  zoznam zostáva iba aditívny; zmiešané vetvy, platnosť cien ani plánovač detailov sa nemenia.
+
+**Rozhodnutie:** športové stránky ponechať ako nezávislý diagnostický zdroj,
+nepridávať pravidelné dopyty do zberača. `discovery_complete=false` v produkcii
+zodpovedá otvoreným rozporom; tieto merania nedokazujú úplnosť všetkých udalostí.
+
+### Služby, identita a potvrdenie kurzov
+
+Verejný bootstrap `/` a `/stavkovanie` a ich statické moduly ukazujú
+`APIGW_URL=https://api.ifortuna.sk`; `IN_APP_STOMP_URL` je služba upozornení,
+nie potvrdený odds stream. Archív natívneho klienta ukazuje REST `structure` pre
+strom a identitu, `markets` pre ceny, stav, výbery a údaje trhu a `offer/markets`
+codebook pre typy podporované typovaným prehľadom. Detail nesie ceny aj metadáta
+trhu naraz. Nie je doložený samostatný cenník, ktorým by šlo potvrdiť celý detail.
+
+Manifest `OfferApplication` verejne odkazuje na `apiCalls-BaRF9rUI.js`, klienty
+`fixtures-*`, `tournaments-*`, `markets-*` a `websocketSubscriptions-Do2QwH5U.js`.
+Manifest a 19 JS súborov sme stiahli bez vykonania kódu. Klient používa oddelené
+volania pre identitu, ceny, vyhľadávanie, výsledky, štatistiky a video. GraphQL
+volania v skúmanom module patria predikčným trhom a návrhom akumulovaných stávok,
+nie úplnej ponuke. Personalizované, interné a používateľské rozhrania sa nevolali.
+
+V druhej sonde skončilo 13 sekvenčných verejných GET výsledkom 200 za 6,07 s
+(odstup štartov ≥0,5 s). Nasledujúce údaje sú z tej istej dvojice futbal/tenis;
+latencia je čas odpovede, nie čas od vzniku ceny.
+
+| Cesta pozorovaná v klientovi | HTTP | Výsledok | B na linke / rozbalené | Čas odpovede |
+|---|---:|---|---:|---:|
+| Natívny detail v `markets` | 2 | 46 trhov / 142 výberov | 5 464 / 63 207 | 52–63 ms |
+| `structure/…/fixture/{id}?markets=true` | 2 | 2 správne ID; žiadne ceny ani trhy | 891 / 1 699 | 62–66 ms |
+| `structure/…/fixtures?fixtureIds=…` | 1 | 2 správne ID; žiadne ceny ani trhy | 633 / 1 715 | 57 ms |
+| `structure/…/tournaments?tournamentIds=…` | 1 | 2 správne ID súťaží; bez udalostí a cien | 399 / 827 | 58 ms |
+| `structure/…/prematch/tournament/list/{ids}` | 1 | Tie isté 2 súťaže; počet 9/8 oproti 9/9 na všeobecnej ceste | 388 / 802 | 96 ms |
+| `structure/…/sport/{sid}/categories` | 2 | Futbal 84, tenis 9; rovnaké ID ako `tournaments?categories=true` | 3 018 / 25 336 | 75–107 ms |
+
+Tenisový súťažný zoznam obsahoval 8 PREMATCH a 1 LIVE položku, čo zodpovedá
+rozdielu medzi oboma počtami. Dávky metadát vyžadujú vopred známe ID a nemôžu
+doplniť chýbajúci katalóg ani potvrdiť kurz. Ani `totalMarketCount=1` v štruktúre
+nie je deklarácia veľkosti úplného detailu: detaily vrátili 40 a 6 trhov.
+Opakovaný futbalový detail po približne 5 s bol rovnaký; latenciu cenovej zmeny
+z toho nemožno odvodiť.
+
+| Tri rovnaké udalosti | HTTP | Trhy / výbery v odpovedi | B na linke / rozbalené | Čas odpovede |
+|---|---:|---:|---:|---:|
+| Úplný detail | 3 | 287 / 887 | 30 278 / 412 606 | 60–155 ms |
+| Typovaný prehľad, dávka | 1 | 55 / 127 | 5 151 / 67 959 | 60 ms |
+| Bežný prehľad, dávka | 1 | 9 / 22 | 1 703 / 12 703 | 55 ms |
+
+Detail potvrdil v tejto vzorke 95,7 trhu na požiadavku, typovaný prehľad 55.
+Spoločné natívne ID trhov aj výberov, ceny a stavy sa zhodovali pri odstupe
+odpovedí do 2,8 s. Ide o zhodu snímok, nie o meranie oneskorenia cenovej zmeny.
+Platný detail je úplná náhrada; dávka s typmi potvrdzuje len vrátené trhy,
+neprítomnosť nie je pozastavenie ani odstránenie.
+
+| Alternatíva | Dôkaz a hranica |
+|---|---|
+| Agregácia a iné verzie | Verejný klient a záznamy doložili multi-ID prehľad a otestované dávky štruktúry bez cien, nie multi-ID úplný detail ani širší PREMATCH športový/súťažný výstup s cenami. Vyhľadávanie má vyhľadávací výraz, typy a veľkosť stránky; nepreukazuje úplný feed. Varianty výsledkov, odporúčaní a LIVE sa netestovali ako PREMATCH API. |
+| Podmienené REST | 93 štruktúrnych odpovedí nieslo `Last-Modified` a `s-maxage=5`. Koreň a futbalový zoznam súťaží vrátili pri `If-Modified-Since` v rámci okna cache HTTP 304/0 B tela. Koreň po približne 6 s vrátil 200. Ceny ani codebook nemali v skúmaných odpovediach validátor. 304 z cache nepotvrdzuje kurzy a neznižuje počet požiadaviek. |
+| Push a delta | Modul trhov spracúva vytvorenie, aktualizáciu aj zmazanie a podmieňuje odber príznakom; podľa pohľadu používa detailný alebo prehľadový kanál. Historický fixture stream: 2 501 LIVE správ za 25 min, žiadna PREMATCH. PREMATCH odber trhov v pozorovaných 21–26 min nedodal správu, hoci REST ceny sa menili. `v2` scoreboard nie je zdroj cien. To nepreukazuje, že na inej podporovanej zmluve PREMATCH push neexistuje. Bez dôkazu spojitosti a obnovy nemožno správami predlžovať platnosť PREMATCH cien. |
+| Oficiálne rozhrania | [Mobilná ponuka](https://www.ifortuna.sk/mobilne-stavkovanie) a [Fortuna Affiliates](https://fortuna-affiliates.com/) nedokumentujú verejný kurzový kontrakt pre tento zber. Pre súkromné/mobilné API alebo priamy feed treba od Fortuny písomné oprávnenie na použitie, rozsah dát, dokumentáciu a rozpočet. |
+| Licencovaní dodávatelia | [PulseScore](https://api.pulsescore.net/api/fortuna-sk/doc) dokumentuje 17 PREMATCH športov, strany do 30 udalostí, obnovu 2/5/10/20 min a push iba pre LIVE. [Dino](https://dino.markets/sources/fortuna-slovakia/) dokumentuje užší rozsah. Bez licencie/oprávnenia, kľúča a porovnania natívnych ID, pozastavení, úplnosti a oneskorenia ich nemožno použiť ako náhradu. Žiadne dátové volania. |
+
+**Rozhodnutie:** ponechať úplný detail + aditívny typovaný prehľad s existujúcim
+arbitrážnym plánovaním. Nebol potvrdený podporovaný zdroj, ktorý by v tejto
+architektúre zlepšil čerstvosť bez straty trhov alebo pravidiel potvrdenia.
+
+### Technický strop
+
+Drop-in `99-zzzz-fortuna-technical-rate.conf` na `proxmox2` explicitne nastavuje
+`FORTUNA_PREMATCH_MAX_RPS=10`. Bežiaci release ostal `3abdcd27fb4f`, `FORTUNA_LIVE=0`;
+pracovné/adaptívne maximum ostalo na autorizovaných 4/s (pozorované 3,999/s).
+Pri výskume bol zachovaný stav `native_rate.json` (kontrola SHA-256 počas
+odstávky a rovnaké posledné rozhodnutie regulátora po štarte). Guard a ostatné
+jednotky neboli reštartované. Zmena neoprávňuje posielať viac než 4/s.
+
+Lokálne dôkazy: `fortuna-discovery.octv5D8Z` v adresári merania
+`production-recovery-20261201.eAPWWC` (`before.json`, `live.jsonl`, `comparison.json`,
+oba `*_client_trace.jsonl`, `bundle-trace.jsonl`, `services-trace.jsonl`,
+`alternative-trace.jsonl` a snímky jednotiek). Surové telá nie sú súčasťou repozitára.
+
+### Inspector a nasadenie opravy objavovania
+
+`degraded` znamená, že natívny zberač hlási konkrétny nedostatok pokrytia; neznamená
+automaticky nečerstvé alebo nepoužiteľné kurzy. Pred nasadením opravy po štarte
+chýbalo 1 145 prvých snímok trhov a súťaž `ufo:tour:0c-01o` vrátila 0 z deklarovaného
+1 zápasu. Prijaté výbery boli podľa Inspectora čerstvé. Presné dôvody sú v
+`bookmakers.fortuna.adapter.prematch.reasons` v `ingest_status.json`; Inspector
+zobrazuje stav, postup objavovania a počet čakajúcich prvých snímok v samostatných poliach.
+
+V Inspectore `Tempo /s` číta z `prematch.http.adaptive_rate`: `current_rps` je
+aktuálny prevádzkový limit, `observed_rps` meraná rýchlosť, `adaptive_ceiling_rps`
+naučená horná hranica a `hard_max_rps` účinný autorizovaný strop. Hodnota 4/s
+je správna; konfiguračných 10/s nie je povolené prevádzkové tempo.
+
+Oprava má vlastný pin `99-zzzzz-fortuna-prematch-discovery.conf`, len pre Fortunu.
+Návrat k `3abdcd27fb4f`: zastav iba Fortunu, odlož iba tento drop-in a vykonaj
+`systemctl daemon-reload`. Over pôvodný `PYTHONPATH`, aktívny guard, `surebetctl
+collection check`, schválenie zberu a neprítomnosť Fortuna `ACCESS-STOP`; potom
+spusti len Fortunu. Technický drop-in, `native_rate.json` a ostatné služby ponechaj.

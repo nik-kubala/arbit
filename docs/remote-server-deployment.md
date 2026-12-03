@@ -283,7 +283,10 @@ ssh proxmox2
 Na serveri ako root skontroluj revíziu, dostupný výkon a stav zdrojov. Kľúče tempa sú v
 `/var/lib/surebet-server/automat/prematch/config.json`; pre tento host majú byť všetky štyri `1`.
 Fortuna využíva existujúci rozpočet 4 HTTP požiadavky/s (minimálny odstup 0,25 s).
-Nové tempo nad týmito hodnotami neaktivuj bez doloženého oprávnenia pre zdroj a režim.
+`FORTUNA_PREMATCH_MAX_RPS=10` je len technický strop, na `proxmox2` nastavený v
+`99-zzzz-fortuna-technical-rate.conf`. Nezvyšuje adaptívne tempo ani oprávnenie na
+zber. Tempo nad 4/s neaktivuj bez doloženého oprávnenia pre zdroj a režim;
+pri zmene technického stropu nemaž `native_rate.json`.
 Význam stropov a metriky Inspectora sú v [samostatných tempách](adaptive-bookmaker-rates.md).
 
 ```bash

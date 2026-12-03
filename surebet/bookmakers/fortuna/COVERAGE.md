@@ -1,6 +1,12 @@
 # Fortuna – pokrytie
 
-Posledné produkčné meranie PREMATCH (3. 12. 2026): 34–36 športov, 408–410 súťaží, 2 248–2 254 objavených udalostí, 2 248–2 253 úplných detailov a 171 382–171 626 natívnych trhov. `discovery_complete=false`; detail známych udalostí nedokazuje úplnosť celej ponuky. Metóda, porovnanie s D a nezávislý historický katalóg: [`VERIFICATION.md`](VERIFICATION.md#produkcia-d-proti-3abdcd27fb4f).
+Dlhšie produkčné meranie plánovača PREMATCH (3. 12. 2026): 34–36 športov, 408–410 súťaží, 2 248–2 254 objavených udalostí, 2 248–2 253 úplných detailov a 171 382–171 626 natívnych trhov. `discovery_complete=false`; detail známych udalostí nedokazuje úplnosť celej ponuky. Metóda, porovnanie s D a nezávislý historický katalóg: [`VERIFICATION.md`](VERIFICATION.md#produkcia-d-proti-3abdcd27fb4f).
+
+Súbežný nezávislý prechod z rovnakého dňa: 41 športov, 421 súťaží, 207 kategórií.
+Export mal 2 173 bežných PREMATCH zápasov, športové stránky 2 174, spoločných bolo
+2 161 (globálne natívne ID). Športové stránky vynechali aj jeden stále dostupný
+budúci zápas. [Audit ponuky a prenosu](VERIFICATION.md#prematch--súbežné-overenie-ponuky-a-prenosu-3-12-2026)
+uvádza rozdiely, vetvy `RACES`/`OUTRIGHTS` a hranice dôkazu.
 
 Historický natívny audit: 19. 11. 2026 (`VERIFICATION.md`); fixture tabuľky: `surebet/fortuna/fixtures` cez `python -m surebet.ingestion evidence fortuna`; historický browser beh: `docs/fortuna-spustenie.md` §13 (15. 11. 2026).
 

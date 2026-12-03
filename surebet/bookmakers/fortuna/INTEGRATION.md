@@ -25,14 +25,17 @@ Reťazec (natívny engine `surebet/fortuna/prematch.py`):
    - **typovaný vedľajší prehľad** `…/overview?fixtureIds=…&marketTypeIds=…` – popri detailoch dávky až 50 zápasov (`FORTUNA_SIDE_BATCH`, overené 10/20/50 vracajú to isté ako jednotlivé volania) len typy z codebooku `GET /offer/markets/api/v1_0/codebook/sport/{sportId}/overview-market-types?timeFilter=all` (TTL `FORTUNA_CODEBOOK_TTL` 6 h; futbal 13 typov, hokej 12, tenis 8). Únia typov športov dávky je zoradená, strop `FORTUNA_SIDE_TYPE_CAP` 64; zápas bez úspešného codebooku kanál nemá. Zlúčenie je aditívne – nahradí len vrátené trhy (typovaný prehľad má na zápas strop ~3 línie na typ a celkový strop trhov podľa počtu žiadaných typov – 12 typov → 18 trhov, 13 → 19 –, absencia nič nedokazuje) a neobnovuje `markets_at`/`detail_at` zápasu; obnovené trhy nesú vlastný `received_at` a `max_age` z intervalu prehľadu ich pásma. Trh z posledného detailu (`FixtureView.detail_ids`) však nevyprší skôr, než by vypršal podľa detailu (`adapter._map_prematch`), lebo ďalšia dávka ho môže pre strop vynechať; trh, ktorý detail nepotvrdil, má len platnosť prehľadu – žiadny limit sa nepredlžuje.
 
 Koniec zoznamu sa spozná podľa úspešnej autoritatívnej odpovede: odstránenie zápasu/trhu je dovolené len po úspešnej odpovedi, zlyhaná požiadavka nikdy nemaže dáta ani neposúva časy, a stará odpoveď (menší `Result.started_at`) nikdy neprepíše novšiu množinu trhov (`prematch.py:22-27`). Nový/zrušený zápas je vidieť zmenou `fixturesCount`, 404 na `matches` alebo `removed` v `status()`.
-Ak nový nadriadený katalóg stále deklaruje kladný počet v turnaji s jedinou vetvou `MATCHES`,
-predchádzajúca 404 sa eviduje ako rozpor pokrytia a zoznam zápasov sa preverí znova bez čakania
-na celé `matches_ttl`. Kladný súčet zmiešanej vetvy nehovorí, že turnaj má aj zápasy.
+Ak novší nadradený zoznam znova potvrdí chýbajúce položky v jedinej vetve `MATCHES`,
+po 404 alebo neúplnej odpovedi sa na opravu nečaká celé `matches_ttl`. Pri neúplnej
+odpovedi s kratším zoznamom než deklarujú obe strany sa nový pokus plánuje najskôr
+60 s od posledného. Kladný súčet zmiešanej vetvy nehovorí, že turnaj má aj zápasy.
 Neúplný zoznam (explicitná ďalšia strana, poškodený alebo duplicitný riadok, nesúlad počtu vo
 výlučnej vetve zápasov) pridá známe platné položky, no neodstraňuje chýbajúce. Stav pokrytia
 zostáva neúplný. Počet deklarovaný inou vetvou nie je dôkazom neúplnosti.
-Športové stránky `sport/{sid}/matches` boli doložené pre futbal, hokej a tenis; sú bez kurzov
-a nenahrádzajú celý objavovací strom. Počty, stránkovanie a medze dôkazu sú vo `VERIFICATION.md`.
+Športové stránky `sport/{sid}/matches` sú bez kurzov. Súbežný prechod 32 neprázdnych
+športov našiel aj opačný rozdiel: platný budúci zápas bol v súťažnom zozname, ale
+nie na športovej stránke. Používame ich iba na nezávislé porovnanie; úplnosť a
+autorita na odstránenie sa nepreukázali. Metóda a počty sú vo `VERIFICATION.md`.
 
 Prvé detaily zisťujú klasifikáciu podľa tých istých pravidiel, aké používa export; vek kurzu,
 párovanie ani zisk ju nemenia. Z prehľadu sa dá doložiť podporovaný trh, nie neprítomnosť ďalších trhov.
@@ -119,7 +122,7 @@ BOOKMAKERS=fortuna FORTUNA_LIVE=1 python -m surebet.ingestion serve
 ## Prečo táto stratégia
 
 - **PREMATCH len cez REST.** Web na stránke PREMATCH zápasu `market.{id}` neodoberá; vlastný odber PREMATCH zápasu nedostal za 21 min ani jednu správu, hoci sa kurzy v REST zmenili – PREMATCH preto ide len cez REST (`surebet/fortuna/README.md`, „Overené na reálnom webe“).
-- **Detail ako plná náhrada.** V dostupných PREMATCH záznamoch nie je doložený hromadný endpoint úplných detailov. Prehľad potvrdzuje len vrátené trhy; športová stránkovaná cesta z historického klienta ešte nemá overenú úplnosť ani autoritu.
+- **Detail ako plná náhrada.** V dostupných PREMATCH záznamoch nie je doložený hromadný endpoint úplných detailov. Prehľad potvrdzuje len vrátené trhy; podmienené odpovede štruktúry nie sú potvrdením cien.
 - **LIVE konzervatívne kvôli chýbajúcemu poradovému číslu trhu.** Bez čísla sa nedá zistiť, či je snímka novšia než posledná WS správa; preto okno `±margin` a AMBIGUOUS blokovanie namiesto hádania.
 - **Tri zdroje tej istej stávkovky.** Natívny PREMATCH engine, natívny LIVE runtime a browser zber (rozšírenie) sa dopĺňajú: natívny PREMATCH zbiera detaily, natívny LIVE spracúva push, a browser zber je nezávislá cesta pri odmietnutí natívneho WS (presný pôvod historického HTTP 403 nie je dokázaný). Most (`bridge._chosen`) vyberie **jeden stav na zápas podľa id**: ak ho nesie viac použiteľných zdrojov, vyhrá LIVE a potom novšie `confirmed_at`; ostatné sa spočítajú ako `shadowed`. Dva trhy jedného zápasu, ktoré by dali rovnaký kľúč, sa vyradia oba (`duplicate_key`) – radšej nič než nesprávny kurz.
 

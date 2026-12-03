@@ -1763,11 +1763,16 @@ class PrematchEngine:
             previous = ts.branches if not complete else {}
             ts.branches = {**previous, **{kind: ts.branches.get(kind) or _Listing() for kind in branches}}
             matches = ts.branches.get("matches")
-            if (matches is not None and matches.not_found and len(ts.branches) == 1
-                    and (tournament.fixtures_count or 0) > 0
-                    and matches.ok_at is not None and matches.ok_at < finished_at):
-                # Pozitívny nadradený katalóg potvrdzuje rozpor aj bez zmeny počtu.
-                matches.next_due = min(matches.next_due, finished_at)
+            declared = tournament.fixtures_count or 0
+            if matches is not None and len(ts.branches) == 1 and declared > 0:
+                # Čerstvý nadradený zoznam znova potvrdil chýbajúce zápasy.
+                if matches.not_found and matches.ok_at is not None and matches.ok_at < finished_at:
+                    matches.next_due = min(matches.next_due, finished_at)
+                if (matches.error == "partial_listing" and matches.observed_ids is not None
+                        and len(matches.observed_ids) < min(declared, matches.declared or 0)
+                        and matches.attempt_at is not None and matches.attempt_at < finished_at):
+                    retry = max(finished_at, matches.attempt_at + STRUCTURE_RETRY_SEC)
+                    matches.retry_at = min(matches.retry_at, retry)
             ts.filtered = bool(self._filtered_tournaments) and tournament.id not in self._filtered_tournaments
             sport.tournament_ids.add(tournament.id)
         sport.attempt_at = finished_at

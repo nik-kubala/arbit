@@ -992,6 +992,36 @@ def test_positive_tournament_rechecks_empty_matches_on_parent_refresh():
     assert {v.fixture.id for v in eng.views()} == expected, "pozitívny turnaj zostal prázdny po obnove rodiča"
 
 
+def test_positive_parent_rechecks_short_matches_without_removing_known_fixtures():
+    matches = _matches_all()
+    complete = matches[AHL]
+    expected = {f["id"] for f in complete["fixtures"]}
+    fake = FakeFortuna(sports=_sports_only_hockey(len(expected)),
+                       tournaments={HOCKEY: _tournaments({AHL})},
+                       matches=matches, overview=_load("overview_prematch.json"))
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1, matches_ttl=900))
+    eng.run_cycle(clock.t + 100)
+
+    # Zmena deklarovaného počtu načíta zoznam, v ktorom dočasne chýbajú aj známe zápasy.
+    new = _fixture("ufo:mtch:test-relist", "C - D", "C", "D", int((T0 + 5000) * 1000), AHL)
+    declared = len(expected) + 1
+    fake.tournaments[HOCKEY] = _tournaments({AHL}, counts={AHL: declared})
+    fake.matches[AHL] = _matches_payload(AHL, [], declared=declared)
+    clock.tick(301)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id for v in eng.views()} == expected
+    assert not eng.status()["coverage"]["discovery_complete"]
+
+    fake.matches[AHL] = _matches_payload(AHL, [*complete["fixtures"], new])
+    clock.tick(61)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id for v in eng.views()} == expected  # ešte bez nového potvrdenia rodiča
+    clock.tick(140)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id for v in eng.views()} == expected | {new["id"]}
+
+
 def test_matches_refetch_on_count_change():
     """Zmena fixturesCount v zozname turnajov vynúti matches aj pred TTL; delta bez OUTRIGHTS = incomplete."""
     fake = FakeFortuna(sports=_sports_only_hockey(65), tournaments={HOCKEY: _tournaments(RECORDED)},
@@ -2240,6 +2270,7 @@ def run():
              test_removal_only_after_successful_relist,
              test_timeout_keeps_old_markets, test_matches_refetch_on_count_change,
              test_positive_tournament_rechecks_empty_matches_on_parent_refresh,
+             test_positive_parent_rechecks_short_matches_without_removing_known_fixtures,
              test_config_filters, test_fit_scales_detail_tiers_to_budget, test_fit_scale_accounts_for_detail_cap,
              test_tiers_priority_and_no_starvation,
              test_structure_refresh_does_not_starve_markets, test_ttl_refresh_waits_behind_due_markets_until_defer,
