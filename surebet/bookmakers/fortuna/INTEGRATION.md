@@ -31,6 +31,8 @@ na celé `matches_ttl`. Kladný súčet zmiešanej vetvy nehovorí, že turnaj m
 Neúplný zoznam (explicitná ďalšia strana, poškodený alebo duplicitný riadok, nesúlad počtu vo
 výlučnej vetve zápasov) pridá známe platné položky, no neodstraňuje chýbajúce. Stav pokrytia
 zostáva neúplný. Počet deklarovaný inou vetvou nie je dôkazom neúplnosti.
+Športové stránky `sport/{sid}/matches` boli doložené pre futbal, hokej a tenis; sú bez kurzov
+a nenahrádzajú celý objavovací strom. Počty, stránkovanie a medze dôkazu sú vo `VERIFICATION.md`.
 
 Prvé detaily zisťujú klasifikáciu podľa tých istých pravidiel, aké používa export; vek kurzu,
 párovanie ani zisk ju nemenia. Z prehľadu sa dá doložiť podporovaný trh, nie neprítomnosť ďalších trhov.

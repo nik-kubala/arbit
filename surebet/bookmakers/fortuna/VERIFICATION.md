@@ -696,3 +696,166 @@ Skript posunul časy záznamov na „teraz“ a ceny menil deterministicky – d
 3. Tieňový beh scannera s prázdnymi `TELEGRAM_*`; porovnať `python -m surebet.ingestion status` s validačným dashboardom.
 4. Doklady vyhodnotenia (pravidlá stávkovky) pre trhy prenesené z produkčného providera; potom zmeniť ich `evidence` z „neoverené“.
 5. Pred odoslaním tipov s Fortunou skontrolovať `ingest_status.json` (`python -m surebet.ingestion status`) a `python -m surebet.ingestion explain fortuna <ufo:mtch:…>`.
+
+## PREMATCH – plánovanie a alternatívne zdroje (3. 12. 2026)
+
+**Športová stránka je katalóg, nie zdroj cien.** Analýza uloženého autorizovaného záznamu
+`tipos-fortuna-20261130/fortuna-real-site-verify/raw.json`, bez nových volaní. Cesta
+`GET /structure/api/v1_0/sport/{sid}/matches?timeFilter=all&pageSize=200&page=N`
+vracia šport, kategórie, súťaže a natívne ID udalostí. Pri každom športe sa unikátne ID rovnali
+`pagingInfo.totalCount`; posledná strana mala `hasNext=false`.
+
+| Šport | Strany | Kategórie / súťaže | PREMATCH / LIVE | Telo (B) | Čas odpovede (ms) |
+|---|---:|---:|---:|---:|---:|
+| Futbal | 5 | 69 / 126 | 774 / 28 | 807 953 | 63–185 |
+| Hokej | 1 | 12 / 19 | 88 / 13 | 105 089 | 68 |
+| Tenis | 2 | 8 / 41 | 207 / 35 | 219 815 | 83–110 |
+
+`totalMarketCount`, `hasMarkets` a `marketTypeIds` neobsahujú trhy, výbery ani ceny.
+Všetky zachytené udalosti mali `status=ACTIVE`, vrátane niektorých s `hasMarkets=false`.
+Nie je doložené, že športové stránky pokryjú všetky ostatné športy, dostihy a outrighty
+alebo že z nich možno autoritatívne vyhodnotiť odstránenie pri meniacej sa ponuke.
+Nenahrádzajú produkčný strom ani detail. Úplnosť vlastného listu sa nerovná úplnosti webu.
+
+Porovnanie s `export_before.json` (čas exportu o 76 s skôr než začiatok zberu stránok):
+z 1 069 PREMATCH ID na stránkach bolo v zberači 1 062. Chýbalo šesť futbalových a jeden
+hokejový zápas. Všetky mali `hasMarkets=true` a jeden deklarovaný trh; štyri mali štart
+do 21 s od začiatku zberu stránok. Katalóg obsahoval štyri súťaže osamotené oproti exportu;
+export obsahoval aj dva zápasy, ktoré na stránkach neboli. Je to dôkaz rozdielu medzi
+snímkami, nie dôkaz trvalého výpadku, skutočnej dostupnosti cien ani dôvod mazať položky.
+
+Dávkový prehľad s ID zápasov a typmi trhov je rýchly, ale obmedzený codebookom a stropom
+línií (pozri `INTEGRATION.md`); absencia z neho neznamená odstránenie ani pozastavenie.
+V záznamoch `raw2.json` a `raw3.json` dávka 40 zápasov vrátila 498 trhov a 1 157 výberov
+(586 704 B, 179 ms). Žiadosť o päť typov mimo codebooku vrátila 0 trhov v 10 zápasoch.
+Pre ten istý hokejový zápas (odstup 1,3 s) bol prienik 18 trhov: prehľad 18/42 trhov/výberov,
+detail 172/428 (227 812 B). Dávka šetrí požiadavky, ale plnú ponuku nenahradí.
+Viac-ID úplný detail, športový/súťažný dávkový detail ani PREMATCH delta či stream neboli
+preukázané. V historickej vzorke `/fixtures` prenášal LIVE udalosti a PREMATCH `market.{fid}`
+bez aktualizácií nepreukázal PREMATCH podporu; REST neposkytol ETag/Last-Modified
+(`docs/bookmaker-collection-optimization.md`). HTTP latencia nie je latencia vzniku kurzu.
+
+**Offline:** Python 3.11 a 3.14: `surebet.tests`, `surebet.fortuna_validation.tests` a
+`surebet.fortuna.e2e` (localhost); integračná brána 15 záznamov, 0 neaktuálnych; izolované
+demo 1 tip bez notifikácií. Deterministický replay s rovnakým vstupom a limitom 4/s:
+
+| Syntetická ponuka | Vek pre výpočet p95 D → nový (s) | Pozorovania použiteľných trhov D → nový |
+|---|---:|---:|
+| Reprezentatívna | 854 → 776 | 59 902 → 59 952 |
+| Väčšia | 1 445 → 838 | 91 091 → 91 038 |
+
+Vo väčšej simulácii sa časť hlavných trhov pred štartom zhoršila. Replay nie je dôkazom
+produkčnej čerstvosti ani rozšírenia ponuky.
+
+### Produkcia: D proti `3abdcd27fb4f`
+
+`proxmox2`, iba Fortuna PREMATCH; guard, Gateway, Scanner, Inspector a ostatné
+zberače bez reštartu. Tri produkčné exporty každých 5 minút: D `71874057c3c0`
+20:47–20:57, nový 21:45–21:55 SEČ. Snímka + kurzorové delty prešli skutočným
+`OddsStore` a `bridge.export`. Vek je medián príslušného percentilu z troch
+snímok. Nie je to simultánny test; ponuka aj zaťaženie sa menili.
+
+| Vek potvrdenia (s) | D p50 / p90 / p95 / p99 | Nový p50 / p90 / p95 / p99 |
+|---|---:|---:|
+| Natívne trhy | 366 / 913 / 966 / 1 293 | 511 / 669 / 700 / 1 783 |
+| Trhy pripustené do výpočtu | 366 / 1 121 / 1 223 / 1 297 | 260 / 658 / 686 / 832 |
+
+| Pásmo / zdroj | p95 natívny D → nový (s) | p95 pre výpočet D → nový (s) |
+|---|---:|---:|
+| Do štartu ≤1 h | 105 → 93 | 69 → 82 |
+| 1–6 h | 284 → 429 | 271 → 169 |
+| 6–24 h | 620 → 426 | 625 → 393 |
+| >24 h | 1 144 → 952 | 1 259 → 695 |
+| Typy zahrnuté v codebooku prehľadu | 1 129 → 667 | 1 144 → 668 |
+| Typy mimo codebooku prehľadu | 966 → 690 | 1 267 → 695 |
+| Zápasy s podporovanými trhmi | 966 → 676 | 1 223 → 686 |
+| Nepodporovaný šport / trhy | 710 / 1 102 → 1 854 / 1 867 | — |
+
+Codebook určuje typy; hranica dávky znamená, že nie každú líniu podporovaného
+typu obnovil prehľad. Na spoločných `(fixture_id, market_id)` pri zhodnom športe
+a pásme zostalo všetkých 47 250 / 47 422 / 47 457 predtým použiteľných trhov
+použiteľných. Ich natívny p95 klesol z 1 224 / 1 245 / 974 na 688 / 919 / 454 s.
+4 648–4 788 natívnych ID bolo len v D, 3 064–3 278 len v nových snímkach.
+Spoločná podskupina do 1 h má iba 6–7 trhov na pár; zrýchlenie tesne pred
+štartom nie je preukázané. `bridge.export` znamená vstup do výpočtu, nie potvrdenie
+zhody s inou stávkovkou alebo nájdený surebet.
+V oboch verziách sa pri všetkých trhoch pripustených do výpočtu použil
+natívny čas trhu, nie náhradný čas zápasu.
+
+| Pokrytie a prevádzka | D | Nový |
+|---|---:|---:|
+| Športy / súťaže / PREMATCH udalosti | 35–36 / 409–410 / 2 247–2 251 | 34–36 / 408–410 / 2 248–2 254 |
+| Úplné / čiastočné snímky v exporte | 2 247–2 251 / 0 | 2 248–2 253 / 0 |
+| Natívne trhy / výbery | 172 859–173 197 / 390 064–391 264 | 171 382–171 626 / 388 217–388 699 |
+| Trhy pre výpočet / ceny | 48 183–48 385 / 139 692–140 218 | 48 571–48 588 / 140 429–140 465 |
+| Expirované natívne trhy / neklasifikované trhy | 0 / 120 287–120 458 | 1–37 / 118 395–118 518 |
+| HTTP celkom (okno ~10 min), štruktúra+codebook / prehľad / detail | 2 360: 335 / 111 / 1 914 | 2 384: 404 / 67 / 1 913 |
+| Efektívne / autorizované požiadavky za sekundu | 3,865 / 4 | 3,887 / 4 |
+| HTTP 404 / iné chyby / p95 úspešnej odpovede | 9 / 0 / 111,1 ms | 4 / 0 / 108,5 ms |
+| Trhy / skutočne vyžiadaný typovaný prehľad | 344 | 427 |
+| Zmeny potvrdení trhov / HTTP (dolná hranica zo snímok) | 53,0 | 76,2 |
+| Potvrdenia udalosti / HTTP: prehľad / detail (dolná hranica) | 0,94 / 0,63 | 0,57 / 0,66 |
+| TCP RX / dekomprimované telá, MiB/h | 90,5 / 1 117 | 107,2 / 1 405 |
+| CPU Fortuna (jadro) / pamäť Fortuna (MiB) | 0,232 / 605 | 0,233 / 624 |
+| Špička hostiteľského PSI CPU / RAM, swap-out | 2,98 % / 0 %, 0 | 3,33 % / 0 %, 0 |
+
+Limit objavovania: `discovery_complete=false` v oboch oknách. Nový zber v
+šiestich teplých odberoch hlásil 2–3 rozpory medzi deklarovaným počtom a stavom
+zoznamu; čiastočné zoznamy 0. Na konci 2 253 z 2 254 udalostí malo detail, nový
+zápas ešte čakal. Počet športov, súťaží ani natívnych trhov nedokazuje rovnakú
+alebo úplnú ponuku webu. Ochrana čiastočných odpovedí je pokrytá regresiami.
+
+| Plánovanie po zohriatí (21:30–21:55, 5 765 HTTP) | Udalosti na konci | Pokusy o detail | Pozorovaný odstup p50 / p95 (s) | Max. vek detailu (s) |
+|---|---:|---:|---:|---:|
+| Podporované | 1 556 | 4 504 | 479 / 965 | 1 268 |
+| Nové/neznáme | 1 | 15 | — | — |
+| Nepodporovaný šport | 508 | 156 | 1 802 / 1 816 | 2 261 |
+| Nepodporované trhy | 189 | 130 | 1 801 / 1 805 | 2 253 |
+
+Súčet pokusov je 4 805: 4 804 skončilo, jeden bol ešte rozbehnutý. Sedem udalostí
+prešlo z pozadia do podporovanej skupiny. D nemal tieto počítadlá; rovnakou
+klasifikáciou exportu mal 1 554–1 557 podporovaných, 505–507 nepodporovaných
+športom a 185–190 nepodporovaných trhom. Odstup pozorovaných detailov D v
+podporovanej skupine p50 približne 663–666 s, p95 1 324–1 332 s; päťminútové
+vzorky môžu preskočiť obnovu. Vo vzorkách D najviac 174 detailov po termíne
+(106 s), nový v širšom okne najviac 240 (320 s), bez detailu na pozadí po
+termíne. Nový plán sa rozhoduje podľa reálnej kapacity, nie vyššieho stropu.
+
+**Celé kolo:** D mal najstarší detail 1 322–1 329 s, keď všetky známe
+udalosti mali detail. V dvoch doplnkových deltoch nového zberača malo detail
+2 251/2 251 a 2 249/2 249 známych udalostí, s najstarším detailom 2 477 a 1 334 s.
+Ide o vek snímky v danom okamihu, nie nameraný interval kola. Najvyšší vek
+pozadia vrátane doplnkových odberov bol 2 477 s, bez pozorovaného omeškania
+pozadia nad 2 700 s. Od 21:30 do 22:04 sa overila aspoň jedna nová detailná
+snímka po začiatku okna u všetkých 1 840 z 2 178 pôvodných udalostí s
+nepretržitým dôkazom v rovnakom štartovom pásme (najneskôr za 2 031 s).
+U ďalších 338 nie je dôkaz súvislý (napr. zmena pásma alebo chýbajúci
+potvrdený detail v medzisnímke). Úplné kolo celej meniacej sa ponuky ani
+neprítomnosť dlhodobého vyhladovania sa z tohto okna nedajú potvrdiť.
+
+Technický strop `FORTUNA_PREMATCH_MAX_RPS=10` sám tempo nezvyšuje. Na serveri
+štart, adaptívna hranica aj tvrdý strop 4/s, existujúci `native_rate.json` zachovaný.
+Nová povolená hranica nad 4/s nebola doložená. Bez dodatočných prieskumných volaní
+do Fortuny, bez pozorovaného `ACCESS-STOP` Fortuny alebo zásahu guardu;
+Tipos `ACCESS-STOP` ostal.
+
+**Návrat na D (iba pri rozhodnutí vrátiť verziu):** na `proxmox2` ako `root`
+spúšťaj kroky po jednom; pri chybe nepokračuj. `99-zz-fortuna-isolated-experiment.conf`
+ostáva na mieste. Nepouži `surebetctl collection off` (zastavilo by ostatných).
+
+```bash
+systemctl stop surebet-server-fortuna.service
+backup=$(mktemp -d /root/fortuna-intelligence-rollback.XXXXXXXX)
+mv /etc/systemd/system/surebet-server-fortuna.service.d/99-zzz-fortuna-prematch-intelligence.conf "$backup/"
+systemctl daemon-reload
+systemctl show -p Environment --value surebet-server-fortuna.service | tr ' ' '\n' | grep -Fx PYTHONPATH=/opt/surebet-server/releases/fortuna-variant-corrected
+systemctl is-active surebet-server-collection-guard.service
+surebetctl collection check
+test -f /run/surebet-server/live-approved && test ! -e /var/lib/surebet-server/fortuna/ACCESS-STOP && test -f /var/lib/surebet-server/tipos/ACCESS-STOP
+systemctl start surebet-server-fortuna.service
+systemctl show -p ActiveState -p MainPID -p NRestarts surebet-server-fortuna.service
+```
+
+Po štarte over `FORTUNA_LIVE=0`, načítaný pin D, zdravý export a nezmenený
+limit 4/s. `ACCESS-STOP` pri návrate nemaž. Stav regulátora ani databázy sa
+nemenia.
