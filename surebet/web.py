@@ -103,6 +103,7 @@ SETTINGS = {
     "INGEST_MAX_SEND_AGE_SEC": ("Adaptéry – neposlať tip s neovereným kurzom starším ako (s; 0 = vypnuté)", "number"),
     "FORTUNA_MODE": ("Fortuna – režim (light = len prehľad, balanced, max = max. pokrytie)", "text"),
     "FORTUNA_MIN_INTERVAL": ("Fortuna PRE-MATCH – min. odstup requestov (s)", "number"),
+    "FORTUNA_PREMATCH_MAX_RPS": ("Fortuna PRE-MATCH – technický strop adaptívneho tempa (req/s)", "number"),
     "FORTUNA_WORKERS": ("Fortuna PRE-MATCH – max. súbežných requestov", "number"),
     "FORTUNA_OVERVIEW_BATCH": ("Fortuna PRE-MATCH – zápasov v jednej požiadavke prehľadu (overené 2)", "number"),
     "FORTUNA_SPORTS": ("Fortuna – zber len týchto športov (prázdne = všetky; napr. icehockey,ufo:sprt:0y)", "text"),
@@ -871,9 +872,14 @@ def create_app() -> Flask:
                 if not v:
                     continue          # prázdne pole = nemeniť
                 try:
-                    float(v)
+                    number = float(v)
                 except ValueError:
                     return jsonify(error=f"{SETTINGS[k][0]}: musí byť číslo"), 400
+                if k == "FORTUNA_PREMATCH_MAX_RPS":
+                    from .ingestion.transport.rate import MIN_RATE
+
+                    if not MIN_RATE <= number <= 10:
+                        return jsonify(error=f"{k}: rozsah {MIN_RATE}–10 req/s"), 400
             if kind == "int":
                 if not v:
                     continue

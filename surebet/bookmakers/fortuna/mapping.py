@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Iterable
 
 from ...fortuna import model as fm
+from ...ingestion import semantics
 from ...ingestion.contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH, NOT_APPLICABLE,
                                    OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER, Fixture, Market,
                                    Selection, Semantics, interval_role)
@@ -653,14 +654,33 @@ def _selection(o: fm.Outcome, role: str | None) -> Selection:
     return Selection(o.id, o.name, o.odds, OPEN if o.display_type == fm.OPEN else SUSPENDED, role, extra)
 
 
+def prematch_priority(fx: fm.Fixture, markets: tuple[fm.Market, ...]) -> tuple[str, float | None]:
+    """Potenciál trhu bez ohľadu na stav kurzu, vek, identitu či ponuku druhej stávkovky."""
+    sport = SPORTS.get(fx.sport_id or "")
+    if sport not in semantics.SPORTS:
+        return "unsupported_sport", None
+    relevant = False
+    oldest_detail = None
+    for m in markets:
+        sem, _, _ = _market_classification(fx, m)
+        if sem is not None and semantics.engine_market(sport, sem)[0] is not None:
+            relevant = True
+            if m.endpoint == "detail" and (oldest_detail is None or m.received_at < oldest_detail):
+                oldest_detail = m.received_at
+    return ("relevant" if relevant else "unsupported_markets"), oldest_detail
+
+
+def _market_classification(fx: fm.Fixture, m: fm.Market) -> tuple[Semantics | None, dict[str, str], str | None]:
+    if m.fixture_id != fx.id:
+        return None, {}, "trh iného zápasu"
+    if fx.id.startswith(("ufo:otrt:", "ufo:race:")):
+        return None, {}, "vyhodnotenie nezápasovej ponuky neoverené"
+    return classify(fx, m)
+
+
 def market(fixture: fm.Fixture, m: fm.Market, confirmed_at: float | None = None,
            max_age: float | None = None) -> Market:
-    if m.fixture_id != fixture.id:
-        sem, roles, note = None, {}, "trh iného zápasu"
-    elif fixture.id.startswith(("ufo:otrt:", "ufo:race:")):
-        sem, roles, note = None, {}, "vyhodnotenie nezápasovej ponuky neoverené"
-    else:
-        sem, roles, note = classify(fixture, m)
+    sem, roles, note = _market_classification(fixture, m)
     extra = {k: v for k, v in (("type_name", m.market_type_name), ("kind", m.kind), ("variant", m.variant),
                                ("specifiers", m.specifiers), ("group", m.synthetic_group_key),
                                ("overview", m.overview)) if v is not None}

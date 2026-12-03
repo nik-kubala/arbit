@@ -6,13 +6,13 @@ vydáva nemenné FixtureView snímky (všetky trhy vrátane nepodporovaných a s
 Plánovanie (jedna fronta úloh nad perzistentným poolom `workers` vlákien):
 - posuvné okno: nová úloha sa odošle hneď, ako sa uvoľní miesto (žiadna bariéra dávky),
 - rozpracovaný šport/turnaj/zápas sa neodošle druhýkrát (deduplikácia v plánovači),
-- poradie: štruktúra -> prvé snímky (podľa času štartu) -> splatné obnovy podľa normalizovaného
-  meškania (now - due) / interval; pri preťažení sa všetky intervaly naťahujú rovnomerne, nikto nehladuje,
+- samostatný plán objavovania a obnovy. Prvé snímky predbiehajú bežné obnovy; pozadie využíva voľné
+  miesta, po prekročení termínu ide najstarší splatný detail pred obnovy aj prvé snímky,
 - `fit`: pásma detailu sú tvar, nie pevné čísla – násobia sa tak, aby plán obnovy zaplnil rozpočet pruhu
   (kapacita − odhad štruktúry − ostatné kanály); dopyt teda trvalo neprekračuje kapacitu ani ju nenecháva ležať,
 - dva kanály trhov na zápas: detail (všetky trhy, `tiers`) a dávkové overview (hlavné trhy, `overview_tiers`);
   každý má vlastný čas snímky a Market.received_at nesie čas odpovede, ktorá trh priniesla,
-- zápas po čase štartu sa už neobnovuje (prechádza do LIVE); jeho turnaj sa preto skôr znovu načíta.
+- po plánovanom štarte sa overí nadradený zoznam; stav LIVE sa z času neodvodzuje.
 
 Zásady:
 - zlyhaná požiadavka NIKDY nemaže dáta ani neposúva časy (staré trhy si držia staré received_at),
@@ -85,6 +85,9 @@ FIT_MIN_SCALE = 0.5
 FIT_MAX_SCALE = 4.0
 HOT_SHARE = 0.25            # najviac štvrtina kapacity pre zápasy s boostom (4 req/s, hot 30 s -> 30 zápasov)
 DIAG_SAMPLES = 4096          # posledné vzorky diagnostiky obnovy (medzery medzi detailmi, oneskorenie fronty)
+BACKGROUND_SPARE_SEC = 1800  # pozadie môže využiť voľný slot po 30 min
+BACKGROUND_DUE_SEC = 2700    # po 45 min má prednosť najstarší splatný detail
+BACKGROUND = frozenset(("unsupported_sport", "unsupported_markets"))
 
 _COUNT_KEYS = ("markets", "outcomes", "open", "suspended", "invalid",
                "markets_open", "markets_suspended", "markets_invalid")
@@ -134,6 +137,7 @@ class FixtureView:
     overview_at: float | None = None    # finished_at poslednej aplikovanej snímky overview
     detail_scale: float = 0.0           # mierka platnosti detailu spolu s trhmi (refresh_interval(view=…))
     detail_ids: frozenset = frozenset() # ID trhov poslednej snímky detailu (ich platnosť neskracuje vedľajší kanál)
+    detail_adapt: float = 1.0           # násobok podľa volatility v čase toho istého potvrdenia
 
 
 @dataclass
@@ -202,6 +206,7 @@ class _FixtureState:
     # pásmom: boost/nové zápasy platnosť potvrdeného kurzu nepredĺžia ani nezmenia token exportu; 0 = bez detailu
     detail_scale: float = 0.0
     detail_ids: frozenset = frozenset()             # ID trhov poslednej aplikovanej snímky detailu
+    detail_adapt: float = 1.0
     overview_at: float | None = None
     overview_started_at: float = -1.0
     overview_authoritative_started_at: float = -1.0
@@ -215,6 +220,9 @@ class _FixtureState:
     change_rate: float | None = None                # EWMA podielu zmenených výsledkov detailu za sekundu
     fetch_ok: int = 0
     fetch_fail: int = 0
+    priority: str = "classification"
+    relevant_detail_at: float | None = None
+    request_floor: float = -1.0                   # po zmene fázy/času nezoberieme odpoveď pre starú udalosť
     counts: dict = field(default_factory=lambda: {k: 0 for k in _COUNT_KEYS})
 
 
@@ -241,7 +249,7 @@ class _FetchOutcome:
     error: str | None = None
     issues: Issues | None = None
     replace: bool = False                           # detail = autoritatívna náhrada celej množiny
-    unsupported_detail: bool = False                # detail vrátil 404 / ne-list
+    unsupported_detail: bool = False                # detail vrátil 404
     detail_result: tuple[float, str] | None = None
     side: bool = False                              # overview odoslané ako vedľajší kanál (rola pri požiadavke)
     typed: bool = False                             # overview odoslané s marketTypeIds (typovaný filter)
@@ -364,7 +372,8 @@ class PrematchEngine:
     """
 
     def __init__(self, http: FortunaHTTP, config: PrematchConfig | None = None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 priority: Callable[[Fixture, tuple[Market, ...]], tuple[str, float | None]] | None = None) -> None:
         self.http = http
         self.cfg = config or PrematchConfig()
         if self.cfg.mode not in MODES:
@@ -372,6 +381,10 @@ class PrematchEngine:
         if self.cfg.markets not in MARKETS_MODES:
             raise ValueError(f"neznámy markets {self.cfg.markets!r} (čakám {MARKETS_MODES})")
         self.clock = clock
+        self._priority = priority
+        self._schedule_fit: tuple[float, float] | None = None
+        self._detail_requests_by_priority = Counter()
+        self._promoted = Counter()
         self._workers = max(1, int(self.cfg.workers))
         self._lock = threading.RLock()
         self._wake = threading.Event()
@@ -405,6 +418,7 @@ class PrematchEngine:
         # diagnostika obnovy (ohraničená): (pásmo, s medzi úspešnými detailmi), oneskorenie splatného detailu pri
         # výbere, čakanie nového zápasu na prvý detail
         self._diag_gap: deque[tuple[str, float]] = deque(maxlen=DIAG_SAMPLES)
+        self._priority_gaps: deque[tuple[str, float]] = deque(maxlen=DIAG_SAMPLES)
         self._diag_delay: deque[float] = deque(maxlen=DIAG_SAMPLES)
         self._diag_first: deque[float] = deque(maxlen=DIAG_SAMPLES)
         self._ok_structure_runs = 0
@@ -440,7 +454,7 @@ class PrematchEngine:
         """Konzistentná snímka PRE-MATCH zápasov (bez LIVE a iných druhov)."""
         with self._lock:
             out = [FixtureView(st.fixture, st.league, st.markets, st.markets_at, st.markets_endpoint,
-                               st.detail_at, st.overview_at, st.detail_scale, st.detail_ids)
+                               st.detail_at, st.overview_at, st.detail_scale, st.detail_ids, st.detail_adapt)
                    for st in self._fixtures.values() if st.fixture.kind == "PREMATCH"]
         out.sort(key=lambda v: (v.fixture.start_ms is None, v.fixture.start_ms or 0, v.fixture.id))
         return out
@@ -458,11 +472,13 @@ class PrematchEngine:
                                    prefer_overview_until=st.prefer_overview_until if st else 0.0,
                                    hot_until=st.hot_until if st else 0.0,
                                    change_rate=st.change_rate if st else None,
-                                   detail_scale=st.detail_scale if st else 0.0)
+                                   detail_scale=st.detail_scale if st else 0.0,
+                                   detail_adapt=st.detail_adapt if st else 1.0)
             ep = endpoint or self._plan_unit_endpoint(st, now)[0]
             if not hot and ep == "detail":
                 scale = view.detail_scale if view is not None else st.detail_scale
-                return self._interval(st, ep, now, hot=False, scale=scale or 1.0)
+                adapt = view.detail_adapt if view is not None else st.detail_adapt
+                return self._interval(st, ep, now, hot=False, scale=scale or 1.0, adapt=adapt)
             if ep == "side_overview":
                 return self._interval(st, "overview", now, hot=hot, side=True)
             if not hot and ep == "overview":
@@ -478,12 +494,14 @@ class PrematchEngine:
         now = self.clock()
         with self._lock:
             st = self._fixtures.get(fixture_id)
-            if st is None:
+            if st is None or not self._market_schedulable(st.fixture, now):
                 return False
             endpoint, probe = self._plan_unit_endpoint(st, now)
             if probe:
                 self._last_detail_probe = now
             self._inflight_fx[fixture_id] += 1
+            if endpoint == "detail":
+                self._detail_requests_by_priority[st.priority] += 1
         try:
             outcomes, _ = self._fetch_unit(_Task(endpoint, fixtures=(fixture_id,), probe=probe))
         finally:
@@ -506,11 +524,12 @@ class PrematchEngine:
             if capacity not in (0, INF):
                 limit = max(1, int(capacity * HOT_SHARE * self.cfg.hot_interval))
                 hot = sorted((st for st in self._fixtures.values()
-                              if st.hot_until > now and st.fixture.kind == "PREMATCH" and not self._started(st, now)),
+                              if st.hot_until > now and self._market_schedulable(st.fixture, now)),
                              key=lambda s: s.hot_until, reverse=True)
                 for st in hot[limit:]:
                     st.hot_until = 0.0
             self._fit = None
+            self._schedule_fit = None
             self._rank_dirty = True
         self._wake.set()
 
@@ -596,8 +615,12 @@ class PrematchEngine:
             report["state"] = st["state"]
             # Skutočný tlak na čerstvosť: po termíne je aspoň jeden zápas. Rast tempa je inak tichý.
             if (set_demand := getattr(self.http, "set_demand", None)) is not None:
-                set_demand(bool(st["fixtures"]["overdue"]), pending=st["fixtures"]["never_fetched"],
-                           overdue=st["fixtures"]["overdue"])
+                groups = st["schedule"]["groups"]
+                overdue = (st["fixtures"]["overdue"] if self._priority is None
+                           else sum(g["overdue"] for g in groups.values()))
+                pending = (st["fixtures"]["never_fetched"] if self._priority is None
+                           else sum(g["awaiting_snapshot"] for g in groups.values()))
+                set_demand(bool(overdue), pending=pending, overdue=overdue)
             with self._lock:
                 self._last_cycle = report
         return report
@@ -610,7 +633,9 @@ class PrematchEngine:
         with self._lock:
             reasons: list[str] = []
             # --- zoznam športov ---
-            if self._sports_ok_at is None:
+            if self._sports_error == "partial_sports":
+                reasons.append("zoznam športov je neúplný")
+            elif self._sports_ok_at is None:
                 reasons += [f"zoznam športov zlyhal ({self._sports_error})" if self._sports_error
                             else "zoznam športov ešte nebol stiahnutý"]
             elif _list_state(self._sports_ok_at, self._sports_error, self._sports_attempt_at,
@@ -624,7 +649,8 @@ class PrematchEngine:
                 st = self._sports[sid]
                 if not self._sport_eligible(st):
                     continue
-                state = _list_state(st.ok_at, st.error, st.attempt_at, cfg.tournaments_ttl, now)
+                state = ("failed" if st.error == "partial_tournaments" else
+                         _list_state(st.ok_at, st.error, st.attempt_at, cfg.tournaments_ttl, now))
                 if state == "ok":
                     sport_ok += 1
                 elif state == "failed":
@@ -665,7 +691,7 @@ class PrematchEngine:
                     continue
                 t_never += any(ls.ok_at is None for ls in ts.branches.values())
                 has_outrights = "outrights" in ts.branches
-                states = {("failed" if has_outrights and ls.error else
+                states = {("failed" if ls.error and (has_outrights or ls.error == "partial_listing") else
                            _list_state(ls.ok_at, ls.error, ls.attempt_at, cfg.matches_ttl, now))
                           for ls in ts.branches.values()}
                 fresh = states == {"ok"}
@@ -681,16 +707,16 @@ class PrematchEngine:
                 if has_outrights:
                     observed, declared, conflict = self._non_match_count(ts)
                     if observed is not None and declared is not None and (observed != declared or conflict):
-                        latest = max(ls.ok_at for ls in ts.branches.values() if ls.ok_at is not None)
+                        latest = max((ls.ok_at for ls in ts.branches.values() if ls.ok_at is not None), default=None)
                         mismatches.append({"tournament": tid, "name": ts.tournament.name, "declared": declared,
                                            "received": observed, "ok_at": latest,
                                            "classification": "incomplete" if observed < declared else "flagged"})
                     if not self._non_match_complete(ts, observed, declared, conflict):
                         reasons.append(f"turnaj {ts.tournament.name} ({tid}): neúplné vetvy ponuky "
                                        f"(deklarované {declared}, prijaté {observed}, rozpor počtov {conflict})")
-                elif fresh:
+                elif fresh or ts.branches["matches"].error == "partial_listing":
                     ls = ts.branches["matches"]
-                    received = len(ls.known_ids)
+                    received = len(ls.observed_ids if ls.observed_ids is not None else ls.known_ids)
                     declared = ls.declared if ls.declared is not None else ts.tournament.fixtures_count
                     if declared is not None and received != declared:
                         mismatches.append({"tournament": tid, "name": ts.tournament.name, "declared": declared,
@@ -735,6 +761,10 @@ class PrematchEngine:
             side_demand = 0.0
             intervals: list[float] = []
             non_match_counts: Counter = Counter()
+            groups: dict[str, dict] = {}
+            targets: dict[str, list[float]] = {}
+            group_ages: dict[str, list[float]] = {}
+            unschedulable = 0
             detail_results = dict.fromkeys(("unconfirmed", "nonempty", "empty", "failed"), 0)
             pre_sports: set[str] = set()
             pre_tournaments: set[str] = set()
@@ -745,10 +775,16 @@ class PrematchEngine:
                 f_pre += 1
                 pre_sports.add(st.fixture.sport_id or st.fixture.sport_seo or "unknown")
                 pre_tournaments.add(st.fixture.tournament_id or st.fixture.tournament_seo or "")
-                started = self._started(st, now)
+                started = self._started(st.fixture, now)
                 ep = self._plan_unit_endpoint(st, now)[0]
-                interval = self._interval(st, ep, now)
                 main_at = st.detail_at if ep == "detail" else self._overview_at(st)
+                interval = self._scheduled_interval(st, ep, now)
+                if self._priority is not None and not started and not self._market_schedulable(st.fixture, now):
+                    unschedulable += 1
+                    continue
+                if self._priority is not None and started:
+                    f_started += 1
+                    continue
                 if st.markets_at is None:
                     f_never += 1
                 else:
@@ -762,6 +798,16 @@ class PrematchEngine:
                 if started:
                     f_started += 1
                     continue
+                if self._priority is not None:
+                    overdue = main_at is not None and now - main_at > interval
+                    group = groups.setdefault(st.priority, {"fixtures": 0, "awaiting_snapshot": 0, "overdue": 0})
+                    group["fixtures"] += 1
+                    group["awaiting_snapshot"] += main_at is None
+                    group["overdue"] += overdue
+                    if ep == "detail":
+                        targets.setdefault(st.priority, []).append(interval)
+                    if st.detail_at is not None:
+                        group_ages.setdefault(st.priority, []).append(now - st.detail_at)
                 intervals.append(interval)
                 detail_results[st.detail_result[1]] += 1
                 hot += st.hot_until > now
@@ -778,13 +824,13 @@ class PrematchEngine:
                 else:
                     uncovered.append(st.fixture.id)
                 demand += 1.0 / interval if ep == "detail" else 1.0 / (interval * batch)
-                if side_on and ep == "detail" and self._side_types(st) is not None:
+                if side_on and ep == "detail" and st.priority not in BACKGROUND and self._side_types(st) is not None:
                     side = 1.0 / (self._interval(st, "overview", now) * side_batch)
                     side_demand += side
                     demand += side
                 if st.fixture.id.startswith(NON_MATCH_PREFIXES):
                     non_match_counts[st.fixture.id.split(":")[1]] += 1
-            eligible = f_pre - f_started
+            eligible = f_pre - f_started - unschedulable
             if uncovered:
                 reasons += _reason("zápasy ešte nemajú snímku trhov", sorted(uncovered))
             complete = not reasons
@@ -799,6 +845,13 @@ class PrematchEngine:
             gaps: dict[str, list[float]] = {}
             for label, gap in self._diag_gap:
                 gaps.setdefault(label, []).append(gap)
+            priority_gaps: dict[str, list[float]] = {}
+            for label, gap in self._priority_gaps:
+                priority_gaps.setdefault(label, []).append(gap)
+            for label, group in groups.items():
+                group.update(detail_target_sec=_age_stats(targets.get(label, [])),
+                             detail_age_sec=_age_stats(group_ages.get(label, [])),
+                             detail_refresh_gap_sec=_age_stats(priority_gaps.get(label, [])))
             return {
                 "state": state,
                 "mode": cfg.mode,
@@ -851,6 +904,8 @@ class PrematchEngine:
                 "tournaments": {
                     "listed": len(self._tournaments), "fetched_ok": t_ok, "failed": t_failed,
                     "pending": t_pending, "never_fetched": t_never, "non_match": t_non_match, "filtered": t_filtered,
+                    "partial_listings": sum(ls.error == "partial_listing"
+                                            for ts in self._tournaments.values() for ls in ts.branches.values()),
                     "count_mismatches": mismatches, "sport_sums": sport_sums,
                 },
                 "fixtures": {
@@ -859,6 +914,7 @@ class PrematchEngine:
                     "never_fetched": f_never, "fresh": f_fresh, "overdue": f_overdue,
                     "max_overdue_sec": max_overdue, "oldest_markets_age_sec": oldest_age,
                     "removed": self._removed_fixtures, "started": f_started,
+                    "native_closed": unschedulable,
                     "outrights": non_match_counts["otrt"], "races": non_match_counts["race"],
                 },
                 "coverage": {
@@ -895,6 +951,11 @@ class PrematchEngine:
                                                  if capacity not in (0, INF) and markets_mode == "detail" else None),
                     "hot": hot, "adaptive": cfg.adaptive, "median_change_rate": self._median_rate,
                     "fit_scale": round(self._fit_scale(now), 3) if self._fit_on() else None,
+                    "queue_fit_scale": (round(self._fit_scale(now, scheduling=True), 3)
+                                        if self._priority is not None and self._fit_on() else None),
+                    "groups": groups,
+                    "detail_attempts_by_priority": dict(self._detail_requests_by_priority),
+                    "promoted_to_relevant": dict(self._promoted),
                 },
                 "issues": self._issues.as_dict(),
                 "invalid": {k: v for k, v in sorted(self._invalid.items())},
@@ -1001,7 +1062,7 @@ class PrematchEngine:
         return min(ADAPT_MAX, max(ADAPT_MIN, math.sqrt(median / st.change_rate)))
 
     def _interval(self, st: _FixtureState, endpoint: str, now: float, hot: bool = True,
-                  scale: float | None = None, side: bool | None = None) -> float:
+                  scale: float | None = None, side: bool | None = None, adapt: float | None = None) -> float:
         """Perióda obnovy kanála `endpoint` zápasu (s); hot=False ignoruje boost, `scale` nahradí `fit_scale`,
         `side` (prehľad ako vedľajší kanál) nahradí rolu podľa aktuálneho plánu."""
         cfg = self.cfg
@@ -1016,19 +1077,19 @@ class PrematchEngine:
         if endpoint == "detail":
             if cfg.fit:
                 seconds *= self._fit_scale(now) if scale is None else scale
-            seconds = min(seconds * self._adapt(st), cfg.max_detail_age)
+            seconds = min(seconds * (self._adapt(st) if adapt is None else adapt), cfg.max_detail_age)
         if hot and not side and st.hot_until > now:
             seconds = min(seconds, cfg.hot_interval)
         return max(seconds, 0.001)
 
-    def _fit_scale(self, now: float) -> float:
+    def _fit_scale(self, now: float, *, scheduling: bool = False) -> float:
         """Násobok pásiem detailu, pri ktorom Σ 1/interval detailu = kapacita − štruktúra − overview/boost.
         Štruktúra je `_structure_load` (pri záťaži odložená obnova); malé prekročenie objavovaním a retry
         vyrovná poradie podľa normalizovaného meškania rovnomerne pre všetkých.
         Pevné pásma pri veľkej ponuke trvalo prekračovali kapacitu (živý test 27. 11.: dopyt 4,77 pri 4 req/s,
         vzdialené zápasy hodinu bez obnovy) a pri malej ponuke nechávali rozpočet nevyužitý. Rovnaký násobok pre
         všetky pásma zachová ich pomer (bližší zápas vždy častejšie). Uložené na CAPACITY_TTL_SEC (O(zápasov))."""
-        cached = self._fit
+        cached = self._schedule_fit if scheduling else self._fit
         # aj skorší čas (adaptér pýta vek outrightu k jeho štartu) berie aktuálnu mierku – je globálna
         if cached is not None and now - cached[0] < CAPACITY_TTL_SEC:
             return cached[1]
@@ -1039,9 +1100,14 @@ class PrematchEngine:
         bases: list[float] = []                          # bázy detailu (pásmo × adaptácia) pred mierkou
         other = 0.0
         for st in self._fixtures.values():
-            if st.fixture.kind != "PREMATCH" or self._started(st, now):
+            if st.fixture.kind != "PREMATCH" or self._started(st.fixture, now):
+                continue
+            if scheduling and not self._market_schedulable(st.fixture, now):
                 continue
             if self._plan_unit_endpoint(st, now)[0] == "detail":
+                if scheduling and st.priority in BACKGROUND:
+                    other += 1 / BACKGROUND_DUE_SEC
+                    continue
                 if st.hot_until > now:                   # boost (surebet): pevne hot_interval, mierka naň nepôsobí
                     other += 1.0 / max(cfg.hot_interval, 0.001)
                 else:
@@ -1052,13 +1118,16 @@ class PrematchEngine:
                 other += 1.0 / (self._interval(st, "overview", now) * batch)
         # Nominálna kapacita: pri pauze/spomalení po 429/503 by sa inak natiahol plán aj `max_age` a scanner by
         # počas výpadku bral staré kurzy ako platné (simulácia 10 min 503: vek p50 2 000 s, 0 nepoužiteľných).
-        capacity = self._capacity_rps(now, nominal=True)
+        capacity = self._capacity_rps(now, nominal=not scheduling)
         if not bases or capacity in (0, INF):
             scale = 1.0
         else:
             budget = max(capacity - self._structure_load() - other, 0.1 * capacity)
             scale = _fit_scale_capped(bases, budget, cfg.max_detail_age)
-        self._fit = (now, scale)
+        if scheduling:
+            self._schedule_fit = (now, scale)
+        else:
+            self._fit = (now, scale)
         return scale
 
     @staticmethod
@@ -1069,9 +1138,35 @@ class PrematchEngine:
         return st.overview_at if st.detail_at is None else max(st.overview_at, st.detail_at)
 
     @staticmethod
-    def _started(st: _FixtureState, now: float) -> bool:
-        return (not st.fixture.id.startswith(NON_MATCH_PREFIXES)
-                and st.fixture.start_ms is not None and st.fixture.start_ms / 1000.0 <= now)
+    def _started(fx: Fixture, now: float) -> bool:
+        return (not fx.id.startswith(NON_MATCH_PREFIXES)
+                and fx.start_ms is not None and fx.start_ms / 1000.0 <= now)
+
+    def _market_schedulable(self, fx: Fixture, now: float) -> bool:
+        return (fx.kind == "PREMATCH" and not self._started(fx, now)
+                and fx.has_markets is not False and fx.status in (None, "ACTIVE"))
+
+    def _scheduled_interval(self, st: _FixtureState, endpoint: str, now: float) -> float:
+        if self._priority is None or endpoint != "detail" or self.cfg.mode == "max":
+            return self._interval(st, endpoint, now)
+        if st.priority in BACKGROUND:
+            return BACKGROUND_DUE_SEC
+        if not self.cfg.fit:
+            return self._interval(st, endpoint, now)
+        return self._interval(st, endpoint, now, scale=self._fit_scale(now, scheduling=True))
+
+    def _classify_priority(self, st: _FixtureState) -> None:
+        if self._priority is None:
+            return
+        priority, st.relevant_detail_at = self._priority(st.fixture, st.markets)
+        if (priority != "relevant" and st.detail_at is None
+                and self.cfg.markets != "overview" and self.cfg.mode != "light"):
+            priority = "classification"       # čiastočný prehľad nepreukazuje, že ďalšie trhy nie sú podporované
+        if priority != st.priority:
+            if st.priority in BACKGROUND and priority == "relevant":
+                self._promoted[st.priority] += 1
+            st.priority = priority
+            self._rank_dirty = True
 
     def _plan_unit_endpoint(self, st: _FixtureState, now: float) -> tuple[str, bool]:
         """(endpoint hlavného kanála, je to ojedinelý probe detailu po globálnom prepnutí na prehľad)?"""
@@ -1187,7 +1282,8 @@ class PrematchEngine:
             while self._urgent and len(tasks) < slots:
                 task = self._urgent.popleft()
                 fid = task.fixtures[0]
-                if fid in self._fixtures and not self._inflight_fx[fid]:
+                st = self._fixtures.get(fid)
+                if st is not None and self._market_schedulable(st.fixture, now) and not self._inflight_fx[fid]:
                     tasks.append(task)
             structure, refreshed = self._structure_tasks(now, slots - len(tasks),
                                                          int(self._structure_budget(now)))
@@ -1215,6 +1311,8 @@ class PrematchEngine:
                         st = self._fixtures.get(fid)
                         if st is not None:
                             st.last_attempt_at = now
+                            if task.kind == "detail":
+                                self._detail_requests_by_priority[st.priority] += 1
                             if task.kind == "overview" and self._plan_unit_endpoint(st, now)[0] == "detail":
                                 side.add(fid)
                     task.side = frozenset(side)
@@ -1245,7 +1343,7 @@ class PrematchEngine:
                     if st.detail_at is None:
                         self._diag_first.append(max(0.0, now - st.seen_at))
                     else:
-                        self._diag_delay.append(max(0.0, now - st.detail_at - self._interval(st, "detail", now)))
+                        self._diag_delay.append(max(0.0, now - st.detail_at - self._scheduled_interval(st, "detail", now)))
             self._rank_taken.add((fid, channel))
             if self.cfg.mode == "max":
                 self._cycle_seen.add(fid)
@@ -1280,7 +1378,7 @@ class PrematchEngine:
         if (fid, channel) in self._rank_taken:
             return None
         st = self._fixtures.get(fid)
-        if st is None:
+        if st is None or not self._market_schedulable(st.fixture, now):
             return None
         if self._inflight_fx[fid]:
             self._rank_dirty = True                      # po dokončení treba kandidátov prepočítať
@@ -1354,19 +1452,36 @@ class PrematchEngine:
             return (0, 1, start)
         if self.cfg.mode == "max":
             return (1, at, start)
-        late = (now - at) / self._interval(st, endpoint, now) - 1.0
+        if endpoint == "detail" and st.priority in BACKGROUND and not st.prefer_overview_until:
+            age = now - at
+            if age >= BACKGROUND_DUE_SEC:
+                return (-1, at + BACKGROUND_DUE_SEC, start)
+            return (2, at, start) if age >= BACKGROUND_SPARE_SEC else None
+        interval = self._scheduled_interval(st, endpoint, now)
+        if endpoint == "detail" and st.relevant_detail_at is not None:
+            deadline = st.relevant_detail_at + interval
+            if now >= deadline:
+                return (-1, deadline, start)
+        late = (now - at) / interval - 1.0
         if endpoint == "detail" and st.prefer_overview_until:
             late = max(late, 0.0)                        # cooldown po 404 vypršal: detail skúsiť hneď, kurzy prehľadu starnú
         return (1, -late, start) if late >= 0 else None
 
     def _side_prio(self, st: _FixtureState, now: float) -> tuple[str | None, tuple | None]:
         """Priorita overview kanála popri detailoch: ('rank', prio) splatné, ('fill', prio) do dávky, (None, None)."""
+        if st.priority == "unsupported_sport":
+            return None, None
         if self._side_types(st) is None:
             return None, None                      # bez úspešného codebooku športu vedľajší kanál nebeží
         if now < st.overview_retry_at:
             return None, None
         start = float(st.fixture.start_ms) if st.fixture.start_ms is not None else INF
         at = self._overview_at(st)
+        if st.priority == "unsupported_markets":
+            # Podporovaný šport môže pridať nový trh; obsadí len voľné miesto v cudzej dávke.
+            if at is None or now - at >= (1 - PIGGYBACK) * self._interval(st, "overview", now):
+                return "fill", (1.0, start)
+            return None, None
         if at is None:
             return "rank", (0, 0, start)
         late = (now - at) / self._interval(st, "overview", now) - 1.0
@@ -1385,11 +1500,13 @@ class PrematchEngine:
         for st in self._fixtures.values():
             if st.fixture.kind != "PREMATCH":
                 continue
-            if self._started(st, now):
+            if self._started(st.fixture, now):
                 self._note_started(st, now)
                 continue
             if st.change_rate is not None:
                 rates.append(st.change_rate)
+            if not self._market_schedulable(st.fixture, now):
+                continue
             fid = st.fixture.id
             if self._inflight_fx[fid] or (self.cfg.mode == "max" and fid in self._cycle_seen):
                 continue
@@ -1416,7 +1533,7 @@ class PrematchEngine:
             self._median_rate = None
 
     def _note_started(self, st: _FixtureState, now: float) -> None:
-        """Zápas po čase štartu sa neobnovuje; zoznam turnaja sa načíta znova (prechod do LIVE alebo odklad)."""
+        """Okolo plánovaného štartu over nadradený zoznam; zápas sám na LIVE nepreznačuj."""
         self._relist_soon(st, st.fixture.start_ms / 1000.0, now)
 
     def _relist_soon(self, st: _FixtureState, since: float, now: float | None = None) -> None:
@@ -1518,9 +1635,12 @@ class PrematchEngine:
         if kind == "sports":
             if res.ok and isinstance(res.data, list):
                 with self._lock:
-                    self._apply_sports(res.data, res.finished_at)
-                    self._ok_structure_runs += 1
-                report["structure"]["sports"] += 1
+                    complete = self._apply_sports(res.data, res.finished_at)
+                    if complete:
+                        self._ok_structure_runs += 1
+                    else:
+                        self._fail_structure_runs += 1
+                report["structure"]["sports" if complete else "failures"] += 1
             else:
                 self._fail_sports(res)
                 report["structure"]["failures"] += 1
@@ -1528,9 +1648,12 @@ class PrematchEngine:
         if kind == "tournaments":
             if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("tournaments"), list):
                 with self._lock:
-                    self._apply_tournaments(key, res.data, res.finished_at)
-                    self._ok_structure_runs += 1
-                report["structure"]["tournaments"] += 1
+                    complete = self._apply_tournaments(key, res.data, res.finished_at)
+                    if complete:
+                        self._ok_structure_runs += 1
+                    else:
+                        self._fail_structure_runs += 1
+                report["structure"]["tournaments" if complete else "failures"] += 1
             else:
                 self._fail_tournaments(key, res)
                 report["structure"]["failures"] += 1
@@ -1560,7 +1683,7 @@ class PrematchEngine:
             return True
         return False
 
-    def _apply_sports(self, data: list, finished_at: float) -> None:
+    def _apply_sports(self, data: list, finished_at: float) -> bool:
         parsed: list[Sport] = []
         for d in data:
             sport = parse_sport(d)
@@ -1569,11 +1692,11 @@ class PrematchEngine:
             else:
                 parsed.append(sport)
         new_ids = {s.id for s in parsed}
-        for sid in list(self._sports):                    # zmiznutý šport = autoritatívne odstránenie
-            if sid in new_ids:
-                continue
-            st = self._sports.pop(sid)
-            self._drop_sport_tournaments(sid, st)
+        complete = len(new_ids) == len(data)
+        if complete:
+            for sid in self._sports.keys() - new_ids:
+                st = self._sports.pop(sid)
+                self._drop_sport_tournaments(sid, st)
         for sport in parsed:
             st = self._sports.get(sport.id)
             if st is None:
@@ -1591,16 +1714,22 @@ class PrematchEngine:
             if not self._sport_eligible(st) and st.tournament_ids:
                 self._drop_sport_tournaments(sport.id, st)
         self._sport_order = sorted(self._sports)
+        self._sports_attempt_at = finished_at
+        if not complete:
+            self._sports_error = "partial_sports"
+            self._sports_retry_at = finished_at + self.cfg.sports_ttl
+            return False
         self._sports_ok_at = finished_at
         self._sports_next_due = finished_at + self.cfg.sports_ttl
         self._sports_retry_at = 0.0
         self._sports_error = None
         self._gc_fixtures()
+        return True
 
-    def _apply_tournaments(self, sid: str, data: dict, finished_at: float) -> None:
+    def _apply_tournaments(self, sid: str, data: dict, finished_at: float) -> bool:
         sport = self._sports.get(sid)
         if sport is None:
-            return
+            return True
         raw = data.get("tournaments")
         parsed: list[Tournament] = []
         for d in raw if isinstance(raw, list) else []:
@@ -1610,15 +1739,17 @@ class PrematchEngine:
             else:
                 parsed.append(tournament)
         new_ids = {t.id for t in parsed}
-        for tid in sorted(sport.tournament_ids):          # turnaj zmizol zo zoznamu -> odstrániť
-            if tid in new_ids:
-                continue
-            ts = self._tournaments.get(tid)
-            if ts is not None:
-                ts.sport_ids.discard(sid)
-                if not ts.sport_ids:
-                    del self._tournaments[tid]
-        sport.tournament_ids = set()
+        paging = data.get("pagingInfo")
+        complete = (len(new_ids) == len(raw) and
+                    (not isinstance(paging, dict) or paging.get("hasNext") is not True))
+        if complete:
+            for tid in sport.tournament_ids - new_ids:
+                ts = self._tournaments.get(tid)
+                if ts is not None:
+                    ts.sport_ids.discard(sid)
+                    if not ts.sport_ids:
+                        del self._tournaments[tid]
+            sport.tournament_ids.clear()
         for tournament in parsed:
             ts = self._tournaments.get(tournament.id)
             if ts is None:
@@ -1629,7 +1760,8 @@ class PrematchEngine:
             ts.sport_ids.add(sid)
             branches = (kind for kind in TOURNAMENT_BRANCHES
                         if kind.upper() in tournament.features and tournament.fixtures_count != 0)
-            ts.branches = {kind: ts.branches.get(kind) or _Listing() for kind in branches}
+            previous = ts.branches if not complete else {}
+            ts.branches = {**previous, **{kind: ts.branches.get(kind) or _Listing() for kind in branches}}
             matches = ts.branches.get("matches")
             if (matches is not None and matches.not_found and len(ts.branches) == 1
                     and (tournament.fixtures_count or 0) > 0
@@ -1638,11 +1770,17 @@ class PrematchEngine:
                 matches.next_due = min(matches.next_due, finished_at)
             ts.filtered = bool(self._filtered_tournaments) and tournament.id not in self._filtered_tournaments
             sport.tournament_ids.add(tournament.id)
+        sport.attempt_at = finished_at
+        if not complete:
+            sport.error = "partial_tournaments"
+            sport.retry_at = finished_at + self.cfg.tournaments_ttl
+            return False
         sport.ok_at = finished_at
         sport.next_due = finished_at + self.cfg.tournaments_ttl
         sport.retry_at = 0.0
         sport.error = None
         self._gc_fixtures()
+        return True
 
     @staticmethod
     def _non_match_count(ts: _TournamentState) -> tuple[int | None, int | None, bool]:
@@ -1704,6 +1842,8 @@ class PrematchEngine:
         tournaments = data.get("tournaments") if kind == "races" else None
         parsed = []
         error = res.error or "invalid_payload"
+        t = parse_tournament(data.get("tournament"))
+        declared = t.fixtures_count if t is not None and t.id == key else None
         if isinstance(raw, list) and (kind != "races" or isinstance(tournaments, list)):
             for row in raw:
                 fixture = parse_fixture(row, REST, res.finished_at, self._issues)
@@ -1713,6 +1853,12 @@ class PrematchEngine:
                     parsed.append(fixture)
             if len(parsed) == len(raw):
                 error = None
+                paging = data.get("pagingInfo")
+                if ((isinstance(paging, dict) and paging.get("hasNext") is True)
+                        or len({f.id for f in parsed}) != len(parsed)
+                        or (kind == "matches" and "outrights" not in ts.branches
+                            and declared is not None and "OUTRIGHTS" not in t.features and len(parsed) < declared)):
+                    error = "partial_listing"
         race_tours: dict[str, Tournament] = {}
         if kind == "races" and isinstance(tournaments, list):
             race_tours = {t.id: t for row in tournaments if (t := parse_tournament(row)) is not None}
@@ -1732,11 +1878,18 @@ class PrematchEngine:
                 continue
             new_ids.add(fixture.id)
             st = self._fixtures.get(fixture.id)
-            if st is None:
-                st = _FixtureState(fixture=fixture, seen_at=res.finished_at)
+            if (st is None or (not fixture.id.startswith(NON_MATCH_PREFIXES) and st.fixture.start_ms != fixture.start_ms)
+                    or (not self._market_schedulable(st.fixture, res.finished_at)
+                        and self._market_schedulable(fixture, res.finished_at))):
+                if st is not None:
+                    self._totals = _counts_shift(self._totals, st.counts, dict.fromkeys(_COUNT_KEYS, 0))
+                st = _FixtureState(fixture=fixture, seen_at=res.finished_at, request_floor=res.finished_at)
                 self._fixtures[fixture.id] = st
             else:
+                changed = (fixture.sport_id, fixture.home, fixture.away) != (st.fixture.sport_id, st.fixture.home, st.fixture.away)
                 st.fixture = fixture
+                if changed:
+                    self._classify_priority(st)
             owner = self._tournaments.get(fixture.tournament_id)
             if kind == "races":
                 st.league = race_tours[fixture.tournament_id].name
@@ -1746,13 +1899,18 @@ class PrematchEngine:
         ls.error = error
         if error is not None:
             ls.known_ids.update(new_ids)
-            ls.observed_ids = None
-            ls.retry_at = res.finished_at + min(ttl, STRUCTURE_RETRY_SEC)
+            if error == "partial_listing":
+                ls.observed_ids = new_ids
+                ls.declared = declared
+                ls.fetched_count = count
+                ls.retry_at = res.finished_at + ttl           # neroztáčaj nezmenený nesúlad počtu
+            else:
+                ls.observed_ids = None
+                ls.retry_at = res.finished_at + min(ttl, STRUCTURE_RETRY_SEC)
             log.debug("Fortuna PREMATCH: %s %s zlyhalo: %s", kind, key, error)
             return False
 
-        t = parse_tournament(data.get("tournament"))
-        ls.declared = t.fixtures_count if t is not None else None
+        ls.declared = declared
         ls.not_found = empty
         ls.ok_at = res.finished_at
         ls.next_due = res.finished_at + ttl
@@ -1766,6 +1924,7 @@ class PrematchEngine:
                     branch.known_ids = branch.observed_ids.copy()
         else:
             ls.known_ids = new_ids
+            ls.observed_ids = new_ids
         self._gc_fixtures()
         return True
 
@@ -1841,16 +2000,22 @@ class PrematchEngine:
             return [self._fail_outcome(fid, res.error, res, "detail")]
         if res.ok and isinstance(res.data, list):
             markets, issues = parse_markets(res.data, REST, "detail", res.finished_at, fixture_id=fid)
+            if (issues.invalid_markets or issues.invalid_outcomes
+                    or any(not isinstance(row.get("outcomes"), list) for row in res.data)
+                    or len({m.id for m in markets}) != len(markets)
+                    or any(m.fixture_id != fid for m in markets)):
+                return [_FetchOutcome(fid, False, endpoint="detail", started_at=res.started_at,
+                                      finished_at=res.finished_at, error="partial_detail", issues=issues)]
             return [_FetchOutcome(fid, True, tuple(markets), "detail", res.started_at, res.finished_at,
                                   None, issues, replace=True,
                                   detail_result=(res.started_at, "nonempty" if res.data else "empty"))]
-        if res.not_found or res.ok:                       # PRE-MATCH detail nefunguje -> hneď prehľad
+        if res.not_found:                                 # chýbajúci detail → dočasne hlavný prehľad
             outcomes = self._fetch_overview([fid])
             for o in outcomes:
                 o.unsupported_detail = True
                 o.detail_result = (res.started_at, "failed")
             return outcomes
-        return [self._fail_outcome(fid, res.error or f"http_{res.status}", res, "detail")]
+        return [self._fail_outcome(fid, "invalid_payload" if res.ok else res.error or f"http_{res.status}", res, "detail")]
 
     def _fetch_overview(self, ids: list[str], types: tuple = ()) -> list[_FetchOutcome]:
         params = {"fixtureIds": ids[0]}
@@ -1889,8 +2054,12 @@ class PrematchEngine:
         for o in outcomes:
             with self._lock:
                 st = self._fixtures.get(o.fixture_id)
-                if st is None:
-                    continue                              # zápas medzitým zmizol
+                if st is None or o.started_at < st.request_floor:
+                    continue                              # zápas zmizol alebo odpoveď patrí starému rozpisu
+                if o.unsupported_detail and o.detail_result is not None and o.detail_result[0] < st.request_floor:
+                    continue                              # fallback zo starého detailu nesmie odložiť nový detail
+                if o.ok and not self._market_schedulable(st.fixture, o.finished_at):
+                    continue
                 detail_result = o.detail_result
                 if o.endpoint == "detail" and not o.ok and o.error not in ("paused", "blocked"):
                     detail_result = (o.started_at, "failed")
@@ -1927,12 +2096,15 @@ class PrematchEngine:
                         if st.detail_at is not None:
                             self._diag_gap.append((_tier_label(self.cfg.tiers, st.fixture, o.finished_at),
                                                    o.finished_at - st.detail_at))
+                            if self._priority is not None:
+                                self._priority_gaps.append((st.priority, o.finished_at - st.detail_at))
                         st.detail_at, st.detail_started_at, st.detail_retry_at = o.finished_at, o.started_at, 0.0
                         st.detail_ids = frozenset(m.id for m in o.markets)
                         st.prefer_overview_until = 0.0
                         # mierka ≥ 1: rýchlejšia obnova pri malej ponuke (alebo mierka z neúplného katalógu pri
                         # štarte) platnosť nesprísni pod pevné pásma – inak by kurz vypršal pred plánovanou obnovou
                         st.detail_scale = max(1.0, self._fit_scale(o.finished_at))
+                        st.detail_adapt = self._adapt(st)
                         authoritative = True
                     else:
                         if o.started_at < max(st.overview_started_at, st.detail_started_at):
@@ -1963,6 +2135,7 @@ class PrematchEngine:
                     self._totals = _counts_shift(self._totals, st.counts, new_counts)
                     st.counts = new_counts
                     st.markets = markets
+                    self._classify_priority(st)
                     if authoritative:
                         # čerstvosť celej zostavy potvrdzuje len autoritatívna odpoveď (detail, hlavný prehľad);
                         # vedľajší typovaný prehľad obnoví čas len vráteným trhom (ich Market.received_at)
@@ -1976,6 +2149,8 @@ class PrematchEngine:
                     self._paused_skips += 1
                 else:
                     st.fetch_fail += 1
+                    if o.issues is not None:
+                        self._issues.merge(o.issues)
                     retry = o.finished_at + min(self._interval(st, o.endpoint, o.finished_at), MARKET_RETRY_SEC)
                     if o.endpoint == "detail":
                         st.detail_retry_at = retry

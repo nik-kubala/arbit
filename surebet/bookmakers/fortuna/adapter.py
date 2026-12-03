@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import threading
 import time
 from dataclasses import replace
@@ -26,7 +27,7 @@ from ...fortuna.prematch import NON_MATCH_PREFIXES
 from ...ingestion.adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
 from ...ingestion.contract import Batch, Coverage, Fixture, Health
 from . import INFO
-from .mapping import SPORTS
+from .mapping import SPORTS, prematch_priority
 from .mapping import fixture as map_fixture
 
 log = logging.getLogger("surebet.bookmakers.fortuna")
@@ -358,12 +359,27 @@ def build() -> FortunaAdapter:
     from ... import config
     from ...fortuna.api import FortunaHTTP
     from ...fortuna.prematch import PrematchConfig, PrematchEngine
+    from ...ingestion.transport.rate import MIN_RATE
 
-    http = FortunaHTTP(config.FORTUNA_API_BASE, config.FORTUNA_MIN_INTERVAL, lane="prematch",
+    ceiling, authorized = config.FORTUNA_PREMATCH_MAX_RPS, config.FORTUNA_HARD_MAX_RPS
+    if not MIN_RATE <= ceiling <= 10:
+        raise ValueError(f"FORTUNA_PREMATCH_MAX_RPS musí byť medzi {MIN_RATE} a 10")
+    interval = config.FORTUNA_MIN_INTERVAL
+    if authorized is None:
+        limit = min(4.0, ceiling)
+        if config.FORTUNA_INITIAL_RPS is None and config.FORTUNA_ADAPTIVE_CEILING_RPS is None:
+            hard = None
+            interval = max(interval, 1 / limit)
+        else:
+            hard = min(limit, 1 / interval) if interval > 0 else limit
+    else:
+        hard = min(authorized, ceiling) if math.isfinite(authorized) else authorized
+
+    http = FortunaHTTP(config.FORTUNA_API_BASE, interval, lane="prematch",
                        max_in_flight=config.FORTUNA_WORKERS,
                        rate_initial_rps=config.FORTUNA_INITIAL_RPS,
                        rate_adaptive_ceiling_rps=config.FORTUNA_ADAPTIVE_CEILING_RPS,
-                       rate_hard_max_rps=config.FORTUNA_HARD_MAX_RPS,
+                       rate_hard_max_rps=hard,
                        rate_window_sec=config.FORTUNA_RATE_WINDOW_SEC,
                        rate_state=config.FORTUNA_RATE_STATE)
     engine = PrematchEngine(http, PrematchConfig(
@@ -371,7 +387,7 @@ def build() -> FortunaAdapter:
         tournaments=tuple(config.FORTUNA_TOURNAMENTS), overview_batch=config.FORTUNA_OVERVIEW_BATCH,
         workers=config.FORTUNA_WORKERS, overview_refresh=config.FORTUNA_OVERVIEW_REFRESH,
         side_batch=config.FORTUNA_SIDE_BATCH, side_type_cap=config.FORTUNA_SIDE_TYPE_CAP,
-        codebook_ttl=config.FORTUNA_CODEBOOK_TTL, adaptive=config.FORTUNA_ADAPTIVE))
+        codebook_ttl=config.FORTUNA_CODEBOOK_TTL, adaptive=config.FORTUNA_ADAPTIVE), priority=prematch_priority)
     live = None
     if config.FORTUNA_LIVE:
         from ...fortuna.live import FortunaLive, LiveSync

@@ -642,10 +642,10 @@ def test_detail_success_and_authoritative_replace():
     assert eng.refresh_fixture(FIX_1XN)
     assert not eng.views()[0].markets and details()["empty"] == 1
 
-    fake.detail[FIX_1XN] = [{}]                  # surové trhy existujú, parser ich odmietne
+    fake.detail[FIX_1XN] = [{}]                  # poškodený detail nie je autoritatívna snímka
     clock.tick()
-    assert eng.refresh_fixture(FIX_1XN)
-    assert not eng.views()[0].markets and details()["empty"] == 0 and details()["nonempty"] == 1
+    assert not eng.refresh_fixture(FIX_1XN)
+    assert not eng.views()[0].markets and details()["failed"] == 1
 
     fake.detail[FIX_1XN] = []
     old = eng._fetch_detail(FIX_1XN)
@@ -1762,6 +1762,8 @@ def test_stale_detail_does_not_override_newer_overview():
     clock = Clock()
     eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
     eng.run_cycle(clock.t + 10_000)                    # overview v čase T0
+    clock.tick(10)
+    assert eng.refresh_fixture(fid)                  # overview novší než rozpracovaný detail, ktorý začal už po objavení
     old_main = _market(f"ufo:mkt:{fid}-00", fid, outcomes=(("1", 9.0), ("0", 3.0), ("2", 2.0)))
     extra = _market(f"ufo:mkt:{fid}-05", fid, name="Počet gólov v zápase 5.5",
                     outcomes=(("Menej ako 5.5", 1.9), ("Viac ako 5.5", 1.9)), market_type="ufo:mtyp:0w-05")
@@ -1977,6 +1979,255 @@ def test_prematch_reports_freshness_pressure():
     assert status["http"]["adaptive_rate"]["workload"]["pending"] == status["fixtures"]["never_fetched"]
 
 
+def test_partial_tournament_catalogue_retains_previous_sport_inventory():
+    a, b = "ufo:tour:test-page-a", "ufo:tour:test-page-b"
+    ids = ("ufo:mtch:test-page-a", "ufo:mtch:test-page-b")
+    items = [(tid, tid, 1, ("MATCHES",), HOCKEY) for tid in (a, b)]
+    fake = FakeFortuna(sports=_sports_only_hockey(2), tournaments={HOCKEY: _tournaments_payload(items[:1])},
+                       matches={tid: _matches_payload(tid, [_fixture(fid, "A - B", "A", "B",
+                                                                     int((T0 + 5000) * 1000), tid)])
+                                for tid, fid in zip((a, b), ids)})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1))
+    eng.run_cycle(clock.t + 100)
+    fake.tournaments[HOCKEY] = dict(_tournaments_payload(items[1:]), pagingInfo={"hasNext": True})
+    clock.tick(301)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id for v in eng.views()} == set(ids)
+    assert not eng.status()["coverage"]["discovery_complete"]
+    fake.sports = [{"invalid": True}]
+    clock.tick(301)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id for v in eng.views()} == set(ids)
+    assert not eng.status()["coverage"]["discovery_complete"]
+
+
+def test_incomplete_listing_preserves_omitted_fixture():
+    tid = "ufo:tour:test-partial"
+    ids = ("ufo:mtch:test-pa", "ufo:mtch:test-pb", "ufo:mtch:test-pc")
+    rows = [_fixture(fid, f"{i} - B", str(i), "B", int((T0 + 5000) * 1000), tid)
+            for i, fid in enumerate(ids)]
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test", 2, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, rows[:2])})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(markets="overview", workers=1, matches_ttl=90))
+    eng.run_cycle(clock.t + 100)
+    fake.matches[tid] = _matches_payload(tid, rows[1:], declared=3)
+    clock.tick(100)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id for v in eng.views()} == set(ids)
+    assert not eng.status()["coverage"]["discovery_complete"]
+
+
+def test_first_partial_mixed_catalogue_reports_incomplete_without_coverage_loss():
+    features = ("MATCHES", "OUTRIGHTS")
+    fid = "ufo:mtch:test-mixed-partial"
+    row = _fixture(fid, "A - B", "A", "B", int((T0 + 5000) * 1000), AHL)
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 2, features, HOCKEY)])},
+                       matches={AHL: dict(_matches_payload(AHL, [row], 2, features), pagingInfo={"hasNext": True})})
+    fake.outrights = {AHL: dict(_matches_payload(AHL, [], 2, features), pagingInfo={"hasNext": True})}
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(workers=1))
+    eng.run_cycle(clock.t + 100)
+    assert not eng.status()["coverage"]["discovery_complete"]
+    assert [v.fixture.id for v in eng.views()] == [fid]
+
+
+def test_priority_follows_market_capability_not_quote_availability():
+    from ..bookmakers.fortuna.mapping import prematch_priority
+    from ..ingestion import semantics
+    from ..ingestion.contract import WINNER
+
+    tid = "ufo:tour:test-priority"
+    a, b = "ufo:mtch:test-pria", "ufo:mtch:test-prib"
+    rows = [_fixture(fid, f"{fid} - B", fid, "B", int((T0 + 10000) * 1000), tid) for fid in (a, b)]
+    eligible = _market("w", a, outcomes=(("1", 1.5, "SUSPENDED"), ("0", 3.0), ("2", 2.0)))
+    raw = _market("x", b, name="Neznámy trh", market_type="test:unmapped")
+    fake = FakeFortuna(sports=_sports_only_hockey(2),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test", 2, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, rows)}, detail={a: [eligible], b: [raw]})
+    clock = Clock()
+    http = engine_for(fake, clock).http
+    cfg = PrematchConfig(workers=1, fit=False, tiers=((None, 120),), overview_refresh=False)
+    eng = PrematchEngine(http, cfg, clock=clock, priority=prematch_priority)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id for v in eng.views() if v.detail_at is not None} == {a, b}
+    clock.tick(700)  # prvý trh sa obnoví napriek už expirovanej cene, bez párovania/identity
+    eng.run_cycle(clock.t + 100)
+    views = {v.fixture.id: v for v in eng.views()}
+    assert views[a].detail_at == clock.t and views[b].detail_at < clock.t
+    fx, markets = views[a].fixture, views[a].markets
+    original = semantics.SPORTS.pop("icehockey")
+    try:
+        assert prematch_priority(fx, markets)[0] == "unsupported_sport"
+    finally:
+        semantics.SPORTS["icehockey"] = original
+    assert prematch_priority(fx, markets)[0] == "relevant"
+    original_market = semantics.engine_market
+    try:
+        semantics.engine_market = lambda sport, sem: (None, "unsupported") if sem.family == WINNER else original_market(sport, sem)
+        assert prematch_priority(fx, markets)[0] == "unsupported_markets"
+    finally:
+        semantics.engine_market = original_market
+    assert prematch_priority(fx, markets)[0] == "relevant"
+    status = eng.status()
+    assert status["fixtures"]["overdue"] == sum(g["overdue"] for g in status["schedule"]["groups"].values())
+    fake.detail[b] = [_market("new", b)]
+    clock.tick(3000)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id: v for v in eng.views()}[b].detail_at == clock.t
+    clock.tick(121)
+    eng.run_cycle(clock.t + 100)
+    assert {v.fixture.id: v for v in eng.views()}[b].detail_at == clock.t
+
+
+def test_cutoff_and_reschedule_require_new_detail():
+    tid, fid = "ufo:tour:test-cutoff", "ufo:mtch:test-cutoff"
+    row = _fixture(fid, "A - B", "A", "B", int((T0 + 30) * 1000), tid)
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [row])}, detail={fid: [_market("m", fid)]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(workers=1, overview_refresh=False))
+    eng.run_cycle(clock.t + 10)
+    old = eng.views()[0]
+    clock.tick(31)
+    assert not eng.refresh_fixture(fid)  # ani overenie pred alertom nesmie po štarte poslať detail
+    eng.run_cycle(clock.t + 10)
+    assert eng.views()[0].fixture.kind == "PREMATCH" and eng.views()[0].detail_at == old.detail_at
+    rescheduled = dict(row, startDatetime=int((T0 + 1000) * 1000))
+    fake.matches[tid] = _matches_payload(tid, [rescheduled])
+    fake.detail[fid] = 500
+    clock.tick(1000 - 31 - 1)
+    eng.run_cycle(clock.t + .5)
+    view = eng.views()[0]
+    assert view.fixture.start_ms == rescheduled["startDatetime"] and view.markets_at is None
+    markets, _ = parse_markets([_market("late", fid)], REST, "overview", clock.t, fixture_id=fid)
+    applied, _, _ = eng._apply_outcomes([_FetchOutcome(
+        fid, True, tuple(markets), "overview", clock.t, clock.t, None,
+        unsupported_detail=True, detail_result=(old.detail_at, "failed"))])
+    assert applied == 0 and not eng.views()[0].markets
+
+
+def test_reopened_outright_requires_new_confirmation():
+    fid, tid = "ufo:otrt:test-reopen", AHL
+    row = _fixture(fid, "Víťaz sezóny", None, None, int((T0 - 1000) * 1000), tid)
+    row.pop("participants")
+    features = ("OUTRIGHTS",)
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test", 1, features, HOCKEY)])},
+                       detail={fid: [_market("m", fid)]})
+    fake.outrights = {tid: _matches_payload(tid, [row], 1, features)}
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(workers=1, matches_ttl=90, overview_refresh=False))
+    eng.run_cycle(clock.t + 100)
+    assert eng.views()[0].detail_at is not None
+    fake.outrights[tid] = _matches_payload(tid, [dict(row, hasMarkets=False)], 1, features)
+    clock.tick(91)
+    eng.run_cycle(clock.t + 100)
+    fake.outrights[tid] = _matches_payload(tid, [row], 1, features)
+    fake.detail[fid] = 500
+    clock.tick(91)
+    eng.run_cycle(clock.t + 100)
+    assert eng.views()[0].detail_at is None and not eng.views()[0].markets
+
+
+def test_fallback_promotes_and_detail_only_confirmation_drives_queue_order():
+    from ..bookmakers.fortuna.mapping import prematch_priority
+
+    a, b, fallback = ("ufo:mtch:test-detail-a", "ufo:mtch:test-detail-b", "ufo:mtch:test-detail-c")
+    rows = [_fixture(fid, "A - B", "A", "B", int((T0 + 5000 + i) * 1000), AHL)
+            for i, fid in enumerate((a, b, fallback))]
+    main = {fid: _market("w" + fid, fid) for fid in (a, b, fallback)}
+    fake = FakeFortuna(sports=_sports_only_hockey(3),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 3, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, rows)},
+                       detail={a: [main[a]], b: [main[b]], fallback: None},
+                       overview={fallback: [main[fallback]]})
+    clock = Clock()
+    eng = PrematchEngine(engine_for(fake, clock).http, PrematchConfig(
+        workers=1, fit=False, tiers=((None, 120),), overview_refresh=False), clock=clock, priority=prematch_priority)
+    eng.run_cycle(clock.t + 100)
+    assert eng.status()["schedule"]["groups"]["relevant"]["fixtures"] == 3
+    clock.tick(110)
+    markets, _ = parse_markets([main[a]], REST, "overview", clock.t, fixture_id=a)
+    eng._apply_outcomes([_FetchOutcome(a, True, tuple(markets), "overview", clock.t, clock.t, None,
+                                       side=True, typed=True)])
+    clock.tick(11)
+    task, = eng._market_tasks(clock.t, 1)
+    assert task.kind == "detail" and task.fixtures == (b,)
+
+
+def test_adaptive_change_rate_cannot_renew_unchanged_quotes():
+    fid = "ufo:mtch:test-adaptive-validity"
+    row = _fixture(fid, "A - B", "A", "B", int((T0 + 10000) * 1000), AHL)
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(AHL, "Test", 1, ("MATCHES",), HOCKEY)])},
+                       matches={AHL: _matches_payload(AHL, [row])}, detail={fid: [_market("m", fid)]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(adaptive=True, workers=1, fit=False,
+                                                 tiers=((None, 180),), overview_refresh=False))
+    eng.run_cycle(clock.t + 100)
+    clock.tick(10)
+    fake.detail[fid] = [_market("changed", fid)]
+    eng._median_rate = 0.0001
+    assert eng.refresh_fixture(fid)
+    view = eng.views()[0]
+    assert eng.refresh_interval(view.fixture, clock.t, "detail", hot=False, view=view) == 90
+    eng._median_rate = None  # vzorka plánovača klesla pod minimum; detail sa nezmenil
+    clock.tick(200)
+    assert eng.refresh_interval(view.fixture, clock.t, "detail", hot=False, view=view) == 90
+
+
+def test_malformed_detail_cannot_replace_complete_snapshot():
+    tid, fid = "ufo:tour:test-malform", "ufo:mtch:test-malform"
+    row = _fixture(fid, "A - B", "A", "B", int((T0 + 10000) * 1000), tid)
+    fake = FakeFortuna(sports=_sports_only_hockey(1),
+                       tournaments={HOCKEY: _tournaments_payload([(tid, "Test", 1, ("MATCHES",), HOCKEY)])},
+                       matches={tid: _matches_payload(tid, [row])},
+                       detail={fid: [_market("a", fid), _market("b", fid)]})
+    clock = Clock()
+    eng = engine_for(fake, clock, PrematchConfig(workers=1, overview_refresh=False))
+    eng.run_cycle(clock.t + 100)
+    old = eng.views()[0]
+    fake.detail[fid] = [dict(_market("a", fid), outcomes=None)]
+    clock.tick(121)
+    assert not eng.refresh_fixture(fid)
+    assert eng.views()[0].markets == old.markets and eng.views()[0].detail_at == old.detail_at
+    fake.detail[fid] = {"fixtures": []}
+    fake.overview[fid] = [_market("different", fid)]
+    clock.tick(121)
+    assert not eng.refresh_fixture(fid)
+    assert eng.views()[0].markets == old.markets and eng.views()[0].detail_at == old.detail_at
+
+
+def test_prematch_configured_ceiling_preserves_learned_budget():
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    from .. import config
+    from ..bookmakers.fortuna.adapter import build
+    from ..ingestion.transport.rate import RateStore
+
+    with TemporaryDirectory() as workdir:
+        state = pathlib.Path(workdir) / "native_rate.json"
+        RateStore(state).save("fortuna", "prematch", {"current": 3.2, "ceiling": 3.6})
+        with patch.multiple(config, FORTUNA_RATE_STATE=state, FORTUNA_LIVE=False, FORTUNA_MIN_INTERVAL=.25,
+                            FORTUNA_INITIAL_RPS=3.0, FORTUNA_ADAPTIVE_CEILING_RPS=10.0,
+                            FORTUNA_PREMATCH_MAX_RPS=10.0, FORTUNA_HARD_MAX_RPS=4.0, create=True):
+            rates = build().status()["prematch"]["http"]["adaptive_rate"]
+            assert (rates["hard_max_rps"], rates["current_rps"], rates["adaptive_ceiling_rps"]) == (4, 3.2, 3.6)
+            with patch.object(config, "FORTUNA_HARD_MAX_RPS", 12.0):
+                rates = build().status()["prematch"]["http"]["adaptive_rate"]
+                assert (rates["hard_max_rps"], rates["current_rps"]) == (10, 3.2)
+            with patch.object(config, "FORTUNA_PREMATCH_MAX_RPS", 3.0):
+                rates = build().status()["prematch"]["http"]["adaptive_rate"]
+                assert (rates["hard_max_rps"], rates["current_rps"]) == (3, 3)
+        assert RateStore(state).load("fortuna", "prematch")["current"] == 3.2
+
+
 def run():
     tests = [test_discovery_and_coverage, test_failed_tournaments_incomplete, test_other_sports_incomplete,
              test_non_match_catalogue_uses_independent_authoritative_lists,
@@ -2003,7 +2254,14 @@ def run():
              test_overview_role_from_request_time, test_fit_counts_hot_overview_fallbacks,
              test_stale_detail_does_not_override_newer_overview, test_late_detail_only_keeps_newer_typed_overview_markets,
              test_fallback_does_not_revive_untouched_side_market, test_older_detail_404_does_not_override_newer_success,
-             test_prematch_reports_freshness_pressure]
+             test_prematch_reports_freshness_pressure, test_incomplete_listing_preserves_omitted_fixture,
+             test_partial_tournament_catalogue_retains_previous_sport_inventory,
+             test_first_partial_mixed_catalogue_reports_incomplete_without_coverage_loss,
+             test_reopened_outright_requires_new_confirmation,
+             test_priority_follows_market_capability_not_quote_availability, test_cutoff_and_reschedule_require_new_detail,
+             test_fallback_promotes_and_detail_only_confirmation_drives_queue_order,
+             test_adaptive_change_rate_cannot_renew_unchanged_quotes,
+             test_malformed_detail_cannot_replace_complete_snapshot, test_prematch_configured_ceiling_preserves_learned_budget]
     for test in tests:
         test()
     print(f"tests_prematch: OK – {len(tests)} scenárov offline")

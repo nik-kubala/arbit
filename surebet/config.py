@@ -99,6 +99,7 @@ FORTUNA_MIN_INTERVAL = float(os.getenv("FORTUNA_MIN_INTERVAL", "0.25"))
 FORTUNA_INITIAL_RPS = _opt_float("FORTUNA_INITIAL_RPS")
 FORTUNA_ADAPTIVE_CEILING_RPS = _opt_float("FORTUNA_ADAPTIVE_CEILING_RPS")
 FORTUNA_HARD_MAX_RPS = _opt_float("FORTUNA_HARD_MAX_RPS")
+FORTUNA_PREMATCH_MAX_RPS = float(os.getenv("FORTUNA_PREMATCH_MAX_RPS", "10"))  # technický strop, nie povolenie
 FORTUNA_RATE_WINDOW_SEC = _opt_float("FORTUNA_RATE_WINDOW_SEC")
 FORTUNA_RATE_STATE = os.getenv("FORTUNA_RATE_STATE", "native_rate.json")
 FORTUNA_MODE = os.getenv("FORTUNA_MODE", "balanced")          # light | balanced | max (max. pokrytie)
@@ -106,7 +107,7 @@ FORTUNA_MARKETS = os.getenv("FORTUNA_MARKETS", "detail")       # detail (fallbac
 FORTUNA_WORKERS = int(os.getenv("FORTUNA_WORKERS", "2"))       # max. súbežných requestov (pool spojení)
 # Dávka ID pre prehľad hlavných trhov: overené 2 ID (čiarka/opakovaný/[] parameter); 10/20 až po probe r2
 FORTUNA_OVERVIEW_BATCH = int(os.getenv("FORTUNA_OVERVIEW_BATCH", "2"))
-# balanced + detail, dávka >= 5: hlavné trhy všetkých zápasov sa navyše obnovujú dávkovým prehľadom
+# balanced + detail: hlavné trhy použiteľných a ešte neklasifikovaných zápasov sa obnovujú aj dávkovo
 FORTUNA_OVERVIEW_REFRESH = os.getenv("FORTUNA_OVERVIEW_REFRESH", "1") == "1"
 # typovaný vedľajší kanál: dávka prehľadu hlavných trhov (overené 10/20/50) a strop počtu typov v marketTypeIds
 FORTUNA_SIDE_BATCH = int(os.getenv("FORTUNA_SIDE_BATCH", "50"))

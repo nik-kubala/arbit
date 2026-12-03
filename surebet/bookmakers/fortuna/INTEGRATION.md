@@ -20,7 +20,7 @@ Reťazec (natívny engine `surebet/fortuna/prematch.py`):
 2. **Ponuka turnaja** – `GET /structure/api/v1_0/tournament/{tid}/matches` a/alebo `…/outrights` podľa jeho `features` (`matches_ttl` 900 s, obnovuje sa aj pri zmene `fixturesCount`). Vetvy vlastnia svoje ID samostatne: úspech alebo zlyhanie jednej nemaže položky druhej. Pri kombinácii sa deklarovaný `fixturesCount` porovnáva so zjednotením oboch; rozdiel vidno v `count_mismatches` a `reasons`.
 3. **Typ udalosti** – PREMATCH outright alebo dostih ostáva oprávnený na obnovu, kým je v príslušnom autoritatívnom zozname, aj po uvedenom čase začiatku. Pre bežné zápasy ostáva doterajšie pravidlo časového prechodu. Neznáme aktívne vetvy sa hlásia ako medzera, nie ako prázdna ponuka.
 4. **Trhy** majú dva kanály s vlastným časom snímky (`prematch.py:41-50`):
-   - **detail** `GET /markets/api/v1_0/fixture/{fid}/markets` – autoritatívna plná náhrada všetkých trhov zápasu; pri 404/neplatnej odpovedi automatický fallback na prehľad,
+   - **detail** `GET /markets/api/v1_0/fixture/{fid}/markets` – platná snímka nahradí všetky trhy zápasu; pri 404 dočasný prehľad, pri neplatnom tele ostáva posledná snímka bez nového potvrdenia,
    - **prehľad** `GET /markets/api/v1_0/fixtures/markets/overview?fixtureIds=…` – hlavné trhy viacerých zápasov jednou požiadavkou (`FORTUNA_OVERVIEW_BATCH`); ako hlavný kanál autoritatívny pre trhy, ktoré pozná,
    - **typovaný vedľajší prehľad** `…/overview?fixtureIds=…&marketTypeIds=…` – popri detailoch dávky až 50 zápasov (`FORTUNA_SIDE_BATCH`, overené 10/20/50 vracajú to isté ako jednotlivé volania) len typy z codebooku `GET /offer/markets/api/v1_0/codebook/sport/{sportId}/overview-market-types?timeFilter=all` (TTL `FORTUNA_CODEBOOK_TTL` 6 h; futbal 13 typov, hokej 12, tenis 8). Únia typov športov dávky je zoradená, strop `FORTUNA_SIDE_TYPE_CAP` 64; zápas bez úspešného codebooku kanál nemá. Zlúčenie je aditívne – nahradí len vrátené trhy (typovaný prehľad má na zápas strop ~3 línie na typ a celkový strop trhov podľa počtu žiadaných typov – 12 typov → 18 trhov, 13 → 19 –, absencia nič nedokazuje) a neobnovuje `markets_at`/`detail_at` zápasu; obnovené trhy nesú vlastný `received_at` a `max_age` z intervalu prehľadu ich pásma. Trh z posledného detailu (`FixtureView.detail_ids`) však nevyprší skôr, než by vypršal podľa detailu (`adapter._map_prematch`), lebo ďalšia dávka ho môže pre strop vynechať; trh, ktorý detail nepotvrdil, má len platnosť prehľadu – žiadny limit sa nepredlžuje.
 
@@ -28,10 +28,22 @@ Koniec zoznamu sa spozná podľa úspešnej autoritatívnej odpovede: odstránen
 Ak nový nadriadený katalóg stále deklaruje kladný počet v turnaji s jedinou vetvou `MATCHES`,
 predchádzajúca 404 sa eviduje ako rozpor pokrytia a zoznam zápasov sa preverí znova bez čakania
 na celé `matches_ttl`. Kladný súčet zmiešanej vetvy nehovorí, že turnaj má aj zápasy.
+Neúplný zoznam (explicitná ďalšia strana, poškodený alebo duplicitný riadok, nesúlad počtu vo
+výlučnej vetve zápasov) pridá známe platné položky, no neodstraňuje chýbajúce. Stav pokrytia
+zostáva neúplný. Počet deklarovaný inou vetvou nie je dôkazom neúplnosti.
 
-Plánovač (`run_cycle`) drží jednu frontu úloh nad poolom `FORTUNA_WORKERS` vlákien bez bariéry dávky, dedupňuje rozpracovaný šport/turnaj/zápas a poradie určuje normalizovaným meškaním `(now − snímka)/interval − 1`; intervaly sú podľa času do štartu (`PrematchConfig.tiers` = ≤1 h 180 s, ≤6 h 400 s, ≤24 h 900 s, inak 1 800 s). Pri `fit` (predvolene) sa pásma detailu násobia spoločným faktorom `schedule.fit_scale` tak, aby plán detailov + štruktúry vyšiel na nominálnu kapacitu pruhu (`FORTUNA_MIN_INTERVAL`, nie spomalenie po 429/503; 0,5×–4× pásiem); pevné pásma 120/300/900/3600 s do 27. 11. trvalo prekračovali kapacitu (dopyt 4,77 pri 4 req/s) a vzdialené zápasy čakali ~1 h. Porovnanie tvarov pásiem je simulované (`surebet/fortuna/schedsim.py`), nie živé meranie.
+Prvé detaily zisťujú klasifikáciu podľa tých istých pravidiel, aké používa export; vek kurzu,
+párovanie ani zisk ju nemenia. Z prehľadu sa dá doložiť podporovaný trh, nie neprítomnosť ďalších trhov.
+Podporované zápasy pravidelne dostávajú úplný detail; rozhoduje splatnosť, horizont a potvrdenie
+trhov, ktoré prehľad neobnovil. Ostatné sa obnovujú vo voľnej kapacite po 30 minútach; po 45 minútach
+súťažia termínom s detailmi, ktoré prehľad nepotvrdil. Nie je to SLA. Podporovaný šport bez podporovaného
+trhu môže doplniť voľné miesto v dávke. Plán sa prispôsobuje bežiacej kapacite; `max_age` je nezávislý.
 
 Štruktúrne úlohy (`_structure_tasks`, `_take_tasks`) sa delia na **objavovanie** – prvé načítanie, chyba, zmena `fixturesCount` turnaja, vynútené znovunačítanie po štarte zápasu – ktoré má vždy prednosť, a **obyčajnú obnovu podľa TTL**. Kým sú splatné trhy, obnova počká do `STRUCTURE_DEFER` (1,5) × TTL; potom ide pred trhy, ale rozložená žetónmi (`STRUCTURE_SLACK` 1,5 × dopyt štruktúry, najviac `STRUCTURE_BURST` 2 naraz), od najstaršej splatnosti. Keď trhy nič nepotrebujú, obnova beží bez stropu. Úplnosť objavovania (`status()['coverage']['discovery_complete']`) toleruje zoznam do `STRUCTURE_GRACE` (2) × TTL; novšie zlyhanie zoznamu je neúplnosť ako doteraz (`_list_state`).
+
+Pri obyčajnom zápase PREMATCH je po uplynutí plánovaného štartu zastavená aj ručná obnova
+kurzov; overí sa nadradený zoznam, údaje o stave a čase sa naďalej objavujú cez katalóg.
+Neskorší potvrdený čas vráti zápas do frontu na nový detail. Hodiny samy nikdy nemenia typ na LIVE.
 
 LIVE objavovanie (`fortuna/live.py`): `GET /structure/api/v1_0/live/sports?timeFilter=live` → `…/live/sport/{sid}/tournaments?categories=true&timeFilter=live` → `…/live/tournament/{tid}/matches?timeFilter=live` (404 = turnaj bez LIVE zápasu, `live.py:1290-1345`).
 LIVE plánovač strieda splatné snímky s katalógovými GET pod rovnakým stropom; katalógový prechod nemá
@@ -52,7 +64,7 @@ v novej relácii. Meranie pôvodných medzier a rozsah offline dôkazu: `VERIFIC
 
 ## Úvodný stav a priebežné aktualizácie
 
-**PREMATCH (REST, dva kanály).** Detail je autoritatívna plná náhrada trhov zápasu. Netypovaný prehľad je autoritatívny pre svoje hlavné trhy; pri ostatných trhoch rozhoduje vlastný vek. Typovaný bočný prehľad je aditívny: chýbajúci trh mohol vypadnúť pre strop veľkosti dávky. Pri oneskorenom detaile vyhrajú iba trhy prehľadu vyžiadané po začiatku detailu. Kurz pre Scanner platí najviac `FORTUNA_MAX_AGE_FACTOR` (2) × očakávaný interval svojho kanála bez boostu. Detail použije mierku zo snímky (`FixtureView.detail_scale`); prehľad použije rolu požiadavky, ktorá potvrdila konkrétny trh (`Market.overview_request`). Čas kurzu je čas odpovede, ktorá ho priniesla (`Market.received_at`).
+**PREMATCH (REST, dva kanály).** Platný detail je úplná náhrada. Netypovaný prehľad je autoritatívny pre svoje hlavné trhy; typovaný bočný prehľad je aditívny. Pri oneskorenom detaile vyhrajú iba trhy prehľadu vyžiadané po začiatku detailu. Platnosť je `FORTUNA_MAX_AGE_FACTOR` (2) × základný interval kanála, bez boostu. Detail uchováva mierku a násobok volatility z času potvrdenia (`FixtureView.detail_scale`, `detail_adapt`); prehľad používa rolu požiadavky daného trhu (`Market.overview_request`). Čas potvrdenia je čas jeho odpovede (`Market.received_at`).
 
 **LIVE (WS náhrada + REST snímka).** Poradie je SUBSCRIBE `market.{fid}` → buffer → REST snímka `fixture/{fid}/markets` → zlúčenie (`live.py:8-16`). Fortuna nemá poradové číslo trhu, preto: trh je identifikovaný `market.id`, `MARKET UPDATE` = celá nová verzia trhu, `DELETE` = tombstone; pri zlúčení so snímkou vyhráva WS verzia, ak prišla v okne `[t_req − margin, t_resp + margin]`; ak sa obsah od snímky líši, trh je **AMBIGUOUS** a do `views()` sa nepustí, kým nepríde ďalšia WS správa alebo dorovnanie (`FORTUNA_LIVE_RECONCILE_SEC` 90 s) (`live.py:9-14`, `:460-520`). DELETE na topicu prehľadu sa ignoruje. Zápas je použiteľný len ak session beží, je synchronizovaný v TEJTO session, `kind == LIVE`, status `ACTIVE`, `hasMarkets is not False`, nie je zmazaný a spojenie nie je vypršané (`live.py:700-712`).
 
@@ -105,7 +117,7 @@ BOOKMAKERS=fortuna FORTUNA_LIVE=1 python -m surebet.ingestion serve
 ## Prečo táto stratégia
 
 - **PREMATCH len cez REST.** Web na stránke PREMATCH zápasu `market.{id}` neodoberá; vlastný odber PREMATCH zápasu nedostal za 21 min ani jednu správu, hoci sa kurzy v REST zmenili – PREMATCH preto ide len cez REST (`surebet/fortuna/README.md`, „Overené na reálnom webe“).
-- **Detail ako plná náhrada.** Frontend nemá hromadný endpoint úplných detailov; jediná autoritatívna snímka všetkých trhov je `fixture/{id}/markets`. Prehľad je len doplnkový kanál hlavných trhov (a je autoritatívny pre jednočiarové typy).
+- **Detail ako plná náhrada.** V dostupných PREMATCH záznamoch nie je doložený hromadný endpoint úplných detailov. Prehľad potvrdzuje len vrátené trhy; športová stránkovaná cesta z historického klienta ešte nemá overenú úplnosť ani autoritu.
 - **LIVE konzervatívne kvôli chýbajúcemu poradovému číslu trhu.** Bez čísla sa nedá zistiť, či je snímka novšia než posledná WS správa; preto okno `±margin` a AMBIGUOUS blokovanie namiesto hádania.
 - **Tri zdroje tej istej stávkovky.** Natívny PREMATCH engine, natívny LIVE runtime a browser zber (rozšírenie) sa dopĺňajú: natívny PREMATCH zbiera detaily, natívny LIVE spracúva push, a browser zber je nezávislá cesta pri odmietnutí natívneho WS (presný pôvod historického HTTP 403 nie je dokázaný). Most (`bridge._chosen`) vyberie **jeden stav na zápas podľa id**: ak ho nesie viac použiteľných zdrojov, vyhrá LIVE a potom novšie `confirmed_at`; ostatné sa spočítajú ako `shadowed`. Dva trhy jedného zápasu, ktoré by dali rovnaký kľúč, sa vyradia oba (`duplicate_key`) – radšej nič než nesprávny kurz.
 
@@ -249,8 +261,9 @@ Ostatné trhy (stovky ďalších typov) dostanú `note="typ trhu nie je overený
 | `FORTUNA_MARKETS` | `detail` | `detail` (fallback prehľad) \| `overview` |
 | `FORTUNA_MIN_INTERVAL` | `0.25` | min. odstup štartov PRE-MATCH (s), R9 s 2× rezervou |
 | `FORTUNA_INITIAL_RPS` | `1/FORTUNA_MIN_INTERVAL` | štart adaptívneho tempa; zadaním sa zapne adaptívny režim |
-| `FORTUNA_ADAPTIVE_CEILING_RPS` | `FORTUNA_INITIAL_RPS` | prevádzkový strop rastu (≤ hard max) |
-| `FORTUNA_HARD_MAX_RPS` | `1/FORTUNA_MIN_INTERVAL` | explicitné povolenie vyššieho tvrdého stropu; bez neho sa tempo nezvýši |
+| `FORTUNA_ADAPTIVE_CEILING_RPS` | `FORTUNA_INITIAL_RPS` | počiatočné adaptívne pásmo; môže rásť po tvrdý strop |
+| `FORTUNA_PREMATCH_MAX_RPS` | `10` | technický strop; nikdy neprebije nižší povolený limit |
+| `FORTUNA_HARD_MAX_RPS` | nezadaný | tvrdý limit; pri Fortuna PREMATCH bez explicitnej hodnoty najviac 4/s, s nižším pôvodným limitom naďalej nižší |
 | `FORTUNA_RATE_WINDOW_SEC` | `900` | hodnotiace okno 60–3600 s (min. 20 vzoriek) |
 | `FORTUNA_RATE_STATE` | `native_rate.json` | stav tempa/backoffu podľa zdroja a pruhu (CWD služby) |
 | `FORTUNA_WORKERS` | `2` | max. súbežných požiadaviek |
