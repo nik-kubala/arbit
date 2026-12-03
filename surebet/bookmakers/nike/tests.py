@@ -372,7 +372,7 @@ def test_plan_uses_newer_list_start():
     assert src.plan(AT + 700, [])["wanted"] == ["1015894699"], "novší štart zo zoznamu platí pre plán"
     fx, = src.collect()[0].fixtures
     assert fx.confirmed_at == AT, "oprava štartu nesmie omladiť celý zápas"
-    assert fx.start == AT + 2 * 86400, "plán a export používajú ten istý známy štart"
+    assert fx.start == AT - 600 and fx.identity_conflict, "posun v zozname nestačí na obnovenie PREMATCH"
 
 
 # ---------------------------------------------- plán detailov, čiastočné odpovede a čerstvosť trhov
@@ -380,6 +380,122 @@ def test_plan_uses_newer_list_start():
 def _detail(data: dict, at: float) -> dict:
     return {"url": DETAIL.format(data["sportEvents"][0]["sportEventId"]), "host": "nike.sk",
             "body": None, "data": data, "captured_at": at, "via": None}
+
+def test_reschedule_recovers_only_with_current_complete_detail():
+    original = load()["details"][0]
+    moved = deepcopy(original)
+    start = AT + 3600
+    moved["sportEvents"][0]["expiration"] = datetime.fromtimestamp(start, timezone.utc).isoformat()
+    partial = deepcopy(moved)
+    partial["bets"] = partial["bets"][:1]
+    src = CaptureSource(clock=lambda: AT + 10)
+    for item in (page(original), _detail(original, AT + 1), page(moved, at=AT + 3)):
+        assert src.accept(item) is None
+    (waiting,) = src.collect()[0].fixtures
+    assert waiting.identity_conflict and waiting.confirmed_at == AT + 1
+    assert src.accept(_detail(partial, AT + 4)) is None
+    assert src.collect()[0].fixtures[0].identity_conflict
+    assert src.accept(_detail(original, AT + 2)) is None
+    assert src.accept(_detail(moved, AT + 5)) is None
+    (recovered,) = src.collect()[0].fixtures
+    assert not recovered.identity_conflict and not recovered.identity_extra_headers
+    assert recovered.start == start and recovered.confirmed_at == AT + 5
+    assert all(m.confirmed_at == AT + 5 for m in recovered.markets)
+
+    # Detail samotný: neúplný capture ostáva blokovaný aj bez zoznamu a starší capture ho neopraví.
+    src = CaptureSource(clock=lambda: AT + 10)
+    assert src.accept(_detail(original, AT + 1)) is None
+    assert src.accept(_detail(partial, AT + 4)) is None
+    assert src.accept(_detail(moved, AT + 2)) is None
+    assert src.collect()[0].fixtures[0].identity_conflict
+    assert src.accept(_detail(moved, AT + 5)) is None
+    assert not src.collect()[0].fixtures[0].identity_conflict
+
+
+def test_native_live_header_closes_prematch_without_renewing_odds():
+    original = load()["details"][0]
+    live = deepcopy(original)
+    live["sportEvents"][0]["isLive"] = True
+    src = CaptureSource(clock=lambda: AT + 10)
+    store = OddsStore(clock=lambda: AT + 10)
+    for item in (page(original), _detail(original, AT + 1)):
+        assert src.accept(item) is None
+    store.apply(src.collect()[0])
+    assert testkit.prices(store, INFO.bookmaker, False, AT + 10)
+    assert src.accept(page(live, at=AT + 5)) is None
+    batch, = src.collect()
+    (closed,) = batch.fixtures
+    assert closed.confirmed_at == AT + 1 and not closed.live
+    assert all(m.confirmed_at == AT + 1 for m in closed.markets)
+    store.apply(batch)
+    assert not testkit.prices(store, INFO.bookmaker, False, AT + 10)
+    relisted = deepcopy(original)
+    del relisted["sportEvents"][0]["isLive"]
+    assert src.accept(page(relisted, at=AT + 6)) is None
+    store.apply(src.collect()[0])
+    assert not testkit.prices(store, INFO.bookmaker, False, AT + 10)
+    assert src.accept(page(original, at=AT + 7)) is None
+    assert src.accept(_detail(original, AT + 4)) is None
+    store.apply(src.collect()[0])
+    assert not testkit.prices(store, INFO.bookmaker, False, AT + 10)
+    assert src.accept(_detail(original, AT + 8)) is None
+    store.apply(src.collect()[0])
+    assert testkit.prices(store, INFO.bookmaker, False, AT + 10)
+
+
+def test_reschedule_without_detail_start_does_not_clear_veto():
+    original = load()["details"][0]
+    moved = deepcopy(original)
+    moved["sportEvents"][0]["expiration"] = datetime.fromtimestamp(AT + 3600, timezone.utc).isoformat()
+    no_start = deepcopy(moved)
+    del no_start["sportEvents"][0]["expiration"]
+    src = CaptureSource(clock=lambda: AT + 10)
+    for item in (page(original), _detail(original, AT + 1), page(moved, at=AT + 3),
+                 _detail(no_start, AT + 4), page(moved, at=AT + 5)):
+        assert src.accept(item) is None
+    assert src.collect()[0].fixtures[0].identity_conflict
+    assert src.accept(_detail(moved, AT + 6)) is None
+    assert not src.collect()[0].fixtures[0].identity_conflict
+
+
+def test_reschedule_keeps_newer_market_suspension_at_same_start():
+    original = load()["details"][0]
+    moved = deepcopy(original)
+    moved["sportEvents"][0]["expiration"] = datetime.fromtimestamp(AT + 3600, timezone.utc).isoformat()
+    suspended = deepcopy(moved)
+    bet = suspended["bets"][0]
+    for row in bet["selectionGrid"]:
+        for selection in row:
+            if selection:
+                selection["enabled"] = False
+    src = CaptureSource(clock=lambda: AT + 10)
+    for item in (page(original), _detail(original, AT + 1), page(suspended, at=AT + 5),
+                 _detail(moved, AT + 4)):
+        assert src.accept(item) is None
+    fixture = src.collect()[0].fixtures[0]
+    assert not fixture.identity_conflict
+    market = next(m for m in fixture.markets if m.id == bet["betId"])
+    assert market.confirmed_at == AT + 5 and not any(s.offered for s in market.selections)
+
+
+def test_missing_shared_ref_on_reschedule_is_not_permanent_conflict():
+    original = load()["details"][0]
+    moved = deepcopy(original)
+    moved["sportEvents"][0]["expiration"] = datetime.fromtimestamp(AT + 3600, timezone.utc).isoformat()
+    before = deepcopy(original)
+    del before["sportEvents"][0]["statisticsId"]
+    del before["sportEvents"][0]["streams"]
+    incomplete_id = deepcopy(moved)
+    del incomplete_id["sportEvents"][0]["tournamentId"]
+    src = CaptureSource(clock=lambda: AT + 10)
+    for item in (page(before), _detail(before, AT + 1), _detail(incomplete_id, AT + 2)):
+        assert src.accept(item) is None
+    assert src.collect()[0].fixtures[0].identity_conflict
+    assert src.accept(page(moved, at=AT + 3)) is None
+    assert src.accept(_detail(incomplete_id, AT + 4)) is None
+    fixture = src.collect()[0].fixtures[0]
+    assert not fixture.identity_conflict and fixture.start == AT + 3600
+
 
 
 def test_plan_exposes_detail_timing_prior_and_pending_overdue():
@@ -415,6 +531,38 @@ def test_plan_exposes_detail_timing_prior_and_pending_overdue():
     assert src.plan(AT + PRE_MAX_AGE + 62, [])["overdue"] == 2
     clock["now"] = AT + PRE_MAX_AGE + 62
     assert src.status()["overdue"] == 2 and src.status()["pending"] == 0
+
+
+def test_refresh_plan_uses_current_classification_and_market_confirmations():
+    from . import mapping
+
+    original = load()["details"][0]
+    eid = str(original["sportEvents"][0]["sportEventId"])
+    src = CaptureSource(clock=lambda: AT)
+    assert src.accept(page(original)) is None
+    assert src.plan(AT, [])["detail"][0][4] is None, "objavený zápas bez detailu je neznámy"
+    assert src.accept(_detail(original, AT)) is None
+    stale = src.plan(AT + PRE_MAX_AGE + 1, [])["detail"][0]
+    assert stale[0] == eid and stale[4] > 0, "expirácia ani chýbajúci partner nezruší prioritu"
+    market_id = next(m.id for m, k, *_ in bridge._rows(src.collect()[0].fixtures[0]) if k == "btts")
+    one = {"sportEvents": original["sportEvents"],
+           "bets": [b for b in original["bets"] if b["betId"] == market_id]}
+    assert len(one["bets"]) == 1
+    assert src.accept(page(one, AT + 90)) is None
+    assert src.plan(AT + PRE_MAX_AGE + 1, [])["detail"][0][4] == stale[4] - 1, \
+        "prehľad splní termín iba trhu, ktorý skutočne potvrdil"
+
+    menu = "%2Fnovy-sport"
+    src = CaptureSource(clock=lambda: AT)
+    assert src.accept(page(original, menu=menu)) is None
+    assert src.accept(_detail(original, AT)) is None
+    assert src.plan(AT + PRE_MAX_AGE + 1, [])["detail"][0][4] == 0
+    mapping.SPORTS["/novy-sport"] = "soccer"  # nová klasifikácia bez zmeny plánovača
+    try:
+        assert src.accept(_detail(original, AT + 2)) is None
+        assert src.plan(AT + PRE_MAX_AGE + 1, [])["detail"][0][4] == stale[4]
+    finally:
+        del mapping.SPORTS["/novy-sport"]
 
 
 def test_plan_skips_fixtures_too_close_to_start():
@@ -717,7 +865,9 @@ def list_url(menu: str = "%2Ffutbal", day: str = "2026-11-18", *, pid: str | Non
 
 def page(data: dict, at: float = AT, **kw) -> dict:
     return {"url": list_url(**kw), "host": "nike.sk", "body": None,
-            "data": {"sportEvents": data["sportEvents"], "bets": data["bets"]}, "captured_at": at, "via": None}
+            "data": {"sportEvents": data["sportEvents"], "bets": data["bets"], "boxes": data.get("boxes", []),
+                     "markets": data.get("markets", []),
+                     "hasMoreBets": data.get("hasMoreBets", kw.get("end") is None)}, "captured_at": at, "via": None}
 
 
 def test_catalogue_declares_menus():
@@ -784,6 +934,30 @@ def test_incomplete_pass_no_removals():
     (delta,) = src.collect()
     assert set(delta.removed) == {second} and set(src._listed) == {first}, \
         "úplne prejdené menu bez zápasu = zápas zo zdroja zmizol"
+
+def test_missing_native_end_cannot_remove_a_valid_event():
+    src = CaptureSource(clock=lambda: AT + 30)
+    original = load()["details"][0]
+    assert src.accept(page(original)) is None
+    assert src.accept(_detail(original, AT + 1)) is None
+    assert src.collect()[0].fixtures
+    for i, marker in enumerate((None, "false", True)):
+        partial = {"sportEvents": [], "bets": [], "hasMoreBets": marker}
+        assert src.accept(page(partial, at=AT + 9 + i, pid=str(1000 + i), end="done")) is None
+        assert not src.collect()[0].removed
+    contradictory = {"sportEvents": [], "bets": [], "boxes": [{"betIds": ["960306088"]}],
+                     "hasMoreBets": False}
+    for i, payload in enumerate((page(contradictory), page({**contradictory, "boxes": None})), 1100):
+        assert src.accept({**payload, "url": list_url(pid=str(i), end="done"), "captured_at": AT + 13}) is None
+        assert not src.collect()[0].removed
+    terminal = {"sportEvents": [], "bets": [], "hasMoreBets": False}
+    missing_markets = page(terminal, at=AT + 14, pid="1200", end="done")
+    del missing_markets["data"]["markets"]
+    assert src.accept(missing_markets) is None
+    assert not src.collect()[0].removed
+    assert src.accept(page(terminal, at=AT + 15, pid="2000", end="done")) is None
+    assert src.collect()[0].removed == (str(original["sportEvents"][0]["sportEventId"]),)
+
 
 
 def test_lost_page_keeps_previous_fixtures():
@@ -1304,6 +1478,11 @@ def test_extra_sports_merge_never_crosses_scope_conflict():
 def run():
     test_recordings()
     test_recorded_identity_survives_export_and_conflict_delta()
+    test_reschedule_recovers_only_with_current_complete_detail()
+    test_native_live_header_closes_prematch_without_renewing_odds()
+    test_reschedule_without_detail_start_does_not_clear_veto()
+    test_reschedule_keeps_newer_market_suspension_at_same_start()
+    test_missing_shared_ref_on_reschedule_is_not_permanent_conflict()
     test_late_promo_metadata_keeps_semantics_and_prices()
     test_accept_list_then_detail_confirmed_at()
     test_newest_capture_wins()
@@ -1313,6 +1492,7 @@ def run():
     test_plan_wanted_sorted_and_fresh_excluded()
     test_plan_uses_newer_list_start()
     test_plan_exposes_detail_timing_prior_and_pending_overdue()
+    test_refresh_plan_uses_current_classification_and_market_confirmations()
     test_plan_skips_fixtures_too_close_to_start()
     test_incomplete_detail_preserves_markets_with_their_own_freshness()
     test_incomplete_detail_never_rewrites_a_different_definition()
@@ -1323,6 +1503,7 @@ def run():
     test_pass_termination_and_diagnostics()
     test_incomplete_pass_no_removals()
     test_lost_page_keeps_previous_fixtures()
+    test_missing_native_end_cannot_remove_a_valid_event()
     test_catalogue_keeps_detail_captured_during_pass_before_first_page()
     test_unknown_sport_collected()
     test_real_engine_through_remote_adapter()

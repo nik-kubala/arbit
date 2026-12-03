@@ -163,3 +163,26 @@ vyrovnanie. V tomto vstupe bolo 0 diagnostických a 0 overených tipov s Niké p
 Lokálny replay prevádzkového profilu (päť prechodov): p50 výpočtu arbitráže Scannera
 0,551 → 0,578 s; Inspector výpočet a validácia 1,923 → 1,908 s. Široký rozptyl
 exportu a párovania; nejde o produkčný benchmark ani o dôkaz nulového dopadu.
+
+## Čerstvosť PREMATCH – december 2026
+
+Základ produkčnej revízie: `94223a52ead0` (Gateway) a `d92968c29c8e` (automat). Vetva
+`feat/nike-prematch-freshness` nemení mapovanie, 120 s TTL ani overovanie identity a vyrovnania.
+
+Regresie overujú, že bez natívneho `hasMoreBets: false`, súvislých strán a platných odkazov na
+stávky nemožno odstrániť zápas. Presun štartu sa odblokuje až po aktuálnom úplnom detaile s
+rovnakou natívnou identitou. Starší capture, neúplný detail ani iní účastníci túto podmienku
+nespĺňajú. Rozpis detailov sa riadi skutočným potvrdením jednotlivých trhov, nie zmenou ceny.
+
+Replay produkčnej snímky (1 454 kandidátov, pevný tok 0,86 detailu/s, rovnaké odpovede a 120 s TTL):
+
+| Priemer po zahriatí | 45 min, pred → po | 3 h, pred → po |
+|---|---:|---:|
+| Natívne čerstvé trhy | 6 703 → 30 346 | 6 836 → 31 433 |
+| Čerstvé trhy použiteľné podľa mosta | 2 566 → 4 806 | 2 628 → 4 938 |
+| Z nich štart do 6 h | 133 → 1 390 | 94 → 1 034 |
+
+Replay predpokladá úspešný detail s rovnakou sadou trhov. Nevypovedá o skutočných cenách,
+overených pároch ani o pokrytí celého webu. Zámerná výmena: pri 3 h replay klesol medián obnovy
+kandidátov z 1 633 na 106 s, ale p95 rozpisu pozadia narástol z 1 688 na 7 517 s. Podiel na pozadí
+je garantovaný pre požiadavky pri fungujúcom zbere, nie pre úspešné potvrdenia napriek výpadkom.

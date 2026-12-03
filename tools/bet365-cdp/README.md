@@ -42,7 +42,8 @@ trhov – `surebet/bookmakers/synottip/INTEGRATION.md`), `tipsport_bulk_views` (
 
 Pre polling platia samostatné nastavenia `<zdroj>_initial_rps`, `<zdroj>_adaptive_ceiling_rps`,
 `<zdroj>_hard_max_rps`, `<zdroj>_rate_window_sec`; bez nového schváleného stropu sa tempo nezvýši nad
-pôvodné `<zdroj>_rps`. [Prevádzková politika a metriky](../../docs/adaptive-bookmaker-rates.md).
+pôvodné `<zdroj>_rps`. Pre Niké je `nike_technical_max_rps=10` technický limit transportu, nie
+povolenie zvýšiť `nike_hard_max_rps=1`. [Prevádzková politika a metriky](../../docs/adaptive-bookmaker-rates.md).
 
 Režim brány (plán s `disabled`): Synottip stránkuje zoznam športu (`Top`/`Skip`, koniec kratšou stránkou alebo
 `UnpaginatedEventCount`), Stake zbiera plné kurzy všetkých turnajov v ohraničenej rotácii (plán = priorita) so

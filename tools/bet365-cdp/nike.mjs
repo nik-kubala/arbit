@@ -69,6 +69,7 @@ const RETRY_SEC = 5;                   // neúspešný pokus sa neopakuje skôr
 const FIRST_SHARE = 1 / 3;             // prvý detail: najviac tretina dávky na kolo
 const EXPIRY_SEC = 2;                  // zápas, ktorý začne skôr, kurz nestihne byť použiteľný
 const DISCOVERY_SHARE = 1 / 3;         // objavovanie: najviac tretina tempa na kolo
+const PRIORITY_SHARE = 5;             // každá piata požiadavka pre pozadie, ďalšia pre neznáme
 
 export class NikeCollector {
   // Čo sa líši medzi stávkovkami (fortuna.mjs tieto časti prepisuje):
@@ -80,18 +81,24 @@ export class NikeCollector {
   trim(path, data) { return trimNike(data); }
   detailPath(id) { return detailPath(id); }
   body(path) { return null; }            // telo požiadavky v odoslanom zázname (DOXXbet: POST)
-  get maxRps() { return 10; }
+  get maxRps() { return 10; }            // technický strop transportu (nie povolenie!); povolenie = `${site}_hard_max_rps`
   get minCap() { return 1; }
   get rateKey() { return this.site; }
   get hotSec() { return 6; }
   get batch() { return 60; }                          // najviac detailov za jedno kolo
-  opts(c) { return {rps: c.nike_rps, roundSec: c.nike_round_sec, hours: c.nike_hours}; }
+  opts(c) { return {rps: c.nike_rps, roundSec: c.nike_round_sec, hours: c.nike_hours, tech: c.nike_technical_max_rps}; }
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> odpoveď /api/ingest-wanted, say(...), cfg, load(), save(obj)}
   constructor(d) {
     this.d = d;
     const c = this.opts(d.cfg || {});
-    const legacy = Math.min(this.maxRps, Math.max(0.2, Number(c.rps) || 1));
-    this.adaptive = new AdaptiveRate(d, this.rateKey, legacy, 1.1, this.maxRps, false, this.minCap);
+    const cfgnum = (v, fallback) => v === null || v === undefined || !Number.isFinite(Number(v)) ? fallback : Number(v);
+    // `nike_rps` = schválený rozpočet a zároveň strop, kým operátor nenastaví `nike_hard_max_rps`; platí
+    // presne (0 znamená nula požiadaviek, žiadne tiché minimum). `nike_technical_max_rps` = len technický
+    // strop transportu – povolenie z neho nikdy nevzniká a rast tempa riadi výlučne povolený strop.
+    // Dediči (Fortuna/DOXX) si nechávajú pôvodné čítanie svojho tempa – kľúč sa líši podľa stávkovky.
+    const legacy = this.site === 'nike' ? cfgnum(c.rps, 1) : Math.min(this.maxRps, Math.max(0.2, Number(c.rps) || 1));
+    const technical = Math.min(this.maxRps, Math.max(0, cfgnum(c.tech, this.maxRps)));
+    this.adaptive = new AdaptiveRate(d, this.rateKey, legacy, 1.1, technical, false, this.minCap);
     this.roundSec = Math.max(5, Number(c.roundSec) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c.hours) || 32));
     const st = (d.load && d.load()) || {};
@@ -100,6 +107,8 @@ export class NikeCollector {
     this.menus = this.fallbackMenus; this.menuAt = 0; this.menuCursor = 0;      // katalóg menu a jeho rotácia
     this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
       lists: 0, details: 0, events: 0, ends: {}, cut: 0};
+    this.lanes = {fair: 0, first: 0, useful: 0};
+    this.turn = 0;
     this.wrongHost = 0;
   }
   get fallbackMenus() {       // záložný zoznam menu: `nike_menus` z config.json, inak archívny zoznam
@@ -113,8 +122,11 @@ export class NikeCollector {
   get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
   isRefresh(path) { return path.includes('/extended/'); }
   validResponse(path, data) {
-    return path.includes('/init-data/') ? Array.isArray(data?.menu?.items)
-      : Array.isArray(data?.sportEvents) && Array.isArray(data?.markets) && Array.isArray(data?.bets);
+    if (path.includes('/init-data/')) return Array.isArray(data?.menu?.items);
+    // Stránka zoznamu: brána zo zoznamu číta len sportEvents/bets, preto čiastočná odpoveď bez
+    // poľa markets sa nezahodí – ceny v nej zostávajú použiteľné a koniec posudzuje brána.
+    if (path.includes('/boxes/search/')) return Array.isArray(data?.sportEvents) && Array.isArray(data?.bets);
+    return Array.isArray(data?.sportEvents) && Array.isArray(data?.markets) && Array.isArray(data?.bets);
   }
   async restrict(startedAt, kind, status, retry) {
     const now = this.d.now(), until = now + Math.max(1800, retry);
@@ -130,8 +142,8 @@ export class NikeCollector {
     await this.d.upload({url: this.origin + '/__surebet_blocked', body: null, data: {status, until: this.blockedUntil * 1000}});
     this.d.say?.(`${this.label}: ${status === 'challenge' ? 'overenie' : 'HTTP ' + status} – zber zastavený.`);
   }
-  async get(path, note) {
-    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked()) return null;
+  async get(path, note, stillEligible) {
+    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked() || (stillEligible && !stillEligible())) return null;
     const startedAt = this.d.now(), kind = this.isRefresh(path) ? 'refresh' : 'discovery';
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, outcome === 'ok' && (this.pressure?.() ?? false), retry);
     let r;
@@ -175,13 +187,21 @@ export class NikeCollector {
     if (found.length) this.menus = found;                    // chyba/starší katalóg: ostáva posledný známy
     return this.menus;
   }
-  // Dôvod konca reťazca: 'done' = hasMoreBets=false, 'no-cursor', 'repeat' = server vrátil ten istý kurzor, 'cap'.
-  step(d, order, page) {
-    if (!d || typeof d !== 'object' || d.hasMoreBets !== true) return 'done';
+  // Dôvod konca reťazca: 'done' = doslovné hasMoreBets=false, 'invalid' = hasMoreBets nie je boolean,
+  // 'no-cursor' = kurzor chýba alebo nie je celé číslo, 'repeat' = zopakovaný kurzor (rovnaký alebo
+  // návrat k staršiemu, čím sa zachytí zacyklenie), 'cap' = strop strán. Autoritu rádov (konzistenciu
+  // sportEvents/bets/boxes) posudzuje brána – zberač rozhoduje len podľa booleanu a kurzora. Natívne
+  // dôkazy (HAR 18. 11. 2026, E84–E204): hasMoreBets je vždy boolean, maxBoxOrder je celé číslo rovné
+  // orderu posledného boxu a poradia boxov v stránke rastú; monotónnosť medzi stranami dokázaná nie je,
+  // preto zatiaľ nevidený menší kurzor pokračuje a končí až jeho zopakovanie.
+  step(d, chain) {
+    if (!d || typeof d !== 'object') return 'invalid';
+    if (d.hasMoreBets === false) return 'done';
+    if (d.hasMoreBets !== true) return 'invalid';
     const next = d.maxBoxOrder;
-    if (next === undefined || next === null || String(next) === '') return 'no-cursor';
-    if (String(next) === order) return 'repeat';
-    return page + 1 >= MAX_PAGES ? 'cap' : 'more';
+    if (!Number.isSafeInteger(next)) return 'no-cursor';
+    if (chain.seen.has(next)) return 'repeat';
+    return chain.page + 1 >= MAX_PAGES ? 'cap' : 'more';
   }
   // Tempo, ktorým sa naozaj ide: adaptívny regulátor (ak je zapojený), inak starý strop.
   paceRate() { return this.adaptive && Number.isFinite(this.adaptive.current) ? this.adaptive.current : this.rate; }
@@ -196,13 +216,13 @@ export class NikeCollector {
     for (let i = 0; i < take; i++) window.push(menus[(this.menuCursor + i) % menus.length]);
     this.menuCursor = (this.menuCursor + take) % menus.length;
     const chains = [];
-    for (const day of days(this.d.now() * 1000, this.hours)) for (const menu of window) chains.push({day, menu, order: '', page: 0});
+    for (const day of days(this.d.now() * 1000, this.hours)) for (const menu of window) chains.push({day, menu, order: '', page: 0, seen: new Set()});
     return {id: String(Math.round(this.d.now() * 1000)), started: this.d.now(), total: chains.length, chains, cursor: 0, pages: 0};
   }
   async page(chain, pass) {
     let end = 'more';
     const d = await this.get(listPath(chain.day, chain.menu, chain.order), out => {
-      end = this.step(out, chain.order, chain.page);
+      end = this.step(out, chain);
       return `&pass=${pass.id}&pass_started_at=${pass.started}&page=${chain.page}&chains=${pass.total}` + (end === 'more' ? '' : '&end=' + end);
     });
     if (!d) { this.stat.cut++; return 'cut'; }        // chyba/blok: reťazec bez `end`, brána z prechodu nemaže
@@ -210,6 +230,7 @@ export class NikeCollector {
     pass.pages++;
     this.stat.events += Array.isArray(d.sportEvents) ? d.sportEvents.length : 0;
     if (end !== 'more') { this.stat.ends[end] = (this.stat.ends[end] || 0) + 1; return end; }
+    chain.seen.add(Number(d.maxBoxOrder));
     chain.order = String(d.maxBoxOrder);
     chain.page++;
     return 'more';
@@ -231,15 +252,19 @@ export class NikeCollector {
     }
     if (pass.cursor >= pass.chains.length) this.pass = null;     // prechod dokončený (aj s prerušenými reťazcami)
   }
-  due(id, sec) {
-    const n = this.d.now();
+  due(id, sec, n = this.d.now()) {
     return !this.pending.has(id) && n - (this.lastDetail.get(id) || 0) >= sec && n - (this.attempt.get(id) || 0) >= RETRY_SEC;
   }
-  detail(id) {
+  detail(id, stillEligible) {
     id = String(id);
     if (this.pending.has(id)) return this.pending.get(id);
-    this.attempt.set(id, this.d.now());
-    const task = this.get(this.detailPath(id)).then(data => { if (data) { this.lastDetail.set(id, this.d.now()); this.stat.details++; } return data; })
+    if (!stillEligible) this.attempt.set(id, this.d.now());
+    const task = this.get(this.detailPath(id), undefined, stillEligible && (() => {
+      if (!stillEligible()) return false;
+      this.attempt.set(id, this.d.now());
+      return true;
+    }))
+      .then(data => { if (data) { this.lastDetail.set(id, this.d.now()); this.stat.details++; } return data; })
       .finally(() => this.pending.delete(id));
     this.pending.set(id, task);
     return task;
@@ -251,6 +276,7 @@ export class NikeCollector {
   rows() {
     const p = this.d.plan() || {}, frag = p.detail && p.detail[this.site];
     if (Array.isArray(frag)) {
+      if (this.site === 'nike' && this.priorityRows?.plan === frag) return this.priorityRows.rows;
       const out = [];
       for (const r of frag) {
         if (!Array.isArray(r) || r.length < 3 || r[0] === null || r[0] === undefined) continue;
@@ -258,7 +284,12 @@ export class NikeCollector {
         if (!Number.isFinite(target)) continue;
         out.push({id: String(r[0]), target, prior: r[2] === 1 || r[2] === true,
           start: r[3] === null || r[3] === undefined || !Number.isFinite(Number(r[3])) ? null : Number(r[3])});
+        if (this.site === 'nike' && r.length >= 6) {
+          out[out.length - 1].keys = Number.isFinite(r[4]) ? r[4] : null;
+          out[out.length - 1].capture = Number.isFinite(r[5]) ? r[5] : 0;
+        }
       }
+      if (out[0]?.capture !== undefined) this.priorityRows = {plan: frag, rows: out};
       return out;
     }
     return this.wanted().map(id => ({id, prior: this.lastDetail.has(id), start: null,
@@ -266,12 +297,57 @@ export class NikeCollector {
   }
   eligible(row, now) { return row.start === null || row.start - now > EXPIRY_SEC; }
   firstReserve() { return this.batch > 1 ? Math.max(1, Math.min(this.batch - 1, Math.floor(this.batch * FIRST_SHARE))) : 0; }
+  nextPriority(rows, now, tried) {
+    let first, fair, useful, score = 0;
+    const age = r => Math.max(r.capture, this.attempt.get(r.id) || 0);
+    const earlier = (a, b) => (a.start ?? Infinity) < (b.start ?? Infinity)
+      || (a.start === b.start && a.id < b.id);
+    const older = (a, b) => !b || age(a) < age(b) || (age(a) === age(b) && earlier(a, b));
+    for (const r of rows) {
+      if (tried?.has(r.id) || !this.eligible(r, now) || !this.due(r.id, REFRESH_SEC, now)) continue;
+      if (now - age(r) >= PRE_MAX_AGE) {
+        if (r.keys === null) {
+          if (older(r, first)) first = r;
+        } else if (older(r, fair)) fair = r;
+      }
+      if (!(r.keys > 0)) continue;
+      const horizon = (r.start ?? Infinity) - now;
+      const gain = r.keys * (horizon <= 3600 ? 6 : horizon <= 21600 ? 3 : 1);
+      if (gain > score || (gain === score && older(r, useful))) {
+        useful = r; score = gain;
+      }
+    }
+    const turn = this.turn % PRIORITY_SHARE;
+    if (turn === 0 && fair) return [fair, 'fair'];
+    if (turn === 1 && first) return [first, 'first'];
+    return useful ? [useful, 'useful'] : first ? [first, 'first'] : fair ? [fair, 'fair'] : null;
+  }
+  async priorityDetails(rows) {
+    // Tempo riadi get(); ďalší zápas vždy vyberáme z aktuálneho plánu, nie z minútovej fronty.
+    const tried = new Set();
+    for (let i = 0; i < this.batch && !this.blocked(); i++) {
+      const choice = this.nextPriority(rows, this.d.now(), tried);
+      if (!choice) break;
+      const [row, lane] = choice;
+      tried.add(row.id);
+      await this.detail(row.id, () => {
+        const latest = this.rows(), current = latest === rows ? row : latest.find(r => r.id === row.id);
+        if (!current || !this.eligible(current, this.d.now())) return false;
+        this.turn++;
+        this.lanes[lane]++;
+        return true;
+      }).catch(() => {});
+      rows = this.rows();
+    }
+  }
   // Obnova cien a prvý detail. Priority: ceny po svojom targete (najstaršie prvé), prvý detail má
   // zaručený podiel dávky a medzi sebou sa strieda (najdlhšie neattemptovaný prvý), takže nové zápasy
   // nevytlačia obnovu už ponúkaných cien. Zápas, ktorý začne skôr než detail stihne prísť, sa preskočí.
   async details() {
+    const rows = this.rows();
+    if (rows[0]?.capture !== undefined) return this.priorityDetails(rows);
     const now = this.d.now(), refresh = [], first = [];
-    for (const r of this.rows()) {
+    for (const r of rows) {
       if (!this.eligible(r, now)) continue;
       (r.prior ? refresh : first).push(r);
     }
@@ -303,6 +379,7 @@ export class NikeCollector {
   // `workload` = obmedzené čísla pre telemetriu (žiadne zoznamy – ide do stavu každých 20 s).
   pressure() {
     const p = this.d.plan() || {}, n = p.overdue && p.overdue[this.site];
+    if (Number.isFinite(p.refresh_due?.[this.site])) return p.refresh_due[this.site] > 0;
     if (Number.isFinite(n)) return n > 0;
     return this.wanted().length > 0;      // starý plán: `wanted` = chýbajúci alebo vypršaný detail
   }
@@ -316,10 +393,16 @@ export class NikeCollector {
       if (r.target + REFRESH_SEC <= now) overdue++;     // target = posledné potvrdenie + REFRESH_SEC
     }
     const pass = this.pass, p = this.d.plan() || {};
-    return {plan_rows: rows.length, pending, due, overdue, hot: this.hot().length, batch: this.batch,
+    const summary = {plan_rows: rows.length, pending, due, overdue, hot: this.hot().length, batch: this.batch,
       first_reserve: this.firstReserve(), discovering: pass ? 1 : 0, pages: pass ? pass.pages : 0,
       chains: pass ? pass.total : 0, budget: this.discoveryBudget(),
       plan_age: Number.isFinite(p.at) ? Math.round(now - p.at) : -1};
+    if (rows[0]?.capture !== undefined) Object.assign(summary, {
+      useful_due: p.refresh_due?.[this.site] ?? 0, fair_attempts: this.lanes.fair,
+      first_attempts: this.lanes.first, useful_attempts: this.lanes.useful,
+      list_ok: this.stat.lists, detail_ok: this.stat.details,
+    });
+    return summary;
   }
   async round() {
     this.stat.roundAt = this.d.now();

@@ -167,6 +167,54 @@ w.plan.at = w.t - 100; w.t += 7; await c.hotOnce(); assert.equal(w.calls.length,
   assert.equal(new NikeCollector(w2.d).pressure(), false, 'bez vypršaných cien tempo nerastie');
 }
 
+// Prvý detail a najstaršie pozadie majú kapacitu aj pri trvalom dlhu vyššej priority.
+{
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 1}});
+  const at = w.t;
+  const background = Array.from({length: 10}, (_, i) => [`b${i}`, at - 900 + i, 1, at + 86400, 0, at - 960 + i]);
+  const first = Array.from({length: 10}, (_, i) => [`n${i}`, 0, 0, at + 3600 + i, null, 0]);
+  const soon = Array.from({length: 50}, (_, i) => [`s${i}`, at - 100, 1, at + 450 + i, 5, at - 160]);
+  const far = Array.from({length: 50}, (_, i) => [`f${i}`, at - 100, 1, at + 86400 + i, 12, at - 160]);
+  w.plan.detail = {nike: [...far, ...soon, ...background, ...first, ['started', 0, 1, at + 1, 200, at - 999]]};
+  const c = new NikeCollector(w.d);
+  await c.details();
+  const ids = w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId'));
+  assert.equal(ids.length, 60);
+  assert.ok(ids.includes('s0') && (!ids.includes('f0') || ids.indexOf('s0') < ids.indexOf('f0')),
+    'takmer začínajúci zápas má prednosť pred vyšším výnosom vzdialeného');
+  for (const id of [...first, ...background].map(r => r[0])) assert.ok(ids.includes(id), id);
+  assert.ok(!ids.includes('started'));
+}
+
+// Rýchle 404 nesmú opakovaním odobrať kapacitu ostatným prioritným detailom.
+{
+  const w = world(path => /sportEventId=bad/.test(path) ? 404 : page(1, false, 0), {cfg: {nike_rps: 1}});
+  const row = (id, keys) => [id, 0, 1, w.t + 300, keys, w.t - 200];
+  w.plan.detail = {nike: [...Array.from({length: 3}, (_, i) => row(`bad${i}`, 100)),
+    ...Array.from({length: 12}, (_, i) => row(`ok${i}`, 5))]};
+  await new NikeCollector(w.d).details();
+  const ids = w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId'));
+  assert.equal(ids.length, 15);
+  assert.equal(new Set(ids).size, ids.length, 'každé ID najviac raz za kolo aj pri 404');
+}
+
+// Kým detail čaká na tempo, nová explicitná hlavička ho môže vyradiť z plánu.
+{
+  const w = world(() => page(1, false, 0), {cfg: {nike_rps: 1}});
+  const at = w.t, keep = ['kept', 0, 1, at + 300, 5, at - 200];
+  w.plan.detail = {nike: [['removed', 0, 1, at + 240, 100, at - 500], keep]};
+  const sleep = w.d.sleep;
+  w.d.sleep = async ms => {
+    w.plan.detail = {nike: [keep]};
+    await sleep(ms);
+  };
+  const c = new NikeCollector(w.d);
+  c.adaptive.last = at;
+  await c.details();
+  assert.deepEqual(w.calls.map(x => new URL(x.path, NIKE_ORIGIN).searchParams.get('sportEventId')), ['kept']);
+  assert.deepEqual(c.lanes, {fair: 1, first: 0, useful: 0}, 'zrušenie nespotrebuje rezervovaný slot');
+}
+
 // adaptívne tempo: obnova (detail) vs objavovanie (zoznam, katalóg) a platný tvar odpovede
 {
   const c3 = new NikeCollector(world(() => page(0, false, 0)).d);
@@ -174,10 +222,7 @@ w.plan.at = w.t - 100; w.t += 7; await c.hotOnce(); assert.equal(w.calls.length,
   assert.equal(c3.isRefresh(listPath('2026-11-18', '%2Ffutbal', '')), false);
   assert.equal(c3.isRefresh(cataloguePath()), false);
   assert.equal(c3.validResponse(detailPath('1'), {sportEvents: [], markets: [], bets: []}), true);
-  assert.equal(c3.validResponse(listPath('2026-11-18', '%2Ffutbal', ''), {sportEvents: [], markets: [], bets: []}), true);
   assert.equal(c3.validResponse(cataloguePath(), {menu: {items: []}}), true);
-  assert.equal(c3.validResponse(listPath('2026-11-18', '%2Ffutbal', ''), {sportEvents: [], bets: []}), false,
-    'bez poľa trhov to nie je odpoveď zoznamu');
   assert.equal(c3.validResponse(cataloguePath(), '<html>'), false);
   assert.equal(c3.pressure(), false, 'prázdny plán = žiadny dopyt');
 }
@@ -349,5 +394,97 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   assert.equal(await c3.get('/x'), null);
   assert.equal(w3.sent.filter(x => /__surebet_blocked/.test(x.url)).length, 2, 'nová blokácia po vypršaní sa nahlási');
   assert.ok(Math.abs(c3.cap - 2.8125) < 1e-9, 'ďalší strop 75 %');
+}
+
+// -----------------------------------------------------------------------------------------------
+// Čerstvosť 4. 12. 2026: schéma konca stránkovania a oddelenie technického stropu od povolenia.
+// `done` vyžaduje doslovný boolean false; typovo zlý kurzor / regresia kurzora = koniec bez `done`.
+{
+  // hasMoreBets nie je doslovný boolean -> reťazec končí bez `done` (brána nedostane dôkaz konca)
+  for (const [bad, name] of [[undefined, 'missing'], ['false', 'string'], [null, 'null'], [1, 'number'], [0, 'zero']]) {
+    const wb = world(path => /init-data\/portal/.test(path) ? cat1 : /search\/portal/.test(path) ? {...page(0, false, 0), hasMoreBets: bad} : 404);
+    const cb = new NikeCollector(wb.d); await cb.lists();
+    assert.equal(cb.stat.ends.invalid, nDays, `hasMoreBets ${name} = koniec 'invalid', nie 'done'`);
+    assert.equal(cb.stat.ends.done || 0, 0, 'bez done');
+    assert.equal(wb.sent.filter(x => /search\/portal/.test(x.url) && /&end=done/.test(x.url)).length, 0,
+      `hasMoreBets ${name}: brána nesmie dostať end=done`);
+  }
+  // doslovné false ostáva autoritatívny koniec aj na prázdnej strane – autoritu rádov má brána, nie zberač
+  {
+    const wb = world(path => /init-data\/portal/.test(path) ? cat1 : /search\/portal/.test(path) ? page(0, false, 0) : 404);
+    const cb = new NikeCollector(wb.d); await cb.lists();
+    assert.equal(cb.stat.ends.done, nDays, 'doslovné hasMoreBets=false = done aj s prázdnymi poliami');
+  }
+  // kurzor musí byť celé číslo v rozsahu natívnych poradí; text, null alebo nezmysel = 'no-cursor'
+  for (const [cur, name] of [['60', 'string'], [null, 'null'], [1e16, 'huge'], [0.5, 'fractional']]) {
+    const wb = world(path => /init-data\/portal/.test(path) ? cat1 : /search\/portal/.test(path) ? page(1, true, cur) : 404);
+    const cb = new NikeCollector(wb.d); await cb.lists();
+    assert.equal(cb.stat.ends['no-cursor'], nDays, `kurzor ${name} = koniec 'no-cursor'`);
+  }
+  // zacyklenie kurzora (návrat k staršiemu) = koniec 'repeat' hneď, žiadna ďalšia strana; zatiaľ
+  // nevidený menší kurzor pokračuje, lebo monotónnosť medzi stranami nie je dokázaná (HAR 18. 11. 2026)
+  {
+    const wb = world(path => /init-data\/portal/.test(path) ? cat1 : /search\/portal/.test(path)
+      ? (/order=&/.test(path) ? page(1, true, 50) : /order=50&/.test(path) ? page(1, true, 40) : page(1, true, 50)) : 404);
+    const cb = new NikeCollector(wb.d); await cb.lists();
+    assert.equal(cb.stat.ends.repeat, nDays, 'návrat ku kurzoru 50 po 40 = zacyklenie, koniec reťazca');
+    assert.equal(wb.calls.filter(x => /search/.test(x.path)).length, 3 * nDays, 'po zacyklení sa ďalej nestránkuje');
+  }
+  // čiastočná stránka bez poľa markets: ceny (bets) sa nahrajú, koniec platí; mazanie posudzuje brána
+  {
+    const partial = page(2, false, 60); delete partial.markets;
+    const wb = world(path => /init-data\/portal/.test(path) ? cat1 : /search\/portal/.test(path) ? partial : 404);
+    const cb = new NikeCollector(wb.d); await cb.lists();
+    const up = wb.sent.filter(x => /search\/portal/.test(x.url));
+    assert.equal(up.length, nDays, 'čiastočná odpoveď s kurzami sa nezahodí');
+    assert.ok(up.every(x => x.data.bets.some(b => b.betId === 'b1')), 'kurz ide do brány');
+    assert.equal(cb.stat.ends.done, nDays, 'čiastočná stránka s done skončí reťazec');
+  }
+  // tempo: `nike_technical_max_rps` je technický strop transportu (nie povolenie), `nike_hard_max_rps` povolenie
+  {
+    const wb = world(() => 404, {cfg: {nike_rps: 1, nike_hard_max_rps: 8, nike_technical_max_rps: 3}});
+    const cb = new NikeCollector(wb.d);
+    assert.equal(cb.adaptive.hard, 3, 'explicitné povolenie oreže technický strop transportu');
+    const wc = world(() => 404, {cfg: {nike_rps: 1, nike_hard_max_rps: 12}});
+    assert.equal(new NikeCollector(wc.d).adaptive.hard, 10, 'bez technického kľúča platí deklarovaných 10/s');
+    const wd = world(() => 404, {cfg: {nike_rps: 1, nike_technical_max_rps: 50, nike_hard_max_rps: 30}});
+    assert.equal(new NikeCollector(wd.d).adaptive.hard, 10, 'technický strop sa nedá zdvihnúť nad 10 konfiguráciou');
+    const we = world(() => 404, {cfg: {nike_rps: 1, nike_hard_max_rps: 5}});
+    assert.equal(new NikeCollector(we.d).adaptive.hard, 5, 'povolenie pod technickým stropom platí celé');
+  }
+  // produkčný tvar: štart/strop 1 a rast neprekročí povolenie; technická hodnota povolenie nenadobúda
+  {
+    const wb = world(() => 404, {cfg: {nike_rps: 1}});
+    const cb = new NikeCollector(wb.d);
+    assert.equal(cb.adaptive.hard, 1, 'bez explicitného povolenia je stropom nike_rps');
+    assert.equal(cb.adaptive.initial, 1); assert.equal(cb.adaptive.ceiling, 1);
+    assert.ok(cb.adaptive.up() <= 1, 'rast tempa riadi len povolený strop, nie technických 10/s');
+  }
+  // nike_rps: 0 = operátor zakázal požiadavky; nič sa nesmie odoslať (predtým sa z 0 stalo 1)
+  {
+    const wb = world(path => page(1, false, 0), {cfg: {nike_rps: 0}});
+    const cb = new NikeCollector(wb.d);
+    assert.equal(cb.adaptive.hard, 0, 'nulový rozpočet zostane nulový');
+    await cb.lists();
+    assert.equal(wb.calls.length, 0, 'nulový rozpočet nevydá žiadnu požiadavku');
+  }
+  // neplatný nike_rps = 1 (bezpečná predvolená), zlomkové tempo sa nezaokrúhľuje nahor
+  {
+    const wb = world(() => 404, {cfg: {nike_rps: 'blbost'}});
+    assert.equal(new NikeCollector(wb.d).adaptive.hard, 1, 'nečíselný nike_rps neplatí – predvolená 1');
+    const wc = world(() => 404, {cfg: {nike_rps: 0.05}});
+    assert.equal(new NikeCollector(wc.d).adaptive.hard, 0.05, 'nízky rozpočet operátora sa nezdvihne na 0,2');
+  }
+  // znížený strop a pauza prežijú reštart procesu (uložený stav sa nesmie stratiť)
+  {
+    const wb = world(() => 429, {cfg: {nike_rps: 2}});
+    const cb = new NikeCollector(wb.d);
+    assert.equal(await cb.get('/api-gw/nikeone/v1/boxes/search/portal?x'), null);
+    assert.equal(cb.cap, 1.5, 'po 429 klesne strop na 75 %');
+    const wc = world(() => 404, {cfg: {nike_rps: 2}, state: wb.saved});
+    const cc = new NikeCollector(wc.d);
+    assert.equal(cc.cap, 1.5, 'znížený strop prežije reštart');
+    assert.ok(cc.blocked(), 'pauza prežije reštart');
+  }
 }
 console.log('nike: všetky testy prešli ✅');
