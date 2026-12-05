@@ -60,6 +60,7 @@ export const Q_FULL = `query T($sport:String!,$category:String!,$tournament:Stri
 export const Q_FULL_P = `query T($sport:String!,$category:String!,$tournament:String!,$offset:Int!){ slugTournament(sport:$sport,category:$category,tournament:$tournament){ fixtureList(type: active, limit: 50, offset: $offset){ ${FXFIELDS} } } }`;
 // Cielená revalidácia jedného zápasu (Mirov compare.js:131-157) rozšírená o natívnu identitu (id, extId, statusy).
 export const Q_DETAIL = `query V($f:String!){ slugFixture(fixture:$f){ ${FXFIELDS} } }`;
+const DENIAL_CODES = {UNAUTHENTICATED: 401, FORBIDDEN: 403, RATE_LIMITED: 429, TOO_MANY_REQUESTS: 429};
 
 // Výraz pre stránku: jedna požiadavka POST na vlastný GraphQL endpoint (rovnaký tvar ako doteraz).
 export const fetchExpression = (query, variables) => `(async () => { try {
@@ -69,7 +70,7 @@ export const fetchExpression = (query, variables) => `(async () => { try {
   if (r.headers.get('cf-mitigated') === 'challenge') return JSON.stringify({s: 'challenge', retry: r.headers.get('Retry-After')});
   if (!r.ok) return JSON.stringify({s: r.status, retry: r.headers.get('Retry-After')});
   const t = await r.text();
-  return t.length > 6e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
+  return t.length > 6e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t, retry: r.headers.get('Retry-After')});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
 // Orezanie natívneho zápasu na polia, ktoré brána potrebuje – identita, účastníci, stav a celá trhová
@@ -277,8 +278,14 @@ export class StakeCollector {
     if (r.s === 200) {
       try { j = JSON.parse(r.t); }
       catch (_) { if (looksHtml(r.t)) r.s = 'challenge'; }
+      if (Array.isArray(j?.errors)) for (const error of j.errors) {
+        const ext = error?.extensions, http = ext?.http?.status;
+        const status = restrictedStatus(http) ? http : DENIAL_CODES[ext?.code];
+        if (restrictedStatus(status)) { r.s = status; break; }
+      }
     }
     if (restrictedStatus(r.s)) {
+      this.stat.lastStatus = r.s;
       this.blockedUntil = this.last + Math.max(1800, retry);
       this.adaptive.restrict(started, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
       this.d.save && this.d.save({blockedUntil: this.blockedUntil});

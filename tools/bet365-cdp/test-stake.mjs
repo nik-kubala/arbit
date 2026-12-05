@@ -234,6 +234,15 @@ assert.equal(trimFixture({id: 'uuid-1', slug: 'a-b', group: [{name: 'main', temp
   assert.ok(c.blocked(), 'overovacia stránka = terminálne zastavenie');
   assert.equal(w.sent[0].data.status, 'challenge');
 }
+for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHENTICATED'}, 401],
+                                    [{http: {status: 429}}, 429]]) {
+  const w = world(() => ({data: {slugSport: null}, errors: [{extensions}]}));
+  const c = new StakeCollector(w.d);
+  assert.equal(await c.gql(Q_ESPORTS, {}, 'discovery'), null);
+  assert.equal(w.sent[0].data.status, status);
+  await c.gql(Q_ESPORTS, {}, 'discovery');
+  assert.equal(w.calls.length, 1, 'odmietnutie v GraphQL nesmie pokračovať ani pri HTTP 200');
+}
 
 // --- 11. Ostatné chyby: HTML namiesto JSON = challenge, GraphQL errors = nepoužitá odpoveď, preveľká/host
 {
