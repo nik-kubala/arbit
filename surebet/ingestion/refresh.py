@@ -297,16 +297,25 @@ def extract_market_confirmations(fx: Fixture | None, *, market_ids: Iterable[str
 
 def fixture_satisfies_fresh_enough(fx: Fixture | None, req: RefreshRequest, now: float) -> bool:
     """True, len ak NIE JE vyžadované nové potvrdenie (`force_fresh`/anomália) a všetky požadované
-    trhy/výbery majú dôveryhodný `confirmed_at` mladší než `req.max_confirmed_age_sec`."""
-    if fx is None or fx.status != OPEN or req.requires_new_source_confirmation:
+    trhy/výbery majú dôveryhodný `confirmed_at` mladší než `req.max_confirmed_age_sec` A ZÁROVEŇ
+    v rámci vlastnej efektívnej expirácie trhu (`max_age` trhu alebo zápasu) – potvrdenie za svojím
+    TTL nie je „čerstvé“ ani keď spadá do vekového okna volajúceho."""
+    if fx is None or fx.status != OPEN or fx.live or req.requires_new_source_confirmation:
         return False
+    if fx.start is not None and fx.start <= now:
+        return False        # spustený zápas nie je PREMATCH cieľ – skratka nesmie potvrdiť zastaranú cenu
     markets_map, ok_m, ok_s = extract_market_confirmations(
         fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
     if not ok_m or not ok_s or not markets_map:
         return False
-    for info in markets_map.values():
+    by_id = {m.id: m for m in fx.markets}
+    for mid, info in markets_map.items():
         at = info.get("confirmed_at")
         if info["status"] != OPEN or not info.get("confirmation_trusted") or at is None or not 0 <= now - at <= req.max_confirmed_age_sec:
+            return False
+        m_obj = by_id.get(mid)
+        eff_age = (m_obj.max_age if m_obj is not None and m_obj.max_age is not None else fx.max_age)
+        if now - at > eff_age:
             return False
     return True
 

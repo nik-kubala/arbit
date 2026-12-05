@@ -1064,51 +1064,23 @@ def test_stake_requires_lease_and_preserves_query_start() -> None:
             locks.release_all()
 
 
-def test_synottip_refresh_requires_new_market_observation() -> None:
-    from dataclasses import replace
-    from ..ingestion.refresh import RefreshRequest
+def _collector_cycle(gw: Gateway, fixture_id: str, rows_expected: int = 1, timeout: float = 3.0) -> list[dict]:
+    """Emulácia zberača cez generickú verify frontu: počká, kým sa čakajúce riadky zápasu objavia
+    v `pending_verifications` (presne to, čo zberač číta z `/api/ingest-verify`), vráti riadky."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rows = [r for r in gw.pending_verifications()["items"] if r["fixture_id"] == fixture_id]
+        if len(rows) >= rows_expected:
+            return rows
+        time.sleep(0.01)
+    return []
 
-    clock = _Clock()
-    with tempfile.TemporaryDirectory() as tmp:
-        mod = _fake_module("synottip")
-        gw = Gateway(["synottip"], tmp, clock=clock, lock_dir="", modules={"synottip": mod})
-        gw.ingest([_item(at=clock.t)])
-        fx = gw.sites["synottip"].source.fx["e1"]
-        def publish(at):
-            gw.sites["synottip"].source.fx["e1"] = replace(
-                fx, confirmed_at=clock.t, markets=(replace(fx.markets[0], confirmed_at=at),))
-            gw.pump()
-        publish(clock.t)
-        req = RefreshRequest("FakeBook", "e1", market_ids=("1x2",), selection_ids=("1",),
-                             force_fresh=True, deadline_ms=1000)
-        assert gw.request_refresh(replace(req, force_fresh=False)).status == "fresh_enough"
-        waiting, results = threading.Event(), []
-        wait = gw._verify_cond.wait
-        def wait_for_observation(timeout):
-            waiting.set()
-            return wait(timeout)
-        with patch.object(gw._verify_cond, "wait", side_effect=wait_for_observation):
-            worker = threading.Thread(target=lambda: results.append(gw.request_refresh(req)))
-            worker.start()
-            try:
-                assert waiting.wait(1)
-                assert not gw.pending_verifications()["items"], "pasívna revalidácia nesmie žiadať upstream"
-                clock.t += 1
-                publish(clock.t)
-            finally:
-                worker.join(2)
-        result, = results
-        assert result.status == "refreshed" and result.markets["1x2"]["confirmed_at"] == clock.t
-        clock.t += 1
-        publish(clock.t - 1)
-        assert gw.request_refresh(replace(req, deadline_ms=1)).status == "timeout"
-        fx = replace(fx, start=clock.t)
-        publish(clock.t)
-        assert not gw.request_refresh(replace(req, force_fresh=False)).ok
 
-def test_synottip_passive_refresh_is_per_caller() -> None:
-    """Dve súbežné pasívne požiadavky: krátky termín/trh jedného volajúceho nesmie ukončiť ani
-    nespĺňať kritériá druhého – pozorovanie sa nezdieľa, zdieľa sa iba zobudenie z ingestu."""
+def test_synottip_refresh_via_active_queue() -> None:
+    """Aktívna revalidácia SYNOTtip ide generickou verify frontou ako každá iná stránka: force_fresh
+    požiadavka sa doručí zberačovi, čerstvé potvrdenie dôkazu musí vzniknúť z capture PUBLIKOVANÉHO
+    až po dispatchi; publikácia z času pred dispatchom (stale) ani vypršané vlastné TTL trhu
+    revalidáciu nedokazujú. Neforce požiadavka na čerstvý trh ide skratkou fresh_enough bez fronty."""
     from dataclasses import replace
     from ..ingestion.refresh import RefreshRequest
 
@@ -1119,62 +1091,228 @@ def test_synottip_passive_refresh_is_per_caller() -> None:
         gw.ingest([_item(at=clock.t)])
         fx = gw.sites["synottip"].source.fx["e1"]
 
-        def publish(at, *, price=2.1, sel_status="open", market_status="open", max_age=None):
+        def publish(at, *, sel_status="open", market_status="open", max_age=None):
             m = replace(fx.markets[0], confirmed_at=at, status=market_status, max_age=max_age,
-                        selections=(replace(fx.markets[0].selections[0], price=price, status=sel_status),
+                        selections=(replace(fx.markets[0].selections[0], status=sel_status),
                                     fx.markets[0].selections[1]))
-            gw.sites["synottip"].source.fx["e1"] = replace(fx, confirmed_at=clock.t, markets=(m,))
+            gw.sites["synottip"].source.fx["e1"] = replace(fx, confirmed_at=at, markets=(m,))
             gw.pump()
 
-        publish(clock.t)
-        base = dict(market_ids=("1x2",), force_fresh=True)
-        req_a = RefreshRequest("FakeBook", "e1", selection_ids=("nonexistent",), deadline_ms=150, **base)
-        req_b = RefreshRequest("FakeBook", "e1", selection_ids=("1",), deadline_ms=2500, **base)
-        results: dict[str, object] = {}
+        try:
+            publish(clock.t)
+            req = RefreshRequest("FakeBook", "e1", market_ids=("1x2",), selection_ids=("1",),
+                                 force_fresh=True, deadline_ms=1500)
+            # čerstvé potvrdenie bez force_fresh: skratka, žiadna práca pre zberača
+            assert gw.request_refresh(replace(req, force_fresh=False)).status == "fresh_enough"
 
-        def call(tag, req):
-            results[tag] = gw.request_refresh(req)
+            # force_fresh: publikácia až po dispatchi dokazuje; zberač potvrdí cez generickú frontu
+            def fresh_go(_rid):
+                clock.t += 2.0
+                publish(clock.t)
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+            r = _complete_verify(gw, req, fresh_go)
+            assert r.status == "refreshed" and r.markets["1x2"]["confirmed_at"] == clock.t, (r.status, r.error)
 
-        ta = threading.Thread(target=call, args=("a", req_a))
-        tb = threading.Thread(target=call, args=("b", req_b))
-        ta.start(); tb.start()
-        time.sleep(0.6)                      # termín A vyprší, B ešte čaká
-        assert "a" in results and results["a"].status == "timeout", results.get("a")
-        assert "b" not in results, "timeout iného volajúceho ukončil aj požiadavku B"
-        clock.t += 1
-        publish(clock.t)
-        ta.join(2); tb.join(2)
-        assert results["b"].status == "refreshed", results["b"]
-        assert results["b"].markets["1x2"]["confirmed_at"] == clock.t
+            # capture z času pred dispatchom: zberač aj ACKuje, dôkaz je stale -> nesmie potvrdiť
+            def stale_go(_rid):
+                clock.t += 2.0
+                publish(clock.t - 100.0)
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+            clock.t += 1.0
+            publish(clock.t)
+            r = _complete_verify(gw, req, stale_go)
+            assert r.status != "refreshed" and r.error == "verify_proof_not_fresh", (r.status, r.error)
 
-        # pozastavený výber nie je v ponuke: nové potvrdenie nestačí na úspech
-        publish(clock.t, sel_status="suspended")
-        r = gw.request_refresh(RefreshRequest("FakeBook", "e1", selection_ids=("1",),
-                                              deadline_ms=150, force_fresh=False))
-        assert r.status == "timeout", r.status
+            # pozastavený výber v čerstvom capture nie je v ponuke -> requested_selection_missing
+            def suspended_sel_go(_rid):
+                clock.t += 2.0
+                publish(clock.t, sel_status="suspended")
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+            r = _complete_verify(gw, req, suspended_sel_go)
+            assert r.status == "not_found" and r.error == "requested_selection_missing", (r.status, r.error)
 
-        # trh s vlastnou krátkou expiráciou: potvrdenie staršie než max_age trhu nestačí
-        publish(clock.t - 5, max_age=1.0)
-        r = gw.request_refresh(RefreshRequest("FakeBook", "e1", selection_ids=("1",),
-                                              deadline_ms=150, force_fresh=False))
-        assert r.status == "timeout", r.status
+            # pozastavený trh nie je použiteľný dôkaz ani pri čerstvom capture
+            def suspended_mkt_go(_rid):
+                clock.t += 2.0
+                publish(clock.t, market_status="suspended")
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+            r = _complete_verify(gw, req, suspended_mkt_go)
+            assert r.status != "refreshed" and r.error == "requested_market_unavailable", (r.status, r.error)
 
-        # pozastavený trh tiež nesmie uspokojiť požiadavku
-        publish(clock.t, market_status="suspended")
-        r = gw.request_refresh(RefreshRequest("FakeBook", "e1", deadline_ms=150, force_fresh=False))
-        assert r.status == "timeout", r.status
+            # vlastná krátka expirácia trhu: capture po dispatchi, ale vyhodnotený až za TTL -> nie dôkaz
+            def ttl_go(_rid):
+                clock.t += 2.0
+                publish(clock.t, max_age=1.0)
+                clock.t += 3.0                     # capture je už za vlastným TTL trhu
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+            r = _complete_verify(gw, req, ttl_go)
+            assert r.status != "refreshed" and r.error == "verify_proof_not_fresh", (r.status, r.error)
 
-        # opätovne otvorený a čerstvý trh znova stačí bez force_fresh
-        publish(clock.t)
-        assert gw.request_refresh(RefreshRequest("FakeBook", "e1", selection_ids=("1",),
-                                                 deadline_ms=1000)).status == "fresh_enough"
+            # už začatý zápas nie je PREMATCH cieľ: čerstvý capture revalidáciu nedokazuje
+            fx_started = replace(fx, start=clock.t)
+            def started_go(_rid):
+                clock.t += 2.0
+                gw.sites["synottip"].source.fx["e1"] = replace(
+                    fx_started, confirmed_at=clock.t,
+                    markets=(replace(fx_started.markets[0], confirmed_at=clock.t),))
+                gw.pump()
+                assert gw.submit_verify_result(_rid, ok_flag=True)
+            gw.sites["synottip"].source.fx["e1"] = fx_started
+            gw.pump()
+            r = _complete_verify(gw, req, started_go)
+            assert not r.ok and r.error == "fixture_not_prematch", (r.status, r.error)
+        finally:
+            locks.release_all()
+
+
+def test_concurrent_selection_requests_exact_publication_proof() -> None:
+    """Regresia exaktnej koalescencie výberov cez skutočnú publikáciu kolektora:
+    dve súbežné force_fresh požiadavky na TEN ISTÝ zápas a trh s RÓZNYMI výbermi sa nesmú
+    zlúčiť ani vzájomne potvrdiť. Zberač publikuje jediný reálny detail zápasu (nahrávka
+    `prematch_ext_3925289` cez produkčný `synottip.cdp_source`), v ktorom je iba jeden z výberov –
+    vráti sa presne jedna požiadavka ako refreshed, druhá padne na presnom vstupe (výber v publikácii
+    nie je), hoci samotný ACK zberača prišiel pre obe."""
+    from ..ingestion.refresh import RefreshRequest
+    from ..bookmakers.synottip import cdp_source as synot_mod
+    from ..bookmakers.synottip.tests import PREMATCH, _item as synot_item, _load as synot_load
+
+    rec = synot_load(PREMATCH)
+    t0 = float(rec["t"])
+    body_rv = rec["response"]["ReturnValue"]
+    clock = _Clock(t0)
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["synottip"], tmp, clock=clock, lock_dir=tmp)
+        try:
+            assert synot_mod.SITE == "synottip"
+            ext = "/WebServices/Api/SportsBettingService.svc/GetWebStandardEventExt"
+            eid = "3925289"
+
+            def detail_item(at):
+                return synot_item(ext, {"EventID": 3925289}, body_rv, at=at)
+
+            # počiatočná publikácia: zápas v store, trhy z reálneho detailu
+            assert gw.ingest([detail_item(t0)], "prematch")["accepted"] == 1
+            gw.pump()
+            src = gw.store.fixture(synot_mod.INFO.bookmaker, synot_mod.SOURCE, eid, clock.t)
+            assert src and src[0].markets, "reálny detail sa nepremapoval do store"
+            real_market = src[0].markets[0]
+            mid = real_market.id
+            real_sel = next(s.id for s in real_market.selections if s.offered)
+            missing_sel = real_sel + "999999999"          # rovnaký trh, ale výber v publikácii nie je
+
+            base = dict(market_ids=(mid,), deadline_ms=3500, force_fresh=True)
+            req_hit = RefreshRequest(synot_mod.INFO.bookmaker, eid, selection_ids=(real_sel,), **base)
+            req_miss = RefreshRequest(synot_mod.INFO.bookmaker, eid, selection_ids=(missing_sel,), **base)
+            results: dict[str, object] = {}
+
+            def call(tag, req):
+                results[tag] = gw.request_refresh(req)
+
+            th_hit = threading.Thread(target=call, args=("hit", req_hit), daemon=True)
+            th_miss = threading.Thread(target=call, args=("miss", req_miss), daemon=True)
+            th_hit.start(); th_miss.start()
+            rows = _collector_cycle(gw, eid, rows_expected=2)
+            assert len(rows) == 2, "rozličné výbery sa nesmú koalescovať do jedného riadku fronty"
+            assert {tuple(r["selection_ids"]) for r in rows} == {(real_sel,), (missing_sel,)}, rows
+
+            # zberač vykoná JEDNU natívnu prácu: jediná publikácia detailu až po dispatchi oboch riadkov
+            clock.t += 2.0
+            assert gw.ingest([detail_item(clock.t)], "prematch")["accepted"] == 1
+            for row in rows:
+                assert gw.submit_verify_result(row["request_id"], ok_flag=True)
+            th_hit.join(timeout=5.0); th_miss.join(timeout=5.0)
+            assert "hit" in results and "miss" in results, results.keys()
+
+            hit, miss = results["hit"], results["miss"]
+            assert hit.status == "refreshed", (hit.status, hit.error)
+            assert hit.matched_requested_selections and hit.markets[mid]["prices"].get(real_sel) is not None
+            outcomes = {hit.status, miss.status}
+            assert outcomes == {"refreshed", "not_found"}, (hit.status, miss.status, miss.error)
+            assert miss.error == "requested_selection_missing", miss.error
+            ok_count = sum(1 for r in (hit, miss) if r.ok)
+            assert ok_count == 1, "jedna publikácia potvrdila viac než presne jednu požiadavku"
+
+            # identické požiadavky sa zlúčia do jedného riadku; obaja čakajúci dostanú vlastný výsledok.
+            # Posun hodín za cooldown koordinátora (15 s) aj vekové okno 0 znemožní skratky, takže obe
+            # neforce požiadavky garantovane vojdú do fronty – nie len tá, ktorá nabehne neskôr.
+            clock.t += 20.0
+            dup_results: list = []
+            dup = dict(market_ids=(mid,), deadline_ms=3500, force_fresh=False, max_confirmed_age_sec=0.0)
+            req_d1 = RefreshRequest(synot_mod.INFO.bookmaker, eid, selection_ids=(real_sel,), **dup)
+            req_d2 = RefreshRequest(synot_mod.INFO.bookmaker, eid, selection_ids=(real_sel,), **dup)
+            def call_dup(req):
+                dup_results.append(gw.request_refresh(req))
+            d1 = threading.Thread(target=call_dup, args=(req_d1,), daemon=True)
+            d2 = threading.Thread(target=call_dup, args=(req_d2,), daemon=True)
+            d1.start(); d2.start()
+            time.sleep(0.4)
+            rows = [r for r in gw.pending_verifications()["items"] if r["fixture_id"] == eid]
+            assert len(rows) == 1, "identické požiadavky musia zdieľať jeden riadok fronty (jedna natívna práca)"
+            clock.t += 2.0
+            assert gw.ingest([detail_item(clock.t)], "prematch")["accepted"] == 1
+            assert gw.submit_verify_result(rows[0]["request_id"], ok_flag=True)
+            d1.join(timeout=5.0); d2.join(timeout=5.0)
+            assert len(dup_results) == 2 and all(r.ok for r in dup_results), dup_results
+            assert sum(1 for r in dup_results if r.deduplicated) == 1, dup_results
+            assert len({r.request_id for r in dup_results}) == 2, "každý čakateľ nesie vlastný request_id"
+        finally:
+            locks.release_all()
+
+
+def test_refresh_concurrent_callers_are_independent() -> None:
+    """Súbežné čakanie cez frontu je per-caller: krátky termín jednej požiadavky nesmie ukončiť druhú
+    a publikácia dokazuje každú zvlášť podľa jej vlastných presných vstupov (nie zdieľaného verdiktu)."""
+    from dataclasses import replace
+    from ..ingestion.refresh import RefreshRequest
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["synottip"], tmp, clock=clock, lock_dir="",
+                     modules={"synottip": _fake_module("synottip")})
+        gw.ingest([_item(at=clock.t)])
+        fx = gw.sites["synottip"].source.fx["e1"]
+
+        def publish(at):
+            m = replace(fx.markets[0], confirmed_at=at)
+            gw.sites["synottip"].source.fx["e1"] = replace(fx, confirmed_at=at, markets=(m,))
+            gw.pump()
+
+        try:
+            publish(clock.t)
+            req_a = RefreshRequest("FakeBook", "e1", market_ids=("1x2",), selection_ids=("nonexistent",),
+                                   deadline_ms=200, force_fresh=True)
+            req_b = RefreshRequest("FakeBook", "e1", market_ids=("1x2",), selection_ids=("1",),
+                                   deadline_ms=3000, force_fresh=True)
+            results: dict[str, object] = {}
+
+            def call(tag, req):
+                results[tag] = gw.request_refresh(req)
+
+            ta = threading.Thread(target=call, args=("a", req_a), daemon=True)
+            tb = threading.Thread(target=call, args=("b", req_b), daemon=True)
+            ta.start(); tb.start()
+            time.sleep(0.8)                       # termín A vyprší (zberač ho neobslúžil), B ešte čaká
+            assert "a" in results and results["a"].status == "timeout", results.get("a")
+            assert "b" not in results, "timeout iného volajúceho ukončil aj požiadavku B"
+
+            rows = [r for r in gw.pending_verifications()["items"] if r["fixture_id"] == "e1"]
+            assert len(rows) == 1, "po vypršaní A čaká vo fronte už len B"
+            clock.t += 1.0
+            publish(clock.t)
+            assert gw.submit_verify_result(rows[0]["request_id"], ok_flag=True)
+            tb.join(timeout=5.0)
+            assert results["b"].status == "refreshed", results["b"]
+            assert results["b"].markets["1x2"]["confirmed_at"] == clock.t
+        finally:
+            locks.release_all()
 
 
 def run() -> None:
-    test_synottip_passive_refresh_is_per_caller()
+    test_refresh_concurrent_callers_are_independent()
     test_routing_and_export()
     test_large_catalogue_keeps_review_evidence()
-    test_synottip_refresh_requires_new_market_observation()
+    test_synottip_refresh_via_active_queue()
+    test_concurrent_selection_requests_exact_publication_proof()
     test_nike_gateway_applies_configured_candidate_ttl()
     test_central_enablement_owns_plan()
     test_status_uses_observation_time()

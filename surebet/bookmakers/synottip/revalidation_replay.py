@@ -18,7 +18,7 @@ Dedup: súbežné požiadavky na rovnaký zápas zdieľajú jednu upstream poži
 `fixture_id` počas letu, nie podľa deadline). Každý čakateľ má vlastné kritériá aj vlastný
 deadline a vyhodnotí sa samostatne; potvrdenie platí len zo skutočného pozorovania (capture)
 novšieho než začiatok JEHO požiadavky, s presnými trhmi/výbermi, stavmi, TTL a časovými hranicami
-(predikát zrkadlí `cdp_gateway.gateway.request_refresh._observed` pre pasívny zdroj).
+(per-request predikát zrkadlí `_verify_proof`/`fixture_satisfies_fresh_enough` aktívnej verify fronty brány).
 
 Úspech znamená „reconfirmed price“ (potvrdený kurz), NIE „verified arb“ – viacnohý prepočet
 arbitráže sa tu nevykonáva.
@@ -283,7 +283,9 @@ class _Entry:
 
 
 def observe(snap: Snapshot | None, req: RefreshRequest, now: float, since: float) -> tuple[bool, str]:
-    """Predikát brány `gateway.request_refresh._observed` pre pasívny zdroj (zrkadlený):
+    """Predikát per-request dôkazu aktívnej revalidácie (zrkadlí `cdp_gateway.gateway._verify_proof` a
+    koordinátor `fixture_satisfies_fresh_enough`; pasívna pozorovacia vetva brány bola odstránená –
+    revalidácia ide výhradne cez generickú verify frontu brány):
     zápas otvorený, nezačatý, nie živý; každý požadovaný trh otvorený, v ponuke, dôveryhodne
     potvrdený vlastným časom v okne `(since, now]`; vek v rámci min(max_confirmed_age, eff TTL);
     presné požadované výbery ponúkané. `since` = začiatok JEHO požiadavky pri force_fresh,
@@ -293,19 +295,20 @@ def observe(snap: Snapshot | None, req: RefreshRequest, now: float, since: float
     fx = snap.fixture
     if not req.requires_new_source_confirmation:
         since = -math.inf
-    markets, ok_m, ok_s = extract_market_confirmations(
+    markets, ok_m, _ok_s = extract_market_confirmations(
         fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
     if fx.live:
         return False, "fixture_live"
     if fx.status != OPEN:
         return False, f"fixture_status:{fx.status}"
-    if not (ok_m and ok_s and bool(markets)):
+    if not (ok_m and bool(markets)):
         return False, "requested_markets_or_selections_missing"
     if fx.start is not None and fx.start <= now:
         return False, "fixture_already_started"
     by_id = {m.id: m for m in fx.markets}
     want_s = set(req.selection_ids)
     offered: set[str] = set()
+    present: set[str] = set()
     for mid, info in markets.items():
         m_obj = by_id.get(mid)
         if m_obj is None or m_obj.status != OPEN:
@@ -319,10 +322,16 @@ def observe(snap: Snapshot | None, req: RefreshRequest, now: float, since: float
         if now - at > min(req.max_confirmed_age_sec, eff_age):
             return False, "evidence_outside_ttl_or_age_window"
         for s in m_obj.selections:
+            if want_s and s.id in want_s:
+                present.add(s.id)
             if s.offered and (not want_s or s.id in want_s):
                 offered.add(s.id)
         if not want_s and not any(s.offered for s in m_obj.selections):
             return False, "no_offered_selection"
+    # Požadovaný výber, ktorý v čerstvom dôkaze vôbec nie je (ID neexistuje) = missing;
+    # výber, ktorý v trhu JE, ale nie je ponúkaný (cena stiahnutá/pozastavený) = not_offered.
+    if want_s and not want_s <= present:
+        return False, "requested_markets_or_selections_missing"
     if want_s and not want_s <= offered:
         return False, "requested_selection_not_offered"
     return True, "reconfirmed"

@@ -61,7 +61,6 @@ from . import INFO, mapping
 SITE = "synottip"
 HOSTS = ("synottip.sk",)
 SOURCE = "prematch"
-SPORT = ""          # meno športu v zozname sa berie zo stromu; dočasný stav pre hlášku
 # Natívna vetva: prematch_age = 2 × SYNOTTIP_CYCLE_SEC=180 -> 360 s (cycle_sec=180; adapter.py).
 # CDP zoznam ide každých `synottip_list_sec` (~10 s) + detaily horúcich zápasov; platnosť
 # 360 s je horná hranica: bránou prichádzajúce potvrdenie platí, kým nepríde nové.
@@ -72,8 +71,6 @@ _PRUNE_AGE = 6 * 3600.0
 # Strop prioritných detailov na jeden plán: zápasy športu, ktorý v ponuke (AvailableGames) hlási typ trhu,
 # o ktorý nežiadame, idú na detail skôr (20 s pruh namiesto 60 s). Filter sa nemení – nežiadané id sa neposiela.
 PRIORITY_MAX = 20
-# Dedup: zoznam športu a detail téhož zápasu; novšie potvrdenie prepíše staršie, rovnaký obsah = potvrdenie.
-MAX_AGE_DETAIL = MAX_AGE
 
 _EVENTS = "GetWebStandardEvents"
 _EXT = "GetWebStandardEventExt"

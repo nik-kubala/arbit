@@ -46,7 +46,7 @@ def _fx(fid: str, *, confirmed_at: float = 1000.0, max_age: float = 120.0, marke
         extra: dict | None = None) -> Fixture:
     return Fixture(
         id=fid, name="Team A - Team B", sport_raw="football", sport="soccer",
-        home="Team A", away="Team B", start=2000.0, confirmed_at=confirmed_at,
+        home="Team A", away="Team B", start=4e9, confirmed_at=confirmed_at,
         max_age=max_age, markets=markets, complete=complete, observed_at=observed_at,
         url=url, extra=extra or {},
     )

@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from .. import consistency
@@ -278,9 +278,14 @@ class ArbRevalidator:
         return self._run_job(opp_rec, sb, t, force)
 
     def _call_leg_refresh(self, bookmaker: str, source: str, req: refresh_mod.RefreshRequest) -> refresh_mod.RefreshResult:
-        """Koaleskuje súbežné refresh požiadavky na tú istú nohu naprieč vláknami/príležitosťami."""
+        """Koaleskuje súbežné refresh požiadavky na tú istú nohu naprieč vláknami/príležitosťami.
+
+        Zdieľanie je exaktné: kľúč kryje kompletný dôkazový vstup (zápas, presné trhy aj výbery,
+        požiadavku nového potvrdenia vrátane anomálií a vekové okno). Požiadavka líšiaca sa hoc aj
+        jedným výberom sa NIKDY nepripojí k výsledku cudzej – inak by sa potvrdilo niečo, čo sa
+        neoverovalo. Čakateľ dostane kópiu výsledku so SVOJÍM request_id a `deduplicated=True`."""
         key = (bookmaker.lower(), source, req.fixture_id, tuple(sorted(req.market_ids)),
-               tuple(sorted(req.selection_ids)), req.force_fresh, req.max_confirmed_age_sec)
+               tuple(sorted(req.selection_ids)), req.requires_new_source_confirmation, req.max_confirmed_age_sec)
         leader = False
         with self._lock:
             existing = self._inflight_legs.get(key)
@@ -295,14 +300,18 @@ class ArbRevalidator:
                 leader = True
         if not leader:
             ev.wait(timeout=self.deadline_sec + 1.0)
-            return box[0] or refresh_mod.RefreshResult(
-                request_id=req.request_id,
-                candidate_id=req.candidate_id,
-                bookmaker=bookmaker,
-                fixture_id=req.fixture_id,
-                status=refresh_mod.STATUS_TIMEOUT,
-                error="coalesced_wait_timeout",
-            )
+            shared = box[0]
+            if shared is None:
+                return refresh_mod.RefreshResult(
+                    request_id=req.request_id,
+                    candidate_id=req.candidate_id,
+                    bookmaker=bookmaker,
+                    fixture_id=req.fixture_id,
+                    status=refresh_mod.STATUS_TIMEOUT,
+                    error="coalesced_wait_timeout",
+                )
+            return replace(shared, request_id=req.request_id, candidate_id=req.candidate_id,
+                           deduplicated=True)
         try:
             res = self.hub.refresh_market(bookmaker, source, req)
             box[0] = res
