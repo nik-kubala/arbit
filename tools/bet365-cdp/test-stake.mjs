@@ -293,7 +293,8 @@ for (const [extensions, status] of [[{code: 'FORBIDDEN'}, 403], [{code: 'UNAUTHE
 {
   const w = world(() => null, {stake_disc_sec: 1e9});
   const c = new StakeCollector(w.d);
-  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false, fixtures: {'1000001': {bookmaker_count: 2}}}}};
+  w.plan = {at: 5000, disabled: [], overlap: {stake: {signal_version: 1, stale: false,
+    fixtures: {'1000001': {bookmaker_count: 2, identity_provenance: 'verified_registry'}}}}};
   seed(c, w, ['soccer|cat/scored', 'soccer|cat/plain']);
   for (const k of ['soccer|cat/scored', 'soccer|cat/plain']) { c.tours.get(k).passAt = 4000; c.tourFx.set(k, new Set()); }
   c.tourFx.set('soccer|cat/scored', new Set(['1000001']));

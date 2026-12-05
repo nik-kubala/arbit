@@ -159,7 +159,7 @@ const collector = (rate, {blocked = false} = {}) => ({
   const flat = centralRateCfg(central, 'nike', {nike_rps: 10, other: 1});
   assert.equal(flat.nike_hard_max_rps, 6);
   assert.equal(flat.nike_initial_rps, 2);
-  assert.equal(flat.nike_adaptive_ceiling_rps, 2, 'ceiling je min(initial, eff)');
+  assert.equal(flat.nike_adaptive_ceiling_rps, 6, 'počiatočné tempo nesmie obmedziť adaptívny strop');
   assert.equal(flat.other, 1, 'ostatné kľúče config.json ostávajú');
   // doxxbet sa v AdaptiveRate pýta na kľúč doxx – obe podoby musia byť vyplnené
   const fd = centralRateCfg(central, 'doxx', {});

@@ -76,7 +76,7 @@ export function centralRateCfg(central, site, raw) {
   const out = {...raw};
   for (const k of new Set(key === 'doxxbet' ? [site, 'doxx', 'doxxbet'] : [site, key])) {
     out[`${k}_hard_max_rps`] = eff;
-    out[`${k}_adaptive_ceiling_rps`] = Math.min(Number.isFinite(init) && init > 0 ? init : eff, eff);
+    out[`${k}_adaptive_ceiling_rps`] = eff;
     if (Number.isFinite(init) && init > 0) out[`${k}_initial_rps`] = Math.min(init, eff);
   }
   return out;

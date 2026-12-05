@@ -30,18 +30,24 @@ def run() -> None:
             cell = item['data']['match']['eventTables'][0]['boxes'][0]['cells'][0]
             cell['odd'] = 2.75
             mid, sid = str(cell['eventId']), str(cell['id'])
-            with ThreadPoolExecutor(max_workers=1) as pool:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pending = []
                 for requested, expect in ((sid, True), ('99999999999', False)):
                     req = RefreshRequest('TipsportSK', '8424987', market_ids=(mid,), selection_ids=(requested,),
                                          deadline_ms=4000, force_fresh=True)
-                    future = pool.submit(gw.request_refresh, req)
-                    root = Path(__file__).resolve().parents[3]
-                    result = subprocess.run(['node', 'tools/bet365-cdp/replay-tipsport-verify.mjs', str(srv.server_port)],
-                                            cwd=root, input=json.dumps(item['data']), text=True, capture_output=True,
-                                            timeout=8, check=False)
-                    assert result.returncode == 0, (result.stderr, result.stdout)
+                    pending.append((pool.submit(gw.request_refresh, req), expect))
+                deadline = time.monotonic() + 2
+                while len(gw.pending_verifications()['by_site'].get('tipsport', [])) < 2:
+                    assert time.monotonic() < deadline, 'rozdielne výbery sa nesmú zlúčiť'
+                    time.sleep(.005)
+                root = Path(__file__).resolve().parents[3]
+                result = subprocess.run(['node', 'tools/bet365-cdp/replay-tipsport-verify.mjs', str(srv.server_port)],
+                                        cwd=root, input=json.dumps(item['data']), text=True, capture_output=True,
+                                        timeout=8, check=False)
+                assert result.returncode == 0, (result.stderr, result.stdout)
+                for future, expect in pending:
                     reply = future.result(timeout=5)
-                    assert reply.ok is expect, (req, reply)
+                    assert reply.ok is expect, reply
                     if expect:
                         evidence = reply.markets[mid]
                         assert evidence['prices'][sid] == 2.75 and evidence['confirmed_at'] >= now
