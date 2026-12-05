@@ -493,14 +493,14 @@ class CaptureSource:
         if data is None:
             raise ApiError("Ext: chýba protobuf snímka")
         rows = list(walk((data.get("Event") or {}).get("EventTree")))
-        if not rows:
-            raise ApiError("Ext: prázdny strom zápasu")
-        for path, event in rows:
-            if event.get("IsLive"):
-                # Detail zápasu, ktorý medzitým začal: žiadne PREMATCH kurzy, len zneplatnenie kópie.
-                self._invalidate_live(str(event.get("Id")), at, "detail")
-                continue
-            self._ingest(path, event, at, transport="rest:event", detail=True)
+        wanted = _body(item).get("EventID")
+        if len(rows) != 1 or not str(wanted).isdecimal() or str(rows[0][1].get("Id")) != str(wanted):
+            raise ApiError("Ext: odpoveď neobsahuje práve žiadaný zápas")
+        path, event = rows[0]
+        if event.get("IsLive"):
+            self._invalidate_live(str(event["Id"]), at, "detail")
+            return
+        self._ingest(path, event, at, transport="rest:event", detail=True)
 
     def _map(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float) -> Fixture:
         sport_raw = str((path[0].get("Name") if path else "") or "")

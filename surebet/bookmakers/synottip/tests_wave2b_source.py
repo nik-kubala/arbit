@@ -574,6 +574,18 @@ def test_wave2b_market_review_updates_after_cache_window():
     assert not src.status()["market_review"]
 
 
+def test_targeted_detail_cannot_confirm_or_remove_another_event():
+    src = CaptureSource(clock=lambda: T0 + 1)
+    assert src.accept(_full_detail_item(T0)) is None
+    before, = src.collect()[0].fixtures
+    live = _live_event(3925289, int(T0 * 1000))
+    for wanted, rows in [(999, [live]), (3925289, [live, _event_bytes()])]:
+        assert src.accept(_item(EXT, {"EventID": wanted}, _ext_rv(rows), at=T0 + 1)) == "parse_error"
+    src.resync(SOURCE)
+    after, = src.collect()[0].fixtures
+    assert before == after
+
+
 def run() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_")]
     for test in tests:

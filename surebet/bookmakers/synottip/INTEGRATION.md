@@ -221,6 +221,7 @@ inspector. Špecifické pre balík zostáva mapovanie (`mapping.py`, Synottip pr
 stávkovke. Pri vynútenom overení musí mať každý požadovaný trh dôveryhodné potvrdenie
 novšie než začiatok požiadavky a obsahovať požadované výbery. Iný trh toho istého zápasu,
 starý kurz ani ACK fronty nestačia. Bez dôkazu v lehote sa príležitosť nepotvrdí.
+Pri detaile musí byť pred prvým zápisom preukázaná zhoda jedného natívneho `Event.Id` s `EventID` požiadavky. Prázdny, viacnásobný alebo cudzí detail nesmie meniť ponuku ani ukončiť PREMATCH iného zápasu.
 
 ## Mapovanie na kontrakt
 
