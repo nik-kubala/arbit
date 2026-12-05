@@ -319,10 +319,15 @@ class TiposAdapter(Adapter):
         with self._lock:
             boosted = set(self._boosted)
             states = list(self._prematch_state.items())
+        sport_start_in: dict[str, float] = {}
         for fid, st in states:
             age = max(0.0, now - st.fixture.confirmed_at) if st.fixture.confirmed_at else self.fast_cycle_sec
             if st.sport not in sport_age or age > sport_age[st.sport]:
                 sport_age[st.sport] = age
+            if st.fixture.start is not None and st.fixture.start > now:
+                start_in = st.fixture.start - now
+                if st.sport not in sport_start_in or start_in < sport_start_in[st.sport]:
+                    sport_start_in[st.sport] = start_in
             if fid in boosted:
                 prioritized.add(st.sport)
             if self._overlap is not None:
@@ -339,6 +344,7 @@ class TiposAdapter(Adapter):
                 target_sec=target * 0.5 if s in prioritized else target,
                 matched=s in prioritized,
                 active_arb=s in active_arb_sports,
+                start_in_sec=sport_start_in.get(s),
             )
             for s in sport_list
         ]
@@ -431,6 +437,14 @@ class TiposAdapter(Adapter):
         """Rýchla vrstva: aktualizuje iba dynamicky klasifikované GameIds z `mapping.RULES` bez mazania zvyšku."""
         if self._blocked or self._is_access_stopped():
             return
+        if self._overlap is not None:
+            # Pasívny konzument C3 potrebuje pravidelný reload, inak po TTL zastaráva a overlap
+            # priorita športov sa po pár minútach od štartu ticho vypne. Jediné miesto spotreby
+            # je `_ordered_sports` z rýchlej vrstvy; reload je lacný (mtime / throttled HTTP).
+            try:
+                self._overlap.reload()
+            except Exception:
+                pass
         started = self.clock()
         with self._lock:
             sports = dict(self._sports)

@@ -645,6 +645,14 @@ class PrematchEngine:
             self._rank_dirty = True
             if self._first_run_at is None:
                 self._first_run_at = t0
+        if self._overlap is not None:
+            # Pasívny konzument C3: bez pravidelného reloadu snapshot po TTL zastaráva a overlap
+            # by sa po pár minútach od štartu ticho prestal uplatňovať. reload() je lacný
+            # (mtime / throttled HTTP) a pri chýbajúcom signáli nič nemení.
+            try:
+                self._overlap.reload()
+            except Exception:
+                pass
         report: dict = {
             "cycle": cycle_no, "started_at": t0, "finished_at": None, "duration": None,
             "stopped": "idle", "requests": 0, "paused": False,

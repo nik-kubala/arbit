@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {AdaptiveRate} from './adaptive-rate.mjs';
 import {classifyResponseStatus, reportBlocked} from './blocked.mjs';
 import {automationSites, CONFIG_SCHEMA, loadBookmakerConfig, toAdaptiveCfg} from './bookmaker-config.mjs';
-import {overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
+import {overlapFactor, overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
 import {createVerifyPoller} from './plan.mjs';
 import {createWorkerPool} from './pool.mjs';
 
@@ -165,8 +165,9 @@ await (async () => {
         signal_version: 2,
         stale: false,
         fixtures: {
-          'n-hi': {bookmaker_count: 3, confidence: 'verified', active_arb: false, compatible_markets: 5},
-          'n-ov': {bookmaker_count: 2, confidence: 'verified', active_arb: false, compatible_markets: 2},
+          'n-hi': {bookmaker_count: 3, identity_provenance: 'verified_anchor', active_arb_candidate: false, compatible_market_families: 5, multiplier: 0.4675},
+          'n-ov': {bookmaker_count: 2, identity_provenance: 'verified_registry', active_arb_candidate: false, compatible_market_families: 2, multiplier: 0.7},
+          'n-diag': {bookmaker_count: 4, identity_provenance: 'diagnostic_high', active_arb_candidate: false, multiplier: 1.0},
         },
       },
     },
@@ -176,6 +177,24 @@ await (async () => {
   assert.equal(overlapTier(snap, 'n-hi'), 'high_overlap');
   assert.equal(overlapTier(snap, 'n-ov'), 'overlap');
   assert.equal(overlapTier(snap, 'n-unmatched'), 'unmatched');
+  // fuzzy/diagnostická zhoda (aj 4-knihová) nikdy nie je dôkaz prekrytia: žiadna akcelerácia
+  assert.equal(overlapTier(snap, 'n-diag'), 'unmatched');
+  assert.equal(overlapFactor(snap, 'n-diag'), 1);
+  // kanonický server multiplier sa aplikuje priamo (verified-only, zahŕňa rodiny trhov)
+  assert.equal(overlapFactor(snap, 'n-hi'), 0.4675);
+  assert.equal(overlapFactor(snap, 'n-ov'), 0.7);
+  assert.equal(overlapFactor(snap, 'n-boost'), 0.35, 'boost má podlahu active_arb aj bez multiplieru');
+  // fallback zo vrstvy len pre overené záznamy bez server multiplieru
+  const legacy = overlapSnapshot({overlap: {nike: {signal_version: 1, stale: false, fixtures: {
+    x: {bookmaker_count: 3, identity_provenance: 'verified_anchor'},
+    y: {bookmaker_count: 2, identity_provenance: 'diagnostic_high'},
+  }}}}, 'nike');
+  assert.equal(overlapFactor(legacy, 'x'), 0.55);
+  assert.equal(overlapFactor(legacy, 'y'), 1, 'diagnostic bez multiplieru ostáva neutrálny');
+  // zastaraný signál neakceleruje nič (boost je nezávislá spätná väzba)
+  const stale = overlapSnapshot({overlap: {nike: {signal_version: 1, stale: true, fixtures: {
+    x: {bookmaker_count: 3, identity_provenance: 'verified_anchor', multiplier: 0.4}}}}}, 'nike');
+  assert.equal(overlapFactor(stale, 'x'), 1);
   assert.ok(priorityScore(snap, 'n-hi', {ageSec: 40, targetSec: 30}) > priorityScore(snap, 'n-unmatched', {ageSec: 40, targetSec: 240}));
 }
 

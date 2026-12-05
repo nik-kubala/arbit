@@ -34,7 +34,13 @@ class OverlapEntry:
     start_ts: float | None = None
 
     def priority_multiplier(self) -> float:
-        """Násobiteľ cieľového intervalu obnovy (menší = vyššia priorita). Bez záznamu platí 1.0."""
+        """Násobiteľ cieľového intervalu obnovy (menší = vyššia priorita). Bez záznamu platí 1.0.
+
+        Akceleruje len overená identita (`verified_anchor`/`verified_registry`) alebo aktívny
+        arbitrážny kandidát. Diagnostické hinty (`diagnostic_*`) sú fuzzy zhody bez dôkazu identity
+        – plánovač ich nikdy nezrýchľuje, pretože zrýchlenie obnovy na základe neoverenej zhody
+        by znamenalo dôverovať fuzzy/same-ID párovaniu rozpočtom zberu.
+        """
         mult = 1.0
         if self.active_arb_candidate:
             mult = min(mult, 0.35)
@@ -43,8 +49,8 @@ class OverlapEntry:
                 mult = min(mult, 0.55)
             elif self.bookmaker_count >= 2:
                 mult = min(mult, 0.70)
-        elif self.identity_provenance == "diagnostic_high" and self.identity_confidence >= 0.85:
-            mult = min(mult, 0.80)
+        else:
+            return 1.0
         if self.compatible_market_families >= 5:
             mult *= 0.85
         return max(MIN_MULTIPLIER, round(mult, 4))
@@ -57,6 +63,7 @@ class OverlapSnapshot:
     ttl_sec: float
     producer: str
     books: Mapping[str, Mapping[str, OverlapEntry]] = field(default_factory=dict)
+    epoch: str | None = None
 
     def is_fresh(self, now: float) -> bool:
         return math.isfinite(self.generated_at) and math.isfinite(self.ttl_sec) and now <= self.generated_at + self.ttl_sec
@@ -116,8 +123,10 @@ def parse_overlap_snapshot(raw: Mapping[str, Any]) -> OverlapSnapshot:
             total += 1
         if parsed_book:
             books[bk] = parsed_book
+    epoch = raw.get("epoch")
+    epoch = str(epoch)[:64] if isinstance(epoch, str) and epoch else None
     return OverlapSnapshot(version=version, generated_at=float(generated_at), ttl_sec=float(ttl_sec),
-                           producer=producer, books=books)
+                           producer=producer, books=books, epoch=epoch)
 
 
 class OverlapConsumer:
@@ -137,13 +146,19 @@ class OverlapConsumer:
         self._error: str | None = None
 
     def apply(self, raw: Mapping[str, Any]) -> bool:
-        """Aplikuje novší snapshot; staršia verzia sa ignoruje, odstránené ID stratia prioritu ihneď."""
+        """Aplikuje novší snapshot; odstránené ID stratia prioritu ihneď.
+
+        Verzie sa porovnávajú len v rámci toho istého `epoch`. Reštart producenta začína
+        verziu znovu od nízkych čísel, takže porovnanie len podľa `version` by konzumenta
+        natrvalo zamrzlo na poslednom snapshote pred reštartom – nový epoch sa preto prijme vždy.
+        """
         try:
             snap = parse_overlap_snapshot(raw)
         except (ValueError, TypeError) as e:
             self._error = str(e)
             return False
-        if self._snapshot is not None and snap.version < self._snapshot.version:
+        cur = self._snapshot
+        if cur is not None and snap.epoch == cur.epoch and snap.version < cur.version:
             return False
         self._snapshot = snap
         self._error = None
@@ -218,6 +233,7 @@ class OverlapConsumer:
                 "compatible_market_families": e.compatible_market_families,
                 "active_arb_candidate": e.active_arb_candidate,
                 "best_profit_pct": e.best_profit_pct,
+                "start_ts": e.start_ts,
                 "multiplier": e.priority_multiplier(),
             }
             for fid, e in book_map.items()
@@ -242,6 +258,7 @@ class OverlapConsumer:
             "available": fresh,
             "stale": snap is not None and not fresh,
             "version": snap.version if snap is not None else None,
+            "epoch": snap.epoch if snap is not None else None,
             "age_sec": round(t - snap.generated_at, 1) if snap is not None else None,
             "ttl_sec": snap.ttl_sec if snap is not None else None,
             "producer": snap.producer if snap is not None else None,
@@ -273,12 +290,19 @@ class ScheduledTask:
     initial_missing: bool = False
     active_arb: bool = False
     remaining_ttl_sec: float | None = None
+    start_in_sec: float | None = None
 
     @property
     def urgency(self) -> float:
         if self.target_sec <= 0:
             return float("inf")
         score = self.age_sec / self.target_sec
+        # Hroziaci štart je strata príležitosti: kurzy prematch zápasu po výkope už nepomôžu.
+        if self.start_in_sec is not None and math.isfinite(self.start_in_sec) and self.start_in_sec >= 0:
+            if self.start_in_sec <= 1800.0:
+                score *= 1.6
+            elif self.start_in_sec <= 7200.0:
+                score *= 1.25
         if self.active_arb:
             score += 2.0
         if self.initial_missing:

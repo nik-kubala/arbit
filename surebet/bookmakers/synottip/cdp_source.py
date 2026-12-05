@@ -43,6 +43,7 @@ Wave 2B správanie (fail closed; dôkazy v `surebet/bookmakers/synottip/tests_wa
 """
 from __future__ import annotations
 import json
+import math
 import re
 import time
 from collections import Counter
@@ -213,6 +214,16 @@ class CaptureSource:
         self._last_error: str | None = None
         self._mutations = 0                                   # každá zmena stavu zápasov (cache market_review)
         self._review_cache: tuple[int, float, list] | None = None
+        self._overlap_entries: dict[str, dict] | None = None   # výrez surebet-overlap/1 pre Synottip (None = bez signálu)
+
+    def set_overlap(self, entries: dict | None) -> None:
+        """C3 výrez z brány (`Gateway._build_plan` ho dodá pred každým `plan()`).
+
+        Záznamy už nesú kanonický serverom vypočítaný `multiplier` (verified-only gating
+        v `OverlapEntry.priority_multiplier`) – zdroj nikdy nespájva zápasy naprieč stávkovkami
+        sám; nediagnostické návestie sa neuplatní, lebo diagnostic záznamy majú multiplier 1.0.
+        """
+        self._overlap_entries = entries if isinstance(entries, dict) else None
 
     def _ttl(self) -> float:
         """Kandidátske PREMATCH TTL podľa zdieľanej politiky (legacy 360 s / unified_300s 300 s)."""
@@ -610,12 +621,29 @@ class CaptureSource:
         """{wanted, hot} v tvare tipos.mjs `ids(kind)`: plan[kind]['synottip'].
         CDP kolektor tváří detaily iba pre zápasy vo wanted/hot (plné zoznamy s GameIds
         ich nepotrebujú). Začaté zápasy sa neplánujú (štart pred `now`) – prematch detail pre ne
-        nemá čo priniesť. Peers (ostatné brány) sa na poradie nemenia – poradie = čerstvosť;
-        overlap-aware plánovanie v Wave 2B nerobí zdroj ani kolektor (žiadne nové ani zrýchlené
-        upstream požiadavky), takže `peers` sa zámerne nečíta. `candidate_ttl_sec`/`freshness_mode`
-        sú informatívne dôkazy zdieľanej politiky, kolektor ich nekonzumuje."""
+        nemá čo priniesť. Peers (ostatné brány) sa na poradie nemenia – zdroj nikdy nespájva
+        zápasy naprieč stávkovkami sám; jediný overlap dôkaz je pasívny výrez `set_overlap`
+        s kanonickým multiplierom (verified-only, fuzzy/diagnostic záznamy majú multiplier 1.0
+        a poradie nezmenia). Overlap mení len PORADIE v rámci rovnakého počtu plánovaných detailov
+        – žiadne nové ani zrýchlené upstream požiadavky (F2 default aj rozpočet sa nemenia).
+        `candidate_ttl_sec`/`freshness_mode` sú informatívne dôkazy zdieľanej politiky."""
+        overlap = self._overlap_entries or {}
+
+        def overlap_key(f: Fixture) -> tuple:
+            """(0,…) pre záznamy so zrýchlením; vnútri aktívny arb, skorý štart, menší multiplier.
+            (1,…) = pozadie v pôvodnom poradí čerstvosti – nespárované zápasy nikdy nehladujú,
+            lebo sa len odsunú za overené, nie z fronty navždy (lateness výber v kolektore)."""
+            e = overlap.get(f.id)
+            if not e:
+                return (1, 0.0, 0.0, 0.0)
+            mult = e.get("multiplier")
+            if not isinstance(mult, (int, float)) or mult >= 1.0:
+                return (1, 0.0, 0.0, 0.0)
+            start_in = (f.start - now) if f.start is not None else math.inf
+            return (0, 0.0 if e.get("active_arb_candidate") else 1.0, float(mult), start_in)
+
         fixtures = sorted((f for f in self._fixtures.values() if f.start is None or f.start >= now),
-                          key=lambda f: -f.confirmed_at)
+                          key=lambda f: (overlap_key(f), -(f.confirmed_at or 0.0)))
         # Priorita (bounded): zápas športu, ktorý v ponuke hlási typ trhu, o ktorý nežiadame, ide na detail
         # skôr (20 s pruh namiesto 60 s) – detail môže tie trhy priniesť. `hot` ostáva podľa čerstvosti
         # (zápasy blízko surebetu), takže 6 s pruh sa nemení a počet požiadaviek nerastie.

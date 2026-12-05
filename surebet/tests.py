@@ -1387,6 +1387,11 @@ def run():
     # Wave 2B end-to-end revalidácia, Incorrect match + XLSX, 3-stavový settlement, ROI>=20%, proxy, výpadky
     from .wave2b_integration_tests import run as run_wave2b_integration
     run_wave2b_integration()
+    # Doručenie overlap signálu surebet-overlap/1 do reálneho plánovania všetkých zdrojov:
+    # epoch reštart producenta, verified-only akcelerácia, reload v natívnych cestách,
+    # poradie Synottipu bez zmeny rozpočtu, imminence a rezerva pozadia
+    from .overlap_delivery_tests import run as run_overlap_delivery
+    run_overlap_delivery()
     from .rate_activation_tests import run as run_rate_activation
     run_rate_activation()
     from .publication_freshness_tests import run as run_publication_freshness
