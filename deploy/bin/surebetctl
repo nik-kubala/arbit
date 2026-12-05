@@ -3,7 +3,8 @@
 # stavy stránok CDP brány (vrátane odmietnutí 403/429/challenge/login) v /var/lib/surebet-server/gateway/sites.json.
 set -euo pipefail
 ROOT=/opt/surebet-server; LIB=/var/lib/surebet-server; ETC=/etc/surebet-server; APP=surebet-server
-PY="$ROOT/current/venv/bin/python"
+RELEASE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../.." && pwd)"
+PY="$RELEASE/venv/bin/python"
 SOURCES="$ETC/sources.conf"
 P=surebet-server-
 UNIT_SOURCES="fortuna tipos bet365 tipsport-live"
@@ -46,7 +47,7 @@ units_of() {
   esac
 }
 # cwd $LIB: config.py číta `.env` z aktuálneho adresára a /root používateľ služby nesmie čítať
-gw_cli() { (cd "$LIB" && runuser -u "$APP" -- env PYTHONPATH="$ROOT/current" PYTHONDONTWRITEBYTECODE=1 "$PY" -m surebet.cdp_gateway sites "$@" --state-dir "$LIB/gateway"); }
+gw_cli() { (cd "$LIB" && runuser -u "$APP" -- env PYTHONPATH="$RELEASE" PYTHONDONTWRITEBYTECODE=1 "$PY" -m surebet.cdp_gateway sites "$@" --state-dir "$LIB/gateway"); }
 gw_state() { gw_cli list 2>/dev/null | awk -v s="$1" '$1==s {print $2}'; }
 
 # Jedna mutácia naraz: sources.conf → stav brány → jednotky → scanner-sources.env. Bez zámku by sa dve
@@ -196,7 +197,7 @@ PY
 collection() {
   case "$1" in
     check)
-      PYTHONPATH="$ROOT/current" "$PY" -m surebet.server.collection_guard --check ;;
+      PYTHONPATH="$RELEASE" "$PY" -m surebet.server.collection_guard --check ;;
     on)
       if systemctl is-active -q "$GUARD" && [ -f "$APPROVAL" ]; then return 0; fi
       # Dober ukončenie predchádzajúceho behu (ExecStopPost tiež odoberá značku).

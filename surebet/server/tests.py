@@ -32,31 +32,85 @@ def _runner(calls: list[list[str]]):
 
 
 def test_collection_headroom() -> None:
-    from .collection_guard import read_sample, stop_reason
+    import contextlib
+    import io
+    from unittest.mock import MagicMock, patch
+
+    from . import collection_guard as guard
 
     with tempfile.TemporaryDirectory() as tmp:
         proc = Path(tmp)
+        approval = proc / "approved"
         (proc / "pressure").mkdir()
-        (proc / "meminfo").write_text("MemAvailable: 12582912 kB\n")
-        (proc / "vmstat").write_text("pswpout 42\n")
-        for resource, value in (("cpu", "19.99"), ("memory", "0.99")):
-            (proc / "pressure" / resource).write_text(f"some avg10={value} avg60=0.00 avg300=0.00 total=0\n")
-        sample = read_sample(proc)
-        assert stop_reason(sample, 42) is None
-        assert "swap-out" in stop_reason(sample, 41)
-        (proc / "pressure" / "cpu").write_text("some avg10=20.00\n")
-        assert "CPU PSI" in stop_reason(read_sample(proc), 42)
-        (proc / "pressure" / "cpu").write_text("some avg10=0.00\n")
-        (proc / "pressure" / "memory").write_text("some avg10=1.00\n")
-        assert "memory PSI" in stop_reason(read_sample(proc), 42)
-        (proc / "pressure" / "memory").write_text("some avg10=0.00\n")
-        (proc / "meminfo").write_text("MemAvailable: 12582911 kB\n")
-        assert "MemAvailable" in stop_reason(read_sample(proc), 42)
-        (proc / "meminfo").write_text("MemTotal: 33554432 kB\n")
+
+        def sample(cpu=29.99, mem=2.99, ram=8 * 1024**2, swap=42):
+            (proc / "meminfo").write_text(f"MemAvailable: {ram} kB\n")
+            (proc / "vmstat").write_text(f"pswpout {swap}\n")
+            for resource, value in (("cpu", cpu), ("memory", mem)):
+                (proc / "pressure" / resource).write_text(f"some avg10={value} avg60=0.00 avg300=0.00 total=0\n")
+            return guard.read_sample(proc)
+
+        def run_guard(samples, args=(), approved=True):
+            if approved:
+                approval.touch()
+            else:
+                approval.unlink(missing_ok=True)
+            out = io.StringIO()
+            wire = MagicMock()
+            with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out), \
+                    patch.object(guard, "APPROVAL", approval), patch.object(guard.sys, "argv", ["guard", *args]), \
+                    patch.dict(guard.os.environ, {"NOTIFY_SOCKET": "/unused"}), \
+                    patch.object(guard, "read_sample", side_effect=samples), \
+                    patch.object(guard.time, "sleep") as sleep, patch.object(guard.socket, "socket", return_value=wire):
+                result = guard.main()
+            return result, out.getvalue(), [call.args[0] for call in sleep.call_args_list], \
+                [call.args[0] for call in wire.__enter__.return_value.sendall.call_args_list]
+
+        healthy = sample()
+        cpu = sample(cpu=30)
+        mem = sample(mem=3)
+        for pressure, count, reason in ((cpu, 6, "CPU PSI"), (mem, 3, "memory PSI")):
+            # Štartová vzorka sa počíta; po zdravej sa celý súvislý interval meria odznova.
+            status, log, sleeps, pings = run_guard([pressure] * (count - 1) + [healthy] + [pressure] * count)
+            assert status == 1 and reason in log
+            assert sleeps == [3] * (2 * count - 1)
+            assert pings == [b"READY=1\nWATCHDOG=1"] + [b"WATCHDOG=1"] * (len(sleeps) - 1)
+            assert run_guard([pressure], ("--check",), approved=False)[0] == 0
+
+        for unsafe, reason in ((sample(cpu=40), "CPU PSI"), (sample(mem=5), "memory PSI"),
+                               (sample(ram=8 * 1024**2 - 1), "MemAvailable")):
+            for args in ((), ("--check",)):
+                status, log, sleeps, pings = run_guard([unsafe], args)
+                assert status == 1 and reason in log and not sleeps and not pings
+            status, log, sleeps, _ = run_guard([healthy, unsafe])
+            assert status == 1 and reason in log and sleeps == [3]
+        assert "swap-out" in run_guard([healthy, sample(swap=43)])[1]
+        assert run_guard([healthy], ("--check",), approved=False)[0] == 0
+        status, log, sleeps, pings = run_guard([healthy], approved=False)
+        assert status == 1 and "chýba schválenie" in log and not sleeps and not pings
+        assert not approval.exists()
+
+        for path, invalid in (("pressure/cpu", "some avg10=nan"), ("pressure/memory", "some avg10=inf"),
+                              ("meminfo", "MemTotal: 33554432 kB"), ("vmstat", "pswpout -1")):
+            def unreadable():
+                sample()
+                (proc / path).write_text(invalid)
+                return guard.read_sample(proc)
+
+            try:
+                unreadable()
+            except ValueError as exc:
+                assert run_guard([exc], ("--check",))[0] == 1
+                assert run_guard([healthy, exc])[0] == 1
+            else:
+                raise AssertionError(f"neplatná metrika {path} musí zablokovať zber")
+        sample()
+        (proc / "pressure" / "memory").unlink()
         try:
-            read_sample(proc)
-        except ValueError:
-            pass
+            guard.read_sample(proc)
+        except OSError as exc:
+            assert run_guard([exc])[0] == 1
+            assert run_guard([healthy, exc])[0] == 1
         else:
             raise AssertionError("chýbajúca metrika musí zablokovať zber")
 

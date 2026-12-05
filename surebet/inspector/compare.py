@@ -609,12 +609,13 @@ class ShadowGuard:
     tieň sa zastaví skôr, než by tlak ohrozil zber alebo produkčný výpočet. Chýbajúca metrika = pauza, nie nula.
     Obnova len po RESUME_HOLD_SEC súvislého pokoja; rozpočet CPU tieňa = podiel jedného jadra v okne."""
 
-    PAUSE_CPU_PSI = collection_guard.MAX_CPU_PSI / 2
-    PAUSE_MEM_PSI = collection_guard.MAX_MEMORY_PSI / 2
-    PAUSE_AVAIL_GIB = collection_guard.MIN_AVAILABLE_GIB + 2
-    RESUME_CPU_PSI = collection_guard.MAX_CPU_PSI / 4
-    RESUME_MEM_PSI = collection_guard.MAX_MEMORY_PSI / 10
-    RESUME_AVAIL_GIB = collection_guard.MIN_AVAILABLE_GIB + 3
+    # Tieňová dráha si drží svoj pôvodný rozpočet aj po zmene prevádzkového STOP.
+    PAUSE_CPU_PSI = 10.0
+    PAUSE_MEM_PSI = 0.5
+    PAUSE_AVAIL_GIB = 14
+    RESUME_CPU_PSI = 5.0
+    RESUME_MEM_PSI = 0.1
+    RESUME_AVAIL_GIB = 15
     RESUME_HOLD_SEC = 60.0
     MAX_LAG_SEC = 60.0              # oneskorenie produkčnej dráhy A od snímky po výsledok
     MAX_RSS_MB = 3072.0             # pamäť procesu Inspectora
@@ -696,7 +697,12 @@ class ShadowGuard:
                     "resume": {"cpu_psi": self.RESUME_CPU_PSI, "memory_psi": self.RESUME_MEM_PSI,
                                "available_gib": self.RESUME_AVAIL_GIB, "hold_sec": self.RESUME_HOLD_SEC},
                     "collection_guard_stop": {"cpu_psi": collection_guard.MAX_CPU_PSI,
+                                              "cpu_samples": collection_guard.CPU_PSI_SAMPLES,
+                                              "cpu_severe_psi": collection_guard.SEVERE_CPU_PSI,
                                               "memory_psi": collection_guard.MAX_MEMORY_PSI,
+                                              "memory_samples": collection_guard.MEMORY_PSI_SAMPLES,
+                                              "memory_severe_psi": collection_guard.SEVERE_MEMORY_PSI,
+                                              "sample_interval_sec": collection_guard.SAMPLE_INTERVAL_SEC,
                                               "available_gib": collection_guard.MIN_AVAILABLE_GIB}}}
 
 
