@@ -260,6 +260,7 @@ def _current_tip(tip: dict) -> bool:
     """Pôvodný výpočet vkladu nesmie oživiť historický alebo už neplatný tip."""
     from .ingestion.runtime import STORE
     from .match_store import evidence_snapshot
+    from . import publication
     from .publication import validate_current
 
     now = time.time()
@@ -271,7 +272,17 @@ def _current_tip(tip: dict) -> bool:
                 or sb.identity_valid_until <= now):
             return False
     age = (config.LIVE_MAX_AGE_SEC if bets[0].event.live else config.MAX_ODDS_AGE_MIN * 60) or None
-    return validate_current((dataclasses.replace(sb) for sb in bets), evidence, age, STORE)
+    try:                                       # vynútené revalidácie publikácie (ROI ≥ 20 %) zdieľa scanner
+        from .main import _ANOMALY_RECHECK
+    except Exception:  # noqa: BLE001 – bez scannera (izolovaný beh) len politika čerstvosti
+        recheck = {}
+    else:
+        recheck = _ANOMALY_RECHECK
+    def anomalies(cand_key):
+        hit = recheck.get(cand_key)
+        return (hit[0], hit[1]) if hit is not None else None
+    return validate_current((dataclasses.replace(sb) for sb in bets), evidence, age, STORE,
+                            policy=publication.prematch_policy(), anomalies=anomalies)
 
 
 def _tip(chat_id, message_id) -> dict | None:

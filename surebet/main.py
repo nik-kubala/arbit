@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import config, match_profiles
+from . import config, match_profiles, publication
 from .hybrid import stats as hybrid_stats
 from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_tennis_comps
 from dataclasses import replace
@@ -70,14 +70,53 @@ def _resolve(sources, live: bool, overrides, evidence):
                             propose=note_candidate, spelling=spelling, anchor_bridge=anchor_bridge)
 
 def _publication_guard(max_age):
-    """Čítaj iba lokálny store: odobratie/prerušenie zdroja musí platiť aj pred odoslaním."""
+    """Čítaj iba lokálny store: odobratie/prerušenie zdroja musí platiť aj pred odoslaním.
+    PREMATCH navyše cez publikačnú politiku čerstvosti (`publication.prematch_policy`: max. 30 s,
+    15 s pri zisku ≥ 10 %) a cez trvalú vynútenú revalidáciu: zisk ≥ 20 % (a ostatné anomálie
+    `consistency`) musí od svojho prvého spozorovania obstáť s čerstvo potvrdenými nohami
+    (`pending_recheck`), inak sa tip nepublikuje ani neupravuje."""
     from .ingestion.runtime import STORE
 
+    def anomalies(cand_key):
+        hit = _ANOMALY_RECHECK.get(cand_key)
+        return (hit[0], hit[1]) if hit is not None else None
+
     def allowed(*bets):
-        # Tá istá brána môže obslúžiť ďalší tip po revokácii alebo novom zákaze páru.
-        return validate_current(bets, evidence_snapshot(), max_age, STORE)
+        now = time.time()
+        for sb in bets:
+            if sb.event.live:
+                continue                       # LIVE politika čerstvosti je mimo tejto vrstvy
+            key = f"{sb.event.id}|{sb.market}"
+            if key in _ANOMALY_RECHECK:
+                continue                       # vynútená revalidácia trvá, kým nohy neobstoja v bráne
+            hit = _publish_anomaly(sb, now)
+            if hit is not None:
+                _ANOMALY_RECHECK[key] = (hit, now)
+        return validate_current(bets, evidence_snapshot(), max_age, STORE,
+                                policy=publication.prematch_policy(), anomalies=anomalies)
 
     return allowed
+
+
+_ANOMALY_RECHECK: dict[str, tuple] = {}     # cand_key -> (PriceAnomalyReport, čas prvého spozorovania)
+
+
+def _publish_anomaly(sb, now: float):
+    """Cenová anomália vyžadujúca revalidáciu pred publikáciou. Spočíta sa len pre zisk ≥ 20 %
+    (povinná revízia) – lacnejšie kandidáty kryje per-nohová čerstvosť publikačnej politiky."""
+    from . import consistency
+    pol = publication.prematch_policy()
+    if not pol.requires_high_roi_review(sb.profit_pct):
+        return None
+    report = consistency.evaluate_price_anomalies(sb, now=now, policy=pol)
+    return report if report.requires_recheck else None
+
+
+def _prune_anomaly_recheck(now: float | None = None) -> None:
+    """Uložené revalidácie staršie ako jeden deň patria kandidátom dávno mimo publikácie."""
+    t = now or time.time()
+    for key in [k for k, (_, first) in _ANOMALY_RECHECK.items() if t - first > 86400]:
+        _ANOMALY_RECHECK.pop(key, None)
 
 
 def store_open() -> None:
@@ -1113,23 +1152,24 @@ def _verify_ingest(surebets: list, recompute) -> list:
     zdvojeného `runner.refreshed()` a s cooldown ochranou proti slučkám), vymení kurzy a prepočíta surebety."""
     from . import consistency, publication
     from .ingestion import bridge, runtime
-    from .ingestion.freshness import PrematchFreshnessPolicy
     from .ingestion.refresh import RefreshRequest, STATUS_FRESH_ENOUGH, STATUS_NOT_FOUND, STATUS_REFRESHED
 
     if not surebets or not config.BOOKMAKERS:
         return surebets
     now = time.time()
-    policy = PrematchFreshnessPolicy()
+    policy = publication.prematch_policy()
     boost: dict[str, set] = {}
     todo, seen = [], set()
     for sb in sorted(surebets, key=lambda x: -x.profit_pct):
         anom = consistency.evaluate_price_anomalies(sb, now=now, policy=policy)
         force_fresh = bool(anom.requires_recheck)
+        if force_fresh and policy.requires_high_roi_review(sb.profit_pct):
+            _ANOMALY_RECHECK.setdefault(f"{sb.event.id}|{sb.market}", (anom, now))
         for leg in sb.legs:
             runner = runtime.find(leg.bookmaker)
-            fid = runner and next((q.ref for outs in sb.event.markets.values() for qs in outs.values() for q in qs
-                                   if q.bookmaker == leg.bookmaker and q.ref), None)
-            if not fid:
+            fields = publication.native_fields(leg)
+            fid = fields.get("fixture")
+            if not runner or not fid:
                 continue
             boost.setdefault(leg.bookmaker, set()).add(fid)
             dedup_key = (leg.bookmaker, fid)
@@ -1138,8 +1178,9 @@ def _verify_ingest(surebets: list, recompute) -> list:
             age = (now - leg.updated) if leg.updated else None
             if not config.INGEST_VERIFY_AGE_SEC:
                 continue
-            # Práve potvrdený kurz (< 5 s) netreba okamžite dopytovať znova; bez anomálie platí INGEST_VERIFY_AGE_SEC
-            if age is not None and age < (5.0 if force_fresh else config.INGEST_VERIFY_AGE_SEC):
+            if age is not None and (age < 5.0 if force_fresh else age <= min(
+                    config.INGEST_VERIFY_AGE_SEC, policy.publish_fresh_without_reval_sec,
+                    policy.publish_age_limit(sb.profit_pct))):
                 continue
             # Ochrana proti revalidačnej slučke: rovnaký (book, fid, leg.updated) sa neopakovane nežiada v cooldowne
             prev = _INGEST_VERIFY_COOLDOWN.get(dedup_key)
@@ -1999,6 +2040,7 @@ def _prune_caches(now: float | None = None) -> None:
         del _TS_PEND[k]
     for k in [k for k, v in _TS_MARKETS.items() if now - v[0] > 600]:   # čítajú sa len súbory ≤ 45 s
         del _TS_MARKETS[k]
+    _prune_anomaly_recheck(now)              # uložené vynútené revalidácie publikácie (jeden deň)
 
 
 _HIGH_SKIP: dict[str, float] = {}                    # surebet -> kedy naposledy zalogované "vysoký zisk, starý kurz"

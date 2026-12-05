@@ -1389,6 +1389,8 @@ def run():
     run_wave2b_integration()
     from .rate_activation_tests import run as run_rate_activation
     run_rate_activation()
+    from .publication_freshness_tests import run as run_publication_freshness
+    run_publication_freshness()
     print("Všetky testy prešli ✅")
 
 if __name__ == "__main__":

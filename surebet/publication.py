@@ -23,6 +23,24 @@ from .markets import swapped_key, swapped_outcome
 from . import consistency
 from .ingestion.freshness import PrematchFreshnessPolicy
 
+_SCANNER_POLICY: list = []                      # lazy cache efektívnej politiky scannera (bookmakers.json / predvolená)
+
+
+def prematch_policy() -> PrematchFreshnessPolicy:
+    """Efektívna PREMATCH publikačná politika scannera: `defaults.freshness` z bookmakers.json,
+    inak zabudované predvolené hodnoty (30 s publikácia, 15 s pri zisku ≥ 10 %). Chybná konfigurácia
+    publikáciu nevypne – použije sa predvolená politika (fail-closed voči starým kurzom)."""
+    if not _SCANNER_POLICY:
+        pol = None
+        try:
+            from .bookmaker_config import load_bookmaker_config
+            pol = load_bookmaker_config().defaults_freshness
+        except Exception:  # noqa: BLE001 – chýbajúca/chybná konfigurácia = predvolená politika
+            pol = None
+        _SCANNER_POLICY.append(pol if pol is not None else PrematchFreshnessPolicy())
+    return _SCANNER_POLICY[0]
+
+
 
 def delivery_id(sb) -> str:
     """Kľúč správy nezávisí od nevybratých členov ani od ponuky trhov."""
@@ -30,14 +48,26 @@ def delivery_id(sb) -> str:
     return sb.event.identity_proof.instance + "|" + json.dumps(native, separators=(",", ":"))
 
 
-def validate_current(bets, evidence, max_age, store) -> bool:
-    """Všetky zobrazené príležitosti musia byť platné v tom istom stave lokálneho store."""
+def validate_current(bets, evidence, max_age, store, *, policy: PrematchFreshnessPolicy | None = None,
+                     anomalies=None) -> bool:
+    """Všetky zobrazené príležitosti musia byť platné v tom istom stave lokálneho store.
+    PREMATCH vždy cez publikačnú politiku čerstvosti (`policy`, predvolene scanner politiky
+    z bookmakers.json). `anomalies(key)` vráti `(report, first_ts)` pre uložené
+    vynútené revalidácie (ROI ≥ 20 % a ďalšie anomálie): report sa rešpektuje, kým nohy
+    nie sú potvrdené po čase jeho prvého spozorovania."""
     import time
 
+    pol = prematch_policy() if policy is None else policy
     with store.read_lock():
         now = time.time()
         for sb in bets:
-            if validate(sb, evidence, now, max_age, current=store.authoritative_fixture) is not None:
+            report, after = None, None
+            if anomalies is not None and not sb.event.live:
+                hit = anomalies(f"{sb.event.id}|{sb.market}")
+                if hit is not None:
+                    report, after = hit
+            if validate(sb, evidence, now, max_age, current=store.authoritative_fixture,
+                        policy=pol, anomaly_report=report, freshly_confirmed_after=after) is not None:
                 return False
             if not matcher.current_cohort(sb.event, evidence, now, store.identity_candidates):
                 sb.identity_verified, sb.identity_valid_until = False, None
@@ -61,6 +91,10 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
     Po čerstvom potvrdení a splnení povinných kontrol sa príležitosť POVAŽUJE ZA PLATNÚ
     aj pri otočenom favoritovi alebo vysokom zisku (žiadny ROI strop).
     """
+    # Scanner PREMATCH publikácia: politika čerstvosti sa aplikuje vždy (výslovná z testov/vlny,
+    # inak efektívna scanner politika z bookmakers.json / predvolená). LIVE politika je mimo tejto vrstvy.
+    if policy is None and not sb.event.live:
+        policy = prematch_policy()
     sb.identity_verified = False
     sb.identity_valid_until = None
     if not isinstance(now, (int, float)) or not math.isfinite(now):
@@ -75,12 +109,11 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
     if not sb.legs:
         return "no_legs"
     effective_max_age = max_age
-    if policy is not None and not sb.event.live:
-        pol_age = policy.publish_age_limit(sb.profit_pct)
-        if effective_max_age is None:
-            effective_max_age = pol_age
-        elif policy.mode == "unified_300s":
-            effective_max_age = min(effective_max_age, pol_age)
+    if policy is not None and not sb.event.live and max_age is not None and policy.mode == "unified_300s":
+        # Strop TTL prispieva do `identity_valid_until` len z jednotného režimu volajúceho;
+        # publikačná čerstvosť (30/15 s) je okamžitá brána (`check_publish_freshness` nižšie),
+        # nie skrátenie platnosti overenia identity.
+        effective_max_age = min(max_age, policy.publish_age_limit(sb.profit_pct))
     limits: list[float] = []
     until = _registry_until(proof)
     if until is not None:
@@ -106,6 +139,10 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
         if q is not None and isinstance(q.updated, (int, float)) and math.isfinite(q.updated):
             leg_ages.append(now - float(q.updated))
             leg_confirmed.append(float(q.updated))
+    if not all(math.isfinite(x) for x in limits):
+        return "event_invalid"
+    if limits and min(limits) <= now:
+        return "identity_expired"            # vypršanie validity má prednosť pred okamžitou čerstvosťou
     if policy is not None and not sb.event.live:
         if not leg_ages or len(leg_ages) != len(sb.legs):
             return "missing_confirmed_at"
@@ -121,10 +158,6 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
             return "pending_recheck"
         if not leg_confirmed or min(leg_confirmed) <= freshly_confirmed_after:
             return "pending_recheck"
-    if not all(math.isfinite(x) for x in limits):
-        return "event_invalid"
-    if limits and min(limits) <= now:
-        return "identity_expired"
     sb.identity_valid_until = min(limits) if limits else None
     sb.identity_verified = True
     return None
@@ -267,6 +300,8 @@ def _current(native, q, src, market_id, selection_id, key, outcome, orientation,
     at = market.confirmed_at or fx.confirmed_at
     if not math.isfinite(at):
         return "native_invalid", ()
+    if not fx.live and at < q.updated:
+        return "native_confirmation_older", ()
     if max_age is not None:
         if now - at > max_age:
             return "native_stale", ()
