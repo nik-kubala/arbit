@@ -681,3 +681,11 @@ Synottipu pri nižšom tempe, stránkovanie Stake/Synottip nad jednu stranu, beh
   sandbox je podmienka prevádzky.
 - Pomalé stránky v prekrytých oknách → prepínače proti throttlingu sú v `surebet-browser`.
 - SQLite chyba → vlastník, práva, disk; databázu nemaž.
+
+### Overenie zberu po `d92c231`
+
+`enabled` v operátorskom JSON, platný plán Gateway, bežiaci producent a prijaté neexpirované trhy sú štyri odlišné kontroly. Pre natívny Tipos sa overuje producent `surebet-server-tipos` a jeho PREMATCH export; nepridávať k nemu druhý CDP producent. Stav zo starého `ingest_status.json` vrátane počtu passov a tempa nie je dôkazom bežiacej služby. Rozlíšiť cieľové maximum, naučené tempo a rozdiel skutočných počítadiel za uvedený interval. Prázdny zoznam automatov v Gateway znamená, že nie je dostupný report fronty; nie že boli namerané nulové straty.
+
+Pre Chrome overiť HTTP oproti počtám nezávislého localhost servera, osobitne pre stránku, worker, rámce, presmerovania, timer a pozadie. Počítať aj chyby. Úspech `Fetch.enable` na hlavnej karte ani nulový prenos po vypnutí nepreukazujú, že aktívny zber prechádza celý cez plánovač. WebSocket upgrade sledovať oddelene od rámcov a ich bajtov. Pri nepokrytom type prenosu nezapínať príslušný zdroj.
+
+Tipy na diagnostiku bez ďalších požiadaviek stávkovke: lokálny Inspector `GET /api/ops`, časy súborov producenta, stav a PID príslušnej systemd jednotky, `/proc/pressure/{cpu,memory}` a `MemAvailable`. Hlásenie Tipsport `rate_limited` má trvalý čas zápisu; nie je novým HTTP výsledkom po každom načítaní Inspectora. Adresa každej schválenej proxy patrí samostatnému zdroju. Žiadny fallback na inú značku ani na direct; zmena trasy neruší zákaz. Pri guard STOP nikdy automaticky neobnovovať globálne schválenie.
