@@ -31,7 +31,7 @@ from .bookmakers.tipos import adapter as tipos_adapter
 from .ingestion import contract, freshness, overlap, refresh as refresh_mod, wire
 from .ingestion.contract import Batch, Fixture, Health, Market, Selection, Semantics
 from .ingestion.runtime import Runner
-from .ingestion.store import OddsStore
+from .ingestion.store import OddsStore, SourceView
 from .ingestion.transport import http as http_mod
 from .ingestion.transport import proxy as proxy_mod
 from .inspector import arb as arb_mod
@@ -595,6 +595,9 @@ def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
     now = 1_760_000_000.0
     t_box = [now]
 
+    def stream(book, *, usable=True, state="ok", reasons=()):
+        return SourceView(book, "prematch", usable, state, reasons, 0, (), None, {}, (), "epoch", 1)
+
     class _FakeHub:
         def __init__(self):
             self.srcs = []
@@ -611,8 +614,8 @@ def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
                                         threshold_sec=600.0)
         # 5A: Tipos má trvalý ACCESS-STOP -> viditeľný okamžite, 1 incident, bez opakovania
         fh.srcs = [
-            {"bookmaker": "FortunaSK", "source": "prematch", "available": True, "state": "ok", "why": []},
-            {"bookmaker": "Tipos", "source": "prematch", "available": False, "state": "stopped", "why": ["ACCESS-STOP"]},
+            stream("FortunaSK"),
+            stream("Tipos", usable=False, state="stopped", reasons=("ACCESS-STOP",)),
         ]
         fh.ops = {"ops": [{"name": "tipos", "ok": True, "data": {"access_stop": True, "operational_reason": "ACCESS-STOP"}}]}
         s1 = mon.evaluate()
@@ -627,7 +630,7 @@ def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
         assert len([n for n in s2["notifications"] if n["bookmaker"] == "Tipos"]) == 1
 
         # 5B: Fortuna spadne do STALE -> pod 600s je aktívny incident, ale alerted=False (žiadny predčasný alert)
-        fh.srcs[0] = {"bookmaker": "FortunaSK", "source": "prematch", "available": False, "state": "stale", "why": ["timeout"]}
+        fh.srcs[0] = stream("FortunaSK", usable=False, state="stale", reasons=("timeout",))
         s3 = mon.evaluate()
         f_act3 = [i for i in s3["active_incidents"] if i["bookmaker"] == "FortunaSK"][0]
         assert f_act3["alerted"] is False
@@ -647,7 +650,7 @@ def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
         assert len([n for n in s5["notifications"] if n["bookmaker"] == "FortunaSK"]) == 1
 
         # 5C: Obnova Fortuny -> incident zmizne z active_incidents, pribudne recovery notifikácia s duration_sec a ack funguje
-        fh.srcs[0] = {"bookmaker": "FortunaSK", "source": "prematch", "available": True, "state": "ok", "why": []}
+        fh.srcs[0] = stream("FortunaSK")
         t_box[0] += 60.0
         s6 = mon.evaluate()
         assert not any(i["bookmaker"] == "FortunaSK" for i in s6["active_incidents"])

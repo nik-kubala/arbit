@@ -34,16 +34,20 @@
       const r = await fetch("/api/outages", { cache: "no-store" });
       if (!r.ok) return;
       const data = await r.json();
-      const visible = (data.incidents || []).filter(
-        (inc) => inc.status === "alerted" || (inc.status === "recovered" && !inc.acknowledged)
-      );
+      const visible = [
+        ...(data.active_alerts || []),
+        ...(data.notifications || []).filter(
+          (inc) => inc.kind === "recovery" && !inc.acknowledged
+        ),
+      ];
       if (!visible.length) {
         bar.innerHTML = "";
         return;
       }
       bar.innerHTML = visible.map((inc) => {
-        const cls = inc.status === "recovered" ? "ok" : (inc.state === "ACCESS_STOP" || inc.state === "BLOCKED" ? "bad" : "warn");
-        const title = inc.status === "recovered"
+        const recovered = inc.kind === "recovery";
+        const cls = recovered ? "ok" : (inc.state === "ACCESS_STOP" || inc.state === "BLOCKED" ? "bad" : "warn");
+        const title = recovered
           ? `Obnovené: ${inc.bookmaker} (výpadok trval ${fmtDur(inc.duration_sec)})`
           : inc.state === "ACCESS_STOP"
             ? `ACCESS-STOP: ${inc.bookmaker} (trvalé zastavenie, bez opakovania)`
@@ -51,7 +55,7 @@
         const detail = `začiatok ${fmtTs(inc.started_at)}${inc.recovered_at ? ` · obnova ${fmtTs(inc.recovered_at)}` : ""}${inc.reason ? ` · dôvod: ${inc.reason}` : ""}`;
         return `<div class="banner ${cls}" style="margin:6px 14px;display:flex;align-items:center;gap:10px;justify-content:space-between">
           <div><b>${escHtml(title)}</b> <span class="dim">${escHtml(detail)}</span></div>
-          <button class="btn" data-outage-ack="${escHtml(inc.incident_id)}">Potvrdiť</button>
+          ${inc.acknowledged ? "" : `<button class="btn" data-outage-ack="${escHtml(inc.id || inc.incident_id)}">Potvrdiť</button>`}
         </div>`;
       }).join("");
       bar.querySelectorAll("[data-outage-ack]").forEach((btn) => {
@@ -99,7 +103,7 @@
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
           <h3 style="margin:0;text-transform:capitalize">${escHtml(b.bookmaker)}</h3>
           <span class="tag ${effCls}">Efektívna trasa: <span class="mono">${escHtml(b.effective_route || "direct")}</span></span>
-          ${b.password_set ? '<span class="tag ok">Heslo uložené (skryté)</span>' : ""}
+          ${b.has_credentials ? '<span class="tag ok">Prihlasovacie údaje uložené (skryté)</span>' : ""}
           ${restr}
         </div>
         ${authNote ? `<p class="note" style="margin:0 0 8px">${escHtml(authNote)}</p>` : ""}
@@ -113,12 +117,12 @@
           <label>Host<br><input type="text" data-f="host" value="${escHtml(b.host || "")}" placeholder="127.0.0.1" style="width:100%"></label>
           <label>Port<br><input type="number" data-f="port" min="1" max="65535" value="${b.port != null ? escHtml(b.port) : ""}" placeholder="8080" style="width:100%"></label>
           <label>Používateľ (voliteľné)<br><input type="text" data-f="username" value="${escHtml(b.username || "")}" autocomplete="off" style="width:100%"></label>
-          <label>Heslo (voliteľné, prázdne = ponechať)<br><input type="password" data-f="password" value="" placeholder="${b.password_set ? "••••••••" : ""}" autocomplete="new-password" style="width:100%"></label>
+          <label>Heslo (voliteľné, prázdne = ponechať)<br><input type="password" data-f="password" value="" placeholder="${b.has_credentials ? "••••••••" : ""}" autocomplete="new-password" style="width:100%"></label>
         </div>
         <div style="margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
           <button class="btn primary" data-proxy-save="${escHtml(b.bookmaker)}">Uložiť</button>
           <button class="btn" data-proxy-test="${escHtml(b.bookmaker)}">Otestovať spojenie</button>
-          ${b.password_set ? `<label class="note"><input type="checkbox" data-f="clear_password"> Vymazať uložené heslo</label>` : ""}
+          ${b.has_credentials ? `<label class="note"><input type="checkbox" data-f="clear_credentials"> Vymazať uložené prihlasovacie údaje</label>` : ""}
           <span class="spacer"></span>
           <span data-proxy-status>${testLine}</span>
         </div>
@@ -128,7 +132,7 @@
     app.innerHTML = `<div class="card" style="margin-bottom:14px">
       <h3>Nezávislá proxy konfigurácia stávkoviek</h3>
       <p class="note">Každá stávkovka má nezávislú konfiguráciu (fail-closed: pri zlyhaní proxy sa NIKDY neprepne na priame spojenie). Test overuje iba dosiahnuteľnosť proxy servera a neposiela požiadavky na stávkovky. Heslá sa ukladajú oddelene (0600) a nevracajú sa v GET odpovediach.</p>
-      <p class="note">Súbor: <span class="mono">${escHtml(data.path || "")}</span> · SOCKS5 podpora: <span class="tag ${data.socks_available ? "ok" : "warn"}">${data.socks_available ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
+      <p class="note">Súbor: <span class="mono">${escHtml(data.config_path || "")}</span> · SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
     </div>${cards}`;
 
     app.querySelectorAll("[data-proxy-book]").forEach((card) => {
@@ -141,7 +145,7 @@
         const portRaw = card.querySelector('[data-f="port"]').value.trim();
         const username = card.querySelector('[data-f="username"]').value.trim();
         const password = card.querySelector('[data-f="password"]').value;
-        const clearEl = card.querySelector('[data-f="clear_password"]');
+        const clearEl = card.querySelector('[data-f="clear_credentials"]');
         const payload = {
           bookmaker: bk,
           enabled,
@@ -151,7 +155,7 @@
           username,
         };
         if (password) payload.password = password;
-        if (clearEl && clearEl.checked) payload.clear_password = true;
+        if (clearEl && clearEl.checked) payload.clear_credentials = true;
         return payload;
       };
 
@@ -178,7 +182,7 @@
           body: JSON.stringify(readForm()),
         });
         const res = await r.json();
-        const lt = res.result || res;
+        const lt = res.test || res;
         statusEl.innerHTML = `<span class="tag ${lt.ok ? "ok" : "bad"}">${lt.ok ? "OK" : "Zlyhalo"}${lt.latency_ms != null ? ` (${lt.latency_ms} ms)` : ""}</span> <span class="dim">${escHtml(lt.detail || lt.error || "")}</span>`;
       });
     });
