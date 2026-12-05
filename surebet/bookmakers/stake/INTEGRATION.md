@@ -32,7 +32,7 @@ Natívne `fixture.id` je identita, slug je adresa pre dotaz a Level 1 odkaz. `ma
 
 ## Konfigurácia, spustenie, testy
 
-Do `bookmakers.stake` centrálneho súboru `SUREBET_BOOKMAKERS_CONFIG`: `enabled:false`, `mode:"cdp"`, `desired_max_rps:10`, `workers:2`, `freshness.prematch_policy_mode:"unified_300s"`. Kandidátske TTL 300 s nemení podmienky publikovania. Autorizovaný limit v tomto základe je **1/s**, technický **5/s**. Desať nie je automatické zvýšenie ani dôvod zmazať naučené tempo. Vlastný `proxy` zo spoločného registra sa uplatňuje iba na Stake, tajomstvá odkazom `credentials_ref`. Overenie bez internetu: `python -m surebet.bookmakers.stake.tests`, `python -m surebet.cdp_gateway.tests`, `python -m surebet.ingestion evidence stake`.
+V `bookmakers.stake` centrálneho súboru `SUREBET_BOOKMAKERS_CONFIG`: `enabled:false`, `mode:"cdp"`, `desired_max_rps:10`, `workers:2`, `freshness.prematch_policy_mode:"unified_300s"`. V produkčnom základe `d92c231` je povolené aj technické maximum **10 HTTP/s**. Naposledy uložené adaptívne tempo/strop bolo **1/1**, nie skutočné tempo vypnutého procesu. Kandidátske TTL 300 s nemení podmienky publikovania. Vlastný `proxy` zo spoločného registra sa uplatňuje iba na Stake, tajomstvá odkazom `credentials_ref`. Overenie bez internetu: `python -m surebet.bookmakers.stake.tests`, `python -m surebet.cdp_gateway.tests`, `python -m surebet.ingestion evidence stake`.
 
 ## Ladenie
 
@@ -41,3 +41,5 @@ V Inspectore rozlišovať natívne/klasifikované/použiteľné trhy, vek potvrd
 ## Známe obmedzenia
 
 Kurzy a schému na živom Stake sme v tejto zmene netestovali. Žiadny garantovaný trhový deeplink, prefill tiketu, natívne HTTP, prevádzkový benchmark ani potvrdenie úplnosti. Koordinovať s vetvami SYNOTtip/Tipsport; neaktivovať starú a novú verziu naraz. Pri návrate najprv zastaviť vlastníka, preukázať nulový prenos, ponechať odmietnutia a nové dáta znova získať. Čísla a hranice dôkazu sú v [COVERAGE.md](COVERAGE.md) a [VERIFICATION.md](VERIFICATION.md).
+
+V produkčnej kontrole po `d92c231` zostal Stake vypnutý a Chrome nebežal. Test 180 sekúnd bez HTTP a WS po STOP dokazuje vypnutie, nie rozpočet aktívneho kontextu. Pred zapnutím treba porovnať priznania jediného regulátora s požiadavkami prijatými serverom aj pri aktívnych workeroch a rámcoch. Úspech GraphQL bez presnej vrátenej trojice udalosti, trhu a výberu s cenou nie je potvrdenie.

@@ -289,3 +289,7 @@ trhov a športy bez ľudského mena v `mapping.SPORTS` sú v kontrakte bez `Sema
   koša 5 000 ms nad brzdu 1,8 × baseline a tempo uviazlo na podlahe 0,25/s. Futbal má teraz 8 strán namiesto 4
   (31 namiesto 27 požiadaviek na obeh), strop `synottip_rps`/`hard_max` sa nemení.
 LIVE sa nezbiera; pôvodný LIVE hub zostáva na vetve.
+
+## Podmienka aktivácie po `d92c231`
+
+Predvolená stratégia zostáva F2, nie dvojvrstvový experiment. Centrálne maximum je 10 HTTP/s; 0,25/1 je posledná uložená dvojica tempo/adaptívny strop, nie meranie aktívneho zberu. Presná C4 revalidácia cez udalosť musí nájsť požadovaný trh, výber a cenu; samotná odpoveď 200 nestačí. Stránka, workery, rámce aj F2 musia zdieľať jediný rozpočet. Pri skutočnom odmietnutí sa zber neobnovuje z inej trasy. [Spoločný postup overenia](../../../docs/remote-server-deployment.md#overenie-zberu-po-d92c231).

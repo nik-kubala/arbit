@@ -353,3 +353,7 @@ Základ: Wave 0 `5b377907e7624d69e6031f7f9f26220c5308bc7f`. Všetky zmeny ostáv
      typ pred centrálnym napojením `reportBlocked()`.
   3. **CR-3 (spoločný proxy transport):** `nike.mjs` beží cez CDP kartu prehliadača; prípadná per-bookmaker
      proxy konfigurácia musí byť riešená na úrovni spúšťania Chrome profilu (Shared Core / systemd).
+
+## Podmienka aktivácie po `d92c231`
+
+Centrálny strop Niké je 20 HTTP/s; posledná uložená dvojica tempo/strop bola 9,45/9,45. Nie je to namerané tempo pri zastavenom automate. Paralelné detaily a stránka musia čerpať z toho istého regulátora vrátane chýb, pozadia a podradených kontextov. Samotné priznania `Fetch` na karte nedokazujú úplnosť. Staré naučené hodnoty neprepisovať. Kontrola všetkých zdrojov: [prevádzkový postup](../../../docs/remote-server-deployment.md#overenie-zberu-po-d92c231).
