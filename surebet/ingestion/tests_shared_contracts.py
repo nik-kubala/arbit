@@ -551,8 +551,8 @@ def test_c7_central_bookmaker_config():
         assert any("FORTUNA_INITIAL_RPS" in w for w in loaded.warnings)
 
         # Fail-closed na inline heslo v proxy
-        # Stake Wave 2B offline: operátor deklaruje desired_max_rps 10, ale efektívny strop je
-        # min(authorized 1.0, desired 10.0, technical 5.0) = 1.0 – bez rozšírenia oprávnenia.
+        # Stake: autorizovaný strop 10/s (interný rozpočtový cieľ rovný technickému); efektívny strop
+        # pri želaných 10 je min(authorized 10, desired 10, technical 10) = 10.
         stake_cfg = Path(td) / "stake_cfg.json"
         stake_cfg.write_text(json.dumps({
             "schema": bookmaker_config.SCHEMA,
@@ -565,8 +565,8 @@ def test_c7_central_bookmaker_config():
         }), encoding="utf-8")
         st = bookmaker_config.load_bookmaker_config(stake_cfg, env={}).get("stake")
         assert st.operator_desired_max_rps == 10.0
-        assert st.effective_ceiling_rps == 1.0
-        assert st.initial_rps == 1.0  # zaseknuté na efektívny strop
+        assert st.effective_ceiling_rps == 10.0
+        assert st.initial_rps == 2.0  # konzervatívny štart zostáva pod efektívnym stropom
         assert st.freshness.mode == "unified_300s"
         assert st.freshness.candidate_ttl_sec == 300.0
         assert st.mode == "cdp"
@@ -576,15 +576,23 @@ def test_c7_central_bookmaker_config():
         assert st.proxy.mode == "http" and st.proxy.credentials_ref == "STAKE_PROXY_AUTH"
         red = st.as_redacted_dict()
         assert red["rate"]["operator_desired_max_rps"] == 10.0
-        assert red["rate"]["effective_ceiling_rps"] == 1.0
+        assert red["rate"]["effective_ceiling_rps"] == 10.0
         assert red["rate"]["authorization_kind"] == "documented_internal_budget"
-        # Bez rozšírenia oprávnenia ani pri desired nad technický strop
+        # Želanie nad autorizáciu/techniku sa oreže na min(authorized 10, technical 10) = 10.
         stake_cfg.write_text(json.dumps({
             "schema": bookmaker_config.SCHEMA,
             "bookmakers": {"stake": {"desired_max_rps": 50.0}},
         }), encoding="utf-8")
         st2 = bookmaker_config.load_bookmaker_config(stake_cfg, env={}).get("stake")
-        assert st2.effective_ceiling_rps == 1.0
+        assert st2.effective_ceiling_rps == 10.0
+        # Bez desired kľúča je efektívny strop legacy_operating_rps 1.0 – produkcia bez operátorského
+        # nasadenia beží naďalej konzervatívne; autorizácia sama tempo nezdvíha.
+        stake_cfg.write_text(json.dumps({
+            "schema": bookmaker_config.SCHEMA,
+            "bookmakers": {"stake": {}},
+        }), encoding="utf-8")
+        st3 = bookmaker_config.load_bookmaker_config(stake_cfg, env={}).get("stake")
+        assert st3.effective_ceiling_rps == 1.0
 
         bad_proxy = Path(td) / "bad_proxy.json"
         bad_proxy.write_text(json.dumps({

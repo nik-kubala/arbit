@@ -164,8 +164,17 @@ class TiposAdapter(Adapter):
         self._pass_all_failed = False            # posledný dokončený prechod nestiahol ani jeden šport
         self._blocked: str | None = None
         self._last_capacity: dict[str, Any] | None = None
-        if proxy is not None and getattr(proxy, "mode", "direct") != "direct":
-            self._blocked = f"proxy_transport_unsupported:{getattr(proxy, 'mode', 'unknown')}"
+        # Proxy trasu podporuje len HTTP transport (PREMATCH aj LIVE zoznam cez PoliteHTTP).
+        # SignalR WebSocket proxy nepoužije – kombinácia LIVE detail + proxy je nepodporovaná a fail-closed
+        # znamená žiadny socket: hub sa potlačí, NIKDY nevznikne priame spojenie mimo nakonfigurovanej proxy.
+        proxy_active = False
+        if proxy is not None:
+            en = getattr(proxy, "enabled", None)
+            proxy_active = bool(en) if en is not None else getattr(proxy, "mode", "direct") != "direct"
+        self._live_detail_disabled: str | None = None
+        if proxy_active and self.hub is not None:
+            self.hub = None
+            self._live_detail_disabled = "proxy_transport_unsupported"
         # SignalR (mení len vlákno hubu, pod zámkom)
         self._hub_up = False
         self._hub_at = 0.0                       # posledný rámec spojenia (aj keepalive)
@@ -1107,8 +1116,14 @@ class TiposAdapter(Adapter):
                    "subscribed": len(self._subs), "detail": sum(1 for f in self._list if self._usable(f, now)),
                    "no_offer": sum(1 for f, (_s, e, _a) in self._list.items() if self._no_offer(f, e)),
                    "in_flight": len(self._inflight), **self._hub_stats} if self.hub is not None else None
-            proxy_info = (self._proxy.redacted_dict() if hasattr(self._proxy, "redacted_dict")
-                          else {"mode": "direct", "telemetry_label": "direct"})
+            # Skutočne použitá trasa (ResolvedProxy z registrácie/centrály má public_dict s effective_route;
+            # priamy centrálny ProxySpec má len redacted_dict). Status nikdy nehlási direct, ak ide trasa cez proxy.
+            if hasattr(self._proxy, "public_dict"):
+                proxy_info = self._proxy.public_dict()
+            elif hasattr(self._proxy, "redacted_dict"):
+                proxy_info = self._proxy.redacted_dict()
+            else:
+                proxy_info = {"mode": "direct", "telemetry_label": "direct"}
             return {
                 "passes": self._passes, "last_pass_at": self._pass_at or None,
                 "fast_passes": self._fast_passes, "last_fast_pass_at": self._fast_pass_at or None,
@@ -1123,7 +1138,7 @@ class TiposAdapter(Adapter):
                 "classified_game_ids_by_sport": {s: len(mapping.classified_game_ids(s)) for s in mapping.SPORTS},
                 "scheduler": dict(self._scheduler_stats),
                 "capacity": self._last_capacity,
-                "proxy": proxy_info,
+                "proxy": proxy_info, "live_detail_disabled": self._live_detail_disabled,
                 "market_review": mapping.collect_review_evidence(
                     [st.fixture for st in self._prematch_state.values()], max_groups=40,
                 ),
@@ -1276,5 +1291,5 @@ def build(*, overlap_path: str | None = None) -> TiposAdapter:
     return TiposAdapter(api.TiposClient(http("prematch", 30), live_http), cycle_sec=config.TIPOS_CYCLE_SEC,
                         fast_cycle_sec=fast_cycle_sec, page=page,
                         live_sec=config.TIPOS_LIVE_SEC, hub=hub,
-                        freshness=freshness, exclude_srl=exclude_srl, workers=workers, proxy=proxy,
+                        freshness=freshness, exclude_srl=exclude_srl, workers=workers, proxy=resolved_proxy,
                         overlap=overlap)

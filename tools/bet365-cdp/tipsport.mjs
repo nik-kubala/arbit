@@ -81,14 +81,20 @@ export class TipsportCollector {
     this.d = d;
     const c = d.cfg || {};
     const bc = d.bookConfig && typeof d.bookConfig === 'object' ? d.bookConfig : null;
-    // Tempo: výhradne operátorom schválený efektívny strop z centralizovanej konfigurácie (nie autorizácia!),
-    // technický strop 10/s. Chýbajúci efektívny strop pri bookConfig = zber vypnutý (main.mjs ho aj tak vyžaduje).
-    // Bez bookConfig je zber vypnutý: runtime musí mať zdieľanú konfiguráciu; žiadny tichý 1/s fallback.
+    // Tempo: výhradne operátorom schválený efektívny strop z centralizovanej konfigurácie (nie autorizácia!).
+    // Technický strop berie z centrály – žiadny skrytý pevný clip: effective už je min(authorized, desired,
+    // technical), takže žiadna ďalšia konštanta tu tempo nesmie zmeniť. Chýbajúci efektívny strop pri
+    // bookConfig = zber vypnutý (main.mjs ho aj tak vyžaduje). Bez bookConfig je zber vypnutý: runtime musí
+    // mať zdieľanú konfiguráciu; žiadny tichý 1/s fallback.
     const effective = bc ? num(bc.effective_ceiling_rps) : null;
-    const hard = bc ? Math.min(10, effective ?? 0) : 0;
+    const technical = bc ? (num(bc.technical_max_rps) ?? 10) : 10;
+    const hard = bc ? Math.min(technical, effective ?? 0) : 0;
     const initial = Math.min(hard, (bc && num(bc.initial_rps)) || hard);
-    const rateCfg = {...c, tipsport_hard_max_rps: hard, tipsport_initial_rps: initial, tipsport_adaptive_ceiling_rps: initial};
+    // Adaptívny strop štartuje na effektívnom strope (nie initial): učenie smie narásť na schválený obal
+    // a persistovaný strop regulátora nie je skryto orezaný.
+    const rateCfg = {...c, tipsport_hard_max_rps: hard, tipsport_initial_rps: initial, tipsport_adaptive_ceiling_rps: hard};
     this.adaptive = new AdaptiveRate({...d, cfg: rateCfg}, 'tipsport', initial, 1.0, hard, false);
+    if (d.networkPaced) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
     this.hardRps = hard;
     this.workers = Math.max(1, Math.min(4, Math.floor(bc && Number.isInteger(bc.workers) ? bc.workers : cfgNum(c, 'tipsport_workers', 1))));
     this.cfgPlan = {
@@ -120,7 +126,7 @@ export class TipsportCollector {
       pass: null, incompletePauseUntil: 0, capped: 0, malformed: 0, partial: 0, pageExhausted: false};
     this.last = 0;
     this.reqs = 0;
-    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', codes: {}};
+    this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', codes: {}};
     this.ops = {discovery: opStat(), view: opStat(), detail: opStat(), verify: opStat()};
     this.srlFiltered = 0;
     this.wrongHost = 0; this.pageFail = 0;
@@ -129,6 +135,8 @@ export class TipsportCollector {
   get rate() { return this.adaptive.current; }
   get cap() { return this.rate; }
   blocked() { return this.adaptive.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, 'tipsport'); }
+  // Pozadie vlastnej stránky čerpá ten istý rozpočet: main.mjs ho volá z traffic flush.
+  observeBackground(rps) { if (this.adaptive.setBackground) this.adaptive.setBackground(rps); }
 
   // Obálka odozvy: body nesie request_started_at aj rozsah požiadavky (brána top-level kľúče položky zahodí),
   // data je surová odpoveď bez orezania. captured_at je epochový čas prijatia odpovede (sekundy).
@@ -142,7 +150,10 @@ export class TipsportCollector {
   // kind pre alokáciu tempa: 'discovery' (zoznam/pohľad) alebo 'refresh' (detail/verify).
   async fetchRaw(path, body, kind, maxLen, op) {
     op.attempts++;
-    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked()) return {outcome: 'no_request'};
+    // networkPaced: povolenie vystavuje sieťová vrstva automatu (jediný pace bod vrátane pozadia stránky);
+    // vlastné čakanie sa preskočí, learning pre vlastné požiadavky ostáva v observe().
+    if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return {outcome: 'no_request'};
+    if (this.blocked()) return {outcome: 'no_request'};
     const startedAt = this.d.now();
     op.starts++;
     this.reqs++;
@@ -161,6 +172,7 @@ export class TipsportCollector {
     this.stat.lastStatus = r.s;
     op.completions++;
     if (r.s === -2) { this.wrongHost++; return {outcome: 'wrong_host', startedAt, capturedAt}; }
+    this.stat.requests++;             // požiadavka skutočne odišla zo stránky (network-admitted, split telemetria)
     if (r.s === -3) {
       observe('invalid'); this.stat.fail++;
       op.invalid++;

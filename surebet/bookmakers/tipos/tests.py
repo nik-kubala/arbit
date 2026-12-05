@@ -2096,6 +2096,58 @@ def test_build_from_config():
          config.TIPOS_LIVE_HARD_MAX_RPS, config.TIPOS_LIVE_RATE_WINDOW_SEC) = saved
 
 
+def test_build_live_proxy_fail_closed():
+    """Produkčný PREMATCH/LIVE bez proxy je bez zmeny; nakonfigurovaná proxy (centrála alebo proxies.json)
+    potlačí SignalR hub fail-closed, PREMATCH ide cez proxy v HTTP transporte a status hlási skutočnú trasu."""
+    import json as _json
+    import tempfile
+    from pathlib import Path
+    from ... import config
+    from .adapter import build
+
+    # Produkčný cieľ bez proxy: LIVE pruh aj SignalR hub existujú, marker je čistý, trasa je direct.
+    saved_live = config.TIPOS_LIVE_SEC
+    try:
+        config.TIPOS_LIVE_SEC = 5.0
+        a = build()
+        assert a.hub is not None and a.client.live_http is not a.client.http
+        assert a.status()["live_detail_disabled"] is None
+        assert a.status()["proxy"]["effective_route"] == "direct"
+        assert a.client.http.session.trust_env is False
+        # Centrálna proxy: adaptér sa skladá offline, hub je potlačený, PREMATCH HTTP pruh má proxy trasu.
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "bookmakers.json"
+            cfg.write_text(_json.dumps({
+                "schema": "surebet-bookmakers-config/1",
+                "bookmakers": {"tipos": {"enabled": True, "desired_max_rps": 5.0, "initial_rps": 1.0,
+                                         "proxy": {"mode": "http", "host": "127.0.0.1", "port": 3128}}},
+            }), encoding="utf-8")
+            old_env = os.environ.get("SUREBET_BOOKMAKERS_CONFIG")
+            os.environ["SUREBET_BOOKMAKERS_CONFIG"] = str(cfg)
+            try:
+                ap = build()
+            finally:
+                if old_env is None:
+                    os.environ.pop("SUREBET_BOOKMAKERS_CONFIG", None)
+                else:
+                    os.environ["SUREBET_BOOKMAKERS_CONFIG"] = old_env
+            assert ap.hub is None, "proxy z centrály: SignalR hub je potlačený (žiadny priamy socket)"
+            assert ap.info.live is True, "LIVE zoznam cez proxy HTTP transport zostáva zapnutý"
+            stp = ap.status()
+            assert stp["live_detail_disabled"] == "proxy_transport_unsupported"
+            assert stp["blocked"] is None and stp["operational_state"] != "BLOCKED"
+            assert stp["proxy"]["effective_route"] == "http://127.0.0.1:3128", stp["proxy"]
+            assert stp["proxy"]["enabled"] is True
+            # PREMATCH aj LIVE HTTP pruhy sú napojené na proxy (fail-closed transport, žiadny direct fallback).
+            assert ap.client.http.session.proxies.get("http", "").startswith("http://127.0.0.1:3128")
+            assert ap.client.live_http.session.proxies.get("https", "").startswith("http://127.0.0.1:3128")
+            # Operátor želaný strop platí aj cez proxy: prematch hard 5.0, live lane nie nad efektívnym stropom.
+            assert ap.client.http.rate.hard == 5.0
+            assert ap.client.live_http.rate.hard <= 5.0
+    finally:
+        config.TIPOS_LIVE_SEC = saved_live
+
+
 def test_wave1_dynamic_fast_layer_and_per_market_timestamps():
     """Wave 1: dvojvrstvový PRE-MATCH zber – dynamické GameIds z mapping.RULES, aditívne per-market
     confirmed_at bez obnovy ostatných trhov, bez mazania chýbajúcich trhov a ochrana proti oneskorenej odpovedi."""
@@ -2432,22 +2484,61 @@ def test_wave1_shared_contracts_ttl_overlap_refresh_access_stop_proxy_deeplink_r
         ad_stop.fast_cycle()
         assert called[0] == 0, "pri ACCESS-STOP sa vykonal sieťový pokus!"
 
-    # C8 proxy fail-closed: nenapojená proxy (http/socks5) sa NIKDY nevráti na direct a neurobí 0 volaní
+    # C8 proxy: PREMATCH ide cez nakonfigurovanú proxy vo vlastnom HTTP transporte (nie cez tento fake),
+    # adaptér sa NEBLOKUJE ako celok. Fail-closed platí len pre LIVE detail: SignalR WebSocket proxy
+    # nepoužije, preto sa hub potlačí a žiadny priamy socket mimo trasy nevznikne. Status hlási skutočnú trasu.
     bad_proxy = ProxySpec(mode="http", host="127.0.0.1", port=9999)
     called_p = [0]
     class _NoNetClient:
         def categories(self):
             called_p[0] += 1
-            raise AssertionError("proxy fail-closed nesmie volať upstream!")
+            raise AssertionError("tento fake nemá vlastný transport!")
         def stats(self):
             return {}
-    ad_proxy = TiposAdapter(_NoNetClient(), live_sec=0.0, clock=clock, threads=False, proxy=bad_proxy)
+    def _rejecting_hub():
+        raise AssertionError("pri proxy nesmie vzniknúť SignalR spojenie!")
+    ad_proxy = TiposAdapter(_NoNetClient(), live_sec=5.0, clock=clock, threads=False,
+                            hub=_rejecting_hub, proxy=bad_proxy)
     st_px = ad_proxy.status()
-    assert st_px["blocked"] and st_px["proxy"]["mode"] == "http" and st_px["operational_state"] == "BLOCKED"
-    assert ad_proxy.refresh(HOCKEY_MATCH, force_fresh=True) is False
-    ad_proxy.cycle()
-    ad_proxy.fast_cycle()
-    assert called_p[0] == 0
+    assert ad_proxy.hub is None, "proxy zapnutá -> SignalR hub je potlačený (žiadne obídenie trasy)"
+    assert st_px["blocked"] is None and st_px["operational_state"] != "BLOCKED"
+    assert st_px["proxy"]["mode"] == "http", st_px["proxy"]
+    assert st_px["live_detail_disabled"] == "proxy_transport_unsupported"
+    # Bez proxy ostáva hub zapnutý a marker čistý.
+    ad_plain = TiposAdapter(_NoNetClient(), live_sec=5.0, clock=clock, threads=False,
+                            hub=lambda: None)
+    assert ad_plain.hub is not None and ad_plain.status()["live_detail_disabled"] is None
+    # ResolvedProxy (registrácia proxies.json) potlačí hub rovnako ako centrálny ProxySpec.
+    from ...ingestion.transport.proxy import ResolvedProxy
+    reg_proxy = ResolvedProxy(bookmaker="tipos", enabled=True, protocol="http",
+                              host="127.0.0.1", port=3128, source="proxies.json")
+    ad_reg = TiposAdapter(_NoNetClient(), live_sec=5.0, clock=clock, threads=False,
+                          hub=_rejecting_hub, proxy=reg_proxy)
+    st_reg = ad_reg.status()
+    assert ad_reg.hub is None and st_reg["live_detail_disabled"] == "proxy_transport_unsupported"
+    # Status nesmie hlásiť direct, keď ide trasa cez proxy – effective_route z ResolvedProxy.
+    assert st_reg["proxy"]["effective_route"] == "http://127.0.0.1:3128", st_reg["proxy"]
+    assert st_reg["proxy"]["enabled"] is True
+    # SignalR connect s proxy-naloženým HTTP pruhom odmietne ešte pred negotiate (defense-in-depth).
+    class _ProxiedHTTP:
+        _proxy = reg_proxy
+        def get(self, *a, **kw):
+            raise AssertionError("proxy lane nesmie spustiť SignalR negotiate!")
+    try:
+        signalr.connect(_ProxiedHTTP(), lambda url, timeout: None)
+        raise AssertionError("connect s proxy pruhom musí zlyhať fail-closed")
+    except signalr.HubError as e:
+        assert "proxy_transport_unsupported" in str(e)
+    # Bez proxy pruhu sa guard nepustí (produkčný direct PREMATCH/LIVE je bez zmeny).
+    class _DirectHTTP:
+        _proxy = ResolvedProxy(bookmaker="tipos")
+        def get(self, *a, **kw):
+            raise api.ApiError("stop-after-guard")
+    try:
+        signalr.connect(_DirectHTTP(), lambda url, timeout: None)
+        raise AssertionError("direct lane má prejsť cez guard až k negotiate")
+    except api.ApiError as e:
+        assert str(e) == "stop-after-guard"
 
     # C10: zoskupená review evidence (nie 1 položka na zápas, ohraničené vzorky)
     ev_items = ad.market_review_evidence(max_groups=20)

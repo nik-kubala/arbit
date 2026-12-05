@@ -9,7 +9,7 @@ import {siteOff, looksHtml, createVerifyPoller} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {createWorkerPool} from './pool.mjs';
 import {classifyResponseStatus} from './blocked.mjs';
-import {overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
+import {overlapFactor, overlapSnapshot, priorityScore} from './overlap.mjs';
 import {loadBookmakerConfig} from './bookmaker-config.mjs';
 export const NIKE_ORIGIN = 'https://www.nike.sk';
 export const NIKE_HOME = NIKE_ORIGIN + '/';
@@ -126,17 +126,26 @@ export class NikeCollector {
     const legacy = this.site === 'nike'
       ? cfgnum(c.rps, central?.effective_ceiling_rps ?? 1)
       : Math.min(this.maxRps, Math.max(0.2, Number(c.rps) || 1));
-    const technical = Math.min(this.maxRps, Math.max(0, cfgnum(c.tech, central?.technical_max_rps ?? this.maxRps)));
+    const technical = central
+      ? Math.min(this.maxRps, Math.max(0, cfgnum(central.technical_max_rps, this.maxRps)))
+      : Math.min(this.maxRps, Math.max(0, cfgnum(c.tech, this.maxRps)));
     // Centrálny režim: tempo je pravdivé (margin 1.0 pri 20/s = 20 požiadaviek/s); explicitný margin má prednosť.
     // Legacy režim bez centrály zachováva pôvodnú 1,1× rezervu.
     const margin = Math.max(1.0, cfgnum(cfgnum(central?.margin, NaN), cfgnum(d.cfg?.nike_margin, central ? 1.0 : 1.1)));
+    // Centrálna konfigurácia je autoritatívna: legacy cfg kľúče tempa (nike_initial_rps/nike_hard_max_rps/…)
+    // platia len bez centrály. Adaptívny strop štartuje na effektívnom strope (nie initial), učenie tak môže
+    // narásť až na schválený obal a persistovaný strop regulátora nie je skryto orezaný.
+    const rateKey = (key) => cfgnum(d.cfg?.[key], NaN);
     this.adaptive = new AdaptiveRate(
       {...d, cfg: {...(d.cfg || {}),
-        nike_initial_rps: cfgnum(d.cfg?.nike_initial_rps, central?.initial_rps ?? NaN),
-        nike_hard_max_rps: cfgnum(d.cfg?.nike_hard_max_rps, central?.effective_ceiling_rps ?? NaN)}},
+        nike_initial_rps: central ? cfgnum(central.initial_rps, NaN) : rateKey('nike_initial_rps'),
+        nike_hard_max_rps: central ? cfgnum(central.effective_ceiling_rps, NaN) : rateKey('nike_hard_max_rps'),
+        nike_adaptive_ceiling_rps: central ? cfgnum(central.effective_ceiling_rps, NaN) : rateKey('nike_adaptive_ceiling_rps')}},
       this.rateKey, legacy, margin, technical, false, this.minCap);
+    if (d.networkPaced) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
     this.roundSec = Math.max(5, Number(c.roundSec) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c.hours) || 32));
+
     this.freshnessMode = c.freshnessMode || (central?.freshness_mode) || 'legacy';
     const ttlOverride = cfgnum(c.candidateTtlSec, NaN);
     this.candidateTtlSec = Number.isFinite(ttlOverride) && ttlOverride > 0
@@ -161,7 +170,7 @@ export class NikeCollector {
     this.workerPool = null;
     this.workerPoolSize = 0;
     this.verifyPoller = d.api && this.site === 'nike' ? this.attachVerifyPoller(d.api) : null;
-    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
+    this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
       lists: 0, details: 0, events: 0, ends: {}, cut: 0, singleSkipped: 0, incompleteRetries: 0, verifyOk: 0, verifyFail: 0, missedDeadlines: 0};
     this.lanes = {fair: 0, first: 0, useful: 0, incomplete: 0};
     this.turn = 0;
@@ -204,6 +213,8 @@ export class NikeCollector {
     return {p50: q(0.50), p90: q(0.90), p95: q(0.95), p99: q(0.99)};
   }
   blocked() { return this.adaptive.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, this.site); }
+  // Pozadie vlastnej stránky čerpá ten istý rozpočet: main.mjs ho volá z traffic flush.
+  observeBackground(rps) { if (this.adaptive.setBackground) this.adaptive.setBackground(rps); }
   get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
   isRefresh(path) { return path.includes('/extended/'); }
   validResponse(path, data) {
@@ -227,7 +238,10 @@ export class NikeCollector {
     this.d.say?.(`${this.label}: ${status === 'challenge' ? 'overenie' : 'HTTP ' + status} – zber zastavený.`);
   }
   async get(path, note, stillEligible) {
-    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked() || (stillEligible && !stillEligible())) return null;
+    // networkPaced: povolenie vystavuje sieťová vrstva automatu (jediný pace bod vrátane pozadia stránky);
+    // vlastné čakanie sa preskočí, learning pre vlastné požiadavky ostáva v observe().
+    if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return null;
+    if (this.blocked() || (stillEligible && !stillEligible())) return null;
     const startedAt = this.d.now(), kind = this.isRefresh(path) ? 'refresh' : 'discovery';
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, outcome === 'ok' && (this.pressure?.() ?? false), retry);
     let r;
@@ -236,6 +250,7 @@ export class NikeCollector {
     this.stat.lastStatus = r.s;
     const rtt = Math.max(0, this.d.now() - startedAt);
     if (r.s === -2) { this.wrongHost++; return null; }
+    this.stat.requests++;             // požiadavka skutočne odišla zo stránky (network-admitted, split telemetria)
     const retry = retryAfter(r.retry, this.d.now());
     const cls = classifyResponseStatus(r.s, r.t);
     if (restrictedStatus(r.s) || (cls.blocked && r.s !== 200)) { await this.restrict(startedAt, kind, r.s, retry); return null; }
@@ -448,13 +463,9 @@ export class NikeCollector {
       : horizon <= 21600 ? HORIZON_GOALS.h1_6
       : horizon <= 86400 ? HORIZON_GOALS.h6_24
       : HORIZON_GOALS.gt_24h;
-    if (overlap && !overlap.stale) {
-      const tier = overlapTier(overlap, row.id);
-      if (tier === 'active_arb') base = Math.max(15, base * 0.35);
-      else if (tier === 'high_overlap') base = Math.max(20, base * 0.55);
-      else if (tier === 'overlap') base = Math.max(25, base * 0.70);
-    }
-    return base;
+    // Kanonický server multiplier (verified-only, rodiny trhov v cene); boost platí aj pri stale,
+    // zastaraný signál akceleráciu vypne – oboje zaisťuje overlapFactor centrálne.
+    return Math.max(15, base * overlapFactor(overlap, row.id));
   }
   nextPriority(rows, now, tried) {
     let first, fair, useful, incomplete, score = 0;

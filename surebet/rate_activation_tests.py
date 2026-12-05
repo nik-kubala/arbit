@@ -1,4 +1,4 @@
-"""Zamerané testy aktivácie tempa (Fortuna 20 / Niké 20 / Tipos 10 technicky, operátor želaný strop vždy platí).
+"""Zamerané testy aktivácie tempa (autorizované stropy Fortuna/Niké 20, Tipos/SYNOTtip/Stake/Tipsport 10; operátor želaný strop vždy platí, obmedzenia zdrojov sú nezávislé veto).
 
 Bez siete: adaptéry sa skladajú offline (`build()` neotvára spojenia), HTTP transport sa testuje
 proti atrape relácie. Prístupové brzdy (ACCESS-STOP, 429 Retry-After) sa nesmú potlačiť
@@ -31,22 +31,51 @@ def _central_file(td: str, books: dict, defaults: dict | None = None) -> Path:
 
 def test_budget_targets():
     budgets = load_source_budgets()
-    # Technické stropy Wave 1: Fortuna 20, Niké 20, Tipos 10 (technický, nie autorizačný).
+    # Šesť nezávislých autorizovaných stropov 20/20/10/10/10/10: Fortuna/Niké 20, Tipos/SYNOTtip/Stake/Tipsport 10.
+    assert budgets["fortuna"].authorized_max_rps == 20.0
+    assert budgets["nike"].authorized_max_rps == 20.0
     assert budgets["fortuna"].technical_max_rps == 20.0
     assert budgets["nike"].technical_max_rps == 20.0
-    assert budgets["tipos"].technical_max_rps == 10.0, "Tipos má mať technický strop 10/s"
     # Tipos: operátor dosvedčil 10/s cez proxy (m00520); ACCESS-STOP stále nadradený.
+    assert budgets["tipos"].technical_max_rps == 10.0, "Tipos má mať technický strop 10/s"
     assert budgets["tipos"].authorized_max_rps == 10.0
     assert budgets["tipos"].active_restriction == "ACCESS-STOP"
-    # SYNOTtip/Stake/Tipsport: len technický cieľ 10, prevádzka a autorizácia zostávajú nízke.
+    # SYNOTtip/Stake/Tipsport: autorizovaný strop 10 rovný technickému, prevádzka ostáva nízka (legacy 1 rps).
     for key in ("synottip", "stake", "tipsport"):
         assert budgets[key].technical_max_rps == 10.0, key
-        assert budgets[key].authorized_max_rps == 1.0, key
+        assert budgets[key].authorized_max_rps == 10.0, key
         assert budgets[key].legacy_operating_rps == 1.0, key
+    for key in ("synottip", "tipsport", "chance", "doxxbet", "bet365"):
         assert budgets[key].migration_scope == "deferred", key
-    for key in ("chance", "doxxbet", "bet365"):
-        assert budgets[key].migration_scope == "deferred", key
+    # Obmedzenia zdrojov sú nezávislé od povolených stropov: Tipsport ostáva obmedzený (429),
+    # Chance odmietnutý (403), Bet365 len referenčný – žiadne z nich tempo nepovoľuje.
+    assert budgets["tipsport"].active_restriction == "rate_limited_429"
+    assert budgets["chance"].active_restriction == "denied_403"
+    assert budgets["bet365"].active_restriction == "reference_only"
 
+
+def test_restriction_is_independent_veto():
+    """Aktívne obmedzenie (ACCESS-STOP/429/403) je nezávislé veto: explicitné enabled=true v centrálnej
+    konfigurácii ho nesmie prebiť a žiadny zdroj sa implicitne nepovoľuje."""
+    with tempfile.TemporaryDirectory() as td:
+        p = _central_file(td, {
+            "tipos": {"enabled": True, "desired_max_rps": 5.0},
+            "tipsport": {"enabled": True, "desired_max_rps": 5.0},
+            "chance": {"enabled": True},
+            "fortuna": {"enabled": True},
+        })
+        cfg = load_bookmaker_config(p, env={})
+        assert cfg.get("fortuna").enabled is True
+        for key in ("tipos", "tipsport", "chance"):
+            assert cfg.get(key).enabled is False, f"{key}: obmedzenie je veto aj proti explicitnému enabled"
+            assert cfg.permits(key) is False
+        # Neobmedzený zdroj uvedený v konfigurácii bez enabled kľúča je implicitne povolený (doterajšia politika);
+        # obmedzený nie je implicitne povolený nikdy.
+        p2 = _central_file(td, {"tipos": {}, "stake": {}})
+        cfg2 = load_bookmaker_config(p2, env={})
+        assert cfg2.get("stake").enabled is True
+        assert cfg2.get("tipos").enabled is False
+        assert cfg2.permits("tipos") is False
 
 def test_effective_ceiling_min_of_layers():
     with tempfile.TemporaryDirectory() as td:
@@ -322,6 +351,7 @@ def test_growth_to_hard_cap_is_bounded():
 
 def run():
     test_budget_targets()
+    test_restriction_is_independent_veto()
     test_effective_ceiling_min_of_layers()
     test_fortuna_adapter_hard_cap()
     test_tipos_adapter_hard_is_effective_ceiling()

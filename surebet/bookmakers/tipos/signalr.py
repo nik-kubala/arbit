@@ -94,7 +94,14 @@ def _json(r, step: str) -> dict:
 
 
 def connect(http, ws_factory: Callable[..., Any] = websocket.create_connection) -> Connection:
-    """negotiate -> connect -> start cez `http` (PoliteHTTP LIVE pruhu: limity, 401/403 = blokované)."""
+    """negotiate -> connect -> start cez `http` (PoliteHTTP LIVE pruhu: limity, 401/403 = blokované).
+
+    WebSocket transport proxy nepoužíva. Ak HTTP pruh beží cez nakonfigurovanú proxy, spojenie sa
+    odmietne fail-closed ešte pred negotiate: priamy socket mimo schválenej trasy nikdy nevznikne."""
+    lane_proxy = getattr(http, "_proxy", None)
+    if lane_proxy is not None and getattr(lane_proxy, "enabled", False):
+        raise HubError("proxy_transport_unsupported: SignalR WebSocket nepodporuje proxy trasu "
+                       "(LIVE detail je vypnutý, žiadne priame spojenie)")
     neg = _json(http.get(PATH + "/negotiate", {"clientProtocol": PROTOCOL, "connectionData": DATA}, "hub"),
                 "negotiate")
     token = neg.get("ConnectionToken")

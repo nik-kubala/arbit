@@ -126,7 +126,8 @@ export function loadBookmakerConfig({
       key,
       bookmaker: auth.bookmaker,
       authoritative_source: 'bookmakers.json',
-      enabled: entry.enabled ?? (Object.hasOwn(books, key) && !auth.active_restriction),
+      // Obmedzenie zdroja (ACCESS-STOP/429/403) je nezávislé veto – explicitné enabled ho neprebije.
+      enabled: Boolean(entry.enabled ?? Object.hasOwn(books, key)) && !auth.active_restriction,
       mode: String(entry.mode || (key === 'fortuna' || key === 'tipos' ? 'native' : 'cdp')),
       authorization_kind: auth.authorization_kind,
       authorized_max_rps: auth.authorized_max_rps,
@@ -164,7 +165,9 @@ export function toAdaptiveCfg(effectiveBook) {
   if (effectiveBook.initial_rps != null) out[`${k}_initial_rps`] = effectiveBook.initial_rps;
   if (effectiveBook.effective_ceiling_rps != null) {
     out[`${k}_hard_max_rps`] = effectiveBook.effective_ceiling_rps;
-    out[`${k}_adaptive_ceiling_rps`] = Math.min(effectiveBook.initial_rps ?? effectiveBook.effective_ceiling_rps, effectiveBook.effective_ceiling_rps);
+    // Adaptívny strop štartuje na effektívnom strope (rovnako ako natívne adaptéry): učenie sa nesmie
+    // odúčiteľne zaseknúť na initial rps; naučený strop zostáva persistovaný v stave regulátora.
+    out[`${k}_adaptive_ceiling_rps`] = effectiveBook.effective_ceiling_rps;
   }
   return out;
 }

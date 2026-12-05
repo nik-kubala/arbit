@@ -2,7 +2,7 @@
 // v3 pohľadov a výber ďalšej práce. Žiadne pevné zoznamy športov ani pohľadov – všetko sa učí
 // zo zoznamových odpovedí; operátor vie povoliť diagnostickú sondu nedeklarovaného pohľadu.
 import {parseStart, catalogueOf, listScan, detailScan, looksSrl} from './tipsport-cells.mjs';
-import {overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
+import {overlapFactor, overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
 
 const num = v => typeof v === 'number' && Number.isFinite(v) ? v : null;
 
@@ -15,12 +15,6 @@ export function targetFor(startInSec, targets = DEFAULT_DETAIL_TARGETS) {
   const h = startInSec / 3600;
   for (const [lim, sec] of targets) if (h < lim) return sec;
   return FAR_TARGET_SEC;
-}
-
-// Násobiteľ cieľa podľa vrstvy prekryvu (C3): aktívny kandidát a overené prekryvy skracujú cieľ,
-// bez záznamu ostáva ×1. Neexistencia poľa v signále nikdy neznamená vymyslenú hodnotu.
-export function overlapTargetFactor(tier) {
-  return tier === 'active_arb' ? 0.35 : tier === 'high_overlap' ? 0.55 : tier === 'overlap' ? 0.7 : 1;
 }
 
 export class MatchBook {
@@ -196,13 +190,9 @@ export function planNext({
   const wanted = new Set((((p.wanted || {}).tipsport) || []).map(String));
 
   const viewBase = Math.max(30, num(cfg.viewSec) ?? 180);
-  // Zdieľaný multiplier z overlap signálu (menší = vyššia priorita). Iba platný a ne-zastaraný signál.
-  const entries = snap.fixtures || {};
-  const signalValid = snap.signalVersion > 0 && !snap.stale;
-  const multi = id => {
-    const m = signalValid ? num(entries[String(id)]?.multiplier) : null;
-    return m && m > 0 ? m : 1;
-  };
+  // Kanonický server multiplier (verified-only, rodiny trhov v cene; boost aj pri stale) –
+  // zaisťuje overlapFactor centrálne, žiadna duplicitná tier matematika.
+  const multi = id => overlapFactor(snap, String(id));
   const cap = v => Math.min(16, v);
 
   const demandOf = id => {
@@ -261,7 +251,7 @@ export function planNext({
     const tier = tierOf(m.id);
     const isHot = hot.has(m.id);
     const baseTarget = startIn >= 0 && startIn !== Infinity ? targetFor(startIn, targets) : FAR_TARGET_SEC;
-    let eff = baseTarget * overlapTargetFactor(tier) * multi(m.id);   // zdieľaný multiplier skracuje cieľ
+    let eff = baseTarget * multi(m.id);   // zdieľaný kanonický multiplier skracuje cieľ (verified-only)
     if (isHot) eff = Math.min(eff, 30);
     eff = Math.max(15, eff);
     const age = m.detailAt ? now - m.detailAt : Infinity;

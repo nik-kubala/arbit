@@ -429,9 +429,12 @@ def load_bookmaker_config(path: str | Path | None = None, *,
 
         merged = _deep_merge(defaults, entry_raw)
         freshness = _build_freshness(merged.get("freshness") or {})
-        enabled = entry_raw.get("enabled", key in books_raw and auth.active_restriction is None)
-        if not isinstance(enabled, bool):
+        # Obmedzenie zdroja (ACCESS-STOP/429/403) je nezávislé veto: explicitné enabled=true ho neprebije,
+        # obnovenie prístupu vyžaduje zmenu active_restriction v source_budgets.json (revízia v Gite).
+        explicit_enabled = entry_raw.get("enabled", key in books_raw)
+        if not isinstance(explicit_enabled, bool):
             raise ConfigError(f"bookmakers.{key}.enabled musí byť boolean")
+        enabled = explicit_enabled and auth.active_restriction is None
         mode = str(entry_raw.get("mode") or ("native" if key in ("fortuna", "tipos") else "cdp"))
         desired = _num(entry_raw.get("desired_max_rps", auth.legacy_operating_rps),
                        f"bookmakers.{key}.desired_max_rps", allow_none=True, min_val=0.05)

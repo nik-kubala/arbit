@@ -318,7 +318,7 @@ const verifyRows = now => ({by_site: {tipsport: [{request_id: 'r1', fixture_id: 
 {
   const snap = overlapSnapshot({overlap: {tipsport: {signal_version: 2, fixtures: {
     a: {bookmaker_count: 3, confidence: 'verified', identity_provenance: 'verified_anchor'},
-    b: {bookmaker_count: 2}}}}}, 'tipsport');
+    b: {bookmaker_count: 2, identity_provenance: 'verified_registry'}}}}}, 'tipsport');
   assert.equal(overlapTier(snap, 'a'), 'high_overlap');
   assert.equal(overlapTier(snap, 'b'), 'overlap');
   assert.equal(overlapTier(snap, 'z'), 'unmatched');

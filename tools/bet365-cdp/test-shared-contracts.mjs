@@ -86,11 +86,12 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
     assert.equal(loaded.bookmakers.nike.workers, 6);
     assert.equal(loaded.bookmakers.nike.freshness_mode, 'unified_300s');
     assert.equal(toAdaptiveCfg(loaded.bookmakers.nike).nike_hard_max_rps, 20);
+    assert.equal(toAdaptiveCfg(loaded.bookmakers.nike).nike_adaptive_ceiling_rps, 20);
     assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'tipos'], true), ['nike', 'synottip']);
     assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'synottip'], false), ['synottip']);
 
-    // Stake Wave 2B offline: desired_max_rps 10 sa zasekne na min(authorized 1, desired 10, technical 5) = 1
-    // bez rozšírenia oprávnenia; unified kandidátne TTL 300 z defaults sa prenesie.
+    // Stake: autorizovaný strop 10/s (interný rozpočtový cieľ rovný technickému); efektívny strop
+    // pri želaných 10 je min(authorized 10, desired 10, technical 10) = 10. Konzervatívny initial 2 ostáva.
     const stakeFile = path.join(tmp, 'stake.json');
     fs.writeFileSync(stakeFile, JSON.stringify({
       schema: CONFIG_SCHEMA,
@@ -101,13 +102,15 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
     }));
     const st = loadBookmakerConfig({configPath: stakeFile}).bookmakers.stake;
     assert.equal(st.operator_desired_max_rps, 10);
-    assert.equal(st.effective_ceiling_rps, 1);
-    assert.equal(st.initial_rps, 1);
+    assert.equal(st.effective_ceiling_rps, 10);
+    assert.equal(st.initial_rps, 2);
     assert.equal(st.freshness_mode, 'unified_300s');
     assert.equal(st.candidate_ttl_sec, 300);
     assert.equal(st.authorization_kind, 'documented_internal_budget');
     assert.equal(st.enabled, true);
-    assert.equal(toAdaptiveCfg(st).stake_hard_max_rps, 1);
+    assert.equal(toAdaptiveCfg(st).stake_hard_max_rps, 10);
+    // Adaptívny strop štartuje na effektívnom strope (nie initial): učenie smie narásť na obal.
+    assert.equal(toAdaptiveCfg(st).stake_adaptive_ceiling_rps, 10);
     // Legacy fallback režim: žiadne produkčné aktivovanie – tempo ostáva legacy 1 rps
     const stLegacy = loadBookmakerConfig({configPath: '', legacyCfg: {stake_rps: 1}}).bookmakers.stake;
     assert.equal(stLegacy.effective_ceiling_rps, 1);

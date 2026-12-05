@@ -19,7 +19,7 @@
 import {siteOff, looksHtml, gatewayPlan, createVerifyPoller} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {createWorkerPool} from './pool.mjs';
-import {overlapSnapshot, overlapTier} from './overlap.mjs';
+import {overlapFactor, overlapSnapshot, overlapTier} from './overlap.mjs';
 import {loadBookmakerConfig} from './bookmaker-config.mjs';
 
 export const STAKE_ORIGIN = 'https://stake.com';
@@ -176,8 +176,14 @@ export class StakeCollector {
     const hardSafe = Math.max(0, bounds.length ? Math.min(...bounds) : 1);
     const knob = fin(c.stake_rps);
     const initBase = fin(central && central.initial_rps) ?? 1;
-    const initial = Math.min(hardSafe, Math.max(0.2, knob ?? initBase));
-    this.adaptive = new AdaptiveRate(d, 'stake', initial, 1, hardSafe);
+    // Centrálna konfigurácia je autoritatívna: legacy knob stake_rps platí len bez centrály.
+    const initial = Math.min(hardSafe, Math.max(0.2, central ? initBase : (knob ?? initBase)));
+    // Adaptívny strop štartuje na effektívnom strope (nie initial): učenie smie narásť na schválený obal
+    // a persistovaný strop regulátora nie je skryto orezaný. Bez centrály ostáva konzervatívny initial.
+    const rateCfg = {...c, stake_initial_rps: initial, stake_hard_max_rps: hardSafe,
+      stake_adaptive_ceiling_rps: central ? hardSafe : initial};
+    this.adaptive = new AdaptiveRate({...d, cfg: rateCfg}, 'stake', initial, 1, hardSafe);
+    if (d.networkPaced) this.networkPaced = true;   // echo pre main.mjs: kolektor networkPaced reálne implementuje
     this.freshnessMode = String(c.freshness_mode || (central && central.freshness_mode) || 'legacy');
     const ttlOverride = fin(c.candidate_ttl_sec);
     this.candidateTtlSec = ttlOverride !== null && ttlOverride > 0 ? ttlOverride
@@ -443,10 +449,12 @@ export class StakeCollector {
       const boosted = !!(overlap.boostSet && overlap.boostSet.has(String(id)));
       const tier = overlap.stale && !boosted ? 'unmatched' : this.tierOf(overlap, id, fx);
       if (tier !== 'unmatched') background = false;
-      if (tier === 'active_arb') base = Math.max(15, base * 0.35);
-      else if (tier === 'high_overlap') base = Math.max(20, base * 0.55);
-      else if (tier === 'overlap') base = Math.max(25, base * 0.70);
-      else if (overlap.stale) base = Math.min(base, HORIZON_GOALS.unmatched_bg);
+      // Kanonický server multiplier (verified-only, rodiny trhov); boost aj pri stale (0.35),
+      // slug fallback pre cudzie-formát ID cez fx.slug. Zastaraný signál bez boostu = pozadie.
+      let factor = overlapFactor(overlap, String(id));
+      if (factor === 1 && fx && fx.slug) factor = overlapFactor(overlap, fx.slug);
+      base = Math.max(15, base * factor);
+      if (factor === 1 && overlap.stale && !boosted) base = Math.min(base, HORIZON_GOALS.unmatched_bg);
       const w = tier === 'active_arb' ? 8 : tier === 'high_overlap' ? 4 : tier === 'overlap' ? 2 : 1;
       if (w > weight) weight = w;
       if (base < best) best = base;
