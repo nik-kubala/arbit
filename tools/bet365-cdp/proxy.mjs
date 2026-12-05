@@ -62,7 +62,13 @@ export function resolveSiteProxy(siteKey, {
 
   if (pf) {
     const pub = loadJsonSafe(pf);
-    const entry = pub && pub.bookmakers && typeof pub.bookmakers === 'object' ? pub.bookmakers[key] : null;
+    const entries = pub?.bookmakers;
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)
+        || (Object.hasOwn(entries, key) && typeof entries[key]?.enabled !== 'boolean')) {
+      return {bookmaker: key, enabled: true, source: 'proxies.json', error: 'invalid_proxy_config',
+        effectiveRoute: 'blocked:invalid_proxy_config'};
+    }
+    const entry = entries[key];
     if (entry && entry.enabled) {
       const protocol = String(entry.protocol || 'http').trim().toLowerCase();
       if (!VALID_PROTOCOLS.has(protocol)) {
