@@ -1,7 +1,7 @@
 # Synottip – integrácia
 
 Adaptér: `surebet/bookmakers/synottip/` · identita `Synottip` (rodina `Synottip`) · web https://sport.synottip.sk/
-Stav: overené na záznamoch (offline); živý zber je browser-dependent cez CDP automat, nie je nasadený na serveri · posledné overenie 2026-11-24
+Stav k 5. 12. 2026: brána na `proxmox2` pozná SYNOTtip, ale produkčný automat má aktívnu iba Niké. SYNOTtip nie je v zbere; nulové počty nevyjadrujú veľkosť ponuky.
 Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md` (súhrnný stav ich nenahrádza).
 
 ## Čo adaptér zbiera
@@ -100,7 +100,7 @@ Fallback signály (fail close, žiadne zvýšenie TTL ani limitov):
 - HTTP 400 na filtrované kolo = server filter pre TÚTO kategóriu nepodporuje: žiadny 30-min stop,
   žiadny prístupový zákaz, kategória ostáva plná do reštartu (auto-clear by spôsobil ping-pong
   plné/filtrované pokusy). Existujúci režim obnovy relácie pri 401 a STOP pri 403/407/429 či výzve sa nemenia;
-- nezdravý regulátor, neznáme trvanie aktívnej kategórie alebo nedostatočná rezerva do TTL 360 s → plné;
+- nezdravý regulátor, neznáme trvanie aktívnej kategórie alebo nedostatočná rezerva do 300 s → plné;
 - oneskorená filtrovaná stránka staršia než posledné úplné kolo kategórie sa ignoruje (nevzkriesi
   odstránený zápas). Legitímne odstránenie/presun zápasu je dôvod pre plné kolo, nikdy pre filtrované mazanie.
 
@@ -162,10 +162,10 @@ pri **presnom** počte deklarovaných zápasov a staršia (znova doručená) dá
 pozorovanie. `collect()` skladá token zápasu pre `BatchBuilder` len pri zmenenom zápase (brána volá
 `collect()` každú sekundu; pri ~300 tis. výberoch by plné porovnanie stálo ~0,15 s CPU zakaždým).
 
-**Tempo a zákazy.** Jeden regulátor `AdaptiveRate` (adaptive-rate.mjs) na stránku: pôvodné tempo
-`synottip_rps` (predvolene 5/s) je `initial`, rast nad neho povoľuje len explicitné
-`synottip_hard_max_rps`; 5xx a `Retry-After` predlžujú pauzu (`backoff`), tempo sa učí z chýb a
-latencie. `demand` (rast tempa) sa hlási len pri materiálnom meškaní (aspoň 3 splatné ciele;
+**Tempo a zákazy.** Jeden regulátor `AdaptiveRate` na stránku. `synottip_rps` určuje počiatočné tempo,
+`synottip_hard_max_rps` jeho hornú hranicu; obidve sú navyše obmedzené interným stropom 1 req/s.
+Nižší limit platí a interný strop nenahrádza oprávnenie na zber. 5xx a `Retry-After` predlžujú pauzu.
+`demand` (rast tempa) sa hlási len pri materiálnom meškaní (aspoň 3 splatné ciele;
 `workload` v stave) – prázdny beh tempo nezvyšuje. Pri HTTP 403/407/429 a pri overovacej stránke
 (HTML alebo `CF-Mitigated: challenge`) sa zber ZASTAVÍ – miestny 30 min stop je len spodná hranica
 (dlhší `Retry-After` platí) a brána dostane `__surebet_blocked`, teda trvalý miestny zákaz; obnovu
@@ -196,21 +196,19 @@ operátor). Tipos 401 ostáva terminálny – sporadické 401 tam doložené nie
 
 Žiadny natívny update stream: snímky zoznamov + detaily. `cdp_source` drží prijatý stav a
 skladá delty cez `BatchBuilder`; `resync()` zmení ďalšiu dávku na snapshot. `confirmed_at` =
-`captured_at` odpovede (čas fetchu CDP automatom), `max_age` = 360 s (natívna vetva:
-prematch_age = 2 × 180 s cycle). Zdroj bez prijatej odpovede je `Health(False, "syncing")`;
-po vypršaní `max_age` scanner kurzy zavrhnúť.
+`captured_at` konkrétneho trhu, nie čas spracovania dávky. V zjednotenom režime je kandidátska TTL 300 s;
+v legacy režime je natívna TTL 360 s. Bez prijatej odpovede je zdroj `Health(False, "syncing")`.
+Potvrdenie jedného trhu nepredlžuje platnosť susedných trhov.
 
 ## Prečo táto stratégia
 
 Natívna vetva (`feat/synottip-ingestion`, `api.py`/`adapter.py`/`live_hub.py`) vyvinula vlastného
 natívneho klienta vrátane SignalR LIVE hubu. Spoločný živý beh tejto vetvy skončil **odmietnutím
 prístupu** (access denial; pozri VERIFICATION.md vetvy a `INTEGRATION.md` vetvy: „Nasadenie zatiaľ
-neodporúčame. Reálny spoločný beh skončil odmietnutím prístupu“). Nová prevádzka preto nasleduje
-hlavný zberač: plne automatický CDP automat v bežnom (nevloženom, anonymnom) profil, ktorý číta
-ponuku cez vlastnú stránku SynotTipu, prevádzku riadi server a prevod robí brána. Pri odmietnutí
-prístupu (403/429/challenge) v tejto ceste brána zastaví daný site (`denied`/`rate_limited`/
-`challenge` stav v pláne) a zdroj sa neexportuje – žiadny tichý zber ani obchádzanie ochrany.
-LIVE hub (`live_hub.py`) zostáva len na vetve, v tomto W sa nenasadzuje.
+neodporúčame. Reálny spoločný beh skončil odmietnutím prístupu“). Historický CDP transport ani
+fungujúca Mirova aplikácia nie sú oprávnením pre náš server. Kým nie je potvrdený povolený zdroj,
+trasa a limit, automat pre SYNOTtip nezapínať; nepoužiť cudziu reláciu ani náhradnú proxy.
+Pri odmietnutí sa zachová prístupový STOP. LIVE hub sa nenasadzuje.
 
 ## Znovupoužité spoločné komponenty
 
@@ -218,6 +216,11 @@ Dekóder protobuf (`surebet.bookmakers.tipos.api`), plán a uploady (`tools/bet3
 `main.mjs` `tiposLoop`), `BatchBuilder`, `/odds/v1`, `wire.RemoteAdapter`, evidence a
 inspector. Špecifické pre balík zostáva mapovanie (`mapping.py`, Synottip pravidlá) a
 `cdp_source` (identita `synottip`, host `synottip.sk`).
+
+**Revalidácia (C4):** brána môže počkať na nový bežný vstup bez dodatočnej požiadavky
+stávkovke. Pri vynútenom overení musí mať každý požadovaný trh dôveryhodné potvrdenie
+novšie než začiatok požiadavky a obsahovať požadované výbery. Iný trh toho istého zápasu,
+starý kurz ani ACK fronty nestačia. Bez dôkazu v lehote sa príležitosť nepotvrdí.
 
 ## Mapovanie na kontrakt
 
@@ -228,7 +231,7 @@ detail `Detail.ID` ako `Market.id`, natívny typ = číslo pred „d“ v `Game.
 (68/70/71/81/85/89/90/91/169/487) a kombinácie 1X2 × počet gólov (44/484/485) majú dôkaz aj
 v tabuľke COVERAGE.md „Sémantika trhov“ vrátane testov. Šport: ľudské meno z katalógu
 (`Futbal → soccer`, `Hokej → icehockey`, ...; e-varianty a ostatné sa zbierajú bez športu scannera).
-`confirmed_at = captured_at`, `max_age = 360 s` (pozri vyššie).
+Režim a skutočnú kandidátsku TTL hlási `status()` ako `freshness_mode` a `candidate_ttl_sec`.
 
 `StatisticsExternalId` a `ExternalID` sa prenášajú v `refs` ako
 `synottip-statistics` a `synottip-live-external`. Sú to oddelené zdrojové

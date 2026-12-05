@@ -34,8 +34,9 @@ from urllib.parse import parse_qs, urlparse
 from ..ingestion import locks, wire
 from ..ingestion.contract import Health
 from ..ingestion.refresh import (RefreshCoordinator, RefreshRequest, RefreshResult,
-                                 STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED,
-                                 STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT, parse_boost_payload)
+                                 STATUS_ERROR, STATUS_FRESH_ENOUGH, STATUS_NOT_FOUND, STATUS_REFRESHED,
+                                 STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT, extract_market_confirmations,
+                                 parse_boost_payload)
 from ..ingestion.store import OddsStore
 log = logging.getLogger("surebet.cdp_gateway")
 
@@ -486,6 +487,8 @@ class Gateway:
                 except Exception as e:
                     log.exception("%s: collect zlyhal", name)
                     site.error = f"{type(e).__name__}: {e}"
+        with self._verify_cond:
+            self._verify_cond.notify_all()
 
     def plan(self) -> dict:
         """Plán automatu. `disabled` sa skladá pri každej požiadavke (zákaz platí hneď), kešujú sa iba
@@ -621,8 +624,14 @@ class Gateway:
             )
         site = self.sites[site_name]
         bookmaker = site.source.info.bookmaker
+        passive = site_name == "synottip"
+        started = self._clock()
+        deadline = time.monotonic() + req.deadline_ms / 1000
 
         def _current():
+            if passive:
+                row = self.store.fixture(bookmaker, site.module.SOURCE, req.fixture_id, self._clock())
+                return row[0] if row else None
             for view in self.store.sources(bookmaker, self._clock()):
                 for fx in view.fixtures:
                     if fx.id == req.fixture_id:
@@ -634,7 +643,40 @@ class Gateway:
                 return "ACCESS_STOP" if st == "denied" else "BLOCKED", False
             if st != ENABLED:
                 return "DISABLED", False
+            if passive and self.site_state(site_name, self._clock())[0] == SILENT:
+                return "SILENT", False
             return "HEALTHY", True
+
+        def _observed(fx, since):
+            """Vlastné kritériá volajúceho: požadované trhy/výbery sú v ponuke (otvorené, kurzované)
+            a potvrdené v rámci ich vlastnej efektívnej expirácie (`max_age` trhu alebo zápasu)."""
+            markets, ok_m, ok_s = extract_market_confirmations(
+                fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
+            if not (fx is not None and fx.status == "open" and not fx.live
+                    and ok_m and ok_s and bool(markets)):
+                return False
+            now = self._clock()
+            if fx.start is not None and fx.start <= now:
+                return False
+            by_id = {m.id: m for m in fx.markets}
+            want_s = set(req.selection_ids)
+            offered: set[str] = set()
+            for mid, info in markets.items():
+                m_obj = by_id.get(mid)
+                if m_obj is None or m_obj.status != "open":
+                    return False
+                at = info["confirmed_at"]
+                if not (info["confirmation_trusted"] and at is not None and since < at <= now):
+                    return False
+                eff_age = m_obj.max_age if m_obj.max_age is not None else fx.max_age
+                if now - at > min(req.max_confirmed_age_sec, eff_age):
+                    return False
+                for s in m_obj.selections:
+                    if s.offered and (not want_s or s.id in want_s):
+                        offered.add(s.id)
+                if not want_s and not any(s.offered for s in m_obj.selections):
+                    return False
+            return not want_s or want_s <= offered
 
         def _perform(r_req: RefreshRequest):
             rec = {
@@ -660,9 +702,47 @@ class Gateway:
                 return STATUS_NOT_FOUND, None, "fixture_not_in_store_after_verify"
             return rec["status"], fx, rec["error"]
 
+        if passive:
+            # Pasívna revalidácia nevykonáva žiadnu zdieľanú prácu: koordinátor ani výsledok
+            # cudzej požiadavky sa nepoužije, každý čakateľ čaká na vlastné trhy do vlastného
+            # termínu a zdieľa iba zobudenie z ingestu cez `_verify_cond`.
+            def _reply(status: str, fx, error: str | None, elapsed_from: float) -> RefreshResult:
+                markets, ok_m, ok_s = extract_market_confirmations(
+                    fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
+                state = _source_state()[0]
+                return RefreshResult(
+                    request_id=req.request_id, candidate_id=req.candidate_id,
+                    bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+                    status=status, source_state=state,
+                    elapsed_ms=int((self._clock() - elapsed_from) * 1000),
+                    fixture_confirmed_at=fx.confirmed_at if fx is not None else None,
+                    markets=markets if status in (STATUS_REFRESHED, STATUS_FRESH_ENOUGH) else {},
+                    matched_requested_markets=ok_m, matched_requested_selections=ok_s,
+                    error=error)
+
+            state, available = _source_state()
+            if not available:
+                return _reply(STATUS_SOURCE_UNAVAILABLE, None, f"source_unavailable:{state}", started)
+            # Nové potvrdenie sa vyžaduje len pri `force_fresh`/anomálii; inak stačí čerstvé pozorovanie.
+            since = started if req.requires_new_source_confirmation else -math.inf
+            first = True
+            with self._verify_cond:
+                while (remaining := deadline - time.monotonic()) > 0:
+                    if not _source_state()[1]:
+                        return _reply(STATUS_SOURCE_UNAVAILABLE, None, "source_unavailable", started)
+                    fx = _current()
+                    if _observed(fx, since):
+                        fresh_before = first and not req.requires_new_source_confirmation
+                        return _reply(STATUS_FRESH_ENOUGH if fresh_before else STATUS_REFRESHED,
+                                      fx, None, started)
+                    first = False
+                    self._verify_cond.wait(timeout=remaining)
+            return _reply(STATUS_TIMEOUT, _current(), "market_observation_deadline_exceeded", started)
+
         return self._refresh_coordinator.execute(
             req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform,
         )
+
     def _build_plan(self, now: float, sites: tuple[tuple[str, _Site], ...],
                     disabled: list[str]) -> dict[str, Any]:
         """Cudzie zápasy sa skladajú raz za plán (nie pre každú stránku znovu) a mimo zámku brány.
@@ -704,6 +784,9 @@ class Gateway:
                     pkg = site.source.status()
                 except Exception as e:
                     pkg = {"error": f"{type(e).__name__}: {e}"}
+                bounded = _bounded(pkg)
+                if bounded == {"_truncated": True} and isinstance(pkg, dict) and pkg.get("market_review"):
+                    bounded = _bounded({"_truncated": True, "market_review": pkg["market_review"]})
                 sites[name] = {
                     "bookmaker": site.source.info.bookmaker, "state": state, "reason": reason,
                     "since": st["since"], "by": st["by"],
@@ -711,7 +794,7 @@ class Gateway:
                     "traffic": _traffic_view(site.traffic),
                     "contact_at": site.contact_at, "accepted": site.accepted, "rejected": dict(site.rejected),
                     "last_accept_at": site.last_accept_at, "error": site.error,
-                    "source": _source_summary(site.module.SOURCE, v, now), "package": _bounded(pkg)}
+                    "source": _source_summary(site.module.SOURCE, v, now), "package": bounded}
             aux = {}
             for name, a in self.aux.items():
                 st = self.states.get(name)

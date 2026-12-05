@@ -21,9 +21,27 @@ Identita: Synottip a Tipos zdieľajú systém ponuky aj čísla trhov, ale sú t
 stávkovky. HOSTS berie len `synottip.sk`, takže položky z `etipos.sk`/`tipkurz.etipos.sk`
 sa tu nikdy neprijmú; ID zápasov zostávajú natívne a most ich nikdy nespája s Tiposom
 (jednotlivé bookmaker identity Synottip vs. Tipos).
+
+Wave 2B správanie (fail closed; dôkazy v `surebet/bookmakers/synottip/tests_wave2b_source.py`):
+  per-market časy – každý trh nesie explicitný `confirmed_at` capture pozorovania, v ktorom naozaj je
+    (`_stamp`). Trh z detailu, ktorý užší zoznam nepotvrdil, drží pôvodný čas (`_held` je len diagnostika);
+    expirácia je per-market (`bridge._availability_at`), takže posun čerstvosti musí propagovať telom
+    zápasu – BatchBuilder vyníma z tokenu len `Fixture.confirmed_at`, teda rovnaké kurzy s novšou
+    re-observáciou idú ako fixture body, nie ako `confirmed`. To je zámer kontraktu, nie regresia.
+  TTL – kandidátske `max_age` berie zdieľaná politika `PrematchFreshnessPolicy` z bookmakers.json
+    (legacy 360 s / unified_300s 300 s, `_ttl`); bez konfigurácie ostáva legacy.
+  úplnosť trhov – dokazuje ju výhradne zhoda `DetailCount == len(markets)`; čiastočné pozorovanie
+    nikdy nepotvrdí trhy iného pozorovania ani neodstráni zápas. Úplnosť zápasu drží dedičnosť
+    z posledného úplného capture (`_complete_at`); staršia úplná snímka nesmie vrátiť trhy stiahnuté
+    novšou úplnou snímkou ani cúvnuť časmi.
+  staré/oneskorené dávky – stránka staršej dávky (menší číselný pass) pozorovania použije podľa vlastných
+    časov capture, ale prechodový stav nemení: nedokončí novú dávku, neodstráni nič a nenahlási jej úplnosť.
+  IsLive – zápas pozorovaný ako živý zneplatní PREMATCH kópiu okamžite v čase capture (tombstone),
+    nie až po expirácii TTL; zoznam/detail/filtrované kolo rovnako. Starší PREMATCH capture ho nevráti,
+    novší capture áno (stávkovka mohla zápas vrátiť). Vo filtrovanom kole je kolo atomické: zamietnutie
+    nezmení nič, úspech zneplatní živé riadky v čase capture stránky.
 """
 from __future__ import annotations
-
 import json
 import re
 import time
@@ -32,8 +50,10 @@ from dataclasses import replace
 from collections.abc import Callable, Sequence
 from typing import Any, Mapping
 
+from ...bookmaker_config import load_bookmaker_config
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
+from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ..tipos.api import MAX_GAME_ID, ApiError, available, decode, walk
 from . import INFO, mapping
 
@@ -58,6 +78,33 @@ _EVENTS = "GetWebStandardEvents"
 _EXT = "GetWebStandardEventExt"
 _API = "/WebServices/Api/SportsBettingService.svc/"
 _WCF_DATE = re.compile(r"/Date\(([0-9]{13})\+0100\)/")
+
+
+def _stamp(fx: Fixture) -> Fixture:
+    """Per-market `confirmed_at` = čas capture pozorovania, v ktorom trh naozaj je (Wave 2B).
+    Bez explicitného času by trh po merge spadol na fixture.confirmed_at novšieho pozorovania a jeho
+    čerstvosť by sa nafukovala každým zoznamom, v ktorom nie je. Trh sa v capture potvrdil svojou
+    prítomnosťou – čas je doložený, nie vymyslený."""
+    return replace(fx, markets=tuple(replace(m, confirmed_at=m.confirmed_at if m.confirmed_at is not None else fx.confirmed_at)
+                                     for m in fx.markets))
+
+
+_REVIEW_BUDGET = 8192          # strop JSON `market_review` v status: rozpočet drží dôkazy malé aj bez brány;
+                               # prekročené package brána oreže na `_truncated` + zachová `market_review` (gateway.py)
+_REVIEW_REFRESH_SEC = 30.0     # recompute market_review najviac 1×/30 s (full scan trhov pod zámkom brány)
+
+
+def _review_rows_cap(rows: list, budget: int = _REVIEW_BUDGET) -> list:
+    """Orezanie dôkazov `market_review` na rozpočet JSON znakov. Prekročené package už brána nezahodí celé
+    (zachová `_truncated` + market_review), ale rozpočet drží vzorku malú, zhora ohraničenú a čitateľnú."""
+    result = []
+    size = 2  # []
+    for row in rows:
+        added = len(json.dumps(row, ensure_ascii=False)) + (2 if result else 0)
+        if size + added <= budget:
+            result.append(row)
+            size += added
+    return result
 
 
 def _body(item: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -130,8 +177,13 @@ class CaptureSource:
 
     info = INFO
 
-    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time,
+                 freshness_policy: PrematchFreshnessPolicy | None = None) -> None:
         self._clock = clock
+        if freshness_policy is None:
+            cfg = load_bookmaker_config().get(SITE)
+            freshness_policy = cfg.freshness if cfg is not None else DEFAULT_PREMATCH_POLICY
+        self._freshness = freshness_policy
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
         self._fixtures: dict[str, Fixture] = {}
         self._cats: dict[str, set[str]] = {}                 # Fixture.id -> CategoryID, v ktorých bol v zozname
@@ -149,6 +201,9 @@ class CaptureSource:
         self._extra_games: dict[str, tuple[int, ...]] = {}    # CategoryID -> ponúkané typy, o ktoré nežiadame
         self._held: dict[str, set[str]] = {}                  # zápas -> trhy z detailu, ktoré zoznam nepotvrdil
         self._tokens: dict[str, tuple[Fixture, Fixture]] = {}  # zápas -> (Fixture, token bez časov) pre BatchBuilder
+        self._complete_at: dict[str, float] = {}              # zápas -> capture posledného ÚPLNÉHO pozorovania
+        self._tombstones: dict[str, float] = {}               # zápas -> capture odstránenia/odchodu do LIVE
+        self._live_invalidated: Counter[str] = Counter()      # dôvod -> koľko zápasov zneplatnil dôkaz IsLive
         self._sports: Counter[str] = Counter()
         self._markets = 0
         self._selections = 0
@@ -156,6 +211,15 @@ class CaptureSource:
         self._accepted = 0
         self._last_accept: float | None = None
         self._last_error: str | None = None
+        self._mutations = 0                                   # každá zmena stavu zápasov (cache market_review)
+        self._review_cache: tuple[int, float, list] | None = None
+
+    def _ttl(self) -> float:
+        """Kandidátske PREMATCH TTL podľa zdieľanej politiky (legacy 360 s / unified_300s 300 s)."""
+        return self._freshness.effective_candidate_max_age(MAX_AGE)
+
+    def _mutated(self) -> None:
+        self._mutations += 1
 
     # ------------------------------------------------------------------ vstup
     def accept(self, item: Mapping[str, Any]) -> str | None:
@@ -237,7 +301,18 @@ class CaptureSource:
             else:
                 self._extra_games.pop(cat, None)
         page = _page(body)
-        state = self._page_state(cat, page)
+        # Stránka staršej dávky (menší číselný pass) znova doručená počas novej: pozorovania sa použijú
+        # podľa vlastných časov capture, ale stav prechodu nemení – nesmie novú dávku prerušiť, doplniť
+        # jej stránky ani spôsobiť jej/niečie odstránenie. Kontrola MUSÍ byť pred `_page_state`, ktorý
+        # iný pass okamžite nahradí. Pass bez číselného porovnania drží doterajšie správanie (starší zberač).
+        current = self._passes.get(cat)
+        stale_pass = False
+        if page is not None and current is not None and current["pass"]:
+            try:
+                stale_pass = int(page["pass"]) < int(current["pass"])
+            except (TypeError, ValueError):
+                stale_pass = False
+        state = None if stale_pass else self._page_state(cat, page)
         if state is not None and not state["pages"]:
             previous_filter = self._filtered.get(cat)
             if previous_filter and previous_filter["mode"] == "pending":
@@ -252,14 +327,18 @@ class CaptureSource:
                 self._dupes[cat] += 1
             seen.add(fid)
             if event.get("IsLive"):
+                # Zápas už beží: PREMATCH kópia z času pred odchodom do LIVE je nepoužiteľná okamžite,
+                # nie až po expirácii TTL. Platí aj pre stránku staršej dávky – capture je doložený.
+                self._invalidate_live(fid, at, "list")
                 continue
             self._ingest(path, event, at, transport="rest:event", cat=cat)
         total = data.get("UnpaginatedEventCount")
         declared = isinstance(total, int) and total >= 0
-        if declared:
+        if declared and not stale_pass:
             self._declared_cat[cat] = total
         if state is None:
-            return                       # zberač bez stránkovania: jedna odpoveď, úplnosť sa nedá potvrdiť
+            return                       # zberač bez stránkovania alebo stránka staršej dávky:
+                                        # úplnosť sa nepotvrdzuje a nič sa neodstraňuje
         n = len(rows)                    # zápasy stránky vrátane LIVE: podľa nich sa posúva Skip (archív synottip.js:299)
         if page["skip"] != state["next"]:
             state["gap"] = True          # chýba stránka (alebo sa stratila): dávka sa nedá pokladať za úplnú
@@ -309,7 +388,7 @@ class CaptureSource:
             if previous.get("full_pass") == full["pass"]:
                 raise ApiError("Events: opakované filtrované kolo bez plného kola")
             state = {"mode": "pending", "full_pass": full["pass"], "start": body["From"],
-                     "count": count, "top": top, "rows": {}, "pages": 0,
+                     "count": count, "top": top, "rows": {}, "live": {}, "pages": 0,
                      "ok": previous.get("ok", 0), "failed": previous.get("failed", 0)}
             self._filtered[cat] = state
         else:
@@ -327,6 +406,7 @@ class CaptureSource:
                 raise ApiError("Events: neplatné, duplicitné alebo mimo okna ID vo filtrovanej dávke")
             if event.get("IsLive"):
                 rows[str(fid)] = None   # započítaj do Skip, nikdy nepotvrď PREMATCH
+                state.setdefault("live", {})[str(fid)] = at      # capture tejto stránky (zneplatnenie pri úspechu)
             else:
                 fx = self._map(path, event, at)
                 if not fx.complete:
@@ -342,10 +422,15 @@ class CaptureSource:
             old = self._fixtures.get(fid)
             if old and (old.start is None or start <= round(old.start * 1000) < end) and rows.get(fid) is None:
                 raise ApiError("Events: chýba očakávaný blízky zápas z plného kola")
+        # Validácia prešla -> kolo je dôveryhodné ako celok: prematch riadky sa aplikujú a live riadky
+        # zneplatnia PREMATCH kópie v čase capture stránky, na ktorej sa zápas ako živý objavil.
         for fx in rows.values():
             if fx is not None and ((old := self._fixtures.get(fx.id)) is None or fx.confirmed_at > old.confirmed_at):
                 self._apply(fx, cat)
+        for lfid, lat in state.get("live", {}).items():
+            self._invalidate_live(lfid, lat, "filtered")
         del state["rows"]
+        state.pop("live", None)
         state.update(mode="filtered", ok=state["ok"] + 1)
 
     def _page_state(self, cat: str, page: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -370,7 +455,9 @@ class CaptureSource:
     def _drop_missing(self, cat: str, seen: set[str], at: float) -> None:
         """Úplná dávka športu: zápas, ktorý v nej nebol, sa zo stavu odstráni (builder z neho spraví `removed`).
         Zápas, ktorý nikdy nebol v zozname (prišiel len detailom), sa neodstraňuje – dožije sa časového orezu.
-        Staršia (znova doručená) dávka nesmie odstrániť novšie pozorovanie: maže len zápasy potvrdené skôr."""
+        Staršia (znova doručená) dávka nesmie odstrániť novšie pozorovanie: maže len zápasy potvrdené skôr.
+        Odstránenie zanecháva tombstone v čase capture uzatváracej stránky: pozorovanie zachytené pred alebo
+        počas dôkazu odstránenia (requeue starého uploadu) už zápas nesmie vrátiť."""
         for fid in [fid for fid, cats in self._cats.items()
                     if cat in cats and fid not in seen
                     and self._fixtures[fid].confirmed_at < at]:
@@ -379,6 +466,27 @@ class CaptureSource:
                 del self._cats[fid]
                 self._fixtures.pop(fid, None)
                 self._held.pop(fid, None)
+                self._complete_at.pop(fid, None)
+                self._tombstones[fid] = max(at, self._tombstones.get(fid, 0.0))
+                self._mutated()
+
+    def _invalidate_live(self, fid: str, at: float, reason: str) -> None:
+        """Dôveryhodné `IsLive=True` pozorovanie (zoznam, filtrovaná stránka po úspešnej validácii, detail):
+        zápas beží, PREMATCH ponuka preň skončila – staršia PREMATCH kópia sa nesmie používať ani potvrdzovať.
+        Tombstone blokuje len pozorovania zachytené v čase odchodu do LIVE alebo skôr; keby stávkovka zápas
+        vrátila do PREMATCH (capture neskôr), novší dôkaz platí."""
+        current = self._fixtures.get(fid)
+        if current is not None and current.confirmed_at > at:
+            return
+        if fid in self._fixtures or self._tombstones.get(fid, 0.0) < at:
+            self._live_invalidated[reason] += 1
+        self._tombstones[fid] = max(at, self._tombstones.get(fid, 0.0))
+        if fid in self._fixtures:
+            self._fixtures.pop(fid, None)
+            self._cats.pop(fid, None)
+            self._held.pop(fid, None)
+            self._complete_at.pop(fid, None)
+            self._mutated()
 
     def _detail(self, value: str, item: Mapping[str, Any], at: float) -> None:
         data = decode({"ReturnValue": value}, "Ext")
@@ -388,14 +496,19 @@ class CaptureSource:
         if not rows:
             raise ApiError("Ext: prázdny strom zápasu")
         for path, event in rows:
+            if event.get("IsLive"):
+                # Detail zápasu, ktorý medzitým začal: žiadne PREMATCH kurzy, len zneplatnenie kópie.
+                self._invalidate_live(str(event.get("Id")), at, "detail")
+                continue
             self._ingest(path, event, at, transport="rest:event", detail=True)
 
-    @staticmethod
-    def _map(path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float) -> Fixture:
+    def _map(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float) -> Fixture:
         sport_raw = str((path[0].get("Name") if path else "") or "")
-        fx = mapping.prematch(sport_raw, path, event, confirmed_at=at, max_age=MAX_AGE, complete=True, observed_at=at)
+        fx = mapping.prematch(sport_raw, path, event, confirmed_at=at, max_age=self._ttl(), complete=True,
+                              observed_at=at)
         # Úplnosť trhu dokazuje výhradne zhoda DetailCount, nie existencia alebo rozsah zoznamu.
-        return fx if fx.complete and fx.declared_markets == len(fx.markets) else replace(fx, complete=False)
+        fx = fx if fx.complete and fx.declared_markets == len(fx.markets) else replace(fx, complete=False)
+        return _stamp(fx)               # per-market čas capture: platí pre zoznam, detail aj filtrované stránky
 
     def _ingest(self, path: tuple[Mapping[str, Any], ...], event: Mapping[str, Any], at: float,
                 transport: str, detail: bool = False, cat: str = "") -> None:
@@ -403,23 +516,40 @@ class CaptureSource:
 
     def _apply(self, fx: Fixture, cat: str) -> None:
         at = fx.confirmed_at
+        # Capture z doby pred/počas dôkazu odstránenia alebo odchodu do LIVE: starší PREMATCH stav sa nikdy
+        # nevracia – stávkovka ho v čase capture už mohla mať stiahnutý alebo zápas už bežal.
+        if at <= self._tombstones.get(fx.id, 0.0):
+            return
+        if cat:
+            self._cats.setdefault(fx.id, set()).add(cat)    # zápas patrí do kategórie zoznamu, ktorý ho priniesol:
+                                                            # platí aj pre pozorovanie, ktoré kvôli staršiu nič nepotvrdí.
+                                                            # Bez neho by sa oneskorená ÚPLNÁ dávka kategórie nikdy neukončila
+                                                            # odstránením – zápas by zostal naveky. Nesmie sa zaznamenať iba pri
+                                                            # capture pred/počas tombstonu: taký capture je starší dôkaz než odstránenie.
         proven = fx.complete
+        if proven and at <= self._complete_at.get(fx.id, 0.0):
+            return                        # úplné pozorovanie staršie než posledná úplná snímka: nesmie
+                                        # vrátiť trhy stiahnuté novšou snímkou ani cúvnuť časmi dozadu
         old = self._fixtures.get(fx.id)
         if old is not None:
             if proven:
                 # Úplné pozorovanie je pre množinu trhov autoritatívne; trhy, ktoré medzitým obnovilo novšie pozorovanie, ostávajú.
+                # Autorita sa vzťahuje LEN na trhy: hlavička (štart, status, mená, súťaž) patrí čerstvejšiemu
+                # capture. Keby išla zo staršej úplnej snímky, requeue by vrátil preložený výkop alebo
+                # znovu otvoril suspendovaný zápas – čiastočné pozorovanie hlavičku taktiež potvrdilo.
                 merged, _ = _merged(fx, old, after=at)
-                fx = replace(fx, markets=merged, complete=True, confirmed_at=max(at, old.confirmed_at),
-                             observed_at=max(at, old.observed_at))
+                hdr, ohd = (fx, old) if at >= old.confirmed_at else (old, fx)
+                fx = replace(hdr, markets=merged, complete=True, confirmed_at=max(at, old.confirmed_at),
+                             observed_at=max(at, old.observed_at),
+                             declared_markets=fx.declared_markets if fx.declared_markets is not None
+                             else ohd.declared_markets)
                 self._held.pop(fx.id, None)
+                self._complete_at[fx.id] = max(at, self._complete_at.get(fx.id, 0.0))
             else:
                 if at <= old.confirmed_at:
                     return                                      # staršie/rovnaké pozorovanie nič nemení
                 # Čiastočné pozorovanie: zhodné trhy sa obnovia, ostatné (z detailu) ostávajú so svojimi časmi.
                 merged, kept = _merged(old, fx)
-                # Držaný trh si nesie vlastný čas potvrdenia, aby nedostal čerstvosť novšieho zoznamu.
-                merged = tuple(replace(m, confirmed_at=m.confirmed_at if m.confirmed_at is not None else old.confirmed_at)
-                               if m.id in kept else m for m in merged)
                 fx = replace(fx, markets=merged, complete=old.complete,
                              declared_markets=old.declared_markets if old.declared_markets is not None
                              else fx.declared_markets, observed_at=max(at, old.observed_at))
@@ -427,9 +557,10 @@ class CaptureSource:
                     self._held[fx.id] = kept
                 else:
                     self._held.pop(fx.id, None)
+        elif proven:
+            self._complete_at[fx.id] = max(at, self._complete_at.get(fx.id, 0.0))
         self._fixtures[fx.id] = fx
-        if cat:
-            self._cats.setdefault(fx.id, set()).add(cat)        # zápas patrí do kategórie zoznamu, ktorý ho priniesol
+        self._mutated()
         self._sports[fx.sport_raw] += 1
 
     # ------------------------------------------------------------------ výstup
@@ -442,6 +573,15 @@ class CaptureSource:
             del self._fixtures[fid]
             self._cats.pop(fid, None)
             self._held.pop(fid, None)
+            self._complete_at.pop(fid, None)
+            self._mutated()
+        # Tombstone potrebný nie je pri capture, ktorý je sám pred horizontom: také pozorovanie by si
+        # zápas pridalo len s expirovanými časmi a ďalšie koleso ho zasa odreže (bezpečné zabudnutie).
+        for fid in [fid for fid, removal in self._tombstones.items() if removal < horizon]:
+            del self._tombstones[fid]
+        for fid in [fid for fid, done in self._complete_at.items()
+                    if fid not in self._fixtures and done < horizon]:
+            del self._complete_at[fid]
 
     def collect(self) -> list[Batch]:
         self._prune()
@@ -470,7 +610,10 @@ class CaptureSource:
         """{wanted, hot} v tvare tipos.mjs `ids(kind)`: plan[kind]['synottip'].
         CDP kolektor tváří detaily iba pre zápasy vo wanted/hot (plné zoznamy s GameIds
         ich nepotrebujú). Začaté zápasy sa neplánujú (štart pred `now`) – prematch detail pre ne
-        nemá čo priniesť. Peers (ostatné brány) sa na poradie nemenia – poradie = čerstvosť."""
+        nemá čo priniesť. Peers (ostatné brány) sa na poradie nemenia – poradie = čerstvosť;
+        overlap-aware plánovanie v Wave 2B nerobí zdroj ani kolektor (žiadne nové ani zrýchlené
+        upstream požiadavky), takže `peers` sa zámerne nečíta. `candidate_ttl_sec`/`freshness_mode`
+        sú informatívne dôkazy zdieľanej politiky, kolektor ich nekonzumuje."""
         fixtures = sorted((f for f in self._fixtures.values() if f.start is None or f.start >= now),
                           key=lambda f: -f.confirmed_at)
         # Priorita (bounded): zápas športu, ktorý v ponuke hlási typ trhu, o ktorý nežiadame, ide na detail
@@ -480,13 +623,24 @@ class CaptureSource:
                     if any(cat in self._extra_games for cat in self._cats.get(f.id, ()))][:PRIORITY_MAX]
         front = set(priority)
         plan = {"wanted": priority + [f.id for f in fixtures if f.id not in front],
-                "hot": [f.id for f in fixtures[:60]]}
+                "hot": [f.id for f in fixtures[:60]],
+                "candidate_ttl_sec": self._ttl(), "freshness_mode": self._freshness.mode}
         full_pass = {cat: s["pass"] for cat, s in sorted(self._passes.items()) if s["complete"] is True}
         if full_pass:
             plan["full_pass"] = full_pass
         if self._filtered:
             plan["filtered_pass"] = {cat: [s["full_pass"], s["mode"]] for cat, s in self._filtered.items()}
         return plan
+
+    def _market_review(self) -> list:
+        """Stavové dopyty nemajú opakovane prechádzať celú ponuku pod zámkom brány."""
+        now = self._clock()
+        cached = self._review_cache
+        if cached is not None and (cached[0] == self._mutations or now - cached[1] < _REVIEW_REFRESH_SEC):
+            return cached[2]
+        rows = _review_rows_cap(mapping.market_review_evidence(self._fixtures.values(), limit=25))
+        self._review_cache = (self._mutations, now, rows)
+        return rows
 
     def status(self) -> dict:
         f2 = {}
@@ -509,7 +663,13 @@ class CaptureSource:
                 "available_games": {cat: ids for cat, ids in sorted(self._adv_games.items())},
                 "detail_priority": {cat: list(ids) for cat, ids in sorted(self._extra_games.items())},
                 "held_markets": {fid: len(ids) for fid, ids in sorted(self._held.items())},
+                "live_invalidated": dict(self._live_invalidated),
+                "tombstones": len(self._tombstones),
+                "freshness_mode": self._freshness.mode, "candidate_ttl_sec": self._ttl(),
+                "market_review": self._market_review(),
                 "last_error": self._last_error, "site": SITE, "source": SOURCE, "bookmaker": INFO.bookmaker}
+
+
     def _running(self, cat: str, s: dict[str, Any]) -> bool:
         """Bežiaca dávka bez chyby po úplnej predošlej: zápasy športu sú z úplnej dávky, nič nechýba."""
         return s["complete"] is None and not s["gap"] and not s.get("count_changed") and self._finished.get(cat) is True

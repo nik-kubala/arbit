@@ -124,6 +124,16 @@ def test_routing_and_export() -> None:
         assert "fakebook" not in plan["disabled"]
 
 
+def test_large_catalogue_keeps_review_evidence() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = _gw(tmp, _Clock())
+        rows = [{"sport": "Hokej", "type_id": "27", "count": 5}]
+        with patch.object(gw.sites["fakebook"].source, "status",
+                          return_value={"available_games": list(range(5000)), "market_review": rows}):
+            pkg = gw.status()["sites"]["fakebook"]["package"]
+        assert pkg == {"_truncated": True, "market_review": rows}
+
+
 def test_status_uses_observation_time() -> None:
     clock = _Clock()
     with tempfile.TemporaryDirectory() as tmp:
@@ -605,8 +615,117 @@ def test_nike_gateway_applies_configured_candidate_ttl() -> None:
         assert gw.status()["sites"]["nike"]["package"]["candidate_ttl_sec"] == 300
 
 
+def test_synottip_refresh_requires_new_market_observation() -> None:
+    from dataclasses import replace
+    from ..ingestion.refresh import RefreshRequest
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = _fake_module("synottip")
+        gw = Gateway(["synottip"], tmp, clock=clock, lock_dir="", modules={"synottip": mod})
+        gw.ingest([_item(at=clock.t)])
+        fx = gw.sites["synottip"].source.fx["e1"]
+        def publish(at):
+            gw.sites["synottip"].source.fx["e1"] = replace(
+                fx, confirmed_at=clock.t, markets=(replace(fx.markets[0], confirmed_at=at),))
+            gw.pump()
+        publish(clock.t)
+        req = RefreshRequest("FakeBook", "e1", market_ids=("1x2",), selection_ids=("1",),
+                             force_fresh=True, deadline_ms=1000)
+        assert gw.request_refresh(replace(req, force_fresh=False)).status == "fresh_enough"
+        waiting, results = threading.Event(), []
+        wait = gw._verify_cond.wait
+        def wait_for_observation(timeout):
+            waiting.set()
+            return wait(timeout)
+        with patch.object(gw._verify_cond, "wait", side_effect=wait_for_observation):
+            worker = threading.Thread(target=lambda: results.append(gw.request_refresh(req)))
+            worker.start()
+            try:
+                assert waiting.wait(1)
+                assert not gw.pending_verifications()["items"], "pasívna revalidácia nesmie žiadať upstream"
+                clock.t += 1
+                publish(clock.t)
+            finally:
+                worker.join(2)
+        result, = results
+        assert result.status == "refreshed" and result.markets["1x2"]["confirmed_at"] == clock.t
+        clock.t += 1
+        publish(clock.t - 1)
+        assert gw.request_refresh(replace(req, deadline_ms=1)).status == "timeout"
+        fx = replace(fx, start=clock.t)
+        publish(clock.t)
+        assert not gw.request_refresh(replace(req, force_fresh=False)).ok
+
+def test_synottip_passive_refresh_is_per_caller() -> None:
+    """Dve súbežné pasívne požiadavky: krátky termín/trh jedného volajúceho nesmie ukončiť ani
+    nespĺňať kritériá druhého – pozorovanie sa nezdieľa, zdieľa sa iba zobudenie z ingestu."""
+    from dataclasses import replace
+    from ..ingestion.refresh import RefreshRequest
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["synottip"], tmp, clock=clock, lock_dir="",
+                     modules={"synottip": _fake_module("synottip")})
+        gw.ingest([_item(at=clock.t)])
+        fx = gw.sites["synottip"].source.fx["e1"]
+
+        def publish(at, *, price=2.1, sel_status="open", market_status="open", max_age=None):
+            m = replace(fx.markets[0], confirmed_at=at, status=market_status, max_age=max_age,
+                        selections=(replace(fx.markets[0].selections[0], price=price, status=sel_status),
+                                    fx.markets[0].selections[1]))
+            gw.sites["synottip"].source.fx["e1"] = replace(fx, confirmed_at=clock.t, markets=(m,))
+            gw.pump()
+
+        publish(clock.t)
+        base = dict(market_ids=("1x2",), force_fresh=True)
+        req_a = RefreshRequest("FakeBook", "e1", selection_ids=("nonexistent",), deadline_ms=150, **base)
+        req_b = RefreshRequest("FakeBook", "e1", selection_ids=("1",), deadline_ms=2500, **base)
+        results: dict[str, object] = {}
+
+        def call(tag, req):
+            results[tag] = gw.request_refresh(req)
+
+        ta = threading.Thread(target=call, args=("a", req_a))
+        tb = threading.Thread(target=call, args=("b", req_b))
+        ta.start(); tb.start()
+        time.sleep(0.6)                      # termín A vyprší, B ešte čaká
+        assert "a" in results and results["a"].status == "timeout", results.get("a")
+        assert "b" not in results, "timeout iného volajúceho ukončil aj požiadavku B"
+        clock.t += 1
+        publish(clock.t)
+        ta.join(2); tb.join(2)
+        assert results["b"].status == "refreshed", results["b"]
+        assert results["b"].markets["1x2"]["confirmed_at"] == clock.t
+
+        # pozastavený výber nie je v ponuke: nové potvrdenie nestačí na úspech
+        publish(clock.t, sel_status="suspended")
+        r = gw.request_refresh(RefreshRequest("FakeBook", "e1", selection_ids=("1",),
+                                              deadline_ms=150, force_fresh=False))
+        assert r.status == "timeout", r.status
+
+        # trh s vlastnou krátkou expiráciou: potvrdenie staršie než max_age trhu nestačí
+        publish(clock.t - 5, max_age=1.0)
+        r = gw.request_refresh(RefreshRequest("FakeBook", "e1", selection_ids=("1",),
+                                              deadline_ms=150, force_fresh=False))
+        assert r.status == "timeout", r.status
+
+        # pozastavený trh tiež nesmie uspokojiť požiadavku
+        publish(clock.t, market_status="suspended")
+        r = gw.request_refresh(RefreshRequest("FakeBook", "e1", deadline_ms=150, force_fresh=False))
+        assert r.status == "timeout", r.status
+
+        # opätovne otvorený a čerstvý trh znova stačí bez force_fresh
+        publish(clock.t)
+        assert gw.request_refresh(RefreshRequest("FakeBook", "e1", selection_ids=("1",),
+                                                 deadline_ms=1000)).status == "fresh_enough"
+
+
 def run() -> None:
+    test_synottip_passive_refresh_is_per_caller()
     test_routing_and_export()
+    test_large_catalogue_keeps_review_evidence()
+    test_synottip_refresh_requires_new_market_observation()
     test_nike_gateway_applies_configured_candidate_ttl()
     test_status_uses_observation_time()
     test_traffic_marker()

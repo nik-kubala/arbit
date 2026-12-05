@@ -199,3 +199,9 @@ Samostatný localhost HTTP smoke: plné kolo s dvoma zápasmi; dve filtrované s
 počet na tri až po druhej stránke a nezmenili čas mimo okna; ďalšie plné kolo vzdialený
 zápas odstránilo. Samostatný Chrome test Tipos padá na rovnakom asserte „žiadne iné
 adresy“ aj na produkčnom základe `6776d710485e`; zmena F2 ho nemení.
+
+## Wave 2B – pasívny vstup a spoločný kontrakt (5. 12. 2026)
+
+Na štyroch uložených detailoch zo štyroch športov brána prijala 4/4 odpovedí. Po `pump()` vrátil `OddsStore` 4 zápasy, 223 trhov a 556 výberov. Z toho istého statusu prešiel súhrn Inspectora do SQLite (13 návrhov klasifikácie) a do exportu XLSX. Piaty, starší futbalový detail overuje ďalších 194 trhov a 754 výberov. Počty patria nahrávkam, nie dnešnej ponuke.
+
+Na `proxmox2` boli pri kontrole v aktívnej konfigurácii iba stránky Niké. Stav SYNOTtipu: `silent`, `accepted=0`, `last_accept_at=null`, bez počítadiel prenosu. Preto neuvádzame odhad pokrytia, expirácie, req/s, GB/h, spotreby procesu ani úspešnosti revalidácie. Žiadny dopyt na stávkovku ani skúška náhradnej trasy.

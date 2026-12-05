@@ -144,14 +144,20 @@ export async function attachProxyAuth(session, proxySpec) {
   if (proxySpec.error) throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error}`);
   if (!proxySpec.username) return;
   await session.send('Fetch.enable', {handleAuthRequests: true});
-  session.on('Fetch.authRequired', ({requestId}) => {
+  session.on('Fetch.authRequired', ({requestId, authChallenge}) => {
+    // Prihlasovacie údaje patria len proxy serveru. HTTP basic auth challenge samotného webu
+    // (source !== 'Proxy') alebo neznámy zdroj (fail-closed) ich nesmie dostať nikdy – zrušíme ich.
+    const source = authChallenge && authChallenge.source;
+    const useCreds = source === 'Proxy';
     session.send('Fetch.continueWithAuth', {
       requestId,
-      authChallengeResponse: {
-        response: 'ProvideCredentials',
-        username: proxySpec.username,
-        password: proxySpec.password || '',
-      },
+      authChallengeResponse: useCreds
+        ? {
+          response: 'ProvideCredentials',
+          username: proxySpec.username,
+          password: proxySpec.password || '',
+        }
+        : {response: 'CancelAuth'},
     }).catch(() => {});
   });
   session.on('Fetch.requestPaused', ({requestId}) => {

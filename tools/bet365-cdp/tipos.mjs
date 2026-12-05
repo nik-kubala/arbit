@@ -4,7 +4,9 @@
 // ho číta len z jej vlastnej prevádzky (d.token()) a používa len v tej istej stránke – nikam sa neukladá ani neloguje.
 // Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz. Tempo učí AdaptiveRate
 // (adaptive-rate.mjs: "${site}_rps" = pôvodné tempo, "${site}_hard_max_rps" = povolený strop), 5xx s Retry-After
-// predlžuje pauzu. Pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min STOJÍ (dlhší Retry-After platí),
+// predlžuje pauzu. Synottip má fail-closed strop 1 požiadavka/s (autorizovaný rozpočet) bez ohľadu na konfiguráciu;
+// Tipos rast nad pôvodné tempo len explicitným `tipos_hard_max_rps` (technický strop platformy 10/s).
+// Pri 401/403/407/429 (a pri overovacej stránke) zber na 30 min STOJÍ (dlhší Retry-After platí),
 // tempo klesne na 75 %, brána dostane `__surebet_blocked` (miestny zákaz) a nič sa NEopakuje ani NEobnovuje.
 // Výnimka SynotTip 401: ojedinelá 401 overenej relácie sa preskočí, opakovaná obnoví reláciu (on401(), SKIP_401, RENEW_MAX).
 // Keď API prestane kľúč prijímať, stránka sa načíta znova; po troch takých pokusoch za sebou zber 30 min stojí.
@@ -213,7 +215,7 @@ const MATERIAL_BACKLOG = 3;
 // odmietne skôr než prvou úspešnou odpoveďou, alebo vyčerpaný limit = terminálny stop ako pri ostatných zákazoch.
 const SKIP_401 = 2, RENEW_MAX = 6, RENEW_SEC = 3600;
 const F2_HOURS = 72;              // hodiny UTC, nie lokálne kalendárne dni
-const F2_TTL = 360;               // MAX_AGE na bráne, nezvyšovať kvôli F2
+const F2_TTL = 300;               // kandidátsky TTL PREMATCH (C2 unified_300s), nezvyšovať kvôli F2
 // Každá povolená kategória začína plným kolom; zúžené kolo musí potvrdiť brána.
 
 export class TiposCollector {
@@ -225,9 +227,10 @@ export class TiposCollector {
     const c = d.cfg || {}, k = this.S.site;
     this.rpsMax = Math.min(10, Math.max(0.2, Number(c[k + '_rps']) || 5));
     // Jeden regulátor na stránku: učí sa z odpovedí (adaptive-rate.mjs) a spolu s ním sa ukladá legacy
-    // `cap`/`blockedUntil`. Bez `"${site}_hard_max_rps"` je stropom pôvodné tempo (obálka sa nemení);
-    // rast nad neho povoľuje len explicitný `synottip_hard_max_rps` (technický strop platformy 10/s).
-    this.limiter = new AdaptiveRate(d, k, this.rpsMax, 1, 10, false, 0.2);
+    // `cap`/`blockedUntil`. Bez `"${site}_hard_max_rps"` je stropom pôvodné tempo. Synottip má fail-closed
+    // strop 1 požiadavka/s (autorizovaný rozpočet source_budgets.json `authorized_max_rps: 1.0`) – platí
+    // bez ohľadu na konfiguráciu, `synottip_hard_max_rps` ho môže len znížiť. Tipos: technický strop 10/s.
+    this.limiter = new AdaptiveRate(d, k, this.rpsMax, 1, k === 'synottip' ? 1 : 10, false, 0.2);
     this.listSec = Math.max(5, Number(c[k + '_list_sec']) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c[k + '_hours']) || 32));
     const st = (d.load && d.load()) || {};
