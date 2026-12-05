@@ -547,18 +547,26 @@ def build(*, bookmaker_config: BookmakerEffectiveConfig | None = None,
 
     srl_excl = bcfg.srl_exclusion if bcfg is not None else True
     freshness = bcfg.freshness if bcfg is not None else PrematchFreshnessPolicy()
+    from ...ingestion.overlap import default_overlap_consumer
     overlap = None
-    if bcfg is not None and bcfg.overlap_enabled and overlap_path:
-        overlap = OverlapConsumer(overlap_path)
-        overlap.reload()
+    if bcfg is None or bcfg.overlap_enabled:
+        overlap = default_overlap_consumer(path=overlap_path)
 
+    rate_meta = {}
+    if use_central and bcfg is not None:
+        rate_meta = {
+            "rate_authorization_kind": bcfg.source_authorization.authorization_kind,
+            "rate_operator_desired_max_rps": bcfg.operator_desired_max_rps,
+            "rate_technical_max_rps": bcfg.technical_max_rps,
+        }
     http = FortunaHTTP(config.FORTUNA_API_BASE, interval, lane="prematch",
                        max_in_flight=workers,
                        rate_initial_rps=initial_rps,
                        rate_adaptive_ceiling_rps=adaptive_ceiling,
                        rate_hard_max_rps=hard,
                        rate_window_sec=window_sec,
-                       rate_state=config.FORTUNA_RATE_STATE)
+                       rate_state=config.FORTUNA_RATE_STATE,
+                       **rate_meta)
     engine = PrematchEngine(
         http,
         PrematchConfig(

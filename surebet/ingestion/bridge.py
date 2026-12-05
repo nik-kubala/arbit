@@ -83,24 +83,35 @@ def _classify(fx: Fixture, m: Market) -> tuple[str | None, str | None, str | Non
     return (key, None, None) if key else (None, "engine_unsupported", why)
 
 
-def _availability(fx: Fixture, m: Market, now: float) -> str | None:
+def _availability_at(fx: Fixture, m: Market, now: float) -> tuple[str | None, float | None]:
     if m.status != OPEN:
-        return f"market_{m.status}"
+        return f"market_{m.status}", None
     if market_min_multiple(m) > 1:
-        return "combo_only"
+        return "combo_only", None
     at, _ = market_confirmed_at(fx, m)
     if at is None:
-        return "unconfirmed"
+        return "unconfirmed", None
     if at > now + CLOCK_AHEAD_SEC:
-        return "clock_ahead"
+        return "clock_ahead", None
     if now > at + (m.max_age or fx.max_age):
-        return "stale"
-    offered_with_role = [s for s in m.selections if s.offered and s.role]
-    if not offered_with_role:
-        return "no_offered_selection"
-    if not any(selection_min_multiple(s) <= 1 for s in offered_with_role):
-        return "combo_only"
-    return None
+        return "stale", None
+    has_offered = False
+    has_single = False
+    for s in m.selections:
+        if s.offered and s.role:
+            has_offered = True
+            if selection_min_multiple(s) <= 1:
+                has_single = True
+                break
+    if not has_offered:
+        return "no_offered_selection", None
+    if not has_single:
+        return "combo_only", None
+    return None, at
+
+
+def _availability(fx: Fixture, m: Market, now: float) -> str | None:
+    return _availability_at(fx, m, now)[0]
 
 
 def _rows(fx: Fixture) -> list[tuple[Market, str | None, str | None, str | None]]:
@@ -167,13 +178,18 @@ def native_event(fx: Fixture, bookmaker: str, source: str) -> Event | None:
     invalid_ids = not isinstance(ids, (tuple, list)) or any(type(i) not in (str, int) for i in ids)
     extras = tuple((fx.sport, "sportradar", str(i)) for i in ids if type(i) in (str, int)
                    and str(i) != fx.refs.get("sportradar")) if isinstance(ids, (tuple, list)) else ()
+    egame = None
+    if fx.sport == "esports":
+        from .. import identity as _id
+        egame = _id.esport_game(fx.competition, fx.extra if type(fx.extra) is dict else dict(fx.extra or {}))
     return Event(id=f"{bookmaker}:{fx.id}", sport=fx.sport, league=fx.competition, home=fx.home, away=fx.away,
                  start=start, native_start=fx.start, live=fx.live, score=fx.score,
                  clock=fx.clock, competition_id=fx.competition_id, refs=dict(fx.refs), squad=fx.squad,
                  start_real=True, identity_source=(bookmaker, source), participant_ids=fx.participant_ids,
                  identity_extra_refs=extras + fx.identity_extra_refs,
                  identity_extra_headers=fx.identity_extra_headers,
-                 identity_conflict=fx.identity_conflict or invalid_ids or bool(extras))
+                 identity_conflict=fx.identity_conflict or invalid_ids or bool(extras),
+                 esport_game=egame)
 
 
 def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
@@ -204,11 +220,10 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         rep.fixture_rejections["invalid_start"] += 1
         return None
     for m, key in st.supported:
-        why = _availability(fx, m, now)
+        why, at = _availability_at(fx, m, now)
         if why:
             rep.market_rejections[why] += 1
             continue
-        at, _ = market_confirmed_at(fx, m)
         assert at is not None
         expires = at + (m.max_age or fx.max_age)
         src, dl, *more = origin.get(m.id) if origin and m.id in origin else (source, deadline)

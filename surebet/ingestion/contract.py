@@ -535,18 +535,25 @@ def from_json(d: Mapping, *, fixture_stream=None) -> Batch:
                  fixtures=out, removed=tuple(str(i) for i in d.get("removed", [])), confirmed=pairs)
 
 
+def _as_map(val: Any) -> Mapping[str, Any] | None:
+    return val if type(val) is dict else (val if isinstance(val, Mapping) else None)
+
+
 def is_srl_fixture(fx: Fixture) -> bool:
     """True, ak je udalosť označená ako SRL / virtuálna simulácia (schválená výnimka z Collect all)."""
-    extra = fx.extra if isinstance(fx.extra, Mapping) else {}
-    return bool(extra.get("srl") is True)
+    extra = _as_map(fx.extra)
+    return bool(extra and extra.get("srl") is True)
 
 
 def _positive_int_extra(extra: Any, key: str, default: int = 1) -> int:
-    if not isinstance(extra, Mapping):
+    m = _as_map(extra)
+    if m is None or not m:
         return default
-    val = extra.get(key)
-    if isinstance(val, bool) or val is None:
+    val = m.get(key)
+    if val is None or type(val) is bool:
         return default
+    if type(val) is int:
+        return val if val >= 1 else default
     try:
         iv = int(val)
     except (TypeError, ValueError):
@@ -580,15 +587,15 @@ def market_confirmed_at(fx: Fixture, m: Market, *, strict: bool = False) -> tupl
         if _finite(m.confirmed_at) and m.confirmed_at > 0:
             return float(m.confirmed_at), "market"
         return None, "unconfirmed"
-    m_extra = m.extra if isinstance(m.extra, Mapping) else {}
-    f_extra = fx.extra if isinstance(fx.extra, Mapping) else {}
-    if m_extra.get("confirmed_by_fixture") is False or m_extra.get("unconfirmed") is True:
+    m_extra = _as_map(m.extra) or {}
+    f_extra = _as_map(fx.extra) or {}
+    if m_extra and (m_extra.get("confirmed_by_fixture") is False or m_extra.get("unconfirmed") is True):
         return None, "unconfirmed"
-    if f_extra.get("header_only_confirm") is True:
+    if f_extra and f_extra.get("header_only_confirm") is True:
         return None, "unconfirmed"
     if not (_finite(fx.confirmed_at) and fx.confirmed_at > 0):
         return None, "unconfirmed"
-    if m_extra.get("confirmed_by_fixture") is True:
+    if m_extra and m_extra.get("confirmed_by_fixture") is True:
         return float(fx.confirmed_at), "fixture_explicit"
     if (fx.complete and m_extra.get("partial_source") is None
             and f_extra.get("partial_overview") is not True

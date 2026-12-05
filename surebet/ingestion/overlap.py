@@ -121,13 +121,19 @@ def parse_overlap_snapshot(raw: Mapping[str, Any]) -> OverlapSnapshot:
 
 
 class OverlapConsumer:
-    """Pasívny konzument `surebet-overlap/1` s bezchybnou degradáciou pri výpadku alebo expirácii."""
+    """Pasívny konzument `surebet-overlap/1` (lokálny súbor alebo loopback HTTP URL) s bezchybnou degradáciou."""
 
-    def __init__(self, path: str | Path | None = None, *, clock: Callable[[], float] = time.time):
+    def __init__(self, path: str | Path | None = None, *, url: str | None = None,
+                 poll_interval_sec: float = 10.0, timeout_sec: float = 1.5,
+                 clock: Callable[[], float] = time.time):
         self.path = Path(path) if path is not None else None
+        self.url = str(url).strip() if url else None
+        self._poll_interval_sec = max(0.5, float(poll_interval_sec))
+        self._timeout_sec = max(0.2, float(timeout_sec))
         self._clock = clock
         self._snapshot: OverlapSnapshot | None = None
         self._mtime: float | None = None
+        self._last_http_poll: float = 0.0
         self._error: str | None = None
 
     def apply(self, raw: Mapping[str, Any]) -> bool:
@@ -143,26 +149,45 @@ class OverlapConsumer:
         self._error = None
         return True
 
-    def reload(self) -> bool:
-        if self.path is None:
+    def _reload_http(self) -> bool:
+        if not self.url:
             return False
+        now = self._clock()
+        if self._last_http_poll and (now - self._last_http_poll) < self._poll_interval_sec:
+            return False
+        self._last_http_poll = now
         try:
-            st = self.path.stat()
-        except FileNotFoundError:
-            self._error = "missing"
+            import urllib.request
+            with urllib.request.urlopen(self.url, timeout=self._timeout_sec) as resp:
+                raw = resp.read(8 * 1024 * 1024)
+            data = json.loads(raw.decode("utf-8"))
+        except Exception as e:
+            self._error = f"http:{type(e).__name__}"
             return False
-        except OSError as e:
-            self._error = str(e)
-            return False
-        if self._mtime is not None and st.st_mtime == self._mtime:
-            return False
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            self._error = str(e)
-            return False
-        self._mtime = st.st_mtime
         return self.apply(data)
+
+    def reload(self) -> bool:
+        if self.path is not None:
+            try:
+                st = self.path.stat()
+            except FileNotFoundError:
+                self._error = "missing"
+                return self._reload_http() if self.url else False
+            except OSError as e:
+                self._error = str(e)
+                return self._reload_http() if self.url else False
+            if self._mtime is not None and st.st_mtime == self._mtime:
+                return False
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                self._error = str(e)
+                return False
+            self._mtime = st.st_mtime
+            return self.apply(data)
+        if self.url:
+            return self._reload_http()
+        return False
 
     def active_snapshot(self, now: float | None = None) -> OverlapSnapshot | None:
         t = self._clock() if now is None else now
@@ -225,6 +250,19 @@ class OverlapConsumer:
             "error": self._error,
         }
 
+
+def default_overlap_consumer(*, path: str | Path | None = None, url: str | None = None,
+                             env: Mapping[str, str] | None = None) -> OverlapConsumer | None:
+    """Vytvorí `OverlapConsumer` z explicitných parametrov alebo z `SUREBET_OVERLAP_FILE` / `SUREBET_OVERLAP_URL`."""
+    import os
+    e = os.environ if env is None else env
+    p = path or (e.get("SUREBET_OVERLAP_FILE") or "").strip() or None
+    u = url or (e.get("SUREBET_OVERLAP_URL") or "").strip() or None
+    if p is None and u is None:
+        return None
+    cons = OverlapConsumer(p, url=u)
+    cons.reload()
+    return cons
 
 @dataclass(frozen=True, slots=True)
 class ScheduledTask:

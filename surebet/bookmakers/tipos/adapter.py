@@ -1012,6 +1012,9 @@ class TiposAdapter(Adapter):
             fixtures = [st.fixture for st in self._prematch_state.values()]
         return mapping.collect_review_evidence(fixtures, max_groups=max_groups)
 
+    def review_evidence(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """Spoločné rozhranie `Adapter.review_evidence()` pre C10 Review Queue."""
+        return self.market_review_evidence(max_groups=limit)
     def refresh(self, fixture_id: str, *, market_ids: Iterable[str] | None = None,
                 deadline_ms: int | None = None, force_fresh: bool = False) -> bool:
         """C4 overenie jedného zápasu pred upozornením: fail-closed pri ACCESS-STOP/blokovaní/pauze,
@@ -1197,17 +1200,21 @@ class TiposAdapter(Adapter):
         return Coverage(declared, {"fixtures": missing}, complete=self._polls > 0 and not missing, gaps=gaps)
 
 
-def build() -> TiposAdapter:
+def build(*, overlap_path: str | None = None) -> TiposAdapter:
     """Adaptér z `surebet.config` a voliteľnej C7 `bookmakers.json` konfigurácie (bez siete – otvára až `start()`)."""
     from ... import bookmaker_config, config
+    from ...ingestion.overlap import default_overlap_consumer
     from ...ingestion.transport.http import PoliteHTTP
 
     eff = bookmaker_config.load_bookmaker_config().get("tipos")
     use_central = eff is not None and eff.authoritative_source == "bookmakers.json"
     freshness = eff.freshness if use_central else PrematchFreshnessPolicy(mode=LEGACY_MODE)
-    exclude_srl = eff.srl_exclusion if use_central else True
+    caps = eff.capabilities_override if (use_central and eff is not None) else {}
+    exclude_srl = bool(caps.get("exclude_srl", eff.srl_exclusion)) if use_central else True
     workers = eff.workers if use_central else DEFAULT_WORKERS
     proxy = eff.proxy if use_central else None
+    fast_cycle_sec = float(caps.get("fast_cycle_sec", 0.0)) if use_central else 0.0
+    page = int(caps.get("page", PAGE)) if use_central else PAGE
     prematch_initial = (eff.initial_rps if use_central and eff.initial_rps is not None
                         else config.TIPOS_INITIAL_RPS)
     prematch_ceiling = (eff.effective_ceiling_rps if use_central and eff.effective_ceiling_rps is not None
@@ -1215,6 +1222,16 @@ def build() -> TiposAdapter:
     prematch_hard = (min(config.TIPOS_HARD_MAX_RPS, eff.technical_max_rps)
                      if use_central and eff.technical_max_rps is not None and config.TIPOS_HARD_MAX_RPS is not None
                      else (eff.technical_max_rps if use_central else config.TIPOS_HARD_MAX_RPS))
+    rate_meta = {}
+    if use_central and eff is not None:
+        rate_meta = {
+            "rate_authorization_kind": eff.source_authorization.authorization_kind,
+            "rate_operator_desired_max_rps": eff.operator_desired_max_rps,
+            "rate_technical_max_rps": eff.technical_max_rps,
+        }
+    overlap = None
+    if eff is None or eff.overlap_enabled:
+        overlap = default_overlap_consumer(path=overlap_path)
 
     def http(lane: str, timeout: float) -> PoliteHTTP:
         live = lane == "live"
@@ -1227,10 +1244,13 @@ def build() -> TiposAdapter:
                           rate_hard_max_rps=(config.TIPOS_LIVE_HARD_MAX_RPS if live else prematch_hard),
                           rate_window_sec=(config.TIPOS_LIVE_RATE_WINDOW_SEC if live
                                            else (eff.adaptive_window_sec if use_central else config.TIPOS_RATE_WINDOW_SEC)),
-                          rate_state=config.TIPOS_RATE_STATE)
+                          rate_state=config.TIPOS_RATE_STATE,
+                          **({} if live else rate_meta))
 
     live_http = http("live", 10) if config.TIPOS_LIVE_SEC > 0 else None
     hub = functools.partial(signalr.connect, live_http) if live_http is not None else None
     return TiposAdapter(api.TiposClient(http("prematch", 30), live_http), cycle_sec=config.TIPOS_CYCLE_SEC,
+                        fast_cycle_sec=fast_cycle_sec, page=page,
                         live_sec=config.TIPOS_LIVE_SEC, hub=hub,
-                        freshness=freshness, exclude_srl=exclude_srl, workers=workers, proxy=proxy)
+                        freshness=freshness, exclude_srl=exclude_srl, workers=workers, proxy=proxy,
+                        overlap=overlap)

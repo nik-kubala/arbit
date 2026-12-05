@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     profiles.ensure()
     arb_history = ArbHistory(os.path.join(a.history_dir, "arb_history.sqlite3"), retain_days=a.retain_days,
                              retain_mb=a.retain_mb, min_free_mb=a.min_free_mb)
-    overlap_path = a.overlap_file or os.path.join(a.history_dir, "overlap.json")
+    overlap_path = a.overlap_file or os.environ.get("SUREBET_OVERLAP_FILE") or os.path.join(a.history_dir, "overlap.json")
     overlap = OverlapProducer(output_path=overlap_path)
     review_db = a.review_db or os.path.join(a.history_dir, "review_queue.sqlite3")
     review_q = ReviewQueue(review_db, registry_path=config.MATCH_REGISTRY_FILE)

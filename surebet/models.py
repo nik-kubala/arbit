@@ -59,6 +59,7 @@ class Event:
     identity_extra_refs: tuple[tuple[str, str, str], ...] = ()  # šport, namespace, ID; iba veto
     identity_extra_headers: tuple[tuple[str, float, str, str, str], ...] = ()
     native_start: float | None = None  # presný Unix čas zo zdroja, datetime má iba mikrosekundy
+    esport_game: str | None = None     # kanonický herný titul pre sport=="esports" (napr. "cs", "lol", "dota")
 
     def add_quote(self, market: str, outcome: str, quote: Quote) -> None:
         self.markets.setdefault(market, {}).setdefault(outcome, []).append(quote)

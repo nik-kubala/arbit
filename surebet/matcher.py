@@ -2353,7 +2353,8 @@ def _anchor_bridge_orientation(ev_a: Event, sig_a: _identity.FixtureEvidence,
     if dt > max_dt:
         return None, 0, 0, dt
     if ev_a.sport == "esports":
-        ga, gb = _identity.esport_game(ev_a.league), _identity.esport_game(ev_b.league)
+        ga = ev_a.esport_game or _identity.esport_game(ev_a.league)
+        gb = ev_b.esport_game or _identity.esport_game(ev_b.league)
         if ga and gb and ga != gb:
             return None, 0, 0, dt
     ac, bc = _league_countries(ev_a.league), _league_countries(ev_b.league)
@@ -2445,7 +2446,7 @@ def _identity_claims_compatible(items) -> bool:
         if rel is None:
             return False
         if ev.sport == "esports":
-            g = _identity.esport_game(ev.league)
+            g = ev.esport_game or _identity.esport_game(ev.league)
             if g:
                 games.add(g)
                 if len(games) > 1:

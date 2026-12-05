@@ -205,7 +205,10 @@ class PoliteHTTP:
                  adaptive: bool = True, rate_initial_rps: float | None = None,
                  rate_adaptive_ceiling_rps: float | None = None, rate_hard_max_rps: float | None = None,
                  rate_window_sec: float | None = None, rate_state: str | Path | None = None,
-                 redirects: bool = True):
+                 redirects: bool = True,
+                 rate_authorization_kind: str | None = None,
+                 rate_operator_desired_max_rps: float | None = None,
+                 rate_technical_max_rps: float | None = None):
         self.base, self.name = base.rstrip("/"), name
         self.min_interval, self.lane, self.timeout, self.block_pause = min_interval, lane, timeout, block_pause
         self._redirects = {} if redirects else {"allow_redirects": False}   # False: 3xx = brána prístupu, fail closed
@@ -227,7 +230,10 @@ class PoliteHTTP:
         self.rate = AdaptiveRate(name, lane, legacy_rps, initial_rps=rate_initial_rps,
                                  adaptive_ceiling_rps=rate_adaptive_ceiling_rps,
                                  hard_max_rps=rate_hard_max_rps, window_sec=rate_window_sec,
-                                 state=rate_state, clock=clock)
+                                 state=rate_state, clock=clock,
+                                 authorization_kind=rate_authorization_kind,
+                                 operator_desired_max_rps=rate_operator_desired_max_rps,
+                                 technical_max_rps=rate_technical_max_rps)
         # Najkratší povolený odstup (1/hard) musí platiť aj vtedy, keď je menší než pôvodný max_interval.
         self.max_interval = max(self.max_interval, 1.0 / self.rate.hard)
         self.interval = min_interval         # aktuálny (adaptívny) odstup štartov

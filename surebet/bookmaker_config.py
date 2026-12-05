@@ -78,7 +78,8 @@ class SourceAuthorization:
     legacy_operating_rps: float | None
     active_restriction: str | None = None
     authorization_note: str = ""
-
+    proxy_authorization_kind: str | None = None
+    proxy_authorization_note: str = ""
 
 @dataclass(frozen=True)
 class ProxySpec:
@@ -212,6 +213,9 @@ def load_source_budgets(path: str | Path | None = None) -> dict[str, SourceAutho
                                       allow_none=True, min_val=0.05),
             active_restriction=str(row["active_restriction"]) if row.get("active_restriction") else None,
             authorization_note=str(row.get("authorization_note") or ""),
+            proxy_authorization_kind=(str(row["proxy_authorization_kind"])
+                                      if row.get("proxy_authorization_kind") else None),
+            proxy_authorization_note=str(row.get("proxy_authorization_note") or ""),
         )
     return out
 

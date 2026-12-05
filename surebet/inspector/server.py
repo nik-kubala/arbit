@@ -22,6 +22,7 @@ log = logging.getLogger("surebet.inspector")
 STATIC = Path(__file__).with_name("static")
 FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
          "/bandwidth.js": ("bandwidth.js", "text/javascript; charset=utf-8"),
+         "/review.js": ("review.js", "text/javascript; charset=utf-8"),
          "/app.css": ("app.css", "text/css; charset=utf-8")}
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 SSE_WAIT_SEC = 15.0

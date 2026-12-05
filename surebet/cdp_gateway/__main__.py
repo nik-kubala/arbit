@@ -30,6 +30,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=8780)
     s.add_argument("--state-dir", required=True, help="trvalé stavy stránok (sites.json)")
     s.add_argument("--sites", default=DEFAULT_SITES, help="stránky s balíkom cdp_source, oddelené čiarkou")
+    s.add_argument("--overlap-file", default=None, help="súbor surebet-overlap/1 (inak SUREBET_OVERLAP_FILE)")
+    s.add_argument("--overlap-url", default=None, help="URL surebet-overlap/1 (inak SUREBET_OVERLAP_URL)")
     t = sub.add_parser("sites", help="stavy stránok: list | enable SITE | disable SITE [--reason] | resume SITE")
     t.add_argument("action", nargs="?", default="list", choices=("list", "enable", "disable", "resume"))
     t.add_argument("site", nargs="?")
@@ -82,8 +84,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Bežiaca brána zmenu načíta do ~1 s (sites.json).", file=sys.stderr)
         return 0
 
+    from ..ingestion.overlap import default_overlap_consumer
     sites = [x.strip() for x in a.sites.split(",") if x.strip()]
-    gw = Gateway(sites, a.state_dir)
+    overlap = default_overlap_consumer(path=a.overlap_file, url=a.overlap_url)
+    gw = Gateway(sites, a.state_dir, overlap=overlap)
     server = make_server(gw, a.host, a.port, config.CDP_INGEST_TOKEN, config.INGEST_REMOTE_TOKEN)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

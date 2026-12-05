@@ -478,7 +478,7 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
             block(mid, "alternate_header")
         kind = "pair" if sig.sides[0][0][0] == "pair" else (
             "person" if ev.sport in {"tennis", "tabletennis", "table-tennis", "badminton"} else "team")
-        game = identity.esport_game(ev.league or "") if ev.sport == "esports" else None
+        game = (ev.esport_game or identity.esport_game(ev.league or "")) if ev.sport == "esports" else None
         head = headers[mid] = Header((ev.home, ev.away), ev.league or "", kind, matcher._league_countries(ev.league),
                                      matcher._norm_score(ev.score) if ev.live else None, sig, game=game)
         if ev.live and head.score is None:

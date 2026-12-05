@@ -720,3 +720,45 @@ def register_review_routes(routes, queue: ReviewQueue, *, registry_path: str | o
     reg.add_post("/api/review/submit", _post_submit)
     reg.add_post("/api/review/import/preview", _post_preview, raw_body=True)
     reg.add_post("/api/review/import/apply", _post_apply, raw_body=True)
+
+
+def submit_adapter_review_evidence(
+    queue: ReviewQueue,
+    bookmaker: str,
+    items: Iterable[dict[str, Any]],
+    *,
+    source: str = "prematch",
+    now: float | None = None,
+) -> int:
+    """Zjednotí zoskupené dôkazy neklasifikovaných trhov z adaptérov (Fortuna, Nike, Tipos)
+    a uloží ich do zdieľanej `ReviewQueue` pod kategóriou `market_classification`."""
+    submitted = 0
+    for row in items or ():
+        if not isinstance(row, dict):
+            continue
+        sport = str(row.get("sport") or row.get("sport_id") or "")
+        type_id = str(row.get("type_id") or row.get("game_id") or row.get("market_type") or "")
+        period = str(row.get("period") or "")
+        reason = str(row.get("reason") or row.get("note") or "unclassified")
+        name = str(row.get("name") or row.get("market_name") or row.get("sample_name") or type_id)
+        occ = int(row.get("occurrences") or row.get("count") or 1)
+        dedup_key = f"market|{bookmaker}|{source}|{sport}|{type_id}|{period}|{reason}"
+        examples = row.get("examples") or row.get("sample_events") or row.get("fixture_examples") or []
+        first_ex = examples[0] if isinstance(examples, list) and examples else None
+        queue.submit(
+            category="market_classification",
+            entity_type="market",
+            bookmaker=bookmaker,
+            source=source,
+            sport=sport,
+            native_identifiers={"type_id": type_id, "period": period},
+            raw_labels={"name": name, "reason": reason},
+            existing_evidence={"occurrences": occ, "sample": row},
+            reason=reason,
+            fixture_example=first_ex if isinstance(first_ex, dict) else ({"example": first_ex} if first_ex else None),
+            impact_score=float(max(1, occ)),
+            dedup_key=dedup_key,
+            now=now,
+        )
+        submitted += 1
+    return submitted

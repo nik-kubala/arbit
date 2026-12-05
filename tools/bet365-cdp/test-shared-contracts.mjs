@@ -151,8 +151,8 @@ await (async () => {
 
 // ------------------------------------------------------------------ blocked.mjs & plan.mjs createVerifyPoller
 await (async () => {
-  assert.deepEqual(classifyResponseStatus(403), {blocked: true, reason: '403'});
-  assert.deepEqual(classifyResponseStatus(429), {blocked: true, reason: '429'});
+  assert.deepEqual(classifyResponseStatus(403), {blocked: true, reason: 403});
+  assert.deepEqual(classifyResponseStatus(429), {blocked: true, reason: 429});
   assert.deepEqual(classifyResponseStatus(200, '<!doctype html><html><body>Cloudflare</body></html>'), {blocked: true, reason: 'challenge'});
   assert.deepEqual(classifyResponseStatus(200, '{"ok":true}'), {blocked: false, reason: null});
 
@@ -160,8 +160,7 @@ await (async () => {
   await reportBlocked({now: () => 1000, upload: async x => uploaded.push(x)}, 'https://www.nike.sk', 429);
   assert.equal(uploaded.length, 1);
   assert.equal(uploaded[0].url, 'https://www.nike.sk/__surebet_blocked');
-  assert.equal(uploaded[0].data.status, '429');
-
+  assert.equal(uploaded[0].data.status, 429);
   const posted = [];
   let verifyCalls = 0;
   const poller = createVerifyPoller({

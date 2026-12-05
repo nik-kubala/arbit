@@ -4,15 +4,22 @@ import {looksHtml, reportChallenge} from './plan.mjs';
 
 export const RESTRICTED_HTTP = new Set([401, 403, 407, 429]);
 
+export function normalizeBlockedStatus(status) {
+  if (typeof status === 'number' && Number.isFinite(status)) return status;
+  const s = String(status).trim();
+  return /^\d+$/.test(s) ? Number(s) : s;
+}
+
 export function classifyResponseStatus(status, bodyText = '') {
-  if (RESTRICTED_HTTP.has(Number(status))) return {blocked: true, reason: String(status)};
-  if (Number(status) === 200 && looksHtml(bodyText)) return {blocked: true, reason: 'challenge'};
+  const code = Number(status);
+  if (RESTRICTED_HTTP.has(code)) return {blocked: true, reason: code};
+  if (code === 200 && looksHtml(bodyText)) return {blocked: true, reason: 'challenge'};
   return {blocked: false, reason: null};
 }
 
 export async function reportBlocked(d, origin, status, {via = null, untilSec = 1800} = {}) {
-  const reason = String(status);
-  if (reason === 'challenge') {
+  const normalized = normalizeBlockedStatus(status);
+  if (normalized === 'challenge') {
     await reportChallenge(d, origin, via);
     return;
   }
@@ -20,7 +27,7 @@ export async function reportBlocked(d, origin, status, {via = null, untilSec = 1
   await d.upload({
     url: origin + '/__surebet_blocked',
     body: null,
-    data: {status: reason, until: (now + untilSec) * 1000},
+    data: {status: normalized, until: (now + untilSec) * 1000},
     ...(via ? {via} : {}),
   });
 }

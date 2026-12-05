@@ -68,6 +68,10 @@ class Adapter:
         """Voliteľná deklarácia schopností priamych odkazov (`deeplink.DeepLinkCapabilities`)."""
         return None
 
+    def review_evidence(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """Zoskupené dôkazy neklasifikovaných trhov pre zdieľanú Review Queue (C10)."""
+        return []
+
     def status(self) -> dict:
         """Diagnostika špecifická pre stávkovku (ide do ingest_status.json)."""
         return {}

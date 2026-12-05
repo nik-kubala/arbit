@@ -357,7 +357,7 @@ function collectorState(key) {
 // --- Niké: vlastná karta na nike.sk, požiadavky vykonáva stránka, plánuje ich tento program (nike.mjs).
 const nike = {collector: null, connected: false};
 async function nikeLoop() {
-  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, off: () => off('nike'), ...collectorState('nike')};
+  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, off: () => off('nike'), api, ...collectorState('nike')};
   for (;;) {
     if (off('nike') || d.paused()) { await sleep(5000); continue; }
     let tab = null;

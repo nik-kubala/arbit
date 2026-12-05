@@ -1496,7 +1496,8 @@ def observe_cross_book_events(
                     continue
                 # Esport titul nesmie chýbať alebo kolidovať
                 if sport == "esports":
-                    ga, gb = _id.esport_game(a.league), _id.esport_game(b.league)
+                    ga = a.esport_game or _id.esport_game(a.league)
+                    gb = b.esport_game or _id.esport_game(b.league)
                     if not ga or not gb or ga != gb:
                         continue
                 kind_p = _id.participant_kind(sport, a.home, a.away)
