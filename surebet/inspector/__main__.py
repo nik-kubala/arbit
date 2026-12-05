@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(args)
     if a.only_export:
         endpoints = [Endpoint(u.rstrip("/"), "--export", config.INGEST_REMOTE_TOKEN) for u in dict.fromkeys(a.export)]
-        enabled = {}
+        enabled = enabled_from_config(central_only=True)
     else:
         endpoints, enabled = endpoints_from_config(a.export), enabled_from_config()
     pairs = parse_ops(a.ops)

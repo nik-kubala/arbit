@@ -668,4 +668,49 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
   assert.equal(r4.ok, false); assert.equal(r4.status, 'source_unavailable');
 }
 
+{
+  // 8) Wave 1 tempo: centrálna konfigurácia 20/s s margin 1.0 = skutočných 20 požiadaviek/s
+  //    (žiadna 1,1× rezerva). Operátorský override desired 8/s je tvrdý strop aj pre naučené tempo.
+  const sim = world(path => /init-data\/portal/.test(path) ? catOf([['/futbal', 1]]) : page(0, false, 0),
+    {cfg: {nike_rps: 20, bookmakers_central: {effective_ceiling_rps: 20.0, initial_rps: 20.0, technical_max_rps: 20.0,
+      workers: 4, freshness_mode: 'legacy'}}});
+  const col = new NikeCollector(sim.d);
+  assert.equal(col.adaptive.margin, 1.0, 'centrálny režim: margin 1.0 – tempo 20/s je skutočných 20/s, nie 18,2/s');
+  assert.equal(col.adaptive.hard, 20.0, 'tvrdý strop z centrálnej konfigurácie');
+  // Explicitný margin centrálu rešpektuje.
+  const simM = world(() => page(0, false, 0),
+    {cfg: {nike_rps: 20, bookmakers_central: {effective_ceiling_rps: 20.0, initial_rps: 20.0, technical_max_rps: 20.0, margin: 1.2}}});
+  assert.equal(new NikeCollector(simM.d).adaptive.margin, 1.2, 'explicitný centrálny margin platí');
+  // Legacy režim (bez centrály): pôvodné správanie margin 1.1 sa nemení.
+  const simL = world(() => page(0, false, 0), {cfg: {nike_rps: 5}});
+  assert.equal(new NikeCollector(simL.d).adaptive.margin, 1.1, 'legacy fallback zachováva doterajšie 1.1');
+  // Operátorský override nad technikou je orezaný technikou; pod technikou je tvrdý.
+  const simHi = world(() => page(0, false, 0),
+    {cfg: {nike_rps: 20, bookmakers_central: {effective_ceiling_rps: 25.0, initial_rps: 20.0, technical_max_rps: 20.0}}});
+  assert.equal(new NikeCollector(simHi.d).adaptive.hard, 20.0, 'strop nad technikou sa oreže technikou');
+  const simLo = world(() => page(0, false, 0),
+    {cfg: {nike_rps: 20, bookmakers_central: {effective_ceiling_rps: 8.0, initial_rps: 4.0, technical_max_rps: 20.0}}});
+  const colLo = new NikeCollector(simLo.d);
+  assert.equal(colLo.adaptive.hard, 8.0, 'operátor želaný pokles pod technikou je tvrdý strop');
+  assert.equal(colLo.adaptive.initial, 4.0);
+  // Naučené tempo nad zníženým overrideom sa pri štarte oreže.
+  const simRe = world(() => page(0, false, 0),
+    {cfg: {nike_rps: 20, bookmakers_central: {effective_ceiling_rps: 6.0, initial_rps: 4.0, technical_max_rps: 20.0}},
+     state: {adaptive_rate: {current: 15.0, ceiling: 18.0, backoff: 0, strikes: 0, baseline: 0, adjustments: [], lastChange: 900}}});
+  const colRe = new NikeCollector(simRe.d);
+  assert.equal(colRe.adaptive.current <= 6.0, true, 'znížený override oreže uložené učenie: ' + colRe.adaptive.current);
+  assert.equal(colRe.adaptive.ceiling <= 6.0, true);
+  // Skutočné tempo 20/s: odstup štartov je 0,05 s (margin 1.0), nie 0,055 s (1,1× rezerva).
+  const simFast = world(path => /init-data\/portal/.test(path) ? catOf([['/futbal', 1]])
+      : /search\/portal/.test(path) ? page(0, false, 0) : page(1, false, 0),
+    {cfg: {nike_rps: 20, nike_round_sec: 10, nike_list_mode: 'date',
+      bookmakers_central: {effective_ceiling_rps: 20.0, initial_rps: 20.0, technical_max_rps: 20.0, workers: 4}}});
+  simFast.plan.wanted.nike = Array.from({length: 60}, (_, i) => String(9000 + i));
+  const colFast = new NikeCollector(simFast.d), t0f = simFast.t;
+  await colFast.run(() => simFast.t - t0f >= 30);
+  const gaps = simFast.calls.slice(1).map((x, i) => x.t - simFast.calls[i].t);
+  assert.ok(gaps.every(g => g >= 0.0499), 'odstup štartov 1/20 s pri plnom tempe: min ' + Math.min(...gaps).toFixed(4));
+  assert.ok(gaps.some(g => g < 0.054), 'žiadna skrytá 1,1× rezerva – tempo dosahuje skutočných 20/s: ' + Math.min(...gaps).toFixed(4));
+}
+
 console.log('nike: všetky testy prešli ✅ (vrátane Wave 1 v2)');

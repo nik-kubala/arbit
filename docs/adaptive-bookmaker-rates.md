@@ -6,6 +6,20 @@ Regulátor obmedzuje požiadavky jedného zdroja. Neexistuje spoločný RPS rozp
 
 Tabuľka uvádza odporúčaný štart a strop HTTP zberu (požiadavky/s), nie nameranú skutočnú priepustnosť ani nové povolenie. Pasívne feedy zámerne nemajú RPS regulátor. Pri súbehu viacerých procesov pre rovnakú stávkovku musí prevádzkovateľ pokryť schváleným rozpočtom aj súčet jednotlivých pruhov; lokálny regulátor nie je distribuovaný.
 
+**Pripravený PREMATCH profil `proxmox2`:** centrálne stropy Fortuna **20**, Niké **20**, Tipos **10**
+požiadaviek/s. Operátor dosvedčil oprávnenie na tieto objemy; nejde o nezávislé overenie ani o
+štart zberu. `/etc/surebet-server/wave2b-bookmakers.json` je nadradený legacy voľbám nižšie.
+Produkcia ponecháva LIVE pruhy vypnuté. Budúce SYNOTtip, Stake a Tipsport majú technickú
+rezervu 10/s, nie vyššie oprávnenie ani povolenie zberu.
+
+| PREMATCH producent | Nastavený štart (bez uloženého stavu) | Tvrdý strop | Max. paralelizmus |
+|---|---:|---:|---:|
+| Fortuna natívny | 4 | 20 | 8 |
+| Niké CDP | 3 | 20 | 8 |
+| Tipos natívny | 1 | 10 | 10 |
+
+### Legacy hodnoty bez centrálnej konfigurácie
+
 | Zdroj | Štart | Tvrdý strop | Doklad a hranica |
 |---|---:|---:|---|
 | Fortuna natívny PREMATCH | 4 | 4 | `FORTUNA_MIN_INTERVAL=0.25`; historický priemer 3,90/s pri rozpočte 4/s. Zachovať existujúci plánovač a paralelizmus. |
@@ -28,7 +42,9 @@ RPS sa týka požiadaviek, ktoré plánuje zberač. Samotné načítanie natívn
 
 V existujúcom `automat/prematch/config.json` používaj prefix `nike`, `stake`, `doxx`, `synottip`, `tipsport`, `chance`, `fortuna` alebo `tipos`. `${site}_rps` zostane východiskom a tvrdým stropom bez explicitného `${site}_hard_max_rps`; ten povoľuje len operátor podľa preukázaných podmienok zdroja. `${site}_initial_rps` určuje štart, `${site}_adaptive_ceiling_rps` počiatočný prevádzkový strop a `${site}_rate_window_sec` okno (60–3600 s, predvolene 900 s). Znížený konfiguračný strop oreže aj uložený stav; nulový tvrdý strop nevydá žiadne HTTP povolenie.
 
-Pre Niké platí aj nulový `nike_rps`, ak nemá explicitný tvrdý strop. `nike_technical_max_rps` je technický limit transportu, najviac 10/s. Bez dokladu o súhlase zostáva `nike_hard_max_rps=1`, aj keď je technický limit 10/s.
+Pre Niké bez centrálnej konfigurácie je predvolená rezerva `nike_margin=1.1`. Centrálna
+konfigurácia odvodí tvrdý strop z minima oprávnenia, želaného stropu a technického stropu.
+Pre schválené tempo Niké používa `margin=1.0`, teda pri 20/s minimálne 50 ms medzi štartmi.
 
 Pri reštarte má uložený `adaptive_rate.ceiling` prednosť pred konfiguračným `adaptive_ceiling_rps`.
 Naučené `current` ani `ceiling` sa zvýšením konfigurácie samy od seba nezvýšia. Horná hranica rastu aj

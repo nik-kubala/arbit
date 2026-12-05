@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import requests
 
@@ -554,6 +555,18 @@ def test_c7_central_bookmaker_config():
         except bookmaker_config.ConfigError:
             pass
 
+def test_disabled_native_serve_never_constructs_adapter():
+    from . import __main__ as cli
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = Path(td) / "bookmakers.json"
+        cfg.write_text(json.dumps({"schema": bookmaker_config.SCHEMA,
+                                   "bookmakers": {"tipos": {"enabled": False}}}))
+        with patch.dict("os.environ", {"SUREBET_BOOKMAKERS_CONFIG": str(cfg)}), \
+                patch.object(runtime, "runner", side_effect=AssertionError("disabled producer constructed")):
+            assert cli._serve("127.0.0.1", 0, "", ["tipos"]) == 2
+
+
 
 # ------------------------------------------------------------------ C13: Bookmaker deep links
 
@@ -660,6 +673,7 @@ def run() -> None:
     test_c5_worker_pool_and_out_of_order_merge()
     test_c6_adaptive_rate_vectors()
     test_c7_central_bookmaker_config()
+    test_disabled_native_serve_never_constructs_adapter()
     test_c13_deep_links()
     test_inspector_route_registry()
     print("ingestion.tests_shared_contracts: OK – 11 konformančných scenárov offline")

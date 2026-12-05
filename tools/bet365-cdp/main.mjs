@@ -19,6 +19,7 @@ import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
 import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, receiverBlocks} from './plan.mjs';
 import {rateDisabled} from './adaptive-rate.mjs';
 import {attachProxyAuth, resolveSiteProxy} from './proxy.mjs';
+import {automationSites, loadBookmakerConfig} from './bookmaker-config.mjs';
 const VERSION = 'cdp-1.10.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // Všetky zapisované súbory idú do SUREBET_DATA_DIR (na serveri mimo priečinka programu); bez nej ako doteraz vedľa programu.
@@ -46,8 +47,12 @@ function loadConfig() {
   if (!/^https?:\/\/[^\s]+$/.test(server) || !token) throw new Error('Chýba adresa servera alebo token (config.json). Spusti bet365-automat.command (Mac) alebo bet365-automat.cmd (Windows).');
   const port = Number(process.env.SUREBET_CDP_PORT || c.port) || 9222;
   // Čo má program zbierať: "sites": ["bet365", "nike"] v config.json (predvolene oboje).
-  const sites = (Array.isArray(c.sites) ? c.sites : String(process.env.SUREBET_SITES || 'bet365,nike').split(',')).map(x => String(x).trim().toLowerCase()).filter(Boolean);
-  return {server, token, name, sites, raw: c, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
+  const requested = (Array.isArray(c.sites) ? c.sites : String(process.env.SUREBET_SITES || 'bet365,nike').split(',')).map(x => String(x).trim().toLowerCase()).filter(Boolean);
+  const centralPath = process.env.SUREBET_BOOKMAKERS_CONFIG || c.bookmakers_config;
+  const central = centralPath ? loadBookmakerConfig({configPath: centralPath}).bookmakers : null;
+  if (central) c.bookmakers_config = centralPath;
+  const sites = automationSites(central, requested, name === 'prematch');
+  return {server, token, name, sites, central, raw: c, base: 'http://127.0.0.1:' + port, minGap: Math.min(60, Math.max(3, Number(c.min_gap_sec) || 4)),
     tabs: Math.min(4, Math.max(2, Number(c.tabs) || 4)),       // počet kariet: 2–4 (viac = vyššie riziko obmedzenia zo strany Bet365)
     // Pamäť Chrome: upratanie po každých gc_every návštevách karty (0 = vypnuté), výmena karty za novú každých recycle_min minút (0 = vypnuté).
     // Naživo 11. 11.: okno rastie ~250 MB za minútu, upratanie trvá ~0,7 s -> po každých 5 návštevách (pri 20 okno stihlo narásť na 1,3 GB).
@@ -94,7 +99,7 @@ const DENY = createDenialStore({file: path.join(DATA, 'denied.json'), now});
 // Počas ukončovania programu platí zákaz pre všetko – žiadna nová navigácia.
 let shuttingDown = false;
 const off = site => shuttingDown || GATE.off(site) || DENY.has(site) ||
-  (site !== 'bet365' && rateDisabled(cfg.raw, site === 'doxxbet' ? 'doxx' : site));
+  (!(site === 'nike' && cfg.central?.nike) && site !== 'bet365' && rateDisabled(cfg.raw, site === 'doxxbet' ? 'doxx' : site));
 const altStat = {fails: 0};      // spoločná pamäť všetkých kariet: darí sa otvárať alternatívne čiary ázijského handicapu?
 const stats = {done: 0, skipped: 0, verifies: 0, lists_done: 0, last_page_at: 0, lastSkip: '', lanes: {}, stop: '', connected: false};
 
@@ -199,7 +204,8 @@ function shutdown(why, code = 0) {
   if (ending) return ending;
   shuttingDown = true;
   say(why + ' – doručujem čakajúce hlásenia blokácie…');
-  ending = POSTER.flush(20).catch(() => {}).then(() => { say('Ukončené.'); process.exit(code); });
+  ending = Promise.allSettled([closeStoppedTabs(), POSTER.flush(20)])
+    .then(() => { say('Ukončené.'); process.exit(code); });
   return ending;
 }
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => shutdown('Ukončujem (' + sig + ')'));
@@ -252,6 +258,7 @@ async function loadPlan() {
   // Brána bez čerstvého plánu: zákaz pre všetky zberače. Ich `planOff` vidí len posledný plán – bez tohto by
   // starý plán ticho povoľoval zber stránok, ktoré brána medzitým mohla zakázať. Panelový režim sa nemení.
   if (!ok && GATE.gateway() && !GATE.ready()) plan = {...plan, disabled: [...new Set([...(Array.isArray(plan.disabled) ? plan.disabled : []), ...cfg.sites, 'bet365'])]};
+  void closeStoppedTabs();                        // zákaz zastaví aj natívne požiadavky otvorenej stránky
   return ok;
 }
 function runnerState(planner) {
@@ -280,6 +287,25 @@ const recycleTab = (name, old) => locked(() => recycleTabRaw(name, old));
 function siteKeyForTab(name) {
   return ['fast', 'lists', 'detail3', 'detail4'].includes(name) ? 'bet365' : String(name || '').toLowerCase();
 }
+let ownedTargets = {};
+if (cfg.central) {
+  try { ownedTargets = JSON.parse(fs.readFileSync(STATE, 'utf8'))?.tabs || {}; } catch (_) {}
+}
+const closingTargets = new Set();
+async function closeStoppedTabs() {
+  if (!cfg.central) return;
+  await Promise.all(Object.entries(ownedTargets).map(async ([name, id]) => {
+    const site = siteKeyForTab(name);
+    if (!id || closingTargets.has(id) || (cfg.sites.includes(site) && !off(site))) return;
+    closingTargets.add(id);
+    try {
+      await closeTab(cfg.base, id);
+      if (ownedTargets[name] === id) delete ownedTargets[name];
+    } catch (_) {
+      // Lokálne CDP môže byť pri štarte nedostupné; ďalší plán skúsi zavretie znova.
+    } finally { closingTargets.delete(id); }
+  }));
+}
 async function ownTabRaw(name) {
   let st = {};
   try { st = JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (_) {}
@@ -296,6 +322,7 @@ async function ownTabRaw(name) {
     st.routes = {...(st.routes || {}), [name]: proxySpec.effectiveRoute};
     fs.writeFileSync(STATE, JSON.stringify(st));
   }
+  if (cfg.central) ownedTargets[name] = t.id;
   const tab = new Tab(await new Session(t.webSocketDebuggerUrl).open());
   await tab.prepare();
   await attachProxyAuth(tab.s, proxySpec);
@@ -373,7 +400,8 @@ function collectorState(key) {
 // --- Niké: vlastná karta na nike.sk, požiadavky vykonáva stránka, plánuje ich tento program (nike.mjs).
 const nike = {collector: null, connected: false};
 async function nikeLoop() {
-  const d = {now, sleep, upload, plan: () => plan, say, cfg: cfg.raw, off: () => off('nike'), api, ...collectorState('nike')};
+  const d = {now, sleep, upload, plan: () => plan, say,
+    cfg: cfg.central ? {...cfg.raw, bookmakers_central: cfg.central.nike} : cfg.raw, off: () => off('nike'), api, ...collectorState('nike')};
   for (;;) {
     if (off('nike') || d.paused()) { await sleep(5000); continue; }
     let tab = null;
@@ -544,6 +572,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
 const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'chance.mjs', 'stake.mjs'].map(f => path.join(HERE, f));
+if (cfg.central) SELF.push(cfg.raw.bookmakers_config);
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
 // Zastavenie na diaľku: súbor stop.txt s obsahom „1“ -> program skončí (spúšťací súbor ho už znova nespustí).
@@ -579,7 +608,7 @@ async function main() {
   if (cfg.sites.includes('tipos')) tiposLoop();
   if (cfg.sites.includes('stake')) siteLoop(stake, 'stake', 'Stake', STAKE_HOME, StakeCollector);      // 13. 11. 2026: len prematch, len čo ponúkajú aj SK stávkovky
   // Synottip beží spolu s Tiposom (rovnaký zberač); vypnutie: "synottip": false v config.json. Samostatne: "synottip" v sites.
-  if (cfg.sites.includes('synottip') || (cfg.sites.includes('tipos') && cfg.raw.synottip !== false)) tiposLoop(TIPOS_SITES.synottip, synottip);
+  if (cfg.sites.includes('synottip') || (!cfg.central && cfg.sites.includes('tipos') && cfg.raw.synottip !== false)) tiposLoop(TIPOS_SITES.synottip, synottip);
   if (cfg.sites.includes('chance') && cfg.sites.includes('tipsport')) chanceLoop();
   if (cfg.standalone && b365) {
     // Stav nezávislého režimu (katalóg líg, kedy bola ktorá liga čítaná, známe zápasy) prežije reštart programu.

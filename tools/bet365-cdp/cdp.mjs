@@ -44,8 +44,8 @@ export async function newWindowTab(base, background = false, proxySpec = null) {
   return newTab(base);
 }
 export async function closeTab(base, id) {
-  const r = await fetch(base + '/json/close/' + encodeURIComponent(id));
-  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const r = await fetch(base + '/json/close/' + encodeURIComponent(id), {signal: AbortSignal.timeout(2000)});
+  if (!r.ok && r.status !== 404) throw new Error('HTTP ' + r.status);
 }
 
 export class Session {

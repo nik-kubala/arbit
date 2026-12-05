@@ -104,25 +104,37 @@ export class NikeCollector {
     return {rps: c.nike_rps, roundSec: c.nike_round_sec, hours: c.nike_hours, tech: c.nike_technical_max_rps,
       workers: c.nike_workers, listMode: c.nike_list_mode, listIntervalSec: c.nike_list_interval_sec,
       freshnessMode: c.freshness_mode, candidateTtlSec: c.candidate_ttl_sec,
-      authEvery: c.nike_authoritative_every, bookmakersConfig: c.bookmakers_config};
+      authEvery: c.nike_authoritative_every, bookmakersConfig: c.bookmakers_config, bookmakersCentral: c.bookmakers_central};
   }
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> odpoveď /api/ingest-wanted, say(...), cfg, load(), save(obj), api?}
   constructor(d) {
     this.d = d;
     const c = this.opts(d.cfg || {});
     let central = null;
-    if (this.site === 'nike' && c.bookmakersConfig) {
-      try {
-        const loaded = loadBookmakerConfig({configPath: c.bookmakersConfig, legacyCfg: d.cfg || {}});
-        central = loaded.bookmakers?.nike || null;
-      } catch (_) { central = null; }
+    if (this.site === 'nike') {
+      // `bookmakers_central` = už vyhodnotená efektívna položka z main.mjs (žiadny druhý load súboru);
+      // `bookmakers_config` cesta ostáva spätná kompatibilita pre priame spustenie.
+      if (c.bookmakersCentral && typeof c.bookmakersCentral === 'object') central = c.bookmakersCentral;
+      else if (c.bookmakersConfig) {
+        try {
+          const loaded = loadBookmakerConfig({configPath: c.bookmakersConfig, legacyCfg: d.cfg || {}});
+          central = loaded.bookmakers?.nike || null;
+        } catch (_) { central = null; }
+      }
     }
     const cfgnum = (v, fallback) => v === null || v === undefined || !Number.isFinite(Number(v)) ? fallback : Number(v);
     const legacy = this.site === 'nike'
       ? cfgnum(c.rps, central?.effective_ceiling_rps ?? 1)
       : Math.min(this.maxRps, Math.max(0.2, Number(c.rps) || 1));
     const technical = Math.min(this.maxRps, Math.max(0, cfgnum(c.tech, central?.technical_max_rps ?? this.maxRps)));
-    this.adaptive = new AdaptiveRate(d, this.rateKey, legacy, 1.1, technical, false, this.minCap);
+    // Centrálny režim: tempo je pravdivé (margin 1.0 pri 20/s = 20 požiadaviek/s); explicitný margin má prednosť.
+    // Legacy režim bez centrály zachováva pôvodnú 1,1× rezervu.
+    const margin = Math.max(1.0, cfgnum(cfgnum(central?.margin, NaN), cfgnum(d.cfg?.nike_margin, central ? 1.0 : 1.1)));
+    this.adaptive = new AdaptiveRate(
+      {...d, cfg: {...(d.cfg || {}),
+        nike_initial_rps: cfgnum(d.cfg?.nike_initial_rps, central?.initial_rps ?? NaN),
+        nike_hard_max_rps: cfgnum(d.cfg?.nike_hard_max_rps, central?.effective_ceiling_rps ?? NaN)}},
+      this.rateKey, legacy, margin, technical, false, this.minCap);
     this.roundSec = Math.max(5, Number(c.roundSec) || 10);
     this.hours = Math.min(168, Math.max(6, Number(c.hours) || 32));
     this.freshnessMode = c.freshnessMode || (central?.freshness_mode) || 'legacy';

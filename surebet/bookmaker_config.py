@@ -309,6 +309,29 @@ class BookmakerConfigSet:
             raise KeyError(f"Neznámy bookmaker {key!r}")
         return self.bookmakers[key]
 
+    def permits(self, key: str) -> bool:
+        """Centrálna voľba je veto aj pre explicitný štart; legacy režim ostáva bez zmeny."""
+        key = "tipsport" if key == "tipsport-live" else key
+        book = self.bookmakers.get(key)
+        return self.authoritative_source == "legacy_fallback" or (book is not None and book.enabled)
+
+    def disabled_keys(self) -> set[str]:
+        return {key for key in self.bookmakers if not self.permits(key)}
+
+
+def _check_enabled(argv: list[str]) -> int:
+    if len(argv) not in (1, 2):
+        return 2
+    try:
+        cfg = load_bookmaker_config(argv[0])
+    except ConfigError as exc:
+        print(exc)
+        return 2
+    if len(argv) == 2 and not cfg.permits(argv[1]):
+        print(f"{argv[1]}: disabled (bookmakers.json)")
+        return 1
+    return 0
+
 
 _DEPRECATED_RATE_ENVS = (
     "FORTUNA_INITIAL_RPS", "FORTUNA_ADAPTIVE_CEILING_RPS", "FORTUNA_HARD_MAX_RPS",
@@ -397,7 +420,7 @@ def load_bookmaker_config(path: str | Path | None = None, *,
         if key not in budgets:
             raise ConfigError(f"{cfg_path}: bookmaker {key!r} chýba v source_budgets.json")
         auth = budgets[key]
-        entry_raw = books_raw.get(key) or {}
+        entry_raw = books_raw.get(key, {})
         if not isinstance(entry_raw, Mapping):
             raise ConfigError(f"{cfg_path}: bookmakers.{key} musí byť objekt")
         unknown_bk = set(entry_raw.keys()) - ALLOWED_BOOK_KEYS
@@ -406,7 +429,9 @@ def load_bookmaker_config(path: str | Path | None = None, *,
 
         merged = _deep_merge(defaults, entry_raw)
         freshness = _build_freshness(merged.get("freshness") or {})
-        enabled = bool(entry_raw.get("enabled", auth.active_restriction is None))
+        enabled = entry_raw.get("enabled", key in books_raw and auth.active_restriction is None)
+        if not isinstance(enabled, bool):
+            raise ConfigError(f"bookmakers.{key}.enabled musí byť boolean")
         mode = str(entry_raw.get("mode") or ("native" if key in ("fortuna", "tipos") else "cdp"))
         desired = _num(entry_raw.get("desired_max_rps", auth.legacy_operating_rps),
                        f"bookmakers.{key}.desired_max_rps", allow_none=True, min_val=0.05)
@@ -478,3 +503,9 @@ def load_bookmaker_config(path: str | Path | None = None, *,
         bookmakers=out_books,
         warnings=tuple(warnings),
     )
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(_check_enabled(sys.argv[1:]))

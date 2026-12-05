@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
 
 import requests
 
@@ -899,6 +901,37 @@ def test_ops_monitor() -> None:
     os.unlink(host_file)
 
 
+def test_central_bookmaker_states():
+    from .ops import OpsMonitor
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg, host, sites = (Path(tmp) / name for name in ("config.json", "host.json", "sites.json"))
+        cfg.write_text(json.dumps({"schema": "surebet-bookmakers-config/1", "bookmakers": {
+            key: {"enabled": on} for key, on in
+            (("fortuna", True), ("nike", True), ("tipos", True), ("synottip", True), ("stake", False))
+        }}))
+        host.write_text(json.dumps({"schema": "surebet-host-status/1", "at": clock(),
+                                    "units": {"surebet-server-tipos.service": {"active": "inactive"}}}))
+        sites.write_text(json.dumps({"version": 1, "sites": {"synottip": {"state": "auth_required"},
+                                                            "stake": {"state": "enabled"}}}))
+        dev = DevSource(clock)
+        for book in ("FortunaSK", "Stake"):
+            dev.publish(book, "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
+        ep = Endpoint(DEV, "test")
+        with patch.dict(os.environ, {"SUREBET_BOOKMAKERS_CONFIG": str(cfg),
+                                     "SUREBET_SITE_STATES_FILE": str(sites)}):
+            hub = _mkhub([ep], {}, clock=clock, http=_HTTP({DEV: dev}))
+        hub.ops = OpsMonitor([], str(host), clock)
+        hub.poll(ep)
+        rows = hub.ops_view()["bookmaker_states"]
+        assert {k: v["state"] for k, v in rows.items() if k in
+                ("fortuna", "nike", "tipos", "synottip", "stake")} == {
+            "fortuna": "healthy", "nike": "unavailable", "tipos": "stopped",
+            "synottip": "blocked", "stake": "disabled"}
+        assert all(book != "Stake" for book, _ in ep.listed)
+
+
 def test_ingesting_and_last_batch() -> None:
     """`ingesting` = použiteľný zdroj a aspoň jeden práve platný kurz (nie len prijaté zápasy/heartbeat);
     `last_batch` je čas poslednej dávky práve toho zdroja, nie celej stávkovky."""
@@ -1426,6 +1459,7 @@ def run() -> None:
         test_producer_conflicts()
         test_producer_identity()
         test_ops_monitor()
+        test_central_bookmaker_states()
         test_rate_metrics()
         test_ingesting_and_last_batch()
         test_ops_redaction()

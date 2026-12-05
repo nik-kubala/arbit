@@ -87,6 +87,13 @@ def _status(path: Path, as_json: bool) -> int:
 
 
 def _serve(host: str, port: int, token: str, keys: list[str]) -> int:
+    from ..bookmaker_config import load_bookmaker_config
+
+    central = load_bookmaker_config()
+    disabled = [key for key in keys if not central.permits(key)]
+    if disabled:
+        print(f"Vypnuté v bookmakers.json: {', '.join(disabled)}")
+        keys = [key for key in keys if key not in disabled]
     if not keys:
         print("BOOKMAKERS je prázdne – nie je čo zbierať.")
         return 2

@@ -25,12 +25,12 @@
     "tipos": {
       "bookmaker": "Tipos",
       "migration_scope": "wave1_offline",
-      "authorization_kind": "bulk_conservative_offline",
-      "authorization_note": "Osobitný konzervatívny bulk strop pre veľké nekomprimované WCF odpovede (~5 MB/strana). Aktuálne ACCESS-STOP (302 -> offline.etipos.sk) — výlučne offline, kým operátor nenakonfiguruje schválenú proxy a nevykoná manuálnu obnovu.",
+      "authorization_kind": "operator_attested_proxy_authorized",
+      "authorization_note": "Operátor dosvedčil oprávnenie poskytovateľa Tipos na 10 požiadaviek/s cez existujúcu proxy (operator-attested m00520, nezávisle neoverené). Veľké nekomprimované WCF odpovede (~5 MB/strana) si vyžadujú rozumné dávkovanie aj v rámci povoleného objemu. Aktuálne ACCESS-STOP (302 -> offline.etipos.sk): vyššie tempo je aktívne až po nakonfigurovaní schválenej proxy, manuálnej obnove a centrálnom povolení – ACCESS-STOP marker ostáva vždy nadradený.",
       "proxy_authorization_kind": "operator_attested_proxy_authorized",
       "proxy_authorization_note": "Operátorom poskytnuté e-mailové oprávnenie od Tiposu na zamýšľaný prístup cez proxy (zaznamenané ako operator-provided, e-mail nebol nezávisle skontrolovaný; ACCESS-STOP a ochrany proti odmietnutiu prístupu ostávajú zachované až do konfigurácie schválenej proxy a manuálnej obnovy).",
-      "authorized_max_rps": 2.0,
-      "technical_max_rps": 2.0,
+      "authorized_max_rps": 10.0,
+      "technical_max_rps": 10.0,
       "legacy_operating_rps": 1.0,
       "active_restriction": "ACCESS-STOP"
     },
@@ -50,7 +50,7 @@
       "authorization_kind": "documented_internal_budget",
       "authorization_note": "Ponechané v pôvodnom režime (migrácia v ďalšej iterácii).",
       "authorized_max_rps": 1.0,
-      "technical_max_rps": 5.0,
+      "technical_max_rps": 10.0,
       "legacy_operating_rps": 1.0,
       "active_restriction": null
     },
@@ -70,7 +70,7 @@
       "authorization_kind": "access_restricted",
       "authorization_note": "Zdroj obmedzený (429); nemigruje sa a neoveruje sa v tejto iterácii.",
       "authorized_max_rps": 1.0,
-      "technical_max_rps": 1.0,
+      "technical_max_rps": 10.0,
       "legacy_operating_rps": 1.0,
       "active_restriction": "rate_limited_429"
     },

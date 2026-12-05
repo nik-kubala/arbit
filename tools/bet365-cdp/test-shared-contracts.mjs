@@ -7,7 +7,7 @@ import {fileURLToPath} from 'node:url';
 
 import {AdaptiveRate} from './adaptive-rate.mjs';
 import {classifyResponseStatus, reportBlocked} from './blocked.mjs';
-import {CONFIG_SCHEMA, loadBookmakerConfig, toAdaptiveCfg} from './bookmaker-config.mjs';
+import {automationSites, CONFIG_SCHEMA, loadBookmakerConfig, toAdaptiveCfg} from './bookmaker-config.mjs';
 import {overlapSnapshot, overlapTier, priorityScore} from './overlap.mjs';
 import {createVerifyPoller} from './plan.mjs';
 import {createWorkerPool} from './pool.mjs';
@@ -74,6 +74,9 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
       defaults: {freshness: {prematch_policy_mode: 'unified_300s', candidate_ttl_sec: 300}},
       bookmakers: {
         nike: {enabled: true, desired_max_rps: 20, initial_rps: 6, workers: 6},
+        synottip: {enabled: true, mode: 'cdp'},
+        stake: {enabled: false, mode: 'cdp'},
+        tipos: {enabled: true, mode: 'native'},
       },
     }));
     const loaded = loadBookmakerConfig({configPath: cfgFile});
@@ -83,6 +86,8 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
     assert.equal(loaded.bookmakers.nike.workers, 6);
     assert.equal(loaded.bookmakers.nike.freshness_mode, 'unified_300s');
     assert.equal(toAdaptiveCfg(loaded.bookmakers.nike).nike_hard_max_rps, 20);
+    assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'tipos'], true), ['nike', 'synottip']);
+    assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'synottip'], false), ['synottip']);
 
     // Fail-closed na inline proxy heslo
     const badFile = path.join(tmp, 'bad.json');

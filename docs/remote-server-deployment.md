@@ -216,6 +216,14 @@ Počas aktívneho zberu nepouži `deploy` ani `activate`; tie prepínajú vydani
   prevzala (`accepted`/`site_disabled` v odpovedi `__surebet_blocked`), teda operátor cez
   `surebetctl resume <stránka>`. Neprevzaté hlásenie zákaz neruší ani keď stránka v `disabled` je –
   hlásenie sa doručuje ďalej a zber sa bez vedomia brány neobnoví.
+- `SUREBET_BOOKMAKERS_CONFIG`: bez neho platí pôvodné rozdelenie rolí. S ním chýbajúci záznam alebo
+  `enabled: false` vypína zdroj aj pri explicitnom štarte. Brána a PREMATCH automat odvodia stránky
+  z povolených CDP zdrojov; Fortuna a Tipos ostávajú natívne. Perzistentné odmietnutie má stále veto.
+  Konfigurácia sa číta pri štarte: najprv zastav dotknuté služby, zmeň spoločný súbor a pri najbližšom
+  schválenom štarte použi rovnakú cestu pre všetky roly. `sources.conf` je inventár jednotiek a exportov,
+  nie výnimka z `enabled`. `surebetctl enable` zdroj zakázaný v centrále nezapne.
+  Inspector ukáže samostatne `disabled`, `blocked`, `stopped`, `unavailable`, `healthy`; blokáciu vie
+  zobraziť aj z `SUREBET_SITE_STATES_FILE`, keď brána nebeží.
 - **Plán nemá kruhovú závislosť.** Brána vydá platný plán (`at` + `disabled`) hneď po štarte, aj bez
   jediného zachyteného kurzu a bez scannera; `wanted`/`hot` sú len doplnok k vlastnému objavovaniu zberača
   (zoznamy športov sa čítajú bez plánu, detaily sa doplnia, keď zoznamy pribudnú). Scanner a Inspector

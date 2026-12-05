@@ -1387,6 +1387,8 @@ def run():
     # Wave 2B end-to-end revalidácia, Incorrect match + XLSX, 3-stavový settlement, ROI>=20%, proxy, výpadky
     from .wave2b_integration_tests import run as run_wave2b_integration
     run_wave2b_integration()
+    from .rate_activation_tests import run as run_rate_activation
+    run_rate_activation()
     print("Všetky testy prešli ✅")
 
 if __name__ == "__main__":

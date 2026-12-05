@@ -25,15 +25,17 @@ import time
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
 
 import requests
 
 from .. import config
+from ..bookmaker_config import load_bookmaker_config
 from ..arbitrage import BOOK_FAMILY
 from ..ingestion import bridge, coverage, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
-from ..ingestion.store import Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
+from ..ingestion.store import REJECTED, Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
 from . import bandwidth
 from . import rates as rate_metrics
@@ -192,21 +194,26 @@ def endpoints_from_config(extra: list[str] = ()) -> list[Endpoint]:
     token = config.INGEST_REMOTE_TOKEN
     for url in extra:
         out.setdefault(url.rstrip("/"), Endpoint(url.rstrip("/"), "--export", token))
-    for key in config.BOOKMAKERS:
+    central = load_bookmaker_config()
+    keys = [key for key in config.BOOKMAKERS if central.permits(key)]
+    for key in keys:
         for url in _split_remote(config.INGEST_REMOTE.get(key, "")):
             out.setdefault(url, Endpoint(url, f"INGEST_REMOTE {key}", token))
     # prázdna hodnota (napr. `fortuna=`) je to isté ako chýbajúca: kľúč bez exportu nemá zmysel
-    if any(not _split_remote(config.INGEST_REMOTE.get(k, "")) for k in config.BOOKMAKERS):
+    if any(not _split_remote(config.INGEST_REMOTE.get(k, "")) for k in keys):
         url = f"http://127.0.0.1:{config.INGEST_PORT}"
         out.setdefault(url, Endpoint(url, "INGEST_PORT (scanner INGEST_SERVE=1 / ingestion serve)", token))
     return list(out.values())
 
 
-def enabled_from_config() -> dict[str, BookmakerInfo]:
-    """bookmaker -> info pre kľúče z BOOKMAKERS. Neznámy kľúč (adaptér z inej vetvy) dostane identitu z názvu."""
+def enabled_from_config(*, central_only: bool = False) -> dict[str, BookmakerInfo]:
+    """Centrálne povolené zdroje, alebo výber legacy z BOOKMAKERS."""
     known = registry.infos()
+    central = load_bookmaker_config()
     out = {}
-    for key in config.BOOKMAKERS:
+    keys = ([key for key in central.bookmakers if central.permits(key)]
+            if central.authoritative_source == "bookmakers.json" else [] if central_only else config.BOOKMAKERS)
+    for key in keys:
         info = known.get(key) or BookmakerInfo(key, key, key, "")
         out[info.bookmaker] = info
     return out
@@ -255,6 +262,11 @@ class Hub:
         self.ops = ops                                   # OpsMonitor (--ops/--host-status), ak je zapnutý
         self._ops_exports = ops_exports or {}
         self.endpoints, self.enabled, self._clock = endpoints, enabled, clock
+        self._bookmaker_config = load_bookmaker_config()
+        self._disabled_books = {self._bookmaker_config.get(key).bookmaker
+                                for key in self._bookmaker_config.disabled_keys()}
+        state_file = os.environ.get("SUREBET_SITE_STATES_FILE")
+        self._site_states_file = Path(state_file) if state_file else None
         self.cli_families = dict(families or {})       # --family BK=RODINA (autoritatívne, ako register)
         self.fleet = None                               # príjem od producentov (Fleet), ak je zapnutý
         self.processing_extra = None                    # ploché metriky arbitráže A/B do quality.resources.processing
@@ -489,7 +501,7 @@ class Hub:
         mine, dupes = [], set()
         for s in listed:
             pair = (str(s.get("bookmaker") or ""), str(s.get("source") or "")) if isinstance(s, dict) else ("", "")
-            if not all(pair):
+            if not all(pair) or pair[0] in self._disabled_books:
                 continue
             with self._lock:
                 owner = self._owner.setdefault(pair, ep)
@@ -562,6 +574,8 @@ class Hub:
     def push(self, bookmaker: str, stream: str, data: dict, size: int = 0, arrived: float | None = None) -> Applied:
         """Dávka producenta pod menom prúdu `server/inštancia/zdroj`. Epoch/seq/after ostávajú natívne;
         nečitateľná dávka = odmietnutá (prúd čaká na snapshot), presne ako pri čítaní exportu."""
+        if bookmaker in self._disabled_books:
+            return Applied(REJECTED, "disabled (bookmakers.json)")
         ln = self.lane(bookmaker)
         try:
             b = from_json({**data, "bookmaker": bookmaker, "source": stream})
@@ -934,6 +948,40 @@ class Hub:
         """Host monitor pre `GET /api/host` – len čítanie súboru, žiadne počítanie zápasov."""
         return self.ops.host() if self.ops is not None else {"configured": False, "host": None, "error": None}
 
+    def _bookmaker_states(self, now, host, collectors, modes):
+        if self._bookmaker_config.authoritative_source != "bookmakers.json":
+            return {}
+        saved = {}
+        if self._site_states_file:
+            try:
+                body = json.loads(self._site_states_file.read_text(encoding="utf-8"))
+                if body.get("version") == 1 and isinstance(body.get("sites"), dict):
+                    saved = body["sites"]
+            except (OSError, ValueError, AttributeError):
+                pass  # nedostupný stav nie je dôkaz zdravia
+        h = host.get("host") or {}
+        units = (h.get("units") or {}) if 0 <= now - (h.get("at") or 0) <= 45 else {}
+        global_stop = (units.get("surebet-server-collection-guard.service") or {}).get("active") in (
+            "inactive", "failed", "deactivating")
+        sites = {row["site"]: row for row in collectors if row.get("site")}
+        healthy = {row["bookmaker"] for row in modes.values() if row.get("ingesting")}
+        files = dict(self.ops.ops_files) if self.ops is not None else {}
+        out = {}
+        for key, book in self._bookmaker_config.bookmakers.items():
+            site = sites.get(key) or saved.get(key) or {}
+            access = site.get("state") if isinstance(site, dict) else None
+            if key in files and Path(files[key]).with_name("ACCESS-STOP").is_file():
+                access = "access_stop"
+            blocked = access in ("access_stop", "denied", "rate_limited", "auth_required", "challenge")
+            unit_key = key if book.mode == "native" else "automat@prematch"
+            unit = (units.get(f"surebet-server-{unit_key}.service") or {}).get("active")
+            stopped = global_stop or unit in ("inactive", "failed", "deactivating")
+            state = ("disabled" if not book.enabled else "blocked" if blocked else "stopped" if stopped else
+                     "healthy" if book.bookmaker in healthy else "unavailable")
+            out[key] = {"bookmaker": book.bookmaker, "enabled": book.enabled, "state": state,
+                        "access_state": access if blocked else None}
+        return out
+
     def _sample_ops(self, now, record=False):
         start, cpu = time.perf_counter(), time.thread_time()
         rows = self.ops.snapshot() if self.ops is not None else []
@@ -1025,6 +1073,7 @@ class Hub:
             except (OSError, ValueError, sqlite3.Error):
                 log.exception("Nepodarilo sa zapísať históriu prenosu dát")
         return {"now": now, "ops": rows, "host": host, "collectors": collectors,
+                "bookmaker_states": self._bookmaker_states(now, host, collectors, modes),
                 "bookmakers": sorted(ln.bookmaker for ln in lanes), "modes": modes,
                 "conflicts": conflicts, "ingestion": ingestion, "rates": entries, "quality": report}
 
@@ -1041,7 +1090,9 @@ class Hub:
         if not self._started:
             return self._sample_ops(now)
         if self._quality_sample is None:
-            return {"now": now, "modes": {}, "collectors": [], "host": self.host_view(), "quality": None,
+            host = self.host_view()
+            return {"now": now, "modes": {}, "collectors": [], "host": host, "quality": None,
+                    "bookmaker_states": self._bookmaker_states(now, host, [], {}),
                     "rates": rate_metrics.collect(self.ops.snapshot() if self.ops is not None else [], now),
                     "bookmakers": [], "conflicts": [], "ops": [], "ingestion": {"now": now, "per_source": {}}}
         report = self._quality_sample
@@ -1072,7 +1123,9 @@ class Hub:
                         if stale_sample or not (st := live.get((r["bookmaker"], r["source"]))) or not st.available
                         else r for r in q["rows"]]
         rows = self.ops.snapshot() if self.ops is not None else []
-        return {**report, "now": now, "host": self.host_view(), "modes": modes,
+        host = self.host_view()
+        return {**report, "now": now, "host": host, "modes": modes,
+                "bookmaker_states": self._bookmaker_states(now, host, report["collectors"], modes),
                 "quality": {**q, "rows": quality_rows},
                 "rates": rate_metrics.collect(rows, now, config.BOOKMAKERS, passive_sources=passive)}
 

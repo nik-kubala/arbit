@@ -589,11 +589,16 @@ def build(*, bookmaker_config: BookmakerEffectiveConfig | None = None,
         from ...fortuna.live import FortunaLive, LiveSync
 
         lworkers = max(1, config.FORTUNA_LIVE_SNAPSHOT_WORKERS)
+        # Operátor želaný strop platí naprieč pruhmi: ani LIVE nesmie prekročiť effektívny strop zdroja.
+        live_hard = config.FORTUNA_LIVE_HARD_MAX_RPS
+        if use_central and bcfg is not None and bcfg.effective_ceiling_rps is not None:
+            live_hard = (min(live_hard, bcfg.effective_ceiling_rps) if live_hard is not None
+                         else bcfg.effective_ceiling_rps)
         lhttp = FortunaHTTP(config.FORTUNA_API_BASE, config.FORTUNA_LIVE_MIN_INTERVAL, lane="live",
                             max_in_flight=lworkers,
                             rate_initial_rps=config.FORTUNA_LIVE_INITIAL_RPS,
                             rate_adaptive_ceiling_rps=config.FORTUNA_LIVE_ADAPTIVE_CEILING_RPS,
-                            rate_hard_max_rps=config.FORTUNA_LIVE_HARD_MAX_RPS,
+                            rate_hard_max_rps=live_hard,
                             rate_window_sec=config.FORTUNA_LIVE_RATE_WINDOW_SEC,
                             rate_state=config.FORTUNA_RATE_STATE)
         sports = sport_ids(config.FORTUNA_LIVE_SPORTS)

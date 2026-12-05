@@ -605,9 +605,30 @@ def test_nike_gateway_applies_configured_candidate_ttl() -> None:
         assert gw.status()["sites"]["nike"]["package"]["candidate_ttl_sec"] == 300
 
 
+def test_central_enablement_owns_plan() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "bookmakers.json"
+        cfg.write_text(json.dumps({
+            "schema": "surebet-bookmakers-config/1",
+            "bookmakers": {"nike": {"enabled": False}, "synottip": {"enabled": True},
+                           "tipos": {"enabled": True}},
+        }))
+        with patch.dict(os.environ, {"SUREBET_BOOKMAKERS_CONFIG": str(cfg)}):
+            gw = Gateway(["nike"], tmp, clock=_Clock(), lock_dir="")
+        gw.states.set("nike", "enabled", "starý stav", "operator")
+        plan = gw.plan()
+        assert plan["sites"] == ["synottip"], plan
+        assert {"nike", "tipos", "stake", "tipsport"} <= set(plan["disabled"]), plan
+        assert gw.status()["sites"]["nike"]["state"] == "disabled"
+        gw.states.set("synottip", "auth_required", "401", "automat")
+        assert gw.plan()["sites"] == []
+        assert gw.status()["sites"]["synottip"]["state"] == "auth_required"
+
+
 def run() -> None:
     test_routing_and_export()
     test_nike_gateway_applies_configured_candidate_ttl()
+    test_central_enablement_owns_plan()
     test_status_uses_observation_time()
     test_traffic_marker()
     test_blocked_persists_and_operator_wins()

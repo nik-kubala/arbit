@@ -266,7 +266,9 @@ def build_providers(demo: bool, once: bool = False):
         from .providers.demo import DemoSourceA, DemoSourceB
         return [DemoSourceA(), DemoSourceB()]
     from .ingestion import registry, runtime
-    owned = registry.replaced(config.BOOKMAKERS)   # staršie zdroje stávkovky, ktorú dodáva adaptér z BOOKMAKERS
+    from .bookmaker_config import load_bookmaker_config
+    disabled = load_bookmaker_config().disabled_keys()
+    owned = registry.replaced(set(config.BOOKMAKERS) | (disabled & registry.infos().keys()))
     providers = []
     if config.BET365_CHROME_HYBRID and "pulsescore:bet365" not in owned and (
             "extension" not in config.PROVIDERS or not config.PULSESCORE_KEY
@@ -284,7 +286,7 @@ def build_providers(demo: bool, once: bool = False):
                 ps_books.append(_b)
     if config.HYBRID_ENABLED:
         ps_real = list(ps_books)
-    if "tipsport" in config.PROVIDERS:
+    if "tipsport" in config.PROVIDERS and "tipsport" not in disabled:
         from .providers.tipsport import Tipsport
         providers.append(Tipsport())
     if "extension" in config.PROVIDERS:          # kurzy z Chrome rozšírenia (Fortuna, Niké, DOXXbet)
@@ -303,7 +305,7 @@ def build_providers(demo: bool, once: bool = False):
         if config.STAKE_FEED and "stake" not in extension_books:
             extension_books.append("stake")      # 13. 11. 2026: Stake zo samostatného zberača (tipy len súkromne)
         for book in extension_books:
-            if f"ext:{book}" in owned:
+            if book in disabled or f"ext:{book}" in owned:
                 log.info("Chrome zdroj %s preskočený – stávkovku dodáva adaptér z BOOKMAKERS", book)
                 continue
             if config.PULSESCORE_KEY and not config.HYBRID_ENABLED and (
@@ -333,7 +335,7 @@ def build_providers(demo: bool, once: bool = False):
     if not ps_on:
         ps_books = []
         log.info("PulseScore vypnutý (PULSESCORE_OFF=1) – zdroje PulseScore sa nesťahujú")
-    if ps_on and ("pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED or config.HYBRID_SHADOW):
+    if ps_on and "tipsport" not in disabled and ("pulsescore" in config.PROVIDERS or config.HYBRID_ENABLED or config.HYBRID_SHADOW):
         if not config.PULSESCORE_KEY:
             raise SystemExit("Chýba PULSESCORE_KEY v .env.")
         from .providers.pulsescore import PulseScoreBook, PulseScoreTipsport
@@ -370,7 +372,7 @@ def build_providers(demo: bool, once: bool = False):
     if ps_books and config.PULSESCORE_KEY:
         from .providers.pulsescore import PulseScoreBook
         for book in ps_books:
-            if f"pulsescore:{book}" in owned:
+            if book in disabled or f"pulsescore:{book}" in owned:
                 log.info("PulseScore %s preskočený – stávkovku dodáva adaptér z BOOKMAKERS", book)
                 continue
             _mkt = book in config.MARKET_FETCH
@@ -407,7 +409,9 @@ def build_live_providers(once: bool = False):
     if not config.LIVE_ENABLED:
         return []
     from .ingestion import registry, runtime
-    owned = registry.replaced(config.BOOKMAKERS)
+    from .bookmaker_config import load_bookmaker_config
+    disabled = load_bookmaker_config().disabled_keys()
+    owned = registry.replaced(set(config.BOOKMAKERS) | (disabled & registry.infos().keys()))
     providers = []
     if config.TIPSPORT_SK_LIVE and "provider:tipsport-sk-live" in owned:
         log.info("Starý zdroj Tipsport SK LIVE preskočený – stávkovku dodáva adaptér z BOOKMAKERS")
@@ -419,18 +423,20 @@ def build_live_providers(once: bool = False):
             import websocket  # noqa: F401 – WebSocket = čerstvé dáta každú sekundu
             from .providers.live_ws import Bet365LiveWS, BookLiveWS, TipsportLiveWS
             log.info("LIVE cez WebSocket")
-            books = [b for b in config.LIVE_BOOKS if f"pulsescore:{b}" not in owned]
+            books = [b for b in config.LIVE_BOOKS if b not in disabled and f"pulsescore:{b}" not in owned]
             if len(books) != len(config.LIVE_BOOKS):
                 log.info("LIVE_BOOKS: %s preskočené – stávkovku dodáva adaptér z BOOKMAKERS",
                          ", ".join(b for b in config.LIVE_BOOKS if b not in books))
-            providers.append(TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS))
+            if "tipsport" not in disabled:
+                providers.append(TipsportLiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS))
             if "pulsescore:bet365" not in owned:
                 providers.append(Bet365LiveWS(config.PULSESCORE_KEY, config.LIVE_SPORTS))
             providers += [BookLiveWS(config.PULSESCORE_KEY, b, config.LIVE_SPORTS) for b in books]
         except ImportError:
             log.warning("Chýba balík websocket-client – LIVE ide cez pomalšie REST API")
             from .providers.live import Bet365Live, TipsportLive
-            providers.append(TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS))
+            if "tipsport" not in disabled:
+                providers.append(TipsportLive(config.PULSESCORE_KEY, config.LIVE_SPORTS))
             if "pulsescore:bet365" not in owned:
                 providers.append(Bet365Live(config.PULSESCORE_KEY, config.LIVE_SPORTS))
     # posledné: pri zlúčení má prednosť skóre z ostatných zdrojov (adaptér ho nemusí mať pre každý šport)

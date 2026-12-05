@@ -40,8 +40,8 @@ ERROR_PAUSE_SEC = 10.0
 PAGE = 100                 # predvolená bezpečná veľkosť stránky (100..300 otestovateľné; živý limit neoverený)
 FAST_CYCLE_SEC = 45.0      # rýchla vrstva (dynamické GameIds z mapping.RULES); plný prechod beží s cyklom `cycle_sec`
 MAX_FAST_PER_FULL = 4      # ochrana proti vyhladovaniu plného prechodu (max. N rýchlych cyklov medzi plnými)
-DEFAULT_WORKERS = 1        # konzervatívna východisková súbežnosť pre bulk endpoint (strop technicky 2)
-MAX_WORKERS_TECHNICAL = 2
+DEFAULT_WORKERS = 1        # konzervatívny legacy štart pre bulk endpoint
+MAX_WORKERS_TECHNICAL = 10
 LIVE_GAP = "SignalR detail nie je zapojený: LIVE zoznam nesie len hlavné trhy"
 SUBSCRIBE, UNSUBSCRIBE, COUNT = "subscribeToEventDetail", "unsubscribeFromEventDetail", "subscribeToLiveEventsCount"
 HUB_LIST_SEC = 15.0        # zoznam, keď detail pokrýva všetky zápasy (už len objavovanie nových a skončených)
@@ -353,7 +353,7 @@ class TiposAdapter(Adapter):
         sel = list(assessment.selected_ids)
         return [s for s in sel if s in prioritized] + [s for s in sel if s not in prioritized]
     def _run_sports(self, sports: list[str], fn: Callable[[str], None]) -> None:
-        """Spustí spracovanie športov sekvenčne (workers=1) alebo cez C5 PacedWorkerPool (workers=2)."""
+        """Spracuj športy sekvenčne alebo cez spoločný limitovaný pool."""
         if self._workers_count <= 1 or len(sports) <= 1:
             for sport in sports:
                 if self._stop.is_set() or self._blocked or self._is_access_stopped():
@@ -1221,9 +1221,8 @@ def build(*, overlap_path: str | None = None) -> TiposAdapter:
                         else config.TIPOS_INITIAL_RPS)
     prematch_ceiling = (eff.effective_ceiling_rps if use_central and eff.effective_ceiling_rps is not None
                         else config.TIPOS_ADAPTIVE_CEILING_RPS)
-    prematch_hard = (min(config.TIPOS_HARD_MAX_RPS, eff.technical_max_rps)
-                     if use_central and eff.technical_max_rps is not None and config.TIPOS_HARD_MAX_RPS is not None
-                     else (eff.technical_max_rps if use_central else config.TIPOS_HARD_MAX_RPS))
+    prematch_hard = ((eff.effective_ceiling_rps if eff.effective_ceiling_rps is not None else eff.technical_max_rps)
+                     if use_central else config.TIPOS_HARD_MAX_RPS)
     rate_meta = {}
     if use_central and eff is not None:
         rate_meta = {
@@ -1240,13 +1239,18 @@ def build(*, overlap_path: str | None = None) -> TiposAdapter:
 
     def http(lane: str, timeout: float) -> PoliteHTTP:
         live = lane == "live"
+        # Operátor želaný strop platí naprieč pruhmi: ani LIVE nesmie prekročiť effektívny strop zdroja.
+        live_hard = config.TIPOS_LIVE_HARD_MAX_RPS
+        if use_central and live and eff.effective_ceiling_rps is not None:
+            live_hard = (min(live_hard, eff.effective_ceiling_rps) if live_hard is not None
+                         else eff.effective_ceiling_rps)
         return PoliteHTTP(api.BASE, api.HEADERS, name="tipos", min_interval=config.TIPOS_MIN_INTERVAL, lane=lane,
                           timeout=timeout, max_in_flight=1 if live else max(1, min(MAX_WORKERS_TECHNICAL, workers)),
                           redirects=False,   # 3xx = brána prístupu, fail closed
                           rate_initial_rps=(config.TIPOS_LIVE_INITIAL_RPS if live else prematch_initial),
                           rate_adaptive_ceiling_rps=(config.TIPOS_LIVE_ADAPTIVE_CEILING_RPS if live
                                                      else prematch_ceiling),
-                          rate_hard_max_rps=(config.TIPOS_LIVE_HARD_MAX_RPS if live else prematch_hard),
+                          rate_hard_max_rps=(live_hard if live else prematch_hard),
                           rate_window_sec=(config.TIPOS_LIVE_RATE_WINDOW_SEC if live
                                            else (eff.adaptive_window_sec if use_central else config.TIPOS_RATE_WINDOW_SEC)),
                           rate_state=config.TIPOS_RATE_STATE,

@@ -13,6 +13,7 @@ PREMATCH_UNITS="${P}xvfb@prematch.service ${P}browser@prematch.service ${P}autom
 CORE_UNITS="${P}monitor.service ${P}inspector.service ${P}housekeeping.timer"
 APPROVAL=/run/surebet-server/live-approved
 GUARD="${P}collection-guard.service"
+BOOKMAKER_CONFIG="${SUREBET_BOOKMAKERS_CONFIG:-$ETC/wave2b-bookmakers.json}"
 
 usage() {
   cat >&2 <<'EOF'
@@ -37,7 +38,11 @@ EOF
 known() { case " $UNIT_SOURCES $GATEWAY_SOURCES " in *" $1 "*) return 0 ;; esac; return 1; }
 is_gateway() { case " $GATEWAY_SOURCES " in *" $1 "*) return 0 ;; esac; return 1; }
 has_state() { is_gateway "$1" || [ "$1" = bet365 ]; }   # bet365: brána ukladá jeho odmietnutie (automat ho číta v pláne)
-enabled() { [ -f "$SOURCES" ] && grep -qx "$1" "$SOURCES"; }
+central_config() {
+  if [ -z "${SUREBET_BOOKMAKERS_CONFIG:-}" ] && [ ! -e "$BOOKMAKER_CONFIG" ]; then return 0; fi
+  PYTHONPATH="$RELEASE" "$PY" -m surebet.bookmaker_config "$BOOKMAKER_CONFIG" "$@"
+}
+enabled() { [ -f "$SOURCES" ] && grep -qx "$1" "$SOURCES" && central_config "$1" >/dev/null; }
 units_of() {
   case "$1" in
     fortuna) echo "${P}fortuna.service" ;;
@@ -105,6 +110,7 @@ apply() {
   # každý návratový kód kontroluje explicitne. Pri chybe sa $ETC/scanner-sources.env v kroku 3 nezapíše,
   # aby scanner nečítal zdroje, ktorých jednotky sa nepodarilo zosúladiť.
   local s st want_prematch=0 gateway=0 bad=0
+  central_config || return 2
   # 1) stránky brány: explicitný stav pre každú (brána bez záznamu by stránku považovala za zapnutú).
   #    enabled nikdy nezmaže odmietnutie (to vie iba `resume`) – apply ho len nahlási a pokračuje.
   for s in $GATEWAY_SOURCES; do
@@ -239,6 +245,7 @@ vnc() {
 
 do_enable() {  # enable nikdy nezmaže odmietnutie – to vie iba resume (rozhodnutie operátora)
   local s rc=0 src=0
+  for s in "$@"; do central_config "$s" || return 2; done
   set_sources add "$@"
   for s in "$@"; do
     has_state "$s" || continue

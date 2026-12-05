@@ -97,4 +97,37 @@ await Promise.all(Array.from({length: 6}, async () => {
 }));
 assert.equal(starts.length, 6);
 assert.ok(starts.slice(1).every((at, i) => at - starts[i] >= 1), 'súbežná fronta nezmenší odstup štartov');
+// Wave 1: rast až k tvrdému stropu 20/s pri trvalom dopyte, nikdy nad neho; margin 1.0 = pravdivé tempo.
+{
+  const fast = world('nike', {nike_initial_rps: 1, nike_adaptive_ceiling_rps: 1, nike_hard_max_rps: 20, nike_rate_window_sec: 60});
+  const fr = new AdaptiveRate(fast.d, 'nike', 1, 1, 25);
+  fr.margin = 1.0;
+  // simulovaná práca pri plnej kapacite (využitie ≈ 0,9) so stálym dopytom v zdravých oknách
+  for (let iter = 0; iter < 500 && fr.current < 20; iter++) {
+    const step = 1 / fr.current;          // reálne tempo: regulátor vypúšťa požiadavky na plnú kapacitu
+    const count = Math.floor(60 / step);
+    for (let i = 0; i < count; i++) {
+      t += step;
+      fr.observe(t - 0.02, 'ok', 'refresh', true);
+    }
+    t += 0.5;                             // doplnenie okna na 60 s
+  }
+  assert.equal(fr.current, 20, 'zdravý regulátor s dopytom dorastie až na tvrdý strop 20/s: ' + fr.current);
+  assert.equal(fr.ceiling <= 20, true, 'strop nikdy nepustí tempo nad hard 20/s');
+  assert.equal(fr.snapshot().hard_max_rps, 20);
+  // margin 1.0: časovač pri 20/s čaká 0,05 s; 1,1× rezerva by brala len 18,2/s
+  t += 1;
+  const before = t;
+  assert.ok(await fr.pace(() => false));
+  assert.ok(await fr.pace(() => false));
+  assert.ok(t - before >= 0.0499 && t - before < 0.054, 'margin 1.0 pri 20/s: skutočných 20 požiadaviek/s (' + (t - before).toFixed(4) + ' s)');
+  // margin 1.1 (legacy): rovnaké tempo strávi 10 % rezervou – dokumentovaný rozdiel, nie tichá zmena
+  const leg = world('nike', {nike_initial_rps: 20, nike_adaptive_ceiling_rps: 20, nike_hard_max_rps: 20});
+  const lr = leg.make();
+  lr.margin = 1.1;
+  const lb = t;
+  assert.ok(await lr.pace(() => false));
+  assert.ok(await lr.pace(() => false));
+  assert.ok(t - lb >= 0.0549, 'margin 1.1 pri 20/s: 18,2 požiadaviek/s (rezerva)');
+}
 console.log('adaptive-rate: izolácia, rast, brzda, obnova, trvalý stav a zákaz overené');

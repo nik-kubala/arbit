@@ -108,8 +108,11 @@ export function loadBookmakerConfig({
   for (const key of new Set([...Object.keys(budgets), ...Object.keys(books)])) {
     const auth = budgets[key];
     if (!auth) throw new Error(`${trimmed}: bookmaker ${key} chýba v source_budgets.json`);
-    const entry = books[key] || {};
+    const entry = books[key] ?? {};
     if (!isPlainObject(entry)) throw new Error(`${trimmed}: bookmakers.${key} musí byť objekt`);
+    if ('enabled' in entry && typeof entry.enabled !== 'boolean') {
+      throw new Error(`bookmakers.${key}.enabled musí byť boolean`);
+    }
     const merged = deepMerge(defaults, entry);
     const desired = numOrNull(entry.desired_max_rps ?? auth.legacy_operating_rps, `bookmakers.${key}.desired_max_rps`, 0.05);
     const bounds = [auth.authorized_max_rps, desired, auth.technical_max_rps].filter(v => v !== null && v !== undefined);
@@ -122,7 +125,8 @@ export function loadBookmakerConfig({
       key,
       bookmaker: auth.bookmaker,
       authoritative_source: 'bookmakers.json',
-      enabled: entry.enabled !== undefined ? Boolean(entry.enabled) : !auth.active_restriction,
+      enabled: entry.enabled ?? (Object.hasOwn(books, key) && !auth.active_restriction),
+      mode: String(entry.mode || (key === 'fortuna' || key === 'tipos' ? 'native' : 'cdp')),
       authorization_kind: auth.authorization_kind,
       authorized_max_rps: auth.authorized_max_rps,
       operator_desired_max_rps: desired,
@@ -130,6 +134,7 @@ export function loadBookmakerConfig({
       effective_ceiling_rps: eff,
       initial_rps: init,
       workers: Number.isInteger(entry.workers) && entry.workers >= 1 ? entry.workers : 1,
+      margin: numOrNull(merged.adaptive_rate?.margin ?? 1, `bookmakers.${key}.adaptive_rate.margin`, 1),
       background_reserve_share: Number.isFinite(merged.background_reserve_share) ? merged.background_reserve_share : 0.15,
       freshness_mode: String(fresh.prematch_policy_mode || fresh.mode || 'legacy'),
       candidate_ttl_sec: Number(fresh.candidate_ttl_sec || 300),
@@ -140,6 +145,16 @@ export function loadBookmakerConfig({
   }
   return {authoritative_source: 'bookmakers.json', bookmakers: out};
 }
+
+// PREMATCH používa centrálne povolené CDP zdroje, ostatné inštancie si ponechajú vlastné roly.
+export function automationSites(central, sites, prematch) {
+  if (!central) return sites;
+  const permitsCdp = key => central[key]?.enabled && central[key].mode === 'cdp';
+  if (!prematch) return sites.filter(permitsCdp);
+  return ['nike', 'doxxbet', 'tipsport', 'synottip', 'stake', 'chance']
+    .filter(key => permitsCdp(key) && (key !== 'chance' || permitsCdp('tipsport')));
+}
+
 
 // Premietne vyhodnotenú konfiguráciu do plochých `site_*` kľúčov kompatibilných s `AdaptiveRate`.
 export function toAdaptiveCfg(effectiveBook) {

@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..bookmaker_config import load_bookmaker_config
 from .. import providers as _providers   # legacy UNMAPPED počítadlá do ingest_status.json (WP3.4/K6)
 from . import bridge, coverage, locks, registry
 from .adapter import Adapter
@@ -204,6 +205,8 @@ class IngestProvider:
 
 
 def runner(key: str) -> Runner:
+    if not load_bookmaker_config().permits(key):
+        raise SystemExit(f"{key}: disabled (bookmakers.json)")
     with _LOCK:
         if key not in _RUNNERS:
             from .. import config
@@ -233,7 +236,10 @@ def runner(key: str) -> Runner:
 def providers(keys, live: bool, ready_timeout: float = 0.0, sports=None) -> list[IngestProvider]:
     """`sports`: športy, ktoré scanner v tomto režime počíta (napr. LIVE_SPORTS); None alebo prázdne = všetky."""
     out = []
+    central = load_bookmaker_config()
     for key in keys:
+        if not central.permits(key):
+            continue
         r = runner(key)
         if r.adapter.info.live if live else r.adapter.info.prematch:
             out.append(IngestProvider(r, live, ready_timeout, sports=frozenset(sports) if sports else None))

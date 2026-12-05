@@ -31,6 +31,7 @@ from types import ModuleType
 from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlparse
 
+from ..bookmaker_config import load_bookmaker_config
 from ..ingestion import locks, wire
 from ..ingestion.contract import Health
 from ..ingestion.refresh import (RefreshCoordinator, RefreshRequest, RefreshResult,
@@ -279,6 +280,13 @@ class Gateway:
         self._plan_disabled: list[str] = []
         self._plan_at = -math.inf
         self._plan_gen = 0                          # zvýši ho ingest/odmietnutie: plán zložený popri ňom nie je aktuálny
+        central = load_bookmaker_config()
+        self._centrally_disabled = central.disabled_keys()
+        if central.authoritative_source == "bookmakers.json":
+            self._bookmakers = {name: central.get(name).bookmaker for name in KNOWN_SITES}
+            sites = (name for name in KNOWN_SITES if central.permits(name) and central.get(name).mode == "cdp")
+        else:
+            self._bookmakers = {}
         for name in sites:
             mod = (modules or {}).get(name) or importlib.import_module(f"surebet.bookmakers.{name}.cdp_source")
             if getattr(mod, "SITE", None) != name:
@@ -287,7 +295,7 @@ class Gateway:
             locks.hold(src.info.bookmaker, "prematch", lock_dir)
             self.sites[name] = _Site(name, mod, src)
         for host, (aux, parent) in AUX.items():
-            if parent in self.sites:
+            if parent in self.sites and aux not in self._centrally_disabled:
                 self.aux[aux] = _Aux(host, parent)
 
     # ------------------------------------------------------------------ stav stránok
@@ -305,7 +313,7 @@ class Gateway:
 
     def disabled(self) -> list[str]:
         """Stránky, ktoré automat nesmie zbierať: nie povolené, nenakonfigurované alebo s natívnym producentom."""
-        out = set(NATIVE.values()) | (set(KNOWN_SITES) - set(self.sites))     # vynechaná z --sites = nezbierať
+        out = set(NATIVE.values()) | (set(KNOWN_SITES) - set(self.sites)) | self._centrally_disabled
         for name in self.sites:
             if self.states.get(name)["state"] != ENABLED:
                 out.add(name)
@@ -511,7 +519,8 @@ class Gateway:
                         at = now if self._plan_gen == gen else now - PLAN_CACHE_SEC + 1
                         self._plan, self._plan_at, self._plan_disabled = frags, at, disabled
                         disabled = self.disabled()  # zákaz udelený počas skladania platí už v tejto odpovedi
-        plan: dict[str, Any] = {"at": now, "disabled": disabled}
+        plan: dict[str, Any] = {"at": now, "disabled": disabled,
+                                "sites": [name for name in self.sites if name not in disabled]}
         for kind, per_site in frags.items():
             plan[kind] = {k: v for k, v in per_site.items() if k not in disabled}
         boosts = {name: self.active_boosts(name, now) for name in self.sites if name not in disabled}
@@ -684,7 +693,7 @@ class Gateway:
                     log.exception("%s: plan zlyhal", name)
                     site.error, frag = f"{type(e).__name__}: {e}", {}
             for kind, value in frag.items():
-                if kind not in ("at", "disabled"):
+                if kind not in ("at", "disabled", "sites"):
                     frags.setdefault(kind, {})[name] = value
         return frags
 
@@ -712,6 +721,11 @@ class Gateway:
                     "contact_at": site.contact_at, "accepted": site.accepted, "rejected": dict(site.rejected),
                     "last_accept_at": site.last_accept_at, "error": site.error,
                     "source": _source_summary(site.module.SOURCE, v, now), "package": _bounded(pkg)}
+            for name in self._bookmakers.keys() - self.sites.keys():
+                persisted = self.states.get(name)
+                state = persisted["state"] if persisted["state"] in DENIALS else DISABLED
+                sites[name] = {**persisted, "bookmaker": self._bookmakers[name], "state": state,
+                               "reason": persisted["reason"] if state != DISABLED else "bookmakers.json"}
             aux = {}
             for name, a in self.aux.items():
                 st = self.states.get(name)
