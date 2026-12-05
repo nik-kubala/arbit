@@ -276,3 +276,13 @@ brány (hardcoded pasívny režim) a bez `api` z `main.mjs` je poller nečinný 
 Neoverené naživo (žiadny sieťový ruch v tejto práci): obsluha reálnych verify položiek brány end-to-end,
 správanie terminálnej 401 v produkcii a vplyv verify detailov na čerstvosť pozadia. Integračné predpoklady
 mimo tohto balíka sú zapísané v INTEGRATION.md „Revalidácia (C4)“.
+
+Doplnenie follow-up (bez siete): krytie verify je striktne per-trh – žiadaný výber musí patriť žiadanému
+trhu (`selectionsByMarket` v `detailContents`, negatívny krížový test trh 111/výber z 222), poškodený
+alebo cudzí detail ruší predchádzajúce čerstvé potvrdenie, `captured_at` je čas prijatia pred frontou
+uploadu, cache posledných detailov je ohraničená (128, LRU) a protobuf sa parzuje raz na skutočnú prácu
+dedupu. Capture detailu je v upload fronte hotový ešte pred `POST /api/ingest-verify-result` (regresia
+poradia). `networkPaced`: sieťový permit karty drží tempo, kolektor potom vlastné pace() nevolá a učenie
+z výsledkov beží; `stat.requests` sa počíta rovnako ako nike/stake/tipsport (po wrong-host kontrole).
+`goal(i, id)` akceleruje wanted detaily kanonickým overlap faktorom brány (verified-only multiplier);
+kým overlap.mjs v tejto vetve nemá `overlapFactor`, je neutrálne ×1.

@@ -738,7 +738,8 @@ for (const s of [403, 407, 429, 'challenge']) {
       name + ': natívne ID a počty trhov/výberov z reálneho záznamu');
   }
 
-  assert.deepEqual(detailContents(det), {eventId: 4321, marketIds: ['111', '222'], selectionIds: ['1', 'x', '2', 'over', 'under']});
+  assert.deepEqual(detailContents(det), {eventId: 4321, marketIds: ['111', '222'], selectionIds: ['1', 'x', '2', 'over', 'under'],
+    selectionsByMarket: {'111': ['1', 'x', '2'], '222': ['over', 'under']}});
   assert.equal(detailContents(Buffer.from('cudzie').toString('base64')), null, 'nečitateľná odpoveď = null');
   assert.equal(detailContents(listPage(1, 1)), null, 'zoznam (bez Ext obalu) nie je detail');
 
@@ -764,6 +765,14 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.equal(miss.ok, false); assert.equal(miss.status, 'missing_markets');
   const missSel = await c.verifyFixture({fixture_id: '4321', selection_ids: ['1', 'neexistuje'], force_fresh: true, deadline_at: w.t + 4});
   assert.equal(missSel.ok, false); assert.equal(missSel.status, 'missing_markets');
+  // krížové párovanie: výber 'over' existuje len na trhu 222, žiadaný trh je 111 – pozorovanie ho nepokrýva
+  const cross = await c.verifyFixture({fixture_id: '4321', market_ids: ['111'], selection_ids: ['over'], force_fresh: true, deadline_at: w.t + 4});
+  assert.equal(cross.ok, false); assert.equal(cross.status, 'missing_markets', 'výber cudzieho trhu nepokrýva žiadaný trh');
+  // správne vlastníctvo: výber 'over' na trhu 222 pokryje; pri žiadosti bez trhov stačí prítomnosť kdekoľvek
+  const own = await c.verifyFixture({fixture_id: '4321', market_ids: ['222'], selection_ids: ['over'], force_fresh: true, deadline_at: w.t + 4});
+  assert.equal(own.ok, true); assert.equal(own.status, 'refreshed');
+  const bare = await c.verifyFixture({fixture_id: '4321', selection_ids: ['over'], force_fresh: true, deadline_at: w.t + 4});
+  assert.equal(bare.ok, true, 'bez žiadaných trhov stačí prítomnosť výberu v zápase');
   // detail iného zápasu (iné EventId): ok = false, nahrávka sa ale odovzdá – brána ju odmietne vlastnou kontrolou
   const wx2 = verifyWorld(detailRv(9999, [[111, ['1']]])), cx2 = new TiposCollector(wx2.d);
   const alien = await cx2.verifyFixture({fixture_id: '4321', deadline_at: wx2.t + 4});
@@ -782,6 +791,33 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.equal(forced.ok, false); assert.equal(wx3.calls.length, nFresh + 1, 'force_fresh žiada znova');
   const forcedOk = await cx3.verifyFixture({fixture_id: '4321', market_ids: ['111'], force_fresh: true, deadline_at: wx3.t + 4});
   assert.equal(forcedOk.ok, true); assert.equal(forcedOk.status, 'refreshed');
+  // poškodený detail zruší predchádzajúce čerstvé potvrdenie – verify už nemôže odpovedať z cache
+  const wxI = verifyWorld(det), cxI = new TiposCollector(wxI.d);
+  await cxI.verifyFixture({fixture_id: '4321', market_ids: ['111'], deadline_at: wxI.t + 30});
+  assert.ok(cxI.verifyCache.has('4321'), 'po platnom detaile cache drží záznam');
+  wxI.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({Result: 1, Token: 'tok', ReturnValue: Buffer.from('cudzie').toString('base64')})});
+  await cxI.verifyFixture({fixture_id: '4321', market_ids: ['111'], force_fresh: true, deadline_at: wxI.t + 30});
+  assert.equal(cxI.verifyCache.has('4321'), false, 'nečitateľný detail ruší staré potvrdenie');
+  const gone = await cxI.verifyFixture({fixture_id: '4321', market_ids: ['111'], deadline_at: wxI.t + 30});
+  assert.equal(gone.status === 'fresh_enough', false, 'bez záznamu sa neodpovedá zo starého pozorovania');
+  // čas pozorovania sa zaznamená pred odovzdaním (captured_at zodpovedá príjatiu, nie fronte uploadu)
+  const wxC = verifyWorld(det), cxC = new TiposCollector(wxC.d);
+  wxC.d.upload = async item => { wxC.t += 5; wxC.sent.push(item); };
+  const before = wxC.t;
+  await cxC.verifyFixture({fixture_id: '4321', deadline_at: wxC.t + 30});
+  const up = wxC.sent.find(x => /GetWebStandardEventExt$/.test(x.url));
+  assert.equal(up.captured_at, before + 0.1, 'captured_at je čas príjatia (požiadavka trvá 0,1 s), nie dokončenia uploadu (+5 s)');
+  assert.equal(cxC.lastDetail.get('4321'), before + 0.1, 'čerstvosť detailu ide od pozorovania');
+  // cache je ohraničená: po preplnení zostávajú len najnovšie zápasy
+  const wxB = verifyWorld(det), cxB = new TiposCollector(wxB.d);
+  for (let i = 0; i < 135; i++) {
+    const fid = 9000 + i;
+    wxB.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({Result: 1, Token: 'tok', ReturnValue: detailRv(fid, [[111, ['1']]])})});
+    await cxB.verifyFixture({fixture_id: String(fid), deadline_at: wxB.t + 30});
+    wxB.t += 1.1;
+  }
+  assert.ok(cxB.verifyCache.size <= 128, 'cache drží najviac 128 záznamov: ' + cxB.verifyCache.size);
+  assert.ok(cxB.verifyCache.has('9134') && !cxB.verifyCache.has('9000'), 'najnovšie zostávajú, najstaršie vypadli');
   // súbežné požiadavky na ten istý zápas zdieľajú jednu upstream požiadavku (dedup podľa EventID)
   const wx4 = verifyWorld(det), cx4 = new TiposCollector(wx4.d);
   const p1 = cx4.verifyFixture({fixture_id: '4321', deadline_at: wx4.t + 30});
@@ -805,9 +841,16 @@ for (const s of [403, 407, 429, 'challenge']) {
     posted.push(JSON.parse(opts.body)); return {ok: true, text: async () => '{}'};
   };
   cx6.d.api = mockApi; cx6.attachVerifyPoller();
+  // poradie dôkazu: capture detailu musí byť v upload fronte hotový ešte pred verify-result (brána ho hodnotí zo store)
+  const order = [];
+  wx6.d.upload = async item => { order.push('upload:' + (item.url.match(/\w+$/) || ['?'])[0]); wx6.sent.push(item); };
+  const push0 = Array.prototype.push;
+  Array.prototype.push = function (...a) { if (this === posted) order.push('result'); return push0.apply(this, a); };
   const pres = await cx6.verifyPoller.pollOnce();
+  Array.prototype.push = push0;
   assert.deepEqual(pres, {polled: true, handled: 1});
   assert.deepEqual(posted, [{request_id: 'r9', ok: true}]);
+  assert.deepEqual(order, ['upload:GetWebStandardEventExt', 'result'], 'capture detailu predchádza verify-result');
   // po termíne položky sa poller ani nesnaží
   vbody.by_site.synottip[0].deadline_at = wx6.t - 1; posted.length = 0;
   const skip = await cx6.verifyPoller.pollOnce();
@@ -833,6 +876,16 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.equal(await cx7.run(() => posted2.length ? true : ++guard > 200), 'stopped');
   assert.equal(posted2.length, 1); assert.equal(posted2[0].request_id, 'r10');
   assert.ok(wx7.calls.some(x => x.ep === 'GetWebStandardEventExt' && x.body.EventID === 4321));
+  // sieťový permit karty (networkPaced, dohoda s main.mjs): kolektor vlastné pace() nevolá – druhá verify
+  // nečaká v regulátore; učenie z výsledkov (observe) a počítanie vlastných požiadaviek pokračuje
+  const wxN = verifyWorld(det); wxN.d.networkPaced = true;
+  const cxN = new TiposCollector(wxN.d);
+  await cxN.verifyFixture({fixture_id: '4321', deadline_at: wxN.t + 30});
+  await cxN.verifyFixture({fixture_id: '4321', force_fresh: true, deadline_at: wxN.t + 30});
+  const nc = wxN.calls.filter(x => x.ep === 'GetWebStandardEventExt');
+  assert.equal(nc.length, 2);
+  assert.ok(nc[1].t - nc[0].t < 1, 'pri sieťovom permite kolektor sám nepace-uje: ' + (nc[1].t - nc[0].t));
+  assert.ok(cxN.stat.requests >= 2 && cxN.state().adaptive_rate.sample_count >= 2, 'záznam výsledkov pokračuje');
   // dve force_fresh verify po sebe držia odstup regulátora (fail-closed 1/s) a učenie z výsledkov pokračuje
   const wx8 = verifyWorld(det);
   const cx8 = new TiposCollector(wx8.d);
