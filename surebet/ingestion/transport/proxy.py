@@ -287,27 +287,32 @@ class ProxyConfigStore:
         self._probe_fn = probe_fn
         self._lock = threading.Lock()
 
-    def _load_public(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return {"schema": SCHEMA, "bookmakers": {}}
+    def _load_public(self, *, required: bool = False) -> dict[str, Any]:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError as e:
+            if required:
+                raise ProxyConfigError("proxy_config_missing") from e
             return {"schema": SCHEMA, "bookmakers": {}}
-        if not isinstance(raw, dict):
-            return {"schema": SCHEMA, "bookmakers": {}}
-        books = raw.get("bookmakers")
-        return {"schema": SCHEMA, "bookmakers": dict(books) if isinstance(books, dict) else {}}
+        except (OSError, ValueError) as e:
+            raise ProxyConfigError("proxy_config_unreadable") from e
+        if (not isinstance(raw, dict) or raw.get("schema") != SCHEMA
+                or not isinstance(raw.get("bookmakers"), dict)
+                or any(not isinstance(v, dict) or not isinstance(v.get("enabled"), bool)
+                       for v in raw["bookmakers"].values())):
+            raise ProxyConfigError("proxy_config_invalid")
+        return raw
 
     def _load_secrets(self) -> dict[str, dict[str, str]]:
-        if not self.secrets_path.exists():
-            return {}
+        # Chýbajúci súbor pri prvom nastavení je prázdny; poškodený nesmieme prepísať.
         try:
             raw = json.loads(self.secrets_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}
-        if not isinstance(raw, dict):
-            return {}
+        except (OSError, ValueError) as e:
+            raise ProxyConfigError("proxy_secrets_unreadable") from e
+        if not isinstance(raw, dict) or any(not isinstance(v, dict) for v in raw.values()):
+            raise ProxyConfigError("proxy_secrets_invalid")
         out: dict[str, dict[str, str]] = {}
         for k, v in raw.items():
             if isinstance(v, dict):
@@ -320,11 +325,11 @@ class ProxyConfigStore:
         except Exception:
             return {}
 
-    def resolve(self, bookmaker: str) -> ResolvedProxy:
+    def resolve(self, bookmaker: str, *, required: bool = False) -> ResolvedProxy:
         key = str(bookmaker or "").strip().lower()
         with self._lock:
-            pub = self._load_public()["bookmakers"].get(key)
-            secrets = self._load_secrets()
+            pub = self._load_public(required=required)["bookmakers"].get(key)
+            secrets = self._load_secrets() if pub and pub.get("credentials_ref") else {}
         if not isinstance(pub, dict) or not pub.get("enabled"):
             return ResolvedProxy(bookmaker=key, enabled=False, source="direct")
         proto = str(pub.get("protocol") or "http").strip().lower()
@@ -482,7 +487,10 @@ def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_conf
     pf = proxies_file or os.environ.get(ENV_PROXIES_FILE)
     if pf:
         store = ProxyConfigStore(pf)
-        spec = store.resolve(key)
+        try:
+            spec = store.resolve(key, required=True)
+        except ProxyConfigError as e:
+            return ResolvedProxy(bookmaker=key, enabled=True, source="proxies.json", error=str(e))
         if spec.enabled or spec.error:
             return spec
     if bookmaker_cfg is not None and bookmaker_cfg.proxy.mode != "direct":
@@ -512,7 +520,10 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
     """Registruje Inspector HTTP API pre per-bookmaker proxy konfiguráciu (`/api/proxies*`)."""
 
     def _list(q, _headers):
-        return 200, store.view_all()
+        try:
+            return 200, store.view_all()
+        except ProxyConfigError as e:
+            return 503, {"error": str(e)}
 
     def _save(payload, q, _headers):
         if not isinstance(payload, dict):
@@ -533,7 +544,10 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
         if not bk:
             return 400, {"error": "bookmaker_required"}
         preview = payload if any(k in payload for k in ("host", "port", "protocol", "enabled")) else None
-        out = store.test(bk, preview)
+        try:
+            out = store.test(bk, preview)
+        except ProxyConfigError as e:
+            return 400, {"error": str(e)}
         return 200, {"ok": bool(out["test"].get("ok")), **out}
 
     routes.add_get("/api/proxies", _list)

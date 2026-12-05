@@ -635,6 +635,24 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
         red = proxy_mod.redact_proxy_text("ProxyError http://user:my_secret@10.0.0.1:8080 failed")
         assert "my_secret" not in red and "***@" in red
 
+        # Strata výslovne určenej konfigurácie nie je povolenie na priame spojenie.
+        registry = Path(td, "routes.json")
+        for damaged in (None, "{", '{"bookmakers":[]}', '{"schema":"surebet-proxies/1","bookmakers":{"tipos":{}}}'):
+            if damaged is not None:
+                registry.write_text(damaged)
+            route = proxy_mod.resolve_proxy_for_bookmaker("tipos", proxies_file=registry)
+            client = http_mod.PoliteHTTP("http://127.0.0.1:9", {}, name="tipos", proxy=route)
+            with patch.object(client.session, "request", side_effect=AssertionError("direct connection")):
+                assert client.get("/").error == "proxy_config_error"
+            if damaged is not None:
+                try:
+                    proxy_mod.ProxyConfigStore(registry).save("fortuna", {"enabled": False})
+                except proxy_mod.ProxyConfigError:
+                    pass
+                else:
+                    raise AssertionError("zápis cez chybný register zmenil cudzie trasy")
+                assert registry.read_text() == damaged
+
 
 def test_5_outage_notifications_threshold_dedup_access_stop_and_recovery():
     """Overenie: 10-min prah, deduplikácia incidentov, trvalý ACCESS-STOP bez spamu,
