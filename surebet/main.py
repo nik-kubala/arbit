@@ -58,15 +58,16 @@ def _arb_engine(live: bool) -> ArbMemo | None:
 
 def _resolve(sources, live: bool, overrides, evidence):
     # Overená vrstva produkčného profilu (tá istá ako dráha A v Inspectore); profil B scanner nikdy nečíta.
-    spelling = match_profiles.scanner_production()["spelling_tolerance"]
+    prod = match_profiles.scanner_production()
+    spelling = prod["spelling_tolerance"]
+    anchor_bridge = prod.get("anchor_bridge", False)
     if live or not config.MATCH_INCREMENTAL:
         return resolve_verified(sources, overrides=overrides, evidence=evidence, propose=note_candidate,
-                                spelling=spelling)
+                                spelling=spelling, anchor_bridge=anchor_bridge)
     if not _MATCH_MEMO:
         _MATCH_MEMO.append(MatchMemo(check_every=config.MATCH_CHECK_EVERY))
     return resolve_verified(sources, overrides=overrides, evidence=evidence, memo=_MATCH_MEMO[0],
-                            propose=note_candidate, spelling=spelling)
-
+                            propose=note_candidate, spelling=spelling, anchor_bridge=anchor_bridge)
 
 def _publication_guard(max_age):
     """Čítaj iba lokálny store: odobratie/prerušenie zdroja musí platiť aj pred odoslaním."""
@@ -838,10 +839,269 @@ def _ingest_owned(bookmaker: str) -> bool:
     return runtime.find(bookmaker) is not None
 
 
+def reverify_candidates(
+    surebets: list,
+    *,
+    evidence,
+    runners: dict,
+    store=None,
+    recompute=None,
+    policy=None,
+    now_fn=None,
+    max_candidates: int | None = None,
+    cooldown_sec: float = 2.0,
+    cooldown_state: dict | None = None,
+    sister_relations=None,
+    suspended_observations=None,
+) -> tuple[list, dict[str, dict]]:
+    """Wave 1 (C4): Orchestrácia cielenej revalidácie arbitrážnych kandidátov.
+
+    Pre každého nového dôveryhodného kandidáta vyhodnotí cenové anomálie (`consistency` + `sister_feeds`)
+    a čerstvosť (`PrematchFreshnessPolicy`: 15 s fresh-enough, 30 s max publish age, 15 s pre zisk ≥ 10 %,
+    4 s initial timeout).
+    - Ak sú všetky nohy čerstvé (≤ 15 s) a bez anomálie: skratka bez refreshu, stále prechádza plným
+      `publication.validate()`.
+    - Ak treba refresh alebo anomália vynúti `force_fresh=True`: odošle `RefreshRequest` na každú
+      potrebnú nohu s deduplikáciou, cooldownom a spoločným deadlinom, skontroluje zhodu `market_id`,
+      `selection_id`, `status`, `confirmed_at` (pri `force_fresh` prísne novší ako pôvodný čas
+      pozorovania) a prítomnosť v aktuálnom `store` (`continuity`), prepumpuje delty do zlúčeného
+      zápasu a prepočíta identitu, orientáciu, settlement a zisk.
+    - Zlyhanie, timeout, nepodporovaný adaptér, nesúlad nohy, posun hodín alebo revokácia zabráni
+      verifikovanej publikácii a vráti explicitné dôvodové kódy (kandidát ostáva viditeľný v diagnostike).
+    """
+    from . import consistency, publication, sister_feeds as _sf
+    from .ingestion.freshness import PrematchFreshnessPolicy
+    from .ingestion.refresh import (
+        RefreshRequest,
+        STATUS_FRESH_ENOUGH,
+        STATUS_REFRESHED,
+    )
+
+    clock = now_fn or time.time
+    pol = policy or PrematchFreshnessPolicy()
+    rels = _sf.DEFAULT_RELATIONS if sister_relations is None else sister_relations
+    cd = cooldown_state if cooldown_state is not None else {}
+    limit = max_candidates if max_candidates is not None else max(1, int(getattr(config, "INGEST_VERIFY_MAX", 8)))
+    diagnostics: dict[str, dict] = {}
+    if not surebets:
+        return [], diagnostics
+
+    verified_out: list = []
+    dedup_results: dict[tuple[str, str, tuple[str, ...], bool], object] = {}
+    checked = 0
+
+    for sb in sorted(surebets, key=lambda x: -x.profit_pct):
+        now = float(clock())
+        cand_id = f"{sb.event.id}|{sb.market}"
+        anom = consistency.evaluate_price_anomalies(
+            sb, now=now, policy=pol, sister_relations=rels,
+            suspended_observations=suspended_observations,
+        )
+        leg_meta: list[tuple] = []
+        leg_ages: list[float] = []
+        leg_updated: list[float] = []
+        for leg in sb.legs:
+            nf = publication.native_fields(leg)
+            q = leg.quote
+            upd = float(q.updated) if (q is not None and isinstance(q.updated, (int, float))) else None
+            if upd is not None:
+                leg_ages.append(now - upd)
+                leg_updated.append(upd)
+            leg_meta.append((leg, nf, upd))
+
+        anom_reasons = anom.reasons if anom.requires_recheck else ()
+        need_refresh = (
+            len(leg_ages) != len(sb.legs)
+            or any(
+                pol.requires_fresh_confirmation(
+                    age_sec=age,
+                    force_fresh=bool(anom.requires_recheck),
+                    anomaly_reasons=anom_reasons,
+                    profit_pct=sb.profit_pct,
+                )
+                for age in leg_ages
+            )
+        ) if not sb.event.live else False
+        force_fresh = bool(anom.requires_recheck)
+        anomaly_ts = max(leg_updated) if (force_fresh and leg_updated) else None
+
+        if not need_refresh:
+            why = publication.validate(
+                sb, evidence, now,
+                current=store.authoritative_fixture if store is not None else None,
+                policy=pol, anomaly_report=anom,
+            )
+            if why is None and (store is None or matcher.current_cohort(
+                    sb.event, evidence, now, store.identity_candidates)):
+                verified_out.append(sb)
+                diagnostics[cand_id] = {"status": "verified", "shortcut": "fresh_enough",
+                                        "reasons": [], "anomalies": anom.to_dict()}
+            else:
+                sb.identity_verified = False
+                diagnostics[cand_id] = {"status": "blocked", "shortcut": "fresh_enough",
+                                        "reasons": [why or "cohort_changed"],
+                                        "anomalies": anom.to_dict()}
+            continue
+
+        if checked >= limit:
+            sb.identity_verified = False
+            diagnostics[cand_id] = {"status": "deferred", "reasons": ["refresh_budget_exhausted"],
+                                    "anomalies": anom.to_dict()}
+            continue
+        checked += 1
+
+        deadline_ts = now + pol.refresh_timeout_ms / 1000.0
+        leg_blockers: list[str] = []
+        refreshed_any = False
+        min_confirmed_after: float | None = None
+
+        for leg, nf, prior_upd in leg_meta:
+            book = leg.bookmaker
+            fid = nf.get("fixture") or (leg.quote.ref if leg.quote is not None else None)
+            mid = nf.get("market_id")
+            sid = nf.get("selection_id")
+            runner = runners.get(book)
+            if runner is None or not fid:
+                leg_blockers.append(f"runner_unavailable:{book}")
+                continue
+            # Ak noha nepotrebuje force_fresh a je už dostatočne čerstvá, nemusíme ju refreshovať
+            if not force_fresh and prior_upd is not None and (now - prior_upd) <= pol.publish_fresh_without_reval_sec:
+                continue
+            rem_ms = int(max(1.0, (deadline_ts - float(clock())) * 1000.0))
+            if float(clock()) >= deadline_ts:
+                leg_blockers.append(f"refresh_timeout:{book}")
+                continue
+            mids = (mid,) if mid else ()
+            sids = (sid,) if sid else ()
+            dedup_key = (book, fid, mids, force_fresh)
+            res = dedup_results.get(dedup_key)
+            if res is None:
+                last_cd = cd.get(dedup_key)
+                if last_cd is not None and (float(clock()) - last_cd) < cooldown_sec and not force_fresh:
+                    leg_blockers.append(f"refresh_cooldown:{book}")
+                    continue
+                req = RefreshRequest(
+                    candidate_id=cand_id,
+                    bookmaker=book,
+                    fixture_id=fid,
+                    market_ids=mids,
+                    selection_ids=sids,
+                    reason="anomaly_recheck" if force_fresh else "pre_publish_verify",
+                    force_fresh=force_fresh,
+                    anomaly_reasons=anom.reasons if force_fresh else (),
+                    deadline_ms=rem_ms,
+                    max_confirmed_age_sec=pol.publish_age_limit(sb.profit_pct),
+                )
+                cd[dedup_key] = float(clock())
+                if hasattr(runner, "refresh"):
+                    res = runner.refresh(req)
+                elif hasattr(runner, "refreshed"):
+                    ok, fresh_ev = runner.refreshed(fid)
+                    res = ("legacy", ok, fresh_ev)
+                else:
+                    leg_blockers.append(f"refresh_unsupported:{book}")
+                    continue
+                dedup_results[dedup_key] = res
+
+            # Vyhodnotenie výsledku RefreshResult alebo legacy tuple
+            if isinstance(res, tuple) and len(res) == 3 and res[0] == "legacy":
+                ok, fresh_ev = res[1], res[2]
+                if not ok or fresh_ev is None:
+                    leg_blockers.append(f"refresh_failed:{book}")
+                    continue
+                _replace_quotes(sb.event, fresh_ev, book)
+                refreshed_any = True
+                continue
+
+            status = getattr(res, "status", None)
+            if status not in (STATUS_REFRESHED, STATUS_FRESH_ENOUGH):
+                leg_blockers.append(f"refresh_{status or 'failed'}:{book}")
+                continue
+            if force_fresh and status != STATUS_REFRESHED:
+                leg_blockers.append(f"refresh_not_forced_fresh:{book}")
+                continue
+            if mid and not getattr(res, "matched_requested_markets", False):
+                leg_blockers.append(f"refresh_market_mismatch:{book}")
+                continue
+            if sid and not getattr(res, "matched_requested_selections", False):
+                leg_blockers.append(f"refresh_selection_mismatch:{book}")
+                continue
+            confirmed_at = getattr(res, "fixture_confirmed_at", None)
+            # Zistíme presný čas potvrdenia požadovaného trhu ak je v `res.markets` (Wave 0: dict[mid, {...}])
+            res_markets = getattr(res, "markets", None)
+            if mid and res_markets:
+                if isinstance(res_markets, dict) or hasattr(res_markets, "get"):
+                    m_info = res_markets.get(mid)
+                    if isinstance(m_info, dict) and m_info.get("confirmed_at") is not None:
+                        confirmed_at = float(m_info["confirmed_at"])
+                else:
+                    for m in res_markets:
+                        if getattr(m, "id", None) == mid and getattr(m, "confirmed_at", None) is not None:
+                            confirmed_at = float(m.confirmed_at)
+                            break
+            t_after = float(clock())
+            if confirmed_at is None or not isinstance(confirmed_at, (int, float)):
+                leg_blockers.append(f"refresh_undated:{book}")
+                continue
+            if confirmed_at > t_after + 5.0:
+                leg_blockers.append(f"refresh_clock_skew:{book}")
+                continue
+            if force_fresh and prior_upd is not None and confirmed_at <= prior_upd:
+                leg_blockers.append(f"refresh_stale_reply:{book}")
+                continue
+            max_pub = pol.publish_age_limit(sb.profit_pct)
+            if (t_after - confirmed_at) > max_pub:
+                leg_blockers.append(f"refresh_expired_reply:{book}")
+                continue
+            if min_confirmed_after is None or confirmed_at < min_confirmed_after:
+                min_confirmed_after = confirmed_at
+            refreshed_any = True
+            # Ak odpoveď nesie delty / pumpovací callback, prepumpuj stav do store / eventu
+            if hasattr(runner, "pump_deltas"):
+                runner.pump_deltas()
+
+        if leg_blockers:
+            sb.identity_verified = False
+            diagnostics[cand_id] = {"status": "blocked", "reasons": leg_blockers,
+                                    "anomalies": anom.to_dict()}
+            continue
+
+        # Re-evaluácia po prepumpovaní deliet: ak volajúci dodal `recompute`, prepočíta príležitosti
+        # na aktuálnych kurzoch a potom každú znova overí cez `publication.validate()`.
+        post_now = float(clock())
+        candidates_after = recompute() if (refreshed_any and recompute is not None) else [sb]
+        matched_after = [c for c in candidates_after if c.event.id == sb.event.id and c.market == sb.market]
+        if not matched_after:
+            diagnostics[cand_id] = {"status": "gone_after_refresh", "reasons": ["opportunity_disappeared"],
+                                    "anomalies": anom.to_dict()}
+            continue
+        for fresh_sb in matched_after:
+            why = publication.validate(
+                fresh_sb, evidence, post_now,
+                current=store.authoritative_fixture if store is not None else None,
+                policy=pol,
+                anomaly_report=anom,
+                freshly_confirmed_after=anomaly_ts,
+            )
+            if why is None and (store is None or matcher.current_cohort(
+                    fresh_sb.event, evidence, post_now, store.identity_candidates)):
+                verified_out.append(fresh_sb)
+                diagnostics[cand_id] = {"status": "verified", "refreshed": refreshed_any,
+                                        "reasons": [], "anomalies": anom.to_dict()}
+            else:
+                fresh_sb.identity_verified = False
+                diagnostics[cand_id] = {"status": "blocked", "refreshed": refreshed_any,
+                                        "reasons": [why or "cohort_changed"],
+                                        "anomalies": anom.to_dict()}
+
+    return verified_out, diagnostics
+
+
 def _verify_ingest(surebets: list, recompute) -> list:
     """Prematch, stávkovky z BOOKMAKERS: vzdialené zápasy adaptér obnovuje zriedka. Zápasy so surebetom na chvíľu
-    uprednostní (boost). Pred odoslaním surebetu s kurzom starším ako INGEST_VERIFY_AGE_SEC si adaptér zápas znovu
-    overí u stávkovky (refresh), jej kurzy sa vymenia a surebety sa prepočítajú. Max. INGEST_VERIFY_MAX zápasov za sken."""
+    uprednostní (boost). Pred odoslaním surebetu s kurzom starším ako INGEST_VERIFY_AGE_SEC (alebo podľa
+    Wave 0 PrematchFreshnessPolicy pri zapnutom unified režime) si adaptér zápas znovu overí u stávkovky
+    (C4 `runner.refresh(RefreshRequest)` alebo legacy `runner.refreshed()`), vymení kurzy a prepočíta surebety."""
     from .ingestion import runtime
     if not surebets or not config.BOOKMAKERS:
         return surebets
@@ -861,20 +1121,40 @@ def _verify_ingest(surebets: list, recompute) -> list:
                     or (leg.updated and now - leg.updated < config.INGEST_VERIFY_AGE_SEC):
                 continue
             seen.add((sb.event.id, leg.bookmaker))
-            todo.append((sb.event, leg.bookmaker, fid, runner))
+            todo.append((sb, sb.event, leg, fid, runner))
     for book, ids in boost.items():
         runtime.find(book).adapter.boost(ids)
     changed = 0
-    for ev, book, fid, runner in todo:
-        ok, fresh = runner.refreshed(fid)
-        if ok:                      # neúspešné overenie: kurzy ostanú staré a odoslanie zablokuje vek
-            _replace_quotes(ev, fresh, book)
-            changed += 1
+    for sb, ev, leg, fid, runner in todo:
+        book = leg.bookmaker
+        if hasattr(runner, "refresh"):
+            from . import publication
+            from .ingestion.refresh import RefreshRequest, STATUS_FRESH_ENOUGH, STATUS_REFRESHED
+            nf = publication.native_fields(leg)
+            req = RefreshRequest(
+                candidate_id=f"{ev.id}|{sb.market}",
+                bookmaker=book,
+                fixture_id=fid,
+                market_ids=(nf["market_id"],) if nf.get("market_id") else (),
+                selection_ids=(nf["selection_id"],) if nf.get("selection_id") else (),
+                reason="pre_publish_verify",
+                deadline_ms=4000,
+            )
+            res = runner.refresh(req)
+            if getattr(res, "status", None) in (STATUS_REFRESHED, STATUS_FRESH_ENOUGH):
+                ok, fresh = runner.refreshed(fid) if hasattr(runner, "refreshed") else (False, None)
+                if ok and fresh is not None:
+                    _replace_quotes(ev, fresh, book)
+                    changed += 1
+        else:
+            ok, fresh = runner.refreshed(fid)
+            if ok:                      # neúspešné overenie: kurzy ostanú staré a odoslanie zablokuje vek
+                _replace_quotes(ev, fresh, book)
+                changed += 1
     if todo:
         log.info("Overenie adaptérov: %d/%d zápasov s čerstvými trhmi", changed, len(todo))
     # prepočet aj po neúspešných pokusoch: overovanie trvá a kurz medzitým mohol prekročiť svoju platnosť
     return recompute() if todo else surebets
-
 
 def _verify_books(surebets: list, recompute) -> list:
     """Prematch, tesne pred odoslaním: stiahni čerstvý detail zápasu zo stávkoviek v VERIFY_BOOKS

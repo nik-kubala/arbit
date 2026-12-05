@@ -160,6 +160,29 @@ _REGISTRY_SCHEMA = [
       PRIMARY KEY(kind, bookmaker, source, sport, native, canonical))""",
     "INSERT INTO identity_candidate SELECT * FROM identity_candidate_v2",
     "DROP TABLE identity_candidate_v2",
+    # v29 (Wave 1 P4+P7): adaptívne učenie z nezávislej koroborácie a životný cyklus mapovaní
+    """CREATE TABLE learning_observation(
+      id INTEGER PRIMARY KEY,
+      kind TEXT NOT NULL CHECK(kind IN ('participant','competition','external','participant_id')),
+      bookmaker TEXT NOT NULL, source TEXT NOT NULL, sport TEXT NOT NULL,
+      native TEXT NOT NULL, canonical TEXT NOT NULL,
+      fixture_key TEXT NOT NULL, opponent_key TEXT NOT NULL,
+      anchor_ref TEXT, evidence_source TEXT NOT NULL,
+      upstream_family TEXT NOT NULL,
+      event_start REAL NOT NULL, observed_at REAL NOT NULL,
+      UNIQUE(kind, bookmaker, source, sport, native, canonical, fixture_key))""",
+    "CREATE INDEX ix_learn_obs_key ON learning_observation(kind, bookmaker, source, sport, native)",
+    """CREATE TABLE mapping_lifecycle(
+      kind TEXT NOT NULL CHECK(kind IN ('participant','competition','external','participant_id')),
+      bookmaker TEXT NOT NULL, source TEXT NOT NULL, sport TEXT NOT NULL,
+      native TEXT NOT NULL, canonical TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('CANDIDATE','VERIFIED','QUARANTINED','REJECTED','REVOKED')),
+      revision INTEGER NOT NULL DEFAULT 1,
+      confidence REAL NOT NULL DEFAULT 0.0,
+      provenance TEXT, reason TEXT, evidence_json TEXT, dependents_json TEXT,
+      created_at REAL NOT NULL, updated_at REAL NOT NULL,
+      PRIMARY KEY(kind, bookmaker, source, sport, native))""",
+    "CREATE INDEX ix_lifecycle_state ON mapping_lifecycle(state, updated_at)",
 ]
 _SCHEMA = _SCHEMA + _REGISTRY_SCHEMA
 _REGISTRY_VER = len(_SCHEMA) - len(_REGISTRY_SCHEMA)   # ver < toto: tabuľky ešte neexistujú
@@ -974,6 +997,1007 @@ def acknowledge_recovery(path: str | os.PathLike | None = None, *, author: str,
         raise RuntimeError(f"audit obnovy zlyhal: {e}") from e
     marker.unlink(missing_ok=True)
     return True
+
+
+# ---------- Wave 1 (P4+P7): Adaptívne učenie, karanténa, revokácia a bootstrap ----------
+
+MAPPING_STATES = ("CANDIDATE", "VERIFIED", "QUARANTINED", "REJECTED", "REVOKED")
+
+# Prahové hodnoty automatického povýšenia podľa sily dôkazu a typu entity:
+# - Externá auditovaná kotva (Sportradar/Betradar): ≥2 nezávislé zápasy, ≥2 rôzni súperi,
+#   žiadne konfliktné kanonické ID, nezávislé upstream feed rodiny.
+# - Bez externej kotvy (TT, tenis, esport, ostatné): ≥3 nezávislé zápasy, ≥2 rôzni súperi,
+#   časový rozostup ≥3600 s, exaktná/transliterovaná zhoda (lexical_pair_score ≥ 95) alebo
+#   overená súťaž/druhý účastník, nezávislé upstream feed rodiny (Tipos+Synottip = 1 rodina!).
+ANCHOR_PROMOTE_MIN_FIXTURES = 2
+ANCHOR_PROMOTE_MIN_OPPONENTS = 2
+NO_ANCHOR_PROMOTE_MIN_FIXTURES = 3
+NO_ANCHOR_PROMOTE_MIN_OPPONENTS = 2
+NO_ANCHOR_PROMOTE_MIN_SPAN_SEC = 3600.0
+
+
+def _upsert_lifecycle(
+    c: sqlite3.Connection,
+    *,
+    kind: str,
+    bookmaker: str,
+    source: str,
+    sport: str,
+    native: str,
+    canonical: str,
+    state: str,
+    confidence: float = 0.0,
+    provenance: str = "",
+    reason: str = "",
+    evidence: dict | None = None,
+    dependents: list[str] | None = None,
+    now: float | None = None,
+) -> int:
+    """Uloží/aktualizuje stav mapovania v `mapping_lifecycle` a vráti nové `revision`."""
+    t = time.time() if now is None else float(now)
+    row = c.execute(
+        "SELECT state, canonical, revision, dependents_json FROM mapping_lifecycle "
+        "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+        (kind, bookmaker, source, sport, native),
+    ).fetchone()
+    ev_txt = json.dumps(evidence or {}, ensure_ascii=False, sort_keys=True)
+    if row is None:
+        dep_txt = json.dumps(sorted(set(dependents or ())), ensure_ascii=False)
+        c.execute(
+            "INSERT INTO mapping_lifecycle(kind, bookmaker, source, sport, native, canonical, "
+            "state, revision, confidence, provenance, reason, evidence_json, dependents_json, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,1,?,?,?,?,?,?,?)",
+            (kind, bookmaker, source, sport, native, canonical, state, float(confidence),
+             provenance, reason, ev_txt, dep_txt, t, t),
+        )
+        return 1
+    old_deps = set(json.loads(row["dependents_json"] or "[]"))
+    if dependents:
+        old_deps.update(dependents)
+    rev = int(row["revision"]) + (1 if (row["state"] != state or row["canonical"] != canonical) else 0)
+    c.execute(
+        "UPDATE mapping_lifecycle SET canonical=?, state=?, revision=?, confidence=?, "
+        "provenance=?, reason=?, evidence_json=?, dependents_json=?, updated_at=? "
+        "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+        (canonical, state, rev, float(confidence), provenance, reason, ev_txt,
+         json.dumps(sorted(old_deps), ensure_ascii=False), t,
+         kind, bookmaker, source, sport, native),
+    )
+    return rev
+
+
+def _open_registry_write(path) -> sqlite3.Connection:
+    return _open_registry(path, readonly=False)
+
+
+def quarantine_mapping(
+    path: str | os.PathLike,
+    kind: str,
+    bookmaker: str,
+    source: str,
+    sport: str,
+    native: str,
+    *,
+    reason: str,
+    author: str = "adaptive_learner",
+    evidence: dict | None = None,
+    cascade: bool = True,
+    now: float | None = None,
+) -> dict:
+    """Presunie mapovanie do QUARANTINED, okamžite revokuje aktívne `verified_binding`
+    a pri `cascade=True` dá do karantény aj závislé mapovania (zabráni reťazeniu chýb)."""
+    t = time.time() if now is None else float(now)
+    c = _open_registry_write(path)
+    quarantined: list[str] = []
+    revoked_bindings: list[str] = []
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        vb = c.execute(
+            "SELECT canonical, revoked_at FROM verified_binding "
+            "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+            (kind, bookmaker, source, sport, native),
+        ).fetchone()
+        lc = c.execute(
+            "SELECT canonical, dependents_json FROM mapping_lifecycle "
+            "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+            (kind, bookmaker, source, sport, native),
+        ).fetchone()
+        canonical = (vb["canonical"] if vb is not None else (lc["canonical"] if lc is not None else ""))
+        key_str = f"{kind}:{bookmaker}:{source}:{sport}:{native}"
+        if vb is not None and vb["revoked_at"] is None:
+            c.execute(
+                "UPDATE verified_binding SET revoked_at=?, revoke_author=?, revoke_reason=? "
+                "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+                (t, author, f"quarantine: {reason}", kind, bookmaker, source, sport, native),
+            )
+            revoked_bindings.append(key_str)
+        _upsert_lifecycle(
+            c, kind=kind, bookmaker=bookmaker, source=source, sport=sport, native=native,
+            canonical=canonical, state="QUARANTINED", confidence=0.0,
+            provenance=f"quarantine:{author}", reason=reason, evidence=evidence, now=t,
+        )
+        quarantined.append(key_str)
+        MatchStore._audit(c, f"lifecycle:{key_str}", "quarantine", f"{author}: {reason}")
+
+        if cascade:
+            # Nájdi priamo závislé mapovania cez dependents_json alebo lineage/evidence obsahujúci key_str/canonical
+            dep_keys = set(json.loads(lc["dependents_json"] or "[]")) if lc is not None else set()
+            if canonical:
+                for r in c.execute(
+                    "SELECT kind, bookmaker, source, sport, native, canonical, evidence_json "
+                    "FROM mapping_lifecycle WHERE state IN ('VERIFIED','CANDIDATE')"
+                ).fetchall():
+                    rk = f"{r['kind']}:{r['bookmaker']}:{r['source']}:{r['sport']}:{r['native']}"
+                    if rk == key_str:
+                        continue
+                    ev_str = r["evidence_json"] or ""
+                    if rk in dep_keys or key_str in ev_str or (
+                        canonical and f'"derived_from":"{key_str}"' in ev_str
+                    ):
+                        dep_keys.add(rk)
+            for dk in sorted(dep_keys):
+                parts = dk.split(":", 4)
+                if len(parts) != 5:
+                    continue
+                dk_kind, dk_book, dk_src, dk_sport, dk_nat = parts
+                dvb = c.execute(
+                    "SELECT canonical, revoked_at FROM verified_binding "
+                    "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+                    (dk_kind, dk_book, dk_src, dk_sport, dk_nat),
+                ).fetchone()
+                if dvb is not None and dvb["revoked_at"] is None:
+                    c.execute(
+                        "UPDATE verified_binding SET revoked_at=?, revoke_author=?, revoke_reason=? "
+                        "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+                        (t, author, f"cascade_quarantine:{key_str}", dk_kind, dk_book, dk_src, dk_sport, dk_nat),
+                    )
+                    revoked_bindings.append(dk)
+                dlc = c.execute(
+                    "SELECT canonical FROM mapping_lifecycle "
+                    "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+                    (dk_kind, dk_book, dk_src, dk_sport, dk_nat),
+                ).fetchone()
+                dcan = dvb["canonical"] if dvb is not None else (dlc["canonical"] if dlc is not None else "")
+                _upsert_lifecycle(
+                    c, kind=dk_kind, bookmaker=dk_book, source=dk_src, sport=dk_sport, native=dk_nat,
+                    canonical=dcan, state="QUARANTINED", confidence=0.0,
+                    provenance=f"cascade:{author}", reason=f"dependent_on:{key_str}", now=t,
+                )
+                quarantined.append(dk)
+                MatchStore._audit(c, f"lifecycle:{dk}", "cascade_quarantine", f"from={key_str}")
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        c.close()
+    return {"quarantined": quarantined, "revoked_bindings": revoked_bindings}
+
+
+def reject_mapping(
+    path: str | os.PathLike,
+    kind: str,
+    bookmaker: str,
+    source: str,
+    sport: str,
+    native: str,
+    *,
+    reason: str,
+    author: str,
+    canonical: str = "",
+    now: float | None = None,
+) -> dict:
+    """Označí mapovanie ako REJECTED a revokuje prípadné aktívne overené viazanie."""
+    t = time.time() if now is None else float(now)
+    c = _open_registry_write(path)
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        vb = c.execute(
+            "SELECT canonical, revoked_at FROM verified_binding "
+            "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+            (kind, bookmaker, source, sport, native),
+        ).fetchone()
+        can = canonical or (vb["canonical"] if vb is not None else "")
+        revoked = False
+        if vb is not None and vb["revoked_at"] is None:
+            c.execute(
+                "UPDATE verified_binding SET revoked_at=?, revoke_author=?, revoke_reason=? "
+                "WHERE kind=? AND bookmaker=? AND source=? AND sport=? AND native=?",
+                (t, author, f"rejected: {reason}", kind, bookmaker, source, sport, native),
+            )
+            revoked = True
+        rev = _upsert_lifecycle(
+            c, kind=kind, bookmaker=bookmaker, source=source, sport=sport, native=native,
+            canonical=can, state="REJECTED", confidence=0.0,
+            provenance=f"reject:{author}", reason=reason, now=t,
+        )
+        MatchStore._audit(c, f"lifecycle:{kind}:{bookmaker}:{source}:{sport}:{native}",
+                          "reject", f"{author}: {reason}")
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        c.close()
+    return {"state": "REJECTED", "revision": rev, "revoked_binding": revoked}
+
+
+def recover_mapping(
+    path: str | os.PathLike,
+    kind: str,
+    bookmaker: str,
+    source: str,
+    sport: str,
+    native: str,
+    canonical: str,
+    *,
+    author: str,
+    provenance: str,
+    reason: str = "operator_recovery",
+    lineage: dict | None = None,
+    now: float | None = None,
+) -> dict:
+    """Bezpečná obnova z QUARANTINED/REVOKED/REJECTED do VERIFIED s explicitným auditom."""
+    t = time.time() if now is None else float(now)
+    action = record_verified_binding(
+        path, kind, bookmaker, source, sport, native, canonical,
+        provenance=provenance, author=author, confidence=1.0,
+        lineage=lineage or {"authority": author, "source_record": f"recovery:{reason}",
+                            "origins": ["manual_review", f"bookmaker:{bookmaker.lower()}"],
+                            "subject": native, "attested_by": author},
+        replace=True, revive=True,
+    )
+    c = _open_registry_write(path)
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        rev = _upsert_lifecycle(
+            c, kind=kind, bookmaker=bookmaker, source=source, sport=sport, native=native,
+            canonical=canonical, state="VERIFIED", confidence=1.0,
+            provenance=provenance, reason=reason, now=t,
+        )
+        MatchStore._audit(c, f"lifecycle:{kind}:{bookmaker}:{source}:{sport}:{native}",
+                          "recover", f"{author}: {canonical} ({reason})")
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        c.close()
+    return {"action": action, "state": "VERIFIED", "revision": rev}
+
+
+def list_mapping_states(path: str | os.PathLike, *, state: str | None = None,
+                        limit: int = 500) -> list[dict]:
+    """Read-only výpis stavov z `mapping_lifecycle` pre Inspector UI."""
+    f = Path(path)
+    if not f.exists():
+        return []
+    c = sqlite3.connect(f"file:{f.resolve()}?mode=ro", uri=True, timeout=2.0)
+    c.row_factory = sqlite3.Row
+    try:
+        if state:
+            rows = c.execute(
+                "SELECT * FROM mapping_lifecycle WHERE state=? ORDER BY updated_at DESC LIMIT ?",
+                (state, max(1, int(limit))),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT * FROM mapping_lifecycle ORDER BY updated_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["evidence"] = json.loads(d.pop("evidence_json") or "{}")
+            except json.JSONDecodeError:
+                d["evidence"] = {}
+            try:
+                d["dependents"] = json.loads(d.pop("dependents_json") or "[]")
+            except json.JSONDecodeError:
+                d["dependents"] = []
+            out.append(d)
+        return out
+    except sqlite3.Error:
+        return []
+    finally:
+        c.close()
+
+
+def recent_learning_activity(path: str | os.PathLike, *, limit: int = 100) -> list[dict]:
+    """Posledná aktivita učenia a revízií z tabuľky `audit`."""
+    f = Path(path)
+    if not f.exists():
+        return []
+    c = sqlite3.connect(f"file:{f.resolve()}?mode=ro", uri=True, timeout=2.0)
+    c.row_factory = sqlite3.Row
+    try:
+        rows = c.execute(
+            "SELECT id, at, subject, action, detail FROM audit "
+            "WHERE subject LIKE 'lifecycle:%' OR subject LIKE 'verified:%' OR subject LIKE 'review:%' "
+            "ORDER BY at DESC, id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error:
+        return []
+    finally:
+        c.close()
+
+
+def observe_cross_book_events(
+    path: str | os.PathLike,
+    sources: list[list[Event]],
+    *,
+    auto_promote: bool = True,
+    now: float | None = None,
+    author: str = "adaptive_learner",
+) -> dict:
+    """Automatické objavovanie kandidátov a bezpečné koroborované učenie z reálnych/historických dát.
+
+    Pravidlá ochrany pred kruhovým učením:
+    1. Nikdy sa neučí z čírej fuzzy podobnosti mien, z neoverených väzieb, z opakovaného pozorovania
+       toho istého zápasu, z podobnosti kurzov ani z dvoch kópií tej istej upstream rodiny
+       (`sister_feeds.upstream_feed_family`: napr. Tipos + Synottip = 1 upstream rodina).
+    2. Kotvou podložené pozorovania (auditované externé ID `sportradar` z rôznych upstream rodín,
+       kompatibilný šport, `dt <= 120 s` alebo koroborované `<= 900 s`, jednoznačná orientácia
+       a nekonfliktné mená): automaticky povýši na `VERIFIED` po `>= 2` rôznych zápasoch s `>= 2`
+       rôznymi súpermi bez akéhokoľvek konfliktu.
+    3. Bez externej kotvy (TT, tenis, esport, atď.): vyžaduje `>= 3` rôzne zápasy, `>= 2` rôznych
+       súperov, časový rozostup `>= 3600 s`, nezávislé upstream rodiny a buď presnú transliteráciu
+       (`lexical_pair_score >= 95`) s kompatibilnou súťažou/triedou, alebo už overeného druhého
+       účastníka.
+    4. Pri objavení konfliktného kanonického ID pre rovnaký `(kind, book, source, sport, native)`
+       okamžite presunie existujúce mapovanie do `QUARANTINED`, revokuje `verified_binding` a
+       kaskádovo zneplatní závislé mapovania.
+    """
+    from . import identity as _id, matcher as _m, sister_feeds as _sf
+
+    t = time.time() if now is None else float(now)
+    flat = [ev for src in sources for ev in src if ev.identity_source and ev.start is not None]
+    if len(flat) < 2:
+        return {"observations": 0, "candidates": 0, "promoted": 0, "quarantined": 0, "conflicts": []}
+
+    # Krok 1: Zozbieraj nezávislé pozorovania zo zdieľaných auditovaných kotiev (anchor-backed)
+    by_anchor: dict[tuple[bool, str, str], list[Event]] = {}
+    for ev in flat:
+        scope = ev.identity_source
+        for ns, rid in (ev.refs or {}).items():
+            canon_ns = _id.audited_external_canonical(scope, ns)
+            if canon_ns is not None and rid:
+                by_anchor.setdefault((ev.live, canon_ns, str(rid)), []).append(ev)
+
+    raw_obs: list[dict] = []
+    for (live, cns, rid), evs in by_anchor.items():
+        if len(evs) < 2:
+            continue
+        # Skupina len z rôznych stávkoviek a rôznych upstream feed rodín
+        by_book: dict[str, Event] = {}
+        for e in evs:
+            bk = e.identity_source[0]
+            if bk in by_book:
+                by_book = {}
+                break
+            by_book[bk] = e
+        if len(by_book) < 2:
+            continue
+        elist = sorted(by_book.values(), key=lambda x: x.id)
+        if len({e.sport for e in elist}) != 1:
+            continue
+        fams = {_sf.upstream_feed_family(e.identity_source[0]) for e in elist}
+        if len(fams) < 2:
+            continue
+        starts = [e.start.timestamp() for e in elist if e.start.utcoffset() is not None]
+        if len(starts) != len(elist):
+            continue
+        dt = max(starts) - min(starts)
+        if dt > 900.0:
+            continue
+        empty_ev = EvidenceSnapshot(t, True, (), frozenset())
+        founder = elist[0]
+        founder_sig = _id.fixture_evidence(founder, empty_ev)
+        if founder_sig is None:
+            continue
+        # Urči jednoznačnú orientáciu každého člena voči founderovi
+        aligned: list[tuple[Event, str]] = [(founder, "same")]
+        ok_group = True
+        for other in elist[1:]:
+            other_sig = _id.fixture_evidence(other, empty_ev)
+            if other_sig is None:
+                ok_group = False
+                break
+            ori, min_c, _margin, _dt = _m._anchor_bridge_orientation(founder, founder_sig, other, other_sig, max_dt=900.0)
+            if ori is None:
+                ok_group = False
+                break
+            if dt > 120.0 and min_c < 75:
+                ok_group = False
+                break
+            aligned.append((other, ori))
+        if not ok_group:
+            continue
+        # Kanonický identifikátor účastníka pre túto kotvu = stabilný kľúč z normalizovaných mien v kohorte
+        side_names: list[list[str]] = [[], []]
+        for e, ori in aligned:
+            h, a = (e.away, e.home) if ori == "swapped" else (e.home, e.away)
+            side_names[0].append(_id.exact_name(h))
+            side_names[1].append(_id.exact_name(a))
+        canon_sides = [
+            f"team:{founder.sport}:{min(_m.canon_name(n) or n for n in side_names[0])}",
+            f"team:{founder.sport}:{min(_m.canon_name(n) or n for n in side_names[1])}",
+        ]
+        if canon_sides[0] == canon_sides[1]:
+            continue
+        anchor_key = f"{cns}:{rid}"
+        fams_str = ",".join(sorted(fams))
+        for e, ori in aligned:
+            book, src = e.identity_source
+            ufam = fams_str
+            h_raw, a_raw = (e.away, e.home) if ori == "swapped" else (e.home, e.away)
+            h_ex, a_ex = _id.exact_name(h_raw), _id.exact_name(a_raw)
+            es = e.start.timestamp()
+            if h_ex:
+                raw_obs.append({
+                    "kind": "participant", "bookmaker": book, "source": src, "sport": e.sport,
+                    "native": h_ex, "canonical": canon_sides[0],
+                    "fixture_key": f"anchor:{anchor_key}", "opponent_key": canon_sides[1],
+                    "anchor_ref": anchor_key, "evidence_source": f"anchor:{cns}",
+                    "upstream_family": ufam, "event_start": es,
+                })
+            if a_ex:
+                raw_obs.append({
+                    "kind": "participant", "bookmaker": book, "source": src, "sport": e.sport,
+                    "native": a_ex, "canonical": canon_sides[1],
+                    "fixture_key": f"anchor:{anchor_key}", "opponent_key": canon_sides[0],
+                    "anchor_ref": anchor_key, "evidence_source": f"anchor:{cns}",
+                    "upstream_family": ufam, "event_start": es,
+                })
+            if e.competition_id:
+                comp_canon = f"comp:{e.sport}:{min(_m.canon_name(x.league) or _id.exact_name(x.league) for x, _ in aligned)}"
+                raw_obs.append({
+                    "kind": "competition", "bookmaker": book, "source": src, "sport": e.sport,
+                    "native": str(e.competition_id), "canonical": comp_canon,
+                    "fixture_key": f"anchor:{anchor_key}",
+                    "opponent_key": f"{canon_sides[0]}|{canon_sides[1]}",
+                    "anchor_ref": anchor_key, "evidence_source": f"anchor:{cns}",
+                    "upstream_family": ufam, "event_start": es,
+                })
+
+    # Krok 2: Bez-kotvové pozorovania (TT, tenis, esport, atď.) z prísnej transliterácie/exact zhody
+    # pri rovnakom športe, tesnom výkope (dt <= 300 s) a dvoch rôznych upstream rodinách.
+    by_bucket: dict[tuple[str, bool, int], list[Event]] = {}
+    for ev in flat:
+        if ev.start.utcoffset() is None:
+            continue
+        if any(_id.audited_external_canonical(ev.identity_source, ns) for ns in (ev.refs or {})):
+            continue
+        bkt = int(ev.start.timestamp() // 300)
+        by_bucket.setdefault((ev.sport, ev.live, bkt), []).append(ev)
+    for (sport, live, _bkt), evs in by_bucket.items():
+        if len(evs) < 2 or len(evs) > 120:
+            continue
+        for i, a in enumerate(evs):
+            ba, sa = a.identity_source
+            fa = _sf.upstream_feed_family(ba)
+            for b in evs[i + 1:]:
+                bb, sb = b.identity_source
+                if ba == bb or fa == _sf.upstream_feed_family(bb):
+                    continue
+                if abs(a.start.timestamp() - b.start.timestamp()) > 300.0:
+                    continue
+                # Esport titul nesmie chýbať alebo kolidovať
+                if sport == "esports":
+                    ga, gb = _id.esport_game(a.league), _id.esport_game(b.league)
+                    if not ga or not gb or ga != gb:
+                        continue
+                kind_p = _id.participant_kind(sport, a.home, a.away)
+                sq_a = _id.squad_class_from_text(f"{a.home} {a.away} {a.league}")
+                sq_b = _id.squad_class_from_text(f"{b.home} {b.away} {b.league}")
+                sh, _, _ = _m.lexical_pair_score(a.home, b.home, kind=kind_p, squad_a=sq_a, squad_b=sq_b)
+                sa_sc, _, _ = _m.lexical_pair_score(a.away, b.away, kind=kind_p, squad_a=sq_a, squad_b=sq_b)
+                if sh < 95 or sa_sc < 95:
+                    continue
+                ch = f"team:{sport}:{min(_m.canon_name(a.home) or _id.exact_name(a.home), _m.canon_name(b.home) or _id.exact_name(b.home))}"
+                ca = f"team:{sport}:{min(_m.canon_name(a.away) or _id.exact_name(a.away), _m.canon_name(b.away) or _id.exact_name(b.away))}"
+                if ch == ca:
+                    continue
+                fkey = f"noanchor:{sport}:{int(min(a.start.timestamp(), b.start.timestamp()))}:{ch}:{ca}"
+                for ev, bk, src, ufam in ((a, ba, sa, fa), (b, bb, sb, _sf.upstream_feed_family(bb))):
+                    es = ev.start.timestamp()
+                    for nat_raw, can, opp in ((ev.home, ch, ca), (ev.away, ca, ch)):
+                        nat = _id.exact_name(nat_raw)
+                        if nat:
+                            raw_obs.append({
+                                "kind": "participant", "bookmaker": bk, "source": src, "sport": sport,
+                                "native": nat, "canonical": can,
+                                "fixture_key": fkey, "opponent_key": opp,
+                                "anchor_ref": None, "evidence_source": "no_anchor:exact_translit",
+                                "upstream_family": ufam, "event_start": es,
+                            })
+
+    if not raw_obs:
+        return {"observations": 0, "candidates": 0, "promoted": 0, "quarantined": 0, "conflicts": []}
+
+    # Krok 2.5: Zjednotenie kanonických názvov v rámci rovnakej overenej zložky (napr. 2-book + 2-book -> 3-book)
+    # Zabraňuje falošným self-konfliktom typu "ABA Liga" vs "Jadranska liga" pri rôznych dvojiciach stávkoviek,
+    # ale NIKDY neskrýva konflikt dvoch odlišných už existujúcich kanonických záznamov v DB.
+    by_cohort: dict[tuple[str, str, str], list[int]] = {}
+    for idx, o in enumerate(raw_obs):
+        by_cohort.setdefault((o["kind"], o["fixture_key"], o["canonical"]), []).append(idx)
+    uf_parent: dict[tuple[str, str, str, str, str], tuple[str, str, str, str, str]] = {}
+
+    def _uf_find(x):
+        while uf_parent.get(x, x) != x:
+            uf_parent[x] = uf_parent.get(uf_parent[x], uf_parent[x])
+            x = uf_parent[x]
+        return x
+
+    def _uf_union(a, b):
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            if ra < rb:
+                uf_parent[rb] = ra
+            else:
+                uf_parent[ra] = rb
+
+    node_canons: dict[tuple[str, str, str, str, str], set[str]] = {}
+    for idx, o in enumerate(raw_obs):
+        k = (o["kind"], o["bookmaker"], o["source"], o["sport"], o["native"])
+        uf_parent.setdefault(k, k)
+        node_canons.setdefault(k, set()).add(o["canonical"])
+    for indices in by_cohort.values():
+        if len(indices) < 2:
+            continue
+        k0 = (raw_obs[indices[0]]["kind"], raw_obs[indices[0]]["bookmaker"],
+              raw_obs[indices[0]]["source"], raw_obs[indices[0]]["sport"], raw_obs[indices[0]]["native"])
+        for j in indices[1:]:
+            kj = (raw_obs[j]["kind"], raw_obs[j]["bookmaker"],
+                  raw_obs[j]["source"], raw_obs[j]["sport"], raw_obs[j]["native"])
+            # Zjednoť len v rámci rovnakého druhu a športu
+            if k0[0] == kj[0] and k0[3] == kj[3]:
+                _uf_union(k0, kj)
+
+    # Zisti existujúce kanonické záznamy v DB pre dotknuté uzly
+    existing_db_canons: dict[tuple[str, str, str, str, str], set[str]] = {}
+    c_pre = _open_registry_write(path)
+    try:
+        for r in c_pre.execute(
+            "SELECT kind, bookmaker, source, sport, native, canonical FROM verified_binding WHERE revoked_at IS NULL"
+        ).fetchall():
+            existing_db_canons.setdefault(
+                (r["kind"], r["bookmaker"], r["source"], r["sport"], r["native"]), set()
+            ).add(r["canonical"])
+        for r in c_pre.execute(
+            "SELECT DISTINCT kind, bookmaker, source, sport, native, canonical FROM learning_observation"
+        ).fetchall():
+            existing_db_canons.setdefault(
+                (r["kind"], r["bookmaker"], r["source"], r["sport"], r["native"]), set()
+            ).add(r["canonical"])
+    finally:
+        c_pre.close()
+
+    comp_nodes: dict[tuple[str, str, str, str, str], list[tuple[str, str, str, str, str]]] = {}
+    for k in uf_parent:
+        comp_nodes.setdefault(_uf_find(k), []).append(k)
+    unified_canon: dict[tuple[str, str, str, str, str], str] = {}
+    for root, members in comp_nodes.items():
+        if len(members) > 20:
+            continue  # Bezpečnostný strop: zabráň tranzitívnemu zrúteniu veľkej zložky
+        db_c = set()
+        new_c = set()
+        for m in members:
+            db_c.update(existing_db_canons.get(m, ()))
+            new_c.update(node_canons.get(m, ()))
+        if len(db_c) > 1:
+            continue  # Reálny konflikt voči DB -> nechaj nezjednotené, nech ho karanténa zachytí
+        chosen = next(iter(db_c)) if len(db_c) == 1 else min(new_c)
+        for m in members:
+            unified_canon[m] = chosen
+    for o in raw_obs:
+        k = (o["kind"], o["bookmaker"], o["source"], o["sport"], o["native"])
+        if k in unified_canon:
+            o["canonical"] = unified_canon[k]
+
+    # Krok 3: Transakčný zápis pozorovaní, detekcia konfliktov a vyhodnotenie povýšenia (1 SQLite spojenie)
+    c = _open_registry_write(path)
+    inserted_obs = 0
+    touched_keys: set[tuple[str, str, str, str, str]] = set()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        for o in raw_obs:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO learning_observation("
+                "kind, bookmaker, source, sport, native, canonical, fixture_key, opponent_key, "
+                "anchor_ref, evidence_source, upstream_family, event_start, observed_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (o["kind"], o["bookmaker"], o["source"], o["sport"], o["native"], o["canonical"],
+                 o["fixture_key"], o["opponent_key"], o["anchor_ref"], o["evidence_source"],
+                 o["upstream_family"], o["event_start"], t),
+            )
+            if cur.rowcount:
+                inserted_obs += 1
+            touched_keys.add((o["kind"], o["bookmaker"], o["source"], o["sport"], o["native"]))
+
+        # Načítaj pozorovania, lifecycle a verified_binding jedným prechodom
+        obs_by_key: dict[tuple[str, str, str, str, str], list] = {}
+        for r in c.execute(
+            "SELECT kind, bookmaker, source, sport, native, canonical, fixture_key, opponent_key, "
+            "anchor_ref, evidence_source, upstream_family, event_start FROM learning_observation"
+        ).fetchall():
+            k = (r["kind"], r["bookmaker"], r["source"], r["sport"], r["native"])
+            if k in touched_keys:
+                obs_by_key.setdefault(k, []).append(r)
+        lc_by_key: dict[tuple[str, str, str, str, str], tuple[str, str]] = {}
+        for r in c.execute(
+            "SELECT kind, bookmaker, source, sport, native, state, canonical FROM mapping_lifecycle"
+        ).fetchall():
+            k = (r["kind"], r["bookmaker"], r["source"], r["sport"], r["native"])
+            if k in touched_keys:
+                lc_by_key[k] = (r["state"], r["canonical"])
+        vb_by_key: dict[tuple[str, str, str, str, str], tuple[str, Any]] = {}
+        for r in c.execute(
+            "SELECT kind, bookmaker, source, sport, native, canonical, revoked_at FROM verified_binding"
+        ).fetchall():
+            k = (r["kind"], r["bookmaker"], r["source"], r["sport"], r["native"])
+            if k in touched_keys:
+                vb_by_key[k] = (r["canonical"], r["revoked_at"])
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        c.close()
+
+    candidates = 0
+    promoted = 0
+    quarantined = 0
+    conflicts: list[dict] = []
+    to_quarantine: list[tuple] = []
+    to_promote_vb: list[tuple] = []
+    to_upsert_lc: list[tuple] = []
+    to_audit: list[tuple] = []
+    to_note_cand: list[tuple] = []
+
+    for kind, bookmaker, source, sport, native in sorted(touched_keys):
+        k = (kind, bookmaker, source, sport, native)
+        rows = obs_by_key.get(k, [])
+        lc = lc_by_key.get(k)
+        vb = vb_by_key.get(k)
+
+        if lc is not None and lc[0] in ("REJECTED", "REVOKED"):
+            continue
+        canonicals = sorted({r["canonical"] for r in rows})
+        if len(canonicals) > 1 or (
+            vb is not None and vb[1] is None and vb[0] not in canonicals
+        ):
+            reason = f"conflicting_canonicals:{canonicals}"
+            to_quarantine.append((kind, bookmaker, source, sport, native, reason, canonicals, len(rows)))
+            continue
+
+        if not canonicals:
+            continue
+        canonical = canonicals[0]
+        anchor_rows = [r for r in rows if r["anchor_ref"]]
+        anchor_fixtures = {r["fixture_key"] for r in anchor_rows}
+        anchor_opponents = {r["opponent_key"] for r in anchor_rows}
+        all_fixtures = {r["fixture_key"] for r in rows}
+        all_opponents = {r["opponent_key"] for r in rows}
+        starts = [float(r["event_start"]) for r in rows]
+        span_sec = (max(starts) - min(starts)) if len(starts) >= 2 else 0.0
+
+        anchor_ok = (
+            len(anchor_fixtures) >= ANCHOR_PROMOTE_MIN_FIXTURES
+            and len(anchor_opponents) >= ANCHOR_PROMOTE_MIN_OPPONENTS
+        )
+        no_anchor_ok = (
+            len(all_fixtures) >= NO_ANCHOR_PROMOTE_MIN_FIXTURES
+            and len(all_opponents) >= NO_ANCHOR_PROMOTE_MIN_OPPONENTS
+            and span_sec >= NO_ANCHOR_PROMOTE_MIN_SPAN_SEC
+        )
+
+        ev_summary = {
+            "fixtures": len(all_fixtures),
+            "anchor_fixtures": len(anchor_fixtures),
+            "opponents": len(all_opponents),
+            "span_sec": round(span_sec, 1),
+            "sources": sorted({r["evidence_source"] for r in rows}),
+        }
+        if auto_promote and (anchor_ok or no_anchor_ok) and (lc is None or lc[0] != "QUARANTINED"):
+            prov = "auto:anchor_corroborated" if anchor_ok else "auto:multi_fixture_corroborated"
+            origins_set: set[str] = set()
+            for r in rows:
+                if r["evidence_source"]:
+                    origins_set.add(str(r["evidence_source"]))
+                for part in str(r["upstream_family"] or "").split(","):
+                    part = part.strip()
+                    if part:
+                        origins_set.add(f"upstream:{part}")
+            origins_list = sorted(origins_set)[:8]
+            if len(origins_list) < 2:
+                origins_list = sorted(origins_set | {f"bookmaker:{bookmaker.lower()}", "adaptive_corroboration"})[:8]
+            lineage = {
+                "authority": "adaptive_learner",
+                "source_record": f"{prov}:{len(all_fixtures)}f/{len(all_opponents)}o",
+                "origins": origins_list,
+                "subject": f"{bookmaker}/{sport}/{native}",
+                "attested_by": author,
+            }
+            conf = 0.98 if anchor_ok else 0.92
+            if vb is None or vb[1] is not None:
+                to_promote_vb.append((kind, bookmaker, source, sport, native, canonical, prov, conf, lineage))
+            to_upsert_lc.append((kind, bookmaker, source, sport, native, canonical, "VERIFIED", conf, prov, "auto_promoted", ev_summary))
+            to_audit.append((f"lifecycle:{kind}:{bookmaker}:{source}:{sport}:{native}", "auto_promote", f"{canonical} ({prov})"))
+            promoted += 1
+        else:
+            if lc is None or lc[0] not in ("VERIFIED", "QUARANTINED"):
+                to_upsert_lc.append((
+                    kind, bookmaker, source, sport, native, canonical, "CANDIDATE",
+                    min(0.85, 0.35 + 0.15 * len(all_fixtures)),
+                    "auto:candidate", "insufficient_corroboration", ev_summary,
+                ))
+                candidates += 1
+            to_note_cand.append((kind, bookmaker, source, sport, native, canonical, ev_summary))
+
+    for kind, bookmaker, source, sport, native, reason, canonicals, n_rows in to_quarantine:
+        qres = quarantine_mapping(
+            path, kind, bookmaker, source, sport, native,
+            reason=reason, author=author,
+            evidence={"canonicals": canonicals, "observations": n_rows},
+            cascade=True, now=t,
+        )
+        quarantined += len(qres["quarantined"])
+        conflicts.append({"key": f"{kind}:{bookmaker}:{source}:{sport}:{native}",
+                          "canonicals": canonicals, "quarantined": qres["quarantined"]})
+
+    for kind, bookmaker, source, sport, native, canonical, prov, conf, lineage in to_promote_vb:
+        record_verified_binding(
+            path, kind, bookmaker, source, sport, native, canonical,
+            provenance=prov, author=author, confidence=conf, lineage=lineage,
+            replace=False, revive=False,
+        )
+
+    if to_upsert_lc or to_note_cand:
+        c = _open_registry_write(path)
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            for kind, bookmaker, source, sport, native, canonical, state, conf, prov, reason, ev_summary in to_upsert_lc:
+                _upsert_lifecycle(
+                    c, kind=kind, bookmaker=bookmaker, source=source, sport=sport,
+                    native=native, canonical=canonical, state=state,
+                    confidence=conf, provenance=prov, reason=reason, evidence=ev_summary, now=t,
+                )
+            for target, action, detail in to_audit:
+                MatchStore._audit(c, target, action, detail)
+            for kind, bookmaker, source, sport, native, canonical, ev_summary in to_note_cand:
+                c.execute(
+                    "INSERT INTO identity_candidate(kind, bookmaker, source, sport, native, canonical, "
+                    "evidence_json, first_seen, last_seen, hits) VALUES(?,?,?,?,?,?,?,?,?,1) "
+                    "ON CONFLICT(kind, bookmaker, source, sport, native, canonical) DO UPDATE SET "
+                    "evidence_json=excluded.evidence_json, last_seen=excluded.last_seen, hits=hits+1",
+                    (kind, bookmaker, source, sport, native, canonical,
+                     json.dumps(ev_summary, sort_keys=True, ensure_ascii=False), t, t),
+                )
+            c.execute("COMMIT")
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            c.close()
+    return {
+        "observations": inserted_obs,
+        "candidates": candidates,
+        "promoted": promoted,
+        "quarantined": quarantined,
+        "conflicts": conflicts,
+    }
+
+
+def bootstrap_friend_aliases(
+    path: str | os.PathLike,
+    aliases: str | os.PathLike | dict[str, str],
+    *,
+    snapshots: list[list[Event]] | None = None,
+    now: float | None = None,
+    author: str = "bootstrap:surebettester",
+) -> dict:
+    """Prevedie globálne referenčné aliasy (~619 z `aliases.json`) na scoped návrhy (CANDIDATE).
+
+    Nikdy ich neimportuje slepo ako globálne dôveryhodné produkčné mapovania:
+    - deteguje reťazce (A -> B -> C), nejednoznačné ciele a krížovo-športové kolízie
+      (napr. `Novyj Urengoj -> Fakel`),
+    - ak sú dodané lokálne snímky (`snapshots`), určí šport/stávkovku/zdroj a overí
+      podporu cez nezávislé auditované kotvy; automaticky povýši len plne podložené mapovania,
+    - všetko nepodložené, nejednoznačné alebo konfliktné ostáva v `CANDIDATE` (alebo `QUARANTINED`)
+      pripravené pre Review Queue.
+    """
+    from . import identity as _id, matcher as _m, sister_feeds as _sf
+
+    t = time.time() if now is None else float(now)
+    if isinstance(aliases, (str, os.PathLike)):
+        raw_map = json.loads(Path(aliases).read_text(encoding="utf-8"))
+    else:
+        raw_map = dict(aliases)
+    if not isinstance(raw_map, dict):
+        raise ValueError("aliases musí byť JSON objekt {raw: target}")
+
+    # 1. Normalizácia, detekcia reťazcov a kolízií
+    norm_map: dict[str, tuple[str, str]] = {}   # exact(raw) -> (raw, target)
+    chains: list[str] = []
+    exact_targets = {_id.exact_name(v) for v in raw_map.values() if isinstance(v, str)}
+    for k, v in raw_map.items():
+        if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+            continue
+        ek, ev = _id.exact_name(k), _id.exact_name(v)
+        if not ek or not ev or ek == ev:
+            continue
+        if ek in exact_targets:
+            chains.append(f"{k} -> {v}")
+        norm_map[ek] = (k, v)
+
+    # 2. Kontext z lokálnych snímok (ak sú k dispozícii): zisti (sport, bookmaker, source) pre raw mená
+    # a skontroluj nezávislú koroboráciu cez auditované Sportradar kotvy.
+    seen_scopes: dict[str, set[tuple[str, str, str]]] = {}   # exact_name -> {(book, source, sport)}
+    anchor_corrob: dict[tuple[str, str, str, str], set[tuple[str, str]]] = {}  # (book,src,sport,native) -> {(anchor,opp)}
+    if snapshots:
+        flat = [e for s in snapshots for e in s if e.identity_source]
+        by_anchor: dict[tuple[str, str], list[Event]] = {}
+        for e in flat:
+            bk, src = e.identity_source
+            for side in (e.home, e.away):
+                ex = _id.exact_name(side)
+                if ex:
+                    seen_scopes.setdefault(ex, set()).add((bk, src, e.sport))
+            for ns, rid in (e.refs or {}).items():
+                cns = _id.audited_external_canonical(e.identity_source, ns)
+                if cns and rid:
+                    by_anchor.setdefault((cns, str(rid)), []).append(e)
+        for (cns, rid), evs in by_anchor.items():
+            if len(evs) < 2 or len({e.sport for e in evs}) != 1:
+                continue
+            if len({_sf.upstream_feed_family(e.identity_source[0]) for e in evs}) < 2:
+                continue
+            empty_ev = EvidenceSnapshot(t, True, (), frozenset())
+            sigs_map = {e.id: _id.fixture_evidence(e, empty_ev) for e in evs}
+            # Zápas s kotvou: ak jedna stávkovka má raw meno `ek` a druhá cieľ `ev` na tej istej strane
+            for a in evs:
+                for b in evs:
+                    if a.id == b.id:
+                        continue
+                    if _sf.are_same_upstream_family(a.identity_source[0], b.identity_source[0]):
+                        continue
+                    sig_a, sig_b = sigs_map.get(a.id), sigs_map.get(b.id)
+                    if sig_a is None or sig_b is None:
+                        continue
+                    ori, _min_c, _margin, _dt = _m._anchor_bridge_orientation(a, sig_a, b, sig_b, max_dt=900.0)
+                    if ori is None:
+                        continue
+                    pairs = ((a.home, b.home, b.away), (a.away, b.away, b.home)) if ori == "same" else (
+                        (a.home, b.away, b.home), (a.away, b.home, b.away)
+                    )
+                    for ra, rb, opp in pairs:
+                        eka, ekb = _id.exact_name(ra), _id.exact_name(rb)
+                        if eka in norm_map:
+                            target_ex = _id.exact_name(norm_map[eka][1])
+                            if ekb == target_ex or _m.canon_name(rb) == _m.canon_name(norm_map[eka][1]):
+                                key = (a.identity_source[0], a.identity_source[1], a.sport, eka)
+                                anchor_corrob.setdefault(key, set()).add((f"{cns}:{rid}", _id.exact_name(opp)))
+
+    proposals = 0
+    verified = 0
+    cross_sport_flagged = 0
+    chained_flagged = 0
+    c = _open_registry_write(path)
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        for ek, (raw_k, raw_v) in sorted(norm_map.items()):
+            scopes = sorted(seen_scopes.get(ek, set()))
+            sports = {sp for _, _, sp in scopes}
+            is_chain = ek in exact_targets
+            if is_chain:
+                chained_flagged += 1
+            if len(sports) > 1:
+                cross_sport_flagged += 1
+            if not scopes:
+                # Nezachytili sme v snímkach -> ohraničený neoverený návrh pre manuálnu revíziu
+                scopes = [("reference", "surebettester", "unknown")]
+            for bk, src, sport in scopes:
+                canonical = f"team:{sport}:{_m.canon_name(raw_v) or _id.exact_name(raw_v)}"
+                corrob = anchor_corrob.get((bk, src, sport, ek), set())
+                anchors = {a for a, _ in corrob}
+                opps = {o for _, o in corrob}
+                reasons = []
+                if is_chain:
+                    reasons.append("ambiguous_alias_chain")
+                if len(sports) > 1:
+                    reasons.append(f"cross_sport_bleed:{sorted(sports)}")
+                ev_info = {
+                    "reference_raw": raw_k, "reference_target": raw_v,
+                    "anchor_fixtures": len(anchors), "anchor_opponents": len(opps),
+                    "flags": reasons,
+                }
+                can_promote = (
+                    sport != "unknown"
+                    and not reasons
+                    and len(anchors) >= ANCHOR_PROMOTE_MIN_FIXTURES
+                    and len(opps) >= ANCHOR_PROMOTE_MIN_OPPONENTS
+                )
+                if can_promote:
+                    # Overenie priamo v tej istej transakcii (ak ešte neexistuje aktívne viazanie)
+                    existing = c.execute(
+                        "SELECT canonical, revoked_at FROM verified_binding "
+                        "WHERE kind='participant' AND bookmaker=? AND source=? AND sport=? AND native=?",
+                        (bk, src, sport, ek),
+                    ).fetchone()
+                    if existing is None:
+                        lin = json.dumps({
+                            "authority": "bootstrap_corroborated",
+                            "source_record": f"surebettester:{raw_k}->{raw_v}",
+                            "origins": ["surebettester_aliases", "audited_sportradar"],
+                            "subject": f"{bk}/{sport}/{ek}",
+                            "attested_by": author,
+                        }, ensure_ascii=False, sort_keys=True)
+                        c.execute(
+                            "INSERT INTO verified_binding(kind, bookmaker, source, sport, native, "
+                            "canonical, confidence, provenance, author, verified_at, valid_until, lineage) "
+                            "VALUES('participant',?,?,?,?,?,?,?,?,?,NULL,?)",
+                            (bk, src, sport, ek, canonical, 0.96,
+                             "bootstrap:reference_anchor_corroborated", author, t, lin),
+                        )
+                        _upsert_lifecycle(
+                            c, kind="participant", bookmaker=bk, source=src, sport=sport,
+                            native=ek, canonical=canonical, state="VERIFIED", confidence=0.96,
+                            provenance="bootstrap:reference_anchor_corroborated",
+                            reason="corroborated_by_audited_anchors", evidence=ev_info, now=t,
+                        )
+                        verified += 1
+                        continue
+                state = "QUARANTINED" if len(sports) > 1 else "CANDIDATE"
+                _upsert_lifecycle(
+                    c, kind="participant", bookmaker=bk, source=src, sport=sport,
+                    native=ek, canonical=canonical, state=state,
+                    confidence=0.4 if not reasons else 0.1,
+                    provenance="bootstrap:reference_proposal",
+                    reason=",".join(reasons) if reasons else "uncorroborated_reference_alias",
+                    evidence=ev_info, now=t,
+                )
+                proposals += 1
+        MatchStore._audit(
+            c, "bootstrap:surebettester", "import_proposals",
+            f"total={len(norm_map)} verified={verified} proposals={proposals} "
+            f"chains={chained_flagged} cross_sport={cross_sport_flagged}",
+        )
+        c.execute("COMMIT")
+    except Exception:
+        try:
+            c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        c.close()
+    return {
+        "input_aliases": len(raw_map),
+        "normalized": len(norm_map),
+        "verified": verified,
+        "proposals": proposals,
+        "chains_flagged": chained_flagged,
+        "cross_sport_flagged": cross_sport_flagged,
+    }
 
 
 class MatchStore:

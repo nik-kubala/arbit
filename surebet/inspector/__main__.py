@@ -20,15 +20,17 @@ import threading
 
 from .. import config
 from ..match_profiles import ProfileStore
+from ..review_queue import ReviewQueue, register_review_routes
 from .arb import ArbSearch
 from .arb_history import ArbHistory
+from .overlap_export import OverlapProducer, register_overlap_route
 from .history import MIN_FREE_MB, RETAIN_DAYS, RETAIN_MB
 from .fleet import MAX_LANES, MAX_STREAMS, Fleet
 from .hub import Hub, Endpoint, enabled_from_config, endpoints_from_config
 from .ingest import make_ingest_server
 from .producers import BOOKMAKER_RE, ProducersFile
 from .ops import OpsMonitor, parse_ops, parse_ops_files, redact_url
-from .server import make_server
+from .server import RouteRegistry, make_server
 
 
 def _interrupt(*_):
@@ -134,6 +136,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-body-mb", type=float, default=64.0)
     ap.add_argument("--max-books", type=int, default=MAX_LANES, help="strop aktívnych stávkoviek (push dráh)")
     ap.add_argument("--max-streams", type=int, default=MAX_STREAMS, help="strop prúdov na inštanciu producenta")
+    ap.add_argument("--overlap-file", default=None, metavar="SÚBOR",
+                    help="atómový výstupný súbor pre surebet-overlap/1 (predvolene v --history-dir/overlap.json)")
+    ap.add_argument("--review-db", default=None, metavar="SÚBOR",
+                    help="SQLite databáza pre jednotnú 3-kategóriovú Review Queue")
     a = ap.parse_args(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if a.only_export:
@@ -155,10 +161,16 @@ def main(argv: list[str] | None = None) -> int:
     profiles.ensure()
     arb_history = ArbHistory(os.path.join(a.history_dir, "arb_history.sqlite3"), retain_days=a.retain_days,
                              retain_mb=a.retain_mb, min_free_mb=a.min_free_mb)
-    arb = ArbSearch(hub, profiles=profiles, history=arb_history)
+    overlap_path = a.overlap_file or os.path.join(a.history_dir, "overlap.json")
+    overlap = OverlapProducer(output_path=overlap_path)
+    review_db = a.review_db or os.path.join(a.history_dir, "review_queue.sqlite3")
+    review_q = ReviewQueue(review_db, registry_path=config.MATCH_REGISTRY_FILE)
+    arb = ArbSearch(hub, profiles=profiles, history=arb_history, overlap_producer=overlap)
     hub.processing_extra = arb.resource_summary
-    server = make_server(hub, arb, a.host, a.port)
-    ingest = None
+    routes = RouteRegistry()
+    register_overlap_route(routes, overlap)
+    register_review_routes(routes, review_q, registry_path=config.MATCH_REGISTRY_FILE)
+    server = make_server(hub, arb, a.host, a.port, routes=routes)
     if not a.no_ingest:
         pf = ProducersFile(a.producers)
         fleet = Fleet(hub, pf, state_path=os.path.join(a.history_dir, "servers.json"),

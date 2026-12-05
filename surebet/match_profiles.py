@@ -32,6 +32,8 @@ LANES = ("production", "shadow")
 PARAMS: dict[str, tuple] = {
     "spelling_tolerance": (True, None, None, "verified",
                            "Rovnaká dôveryhodná kotva s iným nezamapovaným zápisom mien je neoverený pár, nie iný zápas"),
+    "anchor_bridge": (False, None, None, "verified",
+                      "Overené premostenie cez auditované externé ID (Sportradar/Betradar) s trojstavovým dt pravidlom"),
     "diagnostic": (True, None, None, "diagnostic",
                    "Neoverení kandidáti párovania (len Inspector, nikdy sa nepublikujú)"),
     "min_confidence": (0, 0, 100, "diagnostic", "Najnižšia istota neovereného páru, ktorý profil prijme (%)"),
@@ -44,16 +46,25 @@ PARAMS: dict[str, tuple] = {
     "witness_veto": (False, None, None, "diagnostic",
                      "Hlavička bez cien (svedok inej rodiny) zamietne celú skupinu"),
     "window_sec": (300, 60, 3600, "diagnostic", "Najväčšia odchýlka výkopu porovnávaných hlavičiek (s)"),
+    "enhanced_normalization": (False, None, None, "diagnostic",
+                               "Viacjazyčná normalizácia (SK/CS/EN/DE), transliterácia TR/TR1, iniciály a štvorhry"),
+    "adaptive_window": (False, None, None, "diagnostic",
+                        "Športovo adaptívne okná odchýlky výkopu (TT/esport/baseball max 20 min, futbal až 3 h pri plnej zhode)"),
 }
 PRESETS: dict[str, tuple[str, dict]] = {
     "current": ("Aktuálne pravidlá (10b6b7e)", {}),
+    "wave1": ("Wave 1 (auditované kotvy + viacjazyčné párovanie + adaptívne okná)", {
+        "anchor_bridge": True,
+        "enhanced_normalization": True,
+        "adaptive_window": True,
+        "window_sec": 1200,
+    }),
     "c5cc0ed": ("Pravidlá c5cc0ed (pred opravou kandidátov)", {
         "spelling_tolerance": False, "containment_tiers": False, "anchor_substitution": False,
         "orientation_dominance": False, "witness_veto": True}),
     "verified_only": ("Iba overené zápasy", {"diagnostic": False}),
     "strict90": ("Neoverené až od istoty 90 %", {"min_confidence": 90}),
 }
-# 0,2 jadra = odporúčaný strop z merania na proxmox2 (30. 11. 2026, docs/arb-profile-comparison.md)
 COMPARE_DEFAULT = {"enabled": False, "max_cpu_share": 0.2}
 
 

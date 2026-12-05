@@ -21,8 +21,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from itertools import combinations
 
-from .. import config, match_profiles
+from .. import config, consistency, match_profiles
 from ..arbitrage import classify_opportunities
+from ..ingestion import deeplink
 from ..incremental_match import MatchMemo
 from ..matcher import current_cohort, resolve_verified
 from ..match_store import evidence_snapshot
@@ -141,7 +142,8 @@ class Lane:
         for live, ph in inp.phases.items():
             phase = "live" if live else "prematch"
             resolved = resolve_verified(ph.exports, evidence=inp.evidence, memo=self._match[live],
-                                        spelling=self.params["spelling_tolerance"])
+                                        spelling=self.params["spelling_tolerance"],
+                                        anchor_bridge=self.params.get("anchor_bridge", False))
             comp.resolved[live] = resolved
             counts["identity_decisions"][phase] = resolved.decisions[:200]
             ops = classify_opportunities(resolved.confirmed, **ph.options)
@@ -230,6 +232,20 @@ class Lane:
         self._diagnostic_family = family
         self.last_run, self.runs, self.error, self.last_counts = now, self.runs + 1, None, counts
         self.last_input = {"seq": inp.seq, "digest": inp.revision["digest"], "at": inp.now}
+        if self.key == "A" and search.overlap_producer is not None:
+            try:
+                verified_events = [ev for r in comp.resolved.values() for ev in r.confirmed]
+                diag_cands = [g for p in comp.plans.values() for g in p.groups]
+                active_sbs = [sb for sbs in comp.sbs.values() for sb in sbs]
+                search.overlap_producer.build_and_publish(
+                    verified_events=verified_events,
+                    diagnostic_candidates=diag_cands,
+                    active_surebets=active_sbs,
+                    registry_revision=str(inp.revision.get("digest") or ""),
+                    now=now,
+                )
+            except Exception:
+                log.warning("publikovanie overlap snapshotu zlyhalo", exc_info=True)
         return changes
 
     def _prune(self, now: float) -> None:
@@ -287,14 +303,37 @@ class Lane:
                 view["match_confidence"] = {"score": None, "pairs": []}
             if not actionable:
                 view["stake"] = None
-                view["legs"] = [dict(leg, stake=None, link=None) for leg in row["legs"]]
+                view["legs"] = [
+                    dict(
+                        leg,
+                        stake=None,
+                        link=None,
+                        deep_link={
+                            "schema": deeplink.SCHEMA,
+                            "bookmaker": leg["bookmaker"],
+                            "native_event_id": leg.get("fixture") or "",
+                            "native_market_id": leg.get("market_id"),
+                            "native_selection_id": leg.get("selection_id"),
+                            "event_url": None,
+                            "market_url": None,
+                            "betslip_url": None,
+                            "prefill_params": {},
+                            "best_navigation_url": None,
+                            "capabilities": None,
+                            "limitations": ["unverified_or_not_actionable"],
+                        },
+                    )
+                    for leg in row["legs"]
+                ]
             opps.append(view)
         return opps
 
 
 class ArbSearch:
-    def __init__(self, hub, clock=time.time, interval: float = SCAN_SEC, *, profiles=None, history=None, guard=None):
+    def __init__(self, hub, clock=time.time, interval: float = SCAN_SEC, *, profiles=None, history=None, guard=None,
+                 overlap_producer=None):
         self.hub, self._clock, self.interval = hub, clock, interval
+        self.overlap_producer = overlap_producer
         self._lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._wake = threading.Event()
@@ -706,6 +745,7 @@ class ArbSearch:
 
     def _record(self, sb, live: bool, max_age, now: float, family: dict[str, str], rating, diagnostic: bool) -> dict:
         legs = []
+        is_verified = (not diagnostic) and bool(sb.identity_verified)
         for leg in sb.legs:
             fields = native_fields(leg)
             src, mid, sid, fid = (fields.get(k) for k in ("source", "market_id", "selection_id", "fixture"))
@@ -713,19 +753,41 @@ class ArbSearch:
             fx = current[0] if current else None
             m = next((x for x in fx.markets if x.id == mid), None) if fx else None
             s = next((x for x in m.selections if x.id == sid), None) if m else None
+            if fx is not None:
+                dl_obj = deeplink.resolve_deep_link(fx, leg.bookmaker, market=m, selection=s, verified=is_verified)
+                dl = dl_obj.as_dict()
+            else:
+                dl = {
+                    "schema": deeplink.SCHEMA,
+                    "bookmaker": leg.bookmaker,
+                    "native_event_id": fid or "",
+                    "native_market_id": mid,
+                    "native_selection_id": sid,
+                    "event_url": None,
+                    "market_url": None,
+                    "betslip_url": None,
+                    "prefill_params": {},
+                    "best_navigation_url": None,
+                    "capabilities": None,
+                    "limitations": ["fixture_unavailable"],
+                }
             legs.append({"outcome": leg.outcome, "bookmaker": leg.bookmaker, "family": family.get(leg.bookmaker),
                          "price": leg.price, "stake": leg.stake, "link": leg.link, "updated": leg.updated,
                          "event_link": fx.url if fx else None,
+                         "deep_link": dl,
                          **fields,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,
                          "semantics": asdict(m.semantics) if m is not None and m.semantics else None})
         ev = sb.event
         sems = [l["semantics"] for l in legs if l["semantics"]]
+        anom = consistency.evaluate_price_anomalies(sb, now=now)
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
                 "identity_verified": sb.identity_verified, "settlement": sb.settlement, "klass": sb.klass,
                 "identity_provisional": diagnostic, "match_confidence": rating,
                 "identity_valid_until": sb.identity_valid_until,
+                "pending_recheck": anom.requires_recheck,
+                "anomalies": anom.to_dict(),
                 "profit": round(sb.profit_pct, 3), "best_profit": round(sb.profit_pct, 3), "stake": sb.total_stake,
                 "event": {"id": ev.id, "sport": ev.sport, "league": ev.league, "home": ev.home, "away": ev.away,
                           "start": ev.start.timestamp(), "live": ev.live, "score": ev.score, "clock": ev.clock},
@@ -736,7 +798,6 @@ class ArbSearch:
                 "equivalence": {"engine_key": sb.market,
                                 "period_scope": sorted({f"{x['period']}/{x['scope']}" for x in sems}),
                                 "verified": len(sems) == len(legs)}}
-
     def _why(self, opp: dict, now: float) -> str:
         """Prečo predtým platná príležitosť zmizla – podľa aktuálneho stavu nôh v store a trackeri."""
         for leg in opp["legs"]:

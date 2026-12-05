@@ -133,7 +133,7 @@ def test_scanner_view_and_consistency() -> None:
         store.set_shadow("c5", match_profiles.PRESETS["c5cc0ed"][1], "c5cc0ed")
         assert view.production()["spelling_tolerance"] is True
         ack = match_profiles.read_ack(path)
-        assert ack["revision"] == store.state["revision"] and ack["params"] == {"spelling_tolerance": True}
+        assert ack["revision"] == store.state["revision"] and ack["params"] == {"anchor_bridge": False, "spelling_tolerance": True}
         assert match_profiles.consistency(store.state, ack, clock())["ok"]
         store.promote("test")
         assert not match_profiles.consistency(store.state, match_profiles.read_ack(path), clock())["ok"]

@@ -26,17 +26,71 @@ UNKNOWN = "unknown"
 # vekové skupiny: U-21 / U21 / U 21 / Under 21 / Sub-21 / do 21 / (U21) / Belgicko 19
 _AGE = re.compile(r"(?:^|\s)(?:u[\s-]*|under[\s-]*|sub[\s-]*|do[\s-]*)(1[5-9]|2[0-3])(?=$|[\s.)])", re.I)
 
-_GENDER_WORDS = {"women", "woman", "zeny", "fem", "feminino", "femenino", "feminin",
-                 "ladies", "wfc", "lfc", "dff", "frauen", "fraun", "damen", "damy", "dames", "female", "zednaci"}
-# „w“ a „z“ len ako samostatné slovo na konci alebo v zátvorke: „Real Madrid W“, „(W)“;
-# iniciály „K.W.“ a mená „Zenit“/„Zacatecoluca“ ženy nie sú
-_B_WORDS = {"b", "c", "ii", "iii", "2", "jong", "amateure", "amateur", "amateurs", "castilla", "rezervy2"}
+_GENDER_WORDS = {"women", "woman", "zeny", "fem", "femeni", "feminino", "femenino", "feminin",
+                 "femenina", "femenil", "femminile", "ladies", "wfc", "lfc", "dff", "frauen",
+                 "fraun", "damen", "damy", "dames", "female", "zednaci", "kobiet", "kvinner",
+                 "naiset", "vrouwen", "damer", "kvinde", "damehand", "damallsvenskan",
+                 "wnba", "wnbl", "wta", "nwsl", "wsl", "sdhl"}
+# „w“ a „ž“ len ako samostatné slovo na konci alebo v zátvorke: „Real Madrid W“, „(W)“, „Everton ž.“;
+# holé veľké „Z“ bez mäkčeňa a zátvoriek (napr. „Earthfriends Tokyo Z“) NIE je značka žien.
+_B_WORDS = {"b", "c", "ii", "iii", "2", "jong", "amateure", "amateur", "amateurs",
+            "castilla", "atletic", "promesas", "mestalla", "ilicitano", "rezervy2"}
 _RESERVE_WORDS = {"res", "reserves", "reserve", "rezerva", "rezervy", "rez"}
 _YOUTH_WORDS = {"youth", "juniors", "dorost", "juniorka", "mladez", "mladsi", "jr",
-                "junior", "academy", "acad"}   # „NaVi Junior“ / „EBL Academy“ = akadémia (R3, WP1.2);
+                "junior", "academy", "acad", "juvenil", "juveniles", "primavera"}   # „NaVi Junior“ / „EBL Academy“ = akadémia (R3, WP1.2);
 # „Acad.“ = skrátená „Academy“ – ROVNAKÁ trieda (inak by „Sport Academy“ vs „Acad.“
 # vyzeralo ako youth vs senior; kurátorský alias test 12. 11.)
+# Seniorské kluby, ktoré majú „Juniors“ v riadnom mene (nie mládež/rezerva):
+_SENIOR_JUNIORS_RE = re.compile(r"\b(?:boca|argentinos|juniors\s+oo|de\s+cali)\b", re.I)
+_AMATEUR_MARK_RE = re.compile(r"\(\s*am\.?\s*\)|\bam\.\s*$", re.I)
+# Ženská značka v surovom texte: zachováva citlivosť na veľké Z bez mäkčeňa (Earthfriends Tokyo Z).
+_GENDER_MARK_RE = re.compile(
+    r"(?:^|\s)(?:[wW]\.?|[žŽ]\.?|z\.)(?=$|\s)|(?:\(\s*[wWzZžŽ]\s*\))"
+)
+_TEAM_SUFFIX_RE = re.compile(r"\S\s+([1-9]|I|III|IV|C|D)$")
 
+# Herný titul esportu z názvu súťaže alebo explicitného extra["esport_game"]:
+# rovnaký tím v CS2 a LoL („Team Liquid CS2“ vs „Team Liquid LoL“) sú rôzne zápasy.
+_ESPORT_GAMES: tuple[tuple[str, re.Pattern], ...] = (
+    ("cs", re.compile(r"\b(?:cs\s*2?|cs:?go|counter[\s.-]*strike|iem|esl\s+pro\s+league|pgl|cct|esea|blast\s+premier)\b", re.I)),
+    ("valorant", re.compile(r"\b(?:valorant|vct)\b", re.I)),
+    ("lol", re.compile(r"\b(?:lol|league\s+of\s+legends|lck|lec|lpl|lcs|lta|msi|worlds|emea\s+masters)\b", re.I)),
+    ("dota", re.compile(r"\b(?:dota\s*2?|dreamleague|esl\s+one|the\s+international)\b", re.I)),
+    ("ow", re.compile(r"\b(?:overwatch|owl|owcs)\b", re.I)),
+    ("r6", re.compile(r"\b(?:rainbow\s*(?:six|6)|r6)\b", re.I)),
+    ("cod", re.compile(r"\b(?:call\s+of\s+duty|cod|cdl)\b", re.I)),
+    ("kog", re.compile(r"\b(?:king\s+of\s+glory|honor\s+of\s+kings|kpl)\b", re.I)),
+    ("mlbb", re.compile(r"\b(?:mobile\s+legends|mlbb|mpl)\b", re.I)),
+    ("rl", re.compile(r"\b(?:rocket\s+league|rlcs)\b", re.I)),
+    ("efoot", re.compile(r"\b(?:fifa|ea\s+sports\s+fc|fc\s*2\d|e-?soccer|efootball)\b", re.I)),
+    ("ebasket", re.compile(r"\b(?:e-?basketball|ebasketball|nba\s*2k)\b", re.I)),
+    ("madden", re.compile(r"\bmadden\b", re.I)),
+    ("starcraft", re.compile(r"\b(?:starcraft|sc2|gsl)\b", re.I)),
+    ("pubg", re.compile(r"\bpubg\b", re.I)),
+)
+_ESPORT_AMBIGUOUS_RE = re.compile(r"\bblast\s+slam\b", re.I)
+
+
+@lru_cache(maxsize=16_384)
+def _esport_game_from_league(league: str) -> str | None:
+    if not league or _ESPORT_AMBIGUOUS_RE.search(league):
+        return None
+    hits = [code for code, pat in _ESPORT_GAMES if pat.search(league)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def esport_game(league: str = "", extra: dict | None = None) -> str | None:
+    """Extrahuje herný titul esportu z explicitného `extra['esport_game']` alebo názvu súťaže."""
+    if isinstance(extra, dict):
+        explicit = extra.get("esport_game") or extra.get("game")
+        if isinstance(explicit, str) and explicit.strip():
+            raw = explicit.strip().lower()
+            alias = {"cs2": "cs", "csgo": "cs", "cs:go": "cs", "counter-strike": "cs",
+                     "dota2": "dota", "dota 2": "dota", "league of legends": "lol",
+                     "overwatch": "ow", "rainbow six": "r6", "rocket league": "rl",
+                     "call of duty": "cod", "king of glory": "kog"}
+            return alias.get(raw, raw)
+    return _esport_game_from_league(league or "")
 
 @dataclass(frozen=True)
 class SquadClass:
@@ -79,19 +133,67 @@ def squad_class_from_text(text: str) -> SquadClass:
     m = _AGE.search(" " + text + " ") or _AGE.search(text)
     if m:
         age, reserve = f"u{m.group(1)}", "youth"
-    words = set(_words(text))
-    # „Chemik Police Ž“ má diakritiku; slová sú bez nej (z bez ž), preto aj prípona ž.:
-    if words & _GENDER_WORDS or re.search(r"(?:^|\s)(?:[wzž]|ž)\.?(?:$|\s)|(?:\(\s*[wzž]\s*\))", text.lower()):
+    word_list = _words(text)
+    words = set(word_list)
+    # „Chemik Police Ž“ / „Everton ž.“ / „Arsenal W“ / „(z)“: veľké holé „Z“ (Earthfriends Tokyo Z) nie je žena.
+    if words & _GENDER_WORDS or _GENDER_MARK_RE.search(text):
         gender = "women"
-    elif words & _B_WORDS and age == UNKNOWN and not words & _RESERVE_WORDS \
-            and (_words(text)[-1] in _B_WORDS or "jong" in words):
-        reserve = "b"     # „Slavia B“, „Kolos 2“, „Jong Ajax“; „B 93“ ostáva tím bez značky
-    elif words & _RESERVE_WORDS:
-        reserve = "reserves"
-    elif not m and words & _YOUTH_WORDS:
-        reserve = "youth"
+    if age == UNKNOWN:
+        if _AMATEUR_MARK_RE.search(text):
+            reserve = "b"
+        elif words & _B_WORDS and not words & _RESERVE_WORDS \
+                and word_list and (word_list[-1] in _B_WORDS or "jong" in words
+                                   or "castilla" in words or "atletic" in words
+                                   or "promesas" in words or "mestalla" in words):
+            reserve = "b"     # „Slavia B“, „Kolos 2“, „Jong Ajax“; „B 93“ ostáva tím bez značky
+        elif words & _RESERVE_WORDS:
+            reserve = "reserves"
+        elif words & _YOUTH_WORDS and not (
+            words & {"juniors", "junior"} and _SENIOR_JUNIORS_RE.search(" ".join(word_list))
+            and not (words & (_YOUTH_WORDS - {"juniors", "junior"}))
+        ):
+            reserve = "youth"
     return SquadClass(gender, age, reserve)
 
+
+def team_suffix_marker(text: str) -> str:
+    """Koncová číslovka/písmeno rozlišujúce tímy rovnakého mena („Japonsko 1“ vs „Japonsko 2“, „Real Madrid C“)."""
+    if not text:
+        return ""
+    s = text.strip()
+    if s.endswith("."):
+        return ""
+    m = _TEAM_SUFFIX_RE.search(s)
+    if not m:
+        return ""
+    # „U21“ / „Island 21“ nie je 1–9, ale „Team 2“ je už zachytené aj v _B_WORDS; 1–9/I/III/IV/C/D musia sedieť.
+    return m.group(1).upper()
+
+
+def squad_strict_compatible(left: SquadClass, right: SquadClass, *, kind: str = "team") -> bool:
+    """Prísna kompatibilita súťažnej triedy pre kandidátov (P1):
+    - explicitný rozpor v ľubovoľnej dimenzii -> False;
+    - pre tímy: senior/neoznačený (`unknown`) vs explicitné `b`/`reserves`/`youth`/`u15..u23`/`women` -> False;
+    - holandský/európsky ekvivalent rezervy (`Jong Ajax` = `b` vs `Ajax U21` = `u21/youth`, `b` vs `reserves`) -> True,
+      pokiaľ oba nesú explicitnú rezervnú/U21-U23 značku a neodporujú si v konkrétnej vekovej kategórii."""
+    if left.conflict(right):
+        # Jediná povolená výnimka: explicitná rezerva (`b`/`reserves` bez veku) vs U21–U23 rezervný tím (`Jong Ajax` ↔ `Ajax U21`).
+        if (left.gender == right.gender
+                and ((left.age == UNKNOWN and left.reserve in ("b", "reserves") and right.age in ("u21", "u22", "u23"))
+                     or (right.age == UNKNOWN and right.reserve in ("b", "reserves") and left.age in ("u21", "u22", "u23"))
+                     or (left.age == right.age == UNKNOWN and {left.reserve, right.reserve} == {"b", "reserves"}))):
+            return True
+        return False
+    if kind != "team":
+        return True
+    # Pohlavie sa predtým dopĺňa z názvu súťaže (`participant_class`), takže `women` vs `unknown` je rozpor.
+    if left.gender != right.gender:
+        return False
+    left_non_senior = left.age != UNKNOWN or left.reserve != UNKNOWN
+    right_non_senior = right.age != UNKNOWN or right.reserve != UNKNOWN
+    if left_non_senior != right_non_senior:
+        return False
+    return True
 
 _PAIR_MARK = "/"
 
@@ -198,9 +300,38 @@ class FixtureEvidence:
 
 _AUDITED_SPORTRADAR = {("FortunaSK", "prematch"), ("FortunaSK", "browser-prematch"), ("FortunaSK", "browser-live"),
                       ("Tipos", "prematch"), ("Tipos", "live")}
+# Rozšíriteľná mapa auditovaných externých menných priestorov -> kanonický priestor (P2).
+# Overené na historických záznamoch 2026-11-29 (3 captures, 11 985 párov) a 2026-12-04 (4 512 párov):
+# 0 konfliktov športu z 16 497 párov, 0 vnútroknižných duplicít, 0 head-to-head znovupoužití ID,
+# 98,8 % dt=0 s, 95,5–96,7 % priameho prekryvu tokenov mien. Orientácia a dt sa overujú osobitne.
+_AUDITED_EXTERNAL_NS: dict[tuple[str, str, str], str] = {
+    ("FortunaSK", "prematch", "sportradar"): "sportradar",
+    ("FortunaSK", "browser-prematch", "sportradar"): "sportradar",
+    ("FortunaSK", "browser-live", "sportradar"): "sportradar",
+    ("Tipos", "prematch", "sportradar"): "sportradar",
+    ("Tipos", "live", "sportradar"): "sportradar",
+    ("NikeSK", "prematch", "nike-betradar"): "sportradar",
+    ("NikeSK", "browser-prematch", "nike-betradar"): "sportradar",
+    ("NikeSK", "prematch", "nike-statistics"): "sportradar",
+    ("NikeSK", "browser-prematch", "nike-statistics"): "sportradar",
+    ("Synottip", "prematch", "synottip-statistics"): "sportradar",
+    ("Synottip", "browser-prematch", "synottip-statistics"): "sportradar",
+}
 # Fortuna natívny PREMATCH je overený živým zberom 23. 11. 2026 (docs/matching-learning-validation.md §2:
 # 201/201 spoločných sportradar ID malo rovnaký šport aj presný začiatok). Natívny LIVE sa nepridáva –
 # v tom behu skončil 403 a Fortuna×Tipos LIVE nebolo overené.
+
+
+def audited_external_canonical(scope: tuple[str, str], namespace: str) -> str | None:
+    """Kanonický menný priestor pre auditovanú dvojicu `(scope, namespace)`, alebo None."""
+    if not scope or len(scope) != 2 or not namespace:
+        return None
+    canon = _AUDITED_EXTERNAL_NS.get((scope[0], scope[1], namespace))
+    if canon is not None:
+        return canon
+    if namespace == "sportradar" and scope in _AUDITED_SPORTRADAR:
+        return "sportradar"
+    return None
 
 
 def _external(scope, namespace, ref, lookup):
@@ -209,10 +340,10 @@ def _external(scope, namespace, ref, lookup):
     records = tuple(r for r in (ns, item) if r is not None)
     if any(not r.active for r in records):
         return namespace, (), records
-    canonical = ns.canonical if ns is not None else namespace
+    audited = audited_external_canonical(scope, namespace)
+    canonical = ns.canonical if ns is not None else (audited or namespace)
     anchor = ("ref:" + canonical, str(ref))
-    anchors = (anchor,) if ns is not None or (
-        namespace == "sportradar" and scope in _AUDITED_SPORTRADAR) else ()
+    anchors = (anchor,) if ns is not None or audited is not None else ()
     if item is not None:
         anchors += (("external", item.canonical),)
     return canonical, anchors, records
