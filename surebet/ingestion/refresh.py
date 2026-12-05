@@ -280,7 +280,8 @@ def extract_market_confirmations(fx: Fixture | None, *, market_ids: Iterable[str
             if not want_s or s.id in want_s:
                 prices[s.id] = s.price
                 statuses[s.id] = s.status
-                found_selections.add(s.id)
+                if m.status == OPEN and s.offered:
+                    found_selections.add(s.id)
         out[m.id] = {
             "confirmed_at": at,
             "confirmation_provenance": provenance,
@@ -305,7 +306,7 @@ def fixture_satisfies_fresh_enough(fx: Fixture | None, req: RefreshRequest, now:
         return False
     for info in markets_map.values():
         at = info.get("confirmed_at")
-        if not info.get("confirmation_trusted") or at is None or (now - at) > req.max_confirmed_age_sec:
+        if info["status"] != OPEN or not info.get("confirmation_trusted") or at is None or not 0 <= now - at <= req.max_confirmed_age_sec:
             return False
     return True
 
@@ -329,7 +330,7 @@ class RefreshCoordinator:
         self._clock = clock
         self._cooldown_sec = float(cooldown_sec)
         self._lock = threading.Lock()
-        self._inflight: dict[tuple[str, str], tuple[threading.Event, list[RefreshResult | None]]] = {}
+        self._inflight: dict[tuple, tuple[threading.Event, list[RefreshResult | None]]] = {}
         self._last_done: dict[tuple[str, str], float] = {}
 
     def execute(self, req: RefreshRequest, *,
@@ -352,6 +353,12 @@ class RefreshCoordinator:
                 error=f"source_unavailable:{source_state}",
             )
 
+        if req.selection_ids and len(set(req.market_ids)) != 1:
+            return RefreshResult(request_id=req.request_id, candidate_id=req.candidate_id,
+                                 bookmaker=req.bookmaker, fixture_id=req.fixture_id,
+                                 status=STATUS_ERROR, source_state=source_state,
+                                 error="selection_ids_require_one_market")
+
         current_fx = get_current()
         if fixture_satisfies_fresh_enough(current_fx, req, t0):
             m_map, ok_m, ok_s = extract_market_confirmations(
@@ -366,10 +373,12 @@ class RefreshCoordinator:
             )
 
         key = (req.bookmaker, req.fixture_id)
+        proof_key = (key, tuple(sorted(req.market_ids)), tuple(sorted(req.selection_ids)),
+                     req.requires_new_source_confirmation, req.max_confirmed_age_sec)
         wait_pair: tuple[threading.Event, list[RefreshResult | None]] | None = None
         is_owner = False
         with self._lock:
-            existing = self._inflight.get(key)
+            existing = self._inflight.get(proof_key)
             if existing is not None:
                 wait_pair = existing
             else:
@@ -387,7 +396,7 @@ class RefreshCoordinator:
                         error="cooldown_active",
                     )
                 wait_pair = (threading.Event(), [None])
-                self._inflight[key] = wait_pair
+                self._inflight[proof_key] = wait_pair
                 is_owner = True
 
         if not is_owner:
@@ -442,7 +451,7 @@ class RefreshCoordinator:
         finally:
             with self._lock:
                 box[0] = result
-                self._inflight.pop(key, None)
+                self._inflight.pop(proof_key, None)
                 self._last_done[key] = self._clock()
                 ev.set()
         return result

@@ -19,7 +19,9 @@ import {createMeter, NETWORK_PARAMS} from './traffic.mjs';
 import {createPlanGate, createDenialStore, createMarkerPoster, markerSite, receiverBlocks} from './plan.mjs';
 import {rateDisabled} from './adaptive-rate.mjs';
 import {attachProxyAuth, resolveSiteProxy} from './proxy.mjs';
+import {createStakeLifecycle, isStakeOddsItem, isServerGeneration, acceptOddsCapture, STAKE_HOST_RE} from './stake-lifecycle.mjs';
 import {automationSites, loadBookmakerConfig} from './bookmaker-config.mjs';
+import {TargetResources} from './target-resources.mjs';
 const VERSION = 'cdp-1.10.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // Všetky zapisované súbory idú do SUREBET_DATA_DIR (na serveri mimo priečinka programu); bez nej ako doteraz vedľa programu.
@@ -200,12 +202,23 @@ const settleDeny = () => { if (GATE.gateway()) for (const s of DENY.settle(Numbe
 // Ukončenie programu (systemd SIGTERM/SIGINT, stop.txt, samoobnova): najprv prestať otvárať stránky a potom ešte
 // chvíľu doručovať hlásenia blokácie – inak by z fronty zmizli pri reštarte a brána by o zákaze nevedela.
 let ending = null;
+// Háčiky ukončenia (napr. zavretie vlastnej karty Stake): bežia pred doručením hlásení blokácie,
+// každý s vlastným stropom – zlyhanie jedného nezablokuje skon programu.
+const SHUTDOWN_HOOKS = [];
 function shutdown(why, code = 0) {
   if (ending) return ending;
   shuttingDown = true;
   say(why + ' – doručujem čakajúce hlásenia blokácie…');
-  ending = Promise.allSettled([closeStoppedTabs(), POSTER.flush(20)])
-    .then(() => { say('Ukončené.'); process.exit(code); });
+  const timeout = Symbol();
+  ending = Promise.all([closeStoppedTabs, ...SHUTDOWN_HOOKS].map(async fn => {
+    try { return await Promise.race([fn(), sleep(6000).then(() => timeout)]) !== timeout; }
+    catch (_) { return false; }
+  })).then(async results => {
+    const ok = results.every(Boolean);
+    await POSTER.flush(20).catch(() => {});
+    say(ok ? 'Ukončené.' : 'STOP neúplný: zatvorenie vlastných zdrojov sa nepotvrdilo.');
+    process.exit(ok ? code : 1);
+  });
   return ending;
 }
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => shutdown('Ukončujem (' + sig + ')'));
@@ -518,6 +531,204 @@ async function chanceLoop() {
 // Kľúč relácie stránka posiela v každej svojej požiadavke na /WebServices/ – program ho len číta z jej vlastnej prevádzky
 // (udalosť prehliadača „požiadavka odoslaná“), nikam ho neukladá a používa ho iba v tej istej stránke.
 const stake = {collector: null, connected: false};
+// --- Stake životný cyklus (stake-lifecycle.mjs): vypnutie zdroja ZAVRIE vlastný target aj izolovaný kontext
+// (žiadne skryté pozadie stránky počas zákazu), rozpracované čítania zomrú s reláciou, zastarané položky
+// sa z fronty neodosielajú a znovuotvorenie ide vždy do novej generácie. Detail v RESEARCH.md §6.4.
+
+// Centrálny prístup (bookmakers.stake.enabled / rozpočet, C7): vyhodnocuje sa v správcovi vlastníctva
+// pred vytvorením kontextu/targetu – nielen v plánovači dotazov. Bez centrálnej konfigurácie legacy režim
+// (povolené); zadaná konfigurácia, ktorú sa nepodarí načítať/vyhodnotiť, je budget_failure = zákaz bez fallbacku.
+function stakeAccess() {
+  const pathCfg = process.env.SUREBET_BOOKMAKERS_CONFIG || cfg.raw.bookmakers_config || '';
+  if (!pathCfg) return {blocked: null};
+  try {
+    const bk = loadBookmakerConfig({configPath: pathCfg, legacyCfg: cfg.raw}).bookmakers?.stake;
+    if (!bk) return {blocked: null};
+    if (bk.enabled === false) return {blocked: 'central_disabled'};
+    if (!(Number(bk.effective_ceiling_rps) > 0)) return {blocked: 'budget_zero'};
+    return {blocked: null};
+  } catch (_) {
+    if (!stakeAccess.warned) { stakeAccess.warned = true; say('Stake: konfiguráciu stávkoviek neviem načítať – beriem to ako zákaz (budget_failure).'); }
+    return {blocked: 'budget_failure'};
+  }
+}
+// Súbory sa čítajú pri každom vyhodnotení – memoizácia na 5 s, aby 1s hlídač neprečítal disk zbytočne.
+const memo = fn => { let at = 0, val; return () => { const n = now(); if (n - at >= 5) { at = n; val = fn(); } return val; }; };
+const stakeAccessMemo = memo(stakeAccess);
+const stakeProxyMemo = memo(() => resolveSiteProxy('stake'));
+
+// Generácia kolekčnej epizódy podľa plánu brány (server číslo, nie lokálne). 0 je PLATNÉ číslo generácie, ale
+// NEČERSTVÝ/neautentizovaný plán ani chýbajúca generácia NIE JE oprávnenie zbierať – vtedy sa neotvára a staré
+// zachytenia sa neodosielajú. Bez čerstvého plánu brány (`GATE.ready()`) generácia neplatí.
+function stakeServerGen() {
+  if (!GATE.ready()) return null;
+  const raw = plan && plan.generation && plan.generation.stake;
+  return isServerGeneration(raw) ? raw : null;   // STRIKTNE celé číslo >= 0 (false/'0'/null sa neprijímajú)
+}
+function stakeLifecycleReport() {
+  return {site: 'stake', phase: stakeLc.phase, generation: stakeServerGen(), at: Math.round((stakeLc.phaseAt || now()) * 1000) / 1000,
+    ...(stakeLc.status === 'uncertain' && stakeLc.lastError ? {detail: String(stakeLc.lastError).slice(0, 120)} : {})};
+}
+// Kurzové položky Stake vo fronte odosielania: purge pri odvolaní generácie (všetky sú pre-revoke captures),
+// gate pri zachytení. Stavové/blokovacie/telemetrické značky sa NIKDY nečistia – lifecycle ACK
+// musí doraziť bráne aj počas zákazu. Bajty fronty držíme konzistentné s queue.mjs (rovnaký odhad veľkosti).
+function purgeStakeQueue() {
+  const before = up.queue.length;
+  for (let i = up.queue.length - 1; i >= 0; i--) {
+    if (!isStakeOddsItem(up.queue[i])) continue;
+    up.bytes -= Buffer.byteLength(JSON.stringify(up.queue[i]));
+    up.queue.splice(i, 1);
+  }
+  const n = before - up.queue.length;
+  if (n) say('Stake: odvolaná generácia – z fronty odosielania zahodených ' + n + ' zastaraných položiek (nesmú sa publikovať).');
+}
+function stakeStaleWarn() {
+  if (stakeStaleWarn.told) return;
+  stakeStaleWarn.told = true;
+  say('Stake: položky mimo aktívnej generácie sa neodosielajú (zastaraná/možná generácia).');
+}
+async function stakeUpload(item, capturedLease) {
+  const url = String(item && item.url || '');
+  if (url.endsWith('/__surebet_state')) {
+    try {
+      let host = '';
+      try { host = new URL(url).hostname; } catch (_) {}
+      if (STAKE_HOST_RE.test(host)) {
+        item.data = {...(item.data && typeof item.data === 'object' ? item.data : {}), lifecycle: stakeLifecycleReport()};
+      }
+    } catch (_) {}
+  } else if (isStakeOddsItem(item)) {
+    // Proveniencia: kurz musí prísť z PRESNE toho istého lease objektu, ktorý kartu otvoril (nie z aktuálneho
+    // meniteľného lease) – inak sa neodošle. Vyznačí sa generáciou GRANTU; staré zachytenie sa nikdy nepreznačí.
+    const r = acceptOddsCapture(item, {capturedLease, currentLease: stakeLc.lease(), phase: stakeLc.phase, currentGen: stakeServerGen()});
+    if (!r.ok) { stakeStaleWarn(); return; }
+  }
+  return upload(item);
+}
+
+const stakeRes = new TargetResources();
+let stakeResLast = null;
+const stakeLc = createStakeLifecycle({
+  base: cfg.base, say, now,
+  listTabs: b => listTabs(b),
+  closeTab: (b, id) => closeTab(b, id),
+  openBrowserSession: async () => new Session((await version(cfg.base)).webSocketDebuggerUrl).open(),
+  openTabSession: info => new Session(info.webSocketDebuggerUrl).open(),
+  readState: () => { try { return JSON.parse(fs.readFileSync(STATE, 'utf8')) || {}; } catch (e) {
+    if (e.code === 'ENOENT') return {};
+    if (!stakeLc._stateWarned) { stakeLc._stateWarned = true; say('Stake: súbor vlastníctva sa nedá načítať; nič neotváram.'); }
+    throw e;
+  } },
+  writeState: (_, id) => locked(() => {
+    const st = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+    if (st.tabs?.stake !== id) throw new Error('Záznam vlastníctva sa počas upratovania zmenil.');
+    delete st.tabs.stake;
+    if (st.routes) delete st.routes.stake;
+    fs.writeFileSync(STATE + '.tmp', JSON.stringify(st), {mode: 0o600});
+    fs.renameSync(STATE + '.tmp', STATE);
+  }),
+  resolveProxy: () => stakeProxyMemo(),
+  isOff: () => off('stake'),
+  access: () => stakeAccessMemo(),
+  serverGen: () => stakeServerGen(),
+  makeTab: async (session, proxy) => {
+    const tab = new Tab(session);
+    await tab.prepare();
+    await metered('stake', tab);
+    return tab;
+  },
+});
+SHUTDOWN_HOOKS.push(async () => {
+  if (!cfg.sites.includes('stake')) return;
+  await stakeLc.shutdown();
+  if (stakeLc.phase !== 'stopped') throw new Error('stake_stop_incomplete');
+});
+let stakeReportedPhase = '';
+function stakeEmitReport() {
+  stakeUpload({url: STAKE_ORIGIN + '/__surebet_state', body: null, data: {}, captured_at: now()});
+}
+// Hlídač vypnutia/zmeny trasy/zlyhaného zatvorenia – nezávisle od slučky zberača (rýchla reakcia ~1 s).
+function stakeMaintain() {
+  stakeLc.enforce().catch(() => {});
+  if (stakeLc.phase !== 'running') purgeStakeQueue();               // mimo zberu vo fronte nemá byť žiadna kurzová položka Stake
+  if (stakeLc.phase !== stakeReportedPhase) {
+    stakeReportedPhase = stakeLc.phase;
+    if (stakeLc.phase !== 'running') stakeEmitReport();             // zastavenie hlási hneď; running jazdí na stavových uploadoch kolektora
+  }
+}
+
+// Rozpočet pre HTTP sa prideľuje PRED odoslaním (Fetch.requestPaused), nie odhadom z minulého okna.
+// Rozdiel oproti operáciám zberača slúži iba na telemetriu; hranica medzi dvoma vzorkami môže preťat odpoveď.
+let stakeSample = null;
+function stakeFeedBackground(col) {
+  if (!col || !stake.connected) return;
+  const n = now(), all = col.admitted || 0, own = col.stat.requests;
+  if (stakeSample?.col === col && n > stakeSample.at) {
+    const dt = n - stakeSample.at;
+    col.actualRps = (all - stakeSample.all) / dt;
+    col.backgroundRps = Math.max(0, all - stakeSample.all - (own - stakeSample.own)) / dt;
+  }
+  stakeSample = {col, at: n, all, own};
+}
+
+async function stakeLoop() {
+  const st = collectorState('stake');
+  const d = {now, sleep, upload: stakeUpload, plan: () => plan, say, cfg: cfg.raw, api,
+    off: () => off('stake'), resources: () => stakeResLast, ...st};
+  let cleaned = false;
+  for (;;) {
+    await stakeLc.cleanupStartup().then(ok => { if (ok !== false) cleaned = true; }).catch(() => {});
+    if (cleaned) break;
+    stakeEmitReport();
+    await sleep(5000);                                // Chrome ešte nebeží – cleanup sa zopakuje, nič sa neotvorí
+  }
+  setInterval(stakeMaintain, 1000);
+  for (;;) {
+    if (stakeAccessMemo().blocked || off('stake') || st.paused()) { await sleep(5000); continue; }
+    // Bez explicitnej generácie z čerstvého plánu brány (a bez oprávnenia po odvolaní) sa karta neotvára.
+    if (stakeServerGen() === null) {
+      if (!stake.toldGen) { stake.toldGen = true; say('Stake: čakám na generáciu z čerstvého plánu brány – kým nepríde, kartu neotváram.'); }
+      await sleep(5000); continue;
+    }
+    let lease = null;
+    try {
+      await version(cfg.base);
+      lease = await stakeLc.open();
+      const tab = lease.tab;
+      const lost = () => off('stake') || !!stakeAccessMemo().blocked || stakeLc.phase !== 'running' ||
+        stakeLc.lease() !== lease || stakeServerGen() !== lease.serverGen || tab.closed;
+      const col = new StakeCollector({...d, off: lost, networkPaced: true,
+        evalAsync: e => tab.evaluateAsync(e, 30000), upload: item => stakeUpload(item, lease)});
+      // Jediný permit aj pre načítanie stránky, jej vlastné HTTP časovače a GraphQL. Bez zásahu do URL/hlavičiek.
+      let waiting = 0;
+      await attachProxyAuth(tab.s, lease.proxy, async () => {
+        if (waiting >= 256 || lost()) return false;
+        waiting++;
+        try {
+          if (!await col.adaptive.pace(() => lost() || col.blocked()) || lost() || col.blocked()) return false;
+          col.admitted = (col.admitted || 0) + 1;
+          return true;
+        } finally { waiting--; }
+      });
+      stakeRes.reset(); stakeResLast = null;
+      if (await tab.navigate(STAKE_HOME, () => off('stake') || st.paused() || stakeAccessMemo().blocked) === false) { await stakeLc.close('navigate-denied', {revoke: true}).catch(() => {}); continue; }
+      await sleep(8000);                            // nech sa stránka najprv sama načíta
+      if (lost()) { await stakeLc.close('permit-lost', {revoke: true}); continue; }
+      stake.collector = col; stake.connected = true;
+      say('Stake: karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s).');
+      const why = await col.run(lost);
+      if (stakeAccessMemo().blocked || off('stake')) await stakeLc.close('disabled', {revoke: true}).catch(() => {});
+      else await stakeLc.close('recycle', {revoke: false}).catch(() => {});   // pády/recyklácia: dáta ostávajú platné
+      say(why === 'page' ? 'Stake: stránka neodpovedá – otváram ju znova.' : 'Stake: karta bola zatvorená – otvorím novú.');
+    } catch (e) {
+      if (stake.connected) say('Stake: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+      else if (!stakeAccessMemo().blocked && !stake.told) { stake.told = true; say('Stake: kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
+      try { await stakeLc.close('error', {revoke: false}).catch(() => {}); } catch (_) {}
+    }
+    stake.connected = false; stake.collector = null; stakeSample = null;
+    await sleep(5000);
+  }
+}
 const tipos = {collector: null, connected: false}, synottip = {collector: null, connected: false};
 // Skúška pred nasadením servera: súbor tipos-wanted.json = zoznam čísel zápasov (najviac 400), ktorým sa má sťahovať detail,
 // kým ich server sám neposiela v pláne. Bez súboru (alebo s prázdnym zoznamom) platí len plán servera.
@@ -571,7 +782,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'chance.mjs', 'stake.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'chance.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs'].map(f => path.join(HERE, f));
 if (cfg.central) SELF.push(cfg.raw.bookmakers_config);
 const mtimes = () => SELF.map(f => { try { return fs.statSync(f).mtimeMs; } catch (_) { return 0; } }).join(',');
 const startMtimes = mtimes();
@@ -606,7 +817,7 @@ async function main() {
   if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);
   if (cfg.sites.includes('doxxbet')) siteLoop(doxx, 'doxxbet', 'DOXXbet', DOXX_HOME, DoxxCollector);
   if (cfg.sites.includes('tipos')) tiposLoop();
-  if (cfg.sites.includes('stake')) siteLoop(stake, 'stake', 'Stake', STAKE_HOME, StakeCollector);      // 13. 11. 2026: len prematch, len čo ponúkajú aj SK stávkovky
+  if (cfg.sites.includes('stake')) stakeLoop();      // 13. 11. 2026: len prematch; životný cyklus v stake-lifecycle.mjs
   // Synottip beží spolu s Tiposom (rovnaký zberač); vypnutie: "synottip": false v config.json. Samostatne: "synottip" v sites.
   if (cfg.sites.includes('synottip') || (!cfg.central && cfg.sites.includes('tipos') && cfg.raw.synottip !== false)) tiposLoop(TIPOS_SITES.synottip, synottip);
   if (cfg.sites.includes('chance') && cfg.sites.includes('tipsport')) chanceLoop();
@@ -630,8 +841,14 @@ async function main() {
     for (const oc of [tipos.collector, synottip.collector]) if (oc) say(`${oc.S.label}: požiadaviek ${oc.stat.ok} (zoznamy ${oc.stat.lists}, detaily ${oc.stat.details}) · zápasov v zoznamoch ${oc.events} · chyby ${oc.stat.fail + oc.stat.timeout}` +
       ` · tempo ${oc.rate.toFixed(1)}/s` + (oc.blocked() ? ' · ⛔ stojí ešte ' + Math.max(0, Math.round((oc.blockedUntil - now()) / 60)) + ' min' : '') + (oc.stat.err ? ' · ' + oc.stat.err : ''));
     const sk = stake.collector;
-    if (sk) say(`Stake: požiadaviek ${sk.stat.ok} (prehľady ${sk.stat.lists}, kurzy turnajov ${sk.stat.details}) · turnajov v pláne ${sk.wanted().length} · chyby ${sk.stat.fail + sk.stat.timeout}` +
-      ` · tempo ${sk.rate.toFixed(1)}/s` + (sk.blocked() ? ' · ⛔ stojí ešte ' + Math.max(0, Math.round((sk.blockedUntil - now()) / 60)) + ' min' : '') + (sk.stat.err ? ' · ' + sk.stat.err : ''));
+    if (sk) stakeFeedBackground(sk);                        // pozadie stránky zíva rozpočet (setBackground)
+    // Vzorka zdrojov vlastného targetu (renderer vlákno + JS heap, nie OS CPU/RSS): len keď karta žije.
+    if (stakeLc.lease() && !stakeLc.lease().session.closed) {
+      stakeRes.sample(stakeLc.lease().session).then(m => { stakeResLast = m; }).catch(() => { stakeResLast = null; });
+    } else stakeResLast = null;
+    if (sk) say(`Stake: požiadaviek ${sk.stat.ok} (prehľady ${sk.stat.lists ?? sk.stat.discoveries ?? 0}, kurzy turnajov ${sk.stat.details ?? sk.stat.passes ?? 0}) · turnajov v pláne ${typeof sk.wanted === 'function' ? sk.wanted().length : 0} · chyby ${sk.stat.fail + sk.stat.timeout}` +
+      ` · tempo ${sk.rate.toFixed(1)}/s` + (sk.blocked() ? ' · ⛔ stojí ešte ' + Math.max(0, Math.round((sk.blockedUntil - now()) / 60)) + ' min' : '') + (sk.stat.err ? ' · ' + sk.stat.err : '') +
+      (stakeResLast && stakeResLast.js_heap_bytes != null ? ' · heap ' + Math.round(stakeResLast.js_heap_bytes / 1048576) + ' MB' : ''));
     if (fc) say(`Fortuna: požiadaviek ${fc.stat.ok} (zoznamy ${fc.stat.lists}, detaily ${fc.stat.details}) · zápasov ${fc.stat.events} · chyby ${fc.stat.fail + fc.stat.timeout}` +
       ` · tempo ${fc.rate.toFixed(1)}/s` + (fc.blocked() ? ' · ⛔ blokované ešte ' + Math.max(0, Math.round((fc.blockedUntil - now()) / 60)) + ' min' : ''));
     const dc = doxx.collector;
@@ -648,6 +865,8 @@ async function main() {
     try { fs.writeFileSync(path.join(DATA, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,
       plan_mode: GATE.state().mode, plan_valid: GATE.state().valid, plan_error: GATE.state().error, denied: DENY.all(), marker_pending: POSTER.pending(),
       done: stats.done, skipped: stats.skipped, verifies: stats.verifies, lists_done: stats.lists_done, stop: stats.stop, connected: stats.connected, last_skip: stats.lastSkip,
+      stake: {phase: stakeLc.phase, status: stakeLc.status, generation: stakeLc.generation, server_generation: stakeServerGen(),
+        revoked_at: stakeLc.revokedAt || null, stop_proof: stakeLc.stopProof, resource_metrics: stakeResLast, access_blocked: stakeAccessMemo().blocked || null},
       lanes: Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v.reason])), upload: {queue: up.queue.length, bytes: up.bytes, dropped: up.dropped, last_ok_age: up.last ? Math.round(now() - up.last) : null, errors: up.errors, error: up.error}, plan: s})); } catch (_) {}
   }, 30000);
   let downSince = 0, gateStop = '';

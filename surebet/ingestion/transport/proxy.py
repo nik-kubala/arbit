@@ -32,7 +32,7 @@ from ... import bookmaker_config
 SCHEMA = "surebet-proxies/1"
 ENV_PROXIES_FILE = "SUREBET_PROXIES_FILE"
 VALID_PROTOCOLS = ("http", "https", "socks5", "socks5h")
-DEFAULT_BOOKMAKERS = ("fortuna", "nike", "tipos")
+DEFAULT_BOOKMAKERS = ("fortuna", "nike", "tipos", "stake")
 
 _CRED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")

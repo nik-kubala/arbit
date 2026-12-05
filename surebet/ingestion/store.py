@@ -30,7 +30,8 @@ NO_SNAPSHOT = "no_snapshot"
 
 def _confirmation_current(fx: Fixture, now: float) -> bool:
     header_only = isinstance(fx.extra, dict) and fx.extra.get("header_only_confirm") is True
-    if not header_only and now <= fx.confirmed_at + fx.max_age:
+    # Prázdna katalógová hlavička nemá žiadnu cenu, ktorej platnosť by mohla predĺžiť.
+    if (not header_only or not fx.markets) and now <= fx.confirmed_at + fx.max_age:
         return True
     # Zoznam môže potvrdzovať jednotlivé trhy nezávisle od detailu. Zachováme len
     # kontinuitu zápasu, nie platnosť ostatných trhov ani čas potvrdenia detailu.

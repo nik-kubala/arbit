@@ -99,6 +99,14 @@ def run():
     assert ages["market"]["p95"] == ages["market"]["max"] == 100
     assert ages["fixture"]["fresh"] == 0     # no upgrade from the fresh market
     assert summary[False]["coverage"]["complete"] == 1
+    # Hlavička čerstvá, ale o kurze bez vlastného času nič nepotvrdila.
+    header = replace(f, extra={"header_only_confirm": True})
+    market_age = summarize([header], 1000)[False]["freshness"]["market"]
+    assert (market_age["fresh"], market_age["expired"], market_age["unknown"]) == (0, 1, 2)
+    sample = replace(f, markets=tuple(replace(f.markets[0], id=str(i), confirmed_at=999-i*2)
+                                      for i in range(20)))
+    percentiles = summarize([sample], 1000)[False]["freshness"]["market"]
+    assert [percentiles[k] for k in ("p50", "p90", "p95", "p99")] == [19, 35, 37, 39]
     test_throughput()
     test_catalogue_price_after_detail_expiry()
     efficiency = {}

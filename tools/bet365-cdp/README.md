@@ -34,8 +34,7 @@ tento program. Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so str
 a tempo/prekrytie jednotlivých zberačov: `nike_rps`, `nike_round_sec`, `nike_hours`, `doxx_rps`, `doxx_round_sec`,
 `doxx_hours`, `fortuna_rps`, `fortuna_round_sec`, `fortuna_hours`, `tipsport_rps`, `tipsport_list_sec`,
 `tipsport_sports`, `chance_rps`, `chance_from`, `chance_goal_sec`, `tipos_*`/`synottip_*`
-(`_rps`, `_list_sec`, `_hours`, `_sports`, `_full`, `_details`), `stake_rps`, `stake_disc_sec`, `stake_light_sec`,
-`stake_full_sec`, `stake_all_sec`, `stake_full_batch`, `stake_pages`, `stake_sports`, `synottip_page_size`
+(`_rps`, `_list_sec`, `_hours`, `_sports`, `_full`, `_details`), `synottip_page_size`
 (predvolene 100), `synottip_max_pages` (20; Synottip berie športy z katalógu stránky a žiada všetky ponúkané typy
 trhov – `surebet/bookmakers/synottip/INTEGRATION.md`), `tipsport_bulk_views` (výslovný zoznam experimentálnych `matchView`; predvolene vypnuté),
 `tipsport_bulk_sec` (120), `nike_menus` (záložný zoznam menu, keď `init-data/portal` zlyhá).
@@ -78,13 +77,12 @@ Zberače čítajú:
 | Niké / DOXXbet | `wanted.nike`, `hot.nike` / `wanted.doxxbet`, `hot.doxxbet` | zoznam čísel zápasov |
 | Tipsport, Chance | `wanted.tipsport`, `hot.tipsport` | zoznam čísel zápasov |
 | Tipos, Synottip | `wanted.tipos` / `wanted.synottip` (+ `hot`) | zoznam čísel zápasov |
-| Stake | `wanted.stake` | `"šport|kategória/turnaj"` |
+| Stake | `overlap.stake`, `boost.stake` | natívne ID zápasov zo zdieľaného C3/C4 |
 
-Stake: `wanted.stake` je **priorita**, nie podmienka – plné kurzy číta zberač aj pre turnaje mimo plánu
-vlastnou rotáciou (`stake_all_sec` okno, `stake_full_batch` turnajov za okno, `stake_pages` strán
-`fixtureList` s `offset`). V režime brány nesie každá odovzdávka stránky `{page, more, pass}`, aby brána
-spojila len celý prechod turnaja; bez plánu s `disabled` (panel) ide jedna požiadavka bez `offset`
-a bez týchto polí, teda presne dnešný tvar.
+Stake používa plné stránky turnajov pre pozadie a `slugFixture(fixture:)` pre konkrétny zápas.
+`generation.stake` viaže odovzdané ceny na aktuálne povolenie brány. Deklarovaný počet zápasov,
+neprerušené stránkovanie a vek vlastného potvrdenia trhu sú rôzne dôkazy.
+Konfigurácia, limity, vypnutie a podmienky vydania: [integrácia Stake](../../surebet/bookmakers/stake/INTEGRATION.md).
 
 `hot` sa použije len keď je plán čerstvý (`at` do 60 s). `disabled` (napr. `["nike","stake"]`) = stránka je
 zakázaná (403/429/prihlásenie/overenie alebo operátor): zberač ju nechá tak, neposiela ani jednu požiadavku

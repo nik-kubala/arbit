@@ -139,24 +139,21 @@ export function resolveSiteProxy(siteKey, {
 }
 
 // Pripojí CDP `Fetch.authRequired` handler iba k relácii danej karty (izolovaný kontext), bez logovania hesiel.
-export async function attachProxyAuth(session, proxySpec) {
-  if (!proxySpec || !proxySpec.enabled) return;
-  if (proxySpec.error) throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error}`);
-  if (!proxySpec.username) return;
-  await session.send('Fetch.enable', {handleAuthRequests: true});
-  session.on('Fetch.authRequired', ({requestId}) => {
-    session.send('Fetch.continueWithAuth', {
-      requestId,
-      authChallengeResponse: {
-        response: 'ProvideCredentials',
-        username: proxySpec.username,
-        password: proxySpec.password || '',
-      },
-    }).catch(() => {});
+export async function attachProxyAuth(session, proxySpec, permit = null) {
+  if (proxySpec?.enabled && proxySpec.error) throw new Error(`Proxy fail-closed (${proxySpec.bookmaker}): ${proxySpec.error}`);
+  const auth = Boolean(proxySpec?.enabled && proxySpec.username);
+  if (!auth && !permit) return;
+  if (auth) session.on('Fetch.authRequired', ({requestId, authChallenge}) =>
+    session.send('Fetch.continueWithAuth', {requestId, authChallengeResponse: authChallenge?.source === 'Proxy'
+      ? {response: 'ProvideCredentials', username: proxySpec.username, password: proxySpec.password || ''}
+      : {response: 'CancelAuth'}}).catch(() => {}));
+  session.on('Fetch.requestPaused', async ({requestId}) => {
+    let ok = !permit;
+    try { if (permit) ok = await permit(); } catch (_) { /* bez povolenia nič neodoslať */ }
+    await session.send(ok ? 'Fetch.continueRequest' : 'Fetch.failRequest',
+      ok ? {requestId} : {requestId, errorReason: 'Aborted'}).catch(() => {});
   });
-  session.on('Fetch.requestPaused', ({requestId}) => {
-    session.send('Fetch.continueRequest', {requestId}).catch(() => {});
-  });
+  await session.send('Fetch.enable', {handleAuthRequests: auth});
 }
 
 // Vytvorí izolovaný CDP BrowserContext s vlastným proxyServer. Ak je proxy zapnutá a zlyhá, NIKDY nespadne na direct!

@@ -101,11 +101,12 @@ def summarize(body) -> dict:
                             "accepted": s.get("accepted"), "rejected": s.get("rejected") or {},
                             "last_accept_at": _num(s.get("last_accept_at")),
                             "collector_state": s.get("collector_state") or {},
+                            "lifecycle": s.get("lifecycle"),
                             "collector_state_at": _num(s.get("collector_state_at")),
                             "source": {"name": src.get("name"), "usable": bool(src.get("usable")),
                                        "state": src.get("state"), "reasons": list(src.get("reasons") or []),
-                                       "age": _num(src.get("age")), "fixtures": src.get("fixtures") or 0,
-                                       "markets": src.get("markets") or 0, "selections": src.get("selections") or 0},
+                                       "age": _num(src.get("age")), "fixtures": src.get("fixtures"),
+                                       "markets": src.get("markets"), "selections": src.get("selections")},
                             "package": s.get("package") or {}, "traffic": s.get("traffic") or {}}
     out.update({"automats": automats, "sites": sites, "aux": aux,
                 "telemetry": body.get("telemetry") or {}, "unrouted": body.get("unrouted") or {}})

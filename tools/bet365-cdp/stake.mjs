@@ -1,31 +1,67 @@
-// Samostatný zberač Stake (prematch) – verejná ponuka stake.com, NEPRIHLÁSENÁ karta v okne automatu (13. 11. 2026).
-// Stránka má GraphQL (POST /_api/v1/graphql); každú požiadavku vykoná otvorená karta stake.com (fetch v jej kontexte), plánuje ich tento program.
-// Zásady: len čítanie ponuky, žiadne prihlásenie, VŽDY len jedna požiadavka naraz, tempo predvolene 2/s (strop 5/s, "stake_rps" v config.json),
-// pri 401/403/407/429 (aj pri ochrannej stránke namiesto JSON) zber na 30 min stojí a tempo klesne na 75 %. Zistí sa len to, čo ponúkajú aj slovenské stávkovky:
-//   1. ľahký zoznam: všetky turnaje športu -> zápasy turnaja (mená a časy, bez kurzov) – raz za ~5 min
-//   2. plné kurzy: turnaje z plánu (wanted.stake) každých ~20 s; ostatné objavené turnaje vlastnou rotáciou
-//      (najstaršie prvé, `stake_full_batch` turnajov za okno `stake_all_sec`) – plán je len priorita, nie podmienka
-// Pri stránkovaní `fixtureList(limit: 50, offset: N)` ide na server každá stránka s `page`/`more`/`pass`, aby brána
-// spojila celý prechod turnaja; panel (bez plánu brány) dostane presne dnešný tvar: jedna požiadavka, bez `offset`.
-// Na server ide už skrátený JSON (tvar popisuje surebet/providers/stake.py), takže zmena čítania trhov nevyžaduje novú verziu programu.
-import {siteOff, looksHtml, gatewayPlan} from './plan.mjs';
+// Samostatný zberač Stake (prematch) – verejná ponuka stake.com, NEPRIHLÁSENÁ karta v okne automatu.
+// Stránka má GraphQL (POST /_api/v1/graphql); každú požiadavku vykoná otvorená karta stake.com (fetch v jej kontexte),
+// plánuje ich tento program. Wave 2B redizajn (5. 12. 2026) podľa surebet docs/Stake/RESEARCH.md a SHARED_CONTRACTS:
+//   1. dynamické objavovanie športov: dokázaný inventár 7 bežných + esport slugy cez sportList(sportType:esport)
+//      (jediný tvar doložený v Mirovom zberači aj v archíve scrapery-porovnavac – žiadne vymyslené sondy);
+//      turnaje športu sa čítajú stránkovane `tournamentList(limit, offset)` presne po Mirových stranách,
+//   2. plná natívna akvizícia: dotaz BEZ filtra skupín (archív scrapery-porovnavac dokladuje, že takto prídu všetky
+//      skupiny) so statusmi [active, suspended, deactivated]; natívne id/slug/status/špecifikátory/extId sa nestracajú,
+//   3. jeden rozpočet: všetky požiadavky (objavovanie, prechody turnajov, verify) cez jeden AdaptiveRate; worker pool
+//      len prekrýva RTT, nikdy nenásobí tempo; HTTP stránky v produkcii čaká na ten istý permit pred odoslaním,
+//   4. background garantovane dostane podiel výberu (rezerva z konfigurácie) aj pri trvalom prítoku kandidátov,
+//   5. verify: cielený dotaz slugFixture(fixture:) – tvar dokladuje Mirov compare.js – striktne len pre známy zápas
+//      z katalógu; pri anomálii (force_fresh) nikdy fresh_enough; výsledok je vždy aditívny detail (bez autority
+//      odstránenia peerov), presné natívne ID nesie upload, nie textové porovnanie cien,
+//   6. SRL/simulované turnaje sa filtrujú pri objavovaní (výnimka z collect-all podľa C1) s počítadlom,
+//   7. žiadne obchádzanie: 401/403/407/429/challenge = STOP (zber stojí), žiadne opakovanie ani druhá cesta.
+// Zásady: len čítanie ponuky, žiadne prihlásenie. Odmietnutie preberá trvalý zákaz brány.
+// Bez siete a bez Chrome sa dá testovať (všetko okolie prichádza cez `d`).
+import {siteOff, looksHtml, gatewayPlan, createVerifyPoller} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
+import {createWorkerPool} from './pool.mjs';
+import {overlapSnapshot, overlapTier} from './overlap.mjs';
+import {loadBookmakerConfig} from './bookmaker-config.mjs';
+
 export const STAKE_ORIGIN = 'https://stake.com';
 export const STAKE_HOME = STAKE_ORIGIN + '/sports/home';
-export const SPORTS = ['soccer', 'ice-hockey', 'tennis', 'volleyball'];
-// Skupiny trhov na čítanie a čísla šablón trhov (rovnaké ako WANTED_TPL v stake.py; ostatné sa neposielajú)
-export const GROUPS = {soccer: ['main', 'goals', '1st2ndhalfmarkets'], 'ice-hockey': ['main', 'goals'], tennis: ['main', 'sets'], volleyball: ['main', 'sets']};
-export const KEEP = {soccer: [1, 10, 11, 29, 18, 16, 19, 20, 60, 68], 'ice-hockey': [406, 1, 412, 410], tennis: [186, 202], volleyball: [186, 202, 314, 188, 238]};
+// Dokázaný inventár bežných športových slugov (Mirov zberač `M/src/providers/browser/stake.js` SPORTS,
+// esporty sú samostatný slug na hru a objavujú sa sondou). Inventár nie je dôkaz úplnosti – preto
+// dopĺňa sonda a každý objavený slug sa číta; vypnutie športu je výlučne operátorský filter `stake_sports`.
+export const KNOWN_SPORTS = ['soccer', 'tennis', 'ice-hockey', 'basketball', 'table-tennis', 'volleyball', 'handball'];
 const SLUG = /^[a-z0-9-]{1,120}$/;
+// SRL / simulovaná realita: schválená výnimka z collect-all (C1) – filtruje sa pri objavovaní, nezberá sa vôbec.
+const SRL_RE = /srl|simulated/i;
+// Platnosť kurzu: legacy STAKE_MAX_AGE_SEC=120; unified režim = 300 s (C2). Most zostaršené vyhodí sám.
+export const PRE_MAX_AGE = 120;
+export const UNIFIED_MAX_AGE = 300;
+const HORIZON_GOALS = {lt_1h: 30, h1_6: 60, h6_24: 120, gt_24h: 180, unmatched_bg: 240};
+export const PAGE = 50;             // fixtureList(limit: 50) – strop API (Miro: viac = error numberLessEqual)
+export const MAX_PAGES = 20;        // technický strop strán jedného prechodu
+export const DISC_LIMIT = 300;      // tournamentList(limit) – doložený strop turnajov na stránku (Miro/A: TOUR_PAGE)
+export const MAX_DISC_PAGES = 5;    // doložené: posun turnajov športu končí po piatich stranách (Miro/A)
+const MAX_WORKERS = 8;              // horný technický strop paralelných workerov (len prekrytie RTT)
+const DISCOVERY_SEC = 300;          // katalóg športov/turnajov sa obnovuje najneskôr takto
+const RETRY_SEC = 5;                // neúspešný prechod sa neopakuje skôr
+const FXINDEX_KEEP = 20000;         // strop katalógu zápas -> turnaj (chráni pamäť)
+const GOAL_CACHE_SEC = 10;          // medzi prepočtami cieľov turnaja (overlap sa mení zvolna)
 
-export const Q_DISCOVER = `query D($sport:String!){ slugSport(sport:$sport){ categoryList(type: active, limit: 200){ slug tournamentList(type: active, limit: 100){ slug fixtureCount(type: active) } } } }`;
-export const Q_LIGHT = `query L($sport:String!,$category:String!,$tournament:String!){ slugTournament(sport:$sport,category:$category,tournament:$tournament){ fixtureList(type: active, limit: 50){ slug data{ __typename ... on SportFixtureDataMatch { startTime teams{ name qualifier } } } } } }`;
-export const Q_FULL = `query T($sport:String!,$category:String!,$tournament:String!,$groups:[String!]!){ slugTournament(sport:$sport,category:$category,tournament:$tournament){ fixtureList(type: active, limit: 50){ slug data{ __typename ... on SportFixtureDataMatch { startTime teams{ name qualifier } } } group: groups(groups:$groups){ name templates(includeEmpty:false){ extId markets{ extId specifiers status outcomes{ extId odds active } } } } } } }`;
-// Stránkovaný variant pre bránu (panel `offset` neposiela, aby zostal tvar požiadavky ako doteraz).
-export const PAGE = 50;                 // `fixtureList(limit: 50)` – plná stránka = možno ďalšia
-export const Q_LIGHT_P = `query L($sport:String!,$category:String!,$tournament:String!,$offset:Int!){ slugTournament(sport:$sport,category:$category,tournament:$tournament){ fixtureList(type: active, limit: 50, offset: $offset){ slug data{ __typename ... on SportFixtureDataMatch { startTime teams{ name qualifier } } } } } }`;
-export const Q_FULL_P = `query T($sport:String!,$category:String!,$tournament:String!,$offset:Int!,$groups:[String!]!){ slugTournament(sport:$sport,category:$category,tournament:$tournament){ fixtureList(type: active, limit: 50, offset: $offset){ slug data{ __typename ... on SportFixtureDataMatch { startTime teams{ name qualifier } } } group: groups(groups:$groups){ name templates(includeEmpty:false){ extId markets{ extId specifiers status outcomes{ extId odds active } } } } } } }`;
+// --- GraphQL dotazy (len polia doložené v Mirových súboroch alebo doterajšom produkčnom behu) ---
+// Sonda esportov: `sportList(type:active, sportType:esport, limit:60)` je jediný tvar doložený v Mirovom
+// zberači aj v archíve; žiadna širšia sonda bez `sportType` sa neskladá.
+export const Q_ESPORTS = `query E{ sportList(type: active, sportType: esport, limit: 60){ slug } }`;
+// Objavovanie turnajov športu: doložený tvar Mirovho zberača aj archívu – `slugSport.tournamentList` s
+// kategóriou inline, stránkovaný `offset` (TOUR_PAGE = 300, päť strán). Žiadny vymyslený `categoryList`.
+export const Q_DISCOVER = `query D($sport:String!,$offset:Int!){ slugSport(sport:$sport){ tournamentList(type: active, limit: 300, offset: $offset){ id slug name category{ slug name } fixtureCount(type: active) } } }`;
+// Plný prechod turnaja: BEZ filtra skupín (archív: všetky skupiny) a so statusmi active/suspended/deactivated (M).
+// templates(limit:150)/markets(limit:40) sú Mirove horné odhady; bez nich je serverový default nedoložený.
+const FXFIELDS = `id slug name status data{ __typename ... on SportFixtureDataMatch { startTime isOutright teams{ name qualifier } competitors{ name } } }
+  group: groups(status: [active, suspended, deactivated]){ name templates(limit: 150, includeEmpty: false){ extId name markets(limit: 40){ extId status specifiers outcomes{ extId name odds active } } } }`;
+export const Q_FULL = `query T($sport:String!,$category:String!,$tournament:String!){ slugTournament(sport:$sport,category:$category,tournament:$tournament){ fixtureList(type: active, limit: 50){ ${FXFIELDS} } } }`;
+export const Q_FULL_P = `query T($sport:String!,$category:String!,$tournament:String!,$offset:Int!){ slugTournament(sport:$sport,category:$category,tournament:$tournament){ fixtureList(type: active, limit: 50, offset: $offset){ ${FXFIELDS} } } }`;
+// Cielená revalidácia jedného zápasu (Mirov compare.js:131-157) rozšírená o natívnu identitu (id, extId, statusy).
+export const Q_DETAIL = `query V($f:String!){ slugFixture(fixture:$f){ ${FXFIELDS} } }`;
 
+// Výraz pre stránku: jedna požiadavka POST na vlastný GraphQL endpoint (rovnaký tvar ako doteraz).
 export const fetchExpression = (query, variables) => `(async () => { try {
   if (!/(^|\\.)stake\\.com$/.test(location.hostname)) return JSON.stringify({s: -2, h: location.hostname});
   const r = await fetch('/_api/v1/graphql', {method: 'POST', credentials: 'include', signal: AbortSignal.timeout(20000),
@@ -36,76 +72,206 @@ export const fetchExpression = (query, variables) => `(async () => { try {
   return t.length > 6e6 ? JSON.stringify({s: -3}) : JSON.stringify({s: 200, t});
 } catch (e) { return JSON.stringify({s: 0, e: String(e && e.name || e).slice(0, 40)}); } })()`;
 
-// Tvar, ktorý čaká server: {slug, start (ms), h, a, m: [[šablóna, špecifikátory, [[výber, kurz], …]], …]}
-// extId je väčšinou číslo; nečíselné (živý test 25. 11.: Number() → NaN → JSON null) ostáva textom.
-const extId = v => (v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : String(v));
-export function fixtures(tour, sport, light, all = false) {
-  const keep = all ? null : new Set(KEEP[sport] || []);        // collect_all: bez zoznamu trhov, ktoré sa majú poslať
-  const out = [];
-  for (const f of (tour && tour.fixtureList) || []) {
-    const d = f && f.data;
-    if (!f || !SLUG.test(f.slug || '') || !d || d.__typename !== 'SportFixtureDataMatch') continue;
-    const st = Date.parse(d.startTime);
-    const h = (d.teams || []).find(t => t.qualifier === 'home'), a = (d.teams || []).find(t => t.qualifier === 'away');
-    if (!Number.isFinite(st) || !h || !a || !h.name || !a.name) continue;
-    const m = [];
-    if (!light) {
-      for (const g of f.group || []) for (const t of g.templates || []) {
-        const id = extId(t.extId);
-        if (keep && !keep.has(id)) continue;
-        for (const k of t.markets || []) {
-          // trh musí byť otvorený a mať všetky výbery aktívne (inak sa nepoužije)
-          if (k.status !== 'active' || !(k.outcomes || []).length || (k.outcomes || []).some(o => !o.active || !(Number(o.odds) > 1))) continue;
-          m.push([id, String(k.specifiers || ''), k.outcomes.map(o => [extId(o.extId), Number(o.odds)])]);
-        }
-      }
-    }
-    out.push({slug: f.slug, start: st, h: h.name, a: a.name, m});
-  }
-  return out;
+// Orezanie natívneho zápasu na polia, ktoré brána potrebuje – identita, účastníci, stav a celá trhová
+// štruktúra so všetkými natívnymi ID. Neznáme polia sa nekopíruju (žiadny bloat), ale nič z dokázanej
+// identity sa nezahodí: trh je inštancia (extId) v šablóne (extId) so špecifikátormi, výber má extId.
+const trimTeams = ts => Array.isArray(ts) ? ts.map(t => ({name: t && t.name, qualifier: t && t.qualifier})) : null;
+export function trimFixture(f) {
+  const d = f && f.data || {};
+  return {
+    id: f.id ?? null, slug: f.slug ?? null, name: f.name ?? null, status: f.status ?? null,
+    data: {
+      __typename: d.__typename ?? null, startTime: d.startTime ?? null, isOutright: d.isOutright ?? null,
+      teams: trimTeams(d.teams), competitors: Array.isArray(d.competitors) ? d.competitors.map(c => ({name: c && c.name})) : null,
+    },
+    group: (Array.isArray(f.group) ? f.group : []).map(g => ({
+      name: (g && g.name) ?? null,
+      templates: (Array.isArray(g && g.templates) ? g.templates : []).map(t => ({
+        extId: (t && t.extId) ?? null, name: (t && t.name) ?? null,
+        markets: (Array.isArray(t && t.markets) ? t.markets : []).map(m => ({
+          extId: (m && m.extId) ?? null, status: (m && m.status) ?? null, specifiers: (m && m.specifiers) ?? null,
+          outcomes: (Array.isArray(m && m.outcomes) ? m.outcomes : []).map(o => ({
+            extId: (o && o.extId) ?? null, name: (o && o.name) ?? null, odds: (o && o.odds) ?? null, active: (o && o.active) ?? null,
+          })),
+        })),
+      })),
+    })),
+  };
 }
 
+// Riadok je použiteľný s neprázdnym natívnym id (číslo alebo opaque text vrátane UUID/desatinného – Python
+// ho zachová ako reťazec) a platným slugom; `data.__typename` musí byť prítomný. Outright sa NEZAHADZUJE
+// (Python ho drží v raw, len ho nezaradí do párovania). Zahadzuje sa len SRL/simulované a neznámy riadok.
+export function validRow(f) {
+  if (!f || !SLUG.test(String(f.slug || ''))) return false;
+  const id = f.id;
+  const okId = (typeof id === 'string' && id.trim() !== '' && !id.includes('|'))
+    || (typeof id === 'number' && Number.isFinite(id) && id > 0);
+  if (!okId) return false;
+  const d = f.data;
+  if (!d || typeof d !== 'object' || !d.__typename) return false;
+  return true;
+}
+
+const isoMs = v => Date.parse(v);
+// Fast layer (C5 `fast_layer / overlap_high`): vlastný cielený detail pre preukázateľne prekrytú udalosť.
+const FAST_LAYER_SEC = 30;
+const MKEEP = 400;                  // strop držaných trhov na zápas (dôkaz používa len čerstvé pozorovania)
+// Natívne id ako Python `ext_id`: konečné číslo alebo neprázdny text; inak null.
+const extIdVal = v => (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v !== '') ? v : null;
+// Kľúč inštancie trhu v rámci zápasu, rovnaký ako Python `mapping.market_key` (prefix `fid:` pridáva Python).
+// shortcut: zhoduje sa pre čísla a bežné textové extId; nulami doplnený text („007“) by sa v Pythone
+// premenil na 7 – keby taký extId prišiel, treba doplniť normalizáciu.
+const mkeyOf = (tplExtId, spec, mktExtId) => {
+  const m = extIdVal(mktExtId);
+  if (m !== null) return 'mkt' + m;
+  const t = extIdVal(tplExtId);
+  return 'tpl' + (t === null ? 'na' : t) + ':' + String(spec ?? '').replace(/\|/g, '/');
+};
+// Dve inštancie tej istej natívnej identity sa smú zlúčiť len keď majú rovnaký stav, šablónu, špecifikátory
+// aj výbery s cenami. Inak je to rozpor a ani jedna nie je dôkaz (Python `fixture_markets`).
+const sameMarket = (a, b) => a.status === b.status && a.tpl === b.tpl && a.spec === b.spec
+  && a.sels.size === b.sels.size
+  && [...a.sels].every(([k, v]) => { const w = b.sels.get(k); return w && w.active === v.active && w.odds === v.odds; });
+// Trhy JEDNEJ odpovede: kľúč inštancie -> {at, status, tpl, spec, sels}. Výber bez natívneho ID sa
+// nezaznamená – meno nie je identita a nesmie sa použiť ako presný dôkaz.
+const rowMarkets = (row, at) => {
+  const out = new Map();
+  for (const g of row.group || []) for (const t of g.templates || []) {
+    for (const m of (t && t.markets) || []) {
+      const key = mkeyOf(t && t.extId, m && m.specifiers, m && m.extId);
+      const sels = new Map();
+      for (const o of (m && m.outcomes) || []) {
+        const oid = extIdVal(o && o.extId);
+        if (oid === null) continue;
+        sels.set(String(oid), {active: !!(o && o.active), odds: o && o.odds});
+      }
+      const rec = {at, status: String((m && m.status) || ''), tpl: String(extIdVal(t && t.extId) ?? ''),
+        spec: String((m && m.specifiers) ?? ''), sels};
+      const prev = out.get(key);
+      if (!prev) out.set(key, rec);
+      else if (prev.conflict || !sameMarket(prev, rec)) out.set(key, {...rec, sels: new Map(), conflict: true});
+    }
+  }
+  return out;
+};
+
 export class StakeCollector {
-  // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, say(...), cfg, load(), save(obj)}
+  // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted, say(...), cfg, load(), save(obj), api?}
   constructor(d) {
     this.d = d;
     const c = d.cfg || {};
-    const legacy = Math.min(5, Math.max(0.2, Number(c.stake_rps) || 2));
-    this.adaptive = new AdaptiveRate(d, 'stake', legacy, 1, 5);
-    this.discSec = Math.max(120, Number(c.stake_disc_sec) || 300);        // ako často znova prejsť turnaje športu
-    this.lightSec = Math.max(120, Number(c.stake_light_sec) || 300);      // ako často obnoviť ľahký zoznam jedného turnaja
-    this.fullSec = Math.max(8, Number(c.stake_full_sec) || 20);           // ako často obnoviť kurzové turnaje z plánu
-    this.allSec = Math.max(120, Number(c.stake_all_sec) || 600);          // ako často obnoviť ostatné turnaje (rotácia)
-    this.batch = Math.min(200, Math.max(1, Number(c.stake_full_batch) || 12));  // turnajov za jedno okno `allSec`
-    this.maxPages = Math.min(20, Math.max(1, Number(c.stake_pages) || 4));      // strán `fixtureList` na prechod
-    this.sports = (Array.isArray(c.stake_sports) ? c.stake_sports : SPORTS).filter(x => SPORTS.includes(x));
+    // Bezpečný strop tempa: min(autorizácia, operátor, technický) zo zdieľanej konfigurácie; legacy fallback
+    // režim bookmaker-config pozná len legacy_operating_rps, preto sa vždy uplatní autorizovaný a technický strop.
+    // Bez čitateľnej zdieľanej konfigurácie fail-closed na dokumentovaný interný rozpočet 1 rps (source_budgets.json:
+    // stake authorized_max_rps = 1.0) – neznáma autorizácia nikdy nepovolí viac.
+    let central = null;
+    try {
+      central = loadBookmakerConfig({configPath: c.bookmakers_config, legacyCfg: c}).bookmakers?.stake || null;
+    } catch (_) { central = null; }
+    const fin = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null;
+    const bounds = central ? [central.authorized_max_rps, central.technical_max_rps, central.effective_ceiling_rps].map(fin).filter(v => v !== null) : [];
+    this.configError = central ? '' : 'zdieľaná konfigurácia nečitateľná – tempo fail-closed na 1/s';
+    const hardSafe = Math.max(0, bounds.length ? Math.min(...bounds) : 1);
+    const knob = fin(c.stake_rps);
+    const initBase = fin(central && central.initial_rps) ?? 1;
+    const initial = Math.min(hardSafe, Math.max(0.2, knob ?? initBase));
+    this.adaptive = new AdaptiveRate(d, 'stake', initial, 1, hardSafe);
+    this.freshnessMode = String(c.freshness_mode || (central && central.freshness_mode) || 'legacy');
+    const ttlOverride = fin(c.candidate_ttl_sec);
+    this.candidateTtlSec = ttlOverride !== null && ttlOverride > 0 ? ttlOverride
+      : (this.freshnessMode === 'unified_300s' ? UNIFIED_MAX_AGE : PRE_MAX_AGE);
+    this.configuredWorkers = fin(c.stake_workers ?? (central && central.workers));
+    this.bgReserveShare = Math.min(0.9, Math.max(0.05, fin(c.background_reserve_share ?? (central && central.background_reserve_share)) ?? 0.15));
+    this.discSec = Math.max(120, Number(c.stake_disc_sec) || DISCOVERY_SEC);
+    this.maxPages = Math.min(MAX_PAGES, Math.max(1, Number(c.stake_pages) || MAX_PAGES));
+    this.pagesAhead = Math.min(8, Math.max(1, Number(c.stake_pages_ahead) || 2));
+    this.sportFilter = Array.isArray(c.stake_sports) && c.stake_sports.length ? new Set(c.stake_sports.map(String)) : null;
     const st = (d.load && d.load()) || {};
     this.blockedUntil = Number(st.blockedUntil) || 0;
-    this.tours = new Map(); this.discAt = new Map(); this.lightAt = new Map(); this.fullAt = new Map();
-    this.capped = new Set();                      // športy, ktorých zoznam turnajov bol na strope dotazu (možné odrezanie)
-    this.allAt = 0; this.allCount = 0;            // okno autonómnej rotácie: začiatok a počet obnovených turnajov
-    this.fair = false;                            // posledný job bol prioritný (striedanie s katalógom)
-    this.fairLow = false;                         // posledný job nižšej triedy bol ľahký zoznam (striedanie s rotáciou)
-    this.stat = {ok: 0, fail: 0, timeout: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', lists: 0, details: 0, fixtures: 0};
+    // Katalóg: šport -> {at, esport, capped}; turnaj key "sport|cat/tour" -> meta; zápas id -> odkaz na turnaj.
+    this.sports = new Map();
+    this.tours = new Map();           // key -> {sport, category, tournament, id, name, fixtureCount, passAt, passStarted, pagesDone, lastEnd, evalCache}
+    this.fxIndex = new Map();         // fixture id (string) -> {slug, key, start, at}
+    this.tourFx = new Map();          // key -> Set(fixture id) – zrkadlo fxIndex pre rýchle skórovanie
+    this.busy = new Set();            // pool kľúče práve vykonávanej/čakajúcej práce (výber ich preskočí)
+    this.probe = {at: 0, ok: false};
+    this.lastProbe = 0;
+
+    this.lanes = {scored: 0, background: 0, discovery: 0, verify: 0, fast: 0};
+    this.bgWindow = [];               // kĺzavé okno posledných výberov: 1 = background, 0 = scored
+    this.missedNow = 0;
+    this.gaps = new Set();
+    this.pool = null; this.poolSize = 0;
+    this.fastScan = 0; this.fastPick = null;   // cache najstaršej prekrytej udalosti pre fast layer
+    this.ewmaRtt = 0.25;
+    this.verifyPoller = d.api ? this.attachVerifyPoller(d.api) : null;
+    this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
+      discoveries: 0, disc_pages: 0, passes: 0, passes_capped: 0, pages: 0, details: 0, fast: 0,
+      verifyOk: 0, verifyFail: 0, notFound: 0, filtered_srl: 0, filtered_rows: 0, outright: 0,
+      oversize: 0, invalid: 0, gql_errors: 0};
     this.wrongHost = 0; this.pageFail = 0; this.last = 0;
   }
+
+  // --- infra ---
   get rate() { return this.adaptive.current; }
   blocked() { return this.adaptive.paused() || this.d.now() < this.blockedUntil || siteOff(this.d, 'stake'); }
-  get collectAll() { return !!(this.d.cfg && this.d.cfg.collect_all === true); }      // collect_all: posielať surové odpovede
-  get gateway() { return gatewayPlan(this.d.plan && this.d.plan()); }   // brána = stránkovanie s `page`/`more`/`pass`
-  get auto() { return this.gateway || this.collectAll; }                // autonómna rotácia plných kurzov mimo plánu
-  get events() { return this.stat.fixtures; }
-  get roundSec() { return this.fullSec; }
-  async gql(query, variables) {           // jedna požiadavka; volá sa len z jednej slučky, takže nikdy nebežia dve naraz
-    if (!await this.adaptive.pace(() => this.blocked()) || this.blocked()) return null;
-    const started = this.d.now(), kind = variables.groups ? 'refresh' : 'discovery';
-    const observe = (outcome, retry = 0) => this.adaptive.observe(started, outcome, kind, outcome === 'ok' && this.overdue(), retry);
+  get gateway() { return gatewayPlan(this.d.plan && this.d.plan()); }
+  // Pozadie vlastnej stránky čerpá ten istý rozpočet (C6): main.mjs volá z traffic flush, adaptive zníži efektívne tempo.
+  observeBackground(rps) { if (this.adaptive.setBackground) this.adaptive.setBackground(rps); }
+  // Pozadie vlastnej stránky samo prekročilo rozpočet: zberač prestane žiadať (efektívne tempo 0), ale
+  // cudzie časovače stránky tým nezastaví – stránku musí zavrieť vlastník (main.mjs / stake-lifecycle).
+  backgroundOverBudget() { return (this.adaptive.background || 0) >= this.adaptive.current; }
+  recordRtt(sec) { if (Number.isFinite(sec) && sec >= 0) this.ewmaRtt = this.ewmaRtt * 0.8 + sec * 0.2; }
+  workers() {
+    if (this.configuredWorkers !== null && this.configuredWorkers >= 1) return Math.max(1, Math.min(MAX_WORKERS, Math.floor(this.configuredWorkers)));
+    // Little's Law: súbežnosť len prekrýva RTT (tempo nenásobí); pri 1 rps a RTT 0,3 s stačí 1–2 workery.
+    const rtt = Math.max(0.15, Math.min(0.6, this.ewmaRtt || 0.25));
+    return Math.max(1, Math.min(MAX_WORKERS, Math.ceil(this.adaptive.current * rtt * 1.5)));
+  }
+  ensurePool() {
+    const target = this.workers();
+    if (!this.pool || this.poolSize !== target) {
+      // Pacing ostáva jediné miesto v gql() -> adaptive.pace(); pool nesmie zdvojiť čakanie.
+      if (this.pool) this.pool.stop();
+      this.poolSize = target;
+      this.pool = createWorkerPool({maxWorkers: target, pace: async () => true, maxQueue: 512, now: () => this.d.now()});
+    }
+    return this.pool;
+  }
+  submit(key, layer, priority, fn) {
+    // Všetky úlohy cez jeden pool; `busy` drží výber mimo duplicít (pool dedup je len poistka).
+    if (this.busy.has(key)) return null;
+    const pool = this.ensurePool();
+    this.busy.add(key);
+    const sub = pool.submit(key, fn, {layer, priority});
+    sub.promise.catch(() => {}).finally(() => this.busy.delete(key));
+    return sub;
+  }
+
+  // Jediná cesta požiadavky: pacing, STOP pri obmedzení, striktná validácia obálky aj tela.
+  // Výsledok: parsed GraphQL data objekt alebo null (chyba je vždy viditeľná v stat/AdaptiveRate).
+  async gql(query, variables, layer) {
+    if (this.blocked()) return null;
+    if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return null;
+    const started = this.d.now(), kind = layer === 'discovery' ? 'discovery' : 'refresh';
+    const observe = (outcome, retry = 0) => this.adaptive.observe(started, outcome, kind, outcome === 'ok' && this.pressure(), retry);
     let r;
-    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(query, variables))); }
-    catch (e) { if (e?.code !== 'CDP_NOT_SENT') observe('transient'); this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++; return null; }
+    try {
+      r = JSON.parse(await this.d.evalAsync(fetchExpression(query, variables)));
+    } catch (e) {
+      // CDP_NOT_SENT = požiadavka sa do stránky nedostala (zavretá karta) – nepočíta sa medzi requests stránky.
+      if (e?.code !== 'CDP_NOT_SENT') observe('transient');
+      this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++;
+      return null;
+    }
     this.last = this.d.now();
     this.stat.lastStatus = r.s;
+    // Iný hostiteľ = stránka fetch vôbec nespustila (výraz sa vrátil skôr): nie je to požiadavka voči Stake
+    // a nesmie sa počítať do vlastného tempa (inak by pozadie karty vyšlo menšie, než je).
     if (r.s === -2) { this.wrongHost++; return null; }
+    this.stat.requests++;
+    if (r.s === -3) { this.stat.oversize++; observe('invalid'); this.stat.fail++; this.stat.err = 'odpoveď nad stropom veľkosti'; return null; }
     const retry = retryAfter(r.retry, this.last);
     let j = null;
     if (r.s === 200) {
@@ -115,198 +281,589 @@ export class StakeCollector {
     if (restrictedStatus(r.s)) {
       this.blockedUntil = this.last + Math.max(1800, retry);
       this.adaptive.restrict(started, kind, Math.max(0.2, this.rate * 0.75), this.blockedUntil);
+      this.d.save && this.d.save({blockedUntil: this.blockedUntil});
       await this.d.upload({url: STAKE_ORIGIN + '/__surebet_blocked', body: null, data: {status: r.s, until: this.blockedUntil * 1000}});
+      this.d.say && this.d.say('Stake: ' + (r.s === 'challenge' ? 'overovacia stránka' : 'HTTP ' + r.s) + ' – zber zastavený, žiadne opakovanie.');
       return null;
     }
     if (r.s !== 200) { observe(statusOf(r.s), retry); this.stat.fail++; this.stat.lastFail = this.last; if (r.s === 0) this.pageFail++; return null; }
-    if (this.blocked()) return null;
-    if (j?.errors || !Array.isArray(query === Q_DISCOVER ? j?.data?.slugSport?.categoryList : j?.data?.slugTournament?.fixtureList)) {
-      observe('invalid'); this.stat.fail++; this.stat.lastFail = this.last; this.stat.err = 'GraphQL: neúplné dáta'; return null;
+    if (this.blocked()) return null;       // rozbehnutá odpoveď nesmie po zákaze nahrať ani sa počítať ako použiteľná
+    if (!j || typeof j !== 'object' || !j.data || typeof j.data !== 'object') {
+      observe('invalid'); this.stat.fail++; this.stat.invalid++; this.stat.lastFail = this.last; this.stat.err = 'GraphQL: chýba data';
+      return null;
+    }
+    if (Array.isArray(j.errors) && j.errors.length) {
+      // Striktne: akákoľvek chyba poľa znamená, že úplnosť odpovede nie je dokázaná – odpoveď sa nepoužije,
+      // ale je VIDITEĽNÁ (nie ticho prázdny zoznam).
+      observe('invalid'); this.stat.fail++; this.stat.gql_errors++; this.stat.lastFail = this.last;
+      this.stat.err = 'GraphQL errors: ' + String(j.errors[0] && j.errors[0].message || '?').slice(0, 60);
+      return {errors: j.errors, data: j.data};
     }
     observe('ok'); this.stat.ok++; this.stat.lastOk = this.last; this.pageFail = 0; this.stat.err = '';
+    this.recordRtt(Math.max(0, this.d.now() - started));
     return j.data;
   }
-  async discover(sport) {
-    this.discAt.set(sport, this.d.now());
-    const data = await this.gql(Q_DISCOVER, {sport});
-    if (!data) return;
-    const cats = (data.slugSport && data.slugSport.categoryList) || [];
-    // Discovery sa nestránkuje (`categoryList(limit: 200)`, `tournamentList(limit: 100)`), takže plný
-    // zoznam môže byť odrezaný. Odrezanie sa nedá overiť, len priznať: turnaje nad strop sa neobjavia
-    // a nikto iný to neuvidí – preto aspoň stav (`disc_capped`) a jedna hláška do logu.
-    let capHit = cats.length >= 200;
-    const list = [];
-    for (const c of cats) {
-      if ((c.tournamentList || []).length >= 100) capHit = true;
-      for (const t of c.tournamentList || [])
-        if (SLUG.test(c.slug || '') && SLUG.test(t.slug || '') && t.fixtureCount > 0) list.push(c.slug + '/' + t.slug);
-    }
-    this.tours.set(sport, list);
-    if (capHit) {
-      if (!this.capped.has(sport))
-        this.d.say && this.d.say('Stake: zoznam turnajov športu ' + sport + ' je na strope dotazu (200 kategórií /'
-          + ' 100 turnajov) – časť ponuky sa neobjaví, discovery sa nestránkuje.');
-      this.capped.add(sport);
-    } else this.capped.delete(sport);
-    this.stat.lists++;
+
+  // --- objavovanie športov a turnajov ---
+  sportList() {
+    // Dokázaný inventár + objavené slugy. Operátorský filter len zužuje, nikdy nerozširuje.
+    const all = new Set([...KNOWN_SPORTS, ...this.sports.keys()]);
+    if (!this.sportFilter) return [...all];
+    return [...all].filter(s => this.sportFilter.has(s));
   }
-  async light(sport, path) { return this.pass(sport, path, true); }
-  async full(sport, path) { return this.pass(sport, path, false); }
-  // Jeden prechod nad `fixtureList` turnaja. Panel (bez plánu brány): jedna požiadavka, dnešný tvar odovzdávky.
-  // Brána: `offset` po stránkach, každá stránka s `page`/`more`/`pass`, aby vedela spojiť len celý prechod
-  // (a nič nemazala, kým niektorá stránka chýba). `more` = stránka bola plná (limit 50) – aj na strope strán,
-  // takže prechod ukončený stropom sa nikdy nespojí a nič nemaže (priznaná diera, nie odrezaná snímka).
-  async pass(sport, path, light) {
-    const key = sport + '|' + path;
-    const [category, tournament] = path.split('/');
+  discoveryNeed(now) {
+    if (this.busy.has('discovery')) return false;
+    if (!this.lastProbe || now - this.lastProbe >= this.discSec) return true;
+    for (const s of this.sportList()) if (now - ((this.sports.get(s) || {}).at || 0) >= this.discSec) return true;
+    return false;
+  }
+  async probeSports() {
+    // Esport slugy: jediný doložený tvar (M/A) `sportList(type:active, sportType:esport, limit:60)`.
+    // Zamietnutie alebo plný zoznam = viditeľná medzera v pokrytí, nikdy nie vymazanie športu.
+    this.lastProbe = this.d.now();
+    if (this.blocked()) return;
+    const data = await this.gql(Q_ESPORTS, {}, 'discovery');
+    if (!data || data.errors) return;
+    const list = data.sportList;
+    if (!Array.isArray(list)) return;
+    this.probe = {at: this.d.now(), ok: true};
+    if (list.length >= 60) this.gaps.add('esport_list_capped'); else this.gaps.delete('esport_list_capped');
+    for (const row of list) {
+      const slug = row && row.slug;
+      if (SLUG.test(String(slug || '')) && !this.sports.has(slug) && !KNOWN_SPORTS.includes(slug)) {
+        this.sports.set(slug, {at: 0, esport: true});
+        this.d.say && this.d.say('Stake: objavený esport šport ' + slug + '.');
+      }
+    }
+  }
+  async discover(sport) {
+    const entry = this.sports.get(sport) || {at: 0, esport: false};
+    if (!this.sports.has(sport)) this.sports.set(sport, entry);
+    const seen = new Set();
+    let pages = 0, srl = 0, ok = false, capHit = false;
+    for (let page = 0; page < MAX_DISC_PAGES; page++) {
+      if (this.blocked()) break;
+      const data = await this.gql(Q_DISCOVER, {sport, offset: page * DISC_LIMIT}, 'discovery');
+      if (!data || data.errors) break;
+      const sp = data.slugSport;
+      // null slugSport = neznámy/prázdny slug (M: `if (!sp) return {sport: null}`), nie chyba schémy:
+      // turnaje športu sa nemažu (neúplnosť nie je dokázaná), len sa označí medzera.
+      if (!sp) { this.gaps.add('discover_empty:' + sport); break; }
+      const list = sp.tournamentList;
+      if (!Array.isArray(list)) { this.gaps.add('discover_empty:' + sport); break; }
+      ok = true; pages++;
+      capHit = list.length >= DISC_LIMIT;
+      for (const t of list) {
+        const tsl = String(t && t.slug || '');
+        const cat = String(t && t.category && t.category.slug || '');
+        if (!SLUG.test(cat) || !SLUG.test(tsl)) continue;
+        if (SRL_RE.test(tsl) || SRL_RE.test(cat) || SRL_RE.test(sport)) { srl++; continue; }
+        const key = sport + '|' + cat + '/' + tsl;
+        seen.add(key);
+        const prev = this.tours.get(key);
+        this.tours.set(key, {
+          sport, category: cat, tournament: tsl,
+          id: t.id ?? null, name: t.name ?? null,
+          categoryName: (t.category && t.category.name) ?? null,
+          // `fixtureCount` chýbajúce/null nie je autoritatívna nula: bez neho sa úplnosť prechodu nedá
+          // preukázať, takže Python nesmie z počtu odvodiť odstránenie (null namiesto 0).
+          fixtureCount: Number.isSafeInteger(t && t.fixtureCount) && t.fixtureCount >= 0 ? t.fixtureCount : null,
+          passAt: prev ? prev.passAt : 0, passStarted: prev ? prev.passStarted : 0,
+          pagesDone: prev ? prev.pagesDone : 0, lastEnd: prev ? prev.lastEnd : '',
+          evalCache: prev ? prev.evalCache : null,
+        });
+      }
+      if (!capHit) break;
+    }
+    this.stat.filtered_srl += srl;
+    if (!ok) { this.gaps.add('discover_empty:' + sport); return false; }
+    this.gaps.delete('discover_empty:' + sport);
+    entry.at = this.d.now();
+    entry.capped = capHit;
+    this.stat.disc_pages += pages;
+    if (capHit) this.gaps.add('discover_capped:' + sport); else this.gaps.delete('discover_capped:' + sport);
+    // Zmiznuté turnaje: len pri úspešnej NEODREZANEJ discovery je neprítomnosť dôkaz konca turnaja.
+    if (!capHit) for (const key of [...this.tours.keys()]) {
+      if (key.startsWith(sport + '|') && !seen.has(key)) {
+        this.tours.delete(key);
+        for (const id of this.tourFx.get(key) || []) this.fxIndex.delete(id);
+        this.tourFx.delete(key);
+      }
+    }
+    this.stat.discoveries++;
+    return true;
+  }
+  async discovery() {
+    this.lanes.discovery++;
+    await this.probeSports();
+    const now = this.d.now();
+    for (const sport of this.sportList()) {
+      if (this.blocked()) return;
+      if (now - ((this.sports.get(sport) || {}).at || 0) < this.discSec && this.sports.get(sport)) continue;
+      await this.discover(sport);
+    }
+  }
+
+  // --- plánovanie ---
+  meta(key) {
+    const t = this.tours.get(key);
+    return {
+      id: t ? t.id ?? null : null, slug: t ? t.tournament : null, name: t ? t.name ?? null : null,
+      category: {slug: t ? t.category : null, name: t ? t.categoryName ?? null : null},
+      fixtureCount: t ? t.fixtureCount ?? null : null,
+    };
+  }
+  tierOf(overlap, id, fx) {
+    const a = overlapTier(overlap, id);
+    if (a !== 'unmatched') return a;
+    return fx && fx.slug ? overlapTier(overlap, fx.slug) : 'unmatched';
+  }
+  // Prepočet cieľa/váhy turnaja najviac raz za GOAL_CACHE_SEC – overlap sa mení zvolna, horizonty tiež.
+  evalTour(key, now, overlap) {
+    const t = this.tours.get(key);
+    if (!t) return {goal: HORIZON_GOALS.unmatched_bg, weight: 1, minStart: null, background: true};
+    if (t.evalCache && now - t.evalCache.at < GOAL_CACHE_SEC) return t.evalCache;
+    let best = Infinity, weight = 1, minStart = null, background = true;
+    for (const id of this.tourFx.get(key) || []) {
+      const fx = this.fxIndex.get(id);
+      if (!fx) continue;
+      const horizon = (fx.start ?? Infinity) - now;
+      let base = horizon <= 3600 ? HORIZON_GOALS.lt_1h : horizon <= 21600 ? HORIZON_GOALS.h1_6
+        : horizon <= 86400 ? HORIZON_GOALS.h6_24 : HORIZON_GOALS.gt_24h;
+      if (!Number.isFinite(fx.start) || fx.start === null) base = HORIZON_GOALS.unmatched_bg;
+      // Boost (C4) je súčasťou overlap signálu (`overlapTier` -> active_arb) a platí aj keď je signál stale,
+      // lebo boost je samostatná spätná väzba scannera. Bez boostu stale signál = normálne pozadie.
+      const boosted = !!(overlap.boostSet && overlap.boostSet.has(String(id)));
+      const tier = overlap.stale && !boosted ? 'unmatched' : this.tierOf(overlap, id, fx);
+      if (tier !== 'unmatched') background = false;
+      if (tier === 'active_arb') base = Math.max(15, base * 0.35);
+      else if (tier === 'high_overlap') base = Math.max(20, base * 0.55);
+      else if (tier === 'overlap') base = Math.max(25, base * 0.70);
+      else if (overlap.stale) base = Math.min(base, HORIZON_GOALS.unmatched_bg);
+      const w = tier === 'active_arb' ? 8 : tier === 'high_overlap' ? 4 : tier === 'overlap' ? 2 : 1;
+      if (w > weight) weight = w;
+      if (base < best) best = base;
+      if (fx.start !== null && (minStart === null || fx.start < minStart)) minStart = fx.start;
+    }
+    const out = {at: now, goal: Number.isFinite(best) ? best : HORIZON_GOALS.unmatched_bg, weight, minStart, background};
+    t.evalCache = out;
+    return out;
+  }
+  // Vyberie ďalšiu prácu: splatná discovery > prechody turnajov. Medzi prechodmi je background podiel
+  // vynútený kĺzavým oknom: ak podiel background výberov klesne pod rezervu, vyhrá najstarší background;
+  // inak najvyššie skóre (meškanie/cieľ × overlap váha × horizont). Garantuje prekrytie aj hladovací scenár.
+  pickJob(now) {
+    if (this.discoveryNeed(now)) return {kind: 'discovery'};
+    const overlap = overlapSnapshot(this.d.plan(), 'stake');
+    let best = null, bestScore = 0, oldestBg = null, oldestBgAge = -1, missed = 0;
+    for (const [key, t] of this.tours) {
+      if (this.busy.has('pass:' + key)) continue;
+      const ev = this.evalTour(key, now, overlap);
+      const last = t.passAt || 0;
+      const age = last ? now - last : Infinity;
+      const effAge = last ? age : 1e9;                 // nikdy neprejdený turnaj = najviac mešká
+      if (last && now - last < RETRY_SEC) continue;
+      const due = !last || effAge >= Math.min(ev.goal, this.candidateTtlSec);
+      if (!due) continue;
+      if (last && effAge > ev.goal) missed++;
+      if (ev.background && effAge > oldestBgAge) { oldestBgAge = effAge; oldestBg = key; }
+      const horizon = ev.minStart !== null ? ev.minStart - now : null;
+      const horizonW = horizon !== null && horizon >= 0 ? (horizon <= 1800 ? 1.6 : horizon <= 7200 ? 1.25 : 1) : 1;
+      const sc = ev.weight * (1 + effAge / Math.max(1, ev.goal)) * horizonW;
+      if (sc > bestScore) { bestScore = sc; best = key; }
+    }
+    this.missedNow = missed;
+    // Vynútenie rezervy: sledovaný podiel v kĺzavom okne 64 výberov.
+    const total = this.bgWindow.reduce((a, b) => a + b, 0);
+    const needBg = !!(oldestBg && (this.bgWindow.length < 8 || total / this.bgWindow.length < this.bgReserveShare));
+    // Fast layer (C5 `fast_layer / overlap_high`): preukázateľne prekrytá udalosť dostane vlastný cielený
+    // detail skôr, než sa obnoví celý turnaj – jedna úloha na výber, cez ten istý rozpočet. Skenujú sa len
+    // udalosti zo spoločného overlap/boost signálu a najviac raz za sekundu (signál má tisíce položiek).
+    let fast = null;
+    if (!needBg) {
+      if (now - this.fastScan >= 1) {
+        this.fastScan = now; this.fastPick = null;
+        let fastAge = -1;
+        const ids = new Set([...(overlap.stale ? [] : Object.keys(overlap.fixtures)), ...overlap.boostSet]);
+        for (const id of ids) {
+          const fx = this.fxIndex.get(String(id));
+          if (!fx || this.busy.has('detail:' + id)) continue;
+          const tier = this.tierOf(overlap, id, fx);
+          if (tier !== 'active_arb' && tier !== 'high_overlap') continue;
+          const age = now - (fx.at || 0);
+          if (age > fastAge) { fastAge = age; this.fastPick = {id: String(id), key: fx.key, age}; }
+        }
+      }
+      const pick = this.fastPick;
+      if (pick && pick.age >= FAST_LAYER_SEC && !this.busy.has('detail:' + pick.id)
+          && now - (this.fxIndex.get(pick.id)?.at || 0) >= FAST_LAYER_SEC) fast = {id: pick.id, key: pick.key};
+    }
+    if (!best && !oldestBg && !fast) return null;
+    let job;
+    if (needBg) job = {kind: 'pass', key: oldestBg, lane: 'background'};
+    else if (fast) job = {kind: 'detail', id: fast.id, key: fast.key, lane: 'fast'};
+    else if (best) job = {kind: 'pass', key: best, lane: 'refresh'};
+    else job = {kind: 'pass', key: oldestBg, lane: 'background'};
+    // Turnaj bez overlap záznamu je background bez ohľadu na to, prečo vyhral skóre (boost je active_arb).
+    const isBg = job.kind === 'pass' && this.evalTour(job.key, now, overlap).background ? 1 : 0;
+    this.bgWindow.push(isBg);
+    if (this.bgWindow.length > 64) this.bgWindow.shift();
+    this.lanes[isBg ? 'background' : job.kind === 'detail' ? 'fast' : 'scored']++;
+    return job;
+  }
+
+  // --- prechod turnaja (ceny aj katalóg; stránky po 50) ---
+  async pass(key) {
+    const t = this.tours.get(key);
+    if (!t) return false;
+    const sport = t.sport, category = t.category, tournament = t.tournament;
     const n0 = this.d.now();
-    (light ? this.lightAt : this.fullAt).set(key, n0);
-    const gw = this.gateway, pages = gw ? this.maxPages : 1, pass = Math.round(n0 * 1000);
-    // Prvá stránka vždy overeným dotazom bez `offset` (argument `offset` pri `slugTournament.fixtureList` naživo
-    // nie je doložený – archív ho dokladá len pri `slugSport…tournamentList`); ak by ho schéma odmietla, zlyhajú
-    // len ďalšie stránky (prechod sa nespojí, nič sa nemaže), prvých 50 zápasov ostane zbierané ako doteraz.
-    const queryOf = i => gw && i > 0 ? (light ? Q_LIGHT_P : Q_FULL_P) : (light ? Q_LIGHT : Q_FULL);
-    let n = 0, whole = false;      // `whole` = prechod skončil kratšou/prázdnou stránkou, teda prešiel celý turnaj
+    t.passStarted = n0;
+    const gw = this.gateway, pages = gw ? this.maxPages : 1, token = Math.round(n0 * 1000);
+    let count = 0, whole = false, pageCount = 0;
     for (let i = 0; i < pages; i++) {
-      const data = await this.gql(queryOf(i), {sport, category, tournament, ...(gw && i > 0 ? {offset: i * PAGE} : {}),
-        ...(light ? {} : {groups: GROUPS[sport]})});
-      if (!data || !data.slugTournament) return i > 0;         // `gql` už nastavil stat.err; ďalšia stránka chýba = diera
-      // `rows` = surový počet riadkov `fixtureList`; server podľa neho pozná, či odpoveď nebola odrezaná.
-      // Chýbajúci (null) alebo neplatný `fixtureList` nie je prázdny turnaj: so `rows: 0` by server jeho kurzy zmazal
-      // -> taká odpoveď sa neposiela (fail closed), snaha sa zopakuje v ďalšom kole.
-      const list = data.slugTournament.fixtureList;
-      if (!Array.isArray(list)) { this.stat.fail++; this.stat.lastFail = this.d.now(); this.stat.err = 'GraphQL: chýba fixtureList turnaja'; return false; }
-      const fx = fixtures(data.slugTournament, sport, light, this.collectAll);
-      n += fx.length;
-      await this.d.upload({url: STAKE_ORIGIN + '/_api/v1/graphql', body: key + (light ? '|l' : '|f'),
-        data: {sport, path, light, rows: list.length, fx, ...(gw ? {page: i, more: list.length >= PAGE, pass} : {})},
-        captured_at: this.d.now()});
+      if (this.blocked()) break;
+      const started = this.d.now();
+      // Prvá stránka vždy overeným dotazom bez `offset` (argument offset pri slugTournament.fixtureList naživo
+      // nie je doložený); ak by ho schéma odmietla, zlyhajú len ďalšie stránky – prechod sa nespojí, nič sa nemaže.
+      const query = gw && i > 0 ? Q_FULL_P : Q_FULL;
+      const data = await this.gql(query, {sport, category, tournament, ...(gw && i > 0 ? {offset: i * PAGE} : {})}, 'refresh');
+      if (!data || data.errors) break;
+      const tour = data.slugTournament;
+      if (!tour) break;                              // neznámy turnaj / prázdne data: žiadne mazanie
+      // Chýbajúci alebo neplatný fixtureList NIE je prázdny turnaj: s rows:0 by brána zmazala kurzy turnaja,
+      // preto sa taká odpoveď neposiela (fail closed), snaha sa zopakuje neskôr.
+      const list = tour.fixtureList;
+      if (!Array.isArray(list)) { this.stat.fail++; this.stat.invalid++; this.stat.err = 'GraphQL: chýba fixtureList turnaja'; break; }
+      const valid = [], seenId = new Set();
+      for (const f of list) {
+        if (!validRow(f)) { this.stat.filtered_rows++; continue; }
+        const id = String(f.id);
+        if (seenId.has(id)) { this.stat.filtered_rows++; continue; }
+        seenId.add(id);
+        // Outright sa NEZAHADZUJE: Python ho drží v raw a len nezaradí do párovania (iba sa spočíta).
+        if (f.data.isOutright === true || f.data.__typename !== 'SportFixtureDataMatch') this.stat.outright++;
+        valid.push(f);
+      }
+      const fx = valid.map(trimFixture);
+      count += fx.length; pageCount++;
+      this.stat.pages++;
+      await this.d.upload({
+        url: STAKE_ORIGIN + '/_api/v1/graphql', body: key + '|f',
+        data: {sport, path: category + '/' + tournament, light: false, native: true, rows: list.length, fx,
+          tournament: this.meta(key),
+          ...(gw ? {page: i, more: list.length >= PAGE, pass: token} : {})},
+        started_at: started, captured_at: this.d.now(),
+      });
+      // Katalóg zápas -> turnaj pre verify a overlap plánovanie (čas zo startTime, nestačí slug).
+      for (const f of valid) {
+        const start = isoMs(f.data && f.data.startTime);
+        const id = String(f.id);
+        const entry = this.fxIndex.get(id) || {slug: String(f.slug), key, start: null, at: 0};
+        entry.slug = String(f.slug); entry.key = key;
+        entry.start = Number.isFinite(start) ? start / 1000 : null;
+        entry.at = Math.max(entry.at || 0, started);            // vlastné pozorovanie (nie čas prijatia)
+        this.fxIndex.set(id, entry);
+        this.observeRow(entry, f, started);                     // presné trhy/výbery pre revalidáciu
+        let set = this.tourFx.get(key);
+        if (!set) { set = new Set(); this.tourFx.set(key, set); }
+        set.add(id);
+      }
       if (list.length < PAGE) { whole = true; break; }
     }
-    if (!light) {
-      this.stat.details++; this.stat.fixtures = n;
-      // Plný dotaz nesie ten istý `fixtureList` (rovnaký výber polí) ako ľahký, takže celý prechod je aj
-      // obnovou katalógu turnaja – bez tohto by sa ten istý zoznam čítal dvakrát (každých 20 s a 300 s)
-      // a pri 169 turnajoch by ľahké zoznamy zjedli celé tempo a rotácia by sa nedostala na rad.
-      if (whole) this.lightAt.set(key, n0);
+    if (whole && pageCount) {
+      t.passAt = this.d.now(); t.pagesDone = pageCount; t.lastEnd = 'done';
+      this.stat.passes++;
+      this.gaps.delete('pass_capped:' + key);
+    } else if (pageCount) {
+      // Prechod ukončený stropom strán alebo zákazom: ceny stránok platia (poslané s more:true), ale bez
+      // odstránení; priznaná diera v pokrytí, nie odrezaná snímka.
+      this.stat.passes_capped++;
+      t.passAt = Math.max(t.passAt || 0, n0); t.lastEnd = this.blocked() ? 'blocked' : 'cap';
+      if (!this.blocked()) this.gaps.add('pass_capped:' + key);
     }
+    return pageCount > 0;
+  }
+
+  // --- presný dôkaz požadovaného trhu/výberu (nie hocijakého zápasu) ---
+  // Najnovšie pozorovanie pre každú inštanciu trhu zápasu: čas požiadavky, stav trhu a aktívne výbery.
+  // Drží sa na katalógovom zázname zápasu (`fxIndex`), takže revalidácia vie lokálne povedať, či má
+  // presne požadovaný trh/výber, a nie len to, že zápas existuje.
+  observeRow(entry, row, at) {
+    if (!entry) return;
+    const mk = entry.mk || (entry.mk = new Map());
+    for (const [key, rec] of rowMarkets(row, at)) {
+      const prev = mk.get(key);
+      if (prev && prev.at > at) continue;                       // staršie pozorovanie neprepíše novšie
+      // Tá istá natívna inštancia v JEDNEJ odpovedi s iným stavom/šablónou/výbermi je rozpor: žiadna
+      // nie je dôkaz (rovnako to vyhodnocuje Python v `fixture_markets`).
+      const bad = prev && prev.at === at && (prev.conflict === true || !sameMarket(prev, rec));
+      mk.set(key, bad ? {...rec, sels: new Map(), conflict: true} : rec);
+    }
+    // Strop pamäte: na dôkaz sa používajú len čerstvé pozorovania, takže staré kľúče trhov sa zahadzujú.
+    // shortcut: drží sa najnovších MKEEP trhov na zápas; pri >400 trhoch na jeden zápas (nedoložené) sa
+    // najstaršie prestanú dať dokázať – vtedy treba držať `mk` len pre kandidátov verify.
+    if (mk.size > MKEEP) for (const [k, r] of [...mk.entries()].sort((a, b) => b[1].at - a[1].at).slice(MKEEP)) mk.delete(k);
+  }
+  // Dôkaz presne požadovaných `market_ids`/`selection_ids` z daného pohľadu `view = {at, mk}` (cache alebo
+  // práve vrátená odpoveď): trh musí byť otvorený, jeho pozorovanie nesmie byť budúce ani staršie než
+  // `maxAge`, každý požadovaný výber musí byť v NIEKTOROM požadovanom trhu aktívny a s platnou cenou.
+  // Vyššie vrstvy musia pre ≥2 trhy s výbermi odmietnuť ako nejednoznačné, aby sa `have` nemiešalo.
+  proof(view, wantM, wantS, now, maxAge) {
+    if (!view) return false;
+    if (!wantM.length) {
+      if (wantS.length) return false;                           // výber bez trhu nie je dôkaz o trhu
+      return Number.isFinite(view.at) && view.at > 0 && view.at <= now && now - view.at <= maxAge;
+    }
+    const mk = view.mk;
+    const have = new Set();
+    for (const key of wantM) {
+      const rec = mk && mk.get(key);
+      if (!rec || rec.conflict || rec.status !== 'active') return false;
+      if (!Number.isFinite(rec.at) || rec.at > now || now - rec.at > maxAge) return false;
+      for (const [sid, s] of rec.sels) if (s.active && Number(s.odds) > 1) have.add(sid);
+    }
+    for (const sid of wantS) if (!have.has(sid)) return false;
     return true;
   }
-  wanted() {       // turnaje z plánu servera: "šport|kategória/turnaj"
-    const p = this.d.plan() || {}, w = p.wanted && p.wanted.stake;
-    return Array.isArray(w) ? w.map(String).filter(x => /^[a-z0-9-]+\|[a-z0-9-]+\/[a-z0-9-]+$/.test(x)) : [];
+
+  // --- verify: cielená revalidácia jedného zápasu ---
+  resolveFixture(fixtureId) {
+    // Gateway posiela contract fixture_id = natívne id zápasu (reťazec; môže byť opaque/UUID/číslo),
+    // prípadne slug zo staršej exportnej identity. Porovnáva sa vždy String(id), nikdy nie podobná cena.
+    const raw = String(fixtureId ?? '');
+    const fid = raw.startsWith('stake:') ? raw.slice(6) : raw;
+    if (this.fxIndex.has(fid)) return {id: fid, ...this.fxIndex.get(fid)};
+    for (const [id, fx] of this.fxIndex) if (fx.slug === fid) return {id, ...fx};
+    return null;
   }
-  next() {
-    const n = this.d.now();
-    // okno rotácie je časové (nezávisí od toho, čo práve beží): `stake_full_batch` obnov za `stake_all_sec`
-    if (this.auto && n - this.allAt >= this.allSec) { this.allAt = n; this.allCount = 0; }
-    const full = this.dueFull(n), low = this.dueLow(n);
-    // Priorita nesmie vyhladovať katalóg a rotáciu: keď je splatné oboje, poradie sa strieda, takže
-    // splatná nižšia trieda dostane každú druhú požiadavku. Tempo (počet požiadaviek) sa nemení.
-    // Príznaky striedania (`fair`, `fairLow`) sa prepínajú **len pre vybraný job**: `dueLow` je čistý
-    // výber a zahodený kandidát (vyhrala priorita) ním nesmie pohnúť – inak sa striedanie posúva naprázdno
-    // a jedna trieda nižšej úrovne (ľahké zoznamy vs rotácia) dostane celé okno.
-    if (full && (!low || !this.fair)) { this.fair = !!low; return full; }
-    if (low) {
-      this.fair = false;
-      if (low[0] !== 'disc') this.fairLow = low[0] === 'light';    // rotácia je `['full', …, true]`
-      return low;
+  async execDetail(found) {
+    const started = this.d.now();
+    const data = await this.gql(Q_DETAIL, {f: found.slug}, 'refresh');
+    if (!data || data.errors) return null;
+    const f = data.slugFixture;
+    // Dôkaz presne požadovaného zápasu: musí sediať natívne id AJ slug. Chýbajúce id v odpovedi nie je
+    // dôkaz (zhoda textu mena nestačí) – `slugFixture` musí vrátiť ten istý zápas, ktorý sme žiadali.
+    if (!f || String(f.id ?? '') !== found.id || String(f.slug) !== found.slug) return null;
+    if (!validRow(f)) return null;
+    // PREMATCH open: rovnaké pravidlo ako Python `fixture_status` – len stav `active` je prematch;
+    // `live` patrí inam a `suspended`/neznámy stav nepotvrdzuje nič.
+    if (String(f.status ?? '').trim().toLowerCase() !== 'active') return null;
+    const fx = trimFixture(f);
+    // Cesta sa odvodzuje z kľúča katalógu (`sport|kategória/turnaj`), aby detail vždy niesol platný
+    // `path` aj keď sa medzitým turnaj z katalógu vypratal (Python cestu validuje).
+    const [sport, tail] = String(found.key).split('|');
+    const [category, tournament] = String(tail || '').split('/');
+    this.stat.details++;
+    await this.d.upload({
+      url: STAKE_ORIGIN + '/_api/v1/graphql', body: found.key + '|v',
+      data: {sport: sport || '', path: (category || '') + '/' + (tournament || ''), light: false, native: true, detail: true, rows: 1,
+        fx: [fx], tournament: this.meta(found.key)},
+      started_at: started, captured_at: this.d.now(),
+    });
+    // Vlastné pozorovanie detailu: čerstvosť, cache trhov aj dôkaz z TOHTO objektu (nie z porovnania časov).
+    const mk = rowMarkets(f, started);
+    const entry = this.fxIndex.get(found.id);
+    if (entry) {
+      entry.at = Math.max(entry.at || 0, started);
+      entry.detailAt = started; entry.detailEnd = this.d.now(); entry.detailMk = mk;
+      this.observeRow(entry, f, started);
     }
-    return full;
+    return {at: started, mk};
   }
-  dueFull(n) {
-    // 1. plné kurzy z plánu (priorita servera: najviac meškajúci voči cieľu).
-    // Turnaj vypnutého športu (`stake_sports`) sa preskakuje ešte pred výberom: inak by najviac meškajúci
-    // vypnutý turnaj vyhral a splatný turnaj povoleného športu by sa v tomto kole neobnovil vôbec.
-    let pick = null, top = 0;
-    for (const key of this.wanted()) {
-      const [s, p] = key.split('|');
-      if (!this.sports.includes(s)) continue;
-      const late = (n - (this.fullAt.get(key) || 0)) / this.fullSec;
-      if (late >= 1 && late > top) { top = late; pick = [s, p]; }
+  async verifyFixture(item) {
+    const fid = item && (item.fixture_id ?? item.id);
+    if (fid === null || fid === undefined || fid === '') return {ok: false, status: 'invalid_request', deduplicated: false};
+    if (this.blocked()) return {ok: false, status: 'source_unavailable', deduplicated: false};
+    const attemptAt = this.d.now();                    // začiatok tohto pokusu (nie čas požiadavky voči Stake)
+    const deadline = Number.isFinite(item.deadline_at) ? item.deadline_at : Infinity;
+    if (attemptAt >= deadline) return {ok: false, status: 'timeout', deduplicated: false};
+    const found = this.resolveFixture(fid);
+    if (!found) { this.stat.notFound++; this.stat.verifyFail++; return {ok: false, status: 'not_found', deduplicated: false}; }
+    const maxAge = Number.isFinite(item.max_confirmed_age_sec) ? item.max_confirmed_age_sec : 15;
+    // Požadované trhy musia patriť presne tomuto zápasu (`<fid>:mkt<extId>`); cudzí identifikátor nie je dôkaz.
+    const reqM = (Array.isArray(item.market_ids) ? item.market_ids : []).map(String);
+    const prefix = found.id + ':';
+    const wantM = reqM.filter(id => id.startsWith(prefix)).map(id => id.slice(prefix.length));
+    const wantS = (Array.isArray(item.selection_ids) ? item.selection_ids : []).map(String);
+    if (wantM.length !== reqM.length || (!wantM.length && wantS.length) || (wantM.length >= 2 && wantS.length)) {
+      this.stat.verifyFail++;                          // cudzí trh, výber bez trhu alebo nejednoznačné zoskupenie
+      return {ok: false, status: 'not_found', deduplicated: false};
     }
-    return pick && ['full', pick[0], pick[1]];
-  }
-  dueLow(n) {
-    // 2. prehľad turnajov športu
-    for (const s of this.sports) if (n - (this.discAt.get(s) || 0) >= this.discSec) return ['disc', s];
-    const light = this.dueLight(n), rot = this.dueRotation(n);
-    // Rotácia sa strieda s ľahkými zoznamami: pri 169 turnajoch a tempe 1/s je ľahký zoznam splatný stále,
-    // takže bez striedania sa rotácia nespustí nikdy (turnaje mimo plánu by nedostali kurzy).
-    // Strop `batch` za `allSec` drží cenu striedania: rotácia uberie najviac ten strop, potom ide rad ľahký zoznam.
-    // Výber je čistý (bez prepínania `fairLow`) – ten prepína až `next()`, keď job naozaj vyberie.
-    return light && (!rot || !this.fairLow) ? light : rot || light;
-  }
-  dueLight(n) {
-    // 3. ľahký zoznam turnaja, ktorý najdlhšie čaká
-    let lp = null, lt = 0;
-    for (const s of this.sports) for (const p of this.tours.get(s) || []) {
-      const age = n - (this.lightAt.get(s + '|' + p) || 0);
-      if (age >= this.lightSec && age > lt) { lt = age; lp = [s, p]; }
+    // fresh_enough len bez anomálie (force_fresh ju vždy obchádza), len keď presne požadovaný trh/výber už
+    // má vlastné čerstvé pozorovanie, a len keď zápas práve nepreberá iná úloha (inak sa čaká na jej výsledok).
+    if (!item.force_fresh && !this.busy.has('detail:' + found.id)
+        && this.proof({at: found.at, mk: found.mk}, wantM, wantS, attemptAt, maxAge)) {
+      this.stat.verifyOk++;
+      return {ok: true, status: 'fresh_enough', confirmed_at: found.at, deduplicated: false};
     }
-    return lp ? ['light', lp[0], lp[1]] : null;
-  }
-  dueRotation(n) {
-    // 4. autonómna rotácia: ostatné objavené turnaje, najstaršie prvé, najviac `batch` za okno `allSec`.
-    // Turnaje z plánu sa vynechávajú – tie číta priorita každých `fullSec`; bez toho by rotácia minula
-    // celý strop na ne a turnaje bez iného zdroja ceny (plán ich nemá) by nedostali kurzy nikdy.
-    if (!this.auto || this.allCount >= this.batch) return null;
-    const planned = new Set(this.wanted());
-    let bp = null, bt = 0;
-    for (const s of this.sports) for (const p of this.tours.get(s) || []) {
-      const key = s + '|' + p;
-      if (planned.has(key)) continue;
-      const age = n - (this.fullAt.get(key) || 0);
-      if (age >= this.allSec && age > bt) { bt = age; bp = [s, p]; }
+    const key = 'detail:' + found.id;
+    const wasBusy = this.busy.has(key);
+    const sub = this.submit(key, 'publish_verify', 1, async () => {
+      if (this.d.now() >= deadline || this.blocked()) return null;
+      return this.execDetail(found);
+    });
+    // Zlúčenie so súbežnou úlohou: čaká sa na jej výsledok; termín ani zákaz sa neobchádzajú.
+    let own = null, joined = false;
+    if (!sub && wasBusy) {
+      const r = await new Promise(res => {
+        const check = () => {
+          if (this.blocked()) return res('off');
+          if (this.d.now() >= deadline) return res('late');
+          if (this.busy.has(key)) return void setTimeout(check, 50);
+          res('done');
+        };
+        check();
+      }).catch(() => 'none');
+      if (r === 'off') { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated: true}; }
+      if (r === 'late') { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: true}; }
+      joined = r === 'done';
+    } else if (sub) {
+      own = await sub.promise.catch(() => null);
     }
-    return bp ? ['full', bp[0], bp[1], true] : null;
+    if (this.blocked()) { this.stat.verifyFail++; return {ok: false, status: 'source_unavailable', deduplicated: wasBusy}; }
+    // Termín sa kontroluje pred úspechom: odpoveď dokončená po ňom nie je úspešná revalidácia.
+    if (this.d.now() >= deadline) { this.stat.verifyFail++; return {ok: false, status: 'timeout', deduplicated: wasBusy}; }
+    const entry = this.fxIndex.get(found.id);
+    // Dôkaz sa stavia z objektu, ktorý sa PRÁVE vrátil: vlastnej odpovede, alebo (pri zlúčení) odpovede
+    // súbežnej úlohy dokončenej až po začiatku tohto pokusu. Nikdy nie z voľnej cache ani z porovnania časov.
+    const view = own || (joined && entry && (entry.detailEnd || 0) >= attemptAt ? {at: entry.detailAt, mk: entry.detailMk} : null);
+    if (view && this.proof(view, wantM, wantS, this.d.now(), maxAge)) {
+      this.stat.verifyOk++;
+      this.lanes.verify++;
+      return {ok: true, status: 'refreshed', confirmed_at: this.d.now(), deduplicated: wasBusy || (sub ? sub.deduplicated : false)};
+    }
+    this.stat.verifyFail++;
+    return {ok: false, status: view ? 'not_found' : 'fetch_failed', deduplicated: wasBusy};
   }
-  overdue() {
-    const n = this.d.now();
-    return !!(this.dueFull(n) || this.dueRotation(n));
+  attachVerifyPoller(api) {
+    this.verifyPoller = createVerifyPoller({
+      api, site: 'stake',
+      onVerify: async item => (await this.verifyFixture(item)).ok,
+      isOff: () => this.blocked(),
+      now: () => this.d.now(),
+    });
+    return this.verifyPoller;
+  }
+
+  // --- plánovacia slučka ---
+  pressure() {
+    // Tlak na tempo: meškajúce ciele alebo splatná práca čaká vo fronte.
+    return this.missedNow > 0 || !!(this.pool && this.pool.status().queued > 0);
   }
   workload() {
-    const n = this.d.now(), planned = new Set(this.wanted());
-    let pending = 0, overdue = 0;
-    for (const key of planned) if (this.sports.includes(key.split('|')[0])) {
-      pending++; if (n - (this.fullAt.get(key) ?? -Infinity) >= this.fullSec) overdue++;
+    const now = this.d.now(), overlap = overlapSnapshot(this.d.plan(), 'stake');
+    let pending = 0, overdue = 0, fxOverdue = 0, required = 0;
+    for (const [key, t] of this.tours) {
+      pending++;
+      const ev = this.evalTour(key, now, overlap);
+      const goal = ev.goal;
+      if (!t.passAt || now - t.passAt >= goal) overdue++;
+      required += Math.max(1, t.pagesDone || 1) / Math.max(15, goal);
     }
-    if (this.auto) for (const [sport, paths] of this.tours) for (const path of paths) {
-      const key = sport + '|' + path;
-      if (planned.has(key)) continue;
-      pending++; if (n - (this.fullAt.get(key) ?? -Infinity) >= this.allSec) overdue++;
-    }
-    return {pending, overdue};
+    for (const fx of this.fxIndex.values()) if (!fx.at || now - fx.at >= this.candidateTtlSec) fxOverdue++;
+    const rps = this.adaptive.effective();
+    return {
+      tours_pending: pending, tours_overdue: overdue, overdue, fx_known: this.fxIndex.size, fx_overdue: fxOverdue,
+      missed_targets: this.missedNow, required_rps: +required.toFixed(2),
+      capacity_insufficient: required > rps * 1.2, effective_rps: +rps.toFixed(2),
+      sweep_estimate_sec: rps > 0 ? Math.ceil([...this.tours.values()].reduce((n, t) => n + Math.max(1, t.pagesDone || 1), 0) / rps) : null,
+      bg_share: this.lanes.scored + this.lanes.background ? +(this.lanes.background / (this.lanes.scored + this.lanes.background)).toFixed(3) : 0,
+    };
   }
-  async step() {
-    const job = this.next();
-    if (!job) return false;
-    try {
-      if (job[0] === 'full') { if (job[3]) this.allCount++; await this.full(job[1], job[2]); }
-      else if (job[0] === 'disc') await this.discover(job[1]);
-      else await this.light(job[1], job[2]);
-    } catch (e) { this.stat.err = String(e && e.message || e).slice(0, 80); }
-    this.stat.rounds++;
-    return true;
+  prune() {
+    // Katalóg zápasov: vyhadzujeme začaté staré a najstaršie nad strop – chráni pamäť, plánovanie je v tours.
+    const now = this.d.now();
+    for (const [id, fx] of this.fxIndex) {
+      if ((fx.start !== null && fx.start < now - 6 * 3600) || (!this.tours.has(fx.key) && now - fx.at > 600)) {
+        this.fxIndex.delete(id);
+        const set = this.tourFx.get(fx.key);
+        if (set) set.delete(id);
+      }
+    }
+    while (this.fxIndex.size > FXINDEX_KEEP) {
+      const id = this.fxIndex.keys().next().value;
+      const fx = this.fxIndex.get(id);
+      this.fxIndex.delete(id);
+      if (fx) { const set = this.tourFx.get(fx.key); if (set) set.delete(id); }
+    }
+  }
+  async schedule() {
+    // Držíme v obraze len toľko práce, koľko workerov dokáže prekryť – ďalšie by vo fronte zastarávali.
+    for (;;) {
+      if (this.blocked()) return;
+      const pool = this.ensurePool();
+      const st = pool.status();
+      if (st.queued + st.active_workers >= this.poolSize + this.pagesAhead) return;
+      const job = this.pickJob(this.d.now());
+      if (!job) return;
+      if (job.kind === 'discovery') {
+        this.submit('discovery', 'discovery', 5, () => this.discovery());
+        continue;
+      }
+      if (job.kind === 'detail') {
+        // Fast layer: cielený detail presne tejto udalosti (rovnaký rozpočet, dedup podľa `detail:<id>`).
+        const found = this.fxIndex.get(job.id);
+        if (found) this.submit('detail:' + job.id, 'refresh', 10, async () => {
+          if (this.blocked()) return null;
+          this.stat.fast++;
+          return this.execDetail({id: job.id, ...found});
+        });
+        continue;
+      }
+      const key = job.key;
+      this.submit('pass:' + key, job.lane === 'background' ? 'background' : 'refresh', 20, async () => {
+        if (this.blocked()) return false;
+        return this.pass(key);
+      });
+    }
   }
   state() {
     const n = this.d.now(), ago = t => t ? Math.round(n - t) : -1, s = this.stat;
     return {site: 'stake', tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
       adaptive_rate: this.adaptive.snapshot(this.workload()),
-      blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.wanted().length, hot: 0, hybrid: false, fill: 0,
-      rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
-      all_auto: this.auto ? 1 : 0, all_batch: this.allCount, all_sec: this.allSec, tours: [...this.tours.values()].reduce((k, v) => k + v.length, 0),
-      disc_capped: [...this.capped].join(','),
-      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: 0, err: s.err || ''};
+      blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: 0, hot: 0, hybrid: false, fill: 0,
+      rounds: s.rounds, round_start: s.roundAt ? +(n - s.roundAt).toFixed(1) : -1,
+      round_end: s.roundEnd ? +(n - s.roundEnd).toFixed(1) : -1, running: s.roundAt > s.roundEnd,
+      round_sec: s.roundAt && s.roundEnd >= s.roundAt ? +(s.roundEnd - s.roundAt).toFixed(3) : null,
+      ok: s.ok, fail: s.fail, timeout: s.timeout,
+      requests: s.requests, discoveries: s.discoveries, disc_pages: s.disc_pages, passes: s.passes, passes_capped: s.passes_capped, pages: s.pages,
+      fixtures: this.fxIndex.size, details: s.details, fast: s.fast, verify_ok: s.verifyOk, verify_fail: s.verifyFail, not_found: s.notFound,
+      filtered_srl: s.filtered_srl, filtered_rows: s.filtered_rows, outright: s.outright,
+      oversize: s.oversize, invalid: s.invalid, gql_errors: s.gql_errors,
+      sports: this.sportList().length, tours: this.tours.size, gaps: [...this.gaps].sort(), lanes: {...this.lanes},
+      probe: {at: this.probe.at || 0, ok: this.probe.ok},
+      boosted: overlapSnapshot(this.d.plan && this.d.plan(), 'stake').boostSet.size,
+      actual_rps: this.actualRps ?? null, resource_metrics: this.d.resources?.() ?? null,
+      background_rps: this.d.networkPaced ? this.backgroundRps ?? null : this.adaptive.background ?? null,
+      background_over_budget: this.d.networkPaced ? (this.backgroundRps == null ? null : this.backgroundRps >= this.rate) : this.backgroundOverBudget(),
+      verify: !!this.verifyPoller,
+      worker_pool: this.pool ? this.pool.status() : {active_workers: 0, worker_limit: this.workers(), queued: 0, deduplicated: 0, by_layer: {}},
+      config_error: this.configError, freshness_mode: this.freshnessMode, candidate_ttl_sec: this.candidateTtlSec,
+      last_ok: ago(s.lastOk), last_fail: ago(s.lastFail), last_status: s.lastStatus, tick: s.rounds, err: s.err || ''};
   }
   async run(stopped) {
     let stateAt = 0;
     for (;;) {
-      if (stopped()) return 'stopped';
+      if (stopped()) {
+        // STOP: žiadna ďalšia požiadavka ani upload – fronta sa zruší, rozbehnuté evalAsync zlyhá so zatvorenou kartou.
+        if (this.pool) this.pool.stop();
+        return 'stopped';
+      }
       if (this.wrongHost >= 3 || this.pageFail >= 8) return 'page';
       const n = this.d.now();
       if (n - stateAt >= 20) { stateAt = n; try { await this.d.upload({url: STAKE_ORIGIN + '/__surebet_state', body: null, data: this.state()}); } catch (_) {} }
-      if (this.blocked() || !(await this.step())) await this.d.sleep(500);
+      const ran = !this.blocked();
+      if (ran) {
+        this.stat.roundAt = n;
+        if (this.verifyPoller) this.verifyPoller.pollOnce().catch(() => {});
+        await this.schedule();
+        this.prune();
+        this.stat.rounds++;
+      }
+      await this.d.sleep(400);
+      // Kolo = jedna obrátka slučky (rozvrh + čakanie), takže trvanie je skutočne zmerané, nie alias času požiadavky.
+      if (ran) this.stat.roundEnd = this.d.now();
     }
   }
 }

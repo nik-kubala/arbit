@@ -1,16 +1,18 @@
-"""Stake (stake.com) -> kontrakt zbernej vrstvy: každý zápas, trh a výber; význam len tam, kde je doložený.
+"""Stake (stake.com) -> kontrakt zbernej vrstvy: natívny GraphQL obsah bez straty identity a dôkazov;
+význam len tam, kde je doložený legacy tabuľkou (NEOVERENÉ u stávkovky).
 
-Vstup = skrátený JSON zberača `tools/bet365-cdp/stake.mjs` (`fixtures()`), ktorý posiela už len
-`{slug, start (ms), h, a, m: [[šablóna, špecifikátory, [[extId, kurz], …]], …]}`. Natívne `extId`
-trhu sa v skrátenom tele nestratilo, ale **číslo šablóny a špecifikátory áno** – preto identita trhu
-je `"<šablóna>|<špecifikátory>"` a výbery nesú natívne `extId`.
+Vstup = natívny wire tvar zberača `tools/bet365-cdp/stake.mjs` (`native=true`): sledované GraphQL
+objekty zápasu `{id, slug, name, status, data{__typename,startTime,isOutright,teams,competitors},
+group:[{name, templates:[{extId,name,markets:[{extId,status,specifiers,outcomes:[{extId,name,odds,active}]}]}]}]}`.
+Identita je bezstratová natívna: zápas = číselné `id` (slug je len referencia, obsahuje kickoff ms a mení
+sa pri preložení), trh = natívne `extId` inštancie (inak kompozit šablóna+špecifikátory), výber =
+natívne `extId` výberu (inak natívne meno). Mená šablón, trhov a výberov sa zachovávajú v `extra`.
 
 Dôkaz klasifikácie: legacy provider `surebet/providers/stake.py` (`market_of`, tabuľky rolí) – ten istý
-skrátený tvar a tie isté čísla šablón. Vlastné pravidlá vyhodnotenia stake.com sú **NEOVERENÉ**
-(herný plán stake.com sa v repozitári nenachádza); mapujeme preto len to, čo legacy tabuľka doložila,
-a každý iný trh ostáva bez významu s dôvodom (`semantics=None`, `note`). Zber sa tým nezužuje – bez
-významu ostáva aj trh, ktorého špecifikátory nesedia presne na doložený tvar (neznámy špecifikátor =
-neznáma varianta trhu), takže ho arbitráž neporovná.
+Betradar význam čísel šablón a výberov. Vlastné pravidlá vyhodnotenia stake.com sú **NEOVERENÉ**;
+mapujeme len doložené dvojice (šport, šablóna) a každý iný trh ostáva bez významu s dôvodom.
+Celá čiara (push) a štvrťová čiara (delený vklad) nemajú settlement dôkaz nikde v repozitári –
+zostávajú bez významu (QUARTER_LINE/PUSH_LINE), hoci engine by ich číselne prijal.
 """
 from __future__ import annotations
 
@@ -20,16 +22,35 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from ...ingestion.contract import (BTTS, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME,
-                                   REGULATION, TOTALS, WINNER, Fixture, Market, Selection, Semantics)
+                                   REGULATION, TOTALS, WINNER, Fixture, Market, Selection, Semantics,
+                                   valid_price)
+from ...ingestion.deeplink import validate_bookmaker_url
+from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 
-# Natívne meno športu v GraphQL (`slugSport(sport:)`) -> šport scannera. Športy mimo tabuľky sa
-# nezberajú vôbec (zberač posiela len tie štyri).
-SPORTS: dict[str, str] = {"soccer": "soccer", "ice-hockey": "icehockey", "tennis": "tennis",
-                          "volleyball": "volleyball"}
-# Platnosť kurzu: legacy STAKE_MAX_AGE_SEC=120 (surebet/config.py); plný cyklus `stake_full_sec` = 20 s,
-# takže 120 s je 6× rezerva. Kurz starší než to most vyhodí (`stale`).
-MAX_AGE = 120.0
+# Natívny slug športu v GraphQL -> šport scannera. Šport mimo tabuľky sa zozbiera surovo
+# (Fixture.sport=None, trhy bez významu) – zber sa nezužuje, len arbitráž ich neporovná.
+SPORTS: dict[str, str] = {
+    "soccer": "soccer", "ice-hockey": "icehockey", "tennis": "tennis", "volleyball": "volleyball",
+    "basketball": "basketball", "handball": "handball", "table-tennis": "tabletennis",
+}
+# Esportové slugy (jeden šport na hru, `sportList(sportType:esport)`) -> scanner `esports`
+# + kanonický herný titul pre `extra["esport_game"]` (tvrdá dimenzia identity, identity.py).
+ESPORT_GAMES: dict[str, str] = {
+    "counter-strike": "cs", "csgo": "cs", "dota-2": "dota", "league-of-legends": "lol",
+    "valorant": "valorant", "overwatch": "ow", "rainbow-six": "r6", "rocket-league": "rl",
+    "call-of-duty": "cod", "fifa": "efoot", "nba2k": "ebasket", "starcraft-2": "starcraft",
+}
+ALLOWED_DOMAINS = ("stake.com", "www.stake.com")
 LINK = "https://stake.com/sports/{sport}/{path}/{slug}"
+# Platnosť kurzu (legacy základ): legacy STAKE_MAX_AGE_SEC=120; smerodajná je zdieľaná politika C2
+# (`effective_max_age` – režim unified_300s dáva spoločných 300 s).
+MAX_AGE = 120.0
+
+
+def effective_max_age(policy: PrematchFreshnessPolicy | None = None) -> float:
+    """Kandidátske PREMATCH TTL podľa zdieľanej politiky (legacy 120 s / unified_300s 300 s)."""
+    return (policy or DEFAULT_PREMATCH_POLICY).effective_candidate_max_age(MAX_AGE)
+
 
 # Tabuľky rolí z legacy `_map()`: extId výberu -> rola, ktorú arbitráž porovnáva.
 _X12 = {1: "home", 2: "draw", 3: "away"}
@@ -45,7 +66,7 @@ _E = ("legacy: surebet/providers/stake.py:89-142 (market_of, tabuľky rolí), un
 
 @dataclass(frozen=True)
 class Rule:
-    semantics: Semantics                  # bez čiary a strany – tie dopĺňa classify() zo špecifikátorov
+    semantics: Semantics                  # bez čiary – tú dopĺňa classify() zo špecifikátorov
     name: str                             # ľudské meno trhu (prevzaté z legacy, NEOVERENÉ)
     roles: Mapping[int, str]              # extId výberu -> rola
     line: str | None = None               # kľúč špecifikátora s čiarou ("total"/"hcp")
@@ -58,8 +79,8 @@ def _r(family: str, way: int, name: str, roles: Mapping[int, str], *, period: st
     return Rule(Semantics(family, way, period, scope, unit, side=side), name, roles, line, spec)
 
 
-# (šport scannera, číslo šablóny) -> pravidlo. Zdroj: legacy `market_of` – každý riadok má tam
-# svoju vetvu; nič iné sa netvrdí.
+# (šport scannera, číslo šablóny) -> pravidlo. Zdroj: legacy `market_of` – každý riadok má tam svoju
+# vetvu; nič iné sa netvrdí. Iné športy (basketbal, hádzaná, esport) pravidlo nemajú – ostávajú raw.
 RULES: dict[tuple[str, int], Rule] = {}
 for _sport, _tpl, _rule in (
         ("soccer", 1, _r(WINNER, 3, "Víťaz zápasu (1X2)", _X12)),
@@ -97,17 +118,22 @@ for _sport, _tpl, _rule in (
     RULES[(_sport, _tpl)] = _rule
 
 UNKNOWN_TPL = "šablóna trhu nie je doložená v legacy providerovi"
+UNKNOWN_SPORT = "šport nemá doložené pravidlá trhov"
 BAD_OUTCOMES = "neočakávaná sada výberov pre túto šablónu"
 MISSING_LINE = "chýba čiara (total/hcp) v špecifikátoroch"
 BAD_SPEC = "špecifikátory nezodpovedajú doloženému tvaru trhu"
 UNKNOWN_SPEC = "neznámy špecifikátor – varianta trhu nie je doložená:"
-
-_SPEC_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^|]*)")
-
+QUARTER_LINE = "štvrťová čiara (delený vklad) nemá settlement dôkaz"
+PUSH_LINE = "celá čiara (push) nemá settlement dôkaz"
+CONFLICTING_INSTANCE = "rovnaká natívna inštancia trhu v skupinách nesie rozporné ceny – žiadna nie je dôkaz"
 
 def specifiers(text: Any) -> dict[str, str]:
     """`"total=2.5|setnr=1"` -> {"total": "2.5", "setnr": "1"} (legacy `_spec`)."""
-    return {m.group(1): m.group(2) for m in _SPEC_RE.finditer(str(text or ""))}
+    parts = str(text or "").split("|") if text else []
+    pairs = [p.partition("=") for p in parts]
+    if any(not k or not sep or not v for k, sep, v in pairs) or len({k for k, _, _ in pairs}) != len(pairs):
+        return {"invalid": str(text)}
+    return {k: v for k, _, v in pairs}
 
 
 def _num(value: str | None) -> float | None:
@@ -119,21 +145,32 @@ def _num(value: str | None) -> float | None:
     return x + 0.0 if math.isfinite(x) else None
 
 
+def ext_id(v: Any) -> int | str | None:
+    """Natívne extId: číslo → int; text → text (bez „|“, oddeľovač v trace); chýbajúce → None.
+    Pravidlá poznajú len čísla, takže nečíselná šablóna/výber ostane bez významu, nie zahodený."""
+    if isinstance(v, bool) or not isinstance(v, (int, str)) or v == "":
+        return None
+    if isinstance(v, str) and v.isascii() and v.isdecimal() and len(v) < 19 and str(int(v)) == v:
+        return int(v)
+    return v
+
+
 def classify(sport: str, tpl: int, spec: Mapping[str, str],
-             outcomes: Iterable[tuple[int, float]]) -> tuple[Semantics | None, dict[int, str], str | None]:
-    """-> (význam, extId -> rola, dôvod chýbajúceho významu). Pri akejkoľvek pochybnosti vráť dôvod."""
+             outcomes: Iterable[int | str]) -> tuple[Semantics | None, dict[Any, str], str | None]:
+    """-> (význam, extId výberu -> rola, dôvod chýbajúceho významu). Pri akejkoľvek pochybnosti dôvod.
+    `outcomes` = extId výberov trhu. Celé a štvrťové čiary nemajú settlement dôkaz – sú bez významu."""
     rule = RULES.get((sport, tpl))
     if rule is None:
-        return None, {}, UNKNOWN_TPL
+        return None, {}, UNKNOWN_TPL if sport in SPORTS.values() else UNKNOWN_SPORT
     for key, want in (rule.spec or {}).items():
         if spec.get(key) != want:
             return None, {}, BAD_SPEC
     documented = set(rule.spec or ()) | ({rule.line} if rule.line else set())
     extra = sorted(set(spec) - documented)
     if extra:
-        # Neznámy špecifikátor = možná iná varianta trhu (boost, hráč, iné obdobie) – bez významu.
+        # Neznámy špecifikátor = možná iná varianta trhu (boost, hráč, presné poradie) – bez významu.
         return None, {}, f"{UNKNOWN_SPEC} {', '.join(extra)}"
-    ids = [oid for oid, _ in outcomes]
+    ids = list(outcomes)
     if not ids or len(set(ids)) != len(ids) or any(oid not in rule.roles for oid in ids):
         return None, {}, BAD_OUTCOMES
     line = None
@@ -141,63 +178,307 @@ def classify(sport: str, tpl: int, spec: Mapping[str, str],
         line = _num(spec.get(rule.line))
         if line is None:
             return None, {}, MISSING_LINE
+        if float(line).is_integer():
+            # Celá čiara = možný push (vrátenie vkladu); bez settlement dôkazu neporovnateľná.
+            return None, {}, PUSH_LINE
+        if not (line * 2).is_integer():
+            # x.25 / x.75 = delený vklad medzi dve čiary; bez settlement dôkazu neporovnateľná.
+            # (Polová čiara x.5 má 2*line celé nepárne; celá je chytená vyššie.)
+            return None, {}, QUARTER_LINE
     sem = rule.semantics if line is None else Semantics(rule.semantics.family, rule.semantics.way,
                                                         rule.semantics.period, rule.semantics.scope,
                                                         rule.semantics.unit, line, rule.semantics.side)
     return sem, {oid: rule.roles[oid] for oid in ids}, None
 
 
-def _ext(v: Any) -> int | str:
-    """extId Stake: číslo → int; iné (text, null zo staršieho zberača) → text. Pravidlá poznajú len čísla, takže
-    nečíselná šablóna/výber ostane trhom bez významu (UNKNOWN_TPL/BAD_OUTCOMES), nie odmietnutou stránkou."""
-    if isinstance(v, bool):
-        return str(v)
-    if isinstance(v, int):
-        return v
-    if isinstance(v, float) and v.is_integer():
-        return int(v)
-    return str(v).replace("|", "/")             # „|“ je oddeľovač v trace „zdroj|trh|výber“
+# --------------------------------------------------------------------------- natívne stavy
+# Zberač posiela skupiny aj trhy v stavoch active/suspended/deactivated. Neznámy stav je fail-closed:
+# nikdy nevznikne ako OPEN (zobrazí sa ako SUSPENDED s raw hodnotou v extra).
+def market_status(native: Any) -> tuple[str, str | None]:
+    s = str(native or "").strip().lower()
+    if s == "active":
+        return "open", None
+    if s == "suspended":
+        return "suspended", None
+    if s == "deactivated":
+        return "closed", None
+    return "suspended", f"neznámy natívny stav trhu {native!r}"
 
 
-def market(sport: str, row: Iterable[Any], transport: str, uid: str = "") -> Market:
-    """Jedna položka `m` zberača -> trh; neklasifikovaný trh ostáva so `semantics=None` a dôvodom.
-    `uid` = identita zápasu v ID trhu: `trace` kurzu je „zdroj|trh|výber“, takže ID trhu musí byť
-    v rámci zdroja jedinečné (číslo šablóny sa medzi zápasmi opakuje)."""
-    tpl_raw, spec_raw, outs_raw = row
-    tpl = _ext(tpl_raw)
-    spec_text = str(spec_raw or "")
-    outcomes = [(_ext(oid), float(odds)) for oid, odds in outs_raw]
-    sem, roles, note = classify(sport, tpl, specifiers(spec_text), outcomes)
-    rule = RULES.get((sport, tpl))
-    name = f"{rule.name} ({spec_text})" if rule and spec_text else (rule.name if rule else f"šablóna {tpl}")
-    selections = tuple(Selection(str(oid), str(oid), price, role=(roles.get(oid) if sem else None))
-                       for oid, price in outcomes)
-    # ID nesmie obsahovať „|“ – `trace` pre inšpektor/historické trasy je „zdroj|trh|výber“.
-    return Market(f"{uid}:{tpl}:{spec_text}", name, selections, type_id=str(tpl), semantics=sem, note=note,
-                  transport=transport, extra={"specifiers": spec_text, "evidence": _E})
+def fixture_status(native: Any) -> tuple[str, bool]:
+    """-> (status kontraktu, live). Neznámy stav = closed (fail-closed: nepatrí do prematch arbitráže)."""
+    s = str(native or "").strip().lower()
+    if s == "active":
+        return "open", False
+    if s == "live":
+        return "open", True
+    if s in ("suspended",):
+        return "suspended", False
+    return "closed", False
 
 
-def _markets(sport: str, rows: Iterable[Iterable[Any]], transport: str, uid: str) -> tuple[Market, ...]:
-    """Trhy odpovede; rovnaké (šablóna, špecifikátory) dvakrát = prvý výskyt (identita trhu)."""
-    out: dict[str, Market] = {}
-    for row in rows:
-        m = market(sport, row, transport, uid)
-        out.setdefault(m.id, m)
-    return tuple(out.values())
+_SRL_RE = re.compile(r"(?:\bsrl\b|simulated[\s-]*reality)", re.IGNORECASE)
 
 
-def fixture(sport: str, path: str, item: Mapping[str, Any], *, captured_at: float, max_age: float,
-            transport: str) -> Fixture:
-    """Zápas zo skráteného tela zberača. `m` prázdne = ľahký zoznam (katalóg bez cien).
-    `sport` = natívne meno športu; tabuľky pravidiel kľúčujú športom scannera."""
-    slug = str(item["slug"])
-    rows = list(item.get("m") or ())
+def is_srl(sport: str, path: str, tournament: Mapping[str, Any] | None, fixture_name: str = "") -> bool:
+    """Druhá línia za filtrom zberača: SRL/simulated podľa natívnych názvov športu/kategórie/turnaja."""
+    parts = [sport, path, fixture_name]
+    if isinstance(tournament, Mapping):
+        parts += [str(tournament.get("slug") or ""), str(tournament.get("name") or "")]
+        cat = tournament.get("category")
+        if isinstance(cat, Mapping):
+            parts += [str(cat.get("slug") or ""), str(cat.get("name") or "")]
+    return any(_SRL_RE.search(p) for p in parts if p)
+
+
+def event_url(sport: str, path: str, slug: str) -> str | None:
+    """Deeplink úrovne 1 (C13): presný zápas; nevalidný tvar sa nevystaví."""
+    url = LINK.format(sport=sport, path=path, slug=slug)
+    ok, _why = validate_bookmaker_url(url, ALLOWED_DOMAINS)
+    return url if ok else None
+
+
+# --------------------------------------------------------------------------- natívne riadky -> trhy
+def market_key(tpl: Any, spec_text: str, mkt: Any) -> str:
+    """Kľúč inštancie trhu v rámci zápasu: natívne extId trhu, inak kompozit šablóny a špecifikátorov.
+    „|“ je oddeľovač v trace „zdroj|trh|výber“, preto sa v ID nahrádza."""
+    mid = ext_id(mkt)
+    if mid is not None:
+        return f"mkt{mid}"
+    t = ext_id(tpl)
+    clean = spec_text.replace("|", "/")
+    return f"tpl{t if t is not None else 'na'}:{clean}"
+
+
+def _selection(outcome: Mapping[str, Any], roles: Mapping[Any, str], conflicted: bool) -> Selection:
+    oid = ext_id(outcome.get("extId"))
+    name = str(outcome.get("name") or "")
+    sid = str(oid) if oid is not None else (name or "?")
+    active = outcome.get("active") is True
+    raw_odds = outcome.get("odds")
+    price = float(raw_odds) if isinstance(raw_odds, (int, float)) and not isinstance(raw_odds, bool) else None
+    if price is not None and not valid_price(price):
+        price = None
+    extra: dict[str, Any] = {}
+    if oid is None:
+        extra["missing_native_id"] = True
+    if not active:
+        extra["native_active"] = False
+    if raw_odds is not None and price is None:
+        extra["native_odds"] = str(raw_odds)
+    if conflicted:
+        price = None                                    # rozporné inštancie: žiadna cena nie je dôkaz
+    status = "open" if active else "suspended"
+    return Selection(sid, name or sid, price, status=status,
+                     role=(roles.get(oid) if roles else None), extra=extra)
+
+
+def fixture_markets(fid: str, sport_scanner: str | None, fx_raw: Mapping[str, Any], *,
+                    confirmed_at: float, observed_at: float, transport: str,
+                    max_age: float) -> tuple[Market, ...]:
+    """Natívne trhy zápasu -> kontraktové trhy. Rovnaká natívna inštancia (extId) v viacerých skupinách
+    sa zlúči do jedného trhu (členstvá v extra["groups"]); rozporné ceny inštancií = žiadna nie je
+    dôkaz (výbery bez kurzu, trh bez významu). Poradie trhov = poradie skupín/šablón v odpovedi."""
+    scanner = sport_scanner or ""
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for group in fx_raw.get("group") or []:
+        if not isinstance(group, Mapping):
+            continue
+        gname = str(group.get("name") or "")
+        for tpl in group.get("templates") or []:
+            if not isinstance(tpl, Mapping):
+                continue
+            for mk in tpl.get("markets") or []:
+                if not isinstance(mk, Mapping):
+                    continue
+                spec_text = str(mk.get("specifiers") or "")
+                key = market_key(tpl.get("extId"), spec_text, mk.get("extId"))
+                outcomes = [o for o in (mk.get("outcomes") or []) if isinstance(o, Mapping)]
+                entry = merged.get(key)
+                if entry is None:
+                    entry = {"tpl": tpl, "spec": spec_text, "market": mk, "groups": [],
+                             "instances": [], "outcomes": outcomes}
+                    merged[key] = entry
+                    order.append(key)
+                if gname and gname not in entry["groups"]:
+                    entry["groups"].append(gname)
+                entry["instances"].append((mk, ext_id(tpl.get("extId"))))
+    out: list[Market] = []
+    for key in order:
+        entry = merged[key]
+        tpl, mk = entry["tpl"], entry["market"]
+        tpl_id = ext_id(tpl.get("extId"))
+        spec_text = entry["spec"]
+        instances = entry["instances"]
+        # Konflikt medzi inštanciami tej istej natívnej identity naprieč skupinami: cena, dostupnosť
+        # (`active`), stav trhu aj taxonómia (šablóna/špecifikátory). Akákoľvek odchýlka = žiadna
+        # inštancia nie je dôkaz – inak by sa mohla potvrdiť pozastavená cena alebo iná varianta trhu.
+        def _inst_shape(inst: Mapping[str, Any]) -> tuple:
+            shape = []
+            for o in inst.get("outcomes") or []:
+                if not isinstance(o, Mapping):
+                    shape.append(("?", None, None))          # deformovaný výber = rozdielny tvar
+                    continue
+                oid = ext_id(o.get("extId"))
+                key = str(oid) if oid is not None else str(o.get("name") or "")
+                odds = o.get("odds")
+                if isinstance(odds, bool) or not isinstance(odds, (int, float)):
+                    odds = None
+                shape.append((key, odds, o.get("active") is True))
+            return tuple(sorted(shape, key=lambda t: (t[0], repr(t[1]), repr(t[2]))))
+
+        conflicted = False
+        if len(instances) > 1:
+            base, base_tpl_id = instances[0]
+            base_spec = str(base.get("specifiers") or "")
+            for other, other_tpl_id in instances[1:]:
+                if str(other.get("status") or "") != str(base.get("status") or ""):
+                    conflicted = True
+                    break
+                if other_tpl_id != base_tpl_id or str(other.get("specifiers") or "") != base_spec:
+                    conflicted = True                       # iná šablóna/čiara/varianta pri rovnakom extId
+                    break
+                if _inst_shape(other) != _inst_shape(base):
+                    conflicted = True
+                    break
+        outcomes_ext = [ext_id(o.get("extId")) for o in entry["outcomes"]]
+        roles: dict[Any, str] = {}
+        sem = None
+        note = None
+        if conflicted:
+            note = CONFLICTING_INSTANCE
+        elif ext_id(mk.get("extId")) is None or any(o is None for o in outcomes_ext):
+            note = "chýba natívne ID trhu alebo výberu"
+        elif isinstance(tpl_id, int) and scanner:
+            sem, roles, note = classify(scanner, tpl_id, specifiers(spec_text), outcomes_ext)
+        else:
+            note = UNKNOWN_TPL if scanner else UNKNOWN_SPORT
+        status, status_note = market_status(mk.get("status"))
+        name = str(tpl.get("name") or f"šablóna {tpl_id}")
+        selections = tuple(_selection(o, roles if sem else {}, conflicted) for o in entry["outcomes"])
+        if len({s.id for s in selections}) != len(selections):
+            note = note or BAD_OUTCOMES
+            if sem is not None:
+                sem = None
+                roles = {}
+        extra: dict[str, Any] = {
+            "specifiers": spec_text,
+            "evidence": _E,
+            "native_market_id": ext_id(mk.get("extId")),
+            "native_status": str(mk.get("status") or ""),
+            "template_name": str(tpl.get("name") or ""),
+            "groups": entry["groups"],
+            "instances": len(instances),
+        }
+        if conflicted:
+            extra["conflicting_instances"] = True
+        if status_note:
+            extra["status_note"] = status_note
+        out.append(Market(f"{fid}:{key}", name, selections, type_id=str(tpl_id),
+                          status=status, semantics=sem, note=note, observed_at=observed_at,
+                          transport=transport, confirmed_at=confirmed_at, max_age=max_age, extra=extra))
+    return tuple(out)
+
+
+def fixture_header(fid: str, sport: str, path: str, fx_raw: Mapping[str, Any], *,
+                   tournament: Mapping[str, Any] | None, confirmed_at: float, max_age: float,
+                   transport: str) -> Fixture:
+    """Hlavička zápasu z natívneho riadku. Tímy podľa `teams{qualifier}`; pozičný fallback je
+    evidenčne označený (`orientation=positional`) a hlavička v konflikte (orientácia nedoložená)."""
+    data = fx_raw.get("data") if isinstance(fx_raw.get("data"), Mapping) else {}
+    teams = [t for t in (data.get("teams") or []) if isinstance(t, Mapping)]
+    comps = [c for c in (data.get("competitors") or []) if isinstance(c, Mapping)]
+    orientation = "qualifier"
+    home = next((str(t.get("name") or "") for t in teams if t.get("qualifier") == "home"), "")
+    away = next((str(t.get("name") or "") for t in teams if t.get("qualifier") == "away"), "")
+    if not home or not away:
+        orientation = "positional"
+        pool = teams if len(teams) >= 2 else comps
+        home = home or (str(pool[0].get("name") or "") if len(pool) >= 1 else "")
+        away = away or (str(pool[1].get("name") or "") if len(pool) >= 2 else "")
+    status, live = fixture_status(fx_raw.get("status"))
+    start = None
+    start_ms = fx_raw.get("start")
+    if isinstance(start_ms, (int, float)) and not isinstance(start_ms, bool) and math.isfinite(start_ms):
+        start = float(start_ms) / 1000.0 if start_ms > 1e12 else float(start_ms)
+    else:
+        st = data.get("startTime")
+        if isinstance(st, str):
+            try:
+                from datetime import datetime, timezone
+                start = datetime.fromisoformat(st.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                start = None
     scanner = SPORTS.get(sport)
-    return Fixture(id=slug, name=f"{item['h']} - {item['a']}", sport_raw=sport,
-                   sport=scanner, confirmed_at=captured_at, max_age=max_age,
-                   markets=_markets(scanner or sport, rows, transport, slug) if rows else (),
-                   competition=path, competition_id=path, home=str(item["h"]), away=str(item["a"]),
-                   start=float(item["start"]) / 1000.0, complete=False,
-                   declared_markets=len(rows) or None,
-                   url=LINK.format(sport=sport, path=path, slug=slug),
-                   extra={"template": "stake.mjs fixtures()"})
+    esport_game = None
+    if scanner is None and sport in ESPORT_GAMES:
+        scanner = "esports"
+        esport_game = ESPORT_GAMES[sport]
+    slug = str(fx_raw.get("slug") or "")
+    tour = tournament if isinstance(tournament, Mapping) else {}
+    cat = tour.get("category") if isinstance(tour.get("category"), Mapping) else {}
+    competition = " ".join(x for x in (str(cat.get("name") or ""), str(tour.get("name") or "")) if x).strip() or path
+    extra: dict[str, Any] = {
+        "orientation": orientation,
+        "native_status": str(fx_raw.get("status") or ""),
+        "native_name": str(fx_raw.get("name") or ""),
+    }
+    outright = data.get("isOutright") is True or data.get("__typename") != "SportFixtureDataMatch"
+    if outright:
+        extra["outright"] = True
+        scanner = None
+    if tour.get("id") is not None:
+        extra["tournament_id"] = str(tour.get("id"))
+    if tour.get("name"):
+        extra["tournament_name"] = str(tour.get("name"))
+    if cat.get("name"):
+        extra["category_name"] = str(cat.get("name"))
+    if tour.get("fixtureCount") is not None:
+        extra["tournament_fixture_count"] = tour.get("fixtureCount")
+    if esport_game:
+        extra["esport_game"] = esport_game
+    refs = {"stake-slug": slug} if slug else {}
+    return Fixture(id=fid, name=str(fx_raw.get("name") or f"{home} - {away}"), sport_raw=sport,
+                   confirmed_at=confirmed_at, max_age=max_age, sport=scanner, competition=competition,
+                   competition_id=path, home=home or None, away=away or None, start=start, live=live,
+                   status=status, complete=False, observed_at=confirmed_at, refs=refs,
+                   url=event_url(sport, path, slug) if slug else None,
+                   identity_conflict=outright or orientation == "positional", extra=extra)
+
+
+# --------------------------------------------------------------------------- Review Queue dôkazy
+def market_review_evidence(fixtures: Iterable[Fixture], *, limit: int = 40) -> list[dict]:
+    """Zoskupená natívna evidencia neklasifikovaných trhov pre spoločnú Review Queue (C10):
+    (šport, šablóna, dôvod) – nie položka na zápas. Špecifikátory, mená šablón/výberov a kurzy
+    sú natívne z wire."""
+    groups: dict[tuple[str, str, str, str], dict] = {}
+    for fx in fixtures:
+        for m in fx.markets:
+            if m.semantics is not None:
+                continue
+            reason = m.note or "unclassified"
+            key = (fx.sport_raw, fx.sport or "", m.type_id or "", reason)
+            g = groups.get(key)
+            if g is None:
+                g = {"sport_raw": fx.sport_raw, "sport": fx.sport, "type_id": m.type_id,
+                     "reason": reason, "count": 0, "fixtures": set(), "sample_names": [],
+                     "sample_selections": [], "sample_odds": [], "specifiers_sample": []}
+                groups[key] = g
+            g["count"] += 1
+            g["fixtures"].add(fx.id)
+            for cand in (m.extra.get("template_name"), m.name):
+                if cand and cand not in g["sample_names"] and len(g["sample_names"]) < 3:
+                    g["sample_names"].append(cand)
+            spec = m.extra.get("specifiers")
+            if spec and spec not in g["specifiers_sample"] and len(g["specifiers_sample"]) < 3:
+                g["specifiers_sample"].append(spec)
+            if not g["sample_selections"] and m.selections:
+                g["sample_selections"] = [f"{s.id}:{s.name}" for s in m.selections[:6]]
+                g["sample_odds"] = [s.price for s in m.selections[:6] if s.price is not None]
+    ranked = sorted(groups.values(), key=lambda x: (-x["count"], str(x["sport_raw"]), str(x["type_id"])))[:limit]
+    return [{"sport_raw": g["sport_raw"], "sport": g["sport"], "type_id": g["type_id"],
+             "reason": g["reason"], "count": g["count"], "fixture_count": len(g["fixtures"]),
+             "sample_names": g["sample_names"], "sample_selections": g["sample_selections"],
+             "sample_odds": g["sample_odds"], "specifiers_sample": g["specifiers_sample"]}
+            for g in ranked]

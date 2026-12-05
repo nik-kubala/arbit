@@ -787,10 +787,10 @@ def sync_ops_review_evidence(
     submitted = 0
     seen_sources: set[tuple[str, str]] = set()
     for ep in (ops_snapshot.get("ops") or ()):
-        if not isinstance(ep, Mapping) or not ep.get("ok"):
+        if not isinstance(ep, Mapping) or not ep.get("reachable", ep.get("ok")):
             continue
         name = str(ep.get("name") or "").strip().lower()
-        data = ep.get("data")
+        data = ep.get("summary", ep.get("data"))
         if not isinstance(data, Mapping):
             continue
         # 1. Priamy status adaptéra (Fortuna, Tipos)
@@ -806,6 +806,9 @@ def sync_ops_review_evidence(
                 if not isinstance(sdata, Mapping):
                     continue
                 items = sdata.get("market_review") or sdata.get("review_evidence")
+                package = sdata.get("package")
+                if not items and isinstance(package, Mapping):
+                    items = package.get("market_review")
                 if isinstance(items, list) and items:
                     sk = str(site).strip().lower()
                     if (sk, "prematch") not in seen_sources:

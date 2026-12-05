@@ -32,7 +32,7 @@ function numOrNull(v, name, minVal = null) {
 }
 
 function validateProxy(raw, label) {
-  if (!raw) return {mode: 'direct', host: null, port: null, credentials_ref: null, remote_dns: true, tls_verify: true};
+  if (!raw) return {mode: 'direct', host: null, port: null, credentials_ref: null, remote_dns: true, tls_verify: true, telemetry_label: 'direct'};
   if (!isPlainObject(raw)) throw new Error(`${label}.proxy musí byť objekt`);
   for (const k of Object.keys(raw)) {
     if (PROXY_FORBIDDEN.has(k)) throw new Error(`${label}.proxy nesmie obsahovať ${k} – použi credentials_ref`);
@@ -50,6 +50,7 @@ function validateProxy(raw, label) {
     credentials_ref: raw.credentials_ref ? String(raw.credentials_ref).trim() : null,
     remote_dns: raw.remote_dns !== false,
     tls_verify: raw.tls_verify !== false,
+    telemetry_label: raw.telemetry_label ? String(raw.telemetry_label) : mode,
   };
 }
 

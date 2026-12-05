@@ -36,8 +36,21 @@ def _classify_bookmaker(bookmaker: str, sources: list[dict[str, Any]], ops_row: 
     """Odvodí kanonický prevádzkový stav a zrozumiteľný dôvod z existujúcej telemetrie Hub/Ops."""
     # 1. Skontroluj ops (HTTP/CDP status, ACCESS-STOP, pause_reason, disabled)
     if isinstance(ops_row, dict):
+        lifecycle = ops_row.get("lifecycle") or {}
+        if lifecycle.get("phase") == "incomplete":
+            return STATE_STALE, "STOP nepotvrdený: " + str(lifecycle.get("detail") or "zdroje sa nepodarilo zavrieť")
+        if ops_row.get("gateway_state") and any(s.get("source") != ops_row.get("source") for s in sources):
+            # Stav jednej karty nevypína ostatné prúdy tej istej knihy.
+            ops_row = {}
         reason = str(ops_row.get("pause_reason") or ops_row.get("reason") or ops_row.get("last_error") or "")
         low = reason.lower()
+        gateway_state = ops_row.get("gateway_state")
+        if gateway_state == "disabled":
+            return STATE_DISABLED, reason or "zber je zámerne vypnutý"
+        if gateway_state in ("denied", "auth_required", "challenge"):
+            return STATE_BLOCKED, reason or gateway_state
+        if gateway_state == "rate_limited":
+            return STATE_BACKOFF, reason or gateway_state
         if ops_row.get("access_stopped") or "access-stop" in low or "access_stop" in low:
             return STATE_ACCESS_STOP, reason or "ACCESS-STOP aktívny (vyžaduje ručné overenie)"
         if ops_row.get("disabled") is True:
@@ -298,7 +311,7 @@ class OutageMonitor:
         if self.hub is None:
             return []
         return [
-            {"bookmaker": view.bookmaker, "usable": view.usable,
+            {"bookmaker": view.bookmaker, "source": view.source, "usable": view.usable,
              "state": view.state, "why": view.reasons}
             for view in self.hub.sources(now)
         ]
@@ -310,6 +323,15 @@ class OutageMonitor:
         try:
             view = self.hub.ops_view() if hasattr(self.hub, "ops_view") else {}
             if isinstance(view, dict):
+                # Pred prvou snímkou neexistuje dráha; stav vlastní priamo stránka v CDP bráne.
+                for row in view.get("collectors") or ():
+                    if not (isinstance(row, dict) and row.get("reachable") and row.get("site")
+                            and row.get("bookmaker") and not row.get("aux")):
+                        continue
+                    out[str(row["bookmaker"])] = {"gateway_state": row.get("state"),
+                                                  "source": (row.get("source") or {}).get("name"),
+                                                  "lifecycle": row.get("lifecycle"),
+                                                  "reason": row.get("reason")}
                 # Hub.ops_view vracia {"endpoints": [...]} alebo {"sources": {...}}
                 for ep in view.get("endpoints") or ():
                     if not isinstance(ep, dict):

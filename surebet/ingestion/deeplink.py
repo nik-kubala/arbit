@@ -133,7 +133,7 @@ DEFAULT_CAPABILITIES: dict[str, DeepLinkCapabilities] = {
         event_link=True,
         market_link=False,
         prefill_betslip=False,
-        limitations=("deferred_iteration", "market_link_unverified", "prefill_betslip_unverified"),
+        limitations=("market_link_unverified", "prefill_betslip_unverified"),
     ),
     "DOXXbet": DeepLinkCapabilities(
         bookmaker="DOXXbet",
