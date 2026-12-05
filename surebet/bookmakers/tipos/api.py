@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import importlib.util
 import logging
 import struct
 import threading
@@ -22,7 +23,11 @@ CATEGORIES = "/Api/SportsBettingService.svc/GetWebStandardCategories"
 EVENTS = "/Api/SportsBettingService.svc/GetWebStandardEvents"
 EVENT = "/Api/SportsBettingService.svc/GetWebStandardEventExt"
 LIVE = "/Api/webapi/GetLiveEventsWL"
-HEADERS = {"Accept": "application/json, text/plain, */*"}     # bez Accept vracia server XML
+_HAS_BROTLI = any(importlib.util.find_spec(m) is not None for m in ("brotli", "brotlicffi"))
+ACCEPT_ENCODING = "gzip, deflate, br" if _HAS_BROTLI else "gzip, deflate"
+# bez Accept vracia server XML; Accept-Encoding inzeruje len lokálne podporované kódovania (IIS 10 historicky
+# nekomprimoval – živé správanie po obnove prístupu ostáva neoverené)
+HEADERS = {"Accept": "application/json, text/plain, */*", "Accept-Encoding": ACCEPT_ENCODING}
 LANGUAGE = 17                                                   # slovenčina
 PREMATCH_APP, LIVE_APP = 1, 0                                   # AppType tokenu (web ich rozlišuje)
 FAILED, SUCCESS, NO_CHANGE, SESSION_EXPIRED = 0, 1, 2, 3        # enum Result z app.min.js
@@ -45,8 +50,8 @@ _SCHEMA: dict[str, dict[int, tuple[str, str | None]]] = {
               13: ("CategoryPath", "s"), 14: ("IsLive", None)},
     "Timestamp": {1: ("Value", None)},
     "GameGroup": {1: ("ID", None), 2: ("Name", "s"), 3: ("Games*", "Game")},
-    "Game": {1: ("ID", "s"), 2: ("Name", "s"), 6: ("Details*", "Detail"), 7: ("TemplateID", None),
-             13: ("Info", "s")},
+    # Pole 13 ("Info") v Game je dlhý popisný text pravidiel; adaptér ani mapovanie ho nepoužívajú (~154 KB/155 zápasov)
+    "Game": {1: ("ID", "s"), 2: ("Name", "s"), 6: ("Details*", "Detail"), 7: ("TemplateID", None)},
     "Detail": {1: ("ID", None), 2: ("Name", "s"), 3: ("LineNumber", None), 4: ("OddsList*", "Odds"),
                9: ("State", None), 10: ("Suspended", None)},
     "Odds": {1: ("TipID", "s"), 2: ("Name", "s"), 3: ("Rate", None), 6: ("State", None)},
@@ -106,16 +111,22 @@ def _message(b: bytes, msg: str, pos: int, end: int) -> dict:
     return out
 
 
-def decode(data: dict, msg: str) -> dict | None:
-    """`ReturnValue` obálky (base64 protobuf) -> slovník podľa schémy; None = server nič neposlal (NoChange)."""
+def decode_with_size(data: dict, msg: str) -> tuple[dict | None, int]:
+    """`ReturnValue` obálky (base64 protobuf) -> (slovník podľa schémy | None, dekódované protobuf bajty)."""
     raw = data.get("ReturnValue")
     if raw is None:
-        return None
+        return None, 0
     try:
         b = base64.b64decode(raw, validate=True)
-        return _message(b, msg, 0, len(b))
+        return _message(b, msg, 0, len(b)), len(b)
     except (binascii.Error, ValueError, IndexError, struct.error, TypeError, RecursionError) as e:
         raise ApiError(f"nečitateľný protobuf {msg}: {type(e).__name__}") from e
+
+
+def decode(data: dict, msg: str) -> dict | None:
+    """`ReturnValue` obálky (base64 protobuf) -> slovník podľa schémy; None = server nič neposlal (NoChange)."""
+    out, _size = decode_with_size(data, msg)
+    return out
 
 
 def walk(tree: dict | None) -> Iterator[tuple[tuple[dict, ...], dict]]:
@@ -157,7 +168,12 @@ class TiposClient:
         self.http, self.live_http = http, live_http or http
         self._tokens: dict[int, str] = {}
         self._lock = threading.Lock()
+        self._decoded_bytes: dict[str, int] = {}
+        self._tls = threading.local()
 
+    def last_request_started_at(self) -> float | None:
+        """Čas štartu posledného HTTP volania v aktuálnom vlákne (pre C5 ochranu proti oneskoreným odpovediam)."""
+        return getattr(self._tls, "started_at", None)
     def _lane(self, app: int):
         return self.live_http if app == LIVE_APP else self.http
 
@@ -201,25 +217,37 @@ class TiposClient:
                 continue
             if result not in (SUCCESS, NO_CHANGE):
                 raise ApiError(f"{endpoint}: Result {result!r}")
+            self._tls.started_at = getattr(r, "started_at", r.finished_at)
             return data, r.finished_at
         raise ApiError(f"{endpoint}: session opakovane neplatná")
+
+    def _record_decoded(self, endpoint: str, size: int) -> None:
+        if size > 0:
+            with self._lock:
+                self._decoded_bytes[endpoint] = self._decoded_bytes.get(endpoint, 0) + size
 
     def categories(self) -> tuple[list[dict], float]:
         """-> (športy prvej úrovne vrátane virtuálnych skratiek `IsVirtual`, čas prijatia)."""
         data, at = self.call(CATEGORIES, {}, "categories")
-        return ((decode(data, "Cats") or {}).get("Categories") or {}).get("Categories", []), at
+        decoded, size = decode_with_size(data, "Cats")
+        self._record_decoded("categories", size)
+        return ((decoded or {}).get("Categories") or {}).get("Categories", []), at
 
-    def events(self, category: str, games: list[int] | None, top: int, skip: int) -> tuple[dict, float]:
+    def events(self, category: str, games: list[int] | None, top: int, skip: int,
+               *, endpoint: str = "events") -> tuple[dict, float]:
         body: dict[str, Any] = {"CategoryID": str(category), "Top": top, "Skip": skip, "IncludeLiveCategories": False}
         if games:
             body["GameIds"] = games
-        data, at = self.call(EVENTS, body, "events")
-        return decode(data, "Events") or {}, at
+        data, at = self.call(EVENTS, body, endpoint)
+        decoded, size = decode_with_size(data, "Events")
+        self._record_decoded(endpoint, size)
+        return decoded or {}, at
 
     def event(self, event_id: str) -> tuple[dict, float]:
         data, at = self.call(EVENT, {"EventID": int(event_id), "UseLongPolling": False, "TimeStamp": 0}, "event")
-        return decode(data, "Ext") or {}, at
-
+        decoded, size = decode_with_size(data, "Ext")
+        self._record_decoded("event", size)
+        return decoded or {}, at
     def live(self) -> tuple[list, float]:
         # ako web: TimeStamp 0 = celý zoznam; server nečaká (long-polling sa neprejavil, každá odpoveď je úplná)
         data, at = self.call(LIVE, {"ActualEvents": True, "UseLongPolling": True, "TimeStamp": 0}, "live", LIVE_APP)
@@ -233,7 +261,9 @@ class TiposClient:
         return self._token(LIVE_APP)
 
     def stats(self) -> dict:
-        out = {"prematch": self.http.stats()}
+        with self._lock:
+            decoded = dict(self._decoded_bytes)
+        out: dict[str, Any] = {"prematch": self.http.stats(), "decoded_bytes": decoded}
         if self.live_http is not self.http:
             out["live"] = self.live_http.stats()
         return out
