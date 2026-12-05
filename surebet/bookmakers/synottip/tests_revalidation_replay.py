@@ -278,7 +278,8 @@ def test_suspended_closed_live_or_started_never_reconfirm():
                                 "market_ids": [mid], "selection_ids": [_real_ids()[1][0]],
                                 "deadline_ms": 8000, "candidate_id": "unpriced"}]})
     row = _by_candidate(_run(spec), "unpriced")
-    assert row["status"] == "not_found" and row["error"] == "requested_selection_not_offered"
+    assert row["status"] == "not_found" and row["outcome"] == "failed_to_reconfirm"
+    assert not row["matched_selections"] and not row["markets"]
 
 
 def test_ttl_expired_evidence_fails_even_within_deadline():
