@@ -171,7 +171,7 @@ assert.ok(w.sent.filter(x => /GetWebStandardEvents$/.test(x.url)).every(x => x.b
 assert.equal(listBody(28, 0, 32, false).GameIds, undefined);
 w = world(ok, {cfg: {synottip_rps: 2, synottip_sports: [28]}}); w.d.site = SITES.synottip; w.d.cfg = {synottip_rps: 2, synottip_sports: [28]};
 c = new TiposCollector(w.d);
-assert.equal(c.rate, 2); assert.equal(c.details, false); assert.deepEqual(c.sports, [28]);
+assert.equal(c.rate, 1, 'fail-closed strop 1/s drží aj explicitné synottip_rps 2'); assert.equal(c.details, false); assert.deepEqual(c.sports, [28]);
 await c.step();
 assert.ok(w.sent.at(-1).url.startsWith('https://sport.synottip.sk/WebServices/'), 'Synottip odosiela pod svojou adresou');
 assert.equal(c.state().site, 'synottip');
@@ -348,11 +348,13 @@ assert.deepEqual(c.sports, []); await c.step(); assert.deepEqual(c.sports, [32])
 
 // stav pre panel: adaptívne tempo a práca; kľúč relácie v ňom nikdy nie je
 const stS = c.state();
-assert.equal(stS.rps, 5); assert.equal(stS.adaptive_rate.current_rps, 5); assert.equal(stS.adaptive_rate.hard_max_rps, 5);
+assert.equal(stS.rps, 1); assert.equal(stS.adaptive_rate.current_rps, 1); assert.equal(stS.adaptive_rate.hard_max_rps, 1);
 assert.ok(!JSON.stringify(stS).includes(w.tok.tok));
-// rast nad pôvodné tempo len explicitným stropom; bez neho sa obálka nemení
+// Synottip má fail-closed strop 1/s: explicitný synottip_hard_max_rps ho nedvihne, len zníži
 w = world(ok, {cfg: {synottip_rps: 1, synottip_hard_max_rps: 8}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
-assert.equal(c.rate, 1); assert.equal(c.state().adaptive_rate.hard_max_rps, 8); assert.equal(c.state().adaptive_rate.initial_rps, 1);
+assert.equal(c.rate, 1); assert.equal(c.state().adaptive_rate.hard_max_rps, 1, 'fail-closed strop sa konfiguráciou nedvihne'); assert.equal(c.state().adaptive_rate.initial_rps, 1);
+w = world(ok, {cfg: {synottip_hard_max_rps: 0.5}}); w.d.site = SITES.synottip; c = new TiposCollector(w.d);
+assert.equal(c.state().adaptive_rate.hard_max_rps, 0.5, 'strop sa konfiguráciou môže znížiť');
 w = world(ok); c = new TiposCollector(w.d);
 assert.equal(c.state().adaptive_rate.workload.overdue, 4, '4 zoznamy športov po termíne');
 for (let i = 0; i < 4; i++) await c.step();
@@ -421,7 +423,7 @@ w = synWorld(mode); c = new TiposCollector(w.d);
 assert.equal(await c.step(), true); assert.equal(w.calls.length, 1);
 await synStep(w, c, 401);
 assert.equal(w.calls.length, 2); assert.equal(synBlocked(w), undefined, 'sporadická 401 nie je zákaz stránky');
-assert.equal(c.blockedUntil, 0); assert.equal(c.rate, 5, 'ojedinelá 401 tempo neznižuje');
+assert.equal(c.blockedUntil, 0); assert.equal(c.rate, 1, 'ojedinelá 401 tempo neznižuje');
 assert.equal(c.reload, false, 'overená relácia sa pri ojedinelej 401 nenačítava znova');
 assert.equal(c.state().err, 'HTTP 401 – ojedinelé odmietnutie, relácia platí ďalej'); assert.equal(c.state().last_status, 401);
 assert.equal(w.state.renewals, undefined);
@@ -432,7 +434,7 @@ assert.equal(c.state().err, '');
 await synStep(w, c, 401); await synStep(w, c, 401); assert.equal(c.reload, false); assert.equal(w.state.renewals, undefined);
 // tretia 401 po sebe = obnova relácie
 await synStep(w, c, 401); assert.equal(w.calls.length, 7);
-assert.equal(synBlocked(w), undefined); assert.equal(c.rate, 5, 'tempo sa pri obnove relácie neznižuje');
+assert.equal(synBlocked(w), undefined); assert.equal(c.rate, 1, 'tempo sa pri obnove relácie neznižuje');
 assert.equal(c.state().err, 'HTTP 401 – obnovujem reláciu stránky');
 assert.equal(w.state.renewals.length, 1); assert.equal(w.state.fresh401, 1);
 assert.ok(w.said.some(s => /HTTP 401 pri discovery – obnovujem reláciu načítaním stránky \(1\/6 za hodinu\)/.test(s)));
@@ -443,7 +445,7 @@ assert.equal(w.calls.length, 7, 'starým kľúčom sa už nič nežiada');
 let w2 = synWorld(mode, w.state); w2.t = w.t + 15; c = new TiposCollector(w2.d);
 mode.s = 401; assert.equal(await c.step(), true);
 assert.deepEqual(synBlocked(w2).data, {status: 401, until: c.blockedUntil * 1000}, 'odmietnutá obnovená relácia = trvalý zákaz');
-assert.ok(c.blocked()); assert.equal(c.rate, 3.75); assert.equal(c.state().err, 'HTTP 401');
+assert.ok(c.blocked()); assert.equal(c.rate, 0.75, 'terminálny stav: tempo na 75 %'); assert.equal(c.state().err, 'HTTP 401');
 assert.ok(w2.said.some(s => /HTTP 401 aj po obnove relácie \(čerstvá relácia odmietnutá znova\)/.test(s)));
 const n401s = w2.calls.length; w2.t += 60;
 guard = 0; assert.equal(await c.run(() => ++guard > 3), 'stopped'); assert.equal(w2.calls.length, n401s);
@@ -626,10 +628,10 @@ for (const s of [403, 407, 429, 'challenge']) {
 
   const [deadline, reserved] = football();
   await reserved.list(28);
-  deadline.t += 140;
+  deadline.t += 100;
   await reserved.list(28);
   assert.ok(deadline.calls.at(-1).body.From);
-  deadline.t = 1325;
+  deadline.t = 1285;
   reserved.catAt = deadline.t - CATALOGUE_SEC;
   await reserved.step();
   assert.equal(deadline.calls.at(-1).ep, 'GetWebStandardEvents');
@@ -641,12 +643,20 @@ for (const s of [403, 407, 429, 'challenge']) {
     return {total: 40, ids: [b.Skip, b.Skip + 1]};
   });
   await cutoff.list(28);
-  slow.t += 140;
+  slow.t += 100;
   assert.equal(await cutoff.list(28), null);
   const filtered = slow.calls.filter(x => x.body.From);
   assert.ok(filtered.length > 1 && filtered.length < 20);
   await cutoff.step();
   assert.equal(slow.calls.at(-1).body.From, undefined);
+
+  // reálne sériové plánovanie pri strope 1/s: odstup začiatkov požiadaviek ≥ 1 s, nikdy nie dve naraz
+  const [paced, pc] = football({synottip_sports: [28, 31], synottip_f2_sports: [], synottip_list_sec: 5});
+  for (let i = 0; i < 8; i++) { if (!(await pc.step())) paced.t += 0.5; }
+  for (let i = 1; i < paced.calls.length; i++) assert.ok(paced.calls[i].t - paced.calls[i - 1].t >= 1 - 1e-9,
+    'odstup začiatkov požiadaviek ≥ 1 s: ' + (paced.calls[i].t - paced.calls[i - 1].t));
+  assert.ok(paced.maxBusy <= 1, 'nikdy nie dve požiadavky naraz');
+  assert.equal(pc.rate, 1);
 
   // All-sport: opt-in na KAŽDÚ kategóriu, ktorá má vlastné potvrdené plné kolo (plán `full_pass.<cat>`).
   const cats = [28, 31, 2, 5, 43];

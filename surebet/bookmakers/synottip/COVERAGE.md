@@ -1,8 +1,11 @@
 ## Zhrnutie
 
-PREMATCH kontrakt je overený na jednom historickom zázname (Bodo Glimt – LASK Linz, detail
-`GetWebStandardEventExt`, 194 trhov / 754 kurzov): všetky trhy sú v kontrakte, 100 z nich nesie
-doloženú sémantiku (21 pravidiel futbalu). Rozsah katalógu je zmeraný v produkcii 29. 11. 2026 (nižšie
+PREMATCH kontrakt je overený na piatich záznamoch (Wave 2B, 5. 12. 2026): historický futbalový
+detail 17. 11. 2026 (Bodo Glimt – LASK Linz, `GetWebStandardEventExt`, 194 trhov / 754 kurzov, 100 trhov
+so sémantikou z 21 futbalových typov) a štyri detaily produkčnej sondy 29. 11. 2026 (hokej, futbal,
+basketbal, tenis – `probe_ext_*`, fixtures/README.md). Všetky trhy všetkých záznamov sú v kontrakte;
+sémantiku nesú len pravidlá s písomným dôkazom vyhodnotenia (herný plán SYNOTtip 2026, č. 000347/2026) –
+zhoda cien alebo názvov nie je dôkaz (rozhodnutie Wave 2B). Rozsah katalógu je zmeraný v produkcii 29. 11. 2026 (nižšie
 a `VERIFICATION.md`): 24 športov, 1 365 zápasov, 99 918 trhov, 370 532 výberov, 450/450 ponúkaných typov
 trhov, 1 351 zápasov s počtom trhov = `DetailCount`. Tabuľka nižšie je evidence z fixtures, nie z produkcie.
 
@@ -11,6 +14,10 @@ trhov, 1 351 zápasov s počtom trhov = `DetailCount`. Tabuľka nižšie je evid
 | Záznam | Zápasy (live) | Športy | Súťaže | Trhy | Typy trhov | Výbery (v ponuke) | Trhy so sémantikou (typy) | Do arbitráže: zápasy / trhy / kurzy |
 |---|---|---|---|---|---|---|---|---|
 | prematch_ext_3925289.json.gz | 1 (0) | 1 | 1 | 194 | 110 | 754 (754) | 100 (21) | 1 / 100 / 331 |
+| probe_ext_3906268.json.gz | 1 (0) | 1 | 1 | 74 | 34 | 202 (202) | 12 (4) | 1 / 12 / 25 |
+| probe_ext_3966550.json.gz | 1 (0) | 1 | 1 | 72 | 54 | 185 (185) | 31 (13) | 1 / 31 / 65 |
+| probe_ext_3990278.json.gz | 1 (0) | 1 | 1 | 65 | 29 | 141 (141) | 7 (3) | 1 / 7 / 15 |
+| probe_ext_3993929.json.gz | 1 (0) | 1 | 1 | 12 | 12 | 28 (28) | 1 (1) | 1 / 1 / 2 |
 
 ### prematch_ext_3925289.json.gz
 
@@ -19,6 +26,38 @@ trhov, 1 351 zápasov s počtom trhov = `DetailCount`. Tabuľka nižšie je evid
 - Vyradené zápasy: –
 - Vyradené trhy: `unclassified` 94
 - Trhy bez sémantiky: 91 typov; najčastejšie (typ, počet, príklad – dôvod): `54` 4× (Dvojtip a počet gólov – kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva), `118` 1× (Bodo Glimt vyhrá oba polčasy – typ trhu nie je overený), `163` 1× (Kedy bude strelený 1. gól (15 min. interval) – typ trhu nie je overený), `164` 1× (Kedy bude strelený 1. gól (10 min. interval) – typ trhu nie je overený), `165` 1× (10 minút - Výsledok od 1 do 10 – typ trhu nie je overený), `20` 1× (Dvojtip – dvojtip (10/12/02): herný plán SYNOTtip vyhodnotenie nedefinuje), `21` 1× (Stávka bez remízy – stávka bez remízy (1/2): herný plán menuje (čl. 8 písm. I.d), vyhodnotenie nedefinuje), `23` 1× (Víťazný rozdiel – typ trhu nie je overený), `2406` 1× (Výsledok 1. polčasu alebo výsledok zápasu – typ trhu nie je overený), `246` 1× (1. polčas - Dvojtip a obaja dajú gól – kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva), `247` 1× (2. polčas - Výsledok a obaja dajú gól – typ trhu nie je overený), `248` 1× (2. polčas - Výsledok a počet gólov – typ trhu nie je overený)
+
+### probe_ext_3906268.json.gz
+
+- Športy (natívny → scanner): `Hokej` → icehockey
+- Kľúče trhov v arbitráži: `rt_totals` 7, `rt_ah` 3, `h2h` 1, `h2h_regtime` 1
+- Vyradené zápasy: –
+- Vyradené trhy: `unclassified` 62
+- Trhy bez sémantiky: 30 typov; najčastejšie (typ, počet, príklad – dôvod): `27` 5× (Tím1 celkový počet gólov – typ trhu nie je overený), `28` 5× (Tím2 celkový počet gólov – typ trhu nie je overený), `102` 3× (Počet gólov (vrátane predĺženia a nájazdov) – počet gólov vrátane predĺženia a nájazdov: či sa nájazdový gól počíta do počtu HP nedoložuje), `105` 3× (1. tretina – výsledok tretiny: HP čl. 8 písm. I.d menuje len „1. polčas“ – tretina/štvrtina/set v texte nedoložené), `110` 3× (1. tretina - Obaja dajú gól – obaja dajú gól v tretine: HP vyhodnotenie nedefinuje (ako typ 36)), `112` 3× (1. tretina - Stávka bez remízy – stávka bez remízy v tretine: HP vyhodnotenie nedefinuje (ako typ 21)), `116` 3× (1. tretina - Nepár/Pár (počet gólov) – typ trhu nie je overený), `117` 3× (1. tretina - Dvojtip – dvojtip v tretine: HP vyhodnotenie nedefinuje (ako typ 20)), `430` 3× (1. tretina - Toronto Marlies počet gólov – počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)), `431` 3× (1. tretina - Rochester Americans počet gólov – počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)), `438` 3× (2. tretina - Toronto Marlies počet gólov – počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)), `439` 3× (2. tretina - Rochester Americans počet gólov – počet gólov tímu v tretine: ako typ 105 (tretina nedoložená))
+
+### probe_ext_3966550.json.gz
+
+- Športy (natívny → scanner): `Futbal` → soccer
+- Kľúče trhov v arbitráži: `totals` 7, `ah` 5, `1h_totals` 3, `2h_totals` 3, `away_totals` 3, `home_totals` 3, `1h_h2h` 1, `2h_h2h` 1, `away_1h_totals` 1, `away_2h_totals` 1, `h2h` 1, `home_1h_totals` 1, `home_2h_totals` 1
+- Vyradené zápasy: –
+- Vyradené trhy: `unclassified` 41
+- Trhy bez sémantiky: 41 typov; najčastejšie (typ, počet, príklad – dôvod): `118` 1× (Deportes Concepcion vyhrá oba polčasy – typ trhu nie je overený), `20` 1× (Dvojtip – dvojtip (10/12/02): herný plán SYNOTtip vyhodnotenie nedefinuje), `21` 1× (Stávka bez remízy – stávka bez remízy (1/2): herný plán menuje (čl. 8 písm. I.d), vyhodnotenie nedefinuje), `252` 1× (2. polčas - 1. gól – typ trhu nie je overený), `253` 1× (Deportes Concepcion zvíťazí alebo nad 2.5 gólu v zápase – typ trhu nie je overený), `254` 1× (Deportes Concepcion zvíťazí alebo pod 2.5 gólu v zápase – typ trhu nie je overený), `255` 1× (Remíza alebo nad 2.5 gólu v zápase – typ trhu nie je overený), `256` 1× (Remíza alebo pod 2.5 gólu v zápase – typ trhu nie je overený), `257` 1× (Universidad de Chile zvíťazí alebo nad 2.5 gólu v zápase – typ trhu nie je overený), `258` 1× (Universidad de Chile zvíťazí alebo pod 2.5 gólu v zápase – typ trhu nie je overený), `259` 1× (Deportes Concepcion zvíťazí alebo obaja dajú gól – typ trhu nie je overený), `260` 1× (Remíza alebo obaja dajú gól – typ trhu nie je overený)
+
+### probe_ext_3990278.json.gz
+
+- Športy (natívny → scanner): `Basketbal` → basketball
+- Kľúče trhov v arbitráži: `pts_ah` 5, `h2h` 1, `h2h_regtime` 1
+- Vyradené zápasy: –
+- Vyradené trhy: `unclassified` 58
+- Trhy bez sémantiky: 26 typov; najčastejšie (typ, počet, príklad – dôvod): `183` 9× (Počet bodov (vrátane predĺženia) – počet bodov vrátane predĺženia: rozsah z názvu, ale klauzula HP o počítaní bodov predĺženia nedoložená), `184` 3× (SL Benfica B počet bodov (vrátane predĺženia) – počet bodov tímu vrátane predĺženia: ako typ 183), `185` 3× (SC Lusitania počet bodov (vrátane predĺženia) – počet bodov tímu vrátane predĺženia: ako typ 183), `189` 3× (1. štvrtina - Handicap – handicap štvrtiny: ako typ 187 (štvrtina nedoložená)), `194` 3× (1. štvrtina - SL Benfica B počet bodov – počet bodov tímu vo štvrtine: ako typ 187 (štvrtina nedoložená)), `195` 3× (1. štvrtina - SC Lusitania počet bodov – počet bodov tímu vo štvrtine: ako typ 187 (štvrtina nedoložená)), `243` 3× (1. štvrtina - Počet bodov – počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)), `68` 3× (1. polčas - Handicap – typ trhu nie je overený), `69` 3× (1. polčas - Počet bodov – typ trhu nie je overený), `70` 3× (1. polčas - Tím1 počet bodov – typ trhu nie je overený), `71` 3× (1. polčas - Tím2 počet bodov – typ trhu nie je overený), `85` 3× (2. polčas - Handicap – typ trhu nie je overený)
+
+### probe_ext_3993929.json.gz
+
+- Športy (natívny → scanner): `Tenis` → tennis
+- Kľúče trhov v arbitráži: `h2h` 1
+- Vyradené zápasy: –
+- Vyradené trhy: `unclassified` 11
+- Trhy bez sémantiky: 11 typov; najčastejšie (typ, počet, príklad – dôvod): `10` 1× (Bataljin, Lawrence vyhrá set – typ trhu nie je overený), `11` 1× (Becerra Otarola, Ignacio Antonio vyhrá set – typ trhu nie je overený), `12` 1× (1. set a zápas – typ trhu nie je overený), `170` 1× (Bataljin, Lawrence počet gemov – počet gemov hráča: HP hráčske trhy nedefinuje), `171` 1× (Becerra Otarola, Ignacio Antonio počet gemov – počet gemov hráča: HP hráčske trhy nedefinuje), `174` 1× (Gemy - Nepár/Pár – typ trhu nie je overený), `3` 1× (Gemy - Handicap – gemy - handicap (tenis): klauzula HP o gemoch nedoložená), `350` 1× (Počet setov – počet setov: klauzula HP o setoch nedoložená), `4` 1× (Celkový počet gemov – celkový počet gemov (tenis): klauzula HP o gemoch nedoložená), `5` 1× (Presný výsledok – typ trhu nie je overený), `6` 1× (1. set - Víťaz – víťaz setu: HP čl. 8 písm. I.d menuje len polčas – set v texte nedoložený)
 
 ## Dôkazy úplnosti
 
@@ -75,8 +114,8 @@ Klasifikované (podľa herného plánu SYNOTtip 2026, č. 000347/2026 a záznamu
 (Zápas 1/0/2, remíza „0“), 24 (handicap), 25 (celkový počet gólov), 27/28 (tímové gólové totals),
 64 (1. polčas), 69 (góly 1. polčasu) a nové rodiny nižšie; hokej 19/24/25/100; basketbal 19/13/182;
 hádzaná 19/24/25; tenis/volejbal/stolný tenis 2 (víťaz po setoch, 2-way). Celkovo 34 pravidiel
-`(šport, typ)` – v zázname overených 21 futbalových typov / 100 trhov. Neklasifikovaných ostáva
-91 typov (najmä neoverené) – zbierané však bez porovnania, dôvod v `note`.
+`(šport, typ)` – v zázname overených 21 futbalových typov / 100 trhov. Neklasifikované typy sa zbierajú bez porovnania, dôvod v `note` – v historickom
+futbalovom zázname 91 typov, v sonde naprieč športmi desiatky ďalších (tabuľky vyššie).
 
 Nové futbalové rodiny (2026-11-26), každá s dôkazom v `mapping.py` (`evidence` stĺpec pravidla)
 a s testom; čísla sú z tohto záznamu, nie z legacy kódu:
@@ -108,9 +147,31 @@ presný výsledok 45, Safebet 2629, karty 443/445/2465, rohy 209/211/212, bez st
   pre lead, nie implementácia v adaptéri.
 - 47/48/49/50/51/52/57/60/61/62/63/118 „oba polčasy“: potrebuje novú slovnú zásobu (dve obdobia
   v jednom trhu).
-- Iné športy (hokej, basketbal, tenis, volejbal, hádzaná, stolný tenis): v zázname nie je ani jeden
-  trh, takže pravidlá pre ne ostávajú zdedené z natívnej vetvy (19/24/25/100/13/182/2) a ich
-  pokrytie je NEOVERENÉ. Chýba záznam detailu zápasu každého športu (GetWebStandardEventExt).
+- Iné športy – rozbor Wave 2B (5. 12. 2026) na sondových detailoch hokeja/futbalu/basketbalu/tenisu
+  (`tests_wave2b_mapping`): NIČ nové sa neklasifikuje, lebo text herného plánu nie je k dispozícii
+  a cenová konzistencia nie je dôkaz vyhodnotenia. Konkrétne zistenia na produkčných trhoch:
+  - hokej tímové totals 27/28 (10 trhov v sonde): orientácia strán sa nezhoduje s futbalom – „Tím1/Tím2“
+    v názve výsledku sedí na „Tím1“/„Tím2“ z názvu trhu, ale bez klauzuly HP o stranách tímových totals
+    v hokeji nie je doložené, či je Tím1 domáci ako vo futbale → ostáva neoverené.
+  - hokej 101/102 „vrátane predĺženia a nájazdov“: či sa nájazdový gól počíta do náskoku/počtu
+    HP nedoložuje (Tipos ho oceňuje ako pol gólu – prenášať sa nedá).
+  - hokej tretiny 105/107/108/109/113/114/115/430/431/438/439/441/442 a basketbal štvrtiny/polčasy
+    187/189–195/243/244/245/427/2370/2372, tenis/volejbal/stolný tenis sety/gemy/body
+    3/4/6/7/9/175/196/197/265/266/277/279/280/350: HP čl. 8 písm. I.d v zistenej podobe menuje
+    výslovne len „1. polčas“ – či formulácia pokrýva tretiny/štvrtiny/sety a či sa do nich počíta
+    nadstavenie/predĺženie, v texte nedoložené.
+  - basketbal OT totals 183/184/185: rozsah (predĺženie) z názvu, ale klauzula HP o počítaní bodov
+    predĺženia do súčtov nedoložená (E_OT sa používa len pre víťazov a handicap, nie pre totals).
+  - dvojtip/stávka bez remízy v častiach 66/67/82/83/112/117/188 a BTTS v častiach 74/94/110:
+    dedukcia „základný trh je neoverený ⇒ časť tiež“; dôvod v `KNOWN_UNMAPPED`.
+  - kombinácie s BTTS 42/43/77/247/57: engine `combo_parts` nepozná časť „obaja dajú gól“;
+    návrh pre lead (nie implementácia v adaptéri).
+  - margin/rozpätie/presné počty 23/29/32/72/92: klauzula HP o intervalových trhoch nedoložená.
+  - volejbal/hádzaná/stolný tenis: v sonde bez detailov – trhy existujúce len pre ne ostávajú
+    zdedené z natívnej vetvy (hádzaná 19/24/25, volejbal/stolný tenis 2) s neovereným pokrytím.
+  Združená natívna evidencia neklasifikovaných trhov ide cez `mapping.market_review_evidence` do
+  zdieľanej Review Queue (kategória `market_classification`) – pripravené pre rozhodnutie operátora
+  alebo doplnenie textu HP.
 - Nové športy (29. 11. 2026): pravidlá marketov sa nepridávajú – settlement by nemal dôkaz.
   Pozri „Športy scannera: 8 z 24“ nižšie.
 

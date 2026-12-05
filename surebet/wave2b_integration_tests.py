@@ -436,11 +436,16 @@ def test_2_incorrect_match_and_review_queue_and_xlsx_roundtrip():
                                 "bookmaker": "Stake", "package": {"market_review": [
                                     {"sport": "soccer", "type_id": "extra", "name": "Strely", "count": 2}
                                 ]}}}})},
+                        {"name": "gateway", "reachable": True, "summary": {"sites": {
+                            "synottip": {"package": {"market_review": [
+                                {"sport": "Hokej", "type_id": "102", "reason": "shootout_settlement_unknown"}
+                            ]}}
+                        }}},
                     ]}
                     n_synced = sync_ops_review_evidence(ops_snap, rq, now=now)
                     assert n_synced == 4
                     mc = rq.list_proposals(category="market_classification")
-                    assert {r["bookmaker"] for r in mc} == {"fortuna", "nike", "tipos", "stake"}
+                    assert {r["bookmaker"] for r in mc} == {"fortuna", "nike", "tipos", "stake", "synottip"}
 
                     # 2E: XLSX export -> rozhodnutie operátora -> preview -> apply (idempotentné + audit)
                     code, xlsx_bytes, _ = _http_json(f"{base}/api/review/export.xlsx?status=pending")

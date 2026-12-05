@@ -57,7 +57,14 @@ def prematch_fixture(*, complete: bool = True) -> Fixture:
 def recorded() -> list[tuple[str, list[Fixture]]]:
     """[(názov záznamu, [contract.Fixture])] pre KAŽDÝ záznam so zápasmi a trhmi – bez siete a hodín.
     Číta to `python -m surebet.ingestion evidence synottip` (tabuľky do COVERAGE.md)."""
-    return [(f"{PREMATCH}.json.gz", [prematch_fixture()])]
+    out = [(f"{PREMATCH}.json.gz", [prematch_fixture()])]
+    for probe, sport in (("probe_ext_3906268", "Hokej"), ("probe_ext_3966550", "Futbal"),
+                         ("probe_ext_3990278", "Basketbal"), ("probe_ext_3993929", "Tenis")):
+        rec = load(probe)
+        (path, event), = walk(decode(rec["response"], "Ext")["Event"]["EventTree"])
+        out.append((f"{probe}.json.gz", [mapping.prematch(sport, path, event, confirmed_at=rec["t"],
+                                                          max_age=CAPTURE_MAX_AGE, complete=True)]))
+    return out
 
 
 def test_recorded_statistics_ref_reaches_native_event():
@@ -202,7 +209,11 @@ def _filtered_page(rv: str, *, start_ms: int, end_ms: int, at: float, skip: int 
 
 
 # ------------------------------------------------------------------------------------------ mapovanie
-RECORDED = {PREMATCH: (1, 194, 754)}
+RECORDED = {PREMATCH: (1, 194, 754),
+            "probe_ext_3906268": (1, 74, 202),      # hokej, detail produkčnej sondy 29. 11. 2026
+            "probe_ext_3966550": (1, 72, 185),      # futbal
+            "probe_ext_3990278": (1, 65, 141),      # basketbal
+            "probe_ext_3993929": (1, 12, 28)}       # tenis
 
 
 def _raw_counts(name: str) -> tuple[int, int, int]:
@@ -535,7 +546,8 @@ def test_cdp_source_plan_and_resync():
     src.accept(_item("/WebServices/Api/SportsBettingService.svc/GetWebStandardEventExt",
                      {"EventID": 3925289}, rec["response"]["ReturnValue"]))
     plan = src.plan(rec["t"], [])
-    assert plan == {"wanted": ["3925289"], "hot": ["3925289"]}
+    assert plan["wanted"] == ["3925289"] and plan["hot"] == ["3925289"]
+    assert plan["freshness_mode"] == "legacy" and plan["candidate_ttl_sec"] == 360.0  # wave2b dôkazy v pláne
     src.resync(SOURCE)
     batch = src.collect()[0]
     assert batch.kind == "snapshot" and batch.epoch == src._builder.epoch
@@ -553,13 +565,13 @@ def test_cdp_source_prunes_finished_match_and_not_planned():
     assert src.accept(_item(url, {"EventID": 3925289}, rv, at=now[0])) is None
     snapshot, = src.collect()
     assert snapshot.kind == "snapshot" and [f.id for f in snapshot.fixtures] == ["3925289"]
-    assert src.plan(now[0], []) == {"wanted": ["3925289"], "hot": ["3925289"]}
-    assert src.plan(start + 3600.0, []) == {"wanted": [], "hot": []}      # začatý zápas sa neplánuje
+    assert src.plan(now[0], [])["wanted"] == ["3925289"]
+    assert src.plan(start + 3600.0, [])["wanted"] == []      # začatý zápas sa neplánuje
     now[0] = start + 10 * 3600.0                    # capture 10 h po štarte posunie horizont prunovania
     assert src.accept(_item(url, {"EventID": 3925289}, rv, at=now[0])) is None
     delta, = src.collect()
     assert delta.kind == "delta" and delta.removed == ("3925289",) and not delta.fixtures
-    assert src.plan(now[0], []) == {"wanted": [], "hot": []}
+    assert src.plan(now[0], [])["wanted"] == [] and src.plan(now[0], [])["hot"] == []
 
 
 def test_cdp_source_list_snapshot_schema():
@@ -588,7 +600,8 @@ def test_cdp_source_paged_pass_completes_and_removes_missing():
     # nová dávka bez 102 a 103: tie sa odstránia (builder z nich spraví `removed`), 101 ostane
     assert src.accept(page_item(list_page([101], 1), skip=0, top=2, page=0, pass_=8, at=t + 10)) is None
     delta, = src.collect()
-    assert delta.kind == "delta" and sorted(delta.removed) == ["102", "103"] and not delta.fixtures
+    assert delta.kind == "delta" and sorted(delta.removed) == ["102", "103"]
+    assert [f.id for f in delta.fixtures] == ["101"]  # wave2b: 101 ide telom – re-observácia posúva per-market časy
     assert src.status()["fixtures"] == 1 and "101" in src._fixtures
     # ukončenie podľa deklarovaného počtu (Skip dosiahol UnpaginatedEventCount) – nie je to krátka stránka
     assert src.accept(page_item(list_page([101, 102], 2), skip=0, top=2, page=0, pass_=9, at=t + 20)) is None
@@ -874,7 +887,7 @@ def test_cdp_source_list_never_drops_detail_markets():
     assert full.complete and len(full.markets) == 194
     outside = next(m for m in full.markets if m.type_id == "2629")      # typ, ktorý zoznam s GameIds nežiada
     overlap = next(m for m in full.markets if m.type_id == "19")
-    assert (outside.observed_at, overlap.observed_at) == (t, t) and outside.confirmed_at is None
+    assert (outside.observed_at, overlap.observed_at) == (t, t) and outside.confirmed_at == t  # wave2b: materiálny čas z detailu
     rv = list_page([], 1, games=[19], bodies=[event_types({"19"})])
     assert src.accept(page_item(rv, skip=0, top=4, page=0, pass_=2, at=t + 30, games=[19])) is None
     fx = src._fixtures["3925289"]
@@ -882,19 +895,24 @@ def test_cdp_source_list_never_drops_detail_markets():
     kept = next(m for m in fx.markets if m.id == outside.id)
     assert (kept.observed_at, kept.confirmed_at) == (t, t) and any(s.price and s.price > 1 for s in kept.selections)
     refreshed = next(m for m in fx.markets if m.id == overlap.id)
-    assert (refreshed.observed_at, refreshed.confirmed_at) == (t + 30, None)      # obnoví sa samostatne
+    assert (refreshed.observed_at, refreshed.confirmed_at) == (t + 30, t + 30)  # wave2b: per-market čas materiálny vždy
     gaps = src.collect()[0].coverage.gaps
     assert any("nepotvrdil zoznam" in g for g in gaps), gaps
     # rovnaký užší zoznam znova: obsah sa nezmenil -> fixture sa neposiela znova, len sa potvrdí
     assert src.accept(page_item(rv, skip=0, top=4, page=0, pass_=2, at=t + 60, games=[19])) is None
     delta, = src.collect()
-    assert not delta.fixtures and ("3925289", t + 60) in delta.confirmed
+    # wave2b: per-market časy sú obsah (BatchBuilder vyníma z tokenu len Fixture.confirmed_at): re-observácia
+    # trhu musí propagovať čerstvejší čas k consumerom (bridge expiruje per-market), takže sa posiela telo.
+    redelivered, = delta.fixtures
+    assert redelivered.confirmed_at == t + 60
+    assert next(m for m in redelivered.markets if m.id == overlap.id).confirmed_at == t + 60
+    assert next(m for m in redelivered.markets if m.id == outside.id).confirmed_at == t  # mimo filtra sa neobnovilo
     # Úplný, cenovo nezmenený detail po dvoch zoznamoch musí potvrdiť aj dlho držaný trh.
     assert src.accept(_item(ext, {"EventID": 3925289}, rec["response"]["ReturnValue"], at=t + 90)) is None
     delta, = src.collect()
     restored, = delta.fixtures
     assert restored.confirmed_at == t + 90
-    assert next(m for m in restored.markets if m.id == outside.id).confirmed_at is None
+    assert next(m for m in restored.markets if m.id == outside.id).confirmed_at == t + 90
 
 
 def test_cdp_source_exact_closing_count_and_stale_pass():
@@ -983,7 +1001,9 @@ def test_cdp_source_full_list_proves_complete_and_replaces_markets():
     assert src.accept(page_item(list_page([], 1, bodies=[_declare(without, 194 - len(gone))]), skip=0, top=4,
                                 page=0, pass_=4, at=t + 90, games=[19])) is None
     delta, = src.collect()
-    assert not delta.fixtures and ("3925289", t + 90) in delta.confirmed
+    # wave2b: rovnaké kurzy, ale novšia re-observácia posúva per-market časy -> telo zápasu, nie len potvrdenie
+    redelivered2, = delta.fixtures
+    assert redelivered2.confirmed_at == t + 90
 
 
 def test_cdp_source_running_pass_keeps_last_complete_coverage():

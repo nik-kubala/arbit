@@ -16,5 +16,6 @@
   "nike_rate_window_sec": 900,
   "doxx_rps": 1,
   "stake_rps": 1,
-  "synottip_rps": 1
+  "synottip_rps": 1,
+  "synottip_hard_max_rps": 10
 }

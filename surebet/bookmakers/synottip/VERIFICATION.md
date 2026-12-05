@@ -199,3 +199,56 @@ Samostatný localhost HTTP smoke: plné kolo s dvoma zápasmi; dve filtrované s
 počet na tri až po druhej stránke a nezmenili čas mimo okna; ďalšie plné kolo vzdialený
 zápas odstránilo. Samostatný Chrome test Tipos padá na rovnakom asserte „žiadne iné
 adresy“ aj na produkčnom základe `6776d710485e`; zmena F2 ho nemení.
+
+## Wave 2B – pasívny vstup a spoločný kontrakt (5. 12. 2026)
+
+Na štyroch uložených detailoch zo štyroch športov brána prijala 4/4 odpovedí. Po `pump()` vrátil `OddsStore` 4 zápasy, 223 trhov a 556 výberov. Z toho istého statusu prešiel súhrn Inspectora do SQLite (13 návrhov klasifikácie) a do exportu XLSX. Piaty, starší futbalový detail overuje ďalších 194 trhov a 754 výberov. Počty patria nahrávkam, nie dnešnej ponuke.
+
+Na `proxmox2` boli pri kontrole v aktívnej konfigurácii iba stránky Niké. Stav SYNOTtipu: `silent`, `accepted=0`, `last_accept_at=null`, bez počítadiel prenosu. Preto neuvádzame odhad pokrytia, expirácie, req/s, GB/h, spotreby procesu ani úspešnosti revalidácie. Žiadny dopyt na stávkovku ani skúška náhradnej trasy.
+
+### Regresia kadencie F2: ktorých zápasov sa týkala
+
+`python -m surebet.bookmakers.synottip.cadence_audit CAPTURE_DIRECTORY` číta iba lokálny záznam. Na 899 odpovediach `synottip-bandwidth-20261201/cdp/run1` výpočet reprodukoval historické p95 intervalu medzi pozorovaniami zápasu:
+
+| Horizont pri prvom pozorovaní | Zápasy | Plné kolá | Model F2 |
+|---|---:|---:|---:|
+| <24 h | 748 | 52,39 s | 52,39 s |
+| 1–3 dni | 428 | 52,52 s | 52,52 s |
+| ≥3 dni | 800 | 52,39 s | 135,03 s |
+
+Príčinou je definícia pôvodného modelu: vo vzdialenej skupine počíta rozdiel dvoch intervalov namiesto jedného, vrátane už dlhších medzier. Nie je to dôkaz vyčerpaného regulátora. Zo vzdialených zápasov bolo 527 futbalových, 64 šípok a 54 boxu. Aspoň raz sa na nich objavilo 203 natívnych typov: 19 na 554 zápasoch, 20 a 21 na 527, 25 na 502. Skript vypíše aj presné natívne ID. Prítomnosť typu na zápase nedokazuje rovnaký interval každej čiary ani zmenu ceny. Tieto percentily **nie sú vekom trhu** v čase použitia.
+
+Štyri uložené `Ext` odpovede cielia presne jeden `EventID`. Base64 pole `ReturnValue` má 2 840–15 120 B, t. j. 2 130–11 339 B samotného protobuf, nie účtovaný prenos HTTP. Medián lokálneho CPU pre kopírovanie dekódovanej obálky, dekódovanie protobuf a mapovanie bol na štyroch detailoch 0,15–0,91 ms (25 opakovaní, Python 3.11). Nejde o latenciu servera. `GameIds` v zozname filtruje **typy trhov**, nie zápasy. V týchto detailoch nie je filter trhu ani výberu.
+
+### Rovnaký vstup a rozpočet: A/B/C (offline)
+
+Prvé úplne dostránkované kolo každej z 26 kategórií bolo zmrazené. Každý variant dostal **2 100 slotov za 2 100 s** (1 req/s), zahrievanie 300 s, potom vzorku veku každých 5 s. Zápasy po štarte sa neobnovujú. Model nepredstiera nové historické ceny: simuluje okamžitú odpoveď a opätovné potvrdenie trhov statickej ponuky. B strieda úplné a 72-hodinové kolo len pre 22 kategórií bez zamietnutej projekcie v uloženom validačnom reporte; nejde o emulátor produkčnej latencie, chýb ani regulátora. C má každý piaty slot dostupný na detail; inak pokračuje v plnom kole. Do výberu vstupuje len časovo platná potvrdená identita s kompatibilnou rodinou a klasifikovaným trhom. O poradí rozhoduje spoločný plánovač podľa veku, cieľového intervalu a kandidáta. Nepoužívame nový matcher.
+
+S časom tohto záznamu nemáme zosúladený historický `surebet-overlap/1`. **Osem prioritných ID je hypotetická záťaž** v spoločnom formáte. `--overlap FILE` umožní použiť skutočnú uloženú snímku. Údaje z 29. novembra neprehlasujeme za dôkaz identity 1. decembra. Počas A/B/C neboli požiadavky od arbitrážnych kandidátov, aby bol rozpočet porovnateľný; obsluha kandidátov sa testuje samostatne.
+
+| Metrika | A: plné | B: F2 | C: plné + detail |
+|---|---:|---:|---:|
+| Pridelenie slotov | 2 100 plných | 1 285 plných + 815 filtrovaných | 1 683 plných + 417 detailov |
+| Vek všetkých trhov p50/90/95/99 (s) | 19/34/36/37 | 24/57/64/69 | 24/43/45/47 |
+| Vek prioritných p50/90/95/99 (s) | 19/34/36/37 | 25/59/65/69 | 15/38/43/47 |
+| Vek neprioritných p95 (s) | 36 | 64 | 45 |
+| Vek klasifikovaných p95 (s) | 36 | 65 | 45 |
+| Interval všetkých trhov p50/90/95 (s) | 38/38/38 | 38/71/71 | 47/48/48 |
+| Odhad MB/h (desiatkové) | 3 384 | 2 579 | 2 733 |
+| CPU simulácie po načítaní (s) | 0,37 | 0,35 | 0,34 |
+
+| Horizont | A: p95 vek / interval (s) | B | C |
+|---|---:|---:|---:|
+| <24 h | 36 / 38 | 34 / 38 | 45 / 48 |
+| 1–3 dni | 36 / 38 | 33 / 38 | 45 / 48 |
+| ≥3 dni | 36 / 38 | 67 / 71 | 45 / 48 |
+
+Všetky tri stratégie dosiahli tú istú zaznamenanú ponuku: 1 957 zápasov, 136 191 trhov, 496 931 výberov, 51 680 trhov so sémantikou. Pri 42 zápasoch počet trhov nebol potvrdený zhodou s `DetailCount`; úplnosť celého webu netvrdíme. Klasifikovaný trh nie je automaticky publikovateľná arbitráž. Po zahriatí 0 % pozorovaní trhu po TTL 300 s vo všetkých troch modeloch. Najmenej 44 kompletných kôl každej kategórie pri C. Prenos filtrovaných strán a detailov je odhad (podiel veľkosti udalostí), nie zachytené bajty týchto hypotetických odpovedí. Peak RSS celého replayu na macOS 331 MiB, nie spotreba zberača v produkcii.
+
+**Rozhodnutie:** C znižuje prioritný p95 oproti F2 (65 → 43 s) aj vzdialený interval, ale za vyšší prenos; oproti A je prioritný p95 horší (36 → 43 s) a oproti F2 sú blízke zápasy pomalšie. Nepovýšiť C na predvolenú stratégiu; chýba overený prekryv z tej istej epochy, dynamická ponuka a doba obsluhy na povolenom vstupe. Žiadne nasadenie.
+
+Reprodukcia: `python -m surebet.bookmakers.synottip.budget_replay "$RUN" --validated "$EVIDENCE/f2-retained-category-check.json"`, kde `EVIDENCE` je adresár `synottip-bandwidth-20261201` a `RUN="$EVIDENCE/cdp/run1"`.
+
+**C4 (iba offline).** `node tools/bet365-cdp/synottip-replay-slots.mjs` vygeneruje sloty cez spoločný AdaptiveRate s virtuálnymi hodinami. `python -m surebet.bookmakers.synottip.revalidation_replay --slots-file SLOTS.json` spotrebuje tie isté sloty; nevytvára druhý regulátor. Rezerva v demonštračnom scenári je 50 %, nevyužitá časť je k dispozícii druhej vrstve. Z 30 slotov bolo 21 pre pozadie, 1 pre detail a 8 bez práce. Dvaja čakatelia na trh `478806894` zdieľali jeden detail: čerstvé pozorovanie potvrdilo výber dlhšiemu po 2,667 s, krátky skončil po 1,200 s bez potvrdenia. Toto nie je prepočet ani potvrdenie viacnohej arbitráže. Aktívny transport nie je zapojený a produkčná C4 ostáva pasívna. Na skutočný cutover treba povolený dátový vstup, časovo zosúladené signály prekryvu a overenie celého prepočtu Scannerom.
+
+Samostatný offline test posiela požiadavku z `ArbRevalidator` do replayu a nechá Inspector znovu načítať všetky tri výbery 1X2. Pri kurzoch 3,30 / 3 / 3 potvrdil +3,125 %, pri 2,40 / 3 / 3 zamietol −7,692 %. ID pochádzajú zo záznamu, druhá stávkovka a ceny sú simulované. Test odhalil aj neexistujúce volanie politiky pri prepočte zo záznamu bez objektu `Surebet`; používa sa existujúci `high_profit_threshold_pct`.

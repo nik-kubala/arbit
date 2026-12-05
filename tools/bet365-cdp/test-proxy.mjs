@@ -84,6 +84,25 @@ admitted = true;
 await authEvents['Fetch.requestPaused']({requestId: 'api'});
 assert.deepEqual(authSent.at(-1), {method: 'Fetch.continueRequest', params: {requestId: 'api'}});
 
+// 4b. Regresia úniku: basic auth challenge samotného webu (source 'Server') NESMIE dostať proxy údaje – len CancelAuth.
+await authEvents['Fetch.authRequired']({requestId: 'r2', authChallenge: {source: 'Server'}});
+assert.equal(authSent[2].method, 'Fetch.continueWithAuth');
+assert.equal(authSent[2].params.authChallengeResponse.response, 'CancelAuth');
+assert.equal('username' in authSent[2].params.authChallengeResponse, false);
+assert.equal('password' in authSent[2].params.authChallengeResponse, false);
+assert.equal(JSON.stringify(authSent[2]).includes('super_secret_pw'), false);
+assert.equal(JSON.stringify(authSent[2]).includes('u_nike'), false);
+
+// 4c. Fail-closed: neznámy/chýbajúci zdroj challenge údaje tiež nedostane.
+await authEvents['Fetch.authRequired']({requestId: 'r3'});
+assert.equal(authSent[3].params.authChallengeResponse.response, 'CancelAuth');
+assert.equal('username' in authSent[3].params.authChallengeResponse, false);
+
+// 4d. Aj po zrušených challengoch musí proxy challenge údaje poslať správne (stav sa nekazí).
+await authEvents['Fetch.authRequired']({requestId: 'r4', authChallenge: {source: 'Proxy'}});
+assert.equal(authSent[4].params.authChallengeResponse.response, 'ProvideCredentials');
+assert.equal(authSent[4].params.authChallengeResponse.username, 'u_nike');
+
 // 5. Redigovanie
 assert.equal(redactProxyText('http://u_nike:super_secret_pw@127.0.0.1:8888').includes('super_secret_pw'), false);
 // 6. Stake Wave 2B: per-book rozlíšenie aj pre stake; chýbajúce tajomstvo -> fail-closed blocked, nie direct

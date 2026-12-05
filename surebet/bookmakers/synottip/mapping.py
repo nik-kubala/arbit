@@ -156,7 +156,9 @@ RULES: dict[tuple[str, str], Rule] = {
     ("Volejbal", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope="na"),
     ("Stolný tenis", "2"): _r(WINNER, 2, f"{E_2WAY}; víťaz zápasu po setoch", "víťaz zápasu", _12, scope="na"),
 }
-# Typy, ktoré poznáme, ale zámerne neklasifikujeme – dôvod sa objaví v prehľade pokrytia.
+# Typy, ktoré poznáme, ale zámerne neklasifikujeme – dôvod sa objaví v prehľade pokrytia a v Review Queue.
+# Wave 2B zásada: sémantika len z písomného pravidla vyhodnotenia v HP SYNOTtip 2026. Zhoda cien/názvov
+# s inou stávkovkou ani cenová konzistencia voči inému trhu nie sú dôkaz vyhodnotenia.
 KNOWN_UNMAPPED: dict[str, str] = {
     "20": "dvojtip (10/12/02): herný plán SYNOTtip vyhodnotenie nedefinuje",
     "21": "stávka bez remízy (1/2): herný plán menuje (čl. 8 písm. I.d), vyhodnotenie nedefinuje",
@@ -179,6 +181,73 @@ KNOWN_UNMAPPED: dict[str, str] = {
     "249": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "482": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
     "483": "kombinácia s dvojtipom – scanner dvojtip v súčine výsledkov neporovnáva",
+    # Wave 2B (5. 12. 2026) – doložené v produkčnej sonde probe1, bez písomného pravidla HP:
+    "67": "stávka bez remízy v časti zápasu: HP vyhodnotenie nedefinuje (ako typ 21)",
+    "83": "stávka bez remízy v časti zápasu: HP vyhodnotenie nedefinuje (ako typ 21)",
+    "112": "stávka bez remízy v tretine: HP vyhodnotenie nedefinuje (ako typ 21)",
+    "117": "dvojtip v tretine: HP vyhodnotenie nedefinuje (ako typ 20)",
+    "188": "stávka bez remízy vo štvrtine: HP vyhodnotenie nedefinuje (ako typ 21)",
+    "74": "obaja dajú gól v 1. polčase: HP vyhodnotenie nedefinuje (ako typ 36)",
+    "94": "obaja dajú gól v 2. polčase: HP vyhodnotenie nedefinuje (ako typ 36)",
+    "110": "obaja dajú gól v tretine: HP vyhodnotenie nedefinuje (ako typ 36)",
+    "101": "handicap vrátane predĺženia a nájazdov: či sa nájazdový gól počíta do náskoku HP nedoložuje",
+    "102": "počet gólov vrátane predĺženia a nájazdov: či sa nájazdový gól počíta do počtu HP nedoložuje",
+    "105": "výsledok tretiny: HP čl. 8 písm. I.d menuje len „1. polčas“ – tretina/štvrtina/set v texte nedoložené",
+    "187": "výsledok štvrtiny: HP čl. 8 písm. I.d menuje len „1. polčas“ – štvrtina v texte nedoložená",
+    "183": "počet bodov vrátane predĺženia: rozsah z názvu, ale klauzula HP o počítaní bodov predĺženia nedoložená",
+    "184": "počet bodov tímu vrátane predĺženia: ako typ 183",
+    "185": "počet bodov tímu vrátane predĺženia: ako typ 183",
+    "23": "víťazný rozdiel (intervaly): klauzula HP o rozdielových/intervalových trhoch nedoložená",
+    "29": "presný počet gólov (intervaly): klauzula HP o intervalových trhoch nedoložená",
+    "32": "rozpätie gólov (intervaly): klauzula HP o intervalových trhoch nedoložená",
+    "55": "multigóly: pásma sa prekrývajú (1-2, 1-3, 2-3…) – nie sú rozkladom jedného počtu, scanner neporovnáva",
+    "72": "presný počet gólov v polčase (intervaly): ako typ 29",
+    "92": "presný počet gólov v polčase (intervaly): ako typ 29",
+    "42": "výsledok a obaja dajú gól: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
+    "43": "počet gólov a obaja dajú gól: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
+    "77": "výsledok a obaja dajú gól v časti: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
+    "247": "výsledok a obaja dajú gól v časti: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
+    "57": "obaja dajú gól v oboch polčasoch: kombinácia s BTTS, jeho vyhodnotenie HP nedefinuje",
+    "3": "gemy - handicap (tenis): klauzula HP o gemoch nedoložená",
+    "4": "celkový počet gemov (tenis): klauzula HP o gemoch nedoložená",
+    "6": "víťaz setu: HP čl. 8 písm. I.d menuje len polčas – set v texte nedoložený",
+    "7": "počet gemov v sete: ako typ 6 a 4",
+    "9": "sety - handicap: klauzula HP o setoch nedoložená",
+    "196": "body - handicap (volejbal/stolný tenis): klauzula HP o bodoch/setoch nedoložená",
+    "197": "celkový počet bodov: klauzula HP o bodoch volejbalu/stolného tenisu nedoložená",
+    "265": "handicap bodov v sete: ako typ 6 a 196",
+    "266": "počet bodov v sete: ako typ 6 a 197",
+    "277": "víťaz setu (stolný tenis): ako typ 6",
+    "279": "handicap bodov v sete (stolný tenis): ako typ 265",
+    "280": "počet bodov v sete (stolný tenis): ako typ 266",
+    "350": "počet setov: klauzula HP o setoch nedoložená",
+    "170": "počet gemov hráča: HP hráčske trhy nedefinuje",
+    "171": "počet gemov hráča: HP hráčske trhy nedefinuje",
+    "430": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
+    "431": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
+    "438": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
+    "439": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
+    "441": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
+    "442": "počet gólov tímu v tretine: ako typ 105 (tretina nedoložená)",
+    "189": "handicap štvrtiny: ako typ 187 (štvrtina nedoložená)",
+    "190": "handicap štvrtiny: ako typ 187 (štvrtina nedoložená)",
+    "191": "handicap štvrtiny: ako typ 187 (štvrtina nedoložená)",
+    "192": "handicap štvrtiny: ako typ 187 (štvrtina nedoložená)",
+    "243": "počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)",
+    "244": "počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)",
+    "245": "počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)",
+    "427": "počet bodov štvrtiny: ako typ 187 (štvrtina nedoložená)",
+    "194": "počet bodov tímu vo štvrtine: ako typ 187 (štvrtina nedoložená)",
+    "195": "počet bodov tímu vo štvrtine: ako typ 187 (štvrtina nedoložená)",
+    "2370": "výsledok a počet bodov štvrtiny: kombinácia nedoložených častí (štvrtina)",
+    "2372": "výsledok a počet bodov polčasu basketbalu: kombinácia; rozsah počtu (riadny čas/s predĺžením) nedoložený",
+    "107": "počet gólov v tretine: ako typ 105 (tretina nedoložená)",
+    "108": "počet gólov v tretine: ako typ 105 (tretina nedoložená)",
+    "109": "počet gólov v tretine: ako typ 105 (tretina nedoložená)",
+    "113": "handicap tretiny: ako typ 105 (tretina nedoložená)",
+    "114": "handicap tretiny: ako typ 105 (tretina nedoložená)",
+    "115": "handicap tretiny: ako typ 105 (tretina nedoložená)",
+    "175": "handicap gemov v sete: ako typ 6 a 3",
 }
 UNVERIFIED = "typ trhu nie je overený"
 
@@ -398,3 +467,59 @@ def live(sport: str, path: tuple[Mapping[str, Any], ...], event: Mapping[str, An
         complete=complete, declared_markets=declared, url=URL_LIVE.format(event.get("ID")), score=score,
         clock=str(event.get("StateName") or "") or None, extra=extra,
         refs=_ref("synottip-live-external", event.get("ExternalID")))
+
+
+_SEGMENT_RE = re.compile(r"^(\d+)\.\s*(tretina|polčas|štvrtina|set|mapa)")    # natívny prefix obdobia v názve typu
+
+
+def market_review_evidence(fixtures: Iterable[Fixture], *, limit: int = 40) -> list[dict]:
+    """Zoskupená natívna evidencia neklasifikovaných trhov pre zdieľanú Review Queue (C10).
+
+    Len trhy s `semantics=None` – review potrebuje natívny kontext (meno typu, labely, ceny,
+    TipID, ID zápasov), nie rozhodnutie. Združuje podľa (šport, natívny typ, dôvod), nie podľa
+    zápasu: jedna skupina na typ, ohraničené vzorky. `period_hint` je len natívny prefix názvu
+    typu (nie klasifikácia)."""
+    groups: dict[tuple[str, str | None, str, str], dict] = {}
+    for fx in fixtures:
+        for m in fx.markets:
+            if m.semantics is not None:
+                continue
+            reason = m.note or UNVERIFIED
+            key = (fx.sport_raw, fx.sport, m.type_id or "", reason)
+            g = groups.get(key)
+            if g is None:
+                seg = _SEGMENT_RE.match(_norm(m.name))
+                g = {
+                    "category": "market_classification",
+                    "bookmaker": "Synottip",
+                    "sport_raw": fx.sport_raw,
+                    "sport": fx.sport,
+                    "type_id": m.type_id,
+                    "period_hint": seg.group(2) if seg else None,
+                    "reason": reason,
+                    "count": 0,
+                    "examples": [],
+                    "sample_names": [],
+                    "sample_selections": [],
+                    "sample_odds": [],
+                    "_fixtures": set(),
+                }
+                groups[key] = g
+            g["count"] += 1
+            g["_fixtures"].add(fx.id)
+            if m.name and m.name not in g["sample_names"] and len(g["sample_names"]) < 3:
+                g["sample_names"].append(m.name)
+            if not g["sample_selections"] and m.selections:
+                g["sample_selections"] = [f"{s.id}:{s.name}" for s in m.selections[:6]]
+                g["sample_odds"] = [s.price for s in m.selections[:6] if s.price is not None]
+            if len(g["examples"]) < 3 and not any(e.get("fixture_id") == fx.id for e in g["examples"]):
+                g["examples"].append({"fixture_id": fx.id, "event": fx.name, "competition": fx.competition,
+                                      "market_id": m.id, "market": m.name})
+    ranked = sorted(groups.values(), key=lambda x: (-x["count"], str(x["sport_raw"]), str(x["type_id"])))[:limit]
+    out = []
+    for g in ranked:
+        row = {k: v for k, v in g.items() if k != "_fixtures"}
+        row["fixture_count"] = len(g["_fixtures"])
+        row["occurrences"] = row["count"]
+        out.append(row)
+    return out
