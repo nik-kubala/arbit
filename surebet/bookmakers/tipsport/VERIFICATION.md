@@ -1,6 +1,10 @@
 # TipsportSK – správa o overení integrácie
 
-Dátum: 24. 11. 2026 · Adaptér: `surebet/bookmakers/tipsport/` · Kontrakt: `surebet-odds/1`
+**Wave 2B – offline overenie, 5. 12. 2026.** Lokálna C4 Gateway + JS + nahraný hádzanársky detail: pre trojicu `8424987/2295367321/2766116577` Gateway vrátila novú testovaciu cenu 2,75; pri neexistujúcom výbere toho istého otvoreného trhu kontrola neuspela. Príkaz: `python -m surebet.bookmakers.tipsport.tests_gateway_wave`. CDP odpoveď je prehraná, Gateway a jej HTTP protokol sú skutočné. Nepotvrdzuje to ostrú publikáciu ani produkčnú dostupnosť zdroja.
+
+`python -m surebet.bookmakers.tipsport.replay_eval surebet/bookmakers/tipsport/fixtures/replay`: v uložených dátach sa dá porovnať v2 ponuka s v3 **detailom**, nie s reálnym v3 **pohľadom**. V dvoch úplných detailoch jedného zápasu sa za 558 s nezmenila cena žiadnej zo 413 spoločných buniek. Zhodné natívne ID nie sú dôkazom zhody cien mimo času pozorovania. Prenesené bajty upstreamu sú neznáme. Neoverené: výkon v3 v produkcii, oprávnenie na nový zber a spoločné publikačné podmienky po koordinovanom zlúčení.
+
+**Historický protokol pred Wave 2B – ďalej už len záznam z 24. 11. 2026.** Odkazy na starý plánovač, limit 1/s, alternatívnu značku a návrhy na spustenie nižšie nepopisujú aktuálnu implementáciu. Aktuálny režim je vypnutý a jeho podmienky popisuje `INTEGRATION.md`.
 
 ## Rozsah a vstupy
 

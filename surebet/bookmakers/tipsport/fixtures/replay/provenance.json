@@ -1,0 +1,76 @@
+{
+  "description": "Pôvod orezaných replay fixtures. Orezanie odstraňuje iba polia bez vplyvu na porovnanie trhov (história formy, médiá, sociálne počítadlá, trackery); tabuľky/boxy/bunky detailu a štruktúra tabs/subTabs/annuals/matches/oppRows/oppsTab ponuky ostali z reálneho záznamu nezmenené.",
+  "rule": "Zdrojové artefakty sú parsed JSON z bridge (nie wire/HAR) – wire bajty nie sú k dispozícii. Žiadne hlavičky, cookies ani relačné údaje sa nikdy nekopírovali.",
+  "trimmed_drop_fields": {
+    "detail_match": [
+      "analyzes",
+      "commentCount",
+      "communityStatsPlaceholder",
+      "eventStatsExpanded",
+      "expertRatingAvailable",
+      "headerImagePrefix",
+      "lastMatchesHome",
+      "lastMatchesVisiting",
+      "lineupType",
+      "mySelectionEventTablesIds",
+      "showMilestones",
+      "ticketArenaTicketsCount",
+      "tracker",
+      "trackerPath"
+    ],
+    "offer_match": [
+      "analyzes",
+      "connectToLiveScore",
+      "eventTableGroups",
+      "eventTables",
+      "hasLineup",
+      "hasStatistics",
+      "icons",
+      "inMySelection",
+      "matchOfferType",
+      "number",
+      "race",
+      "shownSport",
+      "tracker",
+      "tvStation"
+    ],
+    "probe_meta": [
+      "index",
+      "local_http_status",
+      "retry_after",
+      "transport_error"
+    ]
+  },
+  "fixtures": {
+    "detail_control_8485447.trim.json": {
+      "origin": "surebet-scanner-evidence/tipsport-batch-rest-20261116-154531/live-20261116-161239-views/probe-19-control-8485447.json",
+      "captured": "2026-11-16T15:14:19Z (lokálne hodiny meracieho procesu)",
+      "notes": "plný v3 detail 8485447, inLive:false, 40 tabuliek; eventTables ponechané celé"
+    },
+    "detail_probe_8485447_early.trim.json": {
+      "origin": "surebet-scanner-evidence/tipsport-batch-rest-20261116-154531/live-20261116-160152/probe-01-detail-8485447.json",
+      "captured": "2026-11-16T15:04:57Z",
+      "notes": "ten istý zápas o ~558 s skôr; párovanie driftu"
+    },
+    "offer_view_asian_total_25.trim.json": {
+      "origin": "surebet-scanner-evidence/tipsport-batch-rest-20261116-154531/live-20261116-161239-views/probe-09-view-asian_total_25.json",
+      "notes": "v2/offer s matchViewFilters ASIAN_TOTAL_25, súťaž 3108; zápasy orezané na {8478020,8485447,8485448}, prázdne taby/subtaby ponechané. NIE v3/offer."
+    },
+    "offer_default_competition3108.trim.json": {
+      "origin": "surebet-scanner-evidence/tipsport-batch-rest-20261116-154531/live-20261116-160152/probe-06-offer-default.json",
+      "notes": "v2/offer bez filtrov (default tab WINNER_WHOLE_MATCH), súťaž 3108; zápasy orezané rovnako. NIE v3/offer."
+    },
+    "synthetic_v3_offer_shape.json": {
+      "origin": "syntetická konštrukcia podľa tests_cdp.py",
+      "notes": "demonštrácia schémy, NIE dôkaz reálnej v3 odpovede; view prefix SYNTH_"
+    },
+    "synthetic_detail_other_fixture.json": {
+      "origin": "syntetická konštrukcia",
+      "notes": "iný zápas – negatívny test párovania"
+    },
+    "competition_3108_matches.trim.json": {
+      "origin": "surebet-scanner-evidence/tipsport-batch-rest-20261116-154531/live-20261116-160152/probe-05-competition-matches.json",
+      "notes": "GET /rest/offer/v3/competitions/3108/matches – strom data.children[].match, zoznamový riadok na zápas (winner+dvojitá šanca), nie tabuľky. Zápasy orezané na {8478020,8485447,8485448} z 26."
+    }
+  }
+}
