@@ -1,15 +1,37 @@
 # bet365-cdp – automat a CDP zberače
 
-Node program, ktorý ovláda vlastné karty v Chrome s ladiacim portom (Bet365, Niké, DOXXbet, Tipsport, Chance,
+Node program, ktorý ovláda vlastné karty v Chrome s ladiacim portom (Bet365, Niké, DOXXbet, Tipsport,
 Tipos/Synottip, Stake). Každú požiadavku vykoná OTVORENÁ STRÁNKA stávkovky (fetch v jej kontexte), plánuje ich
 tento program. Zásady: len čítanie ponuky, žiadne prihlásenie, tempo so stropom, pri blokácii okamžitá pauza.
 
 - `main.mjs` – spustenie, plán zo servera, odosielanie (`/api/ingest`), heartbeat; `core.mjs`/`cdp.mjs` – Bet365 karty,
-- `nike.mjs` (+ `doxx.mjs`, `fortuna.mjs`), `tipsport.mjs`, `tipos.mjs` (Tipos aj Synottip), `stake.mjs` – zberače; Tipsport prijíma iba vlastné ceny, bez pomocného kanála Chance,
+- `nike.mjs` (+ `doxx.mjs`, `fortuna.mjs`), `tipsport.mjs`, `tipos.mjs` (Tipos aj Synottip), `stake.mjs` – zberače; Tipsport prijíma iba vlastné ceny, bez pomocného kanála.
+  Pomocný kanál Chance sa nezbiera (produkčné 403 odmietnutie): záznam v `MARKER_HOSTS` a atribút `via` ostávajú
+  len pre čitateľnosť historického zákazu – žiadny kolektor ani náhradná cesta sa nespúšťa,
 - `plan.mjs` – spoločné pravidlá plánu (`plan.disabled`), čerstvosť plánu, miestny zákaz, doručenie hlásenia
   a rozpoznanie overovacej stránky,
 - `queue.mjs` – fronta odosielania (413 = príliš veľká dávka sa rozdelí), `test-*.mjs` – offline testy (`node test-flush.mjs`,
   `node test-plan.mjs`).
+
+## Sieťový rozpočet kariet (browser-budget.mjs)
+
+Zdroje s rozpočtom (Niké, DOXXbet, Fortuna, Tipsport, Tipos, Synottip, Stake) majú sieťový permit cez CDP
+`Fetch.requestPaused`: JEDEN `AdaptiveRate` kolektora admittuje **všetky** požiadavky karty od prvej navigácie –
+navigáciu, podzdroje, natívne časovače stránky (pozadie) aj API volania kolektora. Pozadie preto nemôže obísť
+rozpočet zdroja a druhý regulátor sa nepridáva. Kolektor pri `networkPaced` sám nepace-uje (žiadne dvojité
+čakanie); učenie výsledkov (`observe`) ostáva v ňom len pre vlastné požiadavky. Fail-closed pravidlá:
+
+- kolektor musí implementáciu potvrdiť (`this.networkPaced = true`), inak sa karta vôbec neotvorí – bez
+  potvrdenia by tempo čakalo dvakrát alebo by pozadie bežalo nechránené,
+- chyba permitu, chýbajúci regulátor alebo koniec epizódy = požiadavka zlyhá (Aborted), nikdy sa nepustí,
+- na konci epizódy a pri ukončení programu sa karty zdrojov s rozpočtom zatvárajú – zatvorená stránka neposiela
+  nič, preto nikdy nebeží pozadie bez interceptu (ani počas 5 s medzier medzi epizódami),
+- oddelené meranie vlastných požiadaviek a pozadia (`actual_rps`/`background_rps`) je len telemetria v okne
+  a v `status.json` (`budgets.<site>`) – rozpočet sa ním neriadi, pacing už pozadie admittuje priamo.
+
+Bet365 nie je v tomto režime: nemá per-source rozpočet (`source_budgets.json` = reference_only) a jeho karty
+riadia `minGap` plánovače; zákaz mu vynucuje plán brány a miestny zákaz ako doteraz. WebSocket rámce CDP Fetch
+nezachytáva – kryté sú požiadavky, ktoré vieme riadiť; otvorenie WS spojenia permitom prejde.
 
 ## Premenné prostredia
 
