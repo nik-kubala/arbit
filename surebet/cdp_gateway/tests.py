@@ -5,6 +5,7 @@ import contextlib
 import gzip
 import io
 import logging
+import os
 import socket
 import json
 import tempfile
@@ -12,6 +13,7 @@ import threading
 import time
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 import requests
 
@@ -591,8 +593,21 @@ def test_http_limits_and_denial_persistence() -> None:
             srv.server_close()
 
 
+def test_nike_gateway_applies_configured_candidate_ttl() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "bookmakers.json"
+        cfg.write_text(json.dumps({
+            "schema": "surebet-bookmakers-config/1",
+            "bookmakers": {"nike": {"freshness": {"prematch_policy_mode": "unified_300s"}}},
+        }))
+        with patch.dict(os.environ, {"SUREBET_BOOKMAKERS_CONFIG": str(cfg)}):
+            gw = Gateway(["nike"], tmp, clock=_Clock(), lock_dir="")
+        assert gw.status()["sites"]["nike"]["package"]["candidate_ttl_sec"] == 300
+
+
 def run() -> None:
     test_routing_and_export()
+    test_nike_gateway_applies_configured_candidate_ttl()
     test_status_uses_observation_time()
     test_traffic_marker()
     test_blocked_persists_and_operator_wins()
